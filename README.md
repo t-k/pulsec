@@ -1,6 +1,6 @@
 # pulsec
 
-Ultra-fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified zero-false-positive emission.
+Fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified zero-false-positive emission.
 
 ## Features
 
