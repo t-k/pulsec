@@ -1,0 +1,5 @@
+Cache	Workload	Acceptance	Input
+Disabled	Corpus	YukuDeclines	Bytes
+Repeated	Corpus	Complete	Prepared
+Disabled	Official	TmtDeclines	Prepared
+Disabled	Official	Complete	Bytes

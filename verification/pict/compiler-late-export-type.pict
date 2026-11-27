@@ -1,0 +1,3 @@
+Prefix: Const, TwoConst, Let, Var, Function, Class
+Statement: Interface, Alias, TypeExport
+Dialect: TS, TSX

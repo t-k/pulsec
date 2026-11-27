@@ -1,0 +1,3 @@
+Source: ImportExport, TopLevelAwait, Directive, Invalid, BOM
+Input: Text, Bytes
+Output: ESM, CommonJS, Map

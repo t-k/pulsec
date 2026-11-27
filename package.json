@@ -1,0 +1,76 @@
+{
+  "name": "pulsec",
+  "version": "0.1.0",
+  "description": "Ultra-fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified zero-false-positive emission.",
+  "keywords": [
+    "typescript",
+    "compiler",
+    "transpiler",
+    "tsx",
+    "jsx",
+    "native",
+    "fast",
+    "source-map",
+    "isolated-declarations"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git"
+  },
+  "bugs": {
+    "url": "https://github.com/t-k/pulsec/issues"
+  },
+  "type": "module",
+  "bin": {
+    "pulsec": "bin/pulsec.mjs"
+  },
+  "main": "./src/compiler.cjs",
+  "module": "./src/compiler.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./src/compiler.mjs",
+      "require": "./src/compiler.cjs"
+    }
+  },
+  "files": [
+    "bin/pulsec.mjs",
+    "index.d.ts",
+    "src/compiler.mjs",
+    "src/compiler*.cjs",
+    "src/compiler-commonjs-helpers.json",
+    "native/compiler/",
+    "native/runtime/",
+    "scripts/build-compiler.mjs",
+    "scripts/native-simd-source.mjs",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "build": "node scripts/build-compiler.mjs",
+    "build:pgo": "node scripts/build-compiler.mjs --pgo",
+    "build:audit": "node scripts/build-compiler.mjs --audit-v8",
+    "pretest": "npm run build",
+    "test": "node --test test/compiler*.test.mjs",
+    "verify:fstar": "sh scripts/verify-compiler.sh",
+    "bench": "node scripts/bench-compiler.mjs"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.9.3 <7"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}

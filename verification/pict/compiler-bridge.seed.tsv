@@ -1,0 +1,7 @@
+Source	Target	Map
+Module	Modern	Off
+Script	Modern	Off
+Invalid	Modern	Off
+Runtime	Modern	Off
+Module	Older	On
+Empty	Modern	Off

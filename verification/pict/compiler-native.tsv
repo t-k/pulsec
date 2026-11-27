@@ -1,0 +1,16 @@
+Shape	Layout	Tail
+Literal	Compact	Clean
+Arrow	CRLF	Clean
+Return	UTF8	Clean
+Return	Compact	Malformed
+TypeModule	Compact	Clean
+TypeModule	UTF8	Malformed
+Multiple	Compact	Clean
+Multiple	UTF8	Malformed
+Arrow	Compact	Malformed
+Literal	UTF8	Malformed
+Return	CRLF	Malformed
+Multiple	CRLF	Clean
+TypeModule	CRLF	Malformed
+Literal	CRLF	Malformed
+Arrow	UTF8	Malformed

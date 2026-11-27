@@ -1,0 +1,4 @@
+Form: Function, Method, Expression
+Following: Only, Variable, Default
+Dialect: TS, TSX
+Type: Annotated, Bare

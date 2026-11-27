@@ -1,0 +1,11 @@
+Binding	Source	Layout
+Local	Module	Inline
+Parameter	GenericCall	Inline
+Return	Malformed	Multiline
+Parameter	Module	Inline
+Return	Module	Inline
+Local	TypePrelude	Inline
+Return	LateType	Inline
+Local	Module	Unicode
+Parameter	Module	Comment
+Return	TypePrelude	Unicode

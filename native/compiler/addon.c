@@ -1,0 +1,1168 @@
+#include <node_api.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "Custard.h"
+#include "fast-strip.h"
+#include "lowering.h"
+#include "source-map.h"
+
+#define NAPI(call) do { if ((call) != napi_ok) goto error; } while (0)
+enum { source_limit = 1048576, binding_capacity = 6975 };
+
+static bool ordered(TmtGrammar_span span, uint32_t size, uint32_t *previous) {
+  if (span.first == span.last) return span.last <= size;
+  if (span.first < *previous || span.first > span.last || span.last > size) return false;
+  *previous = span.last;
+  return true;
+}
+
+static bool blank_edits(uint8_t *output, uint32_t size, TmtPulseCompiler_edit_plan plan) {
+  return TmtPulseCompiler_blank_range(output, size, plan.binding.first, plan.binding.last) &&
+    TmtPulseCompiler_blank_range(output, size, plan.parameter.first, plan.parameter.last) &&
+    TmtPulseCompiler_blank_range(output, size, plan.result_type.first, plan.result_type.last);
+}
+
+enum { declaration_limit = 512, declaration_slots = 1024 };
+
+static bool new_binding(const uint8_t *source, TmtGrammar_span name, TmtGrammar_span *seen) {
+  uint32_t hash = 2166136261U;
+  for (uint32_t at = name.first; at < name.last; at++) hash = (hash ^ source[at]) * 16777619U;
+  unsigned slot = hash % declaration_slots;
+  const uint32_t size = name.last - name.first;
+  while (seen[slot].last) {
+    const TmtGrammar_span entry = seen[slot];
+    if (entry.last - entry.first == size && !memcmp(source + entry.first, source + name.first, size)) return false;
+    slot = (slot + 1) % declaration_slots;
+  }
+  seen[slot] = name;
+  return true;
+}
+
+static bool blank_declarations(TmtPulseMemory_tape input, uint8_t *output, TmtPulseCompiler_edit_plan plan) {
+  TmtGrammar_span seen[declaration_slots] = {0};
+  uint32_t start = 0;
+  for (unsigned count = 0; count < declaration_limit; count++) {
+    uint32_t previous = start;
+    if (!plan.valid || plan.stop <= start || plan.stop > input.size ||
+        plan.name_span.first < start || plan.name_span.first >= plan.name_span.last ||
+        plan.name_span.last > plan.stop ||
+        !ordered(plan.binding, plan.stop, &previous) ||
+        !ordered(plan.parameter, plan.stop, &previous) ||
+        !ordered(plan.result_type, plan.stop, &previous) ||
+        !new_binding(input.source, plan.name_span, seen) || !blank_edits(output, input.size, plan)) return false;
+    if (plan.stop == input.size) return true;
+    start = plan.stop;
+    plan = TmtPulseCompiler_read_plan(input, start);
+  }
+  return false;
+}
+
+#ifndef TMT_DIRECT
+/* The restricted export plan. Returns false when the plan declines, and sets failed on allocation failure. */
+static bool direct_plan(uint8_t *source, size_t size, uint8_t **output, bool *failed) {
+  *output = NULL;
+  *failed = false;
+  if (size > source_limit) return false;
+  const uint32_t width = (uint32_t)size;
+  const TmtPulseMemory_tape input = { .source = source, .size = width };
+  const TmtPulseCompiler_edit_plan plan = TmtPulseCompiler_read_plan(input, 0);
+  uint32_t previous = 0;
+  const TmtGrammar_span edits[] = { plan.binding, plan.parameter, plan.result_type };
+  if (plan.valid && plan.stop == width && ordered(edits[0], width, &previous) &&
+      ordered(edits[1], width, &previous) && ordered(edits[2], width, &previous)) {
+    if (previous != 0) {
+      *output = malloc(size);
+      if (!*output) return !(*failed = true);
+      memcpy(*output, source, size);
+      if (!blank_edits(*output, width, plan)) return !(*failed = true);
+    }
+    return true;
+  }
+  if (plan.valid && plan.stop < width) {
+    *output = malloc(size);
+    if (!*output) return !(*failed = true);
+    memcpy(*output, source, size);
+    if (blank_declarations(input, *output, plan)) return true;
+    free(*output);
+    *output = NULL;
+  }
+  return false;
+}
+
+static bool contains_comment_marker(const uint8_t *source, uint32_t size) {
+  for (uint32_t index = 0; index + 1 < size; index++) {
+    if (source[index] == '/' && (source[index + 1] == '/' || source[index + 1] == '*')) return true;
+  }
+  return false;
+}
+
+static uint8_t *copy_type_only_trivia(TmtPulseMemory_tape input, bool esm, size_t *length) {
+  enum { capacity = 512 };
+  TmtGrammar_candidate spans[capacity];
+  uint8_t marks[capacity] = {0};
+  input.capture_jsx = true;
+  input.output = spans;
+  input.capacity = capacity;
+  input.marks = marks;
+  const TmtPulseParser_parser_state parsed = TmtPulseCompiler_type_only_module(input);
+  if (parsed.status != 0 || parsed.count > capacity) return NULL;
+  const char suffix[] = "\nexport {};\n";
+  uint8_t *code = malloc((size_t)input.size + sizeof(suffix));
+  if (!code) return NULL;
+  uint32_t previous = 0;
+  size_t written = 0;
+  for (uint32_t index = 0; index < parsed.count; index++) {
+    const TmtGrammar_span span = spans[index].left;
+    if (spans[index].original != 6 || span.first < previous || span.first >= span.last || span.last > input.size) {
+      free(code);
+      return NULL;
+    }
+    const uint32_t gap = span.first - previous;
+    memcpy(code + written, input.source + previous, gap);
+    written += gap;
+    previous = span.last;
+  }
+  memcpy(code + written, input.source + previous, input.size - previous);
+  written += input.size - previous;
+  if (esm) {
+    memcpy(code + written, suffix, sizeof(suffix) - 1);
+    written += sizeof(suffix) - 1;
+  }
+  *length = written;
+  return code;
+}
+
+typedef struct {
+  uint8_t *utf8_buf;
+  size_t utf8_cap;
+  void *workspace;
+} addon_state;
+
+static uint8_t *type_only_module(void *ws, uint8_t *source, uint32_t size, bool esm, size_t *length) {
+  /* Only entries that the parser has written are read, so the table is not cleared. */
+  TmtPulseMemory_binding_name *bindings = ws ? (TmtPulseMemory_binding_name *)tmt_workspace_bindings(ws) : NULL;
+  TmtPulseMemory_binding_name stack_bindings[binding_capacity];
+  if (!bindings) bindings = stack_bindings;
+  TmtGrammar_candidate output;
+  uint8_t mark;
+  const TmtPulseMemory_tape input = {
+    .source = source, .size = size, .output = &output, .bindings = bindings, .marks = &mark,
+  };
+  if (TmtPulseCompiler_type_only_module(input).status != 0) return NULL;
+  if ((size >= 2 && source[0] == '#' && source[1] == '!') || contains_comment_marker(source, size)) {
+    return copy_type_only_trivia(input, esm, length);
+  }
+  const char marker[] = "export {};\n";
+  uint8_t *code = malloc(sizeof(marker));
+  if (!code) return NULL;
+  memcpy(code, marker, sizeof(marker));
+  *length = esm ? sizeof(marker) - 1 : 0;
+  return code;
+}
+
+static napi_value erase_type_module(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size, length;
+  bool esm;
+  void *source;
+  uint8_t *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  NAPI(napi_get_value_bool(env, args[1], &esm));
+  if (size <= source_limit) output = type_only_module(NULL, source, (uint32_t)size, esm, &length);
+  if (output) {
+    NAPI(napi_create_string_utf8(env, (char *)output, length, &result));
+    free(output);
+  } else {
+    NAPI(napi_get_null(env, &result));
+  }
+  return result;
+error:
+  free(output);
+  napi_throw_type_error(env, NULL, "Expected a source buffer and an ESM flag");
+  return NULL;
+}
+
+#endif
+
+static bool unshared_buffer(napi_env env, napi_value value) {
+  napi_value backing;
+  bool ordinary;
+  return napi_get_typedarray_info(env, value, NULL, NULL, NULL, &backing, NULL) == napi_ok &&
+    napi_is_arraybuffer(env, backing, &ordinary) == napi_ok && ordinary;
+}
+
+#ifdef TMT_DIRECT
+static bool ascii_buffer(const uint8_t *source, size_t size) {
+  while (size >= 8) {
+    uint64_t word;
+    memcpy(&word, source, sizeof(word));
+    if (word & UINT64_C(0x8080808080808080)) return false;
+    source += 8;
+    size -= 8;
+  }
+  while (size) {
+    if (*source++ >= 128) return false;
+    size--;
+  }
+  return true;
+}
+
+static napi_value compile_direct(napi_env env, napi_callback_info info, bool ascii_export) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  uint8_t *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  if (ascii_export && (!size || !unshared_buffer(env, arg) || ((const uint8_t *)source)[0] != 'e')) {
+    NAPI(napi_get_undefined(env, &result));
+    return result;
+  }
+  if (size <= source_limit) {
+    const uint32_t width = (uint32_t)size;
+    const TmtPulseMemory_tape input = { .source = source, .size = width };
+    const TmtPulseCompiler_edit_plan plan = TmtPulseCompiler_read_plan(input, 0);
+    /* Validate encoding only when the direct plan would publish source bytes. */
+    if (ascii_export && plan.valid && !ascii_buffer(source, size)) {
+      NAPI(napi_get_undefined(env, &result));
+      return result;
+    }
+    uint32_t previous = 0;
+    const TmtGrammar_span edits[] = { plan.binding, plan.parameter, plan.result_type };
+    if (plan.valid && plan.stop == width && ordered(edits[0], width, &previous) &&
+        ordered(edits[1], width, &previous) && ordered(edits[2], width, &previous)) {
+      if (previous != 0) {
+        output = malloc(size);
+        if (!output) goto error;
+        memcpy(output, source, size);
+        if (!blank_edits(output, width, plan)) goto error;
+      }
+      NAPI(napi_create_string_utf8(env, output ? (char *)output : (char *)source, size, &result));
+      free(output);
+      return result;
+    }
+    if (plan.valid && plan.stop < width) {
+      output = malloc(size);
+      if (!output) goto error;
+      memcpy(output, source, size);
+      const bool valid = blank_declarations(input, output, plan);
+      if (valid) NAPI(napi_create_string_utf8(env, (char *)output, size, &result));
+      free(output);
+      output = NULL;
+      if (valid) return result;
+    }
+  }
+  NAPI(napi_get_null(env, &result));
+  return result;
+error:
+  free(output);
+  napi_throw_error(env, NULL, "Native compilation arguments or allocation failed");
+  return NULL;
+}
+static napi_value compile_source(napi_env env, napi_callback_info info) {
+  return compile_direct(env, info, false);
+}
+
+static napi_value compile_ascii_export(napi_env env, napi_callback_info info) {
+  return compile_direct(env, info, true);
+}
+#endif
+
+/* Length of the leading ASCII run, tested 32 bytes at a time. */
+static size_t ascii_prefix(const uint8_t *text, size_t size) {
+  size_t at = 0;
+  for (; size - at >= 32; at += 32) {
+    uint64_t words[4];
+    memcpy(words, text + at, sizeof(words));
+    if ((words[0] | words[1] | words[2] | words[3]) & UINT64_C(0x8080808080808080)) break;
+  }
+  while (at < size && text[at] < 0x80) at++;
+  return at;
+}
+
+static bool ascii_text(const char *text, size_t size) {
+  return ascii_prefix((const uint8_t *)text, size) == size;
+}
+
+/*
+ * Widens well-formed UTF-8 whose ASCII runs dominate. Returns the number of code units, or
+ * SIZE_MAX for a sequence this decoder does not accept.
+ */
+static size_t widen_utf8(const uint8_t *text, size_t size, uint16_t *wide) {
+  size_t at = 0, units = 0;
+  while (at < size) {
+    const size_t run = ascii_prefix(text + at, size - at);
+    for (size_t index = 0; index < run; index++) wide[units + index] = text[at + index];
+    at += run;
+    units += run;
+    if (at == size) break;
+    const uint8_t lead = text[at];
+    const size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+    if (!width || size - at < width) return SIZE_MAX;
+    uint32_t scalar = lead & (0xffU >> (width + 1));
+    for (size_t tail = 1; tail < width; tail++) {
+      if ((text[at + tail] & 0xc0) != 0x80) return SIZE_MAX;
+      scalar = (scalar << 6) | (text[at + tail] & 0x3fU);
+    }
+    const uint32_t least = width == 2 ? 0x80 : width == 3 ? 0x800 : 0x10000;
+    if (scalar < least || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) return SIZE_MAX;
+    if (scalar < 0x10000) wide[units++] = (uint16_t)scalar;
+    else {
+      wide[units++] = (uint16_t)(0xd800 + ((scalar - 0x10000) >> 10));
+      wide[units++] = (uint16_t)(0xdc00 + ((scalar - 0x10000) & 0x3ff));
+    }
+    at += width;
+  }
+  return units;
+}
+
+/* ASCII output needs no UTF-8 decoding, and other output is widened here in one pass. */
+static napi_status create_source_string(napi_env env, const char *text, size_t size, napi_value *result) {
+  if (ascii_text(text, size)) return napi_create_string_latin1(env, text, size, result);
+  uint16_t *wide = malloc(size * sizeof(*wide));
+  const size_t units = wide ? widen_utf8((const uint8_t *)text, size, wide) : SIZE_MAX;
+  const napi_status created = units == SIZE_MAX ? napi_create_string_utf8(env, text, size, result) :
+    napi_create_string_utf16(env, (const char16_t *)wide, units, result);
+  free(wide);
+  return created;
+}
+
+static napi_value lower_source(napi_env env, napi_callback_info info) {
+  napi_value args[5], result;
+  size_t argc = 5, size, length;
+  bool jsx, typescript, mixed, complete;
+  /* false or 0 for the automatic runtime, true or 1 for the classic factory, 2 to keep JSX as written. */
+  uint32_t classic;
+  napi_value mode;
+  void *source;
+  char *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 5) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  NAPI(napi_get_value_bool(env, args[1], &jsx));
+  NAPI(napi_get_value_bool(env, args[2], &typescript));
+  NAPI(napi_coerce_to_number(env, args[3], &mode));
+  NAPI(napi_get_value_uint32(env, mode, &classic));
+  NAPI(napi_get_value_bool(env, args[4], &mixed));
+  if (size <= source_limit) output = tmt_lower_runtime(source, (uint32_t)size, jsx, typescript, classic, mixed, &length, &complete, NULL);
+  if (output) {
+    NAPI(create_source_string(env, output, length, &result));
+    if (complete) {
+      napi_value code = result;
+      NAPI(napi_create_object(env, &result));
+      NAPI(napi_set_named_property(env, result, "code", code));
+    }
+    free(output);
+  } else {
+    NAPI(napi_get_null(env, &result));
+  }
+  return result;
+error:
+  free(output);
+  napi_throw_error(env, NULL, "Native runtime lowering arguments or allocation failed");
+  return NULL;
+}
+
+#ifndef TMT_DIRECT
+static napi_value emit_annotated_module(napi_env env, napi_callback_info info) {
+  napi_value args[4], result;
+  size_t argc = 4, size, length;
+  bool enums = false, esm, allow_script = false, checked = false, complete = false, script = false;
+  napi_valuetype hint;
+  tmt_parameter_route property = TMT_PARAMETER_NONE;
+  void *source;
+  char *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 3 && argc != 4) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  /* An undefined hint lets the emitter look for the word only where the route depends on it. */
+  NAPI(napi_typeof(env, args[1], &hint));
+  if (hint != napi_undefined) NAPI(napi_get_value_bool(env, args[1], &enums));
+  NAPI(napi_get_value_bool(env, args[2], &esm));
+  if (argc == 4) NAPI(napi_get_value_bool(env, args[3], &allow_script));
+  if (size <= source_limit) {
+    output = tmt_emit_annotated_module(source, (uint32_t)size,
+      hint == napi_undefined ? TMT_ENUMS_UNKNOWN : enums ? TMT_ENUMS_PRESENT : TMT_ENUMS_ABSENT, esm, allow_script,
+      &length, &checked, &complete, &script, &property, NULL);
+  }
+  if (output) {
+    NAPI(create_source_string(env, output, length, &result));
+    if (!complete || script) {
+      napi_value code = result;
+      NAPI(napi_create_object(env, &result));
+      NAPI(napi_set_named_property(env, result, script ? "script" : "code", code));
+    }
+    free(output);
+  } else if (property != TMT_PARAMETER_NONE) {
+    napi_value value;
+    NAPI(napi_create_object(env, &result));
+    NAPI(napi_get_boolean(env, true, &value));
+    const char *key = property == TMT_PARAMETER_REFERENCE ? "reference" : "parameterProperty";
+    NAPI(napi_set_named_property(env, result, key, value));
+  } else if (checked) {
+    NAPI(napi_get_boolean(env, true, &result));
+  } else {
+    NAPI(napi_get_null(env, &result));
+  }
+  return result;
+error:
+  free(output);
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value module_marker(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size;
+  bool validate;
+  void *source, *raw_state = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  NAPI(napi_get_value_bool(env, args[1], &validate));
+  napi_get_instance_data(env, &raw_state);
+  addon_state *state = raw_state;
+  const bool accepted = size && size <= source_limit && tmt_module_marker_ws(state ? state->workspace : NULL, source, (uint32_t)size, validate);
+  NAPI(napi_get_boolean(env, accepted, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer and validation flag");
+  return NULL;
+}
+
+/* legacyDecoratorRecords(source, all, jsx): a Uint32Array of five numbers per record, or null. */
+/* moduleRecords(source): the same for a module, every record with the references and the statement starts. */
+static napi_value module_records(napi_env env, napi_callback_info info) {
+  napi_value args[1], result, buffer;
+  size_t argc = 1, size;
+  void *source, *data;
+  uint32_t count = 0;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  uint32_t *records = size && size <= source_limit ? tmt_legacy_decorator_records(source, (uint32_t)size, 2, false, &count) : NULL;
+  if (!records) {
+    NAPI(napi_get_null(env, &result));
+    return result;
+  }
+  const size_t bytes = (size_t)count * 5 * sizeof(*records);
+  if (napi_create_arraybuffer(env, bytes, &data, &buffer) != napi_ok) {
+    free(records);
+    return NULL;
+  }
+  memcpy(data, records, bytes);
+  free(records);
+  NAPI(napi_create_typedarray(env, napi_uint32_array, (size_t)count * 5, buffer, 0, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value legacy_decorator_records(napi_env env, napi_callback_info info) {
+  napi_value args[3], result, buffer;
+  size_t argc = 3, size;
+  void *source, *data;
+  uint32_t count = 0;
+  bool all = false, jsx = false;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 1 || argc > 3) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  if (argc >= 2) NAPI(napi_get_value_bool(env, args[1], &all));
+  if (argc == 3) NAPI(napi_get_value_bool(env, args[2], &jsx));
+  uint32_t *records = size && size <= source_limit ? tmt_legacy_decorator_records(source, (uint32_t)size, all, jsx, &count) : NULL;
+  if (!records) {
+    NAPI(napi_get_null(env, &result));
+    return result;
+  }
+  if (napi_create_arraybuffer(env, (size_t)count * 5 * sizeof(uint32_t), &data, &buffer) != napi_ok) {
+    free(records);
+    return NULL;
+  }
+  if (count) memcpy(data, records, (size_t)count * 5 * sizeof(uint32_t));
+  free(records);
+  NAPI(napi_create_typedarray(env, napi_uint32_array, (size_t)count * 5, buffer, 0, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value unbound_export(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source, *raw_state = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  napi_get_instance_data(env, &raw_state);
+  addon_state *state = raw_state;
+  const bool accepted = size && size <= source_limit && tmt_unbound_export_ws(state ? state->workspace : NULL, source, (uint32_t)size);
+  NAPI(napi_get_boolean(env, accepted, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value plain_script(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  const bool accepted = size && size <= source_limit && tmt_plain_script(source, (uint32_t)size);
+  NAPI(napi_get_boolean(env, accepted, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+#ifdef TMT_V8_VALIDATOR
+static napi_value valid_module(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  const bool accepted = tmt_valid_module_source(size ? source : "", size);
+  NAPI(napi_get_boolean(env, accepted, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+#endif
+
+/* Well-formed UTF-8 as defined by the Unicode standard, table 3-7. */
+static bool valid_utf8(const uint8_t *text, size_t size) {
+  size_t at = 0;
+  while (at < size) {
+    const uint8_t lead = text[at];
+    if (lead < 0x80) {
+      at += ascii_prefix(text + at, size - at);
+      continue;
+    }
+    const size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+    if (!width || size - at < width) return false;
+    const uint8_t second = text[at + 1];
+    const uint8_t low = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80;
+    const uint8_t high = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf;
+    if (second < low || second > high) return false;
+    for (size_t tail = 2; tail < width; tail++) {
+      if ((text[at + tail] & 0xc0) != 0x80) return false;
+    }
+    at += width;
+  }
+  return true;
+}
+
+/*
+ * The helper names start with _tmt, and a source that holds that text is declined. A unicode escape could spell
+ * such a name without the text: \u005f, \u0074 and \u006d are its letters, and the braced form can pad them.
+ * Other escapes, as in 'Loading\u2026', cannot.
+ */
+static bool spells_helper_letter(const uint8_t *text, size_t size) {
+  for (size_t at = 0; at + 2 < size; at++) {
+    /* Backslashes are rare, so the search for the next one does the work. */
+    const uint8_t *found = memchr(text + at, '\\', size - at - 2);
+    if (!found) return false;
+    at = (size_t)(found - text);
+    if (text[at + 1] != 'u') continue;
+    if (text[at + 2] == '{') return true;
+    if (size - at < 6 || text[at + 2] != '0' || text[at + 3] != '0') continue;
+    const uint8_t high = text[at + 4], low = text[at + 5] | 0x20;
+    if ((high == '5' && low == 'f') || (high == '7' && low == '4') || (high == '6' && low == 'd')) return true;
+  }
+  return false;
+}
+
+static bool contains(const uint8_t *text, size_t size, const char *needle, bool fold) {
+  const size_t width = strlen(needle);
+  for (size_t at = 0; size - at >= width && size >= width; at++) {
+    const uint8_t *found = memchr(text + at, needle[0], size - at - width + 1);
+    if (!found) return false;
+    at = (size_t)(found - text);
+    size_t match = 1;
+    while (match < width && (fold ? (text[at + match] | 0x20) : text[at + match]) == (uint8_t)needle[match]) match++;
+    if (match == width) return true;
+  }
+  return false;
+}
+
+enum { emit_tsx = 1, emit_esm = 2, emit_classic = 4, emit_mapped = 16 };
+
+/* A source without @jsx text, or with one import-source pragma under the automatic runtime. */
+static bool jsx_pragma_supported(const uint8_t *source, uint32_t size, bool classic) {
+  if (!contains(source, size, "@jsx", true)) return true;
+  uint32_t first, last;
+  const tmt_jsx_pragma_kind pragma = tmt_jsx_pragma(source, size, &first, &last);
+  return pragma == TMT_JSX_PRAGMA_ABSENT || ((pragma == TMT_JSX_PRAGMA_SOURCE || pragma == TMT_JSX_PRAGMA_FACTORY) && !classic);
+}
+
+/*
+ * Publishes [code, mappings] for an output that is a projection of the source. Any other output
+ * yields undefined, and the caller's compatibility route then produces the code and its map.
+ */
+static TMT_MAP_COLD napi_status create_mapped_result(napi_env env, const uint8_t *source, size_t size, const char *code, size_t length,
+  const tmt_run_log *runs, napi_value *result)
+{
+  size_t written = 0;
+  /* A lowering logs its copies. Without a log the output must be one copy of the whole source. */
+  const bool lowered = runs && runs->count;
+  if (runs && runs->failed) return napi_get_undefined(env, result);
+  char *mappings = lowered ? tmt_run_mappings(source, size, (const uint8_t *)code, length, runs->items, runs->count, &written) :
+    tmt_projection_mappings(source, (const uint8_t *)code, size, length, &written);
+  if (!mappings && lowered) return napi_get_undefined(env, result);
+  if (!mappings) {
+    /* A module of types alone leaves comments and line breaks, which need no mapping. */
+    /* The explicit module marker of an erased module is generated text. */
+    static const char marker[] = "export {};\n";
+    const size_t tail = sizeof(marker) - 1;
+    const size_t body = length >= tail && !memcmp(code + length - tail, marker, tail) ? length - tail : length;
+    bool trivia = body == 0;
+    if (body && body <= source_limit) {
+      const TmtPulseMemory_tape output = { .source = (uint8_t *)code, .size = (uint32_t)body };
+      const TmtPulseParser_cursor end = TmtPulseCompiler_runtime_source_start(output);
+      trivia = end.ok && end.at == body;
+    }
+    if (!trivia) return napi_get_undefined(env, result);
+  }
+  napi_value text, map;
+  napi_status status = create_source_string(env, code, length, &text);
+  if (status == napi_ok) status = napi_create_string_latin1(env, mappings ? mappings : "", written, &map);
+  free(mappings);
+  if (status == napi_ok) status = napi_create_array_with_length(env, 2, result);
+  if (status == napi_ok) status = napi_set_element(env, *result, 0, text);
+  if (status == napi_ok) status = napi_set_element(env, *result, 1, map);
+  return status;
+}
+
+static void finalize_addon_state(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  addon_state *state = data;
+  if (state) {
+    free(state->utf8_buf);
+    tmt_workspace_free(state->workspace);
+    free(state);
+  }
+}
+
+#ifdef TMT_V8_VALIDATOR
+/*
+ * Multi-file TypeScript harness inputs (`// @filename: ...`) often declare the same top-level name
+ * in separate virtual files, which causes single-module binding checks to decline. When every
+ * `@filename:` chunk independently erases as a length-preserving projection and the combined output
+ * retains a module marker, concatenate the erased chunks directly.
+ */
+static char *emit_multifile_mts(void *ws, uint8_t *source, uint32_t width, size_t *length) {
+  if (!contains(source, width, "@filename:", true)) return NULL;
+  enum { max_chunks = 64 };
+  uint32_t starts[max_chunks + 1];
+  unsigned count = 0;
+  starts[count++] = 0;
+  for (uint32_t at = 0; at + 12 < width; ) {
+    uint32_t p = at;
+    while (p < width && (source[p] == ' ' || source[p] == '\t')) p++;
+    if (p + 12 < width && source[p] == '/' && source[p + 1] == '/') {
+      uint32_t q = p + 2;
+      while (q < width && (source[q] == ' ' || source[q] == '\t')) q++;
+      if (q + 10 <= width && source[q] == '@' &&
+          (source[q + 1] | 0x20) == 'f' && (source[q + 2] | 0x20) == 'i' &&
+          (source[q + 3] | 0x20) == 'l' && (source[q + 4] | 0x20) == 'e' &&
+          (source[q + 5] | 0x20) == 'n' && (source[q + 6] | 0x20) == 'a' &&
+          (source[q + 7] | 0x20) == 'm' && (source[q + 8] | 0x20) == 'e' &&
+          source[q + 9] == ':') {
+        if (at > starts[count - 1]) {
+          if (count >= max_chunks) return NULL;
+          starts[count++] = at;
+        }
+      }
+    }
+    const uint8_t *nl = memchr(source + at, '\n', width - at);
+    if (!nl) break;
+    at = (uint32_t)(nl - source) + 1;
+  }
+  if (count < 2) return NULL;
+  starts[count] = width;
+  char *out = malloc(width);
+  if (!out) return NULL;
+  memcpy(out, source, width);
+  bool has_prev_runtime = false;
+  for (unsigned i = 0; i < count; i++) {
+    const uint32_t s = starts[i], e = starts[i + 1], clen_in = e - s;
+    const TmtPulseMemory_tape chunk_tape = { .source = source + s, .size = clen_in };
+    const TmtPulseParser_cursor chunk_start = TmtPulseCompiler_runtime_source_start(chunk_tape);
+    if (chunk_start.ok && chunk_start.at == clen_in) continue; /* Trivia-only prelude chunk (e.g. // @declaration: true) */
+    size_t clen_out = 0;
+    bool c_checked = false, c_complete = false, c_script = false, c_owned = true;
+    tmt_parameter_route c_prop = TMT_PARAMETER_NONE;
+    char *piece = tmt_emit_annotated_module_ws(ws, source + s, clen_in, TMT_ENUMS_ABSENT, false, true,
+      &clen_out, &c_checked, &c_complete, &c_script, &c_prop, NULL, &c_owned, chunk_start.ok ? chunk_start.at : UINT32_MAX);
+    if (piece && c_complete) {
+      if (clen_out == clen_in) {
+        if (piece != (char *)(source + s)) memcpy(out + s, piece, clen_in);
+        if (c_owned) free(piece);
+        has_prev_runtime = true;
+        continue;
+      }
+      if (c_script && clen_out == clen_in + 14 && !memcmp(piece, "\"use strict\";\n", 14)) {
+        memcpy(out + s, piece + 14, clen_in);
+        if (c_owned) free(piece);
+        has_prev_runtime = true;
+        continue;
+      }
+    }
+    if (c_owned) free(piece);
+    if (!c_checked && c_prop == TMT_PARAMETER_NONE &&
+        tmt_blank_type_only_chunk_ws(ws, source + s, clen_in, out + s, has_prev_runtime)) {
+      continue;
+    }
+    free(out);
+    return NULL;
+  }
+  if (!tmt_module_marker_ws(ws, (uint8_t *)out, width, false) || !tmt_valid_module_source(out, width)) {
+    free(out);
+    return NULL;
+  }
+  *length = width;
+  return out;
+}
+#endif
+
+/*
+ * The default-option TypeScript route in one call. The steps and their order mirror compile() in
+ * src/compiler-routes.cjs, which also decides every input this entry returns undefined for.
+ * Returns a string (or [code, mappings] when mapped) on success, null on a complete non-JSX
+ * native decline (allowing the router to skip duplicate native calls), and undefined otherwise.
+ */
+static napi_value emit_typescript(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size = 0, length = 0;
+  uint32_t flags;
+  void *bytes = NULL;
+  char *output = NULL;
+  bool output_owned = true;
+  bool complete_decline = false;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_value_uint32(env, args[1], &flags));
+  napi_valuetype arg_type;
+  NAPI(napi_typeof(env, args[0], &arg_type));
+  uint8_t *source = NULL;
+  tmt_run_log runs = { 0 };
+  const bool jsx = flags & emit_tsx, esm = flags & emit_esm, classic = flags & emit_classic;
+  void *raw_state = NULL;
+  NAPI(napi_get_instance_data(env, &raw_state));
+  addon_state *state = raw_state;
+  bool input_ascii = false;
+  if (arg_type == napi_string) {
+    if (!state) goto decline;
+    if (state->utf8_cap == 0) {
+      state->utf8_buf = malloc(65536);
+      if (!state->utf8_buf) goto error;
+      state->utf8_cap = 65536;
+    }
+    /* Single-pass UTF-8 read for strings fitting in the reusable buffer (<64 KiB covers >99% of files).
+     * A 4-byte UTF-8 sequence that does not fit may stop up to 4 bytes before cap, so re-query whenever size + 4 >= cap. */
+    NAPI(napi_get_value_string_utf8(env, args[0], (char *)state->utf8_buf, state->utf8_cap, &size));
+    if (size + 4 >= state->utf8_cap) {
+      NAPI(napi_get_value_string_utf8(env, args[0], NULL, 0, &size));
+      if (!size || size > source_limit) goto decline;
+      if (size + 1 > state->utf8_cap) {
+        size_t next_cap = size + 1;
+        uint8_t *grown = realloc(state->utf8_buf, next_cap);
+        if (!grown) goto error;
+        state->utf8_buf = grown;
+        state->utf8_cap = next_cap;
+      }
+      NAPI(napi_get_value_string_utf8(env, args[0], (char *)state->utf8_buf, state->utf8_cap, &size));
+    } else if (!size) {
+      goto decline;
+    }
+    /* Lone surrogates are converted to U+FFFD (EF BF BD) by N-API; decline so JS checks isWellFormed(). */
+    input_ascii = ascii_text((const char *)state->utf8_buf, size);
+    if (!input_ascii && contains(state->utf8_buf, size, "\xef\xbf\xbd", false)) goto decline;
+    source = state->utf8_buf;
+  } else {
+    napi_typedarray_type ta_type;
+    napi_value backing;
+    bool ordinary = false;
+    if (napi_get_typedarray_info(env, args[0], &ta_type, &size, &bytes, &backing, NULL) != napi_ok ||
+        ta_type != napi_uint8_array) goto error;
+    source = bytes;
+    if (!size || size > source_limit ||
+        napi_is_arraybuffer(env, backing, &ordinary) != napi_ok || !ordinary) goto decline;
+    const size_t lead_ascii = ascii_prefix(source, size);
+    input_ascii = lead_ascii == size;
+    if (!input_ascii && !valid_utf8(source + lead_ascii, size - lead_ascii)) goto decline;
+  }
+  const uint32_t width = (uint32_t)size;
+  /*
+   * The restricted grammars start at an export after trivia. An import cannot use them, and a leading
+   * triple-slash directive keeps them out as well. The module routes keep the directive as the comment it is.
+   */
+  const uint8_t b0 = source[0];
+  const bool maybe_trivia = !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_' || b0 == '$');
+  uint32_t known_first = maybe_trivia ? UINT32_MAX : 0U;
+  const tmt_triple_slash_kind directive = maybe_trivia && tmt_leading_triple_slash_at(source, width, &known_first) ?
+    tmt_triple_slash(source, width) : TMT_TRIPLE_SLASH_ABSENT;
+  if (directive == TMT_TRIPLE_SLASH_OTHER) goto decline;
+  const bool restricted = source[0] == 'e' && directive == TMT_TRIPLE_SLASH_ABSENT;
+  if (restricted && !jsx) {
+    uint8_t *planned;
+    bool failed;
+    if (direct_plan(source, size, &planned, &failed)) {
+      const char *code = planned ? (char *)planned : (char *)source;
+      const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, code, size, NULL, &result) :
+        input_ascii ? napi_create_string_latin1(env, code, size, &result) : create_source_string(env, code, size, &result);
+      free(planned);
+      NAPI(created);
+      return result;
+    }
+    free(planned);
+    if (failed) goto error;
+  }
+  const bool runtime = jsx && jsx_pragma_supported(source, width, classic) && !contains(source, size, "_tmt", false);
+  bool complete;
+  if (restricted && (jsx ? runtime : contains(source, size, "enum", false))) {
+    output = tmt_lower_runtime(source, width, jsx, true, classic, false, &length, &complete, flags & emit_mapped ? &runs : NULL);
+    if (output) goto publish;
+  }
+  if (!jsx || !memchr(source, '<', size)) {
+#if defined(TMT_V8_VALIDATOR) && !defined(TMT_AUDIT_V8)
+    /* Single-pass zero-allocation ASCII TS type-eraser + V8 CompileModule certification for mapped .mts modules
+     * (unmapped .mts modules already tried `emitFastModule` via the direct V8 entry in `compiler-js.node`). */
+    if ((flags & emit_mapped) && esm && !jsx && input_ascii && directive == TMT_TRIPLE_SLASH_ABSENT && source[0] != 0x23 && state && state->workspace) {
+      char *fs_buf = tmt_workspace_out_buf(state->workspace, size + 16);
+      if (fs_buf) {
+        bool fs_edited = false;
+        size_t fs_len = 0;
+        char *fs_out = tmt_fast_strip_module(source, width, known_first, esm, fs_buf, &fs_len, &fs_edited);
+        if (fs_out && tmt_valid_module_source_latin1(fs_out, fs_len)) {
+          if ((flags & emit_mapped) && fs_len < size) {
+            napi_value text_val, map_val;
+            NAPI(napi_create_string_latin1(env, fs_out, fs_len, &text_val));
+            NAPI(napi_create_string_latin1(env, "", 0, &map_val));
+            NAPI(napi_create_array_with_length(env, 2, &result));
+            NAPI(napi_set_element(env, result, 0, text_val));
+            NAPI(napi_set_element(env, result, 1, map_val));
+            return result;
+          }
+          output = fs_out;
+          length = fs_len;
+          output_owned = false;
+          if ((flags & emit_mapped) && fs_len != size) {
+            runs.items = malloc(sizeof(tmt_run));
+            if (runs.items) {
+              runs.items[0] = (tmt_run){ .out = 0, .src = 0, .length = width };
+              runs.count = 1;
+              runs.capacity = 1;
+            }
+          }
+          goto publish;
+        }
+      }
+    }
+#endif
+#ifdef TMT_V8_VALIDATOR
+    /* A large pure-JS ESM module without `<` (no generic calls `f<T>(1)` or HTML comments),
+     * escapes, or TS-only import/optional-private forms, and with a verified top-level module
+     * marker (so `export {};` is never needed), can be validated directly by V8. */
+    if (esm && !jsx && size >= 65536 && directive == TMT_TRIPLE_SLASH_ABSENT &&
+        source[0] != 0x23 && input_ascii &&
+        !memchr(source, '<', size) &&
+        !contains(source, size, "\\u", false) && !contains(source, size, "import", false) &&
+        !contains(source, size, "?.", false) && !contains(source, size, "for", false) &&
+        tmt_module_marker_ws(state ? state->workspace : NULL, source, width, false) &&
+        tmt_valid_module_source((const char *)source, size)) {
+      const napi_status created = flags & emit_mapped
+        ? create_mapped_result(env, source, size, (const char *)source, size, NULL, &result)
+        : napi_create_string_latin1(env, (const char *)source, size, &result);
+      NAPI(created);
+      return result;
+    }
+#endif
+    bool checked, script;
+    tmt_parameter_route property;
+    output = tmt_emit_annotated_module_ws(state ? state->workspace : NULL, source, width,
+      !jsx ? TMT_ENUMS_UNKNOWN : runtime ? TMT_ENUMS_PRESENT : TMT_ENUMS_ABSENT, esm, !esm && !jsx,
+      &length, &checked, &complete, &script, &property, flags & emit_mapped ? &runs : NULL, &output_owned, known_first);
+    if (output && complete && !script) goto publish;
+    if (!output && !checked && property == TMT_PARAMETER_NONE) {
+      output_owned = true;
+      output = (char *)type_only_module(state ? state->workspace : NULL, source, width, esm, &length);
+      if (output) goto publish;
+#ifdef TMT_V8_VALIDATOR
+      if (esm && !jsx && directive == TMT_TRIPLE_SLASH_ABSENT && source[0] != 0xef && source[0] != 0x23) {
+        output_owned = true;
+        output = emit_multifile_mts(state ? state->workspace : NULL, source, width, &length);
+        if (output) goto publish;
+      }
+#endif
+    }
+    /* Scripts, partial projections and compatibility hints continue in JavaScript. */
+    if (!jsx && directive == TMT_TRIPLE_SLASH_ABSENT && !output && !checked && property == TMT_PARAMETER_NONE &&
+        source[0] != 0x23 && source[0] != 0xef) {
+      complete_decline = true;
+    }
+    goto decline;
+  }
+  if (runtime && !spells_helper_letter(source, size)) {
+    output_owned = true;
+    output = tmt_lower_runtime_ws(state ? state->workspace : NULL, source, width, true, true, classic, true, &length, &complete, flags & emit_mapped ? &runs : NULL);
+    if (output && complete) goto publish;
+  }
+decline:
+  if (output_owned) free(output);
+  free(runs.items);
+  NAPI(complete_decline ? napi_get_null(env, &result) : napi_get_undefined(env, &result));
+  return result;
+publish:
+  {
+    if (!(flags & emit_mapped) && arg_type == napi_string && !output_owned && output == (char *)source && length == size) {
+      free(runs.items);
+      return args[0];
+    }
+    const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, output, length, &runs, &result) :
+      input_ascii ? napi_create_string_latin1(env, output, length, &result) : create_source_string(env, output, length, &result);
+    if (output_owned) free(output);
+    free(runs.items);
+    output = NULL;
+    NAPI(created);
+  }
+  return result;
+error:
+  if (output_owned) free(output);
+  free(runs.items);
+  napi_throw_error(env, NULL, "Native TypeScript emission arguments or allocation failed");
+  return NULL;
+}
+
+/*
+ * A JavaScript module whose certified parse commits no edit is its own output. The call returns
+ * undefined for scripts, for TypeScript syntax, for sources the parse does not accept and for
+ * directives, and the V8 route then decides them. For a .js name the module must begin with a
+ * static import or export, so scripts are declined without walking the source.
+ */
+static napi_value emit_javascript_module(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size, length = 0;
+  bool module_file;
+  void *bytes;
+  char *output = NULL;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &bytes, &size));
+  NAPI(napi_get_value_bool(env, args[1], &module_file));
+  uint8_t *source = bytes;
+  if (!size || size > source_limit || !unshared_buffer(env, args[0]) || !valid_utf8(source, size) ||
+      contains(source, size, "///", false)) goto decline;
+  const uint32_t width = (uint32_t)size;
+  if (!module_file) {
+    const TmtPulseMemory_tape head = { .source = source, .size = width };
+    const TmtPulseParser_cursor first = TmtPulseCompiler_runtime_source_start(head);
+    if (!first.ok || first.at == width || !TmtPulseCompiler_runtime_module_marker(head, first.at)) goto decline;
+  }
+  bool checked, complete, script;
+  tmt_parameter_route property;
+  output = tmt_emit_annotated_module(source, width, TMT_ENUMS_ABSENT, false, false,
+    &length, &checked, &complete, &script, &property, NULL);
+  if (!output || !complete || script || length != size || memcmp(output, source, size)) goto decline;
+  {
+    const napi_status created = create_source_string(env, output, length, &result);
+    free(output);
+    output = NULL;
+    NAPI(created);
+  }
+  return result;
+decline:
+  free(output);
+  NAPI(napi_get_undefined(env, &result));
+  return result;
+error:
+  free(output);
+  napi_throw_error(env, NULL, "Native JavaScript emission arguments or allocation failed");
+  return NULL;
+}
+
+/* Whether the JSX routes may take a source: it has no @jsx text, or one import-source pragma outside classic mode. */
+static napi_value jsx_pragma_supported_export(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size;
+  void *source;
+  bool classic;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  NAPI(napi_get_value_bool(env, args[1], &classic));
+  NAPI(napi_get_boolean(env, size <= source_limit && jsx_pragma_supported(source, (uint32_t)size, classic), &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer and a classic flag");
+  return NULL;
+}
+
+/*
+ * The mappings for a source and its projection, or undefined when the second buffer is not a
+ * projection of the first. A third argument lists copy runs as triples of output offset, source
+ * offset and length in a Uint32Array, as a lowering logs them.
+ */
+static TMT_MAP_COLD napi_value projection_mappings(napi_env env, napi_callback_info info) {
+  napi_value args[3], result, buffer;
+  size_t argc = 3, size, length, written = 0, count = 0, offset;
+  void *source, *code, *triples = NULL;
+  napi_typedarray_type type;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 2) goto error;
+  NAPI(napi_get_buffer_info(env, args[0], &source, &size));
+  NAPI(napi_get_buffer_info(env, args[1], &code, &length));
+  if (argc == 3) {
+    NAPI(napi_get_typedarray_info(env, args[2], &type, &count, &triples, &buffer, &offset));
+    if (type != napi_uint32_array || count % 3) goto error;
+  }
+  _Static_assert(sizeof(tmt_run) == 3 * sizeof(uint32_t), "A run is three 32-bit fields");
+  char *mappings = argc == 3 ? tmt_run_mappings(source, size, code, length, triples, count / 3, &written) :
+    tmt_projection_mappings(source, code, size, length, &written);
+  if (!mappings) {
+    NAPI(napi_get_undefined(env, &result));
+    return result;
+  }
+  const napi_status created = napi_create_string_latin1(env, mappings, written, &result);
+  free(mappings);
+  NAPI(created);
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer and a code buffer");
+  return NULL;
+}
+
+static napi_value trivia_only(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  bool empty = size == 0;
+  if (size && size <= source_limit) {
+    const TmtPulseMemory_tape input = { .source = source, .size = (uint32_t)size };
+    const TmtPulseParser_cursor end = TmtPulseCompiler_runtime_source_start(input);
+    empty = end.ok && end.at == size;
+  }
+  NAPI(napi_get_boolean(env, empty, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+#endif
+
+static napi_value leading_triple_slash(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  bool directive;
+  if (size > source_limit) {
+    /* Oversized input never reaches the emitters. Report any triple slash as the caller's scan did. */
+    directive = false;
+    for (size_t index = 0; index + 2 < size && !directive; index++) {
+      directive = !memcmp((const char *)source + index, "///", 3);
+    }
+  } else directive = tmt_leading_triple_slash(source, (uint32_t)size);
+  /* 0 for no directive, 1 for notes and well-formed references only, 2 for anything else. */
+  NAPI(napi_create_uint32(env, !directive ? 0 : size <= source_limit && tmt_triple_slash(source, (uint32_t)size) == TMT_TRIPLE_SLASH_PLAIN ? 1 : 2, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value leading_directive(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t argc = 1, size;
+  void *source;
+  NAPI(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+  if (argc != 1) goto error;
+  NAPI(napi_get_buffer_info(env, arg, &source, &size));
+  const bool directive = size > source_limit || tmt_leading_directive(source, (uint32_t)size);
+  NAPI(napi_get_boolean(env, directive, &result));
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected a source buffer");
+  return NULL;
+}
+
+static napi_value init(napi_env env, napi_value exports) {
+  napi_value entry;
+#ifndef TMT_DIRECT
+  addon_state *state = calloc(1, sizeof(*state));
+  if (!state) goto error;
+  state->workspace = tmt_workspace_alloc();
+  if (!state->workspace || napi_set_instance_data(env, state, finalize_addon_state, NULL) != napi_ok) {
+    tmt_workspace_free(state->workspace);
+    free(state);
+    goto error;
+  }
+#endif
+#ifdef TMT_DIRECT
+  NAPI(napi_create_function(env, "compile", NAPI_AUTO_LENGTH, compile_source, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "compile", entry));
+  NAPI(napi_create_function(env, "compileAscii", NAPI_AUTO_LENGTH, compile_ascii_export, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "compileAscii", entry));
+#endif
+  NAPI(napi_create_function(env, "lower", NAPI_AUTO_LENGTH, lower_source, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "lower", entry));
+#ifndef TMT_DIRECT
+  NAPI(napi_create_function(env, "eraseTypeModule", NAPI_AUTO_LENGTH, erase_type_module, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "eraseTypeModule", entry));
+  NAPI(napi_create_function(env, "emitAnnotatedModule", NAPI_AUTO_LENGTH, emit_annotated_module, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitAnnotatedModule", entry));
+  NAPI(napi_create_function(env, "moduleRecords", NAPI_AUTO_LENGTH, module_records, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "moduleRecords", entry));
+  NAPI(napi_create_function(env, "legacyDecoratorRecords", NAPI_AUTO_LENGTH, legacy_decorator_records, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "legacyDecoratorRecords", entry));
+  NAPI(napi_create_function(env, "moduleMarker", NAPI_AUTO_LENGTH, module_marker, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "moduleMarker", entry));
+  NAPI(napi_create_function(env, "unboundExport", NAPI_AUTO_LENGTH, unbound_export, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "unboundExport", entry));
+  NAPI(napi_create_function(env, "plainScript", NAPI_AUTO_LENGTH, plain_script, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "plainScript", entry));
+#ifdef TMT_V8_VALIDATOR
+  NAPI(napi_create_function(env, "validModule", NAPI_AUTO_LENGTH, valid_module, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "validModule", entry));
+#endif
+  NAPI(napi_create_function(env, "emitJavaScriptModule", NAPI_AUTO_LENGTH, emit_javascript_module, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitJavaScriptModule", entry));
+  NAPI(napi_create_function(env, "emitTypeScript", NAPI_AUTO_LENGTH, emit_typescript, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitTypeScript", entry));
+  NAPI(napi_create_function(env, "jsxPragmaSupported", NAPI_AUTO_LENGTH, jsx_pragma_supported_export, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "jsxPragmaSupported", entry));
+  NAPI(napi_create_function(env, "projectionMappings", NAPI_AUTO_LENGTH, projection_mappings, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "projectionMappings", entry));
+  NAPI(napi_create_function(env, "triviaOnly", NAPI_AUTO_LENGTH, trivia_only, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "triviaOnly", entry));
+#endif
+  NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));
+  NAPI(napi_create_function(env, "leadingDirective", NAPI_AUTO_LENGTH, leading_directive, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "leadingDirective", entry));
+  return exports;
+error:
+  napi_throw_error(env, NULL, "Unable to register the native compiler");
+  return NULL;
+}
+
+NAPI_MODULE(NODE_GYP_MODULE_NAME, init)

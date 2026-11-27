@@ -1,0 +1,7 @@
+Phase	Verdict	Fixture	Certification	Guard
+TS	Reject	Initial	Uncertified	Accepts
+TSX	Reject	Subsequent	Certified	Objects
+TS	Accept	Initial	Certified	Accepts
+TS	Accept	Subsequent	Certified	Objects
+JSX	Accept	Initial	Unreported	Unreported
+PassThrough	Accept	Subsequent	Unreported	Unreported

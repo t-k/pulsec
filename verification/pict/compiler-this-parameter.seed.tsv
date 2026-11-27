@@ -1,0 +1,5 @@
+Form	Following	Dialect	Type
+Function	Only	TS	Annotated
+Method	Variable	TSX	Bare
+Expression	Default	TS	Bare
+Expression	Only	TSX	Bare
