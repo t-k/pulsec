@@ -1,0 +1,6 @@
+{
+  "include": ["proof/fstar"],
+  "fstarArgs": ["--warn_error -288"],
+  "z3rlimit": 20,
+  "proofOnly": true
+}

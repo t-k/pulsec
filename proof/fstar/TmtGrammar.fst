@@ -54,3 +54,51 @@ let in_class (cls:byte_class) (ch:U8.t) : bool =
   | Identifier -> identifier_continue ch
   | DecimalDigits -> decimal_digit ch
   | HorizontalSpace -> horizontal_space ch
+
+// Specification lemmas pinning byte classification and comparison operator encoding.
+// Erased completely at KaRaMeL extraction (zero impact on generated C).
+let boundary_spec (first second: U8.t)
+  : Lemma (ensures
+      (boundary first second == 1ul <==> (U8.v first == 60 /\ U8.v second <> 61)) /\
+      (boundary first second == 2ul <==> (U8.v first == 60 /\ U8.v second == 61)) /\
+      (boundary first second == 3ul <==> (U8.v first == 62 /\ U8.v second <> 61)) /\
+      (boundary first second == 4ul <==> (U8.v first == 62 /\ U8.v second == 61)) /\
+      (boundary first second == 0ul <==> (U8.v first <> 60 /\ U8.v first <> 62)))
+  = ()
+
+let flip_spec (operator: U32.t)
+  : Lemma (ensures
+      (U32.v operator == 1 ==> flip operator == 2ul) /\
+      (U32.v operator == 2 ==> flip operator == 1ul) /\
+      (U32.v operator == 3 ==> flip operator == 4ul) /\
+      (U32.v operator == 4 ==> flip operator == 3ul) /\
+      ((U32.v operator == 0 \/ U32.v operator > 4) ==> flip operator == 0ul))
+  = ()
+
+let identifier_start_spec (ch: U8.t)
+  : Lemma (ensures identifier_start ch <==>
+      ((65 <= U8.v ch /\ U8.v ch <= 90) \/
+       (97 <= U8.v ch /\ U8.v ch <= 122) \/
+       U8.v ch == 36 \/ U8.v ch == 95))
+  = ()
+
+let decimal_digit_spec (ch: U8.t)
+  : Lemma (ensures decimal_digit ch <==> (48 <= U8.v ch /\ U8.v ch <= 57))
+  = ()
+
+let identifier_continue_spec (ch: U8.t)
+  : Lemma (ensures identifier_continue ch <==>
+      ((65 <= U8.v ch /\ U8.v ch <= 90) \/
+       (97 <= U8.v ch /\ U8.v ch <= 122) \/
+       (48 <= U8.v ch /\ U8.v ch <= 57) \/
+       U8.v ch == 36 \/ U8.v ch == 95))
+  = ()
+
+let horizontal_space_spec (ch: U8.t)
+  : Lemma (ensures horizontal_space ch <==> (U8.v ch == 32 \/ U8.v ch == 9))
+  = ()
+
+let whitespace_spec (ch: U8.t)
+  : Lemma (ensures whitespace ch <==>
+      (U8.v ch == 32 \/ U8.v ch == 9 \/ U8.v ch == 10 \/ U8.v ch == 13))
+  = ()

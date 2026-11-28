@@ -16,6 +16,14 @@ let byte_class (code:U8.t) : G.byte_class =
   if code = 0uy then G.Space else if code = 1uy then G.Identifier
   else if code = 2uy then G.DecimalDigits else G.HorizontalSpace
 
+let byte_class_spec (code:U8.t)
+  : Lemma (ensures
+      (U8.v code == 0 ==> byte_class code == G.Space) /\
+      (U8.v code == 1 ==> byte_class code == G.Identifier) /\
+      (U8.v code == 2 ==> byte_class code == G.DecimalDigits) /\
+      (U8.v code >= 3 ==> byte_class code == G.HorizontalSpace))
+  = ()
+
 let in_class (code byte:U8.t) : b:bool{b == G.in_class (byte_class code) byte} =
   if code = 0uy then G.whitespace byte
   else if code = 1uy then G.identifier_continue byte
