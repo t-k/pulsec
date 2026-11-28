@@ -3754,7 +3754,7 @@ test('F187 official spec suite push: Test262 99.99%, TS compiler/conformance 98.
     ['r58r2-yield-angle-ps-num.ts', 'function* g() { yield <any>\u2029123; }\nexport { g };\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    if (file === 'r58r2-enum-computed-shadow-outer.ts' || file === 'r58r2-bound-after-postinc-div.ts') {
+    if ((expectNativeNodeTransform && file === 'r58r2-enum-computed-shadow-outer.ts') || file === 'r58r2-bound-after-postinc-div.ts') {
       assert.notEqual(r.backend, 'typescript', file);
     }
   }
