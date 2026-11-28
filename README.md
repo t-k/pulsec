@@ -1,6 +1,10 @@
 # pulsec
 
-Fast native TypeScript, TSX, and JavaScript compiler for Node.js.
+[![CI](https://github.com/t-k/pulsec/actions/workflows/ci.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/pulsec)](https://www.npmjs.com/package/pulsec)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+Fast native TypeScript, TSX, and JavaScript compiler for Node.js, built around a **formally verified F\* / Pulse core parser** extracted to zero-dependency C11 via KaRaMeL.
 
 ## Install
 

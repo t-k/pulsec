@@ -1,7 +1,7 @@
 {
   "name": "pulsec",
   "version": "0.1.0",
-  "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified zero-false-positive emission.",
+  "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with a formally verified F*/Pulse core parser.",
   "keywords": [
     "typescript",
     "compiler",
@@ -10,6 +10,9 @@
     "jsx",
     "native",
     "fast",
+    "fstar",
+    "pulse",
+    "formal-verification",
     "source-map",
     "isolated-declarations"
   ],
