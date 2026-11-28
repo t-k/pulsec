@@ -130,7 +130,7 @@ function scanTypeEnd(text, pos, stops) {
 }
 
 // Scans to the end of a top-level statement (ending at `;` at depth 0, or closing `}` for blocks).
-function scanStmtEnd(text, pos) {
+function scanStmtEnd(text, pos, rejectComma = false) {
   let paren = 0, brace = 0, bracket = 0;
   for (let i = pos; i < text.length; i++) {
     const c = text[i];
@@ -178,6 +178,7 @@ function scanStmtEnd(text, pos) {
     else if (c === '[') bracket++;
     else if (c === ']') { if (bracket === 0) return -1; bracket--; }
     else if ((c === '\n' || c === '\r') && paren === 0 && brace === 0 && bracket === 0) return -1;
+    else if (rejectComma && c === ',' && paren === 0 && brace === 0 && bracket === 0) return -1;
     else if (c === ';' && paren === 0 && brace === 0 && bracket === 0) return i + 1;
   }
   return -1;
@@ -238,6 +239,8 @@ function formatParams(paramText) {
 }
 
 function emitNativeDts(source, file) {
+  // Decline `.tsx` so JSX text containing unescaped quotes/apostrophes cannot confuse JS string scanning.
+  if (/\.tsx$/i.test(file)) return null;
   if (/[^\x00-\x7f]/.test(source) || source.includes('@') || source.includes('\\u') || source.includes('///')) return null;
   // Validate full TypeScript/TSX syntax natively via Pulse before emitting declarations.
   const check = require('./compiler.cjs').compile(Buffer.from(source), { file });
@@ -325,11 +328,9 @@ function emitNativeDts(source, file) {
         const eqAt = scanTypeEnd(source, typeStart, new Set(['=', ';']));
         if (eqAt < 0 || source[eqAt] !== '=') return null;
         const typeStr = source.slice(typeStart, eqAt).trim();
-        if (!typeStr) return null;
-        const end = scanStmtEnd(source, eqAt + 1);
+        if (!typeStr || typeStr.includes('//')) return null;
+        const end = scanStmtEnd(source, eqAt + 1, true);
         if (end < 0) return null;
-        // Reject comma-separated multi-declarators.
-        if (/,/.test(source.slice(eqAt + 1, end).replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|"[^"]*"|'[^']*'/g, ''))) return null;
         exportedNames.add(name);
         decls.push(`export declare ${kw} ${name}: ${typeStr};`);
         pos = end;
@@ -348,7 +349,7 @@ function emitNativeDts(source, file) {
         for (const member of body.split(',')) {
           const mt = member.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '').trim();
           if (!mt) continue;
-          if (!/^[A-Za-z_$][\w$]*\s*=\s*(?:-?\d+|"[^"\\\n]*"|'[^'\\\n]*')$/.test(mt)) return null;
+          if (!/^[A-Za-z_$][\w$]*\s*=\s*(?:0|-?[1-9]\d*|"[^"\\\n]*"|'[^'\\\n]*')$/.test(mt)) return null;
         }
         exportedNames.add(em[2]);
         decls.push(`export declare ${em[1] ? 'const ' : ''}enum ${em[2]} ${source.slice(braceAt, bodyEnd)}`);
@@ -379,7 +380,7 @@ function emitNativeDts(source, file) {
         const braceAt = scanTypeEnd(source, retStart, new Set(['{', ';']));
         if (braceAt < 0 || source[braceAt] !== '{') return null;
         const retType = source.slice(retStart, braceAt).trim();
-        if (!retType) return null;
+        if (!retType || retType.includes('//')) return null;
         const bodyEnd = skipBalanced(source, braceAt, '{', '}');
         if (bodyEnd < 0) return null;
         exportedNames.add(fm[2]);
@@ -395,10 +396,8 @@ function emitNativeDts(source, file) {
     // 3. Non-exported top-level declarations (const/let/var/function): skip if unreferenced in emitted decls.
     const lvm = /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?![\w$])/.exec(source.slice(pos));
     if (lvm) {
-      const end = scanStmtEnd(source, pos);
+      const end = scanStmtEnd(source, pos, true);
       if (end < 0) return null;
-      // Decline comma-separated multi-declarators so secondary bindings cannot be dropped.
-      if (/,/.test(source.slice(pos + lvm[0].length, end).replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}|"[^"]*"|'[^']*'/g, ''))) return null;
       localNames.add(lvm[1]);
       pos = end;
       continue;
@@ -419,24 +418,30 @@ function emitNativeDts(source, file) {
 
   if (!hasExport) return null;
   const body = decls.join('\n');
-  // If any skipped local name is referenced in emitted declarations, decline to TypeScript.
+  // If any skipped local value name appears anywhere in emitted declarations (including merged type-only exports),
+  // decline to TypeScript so `typeof Name` or shadowing cannot emit broken declarations.
   for (const name of localNames) {
-    if (!exportedNames.has(name) && new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(body)) {
+    if (new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(body)) {
       return null;
     }
   }
 
-  // Keep only imports whose bindings are referenced in the emitted declarations; decline if a type parameter shadows an import.
+  // Keep only imports whose bindings are referenced in the emitted declarations; decline if a name appears
+  // in a shadowed generic parameter, property/parameter key (`name:`), string literal, or comment.
   const keptImports = [];
   for (const imp of imports) {
     const used = [];
     for (const it of imp.items) {
       const esc = it.local.replace(/\$/g, '\\$');
-      if (new RegExp(`<[^>]*\\b${esc}(?![\\w$])`).test(body) &&
-          new RegExp(`\\b(?:interface|type|function)\\s+[A-Za-z_$][\\w$]*\\s*<[^>]*${esc}(?![\\w$])`).test(body)) {
-        return null;
+      if (new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`).test(body)) {
+        if (new RegExp(`<[^>]*\\b${esc}(?![\\w$])`).test(body) ||
+            new RegExp(`(?<![\\w$.])${esc}\\s*\\??\\s*:`).test(body) ||
+            body.includes('//') || body.includes('/*') ||
+            new RegExp(`["'][^"'\\n]*\\b${esc}\\b[^"'\\n]*["']`).test(body)) {
+          return null;
+        }
+        used.push(it);
       }
-      if (new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`).test(body)) used.push(it);
     }
     if (used.length === 0) continue;
     keptImports.push(`import ${imp.isType ? 'type ' : ''}{ ${used.map(u => u.raw).join(', ')} } from ${imp.spec};`);
@@ -446,12 +451,13 @@ function emitNativeDts(source, file) {
   return parts.join('\n') + '\n';
 }
 
+const { types: utilTypes } = require('node:util');
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function emitDeclaration(input, options) {
   const opts = options && typeof options === 'object' ? options : {};
   const file = opts.file ?? 'input.ts';
-  if (typeof file !== 'string' || !/\.[cm]?tsx?$/i.test(file) || /\.d\.[cm]?ts$/i.test(file)) {
+  if (typeof file !== 'string' || !/\.(?:[cm]?ts|tsx)$/i.test(file) || /\.d\.(?:[cm]?ts|tsx)$/i.test(file)) {
     throw new TypeError('emitDeclaration requires a non-declaration TypeScript filename');
   }
   let source;
@@ -465,8 +471,9 @@ function emitDeclaration(input, options) {
     }
     source = input;
   } else if (input instanceof Uint8Array) {
+    const view = utilTypes.isSharedArrayBuffer(input.buffer) ? Uint8Array.from(input) : input;
     try {
-      source = utf8Decoder.decode(input);
+      source = utf8Decoder.decode(view);
     } catch {
       return {
         backend: 'input',

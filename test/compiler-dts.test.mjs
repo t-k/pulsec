@@ -82,6 +82,12 @@ test('emitDeclaration falls back to TypeScript when inference, classes, or unsup
     ['export const a: RegExp = /"/; export const hidden: number = 1; export const b: RegExp = /"/;\n'],
     ['export function f(): RegExp { return /"/; } export function hidden(): number { return 1; } export function g(): RegExp { return /"/; }\n'],
     ['export enum Flag { A, B }\n'],
+    ['export const a: any = f(")"), b: any = g("(");\n'],
+    ['const Foo: number = 1;\nexport type Foo = string;\nexport const x: typeof Foo = 2;\n'],
+    ['export function C(): any { return <div>don\'t</div>; } export function D(): number { // \'\nreturn 1; }\n', 'a.tsx'],
+    ['export function f(a: number): number // note\n{ return 1; }\n'],
+    ['export enum Zero { A = -0 }\n'],
+    ['import type { X } from "./x";\nexport const fn: (X: number) => void = () => {};\n'],
   ]) {
     const r = emitDeclaration(src, { file });
     assert.equal(r.backend, 'typescript', src);
@@ -109,4 +115,14 @@ test('emitDeclaration accepts Uint8Array and rejects invalid UTF-8 with INVALID_
   assert.equal(loneSurrogate.backend, 'input');
   assert.equal(loneSurrogate.code, null);
   assert.equal(loneSurrogate.diagnostics[0].code, 'INVALID_ENCODING');
+
+  const sab = new SharedArrayBuffer(bytes.byteLength);
+  const sabView = new Uint8Array(sab);
+  sabView.set(bytes);
+  const sabOk = emitDeclaration(sabView, { file: 'mod.ts' });
+  assert.equal(sabOk.backend, 'native');
+  assert.equal(sabOk.code, 'export declare const n: number;\n');
+
+  assert.throws(() => emitDeclaration('export const x: number = 1;\n', { file: 'a.mtsx' }), TypeError);
+  assert.throws(() => emitDeclaration('export const x: number = 1;\n', { file: 'a.d.tsx' }), TypeError);
 });
