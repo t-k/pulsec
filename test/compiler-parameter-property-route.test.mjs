@@ -17,6 +17,15 @@ const parameters = {
 const extra = { Plain: '', Namespace: '\nexport namespace Extra { export const item = 42; }',
   Enum: '\nexport enum Extra { Item = 42 }' };
 
+const nodeTransformSupported = (() => {
+  try {
+    stripTypeScriptTypes('export {};', { mode: 'transform' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 for (const row of rows) {
   test('parameter property route ' + row.replaceAll('\t', ' '), () => {
     const [kind, parameter, other] = row.split('\t');
@@ -38,10 +47,13 @@ for (const row of rows) {
     try {
       const output = compile(source, { file: 'class.ts' });
       assert.ok(output.code, source);
+      assert.deepEqual(output.diagnostics, [], source);
       if (other === 'Plain' && kind === 'Base') {
-        assert.deepEqual(calls, ['transform']);
-        if (output.backend === 'node-transform') {
-          assert.equal(output.code, stripTypeScriptTypes(source, { mode: 'transform' }));
+        if (nodeTransformSupported) {
+          assert.deepEqual(calls, ['transform']);
+          if (output.backend === 'node-transform') {
+            assert.equal(output.code, stripTypeScriptTypes(source, { mode: 'transform' }));
+          }
         }
       } else if (other === 'Plain') {
         assert.equal(output.backend, 'typescript');

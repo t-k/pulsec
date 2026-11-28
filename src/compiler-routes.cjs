@@ -2,6 +2,7 @@
 
 let validUtf8;
 let types;
+let _nodeTransformSupported;
 function optionalAddon(specifier, allowIncompatible = false) {
   const addon = { exports: {} };
   try {
@@ -1136,7 +1137,7 @@ function hasStaticPrototypeMember(source) {
 function eraseModule(addon, source, file, format, parameterProperty) {
   if (hasEscapedKeyword(source, false) || hasNbspOutsideStrings(source) || hasTsRejectsInNodeStrip(source) || (source.includes('await') && /(?:^|[;\r\n{])[ \t]*await[ \t]*;/.test(source))) return null;
   const work = normalizeAmbientModules(source);
-  const transformAllowed = () => !/\benum\b|\bnamespace\b(?![ \t]*:)/.test(work);
+  const transformAllowed = () => _nodeTransformSupported !== false && !/\benum\b|\bnamespace\b(?![ \t]*:)/.test(work);
   const directTransform = parameterProperty && transformAllowed();
   let result = directTransform ? null : strip(work, file);
   const diagnostic = result?.diagnostics[0];
@@ -1147,6 +1148,7 @@ function eraseModule(addon, source, file, format, parameterProperty) {
       const code = require('node:module').stripTypeScriptTypes(work, { mode: 'transform' });
       result = { backend: 'node-transform', code, sourceMap: null, diagnostics: [] };
     } catch (error) {
+      if (error.code === 'ERR_INVALID_ARG_VALUE') _nodeTransformSupported = false;
       if (!['ERR_INVALID_ARG_VALUE', 'ERR_INVALID_TYPESCRIPT_SYNTAX', 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX', 'ERR_INTERNAL_ASSERTION'].includes(error.code)) throw error;
     }
   }

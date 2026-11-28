@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
 import { denseCases } from '../scripts/generate-compiler-validation-cases.mjs';
 import { compile } from '../src/compiler.mjs';
 
 const ts = createRequire(import.meta.url)('typescript');
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+const nodeTransformSupported = (() => {
+  try {
+    stripTypeScriptTypes('export {};', { mode: 'transform' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const expectNativeNodeTransform = nodeMajor >= 24 && nodeTransformSupported;
 
 function reference(source, file) {
   const result = ts.transpileModule(source, { fileName: file, reportDiagnostics: true, compilerOptions: {
@@ -3432,7 +3442,7 @@ test('F170 TypeScript lowering: legacy module, CJS equals, ambient blocks, TSX p
     ['override-order.ts', 'class A { override static x = 1; }\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    if (Number(process.versions.node.split('.')[0]) >= 24) {
+    if (expectNativeNodeTransform) {
       assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
     }
   }
@@ -3558,7 +3568,7 @@ test('F181 official spec suite push: Test262 99.96%, TS compiler/conformance 98.
     ['f181-empty-type-alias-mod.ts', 'export type A = {}\ntype A = {}\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
+    if (expectNativeNodeTransform) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
   }
   for (const [file, source] of [
     ['f181-bad-for-let-semi.ts', 'var let;\nfor (let = 3; ; ) break;\nexport {};\n'],
@@ -3622,7 +3632,7 @@ test('F184 official spec suite push: Test262 99.98%, TS compiler/conformance 98.
     ['f184-leading-multi-slash.ts', 'interface A { x: number }\n////////\ndeclare const a: A;\nconsole.log(a);\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
+    if (expectNativeNodeTransform) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
   }
   // AST-exactness guards (must match TS even if falling back)
   for (const [file, source] of [
@@ -3698,7 +3708,7 @@ test('F187 official spec suite push: Test262 99.99%, TS compiler/conformance 98.
     ['f187-using-module.ts', 'using d1 = { [Symbol.dispose]() {} };\nexport {};\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
+    if (expectNativeNodeTransform) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
   }
   // Negative rejections:
   for (const [file, source] of [
@@ -3780,7 +3790,7 @@ test('F190 official spec suite push: ALL 3 suites >= 99.0% (Test262 99.99%, TS c
     ['f190-decl-internal-aliases.ts', 'module m { export class c {} } module m2 { export import x = m.c; export var d = new x(); }\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
+    if (expectNativeNodeTransform) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
   }
   // Round 59 review regressions (gpt-6.1-terra + gpt-6.2-sol): runtime parity & error preservation
   const runJs = code => {
@@ -3836,7 +3846,7 @@ test('F193 official spec suite push: TS compiler 99.19%, TS conformance 99.19%, 
     ['f193-ns-param-prop-shadow.ts', 'module A { export var x = 1; export class P { constructor(public x: number) { console.log(x); } } }\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    if (!file.includes('param-prop-shadow')) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
+    if (expectNativeNodeTransform && !file.includes('param-prop-shadow')) assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
   }
   // Round 60 review regressions (gpt-6.1-terra + gpt-6.2-sol): runtime parity & syntax-error preservation
   const runGlobal = code => {
@@ -3891,7 +3901,7 @@ test('F196 official spec suite push: AST-exact ceiling push (0 FP)', () => {
     ['f196-trailing-comma-var-eof.ts', 'var a,\n'],
   ]) {
     const r = sameAsTypeScript(source, file);
-    if (Number(process.versions.node.split('.')[0]) >= 24) {
+    if (expectNativeNodeTransform) {
       assert.notEqual(r.backend, 'typescript', `${file}: ${source}`);
     }
   }
