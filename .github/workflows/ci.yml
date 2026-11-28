@@ -5,8 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -17,12 +27,14 @@ jobs:
             node: '24'
           - os: macos-15
             node: '24'
-    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
+          package-manager-cache: false
       - run: npm install
       - run: npm test
       - name: Typecheck public declarations (ESM & CJS)
@@ -38,7 +50,7 @@ jobs:
             cd "$tmp"
             npm init -y >/dev/null
             npm install "./$tarball"
-            node --input-type=module -e "import { compile, emitDeclaration } from 'pulsec'; const r = compile('export const add = (a: number, b: number): number => a + b;\n', { file: 'math.ts', sourceMap: true }); if (r.backend !== 'pulse' || !r.code || !r.sourceMap) process.exit(1); const d = emitDeclaration('export const version: string = \"0.1.0\";\n', { file: 'version.ts' }); if (d.backend !== 'native' || !d.code) process.exit(1);"
+            node --input-type=module -e "import { compile, emitDeclaration } from 'pulsec'; const r = compile('export const add = (a: number, b: number): number => a + b;\n', { file: 'math.ts', sourceMap: true }); if (r.backend !== 'pulse' || !r.code || !r.sourceMap) process.exit(1); const d = emitDeclaration('export const version: string = \"0.1.0\";\n', { file: 'version.ts' }); if (d.backend !== 'native' || !d.code) process.exit(1); const fb = emitDeclaration('export class C { x: number = 1; }\n', { file: 'c.ts' }); if (fb.code !== null || fb.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') process.exit(1);"
             node -e "const { compile } = require('pulsec'); const r = compile('export const x: number = 1;\n', { file: 'a.ts' }); if (r.backend !== 'pulse' || !r.code) process.exit(1);"
             printf 'export const x: number = 1;\n' | npx --no-install pulsec --file stdin.ts --source-map - >/dev/null
           )
