@@ -22,7 +22,9 @@ export type CompileJsx = 'automatic' | 'classic' | 'preserve';
 export type CompileBackend =
   | 'pulse'
   | 'javascript'
-  | 'node'
+  | 'node-strip'
+  | 'node-transform'
+  | 'pulse+node-strip'
   | 'typescript'
   | 'input';
 
@@ -37,14 +39,12 @@ export interface CompileOptions {
   module?: CompileModule;
   /** JSX emit mode. Defaults to `'automatic'`. */
   jsx?: CompileJsx;
-  /** Emit a V3 source map JSON string when `true`. Defaults to `false`. */
+  /** Emit a V3 source map object when `true`. Defaults to `false`. */
   sourceMap?: boolean;
   /** Enable legacy TypeScript experimental decorators. */
   experimentalDecorators?: boolean;
   /** Emit decorator design-time metadata (requires `experimentalDecorators`). */
   emitDecoratorMetadata?: boolean;
-  /** Import helper functions from `tslib` instead of inlining them. */
-  importHelpers?: boolean;
 }
 
 export interface CompileDiagnostic {
@@ -91,7 +91,7 @@ export function compile(input: string | Uint8Array, options?: CompileOptions): C
 
 /**
  * Emit `.d.ts` declaration output for isolated-declarations-compatible TypeScript modules,
- * falling back to TypeScript's `transpileDeclaration` when full inference is required.
+ * falling back to TypeScript's `transpileDeclaration` (`isolatedDeclarations: true`) when needed.
  */
 export function emitDeclaration(
   input: string | Uint8Array,

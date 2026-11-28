@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-fstar=${FSTAR_EXE:-docs.local/toolchains/fstar/bin/fstar.exe}
-krml=${KARAMEL_EXE:-docs.local/toolchains/fstar/bin/krml}
+fstar=${FSTAR_EXE:-$(command -v fstar.exe 2>/dev/null || echo docs.local/toolchains/fstar/bin/fstar.exe)}
+krml=${KARAMEL_EXE:-$(command -v krml 2>/dev/null || echo docs.local/toolchains/fstar/bin/krml)}
 cache=build/compiler-proof
 mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")

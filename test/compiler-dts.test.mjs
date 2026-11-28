@@ -9,7 +9,7 @@ function astShape(code) {
   const walk = node => {
     const out = [ts.SyntaxKind[node.kind]];
     if (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) out.push(node.text);
-    node.forEachChild(child => out.push(walk(child)));
+    node.forEachChild(child => { out.push(walk(child)); });
     return out;
   };
   return walk(sf);
@@ -78,9 +78,35 @@ test('emitDeclaration falls back to TypeScript when inference, classes, or unsup
     ['export const x: number = <number>1;\n', 'a.tsx', true],
     ['/// <reference types="node" preserve="true" />\nexport const x: number = 1;\n'],
     ['import type { T } from "./x";\nexport interface Box<T> { item: T; }\n'],
+    ['export const x: number = 1 // first\nexport const y: number = 2;\n'],
+    ['export const a: RegExp = /"/; export const hidden: number = 1; export const b: RegExp = /"/;\n'],
+    ['export function f(): RegExp { return /"/; } export function hidden(): number { return 1; } export function g(): RegExp { return /"/; }\n'],
+    ['export enum Flag { A, B }\n'],
   ]) {
     const r = emitDeclaration(src, { file });
     assert.equal(r.backend, 'typescript', src);
     if (expectDiag) assert.ok(r.diagnostics.length > 0, src);
+    else {
+      const ref = ts.transpileDeclaration(src, { fileName: file, reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+      assert.deepEqual(astShape(r.code), astShape(ref.outputText), src);
+    }
   }
+});
+
+test('emitDeclaration accepts Uint8Array and rejects invalid UTF-8 with INVALID_ENCODING', () => {
+  const bytes = new TextEncoder().encode('export const n: number = 42;\n');
+  const ok = emitDeclaration(bytes, { file: 'mod.ts' });
+  assert.equal(ok.backend, 'native');
+  assert.equal(ok.code, 'export declare const n: number;\n');
+
+  const badBytes = new Uint8Array([0x65, 0x78, 0xff, 0xfe]);
+  const err = emitDeclaration(badBytes, { file: 'mod.ts' });
+  assert.equal(err.backend, 'input');
+  assert.equal(err.code, null);
+  assert.equal(err.diagnostics[0].code, 'INVALID_ENCODING');
+
+  const loneSurrogate = emitDeclaration('export const s: string = "\ud800";\n', { file: 'mod.ts' });
+  assert.equal(loneSurrogate.backend, 'input');
+  assert.equal(loneSurrogate.code, null);
+  assert.equal(loneSurrogate.diagnostics[0].code, 'INVALID_ENCODING');
 });

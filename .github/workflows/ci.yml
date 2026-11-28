@@ -24,5 +24,21 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm install
-      - run: npm run build
       - run: npm test
+      - name: Typecheck public declarations (ESM & CJS)
+        run: |
+          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts
+      - name: Smoke-test packed tarball without optional typescript peer
+        run: |
+          tarball=$(npm pack --quiet)
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp" "$tarball"' EXIT
+          cp "$tarball" "$tmp/"
+          (
+            cd "$tmp"
+            npm init -y >/dev/null
+            npm install "./$tarball"
+            node --input-type=module -e "import { compile, emitDeclaration } from 'pulsec'; const r = compile('export const add = (a: number, b: number): number => a + b;\n', { file: 'math.ts', sourceMap: true }); if (r.backend !== 'pulse' || !r.code || !r.sourceMap) process.exit(1); const d = emitDeclaration('export const version: string = \"0.1.0\";\n', { file: 'version.ts' }); if (d.backend !== 'native' || !d.code) process.exit(1);"
+            node -e "const { compile } = require('pulsec'); const r = compile('export const x: number = 1;\n', { file: 'a.ts' }); if (r.backend !== 'pulse' || !r.code) process.exit(1);"
+            printf 'export const x: number = 1;\n' | npx --no-install pulsec --file stdin.ts --source-map - >/dev/null
+          )

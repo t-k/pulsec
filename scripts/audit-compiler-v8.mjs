@@ -77,7 +77,7 @@ export function summarizeValidation(trace, cases, options = {}) {
 async function runWorker(cases, instrumented) {
   if (instrumented) {
     for (const { audit } of addons) {
-      assert.ok(existsSync(audit), 'Build the audit addons with npm run build:compiler -- --audit-v8');
+      assert.ok(existsSync(audit), 'Build the audit addons with npm run build:audit');
     }
     const dlopen = process.dlopen;
     process.dlopen = (module, filename, ...flags) => {

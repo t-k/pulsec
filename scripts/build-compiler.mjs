@@ -10,19 +10,21 @@ const { values } = parseArgs({ options: {
   'audit-v8': { type: 'boolean' },
   'pgo': { type: 'boolean' },
 } });
-const usePgo = values.pgo || process.env.TMT_PGO === '1';
+const usePgo = values.pgo || process.env.PULSEC_PGO === '1' || process.env.TMT_PGO === '1';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const output = resolve(root, values['audit-v8'] ? 'build/compiler-v8-audit' : 'build');
 const auditFlags = values['audit-v8'] ? ['-DTMT_AUDIT_V8'] : [];
 const headers = [
+  process.env.PULSEC_NODE_INCLUDE,
   process.env.TMT_NODE_INCLUDE,
+  process.env.npm_config_nodedir && resolve(process.env.npm_config_nodedir, 'include/node'),
   resolve(dirname(process.execPath), '../include/node'),
   '/opt/homebrew/include/node',
   '/usr/local/include/node',
   '/usr/include/node',
 ].find(path => path && existsSync(resolve(path, 'node_api.h')));
-if (!headers) throw new Error('Set TMT_NODE_INCLUDE to the directory containing node_api.h');
+if (!headers) throw new Error('Set PULSEC_NODE_INCLUDE (or npm_config_nodedir) to the directory containing node_api.h');
 
 const macOS = process.platform === 'darwin';
 const compiler = process.env.CC ?? (macOS ? '/usr/bin/clang' : 'cc');
@@ -129,7 +131,9 @@ try {
     const jsArgs = [...validatorSources, ...shared, '-DTMT_JAVASCRIPT_ADDON',
       ...jsIncFlags, ...jsPgoArgs, finalFsObj, '-o', resolve(scratch, javascript)];
     const builtLto = spawnSync(cpp, ['-flto', ...jsArgs], { cwd: root, encoding: 'utf8' });
-    const built = builtLto.status === 0 ? builtLto : spawnSync(cpp, jsArgs, { cwd: root, encoding: 'utf8' });
+    const jsFallbackArgs = [...validatorSources, ...shared, '-DTMT_JAVASCRIPT_ADDON',
+      ...jsIncFlags, fastStripObj, '-o', resolve(scratch, javascript)];
+    const built = builtLto.status === 0 ? builtLto : spawnSync(cpp, jsFallbackArgs, { cwd: root, encoding: 'utf8' });
     if (built.status !== 0) throw new Error(built.stderr || built.error?.message);
     binaries.push(javascript);
   }

@@ -26,7 +26,7 @@ function loadDirectAddon() {
 
 let fullAddon;
 function loadModuleAddon() {
-  if (fullAddon === undefined) fullAddon = optionalAddon('../build/compiler-module.node');
+  if (fullAddon === undefined) fullAddon = optionalAddon('../build/compiler-module.node', true);
   return fullAddon;
 }
 let javascriptAddon;
@@ -784,7 +784,8 @@ function verifyRuntimeExports(result, file, addon, bytes) {
   if (!/\bexport(?:\s|\/\*[^]*?\*\/|\/\/[^\r\n\u2028\u2029]*)*\{/.test(result.code)) return result;
   const buf = bytes ?? Buffer.from(result.code);
   const checker = addon ?? loadModuleAddon();
-  if (buf.length <= 1048576 && !checker?.unboundExport?.(buf)) return result;
+  const hasChecker = typeof checker?.unboundExport === 'function';
+  if (buf.length <= 1048576 && hasChecker && !checker.unboundExport(buf)) return result;
   // Skip Pulse's unboundExport rejection (and oversized >1MiB fallback) when every `export { ... }` is
   // either empty (`export {}`) or a re-export (`export { ... } from "..."`), since neither can reference
   // an unbound local binding. Use the regex/template-aware tokenizer so `//` inside regexes or templates
@@ -810,8 +811,8 @@ function verifyRuntimeExports(result, file, addon, bytes) {
     }
     if (!hasLocalNonEmptyExport) return result;
   }
-  if (buf.length > 1048576) {
-    if (result.backend === 'typescript') return result;
+  if (buf.length > 1048576 || !hasChecker) {
+    if (buf.length > 1048576 && result.backend === 'typescript') return result;
     const valid = javascriptTextValidator();
     if (valid && valid(result.code)) return result;
   }

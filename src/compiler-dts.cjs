@@ -8,7 +8,14 @@
 
 let tsModule;
 function loadTypeScript() {
-  return (tsModule ??= require('typescript'));
+  if (tsModule !== undefined) return tsModule;
+  try {
+    tsModule = require('typescript');
+    return tsModule;
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    return null;
+  }
 }
 
 function skipTrivia(text, pos) {
@@ -47,6 +54,7 @@ function skipBalanced(text, pos, open, close) {
       i = end + 1;
       continue;
     }
+    if (c === '/') return -1;
     if (c === '"' || c === "'") {
       i++;
       while (i < text.length && text[i] !== c) {
@@ -95,6 +103,7 @@ function scanTypeEnd(text, pos, stops) {
       i = end + 1;
       continue;
     }
+    if (c === '/') return -1;
     if (c === '"' || c === "'") {
       i++;
       while (i < text.length && text[i] !== c) {
@@ -126,6 +135,7 @@ function scanStmtEnd(text, pos) {
   for (let i = pos; i < text.length; i++) {
     const c = text[i];
     if (c === '/' && text[i + 1] === '/') {
+      if (paren === 0 && brace === 0 && bracket === 0) return -1;
       i += 2;
       while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
       continue;
@@ -136,6 +146,8 @@ function scanStmtEnd(text, pos) {
       i = end + 1;
       continue;
     }
+    if (c === '/') return -1;
+    if (c === '/') return -1;
     if (c === '"' || c === "'") {
       i++;
       while (i < text.length && text[i] !== c) {
@@ -296,8 +308,8 @@ function emitNativeDts(source, file) {
         const nm = /^interface\s+([A-Za-z_$][\w$]*)/.exec(source.slice(p));
         if (!nm) return null;
         exportedNames.add(nm[1]);
-        const braceAt = source.indexOf('{', p);
-        if (braceAt < 0) return null;
+        const braceAt = scanTypeEnd(source, p + nm[0].length, new Set(['{']));
+        if (braceAt < 0 || source[braceAt] !== '{') return null;
         const bodyEnd = skipBalanced(source, braceAt, '{', '}');
         if (bodyEnd < 0) return null;
         decls.push(source.slice(pos, bodyEnd).trim());
@@ -331,11 +343,12 @@ function emitNativeDts(source, file) {
         const bodyEnd = skipBalanced(source, braceAt, '{', '}');
         if (bodyEnd < 0) return null;
         const body = source.slice(braceAt + 1, bodyEnd - 1);
-        // Only handle simple literal or auto-incremented enum members.
+        // Only handle enums whose members all carry explicit literal initializers (implicit auto-incremented
+        // members need `= 0, = 1` synthesized in `.d.ts` output and fall back to TypeScript).
         for (const member of body.split(',')) {
           const mt = member.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '').trim();
           if (!mt) continue;
-          if (!/^[A-Za-z_$][\w$]*(?:\s*=\s*(?:-?\d+|"[^"\\\n]*"|'[^'\\\n]*'))?$/.test(mt)) return null;
+          if (!/^[A-Za-z_$][\w$]*\s*=\s*(?:-?\d+|"[^"\\\n]*"|'[^'\\\n]*')$/.test(mt)) return null;
         }
         exportedNames.add(em[2]);
         decls.push(`export declare ${em[1] ? 'const ' : ''}enum ${em[2]} ${source.slice(braceAt, bodyEnd)}`);
@@ -433,13 +446,37 @@ function emitNativeDts(source, file) {
   return parts.join('\n') + '\n';
 }
 
-function emitDeclaration(input, options = {}) {
-  const file = options.file ?? 'input.ts';
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function emitDeclaration(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const file = opts.file ?? 'input.ts';
   if (typeof file !== 'string' || !/\.[cm]?tsx?$/i.test(file) || /\.d\.[cm]?ts$/i.test(file)) {
     throw new TypeError('emitDeclaration requires a non-declaration TypeScript filename');
   }
-  const source = Buffer.isBuffer(input) ? input.toString('utf8') : typeof input === 'string' ? input : null;
-  if (source === null) throw new TypeError('Expected a string or Buffer');
+  let source;
+  if (typeof input === 'string') {
+    if (!input.isWellFormed()) {
+      return {
+        backend: 'input',
+        code: null,
+        diagnostics: [{ file, code: 'INVALID_ENCODING', severity: 'error', message: 'Input contains lone surrogates', start: 0, end: 0 }],
+      };
+    }
+    source = input;
+  } else if (input instanceof Uint8Array) {
+    try {
+      source = utf8Decoder.decode(input);
+    } catch {
+      return {
+        backend: 'input',
+        code: null,
+        diagnostics: [{ file, code: 'INVALID_ENCODING', severity: 'error', message: 'Input is not valid UTF-8', start: 0, end: 0 }],
+      };
+    }
+  } else {
+    throw new TypeError('Expected a string or Uint8Array');
+  }
 
   const native = emitNativeDts(source, file);
   if (native !== null) {
@@ -447,6 +484,20 @@ function emitDeclaration(input, options = {}) {
   }
 
   const ts = loadTypeScript();
+  if (ts === null) {
+    return {
+      backend: 'typescript',
+      code: null,
+      diagnostics: [{
+        file,
+        code: 'TYPESCRIPT_REQUIRED',
+        severity: 'error',
+        message: 'This declaration requires the optional peer dependency "typescript". Install it with: npm install typescript',
+        start: 0,
+        end: 0,
+      }],
+    };
+  }
   const out = ts.transpileDeclaration(source, {
     fileName: file,
     reportDiagnostics: true,

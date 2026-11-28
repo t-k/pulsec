@@ -23,6 +23,10 @@
   "bugs": {
     "url": "https://github.com/t-k/pulsec/issues"
   },
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "type": "module",
   "bin": {
     "pulsec": "bin/pulsec.mjs"
@@ -32,14 +36,20 @@
   "types": "./index.d.ts",
   "exports": {
     ".": {
-      "types": "./index.d.ts",
-      "import": "./src/compiler.mjs",
-      "require": "./src/compiler.cjs"
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/compiler.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/compiler.cjs"
+      }
     }
   },
   "files": [
     "bin/pulsec.mjs",
     "index.d.ts",
+    "index.d.cts",
     "src/compiler.mjs",
     "src/compiler*.cjs",
     "src/compiler-commonjs-helpers.json",
@@ -54,10 +64,10 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "install": "node scripts/build-compiler.mjs",
     "build": "node scripts/build-compiler.mjs",
     "build:pgo": "node scripts/build-compiler.mjs --pgo",
     "build:audit": "node scripts/build-compiler.mjs --audit-v8",
-    "pretest": "npm run build",
     "test": "node --test test/compiler*.test.mjs",
     "verify:fstar": "sh scripts/verify-compiler.sh",
     "bench": "node scripts/bench-compiler.mjs"

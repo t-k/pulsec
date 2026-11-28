@@ -1,6 +1,6 @@
 # pulsec
 
-Fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified zero-false-positive emission.
+Fast native TypeScript, TSX, and JavaScript compiler for Node.js.
 
 ## Install
 
@@ -8,7 +8,9 @@ Fast native TypeScript, TSX, and JavaScript compiler for Node.js with certified 
 npm install pulsec
 ```
 
-`typescript` is an optional peer dependency (`>=5.9.3 <7`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for edge cases or non-isolated `.d.ts` inference.
+Installing `pulsec` compiles the native Node-API addons from source using your local C11/C++20 toolchain (macOS and Linux).
+
+`typescript` is an optional peer dependency (`>=5.9.3 <7`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed, `pulsec` returns a structured `TYPESCRIPT_REQUIRED` diagnostic instead of throwing.
 
 ## Usage
 
@@ -67,22 +69,21 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `sourceMap` | `boolean` | `false` | Emit a V3 source map object when `true`. |
 | `experimentalDecorators` | `boolean` | `false` | Enable legacy TypeScript experimental decorators. |
 | `emitDecoratorMetadata` | `boolean` | `false` | Emit design-time decorator metadata. |
-| `importHelpers` | `boolean` | `false` | Import emit helpers from `tslib` instead of inlining them. |
 
 ### `emitDeclaration(input, options?)`
 
-Emits `.d.ts` declarations for isolated-declarations-compatible TypeScript modules, falling back to TypeScript's `transpileDeclaration` when full type inference is required.
+Emits `.d.ts` declarations for `isolatedDeclarations`-compatible TypeScript modules natively, falling back to TypeScript's `transpileDeclaration` (`isolatedDeclarations: true`) for declarations outside the native fast path (such as classes or namespaces).
 
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
-- **Certified emission (`fpOnTsErr: 0`)**: Combines a formally verified F\*/KaRaMeL core parser with a strict fast path and V8 syntax validation audit.
-- **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `.d.ts` emission.
+- **Verified core parser & V8 audit**: Core byte classification, bounds-safe scanning, memory invariants, and termination are verified in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; handwritten fast-strip and lowering routes are audited against V8 syntax validation and the TypeScript conformance test suite.
+- **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `isolatedDeclarations` `.d.ts` emission.
 
 ## Requirements
 
 - Node.js `^22.18.0 || >=24.11.0`
-- C11 / C++20 compiler (`clang`/`clang++` on macOS, `cc`/`c++` on Linux) when building native addons from source
+- macOS or Linux with a C11 / C++20 compiler (`clang`/`clang++` on macOS, `cc`/`c++` on Linux)
 
 ## Development
 

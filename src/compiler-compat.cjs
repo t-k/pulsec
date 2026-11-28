@@ -33,7 +33,26 @@ function commonJsError(code, file) {
 }
 
 function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false }, verifyRuntimeExports, fail) {
-  const ts = require('typescript');
+  let ts;
+  try {
+    ts = require('typescript');
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    return fail('typescript', [{
+      file, code: 'TYPESCRIPT_REQUIRED', severity: 'error',
+      message: 'This input requires the optional peer dependency "typescript". Install it with: npm install typescript',
+      start: 0, end: 0,
+    }]);
+  }
+  const scriptTarget = target === 'esnext' ? ts.ScriptTarget.ESNext :
+    ts.ScriptTarget[target === 'es6' ? 'ES2015' : target.toUpperCase()];
+  if (scriptTarget === undefined) {
+    return fail('typescript', [{
+      file, code: 'UNSUPPORTED_TARGET', severity: 'error',
+      message: `Target "${target}" is not supported by the installed TypeScript ${ts.version}`,
+      start: 0, end: 0,
+    }]);
+  }
   const extraDiagnostics = [];
   const compilerFile = file.replace(/\.[cm]([jt]s)$/i, '.$1');
   let result;
@@ -43,7 +62,7 @@ function transform(source, { file, target, outputModule, jsx, sourceMap, experim
     reportDiagnostics: true,
     transformers: outputModule === 'esm' ? { before: [invalidModuleSyntax(ts, file, extraDiagnostics)] } : undefined,
     compilerOptions: {
-      target: target === 'esnext' ? ts.ScriptTarget.ESNext : ts.ScriptTarget[target === 'es6' ? 'ES2015' : target.toUpperCase()],
+      target: scriptTarget,
       module: { preserve: ts.ModuleKind.Preserve, esm: ts.ModuleKind.ESNext, cjs: ts.ModuleKind.CommonJS }[outputModule],
       jsx: { automatic: ts.JsxEmit.ReactJSX, classic: ts.JsxEmit.React, preserve: ts.JsxEmit.Preserve }[jsx],
       verbatimModuleSyntax: true,
