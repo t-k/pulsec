@@ -42,6 +42,7 @@ test('native calls do not initialize the general compatibility emitter', () => {
 test('missing native compiler binaries still use the regular resolver and compatibility emitter', () => {
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
     import assert from 'node:assert/strict';
+    import fs from 'node:fs';
     import { registerHooks } from 'node:module';
     const dlopen = process.dlopen;
     process.dlopen = (module, filename, ...flags) => {
@@ -50,6 +51,9 @@ test('missing native compiler binaries still use the regular resolver and compat
       }
       return dlopen(module, filename, ...flags);
     };
+    // The loader tells a missing binary from one that fails to load by the file's presence.
+    const exists = fs.existsSync;
+    fs.existsSync = path => !/compiler(?:-module)?\\.node$/.test(path) && exists(path);
     registerHooks({ resolve(specifier, context, next) {
       if (/compiler(?:-module)?\\.node$/.test(specifier)) {
         throw Object.assign(new Error(specifier), { code: 'MODULE_NOT_FOUND' });
