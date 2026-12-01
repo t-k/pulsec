@@ -12,7 +12,15 @@ Fast native TypeScript, TSX, and JavaScript compiler for Node.js, built around a
 npm install pulsec
 ```
 
-Installing `pulsec` compiles the native Node-API addons from source using your local C11/C++20 toolchain (macOS and Linux).
+`pulsec` installs prebuilt native addons for these systems, with no compiler and no install script needed:
+
+| System | Package |
+| --- | --- |
+| macOS 11+, Apple silicon / Intel | `@pulsec/darwin-arm64`, `@pulsec/darwin-x64` |
+| Linux, glibc 2.28+, arm64 / x64 | `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu` |
+| Linux, musl (Alpine), arm64 / x64 | `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl` |
+
+The matching package is an optional dependency that your package manager selects. Each one carries binaries for Node.js 22, 24 and 26. On any other system or Node.js release, the install script compiles the addons from source with your local C11/C++20 toolchain; `PULSEC_BUILD_FROM_SOURCE=1` asks for that build everywhere, and a build from source takes precedence over a prebuilt package.
 
 `typescript` is an optional peer dependency (`>=5.9.3 <7`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed, `pulsec` returns a structured `TYPESCRIPT_REQUIRED` diagnostic instead of throwing.
 
@@ -87,7 +95,7 @@ Emits `.d.ts` declarations for `isolatedDeclarations`-compatible TypeScript modu
 ## Requirements
 
 - Node.js `^22.18.0 || >=24.11.0`
-- macOS or Linux with a C11 / C++20 compiler (`clang`/`clang++` on macOS, `cc`/`c++` on Linux)
+- macOS or Linux. A C11 / C++20 compiler (`clang`/`clang++` on macOS, `cc`/`c++` on Linux) is needed only where no prebuilt package applies
 
 ## Development
 
@@ -97,11 +105,14 @@ npm run build       # or: npm run build:pgo
 npm test
 ```
 
+`npm run build:prebuilt` builds the platform package for the machine it runs on into `build/prebuilt/`. A release publishes every platform package and then the main package (`scripts/publish-prebuilt.mjs`); the version in `package.json`, `src/compiler.cjs` and `src/compiler-addon.cjs` must agree.
+
 - `native/compiler/` — Native C/C++ implementation (`fast-strip.c`, `lowering.c`, `addon.c`, `validate-js.cc`, `source-map.h`) and KaRaMeL-extracted parser (`generated/`).
 - `native/runtime/` — Runtime headers and SIMD scan helpers (`tmt_simd_scan.h`, `tmt_krml_runtime.h`).
 - `proof/fstar/` — F\* specifications and proofs for the core parser.
-- `src/` — ESM/CJS entrypoints, routing, CommonJS/downlevel/decorator lowering, and `.d.ts` emission.
+- `src/` — ESM/CJS entrypoints, native addon lookup, routing, CommonJS/downlevel/decorator lowering, and `.d.ts` emission.
 - `test/` — Conformance, PICT combinatorial, V8 audit, and reference tests.
+- `verification/` — PICT models and the TLA+ model of the release order.
 
 ## License
 

@@ -1,0 +1,79 @@
+name: Prebuilt packages
+
+# Builds one platform package per target and checks each as a user would install it. Called by CI on
+# every change and by the release, which publishes the artifacts these jobs upload.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+          - target: darwin-x64
+            os: macos-15-intel
+          # glibc 2.28 is the oldest that a supported Node.js release runs on.
+          - target: linux-x64-gnu
+            os: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
+          - target: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82
+          - target: linux-x64-musl
+            os: ubuntu-24.04
+            image: docker.io/library/node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+          - target: linux-arm64-musl
+            os: ubuntu-24.04-arm
+            image: docker.io/library/node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+    env:
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build on the runner
+        if: ${{ !matrix.image }}
+        run: node scripts/build-prebuilt.mjs
+      # The glibc image has no Node.js, so the runner's is mounted. The musl image brings its own.
+      - name: Build in the target's container
+        if: ${{ matrix.image }}
+        run: |
+          node_root=$(dirname "$(dirname "$(command -v node)")")
+          podman run --rm -v "$PWD:/work" -w /work -v "$node_root:/opt/runner-node:ro" "$IMAGE" sh -ec '
+            if command -v apk >/dev/null; then apk add --no-cache build-base; else PATH=/opt/runner-node/bin:$PATH; fi
+            node scripts/build-prebuilt.mjs'
+      - name: Check that the package is for this target
+        run: test -f "build/prebuilt/$TARGET/package.json"
+      - name: Pack the main package and this platform package as they are published
+        run: node scripts/publish-prebuilt.mjs --pack-only --target "$TARGET"
+      - name: Install and run on every supported Node.js ABI
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        run: node scripts/smoke-prebuilt.mjs build/publish/pulsec-*.tgz
+      # Official Node.js builds need glibc, so musl is checked in the Alpine image of each release.
+      - name: Install and run on every supported Node.js ABI (musl)
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        run: |
+          for version in 22.18.0 22 24.11.0 24 26.0.0 26; do
+            podman run --rm -v "$PWD:/work:ro" -w /work "docker.io/library/node:$version-alpine" \
+              sh -ec 'sh scripts/smoke-installed.sh build/publish/pulsec-*.tgz'
+          done
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: prebuilt-${{ matrix.target }}
+          path: build/prebuilt/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14

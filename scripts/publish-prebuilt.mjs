@@ -61,6 +61,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     // The directory that holds one built package directory per target.
     packages: { type: 'string' },
     'dry-run': { type: 'boolean' },
+    // Stage and pack the main package and one target's, print the two tarballs, and ask the registry nothing.
+    'pack-only': { type: 'boolean' },
+    target: { type: 'string' },
   } });
   const repository = fileURLToPath(new URL('..', import.meta.url));
   const root = JSON.parse(readFileSync(resolve(repository, 'package.json'), 'utf8'));
@@ -78,8 +81,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pack = directory => resolve(staging,
     JSON.parse(run(['pack', '--json', '--ignore-scripts', '--pack-destination', staging], directory))[0].filename);
 
+  const packed = values['pack-only'] ? targets.filter(target => target.name === values.target) : targets;
+  if (packed.length === 0) throw new Error(`--pack-only needs --target, one of ${targets.map(target => target.name).join(', ')}`);
   const tarballs = new Map();
-  for (const target of targets) {
+  for (const target of packed) {
     const staged = resolve(staging, target.name);
     stagePlatformPackage(target, root, resolve(packages, target.name), staged, repository);
     tarballs.set(packageName(target), pack(staged));
@@ -94,6 +99,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   rmSync(plain);
   writeFileSync(resolve(main, 'package.json'), JSON.stringify(publishedManifest(root), null, 2) + '\n');
   tarballs.set(root.name, pack(main));
+  if (values['pack-only']) {
+    for (const tarball of tarballs.values()) console.log(tarball);
+    process.exit(0);
+  }
 
   const local = new Map([...tarballs].map(([name, tarball]) => [name, tarballIntegrity(readFileSync(tarball))]));
   // A version the registry does not have is E404. Any other failure leaves the answer unknown.
