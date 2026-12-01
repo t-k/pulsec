@@ -8,6 +8,11 @@ function optionalAddon(name, allowIncompatible = false) {
     return require('./compiler-addon.cjs').openAddon(name);
   } catch (error) {
     if (error.code !== 'ERR_DLOPEN_FAILED') throw error;
+    // A binary that is installed and does not load is reported, unless the caller can do without it.
+    if (error.addonPath !== undefined) {
+      if (allowIncompatible) return null;
+      throw error;
+    }
   }
   try {
     return require('../build/' + name);

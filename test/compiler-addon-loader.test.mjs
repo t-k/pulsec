@@ -9,138 +9,157 @@ import { fileURLToPath } from 'node:url';
 import { addons, targets } from '../scripts/prebuilt-targets.mjs';
 
 const require = createRequire(import.meta.url);
-const { addonFile, createOpener, prebuiltPackages } = require('../src/compiler-addon.cjs');
+const { addonFile, createOpener, prebuiltPackage, version } = require('../src/compiler-addon.cjs');
 const rows = readFileSync(new URL('../verification/pict/compiler-addon-loader.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1).map(row => row.split('\t'));
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 const addonNames = { Direct: 'compiler.node', Module: 'compiler-module.node', Text: 'compiler-js.node' };
-// The package that holds the binary, and every package the loader may ask for, in its order.
 const platforms = {
-  Darwin: { platform: 'darwin', arch: 'arm64', holder: '@pulsec/darwin-arm64', asked: ['@pulsec/darwin-arm64'] },
-  LinuxGnu: { platform: 'linux', arch: 'x64', holder: '@pulsec/linux-x64-gnu',
-    asked: ['@pulsec/linux-x64-gnu', '@pulsec/linux-x64-musl'] },
-  LinuxMusl: { platform: 'linux', arch: 'arm64', holder: '@pulsec/linux-arm64-musl',
-    asked: ['@pulsec/linux-arm64-gnu', '@pulsec/linux-arm64-musl'] },
-  Win32: { platform: 'win32', arch: 'x64', holder: '@pulsec/win32-x64-msvc', asked: ['@pulsec/win32-x64-msvc'] },
-  Other: { platform: 'freebsd', arch: 'x64', holder: '@pulsec/freebsd-x64', asked: ['@pulsec/freebsd-x64'] },
+  Darwin: { platform: 'darwin', arch: 'arm64', musl: false, holder: '@pulsec/darwin-arm64' },
+  LinuxGnu: { platform: 'linux', arch: 'x64', musl: false, holder: '@pulsec/linux-x64-gnu' },
+  LinuxMusl: { platform: 'linux', arch: 'arm64', musl: true, holder: '@pulsec/linux-arm64-musl' },
+  Win32: { platform: 'win32', arch: 'x64', musl: false, holder: '@pulsec/win32-x64-msvc' },
+  Other: { platform: 'freebsd', arch: 'x64', musl: false, holder: '@pulsec/freebsd-x64' },
 };
 const directory = '/app/node_modules/pulsec/src';
 const hoistRoot = '/hoisted/node_modules/';
 
-function failure(code, path) {
-  return Object.assign(new Error(code + ' ' + path), { code, path });
-}
-
-// A file system of three kinds of path: loadable, present but not loadable, and absent.
+// A file system of three kinds of path: loadable, present but not loadable, and absent. dlopen gives
+// both failures the same code, as Node.js does, so only the file's presence tells them apart.
 function host(row, index) {
-  const [addon, platformName, beside, build, hoisted] = row;
-  const { platform, arch, holder, asked } = platforms[platformName];
+  const [addon, platformName, build, beside, hoisted] = row;
+  const { platform, arch, musl, holder } = platforms[platformName];
   const modules = ['127', '137', '147'][index % 3];
   const name = addonNames[addon];
-  const file = name === 'compiler.node' ? name : 'abi' + modules + '/' + name;
+  const file = version + '/' + (name === 'compiler.node' ? name : 'abi' + modules + '/' + name);
   const paths = {
-    beside: directory + '/../../' + holder + '/' + file,
     build: directory + '/../build/' + name,
+    beside: directory + '/../../' + holder + '/' + file,
     hoisted: hoistRoot + holder + '/' + file,
   };
-  const states = { [paths.beside]: beside, [paths.build]: build, [paths.hoisted]: hoisted };
+  const states = { [paths.build]: build, [paths.beside]: beside, [paths.hoisted]: hoisted };
   const opened = [];
+  let libcAsked = 0;
   const opener = createOpener({
     platform, arch, modules, directory,
     dlopen(addon, path) {
       opened.push(path);
-      if (states[path] !== 'Loads') throw failure('ERR_DLOPEN_FAILED', path);
+      if (states[path] !== 'Loads') {
+        throw Object.assign(new Error((states[path] ?? 'Missing') + ' ' + path), { code: 'ERR_DLOPEN_FAILED', at: path });
+      }
       addon.exports = { path };
     },
     resolve(specifier) {
-      if (hoisted === 'Missing' || specifier !== holder + '/package.json') throw failure('MODULE_NOT_FOUND', specifier);
+      if (hoisted === 'Missing' || specifier !== holder + '/package.json') {
+        throw Object.assign(new Error(specifier), { code: 'MODULE_NOT_FOUND' });
+      }
       return hoistRoot + specifier;
     },
+    exists: path => (states[path] ?? 'Missing') !== 'Missing',
+    musl() {
+      libcAsked++;
+      return musl;
+    },
   });
-  const besideOrder = asked.map(name => directory + '/../../' + name + '/' + file);
-  return { name, paths, opened, opener, besideOrder, beside, build, hoisted };
+  return { name, paths, states: { build, beside, hoisted }, opened, opener, platform, libcAsked: () => libcAsked };
 }
+
+const order = ['build', 'beside', 'hoisted'];
 
 for (const [index, row] of rows.entries()) {
   test('addon lookup: ' + row.join(' '), () => {
-    const { name, paths, opened, opener, besideOrder, beside, build, hoisted } = host(row, index);
-    const source = beside === 'Loads' ? 'beside' : build === 'Loads' ? 'build' : hoisted === 'Loads' ? 'hoisted' : null;
-    if (source === null) {
-      // The local build's failure is the one reported, whatever the platform packages did.
-      assert.throws(() => opener.openAddon(name), { code: 'ERR_DLOPEN_FAILED', path: paths.build });
-    } else {
+    const { name, paths, states, opened, opener, platform, libcAsked } = host(row, index);
+    const source = order.find(place => states[place] === 'Loads');
+    const broken = order.find(place => states[place] === 'Broken');
+    if (source !== undefined) {
       assert.deepEqual(opener.openAddon(name), { path: paths[source] });
+    } else if (broken !== undefined) {
+      // An installed binary that does not load is reported with its own failure and path.
+      assert.throws(() => opener.openAddon(name), { code: 'ERR_DLOPEN_FAILED', at: paths[broken], addonPath: paths[broken] });
+    } else {
+      // Nothing is installed: the absent local build stands for all, with no path to blame.
+      assert.throws(() => opener.openAddon(name), error => {
+        assert.equal(error.code, 'ERR_DLOPEN_FAILED');
+        assert.equal(error.at, paths.build);
+        assert.equal('addonPath' in error, false);
+        return true;
+      });
     }
-    // Platform packages beside this one come first, in libc order, then the local build, then the resolver.
+    // The local build comes first, then the platform package beside this one, then the resolver's.
     const expected = [];
-    for (const path of besideOrder) {
-      expected.push(path);
-      if (path === paths.beside && beside === 'Loads') break;
-    }
-    if (beside !== 'Loads') {
-      expected.push(paths.build);
-      if (build !== 'Loads' && hoisted !== 'Missing') expected.push(paths.hoisted);
+    for (const place of order) {
+      if (place === 'hoisted' && states.hoisted === 'Missing') break;
+      expected.push(paths[place]);
+      if (states[place] === 'Loads') break;
     }
     assert.deepEqual(opened, expected);
+    // The libc decides the package on Linux alone, and is asked for only when a package is needed.
+    assert.equal(libcAsked(), platform === 'linux' && states.build !== 'Loads' ? 1 : 0);
   });
 
   test('prebuilt lookup ignores the local build: ' + row.join(' '), () => {
-    const { name, paths, opened, opener, beside, hoisted } = host(row, index);
-    const source = beside === 'Loads' ? 'beside' : hoisted === 'Loads' ? 'hoisted' : null;
-    assert.deepEqual(opener.openPrebuilt(name), source === null ? undefined : { path: paths[source] });
+    const { name, paths, states, opened, opener } = host(row, index);
+    const source = order.slice(1).find(place => states[place] === 'Loads');
+    assert.deepEqual(opener.openPrebuilt(name), source === undefined ? undefined : { path: paths[source] });
     assert.equal(opened.includes(paths.build), false);
   });
 }
 
-test('every published target is a package the loader asks for on that platform', () => {
+test('every published target is the package the loader asks for on that system', () => {
   for (const target of targets) {
-    assert.ok(prebuiltPackages(target.os, target.cpu).includes('@pulsec/' + target.name), target.name);
-    assert.equal(target.name.endsWith('-musl'), target.libc === 'musl', target.name);
-    assert.equal(target.name.endsWith('-gnu'), target.libc === 'glibc', target.name);
+    assert.equal(prebuiltPackage(target.os, target.cpu, target.libc === 'musl'), '@pulsec/' + target.name);
   }
-  // glibc is the commoner libc, so its package is asked for first.
-  assert.deepEqual(prebuiltPackages('linux', 'x64'), ['@pulsec/linux-x64-gnu', '@pulsec/linux-x64-musl']);
-  assert.deepEqual(prebuiltPackages('darwin', 'arm64'), ['@pulsec/darwin-arm64']);
-  assert.deepEqual(prebuiltPackages('win32', 'arm64'), ['@pulsec/win32-arm64-msvc']);
+  assert.equal(prebuiltPackage('linux', 'x64', false), '@pulsec/linux-x64-gnu');
+  assert.equal(prebuiltPackage('linux', 'x64', true), '@pulsec/linux-x64-musl');
+  // The libc is a Linux matter.
+  assert.equal(prebuiltPackage('darwin', 'arm64', true), '@pulsec/darwin-arm64');
+  assert.equal(prebuiltPackage('win32', 'arm64', false), '@pulsec/win32-arm64-msvc');
 });
 
-test('only the addons that call V8 are per ABI', () => {
+test('binaries live under the release, and only the addons that call V8 under an ABI', () => {
   assert.deepEqual(addons.map(name => addonFile(name, '137')),
-    ['compiler.node', 'abi137/compiler-module.node', 'abi137/compiler-js.node']);
+    [version + '/compiler.node', version + '/abi137/compiler-module.node', version + '/abi137/compiler-js.node']);
 });
 
-test('a resolver failure of any kind moves on to the next package', () => {
-  const opened = [];
+test('the loaders name the release of the package they ship in', () => {
+  assert.equal(version, manifest.version);
+  const entry = readFileSync(new URL('../src/compiler.cjs', import.meta.url), 'utf8');
+  assert.deepEqual(/^const version = '([^']+)';$/m.exec(entry)?.[1], manifest.version);
+});
+
+test('a resolver failure of any kind leaves the platform package unfound', () => {
   const opener = createOpener({
     platform: 'linux', arch: 'x64', modules: '137', directory,
     dlopen(addon, path) {
-      opened.push(path);
-      if (!path.startsWith(hoistRoot)) throw failure('ERR_DLOPEN_FAILED', path);
-      addon.exports = { path };
+      throw Object.assign(new Error(path), { code: 'ERR_DLOPEN_FAILED' });
     },
-    resolve(specifier) {
-      if (specifier.includes('-gnu/')) throw new TypeError('resolver hook failed');
-      return hoistRoot + specifier;
+    resolve() {
+      throw new TypeError('resolver hook failed');
     },
+    exists: () => false,
+    musl: () => false,
   });
-  assert.deepEqual(opener.openAddon('compiler.node'), { path: hoistRoot + '@pulsec/linux-x64-musl/compiler.node' });
+  assert.equal(opener.openPrebuilt('compiler.node'), undefined);
+  assert.throws(() => opener.openAddon('compiler.node'), { code: 'ERR_DLOPEN_FAILED' });
 });
 
 // The remaining tests load real binaries from the layouts a package manager produces.
 const root = fileURLToPath(new URL('..', import.meta.url));
 const built = addons.every(name => existsSync(join(root, 'build', name)));
-const [hostPackage] = prebuiltPackages(process.platform, process.arch);
+const musl = process.platform === 'linux' && process.report.getReport().header.glibcVersionRuntime === undefined;
+const hostPackage = prebuiltPackage(process.platform, process.arch, musl);
 
 function installed(t, { hoisted }) {
   const base = mkdtempSync(join(tmpdir(), 'pulsec-layout-'));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const main = join(base, hoisted ? 'node_modules/consumer/node_modules/pulsec' : 'node_modules/pulsec');
   const platform = join(base, 'node_modules', hostPackage);
-  mkdirSync(join(platform, 'abi' + process.versions.modules), { recursive: true });
+  mkdirSync(join(platform, version, 'abi' + process.versions.modules), { recursive: true });
   mkdirSync(main, { recursive: true });
   cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
-  writeFileSync(join(platform, 'package.json'), JSON.stringify({ name: hostPackage, version: '0.0.0' }));
+  writeFileSync(join(platform, 'package.json'), JSON.stringify({ name: hostPackage, version }));
   for (const name of addons) {
     cpSync(join(root, 'build', name), join(platform, addonFile(name, process.versions.modules)));
   }
@@ -155,7 +174,7 @@ function run(main, program) {
 
 test('a platform package beside the main package serves every route without the lookup file or a local build', {
   // The entry asks for the glibc package itself. The musl one takes the lookup file.
-  skip: !built || process.platform === 'linux' && process.report?.getReport().header.glibcVersionRuntime === undefined,
+  skip: !built || musl,
 }, t => {
   const main = installed(t, { hoisted: false });
   const result = run(main, `
@@ -221,4 +240,123 @@ test('without a platform package or a local build the prebuilt lookup finds noth
     assert.equal(result.diagnostics[0].code, 'TYPESCRIPT_REQUIRED');
   `);
   assert.equal(result.status, 0, result.stderr);
+});
+
+// The addons a fresh process has open after a compile on each native route, as paths relative to `base`.
+const loadedAddons = `
+  const { compile } = await import('./src/compiler.mjs');
+  const { realpathSync } = await import('node:fs');
+  const outcomes = [
+    compile('export const answer: number = 42;').backend,
+    compile(Buffer.from('export const answer = 42;'), { file: 'a.mjs' }).backend,
+    compile('export enum State { Ready }', { file: 'a.ts', module: 'cjs' }).backend,
+  ];
+  const base = realpathSync(process.argv[1]) + '/';
+  const addons = process.report.getReport().sharedObjects.filter(path => path.endsWith('.node'))
+    .map(path => realpathSync(path).replace(base, '')).sort();
+  console.log(JSON.stringify({ outcomes, addons }));
+`;
+
+function layout(t) {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-layout-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const main = join(base, 'node_modules/pulsec');
+  mkdirSync(main, { recursive: true });
+  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'package.json'), join(main, 'package.json'));
+  // Puts the built addons, or files that are no addons, where a platform package of a release keeps them.
+  const place = (packageDirectory, release, { broken = false } = {}) => {
+    const directory = join(base, packageDirectory);
+    mkdirSync(join(directory, release, 'abi' + process.versions.modules), { recursive: true });
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: hostPackage, version: release }));
+    for (const name of addons) {
+      const file = join(directory, addonFile(name, process.versions.modules).replace(version, release));
+      if (broken) writeFileSync(file, 'not an addon');
+      else cpSync(join(root, 'build', name), file);
+    }
+  };
+  const report = () => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', loadedAddons, base], {
+      cwd: main, encoding: 'utf8', timeout: 15_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  return { base, main, place, report };
+}
+
+const prefix = 'node_modules/' + hostPackage + '/' + version + '/';
+const fromPackage = at => [at + 'abi' + process.versions.modules + '/compiler-js.node',
+  at + 'abi' + process.versions.modules + '/compiler-module.node', at + 'compiler.node'].sort();
+const native = ['pulse', 'javascript', 'pulse'];
+
+test('a platform package of another release beside the main package is passed over for the one the main package resolves', {
+  skip: !built,
+}, t => {
+  const { place, report } = layout(t);
+  place('node_modules/' + hostPackage, '0.0.1');
+  place('node_modules/pulsec/node_modules/' + hostPackage, version);
+  assert.deepEqual(report(), { outcomes: native, addons: fromPackage('node_modules/pulsec/' + prefix) });
+});
+
+test('a platform package of another release alone serves nothing', { skip: !built }, t => {
+  const { main, place } = layout(t);
+  place('node_modules/' + hostPackage, '0.0.1');
+  const result = run(main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { openPrebuilt } = createRequire(import.meta.url)('./src/compiler-addon.cjs');
+    for (const name of ${JSON.stringify(addons)}) assert.equal(openPrebuilt(name), undefined, name);
+  `);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('a build from source is used whole, whatever platform package is installed', { skip: !built }, t => {
+  const { main, place, report } = layout(t);
+  place('node_modules/' + hostPackage, version);
+  mkdirSync(join(main, 'build'));
+  for (const name of addons) cpSync(join(root, 'build', name), join(main, 'build', name));
+  assert.deepEqual(report(), { outcomes: native, addons: addons.map(name => 'node_modules/pulsec/build/' + name).sort() });
+});
+
+test('the entry and the router open the same platform package', { skip: !built || musl }, t => {
+  const { place, report } = layout(t);
+  place('node_modules/' + hostPackage, version);
+  assert.deepEqual(report(), { outcomes: native, addons: fromPackage(prefix) });
+});
+
+test('an installed binary that does not load is an error that names it, not a missing addon', { skip: !built }, t => {
+  const { main, place } = layout(t);
+  place('node_modules/' + hostPackage, version, { broken: true });
+  const result = run(main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const require = createRequire(import.meta.url);
+    const { openAddon, openPrebuilt } = require('./src/compiler-addon.cjs');
+    for (const name of ${JSON.stringify(addons)}) {
+      assert.equal(openPrebuilt(name), undefined, name);
+      assert.throws(() => openAddon(name), error =>
+        error.code === 'ERR_DLOPEN_FAILED' && error.addonPath.includes(${JSON.stringify(hostPackage)}) && error.addonPath.endsWith(name));
+    }
+    // The direct addon is required, so its failure reaches the caller instead of a TypeScript fallback.
+    assert.throws(() => require('./src/compiler.cjs').compile('export const answer: number = 42;'),
+      error => error.code === 'ERR_DLOPEN_FAILED' && error.addonPath.endsWith('compiler.node'));
+  `);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+// A package built by scripts/build-prebuilt.mjs holds the full parser for the other ABIs as well.
+const packaged = join(root, 'build/prebuilt', hostPackage.slice('@pulsec/'.length), version);
+const otherAbi = ['127', '137', '147'].find(modules => modules !== process.versions.modules &&
+  existsSync(join(packaged, 'abi' + modules, 'compiler-module.node')));
+
+test('the full parser built for another Node.js ABI refuses to load', { skip: otherAbi === undefined }, () => {
+  const result = spawnSync(process.execPath, ['-e', `
+    try {
+      process.dlopen({ exports: {} }, ${JSON.stringify(join(packaged, 'abi' + otherAbi, 'compiler-module.node'))});
+    } catch (error) {
+      console.log(error.code + ' ' + /built for Node\\.js \\d+/.test(error.message));
+    }
+  `], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.stdout.trim(), 'ERR_DLOPEN_FAILED true', result.stderr);
 });

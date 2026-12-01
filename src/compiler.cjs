@@ -4,22 +4,25 @@
 // JavaScript routes are one native call each. Every other option, input and outcome takes the
 // complete router, which decides each case again from the start.
 const unavailable = {};
-// A prebuilt platform package sits beside this package. Its addons that call V8 are per Node.js ABI.
+// The release of this file. A platform package keeps its binaries under this name (src/compiler-addon.cjs).
+const version = '0.1.3';
+// The prebuilt platform package beside this package. Its addons that call V8 are per Node.js ABI.
 const prebuilt = __dirname + '/../../@pulsec/' + process.platform + '-' + process.arch +
-  (process.platform === 'linux' ? '-gnu/' : process.platform === 'win32' ? '-msvc/' : '/');
+  (process.platform === 'linux' ? '-gnu/' : process.platform === 'win32' ? '-msvc/' : '/') + version + '/';
 function nativeAddon(name) {
   const addon = { exports: {} };
+  try {
+    // A build from source is what the install chose, so it comes before any platform package.
+    process.dlopen(addon, __dirname + '/../build/' + name);
+    return addon.exports;
+  } catch {
+    // Installed without a build from source, which is the usual case.
+  }
   try {
     process.dlopen(addon, prebuilt + (name === 'compiler.node' ? name : 'abi' + process.versions.modules + '/' + name));
     return addon.exports;
   } catch {
-    // Not installed from a prebuilt package, or built for another libc or ABI.
-  }
-  try {
-    process.dlopen(addon, __dirname + '/../build/' + name);
-    return addon.exports;
-  } catch {
-    // No build from source either.
+    // No platform package of this release beside this package, or none for this libc or ABI.
   }
   try {
     // The rarer layouts (musl, a hoisted platform package) are worth a second file only here.
