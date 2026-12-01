@@ -73,6 +73,17 @@ test('strip preserves offsets and rejects TypeScript that needs runtime transfor
   assert.equal(runtime.code, null);
   assert.ok(runtime.diagnostics.length);
   assert.throws(() => compile(plain, { mode: 'strip', sourceMap: true }), /strip/);
+  // Strip follows Node's in-place erasure without binding resolution; explicit `export type` is erased,
+  // whereas `transform` diagnoses unbound runtime exports.
+  const explicitTypeExport = compile('type T = string; export type { T };', { file: 'sample.mts', mode: 'strip' });
+  assert.deepEqual(explicitTypeExport.diagnostics, []);
+  assert.equal(explicitTypeExport.code.trim(), '');
+  const unboundInStrip = compile('type T = string; export { T };', { file: 'sample.mts', mode: 'strip' });
+  assert.deepEqual(unboundInStrip.diagnostics, []);
+  assert.match(unboundInStrip.code, /^\s+export \{ T \};$/);
+  const unboundInTransform = compile('type T = string; export { T };', { file: 'sample.mts', mode: 'transform' });
+  assert.equal(unboundInTransform.code, null);
+  assert.equal(unboundInTransform.diagnostics[0].code, 'UNBOUND_RUNTIME_EXPORT');
 });
 
 test('invalid input and declaration files produce no output', () => {
