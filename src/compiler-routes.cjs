@@ -1511,7 +1511,7 @@ function compile(input, options = {}, declinedNative = false) {
     return inputError(file, 'STRIP_DIALECT', 'strip mode requires a non-JSX TypeScript filename');
   }
   // Shared memory may change while it is read, so every route reads one copy of it.
-  if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+  if (typeof input !== 'string') {
     const stable = snapshot(input);
     if (stable !== input) return compile(stable, options, declinedNative);
   }
@@ -1520,7 +1520,8 @@ function compile(input, options = {}, declinedNative = false) {
   const jsxFile = /\.[jt]sx$/i.test(file);
   // TypeScript reports an `await` that it reads as the operator and that has no operand, and some of
   // what follows an `await` that it reads as a name. The routes below do not all see that, so
-  // TypeScript decides such a source.
+  // TypeScript decides such a source. The check errs towards TypeScript, so where TypeScript is not
+  // installed the routes below compile the source as they did before the check existed.
   if (typed && mode === 'transform' && !experimentalDecorators && (typeof input === 'string' || Buffer.isBuffer(input)) &&
       input.includes('await')) {
     const text = compilerSource(input);
@@ -1528,7 +1529,8 @@ function compile(input, options = {}, declinedNative = false) {
     // that is compiled for the automatic runtime.
     const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && input.includes('<'));
     if (text !== null && require('./compiler-ts-lower.cjs').awaitWithoutOperand(text, { jsx: jsxFile, module: always })) {
-      return transformCompatibility(text, { file, target, outputModule: format, jsx, sourceMap });
+      const decided = transformCompatibility(text, { file, target, outputModule: format, jsx, sourceMap });
+      if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') return decided;
     }
   }
   // CommonJS output of a module: the module is compiled as such, and its imports and exports are then
