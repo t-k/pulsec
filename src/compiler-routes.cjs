@@ -2019,7 +2019,7 @@ function compile(input, options = {}, declinedNative = false) {
                       const probe = strip(jsxLowered, file);
                       const msg = probe.diagnostics[0]?.message ?? '';
                       if (msg) {
-                        const relaxed = tsLower.stripWithSwcRelaxations(jsxLowered, msg);
+                        const relaxed = tsLower.stripWithSwcRelaxations(jsxLowered, msg, 0, isMod || hadModBeforeAmb);
                         const badAsRelaxJsx = relaxed !== null && (jsxLowered.includes('as') || jsxLowered.includes('satisfies')) &&
                           (relaxed.length === jsxLowered.length
                             ? regroupingAssertion(jsxLowered, relaxed)
@@ -2139,14 +2139,14 @@ function compile(input, options = {}, declinedNative = false) {
                           if (angRes && angRes.code !== null) return angRes;
                         }
                       } else if (msg) {
-                        const relaxed = tsLower.stripWithSwcRelaxations(work, msg);
+                        const isMod = cjsPre.hasCjsModule || tsLower.hasTopLevelModuleSyntax(work);
+                        const relaxed = tsLower.stripWithSwcRelaxations(work, msg, 0, isMod || hadModBeforeAmb);
                         const badAsRelax = relaxed !== null && (work.includes('as') || work.includes('satisfies')) &&
                           (relaxed.length === work.length
                             ? regroupingAssertion(work, relaxed)
                             : /\b(?:as|satisfies)\b[^;\r\n()]*=(?![=>])/.test(work));
                         if (relaxed !== null && !badAsRelax) {
                           const workBuf = Buffer.from(relaxed);
-                          const isMod = cjsPre.hasCjsModule || tsLower.hasTopLevelModuleSyntax(work);
                           if (hadModBeforeAmb && !isMod) {
                             const modCheck = strip(relaxed + '\nexport {};', file);
                             if (modCheck.code !== null && !/(?:^|[;\r\n{])[ \t]*await[ \t]*;/.test(relaxed)) return { backend: 'node-strip', code: relaxed, sourceMap: null, diagnostics: [] };

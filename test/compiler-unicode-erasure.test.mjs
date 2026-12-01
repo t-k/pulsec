@@ -23,7 +23,12 @@ for (const row of cases) {
     assert.equal(emitted.code.indexOf('return 42'), source.indexOf('return 42'));
     assert.equal(Buffer.from(emitted.code).indexOf('return 42'), Buffer.from(source).indexOf('return 42'));
     assert.deepEqual(emitted.code.match(/\r\n|[\n\u2028\u2029]/g), (source + jsx).match(/\r\n|[\n\u2028\u2029]/g));
-    if (dialect === 'TS' && placement === 'BeforeExport') assert.equal(emitted.code, stripTypeScriptTypes(source));
+    // Node's erasure blanks the same positions. What it writes over a character of several bytes
+    // differs between its releases; the native route fills with white space that keeps the byte length.
+    if (dialect === 'TS' && placement === 'BeforeExport') {
+      const blank = text => text.replace(/[^\S\r\n\u2028\u2029]/g, ' ');
+      assert.equal(blank(emitted.code), blank(stripTypeScriptTypes(source)));
+    }
     const { answer } = await import('data:text/javascript;base64,' + Buffer.from(emitted.code).toString('base64'));
     assert.equal(answer(), 42);
   });

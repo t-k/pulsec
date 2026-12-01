@@ -2525,6 +2525,21 @@ function eraseAngleBracketAssertions(source) {
   return out;
 }
 
+// Whether the `await` at toks[i] is a name in an import or export clause: a specifier between the
+// braces of `import { ... }` or `export { ... }`, or the default binding of `import await, { ... }`.
+// No expression can start at such a place, so `await` is never the operator there.
+function awaitNamesModuleSpecifier(toks, i) {
+  const keyword = (k, words) => k >= 0 && toks[k].type === 'id' && words.includes(toks[k].text) && (k === 0 || toks[k - 1].text !== '.');
+  if (keyword(i - 1, ['import'])) return true;
+  let j = i - 1;
+  while (j >= 0 && (toks[j].type === 'id' || toks[j].type === 'str' || toks[j].text === ',')) j--;
+  if (j < 0 || toks[j].type !== 'punc' || toks[j].text !== '{') return false;
+  let k = j - 1;
+  if (k >= 2 && toks[k].text === ',' && toks[k - 1].type === 'id') return keyword(k - 2, ['import']);
+  if (k >= 1 && toks[k].type === 'id' && toks[k].text === 'type') k--;
+  return keyword(k, ['import', 'export']);
+}
+
 // Relaxes 5 semantic-only SWC rejections in Node's stripTypeScriptTypes that TypeScript's
 // syntax-only transpileModule accepts without error:
 //   1. `'eval' and 'arguments' cannot be used as a binding identifier`
@@ -2534,7 +2549,9 @@ function eraseAngleBracketAssertions(source) {
 //   5. `` `await` cannot be used as an identifier in an async context ``
 // Each transform substitutes a unique placeholder outside comments/strings/regexes, runs
 // stripTypeScriptTypes on the copy (preserving full TS syntax validation), and restores the original text.
-function stripWithSwcRelaxations(source, errMsg, depth = 0) {
+// `moduleCode` says that TypeScript reads the source as a module. There `await` is reserved, and the only
+// names it may stand for without TypeScript's own parse are those of import and export specifiers.
+function stripWithSwcRelaxations(source, errMsg, depth = 0, moduleCode = false) {
   if (!errMsg || depth > 10) return null;
   if (source.includes('await') || source.includes('yield')) {
     const checkToks = tokenize(source);
@@ -2558,7 +2575,7 @@ function stripWithSwcRelaxations(source, errMsg, depth = 0) {
           try { return stripTypeScriptTypes(ang); } catch {}
         }
       }
-      return stripWithSwcRelaxations(work, nextMsg, depth + 1);
+      return stripWithSwcRelaxations(work, nextMsg, depth + 1, moduleCode);
     }
   };
 
@@ -2698,6 +2715,10 @@ function stripWithSwcRelaxations(source, errMsg, depth = 0) {
           const isBinding = (prev && (prev.text === '(' || prev.text === ',' || prev.text === 'var' || prev.text === 'let' || prev.text === 'const' || prev.text === 'function' || prev.text === '{' || prev.text === '[')) ||
             (next && (next.text === ')' || next.text === ',' || (!isExpectedIdent && next.text === ':') || next.text === '=' || next.text === ';' || next.text === '}' || next.text === ']'));
           if (isBinding) {
+            // The copy with the placeholder shows only that an identifier may stand here. In a module
+            // TypeScript reads `await` as the operator wherever an expression may start, so `f(await, 0)`
+            // is an error there. TypeScript decides every such place.
+            if (moduleCode && !awaitNamesModuleSpecifier(toks, i)) return null;
             edits.push({ start: t.start, end: t.end, text: '__tmt_aw__' });
           }
         }

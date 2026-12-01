@@ -1508,8 +1508,20 @@ test('an import-equals declaration ends where TypeScript ends it', () => {
   assert.equal(compile(Buffer.from('import Client = SDK.default; export { Client };'), { file: 'alias.mts' }).code, null);
 });
 
+// The code of Node's own refusal to erase a source, which differs between its releases, or undefined
+// when Node erases the source.
+function nodeStripRefusal(source) {
+  try {
+    stripTypeScriptTypes(source);
+  } catch (error) {
+    return error.code;
+  }
+  return undefined;
+}
+
 test('erasure through Node is refused where it would regroup or leave invalid code', () => {
-  const stripRefusalCodes = new Set(['AMBIGUOUS_TYPE_ERASURE', 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX']);
+  // The refusal is this compiler's, or Node's own for the same source.
+  const refusal = (source, code) => code === 'AMBIGUOUS_TYPE_ERASURE' || code !== undefined && code === nodeStripRefusal(source);
   for (const source of [
     'const total = price + tax as number\n  * quantity;\nexport {};',
     'const cost = (fee: number, tax: number) => fee + tax satisfies number\n  * 2;',
@@ -1520,7 +1532,7 @@ test('erasure through Node is refused where it would regroup or leave invalid co
     assert.equal(sameAsTypeScript(source, 'group.ts').backend, 'typescript', source);
     const stripped = compile(source, { file: 'group.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
-    assert.ok(stripRefusalCodes.has(stripped.diagnostics[0].code), `${source}: ${stripped.diagnostics[0].code}`);
+    assert.ok(refusal(source, stripped.diagnostics[0].code), `${source}: ${stripped.diagnostics[0].code}`);
   }
   assert.equal(compile('const a = b as T\nconst c = d + e;', { file: 'group.ts', mode: 'strip' }).code, 'const a = b     \nconst c = d + e;');
   // Comments between the assertion and the operator, or between the mark and the template, do not hide them.
@@ -1534,7 +1546,7 @@ test('erasure through Node is refused where it would regroup or leave invalid co
     assert.equal(sameAsTypeScript(source, 'group.ts').backend, 'typescript', source);
     const stripped = compile(source, { file: 'group.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
-    assert.ok(stripRefusalCodes.has(stripped.diagnostics[0]?.code), `${source}: ${stripped.diagnostics[0]?.code}`);
+    assert.ok(refusal(source, stripped.diagnostics[0]?.code), `${source}: ${stripped.diagnostics[0]?.code}`);
   }
   // Erasure that keeps the grouping is accepted: the words in a comment, an assertion in front of a comment,
   // a subtraction, a plain tag.

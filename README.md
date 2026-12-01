@@ -75,7 +75,7 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `file` | `string` | `'input.ts'` | Virtual filename for dialect detection (`.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`) and source maps. |
-| `mode` | `'transform' \| 'strip'` | `'transform'` | `'transform'` lowers TypeScript syntax (JSX, enums, namespaces, parameter properties); `'strip'` erases types in place. |
+| `mode` | `'transform' \| 'strip'` | `'transform'` | `'transform'` lowers TypeScript syntax (JSX, enums, namespaces, parameter properties); `'strip'` erases types in place. Where `'strip'` uses Node's own erasure (backend `node-strip`), the padding written over multi-byte characters and the `ERR_*` diagnostic codes are those of the running Node.js release. |
 | `target` | `'es6' \| 'es2015' \| ... \| 'es2025' \| 'esnext'` | `'esnext'` | ECMAScript output target. |
 | `module` | `'preserve' \| 'esm' \| 'cjs'` | `'preserve'` | Output module format. |
 | `jsx` | `'automatic' \| 'classic' \| 'preserve'` | `'automatic'` | JSX emit mode. |

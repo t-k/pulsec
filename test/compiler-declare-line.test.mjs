@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { compile } from '../src/compiler.mjs';
 
@@ -17,7 +18,11 @@ for (const row of rows) {
     const observed = inline ? '42' : 'alive';
     const input = prefix + (sourceKind === 'Module' ? 'export ' : '') + 'function read() { return ' + observed + '; }';
     const result = compile(input, { file: 'entry.ts', mode: mode.toLowerCase() });
-    if (mode === 'Strip' && !inline) {
+    // Strip mode is Node's erasure. Node.js 26.14 reads a `declare` before a line break as a name, as
+    // TypeScript does, and keeps the declaration. Earlier releases erase the declaration with it, and
+    // that erasure is refused.
+    const erasedByNode = mode === 'Strip' && !inline && !/\balive = 42\b/.test(stripTypeScriptTypes(input));
+    if (erasedByNode) {
       assert.equal(result.code, null);
       assert.equal(result.diagnostics[0].code, 'AMBIGUOUS_TYPE_ERASURE');
     } else {
