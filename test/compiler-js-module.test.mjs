@@ -174,6 +174,48 @@ test('large JavaScript module Buffers match string compilation and scale linearl
     }
   }
 
+  // Deterministically verify validator precedence at the 2048B boundary and fallback when V8 declines.
+  const probe = `
+    import assert from 'node:assert/strict';
+    const open = process.dlopen;
+    const calls = [];
+    let declineV8 = false;
+    process.dlopen = function (module, filename, ...flags) {
+      open.call(this, module, filename, ...flags);
+      if (filename.endsWith('compiler-js.node') && typeof module.exports.emitJavaScript === 'function') {
+        const orig = module.exports.emitJavaScript;
+        module.exports.emitJavaScript = (...args) => {
+          calls.push('v8');
+          return declineV8 ? undefined : orig(...args);
+        };
+      }
+      if (filename.endsWith('compiler-module.node') && typeof module.exports.emitJavaScriptModule === 'function') {
+        const orig = module.exports.emitJavaScriptModule;
+        module.exports.emitJavaScriptModule = (...args) => {
+          calls.push('pulse');
+          return orig(...args);
+        };
+      }
+    };
+    const { compile } = await import('./src/compiler.mjs');
+    const makePad = len => { const h = 'export const a = 1;//'; return Buffer.from(h + 'x'.repeat(len - h.length)); };
+    calls.length = 0;
+    assert.equal(compile(makePad(2048), { file: 'edge.mjs' }).backend, 'javascript');
+    assert.equal(calls[0], 'pulse');
+    calls.length = 0;
+    assert.equal(compile(makePad(2049), { file: 'edge.mjs' }).backend, 'javascript');
+    assert.equal(calls[0], 'v8');
+    calls.length = 0;
+    declineV8 = true;
+    const fb = compile(makePad(2049), { file: 'edge.mjs' });
+    assert.equal(fb.backend, 'javascript');
+    assert.deepEqual(calls.slice(0, 2), ['v8', 'pulse']);
+  `;
+  const probed = spawnSync(process.execPath, ['--input-type=module', '--eval', probe], {
+    encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(probed.status, 0, probed.error?.message ?? probed.stderr);
+
   // Verify linear scaling for Buffer input (8x exports stays well below quadratic 64x).
   const bSmall = Buffer.from(small);
   const bLarge = Buffer.from(large);

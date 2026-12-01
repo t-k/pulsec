@@ -254,7 +254,7 @@ function scanBodyIdentifiers(body) {
   const keyIds = new Set();
   const stringIds = new Set();
   let hasComment = false;
-  let angleDepth = 0;
+  let inAngle = false;
   const len = body.length;
   for (let i = 0; i < len; ) {
     const c = body.charCodeAt(i);
@@ -292,12 +292,8 @@ function scanBodyIdentifiers(body) {
       }
       continue;
     }
-    if (c === 61 /* = */ && i + 1 < len && body.charCodeAt(i + 1) === 62 /* > */) {
-      i += 2;
-      continue;
-    }
-    if (c === 60 /* < */) { angleDepth++; i++; continue; }
-    if (c === 62 /* > */) { if (angleDepth > 0) angleDepth--; i++; continue; }
+    if (c === 60 /* < */) { inAngle = true; i++; continue; }
+    if (c === 62 /* > */) { inAngle = false; i++; continue; }
     if (isIdentStart(c)) {
       const start = i;
       i++;
@@ -308,7 +304,7 @@ function scanBodyIdentifiers(body) {
         body.charCodeAt(start - 2) === 46 && body.charCodeAt(start - 3) === 46;
       if (!prevIsDot || prevIsSpread) {
         unqualified.add(id);
-        if (angleDepth > 0) angleIds.add(id);
+        if (inAngle) angleIds.add(id);
         let j = i;
         while (j < len) {
           const ws = body.charCodeAt(j);

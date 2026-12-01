@@ -2294,9 +2294,8 @@ function mappedJavaScript(source, file, format) {
   const addon = bytes.length <= 1048576 ? loadModuleAddon() : null;
   const mappings = addon?.projectionMappings?.(bytes, bytes);
   if (typeof mappings !== 'string') return null;
-  const name = file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1);
-  return { backend: 'javascript', code, diagnostics: [], sourceMap: { version: 3, file: name, sourceRoot: '', sources: [name], names: [],
-    mappings: ';'.repeat(head.split('\n').length - 1) + mappings, sourcesContent: [source] } };
+  return { backend: 'javascript', code, diagnostics: [],
+    sourceMap: require('./compiler-maps.cjs').sourceMapObject(file, ';'.repeat(head.split('\n').length - 1) + mappings, source) };
 }
 
 // Strip mode keeps every position of its input, the carriage return included.

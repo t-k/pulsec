@@ -682,7 +682,7 @@ test('Windows-style virtual paths and uppercase extensions emit native source ma
     if (style === 'WinAbs') return 'C:\\build\\' + base;
     return base;
   };
-  const expectedOut = ext => /\.mts$/i.test(ext) ? 'math.mjs' : /\.mjs$/i.test(ext) ? 'math' + ext : 'math.js';
+  const expectedOut = ext => /\.m[jt]s$/i.test(ext) ? 'math.mjs' : 'math.js';
 
   const missingCases = [];
   for (const row of rows) {
@@ -735,12 +735,17 @@ test('Windows-style virtual paths and uppercase extensions emit native source ma
   assert.equal(child.status, 0, child.error?.message ?? child.stderr);
 
   // Native and TypeScript fallback paths agree on `file` and `sources` for Windows-style paths (e.g. with BOM).
-  const winFile = 'C:\\build\\math.TS';
-  const plainSrc = 'export const x: number = 1;\n';
-  const nativeMap = compile(plainSrc, { file: winFile, sourceMap: true });
-  const fallbackMap = compile('\ufeff' + plainSrc, { file: winFile, sourceMap: true });
-  assert.equal(nativeMap.backend, 'pulse');
-  assert.equal(fallbackMap.backend, 'typescript');
-  assert.equal(fallbackMap.sourceMap.file, nativeMap.sourceMap.file);
-  assert.deepEqual(fallbackMap.sourceMap.sources, nativeMap.sourceMap.sources);
+  for (const [winFile, plainSrc, expectedBackend] of [
+    ['C:\\build\\math.TS', 'export const x: number = 1;\n', 'pulse'],
+    ['C:\\build\\math.MJS', 'export const x = 1;\n', 'javascript'],
+    ['C:\\build\\math.JS', 'export const x = 1;\n', 'javascript'],
+    ['C:math.TS', 'export const x: number = 1;\n', 'pulse'],
+  ]) {
+    const nativeMap = compile(plainSrc, { file: winFile, sourceMap: true });
+    const fallbackMap = compile('\ufeff' + plainSrc, { file: winFile, sourceMap: true });
+    assert.equal(nativeMap.backend, expectedBackend, winFile);
+    assert.equal(fallbackMap.backend, 'typescript', winFile);
+    assert.equal(fallbackMap.sourceMap.file, nativeMap.sourceMap.file, winFile);
+    assert.deepEqual(fallbackMap.sourceMap.sources, nativeMap.sourceMap.sources, winFile);
+  }
 });

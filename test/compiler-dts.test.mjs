@@ -165,6 +165,17 @@ test('emitDeclaration keeps tuple-spread type imports while pruning member-only 
     const diags = typecheckDeclarations({ 'dep.d.ts': depDts, 'entry.d.ts': r.code });
     assert.equal(diags.length, 0, diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n'));
   }
+
+  // Nested generic type arguments and arrow return types keep native import retention without TypeScript.
+  for (const src of [
+    'import type { Parts } from "./dep"; export type X = Map<Promise<string>, Parts>;\n',
+    'import type { Parts } from "./dep"; export type X = Promise<(p: number) => Parts>;\n',
+  ]) {
+    const r = emitDeclaration(src, { file: 'entry.ts' });
+    assert.equal(r.backend, 'native', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    assert.match(r.code, /import type \{ Parts \} from "\.\/dep";/, r.code);
+  }
 });
 
 test('emitDeclaration falls back on multiline block comments before subsequent exports', () => {

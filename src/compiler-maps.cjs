@@ -5,7 +5,9 @@ let fastMappedLoaded = false;
 
 function baseName(file) {
   const slash = Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\'));
-  return slash < 0 ? file : file.slice(slash + 1);
+  if (slash >= 0) return file.slice(slash + 1);
+  return file.length >= 2 && file.charCodeAt(1) === 58 /* : */ &&
+    ((file.charCodeAt(0) | 32) >= 97 && (file.charCodeAt(0) | 32) <= 122) ? file.slice(2) : file;
 }
 
 // A type-erased output keeps every byte position, so its map comes from one native scan.
@@ -94,6 +96,7 @@ function compileExplicit(input, options, compile, sourceKind, moduleAddon, textA
   return code === undefined ? undefined : { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
 }
 
+exports.baseName = baseName;
 exports.compileExplicit = compileExplicit;
 exports.mappedTypeScript = mappedTypeScript;
 exports.sourceMapObject = sourceMapObject;
