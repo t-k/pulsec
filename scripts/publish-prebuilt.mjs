@@ -1,32 +1,56 @@
 // Publishes a release: every platform package, then the main package with those as exact optional
-// dependencies. What the registry already has is skipped, so the job can be rerun after a failure.
-// The order and the rerun are modelled in verification/tla/PublishPrebuilt.tla.
+// dependencies. Each package is assembled here from the files this release is allowed to hold, packed
+// once, and that tarball is what the registry is compared against and what is published. A version
+// the registry already has must be that same tarball, so the job can be rerun after a failure and
+// cannot mix two builds. The order and the rerun are modelled in verification/tla/PublishPrebuilt.tla.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets } from './prebuilt-targets.mjs';
 
-// Returns what keeps the built packages from being this release, one line per defect. `read` returns
-// a file's text, or undefined for a file that does not exist.
-export function packageDefects(root, read) {
+// Assembles the directory to publish for one target. The manifest is written from the release, not
+// taken from the build, and only the release's binaries are copied, each a non-empty regular file.
+export function stagePlatformPackage(target, root, built, staged, repository) {
+  rmSync(staged, { recursive: true, force: true });
+  for (const file of packageFiles(root.version)) {
+    const source = resolve(built, file);
+    const status = lstatSync(source, { throwIfNoEntry: false });
+    if (status === undefined) throw new Error(`${target.name}: ${file} is missing`);
+    if (!status.isFile() || status.size === 0) throw new Error(`${target.name}: ${file} is not a binary`);
+    mkdirSync(dirname(resolve(staged, file)), { recursive: true });
+    copyFileSync(source, resolve(staged, file));
+  }
+  writeFileSync(resolve(staged, 'package.json'), JSON.stringify(packageManifest(target, root), null, 2) + '\n');
+  writeFileSync(resolve(staged, 'README.md'), `# ${packageName(target)}
+
+Prebuilt native addons of [pulsec](https://www.npmjs.com/package/pulsec) for \`${target.name}\`.
+Install \`pulsec\`; it selects this package on a matching system.
+`);
+  copyFileSync(resolve(repository, 'LICENSE'), resolve(staged, 'LICENSE'));
+}
+
+// The main package's manifest as published: the development one plus the platform packages.
+export function publishedManifest(root) {
+  return { ...root, optionalDependencies: { ...root.optionalDependencies, ...optionalDependencies(root.version) } };
+}
+
+// The integrity npm records for a tarball.
+export function tarballIntegrity(bytes) {
+  return 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+}
+
+// Returns why the registry cannot be continued from, one line per package: a version that is there
+// with other contents is another build, and publishing around it would mix the two. `local` and
+// `registry` map a package name to an integrity; a package the registry lacks is absent from the latter.
+export function registryDefects(local, registry) {
   const defects = [];
-  for (const target of targets) {
-    const text = read(target.name + '/package.json');
-    if (text === undefined) {
-      defects.push(`${target.name}: no package was built`);
-      continue;
-    }
-    const expected = packageManifest(target, root);
-    const actual = JSON.parse(text);
-    for (const field of ['name', 'version', 'os', 'cpu', 'libc', 'files']) {
-      if (JSON.stringify(actual[field]) !== JSON.stringify(expected[field])) {
-        defects.push(`${target.name}: ${field} is ${JSON.stringify(actual[field])}, not ${JSON.stringify(expected[field])}`);
-      }
-    }
-    for (const file of packageFiles()) {
-      if (read(target.name + '/' + file) === undefined) defects.push(`${target.name}: ${file} is missing`);
+  for (const [name, integrity] of local) {
+    const existing = registry.get(name);
+    if (existing !== undefined && existing !== integrity) {
+      defects.push(`${name}: the registry has ${existing}, this build is ${integrity}`);
     }
   }
   return defects;
@@ -38,37 +62,57 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     packages: { type: 'string' },
     'dry-run': { type: 'boolean' },
   } });
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const manifestPath = resolve(root, 'package.json');
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  const packages = resolve(root, values.packages ?? 'build/prebuilt');
-  // Existence is all that is asked of a binary here, so it is not read.
-  const defects = packageDefects(manifest, file => {
-    const path = resolve(packages, file);
-    return !existsSync(path) ? undefined : file.endsWith('.json') ? readFileSync(path, 'utf8') : '';
-  });
-  if (defects.length) throw new Error('The platform packages are not complete:\n' + defects.join('\n'));
-
+  const repository = fileURLToPath(new URL('..', import.meta.url));
+  const root = JSON.parse(readFileSync(resolve(repository, 'package.json'), 'utf8'));
+  const packages = resolve(repository, values.packages ?? 'build/prebuilt');
+  const staging = resolve(repository, 'build/publish');
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true });
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  // A version the registry does not have is E404. Any other failure leaves the answer unknown.
-  const isPublished = specifier => {
-    const viewed = spawnSync(npm, ['view', specifier, 'version', '--json'], { encoding: 'utf8' });
-    if (viewed.status === 0) return viewed.stdout.trim() !== '';
-    if (/E404/.test(viewed.stdout + viewed.stderr)) return false;
-    throw new Error(`npm view ${specifier} failed:\n${viewed.stderr}`);
+  const run = (args, cwd) => {
+    const result = spawnSync(npm, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+    if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed in ${cwd}`);
+    return result.stdout;
   };
-  const names = [...targets.map(packageName), manifest.name];
-  const published = new Set(names.map(name => name + '@' + manifest.version).filter(isPublished));
-  const directories = new Map(targets.map(target => [packageName(target), resolve(packages, target.name)]));
-  const flags = values['dry-run'] ? ['--dry-run'] : ['--provenance'];
-  for (const name of publishPlan(manifest.version, published, manifest.name)) {
-    if (name === manifest.name) {
-      manifest.optionalDependencies = { ...manifest.optionalDependencies, ...optionalDependencies(manifest.version) };
-      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  // Scripts stay off: nothing in a staged directory is meant to run.
+  const pack = directory => resolve(staging,
+    JSON.parse(run(['pack', '--json', '--ignore-scripts', '--pack-destination', staging], directory))[0].filename);
+
+  const tarballs = new Map();
+  for (const target of targets) {
+    const staged = resolve(staging, target.name);
+    stagePlatformPackage(target, root, resolve(packages, target.name), staged, repository);
+    tarballs.set(packageName(target), pack(staged));
+  }
+  // The main package is packed as it is, unpacked, and given the platform packages there, so that
+  // the tracked manifest stays as development needs it.
+  const plain = pack(repository);
+  const main = resolve(staging, 'main');
+  mkdirSync(main);
+  const unpacked = spawnSync('tar', ['-xzf', plain, '-C', main, '--strip-components', '1'], { stdio: 'inherit' });
+  if (unpacked.status !== 0) throw new Error('The main package did not unpack');
+  rmSync(plain);
+  writeFileSync(resolve(main, 'package.json'), JSON.stringify(publishedManifest(root), null, 2) + '\n');
+  tarballs.set(root.name, pack(main));
+
+  const local = new Map([...tarballs].map(([name, tarball]) => [name, tarballIntegrity(readFileSync(tarball))]));
+  // A version the registry does not have is E404. Any other failure leaves the answer unknown.
+  const registry = new Map();
+  for (const name of local.keys()) {
+    const specifier = name + '@' + root.version;
+    const viewed = spawnSync(npm, ['view', specifier, 'dist.integrity', '--json'], { encoding: 'utf8' });
+    if (viewed.status === 0 && viewed.stdout.trim() !== '') registry.set(name, JSON.parse(viewed.stdout));
+    else if (viewed.status !== 0 && !/E404/.test(viewed.stdout + viewed.stderr)) {
+      throw new Error(`npm view ${specifier} failed:\n${viewed.stderr}`);
     }
-    const published = spawnSync(npm, ['publish', '--access', 'public', ...flags], {
-      cwd: directories.get(name) ?? root, stdio: 'inherit',
-    });
-    if (published.status !== 0) throw new Error(`npm publish of ${name} failed`);
+  }
+  const defects = registryDefects(local, registry);
+  if (defects.length) {
+    throw new Error('This release is already on the registry with other contents. Publish a new version.\n' + defects.join('\n'));
+  }
+  const published = new Set([...registry.keys()].map(name => name + '@' + root.version));
+  for (const name of publishPlan(root.version, published, root.name)) {
+    console.log(`${values['dry-run'] ? 'would publish' : 'publishing'} ${name}@${root.version} ${local.get(name)}`);
+    if (!values['dry-run']) run(['publish', tarballs.get(name), '--access', 'public', '--provenance'], staging);
   }
 }

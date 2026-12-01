@@ -29,42 +29,83 @@ function run(command, args, options) {
   if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} exited with ${result.status}`);
 }
 
-// Returns the include directory of a release's headers, downloading them on first use. The archive
-// must match the pinned digest, and its ABI the one the release line is listed under.
+// Returns the include directory of a release's headers. A directory named by the pinned digest holds
+// only what an archive of that digest unpacked to: it appears by one rename after the unpacking.
 async function nodeHeaders({ version, headers, modules }) {
   const cache = resolve(root, 'build/node-headers');
-  const include = resolve(cache, `node-v${version}/include/node`);
-  if (!existsSync(resolve(include, 'node_api.h'))) {
+  const verified = resolve(cache, headers);
+  if (!existsSync(verified)) {
     const url = `https://nodejs.org/dist/v${version}/node-v${version}-headers.tar.gz`;
     const response = await fetch(url);
     if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
     const archive = Buffer.from(await response.arrayBuffer());
     const digest = createHash('sha256').update(archive).digest('hex');
     if (digest !== headers) throw new Error(`${url}: SHA-256 ${digest} is not the pinned ${headers}`);
-    mkdirSync(cache, { recursive: true });
-    const file = resolve(cache, `node-v${version}-headers.tar.gz`);
+    const partial = `${verified}.${process.pid}.partial`;
+    rmSync(partial, { recursive: true, force: true });
+    mkdirSync(partial, { recursive: true });
+    const file = resolve(partial, 'headers.tar.gz');
     writeFileSync(file, archive);
     try {
-      run('tar', ['-xzf', file, '-C', cache]);
+      run('tar', ['-xzf', file, '-C', partial]);
+      rmSync(file);
+      renameSync(partial, verified);
     } finally {
-      rmSync(file, { force: true });
+      rmSync(partial, { recursive: true, force: true });
     }
   }
+  const include = resolve(verified, `node-v${version}/include/node`);
   const declared = /^#define NODE_MODULE_VERSION (\d+)$/m.exec(readFileSync(resolve(include, 'node_version.h'), 'utf8'))?.[1];
   if (declared !== modules) throw new Error(`Node.js ${version} has ABI ${declared}, not ${modules}`);
   return include;
 }
+
+function captured(command, args) {
+  const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} exited with ${result.status}\n${result.stderr}`);
+  return result.stdout;
+}
+
+const numeric = (left, right) => left.localeCompare(right, undefined, { numeric: true });
+
+// What a binary asks of the system it is installed on, read back from the finished file: a builder's
+// environment can raise these without failing the build.
+function systemRequirementDefects(target, file) {
+  const defects = [];
+  if (target.os === 'darwin') {
+    const minimum = /^\s*minos (\S+)$/m.exec(captured('otool', ['-l', file]))?.[1];
+    if (minimum !== macosMinimum) defects.push(`${file}: needs macOS ${minimum}, not ${macosMinimum}`);
+  } else if (target.os === 'linux') {
+    const header = captured('objdump', ['-p', file]);
+    const needed = [...header.matchAll(/^\s*NEEDED\s+(\S+)$/gm)].map(match => match[1]);
+    const allowed = target.libc === 'musl' ? /^(libc\.musl-\w+\.so\.1|libc\.so|libgcc_s\.so\.1)$/ :
+      /^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-[\w-]+\.so\.\d)$/;
+    for (const library of needed) {
+      if (!allowed.test(library)) defects.push(`${file}: needs ${library}`);
+    }
+    const symbols = captured('objdump', ['-T', file]);
+    const glibc = [...symbols.matchAll(/GLIBC_(\d[\d.]*)/g)].map(match => match[1]).sort(numeric).at(-1);
+    if (glibc !== undefined && numeric(glibc, glibcMaximum) > 0) defects.push(`${file}: needs glibc ${glibc}, above ${glibcMaximum}`);
+    if (/GLIBCXX_|CXXABI_/.test(symbols)) defects.push(`${file}: needs the system's libstdc++`);
+  }
+  return defects;
+}
+
+// The oldest systems that a supported Node.js release runs on.
+const macosMinimum = '11.0';
+const glibcMaximum = '2.28';
 
 const target = hostTarget();
 const output = resolve(root, values.out ?? 'build/prebuilt', target.name);
 const staging = output + '.staging';
 rmSync(staging, { recursive: true, force: true });
 mkdirSync(staging, { recursive: true });
+const binaries = resolve(staging, manifest.version);
 try {
   const environment = { ...process.env };
   if (process.platform === 'linux') environment.PULSEC_CXX_LDFLAGS ??= '-static-libstdc++ -static-libgcc';
-  // The oldest macOS that a supported Node.js release runs on.
-  if (process.platform === 'darwin') environment.MACOSX_DEPLOYMENT_TARGET ??= '11.0';
+  if (process.platform === 'darwin') environment.MACOSX_DEPLOYMENT_TARGET = macosMinimum;
   for (const [index, abi] of nodeAbis.entries()) {
     const built = resolve(staging, '.abi' + abi.modules);
     run(process.execPath, [resolve(root, 'scripts/build-compiler.mjs'), '--out', built], {
@@ -74,9 +115,9 @@ try {
     for (const name of addons) {
       if (!existsSync(resolve(built, name))) throw new Error(`${name} was not built for ABI ${abi.modules}`);
     }
-    mkdirSync(resolve(staging, 'abi' + abi.modules));
-    if (index === 0) renameSync(resolve(built, 'compiler.node'), resolve(staging, 'compiler.node'));
-    for (const name of addons.slice(1)) renameSync(resolve(built, name), resolve(staging, 'abi' + abi.modules, name));
+    mkdirSync(resolve(binaries, 'abi' + abi.modules), { recursive: true });
+    if (index === 0) renameSync(resolve(built, 'compiler.node'), resolve(binaries, 'compiler.node'));
+    for (const name of addons.slice(1)) renameSync(resolve(built, name), resolve(binaries, 'abi' + abi.modules, name));
     rmSync(built, { recursive: true, force: true });
   }
   writeFileSync(resolve(staging, 'package.json'), JSON.stringify(packageManifest(target, manifest), null, 2) + '\n');
@@ -86,12 +127,15 @@ Prebuilt native addons of [pulsec](https://www.npmjs.com/package/pulsec) for \`$
 Install \`pulsec\`; it selects this package on a matching system.
 `);
   copyFileSync(resolve(root, 'LICENSE'), resolve(staging, 'LICENSE'));
-  for (const file of packageFiles()) {
-    if (!existsSync(resolve(staging, file))) throw new Error(`${file} is missing from the package`);
+  const defects = [];
+  for (const file of packageFiles(manifest.version)) {
+    if (!existsSync(resolve(staging, file))) defects.push(`${file} is missing from the package`);
+    else defects.push(...systemRequirementDefects(target, resolve(staging, file)));
   }
+  if (defects.length) throw new Error(defects.join('\n'));
   // Loading is the one check that needs no other Node.js release: every addon this process can run must open.
   const loadable = nodeAbis.some(abi => abi.modules === process.versions.modules) ?
-    packageFiles([{ modules: process.versions.modules }]) : ['compiler.node'];
+    packageFiles(manifest.version, [{ modules: process.versions.modules }]) : [manifest.version + '/compiler.node'];
   const opened = spawnSync(process.execPath, ['-e', `
     for (const file of ${JSON.stringify(loadable)}) {
       const addon = { exports: {} };

@@ -1,81 +1,84 @@
 'use strict';
 
-// Finds and loads the native addons: a prebuilt platform package beside this package first, then a
-// build from source in this package, then a platform package that the package manager put elsewhere.
-// The entry tries the first two itself and loads this file for the rest. This file stays free of
-// node:fs and node:path: a candidate that does not exist is found by its failed dlopen.
+// Finds and loads the native addons. A build from source in this package comes first, so that what
+// the install chose to build is what runs. Then the prebuilt platform package beside this package,
+// then one the package manager put elsewhere. The entry tries the first two itself and loads this
+// file for the rest, which is why nothing here runs before a candidate has failed.
+
+// The release these files belong to. A platform package keeps its binaries under this name, so one
+// of another release, which a package manager can leave beside this package, holds no candidate.
+const version = '0.1.3';
 
 // The addons that call V8 directly are tied to one Node.js ABI. The Node-API one is not.
 function addonFile(name, modules) {
-  return name === 'compiler.node' ? name : 'abi' + modules + '/' + name;
+  return version + '/' + (name === 'compiler.node' ? name : 'abi' + modules + '/' + name);
 }
 
-// The platform packages that can hold a binary for this process, the likelier one first.
-function prebuiltPackages(platform, arch) {
+// The platform package that holds the binaries for a process.
+function prebuiltPackage(platform, arch, musl) {
   const base = '@pulsec/' + platform + '-' + arch;
-  if (platform === 'linux') return [base + '-gnu', base + '-musl'];
-  if (platform === 'win32') return [base + '-msvc'];
-  return [base];
+  if (platform === 'linux') return base + (musl ? '-musl' : '-gnu');
+  if (platform === 'win32') return base + '-msvc';
+  return base;
 }
 
-function createOpener({ platform, arch, modules, directory, dlopen, resolve }) {
-  const packages = prebuiltPackages(platform, arch);
+// musl's ldd names it. A system without that file is asked through the process report, which is slow.
+function runsOnMusl() {
+  try {
+    return require('node:fs').readFileSync('/usr/bin/ldd', 'utf8').includes('musl');
+  } catch {
+    return process.report.getReport().header.glibcVersionRuntime === undefined;
+  }
+}
 
-  function load(path) {
-    const addon = { exports: {} };
-    dlopen(addon, path);
-    return addon.exports;
+function createOpener({ platform, arch, modules, directory, dlopen, resolve, exists, musl }) {
+  let packageName;
+
+  function load(path, failures) {
+    try {
+      const addon = { exports: {} };
+      dlopen(addon, path);
+      return addon.exports;
+    } catch (error) {
+      failures.push({ path, error });
+      return undefined;
+    }
   }
 
-  function beside(file) {
-    for (const name of packages) {
-      try {
-        return load(directory + '/../../' + name + '/' + file);
-      } catch {
-        // Absent, or built for another libc or ABI.
-      }
-    }
-    return undefined;
+  function beside(file, failures) {
+    packageName ??= prebuiltPackage(platform, arch, platform === 'linux' && musl());
+    return load(directory + '/../../' + packageName + '/' + file, failures);
   }
 
   // A package manager that hoists puts the platform package away from this one. Its resolver finds it.
-  function hoisted(file) {
-    for (const name of packages) {
-      let manifest;
-      try {
-        manifest = resolve(name + '/package.json');
-      } catch {
-        continue;
-      }
-      try {
-        return load(manifest.slice(0, -'package.json'.length) + file);
-      } catch {
-        // The other package may still hold a binary for this libc.
-      }
+  function hoisted(file, failures) {
+    let manifest;
+    try {
+      manifest = resolve(packageName + '/package.json');
+    } catch {
+      return undefined;
     }
-    return undefined;
+    return load(manifest.slice(0, -'package.json'.length) + file, failures);
   }
 
-  // Returns undefined when no platform package holds a loadable binary.
+  // Returns undefined when the platform package holds no loadable binary of this release and ABI.
   function openPrebuilt(name) {
     const file = addonFile(name, modules);
-    return beside(file) ?? hoisted(file);
+    const failures = [];
+    return beside(file, failures) ?? hoisted(file, failures);
   }
 
   function openAddon(name) {
     const file = addonFile(name, modules);
-    const near = beside(file);
-    if (near !== undefined) return near;
-    let failure;
-    try {
-      return load(directory + '/../build/' + name);
-    } catch (error) {
-      failure = error;
+    const failures = [];
+    const found = load(directory + '/../build/' + name, failures) ?? beside(file, failures) ?? hoisted(file, failures);
+    if (found !== undefined) return found;
+    // A binary that is there and does not load is a defect to report, not an addon that was never
+    // installed. Its failure carries the path; the failure of an absent local build stands for the rest.
+    for (const { path, error } of failures) {
+      if (exists(path)) throw Object.assign(error, { addonPath: path });
     }
-    const far = hoisted(file);
-    if (far !== undefined) return far;
-    // Callers tell a missing addon from a broken one by the code of the local build's failure.
-    throw failure;
+    throw failures[0].error;
   }
 
   return { openAddon, openPrebuilt };
@@ -89,10 +92,13 @@ const host = createOpener({
   // Looked up on each call so that a later replacement of process.dlopen is honoured.
   dlopen: (addon, path) => process.dlopen(addon, path),
   resolve: require.resolve,
+  exists: path => require('node:fs').existsSync(path),
+  musl: runsOnMusl,
 });
 
+exports.version = version;
 exports.addonFile = addonFile;
-exports.prebuiltPackages = prebuiltPackages;
+exports.prebuiltPackage = prebuiltPackage;
 exports.createOpener = createOpener;
 exports.openAddon = host.openAddon;
 exports.openPrebuilt = host.openPrebuilt;

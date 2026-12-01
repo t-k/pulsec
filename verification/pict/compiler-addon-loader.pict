@@ -1,5 +1,5 @@
 Addon: Direct, Module, Text
 Platform: Darwin, LinuxGnu, LinuxMusl, Win32, Other
+Build: Loads, Missing, Broken
 Beside: Loads, Missing, Broken
-Build: Loads, Missing
 Hoisted: Loads, Missing, Broken

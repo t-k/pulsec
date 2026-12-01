@@ -28,11 +28,12 @@ export function packageName(target) {
   return '@pulsec/' + target.name;
 }
 
-// The files a complete platform package holds, relative to its root.
-export function packageFiles(abis = nodeAbis) {
-  const files = ['compiler.node'];
+// The binaries a complete platform package holds, relative to its root. They sit under the release
+// so that the loader of another release finds nothing here (src/compiler-addon.cjs).
+export function packageFiles(version, abis = nodeAbis) {
+  const files = [version + '/compiler.node'];
   for (const { modules } of abis) {
-    files.push('abi' + modules + '/compiler-module.node', 'abi' + modules + '/compiler-js.node');
+    files.push(version + '/abi' + modules + '/compiler-module.node', version + '/abi' + modules + '/compiler-js.node');
   }
   return files;
 }
@@ -51,7 +52,7 @@ export function packageManifest(target, root) {
     cpu: [target.cpu],
     ...(target.libc ? { libc: [target.libc] } : {}),
     engines: root.engines,
-    files: packageFiles(),
+    files: packageFiles(root.version),
   };
 }
 

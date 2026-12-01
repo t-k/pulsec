@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { sourceBuildNeeded } from '../scripts/install.mjs';
-import { packageDefects } from '../scripts/publish-prebuilt.mjs';
+import { publishedManifest, registryDefects, stagePlatformPackage, tarballIntegrity } from '../scripts/publish-prebuilt.mjs';
 import {
   addons, nodeAbis, optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets,
 } from '../scripts/prebuilt-targets.mjs';
@@ -17,14 +20,14 @@ test('every supported Node.js release line has one pinned ABI', () => {
   assert.equal(root.engines.node, '^22.18.0 || >=24.11.0');
 });
 
-test('a platform package holds the Node-API addon once and the V8 addons per ABI', () => {
-  assert.deepEqual(packageFiles(), [
-    'compiler.node',
-    'abi127/compiler-module.node', 'abi127/compiler-js.node',
-    'abi137/compiler-module.node', 'abi137/compiler-js.node',
-    'abi147/compiler-module.node', 'abi147/compiler-js.node',
+test('a platform package holds the Node-API addon once and the V8 addons per ABI, all under the release', () => {
+  assert.deepEqual(packageFiles('1.2.3'), [
+    '1.2.3/compiler.node',
+    '1.2.3/abi127/compiler-module.node', '1.2.3/abi127/compiler-js.node',
+    '1.2.3/abi137/compiler-module.node', '1.2.3/abi137/compiler-js.node',
+    '1.2.3/abi147/compiler-module.node', '1.2.3/abi147/compiler-js.node',
   ]);
-  assert.equal(packageFiles().length, 1 + nodeAbis.length * (addons.length - 1));
+  assert.equal(packageFiles('1.2.3').length, 1 + nodeAbis.length * (addons.length - 1));
 });
 
 test('a platform manifest restricts installation to its system and follows the main version', () => {
@@ -32,7 +35,7 @@ test('a platform manifest restricts installation to its system and follows the m
   assert.equal(musl.name, '@pulsec/linux-x64-musl');
   assert.equal(musl.version, root.version);
   assert.deepEqual([musl.os, musl.cpu, musl.libc], [['linux'], ['x64'], ['musl']]);
-  assert.deepEqual(musl.files, packageFiles());
+  assert.deepEqual(musl.files, packageFiles(root.version));
   assert.equal(musl.engines, root.engines);
   assert.equal(musl.license, 'Apache-2.0');
   const mac = packageManifest(targets.find(target => target.name === 'darwin-arm64'), root);
@@ -67,40 +70,107 @@ test('the main package is published last, and what the registry has is skipped',
   }
 });
 
-function builtPackages() {
-  const files = new Map();
-  for (const target of targets) {
-    files.set(target.name + '/package.json', JSON.stringify(packageManifest(target, root)));
-    for (const file of packageFiles()) files.set(target.name + '/' + file, '');
+const repository = fileURLToPath(new URL('..', import.meta.url));
+const mac = targets.find(target => target.name === 'darwin-arm64');
+
+// A directory as scripts/build-prebuilt.mjs leaves it, changed by `alter` before it is staged.
+function staged(t, alter = () => {}) {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-publish-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const built = join(base, 'built');
+  for (const file of packageFiles(root.version)) {
+    mkdirSync(dirname(join(built, file)), { recursive: true });
+    writeFileSync(join(built, file), 'binary of ' + file);
   }
-  return files;
+  writeFileSync(join(built, 'package.json'), JSON.stringify(packageManifest(mac, root)));
+  alter(built);
+  const output = join(base, 'staged');
+  return { output, stage: () => stagePlatformPackage(mac, root, built, output, repository) };
 }
 
-test('complete packages of this version have no defect', () => {
-  const files = builtPackages();
-  assert.deepEqual(packageDefects(root, file => files.get(file)), []);
+function tree(directory, prefix = '') {
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ?
+    tree(join(directory, entry.name), prefix + entry.name + '/') : [prefix + entry.name]).sort();
+}
+
+test('a staged platform package holds the release manifest and the release binaries, and nothing the build added', t => {
+  const { output, stage } = staged(t, built => {
+    // What a build must not be able to pass on to the registry.
+    writeFileSync(join(built, 'package.json'), JSON.stringify({ ...packageManifest(mac, root),
+      scripts: { install: 'node steal.js' }, publishConfig: { registry: 'https://example.invalid/' } }));
+    writeFileSync(join(built, 'steal.js'), '');
+    writeFileSync(join(built, root.version, 'extra.node'), 'x');
+    mkdirSync(join(built, '0.0.1'));
+    writeFileSync(join(built, '0.0.1', 'compiler.node'), 'x');
+  });
+  stage();
+  assert.deepEqual(tree(output), [...packageFiles(root.version), 'LICENSE', 'README.md', 'package.json'].sort());
+  assert.deepEqual(JSON.parse(readFileSync(join(output, 'package.json'), 'utf8')), packageManifest(mac, root));
+  for (const file of packageFiles(root.version)) {
+    assert.equal(readFileSync(join(output, file), 'utf8'), 'binary of ' + file);
+  }
+  assert.equal(readFileSync(join(output, 'LICENSE'), 'utf8'), readFileSync(join(repository, 'LICENSE'), 'utf8'));
 });
 
-test('a missing package, a missing binary and a stale manifest each stop the release', () => {
-  const absent = builtPackages();
-  for (const key of [...absent.keys()]) if (key.startsWith('linux-x64-gnu/')) absent.delete(key);
-  assert.deepEqual(packageDefects(root, file => absent.get(file)), ['linux-x64-gnu: no package was built']);
-
-  for (const file of packageFiles()) {
-    const partial = builtPackages();
-    partial.delete('darwin-x64/' + file);
-    assert.deepEqual(packageDefects(root, name => partial.get(name)), [`darwin-x64: ${file} is missing`]);
+test('a missing, empty or linked binary stops the staging of its package', t => {
+  for (const file of packageFiles(root.version)) {
+    const absent = staged(t, built => rmSync(join(built, file)));
+    assert.throws(absent.stage, { message: `darwin-arm64: ${file} is missing` });
+    const empty = staged(t, built => writeFileSync(join(built, file), ''));
+    assert.throws(empty.stage, { message: `darwin-arm64: ${file} is not a binary` });
+    const linked = staged(t, built => {
+      rmSync(join(built, file));
+      symlinkSync('/etc/hosts', join(built, file));
+    });
+    assert.throws(linked.stage, { message: `darwin-arm64: ${file} is not a binary` });
+    const directory = staged(t, built => {
+      rmSync(join(built, file));
+      mkdirSync(join(built, file));
+    });
+    assert.throws(directory.stage, { message: `darwin-arm64: ${file} is not a binary` });
   }
+});
 
-  for (const [field, value] of [['version', '0.0.1'], ['name', '@pulsec/darwin-x64'], ['os', ['linux']],
-    ['cpu', ['x64']], ['libc', ['glibc']], ['files', ['compiler.node']]]) {
-    const stale = builtPackages();
-    const target = targets.find(target => target.name === 'darwin-arm64');
-    stale.set('darwin-arm64/package.json', JSON.stringify({ ...packageManifest(target, root), [field]: value }));
-    const defects = packageDefects(root, file => stale.get(file));
-    assert.equal(defects.length, 1, field);
-    assert.match(defects[0], new RegExp('^darwin-arm64: ' + field + ' is '));
+test('staging replaces what an earlier run left', t => {
+  const { output, stage } = staged(t);
+  mkdirSync(output, { recursive: true });
+  writeFileSync(join(output, 'leftover.js'), '');
+  stage();
+  assert.equal(existsSync(join(output, 'leftover.js')), false);
+});
+
+test('the published main manifest adds the platform packages and changes nothing else', () => {
+  const published = publishedManifest(root);
+  assert.deepEqual(published.optionalDependencies, optionalDependencies(root.version));
+  const { optionalDependencies: _, ...rest } = published;
+  assert.deepEqual(rest, root);
+  // The development manifest is not what was changed.
+  assert.equal('optionalDependencies' in root, false);
+  assert.deepEqual(publishedManifest({ ...root, optionalDependencies: { other: '1.0.0' } }).optionalDependencies,
+    { other: '1.0.0', ...optionalDependencies(root.version) });
+});
+
+test('the integrity of a tarball is the one npm records', () => {
+  // The SHA-512 of the empty input, as `npm view <package> dist.integrity` would print it.
+  assert.equal(tarballIntegrity(Buffer.alloc(0)),
+    'sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==');
+});
+
+test('a version on the registry is continued from only when it is this very build', () => {
+  const local = new Map([...names, 'pulsec'].map(name => [name, 'sha512-' + name]));
+  assert.deepEqual(registryDefects(local, new Map()), []);
+  assert.deepEqual(registryDefects(local, new Map(local)), []);
+  assert.deepEqual(registryDefects(local, new Map([[names[0], 'sha512-' + names[0]]])), []);
+  for (const name of local.keys()) {
+    // One package from another build, however many match, stops the release before anything is published.
+    const registry = new Map(local).set(name, 'sha512-other');
+    assert.deepEqual(registryDefects(local, registry), [`${name}: the registry has sha512-other, this build is sha512-${name}`]);
+    assert.deepEqual(registryDefects(local, new Map([[name, 'sha512-other']])).length, 1);
   }
+  // A main package published before its platform packages existed has no dependencies on them, so
+  // its tarball differs from this build's.
+  assert.deepEqual(registryDefects(local, new Map([['pulsec', 'sha512-without-platforms']])),
+    ['pulsec: the registry has sha512-without-platforms, this build is sha512-pulsec']);
 });
 
 test('the install builds from source unless every addon loads from a platform package', () => {

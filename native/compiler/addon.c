@@ -1,4 +1,7 @@
 #include <node_api.h>
+#ifdef TMT_V8_VALIDATOR
+#include <node_version.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -1107,6 +1110,16 @@ error:
 
 static napi_value init(napi_env env, napi_value exports) {
   napi_value entry;
+#ifdef TMT_V8_VALIDATOR
+  /* This addon registers through Node-API and calls V8, so Node.js does not check its ABI. A build
+     kept across an upgrade of Node.js must not run against another V8. */
+  const napi_node_version *running;
+  if (napi_get_node_version(env, &running) != napi_ok || running->major != NODE_MAJOR_VERSION) {
+    napi_throw_error(env, "ERR_DLOPEN_FAILED", "The pulsec native compiler was built for Node.js "
+      NODE_STRINGIFY(NODE_MAJOR_VERSION) " and cannot run on this release. Reinstall or rebuild pulsec.");
+    return NULL;
+  }
+#endif
 #ifndef TMT_DIRECT
   addon_state *state = calloc(1, sizeof(*state));
   if (!state) goto error;
