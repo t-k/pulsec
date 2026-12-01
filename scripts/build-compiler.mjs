@@ -21,6 +21,8 @@ const output = resolve(root, values.out ?? (values['audit-v8'] ? 'build/compiler
 const cxxLinkFlags = (process.env.PULSEC_CXX_LDFLAGS ?? '').split(' ').filter(Boolean);
 const auditFlags = values['audit-v8'] ? ['-DTMT_AUDIT_V8'] : [];
 const windows = process.platform === 'win32';
+// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
+const tar = windows ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
 
 // Node.js for Windows ships neither its headers nor the import library that an addon links against.
 // Both are fetched for the running release and held to the digests that the release publishes.
@@ -79,8 +81,6 @@ const platform = windows ? [`--target=${process.arch === 'arm64' ? 'aarch64' : '
   // The MSVC standard library refuses a clang older than the one it was released with; an
   // installed toolchain pairs them freely, and the headers used here do not depend on the newer one.
   '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : [];
-// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
-const tar = windows ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
 const nodeLibrary = windows ? process.env.PULSEC_NODE_LIB ?? await releaseFile(process.release.libUrl) : undefined;
 mkdirSync(output, { recursive: true });
 const scratch = mkdtempSync(resolve(output, '.compiler-'));
