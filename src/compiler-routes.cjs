@@ -1510,15 +1510,24 @@ function compile(input, options = {}, declinedNative = false) {
   if (mode === 'strip' && !/\.[cm]?ts$/i.test(file)) {
     return inputError(file, 'STRIP_DIALECT', 'strip mode requires a non-JSX TypeScript filename');
   }
+  // Shared memory may change while it is read, so every route reads one copy of it.
+  if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+    const stable = snapshot(input);
+    if (stable !== input) return compile(stable, options, declinedNative);
+  }
   const format = outputFormat(file, module);
   const typed = /\.(?:m?ts|tsx)$/i.test(file);
   const jsxFile = /\.[jt]sx$/i.test(file);
-  // In a module `await` is the operator wherever an expression may start, and TypeScript reports one
-  // that has no operand. The routes below do not all see that, so TypeScript decides such a source.
+  // TypeScript reports an `await` that it reads as the operator and that has no operand, and some of
+  // what follows an `await` that it reads as a name. The routes below do not all see that, so
+  // TypeScript decides such a source.
   if (typed && mode === 'transform' && !experimentalDecorators && (typeof input === 'string' || Buffer.isBuffer(input)) &&
       input.includes('await')) {
     const text = compilerSource(input);
-    if (text !== null && require('./compiler-ts-lower.cjs').awaitWithoutOperandInModule(text)) {
+    // TypeScript reads an .mts file as a module whatever it holds, and so a file with a JSX tag
+    // that is compiled for the automatic runtime.
+    const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && input.includes('<'));
+    if (text !== null && require('./compiler-ts-lower.cjs').awaitWithoutOperand(text, { jsx: jsxFile, module: always })) {
       return transformCompatibility(text, { file, target, outputModule: format, jsx, sourceMap });
     }
   }

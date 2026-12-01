@@ -189,7 +189,7 @@ test('review findings: a hashbang behind a byte order mark, a hashbang line endi
     assert.match(result.code, expected, source);
     const stripped = compile(source, { file: 'a.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
-    assert.ok(['AMBIGUOUS_TYPE_ERASURE', nodeStripRefusal(source)].includes(stripped.diagnostics[0].code), source);
+    assert.equal(stripped.diagnostics[0].code, nodeStripRefusal(source) ?? 'AMBIGUOUS_TYPE_ERASURE', source);
   }
   const element = compile('export const label = <span>{subtotal + tax as number * quantity}</span>;', { file: 'a.tsx', jsx: 'classic' });
   assert.match(element.code, /\(subtotal \+ tax\) \* quantity/);
