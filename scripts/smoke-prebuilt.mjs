@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { nodeAbis } from './prebuilt-targets.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
+const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
+
 const tarballs = process.argv.slice(2).map(path => resolve(path));
 if (tarballs.length !== 2) throw new Error('Usage: node scripts/smoke-prebuilt.mjs <main tarball> <platform tarball>');
 
@@ -33,7 +36,7 @@ for (const version of versions) {
     if (!response.ok) throw new Error(`${archive}: HTTP ${response.status}`);
     writeFileSync(resolve(runtimes, archive), Buffer.from(await response.arrayBuffer()));
     // The tar of Windows reads zip archives. A relative name keeps C: from being read as a remote host.
-    const unpacked = spawnSync('tar', ['-xf', archive], { cwd: runtimes, stdio: 'inherit' });
+    const unpacked = spawnSync(tar, ['-xf', archive], { cwd: runtimes, stdio: 'inherit' });
     if (unpacked.status !== 0) throw new Error(`${archive} did not unpack`);
   }
   // The variable is spelled Path on Windows, and the shell there takes forward slashes.
