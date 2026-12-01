@@ -1520,8 +1520,8 @@ function nodeStripRefusal(source) {
 }
 
 test('erasure through Node is refused where it would regroup or leave invalid code', () => {
-  // The refusal is this compiler's, or Node's own for the same source.
-  const refusal = (source, code) => code === 'AMBIGUOUS_TYPE_ERASURE' || code !== undefined && code === nodeStripRefusal(source);
+  // The refusal is Node's own where Node refuses the source, and this compiler's otherwise.
+  const refusal = (source, code) => code === (nodeStripRefusal(source) ?? 'AMBIGUOUS_TYPE_ERASURE');
   for (const source of [
     'const total = price + tax as number\n  * quantity;\nexport {};',
     'const cost = (fee: number, tax: number) => fee + tax satisfies number\n  * 2;',
