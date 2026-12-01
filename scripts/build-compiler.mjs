@@ -25,7 +25,20 @@ const windows = process.platform === 'win32';
 const tar = windows ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
 
 // Node.js for Windows ships neither its headers nor the import library that an addon links against.
-// Both are fetched for the running release and held to the digests that the release publishes.
+// Both are fetched for the running release and held to the digests that the release publishes. A
+// name in the cache appears by one rename, after the check, so that an interrupted or a concurrent
+// build leaves nothing partial behind it.
+function publish(partial, final) {
+  try {
+    renameSync(partial, final);
+  } catch (error) {
+    // Another build published the same verified content first.
+    if (!existsSync(final)) throw error;
+  } finally {
+    rmSync(partial, { recursive: true, force: true });
+  }
+}
+
 async function releaseFile(url) {
   const name = url.slice(url.indexOf('/v' + process.versions.node + '/') + process.versions.node.length + 3);
   const file = resolve(root, 'build/node-release/v' + process.versions.node, name);
@@ -39,24 +52,30 @@ async function releaseFile(url) {
   const expected = sums.split('\n').map(line => line.trim().split(/\s+/)).find(fields => fields[1] === name)?.[0];
   const bytes = await fetched(url);
   const digest = createHash('sha256').update(bytes).digest('hex');
-  if (digest !== expected) throw new Error(`${url}: SHA-256 ${digest} is not the published ${expected}`);
+  if (expected === undefined || digest !== expected) throw new Error(`${url}: SHA-256 ${digest} is not the published ${expected}`);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file + '.partial', bytes);
-  renameSync(file + '.partial', file);
+  const partial = `${file}.${process.pid}.partial`;
+  writeFileSync(partial, bytes);
+  publish(partial, file);
   return file;
 }
 
 async function releaseHeaders() {
   const archive = await releaseFile(process.release.headersUrl);
   const unpacked = resolve(dirname(archive), 'headers');
-  const include = resolve(unpacked, 'node-v' + process.versions.node, 'include/node');
-  if (!existsSync(resolve(include, 'node_api.h'))) {
-    mkdirSync(unpacked, { recursive: true });
-    // Relative names: a tar that reads C: as a remote host is on some Windows paths.
-    const extracted = spawnSync(tar, ['-xzf', '../' + archive.slice(dirname(archive).length + 1)], { cwd: unpacked, encoding: 'utf8' });
-    if (extracted.status !== 0) throw new Error(extracted.stderr || extracted.error?.message);
+  if (!existsSync(unpacked)) {
+    const partial = `${unpacked}.${process.pid}.partial`;
+    rmSync(partial, { recursive: true, force: true });
+    mkdirSync(partial, { recursive: true });
+    // A relative name: a tar that reads C: as a remote host is on some Windows paths.
+    const extracted = spawnSync(tar, ['-xzf', '../' + archive.slice(dirname(archive).length + 1)], { cwd: partial, encoding: 'utf8' });
+    if (extracted.status !== 0) {
+      rmSync(partial, { recursive: true, force: true });
+      throw new Error(extracted.stderr || extracted.error?.message);
+    }
+    publish(partial, unpacked);
   }
-  return include;
+  return resolve(unpacked, 'node-v' + process.versions.node, 'include/node');
 }
 
 const headers = [
@@ -78,9 +97,9 @@ const cpp = process.env.CXX ?? (macOS ? '/usr/bin/clang++' : windows ? 'clang++'
 const position = windows ? [] : ['-fPIC'];
 const platform = windows ? [`--target=${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`,
   '-fms-runtime-lib=static', '-D_CRT_SECURE_NO_WARNINGS', '-DNOMINMAX',
-  // The MSVC standard library refuses a clang older than the one it was released with; an
-  // installed toolchain pairs them freely, and the headers used here do not depend on the newer one.
-  '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : [];
+  // The MSVC standard library refuses a clang older than the one it was released with. A builder
+  // whose pair is known to work says so; the refusal is not lifted for pairs nobody has tried.
+  ...(process.env.PULSEC_ALLOW_STL_MISMATCH === '1' ? ['-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : [])] : [];
 const nodeLibrary = windows ? process.env.PULSEC_NODE_LIB ?? await releaseFile(process.release.libUrl) : undefined;
 mkdirSync(output, { recursive: true });
 const scratch = mkdtempSync(resolve(output, '.compiler-'));
@@ -100,8 +119,9 @@ try {
     ...auditFlags, '-isystem', headers, 'native/compiler/validate-js.cc'];
   const checked = spawnSync(cpp, [...validatorSources, '-c', '-o', validator], { cwd: root, encoding: 'utf8' });
   // A build that must ship the V8 addons says so; otherwise a failure here leaves them out.
-  if ((values['audit-v8'] || process.env.PULSEC_REQUIRE_V8_ADDONS === '1') && checked.status !== 0) {
-    throw new Error(checked.stderr || checked.error?.message);
+  if ((values['audit-v8'] || windows || process.env.PULSEC_REQUIRE_V8_ADDONS === '1') && checked.status !== 0) {
+    throw new Error((checked.stderr || checked.error?.message) + (/STL1000/.test(checked.stderr ?? '') ?
+      '\nThis clang is older than the MSVC standard library expects. Update LLVM, or set PULSEC_ALLOW_STL_MISMATCH=1 to build with this pair.' : ''));
   }
   const fastStripObj = resolve(scratch, 'fast-strip.o');
   const fastStripArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',

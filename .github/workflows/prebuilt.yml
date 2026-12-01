@@ -43,6 +43,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       IMAGE: ${{ matrix.image }}
+      # The runners pair a clang with a newer MSVC standard library; that pair builds and is tested here.
+      PULSEC_ALLOW_STL_MISMATCH: '1'
     defaults:
       run:
         shell: bash

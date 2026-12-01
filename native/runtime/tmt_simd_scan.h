@@ -351,18 +351,16 @@ static inline bool tmt_erase_type_run(uint8_t *output, const uint8_t *source) {
 #ifdef _WIN32
 /* The compiler's CPU model lives in a runtime library that the MSVC link does not bring in. Windows
    answers the same question, with the operating system's support for the wider registers included.
-   A Windows too old to know a feature reports it absent, which selects the scalar loop. */
+   A Windows too old to know a feature reports it absent, which selects the scalar loop. The answer
+   is asked for on each call, once per scan and outside its loop, so that threads share no state. */
 #ifdef __cplusplus
 extern "C"
 #endif
 __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(unsigned long feature);
 static inline unsigned tmt_projection_width(void) {
-  static unsigned width = 1;
-  if (width == 1) {
-    width = IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */) ? 32 :
-      IsProcessorFeaturePresent(36 /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */) ? 16 : 0;
-  }
-  return width;
+  if (IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */)) return 32;
+  if (IsProcessorFeaturePresent(36 /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */)) return 16;
+  return 0;
 }
 #else
 static inline unsigned tmt_projection_width(void) {

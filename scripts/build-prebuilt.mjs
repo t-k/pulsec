@@ -110,10 +110,15 @@ function systemRequirementDefects(target, file) {
     if (/GLIBCXX_|CXXABI_/.test(symbols)) defects.push(`${file}: needs the system's libstdc++`);
   } else if (target.os === 'win32') {
     // Node.js itself and the system: a C runtime DLL would need a redistributable to be installed.
-    const imports = [...captured('llvm-readobj', ['--coff-imports', file]).matchAll(/^\s*Name: (\S+)$/gm)].map(match => match[1]);
-    if (!imports.some(library => /^node\.exe$/i.test(library))) defects.push(`${file}: does not import from node.exe`);
-    for (const library of imports) {
-      if (!/^(node\.exe|kernel32\.dll|ntdll\.dll)$/i.test(library)) defects.push(`${file}: needs ${library}`);
+    // The import from node.exe is delayed, so that an executable of another name can stand in for it.
+    const listing = captured('llvm-readobj', ['--coff-imports', file]);
+    const names = kind => [...listing.matchAll(new RegExp('^' + kind + ' \\{\\r?\\n\\s*Name: (\\S+)', 'gm'))].map(match => match[1].toLowerCase());
+    const immediate = names('Import');
+    const delayed = names('DelayImport');
+    if (!delayed.includes('node.exe')) defects.push(`${file}: does not delay its import from node.exe`);
+    if (immediate.includes('node.exe')) defects.push(`${file}: imports from node.exe at load time`);
+    for (const library of [...immediate, ...delayed]) {
+      if (!/^(node\.exe|kernel32\.dll|ntdll\.dll)$/.test(library)) defects.push(`${file}: needs ${library}`);
     }
   }
   return defects;
