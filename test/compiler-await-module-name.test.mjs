@@ -440,6 +440,9 @@ test('the six previously missed TypeScript syntax errors around await are reject
     ['await\n[];', 1011],
     ['async function f(x, a) { await [x] = a; }', 1005],
     ['async function f(x, a) { await [x] =(a); }', 1005],
+    ['async function f(x, a) { await [x] =-a; }', 1005],
+    ['async function f(x, a) { await [x] =!a; }', 1005],
+    ['async function f(x, a) { await [x] +=-a; }', 1005],
     ['(let[await]); export {};', 1109],
     ['function f(x) { return await instanceof\u00a0x; }', 1109],
     ['class C { #import; static { this.#import\nawait; } }', 1109],
@@ -483,12 +486,14 @@ test('scripts with dynamic import, object keys, or TSX comparisons are not miscl
     ['var await = 1; class C { #import = 1; m() { return this.#import; } } [await];', { jsx: false, module: false }],
     ['var await = 1; if (0 < 1) [await];', { jsx: true, module: false }],
     ['/* /> */ [await];', { jsx: true, module: false }],
+    ['const x = 1 < 2; const s = "</"; [await];', { jsx: true, module: false }],
   ]) {
     assert.equal(typescriptAccepts(source, options.jsx ? 'a.tsx' : 'a.ts'), true, source);
     assert.equal(awaitWithoutOperand(source, options), false, source);
   }
   assert.equal(awaitWithoutOperand('const e = <div / >; [await];', { jsx: true, module: true }), true);
   assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('/* /> */ [await];'), false);
+  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('const x = 1 < 2; const s = "</"; [await];'), false);
   assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('const e = <div / >; [await];'), true);
 });
 
@@ -504,6 +509,7 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
     ['function f() { return await instanceof\u00a0x; }', { file: 'a.ts' }],
     ['var await: any; const f = () => f()\nconst v = [await]; export {};', { file: 'a.ts' }],
     ['var await: any; const f = () => f()\nconst v = [await]; export {};', { file: 'a.ts', mode: 'strip' }],
+    ['var await: any; const f = () => x < y, g = [await]; export {};', { file: 'a.ts', mode: 'strip' }],
   ];
   const validWithoutTs = [
     ['export async function f() { return await <i/>; }', { file: 'a.tsx', module: 'cjs' }],
@@ -515,14 +521,21 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
     ['async function f(satisfies) { return await satisfies; }', { file: 'a.ts', mode: 'strip' }],
     ['type await = number; export type X = Record<await, string>;', { file: 'a.ts' }],
     ['type await = number; export type X = Record<await, string>;', { file: 'a.ts', mode: 'strip' }],
+    ['type await = number; export type X = {} & await;', { file: 'a.ts' }],
+    ['type await = number; export type X = {} & await;', { file: 'a.ts', mode: 'strip' }],
+    ['type await = number; export const x = 1 as await;', { file: 'a.ts', mode: 'strip' }],
     ['async function f(){ return () => (1) + await; }', { file: 'a.ts' }],
     ['async function f(){ return () => (1) + await; }', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(){ return () => (1)\n + await; }', { file: 'a.ts' }],
+    ['async function f(){ return () => (1)\n + await; }', { file: 'a.ts', mode: 'strip' }],
     ['async function f(){ return () => foo<A,B>(await); }', { file: 'a.ts' }],
     ['async function f(){ return () => foo<A,B>(await); }', { file: 'a.ts', mode: 'strip' }],
     ['async\nfunction f(){ return await; }', { file: 'a.ts' }],
     ['async\nfunction f(){ return await; }', { file: 'a.ts', mode: 'strip' }],
     ['async function f(){ const o = { if(){ return await; } }; }', { file: 'a.ts' }],
     ['async function f(){ const o = { if(){ return await; } }; }', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(){ const o = true ? {} : { if(){ return await; } }; }', { file: 'a.ts' }],
+    ['async function f(){ const o = true ? {} : { if(){ return await; } }; }', { file: 'a.ts', mode: 'strip' }],
     ['export const f = (await, b) => 1;', { file: 'a.ts' }],
     ['export const o = { await };', { file: 'a.ts' }],
     ['await: for (;;) break await;', { file: 'a.ts' }],
@@ -531,6 +544,7 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
   ];
   const { awaitGate } = require('../src/compiler-ts-lower.cjs');
   assert.notEqual(awaitGate('export const f = (await: number) => await;', { jsx: false, module: false }), 'definite');
+  assert.notEqual(awaitGate('type await = number; export const x = 1 as await;', { jsx: false, module: false }), 'definite');
   const all = [...definiteInvalid, ...validWithoutTs];
   const results = compileWithoutTypeScript(all);
   for (let i = 0; i < definiteInvalid.length; i++) {
@@ -601,6 +615,14 @@ test('deeply nested blocks scale linearly in awaitWithoutOperand', () => {
 
   const asyncDeep = build(800, 100, true);
   assert.equal(awaitWithoutOperand(asyncDeep), true);
+
+  // Many `<` comparisons in a `.tsx` file without JSX elements must also stay linear.
+  const manyLt = 'export async function f(x: any) { return await x; }\n' + '1 < 2;\n'.repeat(16000);
+  const t1 = performance.now();
+  const ltRes = compile(manyLt, { file: 'a.tsx' });
+  const ltElapsed = performance.now() - t1;
+  assert.notEqual(ltRes.code, null);
+  assert.ok(ltElapsed < 250, `Expected linear TSX comparison compile (<250ms), got ${ltElapsed.toFixed(1)}ms`);
 });
 
 test('PICT matrix for await gate across contexts, forms, modes, and TypeScript availability', () => {

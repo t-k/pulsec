@@ -2557,19 +2557,33 @@ const NAME_BEHIND = /^[\p{ID_Continue}\u200c\u200d]/u;
 
 function hasJsxElement(source) {
   if (!source.includes('<')) return false;
+  const lastCloseTag = source.lastIndexOf('</');
+  const hasSelfClose = source.includes('/>') || /\/\s*>/.test(source);
+  if (lastCloseTag < 0 && !hasSelfClose) return false;
   const toks = tokenize(source, true);
   if (!toks) return true;
-  let sawLt = false;
+  let sawJsxOpen = false;
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
     if (t.type === 'punc') {
       if (t.text === '<') {
-        sawLt = true;
-        if (source.indexOf('</', t.end) >= 0) return true;
+        const prev = i > 0 ? toks[i - 1] : null;
+        const next = i + 1 < toks.length ? toks[i + 1] : null;
+        if (next && next.type === 'punc' && next.text === '/') return true;
+        // A `<` cannot start a JSX element immediately after a value token (`1 < 2`, `a < b`).
+        const startsTag = (!prev || (prev.type === 'punc'
+          ? prev.text !== ')' && prev.text !== ']'
+          : prev.text === 'return' || prev.text === 'throw' || prev.text === 'case' ||
+            prev.text === 'yield' || prev.text === 'await' || prev.text === 'default' || prev.text === 'else')) &&
+          next && (next.type === 'id' || (next.type === 'punc' && next.text === '>'));
+        if (startsTag) {
+          sawJsxOpen = true;
+          if (lastCloseTag >= t.end) return true;
+        }
       } else if (t.text === '/' && i + 1 < toks.length && toks[i + 1].type === 'punc' && toks[i + 1].text === '>') {
         return true;
       }
-    } else if (sawLt && t.type === 'str' && /\/\s*>/.test(t.text)) {
+    } else if (sawJsxOpen && t.type === 'str' && /\/\s*>/.test(t.text)) {
       return true;
     }
   }
@@ -2782,7 +2796,10 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
     let op = toks[k].text;
     let j = k;
     while (j + 1 < n && toks[j + 1].type === 'punc' && OP_CHARS.has(toks[j + 1].text) &&
-        toks[j + 1].start === toks[j].end && op.length < 4) op += toks[++j].text;
+        toks[j + 1].start === toks[j].end && op.length < 4) {
+      if (toks[j].text === '=' && toks[j + 1].text !== '=' && toks[j + 1].text !== '>') break;
+      op += toks[++j].text;
+    }
     return ASSIGNMENT_OPERATORS.has(op);
   };
   // Whether the brace at k is the body of a class, an interface or an enum.
@@ -2921,15 +2938,17 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
   let sawSuspect = false;
   let seen = 0;
   let inTypeDeclDepth = -1; // open.length of an active `type`/`interface` declaration
+  let inTypeDeclKind = ''; // 'type' or 'interface'
   let stmtHasAngle = false; // whether `<` appeared in the current statement
   open.length = 0;
   for (let i = 0; i < n; i++) {
     const t = toks[i];
     if (t.type === 'punc') {
       if (t.text === '<') stmtHasAngle = true;
+      else if (t.text === '=') stmtHasAngle = false;
       else if (t.text === ';') {
         stmtHasAngle = false;
-        if (inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) inTypeDeclDepth = -1;
+        if (inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) { inTypeDeclDepth = -1; inTypeDeclKind = ''; }
       }
       if (t.text === '(' || t.text === '[' || t.text === '{') {
         const around = open.length > 0 ? open[open.length - 1] : -1;
@@ -2941,9 +2960,14 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
           else if (around >= 0 && pattern[around] === 1 && before.type === 'punc' &&
               (toks[around].text === '{' ? before.text === ':' : before.text === '[' || before.text === ',' || before.text === '...')) pattern[i] = 1;
           if (t.text === '{') {
-            // Behind a colon a brace is a block, unless the colon stands where no statement can.
+            // Behind a colon a brace is a block, unless the colon stands where no statement can
+            // or closes the true branch of a conditional expression (`c ? {} : { ... }`).
+            const prev2 = i >= 2 ? toks[i - 2] : null;
+            const ternaryColon = before.text === ':' && prev2 !== null &&
+              !(prev2.type === 'id' && (i === 2 || (toks[i - 3].type === 'punc' && [';', '{', '}'].includes(toks[i - 3].text)) ||
+                hasNewlineBetween(source, toks[i - 3].end, prev2.start)));
             if (before.type === 'punc' ? ['=', '(', ',', '[', '?', '...'].includes(before.text) ||
-              (before.text === ':' && around >= 0 && (toks[around].text !== '{' || kind[around] !== 0)) :
+              (before.text === ':' && (ternaryColon || (around >= 0 && (toks[around].text !== '{' || kind[around] !== 0)))) :
               before.type === 'id' && before.text === 'return' && !isMember(i - 1) && !hasNewlineBetween(source, before.end, t.start)) kind[i] = OBJECT;
             else if ((before.type === 'id' || before.text === '>') && opensMembers(i)) kind[i] = MEMBERS;
           }
@@ -2953,7 +2977,10 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
         open.pop();
         if (t.text === '}') {
           stmtHasAngle = false;
-          if (inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) inTypeDeclDepth = -1;
+          if (inTypeDeclKind === 'interface' && inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) {
+            inTypeDeclDepth = -1;
+            inTypeDeclKind = '';
+          }
         }
       }
       continue;
@@ -2962,6 +2989,7 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
     if (inTypeDeclDepth >= 0 && open.length === inTypeDeclDepth && i > 0 &&
         hasNewlineBetween(source, toks[i - 1].end, t.start) && STMT_START_KEYWORDS.has(t.text)) {
       inTypeDeclDepth = -1;
+      inTypeDeclKind = '';
       stmtHasAngle = false;
     }
     if (inTypeDeclDepth < 0 && (t.text === 'type' || t.text === 'interface') && !isMember(i) &&
@@ -2971,6 +2999,7 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
           (before.type === 'id' && (before.text === 'export' || before.text === 'declare')) ||
           hasNewlineBetween(source, before.end, t.start)) {
         inTypeDeclDepth = open.length;
+        inTypeDeclKind = t.text;
       }
     }
     if (t.text !== 'await') {
@@ -3018,6 +3047,7 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
         const labelRef = prev && prev.type === 'id' && (prev.text === 'break' || prev.text === 'continue') &&
           !isMember(i - 1) && sameLine(i);
         const typePos = (prev && prev.type === 'punc' && prev.text === ':') ||
+          (prev && prev.type === 'id' && (prev.text === 'as' || prev.text === 'satisfies') && !isMember(i - 1)) ||
           (around >= 0 && isPunc(around - 1, ':'));
         if (!arrowParamParen && !labelRef && !typePos && next && next.type === 'punc' &&
             (next.text === ';' || next.text === ',' || next.text === ')' || next.text === ']')) {
@@ -3185,6 +3215,7 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
     if (before.text === ')') {
       const outer = starts.length > 0 ? starts[starts.length - 1] : -1;
       if (outer >= 0 && braceKind && braceKind[outer] !== 0) return false;
+      if (match[k - 1] === k - 2) return false; // empty `()` is a method, never a control statement
       const head = match[k - 1] - 1;
       return head >= 0 && toks[head].type === 'id' && controls.includes(toks[head].text) && !isPunc(head - 1, '.');
     }
@@ -3285,7 +3316,23 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
       if (frames.length < unsure) unsure = Infinity;
       if (fnExprDepth >= 0 && frames.length < fnExprDepth) { fnExprDepth = -1; fnExprAngle = 0; }
     } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && t.text === '<') {
-      fnExprAngle++;
+      // Only treat `<` as a type argument list (not a comparison like `x < y, g = [await]`)
+      // when a matching `>` follows within a short type-arg span before `(` or `=>`.
+      let depth = 0;
+      let isTypeArgs = false;
+      for (let j = i; j < n && j < i + 32; j++) {
+        const tj = toks[j];
+        if (tj.type === 'id') continue;
+        if (tj.type !== 'punc') break;
+        if (tj.text === '<') depth++;
+        else if (tj.text === '>') {
+          if (--depth === 0) {
+            isTypeArgs = j > i + 1 && (isPunc(j + 1, '(') || isPunc(j + 1, '=>'));
+            break;
+          }
+        } else if (!['.', ',', '[', ']', '|', '&', '?'].includes(tj.text)) break;
+      }
+      if (isTypeArgs) fnExprAngle++;
     } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && t.text === '>' && fnExprAngle > 0) {
       fnExprAngle--;
     } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && (t.text === ';' || (t.text === ',' && fnExprAngle === 0))) {
@@ -3308,9 +3355,13 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
         const behind = match[i + 1] + 1;
         if (behind < n && !(toks[behind].type === 'punc' && [',', ';', ')', ']', '}'].includes(toks[behind].text))) {
           if (kind === 'await') giveUp();
-          else if (kind === 'fn' && fnExprDepth < 0 && !hasNewline(toks[match[i + 1]].end, toks[behind].start)) {
-            fnExprDepth = frames.length;
-            fnExprAngle = 0;
+          else if (kind === 'fn' && fnExprDepth < 0) {
+            const newline = hasNewline(toks[match[i + 1]].end, toks[behind].start);
+            const continues = !newline || (toks[behind].type === 'punc' && (OP_CHARS.has(toks[behind].text) || toks[behind].text === '.' || toks[behind].text === '(' || toks[behind].text === '['));
+            if (continues) {
+              fnExprDepth = frames.length;
+              fnExprAngle = 0;
+            }
           }
         }
       } else if (kind === 'await') {
