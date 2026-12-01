@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
 import { denseCases } from '../scripts/generate-compiler-validation-cases.mjs';
 import { compile } from '../src/compiler.mjs';
@@ -4499,7 +4500,7 @@ test('R69 fast-strip TSX automatic lowering, .mts BOM source maps, catch annotat
   const rBadJsxStr = compile(pad + 'export const Bad = () => <div a="x\\"y" />;\n', { file: 'r69-bad-jsx.tsx' });
   assert.equal(rBadJsxStr.code, null, 'JSX attribute string must not treat backslash-quote as escape');
   const jsAddon = { exports: {} };
-  process.dlopen(jsAddon, new URL('../build/compiler-js.node', import.meta.url).pathname);
+  process.dlopen(jsAddon, fileURLToPath(new URL('../build/compiler-js.node', import.meta.url)));
   assert.equal(jsAddon.exports.emitFastTsx(pad + 'export function f() { try {} catch (e: string) {} }\n'), undefined,
     'emitFastTsx must decline catch (e: string)');
   assert.equal(jsAddon.exports.emitFastModule('export function f() { try {} catch (e: string) {} }\n'), undefined,
