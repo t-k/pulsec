@@ -1,0 +1,9 @@
+Addon	Platform	Beside	Build	Hoisted
+Module	Darwin	Loads	Missing	Missing
+Direct	Darwin	Missing	Loads	Missing
+Text	LinuxGnu	Missing	Missing	Loads
+Module	LinuxMusl	Loads	Missing	Missing
+Direct	Win32	Loads	Missing	Missing
+Module	Other	Missing	Missing	Missing
+Text	Darwin	Broken	Loads	Missing
+Module	LinuxGnu	Broken	Missing	Broken

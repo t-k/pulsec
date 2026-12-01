@@ -4,11 +4,26 @@
 // JavaScript routes are one native call each. Every other option, input and outcome takes the
 // complete router, which decides each case again from the start.
 const unavailable = {};
+// A prebuilt platform package sits beside this package. Its addons that call V8 are per Node.js ABI.
+const prebuilt = __dirname + '/../../@pulsec/' + process.platform + '-' + process.arch +
+  (process.platform === 'linux' ? '-gnu/' : process.platform === 'win32' ? '-msvc/' : '/');
 function nativeAddon(name) {
+  const addon = { exports: {} };
   try {
-    const addon = { exports: {} };
+    process.dlopen(addon, prebuilt + (name === 'compiler.node' ? name : 'abi' + process.versions.modules + '/' + name));
+    return addon.exports;
+  } catch {
+    // Not installed from a prebuilt package, or built for another libc or ABI.
+  }
+  try {
     process.dlopen(addon, __dirname + '/../build/' + name);
     return addon.exports;
+  } catch {
+    // No build from source either.
+  }
+  try {
+    // The rarer layouts (musl, a hoisted platform package) are worth a second file only here.
+    return require('./compiler-addon.cjs').openAddon(name);
   } catch {
     // The router reports a missing or incompatible addon.
     return unavailable;
@@ -74,7 +89,7 @@ function compile(input, options) {
     } else {
       // Spelled-out options are rarer. Their handling lives in a file that a default compile never loads.
       const result = (maps ??= require('./compiler-maps.cjs')).compileExplicit(input, options, compile, sourceKind,
-        () => pulse ??= nativeAddon('compiler-module.node'));
+        () => pulse ??= nativeAddon('compiler-module.node'), () => v8 ??= nativeAddon('compiler-js.node'));
       if (result === null) {
         return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true);
       }
