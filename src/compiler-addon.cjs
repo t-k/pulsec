@@ -7,7 +7,7 @@
 
 // The release these files belong to. A platform package keeps its binaries under this name, so one
 // of another release, which a package manager can leave beside this package, holds no candidate.
-const version = '0.2.0';
+const version = '0.3.0';
 
 // The addons that call V8 directly are tied to one Node.js ABI. The Node-API one is not.
 function addonFile(name, modules) {
