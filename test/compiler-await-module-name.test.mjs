@@ -437,11 +437,15 @@ test('a Buffer over shared memory is read once, like any other view of it', () =
 test('the six previously missed TypeScript syntax errors around await are rejected with matching diagnostics', () => {
   const missed = [
     ['await[];', 1011],
+    ['await\n[];', 1011],
     ['async function f(x, a) { await [x] = a; }', 1005],
+    ['async function f(x, a) { await [x] =(a); }', 1005],
     ['(let[await]); export {};', 1109],
     ['function f(x) { return await instanceof\u00a0x; }', 1109],
     ['class C { #import; static { this.#import\nawait; } }', 1109],
+    ['[await]; export\u00a0{};', 1109],
     ['import.meta; aw\\u0061it(arg);', 1260],
+    ['import.meta; aw\\u0061it\u00a0(arg);', 1260],
   ];
   for (const [source, expectedCode] of missed) {
     const tsRes = ts.transpileModule(source, {
@@ -478,10 +482,14 @@ test('scripts with dynamic import, object keys, or TSX comparisons are not miscl
     ['var await = 1; const o = { import: 0, export: 1 }; [await];', { jsx: false, module: false }],
     ['var await = 1; class C { #import = 1; m() { return this.#import; } } [await];', { jsx: false, module: false }],
     ['var await = 1; if (0 < 1) [await];', { jsx: true, module: false }],
+    ['/* /> */ [await];', { jsx: true, module: false }],
   ]) {
     assert.equal(typescriptAccepts(source, options.jsx ? 'a.tsx' : 'a.ts'), true, source);
     assert.equal(awaitWithoutOperand(source, options), false, source);
   }
+  assert.equal(awaitWithoutOperand('const e = <div / >; [await];', { jsx: true, module: true }), true);
+  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('/* /> */ [await];'), false);
+  assert.equal(require('../src/compiler-ts-lower.cjs').hasJsxElement('const e = <div / >; [await];'), true);
 });
 
 test('without TypeScript, definitely invalid await forms are rejected while valid ambiguous forms still compile', () => {
@@ -494,11 +502,27 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
     ['function f() { await ** 2; }', { file: 'a.ts' }],
     ['function f() { await instanceof O; }', { file: 'a.ts' }],
     ['function f() { return await instanceof\u00a0x; }', { file: 'a.ts' }],
+    ['var await: any; const f = () => f()\nconst v = [await]; export {};', { file: 'a.ts' }],
+    ['var await: any; const f = () => f()\nconst v = [await]; export {};', { file: 'a.ts', mode: 'strip' }],
   ];
   const validWithoutTs = [
     ['export async function f() { return await <i/>; }', { file: 'a.tsx', module: 'cjs' }],
     ['export async function f(p) { return await\n p?.(); }', { file: 'a.ts', module: 'cjs' }],
     ['export async function f(of) { return await of; }', { file: 'a.ts', module: 'cjs' }],
+    ['async function f(as) { return await as; }', { file: 'a.ts' }],
+    ['async function f(as) { return await as; }', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(satisfies) { return await satisfies; }', { file: 'a.ts' }],
+    ['async function f(satisfies) { return await satisfies; }', { file: 'a.ts', mode: 'strip' }],
+    ['type await = number; export type X = Record<await, string>;', { file: 'a.ts' }],
+    ['type await = number; export type X = Record<await, string>;', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(){ return () => (1) + await; }', { file: 'a.ts' }],
+    ['async function f(){ return () => (1) + await; }', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(){ return () => foo<A,B>(await); }', { file: 'a.ts' }],
+    ['async function f(){ return () => foo<A,B>(await); }', { file: 'a.ts', mode: 'strip' }],
+    ['async\nfunction f(){ return await; }', { file: 'a.ts' }],
+    ['async\nfunction f(){ return await; }', { file: 'a.ts', mode: 'strip' }],
+    ['async function f(){ const o = { if(){ return await; } }; }', { file: 'a.ts' }],
+    ['async function f(){ const o = { if(){ return await; } }; }', { file: 'a.ts', mode: 'strip' }],
     ['export const f = (await, b) => 1;', { file: 'a.ts' }],
     ['export const o = { await };', { file: 'a.ts' }],
     ['await: for (;;) break await;', { file: 'a.ts' }],
@@ -549,6 +573,12 @@ test('strip mode rejects invalid await without breaking position-preserving eras
   const scriptStrip = compile('var await: any = 1; [await];', { file: 'a.ts', mode: 'strip' });
   assert.equal(scriptStrip.backend, 'node-strip');
   assert.notEqual(scriptStrip.code, null);
+
+  // Strip syntax check must not trigger runtime export verification (e.g. when no native addon is loaded).
+  const typeRefStrip = compile('type await = number; const x: await = 1; export { x };', { file: 'a.ts', mode: 'strip' });
+  assert.equal(typeRefStrip.backend, 'node-strip');
+  assert.notEqual(typeRefStrip.code, null);
+  assert.deepEqual(typeRefStrip.diagnostics, []);
 
   const noTsStrip = compileWithoutTypeScript([
     ['[await]; export {};', { file: 'a.ts', mode: 'strip' }],
@@ -625,14 +655,17 @@ test('PICT matrix for await gate across contexts, forms, modes, and TypeScript a
   const { awaitGate } = require('../src/compiler-ts-lower.cjs');
   for (let i = 0; i < missingBatch.length; i++) {
     const { row, source, options, tsOk } = missingBatch[i];
-    const [, form, , fileKind] = row.split('\t');
+    const [context, form, , fileKind] = row.split('\t');
+    const jsx = /\.tsx$/i.test(options.file);
+    const mod = /\.mts$/i.test(options.file) || (jsx && require('../src/compiler-ts-lower.cjs').hasJsxElement(source));
+    const verdict = awaitGate(source, { jsx, module: mod });
     if (tsOk) {
-      const jsx = /\.tsx$/i.test(options.file);
-      const mod = /\.mts$/i.test(options.file) || (jsx && (source.includes('</') || source.includes('/>')));
-      assert.notEqual(awaitGate(source, { jsx, module: mod }), 'definite', `Valid code must never be definite for ${row}: ${source}`);
+      assert.notEqual(verdict, 'definite', `Valid code must never be definite for ${row}: ${source}`);
       if (fileKind === 'Ts' && (form === 'ValidOperand' || form === 'ValidName' || form === 'DynamicImportScript')) {
         assert.equal(missingRes[i].compiled, true, `Valid code must compile without TS for ${row}: ${source} (${missingRes[i].code})`);
       }
+    } else if (verdict === 'definite' || (form === 'BareSemi' && (context === 'ModuleTop' || context === 'AsyncFn' || context === 'StaticBlock'))) {
+      assert.equal(missingRes[i].compiled, false, `Definite invalid code must reject without TS for ${row}: ${source}`);
     }
   }
 });

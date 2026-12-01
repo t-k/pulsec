@@ -15,8 +15,13 @@ const REGEX_AFTER = new Set([
   'in', 'instanceof', 'new', 'else', 'do', 'yield', 'await', 'of',
 ]);
 
+function isNonAsciiSpace(c) {
+  return c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
 function isIdentStart(c) {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c >= 128;
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || (c >= 128 && !isNonAsciiSpace(c));
 }
 
 function isIdentPart(c) {
@@ -70,7 +75,7 @@ function tokenizeUncached(source, isJsx = false) {
   };
   while (i < n) {
     const ch = source.charCodeAt(i);
-    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xa0 || ch === 0xfeff || ch === 0x2028 || ch === 0x2029) {
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || (ch >= 128 && isNonAsciiSpace(ch))) {
       i++;
       continue;
     }
@@ -2540,10 +2545,36 @@ const BINARY_OPERATORS = new Set([
 const ASSIGNMENT_OPERATORS = new Set([
   '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '^=', '|=', '&&=', '||=', '??=',
 ]);
+const OP_CHARS = new Set(['=', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>', '?', '!']);
+const STMT_START_KEYWORDS = new Set([
+  'var', 'let', 'const', 'function', 'class', 'export', 'import', 'if', 'for', 'while', 'return',
+  'throw', 'try', 'switch', 'do', 'break', 'continue', 'debugger', 'async',
+]);
 const NON_ASCII_SPACE = /[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
 const ESCAPED_AWAIT_HINT = /(?:a|\\u0061|\\u\{0*61\})(?:w|\\u0077|\\u\{0*77\})(?:a|\\u0061|\\u\{0*61\})(?:i|\\u0069|\\u\{0*69\})(?:t|\\u0074|\\u\{0*74\})/;
 const NAME_BEFORE = /[\p{ID_Continue}\u200c\u200d]$/u;
 const NAME_BEHIND = /^[\p{ID_Continue}\u200c\u200d]/u;
+
+function hasJsxElement(source) {
+  if (!source.includes('<')) return false;
+  const toks = tokenize(source, true);
+  if (!toks) return true;
+  let sawLt = false;
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === 'punc') {
+      if (t.text === '<') {
+        sawLt = true;
+        if (source.indexOf('</', t.end) >= 0) return true;
+      } else if (t.text === '/' && i + 1 < toks.length && toks[i + 1].type === 'punc' && toks[i + 1].text === '>') {
+        return true;
+      }
+    } else if (sawLt && t.type === 'str' && /\/\s*>/.test(t.text)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function leadingWord(text) {
   const m = NON_ASCII_SPACE.exec(text);
@@ -2692,8 +2723,8 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
   const open = [];
   let isModule = module;
   let balanced = true;
-  // JSX text needs an element, and an element needs `</` or `/>`.
-  const jsxText = jsx && (source.includes('</') || source.includes('/>'));
+  // JSX text needs an element, and an element needs `</` or `/>` (outside comments and strings).
+  const jsxText = jsx && hasJsxElement(source);
   // The offset from which the tokens may be wrong: this lexer tells a regular expression from a
   // division by the token before the slash alone. The slash of a tag is neither.
   let doubt = Infinity;
@@ -2747,10 +2778,11 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
   };
   // Whether toks[k] begins an assignment operator (`=`, `+=`, etc., excluding `==`, `===`, `=>`).
   const isAssignmentAt = (k) => {
-    if (k >= n || toks[k].type !== 'punc') return false;
+    if (k >= n || toks[k].type !== 'punc' || !OP_CHARS.has(toks[k].text)) return false;
     let op = toks[k].text;
     let j = k;
-    while (j + 1 < n && toks[j + 1].type === 'punc' && toks[j + 1].start === toks[j].end && op.length < 4) op += toks[++j].text;
+    while (j + 1 < n && toks[j + 1].type === 'punc' && OP_CHARS.has(toks[j + 1].text) &&
+        toks[j + 1].start === toks[j].end && op.length < 4) op += toks[++j].text;
     return ASSIGNMENT_OPERATORS.has(op);
   };
   // Whether the brace at k is the body of a class, an interface or an enum.
@@ -2792,8 +2824,10 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
     if (toks[k].type !== 'punc') return toks[k].type === 'id' && !sameLine(k);
     if ([';', ',', ')', ']', '}'].includes(toks[k].text)) return true;
     // An operator that is no assignment goes on with either reading.
+    if (!OP_CHARS.has(toks[k].text)) return false;
     let operator = toks[k].text;
-    while (k + 1 < n && toks[k + 1].type === 'punc' && toks[k + 1].start === toks[k].end && operator.length < 4) operator += toks[++k].text;
+    while (k + 1 < n && toks[k + 1].type === 'punc' && OP_CHARS.has(toks[k + 1].text) &&
+        toks[k + 1].start === toks[k].end && operator.length < 4) operator += toks[++k].text;
     return BINARY_OPERATORS.has(operator);
   };
   // What this lexer takes for a regular expression is two divisions when it is read as one in
@@ -2846,21 +2880,22 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
         !(isPunc(i + 3, '=') && toks[i + 2].end === toks[i + 3].start)) return 'definite';
     if (next.type === 'id' && sameLine(i + 1)) {
       const word = leadingWord(next.text);
-      if (word === 'in' || word === 'instanceof' || word === 'as' || word === 'satisfies') return 'definite';
-      if (word === 'of') return 'suspect';
+      if (word === 'in' || word === 'instanceof') return 'definite';
+      if (word === 'as' || word === 'satisfies' || word === 'of') return 'suspect';
     }
     return null;
   };
   // Whether TypeScript rejects the `await` at i where it reads it as a name. A name cannot have
-  // a regular expression behind it, where the slash divides, nor `~c`, `!c`, `{`, `@` or empty
-  // `[]` on its line. With JSX, `await <b/>` is an element behind the operator and a comparison behind the name.
+  // a regular expression behind it, where the slash divides, nor `~c`, `!c`, `{`, `@` on its
+  // line, nor empty `[]` (even across a line break, where `[` does not trigger ASI).
+  // With JSX, `await <b/>` is an element behind the operator and a comparison behind the name.
   const rejectedAsName = (i) => {
     const next = toks[i + 1];
     if (!next) return false;
     if (next.type === 'regex') return true;
+    if (next.type === 'punc' && next.text === '[' && isPunc(i + 2, ']')) return true;
     if (next.type !== 'punc' || !sameLine(i + 1)) return false;
     if (next.text === '~' || next.text === '{' || next.text === '@') return true;
-    if (next.text === '[' && isPunc(i + 2, ']')) return true;
     // An opening tag. Before a closing tag `await` is the end of JSX text.
     if (jsx && next.text === '<' && (isPunc(i + 2, '>') || (i + 2 < n && toks[i + 2].type === 'id'))) return true;
     if (next.text !== '!') return false;
@@ -2885,13 +2920,21 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
   const names = []; // those that must not be names
   let sawSuspect = false;
   let seen = 0;
+  let inTypeDeclDepth = -1; // open.length of an active `type`/`interface` declaration
+  let stmtHasAngle = false; // whether `<` appeared in the current statement
   open.length = 0;
   for (let i = 0; i < n; i++) {
     const t = toks[i];
     if (t.type === 'punc') {
+      if (t.text === '<') stmtHasAngle = true;
+      else if (t.text === ';') {
+        stmtHasAngle = false;
+        if (inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) inTypeDeclDepth = -1;
+      }
       if (t.text === '(' || t.text === '[' || t.text === '{') {
         const around = open.length > 0 ? open[open.length - 1] : -1;
         const before = i > 0 ? toks[i - 1] : null;
+        if (t.text === '{') stmtHasAngle = false;
         // In a source with JSX a brace may stand behind text, which says nothing about it.
         if (before && t.text !== '(' && !(jsxText && t.text === '{')) {
           if (declares(i - 1)) pattern[i] = 1;
@@ -2908,10 +2951,28 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
         open.push(i);
       } else if (t.text === ')' || t.text === ']' || t.text === '}') {
         open.pop();
+        if (t.text === '}') {
+          stmtHasAngle = false;
+          if (inTypeDeclDepth >= 0 && open.length <= inTypeDeclDepth) inTypeDeclDepth = -1;
+        }
       }
       continue;
     }
     if (t.type !== 'id') continue;
+    if (inTypeDeclDepth >= 0 && open.length === inTypeDeclDepth && i > 0 &&
+        hasNewlineBetween(source, toks[i - 1].end, t.start) && STMT_START_KEYWORDS.has(t.text)) {
+      inTypeDeclDepth = -1;
+      stmtHasAngle = false;
+    }
+    if (inTypeDeclDepth < 0 && (t.text === 'type' || t.text === 'interface') && !isMember(i) &&
+        i + 1 < n && toks[i + 1].type === 'id' && sameLine(i + 1)) {
+      const before = i > 0 ? toks[i - 1] : null;
+      if (!before || (before.type === 'punc' && (before.text === ';' || before.text === '{' || before.text === '}')) ||
+          (before.type === 'id' && (before.text === 'export' || before.text === 'declare')) ||
+          hasNewlineBetween(source, before.end, t.start)) {
+        inTypeDeclDepth = open.length;
+      }
+    }
     if (t.text !== 'await') {
       // A character that is neither white space of this lexer nor part of a name is next to an `await`.
       if (t.text.length > 5 && t.text.includes('await')) {
@@ -2950,13 +3011,15 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
     if (rejectedAsName(i)) names.push(i);
     if (!startsOperand(i + 1)) {
       found.push(i);
-      if (clear) {
+      if (clear && inTypeDeclDepth < 0 && !stmtHasAngle) {
         const next = toks[i + 1];
         const arrowParamParen = around >= 0 && toks[around].text === '(' &&
           (isPunc(match[around] + 1, '=>') || isPunc(match[around] + 1, ':'));
         const labelRef = prev && prev.type === 'id' && (prev.text === 'break' || prev.text === 'continue') &&
           !isMember(i - 1) && sameLine(i);
-        if (!arrowParamParen && !labelRef && next && next.type === 'punc' &&
+        const typePos = (prev && prev.type === 'punc' && prev.text === ':') ||
+          (around >= 0 && isPunc(around - 1, ':'));
+        if (!arrowParamParen && !labelRef && !typePos && next && next.type === 'punc' &&
             (next.text === ';' || next.text === ',' || next.text === ')' || next.text === ']')) {
           definiteFound.add(i);
         }
@@ -3016,7 +3079,7 @@ function awaitGate(source, { jsx = false, module = false } = {}) {
   if (found.length === 0 && names.length === 0) return sawSuspect ? 'suspect' : 'none';
   // Only a statement at the top level makes a module for certain.
   const certainModule = (names.length > 0 || definiteFound.size > 0) && (module || hasTopLevelModuleSyntax(source));
-  const scopeVerdict = awaitIsOperatorAt(toks, found, isModule, names, certainModule, definiteFound);
+  const scopeVerdict = awaitIsOperatorAt(toks, found, isModule, names, certainModule, definiteFound, source, kind);
   if (scopeVerdict === 'definite') return 'definite';
   if (scopeVerdict === 'suspect' || sawSuspect) return 'suspect';
   return 'none';
@@ -3037,7 +3100,7 @@ function awaitWithoutOperand(source, options) {
 // The answer is also true when one of the `await` tokens at the indexes in `names` may stand where
 // `await` is a name: anywhere but plainly in an async function, in a static block or, with
 // `certainModule`, at the top level, with nothing around it but blocks, literals, calls and groups.
-function awaitIsOperatorAt(toks, found, module, names = [], certainModule = false, definiteFound = new Set()) {
+function awaitIsOperatorAt(toks, found, module, names = [], certainModule = false, definiteFound = new Set(), source = '', braceKind = null) {
   const n = toks.length;
   const match = new Int32Array(n).fill(-1);
   const open = [];
@@ -3067,7 +3130,9 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
   const guessed = new Set(); // the brackets that count as async without being known to be
   let unsure = Infinity; // the depth from which everything counts as async
   let fnExprDepth = -1; // frame depth of a non-async arrow expression body without a leading bracket
+  let fnExprAngle = 0; // angle-bracket depth at fnExprDepth (e.g. `() => foo<A, B>(await)`)
   const giveUp = () => { if (frames.length < unsure) unsure = frames.length; };
+  const hasNewline = (a, b) => source !== '' && hasNewlineBetween(source, a, b);
   let sawSuspect = false;
   // The index behind a return type that is a plain one (`: void`, `: Promise<void>`, `: a.B[]`),
   // -1 for any other type, and the index itself where no type is written.
@@ -3118,6 +3183,8 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
     if (before.type === 'id') return ['else', 'try', 'finally', 'do', 'return'].includes(before.text) && !isPunc(k - 2, '.');
     if (before.type !== 'punc') return false;
     if (before.text === ')') {
+      const outer = starts.length > 0 ? starts[starts.length - 1] : -1;
+      if (outer >= 0 && braceKind && braceKind[outer] !== 0) return false;
       const head = match[k - 1] - 1;
       return head >= 0 && toks[head].type === 'id' && controls.includes(toks[head].text) && !isPunc(head - 1, '.');
     }
@@ -3126,6 +3193,10 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
   for (let i = 0; i < n; i++) {
     const t = toks[i];
     if (t.type === 'id') {
+      if (fnExprDepth >= 0 && frames.length === fnExprDepth && fnExprAngle === 0 && i > 0 &&
+          hasNewline(toks[i - 1].end, t.start) && STMT_START_KEYWORDS.has(t.text)) {
+        fnExprDepth = -1;
+      }
       if (candidates.has(i) || asNames.has(i)) {
         if (unsure !== Infinity) { sawSuspect = true; continue; }
         let f = frames.length - 1;
@@ -3147,7 +3218,7 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
           if (!(isPunc(i - 1, '{') || isPunc(i - 1, ';') || isPunc(i - 1, '}'))) guessed.add(i + 1);
         }
       } else if (t.text === 'function' && !isPunc(i - 1, '.') && !isPunc(i - 1, '#')) {
-        const kind = isId(i - 1, 'async') && !isPunc(i - 2, '.') ? 'await' : 'fn';
+        const kind = isId(i - 1, 'async') && !isPunc(i - 2, '.') && !hasNewline(toks[i - 1].end, t.start) ? 'await' : 'fn';
         let j = i + 1;
         if (isPunc(j, '*')) j++;
         if (j < n && toks[j].type === 'id') j++;
@@ -3155,6 +3226,7 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
         else if (kind === 'await') giveUp();
       } else if (t.text === 'async' && !isPunc(i - 1, '.') && i + 1 < n) {
         const next = toks[i + 1];
+        if (hasNewline(t.end, next.start)) continue;
         if (next.type === 'id' && next.text === 'function') continue;
         if (next.type === 'id' && isPunc(i + 2, '=>')) {
           arrows.set(i + 2, 'await');
@@ -3211,9 +3283,14 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
       effCertains.pop();
       starts.pop();
       if (frames.length < unsure) unsure = Infinity;
-      if (fnExprDepth >= 0 && frames.length < fnExprDepth) fnExprDepth = -1;
-    } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && (t.text === ';' || t.text === ',')) {
+      if (fnExprDepth >= 0 && frames.length < fnExprDepth) { fnExprDepth = -1; fnExprAngle = 0; }
+    } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && t.text === '<') {
+      fnExprAngle++;
+    } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && t.text === '>' && fnExprAngle > 0) {
+      fnExprAngle--;
+    } else if (fnExprDepth >= 0 && frames.length === fnExprDepth && (t.text === ';' || (t.text === ',' && fnExprAngle === 0))) {
       fnExprDepth = -1;
+      fnExprAngle = 0;
     } else if (t.text === '=>') {
       let kind = arrows.get(i) ?? null;
       if (kind === null && isPunc(i - 1, ')')) kind = kinds.get(match[i - 1]) ?? null;
@@ -3229,12 +3306,18 @@ function awaitIsOperatorAt(toks, found, module, names = [], certainModule = fals
         // the bracket only matters for an async function, where it must be the end of the body.
         mark(i + 1, kind);
         const behind = match[i + 1] + 1;
-        if (kind === 'await' && behind < n &&
-            !(toks[behind].type === 'punc' && [',', ';', ')', ']', '}'].includes(toks[behind].text))) giveUp();
+        if (behind < n && !(toks[behind].type === 'punc' && [',', ';', ')', ']', '}'].includes(toks[behind].text))) {
+          if (kind === 'await') giveUp();
+          else if (kind === 'fn' && fnExprDepth < 0 && !hasNewline(toks[match[i + 1]].end, toks[behind].start)) {
+            fnExprDepth = frames.length;
+            fnExprAngle = 0;
+          }
+        }
       } else if (kind === 'await') {
         giveUp();
       } else if (kind === 'fn' && fnExprDepth < 0) {
         fnExprDepth = frames.length;
+        fnExprAngle = 0;
       }
     }
   }
@@ -9206,5 +9289,6 @@ module.exports = {
   awaitGate,
   awaitWithoutOperand,
   awaitsWithoutPlainOperand,
+  hasJsxElement,
   validPureJsWithSwcRelaxations,
 };

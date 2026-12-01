@@ -781,7 +781,9 @@ function stripUncached(source, file) {
     if (source.includes('await') || source.includes('\\u')) {
       const verdict = require('./compiler-ts-lower.cjs').awaitGate(source, { jsx: false, module: /\.mts$/i.test(file) });
       if (verdict !== 'none') {
-        const decided = transformCompatibility(source, { file, target: 'esnext', outputModule: 'preserve', jsx: 'preserve', sourceMap: false });
+        const decided = transformCompatibility(source, {
+          file, target: 'esnext', outputModule: 'preserve', jsx: 'preserve', sourceMap: false, verifyExports: false,
+        });
         if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') {
           if (decided.code === null) return fail('node-strip', decided.diagnostics);
         } else if (verdict === 'definite') {
@@ -1541,7 +1543,7 @@ function compile(input, options = {}, declinedNative = false) {
     const text = compilerSource(input);
     // TypeScript reads an .mts file as a module whatever it holds, and so a file with a JSX element
     // that is compiled for the automatic runtime.
-    const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && text !== null && (text.includes('</') || text.includes('/>')));
+    const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && text !== null && require('./compiler-ts-lower.cjs').hasJsxElement(text));
     const verdict = text !== null ? require('./compiler-ts-lower.cjs').awaitGate(text, { jsx: jsxFile, module: always }) : 'none';
     if (verdict !== 'none') {
       const decided = transformCompatibility(text, {

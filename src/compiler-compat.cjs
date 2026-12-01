@@ -32,7 +32,7 @@ function commonJsError(code, file) {
   }
 }
 
-function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false }, verifyRuntimeExports, fail) {
+function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false, verifyExports = true }, verifyRuntimeExports, fail) {
   let ts;
   try {
     ts = require('typescript');
@@ -108,7 +108,7 @@ function transform(source, { file, target, outputModule, jsx, sourceMap, experim
     if (error) return fail('typescript', [...diagnostics, error]);
   }
   const output = { backend: 'typescript', code, sourceMap: map, diagnostics };
-  return outputModule === 'cjs' ? output : verifyRuntimeExports(output, file);
+  return outputModule === 'cjs' || !verifyExports ? output : verifyRuntimeExports(output, file);
 }
 
 function hasSplitDeclare(source, code) {
