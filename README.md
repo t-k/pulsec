@@ -19,8 +19,9 @@ npm install pulsec
 | macOS 11+, Apple silicon / Intel | `@pulsec/darwin-arm64`, `@pulsec/darwin-x64` |
 | Linux, glibc 2.28+, arm64 / x64 | `@pulsec/linux-arm64-gnu`, `@pulsec/linux-x64-gnu` |
 | Linux, musl (Alpine), arm64 / x64 | `@pulsec/linux-arm64-musl`, `@pulsec/linux-x64-musl` |
+| Windows, arm64 / x64 | `@pulsec/win32-arm64-msvc`, `@pulsec/win32-x64-msvc` |
 
-The matching package is an optional dependency that your package manager selects. Each one carries binaries for Node.js 22, 24 and 26. On any other system or Node.js release, the install script compiles the addons from source with your local C11/C++20 toolchain; `PULSEC_BUILD_FROM_SOURCE=1` asks for that build everywhere, and a build from source takes precedence over a prebuilt package.
+The matching package is an optional dependency that your package manager selects. Each one carries binaries for Node.js 22, 24 and 26. On any other system or Node.js release, the install script compiles the addons from source with your local C11/C++20 toolchain (on Windows, clang with the MSVC libraries, and the headers and import library of your Node.js release are downloaded); `PULSEC_BUILD_FROM_SOURCE=1` asks for that build everywhere, and a build from source takes precedence over a prebuilt package.
 
 `typescript` is an optional peer dependency (`>=5.9.3 <7`). `pulsec` compiles standard TypeScript, TSX, JSX, and JavaScript natively without loading TypeScript, and lazily falls back to `typescript` when installed for unsupported syntax edge cases or complex `isolatedDeclarations` `.d.ts` emission. If a fallback is required and `typescript` is not installed, `pulsec` returns a structured `TYPESCRIPT_REQUIRED` diagnostic instead of throwing.
 
@@ -95,7 +96,7 @@ Emits `.d.ts` declarations for `isolatedDeclarations`-compatible TypeScript modu
 ## Requirements
 
 - Node.js `^22.18.0 || >=24.11.0`
-- macOS or Linux. A C11 / C++20 compiler (`clang`/`clang++` on macOS, `cc`/`c++` on Linux) is needed only where no prebuilt package applies
+- macOS, Linux or Windows. A C11 / C++20 compiler (`clang`/`clang++` on macOS and Windows, `cc`/`c++` on Linux) is needed only where no prebuilt package applies
 
 ## Development
 
