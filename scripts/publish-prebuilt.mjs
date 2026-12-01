@@ -1,11 +1,11 @@
 // Publishes a release: every platform package, then the main package with those as exact optional
-// dependencies. Each package is assembled here from the files this release is allowed to hold, packed
-// once, and that tarball is what the registry is compared against and what is published. A version
-// the registry already has must be that same tarball, so the job can be rerun after a failure and
-// cannot mix two builds. The order and the rerun are modelled in verification/tla/PublishPrebuilt.tla.
+// dependencies. Each tarball is made once, by the job that built and checked it (--pack-only), and
+// that file is what is verified here, compared against the registry, and published. A version the
+// registry already has must be that same tarball, so the job can be rerun after a failure and cannot
+// mix two builds. The order and the rerun are modelled in verification/tla/PublishPrebuilt.tla.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -56,18 +56,84 @@ export function registryDefects(local, registry) {
   return defects;
 }
 
+// Returns what keeps an unpacked tarball from being the package this release publishes, one line per
+// defect: its manifest must be the expected one, and its files exactly the expected ones, each a
+// non-empty regular file. `contents` maps a file to the bytes it must have, for the files that are known.
+export function unpackedDefects(label, directory, manifest, files, contents = new Map()) {
+  const defects = [];
+  const found = [];
+  const walk = prefix => {
+    for (const entry of readdirSync(resolve(directory, prefix), { withFileTypes: true })) {
+      const path = prefix + entry.name;
+      if (entry.isDirectory()) walk(path + '/');
+      else {
+        found.push(path);
+        if (!entry.isFile()) defects.push(`${label}: ${path} is not a regular file`);
+        else if (lstatSync(resolve(directory, path)).size === 0) defects.push(`${label}: ${path} is empty`);
+        else if (contents.has(path) && !contents.get(path).equals(readFileSync(resolve(directory, path)))) {
+          defects.push(`${label}: ${path} differs from this release`);
+        }
+      }
+    }
+  };
+  walk('');
+  const expected = new Set([...files, 'package.json']);
+  for (const path of found) if (!expected.has(path)) defects.push(`${label}: ${path} is not part of the package`);
+  for (const path of expected) if (!found.includes(path)) defects.push(`${label}: ${path} is missing`);
+  if (found.includes('package.json')) {
+    let actual;
+    try {
+      actual = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
+    } catch {
+      actual = undefined;
+    }
+    if (JSON.stringify(actual) !== JSON.stringify(manifest)) defects.push(`${label}: the manifest is not the one of this release`);
+  }
+  return defects;
+}
+
+// Reads `npm view <name>@<version> version dist.integrity --json`. Returns undefined for a version the
+// registry does not have, and its integrity for one it has. Anything else leaves the answer unknown,
+// and a release must not start on an unknown registry.
+export function registryIntegrity(specifier, status, stdout) {
+  const text = stdout.trim();
+  let answer;
+  try {
+    answer = text === '' ? undefined : JSON.parse(text);
+  } catch {
+    throw new Error(`npm view ${specifier} did not answer in JSON`);
+  }
+  if (status !== 0) {
+    if (answer?.error?.code === 'E404') return undefined;
+    throw new Error(`npm view ${specifier} failed: ${answer?.error?.code ?? 'no error code'}`);
+  }
+  // npm prints nothing for a version that an existing package does not have.
+  if (answer === undefined) return undefined;
+  const integrity = answer['dist.integrity'];
+  if (typeof integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
+    throw new Error(`npm view ${specifier} gave no usable integrity`);
+  }
+  return integrity;
+}
+
+// The artifact whose copy of the main package is the one published. Every build job packs the main
+// package to check its own platform package against it.
+export const mainTarballTarget = 'linux-x64-gnu';
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: {
-    // The directory that holds one built package directory per target.
-    packages: { type: 'string' },
-    'dry-run': { type: 'boolean' },
-    // Stage and pack the main package and one target's, print the two tarballs, and ask the registry nothing.
+    // Stage and pack the main package and one target's from --packages into build/publish, print the
+    // two tarballs, and ask the registry nothing.
     'pack-only': { type: 'boolean' },
     target: { type: 'string' },
+    // The directory that holds one built package directory per target (scripts/build-prebuilt.mjs).
+    packages: { type: 'string' },
+    // The directory that holds one prebuilt-<target> directory of tarballs per target.
+    tarballs: { type: 'string' },
+    'dry-run': { type: 'boolean' },
   } });
   const repository = fileURLToPath(new URL('..', import.meta.url));
   const root = JSON.parse(readFileSync(resolve(repository, 'package.json'), 'utf8'));
-  const packages = resolve(repository, values.packages ?? 'build/prebuilt');
   const staging = resolve(repository, 'build/publish');
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
@@ -77,47 +143,75 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed in ${cwd}`);
     return result.stdout;
   };
-  // Scripts stay off: nothing in a staged directory is meant to run.
-  const pack = directory => resolve(staging,
-    JSON.parse(run(['pack', '--json', '--ignore-scripts', '--pack-destination', staging], directory))[0].filename);
+  const unpack = (tarball, directory) => {
+    mkdirSync(directory, { recursive: true });
+    const unpacked = spawnSync('tar', ['-xzf', tarball, '-C', directory, '--strip-components', '1'], { stdio: 'inherit' });
+    if (unpacked.status !== 0) throw new Error(`${tarball} did not unpack`);
+  };
+  const tarballName = name => name.replace('@', '').replace('/', '-') + '-' + root.version + '.tgz';
+  // The files of the main package as this checkout packs them. Scripts stay off throughout.
+  const mainFiles = () => JSON.parse(run(['pack', '--json', '--dry-run', '--ignore-scripts'], repository))[0]
+    .files.map(file => file.path).filter(path => path !== 'package.json');
 
-  const packed = values['pack-only'] ? targets.filter(target => target.name === values.target) : targets;
-  if (packed.length === 0) throw new Error(`--pack-only needs --target, one of ${targets.map(target => target.name).join(', ')}`);
-  const tarballs = new Map();
-  for (const target of packed) {
-    const staged = resolve(staging, target.name);
-    stagePlatformPackage(target, root, resolve(packages, target.name), staged, repository);
-    tarballs.set(packageName(target), pack(staged));
-  }
-  // The main package is packed as it is, unpacked, and given the platform packages there, so that
-  // the tracked manifest stays as development needs it.
-  const plain = pack(repository);
-  const main = resolve(staging, 'main');
-  mkdirSync(main);
-  const unpacked = spawnSync('tar', ['-xzf', plain, '-C', main, '--strip-components', '1'], { stdio: 'inherit' });
-  if (unpacked.status !== 0) throw new Error('The main package did not unpack');
-  rmSync(plain);
-  writeFileSync(resolve(main, 'package.json'), JSON.stringify(publishedManifest(root), null, 2) + '\n');
-  tarballs.set(root.name, pack(main));
   if (values['pack-only']) {
-    for (const tarball of tarballs.values()) console.log(tarball);
+    const target = targets.find(target => target.name === values.target);
+    if (!target) throw new Error(`--pack-only needs --target, one of ${targets.map(target => target.name).join(', ')}`);
+    const pack = directory => resolve(staging,
+      JSON.parse(run(['pack', '--json', '--ignore-scripts', '--pack-destination', staging], directory))[0].filename);
+    const staged = resolve(staging, target.name);
+    stagePlatformPackage(target, root, resolve(repository, values.packages ?? 'build/prebuilt', target.name), staged, repository);
+    console.log(pack(staged));
+    // The main package is packed as it is, unpacked, and given the platform packages there, so that
+    // the tracked manifest stays as development needs it.
+    const plain = pack(repository);
+    const main = resolve(staging, 'main');
+    unpack(plain, main);
+    rmSync(plain);
+    writeFileSync(resolve(main, 'package.json'), JSON.stringify(publishedManifest(root), null, 2) + '\n');
+    console.log(pack(main));
     process.exit(0);
   }
 
+  const artifacts = resolve(repository, values.tarballs ?? 'build/artifacts');
+  const tarballs = new Map(targets.map(target =>
+    [packageName(target), resolve(artifacts, 'prebuilt-' + target.name, tarballName(packageName(target)))]));
+  tarballs.set(root.name, resolve(artifacts, 'prebuilt-' + mainTarballTarget, tarballName(root.name)));
+
+  // Nothing is published before every tarball is known to hold this release and nothing else.
+  const defects = [];
+  for (const target of targets) {
+    const tarball = tarballs.get(packageName(target));
+    if (!lstatSync(tarball, { throwIfNoEntry: false })?.isFile()) {
+      defects.push(`${target.name}: ${tarball} is missing`);
+      continue;
+    }
+    const unpacked = resolve(staging, 'verify', target.name);
+    unpack(tarball, unpacked);
+    defects.push(...unpackedDefects(target.name, unpacked, packageManifest(target, root),
+      [...packageFiles(root.version), 'README.md', 'LICENSE']));
+  }
+  const mainTarball = tarballs.get(root.name);
+  if (!lstatSync(mainTarball, { throwIfNoEntry: false })?.isFile()) defects.push(`${root.name}: ${mainTarball} is missing`);
+  else {
+    const unpacked = resolve(staging, 'verify', 'main');
+    unpack(mainTarball, unpacked);
+    const files = mainFiles();
+    defects.push(...unpackedDefects(root.name, unpacked, publishedManifest(root), files,
+      new Map(files.map(path => [path, readFileSync(resolve(repository, path))]))));
+  }
+  if (defects.length) throw new Error('The tarballs are not this release:\n' + defects.join('\n'));
+
   const local = new Map([...tarballs].map(([name, tarball]) => [name, tarballIntegrity(readFileSync(tarball))]));
-  // A version the registry does not have is E404. Any other failure leaves the answer unknown.
   const registry = new Map();
   for (const name of local.keys()) {
     const specifier = name + '@' + root.version;
-    const viewed = spawnSync(npm, ['view', specifier, 'dist.integrity', '--json'], { encoding: 'utf8' });
-    if (viewed.status === 0 && viewed.stdout.trim() !== '') registry.set(name, JSON.parse(viewed.stdout));
-    else if (viewed.status !== 0 && !/E404/.test(viewed.stdout + viewed.stderr)) {
-      throw new Error(`npm view ${specifier} failed:\n${viewed.stderr}`);
-    }
+    const viewed = spawnSync(npm, ['view', specifier, 'version', 'dist.integrity', '--json'], { encoding: 'utf8' });
+    const integrity = registryIntegrity(specifier, viewed.status, viewed.stdout);
+    if (integrity !== undefined) registry.set(name, integrity);
   }
-  const defects = registryDefects(local, registry);
-  if (defects.length) {
-    throw new Error('This release is already on the registry with other contents. Publish a new version.\n' + defects.join('\n'));
+  const mismatches = registryDefects(local, registry);
+  if (mismatches.length) {
+    throw new Error('This release is already on the registry with other contents. Publish a new version.\n' + mismatches.join('\n'));
   }
   const published = new Set([...registry.keys()].map(name => name + '@' + root.version));
   for (const name of publishPlan(root.version, published, root.name)) {

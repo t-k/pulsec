@@ -71,12 +71,14 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
   function openAddon(name) {
     const file = addonFile(name, modules);
     const failures = [];
-    const found = load(directory + '/../build/' + name, failures) ?? beside(file, failures) ?? hoisted(file, failures);
+    const local = directory + '/../build/' + name;
+    const found = load(local, failures) ?? beside(file, failures) ?? hoisted(file, failures);
     if (found !== undefined) return found;
     // A binary that is there and does not load is a defect to report, not an addon that was never
-    // installed. Its failure carries the path; the failure of an absent local build stands for the rest.
+    // installed. Its failure carries the path, and whether it came from a platform package: a local
+    // build can be left over from another Node.js, a packaged binary for this release and ABI cannot.
     for (const { path, error } of failures) {
-      if (exists(path)) throw Object.assign(error, { addonPath: path });
+      if (exists(path)) throw Object.assign(error, { addonPath: path, addonPackaged: path !== local });
     }
     throw failures[0].error;
   }

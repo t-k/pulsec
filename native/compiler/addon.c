@@ -1108,15 +1108,30 @@ error:
   return NULL;
 }
 
+#ifdef TMT_V8_VALIDATOR
+/* True when process.versions.modules is the ABI this file was compiled against. */
+static bool built_for_running_abi(napi_env env) {
+  napi_value global, process, versions, modules;
+  char running[sizeof(NODE_STRINGIFY(NODE_MODULE_VERSION)) + 1];
+  size_t length;
+  return napi_get_global(env, &global) == napi_ok &&
+    napi_get_named_property(env, global, "process", &process) == napi_ok &&
+    napi_get_named_property(env, process, "versions", &versions) == napi_ok &&
+    napi_get_named_property(env, versions, "modules", &modules) == napi_ok &&
+    napi_get_value_string_utf8(env, modules, running, sizeof(running), &length) == napi_ok &&
+    strcmp(running, NODE_STRINGIFY(NODE_MODULE_VERSION)) == 0;
+}
+#endif
+
 static napi_value init(napi_env env, napi_value exports) {
   napi_value entry;
 #ifdef TMT_V8_VALIDATOR
   /* This addon registers through Node-API and calls V8, so Node.js does not check its ABI. A build
-     kept across an upgrade of Node.js must not run against another V8. */
-  const napi_node_version *running;
-  if (napi_get_node_version(env, &running) != napi_ok || running->major != NODE_MAJOR_VERSION) {
-    napi_throw_error(env, "ERR_DLOPEN_FAILED", "The pulsec native compiler was built for Node.js "
-      NODE_STRINGIFY(NODE_MAJOR_VERSION) " and cannot run on this release. Reinstall or rebuild pulsec.");
+     kept across an upgrade of Node.js, or opened by an embedder with an ABI of its own, must not
+     run against another V8. */
+  if (!built_for_running_abi(env)) {
+    napi_throw_error(env, "ERR_DLOPEN_FAILED", "The pulsec native compiler was built for Node.js ABI "
+      NODE_STRINGIFY(NODE_MODULE_VERSION) " and cannot run on this one. Reinstall or rebuild pulsec.");
     return NULL;
   }
 #endif

@@ -16,8 +16,8 @@ jobs:
     name: Prebuilt packages
     uses: ./.github/workflows/prebuilt.yml
 
-  # After a failure, rerun the failed jobs only: the platform packages already on npm must be the
-  # ones this run built, and a full rerun builds new ones.
+  # After a failure, rerun the failed jobs only: the packages already on npm must be the tarballs
+  # this run built, and a full rerun builds new ones. The tarballs are kept for 30 days.
   publish:
     name: Publish to npm (Trusted Publisher)
     needs: prebuilt
@@ -52,11 +52,5 @@ jobs:
         with:
           pattern: prebuilt-*
           path: build/artifacts
-      - name: Lay the platform packages out by target
-        run: |
-          mkdir -p build/prebuilt
-          for artifact in build/artifacts/prebuilt-*; do
-            mv "$artifact" "build/prebuilt/${artifact##*/prebuilt-}"
-          done
       - name: Publish the platform packages, then the main package, with OIDC provenance
-        run: node scripts/publish-prebuilt.mjs
+        run: node scripts/publish-prebuilt.mjs --tarballs build/artifacts

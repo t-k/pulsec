@@ -76,7 +76,8 @@ for (const [index, row] of rows.entries()) {
       assert.deepEqual(opener.openAddon(name), { path: paths[source] });
     } else if (broken !== undefined) {
       // An installed binary that does not load is reported with its own failure and path.
-      assert.throws(() => opener.openAddon(name), { code: 'ERR_DLOPEN_FAILED', at: paths[broken], addonPath: paths[broken] });
+      assert.throws(() => opener.openAddon(name),
+        { code: 'ERR_DLOPEN_FAILED', at: paths[broken], addonPath: paths[broken], addonPackaged: broken !== 'build' });
     } else {
       // Nothing is installed: the absent local build stands for all, with no path to blame.
       assert.throws(() => opener.openAddon(name), error => {
@@ -265,13 +266,13 @@ function layout(t) {
   cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
   cpSync(join(root, 'package.json'), join(main, 'package.json'));
   // Puts the built addons, or files that are no addons, where a platform package of a release keeps them.
-  const place = (packageDirectory, release, { broken = false } = {}) => {
+  const place = (packageDirectory, release, { broken = () => false } = {}) => {
     const directory = join(base, packageDirectory);
     mkdirSync(join(directory, release, 'abi' + process.versions.modules), { recursive: true });
     writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: hostPackage, version: release }));
     for (const name of addons) {
       const file = join(directory, addonFile(name, process.versions.modules).replace(version, release));
-      if (broken) writeFileSync(file, 'not an addon');
+      if (broken(name)) writeFileSync(file, 'not an addon');
       else cpSync(join(root, 'build', name), file);
     }
   };
@@ -327,7 +328,7 @@ test('the entry and the router open the same platform package', { skip: !built |
 
 test('an installed binary that does not load is an error that names it, not a missing addon', { skip: !built }, t => {
   const { main, place } = layout(t);
-  place('node_modules/' + hostPackage, version, { broken: true });
+  place('node_modules/' + hostPackage, version, { broken: () => true });
   const result = run(main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
@@ -336,13 +337,42 @@ test('an installed binary that does not load is an error that names it, not a mi
     for (const name of ${JSON.stringify(addons)}) {
       assert.equal(openPrebuilt(name), undefined, name);
       assert.throws(() => openAddon(name), error =>
-        error.code === 'ERR_DLOPEN_FAILED' && error.addonPath.includes(${JSON.stringify(hostPackage)}) && error.addonPath.endsWith(name));
+        error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true &&
+        error.addonPath.includes(${JSON.stringify(hostPackage)}) && error.addonPath.endsWith(name));
     }
     // The direct addon is required, so its failure reaches the caller instead of a TypeScript fallback.
     assert.throws(() => require('./src/compiler.cjs').compile('export const answer: number = 42;'),
       error => error.code === 'ERR_DLOPEN_FAILED' && error.addonPath.endsWith('compiler.node'));
   `);
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('a packaged V8 addon that does not load is reported, while a local one of another Node.js is done without', {
+  skip: !built,
+}, t => {
+  const packaged = layout(t);
+  packaged.place('node_modules/' + hostPackage, version, { broken: name => name !== 'compiler.node' });
+  const typed = 'import { x } from "./x.js";\nexport function f(a: number) { return <i>{a + x}</i>; }\n';
+  const thrown = run(packaged.main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    assert.throws(() => compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), error =>
+      error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && /compiler-(module|js)\\.node$/.test(error.addonPath));
+  `);
+  assert.equal(thrown.status, 0, thrown.stderr);
+
+  const local = layout(t);
+  mkdirSync(join(local.main, 'build'));
+  cpSync(join(root, 'build/compiler.node'), join(local.main, 'build/compiler.node'));
+  for (const name of addons.slice(1)) writeFileSync(join(local.main, 'build', name), 'not an addon');
+  const tolerated = run(local.main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    assert.equal(typeof compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), 'object');
+  `);
+  assert.equal(tolerated.status, 0, tolerated.stderr);
 });
 
 // A package built by scripts/build-prebuilt.mjs holds the full parser for the other ABIs as well.
@@ -355,8 +385,29 @@ test('the full parser built for another Node.js ABI refuses to load', { skip: ot
     try {
       process.dlopen({ exports: {} }, ${JSON.stringify(join(packaged, 'abi' + otherAbi, 'compiler-module.node'))});
     } catch (error) {
-      console.log(error.code + ' ' + /built for Node\\.js \\d+/.test(error.message));
+      console.log(error.code + ' ' + /built for Node\\.js ABI \\d+/.test(error.message));
     }
   `], { encoding: 'utf8', timeout: 15_000 });
   assert.equal(result.stdout.trim(), 'ERR_DLOPEN_FAILED true', result.stderr);
+});
+
+// An embedder can keep the Node.js major and change the ABI, which the local build's path does not name.
+test('the full parser refuses an ABI other than the one it was built for, on the same Node.js release', { skip: !built }, () => {
+  const result = spawnSync(process.execPath, ['-e', `
+    const open = () => process.dlopen({ exports: {} }, ${JSON.stringify(join(root, 'build/compiler-module.node'))});
+    const versions = process.versions;
+    for (const modules of [String(Number(versions.modules) + 1), versions.modules + '0', '', undefined, 137n]) {
+      Object.defineProperty(process, 'versions', { value: { ...versions, modules }, configurable: true });
+      try {
+        open();
+        console.log('opened as ' + String(modules));
+      } catch (error) {
+        if (error.code !== 'ERR_DLOPEN_FAILED' || !/built for Node\\.js ABI \\d+/.test(error.message)) console.log(error.message);
+      }
+    }
+    Object.defineProperty(process, 'versions', { value: versions, configurable: true });
+    open();
+    console.log('opened');
+  `], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.stdout.trim(), 'opened', result.stderr);
 });
