@@ -24,7 +24,9 @@ try {
   } else {
     if (positionals.length !== 1) throw new Error('Expected one source filename or - for stdin');
     const [input] = positionals;
-    const file = values.file ?? (input === '-' ? 'stdin.ts' : input);
+    const given = values.file ?? (input === '-' ? 'stdin.ts' : input);
+    // The compiler reads a name with slashes. A backslash is a separator on Windows alone.
+    const file = process.platform === 'win32' ? given.replaceAll('\\', '/') : given;
     const result = compile(readFileSync(input === '-' ? 0 : input), {
       file, target: values.target, module: values.module, jsx: values.jsx,
       mode: values.strip ? 'strip' : 'transform', sourceMap: values['source-map'],
@@ -32,7 +34,9 @@ try {
     });
     if (result.code === null) {
       for (const diagnostic of result.diagnostics) {
-        console.error(`${diagnostic.file} [${diagnostic.start}..${diagnostic.end}] ${diagnostic.message}`);
+        // The name is shown as it was given.
+        const name = diagnostic.file === file ? given : diagnostic.file;
+        console.error(`${name} [${diagnostic.start}..${diagnostic.end}] ${diagnostic.message}`);
       }
       process.exitCode = 1;
     } else {

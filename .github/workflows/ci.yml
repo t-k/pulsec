@@ -24,6 +24,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # The Windows runner pairs a clang with a newer MSVC standard library; that pair builds and is tested here.
+      PULSEC_ALLOW_STL_MISMATCH: '1'
     strategy:
       fail-fast: false
       matrix:

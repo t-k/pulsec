@@ -123,7 +123,7 @@ export function registryIntegrity(specifier, status, stdout) {
 // package to check its own platform package against it.
 export const mainTarballTarget = 'linux-x64-gnu';
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const { values } = parseArgs({ options: {
     // Stage and pack the main package and one target's from --packages into build/publish, print the
     // two tarballs, and ask the registry nothing.
@@ -140,10 +140,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const staging = resolve(repository, 'build/publish');
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  // npm is a command script on Windows, which only a shell starts, and a shell reads the paths among
+  // the arguments again. Its JavaScript entry is started directly there instead.
+  const [npm, entry] = process.platform === 'win32' ?
+    [process.execPath, [process.env.npm_execpath ?? resolve(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')]] : ['npm', []];
   const run = (args, cwd) => {
-    // npm is a command script on Windows, which only a shell starts.
-    const result = spawnSync(npm, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], shell: process.platform === 'win32' });
+    const result = spawnSync(npm, [...entry, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
     if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed in ${cwd}`);
     return result.stdout;
   };
@@ -210,7 +212,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const registry = new Map();
   for (const name of local.keys()) {
     const specifier = name + '@' + root.version;
-    const viewed = spawnSync(npm, ['view', specifier, 'version', 'dist.integrity', '--json'], { encoding: 'utf8', shell: process.platform === 'win32' });
+    const viewed = spawnSync(npm, [...entry, 'view', specifier, 'version', 'dist.integrity', '--json'], { encoding: 'utf8' });
     const integrity = registryIntegrity(specifier, viewed.status, viewed.stdout);
     if (integrity !== undefined) registry.set(name, integrity);
   }
