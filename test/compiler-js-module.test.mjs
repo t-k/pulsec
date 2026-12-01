@@ -164,6 +164,16 @@ test('large JavaScript module Buffers match string compilation and scale linearl
   const paddedDirective = '/// <reference path="./a.js" />\n' + large;
   assert.deepEqual(compile(Buffer.from(paddedDirective), { file: 'sample.mjs' }), compile(paddedDirective, { file: 'sample.mjs' }));
 
+  // Boundary sizes around the 2048B threshold match between Buffer and string for both .js and .mjs.
+  for (const targetLen of [2047, 2048, 2049]) {
+    const head = 'export const a = 1;//';
+    const src = head + 'x'.repeat(targetLen - head.length);
+    assert.equal(Buffer.byteLength(src), targetLen);
+    for (const file of ['edge.js', 'edge.mjs']) {
+      assert.deepEqual(compile(Buffer.from(src), { file }), compile(src, { file }), `${file}:${targetLen}`);
+    }
+  }
+
   // Verify linear scaling for Buffer input (8x exports stays well below quadratic 64x).
   const bSmall = Buffer.from(small);
   const bLarge = Buffer.from(large);

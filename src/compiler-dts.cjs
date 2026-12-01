@@ -67,12 +67,10 @@ function skipBalanced(text, pos, open, close) {
     }
     if (c === '`') {
       i++;
-      let tplDepth = 0;
       while (i < text.length) {
         if (text[i] === '\\') { i += 2; continue; }
-        if (text[i] === '`' && tplDepth === 0) break;
-        if (text[i] === '$' && text[i + 1] === '{') { tplDepth++; i += 2; continue; }
-        if (text[i] === '}' && tplDepth > 0) { tplDepth--; i++; continue; }
+        if (text[i] === '`') break;
+        if (text[i] === '$' && text[i + 1] === '{') return -1;
         i++;
       }
       if (i >= text.length) return -1;
@@ -164,12 +162,10 @@ function scanStmtEnd(text, pos, rejectComma = false) {
     }
     if (c === '`') {
       i++;
-      let tplDepth = 0;
       while (i < text.length) {
         if (text[i] === '\\') { i += 2; continue; }
-        if (text[i] === '`' && tplDepth === 0) break;
-        if (text[i] === '$' && text[i + 1] === '{') { tplDepth++; i += 2; continue; }
-        if (text[i] === '}' && tplDepth > 0) { tplDepth--; i++; continue; }
+        if (text[i] === '`') break;
+        if (text[i] === '$' && text[i + 1] === '{') return -1;
         i++;
       }
       if (i >= text.length) return -1;
@@ -277,6 +273,7 @@ function scanBodyIdentifiers(body) {
         continue;
       }
     }
+    if (c === 96 /* ` */) return null;
     if (c === 34 /* " */ || c === 39 /* ' */) {
       const quote = c;
       i++;
@@ -518,6 +515,7 @@ function emitNativeDts(source, file) {
   if (!hasExport) return null;
   const body = decls.join('\n');
   const scanned = (localNames.size > 0 || imports.length > 0) ? scanBodyIdentifiers(body) : null;
+  if ((localNames.size > 0 || imports.length > 0) && scanned === null) return null;
   // If any skipped local value name appears anywhere in emitted declarations (including merged type-only exports),
   // decline to TypeScript so `typeof Name` or shadowing cannot emit broken declarations.
   for (const name of localNames) {

@@ -733,4 +733,14 @@ test('Windows-style virtual paths and uppercase extensions emit native source ma
     encoding: 'utf8', timeout: 15_000,
   });
   assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+
+  // Native and TypeScript fallback paths agree on `file` and `sources` for Windows-style paths (e.g. with BOM).
+  const winFile = 'C:\\build\\math.TS';
+  const plainSrc = 'export const x: number = 1;\n';
+  const nativeMap = compile(plainSrc, { file: winFile, sourceMap: true });
+  const fallbackMap = compile('\ufeff' + plainSrc, { file: winFile, sourceMap: true });
+  assert.equal(nativeMap.backend, 'pulse');
+  assert.equal(fallbackMap.backend, 'typescript');
+  assert.equal(fallbackMap.sourceMap.file, nativeMap.sourceMap.file);
+  assert.deepEqual(fallbackMap.sourceMap.sources, nativeMap.sourceMap.sources);
 });

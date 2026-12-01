@@ -96,11 +96,12 @@ function transform(source, { file, target, outputModule, jsx, sourceMap, experim
   if (diagnostics.some(diagnostic => diagnostic.severity === 'error')) return fail('typescript', diagnostics);
   const map = result.sourceMapText ? JSON.parse(result.sourceMapText) : null;
   if (map) {
-    const { basename } = require('node:path');
-    map.sources = [basename(file)];
-    map.file = basename(file).replace(extensions, jsx === 'preserve' && /x$/i.test(file) ? '.jsx' :
-      outputModule === 'cjs' && /\.c[jt]s$/i.test(file) ? '.cjs' :
-        /\.m[jt]s$/i.test(file) && outputModule !== 'cjs' ? '.mjs' : '.js');
+    const slash = Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\'));
+    const name = slash < 0 ? file : file.slice(slash + 1);
+    map.sources = [name];
+    map.file = name.replace(extensions, jsx === 'preserve' && /x$/i.test(name) ? '.jsx' :
+      outputModule === 'cjs' && /\.c[jt]s$/i.test(name) ? '.cjs' :
+        /\.m[jt]s$/i.test(name) && outputModule !== 'cjs' ? '.mjs' : '.js');
   }
   const code = map ? result.outputText.replace(/\/\/# sourceMappingURL=[^\r\n]*$/, '') : result.outputText;
   if (outputModule === 'cjs' && !(jsx === 'preserve' && /x$/i.test(file))) {

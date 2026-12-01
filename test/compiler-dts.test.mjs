@@ -187,6 +187,28 @@ test('emitDeclaration falls back on multiline block comments before subsequent e
   const inline = emitDeclaration('export const x: number = 1 /* ok */; export const y: number = 2;\n', { file: 'mod.ts' });
   assert.equal(inline.backend, 'native');
   assert.equal(inline.code, 'export declare const x: number;\nexport declare const y: number;\n');
+
+  // Template literal types with `//`, quotes, or nested interpolations fall back cleanly without dropping imports/locals or fabricating exports.
+  const depDts = 'export type T = string;\n';
+  for (const [src, checkTypes] of [
+    ['import type { T } from "./dep"; export type X = `http://x/${T}`;\n', true],
+    ['const n = 1; export interface X { a: `"${typeof n}`; }\n', false],
+    ['export const x: string = `${{a:1}.a + `; export const ghost: number = 2; // `}`;\nexport const y: number = 3;\n', false],
+  ]) {
+    const r = emitDeclaration(src, { file: 'tpl.ts' });
+    assert.equal(r.backend, 'typescript', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'tpl.ts', reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    assert.equal(ref.diagnostics.length, 0, src);
+    assert.deepEqual(astShape(r.code), astShape(ref.outputText), src);
+    if (checkTypes) {
+      const diags = typecheckDeclarations({ 'dep.d.ts': depDts, 'tpl.d.ts': r.code });
+      assert.equal(diags.length, 0, diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n'));
+    }
+  }
 });
 
 test('emitDeclaration PICT scan combinations match ts.transpileDeclaration', () => {
