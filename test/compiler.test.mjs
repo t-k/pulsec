@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { inspect } from '../scripts/audit-compiler-coverage.mjs';
 import vm from 'node:vm';
@@ -158,6 +159,17 @@ test('a TypeScript file of comments and white space alone is a strict script', (
   }
 });
 
+// The code of Node's own refusal to erase a source, which differs between its releases, or undefined
+// when Node erases the source.
+function nodeStripRefusal(source) {
+  try {
+    stripTypeScriptTypes(source);
+  } catch (error) {
+    return error.code;
+  }
+  return undefined;
+}
+
 test('review findings: a hashbang behind a byte order mark, a hashbang line ending in CRLF, and assertions that regroup operators', () => {
   // TypeScript reports a hashbang that is not at the very start of the file.
   for (const input of ['﻿#!/usr/bin/env node\nconsole.log("ok");', Buffer.from('﻿#!/usr/bin/env node\nconsole.log("ok");')]) {
@@ -177,7 +189,7 @@ test('review findings: a hashbang behind a byte order mark, a hashbang line endi
     assert.match(result.code, expected, source);
     const stripped = compile(source, { file: 'a.ts', mode: 'strip' });
     assert.equal(stripped.code, null, source);
-    assert.ok(['AMBIGUOUS_TYPE_ERASURE', 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX'].includes(stripped.diagnostics[0].code), source);
+    assert.ok(['AMBIGUOUS_TYPE_ERASURE', nodeStripRefusal(source)].includes(stripped.diagnostics[0].code), source);
   }
   const element = compile('export const label = <span>{subtotal + tax as number * quantity}</span>;', { file: 'a.tsx', jsx: 'classic' });
   assert.match(element.code, /\(subtotal \+ tax\) \* quantity/);
