@@ -778,6 +778,20 @@ function stripUncached(source, file) {
         message: 'Position-preserving erasure would remove a declaration after a line break', start: 0, end: 0,
       }]);
     }
+    if (source.includes('await') || source.includes('\\u')) {
+      const verdict = require('./compiler-ts-lower.cjs').awaitGate(source, { jsx: false, module: /\.mts$/i.test(file) });
+      if (verdict !== 'none') {
+        const decided = transformCompatibility(source, { file, target: 'esnext', outputModule: 'preserve', jsx: 'preserve', sourceMap: false });
+        if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') {
+          if (decided.code === null) return fail('node-strip', decided.diagnostics);
+        } else if (verdict === 'definite') {
+          return fail('node-strip', [{
+            file, code: 'ERR_INVALID_TYPESCRIPT_SYNTAX', severity: 'error',
+            message: "Invalid use of 'await' without an operand", start: 0, end: 0,
+          }]);
+        }
+      }
+    }
     return { backend: 'node-strip', code, sourceMap: null, diagnostics: [] };
   } catch (error) {
     if (error.code !== 'ERR_INVALID_TYPESCRIPT_SYNTAX' && error.code !== 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX' && error.code !== 'ERR_INTERNAL_ASSERTION') throw error;
@@ -1522,15 +1536,18 @@ function compile(input, options = {}, declinedNative = false) {
   // what follows an `await` that it reads as a name. The routes below do not all see that, so
   // TypeScript decides such a source. The check errs towards TypeScript, so where TypeScript is not
   // installed the routes below compile the source as they did before the check existed.
-  if (typed && mode === 'transform' && !experimentalDecorators && (typeof input === 'string' || Buffer.isBuffer(input)) &&
-      input.includes('await')) {
+  if (typed && mode === 'transform' && (typeof input === 'string' || Buffer.isBuffer(input)) &&
+      (input.includes('await') || input.includes('\\u'))) {
     const text = compilerSource(input);
-    // TypeScript reads an .mts file as a module whatever it holds, and so a file with a JSX tag
+    // TypeScript reads an .mts file as a module whatever it holds, and so a file with a JSX element
     // that is compiled for the automatic runtime.
-    const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && input.includes('<'));
-    if (text !== null && require('./compiler-ts-lower.cjs').awaitWithoutOperand(text, { jsx: jsxFile, module: always })) {
-      const decided = transformCompatibility(text, { file, target, outputModule: format, jsx, sourceMap });
-      if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') return decided;
+    const always = /\.mts$/i.test(file) || (jsxFile && jsx === 'automatic' && text !== null && (text.includes('</') || text.includes('/>')));
+    const verdict = text !== null ? require('./compiler-ts-lower.cjs').awaitGate(text, { jsx: jsxFile, module: always }) : 'none';
+    if (verdict !== 'none') {
+      const decided = transformCompatibility(text, {
+        file, target, outputModule: format, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata,
+      });
+      if (decided.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED' || verdict === 'definite') return decided;
     }
   }
   // CommonJS output of a module: the module is compiled as such, and its imports and exports are then
@@ -2258,7 +2275,9 @@ function compile(input, options = {}, declinedNative = false) {
     const mapped = mappedJavaScript(source, file, format);
     if (mapped !== null) return mapped;
   }
-  return transformCompatibility(source, { file, target, outputModule: format, jsx, sourceMap });
+  return transformCompatibility(source, {
+    file, target, outputModule: format, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata,
+  });
 }
 
 // JavaScript that is published as written, possibly behind a strict directive, with a map that leads every

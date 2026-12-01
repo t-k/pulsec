@@ -1,0 +1,7 @@
+Context: ModuleTop, AsyncFn, StaticBlock, SyncFn, ScriptTop
+Form: BareSemi, EmptySubscript, ArrayAssign, ParenLetSubscript, InstanceofNbsp, PrivateImportLineBreak, EscapedAwait, DynamicImportScript, ValidOperand, ValidName
+Mode: Transform, TransformDecorators, Strip
+FileKind: Ts, Mts, Tsx
+TsAvailable: Installed, Missing
+
+IF [Mode] = "Strip" THEN [FileKind] <> "Tsx";

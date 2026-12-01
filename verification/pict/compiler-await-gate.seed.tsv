@@ -1,0 +1,14 @@
+Context	Form	Mode	FileKind	TsAvailable
+ModuleTop	BareSemi	Transform	Ts	Installed
+ModuleTop	BareSemi	Transform	Ts	Missing
+ModuleTop	BareSemi	Strip	Ts	Missing
+ModuleTop	BareSemi	TransformDecorators	Ts	Installed
+ScriptTop	EmptySubscript	Transform	Ts	Installed
+AsyncFn	ArrayAssign	Transform	Ts	Installed
+ModuleTop	ParenLetSubscript	Transform	Ts	Installed
+SyncFn	InstanceofNbsp	Transform	Ts	Installed
+StaticBlock	PrivateImportLineBreak	Transform	Ts	Installed
+ModuleTop	EscapedAwait	Transform	Ts	Installed
+ScriptTop	DynamicImportScript	Transform	Ts	Missing
+AsyncFn	ValidOperand	Transform	Tsx	Missing
+SyncFn	ValidName	Transform	Ts	Missing

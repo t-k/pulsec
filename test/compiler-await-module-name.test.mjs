@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { compile } from '../src/compiler.mjs';
 
@@ -270,16 +272,18 @@ test('an await that TypeScript rejects is rejected, however the source is handed
 
 test('the compiler says what TypeScript reads as a module whatever it holds', () => {
   const lower = require('../src/compiler-ts-lower.cjs');
+  const original = lower.awaitGate;
   const asked = [];
-  lower.awaitWithoutOperand = (source, options) => {
+  lower.awaitGate = (source, options) => {
     asked.push(options);
-    return awaitWithoutOperand(source, options);
+    return original(source, options);
   };
   try {
     for (const [source, options, expected] of [
       ['f(await, 0);', { file: 'a.mts' }, { jsx: false, module: true }],
       ['f(await, 0);', { file: 'a.ts' }, { jsx: false, module: false }],
       ['const el = <div/>; f(await, 0);', { file: 'a.tsx' }, { jsx: true, module: true }],
+      ['if (0 < 1) f(await, 0);', { file: 'a.tsx' }, { jsx: true, module: false }],
       ['const el = <div/>; f(await, 0);', { file: 'a.tsx', jsx: 'classic' }, { jsx: true, module: false }],
       ['f(await, 0);', { file: 'a.tsx' }, { jsx: true, module: false }],
     ]) {
@@ -288,7 +292,7 @@ test('the compiler says what TypeScript reads as a module whatever it holds', ()
       assert.deepEqual(asked[0], expected, JSON.stringify([source, options]));
     }
   } finally {
-    lower.awaitWithoutOperand = awaitWithoutOperand;
+    lower.awaitGate = original;
   }
 });
 
@@ -410,12 +414,12 @@ test('a source that the check hands to TypeScript is compiled by the other route
 test('a Buffer over shared memory is read once, like any other view of it', () => {
   const source = 'export const x = await p;\n';
   const lower = require('../src/compiler-ts-lower.cjs');
-  const check = lower.awaitWithoutOperand;
+  const check = lower.awaitGate;
   for (const view of [bytes => Buffer.from(bytes), bytes => new Uint8Array(bytes)]) {
     const memory = new SharedArrayBuffer(Buffer.byteLength(source));
     Buffer.from(memory).write(source);
     let checked = 0;
-    lower.awaitWithoutOperand = (...rest) => {
+    lower.awaitGate = (...rest) => {
       checked++;
       Buffer.from(memory).write(' ', source.indexOf('p;'));
       return check(...rest);
@@ -425,7 +429,210 @@ test('a Buffer over shared memory is read once, like any other view of it', () =
       assert.equal(checked, 1);
       assert.match(result.code, /await p;/);
     } finally {
-      lower.awaitWithoutOperand = check;
+      lower.awaitGate = check;
+    }
+  }
+});
+
+test('the six previously missed TypeScript syntax errors around await are rejected with matching diagnostics', () => {
+  const missed = [
+    ['await[];', 1011],
+    ['async function f(x, a) { await [x] = a; }', 1005],
+    ['(let[await]); export {};', 1109],
+    ['function f(x) { return await instanceof\u00a0x; }', 1109],
+    ['class C { #import; static { this.#import\nawait; } }', 1109],
+    ['import.meta; aw\\u0061it(arg);', 1260],
+  ];
+  for (const [source, expectedCode] of missed) {
+    const tsRes = ts.transpileModule(source, {
+      fileName: 'a.ts',
+      reportDiagnostics: true,
+      compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.Preserve, verbatimModuleSyntax: true },
+    });
+    const tsFirst = tsRes.diagnostics.find(d => d.category === ts.DiagnosticCategory.Error);
+    assert.ok(tsFirst, 'TypeScript must reject: ' + source);
+    assert.equal(tsFirst.code, expectedCode, source);
+    for (const input of inputForms(source)) {
+      const result = compile(input, { file: 'a.ts' });
+      assert.equal(result.code, null, source);
+      assert.equal(result.diagnostics[0].code, tsFirst.code, source);
+      assert.equal(result.diagnostics[0].start, tsFirst.start, source);
+    }
+  }
+  // Valid counterparts must still be accepted.
+  for (const valid of [
+    'async function f() { await []; }',
+    'var await = []; await[0] = 1;',
+    'const s = "aw\\u0061it";',
+    'for (let [await] of x) {} export {};',
+    'function f(x) { return await instanceofx; }',
+  ]) {
+    assert.equal(typescriptAccepts(valid), true, 'TypeScript must accept: ' + valid);
+    assert.notEqual(compile(valid, { file: 'a.ts' }).code, null, valid);
+  }
+});
+
+test('scripts with dynamic import, object keys, or TSX comparisons are not misclassified as modules', () => {
+  for (const [source, options] of [
+    ['var await = 1; void import("m"); [await];', { jsx: false, module: false }],
+    ['var await = 1; const o = { import: 0, export: 1 }; [await];', { jsx: false, module: false }],
+    ['var await = 1; class C { #import = 1; m() { return this.#import; } } [await];', { jsx: false, module: false }],
+    ['var await = 1; if (0 < 1) [await];', { jsx: true, module: false }],
+  ]) {
+    assert.equal(typescriptAccepts(source, options.jsx ? 'a.tsx' : 'a.ts'), true, source);
+    assert.equal(awaitWithoutOperand(source, options), false, source);
+  }
+});
+
+test('without TypeScript, definitely invalid await forms are rejected while valid ambiguous forms still compile', () => {
+  const definiteInvalid = [
+    ['export const x = await;', { file: 'a.ts' }],
+    ['var await; [await]; export {};', { file: 'a.ts' }],
+    ['var await: any; f(await, 0); export {};', { file: 'a.ts' }],
+    ['async function f() { return (await); }', { file: 'a.ts' }],
+    ['class C { static { [await]; } }', { file: 'a.ts' }],
+    ['function f() { await ** 2; }', { file: 'a.ts' }],
+    ['function f() { await instanceof O; }', { file: 'a.ts' }],
+    ['function f() { return await instanceof\u00a0x; }', { file: 'a.ts' }],
+  ];
+  const validWithoutTs = [
+    ['export async function f() { return await <i/>; }', { file: 'a.tsx', module: 'cjs' }],
+    ['export async function f(p) { return await\n p?.(); }', { file: 'a.ts', module: 'cjs' }],
+    ['export async function f(of) { return await of; }', { file: 'a.ts', module: 'cjs' }],
+    ['export const f = (await, b) => 1;', { file: 'a.ts' }],
+    ['export const o = { await };', { file: 'a.ts' }],
+    ['await: for (;;) break await;', { file: 'a.ts' }],
+    ['var await = 1; void import("m"); [await];', { file: 'a.ts' }],
+    ['export const C = () => <p title="don\'t await!">foo</p>;', { file: 'a.tsx', module: 'cjs' }],
+  ];
+  const { awaitGate } = require('../src/compiler-ts-lower.cjs');
+  assert.notEqual(awaitGate('export const f = (await: number) => await;', { jsx: false, module: false }), 'definite');
+  const all = [...definiteInvalid, ...validWithoutTs];
+  const results = compileWithoutTypeScript(all);
+  for (let i = 0; i < definiteInvalid.length; i++) {
+    assert.equal(results[i].compiled, false, 'Must reject without TS: ' + definiteInvalid[i][0]);
+  }
+  for (let i = definiteInvalid.length; i < all.length; i++) {
+    assert.equal(results[i].compiled, true, 'Must accept without TS: ' + all[i][0] + ' ' + results[i].code);
+  }
+});
+
+test('experimentalDecorators route applies the await gate without breaking legacy decorator CJS output', () => {
+  for (const [source, options] of [
+    ['export const x = await;', { file: 'a.ts', experimentalDecorators: true }],
+    ['@d class C { static { [await]; } } export {};', { file: 'a.ts', experimentalDecorators: true }],
+    ['export const x = await;', { file: 'a.cts', experimentalDecorators: true }],
+  ]) {
+    assert.equal(compile(source, options).code, null, source);
+  }
+  const cjsDec = compile('@d export class C { m() { return await; } }', {
+    file: 'a.cts', module: 'cjs', experimentalDecorators: true,
+  });
+  assert.notEqual(cjsDec.code, null, JSON.stringify(cjsDec.diagnostics));
+});
+
+test('strip mode rejects invalid await without breaking position-preserving erasure on valid inputs', () => {
+  for (const source of [
+    '[await]; export {};',
+    'var await: any; f(await, 0); export {};',
+    'class C { static { [await]; } }',
+    'await[];',
+  ]) {
+    const res = compile(source, { file: 'a.ts', mode: 'strip' });
+    assert.equal(res.code, null, source);
+    assert.equal(res.backend, 'node-strip', source);
+  }
+  const validStrip = compile('export async function f(p: Promise<number>) { return await p; }', { file: 'a.ts', mode: 'strip' });
+  assert.equal(validStrip.backend, 'node-strip');
+  assert.equal(validStrip.code.length, 'export async function f(p: Promise<number>) { return await p; }'.length);
+
+  const scriptStrip = compile('var await: any = 1; [await];', { file: 'a.ts', mode: 'strip' });
+  assert.equal(scriptStrip.backend, 'node-strip');
+  assert.notEqual(scriptStrip.code, null);
+
+  const noTsStrip = compileWithoutTypeScript([
+    ['[await]; export {};', { file: 'a.ts', mode: 'strip' }],
+    ['export async function f(p: Promise<number>) { return await p; }', { file: 'a.ts', mode: 'strip' }],
+  ]);
+  assert.equal(noTsStrip[0].compiled, false);
+  assert.equal(noTsStrip[1].compiled, true);
+});
+
+test('deeply nested blocks scale linearly in awaitWithoutOperand', () => {
+  const build = (depth, count, isAsync) => {
+    const body = Array(count).fill('use(await);').join('\n');
+    return (isAsync ? 'async ' : '') + 'function f() {\n' + '{'.repeat(depth) + '\n' + body + '\n' + '}'.repeat(depth) + '\n}\nexport {};';
+  };
+  const syncDeep = build(800, 8000, false);
+  const t0 = performance.now();
+  assert.equal(awaitWithoutOperand(syncDeep), false);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 100, `Expected linear time (<100ms), got ${elapsed.toFixed(1)}ms`);
+
+  const asyncDeep = build(800, 100, true);
+  assert.equal(awaitWithoutOperand(asyncDeep), true);
+});
+
+test('PICT matrix for await gate across contexts, forms, modes, and TypeScript availability', () => {
+  const rows = readFileSync(new URL('../verification/pict/compiler-await-gate.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  const wrapContext = (context, body) => {
+    switch (context) {
+      case 'ModuleTop': return body + '\nexport {};';
+      case 'AsyncFn': return `async function f(x: any, a: any) { ${body} }`;
+      case 'StaticBlock': return `class C { #import: any; static { ${body} } }`;
+      case 'SyncFn': return `function f(x: any, a: any) { ${body} }`;
+      case 'ScriptTop': return body;
+      default: throw new Error('Unknown context: ' + context);
+    }
+  };
+  const makeSource = (context, form) => {
+    switch (form) {
+      case 'BareSemi': return wrapContext(context, 'var await: any; [await];');
+      case 'EmptySubscript': return wrapContext(context, 'await[];');
+      case 'ArrayAssign': return wrapContext(context, 'await [x] = a;');
+      case 'ParenLetSubscript': return wrapContext(context, '(let[await]);');
+      case 'InstanceofNbsp': return wrapContext(context, 'await instanceof\u00a0x;');
+      case 'PrivateImportLineBreak': return context === 'StaticBlock'
+        ? 'class C { #import: any; static { this.#import\nawait; } }'
+        : wrapContext(context, 'class Inner { #import: any; static { this.#import\nawait; } }');
+      case 'EscapedAwait': return wrapContext(context, 'aw\\u0061it(a);');
+      case 'DynamicImportScript': return wrapContext(context, 'var await: any = 1; void import("m"); [await];');
+      case 'ValidOperand': return wrapContext(context, 'async function g(p: any) { return await p; }');
+      case 'ValidName': return wrapContext(context, 'function g() { var await: any = 1; return [await]; }');
+      default: throw new Error('Unknown form: ' + form);
+    }
+  };
+  const missingBatch = [];
+  for (const row of rows) {
+    const [context, form, mode, fileKind, tsAvail] = row.split('\t');
+    const file = fileKind === 'Mts' ? 'a.mts' : fileKind === 'Tsx' ? 'a.tsx' : 'a.ts';
+    const options = mode === 'Strip'
+      ? { file, mode: 'strip' }
+      : mode === 'TransformDecorators'
+        ? { file, experimentalDecorators: true }
+        : { file };
+    const source = makeSource(context, form);
+    const tsOk = typescriptAccepts(source, file);
+    if (tsAvail === 'Installed') {
+      const res = compile(source, options);
+      assert.equal(res.code !== null, tsOk, `Installed mismatch for ${row}: ${source}`);
+    } else {
+      missingBatch.push({ row, source, options, tsOk });
+    }
+  }
+  const missingRes = compileWithoutTypeScript(missingBatch.map(b => [b.source, b.options]));
+  const { awaitGate } = require('../src/compiler-ts-lower.cjs');
+  for (let i = 0; i < missingBatch.length; i++) {
+    const { row, source, options, tsOk } = missingBatch[i];
+    const [, form, , fileKind] = row.split('\t');
+    if (tsOk) {
+      const jsx = /\.tsx$/i.test(options.file);
+      const mod = /\.mts$/i.test(options.file) || (jsx && (source.includes('</') || source.includes('/>')));
+      assert.notEqual(awaitGate(source, { jsx, module: mod }), 'definite', `Valid code must never be definite for ${row}: ${source}`);
+      if (fileKind === 'Ts' && (form === 'ValidOperand' || form === 'ValidName' || form === 'DynamicImportScript')) {
+        assert.equal(missingRes[i].compiled, true, `Valid code must compile without TS for ${row}: ${source} (${missingRes[i].code})`);
+      }
     }
   }
 });
