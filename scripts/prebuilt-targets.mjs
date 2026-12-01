@@ -51,7 +51,7 @@ export function packageManifest(target, root) {
     cpu: [target.cpu],
     ...(target.libc ? { libc: [target.libc] } : {}),
     engines: root.engines,
-    files: ['compiler.node', 'abi*/'],
+    files: packageFiles(),
   };
 }
 
