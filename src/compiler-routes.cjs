@@ -1513,6 +1513,15 @@ function compile(input, options = {}, declinedNative = false) {
   const format = outputFormat(file, module);
   const typed = /\.(?:m?ts|tsx)$/i.test(file);
   const jsxFile = /\.[jt]sx$/i.test(file);
+  // In a module `await` is the operator wherever an expression may start, and TypeScript reports one
+  // that has no operand. The routes below do not all see that, so TypeScript decides such a source.
+  if (typed && mode === 'transform' && !experimentalDecorators && (typeof input === 'string' || Buffer.isBuffer(input)) &&
+      input.includes('await')) {
+    const text = compilerSource(input);
+    if (text !== null && require('./compiler-ts-lower.cjs').awaitWithoutOperandInModule(text)) {
+      return transformCompatibility(text, { file, target, outputModule: format, jsx, sourceMap });
+    }
+  }
   // CommonJS output of a module: the module is compiled as such, and its imports and exports are then
   // written the way TypeScript writes them.
   if (format === 'cjs' && mode === 'transform' && (!sourceMap || !file.includes('\\')) && !options[commonJsDeclined]) {

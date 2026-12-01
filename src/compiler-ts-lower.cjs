@@ -2540,6 +2540,227 @@ function awaitNamesModuleSpecifier(toks, i) {
   return keyword(k, ['import', 'export']);
 }
 
+// Whether a module holds an `await` that TypeScript would read as the operator with no operand
+// behind it: one followed by a token that ends an expression, at a place where `await` is the
+// operator. The answer errs towards true, which hands the source to TypeScript. Not counted are a
+// member name, an import or export specifier, a declared binding (also one in a pattern), an
+// object key or label, and an `await` in the parameters or the body of a function that is not
+// async, where it is a name.
+function awaitWithoutOperandInModule(source) {
+  if (!source.includes('await') || !hasTopLevelModuleSyntax(source)) return false;
+  const toks = tokenize(source);
+  if (!toks) return true;
+  const found = [];
+  const open = []; // indexes of the brackets open at toks[i]
+  const parent = new Map(); // index of an opening bracket -> index of the one around it, or -1
+  // Whether the bracket opens a pattern of a `var`, `let` or `const` declaration: the one behind
+  // the keyword, or one nested in it where a binding stands (not a default value or computed key).
+  const opensBindingPattern = (k) => {
+    for (;;) {
+      const before = k > 0 ? toks[k - 1] : null;
+      if (!before) return false;
+      if (before.type === 'id') return before.text === 'var' || before.text === 'let' || before.text === 'const';
+      const around = parent.get(k);
+      if (around === undefined || around < 0 || before.type !== 'punc') return false;
+      if (toks[around].text === '{') { if (before.text !== ':') return false; }
+      else if (toks[around].text === '[') { if (before.text !== '[' && before.text !== ',' && before.text !== '...') return false; }
+      else return false;
+      k = around;
+    }
+  };
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === 'punc') {
+      if (t.text === '(' || t.text === '[' || t.text === '{') {
+        parent.set(i, open.length > 0 ? open[open.length - 1] : -1);
+        open.push(i);
+      } else if (t.text === ')' || t.text === ']' || t.text === '}') {
+        open.pop();
+      }
+      continue;
+    }
+    if (t.type !== 'id' || t.text !== 'await') continue;
+    const prev = i > 0 ? toks[i - 1] : null;
+    const next = toks[i + 1];
+    if (prev && (prev.text === '.' || prev.text === '?.')) continue;
+    if (awaitNamesModuleSpecifier(toks, i)) continue;
+    if (!next) { found.push(i); continue; }
+    // The end of a template substitution: `${await}`.
+    if ((next.type === 'str' || next.type === 'tpl') && next.text[0] === '}') { found.push(i); continue; }
+    if (next.type !== 'punc') continue;
+    const declared = prev && prev.type === 'id' && (prev.text === 'var' || prev.text === 'let' || prev.text === 'const');
+    if (next.text === ',' || next.text === ';' || next.text === ')' || next.text === ']' || next.text === '}') {
+      if (declared && (next.text === ',' || next.text === ';')) continue;
+      // A binding in a pattern: `var { await } = a`, `let [a, await] = b`, `const { a: await } = c`.
+      const around = open.length > 0 ? open[open.length - 1] : -1;
+      if (around >= 0 && prev && prev.type === 'punc' && opensBindingPattern(around) &&
+          (toks[around].text === '{' ? ['{', ',', ':', '...'].includes(prev.text) : ['[', ',', '...'].includes(prev.text))) continue;
+      found.push(i);
+    } else if (next.text === ':') {
+      // `{ await: 1 }`, `await: for (;;) {}` and a typed binding are names. Behind `?` it is a value.
+      if (prev && prev.text === '?') found.push(i);
+    }
+  }
+  return found.length > 0 && awaitIsOperatorAt(toks, found);
+}
+
+// Whether one of the `await` tokens at the given indexes stands where `await` is the operator: at
+// the top level of the module, in a static block, or in the parameters or the body of an async
+// function, and not inside a function that is not async. Only what is plainly such a function
+// makes `await` a name: `function` without `async`, and an arrow function without `async` and
+// without a return type, of which the parameters, a body in braces and a body that opens with a
+// bracket are followed. A method that is not async is not recognised, so its `await` counts as
+// that of the code around it. Every `async` is either understood or makes the rest of the
+// enclosing brackets count as async, so that the answer errs towards true.
+function awaitIsOperatorAt(toks, found) {
+  const n = toks.length;
+  const match = new Int32Array(n).fill(-1);
+  const open = [];
+  for (let i = 0; i < n; i++) {
+    const t = toks[i];
+    if (t.type !== 'punc') continue;
+    if (t.text === '(' || t.text === '[' || t.text === '{') open.push(i);
+    else if (t.text === ')' || t.text === ']' || t.text === '}') {
+      if (open.length === 0) return true;
+      const o = open.pop();
+      if (toks[o].text !== (t.text === ')' ? '(' : t.text === ']' ? '[' : '{')) return true;
+      match[o] = i;
+      match[i] = o;
+    }
+  }
+  if (open.length > 0) return true;
+  const isId = (k, text) => k >= 0 && k < n && toks[k].type === 'id' && toks[k].text === text;
+  const isPunc = (k, text) => k >= 0 && k < n && toks[k].type === 'punc' && toks[k].text === text;
+  const kinds = new Map(); // index of an opening bracket -> 'fn' | 'await'
+  const arrows = new Map(); // index of `=>` -> 'await', for an async arrow function known ahead
+  const mark = (k, kind) => { if (kinds.get(k) !== 'await') kinds.set(k, kind); };
+  const frames = []; // the kind of each open bracket, null where it is that of the code around it
+  let unsure = Infinity; // the depth from which everything counts as async
+  const giveUp = () => { if (frames.length < unsure) unsure = frames.length; };
+  // The index behind a return type that is a plain one (`: void`, `: Promise<void>`, `: a.B[]`),
+  // -1 for any other type, and the index itself where no type is written.
+  const behindReturnType = (k) => {
+    if (!isPunc(k, ':')) return k;
+    let angle = 0;
+    let j = k + 1;
+    for (; j < n; j++) {
+      const t = toks[j];
+      if (t.type === 'id') {
+        if (t.text === 'async' || t.text === 'function' || t.text === 'new' || t.text === 'class') return -1;
+        continue;
+      }
+      if (t.type === 'num' || (t.type === 'str' && t.text[0] !== '`' && t.text[0] !== '}')) continue;
+      if (t.type !== 'punc') return -1;
+      if (t.text === '.' || t.text === '|' || t.text === '&') continue;
+      if (t.text === '<') { angle++; continue; }
+      if (t.text === '>') { if (--angle < 0) return -1; continue; }
+      if (t.text === ',' && angle > 0) continue;
+      if (t.text === '[' && isPunc(j + 1, ']')) { j++; continue; }
+      break;
+    }
+    if (angle !== 0 || j === k + 1 || j >= n) return -1;
+    const last = toks[j - 1];
+    if (last.type === 'punc' && last.text !== ']' && last.text !== '>') return -1;
+    return isPunc(j, '{') || isPunc(j, '=>') || isPunc(j, ';') ? j : -1;
+  };
+  // The parameters at `(` and the body in braces behind them. An async function of which the
+  // body is not found is not understood.
+  const markFunction = (paren, kind) => {
+    mark(paren, kind);
+    const k = behindReturnType(match[paren] + 1);
+    if (isPunc(k, '{')) mark(k, kind);
+    else if (kind === 'await' && !isPunc(k, ';')) giveUp();
+  };
+  const candidates = new Set(found);
+  for (let i = 0; i < n; i++) {
+    const t = toks[i];
+    if (t.type === 'id') {
+      if (candidates.has(i)) {
+        if (unsure !== Infinity) return true;
+        let kind = 'await';
+        for (let f = frames.length - 1; f >= 0; f--) {
+          if (frames[f] !== null) { kind = frames[f]; break; }
+        }
+        if (kind !== 'fn') return true;
+      } else if (t.text === 'static') {
+        if (isPunc(i + 1, '{')) mark(i + 1, 'await');
+      } else if (t.text === 'function' && !isPunc(i - 1, '.')) {
+        const kind = isId(i - 1, 'async') && !isPunc(i - 2, '.') ? 'await' : 'fn';
+        let j = i + 1;
+        if (isPunc(j, '*')) j++;
+        if (j < n && toks[j].type === 'id') j++;
+        if (isPunc(j, '(')) markFunction(j, kind);
+        else if (kind === 'await') giveUp();
+      } else if (t.text === 'async' && !isPunc(i - 1, '.') && i + 1 < n) {
+        const next = toks[i + 1];
+        if (next.type === 'id' && next.text === 'function') continue;
+        if (next.type === 'id' && isPunc(i + 2, '=>')) {
+          arrows.set(i + 2, 'await');
+        } else if (next.type === 'punc' && next.text === '(') {
+          // `async (a) => a` is marked at the parenthesis. With a return type the arrow is noted
+          // here, and `async(a)` and a method named async need nothing.
+          const close = match[i + 1];
+          if (isPunc(close + 1, ':')) {
+            const k = behindReturnType(close + 1);
+            if (isPunc(k, '=>')) {
+              mark(i + 1, 'await');
+              arrows.set(k, 'await');
+            } else if (isPunc(k, '{')) {
+              mark(i + 1, 'await');
+              mark(k, 'await');
+            } else {
+              giveUp();
+            }
+          }
+        } else if (next.type === 'id' || next.type === 'str' || next.type === 'num' ||
+            (next.type === 'punc' && (next.text === '[' || next.text === '*' || next.text === '#' || next.text === '<'))) {
+          // An async method: `async m() {}`, `async *m() {}`, `async [k]() {}`, `async #m() {}`.
+          let j = i + 1;
+          if (isPunc(j, '*')) j++;
+          if (isPunc(j, '#')) j++;
+          if (isPunc(j, '[')) j = match[j] + 1;
+          else if (j < n && toks[j].type !== 'punc') j++;
+          else j = -1;
+          if (isPunc(j, '(')) markFunction(j, 'await');
+          else giveUp();
+        }
+      }
+      continue;
+    }
+    if (t.type !== 'punc') continue;
+    if (t.text === '(' || t.text === '[' || t.text === '{') {
+      if (t.text === '(' && isPunc(match[i] + 1, '=>')) {
+        // The parameters of an arrow function. Behind `>` they may be those of `async <T>(a) => a`.
+        mark(i, (isId(i - 1, 'async') && !isPunc(i - 2, '.')) || isPunc(i - 1, '>') ? 'await' : 'fn');
+      }
+      frames.push(kinds.get(i) ?? null);
+    } else if (t.text === ')' || t.text === ']' || t.text === '}') {
+      frames.pop();
+      if (frames.length < unsure) unsure = Infinity;
+    } else if (t.text === '=>') {
+      let kind = arrows.get(i) ?? null;
+      if (kind === null && isPunc(i - 1, ')')) kind = kinds.get(match[i - 1]) ?? null;
+      // A name before the arrow is the one parameter, or the end of a return type. Either way the
+      // function is not async, as an async one with a return type is noted ahead.
+      else if (kind === null && i > 0 && toks[i - 1].type === 'id') kind = 'fn';
+      if (kind === null) continue;
+      if (isPunc(i + 1, '{')) {
+        mark(i + 1, kind);
+      } else if (isPunc(i + 1, '(') || isPunc(i + 1, '[')) {
+        // A body that is an expression: its opening bracket is followed, and what comes behind
+        // the bracket only matters for an async function, where it must be the end of the body.
+        mark(i + 1, kind);
+        const behind = match[i + 1] + 1;
+        if (kind === 'await' && behind < n &&
+            !(toks[behind].type === 'punc' && [',', ';', ')', ']', '}'].includes(toks[behind].text))) giveUp();
+      } else if (kind === 'await') {
+        giveUp();
+      }
+    }
+  }
+  return false;
+}
+
 // Relaxes 5 semantic-only SWC rejections in Node's stripTypeScriptTypes that TypeScript's
 // syntax-only transpileModule accepts without error:
 //   1. `'eval' and 'arguments' cannot be used as a binding identifier`
@@ -8502,5 +8723,6 @@ module.exports = {
   eraseNonEsDecorators,
   eraseAngleBracketAssertions,
   stripWithSwcRelaxations,
+  awaitWithoutOperandInModule,
   validPureJsWithSwcRelaxations,
 };
