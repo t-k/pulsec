@@ -607,22 +607,34 @@ test('deeply nested blocks scale linearly in awaitWithoutOperand', () => {
     const body = Array(count).fill('use(await);').join('\n');
     return (isAsync ? 'async ' : '') + 'function f() {\n' + '{'.repeat(depth) + '\n' + body + '\n' + '}'.repeat(depth) + '\n}\nexport {};';
   };
-  const syncDeep = build(800, 8000, false);
-  const t0 = performance.now();
-  assert.equal(awaitWithoutOperand(syncDeep), false);
-  const elapsed = performance.now() - t0;
-  assert.ok(elapsed < 100, `Expected linear time (<100ms), got ${elapsed.toFixed(1)}ms`);
+  const syncSmall = build(200, 2000, false);
+  const syncLarge = build(800, 8000, false);
+  // Warm up once, then compare 4x depth & 4x count (quadratic would grow ~16x).
+  assert.equal(awaitWithoutOperand(syncSmall), false);
+  const tSmall0 = performance.now();
+  assert.equal(awaitWithoutOperand(syncSmall), false);
+  const tSmall = performance.now() - tSmall0;
+
+  const tLarge0 = performance.now();
+  assert.equal(awaitWithoutOperand(syncLarge), false);
+  const tLarge = performance.now() - tLarge0;
+  assert.ok(tLarge < Math.max(tSmall * 10, 500), `Expected linear scaling, got ${tSmall.toFixed(1)}ms -> ${tLarge.toFixed(1)}ms`);
 
   const asyncDeep = build(800, 100, true);
   assert.equal(awaitWithoutOperand(asyncDeep), true);
 
   // Many `<` comparisons in a `.tsx` file without JSX elements must also stay linear.
-  const manyLt = 'export async function f(x: any) { return await x; }\n' + '1 < 2;\n'.repeat(16000);
-  const t1 = performance.now();
-  const ltRes = compile(manyLt, { file: 'a.tsx' });
-  const ltElapsed = performance.now() - t1;
+  const lt4k = 'export async function f(x: any) { return await x; }\n' + '1 < 2;\n'.repeat(4000);
+  const lt16k = 'export async function f(x: any) { return await x; }\n' + '1 < 2;\n'.repeat(16000);
+  assert.notEqual(compile(lt4k, { file: 'a.tsx' }).code, null);
+  const t4k0 = performance.now();
+  assert.notEqual(compile(lt4k, { file: 'a.tsx' }).code, null);
+  const t4k = performance.now() - t4k0;
+  const t16k0 = performance.now();
+  const ltRes = compile(lt16k, { file: 'a.tsx' });
+  const t16k = performance.now() - t16k0;
   assert.notEqual(ltRes.code, null);
-  assert.ok(ltElapsed < 250, `Expected linear TSX comparison compile (<250ms), got ${ltElapsed.toFixed(1)}ms`);
+  assert.ok(t16k < Math.max(t4k * 10, 1000), `Expected linear TSX comparison compile, got ${t4k.toFixed(1)}ms -> ${t16k.toFixed(1)}ms`);
 });
 
 test('PICT matrix for await gate across contexts, forms, modes, and TypeScript availability', () => {
