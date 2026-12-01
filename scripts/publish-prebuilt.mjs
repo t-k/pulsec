@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets } from './prebuilt-targets.mjs';
 
+// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
+const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
+
 // Assembles the directory to publish for one target. The manifest is written from the release, not
 // taken from the build, and only the release's binaries are copied, each a non-empty regular file.
 export function stagePlatformPackage(target, root, built, staged, repository) {
@@ -147,7 +150,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const unpack = (tarball, directory) => {
     mkdirSync(directory, { recursive: true });
     // Relative names: a tar that reads C: as a remote host is on some Windows paths.
-    const unpacked = spawnSync('tar', ['-xzf', relative(directory, tarball), '--strip-components', '1'], { cwd: directory, stdio: 'inherit' });
+    const unpacked = spawnSync(tar, ['-xzf', relative(directory, tarball), '--strip-components', '1'], { cwd: directory, stdio: 'inherit' });
     if (unpacked.status !== 0) throw new Error(`${tarball} did not unpack`);
   };
   const tarballName = name => name.replace('@', '').replace('/', '-') + '-' + root.version + '.tgz';

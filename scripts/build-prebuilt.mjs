@@ -13,6 +13,9 @@ const { values } = parseArgs({ options: {
   out: { type: 'string' },
 } });
 const root = fileURLToPath(new URL('..', import.meta.url));
+// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
+const tar = process.platform === 'win32' ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
+
 const manifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
 
 function hostTarget() {
@@ -51,7 +54,7 @@ async function nodeHeaders({ version, headers, modules }) {
     writeFileSync(resolve(partial, 'headers.tar.gz'), archive);
     try {
       // A relative name: a tar that reads C: as a remote host is on some Windows paths.
-      run('tar', ['-xzf', 'headers.tar.gz'], { cwd: partial });
+      run(tar, ['-xzf', 'headers.tar.gz'], { cwd: partial });
       rmSync(resolve(partial, 'headers.tar.gz'));
       renameSync(partial, verified);
     } finally {

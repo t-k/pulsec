@@ -51,7 +51,7 @@ async function releaseHeaders() {
   if (!existsSync(resolve(include, 'node_api.h'))) {
     mkdirSync(unpacked, { recursive: true });
     // Relative names: a tar that reads C: as a remote host is on some Windows paths.
-    const extracted = spawnSync('tar', ['-xzf', '../' + archive.slice(dirname(archive).length + 1)], { cwd: unpacked, encoding: 'utf8' });
+    const extracted = spawnSync(tar, ['-xzf', '../' + archive.slice(dirname(archive).length + 1)], { cwd: unpacked, encoding: 'utf8' });
     if (extracted.status !== 0) throw new Error(extracted.stderr || extracted.error?.message);
   }
   return include;
@@ -75,7 +75,12 @@ const cpp = process.env.CXX ?? (macOS ? '/usr/bin/clang++' : windows ? 'clang++'
 // addon needs no redistributable, and no -fPIC, which that target does not take.
 const position = windows ? [] : ['-fPIC'];
 const platform = windows ? [`--target=${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`,
-  '-fms-runtime-lib=static', '-D_CRT_SECURE_NO_WARNINGS', '-DNOMINMAX'] : [];
+  '-fms-runtime-lib=static', '-D_CRT_SECURE_NO_WARNINGS', '-DNOMINMAX',
+  // The MSVC standard library refuses a clang older than the one it was released with; an
+  // installed toolchain pairs them freely, and the headers used here do not depend on the newer one.
+  '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'] : [];
+// Windows ships a tar that also reads zip archives. A shell's own tar may come first on the path.
+const tar = windows ? resolve(process.env.SystemRoot ?? 'C:/Windows', 'System32/tar.exe') : 'tar';
 const nodeLibrary = windows ? process.env.PULSEC_NODE_LIB ?? await releaseFile(process.release.libUrl) : undefined;
 mkdirSync(output, { recursive: true });
 const scratch = mkdtempSync(resolve(output, '.compiler-'));
