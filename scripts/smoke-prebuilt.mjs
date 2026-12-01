@@ -22,18 +22,25 @@ for (const { version } of nodeAbis) {
 
 const runtimes = resolve(root, 'build/node-runtimes');
 mkdirSync(runtimes, { recursive: true });
+// Windows builds are zip archives with node.exe and npm at their root.
+const windows = process.platform === 'win32';
 for (const version of versions) {
-  const name = `node-v${version}-${process.platform}-${process.arch}`;
-  if (!existsSync(resolve(runtimes, name, 'bin/node'))) {
-    const response = await fetch(`https://nodejs.org/dist/v${version}/${name}.tar.gz`);
-    if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
-    const archive = resolve(runtimes, name + '.tar.gz');
-    writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
-    const unpacked = spawnSync('tar', ['-xzf', archive, '-C', runtimes], { stdio: 'inherit' });
-    if (unpacked.status !== 0) throw new Error(`${name} did not unpack`);
+  const name = `node-v${version}-${windows ? 'win' : process.platform}-${process.arch}`;
+  const bin = windows ? resolve(runtimes, name) : resolve(runtimes, name, 'bin');
+  if (!existsSync(resolve(bin, windows ? 'node.exe' : 'node'))) {
+    const archive = name + (windows ? '.zip' : '.tar.gz');
+    const response = await fetch(`https://nodejs.org/dist/v${version}/${archive}`);
+    if (!response.ok) throw new Error(`${archive}: HTTP ${response.status}`);
+    writeFileSync(resolve(runtimes, archive), Buffer.from(await response.arrayBuffer()));
+    // The tar of Windows reads zip archives. A relative name keeps C: from being read as a remote host.
+    const unpacked = spawnSync('tar', ['-xf', archive], { cwd: runtimes, stdio: 'inherit' });
+    if (unpacked.status !== 0) throw new Error(`${archive} did not unpack`);
   }
-  const checked = spawnSync('sh', [resolve(root, 'scripts/smoke-installed.sh'), ...tarballs], {
-    stdio: 'inherit', env: { ...process.env, PATH: resolve(runtimes, name, 'bin') + delimiter + process.env.PATH },
+  // The variable is spelled Path on Windows, and the shell there takes forward slashes.
+  const path = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
+  const posix = file => file.replaceAll('\\', '/');
+  const checked = spawnSync('sh', [resolve(root, 'scripts/smoke-installed.sh'), ...tarballs].map(posix), {
+    stdio: 'inherit', env: { ...process.env, [path]: bin + delimiter + process.env[path] },
   });
   if (checked.status !== 0) throw new Error(`The install check failed on Node.js ${version}`);
 }

@@ -252,9 +252,11 @@ const loadedAddons = `
     compile(Buffer.from('export const answer = 42;'), { file: 'a.mjs' }).backend,
     compile('export enum State { Ready }', { file: 'a.ts', module: 'cjs' }).backend,
   ];
-  const base = realpathSync(process.argv[1]) + '/';
+  // Windows reports its own separators.
+  const real = path => realpathSync(path).replaceAll('\\\\', '/');
+  const base = real(process.argv[1]) + '/';
   const addons = process.report.getReport().sharedObjects.filter(path => path.endsWith('.node'))
-    .map(path => realpathSync(path).replace(base, '')).sort();
+    .map(path => real(path).replace(base, '')).sort();
   console.log(JSON.stringify({ outcomes, addons }));
 `;
 

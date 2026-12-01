@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -19,6 +20,43 @@ const output = resolve(root, values.out ?? (values['audit-v8'] ? 'build/compiler
 // Extra flags for the links the C++ driver makes, such as -static-libstdc++ for a binary that is shipped.
 const cxxLinkFlags = (process.env.PULSEC_CXX_LDFLAGS ?? '').split(' ').filter(Boolean);
 const auditFlags = values['audit-v8'] ? ['-DTMT_AUDIT_V8'] : [];
+const windows = process.platform === 'win32';
+
+// Node.js for Windows ships neither its headers nor the import library that an addon links against.
+// Both are fetched for the running release and held to the digests that the release publishes.
+async function releaseFile(url) {
+  const name = url.slice(url.indexOf('/v' + process.versions.node + '/') + process.versions.node.length + 3);
+  const file = resolve(root, 'build/node-release/v' + process.versions.node, name);
+  if (existsSync(file)) return file;
+  const fetched = async from => {
+    const response = await fetch(from);
+    if (!response.ok) throw new Error(`${from}: HTTP ${response.status}`);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const sums = (await fetched(new URL('SHASUMS256.txt', process.release.headersUrl))).toString('utf8');
+  const expected = sums.split('\n').map(line => line.trim().split(/\s+/)).find(fields => fields[1] === name)?.[0];
+  const bytes = await fetched(url);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  if (digest !== expected) throw new Error(`${url}: SHA-256 ${digest} is not the published ${expected}`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file + '.partial', bytes);
+  renameSync(file + '.partial', file);
+  return file;
+}
+
+async function releaseHeaders() {
+  const archive = await releaseFile(process.release.headersUrl);
+  const unpacked = resolve(dirname(archive), 'headers');
+  const include = resolve(unpacked, 'node-v' + process.versions.node, 'include/node');
+  if (!existsSync(resolve(include, 'node_api.h'))) {
+    mkdirSync(unpacked, { recursive: true });
+    // Relative names: a tar that reads C: as a remote host is on some Windows paths.
+    const extracted = spawnSync('tar', ['-xzf', '../' + archive.slice(dirname(archive).length + 1)], { cwd: unpacked, encoding: 'utf8' });
+    if (extracted.status !== 0) throw new Error(extracted.stderr || extracted.error?.message);
+  }
+  return include;
+}
+
 const headers = [
   process.env.PULSEC_NODE_INCLUDE,
   process.env.TMT_NODE_INCLUDE,
@@ -27,24 +65,41 @@ const headers = [
   '/opt/homebrew/include/node',
   '/usr/local/include/node',
   '/usr/include/node',
-].find(path => path && existsSync(resolve(path, 'node_api.h')));
+].find(path => path && existsSync(resolve(path, 'node_api.h'))) ?? (windows ? await releaseHeaders() : undefined);
 if (!headers) throw new Error('Set PULSEC_NODE_INCLUDE (or npm_config_nodedir) to the directory containing node_api.h');
 
 const macOS = process.platform === 'darwin';
-const compiler = process.env.CC ?? (macOS ? '/usr/bin/clang' : 'cc');
-const cpp = process.env.CXX ?? (macOS ? '/usr/bin/clang++' : 'c++');
-const shared = macOS ? ['-bundle', '-undefined', 'dynamic_lookup', '-Wl,-dead_strip'] : ['-shared'];
+const compiler = process.env.CC ?? (macOS ? '/usr/bin/clang' : windows ? 'clang' : 'cc');
+const cpp = process.env.CXX ?? (macOS ? '/usr/bin/clang++' : windows ? 'clang++' : 'c++');
+// Windows: the MSVC ABI that Node.js and V8 are built with, the C runtime linked in so that the
+// addon needs no redistributable, and no -fPIC, which that target does not take.
+const position = windows ? [] : ['-fPIC'];
+const platform = windows ? [`--target=${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`,
+  '-fms-runtime-lib=static', '-D_CRT_SECURE_NO_WARNINGS', '-DNOMINMAX'] : [];
+const nodeLibrary = windows ? process.env.PULSEC_NODE_LIB ?? await releaseFile(process.release.libUrl) : undefined;
 mkdirSync(output, { recursive: true });
 const scratch = mkdtempSync(resolve(output, '.compiler-'));
 try {
+  let shared = macOS ? ['-bundle', '-undefined', 'dynamic_lookup', '-Wl,-dead_strip'] : ['-shared'];
+  if (windows) {
+    // The imports from node.exe are delayed and resolved against the running executable.
+    const hook = resolve(scratch, 'win-delay-load.o');
+    const hooked = spawnSync(compiler, [...platform, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-c',
+      'native/runtime/win_delay_load.c', '-o', hook], { cwd: root, encoding: 'utf8' });
+    if (hooked.status !== 0) throw new Error(hooked.stderr || hooked.error?.message);
+    shared = ['-shared', '-fuse-ld=lld', '-Wl,/delayload:node.exe', hook, nodeLibrary, '-ldelayimp'];
+  }
   const cpuFlags = process.env.TMT_NATIVE_CPU === '1' && macOS && process.arch === 'arm64' ? ['-mcpu=native'] : [];
   const validator = resolve(scratch, 'validate-js.o');
-  const validatorSources = ['-std=c++20', '-O3', ...cpuFlags, '-fPIC', '-fvisibility=hidden',
+  const validatorSources = ['-std=c++20', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     ...auditFlags, '-isystem', headers, 'native/compiler/validate-js.cc'];
   const checked = spawnSync(cpp, [...validatorSources, '-c', '-o', validator], { cwd: root, encoding: 'utf8' });
-  if (values['audit-v8'] && checked.status !== 0) throw new Error(checked.stderr || checked.error?.message);
+  // A build that must ship the V8 addons says so; otherwise a failure here leaves them out.
+  if ((values['audit-v8'] || process.env.PULSEC_REQUIRE_V8_ADDONS === '1') && checked.status !== 0) {
+    throw new Error(checked.stderr || checked.error?.message);
+  }
   const fastStripObj = resolve(scratch, 'fast-strip.o');
-  const fastStripArgs = ['-std=c11', '-O3', ...cpuFlags, '-fPIC', '-fvisibility=hidden',
+  const fastStripArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/fast-strip.c', '-o', fastStripObj];
@@ -148,7 +203,7 @@ try {
   const inlining = clang ? (macOS ? (inlineThreshold === 'default' ? [] : ['-mllvm', `-inline-threshold=${inlineThreshold}`, `-Wl,-mllvm,-inline-threshold=${inlineThreshold}`]) : []) :
     ['--param=inline-unit-growth=1000', '--param=max-inline-insns-single=6000', '--param=max-inline-insns-auto=600',
       '--param=large-function-growth=2000', '--param=large-unit-insns=400000', '--param=large-function-insns=20000'];
-  const common = ['-std=c11', '-O3', ...cpuFlags, ...inlining, '-fPIC', '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
+  const common = ['-std=c11', '-O3', ...cpuFlags, ...inlining, ...position, ...platform, '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
     '-Wno-parentheses', '-I', headers, '-I', 'native/runtime',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     ...shared,

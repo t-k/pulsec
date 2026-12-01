@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 export function simdSource(root, original, scratch, scalar) {
-  if (scalar || !['arm64', 'x64'].includes(process.arch) || !['darwin', 'linux'].includes(process.platform) ||
+  if (scalar || !['arm64', 'x64'].includes(process.arch) || !['darwin', 'linux', 'win32'].includes(process.platform) ||
       !existsSync(resolve(root, original))) return original;
   const loops = [
     ['line_comment', 'cf6e07f63ffcc5d57ae9e50d9b68929ce6b9abee12c1d8ce0c30df4174ce353f',

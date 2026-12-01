@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets } from './prebuilt-targets.mjs';
@@ -139,13 +139,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   mkdirSync(staging, { recursive: true });
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const run = (args, cwd) => {
-    const result = spawnSync(npm, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+    // npm is a command script on Windows, which only a shell starts.
+    const result = spawnSync(npm, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], shell: process.platform === 'win32' });
     if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed in ${cwd}`);
     return result.stdout;
   };
   const unpack = (tarball, directory) => {
     mkdirSync(directory, { recursive: true });
-    const unpacked = spawnSync('tar', ['-xzf', tarball, '-C', directory, '--strip-components', '1'], { stdio: 'inherit' });
+    // Relative names: a tar that reads C: as a remote host is on some Windows paths.
+    const unpacked = spawnSync('tar', ['-xzf', relative(directory, tarball), '--strip-components', '1'], { cwd: directory, stdio: 'inherit' });
     if (unpacked.status !== 0) throw new Error(`${tarball} did not unpack`);
   };
   const tarballName = name => name.replace('@', '').replace('/', '-') + '-' + root.version + '.tgz';
@@ -205,7 +207,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const registry = new Map();
   for (const name of local.keys()) {
     const specifier = name + '@' + root.version;
-    const viewed = spawnSync(npm, ['view', specifier, 'version', 'dist.integrity', '--json'], { encoding: 'utf8' });
+    const viewed = spawnSync(npm, ['view', specifier, 'version', 'dist.integrity', '--json'], { encoding: 'utf8', shell: process.platform === 'win32' });
     const integrity = registryIntegrity(specifier, viewed.status, viewed.stdout);
     if (integrity !== undefined) registry.set(name, integrity);
   }
