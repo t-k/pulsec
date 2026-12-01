@@ -143,10 +143,14 @@ function scanStmtEnd(text, pos, rejectComma = false) {
     if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2);
       if (end < 0) return -1;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        for (let k = i + 2; k < end; k++) {
+          if (text[k] === '\n' || text[k] === '\r') return -1;
+        }
+      }
       i = end + 1;
       continue;
     }
-    if (c === '/') return -1;
     if (c === '/') return -1;
     if (c === '"' || c === "'") {
       i++;
@@ -236,6 +240,101 @@ function formatParams(paramText) {
     else if (seenOptional && !p.rest) return null;
   }
   return parsed.map(p => `${p.rest}${p.name}${p.opt || p.hasDefault ? '?' : ''}: ${p.typeStr}`).join(', ');
+}
+
+function isIdentStart(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isIdentPart(code) {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+// Single-pass scan of emitted declaration text to collect unqualified identifiers (including tuple/rest
+// spreads `...Name`, excluding member access `ns.Name`) and conservative fallback contexts.
+function scanBodyIdentifiers(body) {
+  const unqualified = new Set();
+  const angleIds = new Set();
+  const keyIds = new Set();
+  const stringIds = new Set();
+  let hasComment = false;
+  let angleDepth = 0;
+  const len = body.length;
+  for (let i = 0; i < len; ) {
+    const c = body.charCodeAt(i);
+    if (c === 47 /* / */ && i + 1 < len) {
+      const next = body.charCodeAt(i + 1);
+      if (next === 47 /* / */) {
+        hasComment = true;
+        i += 2;
+        while (i < len && body.charCodeAt(i) !== 10 && body.charCodeAt(i) !== 13) i++;
+        continue;
+      }
+      if (next === 42 /* * */) {
+        hasComment = true;
+        const end = body.indexOf('*/', i + 2);
+        i = end < 0 ? len : end + 2;
+        continue;
+      }
+    }
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      const quote = c;
+      i++;
+      while (i < len) {
+        const sc = body.charCodeAt(i);
+        if (sc === 92 /* \ */) { i += 2; continue; }
+        if (sc === quote) { i++; break; }
+        if (isIdentStart(sc)) {
+          const start = i;
+          i++;
+          while (i < len && isIdentPart(body.charCodeAt(i))) i++;
+          stringIds.add(body.slice(start, i));
+          continue;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c === 61 /* = */ && i + 1 < len && body.charCodeAt(i + 1) === 62 /* > */) {
+      i += 2;
+      continue;
+    }
+    if (c === 60 /* < */) { angleDepth++; i++; continue; }
+    if (c === 62 /* > */) { if (angleDepth > 0) angleDepth--; i++; continue; }
+    if (isIdentStart(c)) {
+      const start = i;
+      i++;
+      while (i < len && isIdentPart(body.charCodeAt(i))) i++;
+      const id = body.slice(start, i);
+      const prevIsDot = start > 0 && body.charCodeAt(start - 1) === 46 /* . */;
+      const prevIsSpread = prevIsDot && start >= 3 &&
+        body.charCodeAt(start - 2) === 46 && body.charCodeAt(start - 3) === 46;
+      if (!prevIsDot || prevIsSpread) {
+        unqualified.add(id);
+        if (angleDepth > 0) angleIds.add(id);
+        let j = i;
+        while (j < len) {
+          const ws = body.charCodeAt(j);
+          if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
+          j++;
+        }
+        if (j < len && body.charCodeAt(j) === 63 /* ? */) {
+          j++;
+          while (j < len) {
+            const ws = body.charCodeAt(j);
+            if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
+            j++;
+          }
+        }
+        if (j < len && body.charCodeAt(j) === 58 /* : */) {
+          keyIds.add(id);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return { unqualified, angleIds, keyIds, stringIds, hasComment };
 }
 
 function emitNativeDts(source, file) {
@@ -418,10 +517,11 @@ function emitNativeDts(source, file) {
 
   if (!hasExport) return null;
   const body = decls.join('\n');
+  const scanned = (localNames.size > 0 || imports.length > 0) ? scanBodyIdentifiers(body) : null;
   // If any skipped local value name appears anywhere in emitted declarations (including merged type-only exports),
   // decline to TypeScript so `typeof Name` or shadowing cannot emit broken declarations.
   for (const name of localNames) {
-    if (new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(body)) {
+    if (scanned.unqualified.has(name)) {
       return null;
     }
   }
@@ -432,12 +532,11 @@ function emitNativeDts(source, file) {
   for (const imp of imports) {
     const used = [];
     for (const it of imp.items) {
-      const esc = it.local.replace(/\$/g, '\\$');
-      if (new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`).test(body)) {
-        if (new RegExp(`<[^>]*\\b${esc}(?![\\w$])`).test(body) ||
-            new RegExp(`(?<![\\w$.])${esc}\\s*\\??\\s*:`).test(body) ||
-            body.includes('//') || body.includes('/*') ||
-            new RegExp(`["'][^"'\\n]*\\b${esc}\\b[^"'\\n]*["']`).test(body)) {
+      if (scanned.unqualified.has(it.local)) {
+        if (scanned.angleIds.has(it.local) ||
+            scanned.keyIds.has(it.local) ||
+            scanned.hasComment ||
+            scanned.stringIds.has(it.local)) {
           return null;
         }
         used.push(it);

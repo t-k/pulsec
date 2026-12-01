@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { emitDeclaration } from '../src/compiler.mjs';
 
@@ -125,4 +126,121 @@ test('emitDeclaration accepts Uint8Array and rejects invalid UTF-8 with INVALID_
 
   assert.throws(() => emitDeclaration('export const x: number = 1;\n', { file: 'a.mtsx' }), TypeError);
   assert.throws(() => emitDeclaration('export const x: number = 1;\n', { file: 'a.d.tsx' }), TypeError);
+});
+
+function typecheckDeclarations(files) {
+  const options = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, skipDefaultLibCheck: true };
+  const host = ts.createCompilerHost(options);
+  const origGetSourceFile = host.getSourceFile.bind(host);
+  const origFileExists = host.fileExists.bind(host);
+  const origReadFile = host.readFile.bind(host);
+  host.getSourceFile = (name, lang) => {
+    const key = name.replace(/^.*\//, '');
+    if (Object.hasOwn(files, key)) return ts.createSourceFile(name, files[key], lang, true);
+    return origGetSourceFile(name, lang);
+  };
+  host.fileExists = name => Object.hasOwn(files, name.replace(/^.*\//, '')) || origFileExists(name);
+  host.readFile = name => Object.hasOwn(files, name.replace(/^.*\//, '')) ? files[name.replace(/^.*\//, '')] : origReadFile(name);
+  const program = ts.createProgram(Object.keys(files), options, host);
+  return ts.getPreEmitDiagnostics(program);
+}
+
+test('emitDeclaration keeps tuple-spread type imports while pruning member-only names', () => {
+  const depDts = 'export type Parts = [string, number];\nexport namespace ns { export type Parts = boolean; }\n';
+  for (const [src, expectImport] of [
+    ['import type { Parts } from "./dep"; export type Args = [...Parts];\n', true],
+    ['import type { Parts } from "./dep"; export type Args = [0, ...Parts];\n', true],
+    ['import type { Parts, ns } from "./dep"; export type Args = [ns.Parts];\n', false],
+  ]) {
+    const r = emitDeclaration(src, { file: 'entry.ts' });
+    assert.equal(r.backend, 'native', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'entry.ts', reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    assert.equal(ref.diagnostics.length, 0, src);
+    assert.deepEqual(astShape(r.code), astShape(ref.outputText), src);
+    assert.equal(/\bimport\s+type\s*\{[^}]*\bParts\b/.test(r.code), expectImport, r.code);
+    const diags = typecheckDeclarations({ 'dep.d.ts': depDts, 'entry.d.ts': r.code });
+    assert.equal(diags.length, 0, diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n'));
+  }
+});
+
+test('emitDeclaration falls back on multiline block comments before subsequent exports', () => {
+  for (const src of [
+    'export const x: number = 1 /*\n*/ export const y: number = 2;\n',
+    'export const x: number = 1 /*\r\n*/ export interface Config { enabled: boolean };\n',
+    'const a = 1 /*\n*/ export const y: number = 2;\n',
+  ]) {
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    assert.equal(r.backend, 'typescript', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'mod.ts', reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    assert.deepEqual(astShape(r.code), astShape(ref.outputText), src);
+  }
+
+  // Single-line block comments stay on the native path.
+  const inline = emitDeclaration('export const x: number = 1 /* ok */; export const y: number = 2;\n', { file: 'mod.ts' });
+  assert.equal(inline.backend, 'native');
+  assert.equal(inline.code, 'export declare const x: number;\nexport declare const y: number;\n');
+});
+
+test('emitDeclaration PICT scan combinations match ts.transpileDeclaration', () => {
+  const rows = readFileSync(new URL('../verification/pict/compiler-dts-scan.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  for (const row of rows) {
+    const [importUse, commentKind, privateDecls] = row.split('\t');
+    const lines = ['import type { Parts, ns } from "./dep";'];
+    if (privateDecls === 'Unreferenced') lines.push('const hidden = 1;');
+    else if (privateDecls === 'Referenced') lines.push('const hidden = 1;', 'export const ref: typeof hidden = 1;');
+
+    const tail = commentKind === 'None' ? 'export const tail: number = 1;' :
+      commentKind === 'InlineBlock' ? 'export const tail: number = 1 /* ok */; export const after: number = 2;' :
+      commentKind === 'MultilineBlock' ? 'export const tail: number = 1 /*\n*/ export const after: number = 2;' :
+      'export const tail: number = 1 // note\nexport const after: number = 2;';
+    lines.push(tail);
+
+    if (importUse === 'SpreadOnly') lines.push('export type Args = [...Parts];');
+    else if (importUse === 'SpreadWithHead') lines.push('export type Args = [0, ...Parts];');
+    else if (importUse === 'QualifiedMember') lines.push('export type Args = [ns.Parts];');
+    else if (importUse === 'Unused') lines.push('export type Args = [number];');
+    else if (importUse === 'ShadowedGeneric') lines.push('export interface Box<Parts> { item: Parts; }');
+    else if (importUse === 'PropKey') lines.push('export interface Box { Parts: number; }');
+
+    const src = lines.join('\n') + '\n';
+    const r = emitDeclaration(src, { file: 'pict.ts' });
+    assert.equal(r.diagnostics.length, 0, row);
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'pict.ts', reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    assert.equal(ref.diagnostics.length, 0, row);
+    assert.deepEqual(astShape(r.code), astShape(ref.outputText), `${row}\nOURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+});
+
+test('emitDeclaration scales linearly with many unreferenced private declarations', () => {
+  const make = n => Array.from({ length: n }, (_, i) => `const local${i} = ${i};\nexport const item${i}: number = ${i};`).join('\n') + '\n';
+  const sSmall = make(128);
+  const sLarge = make(1024);
+  for (let i = 0; i < 2; i++) { emitDeclaration(sSmall); emitDeclaration(sLarge); }
+  const measure = src => {
+    const times = Array.from({ length: 5 }, () => {
+      const t0 = performance.now();
+      const r = emitDeclaration(src);
+      const dt = performance.now() - t0;
+      assert.equal(r.backend, 'native');
+      assert.equal(r.diagnostics.length, 0);
+      return dt;
+    });
+    return times.sort((a, b) => a - b)[2];
+  };
+  const tSmall = measure(sSmall);
+  const tLarge = measure(sLarge);
+  // 8x input size should stay well below quadratic (64x) scaling.
+  assert.ok(tLarge < Math.max(tSmall * 24, 15), `expected linear scaling: 128=${tSmall.toFixed(2)}ms, 1024=${tLarge.toFixed(2)}ms`);
 });
