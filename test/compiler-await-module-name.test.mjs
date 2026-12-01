@@ -537,13 +537,13 @@ test('without TypeScript, definitely invalid await forms are rejected while vali
     ['async function f(){ const o = true ? {} : { if(){ return await; } }; }', { file: 'a.ts' }],
     ['async function f(){ const o = true ? {} : { if(){ return await; } }; }', { file: 'a.ts', mode: 'strip' }],
     ['export const f = (await, b) => 1;', { file: 'a.ts' }],
-    ['export const o = { await };', { file: 'a.ts' }],
     ['await: for (;;) break await;', { file: 'a.ts' }],
     ['var await = 1; void import("m"); [await];', { file: 'a.ts' }],
     ['export const C = () => <p title="don\'t await!">foo</p>;', { file: 'a.tsx', module: 'cjs' }],
   ];
   const { awaitGate } = require('../src/compiler-ts-lower.cjs');
   assert.notEqual(awaitGate('export const f = (await: number) => await;', { jsx: false, module: false }), 'definite');
+  assert.notEqual(awaitGate('export const o = { await };', { jsx: false, module: false }), 'definite');
   assert.notEqual(awaitGate('type await = number; export const x = 1 as await;', { jsx: false, module: false }), 'definite');
   const all = [...definiteInvalid, ...validWithoutTs];
   const results = compileWithoutTypeScript(all);
