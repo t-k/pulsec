@@ -58,6 +58,7 @@
     "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",
+    "scripts/install.mjs",
     "scripts/build-compiler.mjs",
     "scripts/native-simd-source.mjs",
     "LICENSE",
@@ -67,10 +68,11 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
-    "install": "node scripts/build-compiler.mjs",
+    "install": "node scripts/install.mjs",
     "build": "node scripts/build-compiler.mjs",
     "build:pgo": "node scripts/build-compiler.mjs --pgo",
     "build:audit": "node scripts/build-compiler.mjs --audit-v8",
+    "build:prebuilt": "node scripts/build-prebuilt.mjs",
     "test": "node --test test/compiler*.test.mjs",
     "verify:fstar": "sh scripts/verify-compiler.sh",
     "bench": "node scripts/bench-compiler.mjs"
