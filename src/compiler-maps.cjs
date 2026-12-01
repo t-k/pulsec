@@ -5,7 +5,7 @@ let fastMappedLoaded = false;
 
 // A type-erased output keeps every byte position, so its map comes from one native scan.
 // Lowered output, a byte order mark and unusual names take the router, which asks TypeScript.
-function mappedTypeScript(input, file, flags, addon) {
+function mappedTypeScript(input, file, flags, addon, textAddon) {
   const slash = file.lastIndexOf('/');
   const name = slash < 0 ? file : file.slice(slash + 1);
   if (!name.endsWith('.mts') && !name.endsWith('.ts') && !name.endsWith('.tsx') || name.includes('\\')) return undefined;
@@ -14,9 +14,9 @@ function mappedTypeScript(input, file, flags, addon) {
   if (flags === esm) {
     if (!fastMappedLoaded) {
       try {
-        const js = { exports: {} };
-        process.dlopen(js, __dirname + '/../build/compiler-js.node');
-        fastMapped = js.exports.emitFastModuleMapped;
+        // The entry passes its own loader, which finds the usual locations without a second file.
+        fastMapped = (textAddon === undefined ? require('./compiler-addon.cjs').openAddon('compiler-js.node') :
+          textAddon()).emitFastModuleMapped;
       } catch {
         fastMapped = undefined;
       }
@@ -63,7 +63,7 @@ const classic = 4, esm = 2, script = 8;
 
 // An option spelled out with its default value selects the same route as an omitted one. A module format of esm
 // and a source map have native routes of their own. Returns undefined for everything the router has to decide.
-function compileExplicit(input, options, compile, sourceKind, moduleAddon) {
+function compileExplicit(input, options, compile, sourceKind, moduleAddon, textAddon) {
   const name = options.file;
   const jsx = options.jsx;
   const format = options.module;
@@ -83,7 +83,7 @@ function compileExplicit(input, options, compile, sourceKind, moduleAddon) {
   }
   if (kind < 0 || kind >= script) return undefined;
   const flags = kind | (jsx === 'classic' ? classic : 0) | (format === 'esm' ? esm : 0);
-  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon());
+  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon(), textAddon);
   const source = Buffer.isBuffer(input) ? input : typeof input === 'string' && input.isWellFormed() ? input : null;
   const emit = source === null ? undefined : moduleAddon().emitTypeScript;
   const code = emit === undefined ? undefined : emit(source, flags);

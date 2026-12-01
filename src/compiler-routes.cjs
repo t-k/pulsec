@@ -3,16 +3,14 @@
 let validUtf8;
 let types;
 let _nodeTransformSupported;
-function optionalAddon(specifier, allowIncompatible = false) {
-  const addon = { exports: {} };
+function optionalAddon(name, allowIncompatible = false) {
   try {
-    process.dlopen(addon, __dirname + '/' + specifier);
-    return addon.exports;
+    return require('./compiler-addon.cjs').openAddon(name);
   } catch (error) {
     if (error.code !== 'ERR_DLOPEN_FAILED') throw error;
   }
   try {
-    return require(specifier);
+    return require('../build/' + name);
   } catch (error) {
     if (error.code === 'MODULE_NOT_FOUND' || (allowIncompatible && error.code === 'ERR_DLOPEN_FAILED')) return null;
     throw error;
@@ -21,18 +19,18 @@ function optionalAddon(specifier, allowIncompatible = false) {
 
 let directAddon;
 function loadDirectAddon() {
-  if (directAddon === undefined) directAddon = optionalAddon('../build/compiler.node');
+  if (directAddon === undefined) directAddon = optionalAddon('compiler.node');
   return directAddon;
 }
 
 let fullAddon;
 function loadModuleAddon() {
-  if (fullAddon === undefined) fullAddon = optionalAddon('../build/compiler-module.node', true);
+  if (fullAddon === undefined) fullAddon = optionalAddon('compiler-module.node', true);
   return fullAddon;
 }
 let javascriptAddon;
 function javascriptValidators() {
-  if (javascriptAddon === undefined) javascriptAddon = optionalAddon('../build/compiler-js.node', true) ?? {};
+  if (javascriptAddon === undefined) javascriptAddon = optionalAddon('compiler-js.node', true) ?? {};
   return javascriptAddon;
 }
 function javascriptTextValidator() {

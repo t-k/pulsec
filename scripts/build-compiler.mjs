@@ -9,11 +9,15 @@ const { values } = parseArgs({ options: {
   'scalar-scans': { type: 'boolean' },
   'audit-v8': { type: 'boolean' },
   'pgo': { type: 'boolean' },
+  // The directory the addons are written to, in place of build/.
+  'out': { type: 'string' },
 } });
 const usePgo = values.pgo || process.env.PULSEC_PGO === '1' || process.env.TMT_PGO === '1';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const output = resolve(root, values['audit-v8'] ? 'build/compiler-v8-audit' : 'build');
+const output = resolve(root, values.out ?? (values['audit-v8'] ? 'build/compiler-v8-audit' : 'build'));
+// Extra flags for the links the C++ driver makes, such as -static-libstdc++ for a binary that is shipped.
+const cxxLinkFlags = (process.env.PULSEC_CXX_LDFLAGS ?? '').split(' ').filter(Boolean);
 const auditFlags = values['audit-v8'] ? ['-DTMT_AUDIT_V8'] : [];
 const headers = [
   process.env.PULSEC_NODE_INCLUDE,
@@ -128,10 +132,10 @@ try {
       }
     }
     const finalFsObj = jsPgoArgs.length ? resolve(scratch, 'fast-strip-pgo.o') : fsObjForJs;
-    const jsArgs = [...validatorSources, ...shared, '-DTMT_JAVASCRIPT_ADDON',
+    const jsArgs = [...validatorSources, ...shared, ...cxxLinkFlags, '-DTMT_JAVASCRIPT_ADDON',
       ...jsIncFlags, ...jsPgoArgs, finalFsObj, '-o', resolve(scratch, javascript)];
     const builtLto = spawnSync(cpp, ['-flto', ...jsArgs], { cwd: root, encoding: 'utf8' });
-    const jsFallbackArgs = [...validatorSources, ...shared, '-DTMT_JAVASCRIPT_ADDON',
+    const jsFallbackArgs = [...validatorSources, ...shared, ...cxxLinkFlags, '-DTMT_JAVASCRIPT_ADDON',
       ...jsIncFlags, fastStripObj, '-o', resolve(scratch, javascript)];
     const built = builtLto.status === 0 ? builtLto : spawnSync(cpp, jsFallbackArgs, { cwd: root, encoding: 'utf8' });
     if (built.status !== 0) throw new Error(built.stderr || built.error?.message);
