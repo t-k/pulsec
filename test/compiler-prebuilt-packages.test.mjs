@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,7 +18,12 @@ const names = targets.map(packageName);
 
 test('every supported Node.js release line has one pinned ABI', () => {
   assert.deepEqual(nodeAbis.map(abi => [abi.modules, abi.version]), [['127', '22.18.0'], ['137', '24.11.0'], ['147', '26.0.0']]);
-  for (const abi of nodeAbis) assert.match(abi.headers, /^[0-9a-f]{64}$/);
+  for (const abi of nodeAbis) {
+    assert.match(abi.headers, /^[0-9a-f]{64}$/);
+    // One import library per Windows architecture that is built.
+    assert.deepEqual(Object.keys(abi.libraries).sort(), targets.filter(target => target.os === 'win32').map(target => target.cpu).sort());
+    for (const digest of Object.values(abi.libraries)) assert.match(digest, /^[0-9a-f]{64}$/);
+  }
   // The pinned releases are the oldest ones the engines range admits on each line.
   assert.equal(root.engines.node, '^22.18.0 || >=24.11.0');
 });
@@ -269,4 +275,27 @@ test('the published main package carries the install script, the lookup file and
   }
   // The platform packages enter the manifest at publication, so that a development install does not ask for them.
   assert.equal('optionalDependencies' in root, false);
+});
+
+// pnpm and other linking package managers run the script through a path that is not the file's real one.
+test('the install script acts when it is started through a symbolic link', { skip: process.platform === 'win32' }, t => {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-install-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  for (const file of ['scripts/install.mjs', 'src/compiler-addon.cjs']) {
+    mkdirSync(dirname(join(base, 'real', file)), { recursive: true });
+    writeFileSync(join(base, 'real', file), readFileSync(join(repository, file)));
+  }
+  writeFileSync(join(base, 'real/package.json'), '{"type":"module"}');
+  // The build it must start is this stand-in, which leaves a mark.
+  writeFileSync(join(base, 'real/scripts/build-compiler.mjs'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(new URL('../built', import.meta.url), '');\n`);
+  symlinkSync(join(base, 'real'), join(base, 'link'));
+  for (const directory of ['real', 'link']) {
+    rmSync(join(base, 'real/built'), { force: true });
+    const result = spawnSync(process.execPath, ['scripts/install.mjs'], {
+      cwd: join(base, directory), encoding: 'utf8', env: { ...process.env, PULSEC_BUILD_FROM_SOURCE: '1' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(join(base, 'real/built')), true, directory);
+  }
 });

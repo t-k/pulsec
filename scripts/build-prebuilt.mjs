@@ -29,26 +29,30 @@ function run(command, args, options) {
   if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} exited with ${result.status}`);
 }
 
+async function pinned(url, digest) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== digest) throw new Error(`${url}: SHA-256 ${actual} is not the pinned ${digest}`);
+  return bytes;
+}
+
 // Returns the include directory of a release's headers. A directory named by the pinned digest holds
 // only what an archive of that digest unpacked to: it appears by one rename after the unpacking.
 async function nodeHeaders({ version, headers, modules }) {
   const cache = resolve(root, 'build/node-headers');
   const verified = resolve(cache, headers);
   if (!existsSync(verified)) {
-    const url = `https://nodejs.org/dist/v${version}/node-v${version}-headers.tar.gz`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-    const archive = Buffer.from(await response.arrayBuffer());
-    const digest = createHash('sha256').update(archive).digest('hex');
-    if (digest !== headers) throw new Error(`${url}: SHA-256 ${digest} is not the pinned ${headers}`);
+    const archive = await pinned(`https://nodejs.org/dist/v${version}/node-v${version}-headers.tar.gz`, headers);
     const partial = `${verified}.${process.pid}.partial`;
     rmSync(partial, { recursive: true, force: true });
     mkdirSync(partial, { recursive: true });
-    const file = resolve(partial, 'headers.tar.gz');
-    writeFileSync(file, archive);
+    writeFileSync(resolve(partial, 'headers.tar.gz'), archive);
     try {
-      run('tar', ['-xzf', file, '-C', partial]);
-      rmSync(file);
+      // A relative name: a tar that reads C: as a remote host is on some Windows paths.
+      run('tar', ['-xzf', 'headers.tar.gz'], { cwd: partial });
+      rmSync(resolve(partial, 'headers.tar.gz'));
       renameSync(partial, verified);
     } finally {
       rmSync(partial, { recursive: true, force: true });
@@ -58,6 +62,19 @@ async function nodeHeaders({ version, headers, modules }) {
   const declared = /^#define NODE_MODULE_VERSION (\d+)$/m.exec(readFileSync(resolve(include, 'node_version.h'), 'utf8'))?.[1];
   if (declared !== modules) throw new Error(`Node.js ${version} has ABI ${declared}, not ${modules}`);
   return include;
+}
+
+// Returns the import library of a release that Windows addons link against, named by its pinned digest.
+async function nodeLibrary({ version, libraries }) {
+  const digest = libraries[process.arch];
+  const file = resolve(root, 'build/node-headers', digest + '.lib');
+  if (!existsSync(file)) {
+    const bytes = await pinned(`https://nodejs.org/dist/v${version}/win-${process.arch}/node.lib`, digest);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(`${file}.${process.pid}.partial`, bytes);
+    renameSync(`${file}.${process.pid}.partial`, file);
+  }
+  return file;
 }
 
 function captured(command, args) {
@@ -88,6 +105,13 @@ function systemRequirementDefects(target, file) {
     const glibc = [...symbols.matchAll(/GLIBC_(\d[\d.]*)/g)].map(match => match[1]).sort(numeric).at(-1);
     if (glibc !== undefined && numeric(glibc, glibcMaximum) > 0) defects.push(`${file}: needs glibc ${glibc}, above ${glibcMaximum}`);
     if (/GLIBCXX_|CXXABI_/.test(symbols)) defects.push(`${file}: needs the system's libstdc++`);
+  } else if (target.os === 'win32') {
+    // Node.js itself and the system: a C runtime DLL would need a redistributable to be installed.
+    const imports = [...captured('llvm-readobj', ['--coff-imports', file]).matchAll(/^\s*Name: (\S+)$/gm)].map(match => match[1]);
+    if (!imports.some(library => /^node\.exe$/i.test(library))) defects.push(`${file}: does not import from node.exe`);
+    for (const library of imports) {
+      if (!/^(node\.exe|kernel32\.dll|ntdll\.dll)$/i.test(library)) defects.push(`${file}: needs ${library}`);
+    }
   }
   return defects;
 }
@@ -103,13 +127,15 @@ rmSync(staging, { recursive: true, force: true });
 mkdirSync(staging, { recursive: true });
 const binaries = resolve(staging, manifest.version);
 try {
-  const environment = { ...process.env };
+  // A package without the V8 addons is incomplete, so their compilation must not fail quietly.
+  const environment = { ...process.env, PULSEC_REQUIRE_V8_ADDONS: '1' };
   if (process.platform === 'linux') environment.PULSEC_CXX_LDFLAGS ??= '-static-libstdc++ -static-libgcc';
   if (process.platform === 'darwin') environment.MACOSX_DEPLOYMENT_TARGET = macosMinimum;
   for (const [index, abi] of nodeAbis.entries()) {
     const built = resolve(staging, '.abi' + abi.modules);
     run(process.execPath, [resolve(root, 'scripts/build-compiler.mjs'), '--out', built], {
-      cwd: root, env: { ...environment, PULSEC_NODE_INCLUDE: await nodeHeaders(abi) },
+      cwd: root, env: { ...environment, PULSEC_NODE_INCLUDE: await nodeHeaders(abi),
+        ...(process.platform === 'win32' ? { PULSEC_NODE_LIB: await nodeLibrary(abi) } : {}) },
     });
     // The build leaves the V8 addon out when its compilation fails. A package without it is incomplete.
     for (const name of addons) {

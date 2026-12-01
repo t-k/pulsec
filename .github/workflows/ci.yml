@@ -21,6 +21,9 @@ jobs:
     name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +38,8 @@ jobs:
             node: '24'
           - os: macos-15
             node: '26'
+          - os: windows-2025
+            node: '24'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
