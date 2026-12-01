@@ -383,7 +383,49 @@ test('JSX with await in an attribute or in its text needs no TypeScript', () => 
   for (const [index, result] of compileWithoutTypeScript(written).entries()) {
     assert.equal(result.compiled, true, JSON.stringify(written[index]) + ' ' + result.code);
   }
-  // The same process does need TypeScript for a source that is handed to it.
-  const [handed] = compileWithoutTypeScript([['export const x = await;', { file: 'a.ts' }]]);
-  assert.deepEqual(handed, { backend: 'typescript', compiled: false, code: 'TYPESCRIPT_REQUIRED' });
+});
+
+// The check hands more to TypeScript than TypeScript rejects. Without TypeScript the other routes
+// compile such a source as they did before the check existed, so the check costs no valid program.
+test('a source that the check hands to TypeScript is compiled by the other routes where TypeScript is not installed', () => {
+  const cases = [
+    ['export async function f() { return await <i/>; }', { file: 'a.tsx', module: 'cjs' }],
+    ['export async function f(p) { return await\n p?.(); }', { file: 'a.ts', module: 'cjs' }],
+    ['export async function f(of) { return await of; }', { file: 'a.ts', module: 'cjs' }],
+    ['var await = 1; void import("m"); [await];', { file: 'a.ts' }],
+    ['export const C = () => <p title="don\'t await!">foo</p>;', { file: 'a.tsx', module: 'cjs' }],
+    ['export async function C() { return <code>await</code>; }', { file: 'a.tsx', module: 'cjs' }],
+  ];
+  for (const [source, options] of cases) {
+    assert.equal(typescriptAccepts(source, options.file), true, 'TypeScript must accept: ' + source);
+    assert.notEqual(compile(source, options).code, null, source);
+  }
+  for (const [index, result] of compileWithoutTypeScript(cases).entries()) {
+    assert.equal(result.compiled, true, JSON.stringify(cases[index]) + ' ' + result.code);
+    assert.notEqual(result.backend, 'typescript', JSON.stringify(cases[index]));
+  }
+});
+
+// The memory changes after the check has read it. What is compiled is what the check read.
+test('a Buffer over shared memory is read once, like any other view of it', () => {
+  const source = 'export const x = await p;\n';
+  const lower = require('../src/compiler-ts-lower.cjs');
+  const check = lower.awaitWithoutOperand;
+  for (const view of [bytes => Buffer.from(bytes), bytes => new Uint8Array(bytes)]) {
+    const memory = new SharedArrayBuffer(Buffer.byteLength(source));
+    Buffer.from(memory).write(source);
+    let checked = 0;
+    lower.awaitWithoutOperand = (...rest) => {
+      checked++;
+      Buffer.from(memory).write(' ', source.indexOf('p;'));
+      return check(...rest);
+    };
+    try {
+      const result = compile(view(memory), { file: 'a.ts' });
+      assert.equal(checked, 1);
+      assert.match(result.code, /await p;/);
+    } finally {
+      lower.awaitWithoutOperand = check;
+    }
+  }
 });
