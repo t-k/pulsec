@@ -5,7 +5,9 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sourceBuildNeeded } from '../scripts/install.mjs';
-import { publishedManifest, registryDefects, stagePlatformPackage, tarballIntegrity } from '../scripts/publish-prebuilt.mjs';
+import {
+  mainTarballTarget, publishedManifest, registryDefects, registryIntegrity, stagePlatformPackage, tarballIntegrity, unpackedDefects,
+} from '../scripts/publish-prebuilt.mjs';
 import {
   addons, nodeAbis, optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets,
 } from '../scripts/prebuilt-targets.mjs';
@@ -171,6 +173,75 @@ test('a version on the registry is continued from only when it is this very buil
   // its tarball differs from this build's.
   assert.deepEqual(registryDefects(local, new Map([['pulsec', 'sha512-without-platforms']])),
     ['pulsec: the registry has sha512-without-platforms, this build is sha512-pulsec']);
+});
+
+// A directory as a platform tarball unpacks, changed by `alter` before it is examined.
+function unpacked(t, alter = () => {}) {
+  const { output, stage } = staged(t);
+  stage();
+  alter(output);
+  return unpackedDefects('darwin-arm64', output, packageManifest(mac, root), [...packageFiles(root.version), 'README.md', 'LICENSE']);
+}
+
+test('an unpacked tarball of this release has no defect', t => {
+  assert.deepEqual(unpacked(t), []);
+});
+
+test('a tarball with a file added, removed, emptied, linked or a changed manifest is not this release', t => {
+  const file = packageFiles(root.version)[1];
+  assert.deepEqual(unpacked(t, output => writeFileSync(join(output, 'steal.js'), 'x')),
+    ['darwin-arm64: steal.js is not part of the package']);
+  assert.deepEqual(unpacked(t, output => writeFileSync(join(output, root.version, 'extra.node'), 'x')),
+    [`darwin-arm64: ${root.version}/extra.node is not part of the package`]);
+  assert.deepEqual(unpacked(t, output => rmSync(join(output, file))), [`darwin-arm64: ${file} is missing`]);
+  assert.deepEqual(unpacked(t, output => rmSync(join(output, 'LICENSE'))), ['darwin-arm64: LICENSE is missing']);
+  assert.deepEqual(unpacked(t, output => writeFileSync(join(output, file), '')), [`darwin-arm64: ${file} is empty`]);
+  assert.deepEqual(unpacked(t, output => {
+    rmSync(join(output, file));
+    symlinkSync('/etc/hosts', join(output, file));
+  }), [`darwin-arm64: ${file} is not a regular file`]);
+  for (const change of [{ scripts: { install: 'node steal.js' } }, { version: '0.0.1' }, { os: ['linux'] },
+    { publishConfig: { registry: 'https://example.invalid/' } }, { files: undefined }]) {
+    assert.deepEqual(unpacked(t, output => writeFileSync(join(output, 'package.json'),
+      JSON.stringify({ ...packageManifest(mac, root), ...change }))), ['darwin-arm64: the manifest is not the one of this release']);
+  }
+  assert.deepEqual(unpacked(t, output => writeFileSync(join(output, 'package.json'), '{')),
+    ['darwin-arm64: the manifest is not the one of this release']);
+  assert.deepEqual(unpacked(t, output => rmSync(join(output, 'package.json'))), ['darwin-arm64: package.json is missing']);
+});
+
+test('a file of the main tarball must have the bytes of this checkout', t => {
+  const { output, stage } = staged(t);
+  stage();
+  const files = [...packageFiles(root.version), 'README.md', 'LICENSE'];
+  const check = contents => unpackedDefects('pulsec', output, packageManifest(mac, root), files, contents);
+  assert.deepEqual(check(new Map([['LICENSE', readFileSync(join(repository, 'LICENSE'))]])), []);
+  assert.deepEqual(check(new Map([['LICENSE', Buffer.from('another licence')]])), ['pulsec: LICENSE differs from this release']);
+});
+
+test('the registry answers with an integrity, with no such version, or the release does not start', () => {
+  const integrity = 'sha512-dmmJwxpPigkaVI5H1JzdqRZVwF8krCPH44uqdObAw4pbGd1rxWzRzWZxYs6qYtRpuJNTCiibLG1vPL2F2xArmA==';
+  const view = (status, answer) => registryIntegrity('pulsec@1.2.3', status, typeof answer === 'string' ? answer : JSON.stringify(answer));
+  assert.equal(view(0, { version: '1.2.3', 'dist.integrity': integrity }), integrity);
+  // A package or a version that the registry does not have, as npm 11 and as older releases say it.
+  assert.equal(view(1, { error: { code: 'E404', summary: 'No match found for version 1.2.3' } }), undefined);
+  assert.equal(view(0, ''), undefined);
+  assert.equal(view(0, '\n'), undefined);
+  // A version that is there without a usable integrity cannot be compared, so nothing may be published around it.
+  for (const answer of [{ version: '1.2.3' }, { version: '1.2.3', 'dist.integrity': '' }, { version: '1.2.3', 'dist.integrity': 'sha1-abc' },
+    { 'dist.integrity': 7 }, '"1.2.3"', '[]']) {
+    assert.throws(() => view(0, answer), { message: 'npm view pulsec@1.2.3 gave no usable integrity' });
+  }
+  // Any other failure leaves the registry unknown. A message that mentions E404 is not the code.
+  assert.throws(() => view(1, { error: { code: 'E500', summary: 'not E404' } }), { message: 'npm view pulsec@1.2.3 failed: E500' });
+  assert.throws(() => view(1, { error: { code: 'ETIMEDOUT' } }), { message: 'npm view pulsec@1.2.3 failed: ETIMEDOUT' });
+  assert.throws(() => view(1, ''), { message: 'npm view pulsec@1.2.3 failed: no error code' });
+  assert.throws(() => view(1, 'npm error code E404'), { message: 'npm view pulsec@1.2.3 did not answer in JSON' });
+  assert.throws(() => view(0, 'not json'), { message: 'npm view pulsec@1.2.3 did not answer in JSON' });
+});
+
+test('the main tarball that is published comes from a target that is built', () => {
+  assert.ok(targets.some(target => target.name === mainTarballTarget));
 });
 
 test('the install builds from source unless every addon loads from a platform package', () => {

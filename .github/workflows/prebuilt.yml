@@ -1,7 +1,8 @@
 name: Prebuilt packages
 
-# Builds one platform package per target and checks each as a user would install it. Called by CI on
-# every change and by the release, which publishes the artifacts these jobs upload.
+# Builds one platform package per target, packs it and the main package as they are published, and
+# checks the two tarballs as a user would install them. Called by CI on every change and by the
+# release, which publishes the tarballs these jobs upload.
 on:
   workflow_call:
 
@@ -71,9 +72,16 @@ jobs:
             podman run --rm -v "$PWD:/work:ro" -w /work "docker.io/library/node:$version-alpine" \
               sh -ec 'sh scripts/smoke-installed.sh build/publish/pulsec-*.tgz'
           done
+      - name: Check that the full parser refuses another ABI
+        if: ${{ !matrix.image }}
+        run: |
+          node scripts/build-compiler.mjs
+          node --test test/compiler-addon-loader.test.mjs
+      # The tarballs that were just installed are the files the release publishes, byte for byte. They
+      # are kept for as long as a failed release can be rerun.
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: prebuilt-${{ matrix.target }}
-          path: build/prebuilt/${{ matrix.target }}
+          path: build/publish/*.tgz
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
