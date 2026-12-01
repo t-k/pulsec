@@ -106,12 +106,23 @@ function compile(input, options) {
     const kind = sourceKind(file);
     if (kind >= script) {
       if (Buffer.isBuffer(input)) {
-        // A module that the certified parse leaves unedited needs no second parse. V8 decides the rest.
-        const module = (pulse ??= nativeAddon('compiler-module.node')).emitJavaScriptModule;
-        let code = module === undefined ? undefined : module(input, kind !== script);
-        if (code === undefined) {
+        // Small inputs are fastest through the certified parser; larger modules try V8's linear-time
+        // validator first to avoid quadratic export scanning in emitJavaScriptModule.
+        let code;
+        if (input.length > 2048) {
           const emit = (v8 ??= nativeAddon('compiler-js.node')).emitJavaScript;
           if (emit !== undefined) code = emit(input, kind >> 1 & 1);
+          if (code === undefined) {
+            const module = (pulse ??= nativeAddon('compiler-module.node')).emitJavaScriptModule;
+            if (module !== undefined) code = module(input, kind !== script);
+          }
+        } else {
+          const module = (pulse ??= nativeAddon('compiler-module.node')).emitJavaScriptModule;
+          code = module === undefined ? undefined : module(input, kind !== script);
+          if (code === undefined) {
+            const emit = (v8 ??= nativeAddon('compiler-js.node')).emitJavaScript;
+            if (emit !== undefined) code = emit(input, kind >> 1 & 1);
+          }
         }
         if (code !== undefined) return { backend: 'javascript', code, sourceMap: null, diagnostics: [] };
       }

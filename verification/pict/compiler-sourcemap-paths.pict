@@ -1,0 +1,4 @@
+PathStyle: Posix, WinRel, WinAbs, Bare
+ExtCase: LowerTs, UpperTs, LowerMts, UpperMts, LowerTsx, UpperTsx, LowerMjs, UpperMjs
+InputKind: String, Buffer
+TsAvailable: Installed, Missing

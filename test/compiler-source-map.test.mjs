@@ -202,8 +202,6 @@ test('outputs that are not projections and unusual inputs take the router', () =
     ['\ufeff' + typed, 'a.ts'],
     [typed, 'index.d.ts'],
     [typed, 'index.d.mts'],
-    [typed, 'A.TS'],
-    [typed, 'dir\\a.ts'],
     ['export const n = 1;\n', 'a.mjs'],
   ]) {
     for (const input of [source, Buffer.from(source)]) {
@@ -668,4 +666,71 @@ test('source maps for CommonJS output, jsx: preserve, and non-ASCII identifiers 
   const nonAsciiSepRes = compile(Buffer.from(nonAsciiSepSrc), { file: 'widget.ts', sourceMap: true });
   assert.equal(nonAsciiSepRes.backend, 'pulse');
   assert.ok(assertSegmentsFaithful(nonAsciiSepSrc, nonAsciiSepRes, true) >= 8);
+});
+
+test('Windows-style virtual paths and uppercase extensions emit native source maps without TypeScript', () => {
+  const rows = readFileSync(new URL('../verification/pict/compiler-sourcemap-paths.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  const extMap = {
+    LowerTs: '.ts', UpperTs: '.TS', LowerMts: '.mts', UpperMts: '.MTS',
+    LowerTsx: '.tsx', UpperTsx: '.TSX', LowerMjs: '.mjs', UpperMjs: '.MJS',
+  };
+  const makePath = (style, ext) => {
+    const base = 'math' + ext;
+    if (style === 'Posix') return 'src/' + base;
+    if (style === 'WinRel') return 'src\\' + base;
+    if (style === 'WinAbs') return 'C:\\build\\' + base;
+    return base;
+  };
+  const expectedOut = ext => /\.mts$/i.test(ext) ? 'math.mjs' : /\.mjs$/i.test(ext) ? 'math' + ext : 'math.js';
+
+  const missingCases = [];
+  for (const row of rows) {
+    const [style, extCase, inputKind, tsAvail] = row.split('\t');
+    const ext = extMap[extCase];
+    const file = makePath(style, ext);
+    const isJs = /\.mjs$/i.test(ext);
+    const src = isJs ? 'export const x = 1;\n' : 'export const x: number = 1;\n';
+    const base = 'math' + ext;
+    if (tsAvail === 'Missing') {
+      missingCases.push({ row, file, src, inputKind, base, outFile: expectedOut(ext), isJs });
+      continue;
+    }
+    const input = inputKind === 'Buffer' ? Buffer.from(src) : src;
+    const r = compile(input, { file, sourceMap: true });
+    assert.equal(r.backend, isJs ? 'javascript' : 'pulse', row);
+    assert.deepEqual(r.diagnostics, [], row);
+    assert.deepEqual(r.sourceMap.sources, [base], row);
+    assert.equal(r.sourceMap.file, expectedOut(ext), row);
+    assert.deepEqual(r.sourceMap.sourcesContent, [src], row);
+    assert.deepEqual(r, router(input, { file, sourceMap: true }), row);
+  }
+
+  // Run all Missing-TypeScript cases in a single isolated child process that blocks `typescript`.
+  const program = `
+    import assert from 'node:assert/strict';
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(id, context, next) {
+      if (id === 'typescript') throw Object.assign(new Error(id), { code: 'MODULE_NOT_FOUND' });
+      return next(id, context);
+    } });
+    const { compile } = await import('./src/compiler.mjs');
+    for (const c of ${JSON.stringify(missingCases)}) {
+      const input = c.inputKind === 'Buffer' ? Buffer.from(c.src) : c.src;
+      const r = compile(input, { file: c.file, sourceMap: true });
+      assert.equal(r.backend, c.isJs ? 'javascript' : 'pulse', c.row);
+      assert.deepEqual(r.diagnostics, [], c.row);
+      assert.deepEqual(r.sourceMap.sources, [c.base], c.row);
+      assert.equal(r.sourceMap.file, c.outFile, c.row);
+      assert.deepEqual(r.sourceMap.sourcesContent, [c.src], c.row);
+    }
+    // Diagnostics keep the caller's original path spelling.
+    const diag = compile('export { missing };', { file: 'C:\\\\build\\\\bad.mjs', sourceMap: true });
+    assert.equal(diag.code, null);
+    assert.equal(diag.diagnostics[0].file, 'C:\\\\build\\\\bad.mjs');
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', program], {
+    encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
 });

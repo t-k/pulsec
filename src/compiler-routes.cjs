@@ -654,7 +654,7 @@ function validJavaScriptTsModule(addon, source, text, file, format, directive = 
   }
   if (code === null) return null;
   if (!sourceMap) return { backend: 'javascript', code, sourceMap: null, diagnostics: [] };
-  if (file.includes('\\') || source[0] === 0xEF || text.startsWith('#!')) return null;
+  if (source[0] === 0xEF || text.startsWith('#!')) return null;
   const mappings = addon.projectionMappings?.(source, source);
   if (typeof mappings !== 'string') return null;
   return { backend: 'javascript', code, sourceMap: require('./compiler-maps.cjs').sourceMapObject(file, mappings, text), diagnostics: [] };
@@ -690,7 +690,7 @@ function highByteNames(addon, source, text, file, format, sourceMap = false) {
     }
     if (erasureOnly) {
       if (!sourceMap) return { backend: 'pulse', code: restored.toString(), sourceMap: null, diagnostics: [] };
-      if (file.includes('\\') || source[0] === 0xEF) return null;
+      if (source[0] === 0xEF) return null;
       const mappings = addon.projectionMappings?.(source, restored);
       if (typeof mappings !== 'string') return null;
       return { backend: 'pulse', code: restored.toString(), sourceMap: require('./compiler-maps.cjs').sourceMapObject(file, mappings, text), diagnostics: [] };
@@ -1227,7 +1227,7 @@ function compilerSource(input) {
 // Its map is the projection's map moved down by the directive's line.
 function mappedScript(input, options) {
   const { file = 'input.ts' } = options;
-  if (!/\.ts$/.test(file) || file.includes('\\')) return undefined;
+  if (!/\.ts$/i.test(file)) return undefined;
   const source = Buffer.isBuffer(input) ? input : typeof input === 'string' && input.isWellFormed() ? Buffer.from(input) : null;
   const addon = source === null || source[0] === 0xEF ? null : loadModuleAddon();
   if (!addon?.projectionMappings || addon.moduleMarker(source, false)) return undefined;
@@ -1554,7 +1554,7 @@ function compile(input, options = {}, declinedNative = false) {
   }
   // CommonJS output of a module: the module is compiled as such, and its imports and exports are then
   // written the way TypeScript writes them.
-  if (format === 'cjs' && mode === 'transform' && (!sourceMap || !file.includes('\\')) && !options[commonJsDeclined]) {
+  if (format === 'cjs' && mode === 'transform' && !options[commonJsDeclined]) {
     const stable = snapshot(input);
     const innerFile = file.replace(/\.[cm]([jt]s)$/i, '.$1');
     const written = compile(stable, { ...options, file: innerFile, module: 'preserve' });
@@ -1795,7 +1795,7 @@ function compile(input, options = {}, declinedNative = false) {
   }
   if (sourceMap && (typed || (jsxFile && jsx === 'preserve')) && target === 'esnext' && format !== 'cjs') {
     const mapper = loadModuleAddon();
-    if (jsx === 'preserve' && jsxFile && !file.includes('\\')) {
+    if (jsx === 'preserve' && jsxFile) {
       const stable = snapshot(input);
       const source = Buffer.isBuffer(stable) ? stable : typeof stable === 'string' && stable.isWellFormed() ? Buffer.from(stable) : null;
       if (mapper && source !== null && source[0] !== 0xEF && (validUtf8 ??= require('node:buffer').isUtf8)(source) &&
@@ -1831,7 +1831,7 @@ function compile(input, options = {}, declinedNative = false) {
       }
       const script = declinedMapped ? undefined : mappedScript(input, options);
       if (script !== undefined) return script;
-      if (mapper && !jsxFile && !file.includes('\\')) {
+      if (mapper && !jsxFile) {
         const stable = snapshot(input);
         const source = Buffer.isBuffer(stable) ? stable : typeof stable === 'string' && stable.isWellFormed() ? Buffer.from(stable) : null;
         if (source !== null && source.length <= 1048576 && source[0] !== 0xEF && (validUtf8 ??= require('node:buffer').isUtf8)(source) &&
@@ -1841,7 +1841,7 @@ function compile(input, options = {}, declinedNative = false) {
           const plainJs = validJavaScriptTsModule(mapper, source, typeof stable === 'string' ? stable : source.toString(), file, format, false, true);
           if (plainJs !== null) return plainJs;
           // Projection source map for node-strip blank-in-place erased outputs (avoids falling back to TypeScript).
-          if (mapper.projectionMappings && (file.endsWith('.ts') || file.endsWith('.mts'))) {
+          if (mapper.projectionMappings && /\.m?ts$/i.test(file)) {
             const plain = compile(source, { file, mode, target, module, jsx, sourceMap: false, experimentalDecorators, emitDecoratorMetadata }, declinedMapped);
             if (plain.backend === 'node-strip' && typeof plain.code === 'string' && plain.diagnostics.length === 0) {
               const strictHead = '"use strict";\n';
@@ -2273,7 +2273,7 @@ function compile(input, options = {}, declinedNative = false) {
     const code = modernJavaScript(source, file, format);
     if (code !== null) return { backend: 'javascript', code, sourceMap: null, diagnostics: [] };
   }
-  if (target === 'esnext' && format !== 'cjs' && sourceMap && /\.m?js$/i.test(file) && !file.includes('\\')) {
+  if (target === 'esnext' && format !== 'cjs' && sourceMap && /\.m?js$/i.test(file)) {
     const mapped = mappedJavaScript(source, file, format);
     if (mapped !== null) return mapped;
   }
@@ -2294,7 +2294,7 @@ function mappedJavaScript(source, file, format) {
   const addon = bytes.length <= 1048576 ? loadModuleAddon() : null;
   const mappings = addon?.projectionMappings?.(bytes, bytes);
   if (typeof mappings !== 'string') return null;
-  const name = file.slice(file.lastIndexOf('/') + 1);
+  const name = file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1);
   return { backend: 'javascript', code, diagnostics: [], sourceMap: { version: 3, file: name, sourceRoot: '', sources: [name], names: [],
     mappings: ';'.repeat(head.split('\n').length - 1) + mappings, sourcesContent: [source] } };
 }

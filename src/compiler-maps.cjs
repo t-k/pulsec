@@ -3,12 +3,16 @@
 let fastMapped;
 let fastMappedLoaded = false;
 
+function baseName(file) {
+  const slash = Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\'));
+  return slash < 0 ? file : file.slice(slash + 1);
+}
+
 // A type-erased output keeps every byte position, so its map comes from one native scan.
 // Lowered output, a byte order mark and unusual names take the router, which asks TypeScript.
 function mappedTypeScript(input, file, flags, addon, textAddon) {
-  const slash = file.lastIndexOf('/');
-  const name = slash < 0 ? file : file.slice(slash + 1);
-  if (!name.endsWith('.mts') && !name.endsWith('.ts') && !name.endsWith('.tsx') || name.includes('\\')) return undefined;
+  const name = baseName(file);
+  if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
   const text = typeof input === 'string' ? input : Buffer.isBuffer(input) ? undefined : null;
   if (text === null) return undefined;
   if (flags === esm) {
@@ -40,8 +44,7 @@ function mappedTypeScript(input, file, flags, addon, textAddon) {
 
 // The fields other than the mappings follow the map TypeScript writes for the same name.
 function sourceMapObject(file, mappings, text, preserveJsx = false, format = 'preserve') {
-  const slash = file.lastIndexOf('/');
-  const name = slash < 0 ? file : file.slice(slash + 1);
+  const name = baseName(file);
   let outFile;
   if (!preserveJsx && format !== 'cjs') {
     if (name.endsWith('.mts')) outFile = name.slice(0, -4) + '.mjs';

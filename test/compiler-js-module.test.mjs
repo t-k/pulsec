@@ -146,3 +146,37 @@ test('contiguous Unicode and escaped export labels are not module markers', () =
     assert.deepEqual(implicit.diagnostics, []);
   }
 });
+
+test('large JavaScript module Buffers match string compilation and scale linearly', () => {
+  const make = n => Array.from({ length: n }, (_, i) => `export const item${i} = ${i};`).join('\n');
+  const small = make(64);
+  const large = make(512);
+  for (const [src, file] of [[small, 'sample.mjs'], [large, 'sample.mjs'], [large, 'sample.js']]) {
+    const byBuf = compile(Buffer.from(src), { file });
+    const byStr = compile(src, { file });
+    assert.deepEqual(byBuf, byStr, `${file} (${src.length}B)`);
+    assert.equal(byBuf.backend, 'javascript');
+    assert.equal(byBuf.code, src);
+  }
+  // Decorators and leading triple-slash directives above the 2048B threshold still take the proper fallback.
+  const paddedDecor = large + '\n@dec\nexport class C {}\n';
+  assert.deepEqual(compile(Buffer.from(paddedDecor), { file: 'sample.mjs' }), compile(paddedDecor, { file: 'sample.mjs' }));
+  const paddedDirective = '/// <reference path="./a.js" />\n' + large;
+  assert.deepEqual(compile(Buffer.from(paddedDirective), { file: 'sample.mjs' }), compile(paddedDirective, { file: 'sample.mjs' }));
+
+  // Verify linear scaling for Buffer input (8x exports stays well below quadratic 64x).
+  const bSmall = Buffer.from(small);
+  const bLarge = Buffer.from(large);
+  const measure = buf => {
+    for (let i = 0; i < 3; i++) compile(buf, { file: 'sample.mjs' });
+    const samples = Array.from({ length: 5 }, () => {
+      const t0 = performance.now();
+      for (let i = 0; i < 8; i++) compile(buf, { file: 'sample.mjs' });
+      return (performance.now() - t0) / 8;
+    });
+    return samples.sort((a, b) => a - b)[2];
+  };
+  const tSmall = measure(bSmall);
+  const tLarge = measure(bLarge);
+  assert.ok(tLarge < Math.max(tSmall * 24, 2), `expected linear Buffer JS scaling: 64=${tSmall.toFixed(3)}ms, 512=${tLarge.toFixed(3)}ms`);
+});
