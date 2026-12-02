@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "Custard.h"
+#ifndef TMT_DIRECT
+#include "dts.h"
+#endif
 #include "fast-strip.h"
 #include "lowering.h"
 #include "source-map.h"
@@ -1068,6 +1071,164 @@ error:
   return NULL;
 }
 
+/*
+ * Single-call native isolatedDeclarations `.d.ts` emitter.
+ * Accepts (source: Buffer | string, isTsx: boolean).
+ * Returns:
+ *   - string: emitted `.d.ts`, already syntax-verified on the native path
+ *   - [string]: emitted `.d.ts`, syntax verification deferred to caller's `compile()` check
+ *   - null: declined (caller falls back to TypeScript)
+ *   - false: invalid UTF-8 input buffer
+ */
+static napi_value emit_declaration_native(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, size = 0;
+  bool is_tsx = false;
+  napi_valuetype arg_type;
+  addon_state *state = NULL;
+  uint8_t *source = NULL;
+  bool free_source = false;
+  bool input_ascii = false;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 2) goto error;
+  NAPI(napi_get_value_bool(env, args[1], &is_tsx));
+  NAPI(napi_typeof(env, args[0], &arg_type));
+  napi_get_instance_data(env, (void **)&state);
+
+  if (arg_type == napi_string) {
+    size_t needed = 0;
+    NAPI(napi_get_value_string_utf8(env, args[0], NULL, 0, &needed));
+    if (needed == 0 || needed > source_limit) {
+      NAPI(napi_get_null(env, &result));
+      return result;
+    }
+    if (state) {
+      if (needed + 1 > state->utf8_cap) {
+        size_t next = needed + 1;
+        uint8_t *nb = realloc(state->utf8_buf, next);
+        if (!nb) goto error;
+        state->utf8_buf = nb;
+        state->utf8_cap = next;
+      }
+      source = state->utf8_buf;
+    } else {
+      source = malloc(needed + 1);
+      if (!source) goto error;
+      free_source = true;
+    }
+    NAPI(napi_get_value_string_utf8(env, args[0], (char *)source, needed + 1, &size));
+    input_ascii = true;
+    for (size_t i = 0; i < size; i++) {
+      if (source[i] >= 0x80U) { input_ascii = false; break; }
+    }
+  } else {
+    void *bytes = NULL;
+    NAPI(napi_get_buffer_info(env, args[0], &bytes, &size));
+    if (!unshared_buffer(env, args[0])) {
+      /* Copy SharedArrayBuffer-backed view into state->utf8_buf to prevent TOCTOU. */
+      if (size > source_limit) {
+        NAPI(napi_get_null(env, &result));
+        return result;
+      }
+      if (state) {
+        if (size + 1 > state->utf8_cap) {
+          uint8_t *nb = realloc(state->utf8_buf, size + 1);
+          if (!nb) goto error;
+          state->utf8_buf = nb;
+          state->utf8_cap = size + 1;
+        }
+        source = state->utf8_buf;
+      } else {
+        source = malloc(size + 1);
+        if (!source) goto error;
+        free_source = true;
+      }
+      if (size > 0) memcpy(source, bytes, size);
+    } else {
+      source = (uint8_t *)bytes;
+    }
+    if (!tmt_dts_valid_utf8(source, size)) {
+      if (free_source) free(source);
+      NAPI(napi_get_boolean(env, false, &result));
+      return result;
+    }
+    if (size == 0 || size > source_limit) {
+      if (free_source) free(source);
+      NAPI(napi_get_null(env, &result));
+      return result;
+    }
+    input_ascii = true;
+    for (size_t i = 0; i < size; i++) {
+      if (source[i] >= 0x80U) { input_ascii = false; break; }
+    }
+  }
+
+  const uint32_t width = (uint32_t)size;
+  tmt_dts_result_t dts = tmt_emit_dts(source, width, is_tsx);
+  if (!dts.ok) {
+    if (free_source) free(source);
+    NAPI(napi_get_null(env, &result));
+    return result;
+  }
+
+  /* Verify full TypeScript syntax soundness before returning a verified result. */
+  bool verified = false;
+#ifdef TMT_V8_VALIDATOR
+  if (input_ascii && state && state->workspace) {
+    char *fs_buf = tmt_workspace_out_buf(state->workspace, (size_t)width + 64U);
+    if (fs_buf) {
+      fs_lower_buf_t lb;
+      memset(&lb, 0, sizeof(lb));
+      bool fs_edited = false;
+      size_t fs_len = 0;
+      char *fs_out = tmt_fast_strip_module_ex(source, width, 0, false, fs_buf, &fs_len, &fs_edited, &lb);
+      if (fs_out && tmt_valid_module_source_latin1(fs_out, fs_len)) {
+        verified = true;
+      }
+      free(lb.data);
+      free(lb.runs);
+    }
+  }
+#endif
+  if (!verified && state && state->workspace) {
+    bool checked = false, complete = false, script = false, owned = false;
+    tmt_parameter_route prop = TMT_PARAMETER_NONE;
+    size_t out_len = 0;
+    char *out = tmt_emit_annotated_module_ws(state->workspace, source, width,
+      TMT_ENUMS_UNKNOWN, false, true, &out_len, &checked, &complete, &script, &prop, NULL, &owned, 0);
+    if (out && complete && !script) {
+      verified = true;
+    }
+    if (owned) free(out);
+    if (!verified && !checked && prop == TMT_PARAMETER_NONE) {
+      size_t tl = 0;
+      uint8_t *to = type_only_module(state->workspace, source, width, false, &tl);
+      if (to) {
+        verified = true;
+        free(to);
+      }
+    }
+  }
+
+  if (free_source) free(source);
+
+  napi_value str_val;
+  const napi_status created = napi_create_string_utf8(env, dts.data, dts.len, &str_val);
+  free(dts.data);
+  NAPI(created);
+
+  if (verified) return str_val;
+
+  /* Unverified (e.g. parameter properties or non-ASCII lowered syntax): wrap in 1-element array. */
+  NAPI(napi_create_array_with_length(env, 1, &result));
+  NAPI(napi_set_element(env, result, 0, str_val));
+  return result;
+error:
+  if (free_source) free(source);
+  napi_throw_type_error(env, NULL, "Expected a source buffer or string and a TSX flag");
+  return NULL;
+}
+
 #endif
 
 static napi_value leading_triple_slash(napi_env env, napi_callback_info info) {
@@ -1182,6 +1343,8 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "projectionMappings", entry));
   NAPI(napi_create_function(env, "triviaOnly", NAPI_AUTO_LENGTH, trivia_only, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "triviaOnly", entry));
+  NAPI(napi_create_function(env, "emitDeclarationNative", NAPI_AUTO_LENGTH, emit_declaration_native, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitDeclarationNative", entry));
 #endif
   NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));

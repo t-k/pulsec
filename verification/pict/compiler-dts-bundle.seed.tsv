@@ -1,0 +1,7 @@
+GraphShape	ReExportKind	Collision	ExternalImports	FallbackMix
+Single	Direct	None	None	AllNative
+Chain	NamedReExport	None	SingleExternal	AllNative
+Diamond	StarReExport	InternalNameCollision	MergedExternal	AllNative
+Cycle	Direct	None	None	AllNative
+Chain	NamespaceReExport	None	SingleExternal	MixedWithTsFallback
+Diamond	NamedReExport	ExternalAndInternal	MergedExternal	MixedWithTsFallback

@@ -57,11 +57,22 @@ test('emitDeclaration falls back to TypeScript when inference, classes, or unsup
   assert.equal(missingRet.backend, 'typescript');
   assert.ok(missingRet.diagnostics.length > 0);
 
-  // Class declaration -> TypeScript emits declaration cleanly.
-  const cls = emitDeclaration('export class Counter { count: number = 0; inc(): void { this.count++; } }\n', { file: 'a.ts' });
-  assert.equal(cls.backend, 'typescript');
+  // Class declaration with explicit types -> handled natively by C11+SIMD emitter.
+  const clsSrc = 'export class Counter { count: number = 0; inc(): void { this.count++; } }\n';
+  const cls = emitDeclaration(clsSrc, { file: 'a.ts' });
+  assert.equal(cls.backend, 'native');
   assert.equal(cls.diagnostics.length, 0);
-  assert.match(cls.code, /export declare class Counter/);
+  const clsRef = ts.transpileDeclaration(clsSrc, {
+    fileName: 'a.ts', reportDiagnostics: true,
+    compilerOptions: { isolatedDeclarations: true, declaration: true },
+  });
+  assert.deepEqual(astShape(cls.code), astShape(clsRef.outputText));
+
+  // Namespace declaration -> falls back cleanly to TypeScript.
+  const nsDecl = emitDeclaration('export namespace Util { export const ver: string = "1"; }\n', { file: 'a.ts' });
+  assert.equal(nsDecl.backend, 'typescript');
+  assert.equal(nsDecl.diagnostics.length, 0);
+  assert.match(nsDecl.code, /export declare namespace Util/);
 
   // Local type referenced in export -> falls back cleanly.
   const localRef = emitDeclaration('type Local = number;\nexport const x: Local = 1;\n', { file: 'a.ts' });
@@ -276,4 +287,131 @@ test('emitDeclaration scales linearly with many unreferenced private declaration
   const tLarge = measure(sLarge);
   // 8x input size should stay well below quadratic (64x) scaling.
   assert.ok(tLarge < Math.max(tSmall * 24, 15), `expected linear scaling: 128=${tSmall.toFixed(2)}ms, 1024=${tLarge.toFixed(2)}ms`);
+});
+
+test('emitDeclaration handles classes, parameter properties, default/namespace imports, and non-ASCII strings natively', () => {
+  const cases = [
+    `import type Def from "./def";
+import * as NS from "./ns";
+import type UnusedDef from "./unused-def";
+import * as UnusedNS from "./unused-ns";
+export abstract class Service<T> {
+  static readonly version: string = "1.0";
+  protected label?: string;
+  private secret: number = 42;
+  constructor(public readonly id: string, private token: Def, protected retry: number = 3) {}
+  abstract run(input: T): Promise<NS.Result>;
+  async fetch<U>(key: string, fallback: U): Promise<U> { return fallback; }
+  get current(): string { return this.id; }
+  set current(v: string) {}
+}
+`,
+    `export const greeting: string = "こんにちは🚀";\n/* 日本語コメント */\nexport function echo(msg: string = "既定"): string { return msg; }\n`,
+  ];
+
+  for (const src of cases) {
+    const r = emitDeclaration(src, { file: 'ext.ts' });
+    assert.equal(r.backend, 'native', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'ext.ts',
+      reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    assert.equal(ref.diagnostics.length, 0, src);
+    assert.deepEqual(astShape(r.code), astShape(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+});
+
+test('emitDeclaration PICT native matrix (47 combinations) matches ts.transpileDeclaration', () => {
+  const rows = readFileSync(new URL('../verification/pict/compiler-dts-native.tsv', import.meta.url), 'utf8')
+    .trimEnd().split(/\r?\n/).slice(1);
+  assert.equal(rows.length, 47);
+
+  for (const row of rows) {
+    const [declKind, importKind, triviaKind, fallbackTrigger, inputKind] = row.split('\t');
+    const lines = [];
+
+    if (importKind === 'UsedType') lines.push('import type { Item } from "./dep";');
+    else if (importKind === 'UnusedType') lines.push('import type { UnusedItem } from "./dep";');
+    else if (importKind === 'SpreadType') lines.push('import type { Parts } from "./dep";');
+    else if (importKind === 'QualifiedOnly') lines.push('import type { Parts, ns } from "./dep";');
+    else if (importKind === 'DefaultAndNamespace') lines.push('import type Def from "./def";', 'import * as NS from "./ns";');
+
+    if (fallbackTrigger === 'LocalTypeof') lines.push('const hiddenLocal = 1;');
+
+    const typeRef =
+      importKind === 'UsedType' ? 'Item' :
+      importKind === 'SpreadType' ? '[...Parts]' :
+      importKind === 'QualifiedOnly' ? 'ns.Parts' :
+      importKind === 'DefaultAndNamespace' ? 'NS.Wrap<Def>' :
+      'number';
+
+    const initVal = triviaKind === 'NonAsciiString' ? '"日本語✨"' : '1';
+    const triviaPrefix = triviaKind === 'JsDocComment' ? '/** JSDoc note */\n' : '';
+    const triviaSuffix =
+      triviaKind === 'InlineBlock' ? ' /* ok */' :
+      triviaKind === 'MultilineBlock' ? ' /*\n*/' : '';
+
+    if (fallbackTrigger === 'Decorator') {
+      lines.push('@dec');
+      lines.push(`export class Decorated { v: ${typeRef} = ${initVal} as any; }`);
+    } else if (fallbackTrigger === 'MissingType') {
+      lines.push(`export function missingRet(x: ${typeRef}) { return x; }`);
+    } else if (fallbackTrigger === 'ShadowedGeneric') {
+      const paramName = importKind === 'UsedType' ? 'Item' : importKind === 'SpreadType' ? 'Parts' : 'T';
+      lines.push(`export interface Shadow<${paramName}> { value: ${paramName}; }`);
+    } else if (fallbackTrigger === 'LocalTypeof') {
+      lines.push(`export const refLocal: typeof hiddenLocal = 1;`);
+    } else {
+      if (declKind === 'Const') {
+        lines.push(`${triviaPrefix}export const val: ${typeRef} = ${initVal} as any${triviaSuffix};`);
+        if (triviaKind === 'MultilineBlock') lines.push('export const afterVal: number = 2;');
+      } else if (declKind === 'Function') {
+        lines.push(`${triviaPrefix}export function fn(a: ${typeRef}): ${typeRef} { return a; }`);
+      } else if (declKind === 'Interface') {
+        lines.push(`${triviaPrefix}export interface Box { value: ${typeRef}; }`);
+      } else if (declKind === 'TypeAlias') {
+        lines.push(`${triviaPrefix}export type Alias = ${typeRef};`);
+      } else if (declKind === 'Enum') {
+        lines.push(`${triviaPrefix}export enum Mode { A = 1, B = "ok" }`);
+        if (importKind !== 'None' && importKind !== 'UnusedType') {
+          lines.push(`export type UseMode = ${typeRef};`);
+        }
+      } else if (declKind === 'Class') {
+        lines.push(`${triviaPrefix}export class Holder { value: ${typeRef}; constructor(v: ${typeRef}) { this.value = v; } get(): ${typeRef} { return this.value; } }`);
+      } else if (declKind === 'ReExport') {
+        lines.push(`${triviaPrefix}export * from "./re";`);
+        if (importKind !== 'None' && importKind !== 'UnusedType') {
+          lines.push(`export type UseRe = ${typeRef};`);
+        }
+      }
+    }
+
+    const src = lines.join('\n') + '\n';
+    let input = src;
+    if (inputKind === 'Buffer') input = Buffer.from(src, 'utf8');
+    else if (inputKind === 'SharedArrayBuffer') {
+      const b = Buffer.from(src, 'utf8');
+      const sab = new SharedArrayBuffer(b.byteLength);
+      const view = new Uint8Array(sab);
+      view.set(b);
+      input = view;
+    }
+
+    const r = emitDeclaration(input, { file: 'pict-native.ts' });
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'pict-native.ts',
+      reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+
+    if (ref.diagnostics.length > 0) {
+      assert.equal(r.backend, 'typescript', row);
+      assert.ok(r.diagnostics.length > 0, row);
+    } else {
+      assert.equal(r.diagnostics.length, 0, row);
+      assert.deepEqual(astShape(r.code), astShape(ref.outputText), `${row}\nOURS:\n${r.code}\nTS:\n${ref.outputText}`);
+    }
+  }
 });

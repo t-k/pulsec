@@ -1,0 +1,5 @@
+DeclKind: Const, Function, Interface, TypeAlias, Enum, Class, ReExport
+ImportKind: None, UsedType, UnusedType, SpreadType, QualifiedOnly, DefaultAndNamespace
+TriviaKind: None, InlineBlock, MultilineBlock, NonAsciiString, JsDocComment
+FallbackTrigger: None, LocalTypeof, ShadowedGeneric, MissingType, Decorator
+InputKind: String, Buffer, SharedArrayBuffer

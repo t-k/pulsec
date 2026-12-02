@@ -1,0 +1,13 @@
+DeclKind	ImportKind	TriviaKind	FallbackTrigger	InputKind
+Const	None	None	None	String
+Function	UsedType	None	None	Buffer
+Class	UsedType	NonAsciiString	None	Buffer
+Interface	SpreadType	InlineBlock	None	String
+TypeAlias	QualifiedOnly	None	None	Buffer
+Enum	UnusedType	None	None	String
+ReExport	DefaultAndNamespace	None	None	Buffer
+Const	None	MultilineBlock	None	String
+Function	None	None	MissingType	String
+Class	None	JsDocComment	Decorator	String
+TypeAlias	UsedType	None	ShadowedGeneric	Buffer
+Const	None	None	LocalTypeof	SharedArrayBuffer

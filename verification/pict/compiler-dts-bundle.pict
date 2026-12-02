@@ -1,0 +1,5 @@
+GraphShape: Single, Chain, Diamond, Cycle
+ReExportKind: Direct, NamedReExport, StarReExport, NamespaceReExport
+Collision: None, InternalNameCollision, ExternalAndInternal
+ExternalImports: None, SingleExternal, MergedExternal
+FallbackMix: AllNative, MixedWithTsFallback
