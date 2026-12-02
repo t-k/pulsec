@@ -1,6 +1,7 @@
 # pulsec
 
 [![CI](https://github.com/t-k/pulsec/actions/workflows/ci.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/ci.yml)
+[![Benchmark](https://github.com/t-k/pulsec/actions/workflows/bench.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/bench.yml)
 [![npm](https://img.shields.io/npm/v/pulsec)](https://www.npmjs.com/package/pulsec)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -104,7 +105,42 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 
 ### `emitDeclaration(input, options?)`
 
-Emits `.d.ts` declarations for `isolatedDeclarations`-compatible TypeScript modules natively, falling back to TypeScript's `transpileDeclaration` (`isolatedDeclarations: true`) for declarations outside the native fast path (such as classes or namespaces).
+Emits `.d.ts` declarations for `isolatedDeclarations`-compatible TypeScript modules natively (including classes, enums, interfaces, type aliases, functions, and variables), falling back to TypeScript's `transpileDeclaration` (`isolatedDeclarations: true`) for declarations outside the native fast path (such as namespaces).
+
+## Benchmarks
+
+Continuously verified on every push and weekly schedule via [`.github/workflows/bench.yml`](.github/workflows/bench.yml) (7 interleaved rounds, median time, lower is better). Results below are from GitHub Actions (`ubuntu-24.04` x64, Node.js 26):
+
+### Compile (`compile()`)
+
+| Case | `pulsec` (ms) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Speedup vs Fastest |
+| --- | ---: | ---: | ---: | ---: |
+| TS synthetic x256 | **0.141** | 0.707 | 0.914 | **5.00x** |
+| TS declarations 256 | **0.031** | 0.059 | 0.096 | **1.89x** |
+| TSX jsx x256 | **0.267** | 0.935 | 1.348 | **3.50x** |
+| TS enum x256 | **0.124** | 0.867 | 0.929 | **6.98x** |
+
+### `isolatedDeclarations` `.d.ts` Emission (`emitDeclaration` / `emitDeclarations`)
+
+| Case | `pulsec` (ms) | `oxc-transform` (ms) | Speedup vs OXC |
+| --- | ---: | ---: | ---: |
+| DTS Tiny x1000 | **1.10** | 2.17 | **1.97x** |
+| DTS Small 200f (~120KB) | **0.27** | 0.51 | **1.85x** |
+| DTS Medium 200f (~1.4MB) | **3.16** | 4.90 | **1.55x** |
+| DTS Large 50f (~2.5MB) | **7.41** | 9.52 | **1.28x** |
+| DTS HeavyPrivate 20f | **1.12** | 1.88 | **1.67x** |
+| DTS ClassHeavy 200f | **0.37** | 0.70 | **1.92x** |
+
+On `macos-15` (ARM64, Node.js 26), `pulsec` likewise leads every case (`2.57x–5.81x` on `compile()`, `1.05x–4.96x` on `.d.ts`).
+
+To reproduce locally:
+
+```bash
+tmp=$(mktemp -d)
+(cd "$tmp" && npm init -y && npm install oxc-transform @swc-next/core)
+node scripts/bench-ci.mjs --competitors-dir "$tmp" --rounds 7
+rm -rf "$tmp"
+```
 
 ## Highlights
 
