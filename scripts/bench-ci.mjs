@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { compile } from '../src/compiler.mjs';
 import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
@@ -26,16 +27,27 @@ assert.ok(Number.isFinite(minRatio) && minRatio > 0, '--min-ratio must be a posi
 const compDir = values['competitors-dir'] ? resolve(values['competitors-dir']) : process.cwd();
 const compRequire = createRequire(resolve(compDir, 'package.json'));
 
-function tryLoad(name) {
+async function tryLoad(name) {
   try {
     return compRequire(name);
   } catch {
-    return null;
+    try {
+      const pkgDir = resolve(compDir, 'node_modules', ...name.split('/'));
+      const pkg = JSON.parse(readFileSync(resolve(pkgDir, 'package.json'), 'utf8'));
+      const entry = pkg.exports?.['.']?.import ?? pkg.exports?.['.']?.default ?? pkg.main ?? 'index.js';
+      return await import(pathToFileURL(resolve(pkgDir, entry)).href);
+    } catch {
+      return null;
+    }
   }
 }
 
-const oxc = tryLoad('oxc-transform');
-const swc = tryLoad('@swc/core');
+const oxc = await tryLoad('oxc-transform');
+const swcNext = await tryLoad('@swc-next/core');
+if (values.enforce) {
+  assert.ok(oxc, 'oxc-transform must be loadable when --enforce is set');
+  assert.ok(swcNext, '@swc-next/core must be loadable when --enforce is set');
+}
 
 function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
@@ -115,29 +127,22 @@ for (const c of compileCases) {
       }
     };
   }
-  if (swc) {
-    engines.swc = () => {
+  if (swcNext) {
+    engines.swcNext = () => {
       for (const x of list) {
-        const isTsx = x.file.endsWith('.tsx');
-        swc.transformSync(x.str, {
-          filename: x.file,
-          jsc: {
-            target: 'esnext',
-            parser: { syntax: 'typescript', tsx: isTsx },
-            transform: isTsx ? { react: { runtime: 'automatic' } } : undefined,
-          },
-        });
+        const r = swcNext.transformSync(x.str, { filename: x.file });
+        if (r.diagnostics && r.diagnostics.length > 0) throw new Error(`@swc-next/core compile failed on ${c.name}`);
       }
     };
   }
   const m = await measureInterleaved(engines);
-  const compBest = Math.min(...[m.oxc, m.swc].filter(v => v !== undefined));
+  const compBest = Math.min(...[m.oxc, m.swcNext].filter(v => v !== undefined));
   const ratio = Number.isFinite(compBest) ? compBest / m.pulsec : null;
   compileResults.push({
     case: c.name,
     pulsecMs: +m.pulsec.toFixed(3),
     oxcMs: m.oxc !== undefined ? +m.oxc.toFixed(3) : null,
-    swcMs: m.swc !== undefined ? +m.swc.toFixed(3) : null,
+    swcNextMs: m.swcNext !== undefined ? +m.swcNext.toFixed(3) : null,
     ratioVsBest: ratio !== null ? +ratio.toFixed(2) : null,
     pass: ratio === null || ratio >= minRatio,
   });
@@ -274,10 +279,10 @@ const mdLines = [
   `## Performance Benchmarks (${process.platform} ${process.arch}, Node.js ${process.versions.node}, rounds=${rounds})`,
   '',
   '### Compile (`compile()`)',
-  '| Case | `pulsec` (ms) | `oxc-transform` (ms) | `@swc/core` (ms) | Ratio vs Best Competitor | Status |',
+  '| Case | `pulsec` (ms) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Ratio vs Best Competitor | Status |',
   '| --- | ---: | ---: | ---: | ---: | --- |',
   ...compileResults.map(r =>
-    `| ${r.case} | **${r.pulsecMs}** | ${r.oxcMs ?? '-'} | ${r.swcMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} | ${r.pass ? 'PASS' : 'REGRESSION'} |`,
+    `| ${r.case} | **${r.pulsecMs}** | ${r.oxcMs ?? '-'} | ${r.swcNextMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} | ${r.pass ? 'PASS' : 'REGRESSION'} |`,
   ),
   '',
   '### Declarations (`emitDeclaration` / `emitDeclarations`)',

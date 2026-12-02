@@ -57,9 +57,9 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund oxc-transform @swc/core >/dev/null
+            npm install --no-audit --no-fund oxc-transform @swc-next/core >/dev/null
           )
-      - name: Run interleaved performance benchmarks vs oxc-transform and @swc/core
+      - name: Run interleaved performance benchmarks vs oxc-transform and @swc-next/core
         shell: bash
         run: |
           node scripts/bench-ci.mjs \
