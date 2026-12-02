@@ -483,12 +483,8 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
       }
       if (did_v8) continue;
 
-      /* Only steal a non-large item if background workers have already claimed all large items. */
-      const size_t cur = atomic_load_explicit(&g_pool.next_idx, memory_order_relaxed);
-      if (cur < large_count) {
-        sched_yield();
-        continue;
-      }
+      /* No ready large file waiting for V8: immediately claim the next item on the main thread
+       * (never idle-spin when large_count > workers, e.g. 50 large files on 3-4 core CI runners). */
       const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
       if (slot >= count) {
         if (validated_large >= large_count) break;
@@ -496,8 +492,21 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
         continue;
       }
       const size_t idx = order[slot];
-      process_one_item(&items[idx], &g_pool.caller_ws);
-      atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
+      tmt_dts_batch_item_t *it = &items[idx];
+      process_one_item(it, &g_pool.caller_ws);
+      if (slot < large_count) {
+        atomic_store_explicit(&ready_flags[slot], 2U, memory_order_relaxed);
+        validated_large++;
+        if (it->status == TMT_DTS_BATCH_NATIVE_V8 && it->stripped_js != NULL) {
+          if (v8_fn(it->stripped_js, it->stripped_len)) {
+            it->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+          } else {
+            it->status = TMT_DTS_BATCH_NATIVE_DEFER;
+          }
+        }
+      } else {
+        atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
+      }
     }
   } else {
     /* Caller thread also claims and processes items immediately (zero idle wait!). */

@@ -1089,6 +1089,22 @@ static int64_t scan_stmt_end_asi(
   if (used_asi_out) *used_asi_out = false;
 
   while (i < size) {
+#ifdef TMT_DTS_USE_SIMD
+    while (size - i >= 16U) {
+      const unsigned run = dts_simd_struct_run(src + i);
+      if (run > 0) {
+        uint32_t e = i + run;
+        while (e > i && (src[e - 1U] == ' ' || src[e - 1U] == '\t' || src[e - 1U] == '\f' || src[e - 1U] == '\v')) e--;
+        if (e > i) {
+          last_sig_end = e;
+          prev_was_regex = false;
+        }
+        i += run;
+      }
+      if (run < 16U) break;
+    }
+    if (i >= size) break;
+#endif
     const uint8_t c = src[i];
     const bool at_top = (paren == 0 && brace == 0 && bracket == 0 && (!is_type_stmt || angle == 0));
     if (c == ';' && at_top) {
@@ -2015,6 +2031,7 @@ static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start
 
 /* Validates that any `{ ... }` object type literal inside a `type Alias = ...;` is fully annotated. */
 static bool validate_type_expr_annotated(const uint8_t *src, uint32_t start, uint32_t end) {
+  if (end <= start || !memchr(src + start, '{', end - start)) return true;
   for (uint32_t i = start; i < end; i++) {
     const uint8_t c = src[i];
     if (c == '/' && i + 1U < end) {
