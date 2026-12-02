@@ -152,8 +152,9 @@ for (const row of fallbackRows) {
       assert.deepEqual(opener.openModuleAddon(), { path: modBuild });
     } else if (modPkg === 'Loads') {
       assert.deepEqual(opener.openModuleAddon(), { path: modBeside });
-    } else if (modPkg === 'Broken' && modLocal !== 'Broken') {
-      // A packaged V8 addon that exists for this release and ABI but fails to load is a defect.
+    } else if (modPkg === 'Broken') {
+      // A packaged V8 addon that exists for this release and ABI but fails to load is a defect,
+      // even when a stale local build also failed to load earlier in the search order.
       assert.throws(() => opener.openModuleAddon(),
         { code: 'ERR_DLOPEN_FAILED', at: modBeside, addonPath: modBeside, addonPackaged: true });
     } else if (napiLocal === 'Loads') {
@@ -396,9 +397,10 @@ test('an installed binary that does not load is an error that names it, not a mi
         error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true &&
         error.addonPath.includes(${JSON.stringify(hostPackage)}) && error.addonPath.endsWith(name));
     }
-    // The direct addon is required, so its failure reaches the caller instead of a TypeScript fallback.
+    // A broken packaged addon reaches the caller immediately instead of a TypeScript fallback.
     assert.throws(() => require('./src/compiler.cjs').compile('export const answer: number = 42;'),
-      error => error.code === 'ERR_DLOPEN_FAILED' && error.addonPath.endsWith('compiler.node'));
+      error => error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true &&
+        /compiler(?:-js|-module|-napi)?\\.node$/.test(error.addonPath));
   `);
   assert.equal(result.status, 0, result.stderr);
 });
@@ -429,6 +431,32 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
     assert.equal(typeof compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), 'object');
   `);
   assert.equal(tolerated.status, 0, tolerated.stderr);
+
+  // Even when a stale local build exists alongside a broken packaged V8 addon, the packaged defect is reported.
+  const bothBroken = layout(t);
+  bothBroken.place('node_modules/' + hostPackage, version, { broken: name => name === 'compiler-module.node' });
+  mkdirSync(join(bothBroken.main, 'build'));
+  writeFileSync(join(bothBroken.main, 'build/compiler-module.node'), 'not an addon');
+  const bothThrown = run(bothBroken.main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.ts' }), error =>
+      error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-module.node'));
+  `);
+  assert.equal(bothThrown.status, 0, bothThrown.stderr);
+
+  // A broken packaged compiler-js.node is reported from the public entry even if compiler-napi.node is loadable.
+  const brokenText = layout(t);
+  brokenText.place('node_modules/' + hostPackage, version, { broken: name => name === 'compiler-js.node' });
+  const textThrown = run(brokenText.main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.mts' }), error =>
+      error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-js.node'));
+  `);
+  assert.equal(textThrown.status, 0, textThrown.stderr);
 });
 
 test('the ABI-independent Node-API module addon loads regardless of process.versions.modules', { skip: !built }, () => {

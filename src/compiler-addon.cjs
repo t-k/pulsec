@@ -69,11 +69,16 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
     return beside(file, failures) ?? hoisted(file, failures);
   }
 
-  function openAddon(name) {
+  function tryOpen(name) {
     const file = addonFile(name, modules);
     const failures = [];
     const local = directory + '/../build/' + name;
     const found = load(local, failures) ?? beside(file, failures) ?? hoisted(file, failures);
+    return { found, failures, local };
+  }
+
+  function openAddon(name) {
+    const { found, failures, local } = tryOpen(name);
     if (found !== undefined) return found;
     // A binary that is there and does not load is a defect to report, not an addon that was never
     // installed. Its failure carries the path, and whether it came from a platform package: a local
@@ -87,14 +92,16 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
   // Opens the full module addon: prefers the V8-validated build for this ABI, and falls back to
   // the ABI-independent Node-API build when no packaged V8 addon exists for this ABI (or a local
   // build was left over from another Node.js). A packaged V8 addon that exists and fails to load
-  // is a defect and is reported directly.
+  // is a defect and is reported directly, even if a stale local build also failed earlier.
   function openModuleAddon() {
-    try {
-      return openAddon('compiler-module.node');
-    } catch (error) {
-      if (error.code !== 'ERR_DLOPEN_FAILED' || error.addonPackaged) throw error;
-      return openAddon('compiler-napi.node');
+    const { found, failures, local } = tryOpen('compiler-module.node');
+    if (found !== undefined) return found;
+    for (const { path, error } of failures) {
+      if (path !== local && exists(path)) {
+        throw Object.assign(error, { addonPath: path, addonPackaged: true });
+      }
     }
+    return openAddon('compiler-napi.node');
   }
 
   return { openAddon, openModuleAddon, openPrebuilt };

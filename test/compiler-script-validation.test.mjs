@@ -30,3 +30,34 @@ test('an invalid script is declined without aborting the process', () => {
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { encoding: 'utf8', timeout: 30000 });
   assert.equal(result.status, 0, result.stderr.slice(-2000));
 });
+
+test('an invalid script is declined without aborting when only the N-API addons are available', () => {
+  const program = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    const dlopen = process.dlopen;
+    const isV8Addon = p => /compiler-(?:module|js)\\.node$/.test(p);
+    process.dlopen = (mod, filename, ...flags) => {
+      if (isV8Addon(filename)) {
+        throw Object.assign(new Error('missing V8 addon'), { code: 'ERR_DLOPEN_FAILED' });
+      }
+      return dlopen(mod, filename, ...flags);
+    };
+    const exists = fs.existsSync;
+    fs.existsSync = p => !isV8Addon(p) && exists(p);
+    const { compile } = await import('./src/compiler.mjs');
+    for (const source of ${JSON.stringify(invalid)}) {
+      for (const file of ['invalid.js', 'invalid.ts', 'invalid.mjs', 'invalid.jsx']) {
+        for (const input of [Buffer.from(source), source]) {
+          const result = compile(input, { file });
+          assert.ok(result.backend !== 'javascript' && result.backend !== 'pulse', file);
+          assert.ok(result.code === null ? result.diagnostics.length > 0 : typeof result.code === 'string', file);
+        }
+      }
+    }
+    assert.equal(compile(Buffer.from('const n = 42;'), { file: 'valid.js' }).code, '"use strict";\\nconst n = 42;');
+    assert.equal(compile(Buffer.from('with (n) {}'), { file: 'sloppy.js' }).backend, 'typescript');
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(result.status, 0, result.stderr.slice(-2000));
+});

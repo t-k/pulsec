@@ -29,7 +29,8 @@ function nativeAddon(name) {
     // are worth a second file only here.
     const loader = require('./compiler-addon.cjs');
     return name === 'compiler-module.node' ? loader.openModuleAddon() : loader.openAddon(name);
-  } catch {
+  } catch (error) {
+    if (error && error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged) throw error;
     // The router reports a missing or incompatible addon.
     return unavailable;
   }

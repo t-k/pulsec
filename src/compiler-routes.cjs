@@ -886,13 +886,13 @@ function strictScript(source, file, wellFormedDirectives = false) {
   // Node can abort while decorating a syntax error from vm.Script. The addon asks V8 directly.
   const valid = javascriptValidators().validScript;
   if (valid) return valid(code) ? code : decoratedScript(code);
-  try {
-    new (require('node:vm').Script)(code, { filename: file });
-    return code;
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return decoratedScript(code);
+  // Without the V8 addon, never call vm.Script: validate simple strict scripts natively and
+  // let TypeScript handle everything else so invalid syntax can never abort the process.
+  if (!/\b(?:import|export|await)\b/.test(code)) {
+    const emit = loadModuleAddon()?.emitJavaScriptModule;
+    if (emit !== undefined && emit(Buffer.from(code + '\nexport {};'), true) !== undefined) return code;
   }
+  return null;
 }
 
 // V8 does not parse decorators and accessor fields yet, so it refuses a script that holds one. The certified parse reads

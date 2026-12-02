@@ -25,8 +25,9 @@ assert.equal(emitDeclaration('export const version: string = "0.1.0";\n', { file
 
 const opened = process.report.getReport().sharedObjects.filter(path => path.endsWith('.node')).map(path => realpathSync(path));
 const names = opened.map(path => path.slice(path.lastIndexOf(sep) + 1)).sort();
-assert.deepEqual(names, ['compiler-js.node', 'compiler-module.node', 'compiler.node']);
-if (process.argv.includes('--prebuilt')) {
+const napiOnly = process.argv.includes('--napi-only');
+assert.deepEqual(names, napiOnly ? ['compiler-napi.node', 'compiler.node'] : ['compiler-js.node', 'compiler-module.node', 'compiler.node']);
+if (process.argv.includes('--prebuilt') || napiOnly) {
   assert.equal(existsSync(resolve(installed, 'build')), false, 'the install built from source');
   for (const path of opened) {
     const inRelease = path.includes(`${sep}@pulsec${sep}`) && path.includes(`${sep}${version}${sep}`);
