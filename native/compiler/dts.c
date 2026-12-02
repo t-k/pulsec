@@ -4366,13 +4366,18 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
           int64_t end = -1;
           uint32_t type_end_pos = 0;
           if (eq_at > 0 && (uint32_t)eq_at < size && source[eq_at] == '=') {
-            /* Check if ASI ended the declaration before `=` (e.g. `export let a: T\nexport let b = 1`). */
-            bool asi_semi = false, asi_used = false;
-            const int64_t asi_t = scan_stmt_end_asi(source, (uint32_t)eq_at, (uint32_t)tstart, true, true, &asi_semi, &asi_used);
-            if (asi_t > 0 && (uint32_t)asi_t < (uint32_t)eq_at && !is_const_kw) {
-              type_end_pos = asi_semi ? (uint32_t)asi_t - 1U : (uint32_t)asi_t;
-              end = asi_t;
-              self_verified = false;
+            if (!is_const_kw) {
+              /* Check if ASI ended the declaration before `=` (e.g. `export let a: T\nexport let b = 1`). */
+              bool asi_semi = false, asi_used = false;
+              const int64_t asi_t = scan_stmt_end_asi(source, (uint32_t)eq_at, (uint32_t)tstart, true, true, &asi_semi, &asi_used);
+              if (asi_t > 0 && (uint32_t)asi_t < (uint32_t)eq_at) {
+                type_end_pos = asi_semi ? (uint32_t)asi_t - 1U : (uint32_t)asi_t;
+                end = asi_t;
+                self_verified = false;
+              } else {
+                has_init = true;
+                type_end_pos = (uint32_t)eq_at;
+              }
             } else {
               has_init = true;
               type_end_pos = (uint32_t)eq_at;
@@ -5156,7 +5161,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
       const uint32_t nend = scan_ident_end(source, size, nstart);
       if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
       bool has_semi = false, used_asi = false;
-      const int64_t end = scan_stmt_end_asi(source, size, pos, true, false, &has_semi, &used_asi);
+      const int64_t end = scan_stmt_end_asi(source, size, nend, true, false, &has_semi, &used_asi);
       if (end < 0) { ok = false; break; }
       if (used_asi) self_verified = false;
       const uint32_t expr_lim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
@@ -5169,7 +5174,9 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
         }
       }
       if (self_verified) {
-        const int64_t eq = scan_type_end(source, expr_lim, nend, '=', ';');
+        const int64_t eq = (after_id > 0 && (uint32_t)after_id < expr_lim && source[after_id] == '=')
+          ? after_id
+          : scan_type_end(source, expr_lim, nend, '=', ';');
         if (eq < 0 || (uint32_t)eq >= expr_lim || source[eq] != '=' ||
             !set_insert_unique(&seen_values, nstart, nend - nstart) ||
             !verify_simple_expr(source, (uint32_t)eq + 1U, expr_lim, 0, false)) {
