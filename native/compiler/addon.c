@@ -1239,7 +1239,8 @@ error:
 }
 
 /* Extracts JS arrays (sources, tsxFlags) into tmt_dts_batch_item_t array on the main thread.
- * When `allow_borrow` is true (synchronous call), unshared Buffers are borrowed zero-copy. */
+ * Pass 1 reads all JS elements first (in case getters run JS and detach/resize ArrayBuffers).
+ * Pass 2 extracts raw pointers/lengths with zero JS execution so borrowed views stay valid. */
 static bool extract_batch_items(
   napi_env env,
   napi_value sources_arr,
@@ -1259,24 +1260,40 @@ static bool extract_batch_items(
   if (len == 0) return true;
 
   tmt_dts_batch_item_t *items = calloc(len, sizeof(tmt_dts_batch_item_t));
-  if (!items) return false;
+  napi_value *src_vals = malloc(len * sizeof(napi_value));
+  if (!items || !src_vals) {
+    free(items);
+    free(src_vals);
+    return false;
+  }
 
+  /* Pass 1: materialize all JS elements and flags before taking any raw buffer pointers. */
   for (uint32_t i = 0; i < len; i++) {
-    napi_value src_val, tsx_val;
+    napi_value tsx_val;
     bool is_tsx = false;
-    napi_valuetype vtype;
-    if (napi_get_element(env, sources_arr, i, &src_val) != napi_ok ||
+    if (napi_get_element(env, sources_arr, i, &src_vals[i]) != napi_ok ||
         napi_get_element(env, tsx_arr, i, &tsx_val) != napi_ok ||
-        napi_get_value_bool(env, tsx_val, &is_tsx) != napi_ok ||
-        napi_typeof(env, src_val, &vtype) != napi_ok) {
-      tmt_dts_batch_free_items(items, i);
+        napi_get_value_bool(env, tsx_val, &is_tsx) != napi_ok) {
+      free(src_vals);
       free(items);
       return false;
     }
     items[i].is_tsx = is_tsx;
+  }
+
+  /* Pass 2: pure C extraction (no user JS can execute here to detach/resize buffers). */
+  for (uint32_t i = 0; i < len; i++) {
+    napi_valuetype vtype;
+    if (napi_typeof(env, src_vals[i], &vtype) != napi_ok) {
+      free(src_vals);
+      tmt_dts_batch_free_items(items, i);
+      free(items);
+      return false;
+    }
     if (vtype == napi_string) {
       size_t needed = 0;
-      if (napi_get_value_string_utf8(env, src_val, NULL, 0, &needed) != napi_ok) {
+      if (napi_get_value_string_utf8(env, src_vals[i], NULL, 0, &needed) != napi_ok) {
+        free(src_vals);
         tmt_dts_batch_free_items(items, i);
         free(items);
         return false;
@@ -1284,13 +1301,15 @@ static bool extract_batch_items(
       if (needed > 0 && needed <= source_limit) {
         uint8_t *copy = malloc(needed + 1U);
         if (!copy) {
+          free(src_vals);
           tmt_dts_batch_free_items(items, i);
           free(items);
           return false;
         }
         size_t written = 0;
-        if (napi_get_value_string_utf8(env, src_val, (char *)copy, needed + 1U, &written) != napi_ok) {
+        if (napi_get_value_string_utf8(env, src_vals[i], (char *)copy, needed + 1U, &written) != napi_ok) {
           free(copy);
+          free(src_vals);
           tmt_dts_batch_free_items(items, i);
           free(items);
           return false;
@@ -1303,13 +1322,14 @@ static bool extract_batch_items(
     } else {
       void *bytes = NULL;
       size_t blen = 0;
-      if (napi_get_buffer_info(env, src_val, &bytes, &blen) != napi_ok) {
+      if (napi_get_buffer_info(env, src_vals[i], &bytes, &blen) != napi_ok) {
+        free(src_vals);
         tmt_dts_batch_free_items(items, i);
         free(items);
         return false;
       }
       if (blen > 0 && blen <= source_limit) {
-        if (allow_borrow && unshared_buffer(env, src_val)) {
+        if (allow_borrow && unshared_buffer(env, src_vals[i])) {
           items[i].source = (uint8_t *)bytes;
           items[i].size = (uint32_t)blen;
           items[i].check_utf8 = true;
@@ -1317,6 +1337,7 @@ static bool extract_batch_items(
         } else {
           uint8_t *copy = malloc(blen + 1U);
           if (!copy) {
+            free(src_vals);
             tmt_dts_batch_free_items(items, i);
             free(items);
             return false;
@@ -1336,6 +1357,7 @@ static bool extract_batch_items(
       }
     }
   }
+  free(src_vals);
   *items_out = items;
   *count_out = len;
   return true;

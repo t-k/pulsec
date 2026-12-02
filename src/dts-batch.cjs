@@ -107,7 +107,7 @@ function finalizeResults(rawResults, prepared) {
     if (Array.isArray(raw) && typeof raw[0] === 'string') {
       compileFn ??= require('./compiler.cjs').compile;
       const check = compileFn(src, { file });
-      if ((check.backend === 'pulse' || check.backend === 'node-transform' || check.backend === 'node-strip') &&
+      if (check.backend === 'pulse' &&
           check.code !== null && check.diagnostics.length === 0) {
         out[i] = { backend: 'native', code: raw[0], diagnostics: [] };
         continue;

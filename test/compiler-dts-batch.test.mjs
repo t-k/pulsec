@@ -91,3 +91,31 @@ test('emitDeclarations snapshots mutable Buffer inputs at call time (no async TO
   assert.match(res.code, /interface Old/);
   assert.doesNotMatch(res.code, /interface New/);
 });
+
+test('Astra perf review regressions: self-verifier rejects invalid syntax, non-async await, bad defaults/types, TS9014/TS9021, and duplicate classes across all 3 routes', async () => {
+  const badCases = [
+    ['export const x: number = 1 ! 2;\n', 'invalid standalone ! operator'],
+    ['export function f(): number { return await g(); }\n', 'await in non-async function'],
+    ['export function f(a: number = ): number { return a; }\n', 'empty default initializer'],
+    ['export const x: number | = 1;\n', 'dangling union pipe in type annotation'],
+    ['export interface I { [foo()]: number; }\n', 'TS9014 computed property in interface'],
+    ['export class C extends foo!.bar {}\n', 'TS9021 non-null assertion in class extends'],
+    ['export class C {} export class C {}\n', 'duplicate class declaration'],
+  ];
+
+  for (const [src, label] of badCases) {
+    const single = emitDeclaration(src, { file: 'bad.ts' });
+    const [syncR] = emitDeclarationsSync([{ file: 'bad.ts', source: src }], { concurrency: 2 });
+    const [asyncR] = await emitDeclarations([{ file: 'bad.ts', source: Buffer.from(src) }], { concurrency: 2 });
+
+    for (const [route, r] of [['single', single], ['syncBatch', syncR], ['asyncBatch', asyncR]]) {
+      assert.equal(r.backend, 'typescript', `${label} (${route}) must not pass native`);
+    }
+    // Duplicate class and non-async await are semantic (not parse) errors in transpileDeclaration;
+    // all syntax/isolatedDeclarations errors must report diagnostics and null code.
+    if (label !== 'duplicate class declaration' && label !== 'await in non-async function') {
+      assert.ok(single.diagnostics.length > 0, `${label}: expected diagnostics`);
+      assert.equal(single.code, null, `${label}: expected null code`);
+    }
+  }
+});

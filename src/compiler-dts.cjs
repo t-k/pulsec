@@ -162,7 +162,7 @@ function emitDeclaration(input, options) {
     if (Array.isArray(raw) && typeof raw[0] === 'string') {
       // Native emitter succeeded but syntax verification was deferred (e.g. parameter properties or non-ASCII).
       const check = require('./compiler.cjs').compile(stableInput, { file });
-      if ((check.backend === 'pulse' || check.backend === 'node-transform' || check.backend === 'node-strip') &&
+      if (check.backend === 'pulse' &&
           check.code !== null && check.diagnostics.length === 0) {
         return { backend: 'native', code: raw[0], diagnostics: [] };
       }

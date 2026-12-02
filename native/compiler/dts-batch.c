@@ -206,6 +206,8 @@ static void *pool_worker_main(void *arg) {
 }
 
 static void pool_shutdown_atexit(void) {
+  /* Serialize with active batch callers so in-flight generations finish cleanly before shutdown. */
+  pthread_mutex_lock(&g_pool.call_mu);
   pthread_mutex_lock(&g_pool.mu);
   g_pool.shutdown = true;
   const uint32_t n = g_pool.spawned;
@@ -214,19 +216,23 @@ static void pool_shutdown_atexit(void) {
   for (uint32_t i = 0; i < n; i++) {
     pthread_join(g_pool.threads[i], NULL);
   }
+  pthread_mutex_lock(&g_pool.mu);
+  g_pool.spawned = 0;
+  pthread_mutex_unlock(&g_pool.mu);
+  pthread_mutex_unlock(&g_pool.call_mu);
 }
 
 static void pool_ensure_workers(uint32_t want) {
   if (want > DTS_POOL_MAX_WORKERS) want = DTS_POOL_MAX_WORKERS;
-  if (g_pool.spawned >= want) return;
-  const bool first = (g_pool.spawned == 0);
+  if (g_pool.shutdown || g_pool.spawned >= want) return;
+  if (g_pool.spawned == 0) {
+    /* Register shutdown handler before spawning any persistent thread. */
+    if (atexit(pool_shutdown_atexit) != 0) return;
+  }
   while (g_pool.spawned < want) {
     const uint32_t id = g_pool.spawned;
     if (pthread_create(&g_pool.threads[id], NULL, pool_worker_main, (void *)(uintptr_t)id) != 0) break;
     g_pool.spawned++;
-  }
-  if (first && g_pool.spawned > 0) {
-    atexit(pool_shutdown_atexit);
   }
 }
 
@@ -252,6 +258,12 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   /* Spawn (workers - 1) background pool threads; caller thread participates as worker #0! */
   const uint32_t bg_want = workers - 1U;
   pthread_mutex_lock(&g_pool.mu);
+  if (g_pool.shutdown) {
+    pthread_mutex_unlock(&g_pool.mu);
+    pthread_mutex_unlock(&g_pool.call_mu);
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    return;
+  }
   pool_ensure_workers(bg_want);
   const uint32_t spawned = g_pool.spawned;
   if (spawned == 0) {
