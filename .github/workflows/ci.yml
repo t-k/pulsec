@@ -55,7 +55,7 @@ jobs:
       - run: npm test
       - name: Typecheck public declarations (ESM & CJS)
         run: |
-          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts
+          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts
       - name: Smoke-test packed tarball without optional typescript peer
         run: |
           tarball=$(npm pack --quiet)
@@ -66,7 +66,7 @@ jobs:
             cd "$tmp"
             npm init -y >/dev/null
             npm install "./$tarball"
-            node --input-type=module -e "import { compile, emitDeclaration } from 'pulsec'; const r = compile('export const add = (a: number, b: number): number => a + b;\n', { file: 'math.ts', sourceMap: true }); if (r.backend !== 'pulse' || !r.code || !r.sourceMap) process.exit(1); const d = emitDeclaration('export const version: string = \"0.1.0\";\n', { file: 'version.ts' }); if (d.backend !== 'native' || !d.code) process.exit(1); const fb = emitDeclaration('export class C { x: number = 1; }\n', { file: 'c.ts' }); if (fb.code !== null || fb.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') process.exit(1);"
+            node --input-type=module -e "import { compile, emitDeclaration } from 'pulsec'; import { emitDeclarations, bundleDeclarations } from 'pulsec/dts'; const r = compile('export const add = (a: number, b: number): number => a + b;\n', { file: 'math.ts', sourceMap: true }); if (r.backend !== 'pulse' || !r.code || !r.sourceMap) process.exit(1); const d = emitDeclaration('export const version: string = \"0.1.0\";\n', { file: 'version.ts' }); if (d.backend !== 'native' || !d.code) process.exit(1); const c = emitDeclaration('export class C { x: number = 1; }\n', { file: 'c.ts' }); if (c.backend !== 'native' || !c.code) process.exit(1); const fb = emitDeclaration('export namespace N { export const x: number = 1; }\n', { file: 'n.ts' }); if (fb.code !== null || fb.diagnostics[0]?.code !== 'TYPESCRIPT_REQUIRED') process.exit(1); const b = await emitDeclarations([{ file: 'a.ts', source: 'export const a: number = 1;\n' }]); if (b[0]?.backend !== 'native') process.exit(1); const u = await bundleDeclarations({ entry: 'a.ts', files: { 'a.ts': 'export const a: number = 1;\n' } }); if (!u.code) process.exit(1);"
             node -e "const { compile } = require('pulsec'); const r = compile('export const x: number = 1;\n', { file: 'a.ts' }); if (r.backend !== 'pulse' || !r.code) process.exit(1);"
             printf 'export const x: number = 1;\n' | npx --no-install pulsec --file stdin.ts --source-map - >/dev/null
           )
