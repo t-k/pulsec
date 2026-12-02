@@ -415,3 +415,45 @@ test('emitDeclaration PICT native matrix (47 combinations) matches ts.transpileD
     }
   }
 });
+
+test('emitDeclaration Astra Phase 1 review regressions: ASI private field, const enum, Unicode NL, unannotated interface/type/heritage, optional/private class members, nested tparams', () => {
+  const cases = [
+    // 1. ASI after private field must not swallow next public member
+    ['export class C { private x: number\ny: string; }\n', false],
+    // 2. Referenced local const enum must not be dropped
+    ['const enum E { A = 1 }; export type Result = E;\n', false],
+    // 3. Unicode line terminators U+2028 / U+2029
+    ['export const a: number = 1\u2028export const b: number = 2;\n', false],
+    ['import type { Dep } from "./dep"; export interface I { // doc\u2028x: Dep;\n}\n', false],
+    ['export const a: number = 1\u2029export const b: number = 2;\n', false],
+    // 4. isolatedDeclarations diagnostics on unannotated interface / type literal / complex heritage
+    ['export interface I { x; f(y); }\n', true],
+    ['export type T = { x; };\n', true],
+    ['export class C extends factory() {}\n', true],
+    // 6. Optional parameter property, private constructor, private readonly / optional field
+    ['export class C { constructor(public x?: number) {} }\n', false],
+    ['import type { Dep } from "./dep"; export class C { private constructor(x: Dep) {} }\n', false],
+    ['export class C { private readonly x: number = 1; private p?: number; }\n', false],
+    // 8. Nested method type parameters and conditional `infer T` shadowing imported types
+    ['import type { T } from "./dep"; export interface I { f<T>(v: T): T; }\n', false],
+    ['import type { T } from "./dep"; export type A<X> = X extends infer T ? [T] : never;\n', false],
+  ];
+
+  for (const [src, expectDiag] of cases) {
+    const r = emitDeclaration(src, { file: 'reg.ts' });
+    const ref = ts.transpileDeclaration(src, {
+      fileName: 'reg.ts',
+      reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+    if (expectDiag) {
+      assert.equal(r.backend, 'typescript', src);
+      assert.ok(r.diagnostics.length > 0, src);
+      assert.equal(r.code, null, src);
+    } else {
+      assert.equal(r.diagnostics.length, 0, src);
+      assert.equal(ref.diagnostics.length, 0, src);
+      assert.deepEqual(astShape(r.code), astShape(ref.outputText), `SRC:\n${src}\nOURS:\n${r.code}\nTS:\n${ref.outputText}`);
+    }
+  }
+});

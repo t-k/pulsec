@@ -1088,7 +1088,9 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   addon_state *state = NULL;
   uint8_t *source = NULL;
   bool free_source = false;
+#ifdef TMT_V8_VALIDATOR
   bool input_ascii = false;
+#endif
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
   if (argc != 2) goto error;
   NAPI(napi_get_value_bool(env, args[1], &is_tsx));
@@ -1117,10 +1119,12 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
       free_source = true;
     }
     NAPI(napi_get_value_string_utf8(env, args[0], (char *)source, needed + 1, &size));
+#ifdef TMT_V8_VALIDATOR
     input_ascii = true;
     for (size_t i = 0; i < size; i++) {
       if (source[i] >= 0x80U) { input_ascii = false; break; }
     }
+#endif
   } else {
     void *bytes = NULL;
     NAPI(napi_get_buffer_info(env, args[0], &bytes, &size));
@@ -1148,25 +1152,27 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
       source = (uint8_t *)bytes;
     }
     if (!tmt_dts_valid_utf8(source, size)) {
-      if (free_source) free(source);
+      if (free_source) { free(source); source = NULL; free_source = false; }
       NAPI(napi_get_boolean(env, false, &result));
       return result;
     }
     if (size == 0 || size > source_limit) {
-      if (free_source) free(source);
+      if (free_source) { free(source); source = NULL; free_source = false; }
       NAPI(napi_get_null(env, &result));
       return result;
     }
+#ifdef TMT_V8_VALIDATOR
     input_ascii = true;
     for (size_t i = 0; i < size; i++) {
       if (source[i] >= 0x80U) { input_ascii = false; break; }
     }
+#endif
   }
 
   const uint32_t width = (uint32_t)size;
   tmt_dts_result_t dts = tmt_emit_dts(source, width, is_tsx);
   if (!dts.ok) {
-    if (free_source) free(source);
+    if (free_source) { free(source); source = NULL; free_source = false; }
     NAPI(napi_get_null(env, &result));
     return result;
   }
@@ -1210,7 +1216,7 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
     }
   }
 
-  if (free_source) free(source);
+  if (free_source) { free(source); source = NULL; free_source = false; }
 
   napi_value str_val;
   const napi_status created = napi_create_string_utf8(env, dts.data, dts.len, &str_val);

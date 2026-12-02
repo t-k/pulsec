@@ -116,10 +116,14 @@ function emitDeclaration(input, options) {
     };
   }
 
+  // Snapshot SharedArrayBuffer views once at the boundary to eliminate TOCTOU between
+  // native emission, deferred syntax verification, and TypeScript fallback.
+  const stableInput = isBytes && utilTypes.isSharedArrayBuffer(input.buffer) ? Uint8Array.from(input) : input;
+
   const isTsx = /\.tsx$/i.test(file);
   const emitNative = loadNativeEmit();
   if (emitNative !== null) {
-    const raw = emitNative(input, isTsx);
+    const raw = emitNative(stableInput, isTsx);
     if (raw === false) {
       return {
         backend: 'input',
@@ -132,8 +136,7 @@ function emitDeclaration(input, options) {
     }
     if (Array.isArray(raw) && typeof raw[0] === 'string') {
       // Native emitter succeeded but syntax verification was deferred (e.g. parameter properties or non-ASCII).
-      const checkInput = isBytes && utilTypes.isSharedArrayBuffer(input.buffer) ? Uint8Array.from(input) : input;
-      const check = require('./compiler.cjs').compile(checkInput, { file });
+      const check = require('./compiler.cjs').compile(stableInput, { file });
       if ((check.backend === 'pulse' || check.backend === 'node-transform' || check.backend === 'node-strip') &&
           check.code !== null && check.diagnostics.length === 0) {
         return { backend: 'native', code: raw[0], diagnostics: [] };
@@ -141,7 +144,7 @@ function emitDeclaration(input, options) {
     }
   }
 
-  const decoded = decodeSource(input, file);
+  const decoded = decodeSource(stableInput, file);
   if (decoded.error) return decoded.error;
   return fallbackTypeScript(decoded.source, file);
 }
