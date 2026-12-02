@@ -1,6 +1,6 @@
 {
   "name": "pulsec",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with a formally verified F*/Pulse core parser.",
   "keywords": [
     "typescript",
