@@ -143,6 +143,10 @@ static uint8_t *copy_type_only_trivia(TmtPulseMemory_tape input, bool esm, size_
 typedef struct {
   uint8_t *utf8_buf;
   size_t utf8_cap;
+  uint8_t *batch_arena;
+  size_t batch_arena_cap;
+  uint8_t *async_arena;
+  size_t async_arena_cap;
   void *workspace;
 } addon_state;
 
@@ -658,6 +662,8 @@ static void finalize_addon_state(napi_env env, void *data, void *hint) {
   addon_state *state = data;
   if (state) {
     free(state->utf8_buf);
+    free(state->batch_arena);
+    free(state->async_arena);
     tmt_workspace_free(state->workspace);
     free(state);
   }
@@ -1241,13 +1247,43 @@ error:
 /* Extracts JS arrays (sources, tsxFlags) into tmt_dts_batch_item_t array on the main thread.
  * Pass 1 reads all JS elements first (in case getters run JS and detach/resize ArrayBuffers).
  * Pass 2 extracts raw pointers/lengths with zero JS execution so borrowed views stay valid. */
+static bool ensure_arena_cap(uint8_t **arena_io, size_t *cap_io, size_t used, size_t add) {
+  if (add > ((size_t)-1) - used) return false;
+  const size_t need = used + add;
+  if (need <= *cap_io) return true;
+  size_t next = (*cap_io == 0) ? 262144U : *cap_io;
+  while (next < need) {
+    if (next > ((size_t)-1) / 2U) { next = need; break; }
+    next *= 2U;
+  }
+  uint8_t *nb = (uint8_t *)realloc(*arena_io, next);
+  if (!nb) return false;
+  *arena_io = nb;
+  *cap_io = next;
+  return true;
+}
+
+static void store_sync_arena(addon_state *state, uint8_t *arena, size_t cap) {
+  if (cap > 16U * 1024U * 1024U) {
+    free(arena);
+    state->batch_arena = NULL;
+    state->batch_arena_cap = 0;
+  } else {
+    state->batch_arena = arena;
+    state->batch_arena_cap = cap;
+  }
+}
+
 static bool extract_batch_items(
   napi_env env,
   napi_value sources_arr,
   napi_value tsx_arr,
   bool allow_borrow,
+  addon_state *reuse_state,
   tmt_dts_batch_item_t **items_out,
-  size_t *count_out
+  size_t *count_out,
+  uint8_t **owned_arena_io,
+  size_t *owned_arena_cap_io
 ) {
   *items_out = NULL;
   *count_out = 0;
@@ -1260,10 +1296,18 @@ static bool extract_batch_items(
   if (len == 0) return true;
 
   tmt_dts_batch_item_t *items = calloc(len, sizeof(tmt_dts_batch_item_t));
-  napi_value *src_vals = malloc(len * sizeof(napi_value));
-  if (!items || !src_vals) {
+  napi_value stack_vals[256];
+  size_t stack_offsets[256];
+  uint8_t stack_in_arena[256];
+  napi_value *src_vals = (len <= 256U) ? stack_vals : (napi_value *)malloc(len * sizeof(napi_value));
+  size_t *offsets = (len <= 256U) ? stack_offsets : (size_t *)malloc(len * sizeof(size_t));
+  uint8_t *in_arena = (len <= 256U) ? stack_in_arena : (uint8_t *)calloc(len, 1U);
+  if (len <= 256U) memset(in_arena, 0, len);
+  if (!items || !src_vals || !offsets || !in_arena) {
     free(items);
-    free(src_vals);
+    if (src_vals != stack_vals) free(src_vals);
+    if (offsets != stack_offsets) free(offsets);
+    if (in_arena != stack_in_arena) free(in_arena);
     return false;
   }
 
@@ -1274,60 +1318,64 @@ static bool extract_batch_items(
     if (napi_get_element(env, sources_arr, i, &src_vals[i]) != napi_ok ||
         napi_get_element(env, tsx_arr, i, &tsx_val) != napi_ok ||
         napi_get_value_bool(env, tsx_val, &is_tsx) != napi_ok) {
-      free(src_vals);
+      if (src_vals != stack_vals) free(src_vals);
+      if (offsets != stack_offsets) free(offsets);
+      if (in_arena != stack_in_arena) free(in_arena);
       free(items);
       return false;
     }
     items[i].is_tsx = is_tsx;
   }
 
-  /* Pass 2: pure C extraction (no user JS can execute here to detach/resize buffers). */
+  uint8_t *arena = reuse_state ? reuse_state->batch_arena : (owned_arena_io ? *owned_arena_io : NULL);
+  size_t arena_cap = reuse_state ? reuse_state->batch_arena_cap : (owned_arena_cap_io ? *owned_arena_cap_io : 0);
+  size_t arena_used = 0;
+
+  /* Pass 2: pure C extraction into a single contiguous arena (1-pass UTF-8 for strings, zero per-item malloc). */
   for (uint32_t i = 0; i < len; i++) {
     napi_valuetype vtype;
     if (napi_typeof(env, src_vals[i], &vtype) != napi_ok) {
-      free(src_vals);
-      tmt_dts_batch_free_items(items, i);
-      free(items);
-      return false;
+      goto fail;
     }
     if (vtype == napi_string) {
-      size_t needed = 0;
-      if (napi_get_value_string_utf8(env, src_vals[i], NULL, 0, &needed) != napi_ok) {
-        free(src_vals);
-        tmt_dts_batch_free_items(items, i);
-        free(items);
-        return false;
+      /* Ensure at least 64KB headroom so >99% of strings extract in a single N-API pass without length pre-scan. */
+      if (arena_cap - arena_used < 65536U) {
+        size_t add = 65536U;
+        if (arena_cap == 0 && (size_t)len * 8192U > add) {
+          add = (size_t)len * 8192U;
+          if (add > 2097152U) add = 2097152U;
+        }
+        if (!ensure_arena_cap(&arena, &arena_cap, arena_used, add)) goto fail;
       }
-      if (needed > 0 && needed <= source_limit) {
-        uint8_t *copy = malloc(needed + 1U);
-        if (!copy) {
-          free(src_vals);
-          tmt_dts_batch_free_items(items, i);
-          free(items);
-          return false;
+      const size_t rem = arena_cap - arena_used;
+      const size_t max_probe = (size_t)source_limit + 6U;
+      const size_t probe_cap = (rem < max_probe) ? rem : max_probe;
+      size_t written = 0;
+      if (napi_get_value_string_utf8(env, src_vals[i], (char *)(arena + arena_used), probe_cap, &written) != napi_ok) {
+        goto fail;
+      }
+      if (written + 5U >= probe_cap) {
+        /* Possible truncation or oversized string: query exact byte length and grow arena once if within source_limit. */
+        size_t needed = 0;
+        if (napi_get_value_string_utf8(env, src_vals[i], NULL, 0, &needed) != napi_ok) goto fail;
+        if (needed == 0 || needed > source_limit) continue;
+        if (!ensure_arena_cap(&arena, &arena_cap, arena_used, needed + 1U)) goto fail;
+        if (napi_get_value_string_utf8(env, src_vals[i], (char *)(arena + arena_used), needed + 1U, &written) != napi_ok) {
+          goto fail;
         }
-        size_t written = 0;
-        if (napi_get_value_string_utf8(env, src_vals[i], (char *)copy, needed + 1U, &written) != napi_ok) {
-          free(copy);
-          free(src_vals);
-          tmt_dts_batch_free_items(items, i);
-          free(items);
-          return false;
-        }
-        items[i].source = copy;
+      }
+      if (written > 0 && written <= source_limit) {
+        offsets[i] = arena_used;
+        in_arena[i] = 1U;
         items[i].size = (uint32_t)written;
         items[i].check_utf8 = false;
-        items[i].owned_source = true;
+        items[i].owned_source = false;
+        arena_used += written + 1U;
       }
     } else {
       void *bytes = NULL;
       size_t blen = 0;
-      if (napi_get_buffer_info(env, src_vals[i], &bytes, &blen) != napi_ok) {
-        free(src_vals);
-        tmt_dts_batch_free_items(items, i);
-        free(items);
-        return false;
-      }
+      if (napi_get_buffer_info(env, src_vals[i], &bytes, &blen) != napi_ok) goto fail;
       if (blen > 0 && blen <= source_limit) {
         if (allow_borrow && unshared_buffer(env, src_vals[i])) {
           items[i].source = (uint8_t *)bytes;
@@ -1335,19 +1383,15 @@ static bool extract_batch_items(
           items[i].check_utf8 = true;
           items[i].owned_source = false;
         } else {
-          uint8_t *copy = malloc(blen + 1U);
-          if (!copy) {
-            free(src_vals);
-            tmt_dts_batch_free_items(items, i);
-            free(items);
-            return false;
-          }
-          memcpy(copy, bytes, blen);
-          copy[blen] = '\0';
-          items[i].source = copy;
+          if (!ensure_arena_cap(&arena, &arena_cap, arena_used, blen + 1U)) goto fail;
+          memcpy(arena + arena_used, bytes, blen);
+          arena[arena_used + blen] = '\0';
+          offsets[i] = arena_used;
+          in_arena[i] = 1U;
           items[i].size = (uint32_t)blen;
           items[i].check_utf8 = true;
-          items[i].owned_source = true;
+          items[i].owned_source = false;
+          arena_used += blen + 1U;
         }
       } else if (blen > source_limit) {
         items[i].source = NULL;
@@ -1357,10 +1401,44 @@ static bool extract_batch_items(
       }
     }
   }
-  free(src_vals);
+
+  /* Resolve arena offsets to stable pointers after all reallocs have finished. */
+  for (uint32_t i = 0; i < len; i++) {
+    if (in_arena[i]) items[i].source = arena + offsets[i];
+  }
+
+  if (reuse_state) {
+    reuse_state->batch_arena = arena;
+    reuse_state->batch_arena_cap = arena_cap;
+  } else if (owned_arena_io) {
+    *owned_arena_io = arena;
+    if (owned_arena_cap_io) *owned_arena_cap_io = arena_cap;
+  } else {
+    free(arena);
+  }
+
+  if (src_vals != stack_vals) free(src_vals);
+  if (offsets != stack_offsets) free(offsets);
+  if (in_arena != stack_in_arena) free(in_arena);
   *items_out = items;
   *count_out = len;
   return true;
+
+fail:
+  if (reuse_state) {
+    store_sync_arena(reuse_state, arena, arena_cap);
+  } else if (owned_arena_io) {
+    *owned_arena_io = arena;
+    if (owned_arena_cap_io) *owned_arena_cap_io = arena_cap;
+  } else {
+    free(arena);
+  }
+  if (src_vals != stack_vals) free(src_vals);
+  if (offsets != stack_offsets) free(offsets);
+  if (in_arena != stack_in_arena) free(in_arena);
+  tmt_dts_batch_free_items(items, len);
+  free(items);
+  return false;
 }
 
 /* Finalizes batch outputs on the main thread (running V8 syntax verification for NATIVE_V8 items). */
@@ -1407,13 +1485,21 @@ static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info 
   napi_value args[3], result;
   size_t argc = 3;
   uint32_t concurrency = 1;
+  addon_state *state = NULL;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
   if (argc != 3) goto error;
   NAPI(napi_get_value_uint32(env, args[2], &concurrency));
+  napi_get_instance_data(env, (void **)&state);
 
   tmt_dts_batch_item_t *items = NULL;
   size_t count = 0;
-  if (!extract_batch_items(env, args[0], args[1], true, &items, &count)) goto error;
+  uint8_t *owned_arena = NULL;
+  size_t owned_arena_cap = 0;
+  if (!extract_batch_items(env, args[0], args[1], true, state, &items, &count,
+                           state ? NULL : &owned_arena, state ? NULL : &owned_arena_cap)) {
+    free(owned_arena);
+    goto error;
+  }
 
 #ifdef TMT_V8_VALIDATOR
   tmt_dts_batch_run_pipelined(items, count, concurrency, tmt_valid_module_source_latin1);
@@ -1423,6 +1509,8 @@ static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info 
   const bool built = finalize_batch_results(env, items, count, &result);
   tmt_dts_batch_free_items(items, count);
   free(items);
+  free(owned_arena);
+  if (state) store_sync_arena(state, state->batch_arena, state->batch_arena_cap);
   if (!built) goto error;
   return result;
 error:
@@ -1434,6 +1522,8 @@ typedef struct {
   napi_async_work work;
   napi_deferred deferred;
   tmt_dts_batch_item_t *items;
+  uint8_t *arena;
+  size_t arena_cap;
   size_t count;
   uint32_t concurrency;
 } dts_batch_async_t;
@@ -1468,6 +1558,14 @@ static void dts_batch_complete(napi_env env, napi_status status, void *data) {
   }
   tmt_dts_batch_free_items(ctx->items, ctx->count);
   free(ctx->items);
+  addon_state *state = NULL;
+  napi_get_instance_data(env, (void **)&state);
+  if (state && !state->async_arena && ctx->arena && ctx->arena_cap <= 8U * 1024U * 1024U) {
+    state->async_arena = ctx->arena;
+    state->async_arena_cap = ctx->arena_cap;
+  } else {
+    free(ctx->arena);
+  }
   napi_delete_async_work(env, ctx->work);
   free(ctx);
 }
@@ -1476,14 +1574,28 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
   napi_value args[3], promise, work_name;
   size_t argc = 3;
   uint32_t concurrency = 1;
+  addon_state *state = NULL;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
   if (argc != 3) goto error;
   NAPI(napi_get_value_uint32(env, args[2], &concurrency));
+  napi_get_instance_data(env, (void **)&state);
 
   dts_batch_async_t *ctx = calloc(1, sizeof(dts_batch_async_t));
   if (!ctx) goto error;
   ctx->concurrency = concurrency;
-  if (!extract_batch_items(env, args[0], args[1], false, &ctx->items, &ctx->count)) {
+  if (state && state->async_arena) {
+    ctx->arena = state->async_arena;
+    ctx->arena_cap = state->async_arena_cap;
+    state->async_arena = NULL;
+    state->async_arena_cap = 0;
+  }
+  if (!extract_batch_items(env, args[0], args[1], false, NULL, &ctx->items, &ctx->count, &ctx->arena, &ctx->arena_cap)) {
+    if (state && !state->async_arena && ctx->arena && ctx->arena_cap <= 8U * 1024U * 1024U) {
+      state->async_arena = ctx->arena;
+      state->async_arena_cap = ctx->arena_cap;
+    } else {
+      free(ctx->arena);
+    }
     free(ctx);
     goto error;
   }
@@ -1491,6 +1603,7 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
       napi_create_async_work(env, NULL, work_name, dts_batch_execute, dts_batch_complete, ctx, &ctx->work) != napi_ok) {
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
+    free(ctx->arena);
     free(ctx);
     goto error;
   }
@@ -1498,6 +1611,7 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
     napi_delete_async_work(env, ctx->work);
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
+    free(ctx->arena);
     free(ctx);
     goto error;
   }
@@ -1511,6 +1625,7 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
     napi_delete_async_work(env, ctx->work);
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
+    free(ctx->arena);
     free(ctx);
     return promise;
   }

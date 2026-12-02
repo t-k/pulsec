@@ -119,3 +119,41 @@ test('Astra perf review regressions: self-verifier rejects invalid syntax, non-a
     }
   }
 });
+
+test('Arena extraction & concurrent async/sync batches handle multibyte UTF-8, >256 items, and large files safely', async () => {
+  const pad = '// ' + 'x'.repeat(35000) + '\n';
+  const mb = 'export const msg: string = "日本語🚀é";\n';
+  const entriesA = [
+    { file: 'empty.ts', source: '' },
+    { file: 'mb.ts', source: mb },
+    { file: 'large1.ts', source: pad + 'export function big1(a: number): number { return a + 1; }\n' },
+    { file: 'large2.ts', source: pad + pad + 'export function big2(s: string): string { return s; }\n' },
+  ];
+  // 257 entries to exercise heap-backed stack_vals/offsets/order paths beyond 256.
+  const entries257 = Array.from({ length: 257 }, (_, i) => ({
+    file: `m${i}.ts`,
+    source: i === 100 ? (pad + `export const v${i}: number = ${i};\n`) : `export const v${i}: string = "🚀${i}";\n`,
+  }));
+
+  const [resA1, resA2, res257] = await Promise.all([
+    emitDeclarations(entriesA, { concurrency: 4 }),
+    emitDeclarations(entriesA.slice().reverse(), { concurrency: 4 }),
+    emitDeclarations(entries257, { concurrency: 4 }),
+  ]);
+  const syncA = emitDeclarationsSync(entriesA, { concurrency: 4 });
+  const sync257 = emitDeclarationsSync(entries257, { concurrency: 4 });
+
+  for (let i = 0; i < entriesA.length; i++) {
+    const ref = emitDeclaration(entriesA[i].source, { file: entriesA[i].file });
+    assert.equal(resA1[i].code, ref.code);
+    assert.equal(syncA[i].code, ref.code);
+    assert.equal(resA2[entriesA.length - 1 - i].code, ref.code);
+  }
+  assert.equal(res257.length, 257);
+  assert.equal(sync257.length, 257);
+  for (const idx of [0, 100, 255, 256]) {
+    const ref = emitDeclaration(entries257[idx].source, { file: entries257[idx].file });
+    assert.equal(res257[idx].code, ref.code);
+    assert.equal(sync257[idx].code, ref.code);
+  }
+});

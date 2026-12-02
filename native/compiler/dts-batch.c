@@ -388,6 +388,34 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
       if (items[i].size >= 32768U) order[out_i++] = i;
     }
     large_count = out_i;
+    /* Order the large bucket descending so the largest file starts immediately on slot 0.
+     * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
+    if (large_count <= 64U) {
+      for (size_t a = 1; a < large_count; a++) {
+        const size_t key = order[a];
+        const uint32_t ksz = items[key].size;
+        size_t b = a;
+        while (b > 0 && items[order[b - 1U]].size < ksz) {
+          order[b] = order[b - 1U];
+          b--;
+        }
+        order[b] = key;
+      }
+    } else {
+      size_t max_pos = 0;
+      uint32_t max_sz = items[order[0]].size;
+      for (size_t a = 1; a < large_count; a++) {
+        if (items[order[a]].size > max_sz) {
+          max_sz = items[order[a]].size;
+          max_pos = a;
+        }
+      }
+      if (max_pos != 0) {
+        const size_t tmp = order[0];
+        order[0] = order[max_pos];
+        order[max_pos] = tmp;
+      }
+    }
     for (size_t i = 0; i < count; i++) {
       if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
     }
@@ -410,21 +438,33 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   g_pool.ready_flags = ready_flags;
   g_pool.count = count;
   g_pool.active_limit = bg_want;
-  atomic_store_explicit(&g_pool.next_idx, 0U, memory_order_relaxed);
+  /* When pipelining V8 validation, reserve slot 0 (largest file) for the main thread to start with 0us wakeup delay. */
+  atomic_store_explicit(&g_pool.next_idx, (ready_flags && large_count > 0) ? 1U : 0U, memory_order_relaxed);
   g_pool.workers_finished = 0;
   g_pool.generation++;
   pthread_cond_broadcast(&g_pool.work_cv);
   pthread_mutex_unlock(&g_pool.mu);
 
   if (ready_flags) {
-    /* Overlap main-thread V8 validation of completed large files with background workers!
-     * Background workers immediately claim order[0..large_count-1] and finish fast-strip in ~0.15ms,
-     * while the main thread validates each ready large file concurrently with the remaining small files. */
-    size_t validated_large = 0;
+    /* Immediately process + V8-validate the largest file (order[0]) on the main thread while workers wake up
+     * and process order[1..count-1] in parallel. Zero wakeup latency on the critical path! */
+    {
+      tmt_dts_batch_item_t *it0 = &items[order[0]];
+      process_one_item(it0, &g_pool.caller_ws);
+      atomic_store_explicit(&ready_flags[0], 2U, memory_order_relaxed);
+      if (it0->status == TMT_DTS_BATCH_NATIVE_V8 && it0->stripped_js != NULL) {
+        if (v8_fn(it0->stripped_js, it0->stripped_len)) {
+          it0->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+        } else {
+          it0->status = TMT_DTS_BATCH_NATIVE_DEFER;
+        }
+      }
+    }
+    size_t validated_large = 1U;
     for (;;) {
       bool did_v8 = false;
       if (validated_large < large_count) {
-        for (size_t s = 0; s < large_count; s++) {
+        for (size_t s = 1U; s < large_count; s++) {
           if (atomic_load_explicit(&ready_flags[s], memory_order_acquire) == 1U) {
             atomic_store_explicit(&ready_flags[s], 2U, memory_order_relaxed);
             validated_large++;
