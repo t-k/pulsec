@@ -3844,17 +3844,6 @@ static int64_t find_fn_body_brace(const uint8_t *src, uint32_t size, uint32_t st
         is_type_brace = true;
       }
     }
-    if (!is_type_brace) {
-      /* 2. Even if preceded by a complete type, if `{ ... }` is immediately followed by `;`, `|`, `&`, `[`, it's a type. */
-      const int64_t close = skip_balanced_code(src, size, (uint32_t)hit, '{', '}', 0);
-      if (close > 0) {
-        const int64_t after = skip_trivia(src, size, (uint32_t)close);
-        if (after > 0 && (uint32_t)after < size &&
-            (src[after] == ';' || src[after] == '|' || src[after] == '&' || src[after] == '[')) {
-          is_type_brace = true;
-        }
-      }
-    }
     if (is_type_brace) {
       const int64_t close = skip_balanced_code(src, size, (uint32_t)hit, '{', '}', 0);
       if (close < 0) return -1;
@@ -4785,7 +4774,16 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
           /* Determine whether this is an overload signature (`;` or ASI newline) or implementation (`{ ... }`). */
           bool has_semi = false, used_asi = false;
           const int64_t brace_at = find_fn_body_brace(source, size, (uint32_t)ret_start);
-          const int64_t asi_end = scan_stmt_end_asi(source, size, (uint32_t)ret_start, false, true, &has_semi, &used_asi);
+          int64_t asi_end = -1;
+          /* Only scan for ASI overload termination when `{` wasn't found on the same line as the return type. */
+          bool same_line_brace = false;
+          if (brace_at > 0 && (uint32_t)brace_at < size && source[brace_at] == '{') {
+            const uint32_t rlen = (uint32_t)brace_at - (uint32_t)ret_start;
+            same_line_brace = (!memchr(source + ret_start, '\n', rlen) && !memchr(source + ret_start, '\r', rlen));
+          }
+          if (!same_line_brace) {
+            asi_end = scan_stmt_end_asi(source, size, (uint32_t)ret_start, false, true, &has_semi, &used_asi);
+          }
           bool is_overload_sig = false;
           uint32_t ret_end_pos = 0;
           uint32_t next_pos_fn = 0;
