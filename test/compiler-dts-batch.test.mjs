@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { emitDeclaration } from '../src/compiler.mjs';
+import { emitDeclarations, emitDeclarationsSync } from '../src/dts-batch.cjs';
+
+test('emitDeclarations / emitDeclarationsSync match single emitDeclaration in exact order across concurrency levels', async () => {
+  const entries = [
+    { file: 'a.ts', source: 'export const a: number = 1;\n' },
+    { file: 'b.ts', source: Buffer.from('export function add(x: number, y: number = 0): number { return x + y; }\n') },
+    { file: 'c.ts', source: 'export class Box<T> { constructor(public readonly v: T) {} get(): T { return this.v; } }\n' },
+    // Fallback to TypeScript (namespace)
+    { file: 'd.ts', source: 'export namespace NS { export const k: string = "v"; }\n' },
+    // Diagnostic (missing return type)
+    { file: 'e.ts', source: 'export function broken(x: number) { return x; }\n' },
+    // Invalid UTF-8 bytes
+    { file: 'f.ts', source: new Uint8Array([0x65, 0x78, 0xff, 0xfe]) },
+    // Lone surrogate string
+    { file: 'g.ts', source: 'export const bad: string = "\ud800";\n' },
+    // Non-ASCII UTF-8 string
+    { file: 'h.ts', source: Buffer.from('export const jp: string = "日本語🚀";\n') },
+  ];
+
+  // Add a SharedArrayBuffer entry
+  const sabSrc = Buffer.from('export interface Shared { id: number; }\n');
+  const sab = new SharedArrayBuffer(sabSrc.byteLength);
+  new Uint8Array(sab).set(sabSrc);
+  entries.push({ file: 'i.ts', source: new Uint8Array(sab) });
+
+  const expected = entries.map(e => emitDeclaration(e.source, { file: e.file }));
+
+  for (const concurrency of [1, 2, 4, 8]) {
+    const syncRes = emitDeclarationsSync(entries, { concurrency });
+    assert.equal(syncRes.length, expected.length);
+    assert.deepEqual(syncRes, expected, `sync concurrency=${concurrency}`);
+
+    const asyncRes = await emitDeclarations(entries, { concurrency });
+    assert.equal(asyncRes.length, expected.length);
+    assert.deepEqual(asyncRes, expected, `async concurrency=${concurrency}`);
+  }
+});
+
+test('emitDeclarations handles empty, single-item, and large batches safely', async () => {
+  assert.deepEqual(emitDeclarationsSync([]), []);
+  assert.deepEqual(await emitDeclarations([]), []);
+
+  const single = [{ file: 'one.ts', source: 'export const one: number = 1;\n' }];
+  const sRes = await emitDeclarations(single, { concurrency: 4 });
+  assert.equal(sRes.length, 1);
+  assert.equal(sRes[0].backend, 'native');
+  assert.equal(sRes[0].code, 'export declare const one: number;\n');
+
+  const large = Array.from({ length: 200 }, (_, i) => ({
+    file: `mod_${i}.ts`,
+    source: Buffer.from(
+      `import type { T${i} } from "./dep${i}";\n` +
+      `const helper${i} = ${i};\n` +
+      `export const v${i}: number = ${i};\n` +
+      `export function f${i}(x: T${i}): Promise<T${i}> { return Promise.resolve(x); }\n`,
+    ),
+  }));
+
+  const [r1, r2] = await Promise.all([
+    emitDeclarations(large, { concurrency: 4 }),
+    emitDeclarations(large, { concurrency: 8 }),
+  ]);
+  assert.equal(r1.length, 200);
+  assert.deepEqual(r1, r2);
+  for (let i = 0; i < 200; i++) {
+    assert.equal(r1[i].backend, 'native');
+    assert.equal(r1[i].diagnostics.length, 0);
+    assert.match(r1[i].code, new RegExp(`export declare const v${i}: number;`));
+    assert.match(r1[i].code, new RegExp(`import type \\{ T${i} \\} from "\\./dep${i}";`));
+  }
+});
+
+test('emitDeclarations validates bad arguments', async () => {
+  assert.throws(() => emitDeclarationsSync('not-array'), TypeError);
+  assert.throws(() => emitDeclarationsSync([{ file: 'a.d.ts', source: '' }]), TypeError);
+  assert.throws(() => emitDeclarationsSync([{ file: 'a.ts', source: 123 }]), TypeError);
+  assert.throws(() => emitDeclarationsSync([], { concurrency: 0 }), TypeError);
+  await assert.rejects(() => emitDeclarations([], { concurrency: -1 }), TypeError);
+});

@@ -137,7 +137,18 @@ try {
     '-c', 'native/compiler/dts.c', '-o', dtsObj];
   const dtsBuilt = spawnSync(compiler, dtsArgs, { cwd: root, encoding: 'utf8' });
   if (dtsBuilt.status !== 0) throw new Error(dtsBuilt.stderr || dtsBuilt.error?.message);
-  const moduleFlags = [...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, fastStripObj, validator] : []), dtsObj];
+  const dtsBatchObj = resolve(scratch, 'dts-batch.o');
+  const dtsBatchArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/dts-batch.c', '-o', dtsBatchObj];
+  const dtsBatchBuilt = spawnSync(compiler, dtsBatchArgs, { cwd: root, encoding: 'utf8' });
+  if (dtsBatchBuilt.status !== 0) throw new Error(dtsBatchBuilt.stderr || dtsBatchBuilt.error?.message);
+  const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
+  const moduleFlags = [
+    ...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, validator] : []),
+    fastStripObj, dtsObj, dtsBatchObj, ...pthreadFlag,
+  ];
   const binaries = ['compiler.node', 'compiler-module.node'];
   const javascript = 'compiler-js.node';
   if (checked.status === 0) {

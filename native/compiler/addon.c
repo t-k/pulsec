@@ -8,6 +8,7 @@
 #include "Custard.h"
 #ifndef TMT_DIRECT
 #include "dts.h"
+#include "dts-batch.h"
 #endif
 #include "fast-strip.h"
 #include "lowering.h"
@@ -1235,6 +1236,226 @@ error:
   return NULL;
 }
 
+/* Extracts JS arrays (sources, tsxFlags) into owned tmt_dts_batch_item_t array on the main thread. */
+static bool extract_batch_items(
+  napi_env env,
+  napi_value sources_arr,
+  napi_value tsx_arr,
+  tmt_dts_batch_item_t **items_out,
+  size_t *count_out
+) {
+  *items_out = NULL;
+  *count_out = 0;
+  uint32_t len = 0, tsx_len = 0;
+  if (napi_get_array_length(env, sources_arr, &len) != napi_ok ||
+      napi_get_array_length(env, tsx_arr, &tsx_len) != napi_ok ||
+      len != tsx_len || len > 1000000U) {
+    return false;
+  }
+  if (len == 0) return true;
+
+  tmt_dts_batch_item_t *items = calloc(len, sizeof(tmt_dts_batch_item_t));
+  if (!items) return false;
+
+  for (uint32_t i = 0; i < len; i++) {
+    napi_value src_val, tsx_val;
+    bool is_tsx = false;
+    napi_valuetype vtype;
+    if (napi_get_element(env, sources_arr, i, &src_val) != napi_ok ||
+        napi_get_element(env, tsx_arr, i, &tsx_val) != napi_ok ||
+        napi_get_value_bool(env, tsx_val, &is_tsx) != napi_ok ||
+        napi_typeof(env, src_val, &vtype) != napi_ok) {
+      tmt_dts_batch_free_items(items, i);
+      free(items);
+      return false;
+    }
+    items[i].is_tsx = is_tsx;
+    if (vtype == napi_string) {
+      size_t needed = 0;
+      if (napi_get_value_string_utf8(env, src_val, NULL, 0, &needed) != napi_ok) {
+        tmt_dts_batch_free_items(items, i);
+        free(items);
+        return false;
+      }
+      if (needed > 0 && needed <= source_limit) {
+        uint8_t *copy = malloc(needed + 1U);
+        if (!copy) {
+          tmt_dts_batch_free_items(items, i);
+          free(items);
+          return false;
+        }
+        size_t written = 0;
+        if (napi_get_value_string_utf8(env, src_val, (char *)copy, needed + 1U, &written) != napi_ok) {
+          free(copy);
+          tmt_dts_batch_free_items(items, i);
+          free(items);
+          return false;
+        }
+        items[i].source = copy;
+        items[i].size = (uint32_t)written;
+        items[i].check_utf8 = false;
+      }
+    } else {
+      void *bytes = NULL;
+      size_t blen = 0;
+      if (napi_get_buffer_info(env, src_val, &bytes, &blen) != napi_ok) {
+        tmt_dts_batch_free_items(items, i);
+        free(items);
+        return false;
+      }
+      if (blen > 0 && blen <= source_limit) {
+        uint8_t *copy = malloc(blen + 1U);
+        if (!copy) {
+          tmt_dts_batch_free_items(items, i);
+          free(items);
+          return false;
+        }
+        memcpy(copy, bytes, blen);
+        copy[blen] = '\0';
+        items[i].source = copy;
+        items[i].size = (uint32_t)blen;
+        items[i].check_utf8 = true;
+      } else if (blen > source_limit) {
+        /* Large buffers still need UTF-8 validation on JS side if invalid; fall back cleanly. */
+        items[i].source = NULL;
+        items[i].size = 0;
+        items[i].check_utf8 = false;
+      }
+    }
+  }
+  *items_out = items;
+  *count_out = len;
+  return true;
+}
+
+/* Finalizes batch outputs on the main thread (running V8 syntax verification for NATIVE_V8 items). */
+static bool finalize_batch_results(
+  napi_env env,
+  tmt_dts_batch_item_t *items,
+  size_t count,
+  napi_value *out_arr
+) {
+  if (napi_create_array_with_length(env, count, out_arr) != napi_ok) return false;
+  for (size_t i = 0; i < count; i++) {
+    napi_value elem = NULL;
+    if (items[i].status == TMT_DTS_BATCH_INVALID_UTF8) {
+      if (napi_get_boolean(env, false, &elem) != napi_ok) return false;
+    } else if (items[i].dts == NULL) {
+      if (napi_get_null(env, &elem) != napi_ok) return false;
+    } else {
+      bool verified = false;
+#ifdef TMT_V8_VALIDATOR
+      if (items[i].status == TMT_DTS_BATCH_NATIVE_V8 && items[i].stripped_js != NULL) {
+        verified = tmt_valid_module_source_latin1(items[i].stripped_js, items[i].stripped_len);
+      }
+#endif
+      napi_value str_val;
+      if (napi_create_string_utf8(env, items[i].dts, items[i].dts_len, &str_val) != napi_ok) return false;
+      if (verified) {
+        elem = str_val;
+      } else {
+        if (napi_create_array_with_length(env, 1, &elem) != napi_ok ||
+            napi_set_element(env, elem, 0, str_val) != napi_ok) {
+          return false;
+        }
+      }
+    }
+    if (napi_set_element(env, *out_arr, (uint32_t)i, elem) != napi_ok) return false;
+  }
+  return true;
+}
+
+static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  size_t argc = 3;
+  uint32_t concurrency = 1;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 3) goto error;
+  NAPI(napi_get_value_uint32(env, args[2], &concurrency));
+
+  tmt_dts_batch_item_t *items = NULL;
+  size_t count = 0;
+  if (!extract_batch_items(env, args[0], args[1], &items, &count)) goto error;
+
+  tmt_dts_batch_run(items, count, concurrency);
+  const bool built = finalize_batch_results(env, items, count, &result);
+  tmt_dts_batch_free_items(items, count);
+  free(items);
+  if (!built) goto error;
+  return result;
+error:
+  napi_throw_type_error(env, NULL, "Expected (sources[], tsxFlags[], concurrency)");
+  return NULL;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_deferred deferred;
+  tmt_dts_batch_item_t *items;
+  size_t count;
+  uint32_t concurrency;
+} dts_batch_async_t;
+
+static void dts_batch_execute(napi_env env, void *data) {
+  (void)env;
+  dts_batch_async_t *ctx = (dts_batch_async_t *)data;
+  tmt_dts_batch_run(ctx->items, ctx->count, ctx->concurrency);
+}
+
+static void dts_batch_complete(napi_env env, napi_status status, void *data) {
+  dts_batch_async_t *ctx = (dts_batch_async_t *)data;
+  napi_value result;
+  if (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, &result)) {
+    napi_resolve_deferred(env, ctx->deferred, result);
+  } else {
+    napi_value msg, err;
+    if (napi_create_string_utf8(env, "Native batch declaration emission failed", NAPI_AUTO_LENGTH, &msg) == napi_ok &&
+        napi_create_error(env, NULL, msg, &err) == napi_ok) {
+      napi_reject_deferred(env, ctx->deferred, err);
+    }
+  }
+  tmt_dts_batch_free_items(ctx->items, ctx->count);
+  free(ctx->items);
+  napi_delete_async_work(env, ctx->work);
+  free(ctx);
+}
+
+static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info info) {
+  napi_value args[3], promise, work_name;
+  size_t argc = 3;
+  uint32_t concurrency = 1;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc != 3) goto error;
+  NAPI(napi_get_value_uint32(env, args[2], &concurrency));
+
+  dts_batch_async_t *ctx = calloc(1, sizeof(dts_batch_async_t));
+  if (!ctx) goto error;
+  ctx->concurrency = concurrency;
+  if (!extract_batch_items(env, args[0], args[1], &ctx->items, &ctx->count)) {
+    free(ctx);
+    goto error;
+  }
+  if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok ||
+      napi_create_string_utf8(env, "pulsec.emitDeclarationsBatch", NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
+      napi_create_async_work(env, NULL, work_name, dts_batch_execute, dts_batch_complete, ctx, &ctx->work) != napi_ok) {
+    tmt_dts_batch_free_items(ctx->items, ctx->count);
+    free(ctx->items);
+    free(ctx);
+    goto error;
+  }
+  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
+    napi_delete_async_work(env, ctx->work);
+    tmt_dts_batch_free_items(ctx->items, ctx->count);
+    free(ctx->items);
+    free(ctx);
+    goto error;
+  }
+  return promise;
+error:
+  napi_throw_type_error(env, NULL, "Expected (sources[], tsxFlags[], concurrency)");
+  return NULL;
+}
+
 #endif
 
 static napi_value leading_triple_slash(napi_env env, napi_callback_info info) {
@@ -1351,6 +1572,10 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "triviaOnly", entry));
   NAPI(napi_create_function(env, "emitDeclarationNative", NAPI_AUTO_LENGTH, emit_declaration_native, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "emitDeclarationNative", entry));
+  NAPI(napi_create_function(env, "emitDeclarationsBatchSync", NAPI_AUTO_LENGTH, emit_declarations_batch_sync, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitDeclarationsBatchSync", entry));
+  NAPI(napi_create_function(env, "emitDeclarationsBatchAsync", NAPI_AUTO_LENGTH, emit_declarations_batch_async, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "emitDeclarationsBatchAsync", entry));
 #endif
   NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));
