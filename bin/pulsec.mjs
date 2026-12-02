@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { compile } from '../src/compiler.mjs';
+import { compile, emitDeclaration } from '../src/compiler.mjs';
 
 try {
   const { positionals, values } = parseArgs({
@@ -14,24 +14,28 @@ try {
       jsx: { type: 'string' },
       'source-map': { type: 'boolean' },
       strip: { type: 'boolean' },
+      dts: { type: 'boolean' },
       'experimental-decorators': { type: 'boolean' },
       'emit-decorator-metadata': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
   if (values.help) {
-    console.log('Usage: pulsec [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->');
+    console.log('Usage: pulsec [--dts] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->');
   } else {
     if (positionals.length !== 1) throw new Error('Expected one source filename or - for stdin');
     const [input] = positionals;
     const given = values.file ?? (input === '-' ? 'stdin.ts' : input);
     // The compiler reads a name with slashes. A backslash is a separator on Windows alone.
     const file = process.platform === 'win32' ? given.replaceAll('\\', '/') : given;
-    const result = compile(readFileSync(input === '-' ? 0 : input), {
-      file, target: values.target, module: values.module, jsx: values.jsx,
-      mode: values.strip ? 'strip' : 'transform', sourceMap: values['source-map'],
-      experimentalDecorators: values['experimental-decorators'], emitDecoratorMetadata: values['emit-decorator-metadata'],
-    });
+    const rawBytes = readFileSync(input === '-' ? 0 : input);
+    const result = values.dts
+      ? emitDeclaration(rawBytes, { file })
+      : compile(rawBytes, {
+          file, target: values.target, module: values.module, jsx: values.jsx,
+          mode: values.strip ? 'strip' : 'transform', sourceMap: values['source-map'],
+          experimentalDecorators: values['experimental-decorators'], emitDecoratorMetadata: values['emit-decorator-metadata'],
+        });
     if (result.code === null) {
       for (const diagnostic of result.diagnostics) {
         // The name is shown as it was given.

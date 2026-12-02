@@ -63,7 +63,26 @@ const { compile, emitDeclaration } = require('pulsec');
 ```bash
 npx pulsec src/index.ts
 npx pulsec --target es2020 --module cjs --source-map src/index.ts
+npx pulsec --dts src/index.ts
 cat src/index.ts | npx pulsec --file src/index.ts -
+
+# Parallel batch `.d.ts` emission and single-file `.d.ts` rollup
+npx pulsec-dts --out-dir dist --root-dir src src
+npx pulsec-dts --bundle --out dist/index.d.ts src/index.ts
+```
+
+### Parallel Batch & Single-File `.d.ts` Rollup (`pulsec/dts`)
+
+```js
+import { emitDeclarations, bundleDeclarations } from 'pulsec/dts';
+
+const batch = await emitDeclarations([
+  { file: 'src/a.ts', source: 'export const a: number = 1;\n' },
+  { file: 'src/b.ts', source: 'export const b: string = "ok";\n' },
+], { concurrency: 4 });
+
+const bundled = await bundleDeclarations({ entry: 'src/index.ts' });
+console.log(bundled.code);
 ```
 
 ## API
