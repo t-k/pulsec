@@ -19,6 +19,7 @@ static void process_one_item(tmt_dts_batch_item_t *item) {
   item->dts_len = 0;
   item->stripped_js = NULL;
   item->stripped_len = 0;
+  item->ascii = false;
   item->status = TMT_DTS_BATCH_FALLBACK;
 
   if (item->check_utf8 && !tmt_dts_valid_utf8(item->source, item->size)) {
@@ -36,17 +37,15 @@ static void process_one_item(tmt_dts_batch_item_t *item) {
 
   item->dts = dts.data;
   item->dts_len = dts.len;
-  item->status = TMT_DTS_BATCH_NATIVE_DEFER;
+  item->ascii = dts.ascii;
 
-  /* Check if pure ASCII so we can pre-run thread-safe fast-strip for instant main-thread V8 check. */
-  bool is_ascii = true;
-  for (uint32_t i = 0; i < item->size; i++) {
-    if (item->source[i] >= 0x80U) {
-      is_ascii = false;
-      break;
-    }
+  if (dts.verified) {
+    item->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+    return;
   }
-  if (!is_ascii) return;
+
+  item->status = TMT_DTS_BATCH_NATIVE_DEFER;
+  if (!dts.ascii) return;
 
   char *out_buf = (char *)malloc((size_t)item->size + 64U);
   if (!out_buf) return;
@@ -73,7 +72,6 @@ static void process_one_item(tmt_dts_batch_item_t *item) {
       free(lb.runs);
       return;
     }
-    /* fs_out == (char *)item->source (unmodified) */
     char *copy = (char *)malloc(out_len + 1U);
     if (copy) {
       memcpy(copy, fs_out, out_len);
@@ -88,17 +86,14 @@ static void process_one_item(tmt_dts_batch_item_t *item) {
   free(lb.runs);
 }
 
+#ifdef _WIN32
+
 typedef struct {
   tmt_dts_batch_item_t *items;
   size_t count;
-#ifdef _WIN32
   volatile LONG next_idx;
-#else
-  atomic_size_t next_idx;
-#endif
 } batch_ctx_t;
 
-#ifdef _WIN32
 static unsigned __stdcall batch_worker(void *arg) {
   batch_ctx_t *ctx = (batch_ctx_t *)arg;
   for (;;) {
@@ -108,40 +103,23 @@ static unsigned __stdcall batch_worker(void *arg) {
   }
   return 0;
 }
-#else
-static void *batch_worker(void *arg) {
-  batch_ctx_t *ctx = (batch_ctx_t *)arg;
-  for (;;) {
-    const size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1U, memory_order_relaxed);
-    if (idx >= ctx->count) break;
-    process_one_item(&ctx->items[idx]);
-  }
-  return NULL;
-}
-#endif
 
 void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency) {
   if (!items || count == 0) return;
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
 
   uint32_t workers = concurrency;
   if (workers < 1U) workers = 1U;
   if (workers > 32U) workers = 32U;
   if ((size_t)workers > count) workers = (uint32_t)count;
 
-  /* Single-worker fast path avoids thread creation overhead. */
-  if (workers <= 1U) {
-    for (size_t i = 0; i < count; i++) {
-      process_one_item(&items[i]);
-    }
+  if (workers <= 1U || total_bytes < 16384U) {
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
     return;
   }
 
-  batch_ctx_t ctx;
-  ctx.items = items;
-  ctx.count = count;
-
-#ifdef _WIN32
-  ctx.next_idx = 0;
+  batch_ctx_t ctx = { items, count, 0 };
   HANDLE handles[32];
   uint32_t spawned = 0;
   for (uint32_t i = 0; i < workers; i++) {
@@ -150,37 +128,174 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
     handles[spawned++] = (HANDLE)h;
   }
   if (spawned == 0) {
-    /* Fallback to inline execution if OS refused thread creation. */
     batch_worker(&ctx);
   } else {
     WaitForMultipleObjects(spawned, handles, TRUE, INFINITE);
     for (uint32_t i = 0; i < spawned; i++) CloseHandle(handles[i]);
   }
-#else
-  atomic_init(&ctx.next_idx, 0U);
-  pthread_t threads[32];
-  uint32_t spawned = 0;
-  for (uint32_t i = 0; i < workers; i++) {
-    if (pthread_create(&threads[spawned], NULL, batch_worker, &ctx) != 0) break;
-    spawned++;
-  }
-  if (spawned == 0) {
-    batch_worker(&ctx);
-  } else {
-    for (uint32_t i = 0; i < spawned; i++) {
-      pthread_join(threads[i], NULL);
-    }
-  }
-#endif
 }
+
+#else
+
+/* ============================================================================
+ * Persistent POSIX thread pool (zero pthread_create overhead after first batch)
+ * ============================================================================ */
+
+enum { DTS_POOL_MAX_WORKERS = 16 };
+
+typedef struct {
+  pthread_mutex_t call_mu;      /* Serializes concurrent callers to the pool */
+  pthread_mutex_t mu;
+  pthread_cond_t work_cv;
+  pthread_cond_t done_cv;
+  pthread_t threads[DTS_POOL_MAX_WORKERS];
+  uint32_t spawned;
+  bool shutdown;
+  /* Active job state */
+  uint64_t generation;
+  tmt_dts_batch_item_t *items;
+  size_t count;
+  uint32_t active_limit;
+  atomic_size_t next_idx;
+  uint32_t workers_finished;
+} dts_pool_t;
+
+static dts_pool_t g_pool = {
+  .call_mu = PTHREAD_MUTEX_INITIALIZER,
+  .mu = PTHREAD_MUTEX_INITIALIZER,
+  .work_cv = PTHREAD_COND_INITIALIZER,
+  .done_cv = PTHREAD_COND_INITIALIZER,
+  .spawned = 0,
+  .shutdown = false,
+  .generation = 0,
+};
+
+static void *pool_worker_main(void *arg) {
+  const uint32_t tid = (uint32_t)(uintptr_t)arg;
+  uint64_t seen_gen = 0;
+  for (;;) {
+    pthread_mutex_lock(&g_pool.mu);
+    while (!g_pool.shutdown && g_pool.generation == seen_gen) {
+      pthread_cond_wait(&g_pool.work_cv, &g_pool.mu);
+    }
+    if (g_pool.shutdown) {
+      pthread_mutex_unlock(&g_pool.mu);
+      return NULL;
+    }
+    seen_gen = g_pool.generation;
+    tmt_dts_batch_item_t *items = g_pool.items;
+    const size_t count = g_pool.count;
+    const bool participate = (tid < g_pool.active_limit);
+    pthread_mutex_unlock(&g_pool.mu);
+
+    if (participate) {
+      for (;;) {
+        const size_t idx = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+        if (idx >= count) break;
+        process_one_item(&items[idx]);
+      }
+    }
+
+    pthread_mutex_lock(&g_pool.mu);
+    g_pool.workers_finished++;
+    if (g_pool.workers_finished == g_pool.spawned) {
+      pthread_cond_signal(&g_pool.done_cv);
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+  }
+}
+
+static void pool_shutdown_atexit(void) {
+  pthread_mutex_lock(&g_pool.mu);
+  g_pool.shutdown = true;
+  const uint32_t n = g_pool.spawned;
+  pthread_cond_broadcast(&g_pool.work_cv);
+  pthread_mutex_unlock(&g_pool.mu);
+  for (uint32_t i = 0; i < n; i++) {
+    pthread_join(g_pool.threads[i], NULL);
+  }
+}
+
+static void pool_ensure_workers(uint32_t want) {
+  if (want > DTS_POOL_MAX_WORKERS) want = DTS_POOL_MAX_WORKERS;
+  if (g_pool.spawned >= want) return;
+  const bool first = (g_pool.spawned == 0);
+  while (g_pool.spawned < want) {
+    const uint32_t id = g_pool.spawned;
+    if (pthread_create(&g_pool.threads[id], NULL, pool_worker_main, (void *)(uintptr_t)id) != 0) break;
+    g_pool.spawned++;
+  }
+  if (first && g_pool.spawned > 0) {
+    atexit(pool_shutdown_atexit);
+  }
+}
+
+void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency) {
+  if (!items || count == 0) return;
+
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
+
+  uint32_t workers = concurrency;
+  if (workers < 1U) workers = 1U;
+  if (workers > DTS_POOL_MAX_WORKERS) workers = DTS_POOL_MAX_WORKERS;
+  if ((size_t)workers > count) workers = (uint32_t)count;
+
+  /* Small batches run fastest inline without wakeup synchronization overhead. */
+  if (workers <= 1U || total_bytes < 16384U) {
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    return;
+  }
+
+  pthread_mutex_lock(&g_pool.call_mu);
+
+  /* Spawn (workers - 1) background pool threads; caller thread participates as worker #0! */
+  const uint32_t bg_want = workers - 1U;
+  pthread_mutex_lock(&g_pool.mu);
+  pool_ensure_workers(bg_want);
+  const uint32_t spawned = g_pool.spawned;
+  if (spawned == 0) {
+    pthread_mutex_unlock(&g_pool.mu);
+    pthread_mutex_unlock(&g_pool.call_mu);
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    return;
+  }
+
+  g_pool.items = items;
+  g_pool.count = count;
+  g_pool.active_limit = bg_want;
+  atomic_store_explicit(&g_pool.next_idx, 0U, memory_order_relaxed);
+  g_pool.workers_finished = 0;
+  g_pool.generation++;
+  pthread_cond_broadcast(&g_pool.work_cv);
+  pthread_mutex_unlock(&g_pool.mu);
+
+  /* Caller thread also claims and processes items immediately (zero idle wait!). */
+  for (;;) {
+    const size_t idx = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+    if (idx >= count) break;
+    process_one_item(&items[idx]);
+  }
+
+  pthread_mutex_lock(&g_pool.mu);
+  while (g_pool.workers_finished < spawned) {
+    pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
+  }
+  pthread_mutex_unlock(&g_pool.mu);
+
+  pthread_mutex_unlock(&g_pool.call_mu);
+}
+
+#endif
 
 void tmt_dts_batch_free_items(tmt_dts_batch_item_t *items, size_t count) {
   if (!items) return;
   for (size_t i = 0; i < count; i++) {
-    free(items[i].source);
+    if (items[i].owned_source) free(items[i].source);
     free(items[i].dts);
     free(items[i].stripped_js);
     items[i].source = NULL;
+    items[i].owned_source = false;
     items[i].dts = NULL;
     items[i].stripped_js = NULL;
   }

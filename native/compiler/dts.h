@@ -9,16 +9,15 @@ typedef struct {
   char *data;   /* Heap-allocated UTF-8 `.d.ts` output (NUL-terminated); caller frees with free(). */
   size_t len;
   bool ok;      /* true on native success, false when caller should fall back to TypeScript. */
+  bool ascii;   /* true when input (and output) is pure ASCII (enables fast latin1 string creation). */
+  bool verified;/* true when every skipped initializer/body passed strict C11 grammar validation (no V8 check needed). */
 } tmt_dts_result_t;
 
 /*
  * Single-pass, thread-safe C11+SIMD isolatedDeclarations `.d.ts` emitter.
  *
  * Precondition: `source[0..size)` is valid UTF-8.
- * Returns `ok = false` conservatively on any unsupported, ambiguous, or invalid construct
- * (e.g. `.tsx`, inference required, decorators, triple-slash directives, multiline block
- * comments in top-level statement terminators, template literal types, shadowed type
- * parameters, or referenced private declarations).
+ * Returns `ok = false` conservatively on any unsupported, ambiguous, or invalid construct.
  */
 tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx);
 

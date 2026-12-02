@@ -97,10 +97,35 @@ function fallbackTypeScript(source, file) {
   };
 }
 
+// Fast zero-RegExp filename classification: returns 0 for .ts/.mts/.cts, 1 for .tsx, -1 for invalid/.d.ts.
+function classifyDtsFilename(file) {
+  if (typeof file !== 'string') return -1;
+  const n = file.length;
+  if (n < 3) return -1;
+  const c1 = file.charCodeAt(n - 1) | 32;
+  const c2 = file.charCodeAt(n - 2) | 32;
+  const c3 = file.charCodeAt(n - 3);
+  if (c3 === 46 /* . */ && c2 === 116 /* t */ && c1 === 115 /* s */) {
+    if (n >= 5 && file.charCodeAt(n - 5) === 46 && (file.charCodeAt(n - 4) | 32) === 100 /* d */) return -1;
+    return 0;
+  }
+  if (n < 4 || file.charCodeAt(n - 4) !== 46) return -1;
+  const c3l = c3 | 32;
+  if (c3l === 116 /* t */ && c2 === 115 /* s */ && c1 === 120 /* x */) {
+    if (n >= 6 && file.charCodeAt(n - 6) === 46 && (file.charCodeAt(n - 5) | 32) === 100 /* d */) return -1;
+    return 1;
+  }
+  if ((c3l === 99 /* c */ || c3l === 109 /* m */) && c2 === 116 /* t */ && c1 === 115 /* s */) {
+    if (n >= 6 && file.charCodeAt(n - 6) === 46 && (file.charCodeAt(n - 5) | 32) === 100 /* d */) return -1;
+    return 0;
+  }
+  return -1;
+}
+
 function emitDeclaration(input, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const file = opts.file ?? 'input.ts';
-  if (typeof file !== 'string' || !/\.(?:[cm]?ts|tsx)$/i.test(file) || /\.d\.(?:[cm]?ts|tsx)$/i.test(file)) {
+  const file = options === undefined ? 'input.ts' : (options && typeof options === 'object' ? (options.file ?? 'input.ts') : 'input.ts');
+  const kind = classifyDtsFilename(file);
+  if (kind < 0) {
     throw new TypeError('emitDeclaration requires a non-declaration TypeScript filename');
   }
   const isString = typeof input === 'string';
@@ -120,8 +145,8 @@ function emitDeclaration(input, options) {
   // native emission, deferred syntax verification, and TypeScript fallback.
   const stableInput = isBytes && utilTypes.isSharedArrayBuffer(input.buffer) ? Uint8Array.from(input) : input;
 
-  const isTsx = /\.tsx$/i.test(file);
-  const emitNative = loadNativeEmit();
+  const isTsx = kind === 1;
+  const emitNative = nativeEmitFn !== undefined ? nativeEmitFn : loadNativeEmit();
   if (emitNative !== null) {
     const raw = emitNative(stableInput, isTsx);
     if (raw === false) {
@@ -149,4 +174,4 @@ function emitDeclaration(input, options) {
   return fallbackTypeScript(decoded.source, file);
 }
 
-module.exports = { emitDeclaration, loadNativeEmit, decodeSource, fallbackTypeScript };
+module.exports = { emitDeclaration, loadNativeEmit, decodeSource, fallbackTypeScript, classifyDtsFilename };

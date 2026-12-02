@@ -1179,9 +1179,9 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   }
 
   /* Verify full TypeScript syntax soundness before returning a verified result. */
-  bool verified = false;
+  bool verified = dts.verified;
 #ifdef TMT_V8_VALIDATOR
-  if (input_ascii && state && state->workspace) {
+  if (!verified && input_ascii && state && state->workspace) {
     char *fs_buf = tmt_workspace_out_buf(state->workspace, (size_t)width + 64U);
     if (fs_buf) {
       fs_lower_buf_t lb;
@@ -1220,7 +1220,9 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   if (free_source) { free(source); source = NULL; free_source = false; }
 
   napi_value str_val;
-  const napi_status created = napi_create_string_utf8(env, dts.data, dts.len, &str_val);
+  const napi_status created = dts.ascii
+    ? napi_create_string_latin1(env, dts.data, dts.len, &str_val)
+    : napi_create_string_utf8(env, dts.data, dts.len, &str_val);
   free(dts.data);
   NAPI(created);
 
@@ -1236,11 +1238,13 @@ error:
   return NULL;
 }
 
-/* Extracts JS arrays (sources, tsxFlags) into owned tmt_dts_batch_item_t array on the main thread. */
+/* Extracts JS arrays (sources, tsxFlags) into tmt_dts_batch_item_t array on the main thread.
+ * When `allow_borrow` is true (synchronous call), unshared Buffers are borrowed zero-copy. */
 static bool extract_batch_items(
   napi_env env,
   napi_value sources_arr,
   napi_value tsx_arr,
+  bool allow_borrow,
   tmt_dts_batch_item_t **items_out,
   size_t *count_out
 ) {
@@ -1294,6 +1298,7 @@ static bool extract_batch_items(
         items[i].source = copy;
         items[i].size = (uint32_t)written;
         items[i].check_utf8 = false;
+        items[i].owned_source = true;
       }
     } else {
       void *bytes = NULL;
@@ -1304,22 +1309,30 @@ static bool extract_batch_items(
         return false;
       }
       if (blen > 0 && blen <= source_limit) {
-        uint8_t *copy = malloc(blen + 1U);
-        if (!copy) {
-          tmt_dts_batch_free_items(items, i);
-          free(items);
-          return false;
+        if (allow_borrow && unshared_buffer(env, src_val)) {
+          items[i].source = (uint8_t *)bytes;
+          items[i].size = (uint32_t)blen;
+          items[i].check_utf8 = true;
+          items[i].owned_source = false;
+        } else {
+          uint8_t *copy = malloc(blen + 1U);
+          if (!copy) {
+            tmt_dts_batch_free_items(items, i);
+            free(items);
+            return false;
+          }
+          memcpy(copy, bytes, blen);
+          copy[blen] = '\0';
+          items[i].source = copy;
+          items[i].size = (uint32_t)blen;
+          items[i].check_utf8 = true;
+          items[i].owned_source = true;
         }
-        memcpy(copy, bytes, blen);
-        copy[blen] = '\0';
-        items[i].source = copy;
-        items[i].size = (uint32_t)blen;
-        items[i].check_utf8 = true;
       } else if (blen > source_limit) {
-        /* Large buffers still need UTF-8 validation on JS side if invalid; fall back cleanly. */
         items[i].source = NULL;
         items[i].size = 0;
         items[i].check_utf8 = false;
+        items[i].owned_source = false;
       }
     }
   }
@@ -1343,14 +1356,17 @@ static bool finalize_batch_results(
     } else if (items[i].dts == NULL) {
       if (napi_get_null(env, &elem) != napi_ok) return false;
     } else {
-      bool verified = false;
+      bool verified = (items[i].status == TMT_DTS_BATCH_NATIVE_VERIFIED);
 #ifdef TMT_V8_VALIDATOR
-      if (items[i].status == TMT_DTS_BATCH_NATIVE_V8 && items[i].stripped_js != NULL) {
+      if (!verified && items[i].status == TMT_DTS_BATCH_NATIVE_V8 && items[i].stripped_js != NULL) {
         verified = tmt_valid_module_source_latin1(items[i].stripped_js, items[i].stripped_len);
       }
 #endif
       napi_value str_val;
-      if (napi_create_string_utf8(env, items[i].dts, items[i].dts_len, &str_val) != napi_ok) return false;
+      const napi_status s_ok = items[i].ascii
+        ? napi_create_string_latin1(env, items[i].dts, items[i].dts_len, &str_val)
+        : napi_create_string_utf8(env, items[i].dts, items[i].dts_len, &str_val);
+      if (s_ok != napi_ok) return false;
       if (verified) {
         elem = str_val;
       } else {
@@ -1375,7 +1391,7 @@ static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info 
 
   tmt_dts_batch_item_t *items = NULL;
   size_t count = 0;
-  if (!extract_batch_items(env, args[0], args[1], &items, &count)) goto error;
+  if (!extract_batch_items(env, args[0], args[1], true, &items, &count)) goto error;
 
   tmt_dts_batch_run(items, count, concurrency);
   const bool built = finalize_batch_results(env, items, count, &result);
@@ -1441,7 +1457,7 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
   dts_batch_async_t *ctx = calloc(1, sizeof(dts_batch_async_t));
   if (!ctx) goto error;
   ctx->concurrency = concurrency;
-  if (!extract_batch_items(env, args[0], args[1], &ctx->items, &ctx->count)) {
+  if (!extract_batch_items(env, args[0], args[1], false, &ctx->items, &ctx->count)) {
     free(ctx);
     goto error;
   }

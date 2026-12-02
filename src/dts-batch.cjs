@@ -2,7 +2,7 @@
 
 const os = require('node:os');
 const { types: utilTypes } = require('node:util');
-const { emitDeclaration, decodeSource, fallbackTypeScript } = require('./compiler-dts.cjs');
+const { emitDeclaration, decodeSource, fallbackTypeScript, classifyDtsFilename } = require('./compiler-dts.cjs');
 
 let batchAddon;
 function loadBatchAddon() {
@@ -48,7 +48,8 @@ function validateAndPrepare(entries, snapshotAllBytes) {
       throw new TypeError(`Entry at index ${i} must be an object with { file, source }`);
     }
     const file = item.file ?? 'input.ts';
-    if (typeof file !== 'string' || !/\.(?:[cm]?ts|tsx)$/i.test(file) || /\.d\.(?:[cm]?ts|tsx)$/i.test(file)) {
+    const kind = classifyDtsFilename(file);
+    if (kind < 0) {
       throw new TypeError(`Entry at index ${i} requires a non-declaration TypeScript filename`);
     }
     const input = item.source;
@@ -58,7 +59,7 @@ function validateAndPrepare(entries, snapshotAllBytes) {
       throw new TypeError(`Entry at index ${i} source must be a string or Uint8Array`);
     }
     files[i] = file;
-    tsxFlags[i] = /\.tsx$/i.test(file);
+    tsxFlags[i] = kind === 1;
     if (isString && !input.isWellFormed()) {
       preErrors[i] = {
         backend: 'input',
