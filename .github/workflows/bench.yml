@@ -1,0 +1,74 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'src/**'
+      - 'scripts/build-compiler.mjs'
+      - 'scripts/bench-ci.mjs'
+      - '.github/workflows/bench.yml'
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'src/**'
+      - 'scripts/build-compiler.mjs'
+      - 'scripts/bench-ci.mjs'
+      - '.github/workflows/bench.yml'
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: Benchmark (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            node: '24'
+          - os: macos-15
+            node: '24'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci
+      - name: Install competitor engines in isolated temp directory
+        shell: bash
+        run: |
+          bench_tmp=$(mktemp -d)
+          echo "BENCH_TMP=$bench_tmp" >> "$GITHUB_ENV"
+          (
+            cd "$bench_tmp"
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund oxc-transform @swc/core >/dev/null
+          )
+      - name: Run interleaved performance benchmarks vs oxc-transform and @swc/core
+        shell: bash
+        run: |
+          node scripts/bench-ci.mjs \
+            --competitors-dir "$BENCH_TMP" \
+            --rounds 7 \
+            --min-ratio 0.90 \
+            --enforce \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Clean up temp benchmark directory
+        if: always()
+        shell: bash
+        run: rm -rf "$BENCH_TMP"
