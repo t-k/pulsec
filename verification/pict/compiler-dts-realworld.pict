@@ -1,0 +1,4 @@
+SemiStyle: ExplicitSemi, AsiNewline, AsiMultiline
+LocalDecls: None, UnreferencedLocal, ReferencedLocalType, TransitiveLocalType, ReferencedLocalValue
+ExportForm: TypedVar, ArrowVar, AsExprVar, LiteralConst, LiteralLet, FnOverload, ClassDecl, ReExport
+BodyTrivia: Plain, JSDocComment, TemplateInterpolation, RegexOrDiv

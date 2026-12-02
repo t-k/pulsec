@@ -74,35 +74,41 @@ test('emitDeclaration falls back to TypeScript when inference, classes, or unsup
   assert.equal(nsDecl.diagnostics.length, 0);
   assert.match(nsDecl.code, /export declare namespace Util/);
 
-  // Local type referenced in export -> falls back cleanly.
-  const localRef = emitDeclaration('type Local = number;\nexport const x: Local = 1;\n', { file: 'a.ts' });
-  assert.equal(localRef.backend, 'typescript');
+  // Local type referenced in export -> retained natively and matches TypeScript AST.
+  const localRefSrc = 'type Local = number;\nexport const x: Local = 1;\n';
+  const localRef = emitDeclaration(localRefSrc, { file: 'a.ts' });
+  assert.equal(localRef.backend, 'native');
   assert.equal(localRef.diagnostics.length, 0);
+  const localRefTs = ts.transpileDeclaration(localRefSrc, {
+    fileName: 'a.ts', reportDiagnostics: true,
+    compilerOptions: { isolatedDeclarations: true, declaration: true },
+  });
+  assert.deepEqual(astShape(localRef.code), astShape(localRefTs.outputText));
 
-  // Review round 43 regressions: defaulted-before-required param, multi-declarator local, `$` local,
-  // omitted semicolon, `<` in default expr, syntax error, TSX angle assertion, reference directive, shadowed type param.
-  for (const [src, file = 'a.ts', expectDiag = false] of [
+  // Review round 43 regressions: unsafe/ambiguous cases must still fall back to TypeScript,
+  // while newly-supported native forms (ASI, comments, regex bodies, auto enums) must match TS AST.
+  for (const [src, file = 'a.ts', expectDiag = false, expectBackend = 'typescript'] of [
     ['export function f(a: number = 1, b: string): void {}\n'],
     ['const a = 1, b = 2;\nexport { b };\n'],
     ['const x$ = 1;\nexport { x$ };\n'],
-    ['export const x: number = 1\nexport const y: number = 2;\n'],
+    ['export const x: number = 1\nexport const y: number = 2;\n', 'a.ts', false, 'native'],
     ['export const x: number = ;\n', 'a.ts', true],
     ['export const x: number = <number>1;\n', 'a.tsx', true],
     ['/// <reference types="node" preserve="true" />\nexport const x: number = 1;\n'],
     ['import type { T } from "./x";\nexport interface Box<T> { item: T; }\n'],
-    ['export const x: number = 1 // first\nexport const y: number = 2;\n'],
-    ['export const a: RegExp = /"/; export const hidden: number = 1; export const b: RegExp = /"/;\n'],
-    ['export function f(): RegExp { return /"/; } export function hidden(): number { return 1; } export function g(): RegExp { return /"/; }\n'],
-    ['export enum Flag { A, B }\n'],
+    ['export const x: number = 1 // first\nexport const y: number = 2;\n', 'a.ts', false, 'native'],
+    ['export const a: RegExp = /"/; export const hidden: number = 1; export const b: RegExp = /"/;\n', 'a.ts', false, 'native'],
+    ['export function f(): RegExp { return /"/; } export function hidden(): number { return 1; } export function g(): RegExp { return /"/; }\n', 'a.ts', false, 'native'],
+    ['export enum Flag { A, B }\n', 'a.ts', false, 'native'],
     ['export const a: any = f(")"), b: any = g("(");\n'],
-    ['const Foo: number = 1;\nexport type Foo = string;\nexport const x: typeof Foo = 2;\n'],
+    ['const Foo: number = 1;\nexport type Foo = string;\nexport const x: typeof Foo = 2;\n', 'a.ts', false, 'native'],
     ['export function C(): any { return <div>don\'t</div>; } export function D(): number { // \'\nreturn 1; }\n', 'a.tsx'],
     ['export function f(a: number): number // note\n{ return 1; }\n'],
     ['export enum Zero { A = -0 }\n'],
-    ['import type { X } from "./x";\nexport const fn: (X: number) => void = () => {};\n'],
+    ['import type { X } from "./x";\nexport const fn: (X: number) => void = () => {};\n', 'a.ts', false, 'native'],
   ]) {
     const r = emitDeclaration(src, { file });
-    assert.equal(r.backend, 'typescript', src);
+    assert.equal(r.backend, expectBackend, src);
     if (expectDiag) assert.ok(r.diagnostics.length > 0, src);
     else {
       const ref = ts.transpileDeclaration(src, { fileName: file, reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
@@ -189,14 +195,13 @@ test('emitDeclaration keeps tuple-spread type imports while pruning member-only 
   }
 });
 
-test('emitDeclaration falls back on multiline block comments before subsequent exports', () => {
+test('emitDeclaration handles multiline block comments and template literal types accurately', () => {
   for (const src of [
     'export const x: number = 1 /*\n*/ export const y: number = 2;\n',
     'export const x: number = 1 /*\r\n*/ export interface Config { enabled: boolean };\n',
     'const a = 1 /*\n*/ export const y: number = 2;\n',
   ]) {
     const r = emitDeclaration(src, { file: 'mod.ts' });
-    assert.equal(r.backend, 'typescript', src);
     assert.equal(r.diagnostics.length, 0, src);
     const ref = ts.transpileDeclaration(src, {
       fileName: 'mod.ts', reportDiagnostics: true,
@@ -210,7 +215,7 @@ test('emitDeclaration falls back on multiline block comments before subsequent e
   assert.equal(inline.backend, 'native');
   assert.equal(inline.code, 'export declare const x: number;\nexport declare const y: number;\n');
 
-  // Template literal types with `//`, quotes, or nested interpolations fall back cleanly without dropping imports/locals or fabricating exports.
+  // Template literal types with `//`, quotes, or nested interpolations match TS without dropping imports/locals or fabricating exports.
   const depDts = 'export type T = string;\n';
   for (const [src, checkTypes] of [
     ['import type { T } from "./dep"; export type X = `http://x/${T}`;\n', true],
@@ -218,7 +223,6 @@ test('emitDeclaration falls back on multiline block comments before subsequent e
     ['export const x: string = `${{a:1}.a + `; export const ghost: number = 2; // `}`;\nexport const y: number = 3;\n', false],
   ]) {
     const r = emitDeclaration(src, { file: 'tpl.ts' });
-    assert.equal(r.backend, 'typescript', src);
     assert.equal(r.diagnostics.length, 0, src);
     const ref = ts.transpileDeclaration(src, {
       fileName: 'tpl.ts', reportDiagnostics: true,

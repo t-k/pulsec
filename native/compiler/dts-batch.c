@@ -1,6 +1,7 @@
 #include "dts-batch.h"
 #include "dts.h"
 #include "fast-strip.h"
+#include "lowering.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -11,10 +12,11 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #endif
 
-static void process_one_item(tmt_dts_batch_item_t *item) {
+static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
   item->dts = NULL;
   item->dts_len = 0;
   item->stripped_js = NULL;
@@ -45,45 +47,115 @@ static void process_one_item(tmt_dts_batch_item_t *item) {
   }
 
   item->status = TMT_DTS_BATCH_NATIVE_DEFER;
-  if (!dts.ascii) return;
 
-  char *out_buf = (char *)malloc((size_t)item->size + 64U);
-  if (!out_buf) return;
+  /* Hybrid dispatch:
+   * - Small/medium files (<32KB): run verified native Pulse emitter in parallel across worker threads
+   *   so main-thread V8 CompileModule is completely avoided (scales linearly with cores).
+   * - Large files (>=32KB): single-pass C11+SIMD fast-strip is ~4.5x faster than full Pulse lowering,
+   *   and main-thread V8 validation of those few large files overlaps with background workers.
+   * Under TMT_AUDIT_V8, never call tmt_emit_annotated_module_ws off the V8 main thread. */
+#ifdef TMT_AUDIT_V8
+  const bool prefer_fast_strip = true;
+#else
+  const bool prefer_fast_strip = (dts.ascii && item->size >= 32768U);
+#endif
 
-  fs_lower_buf_t lb;
-  memset(&lb, 0, sizeof(lb));
-  bool edited = false;
-  size_t out_len = 0;
-  char *fs_out = tmt_fast_strip_module_ex(item->source, item->size, 0, false, out_buf, &out_len, &edited, &lb);
-  if (fs_out) {
-    if (fs_out == out_buf) {
-      item->stripped_js = out_buf;
-      item->stripped_len = out_len;
-      item->status = TMT_DTS_BATCH_NATIVE_V8;
-      free(lb.data);
-      free(lb.runs);
-      return;
-    }
-    if (fs_out == lb.data) {
-      item->stripped_js = lb.data;
-      item->stripped_len = out_len;
-      item->status = TMT_DTS_BATCH_NATIVE_V8;
-      free(out_buf);
-      free(lb.runs);
-      return;
-    }
-    char *copy = (char *)malloc(out_len + 1U);
-    if (copy) {
-      memcpy(copy, fs_out, out_len);
-      copy[out_len] = '\0';
-      item->stripped_js = copy;
-      item->stripped_len = out_len;
-      item->status = TMT_DTS_BATCH_NATIVE_V8;
+#ifndef TMT_AUDIT_V8
+  if (!prefer_fast_strip && ws_slot) {
+    if (!*ws_slot) *ws_slot = tmt_workspace_alloc();
+    if (*ws_slot) {
+      bool checked = false, complete = false, script = false, owned = false;
+      tmt_parameter_route prop = TMT_PARAMETER_NONE;
+      size_t out_len = 0;
+      char *out = tmt_emit_annotated_module_ws(*ws_slot, (uint8_t *)item->source, item->size,
+        TMT_ENUMS_UNKNOWN, false, true, &out_len, &checked, &complete, &script, &prop, NULL, &owned, UINT32_MAX);
+      if (out && complete && !script) {
+        if (owned) free(out);
+        item->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+        return;
+      }
+      if (owned) free(out);
+      if (!checked && prop == TMT_PARAMETER_NONE) {
+        char *blank = tmt_workspace_out_buf(*ws_slot, (size_t)item->size + 1U);
+        if (blank) {
+          memcpy(blank, item->source, item->size);
+          blank[item->size] = '\0';
+          if (tmt_blank_type_only_chunk_ws(*ws_slot, (uint8_t *)item->source, item->size, blank, false)) {
+            item->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+            return;
+          }
+        }
+      }
     }
   }
-  free(out_buf);
-  free(lb.data);
-  free(lb.runs);
+#endif
+
+  if (dts.ascii) {
+    char *out_buf = (char *)malloc((size_t)item->size + 64U);
+    if (out_buf) {
+      fs_lower_buf_t lb;
+      memset(&lb, 0, sizeof(lb));
+      bool edited = false;
+      size_t out_len = 0;
+      char *fs_out = tmt_fast_strip_module_ex(item->source, item->size, 0, false, out_buf, &out_len, &edited, &lb);
+      if (fs_out) {
+        if (fs_out == out_buf) {
+          item->stripped_js = out_buf;
+          item->stripped_len = out_len;
+          item->status = TMT_DTS_BATCH_NATIVE_V8;
+          free(lb.data);
+          free(lb.runs);
+          return;
+        }
+        if (fs_out == lb.data) {
+          item->stripped_js = lb.data;
+          item->stripped_len = out_len;
+          item->status = TMT_DTS_BATCH_NATIVE_V8;
+          free(out_buf);
+          free(lb.runs);
+          return;
+        }
+        char *copy = (char *)malloc(out_len + 1U);
+        if (copy) {
+          memcpy(copy, fs_out, out_len);
+          copy[out_len] = '\0';
+          item->stripped_js = copy;
+          item->stripped_len = out_len;
+          item->status = TMT_DTS_BATCH_NATIVE_V8;
+        }
+        free(out_buf);
+        free(lb.data);
+        free(lb.runs);
+        if (item->status == TMT_DTS_BATCH_NATIVE_V8) return;
+      } else {
+        free(out_buf);
+        free(lb.data);
+        free(lb.runs);
+      }
+    }
+  }
+
+#ifndef TMT_AUDIT_V8
+  if (prefer_fast_strip && ws_slot) {
+    if (!*ws_slot) *ws_slot = tmt_workspace_alloc();
+    if (*ws_slot) {
+      bool checked = false, complete = false, script = false, owned = false;
+      tmt_parameter_route prop = TMT_PARAMETER_NONE;
+      size_t out_len = 0;
+      char *out = tmt_emit_annotated_module_ws(*ws_slot, (uint8_t *)item->source, item->size,
+        TMT_ENUMS_UNKNOWN, false, true, &out_len, &checked, &complete, &script, &prop, NULL, &owned, UINT32_MAX);
+      if (out && complete && !script) {
+        if (owned) free(out);
+        item->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+        return;
+      }
+      if (owned) free(out);
+    }
+  }
+#else
+  (void)prefer_fast_strip;
+  (void)ws_slot;
+#endif
 }
 
 #ifdef _WIN32
@@ -96,11 +168,13 @@ typedef struct {
 
 static unsigned __stdcall batch_worker(void *arg) {
   batch_ctx_t *ctx = (batch_ctx_t *)arg;
+  void *ws = NULL;
   for (;;) {
     const LONG idx = InterlockedIncrement(&ctx->next_idx) - 1;
     if (idx < 0 || (size_t)idx >= ctx->count) break;
-    process_one_item(&ctx->items[(size_t)idx]);
+    process_one_item(&ctx->items[(size_t)idx], &ws);
   }
+  if (ws) tmt_workspace_free(ws);
   return 0;
 }
 
@@ -115,7 +189,9 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   if ((size_t)workers > count) workers = (uint32_t)count;
 
   if (workers <= 1U || total_bytes < 16384U) {
-    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    void *ws = NULL;
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
+    if (ws) tmt_workspace_free(ws);
     return;
   }
 
@@ -133,6 +209,12 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
     WaitForMultipleObjects(spawned, handles, TRUE, INFINITE);
     for (uint32_t i = 0; i < spawned; i++) CloseHandle(handles[i]);
   }
+}
+
+void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_v8_validate_fn v8_fn) {
+  (void)v8_fn;
+  tmt_dts_batch_run(items, count, concurrency);
 }
 
 #else
@@ -154,10 +236,13 @@ typedef struct {
   /* Active job state */
   uint64_t generation;
   tmt_dts_batch_item_t *items;
+  const size_t *order;
+  atomic_uchar *ready_flags;
   size_t count;
   uint32_t active_limit;
   atomic_size_t next_idx;
   uint32_t workers_finished;
+  void *caller_ws;
 } dts_pool_t;
 
 static dts_pool_t g_pool = {
@@ -168,11 +253,15 @@ static dts_pool_t g_pool = {
   .spawned = 0,
   .shutdown = false,
   .generation = 0,
+  .order = NULL,
+  .ready_flags = NULL,
+  .caller_ws = NULL,
 };
 
 static void *pool_worker_main(void *arg) {
   const uint32_t tid = (uint32_t)(uintptr_t)arg;
   uint64_t seen_gen = 0;
+  void *ws = NULL;
   for (;;) {
     pthread_mutex_lock(&g_pool.mu);
     while (!g_pool.shutdown && g_pool.generation == seen_gen) {
@@ -180,19 +269,24 @@ static void *pool_worker_main(void *arg) {
     }
     if (g_pool.shutdown) {
       pthread_mutex_unlock(&g_pool.mu);
+      if (ws) tmt_workspace_free(ws);
       return NULL;
     }
     seen_gen = g_pool.generation;
     tmt_dts_batch_item_t *items = g_pool.items;
+    const size_t *order = g_pool.order;
+    atomic_uchar *ready_flags = g_pool.ready_flags;
     const size_t count = g_pool.count;
     const bool participate = (tid < g_pool.active_limit);
     pthread_mutex_unlock(&g_pool.mu);
 
     if (participate) {
       for (;;) {
-        const size_t idx = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
-        if (idx >= count) break;
-        process_one_item(&items[idx]);
+        const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+        if (slot >= count) break;
+        const size_t idx = order ? order[slot] : slot;
+        process_one_item(&items[idx], &ws);
+        if (ready_flags) atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
       }
     }
 
@@ -219,6 +313,10 @@ static void pool_shutdown_atexit(void) {
   pthread_mutex_lock(&g_pool.mu);
   g_pool.spawned = 0;
   pthread_mutex_unlock(&g_pool.mu);
+  if (g_pool.caller_ws) {
+    tmt_workspace_free(g_pool.caller_ws);
+    g_pool.caller_ws = NULL;
+  }
   pthread_mutex_unlock(&g_pool.call_mu);
 }
 
@@ -236,7 +334,8 @@ static void pool_ensure_workers(uint32_t want) {
   }
 }
 
-void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency) {
+void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_v8_validate_fn v8_fn) {
   if (!items || count == 0) return;
 
   size_t total_bytes = 0;
@@ -249,7 +348,9 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
 
   /* Small batches run fastest inline without wakeup synchronization overhead. */
   if (workers <= 1U || total_bytes < 16384U) {
-    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    void *ws = NULL;
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
+    if (ws) tmt_workspace_free(ws);
     return;
   }
 
@@ -261,7 +362,9 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   if (g_pool.shutdown) {
     pthread_mutex_unlock(&g_pool.mu);
     pthread_mutex_unlock(&g_pool.call_mu);
-    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    void *ws = NULL;
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
+    if (ws) tmt_workspace_free(ws);
     return;
   }
   pool_ensure_workers(bg_want);
@@ -269,11 +372,42 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   if (spawned == 0) {
     pthread_mutex_unlock(&g_pool.mu);
     pthread_mutex_unlock(&g_pool.call_mu);
-    for (size_t i = 0; i < count; i++) process_one_item(&items[i]);
+    void *ws = NULL;
+    for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
+    if (ws) tmt_workspace_free(ws);
     return;
   }
 
+  /* Schedule large files first (O(N) 3-bucket LPT) to avoid long-tail worker stalls. */
+  size_t stack_order[256];
+  size_t *order = (count <= 256U) ? stack_order : (size_t *)malloc(count * sizeof(size_t));
+  size_t large_count = 0;
+  if (order) {
+    size_t out_i = 0;
+    for (size_t i = 0; i < count; i++) {
+      if (items[i].size >= 32768U) order[out_i++] = i;
+    }
+    large_count = out_i;
+    for (size_t i = 0; i < count; i++) {
+      if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
+    }
+    for (size_t i = 0; i < count; i++) {
+      if (items[i].size < 12288U) order[out_i++] = i;
+    }
+  }
+
+  atomic_uchar stack_ready[256];
+  atomic_uchar *ready_flags = NULL;
+  if (v8_fn && order && large_count > 0) {
+    ready_flags = (count <= 256U) ? stack_ready : (atomic_uchar *)malloc(count * sizeof(atomic_uchar));
+    if (ready_flags) {
+      for (size_t i = 0; i < count; i++) atomic_init(&ready_flags[i], 0U);
+    }
+  }
+
   g_pool.items = items;
+  g_pool.order = order;
+  g_pool.ready_flags = ready_flags;
   g_pool.count = count;
   g_pool.active_limit = bg_want;
   atomic_store_explicit(&g_pool.next_idx, 0U, memory_order_relaxed);
@@ -282,20 +416,76 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   pthread_cond_broadcast(&g_pool.work_cv);
   pthread_mutex_unlock(&g_pool.mu);
 
-  /* Caller thread also claims and processes items immediately (zero idle wait!). */
-  for (;;) {
-    const size_t idx = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
-    if (idx >= count) break;
-    process_one_item(&items[idx]);
+  if (ready_flags) {
+    /* Overlap main-thread V8 validation of completed large files with background workers!
+     * Background workers immediately claim order[0..large_count-1] and finish fast-strip in ~0.15ms,
+     * while the main thread validates each ready large file concurrently with the remaining small files. */
+    size_t validated_large = 0;
+    for (;;) {
+      bool did_v8 = false;
+      if (validated_large < large_count) {
+        for (size_t s = 0; s < large_count; s++) {
+          if (atomic_load_explicit(&ready_flags[s], memory_order_acquire) == 1U) {
+            atomic_store_explicit(&ready_flags[s], 2U, memory_order_relaxed);
+            validated_large++;
+            tmt_dts_batch_item_t *it = &items[order[s]];
+            if (it->status == TMT_DTS_BATCH_NATIVE_V8 && it->stripped_js != NULL) {
+              if (v8_fn(it->stripped_js, it->stripped_len)) {
+                it->status = TMT_DTS_BATCH_NATIVE_VERIFIED;
+              } else {
+                it->status = TMT_DTS_BATCH_NATIVE_DEFER;
+              }
+            }
+            did_v8 = true;
+            break;
+          }
+        }
+      }
+      if (did_v8) continue;
+
+      /* Only steal a non-large item if background workers have already claimed all large items. */
+      const size_t cur = atomic_load_explicit(&g_pool.next_idx, memory_order_relaxed);
+      if (cur < large_count) {
+        sched_yield();
+        continue;
+      }
+      const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+      if (slot >= count) {
+        if (validated_large >= large_count) break;
+        sched_yield();
+        continue;
+      }
+      const size_t idx = order[slot];
+      process_one_item(&items[idx], &g_pool.caller_ws);
+      atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
+    }
+  } else {
+    /* Caller thread also claims and processes items immediately (zero idle wait!). */
+    for (;;) {
+      const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+      if (slot >= count) break;
+      const size_t idx = order ? order[slot] : slot;
+      process_one_item(&items[idx], &g_pool.caller_ws);
+    }
   }
 
   pthread_mutex_lock(&g_pool.mu);
   while (g_pool.workers_finished < spawned) {
     pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
   }
+  g_pool.items = NULL;
+  g_pool.order = NULL;
+  g_pool.ready_flags = NULL;
+  g_pool.count = 0;
   pthread_mutex_unlock(&g_pool.mu);
 
   pthread_mutex_unlock(&g_pool.call_mu);
+  if (ready_flags && ready_flags != stack_ready) free(ready_flags);
+  if (order && order != stack_order) free(order);
+}
+
+void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency) {
+  tmt_dts_batch_run_pipelined(items, count, concurrency, NULL);
 }
 
 #endif

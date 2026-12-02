@@ -1415,7 +1415,11 @@ static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info 
   size_t count = 0;
   if (!extract_batch_items(env, args[0], args[1], true, &items, &count)) goto error;
 
+#ifdef TMT_V8_VALIDATOR
+  tmt_dts_batch_run_pipelined(items, count, concurrency, tmt_valid_module_source_latin1);
+#else
   tmt_dts_batch_run(items, count, concurrency);
+#endif
   const bool built = finalize_batch_results(env, items, count, &result);
   tmt_dts_batch_free_items(items, count);
   free(items);

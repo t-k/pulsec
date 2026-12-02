@@ -28,12 +28,22 @@ typedef struct {
   uint8_t status;
 } tmt_dts_batch_item_t;
 
+typedef bool (*tmt_dts_v8_validate_fn)(const char *js, size_t len);
+
 /*
  * Executes `tmt_emit_dts` across `count` items using a persistent OS thread pool
  * (falling back to inline execution for tiny batches where threading overhead exceeds work).
  * Pure C11, zero V8 calls, thread-safe. Preserves exact slot correspondence.
  */
 void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency);
+
+/*
+ * Same as `tmt_dts_batch_run`, but when `v8_fn != NULL` and large files are present,
+ * overlaps main-thread V8 syntax validation of completed large files with background worker
+ * execution of the remaining files. Must only be called on the V8/JS main thread.
+ */
+void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_v8_validate_fn v8_fn);
 
 /* Releases all heap buffers owned by `items[0..count)` (does not free `items` itself). */
 void tmt_dts_batch_free_items(tmt_dts_batch_item_t *items, size_t count);
