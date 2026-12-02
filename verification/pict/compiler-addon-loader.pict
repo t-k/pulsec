@@ -1,4 +1,4 @@
-Addon: Direct, Module, Text
+Addon: Direct, Napi, Module, Text
 Platform: Darwin, LinuxGnu, LinuxMusl, Win32, Other
 Build: Loads, Missing, Broken
 Beside: Loads, Missing, Broken

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -10,6 +10,8 @@ const { values } = parseArgs({ options: {
   'scalar-scans': { type: 'boolean' },
   'audit-v8': { type: 'boolean' },
   'pgo': { type: 'boolean' },
+  // Skip the ABI-independent addons (compiler.node, compiler-napi.node) when building additional ABIs.
+  'abi-only': { type: 'boolean' },
   // The directory the addons are written to, in place of build/.
   'out': { type: 'string' },
 } });
@@ -145,11 +147,16 @@ try {
   const dtsBatchBuilt = spawnSync(compiler, dtsBatchArgs, { cwd: root, encoding: 'utf8' });
   if (dtsBatchBuilt.status !== 0) throw new Error(dtsBatchBuilt.stderr || dtsBatchBuilt.error?.message);
   const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
+  const napiModuleFlags = [fastStripObj, dtsObj, dtsBatchObj, ...pthreadFlag];
   const moduleFlags = [
     ...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, validator] : []),
-    fastStripObj, dtsObj, dtsBatchObj, ...pthreadFlag,
+    ...napiModuleFlags,
   ];
-  const binaries = ['compiler.node', 'compiler-module.node'];
+  const binaries = [
+    ...(!values['abi-only'] ? ['compiler.node'] : []),
+    ...(!values['abi-only'] && !values['audit-v8'] ? ['compiler-napi.node'] : []),
+    'compiler-module.node',
+  ];
   const javascript = 'compiler-js.node';
   if (checked.status === 0) {
     const fastStripLto = resolve(scratch, 'fast-strip-lto.o');
@@ -251,11 +258,23 @@ try {
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     ...shared,
     'native/compiler/addon.c', 'native/compiler/lowering.c'];
-  for (const [name, flags, source] of [
-    ['compiler.node', ['-DTMT_DIRECT'], 'native/compiler/generated/direct'],
+  const targets = [
+    ...(!values['abi-only'] ? [['compiler.node', ['-DTMT_DIRECT'], 'native/compiler/generated/direct']] : []),
+    ...(!values['abi-only'] && !values['audit-v8'] ? [['compiler-napi.node', napiModuleFlags, 'native/compiler/generated']] : []),
     ['compiler-module.node', moduleFlags, 'native/compiler/generated'],
-  ]) {
-    const input = simdSource(root, coldSource(root, source + '/Custard.c', scratch), scratch, values['scalar-scans']);
+  ];
+  const preparedSources = new Map();
+  for (const [name, flags, source] of targets) {
+    if (name === 'compiler-module.node' && checked.status !== 0 && !values['abi-only'] && !values['audit-v8']) {
+      // Without V8 headers, compiler-module.node has the exact same inputs as compiler-napi.node.
+      copyFileSync(resolve(scratch, 'compiler-napi.node'), resolve(scratch, 'compiler-module.node'));
+      continue;
+    }
+    let input = preparedSources.get(source);
+    if (!input) {
+      input = simdSource(root, coldSource(root, source + '/Custard.c', scratch), scratch, values['scalar-scans']);
+      preparedSources.set(source, input);
+    }
     const pgoArgs = [];
     if (usePgo && clang && name === 'compiler-module.node') {
       const profRaw = resolve(scratch, 'compiler.profraw');

@@ -31,7 +31,9 @@ if (process.argv.includes('--prebuilt')) {
   for (const path of opened) {
     const inRelease = path.includes(`${sep}@pulsec${sep}`) && path.includes(`${sep}${version}${sep}`);
     assert.ok(inRelease, `${path} is not from the platform package of ${version}`);
-    if (!path.endsWith(`${sep}compiler.node`)) assert.ok(path.includes(`${sep}abi${process.versions.modules}${sep}`), path);
+    if (!path.endsWith(`${sep}compiler.node`) && !path.endsWith(`${sep}compiler-napi.node`)) {
+      assert.ok(path.includes(`${sep}abi${process.versions.modules}${sep}`), path);
+    }
   }
 }
 

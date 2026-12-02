@@ -10,7 +10,7 @@ import {
   mainTarballTarget, publishedManifest, registryDefects, registryIntegrity, stagePlatformPackage, tarballIntegrity, unpackedDefects,
 } from '../scripts/publish-prebuilt.mjs';
 import {
-  addons, nodeAbis, optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets,
+  abiDependentAddons, abiIndependentAddons, addons, nodeAbis, optionalDependencies, packageFiles, packageManifest, packageName, publishPlan, targets,
 } from '../scripts/prebuilt-targets.mjs';
 
 const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -28,14 +28,15 @@ test('every supported Node.js release line has one pinned ABI', () => {
   assert.equal(root.engines.node, '^22.18.0 || >=24.11.0');
 });
 
-test('a platform package holds the Node-API addon once and the V8 addons per ABI, all under the release', () => {
+test('a platform package holds the Node-API addons once and the V8 addons per ABI, all under the release', () => {
   assert.deepEqual(packageFiles('1.2.3'), [
     '1.2.3/compiler.node',
+    '1.2.3/compiler-napi.node',
     '1.2.3/abi127/compiler-module.node', '1.2.3/abi127/compiler-js.node',
     '1.2.3/abi137/compiler-module.node', '1.2.3/abi137/compiler-js.node',
     '1.2.3/abi147/compiler-module.node', '1.2.3/abi147/compiler-js.node',
   ]);
-  assert.equal(packageFiles('1.2.3').length, 1 + nodeAbis.length * (addons.length - 1));
+  assert.equal(packageFiles('1.2.3').length, abiIndependentAddons.length + nodeAbis.length * abiDependentAddons.length);
 });
 
 test('a platform manifest restricts installation to its system and follows the main version', () => {
@@ -250,14 +251,16 @@ test('the main tarball that is published comes from a target that is built', () 
   assert.ok(targets.some(target => target.name === mainTarballTarget));
 });
 
-test('the install builds from source unless every addon loads from a platform package', () => {
+test('the install skips source builds when the ABI-independent Node-API addons load from a platform package', () => {
   const all = () => ({});
   assert.equal(sourceBuildNeeded({}, all), false);
   assert.equal(sourceBuildNeeded({ PULSEC_BUILD_FROM_SOURCE: '1' }, all), true);
   // Only the exact value asks for a source build.
   assert.equal(sourceBuildNeeded({ PULSEC_BUILD_FROM_SOURCE: '0' }, all), false);
   assert.equal(sourceBuildNeeded({ PULSEC_BUILD_FROM_SOURCE: '' }, all), false);
-  for (const missing of addons) {
+  // A future Node.js ABI without prebuilt V8 addons still skips building when the N-API addons load.
+  assert.equal(sourceBuildNeeded({}, name => abiIndependentAddons.includes(name) ? {} : undefined), false);
+  for (const missing of abiIndependentAddons) {
     const asked = [];
     const open = name => { asked.push(name); return name === missing ? undefined : {}; };
     assert.equal(sourceBuildNeeded({}, open), true, missing);

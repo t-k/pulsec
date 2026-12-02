@@ -1,13 +1,14 @@
-// Runs on `npm install pulsec`. A prebuilt platform package that loads on this Node.js needs nothing
-// more; any other system builds the addons from source, as does PULSEC_BUILD_FROM_SOURCE=1.
+// Runs on `npm install pulsec`. A prebuilt platform package whose ABI-independent Node-API addons
+// load on this Node.js needs no source build (V8 addons for supported ABIs are loaded automatically
+// when present, and newer Node.js ABIs fall back to compiler-napi.node without a C++ toolchain).
+// Any system without a matching platform package builds from source, as does PULSEC_BUILD_FROM_SOURCE=1.
 import { createRequire } from 'node:module';
 
-const addons = ['compiler.node', 'compiler-module.node', 'compiler-js.node'];
+const coreAddons = ['compiler.node', 'compiler-napi.node'];
 
-// A package that lacks one addon, for this ABI say, is not used in part: the build makes all three.
 export function sourceBuildNeeded(environment, openPrebuilt) {
   if (environment.PULSEC_BUILD_FROM_SOURCE === '1') return true;
-  return !addons.every(name => {
+  return !coreAddons.every(name => {
     try {
       return openPrebuilt(name) !== undefined;
     } catch {

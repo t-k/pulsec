@@ -9,9 +9,10 @@
 // of another release, which a package manager can leave beside this package, holds no candidate.
 const version = '0.4.1';
 
-// The addons that call V8 directly are tied to one Node.js ABI. The Node-API one is not.
+// The addons that call V8 directly are tied to one Node.js ABI. The Node-API ones are not.
 function addonFile(name, modules) {
-  return version + '/' + (name === 'compiler.node' ? name : 'abi' + modules + '/' + name);
+  const abiIndependent = name === 'compiler.node' || name === 'compiler-napi.node';
+  return version + '/' + (abiIndependent ? name : 'abi' + modules + '/' + name);
 }
 
 // The platform package that holds the binaries for a process.
@@ -83,7 +84,20 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
     throw failures[0].error;
   }
 
-  return { openAddon, openPrebuilt };
+  // Opens the full module addon: prefers the V8-validated build for this ABI, and falls back to
+  // the ABI-independent Node-API build when no packaged V8 addon exists for this ABI (or a local
+  // build was left over from another Node.js). A packaged V8 addon that exists and fails to load
+  // is a defect and is reported directly.
+  function openModuleAddon() {
+    try {
+      return openAddon('compiler-module.node');
+    } catch (error) {
+      if (error.code !== 'ERR_DLOPEN_FAILED' || error.addonPackaged) throw error;
+      return openAddon('compiler-napi.node');
+    }
+  }
+
+  return { openAddon, openModuleAddon, openPrebuilt };
 }
 
 const host = createOpener({
@@ -103,4 +117,5 @@ exports.addonFile = addonFile;
 exports.prebuiltPackage = prebuiltPackage;
 exports.createOpener = createOpener;
 exports.openAddon = host.openAddon;
+exports.openModuleAddon = host.openModuleAddon;
 exports.openPrebuilt = host.openPrebuilt;

@@ -6,15 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { addons, targets } from '../scripts/prebuilt-targets.mjs';
+import { abiDependentAddons, abiIndependentAddons, addons, targets } from '../scripts/prebuilt-targets.mjs';
 
 const require = createRequire(import.meta.url);
 const { addonFile, createOpener, prebuiltPackage, version } = require('../src/compiler-addon.cjs');
 const rows = readFileSync(new URL('../verification/pict/compiler-addon-loader.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1).map(row => row.split('\t'));
+const fallbackRows = readFileSync(new URL('../verification/pict/compiler-module-fallback.tsv', import.meta.url), 'utf8')
+  .trimEnd().split(/\r?\n/).slice(1).map(row => row.split('\t'));
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-const addonNames = { Direct: 'compiler.node', Module: 'compiler-module.node', Text: 'compiler-js.node' };
+const addonNames = { Direct: 'compiler.node', Napi: 'compiler-napi.node', Module: 'compiler-module.node', Text: 'compiler-js.node' };
 const platforms = {
   Darwin: { platform: 'darwin', arch: 'arm64', musl: false, holder: '@pulsec/darwin-arm64' },
   LinuxGnu: { platform: 'linux', arch: 'x64', musl: false, holder: '@pulsec/linux-x64-gnu' },
@@ -32,7 +34,7 @@ function host(row, index) {
   const { platform, arch, musl, holder } = platforms[platformName];
   const modules = ['127', '137', '147'][index % 3];
   const name = addonNames[addon];
-  const file = version + '/' + (name === 'compiler.node' ? name : 'abi' + modules + '/' + name);
+  const file = addonFile(name, modules);
   const paths = {
     build: directory + '/../build/' + name,
     beside: directory + '/../../' + holder + '/' + file,
@@ -120,8 +122,56 @@ test('every published target is the package the loader asks for on that system',
 
 test('binaries live under the release, and only the addons that call V8 under an ABI', () => {
   assert.deepEqual(addons.map(name => addonFile(name, '137')),
-    [version + '/compiler.node', version + '/abi137/compiler-module.node', version + '/abi137/compiler-js.node']);
+    [version + '/compiler.node', version + '/compiler-napi.node', version + '/abi137/compiler-module.node', version + '/abi137/compiler-js.node']);
 });
+
+for (const row of fallbackRows) {
+  test('module addon fallback: ' + row.join(' '), () => {
+    const [modLocal, modPkg, napiLocal, napiPkg] = row;
+    const holder = '@pulsec/darwin-arm64';
+    const modBuild = directory + '/../build/compiler-module.node';
+    const modBeside = directory + '/../../' + holder + '/' + addonFile('compiler-module.node', '137');
+    const napiBuild = directory + '/../build/compiler-napi.node';
+    const napiBeside = directory + '/../../' + holder + '/' + addonFile('compiler-napi.node', '137');
+    const states = { [modBuild]: modLocal, [modBeside]: modPkg, [napiBuild]: napiLocal, [napiBeside]: napiPkg };
+    const opener = createOpener({
+      platform: 'darwin', arch: 'arm64', modules: '137', directory,
+      dlopen(addon, path) {
+        if (states[path] !== 'Loads') {
+          throw Object.assign(new Error((states[path] ?? 'Missing') + ' ' + path), { code: 'ERR_DLOPEN_FAILED', at: path });
+        }
+        addon.exports = { path };
+      },
+      resolve(specifier) {
+        throw Object.assign(new Error(specifier), { code: 'MODULE_NOT_FOUND' });
+      },
+      exists: path => (states[path] ?? 'Missing') !== 'Missing',
+      musl: () => false,
+    });
+    if (modLocal === 'Loads') {
+      assert.deepEqual(opener.openModuleAddon(), { path: modBuild });
+    } else if (modPkg === 'Loads') {
+      assert.deepEqual(opener.openModuleAddon(), { path: modBeside });
+    } else if (modPkg === 'Broken' && modLocal !== 'Broken') {
+      // A packaged V8 addon that exists for this release and ABI but fails to load is a defect.
+      assert.throws(() => opener.openModuleAddon(),
+        { code: 'ERR_DLOPEN_FAILED', at: modBeside, addonPath: modBeside, addonPackaged: true });
+    } else if (napiLocal === 'Loads') {
+      assert.deepEqual(opener.openModuleAddon(), { path: napiBuild });
+    } else if (napiPkg === 'Loads') {
+      assert.deepEqual(opener.openModuleAddon(), { path: napiBeside });
+    } else if (napiLocal === 'Broken') {
+      assert.throws(() => opener.openModuleAddon(),
+        { code: 'ERR_DLOPEN_FAILED', at: napiBuild, addonPath: napiBuild, addonPackaged: false });
+    } else if (napiPkg === 'Broken') {
+      assert.throws(() => opener.openModuleAddon(),
+        { code: 'ERR_DLOPEN_FAILED', at: napiBeside, addonPath: napiBeside, addonPackaged: true });
+    } else {
+      assert.throws(() => opener.openModuleAddon(), error =>
+        error.code === 'ERR_DLOPEN_FAILED' && error.at === napiBuild && !('addonPath' in error));
+    }
+  });
+}
 
 test('the loaders name the release of the package they ship in', () => {
   assert.equal(version, manifest.version);
@@ -319,7 +369,11 @@ test('a build from source is used whole, whatever platform package is installed'
   place('node_modules/' + hostPackage, version);
   mkdirSync(join(main, 'build'));
   for (const name of addons) cpSync(join(root, 'build', name), join(main, 'build', name));
-  assert.deepEqual(report(), { outcomes: native, addons: addons.map(name => 'node_modules/pulsec/build/' + name).sort() });
+  // On a supported ABI, compiler-napi.node is not opened when compiler-module.node loads.
+  assert.deepEqual(report(), {
+    outcomes: native,
+    addons: ['compiler.node', ...abiDependentAddons].map(name => 'node_modules/pulsec/build/' + name).sort(),
+  });
 });
 
 test('the entry and the router open the same platform package', { skip: !built || musl }, t => {
@@ -353,7 +407,7 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   skip: !built,
 }, t => {
   const packaged = layout(t);
-  packaged.place('node_modules/' + hostPackage, version, { broken: name => name !== 'compiler.node' });
+  packaged.place('node_modules/' + hostPackage, version, { broken: name => !abiIndependentAddons.includes(name) });
   const typed = 'import { x } from "./x.js";\nexport function f(a: number) { return <i>{a + x}</i>; }\n';
   const thrown = run(packaged.main, `
     import assert from 'node:assert/strict';
@@ -366,8 +420,8 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
 
   const local = layout(t);
   mkdirSync(join(local.main, 'build'));
-  cpSync(join(root, 'build/compiler.node'), join(local.main, 'build/compiler.node'));
-  for (const name of addons.slice(1)) writeFileSync(join(local.main, 'build', name), 'not an addon');
+  for (const name of abiIndependentAddons) cpSync(join(root, 'build', name), join(local.main, 'build', name));
+  for (const name of abiDependentAddons) writeFileSync(join(local.main, 'build', name), 'not an addon');
   const tolerated = run(local.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
@@ -375,6 +429,64 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
     assert.equal(typeof compile(${JSON.stringify(typed)}, { file: 'a.tsx', module: 'cjs' }), 'object');
   `);
   assert.equal(tolerated.status, 0, tolerated.stderr);
+});
+
+test('the ABI-independent Node-API module addon loads regardless of process.versions.modules', { skip: !built }, () => {
+  const result = spawnSync(process.execPath, ['-e', `
+    const versions = process.versions;
+    for (const modules of ['157', '167', '999', '', undefined]) {
+      Object.defineProperty(process, 'versions', { value: { ...versions, modules }, configurable: true });
+      const addon = { exports: {} };
+      process.dlopen(addon, ${JSON.stringify(join(root, 'build/compiler-napi.node'))});
+      if (typeof addon.exports.emitTypeScript !== 'function' ||
+          typeof addon.exports.emitDeclarationNative !== 'function' ||
+          typeof addon.exports.emitDeclarationsBatchSync !== 'function' ||
+          typeof addon.exports.emitDeclarationsBatchAsync !== 'function') {
+        throw new Error('missing exports on ABI ' + String(modules));
+      }
+    }
+    console.log('ok');
+  `], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.stdout.trim(), 'ok', result.stderr);
+});
+
+test('a platform package without the running ABI runs natively via compiler-napi.node', { skip: !built }, t => {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-future-abi-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const main = join(base, 'node_modules/pulsec');
+  const platform = join(base, 'node_modules', hostPackage);
+  mkdirSync(join(platform, version), { recursive: true });
+  mkdirSync(main, { recursive: true });
+  cpSync(join(root, 'src'), join(main, 'src'), { recursive: true });
+  cpSync(join(root, 'package.json'), join(main, 'package.json'));
+  writeFileSync(join(platform, 'package.json'), JSON.stringify({ name: hostPackage, version }));
+  // Only the ABI-independent addons exist (simulating Node.js 28 / ABI 157 before V8 prebuilts exist).
+  for (const name of abiIndependentAddons) {
+    cpSync(join(root, 'build', name), join(platform, version, name));
+  }
+  const result = run(main, `
+    import assert from 'node:assert/strict';
+    import { realpathSync } from 'node:fs';
+    import { compile, emitDeclaration } from './src/compiler.mjs';
+    import { emitDeclarations, emitDeclarationsSync } from './src/dts.mjs';
+    assert.equal(compile('export const answer: number = 42;\\n').backend, 'pulse');
+    assert.equal(compile('import { x } from "./x.js";\\nexport const n: number = x;\\n', { file: 'a.mts' }).backend, 'pulse');
+    assert.equal(compile('export const View = () => <i/>;\\n', { file: 'a.tsx' }).backend, 'pulse');
+    assert.equal(compile('export enum State { Ready }\\n', { file: 'a.ts', module: 'cjs' }).backend, 'pulse');
+    const mapped = compile('export const answer: number = 42;\\n', { file: 'a.mts', sourceMap: true });
+    assert.equal(mapped.backend, 'pulse');
+    assert.ok(mapped.sourceMap.mappings);
+    assert.equal(compile(Buffer.from('export const answer = 42;\\n'), { file: 'a.mjs' }).backend, 'javascript');
+    assert.equal(emitDeclaration('export const version: string = "0.1.0";\\n', { file: 'version.ts' }).backend, 'native');
+    assert.equal(emitDeclarationsSync([{ file: 'a.ts', source: 'export const x: number = 1;\\n' }])[0].backend, 'native');
+    assert.equal((await emitDeclarations([{ file: 'a.ts', source: 'export const x: number = 1;\\n' }]))[0].backend, 'native');
+    const loaded = process.report.getReport().sharedObjects
+      .filter(p => p.endsWith('.node'))
+      .map(p => realpathSync(p).replaceAll('\\\\', '/').split('/').at(-1))
+      .sort();
+    assert.deepEqual(loaded, ['compiler-napi.node', 'compiler.node']);
+  `);
+  assert.equal(result.status, 0, result.stderr);
 });
 
 // A package built by scripts/build-prebuilt.mjs holds the full parser for the other ABIs as well.

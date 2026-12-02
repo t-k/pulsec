@@ -10,7 +10,7 @@ test('native calls do not initialize the general compatibility emitter', () => {
     let nativeResolutions = 0;
     registerHooks({ resolve(specifier, context, next) {
       if (specifier === './compiler-compat.cjs') compatibilityLoads++;
-      if (/compiler(?:-module)?\\.node$/.test(specifier)) nativeResolutions++;
+      if (/compiler(?:-(?:module|napi))?\\.node$/.test(specifier)) nativeResolutions++;
       return next(specifier, context);
     } });
     const { compile } = await import('./src/compiler.mjs');
@@ -46,16 +46,16 @@ test('missing native compiler binaries still use the regular resolver and compat
     import { registerHooks } from 'node:module';
     const dlopen = process.dlopen;
     process.dlopen = (module, filename, ...flags) => {
-      if (/compiler(?:-module)?\\.node$/.test(filename)) {
+      if (/compiler(?:-(?:module|napi))?\\.node$/.test(filename)) {
         throw Object.assign(new Error('missing native binary'), { code: 'ERR_DLOPEN_FAILED' });
       }
       return dlopen(module, filename, ...flags);
     };
     // The loader tells a missing binary from one that fails to load by the file's presence.
     const exists = fs.existsSync;
-    fs.existsSync = path => !/compiler(?:-module)?\\.node$/.test(path) && exists(path);
+    fs.existsSync = path => !/compiler(?:-(?:module|napi))?\\.node$/.test(path) && exists(path);
     registerHooks({ resolve(specifier, context, next) {
-      if (/compiler(?:-module)?\\.node$/.test(specifier)) {
+      if (/compiler(?:-(?:module|napi))?\\.node$/.test(specifier)) {
         throw Object.assign(new Error(specifier), { code: 'MODULE_NOT_FOUND' });
       }
       return next(specifier, context);

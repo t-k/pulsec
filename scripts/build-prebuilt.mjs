@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, 
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { addons, nodeAbis, packageFiles, packageManifest, packageName, targets } from './prebuilt-targets.mjs';
+import { abiDependentAddons, abiIndependentAddons, addons, nodeAbis, packageFiles, packageManifest, packageName, targets } from './prebuilt-targets.mjs';
 
 const { values } = parseArgs({ options: {
   // The directory that receives one directory per target.
@@ -141,17 +141,21 @@ try {
   if (process.platform === 'darwin') environment.MACOSX_DEPLOYMENT_TARGET = macosMinimum;
   for (const [index, abi] of nodeAbis.entries()) {
     const built = resolve(staging, '.abi' + abi.modules);
-    run(process.execPath, [resolve(root, 'scripts/build-compiler.mjs'), '--out', built], {
+    const buildArgs = [resolve(root, 'scripts/build-compiler.mjs'), '--out', built, ...(index > 0 ? ['--abi-only'] : [])];
+    run(process.execPath, buildArgs, {
       cwd: root, env: { ...environment, PULSEC_NODE_INCLUDE: await nodeHeaders(abi),
         ...(process.platform === 'win32' ? { PULSEC_NODE_LIB: await nodeLibrary(abi) } : {}) },
     });
     // The build leaves the V8 addon out when its compilation fails. A package without it is incomplete.
-    for (const name of addons) {
+    const expected = index === 0 ? addons : abiDependentAddons;
+    for (const name of expected) {
       if (!existsSync(resolve(built, name))) throw new Error(`${name} was not built for ABI ${abi.modules}`);
     }
     mkdirSync(resolve(binaries, 'abi' + abi.modules), { recursive: true });
-    if (index === 0) renameSync(resolve(built, 'compiler.node'), resolve(binaries, 'compiler.node'));
-    for (const name of addons.slice(1)) renameSync(resolve(built, name), resolve(binaries, 'abi' + abi.modules, name));
+    if (index === 0) {
+      for (const name of abiIndependentAddons) renameSync(resolve(built, name), resolve(binaries, name));
+    }
+    for (const name of abiDependentAddons) renameSync(resolve(built, name), resolve(binaries, 'abi' + abi.modules, name));
     rmSync(built, { recursive: true, force: true });
   }
   writeFileSync(resolve(staging, 'package.json'), JSON.stringify(packageManifest(target, manifest), null, 2) + '\n');
@@ -169,7 +173,8 @@ Install \`pulsec\`; it selects this package on a matching system.
   if (defects.length) throw new Error(defects.join('\n'));
   // Loading is the one check that needs no other Node.js release: every addon this process can run must open.
   const loadable = nodeAbis.some(abi => abi.modules === process.versions.modules) ?
-    packageFiles(manifest.version, [{ modules: process.versions.modules }]) : [manifest.version + '/compiler.node'];
+    packageFiles(manifest.version, [{ modules: process.versions.modules }]) :
+    abiIndependentAddons.map(name => manifest.version + '/' + name);
   const opened = spawnSync(process.execPath, ['-e', `
     for (const file of ${JSON.stringify(loadable)}) {
       const addon = { exports: {} };

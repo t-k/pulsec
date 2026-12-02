@@ -25,8 +25,10 @@ function nativeAddon(name) {
     // No platform package of this release beside this package, or none for this libc or ABI.
   }
   try {
-    // The rarer layouts (musl, a hoisted platform package) are worth a second file only here.
-    return require('./compiler-addon.cjs').openAddon(name);
+    // The rarer layouts (musl, a hoisted platform package, or an ABI-independent N-API fallback)
+    // are worth a second file only here.
+    const loader = require('./compiler-addon.cjs');
+    return name === 'compiler-module.node' ? loader.openModuleAddon() : loader.openAddon(name);
   } catch {
     // The router reports a missing or incompatible addon.
     return unavailable;

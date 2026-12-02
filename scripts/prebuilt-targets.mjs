@@ -31,7 +31,9 @@ export const targets = [
   { name: 'win32-x64-msvc', os: 'win32', cpu: 'x64' },
 ];
 
-export const addons = ['compiler.node', 'compiler-module.node', 'compiler-js.node'];
+export const abiIndependentAddons = ['compiler.node', 'compiler-napi.node'];
+export const abiDependentAddons = ['compiler-module.node', 'compiler-js.node'];
+export const addons = [...abiIndependentAddons, ...abiDependentAddons];
 
 export function packageName(target) {
   return '@pulsec/' + target.name;
@@ -40,9 +42,9 @@ export function packageName(target) {
 // The binaries a complete platform package holds, relative to its root. They sit under the release
 // so that the loader of another release finds nothing here (src/compiler-addon.cjs).
 export function packageFiles(version, abis = nodeAbis) {
-  const files = [version + '/compiler.node'];
+  const files = abiIndependentAddons.map(name => version + '/' + name);
   for (const { modules } of abis) {
-    files.push(version + '/abi' + modules + '/compiler-module.node', version + '/abi' + modules + '/compiler-js.node');
+    for (const name of abiDependentAddons) files.push(version + '/abi' + modules + '/' + name);
   }
   return files;
 }

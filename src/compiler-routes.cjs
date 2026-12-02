@@ -5,7 +5,8 @@ let types;
 let _nodeTransformSupported;
 function optionalAddon(name, allowIncompatible = false) {
   try {
-    return require('./compiler-addon.cjs').openAddon(name);
+    const loader = require('./compiler-addon.cjs');
+    return name === 'compiler-module.node' ? loader.openModuleAddon() : loader.openAddon(name);
   } catch (error) {
     if (error.code !== 'ERR_DLOPEN_FAILED') throw error;
     // A binary that is installed and does not load is reported. The caller can do without a local

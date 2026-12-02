@@ -23,7 +23,7 @@ let nativeEmitFn;
 function loadNativeEmit() {
   if (nativeEmitFn !== undefined) return nativeEmitFn;
   try {
-    const addon = require('./compiler-addon.cjs').openAddon('compiler-module.node');
+    const addon = require('./compiler-addon.cjs').openModuleAddon();
     nativeEmitFn = typeof addon?.emitDeclarationNative === 'function' ? addon.emitDeclarationNative : null;
   } catch {
     nativeEmitFn = null;

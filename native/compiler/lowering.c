@@ -1720,6 +1720,7 @@ bool tmt_valid_module_source_latin1(const char *source, size_t size) {
   return tmt_valid_javascript_module_latin1(source, size);
 #endif
 }
+#endif
 
 /*
  * A certified projection contains only bytes the Pulse parse accepted as JavaScript, so the
@@ -3474,7 +3475,6 @@ enum_only:
   if (owned) *owned = true;
   return enums != TMT_ENUMS_ABSENT ? lower_recorded_enums(input, input.source, module, records, false, length, NULL) : NULL;
 }
-#endif
 
 /*
  * The places of legacy decorators in a module: five numbers per record, the kind (50 decorator, 51 class head, 60 the head of a class below module level,
@@ -3496,7 +3496,6 @@ static bool legacy_record(uint32_t kind) {
 /* With all set, every record of the reading is returned: the metadata of the decorators is written from type records too. */
 uint32_t *tmt_legacy_decorator_records(uint8_t *source, uint32_t size, unsigned all, bool jsx, uint32_t *count) {
   *count = 0;
-#ifdef TMT_V8_VALIDATOR
   module_workspace memory;
   fresh_workspace(&memory);
   /* The first region is read whole below, so here it starts empty. */
@@ -3555,10 +3554,6 @@ uint32_t *tmt_legacy_decorator_records(uint8_t *source, uint32_t size, unsigned 
   free(records);
   free(marks);
   return found;
-#else
-  (void)source; (void)size;
-  return NULL;
-#endif
 }
 
 char *tmt_emit_annotated_module_ws(void *ws, uint8_t *source, uint32_t size, tmt_enum_hint enums, bool esm, bool allow_script,
@@ -3573,7 +3568,6 @@ char *tmt_emit_annotated_module_ws(void *ws, uint8_t *source, uint32_t size, tmt
     runs->failed = false;
   }
   *property = TMT_PARAMETER_NONE;
-#ifdef TMT_V8_VALIDATOR
   reusable_workspace *rws = ws;
   module_workspace stack_memory;
   module_workspace *memory = rws ? &rws->memory : &stack_memory;
@@ -3686,18 +3680,6 @@ char *tmt_emit_annotated_module_ws(void *ws, uint8_t *source, uint32_t size, tmt
   free(records);
   free(marks);
   return code;
-#else
-  (void)ws;
-  (void)source;
-  (void)size;
-  (void)enums;
-  (void)esm;
-  (void)allow_script;
-  (void)length;
-  (void)runs;
-  (void)known_first;
-  return NULL;
-#endif
 }
 
 char *tmt_emit_annotated_module(uint8_t *source, uint32_t size, tmt_enum_hint enums, bool esm, bool allow_script,
@@ -3723,7 +3705,6 @@ bool tmt_unbound_export(uint8_t *source, uint32_t size) {
 }
 
 bool tmt_blank_type_only_chunk_ws(void *ws, uint8_t *source, uint32_t size, char *out, bool separate) {
-#ifdef TMT_V8_VALIDATOR
   reusable_workspace *rws = ws;
   module_workspace stack_memory;
   module_workspace *memory = rws ? &rws->memory : &stack_memory;
@@ -3748,14 +3729,6 @@ bool tmt_blank_type_only_chunk_ws(void *ws, uint8_t *source, uint32_t size, char
   if (!rest.ok || rest.at != size) return false;
   if (separate && parsed.count > 0) out[input.output[0].left.first] = ';';
   return true;
-#else
-  (void)ws;
-  (void)source;
-  (void)size;
-  (void)out;
-  (void)separate;
-  return false;
-#endif
 }
 
 bool tmt_plain_script(uint8_t *source, uint32_t size) {
@@ -4034,7 +4007,6 @@ static TmtPulseParser_parser_state capture_jsx(TmtPulseMemory_tape input, bool m
 static bool source_jsx_with_enums(lowering *lower, uint32_t first, uint32_t last,
   uint32_t records, uint32_t *index)
 {
-#ifdef TMT_V8_VALIDATOR
   while (*index < records) {
     const TmtGrammar_candidate event = lower->input.output[*index];
     if (!enum_record(event.original)) {
@@ -4048,10 +4020,6 @@ static bool source_jsx_with_enums(lowering *lower, uint32_t first, uint32_t last
     first = span.last;
     (*index)++;
   }
-#else
-  (void)records;
-  (void)index;
-#endif
   return source_jsx(lower, first, last, 32);
 }
 
@@ -4160,9 +4128,7 @@ static char *render_jsx_module(reusable_workspace *rws, TmtPulseMemory_tape inpu
   size_t elements = 0, expression_begin = records;
   bool spans_sorted = true, exprs_rev_sorted = true;
   const bool preserve = classic == jsx_mode_preserve;
-#ifdef TMT_V8_VALIDATOR
   uint32_t enum_records = 0;
-#endif
   for (uint32_t index = 0; index < records; index++) {
     const uint32_t orig = input.output[index].original;
     if (orig == 0) {
@@ -4174,9 +4140,7 @@ static char *render_jsx_module(reusable_workspace *rws, TmtPulseMemory_tape inpu
       if (expression_begin < records && exprs_rev_sorted && compare_spans(&spans[expression_begin], &cur) > 0) exprs_rev_sorted = false;
       spans[--expression_begin] = cur;
     }
-#ifdef TMT_V8_VALIDATOR
     else if (enum_record(orig)) enum_records = records;
-#endif
   }
   const size_t expression_count = records - expression_begin;
   TmtGrammar_span *expressions = spans + expression_begin;
@@ -4192,10 +4156,10 @@ static char *render_jsx_module(reusable_workspace *rws, TmtPulseMemory_tape inpu
       qsort(expressions, expression_count, sizeof(*spans), compare_spans);
     }
   }
-#ifdef TMT_V8_VALIDATOR
   /* Kept JSX is published only from a certified projection of a TypeScript module, or a validated .jsx module. */
   if (preserve && typescript && !input.capture_types) return NULL;
   if (!typescript) {
+#ifdef TMT_V8_VALIDATOR
     char *code = render_jsx_spans(input, spans, elements, expressions, expression_count, insertion, classic, length, 0, runs);
     if (!code) return NULL;
     if (preserve) {
@@ -4216,6 +4180,7 @@ static char *render_jsx_module(reusable_workspace *rws, TmtPulseMemory_tape inpu
       return code;
     }
     free(code);
+#endif
     return NULL;
   }
   if (input.capture_types) {
@@ -4263,10 +4228,6 @@ static char *render_jsx_module(reusable_workspace *rws, TmtPulseMemory_tape inpu
     }
   }
   if (preserve) return NULL;
-#else
-  if (!typescript || preserve) return NULL;
-  (void)complete;
-#endif
   return render_jsx_spans(input, spans, elements, expressions, expression_count, insertion, classic, length, 0, runs);
 }
 
@@ -4297,8 +4258,8 @@ static char *lower_jsx_module(void *ws, uint8_t *source, uint32_t size, bool typ
     *complete = true;
     return code;
   }
-  input.capture_types = typescript && module;
 #endif
+  input.capture_types = typescript && module;
   if (size < 16 * 1024) {
     TmtPulseParser_parser_state small = capture_jsx(input, module);
     if (small.status != 0 && small.status != 4 && input.capture_types) {

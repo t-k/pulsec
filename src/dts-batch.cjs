@@ -8,7 +8,7 @@ let batchAddon;
 function loadBatchAddon() {
   if (batchAddon !== undefined) return batchAddon;
   try {
-    const addon = require('./compiler-addon.cjs').openAddon('compiler-module.node');
+    const addon = require('./compiler-addon.cjs').openModuleAddon();
     batchAddon = (typeof addon?.emitDeclarationsBatchSync === 'function' &&
                   typeof addon?.emitDeclarationsBatchAsync === 'function')
       ? addon

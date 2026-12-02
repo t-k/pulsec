@@ -10,3 +10,6 @@ Module	LinuxGnu	Missing	Broken	Broken
 Module	Darwin	Broken	Loads	Missing
 Direct	LinuxGnu	Missing	Broken	Missing
 Text	LinuxMusl	Loads	Loads	Loads
+Napi	Darwin	Missing	Loads	Missing
+Napi	Win32	Missing	Missing	Loads
+Napi	LinuxGnu	Missing	Broken	Missing
