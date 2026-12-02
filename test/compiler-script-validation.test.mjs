@@ -25,6 +25,19 @@ test('an invalid script is declined without aborting the process', () => {
       }
     }
     assert.equal(compile(Buffer.from('const n = 42;'), { file: 'valid.js' }).code, '"use strict";\\nconst n = 42;');
+    // Valid scripts containing import/export/await in strings, comments, or property names must succeed natively.
+    for (const src of [
+      'const x = "export";',
+      'const x = "import"; // await',
+      'const o = { export: 1, import: 2, await: 3 };',
+      '"use strict";\\nconst x = "export";',
+    ]) {
+      for (const input of [src, Buffer.from(src)]) {
+        const res = compile(input, { file: 'a.js' });
+        assert.equal(res.backend, 'javascript', src);
+        assert.ok(typeof res.code === 'string' && res.code.includes('use strict'), src);
+      }
+    }
     assert.equal(compile(Buffer.from('with (n) {}'), { file: 'sloppy.js' }).backend, 'typescript');
   `;
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { encoding: 'utf8', timeout: 30000 });
@@ -56,6 +69,19 @@ test('an invalid script is declined without aborting when only the N-API addons 
       }
     }
     assert.equal(compile(Buffer.from('const n = 42;'), { file: 'valid.js' }).code, '"use strict";\\nconst n = 42;');
+    // Valid scripts containing import/export/await in strings, comments, or property names must succeed natively.
+    for (const src of [
+      'const x = "export";',
+      'const x = "import"; // await',
+      'const o = { export: 1, import: 2, await: 3 };',
+      '"use strict";\\nconst x = "export";',
+    ]) {
+      for (const input of [src, Buffer.from(src)]) {
+        const res = compile(input, { file: 'a.js' });
+        assert.equal(res.backend, 'javascript', src);
+        assert.ok(typeof res.code === 'string' && res.code.includes('use strict'), src);
+      }
+    }
     assert.equal(compile(Buffer.from('with (n) {}'), { file: 'sloppy.js' }).backend, 'typescript');
   `;
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { encoding: 'utf8', timeout: 30000 });

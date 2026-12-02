@@ -81,10 +81,13 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
     const { found, failures, local } = tryOpen(name);
     if (found !== undefined) return found;
     // A binary that is there and does not load is a defect to report, not an addon that was never
-    // installed. Its failure carries the path, and whether it came from a platform package: a local
-    // build can be left over from another Node.js, a packaged binary for this release and ABI cannot.
+    // installed. Prefer reporting a packaged binary's failure over a stale local build's failure
+    // so a broken package binary is never hidden by a leftover local build from another Node.js.
     for (const { path, error } of failures) {
-      if (exists(path)) throw Object.assign(error, { addonPath: path, addonPackaged: path !== local });
+      if (path !== local && exists(path)) throw Object.assign(error, { addonPath: path, addonPackaged: true });
+    }
+    for (const { path, error } of failures) {
+      if (exists(path)) throw Object.assign(error, { addonPath: path, addonPackaged: false });
     }
     throw failures[0].error;
   }
@@ -92,16 +95,14 @@ function createOpener({ platform, arch, modules, directory, dlopen, resolve, exi
   // Opens the full module addon: prefers the V8-validated build for this ABI, and falls back to
   // the ABI-independent Node-API build when no packaged V8 addon exists for this ABI (or a local
   // build was left over from another Node.js). A packaged V8 addon that exists and fails to load
-  // is a defect and is reported directly, even if a stale local build also failed earlier.
+  // is a defect and is reported directly.
   function openModuleAddon() {
-    const { found, failures, local } = tryOpen('compiler-module.node');
-    if (found !== undefined) return found;
-    for (const { path, error } of failures) {
-      if (path !== local && exists(path)) {
-        throw Object.assign(error, { addonPath: path, addonPackaged: true });
-      }
+    try {
+      return openAddon('compiler-module.node');
+    } catch (error) {
+      if (error.code !== 'ERR_DLOPEN_FAILED' || error.addonPackaged) throw error;
+      return openAddon('compiler-napi.node');
     }
-    return openAddon('compiler-napi.node');
   }
 
   return { openAddon, openModuleAddon, openPrebuilt };

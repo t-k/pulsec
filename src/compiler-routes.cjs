@@ -850,23 +850,28 @@ function hasModuleMarker(addon, code, bytes = Buffer.from(code)) {
     (code.includes('\u2002') && addon.moduleMarker(Buffer.from(code.replaceAll('\u2002', ' ')), false));
 }
 
-function isUseStrictDirective(source, at) {
+function useStrictDirectiveEnd(source, at) {
   const m = /(["'])use strict\1[ \t]*/y;
   m.lastIndex = at;
-  if (!m.test(source)) return false;
+  if (!m.test(source)) return -1;
   const end = m.lastIndex;
-  if (end >= source.length || source[end] === ';') return true;
-  if (source[end] !== '\r' && source[end] !== '\n' && source[end] !== '\u2028' && source[end] !== '\u2029') return false;
+  if (end >= source.length) return end;
+  if (source[end] === ';') return end + 1;
+  if (source[end] !== '\r' && source[end] !== '\n' && source[end] !== '\u2028' && source[end] !== '\u2029') return -1;
   // Without `;`, a line break only terminates the directive via ASI when the next token does NOT continue an expression.
   const nextTrivia = /(?:\s+|\/\/[^\r\n\u2028\u2029]*|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*/y;
   nextTrivia.lastIndex = end;
   nextTrivia.exec(source);
   const next = source[nextTrivia.lastIndex];
-  if (next === undefined) return true;
-  if ((next === '+' || next === '-') && source[nextTrivia.lastIndex + 1] === next) return true;
-  if ('[(`+-/.?&|*^=<>,'.includes(next)) return false;
-  if (/^(?:in|instanceof)\b/.test(source.slice(nextTrivia.lastIndex, nextTrivia.lastIndex + 12))) return false;
-  return true;
+  if (next === undefined) return end;
+  if ((next === '+' || next === '-') && source[nextTrivia.lastIndex + 1] === next) return end;
+  if ('[(`+-/.?&|*^=<>,'.includes(next)) return -1;
+  if (/^(?:in|instanceof)\b/.test(source.slice(nextTrivia.lastIndex, nextTrivia.lastIndex + 12))) return -1;
+  return end;
+}
+
+function isUseStrictDirective(source, at) {
+  return useStrictDirectiveEnd(source, at) >= 0;
 }
 
 // wellFormedDirectives: the caller has seen that leading triple-slash comments are notes or well-formed
@@ -880,19 +885,23 @@ function strictScript(source, file, wellFormedDirectives = false) {
   trivia.exec(source);
   if (!wellFormedDirectives && source.slice(0, trivia.lastIndex).includes('///')) return null;
   const first = source[trivia.lastIndex];
-  const strict = isUseStrictDirective(source, trivia.lastIndex);
+  const strictEnd = useStrictDirectiveEnd(source, trivia.lastIndex);
+  const strict = strictEnd >= 0;
   if ((first === '"' || first === "'") && !strict) return null;
   const code = strict ? source : source.slice(0, hashbang) + '"use strict";\n' + source.slice(hashbang);
   // Node can abort while decorating a syntax error from vm.Script. The addon asks V8 directly.
   const valid = javascriptValidators().validScript;
   if (valid) return valid(code) ? code : decoratedScript(code);
-  // Without the V8 addon, never call vm.Script: validate simple strict scripts natively and
-  // let TypeScript handle everything else so invalid syntax can never abort the process.
-  if (!/\b(?:import|export|await)\b/.test(code)) {
-    const emit = loadModuleAddon()?.emitJavaScriptModule;
-    if (emit !== undefined && emit(Buffer.from(code + '\nexport {};'), true) !== undefined) return code;
+  // Without the V8 addon, never call vm.Script: validate the script body with the certified Pulse
+  // script parser (which properly lexes strings, comments, and property names) and let TypeScript
+  // handle everything else so invalid syntax can never abort the process.
+  const mod = loadModuleAddon();
+  if (mod?.plainScript !== undefined) {
+    const body = strict ? source.slice(strictEnd) : source.slice(hashbang);
+    const bytes = Buffer.from(body);
+    if (mod.plainScript(bytes) || (strict && mod.triviaOnly?.(bytes))) return code;
   }
-  return null;
+  return decoratedScript(code);
 }
 
 // V8 does not parse decorators and accessor fields yet, so it refuses a script that holds one. The certified parse reads

@@ -73,7 +73,7 @@ for (const [index, row] of rows.entries()) {
   test('addon lookup: ' + row.join(' '), () => {
     const { name, paths, states, opened, opener, platform, libcAsked } = host(row, index);
     const source = order.find(place => states[place] === 'Loads');
-    const broken = order.find(place => states[place] === 'Broken');
+    const broken = ['beside', 'hoisted', 'build'].find(place => states[place] === 'Broken');
     if (source !== undefined) {
       assert.deepEqual(opener.openAddon(name), { path: paths[source] });
     } else if (broken !== undefined) {
@@ -161,12 +161,12 @@ for (const row of fallbackRows) {
       assert.deepEqual(opener.openModuleAddon(), { path: napiBuild });
     } else if (napiPkg === 'Loads') {
       assert.deepEqual(opener.openModuleAddon(), { path: napiBeside });
-    } else if (napiLocal === 'Broken') {
-      assert.throws(() => opener.openModuleAddon(),
-        { code: 'ERR_DLOPEN_FAILED', at: napiBuild, addonPath: napiBuild, addonPackaged: false });
     } else if (napiPkg === 'Broken') {
       assert.throws(() => opener.openModuleAddon(),
         { code: 'ERR_DLOPEN_FAILED', at: napiBeside, addonPath: napiBeside, addonPackaged: true });
+    } else if (napiLocal === 'Broken') {
+      assert.throws(() => opener.openModuleAddon(),
+        { code: 'ERR_DLOPEN_FAILED', at: napiBuild, addonPath: napiBuild, addonPackaged: false });
     } else {
       assert.throws(() => opener.openModuleAddon(), error =>
         error.code === 'ERR_DLOPEN_FAILED' && error.at === napiBuild && !('addonPath' in error));
@@ -446,9 +446,11 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
   `);
   assert.equal(bothThrown.status, 0, bothThrown.stderr);
 
-  // A broken packaged compiler-js.node is reported from the public entry even if compiler-napi.node is loadable.
+  // A broken packaged compiler-js.node is reported from the public entry even if a stale local build exists too.
   const brokenText = layout(t);
   brokenText.place('node_modules/' + hostPackage, version, { broken: name => name === 'compiler-js.node' });
+  mkdirSync(join(brokenText.main, 'build'));
+  writeFileSync(join(brokenText.main, 'build/compiler-js.node'), 'not an addon');
   const textThrown = run(brokenText.main, `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
@@ -457,6 +459,24 @@ test('a packaged V8 addon that does not load is reported, while a local one of a
       error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-js.node'));
   `);
   assert.equal(textThrown.status, 0, textThrown.stderr);
+
+  // A broken packaged compiler-napi.node is reported when V8 addons are absent even if a stale local build exists.
+  const brokenNapi = layout(t);
+  const napiPkgDir = join(brokenNapi.base, 'node_modules', hostPackage);
+  mkdirSync(join(napiPkgDir, version), { recursive: true });
+  writeFileSync(join(napiPkgDir, 'package.json'), JSON.stringify({ name: hostPackage, version }));
+  cpSync(join(root, 'build/compiler.node'), join(napiPkgDir, version, 'compiler.node'));
+  writeFileSync(join(napiPkgDir, version, 'compiler-napi.node'), 'not an addon');
+  mkdirSync(join(brokenNapi.main, 'build'));
+  writeFileSync(join(brokenNapi.main, 'build/compiler-napi.node'), 'not an addon');
+  const napiThrown = run(brokenNapi.main, `
+    import assert from 'node:assert/strict';
+    import { createRequire } from 'node:module';
+    const { compile } = createRequire(import.meta.url)('./src/compiler.cjs');
+    assert.throws(() => compile('export const answer: number = 42;\\n', { file: 'a.ts' }), error =>
+      error.code === 'ERR_DLOPEN_FAILED' && error.addonPackaged === true && error.addonPath.endsWith('compiler-napi.node'));
+  `);
+  assert.equal(napiThrown.status, 0, napiThrown.stderr);
 });
 
 test('the ABI-independent Node-API module addon loads regardless of process.versions.modules', { skip: !built }, () => {
