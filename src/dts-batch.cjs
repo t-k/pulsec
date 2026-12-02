@@ -32,7 +32,7 @@ function normalizeConcurrency(options, count) {
   return Math.max(1, Math.min(32, c, Math.max(1, count)));
 }
 
-function validateAndPrepare(entries) {
+function validateAndPrepare(entries, snapshotAllBytes) {
   if (!Array.isArray(entries)) {
     throw new TypeError('Expected an array of { file, source } entries');
   }
@@ -66,8 +66,8 @@ function validateAndPrepare(entries) {
         diagnostics: [{ file, code: 'INVALID_ENCODING', severity: 'error', message: 'Input contains lone surrogates', start: 0, end: 0 }],
       };
       stableSources[i] = '';
-    } else if (isBytes && utilTypes.isSharedArrayBuffer(input.buffer)) {
-      // Snapshot SharedArrayBuffer once at the boundary to eliminate TOCTOU.
+    } else if (isBytes && (snapshotAllBytes || utilTypes.isSharedArrayBuffer(input.buffer))) {
+      // Snapshot byte views once at the boundary to eliminate TOCTOU across async workers / fallback.
       stableSources[i] = Uint8Array.from(input);
     } else {
       stableSources[i] = input;
@@ -119,7 +119,7 @@ function finalizeResults(rawResults, prepared) {
 }
 
 function emitDeclarationsSync(entries, options) {
-  const prepared = validateAndPrepare(entries);
+  const prepared = validateAndPrepare(entries, false);
   const n = prepared.files.length;
   const concurrency = normalizeConcurrency(options, n);
   if (n === 0) return [];
@@ -134,7 +134,7 @@ function emitDeclarationsSync(entries, options) {
 }
 
 async function emitDeclarations(entries, options) {
-  const prepared = validateAndPrepare(entries);
+  const prepared = validateAndPrepare(entries, true);
   const n = prepared.files.length;
   const concurrency = normalizeConcurrency(options, n);
   if (n === 0) return [];

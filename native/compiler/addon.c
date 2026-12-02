@@ -1408,11 +1408,21 @@ static void dts_batch_complete(napi_env env, napi_status status, void *data) {
   if (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, &result)) {
     napi_resolve_deferred(env, ctx->deferred, result);
   } else {
-    napi_value msg, err;
-    if (napi_create_string_utf8(env, "Native batch declaration emission failed", NAPI_AUTO_LENGTH, &msg) == napi_ok &&
-        napi_create_error(env, NULL, msg, &err) == napi_ok) {
-      napi_reject_deferred(env, ctx->deferred, err);
+    napi_value err = NULL;
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+      napi_get_and_clear_last_exception(env, &err);
     }
+    if (!err) {
+      napi_value msg;
+      if (napi_create_string_utf8(env, "Native batch declaration emission failed", NAPI_AUTO_LENGTH, &msg) == napi_ok) {
+        napi_create_error(env, NULL, msg, &err);
+      }
+    }
+    if (!err) {
+      napi_get_undefined(env, &err);
+    }
+    napi_reject_deferred(env, ctx->deferred, err);
   }
   tmt_dts_batch_free_items(ctx->items, ctx->count);
   free(ctx->items);
@@ -1435,20 +1445,32 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
     free(ctx);
     goto error;
   }
-  if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok ||
-      napi_create_string_utf8(env, "pulsec.emitDeclarationsBatch", NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
+  if (napi_create_string_utf8(env, "pulsec.emitDeclarationsBatch", NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
       napi_create_async_work(env, NULL, work_name, dts_batch_execute, dts_batch_complete, ctx, &ctx->work) != napi_ok) {
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
     free(ctx);
     goto error;
   }
-  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
+  if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
     napi_delete_async_work(env, ctx->work);
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
     free(ctx);
     goto error;
+  }
+  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
+    napi_value msg, err = NULL;
+    if (napi_create_string_utf8(env, "Failed to queue native batch work", NAPI_AUTO_LENGTH, &msg) == napi_ok) {
+      napi_create_error(env, NULL, msg, &err);
+    }
+    if (!err) napi_get_undefined(env, &err);
+    napi_reject_deferred(env, ctx->deferred, err);
+    napi_delete_async_work(env, ctx->work);
+    tmt_dts_batch_free_items(ctx->items, ctx->count);
+    free(ctx->items);
+    free(ctx);
+    return promise;
   }
   return promise;
 error:

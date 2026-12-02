@@ -80,3 +80,14 @@ test('emitDeclarations validates bad arguments', async () => {
   assert.throws(() => emitDeclarationsSync([], { concurrency: 0 }), TypeError);
   await assert.rejects(() => emitDeclarations([], { concurrency: -1 }), TypeError);
 });
+
+test('emitDeclarations snapshots mutable Buffer inputs at call time (no async TOCTOU)', async () => {
+  const buf = Buffer.from('export interface Old { v: number; }\n');
+  const promise = emitDeclarations([{ file: 'snap.tsx', source: buf }], { concurrency: 2 });
+  // Mutate the caller's Buffer immediately after invoking async emitDeclarations.
+  buf.write('export interface New { v: number; }\n');
+  const [res] = await promise;
+  assert.equal(res.diagnostics.length, 0);
+  assert.match(res.code, /interface Old/);
+  assert.doesNotMatch(res.code, /interface New/);
+});

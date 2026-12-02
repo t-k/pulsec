@@ -30,14 +30,15 @@ function resolveModuleSpec(fromFile, spec, fileMap) {
     candidates.push(`${base}/index.ts`, `${base}/index.mts`, `${base}/index.cts`, `${base}/index.tsx`);
   };
 
-  // Support TS ESM extension mapping: `./foo.js` -> `./foo.ts`, `.mjs` -> `.mts`, `.cjs` -> `.cts`.
-  if (/\.(?:[cm]?js|jsx)$/i.test(joined)) {
-    const mapped = joined
-      .replace(/\.mjs$/i, '.mts')
-      .replace(/\.cjs$/i, '.cts')
-      .replace(/\.jsx$/i, '.tsx')
-      .replace(/\.js$/i, '.ts');
-    candidates.push(mapped);
+  // Support TS ESM extension mapping: `./foo.js` -> `./foo.ts` / `./foo.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`.
+  if (/\.mjs$/i.test(joined)) {
+    candidates.push(joined.replace(/\.mjs$/i, '.mts'));
+  } else if (/\.cjs$/i.test(joined)) {
+    candidates.push(joined.replace(/\.cjs$/i, '.cts'));
+  } else if (/\.jsx$/i.test(joined)) {
+    candidates.push(joined.replace(/\.jsx$/i, '.tsx'));
+  } else if (/\.js$/i.test(joined)) {
+    candidates.push(joined.replace(/\.js$/i, '.ts'), joined.replace(/\.js$/i, '.tsx'));
   }
   addExtCandidates(joined);
 
@@ -59,13 +60,57 @@ function resolveModuleSpec(fromFile, spec, fileMap) {
 }
 
 function readSource(filePath, fileMap) {
-  if (fileMap) {
-    return fileMap[filePath];
-  }
+  if (fileMap) return fileMap[filePath];
   return fs.readFileSync(filePath);
 }
 
-// Fast lexical scan of top-level import/export module specifiers from raw TS source for graph discovery.
+function isIdStartChar(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isIdPartChar(c) {
+  return isIdStartChar(c) || (c >= 48 && c <= 57);
+}
+
+function skipWsAndComments(text, pos) {
+  const len = text.length;
+  while (pos < len) {
+    const c = text[pos];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { pos++; continue; }
+    if (c === '/' && text[pos + 1] === '/') {
+      pos += 2;
+      while (pos < len && text[pos] !== '\n' && text[pos] !== '\r') pos++;
+      continue;
+    }
+    if (c === '/' && text[pos + 1] === '*') {
+      const end = text.indexOf('*/', pos + 2);
+      pos = end < 0 ? len : end + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function readQuotedString(text, pos) {
+  const len = text.length;
+  const q = text[pos];
+  if (q !== '"' && q !== "'") return null;
+  let i = pos + 1;
+  while (i < len && text[i] !== q) {
+    if (text[i] === '\\') i += 2;
+    else if (text[i] === '\n' || text[i] === '\r') return null;
+    else i++;
+  }
+  if (i >= len) return null;
+  return { value: text.slice(pos + 1, i), end: i + 1 };
+}
+
+// Syntactically extracts relative module specifiers from:
+// - `import ... from "./spec"` / `import "./spec"`
+// - `export ... from "./spec"` (including multiline `export *\n from "./spec"`)
+// - `import("./spec")` type queries
+// Does NOT capture string values in variable initializers like `export const path: string = "./d";`.
 function extractRelativeSpecifiers(sourceText) {
   const specs = [];
   const len = sourceText.length;
@@ -87,12 +132,8 @@ function extractRelativeSpecifiers(sourceText) {
       continue;
     }
     if (c === '"' || c === "'") {
-      i++;
-      while (i < len && sourceText[i] !== c) {
-        if (sourceText[i] === '\\') i += 2;
-        else i++;
-      }
-      i++;
+      const s = readQuotedString(sourceText, i);
+      i = s ? s.end : i + 1;
       continue;
     }
     if (c === '`') {
@@ -111,41 +152,83 @@ function extractRelativeSpecifiers(sourceText) {
     if (c === '[') { bracketDepth++; i++; continue; }
     if (c === ']') { if (bracketDepth > 0) bracketDepth--; i++; continue; }
 
-    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 &&
-        (sourceText.startsWith('import', i) || sourceText.startsWith('export', i))) {
-      const prev = i > 0 ? sourceText[i - 1] : '';
-      const next = sourceText[i + 6] || '';
-      if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next)) {
-        // Scan to statement end `;` or newline-terminated `from "..."`
-        let j = i + 6;
-        let dBrace = 0;
-        while (j < len) {
-          const ch = sourceText[j];
-          if (ch === '{') { dBrace++; j++; continue; }
-          if (ch === '}') { if (dBrace > 0) dBrace--; j++; continue; }
-          if (ch === ';' && dBrace === 0) { j++; break; }
-          if ((ch === '"' || ch === "'") && dBrace === 0) {
-            const q = ch;
-            const sStart = j + 1;
-            j++;
-            while (j < len && sourceText[j] !== q) {
-              if (sourceText[j] === '\\') j += 2;
-              else j++;
-            }
-            const spec = sourceText.slice(sStart, j);
-            if (isRelativeSpec(spec)) specs.push(spec);
-            j++;
-            // Stop scanning this import/export once specifier is captured.
-            while (j < len && sourceText[j] !== ';' && sourceText[j] !== '\n') j++;
-            break;
+    // Inline `import("./spec")` type query anywhere in types
+    if (sourceText.startsWith('import', i) &&
+        (i === 0 || !isIdPartChar(sourceText.charCodeAt(i - 1))) &&
+        !isIdPartChar(sourceText.charCodeAt(i + 6) || 0)) {
+      const afterImp = skipWsAndComments(sourceText, i + 6);
+      if (sourceText[afterImp] === '(') {
+        const argPos = skipWsAndComments(sourceText, afterImp + 1);
+        const q = readQuotedString(sourceText, argPos);
+        if (q) {
+          const closePos = skipWsAndComments(sourceText, q.end);
+          if (sourceText[closePos] === ')' && isRelativeSpec(q.value)) {
+            specs.push(q.value);
           }
-          if (ch === '\n' && dBrace === 0) break;
-          j++;
+          i = closePos + 1;
+          continue;
         }
-        i = j;
-        continue;
       }
     }
+
+    // Top-level `import ...` or `export ... from "..."`
+    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 &&
+        (sourceText.startsWith('import', i) || sourceText.startsWith('export', i)) &&
+        (i === 0 || !isIdPartChar(sourceText.charCodeAt(i - 1))) &&
+        !isIdPartChar(sourceText.charCodeAt(i + 6) || 0)) {
+      const isImport = sourceText[i] === 'i';
+      let j = skipWsAndComments(sourceText, i + 6);
+
+      if (isImport) {
+        // Side-effect import `import "./x";`
+        if (sourceText[j] === '"' || sourceText[j] === "'") {
+          const q = readQuotedString(sourceText, j);
+          if (q && isRelativeSpec(q.value)) specs.push(q.value);
+          i = q ? q.end : j + 1;
+          continue;
+        }
+      } else {
+        // Only `export * ... from "..."` or `export [type] { ... } from "..."` have a module specifier.
+        let p = j;
+        if (sourceText.startsWith('type', p) && !isIdPartChar(sourceText.charCodeAt(p + 4) || 0)) {
+          p = skipWsAndComments(sourceText, p + 4);
+        }
+        if (sourceText[p] !== '{' && sourceText[p] !== '*') {
+          i += 6;
+          continue;
+        }
+      }
+
+      // Scan forward until `from "..."` at depth 0, or `;` / non-re-export token.
+      let dBrace = 0;
+      while (j < len) {
+        j = skipWsAndComments(sourceText, j);
+        if (j >= len) break;
+        const ch = sourceText[j];
+        if (ch === '{') { dBrace++; j++; continue; }
+        if (ch === '}') { if (dBrace > 0) dBrace--; j++; continue; }
+        if (ch === ';' && dBrace === 0) { j++; break; }
+        if (dBrace === 0 && sourceText.startsWith('from', j) &&
+            !isIdPartChar(sourceText.charCodeAt(j + 4) || 0)) {
+          const specPos = skipWsAndComments(sourceText, j + 4);
+          const q = readQuotedString(sourceText, specPos);
+          if (q) {
+            if (isRelativeSpec(q.value)) specs.push(q.value);
+            j = q.end;
+            break;
+          }
+        }
+        if (ch === '"' || ch === "'") {
+          const q = readQuotedString(sourceText, j);
+          j = q ? q.end : j + 1;
+          continue;
+        }
+        j++;
+      }
+      i = j;
+      continue;
+    }
+
     i++;
   }
   return specs;
@@ -158,33 +241,14 @@ function splitDtsStatements(dtsCode) {
   let i = 0;
 
   while (i < len) {
-    while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t' || dtsCode[i] === '\n' || dtsCode[i] === '\r')) i++;
+    i = skipWsAndComments(dtsCode, i);
     if (i >= len) break;
 
     const start = i;
-    // Preserve leading comments attached to statement
-    while (i < len) {
-      if (dtsCode[i] === '/' && dtsCode[i + 1] === '/') {
-        i += 2;
-        while (i < len && dtsCode[i] !== '\n' && dtsCode[i] !== '\r') i++;
-        while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t' || dtsCode[i] === '\n' || dtsCode[i] === '\r')) i++;
-        continue;
-      }
-      if (dtsCode[i] === '/' && dtsCode[i + 1] === '*') {
-        const end = dtsCode.indexOf('*/', i + 2);
-        i = end < 0 ? len : end + 2;
-        while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t' || dtsCode[i] === '\n' || dtsCode[i] === '\r')) i++;
-        continue;
-      }
-      break;
-    }
-    if (i >= len) break;
-
     let brace = 0, paren = 0, bracket = 0;
     let sawBlock = false;
-    // Detect block declarations (`interface`, `class`, `enum`, `namespace`) which end at `}` without `;`.
-    const headSlice = dtsCode.slice(i, i + 64);
-    const isBlockDecl = /^(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:interface|class|enum|namespace)\b/.test(headSlice);
+    const headSlice = dtsCode.slice(i, i + 80);
+    const isBlockDecl = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:interface|class|enum|namespace)\b/.test(headSlice);
 
     while (i < len) {
       const c = dtsCode[i];
@@ -199,12 +263,8 @@ function splitDtsStatements(dtsCode) {
         continue;
       }
       if (c === '"' || c === "'") {
-        i++;
-        while (i < len && dtsCode[i] !== c) {
-          if (dtsCode[i] === '\\') i += 2;
-          else i++;
-        }
-        i++;
+        const s = readQuotedString(dtsCode, i);
+        i = s ? s.end : i + 1;
         continue;
       }
       if (c === '`') {
@@ -225,7 +285,6 @@ function splitDtsStatements(dtsCode) {
         if (brace > 0) brace--;
         if (isBlockDecl && sawBlock && brace === 0 && paren === 0 && bracket === 0) {
           i++;
-          // Consume optional trailing `;` after block
           while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t')) i++;
           if (dtsCode[i] === ';') i++;
           break;
@@ -242,14 +301,28 @@ function splitDtsStatements(dtsCode) {
   return stmts;
 }
 
-// Rewrites identifier references inside a `.d.ts` declaration according to `renameMap` (oldName -> newName),
-// skipping comments, string literals, and member access `.Prop` (while preserving `...Spread`).
-function rewriteIdentifiers(code, renameMap) {
-  if (!renameMap || renameMap.size === 0) return code;
+// Rewrites only the top-level declaration header name (e.g. `declare class Old` -> `declare class New`)
+// and then rewrites symbol references in the remainder without touching property/member keys.
+function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
+  let code = stmt;
+  let scanFrom = 0;
+
+  // Locate and optionally rename the declaration identifier in the header.
+  const hdr = /^((?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+)([A-Za-z_$][\w$]*)/.exec(code);
+  if (hdr && declName && hdr[2] === declName) {
+    const targetName = newDeclName || declName;
+    code = hdr[1] + targetName + code.slice(hdr[0].length);
+    scanFrom = hdr[1].length + targetName.length;
+  }
+
+  if (!refRenameMap || refRenameMap.size === 0) return code;
+
   const len = code.length;
-  let out = '';
-  let lastCopy = 0;
-  let i = 0;
+  let out = code.slice(0, scanFrom);
+  let lastCopy = scanFrom;
+  let i = scanFrom;
+  let braceDepth = 0;
+  let parenDepth = 0;
 
   while (i < len) {
     const c = code.charCodeAt(i);
@@ -267,40 +340,39 @@ function rewriteIdentifiers(code, renameMap) {
       }
     }
     if (c === 34 || c === 39) {
-      const q = c;
-      i++;
-      while (i < len) {
-        const sc = code.charCodeAt(i);
-        if (sc === 92) { i += 2; continue; }
-        if (sc === q) { i++; break; }
-        i++;
-      }
+      const s = readQuotedString(code, i);
+      i = s ? s.end : i + 1;
       continue;
     }
-    const isStart = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
-    if (isStart) {
+    if (c === 123 /* { */) { braceDepth++; i++; continue; }
+    if (c === 125 /* } */) { if (braceDepth > 0) braceDepth--; i++; continue; }
+    if (c === 40 /* ( */) { parenDepth++; i++; continue; }
+    if (c === 41 /* ) */) { if (parenDepth > 0) parenDepth--; i++; continue; }
+
+    if (isIdStartChar(c)) {
       const st = i;
       i++;
-      while (i < len) {
-        const ic = code.charCodeAt(i);
-        if ((ic >= 65 && ic <= 90) || (ic >= 97 && ic <= 122) || (ic >= 48 && ic <= 57) || ic === 95 || ic === 36) {
-          i++;
-        } else {
-          break;
-        }
-      }
+      while (i < len && isIdPartChar(code.charCodeAt(i))) i++;
       const id = code.slice(st, i);
-      const replacement = renameMap.get(id);
+      const replacement = refRenameMap.get(id);
       if (replacement !== undefined) {
         const prevIsDot = st > 0 && code.charCodeAt(st - 1) === 46;
         const prevIsSpread = prevIsDot && st >= 3 && code.charCodeAt(st - 2) === 46 && code.charCodeAt(st - 3) === 46;
-        // Also avoid renaming property keys like `foo: number` inside interfaces/object types.
+
+        // Determine if `id` is a property/parameter/method name (never rename member keys).
         let j = i;
         while (j < len && (code[j] === ' ' || code[j] === '\t')) j++;
-        const nextIsPropColon = (code[j] === ':' || (code[j] === '?' && code[j + 1] === ':')) &&
-          // Don't skip top-level `declare const name: T` or `function f(name: T)` where `prev` is keyword.
-          !/(?:^|[\s{;])(?:const|let|var|class|interface|type|enum|function|namespace|readonly|public|protected|private|static|abstract)\s+$/.test(code.slice(Math.max(0, st - 32), st));
-        if ((!prevIsDot || prevIsSpread) && !nextIsPropColon) {
+        const nextIsColon = code[j] === ':' || (code[j] === '?' && code[j + 1] === ':');
+        const nextIsMethodOpen = code[j] === '(' || code[j] === '<';
+        const beforeSlice = code.slice(Math.max(0, st - 40), st).trimEnd();
+        const lastNonWs = beforeSlice.length > 0 ? beforeSlice[beforeSlice.length - 1] : '';
+        const prevIsMemberMod = /(?:^|[\s{;,])(?:readonly|public|protected|private|static|abstract|get|set)$/.test(beforeSlice);
+        const isMemberKey = (braceDepth > 0 && (nextIsColon || nextIsMethodOpen) &&
+          (lastNonWs === '{' || lastNonWs === ';' || lastNonWs === ',' || prevIsMemberMod));
+        const isParamName = (parenDepth > 0 && nextIsColon &&
+          (lastNonWs === '(' || lastNonWs === ',' || lastNonWs === '.' || prevIsMemberMod));
+
+        if ((!prevIsDot || prevIsSpread) && !isMemberKey && !isParamName) {
           out += code.slice(lastCopy, st) + replacement;
           lastCopy = i;
         }
@@ -309,29 +381,63 @@ function rewriteIdentifiers(code, renameMap) {
     }
     i++;
   }
-  if (lastCopy === 0) return code;
   return out + code.slice(lastCopy);
 }
 
+// Replaces inline `import("./rel").Member` type queries with resolved global symbols.
+function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics) {
+  if (!stmt.includes('import(')) return stmt;
+  return stmt.replace(/import\(\s*(["'])([^"']+)\1\s*\)\.([A-Za-z_$][\w$]*)/g, (full, _q, spec, member) => {
+    if (!isRelativeSpec(spec)) return full;
+    const target = resolveModuleSpec(filePath, spec, fileMap);
+    if (!target) {
+      diagnostics.push({
+        file: filePath,
+        code: 'UNRESOLVED_MODULE',
+        severity: 'error',
+        message: `Cannot resolve relative module "${spec}"`,
+        start: 0,
+        end: 0,
+      });
+      return full;
+    }
+    const resolved = resolveExportFn(target, member);
+    if (!resolved) {
+      diagnostics.push({
+        file: filePath,
+        code: 'UNRESOLVED_EXPORT',
+        severity: 'error',
+        message: `Module "${target}" does not export "${member}"`,
+        start: 0,
+        end: 0,
+      });
+      return full;
+    }
+    return resolved.globalName;
+  });
+}
+
 function stripExportPrefix(stmt, keepDeclare) {
-  let s = stmt.replace(/^export\s+/, '');
+  let s = stmt.replace(/^export\s+(?:default\s+)?/, '');
   if (keepDeclare && /^(?:const|let|var|function|class|abstract\s+class|enum|const\s+enum|namespace)\b/.test(s)) {
     s = `declare ${s}`;
   }
   return s;
 }
 
-function parseDtsModule(filePath, dtsCode, fileMap) {
+function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
   const stmts = splitDtsStatements(dtsCode);
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
-  const internalImports = []; // { target, kind, items?, local? }
+  const internalImports = []; // { target, kind, isType, items?, local? }
   const reExports = [];       // { target, kind: 'named'|'star'|'ns', isType, items?, alias? }
+  const externalReExports = []; // raw `export ... from "bare"` statements
   const localExports = [];    // { local, exported, isType }
-  const decls = [];           // { name, exported, raw, kind }
+  const decls = [];           // { name, exported, isDefault, raw, kind }
+  let hasDefaultExportExpr = null; // e.g. `export default Foo;`
 
   for (const stmt of stmts) {
-    // 1. import statement
-    const impNamed = /^import\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    // 1. import statements
+    const impNamed = /^import\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (impNamed) {
       const isType = !!impNamed[1];
       const spec = impNamed[3];
@@ -339,66 +445,110 @@ function parseDtsModule(filePath, dtsCode, fileMap) {
         const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
         return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
       }).filter(Boolean);
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) internalImports.push({ target: resolved, kind: 'named', isType, items });
-      else externalImports.push({ spec, kind: 'named', isType, items });
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          internalImports.push({ target: resolved, kind: 'named', isType, items });
+        }
+      } else {
+        externalImports.push({ spec, kind: 'named', isType, items });
+      }
       continue;
     }
-    const impNs = /^import\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    const impNs = /^import\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (impNs) {
       const isType = !!impNs[1];
       const local = impNs[2];
       const spec = impNs[3];
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) internalImports.push({ target: resolved, kind: 'ns', isType, local });
-      else externalImports.push({ spec, kind: 'ns', isType, local });
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          internalImports.push({ target: resolved, kind: 'ns', isType, local });
+        }
+      } else {
+        externalImports.push({ spec, kind: 'ns', isType, local });
+      }
       continue;
     }
-    const impDef = /^import\s+(type\s+)?([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    const impDef = /^import\s+(type\s+)?([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (impDef) {
       const isType = !!impDef[1];
       const local = impDef[2];
       const spec = impDef[3];
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) internalImports.push({ target: resolved, kind: 'default', isType, local });
-      else externalImports.push({ spec, kind: 'default', isType, local });
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          internalImports.push({ target: resolved, kind: 'default', isType, local });
+        }
+      } else {
+        externalImports.push({ spec, kind: 'default', isType, local });
+      }
       continue;
     }
 
     // 2. export ... from "..."
-    const expStarNs = /^export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    const expStarNs = /^export\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expStarNs) {
-      const alias = expStarNs[1];
-      const spec = expStarNs[2];
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) reExports.push({ target: resolved, kind: 'ns', alias });
-      else decls.push({ name: null, exported: true, raw: stmt, kind: 'passthrough' });
+      const isType = !!expStarNs[1];
+      const alias = expStarNs[2];
+      const spec = expStarNs[3];
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          reExports.push({ target: resolved, kind: 'ns', isType, alias });
+        }
+      } else {
+        externalReExports.push(stmt);
+      }
       continue;
     }
-    const expStar = /^export\s+\*\s+from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    const expStar = /^export\s+(type\s+)?\*\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expStar) {
-      const spec = expStar[1];
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) reExports.push({ target: resolved, kind: 'star' });
-      else decls.push({ name: null, exported: true, raw: stmt, kind: 'passthrough' });
+      const isType = !!expStar[1];
+      const spec = expStar[2];
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          reExports.push({ target: resolved, kind: 'star', isType });
+        }
+      } else {
+        externalReExports.push(stmt);
+      }
       continue;
     }
-    const expNamedFrom = /^export\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/.exec(stmt);
+    const expNamedFrom = /^export\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expNamedFrom) {
       const isType = !!expNamedFrom[1];
       const spec = expNamedFrom[3];
       const items = expNamedFrom[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
         const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
-        return m ? { isType: !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
+        return m ? { isType: isType || !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
       }).filter(Boolean);
-      const resolved = resolveModuleSpec(filePath, spec, fileMap);
-      if (resolved) reExports.push({ target: resolved, kind: 'named', isType, items });
-      else decls.push({ name: null, exported: true, raw: stmt, kind: 'passthrough' });
+      if (isRelativeSpec(spec)) {
+        const resolved = resolveModuleSpec(filePath, spec, fileMap);
+        if (!resolved) {
+          diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
+        } else {
+          reExports.push({ target: resolved, kind: 'named', isType, items });
+        }
+      } else {
+        externalReExports.push(stmt);
+      }
       continue;
     }
 
     // 3. export { ... }; (local re-export)
-    const expLocal = /^export\s+(type\s+)?\{([^{}]*)\}\s*;?$/.exec(stmt);
+    const expLocal = /^export\s+(type\s+)?\{([^{}]*)\}\s*;?$/s.exec(stmt);
     if (expLocal) {
       const isType = !!expLocal[1];
       const inner = expLocal[2].trim();
@@ -413,101 +563,86 @@ function parseDtsModule(filePath, dtsCode, fileMap) {
       continue;
     }
 
-    // 4. Declaration statement
-    const declMatch = /^(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/.exec(stmt);
+    // 4. `export default Identifier;`
+    const expDefId = /^export\s+default\s+([A-Za-z_$][\w$]*)\s*;?$/.exec(stmt);
+    if (expDefId) {
+      hasDefaultExportExpr = { local: expDefId[1], raw: stmt };
+      continue;
+    }
+
+    // 5. Declaration statement (including `export default interface/class/function ...`)
+    const isDefault = /^export\s+default\s+/.test(stmt);
     const isExported = /^export\s+/.test(stmt);
+    const declMatch = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/.exec(stmt);
     decls.push({
       name: declMatch ? declMatch[2] : null,
       exported: isExported,
+      isDefault,
       raw: stmt,
       kind: declMatch ? declMatch[1] : 'other',
     });
   }
 
-  return { filePath, externalImports, internalImports, reExports, localExports, decls };
+  return { filePath, externalImports, internalImports, reExports, externalReExports, localExports, decls, hasDefaultExportExpr };
 }
 
 function discoverGraph(entry, fileMap) {
   const normalizedEntry = fileMap ? normalizeVirtualPath(entry) : toPosix(path.resolve(entry));
   const visited = new Set();
-  const order = []; // post-order (dependencies before dependents)
+  const order = [];
   const sources = new Map();
+  const diagnostics = [];
 
   function visit(file) {
     if (visited.has(file)) return;
     visited.add(file);
     const raw = readSource(file, fileMap);
     if (raw === undefined) {
-      throw new Error(`Cannot resolve module: ${file}`);
+      diagnostics.push({
+        file,
+        code: 'UNRESOLVED_MODULE',
+        severity: 'error',
+        message: `Cannot read module "${file}"`,
+        start: 0,
+        end: 0,
+      });
+      return;
     }
     sources.set(file, raw);
     const text = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
     const relSpecs = extractRelativeSpecifiers(text);
     for (const spec of relSpecs) {
       const resolved = resolveModuleSpec(file, spec, fileMap);
-      if (resolved) visit(resolved);
+      if (!resolved) {
+        diagnostics.push({
+          file,
+          code: 'UNRESOLVED_MODULE',
+          severity: 'error',
+          message: `Cannot resolve relative module "${spec}"`,
+          start: 0,
+          end: 0,
+        });
+      } else {
+        visit(resolved);
+      }
     }
     order.push(file);
   }
 
   visit(normalizedEntry);
-  return { entry: normalizedEntry, order, sources };
+  return { entry: normalizedEntry, order, sources, diagnostics };
 }
 
 function assembleBundle(entry, order, dtsByFile, fileMap) {
+  const diagnostics = [];
   const modules = new Map();
   for (const file of order) {
-    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap));
+    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap, diagnostics));
   }
+  if (diagnostics.length > 0) return { code: null, diagnostics };
 
-  // 1. Collect & merge external bare imports across all bundled modules.
-  const extNamed = new Map(); // spec -> Map<imported, { local, isType }>
-  const extNs = new Map();    // spec -> { local, isType }
-  const extDef = new Map();   // spec -> { local, isType }
-  const reservedNames = new Set();
-
-  for (const file of order) {
-    const mod = modules.get(file);
-    for (const imp of mod.externalImports) {
-      if (imp.kind === 'named') {
-        let bucket = extNamed.get(imp.spec);
-        if (!bucket) { bucket = new Map(); extNamed.set(imp.spec, bucket); }
-        for (const it of imp.items) {
-          const key = `${it.imported}:${it.local}`;
-          if (!bucket.has(key)) {
-            bucket.set(key, { imported: it.imported, local: it.local, isType: imp.isType || it.isType });
-          } else if (!(imp.isType || it.isType)) {
-            bucket.get(key).isType = false;
-          }
-          reservedNames.add(it.local);
-        }
-      } else if (imp.kind === 'ns') {
-        if (!extNs.has(imp.spec)) extNs.set(imp.spec, { local: imp.local, isType: imp.isType });
-        reservedNames.add(imp.local);
-      } else if (imp.kind === 'default') {
-        if (!extDef.has(imp.spec)) extDef.set(imp.spec, { local: imp.local, isType: imp.isType });
-        reservedNames.add(imp.local);
-      }
-    }
-  }
-
-  // 2. Determine which modules are encapsulated via `export * as ns from './sub'` at entry.
-  const nsTargets = new Map(); // targetFile -> Set<alias>
-  const entryMod = modules.get(entry);
-  for (const re of entryMod.reExports) {
-    if (re.kind === 'ns') {
-      if (!nsTargets.has(re.target)) nsTargets.set(re.target, new Set());
-      nsTargets.get(re.target).add(re.alias);
-    }
-  }
-
-  // 3. Assign globally unique output names to each module's declarations (resolving collisions deterministically).
-  const usedGlobalNames = new Set(reservedNames);
-  const symbolGlobalName = new Map(); // `${file}#${declName}` -> globalName
-  const moduleRenameMap = new Map();  // file -> Map<localName, globalName>
-
-  // First pass: give entry's own exported declarations priority for their original names.
-  const allocateName = (preferred) => {
+  const usedGlobalNames = new Set();
+  const allocateName = preferred => {
     if (!usedGlobalNames.has(preferred)) {
       usedGlobalNames.add(preferred);
       return preferred;
@@ -519,191 +654,414 @@ function assembleBundle(entry, order, dtsByFile, fileMap) {
     return chosen;
   };
 
-  // Reserve entry's direct exports first, then dependencies in deterministic order.
-  const allocOrder = [entry, ...order.filter(f => f !== entry)];
-  for (const file of allocOrder) {
+  const symbolGlobalName = new Map(); // `${file}#${declName}` -> globalName
+  const defaultGlobalName = new Map(); // file -> globalName
+  const moduleRenameMap = new Map();  // file -> Map<localName, globalName>
+  for (const file of order) moduleRenameMap.set(file, new Map());
+
+  // 1. Allocate globally unique names for external imports (preventing collisions across packages).
+  // Key: `${spec}\0${kind}\0${imported}` -> { spec, kind, imported, globalLocal, isType }
+  const extBindings = new Map();
+  for (const file of order) {
     const mod = modules.get(file);
-    const rmap = new Map();
-    moduleRenameMap.set(file, rmap);
-    if (nsTargets.has(file) && file !== entry) continue;
-    for (const d of mod.decls) {
-      if (!d.name) continue;
-      const gname = allocateName(d.name);
-      symbolGlobalName.set(`${file}#${d.name}`, gname);
-      if (gname !== d.name) rmap.set(d.name, gname);
+    const rmap = moduleRenameMap.get(file);
+    for (const imp of mod.externalImports) {
+      if (imp.kind === 'named') {
+        for (const it of imp.items) {
+          const key = `${imp.spec}\0named\0${it.imported}`;
+          let entryRec = extBindings.get(key);
+          if (!entryRec) {
+            const gname = allocateName(it.local);
+            entryRec = { spec: imp.spec, kind: 'named', imported: it.imported, globalLocal: gname, isType: imp.isType || it.isType };
+            extBindings.set(key, entryRec);
+          } else if (!(imp.isType || it.isType)) {
+            entryRec.isType = false;
+          }
+          if (entryRec.globalLocal !== it.local) {
+            rmap.set(it.local, entryRec.globalLocal);
+          }
+        }
+      } else {
+        const key = `${imp.spec}\0${imp.kind}\0*`;
+        let entryRec = extBindings.get(key);
+        if (!entryRec) {
+          const gname = allocateName(imp.local);
+          entryRec = { spec: imp.spec, kind: imp.kind, imported: '*', globalLocal: gname, isType: imp.isType };
+          extBindings.set(key, entryRec);
+        } else if (!imp.isType) {
+          entryRec.isType = false;
+        }
+        if (entryRec.globalLocal !== imp.local) {
+          rmap.set(imp.local, entryRec.globalLocal);
+        }
+      }
     }
   }
 
-  // Resolve export name in a module (following re-export chains with cycle guard).
-  const resolveExportGlobal = (file, exportName, seen = new Set()) => {
-    const key = `${file}#${exportName}`;
-    if (seen.has(key)) return null;
-    seen.add(key);
-    if (symbolGlobalName.has(key)) return symbolGlobalName.get(key);
+  // 2. Allocate globally unique names for all module declarations (entry gets name priority).
+  const allocOrder = [entry, ...order.filter(f => f !== entry)];
+  for (const file of allocOrder) {
     const mod = modules.get(file);
-    if (!mod) return null;
-    for (const le of mod.localExports) {
-      if (le.exported === exportName) {
-        const direct = symbolGlobalName.get(`${file}#${le.local}`);
-        if (direct) return direct;
+    const rmap = moduleRenameMap.get(file);
+    for (const d of mod.decls) {
+      if (d.name) {
+        const gname = allocateName(d.name);
+        symbolGlobalName.set(`${file}#${d.name}`, gname);
+        if (gname !== d.name) rmap.set(d.name, gname);
+        if (d.isDefault) defaultGlobalName.set(file, gname);
+      } else if (d.isDefault) {
+        const gname = allocateName('_default');
+        d.syntheticName = gname;
+        defaultGlobalName.set(file, gname);
       }
     }
+  }
+
+  // 3. Resolve exports recursively through declarations, localExports, internalImports, and reExports.
+  const resolveExportTarget = (file, exportName, seen = new Set()) => {
+    const visitKey = `${file}#${exportName}`;
+    if (seen.has(visitKey)) return null;
+    seen.add(visitKey);
+    const mod = modules.get(file);
+    if (!mod) return null;
+
+    if (exportName === 'default') {
+      if (defaultGlobalName.has(file)) {
+        return { globalName: defaultGlobalName.get(file), typeOnly: false };
+      }
+      if (mod.hasDefaultExportExpr) {
+        const loc = mod.hasDefaultExportExpr.local;
+        if (symbolGlobalName.has(`${file}#${loc}`)) {
+          return { globalName: symbolGlobalName.get(`${file}#${loc}`), typeOnly: false };
+        }
+        for (const imp of mod.internalImports) {
+          if (imp.kind === 'named') {
+            for (const it of imp.items) {
+              if (it.local === loc) {
+                const t = resolveExportTarget(imp.target, it.imported, seen);
+                if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || imp.isType || it.isType };
+              }
+            }
+          } else if (imp.kind === 'default' && imp.local === loc) {
+            const t = resolveExportTarget(imp.target, 'default', seen);
+            if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || imp.isType };
+          }
+        }
+      }
+      return null;
+    }
+
+    if (symbolGlobalName.has(visitKey)) {
+      const decl = mod.decls.find(d => d.name === exportName);
+      if (decl && decl.exported) {
+        return { globalName: symbolGlobalName.get(visitKey), typeOnly: decl.kind === 'type' || decl.kind === 'interface' };
+      }
+    }
+
+    for (const le of mod.localExports) {
+      if (le.exported === exportName) {
+        if (symbolGlobalName.has(`${file}#${le.local}`)) {
+          return { globalName: symbolGlobalName.get(`${file}#${le.local}`), typeOnly: le.isType };
+        }
+        // Check if `le.local` came from an internal import in the same module.
+        for (const imp of mod.internalImports) {
+          if (imp.kind === 'named') {
+            for (const it of imp.items) {
+              if (it.local === le.local) {
+                const t = resolveExportTarget(imp.target, it.imported, seen);
+                if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || le.isType || imp.isType || it.isType };
+              }
+            }
+          } else if (imp.kind === 'default' && imp.local === le.local) {
+            const t = resolveExportTarget(imp.target, 'default', seen);
+            if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || le.isType || imp.isType };
+          }
+        }
+      }
+    }
+
     for (const re of mod.reExports) {
       if (re.kind === 'named') {
         for (const it of re.items) {
           if (it.exported === exportName) {
-            return resolveExportGlobal(re.target, it.imported, seen);
+            const t = resolveExportTarget(re.target, it.imported, seen);
+            if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType };
           }
         }
       } else if (re.kind === 'star') {
-        const found = resolveExportGlobal(re.target, exportName, seen);
-        if (found) return found;
+        const t = resolveExportTarget(re.target, exportName, seen);
+        if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType };
       }
     }
     return null;
   };
 
-  // Second pass: wire internal imports in each module to the target's allocated global name.
+  // Collect all exported bindings of any module (for `export *` and `export * as ns` / `import * as ns`).
+  const collectModuleExports = (file, seen = new Set()) => {
+    const out = new Map(); // exportedName -> { globalName, typeOnly }
+    if (seen.has(file)) return out;
+    seen.add(file);
+    const mod = modules.get(file);
+    if (!mod) return out;
+    for (const d of mod.decls) {
+      if (d.exported && !d.isDefault && d.name) {
+        out.set(d.name, {
+          globalName: symbolGlobalName.get(`${file}#${d.name}`),
+          typeOnly: d.kind === 'type' || d.kind === 'interface',
+        });
+      }
+    }
+    for (const le of mod.localExports) {
+      const t = resolveExportTarget(file, le.exported);
+      if (t) out.set(le.exported, t);
+    }
+    for (const re of mod.reExports) {
+      if (re.kind === 'named') {
+        for (const it of re.items) {
+          const t = resolveExportTarget(re.target, it.imported);
+          if (t) out.set(it.exported, { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType });
+        }
+      } else if (re.kind === 'star') {
+        for (const [name, rec] of collectModuleExports(re.target, seen).entries()) {
+          if (!out.has(name)) out.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
+        }
+      }
+    }
+    return out;
+  };
+
+  // 4. Synthesize namespace wrappers for internal `import * as D from "./d"` and `export * as M from "./a"`.
+  const internalNamespaces = []; // { globalName, targetFile, exported: boolean, exportAlias?: string, typeOnly: boolean }
+  const nsGlobalForTarget = new Map(); // `${targetFile}\0${preferred}` -> globalName
+
   for (const file of order) {
     const mod = modules.get(file);
     const rmap = moduleRenameMap.get(file);
     for (const imp of mod.internalImports) {
       if (imp.kind === 'named') {
         for (const it of imp.items) {
-          const targetGlobal = resolveExportGlobal(imp.target, it.imported);
-          if (targetGlobal && targetGlobal !== it.local) {
-            rmap.set(it.local, targetGlobal);
+          const t = resolveExportTarget(imp.target, it.imported);
+          if (!t) {
+            diagnostics.push({
+              file,
+              code: 'UNRESOLVED_EXPORT',
+              severity: 'error',
+              message: `Module "${imp.target}" does not export "${it.imported}"`,
+              start: 0,
+              end: 0,
+            });
+          } else if (t.globalName !== it.local) {
+            rmap.set(it.local, t.globalName);
           }
         }
+      } else if (imp.kind === 'default') {
+        const t = resolveExportTarget(imp.target, 'default');
+        if (!t) {
+          diagnostics.push({
+            file,
+            code: 'UNRESOLVED_EXPORT',
+            severity: 'error',
+            message: `Module "${imp.target}" has no default export`,
+            start: 0,
+            end: 0,
+          });
+        } else if (t.globalName !== imp.local) {
+          rmap.set(imp.local, t.globalName);
+        }
+      } else if (imp.kind === 'ns') {
+        const key = `${imp.target}\0${imp.local}`;
+        let gns = nsGlobalForTarget.get(key);
+        if (!gns) {
+          gns = allocateName(imp.local);
+          nsGlobalForTarget.set(key, gns);
+          internalNamespaces.push({ globalName: gns, targetFile: imp.target, exported: false, typeOnly: imp.isType });
+        }
+        if (gns !== imp.local) rmap.set(imp.local, gns);
       }
     }
   }
 
-  // 4. Determine public exports of the entry module.
-  const entryPublicExports = new Map(); // exportedName -> globalName
+  if (diagnostics.length > 0) return { code: null, diagnostics };
+
+  // 5. Determine public exports of the entry module.
+  const entryMod = modules.get(entry);
+  const entryPublicExports = new Map(); // exportedName -> { globalName, typeOnly }
+  const entryExternalReExports = [...entryMod.externalReExports];
+
   for (const d of entryMod.decls) {
-    if (d.exported && d.name) {
-      entryPublicExports.set(d.name, symbolGlobalName.get(`${entry}#${d.name}`) || d.name);
+    if (d.exported && !d.isDefault && d.name) {
+      entryPublicExports.set(d.name, {
+        globalName: symbolGlobalName.get(`${entry}#${d.name}`),
+        typeOnly: d.kind === 'type' || d.kind === 'interface',
+      });
     }
   }
   for (const le of entryMod.localExports) {
-    const g = resolveExportGlobal(entry, le.exported) || moduleRenameMap.get(entry).get(le.local) || le.local;
-    entryPublicExports.set(le.exported, g);
+    const t = resolveExportTarget(entry, le.exported);
+    if (!t) {
+      diagnostics.push({ file: entry, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Cannot resolve export "${le.local}"`, start: 0, end: 0 });
+    } else {
+      entryPublicExports.set(le.exported, t);
+    }
   }
-  const collectStarExports = (file, seen = new Set()) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    const mod = modules.get(file);
-    if (!mod) return;
-    for (const d of mod.decls) {
-      if (d.exported && d.name && !entryPublicExports.has(d.name)) {
-        entryPublicExports.set(d.name, symbolGlobalName.get(`${file}#${d.name}`) || d.name);
-      }
-    }
-    for (const le of mod.localExports) {
-      if (!entryPublicExports.has(le.exported)) {
-        const g = resolveExportGlobal(file, le.exported);
-        if (g) entryPublicExports.set(le.exported, g);
-      }
-    }
-    for (const re of mod.reExports) {
-      if (re.kind === 'star') collectStarExports(re.target, seen);
-      else if (re.kind === 'named') {
-        for (const it of re.items) {
-          if (!entryPublicExports.has(it.exported)) {
-            const g = resolveExportGlobal(re.target, it.imported);
-            if (g) entryPublicExports.set(it.exported, g);
-          }
-        }
-      }
-    }
-  };
   for (const re of entryMod.reExports) {
     if (re.kind === 'named') {
       for (const it of re.items) {
-        const g = resolveExportGlobal(re.target, it.imported);
-        if (g) entryPublicExports.set(it.exported, g);
+        const t = resolveExportTarget(re.target, it.imported);
+        if (!t) {
+          diagnostics.push({ file: entry, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Module "${re.target}" does not export "${it.imported}"`, start: 0, end: 0 });
+        } else {
+          entryPublicExports.set(it.exported, { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType });
+        }
       }
     } else if (re.kind === 'star') {
-      collectStarExports(re.target);
+      for (const [name, rec] of collectModuleExports(re.target).entries()) {
+        if (!entryPublicExports.has(name)) {
+          entryPublicExports.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
+        }
+      }
+      // Propagate external `export ... from "bare"` only when entry explicitly `export *`s that module.
+      const subMod = modules.get(re.target);
+      if (subMod) entryExternalReExports.push(...subMod.externalReExports);
+    } else if (re.kind === 'ns') {
+      const gns = allocateName(re.alias);
+      internalNamespaces.push({ globalName: gns, targetFile: re.target, exported: true, exportAlias: re.alias, typeOnly: re.isType });
     }
   }
 
-  // 5. Emit final bundled `.d.ts`.
+  if (diagnostics.length > 0) return { code: null, diagnostics };
+
+  // 6. Emit final bundled `.d.ts`.
   const chunks = [];
 
-  // External imports (deterministic sorted order by specifier).
-  const allSpecs = Array.from(new Set([...extNamed.keys(), ...extNs.keys(), ...extDef.keys()])).sort();
-  for (const spec of allSpecs) {
-    if (extDef.has(spec)) {
-      const d = extDef.get(spec);
-      chunks.push(`import ${d.isType ? 'type ' : ''}${d.local} from ${JSON.stringify(spec)};`);
+  // 6a. External bare imports (sorted deterministically by specifier).
+  const bySpec = new Map();
+  for (const rec of extBindings.values()) {
+    if (!bySpec.has(rec.spec)) bySpec.set(rec.spec, { def: null, ns: null, named: [] });
+    const b = bySpec.get(rec.spec);
+    if (rec.kind === 'default') b.def = rec;
+    else if (rec.kind === 'ns') b.ns = rec;
+    else b.named.push(rec);
+  }
+  for (const spec of Array.from(bySpec.keys()).sort()) {
+    const b = bySpec.get(spec);
+    if (b.def) {
+      chunks.push(`import ${b.def.isType ? 'type ' : ''}${b.def.globalLocal} from ${JSON.stringify(spec)};`);
     }
-    if (extNs.has(spec)) {
-      const n = extNs.get(spec);
-      chunks.push(`import ${n.isType ? 'type ' : ''}* as ${n.local} from ${JSON.stringify(spec)};`);
+    if (b.ns) {
+      chunks.push(`import ${b.ns.isType ? 'type ' : ''}* as ${b.ns.globalLocal} from ${JSON.stringify(spec)};`);
     }
-    if (extNamed.has(spec)) {
-      const items = Array.from(extNamed.get(spec).values());
-      const allType = items.every(it => it.isType);
-      const rendered = items.map(it => {
+    if (b.named.length > 0) {
+      const allType = b.named.every(it => it.isType);
+      const rendered = b.named.map(it => {
         const prefix = !allType && it.isType ? 'type ' : '';
-        return it.imported === it.local ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.local}`;
+        return it.imported === it.globalLocal ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.globalLocal}`;
       });
       chunks.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(spec)};`);
     }
   }
 
-  // Encapsulated namespace re-exports (`export * as ns from './sub'`).
+  // 6b. All module declarations in dependency order (top-level scope; non-exported unless directly public).
   const emittedDirectExports = new Set();
-  for (const [targetFile, aliases] of nsTargets.entries()) {
-    const subMod = modules.get(targetFile);
-    const bodyLines = subMod.decls.map(d => {
-      const stripped = stripExportPrefix(d.raw, false).replace(/^declare\s+/, '');
-      return `    export ${stripped}`;
-    });
-    for (const alias of aliases) {
-      chunks.push(`export declare namespace ${alias} {\n${bodyLines.join('\n')}\n}`);
-      emittedDirectExports.add(alias);
-    }
-  }
+  let hasAnyExport = false;
 
-  // Declarations from all non-namespace modules in dependency order.
   for (const file of order) {
-    if (nsTargets.has(file) && file !== entry) continue;
     const mod = modules.get(file);
     const rmap = moduleRenameMap.get(file);
     for (const d of mod.decls) {
-      if (d.kind === 'passthrough') {
-        chunks.push(d.raw);
+      const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
+      let rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics);
+      rewritten = rewriteDeclaration(rewritten, d.name, gname, rmap);
+
+      if (file === entry && d.isDefault) {
+        chunks.push(rewritten);
+        hasAnyExport = true;
         continue;
       }
-      const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : null;
-      const rewritten = rewriteIdentifiers(d.raw, rmap);
-      const isPublicDirect = gname && entryPublicExports.get(gname) === gname && !emittedDirectExports.has(gname);
-      if (isPublicDirect) {
+
+      const pub = gname ? entryPublicExports.get(gname) : null;
+      const canInlineExport = !!(pub && pub.globalName === gname && !emittedDirectExports.has(gname) &&
+        (!pub.typeOnly || d.kind === 'type' || d.kind === 'interface'));
+
+      if (canInlineExport) {
         let line = rewritten;
         if (!/^export\s+/.test(line)) line = `export ${line}`;
         chunks.push(line);
         emittedDirectExports.add(gname);
+        hasAnyExport = true;
       } else {
         chunks.push(stripExportPrefix(rewritten, true));
       }
     }
   }
 
-  // Trailing `export { ... }` for renamed/re-exported public symbols not emitted inline.
-  const trailingExports = [];
-  for (const [exportedName, globalName] of entryPublicExports.entries()) {
-    if (emittedDirectExports.has(exportedName)) continue;
-    if (exportedName === globalName) trailingExports.push(exportedName);
-    else trailingExports.push(`${globalName} as ${exportedName}`);
-  }
-  if (trailingExports.length > 0) {
-    chunks.push(`export { ${trailingExports.join(', ')} };`);
+  if (diagnostics.length > 0) return { code: null, diagnostics };
+
+  // 6c. Synthesized internal/exported namespaces (`declare namespace M { export { ... }; }`).
+  for (const ns of internalNamespaces) {
+    const subExports = collectModuleExports(ns.targetFile);
+    const valueItems = [];
+    const typeItems = [];
+    for (const [expName, rec] of subExports.entries()) {
+      const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${expName}`;
+      if (rec.typeOnly) typeItems.push(spec);
+      else valueItems.push(spec);
+    }
+    const bodyLines = [];
+    if (valueItems.length > 0) bodyLines.push(`    export { ${valueItems.join(', ')} };`);
+    if (typeItems.length > 0) bodyLines.push(`    export type { ${typeItems.join(', ')} };`);
+    if (ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName) {
+      chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
+      hasAnyExport = true;
+    } else {
+      chunks.push(`declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
+      if (ns.exported) {
+        const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${ns.exportAlias}`;
+        chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
+        hasAnyExport = true;
+      }
+    }
   }
 
-  return chunks.join('\n') + '\n';
+  // 6d. Entry default export expression (`export default Foo;`).
+  if (entryMod.hasDefaultExportExpr) {
+    const rmap = moduleRenameMap.get(entry);
+    const loc = entryMod.hasDefaultExportExpr.local;
+    const target = rmap.get(loc) || loc;
+    chunks.push(`export default ${target};`);
+    hasAnyExport = true;
+  }
+
+  // 6e. Entry external re-exports (`export ... from "bare"`).
+  for (const stmt of entryExternalReExports) {
+    chunks.push(stmt);
+    hasAnyExport = true;
+  }
+
+  // 6f. Trailing explicit export lists (preserving value vs type-only distinction).
+  const trailingValues = [];
+  const trailingTypes = [];
+  for (const [exportedName, rec] of entryPublicExports.entries()) {
+    if (emittedDirectExports.has(exportedName)) continue;
+    const spec = exportedName === rec.globalName ? exportedName : `${rec.globalName} as ${exportedName}`;
+    if (rec.typeOnly) trailingTypes.push(spec);
+    else trailingValues.push(spec);
+  }
+  if (trailingValues.length > 0) {
+    chunks.push(`export { ${trailingValues.join(', ')} };`);
+    hasAnyExport = true;
+  }
+  if (trailingTypes.length > 0) {
+    chunks.push(`export type { ${trailingTypes.join(', ')} };`);
+    hasAnyExport = true;
+  }
+
+  // Always preserve module semantics so non-exported declarations never leak into global scope.
+  if (!hasAnyExport) {
+    chunks.push('export {};');
+  }
+
+  return { code: chunks.join('\n') + '\n', diagnostics: [] };
 }
 
 function normalizeFileMap(rawFiles) {
@@ -720,7 +1078,10 @@ function bundleDeclarationsSync(options) {
     throw new TypeError('bundleDeclarationsSync requires { entry: string }');
   }
   const fileMap = normalizeFileMap(options.files);
-  const { entry, order, sources } = discoverGraph(options.entry, fileMap);
+  const { entry, order, sources, diagnostics: graphDiags } = discoverGraph(options.entry, fileMap);
+  if (graphDiags.length > 0) {
+    return { code: null, files: order, diagnostics: graphDiags };
+  }
   const batchEntries = order.map(file => ({ file, source: sources.get(file) }));
   const results = emitDeclarationsSync(batchEntries, { concurrency: options.concurrency });
 
@@ -737,8 +1098,8 @@ function bundleDeclarationsSync(options) {
   if (diagnostics.length > 0) {
     return { code: null, files: order, diagnostics };
   }
-  const code = assembleBundle(entry, order, dtsByFile, fileMap);
-  return { code, files: order, diagnostics: [] };
+  const assembled = assembleBundle(entry, order, dtsByFile, fileMap);
+  return { code: assembled.code, files: order, diagnostics: assembled.diagnostics };
 }
 
 async function bundleDeclarations(options) {
@@ -746,7 +1107,10 @@ async function bundleDeclarations(options) {
     throw new TypeError('bundleDeclarations requires { entry: string }');
   }
   const fileMap = normalizeFileMap(options.files);
-  const { entry, order, sources } = discoverGraph(options.entry, fileMap);
+  const { entry, order, sources, diagnostics: graphDiags } = discoverGraph(options.entry, fileMap);
+  if (graphDiags.length > 0) {
+    return { code: null, files: order, diagnostics: graphDiags };
+  }
   const batchEntries = order.map(file => ({ file, source: sources.get(file) }));
   const results = await emitDeclarations(batchEntries, { concurrency: options.concurrency });
 
@@ -763,8 +1127,8 @@ async function bundleDeclarations(options) {
   if (diagnostics.length > 0) {
     return { code: null, files: order, diagnostics };
   }
-  const code = assembleBundle(entry, order, dtsByFile, fileMap);
-  return { code, files: order, diagnostics: [] };
+  const assembled = assembleBundle(entry, order, dtsByFile, fileMap);
+  return { code: assembled.code, files: order, diagnostics: assembled.diagnostics };
 }
 
 module.exports = { bundleDeclarations, bundleDeclarationsSync };

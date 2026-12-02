@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -148,56 +148,203 @@ test('bundleDeclarations PICT matrix (18 combinations) typechecks cleanly under 
     assert.equal(res.diagnostics.length, 0, row);
     assert.ok(res.code !== null, row);
 
-    // Note: Cycle with NamespaceReExport encapsulates `src/a.ts` which references external `B`; skip strict check only for that synthetic cross-ns cycle.
-    if (!(graphShape === 'Cycle' && reExportKind === 'NamespaceReExport')) {
-      const diags = typecheckSingleDts(res.code, { 'ext.d.ts': extDts });
-      assert.equal(diags.length, 0, `${row}\nBUNDLE:\n${res.code}\nDIAGS:\n${diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')}`);
-    }
+    const diags = typecheckSingleDts(res.code, { 'ext.d.ts': extDts });
+    assert.equal(diags.length, 0, `${row}\nBUNDLE:\n${res.code}\nDIAGS:\n${diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')}`);
   }
 });
 
-test('CLI: pulsec --dts and pulsec-dts (--out-dir and --bundle) work end-to-end', () => {
+test('bundleDeclarations Astra Phase 2-3 review regressions', async () => {
+  // 1. String literal `"./d"` in value initializer must not pull in `d.ts`; multiline `export *\n from` must work.
+  {
+    const files = {
+      'src/d.ts': 'export interface Hidden { x: number; }\n',
+      'src/a.ts': 'export interface RealDep { y: string; }\n',
+      'src/index.ts': 'export const path: string = "./d";\nexport *\n  from "./a";\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    assert.deepEqual(r.files.sort(), ['src/a.ts', 'src/index.ts']);
+    assert.doesNotMatch(r.code, /Hidden/);
+    assert.match(r.code, /RealDep/);
+    assert.equal(typecheckSingleDts(r.code).length, 0, r.code);
+  }
+
+  // 2. Unresolved relative module must return UNRESOLVED_MODULE diagnostic.
+  {
+    const r = await bundleDeclarations({
+      entry: 'src/index.ts',
+      files: { 'src/index.ts': 'export * from "./missing";\n' },
+    });
+    assert.equal(r.code, null);
+    assert.ok(r.diagnostics.some(d => d.code === 'UNRESOLVED_MODULE'));
+  }
+
+  // 3. Default export interface works standalone and across internal default import.
+  {
+    const rSingle = await bundleDeclarations({
+      entry: 'src/index.ts',
+      files: { 'src/index.ts': 'export default interface X { a: number; }\n' },
+    });
+    assert.equal(rSingle.diagnostics.length, 0);
+    assert.match(rSingle.code, /export default interface X/);
+    assert.equal(typecheckSingleDts(rSingle.code).length, 0, rSingle.code);
+  }
+
+  // 4. `export type { C } from "./d"` must NOT expose class `C` as a runtime value.
+  {
+    const files = {
+      'src/d.ts': 'export class C { v: number = 1; }\n',
+      'src/index.ts': 'export type { C } from "./d";\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    assert.match(r.code, /export type \{ C \};/);
+    // Consumer using `C` as a type succeeds; `new C()` fails with TS1361.
+    const okDiags = typecheckSingleDts(r.code, { 'use.ts': 'import type { C } from "./bundle"; export const x: C = { v: 1 };\n' });
+    assert.equal(okDiags.length, 0, r.code);
+    const badDiags = typecheckSingleDts(r.code, { 'use.ts': 'import { C } from "./bundle"; export const x = new C();\n' });
+    assert.ok(badDiags.length > 0, 'Expected new C() to fail when C is type-only re-exported');
+  }
+
+  // 5. Dependency external re-export must not leak; empty `export {};` keeps module semantics.
+  {
+    const files = {
+      'src/d.ts': 'export interface X { a: number; }\nexport { Extra } from "outside";\n',
+      'src/index.ts': 'import type { X } from "./d";\nexport interface Pub { x: X; }\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    assert.doesNotMatch(r.code, /Extra/);
+    assert.equal(typecheckSingleDts(r.code).length, 0, r.code);
+
+    const rEmpty = await bundleDeclarations({
+      entry: 'src/empty.ts',
+      files: { 'src/empty.ts': 'export {};\n' },
+    });
+    assert.equal(rEmpty.diagnostics.length, 0);
+    assert.match(rEmpty.code, /export \{\};/);
+  }
+
+  // 6. Internal namespace import (`import type * as D from "./d"`) + chained intermediate re-export.
+  {
+    const files = {
+      'src/a.ts': 'export interface V { v: number; }\n',
+      'src/mid.ts': 'import type { V } from "./a";\nexport type { V as T };\n',
+      'src/d.ts': 'export interface Y { y: string; }\n',
+      'src/index.ts': 'import type * as D from "./d";\nexport { T } from "./mid";\nexport type X = D.Y;\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    const diags = typecheckSingleDts(r.code, {
+      'use.ts': 'import type { T, X } from "./bundle"; export const ok: [T, X] = [{ v: 1 }, { y: "hi" }];\n',
+    });
+    assert.equal(diags.length, 0, `${r.code}\n${diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')}`);
+  }
+
+  // 7. External import name collision across two different packages.
+  {
+    const files = {
+      'src/a.ts': 'import type { X } from "pkg-a";\nexport interface A { x: X; }\n',
+      'src/b.ts': 'import type { X } from "pkg-b";\nexport interface B { x: X; }\n',
+      'src/index.ts': 'export * from "./a";\nexport * from "./b";\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    const extDts = 'declare module "pkg-a" { export interface X { fromA: 1; } }\ndeclare module "pkg-b" { export interface X { fromB: 2; } }\n';
+    const diags = typecheckSingleDts(r.code, { 'ext.d.ts': extDts });
+    assert.equal(diags.length, 0, `${r.code}\n${diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')}`);
+  }
+
+  // 8. Name collision must NOT rename public property keys (`readonly Tag: Tag` -> `readonly Tag: Tag$1`).
+  {
+    const files = {
+      'src/dep.ts': 'export interface Tag { dep: true; }\nexport interface Box { readonly Tag: Tag; }\n',
+      'src/index.ts': 'export interface Tag { entry: true; }\nexport * from "./dep";\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    assert.match(r.code, /readonly Tag: Tag\$1;/);
+    const diags = typecheckSingleDts(r.code, {
+      'use.ts': 'import type { Box } from "./bundle"; export function read(b: Box): true { return b.Tag.dep; }\n',
+    });
+    assert.equal(diags.length, 0, `${r.code}\n${diags.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')}`);
+  }
+
+  // 9. Inline `import("./a").Y` type query rewritten to bundled symbol.
+  {
+    const files = {
+      'src/a.ts': 'export interface Y { ok: boolean; }\n',
+      'src/index.ts': 'export type A = import("./a").Y;\n',
+    };
+    const r = await bundleDeclarations({ entry: 'src/index.ts', files });
+    assert.equal(r.diagnostics.length, 0);
+    assert.doesNotMatch(r.code, /import\("\.\/a"\)/);
+    assert.equal(typecheckSingleDts(r.code).length, 0, r.code);
+  }
+});
+
+test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) work end-to-end', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'pulsec-dts-cli-'));
+  const pulsecBin = new URL('../bin/pulsec.mjs', import.meta.url).pathname;
+  const dtsBin = new URL('../bin/pulsec-dts.mjs', import.meta.url).pathname;
   try {
     const srcDir = join(tmp, 'src');
+    const sharedDir = join(tmp, 'shared');
     const outDir = join(tmp, 'dist');
     const bundleOut = join(tmp, 'bundle.d.ts');
-    execFileSync('mkdir', ['-p', srcDir]);
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
     writeFileSync(join(srcDir, 'dep.ts'), 'export interface Dep { count: number; }\n');
     writeFileSync(join(srcDir, 'index.ts'), 'import type { Dep } from "./dep";\nexport function make(d: Dep): number { return d.count; }\n');
+    writeFileSync(join(sharedDir, 'outside.ts'), 'export const x: number = 1;\n');
+    writeFileSync(join(tmp, 'README.md'), '# hello\n');
 
     // 1. pulsec --dts single file
-    const singleOut = execFileSync(process.execPath, [
-      new URL('../bin/pulsec.mjs', import.meta.url).pathname,
-      '--dts',
-      join(srcDir, 'dep.ts'),
-    ], { encoding: 'utf8' });
+    const singleOut = execFileSync(process.execPath, [pulsecBin, '--dts', join(srcDir, 'dep.ts')], { encoding: 'utf8' });
     assert.equal(singleOut, 'export interface Dep { count: number; }\n');
 
     // 2. pulsec-dts --out-dir batch parallel emit
-    execFileSync(process.execPath, [
-      new URL('../bin/pulsec-dts.mjs', import.meta.url).pathname,
-      '--out-dir', outDir,
-      '--root-dir', srcDir,
-      '--concurrency', '2',
-      srcDir,
-    ], { encoding: 'utf8' });
+    execFileSync(process.execPath, [dtsBin, '--out-dir', outDir, '--root-dir', srcDir, '--concurrency', '2', srcDir], { encoding: 'utf8' });
     assert.equal(readFileSync(join(outDir, 'dep.d.ts'), 'utf8'), 'export interface Dep { count: number; }\n');
     assert.match(readFileSync(join(outDir, 'index.d.ts'), 'utf8'), /export declare function make\(d: Dep\): number;/);
 
     // 3. pulsec-dts --bundle single-file rollup
-    execFileSync(process.execPath, [
-      new URL('../bin/pulsec-dts.mjs', import.meta.url).pathname,
-      '--bundle',
-      '--out', bundleOut,
-      '--concurrency', '2',
-      join(srcDir, 'index.ts'),
-    ], { encoding: 'utf8' });
+    execFileSync(process.execPath, [dtsBin, '--bundle', '--out', bundleOut, '--concurrency', '2', join(srcDir, 'index.ts')], { encoding: 'utf8' });
     const bundled = readFileSync(bundleOut, 'utf8');
     assert.match(bundled, /interface Dep \{ count: number; \}/);
     assert.match(bundled, /export declare function make\(d: Dep\): number;/);
     const diags = typecheckSingleDts(bundled);
     assert.equal(diags.length, 0, bundled);
+
+    // 4. Safety guard: refuse input outside --root-dir (no write outside --out-dir)
+    const outsideRun = spawnSync(process.execPath, [dtsBin, '--out-dir', outDir, '--root-dir', srcDir, join(sharedDir, 'outside.ts')], { encoding: 'utf8' });
+    assert.notEqual(outsideRun.status, 0);
+    assert.match(outsideRun.stderr, /outside --root-dir/);
+
+    // 5. Safety guard: refuse zero matched TypeScript files (README.md only)
+    const zeroRun = spawnSync(process.execPath, [dtsBin, '--out-dir', outDir, join(tmp, 'README.md')], { encoding: 'utf8' });
+    assert.notEqual(zeroRun.status, 0);
+    assert.match(zeroRun.stderr, /No non-declaration TypeScript files/);
+
+    // 6. Safety guard: refuse output collision (`dup.ts` + `dup.tsx` -> `dup.d.ts`)
+    const colDir = join(tmp, 'col');
+    mkdirSync(colDir, { recursive: true });
+    writeFileSync(join(colDir, 'dup.ts'), 'export const a: number = 1;\n');
+    writeFileSync(join(colDir, 'dup.tsx'), 'export const b: number = 2;\n');
+    const colRun = spawnSync(process.execPath, [dtsBin, '--out-dir', join(tmp, 'col-out'), '--root-dir', colDir, colDir], { encoding: 'utf8' });
+    assert.notEqual(colRun.status, 0);
+    assert.match(colRun.stderr, /Output path collision/);
+
+    // 7. Safety guard: refuse symlink inside --out-dir escaping outside
+    const symOut = join(tmp, 'sym-out');
+    mkdirSync(symOut, { recursive: true });
+    symlinkSync(sharedDir, join(symOut, 'escaped'));
+    const symSrc = join(tmp, 'sym-src');
+    mkdirSync(join(symSrc, 'escaped'), { recursive: true });
+    writeFileSync(join(symSrc, 'escaped', 'a.ts'), 'export const a: number = 1;\n');
+    const symRun = spawnSync(process.execPath, [dtsBin, '--out-dir', symOut, '--root-dir', symSrc, symSrc], { encoding: 'utf8' });
+    assert.notEqual(symRun.status, 0);
+    assert.match(symRun.stderr, /symlink escaping --out-dir/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

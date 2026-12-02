@@ -1,21 +1,36 @@
 #!/usr/bin/env node
 
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bundleDeclarations, emitDeclarations } from '../src/dts.mjs';
 
+function isWithinDir(baseReal, targetPath) {
+  const rel = relative(baseReal, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 function collectTsFiles(targets) {
   const out = [];
+  const seenDirs = new Set();
+  const seenFiles = new Set();
+
   const walk = p => {
     const st = statSync(p);
     if (st.isDirectory()) {
+      const realDir = realpathSync(p);
+      if (seenDirs.has(realDir)) return;
+      seenDirs.add(realDir);
       for (const entry of readdirSync(p, { withFileTypes: true })) {
         if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
         walk(join(p, entry.name));
       }
     } else if (st.isFile() && /\.(?:[cm]?ts|tsx)$/i.test(p) && !/\.d\.(?:[cm]?ts|tsx)$/i.test(p)) {
-      out.push(p);
+      const realFile = realpathSync(p);
+      if (!seenFiles.has(realFile)) {
+        seenFiles.add(realFile);
+        out.push(realFile);
+      }
     }
   };
   for (const t of targets) walk(resolve(t));
@@ -28,6 +43,26 @@ function toDtsPath(filePath) {
     .replace(/\.mts$/i, '.d.mts')
     .replace(/\.cts$/i, '.d.cts')
     .replace(/\.tsx?$/i, '.d.ts');
+}
+
+function assertSafeOutputTarget(outDirReal, destPath) {
+  if (!isWithinDir(outDirReal, destPath)) {
+    throw new Error(`Refusing to write outside --out-dir: ${destPath}`);
+  }
+  // Walk existing ancestors up to outDirReal and reject any symlink pointing outside outDirReal.
+  let cur = destPath;
+  while (cur !== outDirReal && cur !== dirname(cur)) {
+    if (existsSync(cur)) {
+      const lst = lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        const real = realpathSync(cur);
+        if (real !== outDirReal && !isWithinDir(outDirReal, real)) {
+          throw new Error(`Refusing to follow symlink escaping --out-dir: ${cur}`);
+        }
+      }
+    }
+    cur = dirname(cur);
+  }
 }
 
 function printDiagnostics(diagnostics) {
@@ -80,24 +115,52 @@ try {
     if (positionals.length === 0) throw new Error('Expected one or more TypeScript files or directories');
     if (!values['out-dir']) throw new Error('Expected --out-dir DIR (or use --bundle for single-file rollup)');
     const files = collectTsFiles(positionals);
-    const rootDir = resolve(values['root-dir'] ?? (positionals.length === 1 && statSync(resolve(positionals[0])).isDirectory() ? positionals[0] : process.cwd()));
+    if (files.length === 0) {
+      throw new Error('No non-declaration TypeScript files found in specified inputs');
+    }
+
+    const rawRootDir = resolve(values['root-dir'] ?? (positionals.length === 1 && statSync(resolve(positionals[0])).isDirectory() ? positionals[0] : process.cwd()));
+    const rootDirReal = realpathSync(rawRootDir);
     const outDir = resolve(values['out-dir']);
-    const entries = files.map(f => ({ file: f.replaceAll('\\', '/'), source: readFileSync(f) }));
+    mkdirSync(outDir, { recursive: true });
+    const outDirReal = realpathSync(outDir);
+
+    // Pre-validate all input/output paths and check for collisions before writing anything.
+    const planned = [];
+    const seenDest = new Map();
+    for (const f of files) {
+      if (!isWithinDir(rootDirReal, f)) {
+        throw new Error(`Input file is outside --root-dir (${rootDirReal}): ${f}`);
+      }
+      const rel = relative(rootDirReal, f);
+      const dest = resolve(outDirReal, toDtsPath(rel));
+      assertSafeOutputTarget(outDirReal, dest);
+      if (seenDest.has(dest)) {
+        throw new Error(`Output path collision: ${seenDest.get(dest)} and ${f} both map to ${dest}`);
+      }
+      seenDest.set(dest, f);
+      planned.push({ file: f, dest });
+    }
+
+    const entries = planned.map(p => ({ file: p.file.replaceAll('\\', '/'), source: readFileSync(p.file) }));
     const results = await emitDeclarations(entries, { concurrency });
+
     let failed = false;
-    for (let i = 0; i < files.length; i++) {
+    for (let i = 0; i < planned.length; i++) {
       const r = results[i];
       if (r.code === null || r.diagnostics.length > 0) {
         printDiagnostics(r.diagnostics);
         failed = true;
-        continue;
       }
-      const rel = relative(rootDir, files[i]);
-      const dest = resolve(outDir, toDtsPath(rel));
-      mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, r.code, 'utf8');
     }
-    if (failed) process.exitCode = 1;
+    if (failed) {
+      process.exitCode = 1;
+    } else {
+      for (let i = 0; i < planned.length; i++) {
+        mkdirSync(dirname(planned[i].dest), { recursive: true });
+        writeFileSync(planned[i].dest, results[i].code, 'utf8');
+      }
+    }
   }
 } catch (error) {
   console.error(error.message);
