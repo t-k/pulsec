@@ -109,18 +109,20 @@ static bool buf_reserve(dts_buf_t *b, size_t extra) {
   return true;
 }
 
-static void buf_append(dts_buf_t *b, const char *s, size_t n) {
+static inline void buf_append(dts_buf_t *b, const char *s, size_t n) {
   if (n == 0 || !buf_reserve(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
   b->data[b->len] = '\0';
 }
 
-static void buf_append_cstr(dts_buf_t *b, const char *s) {
+#define BUF_APPEND_LIT(b, lit) buf_append((b), (lit), sizeof(lit) - 1U)
+
+static inline void buf_append_cstr(dts_buf_t *b, const char *s) {
   buf_append(b, s, strlen(s));
 }
 
-static void buf_append_char(dts_buf_t *b, char c) {
+static inline void buf_append_char(dts_buf_t *b, char c) {
   if (!buf_reserve(b, 1)) return;
   b->data[b->len++] = c;
   b->data[b->len] = '\0';
@@ -137,6 +139,7 @@ typedef struct {
   uint32_t *hashes;
   uint32_t cap;
   uint32_t count;
+  uint64_t single_char_mask;
   bool oom;
   dts_span_t stack_slots[32];
   uint32_t stack_hashes[32];
@@ -154,6 +157,7 @@ static uint32_t fnv1a(const uint8_t *s, uint32_t len) {
 static void set_init(dts_set_t *set, const uint8_t *base, uint32_t cap) {
   set->base = base;
   set->count = 0;
+  set->single_char_mask = 0;
   if (cap <= 32U) {
     set->cap = 32U;
     memset(set->stack_hashes, 0, sizeof(set->stack_hashes));
@@ -217,6 +221,14 @@ static bool set_grow(dts_set_t *set) {
 
 static bool set_insert(dts_set_t *set, uint32_t start, uint32_t len) {
   if (set->oom || len == 0) return !set->oom;
+  if (len == 1U) {
+    const uint8_t ch = set->base[start];
+    if (ch >= 0x40U && ch < 0x80U) {
+      const uint64_t bit = 1ULL << (ch - 0x40U);
+      if (set->single_char_mask & bit) return true;
+      set->single_char_mask |= bit;
+    }
+  }
   if (set->count * 2U >= set->cap) {
     if (!set_grow(set)) return false;
   }
@@ -227,6 +239,29 @@ static bool set_insert(dts_set_t *set, uint32_t start, uint32_t len) {
     if (set->hashes[idx] == h && set->slots[idx].len == len &&
         memcmp(set->base + set->slots[idx].start, set->base + start, len) == 0) {
       return true;
+    }
+    idx = (idx + 1U) & mask;
+  }
+  set->hashes[idx] = h;
+  set->slots[idx].start = start;
+  set->slots[idx].len = len;
+  set->count++;
+  return true;
+}
+
+/* Inserts (start, len) and returns true only if it was NOT already present (and no OOM). */
+static bool set_insert_unique(dts_set_t *set, uint32_t start, uint32_t len) {
+  if (set->oom || len == 0) return false;
+  if (set->count * 2U >= set->cap) {
+    if (!set_grow(set)) return false;
+  }
+  const uint32_t h = fnv1a(set->base + start, len);
+  const uint32_t mask = set->cap - 1U;
+  uint32_t idx = h & mask;
+  while (set->hashes[idx]) {
+    if (set->hashes[idx] == h && set->slots[idx].len == len &&
+        memcmp(set->base + set->slots[idx].start, set->base + start, len) == 0) {
+      return false;
     }
     idx = (idx + 1U) & mask;
   }
@@ -451,7 +486,10 @@ static inline bool skip_block_comment(const uint8_t *src, uint32_t size, uint32_
 }
 
 /* Skips whitespace and comments; returns -1 on unterminated block comment or triple-slash directive. */
-static int64_t skip_trivia(const uint8_t *src, uint32_t size, uint32_t pos) {
+static inline int64_t skip_trivia(const uint8_t *src, uint32_t size, uint32_t pos) {
+  if (pos >= size) return (int64_t)pos;
+  uint8_t c = src[pos];
+  if (!is_ws(c) && c != '/') return (int64_t)pos;
   while (pos < size) {
     pos = skip_ws(src, size, pos);
     if (pos >= size) break;
@@ -472,9 +510,9 @@ static int64_t skip_trivia(const uint8_t *src, uint32_t size, uint32_t pos) {
   return (int64_t)pos;
 }
 
-static bool match_kw(const uint8_t *src, uint32_t size, uint32_t pos, const char *kw, uint32_t kw_len) {
-  if (size - pos < kw_len) return false;
-  if (memcmp(src + pos, kw, kw_len) != 0) return false;
+static inline bool match_kw(const uint8_t *src, uint32_t size, uint32_t pos, const char *kw, uint32_t kw_len) {
+  if (size - pos < kw_len || src[pos] != (uint8_t)kw[0]) return false;
+  if (kw_len > 1U && memcmp(src + pos + 1U, kw + 1U, kw_len - 1U) != 0) return false;
   if (pos + kw_len < size && (is_id_part(src[pos + kw_len]) || src[pos + kw_len] >= 0x80U)) return false;
   return true;
 }
@@ -546,16 +584,60 @@ static bool span_contains_line_comment(const uint8_t *src, dts_span_t s) {
 /* Skips a balanced delimiter pair (`open`..`close`). Rejects `/` outside comments (regex ambiguity). */
 static int64_t skip_balanced(const uint8_t *src, uint32_t size, uint32_t pos, uint8_t open, uint8_t close) {
   if (pos >= size || src[pos] != open) return -1;
+  /* Fast path for trivial 1-char balanced spans like `<T>` or `(x)`. */
+  if (pos + 2U < size && src[pos + 2U] == close) {
+    const uint8_t mid = src[pos + 1U];
+    if (mid != open && mid != '/' && mid != '"' && mid != '\'' && mid != '`') {
+      return (int64_t)(pos + 3U);
+    }
+  }
   uint32_t depth = 1;
   uint32_t i = pos + 1U;
+#ifdef TMT_DTS_USE_SIMD
+#if defined(__aarch64__)
+  const uint8x16_t v_open = vdupq_n_u8(open);
+  const uint8x16_t v_close = vdupq_n_u8(close);
+  const uint8x16_t v_slash = vdupq_n_u8('/');
+  const uint8x16_t v_dq = vdupq_n_u8('"');
+  const uint8x16_t v_sq = vdupq_n_u8('\'');
+  const uint8x16_t v_bt = vdupq_n_u8('`');
+#elif defined(__x86_64__) && defined(__SSE2__)
+  const __m128i v_open = _mm_set1_epi8((char)open);
+  const __m128i v_close = _mm_set1_epi8((char)close);
+  const __m128i v_slash = _mm_set1_epi8('/');
+  const __m128i v_dq = _mm_set1_epi8('"');
+  const __m128i v_sq = _mm_set1_epi8('\'');
+  const __m128i v_bt = _mm_set1_epi8('`');
+#endif
+#endif
   while (i < size) {
 #ifdef TMT_DTS_USE_SIMD
+#if defined(__aarch64__)
     while (size - i >= 16U) {
-      const unsigned run = dts_simd_struct_run(src + i);
-      i += run;
-      if (run < 16U) break;
+      const uint8x16_t b = vld1q_u8(src + i);
+      const uint8x16_t h1 = vorrq_u8(vceqq_u8(b, v_open), vceqq_u8(b, v_close));
+      const uint8x16_t h2 = vorrq_u8(vceqq_u8(b, v_slash), vceqq_u8(b, v_dq));
+      const uint8x16_t h3 = vorrq_u8(vceqq_u8(b, v_sq), vceqq_u8(b, v_bt));
+      const uint8x16_t hits = vorrq_u8(h1, vorrq_u8(h2, h3));
+      const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
+      if (!mask) { i += 16U; continue; }
+      i += (unsigned)(__builtin_ctzll(mask) >> 2);
+      break;
     }
     if (i >= size) break;
+#elif defined(__x86_64__) && defined(__SSE2__)
+    while (size - i >= 16U) {
+      const __m128i b = _mm_loadu_si128((const __m128i *)(src + i));
+      const __m128i h1 = _mm_or_si128(_mm_cmpeq_epi8(b, v_open), _mm_cmpeq_epi8(b, v_close));
+      const __m128i h2 = _mm_or_si128(_mm_cmpeq_epi8(b, v_slash), _mm_cmpeq_epi8(b, v_dq));
+      const __m128i h3 = _mm_or_si128(_mm_cmpeq_epi8(b, v_sq), _mm_cmpeq_epi8(b, v_bt));
+      const unsigned mask = (unsigned)_mm_movemask_epi8(_mm_or_si128(h1, _mm_or_si128(h2, h3)));
+      if (!mask) { i += 16U; continue; }
+      i += (unsigned)__builtin_ctz(mask);
+      break;
+    }
+    if (i >= size) break;
+#endif
 #endif
     const uint8_t c = src[i];
     if (c == open) { depth++; i++; continue; }
@@ -751,14 +833,6 @@ static bool format_params(
   const dts_span_t trimmed = trim_span(src, start, end);
   if (trimmed.len == 0) return true;
 
-  /* Reject any comments inside parameter lists conservatively. */
-  for (uint32_t i = 0; i + 1U < trimmed.len; i++) {
-    if (src[trimmed.start + i] == '/' &&
-        (src[trimmed.start + i + 1U] == '/' || src[trimmed.start + i + 1U] == '*')) {
-      return false;
-    }
-  }
-
   dts_param_t stack_params[32];
   dts_param_t *params = stack_params;
   uint32_t param_cap = 32;
@@ -774,6 +848,7 @@ static bool format_params(
     const uint8_t c = (i < lim) ? src[i] : 0;
     if (i < lim) {
       if (c == '`' || c == '@') { ok = false; break; }
+      if (c == '/' && i + 1U < lim && (src[i + 1U] == '/' || src[i + 1U] == '*')) { ok = false; break; }
       if (c == '"' || c == '\'') {
         if (!in_default) { ok = false; break; }
         const int64_t str_end = skip_string(src, lim, i);
@@ -1620,8 +1695,7 @@ static bool emit_class_decl(
   const uint32_t name_end = scan_ident_end(src, size, name_start);
   if (name_end < size && src[name_end] >= 0x80U) return false;
   if (*self_verified_io && seen_values) {
-    if (set_contains_bytes(seen_values, src + name_start, name_end - name_start) ||
-        !set_insert(seen_values, name_start, name_end - name_start)) {
+    if (!set_insert_unique(seen_values, name_start, name_end - name_start)) {
       *self_verified_io = false;
     }
   }
@@ -2011,6 +2085,7 @@ typedef struct {
   dts_tgt_slot_t *slots;
   uint32_t cap;
   uint64_t first_mask;
+  uint64_t second_mask;
   uint64_t len_mask;
   bool has_comment;
   bool ok;
@@ -2020,6 +2095,7 @@ typedef struct {
 static void tgt_table_init(dts_tgt_table_t *t, const uint8_t *src, uint32_t expected_entries) {
   t->src = src;
   t->first_mask = 0;
+  t->second_mask = 0;
   t->len_mask = 0;
   t->has_comment = false;
   uint32_t cap = 64U;
@@ -2043,6 +2119,7 @@ static void tgt_table_free(dts_tgt_table_t *t) {
 static void tgt_table_add(dts_tgt_table_t *t, uint32_t start, uint32_t len) {
   if (!t->ok || len == 0) return;
   t->first_mask |= (1ULL << (t->src[start] & 63U));
+  t->second_mask |= (len > 1U ? (1ULL << (t->src[start + 1U] & 63U)) : 1ULL);
   t->len_mask |= (len < 64U ? (1ULL << len) : (1ULL << 63U));
   const uint32_t h = fnv1a(t->src + start, len);
   const uint32_t mask = t->cap - 1U;
@@ -2063,6 +2140,8 @@ static void tgt_table_add(dts_tgt_table_t *t, uint32_t start, uint32_t len) {
 static inline dts_tgt_slot_t *tgt_table_find(dts_tgt_table_t *t, const uint8_t *bytes, uint32_t len) {
   if (len == 0) return NULL;
   if (!(t->first_mask & (1ULL << (bytes[0] & 63U)))) return NULL;
+  const uint64_t sbit = (len > 1U) ? (1ULL << (bytes[1] & 63U)) : 1ULL;
+  if (!(t->second_mask & sbit)) return NULL;
   const uint64_t lbit = (len < 64U) ? (1ULL << len) : (1ULL << 63U);
   if (!(t->len_mask & lbit)) return NULL;
   const uint32_t h = fnv1a(bytes, len);
@@ -2079,16 +2158,48 @@ static inline dts_tgt_slot_t *tgt_table_find(dts_tgt_table_t *t, const uint8_t *
 }
 
 static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t *t) {
+  const uint64_t fmask = t->first_mask;
+  const uint64_t smask = t->second_mask;
+  const uint64_t lmask = t->len_mask;
+
+  /* Build a 256-byte trigger LUT: only stop at target-start letters, 'i' (infer), '/', quotes, '<', '>'. */
+  uint8_t stop_lut[256];
+  memset(stop_lut, 0, sizeof(stop_lut));
+  stop_lut['/'] = 1;
+  stop_lut['`'] = 1;
+  stop_lut['"'] = 1;
+  stop_lut['\''] = 1;
+  stop_lut['<'] = 1;
+  stop_lut['>'] = 1;
+  stop_lut['i'] = 1;
+  const uint64_t id_mask = fmask;
+  if (id_mask & (1ULL << ('$' & 63U))) stop_lut['$'] = 1;
+  if (id_mask & (1ULL << ('_' & 63U))) stop_lut['_'] = 1;
+  for (uint32_t ch = 'A'; ch <= 'Z'; ch++) {
+    if (id_mask & (1ULL << (ch & 63U))) stop_lut[ch] = 1;
+  }
+  for (uint32_t ch = 'a'; ch <= 'z'; ch++) {
+    if (id_mask & (1ULL << (ch & 63U))) stop_lut[ch] = 1;
+  }
+
   uint32_t fn_tparam_depth = 0;
-  bool prev_was_ident = false;
   uint32_t i = 0;
   while (i < len) {
-    const uint8_t c = body[i];
-    if (is_ws(c)) {
-      i = skip_ws(body, len, i);
-      continue;
+    while (i + 4U <= len &&
+           !stop_lut[body[i]] && !stop_lut[body[i + 1U]] &&
+           !stop_lut[body[i + 2U]] && !stop_lut[body[i + 3U]]) {
+      i += 4U;
     }
+    while (i < len && !stop_lut[body[i]]) i++;
+    if (i >= len) break;
+
+    const uint8_t c = body[i];
     if (is_id_start(c)) {
+      /* Ignore letters in the middle of a longer identifier. */
+      if (i > 0 && is_id_part(body[i - 1U])) {
+        i++;
+        continue;
+      }
       const uint32_t st = i;
       i = scan_ident_end(body, len, i);
       const uint32_t id_len = i - st;
@@ -2101,19 +2212,22 @@ static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t
           if (inf_slot) inf_slot->flags |= TGT_F_UNSAFE;
         }
       }
-      dts_tgt_slot_t *slot = tgt_table_find(t, body + st, id_len);
-      if (slot) {
-        const bool prev_is_dot = (st > 0 && body[st - 1U] == '.');
-        const bool prev_is_spread = (prev_is_dot && st >= 3U && body[st - 2U] == '.' && body[st - 3U] == '.');
-        if (!prev_is_dot || prev_is_spread) {
-          slot->flags |= TGT_F_USED;
-          if (fn_tparam_depth > 0) slot->flags |= TGT_F_UNSAFE;
-          uint32_t j = skip_ws(body, len, i);
-          if (j < len && body[j] == '?') j = skip_ws(body, len, j + 1U);
-          if (j < len && body[j] == ':') slot->flags |= TGT_F_UNSAFE;
+      if ((fmask & (1ULL << (c & 63U))) &&
+          (lmask & (id_len < 64U ? (1ULL << id_len) : (1ULL << 63U))) &&
+          (smask & (id_len > 1U ? (1ULL << (body[st + 1U] & 63U)) : 1ULL))) {
+        dts_tgt_slot_t *slot = tgt_table_find(t, body + st, id_len);
+        if (slot) {
+          const bool prev_is_dot = (st > 0 && body[st - 1U] == '.');
+          const bool prev_is_spread = (prev_is_dot && st >= 3U && body[st - 2U] == '.' && body[st - 3U] == '.');
+          if (!prev_is_dot || prev_is_spread) {
+            slot->flags |= TGT_F_USED;
+            if (fn_tparam_depth > 0) slot->flags |= TGT_F_UNSAFE;
+            uint32_t j = skip_ws(body, len, i);
+            if (j < len && body[j] == '?') j = skip_ws(body, len, j + 1U);
+            if (j < len && body[j] == ':') slot->flags |= TGT_F_UNSAFE;
+          }
         }
       }
-      prev_was_ident = true;
       continue;
     }
     if (c == '/' && i + 1U < len) {
@@ -2148,30 +2262,46 @@ static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t
         }
         i++;
       }
-      prev_was_ident = false;
       continue;
     }
     if (c == '<') {
+      /* Check if preceded by an identifier token (skipping whitespace backwards). */
+      uint32_t p = i;
+      while (p > 0 && is_ws(body[p - 1U])) p--;
+      bool prev_was_ident = false;
+      if (p > 0 && is_id_part(body[p - 1U])) {
+        uint32_t s = p;
+        while (s > 0 && is_id_part(body[s - 1U])) s--;
+        prev_was_ident = is_id_start(body[s]);
+      }
       bool is_tparam_list = !prev_was_ident;
       if (!is_tparam_list) {
-        const int64_t close = skip_balanced(body, len, i, '<', '>');
+        /* Fast inline scan for simple `<T>` / `<K, V>` before falling back to skip_balanced. */
+        uint32_t k = i + 1U;
+        uint32_t d = 1U;
+        bool need_fallback = false;
+        while (k < len && d > 0) {
+          const uint8_t kc = body[k];
+          if (kc == '>') { d--; k++; continue; }
+          if (kc == '<') { d++; k++; continue; }
+          if (kc == '/' || kc == '"' || kc == '\'' || kc == '`') { need_fallback = true; break; }
+          k++;
+        }
+        int64_t close = need_fallback ? skip_balanced(body, len, i, '<', '>') : (d == 0 ? (int64_t)k : -1);
         if (close > 0) {
           const uint32_t after = skip_ws(body, len, (uint32_t)close);
           if (after < len && body[after] == '(') is_tparam_list = true;
         }
       }
       if (is_tparam_list) fn_tparam_depth++;
-      prev_was_ident = false;
       i++;
       continue;
     }
     if (c == '>') {
       if (fn_tparam_depth > 0) fn_tparam_depth--;
-      prev_was_ident = false;
       i++;
       continue;
     }
-    prev_was_ident = false;
     i++;
   }
 }
@@ -2328,7 +2458,8 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
   dts_set_t tparams_set;
   set_init(&tparams_set, source, 32U);
   dts_set_t seen_values;
-  set_init(&seen_values, source, 32U);
+  const uint32_t seen_init_cap = (size >= 32768U) ? 1024U : ((size >= 8192U) ? 256U : 32U);
+  set_init(&seen_values, source, seen_init_cap);
   if (tparams_set.oom || seen_values.oom) {
     set_free(&tparams_set);
     set_free(&seen_values);
@@ -2363,14 +2494,12 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
           if (li->kind == 0) {
             for (uint32_t k = 0; k < li->item_count; k++) {
               const dts_imp_item_t *it = &imp_items[li->item_offset + k];
-              if (set_contains_bytes(&seen_values, source + it->local.start, it->local.len) ||
-                  !set_insert(&seen_values, it->local.start, it->local.len)) {
+              if (!set_insert_unique(&seen_values, it->local.start, it->local.len)) {
                 self_verified = false;
                 break;
               }
             }
-          } else if (set_contains_bytes(&seen_values, source + li->single_local.start, li->single_local.len) ||
-                     !set_insert(&seen_values, li->single_local.start, li->single_local.len)) {
+          } else if (!set_insert_unique(&seen_values, li->single_local.start, li->single_local.len)) {
             self_verified = false;
           }
         }
@@ -2484,8 +2613,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
             ok = false; break;
           }
           if (self_verified) {
-            if (set_contains_bytes(&seen_values, source + nstart, nend - nstart) ||
-                !set_insert(&seen_values, nstart, nend - nstart)) {
+            if (!set_insert_unique(&seen_values, nstart, nend - nstart)) {
               self_verified = false;
             }
           }
@@ -2520,8 +2648,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
         const int64_t end = scan_stmt_end(source, size, (uint32_t)eq_at + 1U, true);
         if (end < 0) { ok = false; break; }
         if (self_verified) {
-          if (set_contains_bytes(&seen_values, source + nstart, nend - nstart) ||
-              !set_insert(&seen_values, nstart, nend - nstart) ||
+          if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
               !verify_simple_type(source, type_span.start, type_span.start + type_span.len, 0) ||
               !verify_simple_expr(source, (uint32_t)eq_at + 1U, (uint32_t)end - 1U, 0, false)) {
             self_verified = false;
@@ -2613,8 +2740,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
             break;
           }
           if (self_verified) {
-            if (set_contains_bytes(&seen_values, source + nstart, nend - nstart) ||
-                !set_insert(&seen_values, nstart, nend - nstart) ||
+            if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
                 !verify_simple_type(source, ret_type.start, ret_type.start + ret_type.len, 0) ||
                 !verify_simple_block(source, (uint32_t)brace_at, (uint32_t)body_end, is_async_fn)) {
               self_verified = false;
@@ -2678,8 +2804,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
       if (self_verified) {
         const int64_t eq = scan_type_end(source, (uint32_t)end, nend, '=', ';');
         if (eq < 0 || (uint32_t)eq >= (uint32_t)end || source[eq] != '=' ||
-            set_contains_bytes(&seen_values, source + nstart, nend - nstart) ||
-            !set_insert(&seen_values, nstart, nend - nstart) ||
+            !set_insert_unique(&seen_values, nstart, nend - nstart) ||
             !verify_simple_expr(source, (uint32_t)eq + 1U, (uint32_t)end - 1U, 0, false)) {
           self_verified = false;
         }
@@ -2731,8 +2856,7 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
         const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
         if (body_end < 0) { ok = false; break; }
         if (self_verified) {
-          if (set_contains_bytes(&seen_values, source + nstart, nend - nstart) ||
-              !set_insert(&seen_values, nstart, nend - nstart) ||
+          if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
               !verify_simple_block(source, (uint32_t)brace_at, (uint32_t)body_end, is_async_local)) {
             self_verified = false;
           }

@@ -37,9 +37,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            node: '24'
+            node: '26'
           - os: macos-15
-            node: '24'
+            node: '26'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
