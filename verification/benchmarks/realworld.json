@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "suites": [
+    {
+      "id": "typescript-checker",
+      "name": "TypeScript checker.ts",
+      "repository": "microsoft/TypeScript",
+      "tag": "v6.0.3",
+      "revision": "050880ce59e30b356b686bd3144efe24f875ebc8",
+      "kind": "raw",
+      "path": "src/compiler/checker.ts",
+      "benchmarks": [
+        "compile"
+      ],
+      "fileCount": 1,
+      "totalBytes": 3151774,
+      "corpusSha256": "c91f0f529fa41941406d9d9fa82b7bf7774dcd6d12143dba782aca59e0998c4a"
+    },
+    {
+      "id": "zod",
+      "name": "Zod (packages/zod/src)",
+      "repository": "colinhacks/zod",
+      "tag": "v4.6.7",
+      "revision": "b500a2ee95134f81d74da7911d7378dd2853d042",
+      "kind": "tarball",
+      "include": [
+        "^packages/zod/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile"
+      ],
+      "fileCount": 136,
+      "totalBytes": 1372764,
+      "corpusSha256": "ee45f4339f1c6cf7948651eb09f2fe7f61893c1d6af9822182be3de3393a6b91"
+    },
+    {
+      "id": "excalidraw-tsx",
+      "name": "Excalidraw TSX",
+      "repository": "excalidraw/excalidraw",
+      "tag": "v0.18.1",
+      "revision": "a2ec2889babf7d2295469c6d90ebe77fae57df84",
+      "kind": "tarball",
+      "include": [
+        "^packages/excalidraw/.*\\.tsx$"
+      ],
+      "exclude": [
+        "\\.test\\.tsx$",
+        "\\.stories\\.tsx$"
+      ],
+      "benchmarks": [
+        "compile"
+      ],
+      "fileCount": 175,
+      "totalBytes": 1194659,
+      "corpusSha256": "aeb39bc6f965bfc1253c118f193754135343e1479e6e1317f738a5a5e4a92946"
+    },
+    {
+      "id": "vuejs-core",
+      "name": "Vue 3 core (reactivity/runtime-core/shared)",
+      "repository": "vuejs/core",
+      "tag": "v3.5.46",
+      "revision": "7de9e41b61b2d890fd4be408068da75cbeb05709",
+      "kind": "tarball",
+      "include": [
+        "^packages/(reactivity|runtime-core|shared)/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "dts"
+      ],
+      "fileCount": 94,
+      "totalBytes": 765436,
+      "corpusSha256": "e069a24b80572fe60683295df14958730059633a1999f4278b5f9e4360e0f99a"
+    }
+  ]
+}
