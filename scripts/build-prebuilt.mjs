@@ -100,7 +100,7 @@ function systemRequirementDefects(target, file) {
     const header = captured('objdump', ['-p', file]);
     const needed = [...header.matchAll(/^\s*NEEDED\s+(\S+)$/gm)].map(match => match[1]);
     const allowed = target.libc === 'musl' ? /^(libc\.musl-\w+\.so\.1|libc\.so|libgcc_s\.so\.1)$/ :
-      /^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-[\w-]+\.so\.\d)$/;
+      /^(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libgcc_s\.so\.1|ld-linux-[\w-]+\.so\.\d)$/;
     for (const library of needed) {
       if (!allowed.test(library)) defects.push(`${file}: needs ${library}`);
     }

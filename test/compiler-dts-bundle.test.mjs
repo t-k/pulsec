@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import {
   bundleDeclarations,
@@ -285,8 +286,8 @@ test('bundleDeclarations Astra Phase 2-3 review regressions', async () => {
 
 test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) work end-to-end', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'pulsec-dts-cli-'));
-  const pulsecBin = new URL('../bin/pulsec.mjs', import.meta.url).pathname;
-  const dtsBin = new URL('../bin/pulsec-dts.mjs', import.meta.url).pathname;
+  const pulsecBin = fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url));
+  const dtsBin = fileURLToPath(new URL('../bin/pulsec-dts.mjs', import.meta.url));
   try {
     const srcDir = join(tmp, 'src');
     const sharedDir = join(tmp, 'shared');
@@ -338,7 +339,7 @@ test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) 
     // 7. Safety guard: refuse symlink inside --out-dir escaping outside
     const symOut = join(tmp, 'sym-out');
     mkdirSync(symOut, { recursive: true });
-    symlinkSync(sharedDir, join(symOut, 'escaped'));
+    symlinkSync(sharedDir, join(symOut, 'escaped'), process.platform === 'win32' ? 'junction' : 'dir');
     const symSrc = join(tmp, 'sym-src');
     mkdirSync(join(symSrc, 'escaped'), { recursive: true });
     writeFileSync(join(symSrc, 'escaped', 'a.ts'), 'export const a: number = 1;\n');
