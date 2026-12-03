@@ -3795,9 +3795,15 @@ tmt_triple_slash_kind tmt_triple_slash(uint8_t *source, uint32_t size) {
       uint32_t end = at;
       while (end < limit && source[end] != '\n' && source[end] != '\r') end++;
       if (end - at >= 3 && source[at + 2] == '/') {
-        if (end - at >= 4 && source[at + 3] == '/') return TMT_TRIPLE_SLASH_OTHER;
-        if (!plain_triple_slash_line(source + at + 3, end - at - 3)) return TMT_TRIPLE_SLASH_OTHER;
-        kind = TMT_TRIPLE_SLASH_PLAIN;
+        if (end - at >= 4 && source[at + 3] == '/') {
+          /* Decorative 4+ slash banners without '<' (e.g. '//////') are plain comments,
+           * while '//// <reference ...>' conservatively defers to TypeScript. */
+          if (memchr(source + at + 4, '<', end - at - 4)) return TMT_TRIPLE_SLASH_OTHER;
+          kind = TMT_TRIPLE_SLASH_PLAIN;
+        } else {
+          if (!plain_triple_slash_line(source + at + 3, end - at - 3)) return TMT_TRIPLE_SLASH_OTHER;
+          kind = TMT_TRIPLE_SLASH_PLAIN;
+        }
       } else {
         for (uint32_t index = at + 2; index + 2 < end; index++) {
           if (source[index] == '/' && source[index + 1] == '/' && source[index + 2] == '/') return TMT_TRIPLE_SLASH_OTHER;

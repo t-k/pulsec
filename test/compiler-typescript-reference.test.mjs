@@ -1714,6 +1714,15 @@ test('a script behind well-formed triple-slash comments is published natively', 
   for (const source of ['/// <reference />\nvar x: number = 1;', '/// <amd-module name="a"/>\nvar x: number = 1;']) {
     assert.notEqual(compile(Buffer.from(source), { file: 'script.ts' }).backend, 'pulse', source);
   }
+  // Decorative banner comments with 4+ slashes (e.g. Zod zsf.ts) are not triple-slash directives.
+  const bannerTypeOnly = '///////////////////////////////////////////////////\nexport interface Banner { x: number }\n';
+  assert.equal(compile(Buffer.from(bannerTypeOnly), { file: 'banner.ts' }).backend, 'pulse');
+  const bannerRuntime = '//// banner ////\nexport const v: number = 1;\n';
+  assert.equal(compile(Buffer.from(bannerRuntime), { file: 'banner.mts' }).backend, 'pulse');
+  const bannerWithValidRef = '//// banner ////\n/// <reference types="node"/>\nexport const v: number = 1;\n';
+  assert.equal(compile(Buffer.from(bannerWithValidRef), { file: 'banner.ts' }).backend, 'pulse');
+  const bannerWithInvalidRef = '//// banner ////\n/// <reference />\nexport const v: number = 1;\n';
+  assert.equal(compile(Buffer.from(bannerWithInvalidRef), { file: 'banner.ts' }).diagnostics[0]?.code, 1084);
 });
 
 test('a line or paragraph separator ends the interpreter line as well', () => {

@@ -49,15 +49,15 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
   item->status = TMT_DTS_BATCH_NATIVE_DEFER;
 
   /* Hybrid dispatch:
-   * - Small/medium files (<32KB): run verified native Pulse emitter in parallel across worker threads
-   *   so main-thread V8 CompileModule is completely avoided (scales linearly with cores).
-   * - Large files (>=32KB): single-pass C11+SIMD fast-strip is ~4.5x faster than full Pulse lowering,
-   *   and main-thread V8 validation of those few large files overlaps with background workers.
+   * - Tiny files (<1KB): run verified native Pulse emitter in parallel across worker threads
+   *   so main-thread V8 CompileModule is avoided.
+   * - Larger ASCII files (>=1KB): single-pass C11+SIMD fast-strip is ~4.5x faster than full Pulse
+   *   lowering, and main-thread V8 validation of >=4KB files overlaps with background workers.
    * Under TMT_AUDIT_V8, never call tmt_emit_annotated_module_ws off the V8 main thread. */
 #ifdef TMT_AUDIT_V8
   const bool prefer_fast_strip = true;
 #else
-  const bool prefer_fast_strip = (dts.ascii && item->size >= 32768U);
+  const bool prefer_fast_strip = (dts.ascii && item->size >= 1024U);
 #endif
 
 #ifndef TMT_AUDIT_V8
@@ -385,7 +385,7 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   if (order) {
     size_t out_i = 0;
     for (size_t i = 0; i < count; i++) {
-      if (items[i].size >= 32768U) order[out_i++] = i;
+      if (items[i].size >= 4096U) order[out_i++] = i;
     }
     large_count = out_i;
     /* Order the large bucket descending so the largest file starts immediately on slot 0.
@@ -417,10 +417,10 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
       }
     }
     for (size_t i = 0; i < count; i++) {
-      if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
+      if (items[i].size >= 1024U && items[i].size < 4096U) order[out_i++] = i;
     }
     for (size_t i = 0; i < count; i++) {
-      if (items[i].size < 12288U) order[out_i++] = i;
+      if (items[i].size < 1024U) order[out_i++] = i;
     }
   }
 
