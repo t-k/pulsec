@@ -183,7 +183,7 @@ class LoaderFsCache {
     if (entry !== undefined && !forceRefresh) return entry;
     try {
       const st = fs.statSync(dirPath);
-      if (entry && entry.mtimeMs === st.mtimeMs) return entry;
+      if (entry && entry.mtimeMs === st.mtimeMs && process.platform !== 'win32') return entry;
       const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
       const files = new Set();
       const dirs = new Set();
