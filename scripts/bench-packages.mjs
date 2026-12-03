@@ -354,8 +354,14 @@ try {
   await bundleEntries({ entries: { a: entryA, b: entryB }, cache: warmBundleCache });
   const warmProjCache = createDtsCache();
   await emitProject({ inputs: [srcDir], outDir, rootDir: srcDir, cache: warmProjCache });
+  const outDirTs = path.join(dtsTmp, 'dist-ts');
+  fs.mkdirSync(outDirTs, { recursive: true });
+  const srcFiles = fs.readdirSync(srcDir).map(f => ({
+    src: path.join(srcDir, f),
+    dest: path.join(outDirTs, f.replace(/\.ts$/, '.d.ts')),
+  }));
 
-  const dtsDiskRes = await runInterleaved([
+  const dtsDiskRunners = [
     {
       key: 'coreSeq',
       fn: async () => {
@@ -367,7 +373,23 @@ try {
     { key: 'bundleWarm', fn: () => bundleEntries({ entries: { a: entryA, b: entryB }, cache: warmBundleCache }) },
     { key: 'projCold', fn: () => emitProject({ inputs: [srcDir], outDir, rootDir: srcDir, skipUnchanged: false }) },
     { key: 'projWarm', fn: () => emitProject({ inputs: [srcDir], outDir, rootDir: srcDir, cache: warmProjCache }) },
-  ], Math.min(rounds, 5), 1);
+  ];
+  if (ts) {
+    dtsDiskRunners.push({
+      key: 'tsProjDisk',
+      fn: async () => {
+        await Promise.all(srcFiles.map(async item => {
+          const text = await fs.promises.readFile(item.src, 'utf8');
+          const res = ts.transpileDeclaration(text, {
+            fileName: item.src,
+            compilerOptions: { isolatedDeclarations: true, declaration: true },
+          });
+          await fs.promises.writeFile(item.dest, res.outputText, 'utf8');
+        }));
+      },
+    });
+  }
+  const dtsDiskRes = await runInterleaved(dtsDiskRunners, Math.min(rounds, 5), 1);
 
   const dtsComp = [dtsMemRes.oxcDts, dtsMemRes.tsDts].filter(v => typeof v === 'number');
   const fastestDtsComp = dtsComp.length > 0 ? Math.min(...dtsComp) : null;
@@ -386,8 +408,11 @@ try {
   console.log(
     `bundleEntries: cold=${dtsDiskRes.bundleCold.toFixed(2)}ms  warm=${dtsDiskRes.bundleWarm.toFixed(2)}ms  vs seq=${dtsDiskRes.coreSeq.toFixed(2)}ms (${bundleRatio.toFixed(2)}x)`,
   );
+  const projRatio = typeof dtsDiskRes.tsProjDisk === 'number' ? dtsDiskRes.tsProjDisk / dtsDiskRes.projCold : null;
+  const projPass = projRatio === null || projRatio >= minRatio;
+  if (!projPass) failures.push(`@pulsec/dts emitProject cold: ${dtsDiskRes.projCold.toFixed(2)}ms vs ts.transpileDeclaration (disk) ${dtsDiskRes.tsProjDisk.toFixed(2)}ms (${projRatio.toFixed(2)}x)`);
   console.log(
-    `emitProject: cold=${dtsDiskRes.projCold.toFixed(2)}ms  warm=${dtsDiskRes.projWarm.toFixed(2)}ms  vs ts.transpileDeclaration=${dtsMemRes.tsDts ? `${(dtsMemRes.tsDts / dtsDiskRes.projCold).toFixed(1)}x` : 'n/a'}`,
+    `emitProject: cold=${dtsDiskRes.projCold.toFixed(2)}ms  warm=${dtsDiskRes.projWarm.toFixed(2)}ms  vs ts.transpileDeclaration (disk)=${dtsDiskRes.tsProjDisk ? `${dtsDiskRes.tsProjDisk.toFixed(2)}ms (${projRatio.toFixed(2)}x)` : 'n/a'}`,
   );
 
   md.push('### `@pulsec/dts` Declaration Emission & Bundling (122 TS modules)');
@@ -399,11 +424,8 @@ try {
   md.push(
     `| \`bundleEntries\` (2 entries, 122-mod graph) | ${dtsDiskRes.bundleCold.toFixed(2)} ms (cold) / ${dtsDiskRes.bundleWarm.toFixed(2)} ms (warm) | sequential ${dtsDiskRes.coreSeq.toFixed(2)} ms | **${bundleRatio.toFixed(2)}x** (cold) | ${bundlePass ? 'PASS' : 'FAIL'} |`,
   );
-  const projRatio = typeof dtsMemRes.tsDts === 'number' ? dtsMemRes.tsDts / dtsDiskRes.projCold : null;
-  const projPass = projRatio === null || projRatio >= minRatio;
-  if (!projPass) failures.push(`@pulsec/dts emitProject cold: ${dtsDiskRes.projCold.toFixed(2)}ms vs ts.transpileDeclaration ${dtsMemRes.tsDts.toFixed(2)}ms (${projRatio.toFixed(2)}x)`);
   md.push(
-    `| \`emitProject\` (122 files on disk) | ${dtsDiskRes.projCold.toFixed(2)} ms (cold) / ${dtsDiskRes.projWarm.toFixed(2)} ms (warm) | \`ts.transpileDeclaration\` ${dtsMemRes.tsDts ? `${dtsMemRes.tsDts.toFixed(2)} ms` : 'n/a'} | **${projRatio ? `${projRatio.toFixed(1)}x` : 'n/a'}** (cold) | ${projRatio !== null ? (projPass ? 'PASS' : 'FAIL') : 'INFO'} |`,
+    `| \`emitProject\` (122 files on disk) | ${dtsDiskRes.projCold.toFixed(2)} ms (cold) / ${dtsDiskRes.projWarm.toFixed(2)} ms (warm) | \`ts.transpileDeclaration\` (disk) ${dtsDiskRes.tsProjDisk ? `${dtsDiskRes.tsProjDisk.toFixed(2)} ms` : 'n/a'} | **${projRatio ? `${projRatio.toFixed(2)}x` : 'n/a'}** (cold) | ${projRatio !== null ? (projPass ? 'PASS' : 'FAIL') : 'INFO'} |`,
   );
   md.push('');
 } finally {

@@ -213,7 +213,7 @@ class LoaderFsCache {
       if (allowRefresh) {
         try {
           const st = fs.statSync(dir);
-          if (st.mtimeMs !== entry.mtimeMs) {
+          if (st.mtimeMs !== entry.mtimeMs || (process.platform === 'win32' && !hasFileDirect(candidatePath))) {
             entry = this.getDir(dir, true);
             if (!entry || !entry.files.has(base)) return false;
           }
