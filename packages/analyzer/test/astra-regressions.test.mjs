@@ -177,3 +177,96 @@ test('Astra R1: deep dependency chain (5000 nodes) topologicalOrder and findCycl
   assert.equal(topo[N - 1], 'm0.ts');
   assert.deepEqual(graph.findCycles(), []);
 });
+
+test('Astra R2: export const ASI, comparison <, regex, template, JSX, and sideEffectFreeHint', () => {
+  // Semicolonless consecutive declarations + import
+  const r1 = analyzeModule(`export const a = 1\nexport const b = 2\nimport "./setup.js"\n`, { file: 'a.ts' });
+  assert.deepEqual(r1.exports.map(e => e.name), ['a', 'b']);
+  assert.deepEqual(r1.imports.map(i => i.specifier), ['./setup.js']);
+
+  // Comparison < inside initializer does not swallow following export
+  const r2 = analyzeModule(`export const a = x < y; export const b = 2;\n`, { file: 'b.ts' });
+  assert.deepEqual(r2.exports.map(e => e.name), ['a', 'b']);
+
+  // Template interpolation, regex, and JSX inside export const initializers
+  const r3 = analyzeModule(
+    `export const t = \`\${require("real")}\`;\nexport const pat = /require("ghost")/;\nexport const el = <p>require("ghost")</p>;\n`,
+    { file: 'c.tsx' }
+  );
+  assert.deepEqual(r3.requires.map(r => r.specifier), ['real']);
+
+  // Side effects inside array literal and dynamic import initializer
+  assert.equal(analyzeModule(`export const xs = [register()];\n`, { file: 'd.ts' }).sideEffectFreeHint, false);
+  assert.equal(analyzeModule(`export const p = import("runtime");\n`, { file: 'e.ts' }).sideEffectFreeHint, false);
+});
+
+test('Astra R2: control header comment, obj.if(), throw /re/, JSX child self-closing & < comparison', () => {
+  const r1 = analyzeModule(`export function f(ok: boolean, s: string) { if (ok) /* comment */ /require("ghost")/.test(s); }`, { file: 'a.ts' });
+  assert.deepEqual(r1.requires, []);
+
+  const r2 = analyzeModule(`export function f(obj: any, ok: boolean) { return obj.if(ok) / require("real"); }`, { file: 'b.ts' });
+  assert.deepEqual(r2.requires.map(r => r.specifier), ['real']);
+
+  const r3 = analyzeModule(`export function f() { const pad = 1234567890123456; throw /require("ghost")/; }`, { file: 'c.ts' });
+  assert.deepEqual(r3.requires, []);
+
+  const r4 = analyzeModule(`export function C(ok: boolean, a: number, b: number) { return <div>{ok ? <B/> : import("real")}{a<b ? import("x") : null}</div>; }`, { file: 'd.tsx' });
+  assert.deepEqual(r4.dynamicImports.map(d => d.specifier), ['real', 'x']);
+});
+
+test('Astra R2: multiline export type import(), const type annotation import(), BOM/NBSP leading import, dynamic import end', () => {
+  const r1 = analyzeModule(`export type T =\n  import("./types.js").T;\nconst x: import("./types2.js").T = value;\n`, { file: 'a.ts' });
+  assert.equal(r1.dynamicImports.length, 0);
+  assert.deepEqual(r1.imports.map(i => ({ s: i.specifier, k: i.kind })), [
+    { s: './types.js', k: 'type' },
+    { s: './types2.js', k: 'type' },
+  ]);
+
+  const bomSrc = `\uFEFFimport "./boot.js";\n`;
+  assert.deepEqual(analyzeModule(bomSrc, { file: 'bom.ts' }).imports.map(i => i.specifier), ['./boot.js']);
+
+  const nbspSrc = `\u00A0import "./boot2.js";\n`;
+  assert.deepEqual(analyzeModule(nbspSrc, { file: 'nbsp.ts' }).imports.map(i => i.specifier), ['./boot2.js']);
+
+  const dynSrc = `const p = import(pathVar);\n`;
+  const dr = analyzeModule(dynSrc, { file: 'dyn.ts' });
+  assert.equal(dynSrc.slice(dr.dynamicImports[0].start, dr.dynamicImports[0].end), 'import(pathVar)');
+});
+
+test('Astra R2: update() detects higher-priority pkg.ts over pkg/index.ts, reloads tsconfig, and exports wildcard specificity + default condition', () => {
+  // Higher-priority file shadowing directory index
+  const files = {
+    'entry.ts': `import { v } from './pkg'; export const out = v;`,
+    'pkg/index.ts': `export const v = 'dir';`,
+  };
+  const g = buildDependencyGraph({ entry: 'entry.ts', files });
+  assert.equal(g.getDependencies('entry.ts')[0], 'pkg/index.ts');
+
+  g.update('pkg.ts', { files: { 'pkg.ts': `export const v = 'file';` } });
+  assert.equal(g.getDependencies('entry.ts')[0], 'pkg.ts');
+  assert.equal(g.nodes.has('pkg/index.ts'), false);
+
+  // Exports wildcard specificity (`./*.js` beats `./*`) & default fallback with custom conditions
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-an-r2-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'node_modules/p/dist'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'node_modules/p/package.json'), JSON.stringify({
+      name: 'p',
+      exports: {
+        '.': { default: './dist/def.mjs' },
+        './*': './dist/generic.mjs',
+        './*.js': './dist/specific.mjs',
+      },
+    }));
+    fs.writeFileSync(path.join(tmp, 'node_modules/p/dist/def.mjs'), 'export const d = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'node_modules/p/dist/generic.mjs'), 'export const g = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'node_modules/p/dist/specific.mjs'), 'export const s = 1;\n');
+
+    const res = createResolver({ resolveNodeModules: true, conditions: ['browser'] });
+    const entry = path.join(tmp, 'entry.ts');
+    assert.ok(res.resolve(entry, 'p').path.endsWith('/dist/def.mjs'));
+    assert.ok(res.resolve(entry, 'p/a.js').path.endsWith('/dist/specific.mjs'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

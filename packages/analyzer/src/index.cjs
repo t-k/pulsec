@@ -6,13 +6,21 @@ const { native, buildNativeOpts, decodeRawAnalysis, extractSpecifiersFromRaw } =
 const { FastModuleResolver, createResolver, loadTsconfig } = require('./resolver.cjs');
 const { DependencyGraph, buildDependencyGraph, createAnalyzerCache, defaultConcurrency } = require('./graph.cjs');
 
+function snapshotIfShared(source) {
+  if (ArrayBuffer.isView(source) && typeof SharedArrayBuffer !== 'undefined' && source.buffer instanceof SharedArrayBuffer) {
+    return Buffer.from(source);
+  }
+  return source;
+}
+
 /**
  * Analyze a single TypeScript/TSX/JavaScript/JSX module in one native C11+SIMD pass.
  */
 function analyzeModule(source, options) {
+  const stable = snapshotIfShared(source);
   const opts = buildNativeOpts(options);
-  const raw = native.analyzeModuleRaw(source, opts);
-  return decodeRawAnalysis(raw, source);
+  const raw = native.analyzeModuleRaw(stable, opts);
+  return decodeRawAnalysis(raw, stable);
 }
 
 /**
@@ -20,8 +28,9 @@ function analyzeModule(source, options) {
  * without constructing any JS objects or strings.
  */
 function analyzeModuleRaw(source, options) {
+  const stable = snapshotIfShared(source);
   const opts = typeof options === 'number' ? options : buildNativeOpts(options);
-  return native.analyzeModuleRaw(source, opts);
+  return native.analyzeModuleRaw(stable, opts);
 }
 
 /**
@@ -29,9 +38,10 @@ function analyzeModuleRaw(source, options) {
  * without building full binding objects.
  */
 function extractSpecifiers(source, options) {
+  const stable = snapshotIfShared(source);
   const opts = buildNativeOpts(options);
-  const raw = native.analyzeModuleRaw(source, opts);
-  return extractSpecifiersFromRaw(raw, source);
+  const raw = native.analyzeModuleRaw(stable, opts);
+  return extractSpecifiersFromRaw(raw, stable);
 }
 
 /**
@@ -46,10 +56,10 @@ function analyzeBatch(inputs, options = {}) {
   for (let i = 0; i < inputs.length; i++) {
     const item = inputs[i];
     if (typeof item === 'string' || item instanceof Uint8Array) {
-      sources[i] = item;
+      sources[i] = snapshotIfShared(item);
       optsArr[i] = buildNativeOpts(options);
     } else {
-      sources[i] = item.source;
+      sources[i] = snapshotIfShared(item.source);
       optsArr[i] = buildNativeOpts({ ...options, file: item.file });
     }
   }

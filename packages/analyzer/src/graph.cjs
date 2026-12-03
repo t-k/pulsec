@@ -561,6 +561,9 @@ class DependencyGraph {
     for (const d of touchedDirs) {
       this.resolver.invalidateDir(d);
     }
+    if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
+      this.resolver.reloadTsconfig();
+    }
 
     const frontier = [];
 
@@ -615,6 +618,14 @@ class DependencyGraph {
               needsReresolve = true;
               break;
             }
+            /* Also re-resolve if a file was added/removed in an ancestor dir (e.g. pkg.ts overriding pkg/index.ts). */
+            for (const td of touchedDirs) {
+              if (td === '.' || td === '/' || e.to.startsWith(td.endsWith('/') ? td : `${td}/`)) {
+                needsReresolve = true;
+                break;
+              }
+            }
+            if (needsReresolve) break;
           }
         }
       }

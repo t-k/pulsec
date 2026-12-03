@@ -2270,11 +2270,11 @@ static napi_value analyze_batch_raw(napi_env env, napi_callback_info info) {
     uint32_t opts = TMT_AN_OPT_CJS;
     if (has_opts_arr) {
       napi_value oe;
-      if (napi_get_element(env, args[1], i, &oe) == napi_ok) {
-        napi_valuetype ot;
-        if (napi_typeof(env, oe, &ot) == napi_ok && ot == napi_number) {
-          napi_get_value_uint32(env, oe, &opts);
-        }
+      if (napi_get_element(env, args[1], i, &oe) != napi_ok) goto cleanup_err;
+      napi_valuetype ot;
+      if (napi_typeof(env, oe, &ot) != napi_ok) goto cleanup_err;
+      if (ot == napi_number) {
+        if (napi_get_value_uint32(env, oe, &opts) != napi_ok) goto cleanup_err;
       }
     }
     napi_valuetype vt;
@@ -2447,11 +2447,11 @@ static napi_value analyze_files_raw(napi_env env, napi_callback_info info) {
     uint32_t opts = TMT_AN_OPT_CJS;
     if (has_opts_arr) {
       napi_value oe;
-      if (napi_get_element(env, args[1], i, &oe) == napi_ok) {
-        napi_valuetype ot;
-        if (napi_typeof(env, oe, &ot) == napi_ok && ot == napi_number) {
-          napi_get_value_uint32(env, oe, &opts);
-        }
+      if (napi_get_element(env, args[1], i, &oe) != napi_ok) goto cleanup_err;
+      napi_valuetype ot;
+      if (napi_typeof(env, oe, &ot) != napi_ok) goto cleanup_err;
+      if (ot == napi_number) {
+        if (napi_get_value_uint32(env, oe, &opts) != napi_ok) goto cleanup_err;
       }
     }
     items[i].opts = opts;

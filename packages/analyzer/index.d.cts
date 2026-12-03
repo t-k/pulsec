@@ -233,7 +233,7 @@ export declare class DependencyGraph {
   findUnusedExports(opts?: { ignoreEntries?: boolean; includeTypeExports?: boolean }): UnusedExportInfo[];
   update(
     changedFiles: string | string[],
-    opts?: { files?: Record<string, string | Uint8Array>; pruneOrphans?: boolean }
+    opts?: { files?: Record<string, string | Uint8Array | null>; pruneOrphans?: boolean }
   ): this;
   toJSON(): { entries: string[]; nodes: Record<string, unknown> };
 }

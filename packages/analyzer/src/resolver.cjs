@@ -10,7 +10,7 @@ const INDEX_BASES = DEFAULT_EXTENSIONS.map(ext => `index${ext}`);
 
 const TS_EXT_REMAP = new Map([
   ['.js', ['.ts', '.tsx', '.d.ts', '.js']],
-  ['.jsx', ['.tsx', '.ts', '.jsx']],
+  ['.jsx', ['.tsx', '.ts', '.d.ts', '.jsx', '.js']],
   ['.mjs', ['.mts', '.d.mts', '.mjs']],
   ['.cjs', ['.cts', '.d.cts', '.cjs']],
 ]);
@@ -183,8 +183,10 @@ function matchPackageExports(exportsField, subpath, conditionSet) {
     if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
       return resolveExportCondition(exportsField[subpath], conditionSet);
     }
-    // Wildcard pattern match (`./*`, `#*`), longest prefix first
+    // Wildcard pattern match (`./*`, `#*`), longest prefix first then longest suffix (Node.js PATTERN_KEY_COMPARE)
     let bestKey = null;
+    let bestPrefixLen = -1;
+    let bestSuffixLen = -1;
     let bestMatched = null;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
@@ -193,8 +195,10 @@ function matchPackageExports(exportsField, subpath, conditionSet) {
       const prefix = key.slice(0, star);
       const suffix = key.slice(star + 1);
       if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= prefix.length + suffix.length) {
-        if (!bestKey || prefix.length > bestKey.indexOf('*')) {
+        if (prefix.length > bestPrefixLen || (prefix.length === bestPrefixLen && suffix.length > bestSuffixLen)) {
           bestKey = key;
+          bestPrefixLen = prefix.length;
+          bestSuffixLen = suffix.length;
           bestMatched = subpath.slice(prefix.length, subpath.length - suffix.length);
         }
       }
@@ -221,13 +225,14 @@ class FastModuleResolver {
     this.fileMap = options.fileMap || null;
     this.extensions = options.extensions || DEFAULT_EXTENSIONS;
     this.indexBases = this.extensions.map(ext => `index${ext}`);
-    this.importConditions = new Set(options.conditions || ['import', 'module', 'node', 'default']);
-    this.requireConditions = new Set(options.requireConditions || ['require', 'node', 'default']);
+    this.importConditions = new Set(options.conditions ? [...options.conditions, 'default'] : ['import', 'module', 'node', 'default']);
+    this.requireConditions = new Set(options.requireConditions ? [...options.requireConditions, 'default'] : ['require', 'node', 'default']);
     this.resolveNodeModules = options.resolveNodeModules === true;
     this.isExternal = compileExternalMatcher(options.external);
+    this.tsconfigPath = typeof options.tsconfig === 'string' ? options.tsconfig : null;
 
-    if (typeof options.tsconfig === 'string') {
-      this.tsconfig = loadTsconfig(options.tsconfig);
+    if (this.tsconfigPath) {
+      this.tsconfig = loadTsconfig(this.tsconfigPath);
     } else if (options.tsconfig && typeof options.tsconfig === 'object') {
       this.tsconfig = options.tsconfig;
     } else {
@@ -294,6 +299,14 @@ class FastModuleResolver {
     this.pkgCache.clear();
     this.resolveCache.clear();
     if (this.fileMap) this._rebuildVirtualDirs();
+  }
+
+  reloadTsconfig() {
+    if (this.tsconfigPath) {
+      this.tsconfig = loadTsconfig(this.tsconfigPath);
+      this.compiledPaths = this._compileTsconfigPaths();
+    }
+    this.resolveCache.clear();
   }
 
   clearCache() {

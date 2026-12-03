@@ -284,6 +284,7 @@ enum {
 #define AN_MAX_TMPL_DEPTH 64U
 #define AN_MAX_PAREN_DEPTH 128U
 #define AN_MAX_JSX_DEPTH 64U
+#define AN_MAX_DYN_DEPTH 32U
 
 typedef struct {
   const uint8_t *src;
@@ -304,15 +305,24 @@ typedef struct {
   bool meta_filename;
   bool has_top_import;
   bool in_type_stmt;
+  bool in_export_var;
+  bool type_wait_rhs;
+  uint32_t export_var_kind;
+  uint32_t export_var_flags;
+  uint32_t export_var_stmt_start;
   uint32_t brace_depth;
+  uint32_t paren_depth;
+  uint32_t bracket_depth;
   uint32_t tmpl_brace_stack[AN_MAX_TMPL_DEPTH];
   uint32_t tmpl_depth;
-  uint8_t paren_ctrl_stack[AN_MAX_PAREN_DEPTH];
-  uint32_t paren_depth;
   uint32_t jsx_depth;
   uint32_t jsx_expr_brace_stack[AN_MAX_JSX_DEPTH];
+  uint32_t jsx_expr_base_jsx_depth[AN_MAX_JSX_DEPTH];
   uint8_t jsx_expr_kind_stack[AN_MAX_JSX_DEPTH]; /* 1 = child expr, 2 = attr expr */
   uint32_t jsx_expr_depth;
+  uint32_t dyn_rec_stack[AN_MAX_DYN_DEPTH];
+  uint32_t dyn_paren_stack[AN_MAX_DYN_DEPTH];
+  uint32_t dyn_depth;
   uint8_t prev_tok;
   tmt_an_buf_t *buf;
 } an_ctx_t;
@@ -845,21 +855,35 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_po
 
   if (flags & TMT_AN_FLAG_DYNAMIC) {
     /* Rewind to right after '(' so the main loop scans nested require()/import() inside the argument! */
-    an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, after_lparen, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
+    if (!is_type_pos) c->has_side_effect = true;
+    uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, after_lparen, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
+    if (ridx != TMT_AN_NONE && c->dyn_depth < AN_MAX_DYN_DEPTH) {
+      c->dyn_rec_stack[c->dyn_depth] = ridx;
+      c->dyn_paren_stack[c->dyn_depth] = c->paren_depth;
+      c->dyn_depth++;
+    }
+    c->paren_depth++;
     c->pos = after_lparen;
     c->prev_tok = PREV_OTHER;
     return;
   }
 
   /* Static specifier followed by ')' or ', { with: ... }' */
+  if (!is_type_pos) c->has_side_effect = true;
   if (c->pos < c->len && c->src[c->pos] == ')') {
     c->pos++;
     an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
     c->prev_tok = PREV_EXPR_END;
     return;
   }
-  /* Has second argument after ',' — emit record and let main loop scan the 2nd argument. */
-  an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
+  /* Has second argument after ',' — emit record and record paren depth so closing ')' updates end. */
+  uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
+  if (ridx != TMT_AN_NONE && c->dyn_depth < AN_MAX_DYN_DEPTH) {
+    c->dyn_rec_stack[c->dyn_depth] = ridx;
+    c->dyn_paren_stack[c->dyn_depth] = c->paren_depth;
+    c->dyn_depth++;
+  }
+  c->paren_depth++;
   c->prev_tok = PREV_OTHER;
 }
 
@@ -1687,37 +1711,16 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
 
   if (var_kind != TMT_AN_DECL_NONE) {
     if (!is_declare) c->has_non_facade = true;
-    /* Parse one or more comma-separated declarators: `export const a = 1, b = 2;` */
-    for (;;) {
-      an_skip_ws_and_comments(c);
-      an_parse_binding_pattern(c, stmt_start, var_kind, exp_flags, 0);
-      if (c->buf->oom) return;
-      an_skip_ws_and_comments(c);
-      /* Skip optional TS type annotation `: Type` */
-      if (c->pos < c->len && c->src[c->pos] == ':') {
-        c->pos++;
-        bool prev_type = c->in_type_stmt;
-        c->in_type_stmt = true;
-        an_skip_type_or_init(c, '=', ',', true);
-        c->in_type_stmt = prev_type;
-      }
-      if (c->pos < c->len && c->src[c->pos] == '=') {
-        c->pos++;
-        /* Scan initializer to ',' or ';' while detecting nested import()/require() and side effects. */
-        an_skip_type_or_init(c, ',', ';', true);
-      }
-      if (c->pos < c->len && c->src[c->pos] == ',') {
-        c->pos++;
-        continue;
-      }
-      break;
-    }
-    if (c->pos < c->len && c->src[c->pos] == ';') {
-      c->pos++;
-      c->prev_tok = PREV_STMT_START;
-    } else {
-      c->prev_tok = PREV_EXPR_END;
-    }
+    /* Parse the first binding pattern, then return to the main loop so the initializer expression
+     * gets full lexical handling (ASI, templates, regexes, JSX, nested deps, and side effects). */
+    an_skip_ws_and_comments(c);
+    an_parse_binding_pattern(c, stmt_start, var_kind, exp_flags, 0);
+    if (c->buf->oom) return;
+    c->in_export_var = true;
+    c->export_var_kind = var_kind;
+    c->export_var_flags = exp_flags;
+    c->export_var_stmt_start = stmt_start;
+    c->prev_tok = PREV_EXPR_END;
     return;
   }
 
@@ -1998,21 +2001,58 @@ static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an
   return true;
 }
 
-/* Update prev_tok from the last non-whitespace byte inside [start, end). */
+/* Update prev_tok from the last non-whitespace token inside [start, end). */
 static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint32_t end) {
   uint32_t p = end;
   while (p > start && an_is_ws(ctx->src[p - 1U])) p--;
   if (p == start) return;
   uint8_t last = ctx->src[p - 1U];
-  if (last == '.') ctx->prev_tok = PREV_DOT;
-  else if (an_is_id_cont(last) || last == ')' || last == ']') ctx->prev_tok = PREV_EXPR_END;
-  else ctx->prev_tok = PREV_OTHER;
+  if (last == '.') {
+    ctx->prev_tok = PREV_DOT;
+  } else if (last == ')' || last == ']') {
+    ctx->prev_tok = PREV_EXPR_END;
+  } else if (an_is_id_cont(last)) {
+    /* Look back across the identifier to detect keywords like `throw`, `return`, `yield`, `await`. */
+    uint32_t id_end = p;
+    uint32_t id_start = p;
+    while (id_start > 0 && an_is_id_cont(ctx->src[id_start - 1U])) id_start--;
+    uint32_t id_len = id_end - id_start;
+    if (id_len <= 8U) {
+      /* Check if preceded by '.' (member access like `obj.return` is PREV_EXPR_END, not keyword). */
+      uint32_t q = id_start;
+      while (q > 0 && an_is_ws(ctx->src[q - 1U])) q--;
+      if (q > 0 && ctx->src[q - 1U] == '.') {
+        ctx->prev_tok = PREV_EXPR_END;
+      } else {
+        ctx->prev_tok = an_classify_ident(ctx->src + id_start, id_len);
+      }
+    } else {
+      ctx->prev_tok = PREV_EXPR_END;
+    }
+  } else {
+    ctx->prev_tok = PREV_OTHER;
+  }
 }
 
-/* Backward lookbehind on bare '/' after ')' to distinguish `if (x) /re/` from `(x) / y`. */
+/* Skip whitespace and block comments backward from `p`. */
+static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p) {
+  for (;;) {
+    while (p > 0 && an_is_ws(src[p - 1U])) p--;
+    if (p >= 2U && src[p - 1U] == '/' && src[p - 2U] == '*') {
+      p -= 2U;
+      while (p >= 2U && !(src[p - 2U] == '/' && src[p - 1U] == '*')) p--;
+      if (p >= 2U) p -= 2U;
+      else p = 0;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+/* Backward lookbehind on bare '/' after ')' to distinguish `if (x) /re/` from `(x) / y` and `obj.if(x) / y`. */
 static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) {
-  uint32_t p = slash_pos;
-  while (p > 0 && an_is_ws(src[p - 1U])) p--;
+  uint32_t p = an_skip_ws_and_comments_back(src, slash_pos);
   if (p == 0 || src[p - 1U] != ')') return false;
   uint32_t depth = 1U;
   p--;
@@ -2025,15 +2065,24 @@ static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) 
     else if (ch == '(') depth--;
   }
   if (depth != 0) return false;
-  while (p > 0 && an_is_ws(src[p - 1U])) p--;
+  p = an_skip_ws_and_comments_back(src, p);
   uint32_t kw_end = p;
   while (p > 0 && an_is_id_cont(src[p - 1U])) p--;
   uint32_t kw_len = kw_end - p;
-  if (kw_len == 2U && memcmp(src + p, "if", 2U) == 0) return true;
-  if (kw_len == 3U && memcmp(src + p, "for", 3U) == 0) return true;
-  if (kw_len == 4U && memcmp(src + p, "with", 4U) == 0) return true;
-  if (kw_len == 5U && memcmp(src + p, "while", 5U) == 0) return true;
-  return false;
+  bool is_ctrl =
+    (kw_len == 2U && memcmp(src + p, "if", 2U) == 0) ||
+    (kw_len == 3U && memcmp(src + p, "for", 3U) == 0) ||
+    (kw_len == 4U && memcmp(src + p, "with", 4U) == 0) ||
+    (kw_len == 5U && memcmp(src + p, "while", 5U) == 0);
+  if (!is_ctrl) return false;
+  /* Exclude member call `obj.if(ok) / require("real")` */
+  uint32_t before_kw = an_skip_ws_and_comments_back(src, p);
+  if (before_kw > 0 && src[before_kw - 1U] == '.') return false;
+  return true;
+}
+
+static inline uint32_t an_current_jsx_base(const an_ctx_t *ctx) {
+  return ctx->jsx_expr_depth > 0 ? ctx->jsx_expr_base_jsx_depth[ctx->jsx_expr_depth - 1U] : 0U;
 }
 
 static void an_skip_jsx_child_text(an_ctx_t *ctx);
@@ -2045,6 +2094,7 @@ static void an_scan_jsx_open_tag(an_ctx_t *ctx) {
     if (tb == '{') {
       if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
         ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
+        ctx->jsx_expr_base_jsx_depth[ctx->jsx_expr_depth] = ctx->jsx_depth;
         ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 2U; /* attr expr */
         ctx->jsx_expr_depth++;
       }
@@ -2059,7 +2109,7 @@ static void an_scan_jsx_open_tag(an_ctx_t *ctx) {
     }
     if (tb == '/' && ctx->pos + 1U < ctx->len && ctx->src[ctx->pos + 1U] == '>') {
       ctx->pos += 2U;
-      if (ctx->jsx_depth > 0) {
+      if (ctx->jsx_depth > an_current_jsx_base(ctx)) {
         an_skip_jsx_child_text(ctx);
         return;
       }
@@ -2069,28 +2119,7 @@ static void an_scan_jsx_open_tag(an_ctx_t *ctx) {
     if (tb == '>') {
       ctx->pos++;
       ctx->jsx_depth++;
-      /* Skip JSX child text until '<' or '{' */
-      while (ctx->pos < ctx->len) {
-        uint8_t jb = ctx->src[ctx->pos];
-        if (jb == '<') {
-          ctx->prev_tok = PREV_OTHER;
-          return;
-        }
-        if (jb == '{') {
-          if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
-            ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
-            ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 1U; /* child expr */
-            ctx->jsx_expr_depth++;
-          }
-          ctx->brace_depth++;
-          ctx->pos++;
-          ctx->prev_tok = PREV_OTHER;
-          return;
-        }
-        if (jb >= 0x80U) ctx->non_ascii = true;
-        ctx->pos++;
-      }
-      ctx->prev_tok = PREV_OTHER;
+      an_skip_jsx_child_text(ctx);
       return;
     }
     if (tb >= 0x80U) ctx->non_ascii = true;
@@ -2108,6 +2137,7 @@ static void an_skip_jsx_child_text(an_ctx_t *ctx) {
     if (jb == '{') {
       if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
         ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
+        ctx->jsx_expr_base_jsx_depth[ctx->jsx_expr_depth] = ctx->jsx_depth;
         ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 1U; /* child expr */
         ctx->jsx_expr_depth++;
       }
@@ -2180,7 +2210,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Whitespace (ASCII & UTF-8 NBSP/LS/PS/BOM) */
     if (an_is_ws(b)) {
-      if ((b == '\n' || b == '\r') && ctx.brace_depth == 0) ctx.in_type_stmt = false;
+      if ((b == '\n' || b == '\r') && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+        if (ctx.in_type_stmt && !ctx.type_wait_rhs && ctx.prev_tok == PREV_EXPR_END) {
+          ctx.in_type_stmt = false;
+        }
+        if (ctx.in_export_var && ctx.prev_tok == PREV_EXPR_END) {
+          ctx.in_export_var = false;
+        }
+      }
       ctx.pos++;
       continue;
     }
@@ -2268,8 +2305,35 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Punctuation */
     if (b == ';') {
       ctx.pos++;
-      if (ctx.brace_depth == 0) ctx.in_type_stmt = false;
+      if (ctx.brace_depth == 0) {
+        ctx.in_type_stmt = false;
+        ctx.type_wait_rhs = false;
+        ctx.in_export_var = false;
+      }
       ctx.prev_tok = PREV_STMT_START;
+      continue;
+    }
+    if (b == ',') {
+      ctx.pos++;
+      if (ctx.in_export_var && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+        an_skip_ws_and_comments(&ctx);
+        an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
+        ctx.prev_tok = PREV_EXPR_END;
+        continue;
+      }
+      ctx.prev_tok = PREV_OTHER;
+      continue;
+    }
+    if (b == ':') {
+      ctx.pos++;
+      /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
+      ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
+      continue;
+    }
+    if (b == '=' || b == '|' || b == '&') {
+      if (ctx.in_type_stmt) ctx.type_wait_rhs = true;
+      ctx.pos++;
+      ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == '.') {
@@ -2277,7 +2341,36 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.prev_tok = PREV_DOT;
       continue;
     }
-    if (b == ')' || b == ']') {
+    if (b == '(') {
+      if (ctx.in_export_var && ctx.brace_depth == 0 && ctx.prev_tok == PREV_EXPR_END) {
+        /* Top-level function call inside exported var initializer (including inside array/object literals). */
+        ctx.has_side_effect = true;
+      }
+      ctx.paren_depth++;
+      ctx.pos++;
+      ctx.prev_tok = PREV_OTHER;
+      continue;
+    }
+    if (b == ')') {
+      if (ctx.paren_depth > 0) ctx.paren_depth--;
+      ctx.pos++;
+      if (ctx.dyn_depth > 0 && ctx.dyn_paren_stack[ctx.dyn_depth - 1U] == ctx.paren_depth) {
+        uint32_t ridx = ctx.dyn_rec_stack[--ctx.dyn_depth];
+        if (ridx < ctx.buf->count) {
+          ctx.buf->data[(size_t)ridx * TMT_AN_RECORD_WORDS + 2U] = ctx.pos;
+        }
+      }
+      ctx.prev_tok = PREV_EXPR_END;
+      continue;
+    }
+    if (b == '[') {
+      ctx.bracket_depth++;
+      ctx.pos++;
+      ctx.prev_tok = PREV_OTHER;
+      continue;
+    }
+    if (b == ']') {
+      if (ctx.bracket_depth > 0) ctx.bracket_depth--;
       ctx.pos++;
       ctx.prev_tok = PREV_EXPR_END;
       continue;
@@ -2289,10 +2382,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     /* Keywords & identifiers */
-    if (an_is_id_start(b)) {
+    if (an_is_id_start_at(src, ctx.pos, len)) {
       uint32_t id_start = ctx.pos;
-      /* Check if preceding byte was an identifier char (can happen after SIMD jump) */
-      bool preceded_by_id = (id_start > 0 && an_is_id_cont(src[id_start - 1U]));
+      /* Only ASCII identifier continuation bytes immediately before id_start can indicate landing
+       * mid-identifier after a SIMD skip (UTF-8 BOM/NBSP trailing bytes are NOT identifier chars). */
+      bool preceded_by_id = (id_start > 0 && src[id_start - 1U] < 0x80U && (tmt_id_lut[src[id_start - 1U]] & 2U) != 0);
 
       /* Fast dispatch on first byte for target keywords */
       if (!preceded_by_id && ctx.prev_tok != PREV_DOT && ctx.prev_tok != PREV_DECL_KW) {
@@ -2308,7 +2402,17 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           }
           ctx.pos = after;
           if (ctx.brace_depth == 0) {
+            if (ctx.in_export_var && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+              /* Check if this is a dynamic `import(...)` inside initializer vs new top-level `import` statement */
+              uint32_t p2 = ctx.pos;
+              while (p2 < len && an_is_ws(src[p2])) p2++;
+              if (p2 >= len || (src[p2] != '(' && src[p2] != '.')) {
+                ctx.in_export_var = false;
+                ctx.in_type_stmt = false;
+              }
+            }
             an_parse_static_import(&ctx, id_start);
+            ctx.type_wait_rhs = false;
           } else {
             an_skip_ws_and_comments(&ctx);
             if (ctx.pos < len && src[ctx.pos] == '(') {
@@ -2340,6 +2444,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             ctx.prev_tok = PREV_EXPR_END;
             continue;
           }
+          ctx.in_export_var = false;
+          ctx.in_type_stmt = false;
+          ctx.type_wait_rhs = false;
           ctx.pos = after;
           an_parse_static_export(&ctx, id_start);
           continue;
@@ -2368,6 +2475,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       uint32_t id_s = 0, id_e = 0;
       an_scan_ident(&ctx, &id_s, &id_e);
       uint32_t id_len = id_e - id_s;
+      ctx.type_wait_rhs = false;
+      if (ctx.in_export_var && ctx.brace_depth == 0 && id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
+        ctx.has_side_effect = true;
+      }
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         /* Top-level non-import/export statement: check if pure declaration or side effect */
         bool is_type_decl =
@@ -2420,7 +2531,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (ctx.pos < len) ctx.pos++;
         if (ctx.jsx_depth > 0) {
           ctx.jsx_depth--;
-          if (ctx.jsx_depth > 0) {
+          if (ctx.jsx_depth > an_current_jsx_base(&ctx)) {
             an_skip_jsx_child_text(&ctx);
             continue;
           }
@@ -2428,7 +2539,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.prev_tok = PREV_EXPR_END;
         continue;
       }
-      if ((ctx.jsx_depth > 0 || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_is_id_start_at(src, ctx.pos + 1U, len))) {
+      bool in_jsx_children = (ctx.jsx_depth > an_current_jsx_base(&ctx));
+      if ((in_jsx_children || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_is_id_start_at(src, ctx.pos + 1U, len))) {
         ctx.pos++;
         an_scan_jsx_open_tag(&ctx);
         continue;

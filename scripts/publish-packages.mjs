@@ -28,6 +28,7 @@ const PACKAGES = [
   'packages/vitest',
   'packages/node',
   'packages/dts',
+  'packages/analyzer',
 ];
 
 function isAlreadyPublished(name, version) {
