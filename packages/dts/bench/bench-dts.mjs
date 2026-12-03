@@ -12,6 +12,10 @@ import {
 const require = createRequire(import.meta.url);
 const { bundleDeclarations: coreBundleDeclarations } = require('../../../src/dts.cjs');
 
+const compIdx = process.argv.indexOf('--competitors-dir');
+const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : null;
+const compRequire = competitorsDir ? createRequire(path.join(path.resolve(competitorsDir), 'package.json')) : null;
+
 function median(values) {
   const s = [...values].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
@@ -109,6 +113,27 @@ try {
       }
     });
     console.log(`\nSpeedup vs typescript transpileDeclaration: ${(tsMs / projColdMs).toFixed(1)}x (cold), ${(tsMs / projWarmMs).toFixed(1)}x (warm)`);
+  }
+  if (compRequire) {
+    try {
+      const oxc = compRequire('oxc-transform');
+      const fileContents = fs.readdirSync(srcDir).map(f => ({
+        file: path.join(srcDir, f),
+        source: fs.readFileSync(path.join(srcDir, f), 'utf8'),
+      }));
+      const { emitDeclarationsSync } = await import('../src/index.mjs');
+      const pulsecMemMs = await bench('@pulsec/dts emitDeclarationsSync (122 mem)', 5, () => {
+        emitDeclarationsSync(fileContents);
+      });
+      const oxcMs = await bench('oxc-transform isolatedDeclaration (122 mem)', 5, () => {
+        for (const item of fileContents) {
+          oxc.isolatedDeclaration(item.file, item.source);
+        }
+      });
+      console.log(`Speedup vs oxc-transform (in-memory emit):  ${(oxcMs / pulsecMemMs).toFixed(2)}x`);
+    } catch {
+      // ignore if oxc-transform not installed
+    }
   }
   console.log(`Speedup vs pulsec/dts sequential 2-entry:   ${(coreMs / coldMultiMs).toFixed(2)}x (cold), ${(coreMs / warmMultiMs).toFixed(2)}x (warm)`);
 } finally {
