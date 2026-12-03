@@ -278,6 +278,7 @@ typedef struct {
   bool erased_any_stmt;
   bool has_runtime_stmt;
   uint32_t depth;
+  uint32_t type_obj_depth;
   uint32_t tpl_depth;
   uint32_t tpl_brace_depth[16];
   tok_t tok;
@@ -376,12 +377,10 @@ static inline void ensure_out(fs_t *p) {
 static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   if (first >= last || last > p->size) return;
   if (p->lowering && first < p->flushed) { p->failed = true; return; }
+  const bool record_runs = (p->lb && p->lb->record_runs);
   /* In unmapped small/medium TSX files containing JSX tags, skip erased spans directly
    * in the output stream instead of copying the file into `p->out` and writing spaces. */
-  if (p->has_jsx_tag && p->lb && !p->lb->record_runs && !p->edited && p->size <= 65536 && first >= p->flushed) {
-    for (uint32_t k = first; k < last; k++) {
-      if (p->src[k] >= 0x80U) { p->failed = true; return; }
-    }
+  if (p->has_jsx_tag && p->lb && !record_runs && !p->edited && p->size <= 65536 && first >= p->flushed) {
     if (!lb_flush_to(p, first)) { p->failed = true; return; }
     if (sep) {
       if (!BUF_LIT(p->lb, p->size, ";")) { p->failed = true; return; }
@@ -403,7 +402,34 @@ static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
 #endif
   while (i < last) {
     const uint8_t c = p->src[i];
-    if (c >= 0x80U) { p->failed = true; return; }
+    if (c >= 0x80U) {
+      if (record_runs) { p->failed = true; return; }
+      /* Match Pulse's UTF-16 column-preserving whitespace blanking so unmapped and mapped
+       * outputs stay byte-for-byte identical: 2B -> U+00A0, 3B -> U+2002, 4B -> 2x U+00A0. */
+      if (c >= 0xc2U && c <= 0xdfU && i + 2U <= last) {
+        p->out[i] = (char)0xc2;
+        p->out[i + 1U] = (char)0xa0;
+        i += 2U;
+        continue;
+      }
+      if ((c & 0xf0U) == 0xe0U && i + 3U <= last) {
+        p->out[i] = (char)0xe2;
+        p->out[i + 1U] = (char)0x80;
+        p->out[i + 2U] = (char)0x82;
+        i += 3U;
+        continue;
+      }
+      if (c >= 0xf0U && c <= 0xf4U && i + 4U <= last) {
+        p->out[i] = ' ';
+        p->out[i + 1U] = (char)0xef;
+        p->out[i + 2U] = (char)0xbb;
+        p->out[i + 3U] = (char)0xbf;
+        i += 4U;
+        continue;
+      }
+      p->failed = true;
+      return;
+    }
     if (c != '\n' && c != '\r') p->out[i] = ' ';
     i++;
   }
@@ -486,8 +512,8 @@ static bool next_tok(fs_t *p) {
     }
     if (src[i] == '/' && i + 1 < size) {
       if (src[i + 1] == '/') {
-        const uint8_t *eol = memchr(src + i + 2, '\n', size - (i + 2));
-        const uint32_t cend = eol ? (uint32_t)(eol - src) : size;
+        uint32_t cend = i + 2;
+        while (cend < size && src[cend] != '\n' && src[cend] != '\r') cend++;
         if (p->jsx && memchr(src + i + 2, '@', cend - (i + 2))) {
           for (uint32_t k = i + 2; k + 4 <= cend; k++) {
             if (src[k] == '@' && (src[k + 1] | 32U) == 'j' && (src[k + 2] | 32U) == 's' && (src[k + 3] | 32U) == 'x') {
@@ -796,12 +822,13 @@ typedef struct {
   uint32_t prev_end;
   bool allow_regex;
   uint32_t depth;
+  uint32_t type_obj_depth;
   uint32_t tpl_depth;
   tok_t tok;
 } fs_mark_t;
 
 static inline fs_mark_t save_mark(const fs_t *p) {
-  return (fs_mark_t){ p->pos, p->prev_end, p->allow_regex, p->depth, p->tpl_depth, p->tok };
+  return (fs_mark_t){ p->pos, p->prev_end, p->allow_regex, p->depth, p->type_obj_depth, p->tpl_depth, p->tok };
 }
 
 static inline void restore_mark(fs_t *p, fs_mark_t m) {
@@ -809,6 +836,7 @@ static inline void restore_mark(fs_t *p, fs_mark_t m) {
   p->prev_end = m.prev_end;
   p->allow_regex = m.allow_regex;
   p->depth = m.depth;
+  p->type_obj_depth = m.type_obj_depth;
   p->tpl_depth = m.tpl_depth;
   p->tok = m.tok;
   p->failed = false;
@@ -819,7 +847,7 @@ static bool parse_type(fs_t *p, uint32_t depth);
 static bool parse_return_type(fs_t *p, uint32_t depth);
 static bool parse_type_args(fs_t *p, uint32_t depth);
 static bool parse_type_params(fs_t *p, uint32_t depth);
-static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class);
+static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class, bool allow_mapped);
 
 static inline bool is_ts_reserved_type_name(const fs_t *p) {
   return p->tok.kind != TOK_ID || kw_reserved_type_name[p->tok.kw] != 0;
@@ -918,12 +946,15 @@ static bool parse_type_args(fs_t *p, uint32_t depth) {
   return consume_gt(p);
 }
 
-static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class) {
+static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class, bool allow_mapped) {
   if (depth > 48 || !tok_is_punc(p, '{')) return false;
   if (!next_tok(p)) return false;
+  p->type_obj_depth++;
+  uint32_t member_count = 0;
   while (!tok_is_punc(p, '}')) {
     if (p->tok.kind == TOK_EOF) return false;
     if (tok_is_punc(p, ';')) {
+      member_count++;
       if (!next_tok(p)) return false;
       continue;
     }
@@ -942,6 +973,7 @@ static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class) {
         }
       }
     } else if (tok_is_punc(p, '+') || tok_is_punc(p, '-')) {
+      if (!allow_mapped || member_count > 0) return false;
       if (!next_tok(p)) return false;
       if (!tok_is_kw(p, KW_READONLY)) return false;
       if (!next_tok(p)) return false;
@@ -983,6 +1015,7 @@ static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class) {
         fs_mark_t m = save_mark(p);
         if (!next_tok(p)) return false;
         if (tok_is_kw(p, KW_IN)) {
+          if (!allow_mapped || member_count > 0) return false;
           if (!next_tok(p)) return false;
           if (!parse_type(p, depth + 1)) return false;
           if (tok_is_kw(p, KW_AS)) {
@@ -1002,7 +1035,9 @@ static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class) {
             if (!next_tok(p)) return false;
             if (!parse_type(p, depth + 1)) return false;
           }
-          goto member_sep;
+          if (tok_is_punc(p, ';') && !next_tok(p)) return false;
+          if (!tok_is_punc(p, '}')) return false;
+          break;
         }
         if (tok_is_punc(p, ':')) {
           if (has_pm_readonly) return false;
@@ -1069,12 +1104,14 @@ static bool parse_type_object(fs_t *p, uint32_t depth, bool is_class) {
       if (!parse_type(p, depth + 1)) return false;
     }
 member_sep:
+    member_count++;
     if (tok_is_punc(p, ';') || tok_is_punc(p, ',')) {
       if (!next_tok(p)) return false;
     } else if (!tok_is_punc(p, '}') && !p->tok.had_nl) {
       return false;
     }
   }
+  p->type_obj_depth--;
   return next_tok(p);
 }
 
@@ -1160,7 +1197,7 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
     goto postfix;
   }
   if (tok_is_punc(p, '{')) {
-    if (!parse_type_object(p, depth + 1, false)) return false;
+    if (!parse_type_object(p, depth + 1, false, true)) return false;
     goto postfix;
   }
   if (p->tok.kind == TOK_STR || p->tok.kind == TOK_NUM || p->tok.kind == TOK_TPL_FULL) {
@@ -1204,8 +1241,12 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
 
 postfix:
   while (tok_is_punc(p, '[')) {
-    /* Decline newline-preceded `[` (e.g. `type T = number\n[foo];`) to Pulse so ASI isn't swallowed */
-    if (p->tok.had_nl) return false;
+    /* Decline newline-preceded `[` at statement level (`type T = number\n[foo];`),
+     * but inside `{ ... }` object/interface types it starts the next computed-key member. */
+    if (p->tok.had_nl) {
+      if (p->type_obj_depth > 0) break;
+      return false;
+    }
     if (!next_tok(p)) return false;
     if (tok_is_punc(p, ']')) {
       if (!next_tok(p)) return false;
@@ -1256,7 +1297,7 @@ static bool parse_return_type(fs_t *p, uint32_t depth) {
   return parse_type(p, depth);
 }
 
-static bool parse_type(fs_t *p, uint32_t depth) {
+static bool parse_type_ex(fs_t *p, uint32_t depth, bool allow_cond) {
   if (depth > 48) return false;
   /* Unparenthesized function / constructor types are only valid at top-level of parse_type
    * (never as direct operands of `|` or `&`, which TypeScript rejects as a syntax error). */
@@ -1293,9 +1334,9 @@ static bool parse_type(fs_t *p, uint32_t depth) {
     restore_mark(p, m);
   }
   if (!parse_type_non_cond(p, depth)) return false;
-  if (!p->tok.had_nl && tok_is_kw(p, KW_EXTENDS)) {
+  if (allow_cond && !p->tok.had_nl && tok_is_kw(p, KW_EXTENDS)) {
     if (!next_tok(p)) return false;
-    if (!parse_type_non_cond(p, depth + 1)) return false;
+    if (!parse_type_ex(p, depth + 1, false)) return false;
     if (!tok_is_punc(p, '?')) return false;
     if (!next_tok(p)) return false;
     if (!parse_type(p, depth + 1)) return false;
@@ -1304,6 +1345,10 @@ static bool parse_type(fs_t *p, uint32_t depth) {
     if (!parse_type(p, depth + 1)) return false;
   }
   return true;
+}
+
+static bool parse_type(fs_t *p, uint32_t depth) {
+  return parse_type_ex(p, depth, true);
 }
 
 static bool parse_type_alias(fs_t *p, uint32_t erase_start, bool sep) {
@@ -1343,7 +1388,7 @@ static bool parse_interface_decl(fs_t *p, uint32_t erase_start, bool sep) {
     }
   }
   if (!tok_is_punc(p, '{')) return false;
-  if (!parse_type_object(p, 0, false)) return false;
+  if (!parse_type_object(p, 0, false, false)) return false;
   uint32_t erase_end = p->prev_end;
   if (tok_is_punc(p, ';')) {
     erase_end = p->tok.end;
@@ -1494,7 +1539,7 @@ static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
         else break;
       }
     }
-    if (!tok_is_punc(p, '{') || !parse_type_object(p, 0, true)) return false;
+    if (!tok_is_punc(p, '{') || !parse_type_object(p, 0, true, false)) return false;
     uint32_t erase_end = p->prev_end;
     if (tok_is_punc(p, ';')) {
       erase_end = p->tok.end;
@@ -3629,13 +3674,15 @@ normal_tok:
       }
     }
 
-    /* Object literal typed method: `{ foo<T>(x: T): R { ... } }` */
+    /* Object literal typed method: `{ foo<T>(x: T): R { ... } }`, `{ get "str"(): R { ... } }`, `{ get with(): R { ... } }` */
     if (paren_depth == 0 && bracket_depth == 0 &&
-        p->tok.kind == TOK_ID && p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_BLOCK &&
+        (p->tok.kind == TOK_ID || p->tok.kind == TOK_STR) &&
+        p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_BLOCK &&
         ((prev_kind == TOK_PUNC && (prev_ch == '{' || prev_ch == ',' || prev_ch == '*')) ||
-         prev_kw == KW_ASYNC || prev_kw == KW_GET || prev_kw == KW_SET) &&
-        p->tok.kw != KW_IF && p->tok.kw != KW_WHILE && p->tok.kw != KW_FOR && p->tok.kw != KW_SWITCH &&
-        p->tok.kw != KW_WITH && p->tok.kw != KW_CATCH && p->tok.kw != KW_FUNCTION) {
+         (!p->tok.had_nl && (prev_kw == KW_ASYNC || prev_kw == KW_GET || prev_kw == KW_SET))) &&
+        (p->tok.kind == TOK_STR || (!p->tok.had_nl && (prev_kw == KW_GET || prev_kw == KW_SET)) ||
+         (p->tok.kw != KW_IF && p->tok.kw != KW_WHILE && p->tok.kw != KW_FOR && p->tok.kw != KW_SWITCH &&
+          p->tok.kw != KW_WITH && p->tok.kw != KW_CATCH && p->tok.kw != KW_FUNCTION))) {
       fs_mark_t m_id = save_mark(p);
       if (next_tok(p) && (tok_is_punc(p, '(') || tok_is_punc(p, '<'))) {
         /* Quick speculative check: does `[<T>](params)[: R] {` follow? */
@@ -3941,10 +3988,12 @@ check_arrow_paren:
       stmt_start = false;
     }
 
+    const bool after_dot = (prev_kind == TOK_PUNC && prev_ch == '.');
     prev_kind = p->tok.kind;
     prev_ch = p->tok.ch;
-    prev_kw = p->tok.kw;
-    prev_can_precede_arrow = p->allow_regex || p->tok.kw == KW_ASYNC;
+    prev_kw = after_dot ? KW_NONE : p->tok.kw;
+    prev_can_precede_arrow = after_dot ? false : (p->allow_regex || p->tok.kw == KW_ASYNC);
+    if (after_dot) p->allow_regex = false;
     if (!next_tok(p)) return false;
 
     /* ASI newline at statement level can start a new statement (or next class member) */
@@ -4029,6 +4078,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
     .erased_any_stmt = false,
     .has_runtime_stmt = false,
     .depth = 0,
+    .type_obj_depth = 0,
     .tpl_depth = 0,
   };
 

@@ -132,8 +132,12 @@ async function compileBatch(entries, options, compileSync) {
   }
 
   // LPT (Longest Processing Time first) bin-packing across workers to balance large files.
+  // When concurrency is not explicitly pinned, cap workers to ceil(totalLoad / 65536) (min 2,
+  // where totalLoad counts UTF-16 code units for strings and bytes for Uint8Arrays) so many-core
+  // hosts do not over-spawn workers and pay extra IPC wakeups on small/medium batches.
   const order = prepared.slice().sort((a, b) => b.byteLen - a.byteLen);
-  const workerCount = Math.min(concurrency, n);
+  const autoCap = rawConcurrency === undefined ? Math.max(2, Math.ceil(totalBytes / 65536)) : concurrency;
+  const workerCount = Math.min(concurrency, n, autoCap);
   const buckets = Array.from({ length: workerCount }, () => ({ items: [], load: 0, rawBytes: 0, hasBinary: false }));
 
   for (const item of order) {

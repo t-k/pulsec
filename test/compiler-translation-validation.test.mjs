@@ -238,3 +238,65 @@ test('fallback: none prevents loading TypeScript on downlevel targets and explic
   assert.deepEqual(parsed.r2, [null, 'FALLBACK_DISALLOWED']);
   assert.equal(parsed.tsLoaded, false);
 });
+
+test('fast-strip soundness regressions: CR line comments, interface mapped types, getters, and dot-keyword properties', () => {
+  // 1. Non-ASCII // comment followed by standalone CR must NOT swallow the next runtime statement
+  for (const eol of ['\r', '\n', '\r\n']) {
+    const src = `type T = number // é${eol}globalThis.hit = 1;\n;\nexport const y = 1;\n`;
+    for (const file of ['a.mts', 'a.tsx']) {
+      const rStr = compile(src, { file });
+      const rBuf = compile(Buffer.from(src), { file });
+      assert.ok(rStr.code && rStr.code.includes('globalThis.hit = 1;'), `CR comment swallowed stmt (${file}, str)`);
+      assert.ok(rBuf.code && rBuf.code.includes('globalThis.hit = 1;'), `CR comment swallowed stmt (${file}, buf)`);
+    }
+  }
+
+  // 2. Invalid mapped type syntax inside interface or after leading `;` must be rejected (with and without sourceMap)
+  const badMappedCases = [
+    'interface I { a: string\n  [K in Keys]+?: number }\nexport const y = 1;\n',
+    'type T = { ; [K in Keys]: number };\nexport const y = 1;\n',
+    'type T = { ; +readonly [K in Keys]: number };\nexport const y = 1;\n',
+  ];
+  for (const badSrc of badMappedCases) {
+    for (const sourceMap of [false, true]) {
+      const r = compile(badSrc, { file: 'bad.mts', sourceMap });
+      assert.equal(r.code, null, `invalid mapped type must fail (sourceMap=${sourceMap})`);
+      assert.ok(r.diagnostics.length > 0);
+    }
+  }
+
+  // 2b. 2-byte, 3-byte, and 4-byte UTF-8 chars in erased types produce byte-identical output with and without sourceMap
+  const utf8Erased = 'type T = /*é漢😀*/ number;\nexport const y = 1;\n';
+  assert.equal(
+    compile(utf8Erased, { file: 'u.mts', sourceMap: false }).code,
+    compile(utf8Erased, { file: 'u.mts', sourceMap: true }).code,
+  );
+  assert.equal(
+    compile(Buffer.from(utf8Erased), { file: 'u.mts', sourceMap: false }).code,
+    compile(Buffer.from(utf8Erased), { file: 'u.mts', sourceMap: true }).code,
+  );
+
+  // 3. Valid computed key after newline in interface succeeds on fast-strip
+  const okInterface = 'interface I { a: string\n  [Symbol.iterator](): number }\nexport const y = 1;\n';
+  const okI = compile(okInterface, { file: 'ok.mts', details: true });
+  assert.equal(okI.backend, 'pulse');
+  assert.equal(okI.details.engine, 'native-fast-strip');
+  assert.ok(okI.code.includes('export const y = 1;'));
+
+  // 4. String & keyword getter names, ASI `get\nif`, and `.in as T` property access
+  const mixed = [
+    'export const o = {',
+    '  get "str"(): number { return 1; },',
+    '  get with(): number { return 2; },',
+    '};',
+    'export function f(get: any, x: any, def: any) {',
+    '  get',
+    '  if (x && x) { return def.in as number; }',
+    '  return 0;',
+    '}',
+  ].join('\n') + '\n';
+  const rMix = compile(mixed, { file: 'mix.mts', details: true });
+  assert.equal(rMix.backend, 'pulse');
+  assert.equal(rMix.details.engine, 'native-fast-strip');
+  assert.equal(rMix.diagnostics.length, 0);
+});

@@ -99,10 +99,12 @@ static size_t ascii_prefix(const uint8_t *text, size_t size)
 }
 
 // Well-formed UTF-8 as defined by the Unicode standard, table 3-7.
-static bool valid_utf8(const uint8_t *text, size_t size, bool *ascii)
+// Optionally detects JS Unicode line terminators U+2028 / U+2029 in the same pass.
+static bool valid_utf8(const uint8_t *text, size_t size, bool *ascii, bool *has_line_sep = nullptr)
 {
   size_t at = ascii_prefix(text, size);
   *ascii = at == size;
+  if (has_line_sep) *has_line_sep = false;
   while (at < size) {
     const uint8_t lead = text[at];
     if (lead < 0x80) {
@@ -118,9 +120,32 @@ static bool valid_utf8(const uint8_t *text, size_t size, bool *ascii)
     for (size_t tail = 2; tail < width; tail++) {
       if ((text[at + tail] & 0xc0) != 0x80) return false;
     }
+    if (has_line_sep && width == 3 && lead == 0xe2 && second == 0x80 &&
+        (text[at + 2] == 0xa8 || text[at + 2] == 0xa9)) {
+      *has_line_sep = true;
+    }
     at += width;
   }
   return true;
+}
+
+// Single-pass scan for UTF-8 replacement char (U+FFFD) and JS Unicode line terminators (U+2028/U+2029),
+// skipping 32-byte ASCII runs at a time.
+static bool has_disallowed_utf8_markers(const uint8_t *text, size_t size)
+{
+  size_t at = ascii_prefix(text, size);
+  while (at < size) {
+    const uint8_t b = text[at];
+    if (b < 0x80) {
+      at += ascii_prefix(text + at, size - at);
+      continue;
+    }
+    if (b == 0xef && size - at >= 3 && text[at + 1] == 0xbf && text[at + 2] == 0xbd) return true;
+    if (b == 0xe2 && size - at >= 3 && text[at + 1] == 0x80 &&
+        (text[at + 2] == 0xa8 || text[at + 2] == 0xa9)) return true;
+    at++;
+  }
+  return false;
 }
 
 static bool contains(const uint8_t *text, size_t size, const char *needle)
@@ -545,14 +570,13 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
                            v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
 #endif
       /* Decline lone surrogates (replaced with U+FFFD) and JS Unicode line terminators U+2028/U+2029 */
-      if (contains(in_buf.data(), utf8_len, "\xef\xbf\xbd") ||
-          contains(in_buf.data(), utf8_len, "\xe2\x80\xa8") ||
-          contains(in_buf.data(), utf8_len, "\xe2\x80\xa9")) return;
+      if (has_disallowed_utf8_markers(in_buf.data(), utf8_len)) return;
       /* Allow UTF-8 BOM on `.mts` even in mapped mode if the rest of the file is ASCII */
       const bool has_bom = esm && utf8_len >= 3 && in_buf[0] == 0xef && in_buf[1] == 0xbb && in_buf[2] == 0xbf;
-      if (mapped && !(has_bom && ascii_prefix(in_buf.data() + 3, utf8_len - 3) == utf8_len - 3)) return;
+      const bool ascii_after_bom = has_bom && ascii_prefix(in_buf.data() + 3, utf8_len - 3) == utf8_len - 3;
+      if (mapped && !ascii_after_bom) return;
       size = utf8_len;
-      ascii = has_bom && ascii_prefix(in_buf.data() + 3, utf8_len - 3) == utf8_len - 3;
+      ascii = ascii_after_bom;
     }
     text = in_buf.data();
     from_str = true;
@@ -563,10 +587,11 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
     const auto buffer = view->Buffer();
     if (buffer->IsSharedArrayBuffer()) return;
     text = static_cast<const uint8_t *>(buffer->Data()) + view->ByteOffset();
-    if (!valid_utf8(text, size, &ascii)) return;
+    bool has_line_sep = false;
+    if (!valid_utf8(text, size, &ascii, &has_line_sep)) return;
     const bool has_bom = esm && !ascii && size >= 3 && text[0] == 0xef && text[1] == 0xbb && text[2] == 0xbf;
     if (has_bom && ascii_prefix(text + 3, size - 3) == size - 3) ascii = true;
-    if (!ascii && (mapped || contains(text, size, "\xe2\x80\xa8") || contains(text, size, "\xe2\x80\xa9"))) return;
+    if (!ascii && (mapped || has_line_sep)) return;
   } else {
     return;
   }
