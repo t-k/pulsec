@@ -6,6 +6,9 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
 #else
 #include <fcntl.h>
 #include <pthread.h>

@@ -3831,9 +3831,11 @@ static bool parse_import_stmt(
   dts_imp_t **imps_io,
   uint32_t *imp_count_io,
   uint32_t *imp_cap_io,
+  const dts_imp_t *stack_imps,
   dts_imp_item_t **items_io,
   uint32_t *item_count_io,
-  uint32_t *item_cap_io
+  uint32_t *item_cap_io,
+  const dts_imp_item_t *stack_items
 ) {
   int64_t p64 = skip_trivia(src, end, start + 6U); /* after "import" */
   if (p64 < 0) return false;
@@ -3924,7 +3926,13 @@ static bool parse_import_stmt(
 
       if (*item_count_io == *item_cap_io) {
         const uint32_t next_cap = (*item_cap_io == 0) ? 32U : (*item_cap_io * 2U);
-        dts_imp_item_t *ni = (dts_imp_item_t *)realloc(*items_io, next_cap * sizeof(dts_imp_item_t));
+        dts_imp_item_t *ni;
+        if (*items_io == stack_items) {
+          ni = (dts_imp_item_t *)malloc(next_cap * sizeof(dts_imp_item_t));
+          if (ni && *item_count_io > 0) memcpy(ni, stack_items, *item_count_io * sizeof(dts_imp_item_t));
+        } else {
+          ni = (dts_imp_item_t *)realloc(*items_io, next_cap * sizeof(dts_imp_item_t));
+        }
         if (!ni) return false;
         *items_io = ni;
         *item_cap_io = next_cap;
@@ -3991,7 +3999,13 @@ static bool parse_import_stmt(
 
   if (*imp_count_io == *imp_cap_io) {
     const uint32_t next_cap = (*imp_cap_io == 0) ? 16U : (*imp_cap_io * 2U);
-    dts_imp_t *ni = (dts_imp_t *)realloc(*imps_io, next_cap * sizeof(dts_imp_t));
+    dts_imp_t *ni;
+    if (*imps_io == stack_imps) {
+      ni = (dts_imp_t *)malloc(next_cap * sizeof(dts_imp_t));
+      if (ni && *imp_count_io > 0) memcpy(ni, stack_imps, *imp_count_io * sizeof(dts_imp_t));
+    } else {
+      ni = (dts_imp_t *)realloc(*imps_io, next_cap * sizeof(dts_imp_t));
+    }
     if (!ni) return false;
     *imps_io = ni;
     *imp_cap_io = next_cap;
@@ -4807,7 +4821,10 @@ static bool verify_local_class_body_1pass(const uint8_t *src, uint32_t brace_sta
   return true;
 }
 
-static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool is_tsx, bool prescanned, bool is_ascii) {
+static tmt_dts_result_t emit_dts_impl(
+  const uint8_t *source, uint32_t size, bool is_tsx, bool prescanned, bool is_ascii,
+  char *stack_out, size_t stack_out_cap
+) {
   tmt_dts_result_t res = { NULL, 0, false, false, false };
   if (is_tsx || size == 0 || size > tmt_dts_size_limit) return res;
 
@@ -4817,13 +4834,19 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
   }
 
   dts_buf_t decls;
-  buf_init(&decls, (size_t)size + 256U);
+  if (stack_out && stack_out_cap >= 256U) {
+    buf_init_stack(&decls, stack_out, stack_out_cap);
+  } else {
+    buf_init(&decls, (size_t)size + 256U);
+  }
   if (decls.oom) return res;
 
-  dts_imp_t *imps = NULL;
-  uint32_t imp_count = 0, imp_cap = 0;
-  dts_imp_item_t *imp_items = NULL;
-  uint32_t item_count = 0, item_cap = 0;
+  dts_imp_t stack_imps[8];
+  dts_imp_t *imps = stack_imps;
+  uint32_t imp_count = 0, imp_cap = 8U;
+  dts_imp_item_t stack_items[16];
+  dts_imp_item_t *imp_items = stack_items;
+  uint32_t item_count = 0, item_cap = 16U;
 
   dts_span_t *local_names = NULL;
   uint32_t local_count = 0, local_cap = 0;
@@ -4888,7 +4911,7 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
       if (end < 0) { ok = false; break; }
       if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
       if (!parse_import_stmt(source, pos, (uint32_t)end,
-            &imps, &imp_count, &imp_cap, &imp_items, &item_count, &item_cap)) {
+            &imps, &imp_count, &imp_cap, stack_imps, &imp_items, &item_count, &item_cap, stack_items)) {
         ok = false;
         break;
       }
@@ -6505,8 +6528,8 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
   set_free(&seen_exports);
   buf_free(&local_buf);
   free(local_decls);
-  free(imps);
-  free(imp_items);
+  if (imps != stack_imps) free(imps);
+  if (imp_items != stack_items) free(imp_items);
   free(local_names);
 
   if (!ok) {
@@ -6523,9 +6546,16 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
 }
 
 tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx) {
-  return emit_dts_impl(source, size, is_tsx, false, false);
+  return emit_dts_impl(source, size, is_tsx, false, false, NULL, 0);
 }
 
 tmt_dts_result_t tmt_emit_dts_prescanned(const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii) {
-  return emit_dts_impl(source, size, is_tsx, true, is_ascii);
+  return emit_dts_impl(source, size, is_tsx, true, is_ascii, NULL, 0);
+}
+
+tmt_dts_result_t tmt_emit_dts_prescanned_into(
+  const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii,
+  char *stack_buf, size_t stack_cap
+) {
+  return emit_dts_impl(source, size, is_tsx, true, is_ascii, stack_buf, stack_cap);
 }

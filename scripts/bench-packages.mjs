@@ -55,11 +55,9 @@ async function runInterleaved(entries, numRounds, warmupRounds = 3) {
   }
   const buckets = entries.map(() => []);
   for (let r = 0; r < numRounds; r++) {
-    // Alternate execution order across rounds to eliminate thermal/JIT ordering bias.
-    const order = r % 2 === 0
-      ? entries.map((_, i) => i)
-      : entries.map((_, i) => entries.length - 1 - i);
-    for (const idx of order) {
+    // Rotate execution order across rounds so every runner takes every position fairly.
+    for (let k = 0; k < entries.length; k++) {
+      const idx = (r + k) % entries.length;
       const t0 = performance.now();
       await entries[idx].fn();
       buckets[idx].push(performance.now() - t0);

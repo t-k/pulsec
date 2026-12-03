@@ -190,7 +190,7 @@ function createPulsecTransform(options = {}) {
     return getTsconfigSemanticsForFile(cleanId, projectRoot);
   }
 
-  function shouldTransform(id) {
+  function resolveTransformTarget(id) {
     if (typeof id !== 'string' || id.length === 0 || id.charCodeAt(0) === 0) {
       return null;
     }
@@ -222,15 +222,21 @@ function createPulsecTransform(options = {}) {
     if (excludeFilter && excludeFilter(cleanId)) return null;
     if (includeFilter && !includeFilter(cleanId)) return null;
 
+    let sem = null;
     if (tsconfigOption !== false) {
-      const sem = resolveEffectiveTsconfig(cleanId);
+      sem = resolveEffectiveTsconfig(cleanId);
       if (sem) {
         if (!explicitTarget && sem.unsupportedTarget) return null;
         if (isJsxLike && !explicitJsx && sem.delegateJsx) return null;
       }
     }
 
-    return virtualId;
+    return { virtualId, cleanId, sem };
+  }
+
+  function shouldTransform(id) {
+    const target = resolveTransformTarget(id);
+    return target ? target.virtualId : null;
   }
 
   function cloneOutput(out) {
@@ -246,15 +252,13 @@ function createPulsecTransform(options = {}) {
   }
 
   function transform(code, id) {
-    const virtualId = shouldTransform(id);
-    if (!virtualId) {
+    const target = resolveTransformTarget(id);
+    if (!target) {
       stats.skipped++;
       return null;
     }
 
-    const qIdx = id.indexOf('?');
-    const cleanId = qIdx >= 0 ? id.slice(0, qIdx) : id;
-    const sem = tsconfigOption !== false ? resolveEffectiveTsconfig(cleanId) : null;
+    const { virtualId, cleanId, sem } = target;
 
     const effTarget = explicitTarget ? compileBase.target : ((sem && sem.target) || compileBase.target);
 

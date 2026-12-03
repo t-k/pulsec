@@ -161,6 +161,8 @@ typedef struct {
   size_t batch_arena_cap;
   uint8_t *async_arena;
   size_t async_arena_cap;
+  tmt_run *runs_buf;
+  size_t runs_cap;
 #ifndef _WIN32
   napi_env env;
   napi_threadsafe_function dts_async_tsfn;
@@ -650,14 +652,16 @@ static bool jsx_pragma_supported(const uint8_t *source, uint32_t size, bool clas
  * yields undefined, and the caller's compatibility route then produces the code and its map.
  */
 static TMT_MAP_COLD napi_status create_mapped_result(napi_env env, const uint8_t *source, size_t size, const char *code, size_t length,
-  const tmt_run_log *runs, napi_value *result)
+  const tmt_run_log *runs, bool input_ascii, napi_value *result)
 {
   size_t written = 0;
   /* A lowering logs its copies. Without a log the output must be one copy of the whole source. */
   const bool lowered = runs && runs->count;
   if (runs && runs->failed) return napi_get_undefined(env, result);
-  char *mappings = lowered ? tmt_run_mappings(source, size, (const uint8_t *)code, length, runs->items, runs->count, &written) :
-    tmt_projection_mappings(source, (const uint8_t *)code, size, length, &written);
+  char stack_map[4096];
+  char *mappings = lowered
+    ? tmt_run_mappings_into(source, size, (const uint8_t *)code, length, runs->items, runs->count, &written, stack_map, sizeof(stack_map), input_ascii)
+    : tmt_projection_mappings_into(source, (const uint8_t *)code, size, length, &written, stack_map, sizeof(stack_map), input_ascii);
   if (!mappings && lowered) return napi_get_undefined(env, result);
   if (!mappings) {
     /* A module of types alone leaves comments and line breaks, which need no mapping. */
@@ -674,9 +678,11 @@ static TMT_MAP_COLD napi_status create_mapped_result(napi_env env, const uint8_t
     if (!trivia) return napi_get_undefined(env, result);
   }
   napi_value text, map;
-  napi_status status = create_source_string(env, code, length, &text);
+  napi_status status = input_ascii
+    ? napi_create_string_latin1(env, code, length, &text)
+    : create_source_string(env, code, length, &text);
   if (status == napi_ok) status = napi_create_string_latin1(env, mappings ? mappings : "", written, &map);
-  free(mappings);
+  if (mappings != stack_map) free(mappings);
   if (status == napi_ok) status = napi_create_array_with_length(env, 2, result);
   if (status == napi_ok) status = napi_set_element(env, *result, 0, text);
   if (status == napi_ok) status = napi_set_element(env, *result, 1, map);
@@ -705,6 +711,7 @@ static void finalize_addon_state(napi_env env, void *data, void *hint) {
     free(state->utf8_buf);
     free(state->batch_arena);
     free(state->async_arena);
+    free(state->runs_buf);
     tmt_workspace_free(state->workspace);
     free(state);
   }
@@ -806,17 +813,24 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   char *output = NULL;
   bool output_owned = true;
   bool complete_decline = false;
+  tmt_run_log runs = { 0 };
+  addon_state *state = NULL;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
   if (argc != 2) goto error;
   NAPI(napi_get_value_uint32(env, args[1], &flags));
   napi_valuetype arg_type;
   NAPI(napi_typeof(env, args[0], &arg_type));
   uint8_t *source = NULL;
-  tmt_run_log runs = { 0 };
   const bool jsx = flags & emit_tsx, esm = flags & emit_esm, classic = flags & emit_classic;
   void *raw_state = NULL;
   NAPI(napi_get_instance_data(env, &raw_state));
-  addon_state *state = raw_state;
+  state = raw_state;
+  if (state && state->runs_buf) {
+    runs.items = state->runs_buf;
+    runs.capacity = state->runs_cap;
+    state->runs_buf = NULL;
+    state->runs_cap = 0;
+  }
   bool input_ascii = false;
   if (arg_type == napi_string) {
     if (!state) goto decline;
@@ -878,7 +892,7 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
     bool failed;
     if (direct_plan(source, size, &planned, &failed)) {
       const char *code = planned ? (char *)planned : (char *)source;
-      const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, code, size, NULL, &result) :
+      const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, code, size, NULL, input_ascii, &result) :
         input_ascii ? napi_create_string_latin1(env, code, size, &result) : create_source_string(env, code, size, &result);
       free(planned);
       NAPI(created);
@@ -941,7 +955,7 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
         tmt_module_marker_ws(state ? state->workspace : NULL, source, width, false) &&
         tmt_valid_module_source((const char *)source, size)) {
       const napi_status created = flags & emit_mapped
-        ? create_mapped_result(env, source, size, (const char *)source, size, NULL, &result)
+        ? create_mapped_result(env, source, size, (const char *)source, size, NULL, true, &result)
         : napi_create_string_latin1(env, (const char *)source, size, &result);
       NAPI(created);
       return result;
@@ -979,26 +993,46 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   }
 decline:
   if (output_owned) free(output);
-  free(runs.items);
+  if (state && runs.items) {
+    state->runs_buf = runs.items;
+    state->runs_cap = runs.capacity;
+  } else {
+    free(runs.items);
+  }
   NAPI(complete_decline ? napi_get_null(env, &result) : napi_get_undefined(env, &result));
   return result;
 publish:
   {
     if (!(flags & emit_mapped) && arg_type == napi_string && !output_owned && output == (char *)source && length == size) {
-      free(runs.items);
+      if (state && runs.items) {
+        state->runs_buf = runs.items;
+        state->runs_cap = runs.capacity;
+      } else {
+        free(runs.items);
+      }
       return args[0];
     }
-    const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, output, length, &runs, &result) :
+    const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, output, length, &runs, input_ascii, &result) :
       input_ascii ? napi_create_string_latin1(env, output, length, &result) : create_source_string(env, output, length, &result);
     if (output_owned) free(output);
-    free(runs.items);
+    if (state && runs.items) {
+      state->runs_buf = runs.items;
+      state->runs_cap = runs.capacity;
+    } else {
+      free(runs.items);
+    }
     output = NULL;
     NAPI(created);
   }
   return result;
 error:
   if (output_owned) free(output);
-  free(runs.items);
+  if (state && runs.items) {
+    state->runs_buf = runs.items;
+    state->runs_cap = runs.capacity;
+  } else {
+    free(runs.items);
+  }
   napi_throw_error(env, NULL, "Native TypeScript emission arguments or allocation failed");
   return NULL;
 }
@@ -1138,9 +1172,8 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   addon_state *state = NULL;
   uint8_t *source = NULL;
   bool free_source = false;
-#ifdef TMT_V8_VALIDATOR
   bool input_ascii = false;
-#endif
+  bool prescanned = false;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
   if (argc != 2) goto error;
   NAPI(napi_get_value_bool(env, args[1], &is_tsx));
@@ -1169,12 +1202,13 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
       free_source = true;
     }
     NAPI(napi_get_value_string_utf8(env, args[0], (char *)source, needed + 1, &size));
-#ifdef TMT_V8_VALIDATOR
-    input_ascii = true;
-    for (size_t i = 0; i < size; i++) {
-      if (source[i] >= 0x80U) { input_ascii = false; break; }
+    const int pre = tmt_dts_prescan_utf8(source, size, &input_ascii);
+    if (pre <= 0) {
+      if (free_source) { free(source); source = NULL; free_source = false; }
+      NAPI(napi_get_null(env, &result));
+      return result;
     }
-#endif
+    prescanned = true;
   } else {
     void *bytes = NULL;
     NAPI(napi_get_buffer_info(env, args[0], &bytes, &size));
@@ -1201,26 +1235,25 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
     } else {
       source = (uint8_t *)bytes;
     }
-    if (!tmt_dts_valid_utf8(source, size)) {
+    const int pre = tmt_dts_prescan_utf8(source, size, &input_ascii);
+    if (pre < 0) {
       if (free_source) { free(source); source = NULL; free_source = false; }
       NAPI(napi_get_boolean(env, false, &result));
       return result;
     }
-    if (size == 0 || size > source_limit) {
+    if (pre == 0 || size == 0 || size > source_limit) {
       if (free_source) { free(source); source = NULL; free_source = false; }
       NAPI(napi_get_null(env, &result));
       return result;
     }
-#ifdef TMT_V8_VALIDATOR
-    input_ascii = true;
-    for (size_t i = 0; i < size; i++) {
-      if (source[i] >= 0x80U) { input_ascii = false; break; }
-    }
-#endif
+    prescanned = true;
   }
 
   const uint32_t width = (uint32_t)size;
-  tmt_dts_result_t dts = tmt_emit_dts(source, width, is_tsx);
+  char stack_dts[4096];
+  tmt_dts_result_t dts = prescanned
+    ? tmt_emit_dts_prescanned_into(source, width, is_tsx, input_ascii, stack_dts, sizeof(stack_dts))
+    : tmt_emit_dts(source, width, is_tsx);
   if (!dts.ok) {
     if (free_source) { free(source); source = NULL; free_source = false; }
     NAPI(napi_get_null(env, &result));
@@ -1272,7 +1305,7 @@ static napi_value emit_declaration_native(napi_env env, napi_callback_info info)
   const napi_status created = dts.ascii
     ? napi_create_string_latin1(env, dts.data, dts.len, &str_val)
     : napi_create_string_utf8(env, dts.data, dts.len, &str_val);
-  free(dts.data);
+  if (dts.data != stack_dts) free(dts.data);
   NAPI(created);
 
   if (verified) return str_val;

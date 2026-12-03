@@ -38,6 +38,16 @@ int tmt_dts_prescan_utf8(const uint8_t *source, size_t size, bool *is_ascii_out)
 tmt_dts_result_t tmt_emit_dts_prescanned(const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii);
 
 /*
+ * Same as `tmt_emit_dts_prescanned`, writing into caller-provided `stack_buf` when the output
+ * fits in `stack_cap` bytes (eliminating heap allocation on small modules).
+ * Caller must check `res.data != stack_buf` before calling `free(res.data)`.
+ */
+tmt_dts_result_t tmt_emit_dts_prescanned_into(
+  const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii,
+  char *stack_buf, size_t stack_cap
+);
+
+/*
  * Validates well-formed UTF-8 (Unicode Table 3-7) in linear time with an ASCII fast path.
  */
 bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)

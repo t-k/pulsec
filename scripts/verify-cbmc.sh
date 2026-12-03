@@ -92,10 +92,30 @@ run_proof "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
   -I native/compiler -I native/runtime \
   $COMMON_FLAGS --unwind 8 --object-bits 12
 
-run_proof "bundler-internal.h (bnd_u64_set_t & bnd_bitset_words overflow/OOM)" \
+run_proof "bundler-internal.h (bnd_u64_set_t init/add/OOM)" \
   verification/cbmc/verify_bundler.c \
-  --function proof_bnd_u64_set_lifecycle \
+  --function proof_bnd_u64_set_init_add \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unwind 3 --object-bits 12
+
+run_proof "bundler-internal.h (bnd_u64_set_t grow/rehash/collisions/OOM)" \
+  verification/cbmc/verify_bundler.c \
+  --function proof_bnd_u64_set_grow_rehash \
   -I native/compiler -I native/runtime \
   $COMMON_FLAGS --unwind 5 --object-bits 12
 
-echo "All 12 CBMC proofs verified successfully."
+run_proof "bundler-internal.h (bnd_next_ht_cap production cap & overflow)" \
+  verification/cbmc/verify_bundler.c \
+  -DBND_TEST_PROD_CAP \
+  --function proof_bnd_next_ht_cap \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unsigned-overflow-check --unwind 2 --object-bits 12
+
+run_proof "bundler-internal.h (bnd_bitset_words contract)" \
+  verification/cbmc/verify_bundler.c \
+  -DBND_TEST_PROD_CAP \
+  --function proof_bnd_bitset_words \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unsigned-overflow-check --unwind 2 --object-bits 12
+
+echo "All 15 CBMC proofs verified successfully."

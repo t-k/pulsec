@@ -157,6 +157,80 @@ static inline bool tmt_map_seek(tmt_map_source *cursor, const uint8_t *source, s
   return cursor->at.offset == target;
 }
 
+static inline bool tmt_map_reserve_buf(tmt_map_writer *map, size_t extra, const char *stack_buf) {
+  if (map->capacity - map->length >= extra) return true;
+  if (extra > SIZE_MAX - map->length) return false;
+  const size_t need = map->length + extra;
+  size_t capacity = map->capacity <= SIZE_MAX / 2 ? map->capacity * 2 : need;
+  if (capacity < need) capacity = need;
+  if (map->text == stack_buf) {
+    char *heap = (char *)malloc(capacity);
+    if (!heap) return false;
+    if (map->length > 0) memcpy(heap, stack_buf, map->length);
+    map->text = heap;
+    map->capacity = capacity;
+    return true;
+  }
+  char *grown = (char *)realloc(map->text, capacity);
+  if (!grown) return false;
+  map->text = grown;
+  map->capacity = capacity;
+  return true;
+}
+
+/* Build a line-start offset table for short ASCII sources so backwards seeks (e.g. parameter properties)
+ * jump directly to (line, column) in O(log L) without rescanning from byte 0 or allocating marks. */
+static inline bool tmt_map_build_ascii_lines(const uint8_t *source, size_t size,
+  uint32_t *line_starts, uint32_t max_lines, uint32_t *out_count)
+{
+  uint32_t n = 0;
+  line_starts[n++] = 0;
+  size_t i = 0;
+  while (i < size) {
+    const uint8_t b = source[i];
+    if (b == '\n') {
+      if (n >= max_lines) return false;
+      i++;
+      line_starts[n++] = (uint32_t)i;
+    } else if (b == '\r') {
+      if (n >= max_lines) return false;
+      i += (i + 1 < size && source[i + 1] == '\n') ? 2 : 1;
+      line_starts[n++] = (uint32_t)i;
+    } else {
+      i++;
+    }
+  }
+  *out_count = n;
+  return true;
+}
+
+static inline bool tmt_map_seek_ascii(tmt_map_point *at, const uint8_t *source, size_t size,
+  const uint32_t *line_starts, uint32_t line_count, uint32_t target)
+{
+  if (target > size) return false;
+  /* Reject a target landing between CR and LF. */
+  if (target > 0 && target < size && source[target] == '\n' && source[target - 1] == '\r') return false;
+  /* Fast check: target is on the current line. */
+  const uint32_t cur_line = at->line;
+  if (cur_line < line_count && target >= line_starts[cur_line] &&
+      (cur_line + 1 >= line_count || target < line_starts[cur_line + 1])) {
+    at->offset = target;
+    at->column = target - line_starts[cur_line];
+    return true;
+  }
+  /* Binary search for the greatest line_starts[lo] <= target. */
+  uint32_t lo = 0, hi = line_count;
+  while (lo + 1 < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1);
+    if (line_starts[mid] <= target) lo = mid;
+    else hi = mid;
+  }
+  at->offset = target;
+  at->line = lo;
+  at->column = target - line_starts[lo];
+  return true;
+}
+
 /*
  * Mappings for an output assembled from copies of the source. Each run names the output offset,
  * the source offset and the length of one copy. Inside a run the output is a projection of the
@@ -164,16 +238,31 @@ static inline bool tmt_map_seek(tmt_map_source *cursor, const uint8_t *source, s
  * mapped copy, on the same line or at the start of a later one, a segment without a source
  * position ends the copy's mapping, so a reader that looks back for the nearest segment does not
  * attribute the generated text to that copy.
+ * If `stack_buf` is non-NULL and the result fits in `stack_cap`, returns `stack_buf` without heap
+ * allocation; otherwise returns a malloc'd buffer (caller checks `ret != stack_buf` before free).
  * Returns NULL when a run is not a projection, when runs overlap in the output, or when memory
  * runs out.
  */
-static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, const uint8_t *code, size_t length,
-  const tmt_run *runs, size_t count, size_t *written)
+static TMT_MAP_COLD char *tmt_run_mappings_into(const uint8_t *source, size_t size, const uint8_t *code, size_t length,
+  const tmt_run *runs, size_t count, size_t *written, char *stack_buf, size_t stack_cap, bool ascii_hint)
 {
-  tmt_map_writer map = { .capacity = length + length / 2 + 64 };
+  tmt_map_writer map;
+  if (stack_buf && stack_cap >= 64) {
+    map.text = stack_buf;
+    map.length = 0;
+    map.capacity = stack_cap;
+  } else {
+    stack_buf = NULL;
+    map.capacity = length + length / 2 + 64;
+    map.length = 0;
+    map.text = (char *)malloc(map.capacity);
+    if (!map.text) return NULL;
+  }
   tmt_map_source cursor = { 0 };
-  map.text = malloc(map.capacity);
-  if (!map.text) return NULL;
+  uint32_t ascii_lines[512];
+  uint32_t ascii_line_count = 0;
+  const bool use_ascii_lines = ascii_hint && size <= 16384 &&
+    tmt_map_build_ascii_lines(source, size, ascii_lines, 512, &ascii_line_count);
   uint32_t generated = 0, last_generated = 0, last_original = 0, last_line = 0;
   size_t done = 0;
   bool first = true, mapped = false;
@@ -194,7 +283,7 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
 #endif
       const size_t terminator = tmt_map_terminator(code, length, done);
       if (terminator) {
-        if (done + terminator > next || !tmt_map_reserve(&map, 1)) goto mismatch;
+        if (done + terminator > next || !tmt_map_reserve_buf(&map, 1, stack_buf)) goto mismatch;
         map.text[map.length++] = ';';
         done += terminator;
         generated = last_generated = 0;
@@ -202,7 +291,7 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
       } else {
         if (mapped) {
           /* A one-field segment marks generated text. */
-          if (!tmt_map_reserve(&map, 9)) goto mismatch;
+          if (!tmt_map_reserve_buf(&map, 9, stack_buf)) goto mismatch;
           if (!first) map.text[map.length++] = ',';
           tmt_map_vlq(&map, (int64_t)generated - last_generated);
           last_generated = generated;
@@ -214,14 +303,18 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
     }
     if (index == count) break;
     const tmt_run run = runs[index];
-    if (run.length > length - done || run.length > size || run.src > size - run.length ||
-        !tmt_map_seek(&cursor, source, size, run.src)) goto mismatch;
+    if (run.length > length - done || run.length > size || run.src > size - run.length) goto mismatch;
+    if (use_ascii_lines) {
+      if (!tmt_map_seek_ascii(&cursor.at, source, size, ascii_lines, ascii_line_count, run.src)) goto mismatch;
+    } else {
+      if (!tmt_map_seek(&cursor, source, size, run.src)) goto mismatch;
+    }
     const uint8_t *from_bytes = source + run.src, *to_bytes = code + done;
     bool boundary = true, word = false;
     for (size_t at = 0; at < run.length; at++) {
-      if (!tmt_map_mark(&cursor)) goto mismatch;
+      if (!use_ascii_lines && !tmt_map_mark(&cursor)) goto mismatch;
 #if (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__))) && !defined(TMT_SCALAR_SCANS)
-      if (run.length - at >= 16 && ((cursor.at.offset + 16) >> 12) == (cursor.at.offset >> 12)) {
+      if (run.length - at >= 16 && (use_ascii_lines || ((cursor.at.offset + 16) >> 12) == (cursor.at.offset >> 12))) {
         if (to_bytes[at] == ' ' && to_bytes[at + 1] == ' ') {
           const unsigned n = tmt_map_blank_count(from_bytes + at, to_bytes + at);
           if (n != 0U) {
@@ -271,7 +364,7 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
         for (size_t part = 0; part < terminator; part++) {
           if (to_bytes[at + part] != from_bytes[at + part]) goto mismatch;
         }
-        if (!tmt_map_reserve(&map, 1)) goto mismatch;
+        if (!tmt_map_reserve_buf(&map, 1, stack_buf)) goto mismatch;
         map.text[map.length++] = ';';
         at += terminator - 1;
         cursor.at.offset += (uint32_t)terminator;
@@ -284,7 +377,7 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
       if (to != from && !tmt_map_blank(to)) {
         /* A separator or a parenthesis written over erased text is generated, like the text between runs. */
         if (mapped) {
-          if (!tmt_map_reserve(&map, 9)) goto mismatch;
+          if (!tmt_map_reserve_buf(&map, 9, stack_buf)) goto mismatch;
           if (!first) map.text[map.length++] = ',';
           tmt_map_vlq(&map, (int64_t)generated - last_generated);
           last_generated = generated;
@@ -296,7 +389,7 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
       else if ((to & 0xC0) != 0x80) {
         const bool kind = tmt_map_word(to);
         if (boundary || kind != word) {
-          if (!tmt_map_reserve(&map, 30)) goto mismatch;
+          if (!tmt_map_reserve_buf(&map, 30, stack_buf)) goto mismatch;
           char *p = map.text + map.length;
           if (!first) *p++ = ',';
           p = tmt_map_vlq_ptr(p, (int64_t)generated - last_generated);
@@ -326,17 +419,29 @@ static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, c
   return map.text;
 mismatch:
   free(cursor.marks);
-  free(map.text);
+  if (map.text != stack_buf) free(map.text);
   return NULL;
 }
 
+static TMT_MAP_COLD char *tmt_run_mappings(const uint8_t *source, size_t size, const uint8_t *code, size_t length,
+  const tmt_run *runs, size_t count, size_t *written)
+{
+  return tmt_run_mappings_into(source, size, code, length, runs, count, written, NULL, 0, false);
+}
+
 /* A projection is one copy of the whole source. */
-static TMT_MAP_COLD char *tmt_projection_mappings(const uint8_t *source, const uint8_t *code, size_t size, size_t length,
-  size_t *written)
+static TMT_MAP_COLD char *tmt_projection_mappings_into(const uint8_t *source, const uint8_t *code, size_t size, size_t length,
+  size_t *written, char *stack_buf, size_t stack_cap, bool ascii_hint)
 {
   if (length != size || size > UINT32_MAX) return NULL;
   const tmt_run whole = { 0, 0, (uint32_t)size };
-  return tmt_run_mappings(source, size, code, length, &whole, 1, written);
+  return tmt_run_mappings_into(source, size, code, length, &whole, 1, written, stack_buf, stack_cap, ascii_hint);
+}
+
+static TMT_MAP_COLD char *tmt_projection_mappings(const uint8_t *source, const uint8_t *code, size_t size, size_t length,
+  size_t *written)
+{
+  return tmt_projection_mappings_into(source, code, size, length, written, NULL, 0, false);
 }
 
 #endif

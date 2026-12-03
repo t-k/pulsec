@@ -135,7 +135,7 @@ static bool same_bytes(const lowering *lower, TmtGrammar_span part, const char *
     !memcmp(lower->input.source + part.first, word, part.last - part.first);
 }
 
-static __attribute__((noinline, cold)) void log_run(tmt_run_log *runs, size_t out, uint32_t src, uint32_t length) {
+static __attribute__((noinline)) void log_run(tmt_run_log *runs, size_t out, uint32_t src, uint32_t length) {
   if (runs->failed || out > UINT32_MAX) { runs->failed = true; return; }
   if (runs->count) {
     tmt_run *last = &runs->items[runs->count - 1];
@@ -152,7 +152,7 @@ static __attribute__((noinline, cold)) void log_run(tmt_run_log *runs, size_t ou
 }
 
 /* Text inserted at an output offset moves every later copy, and splits a copy that spans the offset. */
-static __attribute__((noinline, cold)) void shift_runs(tmt_run_log *runs, size_t at, size_t width) {
+static __attribute__((noinline)) void shift_runs(tmt_run_log *runs, size_t at, size_t width) {
   for (size_t index = 0; index < runs->count && !runs->failed; index++) {
     tmt_run *run = &runs->items[index];
     if (run->out >= at) run->out += (uint32_t)width;
@@ -2485,7 +2485,8 @@ static char *emit_parameter_properties(TmtPulseMemory_tape input, const char *pr
   uint32_t properties, bool enums, bool module, size_t *length, tmt_run_log *runs)
 {
   uint8_t *const original = input.source;
-  parameter_insertion *edits = malloc((size_t)properties * 2 * sizeof(*edits));
+  parameter_insertion stack_edits[16];
+  parameter_insertion *edits = properties <= 8 ? stack_edits : malloc((size_t)properties * 2 * sizeof(*edits));
   if (!edits) return NULL;
   uint32_t used = 0;
   size_t reserve = input.size;
@@ -2493,36 +2494,48 @@ static char *emit_parameter_properties(TmtPulseMemory_tape input, const char *pr
     const TmtGrammar_candidate event = input.output[index];
     if (event.original != parameter_property) continue;
     if (used >= properties * 2 || !property_anchors(input, records, event, edits + used, edits + used + 1)) {
-      free(edits);
+      if (edits != stack_edits) free(edits);
       return NULL;
     }
     const size_t width = event.right.last - event.right.first;
     /* A class cannot declare a field named constructor. */
     if (width == 11 && !memcmp(input.source + event.right.first, "constructor", 11)) {
-      free(edits);
+      if (edits != stack_edits) free(edits);
       return NULL;
     }
     reserve += 3 * width + (sizeof("\n;") - 1) + (sizeof(";\nthis. = ;") - 1);
     used += 2;
   }
-  qsort(edits, used, sizeof(*edits), compare_insertions);
+  if (used <= 16) {
+    for (uint32_t i = 1; i < used; i++) {
+      const parameter_insertion key = edits[i];
+      uint32_t j = i;
+      while (j > 0 && compare_insertions(&edits[j - 1], &key) > 0) {
+        edits[j] = edits[j - 1];
+        j--;
+      }
+      edits[j] = key;
+    }
+  } else {
+    qsort(edits, used, sizeof(*edits), compare_insertions);
+  }
   // Resolve statement boundaries in the original source. Copy only projected bytes.
   input.source = (uint8_t *)projected;
   lowering lower = { .input = input, .output.limit = enums ? (size_t)input.size * 32 + 1024 : 1048576, .output.runs = runs,
     .whole = original, .whole_size = input.size };
   if (reserve > lower.output.limit) {
-    free(edits);
+    if (edits != stack_edits) free(edits);
     return NULL;
   }
   lower.output.code = malloc(reserve);
   if (!lower.output.code) {
-    free(edits);
+    if (edits != stack_edits) free(edits);
     return NULL;
   }
   lower.output.capacity = reserve;
   namespace_scope *scope = new_namespace_scope(original, module);
   if (!scope) {
-    free(edits);
+    if (edits != stack_edits) free(edits);
     free(lower.output.code);
     return NULL;
   }
@@ -2544,7 +2557,7 @@ static char *emit_parameter_properties(TmtPulseMemory_tape input, const char *pr
   if (!copy_lowering_enums(&lower, scope, records, &enum_index, copied, input.size, enums)) lower.output.failed = true;
   /* Every namespace that was opened has to be closed. */
   if (!close_namespace_scope(scope)) lower.output.failed = true;
-  free(edits);
+  if (edits != stack_edits) free(edits);
   if (lower.output.failed) {
     free(lower.output.code);
     return NULL;

@@ -77,7 +77,7 @@ jobs:
           node scripts/bench-ci.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
-            --min-ratio 0.90 \
+            --min-ratio 1.00 \
             --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run workspace package benchmarks (@pulsec/vite, @pulsec/vitest, @pulsec/node, @pulsec/dts)
@@ -86,7 +86,7 @@ jobs:
           node scripts/bench-packages.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
-            --min-ratio 0.90 \
+            --min-ratio 1.00 \
             --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
@@ -102,6 +102,7 @@ jobs:
           node packages/minifier/bench/bench-minifier.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
+            --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/bundler benchmarks (vs rolldown, esbuild, @rspack/core)
         shell: bash
@@ -109,6 +110,7 @@ jobs:
           node packages/bundler/bench/bench-bundler.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 5 \
+            --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
         shell: bash
