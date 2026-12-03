@@ -407,3 +407,102 @@ test('Astra R2 regressions: symlink bundle collision, export type */default/diam
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Astra R3 regressions: multi-hop relay+ns, type+value diamond merge, internal default non-leak, relayed external import, inline external rebase, default+named import, semicolonless .d.ts, template rename', async () => {
+  // 1. Multi-hop named external relay + `export * as api` through `export *`
+  const r1 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export type { A } from "pkg";\nexport const v: number = 1;\n',
+      'src/mid.ts': 'export type { A } from "./leaf";\nexport * as api from "./leaf";\n',
+      'src/index.ts': 'export * from "./mid";\n',
+    },
+  });
+  assert.equal(r1.diagnostics.length, 0);
+  assert.match(r1.code, /export type \{ A \} from "pkg";/);
+  assert.match(r1.code, /namespace api/);
+
+  // 2. Diamond with `export type *` on left and `export *` on right merges to value export (no TS2300 duplicate)
+  const r2 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export { C } from "pkg";\n',
+      'src/left.ts': 'export type * from "./leaf";\n',
+      'src/right.ts': 'export * from "./leaf";\n',
+      'src/index.ts': 'export * from "./left";\nexport * from "./right";\n',
+    },
+  });
+  assert.equal(r2.diagnostics.length, 0);
+  assert.match(r2.code, /export \{ C \} from "pkg";/);
+  assert.equal((r2.code.match(/from "pkg"/g) || []).length, 1);
+
+  // 3. Internal `export { C as default }` does NOT leak through `export *`
+  const r3 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export class C {}\n',
+      'src/mid.ts': 'export { C as default } from "./leaf";\nexport const ok: number = 1;\n',
+      'src/index.ts': 'export * from "./mid";\n',
+    },
+  });
+  assert.equal(r3.diagnostics.length, 0);
+  assert.doesNotMatch(r3.code, /\bdefault\b/);
+
+  // 4. Entry importing a relayed external type from mid
+  const r4 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/mid.ts': 'export type { A } from "pkg";\n',
+      'src/index.ts': 'import type { A } from "./mid";\nexport interface Box { a: A; }\n',
+    },
+  });
+  assert.equal(r4.diagnostics.length, 0);
+  assert.match(r4.code, /import type \{ A \} from "pkg";/);
+  assert.match(r4.code, /interface Box \{ a: A; \}/);
+
+  // 5. Inline external `import("./ext").A` rebased from nested dir
+  const r5 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/sub/main.ts': 'export type Alias = import("./ext").A;\n',
+      'src/index.ts': 'export type { Alias } from "./sub/main";\n',
+    },
+    external: ['./ext'],
+  });
+  assert.equal(r5.diagnostics.length, 0);
+  assert.match(r5.code, /import\("\.\/sub\/ext"\)\.A/);
+
+  // 6. Combined default + named internal import `import C, { A } from "./leaf"`
+  const r6 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export default class C {}\nexport interface A { x: number; }\n',
+      'src/index.ts': 'import C, { A } from "./leaf";\nexport function f(c: C, a: A): C { return c; }\n',
+    },
+  });
+  assert.equal(r6.diagnostics.length, 0);
+  assert.doesNotMatch(r6.code, /from "\.\/leaf"/);
+
+  // 7. Semicolonless existing `.d.ts` declarations
+  const r7 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.d.ts': 'export type A = string\nexport type B = number\n',
+      'src/index.ts': 'export type { A, B } from "./dep";\n',
+    },
+  });
+  assert.equal(r7.diagnostics.length, 0);
+  assert.match(r7.code, /type A = string/);
+  assert.match(r7.code, /type B = number/);
+
+  // 8. Name collision rename does NOT corrupt template literal static text `T-${T}`
+  const r8 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export type T = "x";\nexport type Tag = `T-${T}`;\n',
+      'src/index.ts': 'import type { Tag } from "./dep";\nexport type T = number;\nexport type Out = [T, Tag];\n',
+    },
+  });
+  assert.equal(r8.diagnostics.length, 0);
+  assert.match(r8.code, /`T-\$\{T\$1\}`/);
+});

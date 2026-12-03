@@ -98,13 +98,23 @@ function resolveExtendsPath(fromDir, spec) {
     const dirConfig = path.join(candidate, 'tsconfig.json');
     if (fs.existsSync(dirConfig) && fs.statSync(dirConfig).isFile()) return dirConfig;
   } else {
-    // Support package-based extends (e.g. `@tsconfig/node22/tsconfig.json` or `@tsconfig/node22`).
+    // Support package-based extends (preferring tsconfig.json / .json over JS main entrypoints).
     const pkgCandidates = spec.endsWith('.json')
       ? [spec]
-      : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
+      : [`${spec}/tsconfig.json`, `${spec}.json`, `${spec}/package.json`, spec];
     for (let i = 0; i < pkgCandidates.length; i++) {
       try {
-        return require.resolve(pkgCandidates[i], { paths: [fromDir] });
+        const resolved = require.resolve(pkgCandidates[i], { paths: [fromDir] });
+        if (resolved.endsWith('/package.json') || resolved.endsWith('\\package.json')) {
+          const pkg = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+          if (pkg && typeof pkg.tsconfig === 'string') {
+            return path.resolve(path.dirname(resolved), pkg.tsconfig);
+          }
+          const siblingTc = path.join(path.dirname(resolved), 'tsconfig.json');
+          if (fs.existsSync(siblingTc) && fs.statSync(siblingTc).isFile()) return siblingTc;
+          continue;
+        }
+        if (resolved.endsWith('.json')) return resolved;
       } catch {
         // try next candidate
       }
