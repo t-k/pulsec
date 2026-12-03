@@ -146,6 +146,13 @@ try {
     '-c', 'native/compiler/dts-batch.c', '-o', dtsBatchObj];
   const dtsBatchBuilt = spawnSync(compiler, dtsBatchArgs, { cwd: root, encoding: 'utf8' });
   if (dtsBatchBuilt.status !== 0) throw new Error(dtsBatchBuilt.stderr || dtsBatchBuilt.error?.message);
+  const analyzerObj = resolve(scratch, 'analyzer.o');
+  const analyzerArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/analyzer.c', '-o', analyzerObj];
+  const analyzerBuilt = spawnSync(compiler, analyzerArgs, { cwd: root, encoding: 'utf8' });
+  if (analyzerBuilt.status !== 0) throw new Error(analyzerBuilt.stderr || analyzerBuilt.error?.message);
   // Build the F*/Pulse Translation Validator strictly unpatched (no coldSource/simdSource rewriting).
   const validatorObj = resolve(scratch, 'validator.o');
   const validatorArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
@@ -154,7 +161,7 @@ try {
   const validatorBuilt = spawnSync(compiler, validatorArgs, { cwd: root, encoding: 'utf8' });
   if (validatorBuilt.status !== 0) throw new Error(validatorBuilt.stderr || validatorBuilt.error?.message);
   const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
-  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, validatorObj, ...pthreadFlag];
+  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, validatorObj, ...pthreadFlag];
   const moduleFlags = [
     ...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, validator] : []),
     ...napiModuleFlags,

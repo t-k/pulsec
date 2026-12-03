@@ -1,0 +1,343 @@
+'use strict';
+
+const path = require('node:path');
+
+function loadPulsecAnalyzer() {
+  if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
+    try {
+      return require('../../../src/analyzer.cjs');
+    } catch {
+      // fall through to package resolution
+    }
+  }
+  return require('pulsec/analyzer');
+}
+
+const native = loadPulsecAnalyzer();
+const {
+  OPT_TSX,
+  OPT_CJS,
+  REC_WORDS,
+  HEADER_WORDS,
+  NONE,
+  REC_KIND,
+  REC_FLAG,
+  DECL_KIND,
+  MOD_FLAG,
+} = native;
+
+function buildNativeOpts(options) {
+  let opts = OPT_CJS;
+  if (!options) return opts;
+  if (options.cjs === false) opts &= ~OPT_CJS;
+  if (options.tsx === true || options.jsx === true) {
+    opts |= OPT_TSX;
+  } else if (typeof options.file === 'string' && /\.[jt]sx$/i.test(options.file)) {
+    opts |= OPT_TSX;
+  }
+  return opts;
+}
+
+/**
+ * Decode a flat Uint32Array produced by `analyzeModuleRaw` into a structured `ModuleAnalysis`.
+ */
+function decodeRawAnalysis(raw, source) {
+  const isStr = typeof source === 'string';
+  const buf = isStr
+    ? null
+    : (Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength));
+
+  const slice = isStr
+    ? (s, e) => source.slice(s, e)
+    : (s, e) => buf.toString('utf8', s, e);
+
+  const mflags = raw[0];
+  const count = raw[1];
+
+  const imports = [];
+  const exportsList = [];
+  const reexports = [];
+  const dynamicImports = [];
+  const requires = [];
+  const cjsExports = [];
+  const importMetaEntries = [];
+
+  let i = 0;
+  while (i < count) {
+    const base = HEADER_WORDS + i * REC_WORDS;
+    const kf = raw[base];
+    const kind = kf & 0xFF;
+    const flags = kf >>> 8;
+    const start = raw[base + 1];
+    const end = raw[base + 2];
+
+    if (kind === REC_KIND.IMPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      const attrS = raw[base + 5];
+      const attrE = raw[base + 6];
+      const bindingCount = raw[base + 7];
+      const bindings = new Array(bindingCount);
+      for (let b = 0; b < bindingCount; b++) {
+        const bb = HEADER_WORDS + (i + 1 + b) * REC_WORDS;
+        const bkf = raw[bb];
+        const bf = bkf >>> 8;
+        const impS = raw[bb + 3];
+        const impE = raw[bb + 4];
+        const locS = raw[bb + 5];
+        const locE = raw[bb + 6];
+        const bKind = (bf & REC_FLAG.DEFAULT)
+          ? 'default'
+          : (bf & REC_FLAG.NAMESPACE)
+            ? 'namespace'
+            : 'named';
+        bindings[b] = {
+          kind: bKind,
+          imported: impS !== NONE ? slice(impS, impE) : (bKind === 'default' ? 'default' : '*'),
+          local: locS !== NONE ? slice(locS, locE) : '',
+          isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
+        };
+      }
+      imports.push({
+        specifier: specS !== NONE ? slice(specS, specE) : '',
+        kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type' : 'value',
+        isSideEffectOnly: (flags & REC_FLAG.SIDE_EFFECT) !== 0,
+        isDeferred: (flags & REC_FLAG.DEFER) !== 0,
+        isSourcePhase: (flags & REC_FLAG.SOURCE) !== 0,
+        bindings,
+        attributes: (flags & REC_FLAG.HAS_ATTRS) !== 0 && attrS !== NONE ? slice(attrS, attrE) : null,
+        start,
+        end,
+        specifierStart: specS !== NONE ? specS : start,
+        specifierEnd: specE !== NONE ? specE : start,
+      });
+      i += 1 + bindingCount;
+      continue;
+    }
+
+    if (kind === REC_KIND.EXPORT) {
+      const nameS = raw[base + 3];
+      const nameE = raw[base + 4];
+      const locS = raw[base + 5];
+      const locE = raw[base + 6];
+      const declId = raw[base + 7];
+      const isDefault = (flags & REC_FLAG.DEFAULT) !== 0;
+      const isType = (flags & REC_FLAG.TYPE_ONLY) !== 0;
+      exportsList.push({
+        name: nameS !== NONE ? slice(nameS, nameE) : (isDefault ? 'default' : ''),
+        local: locS !== NONE ? slice(locS, locE) : null,
+        kind: isDefault ? 'default' : (isType ? 'type' : 'value'),
+        isType,
+        declaration: DECL_KIND[declId] || 'none',
+        start,
+        end,
+      });
+      i++;
+      continue;
+    }
+
+    if (kind === REC_KIND.REEXPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      const attrS = raw[base + 5];
+      const attrE = raw[base + 6];
+      const bindingCount = raw[base + 7];
+      const isStar = (flags & REC_FLAG.STAR) !== 0;
+      const isType = (flags & REC_FLAG.TYPE_ONLY) !== 0;
+      const bindings = new Array(bindingCount);
+      let namespaceAlias = null;
+      for (let b = 0; b < bindingCount; b++) {
+        const bb = HEADER_WORDS + (i + 1 + b) * REC_WORDS;
+        const bf = raw[bb] >>> 8;
+        const impS = raw[bb + 3];
+        const impE = raw[bb + 4];
+        const expS = raw[bb + 5];
+        const expE = raw[bb + 6];
+        const exported = expS !== NONE ? slice(expS, expE) : '';
+        if ((bf & REC_FLAG.NAMESPACE) !== 0) {
+          namespaceAlias = exported;
+        }
+        bindings[b] = {
+          imported: impS !== NONE ? slice(impS, impE) : '*',
+          exported,
+          isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
+        };
+      }
+      reexports.push({
+        specifier: specS !== NONE ? slice(specS, specE) : '',
+        kind: isType ? 'type' : 'value',
+        isStar,
+        namespaceAlias,
+        bindings,
+        attributes: (flags & REC_FLAG.HAS_ATTRS) !== 0 && attrS !== NONE ? slice(attrS, attrE) : null,
+        start,
+        end,
+        specifierStart: specS !== NONE ? specS : start,
+        specifierEnd: specE !== NONE ? specE : start,
+      });
+      i += 1 + bindingCount;
+      continue;
+    }
+
+    if (kind === REC_KIND.DYNAMIC_IMPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      const isDynamic = (flags & REC_FLAG.DYNAMIC) !== 0 || specS === NONE;
+      dynamicImports.push({
+        specifier: isDynamic ? null : slice(specS, specE),
+        isDynamic,
+        start,
+        end,
+        specifierStart: isDynamic ? -1 : specS,
+        specifierEnd: isDynamic ? -1 : specE,
+      });
+      i++;
+      continue;
+    }
+
+    if (kind === REC_KIND.REQUIRE) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      const isDynamic = (flags & REC_FLAG.DYNAMIC) !== 0 || specS === NONE;
+      requires.push({
+        specifier: isDynamic ? null : slice(specS, specE),
+        isDynamic,
+        isResolve: (flags & REC_FLAG.REQUIRE_RESOLVE) !== 0,
+        isTsImportEquals: (flags & REC_FLAG.TS_IMPORT_EQ) !== 0,
+        start,
+        end,
+        specifierStart: isDynamic ? -1 : specS,
+        specifierEnd: isDynamic ? -1 : specE,
+      });
+      i++;
+      continue;
+    }
+
+    if (kind === REC_KIND.CJS_EXPORT) {
+      const nameS = raw[base + 3];
+      const nameE = raw[base + 4];
+      cjsExports.push({
+        name: nameS !== NONE ? slice(nameS, nameE) : 'default',
+        isModuleExports: (flags & REC_FLAG.MODULE_EXPORTS) !== 0,
+        start,
+        end,
+      });
+      i++;
+      continue;
+    }
+
+    if (kind === REC_KIND.IMPORT_META) {
+      const propS = raw[base + 3];
+      const propE = raw[base + 4];
+      importMetaEntries.push({
+        property: propS !== NONE ? slice(propS, propE) : null,
+        start,
+        end,
+      });
+      i++;
+      continue;
+    }
+
+    i++;
+  }
+
+  const hasEsm = (mflags & MOD_FLAG.HAS_ESM) !== 0;
+  const hasCjs = (mflags & MOD_FLAG.HAS_CJS) !== 0;
+  const moduleFormat = hasEsm && hasCjs
+    ? 'mixed'
+    : hasEsm
+      ? 'esm'
+      : hasCjs
+        ? 'cjs'
+        : 'script';
+
+  return {
+    imports,
+    exports: exportsList,
+    reexports,
+    dynamicImports,
+    requires,
+    cjsExports,
+    importMeta: {
+      hasImportMeta: (mflags & MOD_FLAG.HAS_IMPORT_META) !== 0,
+      usesUrl: (mflags & MOD_FLAG.META_URL) !== 0,
+      usesResolve: (mflags & MOD_FLAG.META_RESOLVE) !== 0,
+      usesDirname: (mflags & MOD_FLAG.META_DIRNAME) !== 0,
+      usesFilename: (mflags & MOD_FLAG.META_FILENAME) !== 0,
+      entries: importMetaEntries,
+    },
+    moduleFormat,
+    hasModuleSyntax: hasEsm,
+    facade: (mflags & MOD_FLAG.FACADE) !== 0,
+    sideEffectFreeHint: (mflags & MOD_FLAG.SIDE_EFFECT_FREE) !== 0,
+  };
+}
+
+/**
+ * Lightweight fast-path: extract only static/dynamic/require specifiers and export names
+ * without allocating nested binding objects (for bundler / resolver hot loops).
+ */
+function extractSpecifiersFromRaw(raw, source) {
+  const isStr = typeof source === 'string';
+  const buf = isStr
+    ? null
+    : (Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength));
+  const slice = isStr
+    ? (s, e) => source.slice(s, e)
+    : (s, e) => buf.toString('utf8', s, e);
+
+  const count = raw[1];
+  const specifiers = [];
+  let i = 0;
+  while (i < count) {
+    const base = HEADER_WORDS + i * REC_WORDS;
+    const kf = raw[base];
+    const kind = kf & 0xFF;
+    const flags = kf >>> 8;
+    if (kind === REC_KIND.IMPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      if (specS !== NONE) {
+        specifiers.push({
+          specifier: slice(specS, specE),
+          kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type-import' : 'import',
+        });
+      }
+      i += 1 + raw[base + 7];
+    } else if (kind === REC_KIND.REEXPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      if (specS !== NONE) {
+        specifiers.push({
+          specifier: slice(specS, specE),
+          kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type-reexport' : 'reexport',
+        });
+      }
+      i += 1 + raw[base + 7];
+    } else if (kind === REC_KIND.DYNAMIC_IMPORT) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      if ((flags & REC_FLAG.DYNAMIC) === 0 && specS !== NONE) {
+        specifiers.push({ specifier: slice(specS, specE), kind: 'dynamic-import' });
+      }
+      i++;
+    } else if (kind === REC_KIND.REQUIRE) {
+      const specS = raw[base + 3];
+      const specE = raw[base + 4];
+      if ((flags & REC_FLAG.DYNAMIC) === 0 && specS !== NONE) {
+        specifiers.push({ specifier: slice(specS, specE), kind: 'require' });
+      }
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return specifiers;
+}
+
+module.exports = {
+  native,
+  buildNativeOpts,
+  decodeRawAnalysis,
+  extractSpecifiersFromRaw,
+};

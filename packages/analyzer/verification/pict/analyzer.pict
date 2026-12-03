@@ -1,0 +1,7 @@
+SyntaxKind: esm_import, esm_export, reexport, dynamic_import, cjs_require, import_meta, mixed_ts_types
+Dialect: ts, tsx, js, mjs, cjs
+LexicalHazard: none, comments_strings, nested_template, regex_vs_div, unicode_multibyte, jsx_text_quotes
+GraphTopology: linear, diamond, cycle, barrel_star, type_only_edge, external_and_unresolved
+ExecutionMode: single_sync, batch_mem, batch_disk, incremental_update
+
+IF [LexicalHazard] = "jsx_text_quotes" THEN [Dialect] = "tsx";
