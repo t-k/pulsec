@@ -9,6 +9,9 @@ on:
       - 'scripts/build-compiler.mjs'
       - 'scripts/native-simd-source.mjs'
       - 'scripts/bench-ci.mjs'
+      - 'scripts/bench-realworld.mjs'
+      - 'scripts/fetch-realworld-benchmarks.mjs'
+      - 'verification/benchmarks/realworld.json'
       - '.github/workflows/bench.yml'
   pull_request:
     paths:
@@ -17,6 +20,9 @@ on:
       - 'scripts/build-compiler.mjs'
       - 'scripts/native-simd-source.mjs'
       - 'scripts/bench-ci.mjs'
+      - 'scripts/bench-realworld.mjs'
+      - 'scripts/fetch-realworld-benchmarks.mjs'
+      - 'verification/benchmarks/realworld.json'
       - '.github/workflows/bench.yml'
   schedule:
     - cron: '0 3 * * 1'
@@ -33,7 +39,7 @@ jobs:
   benchmark:
     name: Benchmark (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +75,14 @@ jobs:
             --rounds 7 \
             --min-ratio 0.90 \
             --enforce \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
+        shell: bash
+        run: |
+          node scripts/bench-realworld.mjs \
+            --competitors-dir "$BENCH_TMP" \
+            --cache-dir "$BENCH_TMP/realworld-cache" \
+            --rounds 7 \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Clean up temp benchmark directory
         if: always()
