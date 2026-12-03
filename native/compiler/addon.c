@@ -16,6 +16,7 @@
 #include "Custard.h"
 #ifndef TMT_DIRECT
 #include "TmtPulseValidator.h"
+#include "analyzer.h"
 #include "dts.h"
 #include "dts-batch.h"
 #endif
@@ -2067,6 +2068,452 @@ error:
   napi_throw_error(env, NULL, "Native erasure certification arguments failed");
   return NULL;
 }
+
+/*
+ * analyzeModuleRaw(source, opts?):
+ * Fast single-pass native import/export & dependency analyzer.
+ * Accepts a JS string or Buffer/Uint8Array and returns a flat Uint32Array:
+ *   [module_flags, record_count, rec0_w0..rec0_w7, ...]
+ * When `source` is a JS string, offsets are automatically converted to UTF-16 code units
+ * if any non-ASCII byte is present, so `source.slice(start, end)` works directly.
+ */
+static void an_free_external_buf(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  free(data);
+}
+
+static napi_value analyze_module_raw(napi_env env, napi_callback_info info) {
+  napi_value args[2], result, arraybuf;
+  size_t argc = 2;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 1) {
+    napi_throw_type_error(env, NULL, "Expected a source string or Uint8Array");
+    return NULL;
+  }
+
+  uint32_t opts = TMT_AN_OPT_CJS;
+  if (argc >= 2) {
+    napi_valuetype ot;
+    NAPI(napi_typeof(env, args[1], &ot));
+    if (ot == napi_number) {
+      NAPI(napi_get_value_uint32(env, args[1], &opts));
+    }
+  }
+
+  napi_valuetype vtype;
+  NAPI(napi_typeof(env, args[0], &vtype));
+
+  uint8_t stack_src[32768];
+  uint8_t *heap_src = NULL;
+  const uint8_t *src = NULL;
+  uint32_t src_len = 0;
+
+  if (vtype == napi_string) {
+    size_t utf16_len = 0, utf8_len = 0;
+    NAPI(napi_get_value_string_utf16(env, args[0], NULL, 0, &utf16_len));
+    if (utf16_len <= (sizeof(stack_src) - 1U) / 3U) {
+      /* Fast single-pass UTF-8 extraction directly into stack buffer (guaranteed to fit). */
+      NAPI(napi_get_value_string_utf8(env, args[0], (char *)stack_src, sizeof(stack_src), &utf8_len));
+      src = stack_src;
+    } else {
+      NAPI(napi_get_value_string_utf8(env, args[0], NULL, 0, &utf8_len));
+      if (utf8_len > 0x7FFFFFFFU) {
+        napi_throw_range_error(env, NULL, "Source exceeds maximum supported length");
+        return NULL;
+      }
+      if (utf8_len < sizeof(stack_src)) {
+        NAPI(napi_get_value_string_utf8(env, args[0], (char *)stack_src, sizeof(stack_src), &utf8_len));
+        src = stack_src;
+      } else {
+        heap_src = (uint8_t *)malloc(utf8_len + 1U);
+        if (!heap_src) {
+          napi_throw_error(env, "ERR_MEMORY_ALLOCATION_FAILED", "Out of memory");
+          return NULL;
+        }
+        if (napi_get_value_string_utf8(env, args[0], (char *)heap_src, utf8_len + 1U, &utf8_len) != napi_ok) {
+          free(heap_src);
+          goto error;
+        }
+        src = heap_src;
+      }
+    }
+    src_len = (uint32_t)utf8_len;
+    opts |= TMT_AN_OPT_UTF16_OFFS;
+    if (utf8_len != utf16_len) opts |= TMT_AN_OPT_HAS_NON_ASCII;
+  } else {
+    bool is_buf = false;
+    bool is_ta = false;
+    void *data = NULL;
+    size_t byte_len = 0;
+    NAPI(napi_is_buffer(env, args[0], &is_buf));
+    if (is_buf) {
+      NAPI(napi_get_buffer_info(env, args[0], &data, &byte_len));
+    } else {
+      NAPI(napi_is_typedarray(env, args[0], &is_ta));
+      if (!is_ta) {
+        napi_throw_type_error(env, NULL, "Expected a source string or Uint8Array");
+        return NULL;
+      }
+      napi_typedarray_type ta_type;
+      size_t elem_len = 0;
+      napi_value ab;
+      size_t ab_off = 0;
+      NAPI(napi_get_typedarray_info(env, args[0], &ta_type, &elem_len, &data, &ab, &ab_off));
+      if (ta_type != napi_uint8_array) {
+        napi_throw_type_error(env, NULL, "Expected a Uint8Array");
+        return NULL;
+      }
+      byte_len = elem_len;
+    }
+    if (byte_len > TMT_AN_MAX_SOURCE_SIZE) {
+      napi_throw_range_error(env, NULL, "Source exceeds maximum supported length");
+      return NULL;
+    }
+    src = (const uint8_t *)data;
+    src_len = (uint32_t)byte_len;
+  }
+
+  tmt_an_result_t res;
+  bool ok = tmt_analyze_module(src, src_len, opts, &res);
+  free(heap_src);
+  if (!ok) {
+    napi_throw_error(env, "ERR_MEMORY_ALLOCATION_FAILED", "Analyzer out of memory");
+    return NULL;
+  }
+
+  if (res.buf.count > (UINT32_MAX - TMT_AN_HEADER_WORDS) / TMT_AN_RECORD_WORDS) {
+    tmt_an_result_free(&res);
+    napi_throw_range_error(env, NULL, "Analyzer record count overflow");
+    return NULL;
+  }
+  size_t total_words = (size_t)TMT_AN_HEADER_WORDS + (size_t)res.buf.count * (size_t)TMT_AN_RECORD_WORDS;
+  if (total_words > SIZE_MAX / sizeof(uint32_t)) {
+    tmt_an_result_free(&res);
+    napi_throw_range_error(env, NULL, "Analyzer output size overflow");
+    return NULL;
+  }
+  void *out_data = NULL;
+  if (napi_create_arraybuffer(env, total_words * sizeof(uint32_t), &out_data, &arraybuf) != napi_ok) {
+    tmt_an_result_free(&res);
+    goto error;
+  }
+  uint32_t *out_words = (uint32_t *)out_data;
+  out_words[0] = res.module_flags;
+  out_words[1] = res.buf.count;
+  if (res.buf.count > 0) {
+    memcpy(out_words + TMT_AN_HEADER_WORDS, res.buf.data,
+           (size_t)res.buf.count * (size_t)TMT_AN_RECORD_WORDS * sizeof(uint32_t));
+  }
+  tmt_an_result_free(&res);
+  NAPI(napi_create_typedarray(env, napi_uint32_array, total_words, arraybuf, 0, &result));
+  return result;
+error: {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) {
+    napi_throw_error(env, NULL, "Failed to analyze module");
+  }
+  return NULL;
+}
+}
+
+/*
+ * analyzeBatchRaw(sources, optsArray?, concurrency?):
+ * Parallel C11 analysis over an array of Buffer/Uint8Array or string inputs.
+ * Returns an Array of Uint32Array results in matching slot order.
+ */
+static napi_value analyze_batch_raw(napi_env env, napi_callback_info info) {
+  napi_value args[3], out_arr;
+  size_t argc = 3;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 1) {
+    napi_throw_type_error(env, NULL, "Expected an array of sources");
+    return NULL;
+  }
+
+  bool is_arr = false;
+  NAPI(napi_is_array(env, args[0], &is_arr));
+  if (!is_arr) {
+    napi_throw_type_error(env, NULL, "Expected an array of sources");
+    return NULL;
+  }
+
+  uint32_t count = 0;
+  NAPI(napi_get_array_length(env, args[0], &count));
+  NAPI(napi_create_array_with_length(env, count, &out_arr));
+  if (count == 0) return out_arr;
+
+  bool has_opts_arr = false;
+  if (argc >= 2) {
+    napi_is_array(env, args[1], &has_opts_arr);
+  }
+  uint32_t concurrency = 4U;
+  if (argc >= 3) {
+    napi_valuetype ct;
+    if (napi_typeof(env, args[2], &ct) == napi_ok && ct == napi_number) {
+      napi_get_value_uint32(env, args[2], &concurrency);
+    }
+  }
+
+  tmt_an_batch_item_t *items = (tmt_an_batch_item_t *)calloc(count, sizeof(tmt_an_batch_item_t));
+  uint8_t **owned_strings = (uint8_t **)calloc(count, sizeof(uint8_t *));
+  if (!items || !owned_strings) {
+    free(items);
+    free(owned_strings);
+    napi_throw_error(env, "ERR_MEMORY_ALLOCATION_FAILED", "Out of memory");
+    return NULL;
+  }
+
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value elem;
+    if (napi_get_element(env, args[0], i, &elem) != napi_ok) goto cleanup_err;
+    uint32_t opts = TMT_AN_OPT_CJS;
+    if (has_opts_arr) {
+      napi_value oe;
+      if (napi_get_element(env, args[1], i, &oe) != napi_ok) goto cleanup_err;
+      napi_valuetype ot;
+      if (napi_typeof(env, oe, &ot) != napi_ok) goto cleanup_err;
+      if (ot == napi_number) {
+        if (napi_get_value_uint32(env, oe, &opts) != napi_ok) goto cleanup_err;
+      }
+    }
+    napi_valuetype vt;
+    if (napi_typeof(env, elem, &vt) != napi_ok) goto cleanup_err;
+    if (vt == napi_string) {
+      size_t ulen = 0, u16len = 0;
+      if (napi_get_value_string_utf8(env, elem, NULL, 0, &ulen) != napi_ok) goto cleanup_err;
+      if (napi_get_value_string_utf16(env, elem, NULL, 0, &u16len) != napi_ok) goto cleanup_err;
+      if (ulen > TMT_AN_MAX_SOURCE_SIZE) {
+        napi_throw_range_error(env, NULL, "Source exceeds maximum supported length");
+        goto cleanup_err;
+      }
+      uint8_t *buf = (uint8_t *)malloc(ulen + 1U);
+      if (!buf) goto cleanup_err;
+      if (napi_get_value_string_utf8(env, elem, (char *)buf, ulen + 1U, &ulen) != napi_ok) {
+        free(buf);
+        goto cleanup_err;
+      }
+      owned_strings[i] = buf;
+      items[i].source = buf;
+      items[i].size = (uint32_t)ulen;
+      opts |= TMT_AN_OPT_UTF16_OFFS;
+      if (ulen != u16len) opts |= TMT_AN_OPT_HAS_NON_ASCII;
+    } else {
+      void *data = NULL;
+      size_t blen = 0;
+      bool is_buf = false;
+      if (napi_is_buffer(env, elem, &is_buf) != napi_ok) goto cleanup_err;
+      if (is_buf) {
+        if (napi_get_buffer_info(env, elem, &data, &blen) != napi_ok) goto cleanup_err;
+      } else {
+        napi_typedarray_type tt;
+        napi_value ab;
+        size_t ab_off = 0;
+        if (napi_get_typedarray_info(env, elem, &tt, &blen, &data, &ab, &ab_off) != napi_ok || tt != napi_uint8_array) {
+          goto cleanup_err;
+        }
+      }
+      if (blen > TMT_AN_MAX_SOURCE_SIZE) {
+        napi_throw_range_error(env, NULL, "Source exceeds maximum supported length");
+        goto cleanup_err;
+      }
+      /* Snapshot input bytes into an owned immutable copy before worker threads start,
+       * preventing JS getter detach races or SharedArrayBuffer concurrent mutation. */
+      uint8_t *copy = (uint8_t *)malloc(blen ? blen : 1U);
+      if (!copy) goto cleanup_err;
+      if (blen > 0 && data) memcpy(copy, data, blen);
+      owned_strings[i] = copy;
+      items[i].source = copy;
+      items[i].size = (uint32_t)blen;
+    }
+    items[i].opts = opts;
+  }
+
+  tmt_analyze_batch(items, count, concurrency);
+
+  for (uint32_t i = 0; i < count; i++) {
+    if (items[i].error_code != 0 || !items[i].words) {
+      napi_value nv;
+      if (napi_get_null(env, &nv) != napi_ok) goto cleanup_err;
+      if (napi_set_element(env, out_arr, i, nv) != napi_ok) goto cleanup_err;
+      continue;
+    }
+    napi_value ab, ta;
+    void *ab_data = NULL;
+    size_t nbytes = (size_t)items[i].word_count * sizeof(uint32_t);
+    if (napi_create_arraybuffer(env, nbytes, &ab_data, &ab) != napi_ok) goto cleanup_err;
+    memcpy(ab_data, items[i].words, nbytes);
+    if (napi_create_typedarray(env, napi_uint32_array, items[i].word_count, ab, 0, &ta) != napi_ok) goto cleanup_err;
+    if (napi_set_element(env, out_arr, i, ta) != napi_ok) goto cleanup_err;
+  }
+
+  tmt_analyze_batch_free(items, count);
+  for (uint32_t i = 0; i < count; i++) free(owned_strings[i]);
+  free(owned_strings);
+  free(items);
+  return out_arr;
+
+cleanup_err:
+  tmt_analyze_batch_free(items, count);
+  for (uint32_t i = 0; i < count; i++) free(owned_strings[i]);
+  free(owned_strings);
+  free(items);
+error: {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) {
+    napi_throw_error(env, NULL, "Failed to analyze batch");
+  }
+  return NULL;
+}
+}
+
+/*
+ * analyzeFilesRaw(paths, optsArray?, concurrency?, keepSource?):
+ * Parallel C11 disk I/O + SIMD analysis over an array of file paths.
+ * Returns { words: Array<Uint32Array | null>, sources?: Array<Buffer | null>, errors: Int32Array }.
+ */
+static napi_value analyze_files_raw(napi_env env, napi_callback_info info) {
+  napi_value args[4], out_obj, words_arr, sources_arr = NULL, err_ab, err_ta;
+  size_t argc = 4;
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 1) {
+    napi_throw_type_error(env, NULL, "Expected an array of file paths");
+    return NULL;
+  }
+  bool is_arr = false;
+  NAPI(napi_is_array(env, args[0], &is_arr));
+  if (!is_arr) {
+    napi_throw_type_error(env, NULL, "Expected an array of file paths");
+    return NULL;
+  }
+
+  uint32_t count = 0;
+  NAPI(napi_get_array_length(env, args[0], &count));
+  bool has_opts_arr = false;
+  if (argc >= 2) napi_is_array(env, args[1], &has_opts_arr);
+  uint32_t concurrency = 4U;
+  if (argc >= 3) {
+    napi_valuetype ct;
+    if (napi_typeof(env, args[2], &ct) == napi_ok && ct == napi_number) {
+      napi_get_value_uint32(env, args[2], &concurrency);
+    }
+  }
+  bool keep_source = true;
+  if (argc >= 4) {
+    napi_valuetype kt;
+    if (napi_typeof(env, args[3], &kt) == napi_ok && kt == napi_boolean) {
+      napi_get_value_bool(env, args[3], &keep_source);
+    }
+  }
+
+  NAPI(napi_create_object(env, &out_obj));
+  NAPI(napi_create_array_with_length(env, count, &words_arr));
+  if (keep_source) NAPI(napi_create_array_with_length(env, count, &sources_arr));
+  void *err_data = NULL;
+  NAPI(napi_create_arraybuffer(env, (size_t)count * sizeof(int32_t), &err_data, &err_ab));
+  NAPI(napi_create_typedarray(env, napi_int32_array, count, err_ab, 0, &err_ta));
+  int32_t *err_out = (int32_t *)err_data;
+
+  if (count == 0) {
+    NAPI(napi_set_named_property(env, out_obj, "words", words_arr));
+    if (keep_source) NAPI(napi_set_named_property(env, out_obj, "sources", sources_arr));
+    NAPI(napi_set_named_property(env, out_obj, "errors", err_ta));
+    return out_obj;
+  }
+
+  tmt_an_batch_item_t *items = (tmt_an_batch_item_t *)calloc(count, sizeof(tmt_an_batch_item_t));
+  char **owned_paths = (char **)calloc(count, sizeof(char *));
+  if (!items || !owned_paths) {
+    free(items);
+    free(owned_paths);
+    napi_throw_error(env, "ERR_MEMORY_ALLOCATION_FAILED", "Out of memory");
+    return NULL;
+  }
+
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value pe;
+    if (napi_get_element(env, args[0], i, &pe) != napi_ok) goto cleanup_err;
+    size_t plen = 0;
+    if (napi_get_value_string_utf8(env, pe, NULL, 0, &plen) != napi_ok) goto cleanup_err;
+    char *pbuf = (char *)malloc(plen + 1U);
+    if (!pbuf) goto cleanup_err;
+    if (napi_get_value_string_utf8(env, pe, pbuf, plen + 1U, &plen) != napi_ok) {
+      free(pbuf);
+      goto cleanup_err;
+    }
+    owned_paths[i] = pbuf;
+    items[i].path = pbuf;
+    items[i].keep_source = keep_source;
+    uint32_t opts = TMT_AN_OPT_CJS;
+    if (has_opts_arr) {
+      napi_value oe;
+      if (napi_get_element(env, args[1], i, &oe) != napi_ok) goto cleanup_err;
+      napi_valuetype ot;
+      if (napi_typeof(env, oe, &ot) != napi_ok) goto cleanup_err;
+      if (ot == napi_number) {
+        if (napi_get_value_uint32(env, oe, &opts) != napi_ok) goto cleanup_err;
+      }
+    }
+    items[i].opts = opts;
+  }
+
+  tmt_analyze_batch(items, count, concurrency);
+
+  for (uint32_t i = 0; i < count; i++) {
+    err_out[i] = items[i].error_code;
+    if (items[i].error_code != 0 || !items[i].words) {
+      napi_value nv;
+      if (napi_get_null(env, &nv) != napi_ok) goto cleanup_err;
+      if (napi_set_element(env, words_arr, i, nv) != napi_ok) goto cleanup_err;
+      if (keep_source && napi_set_element(env, sources_arr, i, nv) != napi_ok) goto cleanup_err;
+      continue;
+    }
+    napi_value ab, ta;
+    void *ab_data = NULL;
+    size_t nbytes = (size_t)items[i].word_count * sizeof(uint32_t);
+    if (napi_create_arraybuffer(env, nbytes, &ab_data, &ab) != napi_ok) goto cleanup_err;
+    memcpy(ab_data, items[i].words, nbytes);
+    if (napi_create_typedarray(env, napi_uint32_array, items[i].word_count, ab, 0, &ta) != napi_ok) goto cleanup_err;
+    if (napi_set_element(env, words_arr, i, ta) != napi_ok) goto cleanup_err;
+
+    if (keep_source) {
+      napi_value sbuf;
+      if (items[i].loaded_source) {
+        if (napi_create_external_buffer(env, items[i].loaded_size, items[i].loaded_source, an_free_external_buf, NULL, &sbuf) != napi_ok) {
+          goto cleanup_err;
+        }
+        /* Ownership transferred to V8 external buffer; prevent double-free in tmt_analyze_batch_free. */
+        items[i].loaded_source = NULL;
+      } else {
+        if (napi_create_buffer(env, 0, NULL, &sbuf) != napi_ok) goto cleanup_err;
+      }
+      if (napi_set_element(env, sources_arr, i, sbuf) != napi_ok) goto cleanup_err;
+    }
+  }
+
+  tmt_analyze_batch_free(items, count);
+  for (uint32_t i = 0; i < count; i++) free(owned_paths[i]);
+  free(owned_paths);
+  free(items);
+
+  NAPI(napi_set_named_property(env, out_obj, "words", words_arr));
+  if (keep_source) NAPI(napi_set_named_property(env, out_obj, "sources", sources_arr));
+  NAPI(napi_set_named_property(env, out_obj, "errors", err_ta));
+  return out_obj;
+
+cleanup_err:
+  tmt_analyze_batch_free(items, count);
+  for (uint32_t i = 0; i < count; i++) free(owned_paths[i]);
+  free(owned_paths);
+  free(items);
+error: {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) {
+    napi_throw_error(env, NULL, "Failed to analyze files");
+  }
+  return NULL;
+}
+}
 #endif
 
 static napi_value init(napi_env env, napi_value exports) {
@@ -2152,6 +2599,12 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "emitDeclarationsBatchAsync", entry));
   NAPI(napi_create_function(env, "certifyErasure", NAPI_AUTO_LENGTH, certify_erasure, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "certifyErasure", entry));
+  NAPI(napi_create_function(env, "analyzeModuleRaw", NAPI_AUTO_LENGTH, analyze_module_raw, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "analyzeModuleRaw", entry));
+  NAPI(napi_create_function(env, "analyzeBatchRaw", NAPI_AUTO_LENGTH, analyze_batch_raw, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "analyzeBatchRaw", entry));
+  NAPI(napi_create_function(env, "analyzeFilesRaw", NAPI_AUTO_LENGTH, analyze_files_raw, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "analyzeFilesRaw", entry));
 #endif
   NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));

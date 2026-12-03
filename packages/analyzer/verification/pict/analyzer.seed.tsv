@@ -1,0 +1,7 @@
+SyntaxKind	Dialect	LexicalHazard	GraphTopology	ExecutionMode
+esm_import	ts	none	linear	single_sync
+esm_export	tsx	jsx_text_quotes	diamond	batch_mem
+reexport	ts	unicode_multibyte	barrel_star	batch_disk
+dynamic_import	mjs	nested_template	cycle	incremental_update
+cjs_require	cjs	regex_vs_div	external_and_unresolved	single_sync
+mixed_ts_types	ts	comments_strings	type_only_edge	incremental_update

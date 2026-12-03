@@ -61,6 +61,14 @@
         "types": "./dts.d.cts",
         "default": "./src/dts.cjs"
       }
+    },
+    "./analyzer": {
+      "import": {
+        "default": "./src/analyzer.mjs"
+      },
+      "require": {
+        "default": "./src/analyzer.cjs"
+      }
     }
   },
   "files": [
@@ -74,6 +82,8 @@
     "src/compiler*.cjs",
     "src/dts.mjs",
     "src/dts*.cjs",
+    "src/analyzer.mjs",
+    "src/analyzer.cjs",
     "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",

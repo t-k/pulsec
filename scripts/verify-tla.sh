@@ -31,5 +31,6 @@ run_tlc() {
 run_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla"
 run_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla"
 run_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla"
+run_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla"
 
 echo "All TLA+ models verified successfully."
