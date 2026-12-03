@@ -28,9 +28,26 @@ run_tlc() {
   echo "OK"
 }
 
+run_tlc_deadlock_checked() {
+  name=$1
+  cfg=$2
+  spec=$3
+  printf '[tlc] %s (%s, deadlock-checked) ... ' "$name" "$cfg"
+  if [ -n "$tla_jar" ]; then
+    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers auto -metadir "$tmp/$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
+  else
+    "$tla" -workers auto -metadir "$tmp/$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
+  fi
+  echo "OK"
+}
+
 run_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla"
 run_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla"
 run_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla"
 run_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla"
+run_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla"
+run_tlc_deadlock_checked "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla"
 
 echo "All TLA+ models verified successfully."

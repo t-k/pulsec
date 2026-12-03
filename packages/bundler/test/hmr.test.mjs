@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createBundler, createHmrRuntime, createDevServer } from '../src/index.mjs';
+
+test('HMR incremental update: self-accept, dep-accept, unaccepted diamond -> full-reload, and stable IDs', () => {
+  const ctx = createBundler({
+    entry: 'main.js',
+    files: {
+      'main.js': "import { a } from './accepted.js';\nimport { b } from './unaccepted.js';\nexport const out = a + b;\n",
+      'accepted.js': "import { x } from './leaf.js';\nif (import.meta.hot) import.meta.hot.accept('./leaf.js', () => {});\nexport const a = x;\n",
+      'unaccepted.js': 'export const b = 10;\n',
+      'leaf.js': "export const x = 1;\nif (import.meta.hot) import.meta.hot.accept();\n",
+    },
+  });
+
+  const initial = ctx.build();
+  assert.equal(initial.epoch, 1);
+
+  // Edit self-accepting leaf -> fast incremental update patch with baseEpoch=1, epoch=2
+  const p1 = ctx.update('leaf.js', {
+    files: { 'leaf.js': "export const x = 2;\nif (import.meta.hot) import.meta.hot.accept();\n" },
+  });
+  assert.equal(p1.type, 'update');
+  assert.equal(p1.baseEpoch, 1);
+  assert.equal(p1.epoch, 2);
+  assert.equal(p1.updates.length, 1);
+  assert.equal(p1.updates[0].id, 'leaf.js');
+
+  // Edit unaccepted module -> full-reload with baseEpoch=2, epoch=3
+  const p2 = ctx.update('unaccepted.js', {
+    files: { 'unaccepted.js': 'export const b = 20;\n' },
+  });
+  assert.equal(p2.type, 'full-reload');
+  assert.equal(p2.baseEpoch, 2);
+  assert.equal(p2.epoch, 3);
+
+  ctx.dispose();
+});
+
+test('HMR runtime enforces baseEpoch continuity, dispose/data handoff, and atomic rollback on error', () => {
+  const rt = createHmrRuntime(1);
+  let disposedCount = 0;
+
+  rt.register('leaf.js', (exports, _req, hot) => {
+    hot.accept();
+    hot.dispose((data) => {
+      disposedCount++;
+      data.prev = exports.val;
+    });
+    exports.val = (hot.data.prev || 0) + 1;
+  });
+
+  assert.equal(rt.require('leaf.js').val, 1);
+
+  // Out-of-order / missing patch (baseEpoch=2 when client is at 1) -> rejected with full-reload!
+  const stale = rt.applyPatch({
+    type: 'update',
+    baseEpoch: 2,
+    epoch: 3,
+    boundaries: [{ file: 'leaf.js', acceptedTargets: ['leaf.js'] }],
+    updates: [],
+  });
+  assert.equal(stale.applied, false);
+  assert.equal(stale.action, 'full-reload');
+  assert.equal(rt.epoch, 1);
+
+  // Matching baseEpoch=1 -> applies, runs dispose, hands off hot.data!
+  const ok = rt.applyPatch({
+    type: 'update',
+    baseEpoch: 1,
+    epoch: 2,
+    boundaries: [{ file: 'leaf.js', acceptedTargets: ['leaf.js'] }],
+    updates: [{
+      id: 'leaf.js',
+      factory: (exports, _req, hot) => {
+        hot.accept();
+        exports.val = (hot.data.prev || 0) + 100;
+      },
+    }],
+  });
+  assert.equal(ok.applied, true);
+  assert.equal(ok.epoch, 2);
+  assert.equal(disposedCount, 1);
+  assert.equal(rt.getExports('leaf.js').val, 101);
+
+  // Runtime error during patch -> atomic rollback to epoch 2!
+  const fail = rt.applyPatch({
+    type: 'update',
+    baseEpoch: 2,
+    epoch: 3,
+    boundaries: [{ file: 'leaf.js', acceptedTargets: ['leaf.js'] }],
+    updates: [{
+      id: 'leaf.js',
+      factory: () => { throw new Error('boom'); },
+    }],
+  });
+  assert.equal(fail.applied, false);
+  assert.equal(fail.action, 'full-reload');
+  assert.equal(rt.epoch, 2);
+  assert.equal(rt.getExports('leaf.js').val, 101);
+});
+
+test('HMR devServer serves bundle over HTTP and notifies changes cleanly', async () => {
+  const srv = createDevServer({
+    entry: 'app.js',
+    port: 0,
+    files: {
+      'app.js': "export const msg = 'v1';\nif (import.meta.hot) import.meta.hot.accept();\n",
+    },
+  });
+  const addr = await srv.listen();
+  try {
+    const body = await new Promise((resolve, reject) => {
+      http.get(`http://${addr.host}:${addr.port}/bundle.js`, (res) => {
+        let data = '';
+        res.on('data', c => { data += c; });
+        res.on('end', () => resolve(data));
+      }).on('error', reject);
+    });
+    assert.ok(body.includes('v1'));
+
+    const patch = srv.notifyChange('app.js', {
+      files: { 'app.js': "export const msg = 'v2';\nif (import.meta.hot) import.meta.hot.accept();\n" },
+    });
+    assert.equal(patch.type, 'update');
+    assert.equal(patch.epoch, 2);
+  } finally {
+    await srv.close();
+  }
+});

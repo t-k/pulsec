@@ -1,0 +1,9 @@
+Format: esm, cjs, iife
+Splitting: false, true
+Treeshake: false, true
+Minify: false, true
+SourceMap: false, true
+GraphShape: linear, diamond, cjs_interop, dynamic_import
+
+IF [Splitting] = "true" THEN [Format] = "esm";
+IF [GraphShape] = "dynamic_import" THEN [Format] = "esm";

@@ -114,8 +114,25 @@ function bundle(options = {}) {
   };
 }
 
+const {
+  createBundler: _createBundler,
+  createHmrRuntime,
+  createDevServer: _createDevServer,
+} = require('./hmr.cjs');
+
+function createBundler(options = {}) {
+  return _createBundler(options, bundle);
+}
+
+function createDevServer(options = {}) {
+  return _createDevServer(options, bundle);
+}
+
 module.exports = {
   bundle,
+  createBundler,
+  createHmrRuntime,
+  createDevServer,
   FORMAT,
   FLAG,
 };
