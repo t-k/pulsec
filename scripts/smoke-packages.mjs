@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+/**
+ * End-to-end tarball installation smoke test for @pulsec/node, @pulsec/vite, @pulsec/vitest, and @pulsec/dts.
+ * Packs root `pulsec` and all 4 `@pulsec/*` packages into tarballs, installs them into an isolated
+ * temp directory outside the monorepo, and verifies ESM/CJS imports, CLI binaries, and (with --e2e)
+ * real `vite build` and `vitest run` execution.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const runE2e = process.argv.includes('--e2e');
+const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+
+function run(cmd, args, cwd, extraEnv = {}) {
+  const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
+  return execFileSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: isWinCmd,
+    env: { ...process.env, ...extraEnv },
+  });
+}
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-pkg-smoke-'));
+const packDir = path.join(tmp, 'tarballs');
+const appDir = path.join(tmp, 'app');
+fs.mkdirSync(packDir, { recursive: true });
+fs.mkdirSync(appDir, { recursive: true });
+
+try {
+  // 1. Pack root `pulsec` and all 4 `@pulsec/*` packages.
+  const pkgDirs = [
+    rootDir,
+    path.join(rootDir, 'packages/vite'),
+    path.join(rootDir, 'packages/vitest'),
+    path.join(rootDir, 'packages/node'),
+    path.join(rootDir, 'packages/dts'),
+  ];
+  const tarballs = [];
+  for (const dir of pkgDirs) {
+    const out = run(npmBin, ['pack', '--quiet', '--pack-destination', packDir], dir).trim();
+    const filename = out.split(/\r?\n/).pop().trim();
+    const full = path.join(packDir, filename);
+    assert.ok(fs.existsSync(full), `Expected packed tarball ${full}`);
+    tarballs.push(full);
+  }
+
+  // 2. Install all 5 tarballs into isolated app directory.
+  fs.writeFileSync(
+    path.join(appDir, 'package.json'),
+    JSON.stringify({ name: 'pulsec-smoke-app', private: true, type: 'module' }, null, 2) + '\n',
+  );
+  run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
+
+  // Verify LICENSE is packaged in every @pulsec/* package.
+  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts']) {
+    const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
+    assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
+  }
+
+  // 3. Smoke-test ESM & CJS entrypoints for all 4 packages.
+  run(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+      import assert from 'node:assert/strict';
+      import pulsecVite from '@pulsec/vite';
+      import pulsecVitest from '@pulsec/vitest';
+      import { register, transformFile } from '@pulsec/node';
+      import { emitDeclaration, bundleEntries } from '@pulsec/dts';
+      import pulsecDts from '@pulsec/dts/vite';
+
+      const vp = pulsecVite({ sourceMap: true });
+      const vr = vp.transform('export enum E { A = 1 } export class C { constructor(public x: E = E.A) {} }\\n', '/app/src/a.ts');
+      assert.ok(vr && vr.code.includes('this.x = x') && vr.map);
+
+      const vtp = pulsecVitest();
+      const vtr = vtp.transform('export const v: number = 42;\\n', '/app/src/b.ts');
+      assert.ok(vtr && vtr.code.includes('42'));
+
+      assert.equal(typeof register, 'function');
+      assert.equal(typeof transformFile, 'function');
+      const d = emitDeclaration('export const n: number = 1;\\n', { file: 'n.ts' });
+      assert.equal(d.code.trim(), 'export declare const n: number;');
+      assert.equal(typeof bundleEntries, 'function');
+      assert.equal(pulsecDts().name, 'pulsec:dts');
+    `,
+  ], appDir);
+
+  run(process.execPath, [
+    '-e',
+    `
+      const assert = require('node:assert/strict');
+      const pulsecVite = require('@pulsec/vite');
+      const pulsecVitest = require('@pulsec/vitest');
+      const pulsecNode = require('@pulsec/node');
+      const pulsecDts = require('@pulsec/dts');
+      assert.equal(typeof pulsecVite, 'function');
+      assert.equal(typeof pulsecVitest, 'function');
+      assert.equal(typeof pulsecNode.register, 'function');
+      assert.equal(typeof pulsecDts.bundleDeclarations, 'function');
+    `,
+  ], appDir);
+
+  // 4. Smoke-test @pulsec/node register hook & CLI binary.
+  const srcDir = path.join(appDir, 'src');
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(srcDir, 'math.ts'),
+    `export enum Op { Add = 1, Mul = 2 }\n` +
+    `export class Calc {\n` +
+    `  constructor(public base: number) {}\n` +
+    `  run(op: Op, v: number): number { return op === Op.Add ? this.base + v : this.base * v; }\n` +
+    `}\n`,
+  );
+  fs.writeFileSync(
+    path.join(srcDir, 'cli-entry.ts'),
+    `import { Calc, Op } from './math.js';\n` +
+    `const c = new Calc(10);\n` +
+    `console.log(String(c.run(Op.Add, 5) + c.run(Op.Mul, 3)));\n`,
+  );
+  const regOut = run(process.execPath, ['--import', '@pulsec/node/register', 'src/cli-entry.ts'], appDir).trim();
+  assert.equal(regOut, '45', `Expected 45 from @pulsec/node/register, got ${regOut}`);
+
+  const cliOut = run(npxBin, ['--no-install', 'pulsec-node', 'src/cli-entry.ts'], appDir).trim();
+  assert.equal(cliOut, '45', `Expected 45 from pulsec-node CLI, got ${cliOut}`);
+
+  // 5. Smoke-test @pulsec/dts CLI binary.
+  fs.writeFileSync(
+    path.join(srcDir, 'lib.ts'),
+    `export interface User { id: number; name: string; }\n` +
+    `export function greet(u: User): string { return 'hi ' + u.name; }\n`,
+  );
+  run(process.execPath, ['node_modules/@pulsec/dts/bin/pulsec-dts.mjs', '--bundle', 'src/lib.ts', '-o', 'dist-cli/lib.d.ts'], appDir);
+  const dtsOut = fs.readFileSync(path.join(appDir, 'dist-cli/lib.d.ts'), 'utf8');
+  assert.ok(dtsOut.includes('export interface User') && dtsOut.includes('export declare function greet'), `Unexpected dts CLI output: ${dtsOut}`);
+
+  // 6. Optional real Vite build + real Vitest run E2E smoke test.
+  if (runE2e) {
+    run(npmBin, ['install', '--no-audit', '--no-fund', '--no-save', 'vite', 'vitest'], appDir);
+
+    fs.writeFileSync(
+      path.join(appDir, 'vite.config.mjs'),
+      `import pulsec from '@pulsec/vite';\n` +
+      `import pulsecDts from '@pulsec/dts/vite';\n` +
+      `export default {\n` +
+      `  plugins: [pulsec(), pulsecDts({ entry: 'src/lib.ts', outFile: 'dist-vite/lib.d.ts' })],\n` +
+      `  build: { outDir: 'dist-vite', lib: { entry: 'src/lib.ts', formats: ['es'], fileName: 'lib' } },\n` +
+      `};\n`,
+    );
+    run(npxBin, ['--no-install', 'vite', 'build'], appDir);
+    assert.ok(fs.existsSync(path.join(appDir, 'dist-vite/lib.js')), 'vite build did not emit dist-vite/lib.js');
+    assert.ok(fs.existsSync(path.join(appDir, 'dist-vite/lib.d.ts')), 'pulsecDts Vite plugin did not emit dist-vite/lib.d.ts');
+
+    fs.writeFileSync(
+      path.join(appDir, 'vitest.config.mjs'),
+      `import pulsecVitest from '@pulsec/vitest';\n` +
+      `export default { plugins: [pulsecVitest()] };\n`,
+    );
+    fs.writeFileSync(
+      path.join(srcDir, 'math.test.ts'),
+      `import { describe, expect, it } from 'vitest';\n` +
+      `import { Calc, Op } from './math.ts';\n` +
+      `describe('pulsec vitest e2e', () => {\n` +
+      `  it('runs enum and parameter properties', () => {\n` +
+      `    const c = new Calc(7);\n` +
+      `    expect(c.run(Op.Mul, 6)).toBe(42);\n` +
+      `  });\n` +
+      `});\n`,
+    );
+    run(npxBin, ['--no-install', 'vitest', 'run'], appDir);
+  }
+
+  console.log(`[smoke-packages] OK (e2e=${runE2e})`);
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

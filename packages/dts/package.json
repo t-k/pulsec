@@ -51,8 +51,12 @@
     "index.d.ts",
     "index.d.cts",
     "vite.d.ts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"
   },

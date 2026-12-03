@@ -39,8 +39,12 @@
     "src/",
     "index.d.ts",
     "index.d.cts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"
   },

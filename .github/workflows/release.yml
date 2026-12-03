@@ -45,12 +45,17 @@ jobs:
           fi
       - run: npm ci
       - run: npm test
+      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts)
+        run: |
+          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs
       - name: Typecheck public declarations (ESM & CJS)
         run: |
-          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts
+          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts packages/node/index.d.ts packages/node/index.d.cts packages/vite/index.d.ts packages/vite/index.d.cts packages/vitest/index.d.ts packages/vitest/index.d.cts packages/dts/index.d.ts packages/dts/index.d.cts packages/dts/vite.d.ts
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: prebuilt-*
           path: build/artifacts
       - name: Publish the platform packages, then the main package, with OIDC provenance
         run: node scripts/publish-prebuilt.mjs --tarballs build/artifacts
+      - name: Publish @pulsec/* workspace packages with OIDC provenance
+        run: node scripts/publish-packages.mjs --provenance

@@ -78,7 +78,14 @@ jobs:
           node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs
       - name: Typecheck public declarations (ESM & CJS)
         run: |
-          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts
+          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts packages/node/index.d.ts packages/node/index.d.cts packages/vite/index.d.ts packages/vite/index.d.cts packages/vitest/index.d.ts packages/vitest/index.d.cts packages/dts/index.d.ts packages/dts/index.d.cts packages/dts/vite.d.ts
+      - name: Smoke-test packed @pulsec/* tarballs (ESM, CJS, CLI & Vite/Vitest E2E)
+        run: |
+          if [ "${{ matrix.os }}" = "ubuntu-24.04" ] && [ "${{ matrix.node }}" = "26" ]; then
+            node scripts/smoke-packages.mjs --e2e
+          else
+            node scripts/smoke-packages.mjs
+          fi
       - name: Smoke-test packed tarball without optional typescript peer
         run: |
           tarball=$(npm pack --quiet)
