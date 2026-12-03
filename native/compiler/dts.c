@@ -252,9 +252,12 @@ static bool set_insert(dts_set_t *set, uint32_t start, uint32_t len) {
   return true;
 }
 
+#define DTS_SET_EXPORT_BIT 0x80000000U
+#define DTS_SET_LEN_MASK   0x7FFFFFFFU
+
 /* Inserts (start, len) and returns true only if it was NOT already present (and no OOM). */
-static bool set_insert_unique(dts_set_t *set, uint32_t start, uint32_t len) {
-  if (set->oom || len == 0) return false;
+static bool set_insert_unique_ex(dts_set_t *set, uint32_t start, uint32_t len, bool is_export) {
+  if (set->oom || len == 0 || (len & DTS_SET_EXPORT_BIT) != 0) return false;
   if (set->count * 2U >= set->cap) {
     if (!set_grow(set)) return false;
   }
@@ -262,7 +265,7 @@ static bool set_insert_unique(dts_set_t *set, uint32_t start, uint32_t len) {
   const uint32_t mask = set->cap - 1U;
   uint32_t idx = h & mask;
   while (set->hashes[idx]) {
-    if (set->hashes[idx] == h && set->slots[idx].len == len &&
+    if (set->hashes[idx] == h && (set->slots[idx].len & DTS_SET_LEN_MASK) == len &&
         memcmp(set->base + set->slots[idx].start, set->base + start, len) == 0) {
       return false;
     }
@@ -270,9 +273,13 @@ static bool set_insert_unique(dts_set_t *set, uint32_t start, uint32_t len) {
   }
   set->hashes[idx] = h;
   set->slots[idx].start = start;
-  set->slots[idx].len = len;
+  set->slots[idx].len = len | (is_export ? DTS_SET_EXPORT_BIT : 0U);
   set->count++;
   return true;
+}
+
+static inline bool set_insert_unique(dts_set_t *set, uint32_t start, uint32_t len) {
+  return set_insert_unique_ex(set, start, len, false);
 }
 
 static bool set_contains_bytes(const dts_set_t *set, const uint8_t *bytes, uint32_t len) {
@@ -281,9 +288,24 @@ static bool set_contains_bytes(const dts_set_t *set, const uint8_t *bytes, uint3
   const uint32_t mask = set->cap - 1U;
   uint32_t idx = h & mask;
   while (set->hashes[idx]) {
-    if (set->hashes[idx] == h && set->slots[idx].len == len &&
+    if (set->hashes[idx] == h && (set->slots[idx].len & DTS_SET_LEN_MASK) == len &&
         memcmp(set->base + set->slots[idx].start, bytes, len) == 0) {
       return true;
+    }
+    idx = (idx + 1U) & mask;
+  }
+  return false;
+}
+
+static bool set_is_exported_bytes(const dts_set_t *set, const uint8_t *bytes, uint32_t len) {
+  if (set->oom || set->count == 0 || len == 0) return false;
+  const uint32_t h = fnv1a(bytes, len);
+  const uint32_t mask = set->cap - 1U;
+  uint32_t idx = h & mask;
+  while (set->hashes[idx]) {
+    if (set->hashes[idx] == h && (set->slots[idx].len & DTS_SET_LEN_MASK) == len &&
+        memcmp(set->base + set->slots[idx].start, bytes, len) == 0) {
+      return (set->slots[idx].len & DTS_SET_EXPORT_BIT) != 0;
     }
     idx = (idx + 1U) & mask;
   }
@@ -2319,18 +2341,10 @@ static bool verify_simple_primary(const uint8_t *src, uint32_t *pos_io, uint32_t
   } else if (is_id_start(c)) {
     uint32_t id_end = scan_ident_end(src, end, p);
     if (id_end < end && src[id_end] >= 0x80U) return false;
-    /* Reject keywords that cannot be primary expressions (including `await` outside async). */
-    uint32_t ilen = id_end - p;
-    if ((ilen == 5 && memcmp(src + p, "await", 5) == 0) ||
-        (ilen == 5 && memcmp(src + p, "yield", 5) == 0) ||
-        (ilen == 6 && memcmp(src + p, "return", 6) == 0) ||
-        (ilen == 6 && memcmp(src + p, "export", 6) == 0) ||
-        (ilen == 6 && memcmp(src + p, "import", 6) == 0) ||
-        (ilen == 5 && memcmp(src + p, "const", 5) == 0) ||
-        (ilen == 3 && memcmp(src + p, "let", 3) == 0) ||
-        (ilen == 3 && memcmp(src + p, "var", 3) == 0) ||
-        (ilen == 8 && memcmp(src + p, "function", 8) == 0) ||
-        (ilen == 5 && memcmp(src + p, "class", 5) == 0)) {
+    /* Reject reserved keywords that cannot be primary expressions (including `await` and `let`). */
+    const uint8_t kw = dv_classify_kw(src + p, id_end - p);
+    if ((dv_kw_reserved[kw] && kw != DV_KW_TRUE && kw != DV_KW_FALSE && kw != DV_KW_NULL && kw != DV_KW_THIS) ||
+        kw == DV_KW_AWAIT || kw == DV_KW_LET) {
       return false;
     }
     p = id_end;
@@ -2429,11 +2443,6 @@ static bool verify_simple_primary(const uint8_t *src, uint32_t *pos_io, uint32_t
       if (!verify_simple_expr(src, np + 1U, (uint32_t)close - 1U, depth + 1U, allow_await)) return false;
       p = (uint32_t)close;
       continue;
-    }
-    if ((src[np] == '+' && np + 1U < end && src[np + 1U] == '+') ||
-        (src[np] == '-' && np + 1U < end && src[np + 1U] == '-')) {
-      p = np + 2U;
-      break;
     }
     break;
   }
@@ -2537,6 +2546,22 @@ static int64_t scan_and_verify_block(
   bool *self_verified_io
 ) {
   if (*self_verified_io) {
+    /* Fast path for flat single-statement function bodies (e.g. `{ return fn(x); }`):
+     * scan up to 96 bytes for `}` with no nested `{`, strings, templates, or comments/regex. */
+    if (in_fn && open_brace < size && src[open_brace] == '{') {
+      const uint32_t lim = (size - open_brace > 96U) ? (open_brace + 96U) : size;
+      uint32_t k = open_brace + 1U;
+      for (; k < lim; k++) {
+        const uint8_t ch = src[k];
+        if (ch == '}') {
+          if (verify_simple_block(src, open_brace, k + 1U, allow_await)) {
+            return (int64_t)(k + 1U);
+          }
+          break;
+        }
+        if (ch == '{' || ch == '\'' || ch == '"' || ch == '`' || ch == '/') break;
+      }
+    }
     uint32_t end_u = 0;
     if (dv_verify_block_scan(src, size, open_brace, allow_await, false, in_fn, &end_u)) {
       return (int64_t)end_u;
@@ -2793,7 +2818,7 @@ static bool emit_class_decl(
   const uint32_t name_end = scan_ident_end(src, size, name_start);
   if (name_end < size && src[name_end] >= 0x80U) return false;
   if (*self_verified_io && seen_values) {
-    if (!set_insert_unique(seen_values, name_start, name_end - name_start)) {
+    if (!set_insert_unique_ex(seen_values, name_start, name_end - name_start, is_exported)) {
       *self_verified_io = false;
     }
   }
@@ -4221,12 +4246,12 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
   dts_set_t seen_values;
   const uint32_t seen_init_cap = (size >= 32768U) ? 1024U : ((size >= 8192U) ? 256U : 32U);
   set_init(&seen_values, source, seen_init_cap);
+  /* Lazily allocated only when the module contains `export { ... }` or `export * as ...`. */
   dts_set_t seen_exports;
-  set_init(&seen_exports, source, 32U);
-  if (tparams_set.oom || seen_values.oom || seen_exports.oom) {
+  memset(&seen_exports, 0, sizeof(seen_exports));
+  if (tparams_set.oom || seen_values.oom) {
     set_free(&tparams_set);
     set_free(&seen_values);
-    set_free(&seen_exports);
     buf_free(&decls);
     return res;
   }
@@ -4307,12 +4332,17 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
           if (!is_reexport && !is_local_export) {
             self_verified = false;
           } else {
+            if (seen_exports.cap == 0) set_init(&seen_exports, source, 32U);
             dv_t ep = dv_init(source, p, clause_end, false, false, false);
-            if (!dv_next(&ep)) {
+            if (seen_exports.oom || !dv_next(&ep)) {
               self_verified = false;
             } else if (dv_is_punc(&ep, '*')) {
               if (dv_next(&ep) && dv_is_kw(&ep, DV_KW_AS) && dv_next(&ep) && ep.tok.kind == DV_TOK_ID) {
-                if (!set_insert_unique(&seen_exports, ep.tok.start, ep.tok.end - ep.tok.start)) self_verified = false;
+                const uint32_t elen = ep.tok.end - ep.tok.start;
+                if (set_is_exported_bytes(&seen_values, source + ep.tok.start, elen) ||
+                    !set_insert_unique(&seen_exports, ep.tok.start, elen)) {
+                  self_verified = false;
+                }
               }
             } else if (dv_is_punc(&ep, '{') && dv_next(&ep)) {
               while (!dv_is_punc(&ep, '}')) {
@@ -4335,7 +4365,9 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
                   exp_len = ep.tok.end - ep.tok.start;
                   if (!dv_next(&ep)) { self_verified = false; break; }
                 }
-                if (!is_type_spec && !set_insert_unique(&seen_exports, exp_s, exp_len)) {
+                if (!is_type_spec &&
+                    (set_is_exported_bytes(&seen_values, source + exp_s, exp_len) ||
+                     !set_insert_unique(&seen_exports, exp_s, exp_len))) {
                   self_verified = false;
                   break;
                 }
@@ -4566,8 +4598,8 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
             ok = false; break;
           }
           if (!has_init && self_verified) {
-            if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
-                !set_insert_unique(&seen_exports, nstart, nend - nstart) ||
+            if (!set_insert_unique_ex(&seen_values, nstart, nend - nstart, true) ||
+                (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nend - nstart)) ||
                 !verify_type_1pass(source, type_span.start, type_span.start + type_span.len)) {
               self_verified = false;
             }
@@ -4579,8 +4611,8 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
             if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
             const uint32_t expr_end = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
             if (self_verified) {
-              if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
-                  !set_insert_unique(&seen_exports, nstart, nend - nstart) ||
+              if (!set_insert_unique_ex(&seen_values, nstart, nend - nstart, true) ||
+                  (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nend - nstart)) ||
                   !verify_type_1pass(source, type_span.start, type_span.start + type_span.len) ||
                   !verify_expr_1pass(source, (uint32_t)eq_at + 1U, expr_end, false)) {
                 self_verified = false;
@@ -4609,8 +4641,8 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
           if (init_sp.len == 0) { ok = false; break; }
           if (used_asi && !is_safe_toplevel_asi_next(source, size, (uint32_t)end)) self_verified = false;
           if (self_verified) {
-            if (!set_insert_unique(&seen_values, nstart, nend - nstart) ||
-                !set_insert_unique(&seen_exports, nstart, nend - nstart) ||
+            if (!set_insert_unique_ex(&seen_values, nstart, nend - nstart, true) ||
+                (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nend - nstart)) ||
                 !verify_expr_1pass(source, init_sp.start, init_sp.start + init_sp.len, false)) {
               self_verified = false;
             }
@@ -5007,8 +5039,8 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
               (asi_end < 0 || brace_at <= asi_end)) {
             if (self_verified) {
               const dts_span_t rt = trim_span(source, (uint32_t)ret_start, (uint32_t)brace_at);
-              if (!set_insert_unique(&seen_values, nstart, nlen) ||
-                  !set_insert_unique(&seen_exports, nstart, nlen) ||
+              if (!set_insert_unique_ex(&seen_values, nstart, nlen, true) ||
+                  (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nlen)) ||
                   !verify_type_1pass(source, rt.start, rt.start + rt.len)) {
                 self_verified = false;
               }
@@ -5074,11 +5106,11 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
         }
         if (match_kw(source, size, cp, "class", 5)) {
           CLEAR_PENDING_OVERLOADS();
-          if (self_verified) {
+          if (self_verified && seen_exports.count > 0) {
             const int64_t cns = skip_trivia(source, size, cp + 5U);
             if (cns > 0 && (uint32_t)cns < size && is_id_start(source[cns])) {
               const uint32_t cne = scan_ident_end(source, size, (uint32_t)cns);
-              if (!set_insert_unique(&seen_exports, (uint32_t)cns, cne - (uint32_t)cns)) {
+              if (set_contains_bytes(&seen_exports, source + cns, cne - (uint32_t)cns)) {
                 self_verified = false;
               }
             }
