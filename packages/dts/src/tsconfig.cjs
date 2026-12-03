@@ -98,10 +98,10 @@ function resolveExtendsPath(fromDir, spec) {
     const dirConfig = path.join(candidate, 'tsconfig.json');
     if (fs.existsSync(dirConfig) && fs.statSync(dirConfig).isFile()) return dirConfig;
   } else {
-    // Support package-based extends (preferring tsconfig.json / .json over JS main entrypoints).
+    // Support package-based extends (preferring package.json#tsconfig, then tsconfig.json / .json).
     const pkgCandidates = spec.endsWith('.json')
       ? [spec]
-      : [`${spec}/tsconfig.json`, `${spec}.json`, `${spec}/package.json`, spec];
+      : [`${spec}/package.json`, `${spec}/tsconfig.json`, `${spec}.json`, spec];
     for (let i = 0; i < pkgCandidates.length; i++) {
       try {
         const resolved = require.resolve(pkgCandidates[i], { paths: [fromDir] });

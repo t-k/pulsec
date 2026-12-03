@@ -342,6 +342,7 @@ function extractModuleSpecifiers(sourceText) {
     }
     if (c === '`') {
       i++;
+      let hitExpr = false;
       while (i < len && sourceText[i] !== '`') {
         if (sourceText[i] === '\\') { i += 2; continue; }
         if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
@@ -349,11 +350,12 @@ function extractModuleSpecifiers(sourceText) {
           braceDepth++;
           templateBraceStack.push(braceDepth);
           prevNonWs = '{';
+          hitExpr = true;
           break;
         }
         i++;
       }
-      if (i < len && sourceText[i] === '`') {
+      if (!hitExpr && i < len && sourceText[i] === '`') {
         i++;
         prevNonWs = '`';
       }
@@ -366,6 +368,7 @@ function extractModuleSpecifiers(sourceText) {
         if (braceDepth > 0) braceDepth--;
         // Resume scanning the enclosing template literal.
         i++;
+        let hitExpr = false;
         while (i < len && sourceText[i] !== '`') {
           if (sourceText[i] === '\\') { i += 2; continue; }
           if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
@@ -373,11 +376,12 @@ function extractModuleSpecifiers(sourceText) {
             braceDepth++;
             templateBraceStack.push(braceDepth);
             prevNonWs = '{';
+            hitExpr = true;
             break;
           }
           i++;
         }
-        if (i < len && sourceText[i] === '`') {
+        if (!hitExpr && i < len && sourceText[i] === '`') {
           i++;
           prevNonWs = '`';
         }

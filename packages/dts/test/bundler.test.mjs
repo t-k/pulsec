@@ -506,3 +506,54 @@ test('Astra R3 regressions: multi-hop relay+ns, type+value diamond merge, intern
   assert.equal(r8.diagnostics.length, 0);
   assert.match(r8.code, /`T-\$\{T\$1\}`/);
 });
+
+test('Astra R4 regressions: internal class diamond value promotion, explicit export shadows star external, bare typeof import() rebase, nested template literal', async () => {
+  // 1. Internal class diamond: `export type *` on left + `export *` on right -> value export wins
+  const r1 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export class C { n: number = 1; }\n',
+      'src/left.ts': 'export type * from "./leaf";\n',
+      'src/right.ts': 'export * from "./leaf";\n',
+      'src/index.ts': 'export * from "./left";\nexport * from "./right";\n',
+    },
+  });
+  assert.equal(r1.diagnostics.length, 0);
+  assert.doesNotMatch(r1.code, /export type \{ C \}/);
+  assert.match(r1.code, /export declare class C|export \{ C \}/);
+
+  // 2. Explicit entry export shadows star-propagated external re-export (no duplicate TS2484)
+  const r2 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/mid.ts': 'export type { A } from "pkg";\n',
+      'src/index.ts': 'export * from "./mid";\nexport type A = string;\n',
+    },
+  });
+  assert.equal(r2.diagnostics.length, 0);
+  assert.doesNotMatch(r2.code, /from "pkg"/);
+  assert.match(r2.code, /export type A = string/);
+
+  // 3. Memberless `typeof import("./ext")` rebased from nested directory
+  const r3 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/sub/mod.d.ts': 'export type Mod = typeof import("./ext");\n',
+      'src/index.ts': 'export type { Mod } from "./sub/mod";\n',
+    },
+    external: ['./ext'],
+  });
+  assert.equal(r3.diagnostics.length, 0);
+  assert.match(r3.code, /typeof import\("\.\/sub\/ext"\)/);
+
+  // 4. Nested template literal `${`T-${T}`}` does not corrupt inner static text `T-`
+  const r4 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export type T = "x";\nexport type Nested = `T-${`T-${T}`}`;\n',
+      'src/index.ts': 'import type { Nested } from "./dep";\nexport type T = number;\nexport type Out = [T, Nested];\n',
+    },
+  });
+  assert.equal(r4.diagnostics.length, 0);
+  assert.match(r4.code, /`T-\$\{`T-\$\{T\$1\}`\}`/);
+});

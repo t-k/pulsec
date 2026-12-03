@@ -138,17 +138,19 @@ function extractRelativeSpecifiers(sourceText) {
     }
     if (c === '`') {
       i++;
+      let hitExpr = false;
       while (i < len && sourceText[i] !== '`') {
         if (sourceText[i] === '\\') { i += 2; continue; }
         if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
           i += 2;
           braceDepth++;
           templateBraceStack.push(braceDepth);
+          hitExpr = true;
           break;
         }
         i++;
       }
-      if (i < len && sourceText[i] === '`') i++;
+      if (!hitExpr && i < len && sourceText[i] === '`') i++;
       continue;
     }
     if (c === '{') { braceDepth++; i++; continue; }
@@ -157,17 +159,19 @@ function extractRelativeSpecifiers(sourceText) {
         templateBraceStack.pop();
         if (braceDepth > 0) braceDepth--;
         i++;
+        let hitExpr = false;
         while (i < len && sourceText[i] !== '`') {
           if (sourceText[i] === '\\') { i += 2; continue; }
           if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
             i += 2;
             braceDepth++;
             templateBraceStack.push(braceDepth);
+            hitExpr = true;
             break;
           }
           i++;
         }
-        if (i < len && sourceText[i] === '`') i++;
+        if (!hitExpr && i < len && sourceText[i] === '`') i++;
         continue;
       }
       if (braceDepth > 0) braceDepth--;
@@ -384,17 +388,19 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
     if (c === 96 /* ` */) {
       // Skip template literal static text; descend into `${ ... }` interpolations for identifier renaming.
       i++;
+      let hitExpr = false;
       while (i < len && code.charCodeAt(i) !== 96) {
         if (code.charCodeAt(i) === 92) { i += 2; continue; }
         if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
           i += 2;
           braceDepth++;
           templateBraceStack.push(braceDepth);
+          hitExpr = true;
           break;
         }
         i++;
       }
-      if (i < len && code.charCodeAt(i) === 96) i++;
+      if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
       continue;
     }
     if (c === 123 /* { */) { braceDepth++; i++; continue; }
@@ -403,17 +409,19 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
         templateBraceStack.pop();
         if (braceDepth > 0) braceDepth--;
         i++;
+        let hitExpr = false;
         while (i < len && code.charCodeAt(i) !== 96) {
           if (code.charCodeAt(i) === 92) { i += 2; continue; }
           if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
             i += 2;
             braceDepth++;
             templateBraceStack.push(braceDepth);
+            hitExpr = true;
             break;
           }
           i++;
         }
-        if (i < len && code.charCodeAt(i) === 96) i++;
+        if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
         continue;
       }
       if (braceDepth > 0) braceDepth--;
@@ -498,17 +506,19 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
     }
     if (ch === '`') {
       i++;
+      let hitExpr = false;
       while (i < len && stmt[i] !== '`') {
         if (stmt[i] === '\\') { i += 2; continue; }
         if (stmt[i] === '$' && stmt[i + 1] === '{') {
           i += 2;
           braceDepth++;
           templateBraceStack.push(braceDepth);
+          hitExpr = true;
           break;
         }
         i++;
       }
-      if (i < len && stmt[i] === '`') i++;
+      if (!hitExpr && i < len && stmt[i] === '`') i++;
       continue;
     }
     if (ch === '{') { braceDepth++; i++; continue; }
@@ -517,17 +527,19 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
         templateBraceStack.pop();
         if (braceDepth > 0) braceDepth--;
         i++;
+        let hitExpr = false;
         while (i < len && stmt[i] !== '`') {
           if (stmt[i] === '\\') { i += 2; continue; }
           if (stmt[i] === '$' && stmt[i + 1] === '{') {
             i += 2;
             braceDepth++;
             templateBraceStack.push(braceDepth);
+            hitExpr = true;
             break;
           }
           i++;
         }
-        if (i < len && stmt[i] === '`') i++;
+        if (!hitExpr && i < len && stmt[i] === '`') i++;
         continue;
       }
       if (braceDepth > 0) braceDepth--;
@@ -538,11 +550,11 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
       const prevOk = i === 0 || !isIdPartChar(stmt.charCodeAt(i - 1));
       if (prevOk) {
         const tail = stmt.slice(i);
-        const m = /^import\(\s*(["'])([^"']+)\1\s*\)\.([A-Za-z_$][\w$]*)/.exec(tail);
+        const m = /^import\(\s*(["'])([^"']+)\1\s*\)(?:\.([A-Za-z_$][\w$]*))?/.exec(tail);
         if (m) {
           const full = m[0];
           const spec = m[2];
-          const member = m[3];
+          const member = m[3] || null;
           const res = resolveSpec
             ? resolveSpec(filePath, spec)
             : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
@@ -550,9 +562,9 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
           if (res.external) {
             const rebased = entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec;
             if (rebased !== spec) {
-              replacement = `import(${m[1]}${rebased}${m[1]}).${member}`;
+              replacement = member ? `import(${m[1]}${rebased}${m[1]}).${member}` : `import(${m[1]}${rebased}${m[1]})`;
             }
-          } else {
+          } else if (member) {
             const target = res.path;
             if (!target) {
               diagnostics.push({
@@ -1034,7 +1046,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       } else if (re.kind === 'star') {
         for (const [name, rec] of collectModuleExports(re.target, seen).entries()) {
           if (name === 'default') continue;
-          if (!out.has(name)) out.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
+          const nextTypeOnly = rec.typeOnly || re.isType;
+          const prev = out.get(name);
+          if (!prev) out.set(name, { globalName: rec.globalName, typeOnly: nextTypeOnly });
+          else if (prev.typeOnly && !nextTypeOnly) prev.typeOnly = false;
         }
       }
     }
@@ -1235,8 +1250,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     } else if (re.kind === 'star') {
       for (const [name, rec] of collectModuleExports(re.target).entries()) {
         if (name === 'default') continue;
-        if (!entryPublicExports.has(name)) {
-          entryPublicExports.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
+        const nextTypeOnly = rec.typeOnly || re.isType;
+        const prev = entryPublicExports.get(name);
+        if (!prev) {
+          entryPublicExports.set(name, { globalName: rec.globalName, typeOnly: nextTypeOnly });
+        } else if (prev.typeOnly && !nextTypeOnly) {
+          prev.typeOnly = false;
         }
       }
       // Recursively propagate external re-exports, relayed named external re-exports,
@@ -1297,6 +1316,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
   const namedReBySpec = new Map();
   for (const rec of extNamedReExports.values()) {
+    // Explicit entry exports take precedence over star-propagated external re-exports (avoids TS2484).
+    if (entryPublicExports.has(rec.exported)) continue;
     if (!namedReBySpec.has(rec.spec)) namedReBySpec.set(rec.spec, []);
     namedReBySpec.get(rec.spec).push(rec);
   }
