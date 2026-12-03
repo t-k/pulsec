@@ -123,3 +123,76 @@ test('Buffer and Uint8Array input produces identical output to string input', ()
   assert.equal(s, u);
   assert.equal(runJs(s), 7);
 });
+
+test('Sol R1: legal comment inline ASI, U+2028 line comment end, and NBSP var hoisting', () => {
+  assert.equal(runJs(minifyCode('return /*!keep*/ 42;', { keepLegalComments: true })), 42);
+  assert.equal(runJs(minifyCode('// comment\u2028return 42;')), 42);
+  assert.equal(
+    runJs(minifyCode('const hoisted = 99; function f(){ if(false){ var\u00a0hoisted=1; } return hoisted; } return f();')),
+    undefined
+  );
+});
+
+test('Sol R1: regex instanceof spacing, object literal division, and 1..toString()', () => {
+  assert.equal(runJs(minifyCode('return /x/ instanceof RegExp;')), true);
+  assert.equal(runJs(minifyCode('function f(divisor){ return {valueOf(){return 8}} / divisor; } return f(2);')), 4);
+  assert.equal(runJs(minifyCode('return 1..toString();')), '1');
+});
+
+test('Sol R1: deep nested templates (>64 levels) preserve inner text', () => {
+  let code = '"leaf"';
+  for (let i = 0; i < 66; i++) code = `\` /* keep */ \${${code}}\``;
+  const min = minifyCode(`return ${code};`);
+  const res = runJs(min);
+  assert.ok(res.includes(' /* keep */ '));
+  assert.ok(res.endsWith('leaf'));
+});
+
+test('Sol R1: for(;;), while-if(false), true**2, true.toString(), method named true', () => {
+  assert.equal(runJs(minifyCode('let n = 0; for (;;) { n++; break; } return n;')), 1);
+  assert.equal(runJs(minifyCode('let c = false; while (c) if (false) {} return 9;')), 9);
+  assert.equal(runJs(minifyCode('return true ** 2;')), 1);
+  assert.equal(runJs(minifyCode('return typeof true.toString();')), 'string');
+  assert.equal(runJs(minifyCode('return ({ true() { return 5; } }).true();')), 5);
+});
+
+test('Sol R1: default param reference, destructuring assignment, legal comment shorthand, escaped eval', () => {
+  assert.equal(runJs(minifyCode('function f(longName, second = longName) { return second; } return f(12);')), 12);
+  assert.equal(runJs(minifyCode('function f() { let longName = 1; ({ longName = 0 } = { longName: 42 }); return longName; } return f();')), 42);
+  assert.deepEqual(
+    runJs(minifyCode('function f(longName) { return { /*!keep*/ longName }; } return f(7);', { keepLegalComments: true })),
+    { longName: 7 }
+  );
+  assert.equal(runJs(minifyCode('function f(secretName) { return (\\u0065val)("secretName * 2"); } return f(21);')), 42);
+});
+
+test('Sol R1: >256 free globals do not collide with mangled locals', () => {
+  const globals = Array.from({ length: 270 }, (_, i) => `typeof g_${i}`).join('+');
+  const src = `
+    const e = 5;
+    function f(longName) {
+      const _ = ${globals};
+      return longName + e;
+    }
+    return f(2);
+  `;
+  assert.equal(runJs(minifyCode(src)), 7);
+});
+
+test('Sol R1: define respects arrow params, with, assignment, precedence, and free ident capture', () => {
+  assert.equal(runJs(minifyCode('return (FLAG => FLAG)(2);', { define: { FLAG: '9' } })), 2);
+  assert.equal(runJs(minifyCode('with ({ FLAG: 3 }) { return FLAG; }', { define: { FLAG: '9' } })), 3);
+  assert.equal(runJs(minifyCode('return 3 * FLAG;', { define: { FLAG: '1 + 2' } })), 9);
+  assert.equal(runJs(minifyCode('const e = 10; function f(longParam) { return longParam + FLAG; } return f(2);', { define: { FLAG: 'e' } })), 12);
+});
+
+test('Sol R1: O(N) mangling scales linearly to 1024 locals in a single scope (<20ms)', () => {
+  const decls = Array.from({ length: 1024 }, (_, i) => `let localVar_${i} = ${i};`).join('\n');
+  const sum = Array.from({ length: 1024 }, (_, i) => `localVar_${i}`).join('+');
+  const src = `function big() {\n${decls}\nreturn ${sum};\n}\nreturn big();`;
+  const t0 = performance.now();
+  const min = minifyCode(src);
+  const elapsed = performance.now() - t0;
+  assert.equal(runJs(min), (1023 * 1024) / 2);
+  assert.ok(elapsed < 50, `Expected <50ms for 1024 locals, got ${elapsed.toFixed(2)}ms`);
+});

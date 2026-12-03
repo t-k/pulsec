@@ -2529,6 +2529,77 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
     return NULL;
   }
 
+  uint32_t flags = TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS;
+  if (argc >= 2) {
+    napi_valuetype vt;
+    if (napi_typeof(env, argv[1], &vt) == napi_ok && vt == napi_number) {
+      napi_get_value_uint32(env, argv[1], &flags);
+    }
+  }
+
+  /* Read all JS define arrays BEFORE borrowing Buffer/TypedArray memory from argv[0]
+   * so JS getters/proxies on define arrays cannot invalidate the borrowed pointer. */
+  tmt_min_define_t *defs = NULL;
+  char **def_bufs = NULL;
+  uint32_t def_count = 0;
+  if (argc >= 4) {
+    bool is_k = false, is_v = false;
+    if (napi_is_array(env, argv[2], &is_k) == napi_ok && is_k &&
+        napi_is_array(env, argv[3], &is_v) == napi_ok && is_v) {
+      uint32_t klen = 0, vlen = 0;
+      if (napi_get_array_length(env, argv[2], &klen) != napi_ok ||
+          napi_get_array_length(env, argv[3], &vlen) != napi_ok) {
+        napi_throw_error(env, NULL, "Failed to read define arrays");
+        return NULL;
+      }
+      uint32_t n = klen < vlen ? klen : vlen;
+      if (n > 0) {
+        defs = (tmt_min_define_t *)calloc(n, sizeof(tmt_min_define_t));
+        def_bufs = (char **)calloc((size_t)n * 2U, sizeof(char *));
+        if (!defs || !def_bufs) {
+          free(defs);
+          free(def_bufs);
+          napi_throw_error(env, NULL, "Out of memory");
+          return NULL;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+          napi_value kv, vv;
+          size_t kl = 0, vl = 0;
+          if (napi_get_element(env, argv[2], i, &kv) != napi_ok ||
+              napi_get_element(env, argv[3], i, &vv) != napi_ok ||
+              napi_get_value_string_utf8(env, kv, NULL, 0, &kl) != napi_ok ||
+              napi_get_value_string_utf8(env, vv, NULL, 0, &vl) != napi_ok) {
+            for (uint32_t j = 0; j < def_count * 2U; j++) free(def_bufs[j]);
+            free(def_bufs);
+            free(defs);
+            napi_throw_type_error(env, NULL, "define keys and values must be strings");
+            return NULL;
+          }
+          char *kb = (char *)malloc(kl + 1U);
+          char *vb = (char *)malloc(vl + 1U);
+          if (!kb || !vb) {
+            free(kb);
+            free(vb);
+            for (uint32_t j = 0; j < def_count * 2U; j++) free(def_bufs[j]);
+            free(def_bufs);
+            free(defs);
+            napi_throw_error(env, NULL, "Out of memory");
+            return NULL;
+          }
+          napi_get_value_string_utf8(env, kv, kb, kl + 1U, &kl);
+          napi_get_value_string_utf8(env, vv, vb, vl + 1U, &vl);
+          def_bufs[def_count * 2U] = kb;
+          def_bufs[def_count * 2U + 1U] = vb;
+          defs[def_count].key = kb;
+          defs[def_count].key_len = (uint32_t)kl;
+          defs[def_count].value = vb;
+          defs[def_count].value_len = (uint32_t)vl;
+          def_count++;
+        }
+      }
+    }
+  }
+
   const uint8_t *src = NULL;
   uint8_t *owned_src = NULL;
   size_t src_len = 0;
@@ -2536,6 +2607,9 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
   if (napi_is_buffer(env, argv[0], &is_buf) == napi_ok && is_buf) {
     void *data = NULL;
     if (napi_get_buffer_info(env, argv[0], &data, &src_len) != napi_ok) {
+      for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+      free(def_bufs);
+      free(defs);
       napi_throw_error(env, NULL, "Failed to read Buffer");
       return NULL;
     }
@@ -2549,23 +2623,42 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
       size_t byte_off = 0;
       if (napi_get_typedarray_info(env, argv[0], &tat, &src_len, &data, &ab, &byte_off) != napi_ok ||
           (tat != napi_uint8_array && tat != napi_uint8_clamped_array)) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
         napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
         return NULL;
       }
       src = (const uint8_t *)data;
     } else {
       if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &src_len) != napi_ok) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
         napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+        return NULL;
+      }
+      if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
         return NULL;
       }
       owned_src = (uint8_t *)malloc(src_len + 1U);
       if (!owned_src) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
         napi_throw_error(env, NULL, "Out of memory");
         return NULL;
       }
       size_t copied = 0;
       if (napi_get_value_string_utf8(env, argv[0], (char *)owned_src, src_len + 1U, &copied) != napi_ok) {
         free(owned_src);
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
         napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
         return NULL;
       }
@@ -2576,56 +2669,11 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
 
   if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
     free(owned_src);
+    for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+    free(def_bufs);
+    free(defs);
     napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
     return NULL;
-  }
-
-  uint32_t flags = TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS;
-  if (argc >= 2) {
-    napi_valuetype vt;
-    if (napi_typeof(env, argv[1], &vt) == napi_ok && vt == napi_number) {
-      napi_get_value_uint32(env, argv[1], &flags);
-    }
-  }
-
-  tmt_min_define_t *defs = NULL;
-  char **def_bufs = NULL;
-  uint32_t def_count = 0;
-  if (argc >= 4) {
-    bool is_k = false, is_v = false;
-    if (napi_is_array(env, argv[2], &is_k) == napi_ok && is_k &&
-        napi_is_array(env, argv[3], &is_v) == napi_ok && is_v) {
-      uint32_t klen = 0, vlen = 0;
-      napi_get_array_length(env, argv[2], &klen);
-      napi_get_array_length(env, argv[3], &vlen);
-      uint32_t n = klen < vlen ? klen : vlen;
-      if (n > 0) {
-        defs = (tmt_min_define_t *)calloc(n, sizeof(tmt_min_define_t));
-        def_bufs = (char **)calloc((size_t)n * 2U, sizeof(char *));
-        if (defs && def_bufs) {
-          for (uint32_t i = 0; i < n; i++) {
-            napi_value kv, vv;
-            if (napi_get_element(env, argv[2], i, &kv) != napi_ok ||
-                napi_get_element(env, argv[3], i, &vv) != napi_ok) continue;
-            size_t kl = 0, vl = 0;
-            if (napi_get_value_string_utf8(env, kv, NULL, 0, &kl) != napi_ok ||
-                napi_get_value_string_utf8(env, vv, NULL, 0, &vl) != napi_ok) continue;
-            char *kb = (char *)malloc(kl + 1U);
-            char *vb = (char *)malloc(vl + 1U);
-            if (!kb || !vb) { free(kb); free(vb); continue; }
-            napi_get_value_string_utf8(env, kv, kb, kl + 1U, &kl);
-            napi_get_value_string_utf8(env, vv, vb, vl + 1U, &vl);
-            def_bufs[def_count * 2U] = kb;
-            def_bufs[def_count * 2U + 1U] = vb;
-            defs[def_count].key = kb;
-            defs[def_count].key_len = (uint32_t)kl;
-            defs[def_count].value = vb;
-            defs[def_count].value_len = (uint32_t)vl;
-            def_count++;
-          }
-        }
-      }
-    }
   }
 
   tmt_minify_opts_t mopts = { flags, defs, def_count };
