@@ -56,11 +56,13 @@ static inline bool an_buf_reserve(tmt_an_buf_t *b, uint32_t extra) {
     }
     new_cap *= 2U;
   }
-  if ((size_t)new_cap > SIZE_MAX / (TMT_AN_RECORD_WORDS * sizeof(uint32_t))) {
+  size_t rec_bytes = TMT_AN_RECORD_WORDS * sizeof(uint32_t);
+  size_t cap_sz = (size_t)new_cap;
+  if (cap_sz > SIZE_MAX / rec_bytes) {
     b->oom = true;
     return false;
   }
-  size_t bytes = (size_t)new_cap * TMT_AN_RECORD_WORDS * sizeof(uint32_t);
+  size_t bytes = cap_sz * rec_bytes;
   uint32_t *next = NULL;
   if (b->heap) {
     next = (uint32_t *)realloc(b->data, bytes);
@@ -1923,8 +1925,10 @@ static int an_off_ref_cmp(const void *a, const void *b) {
 static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an_buf_t *buf) {
   if (buf->count == 0) return true;
   /* Up to 6 offset fields per record (words 1..6). */
-  if ((size_t)buf->count > SIZE_MAX / (6U * sizeof(an_off_ref_t))) return false;
-  size_t max_refs = (size_t)buf->count * 6U;
+  size_t ref_stride = 6U * sizeof(an_off_ref_t);
+  size_t count_sz = (size_t)buf->count;
+  if (count_sz > SIZE_MAX / ref_stride) return false;
+  size_t max_refs = count_sz * 6U;
   an_off_ref_t stack_refs[256];
   an_off_ref_t *refs = stack_refs;
   bool heap_refs = false;
