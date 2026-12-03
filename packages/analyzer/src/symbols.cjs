@@ -23,17 +23,51 @@ function inRanges(pos, ranges) {
   return false;
 }
 
+function buildUtf16ToByteMap(code) {
+  const map = new Uint32Array(code.length + 1);
+  let b = 0;
+  for (let i = 0; i < code.length; i++) {
+    map[i] = b;
+    const cc = code.charCodeAt(i);
+    if (cc < 0x80) {
+      b += 1;
+    } else if (cc < 0x800) {
+      b += 2;
+    } else if (cc >= 0xd800 && cc <= 0xdbff && i + 1 < code.length) {
+      const next = code.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        map[i + 1] = b;
+        b += 4;
+        i++;
+        continue;
+      }
+      b += 3;
+    } else {
+      b += 3;
+    }
+  }
+  map[code.length] = b;
+  return map;
+}
+
 /**
  * Analyze symbol-level references for all imported bindings in a single module.
  * Distinguishes used vs unused imported bindings, tracks reference offsets and kinds
- * (`call` | `member` | `reexport` | `value` | `type`), and respects basic block-level shadowing.
+ * (`call` | `member` | `reexport` | `value` | `type`), and respects block-level,
+ * parameter-level, and named function/class expression shadowing.
+ *
+ * Offsets match the input representation: UTF-16 code units for string inputs,
+ * UTF-8 byte offsets for Uint8Array/Buffer inputs.
  */
 function analyzeModuleSymbolUsage(file, source, analysis) {
-  const code = typeof source === 'string'
-    ? source
-    : Buffer.from(source.buffer, source.byteOffset, source.byteLength).toString('utf8');
+  const isBinary = typeof source !== 'string';
+  const buf = isBinary ? Buffer.from(source.buffer, source.byteOffset, source.byteLength) : null;
+  const code = isBinary ? buf.toString('utf8') : source;
+  const utf16ToByte = (isBinary && buf.length !== code.length) ? buildUtf16ToByteMap(code) : null;
+  const toOffset = utf16ToByte ? (idx => utf16ToByte[idx]) : (idx => idx);
 
   const importRanges = [];
+  const reexportRanges = [];
   const exportNamedRanges = [];
   const bindingList = [];
   const bindingsByLocal = new Map();
@@ -67,6 +101,13 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     return { file, bindings: [], unusedImports: [] };
   }
 
+  if (Array.isArray(analysis.reexports)) {
+    for (let i = 0; i < analysis.reexports.length; i++) {
+      const re = analysis.reexports[i];
+      reexportRanges.push({ start: re.start, end: re.end });
+    }
+  }
+
   for (let i = 0; i < analysis.exports.length; i++) {
     const exp = analysis.exports[i];
     if (exp.declaration === 'named' || exp.declaration === 'default') {
@@ -76,11 +117,27 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
   // Block-scoped shadowing stack: each entry is a Set<string> of locally shadowed names.
   const scopeStack = [new Set()];
+  let pendingBlockNames = [];
   const tmplBraceStack = [];
   let braceDepth = 0;
   let prevNonWs = '';
   let prevWord = '';
+  let stmtStart = true;
   let expectingDeclName = false;
+  let expectingExprName = false;
+  let expectingFnParams = false;
+  let inFnParamList = false;
+  let fnParamDepth = 0;
+  let fnParamBraceDepth = 0;
+  let fnParamBracketDepth = 0;
+  let fnParamAngleDepth = 0;
+  let expectParamName = false;
+  let inTypeStmt = false;
+  let typeStmtBraceDepth = 0;
+  let inInterfaceStmt = false;
+  let justDeclaredVar = false;
+  let inVarTypeAnnot = false;
+  let varTypeAnnotBraceDepth = 0;
 
   const isShadowed = name => {
     for (let s = scopeStack.length - 1; s >= 1; s--) {
@@ -95,6 +152,11 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     const cc = code.charCodeAt(i);
 
     if (isWs(cc)) {
+      if (cc === 10 || cc === 13) {
+        if (inTypeStmt && !inInterfaceStmt && braceDepth === typeStmtBraceDepth && prevNonWs === 'id') {
+          inTypeStmt = false;
+        }
+      }
       i++;
       continue;
     }
@@ -127,7 +189,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       prevNonWs = 'str';
       prevWord = '';
+      stmtStart = false;
       expectingDeclName = false;
+      expectingExprName = false;
       continue;
     }
 
@@ -149,23 +213,88 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       prevNonWs = '`';
       prevWord = '';
+      stmtStart = false;
       expectingDeclName = false;
+      expectingExprName = false;
+      continue;
+    }
+
+    if (cc === 40) { // '('
+      if (expectingFnParams) {
+        expectingFnParams = false;
+        inFnParamList = true;
+        fnParamDepth = 1;
+        fnParamBraceDepth = 0;
+        fnParamBracketDepth = 0;
+        fnParamAngleDepth = 0;
+        expectParamName = true;
+      } else if (inFnParamList) {
+        fnParamDepth++;
+      }
+      prevNonWs = '(';
+      prevWord = '';
+      stmtStart = false;
+      expectingDeclName = false;
+      expectingExprName = false;
+      i++;
+      continue;
+    }
+
+    if (cc === 41) { // ')'
+      if (inFnParamList) {
+        fnParamDepth--;
+        if (fnParamDepth <= 0) {
+          inFnParamList = false;
+          fnParamDepth = 0;
+          expectParamName = false;
+        }
+      }
+      if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth) {
+        inVarTypeAnnot = false;
+      }
+      justDeclaredVar = false;
+      prevNonWs = ')';
+      prevWord = '';
+      stmtStart = false;
+      expectingDeclName = false;
+      expectingExprName = false;
+      i++;
       continue;
     }
 
     if (cc === 123) { // '{'
       braceDepth++;
-      scopeStack.push(new Set());
+      if (inFnParamList) {
+        fnParamBraceDepth++;
+        expectParamName = false;
+        scopeStack.push(new Set());
+      } else {
+        const scope = new Set();
+        for (let p = 0; p < pendingBlockNames.length; p++) {
+          scope.add(pendingBlockNames[p]);
+        }
+        pendingBlockNames = [];
+        scopeStack.push(scope);
+      }
       prevNonWs = '{';
       prevWord = '';
+      stmtStart = true;
       expectingDeclName = false;
+      expectingExprName = false;
+      expectingFnParams = false;
+      justDeclaredVar = false;
       i++;
       continue;
     }
 
     if (cc === 125) { // '}'
       if (braceDepth > 0) braceDepth--;
+      if (inFnParamList && fnParamBraceDepth > 0) fnParamBraceDepth--;
       if (scopeStack.length > 1) scopeStack.pop();
+      if (inInterfaceStmt && braceDepth === typeStmtBraceDepth) {
+        inTypeStmt = false;
+        inInterfaceStmt = false;
+      }
       i++;
       if (tmplBraceStack.length > 0 && tmplBraceStack[tmplBraceStack.length - 1] === braceDepth) {
         tmplBraceStack.pop();
@@ -185,7 +314,31 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       prevNonWs = '}';
       prevWord = '';
+      stmtStart = true;
       expectingDeclName = false;
+      expectingExprName = false;
+      continue;
+    }
+
+    if (cc === 91) { // '['
+      if (inFnParamList) {
+        fnParamBracketDepth++;
+        expectParamName = false;
+      }
+      prevNonWs = '[';
+      prevWord = '';
+      stmtStart = false;
+      justDeclaredVar = false;
+      i++;
+      continue;
+    }
+
+    if (cc === 93) { // ']'
+      if (inFnParamList && fnParamBracketDepth > 0) fnParamBracketDepth--;
+      prevNonWs = ']';
+      prevWord = '';
+      stmtStart = false;
+      i++;
       continue;
     }
 
@@ -194,63 +347,188 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       i++;
       while (i < len && isIdentPart(code.charCodeAt(i))) i++;
       const word = code.slice(start, i);
+      const startOff = toOffset(start);
+      const endOff = toOffset(i);
 
-      if (inRanges(start, importRanges)) {
+      if (inRanges(startOff, importRanges) || inRanges(startOff, reexportRanges)) {
         prevNonWs = 'id';
         prevWord = word;
+        stmtStart = false;
         continue;
       }
 
-      // Track simple block-level variable/function/class declarations for shadowing.
-      if (expectingDeclName && scopeStack.length > 1) {
-        scopeStack[scopeStack.length - 1].add(word);
+      if (inFnParamList && expectParamName && fnParamDepth === 1 && fnParamBraceDepth === 0 && fnParamBracketDepth === 0) {
+        if (word !== 'public' && word !== 'private' && word !== 'protected' && word !== 'readonly' && word !== 'override') {
+          pendingBlockNames.push(word);
+          expectParamName = false;
+          justDeclaredVar = true;
+          prevNonWs = 'id';
+          prevWord = word;
+          stmtStart = false;
+          continue;
+        }
+      }
+
+      // Named function/class expression: name is scoped only to its own body, NOT the enclosing block.
+      if (expectingExprName) {
+        pendingBlockNames.push(word);
+        expectingExprName = false;
+        prevNonWs = 'id';
+        prevWord = word;
+        stmtStart = false;
+        continue;
+      }
+
+      // Track variable/function/class declarations (shadowing inside blocks, type-annotation tracking everywhere).
+      if (expectingDeclName) {
+        if (scopeStack.length > 1) {
+          scopeStack[scopeStack.length - 1].add(word);
+        }
         expectingDeclName = false;
+        justDeclaredVar = true;
         prevNonWs = 'id';
         prevWord = word;
+        stmtStart = false;
         continue;
       }
 
-      if (word === 'const' || word === 'let' || word === 'var' || word === 'function' || word === 'class') {
+      if (word === 'const' || word === 'let' || word === 'var') {
         expectingDeclName = true;
+        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
         prevNonWs = 'kw';
         prevWord = word;
+        stmtStart = false;
+        continue;
+      }
+
+      if (word === 'function' || word === 'class') {
+        if (stmtStart) {
+          expectingDeclName = true;
+        } else {
+          expectingExprName = true;
+        }
+        if (word === 'function') expectingFnParams = true;
+        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
+        prevNonWs = 'kw';
+        prevWord = word;
+        stmtStart = false;
+        continue;
+      }
+
+      if (stmtStart && (word === 'type' || word === 'interface')) {
+        inTypeStmt = true;
+        typeStmtBraceDepth = braceDepth;
+        inInterfaceStmt = (word === 'interface');
+        prevNonWs = 'kw';
+        prevWord = word;
+        stmtStart = false;
         continue;
       }
 
       expectingDeclName = false;
+      expectingExprName = false;
 
-      // Skip property access rhs (`obj.foo`) and non-shorthand object keys (`{ foo: 1 }`).
+      // Skip property access rhs (`obj.foo`), non-shorthand object keys (`{ foo: 1 }`),
+      // and exported alias names (`export { local as alias }`).
       if (prevNonWs !== '.') {
         let look = i;
         while (look < len && isWs(code.charCodeAt(look))) look++;
         const nextCh = look < len ? code[look] : '';
         const isObjPropKey = (prevNonWs === '{' || prevNonWs === ',') && nextCh === ':';
-        if (!isObjPropKey) {
+        const inExportNamed = inRanges(startOff, exportNamedRanges);
+        const isExportAlias = inExportNamed && prevWord === 'as';
+        if (!isObjPropKey && !isExportAlias) {
           const binding = bindingsByLocal.get(word);
           if (binding && !isShadowed(word)) {
             let refKind = binding.isType ? 'type' : 'value';
-            if (inRanges(start, exportNamedRanges)) {
+            if (inExportNamed) {
               refKind = 'reexport';
+            } else if (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements') {
+              refKind = 'type';
             } else if (nextCh === '(') {
               refKind = 'call';
             } else if (nextCh === '.' || nextCh === '[') {
               refKind = 'member';
             }
             binding.used = true;
-            binding.references.push({ start, end: i, kind: refKind });
+            binding.references.push({ start: startOff, end: endOff, kind: refKind });
           }
         }
       }
 
+      if (stmtStart && (word === 'export' || word === 'default' || word === 'async' || word === 'declare' || word === 'abstract')) {
+        // Keep stmtStart true so `export async function f()` / `export default class C` remain declarations.
+      } else {
+        stmtStart = false;
+      }
+      justDeclaredVar = false;
       prevNonWs = 'id';
       prevWord = word;
       continue;
     }
 
-    prevNonWs = code[i];
-    if (prevNonWs !== ',' && prevNonWs !== '?' && prevNonWs !== '!') {
+    const ch = code[i];
+    if (ch === ';') {
+      stmtStart = true;
+      if (inTypeStmt && braceDepth === typeStmtBraceDepth) {
+        inTypeStmt = false;
+        inInterfaceStmt = false;
+      }
+      inVarTypeAnnot = false;
+      justDeclaredVar = false;
       expectingDeclName = false;
+      expectingExprName = false;
+      expectingFnParams = false;
+      pendingBlockNames = [];
+    } else if (ch === ':') {
+      if (justDeclaredVar) {
+        inVarTypeAnnot = true;
+        varTypeAnnotBraceDepth = braceDepth;
+        justDeclaredVar = false;
+      }
+      stmtStart = false;
+    } else if (ch === '=') {
+      if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth) {
+        inVarTypeAnnot = false;
+      }
+      if (inFnParamList) {
+        expectParamName = false;
+      }
+      justDeclaredVar = false;
+      stmtStart = false;
+    } else if (ch === '<') {
+      if (inFnParamList && (inVarTypeAnnot || fnParamAngleDepth > 0)) {
+        fnParamAngleDepth++;
+      }
+      justDeclaredVar = false;
+      stmtStart = false;
+    } else if (ch === '>') {
+      if (inFnParamList && fnParamAngleDepth > 0) {
+        fnParamAngleDepth--;
+      }
+      justDeclaredVar = false;
+      stmtStart = false;
+    } else if (ch === ',') {
+      if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && fnParamAngleDepth === 0) {
+        inVarTypeAnnot = false;
+      }
+      if (inFnParamList && fnParamDepth === 1 && fnParamBraceDepth === 0 && fnParamBracketDepth === 0 && fnParamAngleDepth === 0) {
+        expectParamName = true;
+      }
+      justDeclaredVar = false;
+      stmtStart = false;
+    } else if (ch === '*' && prevWord === 'function') {
+      // Generator `function* name()` — keep expectingDeclName / expectingExprName / expectingFnParams
+      stmtStart = false;
+    } else {
+      stmtStart = false;
+      if (ch !== '?' && ch !== '!') {
+        expectingDeclName = false;
+        expectingExprName = false;
+        justDeclaredVar = false;
+      }
     }
+    prevNonWs = ch;
     prevWord = '';
     i++;
   }

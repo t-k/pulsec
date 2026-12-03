@@ -93,7 +93,7 @@ function extractOpaqueDynamicDependencies(fromFile, analysis, options) {
   if (includeDynamic && analysis && Array.isArray(analysis.dynamicImports)) {
     for (let i = 0; i < analysis.dynamicImports.length; i++) {
       const dyn = analysis.dynamicImports[i];
-      if (dyn.isDynamic || !dyn.specifier) {
+      if (dyn.isDynamic || dyn.specifier === null || dyn.specifier === undefined) {
         opaque.push({
           file: fromFile,
           kind: 'dynamic-import',
@@ -108,7 +108,7 @@ function extractOpaqueDynamicDependencies(fromFile, analysis, options) {
   if (includeRequires && analysis && Array.isArray(analysis.requires)) {
     for (let i = 0; i < analysis.requires.length; i++) {
       const req = analysis.requires[i];
-      if (req.isDynamic || !req.specifier) {
+      if (req.isDynamic || req.specifier === null || req.specifier === undefined) {
         opaque.push({
           file: fromFile,
           kind: 'require',
@@ -547,7 +547,7 @@ class DependencyGraph {
       source = this.fileMap[key];
     } else {
       try {
-        source = fs.readFileSync(key, 'utf8');
+        source = fs.readFileSync(key);
       } catch {
         source = null;
       }
@@ -578,17 +578,91 @@ class DependencyGraph {
   }
 
   /**
-   * Build a symbol-level dependency graph connecting imported bindings to target exports,
+   * Build a symbol-level dependency graph connecting imported bindings and re-exports
+   * (including named, namespace, and star re-exports) to target exports,
    * including binding IDs, reference locations, and reference kinds.
    */
   getSymbolGraph() {
-    const nodes = [];
+    const nodeMap = new Map();
     const edges = [];
+
+    const addNode = entry => {
+      if (!nodeMap.has(entry.id)) {
+        nodeMap.set(entry.id, entry);
+      }
+    };
+
+    const exportNamesCache = new Map();
+    const inProgress = new Set();
+
+    const collectExportNames = targetFile => {
+      // Returns Map<name, { isType, origin: string | null }> where origin === null means ambiguous.
+      if (!targetFile) return new Map();
+      const cached = exportNamesCache.get(targetFile);
+      if (cached) return cached;
+      if (inProgress.has(targetFile)) return new Map();
+
+      inProgress.add(targetFile);
+      const names = new Map();
+      const tnode = this.nodes.get(targetFile);
+      if (tnode && tnode.analysis) {
+        const explicit = new Set();
+        for (let i = 0; i < tnode.analysis.exports.length; i++) {
+          const exp = tnode.analysis.exports[i];
+          explicit.add(exp.name);
+          names.set(exp.name, { isType: Boolean(exp.isType), origin: `${targetFile}#${exp.name}` });
+        }
+        for (let i = 0; i < tnode.edges.length; i++) {
+          const e = tnode.edges[i];
+          if (e.kind !== 'reexport' && e.kind !== 'type-reexport') continue;
+          if (e.isStar && e.namespaceAlias) {
+            explicit.add(e.namespaceAlias);
+            names.set(e.namespaceAlias, { isType: Boolean(e.isTypeOnly), origin: `${targetFile}#${e.namespaceAlias}` });
+          } else if (!e.isStar && Array.isArray(e.bindings)) {
+            const targetExports = e.to ? collectExportNames(e.to) : null;
+            for (let b = 0; b < e.bindings.length; b++) {
+              const bind = e.bindings[b];
+              if (bind.exported) {
+                explicit.add(bind.exported);
+                const resolved = targetExports ? targetExports.get(bind.imported) : null;
+                const origin = resolved
+                  ? resolved.origin
+                  : (e.to ? `${e.to}#${bind.imported}` : `external:${e.specifier}#${bind.imported}`);
+                names.set(bind.exported, {
+                  isType: Boolean(e.isTypeOnly || bind.isType || (resolved && resolved.isType)),
+                  origin,
+                });
+              }
+            }
+          }
+        }
+        for (let i = 0; i < tnode.edges.length; i++) {
+          const e = tnode.edges[i];
+          if ((e.kind !== 'reexport' && e.kind !== 'type-reexport') || !e.isStar || e.namespaceAlias || !e.to) continue;
+          const nested = collectExportNames(e.to);
+          for (const [n, meta] of nested.entries()) {
+            if (n === 'default' || explicit.has(n)) continue;
+            const prev = names.get(n);
+            if (!prev) {
+              names.set(n, { isType: Boolean(e.isTypeOnly || meta.isType), origin: meta.origin });
+            } else if (prev.origin !== meta.origin || meta.origin === null) {
+              names.set(n, { isType: Boolean(prev.isType && (e.isTypeOnly || meta.isType)), origin: null });
+            }
+          }
+        }
+      }
+      inProgress.delete(targetFile);
+      exportNamesCache.set(targetFile, names);
+      return names;
+    };
+
     for (const [file, node] of this.nodes.entries()) {
       if (!node.analysis) continue;
+      const explicitExports = new Set();
       for (let i = 0; i < node.analysis.exports.length; i++) {
         const exp = node.analysis.exports[i];
-        nodes.push({
+        explicitExports.add(exp.name);
+        addNode({
           id: `${file}#${exp.name}`,
           file,
           name: exp.name,
@@ -598,6 +672,39 @@ class DependencyGraph {
         });
       }
 
+      // Collect all explicit re-export names first (including unresolved/external targets)
+      // so they always take precedence over `export *`.
+      for (let i = 0; i < node.edges.length; i++) {
+        const e = node.edges[i];
+        if (e.kind !== 'reexport' && e.kind !== 'type-reexport') continue;
+        if (e.isStar && e.namespaceAlias) {
+          explicitExports.add(e.namespaceAlias);
+          addNode({
+            id: `${file}#${e.namespaceAlias}`,
+            file,
+            name: e.namespaceAlias,
+            kind: e.isTypeOnly ? 'type' : 'value',
+            isType: Boolean(e.isTypeOnly),
+            declaration: 'reexport',
+          });
+        } else if (!e.isStar && Array.isArray(e.bindings)) {
+          for (let b = 0; b < e.bindings.length; b++) {
+            const bind = e.bindings[b];
+            if (!bind.exported) continue;
+            const isType = Boolean(e.isTypeOnly || bind.isType);
+            explicitExports.add(bind.exported);
+            addNode({
+              id: `${file}#${bind.exported}`,
+              file,
+              name: bind.exported,
+              kind: isType ? 'type' : 'value',
+              isType,
+              declaration: 'reexport',
+            });
+          }
+        }
+      }
+
       const symUsage = this.getModuleSymbolUsage(file);
       const bySpecLocal = new Map();
       for (let i = 0; i < symUsage.bindings.length; i++) {
@@ -605,10 +712,12 @@ class DependencyGraph {
         bySpecLocal.set(`${b.specifier}\0${b.local}`, b);
       }
 
+      const starReexports = [];
       for (let i = 0; i < node.edges.length; i++) {
         const e = node.edges[i];
-        if (!e.to || !Array.isArray(e.bindings)) continue;
+        if (!e.to) continue;
         if (e.kind === 'import' || e.kind === 'type-import') {
+          if (!Array.isArray(e.bindings)) continue;
           for (let b = 0; b < e.bindings.length; b++) {
             const bind = e.bindings[b];
             const sym = bySpecLocal.get(`${e.specifier}\0${bind.local}`);
@@ -626,24 +735,102 @@ class DependencyGraph {
             });
           }
         } else if (e.kind === 'reexport' || e.kind === 'type-reexport') {
-          for (let b = 0; b < e.bindings.length; b++) {
-            const bind = e.bindings[b];
+          if (e.isStar && e.namespaceAlias) {
             edges.push({
               fromFile: file,
-              fromBindingId: `${file}#reexport:${i}:${b}:${bind.exported}`,
-              fromLocal: bind.exported,
+              fromBindingId: `${file}#reexport:${i}:ns:${e.namespaceAlias}`,
+              fromLocal: e.namespaceAlias,
               toFile: e.to,
-              toExport: bind.imported,
+              toExport: '*',
               kind: 'reexport',
-              isType: Boolean(e.isTypeOnly || bind.isType),
+              isType: Boolean(e.isTypeOnly),
+              used: true,
+              references: [],
+            });
+          } else if (e.isStar) {
+            starReexports.push({ idx: i, edge: e });
+          } else if (Array.isArray(e.bindings)) {
+            for (let b = 0; b < e.bindings.length; b++) {
+              const bind = e.bindings[b];
+              const isType = Boolean(e.isTypeOnly || bind.isType);
+              edges.push({
+                fromFile: file,
+                fromBindingId: `${file}#reexport:${i}:${b}:${bind.exported}`,
+                fromLocal: bind.exported,
+                toFile: e.to,
+                toExport: bind.imported,
+                kind: 'reexport',
+                isType,
+                used: true,
+                references: [],
+              });
+            }
+          }
+        }
+      }
+
+      if (starReexports.length > 0) {
+        const starCandidates = new Map(); // name -> { idx, to, isType, origin, ambiguous }
+        for (let s = 0; s < starReexports.length; s++) {
+          const { idx, edge: e } = starReexports[s];
+          const targetNames = collectExportNames(e.to);
+          let hasAny = false;
+          for (const [expName, meta] of targetNames.entries()) {
+            if (expName === 'default' || explicitExports.has(expName)) continue;
+            hasAny = true;
+            const isType = Boolean(e.isTypeOnly || meta.isType);
+            const prev = starCandidates.get(expName);
+            if (!prev) {
+              starCandidates.set(expName, {
+                idx,
+                to: e.to,
+                isType,
+                origin: meta.origin,
+                ambiguous: meta.origin === null,
+              });
+            } else if (prev.origin !== meta.origin || meta.origin === null) {
+              prev.ambiguous = true;
+            }
+          }
+          if (!hasAny && targetNames.size === 0) {
+            edges.push({
+              fromFile: file,
+              fromBindingId: `${file}#reexport:${idx}:*`,
+              fromLocal: '*',
+              toFile: e.to,
+              toExport: '*',
+              kind: 'reexport',
+              isType: Boolean(e.isTypeOnly),
               used: true,
               references: [],
             });
           }
         }
+        for (const [expName, info] of starCandidates.entries()) {
+          if (info.ambiguous) continue;
+          addNode({
+            id: `${file}#${expName}`,
+            file,
+            name: expName,
+            kind: info.isType ? 'type' : 'value',
+            isType: info.isType,
+            declaration: 'star-reexport',
+          });
+          edges.push({
+            fromFile: file,
+            fromBindingId: `${file}#reexport:${info.idx}:*:${expName}`,
+            fromLocal: expName,
+            toFile: info.to,
+            toExport: expName,
+            kind: 'reexport',
+            isType: info.isType,
+            used: true,
+            references: [],
+          });
+        }
       }
     }
-    return { nodes, edges };
+    return { nodes: Array.from(nodeMap.values()), edges };
   }
 
   /**

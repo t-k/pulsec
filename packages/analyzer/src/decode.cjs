@@ -305,8 +305,12 @@ function decodeRawAnalysis(raw, source) {
         ? 'cjs'
         : 'script';
 
-  const isPure = (mflags & MOD_FLAG.SIDE_EFFECT_FREE) !== 0;
-  const isUnknownEffect = !isPure && (mflags & MOD_FLAG.SIDE_EFFECT_UNKNOWN) !== 0;
+  const supportsStrictSideEffect = typeof MOD_FLAG.SIDE_EFFECT_UNKNOWN === 'number';
+  const rawFree = (mflags & MOD_FLAG.SIDE_EFFECT_FREE) !== 0;
+  const isPure = supportsStrictSideEffect && rawFree;
+  const isUnknownEffect = !isPure && (
+    supportsStrictSideEffect ? (mflags & MOD_FLAG.SIDE_EFFECT_UNKNOWN) !== 0 : rawFree
+  );
   const sideEffectStatus = isPure ? 'pure' : (isUnknownEffect ? 'unknown' : 'effectful');
 
   return {

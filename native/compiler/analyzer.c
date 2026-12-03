@@ -302,7 +302,18 @@ typedef struct {
   bool has_side_effect;
   bool has_unknown_effect;
   bool in_class_decl;
+  uint32_t class_decl_brace_depth;
+  uint32_t class_decl_paren_depth;
+  uint32_t class_decl_bracket_depth;
+  uint32_t nested_class_in_extends;
   uint32_t class_body_depth;
+  bool pending_deferred_body;
+  uint32_t pending_deferred_paren_depth;
+  uint32_t deferred_body_depth;
+  bool deferred_arrow_expr;
+  uint32_t deferred_arrow_brace_depth;
+  uint32_t deferred_arrow_paren_depth;
+  uint32_t deferred_arrow_bracket_depth;
   bool has_import_meta;
   bool meta_url;
   bool meta_resolve;
@@ -331,6 +342,10 @@ typedef struct {
   uint8_t prev_tok;
   tmt_an_buf_t *buf;
 } an_ctx_t;
+
+static inline bool an_in_deferred_export_init(const an_ctx_t *c) {
+  return c->deferred_body_depth > 0 || c->deferred_arrow_expr;
+}
 
 static inline bool an_match_kw(const an_ctx_t *c, uint32_t pos, const char *kw, uint32_t kw_len) {
   if (pos > c->len || kw_len > c->len - pos) return false;
@@ -1175,7 +1190,24 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool
       }
       paren++; c->pos++; prev = PREV_OTHER;
     }
-    else if (b == ')') { if (paren) paren--; else if (stop1 == ')' || stop2 == ')') return; c->pos++; prev = PREV_EXPR_END; }
+    else if (b == ')') {
+      if (paren) {
+        paren--;
+        c->pos++;
+        if (c->dyn_depth > 0 && c->dyn_paren_stack[c->dyn_depth - 1U] == c->paren_depth + paren) {
+          uint32_t ridx = c->dyn_rec_stack[--c->dyn_depth];
+          if (ridx < c->buf->count) {
+            c->buf->data[(size_t)ridx * TMT_AN_RECORD_WORDS + 2U] = c->pos;
+          }
+        }
+        prev = PREV_EXPR_END;
+      } else if (stop1 == ')' || stop2 == ')') {
+        return;
+      } else {
+        c->pos++;
+        prev = PREV_EXPR_END;
+      }
+    }
     else if (b == '{') { brace++; c->pos++; prev = PREV_STMT_START; }
     else if (b == '}') { if (brace) brace--; else if (stop1 == '}' || stop2 == '}') return; c->pos++; prev = PREV_STMT_START; }
     else if (b == '[') {
@@ -1188,6 +1220,10 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool
     else if (b == ']') { if (bracket) bracket--; else if (stop1 == ']' || stop2 == ']') return; c->pos++; prev = PREV_EXPR_END; }
     else if (b == '<' && c->pos + 1U < c->len && c->src[c->pos + 1U] != '=') { angle++; c->pos++; prev = PREV_OTHER; }
     else if (b == '>' && angle > 0) { angle--; c->pos++; prev = PREV_OTHER; }
+    else if (b == '?' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '.') {
+      if (scan_deps) c->has_unknown_effect = true;
+      c->pos += 2U; prev = PREV_DOT;
+    }
     else if (b == '.') {
       if (scan_deps) c->has_unknown_effect = true; /* Property access `obj.prop` may invoke a getter. */
       c->pos++; prev = PREV_DOT;
@@ -1224,7 +1260,13 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool
       c->pos += 6U;
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == '(') {
+        uint32_t saved_p = c->paren_depth;
+        c->paren_depth = saved_p + paren;
         an_parse_dynamic_import(c, istart, c->in_type_stmt);
+        if (c->paren_depth > saved_p + paren) {
+          paren = c->paren_depth - saved_p;
+        }
+        c->paren_depth = saved_p;
       } else if (c->pos < c->len && c->src[c->pos] == '.') {
         uint32_t save = c->pos;
         c->pos++;
@@ -1571,7 +1613,14 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     } else if (an_match_kw(c, c->pos, "class", 5U)) {
       c->pos += 5U;
       an_skip_ws_and_comments(c);
-      an_scan_ident(c, &local_s, &local_e);
+      if (!an_match_kw(c, c->pos, "extends", 7U)) {
+        an_scan_ident(c, &local_s, &local_e);
+      }
+      c->in_class_decl = true;
+      c->class_decl_brace_depth = c->brace_depth;
+      c->class_decl_paren_depth = c->paren_depth;
+      c->class_decl_bracket_depth = c->bracket_depth;
+      c->nested_class_in_extends = 0;
     } else {
       c->pos = save;
     }
@@ -1675,7 +1724,14 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       an_skip_ws_and_comments(c);
       uint32_t ns = 0, ne = 0;
       if (an_scan_ident(c, &ns, &ne)) {
-        if (!is_declare) { c->has_non_facade = true; c->in_class_decl = true; }
+        if (!is_declare) {
+          c->has_non_facade = true;
+          c->in_class_decl = true;
+          c->class_decl_brace_depth = c->brace_depth;
+          c->class_decl_paren_depth = c->paren_depth;
+          c->class_decl_bracket_depth = c->bracket_depth;
+          c->nested_class_in_extends = 0;
+        }
         an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                     stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_CLASS);
       }
@@ -1690,7 +1746,14 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
-      if (!is_declare) { c->has_non_facade = true; c->in_class_decl = true; }
+      if (!is_declare) {
+        c->has_non_facade = true;
+        c->in_class_decl = true;
+        c->class_decl_brace_depth = c->brace_depth;
+        c->class_decl_paren_depth = c->paren_depth;
+        c->class_decl_bracket_depth = c->bracket_depth;
+        c->nested_class_in_extends = 0;
+      }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                   stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_CLASS);
     }
@@ -1850,7 +1913,12 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   }
 
   c->has_cjs = true;
-  if (c->brace_depth == 0) c->has_non_facade = true;
+  if (c->brace_depth == 0) {
+    c->has_non_facade = true;
+    c->has_side_effect = true;
+  } else if (c->in_export_var && !an_in_deferred_export_init(c)) {
+    c->has_side_effect = true;
+  }
   an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
   c->prev_tok = PREV_EXPR_END;
 }
@@ -2262,6 +2330,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         }
         if (ctx.in_export_var && ctx.prev_tok == PREV_EXPR_END) {
           ctx.in_export_var = false;
+          ctx.pending_deferred_body = false;
+          ctx.deferred_body_depth = 0;
+          ctx.deferred_arrow_expr = false;
+          ctx.prev_tok = PREV_STMT_START;
         }
       }
       ctx.pos++;
@@ -2321,9 +2393,17 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Braces */
     if (b == '{') {
       ctx.brace_depth++;
-      if (ctx.in_class_decl && ctx.class_body_depth == 0) {
+      if (ctx.in_class_decl && ctx.class_body_depth == 0 &&
+          ctx.nested_class_in_extends == 0 &&
+          ctx.brace_depth == ctx.class_decl_brace_depth + 1U &&
+          ctx.paren_depth == ctx.class_decl_paren_depth &&
+          ctx.bracket_depth == ctx.class_decl_bracket_depth) {
         ctx.class_body_depth = ctx.brace_depth;
         ctx.in_class_decl = false;
+      } else if (ctx.in_export_var && ctx.pending_deferred_body && ctx.deferred_body_depth == 0 &&
+                 ctx.paren_depth == ctx.pending_deferred_paren_depth) {
+        ctx.deferred_body_depth = ctx.brace_depth;
+        ctx.pending_deferred_body = false;
       }
       ctx.pos++;
       ctx.prev_tok = PREV_STMT_START;
@@ -2331,8 +2411,18 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == '}') {
       if (ctx.brace_depth > 0) ctx.brace_depth--;
+      if (ctx.in_class_decl && ctx.nested_class_in_extends > 0 &&
+          ctx.brace_depth == ctx.class_decl_brace_depth) {
+        ctx.nested_class_in_extends--;
+      }
       if (ctx.class_body_depth > 0 && ctx.brace_depth < ctx.class_body_depth) {
         ctx.class_body_depth = 0;
+      }
+      if (ctx.deferred_body_depth > 0 && ctx.brace_depth < ctx.deferred_body_depth) {
+        ctx.deferred_body_depth = 0;
+      }
+      if (ctx.deferred_arrow_expr && ctx.brace_depth < ctx.deferred_arrow_brace_depth) {
+        ctx.deferred_arrow_expr = false;
       }
       ctx.pos++;
       if (ctx.tmpl_depth > 0 && ctx.tmpl_brace_stack[ctx.tmpl_depth - 1U] == ctx.brace_depth) {
@@ -2362,13 +2452,25 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.in_type_stmt = false;
         ctx.type_wait_rhs = false;
         ctx.in_export_var = false;
+        ctx.pending_deferred_body = false;
+        ctx.deferred_body_depth = 0;
+        ctx.deferred_arrow_expr = false;
       }
       ctx.prev_tok = PREV_STMT_START;
       continue;
     }
     if (b == ',') {
       ctx.pos++;
+      if (ctx.deferred_arrow_expr &&
+          ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
+          ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
+          ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
+        ctx.deferred_arrow_expr = false;
+      }
       if (ctx.in_export_var && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+        ctx.pending_deferred_body = false;
+        ctx.deferred_body_depth = 0;
+        ctx.deferred_arrow_expr = false;
         an_skip_ws_and_comments(&ctx);
         an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
         ctx.prev_tok = PREV_EXPR_END;
@@ -2379,8 +2481,33 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == ':') {
       ctx.pos++;
+      if (ctx.deferred_arrow_expr &&
+          ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
+          ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
+          ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
+        ctx.deferred_arrow_expr = false;
+      }
       /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
       ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
+      continue;
+    }
+    if (b == '=' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '>') {
+      ctx.pos += 2U;
+      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+        uint32_t save_p = ctx.pos;
+        an_skip_ws_and_comments(&ctx);
+        if (ctx.pos < len && src[ctx.pos] == '{') {
+          ctx.pending_deferred_body = true;
+          ctx.pending_deferred_paren_depth = ctx.paren_depth;
+        } else {
+          ctx.deferred_arrow_expr = true;
+          ctx.deferred_arrow_brace_depth = ctx.brace_depth;
+          ctx.deferred_arrow_paren_depth = ctx.paren_depth;
+          ctx.deferred_arrow_bracket_depth = ctx.bracket_depth;
+        }
+        ctx.pos = save_p;
+      }
+      ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == '=' || b == '|' || b == '&') {
@@ -2390,7 +2517,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '.') {
-      if (ctx.in_export_var && (ctx.brace_depth == 0 || ctx.bracket_depth > 0)) {
+      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos++;
@@ -2406,8 +2533,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '(') {
-      if (ctx.in_export_var && (ctx.brace_depth == 0 || ctx.bracket_depth > 0) && ctx.prev_tok == PREV_EXPR_END) {
-        /* Top-level or computed-key function call inside exported var initializer. */
+      if ((ctx.in_class_decl || (ctx.in_export_var && !an_in_deferred_export_init(&ctx))) && ctx.prev_tok == PREV_EXPR_END) {
+        /* Function call inside exported var initializer or class extends clause. */
         ctx.has_side_effect = true;
       }
       ctx.paren_depth++;
@@ -2417,6 +2544,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == ')') {
       if (ctx.paren_depth > 0) ctx.paren_depth--;
+      if (ctx.deferred_arrow_expr && ctx.paren_depth < ctx.deferred_arrow_paren_depth) {
+        ctx.deferred_arrow_expr = false;
+      }
       ctx.pos++;
       if (ctx.dyn_depth > 0 && ctx.dyn_paren_stack[ctx.dyn_depth - 1U] == ctx.paren_depth) {
         uint32_t ridx = ctx.dyn_rec_stack[--ctx.dyn_depth];
@@ -2428,7 +2558,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '[') {
-      if (ctx.in_export_var && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
+      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx) && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
         ctx.has_unknown_effect = true;
       } else if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
         ctx.has_unknown_effect = true;
@@ -2440,11 +2570,17 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == ']') {
       if (ctx.bracket_depth > 0) ctx.bracket_depth--;
+      if (ctx.deferred_arrow_expr && ctx.bracket_depth < ctx.deferred_arrow_bracket_depth) {
+        ctx.deferred_arrow_expr = false;
+      }
       ctx.pos++;
       ctx.prev_tok = PREV_EXPR_END;
       continue;
     }
     if (b == '?' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '.') {
+      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+        ctx.has_unknown_effect = true;
+      }
       ctx.pos += 2U;
       ctx.prev_tok = PREV_DOT;
       continue;
@@ -2478,6 +2614,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
               if (p2 >= len || (src[p2] != '(' && src[p2] != '.')) {
                 ctx.in_export_var = false;
                 ctx.in_type_stmt = false;
+                ctx.pending_deferred_body = false;
+                ctx.deferred_body_depth = 0;
+                ctx.deferred_arrow_expr = false;
               }
             }
             an_parse_static_import(&ctx, id_start);
@@ -2516,6 +2655,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.in_export_var = false;
           ctx.in_type_stmt = false;
           ctx.type_wait_rhs = false;
+          ctx.pending_deferred_body = false;
+          ctx.deferred_body_depth = 0;
+          ctx.deferred_arrow_expr = false;
           ctx.pos = after;
           an_parse_static_export(&ctx, id_start);
           continue;
@@ -2530,13 +2672,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth &&
             b == 's' && an_match_kw(&ctx, id_start, "static", 6U)) {
           ctx.pos = id_start + 6U;
-          uint32_t probe = ctx.pos;
-          while (probe < len && an_is_ws(src[probe])) probe++;
-          if (probe < len && src[probe] == '{') {
+          uint32_t save_p = ctx.pos;
+          an_skip_ws_and_comments(&ctx);
+          if (ctx.pos < len && src[ctx.pos] == '{') {
             ctx.has_side_effect = true;
           } else {
             ctx.has_unknown_effect = true;
           }
+          ctx.pos = save_p;
           ctx.prev_tok = PREV_OTHER;
           continue;
         }
@@ -2565,8 +2708,21 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       an_scan_ident(&ctx, &id_s, &id_e);
       uint32_t id_len = id_e - id_s;
       ctx.type_wait_rhs = false;
-      if (ctx.in_export_var && ctx.brace_depth == 0 && id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
-        ctx.has_side_effect = true;
+      if (ctx.in_class_decl && id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
+        ctx.nested_class_in_extends++;
+      } else if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+        if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
+          ctx.has_side_effect = true;
+        } else if (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) {
+          ctx.pending_deferred_body = true;
+          ctx.pending_deferred_paren_depth = ctx.paren_depth;
+        } else if (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
+          ctx.in_class_decl = true;
+          ctx.class_decl_brace_depth = ctx.brace_depth;
+          ctx.class_decl_paren_depth = ctx.paren_depth;
+          ctx.class_decl_bracket_depth = ctx.bracket_depth;
+          ctx.nested_class_in_extends = 0;
+        }
       }
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         /* Top-level non-import/export statement: check if pure declaration or side effect */
@@ -2578,6 +2734,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.in_type_stmt = true;
         } else {
           ctx.has_non_facade = true;
+          if (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
+            ctx.in_class_decl = true;
+            ctx.class_decl_brace_depth = ctx.brace_depth;
+            ctx.class_decl_paren_depth = ctx.paren_depth;
+            ctx.class_decl_bracket_depth = ctx.bracket_depth;
+            ctx.nested_class_in_extends = 0;
+          }
           bool is_pure_decl =
             (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
             (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) ||

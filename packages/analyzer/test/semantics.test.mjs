@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   analyzeModule,
   analyzeModuleSymbolUsage,
@@ -11,6 +14,9 @@ test('P0: 3-state sideEffectStatus (pure / effectful / unknown) rejects unsafe t
   const pureCases = [
     'export const n: number = 42;\nexport const s = "ok";\nexport const b = true;\nexport const z = null;\n',
     'export function add(a: number, b: number): number { return a + b; }\n',
+    'export const arrowBlock = () => { console.log(1); };\n',
+    'export const arrowExpr = () => register();\n',
+    'export const fnExpr = function() { initialize(); };\n',
     'export interface User { id: number; }\nexport type ID = string;\n',
     'export { foo } from "./foo";\n',
     'export class Plain { method() { return 1; } }\n',
@@ -24,6 +30,7 @@ test('P0: 3-state sideEffectStatus (pure / effectful / unknown) rejects unsafe t
   // Unknown (must NOT be treated as pure for tree-shaking)
   const unknownCases = [
     'export const value = obj.property;\n',
+    'export const opt = obj?.prop;\n',
     'export const data = { [key]: true };\n',
     'export class Derived extends Base {}\n',
     'export class WithStaticField { static x = 1; }\n',
@@ -38,6 +45,18 @@ test('P0: 3-state sideEffectStatus (pure / effectful / unknown) rejects unsafe t
   // Effectful (explicit runtime side effects)
   const effectfulCases = [
     'export class Example { static { initialize(); } }\n',
+    'export default class { static { initialize(); } }\n',
+    'export default class extends factory({}) {}\n',
+    'export default class extends class {} { static { init(); } }\n',
+    'export class C extends factory({}) { static { init(); } }\n',
+    'export class WithComment { static /* comment */ { init(); } }\n',
+    'export const v = { a: register() };\n',
+    'export const v2 = { f: () => 0, a: register() };\n',
+    'export const arr = [() => 0, register()];\n',
+    'export const cond = flag ? () => 0 : register();\n',
+    'export const asi = () => 0\nregister();\n',
+    'export const r = require("./m");\n',
+    'export const iife = (() => register())();\n',
     'export const data = { [register()]: true };\n',
     'export const xs = [register()];\n',
     'import "./polyfill";\n',
@@ -49,25 +68,42 @@ test('P0: 3-state sideEffectStatus (pure / effectful / unknown) rejects unsafe t
     assert.equal(res.sideEffectStatus, 'effectful', `Expected effectful for:\n${src}`);
     assert.equal(res.sideEffectFreeHint, false);
   }
+
+  // Boundary safety: truncated comments, templates, and class bodies must not crash
+  const truncatedCases = [
+    'export class C { static /*',
+    'export const s = `hello ${',
+    'export class C {',
+    'export default class extends foo(',
+  ];
+  for (const src of truncatedCases) {
+    const res = analyzeModule(src, { file: 'trunc.ts' });
+    assert.ok(['pure', 'unknown', 'effectful'].includes(res.sideEffectStatus));
+  }
 });
 
 test('P0: opaque dynamic imports and requires are explicitly tracked in DependencyGraph', () => {
+  const destructSrc = 'export const { x = import(path) } = obj;\n';
   const graph = buildDependencyGraph({
     entry: 'src/index.ts',
     files: {
       'src/index.ts': [
         'import { loadPlugin } from "./loader";',
         'import { pure } from "./pure";',
-        'export const out = () => loadPlugin("a") + pure();',
+        'import { x } from "./destruct";',
+        'export const out = () => loadPlugin("a") + pure() + x;',
       ].join('\n') + '\n',
       'src/loader.ts': [
         'export async function loadPlugin(name: string) {',
         '  const a = await import(`./plugins/${name}.js`);',
         '  const b = require(config.modulePath);',
         '  const c = await import("./static-dep");',
-        '  return [a, b, c];',
+        '  const d = await import("");',
+        '  const e = require("");',
+        '  return [a, b, c, d, e];',
         '}',
       ].join('\n') + '\n',
+      'src/destruct.ts': destructSrc,
       'src/static-dep.ts': 'export const ok = 1;\n',
       'src/pure.ts': 'export const pure = () => 42;\n',
     },
@@ -76,8 +112,9 @@ test('P0: opaque dynamic imports and requires are explicitly tracked in Dependen
   assert.equal(graph.hasOpaqueDynamicDependencies(), true);
   assert.equal(graph.hasOpaqueDynamicDependencies('src/loader.ts'), true);
   assert.equal(graph.hasOpaqueDynamicDependencies('src/pure.ts'), false);
-  assert.deepEqual(graph.getOpaqueDynamicModules(), ['src/loader.ts']);
+  assert.deepEqual(graph.getOpaqueDynamicModules().sort(), ['src/destruct.ts', 'src/loader.ts']);
 
+  // Empty string literals `import("")` and `require("")` are static (isDynamic: false), NOT opaque.
   const loaderOpaque = graph.getOpaqueDynamicDependencies('src/loader.ts');
   assert.equal(loaderOpaque.length, 2);
   assert.equal(loaderOpaque[0].kind, 'dynamic-import');
@@ -85,43 +122,68 @@ test('P0: opaque dynamic imports and requires are explicitly tracked in Dependen
   assert.equal(loaderOpaque[1].kind, 'require');
   assert.equal(loaderOpaque[1].specifier, null);
 
+  // Destructuring default `import(path)` records the full call span including closing `)`.
+  const destructOpaque = graph.getOpaqueDynamicDependencies('src/destruct.ts');
+  assert.equal(destructOpaque.length, 1);
+  assert.equal(destructSrc.slice(destructOpaque[0].start, destructOpaque[0].end), 'import(path)');
+
   // Static dynamic import still resolves as a normal graph edge and is not opaque.
   assert.ok(graph.nodes.has('src/static-dep.ts'));
   assert.equal(graph.toJSON().opaqueDynamicModules.includes('src/loader.ts'), true);
 });
 
-test('P1: symbol-level dependency analysis detects unused imports, shadowing, and symbol graph edges', () => {
+test('P1: symbol-level dependency analysis detects unused imports, shadowing, re-exports, and non-ASCII offsets', () => {
   const graph = buildDependencyGraph({
     entry: 'src/entry.ts',
     files: {
       'src/entry.ts': [
-        'import { a, b, shadowed, propOnly } from "./utils";',
+        'import { a, b, shadowed, propOnly, fnExprKeep, paramShadow, TypeOnlyRef, reexpAlias } from "./utils";',
+        'import { fromStar, renamed } from "./barrel";',
+        'export type T = TypeOnlyRef;',
+        'const localVal = 1;',
+        'export { localVal as reexpAlias };',
         'export function run(obj: any) {',
         '  const x = obj.propOnly;',
         '  const o = { propOnly: 1 };',
         '  { const shadowed = 99; console.log(shadowed); }',
-        '  return a() + x + o.propOnly;',
+        '  const g = function fnExprKeep() {};',
+        '  return a() + x + o.propOnly + fnExprKeep() + fromStar() + renamed() + g.length;',
         '}',
+        'export function withParam(paramShadow: () => number) {',
+        '  return paramShadow();',
+        '}',
+      ].join('\n') + '\n',
+      'src/barrel.ts': [
+        'export * from "./leaf";',
+        'export { orig as renamed } from "./leaf";',
+      ].join('\n') + '\n',
+      'src/leaf.ts': [
+        'export function fromStar() { return 10; }',
+        'export function orig() { return 20; }',
       ].join('\n') + '\n',
       'src/utils.ts': [
         'export function a() { return 1; }',
         'export function b() { return 2; }',
         'export function shadowed() { return 3; }',
         'export function propOnly() { return 4; }',
+        'export function fnExprKeep() { return 5; }',
+        'export function paramShadow() { return 6; }',
+        'export class TypeOnlyRef {}',
+        'export const reexpAlias = 7;',
       ].join('\n') + '\n',
     },
   });
 
   const unusedImports = graph.findUnusedImports();
   const unusedNames = unusedImports.map(u => u.local).sort();
-  assert.deepEqual(unusedNames, ['b', 'propOnly', 'shadowed']);
+  assert.deepEqual(unusedNames, ['b', 'paramShadow', 'propOnly', 'reexpAlias', 'shadowed']);
 
-  // File-level findUnusedExports sees all 4 as imported; symbol-level check sees 3 as unused!
+  // File-level findUnusedExports sees all as imported; symbol-level check sees only truly unused!
   assert.equal(graph.findUnusedExports().length, 0);
   const symUnused = graph.findUnusedExports({ checkSymbolUsage: true });
-  assert.deepEqual(symUnused.map(u => u.name).sort(), ['b', 'propOnly', 'shadowed']);
+  assert.deepEqual(symUnused.map(u => u.name).sort(), ['b', 'paramShadow', 'propOnly', 'reexpAlias', 'shadowed']);
 
-  // Symbol graph contains binding IDs, reference locations, and reference kinds.
+  // Symbol graph contains binding IDs, reference locations, reference kinds, and re-export chains.
   const symGraph = graph.getSymbolGraph();
   const edgeA = symGraph.edges.find(e => e.fromLocal === 'a');
   assert.ok(edgeA);
@@ -131,17 +193,127 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, an
   assert.equal(edgeA.references.length, 1);
   assert.equal(edgeA.references[0].kind, 'call');
 
-  const edgeB = symGraph.edges.find(e => e.fromLocal === 'b');
-  assert.ok(edgeB);
-  assert.equal(edgeB.used, false);
-  assert.equal(edgeB.references.length, 0);
+  // Type position reference on a value import has kind === 'type'
+  const edgeTypeRef = symGraph.edges.find(e => e.fromLocal === 'TypeOnlyRef');
+  assert.ok(edgeTypeRef);
+  assert.equal(edgeTypeRef.used, true);
+  assert.equal(edgeTypeRef.references[0].kind, 'type');
 
-  // Direct analyzeModuleSymbolUsage helper works standalone as well.
-  const standaloneSrc = 'import { x, y } from "./m";\nexport { x };\n';
-  const an = analyzeModule(standaloneSrc, { file: 's.ts' });
-  const usage = analyzeModuleSymbolUsage('s.ts', standaloneSrc, an);
-  assert.equal(usage.unusedImports.length, 1);
-  assert.equal(usage.unusedImports[0].local, 'y');
-  const xBind = usage.bindings.find(b => b.local === 'x');
-  assert.equal(xBind.references[0].kind, 'reexport');
+  // Named function expression `const g = function fnExprKeep() {}` does NOT shadow outer `fnExprKeep()`
+  const edgeFnKeep = symGraph.edges.find(e => e.fromLocal === 'fnExprKeep');
+  assert.ok(edgeFnKeep);
+  assert.equal(edgeFnKeep.used, true);
+
+  // Star & named re-exports produce symbol nodes and edges in getSymbolGraph()
+  assert.ok(symGraph.nodes.some(n => n.id === 'src/barrel.ts#fromStar'));
+  assert.ok(symGraph.nodes.some(n => n.id === 'src/barrel.ts#renamed'));
+  assert.ok(symGraph.edges.some(e => e.fromFile === 'src/barrel.ts' && e.fromLocal === 'fromStar' && e.toFile === 'src/leaf.ts' && e.toExport === 'fromStar'));
+  assert.ok(symGraph.edges.some(e => e.fromFile === 'src/barrel.ts' && e.fromLocal === 'renamed' && e.toFile === 'src/leaf.ts' && e.toExport === 'orig'));
+
+  // Non-ASCII sources work consistently for string, Uint8Array/Buffer, and disk-backed graphs!
+  const nonAsciiSrc = '// 日本語コメント 🎉\nimport { x } from "./m";\nx();\n';
+  const nonAsciiBuf = Buffer.from(nonAsciiSrc, 'utf8');
+
+  const strAn = analyzeModule(nonAsciiSrc, { file: 'na.ts' });
+  const strUsage = analyzeModuleSymbolUsage('na.ts', nonAsciiSrc, strAn);
+  assert.equal(strUsage.bindings[0].used, true);
+  assert.equal(nonAsciiSrc.slice(strUsage.bindings[0].references[0].start, strUsage.bindings[0].references[0].end), 'x');
+
+  const bufAn = analyzeModule(nonAsciiBuf, { file: 'na.ts' });
+  const bufUsage = analyzeModuleSymbolUsage('na.ts', nonAsciiBuf, bufAn);
+  assert.equal(bufUsage.bindings[0].used, true);
+  assert.equal(nonAsciiBuf.subarray(bufUsage.bindings[0].references[0].start, bufUsage.bindings[0].references[0].end).toString('utf8'), 'x');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-an-na-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'm.ts'), 'export function x() { return 1; }\n');
+    const entryPath = path.join(tmpDir, 'entry.ts');
+    fs.writeFileSync(entryPath, nonAsciiSrc);
+    const diskGraph = buildDependencyGraph({ entry: entryPath });
+    const diskUsage = diskGraph.getModuleSymbolUsage(entryPath);
+    assert.equal(diskUsage.bindings[0].used, true);
+    assert.equal(nonAsciiBuf.subarray(diskUsage.bindings[0].references[0].start, diskUsage.bindings[0].references[0].end).toString('utf8'), 'x');
+    assert.equal(diskGraph.findUnusedExports({ checkSymbolUsage: true }).length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Round 2 regressions: destructuring param default, var type annotation, re-export-from isolation, star precedence & ambiguity
+  const r2Graph = buildDependencyGraph({
+    entry: 'src/a.ts',
+    files: {
+      'src/a.ts': [
+        'import { x, C, unusedRe } from "./m";',
+        'export { unusedRe as aliased } from "./other";',
+        'const v: C = 1 as any;',
+        'export function f({ y } = x()) { return x() + v; }',
+      ].join('\n') + '\n',
+      'src/m.ts': [
+        'export function x() { return { y: 1 }; }',
+        'export type C = number;',
+        'export const unusedRe = 0;',
+      ].join('\n') + '\n',
+      'src/other.ts': 'export const unusedRe = 9;\n',
+      'src/barrel.ts': [
+        'export * from "./one";',
+        'export * from "./two";',
+        'export { x } from "./two";',
+      ].join('\n') + '\n',
+      'src/one.ts': 'export const x = 1; export const ambig = 1; export const onlyOne = 1;\n',
+      'src/two.ts': 'export const x = 2; export const ambig = 2;\n',
+    },
+    entries: ['src/a.ts', 'src/barrel.ts'],
+  });
+  const aUsage = r2Graph.getModuleSymbolUsage('src/a.ts');
+  const xBind = aUsage.bindings.find(b => b.local === 'x');
+  assert.equal(xBind.used, true);
+  assert.equal(xBind.references.length, 2);
+  assert.deepEqual(xBind.references.map(r => r.kind), ['call', 'call']);
+  const cBind = aUsage.bindings.find(b => b.local === 'C');
+  assert.equal(cBind.used, true);
+  assert.equal(cBind.references[0].kind, 'type');
+  const unusedReBind = aUsage.bindings.find(b => b.local === 'unusedRe');
+  assert.equal(unusedReBind.used, false);
+  assert.equal(r2Graph.findUnusedExports({ checkSymbolUsage: true }).some(u => u.name === 'x'), false);
+
+  const r2Sym = r2Graph.getSymbolGraph();
+  // Explicit `export { x } from "./two"` wins over `export * from "./one"`
+  const barrelXEdges = r2Sym.edges.filter(e => e.fromFile === 'src/barrel.ts' && e.fromLocal === 'x');
+  assert.equal(barrelXEdges.length, 1);
+  assert.equal(barrelXEdges[0].toFile, 'src/two.ts');
+  // Ambiguous `ambig` from both `./one` and `./two` is NOT emitted
+  assert.equal(r2Sym.nodes.some(n => n.id === 'src/barrel.ts#ambig'), false);
+  // Unambiguous `onlyOne` IS emitted
+  assert.equal(r2Sym.nodes.some(n => n.id === 'src/barrel.ts#onlyOne'), true);
+
+  // Round 3 regressions: generic type arg comma in params, diamond same-origin star re-export, external explicit re-export precedence
+  const r3Graph = buildDependencyGraph({
+    entry: 'src/use.ts',
+    entries: ['src/use.ts', 'src/diamond.ts', 'src/ext-barrel.ts'],
+    files: {
+      'src/use.ts': [
+        'import { C } from "./cls";',
+        'export function f(y: Map<string, C>) { return new C(); }',
+      ].join('\n') + '\n',
+      'src/cls.ts': 'export class C {}\n',
+      'src/leaf2.ts': 'export const shared = 1;\n',
+      'src/left.ts': 'export { shared } from "./leaf2";\n',
+      'src/right.ts': 'export { shared } from "./left";\n',
+      'src/diamond.ts': 'export * from "./left";\nexport * from "./right";\n',
+      'src/local-a.ts': 'export const x = 1;\n',
+      'src/ext-barrel.ts': 'export * from "./local-a";\nexport { x } from "external-pkg";\n',
+    },
+  });
+  const useUsage = r3Graph.getModuleSymbolUsage('src/use.ts');
+  const clsBind = useUsage.bindings.find(b => b.local === 'C');
+  assert.equal(clsBind.used, true);
+  assert.equal(clsBind.references.length, 2);
+  assert.deepEqual(clsBind.references.map(r => r.kind), ['type', 'call']);
+  assert.equal(r3Graph.findUnusedExports({ checkSymbolUsage: true }).some(u => u.name === 'C'), false);
+
+  const r3Sym = r3Graph.getSymbolGraph();
+  // Same-origin diamond star re-export is NOT ambiguous
+  assert.equal(r3Sym.nodes.some(n => n.id === 'src/diamond.ts#shared'), true);
+  // External explicit `export { x } from "external-pkg"` shadows `export * from "./local-a"`
+  assert.equal(r3Sym.edges.some(e => e.fromFile === 'src/ext-barrel.ts' && e.fromLocal === 'x' && e.toFile === 'src/local-a.ts'), false);
 });
