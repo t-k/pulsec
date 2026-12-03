@@ -103,3 +103,27 @@ test('Astra review regressions: exclude preserves Vite esbuild, include skips CS
   const r2 = mapPlugin.transform('export const n: number = 1;\n', '/app/src/m.ts');
   assert.equal(r2.map.sources[0], origSource);
 });
+
+test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json keeps .tsx in esbuild pipeline', () => {
+  const preactViaEsbuild = pulsec();
+  const cfg1 = preactViaEsbuild.config({ esbuild: { jsxImportSource: 'preact' } });
+  assert.equal(cfg1.esbuild.exclude.test('/app/src/a.ts'), true);
+  assert.equal(cfg1.esbuild.exclude.test('/app/src/App.tsx'), false);
+  assert.equal(preactViaEsbuild.transform('export const App = () => <div/>;\n', '/app/src/App.tsx'), null);
+
+  const fs = process.getBuiltinModule('node:fs');
+  const os = process.getBuiltinModule('node:os');
+  const path = process.getBuiltinModule('node:path');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-tc-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'react-jsx', jsxImportSource: 'preact' },
+    }));
+    const preactViaTsconfig = pulsec();
+    const cfg2 = preactViaTsconfig.config({ root: tmp });
+    assert.equal(cfg2.esbuild.exclude.test('/app/src/App.tsx'), false);
+    assert.equal(preactViaTsconfig.transform('export const App = () => <div/>;\n', '/app/src/App.tsx'), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

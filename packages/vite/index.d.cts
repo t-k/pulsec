@@ -49,7 +49,7 @@ declare namespace pulsec {
   }
 
   export function createPulsecTransform(options?: PulsecViteOptions): PulsecTransformEngine;
-  export { pulsec as default };
+  export { pulsec, pulsec as default };
 }
 
 export = pulsec;

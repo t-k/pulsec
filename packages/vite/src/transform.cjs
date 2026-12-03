@@ -151,6 +151,7 @@ function createPulsecTransform(options = {}) {
       ? {
           ...out.map,
           ...(Array.isArray(out.map.sources) ? { sources: out.map.sources.slice() } : null),
+          ...(Array.isArray(out.map.sourcesContent) ? { sourcesContent: out.map.sourcesContent.slice() } : null),
           ...(Array.isArray(out.map.names) ? { names: out.map.names.slice() } : null),
         }
       : out.map;
@@ -240,9 +241,29 @@ function createPulsecTransform(options = {}) {
   };
 }
 
+const fs = require('node:fs');
+const path = require('node:path');
+
+/**
+ * Lightweight check for non-react `jsxImportSource` in the nearest tsconfig.json
+ * without loading the TypeScript compiler.
+ */
+function hasCustomTsconfigJsxImportSource(rootDir) {
+  try {
+    const tcPath = path.join(rootDir || process.cwd(), 'tsconfig.json');
+    if (!fs.existsSync(tcPath)) return false;
+    const text = fs.readFileSync(tcPath, 'utf8');
+    const m = /"jsxImportSource"\s*:\s*"([^"]+)"/.exec(text);
+    return Boolean(m && m[1] !== 'react');
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   createPulsecTransform,
   isTransformablePath,
   hasSkipQuery,
   offsetToLineColumn,
+  hasCustomTsconfigJsxImportSource,
 };

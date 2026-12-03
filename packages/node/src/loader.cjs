@@ -138,12 +138,168 @@ function getPackageTypeUncached(filePath) {
   return null;
 }
 
-function detectFormatFromSource(buf) {
-  const text = typeof buf === 'string' ? buf : buf.toString('utf8');
-  if (/^\s*(?:import\s|export\s|await\s)/m.test(text)) {
-    return 'module';
+/**
+ * Scope-aware ESM syntax detector run on emitted JavaScript (types already stripped).
+ * Detects static `import`/`export`, `import.meta`, and top-level `await` (outside functions).
+ */
+function detectEsmSyntaxInJs(code) {
+  const len = code.length;
+  let i = 0;
+  let braceDepth = 0;
+  let prevNonWs = '';
+  let pendingFnBody = false;
+  const fnBraceDepths = [];
+
+  const isIdStart = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const isIdPart = c => isIdStart(c) || (c >= 48 && c <= 57);
+  const skipWs = pos => {
+    while (pos < len) {
+      const ch = code[pos];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { pos++; continue; }
+      if (ch === '/' && code[pos + 1] === '/') {
+        pos += 2;
+        while (pos < len && code[pos] !== '\n' && code[pos] !== '\r') pos++;
+        continue;
+      }
+      if (ch === '/' && code[pos + 1] === '*') {
+        const end = code.indexOf('*/', pos + 2);
+        pos = end < 0 ? len : end + 2;
+        continue;
+      }
+      break;
+    }
+    return pos;
+  };
+  const canStartRegex = ch => (
+    ch === '' || ch === '(' || ch === '[' || ch === '{' || ch === ',' || ch === ';'
+    || ch === ':' || ch === '=' || ch === '!' || ch === '&' || ch === '|' || ch === '?'
+    || ch === '+' || ch === '-' || ch === '*' || ch === '%' || ch === '^' || ch === '~'
+    || ch === '<' || ch === '>' || ch === '\n'
+  );
+
+  while (i < len) {
+    const c = code[i];
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    if (c === '\n') { prevNonWs = '\n'; i++; continue; }
+    if (c === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < len && code[i] !== '\n' && code[i] !== '\r') i++;
+      continue;
+    }
+    if (c === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    if (c === '/' && canStartRegex(prevNonWs)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len && code[j] !== '\n' && code[j] !== '\r') {
+        const rc = code[j];
+        if (rc === '\\') { j += 2; continue; }
+        if (rc === '[') inClass = true;
+        else if (rc === ']') inClass = false;
+        else if (rc === '/' && !inClass) { closed = true; j++; break; }
+        j++;
+      }
+      if (closed) {
+        while (j < len && isIdStart(code.charCodeAt(j))) j++;
+        i = j;
+        prevNonWs = 'r';
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < len && code[i] !== q) {
+        if (code[i] === '\\') i += 2;
+        else i++;
+      }
+      if (i < len) i++;
+      prevNonWs = '"';
+      continue;
+    }
+    if (c === '`') {
+      i++;
+      while (i < len && code[i] !== '`') {
+        if (code[i] === '\\') i += 2;
+        else i++;
+      }
+      if (i < len) i++;
+      prevNonWs = '`';
+      continue;
+    }
+    if (c === '=' && code[i + 1] === '>') {
+      pendingFnBody = true;
+      prevNonWs = '>';
+      i += 2;
+      continue;
+    }
+    if (c === '{') {
+      braceDepth++;
+      if (pendingFnBody) {
+        fnBraceDepths.push(braceDepth);
+        pendingFnBody = false;
+      }
+      prevNonWs = '{';
+      i++;
+      continue;
+    }
+    if (c === '}') {
+      if (fnBraceDepths.length > 0 && fnBraceDepths[fnBraceDepths.length - 1] === braceDepth) {
+        fnBraceDepths.pop();
+      }
+      if (braceDepth > 0) braceDepth--;
+      prevNonWs = '}';
+      i++;
+      continue;
+    }
+
+    const cc = code.charCodeAt(i);
+    if (isIdStart(cc)) {
+      const isMember = prevNonWs === '.';
+      const start = i;
+      i++;
+      while (i < len && isIdPart(code.charCodeAt(i))) i++;
+      const word = code.slice(start, i);
+      prevNonWs = word === 'return' || word === 'case' || word === 'throw' || word === 'typeof' || word === 'in' || word === 'of'
+        ? '='
+        : 'a';
+      if (isMember) continue;
+
+      if (word === 'function') {
+        pendingFnBody = true;
+        continue;
+      }
+      if (word === 'import') {
+        const next = skipWs(i);
+        // `import.meta` is always ESM; `import(...)` dynamic import is valid in CJS too.
+        if (code[next] === '.') {
+          const afterDot = skipWs(next + 1);
+          if (code.startsWith('meta', afterDot) && !isIdPart(code.charCodeAt(afterDot + 4))) {
+            return true;
+          }
+        } else if (code[next] !== '(' && braceDepth === 0) {
+          return true;
+        }
+        continue;
+      }
+      if (word === 'export' && braceDepth === 0) {
+        return true;
+      }
+      if (word === 'await' && fnBraceDepths.length === 0) {
+        return true;
+      }
+      continue;
+    }
+
+    if (c === ';') pendingFnBody = false;
+    prevNonWs = c;
+    i++;
   }
-  return 'commonjs';
+  return false;
 }
 
 /**
@@ -188,14 +344,27 @@ class LoaderFsCache {
     const dir = path.dirname(candidatePath);
     const base = path.basename(candidatePath);
     let entry = this.getDir(dir, false);
-    if (!entry || !entry.files.has(base)) {
-      if (!allowRefresh) return false;
-      entry = this.getDir(dir, true);
-      if (!entry || !entry.files.has(base)) return false;
+    if (entry && entry.files.has(base)) {
+      // Verify file still exists on disk if directory mtime changed since caching.
+      if (allowRefresh) {
+        try {
+          const st = fs.statSync(dir);
+          if (st.mtimeMs !== entry.mtimeMs) {
+            entry = this.getDir(dir, true);
+            if (!entry || !entry.files.has(base)) return false;
+          }
+        } catch {
+          this.dirCache.set(dir, null);
+          return false;
+        }
+      }
+      if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
+      return true;
     }
-    if (entry.dirs.has(base)) {
-      return hasFileDirect(candidatePath);
-    }
+    if (!allowRefresh) return false;
+    entry = this.getDir(dir, true);
+    if (!entry || !entry.files.has(base)) return false;
+    if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
     return true;
   }
 
@@ -224,17 +393,28 @@ class LoaderFsCache {
 
     const parent = path.dirname(basePath);
     const base = path.basename(basePath);
-    const parentEntry = this.getDir(parent);
+    let parentEntry = this.getDir(parent, false);
+    if (!parentEntry || !parentEntry.dirs.has(base)) {
+      parentEntry = this.getDir(parent, true);
+    }
     if (parentEntry && parentEntry.dirs.has(base)) {
-      const subEntry = this.getDir(basePath);
-      if (subEntry) {
+      let subEntry = this.getDir(basePath, false);
+      const findInSub = se => {
+        if (!se) return null;
         for (let i = 0; i < INDEX_FILES.length; i++) {
-          if (subEntry.files.has(INDEX_FILES[i])) {
+          if (se.files.has(INDEX_FILES[i])) {
             const full = path.join(basePath, INDEX_FILES[i]);
             if (this.hasFile(full)) return full;
           }
         }
-      }
+        return null;
+      };
+      const firstHit = findInSub(subEntry);
+      if (firstHit) return firstHit;
+      // Refresh subdirectory itself in case files were added to an existing empty directory.
+      subEntry = this.getDir(basePath, true);
+      const refreshedHit = findInSub(subEntry);
+      if (refreshedHit) return refreshedHit;
     }
     return null;
   }
@@ -314,6 +494,23 @@ function appendInlineSourceMap(code, sourceMap) {
   return `${code}\n//# sourceMappingURL=data:application/json;base64,${b64}\n`;
 }
 
+function cloneResult(res) {
+  const sm = res.sourceMap && typeof res.sourceMap === 'object'
+    ? {
+        ...res.sourceMap,
+        ...(Array.isArray(res.sourceMap.sources) ? { sources: res.sourceMap.sources.slice() } : null),
+        ...(Array.isArray(res.sourceMap.sourcesContent) ? { sourcesContent: res.sourceMap.sourcesContent.slice() } : null),
+        ...(Array.isArray(res.sourceMap.names) ? { names: res.sourceMap.names.slice() } : null),
+      }
+    : res.sourceMap;
+  return {
+    code: res.code,
+    format: res.format,
+    backend: res.backend,
+    sourceMap: sm,
+  };
+}
+
 /**
  * Synchronously compiles a file on disk using pulsec's native V8 addon.
  */
@@ -344,21 +541,16 @@ function transformFile(filePath, options = {}, cache = null) {
   if (cache && cacheKey) {
     const hit = cache.transformCache.get(cacheKey);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      // Refresh LRU position and return an isolated copy.
       cache.transformCache.delete(cacheKey);
       cache.transformCache.set(cacheKey, hit);
       cache.stats.hits++;
-      return { ...hit.result };
+      return cloneResult(hit.result);
     }
     cache.stats.misses++;
   }
 
   const raw = fs.readFileSync(absPath);
-  if (!format) {
-    format = detectFormatFromSource(raw);
-  }
-  // Keep optional flags undefined when unset so pulsec takes its fastest native V8 route.
-  const compileOpts = mode === 'strip'
+  const buildOpts = modFormat => (mode === 'strip'
     ? {
         file: absPath,
         mode: 'strip',
@@ -369,13 +561,31 @@ function transformFile(filePath, options = {}, cache = null) {
         file: absPath,
         mode,
         target,
-        module: format === 'commonjs' ? 'cjs' : 'esm',
+        module: modFormat,
         ...(jsx !== undefined ? { jsx } : null),
         ...(emitMap ? { sourceMap: true } : null),
         ...(experimentalDecorators ? { experimentalDecorators: true } : null),
         ...(emitDecoratorMetadata ? { emitDecoratorMetadata: true } : null),
-      };
-  const compileResult = compile(raw, compileOpts);
+      });
+
+  let compileResult;
+  if (!format) {
+    // Package boundary has no explicit "type": compile once with module:'preserve' and
+    // inspect the emitted JS with scope-aware ESM syntax detection.
+    const preserved = compile(raw, buildOpts('preserve'));
+    if (preserved.code === null) {
+      throw formatDiagnosticsError(absPath, preserved.diagnostics || []);
+    }
+    if (detectEsmSyntaxInJs(preserved.code)) {
+      format = 'module';
+      compileResult = preserved;
+    } else {
+      format = 'commonjs';
+      compileResult = mode === 'strip' ? preserved : compile(raw, buildOpts('cjs'));
+    }
+  } else {
+    compileResult = compile(raw, buildOpts(format === 'commonjs' ? 'cjs' : 'esm'));
+  }
 
   if (compileResult.code === null) {
     throw formatDiagnosticsError(absPath, compileResult.diagnostics || []);
@@ -399,10 +609,14 @@ function transformFile(filePath, options = {}, cache = null) {
       result,
     });
   }
-  return { ...result };
+  return cloneResult(result);
 }
 
-const preserveSymlinks = process.execArgv.includes('--preserve-symlinks');
+function hasPreserveSymlinksFlag() {
+  if (process.execArgv.includes('--preserve-symlinks')) return true;
+  const nodeOpts = process.env.NODE_OPTIONS || '';
+  return /(?:^|\s)--preserve-symlinks(?=\s|$)/.test(nodeOpts);
+}
 
 /**
  * Creates synchronous Node.js `module.registerHooks` callbacks backed by pulsec.
@@ -445,7 +659,7 @@ function createHooks(options = {}) {
           const ext = getTransformableExt(resolved, includeJs);
           if (ext) {
             let finalPath = resolved;
-            if (!preserveSymlinks) {
+            if (!hasPreserveSymlinksFlag()) {
               try {
                 finalPath = fs.realpathSync(resolved);
               } catch {
@@ -467,7 +681,7 @@ function createHooks(options = {}) {
     if (!url.startsWith('file:')) {
       return nextLoad(url, context);
     }
-    if (context && context.importAttributes && context.importAttributes.type) {
+    if (context && context.importAttributes && Object.keys(context.importAttributes).length > 0) {
       return nextLoad(url, context);
     }
     const { base: cleanUrl } = splitUrlSuffix(url);

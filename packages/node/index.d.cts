@@ -71,13 +71,4 @@ export function transformFile(
   cache?: LoaderFsCache | null,
 ): TransformFileResult | null;
 
-declare const pulsecNodeDefault: {
-  register: typeof register;
-  unregister: typeof unregister;
-  createHooks: typeof createHooks;
-  transformFile: typeof transformFile;
-  LoaderFsCache: typeof LoaderFsCache;
-};
-
-export default pulsecNodeDefault;
 export type { CompileDiagnostic, SourceMapV3 };

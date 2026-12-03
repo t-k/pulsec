@@ -178,3 +178,47 @@ test('Astra review regressions: import.meta.main in CLI, nested package boundary
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Astra R2 regressions: scope-aware ESM/CJS detection (import.meta, TLA, async fn await+CJS) and bidirectional dir cache refresh', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-r2-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'package.json'), '{}');
+
+    // 1. import.meta.url -> module
+    const metaFile = path.join(tmp, 'meta.ts');
+    fs.writeFileSync(metaFile, 'const u: string = import.meta.url;\nconsole.log(u);\n');
+    assert.equal(transformFile(metaFile, {}, new LoaderFsCache()).format, 'module');
+
+    // 2. Top-level await in assignment -> module
+    const tlaFile = path.join(tmp, 'tla.ts');
+    fs.writeFileSync(tlaFile, 'const v: number = await Promise.resolve(1);\nconsole.log(v);\n');
+    assert.equal(transformFile(tlaFile, {}, new LoaderFsCache()).format, 'module');
+
+    // 3. await inside async function + module.exports -> commonjs
+    const cjsAsyncFile = path.join(tmp, 'cjs-async.ts');
+    fs.writeFileSync(
+      cjsAsyncFile,
+      'async function run(p: Promise<number>) {\n  await p;\n}\nmodule.exports = { run };\n',
+    );
+    assert.equal(transformFile(cjsAsyncFile, {}, new LoaderFsCache()).format, 'commonjs');
+
+    // 4. Empty directory populated later with index.ts
+    const cache = new LoaderFsCache();
+    const emptySub = path.join(tmp, 'sub');
+    fs.mkdirSync(emptySub);
+    assert.equal(cache.resolveCandidate(emptySub), null);
+    fs.writeFileSync(path.join(emptySub, 'index.ts'), 'export const s: number = 1;\n');
+    assert.equal(cache.resolveCandidate(emptySub), path.join(emptySub, 'index.ts'));
+
+    // 5. Replacing item.ts with item.js invalidates cached item.ts hit
+    const itemTs = path.join(tmp, 'item.ts');
+    const itemJs = path.join(tmp, 'item.js');
+    fs.writeFileSync(itemTs, 'export const n: number = 1;\n');
+    assert.equal(cache.resolveCandidate(itemJs), itemTs);
+    fs.unlinkSync(itemTs);
+    fs.writeFileSync(itemJs, 'export const n = 2;\n');
+    assert.equal(cache.resolveCandidate(itemJs), itemJs);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

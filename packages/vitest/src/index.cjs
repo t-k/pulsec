@@ -8,7 +8,18 @@ function loadTransformEngine() {
   }
 }
 
-const { createPulsecTransform } = loadTransformEngine();
+const { createPulsecTransform, hasCustomTsconfigJsxImportSource } = loadTransformEngine();
+
+const TS_JSX_ESBUILD_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
+const TS_ONLY_ESBUILD_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
+
+function detectCustomJsxSource(config) {
+  const custom = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
+    || (config && config.esbuild && config.esbuild.jsxImportSource);
+  if (custom && custom !== 'react') return true;
+  if (hasCustomTsconfigJsxImportSource(config && config.root)) return true;
+  return false;
+}
 
 /**
  * Vitest-optimized plugin powered by pulsec.
@@ -16,11 +27,9 @@ const { createPulsecTransform } = loadTransformEngine();
  * Optimizations specific to Vitest:
  * - Forces `target: 'esnext'` and `module: 'preserve'` to skip browser downleveling.
  * - Skips plain `.js`/`.mjs`/`.cjs` files (`skipPlainJs: true`) so Node executes them directly.
- * - Disables Vite's built-in `esbuild` transform (`esbuild: false`) to prevent double transpilation.
+ * - Excludes transformed TS/TSX/JSX files from esbuild to prevent double transpilation.
  * - Keeps `sourceMap: true` by default for accurate test failure stack traces with a larger LRU cache (1024).
  */
-const TS_ESBUILD_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
-
 function pulsecVitest(options = {}) {
   const resolvedOptions = {
     mode: options.mode || 'transform',
@@ -44,21 +53,23 @@ function pulsecVitest(options = {}) {
     name: 'pulsec:vitest',
     enforce: 'pre',
 
-    config() {
+    config(userConfig) {
+      const delegateJsx = options.jsx === undefined && detectCustomJsxSource(userConfig);
+      if (delegateJsx) {
+        engine.setDelegateJsx(true);
+      }
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
       if (options.exclude || options.include) return undefined;
       return {
         esbuild: {
-          exclude: TS_ESBUILD_EXCLUDE,
+          exclude: delegateJsx ? TS_ONLY_ESBUILD_EXCLUDE : TS_JSX_ESBUILD_EXCLUDE,
         },
       };
     },
 
     configResolved(config) {
-      const customJsxSource = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
-        || (config && config.esbuild && config.esbuild.jsxImportSource);
-      if (customJsxSource && customJsxSource !== 'react') {
+      if (options.jsx === undefined && detectCustomJsxSource(config)) {
         engine.setDelegateJsx(true);
       }
     },

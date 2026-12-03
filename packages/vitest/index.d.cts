@@ -32,7 +32,7 @@ declare namespace pulsecVitest {
     transform(code: string, id: string): { code: string; map: SourceMapV3 | { mappings: '' } } | null;
   }
 
-  export { pulsecVitest as default };
+  export { pulsecVitest, pulsecVitest as default };
 }
 
 export = pulsecVitest;
