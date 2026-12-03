@@ -29,6 +29,8 @@ const PACKAGES = [
   'packages/node',
   'packages/dts',
   'packages/analyzer',
+  'packages/minifier',
+  'packages/bundler',
 ];
 
 function isAlreadyPublished(name, version) {
