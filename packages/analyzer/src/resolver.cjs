@@ -6,7 +6,7 @@ const { builtinModules } = require('node:module');
 
 const BUILTIN_SET = new Set(builtinModules);
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.d.ts', '.d.mts', '.d.cts', '.json'];
-const INDEX_BASES = DEFAULT_EXTENSIONS.map(ext => `index${ext}`);
+const RUNTIME_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
 
 const TS_EXT_REMAP = new Map([
   ['.js', ['.ts', '.tsx', '.d.ts', '.js']],
@@ -14,6 +14,85 @@ const TS_EXT_REMAP = new Map([
   ['.mjs', ['.mts', '.d.mts', '.mjs']],
   ['.cjs', ['.cts', '.d.cts', '.cjs']],
 ]);
+
+const RUNTIME_TS_EXT_REMAP = new Map([
+  ['.js', ['.ts', '.tsx', '.js']],
+  ['.jsx', ['.tsx', '.ts', '.jsx', '.js']],
+  ['.mjs', ['.mts', '.mjs']],
+  ['.cjs', ['.cts', '.cjs']],
+]);
+
+function isDeclarationFile(p) {
+  const lower = p.toLowerCase();
+  return lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts');
+}
+
+function compileGlobRegex(pattern) {
+  const raw = toPosix(pattern);
+  // Webpack/Rollup convention: only patterns without any '/' (before stripping leading './') match basename anywhere.
+  const matchBasename = !raw.includes('/');
+  const norm = raw.startsWith('./') ? raw.slice(2) : raw;
+  // Unsupported extglob patterns conservatively match (sideEffects = true).
+  if (/[!@+?]\(/.test(norm)) {
+    return { regex: /.*/, matchBasename: false };
+  }
+  let re = '^';
+  let i = 0;
+  while (i < norm.length) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 3;
+          continue;
+        }
+        re += '.*';
+        i += 2;
+        continue;
+      }
+      re += '[^/]*';
+      i++;
+    } else if (ch === '?') {
+      re += '[^/]';
+      i++;
+    } else if (ch === '[') {
+      const close = norm.indexOf(']', i + 1);
+      if (close > i + 1) {
+        let cls = norm.slice(i + 1, close);
+        if (cls.startsWith('!')) cls = '^' + cls.slice(1);
+        re += '[' + cls + ']';
+        i = close + 1;
+      } else {
+        re += '\\[';
+        i++;
+      }
+    } else if (ch === '{') {
+      const close = norm.indexOf('}', i + 1);
+      if (close > i + 1) {
+        const alts = norm.slice(i + 1, close).split(',').map(s => s.replace(/[\\^$.|+()[\]{}*?]/g, '\\$&'));
+        re += '(?:' + alts.join('|') + ')';
+        i = close + 1;
+      } else {
+        re += '\\{';
+        i++;
+      }
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      re += '\\' + ch;
+      i++;
+    } else {
+      re += ch;
+      i++;
+    }
+  }
+  re += '$';
+  return { regex: new RegExp(re), matchBasename };
+}
+
+function matchSideEffectsPattern(relPath, compiled) {
+  const target = compiled.matchBasename ? path.posix.basename(relPath) : relPath;
+  return compiled.regex.test(target);
+}
 
 function toPosix(p) {
   return p.replace(/\\/g, '/');
@@ -223,7 +302,9 @@ function matchPackageExports(exportsField, subpath, conditionSet) {
 class FastModuleResolver {
   constructor(options = {}) {
     this.fileMap = options.fileMap || null;
-    this.extensions = options.extensions || DEFAULT_EXTENSIONS;
+    this.runtimeOnly = options.runtimeOnly === true;
+    this.extensions = options.extensions || (this.runtimeOnly ? RUNTIME_EXTENSIONS : DEFAULT_EXTENSIONS);
+    this.tsExtRemap = this.runtimeOnly ? RUNTIME_TS_EXT_REMAP : TS_EXT_REMAP;
     this.indexBases = this.extensions.map(ext => `index${ext}`);
     this.importConditions = new Set(options.conditions ? [...options.conditions, 'default'] : ['import', 'module', 'node', 'default']);
     this.requireConditions = new Set(options.requireConditions ? [...options.requireConditions, 'default'] : ['require', 'node', 'default']);
@@ -241,6 +322,7 @@ class FastModuleResolver {
 
     this.dirCache = new Map();
     this.pkgCache = new Map();
+    this.sideEffectsCache = new Map();
     this.resolveCache = new Map();
     this.virtualDirs = null;
     if (this.fileMap) this._rebuildVirtualDirs();
@@ -297,6 +379,7 @@ class FastModuleResolver {
   invalidateDir(dirPath) {
     this.dirCache.delete(dirPath);
     this.pkgCache.clear();
+    this.sideEffectsCache.clear();
     this.resolveCache.clear();
     if (this.fileMap) this._rebuildVirtualDirs();
   }
@@ -312,7 +395,56 @@ class FastModuleResolver {
   clearCache() {
     this.dirCache.clear();
     this.pkgCache.clear();
+    this.sideEffectsCache.clear();
     this.resolveCache.clear();
+  }
+
+  /**
+   * Resolve `package.json` `sideEffects` metadata for a module file.
+   * Returns `true` if the module may have side effects (default), `false` if marked side-effect-free.
+   */
+  resolveSideEffects(filePath) {
+    const key = this.fileMap ? normalizeVirtualPath(filePath) : toPosix(filePath);
+    if (this.sideEffectsCache.has(key)) return this.sideEffectsCache.get(key);
+
+    let cur = this.fileMap ? path.posix.dirname(key) : path.dirname(filePath);
+    let result = true;
+    for (let depth = 0; depth < 32; depth++) {
+      const pkgPath = this.fileMap
+        ? (cur === '.' ? 'package.json' : path.posix.join(cur, 'package.json'))
+        : path.join(cur, 'package.json');
+      const pkg = this.readPackageJson(pkgPath);
+      if (pkg) {
+        if (pkg.sideEffects === false) {
+          result = false;
+        } else if (pkg.sideEffects === true || pkg.sideEffects === undefined) {
+          result = true;
+        } else if (Array.isArray(pkg.sideEffects)) {
+          const pkgRoot = this.fileMap ? cur : toPosix(cur);
+          let rel = key;
+          if (pkgRoot && pkgRoot !== '.' && key.startsWith(pkgRoot + '/')) {
+            rel = key.slice(pkgRoot.length + 1);
+          }
+          result = false;
+          for (let i = 0; i < pkg.sideEffects.length; i++) {
+            const pat = pkg.sideEffects[i];
+            if (typeof pat !== 'string') continue;
+            const compiled = compileGlobRegex(pat);
+            if (matchSideEffectsPattern(rel, compiled)) {
+              result = true;
+              break;
+            }
+          }
+        }
+        break;
+      }
+      const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+
+    this.sideEffectsCache.set(key, result);
+    return result;
   }
 
   getDirEntries(dirPath) {
@@ -388,23 +520,30 @@ class FastModuleResolver {
   }
 
   probePath(basePath) {
+    const accept = (cand) => {
+      if (this.runtimeOnly && isDeclarationFile(cand)) return null;
+      if (!this.fileExists(cand)) return null;
+      return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+    };
+
     // 1. Exact file or TS ESM extension remap (.js -> .ts/.tsx/.d.ts)
     const ext = path.extname(basePath).toLowerCase();
-    const remaps = TS_EXT_REMAP.get(ext);
+    const remaps = this.tsExtRemap.get(ext);
     if (remaps) {
       const stem = basePath.slice(0, -ext.length);
       for (let i = 0; i < remaps.length; i++) {
-        const cand = stem + remaps[i];
-        if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+        const hit = accept(stem + remaps[i]);
+        if (hit) return hit;
       }
-    } else if (this.fileExists(basePath)) {
-      return this.fileMap ? normalizeVirtualPath(basePath) : toPosix(basePath);
+    } else {
+      const hit = accept(basePath);
+      if (hit) return hit;
     }
 
     // 2. Append extensions
     for (let i = 0; i < this.extensions.length; i++) {
-      const cand = basePath + this.extensions[i];
-      if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+      const hit = accept(basePath + this.extensions[i]);
+      if (hit) return hit;
     }
 
     // 3. Directory index
@@ -413,7 +552,8 @@ class FastModuleResolver {
         const cand = this.fileMap
           ? path.posix.join(basePath, this.indexBases[i])
           : path.join(basePath, this.indexBases[i]);
-        if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+        const hit = accept(cand);
+        if (hit) return hit;
       }
     }
     return null;

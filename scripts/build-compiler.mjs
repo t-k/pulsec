@@ -153,6 +153,27 @@ try {
     '-c', 'native/compiler/analyzer.c', '-o', analyzerObj];
   const analyzerBuilt = spawnSync(compiler, analyzerArgs, { cwd: root, encoding: 'utf8' });
   if (analyzerBuilt.status !== 0) throw new Error(analyzerBuilt.stderr || analyzerBuilt.error?.message);
+  const minifierObj = resolve(scratch, 'minifier.o');
+  const minifierArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/minifier.c', '-o', minifierObj];
+  const minifierBuilt = spawnSync(compiler, minifierArgs, { cwd: root, encoding: 'utf8' });
+  if (minifierBuilt.status !== 0) throw new Error(minifierBuilt.stderr || minifierBuilt.error?.message);
+  const bundlerParseObj = resolve(scratch, 'bundler-parse.o');
+  const bundlerParseArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/bundler-parse.c', '-o', bundlerParseObj];
+  const bundlerParseBuilt = spawnSync(compiler, bundlerParseArgs, { cwd: root, encoding: 'utf8' });
+  if (bundlerParseBuilt.status !== 0) throw new Error(bundlerParseBuilt.stderr || bundlerParseBuilt.error?.message);
+  const bundlerObj = resolve(scratch, 'bundler.o');
+  const bundlerArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
+    '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
+    ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
+    '-c', 'native/compiler/bundler.c', '-o', bundlerObj];
+  const bundlerBuilt = spawnSync(compiler, bundlerArgs, { cwd: root, encoding: 'utf8' });
+  if (bundlerBuilt.status !== 0) throw new Error(bundlerBuilt.stderr || bundlerBuilt.error?.message);
   // Build the F*/Pulse Translation Validator strictly unpatched (no coldSource/simdSource rewriting).
   const validatorObj = resolve(scratch, 'validator.o');
   const validatorArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
@@ -161,7 +182,7 @@ try {
   const validatorBuilt = spawnSync(compiler, validatorArgs, { cwd: root, encoding: 'utf8' });
   if (validatorBuilt.status !== 0) throw new Error(validatorBuilt.stderr || validatorBuilt.error?.message);
   const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
-  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, validatorObj, ...pthreadFlag];
+  const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, minifierObj, bundlerParseObj, bundlerObj, validatorObj, ...pthreadFlag];
   const moduleFlags = [
     ...(checked.status === 0 ? ['-DTMT_V8_VALIDATOR', ...auditFlags, validator] : []),
     ...napiModuleFlags,

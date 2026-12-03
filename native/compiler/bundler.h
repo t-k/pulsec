@@ -1,0 +1,90 @@
+#ifndef TMT_COMPILER_BUNDLER_H
+#define TMT_COMPILER_BUNDLER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "minifier.h"
+
+/*
+ * Ultra-fast native C11 + SIMD JavaScript/TypeScript bundler core.
+ * Single N-API call end-to-end: parallel resolution & disk/virtual I/O,
+ * parallel TS/TSX fast-strip, zero-AST scope/statement extraction,
+ * O(V+E) Tree Shaking, Code Splitting, Scope Hoisting, CJS Interop,
+ * parallel module emit, and zero-copy inline minification.
+ */
+
+typedef enum {
+  TMT_BND_FMT_ESM  = 0,
+  TMT_BND_FMT_CJS  = 1,
+  TMT_BND_FMT_IIFE = 2,
+} tmt_bnd_format_t;
+
+enum {
+  TMT_BND_OPT_TREESHAKE      = 1U << 0,
+  TMT_BND_OPT_MINIFY         = 1U << 1,
+  TMT_BND_OPT_SPLITTING      = 1U << 2,
+  TMT_BND_OPT_SOURCEMAP      = 1U << 3,
+  TMT_BND_OPT_KEEP_NAMES     = 1U << 4,
+  TMT_BND_OPT_KEEP_LEGAL     = 1U << 5,
+  TMT_BND_OPT_RESOLVE_NM     = 1U << 6, /* resolve node_modules */
+  TMT_BND_OPT_HMR_RUNTIME    = 1U << 7, /* emit HMR-capable module registry */
+};
+
+typedef struct {
+  const char *path;
+  uint32_t path_len;
+  const uint8_t *data;
+  uint32_t data_len;
+} tmt_bnd_vfile_t;
+
+typedef struct {
+  const char *const *entries;
+  uint32_t entry_count;
+  const char *cwd;
+  const tmt_bnd_vfile_t *vfiles;
+  uint32_t vfile_count;
+  const char *const *externals;
+  uint32_t external_count;
+  const tmt_min_define_t *defines;
+  uint32_t define_count;
+  const char *global_name;
+  tmt_bnd_format_t format;
+  uint32_t flags;
+  uint32_t concurrency;
+} tmt_bnd_options_t;
+
+typedef struct {
+  char *file_name;
+  char *entry_point; /* NULL for shared/dynamic chunks */
+  uint8_t *code;
+  size_t code_len;
+  uint8_t *map;      /* NULL if sourcemap disabled */
+  size_t map_len;
+  bool is_entry;
+  bool is_dynamic_entry;
+  char **imports;    /* chunk filenames imported by this chunk */
+  uint32_t import_count;
+  char **exports;    /* exported symbol names */
+  uint32_t export_count;
+} tmt_bnd_chunk_t;
+
+typedef struct {
+  tmt_bnd_chunk_t *chunks;
+  uint32_t chunk_count;
+  char *error_message; /* non-NULL on error */
+  uint32_t total_modules;
+  uint32_t live_modules;
+} tmt_bnd_result_t;
+
+void tmt_bnd_result_init(tmt_bnd_result_t *res);
+void tmt_bnd_result_free(tmt_bnd_result_t *res);
+
+/*
+ * Execute a full native bundle build.
+ * Returns true on success, false on error (details in `out->error_message`).
+ */
+bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out);
+
+#endif

@@ -55,6 +55,7 @@ const REC_FLAG = {
   META_FILENAME: 1 << 16,
   HAS_ATTRS: 1 << 17,
   STRING_NAME: 1 << 18,
+  META_HOT: 1 << 19,
 };
 
 const DECL_KIND = [
@@ -87,6 +88,7 @@ const MOD_FLAG = {
   META_FILENAME: 1 << 9,
   HAS_TOP_LEVEL_IMPORT: 1 << 10,
   SIDE_EFFECT_UNKNOWN: 1 << 11,
+  META_HOT: 1 << 12,
 };
 
 function analyzeModuleRaw(source, opts = OPT_CJS) {

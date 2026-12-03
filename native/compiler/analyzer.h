@@ -49,6 +49,7 @@ enum {
   TMT_AN_FLAG_META_FILENAME   = 1U << 16, /* import.meta.filename */
   TMT_AN_FLAG_HAS_ATTRS       = 1U << 17, /* with { ... } / assert { ... } */
   TMT_AN_FLAG_STRING_NAME     = 1U << 18, /* string-literal import/export name */
+  TMT_AN_FLAG_META_HOT        = 1U << 19, /* import.meta.hot */
 };
 
 /* Export declaration kinds (stored in word[7] of TMT_AN_REC_EXPORT). */
@@ -83,6 +84,7 @@ enum {
   TMT_AN_MOD_META_FILENAME    = 1U << 9,
   TMT_AN_MOD_HAS_TOP_LEVEL_IMPORT = 1U << 10,
   TMT_AN_MOD_SIDE_EFFECT_UNKNOWN  = 1U << 11,
+  TMT_AN_MOD_META_HOT             = 1U << 12,
 };
 
 /* Analysis input flags. */

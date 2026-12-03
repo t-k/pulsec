@@ -1,0 +1,302 @@
+#ifndef TMT_COMPILER_BUNDLER_INTERNAL_H
+#define TMT_COMPILER_BUNDLER_INTERNAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bundler.h"
+#include "fast-strip.h"
+#include "minifier.h"
+#include "pal.h"
+
+/* -------------------------------------------------------------------------
+ * Hashing & Safe Buffer / Vector Utilities
+ * ------------------------------------------------------------------------- */
+
+static inline uint64_t bnd_fnv1a(const uint8_t *p, size_t n) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h ? h : 1ULL;
+}
+
+static inline uint64_t bnd_fnv1a_cstr(const char *s) {
+  return bnd_fnv1a((const uint8_t *)s, strlen(s));
+}
+
+typedef struct {
+  uint64_t *keys;
+  uint32_t count;
+  uint32_t cap;
+} bnd_u64_set_t;
+
+static inline void bnd_u64_set_free(bnd_u64_set_t *s) {
+  free(s->keys);
+  s->keys = NULL;
+  s->count = 0;
+  s->cap = 0;
+}
+
+#ifndef BND_SET_INIT_CAP
+#define BND_SET_INIT_CAP 64U
+#endif
+
+static inline uint32_t bnd_next_ht_cap(uint32_t cur_cap)
+  _requires(cur_cap <= 0x40000000U)
+  _ensures(return >= 64U && return >= cur_cap)
+{
+  if (cur_cap < 32U) return 64U;
+  return cur_cap * 2U;
+}
+
+static inline uint32_t bnd_bitset_words(uint32_t root_count)
+  _requires(root_count <= 0xFFFFFFC0U)
+  _ensures(return >= 1U && (uint64_t)return * 64ULL >= (uint64_t)root_count)
+{
+  if (root_count == 0) return 1U;
+  return (root_count + 63U) / 64U;
+}
+
+static inline bool bnd_u64_set_grow(bnd_u64_set_t *s) {
+  if (s->cap > 0x40000000U) return false;
+#if BND_SET_INIT_CAP != 64U
+  uint32_t ncap = (s->cap == 0) ? BND_SET_INIT_CAP : (s->cap * 2U);
+#else
+  uint32_t ncap = bnd_next_ht_cap(s->cap);
+#endif
+  if ((size_t)ncap > SIZE_MAX / sizeof(uint64_t)) return false;
+  uint64_t *nk = (uint64_t *)calloc(ncap, sizeof(uint64_t));
+  if (!nk) return false;
+  uint32_t mask = ncap - 1U;
+  for (uint32_t i = 0; i < s->cap; i++) {
+    uint64_t k = s->keys[i];
+    if (!k) continue;
+    uint32_t idx = (uint32_t)k & mask;
+    for (uint32_t probe = 0; probe < ncap; probe++) {
+      if (!nk[idx]) { nk[idx] = k; break; }
+      idx = (idx + 1U) & mask;
+    }
+  }
+  free(s->keys);
+  s->keys = nk;
+  s->cap = ncap;
+  return true;
+}
+
+static inline bool bnd_u64_set_add(bnd_u64_set_t *s, uint64_t h) {
+  if (!h) h = 1ULL;
+  if (s->count * 2U >= s->cap) {
+    if (!bnd_u64_set_grow(s)) return false;
+  }
+  uint32_t mask = s->cap - 1U;
+  uint32_t idx = (uint32_t)h & mask;
+  for (uint32_t probe = 0; probe < s->cap; probe++) {
+    uint64_t cur = s->keys[idx];
+    if (cur == h) return true;
+    if (!cur) {
+      s->keys[idx] = h;
+      s->count++;
+      return true;
+    }
+    idx = (idx + 1U) & mask;
+  }
+  return false;
+}
+
+static inline bool bnd_u64_set_has(const bnd_u64_set_t *s, uint64_t h) {
+  if (!s->keys || !s->cap) return false;
+  if (!h) h = 1ULL;
+  uint32_t mask = s->cap - 1U;
+  uint32_t idx = (uint32_t)h & mask;
+  for (uint32_t probe = 0; probe < s->cap; probe++) {
+    uint64_t cur = s->keys[idx];
+    if (cur == h) return true;
+    if (!cur) return false;
+    idx = (idx + 1U) & mask;
+  }
+  return false;
+}
+
+/* -------------------------------------------------------------------------
+ * Module Intermediate Representation (Zero Full-AST, Flat Arrays)
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+  BND_REQ_IMPORT = 1,
+  BND_REQ_REEXPORT = 2,
+  BND_REQ_DYNAMIC_IMPORT = 3,
+  BND_REQ_REQUIRE = 4,
+} bnd_req_kind_t;
+
+typedef struct {
+  bnd_req_kind_t kind;
+  char *specifier;
+  uint32_t start;          /* statement or expression byte offset in `js` */
+  uint32_t end;
+  uint32_t spec_start;     /* string literal quote-inclusive start */
+  uint32_t spec_end;
+  int32_t target_mod;      /* resolved module index, or -1 if external/unresolved */
+  bool is_external;
+  bool is_star_reexport;   /* export * from '...' */
+  char *ns_alias;          /* export * as ns from '...' (or NULL) */
+} bnd_req_t;
+
+typedef struct {
+  char *local_name;        /* local identifier in this module */
+  uint64_t local_hash;     /* precomputed FNV-1a hash for O(1) fast reject */
+  uint32_t local_len;
+  char *imported_name;     /* "default", "*", or named export */
+  uint32_t req_idx;        /* index into `reqs[]` */
+  bool is_namespace;
+  bool is_default;
+  /* Linked target (resolved during Stage 2): */
+  int32_t origin_mod;      /* defining module index, or -1 if external/CJS */
+  int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */
+  char *origin_export_name;
+} bnd_import_binding_t;
+
+typedef enum {
+  BND_DECL_VAR = 1,
+  BND_DECL_LET = 2,
+  BND_DECL_CONST = 3,
+  BND_DECL_FUNCTION = 4,
+  BND_DECL_CLASS = 5,
+  BND_DECL_DEFAULT_EXPR = 6,
+} bnd_decl_kind_t;
+
+typedef struct {
+  char *name;              /* original top-level identifier (or synthetic default name) */
+  uint64_t name_hash;
+  bnd_decl_kind_t kind;
+  uint32_t stmt_idx;       /* owning top-level statement index */
+  uint32_t name_start;     /* byte offset of declaration name in `js` (or UINT32_MAX) */
+  uint32_t name_len;
+  char *canonical_name;    /* final scope-hoisted name (assigned in Stage 5) */
+  bool is_exported;
+} bnd_decl_t;
+
+typedef struct {
+  char *exported_name;     /* "default" or named export */
+  char *local_name;        /* local binding name (NULL if re-export) */
+  int32_t decl_idx;        /* index into `decls[]`, or -1 if re-export/import-export */
+  int32_t reexport_req;    /* index into `reqs[]` if re-export, else -1 */
+  char *reexport_imported; /* imported name in re-export source */
+  bool is_default;
+} bnd_export_t;
+
+typedef enum {
+  BND_STMT_IMPORT = 1,
+  BND_STMT_EXPORT_DECL = 2,
+  BND_STMT_EXPORT_DEFAULT = 3,
+  BND_STMT_EXPORT_LIST = 4,
+  BND_STMT_REEXPORT = 5,
+  BND_STMT_DECL = 6,
+  BND_STMT_OTHER = 7,
+} bnd_stmt_kind_t;
+
+typedef struct {
+  bnd_stmt_kind_t kind;
+  uint32_t start;          /* byte start in `js` */
+  uint32_t end;            /* byte end in `js` */
+  uint32_t strip_prefix_end; /* for `export const x = 1`, byte offset right after `export ` */
+  uint32_t default_expr_start; /* for `export default <expr>`, start of `<expr>` */
+  bool has_side_effect;
+  bool is_default_fn_or_class;
+  bool is_anon_default_fn; /* `export default function() {}` -> hoistable named function */
+  bool is_external_import; /* `import ... from 'external'` -> keep in output */
+  bool is_live;            /* marked by Tree Shaking (Stage 3) */
+  /* Indices of top-level identifiers referenced by this statement (for DCE propagation): */
+  uint32_t *ref_decls;     /* local decl indices referenced */
+  uint32_t ref_decl_count;
+  uint32_t *ref_imports;   /* local import binding indices referenced */
+  uint32_t ref_import_count;
+} bnd_stmt_t;
+
+enum {
+  BND_REF_SHORTHAND  = 1U << 0, /* `{ y }` -> `{ y: renamed }` */
+  BND_REF_NS_CALL    = 1U << 1, /* `ns.f()` -> preserve `this` */
+  BND_REF_IS_IMPORT  = 1U << 2, /* refers to `imports[target_idx]` instead of `decls[target_idx]` */
+};
+
+typedef struct {
+  uint32_t start;          /* byte offset in `js` */
+  uint32_t len;
+  uint32_t stmt_idx;       /* owning top-level statement */
+  uint32_t target_idx;     /* index into `decls[]` or `imports[]` */
+  uint32_t flags;
+} bnd_ref_t;
+
+typedef struct {
+  uint32_t id;             /* deterministic module index */
+  char *path;              /* normalized canonical path */
+  uint8_t *raw_src;        /* original loaded source (UTF-8) */
+  uint32_t raw_len;
+  uint8_t *js;             /* immutable owned JS after TS/TSX strip (NEVER points to worker scratch!) */
+  uint32_t js_len;
+  bool is_cjs;             /* uses free `require`, `module.exports`, or `exports.*` */
+  bool is_json;
+  bool has_esm;
+  bool has_eval_or_with;
+  bool side_effects;       /* from package.json sideEffects (default true) */
+  bool eval_live;          /* module evaluation required (Stage 3) */
+  bool any_live;           /* at least one stmt or eval is live */
+  bool parse_failed;
+  char *parse_error;
+
+  /* Original-order static/dynamic/require module requests (Astra Must Fix #2) */
+  bnd_req_t *reqs;
+  uint32_t req_count;
+  uint32_t req_cap;
+
+  bnd_import_binding_t *imports;
+  uint32_t import_count;
+  uint32_t import_cap;
+
+  bnd_decl_t *decls;
+  uint32_t decl_count;
+  uint32_t decl_cap;
+
+  bnd_export_t *exports;
+  uint32_t export_count;
+  uint32_t export_cap;
+
+  bnd_stmt_t *stmts;
+  uint32_t stmt_count;
+  uint32_t stmt_cap;
+
+  bnd_ref_t *refs;
+  uint32_t ref_count;
+  uint32_t ref_cap;
+
+  /* All local/parameter and unbound global name hashes in this module (Astra Must Fix #3) */
+  bnd_u64_set_t inner_and_global_names;
+
+  /* Emitted module bytes (populated in parallel in Stage 5) */
+  tmt_min_buf_t emitted;
+  bool emit_failed;
+  int32_t chunk_id;        /* assigned chunk index in Stage 4 */
+} bnd_mod_t;
+
+/* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */
+bool bnd_parse_and_strip_module(bnd_mod_t *m);
+void bnd_mod_free(bnd_mod_t *m);
+
+/* Helper: duplicate substring as NUL-terminated C string. */
+static inline char *bnd_strndup(const char *s, size_t n) {
+  char *out = (char *)malloc(n + 1U);
+  if (!out) return NULL;
+  if (n > 0) memcpy(out, s, n);
+  out[n] = '\0';
+  return out;
+}
+
+static inline char *bnd_strdup(const char *s) {
+  return s ? bnd_strndup(s, strlen(s)) : NULL;
+}
+
+#endif

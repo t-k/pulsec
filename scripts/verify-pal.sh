@@ -66,4 +66,11 @@ verify_kernel "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_
 # 4. fast-strip.c: overflow-free buffer growth & newline-preserving ASCII erasure
 verify_kernel "fast-strip.c" "native/compiler/fast-strip.c" fs_next_buf_cap fs_blank_ascii_range
 
-echo "All 4 C-with-PAL kernels verified successfully (unbounded F*/Pulse memory-safety & functional-contract proofs)."
+# 5. minifier.c: overflow-free output buffer growth contract
+verify_kernel "minifier.c" "native/compiler/minifier.c" min_next_buf_cap
+
+# 6. bundler-internal.h: hash table growth & arbitrary-width chunk bitset word count
+printf '#include "bundler-internal.h"\n' > "$scratch/bundler_pal.c"
+verify_kernel "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words
+
+echo "All 6 C-with-PAL kernels verified successfully (unbounded F*/Pulse memory-safety & functional-contract proofs)."

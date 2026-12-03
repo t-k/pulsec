@@ -92,6 +92,118 @@ function unescapeJsString(s) {
   return out;
 }
 
+function skipWsAndComments(text, pos) {
+  const n = text.length;
+  while (pos < n) {
+    const ch = text.charCodeAt(pos);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xFEFF || ch === 0x00A0) {
+      pos++;
+      continue;
+    }
+    if (ch === 47 && pos + 1 < n) { // '/'
+      const next = text.charCodeAt(pos + 1);
+      if (next === 47) { // '//'
+        pos += 2;
+        while (pos < n && text.charCodeAt(pos) !== 10 && text.charCodeAt(pos) !== 13) pos++;
+        continue;
+      }
+      if (next === 42) { // '/*'
+        pos += 2;
+        while (pos + 1 < n && !(text.charCodeAt(pos) === 42 && text.charCodeAt(pos + 1) === 47)) pos++;
+        pos = pos + 1 < n ? pos + 2 : n;
+        continue;
+      }
+    }
+    break;
+  }
+  return pos;
+}
+
+function scanQuotedString(text, pos) {
+  const n = text.length;
+  if (pos >= n) return null;
+  const quote = text[pos];
+  if (quote !== '\'' && quote !== '"') return null;
+  let i = pos + 1;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\\') {
+      i += 2;
+      continue;
+    }
+    if (c === quote) {
+      return { value: unescapeJsString(text.slice(pos + 1, i)), next: i + 1 };
+    }
+    if (c === '\n' || c === '\r') return null;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Parse `import.meta.hot.accept(...)` starting strictly at native-verified `import.meta.hot`
+ * entry offsets (never scanning comments or string literals).
+ */
+function extractHmrAcceptSpecifiers(entries, isStr, source, buf) {
+  const info = { selfAccept: false, acceptedSpecifiers: [] };
+  if (!entries || entries.length === 0) return info;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.property !== 'hot') continue;
+    // Slice a bounded UTF-8 window starting at `entry.end` (UTF-16 for string, UTF-8 byte offset for Buffer).
+    const tail = isStr
+      ? source.slice(entry.end, Math.min(source.length, entry.end + 4096))
+      : buf.toString('utf8', entry.end, Math.min(buf.byteLength, entry.end + 4096));
+
+    let p = skipWsAndComments(tail, 0);
+    // Optional chaining `?.` or `.`
+    if (tail[p] === '?' && tail[p + 1] === '.') p += 2;
+    else if (tail[p] === '.') p += 1;
+    else continue;
+
+    p = skipWsAndComments(tail, p);
+    if (!tail.startsWith('accept', p)) continue;
+    const afterIdent = tail.charCodeAt(p + 6);
+    if ((afterIdent >= 65 && afterIdent <= 90) || (afterIdent >= 97 && afterIdent <= 122) ||
+        (afterIdent >= 48 && afterIdent <= 57) || afterIdent === 95 || afterIdent === 36) {
+      continue;
+    }
+    p = skipWsAndComments(tail, p + 6);
+    if (tail[p] !== '(') continue;
+    p = skipWsAndComments(tail, p + 1);
+    if (p >= tail.length) continue;
+
+    if (tail[p] === ')') {
+      info.selfAccept = true;
+      continue;
+    }
+    if (tail[p] === '\'' || tail[p] === '"') {
+      const s = scanQuotedString(tail, p);
+      if (s) info.acceptedSpecifiers.push(s.value);
+      continue;
+    }
+    if (tail[p] === '[') {
+      p = skipWsAndComments(tail, p + 1);
+      while (p < tail.length && tail[p] !== ']') {
+        const s = scanQuotedString(tail, p);
+        if (!s) break;
+        info.acceptedSpecifiers.push(s.value);
+        p = skipWsAndComments(tail, s.next);
+        if (tail[p] === ',') {
+          p = skipWsAndComments(tail, p + 1);
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    // Callback or other first argument -> self-accepting: `import.meta.hot.accept((mod) => ...)`
+    info.selfAccept = true;
+  }
+  return info;
+}
+
 /**
  * Decode a flat Uint32Array produced by `analyzeModuleRaw` into a structured `ModuleAnalysis`.
  */
@@ -311,6 +423,10 @@ function decodeRawAnalysis(raw, source) {
   const isUnknownEffect = !isPure && (
     supportsStrictSideEffect ? (mflags & MOD_FLAG.SIDE_EFFECT_UNKNOWN) !== 0 : rawFree
   );
+  const usesHot = typeof MOD_FLAG.META_HOT === 'number' && (mflags & MOD_FLAG.META_HOT) !== 0;
+  const hmrAccept = usesHot
+    ? extractHmrAcceptSpecifiers(importMetaEntries, isStr, source, buf)
+    : { selfAccept: false, acceptedSpecifiers: [] };
   const sideEffectStatus = isPure ? 'pure' : (isUnknownEffect ? 'unknown' : 'effectful');
 
   return {
@@ -326,6 +442,8 @@ function decodeRawAnalysis(raw, source) {
       usesResolve: (mflags & MOD_FLAG.META_RESOLVE) !== 0,
       usesDirname: (mflags & MOD_FLAG.META_DIRNAME) !== 0,
       usesFilename: (mflags & MOD_FLAG.META_FILENAME) !== 0,
+      usesHot,
+      hmrAccept,
       entries: importMetaEntries,
     },
     moduleFormat,

@@ -1,0 +1,111 @@
+export type BundleFormat = 'esm' | 'cjs' | 'iife';
+
+export interface BundleOptions {
+  entry?: string;
+  entries?: string[];
+  cwd?: string;
+  files?: Record<string, string | Uint8Array>;
+  format?: BundleFormat;
+  globalName?: string;
+  external?: string[];
+  define?: Record<string, string>;
+  treeshake?: boolean;
+  minify?: boolean;
+  splitting?: boolean;
+  sourceMap?: boolean;
+  sourcemap?: boolean;
+  keepNames?: boolean;
+  keepLegalComments?: boolean;
+  legalComments?: 'none' | 'inline';
+  resolveNodeModules?: boolean;
+  hmr?: boolean;
+  concurrency?: number;
+  write?: boolean;
+  outDir?: string;
+}
+
+export interface BundleChunk {
+  fileName: string;
+  entryPoint: string | null;
+  code: string;
+  map: string | null;
+  isEntry: boolean;
+  isDynamicEntry: boolean;
+}
+
+export interface BundleResult {
+  code: string;
+  map: string | null;
+  chunks: BundleChunk[];
+  totalModules: number;
+  liveModules: number;
+}
+
+export interface HmrModuleUpdate {
+  id: string;
+  code: string;
+  factory?: (exports: Record<string, unknown>, require: (id: string) => unknown, hot: unknown) => void;
+}
+
+export interface HmrPatch {
+  type: 'update' | 'full-reload';
+  baseEpoch: number;
+  epoch: number;
+  boundaries: Array<{ file: string; acceptedTargets: string[] }>;
+  affectedModules: string[];
+  unacceptedPaths: string[][];
+  updates: HmrModuleUpdate[];
+  reason?: string;
+}
+
+export interface BundlerContext {
+  readonly epoch: number;
+  readonly graph: unknown;
+  build(): BundleResult & { epoch: number };
+  update(changedFiles: string | string[], opts?: { files?: Record<string, string | Uint8Array | null> }): HmrPatch;
+  rebuild(changedFiles?: string | string[], opts?: { files?: Record<string, string | Uint8Array | null> }): BundleResult & { epoch: number };
+  dispose(): void;
+}
+
+export interface HmrRuntime {
+  readonly epoch: number;
+  register(id: string, factory: (exports: Record<string, unknown>, require: (id: string) => unknown, hot: unknown) => void): void;
+  require(id: string): Record<string, unknown>;
+  applyPatch(patch: HmrPatch): { applied: boolean; action: 'updated' | 'full-reload'; epoch: number; reason?: string; reEvaluated?: string[] };
+  getExports(id: string): Record<string, unknown> | undefined;
+}
+
+export interface DevServerOptions extends BundleOptions {
+  host?: string;
+  port?: number;
+}
+
+export interface DevServer {
+  readonly bundler: BundlerContext;
+  readonly server: unknown;
+  notifyChange(changedFiles: string | string[], opts?: { files?: Record<string, string | Uint8Array | null> }): HmrPatch;
+  listen(): Promise<{ host: string; port: number }>;
+  close(): Promise<void>;
+}
+
+export declare function bundle(options: BundleOptions): BundleResult;
+export declare function createBundler(options: BundleOptions): BundlerContext;
+export declare function createHmrRuntime(initialEpoch?: number): HmrRuntime;
+export declare function createDevServer(options: DevServerOptions): DevServer;
+
+export declare const FORMAT: {
+  readonly ESM: number;
+  readonly CJS: number;
+  readonly IIFE: number;
+};
+
+export declare const FLAG: {
+  readonly TREESHAKE: number;
+  readonly MINIFY: number;
+  readonly SPLITTING: number;
+  readonly SOURCEMAP: number;
+  readonly KEEP_NAMES: number;
+  readonly KEEP_LEGAL: number;
+  readonly RESOLVE_NM: number;
+  readonly HMR_RUNTIME: number;
+};

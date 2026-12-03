@@ -1,0 +1,6 @@
+Format	Splitting	Treeshake	Minify	SourceMap	GraphShape
+esm	false	true	false	false	linear
+esm	false	true	true	true	diamond
+esm	true	true	true	true	dynamic_import
+cjs	false	true	true	false	cjs_interop
+iife	false	true	true	false	linear

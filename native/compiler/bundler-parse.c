@@ -1,0 +1,1448 @@
+#include "bundler-internal.h"
+
+#include <ctype.h>
+#include <stdio.h>
+
+/* -------------------------------------------------------------------------
+ * Memory cleanup for bnd_mod_t
+ * ------------------------------------------------------------------------- */
+
+void bnd_mod_free(bnd_mod_t *m) {
+  if (!m) return;
+  free(m->path);
+  free(m->raw_src);
+  free(m->js);
+  free(m->parse_error);
+  for (uint32_t i = 0; i < m->req_count; i++) {
+    free(m->reqs[i].specifier);
+    free(m->reqs[i].ns_alias);
+  }
+  free(m->reqs);
+  for (uint32_t i = 0; i < m->import_count; i++) {
+    free(m->imports[i].local_name);
+    free(m->imports[i].imported_name);
+    free(m->imports[i].origin_export_name);
+  }
+  free(m->imports);
+  for (uint32_t i = 0; i < m->decl_count; i++) {
+    free(m->decls[i].name);
+    free(m->decls[i].canonical_name);
+  }
+  free(m->decls);
+  for (uint32_t i = 0; i < m->export_count; i++) {
+    free(m->exports[i].exported_name);
+    free(m->exports[i].local_name);
+    free(m->exports[i].reexport_imported);
+  }
+  free(m->exports);
+  for (uint32_t i = 0; i < m->stmt_count; i++) {
+    free(m->stmts[i].ref_decls);
+    free(m->stmts[i].ref_imports);
+  }
+  free(m->stmts);
+  free(m->refs);
+  bnd_u64_set_free(&m->inner_and_global_names);
+  tmt_min_buf_free(&m->emitted);
+  memset(m, 0, sizeof(*m));
+}
+
+/* -------------------------------------------------------------------------
+ * Dynamic push helpers for module IR arrays
+ * ------------------------------------------------------------------------- */
+
+#define BND_PUSH_VEC(arr, count, cap, elem_t, out_ptr)                       \
+  do {                                                                       \
+    if ((count) >= (cap)) {                                                  \
+      uint32_t _nc = (cap) ? (cap) * 2U : 16U;                               \
+      if (_nc < (cap) || (size_t)_nc > SIZE_MAX / sizeof(elem_t)) return -1; \
+      elem_t *_na = (elem_t *)realloc((arr), (size_t)_nc * sizeof(elem_t));  \
+      if (!_na) return -1;                                                   \
+      (arr) = _na;                                                           \
+      (cap) = _nc;                                                           \
+    }                                                                        \
+    (out_ptr) = &(arr)[(count)++];                                           \
+    memset((out_ptr), 0, sizeof(elem_t));                                    \
+  } while (0)
+
+static int32_t mod_add_req(bnd_mod_t *m, bnd_req_kind_t kind, const char *spec,
+                           uint32_t start, uint32_t end, uint32_t spec_start, uint32_t spec_end) {
+  bnd_req_t *r;
+  BND_PUSH_VEC(m->reqs, m->req_count, m->req_cap, bnd_req_t, r);
+  r->kind = kind;
+  r->specifier = bnd_strdup(spec);
+  r->start = start;
+  r->end = end;
+  r->spec_start = spec_start;
+  r->spec_end = spec_end;
+  r->target_mod = -1;
+  return (int32_t)(m->req_count - 1U);
+}
+
+static int32_t mod_add_import(bnd_mod_t *m, const char *local, const char *imported,
+                              uint32_t req_idx, bool is_ns, bool is_def) {
+  bnd_import_binding_t *b;
+  BND_PUSH_VEC(m->imports, m->import_count, m->import_cap, bnd_import_binding_t, b);
+  b->local_name = bnd_strdup(local);
+  b->local_len = (uint32_t)strlen(local);
+  b->local_hash = bnd_fnv1a((const uint8_t *)local, b->local_len);
+  b->imported_name = bnd_strdup(imported);
+  b->req_idx = req_idx;
+  b->is_namespace = is_ns;
+  b->is_default = is_def;
+  b->origin_mod = -1;
+  b->origin_decl_sym = -1;
+  return (int32_t)(m->import_count - 1U);
+}
+
+static int32_t mod_add_decl(bnd_mod_t *m, const char *name, bnd_decl_kind_t kind,
+                            uint32_t stmt_idx, uint32_t name_start, uint32_t name_len, bool exported) {
+  bnd_decl_t *d;
+  BND_PUSH_VEC(m->decls, m->decl_count, m->decl_cap, bnd_decl_t, d);
+  d->name = bnd_strdup(name);
+  d->name_hash = bnd_fnv1a_cstr(name);
+  d->kind = kind;
+  d->stmt_idx = stmt_idx;
+  d->name_start = name_start;
+  d->name_len = name_len;
+  d->is_exported = exported;
+  return (int32_t)(m->decl_count - 1U);
+}
+
+static int32_t mod_add_export(bnd_mod_t *m, const char *exported_name, const char *local_name,
+                              int32_t decl_idx, int32_t reexport_req, const char *reexport_imported,
+                              bool is_default) {
+  bnd_export_t *e;
+  BND_PUSH_VEC(m->exports, m->export_count, m->export_cap, bnd_export_t, e);
+  e->exported_name = bnd_strdup(exported_name);
+  e->local_name = local_name ? bnd_strdup(local_name) : NULL;
+  e->decl_idx = decl_idx;
+  e->reexport_req = reexport_req;
+  e->reexport_imported = reexport_imported ? bnd_strdup(reexport_imported) : NULL;
+  e->is_default = is_default;
+  return (int32_t)(m->export_count - 1U);
+}
+
+static int32_t mod_add_stmt(bnd_mod_t *m, bnd_stmt_kind_t kind, uint32_t start, uint32_t end,
+                            bool has_side_effect) {
+  bnd_stmt_t *s;
+  BND_PUSH_VEC(m->stmts, m->stmt_count, m->stmt_cap, bnd_stmt_t, s);
+  s->kind = kind;
+  s->start = start;
+  s->end = end;
+  s->has_side_effect = has_side_effect;
+  return (int32_t)(m->stmt_count - 1U);
+}
+
+static int32_t mod_add_ref(bnd_mod_t *m, uint32_t start, uint32_t len, uint32_t stmt_idx,
+                           uint32_t target_idx, uint32_t flags) {
+  bnd_ref_t *r;
+  BND_PUSH_VEC(m->refs, m->ref_count, m->ref_cap, bnd_ref_t, r);
+  r->start = start;
+  r->len = len;
+  r->stmt_idx = stmt_idx;
+  r->target_idx = target_idx;
+  r->flags = flags;
+  return (int32_t)(m->ref_count - 1U);
+}
+
+static void stmt_add_ref_decl(bnd_stmt_t *st, uint32_t decl_idx) {
+  for (uint32_t i = 0; i < st->ref_decl_count; i++) {
+    if (st->ref_decls[i] == decl_idx) return;
+  }
+  uint32_t *na = (uint32_t *)realloc(st->ref_decls, (size_t)(st->ref_decl_count + 1U) * sizeof(uint32_t));
+  if (!na) return;
+  st->ref_decls = na;
+  st->ref_decls[st->ref_decl_count++] = decl_idx;
+}
+
+static void stmt_add_ref_import(bnd_stmt_t *st, uint32_t imp_idx) {
+  for (uint32_t i = 0; i < st->ref_import_count; i++) {
+    if (st->ref_imports[i] == imp_idx) return;
+  }
+  uint32_t *na = (uint32_t *)realloc(st->ref_imports, (size_t)(st->ref_import_count + 1U) * sizeof(uint32_t));
+  if (!na) return;
+  st->ref_imports = na;
+  st->ref_imports[st->ref_import_count++] = imp_idx;
+}
+
+/* -------------------------------------------------------------------------
+ * Extension check & TS/TSX fast-strip into an immutable module-owned buffer
+ * ------------------------------------------------------------------------- */
+
+static bool ends_with_ci(const char *s, const char *suf) {
+  size_t sl = strlen(s);
+  size_t fl = strlen(suf);
+  if (sl < fl) return false;
+  for (size_t i = 0; i < fl; i++) {
+    if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i])) return false;
+  }
+  return true;
+}
+
+static bool strip_to_owned_js(bnd_mod_t *m) {
+  if (ends_with_ci(m->path, ".json")) {
+    m->is_json = true;
+    m->has_esm = true;
+    const char *prefix = "export default ";
+    size_t plen = strlen(prefix);
+    size_t total = plen + (size_t)m->raw_len + 2U;
+    uint8_t *buf = (uint8_t *)malloc(total + 1U);
+    if (!buf) return false;
+    memcpy(buf, prefix, plen);
+    if (m->raw_len > 0) memcpy(buf + plen, m->raw_src, m->raw_len);
+    buf[plen + m->raw_len] = ';';
+    buf[plen + m->raw_len + 1U] = '\n';
+    buf[total] = '\0';
+    m->js = buf;
+    m->js_len = (uint32_t)total;
+    return true;
+  }
+
+  bool is_tsx = ends_with_ci(m->path, ".tsx") || ends_with_ci(m->path, ".jsx");
+  bool is_ts = is_tsx || ends_with_ci(m->path, ".ts") || ends_with_ci(m->path, ".mts") || ends_with_ci(m->path, ".cts");
+
+  if (!is_ts || m->raw_len == 0) {
+    /* Pure JS: take an immutable owned copy of raw_src */
+    uint8_t *copy = (uint8_t *)malloc((size_t)m->raw_len + 1U);
+    if (!copy) return false;
+    if (m->raw_len > 0) memcpy(copy, m->raw_src, m->raw_len);
+    copy[m->raw_len] = '\0';
+    m->js = copy;
+    m->js_len = m->raw_len;
+    return true;
+  }
+
+  /* Run fast-strip into local worker scratch and copy out to immutable `m->js` (Astra Must Fix #1). */
+  size_t scratch_cap = (size_t)m->raw_len + 64U;
+  char *out_buf = (char *)malloc(scratch_cap);
+  if (!out_buf) return false;
+
+  fs_lower_buf_t lower_buf;
+  memset(&lower_buf, 0, sizeof(lower_buf));
+  size_t out_len = 0;
+  bool edited = false;
+
+  char *emitted = is_tsx
+    ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
+    : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
+
+  if (emitted && !lower_buf.failed) {
+    uint8_t *owned = (uint8_t *)malloc(out_len + 1U);
+    if (!owned) {
+      free(out_buf);
+      free(lower_buf.data);
+      free(lower_buf.runs);
+      return false;
+    }
+    if (out_len > 0) memcpy(owned, emitted, out_len);
+    owned[out_len] = '\0';
+    m->js = owned;
+    m->js_len = (uint32_t)out_len;
+    free(out_buf);
+    free(lower_buf.data);
+    free(lower_buf.runs);
+    return true;
+  }
+
+  free(out_buf);
+  free(lower_buf.data);
+  free(lower_buf.runs);
+
+  if (is_tsx) {
+    m->parse_failed = true;
+    m->parse_error = bnd_strdup("Unsupported TSX/JSX syntax in fast-strip path");
+    return false;
+  }
+
+  /* Fallback for plain JS inside .ts without TS syntax */
+  uint8_t *copy = (uint8_t *)malloc((size_t)m->raw_len + 1U);
+  if (!copy) return false;
+  memcpy(copy, m->raw_src, m->raw_len);
+  copy[m->raw_len] = '\0';
+  m->js = copy;
+  m->js_len = m->raw_len;
+  return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Lightweight JS Tokenizer for Module-Level Statement & Scope Extraction
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+  BT_IDENT = 1,
+  BT_NUMBER,
+  BT_STRING,
+  BT_REGEX,
+  BT_TEMPLATE,
+  BT_PUNCT,
+} bnd_tok_kind_t;
+
+enum {
+  BTF_HAD_NL      = 1U << 0,
+  BTF_PROP_ACCESS = 1U << 1,
+  BTF_PURE_BEFORE = 1U << 2, /* preceded by #__PURE__ or @__PURE__ annotation */
+  BTF_EXPR_VALUE  = 1U << 3,
+  BTF_OBJ_BRACE   = 1U << 4,
+  BTF_DECL_NAME   = 1U << 5,
+};
+
+typedef struct {
+  uint32_t start;
+  uint32_t len;
+  uint16_t kind;
+  uint16_t flags;
+} bnd_tok_t;
+
+static inline bool b_is_id_start(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80U;
+}
+
+static inline bool b_is_id_cont(uint8_t c) {
+  return b_is_id_start(c) || (c >= '0' && c <= '9');
+}
+
+static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *lit, uint32_t len) {
+  return t->len == len && memcmp(s + t->start, lit, len) == 0;
+}
+
+static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
+  return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
+}
+
+static bool b_is_regex_kw(const uint8_t *s, uint32_t st, uint32_t len) {
+  switch (len) {
+    case 2: return memcmp(s + st, "in", 2) == 0 || memcmp(s + st, "of", 2) == 0 || memcmp(s + st, "do", 2) == 0;
+    case 3: return memcmp(s + st, "new", 3) == 0;
+    case 4: return memcmp(s + st, "case", 4) == 0 || memcmp(s + st, "else", 4) == 0 || memcmp(s + st, "void", 4) == 0;
+    case 5: return memcmp(s + st, "throw", 5) == 0 || memcmp(s + st, "yield", 5) == 0 || memcmp(s + st, "await", 5) == 0;
+    case 6: return memcmp(s + st, "return", 6) == 0 || memcmp(s + st, "typeof", 6) == 0 ||
+                   memcmp(s + st, "delete", 6) == 0 || memcmp(s + st, "export", 6) == 0;
+    case 7: return memcmp(s + st, "default", 7) == 0 || memcmp(s + st, "extends", 7) == 0;
+    case 10: return memcmp(s + st, "instanceof", 10) == 0;
+    default: return false;
+  }
+}
+
+static bool b_is_ctrl_kw(const uint8_t *s, uint32_t st, uint32_t len) {
+  return (len == 2 && memcmp(s + st, "if", 2) == 0) ||
+         (len == 3 && memcmp(s + st, "for", 3) == 0) ||
+         (len == 5 && memcmp(s + st, "while", 5) == 0) ||
+         (len == 4 && memcmp(s + st, "with", 4) == 0);
+}
+
+static bool b_is_pure_comment(const uint8_t *s, uint32_t cs, uint32_t ce) {
+  for (uint32_t i = cs + 2U; i + 8U <= ce; i++) {
+    if ((s[i] == '#' || s[i] == '@') && i + 9U <= ce && memcmp(s + i + 1U, "__PURE__", 8U) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, uint32_t *out_count) {
+  uint32_t cap = len / 4U + 32U;
+  bnd_tok_t *toks = (bnd_tok_t *)malloc((size_t)cap * sizeof(bnd_tok_t));
+  if (!toks) return false;
+  uint32_t count = 0;
+
+  uint32_t pos = 0;
+  if (len >= 3U && src[0] == 0xEFU && src[1] == 0xBBU && src[2] == 0xBFU) pos = 3U;
+  if (pos + 1U < len && src[pos] == '#' && src[pos + 1U] == '!') {
+    while (pos < len && src[pos] != '\n' && src[pos] != '\r') pos++;
+  }
+
+  bool regex_allowed = true;
+  bool next_paren_ctrl = false;
+  uint32_t brace_depth = 0;
+
+  uint8_t paren_ctrl[256];
+  uint32_t paren_sp = 0;
+  uint32_t tmpl_braces[128];
+  uint32_t tmpl_sp = 0;
+  uint8_t brace_obj[256];
+  uint32_t brace_sp = 0;
+
+  while (pos < len) {
+    bool had_nl = false;
+    bool pure_before = false;
+    while (pos < len) {
+      uint8_t c = src[pos];
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') { pos++; continue; }
+      if (c == '\n' || c == '\r') { had_nl = true; pos++; continue; }
+      if (c == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) { pos += 2U; continue; }
+      if (c == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+          (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) { had_nl = true; pos += 3U; continue; }
+      if (c == '/' && pos + 1U < len) {
+        if (src[pos + 1U] == '/') {
+          pos += 2U;
+          while (pos < len && src[pos] != '\n' && src[pos] != '\r') pos++;
+          continue;
+        }
+        if (src[pos + 1U] == '*') {
+          uint32_t cs = pos;
+          pos += 2U;
+          while (pos + 1U < len && !(src[pos] == '*' && src[pos + 1U] == '/')) {
+            if (src[pos] == '\n' || src[pos] == '\r') had_nl = true;
+            pos++;
+          }
+          if (pos + 1U < len) pos += 2U; else pos = len;
+          if (b_is_pure_comment(src, cs, pos)) pure_before = true;
+          continue;
+        }
+      }
+      break;
+    }
+    if (pos >= len) break;
+
+    if (count >= cap) {
+      uint32_t ncap = cap * 2U;
+      if (ncap < cap || (size_t)ncap > SIZE_MAX / sizeof(bnd_tok_t)) { free(toks); return false; }
+      bnd_tok_t *nt = (bnd_tok_t *)realloc(toks, (size_t)ncap * sizeof(bnd_tok_t));
+      if (!nt) { free(toks); return false; }
+      toks = nt;
+      cap = ncap;
+    }
+
+    uint8_t c = src[pos];
+    uint16_t flags = (had_nl ? BTF_HAD_NL : 0) | (pure_before ? BTF_PURE_BEFORE : 0);
+
+    /* Template continuation */
+    if (c == '}' && tmpl_sp > 0 && brace_depth == tmpl_braces[tmpl_sp - 1U]) {
+      uint32_t s = pos++;
+      while (pos < len) {
+        if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
+        if (src[pos] == '`') { pos++; tmpl_sp--; break; }
+        if (src[pos] == '$' && pos + 1U < len && src[pos + 1U] == '{') { pos += 2U; break; }
+        pos++;
+      }
+      toks[count++] = (bnd_tok_t){ s, pos - s, BT_TEMPLATE, flags | BTF_EXPR_VALUE };
+      regex_allowed = (src[pos - 1U] == '{');
+      next_paren_ctrl = false;
+      continue;
+    }
+
+    if (c == '`') {
+      uint32_t s = pos++;
+      bool opens = false;
+      while (pos < len) {
+        if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
+        if (src[pos] == '`') { pos++; break; }
+        if (src[pos] == '$' && pos + 1U < len && src[pos + 1U] == '{') {
+          pos += 2U;
+          opens = true;
+          if (tmpl_sp < 128U) tmpl_braces[tmpl_sp++] = brace_depth;
+          break;
+        }
+        pos++;
+      }
+      toks[count++] = (bnd_tok_t){ s, pos - s, BT_TEMPLATE, flags | BTF_EXPR_VALUE };
+      regex_allowed = opens;
+      next_paren_ctrl = false;
+      continue;
+    }
+
+    if (c == '\'' || c == '"') {
+      uint32_t s = pos++;
+      while (pos < len) {
+        if (src[pos] == c) { pos++; break; }
+        if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
+        if (src[pos] == '\n' || src[pos] == '\r') break;
+        pos++;
+      }
+      toks[count++] = (bnd_tok_t){ s, pos - s, BT_STRING, flags | BTF_EXPR_VALUE };
+      regex_allowed = false;
+      next_paren_ctrl = false;
+      continue;
+    }
+
+    if (b_is_id_start(c)) {
+      uint32_t s = pos++;
+      while (pos < len && b_is_id_cont(src[pos])) {
+        if (src[pos] == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) break;
+        if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+            (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
+        pos++;
+      }
+      uint32_t tlen = pos - s;
+      bool prev_dot = (count > 0 && toks[count - 1U].kind == BT_PUNCT &&
+                       ((toks[count - 1U].len == 1U && src[toks[count - 1U].start] == '.') ||
+                        (toks[count - 1U].len == 2U && src[toks[count - 1U].start] == '?' &&
+                         src[toks[count - 1U].start + 1U] == '.')));
+      if (prev_dot) flags |= BTF_PROP_ACCESS;
+      if (!prev_dot && b_is_regex_kw(src, s, tlen)) {
+        regex_allowed = true;
+      } else {
+        flags |= BTF_EXPR_VALUE;
+        regex_allowed = false;
+      }
+      next_paren_ctrl = (!prev_dot && b_is_ctrl_kw(src, s, tlen));
+      toks[count++] = (bnd_tok_t){ s, tlen, BT_IDENT, flags };
+      continue;
+    }
+
+    if ((c >= '0' && c <= '9') || (c == '.' && pos + 1U < len && src[pos + 1U] >= '0' && src[pos + 1U] <= '9')) {
+      uint32_t s = pos;
+      if (c == '0' && pos + 1U < len && (src[pos + 1U] == 'x' || src[pos + 1U] == 'X' ||
+          src[pos + 1U] == 'b' || src[pos + 1U] == 'B' || src[pos + 1U] == 'o' || src[pos + 1U] == 'O')) {
+        pos += 2U;
+        while (pos < len && (b_is_id_cont(src[pos]) || src[pos] == '_')) pos++;
+      } else {
+        while (pos < len && ((src[pos] >= '0' && src[pos] <= '9') || src[pos] == '_')) pos++;
+        if (pos < len && src[pos] == '.' && !(pos + 1U < len && src[pos + 1U] == '.')) {
+          pos++;
+          while (pos < len && ((src[pos] >= '0' && src[pos] <= '9') || src[pos] == '_')) pos++;
+        }
+        if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
+          pos++;
+          if (pos < len && (src[pos] == '+' || src[pos] == '-')) pos++;
+          while (pos < len && ((src[pos] >= '0' && src[pos] <= '9') || src[pos] == '_')) pos++;
+        }
+        if (pos < len && src[pos] == 'n') pos++;
+      }
+      toks[count++] = (bnd_tok_t){ s, pos - s, BT_NUMBER, flags | BTF_EXPR_VALUE };
+      regex_allowed = false;
+      next_paren_ctrl = false;
+      continue;
+    }
+
+    if (c == '/' && regex_allowed) {
+      uint32_t s = pos++;
+      bool in_cls = false;
+      while (pos < len) {
+        if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
+        if (src[pos] == '[') in_cls = true;
+        else if (src[pos] == ']') in_cls = false;
+        else if (src[pos] == '/' && !in_cls) {
+          pos++;
+          while (pos < len && b_is_id_cont(src[pos])) pos++;
+          break;
+        } else if (src[pos] == '\n' || src[pos] == '\r') break;
+        pos++;
+      }
+      toks[count++] = (bnd_tok_t){ s, pos - s, BT_REGEX, flags | BTF_EXPR_VALUE };
+      regex_allowed = false;
+      next_paren_ctrl = false;
+      continue;
+    }
+
+    uint32_t s = pos;
+    uint32_t plen = 1U;
+    uint8_t n1 = (pos + 1U < len) ? src[pos + 1U] : 0;
+    uint8_t n2 = (pos + 2U < len) ? src[pos + 2U] : 0;
+    if ((c == '.' && n1 == '.' && n2 == '.') ||
+        (c == '=' && n1 == '=' && n2 == '=') ||
+        (c == '!' && n1 == '=' && n2 == '=')) {
+      plen = 3U;
+    } else if ((c == '=' && (n1 == '>' || n1 == '=')) ||
+               (c == '?' && (n1 == '.' || n1 == '?')) ||
+               (c == '+' && (n1 == '+' || n1 == '=')) ||
+               (c == '-' && (n1 == '-' || n1 == '=')) ||
+               (c == '&' && n1 == '&') || (c == '|' && n1 == '|') ||
+               (c == '!' && n1 == '=') || (c == '<' && n1 == '=') || (c == '>' && n1 == '=')) {
+      plen = 2U;
+    }
+    pos += plen;
+
+    if (plen == 1U) {
+      if (c == '(') {
+        if (paren_sp < 256U) paren_ctrl[paren_sp] = next_paren_ctrl ? 1U : 0U;
+        paren_sp++;
+        regex_allowed = true;
+      } else if (c == ')') {
+        bool wc = false;
+        if (paren_sp > 0) { paren_sp--; if (paren_sp < 256U) wc = (paren_ctrl[paren_sp] != 0); }
+        regex_allowed = wc;
+        if (!wc) flags |= BTF_EXPR_VALUE;
+      } else if (c == '{') {
+        bool is_obj = false;
+        if (count > 0) {
+          const bnd_tok_t *prev = &toks[count - 1U];
+          if (prev->kind == BT_PUNCT && !(prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>')) {
+            uint8_t pc = src[prev->start];
+            if (pc == '(' || pc == '[' || pc == ',' || pc == ':' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
+              is_obj = true;
+            }
+          } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
+            is_obj = true;
+          }
+        }
+        if (brace_sp < 256U) brace_obj[brace_sp] = is_obj ? 1U : 0U;
+        brace_sp++;
+        if (is_obj) flags |= BTF_OBJ_BRACE;
+        brace_depth++;
+        regex_allowed = true;
+      } else if (c == '}') {
+        bool wo = false;
+        if (brace_sp > 0) { brace_sp--; if (brace_sp < 256U) wo = (brace_obj[brace_sp] != 0); }
+        if (brace_depth > 0) brace_depth--;
+        if (wo) { flags |= BTF_OBJ_BRACE | BTF_EXPR_VALUE; regex_allowed = false; }
+        else regex_allowed = true;
+      } else if (c == ']') {
+        regex_allowed = false;
+        flags |= BTF_EXPR_VALUE;
+      } else {
+        regex_allowed = true;
+      }
+    } else {
+      regex_allowed = true;
+    }
+    next_paren_ctrl = false;
+    toks[count++] = (bnd_tok_t){ s, plen, BT_PUNCT, flags };
+  }
+
+  *out_toks = toks;
+  *out_count = count;
+  return true;
+}
+
+static char *unquote_str(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->len < 2U) return bnd_strdup("");
+  return bnd_strndup((const char *)(src + t->start + 1U), t->len - 2U);
+}
+
+static uint32_t find_close(const uint8_t *src, const bnd_tok_t *toks, uint32_t n,
+                           uint32_t open_i, uint8_t op, uint8_t cl) {
+  uint32_t d = 0;
+  for (uint32_t i = open_i; i < n; i++) {
+    if (b_is_p(src, &toks[i], op)) d++;
+    else if (b_is_p(src, &toks[i], cl)) {
+      if (d == 0) return n;
+      d--;
+      if (d == 0) return i;
+    }
+  }
+  return n;
+}
+
+/*
+ * Determine if a `const/let/var` initializer token slice `[init_s, init_e)` is provably side-effect-free.
+ * Conservatively returns false on function calls unless marked #__PURE__ AND all arguments are pure
+ * (Astra Must Fix #4: #__PURE__ make(effect()) is NOT pure!).
+ */
+static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, uint32_t e) {
+  if (s >= e) return true;
+  /* Function or arrow expression is pure at definition time */
+  if (toks[s].kind == BT_IDENT && (b_tok_eq(src, &toks[s], "function", 8U) ||
+      b_tok_eq(src, &toks[s], "class", 5U) ||
+      (b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e && b_tok_eq(src, &toks[s + 1U], "function", 8U)))) {
+    /* Class with static block or computed keys could have side effects; check conservatively */
+    if (b_tok_eq(src, &toks[s], "class", 5U)) {
+      for (uint32_t k = s; k < e; k++) {
+        if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "static", 6U)) return false;
+      }
+    }
+    return true;
+  }
+  /* Arrow function `(a, b) => ...` or `x => ...` */
+  if (b_is_p(src, &toks[s], '(')) {
+    uint32_t cp = find_close(src, toks, e, s, '(', ')');
+    if (cp + 1U < e && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
+        src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
+      return true;
+    }
+  } else if (toks[s].kind == BT_IDENT && s + 1U < e &&
+             toks[s + 1U].kind == BT_PUNCT && toks[s + 1U].len == 2U &&
+             src[toks[s + 1U].start] == '=' && src[toks[s + 1U].start + 1U] == '>') {
+    return true;
+  }
+  /* PURE-annotated fn(args...) or new Ctor(args...) */
+  if (toks[s].flags & BTF_PURE_BEFORE) {
+    uint32_t k = s;
+    if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "new", 3U)) k++;
+    while (k < e && !b_is_p(src, &toks[k], '(')) k++;
+    if (k < e && b_is_p(src, &toks[k], '(')) {
+      uint32_t cp = find_close(src, toks, e, k, '(', ')');
+      if (cp == e - 1U) {
+        /* Every argument inside `(...)` must also be pure (no nested impure calls/assignments)! */
+        for (uint32_t a = k + 1U; a < cp; a++) {
+          if (b_is_p(src, &toks[a], '(') && a > k + 1U && toks[a - 1U].kind == BT_IDENT) return false;
+          if (toks[a].kind == BT_PUNCT && toks[a].len == 1U && src[toks[a].start] == '=') return false;
+          if (toks[a].kind == BT_PUNCT && toks[a].len == 2U &&
+              ((src[toks[a].start] == '+' && src[toks[a].start + 1U] == '+') ||
+               (src[toks[a].start] == '-' && src[toks[a].start + 1U] == '-'))) return false;
+        }
+        return true;
+      }
+    }
+  }
+  /* Simple literals, arrays/objects of literals only (no property access / ident reads that may trigger getter or TDZ) */
+  uint32_t depth = 0;
+  for (uint32_t k = s; k < e; k++) {
+    if (b_is_p(src, &toks[k], '{') || b_is_p(src, &toks[k], '[')) { depth++; continue; }
+    if (b_is_p(src, &toks[k], '}') || b_is_p(src, &toks[k], ']')) { if (depth > 0) depth--; continue; }
+    if (toks[k].kind == BT_NUMBER || toks[k].kind == BT_STRING || toks[k].kind == BT_REGEX) continue;
+    if (toks[k].kind == BT_IDENT) {
+      if (toks[k].flags & BTF_PROP_ACCESS) return false;
+      /* Allow boolean/null/undefined literals or object literal keys `{ k: 1 }` only */
+      if (b_tok_eq(src, &toks[k], "true", 4U) || b_tok_eq(src, &toks[k], "false", 5U) ||
+          b_tok_eq(src, &toks[k], "null", 4U) || b_tok_eq(src, &toks[k], "undefined", 9U)) continue;
+      if (depth > 0 && k + 1U < e && b_is_p(src, &toks[k + 1U], ':')) continue;
+      return false;
+    }
+    if (toks[k].kind == BT_PUNCT) {
+      uint8_t c = src[toks[k].start];
+      if (toks[k].len == 1U && (c == ',' || c == ':' || c == '+' || c == '-' || c == '*' || c == '/' ||
+                                c == '%' || c == '!' || c == '~' || c == '(' || c == ')')) {
+        if (c == '(' && k > s && (toks[k - 1U].kind == BT_IDENT || b_is_p(src, &toks[k - 1U], ')'))) return false;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+/* Find top-level statement end token index (inclusive). */
+static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
+  /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
+  if (toks[start].kind == BT_IDENT && b_tok_eq(src, &toks[start], "import", 6U) &&
+      start + 1U < n && !b_is_p(src, &toks[start + 1U], '(') && !b_is_p(src, &toks[start + 1U], '.')) {
+    uint32_t k = start + 1U;
+    if (toks[k].kind != BT_STRING) {
+      uint32_t cdep = 0;
+      while (k < n) {
+        if (b_is_p(src, &toks[k], '{')) cdep++;
+        else if (b_is_p(src, &toks[k], '}') && cdep > 0) cdep--;
+        else if (cdep == 0 && toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "from", 4U) &&
+                 k + 1U < n && toks[k + 1U].kind == BT_STRING) {
+          k = k + 1U;
+          break;
+        }
+        k++;
+      }
+    }
+    if (k < n) {
+      if (k + 2U < n && toks[k + 1U].kind == BT_IDENT &&
+          (b_tok_eq(src, &toks[k + 1U], "with", 4U) || b_tok_eq(src, &toks[k + 1U], "assert", 6U)) &&
+          b_is_p(src, &toks[k + 2U], '{')) {
+        uint32_t cb = find_close(src, toks, n, k + 2U, '{', '}');
+        if (cb < n) k = cb;
+      }
+      if (k + 1U < n && b_is_p(src, &toks[k + 1U], ';')) return k + 1U;
+      return k;
+    }
+  }
+
+  uint32_t pdep = 0, bdep = 0, cdep = 0;
+  for (uint32_t i = start; i < n; i++) {
+    if (b_is_p(src, &toks[i], '(')) { pdep++; continue; }
+    if (b_is_p(src, &toks[i], ')')) { if (pdep > 0) pdep--; continue; }
+    if (b_is_p(src, &toks[i], '[')) { bdep++; continue; }
+    if (b_is_p(src, &toks[i], ']')) { if (bdep > 0) bdep--; continue; }
+    if (b_is_p(src, &toks[i], '{')) { cdep++; continue; }
+    if (b_is_p(src, &toks[i], '}')) {
+      if (cdep > 0) cdep--;
+      if (pdep == 0 && bdep == 0 && cdep == 0) {
+        /* If block closes a declaration/control statement, check if followed by `else`/`catch`/`finally` or `;` */
+        if (i + 1U < n && b_is_p(src, &toks[i + 1U], ';')) return i + 1U;
+        if (i + 1U < n && toks[i + 1U].kind == BT_IDENT &&
+            (b_tok_eq(src, &toks[i + 1U], "else", 4U) || b_tok_eq(src, &toks[i + 1U], "catch", 5U) ||
+             b_tok_eq(src, &toks[i + 1U], "finally", 7U) || b_tok_eq(src, &toks[i + 1U], "from", 4U))) {
+          continue;
+        }
+        if (!(toks[i].flags & BTF_OBJ_BRACE)) {
+          /* Statement-ending block (function/class/if/for/while/try/export {}) */
+          if (i + 1U >= n || (toks[i + 1U].flags & BTF_HAD_NL) ||
+              (toks[start].kind == BT_IDENT &&
+               (b_tok_eq(src, &toks[start], "function", 8U) || b_tok_eq(src, &toks[start], "class", 5U) ||
+                b_tok_eq(src, &toks[start], "if", 2U) || b_tok_eq(src, &toks[start], "for", 3U) ||
+                b_tok_eq(src, &toks[start], "while", 5U) || b_tok_eq(src, &toks[start], "switch", 6U) ||
+                b_tok_eq(src, &toks[start], "try", 3U) ||
+                (b_tok_eq(src, &toks[start], "export", 6U) && start + 1U < n &&
+                 (b_tok_eq(src, &toks[start + 1U], "function", 8U) || b_tok_eq(src, &toks[start + 1U], "class", 5U) ||
+                  b_tok_eq(src, &toks[start + 1U], "async", 5U) ||
+                  (b_tok_eq(src, &toks[start + 1U], "default", 7U) && start + 2U < n &&
+                   (b_tok_eq(src, &toks[start + 2U], "function", 8U) || b_tok_eq(src, &toks[start + 2U], "class", 5U)))))))) {
+            return i;
+          }
+        }
+      }
+      continue;
+    }
+    if (pdep == 0 && bdep == 0 && cdep == 0) {
+      if (b_is_p(src, &toks[i], ';')) return i;
+      /* ASI boundary at newline when next token starts a new top-level keyword */
+      if (i > start && (toks[i].flags & BTF_HAD_NL) && toks[i].kind == BT_IDENT && !(toks[i].flags & BTF_PROP_ACCESS)) {
+        if (b_tok_eq(src, &toks[i], "import", 6U) || b_tok_eq(src, &toks[i], "export", 6U) ||
+            b_tok_eq(src, &toks[i], "const", 5U) || b_tok_eq(src, &toks[i], "let", 3U) ||
+            b_tok_eq(src, &toks[i], "var", 3U) || b_tok_eq(src, &toks[i], "function", 8U) ||
+            b_tok_eq(src, &toks[i], "class", 5U) || b_tok_eq(src, &toks[i], "if", 2U) ||
+            b_tok_eq(src, &toks[i], "for", 3U) || b_tok_eq(src, &toks[i], "while", 5U) ||
+            b_tok_eq(src, &toks[i], "try", 3U) || b_tok_eq(src, &toks[i], "switch", 6U)) {
+          /* Do not split `import\n...` or `export\n...` at the first token after keyword */
+          if (!b_is_p(src, &toks[i - 1U], '=') && !b_is_p(src, &toks[i - 1U], ',') &&
+              !b_is_p(src, &toks[i - 1U], ':') && !b_is_p(src, &toks[i - 1U], '+') &&
+              !b_is_p(src, &toks[i - 1U], '-') && !b_tok_eq(src, &toks[i - 1U], "export", 6U) &&
+              !b_tok_eq(src, &toks[i - 1U], "default", 7U) && !b_tok_eq(src, &toks[i - 1U], "async", 5U)) {
+            return i - 1U;
+          }
+        }
+      }
+    }
+  }
+  return n - 1U;
+}
+
+static int32_t find_decl_by_name_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+  for (uint32_t i = 0; i < m->decl_count; i++) {
+    if (m->decls[i].name_hash == h && m->decls[i].name_len == len &&
+        memcmp(m->decls[i].name, src + start, len) == 0) {
+      return (int32_t)i;
+    }
+  }
+  return -1;
+}
+
+static int32_t find_decl_by_name(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len) {
+  uint64_t h = bnd_fnv1a(src + start, len);
+  for (uint32_t i = 0; i < m->decl_count; i++) {
+    if (m->decls[i].name_hash == h && strlen(m->decls[i].name) == len &&
+        memcmp(m->decls[i].name, src + start, len) == 0) {
+      return (int32_t)i;
+    }
+  }
+  return -1;
+}
+
+static int32_t find_import_by_local_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+  for (uint32_t i = 0; i < m->import_count; i++) {
+    if (m->imports[i].local_hash == h && m->imports[i].local_len == len &&
+        memcmp(m->imports[i].local_name, src + start, len) == 0) {
+      return (int32_t)i;
+    }
+  }
+  return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Parse & Strip Entry Point (thread-safe per module)
+ * ------------------------------------------------------------------------- */
+
+bool bnd_parse_and_strip_module(bnd_mod_t *m) {
+  if (!strip_to_owned_js(m)) {
+    m->parse_failed = true;
+    if (!m->parse_error) m->parse_error = bnd_strdup("Failed to strip or allocate module source");
+    return false;
+  }
+
+  const uint8_t *src = m->js;
+  uint32_t len = m->js_len;
+  bnd_tok_t *toks = NULL;
+  uint32_t n = 0;
+  if (!b_tokenize(src, len, &toks, &n)) {
+    m->parse_failed = true;
+    m->parse_error = bnd_strdup("Out of memory tokenizing module");
+    return false;
+  }
+
+  /* Track statement token spans (exact upper bound is `n + 1`: every statement has >= 1 token). */
+  typedef struct { uint32_t ts; uint32_t te; uint32_t stmt_idx; } stmt_span_t;
+  typedef struct {
+    uint64_t *names;
+    uint32_t count;
+    uint32_t cap;
+  } local_frame_t;
+  local_frame_t frames[128];
+  memset(frames, 0, sizeof(frames));
+
+  stmt_span_t *spans = (stmt_span_t *)malloc((size_t)(n + 1U) * sizeof(stmt_span_t));
+  uint32_t span_count = 0;
+  if (!spans) { free(toks); return false; }
+
+  /* Pass 1: Partition top-level statements, imports, exports, re-exports, declarations. */
+  uint32_t i = 0;
+  while (i < n) {
+    uint32_t se = find_stmt_end(src, toks, n, i);
+    uint32_t byte_s = toks[i].start;
+    uint32_t byte_e = toks[se].start + toks[se].len;
+
+    /* 1. Static `import ...` */
+    if (toks[i].kind == BT_IDENT && b_tok_eq(src, &toks[i], "import", 6U) &&
+        i + 1U < n && !b_is_p(src, &toks[i + 1U], '(') && !b_is_p(src, &toks[i + 1U], '.')) {
+      m->has_esm = true;
+      int32_t st_idx = mod_add_stmt(m, BND_STMT_IMPORT, byte_s, byte_e, false);
+      if (st_idx < 0) goto oom;
+      spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+      /* Locate specifier string */
+      uint32_t spec_tok = UINT32_MAX;
+      if (i + 1U <= se && toks[i + 1U].kind == BT_STRING) {
+        spec_tok = i + 1U;
+      } else {
+        for (uint32_t k = i + 1U; k <= se; k++) {
+          if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "from", 4U) &&
+              k + 1U <= se && toks[k + 1U].kind == BT_STRING) {
+            spec_tok = k + 1U;
+            break;
+          }
+        }
+      }
+      if (spec_tok != UINT32_MAX) {
+        char *spec = unquote_str(src, &toks[spec_tok]);
+        int32_t req_i = mod_add_req(m, BND_REQ_IMPORT, spec, byte_s, byte_e,
+                                    toks[spec_tok].start, toks[spec_tok].start + toks[spec_tok].len);
+        free(spec);
+        if (req_i < 0) goto oom;
+
+        /* Parse import clause bindings between `i+1` and `from` */
+        if (spec_tok > i + 1U) {
+          uint32_t k = i + 1U;
+          uint32_t clause_end = spec_tok - 1U; /* `from` token */
+          if (k < clause_end && toks[k].kind == BT_IDENT &&
+              !b_tok_eq(src, &toks[k], "type", 4U)) {
+            char *loc = bnd_strndup((const char *)(src + toks[k].start), toks[k].len);
+            mod_add_import(m, loc, "default", (uint32_t)req_i, false, true);
+            free(loc);
+            k++;
+            if (k < clause_end && b_is_p(src, &toks[k], ',')) k++;
+          }
+          if (k < clause_end && b_is_p(src, &toks[k], '*') && k + 2U < clause_end &&
+              b_tok_eq(src, &toks[k + 1U], "as", 2U) && toks[k + 2U].kind == BT_IDENT) {
+            char *loc = bnd_strndup((const char *)(src + toks[k + 2U].start), toks[k + 2U].len);
+            mod_add_import(m, loc, "*", (uint32_t)req_i, true, false);
+            free(loc);
+          } else if (k < clause_end && b_is_p(src, &toks[k], '{')) {
+            uint32_t cb = find_close(src, toks, clause_end, k, '{', '}');
+            uint32_t p = k + 1U;
+            while (p < cb) {
+              if (b_is_p(src, &toks[p], ',')) { p++; continue; }
+              if (toks[p].kind == BT_IDENT || toks[p].kind == BT_STRING) {
+                char *imp_name = toks[p].kind == BT_STRING
+                  ? unquote_str(src, &toks[p])
+                  : bnd_strndup((const char *)(src + toks[p].start), toks[p].len);
+                char *loc_name = NULL;
+                p++;
+                if (p + 1U < cb && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "as", 2U) &&
+                    toks[p + 1U].kind == BT_IDENT) {
+                  loc_name = bnd_strndup((const char *)(src + toks[p + 1U].start), toks[p + 1U].len);
+                  p += 2U;
+                } else {
+                  loc_name = bnd_strdup(imp_name);
+                }
+                mod_add_import(m, loc_name, imp_name, (uint32_t)req_i, false, strcmp(imp_name, "default") == 0);
+                free(imp_name);
+                free(loc_name);
+              } else {
+                p++;
+              }
+            }
+          }
+        }
+      }
+      i = se + 1U;
+      continue;
+    }
+
+    /* 2. `export ...` */
+    if (toks[i].kind == BT_IDENT && b_tok_eq(src, &toks[i], "export", 6U) && i + 1U <= se) {
+      m->has_esm = true;
+      uint32_t k = i + 1U;
+
+      /* 2a. `export * [as ns] from '...'` */
+      if (b_is_p(src, &toks[k], '*')) {
+        int32_t st_idx = mod_add_stmt(m, BND_STMT_REEXPORT, byte_s, byte_e, false);
+        if (st_idx < 0) goto oom;
+        spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+        char *ns_alias = NULL;
+        uint32_t p = k + 1U;
+        if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "as", 2U) &&
+            toks[p + 1U].kind == BT_IDENT) {
+          ns_alias = bnd_strndup((const char *)(src + toks[p + 1U].start), toks[p + 1U].len);
+          p += 2U;
+        }
+        if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "from", 4U) &&
+            toks[p + 1U].kind == BT_STRING) {
+          char *spec = unquote_str(src, &toks[p + 1U]);
+          int32_t req_i = mod_add_req(m, BND_REQ_REEXPORT, spec, byte_s, byte_e,
+                                      toks[p + 1U].start, toks[p + 1U].start + toks[p + 1U].len);
+          free(spec);
+          if (req_i >= 0) {
+            m->reqs[req_i].is_star_reexport = (ns_alias == NULL);
+            m->reqs[req_i].ns_alias = ns_alias;
+            if (ns_alias) {
+              mod_add_export(m, ns_alias, NULL, -1, req_i, "*", false);
+            }
+          } else {
+            free(ns_alias);
+          }
+        } else {
+          free(ns_alias);
+        }
+        i = se + 1U;
+        continue;
+      }
+
+      /* 2b. `export { ... } [from '...']` */
+      if (b_is_p(src, &toks[k], '{')) {
+        uint32_t cb = find_close(src, toks, se + 1U, k, '{', '}');
+        bool is_reexport = (cb + 2U <= se && toks[cb + 1U].kind == BT_IDENT &&
+                            b_tok_eq(src, &toks[cb + 1U], "from", 4U) && toks[cb + 2U].kind == BT_STRING);
+        int32_t st_idx = mod_add_stmt(m, is_reexport ? BND_STMT_REEXPORT : BND_STMT_EXPORT_LIST,
+                                      byte_s, byte_e, false);
+        if (st_idx < 0) goto oom;
+        spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+        int32_t req_i = -1;
+        if (is_reexport) {
+          char *spec = unquote_str(src, &toks[cb + 2U]);
+          req_i = mod_add_req(m, BND_REQ_REEXPORT, spec, byte_s, byte_e,
+                              toks[cb + 2U].start, toks[cb + 2U].start + toks[cb + 2U].len);
+          free(spec);
+        }
+
+        uint32_t p = k + 1U;
+        while (p < cb) {
+          if (b_is_p(src, &toks[p], ',')) { p++; continue; }
+          if (toks[p].kind == BT_IDENT || toks[p].kind == BT_STRING) {
+            char *loc = toks[p].kind == BT_STRING
+              ? unquote_str(src, &toks[p])
+              : bnd_strndup((const char *)(src + toks[p].start), toks[p].len);
+            char *exp = NULL;
+            p++;
+            if (p + 1U < cb && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "as", 2U) &&
+                (toks[p + 1U].kind == BT_IDENT || toks[p + 1U].kind == BT_STRING)) {
+              exp = toks[p + 1U].kind == BT_STRING
+                ? unquote_str(src, &toks[p + 1U])
+                : bnd_strndup((const char *)(src + toks[p + 1U].start), toks[p + 1U].len);
+              p += 2U;
+            } else {
+              exp = bnd_strdup(loc);
+            }
+            if (is_reexport) {
+              mod_add_export(m, exp, NULL, -1, req_i, loc, strcmp(exp, "default") == 0);
+            } else {
+              mod_add_export(m, exp, loc, -1, -1, NULL, strcmp(exp, "default") == 0);
+            }
+            free(loc);
+            free(exp);
+          } else {
+            p++;
+          }
+        }
+        i = se + 1U;
+        continue;
+      }
+
+      /* 2c. `export default ...` */
+      if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "default", 7U)) {
+        uint32_t expr_tok = k + 1U;
+        bool is_fn = (expr_tok <= se && toks[expr_tok].kind == BT_IDENT &&
+                      (b_tok_eq(src, &toks[expr_tok], "function", 8U) ||
+                       (b_tok_eq(src, &toks[expr_tok], "async", 5U) && expr_tok + 1U <= se &&
+                        b_tok_eq(src, &toks[expr_tok + 1U], "function", 8U))));
+        bool is_cls = (expr_tok <= se && toks[expr_tok].kind == BT_IDENT &&
+                       b_tok_eq(src, &toks[expr_tok], "class", 5U));
+        uint32_t name_tok = UINT32_MAX;
+        if (is_fn) {
+          uint32_t nt = b_tok_eq(src, &toks[expr_tok], "async", 5U) ? expr_tok + 2U : expr_tok + 1U;
+          if (nt <= se && b_is_p(src, &toks[nt], '*')) nt++;
+          if (nt <= se && toks[nt].kind == BT_IDENT) name_tok = nt;
+        } else if (is_cls && expr_tok + 1U <= se && toks[expr_tok + 1U].kind == BT_IDENT &&
+                   !b_tok_eq(src, &toks[expr_tok + 1U], "extends", 7U)) {
+          name_tok = expr_tok + 1U;
+        }
+
+        bool pure = is_fn || (expr_tok <= se && expr_is_pure(src, toks, expr_tok, se + 1U));
+        int32_t st_idx = mod_add_stmt(m, BND_STMT_EXPORT_DEFAULT, byte_s, byte_e, !pure);
+        if (st_idx < 0) goto oom;
+        m->stmts[st_idx].strip_prefix_end = (expr_tok <= se) ? toks[expr_tok].start : byte_e;
+        m->stmts[st_idx].default_expr_start = (expr_tok <= se) ? toks[expr_tok].start : byte_e;
+        m->stmts[st_idx].is_default_fn_or_class = (name_tok != UINT32_MAX);
+        spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+        if (name_tok != UINT32_MAX) {
+          toks[name_tok].flags |= BTF_DECL_NAME;
+          char *dname = bnd_strndup((const char *)(src + toks[name_tok].start), toks[name_tok].len);
+          int32_t di = mod_add_decl(m, dname, is_fn ? BND_DECL_FUNCTION : BND_DECL_CLASS,
+                                    (uint32_t)st_idx, toks[name_tok].start, toks[name_tok].len, true);
+          mod_add_export(m, "default", dname, di, -1, NULL, true);
+          free(dname);
+        } else {
+          /* Anonymous default function is hoistable (`function __default(...) {}`); expressions use `let` (TDZ). */
+          m->stmts[st_idx].is_anon_default_fn = is_fn;
+          char syn[32];
+          snprintf(syn, sizeof(syn), "__default");
+          int32_t di = mod_add_decl(m, syn, is_fn ? BND_DECL_FUNCTION : BND_DECL_DEFAULT_EXPR,
+                                    (uint32_t)st_idx, UINT32_MAX, 0, true);
+          mod_add_export(m, "default", syn, di, -1, NULL, true);
+        }
+        i = se + 1U;
+        continue;
+      }
+
+      /* 2d. `export [async] function / class / const / let / var` */
+      uint32_t dk = k;
+      if (toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "async", 5U) && dk + 1U <= se) dk++;
+      bool is_var = b_tok_eq(src, &toks[dk], "var", 3U);
+      bool is_let = b_tok_eq(src, &toks[dk], "let", 3U);
+      bool is_const = b_tok_eq(src, &toks[dk], "const", 5U);
+      bool is_fn = b_tok_eq(src, &toks[dk], "function", 8U);
+      bool is_cls = b_tok_eq(src, &toks[dk], "class", 5U);
+
+      bool has_se = true;
+      if (is_fn) has_se = false;
+      else if (is_cls) has_se = !expr_is_pure(src, toks, dk, se + 1U);
+      else if (is_var || is_let || is_const) {
+        /* Check initializer purity */
+        uint32_t eq = dk + 2U;
+        while (eq <= se && !b_is_p(src, &toks[eq], '=')) eq++;
+        has_se = (eq < se) ? !expr_is_pure(src, toks, eq + 1U, b_is_p(src, &toks[se], ';') ? se : se + 1U) : false;
+      }
+
+      int32_t st_idx = mod_add_stmt(m, BND_STMT_EXPORT_DECL, byte_s, byte_e, has_se);
+      if (st_idx < 0) goto oom;
+      m->stmts[st_idx].strip_prefix_end = toks[k].start;
+      spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+      uint32_t name_t = dk + 1U;
+      if (is_fn && name_t <= se && b_is_p(src, &toks[name_t], '*')) name_t++;
+      if ((is_var || is_let || is_const) && name_t <= se) {
+        /* Support comma-separated multi-declarators: `export const a = 1, b = 2;` */
+        uint32_t pd = 0, bd = 0, cd = 0;
+        bool expect_name = true;
+        bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
+        for (uint32_t tk = name_t; tk <= se; tk++) {
+          if (b_is_p(src, &toks[tk], '(')) { pd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], ')')) { if (pd > 0) pd--; continue; }
+          if (b_is_p(src, &toks[tk], '[')) { bd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], ']')) { if (bd > 0) bd--; continue; }
+          if (b_is_p(src, &toks[tk], '{')) { cd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], '}')) { if (cd > 0) cd--; continue; }
+          if (pd == 0 && bd == 0 && cd == 0) {
+            if (expect_name && toks[tk].kind == BT_IDENT) {
+              toks[tk].flags |= BTF_DECL_NAME;
+              char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
+              int32_t di = mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[tk].start, toks[tk].len, true);
+              mod_add_export(m, dname, dname, di, -1, NULL, false);
+              free(dname);
+              expect_name = false;
+            } else if (b_is_p(src, &toks[tk], ',')) {
+              expect_name = true;
+            }
+          }
+        }
+      } else if (name_t <= se && toks[name_t].kind == BT_IDENT) {
+        toks[name_t].flags |= BTF_DECL_NAME;
+        char *dname = bnd_strndup((const char *)(src + toks[name_t].start), toks[name_t].len);
+        bnd_decl_kind_t dkind = is_fn ? BND_DECL_FUNCTION : BND_DECL_CLASS;
+        int32_t di = mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[name_t].start, toks[name_t].len, true);
+        mod_add_export(m, dname, dname, di, -1, NULL, false);
+        free(dname);
+      }
+      i = se + 1U;
+      continue;
+    }
+
+    /* 3. Non-exported top-level declaration: `[async] function / class / const / let / var` */
+    uint32_t dk = i;
+    if (toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "async", 5U) && dk + 1U <= se &&
+        b_tok_eq(src, &toks[dk + 1U], "function", 8U)) dk++;
+    bool is_var = toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "var", 3U);
+    bool is_let = toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "let", 3U);
+    bool is_const = toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "const", 5U);
+    bool is_fn = toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "function", 8U);
+    bool is_cls = toks[dk].kind == BT_IDENT && b_tok_eq(src, &toks[dk], "class", 5U);
+
+    if (is_var || is_let || is_const || is_fn || is_cls) {
+      bool has_se = true;
+      if (is_fn) has_se = false;
+      else if (is_cls) has_se = !expr_is_pure(src, toks, dk, se + 1U);
+      else {
+        /* Multi-declarator check: if comma at depth 0, conservatively mark side-effect if any init impure */
+        uint32_t eq = dk + 2U;
+        while (eq <= se && !b_is_p(src, &toks[eq], '=')) eq++;
+        has_se = (eq < se) ? !expr_is_pure(src, toks, eq + 1U, b_is_p(src, &toks[se], ';') ? se : se + 1U) : false;
+      }
+
+      int32_t st_idx = mod_add_stmt(m, BND_STMT_DECL, byte_s, byte_e, has_se);
+      if (st_idx < 0) goto oom;
+      spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+
+      uint32_t name_t = dk + 1U;
+      if (is_fn && name_t <= se && b_is_p(src, &toks[name_t], '*')) name_t++;
+      if ((is_var || is_let || is_const) && name_t <= se) {
+        uint32_t pd = 0, bd = 0, cd = 0;
+        bool expect_name = true;
+        bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
+        for (uint32_t tk = name_t; tk <= se; tk++) {
+          if (b_is_p(src, &toks[tk], '(')) { pd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], ')')) { if (pd > 0) pd--; continue; }
+          if (b_is_p(src, &toks[tk], '[')) { bd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], ']')) { if (bd > 0) bd--; continue; }
+          if (b_is_p(src, &toks[tk], '{')) { cd++; expect_name = false; continue; }
+          if (b_is_p(src, &toks[tk], '}')) { if (cd > 0) cd--; continue; }
+          if (pd == 0 && bd == 0 && cd == 0) {
+            if (expect_name && toks[tk].kind == BT_IDENT) {
+              toks[tk].flags |= BTF_DECL_NAME;
+              char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
+              mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[tk].start, toks[tk].len, false);
+              free(dname);
+              expect_name = false;
+            } else if (b_is_p(src, &toks[tk], ',')) {
+              expect_name = true;
+            }
+          }
+        }
+      } else if (name_t <= se && toks[name_t].kind == BT_IDENT) {
+        toks[name_t].flags |= BTF_DECL_NAME;
+        char *dname = bnd_strndup((const char *)(src + toks[name_t].start), toks[name_t].len);
+        bnd_decl_kind_t dkind = is_fn ? BND_DECL_FUNCTION : BND_DECL_CLASS;
+        mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[name_t].start, toks[name_t].len, false);
+        free(dname);
+      }
+      i = se + 1U;
+      continue;
+    }
+
+    /* 4. Any other top-level statement (conservatively has side effects) */
+    int32_t st_idx = mod_add_stmt(m, BND_STMT_OTHER, byte_s, byte_e, true);
+    if (st_idx < 0) goto oom;
+    spans[span_count++] = (stmt_span_t){ i, se, (uint32_t)st_idx };
+    i = se + 1U;
+  }
+
+  /* Link `export { local as exported }` to local `decl_idx` */
+  for (uint32_t ei = 0; ei < m->export_count; ei++) {
+    bnd_export_t *ex = &m->exports[ei];
+    if (ex->reexport_req >= 0 || ex->decl_idx >= 0 || !ex->local_name) continue;
+    int32_t di = find_decl_by_name(m, (const uint8_t *)ex->local_name, 0, (uint32_t)strlen(ex->local_name));
+    if (di >= 0) {
+      ex->decl_idx = di;
+      m->decls[di].is_exported = true;
+    }
+  }
+
+  /* Pass 2: Scope-aware reference scan, dynamic `import()`, free `require()`, CJS detection,
+   * and inner/global name collection (Astra Must Fix #3, #6). */
+  uint32_t fdepth = 0;
+  bool pending_fn_params = false;
+  uint8_t obj_stack[256];
+  uint32_t obj_sp = 0;
+
+  for (uint32_t si = 0; si < span_count; si++) {
+    uint32_t ts = spans[si].ts;
+    uint32_t te = spans[si].te;
+    uint32_t stmt_idx = spans[si].stmt_idx;
+    bnd_stmt_t *st = &m->stmts[stmt_idx];
+
+    /* Skip scanning import/reexport/export-list clauses as value references */
+    if (st->kind == BND_STMT_IMPORT || st->kind == BND_STMT_REEXPORT || st->kind == BND_STMT_EXPORT_LIST) {
+      continue;
+    }
+
+    for (uint32_t k = ts; k <= te; k++) {
+      if (b_is_p(src, &toks[k], '{')) {
+        bool is_obj = (toks[k].flags & BTF_OBJ_BRACE) != 0;
+        if (obj_sp < 256U) obj_stack[obj_sp] = is_obj ? 1U : 0U;
+        obj_sp++;
+        if (!is_obj && fdepth + 1U < 128U) {
+          fdepth++;
+          if (pending_fn_params) {
+            pending_fn_params = false;
+          } else {
+            frames[fdepth].count = 0;
+          }
+        }
+        continue;
+      }
+      if (b_is_p(src, &toks[k], '}')) {
+        bool was_obj = false;
+        if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] != 0); }
+        if (!was_obj && fdepth > 0) fdepth--;
+        continue;
+      }
+
+      if (toks[k].kind != BT_IDENT || (toks[k].flags & BTF_PROP_ACCESS)) continue;
+
+      /* Dynamic `import('...')` */
+      if (b_tok_eq(src, &toks[k], "import", 6U) && k + 3U <= te &&
+          b_is_p(src, &toks[k + 1U], '(') && toks[k + 2U].kind == BT_STRING &&
+          b_is_p(src, &toks[k + 3U], ')')) {
+        char *spec = unquote_str(src, &toks[k + 2U]);
+        mod_add_req(m, BND_REQ_DYNAMIC_IMPORT, spec, toks[k].start,
+                    toks[k + 3U].start + toks[k + 3U].len,
+                    toks[k + 2U].start, toks[k + 2U].start + toks[k + 2U].len);
+        free(spec);
+        k += 3U;
+        continue;
+      }
+
+      /* Detect `eval` or `with` */
+      if (b_tok_eq(src, &toks[k], "eval", 4U) || b_tok_eq(src, &toks[k], "with", 4U)) {
+        m->has_eval_or_with = true;
+      }
+
+      /* Collect inner function parameter names & inner local declarations so they shadow top-level names */
+      if (b_tok_eq(src, &toks[k], "function", 8U)) {
+        uint32_t j = k + 1U;
+        if (j <= te && b_is_p(src, &toks[j], '*')) j++;
+        if (j <= te && toks[j].kind == BT_IDENT) j++;
+        if (j <= te && b_is_p(src, &toks[j], '(')) {
+          uint32_t cp = find_close(src, toks, te + 1U, j, '(', ')');
+          if (cp <= te && fdepth + 1U < 128U) {
+            /* Pre-register params in next frame (will be entered at `{`) */
+            local_frame_t *nf = &frames[fdepth + 1U];
+            nf->count = 0;
+            pending_fn_params = true;
+            uint32_t pd = 0, bd = 0, cd = 0;
+            bool in_default = false;
+            for (uint32_t pk = j + 1U; pk < cp; pk++) {
+              if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
+              if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
+              if (b_is_p(src, &toks[pk], '[')) { bd++; continue; }
+              if (b_is_p(src, &toks[pk], ']')) { if (bd > 0) bd--; continue; }
+              if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
+              if (b_is_p(src, &toks[pk], '}')) { if (cd > 0) cd--; continue; }
+              if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[pk], '=')) { in_default = true; continue; }
+              if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[pk], ',')) { in_default = false; continue; }
+              if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
+                if (!in_default && pd == 0 && bd == 0 && cd == 0) {
+                  uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                  bnd_u64_set_add(&m->inner_and_global_names, ph);
+                  if (nf->count >= nf->cap) {
+                    uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
+                    uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
+                    if (na) { nf->names = na; nf->cap = nc; }
+                  }
+                  if (nf->count < nf->cap) nf->names[nf->count++] = ph;
+                } else {
+                  /* Reference inside default parameter initializer `function f(x, y = x)`:
+                   * check already-declared params in `nf` first so shadowed params are NOT resolved to top-level! */
+                  uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                  bool shadowed_param = false;
+                  for (uint32_t fi = 0; fi < nf->count; fi++) {
+                    if (nf->names[fi] == rh) { shadowed_param = true; break; }
+                  }
+                  if (!shadowed_param) {
+                    int32_t imp_i = find_import_by_local_h(m, src, toks[pk].start, toks[pk].len, rh);
+                    if (imp_i >= 0) {
+                      mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT);
+                      stmt_add_ref_import(st, (uint32_t)imp_i);
+                    } else {
+                      int32_t dec_i = find_decl_by_name_h(m, src, toks[pk].start, toks[pk].len, rh);
+                      if (dec_i >= 0) {
+                        mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U);
+                        stmt_add_ref_decl(st, (uint32_t)dec_i);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (cp <= te) k = cp;
+        }
+        continue;
+      }
+
+      /* Inner `const`/`let`/`var` binding */
+      if (fdepth > 0 && (b_tok_eq(src, &toks[k], "const", 5U) ||
+                         b_tok_eq(src, &toks[k], "let", 3U) ||
+                         b_tok_eq(src, &toks[k], "var", 3U))) {
+        if (k + 1U <= te && toks[k + 1U].kind == BT_IDENT) {
+          uint64_t lh = bnd_fnv1a(src + toks[k + 1U].start, toks[k + 1U].len);
+          bnd_u64_set_add(&m->inner_and_global_names, lh);
+          local_frame_t *cf = &frames[fdepth];
+          if (cf->count >= cf->cap) {
+            uint32_t nc = cf->cap ? cf->cap * 2U : 8U;
+            uint64_t *na = (uint64_t *)realloc(cf->names, (size_t)nc * sizeof(uint64_t));
+            if (na) { cf->names = na; cf->cap = nc; }
+          }
+          if (cf->count < cf->cap) cf->names[cf->count++] = lh;
+          k++;
+        }
+        continue;
+      }
+
+      /* Check if shadowed by an inner local frame */
+      uint64_t ih = bnd_fnv1a(src + toks[k].start, toks[k].len);
+      bool shadowed = false;
+      for (uint32_t f = fdepth; f > 0; f--) {
+        for (uint32_t fi = 0; fi < frames[f].count; fi++) {
+          if (frames[f].names[fi] == ih) { shadowed = true; break; }
+        }
+        if (shadowed) break;
+      }
+      if (shadowed) continue;
+
+      /* Object literal key `{ key: val }` vs shorthand `{ key }` */
+      bool is_shorthand = false;
+      if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] != 0) {
+        bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
+        if (at_prop && k + 1U <= te) {
+          if (b_is_p(src, &toks[k + 1U], ':') || b_is_p(src, &toks[k + 1U], '(')) continue;
+          if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}')) is_shorthand = true;
+        }
+      }
+
+      /* Free `require('...')` detection (skip `require.resolve`, skip shadowed `require` — Astra Must Fix #6) */
+      if (b_tok_eq(src, &toks[k], "require", 7U)) {
+        if (k + 3U <= te && b_is_p(src, &toks[k + 1U], '(') &&
+            toks[k + 2U].kind == BT_STRING && b_is_p(src, &toks[k + 3U], ')')) {
+          m->is_cjs = true;
+          char *spec = unquote_str(src, &toks[k + 2U]);
+          mod_add_req(m, BND_REQ_REQUIRE, spec, toks[k].start,
+                      toks[k + 3U].start + toks[k + 3U].len,
+                      toks[k + 2U].start, toks[k + 2U].start + toks[k + 2U].len);
+          free(spec);
+          k += 3U;
+          continue;
+        }
+      }
+
+      /* CJS `module.exports` or `exports.foo` detection */
+      if (b_tok_eq(src, &toks[k], "module", 6U) && k + 2U <= te &&
+          b_is_p(src, &toks[k + 1U], '.') && b_tok_eq(src, &toks[k + 2U], "exports", 7U)) {
+        m->is_cjs = true;
+        continue;
+      }
+      if (b_tok_eq(src, &toks[k], "exports", 7U) && k + 1U <= te && b_is_p(src, &toks[k + 1U], '.')) {
+        m->is_cjs = true;
+        continue;
+      }
+
+      /* O(1) declaration name skip */
+      if (toks[k].flags & BTF_DECL_NAME) continue;
+
+      /* Resolve against top-level imports or declarations (pre-hashed O(1) fast reject) */
+      int32_t imp_i = find_import_by_local_h(m, src, toks[k].start, toks[k].len, ih);
+      if (imp_i >= 0) {
+        uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U);
+        /* Detect `ns.f()` method call to preserve `this` (Astra Must Fix #3) */
+        if (m->imports[imp_i].is_namespace && k + 3U <= te &&
+            b_is_p(src, &toks[k + 1U], '.') && toks[k + 2U].kind == BT_IDENT &&
+            b_is_p(src, &toks[k + 3U], '(')) {
+          rflags |= BND_REF_NS_CALL;
+        }
+        mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)imp_i, rflags);
+        stmt_add_ref_import(st, (uint32_t)imp_i);
+        continue;
+      }
+
+      int32_t dec_i = find_decl_by_name_h(m, src, toks[k].start, toks[k].len, ih);
+      if (dec_i >= 0) {
+        uint32_t rflags = is_shorthand ? BND_REF_SHORTHAND : 0U;
+        mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags);
+        stmt_add_ref_decl(st, (uint32_t)dec_i);
+        continue;
+      }
+
+      /* Unbound global identifier: record so scope hoisting never collides with it */
+      bnd_u64_set_add(&m->inner_and_global_names, ih);
+    }
+  }
+
+  for (uint32_t f = 0; f < 128U; f++) free(frames[f].names);
+  free(spans);
+  free(toks);
+  return true;
+
+oom:
+  for (uint32_t f = 0; f < 128U; f++) free(frames[f].names);
+  free(spans);
+  free(toks);
+  m->parse_failed = true;
+  m->parse_error = bnd_strdup("Out of memory while parsing module");
+  return false;
+}

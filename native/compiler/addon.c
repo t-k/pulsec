@@ -17,6 +17,8 @@
 #ifndef TMT_DIRECT
 #include "TmtPulseValidator.h"
 #include "analyzer.h"
+#include "minifier.h"
+#include "bundler.h"
 #include "dts.h"
 #include "dts-batch.h"
 #endif
@@ -2516,6 +2518,495 @@ error: {
 }
 #endif
 
+#ifndef TMT_DIRECT
+/*
+ * minifyJs(source, flags?, defineKeys?, defineVals?) -> string
+ */
+static napi_value minify_js_export(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+    napi_throw_type_error(env, NULL, "minifyJs expects at least 1 argument");
+    return NULL;
+  }
+
+  uint32_t flags = TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS;
+  if (argc >= 2) {
+    napi_valuetype vt;
+    if (napi_typeof(env, argv[1], &vt) == napi_ok && vt == napi_number) {
+      napi_get_value_uint32(env, argv[1], &flags);
+    }
+  }
+
+  /* Read all JS define arrays BEFORE borrowing Buffer/TypedArray memory from argv[0]
+   * so JS getters/proxies on define arrays cannot invalidate the borrowed pointer. */
+  tmt_min_define_t *defs = NULL;
+  char **def_bufs = NULL;
+  uint32_t def_count = 0;
+  if (argc >= 4) {
+    bool is_k = false, is_v = false;
+    if (napi_is_array(env, argv[2], &is_k) == napi_ok && is_k &&
+        napi_is_array(env, argv[3], &is_v) == napi_ok && is_v) {
+      uint32_t klen = 0, vlen = 0;
+      if (napi_get_array_length(env, argv[2], &klen) != napi_ok ||
+          napi_get_array_length(env, argv[3], &vlen) != napi_ok) {
+        napi_throw_error(env, NULL, "Failed to read define arrays");
+        return NULL;
+      }
+      uint32_t n = klen < vlen ? klen : vlen;
+      if (n > 0) {
+        defs = (tmt_min_define_t *)calloc(n, sizeof(tmt_min_define_t));
+        def_bufs = (char **)calloc((size_t)n * 2U, sizeof(char *));
+        if (!defs || !def_bufs) {
+          free(defs);
+          free(def_bufs);
+          napi_throw_error(env, NULL, "Out of memory");
+          return NULL;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+          napi_value kv, vv;
+          size_t kl = 0, vl = 0;
+          if (napi_get_element(env, argv[2], i, &kv) != napi_ok ||
+              napi_get_element(env, argv[3], i, &vv) != napi_ok ||
+              napi_get_value_string_utf8(env, kv, NULL, 0, &kl) != napi_ok ||
+              napi_get_value_string_utf8(env, vv, NULL, 0, &vl) != napi_ok) {
+            for (uint32_t j = 0; j < def_count * 2U; j++) free(def_bufs[j]);
+            free(def_bufs);
+            free(defs);
+            napi_throw_type_error(env, NULL, "define keys and values must be strings");
+            return NULL;
+          }
+          char *kb = (char *)malloc(kl + 1U);
+          char *vb = (char *)malloc(vl + 1U);
+          if (!kb || !vb) {
+            free(kb);
+            free(vb);
+            for (uint32_t j = 0; j < def_count * 2U; j++) free(def_bufs[j]);
+            free(def_bufs);
+            free(defs);
+            napi_throw_error(env, NULL, "Out of memory");
+            return NULL;
+          }
+          napi_get_value_string_utf8(env, kv, kb, kl + 1U, &kl);
+          napi_get_value_string_utf8(env, vv, vb, vl + 1U, &vl);
+          def_bufs[def_count * 2U] = kb;
+          def_bufs[def_count * 2U + 1U] = vb;
+          defs[def_count].key = kb;
+          defs[def_count].key_len = (uint32_t)kl;
+          defs[def_count].value = vb;
+          defs[def_count].value_len = (uint32_t)vl;
+          def_count++;
+        }
+      }
+    }
+  }
+
+  const uint8_t *src = NULL;
+  uint8_t *owned_src = NULL;
+  size_t src_len = 0;
+  bool is_buf = false;
+  if (napi_is_buffer(env, argv[0], &is_buf) == napi_ok && is_buf) {
+    void *data = NULL;
+    if (napi_get_buffer_info(env, argv[0], &data, &src_len) != napi_ok) {
+      for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+      free(def_bufs);
+      free(defs);
+      napi_throw_error(env, NULL, "Failed to read Buffer");
+      return NULL;
+    }
+    src = (const uint8_t *)data;
+  } else {
+    bool is_ta = false;
+    if (napi_is_typedarray(env, argv[0], &is_ta) == napi_ok && is_ta) {
+      napi_typedarray_type tat;
+      void *data = NULL;
+      napi_value ab;
+      size_t byte_off = 0;
+      if (napi_get_typedarray_info(env, argv[0], &tat, &src_len, &data, &ab, &byte_off) != napi_ok ||
+          (tat != napi_uint8_array && tat != napi_uint8_clamped_array)) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+        return NULL;
+      }
+      src = (const uint8_t *)data;
+    } else {
+      if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &src_len) != napi_ok) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+        return NULL;
+      }
+      if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
+        return NULL;
+      }
+      owned_src = (uint8_t *)malloc(src_len + 1U);
+      if (!owned_src) {
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_error(env, NULL, "Out of memory");
+        return NULL;
+      }
+      size_t copied = 0;
+      if (napi_get_value_string_utf8(env, argv[0], (char *)owned_src, src_len + 1U, &copied) != napi_ok) {
+        free(owned_src);
+        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+        free(def_bufs);
+        free(defs);
+        napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
+        return NULL;
+      }
+      src = owned_src;
+      src_len = copied;
+    }
+  }
+
+  if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
+    free(owned_src);
+    for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+    free(def_bufs);
+    free(defs);
+    napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
+    return NULL;
+  }
+
+  tmt_minify_opts_t mopts = { flags, defs, def_count };
+  tmt_min_buf_t out;
+  tmt_min_buf_init(&out);
+  bool ok = tmt_minify_js(src, (uint32_t)src_len, &mopts, &out);
+
+  for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+  free(def_bufs);
+  free(defs);
+  free(owned_src);
+
+  if (!ok) {
+    tmt_min_buf_free(&out);
+    napi_throw_error(env, NULL, "Failed to minify JavaScript");
+    return NULL;
+  }
+
+  napi_value result = NULL;
+  napi_status st = napi_create_string_utf8(env, out.data ? (const char *)out.data : "", out.len, &result);
+  tmt_min_buf_free(&out);
+  if (st != napi_ok) {
+    napi_throw_error(env, NULL, "Failed to allocate minified string");
+    return NULL;
+  }
+  return result;
+}
+
+/*
+ * bundleNative(config) -> { chunks: [...], totalModules, liveModules }
+ */
+static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+    napi_throw_type_error(env, NULL, "bundleNative expects a config object");
+    return NULL;
+  }
+
+  napi_value cfg = argv[0];
+  tmt_bnd_options_t opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.format = TMT_BND_FMT_ESM;
+  opts.flags = TMT_BND_OPT_TREESHAKE;
+  opts.concurrency = 4U;
+
+  char **owned_entries = NULL;
+  char *owned_cwd = NULL;
+  char *owned_global = NULL;
+  char **owned_exts = NULL;
+  tmt_bnd_vfile_t *vfiles = NULL;
+  char **owned_vpaths = NULL;
+  uint8_t **owned_vdata = NULL;
+  tmt_min_define_t *defs = NULL;
+  char **owned_def_strs = NULL;
+  napi_value v;
+  bool has = false;
+
+  /* entries: string[] */
+  if (napi_has_named_property(env, cfg, "entries", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "entries", &v) == napi_ok) {
+    uint32_t elen = 0;
+    if (napi_get_array_length(env, v, &elen) == napi_ok && elen > 0) {
+      owned_entries = (char **)calloc(elen, sizeof(char *));
+      if (!owned_entries) goto oom;
+      for (uint32_t i = 0; i < elen; i++) {
+        napi_value item;
+        size_t sl = 0;
+        if (napi_get_element(env, v, i, &item) != napi_ok ||
+            napi_get_value_string_utf8(env, item, NULL, 0, &sl) != napi_ok) continue;
+        char *buf = (char *)malloc(sl + 1U);
+        if (!buf) goto oom;
+        napi_get_value_string_utf8(env, item, buf, sl + 1U, &sl);
+        owned_entries[opts.entry_count++] = buf;
+      }
+      opts.entries = (const char *const *)owned_entries;
+    }
+  }
+
+  /* cwd: string */
+  if (napi_has_named_property(env, cfg, "cwd", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "cwd", &v) == napi_ok) {
+    napi_valuetype vt;
+    if (napi_typeof(env, v, &vt) == napi_ok && vt == napi_string) {
+      size_t sl = 0;
+      napi_get_value_string_utf8(env, v, NULL, 0, &sl);
+      owned_cwd = (char *)malloc(sl + 1U);
+      if (!owned_cwd) goto oom;
+      napi_get_value_string_utf8(env, v, owned_cwd, sl + 1U, &sl);
+      opts.cwd = owned_cwd;
+    }
+  }
+
+  /* globalName: string */
+  if (napi_has_named_property(env, cfg, "globalName", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "globalName", &v) == napi_ok) {
+    napi_valuetype vt;
+    if (napi_typeof(env, v, &vt) == napi_ok && vt == napi_string) {
+      size_t sl = 0;
+      napi_get_value_string_utf8(env, v, NULL, 0, &sl);
+      owned_global = (char *)malloc(sl + 1U);
+      if (!owned_global) goto oom;
+      napi_get_value_string_utf8(env, v, owned_global, sl + 1U, &sl);
+      opts.global_name = owned_global;
+    }
+  }
+
+  /* format: number (0=esm, 1=cjs, 2=iife) */
+  if (napi_has_named_property(env, cfg, "format", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "format", &v) == napi_ok) {
+    uint32_t fmt = 0;
+    if (napi_get_value_uint32(env, v, &fmt) == napi_ok) opts.format = (tmt_bnd_format_t)fmt;
+  }
+
+  /* flags: number */
+  if (napi_has_named_property(env, cfg, "flags", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "flags", &v) == napi_ok) {
+    uint32_t fl = 0;
+    if (napi_get_value_uint32(env, v, &fl) == napi_ok) opts.flags = fl;
+  }
+
+  /* concurrency: number */
+  if (napi_has_named_property(env, cfg, "concurrency", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "concurrency", &v) == napi_ok) {
+    uint32_t c = 4U;
+    if (napi_get_value_uint32(env, v, &c) == napi_ok && c > 0) opts.concurrency = c;
+  }
+
+  /* external: string[] */
+  if (napi_has_named_property(env, cfg, "external", &has) == napi_ok && has &&
+      napi_get_named_property(env, cfg, "external", &v) == napi_ok) {
+    bool is_arr = false;
+    if (napi_is_array(env, v, &is_arr) == napi_ok && is_arr) {
+      uint32_t n = 0;
+      napi_get_array_length(env, v, &n);
+      if (n > 0) {
+        owned_exts = (char **)calloc(n, sizeof(char *));
+        if (!owned_exts) goto oom;
+        for (uint32_t i = 0; i < n; i++) {
+          napi_value item;
+          size_t sl = 0;
+          if (napi_get_element(env, v, i, &item) != napi_ok ||
+              napi_get_value_string_utf8(env, item, NULL, 0, &sl) != napi_ok) continue;
+          char *buf = (char *)malloc(sl + 1U);
+          if (!buf) goto oom;
+          napi_get_value_string_utf8(env, item, buf, sl + 1U, &sl);
+          owned_exts[opts.external_count++] = buf;
+        }
+        opts.externals = (const char *const *)owned_exts;
+      }
+    }
+  }
+
+  /* defineKeys / defineVals */
+  napi_value dk_val, dv_val;
+  bool has_dk = false, has_dv = false;
+  if (napi_has_named_property(env, cfg, "defineKeys", &has_dk) == napi_ok && has_dk &&
+      napi_has_named_property(env, cfg, "defineVals", &has_dv) == napi_ok && has_dv &&
+      napi_get_named_property(env, cfg, "defineKeys", &dk_val) == napi_ok &&
+      napi_get_named_property(env, cfg, "defineVals", &dv_val) == napi_ok) {
+    bool is_k = false, is_v = false;
+    if (napi_is_array(env, dk_val, &is_k) == napi_ok && is_k &&
+        napi_is_array(env, dv_val, &is_v) == napi_ok && is_v) {
+      uint32_t kl = 0, vl = 0;
+      napi_get_array_length(env, dk_val, &kl);
+      napi_get_array_length(env, dv_val, &vl);
+      uint32_t n = kl < vl ? kl : vl;
+      if (n > 0) {
+        defs = (tmt_min_define_t *)calloc(n, sizeof(tmt_min_define_t));
+        owned_def_strs = (char **)calloc((size_t)n * 2U, sizeof(char *));
+        if (!defs || !owned_def_strs) goto oom;
+        for (uint32_t i = 0; i < n; i++) {
+          napi_value kitem, vitem;
+          size_t ks = 0, vs = 0;
+          if (napi_get_element(env, dk_val, i, &kitem) != napi_ok ||
+              napi_get_element(env, dv_val, i, &vitem) != napi_ok ||
+              napi_get_value_string_utf8(env, kitem, NULL, 0, &ks) != napi_ok ||
+              napi_get_value_string_utf8(env, vitem, NULL, 0, &vs) != napi_ok) continue;
+          char *kb = (char *)malloc(ks + 1U);
+          char *vb = (char *)malloc(vs + 1U);
+          if (!kb || !vb) { free(kb); free(vb); goto oom; }
+          napi_get_value_string_utf8(env, kitem, kb, ks + 1U, &ks);
+          napi_get_value_string_utf8(env, vitem, vb, vs + 1U, &vs);
+          owned_def_strs[opts.define_count * 2U] = kb;
+          owned_def_strs[opts.define_count * 2U + 1U] = vb;
+          defs[opts.define_count].key = kb;
+          defs[opts.define_count].key_len = (uint32_t)ks;
+          defs[opts.define_count].value = vb;
+          defs[opts.define_count].value_len = (uint32_t)vs;
+          opts.define_count++;
+        }
+        opts.defines = defs;
+      }
+    }
+  }
+
+  /* vfilePaths / vfileContents (parallel arrays for virtual files) */
+  napi_value vp_val, vc_val;
+  bool has_vp = false, has_vc = false;
+  if (napi_has_named_property(env, cfg, "vfilePaths", &has_vp) == napi_ok && has_vp &&
+      napi_has_named_property(env, cfg, "vfileContents", &has_vc) == napi_ok && has_vc &&
+      napi_get_named_property(env, cfg, "vfilePaths", &vp_val) == napi_ok &&
+      napi_get_named_property(env, cfg, "vfileContents", &vc_val) == napi_ok) {
+    bool is_p = false, is_c = false;
+    if (napi_is_array(env, vp_val, &is_p) == napi_ok && is_p &&
+        napi_is_array(env, vc_val, &is_c) == napi_ok && is_c) {
+      uint32_t pl = 0, cl = 0;
+      napi_get_array_length(env, vp_val, &pl);
+      napi_get_array_length(env, vc_val, &cl);
+      uint32_t n = pl < cl ? pl : cl;
+      if (n > 0) {
+        vfiles = (tmt_bnd_vfile_t *)calloc(n, sizeof(tmt_bnd_vfile_t));
+        owned_vpaths = (char **)calloc(n, sizeof(char *));
+        owned_vdata = (uint8_t **)calloc(n, sizeof(uint8_t *));
+        if (!vfiles || !owned_vpaths || !owned_vdata) goto oom;
+        for (uint32_t i = 0; i < n; i++) {
+          napi_value pitem, citem;
+          size_t ps = 0;
+          if (napi_get_element(env, vp_val, i, &pitem) != napi_ok ||
+              napi_get_element(env, vc_val, i, &citem) != napi_ok ||
+              napi_get_value_string_utf8(env, pitem, NULL, 0, &ps) != napi_ok) continue;
+          char *pb = (char *)malloc(ps + 1U);
+          if (!pb) goto oom;
+          napi_get_value_string_utf8(env, pitem, pb, ps + 1U, &ps);
+          owned_vpaths[opts.vfile_count] = pb;
+
+          bool is_buf = false;
+          uint8_t *db = NULL;
+          size_t ds = 0;
+          if (napi_is_buffer(env, citem, &is_buf) == napi_ok && is_buf) {
+            void *ptr = NULL;
+            napi_get_buffer_info(env, citem, &ptr, &ds);
+            db = (uint8_t *)malloc(ds + 1U);
+            if (!db) goto oom;
+            if (ds > 0) memcpy(db, ptr, ds);
+            db[ds] = '\0';
+          } else {
+            napi_get_value_string_utf8(env, citem, NULL, 0, &ds);
+            db = (uint8_t *)malloc(ds + 1U);
+            if (!db) goto oom;
+            napi_get_value_string_utf8(env, citem, (char *)db, ds + 1U, &ds);
+          }
+          owned_vdata[opts.vfile_count] = db;
+          vfiles[opts.vfile_count].path = pb;
+          vfiles[opts.vfile_count].path_len = (uint32_t)ps;
+          vfiles[opts.vfile_count].data = db;
+          vfiles[opts.vfile_count].data_len = (uint32_t)ds;
+          opts.vfile_count++;
+        }
+        opts.vfiles = vfiles;
+      }
+    }
+  }
+
+  tmt_bnd_result_t bres;
+  bool ok = tmt_bundle_run(&opts, &bres);
+
+  /* Free input copies */
+  for (uint32_t i = 0; i < opts.entry_count; i++) free(owned_entries[i]);
+  free(owned_entries);
+  free(owned_cwd);
+  free(owned_global);
+  for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]);
+  free(owned_exts);
+  for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]);
+  free(owned_def_strs);
+  free(defs);
+  for (uint32_t i = 0; i < opts.vfile_count; i++) { free(owned_vpaths[i]); free(owned_vdata[i]); }
+  free(owned_vpaths);
+  free(owned_vdata);
+  free(vfiles);
+
+  if (!ok) {
+    const char *msg = bres.error_message ? bres.error_message : "Bundling failed";
+    napi_throw_error(env, NULL, msg);
+    tmt_bnd_result_free(&bres);
+    return NULL;
+  }
+
+  napi_value out_obj, chunks_arr, nv;
+  napi_create_object(env, &out_obj);
+  napi_create_array_with_length(env, bres.chunk_count, &chunks_arr);
+  for (uint32_t i = 0; i < bres.chunk_count; i++) {
+    tmt_bnd_chunk_t *c = &bres.chunks[i];
+    napi_value cobj;
+    napi_create_object(env, &cobj);
+    napi_create_string_utf8(env, c->file_name ? c->file_name : "out.js", NAPI_AUTO_LENGTH, &nv);
+    napi_set_named_property(env, cobj, "fileName", nv);
+    if (c->entry_point) {
+      napi_create_string_utf8(env, c->entry_point, NAPI_AUTO_LENGTH, &nv);
+    } else {
+      napi_get_null(env, &nv);
+    }
+    napi_set_named_property(env, cobj, "entryPoint", nv);
+    napi_create_string_utf8(env, c->code ? (const char *)c->code : "", c->code_len, &nv);
+    napi_set_named_property(env, cobj, "code", nv);
+    if (c->map) {
+      napi_create_string_utf8(env, (const char *)c->map, c->map_len, &nv);
+    } else {
+      napi_get_null(env, &nv);
+    }
+    napi_set_named_property(env, cobj, "map", nv);
+    napi_get_boolean(env, c->is_entry, &nv);
+    napi_set_named_property(env, cobj, "isEntry", nv);
+    napi_get_boolean(env, c->is_dynamic_entry, &nv);
+    napi_set_named_property(env, cobj, "isDynamicEntry", nv);
+    napi_set_element(env, chunks_arr, i, cobj);
+  }
+  napi_set_named_property(env, out_obj, "chunks", chunks_arr);
+  napi_create_uint32(env, bres.total_modules, &nv);
+  napi_set_named_property(env, out_obj, "totalModules", nv);
+  napi_create_uint32(env, bres.live_modules, &nv);
+  napi_set_named_property(env, out_obj, "liveModules", nv);
+
+  tmt_bnd_result_free(&bres);
+  return out_obj;
+
+oom:
+  if (owned_entries) { for (uint32_t i = 0; i < opts.entry_count; i++) free(owned_entries[i]); free(owned_entries); }
+  free(owned_cwd);
+  free(owned_global);
+  if (owned_exts) { for (uint32_t i = 0; i < opts.external_count; i++) free(owned_exts[i]); free(owned_exts); }
+  if (owned_def_strs) { for (uint32_t i = 0; i < opts.define_count * 2U; i++) free(owned_def_strs[i]); free(owned_def_strs); }
+  free(defs);
+  if (owned_vpaths) { for (uint32_t i = 0; i < opts.vfile_count; i++) free(owned_vpaths[i]); free(owned_vpaths); }
+  if (owned_vdata) { for (uint32_t i = 0; i < opts.vfile_count; i++) free(owned_vdata[i]); free(owned_vdata); }
+  free(vfiles);
+  napi_throw_error(env, NULL, "Out of memory");
+  return NULL;
+}
+#endif
+
 static napi_value init(napi_env env, napi_value exports) {
   napi_value entry;
 #ifdef TMT_V8_VALIDATOR
@@ -2605,6 +3096,10 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "analyzeBatchRaw", entry));
   NAPI(napi_create_function(env, "analyzeFilesRaw", NAPI_AUTO_LENGTH, analyze_files_raw, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "analyzeFilesRaw", entry));
+  NAPI(napi_create_function(env, "minifyJs", NAPI_AUTO_LENGTH, minify_js_export, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "minifyJs", entry));
+  NAPI(napi_create_function(env, "bundleNative", NAPI_AUTO_LENGTH, bundle_native_export, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "bundleNative", entry));
 #endif
   NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));
