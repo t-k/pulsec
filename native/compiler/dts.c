@@ -437,6 +437,31 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
 }
 #endif
 
+#ifdef TMT_DTS_USE_SIMD
+/* 1 for any byte that stops structural scanning (\n \r / ; " ' ` , ( ) { } [ ] < > = :). */
+static const uint8_t dts_struct_lut[256] = {
+  ['\n'] = 1, ['\r'] = 1, ['/'] = 1, [';'] = 1, ['"'] = 1, ['\''] = 1,
+  ['`'] = 1, [','] = 1, ['('] = 1, [')'] = 1, ['{'] = 1, ['}'] = 1,
+  ['['] = 1, [']'] = 1, ['<'] = 1, ['>'] = 1, ['='] = 1, [':'] = 1,
+};
+
+static inline uint32_t dts_skip_struct_run(const uint8_t *src, uint32_t i, uint32_t lim) {
+  /* Fast 4-byte scalar pre-check avoids SIMD setup overhead on short tokens (avg ~3.7B in TS). */
+  if (i < lim && dts_struct_lut[src[i]]) return i;
+  if (i + 1U < lim && dts_struct_lut[src[i + 1U]]) return i + 1U;
+  if (i + 2U < lim && dts_struct_lut[src[i + 2U]]) return i + 2U;
+  if (i + 3U < lim && dts_struct_lut[src[i + 3U]]) return i + 3U;
+  i += (lim - i >= 4U) ? 4U : (lim - i);
+  while (i + 16U <= lim) {
+    const unsigned run = dts_simd_struct_run(src + i);
+    i += run;
+    if (run < 16U) return i;
+  }
+  while (i < lim && !dts_struct_lut[src[i]]) i++;
+  return i;
+}
+#endif
+
 /* Module-mode strict binding identifier check (rejects JS reserved & strict-mode reserved words). */
 static inline bool dts_is_valid_binding_ident(const uint8_t *src, uint32_t start, uint32_t len) {
   if (len == 0) return false;
@@ -978,11 +1003,7 @@ static int64_t scan_type_end_ex(const uint8_t *src, uint32_t size, uint32_t pos,
   uint32_t i = pos;
   while (i < size) {
 #ifdef TMT_DTS_USE_SIMD
-    while (size - i >= 16U) {
-      const unsigned run = dts_simd_struct_run(src + i);
-      i += run;
-      if (run < 16U) break;
-    }
+    i = dts_skip_struct_run(src, i, size);
     if (i >= size) break;
 #endif
     const uint8_t c = src[i];
@@ -1047,11 +1068,7 @@ static int64_t scan_stmt_end(const uint8_t *src, uint32_t size, uint32_t pos, bo
   uint32_t i = pos;
   while (i < size) {
 #ifdef TMT_DTS_USE_SIMD
-    while (size - i >= 16U) {
-      const unsigned run = dts_simd_struct_run(src + i);
-      i += run;
-      if (run < 16U) break;
-    }
+    i = dts_skip_struct_run(src, i, size);
     if (i >= size) break;
 #endif
     const uint8_t c = src[i];
@@ -2005,11 +2022,7 @@ static bool validate_type_body_annotated(const uint8_t *src, uint32_t body_start
     uint32_t i = p;
     for (; i < body_end; ) {
 #ifdef TMT_DTS_USE_SIMD
-      while (body_end - i >= 16U) {
-        const unsigned run = dts_simd_struct_run(src + i);
-        i += run;
-        if (run < 16U) break;
-      }
+      i = dts_skip_struct_run(src, i, body_end);
       if (i >= body_end) break;
 #endif
       const uint8_t c = src[i];
@@ -2347,11 +2360,7 @@ static int64_t find_top_comma(const uint8_t *src, uint32_t pos, uint32_t lim) {
   uint32_t ep = pos;
   while (ep < lim) {
 #ifdef TMT_DTS_USE_SIMD
-    while (lim - ep >= 16U) {
-      const unsigned run = dts_simd_struct_run(src + ep);
-      ep += run;
-      if (run < 16U) break;
-    }
+    ep = dts_skip_struct_run(src, ep, lim);
     if (ep >= lim) break;
 #endif
     const uint8_t ec = src[ep];
