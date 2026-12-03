@@ -1,0 +1,9 @@
+Mode: single_bundle, multi_entry, emit_project
+Source: disk, virtual_files
+Resolver: relative, ts_esm_ext, tsconfig_paths, external_filter
+Cache: none, cold, warm_hit, warm_invalidated
+Option: default, banner_footer, diagnostic_error
+
+IF [Mode] = "emit_project" THEN [Source] = "disk";
+IF [Resolver] = "tsconfig_paths" THEN [Source] = "disk";
+IF [Mode] = "emit_project" THEN [Resolver] = "relative";

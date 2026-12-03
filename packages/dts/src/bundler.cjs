@@ -1,0 +1,828 @@
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const { loadTsconfig } = require('./tsconfig.cjs');
+const {
+  FastModuleResolver,
+  extractModuleSpecifiers,
+  normalizeVirtualPath,
+  toPosix,
+} = require('./resolver.cjs');
+
+const { assembleBundle } = require('./assemble.cjs');
+
+function loadPulsecDts() {
+  try {
+    return require('pulsec/dts');
+  } catch {
+    return require('../../../src/dts.cjs');
+  }
+}
+
+const pulsecDts = loadPulsecDts();
+const DTS_FILE_RE = /\.d\.(?:[cm]?ts)$/i;
+
+function normalizeFileMap(rawFiles) {
+  if (!rawFiles) return null;
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(rawFiles)) {
+    out[normalizeVirtualPath(k)] = v;
+  }
+  return out;
+}
+
+function sourcesEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a === 'string' && typeof b === 'string') return a === b;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (a.byteLength !== b.byteLength) return false;
+    return Buffer.compare(a, b) === 0;
+  }
+  return false;
+}
+
+/**
+ * Creates an incremental in-memory cache for `.d.ts` emission results.
+ */
+function createDtsCache() {
+  const diskCache = new Map();
+  const memCache = new Map();
+  const stats = { hits: 0, misses: 0 };
+
+  return {
+    stats,
+    getDisk(filePath, mtimeMs, size) {
+      const entry = diskCache.get(filePath);
+      if (entry && entry.mtimeMs === mtimeMs && entry.size === size) {
+        stats.hits++;
+        return entry;
+      }
+      stats.misses++;
+      return null;
+    },
+    setDisk(filePath, mtimeMs, size, result) {
+      diskCache.set(filePath, { mtimeMs, size, result });
+    },
+    getMem(filePath, source) {
+      const entry = memCache.get(filePath);
+      if (entry && sourcesEqual(entry.source, source)) {
+        stats.hits++;
+        return entry;
+      }
+      stats.misses++;
+      return null;
+    },
+    setMem(filePath, source, result) {
+      // Snapshot mutable Uint8Array inputs so subsequent in-place edits cannot cause stale cache hits.
+      const snapshot = source instanceof Uint8Array ? Buffer.from(source) : source;
+      memCache.set(filePath, { source: snapshot, result });
+    },
+    invalidate(filePath) {
+      diskCache.delete(filePath);
+      memCache.delete(filePath);
+    },
+    clear() {
+      diskCache.clear();
+      memCache.clear();
+      stats.hits = 0;
+      stats.misses = 0;
+    },
+  };
+}
+
+function resolveTsconfigOption(tsconfig) {
+  if (!tsconfig) return null;
+  if (typeof tsconfig === 'string') return loadTsconfig(tsconfig);
+  if (typeof tsconfig === 'object') return tsconfig;
+  return null;
+}
+
+function applyBannerFooter(code, banner, footer) {
+  if (code === null) return null;
+  let out = code;
+  if (banner) out = `${banner.endsWith('\n') ? banner : `${banner}\n`}${out}`;
+  if (footer) out = `${out.endsWith('\n') ? out : `${out}\n`}${footer.endsWith('\n') ? footer : `${footer}\n`}`;
+  return out;
+}
+
+function discoverEntryGraph(entryPath, resolver, fileMap, sharedSources, sharedStats, sharedSpecs, diagnostics) {
+  const normalizedEntry = fileMap
+    ? normalizeVirtualPath(entryPath)
+    : toPosix(path.resolve(entryPath));
+
+  const visited = new Set();
+  const order = [];
+
+  function visit(file) {
+    if (visited.has(file)) return;
+    visited.add(file);
+
+    let source = sharedSources.get(file);
+    if (source === undefined) {
+      try {
+        if (fileMap) {
+          source = fileMap[file];
+          if (source === undefined) throw new Error(`Virtual file not found: ${file}`);
+        } else {
+          const st = fs.statSync(file);
+          source = fs.readFileSync(file);
+          sharedStats.set(file, { mtimeMs: st.mtimeMs, size: st.size });
+        }
+      } catch (err) {
+        diagnostics.push({
+          file,
+          code: 'ENOENT',
+          severity: 'error',
+          message: err instanceof Error ? err.message : String(err),
+          start: 0,
+          end: 0,
+        });
+        return;
+      }
+      sharedSources.set(file, source);
+    }
+
+    let specs = sharedSpecs.get(file);
+    if (specs === undefined) {
+      const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+      specs = extractModuleSpecifiers(text);
+      sharedSpecs.set(file, specs);
+    }
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      const res = resolver.resolve(file, spec);
+      if (res.external) continue;
+      if (!res.path) {
+        diagnostics.push({
+          file,
+          code: 'UNRESOLVED_MODULE',
+          severity: 'error',
+          message: `Cannot resolve module "${spec}"`,
+          start: 0,
+          end: 0,
+        });
+      } else {
+        visit(res.path);
+      }
+    }
+    order.push(file);
+  }
+
+  visit(normalizedEntry);
+  return { entry: normalizedEntry, order };
+}
+
+function emitMissingSync(uniqueFiles, sharedSources, sharedStats, fileMap, cache, concurrency) {
+  const resultsByFile = new Map();
+  const toEmit = [];
+  let cacheHits = 0;
+  let cacheMisses = 0;
+
+  for (let i = 0; i < uniqueFiles.length; i++) {
+    const file = uniqueFiles[i];
+    const rawSource = sharedSources.get(file);
+    // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
+    const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
+    if (DTS_FILE_RE.test(file)) {
+      const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+      resultsByFile.set(file, { backend: 'passthrough', code: text, diagnostics: [] });
+      continue;
+    }
+    if (cache) {
+      let cached = null;
+      if (fileMap) {
+        cached = cache.getMem(file, source);
+      } else {
+        const st = sharedStats.get(file);
+        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size);
+      }
+      if (cached) {
+        resultsByFile.set(file, cached.result);
+        cacheHits++;
+        continue;
+      }
+    }
+    cacheMisses++;
+    toEmit.push({ file, source });
+  }
+
+  if (toEmit.length > 0) {
+    const emitted = pulsecDts.emitDeclarationsSync(toEmit, { concurrency });
+    for (let i = 0; i < toEmit.length; i++) {
+      const file = toEmit[i].file;
+      const res = emitted[i];
+      resultsByFile.set(file, res);
+      if (cache) {
+        if (fileMap) {
+          cache.setMem(file, toEmit[i].source, res);
+        } else {
+          const st = sharedStats.get(file);
+          if (st) cache.setDisk(file, st.mtimeMs, st.size, res);
+        }
+      }
+    }
+  }
+
+  return { resultsByFile, cacheHits, cacheMisses };
+}
+
+async function emitMissingAsync(uniqueFiles, sharedSources, sharedStats, fileMap, cache, concurrency) {
+  const resultsByFile = new Map();
+  const toEmit = [];
+  let cacheHits = 0;
+  let cacheMisses = 0;
+
+  for (let i = 0; i < uniqueFiles.length; i++) {
+    const file = uniqueFiles[i];
+    const rawSource = sharedSources.get(file);
+    // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
+    const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
+    if (DTS_FILE_RE.test(file)) {
+      const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+      resultsByFile.set(file, { backend: 'passthrough', code: text, diagnostics: [] });
+      continue;
+    }
+    if (cache) {
+      let cached = null;
+      if (fileMap) {
+        cached = cache.getMem(file, source);
+      } else {
+        const st = sharedStats.get(file);
+        if (st) cached = cache.getDisk(file, st.mtimeMs, st.size);
+      }
+      if (cached) {
+        resultsByFile.set(file, cached.result);
+        cacheHits++;
+        continue;
+      }
+    }
+    cacheMisses++;
+    toEmit.push({ file, source });
+  }
+
+  if (toEmit.length > 0) {
+    const emitted = await pulsecDts.emitDeclarations(toEmit, { concurrency });
+    for (let i = 0; i < toEmit.length; i++) {
+      const file = toEmit[i].file;
+      const res = emitted[i];
+      resultsByFile.set(file, res);
+      if (cache) {
+        if (fileMap) {
+          cache.setMem(file, toEmit[i].source, res);
+        } else {
+          const st = sharedStats.get(file);
+          if (st) cache.setDisk(file, st.mtimeMs, st.size, res);
+        }
+      }
+    }
+  }
+
+  return { resultsByFile, cacheHits, cacheMisses };
+}
+
+function finalizeEntryBundle(entry, order, resultsByFile, fileMap, resolveSpec, banner, footer) {
+  const diagnostics = [];
+  const dtsByFile = new Map();
+  for (let i = 0; i < order.length; i++) {
+    const file = order[i];
+    const r = resultsByFile.get(file);
+    if (!r || r.code === null || (r.diagnostics && r.diagnostics.length > 0)) {
+      if (r && r.diagnostics) diagnostics.push(...r.diagnostics);
+    } else {
+      dtsByFile.set(file, r.code);
+    }
+  }
+  if (diagnostics.length > 0) {
+    return { code: null, files: order, diagnostics };
+  }
+  const assembled = assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec);
+  return {
+    code: applyBannerFooter(assembled.code, banner, footer),
+    files: order,
+    diagnostics: assembled.diagnostics,
+  };
+}
+
+/**
+ * Bundles a single entry TypeScript module into a single `.d.ts` file (sync).
+ */
+function bundleDeclarationsSync(options) {
+  if (!options || typeof options !== 'object' || typeof options.entry !== 'string') {
+    throw new TypeError('bundleDeclarationsSync requires { entry: string }');
+  }
+  const fileMap = normalizeFileMap(options.files);
+  const tsconfig = resolveTsconfigOption(options.tsconfig);
+  const resolver = new FastModuleResolver({
+    fileMap,
+    tsconfig,
+    external: options.external,
+  });
+  const sharedSources = new Map();
+  const sharedStats = new Map();
+  const sharedSpecs = new Map();
+  const graphDiags = [];
+  const { entry, order } = discoverEntryGraph(
+    options.entry,
+    resolver,
+    fileMap,
+    sharedSources,
+    sharedStats,
+    sharedSpecs,
+    graphDiags,
+  );
+  if (graphDiags.length > 0) {
+    return { code: null, files: order, diagnostics: graphDiags };
+  }
+
+  const { resultsByFile } = emitMissingSync(
+    order,
+    sharedSources,
+    sharedStats,
+    fileMap,
+    options.cache || null,
+    options.concurrency,
+  );
+  return finalizeEntryBundle(
+    entry,
+    order,
+    resultsByFile,
+    fileMap,
+    (from, spec) => resolver.resolve(from, spec),
+    options.banner,
+    options.footer,
+  );
+}
+
+/**
+ * Bundles a single entry TypeScript module into a single `.d.ts` file (async, multi-threaded).
+ */
+async function bundleDeclarations(options) {
+  if (!options || typeof options !== 'object' || typeof options.entry !== 'string') {
+    throw new TypeError('bundleDeclarations requires { entry: string }');
+  }
+  const fileMap = normalizeFileMap(options.files);
+  const tsconfig = resolveTsconfigOption(options.tsconfig);
+  const resolver = new FastModuleResolver({
+    fileMap,
+    tsconfig,
+    external: options.external,
+  });
+  const sharedSources = new Map();
+  const sharedStats = new Map();
+  const sharedSpecs = new Map();
+  const graphDiags = [];
+  const { entry, order } = discoverEntryGraph(
+    options.entry,
+    resolver,
+    fileMap,
+    sharedSources,
+    sharedStats,
+    sharedSpecs,
+    graphDiags,
+  );
+  if (graphDiags.length > 0) {
+    return { code: null, files: order, diagnostics: graphDiags };
+  }
+
+  const { resultsByFile } = await emitMissingAsync(
+    order,
+    sharedSources,
+    sharedStats,
+    fileMap,
+    options.cache || null,
+    options.concurrency,
+  );
+  return finalizeEntryBundle(
+    entry,
+    order,
+    resultsByFile,
+    fileMap,
+    (from, spec) => resolver.resolve(from, spec),
+    options.banner,
+    options.footer,
+  );
+}
+
+function normalizeEntriesInput(entries) {
+  if (Array.isArray(entries)) {
+    const out = [];
+    const seen = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const base = path.basename(e).replace(/\.(?:[cm]?ts|tsx)$/i, '');
+      if (seen.has(base)) {
+        throw new Error(`Duplicate entry output name "${base}" for "${seen.get(base)}" and "${e}"; pass an object map { name: entryPath } to disambiguate`);
+      }
+      seen.set(base, e);
+      out.push({ name: base, entry: e });
+    }
+    return out;
+  }
+  if (entries && typeof entries === 'object') {
+    return Object.entries(entries).map(([name, entry]) => ({ name, entry }));
+  }
+  throw new TypeError('bundleEntries requires `entries` as string[] or Record<string, string>');
+}
+
+/**
+ * Bundles multiple entry points in a single shared native parallel batch.
+ * Shared dependencies are emitted only once across all entries.
+ */
+async function bundleEntries(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('bundleEntries requires an options object');
+  }
+  const normalizedEntries = normalizeEntriesInput(options.entries);
+  const fileMap = normalizeFileMap(options.files);
+  const tsconfig = resolveTsconfigOption(options.tsconfig);
+  const resolver = new FastModuleResolver({
+    fileMap,
+    tsconfig,
+    external: options.external,
+  });
+
+  const sharedSources = new Map();
+  const sharedStats = new Map();
+  const sharedSpecs = new Map();
+  const uniqueSet = new Set();
+  const uniqueFiles = [];
+  const entryGraphs = [];
+  const allDiagnostics = [];
+
+  for (let i = 0; i < normalizedEntries.length; i++) {
+    const { name, entry: rawEntry } = normalizedEntries[i];
+    const graphDiags = [];
+    const { entry, order } = discoverEntryGraph(
+      rawEntry,
+      resolver,
+      fileMap,
+      sharedSources,
+      sharedStats,
+      sharedSpecs,
+      graphDiags,
+    );
+    for (let j = 0; j < order.length; j++) {
+      if (!uniqueSet.has(order[j])) {
+        uniqueSet.add(order[j]);
+        uniqueFiles.push(order[j]);
+      }
+    }
+    entryGraphs.push({ name, entry, order, graphDiags });
+    if (graphDiags.length > 0) allDiagnostics.push(...graphDiags);
+  }
+
+  const { resultsByFile, cacheHits, cacheMisses } = await emitMissingAsync(
+    uniqueFiles,
+    sharedSources,
+    sharedStats,
+    fileMap,
+    options.cache || null,
+    options.concurrency,
+  );
+
+  const resolveSpec = (from, spec) => resolver.resolve(from, spec);
+  const outputs = Object.create(null);
+  for (let i = 0; i < entryGraphs.length; i++) {
+    const { name, entry, order, graphDiags } = entryGraphs[i];
+    if (graphDiags.length > 0) {
+      outputs[name] = { code: null, files: order, diagnostics: graphDiags };
+      continue;
+    }
+    const res = finalizeEntryBundle(
+      entry,
+      order,
+      resultsByFile,
+      fileMap,
+      resolveSpec,
+      options.banner,
+      options.footer,
+    );
+    outputs[name] = res;
+    if (res.diagnostics.length > 0) allDiagnostics.push(...res.diagnostics);
+  }
+
+  return {
+    entries: outputs,
+    files: uniqueFiles,
+    diagnostics: allDiagnostics,
+    cacheHits,
+    cacheMisses,
+  };
+}
+
+function isWithinDir(baseReal, targetPath) {
+  const rel = path.relative(baseReal, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function toDtsPath(filePath) {
+  return filePath
+    .replace(/\.mts$/i, '.d.mts')
+    .replace(/\.cts$/i, '.d.cts')
+    .replace(/\.tsx?$/i, '.d.ts');
+}
+
+function resolveCanonicalDest(outDirReal, destPath) {
+  const parts = [];
+  let cur = destPath;
+  while (cur !== outDirReal && cur !== path.dirname(cur)) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      parts.push(path.basename(cur));
+      cur = path.dirname(cur);
+    }
+  }
+  return parts.length > 0 ? path.join(outDirReal, ...parts.reverse()) : outDirReal;
+}
+
+function assertSafeOutputTarget(outDirReal, destPath) {
+  if (!isWithinDir(outDirReal, destPath)) {
+    throw new Error(`Refusing to write outside outDir: ${destPath}`);
+  }
+  let cur = destPath;
+  while (cur !== outDirReal && cur !== path.dirname(cur)) {
+    let lst = null;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (lst && lst.isSymbolicLink()) {
+      let real;
+      try {
+        real = fs.realpathSync(cur);
+      } catch {
+        // Dangling symlink: reject because its target cannot be proven to stay inside outDirReal.
+        throw new Error(`Refusing to follow dangling symlink escaping outDir: ${cur}`);
+      }
+      if (real !== outDirReal && !isWithinDir(outDirReal, real)) {
+        throw new Error(`Refusing to follow symlink escaping outDir: ${cur}`);
+      }
+    }
+    cur = path.dirname(cur);
+  }
+}
+
+function collectTsFiles(targets) {
+  const out = [];
+  const seenDirs = new Set();
+  const seenFiles = new Set();
+
+  const walk = p => {
+    const st = fs.statSync(p);
+    if (st.isDirectory()) {
+      const realDir = fs.realpathSync(p);
+      if (seenDirs.has(realDir)) return;
+      seenDirs.add(realDir);
+      for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+        walk(path.join(p, entry.name));
+      }
+    } else if (st.isFile() && /\.(?:[cm]?ts|tsx)$/i.test(p) && !/\.d\.(?:[cm]?ts|tsx)$/i.test(p)) {
+      const realFile = fs.realpathSync(p);
+      if (!seenFiles.has(realFile)) {
+        seenFiles.add(realFile);
+        out.push(realFile);
+      }
+    }
+  };
+  for (let i = 0; i < targets.length; i++) walk(path.resolve(targets[i]));
+  out.sort();
+  return out;
+}
+
+/**
+ * Emits `.d.ts` files for an entire directory/file list using parallel I/O and
+ * pulsec's native OS thread pool.
+ */
+async function emitProject(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('emitProject requires an options object');
+  }
+  const tsconfig = resolveTsconfigOption(options.tsconfig);
+  const inputs = Array.isArray(options.inputs)
+    ? options.inputs
+    : typeof options.inputs === 'string'
+      ? [options.inputs]
+      : tsconfig && tsconfig.rootDir
+        ? [tsconfig.rootDir]
+        : [];
+  if (inputs.length === 0) {
+    throw new Error('emitProject requires `inputs` (or a tsconfig with rootDir)');
+  }
+  const outDirRaw = options.outDir || (tsconfig && tsconfig.outDir);
+  if (!outDirRaw) {
+    throw new Error('emitProject requires `outDir` (or a tsconfig with outDir)');
+  }
+
+  const files = collectTsFiles(inputs);
+  if (files.length === 0) {
+    return { written: [], skipped: [], diagnostics: [] };
+  }
+
+  const inferredRoot = options.rootDir
+    || (tsconfig && tsconfig.rootDir)
+    || (inputs.length === 1 && fs.statSync(path.resolve(inputs[0])).isDirectory()
+      ? path.resolve(inputs[0])
+      : process.cwd());
+  const rootDirReal = fs.realpathSync(path.resolve(inferredRoot));
+  const outDirAbs = path.resolve(outDirRaw);
+  fs.mkdirSync(outDirAbs, { recursive: true });
+  const outDirReal = fs.realpathSync(outDirAbs);
+
+  const planned = [];
+  const seenDest = new Map();
+  const seenRealDest = new Map();
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (!isWithinDir(rootDirReal, f)) {
+      throw new Error(`Input file is outside rootDir (${rootDirReal}): ${f}`);
+    }
+    const rel = path.relative(rootDirReal, f);
+    const dest = path.resolve(outDirReal, toDtsPath(rel));
+    assertSafeOutputTarget(outDirReal, dest);
+    if (seenDest.has(dest)) {
+      throw new Error(`Output path collision: ${seenDest.get(dest)} and ${f} both map to ${dest}`);
+    }
+    const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+    if (seenRealDest.has(canonicalDest)) {
+      throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
+    }
+    seenDest.set(dest, f);
+    seenRealDest.set(canonicalDest, f);
+    planned.push({ file: f, dest });
+  }
+
+  // Parallel file stat; read file bytes only on cache miss.
+  const cache = options.cache || null;
+  const skipUnchanged = options.skipUnchanged !== false;
+  let cacheHits = 0;
+  let cacheMisses = 0;
+  const loaded = await Promise.all(
+    planned.map(async p => {
+      const st = await fsp.stat(p.file);
+      const key = toPosix(p.file);
+      if (cache) {
+        const hit = cache.getDisk(key, st.mtimeMs, st.size);
+        if (hit) {
+          cacheHits++;
+          return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: null, cachedResult: hit.result };
+        }
+      }
+      cacheMisses++;
+      const buf = await fsp.readFile(p.file);
+      return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: buf, cachedResult: null };
+    }),
+  );
+
+  const resultsByFile = new Map();
+  const toEmit = [];
+  const toEmitMeta = [];
+  for (let i = 0; i < loaded.length; i++) {
+    const item = loaded[i];
+    if (item.cachedResult) {
+      resultsByFile.set(item.key, item.cachedResult);
+    } else {
+      toEmit.push({ file: item.key, source: item.source });
+      toEmitMeta.push(item);
+    }
+  }
+
+  if (toEmit.length > 0) {
+    const emitted = await pulsecDts.emitDeclarations(toEmit, { concurrency: options.concurrency });
+    for (let i = 0; i < toEmit.length; i++) {
+      const item = toEmitMeta[i];
+      const res = emitted[i];
+      resultsByFile.set(item.key, res);
+      if (cache) cache.setDisk(item.key, item.mtimeMs, item.size, res);
+    }
+  }
+
+  const diagnostics = [];
+  for (let i = 0; i < loaded.length; i++) {
+    const r = resultsByFile.get(loaded[i].key);
+    if (!r || r.code === null || (r.diagnostics && r.diagnostics.length > 0)) {
+      if (r && r.diagnostics) diagnostics.push(...r.diagnostics);
+    }
+  }
+  if (diagnostics.length > 0) {
+    return { written: [], skipped: [], diagnostics, cacheHits, cacheMisses };
+  }
+
+  // Ensure unique parent directories once, then write in parallel.
+  const dirs = new Set();
+  for (let i = 0; i < loaded.length; i++) dirs.add(path.dirname(loaded[i].dest));
+  for (const d of dirs) fs.mkdirSync(d, { recursive: true });
+
+  const written = [];
+  const skipped = [];
+  await Promise.all(
+    loaded.map(async item => {
+      assertSafeOutputTarget(outDirReal, item.dest);
+      const code = applyBannerFooter(resultsByFile.get(item.key).code, options.banner, options.footer);
+      if (skipUnchanged && fs.existsSync(item.dest)) {
+        try {
+          const prev = await fsp.readFile(item.dest, 'utf8');
+          if (prev === code) {
+            skipped.push(item.dest);
+            return;
+          }
+        } catch {
+          // proceed to write
+        }
+      }
+      await fsp.writeFile(item.dest, code, 'utf8');
+      written.push(item.dest);
+    }),
+  );
+
+  written.sort();
+  skipped.sort();
+  return { written, skipped, diagnostics: [], cacheHits, cacheMisses };
+}
+
+/**
+ * High-level declaration build helper supporting both bundled and per-file modes.
+ */
+async function buildDeclarations(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('buildDeclarations requires an options object');
+  }
+  if (options.bundle) {
+    const entries = options.entries || (options.entry ? [options.entry] : null);
+    if (!entries) throw new Error('buildDeclarations({ bundle: true }) requires `entry` or `entries`');
+    const res = await bundleEntries({
+      entries,
+      files: options.files,
+      tsconfig: options.tsconfig,
+      external: options.external,
+      concurrency: options.concurrency,
+      cache: options.cache,
+      banner: options.banner,
+      footer: options.footer,
+    });
+    const written = [];
+    if (res.diagnostics.length === 0 && (options.out || options.outDir)) {
+      const entryNames = Object.keys(res.entries);
+      if (options.out && entryNames.length === 1) {
+        const outPath = path.resolve(options.out);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        await fsp.writeFile(outPath, res.entries[entryNames[0]].code, 'utf8');
+        written.push(outPath);
+      } else if (options.outDir) {
+        const outDirAbs = path.resolve(options.outDir);
+        fs.mkdirSync(outDirAbs, { recursive: true });
+        const outDirReal = fs.realpathSync(outDirAbs);
+        // Pre-validate all output targets and detect string/symlink collisions before writing any file.
+        const plannedWrites = [];
+        const seenDest = new Map();
+        const seenRealDest = new Map();
+        for (let i = 0; i < entryNames.length; i++) {
+          const name = entryNames[i];
+          const fileName = name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')
+            ? name
+            : `${name}.d.ts`;
+          const dest = path.resolve(outDirReal, fileName);
+          assertSafeOutputTarget(outDirReal, dest);
+          if (seenDest.has(dest)) {
+            throw new Error(`Output path collision: "${seenDest.get(dest)}" and "${name}" both map to ${dest}`);
+          }
+          const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+          if (seenRealDest.has(canonicalDest)) {
+            throw new Error(`Output path collision via symlink: "${seenRealDest.get(canonicalDest)}" and "${name}" both map to ${canonicalDest}`);
+          }
+          seenDest.set(dest, name);
+          seenRealDest.set(canonicalDest, name);
+          plannedWrites.push({ name, dest });
+        }
+        await Promise.all(
+          plannedWrites.map(async ({ name, dest }) => {
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            assertSafeOutputTarget(outDirReal, dest);
+            await fsp.writeFile(dest, res.entries[name].code, 'utf8');
+            written.push(dest);
+          }),
+        );
+        written.sort();
+      }
+    }
+    return { ...res, written };
+  }
+  return emitProject(options);
+}
+
+module.exports = {
+  emitDeclaration: pulsecDts.emitDeclaration,
+  emitDeclarations: pulsecDts.emitDeclarations,
+  emitDeclarationsSync: pulsecDts.emitDeclarationsSync,
+  bundleDeclarations,
+  bundleDeclarationsSync,
+  bundleEntries,
+  emitProject,
+  buildDeclarations,
+  createDtsCache,
+};
