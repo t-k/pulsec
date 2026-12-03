@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { native, buildNativeOpts, decodeRawAnalysis } = require('./decode.cjs');
 const { FastModuleResolver, normalizeVirtualPath, toPosix } = require('./resolver.cjs');
+const { analyzeModuleSymbolUsage } = require('./symbols.cjs');
 
 function defaultConcurrency(override) {
   if (typeof override === 'number' && override >= 1) return Math.floor(override);
@@ -82,6 +83,44 @@ function createAnalyzerCache() {
       stats.misses = 0;
     },
   };
+}
+
+function extractOpaqueDynamicDependencies(fromFile, analysis, options) {
+  const includeDynamic = options.includeDynamicImports !== false;
+  const includeRequires = options.includeRequires !== false;
+  const opaque = [];
+
+  if (includeDynamic && analysis && Array.isArray(analysis.dynamicImports)) {
+    for (let i = 0; i < analysis.dynamicImports.length; i++) {
+      const dyn = analysis.dynamicImports[i];
+      if (dyn.isDynamic || !dyn.specifier) {
+        opaque.push({
+          file: fromFile,
+          kind: 'dynamic-import',
+          specifier: null,
+          start: dyn.start,
+          end: dyn.end,
+        });
+      }
+    }
+  }
+
+  if (includeRequires && analysis && Array.isArray(analysis.requires)) {
+    for (let i = 0; i < analysis.requires.length; i++) {
+      const req = analysis.requires[i];
+      if (req.isDynamic || !req.specifier) {
+        opaque.push({
+          file: fromFile,
+          kind: 'require',
+          specifier: null,
+          start: req.start,
+          end: req.end,
+        });
+      }
+    }
+  }
+
+  return opaque;
 }
 
 function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
@@ -483,9 +522,174 @@ class DependencyGraph {
   }
 
   /**
-   * Export usage map for a single file: Map<exportName, Set<consumerFile>>.
+   * List opaque (non-statically-resolvable) dynamic import / require sites
+   * for a single file or across the entire graph.
    */
-  getExportUsage(file) {
+  getOpaqueDynamicDependencies(file) {
+    if (file !== undefined) {
+      const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+      const node = this.nodes.get(key);
+      return node && Array.isArray(node.opaqueDynamicDependencies)
+        ? node.opaqueDynamicDependencies.slice()
+        : [];
+    }
+    const all = [];
+    for (const node of this.nodes.values()) {
+      if (Array.isArray(node.opaqueDynamicDependencies)) {
+        for (let i = 0; i < node.opaqueDynamicDependencies.length; i++) {
+          all.push(node.opaqueDynamicDependencies[i]);
+        }
+      }
+    }
+    return all;
+  }
+
+  /**
+   * Return all module file paths that contain at least one opaque dynamic dependency.
+   */
+  getOpaqueDynamicModules() {
+    const out = [];
+    for (const [file, node] of this.nodes.entries()) {
+      if (node.hasOpaqueDynamicDependencies) out.push(file);
+    }
+    return out;
+  }
+
+  /**
+   * Whether the specified file (or any module in the graph) has opaque dynamic dependencies.
+   */
+  hasOpaqueDynamicDependencies(file) {
+    if (file !== undefined) {
+      const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+      const node = this.nodes.get(key);
+      return Boolean(node && node.hasOpaqueDynamicDependencies);
+    }
+    for (const node of this.nodes.values()) {
+      if (node.hasOpaqueDynamicDependencies) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Analyze symbol-level import binding references for a single module in the graph.
+   */
+  getModuleSymbolUsage(file) {
+    const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
+    const node = this.nodes.get(key);
+    if (!node || !node.analysis) return { file: key, bindings: [], unusedImports: [] };
+    if (node._symbolUsage) return node._symbolUsage;
+
+    let source = null;
+    if (this.fileMap) {
+      source = this.fileMap[key];
+    } else {
+      try {
+        source = fs.readFileSync(key, 'utf8');
+      } catch {
+        source = null;
+      }
+    }
+    if (source === null || source === undefined) {
+      return { file: key, bindings: [], unusedImports: [] };
+    }
+    const usage = analyzeModuleSymbolUsage(key, source, node.analysis);
+    node._symbolUsage = usage;
+    return usage;
+  }
+
+  /**
+   * Find imported bindings that are never referenced anywhere inside their importing module.
+   */
+  findUnusedImports(opts = {}) {
+    const includeTypeImports = opts.includeTypeImports !== false;
+    const unused = [];
+    for (const file of this.nodes.keys()) {
+      const usage = this.getModuleSymbolUsage(file);
+      for (let i = 0; i < usage.unusedImports.length; i++) {
+        const b = usage.unusedImports[i];
+        if (!includeTypeImports && b.isType) continue;
+        unused.push(b);
+      }
+    }
+    return unused;
+  }
+
+  /**
+   * Build a symbol-level dependency graph connecting imported bindings to target exports,
+   * including binding IDs, reference locations, and reference kinds.
+   */
+  getSymbolGraph() {
+    const nodes = [];
+    const edges = [];
+    for (const [file, node] of this.nodes.entries()) {
+      if (!node.analysis) continue;
+      for (let i = 0; i < node.analysis.exports.length; i++) {
+        const exp = node.analysis.exports[i];
+        nodes.push({
+          id: `${file}#${exp.name}`,
+          file,
+          name: exp.name,
+          kind: exp.kind,
+          isType: exp.isType,
+          declaration: exp.declaration,
+        });
+      }
+
+      const symUsage = this.getModuleSymbolUsage(file);
+      const bySpecLocal = new Map();
+      for (let i = 0; i < symUsage.bindings.length; i++) {
+        const b = symUsage.bindings[i];
+        bySpecLocal.set(`${b.specifier}\0${b.local}`, b);
+      }
+
+      for (let i = 0; i < node.edges.length; i++) {
+        const e = node.edges[i];
+        if (!e.to || !Array.isArray(e.bindings)) continue;
+        if (e.kind === 'import' || e.kind === 'type-import') {
+          for (let b = 0; b < e.bindings.length; b++) {
+            const bind = e.bindings[b];
+            const sym = bySpecLocal.get(`${e.specifier}\0${bind.local}`);
+            const targetExport = bind.kind === 'default' ? 'default' : (bind.kind === 'namespace' ? '*' : bind.imported);
+            edges.push({
+              fromFile: file,
+              fromBindingId: sym ? sym.id : `${file}#import:${i}:${b}:${bind.local}`,
+              fromLocal: bind.local,
+              toFile: e.to,
+              toExport: targetExport,
+              kind: bind.kind,
+              isType: Boolean(e.isTypeOnly || bind.isType),
+              used: sym ? sym.used : false,
+              references: sym ? sym.references : [],
+            });
+          }
+        } else if (e.kind === 'reexport' || e.kind === 'type-reexport') {
+          for (let b = 0; b < e.bindings.length; b++) {
+            const bind = e.bindings[b];
+            edges.push({
+              fromFile: file,
+              fromBindingId: `${file}#reexport:${i}:${b}:${bind.exported}`,
+              fromLocal: bind.exported,
+              toFile: e.to,
+              toExport: bind.imported,
+              kind: 'reexport',
+              isType: Boolean(e.isTypeOnly || bind.isType),
+              used: true,
+              references: [],
+            });
+          }
+        }
+      }
+    }
+    return { nodes, edges };
+  }
+
+  /**
+   * Export usage map for a single file: Map<exportName, Set<consumerFile>>.
+   * When `opts.checkSymbolUsage` is true, imported bindings that are never referenced
+   * inside the importing module do not mark the target export as used.
+   */
+  getExportUsage(file, opts = {}) {
+    const checkSymbolUsage = Boolean(opts.checkSymbolUsage);
     const key = this.fileMap ? normalizeVirtualPath(file) : toPosix(path.resolve(file));
     const usage = new Map();
     const node = this.nodes.get(key);
@@ -501,6 +705,14 @@ class DependencyGraph {
     for (const consumer of rev) {
       const cnode = this.nodes.get(consumer);
       if (!cnode) continue;
+      let usedLocals = null;
+      if (checkSymbolUsage) {
+        const sym = this.getModuleSymbolUsage(consumer);
+        usedLocals = new Set();
+        for (let s = 0; s < sym.bindings.length; s++) {
+          if (sym.bindings[s].used) usedLocals.add(sym.bindings[s].local);
+        }
+      }
       for (let i = 0; i < cnode.edges.length; i++) {
         const e = cnode.edges[i];
         if (e.to !== key) continue;
@@ -518,6 +730,9 @@ class DependencyGraph {
         if (Array.isArray(e.bindings)) {
           for (let b = 0; b < e.bindings.length; b++) {
             const binding = e.bindings[b];
+            if (checkSymbolUsage && (e.kind === 'import' || e.kind === 'type-import') && binding.local && !usedLocals.has(binding.local)) {
+              continue;
+            }
             if (binding.kind === 'namespace' || binding.imported === '*') {
               for (const set of usage.values()) set.add(consumer);
             } else {
@@ -538,17 +753,19 @@ class DependencyGraph {
 
   /**
    * Find exports in non-entry modules that are never imported or re-exported anywhere in the graph.
+   * Pass `{ checkSymbolUsage: true }` to also treat unreferenced imported bindings as unused.
    */
   findUnusedExports(opts = {}) {
     const ignoreEntries = opts.ignoreEntries !== false;
     const includeTypeExports = opts.includeTypeExports !== false;
+    const checkSymbolUsage = Boolean(opts.checkSymbolUsage);
     const entrySet = new Set(this.entries);
     const unused = [];
 
     for (const [file, node] of this.nodes.entries()) {
       if (ignoreEntries && entrySet.has(file)) continue;
       if (!node.analysis || node.analysis.exports.length === 0) continue;
-      const usage = this.getExportUsage(file);
+      const usage = this.getExportUsage(file, { checkSymbolUsage });
       for (let i = 0; i < node.analysis.exports.length; i++) {
         const exp = node.analysis.exports[i];
         if (!includeTypeExports && exp.isType) continue;
@@ -744,8 +961,21 @@ class DependencyGraph {
       ? this.resolver.resolveSideEffects(file)
       : true;
     const hmr = resolveHmrAcceptInfo(analysis, file, this.resolver);
+    const opaqueDynamicDependencies = analysis
+      ? extractOpaqueDynamicDependencies(file, analysis, this.options)
+      : [];
 
-    this.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
+    this.nodes.set(file, {
+      file,
+      analysis,
+      edges,
+      opaqueDynamicDependencies,
+      hasOpaqueDynamicDependencies: opaqueDynamicDependencies.length > 0,
+      error,
+      sideEffects,
+      hmr,
+      _symbolUsage: null,
+    });
     this._addReverseEdges(file, edges);
   }
 
@@ -971,6 +1201,7 @@ class DependencyGraph {
         file: v.file,
         moduleFormat: v.analysis ? v.analysis.moduleFormat : 'script',
         facade: v.analysis ? v.analysis.facade : false,
+        sideEffectStatus: v.analysis ? v.analysis.sideEffectStatus : 'unknown',
         sideEffectFreeHint: v.analysis ? v.analysis.sideEffectFreeHint : false,
         imports: v.analysis ? v.analysis.imports : [],
         exports: v.analysis ? v.analysis.exports : [],
@@ -978,11 +1209,14 @@ class DependencyGraph {
         dynamicImports: v.analysis ? v.analysis.dynamicImports : [],
         requires: v.analysis ? v.analysis.requires : [],
         edges: v.edges,
+        opaqueDynamicDependencies: v.opaqueDynamicDependencies || [],
+        hasOpaqueDynamicDependencies: Boolean(v.hasOpaqueDynamicDependencies),
         error: v.error,
       };
     }
     return {
       entries: this.entries,
+      opaqueDynamicModules: this.getOpaqueDynamicModules(),
       nodes: nodesObj,
     };
   }
@@ -1032,7 +1266,20 @@ function _discoverFrontier(graph, initialFrontier) {
           ? graph.resolver.resolveSideEffects(file)
           : true;
         const hmr = resolveHmrAcceptInfo(analysis, file, graph.resolver);
-        graph.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
+        const opaqueDynamicDependencies = analysis
+          ? extractOpaqueDynamicDependencies(file, analysis, graph.options)
+          : [];
+        graph.nodes.set(file, {
+          file,
+          analysis,
+          edges,
+          opaqueDynamicDependencies,
+          hasOpaqueDynamicDependencies: opaqueDynamicDependencies.length > 0,
+          error,
+          sideEffects,
+          hmr,
+          _symbolUsage: null,
+        });
         graph._addReverseEdges(file, edges);
         for (let e = 0; e < edges.length; e++) {
           const to = edges[e].to;

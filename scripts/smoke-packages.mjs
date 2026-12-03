@@ -35,13 +35,14 @@ fs.mkdirSync(packDir, { recursive: true });
 fs.mkdirSync(appDir, { recursive: true });
 
 try {
-  // 1. Pack root `pulsec` and all 4 `@pulsec/*` packages.
+  // 1. Pack root `pulsec` and all 5 `@pulsec/*` packages.
   const pkgDirs = [
     rootDir,
     path.join(rootDir, 'packages/vite'),
     path.join(rootDir, 'packages/vitest'),
     path.join(rootDir, 'packages/node'),
     path.join(rootDir, 'packages/dts'),
+    path.join(rootDir, 'packages/analyzer'),
   ];
   const tarballs = [];
   for (const dir of pkgDirs) {
@@ -60,12 +61,12 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts']) {
+  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
 
-  // 3. Smoke-test ESM & CJS entrypoints for all 4 packages.
+  // 3. Smoke-test ESM & CJS entrypoints for all 5 packages.
   run(process.execPath, [
     '--input-type=module',
     '-e',
@@ -76,6 +77,7 @@ try {
       import { register, transformFile } from '@pulsec/node';
       import { emitDeclaration, bundleEntries } from '@pulsec/dts';
       import pulsecDts from '@pulsec/dts/vite';
+      import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
 
       const vp = pulsecVite({ sourceMap: true });
       const vr = vp.transform('export enum E { A = 1 } export class C { constructor(public x: E = E.A) {} }\\n', '/app/src/a.ts');
@@ -91,6 +93,19 @@ try {
       assert.equal(d.code.trim(), 'export declare const n: number;');
       assert.equal(typeof bundleEntries, 'function');
       assert.equal(pulsecDts().name, 'pulsec:dts');
+
+      const an = analyzeModule('export const v = obj.prop;\\n', { file: 'a.ts' });
+      assert.equal(an.sideEffectStatus, 'unknown');
+      const g = buildDependencyGraph({
+        entry: 'src/index.ts',
+        files: {
+          'src/index.ts': 'import { a, b } from "./u"; export const run = () => a(); await import(\`./p/\${a()}.js\`);\\n',
+          'src/u.ts': 'export const a = () => 1; export const b = () => 2;\\n',
+        },
+      });
+      assert.equal(g.hasOpaqueDynamicDependencies(), true);
+      assert.equal(g.findUnusedImports().length, 1);
+      assert.equal(g.findUnusedExports({ checkSymbolUsage: true }).length, 1);
     `,
   ], appDir);
 
@@ -102,10 +117,13 @@ try {
       const pulsecVitest = require('@pulsec/vitest');
       const pulsecNode = require('@pulsec/node');
       const pulsecDts = require('@pulsec/dts');
+      const pulsecAnalyzer = require('@pulsec/analyzer');
       assert.equal(typeof pulsecVite, 'function');
       assert.equal(typeof pulsecVitest, 'function');
       assert.equal(typeof pulsecNode.register, 'function');
       assert.equal(typeof pulsecDts.bundleDeclarations, 'function');
+      assert.equal(typeof pulsecAnalyzer.analyzeModule, 'function');
+      assert.equal(typeof pulsecAnalyzer.buildDependencyGraph, 'function');
     `,
   ], appDir);
 

@@ -5,6 +5,7 @@ const path = require('node:path');
 const { native, buildNativeOpts, decodeRawAnalysis, extractSpecifiersFromRaw } = require('./decode.cjs');
 const { FastModuleResolver, createResolver, loadTsconfig } = require('./resolver.cjs');
 const { DependencyGraph, buildDependencyGraph, createAnalyzerCache, defaultConcurrency } = require('./graph.cjs');
+const { analyzeModuleSymbolUsage } = require('./symbols.cjs');
 
 function snapshotIfShared(source) {
   if (ArrayBuffer.isView(source) && typeof SharedArrayBuffer !== 'undefined' && source.buffer instanceof SharedArrayBuffer) {
@@ -145,6 +146,7 @@ module.exports = {
   createAnalyzerCache,
   loadTsconfig,
   decodeRawAnalysis,
+  analyzeModuleSymbolUsage,
   RAW_CONSTANTS: {
     OPT_TSX: native.OPT_TSX,
     OPT_UTF16_OFFS: native.OPT_UTF16_OFFS,

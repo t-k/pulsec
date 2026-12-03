@@ -83,7 +83,8 @@ enum {
   TMT_AN_MOD_META_DIRNAME     = 1U << 8,
   TMT_AN_MOD_META_FILENAME    = 1U << 9,
   TMT_AN_MOD_HAS_TOP_LEVEL_IMPORT = 1U << 10,
-  TMT_AN_MOD_META_HOT         = 1U << 11,
+  TMT_AN_MOD_SIDE_EFFECT_UNKNOWN  = 1U << 11,
+  TMT_AN_MOD_META_HOT             = 1U << 12,
 };
 
 /* Analysis input flags. */

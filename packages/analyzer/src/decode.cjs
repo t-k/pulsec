@@ -421,6 +421,9 @@ function decodeRawAnalysis(raw, source) {
   const hmrAccept = usesHot
     ? extractHmrAcceptSpecifiers(importMetaEntries, isStr, source, buf)
     : { selfAccept: false, acceptedSpecifiers: [] };
+  const isPure = (mflags & MOD_FLAG.SIDE_EFFECT_FREE) !== 0;
+  const isUnknownEffect = !isPure && (mflags & MOD_FLAG.SIDE_EFFECT_UNKNOWN) !== 0;
+  const sideEffectStatus = isPure ? 'pure' : (isUnknownEffect ? 'unknown' : 'effectful');
 
   return {
     imports,
@@ -442,7 +445,8 @@ function decodeRawAnalysis(raw, source) {
     moduleFormat,
     hasModuleSyntax: hasEsm,
     facade: (mflags & MOD_FLAG.FACADE) !== 0,
-    sideEffectFreeHint: (mflags & MOD_FLAG.SIDE_EFFECT_FREE) !== 0,
+    sideEffectStatus,
+    sideEffectFreeHint: isPure,
   };
 }
 

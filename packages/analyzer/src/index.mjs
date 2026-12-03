@@ -17,6 +17,7 @@ export const {
   createAnalyzerCache,
   loadTsconfig,
   decodeRawAnalysis,
+  analyzeModuleSymbolUsage,
   RAW_CONSTANTS,
 } = mod;
 

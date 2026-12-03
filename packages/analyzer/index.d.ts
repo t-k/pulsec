@@ -1,4 +1,5 @@
 export type ModuleFormat = 'esm' | 'cjs' | 'mixed' | 'script';
+export type SideEffectStatus = 'pure' | 'effectful' | 'unknown';
 
 export interface AnalyzeOptions {
   file?: string;
@@ -105,6 +106,7 @@ export interface ModuleAnalysis {
   moduleFormat: ModuleFormat;
   hasModuleSyntax: boolean;
   facade: boolean;
+  sideEffectStatus: SideEffectStatus;
   sideEffectFreeHint: boolean;
 }
 
@@ -196,10 +198,72 @@ export interface HmrAcceptInfo {
   acceptedDeps: string[];
 }
 
+export interface OpaqueDynamicDependency {
+  file: string;
+  kind: 'dynamic-import' | 'require';
+  specifier: null;
+  start: number;
+  end: number;
+}
+
+export interface SymbolReference {
+  start: number;
+  end: number;
+  kind: 'call' | 'member' | 'reexport' | 'value' | 'type';
+}
+
+export interface SymbolBindingUsage {
+  id: string;
+  file: string;
+  local: string;
+  imported: string;
+  specifier: string;
+  kind: 'default' | 'named' | 'namespace';
+  isType: boolean;
+  importStart: number;
+  importEnd: number;
+  used: boolean;
+  references: SymbolReference[];
+}
+
+export interface ModuleSymbolUsage {
+  file: string;
+  bindings: SymbolBindingUsage[];
+  unusedImports: SymbolBindingUsage[];
+}
+
+export interface SymbolGraphNode {
+  id: string;
+  file: string;
+  name: string;
+  kind: 'value' | 'type' | 'default';
+  isType: boolean;
+  declaration: string;
+}
+
+export interface SymbolGraphEdge {
+  fromFile: string;
+  fromBindingId: string;
+  fromLocal: string;
+  toFile: string;
+  toExport: string;
+  kind: 'default' | 'named' | 'namespace' | 'reexport';
+  isType: boolean;
+  used: boolean;
+  references: SymbolReference[];
+}
+
+export interface SymbolGraph {
+  nodes: SymbolGraphNode[];
+  edges: SymbolGraphEdge[];
+}
+
 export interface ModuleNode {
   file: string;
   analysis: ModuleAnalysis | null;
   edges: DependencyEdge[];
+  opaqueDynamicDependencies: OpaqueDynamicDependency[];
+  hasOpaqueDynamicDependencies: boolean;
   error: string | null;
   sideEffects?: boolean;
   hmr?: HmrAcceptInfo;
@@ -270,8 +334,14 @@ export declare class DependencyGraph {
     entries?: string | string[],
     opts?: { includeTypeOnly?: boolean }
   ): Set<string>;
-  getExportUsage(file: string): Map<string, Set<string>>;
-  findUnusedExports(opts?: { ignoreEntries?: boolean; includeTypeExports?: boolean }): UnusedExportInfo[];
+  getOpaqueDynamicDependencies(file?: string): OpaqueDynamicDependency[];
+  getOpaqueDynamicModules(): string[];
+  hasOpaqueDynamicDependencies(file?: string): boolean;
+  getModuleSymbolUsage(file: string): ModuleSymbolUsage;
+  findUnusedImports(opts?: { includeTypeImports?: boolean }): SymbolBindingUsage[];
+  getSymbolGraph(): SymbolGraph;
+  getExportUsage(file: string, opts?: { checkSymbolUsage?: boolean }): Map<string, Set<string>>;
+  findUnusedExports(opts?: { ignoreEntries?: boolean; includeTypeExports?: boolean; checkSymbolUsage?: boolean }): UnusedExportInfo[];
   update(
     changedFiles: string | string[],
     opts?: { files?: Record<string, string | Uint8Array | null>; pruneOrphans?: boolean }
@@ -281,7 +351,7 @@ export declare class DependencyGraph {
     changedFiles: string | string[],
     opts?: { acceptMap?: Record<string, HmrAcceptInfo> }
   ): HmrUpdatePlan;
-  toJSON(): { entries: string[]; nodes: Record<string, unknown> };
+  toJSON(): { entries: string[]; opaqueDynamicModules: string[]; nodes: Record<string, unknown> };
 }
 
 export declare function analyzeModule(source: string | Uint8Array, options?: AnalyzeOptions): ModuleAnalysis;
@@ -298,6 +368,7 @@ export declare function createResolver(options?: ResolverOptions): FastModuleRes
 export declare function createAnalyzerCache(): AnalyzerCache;
 export declare function loadTsconfig(tsconfigPath: string): TsconfigInfo;
 export declare function decodeRawAnalysis(raw: Uint32Array, source: string | Uint8Array): ModuleAnalysis;
+export declare function analyzeModuleSymbolUsage(file: string, source: string | Uint8Array, analysis: ModuleAnalysis): ModuleSymbolUsage;
 
 export declare const RAW_CONSTANTS: {
   readonly OPT_TSX: number;
