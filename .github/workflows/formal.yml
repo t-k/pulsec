@@ -37,7 +37,8 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
           curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=1
+            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
+          test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Verify F* / Pulse proofs and KaRaMeL C extraction match
         run: |
           export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:$PATH"
@@ -63,7 +64,8 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
           curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=1
+            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
+          test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Install Clang / LLVM 20 dev packages for PAL
         run: |
           sudo apt-get update
