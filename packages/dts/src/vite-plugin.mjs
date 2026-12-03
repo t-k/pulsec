@@ -35,18 +35,24 @@ export function pulsecDts(options = {}) {
       const bundle = options.bundle ?? Boolean(options.entry || options.entries || libEntries);
 
       let resolvedEntries = options.entries;
-      if (Array.isArray(resolvedEntries)) {
-        resolvedEntries = resolvedEntries.map(resolveRel);
-      } else if (resolvedEntries && typeof resolvedEntries === 'object') {
-        const mapped = {};
-        for (const [k, v] of Object.entries(resolvedEntries)) mapped[k] = resolveRel(v);
-        resolvedEntries = mapped;
+      const resolveEntryMapOrList = val => {
+        if (typeof val === 'string') return [resolveRel(val)];
+        if (Array.isArray(val)) return val.map(resolveRel);
+        if (val && typeof val === 'object') {
+          const mapped = {};
+          for (const [k, v] of Object.entries(val)) mapped[k] = resolveRel(v);
+          return mapped;
+        }
+        return undefined;
+      };
+      if (resolvedEntries) {
+        resolvedEntries = resolveEntryMapOrList(resolvedEntries);
       }
 
       const result = await buildDeclarations({
         bundle,
         entry: resolveRel(options.entry),
-        entries: resolvedEntries || (bundle && !options.entry ? (typeof libEntries === 'string' ? [resolveRel(libEntries)] : libEntries) : undefined),
+        entries: resolvedEntries || (bundle && !options.entry ? resolveEntryMapOrList(libEntries) : undefined),
         inputs: options.inputs
           ? (Array.isArray(options.inputs) ? options.inputs.map(resolveRel) : resolveRel(options.inputs))
           : (!bundle ? [resolveRel(options.rootDir) || path.resolve(root, 'src')] : undefined),

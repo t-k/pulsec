@@ -384,38 +384,94 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
   return out + code.slice(lastCopy);
 }
 
-// Replaces inline `import("./rel").Member` type queries with resolved global symbols.
+// Replaces inline `import("./rel").Member` type queries with resolved global symbols
+// without modifying string literals or comments.
 function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics, resolveSpec) {
   if (!stmt.includes('import(')) return stmt;
-  return stmt.replace(/import\(\s*(["'])([^"']+)\1\s*\)\.([A-Za-z_$][\w$]*)/g, (full, _q, spec, member) => {
-    const res = resolveSpec ? resolveSpec(filePath, spec) : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
-    if (res.external) return full;
-    const target = res.path;
-    if (!target) {
-      diagnostics.push({
-        file: filePath,
-        code: 'UNRESOLVED_MODULE',
-        severity: 'error',
-        message: `Cannot resolve module "${spec}"`,
-        start: 0,
-        end: 0,
-      });
-      return full;
+  const len = stmt.length;
+  let out = '';
+  let lastCopy = 0;
+  let i = 0;
+  while (i < len) {
+    const ch = stmt[i];
+    if (ch === '/' && stmt[i + 1] === '/') {
+      i += 2;
+      while (i < len && stmt[i] !== '\n' && stmt[i] !== '\r') i++;
+      continue;
     }
-    const resolved = resolveExportFn(target, member);
-    if (!resolved) {
-      diagnostics.push({
-        file: filePath,
-        code: 'UNRESOLVED_EXPORT',
-        severity: 'error',
-        message: `Module "${target}" does not export "${member}"`,
-        start: 0,
-        end: 0,
-      });
-      return full;
+    if (ch === '/' && stmt[i + 1] === '*') {
+      const end = stmt.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
     }
-    return resolved.globalName;
-  });
+    if (ch === '"' || ch === "'") {
+      const s = readQuotedString(stmt, i);
+      i = s ? s.end : i + 1;
+      continue;
+    }
+    if (ch === '`') {
+      i++;
+      while (i < len && stmt[i] !== '`') {
+        if (stmt[i] === '\\') i += 2;
+        else i++;
+      }
+      if (i < len) i++;
+      continue;
+    }
+    if (ch === 'i' && stmt.startsWith('import', i)) {
+      const prevOk = i === 0 || !isIdPartChar(stmt.charCodeAt(i - 1));
+      if (prevOk) {
+        const tail = stmt.slice(i);
+        const m = /^import\(\s*(["'])([^"']+)\1\s*\)\.([A-Za-z_$][\w$]*)/.exec(tail);
+        if (m) {
+          const full = m[0];
+          const spec = m[2];
+          const member = m[3];
+          const res = resolveSpec
+            ? resolveSpec(filePath, spec)
+            : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
+          let replacement = full;
+          if (!res.external) {
+            const target = res.path;
+            if (!target) {
+              diagnostics.push({
+                file: filePath,
+                code: 'UNRESOLVED_MODULE',
+                severity: 'error',
+                message: `Cannot resolve module "${spec}"`,
+                start: 0,
+                end: 0,
+              });
+            } else {
+              const resolved = resolveExportFn(target, member);
+              if (!resolved) {
+                diagnostics.push({
+                  file: filePath,
+                  code: 'UNRESOLVED_EXPORT',
+                  severity: 'error',
+                  message: `Module "${target}" does not export "${member}"`,
+                  start: 0,
+                  end: 0,
+                });
+              } else {
+                replacement = resolved.globalName;
+              }
+            }
+          }
+          if (replacement !== full) {
+            out += stmt.slice(lastCopy, i) + replacement;
+            i += full.length;
+            lastCopy = i;
+            continue;
+          }
+          i += full.length;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
 function stripExportPrefix(stmt, keepDeclare) {
@@ -926,9 +982,18 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           entryPublicExports.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
         }
       }
-      // Propagate external `export ... from "bare"` only when entry explicitly `export *`s that module.
-      const subMod = modules.get(re.target);
-      if (subMod) entryExternalReExports.push(...subMod.externalReExports);
+      // Recursively propagate external `export ... from "bare"` along `export *` chains.
+      const collectStarExternalReExports = (targetFile, seen) => {
+        if (seen.has(targetFile)) return;
+        seen.add(targetFile);
+        const subMod = modules.get(targetFile);
+        if (!subMod) return;
+        entryExternalReExports.push(...subMod.externalReExports);
+        for (const subRe of subMod.reExports) {
+          if (subRe.kind === 'star') collectStarExternalReExports(subRe.target, seen);
+        }
+      };
+      collectStarExternalReExports(re.target, new Set([entry]));
     } else if (re.kind === 'ns') {
       const gns = allocateName(re.alias);
       internalNamespaces.push({ globalName: gns, targetFile: re.target, exported: true, exportAlias: re.alias, typeOnly: re.isType });

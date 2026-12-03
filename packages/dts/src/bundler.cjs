@@ -13,16 +13,20 @@ const {
 
 function loadPulsecDts() {
   try {
-    return require('pulsec/dts');
+    const pkg = require('pulsec/dts');
+    if (pkg && pkg.__internal && typeof pkg.__internal.assembleBundle === 'function') {
+      return pkg;
+    }
   } catch {
-    return require('../../../src/dts.cjs');
+    // fall through to workspace core
   }
+  return require('../../../src/dts.cjs');
 }
 
 const pulsecDts = loadPulsecDts();
 const bundleInternals = pulsecDts.__internal;
 if (!bundleInternals || typeof bundleInternals.assembleBundle !== 'function') {
-  throw new Error('@pulsec/dts requires pulsec >= 0.4.1 with pulsec/dts internal bundle assembler');
+  throw new Error('@pulsec/dts requires pulsec with pulsec/dts internal bundle assembler');
 }
 
 function normalizeFileMap(rawFiles) {
@@ -183,7 +187,9 @@ function emitMissingSync(uniqueFiles, sharedSources, sharedStats, fileMap, cache
 
   for (let i = 0; i < uniqueFiles.length; i++) {
     const file = uniqueFiles[i];
-    const source = sharedSources.get(file);
+    const rawSource = sharedSources.get(file);
+    // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
+    const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
     if (cache) {
       let cached = null;
       if (fileMap) {
@@ -230,7 +236,9 @@ async function emitMissingAsync(uniqueFiles, sharedSources, sharedStats, fileMap
 
   for (let i = 0; i < uniqueFiles.length; i++) {
     const file = uniqueFiles[i];
-    const source = sharedSources.get(file);
+    const rawSource = sharedSources.get(file);
+    // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
+    const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
     if (cache) {
       let cached = null;
       if (fileMap) {
@@ -511,6 +519,21 @@ function toDtsPath(filePath) {
     .replace(/\.tsx?$/i, '.d.ts');
 }
 
+function resolveCanonicalDest(outDirReal, destPath) {
+  const parts = [];
+  let cur = destPath;
+  while (cur !== outDirReal && cur !== path.dirname(cur)) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      parts.push(path.basename(cur));
+      cur = path.dirname(cur);
+    }
+  }
+  return parts.length > 0 ? path.join(outDirReal, ...parts.reverse()) : outDirReal;
+}
+
 function assertSafeOutputTarget(outDirReal, destPath) {
   if (!isWithinDir(outDirReal, destPath)) {
     throw new Error(`Refusing to write outside outDir: ${destPath}`);
@@ -608,6 +631,7 @@ async function emitProject(options) {
 
   const planned = [];
   const seenDest = new Map();
+  const seenRealDest = new Map();
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     if (!isWithinDir(rootDirReal, f)) {
@@ -619,7 +643,12 @@ async function emitProject(options) {
     if (seenDest.has(dest)) {
       throw new Error(`Output path collision: ${seenDest.get(dest)} and ${f} both map to ${dest}`);
     }
+    const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+    if (seenRealDest.has(canonicalDest)) {
+      throw new Error(`Output path collision via symlink: ${seenRealDest.get(canonicalDest)} and ${f} both map to ${canonicalDest}`);
+    }
     seenDest.set(dest, f);
+    seenRealDest.set(canonicalDest, f);
     planned.push({ file: f, dest });
   }
 
@@ -688,6 +717,7 @@ async function emitProject(options) {
   const skipped = [];
   await Promise.all(
     loaded.map(async item => {
+      assertSafeOutputTarget(outDirReal, item.dest);
       const code = applyBannerFooter(resultsByFile.get(item.key).code, options.banner, options.footer);
       if (skipUnchanged && fs.existsSync(item.dest)) {
         try {

@@ -231,3 +231,78 @@ test('Codex review regressions: mutable Uint8Array cache, regex/member import(),
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Astra review regressions: async Buffer TOCTOU, semicolonless import(), string literal import(), multi-hop external export *, linear specifier scan', async () => {
+  // 1. Async Buffer mutation right after calling bundleDeclarations must not poison cache.
+  const buf = Buffer.from('export const v: 1 = 1;\n', 'utf8');
+  const cache = createDtsCache();
+  const p = bundleDeclarations({ entry: 'src/index.ts', files: { 'src/index.ts': buf }, cache });
+  buf.write('export const v: 2 = 2;\n', 'utf8');
+  const r1 = await p;
+  assert.match(r1.code, /v: 1/);
+  const r2 = await bundleDeclarations({ entry: 'src/index.ts', files: { 'src/index.ts': buf }, cache });
+  assert.match(r2.code, /v: 2/);
+
+  // 2. Semicolonless `export type X = import('./dep').D` followed by re-export.
+  const r3 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export interface D { ok: boolean; }\n',
+      'src/other.ts': 'export type Other = number;\n',
+      'src/index.ts': 'export type X = import("./dep").D\nexport type { Other } from "./other"\n',
+    },
+  });
+  assert.equal(r3.diagnostics.length, 0);
+  assert.match(r3.code, /interface D/);
+  assert.match(r3.code, /type Other = number/);
+
+  // 3. String literal containing `import("./dep").D` must NOT be rewritten.
+  const r4 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export interface Thing { n: number; }\n',
+      'src/index.ts': 'export type Real = import("./dep").Thing;\nexport type Label = \'import("./dep").Thing\';\n',
+    },
+  });
+  assert.equal(r4.diagnostics.length, 0);
+  assert.match(r4.code, /type Label = 'import\("\.\/dep"\)\.Thing'/);
+
+  // 4. Multi-hop `export *` propagates external re-exports.
+  const r5 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/nested.ts': 'export type { Foo } from "external-pkg";\n',
+      'src/bridge.ts': 'export * from "./nested";\n',
+      'src/index.ts': 'export * from "./bridge";\n',
+    },
+  });
+  assert.equal(r5.diagnostics.length, 0);
+  assert.match(r5.code, /export type \{ Foo \} from "external-pkg"/);
+
+  // 5. tsconfig.paths exact match does not fall back to broader wildcard `*`.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-paths-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src/fallback.ts'), 'export const wrong: number = 1;\n');
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          paths: {
+            lib: ['src/missing-exact.ts'],
+            '*': ['src/fallback.ts'],
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(tmp, 'src/index.ts'), 'export * from "lib";\n');
+    const r6 = await bundleDeclarations({
+      entry: path.join(tmp, 'src/index.ts'),
+      tsconfig: path.join(tmp, 'tsconfig.json'),
+    });
+    assert.doesNotMatch(r6.code || '', /wrong/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

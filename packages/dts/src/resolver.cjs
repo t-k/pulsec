@@ -173,6 +173,7 @@ class FastModuleResolver {
         if (spec.length < m.prefix.length + m.suffix.length) continue;
         matchedWildcard = spec.slice(m.prefix.length, spec.length - m.suffix.length);
       }
+      // TypeScript selects the single most-specific matching pattern and does not fall back to broader patterns.
       for (let j = 0; j < m.targets.length; j++) {
         const t = m.targets[j];
         const relTarget = t.hasWildcard
@@ -182,6 +183,7 @@ class FastModuleResolver {
         const found = this.probeCandidates(absTarget);
         if (found) return found;
       }
+      return null;
     }
 
     if (tc.baseUrl) {
@@ -376,6 +378,29 @@ function extractModuleSpecifiers(sourceText) {
       }
 
       if ((word === 'import' || word === 'export') && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        // Only scan for `from "..."` when the syntax after `export`/`import` can actually be a module specifier clause.
+        // This guarantees O(N) linear scanning and avoids skipping past `export type X = import("./dep").T`.
+        let canHaveFrom = true;
+        if (word === 'export') {
+          let p = skipWs(i);
+          if (sourceText[p] !== '{' && sourceText[p] !== '*') {
+            if (isIdStart(sourceText.charCodeAt(p))) {
+              const kwStart = p;
+              while (p < len && isIdPart(sourceText.charCodeAt(p))) p++;
+              const kw = sourceText.slice(kwStart, p);
+              if (kw === 'type') {
+                const afterType = skipWs(p);
+                canHaveFrom = sourceText[afterType] === '{' || sourceText[afterType] === '*';
+              } else {
+                canHaveFrom = false;
+              }
+            } else {
+              canHaveFrom = false;
+            }
+          }
+        }
+        if (!canHaveFrom) continue;
+
         let scan = i;
         let innerBrace = 0;
         while (scan < len) {
