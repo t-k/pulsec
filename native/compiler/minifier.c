@@ -51,10 +51,12 @@ bool tmt_min_buf_reserve(tmt_min_buf_t *b, size_t extra) {
   size_t need = b->len + extra;
   if (need <= b->cap) return true;
   uint64_t next64 = min_next_buf_cap((uint64_t)b->len, (uint64_t)b->cap, (uint64_t)extra);
+#if SIZE_MAX < UINT64_MAX
   if (next64 > (uint64_t)SIZE_MAX) {
     b->oom = true;
     return false;
   }
+#endif
   size_t cap = (size_t)next64;
   uint8_t *next = (uint8_t *)realloc(b->data, cap);
   if (!next) {
@@ -505,7 +507,7 @@ static bool tok_vec_push(min_tok_vec_t *v, min_tok_t t) {
   if (v->oom) return false;
   if (v->count >= v->cap) {
     uint32_t ncap = v->cap ? v->cap * 2U : 256U;
-    if (ncap < v->cap || (size_t)ncap > SIZE_MAX / sizeof(min_tok_t)) {
+    if (ncap < v->cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(min_tok_t))) {
       v->oom = true;
       return false;
     }
@@ -530,7 +532,7 @@ typedef struct {
 static bool u32_stack_push(u32_stack_t *s, uint32_t val) {
   if (s->len >= s->cap) {
     uint32_t ncap = s->cap ? s->cap * 2U : 64U;
-    if (ncap < s->cap || (size_t)ncap > SIZE_MAX / sizeof(uint32_t)) return false;
+    if (ncap < s->cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(uint32_t))) return false;
     uint32_t *next = (uint32_t *)realloc(s->data, (size_t)ncap * sizeof(uint32_t));
     if (!next) return false;
     s->data = next;
@@ -578,7 +580,7 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
 static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, min_tok_vec_t *out) {
   /* Pre-reserve token vector to eliminate realloc churn on typical JS inputs */
   uint32_t init_cap = len / 3U + 64U;
-  if ((size_t)init_cap <= SIZE_MAX / sizeof(min_tok_t)) {
+  if (init_cap <= (uint32_t)(0x3FFFFFFFU / sizeof(min_tok_t))) {
     min_tok_t *pre = (min_tok_t *)malloc((size_t)init_cap * sizeof(min_tok_t));
     if (pre) { out->items = pre; out->cap = init_cap; }
   }
@@ -857,7 +859,7 @@ typedef struct {
 
 static bool u64_set_grow(u64_set_t *s) {
   uint32_t ncap = s->cap ? s->cap * 2U : 256U;
-  if (ncap < s->cap || (size_t)ncap > SIZE_MAX / sizeof(uint64_t)) return false;
+  if (ncap < s->cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(uint64_t))) return false;
   uint64_t *nkeys = (uint64_t *)calloc(ncap, sizeof(uint64_t));
   if (!nkeys) return false;
   uint32_t mask = ncap - 1U;
@@ -963,7 +965,7 @@ static inline uint64_t mix_scope_name(int32_t scope_id, uint64_t name_hash) {
 
 static bool sym_ht_grow(min_scope_ctx_t *sc) {
   uint32_t ncap = sc->sym_ht_cap ? sc->sym_ht_cap * 2U : 256U;
-  if (ncap < sc->sym_ht_cap || (size_t)ncap > SIZE_MAX / sizeof(sym_ht_slot_t)) {
+  if (ncap < sc->sym_ht_cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(sym_ht_slot_t))) {
     sc->oom = true;
     return false;
   }
@@ -987,7 +989,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   if (sc->oom) return -1;
   if (sc->scope_count >= sc->scope_cap) {
     uint32_t ncap = sc->scope_cap ? sc->scope_cap * 2U : 32U;
-    if (ncap < sc->scope_cap || (size_t)ncap > SIZE_MAX / sizeof(min_scope_t)) {
+    if (ncap < sc->scope_cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(min_scope_t))) {
       sc->oom = true; return -1;
     }
     min_scope_t *next = (min_scope_t *)realloc(sc->scopes, (size_t)ncap * sizeof(min_scope_t));
@@ -1050,7 +1052,7 @@ static int32_t scope_declare(min_scope_ctx_t *sc, const uint8_t *src, int32_t si
 
   if (sc->sym_count >= sc->sym_cap) {
     uint32_t ncap = sc->sym_cap ? sc->sym_cap * 2U : 64U;
-    if (ncap < sc->sym_cap || (size_t)ncap > SIZE_MAX / sizeof(min_sym_t)) {
+    if (ncap < sc->sym_cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(min_sym_t))) {
       sc->oom = true; return -1;
     }
     min_sym_t *next = (min_sym_t *)realloc(sc->syms, (size_t)ncap * sizeof(min_sym_t));

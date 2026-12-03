@@ -69,7 +69,7 @@ static inline bool bnd_u64_set_grow(bnd_u64_set_t *s) {
 #else
   uint32_t ncap = bnd_next_ht_cap(s->cap);
 #endif
-  if ((size_t)ncap > SIZE_MAX / sizeof(uint64_t)) return false;
+  if (ncap > (uint32_t)(0x3FFFFFFFU / sizeof(uint64_t))) return false;
   uint64_t *nk = (uint64_t *)calloc(ncap, sizeof(uint64_t));
   if (!nk) return false;
   uint32_t mask = ncap - 1U;

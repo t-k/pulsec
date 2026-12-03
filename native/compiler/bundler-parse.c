@@ -54,7 +54,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   do {                                                                       \
     if ((count) >= (cap)) {                                                  \
       uint32_t _nc = (cap) ? (cap) * 2U : 16U;                               \
-      if (_nc < (cap) || (size_t)_nc > SIZE_MAX / sizeof(elem_t)) return -1; \
+      if (_nc < (cap) || _nc > (uint32_t)(0x3FFFFFFFU / sizeof(elem_t))) return -1; \
       elem_t *_na = (elem_t *)realloc((arr), (size_t)_nc * sizeof(elem_t));  \
       if (!_na) return -1;                                                   \
       (arr) = _na;                                                           \
@@ -396,7 +396,7 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 
     if (count >= cap) {
       uint32_t ncap = cap * 2U;
-      if (ncap < cap || (size_t)ncap > SIZE_MAX / sizeof(bnd_tok_t)) { free(toks); return false; }
+      if (ncap < cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(bnd_tok_t))) { free(toks); return false; }
       bnd_tok_t *nt = (bnd_tok_t *)realloc(toks, (size_t)ncap * sizeof(bnd_tok_t));
       if (!nt) { free(toks); return false; }
       toks = nt;
