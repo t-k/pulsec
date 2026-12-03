@@ -117,6 +117,28 @@ void proof_dts_buf_lifecycle(void) {
   assert(b.data == NULL && b.len == 0 && b.cap == 0);
 }
 
+void proof_dts_verify_lexer_bounds(void) {
+  uint8_t buf[5];
+  for (uint32_t i = 0; i < 5U; i++) buf[i] = nondet_uint8();
+  uint32_t len = (uint32_t)nondet_size_t();
+  __CPROVER_assume(len <= 5U);
+  uint32_t pos = (uint32_t)nondet_size_t();
+  __CPROVER_assume(pos <= len);
+  bool allow_regex = (nondet_uint8() & 1U) != 0;
+
+  dv_t p = dv_init(buf, pos, len, false, false, false);
+  p.allow_regex = allow_regex;
+  if (dv_next(&p)) {
+    assert(p.pos >= pos);
+    assert(p.pos <= len);
+    assert(p.tok.start <= p.tok.end);
+    assert(p.tok.end <= len);
+    if (p.tok.kind != DV_TOK_EOF) {
+      assert(p.pos > pos);
+    }
+  }
+}
+
 int main(void) {
   proof_utf8_equivalence();
   proof_dts_buf_lifecycle();

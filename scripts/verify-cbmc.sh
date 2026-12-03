@@ -50,6 +50,12 @@ run_proof "dts.c (dts_buf_t stack->heap lifecycle & overflow)" \
   -I native/compiler -I native/runtime \
   $COMMON_FLAGS --unwind 16 --object-bits 12
 
+run_proof "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
+  verification/cbmc/verify_dts_utf8_buf.c \
+  --function proof_dts_verify_lexer_bounds \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unwind 7 --object-bits 12
+
 run_proof "lowering.c (write_bytes limit & overflow)" \
   verification/cbmc/verify_lowering_helpers.c \
   --function proof_write_bytes \
@@ -74,4 +80,4 @@ run_proof "lowering.c (enum_apply mul/div/mod no-UB)" \
   -I native/compiler -I native/compiler/generated -I native/runtime \
   $COMMON_FLAGS --unwind 4 --object-bits 12
 
-echo "All 8 CBMC proofs verified successfully."
+echo "All 9 CBMC proofs verified successfully."

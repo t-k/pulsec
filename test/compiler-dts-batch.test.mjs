@@ -157,3 +157,93 @@ test('Arena extraction & concurrent async/sync batches handle multibyte UTF-8, >
     assert.equal(sync257[idx].code, ref.code);
   }
 });
+
+test('1-pass syntax verifier soundness: rejects invalid syntax/overloads/exports and handles deep nesting safely', async () => {
+  const invalidCases = [
+    ['export function f(): number { return 1 + * 2; }\n', 'invalid binary operator sequence'],
+    ['export const x: number = 1 === ;\n', 'dangling equality operator'],
+    ['function localBad(): void { const x = await 1; }\nexport const ok: number = 1;\n', 'await in non-async local fn'],
+    ['export function f(): void { const a = 1 const b = 2 }\n', 'same-line statement concatenation without semicolon'],
+    ['export const x: number = 0123;\n', 'legacy octal literal'],
+    ['export const x: number = 1_;\n', 'trailing numeric separator'],
+    ['export function f(a: ): void;\nexport function f(a: number): void {}\n', 'malformed overload parameter type'],
+    ['export { DoesNotExist };\n', 'unbound local export'],
+    ['const dup = 1;\nconst dup = 2;\nexport const y: number = 1;\n', 'duplicate top-level const'],
+    ['export function f(): void { break; }\n', 'break outside loop/switch'],
+    ['export function f(): void { const x; }\n', 'const without initializer'],
+    ['export function f(): void { 1 = 2; }\n', 'invalid assignment target (numeric literal)'],
+    ['export function f(): void { 1++; }\n', 'invalid postfix update target'],
+    ['export function f(): void { ++1; }\n', 'invalid prefix update target'],
+    ['if (true) { return; }\nexport const ok: number = 1;\n', 'top-level return inside module if block'],
+    ['export { a as x } from "a";\nexport { b as x } from "b";\n', 'duplicate re-export name'],
+    ['export const x: number = 1;\nexport { a as x } from "a";\n', 'duplicate export name vs re-export'],
+    ['export class X {}\nexport { X };\n', 'duplicate export class vs export clause'],
+    ['let x 123;\nexport const y: number = 1;\n', 'uninitialized local let with trailing garbage'],
+    ['export function f([...rest, last]: number[]): void {}\n', 'array rest element not last'],
+    ['export function f({ ...rest, last }: { last: number }): void {}\n', 'object rest property not last'],
+    ['export function f(): void { let x = 1; let x = 2; }\n', 'duplicate block-scoped let'],
+    ['export function f(): void { for (const x; ; ) {} }\n', 'const without initializer in C-style for'],
+    ['export function f(): RegExp { return /a/gg; }\n', 'duplicate regex flag'],
+    ['export function f(): number { return .1__2; }\n', 'consecutive numeric separator in fractional literal'],
+    ['export function f(): number { return 1__2; }\n', 'consecutive numeric separator in integer literal'],
+    ['export function f(): number { // comment\r return 1 + * 2; }\n', 'bare CR terminates line comment (invalid code after CR)'],
+  ];
+
+  for (const [src, label] of invalidCases) {
+    const single = emitDeclaration(src, { file: 'bad.ts' });
+    const [syncR] = emitDeclarationsSync([{ file: 'bad.ts', source: src }], { concurrency: 2 });
+    const [asyncR] = await emitDeclarations([{ file: 'bad.ts', source: Buffer.from(src) }], { concurrency: 2 });
+    for (const [route, r] of [['single', single], ['syncBatch', syncR], ['asyncBatch', asyncR]]) {
+      assert.equal(r.backend, 'typescript', `${label} (${route}) must not pass native`);
+    }
+  }
+
+  // Bare CR line-comment terminator with valid code after CR must succeed natively.
+  const crValid = emitDeclaration('export function crOk(): number { // comment\r return 1; }\n', { file: 'cr.ts' });
+  assert.equal(crValid.backend, 'native');
+  assert.equal(crValid.diagnostics.length, 0);
+
+  // Valid counterparts for Sol R2 regressions must succeed natively.
+  const validCounterparts = [
+    'let x;\nexport const y: number = 1;\n',
+    'export class X {}\nexport { X as Y };\n',
+    'export function f([first, ...rest]: number[]): void {}\n',
+    'export function f(): void { { let x = 1; } { let x = 2; } }\n',
+    'export function f(xs: number[]): void { for (const x of xs) {} }\n',
+    'export function f(): RegExp { return /a/g; }\n',
+    'export function f(): number { return .1_2 + 1_2; }\n',
+  ];
+  for (const src of validCounterparts) {
+    const r = emitDeclaration(src, { file: 'ok.ts' });
+    assert.equal(r.backend, 'native', `expected native for valid case: ${src.trim()}`);
+    assert.equal(r.diagnostics.length, 0);
+  }
+
+  // Nested ambiguous parenthesized expressions must stay bounded by linear step budget (no exponential blowup).
+  const nestedAmbig = `export function ambig(a: number): number { return ${'(a = '.repeat(30)}1${')'.repeat(30)}; }\n`;
+  const t0 = performance.now();
+  const ambigRes = emitDeclaration(nestedAmbig, { file: 'ambig.ts' });
+  assert.ok(performance.now() - t0 < 500, 'nested ambiguous parens must not exhibit exponential backtracking');
+  assert.equal(ambigRes.diagnostics.length, 0);
+  assert.match(ambigRes.code, /export declare function ambig\(a: number\): number;/);
+
+  // Deep nesting beyond DV_MAX_DEPTH (128) must cleanly decline 1-pass and still succeed via fallback.
+  const deep = `export function deep(): number { return ${'('.repeat(150)}1${')'.repeat(150)}; }\n`;
+  const deepRes = emitDeclaration(deep, { file: 'deep.ts' });
+  assert.equal(deepRes.diagnostics.length, 0);
+  assert.match(deepRes.code, /export declare function deep\(\): number;/);
+
+  // Valid Vue-style semicolon-less module with `as const`, local enum, overloads, and bound local export.
+  const vueStyle = [
+    'enum Flags { A = 1, B = 2 }',
+    'const MAP = { [Flags.A]: "a" } as const',
+    'function helper(x: number): number',
+    'function helper(x: number | string): number { return typeof x === "number" ? x : 0 }',
+    'export function run(x: number): number { if (x > 0) { return helper(x) } return 0 }',
+    'export { run as runAlias }',
+  ].join('\n') + '\n';
+  const vueRes = emitDeclaration(vueStyle, { file: 'vue.ts' });
+  assert.equal(vueRes.backend, 'native');
+  assert.equal(vueRes.diagnostics.length, 0);
+  assert.match(vueRes.code, /export declare function run\(x: number\): number;/);
+});
