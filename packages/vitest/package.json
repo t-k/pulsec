@@ -1,0 +1,57 @@
+{
+  "name": "@pulsec/vitest",
+  "version": "0.1.0",
+  "description": "Vitest-optimized TypeScript/TSX/JSX transform plugin powered by pulsec.",
+  "keywords": [
+    "vitest",
+    "vite",
+    "typescript",
+    "tsx",
+    "testing",
+    "compiler",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/vitest"
+  },
+  "type": "module",
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "src/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@pulsec/vite": "^0.1.0",
+    "pulsec": "^0.4.1"
+  },
+  "peerDependencies": {
+    "vitest": ">=2.0.0"
+  }
+}

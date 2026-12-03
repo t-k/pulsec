@@ -1,0 +1,9 @@
+Integration: node_loader, vite_plugin, vitest_plugin
+FileKind: ts, tsx, mts, cts, jsx, plain_js, asset_query, node_modules
+Syntax: types_only, enum_or_jsx, syntax_error
+SourceMap: off, on
+Cache: cold, warm_hit
+
+IF [Integration] = "node_loader" THEN [FileKind] <> "asset_query";
+IF [FileKind] IN {"plain_js", "asset_query", "node_modules"} THEN [Syntax] = "types_only";
+IF [FileKind] IN {"tsx", "jsx"} THEN [Syntax] <> "types_only";

@@ -32,6 +32,9 @@
     "win32"
   ],
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "bin": {
     "pulsec": "bin/pulsec.mjs",
     "pulsec-dts": "bin/pulsec-dts.mjs"

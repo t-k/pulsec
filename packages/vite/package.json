@@ -1,0 +1,59 @@
+{
+  "name": "@pulsec/vite",
+  "version": "0.1.0",
+  "description": "Ultra-fast Vite TypeScript/TSX/JSX transform plugin powered by pulsec.",
+  "keywords": [
+    "vite",
+    "vite-plugin",
+    "typescript",
+    "tsx",
+    "jsx",
+    "compiler",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/vite"
+  },
+  "type": "module",
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    },
+    "./transform": {
+      "require": "./src/transform.cjs"
+    }
+  },
+  "files": [
+    "src/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "pulsec": "^0.4.1"
+  },
+  "peerDependencies": {
+    "vite": ">=5.0.0"
+  }
+}

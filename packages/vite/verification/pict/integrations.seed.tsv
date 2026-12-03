@@ -1,0 +1,9 @@
+Integration	FileKind	Syntax	SourceMap	Cache
+node_loader	ts	types_only	off	cold
+node_loader	tsx	enum_or_jsx	on	warm_hit
+node_loader	cts	types_only	off	cold
+vite_plugin	ts	enum_or_jsx	on	warm_hit
+vite_plugin	asset_query	types_only	off	cold
+vitest_plugin	tsx	enum_or_jsx	on	warm_hit
+vitest_plugin	plain_js	types_only	on	cold
+vite_plugin	ts	syntax_error	off	cold
