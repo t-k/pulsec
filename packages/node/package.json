@@ -1,0 +1,60 @@
+{
+  "name": "@pulsec/node",
+  "version": "0.1.0",
+  "description": "Zero-IPC synchronous Node.js TypeScript/TSX/JSX module loader powered by pulsec and module.registerHooks.",
+  "keywords": [
+    "typescript",
+    "tsx",
+    "loader",
+    "nodejs",
+    "registerHooks",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/node"
+  },
+  "type": "module",
+  "bin": {
+    "pulsec-node": "./bin/pulsec-node.mjs"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    },
+    "./register": {
+      "import": "./src/register.mjs",
+      "require": "./src/register.cjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "pulsec": "^0.4.1"
+  }
+}

@@ -1,0 +1,88 @@
+'use strict';
+
+function loadTransformEngine() {
+  try {
+    return require('@pulsec/vite/transform');
+  } catch {
+    return require('../../vite/src/transform.cjs');
+  }
+}
+
+const { createPulsecTransform } = loadTransformEngine();
+
+/**
+ * Vitest-optimized plugin powered by pulsec.
+ *
+ * Optimizations specific to Vitest:
+ * - Forces `target: 'esnext'` and `module: 'preserve'` to skip browser downleveling.
+ * - Skips plain `.js`/`.mjs`/`.cjs` files (`skipPlainJs: true`) so Node executes them directly.
+ * - Disables Vite's built-in `esbuild` transform (`esbuild: false`) to prevent double transpilation.
+ * - Keeps `sourceMap: true` by default for accurate test failure stack traces with a larger LRU cache (1024).
+ */
+const TS_ESBUILD_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
+
+function pulsecVitest(options = {}) {
+  const resolvedOptions = {
+    mode: options.mode || 'transform',
+    target: options.target || 'esnext',
+    module: options.module || 'preserve',
+    jsx: options.jsx,
+    sourceMap: options.sourceMap !== undefined ? options.sourceMap : true,
+    skipPlainJs: options.skipPlainJs !== undefined ? options.skipPlainJs : true,
+    includeNodeModules: Boolean(options.includeNodeModules),
+    include: options.include,
+    exclude: options.exclude,
+    experimentalDecorators: options.experimentalDecorators,
+    emitDecoratorMetadata: options.emitDecoratorMetadata,
+    maxCacheSize: options.maxCacheSize !== undefined ? options.maxCacheSize : 1024,
+  };
+
+  const engine = createPulsecTransform(resolvedOptions);
+  const disableEsbuild = options.disableEsbuild;
+
+  const plugin = {
+    name: 'pulsec:vitest',
+    enforce: 'pre',
+
+    config() {
+      if (disableEsbuild === false) return undefined;
+      if (disableEsbuild === true) return { esbuild: false };
+      return {
+        esbuild: {
+          exclude: TS_ESBUILD_EXCLUDE,
+        },
+      };
+    },
+
+    transform(code, id) {
+      try {
+        return engine.transform(code, id);
+      } catch (err) {
+        if (this && typeof this.error === 'function') {
+          this.error({
+            message: err instanceof Error ? err.message : String(err),
+            id: err && err.id ? err.id : id,
+            loc: err && err.loc ? err.loc : undefined,
+          });
+          return null;
+        }
+        throw err;
+      }
+    },
+  };
+
+  Object.defineProperty(plugin, '__pulsecStats', {
+    value: engine.stats,
+    enumerable: false,
+  });
+  Object.defineProperty(plugin, '__pulsecClearCache', {
+    value: engine.clearCache,
+    enumerable: false,
+  });
+
+  return plugin;
+}
+
+module.exports = pulsecVitest;
+module.exports.default = pulsecVitest;
+module.exports.pulsecVitest = pulsecVitest;

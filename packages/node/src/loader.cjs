@@ -1,0 +1,499 @@
+'use strict';
+
+const fs = require('node:fs');
+const moduleApi = require('node:module');
+const path = require('node:path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
+
+let pulsecDir = null;
+function loadPulsec() {
+  try {
+    const resolved = require.resolve('pulsec');
+    pulsecDir = path.dirname(resolved);
+    return require(resolved);
+  } catch {
+    const resolved = require.resolve('../../../src/compiler.cjs');
+    pulsecDir = path.dirname(resolved);
+    return require(resolved);
+  }
+}
+
+const { compile } = loadPulsec();
+const selfDir = __dirname;
+
+const TS_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.jsx'];
+const INDEX_FILES = ['index.ts', 'index.tsx', 'index.mts', 'index.cts', 'index.jsx'];
+
+function isInternalLoaderOrCompilerPath(filePath) {
+  if (filePath.startsWith(selfDir + path.sep)) return true;
+  if (pulsecDir && filePath.startsWith(pulsecDir + path.sep)) return true;
+  return false;
+}
+
+function isRelativeOrAbsPath(spec) {
+  return spec.startsWith('./')
+    || spec.startsWith('../')
+    || spec === '.'
+    || spec === '..'
+    || spec.startsWith('/')
+    || spec.startsWith('file:');
+}
+
+function splitUrlSuffix(spec) {
+  const qIdx = spec.indexOf('?');
+  const hIdx = spec.indexOf('#');
+  let cut = -1;
+  if (qIdx >= 0 && hIdx >= 0) cut = Math.min(qIdx, hIdx);
+  else if (qIdx >= 0) cut = qIdx;
+  else if (hIdx >= 0) cut = hIdx;
+  if (cut < 0) return { base: spec, suffix: '' };
+  return { base: spec.slice(0, cut), suffix: spec.slice(cut) };
+}
+
+function isInNodeModules(filePath) {
+  return filePath.includes('/node_modules/') || filePath.includes('\\node_modules\\');
+}
+
+function getTransformableExt(filePath, includeJs) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts')) return null;
+  if (lower.endsWith('.ts')) return '.ts';
+  if (lower.endsWith('.tsx')) return '.tsx';
+  if (lower.endsWith('.mts')) return '.mts';
+  if (lower.endsWith('.cts')) return '.cts';
+  if (lower.endsWith('.jsx')) return '.jsx';
+  if (includeJs) {
+    if (lower.endsWith('.js')) return '.js';
+    if (lower.endsWith('.mjs')) return '.mjs';
+    if (lower.endsWith('.cjs')) return '.cjs';
+  }
+  return null;
+}
+
+function hasFileDirect(candidatePath) {
+  try {
+    return fs.statSync(candidatePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveCandidateUncached(basePath) {
+  if (/\.mjs$/i.test(basePath)) {
+    const mts = basePath.replace(/\.mjs$/i, '.mts');
+    if (hasFileDirect(mts)) return mts;
+  } else if (/\.cjs$/i.test(basePath)) {
+    const cts = basePath.replace(/\.cjs$/i, '.cts');
+    if (hasFileDirect(cts)) return cts;
+  } else if (/\.jsx$/i.test(basePath)) {
+    const tsx = basePath.replace(/\.jsx$/i, '.tsx');
+    if (hasFileDirect(tsx)) return tsx;
+  } else if (/\.js$/i.test(basePath)) {
+    const ts = basePath.replace(/\.js$/i, '.ts');
+    if (hasFileDirect(ts)) return ts;
+    const tsx = basePath.replace(/\.js$/i, '.tsx');
+    if (hasFileDirect(tsx)) return tsx;
+  }
+
+  if (hasFileDirect(basePath)) return basePath;
+  for (let i = 0; i < TS_EXTENSIONS.length; i++) {
+    const c = basePath + TS_EXTENSIONS[i];
+    if (hasFileDirect(c)) return c;
+  }
+
+  try {
+    if (fs.statSync(basePath).isDirectory()) {
+      for (let i = 0; i < INDEX_FILES.length; i++) {
+        const full = path.join(basePath, INDEX_FILES[i]);
+        if (hasFileDirect(full)) return full;
+      }
+    }
+  } catch {
+    // not a directory
+  }
+  return null;
+}
+
+function getPackageTypeUncached(filePath) {
+  let cur = path.dirname(filePath);
+  while (true) {
+    const pkgPath = path.join(cur, 'package.json');
+    if (hasFileDirect(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg && (pkg.type === 'module' || pkg.type === 'commonjs')) {
+          return pkg.type;
+        }
+      } catch {
+        // ignore malformed package.json
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return 'commonjs';
+}
+
+/**
+ * Per-directory cached resolver + package.json `"type"` lookup with bounded LRU transform cache.
+ */
+class LoaderFsCache {
+  constructor(options = {}) {
+    this.maxTransformEntries = options.maxCacheSize ?? 1024;
+    this.dirCache = new Map();
+    this.pkgTypeCache = new Map();
+    this.transformCache = new Map();
+    this.stats = { hits: 0, misses: 0 };
+  }
+
+  getDir(dirPath) {
+    let entry = this.dirCache.get(dirPath);
+    if (entry !== undefined) return entry;
+    try {
+      const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+      const files = new Set();
+      const dirs = new Set();
+      for (let i = 0; i < dirents.length; i++) {
+        const d = dirents[i];
+        if (d.isFile()) files.add(d.name);
+        else if (d.isDirectory()) dirs.add(d.name);
+        else if (d.isSymbolicLink()) {
+          files.add(d.name);
+          dirs.add(d.name);
+        }
+      }
+      entry = { files, dirs };
+    } catch {
+      entry = null;
+    }
+    this.dirCache.set(dirPath, entry);
+    return entry;
+  }
+
+  hasFile(candidatePath) {
+    const dir = path.dirname(candidatePath);
+    const base = path.basename(candidatePath);
+    const entry = this.getDir(dir);
+    if (!entry || !entry.files.has(base)) return false;
+    if (entry.dirs.has(base)) {
+      return hasFileDirect(candidatePath);
+    }
+    return true;
+  }
+
+  resolveCandidate(basePath) {
+    if (/\.mjs$/i.test(basePath)) {
+      const mts = basePath.replace(/\.mjs$/i, '.mts');
+      if (this.hasFile(mts)) return mts;
+    } else if (/\.cjs$/i.test(basePath)) {
+      const cts = basePath.replace(/\.cjs$/i, '.cts');
+      if (this.hasFile(cts)) return cts;
+    } else if (/\.jsx$/i.test(basePath)) {
+      const tsx = basePath.replace(/\.jsx$/i, '.tsx');
+      if (this.hasFile(tsx)) return tsx;
+    } else if (/\.js$/i.test(basePath)) {
+      const ts = basePath.replace(/\.js$/i, '.ts');
+      if (this.hasFile(ts)) return ts;
+      const tsx = basePath.replace(/\.js$/i, '.tsx');
+      if (this.hasFile(tsx)) return tsx;
+    }
+
+    if (this.hasFile(basePath)) return basePath;
+    for (let i = 0; i < TS_EXTENSIONS.length; i++) {
+      const c = basePath + TS_EXTENSIONS[i];
+      if (this.hasFile(c)) return c;
+    }
+
+    const parent = path.dirname(basePath);
+    const base = path.basename(basePath);
+    const parentEntry = this.getDir(parent);
+    if (parentEntry && parentEntry.dirs.has(base)) {
+      const subEntry = this.getDir(basePath);
+      if (subEntry) {
+        for (let i = 0; i < INDEX_FILES.length; i++) {
+          if (subEntry.files.has(INDEX_FILES[i])) {
+            const full = path.join(basePath, INDEX_FILES[i]);
+            if (this.hasFile(full)) return full;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  getPackageType(filePath) {
+    const startDir = path.dirname(filePath);
+    const cached = this.pkgTypeCache.get(startDir);
+    if (cached !== undefined) return cached;
+
+    const visited = [];
+    let cur = startDir;
+    let found = 'commonjs';
+    while (true) {
+      const existing = this.pkgTypeCache.get(cur);
+      if (existing !== undefined) {
+        found = existing;
+        break;
+      }
+      visited.push(cur);
+      const entry = this.getDir(cur);
+      if (entry && entry.files.has('package.json')) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(path.join(cur, 'package.json'), 'utf8'));
+          if (pkg && (pkg.type === 'module' || pkg.type === 'commonjs')) {
+            found = pkg.type;
+            break;
+          }
+        } catch {
+          // ignore malformed package.json
+        }
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+
+    for (let i = 0; i < visited.length; i++) {
+      this.pkgTypeCache.set(visited[i], found);
+    }
+    return found;
+  }
+
+  setTransform(key, entry) {
+    if (this.maxTransformEntries <= 0) return;
+    if (this.transformCache.size >= this.maxTransformEntries) {
+      const oldest = this.transformCache.keys().next().value;
+      if (oldest !== undefined) this.transformCache.delete(oldest);
+    }
+    this.transformCache.set(key, entry);
+  }
+
+  clear() {
+    this.dirCache.clear();
+    this.pkgTypeCache.clear();
+    this.transformCache.clear();
+    this.stats.hits = 0;
+    this.stats.misses = 0;
+  }
+}
+
+function formatDiagnosticsError(filePath, diagnostics) {
+  const details = diagnostics
+    .map(d => `${d.code || 'COMPILE_ERROR'}: ${d.message}${d.start !== undefined ? ` [${d.start}..${d.end}]` : ''}`)
+    .join('\n');
+  const err = new SyntaxError(`@pulsec/node failed to compile "${filePath}":\n${details}`);
+  err.diagnostics = diagnostics;
+  return err;
+}
+
+function appendInlineSourceMap(code, sourceMap) {
+  if (!sourceMap) return code;
+  const b64 = Buffer.from(JSON.stringify(sourceMap), 'utf8').toString('base64');
+  return `${code}\n//# sourceMappingURL=data:application/json;base64,${b64}\n`;
+}
+
+/**
+ * Synchronously compiles a file on disk using pulsec's native V8 addon.
+ */
+function transformFile(filePath, options = {}, cache = null) {
+  const absPath = path.resolve(filePath);
+  const ext = getTransformableExt(absPath, Boolean(options.includeJs));
+  if (!ext) return null;
+
+  const st = fs.statSync(absPath);
+  const mode = options.mode || 'transform';
+  const jsx = options.jsx;
+  const target = options.target || 'esnext';
+  const emitMap = Boolean(options.sourceMap);
+  const experimentalDecorators = options.experimentalDecorators;
+  const emitDecoratorMetadata = options.emitDecoratorMetadata;
+
+  let format = options.format || null;
+  if (!format) {
+    if (ext === '.mts' || ext === '.mjs') format = 'module';
+    else if (ext === '.cts' || ext === '.cjs') format = 'commonjs';
+    else format = cache ? cache.getPackageType(absPath) : getPackageTypeUncached(absPath);
+  }
+
+  const cacheKey = cache
+    ? `${absPath}\0${format}\0${mode}\0${jsx || ''}\0${target}\0${emitMap ? 1 : 0}\0${experimentalDecorators ? 1 : 0}\0${emitDecoratorMetadata ? 1 : 0}`
+    : null;
+
+  if (cache && cacheKey) {
+    const hit = cache.transformCache.get(cacheKey);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      cache.stats.hits++;
+      return hit.result;
+    }
+    cache.stats.misses++;
+  }
+
+  const raw = fs.readFileSync(absPath);
+  // Keep optional flags undefined when unset so pulsec takes its fastest native V8 route.
+  const compileOpts = mode === 'strip'
+    ? {
+        file: absPath,
+        mode: 'strip',
+        target: 'esnext',
+        module: 'preserve',
+      }
+    : {
+        file: absPath,
+        mode,
+        target,
+        module: format === 'commonjs' ? 'cjs' : 'esm',
+        ...(jsx !== undefined ? { jsx } : null),
+        ...(emitMap ? { sourceMap: true } : null),
+        ...(experimentalDecorators ? { experimentalDecorators: true } : null),
+        ...(emitDecoratorMetadata ? { emitDecoratorMetadata: true } : null),
+      };
+  const compileResult = compile(raw, compileOpts);
+
+  if (compileResult.code === null) {
+    throw formatDiagnosticsError(absPath, compileResult.diagnostics || []);
+  }
+
+  const finalCode = emitMap
+    ? appendInlineSourceMap(compileResult.code, compileResult.sourceMap)
+    : compileResult.code;
+
+  const result = {
+    code: finalCode,
+    format,
+    backend: compileResult.backend,
+    sourceMap: compileResult.sourceMap,
+  };
+
+  if (cache && cacheKey) {
+    cache.setTransform(cacheKey, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      result,
+    });
+  }
+  return result;
+}
+
+/**
+ * Creates synchronous Node.js `module.registerHooks` callbacks backed by pulsec.
+ */
+function createHooks(options = {}) {
+  const cache = options.cache === false ? null : (options.cache || new LoaderFsCache(options));
+  const includeNodeModules = Boolean(options.includeNodeModules);
+  const includeJs = Boolean(options.includeJs);
+
+  function resolve(specifier, context, nextResolve) {
+    if (isRelativeOrAbsPath(specifier)) {
+      const { base: cleanSpec, suffix } = splitUrlSuffix(specifier);
+      let candidateBase = null;
+      if (cleanSpec.startsWith('file:')) {
+        try {
+          candidateBase = fileURLToPath(cleanSpec);
+        } catch {
+          candidateBase = null;
+        }
+      } else if (path.isAbsolute(cleanSpec)) {
+        candidateBase = cleanSpec;
+      } else if (context && context.parentURL && context.parentURL.startsWith('file:')) {
+        const { base: cleanParent } = splitUrlSuffix(context.parentURL);
+        const parentPath = fileURLToPath(cleanParent);
+        if (!includeNodeModules && isInNodeModules(parentPath)) {
+          return nextResolve(specifier, context);
+        }
+        candidateBase = path.resolve(path.dirname(parentPath), cleanSpec);
+      }
+
+      if (
+        candidateBase
+        && !isInternalLoaderOrCompilerPath(candidateBase)
+        && (includeNodeModules || !isInNodeModules(candidateBase))
+      ) {
+        const resolved = cache
+          ? cache.resolveCandidate(candidateBase)
+          : resolveCandidateUncached(candidateBase);
+        if (resolved && !isInternalLoaderOrCompilerPath(resolved)) {
+          const ext = getTransformableExt(resolved, includeJs);
+          if (ext) {
+            return {
+              url: `${pathToFileURL(resolved).href}${suffix}`,
+              shortCircuit: true,
+            };
+          }
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  }
+
+  function load(url, context, nextLoad) {
+    if (!url.startsWith('file:')) {
+      return nextLoad(url, context);
+    }
+    const { base: cleanUrl } = splitUrlSuffix(url);
+    const filePath = fileURLToPath(cleanUrl);
+    if (isInternalLoaderOrCompilerPath(filePath)) {
+      return nextLoad(url, context);
+    }
+    if (!includeNodeModules && isInNodeModules(filePath)) {
+      return nextLoad(url, context);
+    }
+    const ext = getTransformableExt(filePath, includeJs);
+    if (!ext) {
+      return nextLoad(url, context);
+    }
+
+    const transformed = transformFile(filePath, options, cache);
+    return {
+      format: transformed.format,
+      source: transformed.code,
+      shortCircuit: true,
+    };
+  }
+
+  return { resolve, load, cache };
+}
+
+let activeRegistration = null;
+
+/**
+ * Registers pulsec's synchronous module hooks with Node.js (`module.registerHooks`).
+ */
+function register(options = {}) {
+  if (typeof moduleApi.registerHooks !== 'function') {
+    throw new Error('@pulsec/node requires Node.js with module.registerHooks support (^22.18.0 || >=24.11.0)');
+  }
+  const { resolve, load, cache } = createHooks(options);
+  const handle = moduleApi.registerHooks({ resolve, load });
+  const registration = {
+    unregister() {
+      if (handle && typeof handle.deregister === 'function') {
+        handle.deregister();
+      }
+      if (activeRegistration === registration) {
+        activeRegistration = null;
+      }
+    },
+    clearCache() {
+      if (cache) cache.clear();
+    },
+    cache,
+    hooks: { resolve, load },
+  };
+  activeRegistration = registration;
+  return registration;
+}
+
+function unregister() {
+  if (activeRegistration) {
+    activeRegistration.unregister();
+  }
+}
+
+module.exports = {
+  register,
+  unregister,
+  createHooks,
+  transformFile,
+  LoaderFsCache,
+};
