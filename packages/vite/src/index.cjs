@@ -42,7 +42,7 @@ function pulsec(options = {}) {
       if (options.exclude || options.include) return undefined;
       // Only exclude .tsx/.jsx from esbuild when user explicitly pins `options.jsx`;
       // otherwise keep .tsx/.jsx eligible for esbuild in case a later plugin configures Preact/Solid JSX.
-      const excludeJsx = options.jsx !== undefined;
+      const excludeJsx = options.jsx !== undefined && options.jsx !== 'preserve';
       const pattern = excludeJsx
         ? (includeNodeModules ? TS_JSX_ALL_EXCLUDE : TS_JSX_NON_NM_EXCLUDE)
         : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);

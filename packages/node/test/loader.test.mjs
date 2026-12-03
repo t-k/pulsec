@@ -239,6 +239,12 @@ test('Astra R2 regressions: scope-aware ESM/CJS detection (import.meta, TLA, asy
     assert.equal(cache.resolveCandidate(prioDir), path.join(prioDir, 'index.tsx'));
     fs.writeFileSync(path.join(prioDir, 'index.ts'), 'export const v: number = 2;\n');
     assert.equal(cache.resolveCandidate(prioDir), path.join(prioDir, 'index.ts'));
+
+    // 8. R4: shebang-prefixed CJS script without package.json "type" is detected as commonjs
+    const shebangCjs = path.join(tmp, 'cli-cjs.ts');
+    fs.writeFileSync(shebangCjs, '#!/usr/bin/env node\nconst val: number = 42;\nmodule.exports = val;\n');
+    assert.equal(transformFile(shebangCjs, {}, new LoaderFsCache()).format, 'commonjs');
+    assert.equal(transformFile(shebangCjs, { mode: 'strip' }, new LoaderFsCache()).format, 'commonjs');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

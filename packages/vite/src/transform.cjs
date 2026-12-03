@@ -138,8 +138,11 @@ function createPulsecTransform(options = {}) {
     if (!isTransformablePath(cleanId, skipPlainJs)) {
       return null;
     }
-    if (delegateJsx && (cleanId.charCodeAt(cleanId.length - 1) | 32) === 120) {
-      return null;
+    if ((cleanId.charCodeAt(cleanId.length - 1) | 32) === 120) {
+      if (delegateJsx) return null;
+      if (options.jsx === undefined && hasCustomTsconfigJsxImportSourceForFile(cleanId)) {
+        return null;
+      }
     }
   if (excludeFilter && excludeFilter(cleanId)) return null;
   if (includeFilter && !includeFilter(cleanId)) return null;
@@ -271,21 +274,79 @@ function resolveTsconfigExtends(fromDir, spec) {
   return null;
 }
 
+function stripJsonc(input) {
+  let out = '';
+  const len = input.length;
+  let i = 0;
+  while (i < len) {
+    const ch = input[i];
+    if (ch === '"') {
+      const start = i++;
+      while (i < len && input[i] !== '"') {
+        if (input[i] === '\\') i += 2;
+        else i++;
+      }
+      if (i < len) i++;
+      out += input.slice(start, i);
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 2;
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  // Remove trailing commas before `}` or `]` outside strings.
+  let cleaned = '';
+  const clen = out.length;
+  i = 0;
+  while (i < clen) {
+    const ch = out[i];
+    if (ch === '"') {
+      const start = i++;
+      while (i < clen && out[i] !== '"') {
+        if (out[i] === '\\') i += 2;
+        else i++;
+      }
+      if (i < clen) i++;
+      cleaned += out.slice(start, i);
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < clen && (out[j] === ' ' || out[j] === '\t' || out[j] === '\n' || out[j] === '\r')) j++;
+      if (out[j] === '}' || out[j] === ']') {
+        i++;
+        continue;
+      }
+    }
+    cleaned += ch;
+    i++;
+  }
+  return cleaned;
+}
+
 function readTsconfigJsxImportSource(configPath, seen) {
   try {
     const real = fs.realpathSync(configPath);
     if (seen.has(real)) return null;
     seen.add(real);
-    const text = fs.readFileSync(real, 'utf8');
-    const own = /"jsxImportSource"\s*:\s*"([^"]+)"/.exec(text);
-    if (own) return own[1];
-    const extMatch = /"extends"\s*:\s*(?:\[([^\]]+)\]|"([^"]+)")/.exec(text);
-    if (extMatch) {
-      const specs = extMatch[2]
-        ? [extMatch[2]]
-        : Array.from(extMatch[1].matchAll(/"([^"]+)"/g), m => m[1]);
-      // Later extends override earlier ones in TS 5+.
+    const parsed = JSON.parse(stripJsonc(fs.readFileSync(real, 'utf8')));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.compilerOptions && typeof parsed.compilerOptions.jsxImportSource === 'string') {
+      return parsed.compilerOptions.jsxImportSource;
+    }
+    if (parsed.extends) {
+      const specs = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
       for (let i = specs.length - 1; i >= 0; i--) {
+        if (typeof specs[i] !== 'string') continue;
         const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i]);
         if (nextPath) {
           const inherited = readTsconfigJsxImportSource(nextPath, seen);
@@ -299,6 +360,8 @@ function readTsconfigJsxImportSource(configPath, seen) {
   return null;
 }
 
+const dirJsxSourceCache = new Map();
+
 function hasCustomTsconfigJsxImportSource(rootDir) {
   try {
     const tcPath = path.join(rootDir || process.cwd(), 'tsconfig.json');
@@ -308,6 +371,38 @@ function hasCustomTsconfigJsxImportSource(rootDir) {
   } catch {
     return false;
   }
+}
+
+function hasCustomTsconfigJsxImportSourceForFile(filePath) {
+  if (!path.isAbsolute(filePath)) return false;
+  const startDir = path.dirname(filePath);
+  const cached = dirJsxSourceCache.get(startDir);
+  if (cached !== undefined) return cached;
+
+  const visited = [];
+  let cur = startDir;
+  let custom = false;
+  while (true) {
+    const hit = dirJsxSourceCache.get(cur);
+    if (hit !== undefined) {
+      custom = hit;
+      break;
+    }
+    visited.push(cur);
+    const tcPath = path.join(cur, 'tsconfig.json');
+    if (fs.existsSync(tcPath)) {
+      const src = readTsconfigJsxImportSource(tcPath, new Set());
+      custom = Boolean(src && src !== 'react');
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (let i = 0; i < visited.length; i++) {
+    dirJsxSourceCache.set(visited[i], custom);
+  }
+  return custom;
 }
 
 module.exports = {

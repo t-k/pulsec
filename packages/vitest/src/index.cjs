@@ -58,7 +58,7 @@ function pulsecVitest(options = {}) {
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
       if (options.exclude || options.include) return undefined;
-      const excludeJsx = options.jsx !== undefined;
+      const excludeJsx = options.jsx !== undefined && options.jsx !== 'preserve';
       const pattern = excludeJsx
         ? (includeNodeModules ? TS_JSX_ALL_EXCLUDE : TS_JSX_NON_NM_EXCLUDE)
         : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);

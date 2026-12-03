@@ -142,6 +142,22 @@ test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json
     const extPlugin = pulsec();
     extPlugin.config({ root: extDir });
     assert.equal(extPlugin.transform('export const App = () => <div/>;\n', path.join(extDir, 'App.tsx')), null);
+
+    // R4: nested src/tsconfig.json with preact + JSONC comment in child tsconfig + jsx:'preserve' esbuild
+    const nestedRoot = path.join(tmp, 'nested-root');
+    const nestedSrc = path.join(nestedRoot, 'src');
+    fs.mkdirSync(nestedSrc, { recursive: true });
+    fs.writeFileSync(path.join(nestedRoot, 'tsconfig.json'), '{}');
+    fs.writeFileSync(
+      path.join(nestedSrc, 'tsconfig.json'),
+      '{\n  // "jsxImportSource": "react"\n  "compilerOptions": { "jsxImportSource": "preact" }\n}\n',
+    );
+    const nestedPlugin = pulsec();
+    nestedPlugin.config({ root: nestedRoot });
+    assert.equal(nestedPlugin.transform('export const App = () => <div/>;\n', path.join(nestedSrc, 'App.tsx')), null);
+
+    const preservePlugin = pulsec({ jsx: 'preserve' });
+    assert.equal(preservePlugin.config({}).esbuild.exclude.test('/app/src/App.tsx'), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -149,9 +149,11 @@ function getPackageTypeUncached(filePath) {
  */
 function detectEsmSyntaxInJs(code) {
   try {
+    // Strip leading shebang only for syntax detection so `#!` inside the wrapper does not trigger SyntaxError.
+    const normalized = code.startsWith('#!') ? code.replace(/^#![^\r\n]*/, '') : code;
     // Parse-only inside a non-async CJS function wrapper.
     // eslint-disable-next-line no-new
-    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${code}\n})`);
+    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${normalized}\n})`);
     return false;
   } catch (err) {
     if (err instanceof SyntaxError) {
@@ -465,10 +467,44 @@ function transformFile(filePath, options = {}, cache = null) {
   return cloneResult(result);
 }
 
+function parseNodeOptionsArgs(str) {
+  const args = [];
+  let cur = '';
+  let quote = null;
+  let inToken = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < str.length) {
+        cur += str[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (inToken) {
+        args.push(cur);
+        cur = '';
+        inToken = false;
+      }
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) args.push(cur);
+  return args;
+}
+
 function hasPreserveSymlinksFlag() {
   if (process.execArgv.includes('--preserve-symlinks')) return true;
   const nodeOpts = process.env.NODE_OPTIONS || '';
-  return /(?:^|\s)["']?--preserve-symlinks["']?(?=\s|$)/.test(nodeOpts);
+  if (!nodeOpts) return false;
+  return parseNodeOptionsArgs(nodeOpts).includes('--preserve-symlinks');
 }
 
 /**
