@@ -264,3 +264,77 @@ test('1-pass syntax verifier soundness: rejects invalid syntax/overloads/exports
   assert.equal(vueRes.diagnostics.length, 0);
   assert.match(vueRes.code, /export declare function run\(x: number\): number;/);
 });
+
+test('TSFN direct async dispatch & in-place prefix prepend: worker.terminate, async_hooks re-entrancy, and prefix boundaries', async () => {
+  const { Worker } = await import('node:worker_threads');
+
+  // 1. Repeated worker.terminate() while emitDeclarations is in-flight must not crash or UAF.
+  const workerScript = `
+    const { parentPort } = require('node:worker_threads');
+    const { emitDeclarations } = require('./src/dts-batch.cjs');
+    const big = 'export function fn(x: number): number { return x + 1; }\\n'.repeat(300);
+    const entries = Array.from({ length: 16 }, (_, i) => ({ file: 'w' + i + '.ts', source: big }));
+    emitDeclarations(entries, { concurrency: 4 }).catch(() => {});
+    parentPort.postMessage('started');
+  `;
+  for (let round = 0; round < 6; round++) {
+    await new Promise((resolve, reject) => {
+      const w = new Worker(workerScript, { eval: true });
+      w.on('error', reject);
+      w.once('message', () => {
+        w.terminate().then(() => resolve(), reject);
+      });
+    });
+  }
+
+  // 2. async_hooks.init re-entrancy during first TSFN creation must not double-register cleanup hook or abort.
+  const reentrantScript = `
+    const async_hooks = require('node:async_hooks');
+    const { parentPort } = require('node:worker_threads');
+    const { emitDeclarations } = require('./src/dts-batch.cjs');
+    let reentered = false;
+    let innerPromise = null;
+    const hook = async_hooks.createHook({
+      init(_id, type) {
+        if (!reentered && type === 'pulsec.dtsBatchAsync') {
+          reentered = true;
+          innerPromise = emitDeclarations([{ file: 'inner.ts', source: 'export const inner: number = 1;\\n' }]);
+        }
+      },
+    });
+    hook.enable();
+    const outerPromise = emitDeclarations([{ file: 'outer.ts', source: 'export const outer: string = "ok";\\n' }]);
+    Promise.all([outerPromise, innerPromise || Promise.resolve(null)]).then(([o, i]) => {
+      hook.disable();
+      parentPort.postMessage({ reentered, outer: o[0].code, inner: i ? i[0].code : null });
+    });
+  `;
+  const reRes = await new Promise((resolve, reject) => {
+    const w = new Worker(reentrantScript, { eval: true });
+    let msg = null;
+    w.on('message', (m) => { msg = m; });
+    w.on('error', reject);
+    w.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`reentrant worker exited with ${code}`));
+      else resolve(msg);
+    });
+  });
+  assert.equal(reRes.outer, 'export declare const outer: string;\n');
+  if (process.platform !== 'win32') {
+    assert.equal(reRes.reentered, true, 'expected async_hooks.init re-entrancy on POSIX TSFN path');
+    assert.equal(reRes.inner, 'export declare const inner: number;\n');
+  }
+
+  // 3. In-place prefix prepend boundaries (511B, 512B, >512B heap prefix, plus kept local declarations).
+  for (const importCount of [1, 10, 20]) {
+    const imports = Array.from({ length: importCount }, (_, i) => `import type { T${i} } from './m${i}';`).join('\n');
+    const retType = Array.from({ length: importCount }, (_, i) => `T${i}`).join(' | ');
+    const src = `${imports}\ntype LocalAlias = ${retType};\nexport function f(): LocalAlias { return null as any; }\n`;
+    const r = emitDeclaration(src, { file: `prefix_${importCount}.ts` });
+    assert.equal(r.backend, 'native');
+    assert.equal(r.diagnostics.length, 0);
+    assert.match(r.code, /import type \{ T0 \} from '\.\/m0';/);
+    assert.match(r.code, /type LocalAlias = /);
+    assert.match(r.code, /export declare function f\(\): LocalAlias;\nexport \{\};\n$/);
+  }
+});

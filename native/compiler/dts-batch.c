@@ -227,6 +227,16 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   tmt_dts_batch_run(items, count, concurrency);
 }
 
+bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_batch_done_fn on_done, void *user_data) {
+  (void)items;
+  (void)count;
+  (void)concurrency;
+  (void)on_done;
+  (void)user_data;
+  return false;
+}
+
 #else
 
 /* ============================================================================
@@ -236,12 +246,13 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
 enum { DTS_POOL_MAX_WORKERS = 16 };
 
 typedef struct {
-  pthread_mutex_t call_mu;      /* Serializes concurrent callers to the pool */
   pthread_mutex_t mu;
   pthread_cond_t work_cv;
   pthread_cond_t done_cv;
+  pthread_cond_t idle_cv;
   pthread_t threads[DTS_POOL_MAX_WORKERS];
   uint32_t spawned;
+  bool busy;                    /* True while a sync or async batch owns the pool */
   bool shutdown;
   /* Active job state */
   uint64_t generation;
@@ -252,21 +263,73 @@ typedef struct {
   uint32_t active_limit;
   atomic_size_t next_idx;
   uint32_t workers_finished;
+  /* Direct async completion state (non-NULL iff current job is async) */
+  tmt_dts_batch_done_fn async_on_done;
+  void *async_user_data;
+  size_t *async_heap_order;
+  size_t async_stack_order[256];
   void *caller_ws;
 } dts_pool_t;
 
 static dts_pool_t g_pool = {
-  .call_mu = PTHREAD_MUTEX_INITIALIZER,
   .mu = PTHREAD_MUTEX_INITIALIZER,
   .work_cv = PTHREAD_COND_INITIALIZER,
   .done_cv = PTHREAD_COND_INITIALIZER,
+  .idle_cv = PTHREAD_COND_INITIALIZER,
   .spawned = 0,
+  .busy = false,
   .shutdown = false,
   .generation = 0,
   .order = NULL,
   .ready_flags = NULL,
+  .async_on_done = NULL,
+  .async_user_data = NULL,
+  .async_heap_order = NULL,
   .caller_ws = NULL,
 };
+
+static void build_lpt_order(const tmt_dts_batch_item_t *items, size_t count, size_t *order, size_t *large_count_out) {
+  size_t out_i = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (items[i].size >= 32768U) order[out_i++] = i;
+  }
+  const size_t large_count = out_i;
+  /* Order the large bucket descending so the largest file starts immediately on slot 0.
+   * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
+  if (large_count <= 64U) {
+    for (size_t a = 1; a < large_count; a++) {
+      const size_t key = order[a];
+      const uint32_t ksz = items[key].size;
+      size_t b = a;
+      while (b > 0 && items[order[b - 1U]].size < ksz) {
+        order[b] = order[b - 1U];
+        b--;
+      }
+      order[b] = key;
+    }
+  } else {
+    size_t max_pos = 0;
+    uint32_t max_sz = items[order[0]].size;
+    for (size_t a = 1; a < large_count; a++) {
+      if (items[order[a]].size > max_sz) {
+        max_sz = items[order[a]].size;
+        max_pos = a;
+      }
+    }
+    if (max_pos != 0) {
+      const size_t tmp = order[0];
+      order[0] = order[max_pos];
+      order[max_pos] = tmp;
+    }
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (items[i].size < 12288U) order[out_i++] = i;
+  }
+  if (large_count_out) *large_count_out = large_count;
+}
 
 static void *pool_worker_main(void *arg) {
   const uint32_t tid = (uint32_t)(uintptr_t)arg;
@@ -300,34 +363,58 @@ static void *pool_worker_main(void *arg) {
       }
     }
 
+    tmt_dts_batch_done_fn done_cb = NULL;
+    void *done_ud = NULL;
+    size_t *heap_order = NULL;
+
     pthread_mutex_lock(&g_pool.mu);
     g_pool.workers_finished++;
     if (g_pool.workers_finished == g_pool.spawned) {
-      pthread_cond_signal(&g_pool.done_cv);
+      if (g_pool.async_on_done != NULL) {
+        done_cb = g_pool.async_on_done;
+        done_ud = g_pool.async_user_data;
+        heap_order = g_pool.async_heap_order;
+        g_pool.async_on_done = NULL;
+        g_pool.async_user_data = NULL;
+        g_pool.async_heap_order = NULL;
+        g_pool.items = NULL;
+        g_pool.order = NULL;
+        g_pool.ready_flags = NULL;
+        g_pool.count = 0;
+        g_pool.busy = false;
+        pthread_cond_broadcast(&g_pool.idle_cv);
+      } else {
+        pthread_cond_signal(&g_pool.done_cv);
+      }
     }
     pthread_mutex_unlock(&g_pool.mu);
+
+    if (heap_order) free(heap_order);
+    if (done_cb) done_cb(done_ud);
   }
 }
 
 static void pool_shutdown_atexit(void) {
-  /* Serialize with active batch callers so in-flight generations finish cleanly before shutdown. */
-  pthread_mutex_lock(&g_pool.call_mu);
+  /* Wait for any active sync or async batch to complete cleanly before shutting down. */
   pthread_mutex_lock(&g_pool.mu);
+  while (g_pool.busy) {
+    pthread_cond_wait(&g_pool.idle_cv, &g_pool.mu);
+  }
   g_pool.shutdown = true;
   const uint32_t n = g_pool.spawned;
   pthread_cond_broadcast(&g_pool.work_cv);
+  pthread_cond_broadcast(&g_pool.idle_cv);
   pthread_mutex_unlock(&g_pool.mu);
   for (uint32_t i = 0; i < n; i++) {
     pthread_join(g_pool.threads[i], NULL);
   }
   pthread_mutex_lock(&g_pool.mu);
   g_pool.spawned = 0;
-  pthread_mutex_unlock(&g_pool.mu);
   if (g_pool.caller_ws) {
     tmt_workspace_free(g_pool.caller_ws);
     g_pool.caller_ws = NULL;
   }
-  pthread_mutex_unlock(&g_pool.call_mu);
+  pthread_mutex_unlock(&g_pool.mu);
 }
 
 static void pool_ensure_workers(uint32_t want) {
@@ -342,6 +429,64 @@ static void pool_ensure_workers(uint32_t want) {
     if (pthread_create(&g_pool.threads[id], NULL, pool_worker_main, (void *)(uintptr_t)id) != 0) break;
     g_pool.spawned++;
   }
+}
+
+bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_batch_done_fn on_done, void *user_data) {
+  if (!items || count == 0 || !on_done) return false;
+
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; i++) total_bytes += items[i].size;
+
+  uint32_t workers = concurrency;
+  if (workers < 1U) workers = 1U;
+  if (workers > DTS_POOL_MAX_WORKERS) workers = DTS_POOL_MAX_WORKERS;
+  if ((size_t)workers > count) workers = (uint32_t)count;
+  if (total_bytes < 16384U) workers = 1U;
+
+  pthread_mutex_lock(&g_pool.mu);
+  if (g_pool.shutdown || g_pool.busy) {
+    pthread_mutex_unlock(&g_pool.mu);
+    return false;
+  }
+  /* Unlike sync (where caller thread is worker #0), async dispatches all `workers` to pool threads. */
+  pool_ensure_workers(workers);
+  const uint32_t spawned = g_pool.spawned;
+  if (spawned == 0) {
+    pthread_mutex_unlock(&g_pool.mu);
+    return false;
+  }
+  const uint32_t active_limit = (workers <= spawned) ? workers : spawned;
+
+  size_t *order = NULL;
+  size_t *heap_order = NULL;
+  if (active_limit > 1U && count > 1U) {
+    if (count <= 256U) {
+      order = g_pool.async_stack_order;
+    } else {
+      heap_order = (size_t *)malloc(count * sizeof(size_t));
+      order = heap_order;
+    }
+    if (order) {
+      build_lpt_order(items, count, order, NULL);
+    }
+  }
+
+  g_pool.busy = true;
+  g_pool.items = items;
+  g_pool.order = order;
+  g_pool.ready_flags = NULL;
+  g_pool.count = count;
+  g_pool.active_limit = active_limit;
+  g_pool.async_on_done = on_done;
+  g_pool.async_user_data = user_data;
+  g_pool.async_heap_order = heap_order;
+  atomic_store_explicit(&g_pool.next_idx, 0U, memory_order_relaxed);
+  g_pool.workers_finished = 0;
+  g_pool.generation++;
+  pthread_cond_broadcast(&g_pool.work_cv);
+  pthread_mutex_unlock(&g_pool.mu);
+  return true;
 }
 
 void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
@@ -364,14 +509,14 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
     return;
   }
 
-  pthread_mutex_lock(&g_pool.call_mu);
-
   /* Spawn (workers - 1) background pool threads; caller thread participates as worker #0! */
   const uint32_t bg_want = workers - 1U;
   pthread_mutex_lock(&g_pool.mu);
+  while (g_pool.busy && !g_pool.shutdown) {
+    pthread_cond_wait(&g_pool.idle_cv, &g_pool.mu);
+  }
   if (g_pool.shutdown) {
     pthread_mutex_unlock(&g_pool.mu);
-    pthread_mutex_unlock(&g_pool.call_mu);
     void *ws = NULL;
     for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
     if (ws) tmt_workspace_free(ws);
@@ -381,7 +526,6 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   const uint32_t spawned = g_pool.spawned;
   if (spawned == 0) {
     pthread_mutex_unlock(&g_pool.mu);
-    pthread_mutex_unlock(&g_pool.call_mu);
     void *ws = NULL;
     for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
     if (ws) tmt_workspace_free(ws);
@@ -393,45 +537,7 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   size_t *order = (count <= 256U) ? stack_order : (size_t *)malloc(count * sizeof(size_t));
   size_t large_count = 0;
   if (order) {
-    size_t out_i = 0;
-    for (size_t i = 0; i < count; i++) {
-      if (items[i].size >= 32768U) order[out_i++] = i;
-    }
-    large_count = out_i;
-    /* Order the large bucket descending so the largest file starts immediately on slot 0.
-     * Use insertion sort only for small buckets (<=64); for larger buckets place the max at slot 0 in O(L). */
-    if (large_count <= 64U) {
-      for (size_t a = 1; a < large_count; a++) {
-        const size_t key = order[a];
-        const uint32_t ksz = items[key].size;
-        size_t b = a;
-        while (b > 0 && items[order[b - 1U]].size < ksz) {
-          order[b] = order[b - 1U];
-          b--;
-        }
-        order[b] = key;
-      }
-    } else {
-      size_t max_pos = 0;
-      uint32_t max_sz = items[order[0]].size;
-      for (size_t a = 1; a < large_count; a++) {
-        if (items[order[a]].size > max_sz) {
-          max_sz = items[order[a]].size;
-          max_pos = a;
-        }
-      }
-      if (max_pos != 0) {
-        const size_t tmp = order[0];
-        order[0] = order[max_pos];
-        order[max_pos] = tmp;
-      }
-    }
-    for (size_t i = 0; i < count; i++) {
-      if (items[i].size >= 12288U && items[i].size < 32768U) order[out_i++] = i;
-    }
-    for (size_t i = 0; i < count; i++) {
-      if (items[i].size < 12288U) order[out_i++] = i;
-    }
+    build_lpt_order(items, count, order, &large_count);
   }
 
   atomic_uchar stack_ready[256];
@@ -443,6 +549,10 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
     }
   }
 
+  g_pool.busy = true;
+  g_pool.async_on_done = NULL;
+  g_pool.async_user_data = NULL;
+  g_pool.async_heap_order = NULL;
   g_pool.items = items;
   g_pool.order = order;
   g_pool.ready_flags = ready_flags;
@@ -536,9 +646,10 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   g_pool.order = NULL;
   g_pool.ready_flags = NULL;
   g_pool.count = 0;
+  g_pool.busy = false;
+  pthread_cond_broadcast(&g_pool.idle_cv);
   pthread_mutex_unlock(&g_pool.mu);
 
-  pthread_mutex_unlock(&g_pool.call_mu);
   if (ready_flags && ready_flags != stack_ready) free(ready_flags);
   if (order && order != stack_order) free(order);
 }

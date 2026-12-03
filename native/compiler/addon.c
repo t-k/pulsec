@@ -4,6 +4,9 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "Custard.h"
 #ifndef TMT_DIRECT
@@ -141,6 +144,8 @@ static uint8_t *copy_type_only_trivia(TmtPulseMemory_tape input, bool esm, size_
   return code;
 }
 
+typedef struct dts_batch_async_s dts_batch_async_t;
+
 typedef struct {
   uint8_t *utf8_buf;
   size_t utf8_cap;
@@ -148,6 +153,19 @@ typedef struct {
   size_t batch_arena_cap;
   uint8_t *async_arena;
   size_t async_arena_cap;
+#ifndef _WIN32
+  napi_env env;
+  napi_threadsafe_function dts_async_tsfn;
+  uint32_t dts_async_inflight;
+  bool dts_async_tsfn_initializing;
+  bool dts_async_tsfn_disabled;
+  bool dts_gate_inited;
+  bool dts_gate_closing;
+  uint32_t dts_gate_in_pool;
+  pthread_mutex_t dts_gate_mu;
+  pthread_cond_t dts_gate_cv;
+  dts_batch_async_t *dts_async_active_head;
+#endif
   void *workspace;
 } addon_state;
 
@@ -657,11 +675,25 @@ static TMT_MAP_COLD napi_status create_mapped_result(napi_env env, const uint8_t
   return status;
 }
 
+#ifndef _WIN32
+static void cleanup_dts_async_tsfn(void *arg);
+#endif
+
 static void finalize_addon_state(napi_env env, void *data, void *hint) {
   (void)env;
   (void)hint;
   addon_state *state = data;
   if (state) {
+#ifndef _WIN32
+    if (state->dts_async_tsfn) {
+      cleanup_dts_async_tsfn(state);
+    }
+    if (state->dts_gate_inited) {
+      pthread_cond_destroy(&state->dts_gate_cv);
+      pthread_mutex_destroy(&state->dts_gate_mu);
+      state->dts_gate_inited = false;
+    }
+#endif
     free(state->utf8_buf);
     free(state->batch_arena);
     free(state->async_arena);
@@ -1541,15 +1573,22 @@ error:
   return NULL;
 }
 
-typedef struct {
+struct dts_batch_async_s {
   napi_async_work work;
-  napi_deferred deferred;
+  napi_ref cb_ref;
+#ifndef _WIN32
+  addon_state *state;
+  napi_threadsafe_function tsfn;
+  dts_batch_async_t *next_active;
+  bool tsfn_queued;
+  bool tsfn_released;
+#endif
   tmt_dts_batch_item_t *items;
   uint8_t *arena;
   size_t arena_cap;
   size_t count;
   uint32_t concurrency;
-} dts_batch_async_t;
+};
 
 static void dts_batch_execute(napi_env env, void *data) {
   (void)env;
@@ -1557,13 +1596,14 @@ static void dts_batch_execute(napi_env env, void *data) {
   tmt_dts_batch_run(ctx->items, ctx->count, ctx->concurrency);
 }
 
-static void dts_batch_complete(napi_env env, napi_status status, void *data) {
-  dts_batch_async_t *ctx = (dts_batch_async_t *)data;
-  napi_value result;
-  if (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, true, &result)) {
-    napi_resolve_deferred(env, ctx->deferred, result);
-  } else {
-    napi_value err = NULL;
+static void dts_batch_finish(napi_env env, napi_status status, dts_batch_async_t *ctx) {
+  napi_ref cb_ref = ctx->cb_ref;
+  ctx->cb_ref = NULL;
+
+  napi_value result = NULL;
+  napi_value err = NULL;
+  const bool ok = (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, true, &result));
+  if (!ok) {
     bool pending = false;
     if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
       napi_get_and_clear_last_exception(env, &err);
@@ -1577,8 +1617,8 @@ static void dts_batch_complete(napi_env env, napi_status status, void *data) {
     if (!err) {
       napi_get_undefined(env, &err);
     }
-    napi_reject_deferred(env, ctx->deferred, err);
   }
+
   tmt_dts_batch_free_items(ctx->items, ctx->count);
   free(ctx->items);
   addon_state *state = NULL;
@@ -1589,18 +1629,159 @@ static void dts_batch_complete(napi_env env, napi_status status, void *data) {
   } else {
     free(ctx->arena);
   }
-  napi_delete_async_work(env, ctx->work);
+  if (ctx->work) napi_delete_async_work(env, ctx->work);
   free(ctx);
+
+  if (cb_ref) {
+    napi_value cb = NULL, undef = NULL, null_val = NULL;
+    const bool got_cb = (napi_get_reference_value(env, cb_ref, &cb) == napi_ok && cb != NULL);
+    napi_delete_reference(env, cb_ref);
+    if (got_cb && napi_get_undefined(env, &undef) == napi_ok && napi_get_null(env, &null_val) == napi_ok) {
+      napi_value argv[2];
+      argv[0] = ok ? null_val : err;
+      argv[1] = ok ? result : undef;
+      napi_call_function(env, undef, cb, 2, argv, NULL);
+    }
+  }
 }
 
+static void dts_batch_complete(napi_env env, napi_status status, void *data) {
+  dts_batch_finish(env, status, (dts_batch_async_t *)data);
+}
+
+#ifndef _WIN32
+static void unlink_active_ctx(addon_state *state, dts_batch_async_t *ctx) {
+  if (!state) return;
+  dts_batch_async_t **pp = &state->dts_async_active_head;
+  while (*pp) {
+    if (*pp == ctx) {
+      *pp = ctx->next_active;
+      ctx->next_active = NULL;
+      return;
+    }
+    pp = &(*pp)->next_active;
+  }
+}
+
+static void cleanup_dts_async_tsfn(void *arg) {
+  addon_state *state = (addon_state *)arg;
+  if (!state) return;
+
+  if (state->dts_gate_inited) {
+    pthread_mutex_lock(&state->dts_gate_mu);
+    state->dts_gate_closing = true;
+    /* Wait until every POSIX pool job for this env has finished and exited dts_batch_posix_on_done. */
+    while (state->dts_gate_in_pool > 0) {
+      pthread_cond_wait(&state->dts_gate_cv, &state->dts_gate_mu);
+    }
+    pthread_mutex_unlock(&state->dts_gate_mu);
+  }
+
+  /* Now no worker thread can access `state->dts_async_tsfn` or any `ctx` belonging to this env.
+   * Delete any unsettled callback refs via napi_delete_reference (no JS call / no NAPI_PREAMBLE,
+   * so Node 22/24/26 always frees them cleanly even on worker.terminate()). */
+  dts_batch_async_t *cur = state->dts_async_active_head;
+  state->dts_async_active_head = NULL;
+  while (cur) {
+    dts_batch_async_t *next = cur->next_active;
+    cur->next_active = NULL;
+    if (cur->cb_ref && state->env) {
+      napi_delete_reference(state->env, cur->cb_ref);
+      cur->cb_ref = NULL;
+    }
+    tmt_dts_batch_free_items(cur->items, cur->count);
+    free(cur->items);
+    cur->items = NULL;
+    cur->count = 0;
+    free(cur->arena);
+    cur->arena = NULL;
+    cur->arena_cap = 0;
+    if (state->dts_async_tsfn && !cur->tsfn_released) {
+      napi_release_threadsafe_function(state->dts_async_tsfn, napi_tsfn_release);
+      cur->tsfn_released = true;
+    }
+    if (!cur->tsfn_queued) {
+      /* Not queued in TSFN; free immediately. Queued entries are freed by dts_batch_tsfn_call_js(NULL). */
+      free(cur);
+    }
+    cur = next;
+  }
+
+  if (state->dts_async_tsfn) {
+    napi_release_threadsafe_function(state->dts_async_tsfn, napi_tsfn_abort);
+    state->dts_async_tsfn = NULL;
+  }
+  state->dts_async_inflight = 0;
+}
+
+static void dts_batch_tsfn_call_js(napi_env env, napi_value js_cb, void *context, void *data) {
+  (void)js_cb;
+  (void)context;
+  dts_batch_async_t *ctx = (dts_batch_async_t *)data;
+  if (!ctx) return;
+  if (env == NULL) {
+    /* Environment is tearing down; cleanup_dts_async_tsfn already deleted cb_ref and freed buffers. */
+    tmt_dts_batch_free_items(ctx->items, ctx->count);
+    free(ctx->items);
+    free(ctx->arena);
+    free(ctx);
+    return;
+  }
+  addon_state *state = NULL;
+  napi_get_instance_data(env, (void **)&state);
+  if (state) {
+    unlink_active_ctx(state, ctx);
+    if (state->dts_async_inflight > 0) {
+      state->dts_async_inflight--;
+      if (state->dts_async_inflight == 0 && state->dts_async_tsfn) {
+        if (napi_unref_threadsafe_function(env, state->dts_async_tsfn) != napi_ok) {
+          state->dts_async_tsfn_disabled = true;
+        }
+      }
+    }
+  }
+  dts_batch_finish(env, napi_ok, ctx);
+}
+
+static void dts_batch_posix_on_done(void *user_data) {
+  dts_batch_async_t *ctx = (dts_batch_async_t *)user_data;
+  addon_state *state = ctx->state;
+  pthread_mutex_lock(&state->dts_gate_mu);
+  if (!state->dts_gate_closing) {
+    /* Capture tsfn and set flags BEFORE publishing `ctx` to the TSFN queue; once
+     * napi_call_threadsafe_function returns napi_ok, the JS thread may immediately free `ctx`. */
+    napi_threadsafe_function tsfn = ctx->tsfn;
+    ctx->tsfn_queued = true;
+    ctx->tsfn_released = true;
+    const napi_status st = napi_call_threadsafe_function(tsfn, ctx, napi_tsfn_blocking);
+    if (st == napi_ok) {
+      napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+    } else {
+      /* Not queued, so JS thread did not receive `ctx`; cleanup_dts_async_tsfn owns `ctx`.
+       * Per Node-API contract, do not call release after napi_closing. */
+      ctx->tsfn_queued = false;
+      ctx->tsfn_released = (st == napi_closing);
+    }
+  }
+  state->dts_gate_in_pool--;
+  if (state->dts_gate_in_pool == 0 && state->dts_gate_closing) {
+    pthread_cond_signal(&state->dts_gate_cv);
+  }
+  pthread_mutex_unlock(&state->dts_gate_mu);
+}
+#endif
+
 static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info info) {
-  napi_value args[3], promise, work_name;
-  size_t argc = 3;
+  napi_value args[4], work_name, undef;
+  size_t argc = 4;
   uint32_t concurrency = 1;
+  napi_valuetype cb_type;
   addon_state *state = NULL;
   NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-  if (argc != 3) goto error;
+  if (argc != 4) goto error;
   NAPI(napi_get_value_uint32(env, args[2], &concurrency));
+  NAPI(napi_typeof(env, args[3], &cb_type));
+  if (cb_type != napi_function) goto error;
   napi_get_instance_data(env, (void **)&state);
 
   dts_batch_async_t *ctx = calloc(1, sizeof(dts_batch_async_t));
@@ -1622,39 +1803,92 @@ static napi_value emit_declarations_batch_async(napi_env env, napi_callback_info
     free(ctx);
     goto error;
   }
-  if (napi_create_string_utf8(env, "pulsec.emitDeclarationsBatch", NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
-      napi_create_async_work(env, NULL, work_name, dts_batch_execute, dts_batch_complete, ctx, &ctx->work) != napi_ok) {
+  if (napi_create_reference(env, args[3], 1, &ctx->cb_ref) != napi_ok) {
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
     free(ctx->arena);
     free(ctx);
     goto error;
   }
-  if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
-    napi_delete_async_work(env, ctx->work);
-    tmt_dts_batch_free_items(ctx->items, ctx->count);
-    free(ctx->items);
-    free(ctx->arena);
-    free(ctx);
-    goto error;
-  }
-  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
-    napi_value msg, err = NULL;
-    if (napi_create_string_utf8(env, "Failed to queue native batch work", NAPI_AUTO_LENGTH, &msg) == napi_ok) {
-      napi_create_error(env, NULL, msg, &err);
+
+#ifndef _WIN32
+  /* Fast path: dispatch directly to the persistent POSIX worker pool via reusable TSFN,
+   * bypassing the libuv threadpool hop. Falls back to napi_async_work when the pool is busy,
+   * during async_hooks.init re-entrancy, or if TSFN setup fails. */
+  if (state && state->dts_gate_inited && !state->dts_async_tsfn_disabled &&
+      !state->dts_async_tsfn_initializing && !state->dts_gate_closing && ctx->count > 0) {
+    if (!state->dts_async_tsfn) {
+      /* Guard against synchronous re-entrancy from async_hooks.init during TSFN creation. */
+      state->dts_async_tsfn_initializing = true;
+      napi_value tsfn_name;
+      napi_threadsafe_function tsfn = NULL;
+      if (napi_create_string_utf8(env, "pulsec.dtsBatchAsync", NAPI_AUTO_LENGTH, &tsfn_name) == napi_ok &&
+          napi_create_threadsafe_function(env, NULL, NULL, tsfn_name, 0, 1, NULL, NULL, NULL,
+                                          dts_batch_tsfn_call_js, &tsfn) == napi_ok) {
+        if (napi_unref_threadsafe_function(env, tsfn) == napi_ok &&
+            napi_add_env_cleanup_hook(env, cleanup_dts_async_tsfn, state) == napi_ok) {
+          state->dts_async_tsfn = tsfn;
+        } else {
+          napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+          state->dts_async_tsfn_disabled = true;
+        }
+      } else {
+        state->dts_async_tsfn_disabled = true;
+      }
+      state->dts_async_tsfn_initializing = false;
     }
-    if (!err) napi_get_undefined(env, &err);
-    napi_reject_deferred(env, ctx->deferred, err);
-    napi_delete_async_work(env, ctx->work);
+    if (state->dts_async_tsfn && napi_acquire_threadsafe_function(state->dts_async_tsfn) == napi_ok) {
+      bool ref_ok = true;
+      if (state->dts_async_inflight == 0) {
+        ref_ok = (napi_ref_threadsafe_function(env, state->dts_async_tsfn) == napi_ok);
+      }
+      if (ref_ok) {
+        state->dts_async_inflight++;
+        ctx->state = state;
+        ctx->tsfn = state->dts_async_tsfn;
+        ctx->next_active = state->dts_async_active_head;
+        state->dts_async_active_head = ctx;
+        pthread_mutex_lock(&state->dts_gate_mu);
+        state->dts_gate_in_pool++;
+        pthread_mutex_unlock(&state->dts_gate_mu);
+        if (tmt_dts_batch_submit_async(ctx->items, ctx->count, ctx->concurrency, dts_batch_posix_on_done, ctx)) {
+          NAPI(napi_get_undefined(env, &undef));
+          return undef;
+        }
+        pthread_mutex_lock(&state->dts_gate_mu);
+        state->dts_gate_in_pool--;
+        pthread_mutex_unlock(&state->dts_gate_mu);
+        unlink_active_ctx(state, ctx);
+        ctx->state = NULL;
+        ctx->tsfn = NULL;
+        state->dts_async_inflight--;
+        if (state->dts_async_inflight == 0) {
+          if (napi_unref_threadsafe_function(env, state->dts_async_tsfn) != napi_ok) {
+            state->dts_async_tsfn_disabled = true;
+          }
+        }
+      }
+      napi_release_threadsafe_function(state->dts_async_tsfn, napi_tsfn_release);
+    }
+  }
+#endif
+
+  if (napi_create_string_utf8(env, "pulsec.emitDeclarationsBatch", NAPI_AUTO_LENGTH, &work_name) != napi_ok ||
+      napi_create_async_work(env, NULL, work_name, dts_batch_execute, dts_batch_complete, ctx, &ctx->work) != napi_ok ||
+      napi_queue_async_work(env, ctx->work) != napi_ok) {
+    if (ctx->work) napi_delete_async_work(env, ctx->work);
+    if (ctx->cb_ref) napi_delete_reference(env, ctx->cb_ref);
     tmt_dts_batch_free_items(ctx->items, ctx->count);
     free(ctx->items);
     free(ctx->arena);
     free(ctx);
-    return promise;
+    napi_throw_error(env, NULL, "Failed to queue native batch work");
+    return NULL;
   }
-  return promise;
+  NAPI(napi_get_undefined(env, &undef));
+  return undef;
 error:
-  napi_throw_type_error(env, NULL, "Expected (sources[], tsxFlags[], concurrency)");
+  napi_throw_type_error(env, NULL, "Expected (sources[], tsxFlags[], concurrency, callback)");
   return NULL;
 }
 
@@ -1761,8 +1995,24 @@ static napi_value init(napi_env env, napi_value exports) {
 #ifndef TMT_DIRECT
   addon_state *state = calloc(1, sizeof(*state));
   if (!state) goto error;
+#ifndef _WIN32
+  state->env = env;
+  if (pthread_mutex_init(&state->dts_gate_mu, NULL) == 0) {
+    if (pthread_cond_init(&state->dts_gate_cv, NULL) == 0) {
+      state->dts_gate_inited = true;
+    } else {
+      pthread_mutex_destroy(&state->dts_gate_mu);
+    }
+  }
+#endif
   state->workspace = tmt_workspace_alloc();
   if (!state->workspace || napi_set_instance_data(env, state, finalize_addon_state, NULL) != napi_ok) {
+#ifndef _WIN32
+    if (state->dts_gate_inited) {
+      pthread_cond_destroy(&state->dts_gate_cv);
+      pthread_mutex_destroy(&state->dts_gate_mu);
+    }
+#endif
     tmt_workspace_free(state->workspace);
     free(state);
     goto error;

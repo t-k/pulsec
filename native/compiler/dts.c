@@ -5717,9 +5717,6 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
 
   if (ok && (!has_export || decls.oom || local_buf.oom)) ok = false;
 
-  dts_buf_t final_out;
-  memset(&final_out, 0, sizeof(final_out));
-
   if (last_overload.len > 0 || last_local_overload.len > 0) self_verified = false;
 
   if (ok) {
@@ -5780,8 +5777,9 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
         }
 
         if (ok && (imp_count > 0 || kept_any_local)) {
-          buf_init(&final_out, decls.len + local_buf.len + 256U);
-          if (final_out.oom) ok = false;
+          dts_buf_t prefix;
+          char stack_prefix[512];
+          buf_init_stack(&prefix, stack_prefix, sizeof(stack_prefix));
 
           for (uint32_t i = 0; ok && i < imp_count; i++) {
             const dts_imp_t *imp = &imps[i];
@@ -5797,18 +5795,18 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
                     break;
                   }
                   if (used_count == 0) {
-                    buf_append_cstr(&final_out, imp->is_type ? "import type { " : "import { ");
+                    buf_append_cstr(&prefix, imp->is_type ? "import type { " : "import { ");
                   } else {
-                    buf_append_cstr(&final_out, ", ");
+                    BUF_APPEND_LIT(&prefix, ", ");
                   }
-                  buf_append(&final_out, (const char *)(source + it->raw.start), it->raw.len);
+                  buf_append(&prefix, (const char *)(source + it->raw.start), it->raw.len);
                   used_count++;
                 }
               }
               if (ok && used_count > 0) {
-                buf_append_cstr(&final_out, " } from ");
-                buf_append(&final_out, (const char *)(source + imp->spec.start), imp->spec.len);
-                buf_append_cstr(&final_out, ";\n");
+                BUF_APPEND_LIT(&prefix, " } from ");
+                buf_append(&prefix, (const char *)(source + imp->spec.start), imp->spec.len);
+                BUF_APPEND_LIT(&prefix, ";\n");
               }
             } else {
               const dts_span_t loc = imp->single_local;
@@ -5819,12 +5817,12 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
                   ok = false;
                   break;
                 }
-                buf_append_cstr(&final_out, imp->is_type ? "import type " : "import ");
-                if (imp->kind == 1) buf_append_cstr(&final_out, "* as ");
-                buf_append(&final_out, (const char *)(source + loc.start), loc.len);
-                buf_append_cstr(&final_out, " from ");
-                buf_append(&final_out, (const char *)(source + imp->spec.start), imp->spec.len);
-                buf_append_cstr(&final_out, ";\n");
+                buf_append_cstr(&prefix, imp->is_type ? "import type " : "import ");
+                if (imp->kind == 1) BUF_APPEND_LIT(&prefix, "* as ");
+                buf_append(&prefix, (const char *)(source + loc.start), loc.len);
+                BUF_APPEND_LIT(&prefix, " from ");
+                buf_append(&prefix, (const char *)(source + imp->spec.start), imp->spec.len);
+                BUF_APPEND_LIT(&prefix, ";\n");
               }
             }
           }
@@ -5832,19 +5830,30 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
           if (ok && kept_any_local) {
             for (uint32_t i = 0; i < local_decl_count; i++) {
               if (local_decls[i].kept) {
-                buf_append(&final_out, local_buf.data + local_decls[i].out_off, local_decls[i].out_len);
+                buf_append(&prefix, local_buf.data + local_decls[i].out_off, local_decls[i].out_len);
               }
             }
           }
 
+          if (ok && prefix.oom) ok = false;
           if (ok) {
-            buf_append(&final_out, decls.data, decls.len);
-            if (kept_any_local) {
-              /* Match TypeScript's `export {};` so retained local declarations remain module-private. */
-              buf_append_cstr(&final_out, "export {};\n");
+            const size_t suffix_len = kept_any_local ? (sizeof("export {};\n") - 1U) : 0U;
+            if (prefix.len > 0) {
+              if (prefix.len > SIZE_MAX - suffix_len || !buf_reserve(&decls, prefix.len + suffix_len)) {
+                ok = false;
+              } else {
+                memmove(decls.data + prefix.len, decls.data, decls.len + 1U);
+                memcpy(decls.data, prefix.data, prefix.len);
+                decls.len += prefix.len;
+              }
             }
-            if (final_out.oom) ok = false;
+            if (ok && kept_any_local) {
+              /* Match TypeScript's `export {};` so retained local declarations remain module-private. */
+              BUF_APPEND_LIT(&decls, "export {};\n");
+              if (decls.oom) ok = false;
+            }
           }
+          buf_free(&prefix);
         }
       }
 
@@ -5864,22 +5873,14 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
 
   if (!ok) {
     buf_free(&decls);
-    buf_free(&final_out);
     return res;
   }
 
   res.ascii = is_ascii;
   res.verified = self_verified;
-  if (final_out.data != NULL) {
-    buf_free(&decls);
-    res.data = final_out.data;
-    res.len = final_out.len;
-    res.ok = true;
-  } else {
-    res.data = decls.data;
-    res.len = decls.len;
-    res.ok = true;
-  }
+  res.data = decls.data;
+  res.len = decls.len;
+  res.ok = true;
   return res;
 }
 

@@ -29,6 +29,7 @@ typedef struct {
 } tmt_dts_batch_item_t;
 
 typedef bool (*tmt_dts_v8_validate_fn)(const char *js, size_t len);
+typedef void (*tmt_dts_batch_done_fn)(void *user_data);
 
 /*
  * Executes `tmt_emit_dts` across `count` items using a persistent OS thread pool
@@ -44,6 +45,15 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
  */
 void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
   tmt_dts_v8_validate_fn v8_fn);
+
+/*
+ * Submits `items[0..count)` directly to the persistent POSIX worker pool without blocking
+ * the caller thread. When all workers complete, invokes `on_done(user_data)` on the last
+ * finishing worker thread. Returns `false` without calling `on_done` when direct dispatch
+ * is unavailable (e.g. Windows, pool busy, shutdown in progress, or thread spawn failure).
+ */
+bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint32_t concurrency,
+  tmt_dts_batch_done_fn on_done, void *user_data);
 
 /* Releases all heap buffers owned by `items[0..count)` (does not free `items` itself). */
 void tmt_dts_batch_free_items(tmt_dts_batch_item_t *items, size_t count);

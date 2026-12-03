@@ -154,7 +154,12 @@ async function emitDeclarations(entries, options) {
       prepared.preErrors[i] ?? emitDeclaration(prepared.stableSources[i], { file }),
     );
   }
-  const rawResults = await addon.emitDeclarationsBatchAsync(prepared.stableSources, prepared.tsxFlags, concurrency);
+  const rawResults = await new Promise((resolve, reject) => {
+    addon.emitDeclarationsBatchAsync(prepared.stableSources, prepared.tsxFlags, concurrency, (err, res) => {
+      if (err) reject(err);
+      else resolve(res);
+    });
+  });
   return finalizeResults(rawResults, prepared);
 }
 
