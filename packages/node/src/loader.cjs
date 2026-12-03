@@ -213,7 +213,11 @@ class LoaderFsCache {
       if (allowRefresh) {
         try {
           const st = fs.statSync(dir);
-          if (st.mtimeMs !== entry.mtimeMs || (process.platform === 'win32' && !hasFileDirect(candidatePath))) {
+          if (st.mtimeMs !== entry.mtimeMs) {
+            entry = this.getDir(dir, true);
+            if (!entry || !entry.files.has(base)) return false;
+          } else if (process.platform === 'win32' && !hasFileDirect(candidatePath)) {
+            this.dirCache.delete(dir);
             entry = this.getDir(dir, true);
             if (!entry || !entry.files.has(base)) return false;
           }
@@ -227,6 +231,10 @@ class LoaderFsCache {
     }
     if (!allowRefresh) return false;
     entry = this.getDir(dir, true);
+    if ((!entry || !entry.files.has(base)) && process.platform === 'win32' && hasFileDirect(candidatePath)) {
+      this.dirCache.delete(dir);
+      entry = this.getDir(dir, true);
+    }
     if (!entry || !entry.files.has(base)) return false;
     if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
     return true;
