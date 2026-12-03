@@ -1342,6 +1342,7 @@ static bool format_params(
   const uint32_t lim = trimmed.start + trimmed.len;
   uint32_t paren = 0, brace = 0, bracket = 0, angle = 0;
   bool in_default = false;
+  uint32_t seg_eq = 0;
 
   for (uint32_t i = trimmed.start; i <= lim; i++) {
     const uint8_t c = (i < lim) ? src[i] : 0;
@@ -1378,6 +1379,7 @@ static bool format_params(
       if (c == '=' && i + 1U < lim && src[i + 1U] == '>') { i++; continue; }
       if (c == '=' && paren == 0 && brace == 0 && bracket == 0 && angle == 0 &&
           (i + 1U >= lim || src[i + 1U] != '=')) {
+        if (!in_default) seg_eq = i;
         in_default = true;
         continue;
       }
@@ -1392,8 +1394,10 @@ static bool format_params(
     }
     if (i == lim || (c == ',' && paren == 0 && brace == 0 && bracket == 0 && angle == 0)) {
       const dts_span_t seg = trim_span(src, seg_start, i);
+      const uint32_t cur_eq = seg_eq;
       seg_start = i + 1U;
       in_default = false;
+      seg_eq = 0;
       if (seg.len == 0) continue;
 
       uint32_t p = seg.start;
@@ -1518,11 +1522,10 @@ static bool format_params(
         if (p >= seg_end || src[p] != ':') { ok = false; break; }
         p = skip_ws(src, seg_end, p + 1U);
 
-        const int64_t eq_pos = scan_type_end(src, seg_end, p, '=', 0);
-        if (eq_pos < 0) { ok = false; break; }
-        item.has_default = ((uint32_t)eq_pos < seg_end && src[eq_pos] == '=');
+        const uint32_t eq_pos = (cur_eq > p && cur_eq < seg_end) ? cur_eq : seg_end;
+        item.has_default = (eq_pos < seg_end);
         if ((item.is_rest || item.is_opt) && item.has_default) { ok = false; break; } /* TS1015 / TS1048 */
-        item.type = trim_span(src, p, (uint32_t)eq_pos);
+        item.type = trim_span(src, p, eq_pos);
         if (item.type.len == 0 || span_contains_line_comment(src, item.type) ||
             !validate_type_expr_annotated(src, item.type.start, item.type.start + item.type.len)) {
           ok = false; break;
@@ -1530,7 +1533,7 @@ static bool format_params(
         if (verified_io && *verified_io) {
           if (!verify_type_1pass(src, item.type.start, item.type.start + item.type.len)) {
             *verified_io = false;
-          } else if (item.has_default && !verify_expr_1pass(src, (uint32_t)eq_pos + 1U, seg_end, false)) {
+          } else if (item.has_default && !verify_expr_1pass(src, eq_pos + 1U, seg_end, false)) {
             *verified_io = false;
           }
         }
@@ -3466,6 +3469,23 @@ static void scan_body_targets(const uint8_t *body, uint32_t len, dts_tgt_table_t
     if (i >= len) break;
 
     const uint8_t c = body[i];
+    if (c == 'i' && !(fmask & (1ULL << ('i' & 63U)))) {
+      if (i + 5U > len || body[i + 1U] != 'n' || body[i + 2U] != 'f' ||
+          body[i + 3U] != 'e' || body[i + 4U] != 'r' ||
+          (i > 0 && is_id_part(body[i - 1U])) ||
+          (i + 5U < len && is_id_part(body[i + 5U]))) {
+        i++;
+        continue;
+      }
+      i += 5U;
+      const uint32_t after_inf = skip_ws(body, len, i);
+      if (after_inf < len && is_id_start(body[after_inf])) {
+        const uint32_t inf_end = scan_ident_end(body, len, after_inf);
+        dts_tgt_slot_t *inf_slot = tgt_table_find(t, body + after_inf, inf_end - after_inf);
+        if (inf_slot) inf_slot->flags |= TGT_F_UNSAFE;
+      }
+      continue;
+    }
     if (is_id_start(c)) {
       /* Ignore letters in the middle of a longer identifier. */
       if (i > 0 && is_id_part(body[i - 1U])) {
@@ -4433,14 +4453,17 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
         if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
         const uint32_t nend = scan_ident_end(source, size, (uint32_t)ns);
         if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
-        const int64_t after_n = skip_trivia(source, size, nend);
+        int64_t after_n = skip_trivia(source, size, nend);
         if (after_n > 0 && (uint32_t)after_n < size && source[after_n] == '<') {
           const int64_t tp_end = skip_balanced(source, size, (uint32_t)after_n, '<', '>');
           if (tp_end < 0 || !collect_type_param_names(source, (uint32_t)after_n, (uint32_t)tp_end, &tparams_set)) {
             ok = false; break;
           }
+          after_n = skip_trivia(source, size, (uint32_t)tp_end);
         }
-        const int64_t brace_at = scan_type_end(source, size, nend, '{', 0);
+        const int64_t brace_at = (after_n > 0 && (uint32_t)after_n < size && source[after_n] == '{')
+          ? after_n
+          : scan_type_end(source, size, (after_n > 0) ? (uint32_t)after_n : nend, '{', 0);
         if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
         const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
         if (body_end < 0) { ok = false; break; }
