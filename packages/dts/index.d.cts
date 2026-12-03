@@ -164,22 +164,3 @@ export declare class FastModuleResolver {
   constructor(options?: FastModuleResolverOptions);
   resolve(fromFile: string, spec: string): { path: string | null; external: boolean };
 }
-
-declare const pulsecDtsDefault: {
-  emitDeclaration: typeof emitDeclaration;
-  emitDeclarations: typeof emitDeclarations;
-  emitDeclarationsSync: typeof emitDeclarationsSync;
-  bundleDeclarations: typeof bundleDeclarations;
-  bundleDeclarationsSync: typeof bundleDeclarationsSync;
-  bundleEntries: typeof bundleEntries;
-  emitProject: typeof emitProject;
-  buildDeclarations: typeof buildDeclarations;
-  createDtsCache: typeof createDtsCache;
-  loadTsconfig: typeof loadTsconfig;
-  parseJsonc: typeof parseJsonc;
-  stripJsonc: typeof stripJsonc;
-  FastModuleResolver: typeof FastModuleResolver;
-  extractModuleSpecifiers: typeof extractModuleSpecifiers;
-};
-
-export default pulsecDtsDefault;

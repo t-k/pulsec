@@ -384,14 +384,27 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
   return out + code.slice(lastCopy);
 }
 
+function rebaseExternalSpec(entryFile, fromFile, spec) {
+  if (!isRelativeSpec(spec)) return spec;
+  const fromDir = path.posix.dirname(toPosix(fromFile));
+  const entryDir = path.posix.dirname(toPosix(entryFile));
+  if (fromDir === entryDir) return spec;
+  const joined = path.posix.normalize(path.posix.join(fromDir, spec));
+  const rel = path.posix.relative(entryDir, joined);
+  if (!rel) return '.';
+  return rel.startsWith('.') ? rel : `./${rel}`;
+}
+
 // Replaces inline `import("./rel").Member` type queries with resolved global symbols
-// without modifying string literals or comments.
+// without modifying string literals or comments (while descending into template `${...}` expressions).
 function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics, resolveSpec) {
   if (!stmt.includes('import(')) return stmt;
   const len = stmt.length;
   let out = '';
   let lastCopy = 0;
   let i = 0;
+  let braceDepth = 0;
+  const templateBraceStack = [];
   while (i < len) {
     const ch = stmt[i];
     if (ch === '/' && stmt[i + 1] === '/') {
@@ -412,10 +425,39 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
     if (ch === '`') {
       i++;
       while (i < len && stmt[i] !== '`') {
-        if (stmt[i] === '\\') i += 2;
-        else i++;
+        if (stmt[i] === '\\') { i += 2; continue; }
+        if (stmt[i] === '$' && stmt[i + 1] === '{') {
+          i += 2;
+          braceDepth++;
+          templateBraceStack.push(braceDepth);
+          break;
+        }
+        i++;
       }
-      if (i < len) i++;
+      if (i < len && stmt[i] === '`') i++;
+      continue;
+    }
+    if (ch === '{') { braceDepth++; i++; continue; }
+    if (ch === '}') {
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
+        templateBraceStack.pop();
+        if (braceDepth > 0) braceDepth--;
+        i++;
+        while (i < len && stmt[i] !== '`') {
+          if (stmt[i] === '\\') { i += 2; continue; }
+          if (stmt[i] === '$' && stmt[i + 1] === '{') {
+            i += 2;
+            braceDepth++;
+            templateBraceStack.push(braceDepth);
+            break;
+          }
+          i++;
+        }
+        if (i < len && stmt[i] === '`') i++;
+        continue;
+      }
+      if (braceDepth > 0) braceDepth--;
+      i++;
       continue;
     }
     if (ch === 'i' && stmt.startsWith('import', i)) {
@@ -482,12 +524,13 @@ function stripExportPrefix(stmt, keepDeclare) {
   return s;
 }
 
-function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
+function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, entryFile) {
   const resolveOne = spec => {
     if (resolveSpec) return resolveSpec(filePath, spec);
     if (!isRelativeSpec(spec)) return { path: null, external: true };
     return { path: resolveModuleSpec(filePath, spec, fileMap), external: false };
   };
+  const rebaseExt = spec => (entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec);
   const stmts = splitDtsStatements(dtsCode);
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
   const internalImports = []; // { target, kind, isType, items?, local? }
@@ -515,7 +558,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           internalImports.push({ target: res.path, kind: 'named', isType, items });
         }
       } else {
-        externalImports.push({ spec, kind: 'named', isType, items });
+        externalImports.push({ spec: rebaseExt(spec), kind: 'named', isType, items });
       }
       continue;
     }
@@ -532,7 +575,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           internalImports.push({ target: res.path, kind: 'ns', isType, local });
         }
       } else {
-        externalImports.push({ spec, kind: 'ns', isType, local });
+        externalImports.push({ spec: rebaseExt(spec), kind: 'ns', isType, local });
       }
       continue;
     }
@@ -549,7 +592,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           internalImports.push({ target: res.path, kind: 'default', isType, local });
         }
       } else {
-        externalImports.push({ spec, kind: 'default', isType, local });
+        externalImports.push({ spec: rebaseExt(spec), kind: 'default', isType, local });
       }
       continue;
     }
@@ -568,7 +611,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           reExports.push({ target: res.path, kind: 'ns', isType, alias });
         }
       } else {
-        externalReExports.push(stmt);
+        externalReExports.push({ kind: 'ns', isType, alias, spec: rebaseExt(spec) });
       }
       continue;
     }
@@ -584,7 +627,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           reExports.push({ target: res.path, kind: 'star', isType });
         }
       } else {
-        externalReExports.push(stmt);
+        externalReExports.push({ kind: 'star', isType, spec: rebaseExt(spec) });
       }
       continue;
     }
@@ -604,7 +647,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
           reExports.push({ target: res.path, kind: 'named', isType, items });
         }
       } else {
-        externalReExports.push(stmt);
+        externalReExports.push({ kind: 'named', isType, spec: rebaseExt(spec), items });
       }
       continue;
     }
@@ -699,7 +742,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const diagnostics = [];
   const modules = new Map();
   for (const file of order) {
-    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap, diagnostics, resolveSpec));
+    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap, diagnostics, resolveSpec, entry));
   }
   if (diagnostics.length > 0) return { code: null, diagnostics };
 
@@ -948,7 +991,68 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // 5. Determine public exports of the entry module.
   const entryMod = modules.get(entry);
   const entryPublicExports = new Map(); // exportedName -> { globalName, typeOnly }
-  const entryExternalReExports = [...entryMod.externalReExports];
+  const entryExternalReExports = [];
+  const seenExternalReExportKeys = new Set();
+
+  const pushExternalReExportStmt = stmt => {
+    if (!seenExternalReExportKeys.has(stmt)) {
+      seenExternalReExportKeys.add(stmt);
+      entryExternalReExports.push(stmt);
+    }
+  };
+
+  const formatExternalReExport = (rec, forceTypeOnly, excludeDefault) => {
+    const typeFlag = rec.isType || forceTypeOnly;
+    if (rec.kind === 'star') {
+      return `export ${typeFlag ? 'type ' : ''}* from ${JSON.stringify(rec.spec)};`;
+    }
+    if (rec.kind === 'ns') {
+      return `export ${typeFlag ? 'type ' : ''}* as ${rec.alias} from ${JSON.stringify(rec.spec)};`;
+    }
+    const filtered = excludeDefault ? rec.items.filter(it => it.exported !== 'default') : rec.items;
+    if (filtered.length === 0) return null;
+    const allType = typeFlag || filtered.every(it => it.isType);
+    const parts = filtered.map(it => {
+      const prefix = !allType && it.isType ? 'type ' : '';
+      return it.imported === it.exported ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.exported}`;
+    });
+    return `export ${allType ? 'type ' : ''}{ ${parts.join(', ')} } from ${JSON.stringify(rec.spec)};`;
+  };
+
+  const resolveExternalNamedExport = (targetFile, exportedName, seen = new Set()) => {
+    if (seen.has(targetFile)) return null;
+    seen.add(targetFile);
+    const mod = modules.get(targetFile);
+    if (!mod) return null;
+    for (const extRec of mod.externalReExports) {
+      if (extRec.kind === 'named') {
+        const hit = extRec.items.find(it => it.exported === exportedName);
+        if (hit) {
+          return { spec: extRec.spec, imported: hit.imported, isType: extRec.isType || hit.isType };
+        }
+      } else if (extRec.kind === 'ns' && extRec.alias === exportedName) {
+        return { kind: 'ns', spec: extRec.spec, isType: extRec.isType };
+      }
+    }
+    for (const subRe of mod.reExports) {
+      if (subRe.kind === 'named') {
+        const hit = subRe.items.find(it => it.exported === exportedName);
+        if (hit) {
+          const found = resolveExternalNamedExport(subRe.target, hit.imported, seen);
+          if (found) return { ...found, isType: found.isType || subRe.isType || hit.isType };
+        }
+      } else if (subRe.kind === 'star' && exportedName !== 'default') {
+        const found = resolveExternalNamedExport(subRe.target, exportedName, seen);
+        if (found) return { ...found, isType: found.isType || subRe.isType };
+      }
+    }
+    return null;
+  };
+
+  for (const extRec of entryMod.externalReExports) {
+    const stmt = formatExternalReExport(extRec, false, false);
+    if (stmt) pushExternalReExportStmt(stmt);
+  }
 
   for (const d of entryMod.decls) {
     if (d.exported && !d.isDefault && d.name) {
@@ -970,11 +1074,22 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (re.kind === 'named') {
       for (const it of re.items) {
         const t = resolveExportTarget(re.target, it.imported);
-        if (!t) {
-          diagnostics.push({ file: entry, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Module "${re.target}" does not export "${it.imported}"`, start: 0, end: 0 });
-        } else {
+        if (t) {
           entryPublicExports.set(it.exported, { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType });
+          continue;
         }
+        const extTarget = resolveExternalNamedExport(re.target, it.imported);
+        if (extTarget) {
+          const forceType = extTarget.isType || re.isType || it.isType;
+          if (extTarget.kind === 'ns') {
+            pushExternalReExportStmt(`export ${forceType ? 'type ' : ''}* as ${it.exported} from ${JSON.stringify(extTarget.spec)};`);
+          } else {
+            const specPart = extTarget.imported === it.exported ? extTarget.imported : `${extTarget.imported} as ${it.exported}`;
+            pushExternalReExportStmt(`export ${forceType ? 'type ' : ''}{ ${specPart} } from ${JSON.stringify(extTarget.spec)};`);
+          }
+          continue;
+        }
+        diagnostics.push({ file: entry, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Module "${re.target}" does not export "${it.imported}"`, start: 0, end: 0 });
       }
     } else if (re.kind === 'star') {
       for (const [name, rec] of collectModuleExports(re.target).entries()) {
@@ -982,18 +1097,25 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           entryPublicExports.set(name, { globalName: rec.globalName, typeOnly: rec.typeOnly || re.isType });
         }
       }
-      // Recursively propagate external `export ... from "bare"` along `export *` chains.
-      const collectStarExternalReExports = (targetFile, seen) => {
-        if (seen.has(targetFile)) return;
-        seen.add(targetFile);
+      // Recursively propagate external `export ... from "bare"` along `export *` chains,
+      // preserving `export type *` semantics, excluding `default`, and deduplicating diamond paths.
+      const collectStarExternalReExports = (targetFile, inheritedTypeOnly, seen) => {
+        const visitKey = `${targetFile}\0${inheritedTypeOnly ? 1 : 0}`;
+        if (seen.has(visitKey)) return;
+        seen.add(visitKey);
         const subMod = modules.get(targetFile);
         if (!subMod) return;
-        entryExternalReExports.push(...subMod.externalReExports);
+        for (const extRec of subMod.externalReExports) {
+          const stmt = formatExternalReExport(extRec, inheritedTypeOnly, true);
+          if (stmt) pushExternalReExportStmt(stmt);
+        }
         for (const subRe of subMod.reExports) {
-          if (subRe.kind === 'star') collectStarExternalReExports(subRe.target, seen);
+          if (subRe.kind === 'star') {
+            collectStarExternalReExports(subRe.target, inheritedTypeOnly || subRe.isType, seen);
+          }
         }
       };
-      collectStarExternalReExports(re.target, new Set([entry]));
+      collectStarExternalReExports(re.target, re.isType, new Set([`${entry}\x000`, `${entry}\x001`]));
     } else if (re.kind === 'ns') {
       const gns = allocateName(re.alias);
       internalNamespaces.push({ globalName: gns, targetFile: re.target, exported: true, exportAlias: re.alias, typeOnly: re.isType });

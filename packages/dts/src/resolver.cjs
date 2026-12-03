@@ -3,8 +3,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const TS_EXTS = ['.ts', '.mts', '.cts', '.tsx'];
-const INDEX_CANDIDATES = ['index.ts', 'index.mts', 'index.cts', 'index.tsx'];
+const TS_EXTS = ['.ts', '.mts', '.cts', '.tsx', '.d.ts', '.d.mts', '.d.cts'];
+const INDEX_CANDIDATES = ['index.ts', 'index.mts', 'index.cts', 'index.tsx', 'index.d.ts', 'index.d.mts', 'index.d.cts'];
+const NON_TS_ASSET_RE = /\.(?:json|css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|wasm|txt|md)$/i;
+
+function isTsOrDtsFile(p) {
+  return /\.(?:[cm]?ts|tsx)$/i.test(p);
+}
 
 function toPosix(p) {
   return p.replace(/\\/g, '/');
@@ -111,17 +116,24 @@ class FastModuleResolver {
   }
 
   probeCandidates(basePath) {
+    if (NON_TS_ASSET_RE.test(basePath)) return null;
     const candidates = [];
     if (/\.mjs$/i.test(basePath)) {
-      candidates.push(basePath.replace(/\.mjs$/i, '.mts'));
+      candidates.push(basePath.replace(/\.mjs$/i, '.mts'), basePath.replace(/\.mjs$/i, '.d.mts'));
     } else if (/\.cjs$/i.test(basePath)) {
-      candidates.push(basePath.replace(/\.cjs$/i, '.cts'));
+      candidates.push(basePath.replace(/\.cjs$/i, '.cts'), basePath.replace(/\.cjs$/i, '.d.cts'));
     } else if (/\.jsx$/i.test(basePath)) {
-      candidates.push(basePath.replace(/\.jsx$/i, '.tsx'));
+      candidates.push(basePath.replace(/\.jsx$/i, '.tsx'), basePath.replace(/\.jsx$/i, '.d.ts'));
     } else if (/\.js$/i.test(basePath)) {
-      candidates.push(basePath.replace(/\.js$/i, '.ts'), basePath.replace(/\.js$/i, '.tsx'));
+      candidates.push(
+        basePath.replace(/\.js$/i, '.ts'),
+        basePath.replace(/\.js$/i, '.tsx'),
+        basePath.replace(/\.js$/i, '.d.ts'),
+      );
     }
-    candidates.push(basePath);
+    if (isTsOrDtsFile(basePath)) {
+      candidates.push(basePath);
+    }
     for (let i = 0; i < TS_EXTS.length; i++) candidates.push(basePath + TS_EXTS[i]);
 
     if (this.fileMap) {
@@ -204,7 +216,7 @@ class FastModuleResolver {
     if (cached !== undefined) return cached;
 
     let result;
-    if (this.isExternal(spec)) {
+    if (this.isExternal(spec) || NON_TS_ASSET_RE.test(spec)) {
       result = { path: null, external: true };
     } else if (isRelativeSpec(spec)) {
       if (this.fileMap) {
@@ -241,6 +253,8 @@ function extractModuleSpecifiers(sourceText) {
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  // Tracks braceDepth levels where a template literal `${ ... }` expression was opened.
+  const templateBraceStack = [];
 
   const isIdStart = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   const isIdPart = c => isIdStart(c) || (c >= 48 && c <= 57);
@@ -329,15 +343,51 @@ function extractModuleSpecifiers(sourceText) {
     if (c === '`') {
       i++;
       while (i < len && sourceText[i] !== '`') {
-        if (sourceText[i] === '\\') i += 2;
-        else i++;
+        if (sourceText[i] === '\\') { i += 2; continue; }
+        if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
+          i += 2;
+          braceDepth++;
+          templateBraceStack.push(braceDepth);
+          prevNonWs = '{';
+          break;
+        }
+        i++;
       }
-      i++;
-      prevNonWs = '`';
+      if (i < len && sourceText[i] === '`') {
+        i++;
+        prevNonWs = '`';
+      }
       continue;
     }
     if (c === '{') { braceDepth++; prevNonWs = '{'; i++; continue; }
-    if (c === '}') { if (braceDepth > 0) braceDepth--; prevNonWs = '}'; i++; continue; }
+    if (c === '}') {
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
+        templateBraceStack.pop();
+        if (braceDepth > 0) braceDepth--;
+        // Resume scanning the enclosing template literal.
+        i++;
+        while (i < len && sourceText[i] !== '`') {
+          if (sourceText[i] === '\\') { i += 2; continue; }
+          if (sourceText[i] === '$' && sourceText[i + 1] === '{') {
+            i += 2;
+            braceDepth++;
+            templateBraceStack.push(braceDepth);
+            prevNonWs = '{';
+            break;
+          }
+          i++;
+        }
+        if (i < len && sourceText[i] === '`') {
+          i++;
+          prevNonWs = '`';
+        }
+        continue;
+      }
+      if (braceDepth > 0) braceDepth--;
+      prevNonWs = '}';
+      i++;
+      continue;
+    }
     if (c === '(') { parenDepth++; prevNonWs = '('; i++; continue; }
     if (c === ')') { if (parenDepth > 0) parenDepth--; prevNonWs = ')'; i++; continue; }
     if (c === '[') { bracketDepth++; prevNonWs = '['; i++; continue; }
@@ -403,6 +453,7 @@ function extractModuleSpecifiers(sourceText) {
 
         let scan = i;
         let innerBrace = 0;
+        let sawExportClauseClose = false;
         while (scan < len) {
           const ch = sourceText[scan];
           if (ch === '/' && sourceText[scan + 1] === '/') {
@@ -421,7 +472,29 @@ function extractModuleSpecifiers(sourceText) {
             continue;
           }
           if (ch === '{') { innerBrace++; scan++; continue; }
-          if (ch === '}') { if (innerBrace > 0) innerBrace--; scan++; continue; }
+          if (ch === '}') {
+            if (innerBrace > 0) innerBrace--;
+            scan++;
+            if (innerBrace === 0) {
+              // Immediately after closing `{ ... }`, a module clause MUST have `from "..."` next;
+              // otherwise it is a local `export { A }` without semicolon. Stop immediately (O(N)).
+              const afterClose = skipWs(scan);
+              if (
+                sourceText.startsWith('from', afterClose)
+                && (afterClose + 4 >= len || !isIdPart(sourceText.charCodeAt(afterClose + 4)))
+              ) {
+                const afterFrom = skipWs(afterClose + 4);
+                const s = readStr(afterFrom);
+                if (s) {
+                  specs.push(s.value);
+                  i = s.end;
+                }
+              }
+              sawExportClauseClose = true;
+              break;
+            }
+            continue;
+          }
           if (ch === ';' && innerBrace === 0) break;
           if (innerBrace === 0 && ch === 'f' && sourceText.startsWith('from', scan)) {
             const prevOk = scan === 0 || !isIdPart(sourceText.charCodeAt(scan - 1));
@@ -438,6 +511,7 @@ function extractModuleSpecifiers(sourceText) {
           }
           scan++;
         }
+        if (sawExportClauseClose) continue;
       }
       continue;
     }

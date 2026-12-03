@@ -10,7 +10,13 @@ export interface PulsecDtsPluginOptions extends Omit<BuildDeclarationsOptions, '
 export interface PulsecDtsVitePlugin {
   name: string;
   apply: 'build';
-  configResolved(config: { root?: string; build?: { outDir?: string; lib?: { entry?: string | string[] | Record<string, string> } } }): void;
+  configResolved(config: {
+    root?: string;
+    build?: {
+      outDir?: string;
+      lib?: false | { entry?: string | string[] | Record<string, string> };
+    };
+  }): void;
   closeBundle(): Promise<void>;
 }
 

@@ -87,14 +87,29 @@ function parseJsonc(text, filePath) {
 }
 
 function resolveExtendsPath(fromDir, spec) {
-  let candidate = path.resolve(fromDir, spec);
-  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-  if (!candidate.endsWith('.json')) {
-    const withJson = `${candidate}.json`;
-    if (fs.existsSync(withJson) && fs.statSync(withJson).isFile()) return withJson;
+  const isRelOrAbs = spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..' || path.isAbsolute(spec);
+  if (isRelOrAbs) {
+    const candidate = path.resolve(fromDir, spec);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    if (!candidate.endsWith('.json')) {
+      const withJson = `${candidate}.json`;
+      if (fs.existsSync(withJson) && fs.statSync(withJson).isFile()) return withJson;
+    }
+    const dirConfig = path.join(candidate, 'tsconfig.json');
+    if (fs.existsSync(dirConfig) && fs.statSync(dirConfig).isFile()) return dirConfig;
+  } else {
+    // Support package-based extends (e.g. `@tsconfig/node22/tsconfig.json` or `@tsconfig/node22`).
+    const pkgCandidates = spec.endsWith('.json')
+      ? [spec]
+      : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
+    for (let i = 0; i < pkgCandidates.length; i++) {
+      try {
+        return require.resolve(pkgCandidates[i], { paths: [fromDir] });
+      } catch {
+        // try next candidate
+      }
+    }
   }
-  const dirConfig = path.join(candidate, 'tsconfig.json');
-  if (fs.existsSync(dirConfig) && fs.statSync(dirConfig).isFile()) return dirConfig;
   throw new Error(`Cannot resolve tsconfig extends "${spec}" from "${fromDir}"`);
 }
 

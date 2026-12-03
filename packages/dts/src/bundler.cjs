@@ -11,23 +11,18 @@ const {
   toPosix,
 } = require('./resolver.cjs');
 
+const { assembleBundle } = require('./assemble.cjs');
+
 function loadPulsecDts() {
   try {
-    const pkg = require('pulsec/dts');
-    if (pkg && pkg.__internal && typeof pkg.__internal.assembleBundle === 'function') {
-      return pkg;
-    }
+    return require('pulsec/dts');
   } catch {
-    // fall through to workspace core
+    return require('../../../src/dts.cjs');
   }
-  return require('../../../src/dts.cjs');
 }
 
 const pulsecDts = loadPulsecDts();
-const bundleInternals = pulsecDts.__internal;
-if (!bundleInternals || typeof bundleInternals.assembleBundle !== 'function') {
-  throw new Error('@pulsec/dts requires pulsec with pulsec/dts internal bundle assembler');
-}
+const DTS_FILE_RE = /\.d\.(?:[cm]?ts)$/i;
 
 function normalizeFileMap(rawFiles) {
   if (!rawFiles) return null;
@@ -190,6 +185,11 @@ function emitMissingSync(uniqueFiles, sharedSources, sharedStats, fileMap, cache
     const rawSource = sharedSources.get(file);
     // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
     const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
+    if (DTS_FILE_RE.test(file)) {
+      const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+      resultsByFile.set(file, { backend: 'passthrough', code: text, diagnostics: [] });
+      continue;
+    }
     if (cache) {
       let cached = null;
       if (fileMap) {
@@ -239,6 +239,11 @@ async function emitMissingAsync(uniqueFiles, sharedSources, sharedStats, fileMap
     const rawSource = sharedSources.get(file);
     // Snapshot mutable Uint8Array before async dispatch so emit and cache observe identical bytes.
     const source = rawSource instanceof Uint8Array ? Buffer.from(rawSource) : rawSource;
+    if (DTS_FILE_RE.test(file)) {
+      const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+      resultsByFile.set(file, { backend: 'passthrough', code: text, diagnostics: [] });
+      continue;
+    }
     if (cache) {
       let cached = null;
       if (fileMap) {
@@ -292,7 +297,7 @@ function finalizeEntryBundle(entry, order, resultsByFile, fileMap, resolveSpec, 
   if (diagnostics.length > 0) {
     return { code: null, files: order, diagnostics };
   }
-  const assembled = bundleInternals.assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec);
+  const assembled = assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec);
   return {
     code: applyBannerFooter(assembled.code, banner, footer),
     files: order,
@@ -772,9 +777,10 @@ async function buildDeclarations(options) {
         const outDirAbs = path.resolve(options.outDir);
         fs.mkdirSync(outDirAbs, { recursive: true });
         const outDirReal = fs.realpathSync(outDirAbs);
-        // Pre-validate all output targets and detect collisions before writing any file.
+        // Pre-validate all output targets and detect string/symlink collisions before writing any file.
         const plannedWrites = [];
         const seenDest = new Map();
+        const seenRealDest = new Map();
         for (let i = 0; i < entryNames.length; i++) {
           const name = entryNames[i];
           const fileName = name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')
@@ -785,7 +791,12 @@ async function buildDeclarations(options) {
           if (seenDest.has(dest)) {
             throw new Error(`Output path collision: "${seenDest.get(dest)}" and "${name}" both map to ${dest}`);
           }
+          const canonicalDest = resolveCanonicalDest(outDirReal, dest);
+          if (seenRealDest.has(canonicalDest)) {
+            throw new Error(`Output path collision via symlink: "${seenRealDest.get(canonicalDest)}" and "${name}" both map to ${canonicalDest}`);
+          }
           seenDest.set(dest, name);
+          seenRealDest.set(canonicalDest, name);
           plannedWrites.push({ name, dest });
         }
         await Promise.all(

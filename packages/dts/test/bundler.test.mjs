@@ -306,3 +306,104 @@ test('Astra review regressions: async Buffer TOCTOU, semicolonless import(), str
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Astra R2 regressions: symlink bundle collision, export type */default/diamond dedup, external relay, semicolonless local export, template import(), nested external rebase, assets & .d.ts deps', async () => {
+  // 1. Multi-hop export type *, default exclusion, diamond external dedup.
+  const r1 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/leaf.ts': 'export { C, default } from "pkg";\n',
+      'src/left.ts': 'export type * from "./leaf";\n',
+      'src/right.ts': 'export type * from "./leaf";\n',
+      'src/index.ts': 'export * from "./left";\nexport * from "./right";\n',
+    },
+  });
+  assert.equal(r1.diagnostics.length, 0);
+  assert.match(r1.code, /export type \{ C \} from "pkg";/);
+  assert.doesNotMatch(r1.code, /\bdefault\b/);
+  assert.equal((r1.code.match(/from "pkg"/g) || []).length, 1);
+
+  // 2. Named relay of external type through bridge module.
+  const r2 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/bridge.ts': 'export type { T } from "pkg";\n',
+      'src/index.ts': 'export type { T } from "./bridge";\n',
+    },
+  });
+  assert.equal(r2.diagnostics.length, 0);
+  assert.match(r2.code, /export type \{ T \} from "pkg";/);
+
+  // 3. Semicolonless local export before inline import() and re-export.
+  const r3 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export interface D { v: number; }\n',
+      'src/other.ts': 'export type O = string;\n',
+      'src/index.ts': 'type A = number\nexport type { A }\nexport type X = import("./dep").D\nexport type { O } from "./other"\n',
+    },
+  });
+  assert.equal(r3.diagnostics.length, 0);
+  assert.match(r3.code, /interface D/);
+  assert.match(r3.code, /type O = string/);
+
+  // 4. Template literal type with `${import("./dep").K}`.
+  const r4 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export type K = "a" | "b";\n',
+      'src/index.ts': 'export type T = `key-${import("./dep").K}`;\n',
+    },
+  });
+  assert.equal(r4.diagnostics.length, 0);
+  assert.match(r4.code, /type K = "a" \| "b"/);
+  assert.match(r4.code, /type T = `key-\$\{K\}`/);
+
+  // 5. Nested module relative external specifier is rebased relative to entry directory.
+  const r5 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/nested/inner.ts': 'import type { Ext } from "./external";\nexport function f(x: Ext): Ext { return x; }\n',
+      'src/index.ts': 'export { f } from "./nested/inner";\n',
+    },
+    external: ['./external'],
+  });
+  assert.equal(r5.diagnostics.length, 0);
+  assert.match(r5.code, /from "\.\/nested\/external"/);
+
+  // 6. Non-TS assets (.json / .css) and existing local .d.ts files work cleanly.
+  const r6 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/data.json': '{"n": 1}',
+      'src/style.css': 'body {}',
+      'src/defs.d.ts': 'export interface Def { ok: boolean; }\n',
+      'src/index.ts': 'import "./style.css";\nimport data from "./data.json";\nexport type { Def } from "./defs.js";\nexport const n: number = data.n;\n',
+    },
+  });
+  assert.equal(r6.diagnostics.length, 0);
+  assert.match(r6.code, /interface Def/);
+  assert.match(r6.code, /export declare const n: number/);
+
+  // 7. Symlink collision in buildDeclarations({ bundle: true }) is rejected.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-r2-sym-'));
+  try {
+    const outDir = path.join(tmp, 'dist');
+    fs.mkdirSync(path.join(outDir, 'real'), { recursive: true });
+    fs.symlinkSync(path.join(outDir, 'real'), path.join(outDir, 'alias'));
+    await assert.rejects(
+      () => buildDeclarations({
+        bundle: true,
+        entries: { 'alias/x': 'src/a.ts', 'real/x': 'src/b.ts' },
+        files: {
+          'src/a.ts': 'export const a: number = 1;\n',
+          'src/b.ts': 'export const b: number = 2;\n',
+        },
+        outDir,
+      }),
+      /collision via symlink/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
