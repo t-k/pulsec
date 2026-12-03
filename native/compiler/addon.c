@@ -1442,11 +1442,14 @@ fail:
   return false;
 }
 
-/* Finalizes batch outputs on the main thread (running V8 syntax verification for NATIVE_V8 items). */
+/* Finalizes batch outputs on the main thread (running V8 syntax verification for NATIVE_V8 items).
+ * When `return_snapshots` is true (async batch), items needing JS fallback/DEFER receive
+ * `[dtsOrNull, arenaSnapshotBuf]` so JS never needs a redundant pre-copy of all inputs. */
 static bool finalize_batch_results(
   napi_env env,
   tmt_dts_batch_item_t *items,
   size_t count,
+  bool return_snapshots,
   napi_value *out_arr
 ) {
   if (napi_create_array_with_length(env, count, out_arr) != napi_ok) return false;
@@ -1455,7 +1458,18 @@ static bool finalize_batch_results(
     if (items[i].status == TMT_DTS_BATCH_INVALID_UTF8) {
       if (napi_get_boolean(env, false, &elem) != napi_ok) return false;
     } else if (items[i].dts == NULL) {
-      if (napi_get_null(env, &elem) != napi_ok) return false;
+      if (return_snapshots) {
+        napi_value null_val, snap_buf;
+        if (napi_get_null(env, &null_val) != napi_ok ||
+            napi_create_buffer_copy(env, items[i].size, items[i].source ? (const void *)items[i].source : (const void *)"", NULL, &snap_buf) != napi_ok ||
+            napi_create_array_with_length(env, 2, &elem) != napi_ok ||
+            napi_set_element(env, elem, 0, null_val) != napi_ok ||
+            napi_set_element(env, elem, 1, snap_buf) != napi_ok) {
+          return false;
+        }
+      } else if (napi_get_null(env, &elem) != napi_ok) {
+        return false;
+      }
     } else {
       bool verified = (items[i].status == TMT_DTS_BATCH_NATIVE_VERIFIED);
 #ifdef TMT_V8_VALIDATOR
@@ -1470,6 +1484,14 @@ static bool finalize_batch_results(
       if (s_ok != napi_ok) return false;
       if (verified) {
         elem = str_val;
+      } else if (return_snapshots) {
+        napi_value snap_buf;
+        if (napi_create_buffer_copy(env, items[i].size, items[i].source ? (const void *)items[i].source : (const void *)"", NULL, &snap_buf) != napi_ok ||
+            napi_create_array_with_length(env, 2, &elem) != napi_ok ||
+            napi_set_element(env, elem, 0, str_val) != napi_ok ||
+            napi_set_element(env, elem, 1, snap_buf) != napi_ok) {
+          return false;
+        }
       } else {
         if (napi_create_array_with_length(env, 1, &elem) != napi_ok ||
             napi_set_element(env, elem, 0, str_val) != napi_ok) {
@@ -1507,7 +1529,7 @@ static napi_value emit_declarations_batch_sync(napi_env env, napi_callback_info 
 #else
   tmt_dts_batch_run(items, count, concurrency);
 #endif
-  const bool built = finalize_batch_results(env, items, count, &result);
+  const bool built = finalize_batch_results(env, items, count, false, &result);
   tmt_dts_batch_free_items(items, count);
   free(items);
   free(owned_arena);
@@ -1538,7 +1560,7 @@ static void dts_batch_execute(napi_env env, void *data) {
 static void dts_batch_complete(napi_env env, napi_status status, void *data) {
   dts_batch_async_t *ctx = (dts_batch_async_t *)data;
   napi_value result;
-  if (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, &result)) {
+  if (status == napi_ok && finalize_batch_results(env, ctx->items, ctx->count, true, &result)) {
     napi_resolve_deferred(env, ctx->deferred, result);
   } else {
     napi_value err = NULL;

@@ -24,15 +24,25 @@ static void process_one_item(tmt_dts_batch_item_t *item, void **ws_slot) {
   item->ascii = false;
   item->status = TMT_DTS_BATCH_FALLBACK;
 
-  if (item->check_utf8 && !tmt_dts_valid_utf8(item->source, item->size)) {
-    item->status = TMT_DTS_BATCH_INVALID_UTF8;
-    return;
-  }
-  if (item->size == 0 || item->is_tsx) {
-    return;
+  bool is_ascii = false;
+  if (item->check_utf8) {
+    const int pre = tmt_dts_prescan_utf8(item->source, item->size, &is_ascii);
+    if (pre < 0) {
+      item->status = TMT_DTS_BATCH_INVALID_UTF8;
+      return;
+    }
+    if (pre == 0 || item->size == 0 || item->is_tsx) {
+      return;
+    }
+  } else {
+    if (item->size == 0 || item->is_tsx) {
+      return;
+    }
   }
 
-  tmt_dts_result_t dts = tmt_emit_dts(item->source, item->size, item->is_tsx);
+  tmt_dts_result_t dts = item->check_utf8
+    ? tmt_emit_dts_prescanned(item->source, item->size, item->is_tsx, is_ascii)
+    : tmt_emit_dts(item->source, item->size, item->is_tsx);
   if (!dts.ok) {
     return;
   }

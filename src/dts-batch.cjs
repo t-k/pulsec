@@ -68,8 +68,8 @@ function validateAndPrepare(entries, snapshotAllBytes) {
       };
       stableSources[i] = '';
     } else if (isBytes && (snapshotAllBytes || utilTypes.isSharedArrayBuffer(input.buffer))) {
-      // Snapshot byte views once at the boundary to eliminate TOCTOU across async workers / fallback.
-      stableSources[i] = Uint8Array.prototype.slice.call(input);
+      // Copy via `new Uint8Array(input)` (ignores Symbol.species) to eliminate TOCTOU on fallback paths.
+      stableSources[i] = new Uint8Array(input);
     } else {
       stableSources[i] = input;
     }
@@ -89,8 +89,15 @@ function finalizeResults(rawResults, prepared) {
       continue;
     }
     const file = files[i];
-    const src = stableSources[i];
-    const raw = rawResults[i];
+    let src = stableSources[i];
+    let raw = rawResults[i];
+
+    // Async native path returns `[dtsOrNull, arenaSnapshotBuf]` for non-verified/fallback items
+    // so JS avoids a redundant full-corpus copy on the fast path while staying TOCTOU-safe.
+    if (Array.isArray(raw) && raw.length === 2) {
+      src = raw[1];
+      raw = raw[0] === null ? null : [raw[0]];
+    }
 
     if (raw === false) {
       out[i] = {
@@ -135,11 +142,13 @@ function emitDeclarationsSync(entries, options) {
 }
 
 async function emitDeclarations(entries, options) {
-  const prepared = validateAndPrepare(entries, true);
+  const addon = loadBatchAddon();
+  // When the native addon is available, `emitDeclarationsBatchAsync` synchronously snapshots all
+  // inputs into its C arena before queuing async work, and returns arena snapshots for fallback items.
+  const prepared = validateAndPrepare(entries, !addon);
   const n = prepared.files.length;
   const concurrency = normalizeConcurrency(options, n);
   if (n === 0) return [];
-  const addon = loadBatchAddon();
   if (!addon) {
     return prepared.files.map((file, i) =>
       prepared.preErrors[i] ?? emitDeclaration(prepared.stableSources[i], { file }),

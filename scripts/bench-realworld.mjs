@@ -290,6 +290,7 @@ for (const { suite, entries } of corpus.values()) {
   const pulsecBest = m ? Math.min(m.pulsecSync, m.pulsecAsync) : null;
   const oxcBest = m && oxc ? Math.min(m.oxcSync, m.oxcAsync) : null;
   const ratio = pulsecBest !== null && oxcBest !== null ? oxcBest / pulsecBest : null;
+  const asyncRatio = m && oxc ? m.oxcAsync / m.pulsecAsync : null;
 
   dtsResults.push({
     suite: `${suite.name} (${suite.tag})`,
@@ -303,6 +304,7 @@ for (const { suite, entries } of corpus.values()) {
     oxcSyncMs: m?.oxcSync !== undefined ? +m.oxcSync.toFixed(2) : null,
     oxcAsyncMs: m?.oxcAsync !== undefined ? +m.oxcAsync.toFixed(2) : null,
     ratioVsOxc: ratio !== null ? +ratio.toFixed(2) : null,
+    asyncRatioVsOxc: asyncRatio !== null ? +asyncRatio.toFixed(2) : null,
   });
 }
 

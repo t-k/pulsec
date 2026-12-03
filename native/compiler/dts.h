@@ -22,6 +22,20 @@ typedef struct {
 tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx);
 
 /*
+ * Combined SIMD UTF-8 + ASCII + U+2028/U+2029 prescan.
+ * Returns: 1 = valid UTF-8 and eligible for native emit (sets *is_ascii_out),
+ *          0 = valid UTF-8 but contains U+2028/U+2029 (caller must fall back),
+ *         -1 = invalid UTF-8 (caller must report INVALID_ENCODING).
+ */
+int tmt_dts_prescan_utf8(const uint8_t *source, size_t size, bool *is_ascii_out);
+
+/*
+ * Same as `tmt_emit_dts`, skipping the prescan when caller already verified UTF-8,
+ * U+2028/U+2029 absence, and `is_ascii` via `tmt_dts_prescan_utf8`.
+ */
+tmt_dts_result_t tmt_emit_dts_prescanned(const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii);
+
+/*
  * Validates well-formed UTF-8 (Unicode Table 3-7) in linear time with an ASCII fast path.
  */
 bool tmt_dts_valid_utf8(const uint8_t *source, size_t size);

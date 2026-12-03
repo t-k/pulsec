@@ -4233,12 +4233,32 @@ static bool emit_object_literal_type(
   return !out->oom;
 }
 
-tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx) {
+int tmt_dts_prescan_utf8(const uint8_t *source, size_t size, bool *is_ascii_out) {
+  if (size > tmt_dts_size_limit) {
+    if (!tmt_dts_valid_utf8(source, size)) return -1;
+    *is_ascii_out = false;
+    return 0;
+  }
+  bool ascii = true;
+  const bool no_u2028 = dts_simd_prescan(source, (uint32_t)size, &ascii);
+  if (ascii) {
+    /* Pure ASCII (< 0x80) is always valid UTF-8 and cannot contain U+2028/U+2029. */
+    *is_ascii_out = true;
+    return 1;
+  }
+  if (!tmt_dts_valid_utf8(source, size)) return -1;
+  *is_ascii_out = false;
+  return no_u2028 ? 1 : 0;
+}
+
+static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool is_tsx, bool prescanned, bool is_ascii) {
   tmt_dts_result_t res = { NULL, 0, false, false, false };
   if (is_tsx || size == 0 || size > tmt_dts_size_limit) return res;
 
-  bool is_ascii = true;
-  if (!dts_simd_prescan(source, size, &is_ascii)) return res;
+  if (!prescanned) {
+    is_ascii = true;
+    if (!dts_simd_prescan(source, size, &is_ascii)) return res;
+  }
 
   dts_buf_t decls;
   buf_init(&decls, (size_t)size + 256U);
@@ -4967,15 +4987,18 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
             if (source[rp] == ':') {
               const int64_t rs2 = skip_trivia(source, size, (uint32_t)rp + 1U);
               if (rs2 > 0 && (uint32_t)rs2 < size) {
-                const int64_t brace_at = find_fn_body_brace(source, size, (uint32_t)rs2);
+                /* Scan only up to the end of this statement (ASI/semicolon) before searching for `{`
+                 * to avoid O(K^2) rescanning across long overload signature chains (e.g. Vue `h.ts`). */
                 const int64_t asi_end = scan_stmt_end_asi(source, size, (uint32_t)rs2, false, true, NULL, NULL);
-                if (brace_at > 0 && (uint32_t)brace_at < size && source[brace_at] == '{' &&
-                    (asi_end < 0 || brace_at <= asi_end)) {
+                const uint32_t lim_b = (asi_end > 0 && (uint32_t)asi_end <= size) ? (uint32_t)asi_end : size;
+                const int64_t brace_at = find_fn_body_brace(source, lim_b, (uint32_t)rs2);
+                if (brace_at > 0 && (uint32_t)brace_at < lim_b && source[brace_at] == '{') {
                   const int64_t body_end = skip_balanced_code(source, size, (uint32_t)brace_at, '{', '}', 0);
                   if (body_end < 0) { ok = false; break; }
                   if (self_verified) {
                     const dts_span_t rt2 = trim_span(source, (uint32_t)rs2, (uint32_t)brace_at);
-                    if (!set_insert_unique(&seen_values, nstart, nlen) ||
+                    if (!set_insert_unique_ex(&seen_values, nstart, nlen, true) ||
+                        (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nlen)) ||
                         !dv_verify_params(source, (uint32_t)cur, (uint32_t)paren_end) ||
                         !verify_type_1pass(source, rt2.start, rt2.start + rt2.len) ||
                         !verify_block_1pass(source, (uint32_t)brace_at, (uint32_t)body_end, is_async_fn)) {
@@ -5043,16 +5066,18 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
 
           /* Determine whether this is an overload signature (`;` or ASI newline) or implementation (`{ ... }`). */
           bool has_semi = false, used_asi = false;
-          const int64_t brace_at = find_fn_body_brace(source, size, (uint32_t)ret_start);
+          int64_t brace_at = -1;
           int64_t asi_end = -1;
-          /* Only scan for ASI overload termination when `{` wasn't found on the same line as the return type. */
-          bool same_line_brace = false;
-          if (brace_at > 0 && (uint32_t)brace_at < size && source[brace_at] == '{') {
-            const uint32_t rlen = (uint32_t)brace_at - (uint32_t)ret_start;
-            same_line_brace = (!memchr(source + ret_start, '\n', rlen) && !memchr(source + ret_start, '\r', rlen));
+          /* Fast check: look for `{` on the same line as `ret_start` before scanning across newlines. */
+          uint32_t line_lim = (uint32_t)ret_start;
+          while (line_lim < size && source[line_lim] != '\n' && source[line_lim] != '\r') line_lim++;
+          if (memchr(source + ret_start, '{', line_lim - (uint32_t)ret_start)) {
+            brace_at = find_fn_body_brace(source, line_lim, (uint32_t)ret_start);
           }
-          if (!same_line_brace) {
+          if (brace_at < 0 || (uint32_t)brace_at >= line_lim || source[brace_at] != '{') {
             asi_end = scan_stmt_end_asi(source, size, (uint32_t)ret_start, false, true, &has_semi, &used_asi);
+            const uint32_t search_lim = (asi_end > 0 && (uint32_t)asi_end <= size) ? (uint32_t)asi_end : size;
+            brace_at = find_fn_body_brace(source, search_lim, (uint32_t)ret_start);
           }
           bool is_overload_sig = false;
           uint32_t ret_end_pos = 0;
@@ -5856,4 +5881,12 @@ tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx)
     res.ok = true;
   }
   return res;
+}
+
+tmt_dts_result_t tmt_emit_dts(const uint8_t *source, uint32_t size, bool is_tsx) {
+  return emit_dts_impl(source, size, is_tsx, false, false);
+}
+
+tmt_dts_result_t tmt_emit_dts_prescanned(const uint8_t *source, uint32_t size, bool is_tsx, bool is_ascii) {
+  return emit_dts_impl(source, size, is_tsx, true, is_ascii);
 }

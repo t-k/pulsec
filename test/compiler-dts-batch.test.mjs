@@ -90,6 +90,23 @@ test('emitDeclarations snapshots mutable Buffer inputs at call time (no async TO
   assert.equal(res.diagnostics.length, 0);
   assert.match(res.code, /interface Old/);
   assert.doesNotMatch(res.code, /interface New/);
+
+  // Custom Uint8Array subclass overriding slice/Symbol.species must NOT bypass async snapshot.
+  class AliasingBytes extends Uint8Array {
+    static get [Symbol.species]() {
+      return class {
+        constructor(len) { return new Uint8Array(len); }
+      };
+    }
+    slice() { return this; }
+  }
+  const sub = new AliasingBytes(Buffer.from('export interface Old { v: number; }\n'));
+  const p2 = emitDeclarations([{ file: 'sub.tsx', source: sub }], { concurrency: 2 });
+  Buffer.from('export interface New { v: number; }\n').copy(sub);
+  const [res2] = await p2;
+  assert.equal(res2.diagnostics.length, 0);
+  assert.match(res2.code, /interface Old/);
+  assert.doesNotMatch(res2.code, /interface New/);
 });
 
 test('Astra perf review regressions: self-verifier rejects invalid syntax, non-async await, bad defaults/types, TS9014/TS9021, and duplicate classes across all 3 routes', async () => {
