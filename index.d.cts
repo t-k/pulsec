@@ -130,6 +130,8 @@ export interface CompileBatchEntry {
 export interface CompileBatchOptions extends CompileOptions {
   /** Maximum number of worker threads (1..32). Defaults to available CPU parallelism. */
   concurrency?: number;
+  /** Optional idle timeout in milliseconds after which unused worker threads are terminated (`0` disables auto-termination). */
+  idleTimeout?: number;
 }
 
 /**
@@ -144,6 +146,11 @@ export function compileBatch(
   entries: CompileBatchEntry[],
   options?: CompileBatchOptions,
 ): Promise<CompileResult[]>;
+
+/**
+ * Terminate any idle worker threads created by `compileBatch` and release their V8 isolates.
+ */
+export function disposeCompilePool(): Promise<void>;
 
 /**
  * Emit `.d.ts` declaration output for isolated-declarations-compatible TypeScript modules,

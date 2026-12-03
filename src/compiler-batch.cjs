@@ -7,11 +7,69 @@ const { types: utilTypes } = require('node:util');
 
 const WORKER_SCRIPT = path.join(__dirname, 'compiler-batch-worker.cjs');
 const MAX_WORKERS = 32;
+const MAX_IDLE_TIMEOUT_MS = 2147483647;
 // Below this total byte threshold, worker IPC outweighs parallel compile speedup.
 const PARALLEL_BYTE_THRESHOLD = 65536;
 
 let pool = [];
 let nextJobId = 1;
+let idleTimer = null;
+let configuredIdleTimeoutMs = 0;
+const terminating = new Set();
+
+function clearIdleTimer() {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function isSlotBusy(slot) {
+  return slot.pending.size > 0 || slot.reserved > 0;
+}
+
+function retireSlot(slot) {
+  if (slot.closed) return null;
+  slot.closed = true;
+  const idx = pool.indexOf(slot);
+  if (idx >= 0) pool.splice(idx, 1);
+  const p = Promise.resolve(slot.worker.terminate()).catch(() => {}).finally(() => {
+    terminating.delete(p);
+  });
+  terminating.add(p);
+  return p;
+}
+
+function scheduleIdleCleanup() {
+  clearIdleTimer();
+  if (configuredIdleTimeoutMs <= 0 || pool.length === 0) return;
+  if (pool.some(isSlotBusy)) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (pool.some(isSlotBusy)) return;
+    void disposeCompilePool();
+  }, configuredIdleTimeoutMs);
+  if (typeof idleTimer.unref === 'function') idleTimer.unref();
+}
+
+async function disposeCompilePool() {
+  clearIdleTimer();
+  const idleSlots = [];
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const slot = pool[i];
+    if (!isSlotBusy(slot)) {
+      idleSlots.push(slot);
+    } else {
+      // Do not abort in-flight batches; detach from pool and terminate once idle.
+      slot.retireWhenIdle = true;
+      pool.splice(i, 1);
+    }
+  }
+  for (const slot of idleSlots) retireSlot(slot);
+  if (terminating.size > 0) {
+    await Promise.all([...terminating]);
+  }
+}
 
 function normalizeConcurrency(raw, count) {
   let c;
@@ -40,12 +98,16 @@ function ensurePool(size) {
   while (pool.length < size) {
     const worker = new Worker(WORKER_SCRIPT);
     worker.unref();
-    const slot = { worker, pending: new Map(), closed: false };
+    const slot = { worker, pending: new Map(), reserved: 0, closed: false, retireWhenIdle: false };
     worker.on('message', msg => {
       const job = slot.pending.get(msg.id);
       if (!job) return;
       slot.pending.delete(msg.id);
-      if (slot.pending.size === 0) worker.unref();
+      if (!isSlotBusy(slot)) {
+        worker.unref();
+        if (slot.retireWhenIdle) retireSlot(slot);
+        else scheduleIdleCleanup();
+      }
       if (msg.error !== undefined) job.reject(reviveWorkerError(msg.error));
       else job.resolve(msg.results);
     });
@@ -55,6 +117,7 @@ function ensurePool(size) {
       slot.pending.clear();
       const idx = pool.indexOf(slot);
       if (idx >= 0) pool.splice(idx, 1);
+      scheduleIdleCleanup();
     });
     worker.on('exit', code => {
       slot.closed = true;
@@ -65,6 +128,7 @@ function ensurePool(size) {
       }
       const idx = pool.indexOf(slot);
       if (idx >= 0) pool.splice(idx, 1);
+      scheduleIdleCleanup();
     });
     pool.push(slot);
   }
@@ -74,7 +138,7 @@ function ensurePool(size) {
 function extractSharedOptions(options) {
   if (options === undefined || options === null) return undefined;
   if (typeof options !== 'object') throw new TypeError('Expected options to be an object');
-  const { concurrency: _c, ...rest } = options;
+  const { concurrency: _c, idleTimeout: _t, ...rest } = options;
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
@@ -85,6 +149,17 @@ async function compileBatch(entries, options, compileSync) {
   const n = entries.length;
   const sharedOptions = extractSharedOptions(options);
   const rawConcurrency = options && typeof options === 'object' ? options.concurrency : undefined;
+  const rawIdleTimeout = options && typeof options === 'object' ? options.idleTimeout : undefined;
+  if (rawIdleTimeout !== undefined) {
+    if (typeof rawIdleTimeout !== 'number' || !Number.isFinite(rawIdleTimeout) || rawIdleTimeout < 0) {
+      throw new TypeError('idleTimeout must be a non-negative finite number');
+    }
+    if (rawIdleTimeout > MAX_IDLE_TIMEOUT_MS) {
+      throw new RangeError(`idleTimeout must be at most ${MAX_IDLE_TIMEOUT_MS} ms`);
+    }
+    configuredIdleTimeoutMs = rawIdleTimeout;
+    scheduleIdleCleanup();
+  }
   const concurrency = normalizeConcurrency(rawConcurrency, n);
   if (n === 0) return [];
 
@@ -153,8 +228,18 @@ async function compileBatch(entries, options, compileSync) {
     }
   }
 
+  clearIdleTimer();
   const workers = ensurePool(workerCount);
   const results = new Array(n);
+
+  // Reserve every participating worker slot up front so re-entrant disposeCompilePool()
+  // (e.g. from an enumerable options getter during postMessage structured cloning)
+  // marks remaining slots retireWhenIdle instead of terminating them mid-dispatch.
+  for (let wIdx = 0; wIdx < buckets.length; wIdx++) {
+    if (buckets[wIdx].items.length > 0) {
+      workers[wIdx].reserved++;
+    }
+  }
 
   await Promise.all(buckets.map((bucket, wIdx) => {
     if (bucket.items.length === 0) return Promise.resolve();
@@ -192,8 +277,14 @@ async function compileBatch(entries, options, compileSync) {
         slot.worker.postMessage({ id, items: wireItems, packedBytes: packed, sharedOptions }, transfer);
       } catch (err) {
         slot.pending.delete(id);
-        if (slot.pending.size === 0) slot.worker.unref();
         reject(err);
+      } finally {
+        slot.reserved--;
+        if (!isSlotBusy(slot)) {
+          slot.worker.unref();
+          if (slot.retireWhenIdle) retireSlot(slot);
+          else scheduleIdleCleanup();
+        }
       }
     });
   }));
@@ -202,3 +293,4 @@ async function compileBatch(entries, options, compileSync) {
 }
 
 exports.compileBatch = compileBatch;
+exports.disposeCompilePool = disposeCompilePool;

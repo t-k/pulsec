@@ -1,6 +1,7 @@
 # pulsec
 
 [![CI](https://github.com/t-k/pulsec/actions/workflows/ci.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/ci.yml)
+[![Formal Verification](https://github.com/t-k/pulsec/actions/workflows/formal.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/formal.yml)
 [![Benchmark](https://github.com/t-k/pulsec/actions/workflows/bench.yml/badge.svg)](https://github.com/t-k/pulsec/actions/workflows/bench.yml)
 [![npm](https://img.shields.io/npm/v/pulsec)](https://www.npmjs.com/package/pulsec)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)

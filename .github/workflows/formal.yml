@@ -1,0 +1,112 @@
+name: Formal Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FSTAR_VERSION: v2026.11.15
+  PAL_COMMIT: 067e98f7e75be8b36d87c8f6da446d3264ea7ec8
+
+jobs:
+  fstar-pulse-karamel:
+    name: F* / Pulse & KaRaMeL Extraction
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache F* / Pulse / KaRaMeL (${{ env.FSTAR_VERSION }})
+        id: cache-fstar
+        uses: actions/cache@v5.0.3
+        with:
+          path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
+          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
+      - name: Install pinned F* / Pulse / KaRaMeL
+        if: steps.cache-fstar.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=1
+      - name: Verify F* / Pulse proofs and KaRaMeL C extraction match
+        run: |
+          export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:$PATH"
+          fstar.exe --version
+          sh scripts/verify-compiler.sh
+
+  c-with-pal:
+    name: C with PAL (Unbounded F* / Pulse C Kernels)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache F* / Pulse (${{ env.FSTAR_VERSION }})
+        id: cache-fstar
+        uses: actions/cache@v5.0.3
+        with:
+          path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
+          key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
+      - name: Install pinned F* / Pulse
+        if: steps.cache-fstar.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/share/fstar-${FSTAR_VERSION}"
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=1
+      - name: Install Clang / LLVM 20 dev packages for PAL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 llvm-20-dev libclang-cpp20-dev libclang-20-dev g++
+      - name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
+        id: cache-pal
+        uses: actions/cache@v5.0.3
+        with:
+          path: ~/.local/share/pal-${{ env.PAL_COMMIT }}
+          key: pal-${{ runner.os }}-${{ runner.arch }}-llvm20-${{ env.PAL_COMMIT }}
+      - name: Build pinned FStarLang/pal
+        if: steps.cache-pal.outputs.cache-hit != 'true'
+        run: |
+          pal_dir="$HOME/.local/share/pal-${PAL_COMMIT}"
+          rm -rf "$pal_dir"
+          git clone --filter=blob:none https://github.com/FStarLang/pal.git "$pal_dir"
+          git -C "$pal_dir" checkout "$PAL_COMMIT"
+          export PATH="/usr/lib/llvm-20/bin:$PATH"
+          (cd "$pal_dir" && cargo build --release)
+          rm -rf "$pal_dir/.git" "$pal_dir/target/release/deps" "$pal_dir/target/release/build" "$pal_dir/target/release/incremental"
+      - name: Verify C kernels with PAL (source-map.h, dts.c, dts-verify.h, fast-strip.c)
+        run: |
+          export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:/usr/lib/llvm-20/bin:$PATH"
+          export PAL_ROOT="$HOME/.local/share/pal-${PAL_COMMIT}"
+          export PAL_EXE="$PAL_ROOT/target/release/pal"
+          sh scripts/verify-pal.sh
+
+  cbmc-z3-tla:
+    name: CBMC, Z3 SMT & TLA+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CBMC and Z3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cbmc z3
+      - name: Download pinned TLA+ tools (v1.8.0)
+        run: |
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
+      - name: Run CBMC C memory and arithmetic proofs
+        run: sh scripts/verify-cbmc.sh
+      - name: Run Z3 SIMD equivalence proofs
+        run: sh scripts/verify-smt.sh
+      - name: Run TLA+ concurrency and release model checks
+        run: TLA2TOOLS_JAR=/tmp/tla2tools.jar sh scripts/verify-tla.sh

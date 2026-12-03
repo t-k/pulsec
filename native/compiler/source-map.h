@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pal.h"
 #include "lowering.h"
 #include "tmt_simd_scan.h"
 
@@ -73,7 +74,12 @@ static inline bool tmt_map_blank(uint8_t byte) {
 }
 
 /* UTF-16 code units begun by a UTF-8 byte: none for a continuation byte, two for a four-byte lead. */
-static inline uint32_t tmt_map_units(uint8_t byte) {
+static inline uint32_t tmt_map_units(uint8_t byte)
+  _ensures(return == 0 || return == 1 || return == 2)
+  _ensures(((byte & 0xC0) == 0x80) ==> return == 0)
+  _ensures((((byte & 0xC0) != 0x80) && byte >= 0xF0) ==> return == 2)
+  _ensures((((byte & 0xC0) != 0x80) && byte < 0xF0) ==> return == 1)
+{
   return (byte & 0xC0) == 0x80 ? 0 : byte >= 0xF0 ? 2 : 1;
 }
 
@@ -102,11 +108,17 @@ static inline bool tmt_map_mark(tmt_map_source *cursor) {
 }
 
 /* The width of the line terminator at a position, or zero. CRLF is one terminator. */
-static inline size_t tmt_map_terminator(const uint8_t *text, size_t size, size_t at) {
+static inline size_t tmt_map_terminator(_array const uint8_t *text, size_t size, size_t at)
+  _requires(text._length == size && at < size)
+  _ensures(return <= 3 && return <= size - at)
+  _ensures(text[at] == 10 ==> return == 1)
+  _ensures((text[at] == 13 && size - at > 1 && text[at + 1] == 10) ==> return == 2)
+  _ensures((text[at] == 13 && !(size - at > 1 && text[at + 1] == 10)) ==> return == 1)
+{
   const uint8_t byte = text[at];
   if (byte == '\n') return 1;
-  if (byte == '\r') return at + 1 < size && text[at + 1] == '\n' ? 2 : 1;
-  if (byte == 0xE2 && at + 2 < size && text[at + 1] == 0x80 && (text[at + 2] | 1) == 0xA9) return 3;
+  if (byte == '\r') return size - at > 1 && text[at + 1] == '\n' ? 2 : 1;
+  if (byte == 0xE2 && size - at > 2 && text[at + 1] == 0x80 && (text[at + 2] | 1) == 0xA9) return 3;
   return 0;
 }
 

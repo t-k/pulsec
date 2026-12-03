@@ -1,4 +1,5 @@
 #include "fast-strip.h"
+#include "pal.h"
 #include "tmt_simd_scan.h"
 
 #include <stdio.h>
@@ -284,18 +285,51 @@ typedef struct {
   tok_t tok;
 } fs_t;
 
+static inline uint64_t fs_next_buf_cap(uint64_t len, uint64_t cap, uint64_t hint, uint64_t extra)
+  _requires(extra <= UINT64_MAX - len)
+  _ensures(return >= len + extra && return <= UINT64_MAX)
+{
+  const uint64_t need = len + extra;
+  uint64_t next;
+  if (cap) {
+    next = cap <= UINT64_MAX / 2 ? cap * 2 : need;
+  } else {
+    const uint64_t base = hint + (hint >> 2);
+    next = (base >= hint && base <= UINT64_MAX - 4096) ? base + 4096 : need;
+  }
+  if (next < need) next = need <= UINT64_MAX - 4096 ? need + 4096 : need;
+  return next;
+}
+
+static inline uint32_t fs_blank_ascii_range(_array const uint8_t *src, _array uint8_t *out, uint32_t size, uint32_t first, uint32_t last)
+  _requires(src._length == size && out._length == size && first <= last && last <= size)
+  _ensures(return >= first && return <= last)
+  _ensures(return < last ==> src[return] >= 128)
+  _ensures(_forall(uint32_t k, (k >= first && k < return) ==> (src[k] < 128 && (src[k] == 10 || src[k] == 13 ? out[k] == src[k] : out[k] == 32))))
+  _ensures(_forall(uint32_t k, (k < first || (k >= return && k < size)) ==> out[k] == _old(out[k])))
+{
+  (void)size;
+  uint32_t i = first;
+  while (i < last && src[i] < 128)
+    _invariant(_live(i))
+    _invariant(i >= first && i <= last)
+    _invariant(_forall(uint32_t k, (k >= first && k < i) ==> (src[k] < 128 && (src[k] == 10 || src[k] == 13 ? out[k] == src[k] : out[k] == 32))))
+    _invariant(_forall(uint32_t k, (k < first || (k >= i && k < size)) ==> out[k] == _old(out[k])))
+  {
+    const uint8_t c = src[i];
+    if (c == '\n' || c == '\r') out[i] = c;
+    else out[i] = ' ';
+    i++;
+  }
+  return i;
+}
+
 static bool buf_grow(fs_lower_buf_t *lb, size_t hint, size_t extra) {
   if (!lb || lb->failed) return false;
-  if (extra > (size_t)-1 - lb->len) { lb->failed = true; return false; }
-  const size_t need = lb->len + extra;
-  size_t next;
-  if (lb->cap) {
-    next = lb->cap <= ((size_t)-1) / 2 ? lb->cap * 2 : need;
-  } else {
-    const size_t base = hint + (hint >> 2);
-    next = (base >= hint && base <= ((size_t)-1) - 4096) ? base + 4096 : need;
-  }
-  if (next < need) next = need <= ((size_t)-1) - 4096 ? need + 4096 : need;
+  if (extra > SIZE_MAX - lb->len) { lb->failed = true; return false; }
+  const uint64_t next64 = fs_next_buf_cap((uint64_t)lb->len, (uint64_t)lb->cap, (uint64_t)hint, (uint64_t)extra);
+  if (next64 > (uint64_t)SIZE_MAX) { lb->failed = true; return false; }
+  const size_t next = (size_t)next64;
   char *grown = realloc(lb->data, next);
   if (!grown) { lb->failed = true; return false; }
   lb->data = grown;
@@ -401,37 +435,35 @@ static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   }
 #endif
   while (i < last) {
+    i = fs_blank_ascii_range(p->src, (uint8_t *)p->out, p->size, i, last);
+    if (i >= last) break;
     const uint8_t c = p->src[i];
-    if (c >= 0x80U) {
-      if (record_runs) { p->failed = true; return; }
-      /* Match Pulse's UTF-16 column-preserving whitespace blanking so unmapped and mapped
-       * outputs stay byte-for-byte identical: 2B -> U+00A0, 3B -> U+2002, 4B -> 2x U+00A0. */
-      if (c >= 0xc2U && c <= 0xdfU && i + 2U <= last) {
-        p->out[i] = (char)0xc2;
-        p->out[i + 1U] = (char)0xa0;
-        i += 2U;
-        continue;
-      }
-      if ((c & 0xf0U) == 0xe0U && i + 3U <= last) {
-        p->out[i] = (char)0xe2;
-        p->out[i + 1U] = (char)0x80;
-        p->out[i + 2U] = (char)0x82;
-        i += 3U;
-        continue;
-      }
-      if (c >= 0xf0U && c <= 0xf4U && i + 4U <= last) {
-        p->out[i] = ' ';
-        p->out[i + 1U] = (char)0xef;
-        p->out[i + 2U] = (char)0xbb;
-        p->out[i + 3U] = (char)0xbf;
-        i += 4U;
-        continue;
-      }
-      p->failed = true;
-      return;
+    if (record_runs) { p->failed = true; return; }
+    /* Match Pulse's UTF-16 column-preserving whitespace blanking so unmapped and mapped
+     * outputs stay byte-for-byte identical: 2B -> U+00A0, 3B -> U+2002, 4B -> ' ' + U+FEFF. */
+    if (c >= 0xc2U && c <= 0xdfU && i + 2U <= last) {
+      p->out[i] = (char)0xc2;
+      p->out[i + 1U] = (char)0xa0;
+      i += 2U;
+      continue;
     }
-    if (c != '\n' && c != '\r') p->out[i] = ' ';
-    i++;
+    if ((c & 0xf0U) == 0xe0U && i + 3U <= last) {
+      p->out[i] = (char)0xe2;
+      p->out[i + 1U] = (char)0x80;
+      p->out[i + 2U] = (char)0x82;
+      i += 3U;
+      continue;
+    }
+    if (c >= 0xf0U && c <= 0xf4U && i + 4U <= last) {
+      p->out[i] = ' ';
+      p->out[i + 1U] = (char)0xef;
+      p->out[i + 2U] = (char)0xbb;
+      p->out[i + 3U] = (char)0xbf;
+      i += 4U;
+      continue;
+    }
+    p->failed = true;
+    return;
   }
   if (sep) p->out[first] = ';';
 }

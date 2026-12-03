@@ -92,6 +92,7 @@
     "build:prebuilt": "node scripts/build-prebuilt.mjs",
     "test": "node --test test/compiler*.test.mjs",
     "verify:fstar": "sh scripts/verify-compiler.sh",
+    "verify:pal": "sh scripts/verify-pal.sh",
     "verify:cbmc": "sh scripts/verify-cbmc.sh",
     "verify:smt": "sh scripts/verify-smt.sh",
     "verify:tla": "sh scripts/verify-tla.sh",

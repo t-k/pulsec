@@ -2032,10 +2032,29 @@ static napi_value certify_erasure(napi_env env, napi_callback_info info) {
     tape.source = (uint8_t *)src_ptr;
     tape.size = (uint32_t)src_len;
     /* If out_len exceeds source_limit it cannot equal src_len; pass empty slice so the
-     * verified validator still classifies whether the input is in the certified subset. */
-    uint8_t *out_bytes = (out_len > 0 && out_len <= source_limit) ? (uint8_t *)out_ptr : &dummy;
-    uint32_t out_width = (out_len <= source_limit) ? (uint32_t)out_len : 0U;
+     * verified validator still classifies whether the input is in the certified subset.
+     * Also copy output if [src_ptr, src_ptr+src_len) overlaps [out_ptr, out_ptr+out_len)
+     * so Pulse's disjointness precondition (pts_to source #1.0R ** pts_to output #po) holds. */
+    uint8_t *out_copy = NULL;
+    uint8_t *out_bytes = &dummy;
+    uint32_t out_width = 0U;
+    if (out_len > 0 && out_len <= source_limit) {
+      const uintptr_t s0 = (uintptr_t)src_ptr;
+      const uintptr_t s1 = s0 + src_len;
+      const uintptr_t o0 = (uintptr_t)out_ptr;
+      const uintptr_t o1 = o0 + out_len;
+      if (s0 < o1 && o0 < s1) {
+        out_copy = (uint8_t *)malloc(out_len);
+        if (!out_copy) goto error;
+        memcpy(out_copy, out_ptr, out_len);
+        out_bytes = out_copy;
+      } else {
+        out_bytes = (uint8_t *)out_ptr;
+      }
+      out_width = (uint32_t)out_len;
+    }
     uint8_t status = TmtPulseValidator_validate_erased_module(tape, out_bytes, out_width);
+    free(out_copy);
     if (status == 0U) label = "certified";
     else if (status == 2U) label = "rejected";
   }

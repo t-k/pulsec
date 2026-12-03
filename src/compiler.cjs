@@ -347,7 +347,12 @@ function compileBatch(entries, options) {
   return (batchModule ??= require('./compiler-batch.cjs')).compileBatch(entries, options, compile);
 }
 
+function disposeCompilePool() {
+  return batchModule ? batchModule.disposeCompilePool() : Promise.resolve();
+}
+
 exports.compile = compile;
 exports.compileBatch = compileBatch;
+exports.disposeCompilePool = disposeCompilePool;
 exports.emitDeclaration = emitDeclaration;
 exports.verifyErasure = verifyErasure;

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pal.h"
+
 typedef struct {
   char *data;   /* Heap-allocated UTF-8 `.d.ts` output (NUL-terminated); caller frees with free(). */
   size_t len;
@@ -38,6 +40,7 @@ tmt_dts_result_t tmt_emit_dts_prescanned(const uint8_t *source, uint32_t size, b
 /*
  * Validates well-formed UTF-8 (Unicode Table 3-7) in linear time with an ASCII fast path.
  */
-bool tmt_dts_valid_utf8(const uint8_t *source, size_t size);
+bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)
+  _requires(text._length == size);
 
 #endif

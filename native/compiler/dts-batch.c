@@ -343,7 +343,8 @@ static void *pool_worker_main(void *arg) {
   void *ws = NULL;
   for (;;) {
     pthread_mutex_lock(&g_pool.mu);
-    while (!g_pool.shutdown && g_pool.generation == seen_gen) {
+    while (!g_pool.shutdown && (g_pool.generation == seen_gen || tid >= g_pool.active_limit)) {
+      if (g_pool.generation != seen_gen) seen_gen = g_pool.generation;
       pthread_cond_wait(&g_pool.work_cv, &g_pool.mu);
     }
     if (g_pool.shutdown) {
@@ -357,21 +358,18 @@ static void *pool_worker_main(void *arg) {
     atomic_uchar *ready_flags = g_pool.ready_flags;
     const size_t count = g_pool.count;
     const size_t large_count = g_pool.large_count;
-    const bool participate = (tid < g_pool.active_limit);
     pthread_mutex_unlock(&g_pool.mu);
 
-    if (participate) {
-      for (;;) {
-        const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
-        if (slot >= count) break;
-        const size_t idx = order ? order[slot] : slot;
-        process_one_item(&items[idx], &ws);
-        if (ready_flags) {
-          if (slot < large_count && items[idx].status == TMT_DTS_BATCH_NATIVE_V8) {
-            atomic_store_explicit(&g_pool.has_v8_work, 1U, memory_order_release);
-          }
-          atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
+    for (;;) {
+      const size_t slot = atomic_fetch_add_explicit(&g_pool.next_idx, 1U, memory_order_relaxed);
+      if (slot >= count) break;
+      const size_t idx = order ? order[slot] : slot;
+      process_one_item(&items[idx], &ws);
+      if (ready_flags) {
+        if (slot < large_count && items[idx].status == TMT_DTS_BATCH_NATIVE_V8) {
+          atomic_store_explicit(&g_pool.has_v8_work, 1U, memory_order_release);
         }
+        atomic_store_explicit(&ready_flags[slot], 1U, memory_order_release);
       }
     }
 
@@ -381,7 +379,7 @@ static void *pool_worker_main(void *arg) {
 
     pthread_mutex_lock(&g_pool.mu);
     g_pool.workers_finished++;
-    if (g_pool.workers_finished == g_pool.spawned) {
+    if (g_pool.workers_finished == g_pool.active_limit) {
       if (g_pool.async_on_done != NULL) {
         done_cb = g_pool.async_on_done;
         done_ud = g_pool.async_user_data;
@@ -570,7 +568,8 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   g_pool.ready_flags = ready_flags;
   g_pool.count = count;
   g_pool.large_count = large_count;
-  g_pool.active_limit = bg_want;
+  const uint32_t active_limit = (bg_want <= spawned) ? bg_want : spawned;
+  g_pool.active_limit = active_limit;
   /* When pipelining V8 validation, reserve slot 0 (largest file) for the main thread to start with 0us wakeup delay. */
   atomic_store_explicit(&g_pool.next_idx, (ready_flags && large_count > 0) ? 1U : 0U, memory_order_relaxed);
   atomic_store_explicit(&g_pool.has_v8_work, 0U, memory_order_relaxed);
@@ -655,7 +654,7 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   }
 
   pthread_mutex_lock(&g_pool.mu);
-  while (g_pool.workers_finished < spawned) {
+  while (g_pool.workers_finished < active_limit) {
     pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
   }
   g_pool.items = NULL;

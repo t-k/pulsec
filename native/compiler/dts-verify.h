@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "pal.h"
 #include "tmt_simd_scan.h"
 
 enum {
@@ -99,9 +100,42 @@ typedef struct {
   dv_tok_t tok;
 } dv_t;
 
-static inline dv_t dv_init(const uint8_t *src, uint32_t start, uint32_t end, bool in_async, bool in_gen, bool in_fn) {
+static inline uint32_t dv_step_budget(uint32_t start, uint32_t end)
+  _ensures(return >= 256U)
+  _ensures(end > start ==> return >= end - start)
+{
   const uint32_t span = (end > start) ? (end - start) : 0U;
-  const uint32_t budget = (span <= (UINT32_MAX - 256U) / 4U) ? (span * 4U + 256U) : UINT32_MAX;
+  return (span <= (UINT32_MAX - 256U) / 4U) ? (span * 4U + 256U) : UINT32_MAX;
+}
+
+static inline uint32_t dv_skip_ws(_array const uint8_t *src, uint32_t end, uint32_t pos, bool *nl_out)
+  _requires(src._length == end && pos <= end)
+  _ensures(return >= pos && return <= end)
+  _ensures(return == end || (src[return] != 32 && src[return] != 9 && src[return] != 10 && src[return] != 13))
+{
+  uint32_t i = pos;
+  bool nl = false;
+  while (i < end && src[i] == ' ')
+    _invariant(_live(i))
+    _invariant(i >= pos && i <= end)
+  {
+    i++;
+  }
+  if (i < end && src[i] <= ' ') {
+    while (i < end && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r'))
+      _invariant(_live(i) && _live(nl))
+      _invariant(i >= pos && i <= end)
+    {
+      if (src[i] == '\n' || src[i] == '\r') nl = true;
+      i++;
+    }
+  }
+  *nl_out = nl;
+  return i;
+}
+
+static inline dv_t dv_init(const uint8_t *src, uint32_t start, uint32_t end, bool in_async, bool in_gen, bool in_fn) {
+  const uint32_t budget = dv_step_budget(start, end);
   return (dv_t){ src, end, start, true, in_async, in_gen, false, false, in_fn, 0U, budget, { 0 } };
 }
 
@@ -664,17 +698,8 @@ static inline bool dv_next(dv_t *p) {
   p->steps++;
   const uint8_t *src = p->src;
   const uint32_t end = p->end;
-  uint32_t i = p->pos;
   bool nl = false;
-  while (i < end && src[i] == ' ') i++;
-  if (i < end && src[i] <= ' ') {
-    while (i < end && src[i] <= ' ') {
-      const uint8_t w = src[i];
-      if (w == ' ' || w == '\t') { i++; continue; }
-      if (w == '\n' || w == '\r') { nl = true; i++; continue; }
-      break;
-    }
-  }
+  uint32_t i = dv_skip_ws(src, end, p->pos, &nl);
   if (i >= end) {
     p->pos = i;
     p->tok = (dv_tok_t){ DV_TOK_EOF, 0, DV_KW_NONE, nl, i, i };

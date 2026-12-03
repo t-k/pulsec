@@ -93,6 +93,19 @@ test('F*/Pulse translation validator distinguishes unsupported inputs from rejec
   assert.equal(verifyErasure(slicedSrc, slicedOut), 'certified');
   assert.equal(verifyErasure(crlf, crlfOut.replace('\r', ' ')), 'rejected');
   assert.equal(verifyErasure(crlf + 'export enum E { A }', ''), 'unsupported');
+
+  // Aliased / partially-overlapping source and output Buffers must match independent copies
+  const plainBuf = Buffer.from('export const y = 1;\n');
+  assert.equal(verifyErasure(plainBuf, plainBuf), 'certified');
+  const typedBuf = Buffer.from('export const y: number = 1;\n');
+  assert.equal(verifyErasure(typedBuf, typedBuf), 'rejected');
+  const sharedArr = Buffer.from('XXexport const y = 1;\nexport const y = 1;\nYY');
+  const sliceA = sharedArr.subarray(2, 22);
+  const sliceB = sharedArr.subarray(22, 42);
+  const overlapB = sharedArr.subarray(10, 30);
+  assert.equal(verifyErasure(sliceA, sliceB), 'certified');
+  assert.equal(verifyErasure(sliceA, overlapB), verifyErasure(Buffer.from(sliceA), Buffer.from(overlapB)));
+  assert.equal(verifyErasure(overlapB, sliceA), verifyErasure(Buffer.from(overlapB), Buffer.from(sliceA)));
 });
 
 test('SharedArrayBuffer inputs are safely snapshotted for certification and rejected directly by native certifyErasure', async () => {

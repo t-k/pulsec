@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, compileBatch } from '../src/compiler.mjs';
+import { compile, compileBatch, disposeCompilePool } from '../src/compiler.mjs';
 
 test('compileBatch matches single compile() in exact order across concurrency levels and input types', async () => {
   const entries = [];
@@ -92,4 +92,58 @@ test('compileBatch handles empty Buffers mixed with >64KiB strings and recovers 
   const after = await compileBatch(mixed, { concurrency: 2 });
   assert.equal(after[0].code, seq[0].code);
   assert.equal(after[1].code, seq[1].code);
+
+  // Explicit worker pool disposal (including while a batch is in flight and concurrent dispose calls)
+  const inflight = compileBatch(mixed, { concurrency: 2 });
+  await Promise.all([disposeCompilePool(), disposeCompilePool()]);
+  const inflightRes = await inflight;
+  assert.equal(inflightRes[0].code, seq[0].code);
+
+  const afterDispose = await compileBatch(mixed, { concurrency: 2, idleTimeout: 50 });
+  assert.equal(afterDispose[0].code, seq[0].code);
+  // Setting idleTimeout: 0 on an empty batch cancels any pending idle timer
+  await compileBatch([], { idleTimeout: 0 });
+  await new Promise(r => setTimeout(r, 80));
+  const afterCancel = await compileBatch(mixed, { concurrency: 2, idleTimeout: 50 });
+  assert.equal(afterCancel[0].code, seq[0].code);
+  await new Promise(r => setTimeout(r, 100));
+  const afterIdle = await compileBatch(mixed, { concurrency: 2, idleTimeout: 0 });
+  assert.equal(afterIdle[0].code, seq[0].code);
+  await disposeCompilePool();
+  await assert.rejects(() => compileBatch(mixed, { idleTimeout: -1 }), TypeError);
+  await assert.rejects(() => compileBatch(mixed, { idleTimeout: 2147483648 }), RangeError);
+});
+
+test('compileBatch survives re-entrant disposeCompilePool() called from an options getter during dispatch', async () => {
+  const bigA = Array.from({ length: 1800 }, (_, i) => `export const a${i}: number = ${i};\n`).join('');
+  const bigB = Array.from({ length: 1700 }, (_, i) => `export const b${i}: number = ${i};\n`).join('');
+  let disposePromise = null;
+  const triggerOpts = {};
+  Object.defineProperty(triggerOpts, 'sourcemap', {
+    enumerable: true,
+    get() {
+      if (!disposePromise) {
+        disposePromise = disposeCompilePool();
+      }
+      return false;
+    },
+  });
+
+  // Prime a 2-worker pool first so the second worker already exists when getter runs.
+  const entries = [
+    { file: 'a.ts', source: bigA },
+    { file: 'b.ts', source: bigB },
+  ];
+  const expected = await compileBatch(entries, { concurrency: 2 });
+
+  const reentrantEntries = [
+    { file: 'a.ts', source: bigA, options: triggerOpts },
+    { file: 'b.ts', source: bigB },
+  ];
+  const actual = await compileBatch(reentrantEntries, { concurrency: 2 });
+  assert.ok(disposePromise !== null);
+  await disposePromise;
+  assert.equal(actual.length, 2);
+  assert.equal(actual[0].code, expected[0].code);
+  assert.equal(actual[1].code, expected[1].code);
 });
