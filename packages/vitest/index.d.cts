@@ -18,16 +18,23 @@ declare namespace pulsecVitest {
     experimentalDecorators?: boolean;
     emitDecoratorMetadata?: boolean;
     disableEsbuild?: boolean;
+    disableBuiltinTransform?: boolean;
+    tsconfig?: boolean | string;
     maxCacheSize?: number;
   }
 
   export interface PulsecVitestPlugin {
     name: string;
     enforce: 'pre';
-    config(): { esbuild: false | { exclude: RegExp } } | undefined;
+    config(userConfig?: {
+      root?: string;
+      esbuild?: { exclude?: string | RegExp | Array<string | RegExp>; jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+      oxc?: { exclude?: string | RegExp | Array<string | RegExp>; jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
+    }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
     configResolved(config: {
-      esbuild?: { jsxImportSource?: string } | false;
-      oxc?: { jsx?: { importSource?: string } } | false;
+      root?: string;
+      esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+      oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
     }): void;
     transform(code: string, id: string): { code: string; map: SourceMapV3 | { mappings: '' } } | null;
   }

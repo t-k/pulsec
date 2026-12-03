@@ -28,3 +28,15 @@ const handle = register({ sourceMap: true });
 await import('./app.ts');
 handle.unregister();
 ```
+
+## Benchmarks (Node.js v24.14.0, Apple Silicon)
+
+Run `node packages/node/bench/bench-integrations.mjs --scale` to reproduce:
+
+| Workload | Node.js native | `@pulsec/node/register` | Speedup / Peak RSS delta |
+| --- | --- | --- | --- |
+| Transform-required TS (`enum` + parameter props, 40 mods) | 121.8 ms (96.0 MiB) (`--experimental-transform-types`) | 60.6 ms (49.8 MiB) | **2.01x faster**, -46.2 MiB |
+| Strip-only TS (40 mods) | 97.3 ms (74.3 MiB) | 66.5 ms (49.3 MiB) | **1.46x faster**, -25.1 MiB |
+| Strip-only TS (500 mods) | 177.4 ms (103.6 MiB) | 114.9 ms (59.7 MiB) | **1.54x faster**, -43.8 MiB |
+| Strip-only TS (1,000 mods) | 245.7 ms (113.3 MiB) | 172.8 ms (73.1 MiB) | **1.42x faster**, -40.2 MiB |
+| Strip-only TS (5,000 mods, single dir) | 794.2 ms (185.6 MiB) | 5,114 ms (332.7 MiB) | 0.16x time, +147.1 MiB RSS |

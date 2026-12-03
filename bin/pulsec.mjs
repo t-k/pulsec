@@ -4,6 +4,10 @@ import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { compile, emitDeclaration } from '../src/compiler.mjs';
 
+if (process.argv[2] === 'dts') {
+  process.argv.splice(2, 1);
+  await import('./pulsec-dts.mjs');
+} else {
 try {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
@@ -21,7 +25,12 @@ try {
     },
   });
   if (values.help) {
-    console.log('Usage: pulsec [--dts] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->');
+    console.log(
+      'Usage:\n' +
+      '  pulsec [--dts] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
+      '  pulsec dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
+      '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
+    );
   } else {
     if (positionals.length !== 1) throw new Error('Expected one source filename or - for stdin');
     const [input] = positionals;
@@ -54,4 +63,5 @@ try {
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
+}
 }

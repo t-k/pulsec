@@ -162,3 +162,227 @@ test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vite switches natively between esbuild (Vite 5-7) and OXC (Vite 8+ / Rolldown)', () => {
+  const plugin = pulsec();
+
+  // Vite 7 -> esbuild
+  const v7Cfg = plugin.config.call({ meta: { viteVersion: '7.2.0' } }, {});
+  assert.ok(v7Cfg && v7Cfg.esbuild && v7Cfg.esbuild.exclude instanceof RegExp);
+  assert.equal('oxc' in v7Cfg, false);
+
+  // Vite 8 -> oxc
+  const v8Cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, {});
+  assert.ok(v8Cfg && v8Cfg.oxc && v8Cfg.oxc.exclude instanceof RegExp);
+  assert.equal('esbuild' in v8Cfg, false);
+  assert.equal(v8Cfg.oxc.exclude.test('/app/src/index.ts'), true);
+  assert.equal(v8Cfg.oxc.exclude.test('/app/src/App.tsx'), false);
+
+  // Rolldown meta -> oxc
+  const rdCfg = plugin.config.call({ meta: { rolldownVersion: '1.0.0' } }, {});
+  assert.ok(rdCfg && rdCfg.oxc && rdCfg.oxc.exclude instanceof RegExp);
+
+  // UserConfig with oxc key -> oxc
+  const oxcUserCfg = plugin.config({ oxc: {} });
+  assert.ok(oxcUserCfg && oxcUserCfg.oxc && oxcUserCfg.oxc.exclude instanceof RegExp);
+
+  // disableBuiltinTransform: true on Vite 8 -> { oxc: false }
+  const disPlugin = pulsec({ disableBuiltinTransform: true });
+  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '8.1.0' } }, {}), { oxc: false });
+  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '6.3.0' } }, {}), { esbuild: false });
+});
+
+test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class fields, target, Vue SFC)', () => {
+  const fs = process.getBuiltinModule('node:fs');
+  const os = process.getBuiltinModule('node:os');
+  const path = process.getBuiltinModule('node:path');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-sem-'));
+  try {
+    // 1. NestJS-style experimentalDecorators + emitDecoratorMetadata
+    const nestDir = path.join(tmp, 'nest');
+    fs.mkdirSync(nestDir, { recursive: true });
+    fs.writeFileSync(path.join(nestDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { experimentalDecorators: true, emitDecoratorMetadata: true },
+    }));
+    const nestPlugin = pulsec();
+    nestPlugin.config({ root: nestDir });
+    const nestOut = nestPlugin.transform(
+      'function Injectable(): ClassDecorator { return () => {}; }\nclass Repo {}\n@Injectable()\nexport class Svc { constructor(public r: Repo) {} }\n',
+      path.join(nestDir, 'svc.ts'),
+    );
+    assert.ok(nestOut && nestOut.code.includes('design:paramtypes'));
+
+    // 2. jsx: "preserve" preserves JSX while stripping TS types
+    const preserveDir = path.join(tmp, 'preserve');
+    fs.mkdirSync(preserveDir, { recursive: true });
+    fs.writeFileSync(path.join(preserveDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'preserve' },
+    }));
+    const preservePlugin = pulsec();
+    preservePlugin.config({ root: preserveDir });
+    const preserveOut = preservePlugin.transform(
+      'export const Btn = (p: { label: string }) => <button>{p.label}</button>;\n',
+      path.join(preserveDir, 'Btn.tsx'),
+    );
+    assert.ok(preserveOut);
+    assert.match(preserveOut.code, /<button>\{p\.label\}<\/button>/);
+    assert.doesNotMatch(preserveOut.code, /label: string/);
+
+    // 3. SolidJS (jsx: "preserve" + jsxImportSource: "solid-js") delegates .tsx to Solid plugin
+    const solidDir = path.join(tmp, 'solid');
+    fs.mkdirSync(solidDir, { recursive: true });
+    fs.writeFileSync(path.join(solidDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'preserve', jsxImportSource: 'solid-js' },
+    }));
+    const solidPlugin = pulsec();
+    solidPlugin.config({ root: solidDir });
+    assert.equal(solidPlugin.transform('export const C = () => <div/>;\n', path.join(solidDir, 'C.tsx')), null);
+    assert.ok(solidPlugin.transform('export const n: number = 1;\n', path.join(solidDir, 'util.ts')));
+
+    // 4. Custom jsxFactory delegates .tsx
+    const customFactDir = path.join(tmp, 'custom-factory');
+    fs.mkdirSync(customFactDir, { recursive: true });
+    fs.writeFileSync(path.join(customFactDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'react', jsxFactory: 'h', jsxFragmentFactory: 'Fragment' },
+    }));
+    const customFactPlugin = pulsec();
+    customFactPlugin.config({ root: customFactDir });
+    assert.equal(customFactPlugin.transform('export const C = () => <div/>;\n', path.join(customFactDir, 'C.tsx')), null);
+
+    // 5. useDefineForClassFields: false delegates class files and keeps built-in transpiler active
+    const cfDir = path.join(tmp, 'class-fields');
+    fs.mkdirSync(cfDir, { recursive: true });
+    fs.writeFileSync(path.join(cfDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { useDefineForClassFields: false },
+    }));
+    const cfPlugin = pulsec();
+    assert.equal(cfPlugin.config({ root: cfDir }), undefined);
+    assert.equal(cfPlugin.transform('export class A { x = 1; }\n', path.join(cfDir, 'a.ts')), null);
+    assert.ok(cfPlugin.transform('export const x: number = 1;\n', path.join(cfDir, 'b.ts')));
+
+    // 6. Unsupported legacy target (es5) delegates cleanly; tsconfig: false disables auto-detection
+    const es5Dir = path.join(tmp, 'es5');
+    fs.mkdirSync(es5Dir, { recursive: true });
+    fs.writeFileSync(path.join(es5Dir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'es5' },
+    }));
+    const es5Plugin = pulsec();
+    assert.equal(es5Plugin.config({ root: es5Dir }), undefined);
+    assert.equal(es5Plugin.transform('export const x: number = 1;\n', path.join(es5Dir, 'a.ts')), null);
+
+    const noTcPlugin = pulsec({ tsconfig: false });
+    assert.ok(noTcPlugin.transform('export const x: number = 1;\n', path.join(es5Dir, 'a.ts')));
+
+    // 7. Vue SFC script query (?vue&type=script&lang.ts) transforms TS while raw .vue and style/custom blocks are skipped
+    const vuePlugin = pulsec();
+    assert.equal(vuePlugin.transform('<template><div/></template>', '/app/src/App.vue'), null);
+    assert.equal(vuePlugin.transform('.a { color: red; }', '/app/src/App.vue?vue&type=style&lang.ts'), null);
+    assert.equal(vuePlugin.transform('custom-block', '/app/src/App.vue?vue&type=custom&lang.ts'), null);
+    const vueScript = vuePlugin.transform(
+      'export const count: number = 1;\n',
+      '/app/src/App.vue?vue&type=script&setup=true&lang.ts',
+    );
+    assert.ok(vueScript && !vueScript.code.includes(': number') && vueScript.code.includes('count'));
+
+    // 8. Sol R1 regressions:
+    // 8a. Vite 8 with legacy esbuild config preserves esbuild translation; oxc: false is not overwritten.
+    const compatPlugin = pulsec();
+    const compatCfg = compatPlugin.config.call(
+      { meta: { viteVersion: '8.4.1' } },
+      { esbuild: { jsx: 'automatic', jsxImportSource: 'preact' } },
+    );
+    assert.ok(compatCfg && compatCfg.esbuild && compatCfg.esbuild.exclude instanceof RegExp);
+    assert.equal('oxc' in compatCfg, false);
+    assert.equal(compatPlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { oxc: false }), undefined);
+
+    // 8b. Nested child tsconfig with useDefineForClassFields: false keeps built-in transpiler active.
+    const parentDir = path.join(tmp, 'nested-cf');
+    const childDir = path.join(parentDir, 'sub');
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(path.join(parentDir, 'tsconfig.json'), '{}');
+    fs.writeFileSync(path.join(childDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { useDefineForClassFields: false },
+    }));
+    const nestedCfPlugin = pulsec();
+    assert.equal(nestedCfPlugin.config.call({ meta: { viteVersion: '8.0.0' } }, { root: parentDir }), undefined);
+    assert.equal(nestedCfPlugin.transform('export class Sub { x = 1; }\n', path.join(childDir, 'sub.ts')), null);
+
+    // 8c. Diamond extends array preserves right-hand precedence (`b.json` inherits `base.json` after `a.json`).
+    const diaDir = path.join(tmp, 'diamond');
+    fs.mkdirSync(diaDir, { recursive: true });
+    fs.writeFileSync(path.join(diaDir, 'base.json'), JSON.stringify({
+      compilerOptions: { target: 'es2022', jsx: 'react-jsx' },
+    }));
+    fs.writeFileSync(path.join(diaDir, 'a.json'), JSON.stringify({
+      extends: './base.json',
+      compilerOptions: { target: 'es5', jsx: 'react' },
+    }));
+    fs.writeFileSync(path.join(diaDir, 'b.json'), JSON.stringify({
+      extends: './base.json',
+    }));
+    fs.writeFileSync(path.join(diaDir, 'tsconfig.json'), JSON.stringify({
+      extends: ['./a.json', './b.json'],
+    }));
+    const diaPlugin = pulsec();
+    diaPlugin.config({ root: diaDir });
+    const diaOut = diaPlugin.transform('export const C = () => <div/>;\n', path.join(diaDir, 'C.tsx'));
+    assert.ok(diaOut && diaOut.code.includes('react/jsx-runtime'));
+
+    // 8d. Explicit tsconfig path overrides root tsconfig's Preact jsxImportSource.
+    const expDir = path.join(tmp, 'explicit-tc');
+    fs.mkdirSync(expDir, { recursive: true });
+    fs.writeFileSync(path.join(expDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'react-jsx', jsxImportSource: 'preact' },
+    }));
+    fs.writeFileSync(path.join(expDir, 'other.json'), JSON.stringify({
+      compilerOptions: { jsx: 'react-jsx', jsxImportSource: 'react' },
+    }));
+    const expPlugin = pulsec({ tsconfig: 'other.json' });
+    expPlugin.config({ root: expDir });
+    const expOut = expPlugin.transform('export const C = () => <div/>;\n', path.join(expDir, 'C.tsx'));
+    assert.ok(expOut && expOut.code.includes('react/jsx-runtime'));
+
+    // 8e. useDefineForClassFields: true on pre-ES2022 target delegates class files.
+    const pre22Dir = path.join(tmp, 'pre22-define');
+    fs.mkdirSync(pre22Dir, { recursive: true });
+    fs.writeFileSync(path.join(pre22Dir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'es2020', useDefineForClassFields: true },
+    }));
+    const pre22Plugin = pulsec();
+    assert.equal(pre22Plugin.config({ root: pre22Dir }), undefined);
+    assert.equal(pre22Plugin.transform('export class Base { x = 1; }\n', path.join(pre22Dir, 'base.ts')), null);
+
+    // 8f. jsx: "react-jsxdev" delegates .tsx so jsxDEV + source locations are preserved.
+    const devJsxDir = path.join(tmp, 'jsxdev');
+    fs.mkdirSync(devJsxDir, { recursive: true });
+    fs.writeFileSync(path.join(devJsxDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { jsx: 'react-jsxdev' },
+    }));
+    const devJsxPlugin = pulsec();
+    devJsxPlugin.config({ root: devJsxDir });
+    assert.equal(devJsxPlugin.transform('export const App = () => <div/>;\n', path.join(devJsxDir, 'App.tsx')), null);
+
+    // 9. Sol R2 regressions:
+    // 9a. disableBuiltinTransform: true on Vite 8 with legacy esbuild disables both oxc and esbuild.
+    const disBoth = pulsec({ disableBuiltinTransform: true });
+    assert.deepEqual(
+      disBoth.config.call({ meta: { viteVersion: '8.4.1' } }, { esbuild: { jsxImportSource: 'preact' } }),
+      { oxc: false, esbuild: false },
+    );
+
+    // 9b. Existing esbuild.exclude / oxc.exclude is preserved as an array rather than overwritten.
+    const mergePlugin = pulsec();
+    const mergedEsbuild = mergePlugin.config({ esbuild: { exclude: /vendor/ } });
+    assert.ok(Array.isArray(mergedEsbuild.esbuild.exclude) && mergedEsbuild.esbuild.exclude.length === 2);
+    const mergedOxc = mergePlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { oxc: { exclude: /vendor/ } });
+    assert.ok(Array.isArray(mergedOxc.oxc.exclude) && mergedOxc.oxc.exclude.length === 2);
+
+    // 9c. Relative root path resolves tsconfig properly, and .cts is never delegated to Vite 8 OXC.
+    const relRoot = path.relative(process.cwd(), cfDir);
+    const relPlugin = pulsec();
+    assert.equal(relPlugin.config({ root: relRoot }), undefined);
+    assert.ok(relPlugin.transform('export class CtsClass { x: number = 1; }\n', path.join(cfDir, 'mod.cts')));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

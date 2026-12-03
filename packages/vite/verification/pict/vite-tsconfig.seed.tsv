@@ -1,0 +1,9 @@
+ViteVersion	Plugin	TsconfigMode	FileKind	ExplicitJsx
+vite8	vite	default	ts_plain	none
+vite8	vite	solid_js	tsx	none
+vite8	vite	preact	tsx	none
+vite8	vite	nest_decorators	ts_class	none
+vite7	vite	legacy_class_fields	ts_class	none
+vite8	vitest	default	ts_plain	none
+vite7	vite	jsx_preserve	tsx	none
+rolldown	vite	default	vue_script_ts	none

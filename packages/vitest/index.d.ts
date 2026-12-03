@@ -26,12 +26,16 @@ export interface PulsecVitestOptions {
   /** Emit design-time decorator metadata. */
   emitDecoratorMetadata?: boolean;
   /**
-   * Controls Vite's built-in `esbuild` transform:
-   * - `undefined` (default): excludes TS/TSX/JSX from esbuild.
-   * - `true`: sets `esbuild: false`.
-   * - `false`: leaves `esbuild` untouched.
+   * Controls Vite's built-in transpiler (`esbuild` on Vite 5-7, `oxc` on Vite 8+):
+   * - `undefined` (default): excludes TS from the built-in transpiler.
+   * - `true`: sets `esbuild: false` (Vite 5-7) or `oxc: false` (Vite 8+).
+   * - `false`: leaves `esbuild`/`oxc` untouched.
    */
   disableEsbuild?: boolean;
+  /** Alias for `disableEsbuild` covering both Vite 5-7 (`esbuild`) and Vite 8+ (`oxc`). */
+  disableBuiltinTransform?: boolean;
+  /** Automatically read `tsconfig.json` for semantic compatibility (default: `true`; pass `false` or a path). */
+  tsconfig?: boolean | string;
   /** Maximum number of entries in the in-memory LRU transform cache (default: `1024`). */
   maxCacheSize?: number;
 }
@@ -39,7 +43,16 @@ export interface PulsecVitestOptions {
 export interface PulsecVitestPlugin {
   name: string;
   enforce: 'pre';
-  config(): { esbuild: false | { exclude: RegExp } } | undefined;
+  config(userConfig?: {
+    root?: string;
+    esbuild?: { exclude?: string | RegExp | Array<string | RegExp>; jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+    oxc?: { exclude?: string | RegExp | Array<string | RegExp>; jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
+  }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
+  configResolved(config: {
+    root?: string;
+    esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+    oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
+  }): void;
   transform(code: string, id: string): { code: string; map: SourceMapV3 | { mappings: '' } } | null;
 }
 

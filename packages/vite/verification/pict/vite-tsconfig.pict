@@ -1,0 +1,7 @@
+ViteVersion: vite7, vite8, rolldown
+Plugin: vite, vitest
+TsconfigMode: default, nest_decorators, jsx_preserve, solid_js, preact, custom_factory, legacy_class_fields, target_es5, disabled
+FileKind: ts_plain, ts_class, tsx, vue_script_ts
+ExplicitJsx: none, automatic, preserve
+
+IF [TsconfigMode] = "disabled" THEN [ExplicitJsx] = "none";

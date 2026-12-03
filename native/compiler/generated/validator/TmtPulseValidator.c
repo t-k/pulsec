@@ -888,6 +888,199 @@ TmtPulseValidator_read_plan(TmtPulseValidator_tape input, uint32_t start)
   }
 }
 
+bool TmtPulseValidator_is_whitespace(uint8_t b)
+{
+  return b == 32U || b == 9U || b == 10U || b == 13U;
+}
+
+bool TmtPulseValidator_is_line_break(uint8_t b)
+{
+  return b == 10U || b == 13U;
+}
+
+uint32_t
+TmtPulseValidator_skip_trivia_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+)
+{
+  uint32_t cursor = start;
+  bool scanning = true;
+  while (true)
+  {
+    bool __anf10 = scanning;
+    uint32_t __anf00 = cursor;
+    if (!(__anf10 && __anf00 < limit))
+      break;
+    uint32_t at = cursor;
+    uint8_t b = source[(size_t)at];
+    if (TmtPulseValidator_is_whitespace(b))
+    {
+      uint32_t next = at + 1U;
+      cursor = next;
+    }
+    else if (b == 47U && at + 1U < limit)
+    {
+      uint8_t b1 = source[(size_t)(at + 1U)];
+      if (b1 == 47U)
+      {
+        uint32_t body = at + 2U;
+        uint32_t c = body;
+        bool in_line = true;
+        while (true)
+        {
+          bool __anf1 = in_line;
+          uint32_t __anf0 = c;
+          if (!(__anf1 && __anf0 < limit))
+            break;
+          uint32_t p = c;
+          uint8_t ch = source[(size_t)p];
+          if (TmtPulseValidator_is_line_break(ch))
+            in_line = false;
+          else
+            c = p + 1U;
+        }
+        uint32_t q = c;
+        bool ok_end;
+        if (q == size)
+          ok_end = true;
+        else
+        {
+          uint8_t ch = source[(size_t)q];
+          ok_end = TmtPulseValidator_is_line_break(ch);
+        }
+        if (ok_end)
+          cursor = q;
+        else
+          scanning = false;
+      }
+      else if (b1 == 42U && limit - at >= 4U)
+      {
+        uint32_t body = at + 2U;
+        uint32_t c = body;
+        bool found = false;
+        bool searching = true;
+        while (true)
+        {
+          bool __anf1 = searching;
+          uint32_t __anf0 = c;
+          if (!(__anf1 && limit - __anf0 >= 2U))
+            break;
+          uint32_t p = c;
+          uint8_t c0 = source[(size_t)p];
+          uint8_t c1 = source[(size_t)(p + 1U)];
+          if (c0 == 42U && c1 == 47U)
+          {
+            found = true;
+            searching = false;
+          }
+          else
+            c = p + 1U;
+        }
+        bool __anf0 = found;
+        if (__anf0)
+        {
+          uint32_t __anf01 = c;
+          uint32_t q = __anf01 + 2U;
+          cursor = q;
+        }
+        else
+          scanning = false;
+      }
+      else
+        scanning = false;
+    }
+    else
+      scanning = false;
+  }
+  return cursor;
+}
+
+bool
+TmtPulseValidator_check_kw_export(uint8_t *source, uint32_t size, uint32_t at, uint32_t limit)
+{
+  KRML_MAYBE_UNUSED_VAR(size);
+  if (limit - at <= 5U)
+    return false;
+  else
+  {
+    uint8_t b0 = source[(size_t)at];
+    uint8_t b1 = source[(size_t)(at + 1U)];
+    uint8_t b2 = source[(size_t)(at + 2U)];
+    uint8_t b3 = source[(size_t)(at + 3U)];
+    uint8_t b4 = source[(size_t)(at + 4U)];
+    uint8_t b5 = source[(size_t)(at + 5U)];
+    return b0 == 101U && b1 == 120U && b2 == 112U && b3 == 111U && b4 == 114U && b5 == 116U;
+  }
+}
+
+bool
+TmtPulseValidator_check_kw_const(uint8_t *source, uint32_t size, uint32_t at, uint32_t limit)
+{
+  KRML_MAYBE_UNUSED_VAR(size);
+  if (limit - at <= 4U)
+    return false;
+  else
+  {
+    uint8_t b0 = source[(size_t)at];
+    uint8_t b1 = source[(size_t)(at + 1U)];
+    uint8_t b2 = source[(size_t)(at + 2U)];
+    uint8_t b3 = source[(size_t)(at + 3U)];
+    uint8_t b4 = source[(size_t)(at + 4U)];
+    return b0 == 99U && b1 == 111U && b2 == 110U && b3 == 115U && b4 == 116U;
+  }
+}
+
+bool TmtPulseValidator_is_ident_start(uint8_t b)
+{
+  return b >= 65U && b <= 90U || b >= 97U && b <= 122U || b == 36U || b == 95U;
+}
+
+bool TmtPulseValidator_is_ident_part(uint8_t b)
+{
+  return TmtPulseValidator_is_ident_start(b) || b >= 48U && b <= 57U;
+}
+
+uint32_t
+TmtPulseValidator_scan_ident_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+)
+{
+  KRML_MAYBE_UNUSED_VAR(size);
+  if (start < limit)
+  {
+    uint8_t b0 = source[(size_t)start];
+    if (TmtPulseValidator_is_ident_start(b0))
+    {
+      uint32_t cursor = start + 1U;
+      bool scanning = true;
+      while (true)
+      {
+        bool __anf1 = scanning;
+        uint32_t __anf0 = cursor;
+        if (!(__anf1 && __anf0 < limit))
+          break;
+        uint32_t at = cursor;
+        uint8_t b = source[(size_t)at];
+        if (TmtPulseValidator_is_ident_part(b))
+          cursor = at + 1U;
+        else
+          scanning = false;
+      }
+      return cursor;
+    }
+    else
+      return start;
+  }
+  else
+    return start;
+}
+
 bool
 TmtPulseValidator_check_primitive_ts_type(
   uint8_t *source,
@@ -1006,6 +1199,348 @@ TmtPulseValidator_check_type_annotation(
     return false;
 }
 
+bool
+TmtPulseValidator_check_optional_annotation(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t s_first,
+  uint32_t s_last,
+  uint32_t after_prev,
+  uint32_t a0,
+  uint32_t a1
+)
+{
+  if (a0 == 0U && a1 == 0U)
+    return true;
+  else if (after_prev <= a0 && a0 < a1 && a1 <= s_last)
+  {
+    uint32_t t_end = TmtPulseValidator_skip_trivia_checked(source, size, after_prev, a0);
+    if (t_end == a0)
+      return TmtPulseValidator_check_type_annotation(source, size, s_first, s_last, a0, a1);
+    else
+      return false;
+  }
+  else
+    return false;
+}
+
+bool TmtPulseValidator_is_digit(uint8_t b)
+{
+  return b >= 48U && b <= 57U;
+}
+
+uint32_t
+TmtPulseValidator_scan_atom_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+)
+{
+  if (start < limit)
+  {
+    uint8_t b0 = source[(size_t)start];
+    if (TmtPulseValidator_is_digit(b0))
+    {
+      if (b0 == 48U)
+        return start + 1U;
+      else
+      {
+        uint32_t cursor = start + 1U;
+        bool scanning = true;
+        while (true)
+        {
+          bool __anf1 = scanning;
+          uint32_t __anf0 = cursor;
+          if (!(__anf1 && __anf0 < limit))
+            break;
+          uint32_t at = cursor;
+          uint8_t b = source[(size_t)at];
+          if (TmtPulseValidator_is_digit(b))
+            cursor = at + 1U;
+          else
+            scanning = false;
+        }
+        return cursor;
+      }
+    }
+    else
+      return TmtPulseValidator_scan_ident_checked(source, size, start, limit);
+  }
+  else
+    return start;
+}
+
+bool
+TmtPulseValidator_check_decl_tail(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t expr_end,
+  uint32_t s_last
+)
+{
+  uint32_t semi = TmtPulseValidator_skip_trivia_checked(source, size, expr_end, s_last);
+  if (semi == s_last)
+    return s_last == size;
+  else
+  {
+    uint8_t ch = source[(size_t)semi];
+    if (ch == 59U)
+    {
+      uint32_t after = TmtPulseValidator_skip_trivia_checked(source, size, semi + 1U, s_last);
+      return after == s_last;
+    }
+    else
+      return false;
+  }
+}
+
+bool
+TmtPulseValidator_check_decl_rhs(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t rhs_start,
+  uint32_t s_last
+)
+{
+  uint32_t a0 = TmtPulseValidator_skip_trivia_checked(source, size, rhs_start, s_last);
+  uint32_t a1 = TmtPulseValidator_scan_atom_checked(source, size, a0, s_last);
+  if (!(a0 < a1))
+    return false;
+  else
+  {
+    bool direct_ok = TmtPulseValidator_check_decl_tail(source, size, a1, s_last);
+    if (direct_ok)
+      return true;
+    else
+    {
+      uint32_t op0 = TmtPulseValidator_skip_trivia_checked(source, size, a1, s_last);
+      if (!(op0 < s_last))
+        return false;
+      else
+      {
+        uint8_t ch0 = source[(size_t)op0];
+        if (ch0 != 60U && ch0 != 62U)
+          return false;
+        else
+        {
+          uint32_t next1 = op0 + 1U;
+          bool has_eq;
+          if (next1 < s_last)
+          {
+            uint8_t ch1 = source[(size_t)next1];
+            has_eq = ch1 == 61U;
+          }
+          else
+            has_eq = false;
+          uint32_t op1 = has_eq ? op0 + 2U : next1;
+          uint32_t b0 = TmtPulseValidator_skip_trivia_checked(source, size, op1, s_last);
+          uint32_t b1 = TmtPulseValidator_scan_atom_checked(source, size, b0, s_last);
+          if (b0 < b1)
+            return TmtPulseValidator_check_decl_tail(source, size, b1, s_last);
+          else
+            return false;
+        }
+      }
+    }
+  }
+}
+
+bool
+TmtPulseValidator_check_no_line_break(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last
+)
+{
+  KRML_MAYBE_UNUSED_VAR(size);
+  uint32_t cursor = first;
+  bool ok = true;
+  while (true)
+  {
+    bool __anf1 = ok;
+    uint32_t __anf0 = cursor;
+    if (!(__anf1 && __anf0 < last))
+      break;
+    uint32_t at = cursor;
+    uint8_t b = source[(size_t)at];
+    if (TmtPulseValidator_is_line_break(b))
+      ok = false;
+    else
+      cursor = at + 1U;
+  }
+  return ok;
+}
+
+bool
+TmtPulseValidator_check_decl_context(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last,
+  uint32_t b0,
+  uint32_t b1,
+  uint32_t p0,
+  uint32_t p1,
+  uint32_t r0,
+  uint32_t r1
+)
+{
+  uint32_t kw_exp = TmtPulseValidator_skip_trivia_checked(source, size, first, last);
+  bool has_exp = TmtPulseValidator_check_kw_export(source, size, kw_exp, last);
+  if (!has_exp)
+    return false;
+  else
+  {
+    uint32_t after_exp = kw_exp + 6U;
+    uint32_t kw_const = TmtPulseValidator_skip_trivia_checked(source, size, after_exp, last);
+    bool has_const = TmtPulseValidator_check_kw_const(source, size, kw_const, last);
+    if (!(after_exp < kw_const && has_const))
+      return false;
+    else
+    {
+      uint32_t after_const = kw_const + 5U;
+      uint32_t id0 = TmtPulseValidator_skip_trivia_checked(source, size, after_const, last);
+      uint32_t id1 = TmtPulseValidator_scan_ident_checked(source, size, id0, last);
+      if (!(after_const < id0 && id0 < id1))
+        return false;
+      else
+      {
+        bool
+        b_ok = TmtPulseValidator_check_optional_annotation(source, size, first, last, id1, b0, b1);
+        if (!b_ok)
+          return false;
+        else
+        {
+          uint32_t after_b = b0 == 0U && b1 == 0U ? id1 : b1;
+          uint32_t eq_pos = TmtPulseValidator_skip_trivia_checked(source, size, after_b, last);
+          if (!(eq_pos < last))
+            return false;
+          else
+          {
+            uint8_t eq_b = source[(size_t)eq_pos];
+            if (eq_b != 61U)
+              return false;
+            else
+            {
+              bool plain_ok;
+              if (p0 == 0U && p1 == 0U && r0 == 0U && r1 == 0U)
+                plain_ok = TmtPulseValidator_check_decl_rhs(source, size, eq_pos + 1U, last);
+              else
+                plain_ok = false;
+              if (plain_ok)
+                return true;
+              else
+              {
+                uint32_t
+                open_p = TmtPulseValidator_skip_trivia_checked(source, size, eq_pos + 1U, last);
+                if (!(open_p < last))
+                  return false;
+                else
+                {
+                  uint8_t op_b = source[(size_t)open_p];
+                  if (op_b != 40U)
+                    return false;
+                  else
+                  {
+                    uint32_t
+                    param0 = TmtPulseValidator_skip_trivia_checked(source, size, open_p + 1U, last);
+                    uint32_t
+                    param1 = TmtPulseValidator_scan_ident_checked(source, size, param0, last);
+                    if (!(param0 < param1))
+                      return false;
+                    else
+                    {
+                      bool
+                      p_ok =
+                        TmtPulseValidator_check_optional_annotation(source,
+                          size,
+                          first,
+                          last,
+                          param1,
+                          p0,
+                          p1);
+                      if (!p_ok)
+                        return false;
+                      else
+                      {
+                        uint32_t after_p = p0 == 0U && p1 == 0U ? param1 : p1;
+                        uint32_t
+                        close_p = TmtPulseValidator_skip_trivia_checked(source, size, after_p, last);
+                        if (!(close_p < last))
+                          return false;
+                        else
+                        {
+                          uint8_t cp_b = source[(size_t)close_p];
+                          if (cp_b != 41U)
+                            return false;
+                          else
+                          {
+                            bool
+                            r_ok =
+                              TmtPulseValidator_check_optional_annotation(source,
+                                size,
+                                first,
+                                last,
+                                close_p + 1U,
+                                r0,
+                                r1);
+                            if (!r_ok)
+                              return false;
+                            else
+                            {
+                              uint32_t after_r = r0 == 0U && r1 == 0U ? close_p + 1U : r1;
+                              uint32_t
+                              arrow_pos =
+                                TmtPulseValidator_skip_trivia_checked(source,
+                                  size,
+                                  after_r,
+                                  last);
+                              if (last - arrow_pos <= 1U)
+                                return false;
+                              else
+                              {
+                                uint8_t a0 = source[(size_t)arrow_pos];
+                                uint8_t a1 = source[(size_t)(arrow_pos + 1U)];
+                                if (a0 == 61U && a1 == 62U)
+                                {
+                                  bool
+                                  no_nl =
+                                    TmtPulseValidator_check_no_line_break(source,
+                                      size,
+                                      close_p + 1U,
+                                      arrow_pos);
+                                  bool rhs_ok;
+                                  if (no_nl)
+                                    rhs_ok =
+                                      TmtPulseValidator_check_decl_rhs(source,
+                                        size,
+                                        arrow_pos + 2U,
+                                        last);
+                                  else
+                                    rhs_ok = false;
+                                  return no_nl && rhs_ok;
+                                }
+                                else
+                                  return false;
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 bool TmtPulseValidator_in_span_u32(uint32_t at, uint32_t first, uint32_t last)
 {
   return first <= at && at < last;
@@ -1027,11 +1562,6 @@ TmtPulseValidator_in_three_spans_u32(
       TmtPulseValidator_in_span_u32(at,
         r0,
         r1);
-}
-
-bool TmtPulseValidator_is_line_break(uint8_t b)
-{
-  return b == 10U || b == 13U;
 }
 
 uint8_t TmtPulseValidator_expected_erased_byte(uint8_t s, bool erased)
@@ -1094,10 +1624,19 @@ TmtPulseValidator_check_plan_slice(
   uint32_t r1
 )
 {
-  bool ann_b = TmtPulseValidator_check_type_annotation(source, size, first, last, b0, b1);
-  bool ann_p = TmtPulseValidator_check_type_annotation(source, size, first, last, p0, p1);
-  bool ann_r = TmtPulseValidator_check_type_annotation(source, size, first, last, r0, r1);
-  if (ann_b && ann_p && ann_r)
+  bool
+  ctx_ok =
+    TmtPulseValidator_check_decl_context(source,
+      size,
+      first,
+      last,
+      b0,
+      b1,
+      p0,
+      p1,
+      r0,
+      r1);
+  if (ctx_ok)
     return
       TmtPulseValidator_check_erasure_slice(source,
         output,
@@ -1187,20 +1726,26 @@ TmtPulseValidator_validate_erased_module(
         bool __anf01 = mismatch;
         if (!__anf01 && out_size == size)
         {
-          bool
-          tail_ok =
-            TmtPulseValidator_check_erasure_slice(input.source,
-              output,
-              size,
-              at,
-              size,
-              0U,
-              0U,
-              0U,
-              0U,
-              0U,
-              0U);
-          return tail_ok ? TmtPulseValidator_status_certified : TmtPulseValidator_status_rejected;
+          uint32_t tail_triv = TmtPulseValidator_skip_trivia_checked(input.source, size, at, size);
+          bool tail_ok;
+          if (tail_triv == size)
+            tail_ok =
+              TmtPulseValidator_check_erasure_slice(input.source,
+                output,
+                size,
+                at,
+                size,
+                0U,
+                0U,
+                0U,
+                0U,
+                0U,
+                0U);
+          else
+            tail_ok = false;
+          return
+            tail_triv == size && tail_ok ? TmtPulseValidator_status_certified
+                                         : TmtPulseValidator_status_rejected;
         }
         else
           return TmtPulseValidator_status_rejected;

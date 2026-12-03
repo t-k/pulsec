@@ -313,3 +313,37 @@ test('fast-strip soundness regressions: CR line comments, interface mapped types
   assert.equal(rMix.details.engine, 'native-fast-strip');
   assert.equal(rMix.diagnostics.length, 0);
 });
+
+test('F*/Pulse validator syntactic-context proof excludes non-annotation `: number` in object literals', () => {
+  // Object literal `{ a: number }` must never have `: number` erased or certified as a type annotation.
+  const objSrc = 'const a = 1;\nconst number = 2;\nexport const x = { a: number };\n';
+  const objCompiled = compile(objSrc, { file: 'obj.mts', certify: true });
+  assert.equal(objCompiled.diagnostics.length, 0);
+  assert.match(objCompiled.code, /\{\s*a:\s*number\s*\}/);
+  assert.equal(objCompiled.certification, 'unsupported');
+  assert.equal(verifyErasure(objSrc, objSrc.replace(': number', '        ')), 'unsupported');
+
+  const singleObj = 'export const x = { a: number };\n';
+  assert.equal(verifyErasure(singleObj, singleObj.replace(': number', '        ')), 'unsupported');
+
+  // Template literal containing a fake declaration must never be certified even if split at slice boundaries.
+  const tplSrc = 'export const s = `\nexport const x: number = 1;\n`;\n';
+  assert.equal(verifyErasure(tplSrc, tplSrc.replace(': number', '        ')), 'unsupported');
+
+  // Newline before `=>` is a JS syntax error and must never be certified.
+  const nlArrow = 'export const f = (x: number)\n=> x;\n';
+  assert.equal(verifyErasure(nlArrow, nlArrow.replace(': number', '        ')), 'unsupported');
+
+  // Plain comparison and unannotated arrow declarations remain certified under full RHS syntax proof.
+  const cmpSrc = 'export const ok: boolean = a <= 10;\nexport const f = (x) => x < 5;\n';
+  const cmpRes = compile(cmpSrc, { file: 'cmp.mts', certify: true });
+  assert.equal(cmpRes.certification, 'certified');
+  assert.equal(verifyErasure(cmpSrc, cmpRes.code), 'certified');
+
+  // Comments between declaration tokens and annotations are still certified in genuine annotation positions.
+  const commented = '/* lead */ export /* a */ const /* b */ f /* c */ : number = /* d */ (/* e */ x /* f */ : string /* g */) /* h */ : boolean /* i */ => x;\n';
+  const cRes = compile(commented, { file: 'ctx.mts', certify: true });
+  assert.equal(cRes.certification, 'certified');
+  assert.equal(verifyErasure(commented, cRes.code), 'certified');
+  assert.equal(verifyErasure(commented, commented), 'rejected');
+});

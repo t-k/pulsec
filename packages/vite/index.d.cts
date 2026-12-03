@@ -18,6 +18,8 @@ declare namespace pulsec {
     include?: FilterPattern;
     exclude?: FilterPattern;
     disableEsbuild?: boolean;
+    disableBuiltinTransform?: boolean;
+    tsconfig?: boolean | string;
     maxCacheSize?: number;
   }
 
@@ -31,6 +33,7 @@ declare namespace pulsec {
     shouldTransform(id: string): string | null;
     setSourceMap(enabled: boolean): void;
     setDelegateJsx(enabled: boolean): void;
+    setProjectRoot(rootDir: string): void;
     readonly stats: { hits: number; misses: number; skipped: number };
     clearCache(): void;
   }
@@ -38,12 +41,17 @@ declare namespace pulsec {
   export interface PulsecVitePlugin {
     name: string;
     enforce: 'pre';
-    config(): { esbuild: false | { exclude: RegExp } } | undefined;
+    config(userConfig?: {
+      root?: string;
+      esbuild?: { exclude?: string | RegExp | Array<string | RegExp>; jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+      oxc?: { exclude?: string | RegExp | Array<string | RegExp>; jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
+    }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
     configResolved(config: {
+      root?: string;
       command?: string;
       build?: { sourcemap?: boolean | string };
-      esbuild?: { jsxImportSource?: string } | false;
-      oxc?: { jsx?: { importSource?: string } } | false;
+      esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+      oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
     }): void;
     transform(code: string, id: string): PulsecTransformResult | null;
   }

@@ -26,12 +26,20 @@ export interface PulsecViteOptions {
   /** Optional exclude filter. */
   exclude?: FilterPattern;
   /**
-   * Controls how Vite's built-in `esbuild` transform is configured:
-   * - `undefined` (default): excludes TS/TSX/JSX from esbuild while preserving chunk `build.target`/minify.
-   * - `true`: sets `esbuild: false`.
-   * - `false`: leaves `esbuild` untouched.
+   * Controls how Vite's built-in transpiler (`esbuild` on Vite 5-7, `oxc` on Vite 8+) is configured:
+   * - `undefined` (default): excludes TS (and TSX/JSX when `jsx` is pinned) from the built-in transpiler.
+   * - `true`: sets `esbuild: false` (Vite 5-7) or `oxc: false` (Vite 8+).
+   * - `false`: leaves `esbuild`/`oxc` untouched.
    */
   disableEsbuild?: boolean;
+  /** Alias for `disableEsbuild` covering both Vite 5-7 (`esbuild`) and Vite 8+ (`oxc`). */
+  disableBuiltinTransform?: boolean;
+  /**
+   * Automatically read `tsconfig.json` (`extends` chain included) to align `jsx`, `jsxImportSource`,
+   * `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`, `emitDecoratorMetadata`,
+   * `useDefineForClassFields`, and `target` (default: `true`; pass `false` to disable or a file path).
+   */
+  tsconfig?: boolean | string;
   /** Maximum number of entries in the in-memory LRU transform cache (default: `512`, `0` disables). */
   maxCacheSize?: number;
 }
@@ -46,6 +54,7 @@ export interface PulsecTransformEngine {
   shouldTransform(id: string): string | null;
   setSourceMap(enabled: boolean): void;
   setDelegateJsx(enabled: boolean): void;
+  setProjectRoot(rootDir: string): void;
   readonly stats: { hits: number; misses: number; skipped: number };
   clearCache(): void;
 }
@@ -53,12 +62,17 @@ export interface PulsecTransformEngine {
 export interface PulsecVitePlugin {
   name: string;
   enforce: 'pre';
-  config(): { esbuild: false | { exclude: RegExp } } | undefined;
+  config(userConfig?: {
+    root?: string;
+    esbuild?: { exclude?: string | RegExp | Array<string | RegExp>; jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+    oxc?: { exclude?: string | RegExp | Array<string | RegExp>; jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
+  }): { esbuild?: false | { exclude: string | RegExp | Array<string | RegExp> }; oxc?: false | { exclude: string | RegExp | Array<string | RegExp> } } | undefined;
   configResolved(config: {
+    root?: string;
     command?: string;
     build?: { sourcemap?: boolean | string };
-    esbuild?: { jsxImportSource?: string } | false;
-    oxc?: { jsx?: { importSource?: string } } | false;
+    esbuild?: { jsxImportSource?: string; jsxFactory?: string; jsxFragment?: string } | false;
+    oxc?: { jsx?: { importSource?: string; pragma?: string; pragmaFrag?: string } } | false;
   }): void;
   transform(code: string, id: string): PulsecTransformResult | null;
 }

@@ -1,6 +1,6 @@
 {
   "name": "pulsec",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with a formally verified F*/Pulse core parser.",
   "keywords": [
     "typescript",
@@ -36,8 +36,7 @@
     "packages/*"
   ],
   "bin": {
-    "pulsec": "bin/pulsec.mjs",
-    "pulsec-dts": "bin/pulsec-dts.mjs"
+    "pulsec": "bin/pulsec.mjs"
   },
   "main": "./src/compiler.cjs",
   "module": "./src/compiler.mjs",

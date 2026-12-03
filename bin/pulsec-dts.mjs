@@ -87,8 +87,8 @@ try {
   if (values.help) {
     console.log(
       'Usage:\n' +
-      '  pulsec-dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
-      '  pulsec-dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
+      '  pulsec dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
+      '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
     );
     process.exit(0);
   }

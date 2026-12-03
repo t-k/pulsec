@@ -135,24 +135,101 @@ if (compRequire) {
   } catch {}
 }
 
-// Node.js loader startup + execution benchmark
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-bench-'));
-try {
-  fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ type: 'module' }));
+function supportsNodeFlag(flag) {
+  try {
+    execFileSync(process.execPath, [flag, '--no-warnings', '-e', '0'], { stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function measureSubprocess(label, rounds, cmd, args) {
+  // warmup
+  execFileSync(cmd, args, { stdio: 'pipe', encoding: 'utf8' });
+  const times = [];
+  const rssList = [];
+  for (let i = 0; i < rounds; i++) {
+    const t0 = performance.now();
+    const out = execFileSync(cmd, args, { stdio: 'pipe', encoding: 'utf8' });
+    times.push(performance.now() - t0);
+    const m = out.match(/__RSS__:(\d+)/);
+    if (m) rssList.push(Number(m[1]) / 1024); // KiB -> MiB
+  }
+  const medMs = median(times);
+  const medRss = rssList.length > 0 ? median(rssList) : NaN;
+  const rssStr = Number.isFinite(medRss) ? ` | Peak RSS ${medRss.toFixed(1).padStart(6)} MiB` : '';
+  console.log(`${label.padEnd(48)} ${medMs.toFixed(2).padStart(8)} ms${rssStr}`);
+  return { ms: medMs, rssMiB: medRss };
+}
+
+function makeTransformableModule(i) {
+  return (
+    `export interface Config${i} { id: number; tags: string[]; }\n` +
+    `export enum State${i} { Idle = 0, Active = 1 }\n` +
+    `export class Service${i} {\n` +
+    `  constructor(public cfg: Config${i}, private state: State${i} = State${i}.Idle) {}\n` +
+    `  compute(x: number, y: number): number { return (x + y) * this.cfg.id + this.state; }\n` +
+    `}\n`
+  );
+}
+
+function makeStripOnlyModule(i) {
+  return (
+    `export interface Config${i} { id: number; tags: string[]; }\n` +
+    `export type State${i} = 0 | 1;\n` +
+    `export class Service${i} {\n` +
+    `  cfg: Config${i};\n` +
+    `  state: State${i};\n` +
+    `  constructor(cfg: Config${i}, state: State${i} = 0) { this.cfg = cfg; this.state = state; }\n` +
+    `  compute(x: number, y: number): number { return (x + y) * this.cfg.id + this.state; }\n` +
+    `}\n`
+  );
+}
+
+function writeModuleGraph(dir, count, stripOnly) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
   const files = [];
-  for (let i = 0; i < 40; i++) {
-    const f = path.join(tmp, `m${i}.ts`);
-    fs.writeFileSync(f, samples[i].code);
+  for (let i = 0; i < count; i++) {
+    const f = path.join(dir, `m${i}.ts`);
+    fs.writeFileSync(f, stripOnly ? makeStripOnlyModule(i) : makeTransformableModule(i));
     files.push(f);
   }
-  const entry = path.join(tmp, 'entry.ts');
+  const entry = path.join(dir, 'entry.ts');
+  const imports = files.map((_, i) =>
+    stripOnly
+      ? `import { Service${i} } from "./m${i}.ts";`
+      : `import { Service${i}, State${i} } from "./m${i}.ts";`,
+  ).join('\n');
+  const exprs = files.map((_, i) =>
+    stripOnly
+      ? `new Service${i}({ id: ${i + 1}, tags: [] }, 1).compute(1, 2)`
+      : `new Service${i}({ id: ${i + 1}, tags: [] }, State${i}.Active).compute(1, 2)`,
+  ).join(' +\n  ');
   fs.writeFileSync(
     entry,
-    files.map((_, i) => `import { Service${i}, State${i} } from "./m${i}.ts";`).join('\n') +
-    '\nconst total: number = ' +
-    files.map((_, i) => `new Service${i}({ id: ${i + 1}, tags: [] }, State${i}.Active).compute(1, 2)`).join(' + ') +
-    ';\nif (total <= 0) throw new Error("bad");\n',
+    `${imports}\nconst total: number =\n  ${exprs};\nif (total <= 0) throw new Error("bad");\nconsole.log("__RSS__:" + process.resourceUsage().maxRSS);\n`,
   );
+  return { files, entry };
+}
+
+// Node.js loader startup + execution + Peak RSS benchmark
+const scaleMode = process.argv.includes('--scale');
+const modulesArgIdx = process.argv.indexOf('--modules');
+const moduleCounts = modulesArgIdx >= 0
+  ? process.argv[modulesArgIdx + 1].split(',').map(Number).filter(n => Number.isInteger(n) && n > 0)
+  : (scaleMode ? [40, 500, 1000, 5000] : [40]);
+
+const hasTransformTypesFlag = supportsNodeFlag('--experimental-transform-types');
+const tsxBin = competitorsDir ? path.join(path.resolve(competitorsDir), 'node_modules/.bin/tsx') : null;
+const hasTsx = Boolean(tsxBin && fs.existsSync(tsxBin));
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-bench-'));
+try {
+  // 1. Transform-required modules (enum + parameter properties) at 40 modules
+  const txDir = path.join(tmp, 'transform-40');
+  const { files, entry } = writeModuleGraph(txDir, 40, false);
 
   const nodeCache = new LoaderFsCache();
   benchSync('@pulsec/node transformFile (40 disk files cold)', 5, () => {
@@ -164,22 +241,32 @@ try {
     for (const f of files) transformFile(f, { format: 'module' }, nodeCache);
   });
 
-  const pulsecNodeMs = benchSync('node --import @pulsec/node/register (40 mods)', 5, () => {
-    execFileSync(process.execPath, ['--import', registerUrl, entry], { stdio: 'pipe' });
-  });
+  console.log(`\n=== @pulsec/node Startup & Peak RSS (Transform-required TS: enum + param props, 40 mods, ${process.version}) ===`);
+  const pulsecTx = measureSubprocess('node --import @pulsec/node/register (40 mods)', 5, process.execPath, ['--import', registerUrl, entry]);
+  if (hasTransformTypesFlag) {
+    const nodeTx = measureSubprocess('node --experimental-transform-types (40 mods)', 5, process.execPath, ['--experimental-transform-types', '--no-warnings', entry]);
+    console.log(`Speedup vs Node --experimental-transform-types: ${(nodeTx.ms / pulsecTx.ms).toFixed(2)}x`);
+  } else {
+    console.log(`node --experimental-transform-types             skipped (unsupported on ${process.version})`);
+  }
+  if (hasTsx) {
+    const tsxTx = measureSubprocess('tsx (esbuild) startup+exec (40 mods)', 5, tsxBin, [entry]);
+    console.log(`Speedup vs tsx:                                 ${(tsxTx.ms / pulsecTx.ms).toFixed(2)}x`);
+  }
 
-  const nodeNativeMs = benchSync('node --experimental-transform-types (40 mods)', 5, () => {
-    execFileSync(process.execPath, ['--experimental-transform-types', '--no-warnings', entry], { stdio: 'pipe' });
-  });
-  console.log(`Speedup vs Node 24 --experimental-transform:    ${(nodeNativeMs / pulsecNodeMs).toFixed(2)}x`);
-
-  if (competitorsDir) {
-    const tsxBin = path.join(path.resolve(competitorsDir), 'node_modules/.bin/tsx');
-    if (fs.existsSync(tsxBin)) {
-      const tsxMs = benchSync('tsx (esbuild) startup+exec (40 mods)', 5, () => {
-        execFileSync(tsxBin, [entry], { stdio: 'pipe' });
-      });
-      console.log(`Speedup vs tsx:                                 ${(tsxMs / pulsecNodeMs).toFixed(2)}x`);
+  // 2. Pure type-stripping TS modules: compare directly against Node.js built-in type stripping across scales
+  console.log(`\n=== Strip-only TS Scaling: Node.js Native Type Stripping vs @pulsec/node (${moduleCounts.join(', ')} mods, ${process.version}) ===`);
+  for (const count of moduleCounts) {
+    const rounds = count >= 5000 ? 3 : 5;
+    const stripDir = path.join(tmp, `strip-${count}`);
+    const { entry: stripEntry } = writeModuleGraph(stripDir, count, true);
+    const nativeRes = measureSubprocess(`node native strip (${count} mods)`, rounds, process.execPath, ['--no-warnings', stripEntry]);
+    const pulsecRes = measureSubprocess(`@pulsec/node/register (${count} mods)`, rounds, process.execPath, ['--import', registerUrl, stripEntry]);
+    const ratio = nativeRes.ms / pulsecRes.ms;
+    console.log(`  -> [${count} mods] @pulsec/node vs node native: ${ratio.toFixed(2)}x time, RSS delta ${(pulsecRes.rssMiB - nativeRes.rssMiB).toFixed(1)} MiB`);
+    if (hasTsx) {
+      const tsxRes = measureSubprocess(`tsx (${count} mods)`, rounds, tsxBin, [stripEntry]);
+      console.log(`  -> [${count} mods] @pulsec/node vs tsx:         ${(tsxRes.ms / pulsecRes.ms).toFixed(2)}x time, RSS delta ${(pulsecRes.rssMiB - tsxRes.rssMiB).toFixed(1)} MiB`);
     }
   }
 } finally {

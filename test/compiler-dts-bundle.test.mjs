@@ -304,13 +304,13 @@ test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) 
     const singleOut = execFileSync(process.execPath, [pulsecBin, '--dts', join(srcDir, 'dep.ts')], { encoding: 'utf8' });
     assert.equal(singleOut, 'export interface Dep { count: number; }\n');
 
-    // 2. pulsec-dts --out-dir batch parallel emit
-    execFileSync(process.execPath, [dtsBin, '--out-dir', outDir, '--root-dir', srcDir, '--concurrency', '2', srcDir], { encoding: 'utf8' });
+    // 2. pulsec dts --out-dir batch parallel emit (via unified pulsec CLI)
+    execFileSync(process.execPath, [pulsecBin, 'dts', '--out-dir', outDir, '--root-dir', srcDir, '--concurrency', '2', srcDir], { encoding: 'utf8' });
     assert.equal(readFileSync(join(outDir, 'dep.d.ts'), 'utf8'), 'export interface Dep { count: number; }\n');
     assert.match(readFileSync(join(outDir, 'index.d.ts'), 'utf8'), /export declare function make\(d: Dep\): number;/);
 
-    // 3. pulsec-dts --bundle single-file rollup
-    execFileSync(process.execPath, [dtsBin, '--bundle', '--out', bundleOut, '--concurrency', '2', join(srcDir, 'index.ts')], { encoding: 'utf8' });
+    // 3. pulsec dts --bundle single-file rollup
+    execFileSync(process.execPath, [pulsecBin, 'dts', '--bundle', '--out', bundleOut, '--concurrency', '2', join(srcDir, 'index.ts')], { encoding: 'utf8' });
     const bundled = readFileSync(bundleOut, 'utf8');
     assert.match(bundled, /interface Dep \{ count: number; \}/);
     assert.match(bundled, /export declare function make\(d: Dep\): number;/);

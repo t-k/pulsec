@@ -68,9 +68,12 @@ npx pulsec --target es2020 --module cjs --source-map src/index.ts
 npx pulsec --dts src/index.ts
 cat src/index.ts | npx pulsec --file src/index.ts -
 
-# Parallel batch `.d.ts` emission and single-file `.d.ts` rollup
-npx pulsec-dts --out-dir dist --root-dir src src
-npx pulsec-dts --bundle --out dist/index.d.ts src/index.ts
+# Parallel batch `.d.ts` emission and single-file `.d.ts` rollup (built into `pulsec`)
+npx pulsec dts --out-dir dist --root-dir src src
+npx pulsec dts --bundle --out dist/index.d.ts src/index.ts
+# Migration note: the standalone `pulsec-dts` bin was removed from root `pulsec` to avoid
+# CLI name collisions with `@pulsec/dts`. Use `npx pulsec dts ...` with root `pulsec`, or
+# install `@pulsec/dts` for the dedicated `pulsec-dts` CLI (with tsconfig paths & multi-entry bundling).
 ```
 
 ### Parallel Batch & Single-File `.d.ts` Rollup (`pulsec/dts`)

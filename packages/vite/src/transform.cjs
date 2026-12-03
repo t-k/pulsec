@@ -88,6 +88,39 @@ function compileFilter(matcher) {
   };
 }
 
+const SUPPORTED_TARGETS = new Set([
+  'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019',
+  'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'esnext',
+]);
+const PRE_ES2022_TARGETS = new Set([
+  'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021',
+]);
+
+function needsClassFieldDelegation(sem, effTarget) {
+  if (!sem) return false;
+  if (sem.useDefineForClassFields === false) return true;
+  if (sem.useDefineForClassFields === true && PRE_ES2022_TARGETS.has(effTarget)) return true;
+  return false;
+}
+
+function extractVueScriptLangExt(cleanId, query) {
+  if (!query || !cleanId.endsWith('.vue')) return null;
+  const parts = query.split('&');
+  let isVue = false;
+  let isScript = false;
+  let langExt = null;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p === 'vue') isVue = true;
+    else if (p === 'type=script') isScript = true;
+    else if (p === 'lang.ts' || p === 'lang=ts') langExt = '.ts';
+    else if (p === 'lang.tsx' || p === 'lang=tsx') langExt = '.tsx';
+    else if (p === 'lang.mts' || p === 'lang=mts') langExt = '.mts';
+    else if (p === 'lang.cts' || p === 'lang=cts') langExt = '.cts';
+  }
+  return isVue && isScript && langExt ? langExt : null;
+}
+
 /**
  * Creates a high-throughput, LRU-cached pulsec transform function shared by
  * `@pulsec/vite` and `@pulsec/vitest`.
@@ -100,9 +133,11 @@ function createPulsecTransform(options = {}) {
   const maxCacheSize = options.maxCacheSize ?? 512;
   const cache = maxCacheSize > 0 ? new Map() : null;
   const stats = { hits: 0, misses: 0, skipped: 0 };
+  const tsconfigOption = options.tsconfig !== undefined ? options.tsconfig : true;
 
   let sourceMapEnabled = options.sourceMap ?? true;
   let delegateJsx = false;
+  let projectRoot = null;
   const compileBase = {
     mode: options.mode || 'transform',
     target: options.target || 'esnext',
@@ -111,7 +146,12 @@ function createPulsecTransform(options = {}) {
     experimentalDecorators: options.experimentalDecorators,
     emitDecoratorMetadata: options.emitDecoratorMetadata,
   };
-  const isDefaultTransform =
+  const explicitTarget = options.target !== undefined;
+  const explicitJsx = options.jsx !== undefined;
+  const explicitExpDec = options.experimentalDecorators !== undefined;
+  const explicitEmitMeta = options.emitDecoratorMetadata !== undefined;
+
+  const isDefaultBase =
     compileBase.mode === 'transform' &&
     compileBase.target === 'esnext' &&
     compileBase.module === 'preserve' &&
@@ -133,14 +173,32 @@ function createPulsecTransform(options = {}) {
     }
   }
 
+  function setProjectRoot(rootDir) {
+    if (typeof rootDir === 'string' && rootDir.length > 0) {
+      projectRoot = rootDir;
+    }
+  }
+
+  function resolveEffectiveTsconfig(cleanId) {
+    if (tsconfigOption === false) return null;
+    if (typeof tsconfigOption === 'string') {
+      const resolved = path.isAbsolute(tsconfigOption)
+        ? tsconfigOption
+        : path.resolve(projectRoot || process.cwd(), tsconfigOption);
+      return getTsconfigSemanticsForPath(resolved);
+    }
+    return getTsconfigSemanticsForFile(cleanId, projectRoot);
+  }
+
   function shouldTransform(id) {
     if (typeof id !== 'string' || id.length === 0 || id.charCodeAt(0) === 0) {
       return null;
     }
     const qIdx = id.indexOf('?');
     let cleanId = id;
+    let query = '';
     if (qIdx >= 0) {
-      const query = id.slice(qIdx + 1);
+      query = id.slice(qIdx + 1);
       if (hasSkipQuery(query)) return null;
       cleanId = id.slice(0, qIdx);
     }
@@ -148,18 +206,31 @@ function createPulsecTransform(options = {}) {
     if (!includeNodeModules && cleanId.includes('node_modules') && (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\'))) {
       return null;
     }
+
+    let virtualId = cleanId;
     if (!isTransformablePath(cleanId, skipPlainJs)) {
+      const vueLangExt = extractVueScriptLangExt(cleanId, query);
+      if (!vueLangExt) return null;
+      virtualId = cleanId + vueLangExt;
+    }
+
+    const isJsxLike = (virtualId.charCodeAt(virtualId.length - 1) | 32) === 120;
+    if (isJsxLike && delegateJsx) {
       return null;
     }
-    if ((cleanId.charCodeAt(cleanId.length - 1) | 32) === 120) {
-      if (delegateJsx) return null;
-      if (options.jsx === undefined && hasCustomTsconfigJsxImportSourceForFile(cleanId)) {
-        return null;
+
+    if (excludeFilter && excludeFilter(cleanId)) return null;
+    if (includeFilter && !includeFilter(cleanId)) return null;
+
+    if (tsconfigOption !== false) {
+      const sem = resolveEffectiveTsconfig(cleanId);
+      if (sem) {
+        if (!explicitTarget && sem.unsupportedTarget) return null;
+        if (isJsxLike && !explicitJsx && sem.delegateJsx) return null;
       }
     }
-  if (excludeFilter && excludeFilter(cleanId)) return null;
-  if (includeFilter && !includeFilter(cleanId)) return null;
-  return cleanId;
+
+    return virtualId;
   }
 
   function cloneOutput(out) {
@@ -175,14 +246,42 @@ function createPulsecTransform(options = {}) {
   }
 
   function transform(code, id) {
-    const cleanId = shouldTransform(id);
-    if (!cleanId) {
+    const virtualId = shouldTransform(id);
+    if (!virtualId) {
       stats.skipped++;
       return null;
     }
 
+    const qIdx = id.indexOf('?');
+    const cleanId = qIdx >= 0 ? id.slice(0, qIdx) : id;
+    const sem = tsconfigOption !== false ? resolveEffectiveTsconfig(cleanId) : null;
+
+    const effTarget = explicitTarget ? compileBase.target : ((sem && sem.target) || compileBase.target);
+
+    // Delegate class declarations when tsconfig class-field semantics differ from ES2022+ native fields
+    // (`useDefineForClassFields: false`, or `useDefineForClassFields: true` on pre-ES2022 targets).
+    // Skip delegation for `.cts` because Vite 8's default OXC filter excludes `.cts`.
+    if (needsClassFieldDelegation(sem, effTarget) && !cleanId.toLowerCase().endsWith('.cts') && /\bclass\b/.test(code)) {
+      stats.skipped++;
+      return null;
+    }
+
+    const effJsx = explicitJsx ? compileBase.jsx : (sem && sem.jsx !== undefined ? sem.jsx : compileBase.jsx);
+    const effExpDec = explicitExpDec ? Boolean(compileBase.experimentalDecorators) : Boolean((sem && sem.experimentalDecorators) || compileBase.experimentalDecorators);
+    const effEmitMeta = explicitEmitMeta ? Boolean(compileBase.emitDecoratorMetadata) : Boolean((sem && sem.emitDecoratorMetadata) || compileBase.emitDecoratorMetadata);
+
+    const isFastDefault =
+      isDefaultBase &&
+      effTarget === 'esnext' &&
+      effJsx === undefined &&
+      !effExpDec &&
+      !effEmitMeta;
+
     const useMap = Boolean(sourceMapEnabled);
-    const cacheKey = cache ? `${cleanId}\0${useMap ? 1 : 0}` : null;
+    const optsSig = isFastDefault
+      ? ''
+      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}`;
+    const cacheKey = cache ? `${virtualId}\0${useMap ? 1 : 0}${optsSig}` : null;
     if (cache && cacheKey) {
       const entry = cache.get(cacheKey);
       if (entry && entry.code === code) {
@@ -197,29 +296,29 @@ function createPulsecTransform(options = {}) {
 
     // Preserve undefined for unset optional flags so pulsec hits its fastest native V8 path.
     let compileOpts;
-    if (isDefaultTransform) {
+    if (isFastDefault) {
       compileOpts = useMap ? reusableMappedOpts : reusablePlainOpts;
-      compileOpts.file = cleanId;
+      compileOpts.file = virtualId;
     } else if (compileBase.mode === 'strip') {
-      compileOpts = { file: cleanId, mode: 'strip', target: 'esnext', module: 'preserve' };
+      compileOpts = { file: virtualId, mode: 'strip', target: 'esnext', module: 'preserve' };
     } else {
       compileOpts = {
-        file: cleanId,
+        file: virtualId,
         mode: compileBase.mode,
-        target: compileBase.target,
+        target: effTarget,
         module: compileBase.module,
       };
-      if (compileBase.jsx !== undefined) compileOpts.jsx = compileBase.jsx;
+      if (effJsx !== undefined) compileOpts.jsx = effJsx;
       if (useMap) compileOpts.sourceMap = true;
-      if (compileBase.experimentalDecorators) compileOpts.experimentalDecorators = true;
-      if (compileBase.emitDecoratorMetadata) compileOpts.emitDecoratorMetadata = true;
+      if (effExpDec || effEmitMeta) compileOpts.experimentalDecorators = true;
+      if (effEmitMeta) compileOpts.emitDecoratorMetadata = true;
     }
     const res = compile(code, compileOpts);
 
     if (res.code === null) {
       const first = (res.diagnostics && res.diagnostics[0]) || { code: 'COMPILE_ERROR', message: 'Compilation failed', start: 0 };
       const loc = offsetToLineColumn(code, first.start);
-      const err = new Error(`[pulsec] ${first.code}: ${first.message} (${cleanId}:${loc.line}:${loc.column})`);
+      const err = new Error(`[pulsec] ${first.code}: ${first.message} (${virtualId}:${loc.line}:${loc.column})`);
       err.id = cleanId;
       err.loc = { file: cleanId, line: loc.line, column: loc.column };
       err.diagnostics = res.diagnostics;
@@ -250,6 +349,7 @@ function createPulsecTransform(options = {}) {
     shouldTransform,
     setSourceMap,
     setDelegateJsx,
+    setProjectRoot,
     stats,
     clearCache() {
       if (cache) cache.clear();
@@ -349,66 +449,127 @@ function stripJsonc(input) {
   return cleaned;
 }
 
-function readTsconfigJsxImportSource(configPath, seen) {
+function readTsconfigCompilerOptions(configPath, ancestors) {
   try {
     const real = fs.realpathSync(configPath);
-    if (seen.has(real)) return null;
-    seen.add(real);
-    const parsed = JSON.parse(stripJsonc(fs.readFileSync(real, 'utf8')));
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (parsed.compilerOptions && typeof parsed.compilerOptions.jsxImportSource === 'string') {
-      return parsed.compilerOptions.jsxImportSource;
-    }
-    if (parsed.extends) {
-      const specs = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
-      for (let i = specs.length - 1; i >= 0; i--) {
-        if (typeof specs[i] !== 'string') continue;
-        const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i]);
-        if (nextPath) {
-          const inherited = readTsconfigJsxImportSource(nextPath, seen);
-          if (inherited) return inherited;
+    if (ancestors.has(real)) return {};
+    ancestors.add(real);
+    try {
+      const parsed = JSON.parse(stripJsonc(fs.readFileSync(real, 'utf8')));
+      if (!parsed || typeof parsed !== 'object') return {};
+      let merged = {};
+      if (parsed.extends) {
+        const specs = Array.isArray(parsed.extends) ? parsed.extends : [parsed.extends];
+        for (let i = 0; i < specs.length; i++) {
+          if (typeof specs[i] !== 'string') continue;
+          const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i]);
+          if (nextPath) {
+            Object.assign(merged, readTsconfigCompilerOptions(nextPath, ancestors));
+          }
         }
       }
+      if (parsed.compilerOptions && typeof parsed.compilerOptions === 'object') {
+        Object.assign(merged, parsed.compilerOptions);
+      }
+      return merged;
+    } finally {
+      ancestors.delete(real);
     }
   } catch {
-    return null;
+    return {};
   }
-  return null;
 }
 
-const dirJsxSourceCache = new Map();
+function interpretTsconfigSemantics(co) {
+  if (!co || typeof co !== 'object') return null;
 
-function hasCustomTsconfigJsxImportSource(rootDir) {
+  let delegateJsx = false;
+  let jsx;
+  const rawImportSource = typeof co.jsxImportSource === 'string' ? co.jsxImportSource.trim() : '';
+  const hasCustomImportSource = Boolean(rawImportSource && rawImportSource.toLowerCase() !== 'react');
+  const rawFactory = typeof co.jsxFactory === 'string' ? co.jsxFactory.trim() : '';
+  const hasCustomFactory = Boolean(rawFactory && rawFactory !== 'React.createElement');
+  const rawFragFactory = typeof co.jsxFragmentFactory === 'string' ? co.jsxFragmentFactory.trim() : '';
+  const hasCustomFragFactory = Boolean(rawFragFactory && rawFragFactory !== 'React.Fragment');
+
+  const rawJsx = typeof co.jsx === 'string' ? co.jsx.trim().toLowerCase() : '';
+  if (hasCustomImportSource || hasCustomFactory || hasCustomFragFactory || rawJsx === 'react-jsxdev') {
+    delegateJsx = true;
+  } else if (rawJsx === 'preserve' || rawJsx === 'react-native') {
+    jsx = 'preserve';
+  } else if (rawJsx === 'react') {
+    jsx = 'classic';
+  } else if (rawJsx === 'react-jsx') {
+    jsx = 'automatic';
+  }
+
+  let target;
+  let unsupportedTarget = false;
+  if (typeof co.target === 'string' && co.target.trim().length > 0) {
+    const normTarget = co.target.trim().toLowerCase();
+    if (SUPPORTED_TARGETS.has(normTarget)) {
+      target = normTarget;
+    } else {
+      unsupportedTarget = true;
+    }
+  }
+
+  const experimentalDecorators = co.experimentalDecorators === true;
+  const emitDecoratorMetadata = co.emitDecoratorMetadata === true;
+  const useDefineForClassFields = typeof co.useDefineForClassFields === 'boolean'
+    ? co.useDefineForClassFields
+    : undefined;
+  const verbatimModuleSyntax = typeof co.verbatimModuleSyntax === 'boolean'
+    ? co.verbatimModuleSyntax
+    : undefined;
+
+  return {
+    jsx,
+    delegateJsx,
+    hasCustomImportSource,
+    target,
+    unsupportedTarget,
+    experimentalDecorators,
+    emitDecoratorMetadata,
+    useDefineForClassFields,
+    verbatimModuleSyntax,
+  };
+}
+
+const tsconfigPathCache = new Map();
+const dirTsconfigCache = new Map();
+
+function getTsconfigSemanticsForPath(tcPath) {
+  if (!tcPath) return null;
+  if (tsconfigPathCache.has(tcPath)) return tsconfigPathCache.get(tcPath);
+  let sem = null;
   try {
-    const tcPath = path.join(rootDir || process.cwd(), 'tsconfig.json');
-    if (!fs.existsSync(tcPath)) return false;
-    const src = readTsconfigJsxImportSource(tcPath, new Set());
-    return Boolean(src && src !== 'react');
+    if (fs.existsSync(tcPath)) {
+      sem = interpretTsconfigSemantics(readTsconfigCompilerOptions(tcPath, new Set()));
+    }
   } catch {
-    return false;
+    sem = null;
   }
+  tsconfigPathCache.set(tcPath, sem);
+  return sem;
 }
 
-function hasCustomTsconfigJsxImportSourceForFile(filePath) {
-  if (!path.isAbsolute(filePath)) return false;
-  const startDir = path.dirname(filePath);
-  const cached = dirJsxSourceCache.get(startDir);
-  if (cached !== undefined) return cached;
+function getTsconfigSemanticsForDir(startDir) {
+  if (!startDir || !path.isAbsolute(startDir)) return null;
+  if (dirTsconfigCache.has(startDir)) return dirTsconfigCache.get(startDir);
 
   const visited = [];
   let cur = startDir;
-  let custom = false;
+  let sem = null;
   while (true) {
-    const hit = dirJsxSourceCache.get(cur);
-    if (hit !== undefined) {
-      custom = hit;
+    if (dirTsconfigCache.has(cur)) {
+      sem = dirTsconfigCache.get(cur);
       break;
     }
     visited.push(cur);
     const tcPath = path.join(cur, 'tsconfig.json');
     if (fs.existsSync(tcPath)) {
-      const src = readTsconfigJsxImportSource(tcPath, new Set());
-      custom = Boolean(src && src !== 'react');
+      sem = getTsconfigSemanticsForPath(tcPath);
       break;
     }
     const parent = path.dirname(cur);
@@ -416,9 +577,95 @@ function hasCustomTsconfigJsxImportSourceForFile(filePath) {
     cur = parent;
   }
   for (let i = 0; i < visited.length; i++) {
-    dirJsxSourceCache.set(visited[i], custom);
+    dirTsconfigCache.set(visited[i], sem);
   }
-  return custom;
+  return sem;
+}
+
+function getTsconfigSemanticsForFile(filePath, fallbackRoot) {
+  if (path.isAbsolute(filePath)) {
+    const sem = getTsconfigSemanticsForDir(path.dirname(filePath));
+    if (sem !== null) return sem;
+  }
+  if (fallbackRoot && path.isAbsolute(fallbackRoot)) {
+    return getTsconfigSemanticsForDir(fallbackRoot);
+  }
+  return null;
+}
+
+function hasCustomTsconfigJsxImportSource(rootDir) {
+  try {
+    const tcPath = path.join(rootDir || process.cwd(), 'tsconfig.json');
+    const sem = getTsconfigSemanticsForPath(tcPath);
+    return Boolean(sem && sem.delegateJsx);
+  } catch {
+    return false;
+  }
+}
+
+function isSemIncompatibleForBuiltinExclude(sem, explicitTarget) {
+  if (!sem) return false;
+  if (explicitTarget === undefined && sem.unsupportedTarget) return true;
+  const effTarget = explicitTarget !== undefined ? explicitTarget : (sem.target || 'esnext');
+  if (needsClassFieldDelegation(sem, effTarget)) return true;
+  return false;
+}
+
+const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.worktree', 'coverage', '.vite']);
+
+function hasIncompatibleProjectTsconfig(rootDir, tsconfigOption, explicitTarget) {
+  if (tsconfigOption === false) return false;
+  const root = path.resolve(rootDir || process.cwd());
+  if (typeof tsconfigOption === 'string') {
+    const resolved = path.isAbsolute(tsconfigOption) ? tsconfigOption : path.resolve(root, tsconfigOption);
+    return isSemIncompatibleForBuiltinExclude(getTsconfigSemanticsForPath(resolved), explicitTarget);
+  }
+  const rootSem = getTsconfigSemanticsForDir(root);
+  if (isSemIncompatibleForBuiltinExclude(rootSem, explicitTarget)) return true;
+
+  // Scan project subdirectories for nested tsconfig.json overrides that may delegate `.ts` files.
+  const seenDirs = new Set();
+  const stack = [root];
+  let visitedDirs = 0;
+  const MAX_SCAN_DIRS = 512;
+  while (stack.length > 0) {
+    if (visitedDirs >= MAX_SCAN_DIRS) {
+      // Fail safe: if project tree exceeds scan cap, keep built-in transpiler active.
+      return true;
+    }
+    const dir = stack.pop();
+    let real;
+    try {
+      real = fs.realpathSync(dir);
+    } catch {
+      continue;
+    }
+    if (seenDirs.has(real)) continue;
+    seenDirs.add(real);
+    visitedDirs++;
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      if (ent.name === 'tsconfig.json' && dir !== root && (ent.isFile() || ent.isSymbolicLink())) {
+        const subSem = getTsconfigSemanticsForPath(path.join(dir, 'tsconfig.json'));
+        if (isSemIncompatibleForBuiltinExclude(subSem, explicitTarget)) return true;
+      } else if (ent.isDirectory() && !SKIP_SCAN_DIRS.has(ent.name)) {
+        stack.push(path.join(dir, ent.name));
+      }
+    }
+  }
+  return false;
+}
+
+function clearTsconfigCache() {
+  tsconfigPathCache.clear();
+  dirTsconfigCache.clear();
 }
 
 module.exports = {
@@ -427,4 +674,8 @@ module.exports = {
   hasSkipQuery,
   offsetToLineColumn,
   hasCustomTsconfigJsxImportSource,
+  getTsconfigSemanticsForPath,
+  getTsconfigSemanticsForDir,
+  hasIncompatibleProjectTsconfig,
+  clearTsconfigCache,
 };

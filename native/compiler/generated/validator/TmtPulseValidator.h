@@ -263,6 +263,36 @@ TmtPulseValidator_arrow_plan(
 TmtPulseValidator_edit_plan
 TmtPulseValidator_read_plan(TmtPulseValidator_tape input, uint32_t start);
 
+bool TmtPulseValidator_is_whitespace(uint8_t b);
+
+bool TmtPulseValidator_is_line_break(uint8_t b);
+
+uint32_t
+TmtPulseValidator_skip_trivia_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+);
+
+bool
+TmtPulseValidator_check_kw_export(uint8_t *source, uint32_t size, uint32_t at, uint32_t limit);
+
+bool
+TmtPulseValidator_check_kw_const(uint8_t *source, uint32_t size, uint32_t at, uint32_t limit);
+
+bool TmtPulseValidator_is_ident_start(uint8_t b);
+
+bool TmtPulseValidator_is_ident_part(uint8_t b);
+
+uint32_t
+TmtPulseValidator_scan_ident_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+);
+
 bool
 TmtPulseValidator_check_primitive_ts_type(
   uint8_t *source,
@@ -281,6 +311,65 @@ TmtPulseValidator_check_type_annotation(
   uint32_t last
 );
 
+bool
+TmtPulseValidator_check_optional_annotation(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t s_first,
+  uint32_t s_last,
+  uint32_t after_prev,
+  uint32_t a0,
+  uint32_t a1
+);
+
+bool TmtPulseValidator_is_digit(uint8_t b);
+
+uint32_t
+TmtPulseValidator_scan_atom_checked(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t limit
+);
+
+bool
+TmtPulseValidator_check_decl_tail(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t expr_end,
+  uint32_t s_last
+);
+
+bool
+TmtPulseValidator_check_decl_rhs(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t rhs_start,
+  uint32_t s_last
+);
+
+bool
+TmtPulseValidator_check_no_line_break(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last
+);
+
+bool
+TmtPulseValidator_check_decl_context(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last,
+  uint32_t b0,
+  uint32_t b1,
+  uint32_t p0,
+  uint32_t p1,
+  uint32_t r0,
+  uint32_t r1
+);
+
 bool TmtPulseValidator_in_span_u32(uint32_t at, uint32_t first, uint32_t last);
 
 bool
@@ -293,8 +382,6 @@ TmtPulseValidator_in_three_spans_u32(
   uint32_t r0,
   uint32_t r1
 );
-
-bool TmtPulseValidator_is_line_break(uint8_t b);
 
 uint8_t TmtPulseValidator_expected_erased_byte(uint8_t s, bool erased);
 

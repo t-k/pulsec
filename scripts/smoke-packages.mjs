@@ -132,15 +132,18 @@ try {
   const cliOut = run(npxBin, ['--no-install', 'pulsec-node', 'src/cli-entry.ts'], appDir).trim();
   assert.equal(cliOut, '45', `Expected 45 from pulsec-node CLI, got ${cliOut}`);
 
-  // 5. Smoke-test @pulsec/dts CLI binary.
+  // 5. Smoke-test @pulsec/dts CLI binary via npx (no bin collision with root `pulsec`).
   fs.writeFileSync(
     path.join(srcDir, 'lib.ts'),
     `export interface User { id: number; name: string; }\n` +
     `export function greet(u: User): string { return 'hi ' + u.name; }\n`,
   );
-  run(process.execPath, ['node_modules/@pulsec/dts/bin/pulsec-dts.mjs', '--bundle', 'src/lib.ts', '-o', 'dist-cli/lib.d.ts'], appDir);
+  run(npxBin, ['--no-install', 'pulsec-dts', '--bundle', 'src/lib.ts', '-o', 'dist-cli/lib.d.ts'], appDir);
   const dtsOut = fs.readFileSync(path.join(appDir, 'dist-cli/lib.d.ts'), 'utf8');
   assert.ok(dtsOut.includes('export interface User') && dtsOut.includes('export declare function greet'), `Unexpected dts CLI output: ${dtsOut}`);
+  // Also verify root `pulsec dts` subcommand works without conflicting with `pulsec-dts`.
+  run(npxBin, ['--no-install', 'pulsec', 'dts', '--bundle', 'src/lib.ts', '-o', 'dist-cli/lib-core.d.ts'], appDir);
+  assert.ok(fs.readFileSync(path.join(appDir, 'dist-cli/lib-core.d.ts'), 'utf8').includes('export interface User'));
 
   // 6. Optional real Vite build + real Vitest run E2E smoke test.
   if (runE2e) {
@@ -165,14 +168,33 @@ try {
       `export default { plugins: [pulsecVitest()] };\n`,
     );
     fs.writeFileSync(
+      path.join(srcDir, 'dep.ts'),
+      `export function getFactor(): number { return 10; }\n`,
+    );
+    fs.writeFileSync(
       path.join(srcDir, 'math.test.ts'),
-      `import { describe, expect, it } from 'vitest';\n` +
+      `import { describe, expect, it, vi } from 'vitest';\n` +
       `import { Calc, Op } from './math.ts';\n` +
+      `import { getFactor } from './dep.ts';\n` +
+      `vi.mock('./dep.ts', () => ({ getFactor: () => 3 }));\n` +
       `describe('pulsec vitest e2e', () => {\n` +
-      `  it('runs enum and parameter properties', () => {\n` +
+      `  it('runs enum, parameter properties, and vi.mock', () => {\n` +
       `    const c = new Calc(7);\n` +
       `    expect(c.run(Op.Mul, 6)).toBe(42);\n` +
+      `    expect(getFactor()).toBe(3);\n` +
       `  });\n` +
+      `  it('preserves source map line numbers in stack traces', () => {\n` +
+      `    const err = new Error('trace-check');\n` +
+      `    expect(err.stack).toContain('math.test.ts');\n` +
+      `  });\n` +
+      `});\n`,
+    );
+    fs.writeFileSync(
+      path.join(srcDir, 'worker2.test.ts'),
+      `import { describe, expect, it } from 'vitest';\n` +
+      `export const add = (a: number, b: number): number => a + b;\n` +
+      `describe('pulsec vitest worker 2', () => {\n` +
+      `  it('executes in parallel worker', () => { expect(add(20, 22)).toBe(42); });\n` +
       `});\n`,
     );
     run(npxBin, ['--no-install', 'vitest', 'run'], appDir);

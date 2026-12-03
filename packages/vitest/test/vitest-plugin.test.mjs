@@ -30,4 +30,11 @@ test('@pulsec/vitest optimizes for Vitest Node/SSR runner with esbuild exclude a
   );
   assert.equal(out2.code, out.code);
   assert.equal(plugin.__pulsecStats.hits, 1);
+
+  // Vite 8+ / Rolldown native OXC config
+  const v8Cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, {});
+  assert.ok(v8Cfg && v8Cfg.oxc && v8Cfg.oxc.exclude instanceof RegExp);
+  assert.equal('esbuild' in v8Cfg, false);
+  const disV8 = pulsecVitest({ disableBuiltinTransform: true });
+  assert.deepEqual(disV8.config.call({ meta: { viteVersion: '8.0.0' } }, {}), { oxc: false });
 });
