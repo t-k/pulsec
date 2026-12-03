@@ -86,4 +86,10 @@ run_proof "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
   -I native/compiler -I native/runtime \
   $COMMON_FLAGS --unwind 8 --object-bits 12
 
-echo "All 10 CBMC proofs verified successfully."
+run_proof "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
+  verification/cbmc/verify_minifier.c \
+  --function proof_min_buf_lifecycle \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unwind 8 --object-bits 12
+
+echo "All 11 CBMC proofs verified successfully."

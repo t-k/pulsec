@@ -69,6 +69,14 @@
       "require": {
         "default": "./src/analyzer.cjs"
       }
+    },
+    "./minifier": {
+      "import": {
+        "default": "./src/minifier.mjs"
+      },
+      "require": {
+        "default": "./src/minifier.cjs"
+      }
     }
   },
   "files": [
@@ -84,6 +92,8 @@
     "src/dts*.cjs",
     "src/analyzer.mjs",
     "src/analyzer.cjs",
+    "src/minifier.mjs",
+    "src/minifier.cjs",
     "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",
