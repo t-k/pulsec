@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   analyzeModule,
   buildDependencyGraph,
+  createAnalyzerCache,
   createResolver,
 } from '../src/index.mjs';
 
@@ -150,4 +154,147 @@ test('require.resolve edge is distinguished from runtime require', () => {
   const realEdge = node.edges.find(e => e.to === 'real.cjs');
   assert.equal(depEdge.isResolve, true);
   assert.equal(realEdge.isResolve, false);
+});
+
+test('Sol R1: comment/string accept is ignored and leading comment in dep accept is parsed accurately', () => {
+  const g1 = buildDependencyGraph({
+    entry: 'main.js',
+    files: {
+      'main.js': "import { x } from './leaf.js';\nconsole.log(x);\n",
+      'leaf.js': "export const x = 1;\nif (import.meta.hot) { /* import.meta.hot.accept(); */ const s = 'import.meta.hot.accept()'; }\n",
+    },
+  });
+  assert.equal(g1.computeHmrUpdate('leaf.js').type, 'full-reload');
+
+  const g2 = buildDependencyGraph({
+    entry: 'main.js',
+    files: {
+      'main.js': "import { v } from './dep.js';\nif (import.meta.hot) import.meta.hot.accept(/* dependency */ './dep.js', () => {});\nconsole.log(v);\n",
+      'dep.js': 'export const v = 1;\n',
+    },
+  });
+  const u2 = g2.computeHmrUpdate('dep.js');
+  assert.equal(u2.type, 'update');
+  assert.deepEqual(u2.boundaries, [{ file: 'main.js', acceptedTargets: ['dep.js'] }]);
+  // main.js itself is NOT self-accepting
+  assert.equal(g2.computeHmrUpdate('main.js').type, 'full-reload');
+});
+
+test('Sol R1: disk cache hit preserves HMR accept boundaries', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-hmr-cache-'));
+  try {
+    const mainPath = path.join(tmpDir, 'main.js');
+    const leafPath = path.join(tmpDir, 'leaf.js');
+    fs.writeFileSync(mainPath, "import { x } from './leaf.js';\nconsole.log(x);\n");
+    fs.writeFileSync(leafPath, "export const x = 1;\nif (import.meta.hot) import.meta.hot.accept();\n");
+
+    const cache = createAnalyzerCache();
+    const g1 = buildDependencyGraph({ entry: mainPath, cache });
+    assert.equal(g1.computeHmrUpdate(leafPath).type, 'update');
+
+    const g2 = buildDependencyGraph({ entry: mainPath, cache });
+    assert.ok(cache.stats.hits >= 2);
+    assert.equal(g2.computeHmrUpdate(leafPath).type, 'update');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Sol R1: incremental update refreshes sideEffects and hmr.acceptedDeps', () => {
+  const files = {
+    'package.json': JSON.stringify({ sideEffects: false }),
+    'main.js': "import { v } from './leaf.js';\nif (import.meta.hot) import.meta.hot.accept('./leaf.js', () => {});\nconsole.log(v);\n",
+    'leaf.js': 'export const v = 1;\n',
+  };
+  const g = buildDependencyGraph({ entry: 'main.js', files });
+  assert.equal(g.nodes.get('leaf.js').sideEffects, false);
+
+  // Update package.json sideEffects false -> true and add leaf.ts overriding ./leaf.js
+  g.update(['package.json', 'leaf.ts'], {
+    files: {
+      'package.json': JSON.stringify({ sideEffects: true }),
+      'leaf.ts': 'export const v: number = 2;\n',
+    },
+  });
+  assert.equal(g.nodes.get('main.js').sideEffects, true);
+  assert.equal(g.nodes.get('leaf.ts').sideEffects, true);
+  assert.equal(g.computeHmrUpdate('leaf.ts').type, 'update');
+});
+
+test('Sol R1: runtimeOnly blocks explicit .d.ts and package exports pointing to .d.mts', () => {
+  const files = {
+    'entry.ts': 'export const a = 1;\n',
+    'types.d.ts': 'export type T = number;\n',
+    'node_modules/pkg/package.json': JSON.stringify({ exports: { '.': './index.d.mts' } }),
+    'node_modules/pkg/index.d.mts': 'export declare const p: number;\n',
+  };
+  const r = createResolver({ fileMap: files, runtimeOnly: true, resolveNodeModules: true });
+  assert.equal(r.resolve('entry.ts', './types.d.ts').path, null);
+  assert.equal(r.resolve('entry.ts', 'pkg').path, null);
+});
+
+test('Sol R1: sideEffects glob supports character classes, brace expansion, and root-anchored ./', () => {
+  const files = {
+    'package.json': JSON.stringify({
+      sideEffects: ['./boot.js', './src/init.[cm]js', '**/*.{css,scss}'],
+    }),
+    'boot.js': '',
+    'src/boot.js': '',
+    'src/init.cjs': '',
+    'src/init.mjs': '',
+    'src/init.js': '',
+    'styles/base.css': '',
+    'styles/theme.scss': '',
+    'styles/theme.less': '',
+  };
+  const r = createResolver({ fileMap: files });
+  assert.equal(r.resolveSideEffects('boot.js'), true);
+  assert.equal(r.resolveSideEffects('src/boot.js'), false);
+  assert.equal(r.resolveSideEffects('src/init.cjs'), true);
+  assert.equal(r.resolveSideEffects('src/init.mjs'), true);
+  assert.equal(r.resolveSideEffects('src/init.js'), false);
+  assert.equal(r.resolveSideEffects('styles/base.css'), true);
+  assert.equal(r.resolveSideEffects('styles/theme.scss'), true);
+  assert.equal(r.resolveSideEffects('styles/theme.less'), false);
+});
+
+test('Sol R1: iterative computeHmrUpdate handles deep chains, repeated diamonds, and accepted cycles', () => {
+  // Deep chain (4000 nodes) without stack overflow
+  const deepFiles = {};
+  const depth = 4000;
+  for (let i = 0; i < depth; i++) {
+    deepFiles[`m${i}.js`] = i + 1 < depth
+      ? `import { v } from './m${i + 1}.js';\nexport const v${i} = v;\n`
+      : 'export const v = 1;\n';
+  }
+  const dg = buildDependencyGraph({ entry: 'm0.js', files: deepFiles });
+  const du = dg.computeHmrUpdate(`m${depth - 1}.js`);
+  assert.equal(du.type, 'full-reload');
+  assert.equal(du.unacceptedPaths.length, 1);
+
+  // Repeated diamond (20 stages -> 2^20 paths if naive) completes in milliseconds
+  const diaFiles = { 'd0.js': "import './d1a.js';\nimport './d1b.js';\n" };
+  for (let i = 1; i <= 20; i++) {
+    const next = i < 20 ? `import './d${i + 1}a.js';\nimport './d${i + 1}b.js';\n` : "import './leaf.js';\n";
+    diaFiles[`d${i}a.js`] = next;
+    diaFiles[`d${i}b.js`] = next;
+  }
+  diaFiles['leaf.js'] = 'export const x = 1;\n';
+  const diaG = buildDependencyGraph({ entry: 'd0.js', files: diaFiles });
+  const diaU = diaG.computeHmrUpdate('leaf.js');
+  assert.equal(diaU.type, 'full-reload');
+  assert.ok(diaU.unacceptedPaths.length <= 32);
+
+  // Cycle A <-> B where entry accepts A -> update succeeds without spurious full-reload
+  const cycG = buildDependencyGraph({
+    entry: 'entry.js',
+    files: {
+      'entry.js': "import { a } from './a.js';\nif (import.meta.hot) import.meta.hot.accept('./a.js', () => {});\nconsole.log(a);\n",
+      'a.js': "import { b } from './b.js';\nexport const a = b + 1;\n",
+      'b.js': "import { a } from './a.js';\nexport const b = 2;\n",
+    },
+  });
+  const cycU = cycG.computeHmrUpdate('b.js');
+  assert.equal(cycU.type, 'update');
+  assert.deepEqual(cycU.boundaries, [{ file: 'entry.js', acceptedTargets: ['a.js'] }]);
 });

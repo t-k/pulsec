@@ -186,44 +186,22 @@ function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
 }
 
 /**
- * Extract `import.meta.hot.accept(...)` declarations from module source for HMR boundary detection.
- * Returns `{ selfAccept: boolean, acceptedDeps: string[] }`.
+ * Resolve native-parsed `import.meta.hot.accept(...)` specifiers against the module resolver.
  */
-function parseHmrAcceptInfo(source, fromFile, resolver) {
-  const info = { selfAccept: false, acceptedDeps: [] };
-  if (!source) return info;
-  const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
-  const re = /import\s*\.\s*meta\s*\.\s*hot\s*\.\s*accept\s*\(([^)]*)\)/g;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    const args = m[1].trim();
-    if (!args) {
-      info.selfAccept = true;
-      continue;
-    }
-    if (args[0] === '\'' || args[0] === '"') {
-      const sm = args.match(/^(['"])((?:\\.|(?!\1).)*)\1/);
-      if (sm) {
-        const res = resolver.resolve(fromFile, sm[2]);
-        if (res.path) info.acceptedDeps.push(res.path);
-      }
-    } else if (args[0] === '[') {
-      const endArr = args.indexOf(']');
-      if (endArr > 0) {
-        const inner = args.slice(1, endArr);
-        const itemRe = /(['"])((?:\\.|(?!\1).)*)\1/g;
-        let im;
-        while ((im = itemRe.exec(inner)) !== null) {
-          const res = resolver.resolve(fromFile, im[2]);
-          if (res.path) info.acceptedDeps.push(res.path);
-        }
-      }
-    } else {
-      // `import.meta.hot.accept((newMod) => ...)` -> self-accepting
-      info.selfAccept = true;
+function resolveHmrAcceptInfo(analysis, fromFile, resolver) {
+  const accept = analysis && analysis.importMeta && analysis.importMeta.hmrAccept;
+  if (!accept) return { selfAccept: false, acceptedDeps: [] };
+  const acceptedDeps = [];
+  if (Array.isArray(accept.acceptedSpecifiers)) {
+    for (let i = 0; i < accept.acceptedSpecifiers.length; i++) {
+      const res = resolver.resolve(fromFile, accept.acceptedSpecifiers[i]);
+      if (res.path) acceptedDeps.push(res.path);
     }
   }
-  return info;
+  return {
+    selfAccept: Boolean(accept.selfAccept),
+    acceptedDeps,
+  };
 }
 
 class DependencyGraph {
@@ -691,11 +669,19 @@ class DependencyGraph {
       if (needsReresolve) {
         this._removeReverseEdges(file, node.edges);
         node.edges = extractEdgesFromAnalysis(file, node.analysis, this.resolver, this.options);
+        node.sideEffects = this.resolver && typeof this.resolver.resolveSideEffects === 'function'
+          ? this.resolver.resolveSideEffects(file)
+          : true;
+        node.hmr = resolveHmrAcceptInfo(node.analysis, file, this.resolver);
         this._addReverseEdges(file, node.edges);
         for (let i = 0; i < node.edges.length; i++) {
           const to = node.edges[i].to;
           if (to && !this.nodes.has(to)) frontier.push(to);
         }
+      } else if (manifestChanged) {
+        node.sideEffects = this.resolver && typeof this.resolver.resolveSideEffects === 'function'
+          ? this.resolver.resolveSideEffects(file)
+          : true;
       }
     }
 
@@ -757,9 +743,7 @@ class DependencyGraph {
     const sideEffects = this.resolver && typeof this.resolver.resolveSideEffects === 'function'
       ? this.resolver.resolveSideEffects(file)
       : true;
-    const hmr = analysis && analysis.importMeta && analysis.importMeta.usesHot
-      ? parseHmrAcceptInfo(source, file, this.resolver)
-      : { selfAccept: false, acceptedDeps: [] };
+    const hmr = resolveHmrAcceptInfo(analysis, file, this.resolver);
 
     this.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
     this._addReverseEdges(file, edges);
@@ -856,9 +840,9 @@ class DependencyGraph {
   }
 
   /**
-   * All-paths HMR boundary propagation from changed modules back to entries.
-   * If ANY reverse dependency path reaches an entry without passing through an accepting boundary,
-   * returns `{ type: 'full-reload', boundaries: [], affectedModules, unacceptedPaths }`.
+   * All-paths HMR boundary propagation from changed modules back to entries (iterative, O(V+E)).
+   * Computes whether any runtime dependency path from a changed module reaches an entry without
+   * passing through an accepting boundary.
    */
   computeHmrUpdate(changedFiles, opts = {}) {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
@@ -867,6 +851,7 @@ class DependencyGraph {
     );
     const entrySet = new Set(this.entries);
     const acceptMap = opts.acceptMap || null;
+    const maxUnacceptedPaths = typeof opts.maxUnacceptedPaths === 'number' ? opts.maxUnacceptedPaths : 32;
 
     const getHmr = (file) => {
       if (acceptMap && Object.prototype.hasOwnProperty.call(acceptMap, file)) {
@@ -879,67 +864,84 @@ class DependencyGraph {
     const boundaries = new Map(); // boundaryFile -> Set<acceptedTarget>
     const affectedModules = new Set();
     const unacceptedPaths = [];
+    const parentInWalk = new Map(); // node -> predecessor toward changed root (for path reconstruction)
+    const visited = new Set();
 
-    const walkUp = (cur, pathStack, visiting) => {
+    const addBoundary = (boundaryFile, targetFile) => {
+      let s = boundaries.get(boundaryFile);
+      if (!s) {
+        s = new Set();
+        boundaries.set(boundaryFile, s);
+      }
+      s.add(targetFile);
+    };
+
+    const reconstructPath = (endNode) => {
+      const p = [endNode];
+      let cur = endNode;
+      let guard = 0;
+      while (parentInWalk.has(cur) && guard++ < this.nodes.size + 2) {
+        cur = parentInWalk.get(cur);
+        p.push(cur);
+      }
+      p.reverse();
+      return p;
+    };
+
+    // Iterative BFS along reverse runtime edges from changed modules.
+    // Every node is visited at most once -> O(V+E), stack-safe on 10k+ chains, no exponential blowup on diamonds.
+    const queue = [];
+    for (let i = 0; i < normalized.length; i++) {
+      const f = normalized[i];
+      if (!this.nodes.has(f) || visited.has(f)) continue;
+      visited.add(f);
+      queue.push(f);
+    }
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      const cur = queue[qi];
       affectedModules.add(cur);
+
       const hmr = getHmr(cur);
       if (hmr.selfAccept) {
-        let s = boundaries.get(cur);
-        if (!s) {
-          s = new Set();
-          boundaries.set(cur, s);
+        addBoundary(cur, cur);
+        continue;
+      }
+
+      if (entrySet.has(cur)) {
+        if (unacceptedPaths.length < maxUnacceptedPaths) {
+          unacceptedPaths.push(reconstructPath(cur));
         }
-        s.add(cur);
-        return;
+        continue;
       }
 
       const rev = this.reverseEdges.get(cur);
-      let hasRuntimeImporter = false;
-      if (rev && rev.size > 0) {
-        for (const importer of rev) {
-          const impNode = this.nodes.get(importer);
-          if (!impNode) continue;
-          const isRuntimeEdge = impNode.edges.some(
-            e => e.to === cur && !e.isTypeOnly && !e.isResolve
-          );
-          if (!isRuntimeEdge) continue;
-          hasRuntimeImporter = true;
+      if (!rev || rev.size === 0) {
+        // No importers at all and not an entry -> unreachable at runtime (no reload needed).
+        continue;
+      }
 
-          const impHmr = getHmr(importer);
-          if (impHmr.acceptedDeps && impHmr.acceptedDeps.includes(cur)) {
-            let s = boundaries.get(importer);
-            if (!s) {
-              s = new Set();
-              boundaries.set(importer, s);
-            }
-            s.add(cur);
-            affectedModules.add(importer);
-            continue;
-          }
+      for (const importer of rev) {
+        const impNode = this.nodes.get(importer);
+        if (!impNode) continue;
+        const isRuntimeEdge = impNode.edges.some(
+          e => e.to === cur && !e.isTypeOnly && !e.isResolve
+        );
+        if (!isRuntimeEdge) continue;
 
-          if (visiting.has(importer)) {
-            // Cycle without an accept boundary -> conservatively requires full reload.
-            unacceptedPaths.push([...pathStack, importer]);
-            continue;
-          }
-          visiting.add(importer);
-          pathStack.push(importer);
-          walkUp(importer, pathStack, visiting);
-          pathStack.pop();
-          visiting.delete(importer);
+        const impHmr = getHmr(importer);
+        if (impHmr.acceptedDeps && impHmr.acceptedDeps.includes(cur)) {
+          addBoundary(importer, cur);
+          affectedModules.add(importer);
+          continue;
+        }
+
+        if (!visited.has(importer)) {
+          visited.add(importer);
+          parentInWalk.set(importer, cur);
+          queue.push(importer);
         }
       }
-
-      if (!hasRuntimeImporter || entrySet.has(cur)) {
-        unacceptedPaths.push([...pathStack]);
-      }
-    };
-
-    for (let i = 0; i < normalized.length; i++) {
-      const f = normalized[i];
-      if (!this.nodes.has(f)) continue;
-      const visiting = new Set([f]);
-      walkUp(f, [f], visiting);
     }
 
     if (unacceptedPaths.length > 0) {
@@ -1029,9 +1031,7 @@ function _discoverFrontier(graph, initialFrontier) {
         const sideEffects = graph.resolver && typeof graph.resolver.resolveSideEffects === 'function'
           ? graph.resolver.resolveSideEffects(file)
           : true;
-        const hmr = analysis && analysis.importMeta && analysis.importMeta.usesHot
-          ? parseHmrAcceptInfo(src, file, graph.resolver)
-          : { selfAccept: false, acceptedDeps: [] };
+        const hmr = resolveHmrAcceptInfo(analysis, file, graph.resolver);
         graph.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
         graph._addReverseEdges(file, edges);
         for (let e = 0; e < edges.length; e++) {

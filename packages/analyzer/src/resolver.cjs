@@ -22,32 +22,67 @@ const RUNTIME_TS_EXT_REMAP = new Map([
   ['.cjs', ['.cts', '.cjs']],
 ]);
 
+function isDeclarationFile(p) {
+  const lower = p.toLowerCase();
+  return lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts');
+}
+
 function compileGlobRegex(pattern) {
-  let norm = toPosix(pattern);
-  if (norm.startsWith('./')) norm = norm.slice(2);
-  // Webpack/Rollup convention: a pattern without '/' matches the basename anywhere.
-  const matchBasename = !norm.includes('/');
+  const raw = toPosix(pattern);
+  // Webpack/Rollup convention: only patterns without any '/' (before stripping leading './') match basename anywhere.
+  const matchBasename = !raw.includes('/');
+  const norm = raw.startsWith('./') ? raw.slice(2) : raw;
+  // Unsupported extglob patterns conservatively match (sideEffects = true).
+  if (/[!@+?]\(/.test(norm)) {
+    return { regex: /.*/, matchBasename: false };
+  }
   let re = '^';
-  for (let i = 0; i < norm.length; i++) {
+  let i = 0;
+  while (i < norm.length) {
     const ch = norm[i];
     if (ch === '*') {
       if (norm[i + 1] === '*') {
         if (norm[i + 2] === '/') {
           re += '(?:.*/)?';
-          i += 2;
-        } else {
-          re += '.*';
-          i += 1;
+          i += 3;
+          continue;
         }
-      } else {
-        re += '[^/]*';
+        re += '.*';
+        i += 2;
+        continue;
       }
+      re += '[^/]*';
+      i++;
     } else if (ch === '?') {
       re += '[^/]';
+      i++;
+    } else if (ch === '[') {
+      const close = norm.indexOf(']', i + 1);
+      if (close > i + 1) {
+        let cls = norm.slice(i + 1, close);
+        if (cls.startsWith('!')) cls = '^' + cls.slice(1);
+        re += '[' + cls + ']';
+        i = close + 1;
+      } else {
+        re += '\\[';
+        i++;
+      }
+    } else if (ch === '{') {
+      const close = norm.indexOf('}', i + 1);
+      if (close > i + 1) {
+        const alts = norm.slice(i + 1, close).split(',').map(s => s.replace(/[\\^$.|+()[\]{}*?]/g, '\\$&'));
+        re += '(?:' + alts.join('|') + ')';
+        i = close + 1;
+      } else {
+        re += '\\{';
+        i++;
+      }
     } else if ('\\^$.|+()[]{}'.includes(ch)) {
       re += '\\' + ch;
+      i++;
     } else {
       re += ch;
+      i++;
     }
   }
   re += '$';
@@ -485,23 +520,30 @@ class FastModuleResolver {
   }
 
   probePath(basePath) {
+    const accept = (cand) => {
+      if (this.runtimeOnly && isDeclarationFile(cand)) return null;
+      if (!this.fileExists(cand)) return null;
+      return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+    };
+
     // 1. Exact file or TS ESM extension remap (.js -> .ts/.tsx/.d.ts)
     const ext = path.extname(basePath).toLowerCase();
     const remaps = this.tsExtRemap.get(ext);
     if (remaps) {
       const stem = basePath.slice(0, -ext.length);
       for (let i = 0; i < remaps.length; i++) {
-        const cand = stem + remaps[i];
-        if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+        const hit = accept(stem + remaps[i]);
+        if (hit) return hit;
       }
-    } else if (this.fileExists(basePath)) {
-      return this.fileMap ? normalizeVirtualPath(basePath) : toPosix(basePath);
+    } else {
+      const hit = accept(basePath);
+      if (hit) return hit;
     }
 
     // 2. Append extensions
     for (let i = 0; i < this.extensions.length; i++) {
-      const cand = basePath + this.extensions[i];
-      if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+      const hit = accept(basePath + this.extensions[i]);
+      if (hit) return hit;
     }
 
     // 3. Directory index
@@ -510,7 +552,8 @@ class FastModuleResolver {
         const cand = this.fileMap
           ? path.posix.join(basePath, this.indexBases[i])
           : path.join(basePath, this.indexBases[i]);
-        if (this.fileExists(cand)) return this.fileMap ? normalizeVirtualPath(cand) : toPosix(cand);
+        const hit = accept(cand);
+        if (hit) return hit;
       }
     }
     return null;
