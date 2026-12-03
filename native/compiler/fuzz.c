@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "TmtPulseValidator.h"
 #include "dts.h"
 #include "fast-strip.h"
 #include "lowering.h"
@@ -91,6 +92,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char *fs_out = tmt_fast_strip_module(source, width, 0, flags & 1, fs_buf, &fs_len, &fs_edited);
     if (fs_out && fs_len == size && !(fs_len == 11 && memcmp(fs_out, "export {};\n", 11) == 0)) {
       check_projection(source, fs_out, size);
+    }
+    if (fs_out && size > 0 && size <= 1048576U && fs_len <= 1048576U) {
+      TmtPulseValidator_tape vt = { 0 };
+      vt.source = source;
+      vt.size = width;
+      /* Unpatched F* / Pulse Translation Validator oracle: if fast-strip accepts an input
+       * in the certified subset, its output must never be rejected by the verified spec. */
+      uint8_t dummy = 0;
+      uint8_t *vout = fs_len ? (uint8_t *)fs_out : &dummy;
+      if (TmtPulseValidator_validate_erased_module(vt, vout, (uint32_t)fs_len) == 2U) {
+        __builtin_trap();
+      }
     }
 
     fs_lower_buf_t lb = { .record_runs = (flags & 2) != 0 };

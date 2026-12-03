@@ -3,8 +3,10 @@ set -eu
 cd "$(dirname "$0")/.."
 
 tla=${TLA2TOOLS_EXE:-$(command -v tla2tools 2>/dev/null || echo "$HOME/.local/bin/tla2tools")}
-if [ ! -x "$tla" ]; then
-  echo "tla2tools not found (set TLA2TOOLS_EXE or install ~/.local/bin/tla2tools)" >&2
+tla_jar=${TLA2TOOLS_JAR:-}
+
+if [ -z "$tla_jar" ] && [ ! -x "$tla" ]; then
+  echo "tla2tools not found (set TLA2TOOLS_JAR, TLA2TOOLS_EXE, or install ~/.local/bin/tla2tools)" >&2
   exit 1
 fi
 
@@ -16,8 +18,13 @@ run_tlc() {
   cfg=$2
   spec=$3
   printf '[tlc] %s (%s) ... ' "$name" "$cfg"
-  "$tla" -workers auto -deadlock -metadir "$tmp/$name" \
-    -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
+  if [ -n "$tla_jar" ]; then
+    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers auto -deadlock -metadir "$tmp/$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
+  else
+    "$tla" -workers auto -deadlock -metadir "$tmp/$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
+  fi
   echo "OK"
 }
 

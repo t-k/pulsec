@@ -145,7 +145,7 @@ rm -rf "$tmp"
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
-- **Layered formal verification & explicit TCB**: Core parser memory safety, bounds-safe scanning, and termination are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; handwritten C buffer/UTF-8/VLQ/enum primitives (`fast-strip.c`, `lowering.c`, `dts.c`, `source-map.h`) are verified with CBMC; NEON/SSE2 SIMD kernels (`tmt_simd_scan.h`) are equivalence-proved against scalar specs in Z3; batch concurrency and release ordering are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
+- **Layered formal verification & explicit TCB**: Core parser memory safety, bounds-safe scanning, and termination are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; an unpatched F\*/Pulse **Translation Validator** (`verifyErasure` / `compile(..., { certify: true })`) certifies emitted outputs against a byte-level erasure spec; handwritten C buffer/UTF-8/VLQ/enum primitives (`fast-strip.c`, `lowering.c`, `dts.c`, `source-map.h`) are verified with CBMC; NEON/SSE2 SIMD kernels (`tmt_simd_scan.h`) are equivalence-proved against scalar specs in Z3; batch concurrency and release ordering are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
 - **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `isolatedDeclarations` `.d.ts` emission.
 
 ## Requirements

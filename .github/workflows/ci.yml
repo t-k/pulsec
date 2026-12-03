@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   formal:
-    name: Formal Verification (CBMC & Z3)
+    name: Formal Verification (CBMC, Z3 & TLA+)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -23,10 +23,15 @@ jobs:
           persist-credentials: false
       - name: Install CBMC and Z3
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cbmc z3
+      - name: Download pinned TLA+ tools (v1.8.0)
+        run: |
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
       - name: Run CBMC C memory and arithmetic proofs
         run: sh scripts/verify-cbmc.sh
       - name: Run Z3 SIMD equivalence proofs
         run: sh scripts/verify-smt.sh
+      - name: Run TLA+ concurrency and release model checks
+        run: TLA2TOOLS_JAR=/tmp/tla2tools.jar sh scripts/verify-tla.sh
 
   prebuilt:
     name: Prebuilt packages

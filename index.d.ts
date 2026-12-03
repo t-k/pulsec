@@ -45,7 +45,11 @@ export interface CompileOptions {
   experimentalDecorators?: boolean;
   /** Emit decorator design-time metadata (requires `experimentalDecorators`). */
   emitDecoratorMetadata?: boolean;
+  /** Run the unpatched F* / Pulse translation validator on the final emitted code when `true`. Defaults to `false`. */
+  certify?: boolean;
 }
+
+export type ErasureCertification = 'certified' | 'unsupported' | 'rejected';
 
 export interface CompileDiagnostic {
   file: string;
@@ -71,6 +75,8 @@ export interface CompileResult {
   code: string | null;
   sourceMap: SourceMapV3 | null;
   diagnostics: CompileDiagnostic[];
+  /** Present when `options.certify` is `true`. */
+  certification?: ErasureCertification;
 }
 
 export interface EmitDeclarationOptions {
@@ -97,3 +103,11 @@ export function emitDeclaration(
   input: string | Uint8Array,
   options?: EmitDeclarationOptions,
 ): EmitDeclarationResult;
+
+/**
+ * Run the unpatched F* / Pulse translation validator on a `(source, output)` pair.
+ */
+export function verifyErasure(
+  source: string | Uint8Array,
+  output: string | Uint8Array,
+): ErasureCertification;

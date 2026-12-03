@@ -75,7 +75,41 @@ function sourceKind(file) {
 
 let routes;
 let maps;
+function toBuffer(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (typeof value === 'string') return Buffer.from(value);
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  throw new TypeError('Expected a string or Uint8Array');
+}
+
+function verifyErasure(source, output) {
+  const certify = (pulse ??= nativeAddon('compiler-module.node')).certifyErasure;
+  if (typeof certify !== 'function') return 'unsupported';
+  return certify(toBuffer(source), toBuffer(output));
+}
+
 function compile(input, options) {
+  const result = compileCore(input, options);
+  if (options !== undefined && options !== null && options.certify === true) {
+    const file = typeof options.file === 'string' ? options.file.toLowerCase() : '';
+    if (
+      result.code === null ||
+      result.backend !== 'pulse' ||
+      file.endsWith('.cts') ||
+      file.endsWith('.cjs') ||
+      (options.module !== undefined && options.module !== 'preserve' && options.module !== 'esm') ||
+      (options.target !== undefined && options.target !== 'esnext') ||
+      options.experimentalDecorators === true
+    ) {
+      result.certification = 'unsupported';
+    } else {
+      result.certification = verifyErasure(input, result.code);
+    }
+  }
+  return result;
+}
+
+function compileCore(input, options) {
   let file = 'input.ts';
   let flags = 0;
   let defaults = options === undefined;
@@ -177,3 +211,4 @@ function emitDeclaration(input, options) {
 
 exports.compile = compile;
 exports.emitDeclaration = emitDeclaration;
+exports.verifyErasure = verifyErasure;

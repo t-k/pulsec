@@ -7,6 +7,7 @@
 
 #include "Custard.h"
 #ifndef TMT_DIRECT
+#include "TmtPulseValidator.h"
 #include "dts.h"
 #include "dts-batch.h"
 #endif
@@ -1690,6 +1691,39 @@ static bool built_for_running_abi(napi_env env) {
 }
 #endif
 
+#ifndef TMT_DIRECT
+static napi_value certify_erasure(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  NAPI(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  if (argc < 2) goto error;
+  void *src_ptr = NULL, *out_ptr = NULL;
+  size_t src_len = 0, out_len = 0;
+  NAPI(napi_get_buffer_info(env, args[0], &src_ptr, &src_len));
+  NAPI(napi_get_buffer_info(env, args[1], &out_ptr, &out_len));
+  const char *label = "unsupported";
+  if (src_len > 0 && src_len <= source_limit) {
+    uint8_t dummy = 0;
+    TmtPulseValidator_tape tape = { 0 };
+    tape.source = (uint8_t *)src_ptr;
+    tape.size = (uint32_t)src_len;
+    /* If out_len exceeds source_limit it cannot equal src_len; pass empty slice so the
+     * verified validator still classifies whether the input is in the certified subset. */
+    uint8_t *out_bytes = (out_len > 0 && out_len <= source_limit) ? (uint8_t *)out_ptr : &dummy;
+    uint32_t out_width = (out_len <= source_limit) ? (uint32_t)out_len : 0U;
+    uint8_t status = TmtPulseValidator_validate_erased_module(tape, out_bytes, out_width);
+    if (status == 0U) label = "certified";
+    else if (status == 2U) label = "rejected";
+  }
+  napi_value result = NULL;
+  NAPI(napi_create_string_utf8(env, label, NAPI_AUTO_LENGTH, &result));
+  return result;
+error:
+  napi_throw_error(env, NULL, "Native erasure certification arguments failed");
+  return NULL;
+}
+#endif
+
 static napi_value init(napi_env env, napi_value exports) {
   napi_value entry;
 #ifdef TMT_V8_VALIDATOR
@@ -1755,6 +1789,8 @@ static napi_value init(napi_env env, napi_value exports) {
   NAPI(napi_set_named_property(env, exports, "emitDeclarationsBatchSync", entry));
   NAPI(napi_create_function(env, "emitDeclarationsBatchAsync", NAPI_AUTO_LENGTH, emit_declarations_batch_async, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "emitDeclarationsBatchAsync", entry));
+  NAPI(napi_create_function(env, "certifyErasure", NAPI_AUTO_LENGTH, certify_erasure, NULL, &entry));
+  NAPI(napi_set_named_property(env, exports, "certifyErasure", entry));
 #endif
   NAPI(napi_create_function(env, "leadingTripleSlash", NAPI_AUTO_LENGTH, leading_triple_slash, NULL, &entry));
   NAPI(napi_set_named_property(env, exports, "leadingTripleSlash", entry));
