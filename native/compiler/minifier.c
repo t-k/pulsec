@@ -84,29 +84,44 @@ bool tmt_min_buf_push(tmt_min_buf_t *b, uint8_t ch) {
  * Character classification & Unicode whitespace/newline helpers
  * ------------------------------------------------------------------------- */
 
-static inline bool is_ascii_ident_start(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+/* 256-byte lookup tables for single-instruction character classification */
+static const uint8_t MIN_LUT[256] = {
+  /* bit 0 (1): ascii ident start, bit 1 (2): ascii ident cont, bit 2 (4): ws non-nl, bit 3 (8): digit */
+  [' '] = 4, ['\t'] = 4, ['\v'] = 4, ['\f'] = 4,
+  ['$'] = 3, ['_'] = 3,
+  ['0'] = 10, ['1'] = 10, ['2'] = 10, ['3'] = 10, ['4'] = 10,
+  ['5'] = 10, ['6'] = 10, ['7'] = 10, ['8'] = 10, ['9'] = 10,
+  ['A'] = 3, ['B'] = 3, ['C'] = 3, ['D'] = 3, ['E'] = 3, ['F'] = 3, ['G'] = 3, ['H'] = 3, ['I'] = 3,
+  ['J'] = 3, ['K'] = 3, ['L'] = 3, ['M'] = 3, ['N'] = 3, ['O'] = 3, ['P'] = 3, ['Q'] = 3, ['R'] = 3,
+  ['S'] = 3, ['T'] = 3, ['U'] = 3, ['V'] = 3, ['W'] = 3, ['X'] = 3, ['Y'] = 3, ['Z'] = 3,
+  ['a'] = 3, ['b'] = 3, ['c'] = 3, ['d'] = 3, ['e'] = 3, ['f'] = 3, ['g'] = 3, ['h'] = 3, ['i'] = 3,
+  ['j'] = 3, ['k'] = 3, ['l'] = 3, ['m'] = 3, ['n'] = 3, ['o'] = 3, ['p'] = 3, ['q'] = 3, ['r'] = 3,
+  ['s'] = 3, ['t'] = 3, ['u'] = 3, ['v'] = 3, ['w'] = 3, ['x'] = 3, ['y'] = 3, ['z'] = 3,
+};
+
+static inline bool is_ascii_ident_start(uint8_t c) { return (MIN_LUT[c] & 1U) != 0; }
+static inline bool is_ascii_ident_cont(uint8_t c)  { return (MIN_LUT[c] & 2U) != 0; }
+static inline bool is_ident_cont_byte(uint8_t c)   { return (MIN_LUT[c] & 2U) != 0 || c >= 0x80U; }
+static inline bool is_digit(uint8_t c)             { return (MIN_LUT[c] & 8U) != 0; }
+static inline bool is_ws_non_nl(uint8_t c)         { return (MIN_LUT[c] & 4U) != 0; }
+static inline bool is_nl(uint8_t c)                { return c == '\n' || c == '\r'; }
+
+/* Fast inline buffer append/push when capacity is already reserved (common hot path). */
+static inline bool min_buf_push_fast(tmt_min_buf_t *b, uint8_t ch) {
+  if (__builtin_expect(b->len < b->cap && !b->oom, 1)) {
+    b->data[b->len++] = ch;
+    return true;
+  }
+  return tmt_min_buf_push(b, ch);
 }
 
-static inline bool is_ascii_ident_cont(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-         (c >= '0' && c <= '9') || c == '_' || c == '$';
-}
-
-static inline bool is_ident_cont_byte(uint8_t c) {
-  return is_ascii_ident_cont(c) || c >= 0x80U;
-}
-
-static inline bool is_digit(uint8_t c) {
-  return c >= '0' && c <= '9';
-}
-
-static inline bool is_ws_non_nl(uint8_t c) {
-  return c == ' ' || c == '\t' || c == '\v' || c == '\f';
-}
-
-static inline bool is_nl(uint8_t c) {
-  return c == '\n' || c == '\r';
+static inline bool min_buf_append_fast(tmt_min_buf_t *b, const uint8_t *src, size_t n) {
+  if (__builtin_expect(n <= b->cap - b->len && !b->oom, 1)) {
+    if (n > 0) memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return true;
+  }
+  return tmt_min_buf_append(b, src, n);
 }
 
 static inline bool is_utf8_nbsp(const uint8_t *src, uint32_t len, uint32_t pos) {
@@ -561,6 +576,12 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
  * ------------------------------------------------------------------------- */
 
 static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, min_tok_vec_t *out) {
+  /* Pre-reserve token vector to eliminate realloc churn on typical JS inputs */
+  uint32_t init_cap = len / 3U + 64U;
+  if ((size_t)init_cap <= SIZE_MAX / sizeof(min_tok_t)) {
+    min_tok_t *pre = (min_tok_t *)malloc((size_t)init_cap * sizeof(min_tok_t));
+    if (pre) { out->items = pre; out->cap = init_cap; }
+  }
   uint32_t pos = 0;
   bool regex_allowed = true;
   bool next_paren_is_ctrl = false;
@@ -1788,24 +1809,24 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
 
       if (must_nl) {
-        if (!tmt_min_buf_push(out, '\n')) return false;
+        if (!min_buf_push_fast(out, '\n')) return false;
       } else if (needs_space_between(prev_last_ch, first_ch, prev_kind, prev_num_has_dot, cur_kind)) {
-        if (!tmt_min_buf_push(out, ' ')) return false;
+        if (!min_buf_push_fast(out, ' ')) return false;
       }
     }
 
     if (is_shorthand_expand) {
-      if (!tmt_min_buf_append(out, emit_ptr, emit_len)) return false;
-      if (!tmt_min_buf_push(out, ':')) return false;
-      if (!tmt_min_buf_append(out, mangled_ptr, mangled_len)) return false;
+      if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
+      if (!min_buf_push_fast(out, ':')) return false;
+      if (!min_buf_append_fast(out, mangled_ptr, mangled_len)) return false;
       prev_last_ch = mangled_ptr[mangled_len - 1U];
     } else if (wrap_parens) {
-      if (!tmt_min_buf_push(out, '(')) return false;
-      if (!tmt_min_buf_append(out, emit_ptr, emit_len)) return false;
-      if (!tmt_min_buf_push(out, ')')) return false;
+      if (!min_buf_push_fast(out, '(')) return false;
+      if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
+      if (!min_buf_push_fast(out, ')')) return false;
       prev_last_ch = ')';
     } else {
-      if (!tmt_min_buf_append(out, emit_ptr, emit_len)) return false;
+      if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
       prev_last_ch = emit_ptr[emit_len - 1U];
     }
 

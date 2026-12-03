@@ -148,6 +148,8 @@ typedef struct {
 
 typedef struct {
   char *local_name;        /* local identifier in this module */
+  uint64_t local_hash;     /* precomputed FNV-1a hash for O(1) fast reject */
+  uint32_t local_len;
   char *imported_name;     /* "default", "*", or named export */
   uint32_t req_idx;        /* index into `reqs[]` */
   bool is_namespace;

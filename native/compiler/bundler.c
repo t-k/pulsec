@@ -7,7 +7,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 /* -------------------------------------------------------------------------
@@ -167,10 +169,78 @@ typedef struct {
 } vfile_entry_t;
 
 typedef struct {
+  uint64_t hash;
+  int8_t val; /* -1 = empty, 0 = false, 1 = true */
+} bnd_bool_cache_slot_t;
+
+typedef struct {
+  bnd_bool_cache_slot_t *slots;
+  uint32_t count;
+  uint32_t cap;
+} bnd_bool_cache_t;
+
+static void bool_cache_free(bnd_bool_cache_t *c) {
+  free(c->slots);
+  c->slots = NULL;
+  c->count = 0;
+  c->cap = 0;
+}
+
+static int8_t bool_cache_get(const bnd_bool_cache_t *c, uint64_t h) {
+  if (!c->slots || !c->cap) return -1;
+  if (!h) h = 1ULL;
+  uint32_t mask = c->cap - 1U;
+  uint32_t idx = (uint32_t)h & mask;
+  for (uint32_t p = 0; p < c->cap; p++) {
+    if (c->slots[idx].val < 0) return -1;
+    if (c->slots[idx].hash == h) return c->slots[idx].val;
+    idx = (idx + 1U) & mask;
+  }
+  return -1;
+}
+
+static void bool_cache_set(bnd_bool_cache_t *c, uint64_t h, bool v) {
+  if (!h) h = 1ULL;
+  if (c->count * 2U >= c->cap) {
+    uint32_t ncap = c->cap ? c->cap * 2U : 256U;
+    bnd_bool_cache_slot_t *ns = (bnd_bool_cache_slot_t *)malloc((size_t)ncap * sizeof(bnd_bool_cache_slot_t));
+    if (!ns) return;
+    for (uint32_t i = 0; i < ncap; i++) { ns[i].hash = 0; ns[i].val = -1; }
+    uint32_t mask = ncap - 1U;
+    for (uint32_t i = 0; i < c->cap; i++) {
+      if (c->slots[i].val < 0) continue;
+      uint32_t idx = (uint32_t)c->slots[i].hash & mask;
+      while (ns[idx].val >= 0) idx = (idx + 1U) & mask;
+      ns[idx] = c->slots[i];
+    }
+    free(c->slots);
+    c->slots = ns;
+    c->cap = ncap;
+  }
+  uint32_t mask = c->cap - 1U;
+  uint32_t idx = (uint32_t)h & mask;
+  for (uint32_t p = 0; p < c->cap; p++) {
+    if (c->slots[idx].val < 0) {
+      c->slots[idx].hash = h;
+      c->slots[idx].val = v ? 1 : 0;
+      c->count++;
+      return;
+    }
+    if (c->slots[idx].hash == h) {
+      c->slots[idx].val = v ? 1 : 0;
+      return;
+    }
+    idx = (idx + 1U) & mask;
+  }
+}
+
+typedef struct {
   vfile_entry_t *entries;
   uint32_t count;
   int32_t *ht;
   uint32_t ht_cap;
+  bnd_bool_cache_t stat_cache; /* file path -> exists (eliminates repeated stat() syscalls) */
+  bnd_bool_cache_t se_cache;   /* directory path -> sideEffects (eliminates repeated package.json scans!) */
   const tmt_bnd_options_t *opts;
 } bnd_resolver_t;
 
@@ -206,6 +276,8 @@ static void resolver_free(bnd_resolver_t *r) {
   for (uint32_t i = 0; i < r->count; i++) free(r->entries[i].norm_path);
   free(r->entries);
   free(r->ht);
+  bool_cache_free(&r->stat_cache);
+  bool_cache_free(&r->se_cache);
 }
 
 static const vfile_entry_t *resolver_find_vfile(const bnd_resolver_t *r, const char *norm_path) {
@@ -223,11 +295,16 @@ static const vfile_entry_t *resolver_find_vfile(const bnd_resolver_t *r, const c
   }
 }
 
-static bool resolver_file_exists(const bnd_resolver_t *r, const char *p) {
+static bool resolver_file_exists(bnd_resolver_t *r, const char *p) {
   if (path_is_decl_file(p)) return false; /* Runtime-only policy: NEVER resolve .d.ts! */
   if (r->count > 0) return resolver_find_vfile(r, p) != NULL;
+  uint64_t h = bnd_fnv1a_cstr(p);
+  int8_t cached = bool_cache_get(&r->stat_cache, h);
+  if (cached >= 0) return cached != 0;
   struct stat st;
-  return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+  bool ok = (stat(p, &st) == 0 && S_ISREG(st.st_mode));
+  bool_cache_set(&r->stat_cache, h, ok);
+  return ok;
 }
 
 static uint8_t *resolver_read_file(const bnd_resolver_t *r, const char *p, uint32_t *out_len) {
@@ -241,6 +318,31 @@ static uint8_t *resolver_read_file(const bnd_resolver_t *r, const char *p, uint3
     *out_len = ve->data_len;
     return buf;
   }
+#if !defined(_WIN32)
+  int fd = open(p, O_RDONLY);
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > 0x3FFFFFFFULL) {
+    close(fd);
+    return NULL;
+  }
+  size_t sz = (size_t)st.st_size;
+  uint8_t *buf = (uint8_t *)malloc(sz + 1U);
+  if (!buf) { close(fd); return NULL; }
+  size_t got = 0;
+  while (got < sz) {
+    ssize_t n = read(fd, buf + got, sz - got);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+    got += (size_t)n;
+  }
+  close(fd);
+  buf[got] = '\0';
+  *out_len = (uint32_t)got;
+  return buf;
+#else
   FILE *fp = fopen(p, "rb");
   if (!fp) return NULL;
   if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
@@ -254,11 +356,21 @@ static uint8_t *resolver_read_file(const bnd_resolver_t *r, const char *p, uint3
   buf[got] = '\0';
   *out_len = (uint32_t)got;
   return buf;
+#endif
 }
 
-static bool resolver_check_side_effects(const bnd_resolver_t *r, const char *mod_path) {
-  /* Walk up looking for nearest package.json and check `"sideEffects": false` */
-  char *cur = path_dirname(mod_path);
+static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path) {
+  char *dir = path_dirname(mod_path);
+  if (!dir) return true;
+  uint64_t dh = bnd_fnv1a_cstr(dir);
+  int8_t cached = bool_cache_get(&r->se_cache, dh);
+  if (cached >= 0) {
+    free(dir);
+    return cached != 0;
+  }
+
+  /* Walk up looking for nearest package.json (cached per directory -> O(dirs) instead of O(files * depth)!) */
+  char *cur = bnd_strdup(dir);
   bool has_se = true;
   for (int depth = 0; depth < 16 && cur; depth++) {
     char *pkg = path_join_norm(cur, "package.json");
@@ -267,7 +379,6 @@ static bool resolver_check_side_effects(const bnd_resolver_t *r, const char *mod
       uint8_t *pdata = resolver_read_file(r, pkg, &plen);
       free(pkg);
       if (pdata) {
-        /* Fast check for `"sideEffects": false` */
         const char *hit = strstr((const char *)pdata, "\"sideEffects\"");
         if (hit) {
           hit += 13;
@@ -284,6 +395,8 @@ static bool resolver_check_side_effects(const bnd_resolver_t *r, const char *mod
     cur = parent;
   }
   free(cur);
+  bool_cache_set(&r->se_cache, dh, has_se);
+  free(dir);
   return has_se;
 }
 
@@ -301,7 +414,7 @@ static inline bool buf_cstr(tmt_min_buf_t *b, const char *s) {
   return s ? tmt_min_buf_append(b, (const uint8_t *)s, strlen(s)) : true;
 }
 
-static char *resolver_probe(const bnd_resolver_t *r, const char *base) {
+static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   static const char *const EXTS[] = { ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" };
   size_t bl = strlen(base);
 
@@ -363,7 +476,7 @@ static char *resolver_probe(const bnd_resolver_t *r, const char *base) {
   return NULL;
 }
 
-static char *resolver_resolve(const bnd_resolver_t *r, const char *from_file, const char *spec, bool *is_external) {
+static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool *is_external) {
   *is_external = false;
   if (!spec || !spec[0]) return NULL;
   if (resolver_is_external(r, spec)) {

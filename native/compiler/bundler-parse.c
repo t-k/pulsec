@@ -83,6 +83,8 @@ static int32_t mod_add_import(bnd_mod_t *m, const char *local, const char *impor
   bnd_import_binding_t *b;
   BND_PUSH_VEC(m->imports, m->import_count, m->import_cap, bnd_import_binding_t, b);
   b->local_name = bnd_strdup(local);
+  b->local_len = (uint32_t)strlen(local);
+  b->local_hash = bnd_fnv1a((const uint8_t *)local, b->local_len);
   b->imported_name = bnd_strdup(imported);
   b->req_idx = req_idx;
   b->is_namespace = is_ns;
@@ -782,6 +784,16 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
   return n - 1U;
 }
 
+static int32_t find_decl_by_name_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+  for (uint32_t i = 0; i < m->decl_count; i++) {
+    if (m->decls[i].name_hash == h && m->decls[i].name_len == len &&
+        memcmp(m->decls[i].name, src + start, len) == 0) {
+      return (int32_t)i;
+    }
+  }
+  return -1;
+}
+
 static int32_t find_decl_by_name(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len) {
   uint64_t h = bnd_fnv1a(src + start, len);
   for (uint32_t i = 0; i < m->decl_count; i++) {
@@ -793,9 +805,9 @@ static int32_t find_decl_by_name(const bnd_mod_t *m, const uint8_t *src, uint32_
   return -1;
 }
 
-static int32_t find_import_by_local(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len) {
+static int32_t find_import_by_local_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
   for (uint32_t i = 0; i < m->import_count; i++) {
-    if (strlen(m->imports[i].local_name) == len &&
+    if (m->imports[i].local_hash == h && m->imports[i].local_len == len &&
         memcmp(m->imports[i].local_name, src + start, len) == 0) {
       return (int32_t)i;
     }
@@ -1303,12 +1315,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
                     if (nf->names[fi] == rh) { shadowed_param = true; break; }
                   }
                   if (!shadowed_param) {
-                    int32_t imp_i = find_import_by_local(m, src, toks[pk].start, toks[pk].len);
+                    int32_t imp_i = find_import_by_local_h(m, src, toks[pk].start, toks[pk].len, rh);
                     if (imp_i >= 0) {
                       mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT);
                       stmt_add_ref_import(st, (uint32_t)imp_i);
                     } else {
-                      int32_t dec_i = find_decl_by_name(m, src, toks[pk].start, toks[pk].len);
+                      int32_t dec_i = find_decl_by_name_h(m, src, toks[pk].start, toks[pk].len, rh);
                       if (dec_i >= 0) {
                         mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U);
                         stmt_add_ref_decl(st, (uint32_t)dec_i);
@@ -1393,8 +1405,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
       /* O(1) declaration name skip */
       if (toks[k].flags & BTF_DECL_NAME) continue;
 
-      /* Resolve against top-level imports or declarations */
-      int32_t imp_i = find_import_by_local(m, src, toks[k].start, toks[k].len);
+      /* Resolve against top-level imports or declarations (pre-hashed O(1) fast reject) */
+      int32_t imp_i = find_import_by_local_h(m, src, toks[k].start, toks[k].len, ih);
       if (imp_i >= 0) {
         uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U);
         /* Detect `ns.f()` method call to preserve `this` (Astra Must Fix #3) */
@@ -1408,7 +1420,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
         continue;
       }
 
-      int32_t dec_i = find_decl_by_name(m, src, toks[k].start, toks[k].len);
+      int32_t dec_i = find_decl_by_name_h(m, src, toks[k].start, toks[k].len, ih);
       if (dec_i >= 0) {
         uint32_t rflags = is_shorthand ? BND_REF_SHORTHAND : 0U;
         mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags);

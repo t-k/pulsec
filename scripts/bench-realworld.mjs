@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { compile, compileBatch } from '../src/compiler.mjs';
 import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
+import { minify as pulsecMinify } from '../packages/minifier/src/index.mjs';
+import { bundle as pulsecBundle } from '../packages/bundler/src/index.mjs';
 import { ensureRealworldCorpus } from './fetch-realworld-benchmarks.mjs';
 
 const { values } = parseArgs({
@@ -44,6 +47,9 @@ async function tryLoad(name) {
 
 const oxc = await tryLoad('oxc-transform');
 const swcNext = await tryLoad('@swc-next/core');
+const oxcMinify = await tryLoad('oxc-minify');
+const esbuild = await tryLoad('esbuild');
+const rolldown = await tryLoad('rolldown');
 
 function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
@@ -83,6 +89,8 @@ const corpus = await ensureRealworldCorpus({
 
 const compileResults = [];
 const dtsResults = [];
+const minifyResults = [];
+const bundleResults = [];
 
 // ============================================================================
 // 1. Real-world Compile Benchmarks
@@ -342,11 +350,120 @@ for (const { suite, entries } of corpus.values()) {
   });
 }
 
+// ============================================================================
+// 3. Real-world Minify Benchmarks (@pulsec/minifier vs oxc-minify, esbuild)
+// ============================================================================
+for (const { suite, entries } of corpus.values()) {
+  if (!['typescript-checker', 'zod', 'vuejs-core'].includes(suite.id)) continue;
+  const jsItems = [];
+  for (const e of entries) {
+    try {
+      const r = compile(e.bytes, { file: e.path });
+      if (r.code && r.diagnostics.length === 0) {
+        jsItems.push({ file: e.path.replace(/\.tsx?$/, '.js'), str: r.code, buf: Buffer.from(r.code, 'utf8') });
+      }
+    } catch {
+      // skip
+    }
+  }
+  if (jsItems.length === 0) continue;
+  const totalBytes = jsItems.reduce((s, x) => s + x.buf.length, 0);
+  const engines = {
+    pulsecBuf: () => { for (const x of jsItems) pulsecMinify(x.buf, { module: true }); },
+    pulsecStr: () => { for (const x of jsItems) pulsecMinify(x.str, { module: true }); },
+  };
+  if (oxcMinify) {
+    engines.oxcMinify = () => { for (const x of jsItems) oxcMinify.minifySync(x.file, x.str); };
+  }
+  if (esbuild) {
+    engines.esbuild = () => { for (const x of jsItems) esbuild.transformSync(x.str, { minify: true, loader: 'js' }); };
+  }
+  const m = await measureInterleaved(engines);
+  const comps = [m.oxcMinify, m.esbuild].filter(v => v !== undefined);
+  const bestComp = comps.length > 0 ? Math.min(...comps) : null;
+  minifyResults.push({
+    suite: `${suite.name} (${suite.tag})`,
+    files: jsItems.length,
+    sizeKB: +(totalBytes / 1024).toFixed(1),
+    pulsecBufMs: +m.pulsecBuf.toFixed(2),
+    pulsecStrMs: +m.pulsecStr.toFixed(2),
+    oxcMinifyMs: m.oxcMinify !== undefined ? +m.oxcMinify.toFixed(2) : null,
+    esbuildMs: m.esbuild !== undefined ? +m.esbuild.toFixed(2) : null,
+    ratioVsBest: bestComp !== null ? +(bestComp / m.pulsecStr).toFixed(2) : null,
+  });
+}
+
+// ============================================================================
+// 4. Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild on Zod)
+// ============================================================================
+const zodSuite = corpus.get('zod');
+if (zodSuite && zodSuite.entries.length > 0) {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'pulsec-realworld-zod-'));
+  try {
+    for (const e of zodSuite.entries) {
+      const dest = join(tmpRoot, e.path);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, e.bytes);
+    }
+    const candidates = [
+      'packages/zod/src/v4/classic/index.ts',
+      'packages/zod/src/v4/index.ts',
+      'packages/zod/src/index.ts',
+    ];
+    const entryRel = candidates.find(c => zodSuite.entries.some(e => e.path === c));
+    if (entryRel) {
+      const entryAbs = join(tmpRoot, entryRel);
+      const totalBytes = zodSuite.entries.reduce((s, e) => s + e.bytes.length, 0);
+      for (const isMin of [false, true]) {
+        const engines = {
+          pulsec: () => pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin }),
+        };
+        if (esbuild) {
+          engines.esbuild = () => esbuild.build({ entryPoints: [entryAbs], bundle: true, format: 'esm', minify: isMin, write: false });
+        }
+        if (rolldown) {
+          engines.rolldown = async () => {
+            const b = await rolldown.rolldown({ input: entryAbs });
+            await b.generate({ format: 'esm', minify: isMin });
+            await b.close();
+          };
+        }
+        try {
+          const m = await measureInterleaved(engines);
+          const comps = [m.rolldown, m.esbuild].filter(v => v !== undefined);
+          const bestComp = comps.length > 0 ? Math.min(...comps) : null;
+          bundleResults.push({
+            suite: `Zod ${zodSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`,
+            files: zodSuite.entries.length,
+            sizeKB: +(totalBytes / 1024).toFixed(1),
+            pulsecMs: +m.pulsec.toFixed(2),
+            rolldownMs: m.rolldown !== undefined ? +m.rolldown.toFixed(2) : null,
+            esbuildMs: m.esbuild !== undefined ? +m.esbuild.toFixed(2) : null,
+            ratioVsBest: bestComp !== null ? +(bestComp / m.pulsec).toFixed(2) : null,
+          });
+        } catch (err) {
+          if (values.verbose) console.error(`[bundle:zod minify=${isMin}] skipped:`, err.message);
+        }
+      }
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
 console.log('\n=== Real-world Compile Benchmarks ===');
 console.table(compileResults.map(({ backends: _b, id: _i, ...rest }) => rest));
 if (dtsResults.length > 0) {
   console.log('\n=== Real-world isolatedDeclarations (.d.ts) Benchmarks ===');
   console.table(dtsResults.map(({ backends: _b, id: _i, ...rest }) => rest));
+}
+if (minifyResults.length > 0) {
+  console.log('\n=== Real-world Minify Benchmarks (@pulsec/minifier vs oxc-minify, esbuild) ===');
+  console.table(minifyResults);
+}
+if (bundleResults.length > 0) {
+  console.log('\n=== Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild) ===');
+  console.table(bundleResults);
 }
 
 const mdLines = [
@@ -373,6 +490,30 @@ if (dtsResults.length > 0) {
   );
 }
 
+if (minifyResults.length > 0) {
+  mdLines.push(
+    '### Real-World Minify (`@pulsec/minifier` vs `oxc-minify`, `esbuild`)',
+    '| Suite | Files | Size (KB) | `@pulsec/minifier` Buf (ms) | `@pulsec/minifier` Str (ms) | `oxc-minify` (ms) | `esbuild` (ms) | Ratio vs Best (Str) |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...minifyResults.map(r =>
+      `| ${r.suite} | ${r.files} | ${r.sizeKB} | **${r.pulsecBufMs}** | **${r.pulsecStrMs}** | ${r.oxcMinifyMs ?? '-'} | ${r.esbuildMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} |`,
+    ),
+    '',
+  );
+}
+
+if (bundleResults.length > 0) {
+  mdLines.push(
+    '### Real-World Bundle (`@pulsec/bundler` vs `rolldown`, `esbuild`)',
+    '| Suite | Files | Size (KB) | `@pulsec/bundler` (ms) | `rolldown` (ms) | `esbuild` (ms) | Ratio vs Best |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...bundleResults.map(r =>
+      `| ${r.suite} | ${r.files} | ${r.sizeKB} | **${r.pulsecMs}** | ${r.rolldownMs ?? '-'} | ${r.esbuildMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} |`,
+    ),
+    '',
+  );
+}
+
 if (values.summary) {
   appendFileSync(values.summary, mdLines.join('\n') + '\n', 'utf8');
 }
@@ -384,5 +525,7 @@ if (values.json) {
     rounds,
     compile: compileResults,
     dts: dtsResults,
+    minify: minifyResults,
+    bundle: bundleResults,
   }, null, 2) + '\n', 'utf8');
 }
