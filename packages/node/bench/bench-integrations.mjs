@@ -13,6 +13,10 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const registerUrl = pathToFileURL(path.resolve(__dirname, '../src/register.mjs')).href;
 
+const compIdx = process.argv.indexOf('--competitors-dir');
+const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : null;
+const compRequire = competitorsDir ? createRequire(path.join(path.resolve(competitorsDir), 'package.json')) : null;
+
 function median(values) {
   const s = [...values].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
@@ -92,6 +96,45 @@ if (ts) {
   console.log(`Speedup vs typescript transpileModule:          ${(tsMs / viteCold).toFixed(1)}x (cold), ${(tsMs / viteWarm).toFixed(1)}x (warm LRU)`);
 }
 
+if (compRequire) {
+  try {
+    const esbuild = compRequire('esbuild');
+    const esbMs = benchSync('esbuild transformSync (200 files, map=on)', 7, () => {
+      for (let i = 0; i < samples.length; i++) {
+        esbuild.transformSync(samples[i].code, {
+          sourcefile: samples[i].id,
+          loader: 'ts',
+          target: 'esnext',
+          sourcemap: true,
+        });
+      }
+    });
+    console.log(`Speedup vs esbuild transformSync:               ${(esbMs / viteCold).toFixed(2)}x (@pulsec/vite cold), ${(esbMs / vitestCold).toFixed(2)}x (@pulsec/vitest cold)`);
+  } catch {}
+  try {
+    const oxc = compRequire('oxc-transform');
+    const oxcMs = benchSync('oxc-transform transform (200 files, map=on)', 7, () => {
+      for (let i = 0; i < samples.length; i++) {
+        oxc.transform(samples[i].id, samples[i].code, { sourcemap: true });
+      }
+    });
+    console.log(`Speedup vs oxc-transform:                       ${(oxcMs / viteCold).toFixed(2)}x (@pulsec/vite cold), ${(oxcMs / vitestCold).toFixed(2)}x (@pulsec/vitest cold)`);
+  } catch {}
+  try {
+    const swc = compRequire('@swc/core');
+    const swcMs = benchSync('@swc/core transformSync (200 files, map=on)', 7, () => {
+      for (let i = 0; i < samples.length; i++) {
+        swc.transformSync(samples[i].code, {
+          filename: samples[i].id,
+          sourceMaps: true,
+          jsc: { parser: { syntax: 'typescript' }, target: 'esnext' },
+        });
+      }
+    });
+    console.log(`Speedup vs @swc/core transformSync:             ${(swcMs / viteCold).toFixed(2)}x (@pulsec/vite cold), ${(swcMs / vitestCold).toFixed(2)}x (@pulsec/vitest cold)`);
+  } catch {}
+}
+
 // Node.js loader startup + execution benchmark
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-bench-'));
 try {
@@ -105,7 +148,7 @@ try {
   const entry = path.join(tmp, 'entry.ts');
   fs.writeFileSync(
     entry,
-    files.map((_, i) => `import { Service${i}, State${i} } from "./m${i}";`).join('\n') +
+    files.map((_, i) => `import { Service${i}, State${i} } from "./m${i}.ts";`).join('\n') +
     '\nconst total: number = ' +
     files.map((_, i) => `new Service${i}({ id: ${i + 1}, tags: [] }, State${i}.Active).compute(1, 2)`).join(' + ') +
     ';\nif (total <= 0) throw new Error("bad");\n',
@@ -121,9 +164,24 @@ try {
     for (const f of files) transformFile(f, { format: 'module' }, nodeCache);
   });
 
-  benchSync('node --import @pulsec/node/register (40 mods)', 5, () => {
+  const pulsecNodeMs = benchSync('node --import @pulsec/node/register (40 mods)', 5, () => {
     execFileSync(process.execPath, ['--import', registerUrl, entry], { stdio: 'pipe' });
   });
+
+  const nodeNativeMs = benchSync('node --experimental-transform-types (40 mods)', 5, () => {
+    execFileSync(process.execPath, ['--experimental-transform-types', '--no-warnings', entry], { stdio: 'pipe' });
+  });
+  console.log(`Speedup vs Node 24 --experimental-transform:    ${(nodeNativeMs / pulsecNodeMs).toFixed(2)}x`);
+
+  if (competitorsDir) {
+    const tsxBin = path.join(path.resolve(competitorsDir), 'node_modules/.bin/tsx');
+    if (fs.existsSync(tsxBin)) {
+      const tsxMs = benchSync('tsx (esbuild) startup+exec (40 mods)', 5, () => {
+        execFileSync(tsxBin, [entry], { stdio: 'pipe' });
+      });
+      console.log(`Speedup vs tsx:                                 ${(tsxMs / pulsecNodeMs).toFixed(2)}x`);
+    }
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -121,16 +121,27 @@ function getPackageTypeUncached(filePath) {
     if (hasFileDirect(pkgPath)) {
       try {
         const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-        if (pkg && (pkg.type === 'module' || pkg.type === 'commonjs')) {
-          return pkg.type;
+        if (pkg && typeof pkg === 'object') {
+          if (pkg.type === 'module') return 'module';
+          if (pkg.type === 'commonjs') return 'commonjs';
         }
       } catch {
         // ignore malformed package.json
       }
+      // Nearest package.json establishes the package boundary; do not walk past it.
+      return null;
     }
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
+  }
+  return null;
+}
+
+function detectFormatFromSource(buf) {
+  const text = typeof buf === 'string' ? buf : buf.toString('utf8');
+  if (/^\s*(?:import\s|export\s|await\s)/m.test(text)) {
+    return 'module';
   }
   return 'commonjs';
 }
@@ -147,10 +158,12 @@ class LoaderFsCache {
     this.stats = { hits: 0, misses: 0 };
   }
 
-  getDir(dirPath) {
+  getDir(dirPath, forceRefresh = false) {
     let entry = this.dirCache.get(dirPath);
-    if (entry !== undefined) return entry;
+    if (entry !== undefined && !forceRefresh) return entry;
     try {
+      const st = fs.statSync(dirPath);
+      if (entry && entry.mtimeMs === st.mtimeMs) return entry;
       const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
       const files = new Set();
       const dirs = new Set();
@@ -163,7 +176,7 @@ class LoaderFsCache {
           dirs.add(d.name);
         }
       }
-      entry = { files, dirs };
+      entry = { files, dirs, mtimeMs: st.mtimeMs };
     } catch {
       entry = null;
     }
@@ -171,11 +184,15 @@ class LoaderFsCache {
     return entry;
   }
 
-  hasFile(candidatePath) {
+  hasFile(candidatePath, allowRefresh = true) {
     const dir = path.dirname(candidatePath);
     const base = path.basename(candidatePath);
-    const entry = this.getDir(dir);
-    if (!entry || !entry.files.has(base)) return false;
+    let entry = this.getDir(dir, false);
+    if (!entry || !entry.files.has(base)) {
+      if (!allowRefresh) return false;
+      entry = this.getDir(dir, true);
+      if (!entry || !entry.files.has(base)) return false;
+    }
     if (entry.dirs.has(base)) {
       return hasFileDirect(candidatePath);
     }
@@ -229,7 +246,7 @@ class LoaderFsCache {
 
     const visited = [];
     let cur = startDir;
-    let found = 'commonjs';
+    let found = null;
     while (true) {
       const existing = this.pkgTypeCache.get(cur);
       if (existing !== undefined) {
@@ -241,13 +258,15 @@ class LoaderFsCache {
       if (entry && entry.files.has('package.json')) {
         try {
           const pkg = JSON.parse(fs.readFileSync(path.join(cur, 'package.json'), 'utf8'));
-          if (pkg && (pkg.type === 'module' || pkg.type === 'commonjs')) {
-            found = pkg.type;
-            break;
+          if (pkg && typeof pkg === 'object') {
+            if (pkg.type === 'module') found = 'module';
+            else if (pkg.type === 'commonjs') found = 'commonjs';
           }
         } catch {
           // ignore malformed package.json
         }
+        // Nearest package.json establishes the package boundary.
+        break;
       }
       const parent = path.dirname(cur);
       if (parent === cur) break;
@@ -262,7 +281,9 @@ class LoaderFsCache {
 
   setTransform(key, entry) {
     if (this.maxTransformEntries <= 0) return;
-    if (this.transformCache.size >= this.maxTransformEntries) {
+    if (this.transformCache.has(key)) {
+      this.transformCache.delete(key);
+    } else if (this.transformCache.size >= this.maxTransformEntries) {
       const oldest = this.transformCache.keys().next().value;
       if (oldest !== undefined) this.transformCache.delete(oldest);
     }
@@ -317,19 +338,25 @@ function transformFile(filePath, options = {}, cache = null) {
   }
 
   const cacheKey = cache
-    ? `${absPath}\0${format}\0${mode}\0${jsx || ''}\0${target}\0${emitMap ? 1 : 0}\0${experimentalDecorators ? 1 : 0}\0${emitDecoratorMetadata ? 1 : 0}`
+    ? `${absPath}\0${format || 'auto'}\0${mode}\0${jsx || ''}\0${target}\0${emitMap ? 1 : 0}\0${experimentalDecorators ? 1 : 0}\0${emitDecoratorMetadata ? 1 : 0}`
     : null;
 
   if (cache && cacheKey) {
     const hit = cache.transformCache.get(cacheKey);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      // Refresh LRU position and return an isolated copy.
+      cache.transformCache.delete(cacheKey);
+      cache.transformCache.set(cacheKey, hit);
       cache.stats.hits++;
-      return hit.result;
+      return { ...hit.result };
     }
     cache.stats.misses++;
   }
 
   const raw = fs.readFileSync(absPath);
+  if (!format) {
+    format = detectFormatFromSource(raw);
+  }
   // Keep optional flags undefined when unset so pulsec takes its fastest native V8 route.
   const compileOpts = mode === 'strip'
     ? {
@@ -372,8 +399,10 @@ function transformFile(filePath, options = {}, cache = null) {
       result,
     });
   }
-  return result;
+  return { ...result };
 }
+
+const preserveSymlinks = process.execArgv.includes('--preserve-symlinks');
 
 /**
  * Creates synchronous Node.js `module.registerHooks` callbacks backed by pulsec.
@@ -415,8 +444,16 @@ function createHooks(options = {}) {
         if (resolved && !isInternalLoaderOrCompilerPath(resolved)) {
           const ext = getTransformableExt(resolved, includeJs);
           if (ext) {
+            let finalPath = resolved;
+            if (!preserveSymlinks) {
+              try {
+                finalPath = fs.realpathSync(resolved);
+              } catch {
+                // fall back to resolved path
+              }
+            }
             return {
-              url: `${pathToFileURL(resolved).href}${suffix}`,
+              url: `${pathToFileURL(finalPath).href}${suffix}`,
               shortCircuit: true,
             };
           }
@@ -428,6 +465,9 @@ function createHooks(options = {}) {
 
   function load(url, context, nextLoad) {
     if (!url.startsWith('file:')) {
+      return nextLoad(url, context);
+    }
+    if (context && context.importAttributes && context.importAttributes.type) {
       return nextLoad(url, context);
     }
     const { base: cleanUrl } = splitUrlSuffix(url);
@@ -454,7 +494,7 @@ function createHooks(options = {}) {
   return { resolve, load, cache };
 }
 
-let activeRegistration = null;
+const activeRegistrations = [];
 
 /**
  * Registers pulsec's synchronous module hooks with Node.js (`module.registerHooks`).
@@ -465,14 +505,16 @@ function register(options = {}) {
   }
   const { resolve, load, cache } = createHooks(options);
   const handle = moduleApi.registerHooks({ resolve, load });
+  let deregistered = false;
   const registration = {
     unregister() {
+      if (deregistered) return;
+      deregistered = true;
       if (handle && typeof handle.deregister === 'function') {
         handle.deregister();
       }
-      if (activeRegistration === registration) {
-        activeRegistration = null;
-      }
+      const idx = activeRegistrations.lastIndexOf(registration);
+      if (idx >= 0) activeRegistrations.splice(idx, 1);
     },
     clearCache() {
       if (cache) cache.clear();
@@ -480,13 +522,14 @@ function register(options = {}) {
     cache,
     hooks: { resolve, load },
   };
-  activeRegistration = registration;
+  activeRegistrations.push(registration);
   return registration;
 }
 
 function unregister() {
-  if (activeRegistration) {
-    activeRegistration.unregister();
+  const latest = activeRegistrations[activeRegistrations.length - 1];
+  if (latest) {
+    latest.unregister();
   }
 }
 

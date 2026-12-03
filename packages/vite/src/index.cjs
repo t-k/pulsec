@@ -20,6 +20,8 @@ function pulsec(options = {}) {
     config() {
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
+      // When user specifies `exclude` or `include`, let Vite's default pipeline handle files pulsec skips.
+      if (options.exclude || options.include) return undefined;
       return {
         esbuild: {
           exclude: TS_ESBUILD_EXCLUDE,
@@ -28,6 +30,11 @@ function pulsec(options = {}) {
     },
 
     configResolved(config) {
+      const customJsxSource = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
+        || (config && config.esbuild && config.esbuild.jsxImportSource);
+      if (customJsxSource && customJsxSource !== 'react') {
+        engine.setDelegateJsx(true);
+      }
       if (options.sourceMap !== undefined) return;
       if (config && config.command === 'build') {
         engine.setSourceMap(Boolean(config.build && config.build.sourcemap));

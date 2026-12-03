@@ -78,3 +78,28 @@ test('@pulsec/vite reports compile diagnostics via this.error with line/column l
   assert.equal(captured.id, '/app/src/broken.ts');
   assert.ok(captured.loc && captured.loc.line >= 1);
 });
+
+test('Astra review regressions: exclude preserves Vite esbuild, include skips CSS, custom jsxImportSource delegates TSX, map.sources isolation', () => {
+  // 1. exclude/include must not disable esbuild for skipped TS files.
+  const exPlugin = pulsec({ exclude: /legacy/ });
+  assert.equal(exPlugin.config(), undefined);
+
+  // 2. include filter must still check supported extensions (e.g. skip .css).
+  const incPlugin = pulsec({ include: '/src/' });
+  assert.equal(incPlugin.transform('body { color: red; }', '/app/src/a.css'), null);
+  assert.ok(incPlugin.transform('export const x: number = 1;\n', '/app/src/a.ts'));
+
+  // 3. Custom jsxImportSource delegates .tsx/.jsx while still transforming .ts.
+  const preactPlugin = pulsec();
+  preactPlugin.configResolved({ command: 'build', oxc: { jsx: { importSource: 'preact' } } });
+  assert.equal(preactPlugin.transform('export const A = () => <div/>;\n', '/app/src/A.tsx'), null);
+  assert.ok(preactPlugin.transform('export const n: number = 1;\n', '/app/src/a.ts'));
+
+  // 4. Mutating map.sources must not poison LRU cache.
+  const mapPlugin = pulsec({ sourceMap: true });
+  const r1 = mapPlugin.transform('export const n: number = 1;\n', '/app/src/m.ts');
+  const origSource = r1.map.sources[0];
+  r1.map.sources[0] = 'POISONED';
+  const r2 = mapPlugin.transform('export const n: number = 1;\n', '/app/src/m.ts');
+  assert.equal(r2.map.sources[0], origSource);
+});

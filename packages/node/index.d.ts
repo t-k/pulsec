@@ -30,17 +30,30 @@ export interface TransformFileResult {
   sourceMap: SourceMapV3 | null;
 }
 
+export type ResolveHookSync = (
+  specifier: string,
+  context: { conditions: string[]; importAttributes: Record<string, string>; parentURL?: string },
+  nextResolve: (specifier: string, context?: Record<string, unknown>) => { url: string; format?: string | null; shortCircuit?: boolean },
+) => { url: string; format?: string | null; shortCircuit?: boolean };
+
+export type LoadHookSync = (
+  url: string,
+  context: { conditions: string[]; format?: string | null; importAttributes: Record<string, string> },
+  nextLoad: (url: string, context?: Record<string, unknown>) => { format: string; source?: string | ArrayBuffer | ArrayBufferView; shortCircuit?: boolean },
+) => { format: string; source?: string | ArrayBuffer | ArrayBufferView; shortCircuit?: boolean };
+
 export interface LoaderRegistration {
   unregister(): void;
   clearCache(): void;
   cache: LoaderFsCache | null;
   hooks: {
-    resolve: (specifier: string, context: Record<string, unknown>, nextResolve: Function) => unknown;
-    load: (url: string, context: Record<string, unknown>, nextLoad: Function) => unknown;
+    resolve: ResolveHookSync;
+    load: LoadHookSync;
   };
 }
 
 export declare class LoaderFsCache {
+  constructor(options?: { maxCacheSize?: number });
   readonly stats: { hits: number; misses: number };
   clear(): void;
 }
@@ -48,8 +61,8 @@ export declare class LoaderFsCache {
 export function register(options?: NodeLoaderOptions): LoaderRegistration;
 export function unregister(): void;
 export function createHooks(options?: NodeLoaderOptions): {
-  resolve: (specifier: string, context: Record<string, unknown>, nextResolve: Function) => unknown;
-  load: (url: string, context: Record<string, unknown>, nextLoad: Function) => unknown;
+  resolve: ResolveHookSync;
+  load: LoadHookSync;
   cache: LoaderFsCache | null;
 };
 export function transformFile(
@@ -58,4 +71,13 @@ export function transformFile(
   cache?: LoaderFsCache | null,
 ): TransformFileResult | null;
 
+declare const pulsecNodeDefault: {
+  register: typeof register;
+  unregister: typeof unregister;
+  createHooks: typeof createHooks;
+  transformFile: typeof transformFile;
+  LoaderFsCache: typeof LoaderFsCache;
+};
+
+export default pulsecNodeDefault;
 export type { CompileDiagnostic, SourceMapV3 };

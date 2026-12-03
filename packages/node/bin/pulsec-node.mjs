@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { register } from '../src/index.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const args = process.argv.slice(2);
 let mode = 'transform';
@@ -45,8 +45,25 @@ if (!entry) {
   process.exit(1);
 }
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const registerUrl = pathToFileURL(path.resolve(__dirname, '../src/register.mjs')).href;
 const entryPath = path.resolve(entry);
-register({ mode, sourceMap });
-process.argv = [process.argv[0], entryPath, ...scriptArgs];
 
-await import(pathToFileURL(entryPath).href);
+// Launch target as the real Node.js entry point so `import.meta.main` is true.
+const res = spawnSync(
+  process.execPath,
+  ['--import', registerUrl, entryPath, ...scriptArgs],
+  {
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      PULSEC_NODE_MODE: mode,
+      PULSEC_NODE_SOURCEMAP: sourceMap ? '1' : '0',
+    },
+  },
+);
+
+if (res.signal) {
+  process.kill(process.pid, res.signal);
+}
+process.exit(res.status ?? 1);

@@ -26,22 +26,29 @@ function hasSkipQuery(query) {
 function isTransformablePath(cleanId, skipPlainJs) {
   const len = cleanId.length;
   if (len < 3) return false;
-  const lower = cleanId.toLowerCase();
-  if (lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts')) return false;
-  if (
-    lower.endsWith('.ts')
-    || lower.endsWith('.tsx')
-    || lower.endsWith('.mts')
-    || lower.endsWith('.cts')
-    || lower.endsWith('.jsx')
-  ) {
+  // Fast suffix check without allocating a lowercased string on every call.
+  const c1 = cleanId.charCodeAt(len - 1) | 32;
+  const c2 = cleanId.charCodeAt(len - 2) | 32;
+  const c3 = cleanId.charCodeAt(len - 3) | 32;
+  // .ts
+  if (c1 === 115 && c2 === 116 && cleanId.charCodeAt(len - 3) === 46) {
+    // Reject .d.ts
+    if (len >= 5 && (cleanId.charCodeAt(len - 4) | 32) === 100 && cleanId.charCodeAt(len - 5) === 46) return false;
     return true;
   }
-  if (!skipPlainJs) {
-    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+  if (len >= 4 && cleanId.charCodeAt(len - 4) === 46) {
+    // .tsx / .jsx
+    if (c1 === 120 && c2 === 115 && (c3 === 116 || c3 === 106)) return true;
+    // .mts / .cts
+    if (c1 === 115 && c2 === 116 && (c3 === 109 || c3 === 99)) {
+      if (len >= 6 && (cleanId.charCodeAt(len - 5) | 32) === 100 && cleanId.charCodeAt(len - 6) === 46) return false;
       return true;
     }
+    // .mjs / .cjs
+    if (!skipPlainJs && c1 === 115 && c2 === 106 && (c3 === 109 || c3 === 99)) return true;
   }
+  // .js
+  if (!skipPlainJs && c1 === 115 && c2 === 106 && cleanId.charCodeAt(len - 3) === 46) return true;
   return false;
 }
 
@@ -91,6 +98,7 @@ function createPulsecTransform(options = {}) {
   const stats = { hits: 0, misses: 0, skipped: 0 };
 
   let sourceMapEnabled = options.sourceMap ?? true;
+  let delegateJsx = false;
   const compileBase = {
     mode: options.mode || 'transform',
     target: options.target || 'esnext',
@@ -106,6 +114,12 @@ function createPulsecTransform(options = {}) {
     }
   }
 
+  function setDelegateJsx(enabled) {
+    if (options.jsx === undefined) {
+      delegateJsx = Boolean(enabled);
+    }
+  }
+
   function shouldTransform(id) {
     if (typeof id !== 'string' || id.length === 0 || id.charCodeAt(0) === 0) {
       return null;
@@ -118,14 +132,29 @@ function createPulsecTransform(options = {}) {
       cleanId = id.slice(0, qIdx);
     }
 
-    if (!includeNodeModules && (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\'))) {
+    if (!includeNodeModules && cleanId.includes('node_modules') && (cleanId.includes('/node_modules/') || cleanId.includes('\\node_modules\\'))) {
       return null;
     }
-    if (excludeFilter && excludeFilter(cleanId)) return null;
-    if (includeFilter) {
-      return includeFilter(cleanId) ? cleanId : null;
+    if (!isTransformablePath(cleanId, skipPlainJs)) {
+      return null;
     }
-    return isTransformablePath(cleanId, skipPlainJs) ? cleanId : null;
+    if (delegateJsx && (cleanId.charCodeAt(cleanId.length - 1) | 32) === 120) {
+      return null;
+    }
+  if (excludeFilter && excludeFilter(cleanId)) return null;
+  if (includeFilter && !includeFilter(cleanId)) return null;
+  return cleanId;
+  }
+
+  function cloneOutput(out) {
+    const map = out.map && typeof out.map === 'object'
+      ? {
+          ...out.map,
+          ...(Array.isArray(out.map.sources) ? { sources: out.map.sources.slice() } : null),
+          ...(Array.isArray(out.map.names) ? { names: out.map.names.slice() } : null),
+        }
+      : out.map;
+    return { code: out.code, map };
   }
 
   function transform(code, id) {
@@ -140,33 +169,31 @@ function createPulsecTransform(options = {}) {
     if (cache && cacheKey) {
       const entry = cache.get(cacheKey);
       if (entry && entry.code === code) {
-        // Refresh LRU order and return a shallow copy to isolate caller mutations.
+        // Refresh LRU order and return an isolated copy.
         cache.delete(cacheKey);
         cache.set(cacheKey, entry);
         stats.hits++;
-        return { code: entry.output.code, map: entry.output.map };
+        return cloneOutput(entry.output);
       }
       stats.misses++;
     }
 
     // Preserve undefined for unset optional flags so pulsec hits its fastest native V8 path.
-    const compileOpts = compileBase.mode === 'strip'
-      ? {
-          file: cleanId,
-          mode: 'strip',
-          target: 'esnext',
-          module: 'preserve',
-        }
-      : {
-          file: cleanId,
-          mode: compileBase.mode,
-          target: compileBase.target,
-          module: compileBase.module,
-          ...(compileBase.jsx !== undefined ? { jsx: compileBase.jsx } : null),
-          ...(useMap ? { sourceMap: true } : null),
-          ...(compileBase.experimentalDecorators ? { experimentalDecorators: true } : null),
-          ...(compileBase.emitDecoratorMetadata ? { emitDecoratorMetadata: true } : null),
-        };
+    let compileOpts;
+    if (compileBase.mode === 'strip') {
+      compileOpts = { file: cleanId, mode: 'strip', target: 'esnext', module: 'preserve' };
+    } else {
+      compileOpts = {
+        file: cleanId,
+        mode: compileBase.mode,
+        target: compileBase.target,
+        module: compileBase.module,
+      };
+      if (compileBase.jsx !== undefined) compileOpts.jsx = compileBase.jsx;
+      if (useMap) compileOpts.sourceMap = true;
+      if (compileBase.experimentalDecorators) compileOpts.experimentalDecorators = true;
+      if (compileBase.emitDecoratorMetadata) compileOpts.emitDecoratorMetadata = true;
+    }
     const res = compile(code, compileOpts);
 
     if (res.code === null) {
@@ -185,20 +212,24 @@ function createPulsecTransform(options = {}) {
     };
 
     if (cache && cacheKey) {
-      if (cache.size >= maxCacheSize) {
+      if (cache.has(cacheKey)) {
+        cache.delete(cacheKey);
+      } else if (cache.size >= maxCacheSize) {
         const oldestKey = cache.keys().next().value;
         if (oldestKey !== undefined) cache.delete(oldestKey);
       }
       cache.set(cacheKey, { code, output });
+      return cloneOutput(output);
     }
 
-    return { code: output.code, map: output.map };
+    return output;
   }
 
   return {
     transform,
     shouldTransform,
     setSourceMap,
+    setDelegateJsx,
     stats,
     clearCache() {
       if (cache) cache.clear();

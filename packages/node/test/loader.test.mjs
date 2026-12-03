@@ -132,3 +132,49 @@ test('Codex review regressions: URL query preservation, cache:false resolution p
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Astra review regressions: import.meta.main in CLI, nested package boundary, dir cache refresh, true LRU, stacked unregister', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-node-astra-'));
+  try {
+    // 1. CLI sets import.meta.main === true.
+    const mainMts = path.join(tmp, 'entry.mts');
+    fs.writeFileSync(mainMts, 'const flag: boolean = import.meta.main;\nconsole.log(String(flag));\n');
+    const cliOut = execFileSync(process.execPath, [cliPath, mainMts], { encoding: 'utf8' });
+    assert.equal(cliOut.trim(), 'true');
+
+    // 2. Child package.json `{}` stops parent `"type": "module"` inheritance.
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ type: 'module' }));
+    const childDir = path.join(tmp, 'child');
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(path.join(childDir, 'package.json'), '{}');
+    const childCjs = path.join(childDir, 'lib.ts');
+    fs.writeFileSync(childCjs, 'const x: number = 7;\nmodule.exports = { x };\n');
+    const cjsOut = transformFile(childCjs, {}, new LoaderFsCache());
+    assert.equal(cjsOut.format, 'commonjs');
+
+    // 3. Directory cache refreshes when new file is created after miss.
+    const cache = new LoaderFsCache({ maxCacheSize: 2 });
+    const genBase = path.join(tmp, 'generated');
+    assert.equal(cache.resolveCandidate(genBase), null);
+    fs.writeFileSync(`${genBase}.ts`, 'export const g: number = 1;\n');
+    assert.equal(cache.resolveCandidate(genBase), `${genBase}.ts`);
+
+    // 4. True LRU eviction with capacity 2: A, B, A, C, A => 2 hits, 3 misses.
+    const fA = path.join(tmp, 'a.ts');
+    const fB = path.join(tmp, 'b.ts');
+    const fC = path.join(tmp, 'c.ts');
+    fs.writeFileSync(fA, 'export const a: number = 1;\n');
+    fs.writeFileSync(fB, 'export const b: number = 2;\n');
+    fs.writeFileSync(fC, 'export const c: number = 3;\n');
+    const lru = new LoaderFsCache({ maxCacheSize: 2 });
+    transformFile(fA, { format: 'module' }, lru);
+    transformFile(fB, { format: 'module' }, lru);
+    transformFile(fA, { format: 'module' }, lru); // hit 1, refreshes A
+    transformFile(fC, { format: 'module' }, lru); // evicts B, keeps A
+    transformFile(fA, { format: 'module' }, lru); // hit 2
+    assert.equal(lru.stats.hits, 2);
+    assert.equal(lru.stats.misses, 3);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

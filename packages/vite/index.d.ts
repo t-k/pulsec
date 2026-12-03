@@ -41,13 +41,28 @@ export interface PulsecTransformResult {
   map: SourceMapV3 | { mappings: '' };
 }
 
+export interface PulsecTransformEngine {
+  transform(code: string, id: string): PulsecTransformResult | null;
+  shouldTransform(id: string): string | null;
+  setSourceMap(enabled: boolean): void;
+  setDelegateJsx(enabled: boolean): void;
+  readonly stats: { hits: number; misses: number; skipped: number };
+  clearCache(): void;
+}
+
 export interface PulsecVitePlugin {
   name: string;
   enforce: 'pre';
   config(): { esbuild: false | { exclude: RegExp } } | undefined;
-  configResolved(config: { command?: string; build?: { sourcemap?: boolean | string } }): void;
+  configResolved(config: {
+    command?: string;
+    build?: { sourcemap?: boolean | string };
+    esbuild?: { jsxImportSource?: string } | false;
+    oxc?: { jsx?: { importSource?: string } } | false;
+  }): void;
   transform(code: string, id: string): PulsecTransformResult | null;
 }
 
+export function createPulsecTransform(options?: PulsecViteOptions): PulsecTransformEngine;
 export function pulsec(options?: PulsecViteOptions): PulsecVitePlugin;
 export default pulsec;

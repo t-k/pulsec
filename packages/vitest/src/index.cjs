@@ -47,11 +47,20 @@ function pulsecVitest(options = {}) {
     config() {
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
+      if (options.exclude || options.include) return undefined;
       return {
         esbuild: {
           exclude: TS_ESBUILD_EXCLUDE,
         },
       };
+    },
+
+    configResolved(config) {
+      const customJsxSource = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
+        || (config && config.esbuild && config.esbuild.jsxImportSource);
+      if (customJsxSource && customJsxSource !== 'react') {
+        engine.setDelegateJsx(true);
+      }
     },
 
     transform(code, id) {
