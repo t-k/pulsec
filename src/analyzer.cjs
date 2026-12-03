@@ -86,6 +86,7 @@ const MOD_FLAG = {
   META_DIRNAME: 1 << 8,
   META_FILENAME: 1 << 9,
   HAS_TOP_LEVEL_IMPORT: 1 << 10,
+  SIDE_EFFECT_UNKNOWN: 1 << 11,
 };
 
 function analyzeModuleRaw(source, opts = OPT_CJS) {

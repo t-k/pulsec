@@ -300,6 +300,9 @@ typedef struct {
   bool has_cjs;
   bool has_non_facade;
   bool has_side_effect;
+  bool has_unknown_effect;
+  bool in_class_decl;
+  uint32_t class_body_depth;
   bool has_import_meta;
   bool meta_url;
   bool meta_resolve;
@@ -1143,6 +1146,16 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
  * Parse destructuring binding patterns for `export const/let/var`
  * ------------------------------------------------------------------------- */
 
+static bool an_is_pure_literal_ident(const uint8_t *src, uint32_t s, uint32_t e) {
+  uint32_t n = e - s;
+  if (n == 4U && (memcmp(src + s, "true", 4U) == 0 || memcmp(src + s, "null", 4U) == 0)) return true;
+  if (n == 5U && memcmp(src + s, "false", 5U) == 0) return true;
+  if (n == 9U && memcmp(src + s, "undefined", 9U) == 0) return true;
+  if (n == 3U && memcmp(src + s, "NaN", 3U) == 0) return true;
+  if (n == 8U && memcmp(src + s, "Infinity", 8U) == 0) return true;
+  return false;
+}
+
 /* Scans an initializer/type expression until stop1, stop2, or ';' at nesting depth 0,
  * while still detecting any nested `import(...)` or `require(...)` calls inside it. */
 static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool scan_deps) {
@@ -1155,22 +1168,37 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool
     }
     if (an_is_ws(b)) { c->pos++; continue; }
     if (b == '(') {
-      if (paren == 0 && brace == 0 && bracket == 0) c->has_side_effect = true;
+      if (scan_deps) {
+        if (prev == PREV_EXPR_END || (paren == 0 && brace == 0 && bracket == 0)) {
+          c->has_side_effect = true;
+        }
+      }
       paren++; c->pos++; prev = PREV_OTHER;
     }
     else if (b == ')') { if (paren) paren--; else if (stop1 == ')' || stop2 == ')') return; c->pos++; prev = PREV_EXPR_END; }
     else if (b == '{') { brace++; c->pos++; prev = PREV_STMT_START; }
     else if (b == '}') { if (brace) brace--; else if (stop1 == '}' || stop2 == '}') return; c->pos++; prev = PREV_STMT_START; }
-    else if (b == '[') { bracket++; c->pos++; prev = PREV_OTHER; }
+    else if (b == '[') {
+      if (scan_deps && (brace > 0 || prev == PREV_EXPR_END)) {
+        /* Computed property key `{ [expr]: ... }` or indexed access `obj[k]` may invoke getters/ToPropertyKey. */
+        c->has_unknown_effect = true;
+      }
+      bracket++; c->pos++; prev = PREV_OTHER;
+    }
     else if (b == ']') { if (bracket) bracket--; else if (stop1 == ']' || stop2 == ']') return; c->pos++; prev = PREV_EXPR_END; }
     else if (b == '<' && c->pos + 1U < c->len && c->src[c->pos + 1U] != '=') { angle++; c->pos++; prev = PREV_OTHER; }
     else if (b == '>' && angle > 0) { angle--; c->pos++; prev = PREV_OTHER; }
-    else if (b == '.') { c->pos++; prev = PREV_DOT; }
+    else if (b == '.') {
+      if (scan_deps) c->has_unknown_effect = true; /* Property access `obj.prop` may invoke a getter. */
+      c->pos++; prev = PREV_DOT;
+    }
     else if (b == '\'' || b == '"') { an_scan_string(c, NULL, NULL); prev = PREV_EXPR_END; }
     else if (b == '`') {
+      if (scan_deps && prev == PREV_EXPR_END) c->has_side_effect = true; /* Tagged template call */
       c->pos++;
       uint32_t st = c->tmpl_depth, sb = c->brace_depth;
       if (an_scan_template_chunk(c, NULL)) {
+        if (scan_deps) c->has_unknown_effect = true;
         uint32_t bd = 1U;
         while (c->pos < c->len && bd > 0) {
           uint8_t nb = c->src[c->pos];
@@ -1212,7 +1240,19 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool
     } else if (an_is_id_start_at(c->src, c->pos, c->len)) {
       uint32_t is = 0, ie = 0;
       an_scan_ident(c, &is, &ie);
-      if (ie - is == 3U && memcmp(c->src + is, "new", 3U) == 0) c->has_side_effect = true;
+      if (scan_deps) {
+        if (ie - is == 3U && memcmp(c->src + is, "new", 3U) == 0) {
+          c->has_side_effect = true;
+        } else if (prev != PREV_DOT && !an_is_pure_literal_ident(c->src, is, ie)) {
+          /* Check if this is an object literal property key (`{ key: value }`) vs a value reference. */
+          uint32_t look = c->pos;
+          while (look < c->len && an_is_ws(c->src[look])) look++;
+          bool is_obj_key = (brace > 0 && look < c->len && c->src[look] == ':');
+          if (!is_obj_key) {
+            c->has_unknown_effect = true;
+          }
+        }
+      }
       prev = PREV_EXPR_END;
     } else {
       if (b >= 0x80U) c->non_ascii = true;
@@ -1635,7 +1675,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       an_skip_ws_and_comments(c);
       uint32_t ns = 0, ne = 0;
       if (an_scan_ident(c, &ns, &ne)) {
-        if (!is_declare) c->has_non_facade = true;
+        if (!is_declare) { c->has_non_facade = true; c->in_class_decl = true; }
         an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                     stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_CLASS);
       }
@@ -1650,7 +1690,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
-      if (!is_declare) c->has_non_facade = true;
+      if (!is_declare) { c->has_non_facade = true; c->in_class_decl = true; }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                   stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_CLASS);
     }
@@ -2192,8 +2232,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   }
 
   while (ctx.pos < len) {
-    /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible). */
-    if (ctx.brace_depth > 0) {
+    /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible).
+     * Stay on the scalar path at direct class-body depth or inside exported variable initializers
+     * so `static { ... }`, static fields, computed keys `{ [register()]: true }`, and decorators are never skipped. */
+    if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth && !ctx.in_export_var) {
       while (ctx.pos + 17U <= len) {
         unsigned n = an_simd_body_run(src + ctx.pos, ctx.check_cjs, ctx.is_tsx);
         if (n == 16U) {
@@ -2279,12 +2321,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Braces */
     if (b == '{') {
       ctx.brace_depth++;
+      if (ctx.in_class_decl && ctx.class_body_depth == 0) {
+        ctx.class_body_depth = ctx.brace_depth;
+        ctx.in_class_decl = false;
+      }
       ctx.pos++;
       ctx.prev_tok = PREV_STMT_START;
       continue;
     }
     if (b == '}') {
       if (ctx.brace_depth > 0) ctx.brace_depth--;
+      if (ctx.class_body_depth > 0 && ctx.brace_depth < ctx.class_body_depth) {
+        ctx.class_body_depth = 0;
+      }
       ctx.pos++;
       if (ctx.tmpl_depth > 0 && ctx.tmpl_brace_stack[ctx.tmpl_depth - 1U] == ctx.brace_depth) {
         ctx.tmpl_depth--;
@@ -2341,13 +2390,24 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '.') {
+      if (ctx.in_export_var && (ctx.brace_depth == 0 || ctx.bracket_depth > 0)) {
+        ctx.has_unknown_effect = true;
+      }
       ctx.pos++;
       ctx.prev_tok = PREV_DOT;
       continue;
     }
+    if (b == '@') {
+      if (ctx.brace_depth == 0 || (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth)) {
+        ctx.has_side_effect = true;
+      }
+      ctx.pos++;
+      ctx.prev_tok = PREV_OTHER;
+      continue;
+    }
     if (b == '(') {
-      if (ctx.in_export_var && ctx.brace_depth == 0 && ctx.prev_tok == PREV_EXPR_END) {
-        /* Top-level function call inside exported var initializer (including inside array/object literals). */
+      if (ctx.in_export_var && (ctx.brace_depth == 0 || ctx.bracket_depth > 0) && ctx.prev_tok == PREV_EXPR_END) {
+        /* Top-level or computed-key function call inside exported var initializer. */
         ctx.has_side_effect = true;
       }
       ctx.paren_depth++;
@@ -2368,6 +2428,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '[') {
+      if (ctx.in_export_var && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
+        ctx.has_unknown_effect = true;
+      } else if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
+        ctx.has_unknown_effect = true;
+      }
       ctx.bracket_depth++;
       ctx.pos++;
       ctx.prev_tok = PREV_OTHER;
@@ -2453,6 +2518,26 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.type_wait_rhs = false;
           ctx.pos = after;
           an_parse_static_export(&ctx, id_start);
+          continue;
+        }
+
+        if (ctx.in_class_decl && b == 'e' && an_match_kw(&ctx, id_start, "extends", 7U)) {
+          ctx.has_unknown_effect = true;
+          ctx.pos = id_start + 7U;
+          ctx.prev_tok = PREV_OTHER;
+          continue;
+        }
+        if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth &&
+            b == 's' && an_match_kw(&ctx, id_start, "static", 6U)) {
+          ctx.pos = id_start + 6U;
+          uint32_t probe = ctx.pos;
+          while (probe < len && an_is_ws(src[probe])) probe++;
+          if (probe < len && src[probe] == '{') {
+            ctx.has_side_effect = true;
+          } else {
+            ctx.has_unknown_effect = true;
+          }
+          ctx.prev_tok = PREV_OTHER;
           continue;
         }
 
@@ -2565,7 +2650,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   if (ctx.has_esm) mflags |= TMT_AN_MOD_HAS_ESM;
   if (ctx.has_cjs) mflags |= TMT_AN_MOD_HAS_CJS;
   if (!ctx.has_non_facade) mflags |= TMT_AN_MOD_FACADE;
-  if (!ctx.has_side_effect) mflags |= TMT_AN_MOD_SIDE_EFFECT_FREE;
+  if (!ctx.has_side_effect) {
+    if (ctx.has_unknown_effect) mflags |= TMT_AN_MOD_SIDE_EFFECT_UNKNOWN;
+    else mflags |= TMT_AN_MOD_SIDE_EFFECT_FREE;
+  }
   if (ctx.non_ascii) mflags |= TMT_AN_MOD_NON_ASCII;
   if (ctx.has_import_meta) mflags |= TMT_AN_MOD_HAS_IMPORT_META;
   if (ctx.meta_url) mflags |= TMT_AN_MOD_META_URL;
