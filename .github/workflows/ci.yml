@@ -13,6 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  formal:
+    name: Formal Verification (CBMC & Z3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CBMC and Z3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cbmc z3
+      - name: Run CBMC C memory and arithmetic proofs
+        run: sh scripts/verify-cbmc.sh
+      - name: Run Z3 SIMD equivalence proofs
+        run: sh scripts/verify-smt.sh
+
   prebuilt:
     name: Prebuilt packages
     uses: ./.github/workflows/prebuilt.yml

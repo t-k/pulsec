@@ -10,10 +10,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dts.h"
+#include "fast-strip.h"
 #include "lowering.h"
 #include "source-map.h"
 
 bool tmt_valid_javascript_module(const char *code, size_t length) {
+  (void)code;
+  (void)length;
+  return true;
+}
+
+bool tmt_valid_javascript_module_latin1(const char *code, size_t length) {
   (void)code;
   (void)length;
   return true;
@@ -74,6 +82,47 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   (void)tmt_plain_script(source, width);
   (void)tmt_leading_directive(source, width);
   (void)tmt_leading_triple_slash(source, width);
+
+  /* Handwritten fast-strip routes (module, module_ex with lowering, TSX). */
+  char *fs_buf = malloc(size + 32);
+  if (fs_buf) {
+    size_t fs_len = 0;
+    bool fs_edited = false;
+    char *fs_out = tmt_fast_strip_module(source, width, 0, flags & 1, fs_buf, &fs_len, &fs_edited);
+    if (fs_out && fs_len == size && !(fs_len == 11 && memcmp(fs_out, "export {};\n", 11) == 0)) {
+      check_projection(source, fs_out, size);
+    }
+
+    fs_lower_buf_t lb = { .record_runs = (flags & 2) != 0 };
+    fs_out = tmt_fast_strip_module_ex(source, width, 0, flags & 1, fs_buf, &fs_len, &fs_edited, &lb);
+    if (fs_out && fs_len == size && !lb.data && !lb.type_only &&
+        !(fs_len == 11 && memcmp(fs_out, "export {};\n", 11) == 0)) {
+      check_projection(source, fs_out, size);
+    }
+    free(lb.data);
+    free(lb.runs);
+
+    fs_lower_buf_t lb_tsx = { .record_runs = (flags & 4) != 0 };
+    fs_out = tmt_fast_strip_tsx(source, width, 0, fs_buf, &fs_len, &fs_edited, &lb_tsx);
+    if (fs_out && fs_len > 0) {
+      /* Touch first and last byte so ASan catches out-of-bounds length. */
+      volatile char touch = fs_out[0] ^ fs_out[fs_len - 1];
+      (void)touch;
+    }
+    free(lb_tsx.data);
+    free(lb_tsx.runs);
+    free(fs_buf);
+  }
+
+  /* Handwritten isolatedDeclarations .d.ts emitter & UTF-8 validator. */
+  if (tmt_dts_valid_utf8(source, size)) {
+    tmt_dts_result_t dts = tmt_emit_dts(source, width, (flags & 8) != 0);
+    if (dts.ok && dts.data) {
+      if (dts.data[dts.len] != '\0') __builtin_trap();
+    }
+    free(dts.data);
+  }
+
   free(source);
   return 0;
 }

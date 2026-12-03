@@ -287,8 +287,14 @@ static bool buf_grow(fs_lower_buf_t *lb, size_t hint, size_t extra) {
   if (!lb || lb->failed) return false;
   if (extra > (size_t)-1 - lb->len) { lb->failed = true; return false; }
   const size_t need = lb->len + extra;
-  size_t next = lb->cap ? lb->cap * 2 : (hint + (hint >> 2) + 4096);
-  if (next < need) next = need + 4096;
+  size_t next;
+  if (lb->cap) {
+    next = lb->cap <= ((size_t)-1) / 2 ? lb->cap * 2 : need;
+  } else {
+    const size_t base = hint + (hint >> 2);
+    next = (base >= hint && base <= ((size_t)-1) - 4096) ? base + 4096 : need;
+  }
+  if (next < need) next = need <= ((size_t)-1) - 4096 ? need + 4096 : need;
   char *grown = realloc(lb->data, next);
   if (!grown) { lb->failed = true; return false; }
   lb->data = grown;
@@ -389,7 +395,7 @@ static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   }
   ensure_out(p);
   uint32_t i = first;
-#if defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__))
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__)))
   while (last - i >= 16U) {
     if (!tmt_erase_type_run((uint8_t *)p->out + i, p->src + i)) break;
     i += 16U;

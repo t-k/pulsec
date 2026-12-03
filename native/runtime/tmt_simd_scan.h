@@ -17,7 +17,7 @@ static const uint8_t tmt_id_lut[256] = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-#if defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__))
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__)))
 /* Letters index these tables relative to 'a'. Followers sharing a bit have the same heads. */
 static const uint8_t tmt_projection_heads[32] = {
   2, 0, 0, 4, 16, 0, 0, 0, 48, 0, 0, 0, 0, 1, 128, 64,
@@ -34,7 +34,7 @@ static const uint8_t tmt_projection_lexical[16] = {
 #endif
 
 /* The caller supplies 16 bytes. The first sentinel, or 16, is the scalar resume point. */
-#if defined(__aarch64__)
+#if !defined(TMT_SCALAR_SCANS) && defined(__aarch64__)
 #include <arm_neon.h>
 
 static inline unsigned tmt_simd_scan(const uint8_t *source, uint8_t delimiter, uint8_t extra) {
@@ -207,7 +207,7 @@ static inline uint64_t tmt_projection_mask(const uint8_t *source, unsigned width
   const uint8x16_t hits = vcgtq_u8(blocked, vdupq_n_u8(0));
   return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
 }
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
 #include <immintrin.h>
 
 static inline unsigned tmt_simd_scan(const uint8_t *source, uint8_t delimiter, uint8_t extra) {

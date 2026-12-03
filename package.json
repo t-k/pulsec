@@ -92,6 +92,10 @@
     "build:prebuilt": "node scripts/build-prebuilt.mjs",
     "test": "node --test test/compiler*.test.mjs",
     "verify:fstar": "sh scripts/verify-compiler.sh",
+    "verify:cbmc": "sh scripts/verify-cbmc.sh",
+    "verify:smt": "sh scripts/verify-smt.sh",
+    "verify:tla": "sh scripts/verify-tla.sh",
+    "verify:formal": "npm run verify:cbmc && npm run verify:smt",
     "bench": "node scripts/bench-compiler.mjs"
   },
   "peerDependencies": {

@@ -32,8 +32,10 @@ typedef struct {
 
 static inline bool tmt_map_reserve(tmt_map_writer *map, size_t extra) {
   if (map->capacity - map->length >= extra) return true;
-  size_t capacity = map->capacity * 2;
-  if (capacity < map->length + extra) capacity = map->length + extra;
+  if (extra > SIZE_MAX - map->length) return false;
+  const size_t need = map->length + extra;
+  size_t capacity = map->capacity <= SIZE_MAX / 2 ? map->capacity * 2 : need;
+  if (capacity < need) capacity = need;
   char *grown = realloc(map->text, capacity);
   if (!grown) return false;
   map->text = grown;

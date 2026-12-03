@@ -1,0 +1,49 @@
+# Verification Architecture & Trust Boundary
+
+`pulsec` uses a **layered verification architecture** designed to combine native C11/SIMD throughput with formal guarantees where they matter most, while keeping the Trusted Computing Base (TCB) and bounded-model assumptions explicit and auditable.
+
+## Verification Matrix
+
+| Layer | Tooling | Scope & Files | Properties Verified & Bounds | CI / Command |
+| --- | --- | --- | --- | --- |
+| **1. Core Parser & Memory Safety** | F\* / Pulse + KaRaMeL (`--report_assumes error`) | `proof/fstar/TmtGrammar.fst`, `TmtPulseScan.fst`, `TmtPulseMemory.fst`, `TmtPulseParser.fst`, `TmtPulseCompiler.fst` → `native/compiler/generated/Custard.{c,h}` | Bounds-safe byte scanning, separation-logic memory invariants, termination (`decreases`), and `blank_range` functional specification up to 1 MiB (`tape.size`). Checked-in C is diff-verified against fresh KaRaMeL extraction. | Local (`npm run verify:fstar`) |
+| **2. Handwritten C Memory & Arithmetic Contracts** | CBMC 5.95+ / 6.x (`--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null`) | `verification/cbmc/verify_source_map.c` (`source-map.h`), `verify_fast_strip_buf.c` (`fast-strip.c`), `verify_dts_utf8_buf.c` (`dts.c`), `verify_lowering_helpers.c` (`lowering.c`) | Direct `#include` of production C headers/sources (no hand-transcribed copies): VLQ 1–7 byte roundtrip across full 33-bit `uint32_t` coordinate diffs; UTF-16 unit counting; line terminator bounds (1–4 B); `tmt_map_reserve` (`cap <= 64`, overflow & OOM); `tmt_dts_valid_utf8 == RFC 3629` (0–12 B covering 8-byte SWAR + 4-byte UTF-8); `dts_buf_t` stack-to-heap lifecycle & overflow; `fast-strip` `buf_grow`/`buf_append` (`hint <= 64`, overflow & OOM); `lowering` `write_bytes` (`limit = 32`), `log_run` merge/bounds, and `enum_apply` UB-freedom (full 53-bit safe integers for bitwise/shift/add/sub; `[-10^6, 10^6]` plus safe-integer endpoints for `*`, `/`, `%`). | **PR & Push CI** (`npm run verify:cbmc`) |
+| **3. SIMD Equivalence** | Z3 SMT-LIB2 (`QF_BV`) | `verification/smt/verify_simd_equiv.smt2` (models `native/runtime/tmt_simd_scan.h`) | Bit-exact equivalence (`unsat` across all 2^128 / 2^136 inputs) between ARM NEON (`vshrn_n_u16`), x86-64 SSE2 (`_mm_movemask_epi8`), and scalar reference specs for identifier bit-tricks, `tmt_ascii_line_count`, `tmt_space_run` (including `*has_nl` side effect), `tmt_erase_type_run` (all 16 lanes accept/reject + output preservation), and 17-byte `tmt_comment_run`. | **PR & Push CI** (`npm run verify:smt`) |
+| **4. Concurrency & Release Protocols** | TLA+ / TLC | `verification/tla/DtsBatchPool.tla`, `PublishPrebuilt.tla` | Bounded model checking (`NumJobs=4, NumLarge=2, NumWorkers=2`, weak fairness) of the `dts-batch.c` pipelined V8 validation + concurrent main/worker atomic slot claiming (including out-of-range `fetch_add` cursor increments, no double-claim, no double pipeline V8, liveness `EventuallyFinished`) and prebuilt package publish ordering. | Local (`npm run verify:tla`) |
+| **5. Dynamic, Combinatorial & Differential Testing** | libFuzzer + ASan/UBSan, V8 `CompileModule`, TypeScript Conformance, PICT, Mutation Testing | `native/compiler/fuzz.c` (`lowering.c`, `fast-strip.c`, `dts.c`, `source-map.h`), `verification/pict/`, `test/compiler*.test.mjs` | Memory safety across arbitrary byte inputs, projection invariants (line preservation & allowed edits), V8 syntax validation, and semantic conformance against TypeScript and Node.js `stripTypeScriptTypes`. | **PR & Push CI** (`npm test`) + Local fuzz (`scripts/fuzz-compiler-native.mjs`) |
+
+## Trusted Computing Base (TCB) & Explicit Boundaries
+
+To avoid overclaiming, the following boundaries and assumptions are stated explicitly:
+
+1. **Handwritten fast paths (`fast-strip.c`, `lowering.c`, `dts.c`)**:
+   - Their **buffer/overflow/UTF-8/arithmetic primitives** are formally verified via CBMC under the input bounds listed above.
+   - Their **full TypeScript/TSX semantic grammar and lowering rules** are *not* formally proved in F\*. Soundness relies on conservative decline-to-fallback, V8 `CompileModule` validation, TypeScript conformance suites, PICT combinatorial tests, and ASan/UBSan libFuzzer coverage.
+2. **SIMD SMT model correspondence**:
+   - `verification/smt/verify_simd_equiv.smt2` is a hand-transcribed bit-vector model of the NEON/SSE2 kernels in `native/runtime/tmt_simd_scan.h`. Correspondence between the C intrinsics and the SMT-LIB2 expressions is part of the TCB and must be kept in sync when editing `tmt_simd_scan.h`.
+3. **TLA+ abstraction boundary**:
+   - `DtsBatchPool.tla` checks protocol-level safety and liveness for the native batch pipeline (`dts-batch.c`) under a finite instance (`NumJobs=4, NumLarge=2, NumWorkers=2`) and weak fairness. Low-level C11 memory ordering (`memory_order_release` / `memory_order_acquire`) is abstracted as atomic state publication; post-pipeline V8 validation of small files in `addon.c` (`finalize_batch_results`) is outside the pipeline model.
+4. **Build-time post-processing of extracted C (`scripts/native-simd-source.mjs`)**:
+   - Production builds apply `coldSource` and `simdSource` optimizations to `Custard.c` after KaRaMeL extraction. While `scripts/verify-compiler.sh` verifies the unpatched extracted C, the post-extraction source transformation itself is currently part of the TCB.
+5. **FFI, Runtime & Toolchains**:
+   - The C11/C++20 compiler, Node-API / V8 FFI boundary (`addon.c`, `validate-js.cc`), OS allocator, and verification tools (F\*, KaRaMeL, CBMC, Z3, TLC) are part of the TCB.
+   - F\* `tape.size` proofs cover inputs up to 1 MiB; larger inputs (up to 8 MiB on V8 direct routes) rely on the handwritten C paths and dynamic validation.
+
+## Reproducing Locally
+
+```bash
+# C memory/arithmetic contracts (requires `cbmc`)
+npm run verify:cbmc
+
+# SIMD vs scalar bit-vector equivalence (requires `z3`)
+npm run verify:smt
+
+# Run CI formal verification suite (CBMC + Z3)
+npm run verify:formal
+
+# Concurrency and release TLA+ models (requires `tla2tools`)
+npm run verify:tla
+
+# F* / Pulse proofs and KaRaMeL extraction diff (requires `fstar.exe` and `krml`)
+npm run verify:fstar
+```

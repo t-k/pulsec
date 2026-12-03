@@ -32,7 +32,7 @@ try {
     '-fsanitize=fuzzer,address,undefined', '-fno-sanitize-recover=undefined', '-DTMT_V8_VALIDATOR',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-I', 'native/compiler/generated', '-I', 'native/compiler', '-I', 'native/runtime',
-    'native/compiler/fuzz.c', 'native/compiler/lowering.c', parser, '-o', target], { cwd: root, encoding: 'utf8' });
+    'native/compiler/fuzz.c', 'native/compiler/lowering.c', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', parser, '-o', target], { cwd: root, encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr || built.error?.message);
 
   const seeds = join(scratch, 'seeds');

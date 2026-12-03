@@ -145,7 +145,7 @@ rm -rf "$tmp"
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
-- **Verified core parser & V8 audit**: Core byte classification, bounds-safe scanning, memory invariants, and termination are verified in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; handwritten fast-strip and lowering routes are audited against V8 syntax validation and the TypeScript conformance test suite.
+- **Layered formal verification & explicit TCB**: Core parser memory safety, bounds-safe scanning, and termination are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; handwritten C buffer/UTF-8/VLQ/enum primitives (`fast-strip.c`, `lowering.c`, `dts.c`, `source-map.h`) are verified with CBMC; NEON/SSE2 SIMD kernels (`tmt_simd_scan.h`) are equivalence-proved against scalar specs in Z3; batch concurrency and release ordering are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
 - **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `isolatedDeclarations` `.d.ts` emission.
 
 ## Requirements
@@ -168,7 +168,7 @@ npm test
 - `proof/fstar/` — F\* specifications and proofs for the core parser.
 - `src/` — ESM/CJS entrypoints, native addon lookup, routing, CommonJS/downlevel/decorator lowering, and `.d.ts` emission.
 - `test/` — Conformance, PICT combinatorial, V8 audit, and reference tests.
-- `verification/` — PICT models and the TLA+ model of the release order.
+- `verification/` — CBMC harnesses (`cbmc/`), Z3 SIMD equivalence proofs (`smt/`), TLA+ models (`tla/`), and PICT combinatorial models (`pict/`). See [VERIFICATION.md](VERIFICATION.md).
 
 ## License
 
