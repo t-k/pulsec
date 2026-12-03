@@ -1,0 +1,433 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const TS_EXTS = ['.ts', '.mts', '.cts', '.tsx'];
+const INDEX_CANDIDATES = ['index.ts', 'index.mts', 'index.cts', 'index.tsx'];
+
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
+}
+
+function isRelativeSpec(spec) {
+  return spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..';
+}
+
+function normalizeVirtualPath(p) {
+  const posix = toPosix(p);
+  const norm = path.posix.normalize(posix);
+  return norm.startsWith('./') ? norm.slice(2) : norm;
+}
+
+function compileExternalMatcher(external) {
+  if (!external) return () => false;
+  if (typeof external === 'function') return external;
+  const list = Array.isArray(external) ? external : [external];
+  const strings = new Set();
+  const prefixes = [];
+  const regexes = [];
+  for (const item of list) {
+    if (typeof item === 'string') {
+      strings.add(item);
+      prefixes.push(item.endsWith('/') ? item : `${item}/`);
+    } else if (item instanceof RegExp) {
+      regexes.push(item);
+    }
+  }
+  return spec => {
+    if (strings.has(spec)) return true;
+    for (let i = 0; i < prefixes.length; i++) {
+      if (spec.startsWith(prefixes[i])) return true;
+    }
+    for (let i = 0; i < regexes.length; i++) {
+      if (regexes[i].test(spec)) return true;
+    }
+    return false;
+  };
+}
+
+/**
+ * Directory-cached filesystem file existence & resolution cache.
+ * Reduces up to 14 stat syscalls per import to 1 readdir per directory + O(1) Set lookups.
+ */
+class FastModuleResolver {
+  constructor(options = {}) {
+    this.fileMap = options.fileMap || null;
+    this.tsconfig = options.tsconfig || null;
+    this.isExternal = compileExternalMatcher(options.external);
+    // Map<absDir, Set<entryName> | null> (null = unreadable / nonexistent)
+    this.dirCache = new Map();
+    // Map<absPath, boolean> for symlink/directory disambiguation when needed
+    this.fileKindCache = new Map();
+    // Map<`${fromFile}\0${spec}`, { path: string | null, external: boolean }>
+    this.resolveCache = new Map();
+  }
+
+  getDirEntries(dirPath) {
+    let entries = this.dirCache.get(dirPath);
+    if (entries !== undefined) return entries;
+    try {
+      const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+      const fileSet = new Set();
+      const dirSet = new Set();
+      for (let i = 0; i < dirents.length; i++) {
+        const d = dirents[i];
+        if (d.isFile()) fileSet.add(d.name);
+        else if (d.isDirectory()) dirSet.add(d.name);
+        else if (d.isSymbolicLink()) {
+          // Lazily resolve symlink kind only when hit.
+          fileSet.add(d.name);
+          dirSet.add(d.name);
+        }
+      }
+      entries = { files: fileSet, dirs: dirSet };
+    } catch {
+      entries = null;
+    }
+    this.dirCache.set(dirPath, entries);
+    return entries;
+  }
+
+  diskFileExists(candidatePath) {
+    const dir = path.dirname(candidatePath);
+    const base = path.basename(candidatePath);
+    const entries = this.getDirEntries(dir);
+    if (!entries || !entries.files.has(base)) return false;
+    // If name is in both files and dirs (symlink), verify isFile() once.
+    if (entries.dirs.has(base)) {
+      let isFile = this.fileKindCache.get(candidatePath);
+      if (isFile === undefined) {
+        try {
+          isFile = fs.statSync(candidatePath).isFile();
+        } catch {
+          isFile = false;
+        }
+        this.fileKindCache.set(candidatePath, isFile);
+      }
+      return isFile;
+    }
+    return true;
+  }
+
+  probeCandidates(basePath) {
+    const candidates = [];
+    if (/\.mjs$/i.test(basePath)) {
+      candidates.push(basePath.replace(/\.mjs$/i, '.mts'));
+    } else if (/\.cjs$/i.test(basePath)) {
+      candidates.push(basePath.replace(/\.cjs$/i, '.cts'));
+    } else if (/\.jsx$/i.test(basePath)) {
+      candidates.push(basePath.replace(/\.jsx$/i, '.tsx'));
+    } else if (/\.js$/i.test(basePath)) {
+      candidates.push(basePath.replace(/\.js$/i, '.ts'), basePath.replace(/\.js$/i, '.tsx'));
+    }
+    candidates.push(basePath);
+    for (let i = 0; i < TS_EXTS.length; i++) candidates.push(basePath + TS_EXTS[i]);
+
+    if (this.fileMap) {
+      for (let i = 0; i < candidates.length; i++) {
+        const norm = normalizeVirtualPath(candidates[i]);
+        if (Object.prototype.hasOwnProperty.call(this.fileMap, norm)) return norm;
+      }
+      for (let i = 0; i < INDEX_CANDIDATES.length; i++) {
+        const norm = normalizeVirtualPath(`${basePath}/${INDEX_CANDIDATES[i]}`);
+        if (Object.prototype.hasOwnProperty.call(this.fileMap, norm)) return norm;
+      }
+      return null;
+    }
+
+    for (let i = 0; i < candidates.length; i++) {
+      if (this.diskFileExists(candidates[i])) return toPosix(candidates[i]);
+    }
+    // Check directory index only if basePath itself is a directory.
+    const parent = path.dirname(basePath);
+    const name = path.basename(basePath);
+    const parentEntries = this.getDirEntries(parent);
+    if (parentEntries && parentEntries.dirs.has(name)) {
+      const subEntries = this.getDirEntries(basePath);
+      if (subEntries) {
+        for (let i = 0; i < INDEX_CANDIDATES.length; i++) {
+          const idx = INDEX_CANDIDATES[i];
+          if (subEntries.files.has(idx)) {
+            const full = path.join(basePath, idx);
+            if (this.diskFileExists(full)) return toPosix(full);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  resolveTsconfigPaths(spec) {
+    const tc = this.tsconfig;
+    if (!tc) return null;
+
+    const matchers = tc.pathMatchers || [];
+    for (let i = 0; i < matchers.length; i++) {
+      const m = matchers[i];
+      let matchedWildcard = '';
+      if (!m.hasWildcard) {
+        if (spec !== m.prefix) continue;
+      } else {
+        if (!spec.startsWith(m.prefix) || !spec.endsWith(m.suffix)) continue;
+        if (spec.length < m.prefix.length + m.suffix.length) continue;
+        matchedWildcard = spec.slice(m.prefix.length, spec.length - m.suffix.length);
+      }
+      for (let j = 0; j < m.targets.length; j++) {
+        const t = m.targets[j];
+        const relTarget = t.hasWildcard
+          ? `${t.prefix}${matchedWildcard}${t.suffix}`
+          : t.prefix;
+        const absTarget = path.resolve(t.baseDir, relTarget);
+        const found = this.probeCandidates(absTarget);
+        if (found) return found;
+      }
+    }
+
+    if (tc.baseUrl) {
+      const absTarget = path.resolve(tc.baseUrl, spec);
+      const found = this.probeCandidates(absTarget);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /**
+   * Resolves a module specifier from `fromFile`.
+   * Returns `{ path: string | null, external: boolean }`.
+   */
+  resolve(fromFile, spec) {
+    const key = `${fromFile}\0${spec}`;
+    const cached = this.resolveCache.get(key);
+    if (cached !== undefined) return cached;
+
+    let result;
+    if (this.isExternal(spec)) {
+      result = { path: null, external: true };
+    } else if (isRelativeSpec(spec)) {
+      if (this.fileMap) {
+        const fromDir = path.posix.dirname(fromFile);
+        const joined = normalizeVirtualPath(path.posix.join(fromDir, spec));
+        result = { path: this.probeCandidates(joined), external: false };
+      } else {
+        const fromDir = path.dirname(fromFile);
+        const joined = path.resolve(fromDir, spec);
+        result = { path: this.probeCandidates(joined), external: false };
+      }
+    } else {
+      const viaTsconfig = this.resolveTsconfigPaths(spec);
+      if (viaTsconfig) {
+        result = { path: viaTsconfig, external: false };
+      } else {
+        result = { path: null, external: true };
+      }
+    }
+
+    this.resolveCache.set(key, result);
+    return result;
+  }
+}
+
+/**
+ * Fast syntactic extractor for all module specifiers (relative + bare/alias)
+ * in `import ... from "..."`, `export ... from "..."`, and `import("...")`.
+ */
+function extractModuleSpecifiers(sourceText) {
+  const specs = [];
+  const len = sourceText.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  const isIdStart = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const isIdPart = c => isIdStart(c) || (c >= 48 && c <= 57);
+
+  const skipWs = pos => {
+    while (pos < len) {
+      const c = sourceText[pos];
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { pos++; continue; }
+      if (c === '/' && sourceText[pos + 1] === '/') {
+        pos += 2;
+        while (pos < len && sourceText[pos] !== '\n' && sourceText[pos] !== '\r') pos++;
+        continue;
+      }
+      if (c === '/' && sourceText[pos + 1] === '*') {
+        const end = sourceText.indexOf('*/', pos + 2);
+        pos = end < 0 ? len : end + 2;
+        continue;
+      }
+      break;
+    }
+    return pos;
+  };
+
+  const readStr = pos => {
+    const q = sourceText[pos];
+    if (q !== '"' && q !== "'") return null;
+    let j = pos + 1;
+    while (j < len && sourceText[j] !== q) {
+      if (sourceText[j] === '\\') j += 2;
+      else if (sourceText[j] === '\n' || sourceText[j] === '\r') return null;
+      else j++;
+    }
+    if (j >= len) return null;
+    return { value: sourceText.slice(pos + 1, j), end: j + 1 };
+  };
+
+  let prevNonWs = '';
+
+  const canStartRegex = ch => (
+    ch === '' || ch === '(' || ch === '[' || ch === '{' || ch === ',' || ch === ';'
+    || ch === ':' || ch === '=' || ch === '!' || ch === '&' || ch === '|' || ch === '?'
+    || ch === '+' || ch === '-' || ch === '*' || ch === '%' || ch === '^' || ch === '~'
+    || ch === '<' || ch === '>' || ch === '\n'
+  );
+
+  while (i < len) {
+    const c = sourceText[i];
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    if (c === '\n') { prevNonWs = '\n'; i++; continue; }
+    if (c === '/' && sourceText[i + 1] === '/') {
+      i += 2;
+      while (i < len && sourceText[i] !== '\n' && sourceText[i] !== '\r') i++;
+      continue;
+    }
+    if (c === '/' && sourceText[i + 1] === '*') {
+      const end = sourceText.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    if (c === '/' && canStartRegex(prevNonWs)) {
+      // Skip regex literal so braces/quotes inside regex do not corrupt depth tracking.
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len && sourceText[j] !== '\n' && sourceText[j] !== '\r') {
+        const rc = sourceText[j];
+        if (rc === '\\') { j += 2; continue; }
+        if (rc === '[') inClass = true;
+        else if (rc === ']') inClass = false;
+        else if (rc === '/' && !inClass) { closed = true; j++; break; }
+        j++;
+      }
+      if (closed) {
+        while (j < len && isIdStart(sourceText.charCodeAt(j))) j++;
+        i = j;
+        prevNonWs = 'r';
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      const s = readStr(i);
+      i = s ? s.end : i + 1;
+      prevNonWs = '"';
+      continue;
+    }
+    if (c === '`') {
+      i++;
+      while (i < len && sourceText[i] !== '`') {
+        if (sourceText[i] === '\\') i += 2;
+        else i++;
+      }
+      i++;
+      prevNonWs = '`';
+      continue;
+    }
+    if (c === '{') { braceDepth++; prevNonWs = '{'; i++; continue; }
+    if (c === '}') { if (braceDepth > 0) braceDepth--; prevNonWs = '}'; i++; continue; }
+    if (c === '(') { parenDepth++; prevNonWs = '('; i++; continue; }
+    if (c === ')') { if (parenDepth > 0) parenDepth--; prevNonWs = ')'; i++; continue; }
+    if (c === '[') { bracketDepth++; prevNonWs = '['; i++; continue; }
+    if (c === ']') { if (bracketDepth > 0) bracketDepth--; prevNonWs = ']'; i++; continue; }
+
+    const cc = sourceText.charCodeAt(i);
+    if (isIdStart(cc)) {
+      const isMemberAccess = prevNonWs === '.';
+      const start = i;
+      i++;
+      while (i < len && isIdPart(sourceText.charCodeAt(i))) i++;
+      const word = sourceText.slice(start, i);
+      prevNonWs = word === 'return' || word === 'case' || word === 'throw' || word === 'typeof' || word === 'in' || word === 'of'
+        ? '='
+        : 'a';
+
+      if (isMemberAccess) continue;
+
+      if (word === 'import') {
+        const next = skipWs(i);
+        if (sourceText[next] === '(') {
+          const argPos = skipWs(next + 1);
+          const s = readStr(argPos);
+          if (s) {
+            specs.push(s.value);
+            i = s.end;
+            continue;
+          }
+        }
+        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          const s = readStr(next);
+          if (s) {
+            specs.push(s.value);
+            i = s.end;
+            continue;
+          }
+        }
+      }
+
+      if ((word === 'import' || word === 'export') && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        let scan = i;
+        let innerBrace = 0;
+        while (scan < len) {
+          const ch = sourceText[scan];
+          if (ch === '/' && sourceText[scan + 1] === '/') {
+            scan += 2;
+            while (scan < len && sourceText[scan] !== '\n' && sourceText[scan] !== '\r') scan++;
+            continue;
+          }
+          if (ch === '/' && sourceText[scan + 1] === '*') {
+            const end = sourceText.indexOf('*/', scan + 2);
+            scan = end < 0 ? len : end + 2;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            const s = readStr(scan);
+            scan = s ? s.end : scan + 1;
+            continue;
+          }
+          if (ch === '{') { innerBrace++; scan++; continue; }
+          if (ch === '}') { if (innerBrace > 0) innerBrace--; scan++; continue; }
+          if (ch === ';' && innerBrace === 0) break;
+          if (innerBrace === 0 && ch === 'f' && sourceText.startsWith('from', scan)) {
+            const prevOk = scan === 0 || !isIdPart(sourceText.charCodeAt(scan - 1));
+            const nextOk = scan + 4 >= len || !isIdPart(sourceText.charCodeAt(scan + 4));
+            if (prevOk && nextOk) {
+              const afterFrom = skipWs(scan + 4);
+              const s = readStr(afterFrom);
+              if (s) {
+                specs.push(s.value);
+                i = s.end;
+              }
+              break;
+            }
+          }
+          scan++;
+        }
+      }
+      continue;
+    }
+
+    prevNonWs = c;
+    i++;
+  }
+  return specs;
+}
+
+module.exports = {
+  FastModuleResolver,
+  extractModuleSpecifiers,
+  compileExternalMatcher,
+  isRelativeSpec,
+  normalizeVirtualPath,
+  toPosix,
+};

@@ -385,17 +385,18 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
 }
 
 // Replaces inline `import("./rel").Member` type queries with resolved global symbols.
-function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics) {
+function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics, resolveSpec) {
   if (!stmt.includes('import(')) return stmt;
   return stmt.replace(/import\(\s*(["'])([^"']+)\1\s*\)\.([A-Za-z_$][\w$]*)/g, (full, _q, spec, member) => {
-    if (!isRelativeSpec(spec)) return full;
-    const target = resolveModuleSpec(filePath, spec, fileMap);
+    const res = resolveSpec ? resolveSpec(filePath, spec) : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
+    if (res.external) return full;
+    const target = res.path;
     if (!target) {
       diagnostics.push({
         file: filePath,
         code: 'UNRESOLVED_MODULE',
         severity: 'error',
-        message: `Cannot resolve relative module "${spec}"`,
+        message: `Cannot resolve module "${spec}"`,
         start: 0,
         end: 0,
       });
@@ -425,7 +426,12 @@ function stripExportPrefix(stmt, keepDeclare) {
   return s;
 }
 
-function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
+function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec) {
+  const resolveOne = spec => {
+    if (resolveSpec) return resolveSpec(filePath, spec);
+    if (!isRelativeSpec(spec)) return { path: null, external: true };
+    return { path: resolveModuleSpec(filePath, spec, fileMap), external: false };
+  };
   const stmts = splitDtsStatements(dtsCode);
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
   const internalImports = []; // { target, kind, isType, items?, local? }
@@ -445,12 +451,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
         const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
         return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
       }).filter(Boolean);
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          internalImports.push({ target: resolved, kind: 'named', isType, items });
+          internalImports.push({ target: res.path, kind: 'named', isType, items });
         }
       } else {
         externalImports.push({ spec, kind: 'named', isType, items });
@@ -462,12 +468,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
       const isType = !!impNs[1];
       const local = impNs[2];
       const spec = impNs[3];
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          internalImports.push({ target: resolved, kind: 'ns', isType, local });
+          internalImports.push({ target: res.path, kind: 'ns', isType, local });
         }
       } else {
         externalImports.push({ spec, kind: 'ns', isType, local });
@@ -479,12 +485,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
       const isType = !!impDef[1];
       const local = impDef[2];
       const spec = impDef[3];
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          internalImports.push({ target: resolved, kind: 'default', isType, local });
+          internalImports.push({ target: res.path, kind: 'default', isType, local });
         }
       } else {
         externalImports.push({ spec, kind: 'default', isType, local });
@@ -498,12 +504,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
       const isType = !!expStarNs[1];
       const alias = expStarNs[2];
       const spec = expStarNs[3];
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          reExports.push({ target: resolved, kind: 'ns', isType, alias });
+          reExports.push({ target: res.path, kind: 'ns', isType, alias });
         }
       } else {
         externalReExports.push(stmt);
@@ -514,12 +520,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
     if (expStar) {
       const isType = !!expStar[1];
       const spec = expStar[2];
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          reExports.push({ target: resolved, kind: 'star', isType });
+          reExports.push({ target: res.path, kind: 'star', isType });
         }
       } else {
         externalReExports.push(stmt);
@@ -534,12 +540,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics) {
         const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
         return m ? { isType: isType || !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
       }).filter(Boolean);
-      if (isRelativeSpec(spec)) {
-        const resolved = resolveModuleSpec(filePath, spec, fileMap);
-        if (!resolved) {
+      const res = resolveOne(spec);
+      if (!res.external) {
+        if (!res.path) {
           diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve relative module "${spec}"`, start: 0, end: 0 });
         } else {
-          reExports.push({ target: resolved, kind: 'named', isType, items });
+          reExports.push({ target: res.path, kind: 'named', isType, items });
         }
       } else {
         externalReExports.push(stmt);
@@ -633,11 +639,11 @@ function discoverGraph(entry, fileMap) {
   return { entry: normalizedEntry, order, sources, diagnostics };
 }
 
-function assembleBundle(entry, order, dtsByFile, fileMap) {
+function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const diagnostics = [];
   const modules = new Map();
   for (const file of order) {
-    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap, diagnostics));
+    modules.set(file, parseDtsModule(file, dtsByFile.get(file), fileMap, diagnostics, resolveSpec));
   }
   if (diagnostics.length > 0) return { code: null, diagnostics };
 
@@ -970,7 +976,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap) {
     const rmap = moduleRenameMap.get(file);
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
-      let rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics);
+      let rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec);
       rewritten = rewriteDeclaration(rewritten, d.name, gname, rmap);
 
       if (file === entry && d.isDefault) {
@@ -1131,4 +1137,14 @@ async function bundleDeclarations(options) {
   return { code: assembled.code, files: order, diagnostics: assembled.diagnostics };
 }
 
-module.exports = { bundleDeclarations, bundleDeclarationsSync };
+module.exports = {
+  bundleDeclarations,
+  bundleDeclarationsSync,
+  __internal: {
+    assembleBundle,
+    extractRelativeSpecifiers,
+    normalizeVirtualPath,
+    normalizeFileMap,
+    isRelativeSpec,
+  },
+};

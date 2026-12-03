@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  buildDeclarations,
+  bundleDeclarations,
+  bundleDeclarationsSync,
+  bundleEntries,
+  createDtsCache,
+  emitProject,
+} from '../src/index.mjs';
+
+test('bundleEntries shares common dependency emission in a single batch and supports cache', async () => {
+  const files = {
+    'src/shared.ts': 'export interface Shared { id: string; }\nexport const VERSION: string = "1.0";\n',
+    'src/a.ts': 'import type { Shared } from "./shared";\nexport function getA(s: Shared): number { return s.id.length; }\n',
+    'src/b.ts': 'import { VERSION, type Shared } from "./shared";\nexport const label: string = VERSION;\nexport function getB(): Shared { return { id: "b" }; }\n',
+  };
+
+  const cache = createDtsCache();
+  const res1 = await bundleEntries({
+    entries: { a: 'src/a.ts', b: 'src/b.ts' },
+    files,
+    cache,
+    banner: '// banner',
+    footer: '// footer',
+  });
+
+  assert.equal(res1.diagnostics.length, 0);
+  assert.equal(res1.files.length, 3);
+  assert.equal(res1.cacheMisses, 3);
+  assert.equal(res1.cacheHits, 0);
+  assert.match(res1.entries.a.code, /^\/\/ banner\n/);
+  assert.match(res1.entries.a.code, /\/\/ footer\n$/);
+  assert.match(res1.entries.a.code, /interface Shared/);
+  assert.match(res1.entries.a.code, /export declare function getA/);
+  assert.match(res1.entries.b.code, /export declare const label: string/);
+
+  // Second run hits cache for all 3 modules.
+  const res2 = await bundleEntries({
+    entries: { a: 'src/a.ts', b: 'src/b.ts' },
+    files,
+    cache,
+    banner: '// banner',
+    footer: '// footer',
+  });
+  assert.equal(res2.cacheHits, 3);
+  assert.equal(res2.cacheMisses, 0);
+  assert.equal(res2.entries.a.code, res1.entries.a.code);
+  assert.equal(res2.entries.b.code, res1.entries.b.code);
+
+  // Modifying one file invalidates only that file.
+  const updated = { ...files, 'src/a.ts': 'import type { Shared } from "./shared";\nexport function getA(s: Shared): string { return s.id; }\n' };
+  const res3 = await bundleEntries({
+    entries: { a: 'src/a.ts', b: 'src/b.ts' },
+    files: updated,
+    cache,
+  });
+  assert.equal(res3.cacheHits, 2);
+  assert.equal(res3.cacheMisses, 1);
+  assert.match(res3.entries.a.code, /getA\(s: Shared\): string/);
+});
+
+test('bundleDeclarations supports tsconfig paths and explicit external filter on disk', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-bundle-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'lib'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          paths: { '@lib/*': ['lib/*'] },
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(tmp, 'lib/types.ts'), 'export interface LibItem { name: string; }\n');
+    fs.writeFileSync(path.join(tmp, 'src/ext.ts'), 'export interface ExtOnly { flag: boolean; }\n');
+    fs.writeFileSync(
+      path.join(tmp, 'src/index.ts'),
+      'import type { LibItem } from "@lib/types";\nimport type { ExtOnly } from "./ext";\nexport function make(x: LibItem, y: ExtOnly): LibItem { return x; }\n',
+    );
+
+    const res = await bundleDeclarations({
+      entry: path.join(tmp, 'src/index.ts'),
+      tsconfig: path.join(tmp, 'tsconfig.json'),
+      external: ['./ext'],
+    });
+    assert.equal(res.diagnostics.length, 0);
+    assert.match(res.code, /interface LibItem/);
+    assert.match(res.code, /import type \{ ExtOnly \} from "\.\/ext"/);
+
+    // Sync variant must produce identical output.
+    const syncRes = bundleDeclarationsSync({
+      entry: path.join(tmp, 'src/index.ts'),
+      tsconfig: path.join(tmp, 'tsconfig.json'),
+      external: ['./ext'],
+    });
+    assert.equal(syncRes.code, res.code);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('emitProject emits files in parallel, skips unchanged on second run, and rejects symlink escape', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-proj-'));
+  try {
+    const srcDir = path.join(tmp, 'src');
+    const outDir = path.join(tmp, 'dist');
+    const outsideDir = path.join(tmp, 'outside');
+    fs.mkdirSync(path.join(srcDir, 'nested'), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'a.ts'), 'export const a: number = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'nested/b.mts'), 'export const b: string = "ok";\n');
+
+    const cache = createDtsCache();
+    const r1 = await emitProject({ inputs: [srcDir], outDir, rootDir: srcDir, cache });
+    assert.equal(r1.diagnostics.length, 0);
+    assert.equal(r1.written.length, 2);
+    assert.equal(r1.skipped.length, 0);
+    assert.ok(fs.existsSync(path.join(outDir, 'a.d.ts')));
+    assert.ok(fs.existsSync(path.join(outDir, 'nested/b.d.mts')));
+
+    const r2 = await emitProject({ inputs: [srcDir], outDir, rootDir: srcDir, cache });
+    assert.equal(r2.written.length, 0);
+    assert.equal(r2.skipped.length, 2);
+    assert.equal(r2.cacheHits, 2);
+
+    // Symlink escape guard.
+    const escapeOut = path.join(tmp, 'escape-dist');
+    fs.mkdirSync(escapeOut, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(escapeOut, 'nested'));
+    await assert.rejects(
+      () => emitProject({ inputs: [srcDir], outDir: escapeOut, rootDir: srcDir }),
+      /symlink escaping outDir/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildDeclarations writes bundled output to disk', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-build-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src/index.ts'), 'export const ok: boolean = true;\n');
+    const outFile = path.join(tmp, 'dist/index.d.ts');
+    const res = await buildDeclarations({
+      bundle: true,
+      entry: path.join(tmp, 'src/index.ts'),
+      out: outFile,
+    });
+    assert.equal(res.diagnostics.length, 0);
+    assert.deepEqual(res.written, [outFile]);
+    assert.match(fs.readFileSync(outFile, 'utf8'), /export declare const ok: boolean/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Codex review regressions: mutable Uint8Array cache, regex/member import(), dangling symlink, entry collisions', async () => {
+  // 1. Mutable Uint8Array in-place edit must not hit stale cache.
+  const buf = Buffer.from('export const ver: 1 = 1;\n', 'utf8');
+  const cache = createDtsCache();
+  const r1 = await bundleDeclarations({ entry: 'src/index.ts', files: { 'src/index.ts': buf }, cache });
+  assert.match(r1.code, /ver: 1/);
+  buf.write('export const ver: 2 = 2;\n', 'utf8');
+  const r2 = await bundleDeclarations({ entry: 'src/index.ts', files: { 'src/index.ts': buf }, cache });
+  assert.match(r2.code, /ver: 2/);
+
+  // 2. Regex literal containing `{` and member call `obj.import(...)` must not break graph discovery.
+  const r3 = await bundleDeclarations({
+    entry: 'src/index.ts',
+    files: {
+      'src/dep.ts': 'export type Token = string;\n',
+      'src/index.ts':
+        'const re: RegExp = /\\{/;\n' +
+        'const loader = { import: (s: string): string => s };\n' +
+        'export const used: string = loader.import("./nonexistent") + String(re.source);\n' +
+        'export type { Token } from "./dep";\n',
+    },
+  });
+  assert.equal(r3.diagnostics.length, 0);
+  assert.match(r3.code, /type Token = string/);
+
+  // 3. Duplicate array entry basenames must throw.
+  await assert.rejects(
+    () => bundleEntries({
+      entries: ['src/a/index.ts', 'src/b/index.ts'],
+      files: {
+        'src/a/index.ts': 'export const a: number = 1;\n',
+        'src/b/index.ts': 'export const b: number = 2;\n',
+      },
+    }),
+    /Duplicate entry output name/,
+  );
+
+  // 4. Normalized output collision (`foo` and `foo.d.ts`) and dangling symlink escape must throw.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-reg-'));
+  try {
+    const outDir = path.join(tmp, 'dist');
+    await assert.rejects(
+      () => buildDeclarations({
+        bundle: true,
+        entries: { foo: 'src/a.ts', 'foo.d.ts': 'src/b.ts' },
+        files: {
+          'src/a.ts': 'export const a: number = 1;\n',
+          'src/b.ts': 'export const b: number = 2;\n',
+        },
+        outDir,
+      }),
+      /Output path collision/,
+    );
+
+    const dangOut = path.join(tmp, 'dang-dist');
+    fs.mkdirSync(dangOut, { recursive: true });
+    fs.symlinkSync(path.join(tmp, 'nonexistent-outside.d.ts'), path.join(dangOut, 'index.d.ts'));
+    await assert.rejects(
+      () => buildDeclarations({
+        bundle: true,
+        entries: { index: 'src/a.ts' },
+        files: { 'src/a.ts': 'export const a: number = 1;\n' },
+        outDir: dangOut,
+      }),
+      /dangling symlink escaping outDir/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

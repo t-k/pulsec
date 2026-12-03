@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import pulsecDts from '../src/vite-plugin.mjs';
+
+test('pulsecDts Vite/Rollup plugin generates bundled .d.ts on closeBundle', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-dts-vite-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src/dep.ts'), 'export interface User { id: number; }\n');
+    fs.writeFileSync(
+      path.join(tmp, 'src/index.ts'),
+      'import type { User } from "./dep";\nexport function getUser(): User { return { id: 1 }; }\n',
+    );
+
+    const plugin = pulsecDts({ bundle: true });
+    assert.equal(plugin.name, 'pulsec:dts');
+    assert.equal(plugin.apply, 'build');
+
+    plugin.configResolved({
+      root: tmp,
+      build: {
+        outDir: 'dist',
+        lib: { entry: { index: path.join(tmp, 'src/index.ts') } },
+      },
+    });
+    await plugin.closeBundle();
+
+    const emitted = fs.readFileSync(path.join(tmp, 'dist/index.d.ts'), 'utf8');
+    assert.match(emitted, /interface User/);
+    assert.match(emitted, /export declare function getUser/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

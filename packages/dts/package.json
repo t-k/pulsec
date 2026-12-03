@@ -1,0 +1,73 @@
+{
+  "name": "@pulsec/dts",
+  "version": "0.1.0",
+  "description": "Ultra-fast TypeScript .d.ts generator, multi-entry bundler, and Vite/Rollup plugin powered by pulsec.",
+  "keywords": [
+    "typescript",
+    "dts",
+    "declaration",
+    "bundler",
+    "rollup",
+    "vite",
+    "isolated-declarations",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/dts"
+  },
+  "type": "module",
+  "bin": {
+    "pulsec-dts": "./bin/pulsec-dts.mjs"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    },
+    "./vite": {
+      "import": {
+        "types": "./vite.d.ts",
+        "default": "./src/vite-plugin.mjs"
+      }
+    }
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "index.d.ts",
+    "index.d.cts",
+    "vite.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "pulsec": "^0.4.1"
+  },
+  "peerDependencies": {
+    "vite": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "vite": {
+      "optional": true
+    }
+  }
+}
