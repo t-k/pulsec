@@ -135,25 +135,27 @@ const stripSamples = Array.from({ length: N }, (_, i) => ({
     `}\n`,
 }));
 
-function buildTransformSuite(samples) {
+function buildTransformSuites(samples) {
   const viteCold = pulsecVite({ sourceMap: true, maxCacheSize: 0 });
   const viteWarm = pulsecVite({ sourceMap: true, maxCacheSize: 512 });
   const vitestCold = pulsecVitest({ maxCacheSize: 0 });
   for (const s of samples) viteWarm.transform(s.code, s.id);
 
-  const runners = [
+  // Interleave fast native engines separately from heavy JS/IPC compilers (esbuild, ts.transpileModule)
+  // so TypeScript's large V8 AST allocations do not trigger major GC pauses inside 1ms native windows.
+  const fastRunners = [
     { key: 'viteCold', fn: () => { for (let i = 0; i < samples.length; i++) viteCold.transform(samples[i].code, samples[i].id); } },
     { key: 'viteWarm', fn: () => { for (let i = 0; i < samples.length; i++) viteWarm.transform(samples[i].code, samples[i].id); } },
     { key: 'vitestCold', fn: () => { for (let i = 0; i < samples.length; i++) vitestCold.transform(samples[i].code, samples[i].id); } },
   ];
   if (oxc) {
-    runners.push({
+    fastRunners.push({
       key: 'oxc',
       fn: () => { for (let i = 0; i < samples.length; i++) oxc.transformSync(samples[i].id, samples[i].code, { sourcemap: true }); },
     });
   }
   if (swcNext) {
-    runners.push({
+    fastRunners.push({
       key: 'swcNext',
       fn: () => {
         for (let i = 0; i < samples.length; i++) {
@@ -167,8 +169,9 @@ function buildTransformSuite(samples) {
       },
     });
   }
+  const slowRunners = [];
   if (esbuild) {
-    runners.push({
+    slowRunners.push({
       key: 'esbuild',
       fn: () => {
         for (let i = 0; i < samples.length; i++) {
@@ -183,7 +186,7 @@ function buildTransformSuite(samples) {
     });
   }
   if (ts) {
-    runners.push({
+    slowRunners.push({
       key: 'ts',
       fn: () => {
         for (let i = 0; i < samples.length; i++) {
@@ -195,11 +198,18 @@ function buildTransformSuite(samples) {
       },
     });
   }
-  return runners;
+  return { fastRunners, slowRunners };
 }
 
-const enumRes = await runInterleaved(buildTransformSuite(enumSamples), rounds);
-const stripRes = await runInterleaved(buildTransformSuite(stripSamples), rounds);
+async function runTransformSuite(samples) {
+  const { fastRunners, slowRunners } = buildTransformSuites(samples);
+  const fast = await runInterleaved(fastRunners, rounds, 3);
+  const slow = slowRunners.length > 0 ? await runInterleaved(slowRunners, Math.min(rounds, 3), 1) : {};
+  return { ...fast, ...slow };
+}
+
+const enumRes = await runTransformSuite(enumSamples);
+const stripRes = await runTransformSuite(stripSamples);
 
 const transformRows = [
   { name: 'TS Enum+ParamProp 200f (map=on)', r: enumRes },
