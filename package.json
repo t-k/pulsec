@@ -77,6 +77,14 @@
       "require": {
         "default": "./src/minifier.cjs"
       }
+    },
+    "./bundler": {
+      "import": {
+        "default": "./src/bundler.mjs"
+      },
+      "require": {
+        "default": "./src/bundler.cjs"
+      }
     }
   },
   "files": [
@@ -94,6 +102,8 @@
     "src/analyzer.cjs",
     "src/minifier.mjs",
     "src/minifier.cjs",
+    "src/bundler.mjs",
+    "src/bundler.cjs",
     "src/compiler-commonjs-helpers.json",
     "native/compiler/",
     "native/runtime/",

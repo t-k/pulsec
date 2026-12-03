@@ -1,0 +1,67 @@
+{
+  "name": "@pulsec/bundler",
+  "version": "0.1.0",
+  "description": "Ultra-fast native C11+SIMD JavaScript/TypeScript bundler with Tree Shaking, Scope Hoisting, Code Splitting, Minifier, and HMR.",
+  "keywords": [
+    "bundler",
+    "typescript",
+    "javascript",
+    "tree-shaking",
+    "scope-hoisting",
+    "code-splitting",
+    "minifier",
+    "hmr",
+    "native",
+    "simd",
+    "pulsec"
+  ],
+  "license": "Apache-2.0",
+  "author": "Tatsuo Kaniwa",
+  "homepage": "https://github.com/t-k/pulsec#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/t-k/pulsec.git",
+    "directory": "packages/bundler"
+  },
+  "type": "module",
+  "bin": {
+    "pulsec-bundle": "./bin/pulsec-bundle.mjs"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "index.d.ts",
+    "index.d.cts",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "pulsec": "^0.4.2",
+    "@pulsec/analyzer": "^0.1.0",
+    "@pulsec/minifier": "^0.1.0"
+  }
+}

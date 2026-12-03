@@ -1,0 +1,121 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+function loadNativeBundler() {
+  if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
+    try {
+      return require('../../../src/bundler.cjs');
+    } catch {
+      // fall through
+    }
+  }
+  return require('pulsec/bundler');
+}
+
+const native = loadNativeBundler();
+const { FORMAT, FLAG } = native;
+
+function defaultConcurrency(override) {
+  if (typeof override === 'number' && override >= 1) return Math.floor(override);
+  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(16, cpus));
+}
+
+function normalizeFormat(fmt) {
+  if (fmt === 'cjs' || fmt === 'commonjs') return FORMAT.CJS;
+  if (fmt === 'iife') return FORMAT.IIFE;
+  if (fmt === undefined || fmt === 'esm' || fmt === 'es') return FORMAT.ESM;
+  throw new Error(`Unsupported bundle format: ${fmt}`);
+}
+
+function buildNativeConfig(options = {}) {
+  const entries = Array.isArray(options.entries)
+    ? options.entries
+    : (options.entry ? [options.entry] : []);
+  if (entries.length === 0) {
+    throw new Error('bundle() requires `entry` or non-empty `entries`');
+  }
+
+  let flags = 0;
+  if (options.treeshake !== false) flags |= FLAG.TREESHAKE;
+  if (options.minify === true) flags |= FLAG.MINIFY;
+  if (options.splitting === true) flags |= FLAG.SPLITTING;
+  if (options.sourceMap === true || options.sourcemap === true) flags |= FLAG.SOURCEMAP;
+  if (options.keepNames === true) flags |= FLAG.KEEP_NAMES;
+  if (options.legalComments === 'inline' || options.keepLegalComments === true) flags |= FLAG.KEEP_LEGAL;
+  if (options.resolveNodeModules !== false) flags |= FLAG.RESOLVE_NM;
+  if (options.hmr === true) flags |= FLAG.HMR_RUNTIME;
+
+  const cfg = {
+    entries: entries.map(String),
+    cwd: options.cwd ? path.resolve(options.cwd) : process.cwd(),
+    format: normalizeFormat(options.format),
+    flags,
+    concurrency: defaultConcurrency(options.concurrency),
+  };
+
+  if (typeof options.globalName === 'string' && options.globalName.length > 0) {
+    cfg.globalName = options.globalName;
+  }
+
+  if (Array.isArray(options.external) && options.external.length > 0) {
+    cfg.external = options.external.map(String);
+  }
+
+  if (options.define && typeof options.define === 'object') {
+    const keys = Object.keys(options.define);
+    if (keys.length > 0) {
+      cfg.defineKeys = keys;
+      cfg.defineVals = keys.map(k => String(options.define[k]));
+    }
+  }
+
+  if (options.files && typeof options.files === 'object') {
+    const paths = Object.keys(options.files);
+    cfg.vfilePaths = paths;
+    cfg.vfileContents = paths.map(p => options.files[p]);
+  }
+
+  return cfg;
+}
+
+/**
+ * Bundle one or more JS/TS/TSX entry points in a single native C11+SIMD pass.
+ */
+function bundle(options = {}) {
+  const cfg = buildNativeConfig(options);
+  const res = native.bundleNative(cfg);
+
+  if (options.write === true && options.outDir) {
+    const outDir = path.resolve(options.outDir);
+    fs.mkdirSync(outDir, { recursive: true });
+    for (let i = 0; i < res.chunks.length; i++) {
+      const ch = res.chunks[i];
+      const outPath = path.join(outDir, ch.fileName);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, ch.code, 'utf8');
+      if (ch.map) {
+        fs.writeFileSync(`${outPath}.map`, ch.map, 'utf8');
+      }
+    }
+  }
+
+  const code = res.chunks.length > 0 ? res.chunks[0].code : '';
+  const map = res.chunks.length > 0 ? res.chunks[0].map : null;
+  return {
+    code,
+    map,
+    chunks: res.chunks,
+    totalModules: res.totalModules,
+    liveModules: res.liveModules,
+  };
+}
+
+module.exports = {
+  bundle,
+  FORMAT,
+  FLAG,
+};

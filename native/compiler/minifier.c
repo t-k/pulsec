@@ -1,4 +1,5 @@
 #include "minifier.h"
+#include "pal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,17 @@ void tmt_min_buf_free(tmt_min_buf_t *b) {
   b->oom = false;
 }
 
+static inline uint64_t min_next_buf_cap(uint64_t len, uint64_t cap, uint64_t extra)
+  _requires(extra <= UINT64_MAX - len)
+  _ensures(return >= len + extra && return <= UINT64_MAX)
+{
+  const uint64_t need = len + extra;
+  if (need <= cap) return cap;
+  uint64_t next = cap ? (cap <= UINT64_MAX / 2U ? cap * 2U : need) : 256U;
+  if (next < need) next = need;
+  return next;
+}
+
 bool tmt_min_buf_reserve(tmt_min_buf_t *b, size_t extra) {
   if (b->oom) return false;
   if (extra > SIZE_MAX - b->len) {
@@ -38,14 +50,12 @@ bool tmt_min_buf_reserve(tmt_min_buf_t *b, size_t extra) {
   }
   size_t need = b->len + extra;
   if (need <= b->cap) return true;
-  size_t cap = b->cap ? b->cap : 256U;
-  while (cap < need) {
-    if (cap > SIZE_MAX / 2U) {
-      cap = need;
-      break;
-    }
-    cap *= 2U;
+  uint64_t next64 = min_next_buf_cap((uint64_t)b->len, (uint64_t)b->cap, (uint64_t)extra);
+  if (next64 > (uint64_t)SIZE_MAX) {
+    b->oom = true;
+    return false;
   }
+  size_t cap = (size_t)next64;
   uint8_t *next = (uint8_t *)realloc(b->data, cap);
   if (!next) {
     b->oom = true;

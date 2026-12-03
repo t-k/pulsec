@@ -92,4 +92,10 @@ run_proof "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
   -I native/compiler -I native/runtime \
   $COMMON_FLAGS --unwind 8 --object-bits 12
 
-echo "All 11 CBMC proofs verified successfully."
+run_proof "bundler-internal.h (bnd_u64_set_t & bnd_bitset_words overflow/OOM)" \
+  verification/cbmc/verify_bundler.c \
+  --function proof_bnd_u64_set_lifecycle \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unwind 5 --object-bits 12
+
+echo "All 12 CBMC proofs verified successfully."
