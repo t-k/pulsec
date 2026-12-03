@@ -38,6 +38,60 @@ function buildNativeOpts(options) {
   return opts;
 }
 
+function unescapeJsString(s) {
+  if (s.indexOf('\\') < 0) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch !== '\\' || i + 1 >= s.length) {
+      out += ch;
+      continue;
+    }
+    const next = s[++i];
+    if (next === 'u') {
+      if (s[i + 1] === '{') {
+        const end = s.indexOf('}', i + 2);
+        if (end > i + 2) {
+          const cp = parseInt(s.slice(i + 2, end), 16);
+          if (!Number.isNaN(cp) && cp <= 0x10FFFF) {
+            out += String.fromCodePoint(cp);
+            i = end;
+            continue;
+          }
+        }
+      } else if (i + 4 < s.length) {
+        const cp = parseInt(s.slice(i + 1, i + 5), 16);
+        if (!Number.isNaN(cp)) {
+          out += String.fromCharCode(cp);
+          i += 4;
+          continue;
+        }
+      }
+      out += 'u';
+    } else if (next === 'x' && i + 2 < s.length) {
+      const cp = parseInt(s.slice(i + 1, i + 3), 16);
+      if (!Number.isNaN(cp)) {
+        out += String.fromCharCode(cp);
+        i += 2;
+        continue;
+      }
+      out += 'x';
+    } else if (next === 'n') out += '\n';
+    else if (next === 'r') out += '\r';
+    else if (next === 't') out += '\t';
+    else if (next === 'b') out += '\b';
+    else if (next === 'f') out += '\f';
+    else if (next === 'v') out += '\v';
+    else if (next === '0') out += '\0';
+    else if (next === '\n' || next === '\r') {
+      if (next === '\r' && s[i + 1] === '\n') i++;
+    } else {
+      out += next;
+    }
+  }
+  return out;
+}
+
 /**
  * Decode a flat Uint32Array produced by `analyzeModuleRaw` into a structured `ModuleAnalysis`.
  */
@@ -99,7 +153,7 @@ function decodeRawAnalysis(raw, source) {
         };
       }
       imports.push({
-        specifier: specS !== NONE ? slice(specS, specE) : '',
+        specifier: specS !== NONE ? unescapeJsString(slice(specS, specE)) : '',
         kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type' : 'value',
         isSideEffectOnly: (flags & REC_FLAG.SIDE_EFFECT) !== 0,
         isDeferred: (flags & REC_FLAG.DEFER) !== 0,
@@ -164,7 +218,7 @@ function decodeRawAnalysis(raw, source) {
         };
       }
       reexports.push({
-        specifier: specS !== NONE ? slice(specS, specE) : '',
+        specifier: specS !== NONE ? unescapeJsString(slice(specS, specE)) : '',
         kind: isType ? 'type' : 'value',
         isStar,
         namespaceAlias,
@@ -184,7 +238,7 @@ function decodeRawAnalysis(raw, source) {
       const specE = raw[base + 4];
       const isDynamic = (flags & REC_FLAG.DYNAMIC) !== 0 || specS === NONE;
       dynamicImports.push({
-        specifier: isDynamic ? null : slice(specS, specE),
+        specifier: isDynamic ? null : unescapeJsString(slice(specS, specE)),
         isDynamic,
         start,
         end,
@@ -200,7 +254,7 @@ function decodeRawAnalysis(raw, source) {
       const specE = raw[base + 4];
       const isDynamic = (flags & REC_FLAG.DYNAMIC) !== 0 || specS === NONE;
       requires.push({
-        specifier: isDynamic ? null : slice(specS, specE),
+        specifier: isDynamic ? null : unescapeJsString(slice(specS, specE)),
         isDynamic,
         isResolve: (flags & REC_FLAG.REQUIRE_RESOLVE) !== 0,
         isTsImportEquals: (flags & REC_FLAG.TS_IMPORT_EQ) !== 0,
@@ -299,7 +353,7 @@ function extractSpecifiersFromRaw(raw, source) {
       const specE = raw[base + 4];
       if (specS !== NONE) {
         specifiers.push({
-          specifier: slice(specS, specE),
+          specifier: unescapeJsString(slice(specS, specE)),
           kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type-import' : 'import',
         });
       }
@@ -309,7 +363,7 @@ function extractSpecifiersFromRaw(raw, source) {
       const specE = raw[base + 4];
       if (specS !== NONE) {
         specifiers.push({
-          specifier: slice(specS, specE),
+          specifier: unescapeJsString(slice(specS, specE)),
           kind: (flags & REC_FLAG.TYPE_ONLY) !== 0 ? 'type-reexport' : 'reexport',
         });
       }
@@ -318,14 +372,14 @@ function extractSpecifiersFromRaw(raw, source) {
       const specS = raw[base + 3];
       const specE = raw[base + 4];
       if ((flags & REC_FLAG.DYNAMIC) === 0 && specS !== NONE) {
-        specifiers.push({ specifier: slice(specS, specE), kind: 'dynamic-import' });
+        specifiers.push({ specifier: unescapeJsString(slice(specS, specE)), kind: 'dynamic-import' });
       }
       i++;
     } else if (kind === REC_KIND.REQUIRE) {
       const specS = raw[base + 3];
       const specE = raw[base + 4];
       if ((flags & REC_FLAG.DYNAMIC) === 0 && specS !== NONE) {
-        specifiers.push({ specifier: slice(specS, specE), kind: 'require' });
+        specifiers.push({ specifier: unescapeJsString(slice(specS, specE)), kind: 'require' });
       }
       i++;
     } else {

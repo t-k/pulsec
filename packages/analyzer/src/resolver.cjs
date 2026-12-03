@@ -10,7 +10,7 @@ const INDEX_BASES = DEFAULT_EXTENSIONS.map(ext => `index${ext}`);
 
 const TS_EXT_REMAP = new Map([
   ['.js', ['.ts', '.tsx', '.d.ts', '.js']],
-  ['.jsx', ['.tsx', '.jsx']],
+  ['.jsx', ['.tsx', '.ts', '.jsx']],
   ['.mjs', ['.mts', '.d.mts', '.mjs']],
   ['.cjs', ['.cts', '.d.cts', '.cjs']],
 ]);
@@ -145,42 +145,47 @@ function compileExternalMatcher(external) {
   };
 }
 
-function resolveExportCondition(target, conditions) {
-  if (typeof target === 'string') return target;
+function resolveExportCondition(target, conditionSet) {
+  if (target === null) return { matched: true, target: null };
+  if (typeof target === 'string') return { matched: true, target };
   if (Array.isArray(target)) {
     for (let i = 0; i < target.length; i++) {
-      const r = resolveExportCondition(target[i], conditions);
-      if (r) return r;
+      const r = resolveExportCondition(target[i], conditionSet);
+      if (r.matched && r.target !== null) return r;
     }
-    return null;
+    return { matched: true, target: null };
   }
   if (target && typeof target === 'object') {
-    for (let i = 0; i < conditions.length; i++) {
-      const cond = conditions[i];
-      if (Object.prototype.hasOwnProperty.call(target, cond)) {
-        const r = resolveExportCondition(target[cond], conditions);
-        if (r) return r;
+    /* Evaluate conditions in the manifest's declared key order (Node.js package exports spec). */
+    const keys = Object.keys(target);
+    for (let i = 0; i < keys.length; i++) {
+      const cond = keys[i];
+      if (conditionSet.has(cond)) {
+        const r = resolveExportCondition(target[cond], conditionSet);
+        if (r.matched) return r;
       }
     }
   }
-  return null;
+  return { matched: false, target: null };
 }
 
-function matchPackageExports(exportsField, subpath, conditions) {
-  if (!exportsField) return null;
+function matchPackageExports(exportsField, subpath, conditionSet) {
+  if (exportsField === undefined || exportsField === null) return { matched: false, target: null };
   if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
-    return subpath === '.' ? resolveExportCondition(exportsField, conditions) : null;
+    return subpath === '.' ? resolveExportCondition(exportsField, conditionSet) : { matched: true, target: null };
   }
   if (typeof exportsField === 'object') {
     const keys = Object.keys(exportsField);
     const hasSubpaths = keys.some(k => k.startsWith('.') || k.startsWith('#'));
     if (!hasSubpaths) {
-      return subpath === '.' ? resolveExportCondition(exportsField, conditions) : null;
+      return subpath === '.' ? resolveExportCondition(exportsField, conditionSet) : { matched: true, target: null };
     }
     if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
-      return resolveExportCondition(exportsField[subpath], conditions);
+      return resolveExportCondition(exportsField[subpath], conditionSet);
     }
-    // Wildcard pattern match (`./*`)
+    // Wildcard pattern match (`./*`, `#*`), longest prefix first
+    let bestKey = null;
+    let bestMatched = null;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       const star = key.indexOf('*');
@@ -188,13 +193,23 @@ function matchPackageExports(exportsField, subpath, conditions) {
       const prefix = key.slice(0, star);
       const suffix = key.slice(star + 1);
       if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= prefix.length + suffix.length) {
-        const matched = subpath.slice(prefix.length, subpath.length - suffix.length);
-        const resolved = resolveExportCondition(exportsField[key], conditions);
-        if (resolved) return resolved.replace(/\*/g, matched);
+        if (!bestKey || prefix.length > bestKey.indexOf('*')) {
+          bestKey = key;
+          bestMatched = subpath.slice(prefix.length, subpath.length - suffix.length);
+        }
       }
     }
+    if (bestKey !== null) {
+      const r = resolveExportCondition(exportsField[bestKey], conditionSet);
+      if (r.matched && typeof r.target === 'string') {
+        return { matched: true, target: r.target.replace(/\*/g, bestMatched) };
+      }
+      return { matched: true, target: null };
+    }
+    /* `exports` map exists and subpath is not exported -> strictly blocked. */
+    return { matched: true, target: null };
   }
-  return null;
+  return { matched: false, target: null };
 }
 
 /**
@@ -206,7 +221,8 @@ class FastModuleResolver {
     this.fileMap = options.fileMap || null;
     this.extensions = options.extensions || DEFAULT_EXTENSIONS;
     this.indexBases = this.extensions.map(ext => `index${ext}`);
-    this.conditions = options.conditions || ['import', 'module', 'node', 'default', 'require'];
+    this.importConditions = new Set(options.conditions || ['import', 'module', 'node', 'default']);
+    this.requireConditions = new Set(options.requireConditions || ['require', 'node', 'default']);
     this.resolveNodeModules = options.resolveNodeModules === true;
     this.isExternal = compileExternalMatcher(options.external);
 
@@ -221,7 +237,21 @@ class FastModuleResolver {
     this.dirCache = new Map();
     this.pkgCache = new Map();
     this.resolveCache = new Map();
+    this.virtualDirs = null;
+    if (this.fileMap) this._rebuildVirtualDirs();
     this.compiledPaths = this._compileTsconfigPaths();
+  }
+
+  _rebuildVirtualDirs() {
+    const dirs = new Set();
+    for (const k of Object.keys(this.fileMap)) {
+      let cur = path.posix.dirname(k);
+      while (cur && cur !== '.' && cur !== '/' && !dirs.has(cur)) {
+        dirs.add(cur);
+        cur = path.posix.dirname(cur);
+      }
+    }
+    this.virtualDirs = dirs;
   }
 
   _compileTsconfigPaths() {
@@ -261,7 +291,9 @@ class FastModuleResolver {
 
   invalidateDir(dirPath) {
     this.dirCache.delete(dirPath);
+    this.pkgCache.clear();
     this.resolveCache.clear();
+    if (this.fileMap) this._rebuildVirtualDirs();
   }
 
   clearCache() {
@@ -315,11 +347,7 @@ class FastModuleResolver {
 
   dirExists(candidate) {
     if (this.fileMap) {
-      const prefix = `${normalizeVirtualPath(candidate)}/`;
-      for (const k of Object.keys(this.fileMap)) {
-        if (k.startsWith(prefix)) return true;
-      }
-      return false;
+      return this.virtualDirs ? this.virtualDirs.has(normalizeVirtualPath(candidate)) : false;
     }
     const dir = path.dirname(candidate);
     const base = path.basename(candidate);
@@ -399,6 +427,8 @@ class FastModuleResolver {
         const found = this.probePath(cand);
         if (found) return found;
       }
+      /* TypeScript spec: once the most specific pattern matches, do not fall through to shorter patterns. */
+      break;
     }
     if (this.tsconfig && this.tsconfig.baseUrl) {
       const cand = this.fileMap
@@ -410,23 +440,26 @@ class FastModuleResolver {
     return null;
   }
 
-  resolvePackageImports(fromDir, spec) {
+  resolvePackageImports(fromDir, spec, conditionSet) {
     let cur = fromDir;
     for (let depth = 0; depth < 32; depth++) {
       const pkgPath = this.fileMap
         ? path.posix.join(cur, 'package.json')
         : path.join(cur, 'package.json');
       const pkg = this.readPackageJson(pkgPath);
-      if (pkg && pkg.imports) {
-        const target = matchPackageExports(pkg.imports, spec, this.conditions);
-        if (target) {
+      if (pkg !== null) {
+        /* Node.js spec: stop at the nearest enclosing package.json even if it has no `imports`. */
+        if (!pkg.imports) return null;
+        const matched = matchPackageExports(pkg.imports, spec, conditionSet);
+        if (!matched.matched || !matched.target) return null;
+        if (matched.target.startsWith('.')) {
           const cand = this.fileMap
-            ? normalizeVirtualPath(path.posix.join(cur, target))
-            : path.resolve(cur, target);
-          const found = this.probePath(cand);
-          if (found) return found;
+            ? normalizeVirtualPath(path.posix.join(cur, matched.target))
+            : path.resolve(cur, matched.target);
+          return this.probePath(cand);
         }
-        return null;
+        /* Bare package target in `#imports` */
+        return this.resolveNodeModules ? this.resolveNodeModule(cur, matched.target, conditionSet) : null;
       }
       const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
       if (parent === cur) break;
@@ -435,7 +468,7 @@ class FastModuleResolver {
     return null;
   }
 
-  resolveNodeModule(fromDir, spec) {
+  resolveNodeModule(fromDir, spec, conditionSet) {
     const parts = spec.split('/');
     const pkgName = spec.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
     const subpath = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : '.';
@@ -449,18 +482,19 @@ class FastModuleResolver {
         const pkgJson = this.readPackageJson(
           this.fileMap ? path.posix.join(pkgDir, 'package.json') : path.join(pkgDir, 'package.json')
         );
-        if (pkgJson && pkgJson.exports) {
-          const target = matchPackageExports(pkgJson.exports, subpath, this.conditions);
-          if (target) {
-            const cand = this.fileMap
-              ? normalizeVirtualPath(path.posix.join(pkgDir, target))
-              : path.resolve(pkgDir, target);
-            const found = this.probePath(cand);
-            if (found) return found;
-          }
+        if (pkgJson && Object.prototype.hasOwnProperty.call(pkgJson, 'exports')) {
+          /* When `exports` is present, never fall back to unexported physical files. */
+          const matched = matchPackageExports(pkgJson.exports, subpath, conditionSet);
+          if (!matched.matched || !matched.target) return null;
+          const cand = this.fileMap
+            ? normalizeVirtualPath(path.posix.join(pkgDir, matched.target))
+            : path.resolve(pkgDir, matched.target);
+          return this.probePath(cand);
         }
         if (subpath === '.' && pkgJson) {
-          const entryField = pkgJson.module || pkgJson.main || 'index.js';
+          const entryField = conditionSet.has('require') && !conditionSet.has('import')
+            ? (pkgJson.main || pkgJson.module || 'index.js')
+            : (pkgJson.module || pkgJson.main || 'index.js');
           const cand = this.fileMap
             ? normalizeVirtualPath(path.posix.join(pkgDir, entryField))
             : path.resolve(pkgDir, entryField);
@@ -481,8 +515,10 @@ class FastModuleResolver {
     return null;
   }
 
-  resolve(fromFile, spec) {
-    const key = `${fromFile}\0${spec}`;
+  resolve(fromFile, spec, mode = 'import') {
+    const isReq = mode === 'require';
+    const conditionSet = isReq ? this.requireConditions : this.importConditions;
+    const key = `${fromFile}\0${isReq ? 'r' : 'i'}\0${spec}`;
     const cached = this.resolveCache.get(key);
     if (cached !== undefined) return cached;
 
@@ -505,7 +541,7 @@ class FastModuleResolver {
       result = { path: found, external: false, builtin: false };
     } else if (cleanSpec.startsWith('#')) {
       const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
-      const found = this.resolvePackageImports(fromDir, cleanSpec);
+      const found = this.resolvePackageImports(fromDir, cleanSpec, conditionSet);
       result = { path: found, external: false, builtin: false };
     } else {
       const fromTsconfig = this.resolveTsconfigSpec(cleanSpec);
@@ -513,7 +549,7 @@ class FastModuleResolver {
         result = { path: fromTsconfig, external: false, builtin: false };
       } else if (this.resolveNodeModules) {
         const fromDir = this.fileMap ? path.posix.dirname(fromFile) : path.dirname(fromFile);
-        const found = this.resolveNodeModule(fromDir, cleanSpec);
+        const found = this.resolveNodeModule(fromDir, cleanSpec, conditionSet);
         result = found
           ? { path: found, external: false, builtin: false }
           : { path: null, external: true, builtin: false };

@@ -80,4 +80,10 @@ run_proof "lowering.c (enum_apply mul/div/mod no-UB)" \
   -I native/compiler -I native/compiler/generated -I native/runtime \
   $COMMON_FLAGS --unwind 4 --object-bits 12
 
-echo "All 9 CBMC proofs verified successfully."
+run_proof "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
+  verification/cbmc/verify_analyzer.c \
+  --function proof_an_buf_push \
+  -I native/compiler -I native/runtime \
+  $COMMON_FLAGS --unwind 8 --object-bits 12
+
+echo "All 10 CBMC proofs verified successfully."

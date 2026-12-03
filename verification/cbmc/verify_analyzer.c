@@ -7,6 +7,7 @@
  */
 
 #define TMT_SCALAR_SCANS 1
+#define TMT_AN_STACK_RECS 2U
 #include "analyzer.c"
 
 #include <assert.h>

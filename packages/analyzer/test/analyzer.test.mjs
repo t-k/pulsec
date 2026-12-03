@@ -218,7 +218,7 @@ test('O5: lexical hazards (comments, strings, nested templates, regex vs div, JS
 const s1 = "import 'in-double-quote'";
 const s2 = 'export const inSingle = 1';
 const tpl = \`outer \${\`inner \${import('./from-nested-tpl.js')}\`} after\`;
-const re = /import ['"]fake['"]\\/g;
+const re = /import ['"]fake['"]/g;
 const div = a / b / c;
 const emoji = "🚀 日本語テスト 😀";
 import { realVal } from './real-after-unicode.js';

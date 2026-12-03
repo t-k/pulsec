@@ -6,7 +6,7 @@ Designed as a reusable foundation for bundlers, linters, tree shakers, increment
 
 ## Features
 
-- **Single-pass C11 + NEON/SSE2 SIMD scanner**: Zero AST allocation, zero-copy flat `Uint32Array` record wire format, fast block-body SIMD skipping.
+- **Single-pass C11 + NEON/SSE2 SIMD scanner**: Zero AST allocation, flat `Uint32Array` record wire format, fast bigram block-body SIMD skipping.
 - **Complete TS/ESM/CJS syntax coverage**:
   - Static `import` (default, named, namespace, side-effect-only, `import type`, inline `type`, string-literal names, `import defer`, `import source`, `with`/`assert` attributes, TS `import x = require(...)`)
   - Static `export` (`const`/`let`/`var` including destructuring patterns, `function`/`async function*`, `class`/`abstract class`, `enum`/`const enum`, `namespace`/`module`, `interface`/`type`, `declare`, `export default`, `export { ... }`, `export =`, `export as namespace`)

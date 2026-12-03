@@ -13,6 +13,7 @@
 #define TMT_AN_RECORD_WORDS 8U
 #define TMT_AN_HEADER_WORDS 2U
 #define TMT_AN_NONE 0xFFFFFFFFU
+#define TMT_AN_MAX_SOURCE_SIZE 0x7FFFFFFFU
 
 /* Record kinds (stored in word[0] & 0xFF). */
 enum {
@@ -91,6 +92,10 @@ enum {
   TMT_AN_OPT_HAS_NON_ASCII = 1U << 3, /* caller already knows input contains non-ASCII bytes */
 };
 
+#ifndef TMT_AN_STACK_RECS
+#define TMT_AN_STACK_RECS 128U
+#endif
+
 /* Growable flat uint32_t buffer with inline stack storage for zero-malloc fast path. */
 typedef struct {
   uint32_t *data;
@@ -98,7 +103,7 @@ typedef struct {
   uint32_t cap;        /* capacity in records */
   bool heap;           /* true if `data` was heap-allocated */
   bool oom;            /* true if an allocation failed */
-  uint32_t stack_buf[128 * TMT_AN_RECORD_WORDS];
+  uint32_t stack_buf[TMT_AN_STACK_RECS * TMT_AN_RECORD_WORDS];
 } tmt_an_buf_t;
 
 typedef struct {

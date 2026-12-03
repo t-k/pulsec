@@ -157,17 +157,17 @@ export interface ResolverOptions {
 
 export declare class FastModuleResolver {
   constructor(options?: ResolverOptions);
-  resolve(fromFile: string, specifier: string): ResolveResult;
+  resolve(fromFile: string, specifier: string, mode?: 'import' | 'require'): ResolveResult;
   invalidateDir(dirPath: string): void;
   clearCache(): void;
 }
 
 export interface AnalyzerCache {
   stats: { hits: number; misses: number };
-  getDisk(filePath: string, mtimeMs: number, size: number): ModuleAnalysis | null;
-  setDisk(filePath: string, mtimeMs: number, size: number, analysis: ModuleAnalysis): void;
-  getMem(filePath: string, source: string | Uint8Array): ModuleAnalysis | null;
-  setMem(filePath: string, source: string | Uint8Array, analysis: ModuleAnalysis): void;
+  getDisk(filePath: string, mtimeMs: number, size: number, optsKey?: number): ModuleAnalysis | null;
+  setDisk(filePath: string, mtimeMs: number, size: number, analysis: ModuleAnalysis, optsKey?: number): void;
+  getMem(filePath: string, source: string | Uint8Array, optsKey?: number): ModuleAnalysis | null;
+  setMem(filePath: string, source: string | Uint8Array, analysis: ModuleAnalysis, optsKey?: number): void;
   invalidate(filePath: string): void;
   clear(): void;
 }

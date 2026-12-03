@@ -48,7 +48,7 @@ if (values.cycles) {
   } else {
     console.error(`Found ${cycles.length} circular dependency group(s):`);
     for (const c of cycles) {
-      console.error(`  ${c.map(rel).join(' -> ')} -> ${rel(c[0])}`);
+      console.error(`  [${c.map(rel).join(', ')}]`);
     }
   }
   process.exit(cycles.length > 0 ? 1 : 0);

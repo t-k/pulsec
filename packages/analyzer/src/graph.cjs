@@ -41,8 +41,8 @@ function createAnalyzerCache() {
 
   return {
     stats,
-    getDisk(filePath, mtimeMs, size) {
-      const entry = diskCache.get(filePath);
+    getDisk(filePath, mtimeMs, size, optsKey = 0) {
+      const entry = diskCache.get(`${filePath}\0${optsKey}`);
       if (entry && entry.mtimeMs === mtimeMs && entry.size === size) {
         stats.hits++;
         return entry.analysis;
@@ -50,11 +50,11 @@ function createAnalyzerCache() {
       stats.misses++;
       return null;
     },
-    setDisk(filePath, mtimeMs, size, analysis) {
-      diskCache.set(filePath, { mtimeMs, size, analysis });
+    setDisk(filePath, mtimeMs, size, analysis, optsKey = 0) {
+      diskCache.set(`${filePath}\0${optsKey}`, { mtimeMs, size, analysis });
     },
-    getMem(filePath, source) {
-      const entry = memCache.get(filePath);
+    getMem(filePath, source, optsKey = 0) {
+      const entry = memCache.get(`${filePath}\0${optsKey}`);
       if (entry && sourcesEqual(entry.source, source)) {
         stats.hits++;
         return entry.analysis;
@@ -62,13 +62,18 @@ function createAnalyzerCache() {
       stats.misses++;
       return null;
     },
-    setMem(filePath, source, analysis) {
+    setMem(filePath, source, analysis, optsKey = 0) {
       const snapshot = source instanceof Uint8Array ? Buffer.from(source) : source;
-      memCache.set(filePath, { source: snapshot, analysis });
+      memCache.set(`${filePath}\0${optsKey}`, { source: snapshot, analysis });
     },
     invalidate(filePath) {
-      diskCache.delete(filePath);
-      memCache.delete(filePath);
+      const prefix = `${filePath}\0`;
+      for (const k of diskCache.keys()) {
+        if (k.startsWith(prefix)) diskCache.delete(k);
+      }
+      for (const k of memCache.keys()) {
+        if (k.startsWith(prefix)) memCache.delete(k);
+      }
     },
     clear() {
       diskCache.clear();
@@ -145,7 +150,7 @@ function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
     for (let i = 0; i < analysis.requires.length; i++) {
       const req = analysis.requires[i];
       if (req.isDynamic || !req.specifier) continue;
-      const res = resolver.resolve(fromFile, req.specifier);
+      const res = resolver.resolve(fromFile, req.specifier, 'require');
       edges.push({
         from: fromFile,
         to: res.path,
@@ -252,39 +257,49 @@ class DependencyGraph {
   }
 
   /**
-   * Post-order topological sort (dependencies appear before dependents).
+   * Iterative post-order topological sort (dependencies appear before dependents).
+   * Uses an explicit stack to handle arbitrarily deep dependency chains without stack overflow.
    */
   topologicalOrder(opts = {}) {
     const includeTypeOnly = opts.includeTypeOnly !== false;
-    const visited = new Set();
+    const state = new Map(); // 1 = visiting, 2 = visited
     const order = [];
 
-    const visit = file => {
-      if (visited.has(file)) return;
-      visited.add(file);
-      const node = this.nodes.get(file);
-      if (!node) return;
-      for (let i = 0; i < node.edges.length; i++) {
-        const e = node.edges[i];
+    const runFrom = start => {
+      if (state.has(start)) return;
+      const stack = [{ file: start, edgeIdx: 0 }];
+      state.set(start, 1);
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1];
+        const node = this.nodes.get(frame.file);
+        if (!node || frame.edgeIdx >= node.edges.length) {
+          state.set(frame.file, 2);
+          order.push(frame.file);
+          stack.pop();
+          continue;
+        }
+        const e = node.edges[frame.edgeIdx++];
         if (!e.to || !this.nodes.has(e.to)) continue;
         if (!includeTypeOnly && e.isTypeOnly) continue;
-        visit(e.to);
+        if (!state.has(e.to)) {
+          state.set(e.to, 1);
+          stack.push({ file: e.to, edgeIdx: 0 });
+        }
       }
-      order.push(file);
     };
 
     for (let i = 0; i < this.entries.length; i++) {
-      if (this.nodes.has(this.entries[i])) visit(this.entries[i]);
+      if (this.nodes.has(this.entries[i])) runFrom(this.entries[i]);
     }
     for (const file of this.nodes.keys()) {
-      visit(file);
+      runFrom(file);
     }
     return order;
   }
 
   /**
-   * Detect all circular dependency groups using Tarjan's Strongly Connected Components algorithm.
-   * Returns an array of cycles (each an array of file paths, including self-loops).
+   * Iterative Tarjan's Strongly Connected Components algorithm.
+   * Safe for arbitrarily deep graphs (explicit call stack).
    */
   findCycles(opts = {}) {
     const includeTypeOnly = opts.includeTypeOnly !== false;
@@ -292,57 +307,68 @@ class DependencyGraph {
     const indices = new Map();
     const lowlink = new Map();
     const onStack = new Set();
-    const stack = [];
+    const tarjanStack = [];
     const cycles = [];
 
-    const strongconnect = v => {
-      indices.set(v, index);
-      lowlink.set(v, index);
+    for (const root of this.nodes.keys()) {
+      if (indices.has(root)) continue;
+      const callStack = [{ v: root, edgeIdx: 0 }];
+      indices.set(root, index);
+      lowlink.set(root, index);
       index++;
-      stack.push(v);
-      onStack.add(v);
+      tarjanStack.push(root);
+      onStack.add(root);
 
-      const node = this.nodes.get(v);
-      if (node) {
-        for (let i = 0; i < node.edges.length; i++) {
-          const e = node.edges[i];
+      while (callStack.length > 0) {
+        const frame = callStack[callStack.length - 1];
+        const v = frame.v;
+        const node = this.nodes.get(v);
+        if (node && frame.edgeIdx < node.edges.length) {
+          const e = node.edges[frame.edgeIdx++];
           if (!e.to || !this.nodes.has(e.to)) continue;
           if (!includeTypeOnly && e.isTypeOnly) continue;
           const w = e.to;
           if (!indices.has(w)) {
-            strongconnect(w);
-            lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+            indices.set(w, index);
+            lowlink.set(w, index);
+            index++;
+            tarjanStack.push(w);
+            onStack.add(w);
+            callStack.push({ v: w, edgeIdx: 0 });
           } else if (onStack.has(w)) {
             lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
           }
+          continue;
         }
-      }
 
-      if (lowlink.get(v) === indices.get(v)) {
-        const scc = [];
-        let w;
-        do {
-          w = stack.pop();
-          onStack.delete(w);
-          scc.push(w);
-        } while (w !== v);
+        // Finished all outgoing edges of v
+        if (lowlink.get(v) === indices.get(v)) {
+          const scc = [];
+          let w;
+          do {
+            w = tarjanStack.pop();
+            onStack.delete(w);
+            scc.push(w);
+          } while (w !== v);
 
-        if (scc.length > 1) {
-          scc.reverse();
-          cycles.push(scc);
-        } else if (scc.length === 1) {
-          // Check for direct self-loop
-          const single = scc[0];
-          const n = this.nodes.get(single);
-          if (n && n.edges.some(e => e.to === single && (includeTypeOnly || !e.isTypeOnly))) {
-            cycles.push([single]);
+          if (scc.length > 1) {
+            scc.reverse();
+            cycles.push(scc);
+          } else if (scc.length === 1) {
+            const single = scc[0];
+            const n = this.nodes.get(single);
+            if (n && n.edges.some(e => e.to === single && (includeTypeOnly || !e.isTypeOnly))) {
+              cycles.push([single]);
+            }
           }
         }
-      }
-    };
 
-    for (const file of this.nodes.keys()) {
-      if (!indices.has(file)) strongconnect(file);
+        callStack.pop();
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1].v;
+          lowlink.set(parent, Math.min(lowlink.get(parent), lowlink.get(v)));
+        }
+      }
     }
     return cycles;
   }
@@ -441,8 +467,15 @@ class DependencyGraph {
       for (let i = 0; i < cnode.edges.length; i++) {
         const e = cnode.edges[i];
         if (e.to !== key) continue;
-        if (e.kind === 'dynamic-import' || e.kind === 'require' || e.isStar) {
+        if (e.kind === 'dynamic-import' || e.kind === 'require' || (e.isStar && e.namespaceAlias)) {
           for (const set of usage.values()) set.add(consumer);
+          continue;
+        }
+        if (e.isStar) {
+          /* Per ES spec, `export * from './x'` re-exports all named exports EXCEPT `default`. */
+          for (const [expName, set] of usage.entries()) {
+            if (expName !== 'default') set.add(consumer);
+          }
           continue;
         }
         if (Array.isArray(e.bindings)) {
@@ -500,23 +533,29 @@ class DependencyGraph {
 
   /**
    * Incrementally update the graph when a subset of files changed, were added, or deleted.
-   * Re-analyzes only changed files and discovers any newly added transitive dependencies,
-   * while pruning orphaned nodes no longer reachable from entries.
+   * Re-analyzes changed files, re-resolves affected edges (unresolved specs, deleted/added
+   * targets, sibling extension remaps, or manifest changes), discovers newly reachable
+   * transitive dependencies, and prunes orphaned nodes.
    */
   update(changedFiles, opts = {}) {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
     const updatedFiles = opts.files ? normalizeFileMap(opts.files) : null;
     if (updatedFiles && this.fileMap) {
-      Object.assign(this.fileMap, updatedFiles);
+      for (const [k, v] of Object.entries(updatedFiles)) {
+        if (v === null || v === undefined) delete this.fileMap[k];
+        else this.fileMap[k] = v;
+      }
     }
 
-    // Invalidate resolver dir cache for directories of changed files
     const touchedDirs = new Set();
-    const normalizedChanged = [];
+    const changedSet = new Set();
+    let manifestChanged = false;
     for (let i = 0; i < list.length; i++) {
       const key = this.fileMap ? normalizeVirtualPath(list[i]) : toPosix(path.resolve(list[i]));
-      normalizedChanged.push(key);
+      changedSet.add(key);
       if (this.cache) this.cache.invalidate(key);
+      const base = path.posix.basename(key);
+      if (base === 'package.json' || base === 'tsconfig.json') manifestChanged = true;
       touchedDirs.add(this.fileMap ? path.posix.dirname(key) : path.dirname(key));
     }
     for (const d of touchedDirs) {
@@ -524,8 +563,9 @@ class DependencyGraph {
     }
 
     const frontier = [];
-    for (let i = 0; i < normalizedChanged.length; i++) {
-      const file = normalizedChanged[i];
+
+    // 1. Re-analyze or delete directly changed files
+    for (const file of changedSet) {
       const existing = this.nodes.get(file);
       if (existing) {
         this._removeReverseEdges(file, existing.edges);
@@ -540,22 +580,61 @@ class DependencyGraph {
         continue;
       }
 
-      this._analyzeAndInsertNode(file);
-      const node = this.nodes.get(file);
-      if (node) {
-        for (let e = 0; e < node.edges.length; e++) {
-          const to = node.edges[e].to;
+      // Only insert if it is an entry or already known; otherwise re-resolution below will discover it.
+      if (existing || this.entries.includes(file)) {
+        this._analyzeAndInsertNode(file);
+        const node = this.nodes.get(file);
+        if (node) {
+          for (let e = 0; e < node.edges.length; e++) {
+            const to = node.edges[e].to;
+            if (to && !this.nodes.has(to)) frontier.push(to);
+          }
+        }
+      }
+    }
+
+    // 2. Re-resolve edges on existing unchanged nodes that could be affected by additions,
+    //    deletions, extension priority changes (.js -> .ts), or manifest updates.
+    for (const [file, node] of this.nodes.entries()) {
+      if (changedSet.has(file) || !node.analysis) continue;
+      let needsReresolve = manifestChanged;
+      if (!needsReresolve) {
+        for (let i = 0; i < node.edges.length; i++) {
+          const e = node.edges[i];
+          if (!e.resolved) {
+            needsReresolve = true;
+            break;
+          }
+          if (e.to) {
+            if (changedSet.has(e.to)) {
+              needsReresolve = true;
+              break;
+            }
+            const targetDir = this.fileMap ? path.posix.dirname(e.to) : path.dirname(e.to);
+            if (touchedDirs.has(targetDir)) {
+              needsReresolve = true;
+              break;
+            }
+          }
+        }
+      }
+      if (needsReresolve) {
+        this._removeReverseEdges(file, node.edges);
+        node.edges = extractEdgesFromAnalysis(file, node.analysis, this.resolver, this.options);
+        this._addReverseEdges(file, node.edges);
+        for (let i = 0; i < node.edges.length; i++) {
+          const to = node.edges[i].to;
           if (to && !this.nodes.has(to)) frontier.push(to);
         }
       }
     }
 
-    // Discover any newly introduced transitive dependencies
+    // 3. Discover any newly introduced transitive dependencies
     if (frontier.length > 0) {
       _discoverFrontier(this, frontier);
     }
 
-    // Prune nodes no longer reachable from entries
+    // 4. Prune nodes no longer reachable from entries
     if (opts.pruneOrphans !== false && this.entries.length > 0) {
       const reachable = this.getReachableModules(this.entries, { includeTypeOnly: true });
       for (const [file, node] of Array.from(this.nodes.entries())) {
@@ -573,28 +652,29 @@ class DependencyGraph {
     let source = null;
     let analysis = null;
     let error = null;
+    const nativeOpts = buildNativeOpts({ file, cjs: this.options.cjs });
 
     if (this.fileMap) {
       source = this.fileMap[file];
       if (source === undefined) {
         error = `Virtual file not found: ${file}`;
       } else {
-        if (this.cache) analysis = this.cache.getMem(file, source);
+        if (this.cache) analysis = this.cache.getMem(file, source, nativeOpts);
         if (!analysis) {
-          const raw = native.analyzeModuleRaw(source, buildNativeOpts({ file, cjs: this.options.cjs }));
+          const raw = native.analyzeModuleRaw(source, nativeOpts);
           analysis = decodeRawAnalysis(raw, source);
-          if (this.cache) this.cache.setMem(file, source, analysis);
+          if (this.cache) this.cache.setMem(file, source, analysis, nativeOpts);
         }
       }
     } else {
       try {
         const st = fs.statSync(file);
-        if (this.cache) analysis = this.cache.getDisk(file, st.mtimeMs, st.size);
+        if (this.cache) analysis = this.cache.getDisk(file, st.mtimeMs, st.size, nativeOpts);
         if (!analysis) {
           source = fs.readFileSync(file);
-          const raw = native.analyzeModuleRaw(source, buildNativeOpts({ file, cjs: this.options.cjs }));
+          const raw = native.analyzeModuleRaw(source, nativeOpts);
           analysis = decodeRawAnalysis(raw, source);
-          if (this.cache) this.cache.setDisk(file, st.mtimeMs, st.size, analysis);
+          if (this.cache) this.cache.setDisk(file, st.mtimeMs, st.size, analysis, nativeOpts);
         }
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);

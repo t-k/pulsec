@@ -111,6 +111,39 @@ static inline bool an_is_ws(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
+/* Returns byte length of a UTF-8 whitespace/BOM/line-separator sequence at src[pos], or 0. */
+static inline uint32_t an_utf8_ws_len(const uint8_t *src, uint32_t pos, uint32_t len) {
+  if (pos >= len) return 0;
+  uint8_t b = src[pos];
+  if (b < 0x80U) return an_is_ws(b) ? 1U : 0U;
+  /* NBSP: C2 A0 */
+  if (b == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
+  /* BOM: EF BB BF */
+  if (b == 0xEFU && pos + 2U < len && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU) return 3U;
+  /* LS/PS (E2 80 A8/A9) and Unicode spaces (E2 80 80..8A, E2 80 AF) */
+  if (b == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U) {
+    uint8_t b2 = src[pos + 2U];
+    if (b2 == 0xA8U || b2 == 0xA9U || b2 == 0xAFU || (b2 >= 0x80U && b2 <= 0x8AU)) return 3U;
+  }
+  /* Ideographic space U+3000: E3 80 80 */
+  if (b == 0xE3U && pos + 2U < len && src[pos + 1U] == 0x80U && src[pos + 2U] == 0x80U) return 3U;
+  return 0U;
+}
+
+static inline bool an_is_id_start_at(const uint8_t *src, uint32_t pos, uint32_t len) {
+  if (pos >= len) return false;
+  uint8_t c = src[pos];
+  if (c < 0x80U) return (tmt_id_lut[c] & 1U) != 0;
+  return an_utf8_ws_len(src, pos, len) == 0U;
+}
+
+static inline bool an_is_id_cont_at(const uint8_t *src, uint32_t pos, uint32_t len) {
+  if (pos >= len) return false;
+  uint8_t c = src[pos];
+  if (c < 0x80U) return (tmt_id_lut[c] & 2U) != 0;
+  return an_utf8_ws_len(src, pos, len) == 0U;
+}
+
 static inline bool an_is_id_start(uint8_t c) {
   return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
 }
@@ -120,32 +153,16 @@ static inline bool an_is_id_cont(uint8_t c) {
 }
 
 /*
- * Fast 16-byte SIMD body scanner: stops at any of:
- *   '{', '}', '\'', '"', '`', '/', 'i', 'r', 'm', 'e', or any byte >= 0x80.
- * When `check_cjs == false`, stops at '{', '}', '\'', '"', '`', '/', 'i', or >= 0x80.
+ * Fast 16-byte SIMD body scanner (requires 17 readable bytes at `p`):
+ * Stops at single-byte structural/lexical sentinels:
+ *   '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
+ * AND 2-byte keyword bigrams:
+ *   "im" (import), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
+ * Bigram matching avoids stopping on common letters like 'i','e','r','m' in normal identifiers.
  * Returns number of skippable bytes in [0..16].
  */
 #if !defined(TMT_SCALAR_SCANS) && defined(__aarch64__)
-static const uint8_t an_body_lo_cjs[16] = {
-  /* 0: '`' (0x60) */ 1U << 6,
-  /* 1: */            0,
-  /* 2: '"' (0x22), 'r' (0x72) */ (1U << 2) | (1U << 7),
-  /* 3: */            0,
-  /* 4: */            0,
-  /* 5: 'e' (0x65) */ 1U << 6,
-  /* 6: */            0,
-  /* 7: '\'' (0x27) */ 1U << 2,
-  /* 8: */            0,
-  /* 9: 'i' (0x69) */ 1U << 6,
-  /* 10: */           0,
-  /* 11: '{' (0x7B) */ 1U << 7,
-  /* 12: */           0,
-  /* 13: 'm' (0x6D), '}' (0x7D) */ (1U << 6) | (1U << 7),
-  /* 14: */           0,
-  /* 15: '/' (0x2F) */ 1U << 2,
-};
-
-static const uint8_t an_body_lo_esm[16] = {
+static const uint8_t an_struct_lo[16] = {
   /* 0: '`' (0x60) */ 1U << 6,
   /* 1: */            0,
   /* 2: '"' (0x22) */ 1U << 2,
@@ -155,7 +172,7 @@ static const uint8_t an_body_lo_esm[16] = {
   /* 6: */            0,
   /* 7: '\'' (0x27) */ 1U << 2,
   /* 8: */            0,
-  /* 9: 'i' (0x69) */ 1U << 6,
+  /* 9: */            0,
   /* 10: */           0,
   /* 11: '{' (0x7B) */ 1U << 7,
   /* 12: */           0,
@@ -164,26 +181,7 @@ static const uint8_t an_body_lo_esm[16] = {
   /* 15: '/' (0x2F) */ 1U << 2,
 };
 
-static const uint8_t an_body_lo_cjs_tsx[16] = {
-  /* 0: '`' (0x60) */ 1U << 6,
-  /* 1: */            0,
-  /* 2: '"' (0x22), 'r' (0x72) */ (1U << 2) | (1U << 7),
-  /* 3: */            0,
-  /* 4: */            0,
-  /* 5: 'e' (0x65) */ 1U << 6,
-  /* 6: */            0,
-  /* 7: '\'' (0x27) */ 1U << 2,
-  /* 8: */            0,
-  /* 9: 'i' (0x69) */ 1U << 6,
-  /* 10: */           0,
-  /* 11: '{' (0x7B) */ 1U << 7,
-  /* 12: '<' (0x3C) */ 1U << 3,
-  /* 13: 'm' (0x6D), '}' (0x7D) */ (1U << 6) | (1U << 7),
-  /* 14: */           0,
-  /* 15: '/' (0x2F) */ 1U << 2,
-};
-
-static const uint8_t an_body_lo_esm_tsx[16] = {
+static const uint8_t an_struct_lo_tsx[16] = {
   /* 0: '`' (0x60) */ 1U << 6,
   /* 1: */            0,
   /* 2: '"' (0x22) */ 1U << 2,
@@ -193,7 +191,7 @@ static const uint8_t an_body_lo_esm_tsx[16] = {
   /* 6: */            0,
   /* 7: '\'' (0x27) */ 1U << 2,
   /* 8: */            0,
-  /* 9: 'i' (0x69) */ 1U << 6,
+  /* 9: */            0,
   /* 10: */           0,
   /* 11: '{' (0x7B) */ 1U << 7,
   /* 12: '<' (0x3C) */ 1U << 3,
@@ -210,51 +208,57 @@ static const uint8_t an_hi_bits[16] = {
 };
 
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
-  const uint8x16_t v = vld1q_u8(p);
-  const uint8_t *tbl = check_cjs
-    ? (is_tsx ? an_body_lo_cjs_tsx : an_body_lo_cjs)
-    : (is_tsx ? an_body_lo_esm_tsx : an_body_lo_esm);
-  const uint8x16_t lo_tbl = vld1q_u8(tbl);
+  const uint8x16_t v0 = vld1q_u8(p);
+  const uint8x16_t v1 = vld1q_u8(p + 1);
+  const uint8x16_t lo_tbl = vld1q_u8(is_tsx ? an_struct_lo_tsx : an_struct_lo);
   const uint8x16_t hi_tbl = vld1q_u8(an_hi_bits);
-  const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v, vdupq_n_u8(0x0FU)));
-  const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4));
-  const uint8x16_t matched = vtstq_u8(lo, hi);
-  const uint8x16_t non_ascii = vcgeq_u8(v, vdupq_n_u8(0x80U));
-  const uint8x16_t hits = vorrq_u8(matched, non_ascii);
+  const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v0, vdupq_n_u8(0x0FU)));
+  const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4));
+  uint8x16_t hits = vorrq_u8(vtstq_u8(lo, hi), vcgeq_u8(v0, vdupq_n_u8(0x80U)));
+  /* Bigram "im" */
+  hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('i')), vceqq_u8(v1, vdupq_n_u8('m'))));
+  if (check_cjs) {
+    /* Bigrams "re", "mo", "ex" */
+    hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('r')), vceqq_u8(v1, vdupq_n_u8('e'))));
+    hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('m')), vceqq_u8(v1, vdupq_n_u8('o'))));
+    hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('e')), vceqq_u8(v1, vdupq_n_u8('x'))));
+  }
   const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
   return mask ? (unsigned)(__builtin_ctzll(mask) >> 2) : 16U;
 }
 #elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
-  const __m128i v = _mm_loadu_si128((const __m128i *)p);
-  __m128i hits = _mm_cmpeq_epi8(v, _mm_set1_epi8('{'));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('}')));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('\'')));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('"')));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('`')));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('/')));
-  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('i')));
+  const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+  const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
+  __m128i hits = _mm_cmpeq_epi8(v0, _mm_set1_epi8('{'));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('}')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('\'')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('"')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('`')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('/')));
   if (is_tsx) {
-    hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('<')));
+    hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('<')));
   }
+  hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('i')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('m'))));
   if (check_cjs) {
-    hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('r')));
-    hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('m')));
-    hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v, _mm_set1_epi8('e')));
+    hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('r')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('e'))));
+    hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('m')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('o'))));
+    hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('e')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('x'))));
   }
-  /* Also catch non-ASCII bytes (sign bit set). */
-  int mask = _mm_movemask_epi8(hits) | _mm_movemask_epi8(v);
+  int mask = _mm_movemask_epi8(hits) | _mm_movemask_epi8(v0);
   return mask ? (unsigned)__builtin_ctz((unsigned)mask) : 16U;
 }
 #else
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
   for (unsigned i = 0; i < 16U; i++) {
     uint8_t c = p[i];
-    if (c >= 0x80U || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/' || c == 'i') {
+    uint8_t n = p[i + 1U];
+    if (c >= 0x80U || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
       return i;
     }
     if (is_tsx && c == '<') return i;
-    if (check_cjs && (c == 'r' || c == 'm' || c == 'e')) {
+    if (c == 'i' && n == 'm') return i;
+    if (check_cjs && ((c == 'r' && n == 'e') || (c == 'm' && n == 'o') || (c == 'e' && n == 'x'))) {
       return i;
     }
   }
@@ -272,10 +276,14 @@ enum {
   PREV_DOT = 2,
   PREV_KEYWORD_DIV = 3, /* keyword after which '/' starts a regex */
   PREV_DECL_KW = 4,     /* function / class / var / let / const */
-  PREV_OTHER = 5,
+  PREV_CTRL_KW = 5,     /* if / while / for / with — '(' after these closes to PREV_KEYWORD_DIV */
+  PREV_TYPE_CTX = 6,    /* after `type`, `interface`, or `typeof` where `import(...)` is a TS type */
+  PREV_OTHER = 7,
 };
 
 #define AN_MAX_TMPL_DEPTH 64U
+#define AN_MAX_PAREN_DEPTH 128U
+#define AN_MAX_JSX_DEPTH 64U
 
 typedef struct {
   const uint8_t *src;
@@ -295,9 +303,16 @@ typedef struct {
   bool meta_dirname;
   bool meta_filename;
   bool has_top_import;
+  bool in_type_stmt;
   uint32_t brace_depth;
   uint32_t tmpl_brace_stack[AN_MAX_TMPL_DEPTH];
   uint32_t tmpl_depth;
+  uint8_t paren_ctrl_stack[AN_MAX_PAREN_DEPTH];
+  uint32_t paren_depth;
+  uint32_t jsx_depth;
+  uint32_t jsx_expr_brace_stack[AN_MAX_JSX_DEPTH];
+  uint8_t jsx_expr_kind_stack[AN_MAX_JSX_DEPTH]; /* 1 = child expr, 2 = attr expr */
+  uint32_t jsx_expr_depth;
   uint8_t prev_tok;
   tmt_an_buf_t *buf;
 } an_ctx_t;
@@ -305,7 +320,7 @@ typedef struct {
 static inline bool an_match_kw(const an_ctx_t *c, uint32_t pos, const char *kw, uint32_t kw_len) {
   if (pos > c->len || kw_len > c->len - pos) return false;
   if (memcmp(c->src + pos, kw, kw_len) != 0) return false;
-  if (pos + kw_len < c->len && an_is_id_cont(c->src[pos + kw_len])) return false;
+  if (pos + kw_len < c->len && an_is_id_cont_at(c->src, pos + kw_len, c->len)) return false;
   return true;
 }
 
@@ -393,21 +408,10 @@ static void an_skip_ws_and_comments(an_ctx_t *c) {
       }
     }
     if (b >= 0x80U) {
-      /* UTF-8 NBSP (C2 A0), BOM (EF BB BF), LS/PS (E2 80 A8/A9) */
-      if (b == 0xC2U && c->pos + 1U < c->len && c->src[c->pos + 1U] == 0xA0U) {
+      uint32_t wlen = an_utf8_ws_len(c->src, c->pos, c->len);
+      if (wlen > 0) {
         c->non_ascii = true;
-        c->pos += 2U;
-        continue;
-      }
-      if (b == 0xEFU && c->pos + 2U < c->len && c->src[c->pos + 1U] == 0xBBU && c->src[c->pos + 2U] == 0xBFU) {
-        c->non_ascii = true;
-        c->pos += 3U;
-        continue;
-      }
-      if (b == 0xE2U && c->pos + 2U < c->len && c->src[c->pos + 1U] == 0x80U &&
-          (c->src[c->pos + 2U] == 0xA8U || c->src[c->pos + 2U] == 0xA9U)) {
-        c->non_ascii = true;
-        c->pos += 3U;
+        c->pos += wlen;
         continue;
       }
     }
@@ -625,11 +629,11 @@ static void an_skip_regex(an_ctx_t *c) {
 }
 
 static bool an_scan_ident(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
-  if (c->pos >= c->len || !an_is_id_start(c->src[c->pos])) return false;
+  if (c->pos >= c->len || !an_is_id_start_at(c->src, c->pos, c->len)) return false;
   uint32_t start = c->pos;
   if (c->src[c->pos] >= 0x80U) c->non_ascii = true;
   c->pos++;
-  while (c->pos < c->len && an_is_id_cont(c->src[c->pos])) {
+  while (c->pos < c->len && an_is_id_cont_at(c->src, c->pos, c->len)) {
     if (c->src[c->pos] >= 0x80U) c->non_ascii = true;
     c->pos++;
   }
@@ -781,12 +785,17 @@ static void an_parse_import_meta(an_ctx_t *c, uint32_t start) {
   c->prev_tok = PREV_EXPR_END;
 }
 
-static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start) {
+/* Forward declaration for scanning expressions inside default values / multi-declarators. */
+static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_pos);
+static void an_parse_require_call(an_ctx_t *c, uint32_t start);
+
+static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start, bool is_type_pos) {
   /* c->pos is right at '(' */
   c->pos++;
+  uint32_t after_lparen = c->pos;
   an_skip_ws_and_comments(c);
   uint32_t spec_s = TMT_AN_NONE, spec_e = TMT_AN_NONE;
-  uint32_t flags = 0;
+  uint32_t flags = is_type_pos ? TMT_AN_FLAG_TYPE_ONLY : 0U;
 
   if (c->pos < c->len && (c->src[c->pos] == '\'' || c->src[c->pos] == '"')) {
     uint32_t s = 0, e = 0;
@@ -796,7 +805,6 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start) {
         spec_s = s;
         spec_e = e;
       } else {
-        /* Expression like import('a' + b) */
         flags |= TMT_AN_FLAG_DYNAMIC;
       }
     } else {
@@ -818,19 +826,6 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start) {
       }
     } else {
       flags |= TMT_AN_FLAG_DYNAMIC;
-      /* Consume the rest of this template literal (`${...}...`) before scanning to ')'. */
-      uint32_t bd = 1U;
-      while (c->pos < c->len && bd > 0) {
-        uint8_t nb = c->src[c->pos];
-        if (nb == '{') { bd++; c->pos++; }
-        else if (nb == '}') {
-          bd--; c->pos++;
-          if (bd == 0 && an_scan_template_chunk(c, NULL)) bd = 1U;
-        } else if (nb == '\'' || nb == '"') { an_scan_string(c, NULL, NULL); }
-        else if (nb == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') { an_skip_line_comment(c); }
-        else if (nb == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') { an_skip_block_comment(c); }
-        else { if (nb >= 0x80U) c->non_ascii = true; c->pos++; }
-      }
       c->tmpl_depth = saved_tmpl;
       c->brace_depth = saved_brace;
     }
@@ -838,43 +833,34 @@ static void an_parse_dynamic_import(an_ctx_t *c, uint32_t start) {
     flags |= TMT_AN_FLAG_DYNAMIC;
   }
 
-  /* Advance to matching ')' */
-  uint32_t pdepth = 1U;
-  while (c->pos < c->len && pdepth > 0) {
-    uint8_t b = c->src[c->pos];
-    if (b == '(') { pdepth++; c->pos++; }
-    else if (b == ')') { pdepth--; c->pos++; }
-    else if (b == '\'' || b == '"') { an_scan_string(c, NULL, NULL); }
-    else if (b == '`') {
-      c->pos++;
-      uint32_t saved_tmpl = c->tmpl_depth;
-      uint32_t saved_brace = c->brace_depth;
-      if (an_scan_template_chunk(c, NULL)) {
-        uint32_t bd = 1U;
-        while (c->pos < c->len && bd > 0) {
-          uint8_t nb = c->src[c->pos];
-          if (nb == '{') { bd++; c->pos++; }
-          else if (nb == '}') {
-            bd--; c->pos++;
-            if (bd == 0 && an_scan_template_chunk(c, NULL)) bd = 1U;
-          } else if (nb == '\'' || nb == '"') { an_scan_string(c, NULL, NULL); }
-          else { if (nb >= 0x80U) c->non_ascii = true; c->pos++; }
-        }
-      }
-      c->tmpl_depth = saved_tmpl;
-      c->brace_depth = saved_brace;
-    } else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') {
-      an_skip_line_comment(c);
-    } else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') {
-      an_skip_block_comment(c);
-    } else {
-      if (b >= 0x80U) c->non_ascii = true;
-      c->pos++;
-    }
+  if (is_type_pos && !(flags & TMT_AN_FLAG_DYNAMIC) && spec_s != TMT_AN_NONE) {
+    /* TS `type T = import('./types').T` — record as type-only import, not runtime dynamicImport. */
+    if (c->pos < c->len && c->src[c->pos] == ')') c->pos++;
+    c->has_esm = true;
+    an_push_rec(c->buf, TMT_AN_REC_IMPORT, TMT_AN_FLAG_TYPE_ONLY,
+                start, c->pos, spec_s, spec_e, TMT_AN_NONE, TMT_AN_NONE, 0);
+    c->prev_tok = PREV_EXPR_END;
+    return;
   }
 
+  if (flags & TMT_AN_FLAG_DYNAMIC) {
+    /* Rewind to right after '(' so the main loop scans nested require()/import() inside the argument! */
+    an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, after_lparen, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
+    c->pos = after_lparen;
+    c->prev_tok = PREV_OTHER;
+    return;
+  }
+
+  /* Static specifier followed by ')' or ', { with: ... }' */
+  if (c->pos < c->len && c->src[c->pos] == ')') {
+    c->pos++;
+    an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
+    c->prev_tok = PREV_EXPR_END;
+    return;
+  }
+  /* Has second argument after ',' — emit record and let main loop scan the 2nd argument. */
   an_push_rec(c->buf, TMT_AN_REC_DYNAMIC_IMPORT, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
-  c->prev_tok = PREV_EXPR_END;
+  c->prev_tok = PREV_OTHER;
 }
 
 static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
@@ -884,11 +870,12 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
 
   /* Dynamic import or import.meta at top level */
   if (c->src[c->pos] == '(') {
-    if (c->brace_depth == 0) {
+    bool is_type_pos = c->in_type_stmt || c->prev_tok == PREV_TYPE_CTX;
+    if (c->brace_depth == 0 && !is_type_pos) {
       c->has_non_facade = true;
       c->has_side_effect = true;
     }
-    an_parse_dynamic_import(c, stmt_start);
+    an_parse_dynamic_import(c, stmt_start, is_type_pos);
     return;
   }
   if (c->src[c->pos] == '.') {
@@ -1130,22 +1117,30 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
  * Parse destructuring binding patterns for `export const/let/var`
  * ------------------------------------------------------------------------- */
 
-static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2) {
+/* Scans an initializer/type expression until stop1, stop2, or ';' at nesting depth 0,
+ * while still detecting any nested `import(...)` or `require(...)` calls inside it. */
+static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2, bool scan_deps) {
   uint32_t paren = 0, brace = 0, bracket = 0, angle = 0;
+  uint8_t prev = PREV_OTHER;
   while (c->pos < c->len) {
     uint8_t b = c->src[c->pos];
     if (paren == 0 && brace == 0 && bracket == 0 && angle == 0) {
       if (b == stop1 || b == stop2 || b == ';') return;
     }
-    if (b == '(') { paren++; c->pos++; }
-    else if (b == ')') { if (paren) paren--; else if (stop1 == ')' || stop2 == ')') return; c->pos++; }
-    else if (b == '{') { brace++; c->pos++; }
-    else if (b == '}') { if (brace) brace--; else if (stop1 == '}' || stop2 == '}') return; c->pos++; }
-    else if (b == '[') { bracket++; c->pos++; }
-    else if (b == ']') { if (bracket) bracket--; else if (stop1 == ']' || stop2 == ']') return; c->pos++; }
-    else if (b == '<' && c->pos + 1U < c->len && c->src[c->pos + 1U] != '=') { angle++; c->pos++; }
-    else if (b == '>' && angle > 0) { angle--; c->pos++; }
-    else if (b == '\'' || b == '"') { an_scan_string(c, NULL, NULL); }
+    if (an_is_ws(b)) { c->pos++; continue; }
+    if (b == '(') {
+      if (paren == 0 && brace == 0 && bracket == 0) c->has_side_effect = true;
+      paren++; c->pos++; prev = PREV_OTHER;
+    }
+    else if (b == ')') { if (paren) paren--; else if (stop1 == ')' || stop2 == ')') return; c->pos++; prev = PREV_EXPR_END; }
+    else if (b == '{') { brace++; c->pos++; prev = PREV_STMT_START; }
+    else if (b == '}') { if (brace) brace--; else if (stop1 == '}' || stop2 == '}') return; c->pos++; prev = PREV_STMT_START; }
+    else if (b == '[') { bracket++; c->pos++; prev = PREV_OTHER; }
+    else if (b == ']') { if (bracket) bracket--; else if (stop1 == ']' || stop2 == ']') return; c->pos++; prev = PREV_EXPR_END; }
+    else if (b == '<' && c->pos + 1U < c->len && c->src[c->pos + 1U] != '=') { angle++; c->pos++; prev = PREV_OTHER; }
+    else if (b == '>' && angle > 0) { angle--; c->pos++; prev = PREV_OTHER; }
+    else if (b == '.') { c->pos++; prev = PREV_DOT; }
+    else if (b == '\'' || b == '"') { an_scan_string(c, NULL, NULL); prev = PREV_EXPR_END; }
     else if (b == '`') {
       c->pos++;
       uint32_t st = c->tmpl_depth, sb = c->brace_depth;
@@ -1160,30 +1155,61 @@ static void an_skip_type_or_init(an_ctx_t *c, uint8_t stop1, uint8_t stop2) {
         }
       }
       c->tmpl_depth = st; c->brace_depth = sb;
+      prev = PREV_EXPR_END;
     } else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') {
       an_skip_line_comment(c);
     } else if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') {
       an_skip_block_comment(c);
+    } else if (scan_deps && prev != PREV_DOT && b == 'r' && c->check_cjs && an_match_kw(c, c->pos, "require", 7U)) {
+      uint32_t rstart = c->pos;
+      c->pos += 7U;
+      an_parse_require_call(c, rstart);
+      prev = PREV_EXPR_END;
+    } else if (scan_deps && prev != PREV_DOT && b == 'i' && an_match_kw(c, c->pos, "import", 6U)) {
+      uint32_t istart = c->pos;
+      c->pos += 6U;
+      an_skip_ws_and_comments(c);
+      if (c->pos < c->len && c->src[c->pos] == '(') {
+        an_parse_dynamic_import(c, istart, c->in_type_stmt);
+      } else if (c->pos < c->len && c->src[c->pos] == '.') {
+        uint32_t save = c->pos;
+        c->pos++;
+        an_skip_ws_and_comments(c);
+        if (an_match_kw(c, c->pos, "meta", 4U)) {
+          c->pos += 4U;
+          an_parse_import_meta(c, istart);
+        } else {
+          c->pos = save;
+        }
+      }
+      prev = PREV_EXPR_END;
+    } else if (an_is_id_start_at(c->src, c->pos, c->len)) {
+      uint32_t is = 0, ie = 0;
+      an_scan_ident(c, &is, &ie);
+      if (ie - is == 3U && memcmp(c->src + is, "new", 3U) == 0) c->has_side_effect = true;
+      prev = PREV_EXPR_END;
     } else {
       if (b >= 0x80U) c->non_ascii = true;
       c->pos++;
+      prev = PREV_OTHER;
     }
   }
 }
 
 static void an_parse_binding_pattern(an_ctx_t *c, uint32_t stmt_start, uint32_t decl_kind,
                                      uint32_t flags, uint32_t depth) {
-  if (depth > 16U) return;
+  if (depth > 16U || c->buf->oom) return;
   an_skip_ws_and_comments(c);
   if (c->pos >= c->len) return;
 
   uint8_t b = c->src[c->pos];
   if (b == '{') {
     c->pos++;
-    while (c->pos < c->len) {
+    while (c->pos < c->len && !c->buf->oom) {
       an_skip_ws_and_comments(c);
       if (c->pos >= c->len) break;
       if (c->src[c->pos] == '}') { c->pos++; break; }
+      uint32_t iter_start = c->pos;
       /* Rest property `...rest` */
       if (c->pos + 2U < c->len && c->src[c->pos] == '.' && c->src[c->pos + 1U] == '.' && c->src[c->pos + 2U] == '.') {
         c->pos += 3U;
@@ -1222,17 +1248,20 @@ static void an_parse_binding_pattern(an_ctx_t *c, uint32_t stmt_start, uint32_t 
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == '=') {
         c->pos++;
-        an_skip_type_or_init(c, ',', '}');
+        an_skip_type_or_init(c, ',', '}', true);
       }
       if (c->pos < c->len && c->src[c->pos] == ',') c->pos++;
+      /* Guarantee monotonic forward progress even at max recursion depth or malformed syntax. */
+      if (c->pos == iter_start) c->pos++;
     }
   } else if (b == '[') {
     c->pos++;
-    while (c->pos < c->len) {
+    while (c->pos < c->len && !c->buf->oom) {
       an_skip_ws_and_comments(c);
       if (c->pos >= c->len) break;
       if (c->src[c->pos] == ']') { c->pos++; break; }
       if (c->src[c->pos] == ',') { c->pos++; continue; }
+      uint32_t iter_start = c->pos;
       if (c->pos + 2U < c->len && c->src[c->pos] == '.' && c->src[c->pos + 1U] == '.' && c->src[c->pos + 2U] == '.') {
         c->pos += 3U;
       }
@@ -1240,9 +1269,10 @@ static void an_parse_binding_pattern(an_ctx_t *c, uint32_t stmt_start, uint32_t 
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == '=') {
         c->pos++;
-        an_skip_type_or_init(c, ',', ']');
+        an_skip_type_or_init(c, ',', ']', true);
       }
       if (c->pos < c->len && c->src[c->pos] == ',') c->pos++;
+      if (c->pos == iter_start) c->pos++;
     }
   } else {
     uint32_t s = 0, e = 0;
@@ -1282,12 +1312,13 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     if (c->pos < c->len && (c->src[c->pos] == '{' || c->src[c->pos] == '*')) {
       exp_flags |= TMT_AN_FLAG_TYPE_ONLY;
-    } else if (c->pos < c->len && an_is_id_start(c->src[c->pos])) {
+    } else if (c->pos < c->len && an_is_id_start_at(c->src, c->pos, c->len)) {
       /* `export type Foo = ...` */
       uint32_t name_s = 0, name_e = 0;
       an_scan_ident(c, &name_s, &name_e);
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_TYPE_ONLY,
                   stmt_start, name_e, name_s, name_e, name_s, name_e, TMT_AN_DECL_TYPE);
+      c->in_type_stmt = true;
       c->prev_tok = PREV_EXPR_END;
       return;
     } else {
@@ -1378,12 +1409,15 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
         an_scan_module_export_name(c, &exp_s, &exp_e, &is_str2);
       }
       if (is_str2) b_flags |= TMT_AN_FLAG_STRING_NAME;
-      an_push_rec(c->buf, TMT_AN_REC_REEXPORT_BINDING, b_flags,
-                  b_start, c->pos, loc_s, loc_e, exp_s, exp_e, 0);
+      if (an_push_rec(c->buf, TMT_AN_REC_REEXPORT_BINDING, b_flags,
+                      b_start, c->pos, loc_s, loc_e, exp_s, exp_e, 0) == TMT_AN_NONE) {
+        return;
+      }
       bindings++;
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == ',') c->pos++;
     }
+    if (c->buf->oom) return;
     uint32_t after_brace = c->pos;
     an_skip_ws_and_comments(c);
 
@@ -1653,15 +1687,37 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
 
   if (var_kind != TMT_AN_DECL_NONE) {
     if (!is_declare) c->has_non_facade = true;
-    /* Parse first binding pattern. If simple `export const a = expr;`, let main loop scan
-     * the initializer so dynamic `import()` / `require()` inside it are still discovered! */
-    an_skip_ws_and_comments(c);
-    an_parse_binding_pattern(c, stmt_start, var_kind, exp_flags, 0);
-    /* Check if there are comma-separated sibling declarators on the same statement without losing
-     * dynamic imports inside initializers? If we leave `=` for the main loop, single declarators
-     * (99% of exports) get full initializer scanning. For multi-declarators like
-     * `export const a = 1, b = 2;`, scan simple comma-separated declarators when no `{` body. */
-    c->prev_tok = PREV_EXPR_END;
+    /* Parse one or more comma-separated declarators: `export const a = 1, b = 2;` */
+    for (;;) {
+      an_skip_ws_and_comments(c);
+      an_parse_binding_pattern(c, stmt_start, var_kind, exp_flags, 0);
+      if (c->buf->oom) return;
+      an_skip_ws_and_comments(c);
+      /* Skip optional TS type annotation `: Type` */
+      if (c->pos < c->len && c->src[c->pos] == ':') {
+        c->pos++;
+        bool prev_type = c->in_type_stmt;
+        c->in_type_stmt = true;
+        an_skip_type_or_init(c, '=', ',', true);
+        c->in_type_stmt = prev_type;
+      }
+      if (c->pos < c->len && c->src[c->pos] == '=') {
+        c->pos++;
+        /* Scan initializer to ',' or ';' while detecting nested import()/require() and side effects. */
+        an_skip_type_or_init(c, ',', ';', true);
+      }
+      if (c->pos < c->len && c->src[c->pos] == ',') {
+        c->pos++;
+        continue;
+      }
+      break;
+    }
+    if (c->pos < c->len && c->src[c->pos] == ';') {
+      c->pos++;
+      c->prev_tok = PREV_STMT_START;
+    } else {
+      c->prev_tok = PREV_EXPR_END;
+    }
     return;
   }
 
@@ -1861,16 +1917,17 @@ static int an_off_ref_cmp(const void *a, const void *b) {
   return (oa > ob) - (oa < ob);
 }
 
-static void an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an_buf_t *buf) {
-  if (buf->count == 0) return;
+static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an_buf_t *buf) {
+  if (buf->count == 0) return true;
   /* Up to 6 offset fields per record (words 1..6). */
+  if ((size_t)buf->count > SIZE_MAX / (6U * sizeof(an_off_ref_t))) return false;
   size_t max_refs = (size_t)buf->count * 6U;
   an_off_ref_t stack_refs[256];
   an_off_ref_t *refs = stack_refs;
   bool heap_refs = false;
   if (max_refs > 256U) {
     refs = (an_off_ref_t *)malloc(max_refs * sizeof(an_off_ref_t));
-    if (!refs) return;
+    if (!refs) return false;
     heap_refs = true;
   }
 
@@ -1938,6 +1995,130 @@ static void an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an
   }
 
   if (heap_refs) free(refs);
+  return true;
+}
+
+/* Update prev_tok from the last non-whitespace byte inside [start, end). */
+static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint32_t end) {
+  uint32_t p = end;
+  while (p > start && an_is_ws(ctx->src[p - 1U])) p--;
+  if (p == start) return;
+  uint8_t last = ctx->src[p - 1U];
+  if (last == '.') ctx->prev_tok = PREV_DOT;
+  else if (an_is_id_cont(last) || last == ')' || last == ']') ctx->prev_tok = PREV_EXPR_END;
+  else ctx->prev_tok = PREV_OTHER;
+}
+
+/* Backward lookbehind on bare '/' after ')' to distinguish `if (x) /re/` from `(x) / y`. */
+static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) {
+  uint32_t p = slash_pos;
+  while (p > 0 && an_is_ws(src[p - 1U])) p--;
+  if (p == 0 || src[p - 1U] != ')') return false;
+  uint32_t depth = 1U;
+  p--;
+  uint32_t steps = 0;
+  while (p > 0 && depth > 0 && steps < 512U) {
+    p--;
+    steps++;
+    uint8_t ch = src[p];
+    if (ch == ')') depth++;
+    else if (ch == '(') depth--;
+  }
+  if (depth != 0) return false;
+  while (p > 0 && an_is_ws(src[p - 1U])) p--;
+  uint32_t kw_end = p;
+  while (p > 0 && an_is_id_cont(src[p - 1U])) p--;
+  uint32_t kw_len = kw_end - p;
+  if (kw_len == 2U && memcmp(src + p, "if", 2U) == 0) return true;
+  if (kw_len == 3U && memcmp(src + p, "for", 3U) == 0) return true;
+  if (kw_len == 4U && memcmp(src + p, "with", 4U) == 0) return true;
+  if (kw_len == 5U && memcmp(src + p, "while", 5U) == 0) return true;
+  return false;
+}
+
+static void an_skip_jsx_child_text(an_ctx_t *ctx);
+
+/* Scan JSX opening-tag attributes until '{' (suspends into JS expr), '/>', or '>' (enters child text). */
+static void an_scan_jsx_open_tag(an_ctx_t *ctx) {
+  while (ctx->pos < ctx->len) {
+    uint8_t tb = ctx->src[ctx->pos];
+    if (tb == '{') {
+      if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
+        ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
+        ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 2U; /* attr expr */
+        ctx->jsx_expr_depth++;
+      }
+      ctx->brace_depth++;
+      ctx->pos++;
+      ctx->prev_tok = PREV_OTHER;
+      return;
+    }
+    if (tb == '\'' || tb == '"') {
+      an_scan_string(ctx, NULL, NULL);
+      continue;
+    }
+    if (tb == '/' && ctx->pos + 1U < ctx->len && ctx->src[ctx->pos + 1U] == '>') {
+      ctx->pos += 2U;
+      if (ctx->jsx_depth > 0) {
+        an_skip_jsx_child_text(ctx);
+        return;
+      }
+      ctx->prev_tok = PREV_EXPR_END;
+      return;
+    }
+    if (tb == '>') {
+      ctx->pos++;
+      ctx->jsx_depth++;
+      /* Skip JSX child text until '<' or '{' */
+      while (ctx->pos < ctx->len) {
+        uint8_t jb = ctx->src[ctx->pos];
+        if (jb == '<') {
+          ctx->prev_tok = PREV_OTHER;
+          return;
+        }
+        if (jb == '{') {
+          if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
+            ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
+            ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 1U; /* child expr */
+            ctx->jsx_expr_depth++;
+          }
+          ctx->brace_depth++;
+          ctx->pos++;
+          ctx->prev_tok = PREV_OTHER;
+          return;
+        }
+        if (jb >= 0x80U) ctx->non_ascii = true;
+        ctx->pos++;
+      }
+      ctx->prev_tok = PREV_OTHER;
+      return;
+    }
+    if (tb >= 0x80U) ctx->non_ascii = true;
+    ctx->pos++;
+  }
+}
+
+static void an_skip_jsx_child_text(an_ctx_t *ctx) {
+  while (ctx->pos < ctx->len) {
+    uint8_t jb = ctx->src[ctx->pos];
+    if (jb == '<') {
+      ctx->prev_tok = PREV_OTHER;
+      return;
+    }
+    if (jb == '{') {
+      if (ctx->jsx_expr_depth < AN_MAX_JSX_DEPTH) {
+        ctx->jsx_expr_brace_stack[ctx->jsx_expr_depth] = ctx->brace_depth;
+        ctx->jsx_expr_kind_stack[ctx->jsx_expr_depth] = 1U; /* child expr */
+        ctx->jsx_expr_depth++;
+      }
+      ctx->brace_depth++;
+      ctx->pos++;
+      ctx->prev_tok = PREV_OTHER;
+      return;
+    }
+    if (jb >= 0x80U) ctx->non_ascii = true;
+    ctx->pos++;
+  }
 }
 
 /* -------------------------------------------------------------------------
@@ -1979,22 +2160,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   while (ctx.pos < len) {
     /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible). */
     if (ctx.brace_depth > 0) {
-      while (ctx.pos + 16U <= len) {
+      while (ctx.pos + 17U <= len) {
         unsigned n = an_simd_body_run(src + ctx.pos, ctx.check_cjs, ctx.is_tsx);
         if (n == 16U) {
-          /* Determine if last skipped byte was a dot or identifier to preserve regex/dot context. */
-          uint8_t last = src[ctx.pos + 15U];
-          if (last == '.') ctx.prev_tok = PREV_DOT;
-          else if (an_is_id_cont(last) || last == ')' || last == ']') ctx.prev_tok = PREV_EXPR_END;
-          else if (!an_is_ws(last)) ctx.prev_tok = PREV_OTHER;
+          an_update_prev_from_span(&ctx, ctx.pos, ctx.pos + 16U);
           ctx.pos += 16U;
           continue;
         }
         if (n > 0) {
-          uint8_t last = src[ctx.pos + n - 1U];
-          if (last == '.') ctx.prev_tok = PREV_DOT;
-          else if (an_is_id_cont(last) || last == ')' || last == ']') ctx.prev_tok = PREV_EXPR_END;
-          else if (!an_is_ws(last)) ctx.prev_tok = PREV_OTHER;
+          an_update_prev_from_span(&ctx, ctx.pos, ctx.pos + n);
           ctx.pos += n;
         }
         break;
@@ -2004,10 +2178,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     uint8_t b = src[ctx.pos];
 
-    /* Whitespace */
+    /* Whitespace (ASCII & UTF-8 NBSP/LS/PS/BOM) */
     if (an_is_ws(b)) {
+      if ((b == '\n' || b == '\r') && ctx.brace_depth == 0) ctx.in_type_stmt = false;
       ctx.pos++;
       continue;
+    }
+    if (b >= 0x80U) {
+      uint32_t wlen = an_utf8_ws_len(src, ctx.pos, len);
+      if (wlen > 0) {
+        ctx.non_ascii = true;
+        ctx.pos += wlen;
+        continue;
+      }
     }
 
     /* Comments or regex/division */
@@ -2023,7 +2206,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           continue;
         }
       }
-      if (ctx.prev_tok != PREV_EXPR_END) {
+      bool is_regex = (ctx.prev_tok != PREV_EXPR_END) || an_rparen_is_control_header(src, ctx.pos);
+      if (is_regex) {
         an_skip_regex(&ctx);
         ctx.prev_tok = PREV_EXPR_END;
       } else {
@@ -2068,6 +2252,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         } else {
           ctx.prev_tok = PREV_EXPR_END;
         }
+      } else if (ctx.jsx_expr_depth > 0 && ctx.jsx_expr_brace_stack[ctx.jsx_expr_depth - 1U] == ctx.brace_depth) {
+        uint8_t kind = ctx.jsx_expr_kind_stack[--ctx.jsx_expr_depth];
+        if (kind == 2U) {
+          an_scan_jsx_open_tag(&ctx);
+        } else {
+          an_skip_jsx_child_text(&ctx);
+        }
       } else {
         ctx.prev_tok = PREV_STMT_START;
       }
@@ -2077,6 +2268,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Punctuation */
     if (b == ';') {
       ctx.pos++;
+      if (ctx.brace_depth == 0) ctx.in_type_stmt = false;
       ctx.prev_tok = PREV_STMT_START;
       continue;
     }
@@ -2120,7 +2312,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           } else {
             an_skip_ws_and_comments(&ctx);
             if (ctx.pos < len && src[ctx.pos] == '(') {
-              an_parse_dynamic_import(&ctx, id_start);
+              an_parse_dynamic_import(&ctx, id_start, ctx.in_type_stmt || ctx.prev_tok == PREV_TYPE_CTX);
             } else if (ctx.pos < len && src[ctx.pos] == '.') {
               uint32_t save = ctx.pos;
               ctx.pos++;
@@ -2182,7 +2374,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           (id_len == 4U && memcmp(src + id_s, "type", 4U) == 0) ||
           (id_len == 9U && memcmp(src + id_s, "interface", 9U) == 0) ||
           (id_len == 7U && memcmp(src + id_s, "declare", 7U) == 0);
-        if (!is_type_decl) {
+        if (is_type_decl) {
+          ctx.in_type_stmt = true;
+        } else {
           ctx.has_non_facade = true;
           bool is_pure_decl =
             (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
@@ -2213,7 +2407,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
 
-    /* JSX tag text guard in TSX mode: handle `<Tag>...</Tag>`, `<>...</>`, and closing `</Tag>` */
+    /* JSX tag text guard in TSX mode: handle `<Tag ...>...</Tag>`, `<>...</>`, and closing `</Tag>` */
     if (ctx.is_tsx && b == '<' && ctx.pos + 1U < len) {
       uint8_t nb = src[ctx.pos + 1U];
       if (nb == '/') {
@@ -2224,41 +2418,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.pos++;
         }
         if (ctx.pos < len) ctx.pos++;
+        if (ctx.jsx_depth > 0) {
+          ctx.jsx_depth--;
+          if (ctx.jsx_depth > 0) {
+            an_skip_jsx_child_text(&ctx);
+            continue;
+          }
+        }
         ctx.prev_tok = PREV_EXPR_END;
         continue;
       }
-      if (ctx.prev_tok != PREV_EXPR_END && (nb == '>' || an_is_id_start(nb))) {
-        /* Scan opening tag attributes until '>' or '/>' */
+      if ((ctx.jsx_depth > 0 || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_is_id_start_at(src, ctx.pos + 1U, len))) {
         ctx.pos++;
-        uint32_t attr_braces = 0;
-        bool self_closing = false;
-        while (ctx.pos < len) {
-          uint8_t tb = src[ctx.pos];
-          if (tb == '{') { attr_braces++; ctx.pos++; }
-          else if (tb == '}') { if (attr_braces > 0) attr_braces--; ctx.pos++; }
-          else if (tb == '\'' || tb == '"') { an_scan_string(&ctx, NULL, NULL); }
-          else if (attr_braces == 0 && tb == '/' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '>') {
-            self_closing = true;
-            ctx.pos += 2U;
-            break;
-          } else if (attr_braces == 0 && tb == '>') {
-            ctx.pos++;
-            break;
-          } else {
-            if (tb >= 0x80U) ctx.non_ascii = true;
-            ctx.pos++;
-          }
-        }
-        if (!self_closing) {
-          /* Skip raw JSX text (ignoring quotes and //) until '<' or '{' */
-          while (ctx.pos < len) {
-            uint8_t jb = src[ctx.pos];
-            if (jb == '<' || jb == '{') break;
-            if (jb >= 0x80U) ctx.non_ascii = true;
-            ctx.pos++;
-          }
-        }
-        ctx.prev_tok = PREV_OTHER;
+        an_scan_jsx_open_tag(&ctx);
         continue;
       }
     }
@@ -2288,7 +2460,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   out->module_flags = mflags;
 
   if (ctx.non_ascii && (opts & TMT_AN_OPT_UTF16_OFFS)) {
-    an_convert_offsets_to_utf16(src, len, &out->buf);
+    if (!an_convert_offsets_to_utf16(src, len, &out->buf)) {
+      tmt_an_result_free(out);
+      return false;
+    }
   }
 
   return true;
@@ -2347,10 +2522,18 @@ static uint8_t *an_read_file(const char *path, uint32_t *out_len, int32_t *out_e
 #else
     ssize_t n = read(fd, buf + done, (size_t)(size - done));
 #endif
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) continue;
-      break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      *out_err = errno ? errno : EIO;
+      free(buf);
+#ifdef _WIN32
+      _close(fd);
+#else
+      close(fd);
+#endif
+      return NULL;
     }
+    if (n == 0) break;
     done += (uint32_t)n;
   }
 #ifdef _WIN32
@@ -2377,19 +2560,26 @@ static void an_process_batch_item(tmt_an_batch_item_t *item) {
   tmt_an_result_t res;
   bool ok = tmt_analyze_module(src, len, item->opts, &res);
   if (ok) {
-    uint32_t total_words = TMT_AN_HEADER_WORDS + res.buf.count * TMT_AN_RECORD_WORDS;
-    uint32_t *words = (uint32_t *)malloc((size_t)total_words * sizeof(uint32_t));
-    if (words) {
-      words[0] = res.module_flags;
-      words[1] = res.buf.count;
-      if (res.buf.count > 0) {
-        memcpy(words + TMT_AN_HEADER_WORDS, res.buf.data,
-               (size_t)res.buf.count * TMT_AN_RECORD_WORDS * sizeof(uint32_t));
-      }
-      item->words = words;
-      item->word_count = total_words;
+    size_t rec_words = (size_t)res.buf.count * (size_t)TMT_AN_RECORD_WORDS;
+    size_t total_words = (size_t)TMT_AN_HEADER_WORDS + rec_words;
+    if (res.buf.count > (UINT32_MAX - TMT_AN_HEADER_WORDS) / TMT_AN_RECORD_WORDS ||
+        total_words > SIZE_MAX / sizeof(uint32_t)) {
+      item->error_code = EOVERFLOW;
     } else {
-      item->error_code = ENOMEM;
+      size_t total_bytes = total_words * sizeof(uint32_t);
+      uint32_t *words = (uint32_t *)malloc(total_bytes);
+      if (words) {
+        words[0] = res.module_flags;
+        words[1] = res.buf.count;
+        if (res.buf.count > 0) {
+          memcpy(words + TMT_AN_HEADER_WORDS, res.buf.data,
+                 rec_words * sizeof(uint32_t));
+        }
+        item->words = words;
+        item->word_count = (uint32_t)total_words;
+      } else {
+        item->error_code = ENOMEM;
+      }
     }
   } else {
     item->error_code = ENOMEM;
