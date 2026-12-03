@@ -69,7 +69,7 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx >/dev/null
+            npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx es-module-lexer rs-module-lexer oxc-parser oxc-resolver >/dev/null
           )
       - name: Run interleaved performance benchmarks vs oxc-transform and @swc-next/core
         shell: bash
@@ -89,6 +89,17 @@ jobs:
             --min-ratio 0.90 \
             --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
+      - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
+        shell: bash
+        run: |
+          out=$(node packages/analyzer/bench/bench-analyzer.mjs --competitors-dir "$BENCH_TMP" --rounds 7)
+          printf '%s\n' "$out"
+          {
+            echo "## @pulsec/analyzer Benchmark (${{ matrix.os }}, Node ${{ matrix.node }})"
+            echo '```text'
+            printf '%s\n' "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
         shell: bash
         run: |
