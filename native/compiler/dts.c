@@ -2243,9 +2243,9 @@ static bool verify_simple_type_atom(const uint8_t *src, uint32_t *pos_io, uint32
   uint8_t c = src[p];
 
   /* Optional prefix `readonly`, `keyof`, `typeof`, `unique` */
-  if (match_kw(src, end, p, "readonly", 8)) { p += 8; return verify_simple_type_atom(src, &p, end, depth + 1U) ? (*pos_io = p, true) : false; }
-  if (match_kw(src, end, p, "keyof", 5)) { p += 5; return verify_simple_type_atom(src, &p, end, depth + 1U) ? (*pos_io = p, true) : false; }
-  if (match_kw(src, end, p, "typeof", 6)) {
+  if (c == 'r' && match_kw(src, end, p, "readonly", 8)) { p += 8; return verify_simple_type_atom(src, &p, end, depth + 1U) ? (*pos_io = p, true) : false; }
+  if (c == 'k' && match_kw(src, end, p, "keyof", 5)) { p += 5; return verify_simple_type_atom(src, &p, end, depth + 1U) ? (*pos_io = p, true) : false; }
+  if (c == 't' && match_kw(src, end, p, "typeof", 6)) {
     p64 = skip_trivia(src, end, p + 6U);
     if (p64 < 0 || (uint32_t)p64 >= end || !is_id_start(src[p64])) return false;
     p = scan_ident_end(src, end, (uint32_t)p64);
@@ -5691,8 +5691,9 @@ static tmt_dts_result_t emit_dts_impl(
           int64_t brace_at = -1;
           int64_t asi_end = -1;
           /* Fast check: look for `{` on the same line as `ret_start` before scanning across newlines. */
-          uint32_t line_lim = (uint32_t)ret_start;
-          while (line_lim < size && source[line_lim] != '\n' && source[line_lim] != '\r') line_lim++;
+          const uint8_t *nl_ptr = (const uint8_t *)memchr(source + ret_start, '\n', size - (uint32_t)ret_start);
+          uint32_t line_lim = nl_ptr ? (uint32_t)(nl_ptr - source) : size;
+          if (line_lim > (uint32_t)ret_start && source[line_lim - 1U] == '\r') line_lim--;
           if (memchr(source + ret_start, '{', line_lim - (uint32_t)ret_start)) {
             brace_at = find_fn_body_brace(source, line_lim, (uint32_t)ret_start);
           }
