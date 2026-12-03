@@ -695,7 +695,10 @@ static inline bool dv_next(dv_t *p) {
 }
 
 /* Forward declarations */
-static bool dv_parse_expr(dv_t *p, uint32_t depth, bool allow_comma, bool allow_in);
+static bool dv_parse_expr_ex(dv_t *p, uint32_t depth, bool allow_comma, bool allow_in, uint8_t *lval_out);
+static inline bool dv_parse_expr(dv_t *p, uint32_t depth, bool allow_comma, bool allow_in) {
+  return dv_parse_expr_ex(p, depth, allow_comma, allow_in, NULL);
+}
 static bool dv_parse_stmt(dv_t *p, uint32_t depth);
 static bool dv_parse_block(dv_t *p, uint32_t depth);
 static bool dv_parse_type(dv_t *p, uint32_t depth);
@@ -1316,21 +1319,31 @@ static bool dv_parse_primary(dv_t *p, uint32_t depth, bool *lval_out) {
     return dv_is_punc(p, ')') && dv_next(p);
   }
 
-  /* Array literal */
+  /* Array literal (also valid destructuring target `[a, b.c] = ...` when all elements are assignable) */
   if (dv_is_punc(p, '[')) {
     if (!dv_next(p)) return false;
+    bool all_lval = true;
     while (!dv_is_punc(p, ']')) {
       if (p->tok.kind == DV_TOK_EOF) return false;
       if (dv_is_punc(p, ',')) { if (!dv_next(p)) return false; continue; }
-      if (p->tok.kind == DV_TOK_DOTDOTDOT && !dv_next(p)) return false;
-      if (!dv_parse_expr(p, depth + 1U, false, true)) return false;
+      bool is_rest = false;
+      if (p->tok.kind == DV_TOK_DOTDOTDOT) {
+        is_rest = true;
+        if (!dv_next(p)) return false;
+      }
+      uint8_t elem_lval = 0;
+      if (!dv_parse_expr_ex(p, depth + 1U, false, true, &elem_lval)) return false;
+      if (elem_lval == 0) all_lval = false;
       if (dv_is_punc(p, ',')) {
+        if (is_rest) all_lval = false;
         if (!dv_next(p)) return false;
       } else if (!dv_is_punc(p, ']')) {
         return false;
       }
     }
-    return dv_next(p);
+    if (!dv_next(p)) return false;
+    if (lval_out && all_lval) *lval_out = true;
+    return true;
   }
 
   /* Object literal */
@@ -1423,7 +1436,7 @@ static bool dv_parse_postfix(dv_t *p, uint32_t depth, bool *lval_out) {
       lval = false;
     } else if (dv_is_punc(p, '!') && !p->tok.had_nl) {
       if (!dv_next(p)) return false;
-      lval = false;
+      /* TS non-null assertion preserves assignability of its operand (`obj.prop! |= flag`). */
     } else if (p->tok.kind == DV_TOK_INCDEC && !p->tok.had_nl) {
       if (!lval || !dv_next(p)) return false;
       lval = false;
@@ -1496,8 +1509,10 @@ static bool dv_is_binary_op(const dv_t *p, bool allow_in) {
   return false;
 }
 
-static bool dv_parse_expr(dv_t *p, uint32_t depth, bool allow_comma, bool allow_in) {
+static bool dv_parse_expr_ex(dv_t *p, uint32_t depth, bool allow_comma, bool allow_in, uint8_t *lval_out) {
+  if (lval_out) *lval_out = 0;
   if (depth > DV_MAX_DEPTH) return false;
+  bool first_iter = true;
   for (;;) {
     bool lhs_lval = false;
     if (!dv_parse_unary(p, depth + 1U, &lhs_lval)) return false;
@@ -1519,6 +1534,7 @@ static bool dv_parse_expr(dv_t *p, uint32_t depth, bool allow_comma, bool allow_
       }
       if (p->tok.kind == DV_TOK_ASSIGN) {
         if (!lhs_lval) return false;
+        lhs_lval = false;
         if (!dv_next(p) || !dv_parse_expr(p, depth + 1U, false, allow_in)) return false;
         break;
       }
@@ -1532,9 +1548,11 @@ static bool dv_parse_expr(dv_t *p, uint32_t depth, bool allow_comma, bool allow_
       break;
     }
     if (allow_comma && dv_is_punc(p, ',')) {
+      first_iter = false;
       if (!dv_next(p)) return false;
       continue;
     }
+    if (lval_out && first_iter && lhs_lval) *lval_out = 1;
     return true;
   }
 }

@@ -69,7 +69,7 @@ function validateAndPrepare(entries, snapshotAllBytes) {
       stableSources[i] = '';
     } else if (isBytes && (snapshotAllBytes || utilTypes.isSharedArrayBuffer(input.buffer))) {
       // Snapshot byte views once at the boundary to eliminate TOCTOU across async workers / fallback.
-      stableSources[i] = Uint8Array.from(input);
+      stableSources[i] = Uint8Array.prototype.slice.call(input);
     } else {
       stableSources[i] = input;
     }
