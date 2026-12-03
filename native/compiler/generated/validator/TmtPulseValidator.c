@@ -888,6 +888,124 @@ TmtPulseValidator_read_plan(TmtPulseValidator_tape input, uint32_t start)
   }
 }
 
+bool
+TmtPulseValidator_check_primitive_ts_type(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t p,
+  uint32_t len
+)
+{
+  KRML_MAYBE_UNUSED_VAR(size);
+  if (len == 3U)
+  {
+    uint8_t b0 = source[(size_t)p];
+    uint8_t b1 = source[(size_t)(p + 1U)];
+    uint8_t b2 = source[(size_t)(p + 2U)];
+    return b0 == 97U && b1 == 110U && b2 == 121U;
+  }
+  else if (len == 4U)
+  {
+    uint8_t b0 = source[(size_t)p];
+    uint8_t b1 = source[(size_t)(p + 1U)];
+    uint8_t b2 = source[(size_t)(p + 2U)];
+    uint8_t b3 = source[(size_t)(p + 3U)];
+    return
+      b0 == 118U && b1 == 111U && b2 == 105U && b3 == 100U ||
+        b0 == 110U && b1 == 117U && b2 == 108U && b3 == 108U;
+  }
+  else if (len == 5U)
+  {
+    uint8_t b0 = source[(size_t)p];
+    uint8_t b1 = source[(size_t)(p + 1U)];
+    uint8_t b2 = source[(size_t)(p + 2U)];
+    uint8_t b3 = source[(size_t)(p + 3U)];
+    uint8_t b4 = source[(size_t)(p + 4U)];
+    return b0 == 110U && b1 == 101U && b2 == 118U && b3 == 101U && b4 == 114U;
+  }
+  else if (len == 6U)
+  {
+    uint8_t b0 = source[(size_t)p];
+    uint8_t b1 = source[(size_t)(p + 1U)];
+    uint8_t b2 = source[(size_t)(p + 2U)];
+    uint8_t b3 = source[(size_t)(p + 3U)];
+    uint8_t b4 = source[(size_t)(p + 4U)];
+    uint8_t b5 = source[(size_t)(p + 5U)];
+    return
+      b0 == 110U && b1 == 117U && b2 == 109U && b3 == 98U && b4 == 101U && b5 == 114U ||
+        b0 == 115U && b1 == 116U && b2 == 114U && b3 == 105U && b4 == 110U && b5 == 103U
+      || b0 == 98U && b1 == 105U && b2 == 103U && b3 == 105U && b4 == 110U && b5 == 116U
+      || b0 == 111U && b1 == 98U && b2 == 106U && b3 == 101U && b4 == 99U && b5 == 116U
+      || b0 == 115U && b1 == 121U && b2 == 109U && b3 == 98U && b4 == 111U && b5 == 108U;
+  }
+  else if (len == 7U)
+  {
+    uint8_t b0 = source[(size_t)p];
+    uint8_t b1 = source[(size_t)(p + 1U)];
+    uint8_t b2 = source[(size_t)(p + 2U)];
+    uint8_t b3 = source[(size_t)(p + 3U)];
+    uint8_t b4 = source[(size_t)(p + 4U)];
+    uint8_t b5 = source[(size_t)(p + 5U)];
+    uint8_t b6 = source[(size_t)(p + 6U)];
+    return
+      b0 == 98U && b1 == 111U && b2 == 111U && b3 == 108U && b4 == 101U && b5 == 97U && b6 == 110U
+      ||
+        b0 == 117U && b1 == 110U && b2 == 107U && b3 == 110U && b4 == 111U && b5 == 119U &&
+          b6 == 110U;
+  }
+  else
+    return false;
+}
+
+bool
+TmtPulseValidator_check_type_annotation(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t s_first,
+  uint32_t s_last,
+  uint32_t first,
+  uint32_t last
+)
+{
+  if (first == 0U && last == 0U)
+    return true;
+  else if (s_first <= first && first < last && last <= s_last)
+  {
+    uint8_t colon = source[(size_t)first];
+    if (colon != 58U)
+      return false;
+    else
+    {
+      uint32_t sp_start = first + 1U;
+      uint32_t cursor = sp_start;
+      bool scanning = true;
+      while (true)
+      {
+        bool __anf1 = scanning;
+        uint32_t __anf0 = cursor;
+        if (!(__anf1 && __anf0 < last))
+          break;
+        uint32_t at = cursor;
+        uint8_t b = source[(size_t)at];
+        if (b == 32U)
+          cursor = at + 1U;
+        else
+          scanning = false;
+      }
+      uint32_t type_start = cursor;
+      if (type_start < last)
+      {
+        uint32_t tlen = last - type_start;
+        return TmtPulseValidator_check_primitive_ts_type(source, size, type_start, tlen);
+      }
+      else
+        return false;
+    }
+  }
+  else
+    return false;
+}
+
 bool TmtPulseValidator_in_span_u32(uint32_t at, uint32_t first, uint32_t last)
 {
   return first <= at && at < last;
@@ -961,6 +1079,41 @@ TmtPulseValidator_check_erasure_slice(
   return valid;
 }
 
+bool
+TmtPulseValidator_check_plan_slice(
+  uint8_t *source,
+  uint8_t *output,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last,
+  uint32_t b0,
+  uint32_t b1,
+  uint32_t p0,
+  uint32_t p1,
+  uint32_t r0,
+  uint32_t r1
+)
+{
+  bool ann_b = TmtPulseValidator_check_type_annotation(source, size, first, last, b0, b1);
+  bool ann_p = TmtPulseValidator_check_type_annotation(source, size, first, last, p0, p1);
+  bool ann_r = TmtPulseValidator_check_type_annotation(source, size, first, last, r0, r1);
+  if (ann_b && ann_p && ann_r)
+    return
+      TmtPulseValidator_check_erasure_slice(source,
+        output,
+        size,
+        first,
+        last,
+        b0,
+        b1,
+        p0,
+        p1,
+        r0,
+        r1);
+  else
+    return false;
+}
+
 uint8_t TmtPulseValidator_status_certified = 0U;
 
 uint8_t TmtPulseValidator_status_rejected = 2U;
@@ -1001,7 +1154,7 @@ TmtPulseValidator_validate_erased_module(
           {
             bool
             slice_ok =
-              TmtPulseValidator_check_erasure_slice(input.source,
+              TmtPulseValidator_check_plan_slice(input.source,
                 output,
                 size,
                 at,

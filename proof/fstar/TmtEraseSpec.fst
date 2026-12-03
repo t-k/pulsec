@@ -64,14 +64,80 @@ let extend_ascii_slice (src:Seq.seq U8.t) (first at last:nat)
     (ensures ascii_slice src first (at + 1))
   = ()
 
+let all_spaces (src:Seq.seq U8.t) (first last:nat) : prop =
+  first <= last /\
+  last <= Seq.length src /\
+  (forall (i:nat). first <= i /\ i < last ==> Seq.index src i == 32uy)
+
+let extend_all_spaces (src:Seq.seq U8.t) (first at last:nat)
+  : Lemma
+    (requires
+      first <= at /\ at < last /\ last <= Seq.length src /\
+      all_spaces src first at /\
+      Seq.index src at == 32uy)
+    (ensures all_spaces src first (at + 1))
+  = ()
+
+(* Independent declarative specification of the 11 primitive TypeScript type keywords. *)
+let eq3 (src:Seq.seq U8.t) (p:nat) (a b c:U8.t) : prop =
+  p + 3 <= Seq.length src /\
+  Seq.index src p == a /\ Seq.index src (p + 1) == b /\ Seq.index src (p + 2) == c
+
+let eq4 (src:Seq.seq U8.t) (p:nat) (a b c d:U8.t) : prop =
+  p + 4 <= Seq.length src /\
+  Seq.index src p == a /\ Seq.index src (p + 1) == b /\
+  Seq.index src (p + 2) == c /\ Seq.index src (p + 3) == d
+
+let eq5 (src:Seq.seq U8.t) (p:nat) (a b c d e:U8.t) : prop =
+  p + 5 <= Seq.length src /\
+  Seq.index src p == a /\ Seq.index src (p + 1) == b /\ Seq.index src (p + 2) == c /\
+  Seq.index src (p + 3) == d /\ Seq.index src (p + 4) == e
+
+let eq6 (src:Seq.seq U8.t) (p:nat) (a b c d e f:U8.t) : prop =
+  p + 6 <= Seq.length src /\
+  Seq.index src p == a /\ Seq.index src (p + 1) == b /\ Seq.index src (p + 2) == c /\
+  Seq.index src (p + 3) == d /\ Seq.index src (p + 4) == e /\ Seq.index src (p + 5) == f
+
+let eq7 (src:Seq.seq U8.t) (p:nat) (a b c d e f g:U8.t) : prop =
+  p + 7 <= Seq.length src /\
+  Seq.index src p == a /\ Seq.index src (p + 1) == b /\ Seq.index src (p + 2) == c /\
+  Seq.index src (p + 3) == d /\ Seq.index src (p + 4) == e /\ Seq.index src (p + 5) == f /\
+  Seq.index src (p + 6) == g
+
+let is_primitive_ts_type (src:Seq.seq U8.t) (p len:nat) : prop =
+  p + len <= Seq.length src /\ (
+    (len == 3 /\ eq3 src p 97uy 110uy 121uy) \/                              (* any *)
+    (len == 4 /\ eq4 src p 118uy 111uy 105uy 100uy) \/                       (* void *)
+    (len == 4 /\ eq4 src p 110uy 117uy 108uy 108uy) \/                       (* null *)
+    (len == 5 /\ eq5 src p 110uy 101uy 118uy 101uy 114uy) \/                 (* never *)
+    (len == 6 /\ eq6 src p 110uy 117uy 109uy 98uy 101uy 114uy) \/            (* number *)
+    (len == 6 /\ eq6 src p 115uy 116uy 114uy 105uy 110uy 103uy) \/           (* string *)
+    (len == 6 /\ eq6 src p 98uy 105uy 103uy 105uy 110uy 116uy) \/            (* bigint *)
+    (len == 6 /\ eq6 src p 111uy 98uy 106uy 101uy 99uy 116uy) \/             (* object *)
+    (len == 6 /\ eq6 src p 115uy 121uy 109uy 98uy 111uy 108uy) \/            (* symbol *)
+    (len == 7 /\ eq7 src p 98uy 111uy 111uy 108uy 101uy 97uy 110uy) \/       (* boolean *)
+    (len == 7 /\ eq7 src p 117uy 110uy 107uy 110uy 111uy 119uy 110uy))       (* unknown *)
+
 (*
- * Module-level byte-erasure partition specification:
+ * Independent syntactic validity of an erased span [first, last) within declaration slice [s_first, s_last):
+ * either empty (0, 0), or a TypeScript primitive type annotation `':' <spaces> <primitive-type>`.
+ * This mathematically excludes erasing arbitrary runtime expressions (e.g. `1 + 2` -> `    2`).
+ *)
+let valid_ts_type_annotation (src:Seq.seq U8.t) (s_first s_last first last:nat) : prop =
+  (first == 0 /\ last == 0) \/
+  (s_first <= first /\ first < last /\ last <= s_last /\ s_last <= Seq.length src /\
+   Seq.index src first == 58uy /\
+   (exists (type_start:nat).
+     first + 1 <= type_start /\ type_start < last /\
+     all_spaces src (first + 1) type_start /\
+     is_primitive_ts_type src type_start (last - type_start)))
+
+(*
+ * Module-level TypeScript type-erasure specification:
  * [0, size) is non-empty ASCII (<= 1 MiB), length-preserving, and partitioned into >= 1
- * contiguous slices each satisfying valid_erasure_slice for three span bounds (verbatim
- * outside those spans, space-blanked inside while preserving LF/CR), followed by a verbatim
- * trailing slice [tail_start, size).
- * Note: At runtime, TmtPulseValidate populates the three span bounds from TmtPulseCompiler.read_plan;
- * lifting read_plan itself to a pure TypeScript grammar specification is a future proof milestone.
+ * contiguous slices each satisfying valid_erasure_slice for three span bounds that are
+ * independently certified as valid_ts_type_annotation (`:<spaces><primitive-type>` or empty),
+ * followed by a verbatim trailing slice [tail_start, size).
  *)
 noeq type erasure_slice_record = {
   s_first: nat;
@@ -88,6 +154,9 @@ let rec valid_partition_rev (src out:Seq.seq U8.t) (at:nat) (slices:list erasure
     hd.s_last == at /\
     hd.s_first < hd.s_last /\
     hd.s_last <= Seq.length src /\
+    valid_ts_type_annotation src hd.s_first hd.s_last hd.b0 hd.b1 /\
+    valid_ts_type_annotation src hd.s_first hd.s_last hd.p0 hd.p1 /\
+    valid_ts_type_annotation src hd.s_first hd.s_last hd.r0 hd.r1 /\
     valid_erasure_slice src out hd.s_first hd.s_last hd.b0 hd.b1 hd.p0 hd.p1 hd.r0 hd.r1 /\
     valid_partition_rev src out hd.s_first tl
 
@@ -121,6 +190,9 @@ let slice_extends_erased_prefix
     (requires
       first < last /\ last <= Seq.length src /\
       valid_erased_prefix src out first /\
+      valid_ts_type_annotation src first last b0 b1 /\
+      valid_ts_type_annotation src first last p0 p1 /\
+      valid_ts_type_annotation src first last r0 r1 /\
       valid_erasure_slice src out first last b0 b1 p0 p1 r0 r1)
     (ensures valid_erased_prefix src out last)
   = eliminate exists (slices:list erasure_slice_record).

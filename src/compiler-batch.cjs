@@ -16,6 +16,7 @@ let nextJobId = 1;
 let idleTimer = null;
 let configuredIdleTimeoutMs = 0;
 const terminating = new Set();
+const draining = new Set();
 
 function clearIdleTimer() {
   if (idleTimer !== null) {
@@ -29,13 +30,18 @@ function isSlotBusy(slot) {
 }
 
 function retireSlot(slot) {
-  if (slot.closed) return null;
+  if (slot.closed) return slot.retirePromise || null;
   slot.closed = true;
   const idx = pool.indexOf(slot);
   if (idx >= 0) pool.splice(idx, 1);
   const p = Promise.resolve(slot.worker.terminate()).catch(() => {}).finally(() => {
     terminating.delete(p);
+    if (slot.resolveRetire) {
+      slot.resolveRetire();
+      slot.resolveRetire = null;
+    }
   });
+  slot.retirePromise = p;
   terminating.add(p);
   return p;
 }
@@ -60,14 +66,25 @@ async function disposeCompilePool() {
     if (!isSlotBusy(slot)) {
       idleSlots.push(slot);
     } else {
-      // Do not abort in-flight batches; detach from pool and terminate once idle.
+      // Do not abort in-flight batches; detach from pool, terminate once idle,
+      // and await completion so callers get a deterministic shutdown barrier.
       slot.retireWhenIdle = true;
+      if (!slot.retirePromise) {
+        const dp = new Promise(resolve => {
+          slot.resolveRetire = resolve;
+        }).finally(() => {
+          draining.delete(dp);
+        });
+        slot.retirePromise = dp;
+        draining.add(dp);
+      }
       pool.splice(i, 1);
     }
   }
   for (const slot of idleSlots) retireSlot(slot);
-  if (terminating.size > 0) {
-    await Promise.all([...terminating]);
+  const waits = [...terminating, ...draining];
+  if (waits.length > 0) {
+    await Promise.all(waits);
   }
 }
 
@@ -98,7 +115,7 @@ function ensurePool(size) {
   while (pool.length < size) {
     const worker = new Worker(WORKER_SCRIPT);
     worker.unref();
-    const slot = { worker, pending: new Map(), reserved: 0, closed: false, retireWhenIdle: false };
+    const slot = { worker, pending: new Map(), reserved: 0, closed: false, retireWhenIdle: false, retirePromise: null, resolveRetire: null };
     worker.on('message', msg => {
       const job = slot.pending.get(msg.id);
       if (!job) return;
@@ -117,6 +134,10 @@ function ensurePool(size) {
       slot.pending.clear();
       const idx = pool.indexOf(slot);
       if (idx >= 0) pool.splice(idx, 1);
+      if (slot.resolveRetire) {
+        slot.resolveRetire();
+        slot.resolveRetire = null;
+      }
       scheduleIdleCleanup();
     });
     worker.on('exit', code => {
@@ -128,6 +149,10 @@ function ensurePool(size) {
       }
       const idx = pool.indexOf(slot);
       if (idx >= 0) pool.splice(idx, 1);
+      if (slot.resolveRetire) {
+        slot.resolveRetire();
+        slot.resolveRetire = null;
+      }
       scheduleIdleCleanup();
     });
     pool.push(slot);
@@ -235,60 +260,82 @@ async function compileBatch(entries, options, compileSync) {
   // Reserve every participating worker slot up front so re-entrant disposeCompilePool()
   // (e.g. from an enumerable options getter during postMessage structured cloning)
   // marks remaining slots retireWhenIdle instead of terminating them mid-dispatch.
+  const reservedSlots = [];
   for (let wIdx = 0; wIdx < buckets.length; wIdx++) {
     if (buckets[wIdx].items.length > 0) {
       workers[wIdx].reserved++;
+      reservedSlots.push(workers[wIdx]);
     }
   }
 
-  await Promise.all(buckets.map((bucket, wIdx) => {
-    if (bucket.items.length === 0) return Promise.resolve();
-    const slot = workers[wIdx];
-    const id = nextJobId++;
-
-    // Pack all binary inputs for this worker into a single transferable ArrayBuffer (1 zero-copy transfer).
-    const packed = bucket.hasBinary ? new Uint8Array(bucket.rawBytes) : null;
-    let offset = 0;
-    const wireItems = new Array(bucket.items.length);
-    for (let i = 0; i < bucket.items.length; i++) {
-      const item = bucket.items[i];
-      if (item.isStr) {
-        wireItems[i] = { file: item.file, str: item.source, options: item.options };
-      } else {
-        if (item.byteLen > 0) packed.set(item.source, offset);
-        wireItems[i] = { file: item.file, offset, length: item.byteLen, options: item.options };
-        offset += item.byteLen;
-      }
+  function releaseSlot(slot) {
+    slot.reserved--;
+    if (!isSlotBusy(slot)) {
+      slot.worker.unref();
+      if (slot.retireWhenIdle) retireSlot(slot);
+      else scheduleIdleCleanup();
     }
+  }
 
-    return new Promise((resolve, reject) => {
-      slot.pending.set(id, {
-        resolve: chunkResults => {
-          for (let i = 0; i < bucket.items.length; i++) {
-            results[bucket.items[i].index] = chunkResults[i];
-          }
-          resolve();
-        },
-        reject,
-      });
-      slot.worker.ref();
-      const transfer = packed ? [packed.buffer] : undefined;
-      try {
-        slot.worker.postMessage({ id, items: wireItems, packedBytes: packed, sharedOptions }, transfer);
-      } catch (err) {
-        slot.pending.delete(id);
-        reject(err);
-      } finally {
-        slot.reserved--;
-        if (!isSlotBusy(slot)) {
-          slot.worker.unref();
-          if (slot.retireWhenIdle) retireSlot(slot);
-          else scheduleIdleCleanup();
+  const released = new Set();
+  const promises = [];
+  try {
+    for (let wIdx = 0; wIdx < buckets.length; wIdx++) {
+      const bucket = buckets[wIdx];
+      if (bucket.items.length === 0) continue;
+      const slot = workers[wIdx];
+      const id = nextJobId++;
+
+      // Pack all binary inputs for this worker into a single transferable ArrayBuffer (1 zero-copy transfer).
+      const packed = bucket.hasBinary ? new Uint8Array(bucket.rawBytes) : null;
+      let offset = 0;
+      const wireItems = new Array(bucket.items.length);
+      for (let i = 0; i < bucket.items.length; i++) {
+        const item = bucket.items[i];
+        if (item.isStr) {
+          wireItems[i] = { file: item.file, str: item.source, options: item.options };
+        } else {
+          if (item.byteLen > 0) packed.set(item.source, offset);
+          wireItems[i] = { file: item.file, offset, length: item.byteLen, options: item.options };
+          offset += item.byteLen;
         }
       }
-    });
-  }));
 
+      promises.push(new Promise((resolve, reject) => {
+        slot.pending.set(id, {
+          resolve: chunkResults => {
+            for (let i = 0; i < bucket.items.length; i++) {
+              results[bucket.items[i].index] = chunkResults[i];
+            }
+            resolve();
+          },
+          reject,
+        });
+        slot.worker.ref();
+        const transfer = packed ? [packed.buffer] : undefined;
+        try {
+          slot.worker.postMessage({ id, items: wireItems, packedBytes: packed, sharedOptions }, transfer);
+        } catch (err) {
+          slot.pending.delete(id);
+          reject(err);
+        } finally {
+          released.add(slot);
+          releaseSlot(slot);
+        }
+      }));
+    }
+  } finally {
+    // Guarantee no reservation ever leaks even if Uint8Array allocation or packed.set() throws.
+    for (let i = 0; i < reservedSlots.length; i++) {
+      const slot = reservedSlots[i];
+      if (!released.has(slot)) {
+        released.add(slot);
+        releaseSlot(slot);
+      }
+    }
+  }
+
+  await Promise.all(promises);
   return results;
 }
 

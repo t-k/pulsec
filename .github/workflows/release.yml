@@ -16,11 +16,15 @@ jobs:
     name: Prebuilt packages
     uses: ./.github/workflows/prebuilt.yml
 
+  formal:
+    name: Formal Verification
+    uses: ./.github/workflows/formal.yml
+
   # After a failure, rerun the failed jobs only: the packages already on npm must be the tarballs
   # this run built, and a full rerun builds new ones. The tarballs are kept for 30 days.
   publish:
     name: Publish to npm (Trusted Publisher)
-    needs: prebuilt
+    needs: [prebuilt, formal]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: npm

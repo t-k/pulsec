@@ -79,6 +79,141 @@ fn check_erasure_slice
   !valid
 }
 
+fn check_primitive_ts_type
+  (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length src_bytes})
+  (p:U32.t) (len:U32.t{U32.v p + U32.v len <= U32.v size})
+  requires pts_to source #ps src_bytes
+  returns ok:bool
+  ensures pts_to source #ps src_bytes ** pure (
+    ok == true ==> E.is_primitive_ts_type src_bytes (U32.v p) (U32.v len))
+{
+  pts_to_len source #ps #src_bytes;
+  if (len = 3ul) {
+    let b0 = source.(Size.uint32_to_sizet p);
+    let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
+    let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
+    b0 = 97uy && b1 = 110uy && b2 = 121uy
+  } else if (len = 4ul) {
+    let b0 = source.(Size.uint32_to_sizet p);
+    let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
+    let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
+    let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
+    (b0 = 118uy && b1 = 111uy && b2 = 105uy && b3 = 100uy) ||
+    (b0 = 110uy && b1 = 117uy && b2 = 108uy && b3 = 108uy)
+  } else if (len = 5ul) {
+    let b0 = source.(Size.uint32_to_sizet p);
+    let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
+    let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
+    let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
+    let b4 = source.(Size.uint32_to_sizet (U32.add p 4ul));
+    b0 = 110uy && b1 = 101uy && b2 = 118uy && b3 = 101uy && b4 = 114uy
+  } else if (len = 6ul) {
+    let b0 = source.(Size.uint32_to_sizet p);
+    let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
+    let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
+    let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
+    let b4 = source.(Size.uint32_to_sizet (U32.add p 4ul));
+    let b5 = source.(Size.uint32_to_sizet (U32.add p 5ul));
+    (b0 = 110uy && b1 = 117uy && b2 = 109uy && b3 = 98uy && b4 = 101uy && b5 = 114uy) ||
+    (b0 = 115uy && b1 = 116uy && b2 = 114uy && b3 = 105uy && b4 = 110uy && b5 = 103uy) ||
+    (b0 = 98uy && b1 = 105uy && b2 = 103uy && b3 = 105uy && b4 = 110uy && b5 = 116uy) ||
+    (b0 = 111uy && b1 = 98uy && b2 = 106uy && b3 = 101uy && b4 = 99uy && b5 = 116uy) ||
+    (b0 = 115uy && b1 = 121uy && b2 = 109uy && b3 = 98uy && b4 = 111uy && b5 = 108uy)
+  } else if (len = 7ul) {
+    let b0 = source.(Size.uint32_to_sizet p);
+    let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
+    let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
+    let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
+    let b4 = source.(Size.uint32_to_sizet (U32.add p 4ul));
+    let b5 = source.(Size.uint32_to_sizet (U32.add p 5ul));
+    let b6 = source.(Size.uint32_to_sizet (U32.add p 6ul));
+    (b0 = 98uy && b1 = 111uy && b2 = 111uy && b3 = 108uy && b4 = 101uy && b5 = 97uy && b6 = 110uy) ||
+    (b0 = 117uy && b1 = 110uy && b2 = 107uy && b3 = 110uy && b4 = 111uy && b5 = 119uy && b6 = 110uy)
+  } else {
+    false
+  }
+}
+
+fn check_type_annotation
+  (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length src_bytes})
+  (s_first:U32.t) (s_last:U32.t{U32.v s_first <= U32.v s_last /\ U32.v s_last <= U32.v size})
+  (first:U32.t) (last:U32.t)
+  requires pts_to source #ps src_bytes
+  returns ok:bool
+  ensures pts_to source #ps src_bytes ** pure (
+    ok == true ==> E.valid_ts_type_annotation src_bytes
+      (U32.v s_first) (U32.v s_last) (U32.v first) (U32.v last))
+{
+  pts_to_len source #ps #src_bytes;
+  if (first = 0ul && last = 0ul) {
+    true
+  } else if (U32.lte s_first first && U32.lt first last && U32.lte last s_last) {
+    let colon = source.(Size.uint32_to_sizet first);
+    if (colon <> 58uy) {
+      false
+    } else {
+      let sp_start = U32.add first 1ul;
+      let mut cursor = sp_start;
+      let mut scanning = true;
+      while (!scanning && U32.lt !cursor last)
+      invariant exists* (at:U32.t) (go:bool).
+        pts_to cursor at ** pts_to scanning go ** pts_to source #ps src_bytes **
+        pure (
+          U32.v sp_start <= U32.v at /\ U32.v at <= U32.v last /\
+          E.all_spaces src_bytes (U32.v sp_start) (U32.v at))
+      decreases (U32.v last - U32.v !cursor + (if !scanning then 1 else 0))
+      {
+        let at = !cursor;
+        let b = source.(Size.uint32_to_sizet at);
+        if (b = 32uy) {
+          E.extend_all_spaces src_bytes (U32.v sp_start) (U32.v at) (U32.v last);
+          cursor := U32.add at 1ul;
+        } else {
+          scanning := false;
+        }
+      };
+      let type_start = !cursor;
+      if (U32.lt type_start last) {
+        let tlen = U32.sub last type_start;
+        check_primitive_ts_type source size type_start tlen
+      } else {
+        false
+      }
+    }
+  } else {
+    false
+  }
+}
+
+fn check_plan_slice
+  (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (output:array U8.t) (#po:perm) (#out_bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length src_bytes /\ U32.v size == Seq.length out_bytes})
+  (first:U32.t) (last:U32.t{U32.v first <= U32.v last /\ U32.v last <= U32.v size})
+  (b0 b1 p0 p1 r0 r1:U32.t)
+  requires pts_to source #ps src_bytes ** pts_to output #po out_bytes
+  returns ok:bool
+  ensures pts_to source #ps src_bytes ** pts_to output #po out_bytes ** pure (
+    ok == true ==>
+      E.valid_ts_type_annotation src_bytes (U32.v first) (U32.v last) (U32.v b0) (U32.v b1) /\
+      E.valid_ts_type_annotation src_bytes (U32.v first) (U32.v last) (U32.v p0) (U32.v p1) /\
+      E.valid_ts_type_annotation src_bytes (U32.v first) (U32.v last) (U32.v r0) (U32.v r1) /\
+      E.valid_erasure_slice src_bytes out_bytes
+        (U32.v first) (U32.v last)
+        (U32.v b0) (U32.v b1) (U32.v p0) (U32.v p1) (U32.v r0) (U32.v r1))
+{
+  let ann_b = check_type_annotation source size first last b0 b1;
+  let ann_p = check_type_annotation source size first last p0 p1;
+  let ann_r = check_type_annotation source size first last r0 r1;
+  if (ann_b && ann_p && ann_r) {
+    check_erasure_slice source output size first last b0 b1 p0 p1 r0 r1
+  } else {
+    false
+  }
+}
+
 fn check_ascii_range
   (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (size:U32.t{U32.v size == Seq.length src_bytes})
@@ -172,7 +307,7 @@ fn validate_erased_module
           if (not !mismatch && out_size = size) {
             unfold (M.input_ready input);
             gather input.source;
-            let slice_ok = check_erasure_slice input.source output size at plan.stop
+            let slice_ok = check_plan_slice input.source output size at plan.stop
               plan.binding.first plan.binding.last
               plan.parameter.first plan.parameter.last
               plan.result_type.first plan.result_type.last;

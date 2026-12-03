@@ -263,6 +263,24 @@ TmtPulseValidator_arrow_plan(
 TmtPulseValidator_edit_plan
 TmtPulseValidator_read_plan(TmtPulseValidator_tape input, uint32_t start);
 
+bool
+TmtPulseValidator_check_primitive_ts_type(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t p,
+  uint32_t len
+);
+
+bool
+TmtPulseValidator_check_type_annotation(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t s_first,
+  uint32_t s_last,
+  uint32_t first,
+  uint32_t last
+);
+
 bool TmtPulseValidator_in_span_u32(uint32_t at, uint32_t first, uint32_t last);
 
 bool
@@ -282,6 +300,21 @@ uint8_t TmtPulseValidator_expected_erased_byte(uint8_t s, bool erased);
 
 bool
 TmtPulseValidator_check_erasure_slice(
+  uint8_t *source,
+  uint8_t *output,
+  uint32_t size,
+  uint32_t first,
+  uint32_t last,
+  uint32_t b0,
+  uint32_t b1,
+  uint32_t p0,
+  uint32_t p1,
+  uint32_t r0,
+  uint32_t r1
+);
+
+bool
+TmtPulseValidator_check_plan_slice(
   uint8_t *source,
   uint8_t *output,
   uint32_t size,
