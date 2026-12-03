@@ -33,12 +33,21 @@ function run(command, args, options) {
 }
 
 async function pinned(url, digest) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== digest) throw new Error(`${url}: SHA-256 ${actual} is not the pinned ${digest}`);
-  return bytes;
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      // Close each connection instead of reusing a keep-alive socket across a long synchronous compile.
+      const response = await fetch(url, { headers: { connection: 'close' } });
+      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const actual = createHash('sha256').update(bytes).digest('hex');
+      if (actual !== digest) throw new Error(`${url}: SHA-256 ${actual} is not the pinned ${digest}`);
+      return bytes;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 3) throw lastError;
+    }
+  }
 }
 
 // Returns the include directory of a release's headers. A directory named by the pinned digest holds
