@@ -92,14 +92,10 @@ jobs:
       - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
         shell: bash
         run: |
-          out=$(node packages/analyzer/bench/bench-analyzer.mjs --competitors-dir "$BENCH_TMP" --rounds 7)
-          printf '%s\n' "$out"
-          {
-            echo "## @pulsec/analyzer Benchmark (${{ matrix.os }}, Node ${{ matrix.node }})"
-            echo '```text'
-            printf '%s\n' "$out"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          node packages/analyzer/bench/bench-analyzer.mjs \
+            --competitors-dir "$BENCH_TMP" \
+            --rounds 7 \
+            --summary "$GITHUB_STEP_SUMMARY"
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
         shell: bash
         run: |

@@ -17,6 +17,9 @@ const compIdx = process.argv.indexOf('--competitors-dir');
 const competitorsDir = compIdx >= 0 ? process.argv[compIdx + 1] : '/tmp/pulsec-analyzer-competitors';
 const roundsIdx = process.argv.indexOf('--rounds');
 const ROUNDS = roundsIdx >= 0 ? Number(process.argv[roundsIdx + 1]) : 7;
+const summaryIdx = process.argv.indexOf('--summary');
+const summaryPath = summaryIdx >= 0 ? process.argv[summaryIdx + 1] : null;
+const summarySections = [];
 
 const compRequire = createRequire(path.join(path.resolve(competitorsDir), 'package.json'));
 
@@ -50,6 +53,7 @@ function runInterleaved(title, cases, rounds = ROUNDS) {
     const rel = (r.ms / fastest).toFixed(2);
     console.log(`  ${r.name.padEnd(46)} ${r.ms.toFixed(3).padStart(9)} ms  (${rel}x)`);
   }
+  summarySections.push({ title, rounds, results, fastest });
   return results;
 }
 
@@ -271,4 +275,26 @@ try {
   ]);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+if (summaryPath) {
+  const md = [
+    `## \`@pulsec/analyzer\` Benchmarks (${process.platform}/${process.arch}, Node ${process.version}, ${ROUNDS} interleaved rounds)`,
+    '',
+  ];
+  for (const sec of summarySections) {
+    md.push(`### ${sec.title}`);
+    md.push('| Engine | Median | vs Fastest |');
+    md.push('| --- | ---: | ---: |');
+    for (const r of sec.results) {
+      const rel = `${(r.ms / sec.fastest).toFixed(2)}x`;
+      const isPulsec = r.name.startsWith('@pulsec/analyzer');
+      const nameCell = isPulsec ? `**${r.name}**` : r.name;
+      const msCell = isPulsec ? `**${r.ms.toFixed(3)} ms**` : `${r.ms.toFixed(3)} ms`;
+      const relCell = r.ms === sec.fastest ? `**${rel}**` : rel;
+      md.push(`| ${nameCell} | ${msCell} | ${relCell} |`);
+    }
+    md.push('');
+  }
+  fs.appendFileSync(summaryPath, `${md.join('\n')}\n`, 'utf8');
 }
