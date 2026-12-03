@@ -1557,10 +1557,10 @@ static bool finalize_batch_results(
     if (items[i].status == TMT_DTS_BATCH_INVALID_UTF8) {
       if (napi_get_boolean(env, false, &elem) != napi_ok) return false;
     } else if (items[i].dts == NULL) {
-      if (return_snapshots) {
+      if (return_snapshots && items[i].source != NULL) {
         napi_value null_val, snap_buf;
         if (napi_get_null(env, &null_val) != napi_ok ||
-            napi_create_buffer_copy(env, items[i].size, items[i].source ? (const void *)items[i].source : (const void *)"", NULL, &snap_buf) != napi_ok ||
+            napi_create_buffer_copy(env, items[i].size, (const void *)items[i].source, NULL, &snap_buf) != napi_ok ||
             napi_create_array_with_length(env, 2, &elem) != napi_ok ||
             napi_set_element(env, elem, 0, null_val) != napi_ok ||
             napi_set_element(env, elem, 1, snap_buf) != napi_ok) {
@@ -2025,7 +2025,8 @@ static napi_value certify_erasure(napi_env env, napi_callback_info info) {
   NAPI(napi_get_buffer_info(env, args[0], &src_ptr, &src_len));
   NAPI(napi_get_buffer_info(env, args[1], &out_ptr, &out_len));
   const char *label = "unsupported";
-  if (src_len > 0 && src_len <= source_limit) {
+  if (src_len > 0 && src_len <= source_limit &&
+      unshared_buffer(env, args[0]) && unshared_buffer(env, args[1])) {
     uint8_t dummy = 0;
     TmtPulseValidator_tape tape = { 0 };
     tape.source = (uint8_t *)src_ptr;

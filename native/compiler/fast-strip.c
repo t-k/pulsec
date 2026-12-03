@@ -460,7 +460,22 @@ static bool next_tok(fs_t *p) {
     while (i < size) {
       const uint8_t c = src[i];
       if (c > ' ') break;
-      if (c == ' ' || c == '\t') { i++; continue; }
+      if (c == ' ' || c == '\t') {
+        i++;
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64) || (defined(__x86_64__) && defined(__SSE2__)))
+        /* Only engage SIMD on multi-space indentation runs (>=4 spaces), avoiding overhead on single spaces. */
+        if (size - i >= 16U && src[i] == ' ' && src[i + 1U] == ' ' && src[i + 2U] == ' ') {
+          do {
+            bool run_nl = false;
+            const unsigned run = tmt_space_run(src + i, &run_nl);
+            if (run_nl) nl = true;
+            i += run;
+            if (run < 16U) break;
+          } while (size - i >= 16U);
+        }
+#endif
+        continue;
+      }
       if (c == '\n' || c == '\r') { nl = true; i++; continue; }
       break;
     }
@@ -488,6 +503,13 @@ static bool next_tok(fs_t *p) {
         uint32_t j = i + 2;
         bool closed = false;
         while (j + 1 < size) {
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64) || (defined(__x86_64__) && defined(__SSE2__)))
+          if (!p->jsx && j + 16U < size) {
+            const unsigned run = tmt_comment_run(src + j, nl);
+            j += run;
+            if (run == 16U) continue;
+          }
+#endif
           if (src[j] == '\n' || src[j] == '\r') nl = true;
           if (p->jsx && src[j] == '@' && j + 4 <= size &&
               (src[j + 1] | 32U) == 'j' && (src[j + 2] | 32U) == 's' && (src[j + 3] | 32U) == 'x') {
@@ -510,7 +532,18 @@ static bool next_tok(fs_t *p) {
   /* Identifier / keyword (most frequent token) */
   if (is_id_start(c)) {
     i++;
-    while (i < size && is_id_cont(src[i])) i++;
+    while (i < size && is_id_cont(src[i])) {
+      i++;
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64) || (defined(__x86_64__) && defined(__SSE2__)))
+      if (i - start == 8U && size - i >= 16U && is_id_cont(src[i])) {
+        do {
+          const unsigned run = tmt_ident_run(src + i);
+          i += run;
+          if (run < 16U) break;
+        } while (size - i >= 16U);
+      }
+#endif
+    }
     if (i < size && (src[i] == '\\' || src[i] >= 0x80U)) { p->failed = true; return false; }
     const uint8_t kw = classify_kw(src + start, i - start);
     p->pos = i;

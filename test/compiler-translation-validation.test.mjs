@@ -94,3 +94,147 @@ test('F*/Pulse translation validator distinguishes unsupported inputs from rejec
   assert.equal(verifyErasure(crlf, crlfOut.replace('\r', ' ')), 'rejected');
   assert.equal(verifyErasure(crlf + 'export enum E { A }', ''), 'unsupported');
 });
+
+test('SharedArrayBuffer inputs are safely snapshotted for certification and rejected directly by native certifyErasure', async () => {
+  const src = 'export const answer: number = 42;\n';
+  const srcBytes = Buffer.from(src);
+  const sab = new SharedArrayBuffer(srcBytes.length + 4);
+  const view = new Uint8Array(sab, 2, srcBytes.length);
+  view.set(srcBytes);
+
+  // High-level compile() and verifyErasure() snapshot SharedArrayBuffer views before native certification.
+  const res = compile(view, { file: 'mod.mts', certify: true });
+  assert.equal(res.backend, 'pulse');
+  assert.equal(res.certification, 'certified');
+  assert.equal(verifyErasure(view, res.code), 'certified');
+
+  const outBytes = Buffer.from(res.code);
+  const outSab = new SharedArrayBuffer(outBytes.length);
+  const outView = new Uint8Array(outSab);
+  outView.set(outBytes);
+  assert.equal(verifyErasure(view, outView), 'certified');
+
+  const sharedBuf = Buffer.from(sab, 2, srcBytes.length);
+  const sharedRes = compile(sharedBuf, { file: 'mod.mts', certification: 'required' });
+  assert.equal(sharedRes.certification, 'certified');
+  assert.equal(sharedRes.code, res.code);
+
+  // Direct native addon.certifyErasure must refuse SharedArrayBuffer-backed Buffers (defense-in-depth).
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const addon = req('../src/compiler-addon.cjs').openModuleAddon();
+  if (typeof addon?.certifyErasure === 'function') {
+    const sharedOutBuf = Buffer.from(outSab);
+    assert.equal(addon.certifyErasure(sharedBuf, outBytes), 'unsupported');
+    assert.equal(addon.certifyErasure(srcBytes, sharedOutBuf), 'unsupported');
+  }
+});
+
+test('Strict execution modes (fallback: none, certification: required) and optional details metadata', () => {
+  const certSrc = 'export const x: number = 1;\n';
+
+  // Default: details is omitted (zero overhead)
+  const plain = compile(certSrc, { file: 'mod.mts' });
+  assert.equal(plain.details, undefined);
+
+  // details: true distinguishes native-fast-strip / native-pulse / native-javascript and validator
+  const largeTs = Array.from({ length: 400 }, (_, i) => `export const n${i}: number = ${i};\n`).join('');
+  const fastDetailed = compile(largeTs, { file: 'large.ts', details: true, certification: 'optional' });
+  assert.equal(fastDetailed.backend, 'pulse');
+  assert.equal(fastDetailed.certification, 'certified');
+  assert.deepEqual(fastDetailed.details, {
+    engine: 'native-fast-strip',
+    validator: 'fstar-pulse',
+    fallback: false,
+  });
+
+  const jsDetailed = compile(Buffer.from('export const x = 1;\n'), { file: 'a.mjs', details: true });
+  assert.equal(jsDetailed.backend, 'javascript');
+  assert.deepEqual(jsDetailed.details, {
+    engine: 'native-javascript',
+    validator: 'none',
+    fallback: false,
+  });
+
+  // certification: 'required' succeeds on certified subset
+  const reqOk = compile(certSrc, { file: 'mod.mts', certification: 'required', details: true });
+  assert.equal(reqOk.certification, 'certified');
+  assert.ok(typeof reqOk.code === 'string');
+  assert.equal(reqOk.diagnostics.length, 0);
+  assert.equal(reqOk.details.validator, 'fstar-pulse');
+  assert.equal(reqOk.details.fallback, false);
+
+  // certification: 'required' suppresses code & sourceMap on unsupported subset
+  const reqFail = compile('export enum E { A = 1 }\n', {
+    file: 'mod.ts',
+    sourceMap: true,
+    certification: 'required',
+    details: true,
+  });
+  assert.equal(reqFail.certification, 'unsupported');
+  assert.equal(reqFail.code, null);
+  assert.equal(reqFail.sourceMap, null);
+  assert.ok(reqFail.diagnostics.some(d => d.code === 'CERTIFICATION_REQUIRED'));
+  assert.equal(reqFail.details.validator, 'fstar-pulse');
+
+  // fallback: 'none' allows native paths
+  const noFbOk = compile(certSrc, { file: 'mod.ts', fallback: 'none', details: true });
+  assert.equal(noFbOk.backend, 'pulse');
+  assert.ok(typeof noFbOk.code === 'string');
+  assert.equal(noFbOk.diagnostics.length, 0);
+  assert.equal(noFbOk.details.fallback, false);
+
+  // fallback: 'none' rejects non-native fallback (e.g., async/await downlevel to es2015 uses typescript)
+  const noFbFail = compile('export async function f() { await 1; }\n', {
+    file: 'mod.ts',
+    target: 'es2015',
+    fallback: 'none',
+    details: true,
+  });
+  assert.equal(noFbFail.code, null);
+  assert.equal(noFbFail.sourceMap, null);
+  assert.ok(noFbFail.diagnostics.some(d => d.code === 'FALLBACK_DISALLOWED'));
+  assert.equal(noFbFail.details.fallback, true);
+
+  // Invalid option values report INVALID_OPTION
+  assert.equal(compile(certSrc, { fallback: 'strict' }).diagnostics[0].code, 'INVALID_OPTION');
+  assert.equal(compile(certSrc, { certification: 'strict' }).diagnostics[0].code, 'INVALID_OPTION');
+  assert.equal(compile(certSrc, { details: 'yes' }).diagnostics[0].code, 'INVALID_OPTION');
+
+  // details.validator is 'none' when certification is skipped (e.g., .cts or empty input)
+  const ctsSkipped = compile(certSrc, { file: 'mod.cts', certify: true, details: true });
+  assert.equal(ctsSkipped.certification, 'unsupported');
+  assert.equal(ctsSkipped.details.validator, 'none');
+
+  const emptySkipped = compile('', { file: 'empty.ts', certification: 'optional', details: true });
+  assert.equal(emptySkipped.certification, 'unsupported');
+  assert.equal(emptySkipped.details.validator, 'none');
+
+  // SIMD identifier boundary regression (24, 25, 39, 40, 41 chars at EOF in fast-strip)
+  const padBody = Array.from({ length: 300 }, (_, i) => `export const p${i}: number = ${i};\n`).join('');
+  const erasedPadBody = padBody.replaceAll(': number', '        ');
+  for (const len of [24, 25, 39, 40, 41]) {
+    const typeName = 'T' + 'a'.repeat(len - 1);
+    const src = `${padBody}export const z = 1 as ${typeName}`;
+    const r = compile(src, { file: 'eof.ts', details: true });
+    assert.equal(r.backend, 'pulse');
+    assert.equal(r.details.engine, 'native-fast-strip', `expected fast-strip for ${len}-char ident at EOF`);
+    assert.equal(r.code, `${erasedPadBody}export const z = 1 ${' '.repeat(3 + len)}`);
+  }
+});
+
+test('fallback: none prevents loading TypeScript on downlevel targets and explicit .mjs esm', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const out = execFileSync(process.execPath, [
+    '-e',
+    `const { compile } = require('./src/compiler.cjs');
+     const r1 = compile('export async function f() { await 1; }\\n', { file: 'a.ts', target: 'es2015', fallback: 'none' });
+     const r2 = compile('const x: number = 1;', { file: 'a.mjs', module: 'esm', fallback: 'none' });
+     const tsLoaded = Object.keys(require.cache).some(k => k.includes('typescript'));
+     console.log(JSON.stringify({ r1: [r1.code, r1.diagnostics[0]?.code], r2: [r2.code, r2.diagnostics[0]?.code], tsLoaded }));`,
+  ], { cwd: process.cwd(), encoding: 'utf8' });
+  const parsed = JSON.parse(out.trim());
+  assert.deepEqual(parsed.r1, [null, 'FALLBACK_DISALLOWED']);
+  assert.deepEqual(parsed.r2, [null, 'FALLBACK_DISALLOWED']);
+  assert.equal(parsed.tsLoaded, false);
+});

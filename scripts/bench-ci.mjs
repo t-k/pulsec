@@ -243,9 +243,22 @@ for (const [label, list] of [
   ['DTS ClassHeavy 200f', classFiles],
 ]) {
   const entries = list.map(f => ({ file: f.file, source: f.buf }));
-  // Sanity-check native hit rate once before timing.
-  const probe = emitDeclaration(list[0].buf, { file: list[0].file });
-  assert.equal(probe.backend, 'native', `${label}: expected native backend`);
+  // Verify all batch outputs (sync & async) against single-file reference outside the timed loop.
+  const expectedSingle = list.map(f => emitDeclaration(f.buf, { file: f.file }));
+  const verifySync = emitDeclarationsSync(entries);
+  const verifyAsync = await emitDeclarations(entries);
+  assert.equal(verifySync.length, list.length, `${label}: sync batch length mismatch`);
+  assert.equal(verifyAsync.length, list.length, `${label}: async batch length mismatch`);
+  for (let i = 0; i < list.length; i++) {
+    assert.equal(expectedSingle[i].backend, 'native', `${label}[${i}]: expected native single backend`);
+    assert.equal(expectedSingle[i].diagnostics.length, 0, `${label}[${i}]: unexpected single diagnostics`);
+    assert.equal(verifySync[i].backend, 'native', `${label}[${i}]: expected native sync batch backend`);
+    assert.equal(verifySync[i].code, expectedSingle[i].code, `${label}[${i}]: sync batch code mismatch`);
+    assert.equal(verifySync[i].diagnostics.length, 0, `${label}[${i}]: unexpected sync batch diagnostics`);
+    assert.equal(verifyAsync[i].backend, 'native', `${label}[${i}]: expected native async batch backend`);
+    assert.equal(verifyAsync[i].code, expectedSingle[i].code, `${label}[${i}]: async batch code mismatch`);
+    assert.equal(verifyAsync[i].diagnostics.length, 0, `${label}[${i}]: unexpected async batch diagnostics`);
+  }
 
   const engines = {
     pulsecBatchSync: () => emitDeclarationsSync(entries),

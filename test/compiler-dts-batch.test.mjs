@@ -398,4 +398,20 @@ test('TSFN direct async dispatch & in-place prefix prepend: worker.terminate, as
   assert.equal(hpRefBatch.code, hpRefSingle.code);
   assert.equal(hpRefBatch.diagnostics.length, hpRefSingle.diagnostics.length);
   assert.match(hpRefBatch.code, /declare const local_0/);
+
+  // 7. Astra Must Fix #1: >1 MiB valid inputs in async batch must not be dropped to empty output (string & Buffer).
+  const over1MiBStr = ' '.repeat(1048576) + 'export const value: number = 1;\n';
+  const over1MiBBuf = Buffer.from(over1MiBStr, 'utf8');
+  const [overStrSync, overBufSync] = emitDeclarationsSync([
+    { file: 'over_str.ts', source: over1MiBStr },
+    { file: 'over_buf.ts', source: over1MiBBuf },
+  ]);
+  const [overStrAsync, overBufAsync] = await emitDeclarations([
+    { file: 'over_str.ts', source: over1MiBStr },
+    { file: 'over_buf.ts', source: over1MiBBuf },
+  ]);
+  assert.equal(overStrAsync.code, overStrSync.code);
+  assert.equal(overBufAsync.code, overBufSync.code);
+  assert.match(overStrAsync.code, /export declare const value: number;/);
+  assert.match(overBufAsync.code, /export declare const value: number;/);
 });

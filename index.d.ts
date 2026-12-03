@@ -28,6 +28,26 @@ export type CompileBackend =
   | 'typescript'
   | 'input';
 
+export type CompileFallback = 'auto' | 'none';
+
+export type CompileCertificationMode = 'none' | 'optional' | 'required';
+
+export type CompileEngine =
+  | 'native-fast-strip'
+  | 'native-pulse'
+  | 'native-javascript'
+  | 'node-strip'
+  | 'node-transform'
+  | 'pulse+node-strip'
+  | 'typescript'
+  | 'input';
+
+export interface CompileDetails {
+  engine: CompileEngine;
+  validator: 'fstar-pulse' | 'none';
+  fallback: boolean;
+}
+
 export interface CompileOptions {
   /** Virtual file path used for dialect detection (.ts, .mts, .cts, .tsx, .js, .mjs, .cjs, .jsx) and source maps. Defaults to `'input.ts'`. */
   file?: string;
@@ -47,6 +67,12 @@ export interface CompileOptions {
   emitDecoratorMetadata?: boolean;
   /** Run the unpatched F* / Pulse translation validator on the final emitted code when `true`. Defaults to `false`. */
   certify?: boolean;
+  /** Control fallback to non-native backends (`'auto'` allows fallback, `'none'` rejects non-native fallback). Defaults to `'auto'`. */
+  fallback?: CompileFallback;
+  /** Control F* / Pulse erasure certification (`'none'`, `'optional'`, or `'required'` which fails unless `'certified'`). Defaults to `'none'` (or `'optional'` when `certify: true`). */
+  certification?: CompileCertificationMode;
+  /** Attach execution engine and validator details to the result when `true`. Defaults to `false`. */
+  details?: boolean;
 }
 
 export type ErasureCertification = 'certified' | 'unsupported' | 'rejected';
@@ -75,8 +101,10 @@ export interface CompileResult {
   code: string | null;
   sourceMap: SourceMapV3 | null;
   diagnostics: CompileDiagnostic[];
-  /** Present when `options.certify` is `true`. */
+  /** Present when `options.certify` is `true` or `options.certification` is `'optional'` / `'required'`. */
   certification?: ErasureCertification;
+  /** Present when `options.details` is `true`. */
+  details?: CompileDetails;
 }
 
 export interface EmitDeclarationOptions {
@@ -90,10 +118,32 @@ export interface EmitDeclarationResult {
   diagnostics: CompileDiagnostic[];
 }
 
+export interface CompileBatchEntry {
+  /** Virtual file path used for dialect detection and source maps. Defaults to `'input.ts'`. */
+  file?: string;
+  /** TypeScript, TSX, JSX, or JavaScript source text or UTF-8 bytes. */
+  source: string | Uint8Array;
+  /** Optional per-file compile option overrides. */
+  options?: CompileOptions;
+}
+
+export interface CompileBatchOptions extends CompileOptions {
+  /** Maximum number of worker threads (1..32). Defaults to available CPU parallelism. */
+  concurrency?: number;
+}
+
 /**
  * Compile TypeScript, TSX, JSX, or JavaScript source into JavaScript.
  */
 export function compile(input: string | Uint8Array, options?: CompileOptions): CompileResult;
+
+/**
+ * Compile a batch of TypeScript, TSX, JSX, or JavaScript files in parallel across worker threads.
+ */
+export function compileBatch(
+  entries: CompileBatchEntry[],
+  options?: CompileBatchOptions,
+): Promise<CompileResult[]>;
 
 /**
  * Emit `.d.ts` declaration output for isolated-declarations-compatible TypeScript modules,

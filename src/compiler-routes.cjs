@@ -68,7 +68,22 @@ function hasSplitDeclare(source, code) {
   return source.includes('declare') && require('./compiler-compat.cjs').hasSplitDeclare(source, code);
 }
 
+let disallowFallback = false;
+let activeMeta = null;
+
+function fallbackDisallowed(backend, file) {
+  return fail(backend, [{
+    file,
+    code: 'FALLBACK_DISALLOWED',
+    severity: 'error',
+    message: `Fallback backend '${backend}' is disallowed when fallback is 'none'`,
+    start: 0,
+    end: 0,
+  }]);
+}
+
 function transformCompatibility(source, options) {
+  if (disallowFallback) return fallbackDisallowed('typescript', options.file);
   return require('./compiler-compat.cjs').transform(source, options, verifyRuntimeExports, fail);
 }
 
@@ -737,6 +752,7 @@ function cloneStripResult(res) {
 }
 
 function strip(source, file) {
+  if (disallowFallback) return fallbackDisallowed('node-strip', file);
   if (source === _lastStripSrc && file === _lastStripFile) return cloneStripResult(_lastStripRes);
   const res = stripUncached(source, file);
   _lastStripSrc = source;
@@ -1165,6 +1181,7 @@ function hasStaticPrototypeMember(source) {
 }
 
 function eraseModule(addon, source, file, format, parameterProperty) {
+  if (disallowFallback) return null;
   if (hasEscapedKeyword(source, false) || hasNbspOutsideStrings(source) || hasTsRejectsInNodeStrip(source) || (source.includes('await') && /(?:^|[;\r\n{])[ \t]*await[ \t]*;/.test(source))) return null;
   const work = normalizeAmbientModules(source);
   const transformAllowed = () => _nodeTransformSupported !== false && !/\benum\b|\bnamespace\b(?![ \t]*:)/.test(work);
@@ -1819,7 +1836,7 @@ function compile(input, options = {}, declinedNative = false) {
             }
           }
         } else if (typed) {
-          const result = require('./compiler-maps.cjs').mappedTypeScript(source, file, (format === 'esm' ? 2 : 0) | 1, mapper);
+          const result = require('./compiler-maps.cjs').mappedTypeScript(source, file, (format === 'esm' ? 2 : 0) | 1, mapper, undefined, activeMeta);
           if (result !== undefined) {
             return { ...result, sourceMap: require('./compiler-maps.cjs').sourceMapObject(file, result.sourceMap.mappings, result.sourceMap.sourcesContent[0], true) };
           }
@@ -1835,7 +1852,7 @@ function compile(input, options = {}, declinedNative = false) {
       if (!declinedMapped) {
         // The entry calls the same function, so both callers publish the same result.
         const result = mapper ? require('./compiler-maps.cjs').mappedTypeScript(input, file,
-          (format === 'esm' ? 2 : 0) | (jsxFile ? 1 : 0) | (jsxFile && jsx === 'classic' ? 4 : 0), mapper) : undefined;
+          (format === 'esm' ? 2 : 0) | (jsxFile ? 1 : 0) | (jsxFile && jsx === 'classic' ? 4 : 0), mapper, undefined, activeMeta) : undefined;
         if (result === null) declinedMapped = true;
         else if (result !== undefined) return result;
       }
@@ -2309,5 +2326,17 @@ function mappedJavaScript(source, file, format) {
 }
 
 // Strip mode keeps every position of its input, the carriage return included.
-exports.compile = (input, options, declinedNative = false) => options?.mode === 'strip' ? compile(input, options, declinedNative) : unixHashbang(compile(input, options, declinedNative));
+exports.compile = (input, options, declinedNative = false, meta = null) => {
+  const prevDisallow = disallowFallback;
+  const prevMeta = activeMeta;
+  disallowFallback = options?.fallback === 'none';
+  activeMeta = meta;
+  try {
+    const res = compile(input, options, declinedNative);
+    return options?.mode === 'strip' ? res : unixHashbang(res);
+  } finally {
+    disallowFallback = prevDisallow;
+    activeMeta = prevMeta;
+  }
+};
 exports.unixHashbang = unixHashbang;

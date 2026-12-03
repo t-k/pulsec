@@ -67,8 +67,9 @@ function validateAndPrepare(entries, snapshotAllBytes) {
         diagnostics: [{ file, code: 'INVALID_ENCODING', severity: 'error', message: 'Input contains lone surrogates', start: 0, end: 0 }],
       };
       stableSources[i] = '';
-    } else if (isBytes && (snapshotAllBytes || utilTypes.isSharedArrayBuffer(input.buffer))) {
-      // Copy via `new Uint8Array(input)` (ignores Symbol.species) to eliminate TOCTOU on fallback paths.
+    } else if (isBytes && (snapshotAllBytes || input.byteLength > 1048576 || utilTypes.isSharedArrayBuffer(input.buffer))) {
+      // Copy via `new Uint8Array(input)` (ignores Symbol.species) to eliminate TOCTOU on fallback paths
+      // (including oversized >1 MiB inputs that skip native C arena extraction).
       stableSources[i] = new Uint8Array(input);
     } else {
       stableSources[i] = input;

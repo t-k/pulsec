@@ -125,25 +125,30 @@ fn check_ascii_range
  *                              missed erasure, broken newline, or trailing injection).
  *)
 fn validate_erased_module
-  (input:M.tape)
+  (input:M.tape) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (output:array U8.t) (#po:perm) (#out_bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (out_size:U32.t{U32.v out_size == Seq.length out_bytes})
-  requires M.input_ready input ** pts_to output #po out_bytes
+  requires pts_to input.source #1.0R src_bytes **
+    pure (Seq.length src_bytes == U32.v input.size) **
+    pts_to output #po out_bytes
   returns status:U8.t
-  ensures M.input_ready input ** pts_to output #po out_bytes ** pure (
-    status == status_certified \/ status == status_unsupported \/ status == status_rejected)
+  ensures pts_to input.source #1.0R src_bytes ** pts_to output #po out_bytes ** pure (
+    (status == status_certified \/ status == status_unsupported \/ status == status_rejected) /\
+    (status == status_certified ==>
+      U32.v out_size == U32.v input.size /\
+      E.valid_erased_module src_bytes out_bytes))
 {
   let size = input.size;
   if (size = 0ul) {
     status_unsupported
   } else {
-    unfold (M.input_ready input);
-    with src_bytes. assert (pts_to input.source #0.5R src_bytes);
     let ascii = check_ascii_range input.source size 0ul size;
-    fold (M.input_ready input);
     if (not ascii) {
       status_unsupported
     } else {
+      share input.source;
+      fold (M.input_ready input);
+      if (out_size = size) { E.init_erased_prefix src_bytes out_bytes; () };
       let mut start = 0ul;
       let mut count = 0ul;
       let mut mismatch = (out_size <> size);
@@ -151,22 +156,38 @@ fn validate_erased_module
       while (!running && U32.lt !start size)
       invariant exists* (at:U32.t) (cnt:U32.t) (bad:bool) (go:bool).
         pts_to start at ** pts_to count cnt ** pts_to mismatch bad ** pts_to running go **
+        pts_to input.source #0.5R src_bytes **
         M.input_ready input ** pts_to output #po out_bytes **
-        pure (U32.v at <= U32.v size)
+        pure (
+          U32.v at <= U32.v size /\
+          (U32.v cnt > 0 ==> U32.v at > 0) /\
+          (bad == false ==>
+            U32.v out_size == U32.v size /\
+            E.valid_erased_prefix src_bytes out_bytes (U32.v at)))
       decreases (U32.v size - U32.v !start + (if !running then 1 else 0))
       {
         let at = !start;
-        let plan = C.read_plan input #(pts_to output #po out_bytes) at;
+        let plan = C.read_plan input #(pts_to input.source #0.5R src_bytes ** pts_to output #po out_bytes) at;
         if (plan.valid && U32.gt plan.stop at && U32.lte plan.stop size) {
           if (not !mismatch && out_size = size) {
             unfold (M.input_ready input);
-            with sb. assert (pts_to input.source #0.5R sb);
+            gather input.source;
             let slice_ok = check_erasure_slice input.source output size at plan.stop
               plan.binding.first plan.binding.last
               plan.parameter.first plan.parameter.last
               plan.result_type.first plan.result_type.last;
+            share input.source;
             fold (M.input_ready input);
-            if (not slice_ok) { mismatch := true; };
+            if (slice_ok) {
+              E.slice_extends_erased_prefix src_bytes out_bytes
+                (U32.v at) (U32.v plan.stop)
+                (U32.v plan.binding.first) (U32.v plan.binding.last)
+                (U32.v plan.parameter.first) (U32.v plan.parameter.last)
+                (U32.v plan.result_type.first) (U32.v plan.result_type.last);
+              ()
+            } else {
+              mismatch := true;
+            };
           };
           start := plan.stop;
           if (U32.lt !count 1048576ul) { count := U32.add !count 1ul; };
@@ -175,20 +196,30 @@ fn validate_erased_module
         }
       };
       let at = !start;
-      let tail = P.trivia input #(pts_to output #po out_bytes) at;
-      if (U32.gt !count 0ul && tail.ok && tail.at = size) {
-        if (not !mismatch && out_size = size) {
-          unfold (M.input_ready input);
-          with sb. assert (pts_to input.source #0.5R sb);
-          let tail_ok = check_erasure_slice input.source output size at size 0ul 0ul 0ul 0ul 0ul 0ul;
-          fold (M.input_ready input);
-          if (tail_ok) { status_certified } else { status_rejected }
+      let tail = P.trivia input #(pts_to input.source #0.5R src_bytes ** pts_to output #po out_bytes) at;
+      let result =
+        if (U32.gt !count 0ul && tail.ok && tail.at = size) {
+          if (not !mismatch && out_size = size) {
+            unfold (M.input_ready input);
+            gather input.source;
+            let tail_ok = check_erasure_slice input.source output size at size 0ul 0ul 0ul 0ul 0ul 0ul;
+            share input.source;
+            fold (M.input_ready input);
+            if (tail_ok) {
+              E.finalize_erased_module src_bytes out_bytes (U32.v at);
+              status_certified
+            } else {
+              status_rejected
+            }
+          } else {
+            status_rejected
+          }
         } else {
-          status_rejected
-        }
-      } else {
-        status_unsupported
-      }
+          status_unsupported
+        };
+      unfold (M.input_ready input);
+      gather input.source;
+      result
     }
   }
 }

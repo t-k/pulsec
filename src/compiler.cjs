@@ -75,10 +75,23 @@ function sourceKind(file) {
 
 let routes;
 let maps;
+let utilTypes;
+function isSharedBuffer(buffer) {
+  if (buffer instanceof ArrayBuffer) return false;
+  return (utilTypes ??= require('node:util').types).isSharedArrayBuffer(buffer);
+}
+
 function toBuffer(value) {
-  if (Buffer.isBuffer(value)) return value;
+  if (Buffer.isBuffer(value)) {
+    return isSharedBuffer(value.buffer) ? Buffer.from(value) : value;
+  }
   if (typeof value === 'string') return Buffer.from(value);
-  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (ArrayBuffer.isView(value)) {
+    if (isSharedBuffer(value.buffer)) {
+      return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  }
   throw new TypeError('Expected a string or Uint8Array');
 }
 
@@ -88,28 +101,139 @@ function verifyErasure(source, output) {
   return certify(toBuffer(source), toBuffer(output));
 }
 
+function defaultEngineForBackend(backend) {
+  if (backend === 'pulse') return 'native-pulse';
+  if (backend === 'javascript') return 'native-javascript';
+  return backend;
+}
+
 function compile(input, options) {
-  const result = compileCore(input, options);
-  if (options !== undefined && options !== null && options.certify === true) {
-    const file = typeof options.file === 'string' ? options.file.toLowerCase() : '';
+  const hasOpts = options !== undefined && options !== null && typeof options === 'object';
+  let fallbackMode = 'auto';
+  let certMode = 'none';
+  let wantDetails = false;
+  if (hasOpts) {
+    if (options.fallback !== undefined) {
+      if (options.fallback !== 'auto' && options.fallback !== 'none') {
+        const file = typeof options.file === 'string' ? options.file : 'input.ts';
+        return {
+          backend: 'input',
+          code: null,
+          sourceMap: null,
+          diagnostics: [{ file, code: 'INVALID_OPTION', severity: 'error', message: "Expected options.fallback to be 'auto' or 'none'", start: 0, end: 0 }],
+        };
+      }
+      fallbackMode = options.fallback;
+    }
+    if (options.certification !== undefined) {
+      if (options.certification !== 'none' && options.certification !== 'optional' && options.certification !== 'required') {
+        const file = typeof options.file === 'string' ? options.file : 'input.ts';
+        return {
+          backend: 'input',
+          code: null,
+          sourceMap: null,
+          diagnostics: [{ file, code: 'INVALID_OPTION', severity: 'error', message: "Expected options.certification to be 'none', 'optional', or 'required'", start: 0, end: 0 }],
+        };
+      }
+      certMode = options.certification;
+    } else if (options.certify === true) {
+      certMode = 'optional';
+    }
+    if (options.details !== undefined) {
+      if (typeof options.details !== 'boolean') {
+        const file = typeof options.file === 'string' ? options.file : 'input.ts';
+        return {
+          backend: 'input',
+          code: null,
+          sourceMap: null,
+          diagnostics: [{ file, code: 'INVALID_OPTION', severity: 'error', message: 'Expected options.details to be a boolean', start: 0, end: 0 }],
+        };
+      }
+      wantDetails = options.details;
+    }
+  }
+
+  const wantCertify = certMode !== 'none';
+  // Snapshot SharedArrayBuffer-backed inputs once before compiling so both compilation
+  // and F*/Pulse translation validation inspect the exact same immutable bytes (no TOCTOU).
+  const sourceInput = wantCertify && ArrayBuffer.isView(input) && isSharedBuffer(input.buffer)
+    ? Buffer.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength))
+    : input;
+
+  const meta = wantDetails ? { engine: null } : null;
+  const result = compileCore(sourceInput, options, meta);
+  const file = hasOpts && typeof options.file === 'string' ? options.file : 'input.ts';
+  const usedFallback = result.backend !== 'pulse' && result.backend !== 'javascript' && result.backend !== 'input';
+
+  if (fallbackMode === 'none' && usedFallback) {
+    result.code = null;
+    result.sourceMap = null;
+    if (!result.diagnostics.some(d => d.code === 'FALLBACK_DISALLOWED')) {
+      result.diagnostics = [
+        ...result.diagnostics,
+        {
+          file,
+          code: 'FALLBACK_DISALLOWED',
+          severity: 'error',
+          message: `Fallback backend '${result.backend}' is disallowed when fallback is 'none'`,
+          start: 0,
+          end: 0,
+        },
+      ];
+    }
+  }
+
+  let ranValidator = false;
+  if (wantCertify) {
+    const lowerFile = file.toLowerCase();
+    const srcBytesLen = typeof sourceInput === 'string'
+      ? Buffer.byteLength(sourceInput)
+      : (ArrayBuffer.isView(sourceInput) ? sourceInput.byteLength : 0);
     if (
       result.code === null ||
       result.backend !== 'pulse' ||
-      file.endsWith('.cts') ||
-      file.endsWith('.cjs') ||
+      srcBytesLen === 0 ||
+      srcBytesLen > 1048576 ||
+      lowerFile.endsWith('.cts') ||
+      lowerFile.endsWith('.cjs') ||
       (options.module !== undefined && options.module !== 'preserve' && options.module !== 'esm') ||
       (options.target !== undefined && options.target !== 'esnext') ||
       options.experimentalDecorators === true
     ) {
       result.certification = 'unsupported';
     } else {
-      result.certification = verifyErasure(input, result.code);
+      ranValidator = true;
+      result.certification = verifyErasure(sourceInput, result.code);
+    }
+    if (certMode === 'required' && result.certification !== 'certified') {
+      result.code = null;
+      result.sourceMap = null;
+      result.diagnostics = [
+        ...result.diagnostics,
+        {
+          file,
+          code: 'CERTIFICATION_REQUIRED',
+          severity: 'error',
+          message: `Erasure certification required, got '${result.certification}'`,
+          start: 0,
+          end: 0,
+        },
+      ];
     }
   }
+
+  if (wantDetails) {
+    result.details = {
+      engine: meta.engine ?? defaultEngineForBackend(result.backend),
+      validator: ranValidator ? 'fstar-pulse' : 'none',
+      fallback: usedFallback,
+    };
+  }
+
   return result;
 }
 
-function compileCore(input, options) {
+function compileCore(input, options, meta) {
   let file = 'input.ts';
   let flags = 0;
   let defaults = options === undefined;
@@ -128,10 +252,10 @@ function compileCore(input, options) {
       }
     } else {
       // Spelled-out options are rarer. Their handling lives in a file that a default compile never loads.
-      const result = (maps ??= require('./compiler-maps.cjs')).compileExplicit(input, options, compile, sourceKind,
-        () => pulse ??= nativeAddon('compiler-module.node'), () => v8 ??= nativeAddon('compiler-js.node'));
+      const result = (maps ??= require('./compiler-maps.cjs')).compileExplicit(input, options, compileCore, sourceKind,
+        () => pulse ??= nativeAddon('compiler-module.node'), () => v8 ??= nativeAddon('compiler-js.node'), meta);
       if (result === null) {
-        return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true);
+        return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true, meta);
       }
       if (result !== undefined) {
         return options.mode !== 'strip' && typeof result.code === 'string' && result.code.charCodeAt(0) === 35 ?
@@ -175,16 +299,25 @@ function compileCore(input, options) {
         if (kind === esm) {
           if (fastEmit !== undefined) {
             const code = fastEmit(input);
-            if (code !== undefined) return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+            if (code !== undefined) {
+              if (meta !== null) meta.engine = 'native-fast-strip';
+              return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+            }
           }
         } else if (kind === tsx) {
           if (fastEmitTsx !== undefined) {
             const code = fastEmitTsx(input);
-            if (code !== undefined) return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+            if (code !== undefined) {
+              if (meta !== null) meta.engine = 'native-fast-strip';
+              return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+            }
           }
         } else if (fastEmitTs !== undefined) {
           const code = fastEmitTs(input);
-          if (code !== undefined) return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+          if (code !== undefined) {
+            if (meta !== null) meta.engine = 'native-fast-strip';
+            return { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
+          }
         }
       }
       const source = Buffer.isBuffer(input) || typeof input === 'string' ? input : null;
@@ -197,18 +330,24 @@ function compileCore(input, options) {
           return code.charCodeAt(0) === 35 ? require('./compiler-routes.cjs').unixHashbang(result) : result;
         }
         if (code === null) {
-          return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true);
+          return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true, meta);
         }
       }
     }
   }
-  return (routes ??= require('./compiler-routes.cjs').compile)(input, options);
+  return (routes ??= require('./compiler-routes.cjs').compile)(input, options, false, meta);
 }
 
 function emitDeclaration(input, options) {
   return require('./compiler-dts.cjs').emitDeclaration(input, options);
 }
 
+let batchModule;
+function compileBatch(entries, options) {
+  return (batchModule ??= require('./compiler-batch.cjs')).compileBatch(entries, options, compile);
+}
+
 exports.compile = compile;
+exports.compileBatch = compileBatch;
 exports.emitDeclaration = emitDeclaration;
 exports.verifyErasure = verifyErasure;

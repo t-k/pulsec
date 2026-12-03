@@ -12,7 +12,7 @@ function baseName(file) {
 
 // A type-erased output keeps every byte position, so its map comes from one native scan.
 // Lowered output, a byte order mark and unusual names take the router, which asks TypeScript.
-function mappedTypeScript(input, file, flags, addon, textAddon) {
+function mappedTypeScript(input, file, flags, addon, textAddon, meta) {
   const name = baseName(file);
   if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
   const text = typeof input === 'string' ? input : Buffer.isBuffer(input) ? undefined : null;
@@ -31,6 +31,7 @@ function mappedTypeScript(input, file, flags, addon, textAddon) {
     if (fastMapped !== undefined) {
       const fastRes = fastMapped(text ?? input);
       if (fastRes !== undefined) {
+        if (meta != null) meta.engine = 'native-fast-strip';
         return { backend: 'pulse', code: fastRes[0], sourceMap: sourceMapObject(file, fastRes[1], text ?? input.toString()), diagnostics: [] };
       }
     }
@@ -68,7 +69,7 @@ const classic = 4, esm = 2, script = 8;
 
 // An option spelled out with its default value selects the same route as an omitted one. A module format of esm
 // and a source map have native routes of their own. Returns undefined for everything the router has to decide.
-function compileExplicit(input, options, compile, sourceKind, moduleAddon, textAddon) {
+function compileExplicit(input, options, compile, sourceKind, moduleAddon, textAddon, meta) {
   const name = options.file;
   const jsx = options.jsx;
   const format = options.module;
@@ -83,12 +84,17 @@ function compileExplicit(input, options, compile, sourceKind, moduleAddon, textA
   const kind = sourceKind(file);
   if (map !== true && (format !== 'esm' || kind === (script | esm))) {
     // Every option has its default value, or names the module format that an .mjs name already implies,
-    // so the default call gives the same result.
-    return compile(input, name === undefined && jsx === undefined ? undefined : { file, jsx });
+    // so the default call gives the same result. Preserve fallback policy for the router.
+    const fallback = options.fallback;
+    return compile(
+      input,
+      name === undefined && jsx === undefined && fallback === undefined ? undefined : { file, jsx, fallback },
+      meta,
+    );
   }
   if (kind < 0 || kind >= script) return undefined;
   const flags = kind | (jsx === 'classic' ? classic : 0) | (format === 'esm' ? esm : 0);
-  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon(), textAddon);
+  if (map === true) return mappedTypeScript(input, file, flags, moduleAddon(), textAddon, meta);
   const source = Buffer.isBuffer(input) ? input : typeof input === 'string' && input.isWellFormed() ? input : null;
   const emit = source === null ? undefined : moduleAddon().emitTypeScript;
   const code = emit === undefined ? undefined : emit(source, flags);

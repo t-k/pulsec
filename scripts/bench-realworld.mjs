@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { compile } from '../src/compiler.mjs';
+import { compile, compileBatch } from '../src/compiler.mjs';
 import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
 import { ensureRealworldCorpus } from './fetch-realworld-benchmarks.mjs';
 
@@ -162,6 +162,7 @@ for (const { suite, entries } of corpus.values()) {
 
   let m = null;
   if (common.length > 0) {
+    const batchEntries = common.map(x => ({ file: x.file, source: x.buf }));
     const engines = {
       pulsec: () => {
         for (const x of common) {
@@ -169,7 +170,24 @@ for (const { suite, entries } of corpus.values()) {
           if (r.code === null || r.diagnostics.length > 0) throw new Error(`pulsec failed on ${x.file}`);
         }
       },
+      pulsecStr: () => {
+        for (const x of common) {
+          const r = compile(x.str, { file: x.file });
+          if (r.code === null || r.diagnostics.length > 0) throw new Error(`pulsec (string) failed on ${x.file}`);
+        }
+      },
     };
+    if (common.length > 1) {
+      // Verify compileBatch matches single-file compile() in exact order outside the timed loop.
+      const refCompile = common.map(x => compile(x.buf, { file: x.file }));
+      const verifyBatch = await compileBatch(batchEntries);
+      assert.equal(verifyBatch.length, common.length, `${suite.id}: compileBatch length mismatch`);
+      for (let i = 0; i < common.length; i++) {
+        assert.equal(verifyBatch[i].code, refCompile[i].code, `${suite.id}[${i}]: compileBatch code mismatch`);
+        assert.equal(verifyBatch[i].diagnostics.length, 0, `${suite.id}[${i}]: unexpected compileBatch diagnostics`);
+      }
+      engines.pulsecBatch = () => compileBatch(batchEntries);
+    }
     if (oxc) {
       engines.oxc = () => {
         for (const x of common) {
@@ -197,6 +215,7 @@ for (const { suite, entries } of corpus.values()) {
 
   const compBest = m ? Math.min(...[m.oxc, m.swcNext].filter(v => v !== undefined)) : Infinity;
   const ratio = m && Number.isFinite(compBest) ? compBest / m.pulsec : null;
+  const batchRatio = m && m.pulsecBatch !== undefined && Number.isFinite(compBest) ? compBest / m.pulsecBatch : null;
 
   compileResults.push({
     suite: `${suite.name} (${suite.tag})`,
@@ -206,10 +225,13 @@ for (const { suite, entries } of corpus.values()) {
     nativeHit: `${pulseCount}/${acceptedPulsec} (${formatPct(pulseCount, acceptedPulsec)})`,
     backends,
     pulsecMs: m ? +m.pulsec.toFixed(2) : null,
+    pulsecStrMs: m?.pulsecStr !== undefined ? +m.pulsecStr.toFixed(2) : null,
+    pulsecBatchMs: m?.pulsecBatch !== undefined ? +m.pulsecBatch.toFixed(2) : null,
     pulsecMBs: m ? mbPerSec(commonBytes, m.pulsec) : null,
     oxcMs: m?.oxc !== undefined ? +m.oxc.toFixed(2) : null,
     swcNextMs: m?.swcNext !== undefined ? +m.swcNext.toFixed(2) : null,
     ratioVsBest: ratio !== null ? +ratio.toFixed(2) : null,
+    batchRatioVsBest: batchRatio !== null ? +batchRatio.toFixed(2) : null,
   });
 }
 
@@ -274,6 +296,18 @@ for (const { suite, entries } of corpus.values()) {
   let m = null;
   if (common.length > 0) {
     const batchEntries = common.map(x => ({ file: x.file, source: x.buf }));
+    // Verify all batch outputs (sync & async) against single-file reference outside the timed loop.
+    const refSingle = common.map(x => emitDeclaration(x.buf, { file: x.file }));
+    const verifySync = emitDeclarationsSync(batchEntries);
+    const verifyAsync = await emitDeclarations(batchEntries);
+    assert.equal(verifySync.length, common.length, `${suite.id}: sync dts batch length mismatch`);
+    assert.equal(verifyAsync.length, common.length, `${suite.id}: async dts batch length mismatch`);
+    for (let i = 0; i < common.length; i++) {
+      assert.equal(verifySync[i].code, refSingle[i].code, `${suite.id}[${i}]: sync dts batch code mismatch`);
+      assert.equal(verifySync[i].diagnostics.length, 0, `${suite.id}[${i}]: unexpected sync dts diagnostics`);
+      assert.equal(verifyAsync[i].code, refSingle[i].code, `${suite.id}[${i}]: async dts batch code mismatch`);
+      assert.equal(verifyAsync[i].diagnostics.length, 0, `${suite.id}[${i}]: unexpected async dts diagnostics`);
+    }
     const engines = {
       pulsecSync: () => emitDeclarationsSync(batchEntries),
       pulsecAsync: () => emitDeclarations(batchEntries),
@@ -318,11 +352,11 @@ if (dtsResults.length > 0) {
 const mdLines = [
   `## Real-World Codebase Benchmarks (${process.platform} ${process.arch}, Node.js ${process.versions.node}, rounds=${rounds})`,
   '',
-  '### Compile (`compile()`)',
-  '| Suite | Files | Size (KB) | Native Hit | `pulsec` (ms) | `pulsec` (MB/s) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Ratio vs Best |',
-  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+  '### Compile (`compile()` / `compileBatch()`)',
+  '| Suite | Files | Size (KB) | Native Hit | `pulsec` Buf (ms) | `pulsec` Str (ms) | `pulsec` Batch (ms) | `pulsec` (MB/s) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Ratio vs Best | Batch Ratio |',
+  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ...compileResults.map(r =>
-    `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecMs ?? '-'}** | ${r.pulsecMBs ?? '-'} | ${r.oxcMs ?? '-'} | ${r.swcNextMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} |`,
+    `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecMs ?? '-'}** | ${r.pulsecStrMs ?? '-'} | ${r.pulsecBatchMs !== null ? `**${r.pulsecBatchMs}**` : '-'} | ${r.pulsecMBs ?? '-'} | ${r.oxcMs ?? '-'} | ${r.swcNextMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} | ${r.batchRatioVsBest !== null ? `**${r.batchRatioVsBest}x**` : '-'} |`,
   ),
   '',
 ];
