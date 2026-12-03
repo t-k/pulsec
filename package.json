@@ -1,6 +1,6 @@
 {
   "name": "pulsec",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Fast native TypeScript, TSX, and JavaScript compiler for Node.js with a formally verified F*/Pulse core parser.",
   "keywords": [
     "typescript",
@@ -64,25 +64,31 @@
     },
     "./analyzer": {
       "import": {
+        "types": "./analyzer.d.ts",
         "default": "./src/analyzer.mjs"
       },
       "require": {
+        "types": "./analyzer.d.cts",
         "default": "./src/analyzer.cjs"
       }
     },
     "./minifier": {
       "import": {
+        "types": "./minifier.d.ts",
         "default": "./src/minifier.mjs"
       },
       "require": {
+        "types": "./minifier.d.cts",
         "default": "./src/minifier.cjs"
       }
     },
     "./bundler": {
       "import": {
+        "types": "./bundler.d.ts",
         "default": "./src/bundler.mjs"
       },
       "require": {
+        "types": "./bundler.d.cts",
         "default": "./src/bundler.cjs"
       }
     }
@@ -94,6 +100,12 @@
     "index.d.cts",
     "dts.d.ts",
     "dts.d.cts",
+    "analyzer.d.ts",
+    "analyzer.d.cts",
+    "minifier.d.ts",
+    "minifier.d.cts",
+    "bundler.d.ts",
+    "bundler.d.cts",
     "src/compiler.mjs",
     "src/compiler*.cjs",
     "src/dts.mjs",

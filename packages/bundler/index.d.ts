@@ -109,3 +109,13 @@ export declare const FLAG: {
   readonly RESOLVE_NM: number;
   readonly HMR_RUNTIME: number;
 };
+
+declare const _default: {
+  bundle: typeof bundle;
+  createBundler: typeof createBundler;
+  createHmrRuntime: typeof createHmrRuntime;
+  createDevServer: typeof createDevServer;
+  FORMAT: typeof FORMAT;
+  FLAG: typeof FLAG;
+};
+export default _default;

@@ -49,12 +49,14 @@ jobs:
           fi
       - run: npm ci
       - run: npm test
-      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts)
+      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler)
         run: |
-          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs
+          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs packages/analyzer/test/*.test.mjs packages/minifier/test/*.test.mjs packages/bundler/test/*.test.mjs
       - name: Typecheck public declarations (ESM & CJS)
         run: |
-          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts packages/node/index.d.ts packages/node/index.d.cts packages/vite/index.d.ts packages/vite/index.d.cts packages/vitest/index.d.ts packages/vitest/index.d.cts packages/dts/index.d.ts packages/dts/index.d.cts packages/dts/vite.d.ts
+          ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts analyzer.d.ts analyzer.d.cts minifier.d.ts minifier.d.cts bundler.d.ts bundler.d.cts packages/node/index.d.ts packages/node/index.d.cts packages/vite/index.d.ts packages/vite/index.d.cts packages/vitest/index.d.ts packages/vitest/index.d.cts packages/dts/index.d.ts packages/dts/index.d.cts packages/dts/vite.d.ts packages/analyzer/index.d.ts packages/analyzer/index.d.cts packages/minifier/index.d.ts packages/minifier/index.d.cts packages/bundler/index.d.ts packages/bundler/index.d.cts
+      - name: Smoke-test packed @pulsec/* tarballs (ESM, CJS & CLI)
+        run: node scripts/smoke-packages.mjs
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: prebuilt-*

@@ -202,7 +202,7 @@ void tmt_dts_batch_run(tmt_dts_batch_item_t *items, size_t count, uint32_t concu
   if (workers > 32U) workers = 32U;
   if ((size_t)workers > count) workers = (uint32_t)count;
 
-  if (workers <= 1U || total_bytes < 16384U) {
+  if (workers <= 1U || total_bytes < 65536U) {
     void *ws = NULL;
     for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
     if (ws) tmt_workspace_free(ws);
@@ -452,7 +452,7 @@ bool tmt_dts_batch_submit_async(tmt_dts_batch_item_t *items, size_t count, uint3
   if (workers < 1U) workers = 1U;
   if (workers > DTS_POOL_MAX_WORKERS) workers = DTS_POOL_MAX_WORKERS;
   if ((size_t)workers > count) workers = (uint32_t)count;
-  if (total_bytes < 16384U) workers = 1U;
+  if (total_bytes < 65536U) workers = 1U;
 
   pthread_mutex_lock(&g_pool.mu);
   if (g_pool.shutdown || g_pool.busy) {
@@ -512,7 +512,7 @@ void tmt_dts_batch_run_pipelined(tmt_dts_batch_item_t *items, size_t count, uint
   if ((size_t)workers > count) workers = (uint32_t)count;
 
   /* Small batches run fastest inline without wakeup synchronization overhead. */
-  if (workers <= 1U || total_bytes < 16384U) {
+  if (workers <= 1U || total_bytes < 65536U) {
     void *ws = NULL;
     for (size_t i = 0; i < count; i++) process_one_item(&items[i], &ws);
     if (ws) tmt_workspace_free(ws);

@@ -35,7 +35,7 @@ fs.mkdirSync(packDir, { recursive: true });
 fs.mkdirSync(appDir, { recursive: true });
 
 try {
-  // 1. Pack root `pulsec` and all 5 `@pulsec/*` packages.
+  // 1. Pack root `pulsec` and all 7 `@pulsec/*` packages.
   const pkgDirs = [
     rootDir,
     path.join(rootDir, 'packages/vite'),
@@ -43,6 +43,8 @@ try {
     path.join(rootDir, 'packages/node'),
     path.join(rootDir, 'packages/dts'),
     path.join(rootDir, 'packages/analyzer'),
+    path.join(rootDir, 'packages/minifier'),
+    path.join(rootDir, 'packages/bundler'),
   ];
   const tarballs = [];
   for (const dir of pkgDirs) {
@@ -61,12 +63,12 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer']) {
+  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
 
-  // 3. Smoke-test ESM & CJS entrypoints for all 5 packages.
+  // 3. Smoke-test ESM & CJS entrypoints for all 7 packages.
   run(process.execPath, [
     '--input-type=module',
     '-e',
@@ -78,6 +80,8 @@ try {
       import { emitDeclaration, bundleEntries } from '@pulsec/dts';
       import pulsecDts from '@pulsec/dts/vite';
       import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
+      import { minify } from '@pulsec/minifier';
+      import { bundle, createBundler } from '@pulsec/bundler';
 
       const vp = pulsecVite({ sourceMap: true });
       const vr = vp.transform('export enum E { A = 1 } export class C { constructor(public x: E = E.A) {} }\\n', '/app/src/a.ts');
@@ -106,6 +110,22 @@ try {
       assert.equal(g.hasOpaqueDynamicDependencies(), true);
       assert.equal(g.findUnusedImports().length, 1);
       assert.equal(g.findUnusedExports({ checkSymbolUsage: true }).length, 1);
+
+      const minRes = minify('export function add(alpha, beta) { return alpha + beta; }\\n', { identifiers: true });
+      const minNoMangle = minify('export function add(alpha, beta) { return alpha + beta; }\\n', { identifiers: false });
+      assert.ok(minRes && typeof minRes.code === 'string' && minRes.code.length < minNoMangle.code.length);
+
+      const bndRes = bundle({
+        entry: 'src/index.ts',
+        minify: true,
+        files: {
+          'src/index.ts': 'import { used } from "./u"; export const out: number = used();\\n',
+          'src/u.ts': 'export const used = (): number => 42; export const dead = (): number => 999;\\n',
+        },
+      });
+      assert.equal(bndRes.chunks.length, 1);
+      assert.ok(bndRes.chunks[0].code.includes('42') && !bndRes.chunks[0].code.includes('999'));
+      assert.equal(typeof createBundler, 'function');
     `,
   ], appDir);
 
@@ -118,12 +138,16 @@ try {
       const pulsecNode = require('@pulsec/node');
       const pulsecDts = require('@pulsec/dts');
       const pulsecAnalyzer = require('@pulsec/analyzer');
+      const pulsecMinifier = require('@pulsec/minifier');
+      const pulsecBundler = require('@pulsec/bundler');
       assert.equal(typeof pulsecVite, 'function');
       assert.equal(typeof pulsecVitest, 'function');
       assert.equal(typeof pulsecNode.register, 'function');
       assert.equal(typeof pulsecDts.bundleDeclarations, 'function');
       assert.equal(typeof pulsecAnalyzer.analyzeModule, 'function');
       assert.equal(typeof pulsecAnalyzer.buildDependencyGraph, 'function');
+      assert.equal(typeof pulsecMinifier.minify, 'function');
+      assert.equal(typeof pulsecBundler.bundle, 'function');
     `,
   ], appDir);
 

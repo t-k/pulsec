@@ -22,6 +22,18 @@ assert.equal(compile(Buffer.from('export const answer = 42;\n'), { file: 'a.mjs'
 assert.equal(compile('export enum State { Ready }\nexport const View = () => <i/>;\n', { file: 'a.tsx' }).backend, 'pulse');
 assert.equal(compile('export enum State { Ready }\n', { file: 'a.ts', module: 'cjs' }).backend, 'pulse');
 assert.equal(emitDeclaration('export const version: string = "0.1.0";\n', { file: 'version.ts' }).backend, 'native');
+const { analyzeModuleRaw } = require('pulsec/analyzer');
+assert.ok(analyzeModuleRaw('import { a } from "./a"; export const b = a;\n') instanceof Uint32Array);
+const { minifyJs } = require('pulsec/minifier');
+assert.ok(minifyJs('export function f(alpha, beta) { return alpha + beta; }\n').length < 50);
+const { bundleNative } = require('pulsec/bundler');
+const bnd = bundleNative({
+  entries: ['src/index.ts'],
+  vfilePaths: ['src/index.ts'],
+  vfileContents: ['export const x: number = 42;\n'],
+});
+assert.equal(bnd.chunks.length, 1);
+assert.ok(bnd.chunks[0].code.includes('42'));
 
 const opened = process.report.getReport().sharedObjects.filter(path => path.endsWith('.node')).map(path => realpathSync(path));
 const names = opened.map(path => path.slice(path.lastIndexOf(sep) + 1)).sort();

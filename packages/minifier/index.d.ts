@@ -23,3 +23,10 @@ export declare const FLAG: {
   readonly MODULE: number;
   readonly KEEP_NAMES: number;
 };
+
+declare const _default: {
+  minify: typeof minify;
+  minifyCode: typeof minifyCode;
+  FLAG: typeof FLAG;
+};
+export default _default;

@@ -383,3 +383,20 @@ export declare const RAW_CONSTANTS: {
   readonly DECL_KIND: readonly string[];
   readonly MOD_FLAG: Record<string, number>;
 };
+
+declare const _default: {
+  analyzeModule: typeof analyzeModule;
+  analyzeModuleRaw: typeof analyzeModuleRaw;
+  extractSpecifiers: typeof extractSpecifiers;
+  analyzeBatch: typeof analyzeBatch;
+  analyzeFiles: typeof analyzeFiles;
+  analyzeDirectory: typeof analyzeDirectory;
+  buildDependencyGraph: typeof buildDependencyGraph;
+  createResolver: typeof createResolver;
+  createAnalyzerCache: typeof createAnalyzerCache;
+  loadTsconfig: typeof loadTsconfig;
+  decodeRawAnalysis: typeof decodeRawAnalysis;
+  analyzeModuleSymbolUsage: typeof analyzeModuleSymbolUsage;
+  RAW_CONSTANTS: typeof RAW_CONSTANTS;
+};
+export default _default;
