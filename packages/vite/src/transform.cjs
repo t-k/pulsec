@@ -1,11 +1,15 @@
 'use strict';
 
+const nodePath = require('node:path');
 function loadPulsec() {
-  try {
-    return require('pulsec');
-  } catch {
-    return require('../../../src/compiler.cjs');
+  if (!__dirname.includes(`${nodePath.sep}node_modules${nodePath.sep}`)) {
+    try {
+      return require('../../../src/compiler.cjs');
+    } catch {
+      // fall through to package resolution
+    }
   }
+  return require('pulsec');
 }
 
 const { compile } = loadPulsec();
@@ -107,6 +111,15 @@ function createPulsecTransform(options = {}) {
     experimentalDecorators: options.experimentalDecorators,
     emitDecoratorMetadata: options.emitDecoratorMetadata,
   };
+  const isDefaultTransform =
+    compileBase.mode === 'transform' &&
+    compileBase.target === 'esnext' &&
+    compileBase.module === 'preserve' &&
+    compileBase.jsx === undefined &&
+    !compileBase.experimentalDecorators &&
+    !compileBase.emitDecoratorMetadata;
+  const reusableMappedOpts = { file: '', sourceMap: true };
+  const reusablePlainOpts = { file: '' };
 
   function setSourceMap(enabled) {
     if (options.sourceMap === undefined) {
@@ -184,7 +197,10 @@ function createPulsecTransform(options = {}) {
 
     // Preserve undefined for unset optional flags so pulsec hits its fastest native V8 path.
     let compileOpts;
-    if (compileBase.mode === 'strip') {
+    if (isDefaultTransform) {
+      compileOpts = useMap ? reusableMappedOpts : reusablePlainOpts;
+      compileOpts.file = cleanId;
+    } else if (compileBase.mode === 'strip') {
       compileOpts = { file: cleanId, mode: 'strip', target: 'esnext', module: 'preserve' };
     } else {
       compileOpts = {

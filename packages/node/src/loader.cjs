@@ -8,15 +8,18 @@ const vm = require('node:vm');
 
 let pulsecDir = null;
 function loadPulsec() {
-  try {
-    const resolved = require.resolve('pulsec');
-    pulsecDir = path.dirname(resolved);
-    return require(resolved);
-  } catch {
-    const resolved = require.resolve('../../../src/compiler.cjs');
-    pulsecDir = path.dirname(resolved);
-    return require(resolved);
+  if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
+    try {
+      const resolved = require.resolve('../../../src/compiler.cjs');
+      pulsecDir = path.dirname(resolved);
+      return require(resolved);
+    } catch {
+      // fall through to package resolution
+    }
   }
+  const resolved = require.resolve('pulsec');
+  pulsecDir = path.dirname(resolved);
+  return require(resolved);
 }
 
 const { compile } = loadPulsec();

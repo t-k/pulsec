@@ -6,9 +6,11 @@ on:
     paths:
       - 'native/**'
       - 'src/**'
+      - 'packages/**'
       - 'scripts/build-compiler.mjs'
       - 'scripts/native-simd-source.mjs'
       - 'scripts/bench-ci.mjs'
+      - 'scripts/bench-packages.mjs'
       - 'scripts/bench-realworld.mjs'
       - 'scripts/fetch-realworld-benchmarks.mjs'
       - 'verification/benchmarks/realworld.json'
@@ -17,9 +19,11 @@ on:
     paths:
       - 'native/**'
       - 'src/**'
+      - 'packages/**'
       - 'scripts/build-compiler.mjs'
       - 'scripts/native-simd-source.mjs'
       - 'scripts/bench-ci.mjs'
+      - 'scripts/bench-packages.mjs'
       - 'scripts/bench-realworld.mjs'
       - 'scripts/fetch-realworld-benchmarks.mjs'
       - 'verification/benchmarks/realworld.json'
@@ -65,12 +69,21 @@ jobs:
           (
             cd "$bench_tmp"
             npm init -y >/dev/null
-            npm install --no-audit --no-fund oxc-transform @swc-next/core >/dev/null
+            npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx >/dev/null
           )
       - name: Run interleaved performance benchmarks vs oxc-transform and @swc-next/core
         shell: bash
         run: |
           node scripts/bench-ci.mjs \
+            --competitors-dir "$BENCH_TMP" \
+            --rounds 7 \
+            --min-ratio 0.90 \
+            --enforce \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Run workspace package benchmarks (@pulsec/vite, @pulsec/vitest, @pulsec/node, @pulsec/dts)
+        shell: bash
+        run: |
+          node scripts/bench-packages.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
             --min-ratio 0.90 \

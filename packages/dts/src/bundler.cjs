@@ -14,11 +14,14 @@ const {
 const { assembleBundle } = require('./assemble.cjs');
 
 function loadPulsecDts() {
-  try {
-    return require('pulsec/dts');
-  } catch {
-    return require('../../../src/dts.cjs');
+  if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
+    try {
+      return require('../../../src/dts.cjs');
+    } catch {
+      // fall through to package resolution
+    }
   }
+  return require('pulsec/dts');
 }
 
 const pulsecDts = loadPulsecDts();
@@ -657,25 +660,28 @@ async function emitProject(options) {
     planned.push({ file: f, dest });
   }
 
-  // Parallel file stat; read file bytes only on cache miss.
+  // Parallel file I/O; skip extra stat syscall when no cache is active.
   const cache = options.cache || null;
   const skipUnchanged = options.skipUnchanged !== false;
   let cacheHits = 0;
   let cacheMisses = 0;
   const loaded = await Promise.all(
     planned.map(async p => {
-      const st = await fsp.stat(p.file);
       const key = toPosix(p.file);
       if (cache) {
+        const st = await fsp.stat(p.file);
         const hit = cache.getDisk(key, st.mtimeMs, st.size);
         if (hit) {
           cacheHits++;
           return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: null, cachedResult: hit.result };
         }
+        cacheMisses++;
+        const buf = await fsp.readFile(p.file);
+        return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: buf, cachedResult: null };
       }
       cacheMisses++;
       const buf = await fsp.readFile(p.file);
-      return { ...p, key, mtimeMs: st.mtimeMs, size: st.size, source: buf, cachedResult: null };
+      return { ...p, key, mtimeMs: 0, size: buf.length, source: buf, cachedResult: null };
     }),
   );
 
@@ -724,7 +730,7 @@ async function emitProject(options) {
     loaded.map(async item => {
       assertSafeOutputTarget(outDirReal, item.dest);
       const code = applyBannerFooter(resultsByFile.get(item.key).code, options.banner, options.footer);
-      if (skipUnchanged && fs.existsSync(item.dest)) {
+      if (skipUnchanged) {
         try {
           const prev = await fsp.readFile(item.dest, 'utf8');
           if (prev === code) {

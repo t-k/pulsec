@@ -113,9 +113,9 @@ if (compRequire) {
   } catch {}
   try {
     const oxc = compRequire('oxc-transform');
-    const oxcMs = benchSync('oxc-transform transform (200 files, map=on)', 7, () => {
+    const oxcMs = benchSync('oxc-transform transformSync (200 files, map=on)', 7, () => {
       for (let i = 0; i < samples.length; i++) {
-        oxc.transform(samples[i].id, samples[i].code, { sourcemap: true });
+        oxc.transformSync(samples[i].id, samples[i].code, { sourcemap: true });
       }
     });
     console.log(`Speedup vs oxc-transform:                       ${(oxcMs / viteCold).toFixed(2)}x (@pulsec/vite cold), ${(oxcMs / vitestCold).toFixed(2)}x (@pulsec/vitest cold)`);

@@ -1,6 +1,8 @@
 'use strict';
 
 let fastMapped;
+let fastTsMapped;
+let fastTsxMapped;
 let fastMappedLoaded = false;
 
 function baseName(file) {
@@ -14,40 +16,45 @@ function baseName(file) {
 // Lowered output, a byte order mark and unusual names take the router, which asks TypeScript.
 function mappedTypeScript(input, file, flags, addon, textAddon, meta) {
   const name = baseName(file);
-  if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
   const text = typeof input === 'string' ? input : Buffer.isBuffer(input) ? undefined : null;
   if (text === null) return undefined;
-  if (flags === esm) {
+  const isFastKind = flags === esm || flags === 0 || flags === 1;
+  if (isFastKind) {
     if (!fastMappedLoaded) {
       try {
         // The entry passes its own loader, which finds the usual locations without a second file.
-        fastMapped = (textAddon === undefined ? require('./compiler-addon.cjs').openAddon('compiler-js.node') :
-          textAddon()).emitFastModuleMapped;
+        const js = textAddon === undefined ? require('./compiler-addon.cjs').openAddon('compiler-js.node') : textAddon();
+        fastMapped = js.emitFastModuleMapped;
+        fastTsMapped = js.emitFastTsMapped;
+        fastTsxMapped = js.emitFastTsxMapped;
       } catch {
         fastMapped = undefined;
+        fastTsMapped = undefined;
+        fastTsxMapped = undefined;
       }
       fastMappedLoaded = true;
     }
-    if (fastMapped !== undefined) {
-      const fastRes = fastMapped(text ?? input);
+    const fastFn = flags === esm ? fastMapped : flags === 0 ? fastTsMapped : fastTsxMapped;
+    if (fastFn !== undefined) {
+      const fastRes = fastFn(text ?? input);
       if (fastRes !== undefined) {
         if (meta != null) meta.engine = 'native-fast-strip';
-        return { backend: 'pulse', code: fastRes[0], sourceMap: sourceMapObject(file, fastRes[1], text ?? input.toString()), diagnostics: [] };
+        return { backend: 'pulse', code: fastRes[0], sourceMap: sourceMapObjectBase(name, fastRes[1], text ?? input.toString()), diagnostics: [] };
       }
     }
   }
+  if (!/\.(?:m?ts|tsx)$/i.test(name) || /\.d\.m?ts$/i.test(name)) return undefined;
   if (text !== undefined && (!text.isWellFormed() || text.charCodeAt(0) === 0xFEFF)) return undefined;
   if (text === undefined && input[0] === 0xEF) return undefined;
   const emit = addon.emitTypeScript;
   const result = emit === undefined ? undefined : emit(text ?? input, flags | 16);
   if (result === null) return null;
   if (result === undefined) return undefined;
-  return { backend: 'pulse', code: result[0], sourceMap: sourceMapObject(file, result[1], text ?? input.toString()), diagnostics: [] };
+  return { backend: 'pulse', code: result[0], sourceMap: sourceMapObjectBase(name, result[1], text ?? input.toString()), diagnostics: [] };
 }
 
 // The fields other than the mappings follow the map TypeScript writes for the same name.
-function sourceMapObject(file, mappings, text, preserveJsx = false, format = 'preserve') {
-  const name = baseName(file);
+function sourceMapObjectBase(name, mappings, text, preserveJsx = false, format = 'preserve') {
   let outFile;
   if (!preserveJsx && format !== 'cjs') {
     if (name.endsWith('.mts')) outFile = name.slice(0, -4) + '.mjs';
@@ -62,6 +69,10 @@ function sourceMapObject(file, mappings, text, preserveJsx = false, format = 'pr
   }
   return { version: 3, file: outFile, sourceRoot: '', sources: [name], names: [],
     mappings, sourcesContent: [text] };
+}
+
+function sourceMapObject(file, mappings, text, preserveJsx = false, format = 'preserve') {
+  return sourceMapObjectBase(baseName(file), mappings, text, preserveJsx, format);
 }
 
 // The source kinds and flags of the entry (src/compiler.cjs).

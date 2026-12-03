@@ -867,7 +867,9 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   const tmt_triple_slash_kind directive = maybe_trivia && tmt_leading_triple_slash_at(source, width, &known_first) ?
     tmt_triple_slash(source, width) : TMT_TRIPLE_SLASH_ABSENT;
   if (directive == TMT_TRIPLE_SLASH_OTHER) goto decline;
-  const bool restricted = source[0] == 'e' && directive == TMT_TRIPLE_SLASH_ABSENT;
+  const bool restricted = source[0] == 'e' && directive == TMT_TRIPLE_SLASH_ABSENT &&
+    !(size >= 16 && !memcmp(source, "export interface", 16)) &&
+    !(size >= 12 && !memcmp(source, "export class", 12));
   if (restricted && !jsx) {
     uint8_t *planned;
     bool failed;
@@ -885,7 +887,7 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   const bool runtime = jsx && jsx_pragma_supported(source, width, classic) && !contains(source, size, "_tmt", false);
   bool complete;
   if (restricted && (jsx ? runtime : contains(source, size, "enum", false))) {
-    output = tmt_lower_runtime(source, width, jsx, true, classic, false, &length, &complete, flags & emit_mapped ? &runs : NULL);
+    output = tmt_lower_runtime_ws(state ? state->workspace : NULL, source, width, jsx, true, classic, false, &length, &complete, flags & emit_mapped ? &runs : NULL);
     if (output) goto publish;
   }
   if (!jsx || !memchr(source, '<', size)) {

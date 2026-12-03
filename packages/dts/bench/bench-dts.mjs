@@ -125,9 +125,9 @@ try {
       const pulsecMemMs = await bench('@pulsec/dts emitDeclarationsSync (122 mem)', 5, () => {
         emitDeclarationsSync(fileContents);
       });
-      const oxcMs = await bench('oxc-transform isolatedDeclaration (122 mem)', 5, () => {
+      const oxcMs = await bench('oxc-transform isolatedDeclarationSync (122 mem)', 5, () => {
         for (const item of fileContents) {
-          oxc.isolatedDeclaration(item.file, item.source);
+          oxc.isolatedDeclarationSync(item.file, item.source);
         }
       });
       console.log(`Speedup vs oxc-transform (in-memory emit):  ${(oxcMs / pulsecMemMs).toFixed(2)}x`);

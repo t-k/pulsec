@@ -108,7 +108,15 @@ function defaultEngineForBackend(backend) {
 }
 
 function compile(input, options) {
-  const hasOpts = options !== undefined && options !== null && typeof options === 'object';
+  if (options === undefined) return compileCore(input, undefined, null);
+  const hasOpts = options !== null && typeof options === 'object';
+  if (hasOpts &&
+      options.fallback === undefined &&
+      options.certification === undefined &&
+      options.certify === undefined &&
+      options.details === undefined) {
+    return compileCore(input, options, null);
+  }
   let fallbackMode = 'auto';
   let certMode = 'none';
   let wantDetails = false;

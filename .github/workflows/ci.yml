@@ -73,6 +73,9 @@ jobs:
           package-manager-cache: false
       - run: npm install
       - run: npm test
+      - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts)
+        run: |
+          node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs
       - name: Typecheck public declarations (ESM & CJS)
         run: |
           ./node_modules/.bin/tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext index.d.ts index.d.cts dts.d.ts dts.d.cts

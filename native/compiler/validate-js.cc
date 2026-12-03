@@ -646,14 +646,16 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
     return;
   }
   v8::Local<v8::String> map_str;
-  if (lower_guard.lb.type_only || (out != lower_guard.lb.data && out_len < size)) {
+  const bool used_lower_buf = out != out_buf.data() && out != reinterpret_cast<const char *>(text);
+  if (lower_guard.lb.type_only || (!used_lower_buf && out_len < size)) {
     /* Type-only `.mts` module (`export {};\n`) has empty mappings. */
     map_str = v8::String::Empty(isolate);
+  } else if (used_lower_buf) {
+    /* Lowered output (enums, parameter properties, JSX) defers to emitTypeScript for full per-token source maps. */
+    return;
   } else {
     const uint32_t init_col = had_bom ? 1U : 0U;
-    const size_t map_len = (out == lower_guard.lb.data)
-      ? build_ascii_runs_map(text, size, out, out_len, lower_guard.lb.runs, lower_guard.lb.run_count, map_buf, init_col)
-      : build_ascii_projection_map(text, size, out, out_len, map_buf, init_col);
+    const size_t map_len = build_ascii_projection_map(text, size, out, out_len, map_buf, init_col);
     if (!v8::String::NewFromOneByte(isolate, reinterpret_cast<const uint8_t *>(map_buf.data()),
                                     v8::NewStringType::kNormal, static_cast<int>(map_len)).ToLocal(&map_str)) {
       return;
@@ -678,9 +680,19 @@ static void emit_fast_ts(const v8::FunctionCallbackInfo<v8::Value>& args)
   emit_fast_module_impl(args, false, false, false, 8192, 8 * 1024 * 1024);
 }
 
+static void emit_fast_ts_mapped(const v8::FunctionCallbackInfo<v8::Value>& args)
+{
+  emit_fast_module_impl(args, true, false, false, 8192, 8 * 1024 * 1024);
+}
+
 static void emit_fast_tsx(const v8::FunctionCallbackInfo<v8::Value>& args)
 {
   emit_fast_module_impl(args, false, false, true, 2048, 1048576);
+}
+
+static void emit_fast_tsx_mapped(const v8::FunctionCallbackInfo<v8::Value>& args)
+{
+  emit_fast_module_impl(args, true, false, true, 2048, 1048576);
 }
 #endif
 
@@ -713,9 +725,17 @@ NODE_MODULE_INIT()
   if (!v8::Function::New(context, emit_fast_ts).ToLocal(&fast_ts)) return;
   exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastTs"), fast_ts)
     .FromMaybe(false);
+  v8::Local<v8::Function> fast_ts_mapped;
+  if (!v8::Function::New(context, emit_fast_ts_mapped).ToLocal(&fast_ts_mapped)) return;
+  exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastTsMapped"), fast_ts_mapped)
+    .FromMaybe(false);
   v8::Local<v8::Function> fast_tsx;
   if (!v8::Function::New(context, emit_fast_tsx).ToLocal(&fast_tsx)) return;
   exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastTsx"), fast_tsx)
+    .FromMaybe(false);
+  v8::Local<v8::Function> fast_tsx_mapped;
+  if (!v8::Function::New(context, emit_fast_tsx_mapped).ToLocal(&fast_tsx_mapped)) return;
+  exports->Set(context, v8::String::NewFromUtf8Literal(isolate, "emitFastTsxMapped"), fast_tsx_mapped)
     .FromMaybe(false);
 #endif
 }
