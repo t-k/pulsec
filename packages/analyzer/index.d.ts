@@ -92,6 +92,7 @@ export interface ImportMetaInfo {
   usesDirname: boolean;
   usesFilename: boolean;
   usesHot: boolean;
+  hmrAccept?: { selfAccept: boolean; acceptedSpecifiers: string[] };
   entries: Array<{ property: string | null; start: number; end: number }>;
 }
 

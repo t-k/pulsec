@@ -297,6 +297,10 @@ static bool resolver_is_external(const bnd_resolver_t *r, const char *spec) {
   return false;
 }
 
+static inline bool buf_cstr(tmt_min_buf_t *b, const char *s) {
+  return s ? tmt_min_buf_append(b, (const uint8_t *)s, strlen(s)) : true;
+}
+
 static char *resolver_probe(const bnd_resolver_t *r, const char *base) {
   static const char *const EXTS[] = { ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" };
   size_t bl = strlen(base);
@@ -314,6 +318,16 @@ static char *resolver_probe(const bnd_resolver_t *r, const char *base) {
     }
   } else if (bl >= 4U && strcmp(base + bl - 4U, ".mjs") == 0) {
     static const char *const REMAPS[] = { ".mts", ".mjs" };
+    for (size_t i = 0; i < 2U; i++) {
+      char *cand = (char *)malloc(bl + 2U);
+      if (!cand) return NULL;
+      memcpy(cand, base, bl - 4U);
+      strcpy(cand + bl - 4U, REMAPS[i]);
+      if (resolver_file_exists(r, cand)) return cand;
+      free(cand);
+    }
+  } else if (bl >= 4U && strcmp(base + bl - 4U, ".cjs") == 0) {
+    static const char *const REMAPS[] = { ".cts", ".cjs" };
     for (size_t i = 0; i < 2U; i++) {
       char *cand = (char *)malloc(bl + 2U);
       if (!cand) return NULL;
@@ -442,6 +456,7 @@ static void run_parallel_range(uint32_t start, uint32_t end, uint32_t concurrenc
   HANDLE threads[16];
   for (uint32_t w = 1; w < nw; w++) {
     threads[w] = CreateThread(NULL, 0, par_worker_proc, &slices[w], 0, NULL);
+    if (!threads[w]) par_worker_proc(&slices[w]); /* Fallback synchronously on thread creation failure */
   }
   par_worker_proc(&slices[0]);
   for (uint32_t w = 1; w < nw; w++) {
@@ -663,16 +678,19 @@ static void run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       _mm->stmts[(sidx)].is_live = true;                                   \
       _mm->any_live = true;                                                \
       if (wlen >= wcap) {                                                  \
-        wcap *= 2U;                                                        \
-        work_item_t *_nw = (work_item_t *)realloc(wq, (size_t)wcap * sizeof(work_item_t)); \
-        if (_nw) wq = _nw;                                                 \
+        uint32_t _nwcap = wcap * 2U;                                       \
+        work_item_t *_nw = (_nwcap > wcap)                                 \
+          ? (work_item_t *)realloc(wq, (size_t)_nwcap * sizeof(work_item_t)) : NULL; \
+        if (_nw) { wq = _nw; wcap = _nwcap; }                              \
       }                                                                    \
       if (wlen < wcap) wq[wlen++] = (work_item_t){ (mid), (sidx) };        \
     }                                                                      \
   } while (0)
 
   /* 1. Propagate module-level side-effect evaluation along static edges (Astra Must Fix #4).
-   *    Even `export { unused } from './register.js'` marks `register.js` eval_live when sideEffects != false! */
+   *    Entry modules always evaluate their side-effecting statements even if package.json has sideEffects:false. */
+  uint8_t *is_entry_mod = (uint8_t *)calloc(g->mod_count, 1U);
+  for (uint32_t i = 0; i < entry_count; i++) if (is_entry_mod) is_entry_mod[entry_mods[i]] = 1U;
   uint32_t *mq = (uint32_t *)malloc((size_t)(g->mod_count + 1U) * sizeof(uint32_t));
   uint8_t *mseen = (uint8_t *)calloc(g->mod_count, 1U);
   uint32_t mq_len = 0;
@@ -684,14 +702,14 @@ static void run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     for (uint32_t qi = 0; qi < mq_len; qi++) {
       uint32_t mid = mq[qi];
       bnd_mod_t *m = &g->mods[mid];
-      if (m->side_effects || m->is_cjs) {
+      bool force_eval = (is_entry_mod && is_entry_mod[mid]) || m->side_effects || m->is_cjs;
+      if (force_eval) {
         m->eval_live = true;
         m->any_live = true;
         for (uint32_t s = 0; s < m->stmt_count; s++) {
-          if (m->stmts[s].has_side_effect) PUSH_STMT(mid, s);
+          if (m->stmts[s].has_side_effect || m->stmts[s].is_external_import) PUSH_STMT(mid, s);
         }
       }
-      /* Always follow static requests if this module has side effects or is an entry */
       for (uint32_t r = 0; r < m->req_count; r++) {
         bnd_req_t *rq = &m->reqs[r];
         if (rq->target_mod < 0) continue;
@@ -703,6 +721,7 @@ static void run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       }
     }
   }
+  free(is_entry_mod);
   free(mq);
   free(mseen);
 
@@ -867,14 +886,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     for (uint32_t e = 0; e < tmod->export_count; e++) {
       bnd_export_t *ex = &tmod->exports[e];
       if (ex->decl_idx < 0 || !tmod->decls[ex->decl_idx].canonical_name) continue;
-      if (!first) tmt_min_buf_append(&m->emitted, (const uint8_t *)", ", 2U);
+      if (!first) buf_cstr(&m->emitted, ", ");
       first = false;
-      char prop[256];
-      int pl = snprintf(prop, sizeof(prop), "get %s() { return %s; }",
-                        ex->exported_name, tmod->decls[ex->decl_idx].canonical_name);
-      tmt_min_buf_append(&m->emitted, (const uint8_t *)prop, (size_t)pl);
+      buf_cstr(&m->emitted, "get ");
+      buf_cstr(&m->emitted, ex->exported_name);
+      buf_cstr(&m->emitted, "() { return ");
+      buf_cstr(&m->emitted, tmod->decls[ex->decl_idx].canonical_name);
+      buf_cstr(&m->emitted, "; }");
     }
-    tmt_min_buf_append(&m->emitted, (const uint8_t *)" };\n", 4U);
+    buf_cstr(&m->emitted, " };\n");
   }
 
   /* Collect all byte patches for live statements */
@@ -883,7 +903,12 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   char **temp_strs = (char **)calloc(pcap, sizeof(char *));
   uint32_t pcount = 0;
   uint32_t tcount = 0;
-  if (!patches || !temp_strs) { free(patches); free(temp_strs); return; }
+  if (!patches || !temp_strs) {
+    free(patches);
+    free(temp_strs);
+    m->emit_failed = true;
+    return;
+  }
 
   /* 1. Declaration name renames (only when canonical_name differs from original name) */
   for (uint32_t d = 0; d < m->decl_count; d++) {
@@ -911,12 +936,14 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       } else if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {
         rep = g->mods[ib->origin_mod].decls[ib->origin_decl_sym].canonical_name;
       } else if (ib->origin_mod >= 0 && g->mods[ib->origin_mod].is_cjs) {
-        char buf[128];
-        if (ib->is_default) snprintf(buf, sizeof(buf), "__cjs_m%u_%u.default", mid, ib->req_idx);
-        else snprintf(buf, sizeof(buf), "__cjs_m%u_%u.%s", mid, ib->req_idx, ib->imported_name);
-        char *dup = bnd_strdup(buf);
-        temp_strs[tcount++] = dup;
-        rep = dup;
+        size_t need = 48U + strlen(ib->imported_name);
+        char *dup = (char *)malloc(need);
+        if (dup) {
+          if (ib->is_default) snprintf(dup, need, "__cjs_m%u_%u.default", mid, ib->req_idx);
+          else snprintf(dup, need, "__cjs_m%u_%u.%s", mid, ib->req_idx, ib->imported_name);
+          temp_strs[tcount++] = dup;
+          rep = dup;
+        }
       }
       if (rep && (strlen(rep) != rf->len || memcmp(m->js + rf->start, rep, rf->len) != 0)) {
         patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, rep, (rf->flags & BND_REF_SHORTHAND) != 0 };
@@ -954,7 +981,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   for (uint32_t s = 0; s < m->stmt_count; s++) {
     bnd_stmt_t *st = &m->stmts[s];
     if (!st->is_live) continue;
-    if (st->kind == BND_STMT_IMPORT || st->kind == BND_STMT_REEXPORT || st->kind == BND_STMT_EXPORT_LIST) {
+    if (st->kind == BND_STMT_IMPORT) {
+      /* Keep external imports intact in ESM output (Astra P1) */
+      if (st->is_external_import && g->opts->format == TMT_BND_FMT_ESM) {
+        tmt_min_buf_append(&m->emitted, m->js + st->start, st->end - st->start);
+        tmt_min_buf_push(&m->emitted, '\n');
+      }
+      continue;
+    }
+    if (st->kind == BND_STMT_REEXPORT || st->kind == BND_STMT_EXPORT_LIST) {
       continue;
     }
 
@@ -964,6 +999,23 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     } else if (st->kind == BND_STMT_EXPORT_DEFAULT) {
       if (st->is_default_fn_or_class) {
         cur = st->strip_prefix_end;
+      } else if (st->is_anon_default_fn) {
+        /* Hoistable named function declaration `function __default(...) {}` (Astra P1: no spurious TDZ!) */
+        const char *def_name = "__default";
+        for (uint32_t d = 0; d < m->decl_count; d++) {
+          if (m->decls[d].stmt_idx == s && m->decls[d].canonical_name) {
+            def_name = m->decls[d].canonical_name;
+            break;
+          }
+        }
+        /* Find `(` after `function` / `async function` */
+        uint32_t fn_pos = st->default_expr_start;
+        uint32_t lp = fn_pos;
+        while (lp < st->end && m->js[lp] != '(') lp++;
+        tmt_min_buf_append(&m->emitted, m->js + fn_pos, lp - fn_pos);
+        tmt_min_buf_push(&m->emitted, ' ');
+        buf_cstr(&m->emitted, def_name);
+        cur = lp;
       } else {
         /* Emit `let <canonical_default> = <expr>` to preserve TDZ! (Astra Must Fix #2) */
         const char *def_name = "__default";
@@ -973,9 +1025,9 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
             break;
           }
         }
-        char pfx[128];
-        int pl = snprintf(pfx, sizeof(pfx), "let %s = ", def_name);
-        tmt_min_buf_append(&m->emitted, (const uint8_t *)pfx, (size_t)pl);
+        buf_cstr(&m->emitted, "let ");
+        buf_cstr(&m->emitted, def_name);
+        buf_cstr(&m->emitted, " = ");
         cur = st->default_expr_start;
       }
     }
@@ -1003,6 +1055,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   for (uint32_t i = 0; i < tcount; i++) free(temp_strs[i]);
   free(temp_strs);
   free(patches);
+  if (m->emitted.oom) m->emit_failed = true;
 }
 
 /* -------------------------------------------------------------------------
@@ -1097,22 +1150,47 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     run_parallel_range(processed, batch_end, conc, stage1_load_and_parse_worker, &g);
 
     for (uint32_t mid = processed; mid < batch_end; mid++) {
-      bnd_mod_t *m = &g.mods[mid];
-      if (m->parse_failed) {
-        out->error_message = bnd_strdup(m->parse_error ? m->parse_error : "Module parse error");
+      if (g.mods[mid].parse_failed) {
+        out->error_message = bnd_strdup(g.mods[mid].parse_error ? g.mods[mid].parse_error : "Module parse error");
         free(entry_mods);
         graph_free(&g);
         return false;
       }
-      for (uint32_t r = 0; r < m->req_count; r++) {
-        bnd_req_t *rq = &m->reqs[r];
+      uint32_t rc = g.mods[mid].req_count;
+      for (uint32_t r = 0; r < rc; r++) {
+        /* Always re-index `g.mods[mid]` because `graph_intern_mod` may realloc `g.mods`! (Astra P0) */
+        const char *from_path = g.mods[mid].path;
+        const char *spec = g.mods[mid].reqs[r].specifier;
         bool is_ext = false;
-        char *resolved = resolver_resolve(&g.resolver, m->path, rq->specifier, &is_ext);
-        rq->is_external = is_ext;
+        char *resolved = resolver_resolve(&g.resolver, from_path, spec, &is_ext);
+        g.mods[mid].reqs[r].is_external = is_ext;
         if (resolved) {
           int32_t tmid = graph_intern_mod(&g, resolved);
           free(resolved);
-          rq->target_mod = tmid;
+          if (tmid < 0) {
+            out->error_message = bnd_strdup("Out of memory interning module");
+            free(entry_mods);
+            graph_free(&g);
+            return false;
+          }
+          g.mods[mid].reqs[r].target_mod = tmid;
+        } else if (is_ext) {
+          /* Mark matching import statement as external so emit preserves it */
+          uint32_t rstart = g.mods[mid].reqs[r].start;
+          for (uint32_t s = 0; s < g.mods[mid].stmt_count; s++) {
+            if (g.mods[mid].stmts[s].kind == BND_STMT_IMPORT && g.mods[mid].stmts[s].start == rstart) {
+              g.mods[mid].stmts[s].is_external_import = true;
+              break;
+            }
+          }
+        } else {
+          /* Unresolved non-external internal dependency -> link error (Astra P1) */
+          char err[512];
+          snprintf(err, sizeof(err), "Could not resolve '%s' from '%s'", spec, from_path);
+          out->error_message = bnd_strdup(err);
+          free(entry_mods);
+          graph_free(&g);
+          return false;
         }
       }
     }
@@ -1157,39 +1235,48 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   /* Stage 3: O(V+E) Tree Shaking */
   run_tree_shaking(&g, entry_mods, opts->entry_count, (opts->flags & TMT_BND_OPT_TREESHAKE) != 0);
 
-  /* Deterministic DFS post-order in original source request order (Astra Must Fix #2) */
+  /* Deterministic DFS post-order in original source request order (covering both entries and dynamic roots!) */
   uint32_t *exec_order = (uint32_t *)malloc((size_t)(g.mod_count + 1U) * sizeof(uint32_t));
   uint32_t exec_len = 0;
   uint8_t *dfs_state = (uint8_t *)calloc(g.mod_count, 1U);
   typedef struct { uint32_t mod_id; uint32_t req_pos; } dfs_frame_t;
   dfs_frame_t *stk = (dfs_frame_t *)malloc((size_t)(g.mod_count + 16U) * sizeof(dfs_frame_t));
   uint32_t sp = 0;
+  if (!exec_order || !dfs_state || !stk) {
+    free(exec_order); free(dfs_state); free(stk); free(entry_mods); graph_free(&g);
+    out->error_message = bnd_strdup("Out of memory");
+    return false;
+  }
 
-  for (uint32_t i = 0; i < opts->entry_count; i++) {
-    uint32_t em = entry_mods[i];
-    if (dfs_state[em]) continue;
-    dfs_state[em] = 1U;
-    stk[sp++] = (dfs_frame_t){ em, 0 };
-    while (sp > 0) {
-      dfs_frame_t *top = &stk[sp - 1U];
-      bnd_mod_t *m = &g.mods[top->mod_id];
-      bool pushed = false;
-      while (top->req_pos < m->req_count) {
-        bnd_req_t *rq = &m->reqs[top->req_pos++];
-        if (rq->target_mod < 0) continue;
-        if (rq->kind == BND_REQ_DYNAMIC_IMPORT && splitting) continue; /* separate chunk root */
-        uint32_t tm = (uint32_t)rq->target_mod;
-        if (!dfs_state[tm]) {
-          dfs_state[tm] = 1U;
-          stk[sp++] = (dfs_frame_t){ tm, 0 };
-          pushed = true;
-          break;
+  for (uint32_t pass = 0; pass < 2U; pass++) {
+    uint32_t limit = (pass == 0) ? opts->entry_count : g.mod_count;
+    for (uint32_t i = 0; i < limit; i++) {
+      uint32_t em = (pass == 0) ? entry_mods[i] : i;
+      if (pass == 1U && !g.mods[em].any_live) continue;
+      if (dfs_state[em]) continue;
+      dfs_state[em] = 1U;
+      stk[sp++] = (dfs_frame_t){ em, 0 };
+      while (sp > 0) {
+        dfs_frame_t *top = &stk[sp - 1U];
+        bnd_mod_t *m = &g.mods[top->mod_id];
+        bool pushed = false;
+        while (top->req_pos < m->req_count) {
+          bnd_req_t *rq = &m->reqs[top->req_pos++];
+          if (rq->target_mod < 0) continue;
+          if (rq->kind == BND_REQ_DYNAMIC_IMPORT) continue;
+          uint32_t tm = (uint32_t)rq->target_mod;
+          if (!dfs_state[tm]) {
+            dfs_state[tm] = 1U;
+            stk[sp++] = (dfs_frame_t){ tm, 0 };
+            pushed = true;
+            break;
+          }
         }
-      }
-      if (!pushed) {
-        dfs_state[top->mod_id] = 2U;
-        exec_order[exec_len++] = top->mod_id;
-        sp--;
+        if (!pushed) {
+          dfs_state[top->mod_id] = 2U;
+          exec_order[exec_len++] = top->mod_id;
+          sp--;
+        }
       }
     }
   }
@@ -1208,7 +1295,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
   chunk_plan_t *cplans = NULL;
   uint32_t cplan_count = 0;
-  int32_t *mod_to_chunk = (int32_t *)malloc((size_t)g.mod_count * sizeof(int32_t));
+  int32_t *mod_to_chunk = (int32_t *)malloc((size_t)(g.mod_count ? g.mod_count : 1U) * sizeof(int32_t));
+  if (!mod_to_chunk) {
+    free(exec_order); free(entry_mods); graph_free(&g);
+    out->error_message = bnd_strdup("Out of memory");
+    return false;
+  }
   for (uint32_t i = 0; i < g.mod_count; i++) mod_to_chunk[i] = -1;
 
   if (!splitting && opts->entry_count == 1U) {
@@ -1285,7 +1377,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     cplans = (chunk_plan_t *)calloc(g.mod_count + 1U, sizeof(chunk_plan_t));
     uint64_t *plan_masks = (uint64_t *)calloc((size_t)(g.mod_count + 1U) * words, sizeof(uint64_t));
 
-    /* First create chunks for each root */
+    /* First create chunks for each root with guaranteed unique file names (Astra P1) */
+    bnd_u64_set_t used_chunk_names = { NULL, 0, 0 };
     for (uint32_t r = 0; r < root_count; r++) {
       uint32_t rm = roots[r];
       uint32_t ci = cplan_count++;
@@ -1298,12 +1391,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       char fn[256];
       if (cplans[ci].is_entry) snprintf(fn, sizeof(fn), "%s.js", base);
       else snprintf(fn, sizeof(fn), "%s-%08x.js", base, (uint32_t)(bnd_fnv1a_cstr(g.mods[rm].path) & 0xFFFFFFFFU));
+      uint32_t dup_idx = 1U;
+      while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
+        snprintf(fn, sizeof(fn), "%s-%u.js", base, dup_idx++);
+      }
+      bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
       cplans[ci].file_name = bnd_strdup(fn);
       free(base);
     }
+    bnd_u64_set_free(&used_chunk_names);
 
-    /* Assign every live module in deterministic order */
-    for (uint32_t mid = 0; mid < g.mod_count; mid++) {
+    /* Assign every live module IN DETERMINISTIC EXECUTION ORDER (exec_order) so intra-chunk eval order is preserved! (Astra P1) */
+    for (uint32_t ei = 0; ei < exec_len; ei++) {
+      uint32_t mid = exec_order[ei];
       if (!g.mods[mid].any_live) continue;
       bool any_bit = false;
       for (uint32_t w = 0; w < words; w++) if (masks[(size_t)mid * words + w]) { any_bit = true; break; }
@@ -1381,6 +1481,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
 
+  /* Aggregate worker emit failures / OOM (Astra P1) */
+  for (uint32_t mid = 0; mid < g.mod_count; mid++) {
+    if (g.mods[mid].emit_failed || g.mods[mid].emitted.oom) {
+      for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
+      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+      out->error_message = bnd_strdup("Out of memory during parallel module emit");
+      return false;
+    }
+  }
+
   /* Stage 5c: Assemble Final Chunks (Cross-Chunk Imports/Exports, Format Wrappers, Inline Minify, SourceMap) */
   out->chunks = (tmt_bnd_chunk_t *)calloc(cplan_count, sizeof(tmt_bnd_chunk_t));
   out->chunk_count = cplan_count;
@@ -1405,24 +1515,31 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
     if (opts->format == TMT_BND_FMT_IIFE) {
       if (opts->global_name && opts->global_name[0]) {
-        char hdr[128];
-        int hl = snprintf(hdr, sizeof(hdr), "var %s = (() => {\n", opts->global_name);
-        tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
+        buf_cstr(&buf, "var ");
+        buf_cstr(&buf, opts->global_name);
+        buf_cstr(&buf, " = (() => {\n");
       } else {
-        tmt_min_buf_append(&buf, (const uint8_t *)"(() => {\n", 9U);
+        buf_cstr(&buf, "(() => {\n");
       }
     }
 
-    /* Cross-chunk imports (when splitting) */
+    /* Cross-chunk imports (including side-effect-only shared chunk imports! Astra P1) */
     if (splitting && cplan_count > 1U) {
       for (uint32_t oci = 0; oci < cplan_count; oci++) {
         if (oci == ci) continue;
-        /* Collect symbols from chunk `oci` referenced by modules in chunk `ci` */
         tmt_min_buf_t spec_list;
         tmt_min_buf_init(&spec_list);
         bnd_u64_set_t added = { NULL, 0, 0 };
+        bool has_static_edge = false;
         for (uint32_t i = 0; i < cp->mod_count; i++) {
           bnd_mod_t *m = &g.mods[cp->mods[i]];
+          for (uint32_t r = 0; r < m->req_count; r++) {
+            bnd_req_t *rq = &m->reqs[r];
+            if ((rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT) &&
+                rq->target_mod >= 0 && mod_to_chunk[rq->target_mod] == (int32_t)oci) {
+              has_static_edge = true;
+            }
+          }
           for (uint32_t ii = 0; ii < m->import_count; ii++) {
             bnd_import_binding_t *ib = &m->imports[ii];
             if (ib->origin_mod < 0 || ib->origin_decl_sym < 0) continue;
@@ -1432,16 +1549,20 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             uint64_t chash = bnd_fnv1a_cstr(cn);
             if (bnd_u64_set_has(&added, chash)) continue;
             bnd_u64_set_add(&added, chash);
-            if (spec_list.len > 0) tmt_min_buf_append(&spec_list, (const uint8_t *)", ", 2U);
-            tmt_min_buf_append(&spec_list, (const uint8_t *)cn, strlen(cn));
+            if (spec_list.len > 0) buf_cstr(&spec_list, ", ");
+            buf_cstr(&spec_list, cn);
           }
         }
         if (spec_list.len > 0) {
-          tmt_min_buf_append(&buf, (const uint8_t *)"import { ", 9U);
+          buf_cstr(&buf, "import { ");
           tmt_min_buf_append(&buf, spec_list.data, spec_list.len);
-          tmt_min_buf_append(&buf, (const uint8_t *)" } from './", 11U);
-          tmt_min_buf_append(&buf, (const uint8_t *)cplans[oci].file_name, strlen(cplans[oci].file_name));
-          tmt_min_buf_append(&buf, (const uint8_t *)"';\n", 3U);
+          buf_cstr(&buf, " } from './");
+          buf_cstr(&buf, cplans[oci].file_name);
+          buf_cstr(&buf, "';\n");
+        } else if (has_static_edge) {
+          buf_cstr(&buf, "import './");
+          buf_cstr(&buf, cplans[oci].file_name);
+          buf_cstr(&buf, "';\n");
         }
         bnd_u64_set_free(&added);
         tmt_min_buf_free(&spec_list);
@@ -1460,59 +1581,89 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
 
-    /* Entry / Shared Chunk Exports */
+    /* Entry / Shared Chunk Exports (including `export * from` forwarded names! Astra P1 + P0 buf_cstr) */
     if (cp->entry_mod >= 0 && !g.mods[cp->entry_mod].is_cjs) {
       bnd_mod_t *em = &g.mods[cp->entry_mod];
       uint8_t *ev = (uint8_t *)calloc(g.mod_count, 1U);
-      if (opts->format == TMT_BND_FMT_ESM) {
-        tmt_min_buf_t elist;
-        tmt_min_buf_init(&elist);
+      bnd_u64_set_t emitted_exps = { NULL, 0, 0 };
+
+      /* Collect direct exports + `export *` forwarded named exports */
+      typedef struct { const char *exp_name; const char *canon; } exp_pair_t;
+      uint32_t ep_cap = em->export_count + 32U;
+      exp_pair_t *epairs = (exp_pair_t *)malloc((size_t)ep_cap * sizeof(exp_pair_t));
+      uint32_t ep_count = 0;
+
+      if (epairs) {
         for (uint32_t e = 0; e < em->export_count; e++) {
-          export_target_t t = resolve_export_rec(&g, (uint32_t)cp->entry_mod, em->exports[e].exported_name, ev, 0);
+          const char *ename = em->exports[e].exported_name;
+          if (bnd_u64_set_has(&emitted_exps, bnd_fnv1a_cstr(ename))) continue;
+          export_target_t t = resolve_export_rec(&g, (uint32_t)cp->entry_mod, ename, ev, 0);
           if (!t.found || t.mod_id < 0 || t.decl_idx < 0) continue;
           const char *cn = g.mods[t.mod_id].decls[t.decl_idx].canonical_name;
           if (!cn) continue;
-          if (elist.len > 0) tmt_min_buf_append(&elist, (const uint8_t *)", ", 2U);
-          if (strcmp(cn, em->exports[e].exported_name) == 0) {
-            tmt_min_buf_append(&elist, (const uint8_t *)cn, strlen(cn));
-          } else {
-            char pair[256];
-            int pl = snprintf(pair, sizeof(pair), "%s as %s", cn, em->exports[e].exported_name);
-            tmt_min_buf_append(&elist, (const uint8_t *)pair, (size_t)pl);
+          bnd_u64_set_add(&emitted_exps, bnd_fnv1a_cstr(ename));
+          if (ep_count >= ep_cap) {
+            ep_cap *= 2U;
+            exp_pair_t *np = (exp_pair_t *)realloc(epairs, (size_t)ep_cap * sizeof(exp_pair_t));
+            if (np) epairs = np;
+          }
+          if (ep_count < ep_cap) epairs[ep_count++] = (exp_pair_t){ ename, cn };
+        }
+        /* Forwarded `export * from '...'` named exports (never `default`) */
+        for (uint32_t r = 0; r < em->req_count; r++) {
+          if (!em->reqs[r].is_star_reexport || em->reqs[r].target_mod < 0) continue;
+          uint32_t tm = (uint32_t)em->reqs[r].target_mod;
+          for (uint32_t e = 0; e < g.mods[tm].export_count; e++) {
+            if (g.mods[tm].exports[e].is_default) continue;
+            const char *ename = g.mods[tm].exports[e].exported_name;
+            if (bnd_u64_set_has(&emitted_exps, bnd_fnv1a_cstr(ename))) continue;
+            export_target_t t = resolve_export_rec(&g, tm, ename, ev, 0);
+            if (!t.found || t.mod_id < 0 || t.decl_idx < 0) continue;
+            const char *cn = g.mods[t.mod_id].decls[t.decl_idx].canonical_name;
+            if (!cn) continue;
+            bnd_u64_set_add(&emitted_exps, bnd_fnv1a_cstr(ename));
+            if (ep_count >= ep_cap) {
+              ep_cap *= 2U;
+              exp_pair_t *np = (exp_pair_t *)realloc(epairs, (size_t)ep_cap * sizeof(exp_pair_t));
+              if (np) epairs = np;
+            }
+            if (ep_count < ep_cap) epairs[ep_count++] = (exp_pair_t){ ename, cn };
           }
         }
-        if (elist.len > 0) {
-          tmt_min_buf_append(&buf, (const uint8_t *)"export { ", 9U);
-          tmt_min_buf_append(&buf, elist.data, elist.len);
-          tmt_min_buf_append(&buf, (const uint8_t *)" };\n", 4U);
-        }
-        tmt_min_buf_free(&elist);
-      } else if (opts->format == TMT_BND_FMT_CJS) {
-        for (uint32_t e = 0; e < em->export_count; e++) {
-          export_target_t t = resolve_export_rec(&g, (uint32_t)cp->entry_mod, em->exports[e].exported_name, ev, 0);
-          if (!t.found || t.mod_id < 0 || t.decl_idx < 0) continue;
-          const char *cn = g.mods[t.mod_id].decls[t.decl_idx].canonical_name;
-          if (!cn) continue;
-          char line[256];
-          int ll = snprintf(line, sizeof(line), "exports.%s = %s;\n", em->exports[e].exported_name, cn);
-          tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
-        }
-      } else if (opts->format == TMT_BND_FMT_IIFE && opts->global_name && opts->global_name[0]) {
-        tmt_min_buf_append(&buf, (const uint8_t *)"return { ", 9U);
-        bool first = true;
-        for (uint32_t e = 0; e < em->export_count; e++) {
-          export_target_t t = resolve_export_rec(&g, (uint32_t)cp->entry_mod, em->exports[e].exported_name, ev, 0);
-          if (!t.found || t.mod_id < 0 || t.decl_idx < 0) continue;
-          const char *cn = g.mods[t.mod_id].decls[t.decl_idx].canonical_name;
-          if (!cn) continue;
-          if (!first) tmt_min_buf_append(&buf, (const uint8_t *)", ", 2U);
-          first = false;
-          char pair[256];
-          int pl = snprintf(pair, sizeof(pair), "%s: %s", em->exports[e].exported_name, cn);
-          tmt_min_buf_append(&buf, (const uint8_t *)pair, (size_t)pl);
-        }
-        tmt_min_buf_append(&buf, (const uint8_t *)" };\n", 4U);
       }
+
+      if (opts->format == TMT_BND_FMT_ESM && ep_count > 0) {
+        buf_cstr(&buf, "export { ");
+        for (uint32_t i = 0; i < ep_count; i++) {
+          if (i > 0) buf_cstr(&buf, ", ");
+          buf_cstr(&buf, epairs[i].canon);
+          if (strcmp(epairs[i].canon, epairs[i].exp_name) != 0) {
+            buf_cstr(&buf, " as ");
+            buf_cstr(&buf, epairs[i].exp_name);
+          }
+        }
+        buf_cstr(&buf, " };\n");
+      } else if (opts->format == TMT_BND_FMT_CJS && ep_count > 0) {
+        for (uint32_t i = 0; i < ep_count; i++) {
+          /* Live getter for CJS export so reassigned ESM `export let` stays live! (Astra P1) */
+          buf_cstr(&buf, "Object.defineProperty(exports, '");
+          buf_cstr(&buf, epairs[i].exp_name);
+          buf_cstr(&buf, "', { enumerable: true, get: () => ");
+          buf_cstr(&buf, epairs[i].canon);
+          buf_cstr(&buf, " });\n");
+        }
+      } else if (opts->format == TMT_BND_FMT_IIFE && opts->global_name && opts->global_name[0] && ep_count > 0) {
+        buf_cstr(&buf, "return { ");
+        for (uint32_t i = 0; i < ep_count; i++) {
+          if (i > 0) buf_cstr(&buf, ", ");
+          buf_cstr(&buf, epairs[i].exp_name);
+          buf_cstr(&buf, ": ");
+          buf_cstr(&buf, epairs[i].canon);
+        }
+        buf_cstr(&buf, " };\n");
+      }
+      free(epairs);
+      bnd_u64_set_free(&emitted_exps);
       free(ev);
     } else if (cp->entry_mod >= 0 && g.mods[cp->entry_mod].is_cjs) {
       char line[96];

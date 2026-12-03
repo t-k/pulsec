@@ -1094,6 +1094,7 @@ class DependencyGraph {
     const boundaries = new Map(); // boundaryFile -> Set<acceptedTarget>
     const affectedModules = new Set();
     const unacceptedPaths = [];
+    let hasUnaccepted = false;
     const parentInWalk = new Map(); // node -> predecessor toward changed root (for path reconstruction)
     const visited = new Set();
 
@@ -1139,6 +1140,7 @@ class DependencyGraph {
       }
 
       if (entrySet.has(cur)) {
+        hasUnaccepted = true;
         if (unacceptedPaths.length < maxUnacceptedPaths) {
           unacceptedPaths.push(reconstructPath(cur));
         }
@@ -1174,7 +1176,7 @@ class DependencyGraph {
       }
     }
 
-    if (unacceptedPaths.length > 0) {
+    if (hasUnaccepted) {
       return {
         type: 'full-reload',
         boundaries: [],

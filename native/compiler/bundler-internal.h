@@ -64,7 +64,11 @@ static inline uint32_t bnd_bitset_words(uint32_t root_count)
 
 static inline bool bnd_u64_set_grow(bnd_u64_set_t *s) {
   if (s->cap > 0x40000000U) return false;
+#if BND_SET_INIT_CAP != 64U
   uint32_t ncap = (s->cap == 0) ? BND_SET_INIT_CAP : (s->cap * 2U);
+#else
+  uint32_t ncap = bnd_next_ht_cap(s->cap);
+#endif
   if ((size_t)ncap > SIZE_MAX / sizeof(uint64_t)) return false;
   uint64_t *nk = (uint64_t *)calloc(ncap, sizeof(uint64_t));
   if (!nk) return false;
@@ -201,6 +205,8 @@ typedef struct {
   uint32_t default_expr_start; /* for `export default <expr>`, start of `<expr>` */
   bool has_side_effect;
   bool is_default_fn_or_class;
+  bool is_anon_default_fn; /* `export default function() {}` -> hoistable named function */
+  bool is_external_import; /* `import ... from 'external'` -> keep in output */
   bool is_live;            /* marked by Tree Shaking (Stage 3) */
   /* Indices of top-level identifiers referenced by this statement (for DCE propagation): */
   uint32_t *ref_decls;     /* local decl indices referenced */
@@ -270,6 +276,7 @@ typedef struct {
 
   /* Emitted module bytes (populated in parallel in Stage 5) */
   tmt_min_buf_t emitted;
+  bool emit_failed;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
 } bnd_mod_t;
 

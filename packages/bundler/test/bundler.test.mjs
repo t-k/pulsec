@@ -217,3 +217,73 @@ test('Code Splitting: multi-entry shared chunk, dynamic import chunk, and non-ES
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Astra P3 R1: export * exposes named exports, external imports preserved, unresolved internal fails', async () => {
+  const res = bundle({
+    entry: 'entry.js',
+    files: {
+      'entry.js': "import { sep } from 'node:path';\nexport * from './lib.js';\nexport const p = sep;\n",
+      'lib.js': 'export const a = 10, b = 20;\n',
+    },
+  });
+  const mod = await evalEsm(res.code);
+  assert.equal(mod.a, 10);
+  assert.equal(mod.b, 20);
+  assert.equal(mod.p, path.sep);
+
+  assert.throws(() => {
+    bundle({
+      entry: 'entry.js',
+      files: { 'entry.js': "import { x } from './missing.js';\nexport const out = x;\n" },
+    });
+  }, /Could not resolve '\.\/missing\.js'/);
+});
+
+test('Astra P3 R1: semicolon-less import, default param ref, anonymous default fn hoisting, CJS live getter', async () => {
+  const res = bundle({
+    entry: 'entry.js',
+    files: {
+      'dep.js': 'export const base = 40;\n',
+      'fn.js': 'export default function(n) { return n + 2; }\n',
+      'entry.js': [
+        "import { base } from './dep.js'",
+        "import addTwo from './fn.js'",
+        'export function f(v = base) { return addTwo(v); }',
+        'export let counter = 0;',
+        'export function inc() { counter++; }',
+      ].join('\n'),
+    },
+  });
+  const mod = await evalEsm(res.code);
+  assert.equal(mod.f(), 42);
+
+  // CJS live getter test
+  const cjsRes = bundle({
+    entry: 'entry.js',
+    format: 'cjs',
+    files: {
+      'entry.js': 'export let n = 1;\nexport function bump() { n += 10; }\n',
+    },
+  });
+  const cjsMod = evalCjs(cjsRes.code);
+  assert.equal(cjsMod.n, 1);
+  cjsMod.bump();
+  assert.equal(cjsMod.n, 11);
+});
+
+test('Astra P3 R1: duplicate entry basenames get unique output fileNames and sideEffects:false entry keeps own side effects', async () => {
+  const res = bundle({
+    entries: ['a/index.js', 'b/index.js'],
+    splitting: true,
+    files: {
+      'package.json': JSON.stringify({ sideEffects: false }),
+      'a/index.js': 'globalThis.__aRan = true; export const a = 1;\n',
+      'b/index.js': 'export const b = 2;\n',
+    },
+  });
+  const names = res.chunks.map(c => c.fileName);
+  assert.equal(new Set(names).size, names.length);
+  globalThis.__aRan = false;
+  await evalEsm(res.chunks.find(c => c.entryPoint === 'a/index.js').code);
+  assert.equal(globalThis.__aRan, true);
+});
