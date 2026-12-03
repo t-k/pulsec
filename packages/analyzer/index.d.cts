@@ -90,6 +90,7 @@ export interface ImportMetaInfo {
   usesResolve: boolean;
   usesDirname: boolean;
   usesFilename: boolean;
+  usesHot: boolean;
   entries: Array<{ property: string | null; start: number; end: number }>;
 }
 
@@ -153,11 +154,13 @@ export interface ResolverOptions {
   extensions?: string[];
   conditions?: string[];
   resolveNodeModules?: boolean;
+  runtimeOnly?: boolean;
 }
 
 export declare class FastModuleResolver {
   constructor(options?: ResolverOptions);
   resolve(fromFile: string, specifier: string, mode?: 'import' | 'require'): ResolveResult;
+  resolveSideEffects(filePath: string): boolean;
   invalidateDir(dirPath: string): void;
   clearCache(): void;
 }
@@ -178,12 +181,19 @@ export interface DependencyEdge {
   specifier: string;
   kind: 'import' | 'type-import' | 'reexport' | 'type-reexport' | 'dynamic-import' | 'require';
   isTypeOnly: boolean;
+  isResolve?: boolean;
   external: boolean;
   builtin: boolean;
   resolved: boolean;
   isStar?: boolean;
   namespaceAlias?: string | null;
   bindings?: ImportBinding[] | ReexportBinding[];
+  start?: number;
+}
+
+export interface HmrAcceptInfo {
+  selfAccept: boolean;
+  acceptedDeps: string[];
 }
 
 export interface ModuleNode {
@@ -191,6 +201,37 @@ export interface ModuleNode {
   analysis: ModuleAnalysis | null;
   edges: DependencyEdge[];
   error: string | null;
+  sideEffects?: boolean;
+  hmr?: HmrAcceptInfo;
+}
+
+export interface ChunkRootInfo {
+  file: string;
+  isEntry: boolean;
+}
+
+export interface ChunkGroupInfo {
+  mask: bigint;
+  modules: string[];
+  roots: string[];
+}
+
+export interface ChunkGroupsResult {
+  roots: ChunkRootInfo[];
+  groups: ChunkGroupInfo[];
+  moduleMasks: Map<string, bigint>;
+}
+
+export interface HmrBoundaryInfo {
+  file: string;
+  acceptedTargets: string[];
+}
+
+export interface HmrUpdatePlan {
+  type: 'update' | 'full-reload';
+  boundaries: HmrBoundaryInfo[];
+  affectedModules: string[];
+  unacceptedPaths: string[][];
 }
 
 export interface UnusedExportInfo {
@@ -235,6 +276,11 @@ export declare class DependencyGraph {
     changedFiles: string | string[],
     opts?: { files?: Record<string, string | Uint8Array | null>; pruneOrphans?: boolean }
   ): this;
+  computeChunkGroups(entries?: string | string[]): ChunkGroupsResult;
+  computeHmrUpdate(
+    changedFiles: string | string[],
+    opts?: { acceptMap?: Record<string, HmrAcceptInfo> }
+  ): HmrUpdatePlan;
   toJSON(): { entries: string[]; nodes: Record<string, unknown> };
 }
 

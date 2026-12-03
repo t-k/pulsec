@@ -90,42 +90,57 @@ function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
   const includeRequires = options.includeRequires !== false;
   const edges = [];
 
+  // Preserve original source order across static imports and re-exports (ECMAScript evaluation order).
+  const staticReqs = [];
   for (let i = 0; i < analysis.imports.length; i++) {
-    const imp = analysis.imports[i];
-    const isType = imp.kind === 'type';
-    if (isType && !includeTypeOnly) continue;
-    const res = resolver.resolve(fromFile, imp.specifier);
-    edges.push({
-      from: fromFile,
-      to: res.path,
-      specifier: imp.specifier,
-      kind: isType ? 'type-import' : 'import',
-      isTypeOnly: isType,
-      external: res.external,
-      builtin: res.builtin,
-      resolved: res.path !== null,
-      bindings: imp.bindings,
-    });
+    staticReqs.push({ isReexport: false, item: analysis.imports[i] });
+  }
+  for (let i = 0; i < analysis.reexports.length; i++) {
+    staticReqs.push({ isReexport: true, item: analysis.reexports[i] });
+  }
+  if (staticReqs.length > 1) {
+    staticReqs.sort((a, b) => a.item.start - b.item.start);
   }
 
-  for (let i = 0; i < analysis.reexports.length; i++) {
-    const re = analysis.reexports[i];
-    const isType = re.kind === 'type';
-    if (isType && !includeTypeOnly) continue;
-    const res = resolver.resolve(fromFile, re.specifier);
-    edges.push({
-      from: fromFile,
-      to: res.path,
-      specifier: re.specifier,
-      kind: isType ? 'type-reexport' : 'reexport',
-      isTypeOnly: isType,
-      external: res.external,
-      builtin: res.builtin,
-      resolved: res.path !== null,
-      isStar: re.isStar,
-      namespaceAlias: re.namespaceAlias,
-      bindings: re.bindings,
-    });
+  for (let i = 0; i < staticReqs.length; i++) {
+    const req = staticReqs[i];
+    if (!req.isReexport) {
+      const imp = req.item;
+      const isType = imp.kind === 'type';
+      if (isType && !includeTypeOnly) continue;
+      const res = resolver.resolve(fromFile, imp.specifier);
+      edges.push({
+        from: fromFile,
+        to: res.path,
+        specifier: imp.specifier,
+        kind: isType ? 'type-import' : 'import',
+        isTypeOnly: isType,
+        external: res.external,
+        builtin: res.builtin,
+        resolved: res.path !== null,
+        bindings: imp.bindings,
+        start: imp.start,
+      });
+    } else {
+      const re = req.item;
+      const isType = re.kind === 'type';
+      if (isType && !includeTypeOnly) continue;
+      const res = resolver.resolve(fromFile, re.specifier);
+      edges.push({
+        from: fromFile,
+        to: res.path,
+        specifier: re.specifier,
+        kind: isType ? 'type-reexport' : 'reexport',
+        isTypeOnly: isType,
+        external: res.external,
+        builtin: res.builtin,
+        resolved: res.path !== null,
+        isStar: re.isStar,
+        namespaceAlias: re.namespaceAlias,
+        bindings: re.bindings,
+        start: re.start,
+      });
+    }
   }
 
   if (includeDynamic) {
@@ -142,6 +157,7 @@ function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
         external: res.external,
         builtin: res.builtin,
         resolved: res.path !== null,
+        start: dyn.start,
       });
     }
   }
@@ -157,14 +173,57 @@ function extractEdgesFromAnalysis(fromFile, analysis, resolver, options) {
         specifier: req.specifier,
         kind: 'require',
         isTypeOnly: false,
+        isResolve: Boolean(req.isResolve),
         external: res.external,
         builtin: res.builtin,
         resolved: res.path !== null,
+        start: req.start,
       });
     }
   }
 
   return edges;
+}
+
+/**
+ * Extract `import.meta.hot.accept(...)` declarations from module source for HMR boundary detection.
+ * Returns `{ selfAccept: boolean, acceptedDeps: string[] }`.
+ */
+function parseHmrAcceptInfo(source, fromFile, resolver) {
+  const info = { selfAccept: false, acceptedDeps: [] };
+  if (!source) return info;
+  const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+  const re = /import\s*\.\s*meta\s*\.\s*hot\s*\.\s*accept\s*\(([^)]*)\)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const args = m[1].trim();
+    if (!args) {
+      info.selfAccept = true;
+      continue;
+    }
+    if (args[0] === '\'' || args[0] === '"') {
+      const sm = args.match(/^(['"])((?:\\.|(?!\1).)*)\1/);
+      if (sm) {
+        const res = resolver.resolve(fromFile, sm[2]);
+        if (res.path) info.acceptedDeps.push(res.path);
+      }
+    } else if (args[0] === '[') {
+      const endArr = args.indexOf(']');
+      if (endArr > 0) {
+        const inner = args.slice(1, endArr);
+        const itemRe = /(['"])((?:\\.|(?!\1).)*)\1/g;
+        let im;
+        while ((im = itemRe.exec(inner)) !== null) {
+          const res = resolver.resolve(fromFile, im[2]);
+          if (res.path) info.acceptedDeps.push(res.path);
+        }
+      }
+    } else {
+      // `import.meta.hot.accept((newMod) => ...)` -> self-accepting
+      info.selfAccept = true;
+    }
+  }
+  return info;
 }
 
 class DependencyGraph {
@@ -695,9 +754,212 @@ class DependencyGraph {
     const edges = analysis
       ? extractEdgesFromAnalysis(file, analysis, this.resolver, this.options)
       : [];
+    const sideEffects = this.resolver && typeof this.resolver.resolveSideEffects === 'function'
+      ? this.resolver.resolveSideEffects(file)
+      : true;
+    const hmr = analysis && analysis.importMeta && analysis.importMeta.usesHot
+      ? parseHmrAcceptInfo(source, file, this.resolver)
+      : { selfAccept: false, acceptedDeps: [] };
 
-    this.nodes.set(file, { file, analysis, edges, error });
+    this.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
     this._addReverseEdges(file, edges);
+  }
+
+  /**
+   * Compute chunk roots (static entries + reachable dynamic import targets) and BigInt reachability masks.
+   */
+  computeChunkGroups(entries) {
+    const rawEntries = entries
+      ? (Array.isArray(entries) ? entries : [entries])
+      : this.entries;
+    const normEntries = rawEntries.map(e =>
+      this.fileMap ? normalizeVirtualPath(e) : toPosix(path.resolve(e))
+    );
+
+    const roots = [];
+    const rootSet = new Set();
+    for (let i = 0; i < normEntries.length; i++) {
+      const e = normEntries[i];
+      if (this.nodes.has(e) && !rootSet.has(e)) {
+        rootSet.add(e);
+        roots.push({ file: e, isEntry: true });
+      }
+    }
+
+    // Discover all reachable dynamic import targets in deterministic order.
+    const seen = new Set();
+    const queue = normEntries.slice();
+    for (let qi = 0; qi < queue.length; qi++) {
+      const cur = queue[qi];
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const node = this.nodes.get(cur);
+      if (!node) continue;
+      for (let i = 0; i < node.edges.length; i++) {
+        const edge = node.edges[i];
+        if (!edge.to || edge.isTypeOnly || edge.isResolve) continue;
+        if (edge.kind === 'dynamic-import') {
+          if (this.nodes.has(edge.to) && !rootSet.has(edge.to)) {
+            rootSet.add(edge.to);
+            roots.push({ file: edge.to, isEntry: false });
+          }
+        }
+        if (!seen.has(edge.to)) queue.push(edge.to);
+      }
+    }
+
+    // Propagate BigInt reachability masks along static edges only.
+    const moduleMasks = new Map();
+    for (let r = 0; r < roots.length; r++) {
+      const bit = 1n << BigInt(r);
+      const stack = [roots[r].file];
+      const visited = new Set();
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        moduleMasks.set(cur, (moduleMasks.get(cur) || 0n) | bit);
+        const node = this.nodes.get(cur);
+        if (!node) continue;
+        for (let i = node.edges.length - 1; i >= 0; i--) {
+          const edge = node.edges[i];
+          if (!edge.to || edge.isTypeOnly || edge.isResolve || edge.kind === 'dynamic-import') continue;
+          if (!visited.has(edge.to)) stack.push(edge.to);
+        }
+      }
+    }
+
+    // Group modules by identical reachability mask.
+    const groupMap = new Map();
+    for (const [file, mask] of moduleMasks.entries()) {
+      let g = groupMap.get(mask);
+      if (!g) {
+        g = { mask, modules: [], roots: [] };
+        groupMap.set(mask, g);
+      }
+      g.modules.push(file);
+    }
+    for (let r = 0; r < roots.length; r++) {
+      const rf = roots[r].file;
+      const mask = moduleMasks.get(rf);
+      if (mask !== undefined) {
+        const g = groupMap.get(mask);
+        if (g) g.roots.push(rf);
+      }
+    }
+
+    return {
+      roots,
+      groups: Array.from(groupMap.values()),
+      moduleMasks,
+    };
+  }
+
+  /**
+   * All-paths HMR boundary propagation from changed modules back to entries.
+   * If ANY reverse dependency path reaches an entry without passing through an accepting boundary,
+   * returns `{ type: 'full-reload', boundaries: [], affectedModules, unacceptedPaths }`.
+   */
+  computeHmrUpdate(changedFiles, opts = {}) {
+    const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
+    const normalized = list.map(f =>
+      this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))
+    );
+    const entrySet = new Set(this.entries);
+    const acceptMap = opts.acceptMap || null;
+
+    const getHmr = (file) => {
+      if (acceptMap && Object.prototype.hasOwnProperty.call(acceptMap, file)) {
+        return acceptMap[file];
+      }
+      const node = this.nodes.get(file);
+      return (node && node.hmr) ? node.hmr : { selfAccept: false, acceptedDeps: [] };
+    };
+
+    const boundaries = new Map(); // boundaryFile -> Set<acceptedTarget>
+    const affectedModules = new Set();
+    const unacceptedPaths = [];
+
+    const walkUp = (cur, pathStack, visiting) => {
+      affectedModules.add(cur);
+      const hmr = getHmr(cur);
+      if (hmr.selfAccept) {
+        let s = boundaries.get(cur);
+        if (!s) {
+          s = new Set();
+          boundaries.set(cur, s);
+        }
+        s.add(cur);
+        return;
+      }
+
+      const rev = this.reverseEdges.get(cur);
+      let hasRuntimeImporter = false;
+      if (rev && rev.size > 0) {
+        for (const importer of rev) {
+          const impNode = this.nodes.get(importer);
+          if (!impNode) continue;
+          const isRuntimeEdge = impNode.edges.some(
+            e => e.to === cur && !e.isTypeOnly && !e.isResolve
+          );
+          if (!isRuntimeEdge) continue;
+          hasRuntimeImporter = true;
+
+          const impHmr = getHmr(importer);
+          if (impHmr.acceptedDeps && impHmr.acceptedDeps.includes(cur)) {
+            let s = boundaries.get(importer);
+            if (!s) {
+              s = new Set();
+              boundaries.set(importer, s);
+            }
+            s.add(cur);
+            affectedModules.add(importer);
+            continue;
+          }
+
+          if (visiting.has(importer)) {
+            // Cycle without an accept boundary -> conservatively requires full reload.
+            unacceptedPaths.push([...pathStack, importer]);
+            continue;
+          }
+          visiting.add(importer);
+          pathStack.push(importer);
+          walkUp(importer, pathStack, visiting);
+          pathStack.pop();
+          visiting.delete(importer);
+        }
+      }
+
+      if (!hasRuntimeImporter || entrySet.has(cur)) {
+        unacceptedPaths.push([...pathStack]);
+      }
+    };
+
+    for (let i = 0; i < normalized.length; i++) {
+      const f = normalized[i];
+      if (!this.nodes.has(f)) continue;
+      const visiting = new Set([f]);
+      walkUp(f, [f], visiting);
+    }
+
+    if (unacceptedPaths.length > 0) {
+      return {
+        type: 'full-reload',
+        boundaries: [],
+        affectedModules: Array.from(affectedModules),
+        unacceptedPaths,
+      };
+    }
+
+    return {
+      type: 'update',
+      boundaries: Array.from(boundaries.entries()).map(([file, targets]) => ({
+        file,
+        acceptedTargets: Array.from(targets),
+      })),
+      affectedModules: Array.from(affectedModules),
+      unacceptedPaths: [],
+    };
   }
 
   toJSON() {
@@ -764,7 +1026,13 @@ function _discoverFrontier(graph, initialFrontier) {
         const edges = analysis
           ? extractEdgesFromAnalysis(file, analysis, graph.resolver, graph.options)
           : [];
-        graph.nodes.set(file, { file, analysis, edges, error });
+        const sideEffects = graph.resolver && typeof graph.resolver.resolveSideEffects === 'function'
+          ? graph.resolver.resolveSideEffects(file)
+          : true;
+        const hmr = analysis && analysis.importMeta && analysis.importMeta.usesHot
+          ? parseHmrAcceptInfo(src, file, graph.resolver)
+          : { selfAccept: false, acceptedDeps: [] };
+        graph.nodes.set(file, { file, analysis, edges, error, sideEffects, hmr });
         graph._addReverseEdges(file, edges);
         for (let e = 0; e < edges.length; e++) {
           const to = edges[e].to;
@@ -807,6 +1075,7 @@ function buildDependencyGraph(options = {}) {
     extensions: options.extensions,
     conditions: options.conditions,
     resolveNodeModules: options.resolveNodeModules,
+    runtimeOnly: options.runtimeOnly,
   });
 
   const graph = new DependencyGraph({

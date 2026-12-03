@@ -305,6 +305,7 @@ typedef struct {
   bool meta_resolve;
   bool meta_dirname;
   bool meta_filename;
+  bool meta_hot;
   bool has_top_import;
   bool in_type_stmt;
   bool in_export_var;
@@ -786,6 +787,9 @@ static void an_parse_import_meta(an_ctx_t *c, uint32_t start) {
       } else if (plen == 8U && memcmp(c->src + prop_s, "filename", 8U) == 0) {
         flags |= TMT_AN_FLAG_META_FILENAME;
         c->meta_filename = true;
+      } else if (plen == 3U && memcmp(c->src + prop_s, "hot", 3U) == 0) {
+        flags |= TMT_AN_FLAG_META_HOT;
+        c->meta_hot = true;
       }
     } else {
       c->pos = save;
@@ -2572,6 +2576,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   if (ctx.meta_resolve) mflags |= TMT_AN_MOD_META_RESOLVE;
   if (ctx.meta_dirname) mflags |= TMT_AN_MOD_META_DIRNAME;
   if (ctx.meta_filename) mflags |= TMT_AN_MOD_META_FILENAME;
+  if (ctx.meta_hot) mflags |= TMT_AN_MOD_META_HOT;
   if (ctx.has_top_import) mflags |= TMT_AN_MOD_HAS_TOP_LEVEL_IMPORT;
   out->module_flags = mflags;
 

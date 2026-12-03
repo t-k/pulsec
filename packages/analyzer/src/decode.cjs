@@ -318,6 +318,7 @@ function decodeRawAnalysis(raw, source) {
       usesResolve: (mflags & MOD_FLAG.META_RESOLVE) !== 0,
       usesDirname: (mflags & MOD_FLAG.META_DIRNAME) !== 0,
       usesFilename: (mflags & MOD_FLAG.META_FILENAME) !== 0,
+      usesHot: (mflags & MOD_FLAG.META_HOT) !== 0,
       entries: importMetaEntries,
     },
     moduleFormat,
