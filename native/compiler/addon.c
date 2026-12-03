@@ -4,6 +4,11 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -1280,6 +1285,67 @@ error:
 /* Extracts JS arrays (sources, tsxFlags) into tmt_dts_batch_item_t array on the main thread.
  * Pass 1 reads all JS elements first (in case getters run JS and detach/resize ArrayBuffers).
  * Pass 2 extracts raw pointers/lengths with zero JS execution so borrowed views stay valid. */
+/* Fused SIMD copy + pure-ASCII check: copies `len` bytes from `src` to `dst` at memcpy speed
+ * while testing whether every byte is < 0x80 (guarantees valid UTF-8 and zero U+2028/U+2029). */
+static bool copy_and_check_ascii(uint8_t *dst, const uint8_t *src, size_t len) {
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64))
+  uint8x16_t acc = vdupq_n_u8(0);
+  size_t i = 0;
+  for (; i + 64U <= len; i += 64U) {
+    const uint8x16_t v0 = vld1q_u8(src + i);
+    const uint8x16_t v1 = vld1q_u8(src + i + 16U);
+    const uint8x16_t v2 = vld1q_u8(src + i + 32U);
+    const uint8x16_t v3 = vld1q_u8(src + i + 48U);
+    vst1q_u8(dst + i, v0);
+    vst1q_u8(dst + i + 16U, v1);
+    vst1q_u8(dst + i + 32U, v2);
+    vst1q_u8(dst + i + 48U, v3);
+    acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
+  }
+  for (; i + 16U <= len; i += 16U) {
+    const uint8x16_t v = vld1q_u8(src + i);
+    vst1q_u8(dst + i, v);
+    acc = vorrq_u8(acc, v);
+  }
+  uint8_t tail_or = 0;
+  for (; i < len; i++) {
+    const uint8_t c = src[i];
+    dst[i] = c;
+    tail_or |= c;
+  }
+  return (vmaxvq_u8(acc) < 0x80U) && (tail_or < 0x80U);
+#elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
+  __m128i acc = _mm_setzero_si128();
+  size_t i = 0;
+  for (; i + 64U <= len; i += 64U) {
+    const __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+    const __m128i v1 = _mm_loadu_si128((const __m128i *)(src + i + 16U));
+    const __m128i v2 = _mm_loadu_si128((const __m128i *)(src + i + 32U));
+    const __m128i v3 = _mm_loadu_si128((const __m128i *)(src + i + 48U));
+    _mm_storeu_si128((__m128i *)(dst + i), v0);
+    _mm_storeu_si128((__m128i *)(dst + i + 16U), v1);
+    _mm_storeu_si128((__m128i *)(dst + i + 32U), v2);
+    _mm_storeu_si128((__m128i *)(dst + i + 48U), v3);
+    acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
+  }
+  for (; i + 16U <= len; i += 16U) {
+    const __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+    _mm_storeu_si128((__m128i *)(dst + i), v);
+    acc = _mm_or_si128(acc, v);
+  }
+  uint8_t tail_or = 0;
+  for (; i < len; i++) {
+    const uint8_t c = src[i];
+    dst[i] = c;
+    tail_or |= c;
+  }
+  return (_mm_movemask_epi8(acc) == 0) && (tail_or < 0x80U);
+#else
+  memcpy(dst, src, len);
+  return false;
+#endif
+}
+
 static bool ensure_arena_cap(uint8_t **arena_io, size_t *cap_io, size_t used, size_t add) {
   if (add > ((size_t)-1) - used) return false;
   const size_t need = used + add;
@@ -1417,12 +1483,13 @@ static bool extract_batch_items(
           items[i].owned_source = false;
         } else {
           if (!ensure_arena_cap(&arena, &arena_cap, arena_used, blen + 1U)) goto fail;
-          memcpy(arena + arena_used, bytes, blen);
+          const bool is_ascii = copy_and_check_ascii(arena + arena_used, (const uint8_t *)bytes, blen);
           arena[arena_used + blen] = '\0';
           offsets[i] = arena_used;
           in_arena[i] = 1U;
           items[i].size = (uint32_t)blen;
-          items[i].check_utf8 = true;
+          items[i].check_utf8 = !is_ascii;
+          items[i].prescanned_ascii = is_ascii;
           items[i].owned_source = false;
           arena_used += blen + 1U;
         }

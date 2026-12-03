@@ -18,6 +18,7 @@ typedef struct {
   uint32_t size;
   bool is_tsx;
   bool check_utf8;        /* true for raw Uint8Array/Buffer, false for JS strings already decoded by N-API. */
+  bool prescanned_ascii;  /* true when input was already verified pure ASCII (valid UTF-8, no U+2028/U+2029). */
   bool owned_source;      /* true when `source` must be freed by tmt_dts_batch_free_items(). */
   /* Outputs filled exclusively by the single claiming worker thread. */
   char *dts;              /* Heap-allocated `.d.ts` output (or NULL). */

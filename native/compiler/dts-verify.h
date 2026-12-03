@@ -282,6 +282,14 @@ static bool dv_next_slow(dv_t *p, uint32_t i, bool nl) {
         uint32_t j = i + 2U;
         bool closed = false;
         while (j + 1U < end) {
+#if !defined(TMT_SCALAR_SCANS) && !defined(CBMC) && defined(TMT_SIMD_SCAN_H) && \
+    ((defined(__aarch64__) || defined(_M_ARM64)) || (defined(__x86_64__) && defined(__SSE2__)))
+          if (j + 16U < end) {
+            const unsigned run = tmt_comment_run(src + j, nl);
+            j += run;
+            if (run == 16U) continue;
+          }
+#endif
           if (src[j] == '\n' || src[j] == '\r') nl = true;
           if (src[j] == '*' && src[j + 1U] == '/') { i = j + 2U; closed = true; break; }
           j++;
@@ -316,7 +324,11 @@ static bool dv_next_slow(dv_t *p, uint32_t i, bool nl) {
       const uint32_t dstart = i;
       while (i < end) {
         const uint8_t d = src[i];
-        if (d == '_') { i++; continue; }
+        if (d == '_') {
+          if (i == dstart || src[i - 1U] == '_') return false;
+          i++;
+          continue;
+        }
         if (base == 'x' || base == 'X') {
           if (!((d >= '0' && d <= '9') || (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F'))) break;
         } else if (base == 'b' || base == 'B') {
@@ -671,6 +683,14 @@ static inline bool dv_next(dv_t *p) {
   const uint8_t c = src[i];
   if (dv_is_id_start(c)) {
     const uint32_t start = i++;
+#if !defined(TMT_SCALAR_SCANS) && !defined(CBMC) && defined(TMT_SIMD_SCAN_H) && \
+    ((defined(__aarch64__) || defined(_M_ARM64)) || (defined(__x86_64__) && defined(__SSE2__)))
+    while (i + 16U <= end && dv_is_id_cont(src[i])) {
+      const unsigned run = tmt_ident_run(src + i);
+      i += run;
+      if (run < 16U) break;
+    }
+#endif
     while (i < end && dv_is_id_cont(src[i])) i++;
     if (i < end && (src[i] == '\\' || src[i] >= 0x80U)) return false;
     const uint8_t kw = dv_classify_kw(src + start, i - start);
@@ -708,6 +728,16 @@ static inline bool dv_is_binding_id(const dv_t *p) {
   if (p->tok.kind != DV_TOK_ID) return false;
   if (dv_kw_reserved[p->tok.kw]) return false;
   if (p->in_async && p->tok.kw == DV_KW_AWAIT) return false;
+  return true;
+}
+
+static inline bool dv_is_strict_binding_id(const dv_t *p) {
+  if (!dv_is_binding_id(p)) return false;
+  const uint32_t len = p->tok.end - p->tok.start;
+  if ((len == 4U && memcmp(p->src + p->tok.start, "eval", 4) == 0) ||
+      (len == 9U && memcmp(p->src + p->tok.start, "arguments", 9) == 0)) {
+    return false;
+  }
   return true;
 }
 
@@ -1038,7 +1068,7 @@ static bool dv_parse_type(dv_t *p, uint32_t depth) {
 
 static bool dv_parse_binding_pattern(dv_t *p, uint32_t depth) {
   if (depth > DV_MAX_DEPTH) return false;
-  if (dv_is_binding_id(p) || dv_is_kw(p, DV_KW_THIS)) {
+  if (dv_is_strict_binding_id(p) || dv_is_kw(p, DV_KW_THIS)) {
     return dv_next(p);
   }
   if (dv_is_punc(p, '[')) {
@@ -1080,7 +1110,7 @@ static bool dv_parse_binding_pattern(dv_t *p, uint32_t depth) {
         } else if (p->tok.kind == DV_TOK_STR || p->tok.kind == DV_TOK_NUM) {
           if (!dv_next(p) || !dv_is_punc(p, ':') || !dv_next(p) || !dv_parse_binding_pattern(p, depth + 1U)) return false;
         } else if (p->tok.kind == DV_TOK_ID) {
-          const bool ok_shorthand = dv_is_binding_id(p);
+          const bool ok_shorthand = dv_is_strict_binding_id(p);
           if (!dv_next(p)) return false;
           if (dv_is_punc(p, ':')) {
             if (!dv_next(p) || !dv_parse_binding_pattern(p, depth + 1U)) return false;

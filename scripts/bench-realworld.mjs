@@ -330,10 +330,10 @@ const mdLines = [
 if (dtsResults.length > 0) {
   mdLines.push(
     '### `isolatedDeclarations` `.d.ts` Emission (`emitDeclarations`)',
-    '| Suite | Files | Size (KB) | Native Hit | `pulsec` Sync (ms) | `pulsec` Async (ms) | `oxc` Sync (ms) | `oxc` Async (ms) | Ratio vs OXC |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Suite | Files | Size (KB) | Native Hit | `pulsec` Sync (ms) | `pulsec` Async (ms) | `oxc` Sync (ms) | `oxc` Async (ms) | Ratio vs OXC | Async Ratio vs OXC |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...dtsResults.map(r =>
-      `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecSyncMs ?? '-'}** | **${r.pulsecAsyncMs ?? '-'}** | ${r.oxcSyncMs ?? '-'} | ${r.oxcAsyncMs ?? '-'} | ${r.ratioVsOxc !== null ? `**${r.ratioVsOxc}x**` : '-'} |`,
+      `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecSyncMs ?? '-'}** | **${r.pulsecAsyncMs ?? '-'}** | ${r.oxcSyncMs ?? '-'} | ${r.oxcAsyncMs ?? '-'} | ${r.ratioVsOxc !== null ? `**${r.ratioVsOxc}x**` : '-'} | ${r.asyncRatioVsOxc !== null ? `**${r.asyncRatioVsOxc}x**` : '-'} |`,
     ),
     '',
   );

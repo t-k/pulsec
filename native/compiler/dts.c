@@ -351,7 +351,10 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
       for (uint32_t k = 0; k < 16U; k++) {
         const uint8_t c = src[i + k];
         if (c == 0xe2U && i + k + 2U < size && src[i + k + 1U] == 0x80U &&
-            (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) return false;
+            (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) {
+          *is_ascii_out = false;
+          return false;
+        }
       }
     }
   }
@@ -360,7 +363,10 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     const uint8_t c = src[i];
     if (c >= 0x80U) ascii = false;
     if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) return false;
+        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
+      *is_ascii_out = false;
+      return false;
+    }
   }
   *is_ascii_out = ascii;
   return true;
@@ -393,7 +399,10 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
       for (uint32_t k = 0; k < 16U; k++) {
         const uint8_t c = src[i + k];
         if (c == 0xe2U && i + k + 2U < size && src[i + k + 1U] == 0x80U &&
-            (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) return false;
+            (src[i + k + 2U] == 0xa8U || src[i + k + 2U] == 0xa9U)) {
+          *is_ascii_out = false;
+          return false;
+        }
       }
     }
   }
@@ -402,7 +411,10 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     const uint8_t c = src[i];
     if (c >= 0x80U) ascii = false;
     if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) return false;
+        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
+      *is_ascii_out = false;
+      return false;
+    }
   }
   *is_ascii_out = ascii;
   return true;
@@ -415,12 +427,62 @@ static bool dts_simd_prescan(const uint8_t *src, uint32_t size, bool *is_ascii_o
     const uint8_t c = src[i];
     if (c >= 0x80U) ascii = false;
     if (c == 0xe2U && i + 2U < size && src[i + 1U] == 0x80U &&
-        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) return false;
+        (src[i + 2U] == 0xa8U || src[i + 2U] == 0xa9U)) {
+      *is_ascii_out = false;
+      return false;
+    }
   }
   *is_ascii_out = ascii;
   return true;
 }
 #endif
+
+/* Module-mode strict binding identifier check (rejects JS reserved & strict-mode reserved words). */
+static inline bool dts_is_valid_binding_ident(const uint8_t *src, uint32_t start, uint32_t len) {
+  if (len == 0) return false;
+  const uint8_t kw = dv_classify_kw(src + start, len);
+  if (dv_kw_reserved[kw]) return false;
+  if (kw == DV_KW_AWAIT || kw == DV_KW_LET || kw == DV_KW_STATIC ||
+      kw == DV_KW_PRIVATE || kw == DV_KW_PROTECTED || kw == DV_KW_PUBLIC ||
+      kw == DV_KW_INTERFACE || kw == DV_KW_IMPLEMENTS) {
+    return false;
+  }
+  if (len == 4U && memcmp(src + start, "eval", 4) == 0) return false;
+  if (len == 7U && memcmp(src + start, "package", 7) == 0) return false;
+  if (len == 9U && memcmp(src + start, "arguments", 9) == 0) return false;
+  return true;
+}
+
+static inline bool dts_is_primitive_type_kw(const uint8_t *s, uint32_t len) {
+  switch (len) {
+    case 3U: return memcmp(s, "any", 3) == 0;
+    case 4U: return memcmp(s, "void", 4) == 0 || memcmp(s, "null", 4) == 0;
+    case 5U: return memcmp(s, "never", 5) == 0;
+    case 6U: return memcmp(s, "number", 6) == 0 || memcmp(s, "string", 6) == 0 ||
+                    memcmp(s, "bigint", 6) == 0 || memcmp(s, "symbol", 6) == 0;
+    case 7U: return memcmp(s, "boolean", 7) == 0 || memcmp(s, "unknown", 7) == 0;
+    case 9U: return memcmp(s, "undefined", 9) == 0;
+    default: return false;
+  }
+}
+
+/* Matches `[spaces] (0 | [1-9][0-9]*) [spaces] ';'` without allocating or invoking the full expr verifier. */
+static inline bool dts_is_plain_int_semi(const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out) {
+  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+  if (p >= size) return false;
+  if (src[p] == '0') {
+    p++;
+  } else if (src[p] >= '1' && src[p] <= '9') {
+    p++;
+    while (p < size && src[p] >= '0' && src[p] <= '9') p++;
+  } else {
+    return false;
+  }
+  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+  if (p >= size || src[p] != ';') return false;
+  *after_semi_out = p + 1U;
+  return true;
+}
 
 static inline bool is_id_start(uint8_t c) {
   return (tmt_id_lut[c] & 1U) != 0;
@@ -1042,6 +1104,10 @@ static bool is_continuation_prev(const uint8_t *src, uint32_t pos_end) {
   const uint8_t c = src[pos_end - 1U];
   if (c == '+' && pos_end >= 2U && src[pos_end - 2U] == '+') return false;
   if (c == '-' && pos_end >= 2U && src[pos_end - 2U] == '-') return false;
+  if (c == '!' && pos_end >= 2U &&
+      (is_id_part(src[pos_end - 2U]) || src[pos_end - 2U] == ')' || src[pos_end - 2U] == ']')) {
+    return false;
+  }
   if (c == '=' || c == ':' || c == '|' || c == '&' || c == '?' || c == ',' || c == '.' ||
       c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' ||
       c == '(' || c == '[' || c == '{' || c == '!' || c == '~') {
@@ -1466,6 +1532,18 @@ static bool format_params(
         if (item.name.len == 4U && memcmp(src + item.name.start, "this", 4) == 0) {
           if (item.is_rest || item.prop_vis != 0 || item.prop_readonly) { ok = false; break; }
           if (verified_io && param_count != 0) *verified_io = false;
+        } else if (verified_io && *verified_io) {
+          if (!dts_is_valid_binding_ident(src, item.name.start, item.name.len)) {
+            *verified_io = false;
+          } else {
+            for (uint32_t pi = 0; pi < param_count; pi++) {
+              if (params[pi].name.len == item.name.len &&
+                  memcmp(src + params[pi].name.start, src + item.name.start, item.name.len) == 0) {
+                *verified_io = false;
+                break;
+              }
+            }
+          }
         }
         p = name_end;
       }
@@ -2803,6 +2881,9 @@ static bool infer_single_return_type(
   return true;
 }
 
+static bool verify_tparams_1pass(const uint8_t *src, uint32_t lt_pos, uint32_t gt_end);
+static bool verify_heritage_header_1pass(const uint8_t *src, uint32_t nend, uint32_t brace_at, bool allow_implements);
+
 static bool emit_class_decl(
   const uint8_t *src,
   uint32_t size,
@@ -2819,7 +2900,8 @@ static bool emit_class_decl(
   if (p < 0 || (uint32_t)p >= size || !is_id_start(src[p])) return false;
   const uint32_t name_start = (uint32_t)p;
   const uint32_t name_end = scan_ident_end(src, size, name_start);
-  if (name_end < size && src[name_end] >= 0x80U) return false;
+  if ((name_end < size && src[name_end] >= 0x80U) ||
+      !dts_is_valid_binding_ident(src, name_start, name_end - name_start)) return false;
   if (*self_verified_io && seen_values) {
     if (!set_insert_unique_ex(seen_values, name_start, name_end - name_start, is_exported)) {
       *self_verified_io = false;
@@ -2835,6 +2917,9 @@ static bool emit_class_decl(
 
   const int64_t brace_at = scan_type_end(src, size, name_end, '{', 0);
   if (brace_at < 0 || (uint32_t)brace_at >= size || src[brace_at] != '{') return false;
+  if (*self_verified_io && !verify_heritage_header_1pass(src, name_end, (uint32_t)brace_at, true)) {
+    *self_verified_io = false;
+  }
   const dts_span_t header_tail = trim_span(src, name_end, (uint32_t)brace_at);
   if (span_contains_line_comment(src, header_tail)) return false;
   /* Decline complex heritage expressions like `extends factory()`, `extends A || B`, or `extends foo!.bar` (TS9021),
@@ -2950,6 +3035,9 @@ static bool emit_class_decl(
       const int64_t tp_end = skip_balanced(src, mlim, mp, '<', '>');
       if (tp_end < 0) { ok = false; break; }
       if (!collect_type_param_names(src, mp, (uint32_t)tp_end, tparams_set)) { ok = false; break; }
+      if (*self_verified_io && !verify_tparams_1pass(src, mp, (uint32_t)tp_end)) {
+        *self_verified_io = false;
+      }
       tparams.start = mp;
       tparams.len = (uint32_t)tp_end - mp;
       after_name = skip_trivia(src, mlim, (uint32_t)tp_end);
@@ -2977,11 +3065,11 @@ static bool emit_class_decl(
         /* Unannotated setter parameter inherits type from matching getter `get name(): T`. */
         const dts_span_t raw_p = trim_span(src, mp + 1U, (uint32_t)paren_end - 1U);
         if (raw_p.len > 0 && is_id_start(src[raw_p.start]) &&
-            scan_ident_end(src, raw_p.start + raw_p.len, raw_p.start) == raw_p.start + raw_p.len) {
+            scan_ident_end(src, raw_p.start + raw_p.len, raw_p.start) == raw_p.start + raw_p.len &&
+            dts_is_valid_binding_ident(src, raw_p.start, raw_p.len)) {
           buf_append(&fparams, (const char *)(src + raw_p.start), raw_p.len);
           buf_append_cstr(&fparams, ": ");
           buf_append(&fparams, (const char *)(src + last_getter_type.start), last_getter_type.len);
-          *self_verified_io = false;
           pok = true;
         }
       }
@@ -3063,21 +3151,31 @@ static bool emit_class_decl(
             ok = false;
             break;
           }
-          const int64_t brace_at = scan_type_end(src, mlim, mp, '{', ';');
+          int64_t brace_at = -1;
+          if (src[mp] == '{') {
+            brace_at = (int64_t)mp;
+          } else if (src[mp] == ':') {
+            brace_at = scan_type_end(src, mlim, mp + 1U, '{', ';');
+            if (brace_at > 0 && (uint32_t)brace_at < mlim && src[brace_at] == '{') {
+              const dts_span_t rtp = trim_span(src, mp + 1U, (uint32_t)brace_at);
+              if (rtp.len == 0 || (*self_verified_io && !verify_type_1pass(src, rtp.start, rtp.start + rtp.len))) {
+                *self_verified_io = false;
+              }
+            }
+          }
           if (brace_at < 0 || (uint32_t)brace_at >= mlim || src[brace_at] != '{') {
             buf_free(&fparams);
             buf_free(&pprops);
             ok = false;
             break;
           }
-          const int64_t mbody_end = skip_balanced_code(src, mlim, (uint32_t)brace_at, '{', '}', 0);
+          const int64_t mbody_end = scan_and_verify_block(src, mlim, (uint32_t)brace_at, m_async, true, self_verified_io);
           if (mbody_end < 0) {
             buf_free(&fparams);
             buf_free(&pprops);
             ok = false;
             break;
           }
-          *self_verified_io = false;
           buf_append_cstr(&members, "    private ");
           if (m_static) buf_append_cstr(&members, "static ");
           buf_append(&members, (const char *)(src + mname.start), mname.len);
@@ -3090,14 +3188,13 @@ static bool emit_class_decl(
         dts_span_t ret_type = { 0, 0 };
         const char *inferred_ret = NULL;
         if (src[mp] == '{' && !m_abstract && !m_get && !m_async) {
-          const int64_t mbody_end = skip_balanced_code(src, mlim, mp, '{', '}', 0);
+          const int64_t mbody_end = scan_and_verify_block(src, mlim, mp, false, true, self_verified_io);
           if (mbody_end < 0 || !infer_single_return_type(src, mp, (uint32_t)mbody_end, &ret_type, &inferred_ret, NULL)) {
             buf_free(&fparams);
             buf_free(&pprops);
             ok = false;
             break;
           }
-          *self_verified_io = false;
           mp = (uint32_t)mbody_end;
         } else {
           if (src[mp] != ':') {
@@ -4241,7 +4338,7 @@ int tmt_dts_prescan_utf8(const uint8_t *source, size_t size, bool *is_ascii_out)
   }
   bool ascii = true;
   const bool no_u2028 = dts_simd_prescan(source, (uint32_t)size, &ascii);
-  if (ascii) {
+  if (no_u2028 && ascii) {
     /* Pure ASCII (< 0x80) is always valid UTF-8 and cannot contain U+2028/U+2029. */
     *is_ascii_out = true;
     return 1;
@@ -4249,6 +4346,430 @@ int tmt_dts_prescan_utf8(const uint8_t *source, size_t size, bool *is_ascii_out)
   if (!tmt_dts_valid_utf8(source, size)) return -1;
   *is_ascii_out = false;
   return no_u2028 ? 1 : 0;
+}
+
+/* Verifies a single heritage reference `Ident(.Ident)* [<TypeArg, ...>]` (rejects unions/intersections). */
+static bool verify_heritage_ref_1pass(const uint8_t *src, uint32_t start, uint32_t end) {
+  int64_t p64 = skip_trivia(src, end, start);
+  if (p64 < 0 || (uint32_t)p64 >= end) return false;
+  uint32_t p = (uint32_t)p64;
+  if (!is_id_start(src[p])) return false;
+  p = scan_ident_end(src, end, p);
+  if (p < end && src[p] >= 0x80U) return false;
+  for (;;) {
+    p64 = skip_trivia(src, end, p);
+    if (p64 < 0) return false;
+    p = (uint32_t)p64;
+    if (p >= end) return true;
+    if (src[p] == '.') {
+      p64 = skip_trivia(src, end, p + 1U);
+      if (p64 < 0 || (uint32_t)p64 >= end || !is_id_start(src[p64])) return false;
+      p = scan_ident_end(src, end, (uint32_t)p64);
+      if (p < end && src[p] >= 0x80U) return false;
+      continue;
+    }
+    if (src[p] == '<') {
+      const int64_t gt = skip_balanced(src, end, p, '<', '>');
+      if (gt < 0) return false;
+      /* Verify comma-separated type arguments inside `<...>`. */
+      uint32_t ap = p + 1U;
+      const uint32_t alim = (uint32_t)gt - 1U;
+      bool any_arg = false;
+      while (ap < alim) {
+        const int64_t at = skip_trivia(src, alim, ap);
+        if (at < 0) return false;
+        ap = (uint32_t)at;
+        if (ap >= alim) break;
+        const int64_t c = find_top_comma(src, ap, alim);
+        const uint32_t aend = (c >= 0) ? (uint32_t)c : alim;
+        const dts_span_t asp = trim_span(src, ap, aend);
+        if (asp.len == 0 || !verify_type_1pass(src, asp.start, asp.start + asp.len)) return false;
+        any_arg = true;
+        ap = (c >= 0) ? (uint32_t)c + 1U : alim;
+      }
+      if (!any_arg) return false;
+      p64 = skip_trivia(src, end, (uint32_t)gt);
+      return p64 >= 0 && (uint32_t)p64 == end;
+    }
+    return false;
+  }
+}
+
+/* Verifies a comma-separated list of heritage references (e.g. `A, B<T>`). */
+static bool verify_type_list_1pass(const uint8_t *src, uint32_t start, uint32_t end) {
+  uint32_t p = start;
+  bool any = false;
+  while (p < end) {
+    const int64_t t = skip_trivia(src, end, p);
+    if (t < 0) return false;
+    p = (uint32_t)t;
+    if (p >= end) return any;
+    const int64_t c = find_top_comma(src, p, end);
+    const uint32_t item_end = (c >= 0) ? (uint32_t)c : end;
+    const dts_span_t sp = trim_span(src, p, item_end);
+    if (sp.len == 0 || !verify_heritage_ref_1pass(src, sp.start, sp.start + sp.len)) return false;
+    any = true;
+    p = (c >= 0) ? (uint32_t)c + 1U : end;
+  }
+  return any;
+}
+
+/* Verifies `<T [extends U] [= V], ...>` type parameter list. */
+static bool verify_tparams_1pass(const uint8_t *src, uint32_t lt_pos, uint32_t gt_end) {
+  if (lt_pos + 2U > gt_end || src[lt_pos] != '<' || src[gt_end - 1U] != '>') return false;
+  uint32_t p = lt_pos + 1U;
+  const uint32_t lim = gt_end - 1U;
+  bool any = false;
+  while (p < lim) {
+    const int64_t t = skip_trivia(src, lim, p);
+    if (t < 0) return false;
+    p = (uint32_t)t;
+    if (p >= lim) return any;
+    const int64_t c = find_top_comma(src, p, lim);
+    const uint32_t item_end = (c >= 0) ? (uint32_t)c : lim;
+    if (!is_id_start(src[p])) return false;
+    const uint32_t nend = scan_ident_end(src, item_end, p);
+    if (!dts_is_valid_binding_ident(src, p, nend - p)) return false;
+    any = true;
+    int64_t q64 = skip_trivia(src, item_end, nend);
+    if (q64 < 0) return false;
+    uint32_t q = (uint32_t)q64;
+    if (q < item_end && match_kw(src, item_end, q, "extends", 7)) {
+      const int64_t eq = scan_type_end(src, item_end, q + 7U, '=', 0);
+      const uint32_t ext_end = (eq >= 0 && (uint32_t)eq < item_end) ? (uint32_t)eq : item_end;
+      const dts_span_t esp = trim_span(src, q + 7U, ext_end);
+      if (esp.len == 0 || !verify_type_1pass(src, esp.start, esp.start + esp.len)) return false;
+      q = ext_end;
+    }
+    if (q < item_end) {
+      if (src[q] != '=') return false;
+      const dts_span_t dsp = trim_span(src, q + 1U, item_end);
+      if (dsp.len == 0 || !verify_type_1pass(src, dsp.start, dsp.start + dsp.len)) return false;
+    }
+    p = (c >= 0) ? (uint32_t)c + 1U : lim;
+  }
+  return any;
+}
+
+/* Verifies class/interface header between identifier end and `{` (optional `<tparams>`, `extends`, `implements`). */
+static bool verify_heritage_header_1pass(const uint8_t *src, uint32_t nend, uint32_t brace_at, bool allow_implements) {
+  int64_t p64 = skip_trivia(src, brace_at, nend);
+  if (p64 < 0) return false;
+  uint32_t p = (uint32_t)p64;
+  if (p < brace_at && src[p] == '<') {
+    const int64_t tp_end = skip_balanced(src, brace_at, p, '<', '>');
+    if (tp_end < 0 || !verify_tparams_1pass(src, p, (uint32_t)tp_end)) return false;
+    p64 = skip_trivia(src, brace_at, (uint32_t)tp_end);
+    if (p64 < 0) return false;
+    p = (uint32_t)p64;
+  }
+  if (p < brace_at && match_kw(src, brace_at, p, "extends", 7)) {
+    uint32_t ext_start = p + 7U;
+    uint32_t ext_end = brace_at;
+    if (allow_implements) {
+      /* Scan top-level for `implements` keyword. */
+      uint32_t depth = 0;
+      for (uint32_t k = ext_start; k < brace_at; k++) {
+        const uint8_t ch = src[k];
+        if (ch == '<' || ch == '(' || ch == '[' || ch == '{') depth++;
+        else if ((ch == '>' || ch == ')' || ch == ']' || ch == '}') && depth > 0) depth--;
+        else if (depth == 0 && ch == 'i' && match_kw(src, brace_at, k, "implements", 10) &&
+                 (k == ext_start || !is_id_part(src[k - 1U]))) {
+          ext_end = k;
+          break;
+        }
+      }
+      const dts_span_t esp = trim_span(src, ext_start, ext_end);
+      if (esp.len == 0 || !verify_heritage_ref_1pass(src, esp.start, esp.start + esp.len)) return false;
+    } else {
+      if (!verify_type_list_1pass(src, ext_start, ext_end)) return false;
+    }
+    p = ext_end;
+  }
+  if (allow_implements && p < brace_at && match_kw(src, brace_at, p, "implements", 10)) {
+    if (!verify_type_list_1pass(src, p + 10U, brace_at)) return false;
+    p = brace_at;
+  }
+  return p == brace_at;
+}
+
+/* Sound-by-decline verifier for `declare class Name { ... }` member bodies. */
+static bool verify_ambient_class_body(const uint8_t *src, uint32_t brace_start, uint32_t body_end) {
+  if (brace_start + 2U > body_end || src[brace_start] != '{' || src[body_end - 1U] != '}') return false;
+  const uint32_t mlim = body_end - 1U;
+  uint32_t p = brace_start + 1U;
+  while (p < mlim) {
+    const int64_t t = skip_trivia(src, mlim, p);
+    if (t < 0) return false;
+    p = (uint32_t)t;
+    if (p >= mlim) break;
+    if (src[p] == ';') { p++; continue; }
+    for (;;) {
+      if (match_kw(src, mlim, p, "public", 6)) p += 6U;
+      else if (match_kw(src, mlim, p, "private", 7)) p += 7U;
+      else if (match_kw(src, mlim, p, "protected", 9)) p += 9U;
+      else if (match_kw(src, mlim, p, "readonly", 8)) p += 8U;
+      else if (match_kw(src, mlim, p, "static", 6)) p += 6U;
+      else if (match_kw(src, mlim, p, "abstract", 8)) p += 8U;
+      else if (match_kw(src, mlim, p, "override", 8)) p += 8U;
+      else break;
+      const int64_t nt = skip_trivia(src, mlim, p);
+      if (nt < 0 || (uint32_t)nt >= mlim) return false;
+      p = (uint32_t)nt;
+    }
+    if (!is_id_start(src[p])) return false;
+    const uint32_t nend = scan_ident_end(src, mlim, p);
+    if (nend < mlim && src[nend] >= 0x80U) return false;
+    int64_t an = skip_trivia(src, mlim, nend);
+    if (an < 0 || (uint32_t)an >= mlim) return false;
+    p = (uint32_t)an;
+    if (src[p] == '?') {
+      an = skip_trivia(src, mlim, p + 1U);
+      if (an < 0 || (uint32_t)an >= mlim) return false;
+      p = (uint32_t)an;
+    }
+    if (src[p] != ':') return false;
+    bool has_semi = false, used_asi = false;
+    const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, true, true, &has_semi, &used_asi);
+    if (end < 0) return false;
+    const uint32_t tlim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
+    const dts_span_t tsp = trim_span(src, p + 1U, tlim);
+    if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
+    p = (uint32_t)end;
+  }
+  return true;
+}
+
+/* Sound-by-decline verifier for `declare module '...' { ... }` augmentation bodies. */
+static bool verify_ambient_module_body(const uint8_t *src, uint32_t brace_start, uint32_t body_end) {
+  if (brace_start + 2U > body_end || src[brace_start] != '{' || src[body_end - 1U] != '}') return false;
+  const uint32_t mlim = body_end - 1U;
+  uint32_t p = brace_start + 1U;
+  while (p < mlim) {
+    const int64_t t = skip_trivia(src, mlim, p);
+    if (t < 0) return false;
+    p = (uint32_t)t;
+    if (p >= mlim) break;
+    if (src[p] == ';') { p++; continue; }
+    if (match_kw(src, mlim, p, "export", 6)) {
+      const int64_t ae = skip_trivia(src, mlim, p + 6U);
+      if (ae < 0 || (uint32_t)ae >= mlim) return false;
+      p = (uint32_t)ae;
+    }
+    if (match_kw(src, mlim, p, "interface", 9)) {
+      const int64_t ns = skip_trivia(src, mlim, p + 9U);
+      if (ns < 0 || (uint32_t)ns >= mlim || !is_id_start(src[ns])) return false;
+      const uint32_t nend = scan_ident_end(src, mlim, (uint32_t)ns);
+      if ((nend < mlim && src[nend] >= 0x80U) ||
+          !dts_is_valid_binding_ident(src, (uint32_t)ns, nend - (uint32_t)ns)) return false;
+      const int64_t ib = scan_type_end(src, mlim, nend, '{', 0);
+      if (ib < 0 || (uint32_t)ib >= mlim || src[ib] != '{') return false;
+      if (!verify_heritage_header_1pass(src, nend, (uint32_t)ib, false)) return false;
+      const int64_t ie = skip_balanced(src, mlim, (uint32_t)ib, '{', '}');
+      if (ie < 0 || !dv_verify_type(src, (uint32_t)ib, (uint32_t)ie)) return false;
+      p = (uint32_t)ie;
+      continue;
+    }
+    if (match_kw(src, mlim, p, "type", 4)) {
+      const int64_t ns = skip_trivia(src, mlim, p + 4U);
+      if (ns < 0 || (uint32_t)ns >= mlim || !is_id_start(src[ns])) return false;
+      const uint32_t nend = scan_ident_end(src, mlim, (uint32_t)ns);
+      if ((nend < mlim && src[nend] >= 0x80U) ||
+          !dts_is_valid_binding_ident(src, (uint32_t)ns, nend - (uint32_t)ns)) return false;
+      int64_t after_n = skip_trivia(src, mlim, nend);
+      if (after_n < 0 || (uint32_t)after_n >= mlim) return false;
+      uint32_t eq_pos = (uint32_t)after_n;
+      if (src[eq_pos] == '<') {
+        const int64_t tp_end = skip_balanced(src, mlim, eq_pos, '<', '>');
+        if (tp_end < 0 || !verify_tparams_1pass(src, eq_pos, (uint32_t)tp_end)) return false;
+        after_n = skip_trivia(src, mlim, (uint32_t)tp_end);
+        if (after_n < 0 || (uint32_t)after_n >= mlim) return false;
+        eq_pos = (uint32_t)after_n;
+      }
+      if (src[eq_pos] != '=') return false;
+      bool has_semi = false, used_asi = false;
+      const int64_t end = scan_stmt_end_asi(src, mlim, eq_pos + 1U, true, true, &has_semi, &used_asi);
+      if (end < 0) return false;
+      const uint32_t tlim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
+      const dts_span_t tsp = trim_span(src, eq_pos + 1U, tlim);
+      if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
+      p = (uint32_t)end;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/* Sound-by-decline 1-pass syntax verifier for non-exported local classes that emit_class_decl declined. */
+static bool verify_local_class_body_1pass(const uint8_t *src, uint32_t brace_start, uint32_t body_end) {
+  if (brace_start + 2U > body_end || src[brace_start] != '{' || src[body_end - 1U] != '}') return false;
+  const uint32_t mlim = body_end - 1U;
+  uint32_t p = brace_start + 1U;
+  while (p < mlim) {
+    const int64_t t = skip_trivia(src, mlim, p);
+    if (t < 0) return false;
+    p = (uint32_t)t;
+    if (p >= mlim) break;
+    if (src[p] == ';') { p++; continue; }
+    bool m_async = false;
+    for (;;) {
+      if (match_kw(src, mlim, p, "public", 6)) p += 6U;
+      else if (match_kw(src, mlim, p, "private", 7)) p += 7U;
+      else if (match_kw(src, mlim, p, "protected", 9)) p += 9U;
+      else if (match_kw(src, mlim, p, "readonly", 8)) p += 8U;
+      else if (match_kw(src, mlim, p, "static", 6)) p += 6U;
+      else if (match_kw(src, mlim, p, "override", 8)) p += 8U;
+      else if (match_kw(src, mlim, p, "async", 5)) { m_async = true; p += 5U; }
+      else break;
+      const int64_t nt = skip_trivia(src, mlim, p);
+      if (nt < 0 || (uint32_t)nt >= mlim) return false;
+      p = (uint32_t)nt;
+    }
+    if (match_kw(src, mlim, p, "get", 3) || match_kw(src, mlim, p, "set", 3)) {
+      const int64_t ag = skip_trivia(src, mlim, p + 3U);
+      if (ag > 0 && (uint32_t)ag < mlim && (is_id_start(src[ag]) || src[ag] == '[')) {
+        p = (uint32_t)ag;
+      }
+    }
+    if (src[p] == '[') {
+      const int64_t rb = skip_balanced(src, mlim, p, '[', ']');
+      if (rb < 0 || !verify_expr_1pass(src, p + 1U, (uint32_t)rb - 1U, false)) return false;
+      p = (uint32_t)rb;
+    } else if (is_id_start(src[p])) {
+      const uint32_t nend = scan_ident_end(src, mlim, p);
+      if (nend < mlim && src[nend] >= 0x80U) return false;
+      p = nend;
+    } else {
+      return false;
+    }
+    int64_t an = skip_trivia(src, mlim, p);
+    if (an < 0) return false;
+    p = (uint32_t)an;
+    if (p < mlim && src[p] == '?') {
+      an = skip_trivia(src, mlim, p + 1U);
+      if (an < 0) return false;
+      p = (uint32_t)an;
+    }
+    if (p < mlim && src[p] == '(') {
+      const int64_t pe = skip_balanced(src, mlim, p, '(', ')');
+      if (pe < 0) return false;
+      /* Verify simple parameter list `(p1[: T1] [= e1], ...)` with duplicate-name rejection. */
+      dts_span_t seen_p[32];
+      uint32_t seen_p_cnt = 0;
+      uint32_t pp = p + 1U;
+      const uint32_t plim = (uint32_t)pe - 1U;
+      while (pp < plim) {
+        const int64_t pt = skip_trivia(src, plim, pp);
+        if (pt < 0) return false;
+        pp = (uint32_t)pt;
+        if (pp >= plim) break;
+        if (pp + 2U < plim && src[pp] == '.' && src[pp + 1U] == '.' && src[pp + 2U] == '.') {
+          pp += 3U;
+          const int64_t pr = skip_trivia(src, plim, pp);
+          if (pr < 0 || (uint32_t)pr >= plim) return false;
+          pp = (uint32_t)pr;
+        }
+        /* Optional constructor parameter property modifiers (`public|private|protected|readonly|override`). */
+        for (;;) {
+          if (match_kw(src, plim, pp, "public", 6)) pp += 6U;
+          else if (match_kw(src, plim, pp, "private", 7)) pp += 7U;
+          else if (match_kw(src, plim, pp, "protected", 9)) pp += 9U;
+          else if (match_kw(src, plim, pp, "readonly", 8)) pp += 8U;
+          else if (match_kw(src, plim, pp, "override", 8)) pp += 8U;
+          else break;
+          const int64_t pm = skip_trivia(src, plim, pp);
+          if (pm < 0 || (uint32_t)pm >= plim) return false;
+          pp = (uint32_t)pm;
+        }
+        if (!is_id_start(src[pp])) return false;
+        const uint32_t pnend = scan_ident_end(src, plim, pp);
+        const uint32_t pnlen = pnend - pp;
+        if (!dts_is_valid_binding_ident(src, pp, pnlen) || seen_p_cnt >= 32U) return false;
+        for (uint32_t k = 0; k < seen_p_cnt; k++) {
+          if (seen_p[k].len == pnlen && memcmp(src + seen_p[k].start, src + pp, pnlen) == 0) return false;
+        }
+        seen_p[seen_p_cnt++] = (dts_span_t){ pp, pnlen };
+        int64_t pa = skip_trivia(src, plim, pnend);
+        if (pa < 0) return false;
+        pp = (uint32_t)pa;
+        if (pp < plim && src[pp] == '?') {
+          pa = skip_trivia(src, plim, pp + 1U);
+          if (pa < 0) return false;
+          pp = (uint32_t)pa;
+        }
+        if (pp < plim && src[pp] == ':') {
+          const int64_t te = scan_type_end(src, plim, pp + 1U, '=', ',');
+          const uint32_t tend = (te >= 0) ? (uint32_t)te : plim;
+          const dts_span_t tsp = trim_span(src, pp + 1U, tend);
+          if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
+          pp = tend;
+        }
+        if (pp < plim && src[pp] == '=') {
+          const int64_t ee = scan_type_end(src, plim, pp + 1U, ',', 0);
+          const uint32_t eend = (ee >= 0) ? (uint32_t)ee : plim;
+          if (!verify_expr_1pass(src, pp + 1U, eend, false)) return false;
+          pp = eend;
+        }
+        if (pp < plim) {
+          if (src[pp] != ',') return false;
+          pp++;
+        }
+      }
+      an = skip_trivia(src, mlim, (uint32_t)pe);
+      if (an < 0 || (uint32_t)an >= mlim) return false;
+      p = (uint32_t)an;
+      if (src[p] == ':') {
+        const int64_t lb = scan_type_end(src, mlim, p + 1U, '{', 0);
+        if (lb < 0 || (uint32_t)lb >= mlim || src[lb] != '{') return false;
+        const dts_span_t rtp = trim_span(src, p + 1U, (uint32_t)lb);
+        if (rtp.len == 0 || !verify_type_1pass(src, rtp.start, rtp.start + rtp.len)) return false;
+        p = (uint32_t)lb;
+      }
+      if (src[p] != '{') return false;
+      bool block_ok = true;
+      const int64_t be = scan_and_verify_block(src, mlim, p, m_async, true, &block_ok);
+      if (be < 0 || !block_ok) return false;
+      p = (uint32_t)be;
+      continue;
+    }
+    /* Class field: optional `: Type` and optional `= Expr` terminated by `;` or newline. */
+    if (p < mlim && src[p] == ':') {
+      bool has_semi = false, used_asi = false;
+      const int64_t line_end = scan_stmt_end_asi(src, mlim, p + 1U, true, false, &has_semi, &used_asi);
+      if (line_end < 0) return false;
+      const uint32_t flim = has_semi ? (uint32_t)line_end - 1U : (uint32_t)line_end;
+      const int64_t eq = scan_type_end(src, flim, p + 1U, '=', 0);
+      if (eq >= 0 && (uint32_t)eq < flim && src[eq] == '=') {
+        const dts_span_t tsp = trim_span(src, p + 1U, (uint32_t)eq);
+        if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
+        /* Re-scan initializer expression end from `=` in case initializer spans multiple lines. */
+        bool e_semi = false, e_asi = false;
+        const int64_t end = scan_stmt_end_asi(src, mlim, (uint32_t)eq + 1U, true, false, &e_semi, &e_asi);
+        if (end < 0) return false;
+        const uint32_t elim = e_semi ? (uint32_t)end - 1U : (uint32_t)end;
+        if (!verify_expr_1pass(src, (uint32_t)eq + 1U, elim, false)) return false;
+        p = (uint32_t)end;
+        continue;
+      }
+      const dts_span_t tsp = trim_span(src, p + 1U, flim);
+      if (tsp.len == 0 || !verify_type_1pass(src, tsp.start, tsp.start + tsp.len)) return false;
+      p = (uint32_t)line_end;
+      continue;
+    }
+    if (p < mlim && src[p] == '=') {
+      bool has_semi = false, used_asi = false;
+      const int64_t end = scan_stmt_end_asi(src, mlim, p + 1U, true, false, &has_semi, &used_asi);
+      if (end < 0) return false;
+      const uint32_t elim = has_semi ? (uint32_t)end - 1U : (uint32_t)end;
+      if (!verify_expr_1pass(src, p + 1U, elim, false)) return false;
+      p = (uint32_t)end;
+      continue;
+    }
+    if (p < mlim && src[p] == ';') { p++; continue; }
+    return false;
+  }
+  return true;
 }
 
 static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool is_tsx, bool prescanned, bool is_ascii) {
@@ -4284,7 +4805,7 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
   dts_set_t tparams_set;
   set_init(&tparams_set, source, 32U);
   dts_set_t seen_values;
-  const uint32_t seen_init_cap = (size >= 32768U) ? 1024U : ((size >= 8192U) ? 256U : 32U);
+  const uint32_t seen_init_cap = (size >= 24576U) ? 2048U : ((size >= 8192U) ? 512U : 32U);
   set_init(&seen_values, source, seen_init_cap);
   /* Lazily allocated only when the module contains `export { ... }` or `export * as ...`. */
   dts_set_t seen_exports;
@@ -4306,10 +4827,18 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
 
   bool has_export = false;
   bool self_verified = true;
+  bool decls_may_ref_id = false;
+  bool iter_prim_only = false;
+  size_t prev_decls_len = 0;
   bool ok = true;
   uint32_t pos = 0;
 
   while (pos < size) {
+    if (decls.len > prev_decls_len) {
+      if (!iter_prim_only) decls_may_ref_id = true;
+      prev_decls_len = decls.len;
+    }
+    iter_prim_only = false;
     const int64_t t = skip_trivia(source, size, pos);
     if (t < 0) { ok = false; break; }
     pos = (uint32_t)t;
@@ -4597,11 +5126,43 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
         if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
         const uint32_t nstart = (uint32_t)ns;
         const uint32_t nend = scan_ident_end(source, size, nstart);
-        if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
+        if ((nend < size && source[nend] >= 0x80U) ||
+            !dts_is_valid_binding_ident(source, nstart, nend - nstart)) { ok = false; break; }
         const int64_t sep = skip_trivia(source, size, nend);
         if (sep < 0 || (uint32_t)sep >= size) { ok = false; break; }
 
         if (source[sep] == ':') {
+          /* Fast path for `export const|let|var name: <primitive> = <plain_int>;` (zero expr/type verifier overhead). */
+          uint32_t fp = (uint32_t)sep + 1U;
+          while (fp < size && (source[fp] == ' ' || source[fp] == '\t')) fp++;
+          if (fp < size && is_id_start(source[fp])) {
+            const uint32_t ft_end = scan_ident_end(source, size, fp);
+            const uint32_t ft_len = ft_end - fp;
+            if (dts_is_primitive_type_kw(source + fp, ft_len)) {
+              uint32_t fq = ft_end;
+              while (fq < size && (source[fq] == ' ' || source[fq] == '\t')) fq++;
+              uint32_t after_semi = 0;
+              if (fq < size && source[fq] == '=' &&
+                  dts_is_plain_int_semi(source, size, fq + 1U, &after_semi)) {
+                if (self_verified) {
+                  if (!set_insert_unique_ex(&seen_values, nstart, nend - nstart, true) ||
+                      (seen_exports.count > 0 && set_contains_bytes(&seen_exports, source + nstart, nend - nstart))) {
+                    self_verified = false;
+                  }
+                }
+                BUF_APPEND_LIT(&decls, "export declare ");
+                buf_append(&decls, (const char *)(source + p), kw_len);
+                buf_append_char(&decls, ' ');
+                buf_append(&decls, (const char *)(source + nstart), nend - nstart);
+                BUF_APPEND_LIT(&decls, ": ");
+                buf_append(&decls, (const char *)(source + fp), ft_len);
+                BUF_APPEND_LIT(&decls, ";\n");
+                iter_prim_only = true;
+                pos = after_semi;
+                continue;
+              }
+            }
+          }
           const int64_t tstart = skip_trivia(source, size, (uint32_t)sep + 1U);
           if (tstart < 0 || (uint32_t)tstart >= size) { ok = false; break; }
           int64_t eq_at = scan_type_end(source, size, (uint32_t)tstart, '=', ';');
@@ -4669,6 +5230,9 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
           buf_append_cstr(&decls, ": ");
           buf_append(&decls, (const char *)(source + type_span.start), type_span.len);
           buf_append_cstr(&decls, ";\n");
+          if (dts_is_primitive_type_kw(source + type_span.start, type_span.len)) {
+            iter_prim_only = true;
+          }
           pos = (uint32_t)end;
           continue;
         }
@@ -5201,7 +5765,7 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
         if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
         const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
         if (body_end < 0) { ok = false; break; }
-        if (self_verified && !dv_verify_type(source, (uint32_t)brace_at, (uint32_t)body_end)) {
+        if (self_verified && !verify_ambient_module_body(source, (uint32_t)brace_at, (uint32_t)body_end)) {
           self_verified = false;
         }
         const dts_span_t stmt = trim_span(source, pos, (uint32_t)body_end);
@@ -5220,7 +5784,10 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
         if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
         const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
         if (body_end < 0) { ok = false; break; }
-        if (self_verified && !dv_verify_type(source, (uint32_t)brace_at, (uint32_t)body_end)) {
+        if (self_verified &&
+            (!dts_is_valid_binding_ident(source, nstart, nend - nstart) ||
+             !verify_heritage_header_1pass(source, nend, (uint32_t)brace_at, true) ||
+             !verify_ambient_class_body(source, (uint32_t)brace_at, (uint32_t)body_end))) {
           self_verified = false;
         }
         const dts_span_t stmt = trim_span(source, pos, (uint32_t)body_end);
@@ -5429,7 +5996,6 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
           pos = next_pos;
           continue;
         }
-        self_verified = false;
         /* Restore local_buf on partial write and skip as unreferenced local class. */
         local_buf.len = off;
         local_buf.data[off] = '\0';
@@ -5437,6 +6003,14 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
         if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
         const int64_t body_end = skip_balanced_code(source, size, (uint32_t)brace_at, '{', '}', 0);
         if (body_end < 0) { ok = false; break; }
+        if (self_verified) {
+          /* Note: emit_class_decl already checked/inserted the class name into `seen_values`. */
+          if (!dts_is_valid_binding_ident(source, nstart, nend - nstart) ||
+              !verify_heritage_header_1pass(source, nend, (uint32_t)brace_at, true) ||
+              !verify_local_class_body_1pass(source, (uint32_t)brace_at, (uint32_t)body_end)) {
+            self_verified = false;
+          }
+        }
         if (local_count == local_cap) {
           const uint32_t nc = local_cap == 0 ? 32U : local_cap * 2U;
           dts_span_t *nl = (dts_span_t *)realloc(local_names, nc * sizeof(dts_span_t));
@@ -5496,7 +6070,32 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
       if (ns < 0 || (uint32_t)ns >= size || !is_id_start(source[ns])) { ok = false; break; }
       const uint32_t nstart = (uint32_t)ns;
       const uint32_t nend = scan_ident_end(source, size, nstart);
-      if (nend < size && source[nend] >= 0x80U) { ok = false; break; }
+      if ((nend < size && source[nend] >= 0x80U) ||
+          !dts_is_valid_binding_ident(source, nstart, nend - nstart)) { ok = false; break; }
+      /* Fast path for `const|let|var name = <plain_int>;` (zero ASI/type/expr verifier overhead). */
+      {
+        uint32_t fq = nend;
+        while (fq < size && (source[fq] == ' ' || source[fq] == '\t')) fq++;
+        uint32_t after_semi = 0;
+        if (fq < size && source[fq] == '=' &&
+            dts_is_plain_int_semi(source, size, fq + 1U, &after_semi)) {
+          if (self_verified && !set_insert_unique(&seen_values, nstart, nend - nstart)) {
+            self_verified = false;
+          }
+          if (local_count == local_cap) {
+            const uint32_t nc = local_cap == 0 ? 32U : local_cap * 2U;
+            dts_span_t *nl = (dts_span_t *)realloc(local_names, nc * sizeof(dts_span_t));
+            if (!nl) { ok = false; break; }
+            local_names = nl;
+            local_cap = nc;
+          }
+          local_names[local_count].start = nstart;
+          local_names[local_count].len = nend - nstart;
+          local_count++;
+          pos = after_semi;
+          continue;
+        }
+      }
       bool has_semi = false, used_asi = false;
       const int64_t end = scan_stmt_end_asi(source, size, nend, true, false, &has_semi, &used_asi);
       if (end < 0) { ok = false; break; }
@@ -5715,12 +6314,16 @@ static tmt_dts_result_t emit_dts_impl(const uint8_t *source, uint32_t size, bool
     break;
   }
 
+  if (decls.len > prev_decls_len && !iter_prim_only) {
+    decls_may_ref_id = true;
+  }
+
   if (ok && (!has_export || decls.oom || local_buf.oom)) ok = false;
 
   if (last_overload.len > 0 || last_local_overload.len > 0) self_verified = false;
 
   if (ok) {
-    if (local_count > 0 || local_decl_count > 0 || imp_count > 0) {
+    if (decls_may_ref_id && (local_count > 0 || local_decl_count > 0 || imp_count > 0)) {
       dts_tgt_table_t tgt;
       tgt_table_init(&tgt, source, local_count + local_decl_count + item_count + imp_count);
       if (!tgt.ok) {

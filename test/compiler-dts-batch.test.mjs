@@ -337,4 +337,65 @@ test('TSFN direct async dispatch & in-place prefix prepend: worker.terminate, as
     assert.match(r.code, /type LocalAlias = /);
     assert.match(r.code, /export declare function f\(\): LocalAlias;\nexport \{\};\n$/);
   }
+
+  // 4. Astra Must Fix #1: U+2028 in Buffer must not be misclassified as ASCII or drop declarations or mask invalid UTF-8.
+  const u2028Buf = Buffer.from('export const a: number = 1; //\u2028export const b: number = 2;\n', 'utf8');
+  const u2028Single = emitDeclaration(u2028Buf, { file: 'u2028.ts' });
+  const [u2028Sync] = emitDeclarationsSync([{ file: 'u2028.ts', source: u2028Buf }]);
+  const [u2028Async] = await emitDeclarations([{ file: 'u2028.ts', source: u2028Buf }]);
+  assert.equal(u2028Sync.code, u2028Single.code);
+  assert.equal(u2028Async.code, u2028Single.code);
+  assert.match(u2028Sync.code, /export declare const b: number;/);
+
+  const u2028BadUtf8 = Buffer.concat([u2028Buf, Buffer.from([0xff, 0xfe])]);
+  const [badSync] = emitDeclarationsSync([{ file: 'bad.ts', source: u2028BadUtf8 }]);
+  const [badAsync] = await emitDeclarations([{ file: 'bad.ts', source: u2028BadUtf8 }]);
+  assert.equal(badSync.diagnostics[0]?.code, 'INVALID_ENCODING');
+  assert.equal(badAsync.diagnostics[0]?.code, 'INVALID_ENCODING');
+
+  // 5. Astra Must Fix #2 & Sol Must Fix #1/#3/#4/#5: reserved/strict binding names, radix `__`,
+  //    SIMD block-comment newline (`throw /*\n...*/`), invalid ambient/class headers, and private method garbage.
+  for (const badSrc of [
+    'export const return: number = 1;\n',
+    'const return = 1;\nexport const ok: number = 1;\n',
+    'export const n: number = 0x1__2;\n',
+    'export const b: number = 0b1__0;\n',
+    'export const o: number = 0o1__7;\n',
+    'export class return { private f() {} }\n',
+    "declare module 'x' { interface Foo garbage {} }\nexport const ok: number = 1;\n",
+    "declare module 'x' { type Foo garbage = string; }\nexport const ok: number = 1;\n",
+    'class Foo garbage { [foo]() {} }\nexport const ok: number = 1;\n',
+    'declare class Foo garbage { x: number; }\nexport const ok: Foo = null as any;\n',
+    'export class C { private f() garbage {} }\n',
+    'export class C garbage { private f() {} }\n',
+    'class C garbage {}\nexport const ok: number = 1;\n',
+    "declare module 'x' { interface X extends A | B {} }\nexport const ok: number = 1;\n",
+    'declare class C extends A | B {}\nexport const ok: C = null as any;\n',
+    'export class C { private f<T garbage>(): void {} }\n',
+  ]) {
+    const r = emitDeclaration(badSrc, { file: 'bad_syntax.ts' });
+    assert.ok(r.diagnostics.length > 0, `expected diagnostic for invalid syntax: ${badSrc.trim()}`);
+  }
+
+  // Strict-mode restricted bindings (`eval`/`arguments`), duplicate params, and `throw /*\n...*/ 1;` must not be accepted natively.
+  for (const declinedSrc of [
+    'export const eval: number = 1;\n',
+    'const arguments = 1;\nexport const ok: number = 1;\n',
+    'export function f(): void { throw /*\nabcdefghijklmnopqrs*/ 1; }\n',
+    'export class C { get x(): number { return 1; } set x(eval: number) {} }\n',
+    'export class C { private f() { const arguments = 1; } }\n',
+    'export class C { private f(x: number, x: number) {} }\n',
+    'class L { [foo](x: number, x: number) {} }\nexport const ok: number = 1;\n',
+  ]) {
+    const r = emitDeclaration(declinedSrc, { file: 'declined.ts' });
+    assert.notEqual(r.backend, 'native', `must not accept natively: ${declinedSrc.trim()}`);
+  }
+
+  // 6. HeavyPrivate fast-path soundness: local ref on final declaration must still be detected and retained.
+  const hpWithRef = 'const local_0 = 0;\nexport const pub_0: number = 0;\nexport const pub_ref: typeof local_0 = 0;\n';
+  const hpRefSingle = emitDeclaration(hpWithRef, { file: 'hp_ref.ts' });
+  const [hpRefBatch] = await emitDeclarations([{ file: 'hp_ref.ts', source: Buffer.from(hpWithRef) }]);
+  assert.equal(hpRefBatch.code, hpRefSingle.code);
+  assert.equal(hpRefBatch.diagnostics.length, hpRefSingle.diagnostics.length);
+  assert.match(hpRefBatch.code, /declare const local_0/);
 });
