@@ -2,8 +2,15 @@
 
 const { createPulsecTransform, hasCustomTsconfigJsxImportSource } = require('./transform.cjs');
 
-const TS_JSX_ESBUILD_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
-const TS_ONLY_ESBUILD_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
+// Only exclude non-node_modules `.ts`/`.mts`/`.cts` from Vite's built-in esbuild by default.
+// Keeping `.tsx`/`.jsx` and `node_modules` out of esbuild.exclude ensures:
+// 1. `node_modules` TS files (e.g. ssr.noExternal) remain handled by Vite.
+// 2. If a later plugin or tsconfig sets a custom jsxImportSource (e.g. Preact) and pulsec
+//    delegates `.tsx`/`.jsx`, Vite's esbuild/oxc pipeline still transforms them.
+const TS_ONLY_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts)(?:\?|$)/i;
+const TS_ONLY_ALL_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
+const TS_JSX_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
+const TS_JSX_ALL_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
 
 function detectCustomJsxSource(config) {
   const custom = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
@@ -15,13 +22,11 @@ function detectCustomJsxSource(config) {
 
 /**
  * Vite plugin for ultra-fast TypeScript, TSX, and JSX transformation powered by pulsec.
- * Excludes transformed TS/TSX/JSX files from Vite's built-in esbuild transform to prevent
- * double transpilation while preserving Vite's build.target downleveling, minification,
- * and custom JSX runtimes (e.g. Preact).
  */
 function pulsec(options = {}) {
   const engine = createPulsecTransform(options);
   const disableEsbuild = options.disableEsbuild;
+  const includeNodeModules = Boolean(options.includeNodeModules);
 
   const plugin = {
     name: 'pulsec:vite',
@@ -34,11 +39,16 @@ function pulsec(options = {}) {
       }
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
-      // When user specifies `exclude` or `include`, let Vite's default pipeline handle files pulsec skips.
       if (options.exclude || options.include) return undefined;
+      // Only exclude .tsx/.jsx from esbuild when user explicitly pins `options.jsx`;
+      // otherwise keep .tsx/.jsx eligible for esbuild in case a later plugin configures Preact/Solid JSX.
+      const excludeJsx = options.jsx !== undefined;
+      const pattern = excludeJsx
+        ? (includeNodeModules ? TS_JSX_ALL_EXCLUDE : TS_JSX_NON_NM_EXCLUDE)
+        : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);
       return {
         esbuild: {
-          exclude: delegateJsx ? TS_ONLY_ESBUILD_EXCLUDE : TS_JSX_ESBUILD_EXCLUDE,
+          exclude: pattern,
         },
       };
     },

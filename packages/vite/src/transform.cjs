@@ -245,16 +245,66 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 /**
- * Lightweight check for non-react `jsxImportSource` in the nearest tsconfig.json
- * without loading the TypeScript compiler.
+ * Lightweight check for non-react `jsxImportSource` across `tsconfig.json` and its
+ * `extends` chain without loading the TypeScript compiler.
  */
+function resolveTsconfigExtends(fromDir, spec) {
+  const isRelOrAbs = spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..' || path.isAbsolute(spec);
+  if (isRelOrAbs) {
+    const candidate = path.resolve(fromDir, spec);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    if (!candidate.endsWith('.json') && fs.existsSync(`${candidate}.json`) && fs.statSync(`${candidate}.json`).isFile()) {
+      return `${candidate}.json`;
+    }
+    const dirCfg = path.join(candidate, 'tsconfig.json');
+    if (fs.existsSync(dirCfg) && fs.statSync(dirCfg).isFile()) return dirCfg;
+    return null;
+  }
+  const pkgs = spec.endsWith('.json') ? [spec] : [spec, `${spec}.json`, `${spec}/tsconfig.json`];
+  for (let i = 0; i < pkgs.length; i++) {
+    try {
+      return require.resolve(pkgs[i], { paths: [fromDir] });
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+function readTsconfigJsxImportSource(configPath, seen) {
+  try {
+    const real = fs.realpathSync(configPath);
+    if (seen.has(real)) return null;
+    seen.add(real);
+    const text = fs.readFileSync(real, 'utf8');
+    const own = /"jsxImportSource"\s*:\s*"([^"]+)"/.exec(text);
+    if (own) return own[1];
+    const extMatch = /"extends"\s*:\s*(?:\[([^\]]+)\]|"([^"]+)")/.exec(text);
+    if (extMatch) {
+      const specs = extMatch[2]
+        ? [extMatch[2]]
+        : Array.from(extMatch[1].matchAll(/"([^"]+)"/g), m => m[1]);
+      // Later extends override earlier ones in TS 5+.
+      for (let i = specs.length - 1; i >= 0; i--) {
+        const nextPath = resolveTsconfigExtends(path.dirname(real), specs[i]);
+        if (nextPath) {
+          const inherited = readTsconfigJsxImportSource(nextPath, seen);
+          if (inherited) return inherited;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function hasCustomTsconfigJsxImportSource(rootDir) {
   try {
     const tcPath = path.join(rootDir || process.cwd(), 'tsconfig.json');
     if (!fs.existsSync(tcPath)) return false;
-    const text = fs.readFileSync(tcPath, 'utf8');
-    const m = /"jsxImportSource"\s*:\s*"([^"]+)"/.exec(text);
-    return Boolean(m && m[1] !== 'react');
+    const src = readTsconfigJsxImportSource(tcPath, new Set());
+    return Boolean(src && src !== 'react');
   } catch {
     return false;
   }

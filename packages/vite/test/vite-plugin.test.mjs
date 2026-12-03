@@ -123,6 +123,25 @@ test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json
     const cfg2 = preactViaTsconfig.config({ root: tmp });
     assert.equal(cfg2.esbuild.exclude.test('/app/src/App.tsx'), false);
     assert.equal(preactViaTsconfig.transform('export const App = () => <div/>;\n', '/app/src/App.tsx'), null);
+
+    // R3: node_modules TS is NOT excluded from esbuild by default; inherited tsconfig jsxImportSource is detected.
+    const defaultPlugin = pulsec();
+    const defCfg = defaultPlugin.config({});
+    assert.equal(defCfg.esbuild.exclude.test('/app/node_modules/pkg/index.ts'), false);
+    assert.equal(defCfg.esbuild.exclude.test('/app/src/App.tsx'), false);
+    assert.equal(defCfg.esbuild.exclude.test('/app/src/index.ts'), true);
+
+    const extDir = path.join(tmp, 'extended');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(path.join(extDir, 'base.json'), JSON.stringify({
+      compilerOptions: { jsxImportSource: 'preact' },
+    }));
+    fs.writeFileSync(path.join(extDir, 'tsconfig.json'), JSON.stringify({
+      extends: './base.json',
+    }));
+    const extPlugin = pulsec();
+    extPlugin.config({ root: extDir });
+    assert.equal(extPlugin.transform('export const App = () => <div/>;\n', path.join(extDir, 'App.tsx')), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -218,6 +218,27 @@ test('Astra R2 regressions: scope-aware ESM/CJS detection (import.meta, TLA, asy
     fs.unlinkSync(itemTs);
     fs.writeFileSync(itemJs, 'export const n = 2;\n');
     assert.equal(cache.resolveCandidate(itemJs), itemJs);
+
+    // 6. R3: async arrow expression & async class method -> commonjs; template `${import.meta.url}` -> module
+    const arrowCjs = path.join(tmp, 'arrow-cjs.ts');
+    fs.writeFileSync(arrowCjs, 'const run = async (p: Promise<number>) => await p;\nmodule.exports = run;\n');
+    assert.equal(transformFile(arrowCjs, {}, new LoaderFsCache()).format, 'commonjs');
+
+    const clsCjs = path.join(tmp, 'cls-cjs.ts');
+    fs.writeFileSync(clsCjs, 'class C { async m(p: Promise<number>) { return await p; } }\nmodule.exports = C;\n');
+    assert.equal(transformFile(clsCjs, {}, new LoaderFsCache()).format, 'commonjs');
+
+    const tplEsm = path.join(tmp, 'tpl-esm.ts');
+    fs.writeFileSync(tplEsm, 'const msg: string = `url=${import.meta.url}`;\nconsole.log(msg);\n');
+    assert.equal(transformFile(tplEsm, {}, new LoaderFsCache()).format, 'module');
+
+    // 7. R3: adding higher-priority index.ts next to cached index.tsx takes effect on immediate next resolve
+    const prioDir = path.join(tmp, 'prio');
+    fs.mkdirSync(prioDir);
+    fs.writeFileSync(path.join(prioDir, 'index.tsx'), 'export const v: number = 1;\n');
+    assert.equal(cache.resolveCandidate(prioDir), path.join(prioDir, 'index.tsx'));
+    fs.writeFileSync(path.join(prioDir, 'index.ts'), 'export const v: number = 2;\n');
+    assert.equal(cache.resolveCandidate(prioDir), path.join(prioDir, 'index.ts'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

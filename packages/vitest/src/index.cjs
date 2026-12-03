@@ -10,8 +10,10 @@ function loadTransformEngine() {
 
 const { createPulsecTransform, hasCustomTsconfigJsxImportSource } = loadTransformEngine();
 
-const TS_JSX_ESBUILD_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
-const TS_ONLY_ESBUILD_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
+const TS_ONLY_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts)(?:\?|$)/i;
+const TS_ONLY_ALL_EXCLUDE = /\.(?:[cm]?ts)(?:\?|$)/i;
+const TS_JSX_NON_NM_EXCLUDE = /^(?!.*(?:\/|\\)node_modules(?:\/|\\)).*\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
+const TS_JSX_ALL_EXCLUDE = /\.(?:[cm]?ts|tsx|jsx)(?:\?|$)/i;
 
 function detectCustomJsxSource(config) {
   const custom = (config && config.oxc && config.oxc.jsx && config.oxc.jsx.importSource)
@@ -23,12 +25,6 @@ function detectCustomJsxSource(config) {
 
 /**
  * Vitest-optimized plugin powered by pulsec.
- *
- * Optimizations specific to Vitest:
- * - Forces `target: 'esnext'` and `module: 'preserve'` to skip browser downleveling.
- * - Skips plain `.js`/`.mjs`/`.cjs` files (`skipPlainJs: true`) so Node executes them directly.
- * - Excludes transformed TS/TSX/JSX files from esbuild to prevent double transpilation.
- * - Keeps `sourceMap: true` by default for accurate test failure stack traces with a larger LRU cache (1024).
  */
 function pulsecVitest(options = {}) {
   const resolvedOptions = {
@@ -48,6 +44,7 @@ function pulsecVitest(options = {}) {
 
   const engine = createPulsecTransform(resolvedOptions);
   const disableEsbuild = options.disableEsbuild;
+  const includeNodeModules = Boolean(options.includeNodeModules);
 
   const plugin = {
     name: 'pulsec:vitest',
@@ -61,9 +58,13 @@ function pulsecVitest(options = {}) {
       if (disableEsbuild === false) return undefined;
       if (disableEsbuild === true) return { esbuild: false };
       if (options.exclude || options.include) return undefined;
+      const excludeJsx = options.jsx !== undefined;
+      const pattern = excludeJsx
+        ? (includeNodeModules ? TS_JSX_ALL_EXCLUDE : TS_JSX_NON_NM_EXCLUDE)
+        : (includeNodeModules ? TS_ONLY_ALL_EXCLUDE : TS_ONLY_NON_NM_EXCLUDE);
       return {
         esbuild: {
-          exclude: delegateJsx ? TS_ONLY_ESBUILD_EXCLUDE : TS_JSX_ESBUILD_EXCLUDE,
+          exclude: pattern,
         },
       };
     },

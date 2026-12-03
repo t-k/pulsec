@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const moduleApi = require('node:module');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
+const vm = require('node:vm');
 
 let pulsecDir = null;
 function loadPulsec() {
@@ -139,167 +140,25 @@ function getPackageTypeUncached(filePath) {
 }
 
 /**
- * Scope-aware ESM syntax detector run on emitted JavaScript (types already stripped).
- * Detects static `import`/`export`, `import.meta`, and top-level `await` (outside functions).
+ * Exact V8 parser-based ESM syntax detector run on emitted JavaScript (types already stripped).
+ * Attempts to parse the code inside a non-async CommonJS wrapper function via `vm.Script`
+ * (parse-only, never executed). Any static `import`/`export`, `import.meta` (including inside
+ * template interpolations), or top-level `await` causes a SyntaxError in the wrapper, whereas
+ * `async () => await x`, `class { async m() { await x; } }`, and `module.exports` parse cleanly
+ * as CommonJS.
  */
 function detectEsmSyntaxInJs(code) {
-  const len = code.length;
-  let i = 0;
-  let braceDepth = 0;
-  let prevNonWs = '';
-  let pendingFnBody = false;
-  const fnBraceDepths = [];
-
-  const isIdStart = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
-  const isIdPart = c => isIdStart(c) || (c >= 48 && c <= 57);
-  const skipWs = pos => {
-    while (pos < len) {
-      const ch = code[pos];
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { pos++; continue; }
-      if (ch === '/' && code[pos + 1] === '/') {
-        pos += 2;
-        while (pos < len && code[pos] !== '\n' && code[pos] !== '\r') pos++;
-        continue;
-      }
-      if (ch === '/' && code[pos + 1] === '*') {
-        const end = code.indexOf('*/', pos + 2);
-        pos = end < 0 ? len : end + 2;
-        continue;
-      }
-      break;
+  try {
+    // Parse-only inside a non-async CJS function wrapper.
+    // eslint-disable-next-line no-new
+    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${code}\n})`);
+    return false;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return true;
     }
-    return pos;
-  };
-  const canStartRegex = ch => (
-    ch === '' || ch === '(' || ch === '[' || ch === '{' || ch === ',' || ch === ';'
-    || ch === ':' || ch === '=' || ch === '!' || ch === '&' || ch === '|' || ch === '?'
-    || ch === '+' || ch === '-' || ch === '*' || ch === '%' || ch === '^' || ch === '~'
-    || ch === '<' || ch === '>' || ch === '\n'
-  );
-
-  while (i < len) {
-    const c = code[i];
-    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
-    if (c === '\n') { prevNonWs = '\n'; i++; continue; }
-    if (c === '/' && code[i + 1] === '/') {
-      i += 2;
-      while (i < len && code[i] !== '\n' && code[i] !== '\r') i++;
-      continue;
-    }
-    if (c === '/' && code[i + 1] === '*') {
-      const end = code.indexOf('*/', i + 2);
-      i = end < 0 ? len : end + 2;
-      continue;
-    }
-    if (c === '/' && canStartRegex(prevNonWs)) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < len && code[j] !== '\n' && code[j] !== '\r') {
-        const rc = code[j];
-        if (rc === '\\') { j += 2; continue; }
-        if (rc === '[') inClass = true;
-        else if (rc === ']') inClass = false;
-        else if (rc === '/' && !inClass) { closed = true; j++; break; }
-        j++;
-      }
-      if (closed) {
-        while (j < len && isIdStart(code.charCodeAt(j))) j++;
-        i = j;
-        prevNonWs = 'r';
-        continue;
-      }
-    }
-    if (c === '"' || c === "'") {
-      const q = c;
-      i++;
-      while (i < len && code[i] !== q) {
-        if (code[i] === '\\') i += 2;
-        else i++;
-      }
-      if (i < len) i++;
-      prevNonWs = '"';
-      continue;
-    }
-    if (c === '`') {
-      i++;
-      while (i < len && code[i] !== '`') {
-        if (code[i] === '\\') i += 2;
-        else i++;
-      }
-      if (i < len) i++;
-      prevNonWs = '`';
-      continue;
-    }
-    if (c === '=' && code[i + 1] === '>') {
-      pendingFnBody = true;
-      prevNonWs = '>';
-      i += 2;
-      continue;
-    }
-    if (c === '{') {
-      braceDepth++;
-      if (pendingFnBody) {
-        fnBraceDepths.push(braceDepth);
-        pendingFnBody = false;
-      }
-      prevNonWs = '{';
-      i++;
-      continue;
-    }
-    if (c === '}') {
-      if (fnBraceDepths.length > 0 && fnBraceDepths[fnBraceDepths.length - 1] === braceDepth) {
-        fnBraceDepths.pop();
-      }
-      if (braceDepth > 0) braceDepth--;
-      prevNonWs = '}';
-      i++;
-      continue;
-    }
-
-    const cc = code.charCodeAt(i);
-    if (isIdStart(cc)) {
-      const isMember = prevNonWs === '.';
-      const start = i;
-      i++;
-      while (i < len && isIdPart(code.charCodeAt(i))) i++;
-      const word = code.slice(start, i);
-      prevNonWs = word === 'return' || word === 'case' || word === 'throw' || word === 'typeof' || word === 'in' || word === 'of'
-        ? '='
-        : 'a';
-      if (isMember) continue;
-
-      if (word === 'function') {
-        pendingFnBody = true;
-        continue;
-      }
-      if (word === 'import') {
-        const next = skipWs(i);
-        // `import.meta` is always ESM; `import(...)` dynamic import is valid in CJS too.
-        if (code[next] === '.') {
-          const afterDot = skipWs(next + 1);
-          if (code.startsWith('meta', afterDot) && !isIdPart(code.charCodeAt(afterDot + 4))) {
-            return true;
-          }
-        } else if (code[next] !== '(' && braceDepth === 0) {
-          return true;
-        }
-        continue;
-      }
-      if (word === 'export' && braceDepth === 0) {
-        return true;
-      }
-      if (word === 'await' && fnBraceDepths.length === 0) {
-        return true;
-      }
-      continue;
-    }
-
-    if (c === ';') pendingFnBody = false;
-    prevNonWs = c;
-    i++;
+    return false;
   }
-  return false;
 }
 
 /**
@@ -398,23 +257,17 @@ class LoaderFsCache {
       parentEntry = this.getDir(parent, true);
     }
     if (parentEntry && parentEntry.dirs.has(base)) {
-      let subEntry = this.getDir(basePath, false);
-      const findInSub = se => {
-        if (!se) return null;
+      // Check directory mtime before scanning index candidates so higher-priority
+      // additions (e.g. index.ts added next to cached index.tsx) take effect immediately.
+      const subEntry = this.getDir(basePath, true);
+      if (subEntry) {
         for (let i = 0; i < INDEX_FILES.length; i++) {
-          if (se.files.has(INDEX_FILES[i])) {
+          if (subEntry.files.has(INDEX_FILES[i])) {
             const full = path.join(basePath, INDEX_FILES[i]);
-            if (this.hasFile(full)) return full;
+            if (this.hasFile(full, false)) return full;
           }
         }
-        return null;
-      };
-      const firstHit = findInSub(subEntry);
-      if (firstHit) return firstHit;
-      // Refresh subdirectory itself in case files were added to an existing empty directory.
-      subEntry = this.getDir(basePath, true);
-      const refreshedHit = findInSub(subEntry);
-      if (refreshedHit) return refreshedHit;
+      }
     }
     return null;
   }
@@ -615,7 +468,7 @@ function transformFile(filePath, options = {}, cache = null) {
 function hasPreserveSymlinksFlag() {
   if (process.execArgv.includes('--preserve-symlinks')) return true;
   const nodeOpts = process.env.NODE_OPTIONS || '';
-  return /(?:^|\s)--preserve-symlinks(?=\s|$)/.test(nodeOpts);
+  return /(?:^|\s)["']?--preserve-symlinks["']?(?=\s|$)/.test(nodeOpts);
 }
 
 /**
