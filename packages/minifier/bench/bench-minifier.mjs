@@ -114,10 +114,11 @@ if (summaryPath) {
   fs.appendFileSync(summaryPath, md, 'utf8');
 }
 
-const pulsecMs = results[0].ms;
+/* Fair apples-to-apples primary comparison: string input vs string input */
+const pulsecStrMs = results[1].ms;
 const bestCompMs = Math.min(...results.slice(2).map(r => r.ms));
-console.log(`\nSpeedup vs fastest competitor: ${(bestCompMs / pulsecMs).toFixed(2)}x`);
-if (enforce && pulsecMs > bestCompMs) {
-  console.error(`FAIL: @pulsec/minifier (${pulsecMs.toFixed(3)}ms) is slower than fastest competitor (${bestCompMs.toFixed(3)}ms)`);
+console.log(`\nSpeedup vs fastest competitor (string vs string): ${(bestCompMs / pulsecStrMs).toFixed(2)}x (Buffer: ${(bestCompMs / results[0].ms).toFixed(2)}x)`);
+if (enforce && pulsecStrMs > bestCompMs) {
+  console.error(`FAIL: @pulsec/minifier string (${pulsecStrMs.toFixed(3)}ms) is slower than fastest competitor (${bestCompMs.toFixed(3)}ms)`);
   process.exit(1);
 }

@@ -810,7 +810,7 @@ static int32_t find_import_by_local(const bnd_mod_t *m, const uint8_t *src, uint
 bool bnd_parse_and_strip_module(bnd_mod_t *m) {
   if (!strip_to_owned_js(m)) {
     m->parse_failed = true;
-    m->parse_error = bnd_strdup("Failed to strip or allocate module source");
+    if (!m->parse_error) m->parse_error = bnd_strdup("Failed to strip or allocate module source");
     return false;
   }
 
@@ -1295,16 +1295,24 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
                   }
                   if (nf->count < nf->cap) nf->names[nf->count++] = ph;
                 } else {
-                  /* Reference inside default parameter initializer `function f(v = x)`: record ref! */
-                  int32_t imp_i = find_import_by_local(m, src, toks[pk].start, toks[pk].len);
-                  if (imp_i >= 0) {
-                    mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT);
-                    stmt_add_ref_import(st, (uint32_t)imp_i);
-                  } else {
-                    int32_t dec_i = find_decl_by_name(m, src, toks[pk].start, toks[pk].len);
-                    if (dec_i >= 0) {
-                      mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U);
-                      stmt_add_ref_decl(st, (uint32_t)dec_i);
+                  /* Reference inside default parameter initializer `function f(x, y = x)`:
+                   * check already-declared params in `nf` first so shadowed params are NOT resolved to top-level! */
+                  uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                  bool shadowed_param = false;
+                  for (uint32_t fi = 0; fi < nf->count; fi++) {
+                    if (nf->names[fi] == rh) { shadowed_param = true; break; }
+                  }
+                  if (!shadowed_param) {
+                    int32_t imp_i = find_import_by_local(m, src, toks[pk].start, toks[pk].len);
+                    if (imp_i >= 0) {
+                      mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT);
+                      stmt_add_ref_import(st, (uint32_t)imp_i);
+                    } else {
+                      int32_t dec_i = find_decl_by_name(m, src, toks[pk].start, toks[pk].len);
+                      if (dec_i >= 0) {
+                        mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U);
+                        stmt_add_ref_decl(st, (uint32_t)dec_i);
+                      }
                     }
                   }
                 }

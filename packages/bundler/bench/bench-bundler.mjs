@@ -153,21 +153,26 @@ try {
     },
   ]);
 
-  // Scenario 3: Incremental 1-file HMR update latency
+  // Scenario 3: Incremental 1-file HMR accepted update latency (verifies patch.type === 'update')
+  const hmrLeafPath = path.join(srcDir, 'mod_0.ts');
+  const origLeaf = fs.readFileSync(hmrLeafPath, 'utf8');
+  const hmrLeafCode = origLeaf + '\nif (import.meta.hot) import.meta.hot.accept();\n';
+  fs.writeFileSync(hmrLeafPath, hmrLeafCode, 'utf8');
   const hmrCtx = createBundler({ entry: entryFile, format: 'esm' });
   hmrCtx.build();
-  const leafPath = path.join(srcDir, 'mod_0.ts');
-  const origLeaf = fs.readFileSync(leafPath, 'utf8');
   const hmrSamples = [];
   for (let r = 0; r < ROUNDS; r++) {
-    fs.writeFileSync(leafPath, origLeaf + `// edit ${r}\n`, 'utf8');
+    fs.writeFileSync(hmrLeafPath, hmrLeafCode + `// edit ${r}\n`, 'utf8');
     const t0 = performance.now();
-    hmrCtx.update(leafPath);
+    const patch = hmrCtx.update(hmrLeafPath);
     hmrSamples.push(performance.now() - t0);
+    if (patch.type !== 'update') {
+      throw new Error(`Expected accepted HMR update patch, got ${patch.type}`);
+    }
   }
   const hmrMs = median(hmrSamples);
   hmrCtx.dispose();
-  console.log(`\n=== 3. Incremental 1-file HMR Update (${MOD_COUNT} TS modules) ===`);
+  console.log(`\n=== 3. Incremental 1-file HMR Accepted Update (${MOD_COUNT} TS modules) ===`);
   console.log(`  @pulsec/bundler createBundler.update  ${hmrMs.toFixed(3).padStart(8)} ms`);
 
   if (summaryPath) {

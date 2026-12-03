@@ -34,12 +34,23 @@ function toPosix(p) {
   return p.replace(/\\/g, '/');
 }
 
-function normalizeId(file, isVirtual) {
+function normalizeId(file, isVirtual, cwd) {
   if (isVirtual) {
     const norm = path.posix.normalize(toPosix(file));
     return norm.startsWith('./') ? norm.slice(2) : norm;
   }
-  return toPosix(path.resolve(file));
+  return toPosix(cwd ? path.resolve(cwd, file) : path.resolve(file));
+}
+
+function normalizeAcceptDepKey(ownerId, depSpec) {
+  if (typeof depSpec !== 'string') return depSpec;
+  if (depSpec.startsWith('./') || depSpec.startsWith('../')) {
+    const dir = path.posix.dirname(toPosix(ownerId));
+    const joined = dir === '.' ? depSpec : path.posix.join(dir, depSpec);
+    const norm = path.posix.normalize(joined);
+    return norm.startsWith('./') ? norm.slice(2) : norm;
+  }
+  return depSpec;
 }
 
 function compileModuleForHmr(file, source) {
@@ -78,9 +89,15 @@ function createHmrRuntime(initialEpoch = 1) {
         if (typeof depOrCb === 'function' || depOrCb === undefined) {
           inst.acceptSelfCb = depOrCb || (() => {});
         } else if (typeof depOrCb === 'string') {
-          inst.acceptDepCbs.set(depOrCb, maybeCb || (() => {}));
+          const cb = maybeCb || (() => {});
+          inst.acceptDepCbs.set(depOrCb, cb);
+          inst.acceptDepCbs.set(normalizeAcceptDepKey(id, depOrCb), cb);
         } else if (Array.isArray(depOrCb)) {
-          for (const d of depOrCb) inst.acceptDepCbs.set(d, maybeCb || (() => {}));
+          const cb = maybeCb || (() => {});
+          for (const d of depOrCb) {
+            inst.acceptDepCbs.set(d, cb);
+            inst.acceptDepCbs.set(normalizeAcceptDepKey(id, d), cb);
+          }
         }
       },
       dispose(cb) {
@@ -132,32 +149,40 @@ function createHmrRuntime(initialEpoch = 1) {
       for (const upd of patch.updates || []) {
         if (typeof upd.factory === 'function') {
           factories.set(upd.id, upd.factory);
+        } else if (typeof upd.code === 'string') {
+          factories.set(upd.id, new Function('exports', 'require', 'hot', upd.code));
         }
       }
 
       const reEvaluated = [];
+      const evaluatedSet = new Set();
       for (const b of patch.boundaries || []) {
         const boundaryId = b.file;
         const targets = b.acceptedTargets || [boundaryId];
         for (const tid of targets) {
-          const oldInst = instances.get(tid);
-          const nextData = {};
-          if (oldInst) {
-            for (const cb of oldInst.disposeCbs) cb(nextData);
-          }
-          const factory = factories.get(tid);
-          if (!factory) throw new Error(`Missing updated factory for ${tid}`);
-          const nextInst = createHotContext(tid, nextData);
-          instances.set(tid, nextInst);
-          factory(nextInst.exports, execModule, nextInst.hot);
-          reEvaluated.push(tid);
+          if (!evaluatedSet.has(tid)) {
+            evaluatedSet.add(tid);
+            const oldInst = instances.get(tid);
+            const nextData = {};
+            if (oldInst) {
+              for (const cb of oldInst.disposeCbs) cb(nextData);
+            }
+            const factory = factories.get(tid);
+            if (!factory) throw new Error(`Missing updated factory for ${tid}`);
+            const nextInst = createHotContext(tid, nextData);
+            instances.set(tid, nextInst);
+            factory(nextInst.exports, execModule, nextInst.hot);
+            reEvaluated.push(tid);
 
-          if (boundaryId === tid && oldInst && oldInst.acceptSelfCb) {
-            oldInst.acceptSelfCb(nextInst.exports);
-          } else if (boundaryId !== tid) {
+            if (boundaryId === tid && oldInst && oldInst.acceptSelfCb) {
+              oldInst.acceptSelfCb(nextInst.exports);
+            }
+          }
+          if (boundaryId !== tid) {
             const bInst = instances.get(boundaryId);
+            const updatedExports = instances.get(tid)?.exports;
             if (bInst && bInst.acceptDepCbs.has(tid)) {
-              bInst.acceptDepCbs.get(tid)(nextInst.exports);
+              bInst.acceptDepCbs.get(tid)(updatedExports);
             }
           }
         }
@@ -197,14 +222,16 @@ function createHmrRuntime(initialEpoch = 1) {
  */
 function createBundler(options = {}, bundleFn) {
   const isVirtual = Boolean(options.files && typeof options.files === 'object');
+  const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const fileMap = isVirtual ? { ...options.files } : null;
   const cache = analyzer.createAnalyzerCache();
-  const entries = Array.isArray(options.entries)
+  const rawEntries = Array.isArray(options.entries)
     ? options.entries
     : (options.entry ? [options.entry] : []);
-  if (entries.length === 0) {
+  if (rawEntries.length === 0) {
     throw new Error('createBundler() requires `entry` or non-empty `entries`');
   }
+  const entries = rawEntries.map(e => (isVirtual ? e : path.resolve(cwd, e)));
 
   let epoch = 0;
   let graph = analyzer.buildDependencyGraph({
@@ -234,11 +261,12 @@ function createBundler(options = {}, bundleFn) {
     const baseEpoch = epoch;
     const nextEpoch = epoch + 1;
 
-    /* Compute pre-update deletion impact before removing deleted nodes from graph */
+    /* Detect deletions in BOTH virtual and disk modes before mutating graph (Astra P1) */
+    const normChanged = list.map(f => normalizeId(f, isVirtual, cwd));
     const deletedNodes = [];
     if (isVirtual && updateOpts.files) {
       for (const [k, v] of Object.entries(updateOpts.files)) {
-        const nk = normalizeId(k, true);
+        const nk = normalizeId(k, true, cwd);
         if (v === null || v === undefined) {
           if (graph.nodes.has(nk)) deletedNodes.push(nk);
           delete fileMap[k];
@@ -247,18 +275,33 @@ function createBundler(options = {}, bundleFn) {
           fileMap[nk] = v;
         }
       }
+    } else if (!isVirtual) {
+      for (const nf of normChanged) {
+        if (graph.nodes.has(nf) && !fs.existsSync(nf)) deletedNodes.push(nf);
+      }
     }
 
-    const prePlan = deletedNodes.length > 0 ? graph.computeHmrUpdate(deletedNodes) : null;
-
     /* Incrementally update dependency graph */
-    graph.update(list, { files: updateOpts.files, pruneOrphans: true });
+    graph.update(normChanged, { files: updateOpts.files, pruneOrphans: true });
 
-    const normChanged = list.map(f => normalizeId(f, isVirtual));
+    if (deletedNodes.length > 0) {
+      epoch = nextEpoch;
+      return {
+        type: 'full-reload',
+        baseEpoch,
+        epoch: nextEpoch,
+        reason: 'module-deleted',
+        boundaries: [],
+        affectedModules: deletedNodes,
+        unacceptedPaths: [],
+        updates: [],
+      };
+    }
+
     const plan = graph.computeHmrUpdate(normChanged);
     epoch = nextEpoch;
 
-    if ((prePlan && prePlan.type === 'full-reload') || plan.type === 'full-reload') {
+    if (plan.type === 'full-reload') {
       return {
         type: 'full-reload',
         baseEpoch,
@@ -270,9 +313,10 @@ function createBundler(options = {}, bundleFn) {
       };
     }
 
-    /* Compile ONLY changed/affected modules (sub-millisecond incremental HMR!) */
+    /* Compile ONLY changed modules that belong to the reachable dependency graph (Astra P1 security) */
     const updates = [];
     for (const id of normChanged) {
+      if (!graph.nodes.has(id)) continue;
       const src = isVirtual
         ? fileMap[id]
         : (fs.existsSync(id) ? fs.readFileSync(id, 'utf8') : null);
@@ -343,6 +387,16 @@ function encodeWsTextFrame(text) {
   return Buffer.concat([header, payload]);
 }
 
+function isAllowedLocalOrigin(origin) {
+  if (!origin) return true; /* Non-browser clients without Origin header */
+  try {
+    const u = new URL(origin);
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Create a lightweight zero-dependency HTTP + WebSocket HMR dev server.
  */
@@ -352,14 +406,24 @@ function createDevServer(options = {}, bundleFn) {
   const sockets = new Set();
   const host = options.host || '127.0.0.1';
   const port = typeof options.port === 'number' ? options.port : 0;
+  const maxQueuedBytes = 1024 * 1024;
 
-  let latestCode = initial.code;
+  const latestChunks = new Map();
+  function syncChunks(res) {
+    latestChunks.clear();
+    for (const ch of res.chunks || []) {
+      latestChunks.set(ch.fileName, ch.code);
+    }
+    latestChunks.set('bundle.js', res.code);
+  }
+  syncChunks(initial);
 
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
-    if (urlPath === '/' || urlPath === '/bundle.js') {
+    const key = urlPath === '/' ? 'bundle.js' : urlPath.replace(/^\/+/, '');
+    if (latestChunks.has(key)) {
       res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
-      res.end(latestCode);
+      res.end(latestChunks.get(key));
       return;
     }
     res.writeHead(404);
@@ -367,8 +431,11 @@ function createDevServer(options = {}, bundleFn) {
   });
 
   server.on('upgrade', (req, socket) => {
+    const reqPath = (req.url || '/').split('?')[0];
+    const origin = req.headers.origin;
     const key = req.headers['sec-websocket-key'];
-    if (!key) {
+    if (!key || !isAllowedLocalOrigin(origin) || (reqPath !== '/' && reqPath !== '/__pulsec_hmr')) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -383,6 +450,13 @@ function createDevServer(options = {}, bundleFn) {
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
     sockets.add(socket);
+    socket.on('data', (chunk) => {
+      /* Handle RFC 6455 Close frame (opcode 0x8) */
+      if (chunk.length > 0 && (chunk[0] & 0x0F) === 0x08) {
+        sockets.delete(socket);
+        try { socket.end(Buffer.from([0x88, 0x00])); } catch { /* ignore */ }
+      }
+    });
     socket.on('close', () => sockets.delete(socket));
     socket.on('error', () => sockets.delete(socket));
   });
@@ -390,16 +464,20 @@ function createDevServer(options = {}, bundleFn) {
   function broadcast(payload) {
     const frame = encodeWsTextFrame(JSON.stringify(payload));
     for (const sock of sockets) {
+      if (sock.destroyed || sock.writableLength > maxQueuedBytes) {
+        sockets.delete(sock);
+        try { sock.destroy(); } catch { /* ignore */ }
+        continue;
+      }
       try { sock.write(frame); } catch { sockets.delete(sock); }
     }
   }
 
   function notifyChange(changedFiles, updateOpts = {}) {
     const patch = bundler.update(changedFiles, updateOpts);
-    if (patch.type === 'full-reload') {
-      const rebuilt = bundler.rebuild();
-      latestCode = rebuilt.code;
-    }
+    /* Always keep HTTP chunk map fresh so newly connected or reloading clients get the latest epoch! */
+    const rebuilt = bundler.rebuild();
+    syncChunks(rebuilt);
     broadcast(patch);
     return patch;
   }

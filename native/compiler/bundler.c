@@ -1305,8 +1305,18 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
   if (!splitting && opts->entry_count == 1U) {
     cplans = (chunk_plan_t *)calloc(1U, sizeof(chunk_plan_t));
+    if (!cplans) {
+      free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+      out->error_message = bnd_strdup("Out of memory");
+      return false;
+    }
     cplan_count = 1U;
     cplans[0].mods = (uint32_t *)malloc((size_t)(exec_len + 1U) * sizeof(uint32_t));
+    if (!cplans[0].mods) {
+      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+      out->error_message = bnd_strdup("Out of memory");
+      return false;
+    }
     for (uint32_t i = 0; i < exec_len; i++) {
       if (g.mods[exec_order[i]].any_live) {
         cplans[0].mods[cplans[0].mod_count++] = exec_order[i];
@@ -1388,18 +1398,21 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       cplans[ci].is_dynamic = !cplans[ci].is_entry;
       memcpy(&plan_masks[(size_t)ci * words], &masks[(size_t)rm * words], (size_t)words * sizeof(uint64_t));
       char *base = path_basename_no_ext(g.mods[rm].path);
-      char fn[256];
-      if (cplans[ci].is_entry) snprintf(fn, sizeof(fn), "%s.js", base);
-      else snprintf(fn, sizeof(fn), "%s-%08x.js", base, (uint32_t)(bnd_fnv1a_cstr(g.mods[rm].path) & 0xFFFFFFFFU));
-      uint32_t dup_idx = 1U;
-      while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
-        snprintf(fn, sizeof(fn), "%s-%u.js", base, dup_idx++);
+      size_t blen = strlen(base);
+      size_t fcap = blen + 32U;
+      char *fn = (char *)malloc(fcap);
+      if (fn) {
+        if (cplans[ci].is_entry) snprintf(fn, fcap, "%s.js", base);
+        else snprintf(fn, fcap, "%s-%08x.js", base, (uint32_t)(bnd_fnv1a_cstr(g.mods[rm].path) & 0xFFFFFFFFU));
+        uint32_t dup_idx = 1U;
+        while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
+          snprintf(fn, fcap, "%s-%u.js", base, dup_idx++);
+        }
+        bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
+        cplans[ci].file_name = fn;
       }
-      bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
-      cplans[ci].file_name = bnd_strdup(fn);
       free(base);
     }
-    bnd_u64_set_free(&used_chunk_names);
 
     /* Assign every live module IN DETERMINISTIC EXECUTION ORDER (exec_order) so intra-chunk eval order is preserved! (Astra P1) */
     for (uint32_t ei = 0; ei < exec_len; ei++) {
@@ -1421,13 +1434,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         cplans[ci].entry_mod = -1;
         memcpy(&plan_masks[(size_t)ci * words], &masks[(size_t)mid * words], (size_t)words * sizeof(uint64_t));
         char fn[64];
-        snprintf(fn, sizeof(fn), "chunk-%u.js", ci);
+        uint32_t cid_num = ci;
+        snprintf(fn, sizeof(fn), "chunk-%u.js", cid_num);
+        while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
+          snprintf(fn, sizeof(fn), "chunk-%u.js", ++cid_num);
+        }
+        bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
         cplans[ci].file_name = bnd_strdup(fn);
         found = (int32_t)ci;
       }
       cplans[found].mods[cplans[found].mod_count++] = mid;
       mod_to_chunk[mid] = found;
     }
+    bnd_u64_set_free(&used_chunk_names);
 
     free(plan_masks);
     free(masks);
@@ -1603,9 +1622,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           if (!cn) continue;
           bnd_u64_set_add(&emitted_exps, bnd_fnv1a_cstr(ename));
           if (ep_count >= ep_cap) {
-            ep_cap *= 2U;
-            exp_pair_t *np = (exp_pair_t *)realloc(epairs, (size_t)ep_cap * sizeof(exp_pair_t));
-            if (np) epairs = np;
+            uint32_t ncap = ep_cap * 2U;
+            exp_pair_t *np = (ncap > ep_cap)
+              ? (exp_pair_t *)realloc(epairs, (size_t)ncap * sizeof(exp_pair_t)) : NULL;
+            if (np) { epairs = np; ep_cap = ncap; }
           }
           if (ep_count < ep_cap) epairs[ep_count++] = (exp_pair_t){ ename, cn };
         }
@@ -1617,15 +1637,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             if (g.mods[tm].exports[e].is_default) continue;
             const char *ename = g.mods[tm].exports[e].exported_name;
             if (bnd_u64_set_has(&emitted_exps, bnd_fnv1a_cstr(ename))) continue;
-            export_target_t t = resolve_export_rec(&g, tm, ename, ev, 0);
-            if (!t.found || t.mod_id < 0 || t.decl_idx < 0) continue;
+            export_target_t t = resolve_export_rec(&g, (uint32_t)cp->entry_mod, ename, ev, 0);
+            if (!t.found || t.ambiguous || t.mod_id < 0 || t.decl_idx < 0) continue;
             const char *cn = g.mods[t.mod_id].decls[t.decl_idx].canonical_name;
             if (!cn) continue;
             bnd_u64_set_add(&emitted_exps, bnd_fnv1a_cstr(ename));
             if (ep_count >= ep_cap) {
-              ep_cap *= 2U;
-              exp_pair_t *np = (exp_pair_t *)realloc(epairs, (size_t)ep_cap * sizeof(exp_pair_t));
-              if (np) epairs = np;
+              uint32_t ncap = ep_cap * 2U;
+              exp_pair_t *np = (ncap > ep_cap)
+                ? (exp_pair_t *)realloc(epairs, (size_t)ncap * sizeof(exp_pair_t)) : NULL;
+              if (np) { epairs = np; ep_cap = ncap; }
             }
             if (ep_count < ep_cap) epairs[ep_count++] = (exp_pair_t){ ename, cn };
           }
@@ -1725,6 +1746,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       } else {
         tmt_min_buf_free(&min_out);
       }
+    }
+
+    if (buf.oom) {
+      tmt_min_buf_free(&buf);
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
+      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+      tmt_bnd_result_free(out);
+      out->error_message = bnd_strdup("Out of memory assembling bundle output");
+      return false;
     }
 
     ch->code = buf.data;
