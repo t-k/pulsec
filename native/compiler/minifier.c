@@ -1590,41 +1590,63 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
-    /* Assign shortest unique names in O(S) amortized time!
-     * Each scope tracks `next_ord` and checks `global_names`, `pinned_names`,
-     * and ancestor/same-scope `used_mangled` in O(depth) = O(1). */
-    for (uint32_t i = 0; i < sc->sym_count && !sc->oom; i++) {
-      min_sym_t *sym = &sc->syms[i];
-      if (sym->pinned) continue;
-      int32_t sid = sym->scope_id;
-      for (;;) {
-        char cand[16];
-        uint32_t clen = encode_mangled_name(sc->scopes[sid].next_ord++, cand);
-        if (is_js_reserved(cand, clen)) continue;
-        uint64_t ch = fnv1a_bytes((const uint8_t *)cand, clen);
-        if (u64_set_has(&sc->global_names, ch)) continue;
-        if (u64_set_has(&sc->pinned_names, ch)) continue;
+    /* Assign shortest unique names in O(S + scopes) top-down scope order!
+     * Because `scope_push` always assigns `parent < child`, processing scopes in ascending `sid`
+     * order guarantees EVERY symbol in every ancestor scope (including hoisted sibling functions
+     * declared later in source!) is already registered in `used_mangled` before any child scope runs. */
+    int32_t *sc_head = (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
+    int32_t *sc_tail = (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
+    int32_t *sym_next = (int32_t *)malloc((size_t)sc->sym_count * sizeof(int32_t));
+    if (!sc_head || !sc_tail || !sym_next) {
+      free(sc_head); free(sc_tail); free(sym_next);
+      sc->oom = true;
+    } else {
+      for (uint32_t s = 0; s < sc->scope_count; s++) { sc_head[s] = -1; sc_tail[s] = -1; }
+      for (uint32_t i = 0; i < sc->sym_count; i++) {
+        sym_next[i] = -1;
+        if (sc->syms[i].pinned) continue;
+        int32_t sid = sc->syms[i].scope_id;
+        if (sid < 0 || (uint32_t)sid >= sc->scope_count) continue;
+        if (sc_head[sid] < 0) sc_head[sid] = (int32_t)i;
+        else sym_next[sc_tail[sid]] = (int32_t)i;
+        sc_tail[sid] = (int32_t)i;
+      }
+      for (uint32_t sid = 0; sid < sc->scope_count && !sc->oom; sid++) {
+        for (int32_t idx = sc_head[sid]; idx >= 0 && !sc->oom; idx = sym_next[idx]) {
+          min_sym_t *sym = &sc->syms[idx];
+          for (;;) {
+            char cand[16];
+            uint32_t clen = encode_mangled_name(sc->scopes[sid].next_ord++, cand);
+            if (is_js_reserved(cand, clen)) continue;
+            uint64_t ch = fnv1a_bytes((const uint8_t *)cand, clen);
+            if (u64_set_has(&sc->global_names, ch)) continue;
+            if (u64_set_has(&sc->pinned_names, ch)) continue;
 
-        /* Check collision with same scope and ancestor scopes in O(scope_depth) */
-        bool clash = false;
-        int32_t p = sid;
-        while (p >= 0) {
-          if (u64_set_has(&sc->used_mangled, mix_scope_name(p, ch))) {
-            clash = true;
-            break;
+            /* Check collision with same scope and ancestor scopes in O(scope_depth) */
+            bool clash = false;
+            int32_t p = (int32_t)sid;
+            while (p >= 0) {
+              if (u64_set_has(&sc->used_mangled, mix_scope_name(p, ch))) {
+                clash = true;
+                break;
+              }
+              p = sc->scopes[p].parent;
+            }
+            if (!clash) {
+              if (!u64_set_insert(&sc->used_mangled, mix_scope_name((int32_t)sid, ch))) {
+                sc->oom = true;
+                break;
+              }
+              memcpy(sym->mangled, cand, clen + 1U);
+              sym->mangled_len = (uint8_t)clen;
+              break;
+            }
           }
-          p = sc->scopes[p].parent;
-        }
-        if (!clash) {
-          if (!u64_set_insert(&sc->used_mangled, mix_scope_name(sid, ch))) {
-            sc->oom = true;
-            break;
-          }
-          memcpy(sym->mangled, cand, clen + 1U);
-          sym->mangled_len = (uint8_t)clen;
-          break;
         }
       }
+      free(sc_head);
+      free(sc_tail);
+      free(sym_next);
     }
   }
 

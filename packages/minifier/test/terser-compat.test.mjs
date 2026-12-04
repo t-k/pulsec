@@ -30,3 +30,21 @@ for (const [name, src] of CASES) {
     assert.deepEqual(actual, expected, `minified code diverged:\n${min}`);
   });
 }
+
+test('Differential regression: inner local const never shadows later-declared hoisted outer sibling function', () => {
+  const src = `
+    (function outer() {
+      function first() {
+        const res = second();
+        const localAfter = 10;
+        return res + localAfter;
+      }
+      function second() {
+        return 32;
+      }
+      return first();
+    })();
+  `;
+  const min = minify(src, { whitespace: true, syntax: true, identifiers: true });
+  assert.equal(runJs('return ' + min.code), 42);
+});

@@ -4,6 +4,25 @@ All notable changes to `pulsec` and the `@pulsec/*` package family are documente
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Automated Differential Verification & Delta-Minimizer (`scripts/verify-differential.mjs`)**: Added a seeded structured fuzzer and differential oracle comparing `@pulsec/bundler` (unminified & minified) and `@pulsec/minifier` directly against Node.js native ESM/VM execution (return values, exact side-effect traces, and thrown errors), complete with automatic ddmin delta-minimization (`packages/bundler/test/differential.test.mjs`).
+- **Automated README Example Verification (`packages/bundler/test/readme-examples.test.mjs`)**: Executes `@pulsec/bundler` and `@pulsec/minifier` README programmatic API, HMR dev server, and CLI examples in CI to prevent documentation drift.
+
+### Changed
+- **SCC-Level Shared Promise & Dynamic-Entry Lazy Evaluation (`native/compiler/bundler.c`)**:
+  - Replaced recursive `tarjan_dfs()` with an explicit iterative stack (`tarjan_frame_t`) to prevent C stack overflow on deep dependency graphs.
+  - Moved lazy module evaluation from per-module Promises to a single shared Promise per Tarjan SCC (`__lazy_scc_p_<cid>` / `__load_scc_<cid>(startId)`): evaluation completion AND rejection (same Error object identity) are shared atomically across every module in the SCC, while dispatching from the exact runtime `import()` entry module and launching sibling TLA dependencies via `Promise.all` to match ECMA-262 `InnerModuleEvaluation`.
+- **ECMA-262 §10.4.6 Module Namespace Exotic Objects**: Unified static `import * as ns` and dynamic `import()` onto a shared `__esmNS` Proxy helper with null prototype, non-extensible seal, lexicographically sorted own keys (including transitive `export *` re-exports), spec-compliant `getOwnPropertyDescriptor` (`value`, `writable: true`) and `defineProperty` (including `Symbol.toStringTag` and `{ get: undefined }`), computed string keys (`__proto__`, escaped string export names), shared object identity (`ns1 === ns2 === await import(...)`), and Scope Hoisting built-in name reservation (`Object`, `Symbol`, `Promise`, `Reflect`, `Proxy`, `globalThis`).
+- **Patch-Delta Source Map v3 Composition**: Added per-patch UTF-16 column anchors (`bnd_sm_anchor_t`) and per-span multi-line tracking in `emit_module_worker` / `build_sourcemap_v3` so Scope Hoisting identifier renames, shorthand expansions, `export default` prefixes, and multi-line `import()` rewrites preserve exact original line and column coordinates.
+- **Minimum Dependency Alignment**: Updated `"pulsec"` minimum dependency to `"^0.4.6"` in `@pulsec/bundler`, `@pulsec/minifier`, and `@pulsec/analyzer` (and `"@pulsec/analyzer": "^0.2.2"`, `"@pulsec/minifier": "^0.1.1"` in `@pulsec/bundler`).
+
+### Fixed
+- **Minifier Top-Down Scope Mangling (`native/compiler/minifier.c`)**: Fixed a scope-order mangling bug (caught by our new differential fuzzer) where an inner local binding could shadow a later-declared hoisted outer sibling function, causing a TDZ `ReferenceError`. Mangled names are now assigned in O(S + scopes) top-down scope order.
+- **Transitive `export *`, String Export Escapes & Code-Splitting Namespace Linking**: Added transitive `collect_all_exports_rec` across Tree Shaking, MNOs, entry exports, and cross-chunk splitting imports; decoded string escape sequences (`\uXXXX`, `\u{...}`, `\xXX`) in `unquote_str()`; emitted ES2022 string export names (`export { x as "x-y" }`); and propagated OOM errors cleanly from `reserved`, cross-chunk linkers, and `sm_lines`.
+- **README & CLI Fixes**: Fixed `packages/bundler/README.md` (`server.listen()`, `--outdir`), added `--out-dir` alias in `pulsec-bundle`, and added `--module` / `--define K=V` support in `pulsec-minify`.
+
 ## [0.4.6] - 2026-12-04
 
 ### Added

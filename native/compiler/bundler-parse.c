@@ -47,6 +47,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   tmt_min_buf_free(&m->emitted);
   free(m->emitted_orig_lines);
   free(m->emitted_orig_cols);
+  free(m->emitted_anchors);
   memset(m, 0, sizeof(*m));
 }
 
@@ -638,9 +639,105 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
   return true;
 }
 
+static int bnd_hex_val(uint8_t c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static size_t bnd_encode_utf8(uint32_t cp, char out[4]) {
+  if (cp <= 0x7FU) { out[0] = (char)cp; return 1U; }
+  if (cp <= 0x7FFU) {
+    out[0] = (char)(0xC0U | (cp >> 6));
+    out[1] = (char)(0x80U | (cp & 0x3FU));
+    return 2U;
+  }
+  if (cp <= 0xFFFFU) {
+    out[0] = (char)(0xE0U | (cp >> 12));
+    out[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[2] = (char)(0x80U | (cp & 0x3FU));
+    return 3U;
+  }
+  if (cp <= 0x10FFFFU) {
+    out[0] = (char)(0xF0U | (cp >> 18));
+    out[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+    out[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[3] = (char)(0x80U | (cp & 0x3FU));
+    return 4U;
+  }
+  return 0U;
+}
+
 static char *unquote_str(const uint8_t *src, const bnd_tok_t *t) {
   if (t->len < 2U) return bnd_strdup("");
-  return bnd_strndup((const char *)(src + t->start + 1U), t->len - 2U);
+  const uint8_t *s = src + t->start + 1U;
+  uint32_t len = t->len - 2U;
+  char *out = (char *)malloc((size_t)len + 4U);
+  if (!out) return NULL;
+  size_t w = 0;
+  for (uint32_t i = 0; i < len; ) {
+    if (s[i] != '\\' || i + 1U >= len) {
+      out[w++] = (char)s[i++];
+      continue;
+    }
+    i++; /* skip '\\' */
+    uint8_t esc = s[i++];
+    if (esc == 'n') { out[w++] = '\n'; }
+    else if (esc == 'r') { out[w++] = '\r'; }
+    else if (esc == 't') { out[w++] = '\t'; }
+    else if (esc == 'b') { out[w++] = '\b'; }
+    else if (esc == 'f') { out[w++] = '\f'; }
+    else if (esc == 'v') { out[w++] = '\v'; }
+    else if (esc == '0' && (i >= len || s[i] < '0' || s[i] > '9')) { out[w++] = '\0'; }
+    else if (esc == 'x' && i + 1U < len) {
+      int h0 = bnd_hex_val(s[i]), h1 = bnd_hex_val(s[i + 1U]);
+      if (h0 >= 0 && h1 >= 0) {
+        char u8[4];
+        size_t ul = bnd_encode_utf8((uint32_t)((h0 << 4) | h1), u8);
+        memcpy(out + w, u8, ul);
+        w += ul;
+        i += 2U;
+      } else {
+        out[w++] = 'x';
+      }
+    } else if (esc == 'u' && i < len && s[i] == '{') {
+      uint32_t j = i + 1U;
+      uint32_t cp = 0;
+      bool ok = (j < len && s[j] != '}');
+      while (j < len && s[j] != '}') {
+        int hv = bnd_hex_val(s[j++]);
+        if (hv < 0 || cp > 0x10FFFFU) { ok = false; break; }
+        cp = (cp << 4) | (uint32_t)hv;
+      }
+      if (ok && j < len && s[j] == '}' && cp <= 0x10FFFFU) {
+        char u8[4];
+        size_t ul = bnd_encode_utf8(cp, u8);
+        memcpy(out + w, u8, ul);
+        w += ul;
+        i = j + 1U;
+      } else {
+        out[w++] = 'u';
+      }
+    } else if (esc == 'u' && i + 3U < len) {
+      int h0 = bnd_hex_val(s[i]), h1 = bnd_hex_val(s[i + 1U]);
+      int h2 = bnd_hex_val(s[i + 2U]), h3 = bnd_hex_val(s[i + 3U]);
+      if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+        uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+        char u8[4];
+        size_t ul = bnd_encode_utf8(cp, u8);
+        memcpy(out + w, u8, ul);
+        w += ul;
+        i += 4U;
+      } else {
+        out[w++] = 'u';
+      }
+    } else {
+      out[w++] = (char)esc;
+    }
+  }
+  out[w] = '\0';
+  return out;
 }
 
 static uint32_t find_close(const uint8_t *src, const bnd_tok_t *toks, uint32_t n,

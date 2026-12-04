@@ -50,14 +50,16 @@ const initial = bundler.build();
 const patch = bundler.update('src/component.ts');
 
 const server = createDevServer({ entry: 'src/index.ts', cwd: process.cwd(), port: 3000 });
-await server.start();
+await server.listen();
+// ...
+await server.close();
 ```
 
 ## CLI
 
 ```bash
-npx pulsec-bundle src/index.ts --out-dir dist --format esm --minify --sourcemap
-npx pulsec-bundle src/a.ts src/b.ts --out-dir dist --splitting
+npx pulsec-bundle src/index.ts --outdir dist --format esm --minify --sourcemap
+npx pulsec-bundle src/a.ts src/b.ts --outdir dist --splitting
 ```
 
 ## License

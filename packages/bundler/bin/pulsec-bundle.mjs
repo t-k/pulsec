@@ -7,7 +7,7 @@ const opts = { write: false };
 
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
-  if (a === '--outdir' || a === '-o') {
+  if (a === '--outdir' || a === '--out-dir' || a === '-o') {
     opts.outDir = args[++i];
     opts.write = true;
   } else if (a === '--format' || a === '-f') {

@@ -252,6 +252,14 @@ typedef struct {
 } bnd_ref_t;
 
 typedef struct {
+  uint32_t emitted_line; /* 0-based line within m->emitted */
+  uint32_t emitted_col;  /* 0-based UTF-16 column within m->emitted line */
+  uint32_t orig_line;    /* 0-based line within m->js */
+  uint32_t orig_col;     /* 0-based UTF-16 column within m->js line */
+  uint8_t is_patch;      /* 1 = start of patched span (pin to orig_col), 0 = 1:1 span */
+} bnd_sm_anchor_t;
+
+typedef struct {
   uint32_t id;             /* deterministic module index */
   char *path;              /* normalized canonical path */
   uint8_t *raw_src;        /* original loaded source (UTF-8) */
@@ -302,6 +310,9 @@ typedef struct {
   uint32_t *emitted_orig_cols;  /* 0-based UTF-16 column offset in original line */
   uint32_t emitted_line_count;
   uint32_t emitted_line_cap;
+  bnd_sm_anchor_t *emitted_anchors;
+  uint32_t emitted_anchor_count;
+  uint32_t emitted_anchor_cap;
   bool emit_failed;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
 } bnd_mod_t;

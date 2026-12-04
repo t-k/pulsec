@@ -293,3 +293,110 @@ test('esbuild/Rollup compat: differential execution matches native Node.js ESM a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+/* -------------------------------------------------------------------------
+ * 7. P2: Patch-delta Source Map v3 column accuracy across Scope Hoisting renames
+ * ------------------------------------------------------------------------- */
+test('Source Map v3 P2: Scope Hoisting rename preserves exact original column for subsequent tokens (minified & unminified)', () => {
+  const dir = makeTmpDir('pulsec-sm-patch-col-');
+  try {
+    const aSrc = 'export const val = 10; export function getA() { return val + 1; }\n';
+    const bSrc = 'export const val = 20; export function getB() { return val + 9999; }\n';
+    writeFiles(dir, {
+      'src/a.js': aSrc,
+      'src/b.js': bSrc,
+      'src/entry.js': 'import { getA } from "./a.js";\nimport { getB } from "./b.js";\nexport const sum = getA() + getB();\n',
+    });
+
+    const expectedCol9999 = bSrc.indexOf('9999');
+    assert.ok(expectedCol9999 > 0);
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.js',
+        cwd: dir,
+        format: 'esm',
+        sourcemap: true,
+        minify,
+      });
+      const sm = new SourceMap(JSON.parse(res.chunks[0].map));
+      const lines = res.chunks[0].code.split('\n');
+      let foundLine = -1;
+      let foundCol = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('9999');
+        if (ci >= 0) {
+          foundLine = li;
+          foundCol = ci;
+          break;
+        }
+      }
+      assert.ok(foundLine >= 0, `expected 9999 in bundle (minify=${minify})`);
+      const entry = sm.findEntry(foundLine, foundCol);
+      assert.ok(entry && entry.originalSource, `missing mapping for 9999 (minify=${minify})`);
+      assert.ok(entry.originalSource.endsWith('b.js'), `expected b.js, got ${entry.originalSource}`);
+      assert.equal(entry.originalLine, 0);
+      const resolvedCol = minify
+        ? entry.originalColumn
+        : entry.originalColumn + (foundCol - entry.generatedColumn);
+      assert.equal(
+        resolvedCol,
+        expectedCol9999,
+        `column drift after Scope Hoisting rename (minify=${minify}): got ${resolvedCol}, expected ${expectedCol9999}`
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 8. Codex Sol R1: Multi-line import() rewrite preserves exact line numbers for subsequent lines
+ * ------------------------------------------------------------------------- */
+test('Source Map v3 Sol R1: multi-line import() patch preserves original line numbers on subsequent lines', () => {
+  const dir = makeTmpDir('pulsec-sm-multiline-patch-');
+  try {
+    writeFiles(dir, {
+      'src/x.js': 'export const x = 1;\n',
+      'src/entry.js': [
+        'export async function run() {',
+        '  const m = await import(',
+        '    "./x.js"',
+        '  );',
+        '  return 98765 + m.x;',
+        '}',
+      ].join('\n') + '\n',
+    });
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.js',
+        cwd: dir,
+        format: 'esm',
+        splitting: false,
+        sourcemap: true,
+        minify,
+      });
+      const sm = new SourceMap(JSON.parse(res.chunks[0].map));
+      const lines = res.chunks[0].code.split('\n');
+      let foundLine = -1;
+      let foundCol = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('98765');
+        if (ci >= 0) {
+          foundLine = li;
+          foundCol = ci;
+          break;
+        }
+      }
+      assert.ok(foundLine >= 0, `expected 98765 in bundle (minify=${minify})`);
+      const entry = sm.findEntry(foundLine, foundCol);
+      assert.ok(entry && entry.originalSource, `missing mapping for 98765 (minify=${minify})`);
+      assert.ok(entry.originalSource.endsWith('entry.js'));
+      assert.equal(entry.originalLine, 4, `wrong line after multi-line import() patch (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

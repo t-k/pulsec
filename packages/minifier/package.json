@@ -57,6 +57,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.4.5"
+    "pulsec": "^0.4.6"
   }
 }

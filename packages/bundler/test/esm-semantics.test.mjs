@@ -365,3 +365,340 @@ test('ESM semantics P0: concurrent Promise.all([import(a), import(b)]) waits for
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 10. P0: SCC-level failure propagation in cyclic lazy modules (exact Node.js ESM parity)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: cyclic lazy SCC failure rejects both A and B on sequential and concurrent import()', async () => {
+  const dir = makeTmpDir('pulsec-esm-scc-fail-');
+  try {
+    writeFiles(dir, {
+      'src/a.mjs': `
+        import { b } from './b.mjs';
+        export const a = b + 1;
+        throw new Error('a failed');
+      `,
+      'src/b.mjs': `
+        import { a } from './a.mjs';
+        export const b = 41;
+        export function readA() { return a; }
+      `,
+      'src/entry.mjs': `
+        export async function runSequential() {
+          const out = [];
+          try { await import('./a.mjs'); out.push('a:ok'); } catch (e) { out.push('a:err:' + e.message); }
+          try { await import('./b.mjs'); out.push('b:ok'); } catch (e) { out.push('b:err:' + e.message); }
+          return out;
+        }
+      `,
+    });
+
+    const res = bundle({
+      entry: 'src/entry.mjs',
+      cwd: dir,
+      format: 'iife',
+      globalName: 'SccFail',
+      splitting: false,
+      treeshake: true,
+    });
+    const ctx = vm.createContext({ Promise, Object, Symbol, Error });
+    ctx.globalThis = ctx;
+    vm.runInContext(res.chunks[0].code, ctx);
+
+    const out = Array.from(await ctx.SccFail.runSequential());
+    assert.deepEqual(out, ['a:err:a failed', 'b:err:a failed']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 11. P0/P2: Iterative Tarjan SCC handles deep lazy chains + spec Module Namespace Objects
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P2: deep lazy dependency chain (iterative Tarjan) & static/dynamic Module Namespace Objects', async () => {
+  const dir = makeTmpDir('pulsec-esm-ns-deep-');
+  try {
+    const files = {};
+    const depth = 250;
+    for (let i = 0; i < depth; i++) {
+      if (i + 1 < depth) {
+        files[`src/m${i}.js`] = `import { v as next } from './m${i + 1}.js'; export const v = next + 1;`;
+      } else {
+        files[`src/m${i}.js`] = `export const v = 1;`;
+      }
+    }
+    files['src/reexp.js'] = `export const zeta = 9;`;
+    files['src/mod.js'] = `
+      export * from './reexp.js';
+      export let beta = 2;
+      export const alpha = 1;
+      export function bump() { beta += 10; }
+    `;
+    files['src/entry.js'] = `
+      import * as staticNs from './mod.js';
+      export const staticKeys = Object.keys(staticNs);
+      export const staticProtoIsNull = Object.getPrototypeOf(staticNs) === null;
+      export const staticTag = Object.prototype.toString.call(staticNs);
+      export const staticSealed = Object.isSealed(staticNs) && !Object.isExtensible(staticNs);
+      export const staticSetBlocked = !Reflect.set(staticNs, 'alpha', 999);
+      export const staticDeleteBlocked = !Reflect.deleteProperty(staticNs, 'alpha');
+      export function readLive() {
+        const before = staticNs.beta;
+        staticNs.bump();
+        return [before, staticNs.beta, staticNs.zeta];
+      }
+      export const loadDeep = () => import('./m0.js').then(m => m.v);
+    `;
+    writeFiles(dir, files);
+
+    const res = bundle({
+      entry: 'src/entry.js',
+      cwd: dir,
+      format: 'iife',
+      globalName: 'NsDeep',
+      splitting: false,
+      treeshake: true,
+    });
+    const ctx = vm.createContext({ Promise, Object, Symbol, Reflect });
+    ctx.globalThis = ctx;
+    vm.runInContext(res.chunks[0].code, ctx);
+
+    assert.deepEqual(Array.from(ctx.NsDeep.staticKeys), ['alpha', 'beta', 'bump', 'zeta']);
+    assert.equal(ctx.NsDeep.staticProtoIsNull, true);
+    assert.equal(ctx.NsDeep.staticTag, '[object Module]');
+    assert.equal(ctx.NsDeep.staticSealed, true);
+    assert.equal(ctx.NsDeep.staticSetBlocked, true);
+    assert.equal(ctx.NsDeep.staticDeleteBlocked, true);
+    assert.deepEqual(Array.from(ctx.NsDeep.readLive()), [2, 12, 9]);
+    assert.equal(await ctx.NsDeep.loadDeep(), depth);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 12. Codex Sol R1: Dynamic-entry SCC order, MNO identity/descriptors, __proto__, 2-hop export*, Object shadowing, splitting NS
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R1: dynamic-entry SCC order, MNO identity/descriptors, __proto__, 2-hop export*, Object shadowing', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r1-');
+  try {
+    writeFiles(dir, {
+      'src/cyc_a.mjs': `
+        import { b } from './cyc_b.mjs';
+        export const a = 1;
+        export function readB() { return b; }
+      `,
+      'src/cyc_b.mjs': `
+        import { a } from './cyc_a.mjs';
+        export const b = a + 1;
+      `,
+      'src/leaf.mjs': `export const deepVal = 77;`,
+      'src/mid.mjs': `export * from './leaf.mjs';`,
+      'src/top.mjs': `
+        export * from './mid.mjs';
+        const p = 55;
+        export { p as __proto__ };
+        export const normal = 12;
+      `,
+      'src/entry_b_first.mjs': `
+        import * as ns1 from './top.mjs';
+        import * as ns2 from './top.mjs';
+        const Object = 7;
+        export async function run() {
+          const nsDyn = await import('./top.mjs');
+          const bMod = await import('./cyc_b.mjs');
+          const aMod = await import('./cyc_a.mjs');
+          const desc = globalThis.Object.getOwnPropertyDescriptor(ns1, 'normal');
+          return {
+            userObject: Object,
+            sameStatic: ns1 === ns2,
+            sameDyn: ns1 === nsDyn,
+            keys: globalThis.Object.keys(ns1),
+            protoVal: ns1['__proto__'],
+            deepVal: ns1.deepVal,
+            descWritable: desc.writable,
+            descValue: desc.value,
+            defSame: Reflect.defineProperty(ns1, 'normal', { value: 12 }),
+            defDiff: Reflect.defineProperty(ns1, 'normal', { value: 99 }),
+            cyc: [aMod.a, bMod.b, aMod.readB()],
+          };
+        }
+      `,
+      'src/entry_a_first.mjs': `
+        export async function run() {
+          const [ra, rb] = await Promise.allSettled([import('./cyc_a.mjs'), import('./cyc_b.mjs')]);
+          return {
+            aStatus: ra.status,
+            bStatus: rb.status,
+            sameErr: ra.reason === rb.reason,
+            errName: ra.reason?.name,
+          };
+        }
+      `,
+    });
+
+    const resB = bundle({ entry: 'src/entry_b_first.mjs', cwd: dir, format: 'iife', globalName: 'BFirst', splitting: false });
+    const ctxB = vm.createContext({ Promise, Object, Symbol, Reflect, Proxy, Error });
+    ctxB.globalThis = ctxB;
+    vm.runInContext(resB.chunks[0].code, ctxB);
+    const outB = await ctxB.BFirst.run();
+    assert.equal(outB.userObject, 7);
+    assert.equal(outB.sameStatic, true);
+    assert.equal(outB.sameDyn, true);
+    assert.deepEqual(Array.from(outB.keys), ['__proto__', 'deepVal', 'normal']);
+    assert.equal(outB.protoVal, 55);
+    assert.equal(outB.deepVal, 77);
+    assert.equal(outB.descWritable, true);
+    assert.equal(outB.descValue, 12);
+    assert.equal(outB.defSame, true);
+    assert.equal(outB.defDiff, false);
+    assert.deepEqual(Array.from(outB.cyc), [1, 2, 2]);
+
+    const resA = bundle({ entry: 'src/entry_a_first.mjs', cwd: dir, format: 'iife', globalName: 'AFirst', splitting: false });
+    const ctxA = vm.createContext({ Promise, Object, Symbol, Reflect, Proxy, Error });
+    ctxA.globalThis = ctxA;
+    vm.runInContext(resA.chunks[0].code, ctxA);
+    const outA = await ctxA.AFirst.run();
+    assert.equal(outA.aStatus, 'rejected');
+    assert.equal(outA.bStatus, 'rejected');
+    assert.equal(outA.sameErr, true);
+    assert.equal(outA.errName, 'ReferenceError');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R1: code-splitting namespace import over export* links cross-chunk binding', async () => {
+  const dir = makeTmpDir('pulsec-esm-split-ns-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/leaf.js': 'export const sharedX = 123;\n',
+      'src/barrel.js': 'export * from "./leaf.js";\n',
+      'src/e1.js': 'import * as ns from "./barrel.js"; export const v1 = ns.sharedX + 1;\n',
+      'src/e2.js': 'import * as ns from "./barrel.js"; export const v2 = ns.sharedX + 2;\n',
+    });
+    const outDir = path.join(dir, 'dist');
+    bundle({
+      entries: ['src/e1.js', 'src/e2.js'],
+      cwd: dir,
+      format: 'esm',
+      splitting: true,
+      write: true,
+      outDir,
+    });
+    fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    const m1 = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+    const m2 = await import(pathToFileURL(path.join(outDir, 'e2.js')).href);
+    assert.equal(m1.v1, 124);
+    assert.equal(m2.v2, 125);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+/* -------------------------------------------------------------------------
+ * 13. Codex Sol R2: Sibling TLA in cyclic SCC, Proxy defineProperty edge cases, escaped string export names, 2-hop entry export*, splitting entry export*
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R2: sibling TLA inside cyclic SCC resolves without deadlock, Proxy defineProperty & escaped string export names', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r2-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/signal.mjs': `
+        export let resolveGate;
+        export const gate = new Promise((r) => { resolveGate = r; });
+      `,
+      'src/b.mjs': `
+        import { a } from './a.mjs';
+        import { gate } from './signal.mjs';
+        await gate;
+        export const b = 'b-ok';
+        export function readAFromB() { return a; }
+      `,
+      'src/c.mjs': `
+        import { a } from './a.mjs';
+        import { resolveGate } from './signal.mjs';
+        resolveGate();
+        export const c = 'c-ok';
+        export function readAFromC() { return a; }
+      `,
+      'src/a.mjs': `
+        import { b } from './b.mjs';
+        import { c } from './c.mjs';
+        export const a = b + '+' + c;
+      `,
+      'src/leaf.mjs': `
+        const raw = 99;
+        export { raw as "x\\u002dy" };
+        export const deep = 42;
+      `,
+      'src/mid.mjs': `export * from './leaf.mjs';`,
+      'src/entry.mjs': `
+        export * from './mid.mjs';
+        import * as leafNs from './mid.mjs';
+        export async function run() {
+          const modA = await import('./a.mjs');
+          return {
+            a: modA.a,
+            escapedVal: leafNs['x-y'],
+            defGetUndef: Reflect.defineProperty(leafNs, 'deep', { get: undefined }),
+            defTagSame: Reflect.defineProperty(leafNs, Symbol.toStringTag, { value: 'Module' }),
+            defTagDiff: Reflect.defineProperty(leafNs, Symbol.toStringTag, { value: 'Other' }),
+          };
+        }
+      `,
+    });
+
+    const res = bundle({
+      entry: 'src/entry.mjs',
+      cwd: dir,
+      format: 'esm',
+      splitting: false,
+      treeshake: true,
+    });
+    const outFile = path.join(dir, 'bundle.mjs');
+    fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+    const mod = await import(pathToFileURL(outFile).href);
+    assert.equal(mod.deep, 42);
+    assert.equal(mod['x-y'], 99);
+    const out = await mod.run();
+    assert.equal(out.a, 'b-ok+c-ok');
+    assert.equal(out.escapedVal, 99);
+    assert.equal(out.defGetUndef, false);
+    assert.equal(out.defTagSame, true);
+    assert.equal(out.defTagDiff, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R2: splitting entry export* from shared chunk & aliased entry export namespace import', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r2-split-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/shared.js': 'export const sharedVal = 50;\n',
+      'src/a.js': 'export * from "./shared.js"; const inner = 7; export { inner as alias };\n',
+      'src/b.js': 'import * as nsA from "./a.js"; import { sharedVal } from "./shared.js"; export const out = nsA.alias + sharedVal;\n',
+    });
+    const outDir = path.join(dir, 'dist');
+    bundle({
+      entries: ['src/a.js', 'src/b.js'],
+      cwd: dir,
+      format: 'esm',
+      splitting: true,
+      write: true,
+      outDir,
+    });
+    fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    const mA = await import(pathToFileURL(path.join(outDir, 'a.js')).href);
+    const mB = await import(pathToFileURL(path.join(outDir, 'b.js')).href);
+    assert.equal(mA.sharedVal, 50);
+    assert.equal(mA.alias, 7);
+    assert.equal(mB.out, 57);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
