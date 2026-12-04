@@ -1049,6 +1049,7 @@ typedef struct {
 typedef struct {
   int32_t parent;
   bool is_function;
+  bool is_default_body;
   bool deopt;
   uint32_t next_ord;  /* O(1) amortized mangled-name cursor per scope */
   uint64_t used_mask; /* Ancestor + self bitset for first 64 precomputed mangled names */
@@ -1134,6 +1135,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   int32_t id = (int32_t)sc->scope_count++;
   sc->scopes[id].parent = parent;
   sc->scopes[id].is_function = is_function;
+  sc->scopes[id].is_default_body = false;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
   sc->scopes[id].next_ord = 0;
   sc->scopes[id].used_mask = 0ULL;
@@ -1177,6 +1179,16 @@ static int32_t scope_declare(min_scope_ctx_t *sc, const uint8_t *src, int32_t si
   if (sc->oom || sid < 0) return -1;
   if (is_var) sid = scope_nearest_fn(sc, sid);
   uint64_t h = fnv1a_bytes(src + start, len);
+
+  /* Per ECMA-262, `function f(p = 1) { var p; }` binds `var p` to the parameter `p` in the parent param scope! */
+  if (is_var && sc->scopes[sid].is_default_body && sc->scopes[sid].parent >= 0) {
+    int32_t pexist = scope_find_in_one(sc, src, sc->scopes[sid].parent, h, start, len);
+    if (pexist >= 0) {
+      if (pinned) sc->syms[pexist].pinned = true;
+      sc->syms[pexist].use_count++;
+      return pexist;
+    }
+  }
 
   int32_t existing = scope_find_in_one(sc, src, sid, h, start, len);
   if (existing >= 0) {
@@ -1588,6 +1600,31 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
+    /* Mark class field names (`class C { field = 1; static x; }`) as property keys so they NEVER mangle! */
+    if (brace_is_obj.len > 0 && brace_is_obj.data[brace_is_obj.len - 1U] == (0x80000000U | (delim_depth + 1U)) &&
+        toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) && !is_method_disallowed_kw(src, &toks[i])) {
+      uint32_t pi = prev_code_idx(toks, i);
+      uint32_t ni = next_code_idx(toks, n, i);
+      bool prev_not_expr_cont = (pi != UINT32_MAX &&
+                                 !is_punct_ch(src, &toks[pi], '=') && !is_punct_ch(src, &toks[pi], ',') &&
+                                 !is_punct_ch(src, &toks[pi], '?') && !is_punct_ch(src, &toks[pi], ':') &&
+                                 !is_punct_ch(src, &toks[pi], '(') && !is_punct_ch(src, &toks[pi], '[') &&
+                                 !(toks[pi].kind == MT_PUNCT && toks[pi].len >= 1U &&
+                                   (src[toks[pi].start] == '+' || src[toks[pi].start] == '-' || src[toks[pi].start] == '*' ||
+                                    src[toks[pi].start] == '/' || src[toks[pi].start] == '&' || src[toks[pi].start] == '|' ||
+                                    src[toks[pi].start] == '<' || src[toks[pi].start] == '>' || src[toks[pi].start] == '!')));
+      bool at_field_start = (pi != UINT32_MAX &&
+                             (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], ';') ||
+                              is_punct_ch(src, &toks[pi], '}') ||
+                              (toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "static", 6U)) ||
+                              ((toks[i].flags & MTF_HAD_NL) != 0 && prev_not_expr_cont)));
+      if (at_field_start && ni < n &&
+          (is_punct_ch(src, &toks[ni], '=') || is_punct_ch(src, &toks[ni], ';') ||
+           is_punct_ch(src, &toks[ni], '}') || (toks[ni].flags & MTF_HAD_NL) != 0)) {
+        toks[i].flags |= MTF_OBJ_KEY;
+      }
+    }
+
     /* Mark object literal keys & shorthand properties (only at the object's own delimiter depth!). */
     if (brace_is_obj.len > 0 && brace_is_obj.data[brace_is_obj.len - 1U] == delim_depth + 1U &&
         toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS)) {
@@ -1684,7 +1721,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             }
             uint32_t body = next_code_idx(toks, n, after_p);
             if (body < n && is_punct_ch(src, &toks[body], '{')) {
-              pending_fn_scope = has_default_param ? scope_push(sc, arrow_scope, true) : arrow_scope;
+              if (has_default_param) {
+                int32_t bs = scope_push(sc, arrow_scope, true);
+                if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                pending_fn_scope = bs;
+              } else {
+                pending_fn_scope = arrow_scope;
+              }
             } else if (body < n) {
               uint32_t pdep = 0, bdep = 0, cdep = 0;
               for (uint32_t k = body; k < n; k++) {
@@ -1887,7 +1930,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
                 sc->scopes[fn_scope].deopt = true;
               }
-              pending_fn_scope = has_default_param ? scope_push(sc, fn_scope, true) : fn_scope;
+              if (has_default_param) {
+                int32_t bs = scope_push(sc, fn_scope, true);
+                if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                pending_fn_scope = bs;
+              } else {
+                pending_fn_scope = fn_scope;
+              }
             }
           }
         }
@@ -1926,6 +1975,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               } else if (after_for < n) {
                 uint32_t pdep = 0, bdep = 0, cdep = 0;
                 for (uint32_t fk = after_for; fk < n; fk++) {
+                  if (pdep == 0 && bdep == 0 && cdep == 0 && fk > after_for &&
+                      is_concise_arrow_asi_end(src, toks, fk, after_for)) {
+                    break;
+                  }
                   if (tok_scope[fk] < fs) tok_scope[fk] = fs;
                   if (is_punct_ch(src, &toks[fk], '(')) pdep++;
                   else if (is_punct_ch(src, &toks[fk], ')') && pdep > 0) pdep--;
@@ -2091,7 +2144,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                   scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
                   sc->scopes[fn_scope].deopt = true;
                 }
-                pending_fn_scope = has_default_param ? scope_push(sc, fn_scope, true) : fn_scope;
+                if (has_default_param) {
+                int32_t bs = scope_push(sc, fn_scope, true);
+                if (bs >= 0) sc->scopes[bs].is_default_body = true;
+                pending_fn_scope = bs;
+              } else {
+                pending_fn_scope = fn_scope;
+              }
               }
             }
           }
@@ -2142,8 +2201,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     }
     if ((tok_eq(src, &toks[i], "get", 3U) || tok_eq(src, &toks[i], "set", 3U) ||
          tok_eq(src, &toks[i], "static", 6U) || tok_eq(src, &toks[i], "async", 5U)) &&
-        ni < n && (toks[ni].kind == MT_IDENT || is_punct_ch(src, &toks[ni], '[') || is_punct_ch(src, &toks[ni], '*') ||
-                   (tok_eq(src, &toks[i], "async", 5U) && is_punct_ch(src, &toks[ni], '(') && (toks[ni].flags & MTF_ARROW_PAREN) != 0))) {
+        ni < n && (toks[ni].kind == MT_IDENT || is_punct_ch(src, &toks[ni], '*') ||
+                   (tok_eq(src, &toks[i], "async", 5U) && is_punct_ch(src, &toks[ni], '(') && (toks[ni].flags & MTF_ARROW_PAREN) != 0) ||
+                   (is_punct_ch(src, &toks[ni], '[') && find_matching_delim(src, toks, n, ni, '[', ']') + 1U < n &&
+                    is_punct_ch(src, &toks[next_code_idx(toks, n, find_matching_delim(src, toks, n, ni, '[', ']'))], '(')))) {
       uint32_t pi = prev_code_idx(toks, i);
       if (pi == UINT32_MAX || is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}') ||
           is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], ',') ||

@@ -326,4 +326,17 @@ test('Sol R1 minifier regressions: async() call, for ((x) of), target()\\n{}, co
   // 6. `for (let i = 0, root = 1; i < 1; i++) {} return root;` keeps outer `root`
   const m6 = minify('function f() { const root = 99; for (let i = 0, root = 1; i < 1; i++) {} return root; } export const r = f();', { module: true }).code;
   assert.equal(runJs(m6.replace('export const r=', 'return ')), 99);
+
+  // Sol R2 regressions: class field name, `async[0]`, default param + same-name `var`, semicolon-less `for-of` ASI end
+  const m7 = minify('const field = 2; class C { field = 1; } export const r = new C().field + field;', { module: true }).code;
+  assert.equal(runJs(m7.replace('export const r=', 'return ')), 3);
+
+  const m8 = minify('const async = [3]; export const r = async[0];', { module: true }).code;
+  assert.equal(runJs(m8.replace('export const r=', 'return ')), 3);
+
+  const m9 = minify('function f(longParam = 7) { var longParam; return longParam; } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m9.replace('export const r=', 'return ')), 7);
+
+  const m10 = minify('const longValue = 11;\nfor (let longValue of [1]) 0 + longValue\nexport const r = longValue;', { module: true }).code;
+  assert.equal(runJs(m10.replace('export const r=', 'return ')), 11);
 });

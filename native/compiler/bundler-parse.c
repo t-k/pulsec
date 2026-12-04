@@ -904,22 +904,36 @@ static uint32_t find_close(const uint8_t *src, const bnd_tok_t *toks, uint32_t n
  */
 static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, uint32_t e) {
   if (s >= e) return true;
-  /* Function or arrow expression is pure at definition time */
+  /* Strip at most 4 outer grouping paren pairs iteratively (O(N), no quadratic recursion) */
+  for (uint32_t pd = 0; pd < 4U && s + 1U < e && b_is_p(src, &toks[s], '(') && b_is_p(src, &toks[e - 1U], ')') &&
+       !(toks[s].flags & BTF_PURE_BEFORE); pd++) {
+    uint32_t cp = find_close(src, toks, e, s, '(', ')');
+    if (cp == e - 1U) { s++; e--; }
+    else break;
+  }
+  if (s >= e) return true;
+  /* Function or class expression is pure ONLY when it spans the entire `[s, e)` slice (not `(fn(){}, sideEffect())`) */
   if (toks[s].kind == BT_IDENT && (b_tok_eq(src, &toks[s], "function", 8U) ||
       b_tok_eq(src, &toks[s], "class", 5U) ||
       (b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e && b_tok_eq(src, &toks[s + 1U], "function", 8U)))) {
-    /* Class purity check (P0): `extends <expr>`, `static` blocks/fields, computed keys `[expr]`,
-     * and decorators `@dec` can all execute side effects at class definition time. */
-    if (b_tok_eq(src, &toks[s], "class", 5U)) {
-      uint32_t body_open = e;
-      for (uint32_t k = s + 1U; k < e; k++) {
-        if (b_is_p(src, &toks[k], '{')) { body_open = k; break; }
-        if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "extends", 7U)) return false;
-        if (b_is_p(src, &toks[k], '@')) return false;
+    uint32_t body_open = e;
+    bool is_cls = b_tok_eq(src, &toks[s], "class", 5U);
+    for (uint32_t k = s + 1U; k < e; k++) {
+      if (b_is_p(src, &toks[k], '(') && !is_cls) {
+        uint32_t cp = find_close(src, toks, e, k, '(', ')');
+        if (cp < e) k = cp;
+        continue;
       }
-      if (body_open >= e) return false;
+      if (b_is_p(src, &toks[k], '{')) { body_open = k; break; }
+      if (is_cls && toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "extends", 7U)) return false;
+      if (is_cls && b_is_p(src, &toks[k], '@')) return false;
+    }
+    if (body_open >= e) return false;
+    uint32_t body_close = find_close(src, toks, e, body_open, '{', '}');
+    if (body_close != e - 1U) return false; /* Trailing tokens (e.g. `, sideEffect()` or `()` IIFE) -> NOT pure! */
+    if (is_cls) {
       uint32_t depth = 0, pdepth = 0;
-      for (uint32_t k = body_open; k < e; k++) {
+      for (uint32_t k = body_open; k <= body_close; k++) {
         if (b_is_p(src, &toks[k], '{')) { depth++; continue; }
         if (b_is_p(src, &toks[k], '}')) { if (depth > 0) depth--; continue; }
         if (b_is_p(src, &toks[k], '(')) { pdepth++; continue; }
@@ -933,38 +947,39 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
     }
     return true;
   }
-  /* Unwrap outer grouping parens `(expr)` when not an arrow parameter list `(a) => ...` */
-  if (b_is_p(src, &toks[s], '(')) {
-    uint32_t cp = find_close(src, toks, e, s, '(', ')');
-    if (cp + 1U < e && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
-        src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
-      return true;
-    }
-    if (cp == e - 1U && s + 1U < cp && !(toks[s].flags & BTF_PURE_BEFORE)) {
-      /* Strip at most 4 nested paren pairs iteratively to stay O(N) */
-      uint32_t us = s + 1U, ue = cp;
-      for (uint32_t d = 0; d < 4U && us + 1U < ue && b_is_p(src, &toks[us], '(') && b_is_p(src, &toks[ue - 1U], ')'); d++) {
-        if (find_close(src, toks, ue, us, '(', ')') == ue - 1U) { us++; ue--; }
-        else break;
-      }
-      return expr_is_pure(src, toks, us, ue);
-    }
-  } else if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e) {
-    /* Async arrow function `async (a, b) => ...` or `async x => ...` */
-    if (b_is_p(src, &toks[s + 1U], '(')) {
-      uint32_t cp = find_close(src, toks, e, s + 1U, '(', ')');
+  /* Arrow function `(a, b) => ...`, `x => ...`, `async (a, b) => ...`, `async x => ...`
+   * Must span the entire `[s, e)` slice (no top-level `,` after arrow body)! */
+  uint32_t arrow_body = e;
+  {
+    uint32_t as = s;
+    if (toks[as].kind == BT_IDENT && b_tok_eq(src, &toks[as], "async", 5U) && as + 1U < e) as++;
+    if (b_is_p(src, &toks[as], '(')) {
+      uint32_t cp = find_close(src, toks, e, as, '(', ')');
       if (cp + 1U < e && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
           src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
-        return true;
+        arrow_body = cp + 2U;
       }
-    } else if (toks[s + 1U].kind == BT_IDENT && s + 2U < e &&
-               toks[s + 2U].kind == BT_PUNCT && toks[s + 2U].len == 2U &&
-               src[toks[s + 2U].start] == '=' && src[toks[s + 2U].start + 1U] == '>') {
-      return true;
+    } else if (toks[as].kind == BT_IDENT && as + 1U < e &&
+               toks[as + 1U].kind == BT_PUNCT && toks[as + 1U].len == 2U &&
+               src[toks[as + 1U].start] == '=' && src[toks[as + 1U].start + 1U] == '>') {
+      arrow_body = as + 2U;
     }
-  } else if (toks[s].kind == BT_IDENT && s + 1U < e &&
-             toks[s + 1U].kind == BT_PUNCT && toks[s + 1U].len == 2U &&
-             src[toks[s + 1U].start] == '=' && src[toks[s + 1U].start + 1U] == '>') {
+  }
+  if (arrow_body < e) {
+    if (b_is_p(src, &toks[arrow_body], '{')) {
+      return find_close(src, toks, e, arrow_body, '{', '}') == e - 1U;
+    }
+    /* Concise arrow: ensure no top-level comma (comma-expr `() => 1, sideEffect()`) */
+    uint32_t pd = 0, bd = 0, cd = 0;
+    for (uint32_t k = arrow_body; k < e; k++) {
+      if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[k], ',')) return false;
+      if (b_is_p(src, &toks[k], '(')) pd++;
+      else if (b_is_p(src, &toks[k], ')') && pd > 0) pd--;
+      else if (b_is_p(src, &toks[k], '[')) bd++;
+      else if (b_is_p(src, &toks[k], ']') && bd > 0) bd--;
+      else if (b_is_p(src, &toks[k], '{')) cd++;
+      else if (b_is_p(src, &toks[k], '}') && cd > 0) cd--;
+    }
     return true;
   }
   /* PURE-annotated fn(args...), new Ctor(args...), or pure-callee IIFE `(#__PURE__ (() => { ... })(args...))` */
@@ -986,9 +1001,12 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
     if (k < e && b_is_p(src, &toks[k], '(')) {
       uint32_t cp = find_close(src, toks, e, k, '(', ')');
       if (cp == e - 1U) {
-        /* Every argument inside `(...)` must also be pure (no nested impure calls/assignments)! */
+        /* Every argument inside `(...)` must also be pure (no nested calls, property getters, assignments, updates)! */
         for (uint32_t a = k + 1U; a < cp; a++) {
           if (b_is_p(src, &toks[a], '(') && a > k + 1U && toks[a - 1U].kind == BT_IDENT) return false;
+          if (toks[a].kind == BT_IDENT && (toks[a].flags & BTF_PROP_ACCESS)) return false;
+          if (b_is_p(src, &toks[a], '.') || (b_is_p(src, &toks[a], '[') && a > k + 1U &&
+              (toks[a - 1U].kind == BT_IDENT || b_is_p(src, &toks[a - 1U], ')') || b_is_p(src, &toks[a - 1U], ']')))) return false;
           if (toks[a].kind == BT_PUNCT && toks[a].len == 1U && src[toks[a].start] == '=') return false;
           if (toks[a].kind == BT_PUNCT && toks[a].len == 2U &&
               ((src[toks[a].start] == '+' && src[toks[a].start + 1U] == '+') ||

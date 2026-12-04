@@ -2592,3 +2592,91 @@ test('ESM semantics Sol R1: static+dynamic TLA, CJS sibling order/gate, hoisted 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics Sol R2: split CJS conditional/cyclic require, isolated ns edge cases, paren/comment TDZ writes, _v collision, regex decl', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-sol-r2-'));
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Conditional require + cyclic CJS under split TLA
+      'src/r2_tla.mjs': 'await 0; export const t = 1;\n',
+      'src/r2_side.cjs': 'globalThis.__r2SideHit = (globalThis.__r2SideHit || 0) + 1; module.exports = 99;\n',
+      'src/r2_ca.cjs': 'exports.first = 1; const b = require("./r2_cb.cjs"); exports.second = b.seen + 10;\n',
+      'src/r2_cb.cjs': 'const a = require("./r2_ca.cjs"); exports.seen = a.first;\n',
+      'src/r2_cond.cjs': 'module.exports = (flag) => flag ? require("./r2_side.cjs") : 42;\n',
+      'src/r2_e1.mjs': 'import { t } from "./r2_tla.mjs"; import cond from "./r2_cond.cjs"; import ca from "./r2_ca.cjs"; export const out = { t, c: cond(false), ca };\n',
+      // 2. Isolated namespace fixtures (one form per fixture so one never masks another!)
+      'src/r2_ns_lib.mjs': 'export let x = 1; function actual() { return this?.x; } export const f = actual;\n',
+      'src/r2_ns_arr.mjs': 'import * as ns from "./r2_ns_lib.mjs"; let other = 0, err = null; try { [ns.x, other] = [3, 4]; } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+      'src/r2_ns_del.mjs': 'import * as ns from "./r2_ns_lib.mjs"; let err = null; try { delete /* c */ ns.x; } catch (e) { err = e.name; } export const out = { err };\n',
+      'src/r2_ns_alias.mjs': 'import * as ns from "./r2_ns_lib.mjs"; export const out = ns.f();\n',
+      'src/r2_ns_paren.mjs': 'import * as ns from "./r2_ns_lib.mjs"; export const out = ((ns.f))();\n',
+      // 3. Hoisted TDZ: `(x) = 4`, `++ /* c */ x`, `_v` collision, regex `export let regex = /[(]/, u;`
+      'src/r2_tdz_dep.mjs': [
+        'await 0;',
+        'export let _v = 1, x = 3;',
+        'export let regex = /[(]/, u;',
+        'export function run() {',
+        '  _v = 5;',
+        '  (x) = _v;',
+        '  ++ /* c */ x;',
+        '  return [x, _v, u, regex.test("(")];',
+        '}',
+      ].join('\n') + '\n',
+      'src/r2_tdz_entry.mjs': 'export { _v, x, u, run } from "./r2_tdz_dep.mjs";\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        // 1. Conditional + cyclic CJS under TLA
+        {
+          delete globalThis.__r2SideHit;
+          const outDir = path.join(dir, `e1-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/r2_e1.mjs', cwd: dir, format: 'esm', splitting, treeshake: false, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `r2 e1 ${tag}`);
+          assert.equal(globalThis.__r2SideHit, undefined, `conditional require must not execute eagerly (${tag})`);
+          assert.deepEqual(mod.out, { t: 1, c: 42, ca: { first: 1, second: 11 } }, `r2 e1 (${tag})`);
+        }
+        // 2. Isolated namespace fixtures
+        for (const [fname, expected] of [
+          ['src/r2_ns_arr.mjs', { x: 1, err: 'TypeError' }],
+          ['src/r2_ns_del.mjs', { err: 'TypeError' }],
+          ['src/r2_ns_alias.mjs', 1],
+          ['src/r2_ns_paren.mjs', 1],
+        ]) {
+          const outDir = path.join(dir, `ns-${path.basename(fname, '.mjs')}-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: fname, cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `${fname} ${tag}`);
+          assert.deepEqual(mod.out, expected, `${fname} (${tag})`);
+        }
+        // 3. Hoisted TDZ `(x)=4`, `++ /*c*/ x`, `_v`, regex decl
+        {
+          const outDir = path.join(dir, `tdz-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/r2_tdz_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `r2 tdz ${tag}`);
+          assert.equal(mod.u, undefined, `regex decl u must be undefined not TDZ symbol (${tag})`);
+          assert.deepEqual(mod.run(), [6, 5, undefined, true], `r2 tdz run (${tag})`);
+          assert.equal(mod._v, 5, `_v live binding (${tag})`);
+          assert.equal(mod.x, 6, `x live binding (${tag})`);
+        }
+      }
+    }
+  } finally {
+    delete globalThis.__r2SideHit;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
