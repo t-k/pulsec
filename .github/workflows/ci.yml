@@ -72,6 +72,7 @@ jobs:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm install
+      - run: npm run build
       - run: npm test
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler)
         run: |

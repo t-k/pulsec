@@ -61,6 +61,7 @@ jobs:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm ci
+      - run: npm run build
       - name: Install competitor engines in isolated temp directory
         shell: bash
         run: |
