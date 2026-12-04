@@ -44,6 +44,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->refs);
   bnd_u64_set_free(&m->inner_and_global_names);
   tmt_min_buf_free(&m->emitted);
+  free(m->emitted_orig_lines);
   memset(m, 0, sizeof(*m));
 }
 

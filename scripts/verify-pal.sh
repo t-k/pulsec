@@ -71,6 +71,6 @@ verify_kernel "minifier.c" "native/compiler/minifier.c" min_next_buf_cap
 
 # 6. bundler-internal.h: hash table growth & arbitrary-width chunk bitset word count
 printf '#include "bundler-internal.h"\n' > "$scratch/bundler_pal.c"
-verify_kernel "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words
+verify_kernel "bundler-internal.h" "$scratch/bundler_pal.c" bnd_next_ht_cap bnd_bitset_words bnd_ts_next_wq_cap bnd_ts_mark_live_bit
 
 echo "All 6 C-with-PAL kernels verified successfully (unbounded F*/Pulse memory-safety & functional-contract proofs)."

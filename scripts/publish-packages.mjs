@@ -22,15 +22,15 @@ const useProvenance = process.argv.includes('--provenance');
 const dryRun = process.argv.includes('--dry-run');
 const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
-// Order matters: @pulsec/vitest depends on @pulsec/vite.
-// Note: @pulsec/minifier and @pulsec/bundler are added after their initial token-based npm publish
-// (Trusted Publisher OIDC requires packages to already exist on npm).
+// Order matters: @pulsec/vitest depends on @pulsec/vite; @pulsec/bundler depends on @pulsec/analyzer and @pulsec/minifier.
 const PACKAGES = [
   'packages/vite',
   'packages/vitest',
   'packages/node',
   'packages/dts',
   'packages/analyzer',
+  'packages/minifier',
+  'packages/bundler',
 ];
 
 function isAlreadyPublished(name, version) {

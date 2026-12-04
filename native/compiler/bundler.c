@@ -547,8 +547,8 @@ static void json_skip_value(const char *s, size_t len, size_t *pos) {
 }
 
 /* Extract first matching target path string from an exports value (string or conditional object).
- * Honors Node.js key-order precedence: returns the first matching condition in object key order. */
-static char *json_extract_export_target(const char *s, size_t len, size_t *pos, int depth) {
+ * Honors Node.js key-order precedence and separates `import` vs `require` conditions. */
+static char *json_extract_export_target(const char *s, size_t len, size_t *pos, int depth, bool is_require) {
   if (!json_skip_ws(s, len, pos)) return NULL;
   if (depth > 8) {
     json_skip_value(s, len, pos);
@@ -560,7 +560,7 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     char *best = NULL;
     while (json_skip_ws(s, len, pos) && s[*pos] != ']') {
       size_t before = *pos;
-      if (!best) best = json_extract_export_target(s, len, pos, depth + 1);
+      if (!best) best = json_extract_export_target(s, len, pos, depth + 1, is_require);
       else json_skip_value(s, len, pos);
       if (*pos == before) json_skip_value(s, len, pos);
       if (*pos == before) break;
@@ -582,11 +582,12 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     if (!key) break;
     json_skip_ws(s, len, pos);
     if (*pos < len && s[*pos] == ':') (*pos)++;
-    bool match = (strcmp(key, "import") == 0 || strcmp(key, "module") == 0 ||
-                  strcmp(key, "default") == 0 || strcmp(key, "node") == 0 ||
-                  strcmp(key, "browser") == 0);
+    bool match = is_require
+      ? (strcmp(key, "require") == 0 || strcmp(key, "node") == 0 || strcmp(key, "default") == 0)
+      : (strcmp(key, "import") == 0 || strcmp(key, "module") == 0 ||
+         strcmp(key, "default") == 0 || strcmp(key, "node") == 0 || strcmp(key, "browser") == 0);
     if (!res && match) {
-      res = json_extract_export_target(s, len, pos, depth + 1);
+      res = json_extract_export_target(s, len, pos, depth + 1, is_require);
     } else {
       json_skip_value(s, len, pos);
     }
@@ -600,7 +601,7 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
 
 /* Resolve package.json `exports` / `module` / `browser` / `main` for `subpath` ("." or "./sub").
  * If `exports` is present and blocks/omits `subpath` (e.g. `"./internal": null`), sets `*exports_blocked = true`. */
-static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpath, bool *exports_blocked) {
+static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpath, bool is_require, bool *exports_blocked) {
   *exports_blocked = false;
   size_t pos = 0;
   if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return NULL;
@@ -632,7 +633,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
             if (pos < len && s[pos] == ':') pos++;
             if (strcmp(ek, subpath) == 0) {
               free(exp_match);
-              exp_match = json_extract_export_target(s, len, &pos, 0);
+              exp_match = json_extract_export_target(s, len, &pos, 0, is_require);
             } else {
               json_skip_value(s, len, &pos);
             }
@@ -643,7 +644,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
           if (pos < len && s[pos] == '}') pos++;
           if (!saw_subpath_keys && !exp_match && is_root) {
             pos = saved;
-            exp_match = json_extract_export_target(s, len, &pos, 0);
+            exp_match = json_extract_export_target(s, len, &pos, 0, is_require);
           }
         } else {
           json_skip_value(s, len, &pos);
@@ -667,15 +668,16 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
     if (!exp_match) *exports_blocked = true;
     return exp_match;
   }
-  char *res = f_module ? f_module :
-              f_browser ? f_browser : f_main;
+  char *res = is_require
+    ? (f_main ? f_main : f_module ? f_module : f_browser)
+    : (f_module ? f_module : f_browser ? f_browser : f_main);
   if (f_module && f_module != res) free(f_module);
   if (f_browser && f_browser != res) free(f_browser);
   if (f_main && f_main != res) free(f_main);
   return res;
 }
 
-static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool *is_external) {
+static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require, bool *is_external) {
   *is_external = false;
   if (!spec || !spec[0]) return NULL;
   if (resolver_is_external(r, spec)) {
@@ -720,7 +722,7 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
               free(pkg_json);
               if (pdata) {
                 bool exports_blocked = false;
-                char *target = pkg_json_resolve_entry((const char *)pdata, (size_t)plen, subpath, &exports_blocked);
+                char *target = pkg_json_resolve_entry((const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked);
                 free(pdata);
                 if (exports_blocked) {
                   /* Package `exports` explicitly restricts/omits this subpath: do NOT fall back to direct probe! */
@@ -1037,8 +1039,9 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       _mm->stmts[(sidx)].is_live = true;                                   \
       _mm->any_live = true;                                                \
       if (wlen >= wcap) {                                                  \
-        uint32_t _nwcap = wcap * 2U;                                       \
-        work_item_t *_nw = (_nwcap > wcap && _nwcap <= (uint32_t)(0x3FFFFFFFU / sizeof(work_item_t))) \
+        if (wcap > 0x20000000U) { oom = true; break; }                     \
+        uint32_t _nwcap = bnd_ts_next_wq_cap(wcap);                        \
+        work_item_t *_nw = (_nwcap <= (uint32_t)(0x3FFFFFFFU / sizeof(work_item_t))) \
           ? (work_item_t *)realloc(wq, (size_t)_nwcap * sizeof(work_item_t)) : NULL; \
         if (!_nw) { oom = true; break; }                                   \
         wq = _nw; wcap = _nwcap;                                           \
@@ -1189,12 +1192,37 @@ static int cmp_patch(const void *a, const void *b) {
   return 0;
 }
 
+static uint32_t count_newlines_up_to(const uint8_t *buf, uint32_t pos) {
+  uint32_t lines = 0;
+  for (uint32_t i = 0; i < pos; i++) {
+    if (buf[i] == '\n') lines++;
+  }
+  return lines;
+}
+
+static void mod_record_emitted_lines(bnd_mod_t *m, size_t start_off, uint32_t orig_line_start) {
+  uint32_t cur_orig = orig_line_start;
+  for (size_t p = start_off; p < m->emitted.len; p++) {
+    if (m->emitted.data[p] == '\n') {
+      if (m->emitted_line_count >= m->emitted_line_cap) {
+        uint32_t nc = m->emitted_line_cap ? m->emitted_line_cap * 2U : 64U;
+        uint32_t *na = (uint32_t *)realloc(m->emitted_orig_lines, (size_t)nc * sizeof(uint32_t));
+        if (!na) return;
+        m->emitted_orig_lines = na;
+        m->emitted_line_cap = nc;
+      }
+      m->emitted_orig_lines[m->emitted_line_count++] = cur_orig++;
+    }
+  }
+}
+
 typedef struct {
   bnd_graph_t *g;
   const char *const *chunk_file_names; /* for dynamic import rewriting */
   const int32_t *mod_to_chunk;
   bool splitting;
   const uint8_t *lazy_mods;
+  bool want_sm;
 } emit_ctx_t;
 
 static void emit_module_worker(void *vctx, uint32_t mid) {
@@ -1372,15 +1400,21 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
 
   /* Emit each live statement applying sorted patches in a single linear pass */
   uint32_t pi = 0;
+  if (ectx->want_sm && m->emitted.len > 0) {
+    mod_record_emitted_lines(m, 0, 0);
+  }
   for (uint32_t s = 0; s < m->stmt_count; s++) {
     bnd_stmt_t *st = &m->stmts[s];
     if (!st->is_live) continue;
+    size_t stmt_emit_start = m->emitted.len;
+    uint32_t stmt_orig_line = (ectx->want_sm && m->js) ? count_newlines_up_to(m->js, st->start) : 0U;
     if (st->kind == BND_STMT_IMPORT) {
-      /* Keep external imports intact in ESM output (hoisted to top-level for lazy modules in Stage 5c!) */
+      /* Keep external imports intact in ESM output (lazy external imports are rejected in Stage 5c when !splitting) */
       bool is_lazy_mod = (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[mid]);
       if (st->is_external_import && g->opts->format == TMT_BND_FMT_ESM && !is_lazy_mod) {
         tmt_min_buf_append(&m->emitted, m->js + st->start, st->end - st->start);
         tmt_min_buf_push(&m->emitted, '\n');
+        if (ectx->want_sm) mod_record_emitted_lines(m, stmt_emit_start, stmt_orig_line);
       }
       continue;
     }
@@ -1445,6 +1479,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       tmt_min_buf_append(&m->emitted, m->js + cur, st->end - cur);
     }
     tmt_min_buf_push(&m->emitted, '\n');
+    if (ectx->want_sm) mod_record_emitted_lines(m, stmt_emit_start, stmt_orig_line);
   }
 
   for (uint32_t i = 0; i < tcount; i++) free(temp_strs[i]);
@@ -1490,14 +1525,6 @@ static void bnd_json_append_escaped(tmt_min_buf_t *b, const uint8_t *data, size_
     }
   }
   tmt_min_buf_push(b, '"');
-}
-
-static uint32_t count_newlines_up_to(const uint8_t *buf, uint32_t pos) {
-  uint32_t lines = 0;
-  for (uint32_t i = 0; i < pos; i++) {
-    if (buf[i] == '\n') lines++;
-  }
-  return lines;
 }
 
 static void build_sourcemap_v3(const char *chunk_name, const bnd_graph_t *g,
@@ -1697,7 +1724,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         const char *from_path = g.mods[mid].path;
         const char *spec = g.mods[mid].reqs[r].specifier;
         bool is_ext = false;
-        char *resolved = resolver_resolve(&g.resolver, from_path, spec, &is_ext);
+        bool is_req = (g.mods[mid].reqs[r].kind == BND_REQ_REQUIRE);
+        char *resolved = resolver_resolve(&g.resolver, from_path, spec, is_req, &is_ext);
         g.mods[mid].reqs[r].is_external = is_ext;
         if (resolved) {
           int32_t tmid = graph_intern_mod(&g, resolved);
@@ -2092,7 +2120,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   /* Stage 5b: Parallel Module Emit across all worker threads! */
   const char **chunk_names = (const char **)malloc((size_t)(cplan_count ? cplan_count : 1U) * sizeof(const char *));
   for (uint32_t ci = 0; ci < cplan_count; ci++) chunk_names[ci] = cplans[ci].file_name;
-  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods };
+  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0 };
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
 
@@ -2209,16 +2237,27 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       } \
     } while (0)
 
-    /* Hoist external static imports from lazy modules to top-level in ESM output (never emit `import` inside a function!) */
-    if (!splitting && opts->format == TMT_BND_FMT_ESM) {
+    /* Reject external static imports inside lazily loaded modules when !splitting:
+     * hoisting them to top-level would eagerly execute external side effects before import() is called! */
+    if (!splitting) {
       for (uint32_t i = 0; i < cp->mod_count; i++) {
         uint32_t mid = cp->mods[i];
         if (!lazy_mods[mid]) continue;
         bnd_mod_t *m = &g.mods[mid];
-        for (uint32_t s = 0; s < m->stmt_count; s++) {
-          if (m->stmts[s].is_live && m->stmts[s].kind == BND_STMT_IMPORT && m->stmts[s].is_external_import) {
-            tmt_min_buf_append(&buf, m->js + m->stmts[s].start, m->stmts[s].end - m->stmts[s].start);
-            tmt_min_buf_push(&buf, '\n');
+        for (uint32_t r = 0; r < m->req_count; r++) {
+          if ((m->reqs[r].kind == BND_REQ_IMPORT || m->reqs[r].kind == BND_REQ_REEXPORT) && m->reqs[r].is_external) {
+            char err[512];
+            snprintf(err, sizeof(err),
+              "External static import '%s' inside lazily loaded module '%s' requires splitting: true to preserve lazy evaluation",
+              m->reqs[r].specifier, m->path);
+            free(sm_lines);
+            tmt_min_buf_free(&buf);
+            free(dyn_targets); free(lazy_mods);
+            for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
+            free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+            tmt_bnd_result_free(out);
+            out->error_message = bnd_strdup(err);
+            return false;
           }
         }
       }
@@ -2235,18 +2274,22 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       bnd_mod_t *m = &g.mods[mid];
       if (!splitting && lazy_mods[mid]) continue; /* emitted lazily inside __load_mK() below */
       if (m->emitted.len > 0) {
-        uint32_t first_orig_line = 0;
-        if (want_sm && m->js) {
-          for (uint32_t s = 0; s < m->stmt_count; s++) {
-            if (m->stmts[s].is_live && m->stmts[s].kind != BND_STMT_IMPORT &&
-                m->stmts[s].kind != BND_STMT_REEXPORT && m->stmts[s].kind != BND_STMT_EXPORT_LIST) {
-              first_orig_line = count_newlines_up_to(m->js, m->stmts[s].start);
-              break;
+        tmt_min_buf_append(&buf, m->emitted.data, m->emitted.len);
+        if (want_sm && m->emitted_line_count > 0) {
+          for (uint32_t li = 0; li < m->emitted_line_count; li++) {
+            if (sm_line_count >= sm_line_cap) {
+              uint32_t nc = sm_line_cap ? sm_line_cap * 2U : 256U;
+              sm_line_map_t *na = (sm_line_map_t *)realloc(sm_lines, (size_t)nc * sizeof(sm_line_map_t));
+              if (na) { sm_lines = na; sm_line_cap = nc; }
+            }
+            if (sm_line_count < sm_line_cap) {
+              sm_lines[sm_line_count++] = (sm_line_map_t){ (int32_t)i, (int32_t)m->emitted_orig_lines[li] };
             }
           }
+          sm_cursor = buf.len;
+        } else {
+          SM_SYNC_LINES((int32_t)i, 0);
         }
-        tmt_min_buf_append(&buf, m->emitted.data, m->emitted.len);
-        SM_SYNC_LINES((int32_t)i, first_orig_line);
       }
       if (!splitting && dyn_targets[mid] && !lazy_mods[mid]) {
         /* Statically evaluated module also targeted by dynamic import(): return cached frozen MNO */
@@ -2259,10 +2302,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
 
-    /* Emit per-module lazy async wrappers when !splitting (P0 #3 + Sol Must Fix #2/#3):
+    /* Emit per-module lazy Promise-cached wrappers when !splitting (ECMA-262 ESM semantics):
+     * - In-flight Promise `__lazy_p_mK` is shared across concurrent `Promise.all([import(), import()])` calls
+     * - Evaluation rejection is memoized in `__lazy_p_mK` (never re-executes a failed module!)
      * - Shared lazy dependencies evaluate AT MOST ONCE (same module identity & side effects)
-     * - `__lazy_done_mK = 1` is set ONLY after evaluation succeeds (failures retry cleanly)
-     * - `async function __load_mK()` supports top-level `await` naturally
+     * - `async () => { ... }` supports top-level `await` naturally
      * - Live getters on `__lazy_ns_mK` preserve ESM live bindings */
     if (!splitting) {
       for (uint32_t i = 0; i < cp->mod_count; i++) {
@@ -2271,7 +2315,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         bnd_mod_t *m = &g.mods[lm];
         char hdr[192];
         int hl = snprintf(hdr, sizeof(hdr),
-          "var __lazy_done_m%u, __lazy_ns_m%u;\nasync function __load_m%u() {\n  if (__lazy_done_m%u) return __lazy_ns_m%u;\n",
+          "var __lazy_p_m%u, __lazy_ns_m%u;\nfunction __load_m%u() {\n  return __lazy_p_m%u || (__lazy_p_m%u = (async () => {\n",
           lm, lm, lm, lm, lm);
         if (hl > 0 && (size_t)hl < sizeof(hdr)) tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
         SM_SYNC_LINES(-1, 0);
@@ -2281,21 +2325,34 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           if (rq->kind != BND_REQ_DYNAMIC_IMPORT && rq->target_mod >= 0 &&
               lazy_mods[rq->target_mod] && (uint32_t)rq->target_mod != lm) {
             char dep_call[64];
-            int dl = snprintf(dep_call, sizeof(dep_call), "  await __load_m%d();\n", rq->target_mod);
+            int dl = snprintf(dep_call, sizeof(dep_call), "    await __load_m%d();\n", rq->target_mod);
             if (dl > 0 && (size_t)dl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dl);
           }
         }
         SM_SYNC_LINES(-1, 0);
         if (m->emitted.len > 0) {
           tmt_min_buf_append(&buf, m->emitted.data, m->emitted.len);
-          SM_SYNC_LINES((int32_t)i, 0);
+          if (want_sm && m->emitted_line_count > 0) {
+            for (uint32_t li = 0; li < m->emitted_line_count; li++) {
+              if (sm_line_count >= sm_line_cap) {
+                uint32_t nc = sm_line_cap ? sm_line_cap * 2U : 256U;
+                sm_line_map_t *na = (sm_line_map_t *)realloc(sm_lines, (size_t)nc * sizeof(sm_line_map_t));
+                if (na) { sm_lines = na; sm_line_cap = nc; }
+              }
+              if (sm_line_count < sm_line_cap) {
+                sm_lines[sm_line_count++] = (sm_line_map_t){ (int32_t)i, (int32_t)m->emitted_orig_lines[li] };
+              }
+            }
+            sm_cursor = buf.len;
+          } else {
+            SM_SYNC_LINES((int32_t)i, 0);
+          }
         }
         char ftr[128];
-        int fl = snprintf(ftr, sizeof(ftr), "  __lazy_ns_m%u = ", lm);
+        int fl = snprintf(ftr, sizeof(ftr), "    return (__lazy_ns_m%u = ", lm);
         if (fl > 0 && (size_t)fl < sizeof(ftr)) tmt_min_buf_append(&buf, (const uint8_t *)ftr, (size_t)fl);
         emit_lazy_ns_object(&buf, &g, lm, lazy_mods);
-        int fl2 = snprintf(ftr, sizeof(ftr), ";\n  __lazy_done_m%u = 1;\n  return __lazy_ns_m%u;\n}\n", lm, lm);
-        if (fl2 > 0 && (size_t)fl2 < sizeof(ftr)) tmt_min_buf_append(&buf, (const uint8_t *)ftr, (size_t)fl2);
+        buf_cstr(&buf, ");\n  })());\n}\n");
         SM_SYNC_LINES(-1, 0);
       }
     }

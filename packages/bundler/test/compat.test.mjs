@@ -284,7 +284,7 @@ test('compat P1#3: native resolver resolves package.json exports, subpaths, and 
  * Sol R1 regressions: shared lazy dep, live binding, error retry, TLA,
  * exports null-block & deep array, HMR string literal & circular require
  * ------------------------------------------------------------------------- */
-test('compat Sol R1: shared lazy dep evaluates once, preserves live binding, retries after throw, supports TLA', async () => {
+test('compat Sol R1: shared lazy dep evaluates once, preserves live binding, memoizes rejection, deduplicates concurrent Promise.all, supports TLA', async () => {
   const dir = makeTmpDir('pulsec-compat-sol-lazy-');
   try {
     writeFiles(dir, {
@@ -308,7 +308,7 @@ test('compat Sol R1: shared lazy dep evaluates once, preserves live binding, ret
       `,
       'src/flaky.ts': `
         globalThis.__flakyRuns++;
-        if (globalThis.__flakyRuns === 1) throw new Error('boom');
+        if (globalThis.__flakyRuns > 0) throw new Error('boom');
         export const ok = true;
       `,
       'src/entry.ts': `
@@ -330,20 +330,21 @@ test('compat Sol R1: shared lazy dep evaluates once, preserves live binding, ret
     ctx.globalThis = ctx;
     vm.runInContext(res.chunks[0].code, ctx);
 
+    // Concurrent Promise.all([loadB(), loadB()]) must evaluate b.ts and shared.ts only ONCE
+    const [b1, b2] = await Promise.all([ctx.LazyApp.loadB(), ctx.LazyApp.loadB()]);
+    assert.equal(b1, b2, 'concurrent dynamic imports must resolve to identical namespace');
     const a = await ctx.LazyApp.loadA();
-    const b = await ctx.LazyApp.loadB();
     assert.equal(ctx.__sharedRuns, 1, 'shared lazy module must evaluate exactly once');
-    assert.equal(a.aToken, b.bToken, 'shared lazy export identity must be preserved');
-    assert.equal(b.resolved, 99, 'top-level await inside lazy module must work');
+    assert.equal(a.aToken, b1.bToken, 'shared lazy export identity must be preserved');
+    assert.equal(b1.resolved, 99, 'top-level await inside lazy module must work');
     assert.equal(a.getCount(), 1);
     a.bump();
     assert.equal(a.getCount(), 2, 'live binding across lazy modules must update');
 
-    // First flaky load throws; second retries and succeeds
+    // Standard ESM: failed module evaluation is memoized (2nd import rejects without re-evaluating!)
     await assert.rejects(() => ctx.LazyApp.loadFlaky(), /boom/);
-    const okMod = await ctx.LazyApp.loadFlaky();
-    assert.equal(okMod.ok, true);
-    assert.equal(ctx.__flakyRuns, 2);
+    await assert.rejects(() => ctx.LazyApp.loadFlaky(), /boom/);
+    assert.equal(ctx.__flakyRuns, 1, 'failed ESM module must NOT be re-evaluated on subsequent import()');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

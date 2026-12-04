@@ -62,6 +62,26 @@ static inline uint32_t bnd_bitset_words(uint32_t root_count)
   return (root_count + 63U) / 64U;
 }
 
+/* Tree Shaking worklist growth contract (unbounded FStar/Pulse proof via C with PAL) */
+static inline uint32_t bnd_ts_next_wq_cap(uint32_t cur_cap)
+  _requires(cur_cap <= 0x20000000U)
+  _ensures(return >= 256U && return > cur_cap)
+{
+  if (cur_cap < 128U) return 256U;
+  return cur_cap * 2U;
+}
+
+/* Tree Shaking monotonic statement live-bit mark (unbounded FStar/Pulse memory-safety & monotonicity proof) */
+static inline bool bnd_ts_mark_live_bit(uint8_t *live_flags, uint32_t len, uint32_t idx)
+  _requires(idx < len)
+  _ensures(live_flags[idx] == 1U)
+{
+  if (idx >= len) return false;
+  uint8_t prev = live_flags[idx];
+  live_flags[idx] = 1U;
+  return prev == 0U;
+}
+
 static inline bool bnd_u64_set_grow(bnd_u64_set_t *s) {
   if (s->cap > 0x40000000U) return false;
 #if BND_SET_INIT_CAP != 64U
@@ -278,6 +298,9 @@ typedef struct {
 
   /* Emitted module bytes (populated in parallel in Stage 5) */
   tmt_min_buf_t emitted;
+  uint32_t *emitted_orig_lines; /* 0-based original source line per emitted line (for exact SourceMap v3) */
+  uint32_t emitted_line_count;
+  uint32_t emitted_line_cap;
   bool emit_failed;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
 } bnd_mod_t;
