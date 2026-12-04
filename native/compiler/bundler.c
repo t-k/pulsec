@@ -45,6 +45,14 @@ void tmt_bnd_result_free(tmt_bnd_result_t *res) {
  * Path Normalization & Runtime-Only Native Resolver (excludes .d.ts!)
  * ------------------------------------------------------------------------- */
 
+static bool path_is_abs(const char *p) {
+  if (!p || !p[0]) return false;
+  if (p[0] == '/' || p[0] == '\\') return true;
+  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+      p[1] == ':' && (p[2] == '/' || p[2] == '\\')) return true;
+  return false;
+}
+
 static bool path_is_decl_file(const char *p) {
   size_t n = strlen(p);
   if (n >= 5U && memcmp(p + n - 5U, ".d.ts", 5U) == 0) return true;
@@ -1650,10 +1658,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   if (!entry_mods) { out->error_message = bnd_strdup("Out of memory"); graph_free(&g); return false; }
 
   for (uint32_t i = 0; i < opts->entry_count; i++) {
-    char *ep = (opts->vfile_count > 0)
+    char *ep = (opts->vfile_count > 0 || path_is_abs(opts->entries[i]))
       ? normalize_posix_path(opts->entries[i])
-      : (opts->entries[i][0] == '/' ? normalize_posix_path(opts->entries[i])
-                                    : path_join_norm(opts->cwd ? opts->cwd : ".", opts->entries[i]));
+      : path_join_norm(opts->cwd ? opts->cwd : ".", opts->entries[i]);
     if (!ep) { free(entry_mods); out->error_message = bnd_strdup("Out of memory"); graph_free(&g); return false; }
     char *probed = resolver_probe(&g.resolver, ep);
     free(ep);
