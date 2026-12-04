@@ -19,6 +19,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   for (uint32_t i = 0; i < m->req_count; i++) {
     free(m->reqs[i].specifier);
     free(m->reqs[i].ns_alias);
+    free(m->reqs[i].resolved_path);
   }
   free(m->reqs);
   for (uint32_t i = 0; i < m->import_count; i++) {
@@ -1072,8 +1073,13 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
           /* Do not split `import\n...` or `export\n...` at the first token after keyword */
           if (!b_is_p(src, &toks[i - 1U], '=') && !b_is_p(src, &toks[i - 1U], ',') &&
               !b_is_p(src, &toks[i - 1U], ':') && !b_is_p(src, &toks[i - 1U], '+') &&
-              !b_is_p(src, &toks[i - 1U], '-') && !b_tok_eq(src, &toks[i - 1U], "export", 6U) &&
-              !b_tok_eq(src, &toks[i - 1U], "default", 7U) && !b_tok_eq(src, &toks[i - 1U], "async", 5U)) {
+              !b_is_p(src, &toks[i - 1U], '-') && !b_is_p(src, &toks[i - 1U], '?') &&
+              !b_tok_eq(src, &toks[i - 1U], "=>", 2U) && !b_tok_eq(src, &toks[i - 1U], "&&", 2U) &&
+              !b_tok_eq(src, &toks[i - 1U], "||", 2U) && !b_tok_eq(src, &toks[i - 1U], "??", 2U) &&
+              !b_tok_eq(src, &toks[i - 1U], "export", 6U) &&
+              !b_tok_eq(src, &toks[i - 1U], "default", 7U) && !b_tok_eq(src, &toks[i - 1U], "async", 5U) &&
+              !b_tok_eq(src, &toks[i - 1U], "return", 6U) && !b_tok_eq(src, &toks[i - 1U], "yield", 5U) &&
+              !b_tok_eq(src, &toks[i - 1U], "await", 5U) && !b_tok_eq(src, &toks[i - 1U], "throw", 5U)) {
             return i - 1U;
           }
         }
@@ -1207,6 +1213,85 @@ static inline int32_t find_import_by_local_h(const bnd_mod_t *m, const bnd_name_
 /* -------------------------------------------------------------------------
  * Parse & Strip Entry Point (thread-safe per module)
  * ------------------------------------------------------------------------- */
+
+/* Recursively collect top-level destructuring bindings from `{ a, b: c = 1, ...rest }` or `[x, y]`.
+ * Marks shorthand object bindings (`{ isArray }`) with `is_shorthand = true` so Scope Hoisting
+ * expands `{ isArray }` -> `{ isArray: isArray$1 }` instead of breaking the property name! */
+static uint32_t collect_destr_bindings(
+  bnd_mod_t *m, const uint8_t *src, bnd_tok_t *toks, uint32_t start, uint32_t se,
+  bnd_decl_kind_t dkind, uint32_t st_idx, bool is_export, uint32_t depth
+) {
+  if (depth > 32U || start > se) return start;
+  if (toks[start].kind == BT_IDENT) {
+    toks[start].flags |= BTF_DECL_NAME;
+    char *dname = bnd_strndup((const char *)(src + toks[start].start), toks[start].len);
+    int32_t di = mod_add_decl(m, dname, dkind, st_idx, toks[start].start, toks[start].len, is_export);
+    if (is_export && di >= 0) mod_add_export(m, dname, dname, di, -1, NULL, false);
+    free(dname);
+    return start;
+  }
+  const bool is_obj = b_is_p(src, &toks[start], '{');
+  const bool is_arr = b_is_p(src, &toks[start], '[');
+  if (!is_obj && !is_arr) return start;
+  const char close_ch = is_obj ? '}' : ']';
+  uint32_t k = start + 1U;
+  while (k <= se && !b_is_p(src, &toks[k], close_ch)) {
+    if (b_is_p(src, &toks[k], ',')) { k++; continue; }
+    if (toks[k].kind == BT_PUNCT && toks[k].len == 3U && memcmp(src + toks[k].start, "...", 3U) == 0) {
+      k++;
+      if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
+      continue;
+    }
+    if (is_obj) {
+      /* Object entry: `key: pattern [= def]`, `[computed]: pattern [= def]`, or shorthand `ident [= def]`. */
+      if (b_is_p(src, &toks[k], '[')) {
+        uint32_t bd = 1U; k++;
+        while (k <= se && bd > 0U) {
+          if (b_is_p(src, &toks[k], '[')) bd++;
+          else if (b_is_p(src, &toks[k], ']')) bd--;
+          k++;
+        }
+        if (k <= se && b_is_p(src, &toks[k], ':')) {
+          k++;
+          if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
+        }
+      } else if (k + 1U <= se && b_is_p(src, &toks[k + 1U], ':')) {
+        k += 2U;
+        if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
+      } else if (toks[k].kind == BT_IDENT) {
+        toks[k].flags |= BTF_DECL_NAME;
+        char *dname = bnd_strndup((const char *)(src + toks[k].start), toks[k].len);
+        int32_t di = mod_add_decl(m, dname, dkind, st_idx, toks[k].start, toks[k].len, is_export);
+        if (di >= 0) {
+          m->decls[di].is_shorthand = true;
+          if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
+        }
+        free(dname);
+        k++;
+      } else {
+        k++;
+      }
+    } else {
+      k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
+    }
+    /* Skip optional `= default_expr` until `,` or matching close delimiter at depth 0 */
+    if (k <= se && b_is_p(src, &toks[k], '=')) {
+      uint32_t pd = 0, bd = 0, cd = 0;
+      k++;
+      while (k <= se) {
+        if (pd == 0 && bd == 0 && cd == 0 && (b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], close_ch))) break;
+        if (b_is_p(src, &toks[k], '(')) pd++;
+        else if (b_is_p(src, &toks[k], ')') && pd > 0) pd--;
+        else if (b_is_p(src, &toks[k], '[')) bd++;
+        else if (b_is_p(src, &toks[k], ']') && bd > 0) bd--;
+        else if (b_is_p(src, &toks[k], '{')) cd++;
+        else if (b_is_p(src, &toks[k], '}') && cd > 0) cd--;
+        k++;
+      }
+    }
+  }
+  return (k <= se) ? k : se;
+}
 
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   if (!strip_to_owned_js(m, want_sm)) {
@@ -1496,6 +1581,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bool expect_name = true;
         bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
         for (uint32_t tk = name_t; tk <= se; tk++) {
+          if (pd == 0 && bd == 0 && cd == 0 && expect_name &&
+              (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
+            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, true, 0);
+            expect_name = false;
+            continue;
+          }
           if (b_is_p(src, &toks[tk], '(')) { pd++; expect_name = false; continue; }
           if (b_is_p(src, &toks[tk], ')')) { if (pd > 0) pd--; continue; }
           if (b_is_p(src, &toks[tk], '[')) { bd++; expect_name = false; continue; }
@@ -1515,7 +1606,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             }
           }
         }
-      } else if (name_t <= se && toks[name_t].kind == BT_IDENT) {
+      } else if (name_t <= se && toks[name_t].kind == BT_IDENT &&
+                 !(is_cls && b_tok_eq(src, &toks[name_t], "extends", 7U))) {
         toks[name_t].flags |= BTF_DECL_NAME;
         char *dname = bnd_strndup((const char *)(src + toks[name_t].start), toks[name_t].len);
         bnd_decl_kind_t dkind = is_fn ? BND_DECL_FUNCTION : BND_DECL_CLASS;
@@ -1559,6 +1651,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bool expect_name = true;
         bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
         for (uint32_t tk = name_t; tk <= se; tk++) {
+          if (pd == 0 && bd == 0 && cd == 0 && expect_name &&
+              (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
+            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, false, 0);
+            expect_name = false;
+            continue;
+          }
           if (b_is_p(src, &toks[tk], '(')) { pd++; expect_name = false; continue; }
           if (b_is_p(src, &toks[tk], ')')) { if (pd > 0) pd--; continue; }
           if (b_is_p(src, &toks[tk], '[')) { bd++; expect_name = false; continue; }
@@ -1577,7 +1675,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             }
           }
         }
-      } else if (name_t <= se && toks[name_t].kind == BT_IDENT) {
+      } else if (name_t <= se && toks[name_t].kind == BT_IDENT &&
+                 !(is_cls && b_tok_eq(src, &toks[name_t], "extends", 7U))) {
         toks[name_t].flags |= BTF_DECL_NAME;
         char *dname = bnd_strndup((const char *)(src + toks[name_t].start), toks[name_t].len);
         bnd_decl_kind_t dkind = is_fn ? BND_DECL_FUNCTION : BND_DECL_CLASS;
@@ -1617,6 +1716,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   uint32_t fn_brace_sp = 0;
   uint32_t fn_depth = 0;
   bool pending_fn_brace = false;
+  bool pending_class_brace = false;
   bool in_concise_arrow = false;
   uint32_t arrow_paren_depth = 0;
 
@@ -1647,17 +1747,148 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     in_concise_arrow = false;
     arrow_paren_depth = 0;
     pending_fn_brace = false;
+    bool pending_for_paren = false;
+    uint32_t for_paren_depth = 0;
+    bool seen_for_of_kw = false;
 
     for (uint32_t k = ts; k <= te; k++) {
       if (b_is_p(src, &toks[k], '(')) {
+        /* Object or class method parameter list (`foo(a, b) {` or `[sym](a, b) {`):
+         * register parameter names in next frame so they shadow top-level names and are not renamed! */
+        if (obj_sp > 0 && obj_sp <= 256U && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
+            k > ts && (b_is_p(src, &toks[k - 1U], ']') || toks[k - 1U].kind == BT_IDENT ||
+                       toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_NUMBER)) {
+          uint32_t cp = find_close(src, toks, te + 1U, k, '(', ')');
+          if (cp + 1U <= te && b_is_p(src, &toks[cp + 1U], '{')) {
+            if (fdepth + 1U < 128U) {
+              local_frame_t *nf = &frames[fdepth + 1U];
+              nf->count = 0;
+              pending_fn_params = true;
+              /* Pass 1: collect all parameter bindings (so forward TDZ refs like `f(x = later, later = 4)`
+               * and computed destructuring keys `{[k]: x}` resolve against the full param scope!). (Sol R2 #3) */
+              for (int pass = 0; pass < 2; pass++) {
+                uint32_t pd = 0, bd = 0, cd = 0;
+                uint32_t comp_key_d = 0;
+                bool in_default = false;
+                uint32_t def_depth = 0;
+                for (uint32_t pk = k + 1U; pk < cp; pk++) {
+                  uint32_t cur_d = pd + bd + cd;
+                  if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
+                  if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
+                  if (b_is_p(src, &toks[pk], '[')) {
+                    if (!in_default && cd > 0 && comp_key_d == 0 && pk > k + 1U &&
+                        (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
+                      comp_key_d = 1U;
+                    } else if (comp_key_d > 0) {
+                      comp_key_d++;
+                    }
+                    bd++;
+                    continue;
+                  }
+                  if (b_is_p(src, &toks[pk], ']')) {
+                    if (comp_key_d > 0) comp_key_d--;
+                    if (in_default && cur_d == def_depth) in_default = false;
+                    if (bd > 0) bd--;
+                    continue;
+                  }
+                  if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
+                  if (b_is_p(src, &toks[pk], '}')) {
+                    if (in_default && cur_d == def_depth) in_default = false;
+                    if (cd > 0) cd--;
+                    continue;
+                  }
+                  if (!in_default && pd == 0 && comp_key_d == 0 && b_is_p(src, &toks[pk], '=')) {
+                    in_default = true;
+                    def_depth = cur_d;
+                    continue;
+                  }
+                  if (in_default && cur_d == def_depth && b_is_p(src, &toks[pk], ',')) {
+                    in_default = false;
+                    continue;
+                  }
+                  if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
+                    bool is_val_ref = (in_default || comp_key_d > 0 || pd > 0);
+                    if (pass == 0) {
+                      if (!is_val_ref) {
+                        if (cd > 0 && pk + 1U < cp && b_is_p(src, &toks[pk + 1U], ':')) continue;
+                        uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                        bnd_u64_set_add(&m->inner_and_global_names, ph);
+                        if (nf->count >= nf->cap) {
+                          uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
+                          uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
+                          if (na) { nf->names = na; nf->cap = nc; }
+                        }
+                        if (nf->count < nf->cap) nf->names[nf->count++] = ph;
+                      }
+                    } else if (is_val_ref) {
+                      uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                      bool shadowed_param = false;
+                      for (uint32_t fi = 0; fi < nf->count; fi++) {
+                        if (nf->names[fi] == rh) { shadowed_param = true; break; }
+                      }
+                      for (uint32_t f = fdepth; !shadowed_param && f > 0; f--) {
+                        for (uint32_t fi = 0; fi < frames[f].count; fi++) {
+                          if (frames[f].names[fi] == rh) { shadowed_param = true; break; }
+                        }
+                      }
+                      if (!shadowed_param) {
+                        bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
+                          (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
+                          (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}')));
+                        int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
+                        if (imp_i >= 0) {
+                          if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
+                                          BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U)) < 0 ||
+                              !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
+                        } else {
+                          int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
+                          if (dec_i >= 0) {
+                            if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
+                                            is_sh ? BND_REF_SHORTHAND : 0U) < 0 ||
+                                !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            k = cp;
+            continue;
+          }
+        }
+        if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
+        obj_sp++;
         if (in_concise_arrow) arrow_paren_depth++;
+        if (pending_for_paren) {
+          pending_for_paren = false;
+          for_paren_depth = 1U;
+          seen_for_of_kw = false;
+        } else if (for_paren_depth > 0) {
+          for_paren_depth++;
+        }
       } else if (b_is_p(src, &toks[k], ')')) {
+        if (obj_sp > 0) obj_sp--;
         if (in_concise_arrow) {
           if (arrow_paren_depth > 0) arrow_paren_depth--;
           else in_concise_arrow = false;
         }
-      } else if (in_concise_arrow && arrow_paren_depth == 0 &&
-                 (b_is_p(src, &toks[k], ';') || b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], ']'))) {
+        if (for_paren_depth > 0) {
+          for_paren_depth--;
+          if (for_paren_depth == 0) seen_for_of_kw = false;
+        }
+      } else if (b_is_p(src, &toks[k], '[')) {
+        if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
+        obj_sp++;
+      } else if (b_is_p(src, &toks[k], ']')) {
+        if (obj_sp > 0) obj_sp--;
+        if (in_concise_arrow && arrow_paren_depth == 0) in_concise_arrow = false;
+      } else if (b_is_p(src, &toks[k], ';')) {
+        if (in_concise_arrow && arrow_paren_depth == 0) in_concise_arrow = false;
+        if (for_paren_depth == 1U) seen_for_of_kw = true;
+        pending_for_paren = false;
+      } else if (in_concise_arrow && arrow_paren_depth == 0 && b_is_p(src, &toks[k], ',')) {
         in_concise_arrow = false;
       }
       if (toks[k].kind == BT_PUNCT && toks[k].len == 2U && src[toks[k].start] == '=' && src[toks[k].start + 1U] == '>') {
@@ -1671,7 +1902,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
       if (b_is_p(src, &toks[k], '{')) {
         bool is_obj = (toks[k].flags & BTF_OBJ_BRACE) != 0;
-        if (obj_sp < 256U) obj_stack[obj_sp] = is_obj ? 1U : 0U;
+        bool is_cls = (!is_obj && pending_class_brace);
+        if (is_cls) pending_class_brace = false;
+        if (obj_sp < 256U) obj_stack[obj_sp] = is_obj ? 1U : (is_cls ? 2U : 0U);
         obj_sp++;
         bool is_fn_blk = (!is_obj && (pending_fn_brace || pending_fn_params));
         pending_fn_brace = false;
@@ -1690,7 +1923,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
       if (b_is_p(src, &toks[k], '}')) {
         bool was_obj = false;
-        if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] != 0); }
+        if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] == 1U); }
         if (fn_brace_sp > 0) {
           fn_brace_sp--;
           if (fn_brace_sp < 256U && fn_brace_stack[fn_brace_sp] && fn_depth > 0) fn_depth--;
@@ -1702,9 +1935,89 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
       if (toks[k].kind != BT_IDENT || (toks[k].flags & BTF_PROP_ACCESS)) continue;
 
+      /* `for` / `for await` header tracking for contextual `of` keyword */
+      if (b_tok_eq(src, &toks[k], "for", 3U)) {
+        pending_for_paren = true;
+        continue;
+      }
+      if (pending_for_paren && !b_tok_eq(src, &toks[k], "await", 5U)) {
+        pending_for_paren = false;
+      }
+      if (for_paren_depth == 1U && !seen_for_of_kw && b_tok_eq(src, &toks[k], "of", 2U) && k > ts) {
+        const bnd_tok_t *prev = &toks[k - 1U];
+        if (b_is_p(src, prev, ']') || b_is_p(src, prev, '}') ||
+            (prev->kind == BT_IDENT &&
+             !b_tok_eq(src, prev, "in", 2U) && !b_tok_eq(src, prev, "typeof", 6U) &&
+             !b_tok_eq(src, prev, "void", 4U) && !b_tok_eq(src, prev, "new", 3U) &&
+             !b_tok_eq(src, prev, "await", 5U) && !b_tok_eq(src, prev, "yield", 5U) &&
+             !b_tok_eq(src, prev, "delete", 6U))) {
+          seen_for_of_kw = true;
+          continue;
+        }
+      }
+
+      /* Contextual `async` keyword before `function` or arrow expression (`async () =>`, `async x =>`) */
+      if (b_tok_eq(src, &toks[k], "async", 5U) && k + 1U <= te && !(toks[k + 1U].flags & BTF_HAD_NL)) {
+        if (b_tok_eq(src, &toks[k + 1U], "function", 8U)) continue;
+        if (toks[k + 1U].kind == BT_IDENT && k + 2U <= te &&
+            toks[k + 2U].kind == BT_PUNCT && toks[k + 2U].len == 2U &&
+            src[toks[k + 2U].start] == '=' && src[toks[k + 2U].start + 1U] == '>') {
+          continue;
+        }
+        if (b_is_p(src, &toks[k + 1U], '(')) {
+          uint32_t cp = find_close(src, toks, te + 1U, k + 1U, '(', ')');
+          if (cp + 1U <= te && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
+              src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
+            continue;
+          }
+        }
+      }
+
       /* Class bodies (`class C { ... }`) are non-TLA scopes (methods/static blocks handled inside) */
       if (b_tok_eq(src, &toks[k], "class", 5U)) {
         pending_fn_brace = true;
+        pending_class_brace = true;
+        if (fdepth > 0 && k + 1U <= te && toks[k + 1U].kind == BT_IDENT &&
+            !b_tok_eq(src, &toks[k + 1U], "extends", 7U)) {
+          bool is_cls_expr = (k > ts &&
+            (b_is_p(src, &toks[k - 1U], '=') || b_is_p(src, &toks[k - 1U], '(') ||
+             b_is_p(src, &toks[k - 1U], '[') || b_is_p(src, &toks[k - 1U], ',') ||
+             b_is_p(src, &toks[k - 1U], ':') || b_is_p(src, &toks[k - 1U], '?') ||
+             b_tok_eq(src, &toks[k - 1U], "=>", 2U) ||
+             (!(toks[k].flags & BTF_HAD_NL) &&
+              (b_tok_eq(src, &toks[k - 1U], "return", 6U) ||
+               b_tok_eq(src, &toks[k - 1U], "throw", 5U) ||
+               b_tok_eq(src, &toks[k - 1U], "yield", 5U))) ||
+             b_tok_eq(src, &toks[k - 1U], "await", 5U) || b_tok_eq(src, &toks[k - 1U], "new", 3U) ||
+             b_tok_eq(src, &toks[k - 1U], "&&", 2U) || b_tok_eq(src, &toks[k - 1U], "||", 2U) ||
+             b_tok_eq(src, &toks[k - 1U], "??", 2U)));
+          uint64_t ch = bnd_fnv1a(src + toks[k + 1U].start, toks[k + 1U].len);
+          bnd_u64_set_add(&m->inner_and_global_names, ch);
+          /* Named class expression binds only inside the class body, NOT the enclosing function! (Sol R2 #4) */
+          if (is_cls_expr) {
+            if (fdepth + 1U < 128U) {
+              local_frame_t *nf = &frames[fdepth + 1U];
+              nf->count = 0;
+              pending_fn_params = true;
+              if (nf->count >= nf->cap) {
+                uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
+                uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
+                if (na) { nf->names = na; nf->cap = nc; }
+              }
+              if (nf->count < nf->cap) nf->names[nf->count++] = ch;
+            }
+          } else {
+            local_frame_t *cf = &frames[fdepth];
+            if (cf->count >= cf->cap) {
+              uint32_t nc = cf->cap ? cf->cap * 2U : 8U;
+              uint64_t *na = (uint64_t *)realloc(cf->names, (size_t)nc * sizeof(uint64_t));
+              if (na) { cf->names = na; cf->cap = nc; }
+            }
+            if (cf->count < cf->cap) cf->names[cf->count++] = ch;
+          }
+          k++;
+        }
+        continue;
       }
 
       /* Top-level `await` detection (outside functions, arrows, and class bodies) */
@@ -1733,55 +2046,141 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
       /* Collect inner function parameter names & inner local declarations so they shadow top-level names */
       if (b_tok_eq(src, &toks[k], "function", 8U)) {
+        uint32_t pk_before = k;
+        if (pk_before > ts && b_tok_eq(src, &toks[pk_before - 1U], "async", 5U)) pk_before--;
+        bool is_fn_expr = (pk_before > ts &&
+          (b_is_p(src, &toks[pk_before - 1U], '=') || b_is_p(src, &toks[pk_before - 1U], '(') ||
+           b_is_p(src, &toks[pk_before - 1U], '[') || b_is_p(src, &toks[pk_before - 1U], ',') ||
+           b_is_p(src, &toks[pk_before - 1U], ':') || b_is_p(src, &toks[pk_before - 1U], '?') ||
+           b_is_p(src, &toks[pk_before - 1U], '!') || b_is_p(src, &toks[pk_before - 1U], '+') ||
+           b_is_p(src, &toks[pk_before - 1U], '-') || b_is_p(src, &toks[pk_before - 1U], '~') ||
+           b_tok_eq(src, &toks[pk_before - 1U], "=>", 2U) ||
+           (!(toks[pk_before].flags & BTF_HAD_NL) &&
+            (b_tok_eq(src, &toks[pk_before - 1U], "return", 6U) ||
+             b_tok_eq(src, &toks[pk_before - 1U], "throw", 5U) ||
+             b_tok_eq(src, &toks[pk_before - 1U], "yield", 5U))) ||
+           b_tok_eq(src, &toks[pk_before - 1U], "await", 5U) || b_tok_eq(src, &toks[pk_before - 1U], "void", 4U) ||
+           b_tok_eq(src, &toks[pk_before - 1U], "typeof", 6U) || b_tok_eq(src, &toks[pk_before - 1U], "new", 3U) ||
+           b_tok_eq(src, &toks[pk_before - 1U], "&&", 2U) || b_tok_eq(src, &toks[pk_before - 1U], "||", 2U) ||
+           b_tok_eq(src, &toks[pk_before - 1U], "??", 2U)));
         uint32_t j = k + 1U;
         if (j <= te && b_is_p(src, &toks[j], '*')) j++;
-        if (j <= te && toks[j].kind == BT_IDENT) j++;
+        uint64_t fn_expr_name_h = 0;
+        if (j <= te && toks[j].kind == BT_IDENT) {
+          if (fdepth > 0) {
+            uint64_t fh = bnd_fnv1a(src + toks[j].start, toks[j].len);
+            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            if (is_fn_expr) {
+              /* Named function expression binds only inside its own body, NOT the enclosing function! (Sol R2 #4) */
+              fn_expr_name_h = fh;
+            } else {
+              local_frame_t *cf = &frames[fdepth];
+              if (cf->count >= cf->cap) {
+                uint32_t nc = cf->cap ? cf->cap * 2U : 8U;
+                uint64_t *na = (uint64_t *)realloc(cf->names, (size_t)nc * sizeof(uint64_t));
+                if (na) { cf->names = na; cf->cap = nc; }
+              }
+              if (cf->count < cf->cap) cf->names[cf->count++] = fh;
+            }
+          }
+          j++;
+        }
         if (j <= te && b_is_p(src, &toks[j], '(')) {
           uint32_t cp = find_close(src, toks, te + 1U, j, '(', ')');
           if (cp <= te && fdepth + 1U < 128U) {
-            /* Pre-register params in next frame (will be entered at `{`) */
+            /* Pre-register params (+ named function expression self-name) in next frame (entered at `{`) */
             local_frame_t *nf = &frames[fdepth + 1U];
             nf->count = 0;
             pending_fn_params = true;
-            uint32_t pd = 0, bd = 0, cd = 0;
-            bool in_default = false;
-            for (uint32_t pk = j + 1U; pk < cp; pk++) {
-              if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
-              if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
-              if (b_is_p(src, &toks[pk], '[')) { bd++; continue; }
-              if (b_is_p(src, &toks[pk], ']')) { if (bd > 0) bd--; continue; }
-              if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
-              if (b_is_p(src, &toks[pk], '}')) { if (cd > 0) cd--; continue; }
-              if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[pk], '=')) { in_default = true; continue; }
-              if (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[pk], ',')) { in_default = false; continue; }
-              if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
-                if (!in_default && pd == 0 && bd == 0 && cd == 0) {
-                  uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                  bnd_u64_set_add(&m->inner_and_global_names, ph);
-                  if (nf->count >= nf->cap) {
-                    uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
-                    uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
-                    if (na) { nf->names = na; nf->cap = nc; }
+            if (fn_expr_name_h) {
+              if (nf->count >= nf->cap) {
+                uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
+                uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
+                if (na) { nf->names = na; nf->cap = nc; }
+              }
+              if (nf->count < nf->cap) nf->names[nf->count++] = fn_expr_name_h;
+            }
+            for (int pass = 0; pass < 2; pass++) {
+              uint32_t pd = 0, bd = 0, cd = 0;
+              uint32_t comp_key_d = 0;
+              bool in_default = false;
+              uint32_t def_depth = 0;
+              for (uint32_t pk = j + 1U; pk < cp; pk++) {
+                uint32_t cur_d = pd + bd + cd;
+                if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
+                if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
+                if (b_is_p(src, &toks[pk], '[')) {
+                  if (!in_default && cd > 0 && comp_key_d == 0 && pk > j + 1U &&
+                      (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
+                    comp_key_d = 1U;
+                  } else if (comp_key_d > 0) {
+                    comp_key_d++;
                   }
-                  if (nf->count < nf->cap) nf->names[nf->count++] = ph;
-                } else {
-                  /* Reference inside default parameter initializer `function f(x, y = x)`:
-                   * check already-declared params in `nf` first so shadowed params are NOT resolved to top-level! */
-                  uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                  bool shadowed_param = false;
-                  for (uint32_t fi = 0; fi < nf->count; fi++) {
-                    if (nf->names[fi] == rh) { shadowed_param = true; break; }
-                  }
-                  if (!shadowed_param) {
-                    int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
-                    if (imp_i >= 0) {
-                      if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT) < 0 ||
-                          !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
-                    } else {
-                      int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
-                      if (dec_i >= 0) {
-                        if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U) < 0 ||
-                            !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
+                  bd++;
+                  continue;
+                }
+                if (b_is_p(src, &toks[pk], ']')) {
+                  if (comp_key_d > 0) comp_key_d--;
+                  if (in_default && cur_d == def_depth) in_default = false;
+                  if (bd > 0) bd--;
+                  continue;
+                }
+                if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
+                if (b_is_p(src, &toks[pk], '}')) {
+                  if (in_default && cur_d == def_depth) in_default = false;
+                  if (cd > 0) cd--;
+                  continue;
+                }
+                if (!in_default && pd == 0 && comp_key_d == 0 && b_is_p(src, &toks[pk], '=')) {
+                  in_default = true;
+                  def_depth = cur_d;
+                  continue;
+                }
+                if (in_default && cur_d == def_depth && b_is_p(src, &toks[pk], ',')) {
+                  in_default = false;
+                  continue;
+                }
+                if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
+                  bool is_val_ref = (in_default || comp_key_d > 0 || pd > 0);
+                  if (pass == 0) {
+                    if (!is_val_ref) {
+                      if (cd > 0 && pk + 1U < cp && b_is_p(src, &toks[pk + 1U], ':')) continue;
+                      uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                      bnd_u64_set_add(&m->inner_and_global_names, ph);
+                      if (nf->count >= nf->cap) {
+                        uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
+                        uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
+                        if (na) { nf->names = na; nf->cap = nc; }
+                      }
+                      if (nf->count < nf->cap) nf->names[nf->count++] = ph;
+                    }
+                  } else if (is_val_ref) {
+                    uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
+                    bool shadowed_param = false;
+                    for (uint32_t fi = 0; fi < nf->count; fi++) {
+                      if (nf->names[fi] == rh) { shadowed_param = true; break; }
+                    }
+                    for (uint32_t f = fdepth; !shadowed_param && f > 0; f--) {
+                      for (uint32_t fi = 0; fi < frames[f].count; fi++) {
+                        if (frames[f].names[fi] == rh) { shadowed_param = true; break; }
+                      }
+                    }
+                    if (!shadowed_param) {
+                      bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
+                        (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
+                        (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}')));
+                      int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
+                      if (imp_i >= 0) {
+                        if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
+                                        BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U)) < 0 ||
+                            !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
+                      } else {
+                        int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
+                        if (dec_i >= 0) {
+                          if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
+                                          is_sh ? BND_REF_SHORTHAND : 0U) < 0 ||
+                              !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
+                        }
                       }
                     }
                   }
@@ -1835,7 +2234,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                                            b_tok_eq(src, &toks[k - 1U], "set", 3U) ||
                                            b_tok_eq(src, &toks[k - 1U], "async", 5U) ||
                                            b_tok_eq(src, &toks[k - 1U], "static", 6U)))));
-      if (at_member_start && k + 1U <= te) {
+      bool prev_continues_expr = (k > ts &&
+        (b_is_p(src, &toks[k - 1U], '=') || b_is_p(src, &toks[k - 1U], '+') || b_is_p(src, &toks[k - 1U], '-') ||
+         b_is_p(src, &toks[k - 1U], '*') || b_is_p(src, &toks[k - 1U], '/') || b_is_p(src, &toks[k - 1U], '%') ||
+         b_is_p(src, &toks[k - 1U], '?') || b_is_p(src, &toks[k - 1U], ':') || b_is_p(src, &toks[k - 1U], '(') ||
+         b_is_p(src, &toks[k - 1U], '[') || b_is_p(src, &toks[k - 1U], ',') || b_is_p(src, &toks[k - 1U], '&') ||
+         b_is_p(src, &toks[k - 1U], '|') || b_is_p(src, &toks[k - 1U], '^') || b_is_p(src, &toks[k - 1U], '<') ||
+         b_is_p(src, &toks[k - 1U], '>') || b_is_p(src, &toks[k - 1U], '!') || b_is_p(src, &toks[k - 1U], '~') ||
+         b_tok_eq(src, &toks[k - 1U], "&&", 2U) || b_tok_eq(src, &toks[k - 1U], "||", 2U) ||
+         b_tok_eq(src, &toks[k - 1U], "??", 2U) || b_tok_eq(src, &toks[k - 1U], "=>", 2U) ||
+         b_tok_eq(src, &toks[k - 1U], "new", 3U) || b_tok_eq(src, &toks[k - 1U], "typeof", 6U) ||
+         b_tok_eq(src, &toks[k - 1U], "void", 4U) || b_tok_eq(src, &toks[k - 1U], "await", 5U)));
+      bool in_cls_nl = (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 2U &&
+                        (toks[k].flags & BTF_HAD_NL) && !prev_continues_expr);
+      if ((at_member_start || in_cls_nl) && k + 1U <= te) {
         if ((b_tok_eq(src, &toks[k], "get", 3U) || b_tok_eq(src, &toks[k], "set", 3U) ||
              b_tok_eq(src, &toks[k], "async", 5U) || b_tok_eq(src, &toks[k], "static", 6U)) &&
             (toks[k + 1U].kind == BT_IDENT || toks[k + 1U].kind == BT_STRING ||
@@ -1844,13 +2256,19 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           continue;
         }
       }
-      if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] != 0) {
+      if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 1U) {
         bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
         if (at_prop && k + 1U <= te) {
           if (b_is_p(src, &toks[k + 1U], ':') || b_is_p(src, &toks[k + 1U], '(')) continue;
           if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}')) is_shorthand = true;
         }
-      } else if (at_member_start && k + 1U <= te && b_is_p(src, &toks[k + 1U], '(')) {
+      } else if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 2U &&
+                 (at_member_start || in_cls_nl) &&
+                 (k == te || b_is_p(src, &toks[k + 1U], '=') || b_is_p(src, &toks[k + 1U], ';') ||
+                  b_is_p(src, &toks[k + 1U], '}') || (toks[k + 1U].flags & BTF_HAD_NL))) {
+        /* Class field property name (`class C { match = match; }` — never rename the field key!) */
+        continue;
+      } else if ((at_member_start || in_cls_nl) && k + 1U <= te && b_is_p(src, &toks[k + 1U], '(')) {
         /* Class method declaration `foo(...) { ... }` (not a call expression!) */
         uint32_t cp = find_close(src, toks, te + 1U, k + 1U, '(', ')');
         if (cp + 1U <= te && b_is_p(src, &toks[cp + 1U], '{')) continue;

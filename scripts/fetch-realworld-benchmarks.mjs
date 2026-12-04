@@ -218,6 +218,13 @@ export async function ensureRealworldCorpus({
       log(`[fetch] ${suite.id}: ${url}`);
       const gz = await fetchBuffer(url);
       entries = extractTarGzEntries(gz, buildFilter(suite));
+    } else if (suite.kind === 'npm') {
+      const pkg = suite.package;
+      const base = pkg.includes('/') ? pkg.split('/').pop() : pkg;
+      const url = `https://registry.npmjs.org/${pkg}/-/${base}-${suite.revision}.tgz`;
+      log(`[fetch] ${suite.id}: ${url}`);
+      const gz = await fetchBuffer(url);
+      entries = extractTarGzEntries(gz, buildFilter(suite));
     } else {
       throw new Error(`Unsupported suite kind: ${suite.kind}`);
     }

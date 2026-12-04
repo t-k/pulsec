@@ -1504,3 +1504,359 @@ test('ESM semantics P1: entry top-level await import(), cyclic TLA saved hoisted
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 25. P1 Regressions:
+ *     (1) Lazy module statically importing an in-progress eager TLA entry waits for entry completion
+ *     (2) Cyclic lazy module calling hoisted fn that reads `import * as cfg from './entry.mjs'`
+ *     (3) Cyclic split entries re-exporting a shared-chunk namespace (`export * as tools from './leaf.mjs'`)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P1: lazy awaits eager TLA entry, link-time eager namespace binding, cyclic split shared-chunk export * as', async () => {
+  const dir = makeTmpDir('pulsec-esm-p1-eager-tla-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: Entry initiates `import('./plugin.mjs')`, awaits `setImmediate`, then exports `ready = 42`
+      'src/c1_entry.mjs': `
+        const pending = import('./c1_plugin.mjs').then(
+          (m) => m.value,
+          (err) => err.name + ': ' + err.message,
+        );
+        await new Promise((r) => setImmediate(r));
+        export const ready = 42;
+        export const answer = pending;
+      `,
+      'src/c1_plugin.mjs': `
+        import { ready } from './c1_entry.mjs';
+        export const value = ready;
+      `,
+
+      // Case 2: Cyclic lazy module hoisted fn reads `import * as cfg from './c2_entry.mjs'` before yield
+      'src/c2_entry.mjs': `
+        export const value = 42;
+        export const load = () => import('./c2_a.mjs');
+      `,
+      'src/c2_a.mjs': `
+        import * as cfg from './c2_entry.mjs';
+        import { initial } from './c2_b.mjs';
+        export function readValue() { return cfg.value; }
+        await 0;
+        export const result = initial;
+      `,
+      'src/c2_b.mjs': `
+        import { readValue } from './c2_a.mjs';
+        export const initial = readValue();
+      `,
+
+      // Case 3: Cyclic split entries re-exporting shared-chunk leaf namespace (even when leaf itself is in the 3-way cycle!)
+      'src/c3_leaf.mjs': 'import "./c3_b.mjs"; export const x = 42;\n',
+      'src/c3_a.mjs': 'export * as tools from "./c3_leaf.mjs"; import { got } from "./c3_b.mjs"; export const ok = got;\n',
+      'src/c3_b.mjs': 'import * as a from "./c3_a.mjs"; export const got = a.tools;\n',
+
+      // Case 4 (Sol #2 + #3): Eager TLA cycle (`A -> B -> A`, only A has TLA) + eager importer runs before waiting lazy
+      'src/c4_dep.mjs': `
+        export const pending = import('./c4_lazy.mjs').then((m) => m.v);
+        await new Promise((r) => setImmediate(r));
+        globalThis.__c4.push('dep');
+        export const val = 42;
+      `,
+      'src/c4_entry.mjs': `
+        import { pending } from './c4_dep.mjs';
+        globalThis.__c4.push('entry');
+        export const answer = pending;
+      `,
+      'src/c4_lazy.mjs': `
+        import { val } from './c4_dep.mjs';
+        globalThis.__c4.push('lazy');
+        export const v = val;
+      `,
+
+      // Case 5 (Sol #4): Splitting DFS pre-order cross-chunk imports (`A -> [X, inner]`, `inner -> Y` => `X, Y`)
+      'src/c5_x.mjs': 'globalThis.__c5.push("X"); export const x = 1;\n',
+      'src/c5_y.mjs': 'globalThis.__c5.push("Y"); export const y = 2;\n',
+      'src/c5_inner.mjs': 'import { y } from "./c5_y.mjs"; export const iy = y;\n',
+      'src/c5_a.mjs': 'import { x } from "./c5_x.mjs"; import { iy } from "./c5_inner.mjs"; export const sum = x + iy;\n',
+    });
+
+    // Verify Case 1
+    {
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/c1_entry.mjs')).href);
+      assert.equal(await nativeMod.answer, 42);
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/c1_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `c1-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(await mod.answer, 42, `Case 1 failed for minify=${minify}`);
+      }
+    }
+
+    // Verify Case 2
+    {
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/c2_entry.mjs')).href);
+      assert.equal((await nativeMod.load()).result, 42);
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/c2_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `c2-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal((await mod.load()).result, 42, `Case 2 failed for minify=${minify}`);
+      }
+    }
+
+    // Verify Case 3
+    {
+      const nativeA = await import(pathToFileURL(path.join(dir, 'src/c3_a.mjs')).href);
+      const nativeB = await import(pathToFileURL(path.join(dir, 'src/c3_b.mjs')).href);
+      assert.equal(nativeA.tools, nativeB.got);
+      assert.equal(nativeA.ok.x, 42);
+      for (const minify of [false, true]) {
+        const outDir = path.join(dir, `dist-c3-${minify ? 'min' : 'raw'}`);
+        const res = bundle({ entries: ['src/c3_a.mjs', 'src/c3_b.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, write: true, outDir });
+        assert.ok(res.chunks.length >= 3, `expected 3 chunks for minify=${minify}`);
+        fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+        const modA = await import(pathToFileURL(path.join(outDir, 'c3_a.js')).href);
+        const modB = await import(pathToFileURL(path.join(outDir, 'c3_b.js')).href);
+        assert.equal(modA.tools, modB.got, `Case 3 a.tools !== b.got for minify=${minify}`);
+        assert.equal(modA.ok.x, 42, `Case 3 a.ok.x !== 42 for minify=${minify}`);
+      }
+    }
+
+    // Verify Case 4 (eager importer runs before waiting lazy: dep -> entry -> lazy)
+    {
+      globalThis.__c4 = [];
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/c4_entry.mjs')).href);
+      assert.equal(await nativeMod.answer, 42);
+      assert.deepEqual(globalThis.__c4, ['dep', 'entry', 'lazy']);
+      for (const minify of [false, true]) {
+        globalThis.__c4 = [];
+        const res = bundle({ entry: 'src/c4_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `c4-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(await mod.answer, 42, `Case 4 val failed for minify=${minify}`);
+        assert.deepEqual(globalThis.__c4, ['dep', 'entry', 'lazy'], `Case 4 order failed for minify=${minify}`);
+      }
+      delete globalThis.__c4;
+    }
+
+    // Verify Case 5 (splitting DFS pre-order cross-chunk imports: X before Y)
+    {
+      globalThis.__c5 = [];
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/c5_a.mjs')).href);
+      assert.equal(nativeMod.sum, 3);
+      assert.deepEqual(globalThis.__c5, ['X', 'Y']);
+      for (const minify of [false, true]) {
+        globalThis.__c5 = [];
+        const outDir = path.join(dir, `dist-c5-${minify ? 'min' : 'raw'}`);
+        bundle({ entries: ['src/c5_a.mjs', 'src/c5_x.mjs', 'src/c5_y.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, write: true, outDir });
+        fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+        const modA = await import(pathToFileURL(path.join(outDir, 'c5_a.js')).href);
+        assert.equal(modA.sum, 3);
+        assert.deepEqual(globalThis.__c5, ['X', 'Y'], `Case 5 order failed for minify=${minify}`);
+      }
+      delete globalThis.__c5;
+    }
+  } finally {
+    delete globalThis.__c4;
+    delete globalThis.__c5;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R1: completed static TLA dep shared with entry await import() does not deadlock, and ambiguous export* stays ambiguous in parent', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r1-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: entry imports TLA dep statically, then `await import('./lazy.mjs')` which also imports dep
+      'src/dep.mjs': 'await Promise.resolve(); export const v = 41;\n',
+      'src/lazy.mjs': 'import { v } from "./dep.mjs"; export const out = v + 1;\n',
+      'src/entry1.mjs': 'import { v } from "./dep.mjs"; const m = await import("./lazy.mjs"); export const ans = [v, m.out];\n',
+      // Case 2: child has ambiguous `export *` for `x`, parent `export *`s child and another `x`
+      'src/x1.mjs': 'export const x = 1; export const ok1 = "a";\n',
+      'src/x2.mjs': 'export const x = 2;\n',
+      'src/x3.mjs': 'export const x = 3; export const ok3 = "c";\n',
+      'src/child.mjs': 'export * from "./x1.mjs"; export * from "./x2.mjs";\n',
+      'src/parent.mjs': 'export * from "./child.mjs"; export * from "./x3.mjs";\n',
+    });
+
+    // Case 1: verify native + raw + minified all resolve to [41, 42] without deadlock
+    const native1 = await import(pathToFileURL(path.join(dir, 'src/entry1.mjs')).href);
+    assert.deepEqual(native1.ans, [41, 42]);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/entry1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `entry1-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.deepEqual(mod.ans, [41, 42], `Case 1 failed minify=${minify}`);
+    }
+
+    // Case 2: `parent.mjs` matches native Node.js ESM (`Object.keys` and `x === 3`, while `child.mjs` omits ambiguous `x`)
+    const native2 = await import(pathToFileURL(path.join(dir, 'src/parent.mjs')).href);
+    const expectedKeys = Object.keys(native2).sort();
+    assert.deepEqual(expectedKeys, ['ok1', 'ok3', 'x']);
+    assert.equal(native2.x, 3);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/parent.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `parent-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.deepEqual(Object.keys(mod).sort(), expectedKeys, `Case 2 failed minify=${minify}`);
+      assert.equal(mod.x, 3, `Case 2 value failed minify=${minify}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R2: rejecting eager TLA propagates to awaiting lazy import(), and single-entry splitting preserves import vs export*as order', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r2-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: eager TLA dep starts import('./lazy.mjs') then rejects; both entry and lazy must reject with the same error
+      'src/dep.mjs': [
+        'globalThis.__r2Lazy = import("./lazy.mjs");',
+        'await Promise.resolve();',
+        'throw new Error("boom-r2");',
+      ].join('\n') + '\n',
+      'src/lazy.mjs': 'import "./dep.mjs"; export const ok = 1;\n',
+      'src/entry1.mjs': 'import "./dep.mjs"; export const done = 1;\n',
+      // Case 2: single-entry splitting with `import "./inner.mjs"; export * as ns from "./x.mjs";`
+      'src/inner.mjs': 'globalThis.__r2Order.push("inner");\n',
+      'src/x.mjs': 'globalThis.__r2Order.push("x"); export const v = 42;\n',
+      'src/entry2.mjs': 'import "./inner.mjs"; export * as ns from "./x.mjs";\n',
+    });
+
+    // Case 1: native ESM baseline
+    async function runRejectCase(filePath) {
+      globalThis.__r2Lazy = null;
+      let entryErr = null;
+      let lazyErr = null;
+      try {
+        await import(pathToFileURL(filePath).href);
+      } catch (e) {
+        entryErr = e;
+      }
+      assert.ok(globalThis.__r2Lazy, 'lazy promise must be started');
+      try {
+        await globalThis.__r2Lazy;
+      } catch (e) {
+        lazyErr = e;
+      }
+      return { entryMsg: entryErr?.message, lazyMsg: lazyErr?.message, same: entryErr === lazyErr };
+    }
+
+    const native1 = await runRejectCase(path.join(dir, 'src/entry1.mjs'));
+    assert.deepEqual(native1, { entryMsg: 'boom-r2', lazyMsg: 'boom-r2', same: true });
+
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/entry1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+      const outFile = path.join(dir, `entry1-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const got = await runRejectCase(outFile);
+      assert.deepEqual(got, native1, `R2 Case 1 failed minify=${minify}`);
+    }
+
+    // Case 2: native ESM baseline
+    globalThis.__r2Order = [];
+    const native2 = await import(pathToFileURL(path.join(dir, 'src/entry2.mjs')).href);
+    assert.equal(native2.ns.v, 42);
+    const nativeOrder = [...globalThis.__r2Order];
+    assert.deepEqual(nativeOrder, ['inner', 'x']);
+
+    for (const minify of [false, true]) {
+      const outDir = path.join(dir, `split-${minify ? 'min' : 'raw'}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/entry2.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: false, minify });
+      for (const ch of res.chunks) {
+        fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      }
+      globalThis.__r2Order = [];
+      const mod = await import(pathToFileURL(path.join(outDir, res.chunks[0].fileName)).href);
+      assert.equal(mod.ns.v, 42);
+      assert.deepEqual(globalThis.__r2Order, nativeOrder, `R2 Case 2 failed minify=${minify}`);
+    }
+  } finally {
+    delete globalThis.__r2Lazy;
+    delete globalThis.__r2Order;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R3: re-export from eager TLA dep shared with lazy import(), and multi-entry splitting preserves import vs export*as order', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r3-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: entry re-exports `y`, mutable `count`, `inc` from TLA dep AND declares user `__reexp_lazy_0`
+      'src/dep.mjs': 'await Promise.resolve(); export const y = 42; export let count = 0; export function inc() { count++; }\n',
+      'src/lazy.mjs': 'import { y, count } from "./dep.mjs"; export function read() { return [y * 2, count]; }\n',
+      'src/entry1.mjs': 'export { y, count, inc } from "./dep.mjs"; export const __reexp_lazy_0 = 999; export const load = () => import("./lazy.mjs");\n',
+      // Case 2: multi-entry splitting where entry2a has `import "./inner.mjs"; export * as ns from "./x.mjs"` and entry2b is independent
+      'src/inner.mjs': 'globalThis.__r3Order.push("inner");\n',
+      'src/x.mjs': 'globalThis.__r3Order.push("x"); export const v = 99;\n',
+      'src/entry2a.mjs': 'import "./inner.mjs"; export * as ns from "./x.mjs";\n',
+      'src/entry2b.mjs': 'export const other = 1;\n',
+    });
+
+    // Case 1: native ESM baseline
+    const native1 = await import(pathToFileURL(path.join(dir, 'src/entry1.mjs')).href);
+    const nativeLazy = await native1.load();
+    assert.equal(native1.y, 42);
+    assert.equal(native1.__reexp_lazy_0, 999);
+    assert.equal(native1.count, 0);
+    assert.deepEqual(nativeLazy.read(), [84, 0]);
+    native1.inc();
+    assert.equal(native1.count, 1);
+    assert.deepEqual(nativeLazy.read(), [84, 1]);
+
+    for (const treeshake of [false, true]) {
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/entry1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake, minify });
+        const outFile = path.join(dir, `entry1-ts${treeshake ? 1 : 0}-m${minify ? 1 : 0}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        const lazy = await mod.load();
+        assert.equal(mod.y, 42, `R3/R4 Case 1 y failed ts=${treeshake} min=${minify}`);
+        assert.equal(mod.__reexp_lazy_0, 999, `R4 Case 1 __reexp_lazy_0 collision failed ts=${treeshake} min=${minify}`);
+        assert.equal(mod.count, 0, `R4 Case 1 initial count failed ts=${treeshake} min=${minify}`);
+        assert.deepEqual(lazy.read(), [84, 0], `R4 Case 1 lazy initial failed ts=${treeshake} min=${minify}`);
+        mod.inc();
+        assert.equal(mod.count, 1, `R4 Case 1 live binding count failed ts=${treeshake} min=${minify}`);
+        assert.deepEqual(lazy.read(), [84, 1], `R4 Case 1 lazy updated failed ts=${treeshake} min=${minify}`);
+      }
+    }
+
+    // Case 2: native ESM baseline
+    globalThis.__r3Order = [];
+    const native2 = await import(pathToFileURL(path.join(dir, 'src/entry2a.mjs')).href);
+    assert.equal(native2.ns.v, 99);
+    const nativeOrder = [...globalThis.__r3Order];
+    assert.deepEqual(nativeOrder, ['inner', 'x']);
+
+    for (const minify of [false, true]) {
+      const outDir = path.join(dir, `multi-split-${minify ? 'min' : 'raw'}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({
+        entries: ['src/entry2a.mjs', 'src/entry2b.mjs'],
+        cwd: dir,
+        format: 'esm',
+        splitting: true,
+        treeshake: false,
+        minify,
+      });
+      for (const ch of res.chunks) {
+        fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      }
+      globalThis.__r3Order = [];
+      const modA = await import(pathToFileURL(path.join(outDir, res.chunks[0].fileName)).href);
+      assert.equal(modA.ns.v, 99);
+      assert.deepEqual(globalThis.__r3Order, nativeOrder, `R3 Case 2 multi-entry order failed minify=${minify}`);
+    }
+  } finally {
+    delete globalThis.__r3Order;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

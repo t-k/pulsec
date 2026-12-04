@@ -164,6 +164,7 @@ typedef struct {
   bool is_external;
   bool is_star_reexport;   /* export * from '...' */
   char *ns_alias;          /* export * as ns from '...' (or NULL) */
+  char *resolved_path;     /* pre-resolved in parallel Stage 1 worker (disk mode) */
 } bnd_req_t;
 
 typedef struct {
@@ -198,6 +199,8 @@ typedef struct {
   uint32_t name_len;
   char *canonical_name;    /* final scope-hoisted name (assigned in Stage 5) */
   bool is_exported;
+  bool is_shorthand;       /* shorthand object destructuring binding `{ a }` -> `{ a: a$1 }` */
+  bool hoist_to_chunk_top; /* eager-evaluated lazy TLA export hoisted to top-level `let` for live re-exports (Sol R4 #1) */
 } bnd_decl_t;
 
 typedef struct {

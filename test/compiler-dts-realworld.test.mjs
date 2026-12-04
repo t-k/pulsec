@@ -120,11 +120,19 @@ test('Codex review regressions: arrow returning fn type, sub-expr as, async/ASI 
     assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
   }
 
-  // 2. Sub-expression `as` must not be promoted to the whole variable type (must emit TS diagnostics / fallback).
-  for (const src of [
-    'export const f = () => 1 as number;\n',
-    'export const x = true ? "str" : 1 as number;\n',
-  ]) {
+  // 2. Arrow returning `as T` is valid under isolatedDeclarations (`export declare const f: () => number;`),
+  //    while a ternary sub-expression `as` must not be promoted to the whole variable type.
+  {
+    const src = 'export const f = () => 1 as number;\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(ref.diagnostics.length, 0);
+    assert.equal(r.backend, 'native');
+    assert.equal(r.diagnostics.length, 0);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+  {
+    const src = 'export const x = true ? "str" : 1 as number;\n';
     const r = emitDeclaration(src, { file: 'mod.ts' });
     const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
     assert.equal(r.backend, 'typescript', src);
@@ -262,6 +270,100 @@ test('Correctness-reviewer regressions (DTS-1..DTS-8): regex, ASI, single-return
     const src = 'import type { T } from "./dep";\nexport interface I { m<U extends () => void, T>(u: U, t: T): void; }\n';
     const r = emitDeclaration(src, { file: 'mod.ts' });
     const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(r.diagnostics.length, 0);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+});
+
+test('Real-world DTS regressions: banners, URL strings, private/# fields, namespaces, generators, destructured defaults', () => {
+  for (const src of [
+    '//// banner comment\nexport const url = "http://localhost" as const;\n',
+    'export class C { private readonly a: number = 1; private b?: string; c!: boolean; #secret = 42; readonly f = (x: number): string => String(x); }\n',
+    'export const gen = function* (x: number): Generator<number> { yield x; };\n',
+    'export function fn({ a = 1 }: { a?: number }): number { return a; }\n',
+    'import "./side-effect";\nexport const v: number = 1;\n',
+  ]) {
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(ref.diagnostics.length, 0, src);
+    assert.equal(r.backend, 'native', src);
+    assert.equal(r.diagnostics.length, 0, src);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+  {
+    const src = 'export namespace NS { export type A = number; export interface B { x: A; } }\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    assert.equal(r.backend, 'native');
+    assert.equal(r.diagnostics.length, 0);
+    const sf = ts.createSourceFile('mod.d.ts', r.code, ts.ScriptTarget.Latest, true);
+    assert.equal(sf.parseDiagnostics.length, 0, r.code);
+  }
+  // Sol R1 DTS regressions: nested destructuring default, sparse `as const` array, invalid trailing tokens on side-effect import
+  for (const src of [
+    'export function f({ a: { b = 1 } }: { a: { b?: number } }): number { return b; }\n',
+    'export const x = [, 1] as const;\n',
+  ]) {
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(r.diagnostics.length, ref.diagnostics.length, src);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+  {
+    const src = 'import "./setup" unexpected;\nexport const v: number = 1;\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    assert.equal(r.backend, 'typescript');
+    assert.ok(r.diagnostics.length > 0, 'invalid side-effect import tail must report diagnostic');
+  }
+  // Sol R2 DTS regressions: generic type args in destructuring default, non-exported namespace members stay private
+  {
+    const src = 'export function f({ a = new Map<string, number>() }: { a?: Map<string, number> }): Map<string, number> { return a; }\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(r.backend, 'native');
+    assert.equal(r.diagnostics.length, 0);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+  {
+    const src = 'export namespace NS { type A = number; export interface B { x: A; } }\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    assert.equal(r.backend, 'native');
+    assert.equal(r.diagnostics.length, 0);
+    assert.match(r.code, /export \{\};/);
+    // Verify with TypeScript type-checker that NS.B is accessible while NS.A is private (TS2694)
+    const files = new Map([
+      ['/mod.d.ts', r.code],
+      ['/use-ok.ts', 'import { NS } from "./mod"; export const ok: NS.B = { x: 1 };\n'],
+      ['/use-bad.ts', 'import { NS } from "./mod"; export type Bad = NS.A;\n'],
+    ]);
+    const host = ts.createCompilerHost({ strict: true, noEmit: true, moduleResolution: ts.ModuleResolutionKind.Bundler });
+    const origGetSourceFile = host.getSourceFile.bind(host);
+    const origFileExists = host.fileExists.bind(host);
+    const origReadFile = host.readFile.bind(host);
+    host.fileExists = (f) => files.has(f) || origFileExists(f);
+    host.readFile = (f) => files.get(f) ?? origReadFile(f);
+    host.getSourceFile = (f, lang) => files.has(f) ? ts.createSourceFile(f, files.get(f), lang, true) : origGetSourceFile(f, lang);
+    const progOk = ts.createProgram(['/use-ok.ts'], { strict: true, noEmit: true, moduleResolution: ts.ModuleResolutionKind.Bundler }, host);
+    assert.equal(progOk.getSemanticDiagnostics(progOk.getSourceFile('/use-ok.ts')).length, 0, r.code);
+    const progBad = ts.createProgram(['/use-bad.ts'], { strict: true, noEmit: true, moduleResolution: ts.ModuleResolutionKind.Bundler }, host);
+    const badDiags = progBad.getSemanticDiagnostics(progBad.getSourceFile('/use-bad.ts'));
+    assert.ok(badDiags.some((d) => d.code === 2694), `expected TS2694 for private NS.A, got: ${badDiags.map((d) => d.code).join(',')}\n${r.code}`);
+  }
+  // Sol R3 #4: comments containing `=` or `,` inside destructuring params must not corrupt .d.ts
+  {
+    const src = 'export function f({ a /* = comment, x */ = 1, b = 2 }: { a?: number; b?: number }): number { return a + b; }\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(r.diagnostics.length, 0);
+    const sf = ts.createSourceFile('mod.d.ts', r.code, ts.ScriptTarget.Latest, true);
+    assert.equal(sf.parseDiagnostics.length, 0, r.code);
+    assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
+  }
+  // Sol R4 Should Fix: type argument `B<T>` on RHS must not be confused with type parameter declaration `<T>`
+  {
+    const src = 'import type { T } from "./dep";\nexport type B<T> = T;\nexport type A = B<T>;\n';
+    const r = emitDeclaration(src, { file: 'mod.ts' });
+    const ref = ts.transpileDeclaration(src, { fileName: 'mod.ts', reportDiagnostics: true, compilerOptions: { isolatedDeclarations: true, declaration: true } });
+    assert.equal(r.backend, 'native');
     assert.equal(r.diagnostics.length, 0);
     assert.deepEqual(stmtShapes(r.code), stmtShapes(ref.outputText), `OURS:\n${r.code}\nTS:\n${ref.outputText}`);
   }

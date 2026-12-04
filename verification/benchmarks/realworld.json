@@ -98,6 +98,334 @@
       "fileCount": 708,
       "totalBytes": 4033925,
       "corpusSha256": "3dd7fd28b52692650376c7d01d4a71752292fee1c397b9216edcc0abda8bb8b7"
+    },
+    {
+      "id": "hono",
+      "name": "Hono (src)",
+      "repository": "honojs/hono",
+      "tag": "v4.13.23",
+      "revision": "717dc17cb80bff270ddc557614fe3c3e1b916a1f",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.tsx?$"
+      ],
+      "exclude": [
+        "\\.test\\.tsx?$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "dts",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 189,
+      "totalBytes": 811763,
+      "corpusSha256": "62beea0e8c4531191ee5fb78ac3b53d4daefd0b1059dbd0b956218326a013ce0"
+    },
+    {
+      "id": "valibot",
+      "name": "Valibot (library/src)",
+      "repository": "fabian-hiller/valibot",
+      "tag": "v1.6.0",
+      "revision": "8bf78616c34fb9d2fa15eae497f4877f1af8335b",
+      "kind": "tarball",
+      "include": [
+        "^library/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.test-d\\.ts$",
+        "\\.d\\.ts$",
+        "^library/src/vitest/"
+      ],
+      "benchmarks": [
+        "compile",
+        "dts",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 577,
+      "totalBytes": 1086410,
+      "corpusSha256": "6253bceff9311a4c93cea00f20c50d0b85dce60966f892488b36637f6958284d"
+    },
+    {
+      "id": "solidjs-core",
+      "name": "SolidJS core (packages/solid/src)",
+      "repository": "solidjs/solid",
+      "tag": "v1.9.16",
+      "revision": "761f89fe2e71fdfdfef8ad16e2abf363f6e28775",
+      "kind": "tarball",
+      "include": [
+        "^packages/solid/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 13,
+      "totalBytes": 143843,
+      "corpusSha256": "ecc9ccf46734d344d32cdaf85bc8f72b878d5b48c23e0de450dbb798a6afa108"
+    },
+    {
+      "id": "react-cjs",
+      "name": "React CJS/ESM (npm react)",
+      "package": "react",
+      "tag": "v19.3.1",
+      "revision": "19.3.1",
+      "kind": "npm",
+      "include": [
+        "^index\\.js$",
+        "^jsx-runtime\\.js$",
+        "^cjs/react\\.production\\.js$",
+        "^cjs/react-jsx-runtime\\.production\\.js$",
+        "^package\\.json$"
+      ],
+      "exclude": [],
+      "benchmarks": [
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 5,
+      "totalBytes": 20654,
+      "corpusSha256": "ba75094deb759211ca39b8680b544e5f76222a6545c8c2c90233a6a50fe9d887"
+    },
+    {
+      "id": "date-fns",
+      "name": "date-fns (pkgs/core/src)",
+      "repository": "date-fns/date-fns",
+      "tag": "v4.4.0",
+      "revision": "cd53d2538cfa318404eff7ade6449b49bf34562e",
+      "kind": "tarball",
+      "include": [
+        "^pkgs/core/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "/test\\.ts$",
+        "/test\\.tp\\.ts$",
+        "/index\\.tp\\.ts$",
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "^pkgs/core/src/_lib/test/"
+      ],
+      "benchmarks": [
+        "compile",
+        "dts",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 1232,
+      "totalBytes": 1914641,
+      "corpusSha256": "5ffa006c1910722ecec504821cd6f18f4a4ace52f059bd93f32f173df74651c3"
+    },
+    {
+      "id": "rxjs",
+      "name": "RxJS (src)",
+      "repository": "ReactiveX/rxjs",
+      "tag": "7.8.2",
+      "revision": "e5351d02e225e275ac0e497c7b66eaa5f0c88791",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.d\\.ts$",
+        "^src/testing/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 250,
+      "totalBytes": 814264,
+      "corpusSha256": "af0a2159e94a3713f201352894a6dd4fa593059ff3b6e747ec55b0b7697a9a54"
+    },
+    {
+      "id": "effect",
+      "name": "Effect (packages/effect/src)",
+      "repository": "Effect-TS/effect",
+      "tag": "effect@4.2.0",
+      "revision": "b16fde22dd9ade441a56c0b05006b171cf3a31a8",
+      "kind": "tarball",
+      "include": [
+        "^packages/effect/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "^packages/effect/src/testing/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 885,
+      "totalBytes": 26582655,
+      "corpusSha256": "553aa156a1f59b745ddf85dbfe6e5840156e937a310624231bd677c960449572"
+    },
+    {
+      "id": "noble-curves",
+      "name": "noble-curves (src)",
+      "repository": "paulmillr/noble-curves",
+      "tag": "2.4.0",
+      "revision": "656c4364dffa44c64aa0c49914b8000b278b67a9",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 23,
+      "totalBytes": 711751,
+      "corpusSha256": "c2c2f273475d89d89bf23f9c1b1926798a2a00601e2a5f9920cd8d052f178a1d"
+    },
+    {
+      "id": "firebase-sdk",
+      "name": "Firebase JS SDK (app/auth/firestore)",
+      "repository": "firebase/firebase-js-sdk",
+      "tag": "firebase@13.4.0",
+      "revision": "49ac60bb65041c719e99fe11f5c19377841b11ef",
+      "kind": "tarball",
+      "include": [
+        "^packages/(app|auth|firestore)/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "/test/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 457,
+      "totalBytes": 3523736,
+      "corpusSha256": "4004e150bc27ae0735116b987b7f3e40f85ccc99726a2cd8f48cafeb2682ded9"
+    },
+    {
+      "id": "aws-sdk-s3",
+      "name": "AWS SDK v3 (client-s3)",
+      "repository": "aws/aws-sdk-js-v3",
+      "tag": "v3.1184.0",
+      "revision": "3c3afcbdd955c671afb9dabc7ec76d07db029db2",
+      "kind": "tarball",
+      "include": [
+        "^clients/client-s3/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.spec\\.ts$",
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 149,
+      "totalBytes": 2353620,
+      "corpusSha256": "f9452dc97092623e02fade7c73ad47fcbc0ce8888f645bdb173d3c3b30779d71"
+    },
+    {
+      "id": "vscode-base",
+      "name": "VS Code (src/vs/base)",
+      "repository": "microsoft/vscode",
+      "tag": "1.149.0",
+      "revision": "fd90a6deb021003d28f232fd2199a70348aa3d28",
+      "kind": "tarball",
+      "include": [
+        "^src/vs/base/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "/test/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 315,
+      "totalBytes": 3489073,
+      "corpusSha256": "a2f7e88981fb7884a265db86c31ed169da85d544285c30bdeb448ab65302e154"
+    },
+    {
+      "id": "tanstack-query",
+      "name": "TanStack Query (query-core)",
+      "repository": "TanStack/query",
+      "tag": "release-2026-11-23-1318",
+      "revision": "b76051ab6375cda69c97be5651f04d88c93145ee",
+      "kind": "tarball",
+      "include": [
+        "^packages/query-core/src/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$",
+        "/__tests__/"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 23,
+      "totalBytes": 348676,
+      "corpusSha256": "8cb594cb602f6f63a1ffb25aa81f1695f72bc3785367942f3acd5ce309f66567"
+    },
+    {
+      "id": "ajv",
+      "name": "Ajv (lib)",
+      "repository": "ajv-validator/ajv",
+      "tag": "v8.20.0",
+      "revision": "0fba0b8e649909613cfce0999b149cd08f4a4987",
+      "kind": "tarball",
+      "include": [
+        "^lib/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 106,
+      "totalBytes": 308084,
+      "corpusSha256": "294c5f9af3b58f379c3be7b3b7a97dce69733112680247e7abd7d40bddbcdaf0"
+    },
+    {
+      "id": "monaco-editor",
+      "name": "Monaco Editor (src/languages)",
+      "repository": "microsoft/monaco-editor",
+      "tag": "v0.58.0",
+      "revision": "a310cd1f26fa78568172faa19d252c0c11b90256",
+      "kind": "tarball",
+      "include": [
+        "^src/languages/.*\\.ts$"
+      ],
+      "exclude": [
+        "\\.test\\.ts$",
+        "\\.d\\.ts$"
+      ],
+      "benchmarks": [
+        "compile",
+        "minify"
+      ],
+      "fileCount": 193,
+      "totalBytes": 4102790,
+      "corpusSha256": "393b177b12023259953834962da636c2caec06412f9f22b7f9ef001aaaaedf99"
     }
   ]
 }

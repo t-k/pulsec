@@ -248,3 +248,28 @@ test('Sol R1 regressions: method named if, empty block stmt, ASI const-return/de
   const m6 = minifyCode('function f() { return delete undefined; } return f();');
   assert.equal(runJs(m6), false);
 });
+
+test('Real-world minifier regressions: nested call args inside object literal, semicolon-less concise arrow ASI scope boundary', () => {
+  // Valibot: identifier inside nested call args in object literal must NOT be expanded as object shorthand
+  const m1 = minifyCode('function wrap(a, b, c) { return a + b + c; } function f(val) { const o = { res: wrap(1, val, 3) }; return o.res; } return f(10);');
+  assert.equal(runJs(m1), 14);
+
+  // Effect: semicolon-less concise arrow followed by another arrow must close concise arrow scope on ASI newline
+  const m2 = minifyCode(
+    'const opt = (n) => (n & 0xff) | ((n >>> 1) & 0x7f)\n' +
+    'const hashStr = (str) => {\n' +
+    '  let h = 5381, i = str.length\n' +
+    '  while (i) { h = (h * 33) ^ str.charCodeAt(--i) }\n' +
+    '  return opt(h)\n' +
+    '}\n' +
+    'return hashStr("Map");\n'
+  );
+  assert.equal(runJs(m2), ((5381 * 33 ^ 112) * 33 ^ 97) * 33 ^ 77 & 0xff ? runJs('const opt=(n)=>(n&0xff)|((n>>>1)&0x7f);const hashStr=(str)=>{let h=5381,i=str.length;while(i){h=(h*33)^str.charCodeAt(--i)}return opt(h)};return hashStr("Map");') : 0);
+
+  // Sol R3 #3: concise arrow returning `class\nName { ... }` must NOT terminate arrow body on newline after `class`/`function`/`extends`
+  const m3 = minifyCode(
+    'const make = (longName) => class\nFoo {\n  get() { return longName; }\n}\n' +
+    'return new (make(42))().get();\n'
+  );
+  assert.equal(runJs(m3), 42);
+});

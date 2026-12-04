@@ -91,6 +91,7 @@ const compileResults = [];
 const dtsResults = [];
 const minifyResults = [];
 const bundleResults = [];
+const failedBenchmarks = [];
 
 // ============================================================================
 // 1. Real-world Compile Benchmarks
@@ -354,9 +355,10 @@ for (const { suite, entries } of corpus.values()) {
 // 3. Real-world Minify Benchmarks (@pulsec/minifier vs oxc-minify, esbuild)
 // ============================================================================
 for (const { suite, entries } of corpus.values()) {
-  if (!['typescript-checker', 'zod', 'vuejs-core', 'threejs'].includes(suite.id)) continue;
+  if (!suite.benchmarks.includes('minify')) continue;
   const jsItems = [];
   for (const e of entries) {
+    if (e.path.endsWith('.json')) continue;
     if (e.path.endsWith('.js')) {
       jsItems.push({ file: e.path, str: e.bytes.toString('utf8'), buf: e.bytes });
       continue;
@@ -411,9 +413,52 @@ const bundleTargets = [
     ],
   },
   {
+    id: 'hono',
+    label: 'Hono',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'valibot',
+    label: 'Valibot',
+    candidates: ['library/src/index.ts'],
+  },
+  {
+    id: 'solidjs-core',
+    label: 'SolidJS',
+    candidates: ['packages/solid/src/index.ts'],
+  },
+  {
+    id: 'react-cjs',
+    label: 'React CJS/ESM',
+    virtualEntry: {
+      path: '__react_esm_entry.mjs',
+      code: 'import _React from "./cjs/react.production.js";\nimport { jsx as _jsx } from "./cjs/react-jsx-runtime.production.js";\nexport const React = _React;\nexport const jsx = _jsx;\n',
+    },
+  },
+  {
     id: 'threejs',
     label: 'Three.js',
     candidates: ['src/Three.js'],
+  },
+  {
+    id: 'date-fns',
+    label: 'date-fns',
+    candidates: ['pkgs/core/src/index.ts'],
+  },
+  {
+    id: 'rxjs',
+    label: 'RxJS',
+    candidates: ['src/index.ts'],
+  },
+  {
+    id: 'effect',
+    label: 'Effect',
+    candidates: ['packages/effect/src/Effect.ts'],
+  },
+  {
+    id: 'tanstack-query',
+    label: 'TanStack Query',
+    candidates: ['packages/query-core/src/index.ts'],
   },
 ];
 
@@ -427,7 +472,13 @@ for (const target of bundleTargets) {
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, e.bytes);
     }
-    const entryRel = target.candidates.find(c => bSuite.entries.some(e => e.path === c));
+    let entryRel = null;
+    if (target.virtualEntry) {
+      entryRel = target.virtualEntry.path;
+      writeFileSync(join(tmpRoot, entryRel), target.virtualEntry.code, 'utf8');
+    } else {
+      entryRel = target.candidates.find(c => bSuite.entries.some(e => e.path === c));
+    }
     if (entryRel) {
       const entryAbs = join(tmpRoot, entryRel);
       const totalBytes = bSuite.entries.reduce((s, e) => s + e.bytes.length, 0);
@@ -440,35 +491,104 @@ for (const target of bundleTargets) {
         }
         if (rolldown) {
           engines.rolldown = async () => {
-            const b = await rolldown.rolldown({ input: entryAbs });
+            const b = await rolldown.rolldown({
+              input: entryAbs,
+              shimMissingExports: target.id === 'rxjs',
+              onwarn: () => {},
+            });
             await b.generate({ format: 'esm', minify: isMin });
             await b.close();
           };
         }
-        if (target.id === 'zod') {
+        if (['zod', 'hono', 'valibot', 'solidjs-core', 'react-cjs', 'date-fns', 'rxjs', 'effect', 'tanstack-query'].includes(target.id)) {
           try {
             const { deepStrictEqual } = await import('node:assert/strict');
-            const { runZodSuite } = await import('./verify-realworld-compat.mjs');
+            const compat = await import('./verify-realworld-compat.mjs');
             const bundled = pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin });
-            const outMjs = join(tmpRoot, `__zod_verify_${isMin ? 'min' : 'raw'}.mjs`);
+            const outMjs = join(tmpRoot, `__${target.id}_verify_${isMin ? 'min' : 'raw'}.mjs`);
             writeFileSync(outMjs, bundled.chunks[0].code);
-            const zMod = await import(pathToFileURL(outMjs).href);
-            const zOut = await runZodSuite(zMod.z || zMod.default || zMod);
-            deepStrictEqual(zOut, {
-              str: 'pulsec',
-              num: 42,
-              coerce: 123,
-              bool: true,
-              user: { id: 7, name: 'ALICE', role: 'user' },
-              ev1: { kind: 'click', x: 10, y: 20 },
-              ev2: { kind: 'key', code: 'Enter' },
-              evenOk: { success: true, data: 8 },
-              evenBad: { success: false, message: 'must be even' },
-              asyncOk: 'ok:done',
-              asyncBad: { success: false, message: 'bad prefix' },
-            });
+            const mod = await import(pathToFileURL(outMjs).href);
+            if (target.id === 'zod') {
+              const zOut = await compat.runZodSuite(mod.z || mod.default || mod);
+              deepStrictEqual(zOut, {
+                str: 'pulsec',
+                num: 42,
+                coerce: 123,
+                bool: true,
+                user: { id: 7, name: 'ALICE', role: 'user' },
+                ev1: { kind: 'click', x: 10, y: 20 },
+                ev2: { kind: 'key', code: 'Enter' },
+                evenOk: { success: true, data: 8 },
+                evenBad: { success: false, message: 'must be even' },
+                asyncOk: 'ok:done',
+                asyncBad: { success: false, message: 'bad prefix' },
+              });
+            } else if (target.id === 'hono') {
+              const hOut = await compat.runHonoSuite(mod);
+              deepStrictEqual(hOut, {
+                r1Status: 200,
+                r1Header: 'pulsec',
+                r1Body: { msg: 'Hello, world!', q: '42' },
+                r2Status: 201,
+                r2Body: { ok: true, sum: 42 },
+                r3Status: 404,
+                r3Body: 'nope',
+              });
+            } else if (target.id === 'valibot') {
+              const vOut = compat.runValibotSuite(mod);
+              deepStrictEqual(vOut, {
+                ok: { id: 7, name: 'ALICE', tags: [] },
+                badSuccess: false,
+                badIssueCount: 2,
+              });
+            } else if (target.id === 'solidjs-core') {
+              const sOut = compat.runSolidSuite(mod);
+              deepStrictEqual(sOut, {
+                count: 21,
+                doubled: 42,
+                log: [20, 42],
+              });
+            } else if (target.id === 'react-cjs') {
+              const rOut = compat.runReactCjsSuite(mod);
+              deepStrictEqual(rOut, {
+                version: '19.3.1',
+                el1Type: 'div',
+                el1Props: { id: 'root', className: 'box', children: 'hello' },
+                el2Type: 'span',
+                el2Props: { children: 'world' },
+                isValid: true,
+              });
+            } else if (target.id === 'date-fns') {
+              const dOut = compat.runDateFnsSuite(mod);
+              deepStrictEqual(dOut, {
+                day: 25,
+                diff: 10,
+                fmt: '2026-01-15',
+                parsed: true,
+                leap: true,
+              });
+            } else if (target.id === 'rxjs') {
+              const rxOut = compat.runRxjsSuite(mod);
+              deepStrictEqual(rxOut, {
+                sum: 90,
+                seen: [7, 42],
+              });
+            } else if (target.id === 'effect') {
+              const efOut = await compat.runEffectSuite(mod);
+              deepStrictEqual(efOut, {
+                syncVal: 42,
+                asyncVal: 'ok',
+              });
+            } else if (target.id === 'tanstack-query') {
+              const tqOut = await compat.runTanstackQuerySuite(mod);
+              deepStrictEqual(tqOut, {
+                fetched: { id: 1, name: 'alice' },
+                updated: { id: 1, name: 'bob' },
+                status: 'success',
+              });
+            }
           } catch (err) {
-            console.error(`[bundle:zod minify=${isMin}] VERIFICATION FAILED:`, err);
+            console.error(`[bundle:${target.id} minify=${isMin}] VERIFICATION FAILED:`, err);
             process.exitCode = 1;
             throw err;
           }
@@ -487,7 +607,12 @@ for (const target of bundleTargets) {
             ratioVsBest: bestComp !== null ? +(bestComp / m.pulsec).toFixed(2) : null,
           });
         } catch (err) {
-          if (values.verbose) console.error(`[bundle:${target.id} minify=${isMin}] skipped:`, err.message);
+          failedBenchmarks.push({
+            category: 'bundle',
+            suite: `${target.label} ${bSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`,
+            error: err?.message ?? String(err),
+          });
+          console.error(`[bundle:${target.id} minify=${isMin}] FAILED:`, err?.message ?? err);
         }
       }
     }
@@ -509,6 +634,18 @@ if (minifyResults.length > 0) {
 if (bundleResults.length > 0) {
   console.log('\n=== Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild) ===');
   console.table(bundleResults);
+}
+const allCompared = [
+  ...compileResults.filter(r => r.ratioVsBest !== null),
+  ...dtsResults.filter(r => r.ratioVsOxc !== null),
+  ...minifyResults.filter(r => r.ratioVsBest !== null),
+  ...bundleResults.filter(r => r.ratioVsBest !== null),
+];
+const totalItems = compileResults.length + dtsResults.length + minifyResults.length + bundleResults.length;
+console.log(`\nSummary: ${totalItems} benchmark items completed (${allCompared.length} compared vs competitors, ${failedBenchmarks.length} failed).`);
+if (failedBenchmarks.length > 0) {
+  console.error('Failed benchmark items:');
+  console.table(failedBenchmarks);
 }
 
 const mdLines = [
@@ -572,5 +709,6 @@ if (values.json) {
     dts: dtsResults,
     minify: minifyResults,
     bundle: bundleResults,
+    failed: failedBenchmarks,
   }, null, 2) + '\n', 'utf8');
 }

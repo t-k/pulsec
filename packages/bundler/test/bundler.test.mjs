@@ -287,3 +287,171 @@ test('Astra P3 R1: duplicate entry basenames get unique output fileNames and sid
   await evalEsm(res.chunks.find(c => c.entryPoint === 'a/index.js').code);
   assert.equal(globalThis.__aRan, true);
 });
+
+test('Real-world bundler regressions: destructuring rename, for-of contextual keyword, =>\\nclass extends, computed method params, inner fn shadow, class field key', async () => {
+  const res = bundle({
+    entry: 'entry.js',
+    format: 'esm',
+    files: {
+      'a.js': [
+        'const { isArray } = Array;',
+        'export const of = 10;',
+        'export const fiber = 20;',
+        'export function check(x) { return isArray(x); }',
+        'export function sumIter(xs) { let s = 0; for (const x of xs) s += x; return s + of; }',
+      ].join('\n') + '\n',
+      'b.js': [
+        'const { isArray } = Array;',
+        'export const of = 100;',
+        'export const fiber = 200;',
+        'export const match = 7;',
+        'export class Matcher { match = match; get size() { return this.match; } }',
+        'const sym = Symbol("k");',
+        'export const obj = { [sym](a, fiber) { return a + fiber; } };',
+        'export const symKey = sym;',
+        'export class Base {}',
+        'export const makeSub = () =>\n  class extends Base { v = 9; };',
+        'export const Class = (function() { function Class(x) { this.x = x; } Class.tag = "ok"; return Class; })();',
+        'export function checkB(x) { return isArray(x); }',
+      ].join('\n') + '\n',
+      'entry.js': [
+        'import { check, sumIter } from "./a.js";',
+        'import { Matcher, obj, symKey, makeSub, Class, checkB } from "./b.js";',
+        'const Sub = makeSub();',
+        'export const out = {',
+        '  arr: check([1]) && checkB([2]),',
+        '  sum: sumIter([1, 2, 3]),',
+        '  size: new Matcher().size,',
+        '  meth: obj[symKey](3, 4),',
+        '  sub: new Sub().v,',
+        '  cls: [Class.tag, new Class(5).x],',
+        '};',
+      ].join('\n') + '\n',
+    },
+  });
+  const mod = await evalEsm(res.code);
+  assert.deepEqual(mod.out, {
+    arr: true,
+    sum: 16,
+    size: 7,
+    meth: 7,
+    sub: 9,
+    cls: ['ok', 5],
+  });
+});
+
+test('Sol R1 bundler regressions: multiline class field init, method destructuring param, computed method TS assertion', async () => {
+  for (const minify of [false, true]) {
+    const res = bundle({
+      entry: 'entry.ts',
+      format: 'esm',
+      minify,
+      files: {
+        'dep.ts': 'export const y = 40; export const dep = 99;\n',
+        'entry.ts': [
+          'import { y as x, dep } from "./dep.ts";',
+          'const key = "m";',
+          'class C {',
+          '  value =',
+          '    dep;',
+          '  m({ x }: { x: number }): number { return x; }',
+          '  [key as "m"](): number { return 2; }',
+          '}',
+          'const c = new C();',
+          'export const out = [c.value, c.m({ x: 7 }), c.m(), x];',
+        ].join('\n') + '\n',
+      },
+    });
+    const mod = await evalEsm(res.code);
+    assert.deepEqual(mod.out, [99, 2, 2, 40], `minify=${minify}`);
+  }
+});
+
+test('Sol R2 bundler regressions: computed destructuring param key, param TDZ, and named function/class expression scope', async () => {
+  for (const minify of [false, true]) {
+    const res = bundle({
+      entry: 'entry.js',
+      format: 'esm',
+      minify,
+      files: {
+        'dep.js': 'export const k = "a"; export const later = 99; export const x = 77;\n',
+        'entry.js': [
+          'import { k, later, x } from "./dep.js";',
+          'const obj = {',
+          '  m({ [k]: v }) { return v; },',
+          '  tdz(a = later, later = 4) { return a + later; },',
+          '};',
+          'function fn({ [k]: v }) { return v; }',
+          'function fnTdz(a = later, later = 4) { return a + later; }',
+          'const fExpr = function x() { return typeof x; };',
+          'const CExpr = class x { static self() { return x === CExpr; } };',
+          'let mTdzErr = false;',
+          'try { obj.tdz(); } catch (e) { mTdzErr = e instanceof ReferenceError; }',
+          'let fTdzErr = false;',
+          'try { fnTdz(); } catch (e) { fTdzErr = e instanceof ReferenceError; }',
+          'export const out = {',
+          '  m: obj.m({ a: 11 }),',
+          '  fn: fn({ a: 22 }),',
+          '  mTdzErr,',
+          '  fTdzErr,',
+          '  fExpr: fExpr(),',
+          '  cExpr: CExpr.self(),',
+          '  outerX: x,',
+          '};',
+        ].join('\n') + '\n',
+      },
+    });
+    const mod = await evalEsm(res.code);
+    assert.deepEqual(mod.out, {
+      m: 11,
+      fn: 22,
+      mTdzErr: true,
+      fTdzErr: true,
+      fExpr: 'function',
+      cExpr: true,
+      outerX: 77,
+    }, `minify=${minify}`);
+  }
+});
+
+test('Sol R4 bundler regressions: shorthand property in method/fn default param, ASI return followed by local function decl', async () => {
+  for (const minify of [false, true]) {
+    const res = bundle({
+      entry: 'entry.js',
+      format: 'esm',
+      minify,
+      files: {
+        'dep.js': 'export const actual = 55; export function dep() { return 2; }\n',
+        'entry.js': [
+          'import { actual as dep, dep as depFn } from "./dep.js";',
+          'const obj = {',
+          '  m(v = { dep }) { return v; },',
+          '};',
+          'function fn(v = { dep }) { return v; }',
+          'function afterReturn() {',
+          '  if (false) return',
+          '  function depFn() { return 1; }',
+          '  return depFn();',
+          '}',
+          'export const out = {',
+          '  mKeys: Object.keys(obj.m()),',
+          '  mVal: obj.m().dep,',
+          '  fnKeys: Object.keys(fn()),',
+          '  fnVal: fn().dep,',
+          '  afterReturn: afterReturn(),',
+          '  outerDepFn: depFn(),',
+          '};',
+        ].join('\n') + '\n',
+      },
+    });
+    const mod = await evalEsm(res.code);
+    assert.deepEqual(mod.out, {
+      mKeys: ['dep'],
+      mVal: 55,
+      fnKeys: ['dep'],
+      fnVal: 55,
+      afterReturn: 1,
+      outerDepFn: 2,
+    }, `minify=${minify}`);
+  }
+});

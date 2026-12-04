@@ -249,6 +249,7 @@ typedef struct {
   uint32_t scope_paren[64];
   uint32_t scope_bracket[64];
   uint32_t scope_ternary[64];
+  uint32_t scope_paren_hdr[64];
   uint32_t scope_ns_exp_start[64];
   uint32_t scope_ns_exp_len[64];
   fs_ns_t ns_stack[8];
@@ -256,6 +257,10 @@ typedef struct {
   uint32_t top_lowered_starts[64];
   uint32_t top_lowered_lens[64];
   uint32_t top_lowered_count;
+  uint32_t top_mergeable_starts[256];
+  uint32_t top_mergeable_lens[256];
+  uint8_t top_mergeable_exported[256];
+  uint32_t top_mergeable_count;
   uint32_t imp_spec_count;
   uint32_t top_decl_count;
 } fs_scopes_t;
@@ -394,6 +399,7 @@ static bool lb_flush_to(fs_t *p, uint32_t up_to) {
 
 static inline bool is_id_start(uint8_t c) { return (tmt_id_lut[c] & 1U) != 0U; }
 static inline bool is_id_cont(uint8_t c) { return (tmt_id_lut[c] & 2U) != 0U; }
+static inline bool is_hex(uint8_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
 static inline bool tok_is_kw(const fs_t *p, uint8_t kw) {
   return p->tok.kw == kw;
@@ -638,9 +644,41 @@ static bool next_tok(fs_t *p) {
         if (src[i] == '\\') {
           if (i + 1 >= size) { p->failed = true; return false; }
           const uint8_t esc = src[i + 1];
-          /* Decline hex/unicode/octal escapes to Pulse so malformed escapes cannot be erased */
-          if (esc == 'x' || esc == 'u' || (esc >= '0' && esc <= '9')) { p->failed = true; return false; }
-          i += 2;
+          if (esc == '0') {
+            /* Strict-mode valid `\0` iff not followed by a decimal digit. */
+            if (i + 2 < size && src[i + 2] >= '0' && src[i + 2] <= '9') { p->failed = true; return false; }
+            i += 2;
+          } else if (esc >= '1' && esc <= '9') {
+            p->failed = true; return false;
+          } else if (esc == 'x') {
+            if (i + 3 >= size || !is_hex(src[i + 2]) || !is_hex(src[i + 3])) { p->failed = true; return false; }
+            i += 4;
+          } else if (esc == 'u') {
+            if (i + 2 >= size) { p->failed = true; return false; }
+            if (src[i + 2] == '{') {
+              uint32_t j = i + 3, cp = 0, digits = 0;
+              while (j < size && src[j] != '}') {
+                const uint8_t hc = src[j];
+                uint32_t v;
+                if (hc >= '0' && hc <= '9') v = (uint32_t)(hc - '0');
+                else if (hc >= 'a' && hc <= 'f') v = (uint32_t)(hc - 'a' + 10);
+                else if (hc >= 'A' && hc <= 'F') v = (uint32_t)(hc - 'A' + 10);
+                else { p->failed = true; return false; }
+                cp = (cp << 4) | v;
+                if (cp > 0x10FFFFU) { p->failed = true; return false; }
+                digits++;
+                j++;
+              }
+              if (digits == 0 || j >= size || src[j] != '}') { p->failed = true; return false; }
+              i = j + 1;
+            } else {
+              if (i + 5 >= size || !is_hex(src[i + 2]) || !is_hex(src[i + 3]) ||
+                  !is_hex(src[i + 4]) || !is_hex(src[i + 5])) { p->failed = true; return false; }
+              i += 6;
+            }
+          } else {
+            i += 2;
+          }
         } else {
           i++;
         }
@@ -837,9 +875,10 @@ static bool next_tok(fs_t *p) {
           if (c == '>' && c2 == '>' && c3 == '>' && end < size && src[end] == '=') end++;
         }
       }
+      const bool is_inc_dec = (c == '+' && c2 == '+') || (c == '-' && c2 == '-');
       p->pos = end;
-      p->tok = (tok_t){ .kind = TOK_OP2, .ch = c, .kw = KW_NONE, .had_nl = nl, .start = start, .end = end };
-      p->allow_regex = !((c == '+' && c2 == '+') || (c == '-' && c2 == '-'));
+      p->tok = (tok_t){ .kind = TOK_OP2, .ch = is_inc_dec ? (c == '+' ? 'P' : 'M') : c, .kw = KW_NONE, .had_nl = nl, .start = start, .end = end };
+      p->allow_regex = !is_inc_dec;
       return true;
     }
   }
@@ -1190,7 +1229,9 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
       if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
     }
-    if (tok_is_punc(p, '<') && !parse_type_args(p, depth + 1)) return false;
+    if (tok_is_punc(p, '<') && !(p->tok.had_nl && p->type_obj_depth > 0)) {
+      if (!parse_type_args(p, depth + 1)) return false;
+    }
     goto postfix;
   }
   if (tok_is_punc(p, '(')) {
@@ -1268,7 +1309,9 @@ static bool parse_type_primary(fs_t *p, uint32_t depth) {
       if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
       if (!next_tok(p)) return false;
     }
-    if (tok_is_punc(p, '<') && !parse_type_args(p, depth + 1)) return false;
+    if (tok_is_punc(p, '<') && !(p->tok.had_nl && p->type_obj_depth > 0)) {
+      if (!parse_type_args(p, depth + 1)) return false;
+    }
     goto postfix;
   }
   return false;
@@ -1472,6 +1515,14 @@ static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_
       }
       if (tok_is_punc(p, ';')) { if (!next_tok(p)) return false; }
       else if (p->tok.kind != TOK_EOF && !p->tok.had_nl && !tok_is_punc(p, '}')) return false;
+    } else if (tok_is_kw(p, KW_NAMESPACE)) {
+      if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
+      if (!next_tok(p)) return false;
+      while (tok_is_punc(p, '.')) {
+        if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
+        if (!next_tok(p)) return false;
+      }
+      if (!parse_ambient_block(p, p->tok.start, false, depth + 1)) return false;
     } else {
       return false;
     }
@@ -1486,6 +1537,15 @@ static bool parse_ambient_block(fs_t *p, uint32_t erase_start, bool sep, uint32_
 static bool parse_declare_stmt(fs_t *p, uint32_t erase_start, bool sep) {
   if (!next_tok(p)) return false;
   if (p->tok.had_nl) return false;
+  if (tok_is_kw(p, KW_NAMESPACE)) {
+    if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
+    if (!next_tok(p)) return false;
+    while (tok_is_punc(p, '.')) {
+      if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
+      if (!next_tok(p)) return false;
+    }
+    return parse_ambient_block(p, erase_start, sep, 0);
+  }
   if (tok_is_kw(p, KW_MODULE)) {
     if (!next_tok(p) || p->tok.kind != TOK_STR) return false;
     if (!next_tok(p)) return false;
@@ -1679,6 +1739,17 @@ static bool parse_runtime_params(fs_t *p, bool is_constructor, fs_param_prop_t *
           if (d == 0) break;
           d--;
         } else if (tok_is_kw(p, KW_AS) || tok_is_kw(p, KW_SATISFIES)) {
+          if (d == 0 && !p->tok.had_nl) {
+            const uint32_t as_start = p->tok.start;
+            if (!next_tok(p)) return false;
+            if (tok_is_kw(p, KW_CONST)) {
+              if (!next_tok(p)) return false;
+            } else if (!parse_type(p, 0)) {
+              return false;
+            }
+            blank_span(p, as_start, p->prev_end, false);
+            continue;
+          }
           return false;
         } else if (tok_is_punc(p, '<')) {
           fs_mark_t m = save_mark(p);
@@ -1728,8 +1799,8 @@ static bool parse_class_header(fs_t *p, bool *has_extends_out) {
         blank_span(p, ta_start, p->prev_end, false);
         continue;
       }
-      if (tok_is_punc(p, '(') || tok_is_punc(p, '[')) d++;
-      else if (tok_is_punc(p, ')') || tok_is_punc(p, ']')) {
+      if (tok_is_punc(p, '(') || tok_is_punc(p, '[') || (d > 0 && tok_is_punc(p, '{'))) d++;
+      else if (tok_is_punc(p, ')') || tok_is_punc(p, ']') || (d > 0 && tok_is_punc(p, '}'))) {
         if (d == 0) return false;
         d--;
       } else if (tok_is_punc(p, '{') || tok_is_kw(p, KW_AS) || tok_is_kw(p, KW_SATISFIES)) {
@@ -2607,6 +2678,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
   uint32_t *const scope_paren = sc->scope_paren;
   uint32_t *const scope_bracket = sc->scope_bracket;
   uint32_t *const scope_ternary = sc->scope_ternary;
+  uint32_t *const scope_paren_hdr = sc->scope_paren_hdr;
   uint32_t *const scope_ns_exp_start = sc->scope_ns_exp_start;
   uint32_t *const scope_ns_exp_len = sc->scope_ns_exp_len;
   fs_ns_t *const ns_stack = sc->ns_stack;
@@ -2615,8 +2687,12 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
   static _Thread_local fs_imp_spec_t imp_specs[2048];
 
   int32_t ns_var_decl_depth = -1;
-  uint8_t paren_stmt_hdr[32];
+  uint32_t paren_stmt_hdr_mask = 0;
+  uint32_t paren_for_hdr_mask = 0;
+  uint32_t paren_var_decl_mask = 0;
+  bool for_hdr_pending = false;
   bool stmt_start = !stop_on_close_brace;
+  uint64_t var_decl_mask = 0;
   bool in_case = false;
   uint32_t ternary_depth = 0;
   uint32_t paren_depth = 0;
@@ -2674,11 +2750,17 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
       prev_kind = p->tok.kind;
       prev_ch = p->tok.ch;
       if (!next_tok(p)) return false;
-      stmt_start = false;
+      stmt_start = (prev_kind == TOK_TPL_FULL && p->tok.had_nl &&
+                    paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+                    ((p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) ||
+                     kw_asi_stmt_start[p->tok.kw]));
       continue;
     }
 
     /* Class body member handling */
+    if (stmt_start && p->depth < 64) {
+      var_decl_mask &= ~(1ULL << p->depth);
+    }
     if (stmt_start && p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_CLASS &&
         paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0) {
       if (tok_is_punc(p, ';')) {
@@ -2692,6 +2774,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         paren_depth = scope_paren[p->depth];
         bracket_depth = scope_bracket[p->depth];
         ternary_depth = scope_ternary[p->depth];
+        paren_stmt_hdr_mask = scope_paren_hdr[p->depth];
         if (scope_ns_exp_len[p->depth] > 0 && sc->ns_depth > 0) {
           const fs_ns_t *cur_ns = &ns_stack[sc->ns_depth - 1];
           if (!lb_flush_to(p, p->tok.end)) return false;
@@ -2742,7 +2825,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           has_js_mod = true;
         }
       }
-      /* Index signature `[k: K]: V;` */
+      bool is_ctor = false;
+      /* Index signature `[k: K]: V;` or computed member `[expr]` */
       if (tok_is_punc(p, '[')) {
         fs_mark_t m = save_mark(p);
         if (!next_tok(p)) return false;
@@ -2761,10 +2845,25 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           continue;
         }
         restore_mark(p, m);
-        return false;
+        /* Computed class member name `[expr]` (e.g. `[Symbol.iterator](): ...`, `abstract [Equal.symbol](...): ...`).
+         * Conservatively decline if `[expr]` contains TS syntax (`as`, `satisfies`, `!`, `<`, `:`, `{`, `=>`). */
+        uint32_t bd = 1;
+        if (!next_tok(p)) return false;
+        while (bd > 0 && p->tok.kind != TOK_EOF) {
+          if (tok_is_punc(p, '[')) bd++;
+          else if (tok_is_punc(p, ']')) bd--;
+          else if (tok_is_kw(p, KW_AS) || tok_is_kw(p, KW_SATISFIES) ||
+                   tok_is_punc(p, '!') || tok_is_punc(p, '<') ||
+                   tok_is_punc(p, ':') || tok_is_punc(p, '{') ||
+                   p->tok.kind == TOK_ARROW) {
+            return false;
+          }
+          if (!next_tok(p)) return false;
+        }
+        if (bd != 0) return false;
+        goto after_class_member_name;
       }
       if (tok_is_punc(p, '*') && !next_tok(p)) return false;
-      bool is_ctor = false;
       if (tok_is_punc(p, '#')) {
         if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
         if (!next_tok(p)) return false;
@@ -2774,6 +2873,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
       } else {
         return false;
       }
+    after_class_member_name:;
       uint32_t opt_start = 0, opt_end = 0;
       if (tok_is_punc(p, '?') || tok_is_punc(p, '!')) {
         opt_start = p->tok.start;
@@ -2794,8 +2894,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (!parse_type_param_list_in_parens(p, 0)) return false;
         } else {
           const bool can_lower_pp = is_ctor && p->lb != NULL && p->depth > 0 &&
-            sc->ns_depth == 0 &&
-            !sc->scope_class_extends[p->depth - 1] &&
             p->flushed <= sc->scope_class_body_start[p->depth - 1];
           if (!parse_runtime_params(p, is_ctor, can_lower_pp ? param_props : NULL,
                                     can_lower_pp ? &param_prop_count : NULL)) return false;
@@ -2803,7 +2901,10 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         uint32_t rt_start = 0, rt_end = 0;
         if (tok_is_punc(p, ':')) {
           rt_start = p->tok.start;
-          if (!next_tok(p) || !parse_return_type(p, 0)) return false;
+          p->type_obj_depth++;
+          const bool rt_ok = next_tok(p) && parse_return_type(p, 0);
+          p->type_obj_depth--;
+          if (!rt_ok) return false;
           rt_end = p->prev_end;
         }
         if (!tok_is_punc(p, '{')) {
@@ -2824,8 +2925,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         if (rt_start < rt_end) blank_span(p, rt_start, rt_end, false);
         const uint32_t ctor_open_end = p->tok.end;
         if (p->depth >= 64) return false;
-        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-        paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+        paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
         scope_ns_exp_len[p->depth] = 0;
         scope_kind[p->depth++] = SCOPE_BLOCK;
         prev_kind = TOK_PUNC;
@@ -2834,6 +2935,47 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         if (param_prop_count > 0) {
           /* Conservatively decline if constructor body starts with a string literal (possible directive prologue). */
           if (p->tok.kind == TOK_STR) return false;
+          uint32_t insert_pos = ctor_open_end;
+          bool need_semi_before_props = false;
+          if (sc->scope_class_extends[p->depth - 2]) {
+            /* Derived class: only lower when body begins with a clean `super(...)` statement. */
+            if (!tok_is_kw(p, KW_SUPER)) return false;
+            if (!next_tok(p) || !tok_is_punc(p, '(')) return false;
+            uint32_t sd = 1;
+            if (!next_tok(p)) return false;
+            while (sd > 0 && p->tok.kind != TOK_EOF) {
+              if (tok_is_punc(p, '(')) {
+                sd++;
+              } else if (tok_is_punc(p, ')')) {
+                sd--;
+                if (sd == 0) break;
+              } else if (tok_is_punc(p, ':') || tok_is_punc(p, '<') || tok_is_punc(p, '!') ||
+                         tok_is_punc(p, '{') || p->tok.kind == TOK_ARROW ||
+                         p->tok.kw == KW_AS || p->tok.kw == KW_SATISFIES ||
+                         p->tok.kw == KW_FUNCTION || p->tok.kw == KW_CLASS) {
+                return false;
+              }
+              if (!next_tok(p)) return false;
+            }
+            if (sd != 0) return false;
+            insert_pos = p->tok.end;
+            if (!next_tok(p)) return false;
+            if (tok_is_punc(p, ';')) {
+              insert_pos = p->tok.end;
+              if (!next_tok(p)) return false;
+            } else if (tok_is_punc(p, '}')) {
+              need_semi_before_props = true;
+            } else if (p->tok.had_nl &&
+                       (tok_is_punc(p, '{') ||
+                        (p->tok.kind == TOK_ID && p->tok.kw != KW_AS && p->tok.kw != KW_SATISFIES &&
+                         p->tok.kw != KW_IN && p->tok.kw != KW_INSTANCEOF))) {
+              need_semi_before_props = true;
+            } else {
+              return false;
+            }
+            prev_kind = TOK_PUNC;
+            prev_ch = ';';
+          }
           const uint32_t cls_body_start = sc->scope_class_body_start[p->depth - 2];
           if (!lb_flush_to(p, cls_body_start)) return false;
           for (uint32_t pi = 0; pi < param_prop_count; pi++) {
@@ -2841,7 +2983,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
                 !lb_append(p, (const char *)(source + param_props[pi].name_start), param_props[pi].name_len) ||
                 !lb_append(p, ";", 1)) return false;
           }
-          if (!lb_flush_to(p, ctor_open_end)) return false;
+          if (!lb_flush_to(p, insert_pos)) return false;
+          if (need_semi_before_props && !lb_append(p, ";", 1)) return false;
           for (uint32_t pi = 0; pi < param_prop_count; pi++) {
             if (!lb_append(p, "\nthis.", 6) ||
                 !lb_append(p, (const char *)(source + param_props[pi].name_start), param_props[pi].name_len) ||
@@ -2872,8 +3015,13 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
       for (unsigned mi = 0; mi < ts_mod_count; mi++) {
         blank_span(p, ts_mod_spans[mi][0], ts_mod_spans[mi][1], false);
       }
-      if (opt_start < opt_end) blank_span(p, opt_start, opt_end, false);
-      if (ann_start < ann_end) blank_span(p, ann_start, ann_end, false);
+      const bool field_need_semi = (!tok_is_punc(p, '=') && !tok_is_punc(p, ';'));
+      if (opt_start < opt_end) {
+        blank_span(p, opt_start, opt_end, field_need_semi);
+        if (ann_start < ann_end) blank_span(p, ann_start, ann_end, false);
+      } else if (ann_start < ann_end) {
+        blank_span(p, ann_start, ann_end, field_need_semi);
+      }
       if (tok_is_punc(p, '=')) {
         prev_kind = TOK_PUNC;
         prev_ch = '=';
@@ -2943,23 +3091,33 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           return false; /* Dotted `namespace A.B` -> fallback */
         }
         if (!p->lb || (!in_ns && p->depth != 0) || sc->ns_depth >= 8 || p->depth >= 64) return false;
+        bool merged_with_decl = false;
         if (p->depth == 0) {
           for (uint32_t ti = 0; ti < sc->top_lowered_count; ti++) {
             if (top_lowered_lens[ti] == name_l && memcmp(source + top_lowered_starts[ti], source + name_s, name_l) == 0) return false;
+          }
+          for (uint32_t ti = 0; ti < sc->top_mergeable_count; ti++) {
+            if (sc->top_mergeable_lens[ti] == name_l && memcmp(source + sc->top_mergeable_starts[ti], source + name_s, name_l) == 0) {
+              if (sc->top_mergeable_exported[ti] != 0) return false;
+              merged_with_decl = true;
+              break;
+            }
           }
           if (sc->top_lowered_count >= 64) return false;
           top_lowered_starts[sc->top_lowered_count] = name_s;
           top_lowered_lens[sc->top_lowered_count++] = name_l;
         }
         if (!lb_flush_to(p, decl_s)) return false;
-        if (!lb_puts(p, "var ") || !lb_append(p, source + name_s, name_l) ||
-            !lb_puts(p, ";\n(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
+        if (!merged_with_decl) {
+          if (!lb_puts(p, "var ") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ";\n")) return false;
+        }
+        if (!lb_puts(p, "(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
           return false;
         }
         p->flushed = p->tok.end;
         p->has_runtime_stmt = true;
-        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-        paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+        paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
         scope_ns_exp_start[p->depth] = 0;
         scope_ns_exp_len[p->depth] = 0;
         scope_kind[p->depth++] = SCOPE_NAMESPACE;
@@ -3020,8 +3178,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
             return false;
           }
           p->flushed = p->tok.end;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
           scope_ns_exp_start[p->depth] = 0;
           scope_ns_exp_len[p->depth] = 0;
           scope_kind[p->depth++] = SCOPE_NAMESPACE;
@@ -3172,22 +3330,32 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (!next_tok(p) || p->tok.had_nl || is_ts_reserved_type_name(p)) return false;
           const uint32_t name_s = p->tok.start, name_l = p->tok.end - p->tok.start;
           if (!next_tok(p) || !tok_is_punc(p, '{')) return false;
+          bool merged_with_decl = false;
           for (uint32_t ti = 0; ti < sc->top_lowered_count; ti++) {
             if (top_lowered_lens[ti] == name_l && memcmp(source + top_lowered_starts[ti], source + name_s, name_l) == 0) return false;
+          }
+          for (uint32_t ti = 0; ti < sc->top_mergeable_count; ti++) {
+            if (sc->top_mergeable_lens[ti] == name_l && memcmp(source + sc->top_mergeable_starts[ti], source + name_s, name_l) == 0) {
+              if (sc->top_mergeable_exported[ti] != 1) return false;
+              merged_with_decl = true;
+              break;
+            }
           }
           if (sc->top_lowered_count >= 64) return false;
           top_lowered_starts[sc->top_lowered_count] = name_s;
           top_lowered_lens[sc->top_lowered_count++] = name_l;
           if (!lb_flush_to(p, exp_start)) return false;
-          if (!lb_puts(p, "export var ") || !lb_append(p, source + name_s, name_l) ||
-              !lb_puts(p, ";\n(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
+          if (!merged_with_decl) {
+            if (!lb_puts(p, "export var ") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ";\n")) return false;
+          }
+          if (!lb_puts(p, "(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
             return false;
           }
           p->flushed = p->tok.end;
           p->has_runtime_mod = true;
           p->has_runtime_stmt = true;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
           scope_ns_exp_start[p->depth] = 0;
           scope_ns_exp_len[p->depth] = 0;
           scope_kind[p->depth++] = SCOPE_NAMESPACE;
@@ -3324,7 +3492,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           p->has_runtime_mod = true;
           p->has_runtime_stmt = true;
           has_pending_export = false;
-          stmt_start = false;
+          stmt_start = (p->tok.had_nl && kw_asi_stmt_start[p->tok.kw]);
           prev_kind = TOK_PUNC;
           prev_ch = '}';
           continue;
@@ -3474,9 +3642,11 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (tok_is_punc(p, '[') || tok_is_punc(p, '{')) return false;
         }
         restore_mark(p, m);
+        for_hdr_pending = true;
       }
       if (kw == KW_CONST || kw == KW_LET || kw == KW_VAR) {
-        const bool is_const = (kw == KW_CONST);
+      handle_var_decl:;
+        const bool is_const = (p->tok.kw == KW_CONST);
         const uint32_t decl_s = p->tok.start;
         p->has_runtime_stmt = true;
         has_pending_export = false;
@@ -3528,12 +3698,33 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
               if (!next_tok(p)) return false;
               if (p->tok.kind == TOK_ID) continue;
             }
+            if (tok_is_punc(p, '=') && bracket_depth == 0 && ternary_depth == 0) {
+              if (paren_depth == 0 && p->depth < 64) {
+                var_decl_mask |= (1ULL << p->depth);
+              } else if (paren_depth > 0 && paren_depth <= 32 &&
+                         ((paren_stmt_hdr_mask >> (paren_depth - 1)) & 1U)) {
+                paren_var_decl_mask |= (1U << (paren_depth - 1));
+              }
+            }
             break;
           }
-        } else if (tok_is_punc(p, '{') || tok_is_punc(p, '[')) {
+        } else if (tok_is_punc(p, '{')) {
+          if (!next_tok(p)) return false;
+          if (!fast_strip_body(p, esm, true, p->depth, p->tpl_depth, jsx_depth)) return false;
+          if (!next_tok(p)) return false;
+          if (tok_is_punc(p, ':')) {
+            const uint32_t ann_start = p->tok.start;
+            if (!next_tok(p) || !parse_type(p, 0)) return false;
+            blank_span(p, ann_start, p->prev_end, false);
+          }
+          if (tok_is_punc(p, '=') && p->depth < 64 && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0) {
+            var_decl_mask |= (1ULL << p->depth);
+          }
+        } else if (tok_is_punc(p, '[')) {
           uint32_t d = 1;
           const uint32_t saved_tpl = p->tpl_depth;
           uint32_t tpl_d[16];
+          uint8_t pk = TOK_PUNC, pch = p->tok.ch, pkw = KW_NONE;
           if (!next_tok(p)) return false;
           while (d > 0 && p->tok.kind != TOK_EOF) {
             if (p->tok.kind == TOK_TPL_HEAD) {
@@ -3552,7 +3743,18 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
               d--;
             } else if (tok_is_kw(p, KW_AS) || tok_is_kw(p, KW_SATISFIES)) {
               return false;
+            } else if (tok_is_punc(p, '!') && !p->tok.had_nl &&
+                       ((pk == TOK_ID && !kw_allow_regex[pkw]) || pk == TOK_NUM || pk == TOK_STR ||
+                        pk == TOK_TPL_FULL || (pk == TOK_PUNC && (pch == ')' || pch == ']')))) {
+              const uint32_t bs = p->tok.start, be = p->tok.end;
+              if (!next_tok(p)) return false;
+              if (tok_is_punc(p, '=')) return false;
+              blank_span(p, bs, be, false);
+              continue;
             }
+            pk = p->tok.kind;
+            pch = p->tok.ch;
+            pkw = p->tok.kw;
             if (!next_tok(p)) return false;
           }
           if (d != 0 || p->tpl_depth != saved_tpl) return false;
@@ -3561,6 +3763,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
             if (!next_tok(p) || !parse_type(p, 0)) return false;
             blank_span(p, ann_start, p->prev_end, false);
           }
+          if (tok_is_punc(p, '=') && p->depth < 64 && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0) {
+            var_decl_mask |= (1ULL << p->depth);
+          }
         }
         stmt_start = (p->tok.had_nl && kw_asi_stmt_start[p->tok.kw]);
         prev_kind = TOK_ID;
@@ -3568,24 +3773,37 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         continue;
       }
       if (p->tok.kw == KW_CLASS) {
-        has_pending_export = false;
+        /* Object literal property `{ class: value }` is NOT a class expression! */
+        fs_mark_t mc = save_mark(p);
+        if (next_tok(p) && tok_is_punc(p, ':')) {
+          restore_mark(p, mc);
+        } else {
+          restore_mark(p, mc);
+          const bool cls_was_exported = has_pending_export || (prev_kind == TOK_ID && prev_ch == 'e');
+          has_pending_export = false;
         const uint32_t cls_start = p->tok.start;
         uint32_t cls_name_s = 0, cls_name_l = 0;
-        if (pending_ns_export) {
+        if (pending_ns_export || p->depth == 0) {
           fs_mark_t m = save_mark(p);
           if (next_tok(p) && p->tok.kind == TOK_ID && !tok_is_kw(p, KW_EXTENDS) && !tok_is_kw(p, KW_IMPLEMENTS)) {
             cls_name_s = p->tok.start;
             cls_name_l = p->tok.end - p->tok.start;
           }
           restore_mark(p, m);
-          if (!cls_name_l || !lb_flush_to(p, pending_ns_export_start)) return false;
-          p->flushed = cls_start;
+          if (pending_ns_export) {
+            if (!cls_name_l || !lb_flush_to(p, pending_ns_export_start)) return false;
+            p->flushed = cls_start;
+          } else if (p->depth == 0 && cls_name_l > 0 && sc->top_mergeable_count < 256) {
+            sc->top_mergeable_starts[sc->top_mergeable_count] = cls_name_s;
+            sc->top_mergeable_lens[sc->top_mergeable_count] = cls_name_l;
+            sc->top_mergeable_exported[sc->top_mergeable_count++] = cls_was_exported ? 1 : 0;
+          }
         }
         bool cls_extends = false;
         if (!parse_class_header(p, &cls_extends) || p->depth >= 64) return false;
         p->has_runtime_stmt = true;
-        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-        paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+        paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
         scope_ns_exp_start[p->depth] = pending_ns_export ? cls_name_s : 0;
         scope_ns_exp_len[p->depth] = pending_ns_export ? cls_name_l : 0;
         pending_ns_export = false;
@@ -3597,6 +3815,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
         if (!next_tok(p)) return false;
         stmt_start = true;
         continue;
+        }
       }
       if (kw == KW_FUNCTION || kw == KW_ASYNC) {
         fs_mark_t m = save_mark(p);
@@ -3661,13 +3880,19 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (!fn_name_l || !lb_flush_to(p, pending_ns_export_start)) return false;
           p->flushed = fn_kw_start;
         }
+        const bool fn_was_exported = has_pending_export;
         if (has_pending_export) {
           p->has_runtime_mod = true;
           has_pending_export = false;
         }
+        if (p->depth == 0 && fn_name_l > 0 && sc->top_mergeable_count < 256) {
+          sc->top_mergeable_starts[sc->top_mergeable_count] = fn_name_s;
+          sc->top_mergeable_lens[sc->top_mergeable_count] = fn_name_l;
+          sc->top_mergeable_exported[sc->top_mergeable_count++] = fn_was_exported ? 1 : 0;
+        }
         p->has_runtime_stmt = true;
-        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-        paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+        scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+        paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
         scope_ns_exp_start[p->depth] = pending_ns_export ? fn_name_s : 0;
         scope_ns_exp_len[p->depth] = pending_ns_export ? fn_name_l : 0;
         pending_ns_export = false;
@@ -3767,7 +3992,9 @@ normal_tok:
         }
         if (bad_follow) return false;
         blank_span(p, as_start, p->prev_end, false);
-        stmt_start = false;
+        stmt_start = (p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+                      ((p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) ||
+                       (p->tok.kind == TOK_ID && kw_asi_stmt_start[p->tok.kw])));
         continue;
       } else if (p->tok.kw == KW_CLASS && !(prev_kind == TOK_PUNC && prev_ch == '.')) {
         fs_mark_t m = save_mark(p);
@@ -3778,8 +4005,8 @@ normal_tok:
         if (!is_prop_or_key) {
           bool cls_extends = false;
           if (!parse_class_header(p, &cls_extends) || p->depth >= 64) return false;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
           scope_ns_exp_len[p->depth] = 0;
           sc->scope_class_extends[p->depth] = cls_extends ? 1 : 0;
           sc->scope_class_body_start[p->depth] = p->tok.end;
@@ -3813,8 +4040,8 @@ normal_tok:
             blank_span(p, rt_start, p->prev_end, false);
           }
           if (!tok_is_punc(p, '{') || p->depth >= 64) return false;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
           scope_ns_exp_len[p->depth] = 0;
           scope_kind[p->depth++] = SCOPE_BLOCK;
           if (!next_tok(p)) return false;
@@ -3826,17 +4053,22 @@ normal_tok:
       }
     }
 
-    /* Object literal typed method: `{ foo<T>(x: T): R { ... } }`, `{ get "str"(): R { ... } }`, `{ get with(): R { ... } }` */
-    if (paren_depth == 0 && bracket_depth == 0 &&
+    /* Object literal typed method: `{ foo<T>(x: T): R { ... } }`, `{ [sym](this: T): R { ... } }`, `{ get "str"(): R { ... } }` */
+    const bool is_computed_obj_method = (paren_depth == 0 && bracket_depth == 0 &&
+        p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_BLOCK &&
+        prev_kind == TOK_PUNC && prev_ch == ']' &&
+        (tok_is_punc(p, '(') || tok_is_punc(p, '<')));
+    if (is_computed_obj_method ||
+        (paren_depth == 0 && bracket_depth == 0 &&
         (p->tok.kind == TOK_ID || p->tok.kind == TOK_STR) &&
         p->depth > 0 && scope_kind[p->depth - 1] == SCOPE_BLOCK &&
         ((prev_kind == TOK_PUNC && (prev_ch == '{' || prev_ch == ',' || prev_ch == '*')) ||
          (!p->tok.had_nl && (prev_kw == KW_ASYNC || prev_kw == KW_GET || prev_kw == KW_SET))) &&
         (p->tok.kind == TOK_STR || (!p->tok.had_nl && (prev_kw == KW_GET || prev_kw == KW_SET)) ||
          (p->tok.kw != KW_IF && p->tok.kw != KW_WHILE && p->tok.kw != KW_FOR && p->tok.kw != KW_SWITCH &&
-          p->tok.kw != KW_WITH && p->tok.kw != KW_CATCH && p->tok.kw != KW_FUNCTION))) {
+          p->tok.kw != KW_WITH && p->tok.kw != KW_CATCH && p->tok.kw != KW_FUNCTION)))) {
       fs_mark_t m_id = save_mark(p);
-      if (next_tok(p) && (tok_is_punc(p, '(') || tok_is_punc(p, '<'))) {
+      if (is_computed_obj_method || (next_tok(p) && (tok_is_punc(p, '(') || tok_is_punc(p, '<')))) {
         /* Quick speculative check: does `[<T>](params)[: R] {` follow? */
         fs_mark_t m_sig = save_mark(p);
         bool ok_sig = true;
@@ -3887,15 +4119,17 @@ normal_tok:
       restore_mark(p, m_id);
     }
 
-    /* Postfix non-null assertion `x!` */
+    /* Postfix non-null assertion `x!` (never after expression-prefix keywords like `return !x` or `typeof !x`!) */
     if (tok_is_punc(p, '!') && !p->tok.had_nl &&
-        (prev_kind == TOK_ID || prev_kind == TOK_NUM || prev_kind == TOK_STR ||
+        ((prev_kind == TOK_ID && !kw_allow_regex[prev_kw]) || prev_kind == TOK_NUM || prev_kind == TOK_STR ||
          prev_kind == TOK_TPL_FULL || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']')))) {
       const uint32_t bang_start = p->tok.start, bang_end = p->tok.end;
       if (!next_tok(p)) return false;
       if (tok_is_punc(p, '=')) return false;
       blank_span(p, bang_start, bang_end, false);
-      stmt_start = false;
+      stmt_start = (p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
+                    ((p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) ||
+                     kw_asi_stmt_start[p->tok.kw]));
       continue;
     }
 
@@ -3964,26 +4198,47 @@ normal_tok:
           if (!next_tok(p)) return false;
           continue;
         }
+        if (!p->jsx) {
+          /* Angle-bracket type assertion `<T>expr` in non-JSX `.ts` files (same-line operand only to preserve ASI). */
+          const uint32_t cast_start = p->tok.start;
+          if (next_tok(p) && parse_type(p, 0) && tok_is_punc(p, '>')) {
+            const uint32_t cast_end = p->tok.end;
+            if (!next_tok(p)) return false;
+            if (!p->tok.had_nl) {
+              blank_span(p, cast_start, cast_end, false);
+              continue;
+            }
+          }
+          restore_mark(p, m);
+        }
         return false;
       }
       if (prev_kind == TOK_ID || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']'))) {
         fs_mark_t m = save_mark(p);
-        if (parse_type_args(p, 0) &&
-            (tok_is_punc(p, '(') || p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD)) {
-          /* Decline multiline `f<T>\n(1)` to Pulse */
-          if (p->tok.had_nl) return false;
-          bool unambiguous = (paren_depth == 0 || !memchr(source + m.tok.start, ',', p->prev_end - m.tok.start));
-          if (!unambiguous && tok_is_punc(p, '(')) {
-            /* `new Map<K, V>()` / `f<K, V>()` with empty `()` can never be `f(a < b, c > (d))` */
-            fs_mark_t m_empty = save_mark(p);
-            if (next_tok(p) && tok_is_punc(p, ')')) unambiguous = true;
-            restore_mark(p, m_empty);
+        if (parse_type_args(p, 0)) {
+          if (tok_is_punc(p, '(') || p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD) {
+            /* Decline multiline `f<T>\n(1)` to Pulse */
+            if (p->tok.had_nl) return false;
+            bool unambiguous = (paren_depth == 0 || !memchr(source + m.tok.start, ',', p->prev_end - m.tok.start));
+            if (!unambiguous && tok_is_punc(p, '(')) {
+              /* `new Map<K, V>()` / `f<K, V>()` with empty `()` can never be `f(a < b, c > (d))` */
+              fs_mark_t m_empty = save_mark(p);
+              if (next_tok(p) && tok_is_punc(p, ')')) unambiguous = true;
+              restore_mark(p, m_empty);
+            }
+            if (unambiguous) {
+              blank_span(p, m.tok.start, p->prev_end, false);
+              continue;
+            }
+            return false;
           }
-          if (unambiguous) {
+          /* TS 4.7+ instantiation expression `expr<T>` followed by a non-operand token (`,` `)` `]` `}` `;` `.` EOF) */
+          if (tok_is_punc(p, ',') || tok_is_punc(p, ')') || tok_is_punc(p, ']') ||
+              tok_is_punc(p, '}') || tok_is_punc(p, ';') || tok_is_punc(p, '.') ||
+              p->tok.kind == TOK_EOF) {
             blank_span(p, m.tok.start, p->prev_end, false);
             continue;
           }
-          return false;
         }
         restore_mark(p, m);
       }
@@ -4047,8 +4302,14 @@ check_arrow_paren:
             const uint32_t rt_start = p->tok.start;
             if (!next_tok(p) || !parse_return_type(p, 0)) return false;
             if (memchr(source + rt_start, '\n', p->prev_end - rt_start) ||
-                memchr(source + rt_start, '\r', p->prev_end - rt_start)) return false;
-            blank_span(p, rt_start, p->prev_end, false);
+                memchr(source + rt_start, '\r', p->prev_end - rt_start)) {
+              /* JS forbids LineTerminator between `)` and `=>`: collapse multiline arrow return type via lowering buffer. */
+              if (!p->lb || p->lb->record_runs) return false;
+              if (!lb_flush_to(p, rt_start) || !lb_puts(p, " ")) return false;
+              p->flushed = p->prev_end;
+            } else {
+              blank_span(p, rt_start, p->prev_end, false);
+            }
             if (p->tok.kind != TOK_ARROW) return false;
             prev_kind = TOK_ARROW;
             prev_ch = '=';
@@ -4063,14 +4324,50 @@ check_arrow_paren:
       restore_mark(p, m);
     }
 
+    /* `for (const/let/var x: T = ..., y: U; ...)` declaration inside `for (...)` header */
+    if (!stmt_start && paren_depth > 0 && paren_depth <= 32 &&
+        ((paren_for_hdr_mask >> (paren_depth - 1)) & 1U) &&
+        prev_kind == TOK_PUNC && prev_ch == '(' &&
+        (p->tok.kw == KW_CONST || p->tok.kw == KW_LET || p->tok.kw == KW_VAR)) {
+      goto handle_var_decl;
+    }
+
+    /* Multi-declarator continuation (`let a = 1, b: Task[] = [], c: T | null = null;` and `for (let a = 0, b: number; ...)`) */
+    if (tok_is_punc(p, ',') && bracket_depth == 0 && ternary_depth == 0 &&
+        ((paren_depth == 0 && p->depth < 64 && (var_decl_mask & (1ULL << p->depth))) ||
+         (paren_depth > 0 && paren_depth <= 32 && ((paren_var_decl_mask >> (paren_depth - 1)) & 1U)))) {
+      if (!next_tok(p)) return false;
+      while (p->tok.kind == TOK_ID) {
+        if (!next_tok(p)) return false;
+        if (tok_is_punc(p, '!') || tok_is_punc(p, ':')) {
+          const uint32_t ann_start = p->tok.start;
+          if (tok_is_punc(p, '!')) {
+            if (!next_tok(p) || !tok_is_punc(p, ':')) return false;
+          }
+          if (!next_tok(p) || !parse_type(p, 0)) return false;
+          blank_span(p, ann_start, p->prev_end, false);
+        }
+        if (tok_is_punc(p, ',')) {
+          if (!next_tok(p)) return false;
+          continue;
+        }
+        break;
+      }
+      prev_kind = TOK_ID;
+      prev_ch = 'v';
+      prev_can_precede_arrow = false;
+      stmt_start = false;
+      continue;
+    }
+
     /* Track delimiters & statement boundaries */
     if (p->tok.kind == TOK_PUNC) {
       switch (p->tok.ch) {
         case '{':
           if (p->depth >= 64) return false;
           scope_ns_exp_start[p->depth] = 0;
-          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth;
-          paren_depth = 0; bracket_depth = 0; ternary_depth = 0;
+          scope_paren[p->depth] = paren_depth; scope_bracket[p->depth] = bracket_depth; scope_ternary[p->depth] = ternary_depth; scope_paren_hdr[p->depth] = paren_stmt_hdr_mask;
+          paren_depth = 0; bracket_depth = 0; ternary_depth = 0; paren_stmt_hdr_mask = 0;
           scope_ns_exp_len[p->depth] = 0;
           scope_kind[p->depth++] = SCOPE_BLOCK;
           stmt_start = true;
@@ -4081,6 +4378,7 @@ check_arrow_paren:
           paren_depth = scope_paren[p->depth];
           bracket_depth = scope_bracket[p->depth];
           ternary_depth = scope_ternary[p->depth];
+          paren_stmt_hdr_mask = scope_paren_hdr[p->depth];
           if (scope_kind[p->depth] == SCOPE_NAMESPACE) {
             if (sc->ns_depth == 0) return false;
             const fs_ns_t closed = ns_stack[--sc->ns_depth];
@@ -4109,19 +4407,30 @@ check_arrow_paren:
           break;
         case '(':
           if (paren_depth < 32) {
-            paren_stmt_hdr[paren_depth] = (prev_kw == KW_IF || prev_kw == KW_WHILE ||
-                                           prev_kw == KW_FOR || prev_kw == KW_WITH) ? 1 : 0;
+            paren_var_decl_mask &= ~(1U << paren_depth);
+            paren_for_hdr_mask &= ~(1U << paren_depth);
+            if (prev_kw == KW_IF || prev_kw == KW_WHILE || prev_kw == KW_FOR || prev_kw == KW_WITH || for_hdr_pending) {
+              paren_stmt_hdr_mask |= (1U << paren_depth);
+              if (prev_kw == KW_FOR || for_hdr_pending) paren_for_hdr_mask |= (1U << paren_depth);
+            } else {
+              paren_stmt_hdr_mask &= ~(1U << paren_depth);
+            }
           }
+          for_hdr_pending = false;
           paren_depth++;
           stmt_start = false;
           break;
         case ')':
           if (paren_depth == 0) return false;
           paren_depth--;
-          if (paren_depth < 32 && paren_stmt_hdr[paren_depth]) {
-            /* After `if (...)` / `while (...)` / `for (...)` / `with (...)`, `/` begins a regex literal,
-             * but do NOT set `stmt_start = true` so `if (true) type T = string;` cannot be erased. */
-            p->allow_regex = true;
+          if (paren_depth < 32) {
+            paren_var_decl_mask &= ~(1U << paren_depth);
+            paren_for_hdr_mask &= ~(1U << paren_depth);
+            if ((paren_stmt_hdr_mask >> paren_depth) & 1U) {
+              /* After `if (...)` / `while (...)` / `for (...)` / `with (...)`, `/` begins a regex literal,
+               * but do NOT set `stmt_start = true` so `if (true) type T = string;` cannot be erased. */
+              p->allow_regex = true;
+            }
           }
           stmt_start = false;
           break;
@@ -4133,7 +4442,10 @@ check_arrow_paren:
           else if (in_case && paren_depth == 0 && bracket_depth == 0) { in_case = false; stmt_start = true; }
           else { stmt_start = false; }
           break;
-        case ';': stmt_start = (paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0); break;
+        case ';':
+          if (paren_depth > 0 && paren_depth <= 32) paren_var_decl_mask &= ~(1U << (paren_depth - 1));
+          stmt_start = (paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0);
+          break;
         default: stmt_start = false; break;
       }
     } else {
@@ -4151,7 +4463,9 @@ check_arrow_paren:
     /* ASI newline at statement level can start a new statement (or next class member) */
     if (!stmt_start && p->tok.had_nl && paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 &&
         (prev_kind == TOK_ID || prev_kind == TOK_NUM || prev_kind == TOK_STR || prev_kind == TOK_TPL_FULL ||
-         prev_kind == TOK_REGEX || (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']' || prev_ch == '}')))) {
+         prev_kind == TOK_REGEX ||
+         (prev_kind == TOK_PUNC && (prev_ch == ')' || prev_ch == ']' || prev_ch == '}')) ||
+         (prev_kind == TOK_OP2 && (prev_ch == 'P' || prev_ch == 'M')))) {
       if (p->depth > 0 && p->depth <= 64 && scope_kind[p->depth - 1] == SCOPE_CLASS) {
         stmt_start = true;
       } else if (kw_asi_stmt_start[p->tok.kw]) {
@@ -4178,6 +4492,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   static _Thread_local fs_scopes_t scopes;
   scopes.ns_depth = 0;
   scopes.top_lowered_count = 0;
+  scopes.top_mergeable_count = 0;
   scopes.imp_spec_count = 0;
   scopes.top_decl_count = 0;
 

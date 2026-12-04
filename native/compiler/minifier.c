@@ -1268,6 +1268,53 @@ static uint32_t prev_code_idx(const min_tok_t *toks, uint32_t i) {
   return UINT32_MAX;
 }
 
+static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body) {
+  if (k <= body || !(toks[k].flags & MTF_HAD_NL)) return false;
+  uint32_t pk = prev_code_idx(toks, k);
+  if (pk == UINT32_MAX || pk < body) return false;
+  const min_tok_t *pt = &toks[pk];
+  bool prev_ends_expr = false;
+  if (pt->kind == MT_IDENT) {
+    prev_ends_expr = !(tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "throw", 5U) ||
+                       tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
+                       tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "new", 3U) ||
+                       tok_eq(src, pt, "await", 5U) || tok_eq(src, pt, "yield", 5U) ||
+                       tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) ||
+                       tok_eq(src, pt, "of", 2U) || tok_eq(src, pt, "else", 4U) ||
+                       tok_eq(src, pt, "case", 4U) || tok_eq(src, pt, "async", 5U) ||
+                       tok_eq(src, pt, "class", 5U) || tok_eq(src, pt, "function", 8U) ||
+                       tok_eq(src, pt, "extends", 7U));
+  } else if (pt->kind == MT_NUMBER || pt->kind == MT_STRING || pt->kind == MT_TEMPLATE || pt->kind == MT_REGEX) {
+    prev_ends_expr = true;
+  } else if (pt->kind == MT_PUNCT) {
+    uint8_t pc = pt->first_ch;
+    if (pt->len == 1U && (pc == ')' || pc == ']' || pc == '}')) prev_ends_expr = true;
+    else if (pt->len == 2U && ((pc == '+' && src[pt->start + 1U] == '+') || (pc == '-' && src[pt->start + 1U] == '-'))) prev_ends_expr = true;
+  }
+  if (!prev_ends_expr) return false;
+
+  const min_tok_t *ct = &toks[k];
+  if (ct->kind == MT_PUNCT) {
+    uint8_t cc = ct->first_ch;
+    if (ct->len == 2U && ((cc == '+' && src[ct->start + 1U] == '+') || (cc == '-' && src[ct->start + 1U] == '-'))) {
+      return true;
+    }
+    if (cc == '.' || cc == '?' || cc == ':' || cc == '(' || cc == '[' || cc == '=' ||
+        cc == '&' || cc == '|' || cc == '^' || cc == '+' || cc == '-' || cc == '*' ||
+        cc == '/' || cc == '%' || cc == '<' || cc == '>') {
+      return false;
+    }
+    if (cc == '!' && ct->len >= 2U && src[ct->start + 1U] == '=') return false;
+    return true;
+  }
+  if (ct->kind == MT_IDENT) {
+    if (tok_eq(src, ct, "in", 2U) || tok_eq(src, ct, "instanceof", 10U)) return false;
+    return true;
+  }
+  if (ct->kind == MT_TEMPLATE) return false;
+  return true;
+}
+
 static uint32_t next_code_idx(const min_tok_t *toks, uint32_t n, uint32_t i) {
   while (++i < n) {
     if (toks[i].kind != MT_LEGAL_COMMENT && toks[i].kind != MT_SHEBANG) return i;
@@ -1393,8 +1440,15 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   if (!tok_scope) { sc->oom = true; return; }
   for (uint32_t i = 0; i < n; i++) tok_scope[i] = -1;
 
+  uint32_t delim_depth = 0;
   for (uint32_t i = 0; i < n; i++) {
     if (tok_scope[i] < 0) tok_scope[i] = cur_scope;
+
+    if (is_punct_ch(src, &toks[i], '(') || is_punct_ch(src, &toks[i], '[')) {
+      delim_depth++;
+    } else if ((is_punct_ch(src, &toks[i], ')') || is_punct_ch(src, &toks[i], ']')) && delim_depth > 0) {
+      delim_depth--;
+    }
 
     if (is_punct_ch(src, &toks[i], '{')) {
       bool is_obj = (toks[i].flags & MTF_OBJ_BRACE) != 0;
@@ -1407,7 +1461,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         continue;
       }
       if (!u32_stack_push(&brace_scope, (uint32_t)cur_scope) ||
-          !u32_stack_push(&brace_is_obj, is_obj ? 1U : 0U)) { sc->oom = true; break; }
+          !u32_stack_push(&brace_is_obj, is_obj ? (delim_depth + 1U) : 0U)) { sc->oom = true; break; }
       if (is_obj) {
         if (toks[i].flags & MTF_DESTRUCT_OBJ) {
           scope_mark_deopt(sc, cur_scope);
@@ -1429,8 +1483,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    /* Mark object literal keys & shorthand properties (skipping legal comments). */
-    if (brace_is_obj.len > 0 && brace_is_obj.data[brace_is_obj.len - 1U] != 0 &&
+    /* Mark object literal keys & shorthand properties (only at the object's own delimiter depth!). */
+    if (brace_is_obj.len > 0 && brace_is_obj.data[brace_is_obj.len - 1U] == delim_depth + 1U &&
         toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS)) {
       uint32_t pi = prev_code_idx(toks, i);
       uint32_t ni = next_code_idx(toks, n, i);
@@ -1468,7 +1522,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               if (pdep == 0 && bdep == 0 && cdep == 0 &&
                   (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
                    is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ';') ||
-                   is_punct_ch(src, &toks[k], ','))) {
+                   is_punct_ch(src, &toks[k], ',') || is_concise_arrow_asi_end(src, toks, k, body))) {
                 break;
               }
               tok_scope[k] = arrow_scope;
@@ -1525,7 +1579,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 if (pdep == 0 && bdep == 0 && cdep == 0 &&
                     (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
                      is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ';') ||
-                     is_punct_ch(src, &toks[k], ','))) {
+                     is_punct_ch(src, &toks[k], ',') || is_concise_arrow_asi_end(src, toks, k, body))) {
                   break;
                 }
                 tok_scope[k] = arrow_scope;
