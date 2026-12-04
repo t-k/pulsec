@@ -1605,19 +1605,24 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) && !is_method_disallowed_kw(src, &toks[i])) {
       uint32_t pi = prev_code_idx(toks, i);
       uint32_t ni = next_code_idx(toks, n, i);
-      bool prev_not_expr_cont = (pi != UINT32_MAX &&
-                                 !is_punct_ch(src, &toks[pi], '=') && !is_punct_ch(src, &toks[pi], ',') &&
-                                 !is_punct_ch(src, &toks[pi], '?') && !is_punct_ch(src, &toks[pi], ':') &&
-                                 !is_punct_ch(src, &toks[pi], '(') && !is_punct_ch(src, &toks[pi], '[') &&
-                                 !(toks[pi].kind == MT_PUNCT && toks[pi].len >= 1U &&
-                                   (src[toks[pi].start] == '+' || src[toks[pi].start] == '-' || src[toks[pi].start] == '*' ||
-                                    src[toks[pi].start] == '/' || src[toks[pi].start] == '&' || src[toks[pi].start] == '|' ||
-                                    src[toks[pi].start] == '<' || src[toks[pi].start] == '>' || src[toks[pi].start] == '!')));
+      bool prev_ends_class_elem =
+          (pi != UINT32_MAX &&
+           (is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ']') ||
+            (toks[pi].kind == MT_PUNCT && toks[pi].len == 2U &&
+             ((src[toks[pi].start] == '+' && src[toks[pi].start + 1U] == '+') ||
+              (src[toks[pi].start] == '-' && src[toks[pi].start + 1U] == '-'))) ||
+            toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
+            toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
+            (toks[pi].kind == MT_IDENT &&
+             !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
+             !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
+             !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
+             !tok_eq(src, &toks[pi], "instanceof", 10U) && !tok_eq(src, &toks[pi], "yield", 5U))));
       bool at_field_start = (pi != UINT32_MAX &&
                              (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], ';') ||
                               is_punct_ch(src, &toks[pi], '}') ||
                               (toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "static", 6U)) ||
-                              ((toks[i].flags & MTF_HAD_NL) != 0 && prev_not_expr_cont)));
+                              ((toks[i].flags & MTF_HAD_NL) != 0 && prev_ends_class_elem)));
       if (at_field_start && ni < n &&
           (is_punct_ch(src, &toks[ni], '=') || is_punct_ch(src, &toks[ni], ';') ||
            is_punct_ch(src, &toks[ni], '}') || (toks[ni].flags & MTF_HAD_NL) != 0)) {

@@ -339,4 +339,27 @@ test('Sol R1 minifier regressions: async() call, for ((x) of), target()\\n{}, co
 
   const m10 = minify('const longValue = 11;\nfor (let longValue of [1]) 0 + longValue\nexport const r = longValue;', { module: true }).code;
   assert.equal(runJs(m10.replace('export const r=', 'return ')), 11);
+
+  // Terra R3 regression: multiline class field initializers with unary/keyword operators + newline-separated fields
+  for (const mangle of [true, false]) {
+    const src11 = [
+      'function run() {',
+      '  let longName = 5;',
+      '  class C {',
+      '    x = typeof',
+      '      longName',
+      '    y = void',
+      '      longName',
+      '    static z = ~',
+      '      longName',
+      '    nextField = longName + 1',
+      '  }',
+      '  const c = new C();',
+      '  return [c.x, String(c.y), C.z, c.nextField].join(":");',
+      '}',
+      'export const r = run();',
+    ].join('\n');
+    const out11 = minify(src11, { module: true, mangle }).code;
+    assert.equal(runJs(out11.replace('export const r=', 'return ')), 'number:undefined:-6:6');
+  }
 });
