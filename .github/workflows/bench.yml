@@ -80,7 +80,8 @@ jobs:
             --rounds 7 \
             --min-ratio 0.85 \
             --enforce \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Run workspace package benchmarks (@pulsec/vite, @pulsec/vitest, @pulsec/node, @pulsec/dts)
         shell: bash
         run: |
@@ -89,14 +90,16 @@ jobs:
             --rounds 7 \
             --min-ratio 0.85 \
             --enforce \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" > "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
         shell: bash
         run: |
           node packages/analyzer/bench/bench-analyzer.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" > "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/minifier benchmarks (vs oxc-minify, esbuild)
         shell: bash
         run: |
@@ -104,7 +107,8 @@ jobs:
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
             --enforce \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" > "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/bundler benchmarks (vs rolldown, esbuild, @rspack/core)
         shell: bash
         run: |
@@ -112,7 +116,8 @@ jobs:
             --competitors-dir "$BENCH_TMP" \
             --rounds 5 \
             --enforce \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" > "$GITHUB_STEP_SUMMARY"
       - name: Run real-world project benchmarks & native coverage report (TS checker, Zod, Excalidraw, Vue 3)
         shell: bash
         run: |
@@ -121,13 +126,16 @@ jobs:
             --cache-dir "$BENCH_TMP/realworld-cache" \
             --rounds 7 \
             --json "$BENCH_TMP/realworld-results.json" \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$BENCH_TMP/bench-summary.md"
+          cat "$BENCH_TMP/bench-summary.md" > "$GITHUB_STEP_SUMMARY"
       - name: Upload benchmark results artifact (including failed attempts)
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: bench-results-${{ matrix.os }}-node${{ matrix.node }}-attempt${{ github.run_attempt }}
-          path: ${{ env.BENCH_TMP }}/realworld-results.json
+          path: |
+            ${{ env.BENCH_TMP }}/bench-summary.md
+            ${{ env.BENCH_TMP }}/realworld-results.json
           if-no-files-found: ignore
           retention-days: 3
       - name: Clean up temp benchmark directory

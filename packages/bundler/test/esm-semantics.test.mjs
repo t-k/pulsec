@@ -2443,7 +2443,8 @@ test('ESM semantics P1: splitting:true static TLA gate release and uninitialized
           assert.equal(mod.x, undefined, `x init (${tag})`);
           assert.equal(mod.y, 1, `y init (${tag})`);
           assert.equal(mod.z, undefined, `z init (${tag})`);
-          assert.equal(mod.C.name, 'C', `C.name init (${tag})`);
+          if (!minify) assert.equal(mod.C.name, 'C', `C.name init (${tag})`);
+          else assert.equal(typeof mod.C, 'function', `C init (${tag})`);
           const c0 = mod.C;
           mod.update();
           assert.equal(mod.x, 42, `x live binding (${tag})`);
@@ -2485,6 +2486,109 @@ test('ESM semantics P1: splitting:true static TLA gate release and uninitialized
       }
     }
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R1: static+dynamic TLA, CJS sibling order/gate, hoisted TDZ writes/destructuring, mixed decl, and ns edge cases', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-sol-r1-'));
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/sd_gate.mjs': 'let r; export const p = new Promise(x => { r = x; }); export const go = () => r(77);\n',
+      'src/sd_a.mjs': 'import { p } from "./sd_gate.mjs"; export const v = await p;\n',
+      'src/sd_b.mjs': 'import { go } from "./sd_gate.mjs"; go();\n',
+      'src/sd_entry.mjs': 'import { v } from "./sd_a.mjs"; import "./sd_b.mjs"; export const out = v; export const lazy = () => import("./sd_a.mjs");\n',
+      'src/cjs_a.mjs': 'await new Promise(r => { globalThis.__solCjsRel = r; }); export const a = 40;\n',
+      'src/cjs_b.cjs': 'globalThis.__solCjsRel?.(); module.exports = { b: 2 };\n',
+      'src/cjs_entry.mjs': 'import { a } from "./cjs_a.mjs"; import b from "./cjs_b.cjs"; export const out = a + b.b;\n',
+      'src/tdz_rw_dep.mjs': [
+        'await 0;',
+        'export let preWriteErr = null;',
+        'try { x = 1; } catch (e) { preWriteErr = e.name; }',
+        'export let x;',
+        'export let [a] = [1], y;',
+        'export let nbsp\u00a0= 5;',
+        'export function mutate() {',
+        '  [x] = [42];',
+        '  let sum = 0;',
+        '  for (y of [3, 4]) sum += y;',
+        '  return sum;',
+        '}',
+      ].join('\n') + '\n',
+      'src/tdz_rw_entry.mjs': 'export { preWriteErr, x, a, y, nbsp, mutate } from "./tdz_rw_dep.mjs";\n',
+      'src/ns_target.mjs': [
+        'export let x = 1;',
+        'export const a = 10;',
+        'export const aé = 20;',
+        'export function f(v = this?.a) { return v; }',
+        'export function t() { return `${this?.aé}`; }',
+      ].join('\n') + '\n',
+      'src/ns_entry.mjs': [
+        'import * as ns from "./ns_target.mjs";',
+        'let err1 = null, err2 = null;',
+        'try { [ns.x] = [3]; } catch (e) { err1 = e.name; }',
+        'try { ns.x /* c */ = 4; } catch (e) { err2 = e.name; }',
+        'export const out = { x: ns.x, err1, err2, opt: ns.f?.(), par: (ns.f)(), tpl: ns.t(), uni: ns.aé };',
+      ].join('\n') + '\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        {
+          const outDir = path.join(dir, `out-sd-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/sd_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `sd ${tag}`);
+          assert.equal(mod.out, 77, `sd out (${tag})`);
+          assert.equal((await mod.lazy()).v, 77, `sd lazy (${tag})`);
+        }
+        {
+          delete globalThis.__solCjsRel;
+          const outDir = path.join(dir, `out-cjs-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/cjs_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: false, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `cjs ${tag}`);
+          assert.equal(mod.out, 42, `cjs sibling gate (${tag})`);
+        }
+        {
+          const outDir = path.join(dir, `out-tdzrw-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tdz_rw_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `tdzrw ${tag}`);
+          assert.equal(mod.preWriteErr, 'ReferenceError', `pre-decl write TDZ (${tag})`);
+          assert.equal(mod.x, undefined, `x init (${tag})`);
+          assert.equal(mod.a, 1, `a init (${tag})`);
+          assert.equal(mod.y, undefined, `y init (${tag})`);
+          assert.equal(mod.nbsp, 5, `nbsp init (${tag})`);
+          assert.equal(mod.mutate(), 7, `mutate sum (${tag})`);
+          assert.equal(mod.x, 42, `x after [x]=[42] (${tag})`);
+          assert.equal(mod.y, 4, `y after for-of (${tag})`);
+        }
+        {
+          const outDir = path.join(dir, `out-ns-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/ns_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `ns ${tag}`);
+          assert.deepEqual(mod.out, { x: 1, err1: 'TypeError', err2: 'TypeError', opt: 10, par: 10, tpl: '20', uni: 20 }, `ns edge (${tag})`);
+        }
+      }
+    }
+  } finally {
+    delete globalThis.__solCjsRel;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

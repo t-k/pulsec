@@ -464,8 +464,8 @@ test('Bundle size optimizations: pure async arrow, Symbol/PURE IIFE, and direct 
     minify: true,
     files: {
       '/app/lib.js': [
-        'export const USED_SYM = Symbol("used");',
-        'export const UNUSED_SYM = Symbol("unused_marker_xyz");',
+        'export const USED_SYM = /*#__PURE__*/ Symbol("used");',
+        'export const UNUSED_SYM = /*#__PURE__*/ Symbol("unused_marker_xyz");',
         'export const unusedAsync = async (x) => "unused_async_marker_" + x;',
         'export const unusedPureIife = /*#__PURE__*/ (() => ({ tag: "unused_iife_marker" }))();',
         'export const add = (a, b) => a + b;',

@@ -301,3 +301,29 @@ test('ESM module top-level mangling, class/method params, multi-declarator, trai
   const body = esm.replace(/export\{[^}]*\};?$/, `return ${m[1]};`);
   assert.equal(runJs(body), 10 + 20 + 6 + 4);
 });
+
+test('Sol R1 minifier regressions: async() call, for ((x) of), target()\\n{}, complex param default, method default param var, for-let multi-decl', () => {
+  // 1. `const async = x => x + 1; async(2)`
+  const m1 = minify('const async = x => x + 1; export const r = async(2);', { module: true }).code;
+  assert.equal(runJs(m1.replace('export const r=', 'return ')), 3);
+
+  // 2. `for ((x) of [1])` with shadowed `of`
+  const m2 = minify('let x = 0; const of = 10; for ((x) of [1, 2]) {} export const r = x + of;', { module: true }).code;
+  assert.equal(runJs(m2.replace('export const r=', 'return ')), 12);
+
+  // 3. `target()\n{}` inside function body must NOT be misclassified as method definition
+  const m3 = minify('function f() { let hit = 0; function target() { hit = 7; } target()\n{ hit += 1; } return hit; } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m3.replace('export const r=', 'return ')), 8);
+
+  // 4. `(outer, { a }, z = outer) => z` must resolve `z = outer` to parameter `outer`, not outer const
+  const m4 = minify('const outer = 3; const fn = (outer, { a }, z = outer) => z + a; export const r = fn(5, { a: 1 });', { module: true }).code;
+  assert.equal(runJs(m4.replace('export const r=', 'return ')), 6);
+
+  // 5. Class method `m(a = x) { var x = 1; return a; }` default param resolves to outer `x`
+  const m5 = minify('const x = 9; class C { m(a = x) { var x = 1; return a; } } export const r = new C().m();', { module: true }).code;
+  assert.equal(runJs(m5.replace('export const r=', 'return ')), 9);
+
+  // 6. `for (let i = 0, root = 1; i < 1; i++) {} return root;` keeps outer `root`
+  const m6 = minify('function f() { const root = 99; for (let i = 0, root = 1; i < 1; i++) {} return root; } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m6.replace('export const r=', 'return ')), 99);
+});

@@ -941,7 +941,13 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
       return true;
     }
     if (cp == e - 1U && s + 1U < cp && !(toks[s].flags & BTF_PURE_BEFORE)) {
-      return expr_is_pure(src, toks, s + 1U, cp);
+      /* Strip at most 4 nested paren pairs iteratively to stay O(N) */
+      uint32_t us = s + 1U, ue = cp;
+      for (uint32_t d = 0; d < 4U && us + 1U < ue && b_is_p(src, &toks[us], '(') && b_is_p(src, &toks[ue - 1U], ')'); d++) {
+        if (find_close(src, toks, ue, us, '(', ')') == ue - 1U) { us++; ue--; }
+        else break;
+      }
+      return expr_is_pure(src, toks, us, ue);
     }
   } else if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e) {
     /* Async arrow function `async (a, b) => ...` or `async x => ...` */
@@ -961,29 +967,18 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
              src[toks[s + 1U].start] == '=' && src[toks[s + 1U].start + 1U] == '>') {
     return true;
   }
-  /* Pure built-in constructors/factories: `Symbol()`, `Symbol("...")`, `Symbol.for("...")`, `Object.create(null)` */
-  if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "Symbol", 6U)) {
-    if (s + 3U == e && b_is_p(src, &toks[s + 1U], '(') && b_is_p(src, &toks[s + 2U], ')')) return true;
-    if (s + 4U == e && b_is_p(src, &toks[s + 1U], '(') && toks[s + 2U].kind == BT_STRING && b_is_p(src, &toks[s + 3U], ')')) return true;
-    if (s + 6U == e && b_is_p(src, &toks[s + 1U], '.') && toks[s + 2U].kind == BT_IDENT &&
-        b_tok_eq(src, &toks[s + 2U], "for", 3U) && b_is_p(src, &toks[s + 3U], '(') &&
-        toks[s + 4U].kind == BT_STRING && b_is_p(src, &toks[s + 5U], ')')) return true;
-  }
-  if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "Object", 6U) && s + 6U == e &&
-      b_is_p(src, &toks[s + 1U], '.') && toks[s + 2U].kind == BT_IDENT && b_tok_eq(src, &toks[s + 2U], "create", 6U) &&
-      b_is_p(src, &toks[s + 3U], '(') && toks[s + 4U].kind == BT_IDENT && b_tok_eq(src, &toks[s + 4U], "null", 4U) &&
-      b_is_p(src, &toks[s + 5U], ')')) {
-    return true;
-  }
-  /* PURE-annotated fn(args...), new Ctor(args...), or IIFE `(#__PURE__ (() => { ... })(args...))` */
+  /* PURE-annotated fn(args...), new Ctor(args...), or pure-callee IIFE `(#__PURE__ (() => { ... })(args...))` */
   if (toks[s].flags & BTF_PURE_BEFORE) {
     uint32_t k = s;
     if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "new", 3U)) k++;
     if (k < e && b_is_p(src, &toks[k], '(')) {
-      /* PURE IIFE: `#__PURE__ (fn)(args...)` */
+      /* PURE IIFE: `#__PURE__ (fn)(args...)` — callee `(fn)` itself must be pure (no comma-expr side effects!) */
       uint32_t fn_cp = find_close(src, toks, e, k, '(', ')');
-      if (fn_cp + 1U < e && b_is_p(src, &toks[fn_cp + 1U], '(')) {
+      if (fn_cp + 1U < e && b_is_p(src, &toks[fn_cp + 1U], '(') &&
+          k + 1U < fn_cp && expr_is_pure(src, toks, k + 1U, fn_cp)) {
         k = fn_cp + 1U;
+      } else {
+        k = e;
       }
     } else {
       while (k < e && !b_is_p(src, &toks[k], '(')) k++;
