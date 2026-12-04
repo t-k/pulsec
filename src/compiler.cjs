@@ -337,6 +337,18 @@ function compileCore(input, options, meta) {
           // An interpreter line is rare; its line break is normalized where the other routes live.
           return code.charCodeAt(0) === 35 ? require('./compiler-routes.cjs').unixHashbang(result) : result;
         }
+        /* Pulse returned `null` or `undefined`: try native fast-strip without the 8KB minimum size guard
+         * before falling back to node-strip/TypeScript! (fast-strip validates output with V8 valid_module). */
+        if (kind === esm || kind === 0 || (kind === tsx && flags === 0)) {
+          const fallbackFn = kind === esm ? fastEmit : kind === tsx ? fastEmitTsx : fastEmitTs;
+          if (fallbackFn !== undefined) {
+            const fastCode = fallbackFn(input, true);
+            if (fastCode !== undefined) {
+              if (meta !== null) meta.engine = 'native-fast-strip';
+              return { backend: 'pulse', code: fastCode, sourceMap: null, diagnostics: [] };
+            }
+          }
+        }
         if (code === null) {
           return (routes ??= require('./compiler-routes.cjs').compile)(input, options, true, meta);
         }

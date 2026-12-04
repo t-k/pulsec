@@ -118,4 +118,37 @@ test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Fir
     const runnable = fastOut.replace(/\bexport\s+/g, '') + '\nconst d = new Derived(7); return [d.x, d.y];';
     assert.deepEqual(new Function(runnable)(), [7, 2]);
   }
+
+  // 100% Native Hit regressions across Effect, VS Code, Firebase, Monaco, Ajv:
+  // triple-slash preserve="true", callback<A, B>((x) => ...), ASI instantiation expr, declare class destructured param,
+  // computed numeric const enum, namespace export const with bare reference.
+  {
+    const srcRef = '/// <reference lib="esnext.disposable" preserve="true" />\n' + pad + 'export const x: number = 1;\n';
+    const rRef = compile(Buffer.from(srcRef), { filename: 'mod.ts', sourcemap: false });
+    assert.equal(rRef.backend, 'pulse');
+    assert.equal(rRef.diagnostics.length, 0);
+    assert.ok(rRef.code.includes('/// <reference lib="esnext.disposable" preserve="true" />'));
+
+    const srcBadRef = '/// <reference />\n' + pad + 'export const x: number = 1;\n';
+    assert.equal(js.emitFastTs(Buffer.from(srcBadRef)), undefined, 'malformed triple-slash must still decline fast-strip');
+
+    const srcCb = pad + 'export const f = (<A>(fn: Function) => callback<A, globalThis.Error>((resume) => resume(fn))) as any;\n';
+    assert.ok(typeof js.emitFastTs(Buffer.from(srcCb)) === 'string', 'callback<A, B>((x) => ...) must hit fast-strip');
+
+    const srcInstAsi = pad + 'const a = make("x")<Foo>\nexport type T = number;\nexport const ok: T = 1;\n';
+    assert.ok(typeof js.emitFastTs(Buffer.from(srcInstAsi)) === 'string', 'ASI instantiation expr before export type must hit fast-strip');
+
+    const srcDeclCls = pad + 'export declare class Impl { m({ a, b }: { a: number; b: string }): void; }\nexport const ok: number = 1;\n';
+    assert.ok(typeof js.emitFastTs(Buffer.from(srcDeclCls)) === 'string', 'declare class with destructured param must hit fast-strip');
+
+    const srcEnum = pad + 'const enum Base { a = 1, b = 2 }\nconst enum Combo { ab = Base.a << 8 | Base.b }\nexport const v = Combo.ab;\n';
+    const outEnum = js.emitFastTs(Buffer.from(srcEnum));
+    assert.ok(typeof outEnum === 'string', 'computed numeric const enum must hit fast-strip');
+    assert.equal(new Function(outEnum.replace(/\bexport\s+/g, '') + '\nreturn v;')(), (1 << 8) | 2);
+
+    const srcNs = pad + 'export namespace NS { export const A = 41; export function get() { return A + 1; } }\nexport const v = [NS.A, NS.get()];\n';
+    const outNs = js.emitFastTs(Buffer.from(srcNs));
+    assert.ok(typeof outNs === 'string', 'namespace export const with bare ref must hit fast-strip');
+    assert.deepEqual(new Function(outNs.replace(/\bexport\s+/g, '') + '\nreturn v;')(), [41, 42]);
+  }
 });

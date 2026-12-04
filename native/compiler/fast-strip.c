@@ -240,6 +240,7 @@ typedef struct {
   uint32_t var_starts[64];
   uint32_t var_lens[64];
   uint32_t var_count;
+  uint32_t const_count;
 } fs_ns_t;
 
 typedef struct {
@@ -937,11 +938,23 @@ static bool parse_type_param_list_in_parens(fs_t *p, uint32_t depth) {
       is_rest = true;
       if (!next_tok(p)) return false;
     }
-    if (tok_is_punc(p, '{') || tok_is_punc(p, '[')) return false;
-    if (p->tok.kind != TOK_ID) return false;
-    /* Reject JS reserved words as type-signature parameter names (allow `this` only as first non-rest param) */
-    if (is_ts_reserved_type_name(p) && !(idx == 0 && !is_rest && tok_is_kw(p, KW_THIS))) return false;
-    if (!next_tok(p)) return false;
+    if (tok_is_punc(p, '{') || tok_is_punc(p, '[')) {
+      const uint8_t open_c = p->tok.ch;
+      const uint8_t close_c = open_c == '{' ? '}' : ']';
+      uint32_t pd = 1;
+      if (!next_tok(p)) return false;
+      while (pd > 0 && p->tok.kind != TOK_EOF) {
+        if (tok_is_punc(p, open_c)) pd++;
+        else if (tok_is_punc(p, close_c)) pd--;
+        if (!next_tok(p)) return false;
+      }
+      if (pd != 0) return false;
+    } else {
+      if (p->tok.kind != TOK_ID) return false;
+      /* Reject JS reserved words as type-signature parameter names (allow `this` only as first non-rest param) */
+      if (is_ts_reserved_type_name(p) && !(idx == 0 && !is_rest && tok_is_kw(p, KW_THIS))) return false;
+      if (!next_tok(p)) return false;
+    }
     if (tok_is_punc(p, '?')) {
       if (!next_tok(p)) return false;
     }
@@ -1952,6 +1965,7 @@ typedef struct {
   uint32_t str_len;
   int64_t val;
   bool is_str;
+  bool is_expr;
 } fs_enum_member_t;
 
 static const int64_t FS_MAX_SAFE_INT = INT64_C(9007199254740991);
@@ -2148,13 +2162,40 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
         has_next = false;
         if (!next_tok(p)) return false;
       } else {
+        fs_mark_t em = save_mark(p);
         int64_t val = 0;
-        if (!eval_enum_bitor(p, members, count, &val, 0)) return false;
-        m.val = val;
-        if (val < FS_MAX_SAFE_INT) {
-          next_val = val + 1;
-          has_next = true;
+        if (eval_enum_bitor(p, members, count, &val, 0) &&
+            (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) {
+          m.val = val;
+          if (val < FS_MAX_SAFE_INT) {
+            next_val = val + 1;
+            has_next = true;
+          } else {
+            has_next = false;
+          }
         } else {
+          /* Computed numeric enum initializer (e.g., `AsciiCode.a << 8 | AsciiCode.f`): emit raw expression verbatim */
+          restore_mark(p, em);
+          const uint32_t expr_s = p->tok.start;
+          uint32_t epd = 0, ebd = 0;
+          while (p->tok.kind != TOK_EOF) {
+            if (epd == 0 && ebd == 0 && (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) break;
+            if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || p->tok.kind == TOK_ARROW ||
+                p->tok.kind == TOK_STR || p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD ||
+                p->tok.kw == KW_FUNCTION || p->tok.kw == KW_CLASS ||
+                p->tok.kw == KW_AS || p->tok.kw == KW_SATISFIES) {
+              return false;
+            }
+            if (tok_is_punc(p, '(')) epd++;
+            else if (tok_is_punc(p, ')')) { if (epd == 0) return false; epd--; }
+            else if (tok_is_punc(p, '[')) ebd++;
+            else if (tok_is_punc(p, ']')) { if (ebd == 0) return false; ebd--; }
+            if (!next_tok(p)) return false;
+          }
+          if (epd != 0 || ebd != 0 || p->prev_end <= expr_s) return false;
+          m.is_expr = true;
+          m.str_start = expr_s;
+          m.str_len = p->prev_end - expr_s;
           has_next = false;
         }
       }
@@ -2191,6 +2232,12 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
       if (!lb_append(p, p->src + name_start, name_len) || !lb_puts(p, "[\"") ||
           !lb_append(p, p->src + m->name_start, m->name_len) || !lb_puts(p, "\"]=") ||
           !lb_append(p, p->src + m->str_start, m->str_len) || !lb_puts(p, ";")) return false;
+    } else if (m->is_expr) {
+      if (!lb_append(p, p->src + name_start, name_len) || !lb_puts(p, "[") ||
+          !lb_append(p, p->src + name_start, name_len) || !lb_puts(p, "[\"") ||
+          !lb_append(p, p->src + m->name_start, m->name_len) || !lb_puts(p, "\"]=") ||
+          !lb_append(p, p->src + m->str_start, m->str_len) || !lb_puts(p, "]=\"") ||
+          !lb_append(p, p->src + m->name_start, m->name_len) || !lb_puts(p, "\";")) return false;
     } else {
       const int nlen = snprintf(num_buf, sizeof(num_buf), "%lld", (long long)m->val);
       if (nlen <= 0) return false;
@@ -3200,12 +3247,18 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           continue;
         }
         if (tok_is_kw(p, KW_CONST) || tok_is_kw(p, KW_LET) || tok_is_kw(p, KW_VAR)) {
+          const bool is_ns_const = tok_is_kw(p, KW_CONST);
           if (!next_tok(p) || p->tok.kind != TOK_ID) return false;
           const uint32_t var_s = p->tok.start, var_l = p->tok.end - p->tok.start;
           fs_ns_t *mut_ns = &ns_stack[sc->ns_depth - 1];
-          if (mut_ns->var_count >= 64) return false;
-          mut_ns->var_starts[mut_ns->var_count] = var_s;
-          mut_ns->var_lens[mut_ns->var_count++] = var_l;
+          if (is_ns_const) {
+            if (mut_ns->const_count >= 64) return false;
+            mut_ns->const_count++;
+          } else {
+            if (mut_ns->var_count >= 64) return false;
+            mut_ns->var_starts[mut_ns->var_count] = var_s;
+            mut_ns->var_lens[mut_ns->var_count++] = var_l;
+          }
           if (!next_tok(p)) return false;
           if (tok_is_punc(p, ':')) {
             const uint32_t ann_start = p->tok.start;
@@ -3214,6 +3267,9 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           }
           if (!tok_is_punc(p, '=')) return false;
           if (!lb_flush_to(p, exp_start)) return false;
+          if (is_ns_const) {
+            if (!lb_puts(p, "const ") || !lb_append(p, source + var_s, var_l) || !lb_puts(p, " = ")) return false;
+          }
           if (!lb_append(p, source + cur_ns->name_start, cur_ns->name_len) ||
               !lb_puts(p, ".") || !lb_append(p, source + var_s, var_l) || !lb_puts(p, " ")) {
             return false;
@@ -4221,9 +4277,21 @@ normal_tok:
             if (p->tok.had_nl) return false;
             bool unambiguous = (paren_depth == 0 || !memchr(source + m.tok.start, ',', p->prev_end - m.tok.start));
             if (!unambiguous && tok_is_punc(p, '(')) {
-              /* `new Map<K, V>()` / `f<K, V>()` with empty `()` can never be `f(a < b, c > (d))` */
+              /* `new Map<K, V>()` / `f<K, V>()` with empty `()`, OR callback arrow `callback<A, B>((x) => ...)` */
               fs_mark_t m_empty = save_mark(p);
-              if (next_tok(p) && tok_is_punc(p, ')')) unambiguous = true;
+              if (next_tok(p)) {
+                if (tok_is_punc(p, ')')) {
+                  unambiguous = true;
+                } else {
+                  uint32_t steps = 0, ad = 1;
+                  while (steps++ < 32 && ad > 0 && p->tok.kind != TOK_EOF) {
+                    if (p->tok.kind == TOK_ARROW) { unambiguous = true; break; }
+                    if (tok_is_punc(p, '(')) ad++;
+                    else if (tok_is_punc(p, ')')) ad--;
+                    if (!next_tok(p)) break;
+                  }
+                }
+              }
               restore_mark(p, m_empty);
             }
             if (unambiguous) {
@@ -4232,11 +4300,18 @@ normal_tok:
             }
             return false;
           }
-          /* TS 4.7+ instantiation expression `expr<T>` followed by a non-operand token (`,` `)` `]` `}` `;` `.` EOF) */
+          /* TS 4.7+ instantiation expression `expr<T>` followed by a non-operand token (`,` `)` `]` `}` `;` `.` EOF or ASI stmt start) */
+          const bool inst_asi_stmt = (p->tok.had_nl && p->tok.kind == TOK_ID && p->tok.kw != KW_IN &&
+                                      p->tok.kw != KW_INSTANCEOF && p->tok.kw != KW_AS && p->tok.kw != KW_SATISFIES);
           if (tok_is_punc(p, ',') || tok_is_punc(p, ')') || tok_is_punc(p, ']') ||
               tok_is_punc(p, '}') || tok_is_punc(p, ';') || tok_is_punc(p, '.') ||
-              p->tok.kind == TOK_EOF) {
+              p->tok.kind == TOK_EOF || inst_asi_stmt) {
             blank_span(p, m.tok.start, p->prev_end, false);
+            if (inst_asi_stmt) {
+              stmt_start = true;
+              prev_kind = TOK_PUNC;
+              prev_ch = ';';
+            }
             continue;
           }
         }

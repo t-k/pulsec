@@ -508,10 +508,92 @@ struct LowerBufGuard {
   ~LowerBufGuard() { std::free(lb.data); std::free(lb.runs); }
 };
 
+static bool valid_leading_triple_slash(const uint8_t *text, size_t len) {
+  size_t i = 0;
+  while (i < len) {
+    while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+    if (i >= len) break;
+    if (i + 1 < len && text[i] == '/' && text[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < len && !(text[i] == '*' && text[i + 1] == '/')) {
+        if (i + 2 < len && text[i] == '/' && text[i + 1] == '/' && text[i + 2] == '/') return false;
+        i++;
+      }
+      if (i + 1 >= len) return false;
+      i += 2;
+      continue;
+    }
+    if (i + 1 < len && text[i] == '/' && text[i + 1] == '/') {
+      const size_t line_start = i;
+      size_t line_end = i + 2;
+      while (line_end < len && text[line_end] != '\n' && text[line_end] != '\r') line_end++;
+      if (line_start + 2 < line_end && text[line_start + 2] == '/') {
+        /* Four or more slashes (`//// ...`): decline so tests like `//// <reference ... />` follow Pulse */
+        if (line_start + 3 < line_end && text[line_start + 3] == '/') return false;
+        size_t p = line_start + 3;
+        while (p < line_end && (text[p] == ' ' || text[p] == '\t')) p++;
+        if (p < line_end && text[p] == '<') {
+          p++;
+          if (p + 9 > line_end || std::memcmp(text + p, "reference", 9) != 0) return false;
+          p += 9;
+          if (p >= line_end || (text[p] != ' ' && text[p] != '\t')) return false;
+          bool has_target = false;
+          bool has_preserve = false;
+          while (p < line_end) {
+            while (p < line_end && (text[p] == ' ' || text[p] == '\t')) p++;
+            if (p + 1 < line_end && text[p] == '/' && text[p + 1] == '>') {
+              p += 2;
+              break;
+            }
+            const size_t ks = p;
+            while (p < line_end && ((text[p] >= 'a' && text[p] <= 'z') || text[p] == '-')) p++;
+            const size_t kl = p - ks;
+            while (p < line_end && (text[p] == ' ' || text[p] == '\t')) p++;
+            if (p >= line_end || text[p] != '=') return false;
+            p++;
+            while (p < line_end && (text[p] == ' ' || text[p] == '\t')) p++;
+            if (p >= line_end || (text[p] != '"' && text[p] != '\'')) return false;
+            const uint8_t q = text[p++];
+            const size_t vs = p;
+            while (p < line_end && text[p] != q) p++;
+            if (p >= line_end) return false;
+            const size_t vl = p - vs;
+            p++;
+            if ((kl == 4 && std::memcmp(text + ks, "path", 4) == 0) ||
+                (kl == 5 && std::memcmp(text + ks, "types", 5) == 0) ||
+                (kl == 3 && std::memcmp(text + ks, "lib", 3) == 0)) {
+              if (has_target || vl == 0) return false;
+              has_target = true;
+            } else if (kl == 8 && std::memcmp(text + ks, "preserve", 8) == 0) {
+              if (has_preserve) return false;
+              if (!((vl == 4 && std::memcmp(text + vs, "true", 4) == 0) ||
+                    (vl == 5 && std::memcmp(text + vs, "false", 5) == 0))) return false;
+              has_preserve = true;
+            } else {
+              return false;
+            }
+          }
+          if (!has_target) return false;
+          while (p < line_end && (text[p] == ' ' || text[p] == '\t')) p++;
+          if (p != line_end) return false;
+        }
+      } else {
+        /* Plain `//` comment: decline if it contains `///` inside */
+        if (contains(text + line_start + 2, line_end - (line_start + 2), "///")) return false;
+      }
+      i = line_end;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& args, bool mapped, bool esm, bool jsx,
                                   size_t min_size, size_t max_size)
 {
-  if (args.Length() != 1) return;
+  if (args.Length() < 1 || args.Length() > 2) return;
+  if (args.Length() == 2 && args[1]->IsTrue()) min_size = 1024;
   v8::Isolate *isolate = args.GetIsolate();
   static thread_local std::vector<uint8_t> in_buf;
   static thread_local std::vector<char> out_buf;
@@ -611,7 +693,7 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
     bool certain = true;
     first_at = trivia_end(text, size, 0, &certain);
     if (!certain || first_at >= size) return;
-    if (first_at >= 3 && contains(text, first_at, "///")) return;
+    if (first_at >= 3 && contains(text, first_at, "///") && !valid_leading_triple_slash(text, first_at)) return;
   }
 
   if (out_buf.size() < size + 16) out_buf.resize(size + 16 < 65536 ? 65536 : size + 16);
