@@ -1708,9 +1708,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
   /* Safe dead-branch elimination for `if (false) { ... }` and single-stmt brace stripping */
   if (do_syntax) {
     for (uint32_t i = 0; i + 4U < n; i++) {
-      if (toks[i].flags & MTF_SKIP) continue;
-      if (toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) &&
-          tok_eq(src, &toks[i], "if", 2U) &&
+      if (toks[i].kind != MT_IDENT || (toks[i].flags & (MTF_SKIP | MTF_PROP_ACCESS))) continue;
+      uint32_t tlen = toks[i].len;
+      if (tlen != 2U && tlen != 3U && tlen != 5U) continue;
+      uint8_t c0 = src[toks[i].start];
+      if (tlen == 2U && c0 == 'i' && src[toks[i].start + 1U] == 'f' &&
           is_punct_ch(src, &toks[i + 1U], '(') &&
           toks[i + 2U].kind == MT_IDENT &&
           is_punct_ch(src, &toks[i + 3U], ')') &&
@@ -1741,8 +1743,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         }
       }
       /* Inline single-use `const/let x = <expr>; return x` -> `return <expr>` */
-      if (sc && toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) &&
-          (tok_eq(src, &toks[i], "const", 5U) || tok_eq(src, &toks[i], "let", 3U)) &&
+      if (sc && ((tlen == 5U && c0 == 'c' && memcmp(src + toks[i].start, "const", 5U) == 0) ||
+                 (tlen == 3U && c0 == 'l' && memcmp(src + toks[i].start, "let", 3U) == 0)) &&
           i + 4U < n && toks[i + 1U].kind == MT_IDENT && toks[i + 1U].sym_id >= 0 &&
           is_punct_ch(src, &toks[i + 2U], '=')) {
         uint32_t pi = prev_code_idx(toks, i);
@@ -1798,9 +1800,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
       /* Strip `{ ... }` around safe short single statements in `if (...) { stmt }` / `for (...) { stmt }` / `while (...) { stmt }`
        * Bounded lookahead (<= 32 tokens) keeps this strictly O(1) per branch so large blocks are never rescanned. */
-      if (toks[i].kind == MT_IDENT && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
-          (tok_eq(src, &toks[i], "if", 2U) || tok_eq(src, &toks[i], "for", 3U) ||
-           (tok_eq(src, &toks[i], "while", 5U) && (prev_code_idx(toks, i) == UINT32_MAX || !is_punct_ch(src, &toks[prev_code_idx(toks, i)], '}')))) &&
+      if (!(toks[i].flags & MTF_OBJ_KEY) &&
+          ((tlen == 2U && c0 == 'i' && src[toks[i].start + 1U] == 'f') ||
+           (tlen == 3U && c0 == 'f' && memcmp(src + toks[i].start, "for", 3U) == 0) ||
+           (tlen == 5U && c0 == 'w' && memcmp(src + toks[i].start, "while", 5U) == 0 &&
+            (prev_code_idx(toks, i) == UINT32_MAX || !is_punct_ch(src, &toks[prev_code_idx(toks, i)], '}')))) &&
           is_punct_ch(src, &toks[i + 1U], '(')) {
         uint32_t pi = prev_code_idx(toks, i);
         bool in_obj_or_class_method = false;
