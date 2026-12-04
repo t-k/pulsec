@@ -1860,3 +1860,491 @@ test('ESM semantics Sol R3: re-export from eager TLA dep shared with lazy import
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics P1: static sibling TLA gate release, promoted TLA const immutability, and multi-declarator let live binding', async () => {
+  const dir = makeTmpDir('pulsec-esm-p1-static-tla-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: static-only sibling TLA (`a.mjs` awaits `gate`, `b.mjs` calls `release()`)
+      'src/gate.mjs': 'export let release;\nexport const gate = new Promise(r => { release = r; });\n',
+      'src/a.mjs': 'import { gate } from "./gate.mjs";\nawait gate;\nexport const a = 41;\n',
+      'src/b.mjs': 'import { release } from "./gate.mjs";\nrelease();\nexport const b = 1;\n',
+      'src/entry1.mjs': 'import { a } from "./a.mjs";\nimport { b } from "./b.mjs";\nexport const sum = a + b;\n',
+      // Case 2: promoted TLA `const` must stay immutable (throws TypeError on reassignment)
+      'src/dep2.mjs': [
+        'await 0;',
+        'export const x = 1;',
+        'export function mutate() {',
+        '  try { x = 2; } catch (err) { return err.name; }',
+        '  return x;',
+        '}',
+      ].join('\n') + '\n',
+      'src/lazy2.mjs': 'import { x } from "./dep2.mjs";\nexport const result = x;\n',
+      'src/entry2.mjs': 'export { x, mutate } from "./dep2.mjs";\nexport const load = () => import("./lazy2.mjs");\n',
+      // Case 3: promoted TLA multi-declarator `export let x = 1, y = 2` keeps live bindings
+      'src/dep3.mjs': 'await 0;\nexport let x = 1, y = 2;\nexport function inc() { x++; y += 10; }\n',
+      'src/lazy3.mjs': 'import { x, y } from "./dep3.mjs";\nexport function read() { return [x, y]; }\n',
+      'src/entry3.mjs': 'export { x, y, inc } from "./dep3.mjs";\nexport const load = () => import("./lazy3.mjs");\n',
+    });
+
+    const withTimeout = (promise, ms, label) => {
+      let timer;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms: ${label}`)), ms);
+          timer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
+
+    // Case 1
+    const native1 = await withTimeout(import(pathToFileURL(path.join(dir, 'src/entry1.mjs')).href), 3000, 'Case 1 native');
+    assert.equal(native1.sum, 42);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/entry1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `entry1-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `Case 1 minify=${minify}`);
+      assert.equal(mod.sum, 42, `Case 1 failed minify=${minify}`);
+    }
+
+    // Case 2
+    const native2 = await import(pathToFileURL(path.join(dir, 'src/entry2.mjs')).href);
+    const native2Lazy = await native2.load();
+    assert.deepEqual([native2.mutate(), native2.x, native2Lazy.result], ['TypeError', 1, 1]);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/entry2.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `entry2-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      const lazy = await mod.load();
+      assert.deepEqual([mod.mutate(), mod.x, lazy.result], ['TypeError', 1, 1], `Case 2 failed minify=${minify}`);
+    }
+
+    // Case 3
+    const native3 = await import(pathToFileURL(path.join(dir, 'src/entry3.mjs')).href);
+    const native3Lazy = await native3.load();
+    assert.deepEqual([native3.x, native3.y, ...native3Lazy.read()], [1, 2, 1, 2]);
+    native3.inc();
+    assert.deepEqual([native3.x, native3.y, ...native3Lazy.read()], [2, 12, 2, 12]);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/entry3.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `entry3-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      const lazy = await mod.load();
+      assert.deepEqual([mod.x, mod.y, ...lazy.read()], [1, 2, 1, 2], `Case 3 init failed minify=${minify}`);
+      mod.inc();
+      assert.deepEqual([mod.x, mod.y, ...lazy.read()], [2, 12, 2, 12], `Case 3 live failed minify=${minify}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol static-TLA R1: pre-await order, sync throw short-circuit, cyclic order, external-import sibling gate, let TDZ, destructuring live binding', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-static-tla-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Pre-await side-effect order: a:start -> b -> a:end
+      'src/o_a.mjs': 'globalThis.__tlaLog.push("a:start"); await 0; globalThis.__tlaLog.push("a:end"); export const a = 1;\n',
+      'src/o_b.mjs': 'globalThis.__tlaLog.push("b"); export const b = 2;\n',
+      'src/o_entry.mjs': 'import { a } from "./o_a.mjs"; import { b } from "./o_b.mjs"; export const out = a + b;\n',
+      // 2. Sync throw short-circuit: a throws -> neither b nor c executes
+      'src/t_a.mjs': 'globalThis.__tlaLog.push("a"); throw new Error("sync-boom");\n',
+      'src/t_b.mjs': 'globalThis.__tlaLog.push("b"); export const b = 1;\n',
+      'src/t_c.mjs': 'globalThis.__tlaLog.push("c"); await 0; export const c = 2;\n',
+      'src/t_entry.mjs': 'import "./t_a.mjs"; import { b } from "./t_b.mjs"; import { c } from "./t_c.mjs"; export const out = b + c;\n',
+      // 3. Cyclic order: entry -> a (TLA) -> b -> a => b -> a
+      'src/c_a.mjs': 'import "./c_b.mjs"; globalThis.__tlaLog.push("a"); await 0; export const a = 1;\n',
+      'src/c_b.mjs': 'import "./c_a.mjs"; globalThis.__tlaLog.push("b"); export const b = 2;\n',
+      'src/c_entry.mjs': 'import { a } from "./c_a.mjs"; export const out = a;\n',
+      // 4. External-import sibling releases gate
+      'src/g_gate.mjs': 'export let release; export const gate = new Promise(r => { release = r; });\n',
+      'src/g_a.mjs': 'import { gate } from "./g_gate.mjs"; await gate; export const a = 40;\n',
+      'src/g_b.mjs': 'import path from "node:path"; import { release } from "./g_gate.mjs"; release(); export const b = path.sep ? 2 : 0;\n',
+      'src/g_entry.mjs': 'import { a } from "./g_a.mjs"; import { b } from "./g_b.mjs"; export const out = a + b;\n',
+      // 5. Self-referencing `export let x = x` keeps TDZ ReferenceError
+      'src/tdz_dep.mjs': 'await 0; export let x = x;\n',
+      'src/tdz_entry.mjs': 'export { x } from "./tdz_dep.mjs";\n',
+      // 6. Destructuring `export let [x] = [1]` keeps live binding
+      'src/ds_dep.mjs': 'await 0; export let [x] = [1]; export function inc() { x++; }\n',
+      'src/ds_entry.mjs': 'export { x, inc } from "./ds_dep.mjs";\n',
+    });
+
+    // 1. Pre-await order
+    globalThis.__tlaLog = [];
+    await import(pathToFileURL(path.join(dir, 'src/o_entry.mjs')).href);
+    assert.deepEqual(globalThis.__tlaLog, ['a:start', 'b', 'a:end']);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/o_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+      const outFile = path.join(dir, `o-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      globalThis.__tlaLog = [];
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.equal(mod.out, 3);
+      assert.deepEqual(globalThis.__tlaLog, ['a:start', 'b', 'a:end'], `order failed minify=${minify}`);
+    }
+
+    // 2. Sync throw short-circuit
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/t_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+      const outFile = path.join(dir, `t-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      globalThis.__tlaLog = [];
+      await assert.rejects(() => import(pathToFileURL(outFile).href), /sync-boom/);
+      assert.deepEqual(globalThis.__tlaLog, ['a'], `sync throw leaked side effects minify=${minify}`);
+    }
+
+    // 3. Cyclic order
+    globalThis.__tlaLog = [];
+    await import(pathToFileURL(path.join(dir, 'src/c_entry.mjs')).href);
+    assert.deepEqual(globalThis.__tlaLog, ['b', 'a']);
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/c_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+      const outFile = path.join(dir, `c-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      globalThis.__tlaLog = [];
+      await import(pathToFileURL(outFile).href);
+      assert.deepEqual(globalThis.__tlaLog, ['b', 'a'], `cyclic order failed minify=${minify}`);
+    }
+
+    // 4. External-import sibling releases gate
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/g_entry.mjs', cwd: dir, format: 'esm', splitting: false, external: ['node:path'], treeshake: true, minify });
+      const outFile = path.join(dir, `g-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.equal(mod.out, 42, `external-import sibling gate failed minify=${minify}`);
+    }
+
+    // 5. Self-referencing `export let x = x` throws ReferenceError
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/tdz_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+      const outFile = path.join(dir, `tdz-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      await assert.rejects(() => import(pathToFileURL(outFile).href), ReferenceError);
+    }
+
+    // 6. Destructuring `export let [x] = [1]` keeps live binding
+    for (const minify of [false, true]) {
+      const res = bundle({ entry: 'src/ds_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+      const outFile = path.join(dir, `ds-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.equal(mod.x, 1, `destruct init failed minify=${minify}`);
+      mod.inc();
+      assert.equal(mod.x, 2, `destruct live binding failed minify=${minify}`);
+    }
+  } finally {
+    delete globalThis.__tlaLog;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol static-TLA R2: CJS dep init before eval, comment bracket, named import call this===undefined, top-level arguments, cross-stmt TDZ, multi-decl ref live binding', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-static-tla-r2-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Static TLA + CJS dep
+      'src/r2_lib.cjs': 'module.exports = { v: 2 };\n',
+      'src/r2_a.mjs': 'globalThis.__r2Log.push("a:start"); await 0; globalThis.__r2Log.push("a:end"); export const a = 40;\n',
+      'src/r2_b.mjs': 'import lib from "./r2_lib.cjs"; globalThis.__r2Log.push("b"); export const b = lib.v;\n',
+      'src/r2_e1.mjs': 'import { a } from "./r2_a.mjs"; import { b } from "./r2_b.mjs"; export const out = a + b;\n',
+      // 2. Comment containing `[` in hoisted `export let /* [ */ x = 1;`
+      'src/r2_cm_dep.mjs': 'await 0; export let /* [ */ x = 1; export function inc() { x++; }\n',
+      'src/r2_e2.mjs': 'export { x, inc } from "./r2_cm_dep.mjs";\n',
+      // 3. Named import call preserves `this === undefined`
+      'src/r2_this_dep.mjs': 'await 0; export function checkThis() { return this === undefined; }\n',
+      'src/r2_e3.mjs': 'import { checkThis } from "./r2_this_dep.mjs"; export const ok = checkThis();\n',
+      // 4. Top-level `typeof arguments === "undefined"` inside promoted TLA module (while inner function keeps `arguments`)
+      'src/r2_args_dep.mjs': 'await 0; export const top = typeof arguments; export const arrow = (() => typeof arguments)(); export function inner(a, b) { return arguments.length; }\n',
+      'src/r2_e4.mjs': 'import { top, arrow, inner } from "./r2_args_dep.mjs"; export const out = [top, arrow, inner(1, 2)];\n',
+      // 5. Cross-statement TDZ `await 0; void x; export let x = 1;` throws ReferenceError
+      'src/r2_tdz_dep.mjs': 'await 0; void x; export let x = 1;\n',
+      'src/r2_e5.mjs': 'export { x } from "./r2_tdz_dep.mjs";\n',
+      // 6. Multi-declarator reference `export let x = 1, y = x;` keeps live binding on `x`
+      'src/r2_md_dep.mjs': 'await 0; export let x = 1, y = x; export function inc() { x++; }\n',
+      'src/r2_e6.mjs': 'export { x, y, inc } from "./r2_md_dep.mjs";\n',
+    });
+
+    for (const minify of [false, true]) {
+      // 1. Static TLA + CJS dep
+      {
+        const res = bundle({ entry: 'src/r2_e1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `e1-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        globalThis.__r2Log = [];
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(mod.out, 42, `R2#1 value failed minify=${minify}`);
+        assert.deepEqual(globalThis.__r2Log, ['a:start', 'b', 'a:end'], `R2#1 order failed minify=${minify}`);
+      }
+      // 2. Comment containing `[`
+      {
+        const res = bundle({ entry: 'src/r2_e2.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `e2-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(mod.x, 1);
+        mod.inc();
+        assert.equal(mod.x, 2, `R2#2 failed minify=${minify}`);
+      }
+      // 3. Named import call `this === undefined`
+      {
+        const res = bundle({ entry: 'src/r2_e3.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `e3-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(mod.ok, true, `R2#3 this===undefined failed minify=${minify}`);
+      }
+      // 4. Top-level `typeof arguments === "undefined"`
+      {
+        const res = bundle({ entry: 'src/r2_e4.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `e4-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(mod.out, ['undefined', 'undefined', 2], `R2#4 arguments failed minify=${minify}`);
+      }
+      // 5. Cross-statement TDZ
+      {
+        const res = bundle({ entry: 'src/r2_e5.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `e5-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        await assert.rejects(() => import(pathToFileURL(outFile).href), ReferenceError);
+      }
+      // 6. Multi-declarator reference `export let x = 1, y = x;`
+      {
+        const res = bundle({ entry: 'src/r2_e6.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `e6-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual([mod.x, mod.y], [1, 1]);
+        mod.inc();
+        assert.deepEqual([mod.x, mod.y], [2, 1], `R2#6 live binding failed minify=${minify}`);
+      }
+    }
+  } finally {
+    delete globalThis.__r2Log;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol static-TLA R3: entry-cycle gate, fn/cyclic let TDZ, reassigned re-exported fn, parenthesized/comment/optional call this, method/regex/template arguments', async () => {
+  const withTimeout = (promise, ms, label) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms: ${label}`)), ms);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const dir = makeTmpDir('pulsec-esm-sol-static-tla-r3-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Entry-involving cycle + static TLA gate release
+      'src/r3_gate.mjs': 'export let release; export const gate = new Promise(r => { release = r; });\n',
+      'src/r3_tla.mjs': 'import { gate } from "./r3_gate.mjs"; await gate; export const v = 40;\n',
+      'src/r3_a.mjs': 'import { release } from "./r3_gate.mjs"; import { base } from "./r3_e1.mjs"; release(); export const a = base();\n',
+      'src/r3_e1.mjs': 'import { v } from "./r3_tla.mjs"; import { a } from "./r3_a.mjs"; export function base() { return 2; } export const out = v + a;\n',
+      // 2a. Hoisted let read via earlier function call before init -> ReferenceError
+      'src/r3_tdz_fn_dep.mjs': 'await 0; export function readX() { return x; } export const before = readX(); export let x = 1;\n',
+      'src/r3_e2a.mjs': 'export { x, before } from "./r3_tdz_fn_dep.mjs";\n',
+      // 2b. Cyclic module reading `typeof x` before `export let x = 1` -> ReferenceError
+      'src/r3_cyc_a.mjs': 'await 0; import { t } from "./r3_cyc_b.mjs"; export let x = 1; export const out = t;\n',
+      'src/r3_cyc_b.mjs': 'import { x } from "./r3_cyc_a.mjs"; export const t = typeof x;\n',
+      'src/r3_e2b.mjs': 'export { x, out } from "./r3_cyc_a.mjs";\n',
+      // 3. Reassigned re-exported function from promoted TLA dep
+      'src/r3_fn_dep.mjs': 'await 0; export function f() { return 1; } export function change() { f = () => 2; }\n',
+      'src/r3_e3.mjs': 'export { f, change } from "./r3_fn_dep.mjs";\n',
+      // 4. Parenthesized, comment-separated, and spaced optional calls keep `this === undefined`
+      'src/r3_this_dep.mjs': 'await 0; export function check() { return this === undefined; }\n',
+      'src/r3_e4.mjs': 'import { check } from "./r3_this_dep.mjs"; export const out = [(check)(), check /* c */ (), check?. ()];\n',
+      // 5. Method `arguments`, regex `/arguments/`, and template `${typeof arguments}`
+      'src/r3_args_dep.mjs': [
+        'await 0;',
+        'const obj = { m(a, b) { return arguments.length; } };',
+        'class C { m(a, b, c) { return arguments.length; } }',
+        'export const out = [obj.m(1, 2), new C().m(1, 2, 3), /arguments/.test("arguments"), `${typeof arguments}`];',
+      ].join('\n') + '\n',
+      'src/r3_e5.mjs': 'import { out } from "./r3_args_dep.mjs"; export { out };\n',
+    });
+
+    // Compare against native Node.js ESM
+    const nat1 = await withTimeout(import(pathToFileURL(path.join(dir, 'src/r3_e1.mjs')).href), 3000, 'R3#1 native');
+    assert.equal(nat1.out, 42);
+    await assert.rejects(() => import(pathToFileURL(path.join(dir, 'src/r3_e2a.mjs')).href), ReferenceError);
+    await assert.rejects(() => import(pathToFileURL(path.join(dir, 'src/r3_e2b.mjs')).href), ReferenceError);
+    const nat3 = await import(pathToFileURL(path.join(dir, 'src/r3_e3.mjs')).href);
+    assert.equal(nat3.f(), 1);
+    nat3.change();
+    assert.equal(nat3.f(), 2);
+    const nat4 = await import(pathToFileURL(path.join(dir, 'src/r3_e4.mjs')).href);
+    assert.deepEqual(nat4.out, [true, true, true]);
+    const nat5 = await import(pathToFileURL(path.join(dir, 'src/r3_e5.mjs')).href);
+    assert.deepEqual(nat5.out, [2, 3, true, 'undefined']);
+
+    for (const minify of [false, true]) {
+      // 1. Entry-involving cycle + static TLA gate
+      {
+        const res = bundle({ entry: 'src/r3_e1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r3_e1-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#1 minify=${minify}`);
+        assert.equal(mod.out, 42, `R3#1 entry-cycle gate failed minify=${minify}`);
+      }
+      // 2a. Function-mediated TDZ
+      {
+        const res = bundle({ entry: 'src/r3_e2a.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `r3_e2a-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        await assert.rejects(() => withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#2a minify=${minify}`), ReferenceError);
+      }
+      // 2b. Cyclic typeof TDZ
+      {
+        const res = bundle({ entry: 'src/r3_e2b.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `r3_e2b-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        await assert.rejects(() => withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#2b minify=${minify}`), ReferenceError);
+      }
+      // 3. Reassigned re-exported function
+      {
+        const res = bundle({ entry: 'src/r3_e3.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r3_e3-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#3 minify=${minify}`);
+        assert.equal(mod.f(), 1, `R3#3 init failed minify=${minify}`);
+        mod.change();
+        assert.equal(mod.f(), 2, `R3#3 live reassigned fn failed minify=${minify}`);
+      }
+      // 4. Parenthesized / comment / spaced optional calls
+      {
+        const res = bundle({ entry: 'src/r3_e4.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r3_e4-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#4 minify=${minify}`);
+        assert.deepEqual(mod.out, [true, true, true], `R3#4 call forms failed minify=${minify}`);
+      }
+      // 5. Method / regex / template arguments
+      {
+        const res = bundle({ entry: 'src/r3_e5.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r3_e5-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R3#5 minify=${minify}`);
+        assert.deepEqual(mod.out, [2, 3, true, 'undefined'], `R3#5 arguments failed minify=${minify}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol static-TLA R4: CJS sibling gate release, cyclic let live re-export, init indirect TDZ, method-named/default-param/if-regex arguments, __hfn_0 user collision', async () => {
+  const withTimeout = (promise, ms, label) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms: ${label}`)), ms);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const dir = makeTmpDir('pulsec-esm-sol-static-tla-r4-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. CJS sibling releases TLA gate
+      'src/r4_a.mjs': 'await new Promise(r => { globalThis.__r4Release = r; }); export const a = 40;\n',
+      'src/r4_b.cjs': 'globalThis.__r4Release?.(); module.exports = { b: 2 };\n',
+      'src/r4_e1.mjs': 'import { a } from "./r4_a.mjs"; import b from "./r4_b.cjs"; export const out = a + b.b;\n',
+      // 2. Cyclic `export let x = 1` keeps live re-export on mutation
+      'src/r4_ca.mjs': 'await 0; import { ping } from "./r4_cb.mjs"; export let x = 1; export function change() { x++; } export const p = ping();\n',
+      'src/r4_cb.mjs': 'import { change } from "./r4_ca.mjs"; export function ping() { return typeof change; }\n',
+      'src/r4_e2.mjs': 'export { x, change, p } from "./r4_ca.mjs";\n',
+      // 3. `let` initializer calling function reading `x` throws ReferenceError
+      'src/r4_init_tdz.mjs': 'await 0; function get() { return x; } export let x = [0].map(get);\n',
+      'src/r4_e3.mjs': 'export { x } from "./r4_init_tdz.mjs";\n',
+      // 4. `arguments` as method name, in function default param, and in regex after `if (true)`
+      'src/r4_args.mjs': [
+        'await 0;',
+        'const m = ({ arguments() { return arguments.length; } }).arguments(1);',
+        'function f(x = arguments.length) { return x; }',
+        'let re = false;',
+        'if (true) /arguments/.test("arguments") && (re = true);',
+        'export const out = [m, f(), f(9), re];',
+      ].join('\n') + '\n',
+      'src/r4_e4.mjs': 'import { out } from "./r4_args.mjs"; export { out };\n',
+      // 5. User declaration named `__hfn_0` does not collide with hoisted exported function
+      'src/r4_hfn.mjs': 'await 0; export function f() { return __hfn_0; } const __hfn_0 = 42;\n',
+      'src/r4_e5.mjs': 'export { f } from "./r4_hfn.mjs";\n',
+    });
+
+    // Compare against native Node.js ESM
+    const nat1 = await withTimeout(import(pathToFileURL(path.join(dir, 'src/r4_e1.mjs')).href), 3000, 'R4#1 native');
+    assert.equal(nat1.out, 42);
+    const nat2 = await import(pathToFileURL(path.join(dir, 'src/r4_e2.mjs')).href);
+    assert.equal(nat2.x, 1);
+    nat2.change();
+    assert.equal(nat2.x, 2);
+    await assert.rejects(() => import(pathToFileURL(path.join(dir, 'src/r4_e3.mjs')).href), ReferenceError);
+    const nat4 = await import(pathToFileURL(path.join(dir, 'src/r4_e4.mjs')).href);
+    assert.deepEqual(nat4.out, [1, 0, 9, true]);
+    const nat5 = await import(pathToFileURL(path.join(dir, 'src/r4_e5.mjs')).href);
+    assert.equal(nat5.f(), 42);
+
+    for (const minify of [false, true]) {
+      // 1. CJS sibling releases TLA gate
+      {
+        delete globalThis.__r4Release;
+        const res = bundle({ entry: 'src/r4_e1.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `r4_e1-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R4#1 minify=${minify}`);
+        assert.equal(mod.out, 42, `R4#1 CJS sibling gate failed minify=${minify}`);
+      }
+      // 2. Cyclic `export let` live re-export
+      {
+        const res = bundle({ entry: 'src/r4_e2.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r4_e2-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R4#2 minify=${minify}`);
+        assert.equal(mod.x, 1, `R4#2 init failed minify=${minify}`);
+        mod.change();
+        assert.equal(mod.x, 2, `R4#2 cyclic live binding failed minify=${minify}`);
+      }
+      // 3. Initializer indirect TDZ
+      {
+        const res = bundle({ entry: 'src/r4_e3.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `r4_e3-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        await assert.rejects(() => withTimeout(import(pathToFileURL(outFile).href), 3000, `R4#3 minify=${minify}`), ReferenceError);
+      }
+      // 4. `arguments` method name, default param, if-regex
+      {
+        const res = bundle({ entry: 'src/r4_e4.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `r4_e4-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R4#4 minify=${minify}`);
+        assert.deepEqual(mod.out, [1, 0, 9, true], `R4#4 arguments failed minify=${minify}`);
+      }
+      // 5. User `__hfn_0` collision
+      {
+        const res = bundle({ entry: 'src/r4_e5.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: false, minify });
+        const outFile = path.join(dir, `r4_e5-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await withTimeout(import(pathToFileURL(outFile).href), 3000, `R4#5 minify=${minify}`);
+        assert.equal(mod.f(), 42, `R4#5 __hfn_0 collision failed minify=${minify}`);
+      }
+    }
+  } finally {
+    delete globalThis.__r4Release;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

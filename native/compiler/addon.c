@@ -2637,49 +2637,58 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
   const uint8_t *src = NULL;
   uint8_t *owned_src = NULL;
   size_t src_len = 0;
-  bool is_buf = false;
-  if (napi_is_buffer(env, argv[0], &is_buf) == napi_ok && is_buf) {
-    void *data = NULL;
-    if (napi_get_buffer_info(env, argv[0], &data, &src_len) != napi_ok) {
-      for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
-      free(def_bufs);
-      free(defs);
-      napi_throw_error(env, NULL, "Failed to read Buffer");
-      return NULL;
-    }
-    src = (const uint8_t *)data;
-  } else {
-    bool is_ta = false;
-    if (napi_is_typedarray(env, argv[0], &is_ta) == napi_ok && is_ta) {
-      napi_typedarray_type tat;
+  napi_valuetype arg0_vt = napi_undefined;
+  if (napi_typeof(env, argv[0], &arg0_vt) != napi_ok) {
+    for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+    free(def_bufs);
+    free(defs);
+    napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+    return NULL;
+  }
+  if (arg0_vt != napi_string) {
+    bool is_buf = false;
+    if (napi_is_buffer(env, argv[0], &is_buf) == napi_ok && is_buf) {
       void *data = NULL;
-      napi_value ab;
-      size_t byte_off = 0;
-      if (napi_get_typedarray_info(env, argv[0], &tat, &src_len, &data, &ab, &byte_off) != napi_ok ||
-          (tat != napi_uint8_array && tat != napi_uint8_clamped_array)) {
+      if (napi_get_buffer_info(env, argv[0], &data, &src_len) != napi_ok) {
         for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
         free(def_bufs);
         free(defs);
-        napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+        napi_throw_error(env, NULL, "Failed to read Buffer");
         return NULL;
       }
       src = (const uint8_t *)data;
     } else {
-      napi_valuetype svt = napi_undefined;
-      if (napi_typeof(env, argv[0], &svt) != napi_ok || svt != napi_string) {
+      bool is_ta = false;
+      if (napi_is_typedarray(env, argv[0], &is_ta) == napi_ok && is_ta) {
+        napi_typedarray_type tat;
+        void *data = NULL;
+        napi_value ab;
+        size_t byte_off = 0;
+        if (napi_get_typedarray_info(env, argv[0], &tat, &src_len, &data, &ab, &byte_off) != napi_ok ||
+            (tat != napi_uint8_array && tat != napi_uint8_clamped_array)) {
+          for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+          free(def_bufs);
+          free(defs);
+          napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+          return NULL;
+        }
+        src = (const uint8_t *)data;
+      } else {
         for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
         free(def_bufs);
         free(defs);
         napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
         return NULL;
       }
+    }
+  } else {
       void *raw_state = NULL;
       addon_state *state = NULL;
       if (napi_get_instance_data(env, &raw_state) == napi_ok) state = (addon_state *)raw_state;
       if (state) {
         if (state->utf8_cap == 0) {
-          state->utf8_buf = (uint8_t *)malloc(65536U);
-          if (state->utf8_buf) state->utf8_cap = 65536U;
+          state->utf8_buf = (uint8_t *)malloc(262144U);
+          if (state->utf8_buf) state->utf8_cap = 262144U;
         }
         if (state->utf8_buf && state->utf8_cap >= 8U) {
           size_t copied = 0;
@@ -2769,7 +2778,6 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
         src_len = copied;
       }
     }
-  }
 
   if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
     free(owned_src);

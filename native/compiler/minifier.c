@@ -305,6 +305,16 @@ static inline uint32_t scan_block_comment_end(const uint8_t *src, uint32_t len, 
     uint8_t c = src[pos];
     if (c == '\n' || c == '\r' || is_utf8_ls_ps(src, len, pos)) {
       *had_nl = true;
+      pos++;
+      /* Once a newline is seen inside a block comment, jump directly between `*` bytes via SIMD memchr */
+      while (pos + 1U < len) {
+        const uint8_t *p = (const uint8_t *)memchr(src + pos, '*', len - pos - 1U);
+        if (!p) return len;
+        pos = (uint32_t)(p - src);
+        if (src[pos + 1U] == '/') return pos + 2U;
+        pos++;
+      }
+      return len;
     } else if (c == '*' && src[pos + 1U] == '/') {
       return pos + 2U;
     }
@@ -316,11 +326,14 @@ static inline uint32_t scan_block_comment_end(const uint8_t *src, uint32_t len, 
 static bool is_legal_comment(const uint8_t *src, uint32_t start, uint32_t end) {
   if (end - start < 4U) return false;
   if (src[start + 2U] == '!') return true;
-  for (uint32_t i = start + 2U; i + 8U <= end; i++) {
-    if (src[i] == '@') {
-      if (i + 8U <= end && memcmp(src + i, "@license", 8U) == 0) return true;
-      if (i + 9U <= end && memcmp(src + i, "@preserve", 9U) == 0) return true;
-    }
+  uint32_t i = start + 2U;
+  while (i + 8U <= end) {
+    const uint8_t *p = (const uint8_t *)memchr(src + i, '@', (end - 7U) - i);
+    if (!p) return false;
+    i = (uint32_t)(p - src);
+    if (i + 8U <= end && memcmp(src + i, "@license", 8U) == 0) return true;
+    if (i + 9U <= end && memcmp(src + i, "@preserve", 9U) == 0) return true;
+    i++;
   }
   return false;
 }

@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { compile, compileBatch } from '../src/compiler.mjs';
 import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
 import { minify as pulsecMinify } from '../packages/minifier/src/index.mjs';
@@ -91,6 +92,7 @@ const compileResults = [];
 const dtsResults = [];
 const minifyResults = [];
 const bundleResults = [];
+const bundleSizeResults = [];
 const failedBenchmarks = [];
 
 // ============================================================================
@@ -229,7 +231,7 @@ for (const { suite, entries } of corpus.values()) {
   compileResults.push({
     suite: `${suite.name} (${suite.tag})`,
     id: suite.id,
-    files: `${common.length}/${items.length}`,
+    files: `${common.length}/${items.length} (${formatPct(common.length, items.length)})`,
     sizeKB: +(commonBytes / 1024).toFixed(1),
     nativeHit: `${pulseCount}/${acceptedPulsec} (${formatPct(pulseCount, acceptedPulsec)})`,
     backends,
@@ -338,7 +340,7 @@ for (const { suite, entries } of corpus.values()) {
   dtsResults.push({
     suite: `${suite.name} (${suite.tag})`,
     id: suite.id,
-    files: `${common.length}/${items.length}`,
+    files: `${common.length}/${items.length} (${formatPct(common.length, items.length)})`,
     sizeKB: +(commonBytes / 1024).toFixed(1),
     nativeHit: `${nativeCount}/${acceptedPulsec} (${formatPct(nativeCount, acceptedPulsec)})`,
     backends,
@@ -597,8 +599,9 @@ for (const target of bundleTargets) {
           const m = await measureInterleaved(engines);
           const comps = [m.rolldown, m.esbuild].filter(v => v !== undefined);
           const bestComp = comps.length > 0 ? Math.min(...comps) : null;
+          const suiteTitle = `${target.label} ${bSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`;
           bundleResults.push({
-            suite: `${target.label} ${bSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`,
+            suite: suiteTitle,
             files: bSuite.entries.length,
             sizeKB: +(totalBytes / 1024).toFixed(1),
             pulsecMs: +m.pulsec.toFixed(2),
@@ -606,6 +609,44 @@ for (const target of bundleTargets) {
             esbuildMs: m.esbuild !== undefined ? +m.esbuild.toFixed(2) : null,
             ratioVsBest: bestComp !== null ? +(bestComp / m.pulsec).toFixed(2) : null,
           });
+          /* Measure output bundle sizes (Raw / Gzip / Brotli KB) across ALL emitted chunks in an isolated try/catch */
+          try {
+            const sumKB = (bufs) => +(bufs.reduce((acc, b) => acc + b.byteLength, 0) / 1024).toFixed(2);
+            const sumGzipKB = (bufs) => sumKB(bufs.map(b => gzipSync(b)));
+            const sumBrotliKB = (bufs) => sumKB(bufs.map(b => brotliCompressSync(b)));
+            const pBufs = pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin }).chunks.map(c => Buffer.from(c.code, 'utf8'));
+            let rBufs = null;
+            if (rolldown) {
+              const rb = await rolldown.rolldown({ input: entryAbs, shimMissingExports: target.id === 'rxjs', onwarn: () => {} });
+              const rg = await rb.generate({ format: 'esm', minify: isMin });
+              await rb.close();
+              rBufs = rg.output.filter(o => o.type === 'chunk').map(o => Buffer.from(o.code, 'utf8'));
+            }
+            let eBufs = null;
+            if (esbuild) {
+              const eb = await esbuild.build({ entryPoints: [entryAbs], bundle: true, format: 'esm', minify: isMin, write: false });
+              eBufs = eb.outputFiles.map(f => Buffer.from(f.contents));
+            }
+            bundleSizeResults.push({
+              suite: suiteTitle,
+              pulsecRawKB: sumKB(pBufs),
+              pulsecGzipKB: sumGzipKB(pBufs),
+              pulsecBrotliKB: sumBrotliKB(pBufs),
+              rolldownRawKB: rBufs ? sumKB(rBufs) : null,
+              rolldownGzipKB: rBufs ? sumGzipKB(rBufs) : null,
+              rolldownBrotliKB: rBufs ? sumBrotliKB(rBufs) : null,
+              esbuildRawKB: eBufs ? sumKB(eBufs) : null,
+              esbuildGzipKB: eBufs ? sumGzipKB(eBufs) : null,
+              esbuildBrotliKB: eBufs ? sumBrotliKB(eBufs) : null,
+            });
+          } catch (sizeErr) {
+            failedBenchmarks.push({
+              category: 'bundle-size',
+              suite: suiteTitle,
+              error: sizeErr?.message ?? String(sizeErr),
+            });
+            console.error(`[bundle-size:${target.id} minify=${isMin}] FAILED:`, sizeErr?.message ?? sizeErr);
+          }
         } catch (err) {
           failedBenchmarks.push({
             category: 'bundle',
@@ -635,6 +676,10 @@ if (bundleResults.length > 0) {
   console.log('\n=== Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild) ===');
   console.table(bundleResults);
 }
+if (bundleSizeResults.length > 0) {
+  console.log('\n=== Real-world Bundle Output Sizes (Raw / Gzip / Brotli KB) ===');
+  console.table(bundleSizeResults);
+}
 const allCompared = [
   ...compileResults.filter(r => r.ratioVsBest !== null),
   ...dtsResults.filter(r => r.ratioVsOxc !== null),
@@ -651,8 +696,8 @@ if (failedBenchmarks.length > 0) {
 const mdLines = [
   `## Real-World Codebase Benchmarks (${process.platform} ${process.arch}, Node.js ${process.versions.node}, rounds=${rounds})`,
   '',
-  '### Compile (`compile()` / `compileBatch()`)',
-  '| Suite | Files | Size (KB) | Native Hit | `pulsec` Buf (ms) | `pulsec` Str (ms) | `pulsec` Batch (ms) | `pulsec` (MB/s) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Ratio vs Best | Batch Ratio |',
+  '### Compile (`compile()` / `compileBatch()` — common accepted files vs corpus; Native Hit is of pulsec-accepted files and includes verified Pulse & native C fast-strip)',
+  '| Suite | Common Accepted / Corpus | Size (KB) | pulsec Native Hit (of pulsec Accepted) | `pulsec` Buf (ms) | `pulsec` Str (ms) | `pulsec` Batch (ms) | `pulsec` (MB/s) | `oxc-transform` (ms) | `@swc-next/core` (ms) | Ratio vs Best | Batch Ratio |',
   '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ...compileResults.map(r =>
     `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecMs ?? '-'}** | ${r.pulsecStrMs ?? '-'} | ${r.pulsecBatchMs !== null ? `**${r.pulsecBatchMs}**` : '-'} | ${r.pulsecMBs ?? '-'} | ${r.oxcMs ?? '-'} | ${r.swcNextMs ?? '-'} | ${r.ratioVsBest !== null ? `**${r.ratioVsBest}x**` : '-'} | ${r.batchRatioVsBest !== null ? `**${r.batchRatioVsBest}x**` : '-'} |`,
@@ -663,7 +708,7 @@ const mdLines = [
 if (dtsResults.length > 0) {
   mdLines.push(
     '### `isolatedDeclarations` `.d.ts` Emission (`emitDeclarations`)',
-    '| Suite | Files | Size (KB) | Native Hit | `pulsec` Sync (ms) | `pulsec` Async (ms) | `oxc` Sync (ms) | `oxc` Async (ms) | Ratio vs OXC | Async Ratio vs OXC |',
+    '| Suite | Common Accepted / Corpus | Size (KB) | pulsec Native Hit (of pulsec Accepted) | `pulsec` Sync (ms) | `pulsec` Async (ms) | `oxc` Sync (ms) | `oxc` Async (ms) | Ratio vs OXC | Async Ratio vs OXC |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...dtsResults.map(r =>
       `| ${r.suite} | ${r.files} | ${r.sizeKB} | ${r.nativeHit} | **${r.pulsecSyncMs ?? '-'}** | **${r.pulsecAsyncMs ?? '-'}** | ${r.oxcSyncMs ?? '-'} | ${r.oxcAsyncMs ?? '-'} | ${r.ratioVsOxc !== null ? `**${r.ratioVsOxc}x**` : '-'} | ${r.asyncRatioVsOxc !== null ? `**${r.asyncRatioVsOxc}x**` : '-'} |`,
@@ -696,6 +741,18 @@ if (bundleResults.length > 0) {
   );
 }
 
+if (bundleSizeResults.length > 0) {
+  mdLines.push(
+    '### Real-World Bundle Output Sizes (Raw / Gzip / Brotli KB)',
+    '| Suite | `pulsec` Raw | `pulsec` Gzip | `pulsec` Brotli | `rolldown` Raw | `rolldown` Gzip | `rolldown` Brotli | `esbuild` Raw | `esbuild` Gzip | `esbuild` Brotli |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...bundleSizeResults.map(r =>
+      `| ${r.suite} | ${r.pulsecRawKB} | ${r.pulsecGzipKB} | ${r.pulsecBrotliKB} | ${r.rolldownRawKB ?? '-'} | ${r.rolldownGzipKB ?? '-'} | ${r.rolldownBrotliKB ?? '-'} | ${r.esbuildRawKB ?? '-'} | ${r.esbuildGzipKB ?? '-'} | ${r.esbuildBrotliKB ?? '-'} |`,
+    ),
+    '',
+  );
+}
+
 if (values.summary) {
   appendFileSync(values.summary, mdLines.join('\n') + '\n', 'utf8');
 }
@@ -709,6 +766,7 @@ if (values.json) {
     dts: dtsResults,
     minify: minifyResults,
     bundle: bundleResults,
+    bundleSizes: bundleSizeResults,
     failed: failedBenchmarks,
   }, null, 2) + '\n', 'utf8');
 }
