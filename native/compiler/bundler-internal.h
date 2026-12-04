@@ -175,6 +175,7 @@ typedef struct {
   uint32_t req_idx;        /* index into `reqs[]` */
   bool is_namespace;
   bool is_default;
+  bool ns_direct_only;     /* true when every ref is a direct non-mutating `ns.prop` read to an existing ESM decl */
   /* Linked target (resolved during Stage 2): */
   int32_t origin_mod;      /* defining module index, or -1 if external/CJS */
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */

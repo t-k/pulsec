@@ -455,3 +455,35 @@ test('Sol R4 bundler regressions: shorthand property in method/fn default param,
     }, `minify=${minify}`);
   }
 });
+
+test('Bundle size optimizations: pure async arrow, Symbol/PURE IIFE, and direct non-escaping namespace tree shaking', async () => {
+  const res = bundle({
+    entry: '/app/entry.js',
+    format: 'esm',
+    treeshake: true,
+    minify: true,
+    files: {
+      '/app/lib.js': [
+        'export const USED_SYM = Symbol("used");',
+        'export const UNUSED_SYM = Symbol("unused_marker_xyz");',
+        'export const unusedAsync = async (x) => "unused_async_marker_" + x;',
+        'export const unusedPureIife = /*#__PURE__*/ (() => ({ tag: "unused_iife_marker" }))();',
+        'export const add = (a, b) => a + b;',
+        'export function unusedHelper() { return "unused_ns_export_marker"; }',
+      ].join('\n') + '\n',
+      '/app/entry.js': [
+        'import * as Lib from "./lib.js";',
+        'export const result = Lib.add(20, 22);',
+        'export const symType = typeof Lib.USED_SYM;',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.doesNotMatch(res.code, /unused_marker_xyz/);
+  assert.doesNotMatch(res.code, /unused_async_marker_/);
+  assert.doesNotMatch(res.code, /unused_iife_marker/);
+  assert.doesNotMatch(res.code, /unused_ns_export_marker/);
+  assert.doesNotMatch(res.code, /__esmNS/);
+  const mod = await evalEsm(res.code);
+  assert.equal(mod.result, 42);
+  assert.equal(mod.symType, 'symbol');
+});

@@ -1360,6 +1360,194 @@ static bool ensure_resolved_exports(bnd_graph_t *g, uint32_t mid, uint8_t *star_
   return true;
 }
 
+/* Check if a namespace reference at `[ref_start, ref_end)` is a direct, non-mutating `ns.prop` access. */
+static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_t ref_start, uint32_t ref_end,
+                                     uint32_t *out_prop_start, uint32_t *out_prop_end, bool *out_is_call) {
+  if (!js || ref_end >= js_len) return false;
+  /* Disallow `delete ns.prop` or prefix `++ns.prop` / `--ns.prop` */
+  uint32_t b = ref_start;
+  while (b > 0 && (js[b - 1U] == ' ' || js[b - 1U] == '\t' || js[b - 1U] == '\r' || js[b - 1U] == '\n')) b--;
+  if (b >= 2U && ((js[b - 1U] == '+' && js[b - 2U] == '+') || (js[b - 1U] == '-' && js[b - 2U] == '-'))) return false;
+  if (b >= 6U && memcmp(js + b - 6U, "delete", 6U) == 0 &&
+      (b == 6U || !( (js[b - 7U] >= 'a' && js[b - 7U] <= 'z') || (js[b - 7U] >= 'A' && js[b - 7U] <= 'Z') ||
+                     (js[b - 7U] >= '0' && js[b - 7U] <= '9') || js[b - 7U] == '_' || js[b - 7U] == '$' ))) {
+    return false;
+  }
+  uint32_t p = ref_end;
+  while (p < js_len && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+  if (p >= js_len || js[p] != '.') return false;
+  if (p + 1U < js_len && js[p + 1U] == '.') return false; /* `...` */
+  p++;
+  while (p < js_len && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+  if (p >= js_len) return false;
+  uint8_t c0 = js[p];
+  if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) return false;
+  uint32_t ps = p++;
+  while (p < js_len) {
+    uint8_t c = js[p];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') p++;
+    else break;
+  }
+  uint32_t pe = p;
+  while (p < js_len && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+  /* Disallow assignment / update to `ns.prop` (must throw TypeError on frozen MNO) */
+  if (p < js_len) {
+    if (p + 1U < js_len && ((js[p] == '+' && js[p + 1U] == '+') || (js[p] == '-' && js[p + 1U] == '-'))) return false;
+    if (js[p] == '=' && !(p + 1U < js_len && (js[p + 1U] == '=' || js[p + 1U] == '>'))) return false;
+    if (p + 1U < js_len && js[p + 1U] == '=' &&
+        (js[p] == '+' || js[p] == '-' || js[p] == '*' || js[p] == '/' || js[p] == '%' ||
+         js[p] == '&' || js[p] == '|' || js[p] == '^')) return false;
+    if (p + 2U < js_len && js[p + 2U] == '=' &&
+        ((js[p] == '*' && js[p + 1U] == '*') || (js[p] == '<' && js[p + 1U] == '<') ||
+         (js[p] == '>' && js[p + 1U] == '>') || (js[p] == '&' && js[p + 1U] == '&') ||
+         (js[p] == '|' && js[p + 1U] == '|') || (js[p] == '?' && js[p + 1U] == '?'))) return false;
+    if (p + 3U < js_len && js[p] == '>' && js[p + 1U] == '>' && js[p + 2U] == '>' && js[p + 3U] == '=') return false;
+  }
+  if (out_prop_start) *out_prop_start = ps;
+  if (out_prop_end) *out_prop_end = pe;
+  if (out_is_call) {
+    bool is_new = (b >= 3U && memcmp(js + b - 3U, "new", 3U) == 0 &&
+                   (b == 3U || !((js[b - 4U] >= 'a' && js[b - 4U] <= 'z') || (js[b - 4U] >= 'A' && js[b - 4U] <= 'Z') ||
+                                 (js[b - 4U] >= '0' && js[b - 4U] <= '9') || js[b - 4U] == '_' || js[b - 4U] == '$')));
+    *out_is_call = !is_new && (p < js_len && (js[p] == '(' || js[p] == '`'));
+  }
+  return true;
+}
+
+static bool bnd_stmt_mentions_this(const bnd_mod_t *m, uint32_t stmt_idx) {
+  if (!m->js || stmt_idx >= m->stmt_count) return true;
+  const bnd_stmt_t *st = &m->stmts[stmt_idx];
+  uint32_t p = st->start, e = st->end;
+  if (e > m->js_len) e = m->js_len;
+  /* Find whether this declaration is a direct `function` declaration or `const/let/var x = [async] function(...) { ... }`.
+   * Arrow functions, classes, and factory calls like `dual(...)` do not depend on receiver `this === ns`. */
+  uint32_t fn_body = e;
+  uint32_t scan = p;
+  while (scan < e && (m->js[scan] == ' ' || m->js[scan] == '\t' || m->js[scan] == '\r' || m->js[scan] == '\n')) scan++;
+  if (scan + 6U < e && memcmp(m->js + scan, "export", 6U) == 0 && (m->js[scan + 6U] == ' ' || m->js[scan + 6U] == '\t' || m->js[scan + 6U] == '\n')) {
+    scan += 6U;
+    while (scan < e && (m->js[scan] == ' ' || m->js[scan] == '\t' || m->js[scan] == '\r' || m->js[scan] == '\n')) scan++;
+    if (scan + 7U < e && memcmp(m->js + scan, "default", 7U) == 0 && (m->js[scan + 7U] == ' ' || m->js[scan + 7U] == '\t' || m->js[scan + 7U] == '\n')) {
+      scan += 7U;
+      while (scan < e && (m->js[scan] == ' ' || m->js[scan] == '\t' || m->js[scan] == '\r' || m->js[scan] == '\n')) scan++;
+    }
+  }
+  bool is_direct_fn = false;
+  if (scan + 5U < e && memcmp(m->js + scan, "async", 5U) == 0 && (m->js[scan + 5U] == ' ' || m->js[scan + 5U] == '\t')) {
+    scan += 5U;
+    while (scan < e && (m->js[scan] == ' ' || m->js[scan] == '\t' || m->js[scan] == '\r' || m->js[scan] == '\n')) scan++;
+  }
+  if (scan + 8U <= e && memcmp(m->js + scan, "function", 8U) == 0) {
+    is_direct_fn = true;
+  } else {
+    uint32_t eq = scan;
+    while (eq < e && m->js[eq] != '=' && m->js[eq] != '{') eq++;
+    if (eq < e && m->js[eq] == '=' && (eq + 1U >= e || m->js[eq + 1U] != '=')) {
+      uint32_t r = eq + 1U;
+      while (r < e && (m->js[r] == ' ' || m->js[r] == '\t' || m->js[r] == '\r' || m->js[r] == '\n')) r++;
+      if (r + 5U < e && memcmp(m->js + r, "async", 5U) == 0 && (m->js[r + 5U] == ' ' || m->js[r + 5U] == '\t')) {
+        r += 5U;
+        while (r < e && (m->js[r] == ' ' || m->js[r] == '\t' || m->js[r] == '\r' || m->js[r] == '\n')) r++;
+      }
+      if (r + 8U <= e && memcmp(m->js + r, "function", 8U) == 0) {
+        scan = r;
+        is_direct_fn = true;
+      }
+    }
+  }
+  if (!is_direct_fn) return false;
+  /* Locate opening `{` of the direct function body (after parameter list `(...)`) */
+  while (scan < e && m->js[scan] != '(') scan++;
+  if (scan < e && m->js[scan] == '(') {
+    uint32_t pd = 0;
+    while (scan < e) {
+      if (m->js[scan] == '(') pd++;
+      else if (m->js[scan] == ')') { if (--pd == 0) { scan++; break; } }
+      scan++;
+    }
+    while (scan < e && m->js[scan] != '{') scan++;
+    if (scan < e && m->js[scan] == '{') fn_body = scan + 1U;
+  }
+  if (fn_body >= e) return false;
+  /* Scan only the direct function's own `this` (skip nested `function` / `class` bodies which bind their own `this`). */
+  uint32_t cur = fn_body;
+  uint32_t depth = 1U;
+  uint32_t nested_this_depth = 0U;
+  bool next_brace_binds_this = false;
+  while (cur < e && depth > 0U) {
+    uint8_t c = m->js[cur];
+    if (c == '"' || c == '\'' || c == '`') {
+      uint8_t q = c; cur++;
+      while (cur < e && m->js[cur] != q) { if (m->js[cur] == '\\' && cur + 1U < e) cur += 2U; else cur++; }
+      if (cur < e) cur++;
+      continue;
+    }
+    if (c == '/' && cur + 1U < e && m->js[cur + 1U] == '/') {
+      cur += 2U; while (cur < e && m->js[cur] != '\n' && m->js[cur] != '\r') cur++; continue;
+    }
+    if (c == '/' && cur + 1U < e && m->js[cur + 1U] == '*') {
+      cur += 2U; while (cur + 1U < e && !(m->js[cur] == '*' && m->js[cur + 1U] == '/')) cur++;
+      if (cur + 1U < e) cur += 2U;
+      continue;
+    }
+    if (c == '{') {
+      depth++;
+      if (next_brace_binds_this && nested_this_depth == 0U) {
+        nested_this_depth = depth;
+        next_brace_binds_this = false;
+      }
+      cur++; continue;
+    }
+    if (c == '}') {
+      if (depth == nested_this_depth) nested_this_depth = 0U;
+      depth--;
+      cur++; continue;
+    }
+    if (nested_this_depth == 0U) {
+      if (cur + 8U <= e && memcmp(m->js + cur, "function", 8U) == 0 &&
+          (cur == fn_body || !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$'))) {
+        next_brace_binds_this = true;
+        cur += 8U; continue;
+      }
+      if (cur + 5U <= e && memcmp(m->js + cur, "class", 5U) == 0 &&
+          (cur == fn_body || !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$'))) {
+        next_brace_binds_this = true;
+        cur += 5U; continue;
+      }
+      if (cur + 4U <= e && memcmp(m->js + cur, "this", 4U) == 0) {
+        bool prev_ok = (cur == fn_body) ||
+          !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') ||
+            (m->js[cur - 1U] >= '0' && m->js[cur - 1U] <= '9') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$' ||
+            m->js[cur - 1U] == '.');
+        bool next_ok = (cur + 4U == e) ||
+          !((m->js[cur + 4U] >= 'a' && m->js[cur + 4U] <= 'z') || (m->js[cur + 4U] >= 'A' && m->js[cur + 4U] <= 'Z') ||
+            (m->js[cur + 4U] >= '0' && m->js[cur + 4U] <= '9') || m->js[cur + 4U] == '_' || m->js[cur + 4U] == '$');
+        if (prev_ok && next_ok) return true;
+      }
+    }
+    cur++;
+  }
+  return false;
+}
+
+/* Binary search `resolved_exports` of `target_mod` for `prop[0..prop_len)`. */
+static const bnd_ns_export_t *bnd_find_resolved_export(const bnd_mod_t *tm, const uint8_t *prop, uint32_t prop_len) {
+  if (!tm || !tm->resolved_exports_ready || tm->resolved_export_count == 0) return NULL;
+  uint32_t lo = 0, hi = tm->resolved_export_count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    const char *en = tm->resolved_exports[mid].ename;
+    size_t el = strlen(en);
+    size_t ml = el < prop_len ? el : prop_len;
+    int cmp = memcmp(en, prop, ml);
+    if (cmp == 0) cmp = (el < prop_len) ? -1 : (el > prop_len ? 1 : 0);
+    if (cmp == 0) return &tm->resolved_exports[mid];
+    if (cmp < 0) lo = mid + 1U;
+    else hi = mid;
+  }
+  return NULL;
+}
+
 static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_t entry_count, bool enabled) {
   if (!enabled) {
     for (uint32_t m = 0; m < g->mod_count; m++) {
@@ -1497,6 +1685,38 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
   free(root_marked);
   if (oom) { free(ns_wq); free(star_vis); free(ns_visited); free(vis); free(wq); return false; }
 
+  /* 2b. Classify non-escaping `import * as ns from './esm'` bindings (property-only reads)
+   *     so unused namespace exports can be tree-shaken and `ns.prop` rewritten directly to canonical names! */
+  for (uint32_t mid = 0; mid < g->mod_count && !oom; mid++) {
+    bnd_mod_t *m = &g->mods[mid];
+    for (uint32_t ii = 0; ii < m->import_count && !oom; ii++) {
+      bnd_import_binding_t *ib = &m->imports[ii];
+      if (!ib->is_namespace) continue;
+      int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
+      if (tm < 0 || g->mods[tm].is_cjs || g->mods[tm].has_tla) continue;
+      if (!ensure_resolved_exports(g, (uint32_t)tm, star_vis, vis)) { oom = true; break; }
+      bool ok = true;
+      for (uint32_t ri = 0; ri < m->ref_count; ri++) {
+        const bnd_ref_t *rf = &m->refs[ri];
+        if (!(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != ii) continue;
+        if (rf->flags & BND_REF_SHORTHAND) { ok = false; break; }
+        uint32_t ps = 0, pe = 0;
+        bool is_call = false;
+        if (!bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, &ps, &pe, &is_call)) {
+          ok = false; break;
+        }
+        const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
+        if (!re || re->decl_idx < 0 || re->mod_id < 0 || g->mods[re->mod_id].is_cjs || g->mods[re->mod_id].has_tla) {
+          ok = false; break;
+        }
+        if (is_call && bnd_stmt_mentions_this(&g->mods[re->mod_id], g->mods[re->mod_id].decls[re->decl_idx].stmt_idx)) {
+          ok = false; break;
+        }
+      }
+      if (ok) ib->ns_direct_only = true;
+    }
+  }
+
   /* 3. Worklist propagation: live stmt -> referenced local decls & imported origin decls */
   for (uint32_t wi = 0; wi < wlen && !oom; wi++) {
     uint32_t mid = wq[wi].mod_id;
@@ -1513,9 +1733,22 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       if (ii >= m->import_count) continue;
       bnd_import_binding_t *ib = &m->imports[ii];
       if (ib->is_namespace) {
-        /* Namespace import keeps all resolved exports transitively live (memoized per target module in O(1) on repeats!) */
         int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
-        if (tm >= 0 && !ns_visited[tm]) {
+        if (ib->ns_direct_only && tm >= 0) {
+          /* Property-only namespace import: mark ONLY the specific referenced exports live! */
+          for (uint32_t ri = 0; ri < m->ref_count && !oom; ri++) {
+            const bnd_ref_t *rf = &m->refs[ri];
+            if (rf->stmt_idx != sidx || !(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != ii) continue;
+            uint32_t ps = 0, pe = 0;
+            if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, &ps, &pe, NULL)) {
+              const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
+              if (re && re->decl_idx >= 0 && re->mod_id >= 0) {
+                PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
+              }
+            }
+          }
+        } else if (tm >= 0 && !ns_visited[tm]) {
+          /* Escaped namespace import keeps all resolved exports transitively live */
           ns_visited[tm] = 1U;
           ns_wq[ns_wlen++] = (uint32_t)tm;
           DRAIN_NS_WQ();
@@ -1996,7 +2229,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   if (ectx->splitting || !ectx->lazy_mods || !ectx->lazy_mods[mid]) {
     for (uint32_t ii = 0; ii < m->import_count; ii++) {
       bnd_import_binding_t *ib = &m->imports[ii];
-      if (!ib->is_namespace) continue;
+      if (!ib->is_namespace || ib->ns_direct_only) continue;
       int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
       if (tm < 0) continue;
       if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[tm]) continue; /* uses __lazy_ns_mK directly */
@@ -2084,6 +2317,18 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (dup) { temp_strs[tcount++] = dup; rep = dup; }
         }
         tmt_min_buf_free(&rtmp);
+      } else if (ib->is_namespace && ib->ns_direct_only && tm >= 0) {
+        uint32_t ps = 0, pe = 0;
+        if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, &ps, &pe, NULL)) {
+          const bnd_ns_export_t *re = bnd_find_resolved_export(&g->mods[tm], m->js + ps, pe - ps);
+          if (re && re->decl_idx >= 0 && re->mod_id >= 0) {
+            const char *cn = g->mods[re->mod_id].decls[re->decl_idx].canonical_name;
+            if (cn) {
+              patches[pcount++] = (patch_t){ rf->start, pe, cn, false };
+              continue;
+            }
+          }
+        }
       } else if (ib->is_namespace && tm >= 0) {
         char buf[64];
         snprintf(buf, sizeof(buf), "__ns_m%u_%u", mid, rf->target_idx);
@@ -3976,7 +4221,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         int32_t mc = mod_to_chunk[mid];
         if (mc < 0) continue;
         for (uint32_t ii = 0; ii < m->import_count; ii++) {
-          if (m->imports[ii].is_namespace) {
+          if (m->imports[ii].is_namespace && !m->imports[ii].ns_direct_only) {
             int32_t tm = (m->imports[ii].origin_mod >= 0) ? m->imports[ii].origin_mod : m->reqs[m->imports[ii].req_idx].target_mod;
             MARK_SPLIT_NS(tm, mc);
           }
@@ -4195,7 +4440,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             bnd_import_binding_t *ib = &m->imports[ii];
             if (ib->is_namespace) {
               int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
-              if (tm >= 0 && mod_to_chunk[tm] == (int32_t)oci) {
+              if (ib->ns_direct_only && tm >= 0) {
+                for (uint32_t ri = 0; ri < m->ref_count && !link_oom; ri++) {
+                  const bnd_ref_t *rf = &m->refs[ri];
+                  if (!m->stmts[rf->stmt_idx].is_live || !(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != ii) continue;
+                  uint32_t ps = 0, pe = 0;
+                  if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, &ps, &pe, NULL)) {
+                    const bnd_ns_export_t *re = bnd_find_resolved_export(&g.mods[tm], m->js + ps, pe - ps);
+                    if (re && re->decl_idx >= 0 && re->mod_id >= 0 && mod_to_chunk[re->mod_id] == (int32_t)oci) {
+                      ADD_CROSS_SPEC(re->mod_id, re->decl_idx);
+                    }
+                  }
+                }
+              } else if (tm >= 0 && mod_to_chunk[tm] == (int32_t)oci) {
                 ADD_CROSS_NS_GETTER(tm);
               }
               continue;
@@ -4379,7 +4636,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (dyn_targets[mid] && !lazy_mods[mid]) ENQUEUE_STATIC_NS(mid);
       }
       for (uint32_t ii = 0; ii < m->import_count; ii++) {
-        if (m->imports[ii].is_namespace) {
+        if (m->imports[ii].is_namespace && !m->imports[ii].ns_direct_only) {
           int32_t tm = (m->imports[ii].origin_mod >= 0) ? m->imports[ii].origin_mod : m->reqs[m->imports[ii].req_idx].target_mod;
           if (tm >= 0) ENQUEUE_STATIC_NS(tm);
         }
@@ -4526,7 +4783,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
            * so hoisted functions called during cyclic evaluation never hit TDZ on `__ns_m<lm>_<ii>`! */
           for (uint32_t ii = 0; ii < m->import_count; ii++) {
             bnd_import_binding_t *ib = &m->imports[ii];
-            if (!ib->is_namespace) continue;
+            if (!ib->is_namespace || ib->ns_direct_only) continue;
             int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
             if (tm < 0 || lazy_mods[tm]) continue;
             char ns_hdr[128];

@@ -933,11 +933,27 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
     }
     return true;
   }
-  /* Arrow function `(a, b) => ...` or `x => ...` */
+  /* Unwrap outer grouping parens `(expr)` when not an arrow parameter list `(a) => ...` */
   if (b_is_p(src, &toks[s], '(')) {
     uint32_t cp = find_close(src, toks, e, s, '(', ')');
     if (cp + 1U < e && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
         src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
+      return true;
+    }
+    if (cp == e - 1U && s + 1U < cp && !(toks[s].flags & BTF_PURE_BEFORE)) {
+      return expr_is_pure(src, toks, s + 1U, cp);
+    }
+  } else if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e) {
+    /* Async arrow function `async (a, b) => ...` or `async x => ...` */
+    if (b_is_p(src, &toks[s + 1U], '(')) {
+      uint32_t cp = find_close(src, toks, e, s + 1U, '(', ')');
+      if (cp + 1U < e && toks[cp + 1U].kind == BT_PUNCT && toks[cp + 1U].len == 2U &&
+          src[toks[cp + 1U].start] == '=' && src[toks[cp + 1U].start + 1U] == '>') {
+        return true;
+      }
+    } else if (toks[s + 1U].kind == BT_IDENT && s + 2U < e &&
+               toks[s + 2U].kind == BT_PUNCT && toks[s + 2U].len == 2U &&
+               src[toks[s + 2U].start] == '=' && src[toks[s + 2U].start + 1U] == '>') {
       return true;
     }
   } else if (toks[s].kind == BT_IDENT && s + 1U < e &&
@@ -945,11 +961,33 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
              src[toks[s + 1U].start] == '=' && src[toks[s + 1U].start + 1U] == '>') {
     return true;
   }
-  /* PURE-annotated fn(args...) or new Ctor(args...) */
+  /* Pure built-in constructors/factories: `Symbol()`, `Symbol("...")`, `Symbol.for("...")`, `Object.create(null)` */
+  if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "Symbol", 6U)) {
+    if (s + 3U == e && b_is_p(src, &toks[s + 1U], '(') && b_is_p(src, &toks[s + 2U], ')')) return true;
+    if (s + 4U == e && b_is_p(src, &toks[s + 1U], '(') && toks[s + 2U].kind == BT_STRING && b_is_p(src, &toks[s + 3U], ')')) return true;
+    if (s + 6U == e && b_is_p(src, &toks[s + 1U], '.') && toks[s + 2U].kind == BT_IDENT &&
+        b_tok_eq(src, &toks[s + 2U], "for", 3U) && b_is_p(src, &toks[s + 3U], '(') &&
+        toks[s + 4U].kind == BT_STRING && b_is_p(src, &toks[s + 5U], ')')) return true;
+  }
+  if (toks[s].kind == BT_IDENT && b_tok_eq(src, &toks[s], "Object", 6U) && s + 6U == e &&
+      b_is_p(src, &toks[s + 1U], '.') && toks[s + 2U].kind == BT_IDENT && b_tok_eq(src, &toks[s + 2U], "create", 6U) &&
+      b_is_p(src, &toks[s + 3U], '(') && toks[s + 4U].kind == BT_IDENT && b_tok_eq(src, &toks[s + 4U], "null", 4U) &&
+      b_is_p(src, &toks[s + 5U], ')')) {
+    return true;
+  }
+  /* PURE-annotated fn(args...), new Ctor(args...), or IIFE `(#__PURE__ (() => { ... })(args...))` */
   if (toks[s].flags & BTF_PURE_BEFORE) {
     uint32_t k = s;
     if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "new", 3U)) k++;
-    while (k < e && !b_is_p(src, &toks[k], '(')) k++;
+    if (k < e && b_is_p(src, &toks[k], '(')) {
+      /* PURE IIFE: `#__PURE__ (fn)(args...)` */
+      uint32_t fn_cp = find_close(src, toks, e, k, '(', ')');
+      if (fn_cp + 1U < e && b_is_p(src, &toks[fn_cp + 1U], '(')) {
+        k = fn_cp + 1U;
+      }
+    } else {
+      while (k < e && !b_is_p(src, &toks[k], '(')) k++;
+    }
     if (k < e && b_is_p(src, &toks[k], '(')) {
       uint32_t cp = find_close(src, toks, e, k, '(', ')');
       if (cp == e - 1U) {

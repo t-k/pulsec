@@ -367,6 +367,7 @@ enum {
   MTF_OBJ_BRACE     = 1U << 9,  /* `{` or `}` belonging to an object literal */
   MTF_ARROW_PAREN   = 1U << 10, /* `(` whose matching `)` is immediately followed by `=>` */
   MTF_DESTRUCT_OBJ  = 1U << 11, /* `{` object brace whose matching `}` is immediately followed by `=` */
+  MTF_EXPORT_SHORTHAND = 1U << 12 /* `export { local }` shorthand that expands to `mangled as local` */
 };
 
 /* Compact 16-byte token (33% smaller than 24-byte layout; first_ch avoids touching src in Pass 2/3). */
@@ -1430,6 +1431,82 @@ static int32_t match_define_at(const uint8_t *src, const min_tok_t *toks, uint32
   return -1;
 }
 
+/* Register only binding identifiers inside a destructuring pattern (`{ a, b: c = expr }` or `[x, ...y]`)
+ * as pinned symbols in `target_scope`, while skipping computed keys `[expr]:` and default value expressions `= expr`
+ * so outer-scope references inside them still resolve and mangle cleanly! */
+static void scope_declare_destruct_pinned(min_scope_ctx_t *sc, const uint8_t *src, const min_tok_t *toks,
+                                          uint32_t n, uint32_t start, uint32_t end,
+                                          int32_t target_scope, bool is_var) {
+  uint32_t k = start;
+  uint32_t brace_stack_is_obj = 0U; /* bitmask for nested `{` (1) vs `[` (0) */
+  uint32_t nest = 0U;
+  while (k < end) {
+    if (is_punct_ch(src, &toks[k], '{')) {
+      if (nest < 32U) brace_stack_is_obj |= (1U << nest);
+      nest++;
+      k++;
+      continue;
+    }
+    if (is_punct_ch(src, &toks[k], '[')) {
+      /* Inside an object pattern `{ [computedKey]: binding }`, `[...]` is a value expression, not a binding! */
+      if (nest > 0U && nest <= 32U && (brace_stack_is_obj & (1U << (nest - 1U)))) {
+        uint32_t cb = find_matching_delim(src, toks, end, k, '[', ']');
+        k = (cb < end) ? cb + 1U : end;
+        continue;
+      }
+      if (nest < 32U) brace_stack_is_obj &= ~(1U << nest);
+      nest++;
+      k++;
+      continue;
+    }
+    if (is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ']')) {
+      if (nest > 0U) nest--;
+      k++;
+      continue;
+    }
+    /* Skip default value expression `= <expr>` up to matching `,` / `}` / `]` at current depth */
+    if (is_punct_ch(src, &toks[k], '=')) {
+      k++;
+      uint32_t p = 0, b = 0, c = 0;
+      while (k < end) {
+        if (p == 0 && b == 0 && c == 0 &&
+            (is_punct_ch(src, &toks[k], ',') || is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ']'))) {
+          break;
+        }
+        if (is_punct_ch(src, &toks[k], '(')) p++;
+        else if (is_punct_ch(src, &toks[k], ')') && p > 0) p--;
+        else if (is_punct_ch(src, &toks[k], '[')) b++;
+        else if (is_punct_ch(src, &toks[k], ']') && b > 0) b--;
+        else if (is_punct_ch(src, &toks[k], '{')) c++;
+        else if (is_punct_ch(src, &toks[k], '}') && c > 0) c--;
+        k++;
+      }
+      continue;
+    }
+    if (toks[k].kind == MT_IDENT && !(toks[k].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
+        !is_js_reserved((const char *)(src + toks[k].start), toks[k].len)) {
+      uint32_t nk = next_code_idx(toks, n, k);
+      if (!(nk < end && is_punct_ch(src, &toks[nk], ':'))) {
+        scope_declare(sc, src, target_scope, toks[k].start, toks[k].len, is_var, true);
+      }
+    }
+    k++;
+  }
+}
+
+static bool is_method_disallowed_kw(const uint8_t *src, const min_tok_t *t) {
+  static const char *const kws[] = {
+    "if", "for", "while", "switch", "catch", "with", "function", "return", "throw",
+    "typeof", "void", "delete", "await", "yield", "new", "in", "of", "instanceof",
+    "case", "else", "do", "try", "finally", "class", "import", "export", "const", "let", "var"
+  };
+  for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
+    size_t l = strlen(kws[i]);
+    if (t->len == l && memcmp(src + t->start, kws[i], l) == 0) return true;
+  }
+  return false;
+}
+
 static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                                        const tmt_minify_opts_t *opts, min_scope_ctx_t *sc) {
   memset(sc, 0, sizeof(*sc));
@@ -1442,6 +1519,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   min_tok_t *toks = tv->items;
   uint32_t n = tv->count;
   bool do_mangle = (opts->flags & TMT_MIN_IDENTIFIERS) != 0;
+  bool is_mod = (opts->flags & TMT_MIN_MODULE) != 0;
 
   u32_stack_t brace_scope;  u32_stack_init(&brace_scope);
   u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
@@ -1455,7 +1533,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
   uint32_t delim_depth = 0;
   for (uint32_t i = 0; i < n; i++) {
-    if (tok_scope[i] < 0) tok_scope[i] = cur_scope;
+    if (tok_scope[i] < cur_scope) tok_scope[i] = cur_scope;
 
     if (is_punct_ch(src, &toks[i], '(') || is_punct_ch(src, &toks[i], '[')) {
       delim_depth++;
@@ -1477,10 +1555,20 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           !u32_stack_push(&brace_is_obj, is_obj ? (delim_depth + 1U) : 0U)) { sc->oom = true; break; }
       if (is_obj) {
         if (toks[i].flags & MTF_DESTRUCT_OBJ) {
-          scope_mark_deopt(sc, cur_scope);
+          /* Pin any identifiers in destructuring assignment `{ a, b } = expr` without deopting `root` */
+          uint32_t close_d = find_matching_delim(src, toks, n, i, '{', '}');
+          if (close_d < n) {
+            for (uint32_t k = i + 1U; k < close_d; k++) {
+              if (toks[k].kind == MT_IDENT && !(toks[k].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
+                uint64_t h = fnv1a_bytes(src + toks[k].start, toks[k].len);
+                if (!u64_set_insert(&sc->pinned_names, h)) { sc->oom = true; break; }
+              }
+            }
+          }
+          sc->scopes[cur_scope].deopt = true;
         }
       } else {
-        int32_t bs = scope_push(sc, cur_scope, false);
+        int32_t bs = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, false);
         if (bs >= 0) cur_scope = bs;
       }
       tok_scope[i] = cur_scope;
@@ -1508,9 +1596,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         } else if (is_punct_ch(src, &toks[ni], ',') || is_punct_ch(src, &toks[ni], '}')) {
           toks[i].flags |= MTF_SHORTHAND;
         } else if (is_punct_ch(src, &toks[ni], '=')) {
-          /* Destructuring default `{ longName = 0 } = ...`: key must stay unmangled, deopt scope */
+          /* Destructuring default `{ longName = 0 } = ...`: key must stay unmangled */
           toks[i].flags |= MTF_OBJ_KEY;
-          scope_mark_deopt(sc, cur_scope);
+          uint64_t h = fnv1a_bytes(src + toks[i].start, toks[i].len);
+          if (!u64_set_insert(&sc->pinned_names, h)) sc->oom = true;
+          sc->scopes[cur_scope].deopt = true;
         }
       }
     }
@@ -1520,7 +1610,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       uint32_t ni = next_code_idx(toks, n, i);
       if (ni < n && toks[ni].kind == MT_PUNCT && toks[ni].len == 2U &&
           src[toks[ni].start] == '=' && src[toks[ni].start + 1U] == '>') {
-        int32_t arrow_scope = scope_push(sc, cur_scope, true);
+        int32_t arrow_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
         if (arrow_scope >= 0) {
           int32_t psid = scope_declare(sc, src, arrow_scope, toks[i].start, toks[i].len, false, false);
           toks[i].sym_id = psid;
@@ -1538,7 +1628,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                    is_punct_ch(src, &toks[k], ',') || is_concise_arrow_asi_end(src, toks, k, body))) {
                 break;
               }
-              tok_scope[k] = arrow_scope;
+              if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
               if (is_punct_ch(src, &toks[k], '(')) pdep++;
               else if (is_punct_ch(src, &toks[k], ')') && pdep > 0) pdep--;
               else if (is_punct_ch(src, &toks[k], '[')) bdep++;
@@ -1559,12 +1649,12 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         uint32_t after_p = next_code_idx(toks, n, close_p);
         if (after_p < n && toks[after_p].kind == MT_PUNCT && toks[after_p].len == 2U &&
             src[toks[after_p].start] == '=' && src[toks[after_p].start + 1U] == '>') {
-          int32_t arrow_scope = scope_push(sc, cur_scope, true);
+          int32_t arrow_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
           if (arrow_scope >= 0) {
             uint32_t pdepth = 0;
             bool complex_param = false;
             for (uint32_t k = i + 1U; k < close_p; k++) {
-              tok_scope[k] = arrow_scope;
+              if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
               if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '[')) {
                 complex_param = true;
                 break;
@@ -1582,7 +1672,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 }
               }
             }
-            if (complex_param) scope_mark_deopt(sc, arrow_scope);
+            if (complex_param) {
+              scope_declare_destruct_pinned(sc, src, toks, n, i + 1U, close_p, arrow_scope, false);
+              sc->scopes[arrow_scope].deopt = true;
+            }
             uint32_t body = next_code_idx(toks, n, after_p);
             if (body < n && is_punct_ch(src, &toks[body], '{')) {
               pending_fn_scope = arrow_scope;
@@ -1595,7 +1688,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                      is_punct_ch(src, &toks[k], ',') || is_concise_arrow_asi_end(src, toks, k, body))) {
                   break;
                 }
-                tok_scope[k] = arrow_scope;
+                if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
                 if (is_punct_ch(src, &toks[k], '(')) pdep++;
                 else if (is_punct_ch(src, &toks[k], ')') && pdep > 0) pdep--;
                 else if (is_punct_ch(src, &toks[k], '[')) bdep++;
@@ -1618,17 +1711,137 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    if (tok_eq(src, &toks[i], "eval", 4U) || tok_eq(src, &toks[i], "with", 4U)) {
+    if (tok_eq(src, &toks[i], "eval", 4U)) {
       scope_mark_deopt(sc, cur_scope);
+      continue;
+    }
+    if (tok_eq(src, &toks[i], "with", 4U)) {
+      uint32_t nw = next_code_idx(toks, n, i);
+      if (nw < n && is_punct_ch(src, &toks[nw], '(')) {
+        scope_mark_deopt(sc, cur_scope);
+      }
+      continue;
+    }
+
+    /* ESM `import` declarations at module root: pin imported local bindings, ignore external names */
+    if (is_mod && cur_scope == root && tok_eq(src, &toks[i], "import", 6U)) {
+      uint32_t j = next_code_idx(toks, n, i);
+      if (j < n && !is_punct_ch(src, &toks[j], '(') && !is_punct_ch(src, &toks[j], '.')) {
+        if (toks[j].kind == MT_STRING) {
+          i = j;
+          continue;
+        }
+        bool in_braces = false;
+        while (j < n && toks[j].kind != MT_STRING && !is_punct_ch(src, &toks[j], ';')) {
+          tok_scope[j] = root;
+          if (is_punct_ch(src, &toks[j], '{')) { in_braces = true; j++; continue; }
+          if (is_punct_ch(src, &toks[j], '}')) { in_braces = false; j++; continue; }
+          if (toks[j].kind == MT_IDENT) {
+            if (tok_eq(src, &toks[j], "from", 4U) || tok_eq(src, &toks[j], "as", 2U)) {
+              toks[j].flags |= MTF_OBJ_KEY;
+            } else {
+              uint32_t nj = next_code_idx(toks, n, j);
+              if (in_braces && nj < n && toks[nj].kind == MT_IDENT && tok_eq(src, &toks[nj], "as", 2U)) {
+                toks[j].flags |= MTF_OBJ_KEY;
+              } else {
+                int32_t isid = scope_declare(sc, src, root, toks[j].start, toks[j].len, false, true);
+                toks[j].sym_id = isid;
+              }
+            }
+          }
+          j++;
+        }
+        if (j < n) i = j;
+        continue;
+      }
+    }
+
+    /* ESM `export` declarations at module root */
+    if (is_mod && cur_scope == root && tok_eq(src, &toks[i], "export", 6U)) {
+      uint32_t j = next_code_idx(toks, n, i);
+      if (j < n && is_punct_ch(src, &toks[j], '{')) {
+        uint32_t close_b = find_matching_delim(src, toks, n, j, '{', '}');
+        if (close_b < n) {
+          for (uint32_t ts = j; ts <= close_b; ts++) tok_scope[ts] = root;
+          uint32_t after_b = next_code_idx(toks, n, close_b);
+          bool is_reexport = (after_b < n && toks[after_b].kind == MT_IDENT && tok_eq(src, &toks[after_b], "from", 4U));
+          if (is_reexport) {
+            for (uint32_t k = j + 1U; k < close_b; k++) {
+              if (toks[k].kind == MT_IDENT) toks[k].flags |= MTF_OBJ_KEY;
+            }
+            toks[after_b].flags |= MTF_OBJ_KEY;
+          } else {
+            uint32_t k = next_code_idx(toks, n, j);
+            while (k < close_b) {
+              if (toks[k].kind == MT_IDENT) {
+                uint32_t nk = next_code_idx(toks, n, k);
+                if (nk < close_b && toks[nk].kind == MT_IDENT && tok_eq(src, &toks[nk], "as", 2U)) {
+                  toks[nk].flags |= MTF_OBJ_KEY;
+                  uint32_t ek = next_code_idx(toks, n, nk);
+                  if (ek < close_b && toks[ek].kind == MT_IDENT) toks[ek].flags |= MTF_OBJ_KEY;
+                  k = next_code_idx(toks, n, ek < close_b ? ek : nk);
+                  continue;
+                } else {
+                  toks[k].flags |= MTF_EXPORT_SHORTHAND;
+                }
+              }
+              k = next_code_idx(toks, n, k);
+            }
+          }
+          i = close_b;
+          continue;
+        }
+      } else if (j < n && is_punct_ch(src, &toks[j], '*')) {
+        uint32_t k = next_code_idx(toks, n, j);
+        while (k < n && toks[k].kind != MT_STRING && !is_punct_ch(src, &toks[k], ';')) {
+          if (toks[k].kind == MT_IDENT) toks[k].flags |= MTF_OBJ_KEY;
+          k++;
+        }
+        if (k < n) i = k;
+        continue;
+      }
+      continue;
+    }
+
+    /* `class [Name]` declaration */
+    if (tok_eq(src, &toks[i], "class", 5U)) {
+      uint32_t pi = prev_code_idx(toks, i);
+      bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
+      bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl ||
+                          is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], '{') ||
+                          is_punct_ch(src, &toks[pi], '}') ||
+                          ((toks[i].flags & MTF_HAD_NL) != 0 &&
+                           (is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ']') ||
+                            toks[pi].kind == MT_IDENT || toks[pi].kind == MT_NUMBER ||
+                            toks[pi].kind == MT_STRING || toks[pi].kind == MT_TEMPLATE)));
+      if (is_stmt_pos) {
+        uint32_t j = next_code_idx(toks, n, i);
+        if (j < n && toks[j].kind == MT_IDENT && !tok_eq(src, &toks[j], "extends", 7U)) {
+          bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
+          int32_t csid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, pin);
+          toks[j].sym_id = csid;
+        }
+      }
       continue;
     }
 
     /* `function [name](params) { ... }` */
     if (tok_eq(src, &toks[i], "function", 8U)) {
+      uint32_t pi = prev_code_idx(toks, i);
+      bool is_export_decl = false;
+      if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT) {
+        if (tok_eq(src, &toks[pi], "export", 6U)) is_export_decl = true;
+        else if (tok_eq(src, &toks[pi], "async", 5U)) {
+          uint32_t ppi = prev_code_idx(toks, pi);
+          if (ppi != UINT32_MAX && toks[ppi].kind == MT_IDENT && tok_eq(src, &toks[ppi], "export", 6U)) {
+            is_export_decl = true;
+          }
+        }
+      }
       uint32_t j = next_code_idx(toks, n, i);
       if (j < n && is_punct_ch(src, &toks[j], '*')) j = next_code_idx(toks, n, j);
       if (j < n && toks[j].kind == MT_IDENT) {
-        bool pin = (cur_scope == root) || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
+        bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
         int32_t sid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, pin);
         toks[j].sym_id = sid;
         j = next_code_idx(toks, n, j);
@@ -1638,7 +1851,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         if (close_p < n) {
           uint32_t after_p = next_code_idx(toks, n, close_p);
           if (after_p < n && is_punct_ch(src, &toks[after_p], '{')) {
-            int32_t fn_scope = scope_push(sc, cur_scope, true);
+            int32_t fn_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
             if (fn_scope >= 0) {
               uint32_t pdepth = 0;
               bool complex_param = false;
@@ -1661,7 +1874,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                   }
                 }
               }
-              if (complex_param) scope_mark_deopt(sc, fn_scope);
+              if (complex_param) {
+                scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
+                sc->scopes[fn_scope].deopt = true;
+              }
               pending_fn_scope = fn_scope;
             }
           }
@@ -1670,32 +1886,89 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    /* `const` / `let` / `var` */
+    /* `const` / `let` / `var` (including multi-declarator `const a = 1, b = 2;`) */
     bool is_var = tok_eq(src, &toks[i], "var", 3U);
     bool is_let = tok_eq(src, &toks[i], "let", 3U);
     bool is_const = tok_eq(src, &toks[i], "const", 5U);
     if (is_var || is_let || is_const) {
-      bool pin = (cur_scope == root);
+      uint32_t pi = prev_code_idx(toks, i);
+      bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
+      bool pin = (!is_mod && cur_scope == root) || is_export_decl;
       uint32_t j = next_code_idx(toks, n, i);
-      if (j < n && toks[j].kind == MT_IDENT && !(toks[j].flags & MTF_PROP_ACCESS)) {
-        /* If keepNames and initializer is a function/arrow, pin the binding */
-        bool keep_fn_name = false;
-        if ((opts->flags & TMT_MIN_KEEP_NAMES) != 0) {
-          uint32_t eq = next_code_idx(toks, n, j);
-          if (eq < n && is_punct_ch(src, &toks[eq], '=')) {
-            uint32_t rhs = next_code_idx(toks, n, eq);
-            if (rhs < n && (tok_eq(src, &toks[rhs], "function", 8U) ||
-                            tok_eq(src, &toks[rhs], "class", 5U) ||
-                            tok_eq(src, &toks[rhs], "async", 5U) ||
-                            is_punct_ch(src, &toks[rhs], '('))) {
-              keep_fn_name = true;
+      while (j < n) {
+        if (toks[j].kind == MT_IDENT && !(toks[j].flags & MTF_PROP_ACCESS)) {
+          /* If keepNames and initializer is a function/arrow, pin the binding */
+          bool keep_fn_name = false;
+          if ((opts->flags & TMT_MIN_KEEP_NAMES) != 0) {
+            uint32_t eq = next_code_idx(toks, n, j);
+            if (eq < n && is_punct_ch(src, &toks[eq], '=')) {
+              uint32_t rhs = next_code_idx(toks, n, eq);
+              if (rhs < n && (tok_eq(src, &toks[rhs], "function", 8U) ||
+                              tok_eq(src, &toks[rhs], "class", 5U) ||
+                              tok_eq(src, &toks[rhs], "async", 5U) ||
+                              is_punct_ch(src, &toks[rhs], '('))) {
+                keep_fn_name = true;
+              }
             }
           }
+          int32_t dsid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, is_var, pin || keep_fn_name);
+          toks[j].sym_id = dsid;
+        } else if (is_punct_ch(src, &toks[j], '{') || is_punct_ch(src, &toks[j], '[')) {
+          uint8_t oc = src[toks[j].start];
+          uint8_t cc = (oc == '{') ? '}' : ']';
+          uint32_t close_d = find_matching_delim(src, toks, n, j, oc, cc);
+          if (close_d < n) {
+            scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_d, cur_scope, is_var);
+            j = close_d;
+          } else {
+            sc->scopes[cur_scope].deopt = true;
+          }
+        } else {
+          break;
         }
-        int32_t dsid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, is_var, pin || keep_fn_name);
-        toks[j].sym_id = dsid;
-      } else if (j < n && (is_punct_ch(src, &toks[j], '{') || is_punct_ch(src, &toks[j], '['))) {
-        scope_mark_deopt(sc, cur_scope);
+        /* Advance past initializer at depth 0 to check for `, nextDeclarator` */
+        uint32_t k = next_code_idx(toks, n, j);
+        uint32_t pdep = 0, bdep = 0, cdep = 0;
+        uint32_t next_decl = n;
+        while (k < n) {
+          if (pdep == 0 && bdep == 0 && cdep == 0) {
+            if (is_punct_ch(src, &toks[k], ',')) {
+              next_decl = next_code_idx(toks, n, k);
+              break;
+            }
+            if (is_punct_ch(src, &toks[k], ';') || is_punct_ch(src, &toks[k], '}') ||
+                is_punct_ch(src, &toks[k], ')') ||
+                (toks[k].kind == MT_IDENT && (tok_eq(src, &toks[k], "in", 2U) || tok_eq(src, &toks[k], "of", 2U)))) {
+              break;
+            }
+            if ((toks[k].flags & MTF_HAD_NL) != 0 && k > j + 1U) {
+              uint32_t pk = prev_code_idx(toks, k);
+              if (pk != UINT32_MAX && !is_punct_ch(src, &toks[pk], '=') && !is_punct_ch(src, &toks[pk], ',') &&
+                  !is_punct_ch(src, &toks[pk], '(') && !is_punct_ch(src, &toks[pk], '[') &&
+                  !is_punct_ch(src, &toks[pk], '?') && !is_punct_ch(src, &toks[pk], ':') &&
+                  !(toks[pk].kind == MT_PUNCT && toks[pk].len >= 1U &&
+                    (src[toks[pk].start] == '+' || src[toks[pk].start] == '-' || src[toks[pk].start] == '*' ||
+                     src[toks[pk].start] == '/' || src[toks[pk].start] == '&' || src[toks[pk].start] == '|' ||
+                     src[toks[pk].start] == '<' || src[toks[pk].start] == '>' || src[toks[pk].start] == '!'))) {
+                break;
+              }
+            }
+          }
+          if (is_punct_ch(src, &toks[k], '(')) pdep++;
+          else if (is_punct_ch(src, &toks[k], ')') && pdep > 0) pdep--;
+          else if (is_punct_ch(src, &toks[k], '[')) bdep++;
+          else if (is_punct_ch(src, &toks[k], ']') && bdep > 0) bdep--;
+          else if (is_punct_ch(src, &toks[k], '{')) cdep++;
+          else if (is_punct_ch(src, &toks[k], '}') && cdep > 0) cdep--;
+          k++;
+        }
+        if (next_decl < n && (toks[next_decl].kind == MT_IDENT ||
+                              is_punct_ch(src, &toks[next_decl], '{') ||
+                              is_punct_ch(src, &toks[next_decl], '['))) {
+          j = next_decl;
+        } else {
+          break;
+        }
       }
       continue;
     }
@@ -1717,6 +1990,59 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
       continue;
     }
+
+    /* Class / object method definition: `methodName(params) { ... }` */
+    if (cur_scope != root && !is_method_disallowed_kw(src, &toks[i])) {
+      uint32_t j = next_code_idx(toks, n, i);
+      if (j < n && is_punct_ch(src, &toks[j], '(')) {
+        uint32_t pi = prev_code_idx(toks, i);
+        bool method_prev = (pi != UINT32_MAX &&
+                            (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}') ||
+                             is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], ',') ||
+                             is_punct_ch(src, &toks[pi], '*') ||
+                             (toks[pi].kind == MT_IDENT &&
+                              (tok_eq(src, &toks[pi], "static", 6U) || tok_eq(src, &toks[pi], "async", 5U) ||
+                               tok_eq(src, &toks[pi], "get", 3U) || tok_eq(src, &toks[pi], "set", 3U)))));
+        if (method_prev) {
+          uint32_t close_p = find_matching_delim(src, toks, n, j, '(', ')');
+          if (close_p < n) {
+            uint32_t after_p = next_code_idx(toks, n, close_p);
+            if (after_p < n && is_punct_ch(src, &toks[after_p], '{')) {
+              toks[i].flags |= MTF_OBJ_KEY;
+              int32_t fn_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
+              if (fn_scope >= 0) {
+                uint32_t pdepth = 0;
+                bool complex_param = false;
+                for (uint32_t k = j + 1U; k < close_p; k++) {
+                  tok_scope[k] = fn_scope;
+                  if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '[')) {
+                    complex_param = true;
+                    break;
+                  }
+                  if (is_punct_ch(src, &toks[k], '(')) pdepth++;
+                  else if (is_punct_ch(src, &toks[k], ')') && pdepth > 0) pdepth--;
+                  else if (pdepth == 0 && toks[k].kind == MT_IDENT) {
+                    uint32_t pk = prev_code_idx(toks, k);
+                    bool is_param_pos = (pk == j) || (pk != UINT32_MAX && is_punct_ch(src, &toks[pk], ',')) ||
+                                        (pk != UINT32_MAX && toks[pk].kind == MT_PUNCT && toks[pk].len == 3U &&
+                                         src[toks[pk].start] == '.');
+                    if (is_param_pos) {
+                      int32_t psid = scope_declare(sc, src, fn_scope, toks[k].start, toks[k].len, false, false);
+                      toks[k].sym_id = psid;
+                    }
+                  }
+                }
+                if (complex_param) {
+                  scope_declare_destruct_pinned(sc, src, toks, n, j + 1U, close_p, fn_scope, false);
+                  sc->scopes[fn_scope].deopt = true;
+                }
+                pending_fn_scope = fn_scope;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   u32_stack_free(&brace_scope);
@@ -1737,7 +2063,6 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     if (toks[i].kind != MT_IDENT) continue;
     if (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) continue;
     if (toks[i].sym_id >= 0) continue;
-    if (is_js_reserved((const char *)(src + toks[i].start), toks[i].len)) continue;
 
     /* Label `foo:` check */
     uint32_t ni = next_code_idx(toks, n, i);
@@ -1750,12 +2075,37 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
+    /* Contextual keyword guards: never resolve `for (x of y)`'s `of` or method/class modifiers (`get`/`set`/`static`/`async`) as variable refs */
+    if (tok_eq(src, &toks[i], "of", 2U)) {
+      uint32_t pi = prev_code_idx(toks, i);
+      if (pi != UINT32_MAX &&
+          (is_punct_ch(src, &toks[pi], ']') || is_punct_ch(src, &toks[pi], '}') ||
+           (toks[pi].kind == MT_IDENT && !(toks[pi].flags & MTF_KEYWORD)))) {
+        continue;
+      }
+    }
+    if ((tok_eq(src, &toks[i], "get", 3U) || tok_eq(src, &toks[i], "set", 3U) ||
+         tok_eq(src, &toks[i], "static", 6U) || tok_eq(src, &toks[i], "async", 5U)) &&
+        ni < n && (toks[ni].kind == MT_IDENT || is_punct_ch(src, &toks[ni], '[') || is_punct_ch(src, &toks[ni], '*') ||
+                   (tok_eq(src, &toks[i], "async", 5U) && is_punct_ch(src, &toks[ni], '(')))) {
+      uint32_t pi = prev_code_idx(toks, i);
+      if (pi == UINT32_MAX || is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}') ||
+          is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], ',') ||
+          is_punct_ch(src, &toks[pi], '=') || is_punct_ch(src, &toks[pi], '(') ||
+          is_punct_ch(src, &toks[pi], ':') ||
+          (toks[pi].kind == MT_IDENT && (tok_eq(src, &toks[pi], "static", 6U) || tok_eq(src, &toks[pi], "export", 6U) ||
+                                         tok_eq(src, &toks[pi], "return", 6U) || tok_eq(src, &toks[pi], "default", 7U)))) {
+        continue;
+      }
+    }
+
     uint64_t h = fnv1a_bytes(src + toks[i].start, toks[i].len);
     int32_t sid = scope_lookup_hashed(sc, src, tok_scope[i], h, toks[i].start, toks[i].len);
     if (sid >= 0) {
       toks[i].sym_id = sid;
       sc->syms[sid].use_count++;
     } else {
+      if (is_js_reserved((const char *)(src + toks[i].start), toks[i].len)) continue;
       if (!u64_set_insert(&sc->global_names, h)) {
         sc->oom = true; break;
       }
@@ -1813,7 +2163,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
     for (uint32_t i = 0; i < sc->sym_count; i++) {
       int32_t s = sc->syms[i].scope_id;
-      if (s == root || sc->scopes[s].deopt) {
+      if ((!is_mod && s == root) || sc->scopes[s].deopt) {
         sc->syms[i].pinned = true;
       }
       if (sc->syms[i].pinned) {
@@ -1857,7 +2207,32 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       for (uint32_t sid = 0; sid < sc->scope_count && !sc->oom; sid++) {
         int32_t parent = sc->scopes[sid].parent;
         uint64_t used = (parent >= 0) ? sc->scopes[parent].used_mask : 0ULL;
-        for (int32_t idx = sc_head[sid]; idx >= 0 && !sc->oom; idx = sym_next[idx]) {
+        /* For scopes with many symbols (especially module root), assign shortest 1-char names to most-used symbols! */
+        uint32_t sc_cnt = 0;
+        for (int32_t idx = sc_head[sid]; idx >= 0; idx = sym_next[idx]) sc_cnt++;
+        int32_t order_stk[64];
+        int32_t *order = (sc_cnt <= 64U) ? order_stk : (int32_t *)malloc((size_t)sc_cnt * sizeof(int32_t));
+        uint32_t oi = 0;
+        if (order && sc_cnt >= 4U) {
+          for (int32_t idx = sc_head[sid]; idx >= 0; idx = sym_next[idx]) order[oi++] = idx;
+          /* Simple top-64 frequency promotion in O(sc_cnt * min(sc_cnt, 64)) */
+          uint32_t top_k = sc_cnt < 64U ? sc_cnt : 64U;
+          for (uint32_t a = 0; a < top_k; a++) {
+            uint32_t best = a;
+            uint32_t best_u = sc->syms[order[a]].use_count;
+            for (uint32_t b = a + 1U; b < sc_cnt; b++) {
+              if (sc->syms[order[b]].use_count > best_u) {
+                best_u = sc->syms[order[b]].use_count;
+                best = b;
+              }
+            }
+            if (best != a) { int32_t tmp = order[a]; order[a] = order[best]; order[best] = tmp; }
+          }
+        }
+        uint32_t pos_idx = 0;
+        for (int32_t cur_node = sc_head[sid]; !sc->oom && ((order && sc_cnt >= 4U) ? (pos_idx < sc_cnt) : (cur_node >= 0)); ) {
+          int32_t idx = (order && sc_cnt >= 4U) ? order[pos_idx++] : cur_node;
+          if (!(order && sc_cnt >= 4U)) cur_node = sym_next[cur_node];
           min_sym_t *sym = &sc->syms[idx];
           uint64_t avail = ~(blocked_mask | used);
           if (__builtin_expect(avail != 0ULL, 1)) {
@@ -1899,6 +2274,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             }
           }
         }
+        if (order && order != order_stk) free(order);
         sc->scopes[sid].used_mask = used;
       }
       if (sc_head != sc_head_stk) free(sc_head);
@@ -2280,11 +2656,23 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       active_decl_kw = 0;
     }
 
+    /* Safe trailing comma removal: `{a:1,}` -> `{a:1}`, `[1,]` -> `[1]` (preserving array holes `[,]`, `[1,,]`) */
+    if (do_syntax && is_punct_ch(src, &toks[i], ',')) {
+      uint32_t ni = next_code_idx(toks, n, i);
+      if (ni < n && (is_punct_ch(src, &toks[ni], '}') || is_punct_ch(src, &toks[ni], ']')) &&
+          prev_tok_idx != UINT32_MAX &&
+          !is_punct_ch(src, &toks[prev_tok_idx], ',') &&
+          !is_punct_ch(src, &toks[prev_tok_idx], '[')) {
+        continue;
+      }
+    }
+
     const uint8_t *emit_ptr = src + toks[i].start;
     uint32_t emit_len = toks[i].len;
     uint16_t cur_kind = toks[i].kind;
     bool cur_num_has_dot = (toks[i].flags & MTF_NUM_HAS_DOT) != 0;
     bool is_shorthand_expand = false;
+    bool is_export_shorthand_expand = false;
     bool wrap_parens = false;
     const uint8_t *mangled_ptr = NULL;
     uint32_t mangled_len = 0;
@@ -2355,7 +2743,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     } else if (do_mangle && sc && toks[i].sym_id >= 0) {
       const min_sym_t *sym = &sc->syms[toks[i].sym_id];
       if (sym->mangled_len > 0) {
-        if (toks[i].flags & MTF_SHORTHAND) {
+        if (toks[i].flags & MTF_EXPORT_SHORTHAND) {
+          is_export_shorthand_expand = true;
+          mangled_ptr = (const uint8_t *)sym->mangled;
+          mangled_len = sym->mangled_len;
+        } else if (toks[i].flags & MTF_SHORTHAND) {
           is_shorthand_expand = true;
           mangled_ptr = (const uint8_t *)sym->mangled;
           mangled_len = sym->mangled_len;
@@ -2451,7 +2843,12 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       min_map_push(out_map, map_gen_line, map_gen_col, map_src_line, map_src_col);
     }
 
-    if (is_shorthand_expand) {
+    if (is_export_shorthand_expand) {
+      if (!min_buf_append_fast(out, mangled_ptr, mangled_len)) return false;
+      if (!min_buf_append_fast(out, (const uint8_t *)" as ", 4U)) return false;
+      if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
+      prev_last_ch = emit_ptr[emit_len - 1U];
+    } else if (is_shorthand_expand) {
       if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
       if (!min_buf_push_fast(out, ':')) return false;
       if (!min_buf_append_fast(out, mangled_ptr, mangled_len)) return false;

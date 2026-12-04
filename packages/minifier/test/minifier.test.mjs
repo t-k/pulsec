@@ -273,3 +273,31 @@ test('Real-world minifier regressions: nested call args inside object literal, s
   );
   assert.equal(runJs(m3), 42);
 });
+
+test('ESM module top-level mangling, class/method params, multi-declarator, trailing comma, nested arrow, and contextual for-of', () => {
+  // 1. Top-level ESM mangling + export shorthand expansion + class/method param mangling + trailing comma removal
+  const esm = minify(
+    'const veryLongHelperName = (firstParam, secondParam) => firstParam + secondParam;\n' +
+    'class VeryLongClassName { constructor(initialValue = 1,) { this.v = initialValue; } add(deltaValue) { return veryLongHelperName(this.v, deltaValue); } }\n' +
+    'const firstDecl = 10, secondDecl = 20;\n' +
+    'function of(arr) { let sum = 0; for (const item of arr) sum += item; return sum; }\n' +
+    'const makeNested = (outerErr) => (schemaArg, valueArg, ctxArg) => (ctxArg ? valueArg : schemaArg) + outerErr;\n' +
+    'const finalResult = new VeryLongClassName(firstDecl).add(secondDecl) + of([1, 2, 3,]) + makeNested(1)(2, 3, true);\n' +
+    'export { finalResult, of };\n',
+    { module: true }
+  ).code;
+  assert.ok(!esm.includes('veryLongHelperName'), 'top-level const should be mangled in module mode');
+  assert.ok(!esm.includes('VeryLongClassName'), 'top-level class should be mangled in module mode');
+  assert.ok(!esm.includes('initialValue'), 'class constructor param should be mangled');
+  assert.ok(!esm.includes('deltaValue'), 'class method param should be mangled');
+  assert.ok(!esm.includes('secondDecl'), 'multi-declarator second binding should be mangled');
+  assert.ok(esm.includes('as finalResult'), 'export shorthand should expand with mangled local');
+  assert.ok(esm.includes('for(const '), 'for-of loop preserved');
+  assert.ok(!esm.includes('[1,2,3,]'), 'trailing comma removed');
+  assert.ok(esm.includes('of '), 'contextual `of` in for-of must not be mangled');
+  // Verify runtime semantics of nested arrow & class & for-of
+  const m = esm.match(/([A-Za-z_$][\w$]*) as finalResult/);
+  assert.ok(m, 'mangled finalResult export mapping found');
+  const body = esm.replace(/export\{[^}]*\};?$/, `return ${m[1]};`);
+  assert.equal(runJs(body), 10 + 20 + 6 + 4);
+});
