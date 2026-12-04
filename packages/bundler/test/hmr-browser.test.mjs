@@ -297,7 +297,11 @@ test('HMR Browser E2E: applies live ESM TypeScript HMR patch in real headless Ch
       }
     }
     if (server) await new Promise(r => server.close(r));
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.rmSync(chromeProfile, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    try {
+      fs.rmSync(chromeProfile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // Best-effort cleanup if a detached Chrome helper still flushes profile files
+    }
   }
 });
