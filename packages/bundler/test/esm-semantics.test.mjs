@@ -1368,3 +1368,141 @@ test('ESM semantics Sol R4: mutual multi-entry dyn-import, clean entry exports w
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 24. P1 Regressions:
+ *     (1) Entry-level top-level `await import("./lazy.mjs")` before eager body completes
+ *     (2) Cyclic TLA hoisted export function saved before TLA settles shares lexical env
+ *     (3) Cyclic split entries `export * as other from "./b.mjs"` zero-TDZ direct export
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P1: entry top-level await import(), cyclic TLA saved hoisted fn env, cyclic split export * as', async () => {
+  const dir = makeTmpDir('pulsec-esm-p1-tla-env-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: Entry top-level `await import("./lazy.mjs")`
+      'src/lazy.mjs': 'export const value = 42;\n',
+      'src/tla_entry.mjs': 'const m = await import("./lazy.mjs"); export const answer = m.value;\n',
+
+      // Case 2: Cyclic TLA saved hoisted function reads post-TLA `const value = 42`
+      'src/cyc_tla_a.mjs': `
+        import { saved } from './cyc_tla_b.mjs';
+        await 0;
+        export const value = 42;
+        export function readValue() { return value; }
+        export function same() { return saved === readValue; }
+        export function read() { return saved(); }
+      `,
+      'src/cyc_tla_b.mjs': `
+        import { readValue } from './cyc_tla_a.mjs';
+        export const saved = readValue;
+      `,
+      'src/cyc_tla_entry.mjs': `
+        export async function run() {
+          const a = await import('./cyc_tla_a.mjs');
+          return { same: a.same(), direct: a.readValue(), saved: a.read() };
+        }
+      `,
+
+      // Case 3: Cyclic split entries `export * as other from "./b.mjs"`
+      'src/sp_a.mjs': 'export * as other from "./sp_b.mjs";\n',
+      'src/sp_b.mjs': 'import * as a from "./sp_a.mjs"; export const got = a.other;\n',
+    });
+
+    // Case 1: native + bundled (raw & minified)
+    {
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/tla_entry.mjs')).href);
+      assert.equal(nativeMod.answer, 42);
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/tla_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `tla-entry-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.equal(mod.answer, 42, `entry top-level await import failed for minify=${minify}`);
+      }
+    }
+
+    // Case 2: native + bundled (raw & minified)
+    {
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/cyc_tla_entry.mjs')).href);
+      const expected = await nativeMod.run();
+      assert.deepEqual(expected, { same: true, direct: 42, saved: 42 });
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/cyc_tla_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `cyc-tla-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(await mod.run(), expected, `cyclic TLA saved hoisted fn failed for minify=${minify}`);
+      }
+    }
+
+    // Case 3: native + split bundled (raw & minified)
+    {
+      const nativeA = await import(pathToFileURL(path.join(dir, 'src/sp_a.mjs')).href);
+      const nativeB = await import(pathToFileURL(path.join(dir, 'src/sp_b.mjs')).href);
+      assert.equal(nativeA.other, nativeB);
+      assert.equal(nativeB.got, nativeB);
+      for (const minify of [false, true]) {
+        const outDir = path.join(dir, `dist-sp-${minify ? 'min' : 'raw'}`);
+        bundle({ entries: ['src/sp_a.mjs', 'src/sp_b.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, write: true, outDir });
+        fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+        const modA = await import(pathToFileURL(path.join(outDir, 'sp_a.js')).href);
+        const modB = await import(pathToFileURL(path.join(outDir, 'sp_b.js')).href);
+        assert.equal(modA.other, modB, `sp_a.other !== sp_b for minify=${minify}`);
+        assert.equal(modB.got, modB, `sp_b.got !== sp_b for minify=${minify}`);
+      }
+    }
+
+    // Case 4 (Sol catch): Concurrent import(A) + import(B) on cyclic TLA pair where B finishes
+    // early and cycle-root A rejects later -> both stay pending until A rejects with SAME error!
+    {
+      writeFiles(dir, {
+        'src/gate_tla.mjs': 'export let rejA; export const gateA = new Promise((_, r) => { rejA = r; });\n',
+        'src/pair_a.mjs': 'import { gateA } from "./gate_tla.mjs"; import "./pair_b.mjs"; await gateA; export const a = 1;\n',
+        'src/pair_b.mjs': 'import "./pair_a.mjs"; await 0; export const b = 2;\n',
+        'src/pair_entry.mjs': `
+          import { rejA } from './gate_tla.mjs';
+          export async function run() {
+            let settledA = false, settledB = false;
+            const settleOrd = [];
+            const pA = import('./pair_a.mjs').finally(() => { settledA = true; });
+            const pB1 = import('./pair_b.mjs').finally(() => { settledB = true; settleOrd.push('B1'); });
+            await new Promise(r => setTimeout(r, 15));
+            const pB2 = import('./pair_b.mjs').finally(() => { settleOrd.push('B2'); });
+            const beforeReject = [settledA, settledB];
+            const boom = new Error('CYCLE_ROOT_BOOM');
+            rejA(boom);
+            const [rA, rB1, rB2] = await Promise.allSettled([pA, pB1, pB2]);
+            return {
+              beforeReject,
+              stA: rA.status,
+              stB1: rB1.status,
+              stB2: rB2.status,
+              sameErr: rA.reason === rB1.reason && rB1.reason === rB2.reason && rA.reason === boom,
+              settleOrd,
+            };
+          }
+        `,
+      });
+      const nativeMod = await import(pathToFileURL(path.join(dir, 'src/pair_entry.mjs')).href);
+      const expected = await nativeMod.run();
+      assert.deepEqual(expected, {
+        beforeReject: [false, false],
+        stA: 'rejected',
+        stB1: 'rejected',
+        stB2: 'rejected',
+        sameErr: true,
+        settleOrd: ['B1', 'B2'],
+      });
+      for (const minify of [false, true]) {
+        const res = bundle({ entry: 'src/pair_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `pair-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(await mod.run(), expected, `concurrent cyclic TLA pair failed for minify=${minify}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
