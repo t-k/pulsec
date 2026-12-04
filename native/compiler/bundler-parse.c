@@ -404,6 +404,32 @@ static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
+/* Inspect tokens strictly before `tok_idx` (unwrapping enclosing `(`) in O(1) using the already-lexed token stream,
+ * immune to line/block comments and regex literals (e.g. `/[//]/.test(""); ++x`, `delete ( // c\n ns.x)`). */
+static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_idx, uint32_t tok_idx) {
+  uint32_t flags = 0U;
+  uint32_t p = tok_idx;
+  if (p > min_idx && (b_is_p(src, &toks[p - 1U], '(') || b_is_p(src, &toks[p - 1U], ']') || b_is_p(src, &toks[p - 1U], '}'))) {
+    flags |= BND_REF_PREV_LPAREN;
+  }
+  while (p > min_idx && b_is_p(src, &toks[p - 1U], '(')) p--;
+  if (p > min_idx) {
+    const bnd_tok_t *pt = &toks[p - 1U];
+    if (pt->kind == BT_PUNCT && pt->len == 2U &&
+        ((src[pt->start] == '+' && src[pt->start + 1U] == '+') ||
+         (src[pt->start] == '-' && src[pt->start + 1U] == '-'))) {
+      flags |= BND_REF_PREV_UPDATE;
+    } else if (pt->kind == BT_IDENT && b_tok_eq(src, pt, "delete", 6U)) {
+      flags |= BND_REF_PREV_DELETE;
+    } else if (pt->kind == BT_IDENT && b_tok_eq(src, pt, "new", 3U)) {
+      flags |= BND_REF_PREV_NEW;
+    } else if (b_is_p(src, pt, '(') || b_is_p(src, pt, ']') || b_is_p(src, pt, '}')) {
+      flags |= BND_REF_PREV_LPAREN;
+    }
+  }
+  return flags;
+}
+
 static bool b_is_regex_kw(const uint8_t *s, uint32_t st, uint32_t len) {
   switch (len) {
     case 2: return memcmp(s + st, "in", 2) == 0 || memcmp(s + st, "of", 2) == 0 || memcmp(s + st, "do", 2) == 0;
@@ -1885,17 +1911,19 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                       if (!shadowed_param) {
                         bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
                           (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
-                          (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}')));
+                          (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
+                           b_is_p(src, &toks[pk + 1U], '=')));
+                        uint32_t pflags = b_ref_prev_flags(src, toks, ts, pk);
                         int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
                         if (imp_i >= 0) {
                           if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
-                                          BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U)) < 0 ||
+                                          BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
                               !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
                         } else {
                           int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
                           if (dec_i >= 0) {
                             if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
-                                            is_sh ? BND_REF_SHORTHAND : 0U) < 0 ||
+                                            (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
                                 !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
                           }
                         }
@@ -2219,17 +2247,19 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                     if (!shadowed_param) {
                       bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
                         (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
-                        (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}')));
+                        (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
+                         b_is_p(src, &toks[pk + 1U], '=')));
+                      uint32_t pflags = b_ref_prev_flags(src, toks, ts, pk);
                       int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
                       if (imp_i >= 0) {
                         if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
-                                        BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U)) < 0 ||
+                                        BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
                             !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
                       } else {
                         int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
                         if (dec_i >= 0) {
                           if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
-                                          is_sh ? BND_REF_SHORTHAND : 0U) < 0 ||
+                                          (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
                               !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
                         }
                       }
@@ -2311,7 +2341,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
         if (at_prop && k + 1U <= te) {
           if (b_is_p(src, &toks[k + 1U], ':') || b_is_p(src, &toks[k + 1U], '(')) continue;
-          if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}')) is_shorthand = true;
+          if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}') ||
+              b_is_p(src, &toks[k + 1U], '=')) is_shorthand = true;
         }
       } else if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 2U &&
                  (at_member_start || in_cls_nl) &&
@@ -2355,9 +2386,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (toks[k].flags & BTF_DECL_NAME) continue;
 
       /* Resolve against top-level imports or declarations (O(1) hash index!) */
+      uint32_t pflags = b_ref_prev_flags(src, toks, ts, k);
       int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[k].start, toks[k].len, ih);
       if (imp_i >= 0) {
-        uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U);
+        uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U) | pflags;
         /* Detect `ns.f()` method call to preserve `this` (Astra Must Fix #3) */
         if (m->imports[imp_i].is_namespace && k + 3U <= te &&
             b_is_p(src, &toks[k + 1U], '.') && toks[k + 2U].kind == BT_IDENT &&
@@ -2371,7 +2403,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
       int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[k].start, toks[k].len, ih);
       if (dec_i >= 0) {
-        uint32_t rflags = is_shorthand ? BND_REF_SHORTHAND : 0U;
+        uint32_t rflags = (is_shorthand ? BND_REF_SHORTHAND : 0U) | pflags;
         if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags) < 0 ||
             !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
         continue;

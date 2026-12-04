@@ -2680,3 +2680,275 @@ test('ESM semantics Sol R2: split CJS conditional/cyclic require, isolated ns ed
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regression: external+TLA import order, destructuring default on hoisted let, ns.read() indirect this, (ns.x)=42, dynamic/multi-entry TLA gate, fn.name & line-comment prefix ++', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-all-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. External import before internal TLA import
+      'src/ext-before.mjs': 'globalThis.__extOrd.push("external"); globalThis.__extHelper = () => 7;\n',
+      'src/ext-dep.mjs': 'globalThis.__extOrd.push("dep"); const v = globalThis.__extHelper(); await 0; globalThis.__extOrd.push("resume"); export const val = v;\n',
+      'src/ext-entry.mjs': 'import "./ext-before.mjs"; import { val } from "./ext-dep.mjs"; export { val };\n',
+
+      // 2. Destructuring default on re-exported TLA `let`
+      'src/destr-dep.mjs': 'await 0; export let x = 1; export function setDef() { ({ x = 3 } = {}); }\n',
+      'src/destr-entry.mjs': 'export { x, setDef } from "./destr-dep.mjs";\n',
+
+      // 3. Namespace indirect function call (`make()` and swapped binding)
+      'src/ns-make.mjs': 'export function make() { return function () { return this.x; }; }\n',
+      'src/ns-call-lib.mjs': 'import { make } from "./ns-make.mjs"; export const x = 42; export const read = make(); export let swapped = () => 0; export function doSwap() { swapped = function () { return this.x; }; }\n',
+      'src/ns-call-entry.mjs': 'import * as ns from "./ns-call-lib.mjs"; ns.doSwap(); export const out = [ns.read(), ns.swapped()];\n',
+
+      // 4. Parenthesized namespace property writes
+      'src/ns-paren-lib.mjs': 'export let x = 1;\n',
+      'src/ns-paren-assign.mjs': 'import * as ns from "./ns-paren-lib.mjs"; let err = null; try { (ns.x) = 42; } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+      'src/ns-paren-inc.mjs': 'import * as ns from "./ns-paren-lib.mjs"; let err = null; try { ((ns.x))++; } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+      'src/ns-paren-del.mjs': 'import * as ns from "./ns-paren-lib.mjs"; let err = null; try { delete (ns.x); } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+
+      // 5a. TLA sibling gate inside dynamic import()
+      'src/dyn-gate.mjs': 'let res; export const gate = new Promise(r => { res = r; }); export function release(v) { res(v); }\n',
+      'src/dyn-wait.mjs': 'import { gate } from "./dyn-gate.mjs"; export const ans = await gate;\n',
+      'src/dyn-rel.mjs': 'import { release } from "./dyn-gate.mjs"; release(42);\n',
+      'src/dyn-feat.mjs': 'import { ans } from "./dyn-wait.mjs"; import "./dyn-rel.mjs"; export { ans };\n',
+      'src/dyn-entry.mjs': 'export async function run() { const m = await import("./dyn-feat.mjs"); return m.ans; }\n',
+
+      // 5b. TLA sibling gate where wait module is also a 2nd entry
+      'src/me-gate.mjs': 'let res; export const gate = new Promise(r => { res = r; }); export function release(v) { res(v); }\n',
+      'src/me-wait.mjs': 'import { gate } from "./me-gate.mjs"; export const ans = await gate;\n',
+      'src/me-rel.mjs': 'import { release } from "./me-gate.mjs"; release(42);\n',
+      'src/me-entry.mjs': 'import { ans } from "./me-wait.mjs"; import "./me-rel.mjs"; export { ans };\n',
+
+      // 6. Non-split TLA re-exported `let`: `(x = () => 1).name` and `++ // comment\n x`
+      'src/tla-name-dep.mjs': [
+        'await 0;',
+        'export let x = 0;',
+        'export let y = 10;',
+        'export function run() {',
+        '  const n1 = (x = () => 1).name;',
+        '  ++ // line comment between prefix ++ and hoisted let',
+        '    y;',
+        '  return { n1, y };',
+        '}',
+      ].join('\n') + '\n',
+      'src/tla-name-entry.mjs': 'export { x, y, run } from "./tla-name-dep.mjs";\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+
+        // 1. External + internal TLA import order
+        {
+          globalThis.__extOrd = [];
+          delete globalThis.__extHelper;
+          const outDir = path.join(dir, `ext-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.copyFileSync(path.join(dir, 'src/ext-before.mjs'), path.join(outDir, 'ext-before.mjs'));
+          const res = bundle({
+            entry: 'src/ext-entry.mjs',
+            cwd: dir,
+            format: 'esm',
+            splitting,
+            treeshake: true,
+            minify,
+            external: ['./ext-before.mjs'],
+          });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `ext ${tag}`);
+          assert.equal(mod.val, 7, `ext val (${tag})`);
+          assert.deepEqual(globalThis.__extOrd, ['external', 'dep', 'resume'], `ext order (${tag})`);
+        }
+
+        // 2. Destructuring default on re-exported TLA `let`
+        {
+          const outDir = path.join(dir, `destr-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/destr-entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `destr ${tag}`);
+          mod.setDef();
+          assert.equal(mod.x, 3, `destr x (${tag})`);
+        }
+
+        // 3. Namespace indirect function call
+        {
+          const outDir = path.join(dir, `nscall-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/ns-call-entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `nscall ${tag}`);
+          assert.deepEqual(mod.out, [42, 42], `ns.read()/ns.swapped() (${tag})`);
+        }
+
+        // 4. Parenthesized namespace property writes
+        for (const fname of ['src/ns-paren-assign.mjs', 'src/ns-paren-inc.mjs', 'src/ns-paren-del.mjs']) {
+          const outDir = path.join(dir, `nsp-${path.basename(fname, '.mjs')}-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: fname, cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `${fname} ${tag}`);
+          assert.deepEqual(mod.out, { x: 1, err: 'TypeError' }, `${fname} (${tag})`);
+        }
+
+        // 5a. Dynamic import() TLA sibling gate
+        {
+          const outDir = path.join(dir, `dyngate-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/dyn-entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `dyngate ${tag}`);
+          const ans = await withTimeout(mod.run(), 3000, `dyngate run ${tag}`);
+          assert.equal(ans, 42, `dyngate (${tag})`);
+        }
+
+        // 5b. Multi-entry TLA sibling gate (wait module is also an entry)
+        if (splitting) {
+          const outDir = path.join(dir, `megate-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entries: ['src/me-entry.mjs', 'src/me-wait.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry && c.fileName.includes('me-entry'));
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `megate ${tag}`);
+          assert.equal(mod.ans, 42, `megate (${tag})`);
+        }
+
+        // 6. `(x = () => 1).name` and `++ // comment\n y`
+        for (const keepNames of minify ? [false, true] : [false]) {
+          const outDir = path.join(dir, `tlaname-${splitting}-${minify}-${keepNames}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tla-name-entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, keepNames });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `tlaname ${tag} keepNames=${keepNames}`);
+          const r = mod.run();
+          assert.equal(r.y, 11, `tlaname y (${tag} keepNames=${keepNames})`);
+          assert.equal(mod.y, 11, `tlaname live y (${tag} keepNames=${keepNames})`);
+          if (!splitting || !minify || keepNames) {
+            assert.equal(r.n1, 'x', `tlaname fn.name (${tag} keepNames=${keepNames})`);
+          }
+        }
+      }
+    }
+  } finally {
+    delete globalThis.__extOrd;
+    delete globalThis.__extHelper;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R1 regressions: IIFE ns.read(), line-comment ++/delete ns.x, class static this.name & unused default, default-param destructuring, regex before ++x, one->ext->two order + sourcemap', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r1-fix-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1 & 2. IIFE/comma-op ns.read() and line-comment ++ / delete on ns.x
+      'src/iife-lib.mjs': 'export let x = 42; export const read = (() => function () { return this.x; })(); export const commaFn = (() => 0, function () { return this.x; });\n',
+      'src/iife-call.mjs': 'import * as ns from "./iife-lib.mjs"; export const out = [ns.read(), ns.commaFn()];\n',
+      'src/ns-lc-inc.mjs': 'import * as ns from "./iife-lib.mjs"; let err = null; try { ++ // comment\n ns.x; } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+      'src/ns-lc-del.mjs': 'import * as ns from "./iife-lib.mjs"; let err = null; try { delete ( // comment\n ns.x); } catch (e) { err = e.name; } export const out = { x: ns.x, err };\n',
+
+      // 3, 4, 5. TLA hoisted `let`: class static this.name, static get name(), unused destructuring default, default-param destructuring, regex /[//]/ before ++x
+      'src/tla-edge-dep.mjs': [
+        'await 0;',
+        'export let c1 = null;',
+        'export let c2 = null;',
+        'export let fn1 = null;',
+        'export let dp = 1;',
+        'export let rx = 10;',
+        'export function run() {',
+        '  c1 = class { static observed = this.name; };',
+        '  let getterHit = 0;',
+        '  c2 = class { static get name() { getterHit++; return "custom"; } };',
+        '  ({ fn1 = () => 1 } = { fn1: (0, () => 2) });',
+        '  const dpVal = (function(z = ({ dp = 3 } = {})) { return dp; })();',
+        '  /[//]/.test(""); ++rx;',
+        '  return { c1Name: c1.name, c1Obs: c1.observed, getterHit, fn1Name: fn1.name, dpVal, rx };',
+        '}',
+      ].join('\n') + '\n',
+      'src/tla-edge-entry.mjs': 'export { c1, c2, fn1, dp, rx, run } from "./tla-edge-dep.mjs";\n',
+
+      // 8 + Should Fix #2: one -> external -> two order across multi-entry splitting + sourcemap
+      'src/ord-one.mjs': 'globalThis.__ordMix.push("one"); export const one = 1;\n',
+      'src/ord-ext.mjs': 'globalThis.__ordMix.push("external"); export const ext = 2;\n',
+      'src/ord-two.mjs': 'globalThis.__ordMix.push("two"); export const two = 3;\n',
+      'src/ord-e1.mjs': 'import { one } from "./ord-one.mjs";\nimport { ext } from "./ord-ext.mjs";\nimport { two } from "./ord-two.mjs";\nexport const sum = one + ext + two;\n',
+      'src/ord-e2.mjs': 'import { two } from "./ord-two.mjs";\nexport const onlyTwo = two;\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        for (const [fname, expected] of [
+          ['src/iife-call.mjs', [42, 42]],
+          ['src/ns-lc-inc.mjs', { x: 42, err: 'TypeError' }],
+          ['src/ns-lc-del.mjs', { x: 42, err: 'TypeError' }],
+        ]) {
+          const outDir = path.join(dir, `ns-${path.basename(fname, '.mjs')}-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: fname, cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `${fname} ${tag}`);
+          assert.deepEqual(mod.out, expected, `${fname} (${tag})`);
+        }
+
+        {
+          const outDir = path.join(dir, `tla-edge-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tla-edge-entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, keepNames: true });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `tla-edge ${tag}`);
+          assert.deepEqual(mod.run(), { c1Name: 'c1', c1Obs: 'c1', getterHit: 0, fn1Name: '', dpVal: 3, rx: 11 }, `tla-edge (${tag})`);
+        }
+      }
+    }
+
+    // one -> external -> two order under multi-entry splitting + sourcemap check
+    for (const minify of [false, true]) {
+      globalThis.__ordMix = [];
+      const outDir = path.join(dir, `ord-mix-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'src/ord-ext.mjs'), path.join(outDir, 'ord-ext.mjs'));
+      const res = bundle({
+        entries: ['src/ord-e1.mjs', 'src/ord-e2.mjs'],
+        cwd: dir,
+        format: 'esm',
+        splitting: true,
+        treeshake: true,
+        minify,
+        sourcemap: true,
+        external: ['./ord-ext.mjs'],
+      });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      const e1 = res.chunks.find(c => c.isEntry && c.fileName.includes('ord-e1'));
+      const mod = await withTimeout(import(pathToFileURL(path.join(outDir, e1.fileName)).href), 3000, `ord-mix minify=${minify}`);
+      assert.equal(mod.sum, 6);
+      assert.deepEqual(globalThis.__ordMix, ['one', 'external', 'two'], `one->external->two order (minify=${minify})`);
+      if (!minify) {
+        const sm = JSON.parse(e1.map);
+        const extLineIdx = e1.code.split('\n').findIndex(l => l.includes('./ord-ext.mjs'));
+        assert.ok(extLineIdx >= 0, 'external import line present in e1');
+        const mapLines = sm.mappings.split(';');
+        assert.ok(mapLines[extLineIdx] && mapLines[extLineIdx].length > 0, 'hoisted external import line must have sourcemap mapping');
+      }
+    }
+  } finally {
+    delete globalThis.__ordMix;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

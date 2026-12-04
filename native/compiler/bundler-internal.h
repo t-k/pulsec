@@ -202,6 +202,7 @@ typedef struct {
   bool is_exported;
   bool is_shorthand;       /* shorthand object destructuring binding `{ a }` -> `{ a: a$1 }` */
   bool hoist_to_chunk_top; /* eager-evaluated lazy TLA export hoisted to top-level `let` for live re-exports (Sol R4 #1) */
+  bool has_write_ref;      /* true if any write/update reference targets this decl (precomputed in O(R)) */
 } bnd_decl_t;
 
 typedef struct {
@@ -244,9 +245,13 @@ typedef struct {
 } bnd_stmt_t;
 
 enum {
-  BND_REF_SHORTHAND  = 1U << 0, /* `{ y }` -> `{ y: renamed }` */
-  BND_REF_NS_CALL    = 1U << 1, /* `ns.f()` -> preserve `this` */
-  BND_REF_IS_IMPORT  = 1U << 2, /* refers to `imports[target_idx]` instead of `decls[target_idx]` */
+  BND_REF_SHORTHAND   = 1U << 0, /* `{ y }` -> `{ y: renamed }` */
+  BND_REF_NS_CALL     = 1U << 1, /* `ns.f()` -> preserve `this` */
+  BND_REF_IS_IMPORT   = 1U << 2, /* refers to `imports[target_idx]` instead of `decls[target_idx]` */
+  BND_REF_PREV_UPDATE = 1U << 3, /* preceded (unwrapping parens) by prefix `++` or `--` */
+  BND_REF_PREV_DELETE = 1U << 4, /* preceded (unwrapping parens) by `delete` */
+  BND_REF_PREV_NEW    = 1U << 5, /* preceded (unwrapping parens) by `new` */
+  BND_REF_PREV_LPAREN = 1U << 6, /* preceded (unwrapping parens) by `(` / `]` / `}` */
 };
 
 typedef struct {

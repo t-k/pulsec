@@ -362,4 +362,31 @@ test('Sol R1 minifier regressions: async() call, for ((x) of), target()\\n{}, co
     const out11 = minify(src11, { module: true, mangle }).code;
     assert.equal(runJs(out11.replace('export const r=', 'return ')), 'number:undefined:-6:6');
   }
+
+  // Regressions: local `async` in `return async * 3` / `async[0](1)`, braceless `for-of` + `if/else`,
+  // `keepNames` with single-arg arrow `value => value`, and destructuring default on outer-scope `let`.
+  const m12 = minify('function f() { const async = 7; return async * 3; } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m12.replace('export const r=', 'return ')), 21);
+
+  const m13 = minify('function f() { const async = [(n) => n + 1]; return async[0](1); } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m13.replace('export const r=', 'return ')), 2);
+
+  const m14 = minify('const value = 9; let out = 0; for (let value of [3]) if (false) out = 1; else out = value; export const r = out;', { module: true }).code;
+  assert.equal(runJs(m14.replace('export const r=', 'return ')), 3);
+
+  const m15 = minify('const veryLongName = value => value; export const r = veryLongName.name;', { module: true, keepNames: true }).code;
+  assert.equal(runJs(m15.replace('export const r=', 'return ')), 'veryLongName');
+
+  const m16 = minify('let longOuter = 1; function setDef() { ({ longOuter = 3 } = {}); } setDef(); export const r = longOuter;', { module: true }).code;
+  assert.equal(runJs(m16.replace('export const r=', 'return ')), 3);
+
+  // Sol R1 regressions: class field multiline `1 +\n async * 3`, braceless `for-of` with `return\n`, `keepNames` default param
+  const m17 = minify('const async = 7; class C { field = 1 +\n async * 3; } export const r = new C().field;', { module: true }).code;
+  assert.equal(runJs(m17.replace('export const r=', 'return ')), 22);
+
+  const m18 = minify('function f() { const value = 9; let out = 0; for (let value of []) return\n out = value; return out; } export const r = f();', { module: true }).code;
+  assert.equal(runJs(m18.replace('export const r=', 'return ')), 9);
+
+  const m19 = minify('function f(descriptive = value => value) { return descriptive.name; } export const r = f();', { module: true, keepNames: true }).code;
+  assert.equal(runJs(m19.replace('export const r=', 'return ')), 'descriptive');
 });

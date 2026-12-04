@@ -1,6 +1,6 @@
 splitting: false, true
-tlaGraph: none, static_sibling_gate, entry_cycle_tla, dynamic_import_tla
+tlaGraph: none, static_sibling_gate, entry_cycle_tla, dynamic_import_tla, dynamic_sibling_gate, multi_entry_tla_wait
 bindingKind: const_init, let_init, let_uninit, class_decl, function_decl, var_decl
-reexport: direct, entry_reexport, ns_prop_only, ns_escaped
+reexport: direct, entry_reexport, ns_prop_only, ns_escaped, ns_paren_write, ns_indirect_call
 minify: false, true
 treeshake: false, true
