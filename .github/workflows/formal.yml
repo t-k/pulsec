@@ -67,16 +67,20 @@ jobs:
           curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
             | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
-      - name: Install Clang / LLVM 20 dev packages for PAL
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-20 llvm-20-dev libclang-cpp20-dev libclang-20-dev g++
       - name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
         id: cache-pal
         uses: actions/cache@v5.0.3
         with:
           path: ~/.local/share/pal-${{ env.PAL_COMMIT }}
           key: pal-${{ runner.os }}-${{ runner.arch }}-llvm20-${{ env.PAL_COMMIT }}
+      - name: Install Clang / LLVM 20 packages for PAL
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          if [ "${{ steps.cache-pal.outputs.cache-hit }}" = "true" ]; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang-20 libclang-cpp20 libclang1-20
+          else
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends clang-20 llvm-20-dev libclang-cpp20-dev libclang-20-dev g++
+          fi
       - name: Build pinned FStarLang/pal
         if: steps.cache-pal.outputs.cache-hit != 'true'
         run: |
@@ -103,13 +107,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Install CBMC and Z3
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cbmc z3
-      - name: Download pinned TLA+ tools (v1.8.0)
         run: |
-          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
+      - name: Cache pinned TLA+ tools (v1.8.0)
+        id: cache-tla
+        uses: actions/cache@v5.0.3
+        with:
+          path: ~/.local/share/tla-1.8.0
+          key: tla2tools-v1.8.0
+      - name: Download pinned TLA+ tools (v1.8.0)
+        if: steps.cache-tla.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/share/tla-1.8.0"
+          curl -fsSL --retry 3 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.local/share/tla-1.8.0/tla2tools.jar"
       - name: Run CBMC C memory and arithmetic proofs
         run: sh scripts/verify-cbmc.sh
       - name: Run Z3 SIMD equivalence proofs
         run: sh scripts/verify-smt.sh
       - name: Run TLA+ concurrency and release model checks
-        run: TLA2TOOLS_JAR=/tmp/tla2tools.jar sh scripts/verify-tla.sh
+        run: TLA2TOOLS_JAR="$HOME/.local/share/tla-1.8.0/tla2tools.jar" sh scripts/verify-tla.sh

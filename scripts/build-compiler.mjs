@@ -1,10 +1,36 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { coldSource, simdSource } from './native-simd-source.mjs';
+
+function spawnAsync(cmd, args, options = {}) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(cmd, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stderr?.on('data', (d) => { stderr += d; });
+    child.on('error', (error) => resolvePromise({ status: null, stdout, stderr, error }));
+    child.on('close', (status) => resolvePromise({ status, stdout, stderr, error: null }));
+  });
+}
+
+async function runPool(tasks, limit = Math.max(1, availableParallelism())) {
+  const results = new Array(tasks.length);
+  let next = 0;
+  const workerCount = Math.min(limit, tasks.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (next < tasks.length) {
+      const idx = next++;
+      results[idx] = await tasks[idx]();
+    }
+  }));
+  return results;
+}
 
 const { values } = parseArgs({ options: {
   'scalar-scans': { type: 'boolean' },
@@ -119,68 +145,68 @@ try {
   const validator = resolve(scratch, 'validate-js.o');
   const validatorSources = ['-std=c++20', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     ...auditFlags, '-isystem', headers, 'native/compiler/validate-js.cc'];
-  const checked = spawnSync(cpp, [...validatorSources, '-c', '-o', validator], { cwd: root, encoding: 'utf8' });
-  // A build that must ship the V8 addons says so; otherwise a failure here leaves them out.
-  if ((values['audit-v8'] || windows || process.env.PULSEC_REQUIRE_V8_ADDONS === '1') && checked.status !== 0) {
-    throw new Error((checked.stderr || checked.error?.message) + (/STL1000/.test(checked.stderr ?? '') ?
-      '\nThis clang is older than the MSVC standard library expects. Update LLVM, or set PULSEC_ALLOW_STL_MISMATCH=1 to build with this pair.' : ''));
-  }
   const fastStripObj = resolve(scratch, 'fast-strip.o');
   const fastStripArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/fast-strip.c', '-o', fastStripObj];
-  const fastStripBuilt = spawnSync(compiler, fastStripArgs, { cwd: root, encoding: 'utf8' });
-  if (fastStripBuilt.status !== 0) throw new Error(fastStripBuilt.stderr || fastStripBuilt.error?.message);
   const dtsObj = resolve(scratch, 'dts.o');
   const dtsArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/dts.c', '-o', dtsObj];
-  const dtsBuilt = spawnSync(compiler, dtsArgs, { cwd: root, encoding: 'utf8' });
-  if (dtsBuilt.status !== 0) throw new Error(dtsBuilt.stderr || dtsBuilt.error?.message);
   const dtsBatchObj = resolve(scratch, 'dts-batch.o');
   const dtsBatchArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/dts-batch.c', '-o', dtsBatchObj];
-  const dtsBatchBuilt = spawnSync(compiler, dtsBatchArgs, { cwd: root, encoding: 'utf8' });
-  if (dtsBatchBuilt.status !== 0) throw new Error(dtsBatchBuilt.stderr || dtsBatchBuilt.error?.message);
   const analyzerObj = resolve(scratch, 'analyzer.o');
   const analyzerArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/analyzer.c', '-o', analyzerObj];
-  const analyzerBuilt = spawnSync(compiler, analyzerArgs, { cwd: root, encoding: 'utf8' });
-  if (analyzerBuilt.status !== 0) throw new Error(analyzerBuilt.stderr || analyzerBuilt.error?.message);
   const minifierObj = resolve(scratch, 'minifier.o');
   const minifierArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/minifier.c', '-o', minifierObj];
-  const minifierBuilt = spawnSync(compiler, minifierArgs, { cwd: root, encoding: 'utf8' });
-  if (minifierBuilt.status !== 0) throw new Error(minifierBuilt.stderr || minifierBuilt.error?.message);
   const bundlerParseObj = resolve(scratch, 'bundler-parse.o');
   const bundlerParseArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/bundler-parse.c', '-o', bundlerParseObj];
-  const bundlerParseBuilt = spawnSync(compiler, bundlerParseArgs, { cwd: root, encoding: 'utf8' });
-  if (bundlerParseBuilt.status !== 0) throw new Error(bundlerParseBuilt.stderr || bundlerParseBuilt.error?.message);
   const bundlerObj = resolve(scratch, 'bundler.o');
   const bundlerArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-I', 'native/runtime', '-I', 'native/compiler',
     ...(values['scalar-scans'] ? ['-DTMT_SCALAR_SCANS'] : []),
     '-c', 'native/compiler/bundler.c', '-o', bundlerObj];
-  const bundlerBuilt = spawnSync(compiler, bundlerArgs, { cwd: root, encoding: 'utf8' });
-  if (bundlerBuilt.status !== 0) throw new Error(bundlerBuilt.stderr || bundlerBuilt.error?.message);
   // Build the F*/Pulse Translation Validator strictly unpatched (no coldSource/simdSource rewriting).
   const validatorObj = resolve(scratch, 'validator.o');
   const validatorArgs = ['-std=c11', '-O3', ...cpuFlags, ...position, ...platform, '-fvisibility=hidden',
     '-Wall', '-Wextra', '-Werror', '-Wno-parentheses', '-I', 'native/runtime', '-I', 'native/compiler/generated/validator',
     '-c', 'native/compiler/generated/validator/TmtPulseValidator.c', '-o', validatorObj];
-  const validatorBuilt = spawnSync(compiler, validatorArgs, { cwd: root, encoding: 'utf8' });
-  if (validatorBuilt.status !== 0) throw new Error(validatorBuilt.stderr || validatorBuilt.error?.message);
+
+  // Stage 1: Compile all independent C/C++ object files in parallel across all available CPU cores.
+  const [checked, fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt] =
+    await runPool([
+      () => spawnAsync(cpp, [...validatorSources, '-c', '-o', validator], { cwd: root }),
+      () => spawnAsync(compiler, fastStripArgs, { cwd: root }),
+      () => spawnAsync(compiler, dtsArgs, { cwd: root }),
+      () => spawnAsync(compiler, dtsBatchArgs, { cwd: root }),
+      () => spawnAsync(compiler, analyzerArgs, { cwd: root }),
+      () => spawnAsync(compiler, minifierArgs, { cwd: root }),
+      () => spawnAsync(compiler, bundlerParseArgs, { cwd: root }),
+      () => spawnAsync(compiler, bundlerArgs, { cwd: root }),
+      () => spawnAsync(compiler, validatorArgs, { cwd: root }),
+    ]);
+  // A build that must ship the V8 addons says so; otherwise a failure here leaves them out.
+  if ((values['audit-v8'] || windows || process.env.PULSEC_REQUIRE_V8_ADDONS === '1') && checked.status !== 0) {
+    throw new Error((checked.stderr || checked.error?.message) + (/STL1000/.test(checked.stderr ?? '') ?
+      '\nThis clang is older than the MSVC standard library expects. Update LLVM, or set PULSEC_ALLOW_STL_MISMATCH=1 to build with this pair.' : ''));
+  }
+  for (const res of [fastStripBuilt, dtsBuilt, dtsBatchBuilt, analyzerBuilt, minifierBuilt, bundlerParseBuilt, bundlerBuilt, validatorBuilt]) {
+    if (res.status !== 0) throw new Error(res.stderr || res.error?.message);
+  }
   const pthreadFlag = (!windows && !macOS) ? ['-pthread'] : [];
   const napiModuleFlags = ['-I', 'native/compiler/generated/validator', fastStripObj, dtsObj, dtsBatchObj, analyzerObj, minifierObj, bundlerParseObj, bundlerObj, validatorObj, ...pthreadFlag];
   const moduleFlags = [
@@ -299,69 +325,81 @@ try {
     ['compiler-module.node', moduleFlags, 'native/compiler/generated'],
   ];
   const preparedSources = new Map();
+  let srcIdx = 0;
+  for (const [, , source] of targets) {
+    if (!preparedSources.has(source)) {
+      const subScratch = resolve(scratch, `gen-${srcIdx++}`);
+      mkdirSync(subScratch, { recursive: true });
+      preparedSources.set(source, simdSource(root, coldSource(root, source + '/Custard.c', subScratch), subScratch, values['scalar-scans']));
+    }
+  }
+  let copyModuleFromNapi = false;
+  const linkTasks = [];
   for (const [name, flags, source] of targets) {
     if (name === 'compiler-module.node' && checked.status !== 0 && !values['abi-only'] && !values['audit-v8']) {
-      // Without V8 headers, compiler-module.node has the exact same inputs as compiler-napi.node.
-      copyFileSync(resolve(scratch, 'compiler-napi.node'), resolve(scratch, 'compiler-module.node'));
+      copyModuleFromNapi = true;
       continue;
     }
-    let input = preparedSources.get(source);
-    if (!input) {
-      input = simdSource(root, coldSource(root, source + '/Custard.c', scratch), scratch, values['scalar-scans']);
-      preparedSources.set(source, input);
-    }
-    const pgoArgs = [];
-    if (usePgo && clang && name === 'compiler-module.node') {
-      const profRaw = resolve(scratch, 'compiler.profraw');
-      const profData = resolve(scratch, 'compiler.profdata');
-      const instOut = resolve(scratch, name);
-      const instArgs = [...common, ...flags, '-fprofile-instr-generate=' + profRaw, '-I', source, input, '-o', instOut];
-      const instBuilt = spawnSync(compiler, instArgs, { cwd: root, encoding: 'utf8' });
-      if (instBuilt.status === 0) {
-        // Train on real-world TS/MTS/TSX benchmarks if present, otherwise on built-in synthetic samples.
-        const trainCode = `
-          const fs = require('fs');
-          const addon = { exports: {} };
-          process.dlopen(addon, ${JSON.stringify(instOut)});
-          const emit = addon.exports.emitTypeScript;
-          for (const f of [
-            'build/compiler-upstream/official-oxc-transform-renderer.ts.json',
-            'build/compiler-upstream/official-oxc-transform-table.tsx.json',
-            'build/compiler-upstream/official-oxc-transform-UserSettings.tsx.json',
-            'build/compiler-upstream/official-swc-next-App.tsx.json',
-          ]) {
-            if (!fs.existsSync(f)) continue;
-            const rows = JSON.parse(fs.readFileSync(f, 'utf8'));
-            for (const r of rows) {
-              const b = Buffer.from(r.source, 'base64');
-              const fl = /\\.tsx$/i.test(r.file) ? 1 : 0;
-              for (let i = 0; i < 10; i++) emit(b, fl);
-            }
-          }
-          if (fs.existsSync('build/fable/corpora/as-mts.json')) {
-            const rows = JSON.parse(fs.readFileSync('build/fable/corpora/as-mts.json', 'utf8'));
-            for (let i = 0; i < rows.length; i++) {
-              const b = Buffer.from(rows[i].source, 'base64');
-              if (typeof emit(b, 2) === 'string') {
-                for (let k = 0; k < 4; k++) emit(b, 2);
+    const input = preparedSources.get(source);
+    linkTasks.push(async () => {
+      const pgoArgs = [];
+      if (usePgo && clang && name === 'compiler-module.node') {
+        const profRaw = resolve(scratch, 'compiler.profraw');
+        const profData = resolve(scratch, 'compiler.profdata');
+        const instOut = resolve(scratch, name);
+        const instArgs = [...common, ...flags, '-fprofile-instr-generate=' + profRaw, '-I', source, input, '-o', instOut];
+        const instBuilt = await spawnAsync(compiler, instArgs, { cwd: root });
+        if (instBuilt.status === 0) {
+          const trainCode = `
+            const fs = require('fs');
+            const addon = { exports: {} };
+            process.dlopen(addon, ${JSON.stringify(instOut)});
+            const emit = addon.exports.emitTypeScript;
+            for (const f of [
+              'build/compiler-upstream/official-oxc-transform-renderer.ts.json',
+              'build/compiler-upstream/official-oxc-transform-table.tsx.json',
+              'build/compiler-upstream/official-oxc-transform-UserSettings.tsx.json',
+              'build/compiler-upstream/official-swc-next-App.tsx.json',
+            ]) {
+              if (!fs.existsSync(f)) continue;
+              const rows = JSON.parse(fs.readFileSync(f, 'utf8'));
+              for (const r of rows) {
+                const b = Buffer.from(r.source, 'base64');
+                const fl = /\\.tsx$/i.test(r.file) ? 1 : 0;
+                for (let i = 0; i < 10; i++) emit(b, fl);
               }
             }
+            if (fs.existsSync('build/fable/corpora/as-mts.json')) {
+              const rows = JSON.parse(fs.readFileSync('build/fable/corpora/as-mts.json', 'utf8'));
+              for (let i = 0; i < rows.length; i++) {
+                const b = Buffer.from(rows[i].source, 'base64');
+                if (typeof emit(b, 2) === 'string') {
+                  for (let k = 0; k < 4; k++) emit(b, 2);
+                }
+              }
+            }
+          `;
+          const trained = await spawnAsync(process.execPath, ['-e', trainCode], { cwd: root });
+          const profTool = macOS ? 'xcrun' : 'llvm-profdata';
+          const profCmd = macOS ? ['llvm-profdata', 'merge', '-output=' + profData, profRaw] : ['merge', '-output=' + profData, profRaw];
+          if (trained.status === 0 && existsSync(profRaw) && (await spawnAsync(profTool, profCmd, { cwd: root })).status === 0) {
+            pgoArgs.push('-fprofile-instr-use=' + profData, '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled');
           }
-        `;
-        const trained = spawnSync(process.execPath, ['-e', trainCode], { cwd: root, encoding: 'utf8' });
-        const profTool = macOS ? 'xcrun' : 'llvm-profdata';
-        const profCmd = macOS ? ['llvm-profdata', 'merge', '-output=' + profData, profRaw] : ['merge', '-output=' + profData, profRaw];
-        if (trained.status === 0 && existsSync(profRaw) && spawnSync(profTool, profCmd, { cwd: root, encoding: 'utf8' }).status === 0) {
-          pgoArgs.push('-fprofile-instr-use=' + profData, '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled');
         }
       }
-    }
-    const args = [...common, ...flags, ...pgoArgs, '-I', source, input, '-o', resolve(scratch, name)];
-    const built = spawnSync(compiler, ['-flto', ...args], { cwd: root, encoding: 'utf8' });
-    if (built.error) throw built.error;
-    const result = built.status === 0 ? built : spawnSync(compiler, args, { cwd: root, encoding: 'utf8' });
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error(result.stderr || built.stderr);
+      const args = [...common, ...flags, ...pgoArgs, '-I', source, input, '-o', resolve(scratch, name)];
+      const built = await spawnAsync(compiler, ['-flto', ...args], { cwd: root });
+      if (built.error) throw built.error;
+      const result = built.status === 0 ? built : await spawnAsync(compiler, args, { cwd: root });
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error(result.stderr || built.stderr);
+    });
+  }
+  // Stage 2: Build all native .node addons in parallel across available CPU cores.
+  await runPool(linkTasks);
+  if (copyModuleFromNapi) {
+    // Without V8 headers, compiler-module.node has the exact same inputs as compiler-napi.node.
+    copyFileSync(resolve(scratch, 'compiler-napi.node'), resolve(scratch, 'compiler-module.node'));
   }
   for (const name of binaries) renameSync(resolve(scratch, name), resolve(output, name));
   if (checked.status !== 0) rmSync(resolve(output, javascript), { force: true });

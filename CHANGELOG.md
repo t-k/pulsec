@@ -1,0 +1,61 @@
+# Changelog
+
+All notable changes to `pulsec` and the `@pulsec/*` package family are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.6] - 2026-12-04
+
+### Added
+- **Source Map v3 Full Composition (`Bundle + Minify`)**: Added `tmt_minify_js_mapped` (`native/compiler/minifier.c`) and composed minifier token mappings with statement-level bundle mappings in `native/compiler/bundler.c`, supporting UTF-16 code-unit columns, LF/CRLF/standalone-CR newlines, `export` prefix column offsets, and ECMA-426 1-field unmapped segments for synthetic wrappers (`export{...}`).
+- **Bundler SIMD Scanner Integration**: Integrated shared NEON/SSE2 `tmt_simd_scan.h` (`tmt_id_lut`, `tmt_simd_scan`, `tmt_comment_run`) into `native/compiler/bundler-parse.c` with overflow-safe remaining-length checks.
+- **C with PAL Unbounded Tree Shaking Proofs**: Added `bnd_ts_next_wq_cap` and `bnd_ts_mark_live_bit` F\*/Pulse proofs in `native/compiler/bundler-internal.h`, exercised directly inside `run_tree_shaking()`.
+- **Compatibility & Browser E2E Tests**: Added `packages/bundler/test/esm-semantics.test.mjs`, `packages/bundler/test/esbuild-rollup-compat.test.mjs`, and real headless Chrome CDP HMR E2E test (`packages/bundler/test/hmr-browser.test.mjs`).
+- **Documentation**: Added root `CHANGELOG.md`, expanded `@pulsec/bundler` and `@pulsec/minifier` READMEs, and documented the `@pulsec/*` package ecosystem in `README.md`.
+
+### Changed
+- **Standard ESM Dynamic Import Semantics (`splitting: false`)**:
+  - Replaced completion-flag lazy wrappers with Promise-cached wrappers (`__lazy_p_mK`) that deduplicate concurrent `Promise.all([import(), import()])` calls and memoize evaluation rejections per ECMA-262.
+  - Added cycle-safe lazy evaluation (`__lazy_started_mK` + pre-bound live-getter namespace) to prevent stack overflows and deadlocks on cyclic lazy module graphs.
+  - Upgraded Module Namespace Objects to null-prototype sealed objects (`Object.seal(Object.defineProperties(Object.create(null), ...))`).
+  - Explicitly reject external static `import` statements inside lazily loaded modules when `splitting: false` (requiring `splitting: true` to preserve lazy evaluation).
+- **Conditional Exports Separation**: `resolver_resolve` now separates `import` (`import`/`module`/`default`/`node`/`browser`) and `require` (`require`/`node`/`default`) condition sets and `main`/`module` precedence for dual packages.
+- **O(N) Monotonic Source Map Cursor**: Replaced repeated prefix scans in `bundler.c` with a monotonic O(N) line/UTF-16 column cursor.
+- **Parallel Native Build & Faster CI**: Parallelized C/C++ object compilation and native `.node` linking in `scripts/build-compiler.mjs`, deduplicated CI/Formal workflows, enabled npm caching, and added `apt` timeouts and PAL/TLA+ cache optimizations.
+
+### Fixed
+- **Executable CLI Binaries**: Added executable permissions (`chmod +x`) to `packages/analyzer/bin/pulsec-analyze.mjs`, `packages/minifier/bin/pulsec-minify.mjs`, and `packages/bundler/bin/pulsec-bundle.mjs` so npm preserves all `bin` entries (`pulsec-analyze`, `pulsec-minify`, `pulsec-bundle`).
+- **Workspace Package Releases**: Bumped `@pulsec/analyzer` (`0.2.2`), `@pulsec/minifier` (`0.1.1`), and `@pulsec/bundler` (`0.1.1`) with full OIDC Trusted Publisher automation in `scripts/publish-packages.mjs`.
+
+## [0.4.5] - 2026-12-04
+
+### Added
+- **Initial Release of `@pulsec/bundler@0.1.0`** (`pulsec/bundler`): Native C11+SIMD JavaScript/TypeScript bundler with Tree Shaking, Scope Hoisting, Code Splitting, Inline Minification, Source Maps v3, `package.json` `exports`/`module`/`main` resolution, and HMR (`createBundler`, `createDevServer`, `createHmrRuntime`).
+- **Initial Release of `@pulsec/minifier@0.1.0`** (`pulsec/minifier`): Native C11+SIMD JavaScript minifier with whitespace/comment stripping, syntax shortening, constant/dead-branch folding, scope-aware `define` replacement, scope-aware identifier mangling, and raw/gzip/Brotli size benchmarking.
+- **Updated `@pulsec/vite@0.2.1` and `@pulsec/analyzer@0.2.1`**: Single `resolveEffectiveTsconfig` lookup per transform, TypeScript declaration subpath exports (`pulsec/analyzer`, `pulsec/minifier`, `pulsec/bundler`), and updated `"pulsec": "^0.4.5"` minimum dependency.
+- **Formal Verification & Benchmarks**: Added TLA+ `BundlerTreeShaking`, `BundlerHmrProtocol`, `BundlerWorkerPool`, CBMC bundler/minifier proofs, C with PAL `minifier.c`/`bundler-internal.h` kernels, and Three.js r179 (708 ES modules, 3.85 MB) real-world benchmark.
+
+### Changed
+- **Compiler & `.d.ts` Performance**: Stack-buffered source map emission, ASCII line table fast-path, single-pass `tmt_dts_prescan_utf8`, `dts.c` keyword fast-path + SIMD line scan, and 64KB `dts-batch.c` thread threshold — leading every benchmark case (`>= 1.00x`) across both Ubuntu 24.04 and macOS-15.
+- **Minifier Output Size**: Added `undefined -> void 0`, numeric normalization, consecutive declaration merging, bounded single-statement brace stripping, `else if (false)` removal, single-use `const x = expr; return x` inlining, and local compound assignment folding (matching esbuild/oxc-minify gzip & Brotli sizes).
+
+### Fixed
+- **Bundler P0/P1 Hardening**: Preserved side-effectful unused classes (`extends <expr>`, computed keys, `static` blocks/fields, decorators), checked all OOM paths in `run_tree_shaking()`, fixed Windows drive-letter absolute entry paths, fixed HMR ESM-to-CJS compilation and lexer-aware `import.meta.hot` rewriting, and added native TS lowering fallback.
+
+## [0.4.4] - 2026-12-03
+
+### Added
+- Native C11+SIMD `@pulsec/analyzer` (`pulsec/analyzer`) import/export/dependency graph analyzer and `pulsec/dts` batch declaration emitter.
+- Vite 8 / OXC compatibility and `tsconfig.json` semantic support in `@pulsec/vite`.
+- C with PAL (unbounded F\*/Pulse) verification for core C kernels.
+
+## [0.4.3] - 2026-12-02
+
+### Added
+- Native `isolatedDeclarations` `.d.ts` emitter (`emitDeclaration`, `emitDeclarations`, `bundleDeclarations`) and `@pulsec/dts` package.
+- `@pulsec/node`, `@pulsec/vite`, and `@pulsec/vitest` companion packages.
+
+## [0.4.2] - 2026-12-01
+
+### Added
+- Prebuilt native addons for 8 platforms (`darwin-arm64`, `darwin-x64`, `linux-arm64-gnu`, `linux-x64-gnu`, `linux-arm64-musl`, `linux-x64-musl`, `win32-arm64-msvc`, `win32-x64-msvc`) across Node.js 22, 24, and 26, plus ABI-independent Node-API fallback.

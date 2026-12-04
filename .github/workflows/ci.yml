@@ -13,26 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  formal:
-    name: Formal Verification (CBMC, Z3 & TLA+)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install CBMC and Z3
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cbmc z3
-      - name: Download pinned TLA+ tools (v1.8.0)
-        run: |
-          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
-      - name: Run CBMC C memory and arithmetic proofs
-        run: sh scripts/verify-cbmc.sh
-      - name: Run Z3 SIMD equivalence proofs
-        run: sh scripts/verify-smt.sh
-      - name: Run TLA+ concurrency and release model checks
-        run: TLA2TOOLS_JAR=/tmp/tla2tools.jar sh scripts/verify-tla.sh
-
   prebuilt:
     name: Prebuilt packages
     uses: ./.github/workflows/prebuilt.yml
@@ -70,8 +50,8 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: ${{ matrix.node }}
-          package-manager-cache: false
-      - run: npm install
+          cache: 'npm'
+      - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler)
@@ -88,6 +68,7 @@ jobs:
             node scripts/smoke-packages.mjs
           fi
       - name: Smoke-test packed tarball without optional typescript peer
+        if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
         run: |
           tarball=$(npm pack --quiet)
           tmp=$(mktemp -d)

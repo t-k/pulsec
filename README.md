@@ -146,6 +146,20 @@ node scripts/bench-ci.mjs --competitors-dir "$tmp" --rounds 7
 rm -rf "$tmp"
 ```
 
+## Companion Packages
+
+| Package | Description |
+| --- | --- |
+| [`@pulsec/bundler`](packages/bundler/README.md) | Native C11+SIMD JS/TS bundler (Tree Shaking, Scope Hoisting, Code Splitting, Composed Source Maps v3, Inline Minifier, HMR) |
+| [`@pulsec/minifier`](packages/minifier/README.md) | Native C11+SIMD JavaScript minifier with scope-aware identifier mangling and `define` replacement |
+| [`@pulsec/analyzer`](packages/analyzer/README.md) | Native C11+SIMD import/export and dependency graph analyzer |
+| [`@pulsec/dts`](packages/dts/README.md) | Parallel `isolatedDeclarations` `.d.ts` emitter and bundler |
+| [`@pulsec/vite`](packages/vite/README.md) | Vite 5–8 plugin (esbuild & OXC/Rolldown compatible) |
+| [`@pulsec/vitest`](packages/vitest/README.md) | Vitest plugin optimized for Node/SSR test runners |
+| [`@pulsec/node`](packages/node/README.md) | Node.js TypeScript/TSX loader and CLI (`pulsec-node`) |
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes across all packages.
+
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
