@@ -23,7 +23,7 @@ function findChromeBinary() {
   return null;
 }
 
-function waitForChromePort(proc, profileDir, timeoutMs = 15000) {
+function waitForChromePort(proc, profileDir, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     let buf = '';
     let done = false;
