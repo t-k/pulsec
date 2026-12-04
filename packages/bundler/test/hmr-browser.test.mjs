@@ -23,23 +23,40 @@ function findChromeBinary() {
   return null;
 }
 
-function waitForChromePort(proc, timeoutMs = 8000) {
+function waitForChromePort(proc, profileDir, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     let buf = '';
-    const timer = setTimeout(() => reject(new Error('Timed out waiting for Chrome DevTools port')), timeoutMs);
+    let done = false;
+    const activePortFile = path.join(profileDir, 'DevToolsActivePort');
+    const finish = (port, err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      proc.stderr.off('data', onData);
+      if (err) reject(err);
+      else resolve(port);
+    };
+    const timer = setTimeout(() => finish(0, new Error(`Timed out waiting for Chrome DevTools port (stderr: ${buf.slice(0, 300)})`)), timeoutMs);
     const onData = (chunk) => {
       buf += String(chunk);
-      const m = buf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-      if (m) {
-        clearTimeout(timer);
-        proc.stderr.off('data', onData);
-        resolve(Number(m[1]));
-      }
+      const m = buf.match(/DevTools listening on ws:\/\/(?:127\.0\.0\.1|\[::1\]|localhost):(\d+)\//);
+      if (m) finish(Number(m[1]));
     };
+    const poll = setInterval(() => {
+      try {
+        if (fs.existsSync(activePortFile)) {
+          const firstLine = fs.readFileSync(activePortFile, 'utf8').split(/\r?\n/)[0].trim();
+          const p = Number(firstLine);
+          if (p > 0) finish(p);
+        }
+      } catch {
+        // retry
+      }
+    }, 100);
     proc.stderr.on('data', onData);
     proc.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited prematurely with code ${code}`));
+      finish(0, new Error(`Chrome exited prematurely with code ${code} (stderr: ${buf.slice(0, 300)})`));
     });
   });
 }
@@ -216,6 +233,7 @@ test('HMR Browser E2E: applies live ESM TypeScript HMR patch in real headless Ch
     chrome = spawn(chromeBin, [
       '--headless=new',
       '--disable-gpu',
+      '--disable-dev-shm-usage',
       '--no-sandbox',
       '--no-first-run',
       '--no-default-browser-check',
@@ -224,7 +242,7 @@ test('HMR Browser E2E: applies live ESM TypeScript HMR patch in real headless Ch
       `http://127.0.0.1:${httpPort}/`,
     ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
-    const cdpPort = await waitForChromePort(chrome);
+    const cdpPort = await waitForChromePort(chrome, chromeProfile);
     const wsUrl = await waitForCdpWsUrl(cdpPort, `http://127.0.0.1:${httpPort}`);
     cdp = await createCdpClient(wsUrl);
     await cdp.send('Runtime.enable');
