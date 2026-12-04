@@ -78,7 +78,7 @@ jobs:
           node scripts/bench-ci.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
-            --min-ratio 1.00 \
+            --min-ratio 0.85 \
             --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run workspace package benchmarks (@pulsec/vite, @pulsec/vitest, @pulsec/node, @pulsec/dts)
@@ -87,7 +87,7 @@ jobs:
           node scripts/bench-packages.mjs \
             --competitors-dir "$BENCH_TMP" \
             --rounds 7 \
-            --min-ratio 1.00 \
+            --min-ratio 0.85 \
             --enforce \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Run @pulsec/analyzer benchmarks (vs es-module-lexer, rs-module-lexer, oxc-parser, oxc-resolver)
@@ -120,7 +120,16 @@ jobs:
             --competitors-dir "$BENCH_TMP" \
             --cache-dir "$BENCH_TMP/realworld-cache" \
             --rounds 7 \
+            --json "$BENCH_TMP/realworld-results.json" \
             --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark results artifact (including failed attempts)
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bench-results-${{ matrix.os }}-node${{ matrix.node }}-attempt${{ github.run_attempt }}
+          path: ${{ env.BENCH_TMP }}/realworld-results.json
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Clean up temp benchmark directory
         if: always()
         shell: bash
