@@ -36,6 +36,7 @@ static const uint8_t tmt_projection_lexical[16] = {
 /* The caller supplies 16 bytes. The first sentinel, or 16, is the scalar resume point. */
 #if !defined(TMT_SCALAR_SCANS) && defined(__aarch64__)
 #include <arm_neon.h>
+#define TMT_HAS_NEON_SCAN 1
 
 static inline unsigned tmt_simd_scan(const uint8_t *source, uint8_t delimiter, uint8_t extra) {
   const uint8x16_t bytes = vld1q_u8(source);
@@ -209,6 +210,7 @@ static inline uint64_t tmt_projection_mask(const uint8_t *source, unsigned width
 }
 #elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
 #include <immintrin.h>
+#define TMT_HAS_SSE2_SCAN 1
 
 static inline unsigned tmt_simd_scan(const uint8_t *source, uint8_t delimiter, uint8_t extra) {
   const __m128i bytes = _mm_loadu_si128((const __m128i *)source);

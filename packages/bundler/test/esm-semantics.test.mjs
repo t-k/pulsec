@@ -883,3 +883,488 @@ test('ESM semantics P0: shared async TLA dependency inside the same cyclic SCC a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 17. P1: Non-TLA sync modules inside a cyclic async SCC preserve exact DFS order (`D, B, C, A`)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P1: non-TLA sync modules in cyclic async SCC evaluate in strict DFS order (D, B, C, A)', async () => {
+  const dir = makeTmpDir('pulsec-esm-sync-in-async-scc-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/entry.mjs': `
+        export async function run() {
+          await import('./a.mjs');
+          return globalThis.__order;
+        }
+      `,
+      'src/a.mjs': `
+        import './b.mjs';
+        import './c.mjs';
+        globalThis.__order.push('A');
+      `,
+      'src/b.mjs': `
+        import './d.mjs';
+        globalThis.__order.push('B');
+      `,
+      'src/c.mjs': `
+        import './a.mjs';
+        globalThis.__order.push('C');
+        await 0;
+      `,
+      'src/d.mjs': `
+        import './a.mjs';
+        globalThis.__order.push('D');
+      `,
+    });
+
+    globalThis.__order = [];
+    const nativeMod = await import(pathToFileURL(path.join(dir, 'src/entry.mjs')).href);
+    const expected = await nativeMod.run();
+    assert.deepEqual(expected, ['D', 'B', 'C', 'A']);
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.mjs',
+        cwd: dir,
+        format: 'esm',
+        splitting: false,
+        treeshake: true,
+        minify,
+      });
+      const outFile = path.join(dir, `bundle-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      globalThis.__order = [];
+      const bundledMod = await import(pathToFileURL(outFile).href);
+      const actual = await bundledMod.run();
+      assert.deepEqual(actual, ['D', 'B', 'C', 'A'], `sync-in-async SCC order failed for minify=${minify}`);
+    }
+    delete globalThis.__order;
+  } finally {
+    delete globalThis.__order;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 18. P1: Nested `export * as` & `treeshake: false` / `splitting: true` namespace re-exports
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P1: nested export * as preserves leaf exports across treeshake/splitting/minify matrix', async () => {
+  const dir = makeTmpDir('pulsec-esm-nested-ns-reexport-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/entry.js': 'export * as ns from "./a.js";\n',
+      'src/a.js': 'export * as nested from "./b.js";\n',
+      'src/b.js': 'export const v = 42;\n',
+    });
+
+    for (const treeshake of [true, false]) {
+      for (const splitting of [false, true]) {
+        for (const minify of [false, true]) {
+          const outDir = path.join(dir, `out-${treeshake}-${splitting}-${minify}`);
+          const res = bundle({
+            entry: 'src/entry.js',
+            cwd: dir,
+            format: 'esm',
+            treeshake,
+            splitting,
+            minify,
+            write: true,
+            outDir,
+          });
+          fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+          const mod = await import(pathToFileURL(path.join(outDir, res.chunks[0].fileName)).href);
+          assert.equal(mod.ns?.nested?.v, 42, `failed for treeshake=${treeshake} splitting=${splitting} minify=${minify}`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 19. Sol R1: ECMA-262 AsyncEvaluationOrder resume, independent sibling on throw,
+ *     pre-evaluated cross-SCC sync fast-path, and shared MNO identity across split chunks
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R1: AsyncEvaluationOrder resume (C,B,E,D,A), sibling runs on throw, and cross-SCC pre-evaluated order', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-ecma262-');
+  try {
+    // Case A: AsyncEvaluationOrder resume (`A->[B,E,D], B->C, E->C, D->B, C->A`, only C has TLA) -> C,B,E,D,A
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/resume-entry.mjs': 'export async function run() { await import("./ra.mjs"); return globalThis.__ord; }\n',
+      'src/ra.mjs': 'import "./rb.mjs"; import "./re.mjs"; import "./rd.mjs"; globalThis.__ord.push("A");\n',
+      'src/rb.mjs': 'import "./rc.mjs"; globalThis.__ord.push("B");\n',
+      'src/re.mjs': 'import "./rc.mjs"; globalThis.__ord.push("E");\n',
+      'src/rd.mjs': 'import "./rb.mjs"; globalThis.__ord.push("D");\n',
+      'src/rc.mjs': 'import "./ra.mjs"; globalThis.__ord.push("C"); await 0;\n',
+      // Case B: B throws after C's TLA -> A rejects AND independent sibling E still executes!
+      'src/throw-entry.mjs': 'export async function run() { let err = null; try { await import("./ta.mjs"); } catch (e) { err = e.message; } return { err, ord: globalThis.__ord }; }\n',
+      'src/ta.mjs': 'import "./tb.mjs"; import "./te.mjs"; globalThis.__ord.push("A");\n',
+      'src/tb.mjs': 'import "./tc.mjs"; throw new Error("B_BOOM");\n',
+      'src/te.mjs': 'import "./tc.mjs"; globalThis.__ord.push("E");\n',
+      'src/tc.mjs': 'import "./ta.mjs"; globalThis.__ord.push("C"); await 0;\n',
+      // Case C: Pre-evaluated cross-SCC async C -> A->[B,D], B->C -> C,B,D,A
+      'src/pre-entry.mjs': 'export async function run() { await import("./pc.mjs"); await import("./pa.mjs"); return globalThis.__ord; }\n',
+      'src/pa.mjs': 'import "./pb.mjs"; import "./pd.mjs"; globalThis.__ord.push("A");\n',
+      'src/pb.mjs': 'import "./pc.mjs"; globalThis.__ord.push("B");\n',
+      'src/pd.mjs': 'globalThis.__ord.push("D");\n',
+      'src/pc.mjs': 'globalThis.__ord.push("C"); await 0;\n',
+    });
+
+    for (const [entry, expected] of [
+      ['src/resume-entry.mjs', ['C', 'B', 'E', 'D', 'A']],
+      ['src/throw-entry.mjs', { err: 'B_BOOM', ord: ['C', 'E'] }],
+      ['src/pre-entry.mjs', ['C', 'B', 'D', 'A']],
+    ]) {
+      globalThis.__ord = [];
+      const nativeMod = await import(pathToFileURL(path.join(dir, entry)).href);
+      assert.deepEqual(await nativeMod.run(), expected, `native sanity check failed for ${entry}`);
+
+      for (const minify of [false, true]) {
+        const res = bundle({ entry, cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `${path.basename(entry, '.mjs')}-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        globalThis.__ord = [];
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(await mod.run(), expected, `bundled mismatch for ${entry} minify=${minify}`);
+      }
+    }
+    delete globalThis.__ord;
+  } finally {
+    delete globalThis.__ord;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics Sol R1: splitting:true shares identical MNO (a.ns === b.ns & a.ns.nested === b.ns.nested)', async () => {
+  const dir = makeTmpDir('pulsec-esm-split-ns-id-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/leaf.js': 'export let v = 42; export function bump() { v++; }\n',
+      'src/mid.js': 'export * as nested from "./leaf.js";\n',
+      'src/e1.js': 'export * as ns from "./mid.js";\n',
+      'src/e2.js': 'export * as ns from "./mid.js";\n',
+    });
+    for (const treeshake of [true, false]) {
+      const outDir = path.join(dir, `dist-${treeshake}`);
+      const res = bundle({
+        entries: ['src/e1.js', 'src/e2.js'],
+        cwd: dir,
+        format: 'esm',
+        splitting: true,
+        treeshake,
+        write: true,
+        outDir,
+      });
+      assert.ok(res.chunks.length >= 3, `expected shared chunk for treeshake=${treeshake}, got ${res.chunks.length}`);
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const m1 = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+      const m2 = await import(pathToFileURL(path.join(outDir, 'e2.js')).href);
+      assert.equal(m1.ns, m2.ns, `m1.ns === m2.ns failed for treeshake=${treeshake}`);
+      assert.equal(m1.ns.nested, m2.ns.nested, `m1.ns.nested === m2.ns.nested failed for treeshake=${treeshake}`);
+      assert.equal(m1.ns.nested.v, 42);
+      m1.ns.nested.bump();
+      assert.equal(m2.ns.nested.v, 43);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 20. Sol R2: Cross-SCC AsyncEvaluationOrder, pending-sibling rejection without stall,
+ *     sync DFS throw without stale continuation or unhandledRejection
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R2: cross-SCC AsyncEvaluationOrder (X,B,E,D,A), pending-sibling immediate reject, sync throw zero unhandledRejection', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r2-eval-');
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: Acyclic cross-SCC diamond (`A->[B,E,D], D->B, B->X, E->X`, only X has TLA) -> X,B,E,D,A
+      'src/xscc-entry.mjs': 'export async function run() { await import("./xa.mjs"); return globalThis.__r2; }\n',
+      'src/xa.mjs': 'import "./xb.mjs"; import "./xe.mjs"; import "./xd.mjs"; globalThis.__r2.push("A");\n',
+      'src/xb.mjs': 'import "./xx.mjs"; globalThis.__r2.push("B");\n',
+      'src/xe.mjs': 'import "./xx.mjs"; globalThis.__r2.push("E");\n',
+      'src/xd.mjs': 'import "./xb.mjs"; globalThis.__r2.push("D");\n',
+      'src/xx.mjs': 'globalThis.__r2.push("X"); await 0;\n',
+
+      // Case 2: Independent pending sibling E (never settles) must NOT block root rejection when B throws after await 0
+      'src/pend-entry.mjs': 'export async function run() { try { await import("./pa.mjs"); return "OK"; } catch (e) { return e.message; } }\n',
+      'src/pa.mjs': 'import "./pb.mjs"; import "./pe.mjs";\n',
+      'src/pb.mjs': 'await 0; throw new Error("PB_ERR");\n',
+      'src/pe.mjs': 'await new Promise(() => {});\n',
+
+      // Case 3: Cyclic SCC sync throw in S after C's TLA started -> B must NOT run after C settles, zero unhandledRejection
+      'src/sync-throw-entry.mjs': `
+        export async function run() {
+          let err = null;
+          try { await import("./sa.mjs"); } catch (e) { err = e.message; }
+          await new Promise(r => setTimeout(r, 25));
+          return { err, ord: globalThis.__r2 };
+        }
+      `,
+      'src/sa.mjs': 'import "./sb.mjs"; import "./ss.mjs"; globalThis.__r2.push("A");\n',
+      'src/sb.mjs': 'import "./sc.mjs"; globalThis.__r2.push("B");\n',
+      'src/sc.mjs': 'import "./sa.mjs"; globalThis.__r2.push("C"); await new Promise(r => setTimeout(r, 5));\n',
+      'src/ss.mjs': 'import "./sa.mjs"; globalThis.__r2.push("S"); throw new Error("S_SYNC_ERR");\n',
+
+      // Case 4: Acyclic TLA parent B -> sync throw S -> zero unhandledRejection
+      'src/unhandled-entry.mjs': `
+        export async function run() {
+          let err = null;
+          try { await import("./ua.mjs"); } catch (e) { err = e.message; }
+          await new Promise(r => setTimeout(r, 10));
+          return err;
+        }
+      `,
+      'src/ua.mjs': 'import "./ub.mjs";\n',
+      'src/ub.mjs': 'import "./us.mjs"; await 0;\n',
+      'src/us.mjs': 'throw new Error("U_SYNC_ERR");\n',
+    });
+
+    for (const [entry, expected] of [
+      ['src/xscc-entry.mjs', ['X', 'B', 'E', 'D', 'A']],
+      ['src/pend-entry.mjs', 'PB_ERR'],
+      ['src/sync-throw-entry.mjs', { err: 'S_SYNC_ERR', ord: ['C', 'S'] }],
+      ['src/unhandled-entry.mjs', 'U_SYNC_ERR'],
+    ]) {
+      globalThis.__r2 = [];
+      const nativeMod = await import(pathToFileURL(path.join(dir, entry)).href);
+      assert.deepEqual(await nativeMod.run(), expected, `native sanity check failed for ${entry}`);
+
+      for (const minify of [false, true]) {
+        const res = bundle({ entry, cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `${path.basename(entry, '.mjs')}-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        globalThis.__r2 = [];
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(await mod.run(), expected, `bundled mismatch for ${entry} minify=${minify}`);
+      }
+    }
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${unhandled.map(String).join(', ')}`);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    delete globalThis.__r2;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 21. Sol R2: splitting:true entry-chunk MNO identity (`ns === await import`),
+ *     no leaked `__get_ns_m*` exports, and reserved helper identifier collision safety
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R2: splitting entry-chunk MNO matches dynamic import, no leaked helpers, reserved name collision safe', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r2-split-ns-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/dep.mjs': 'export const x = 7; export const __get_ns_m2 = "user_val";\n',
+      'src/main.mjs': `
+        import * as ns from './dep.mjs';
+        const __esmR = 'user_esmR';
+        export { ns, __esmR };
+        export async function loadDyn() { return import('./dep.mjs'); }
+      `,
+    });
+    for (const treeshake of [true, false]) {
+      const outDir = path.join(dir, `dist-${treeshake}`);
+      const res = bundle({
+        entries: ['src/main.mjs', 'src/dep.mjs'],
+        cwd: dir,
+        format: 'esm',
+        splitting: true,
+        treeshake,
+        write: true,
+        outDir,
+      });
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const mainMod = await import(pathToFileURL(path.join(outDir, 'main.js')).href);
+      const dynMod = await mainMod.loadDyn();
+      assert.equal(mainMod.ns, dynMod, `static ns !== dynamic import for treeshake=${treeshake}`);
+      assert.equal(mainMod.ns.x, 7);
+      assert.equal(mainMod.ns.__get_ns_m2, 'user_val');
+      assert.equal(mainMod.__esmR, 'user_esmR');
+      const leaked = Object.keys(dynMod).filter((k) => k.startsWith('__get_ns_m') && k !== '__get_ns_m2');
+      assert.deepEqual(leaked, [], `leaked internal helper keys on entry chunk: ${leaked.join(', ')}`);
+      assert.ok(res.chunks.length >= 2);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 22. Sol R3: Pre-evaluation linking (TLA cycle hoisted fn + re-export hoisted fn),
+ *     top-level `this === undefined` in lazy ESM, 3-way entry-chunk self-MNO identity,
+ *     long chunk filenames (>180 chars), and `__ns_m0_0` / `__reexp_ns_0` collision safety
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R3: pre-evaluation linking, lazy top-level this===undefined, 3-way split self-MNO, long filename, helper collisions', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r3-');
+  try {
+    const longBase = 'a'.repeat(185);
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: TLA cyclic hoisted function + non-TLA top-level `this === undefined`
+      'src/tla_a.mjs': 'import { bVal, bThis } from "./tla_b.mjs"; await 0; export function f() { return 42; } export const out = [bVal, bThis, typeof this];\n',
+      'src/tla_b.mjs': 'import { f } from "./tla_a.mjs"; export const bVal = f(); export const bThis = typeof this;\n',
+      'src/tla-entry.mjs': 'export async function run() { const m = await import("./tla_a.mjs"); return m.out; }\n',
+
+      // Case 2: Non-TLA A re-exports hoisted fn from later-visited C, called by earlier-visited B
+      'src/re_a.mjs': 'import { fromB } from "./re_b.mjs"; export { fnC } from "./re_c.mjs"; export const val = fromB;\n',
+      'src/re_b.mjs': 'import { fnC } from "./re_a.mjs"; export const fromB = fnC();\n',
+      'src/re_c.mjs': 'export function fnC() { return 42; }\n',
+      'src/re-entry.mjs': 'export async function run() { const m = await import("./re_a.mjs"); return m.val; }\n',
+
+      // Case 3: Splitting 3-way MNO identity (main static ns === main dynamic ns === self-imported ns inside A)
+      'src/self_a.mjs': 'import * as selfNs from "./self_a.mjs"; export const v = 9; export function getSelf() { return selfNs; }\n',
+      'src/self_main.mjs': 'import * as extNs from "./self_a.mjs"; export { extNs }; export async function loadDyn() { return import("./self_a.mjs"); }\n',
+
+      // Case 4: Long (>180 char) dynamic entry filename + static namespace import
+      [`src/${longBase}.mjs`]: 'export const ok = 123;\n',
+      'src/long_main.mjs': `import * as lns from "./${longBase}.mjs"; export const v = lns.ok; export const load = () => import("./${longBase}.mjs");\n`,
+
+      // Case 5: User declarations colliding with `__ns_m0_0` and `__reexp_ns_0`
+      'src/col_dep.mjs': 'export const k = 5;\n',
+      'src/col_main.mjs': 'import * as depNs from "./col_dep.mjs"; export * as reNs from "./col_dep.mjs"; export const __ns_m0_0 = "u1"; export const __reexp_ns_0 = "u2"; export const sum = depNs.k;\n',
+    });
+
+    // Verify Case 1 & 2 against native ESM
+    for (const [entry, expected] of [
+      ['src/tla-entry.mjs', [42, 'undefined', 'undefined']],
+      ['src/re-entry.mjs', 42],
+    ]) {
+      const nativeMod = await import(pathToFileURL(path.join(dir, entry)).href);
+      assert.deepEqual(await nativeMod.run(), expected, `native failed for ${entry}`);
+      for (const minify of [false, true]) {
+        const res = bundle({ entry, cwd: dir, format: 'esm', splitting: false, treeshake: true, minify });
+        const outFile = path.join(dir, `${path.basename(entry, '.mjs')}-${minify ? 'min' : 'raw'}.mjs`);
+        fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+        const mod = await import(pathToFileURL(outFile).href);
+        assert.deepEqual(await mod.run(), expected, `bundled failed for ${entry} minify=${minify}`);
+      }
+    }
+
+    // Verify Case 3: 3-way MNO identity in splitting:true
+    {
+      const outDir = path.join(dir, 'dist-self');
+      bundle({ entries: ['src/self_main.mjs', 'src/self_a.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, write: true, outDir });
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const mainMod = await import(pathToFileURL(path.join(outDir, 'self_main.js')).href);
+      const dynMod = await mainMod.loadDyn();
+      const selfNs = dynMod.getSelf();
+      assert.equal(mainMod.extNs, dynMod, 'extNs !== dynMod');
+      assert.equal(selfNs, dynMod, 'selfNs !== dynMod');
+      assert.equal(mainMod.extNs, selfNs, 'extNs !== selfNs');
+    }
+
+    // Verify Case 4: >180-char chunk filename
+    {
+      const outDir = path.join(dir, 'dist-long');
+      bundle({ entry: 'src/long_main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, write: true, outDir });
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const mod = await import(pathToFileURL(path.join(outDir, 'long_main.js')).href);
+      assert.equal(mod.v, 123);
+      assert.equal((await mod.load()).ok, 123);
+    }
+
+    // Verify Case 5: `__ns_m0_0` & `__reexp_ns_0` user declaration collisions
+    {
+      const res = bundle({ entry: 'src/col_main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      const outFile = path.join(dir, 'col_bundle.mjs');
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.equal(mod.__ns_m0_0, 'u1');
+      assert.equal(mod.__reexp_ns_0, 'u2');
+      assert.equal(mod.sum, 5);
+      assert.equal(mod.reNs.k, 5);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 23. Sol R4: Mutual multi-entry dynamic import identity, no leaked `__get_ns_m*`
+ *     for shared co-located leaf on entry chunk, `import * as ns; export { ns }` + `__reexp_ns_0`,
+ *     and free global reads (`__esmGo`, `__esmG`) inside lazy TLA module
+ * ------------------------------------------------------------------------- */
+test('ESM semantics Sol R4: mutual multi-entry dyn-import, clean entry exports with shared leaf, local ns re-export collision, TLA free globals', async () => {
+  const dir = makeTmpDir('pulsec-esm-sol-r4-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // Case 1: Mutually importing entries A and B + dynamic import('./b.mjs')
+      'src/mut_a.mjs': 'import * as nsB from "./mut_b.mjs"; export const a = 1; export { nsB }; export const loadB = () => import("./mut_b.mjs");\n',
+      'src/mut_b.mjs': 'import { a } from "./mut_a.mjs"; export const b = 2; export const readA = () => a;\n',
+
+      // Case 2: main -> A, leaf; A -> leaf; main dynamically imports A + namespace-imports leaf
+      'src/sh_leaf.mjs': 'export const lv = 99;\n',
+      'src/sh_a.mjs': 'import { lv } from "./sh_leaf.mjs"; export const av = lv + 1;\n',
+      'src/sh_main.mjs': 'import * as lns from "./sh_leaf.mjs"; import { av } from "./sh_a.mjs"; export const sum = lns.lv + av; export const loadA = () => import("./sh_a.mjs");\n',
+
+      // Case 3: Local namespace re-export (`import * as ns; export { ns }`) + user `const __reexp_ns_0`
+      'src/loc_dep.mjs': 'export const d = 8;\n',
+      'src/loc_main.mjs': 'import * as ns from "./loc_dep.mjs"; export { ns }; export const __reexp_ns_0 = 77;\n',
+
+      // Case 4: Free global reads `__esmGo` and `__esmG` inside lazy TLA module
+      'src/fg_tla.mjs': 'await 0; export const vals = [__esmGo, __esmG];\n',
+      'src/fg_entry.mjs': 'export async function run() { const m = await import("./fg_tla.mjs"); return m.vals; }\n',
+    });
+
+    // Verify Case 1: mutual multi-entry
+    {
+      const outDir = path.join(dir, 'dist-mut');
+      bundle({ entries: ['src/mut_a.mjs', 'src/mut_b.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, write: true, outDir });
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const modA = await import(pathToFileURL(path.join(outDir, 'mut_a.js')).href);
+      const dynB = await modA.loadB();
+      assert.equal(modA.nsB, dynB, 'mutual entry static nsB !== dynamic import(mut_b)');
+      assert.equal(dynB.b, 2);
+      assert.equal(dynB.readA(), 1);
+      assert.deepEqual(Object.keys(dynB).sort(), ['b', 'readA']);
+    }
+
+    // Verify Case 2: clean entry exports with shared leaf
+    {
+      const outDir = path.join(dir, 'dist-sh');
+      bundle({ entry: 'src/sh_main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, write: true, outDir });
+      fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const modM = await import(pathToFileURL(path.join(outDir, 'sh_main.js')).href);
+      const modA = await modM.loadA();
+      assert.equal(modM.sum, 199);
+      assert.deepEqual(Object.keys(modA), ['av'], `unexpected keys on sh_a: ${Object.keys(modA).join(', ')}`);
+    }
+
+    // Verify Case 3: local namespace re-export + `__reexp_ns_0`
+    {
+      const res = bundle({ entry: 'src/loc_main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      const outFile = path.join(dir, 'loc_bundle.mjs');
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.equal(mod.__reexp_ns_0, 77);
+      assert.equal(mod.ns.d, 8);
+    }
+
+    // Verify Case 4: free globals `__esmGo` and `__esmG` inside lazy TLA
+    {
+      globalThis.__esmGo = 42;
+      globalThis.__esmG = 43;
+      const res = bundle({ entry: 'src/fg_entry.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      const outFile = path.join(dir, 'fg_bundle.mjs');
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(outFile).href);
+      assert.deepEqual(await mod.run(), [42, 43]);
+    }
+  } finally {
+    delete globalThis.__esmGo;
+    delete globalThis.__esmG;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

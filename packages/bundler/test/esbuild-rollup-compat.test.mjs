@@ -470,3 +470,92 @@ test('Source Map v3 P2: TypeScript enum, parameter properties, and TSX JSX prese
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Source Map v3 P2: multi-line JSX key expression preserves exact original line and column', () => {
+  const dir = makeTmpDir('pulsec-sm-jsx-key-');
+  try {
+    writeFiles(dir, {
+      'src/render.tsx': [
+        'export function render(b: any) {',
+        '  return <div',
+        '    key={b.get()}',
+        '    data-id={b.val()}',
+        '  />;',
+        '}',
+      ].join('\n') + '\n',
+    });
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/render.tsx',
+        cwd: dir,
+        format: 'esm',
+        external: ['react', 'react/jsx-runtime'],
+        sourcemap: true,
+        minify,
+      });
+      const sm = new SourceMap(JSON.parse(res.chunks[0].map));
+      const lines = res.chunks[0].code.split('\n');
+      let lineGet = -1, colGet = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('.get()');
+        if (ci >= 0) { lineGet = li; colGet = ci + 1; break; }
+      }
+      assert.ok(lineGet >= 0, `expected .get() in bundle (minify=${minify})`);
+      const entry = sm.findEntry(lineGet, colGet);
+      assert.ok(entry && entry.originalSource, `missing mapping for key={b.get()} (minify=${minify})`);
+      assert.ok(entry.originalSource.endsWith('render.tsx'), `expected render.tsx, got ${entry.originalSource}`);
+      assert.equal(entry.originalLine, 2, `wrong originalLine for key={b.get()} (0-based 2 = 1-based line 3, minify=${minify})`);
+      const expectedCol = '    key={b.get()}'.indexOf('get()');
+      const resolvedCol = minify ? entry.originalColumn : entry.originalColumn + (colGet - entry.generatedColumn);
+      assert.equal(resolvedCol, expectedCol, `wrong originalColumn for key={b.get()} (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Source Map v3 Sol R1: nested JSX key={<Y key={b.get()} />} preserves exact original line without loop/aliasing', () => {
+  const dir = makeTmpDir('pulsec-sm-nested-jsx-key-');
+  try {
+    writeFiles(dir, {
+      'src/nested.tsx': [
+        'export function render(b: any) {',
+        '  return <div',
+        '    key={<span',
+        '      key={b.get()}',
+        '    />}',
+        '    data-id={b.val()}',
+        '  />;',
+        '}',
+      ].join('\n') + '\n',
+    });
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/nested.tsx',
+        cwd: dir,
+        format: 'esm',
+        external: ['react', 'react/jsx-runtime'],
+        sourcemap: true,
+        minify,
+      });
+      const sm = new SourceMap(JSON.parse(res.chunks[0].map));
+      const lines = res.chunks[0].code.split('\n');
+      let lineGet = -1, colGet = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('.get()');
+        if (ci >= 0) { lineGet = li; colGet = ci + 1; break; }
+      }
+      assert.ok(lineGet >= 0, `expected .get() in nested JSX key bundle (minify=${minify})`);
+      const entry = sm.findEntry(lineGet, colGet);
+      assert.ok(entry && entry.originalSource, `missing mapping for nested key={b.get()} (minify=${minify})`);
+      assert.equal(entry.originalLine, 3, `wrong originalLine for nested key={b.get()} (0-based 3 = line 4, minify=${minify})`);
+      const expectedCol = '      key={b.get()}'.indexOf('get()');
+      const resolvedCol = minify ? entry.originalColumn : entry.originalColumn + (colGet - entry.generatedColumn);
+      assert.equal(resolvedCol, expectedCol, `wrong originalColumn for nested key={b.get()} (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

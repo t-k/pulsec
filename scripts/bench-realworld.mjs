@@ -447,15 +447,26 @@ for (const target of bundleTargets) {
         }
         if (target.id === 'zod') {
           try {
+            const { deepStrictEqual } = await import('node:assert/strict');
             const { runZodSuite } = await import('./verify-realworld-compat.mjs');
             const bundled = pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin });
             const outMjs = join(tmpRoot, `__zod_verify_${isMin ? 'min' : 'raw'}.mjs`);
             writeFileSync(outMjs, bundled.chunks[0].code);
             const zMod = await import(pathToFileURL(outMjs).href);
             const zOut = await runZodSuite(zMod.z || zMod.default || zMod);
-            if (!zOut || zOut.str !== 'pulsec' || zOut.num !== 42 || zOut.user?.name !== 'ALICE' || zOut.asyncOk !== 'ok:done') {
-              throw new Error(`Zod v4 runtime verification failed (minify=${isMin})`);
-            }
+            deepStrictEqual(zOut, {
+              str: 'pulsec',
+              num: 42,
+              coerce: 123,
+              bool: true,
+              user: { id: 7, name: 'ALICE', role: 'user' },
+              ev1: { kind: 'click', x: 10, y: 20 },
+              ev2: { kind: 'key', code: 'Enter' },
+              evenOk: { success: true, data: 8 },
+              evenBad: { success: false, message: 'must be even' },
+              asyncOk: 'ok:done',
+              asyncBad: { success: false, message: 'bad prefix' },
+            });
           } catch (err) {
             console.error(`[bundle:zod minify=${isMin}] VERIFICATION FAILED:`, err);
             process.exitCode = 1;

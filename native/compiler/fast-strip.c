@@ -2305,9 +2305,16 @@ static bool fast_strip_jsx_expr(fs_t *p, fs_lower_buf_t *dst, uint32_t jsx_depth
 
 static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_depth) {
   if (jsx_depth > 32 || !p->jsx_key_scratch) return false;
-  fs_lower_buf_t *key_buf = p->jsx_key_scratch;
+  fs_lower_buf_t local_key_buf = {0};
+  const bool use_local_key = (target == p->jsx_key_scratch);
+  fs_lower_buf_t *key_buf = use_local_key ? &local_key_buf : p->jsx_key_scratch;
+  if (use_local_key) {
+    local_key_buf.record_runs = target->record_runs;
+  }
   const size_t call_start = target->len;
+  const uint32_t call_run_start = target->run_count;
   const size_t key_mark = key_buf->len;
+  const uint32_t key_run_mark = key_buf->run_count;
   const uint8_t *src = p->src;
   const uint32_t size = p->size;
 
@@ -2550,16 +2557,45 @@ static bool parse_and_lower_jsx(fs_t *p, fs_lower_buf_t *target, uint32_t jsx_de
   if (has_key) {
     const size_t klen = key_buf->len - key_mark;
     if (!BUF_LIT(target, size, ", ")) goto fail;
+    const size_t dst_base = target->len;
     if (!buf_append(target, size, key_buf->data + key_mark, klen)) goto fail;
+    if (target->record_runs && key_buf->run_count > key_run_mark) {
+      const uint32_t krun_end = key_buf->run_count;
+      for (uint32_t ri = key_run_mark; ri < krun_end; ri++) {
+        if (target->run_count >= target->run_cap) {
+          uint32_t nc = target->run_cap ? target->run_cap * 2U : 32U;
+          fs_run_t *nr = (fs_run_t *)realloc(target->runs, (size_t)nc * sizeof(fs_run_t));
+          if (!nr) { target->failed = true; goto fail; }
+          target->runs = nr;
+          target->run_cap = nc;
+        }
+        fs_run_t r = key_buf->runs[ri];
+        r.out = (uint32_t)dst_base + (r.out - (uint32_t)key_mark);
+        target->runs[target->run_count++] = r;
+      }
+    }
   }
   if (!BUF_LIT(target, size, ")")) goto fail;
 
-  key_buf->len = key_mark;
+  if (use_local_key) {
+    free(local_key_buf.data);
+    free(local_key_buf.runs);
+  } else {
+    key_buf->len = key_mark;
+    key_buf->run_count = key_run_mark;
+  }
   return true;
 
 fail:
   target->len = call_start;
-  key_buf->len = key_mark;
+  target->run_count = call_run_start;
+  if (use_local_key) {
+    free(local_key_buf.data);
+    free(local_key_buf.runs);
+  } else {
+    key_buf->len = key_mark;
+    key_buf->run_count = key_run_mark;
+  }
   return false;
 }
 
@@ -4158,6 +4194,8 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   }
   if (jsx) {
     jsx_key_scratch.len = 0;
+    jsx_key_scratch.run_count = 0;
+    jsx_key_scratch.record_runs = lower_buf ? lower_buf->record_runs : false;
     jsx_key_scratch.failed = false;
   }
 

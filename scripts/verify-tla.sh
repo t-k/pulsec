@@ -51,5 +51,6 @@ run_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla"
 run_tlc_deadlock_checked "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla"
 run_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla"
 run_tlc_deadlock_checked "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla"
+run_tlc_deadlock_checked "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla"
 
 echo "All TLA+ models verified successfully."
