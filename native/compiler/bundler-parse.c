@@ -90,9 +90,15 @@ static int32_t mod_add_import(bnd_mod_t *m, const char *local, const char *impor
   bnd_import_binding_t *b;
   BND_PUSH_VEC(m->imports, m->import_count, m->import_cap, bnd_import_binding_t, b);
   b->local_name = bnd_strdup(local);
+  b->imported_name = bnd_strdup(imported);
+  if (!b->local_name || !b->imported_name) {
+    free(b->local_name);
+    free(b->imported_name);
+    m->import_count--;
+    return -1;
+  }
   b->local_len = (uint32_t)strlen(local);
   b->local_hash = bnd_fnv1a((const uint8_t *)local, b->local_len);
-  b->imported_name = bnd_strdup(imported);
   b->req_idx = req_idx;
   b->is_namespace = is_ns;
   b->is_default = is_def;
@@ -106,6 +112,10 @@ static int32_t mod_add_decl(bnd_mod_t *m, const char *name, bnd_decl_kind_t kind
   bnd_decl_t *d;
   BND_PUSH_VEC(m->decls, m->decl_count, m->decl_cap, bnd_decl_t, d);
   d->name = bnd_strdup(name);
+  if (!d->name) {
+    m->decl_count--;
+    return -1;
+  }
   d->name_hash = bnd_fnv1a_cstr(name);
   d->kind = kind;
   d->stmt_idx = stmt_idx;
@@ -152,24 +162,46 @@ static int32_t mod_add_ref(bnd_mod_t *m, uint32_t start, uint32_t len, uint32_t 
   return (int32_t)(m->ref_count - 1U);
 }
 
-static void stmt_add_ref_decl(bnd_stmt_t *st, uint32_t decl_idx) {
-  for (uint32_t i = 0; i < st->ref_decl_count; i++) {
-    if (st->ref_decls[i] == decl_idx) return;
+static bool stmt_add_ref_decl(bnd_stmt_t *st, uint32_t decl_idx, uint32_t *decl_gen, uint32_t cur_gen) {
+  if (decl_gen) {
+    if (decl_gen[decl_idx] == cur_gen) return true;
+    decl_gen[decl_idx] = cur_gen;
+  } else {
+    for (uint32_t i = 0; i < st->ref_decl_count; i++) {
+      if (st->ref_decls[i] == decl_idx) return true;
+    }
   }
-  uint32_t *na = (uint32_t *)realloc(st->ref_decls, (size_t)(st->ref_decl_count + 1U) * sizeof(uint32_t));
-  if (!na) return;
-  st->ref_decls = na;
+  if (st->ref_decl_count >= st->ref_decl_cap) {
+    uint32_t nc = st->ref_decl_cap ? st->ref_decl_cap * 2U : 4U;
+    if (nc < st->ref_decl_cap || nc > (uint32_t)(0x3FFFFFFFU / sizeof(uint32_t))) return false;
+    uint32_t *na = (uint32_t *)realloc(st->ref_decls, (size_t)nc * sizeof(uint32_t));
+    if (!na) return false;
+    st->ref_decls = na;
+    st->ref_decl_cap = nc;
+  }
   st->ref_decls[st->ref_decl_count++] = decl_idx;
+  return true;
 }
 
-static void stmt_add_ref_import(bnd_stmt_t *st, uint32_t imp_idx) {
-  for (uint32_t i = 0; i < st->ref_import_count; i++) {
-    if (st->ref_imports[i] == imp_idx) return;
+static bool stmt_add_ref_import(bnd_stmt_t *st, uint32_t imp_idx, uint32_t *imp_gen, uint32_t cur_gen) {
+  if (imp_gen) {
+    if (imp_gen[imp_idx] == cur_gen) return true;
+    imp_gen[imp_idx] = cur_gen;
+  } else {
+    for (uint32_t i = 0; i < st->ref_import_count; i++) {
+      if (st->ref_imports[i] == imp_idx) return true;
+    }
   }
-  uint32_t *na = (uint32_t *)realloc(st->ref_imports, (size_t)(st->ref_import_count + 1U) * sizeof(uint32_t));
-  if (!na) return;
-  st->ref_imports = na;
+  if (st->ref_import_count >= st->ref_import_cap) {
+    uint32_t nc = st->ref_import_cap ? st->ref_import_cap * 2U : 4U;
+    if (nc < st->ref_import_cap || nc > (uint32_t)(0x3FFFFFFFU / sizeof(uint32_t))) return false;
+    uint32_t *na = (uint32_t *)realloc(st->ref_imports, (size_t)nc * sizeof(uint32_t));
+    if (!na) return false;
+    st->ref_imports = na;
+    st->ref_import_cap = nc;
+  }
   st->ref_imports[st->ref_import_count++] = imp_idx;
+  return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -186,7 +218,7 @@ static bool ends_with_ci(const char *s, const char *suf) {
   return true;
 }
 
-static bool strip_to_owned_js(bnd_mod_t *m) {
+static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
     m->has_esm = true;
@@ -226,7 +258,7 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
 
   fs_lower_buf_t lower_buf;
   memset(&lower_buf, 0, sizeof(lower_buf));
-  lower_buf.record_runs = true;
+  lower_buf.record_runs = want_sm;
   size_t out_len = 0;
   bool edited = false;
 
@@ -235,18 +267,29 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
     : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
 
   if (emitted && !lower_buf.failed) {
-    uint8_t *owned = (uint8_t *)malloc(out_len + 1U);
-    if (!owned) {
-      free(out_buf);
-      free(lower_buf.data);
-      free(lower_buf.runs);
-      return false;
+    /* Zero-copy ownership transfer when emitted points to out_buf or lower_buf.data! */
+    if (emitted == out_buf && out_len < scratch_cap) {
+      out_buf[out_len] = '\0';
+      m->js = (uint8_t *)out_buf;
+      out_buf = NULL;
+    } else if (emitted == lower_buf.data && lower_buf.data && out_len < lower_buf.cap) {
+      lower_buf.data[out_len] = '\0';
+      m->js = (uint8_t *)lower_buf.data;
+      lower_buf.data = NULL;
+    } else {
+      uint8_t *owned = (uint8_t *)malloc(out_len + 1U);
+      if (!owned) {
+        free(out_buf);
+        free(lower_buf.data);
+        free(lower_buf.runs);
+        return false;
+      }
+      if (out_len > 0) memcpy(owned, emitted, out_len);
+      owned[out_len] = '\0';
+      m->js = owned;
     }
-    if (out_len > 0) memcpy(owned, emitted, out_len);
-    owned[out_len] = '\0';
-    m->js = owned;
     m->js_len = (uint32_t)out_len;
-    if (lower_buf.run_count > 0 && lower_buf.runs) {
+    if (want_sm && lower_buf.run_count > 0 && lower_buf.runs) {
       bnd_ts_run_t *runs = (bnd_ts_run_t *)malloc((size_t)lower_buf.run_count * sizeof(bnd_ts_run_t));
       if (runs) {
         for (uint32_t ri = 0; ri < lower_buf.run_count; ri++) {
@@ -280,7 +323,8 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
     tmt_run_log runs = { NULL, 0, 0, false };
     size_t fb_len = 0;
     char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
-      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop, &runs, &owned_out, UINT32_MAX);
+      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop,
+      want_sm ? &runs : NULL, &owned_out, UINT32_MAX);
     if (fb && complete && !script) {
       uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
       if (owned) {
@@ -417,36 +461,91 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
     bool pure_before = false;
     while (pos < len) {
       uint8_t c = src[pos];
-      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') { pos++; continue; }
-      if (c == '\n' || c == '\r') { had_nl = true; pos++; continue; }
+      if (__builtin_expect(c > ' ' && c < 0x80U && c != '/', 1)) break;
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\n' || c == '\r') {
+#if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
+        if (len - pos >= 16U) {
+          unsigned adv = tmt_space_run(src + pos, &had_nl);
+          if (adv > 0U) { pos += adv; continue; }
+        }
+#endif
+        if (c == '\n' || c == '\r') had_nl = true;
+        pos++;
+        continue;
+      }
       if (c == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) { pos += 2U; continue; }
       if (c == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
           (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) { had_nl = true; pos += 3U; continue; }
       if (c == '/' && pos + 1U < len) {
         if (src[pos + 1U] == '/') {
           pos += 2U;
-          while (len - pos >= 16U) {
-            unsigned adv = tmt_simd_scan(src + pos, '\n', '\r');
-            pos += adv;
-            if (adv < 16U) break;
+#if defined(TMT_HAS_NEON_SCAN)
+          {
+            uint8x16_t vnl = vdupq_n_u8('\n'), vcr = vdupq_n_u8('\r'), ve2 = vdupq_n_u8(0xE2U);
+            while (len - pos >= 16U) {
+              uint8x16_t v = vld1q_u8(src + pos);
+              uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)), vceqq_u8(v, ve2));
+              if (vmaxvq_u8(m) != 0) break;
+              pos += 16U;
+            }
           }
-          while (pos < len && src[pos] != '\n' && src[pos] != '\r') pos++;
+#elif defined(TMT_HAS_SSE2_SCAN)
+          {
+            __m128i vnl = _mm_set1_epi8('\n'), vcr = _mm_set1_epi8('\r'), ve2 = _mm_set1_epi8((char)0xE2U);
+            while (len - pos >= 16U) {
+              __m128i v = _mm_loadu_si128((const __m128i *)(src + pos));
+              __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)),
+                                       _mm_cmpeq_epi8(v, ve2));
+              if (_mm_movemask_epi8(m) != 0) break;
+              pos += 16U;
+            }
+          }
+#endif
+          while (pos < len) {
+            uint8_t lc = src[pos];
+            if (lc == '\n' || lc == '\r') break;
+            if (lc == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+                (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
+            pos++;
+          }
           continue;
         }
         if (src[pos + 1U] == '*') {
           uint32_t cs = pos;
           pos += 2U;
-          while (len - pos >= 17U) {
-            unsigned adv = tmt_comment_run(src + pos, had_nl);
-            pos += adv;
-            if (adv < 16U) {
-              if (src[pos] == '*' && src[pos + 1U] == '/') break;
-              if (src[pos] == '\n' || src[pos] == '\r') had_nl = true;
-              pos++;
+#if defined(TMT_HAS_NEON_SCAN)
+          {
+            uint8x16_t vst = vdupq_n_u8('*'), vnl = vdupq_n_u8('\n'), vcr = vdupq_n_u8('\r'), ve2 = vdupq_n_u8(0xE2U);
+            while (len - pos >= 17U) {
+              uint8x16_t v = vld1q_u8(src + pos);
+              uint8x16_t m = vorrq_u8(vceqq_u8(v, vst),
+                                      vorrq_u8(vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)), vceqq_u8(v, ve2)));
+              if (vmaxvq_u8(m) != 0) break;
+              pos += 16U;
             }
           }
+#elif defined(TMT_HAS_SSE2_SCAN)
+          {
+            __m128i vst = _mm_set1_epi8('*'), vnl = _mm_set1_epi8('\n'), vcr = _mm_set1_epi8('\r'), ve2 = _mm_set1_epi8((char)0xE2U);
+            while (len - pos >= 17U) {
+              __m128i v = _mm_loadu_si128((const __m128i *)(src + pos));
+              __m128i m = _mm_or_si128(_mm_cmpeq_epi8(v, vst),
+                                       _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)),
+                                                    _mm_cmpeq_epi8(v, ve2)));
+              if (_mm_movemask_epi8(m) != 0) break;
+              pos += 16U;
+            }
+          }
+#endif
           while (pos + 1U < len && !(src[pos] == '*' && src[pos + 1U] == '/')) {
-            if (src[pos] == '\n' || src[pos] == '\r') had_nl = true;
+            uint8_t bc = src[pos];
+            if (bc == '\n' || bc == '\r') had_nl = true;
+            else if (bc == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+                     (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) {
+              had_nl = true;
+              pos += 3U;
+              continue;
+            }
             pos++;
           }
           if (pos + 1U < len) pos += 2U; else pos = len;
@@ -527,10 +626,27 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 
     if (b_is_id_start(c)) {
       uint32_t s = pos++;
+#if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
+      uint32_t s0 = pos;
+      while (pos < len && src[pos] < 0x80U && b_is_id_cont(src[pos])) {
+        pos++;
+        if (pos - s0 == 4U) {
+          while (len - pos >= 16U) {
+            unsigned run = tmt_ident_run(src + pos);
+            pos += run;
+            if (run < 16U) goto b_id_tail;
+          }
+          break;
+        }
+      }
+b_id_tail:
+#endif
       while (pos < len && b_is_id_cont(src[pos])) {
-        if (src[pos] == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) break;
-        if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-            (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
+        if (src[pos] >= 0x80U) {
+          if (src[pos] == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) break;
+          if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+              (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
+        }
         pos++;
       }
       uint32_t tlen = pos - s;
@@ -967,7 +1083,83 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
   return n - 1U;
 }
 
-static int32_t find_decl_by_name_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+/* Open-addressing hash index for O(1) decl/import lookup in Pass 2 (preserves first-match semantics). */
+typedef struct {
+  int32_t *slots;
+  uint32_t cap;
+} bnd_name_ht_t;
+
+static void bnd_name_ht_build_decls(const bnd_mod_t *m, bnd_name_ht_t *ht) {
+  ht->slots = NULL;
+  ht->cap = 0;
+  if (m->decl_count <= 16U) return;
+  uint32_t cap = 64U;
+  while (cap < m->decl_count * 2U && cap < 0x10000000U) cap *= 2U;
+  int32_t *slots = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+  if (!slots) return;
+  for (uint32_t i = 0; i < cap; i++) slots[i] = -1;
+  uint32_t mask = cap - 1U;
+  for (uint32_t i = 0; i < m->decl_count; i++) {
+    uint64_t h = m->decls[i].name_hash;
+    uint32_t idx = (uint32_t)h & mask;
+    while (slots[idx] >= 0) {
+      int32_t ex = slots[idx];
+      if (m->decls[ex].name_hash == h && m->decls[ex].name_len == m->decls[i].name_len &&
+          memcmp(m->decls[ex].name, m->decls[i].name, m->decls[i].name_len) == 0) {
+        goto next_decl; /* preserve first-match semantics */
+      }
+      idx = (idx + 1U) & mask;
+    }
+    slots[idx] = (int32_t)i;
+next_decl:;
+  }
+  ht->slots = slots;
+  ht->cap = cap;
+}
+
+static void bnd_name_ht_build_imports(const bnd_mod_t *m, bnd_name_ht_t *ht) {
+  ht->slots = NULL;
+  ht->cap = 0;
+  if (m->import_count <= 16U) return;
+  uint32_t cap = 64U;
+  while (cap < m->import_count * 2U && cap < 0x10000000U) cap *= 2U;
+  int32_t *slots = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+  if (!slots) return;
+  for (uint32_t i = 0; i < cap; i++) slots[i] = -1;
+  uint32_t mask = cap - 1U;
+  for (uint32_t i = 0; i < m->import_count; i++) {
+    uint64_t h = m->imports[i].local_hash;
+    uint32_t idx = (uint32_t)h & mask;
+    while (slots[idx] >= 0) {
+      int32_t ex = slots[idx];
+      if (m->imports[ex].local_hash == h && m->imports[ex].local_len == m->imports[i].local_len &&
+          memcmp(m->imports[ex].local_name, m->imports[i].local_name, m->imports[i].local_len) == 0) {
+        goto next_imp; /* preserve first-match semantics */
+      }
+      idx = (idx + 1U) & mask;
+    }
+    slots[idx] = (int32_t)i;
+next_imp:;
+  }
+  ht->slots = slots;
+  ht->cap = cap;
+}
+
+static inline int32_t find_decl_by_name_h(const bnd_mod_t *m, const bnd_name_ht_t *ht,
+                                          const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+  if (ht && ht->slots) {
+    uint32_t mask = ht->cap - 1U;
+    uint32_t idx = (uint32_t)h & mask;
+    for (;;) {
+      int32_t di = ht->slots[idx];
+      if (di < 0) return -1;
+      if (m->decls[di].name_hash == h && m->decls[di].name_len == len &&
+          memcmp(m->decls[di].name, src + start, len) == 0) {
+        return di;
+      }
+      idx = (idx + 1U) & mask;
+    }
+  }
   for (uint32_t i = 0; i < m->decl_count; i++) {
     if (m->decls[i].name_hash == h && m->decls[i].name_len == len &&
         memcmp(m->decls[i].name, src + start, len) == 0) {
@@ -980,7 +1172,7 @@ static int32_t find_decl_by_name_h(const bnd_mod_t *m, const uint8_t *src, uint3
 static int32_t find_decl_by_name(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len) {
   uint64_t h = bnd_fnv1a(src + start, len);
   for (uint32_t i = 0; i < m->decl_count; i++) {
-    if (m->decls[i].name_hash == h && strlen(m->decls[i].name) == len &&
+    if (m->decls[i].name_hash == h && m->decls[i].name_len == len &&
         memcmp(m->decls[i].name, src + start, len) == 0) {
       return (int32_t)i;
     }
@@ -988,7 +1180,21 @@ static int32_t find_decl_by_name(const bnd_mod_t *m, const uint8_t *src, uint32_
   return -1;
 }
 
-static int32_t find_import_by_local_h(const bnd_mod_t *m, const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+static inline int32_t find_import_by_local_h(const bnd_mod_t *m, const bnd_name_ht_t *ht,
+                                             const uint8_t *src, uint32_t start, uint32_t len, uint64_t h) {
+  if (ht && ht->slots) {
+    uint32_t mask = ht->cap - 1U;
+    uint32_t idx = (uint32_t)h & mask;
+    for (;;) {
+      int32_t ii = ht->slots[idx];
+      if (ii < 0) return -1;
+      if (m->imports[ii].local_hash == h && m->imports[ii].local_len == len &&
+          memcmp(m->imports[ii].local_name, src + start, len) == 0) {
+        return ii;
+      }
+      idx = (idx + 1U) & mask;
+    }
+  }
   for (uint32_t i = 0; i < m->import_count; i++) {
     if (m->imports[i].local_hash == h && m->imports[i].local_len == len &&
         memcmp(m->imports[i].local_name, src + start, len) == 0) {
@@ -1002,8 +1208,8 @@ static int32_t find_import_by_local_h(const bnd_mod_t *m, const uint8_t *src, ui
  * Parse & Strip Entry Point (thread-safe per module)
  * ------------------------------------------------------------------------- */
 
-bool bnd_parse_and_strip_module(bnd_mod_t *m) {
-  if (!strip_to_owned_js(m)) {
+bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
+  if (!strip_to_owned_js(m, want_sm)) {
     m->parse_failed = true;
     if (!m->parse_error) m->parse_error = bnd_strdup("Failed to strip or allocate module source");
     return false;
@@ -1026,6 +1232,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
     uint32_t count;
     uint32_t cap;
   } local_frame_t;
+  bnd_name_ht_t decl_ht = { NULL, 0 }, imp_ht = { NULL, 0 };
+  uint32_t decl_gen_stk[128], imp_gen_stk[128];
+  uint32_t *decl_gen = NULL;
+  uint32_t *imp_gen = NULL;
   local_frame_t frames[128];
   memset(frames, 0, sizeof(frames));
 
@@ -1410,7 +1620,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
   bool in_concise_arrow = false;
   uint32_t arrow_paren_depth = 0;
 
+  /* Build O(1) hash indices for decls/imports and generation arrays for O(1) edge deduplication! */
+  bnd_name_ht_build_decls(m, &decl_ht);
+  bnd_name_ht_build_imports(m, &imp_ht);
+  if (m->decl_count > 0) {
+    if (m->decl_count <= 128U) { memset(decl_gen_stk, 0, (size_t)m->decl_count * sizeof(uint32_t)); decl_gen = decl_gen_stk; }
+    else decl_gen = (uint32_t *)calloc(m->decl_count, sizeof(uint32_t));
+  }
+  if (m->import_count > 0) {
+    if (m->import_count <= 128U) { memset(imp_gen_stk, 0, (size_t)m->import_count * sizeof(uint32_t)); imp_gen = imp_gen_stk; }
+    else imp_gen = (uint32_t *)calloc(m->import_count, sizeof(uint32_t));
+  }
+
   for (uint32_t si = 0; si < span_count; si++) {
+    uint32_t cur_gen = si + 1U;
     uint32_t ts = spans[si].ts;
     uint32_t te = spans[si].te;
     uint32_t stmt_idx = spans[si].stmt_idx;
@@ -1550,15 +1773,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
                     if (nf->names[fi] == rh) { shadowed_param = true; break; }
                   }
                   if (!shadowed_param) {
-                    int32_t imp_i = find_import_by_local_h(m, src, toks[pk].start, toks[pk].len, rh);
+                    int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
                     if (imp_i >= 0) {
-                      mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT);
-                      stmt_add_ref_import(st, (uint32_t)imp_i);
+                      if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i, BND_REF_IS_IMPORT) < 0 ||
+                          !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
                     } else {
-                      int32_t dec_i = find_decl_by_name_h(m, src, toks[pk].start, toks[pk].len, rh);
+                      int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
                       if (dec_i >= 0) {
-                        mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U);
-                        stmt_add_ref_decl(st, (uint32_t)dec_i);
+                        if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i, 0U) < 0 ||
+                            !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
                       }
                     }
                   }
@@ -1662,8 +1885,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
       /* O(1) declaration name skip */
       if (toks[k].flags & BTF_DECL_NAME) continue;
 
-      /* Resolve against top-level imports or declarations (pre-hashed O(1) fast reject) */
-      int32_t imp_i = find_import_by_local_h(m, src, toks[k].start, toks[k].len, ih);
+      /* Resolve against top-level imports or declarations (O(1) hash index!) */
+      int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[k].start, toks[k].len, ih);
       if (imp_i >= 0) {
         uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U);
         /* Detect `ns.f()` method call to preserve `this` (Astra Must Fix #3) */
@@ -1672,16 +1895,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
             b_is_p(src, &toks[k + 3U], '(')) {
           rflags |= BND_REF_NS_CALL;
         }
-        mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)imp_i, rflags);
-        stmt_add_ref_import(st, (uint32_t)imp_i);
+        if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)imp_i, rflags) < 0 ||
+            !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
         continue;
       }
 
-      int32_t dec_i = find_decl_by_name_h(m, src, toks[k].start, toks[k].len, ih);
+      int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[k].start, toks[k].len, ih);
       if (dec_i >= 0) {
         uint32_t rflags = is_shorthand ? BND_REF_SHORTHAND : 0U;
-        mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags);
-        stmt_add_ref_decl(st, (uint32_t)dec_i);
+        if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags) < 0 ||
+            !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
         continue;
       }
 
@@ -1690,12 +1913,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
     }
   }
 
+  if (decl_gen && decl_gen != decl_gen_stk) free(decl_gen);
+  if (imp_gen && imp_gen != imp_gen_stk) free(imp_gen);
+  free(decl_ht.slots);
+  free(imp_ht.slots);
   for (uint32_t f = 0; f < 128U; f++) free(frames[f].names);
   free(spans);
   free(toks);
   return true;
 
 oom:
+  if (decl_gen && decl_gen != decl_gen_stk) free(decl_gen);
+  if (imp_gen && imp_gen != imp_gen_stk) free(imp_gen);
+  free(decl_ht.slots);
+  free(imp_ht.slots);
   for (uint32_t f = 0; f < 128U; f++) free(frames[f].names);
   free(spans);
   free(toks);

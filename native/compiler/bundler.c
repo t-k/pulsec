@@ -778,15 +778,38 @@ typedef struct {
 } par_slice_t;
 
 #if defined(_WIN32)
+typedef struct {
+  par_fn_t fn;
+  void *ctx;
+  uint32_t end;
+  volatile LONG next;
+} par_job_t;
+
 static DWORD WINAPI par_worker_proc(LPVOID arg) {
-  par_slice_t *s = (par_slice_t *)arg;
-  for (uint32_t i = s->start; i < s->end; i++) s->fn(s->ctx, i);
+  par_job_t *job = (par_job_t *)arg;
+  for (;;) {
+    LONG idx = InterlockedIncrement(&job->next) - 1;
+    if (idx < 0 || (uint32_t)idx >= job->end) break;
+    job->fn(job->ctx, (uint32_t)idx);
+  }
   return 0;
 }
 #else
+#include <stdatomic.h>
+typedef struct {
+  par_fn_t fn;
+  void *ctx;
+  uint32_t end;
+  atomic_uint next;
+} par_job_t;
+
 static void *par_worker_proc(void *arg) {
-  par_slice_t *s = (par_slice_t *)arg;
-  for (uint32_t i = s->start; i < s->end; i++) s->fn(s->ctx, i);
+  par_job_t *job = (par_job_t *)arg;
+  for (;;) {
+    uint32_t idx = atomic_fetch_add_explicit(&job->next, 1U, memory_order_relaxed);
+    if (idx >= job->end) break;
+    job->fn(job->ctx, idx);
+  }
   return NULL;
 }
 #endif
@@ -800,36 +823,28 @@ static void run_parallel_range(uint32_t start, uint32_t end, uint32_t concurrenc
   }
   uint32_t nw = concurrency < total ? concurrency : total;
   if (nw > 16U) nw = 16U;
-  par_slice_t slices[16];
-  uint32_t base = total / nw;
-  uint32_t rem = total % nw;
-  uint32_t cur = start;
-  for (uint32_t w = 0; w < nw; w++) {
-    uint32_t cnt = base + (w < rem ? 1U : 0U);
-    slices[w].fn = fn;
-    slices[w].ctx = ctx;
-    slices[w].start = cur;
-    slices[w].end = cur + cnt;
-    cur += cnt;
-  }
 #if defined(_WIN32)
+  par_job_t job = { fn, ctx, end, (LONG)start };
   HANDLE threads[16];
   for (uint32_t w = 1; w < nw; w++) {
-    threads[w] = CreateThread(NULL, 0, par_worker_proc, &slices[w], 0, NULL);
-    if (!threads[w]) par_worker_proc(&slices[w]); /* Fallback synchronously on thread creation failure */
+    threads[w] = CreateThread(NULL, 0, par_worker_proc, &job, 0, NULL);
   }
-  par_worker_proc(&slices[0]);
+  par_worker_proc(&job);
   for (uint32_t w = 1; w < nw; w++) {
     if (threads[w]) { WaitForSingleObject(threads[w], INFINITE); CloseHandle(threads[w]); }
   }
 #else
+  par_job_t job;
+  job.fn = fn;
+  job.ctx = ctx;
+  job.end = end;
+  atomic_init(&job.next, start);
   pthread_t threads[16];
   bool started[16] = { false };
   for (uint32_t w = 1; w < nw; w++) {
-    if (pthread_create(&threads[w], NULL, par_worker_proc, &slices[w]) == 0) started[w] = true;
-    else par_worker_proc(&slices[w]);
+    if (pthread_create(&threads[w], NULL, par_worker_proc, &job) == 0) started[w] = true;
   }
-  par_worker_proc(&slices[0]);
+  par_worker_proc(&job);
   for (uint32_t w = 1; w < nw; w++) {
     if (started[w]) pthread_join(threads[w], NULL);
   }
@@ -929,7 +944,7 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
     m->parse_error = bnd_strdup("Failed to read module file");
     return;
   }
-  bnd_parse_and_strip_module(m);
+  bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0);
 }
 
 /* -------------------------------------------------------------------------
@@ -2309,7 +2324,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   }
 
   /* Stage 2: Link imports to origin declarations & detect ambiguous `export *` (Astra Must Fix #4) */
-  uint8_t *vis = (uint8_t *)calloc(g.mod_count, 1U);
+  uint8_t *vis = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
+  if (!vis) {
+    out->error_message = bnd_strdup("Out of memory in Stage 2 export resolution");
+    free(entry_mods);
+    graph_free(&g);
+    return false;
+  }
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {
     bnd_mod_t *m = &g.mods[mid];
     for (uint32_t ii = 0; ii < m->import_count; ii++) {

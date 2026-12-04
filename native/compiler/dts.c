@@ -565,6 +565,166 @@ static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t size, uint32_
   return pos;
 }
 
+/* Fast single-pass verifier+scanner for flat object literal initializers:
+ *   `= { key: <int | plain-string | true | false | null>, ... };`
+ * Returns true and sets `*after_semi_out` past `;` ONLY when the entire initializer is a
+ * syntactically guaranteed-valid flat object literal ending with an explicit `;`.
+ * On any non-flat, commented, escaped, or uncertain syntax, returns false with zero side effects
+ * so the caller falls back cleanly to `scan_stmt_end_asi` + `verify_expr_1pass`. */
+static inline bool dts_is_plain_flat_obj_semi(const uint8_t *src, uint32_t size, uint32_t p, uint32_t *after_semi_out) {
+  while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+  if (p >= size || src[p] != '{') return false;
+  p++;
+  for (;;) {
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r')) p++;
+    if (p >= size) return false;
+    if (src[p] == '}') {
+      p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+      if (p >= size || src[p] != ';') return false;
+      *after_semi_out = p + 1U;
+      return true;
+    }
+    /* Property key: ASCII identifier */
+    if (!is_id_start(src[p])) return false;
+    p = scan_ident_end(src, size, p);
+    if (p >= size || src[p] >= 0x80U) return false;
+    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    if (p >= size || src[p] != ':') return false;
+    p++;
+    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    if (p >= size) return false;
+    /* Property value: plain integer, single-line unescaped ASCII string, or true/false/null */
+    uint8_t vc = src[p];
+    if (vc == '"' || vc == '\'') {
+      uint8_t q = vc;
+      p++;
+#if defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_NEON_SCAN)
+      uint8x16_t vq = vdupq_n_u8(q);
+      uint8x16_t vbs = vdupq_n_u8('\\');
+      uint8x16_t vnl = vdupq_n_u8('\n');
+      uint8x16_t vcr = vdupq_n_u8('\r');
+      while (size - p >= 16U) {
+        uint8x16_t v = vld1q_u8(src + p);
+        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vbs)),
+                                vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)));
+        if (vmaxvq_u8(m) != 0) break;
+        p += 16U;
+      }
+#elif defined(TMT_DTS_USE_SIMD) && defined(TMT_HAS_SSE2_SCAN)
+      __m128i vq = _mm_set1_epi8((char)q);
+      __m128i vbs = _mm_set1_epi8('\\');
+      __m128i vnl = _mm_set1_epi8('\n');
+      __m128i vcr = _mm_set1_epi8('\r');
+      while (size - p >= 16U) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + p));
+        __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vbs)),
+                                 _mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)));
+        if (_mm_movemask_epi8(m) != 0) break;
+        p += 16U;
+      }
+#endif
+      while (p < size && src[p] != q && src[p] != '\\' && src[p] != '\n' && src[p] != '\r') p++;
+      if (p >= size || src[p] != q) return false;
+      p++;
+    } else if (vc == '0') {
+      p++;
+      if (p < size && ((src[p] >= '0' && src[p] <= '9') || is_id_start(src[p]) || src[p] == '.')) return false;
+    } else if (vc >= '1' && vc <= '9') {
+      p++;
+      while (p < size && src[p] >= '0' && src[p] <= '9') p++;
+      if (p < size && (is_id_start(src[p]) || src[p] == '.')) return false;
+    } else if (vc == 't' && size - p >= 4U && memcmp(src + p, "true", 4U) == 0 &&
+               (p + 4U >= size || !is_id_part(src[p + 4U]))) {
+      p += 4U;
+    } else if (vc == 'f' && size - p >= 5U && memcmp(src + p, "false", 5U) == 0 &&
+               (p + 5U >= size || !is_id_part(src[p + 5U]))) {
+      p += 5U;
+    } else if (vc == 'n' && size - p >= 4U && memcmp(src + p, "null", 4U) == 0 &&
+               (p + 4U >= size || !is_id_part(src[p + 4U]))) {
+      p += 4U;
+    } else {
+      return false;
+    }
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r')) p++;
+    if (p >= size) return false;
+    if (src[p] == ',') {
+      p++;
+      continue;
+    }
+    if (src[p] == '}') {
+      p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+      if (p >= size || src[p] != ';') return false;
+      *after_semi_out = p + 1U;
+      return true;
+    }
+    return false;
+  }
+}
+
+/* Single-pass scanner+validator for flat interface bodies `{ prop?: Type; ... }`.
+ * Eliminates scanning the interface body twice (`skip_balanced` + `validate_type_body_annotated`).
+ * Returns false on any nested `{`/`(`, comment, string, ASI newline, or unannotated member so the
+ * caller falls back cleanly to the general two-step path. */
+static inline bool dts_scan_and_validate_flat_interface_body(const uint8_t *src, uint32_t size,
+                                                             uint32_t brace_at, uint32_t *body_end_out) {
+  if (brace_at >= size || src[brace_at] != '{') return false;
+  uint32_t p = brace_at + 1U;
+  for (;;) {
+    while (p < size && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r' || src[p] == ';')) p++;
+    if (p >= size) return false;
+    if (src[p] == '}') {
+      *body_end_out = p + 1U;
+      return true;
+    }
+    if (!is_id_start(src[p])) return false;
+    const uint32_t ks = p;
+    p = scan_ident_end(src, size, p);
+    if (p >= size || src[p] >= 0x80U) return false;
+    /* Optional `readonly` modifier before property name */
+    if (p - ks == 8U && memcmp(src + ks, "readonly", 8U) == 0 && (src[p] == ' ' || src[p] == '\t')) {
+      uint32_t q = p;
+      while (q < size && (src[q] == ' ' || src[q] == '\t')) q++;
+      if (q < size && is_id_start(src[q])) {
+        p = scan_ident_end(src, size, q);
+        if (p >= size || src[p] >= 0x80U) return false;
+      }
+    }
+    while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    if (p < size && src[p] == '?') {
+      p++;
+      while (p < size && (src[p] == ' ' || src[p] == '\t')) p++;
+    }
+    if (p >= size || src[p] != ':') return false;
+    p++;
+    /* Scan flat type expression until top-level `;` (balanced `<...>` and `[...]`, no `{`, `(`, comments, quotes, newlines). */
+    uint32_t angle = 0, bracket = 0;
+    bool has_type_tok = false;
+    while (p < size) {
+      uint8_t c = src[p];
+      if (c == ';') {
+        if (angle != 0 || bracket != 0 || !has_type_tok) return false;
+        p++;
+        break;
+      }
+      if (c == '<') { angle++; has_type_tok = true; p++; continue; }
+      if (c == '>') { if (angle == 0) return false; angle--; p++; continue; }
+      if (c == '[') { bracket++; has_type_tok = true; p++; continue; }
+      if (c == ']') { if (bracket == 0) return false; bracket--; p++; continue; }
+      if (c == ',' && angle == 0 && bracket == 0) {
+        return false;
+      }
+      if (c == '{' || c == '}' || c == '(' || c == ')' || c == '/' || c == '"' || c == '\'' || c == '`' ||
+          c == '\n' || c == '\r' || c >= 0x80U) {
+        return false;
+      }
+      if (c != ' ' && c != '\t') has_type_tok = true;
+      p++;
+    }
+  }
+}
+
 static inline uint32_t skip_ws(const uint8_t *src, uint32_t size, uint32_t pos) {
   /* 90%+ of whitespace runs are 0..2 spaces; scalar fast path avoids NEON load penalty. */
   if (pos >= size || !is_ws(src[pos])) return pos;
@@ -5072,15 +5232,19 @@ static tmt_dts_result_t emit_dts_impl(
           ? after_n
           : scan_type_end(source, size, (after_n > 0) ? (uint32_t)after_n : nend, '{', 0);
         if (brace_at < 0 || (uint32_t)brace_at >= size || source[brace_at] != '{') { ok = false; break; }
-        const int64_t body_end = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
-        if (body_end < 0) { ok = false; break; }
-        if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end - 1U)) {
-          ok = false; break;
+        uint32_t flat_body_end = 0;
+        if (!dts_scan_and_validate_flat_interface_body(source, size, (uint32_t)brace_at, &flat_body_end)) {
+          const int64_t body_end_i = skip_balanced(source, size, (uint32_t)brace_at, '{', '}');
+          if (body_end_i < 0) { ok = false; break; }
+          if (!validate_type_body_annotated(source, (uint32_t)brace_at + 1U, (uint32_t)body_end_i - 1U)) {
+            ok = false; break;
+          }
+          flat_body_end = (uint32_t)body_end_i;
         }
-        const dts_span_t stmt = trim_span(source, pos, (uint32_t)body_end);
+        const dts_span_t stmt = trim_span(source, pos, flat_body_end);
         buf_append(&decls, (const char *)(source + stmt.start), stmt.len);
         buf_append_char(&decls, '\n');
-        pos = (uint32_t)body_end;
+        pos = flat_body_end;
         continue;
       }
 
@@ -6131,13 +6295,14 @@ static tmt_dts_result_t emit_dts_impl(
       const uint32_t nend = scan_ident_end(source, size, nstart);
       if ((nend < size && source[nend] >= 0x80U) ||
           !dts_is_valid_binding_ident(source, nstart, nend - nstart)) { ok = false; break; }
-      /* Fast path for `const|let|var name = <plain_int>;` (zero ASI/type/expr verifier overhead). */
+      /* Fast path for `const|let|var name = <plain_int | plain_flat_obj>;` (zero ASI/type/expr double-scan). */
       {
         uint32_t fq = nend;
         while (fq < size && (source[fq] == ' ' || source[fq] == '\t')) fq++;
         uint32_t after_semi = 0;
         if (fq < size && source[fq] == '=' &&
-            dts_is_plain_int_semi(source, size, fq + 1U, &after_semi)) {
+            (dts_is_plain_int_semi(source, size, fq + 1U, &after_semi) ||
+             dts_is_plain_flat_obj_semi(source, size, fq + 1U, &after_semi))) {
           if (self_verified && !set_insert_unique(&seen_values, nstart, nend - nstart)) {
             self_verified = false;
           }

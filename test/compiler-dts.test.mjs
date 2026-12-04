@@ -441,6 +441,18 @@ test('emitDeclaration Astra Phase 1 review regressions: ASI private field, const
     // 8. Nested method type parameters and conditional `infer T` shadowing imported types
     ['import type { T } from "./dep"; export interface I { f<T>(v: T): T; }\n', false],
     ['import type { T } from "./dep"; export type A<X> = X extends infer T ? [T] : never;\n', false],
+    // 9. Flat private object literal fast path (strings with `};`, trailing comma, bool/null, nested, malformed)
+    ['const h1 = { a: 1, b: "has }; inside", c: true, d: false, e: null, }; export const x: number = 1;\n', false],
+    ['const h2 = { a: { nested: 1 } }; export const x: number = 2;\n', false],
+    ['const h3 = { a: 1, b: "unclosed\n" }; export const x: number = 3;\n', true],
+    ['const h4 = { a: 1 }\nexport const x: number = 4;\n', false],
+    ['const h5 = { a: 1 } export const x: number = 5;\n', true],
+    // 10. Flat interface body fast path (optional, readonly, generics, comma-sep unannotated, unannotated, missing brace)
+    ['export interface Flat<T> { readonly id: number; label?: string; items: Array<T>; }\n', false],
+    ['export interface CommaGood { a: number, b: string; }\n', false],
+    ['export interface CommaBad { a: number, b; }\n', true],
+    ['export interface BadProp { unannotated; }\n', true],
+    ['export interface Unclosed { a: number;\n', true],
   ];
 
   for (const [src, expectDiag] of cases) {

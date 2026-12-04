@@ -2665,39 +2665,109 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
       }
       src = (const uint8_t *)data;
     } else {
-      if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &src_len) != napi_ok) {
+      napi_valuetype svt = napi_undefined;
+      if (napi_typeof(env, argv[0], &svt) != napi_ok || svt != napi_string) {
         for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
         free(def_bufs);
         free(defs);
         napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
         return NULL;
       }
-      if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
-        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
-        free(def_bufs);
-        free(defs);
-        napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
-        return NULL;
+      void *raw_state = NULL;
+      addon_state *state = NULL;
+      if (napi_get_instance_data(env, &raw_state) == napi_ok) state = (addon_state *)raw_state;
+      if (state) {
+        if (state->utf8_cap == 0) {
+          state->utf8_buf = (uint8_t *)malloc(65536U);
+          if (state->utf8_buf) state->utf8_cap = 65536U;
+        }
+        if (state->utf8_buf && state->utf8_cap >= 8U) {
+          size_t copied = 0;
+          if (napi_get_value_string_utf8(env, argv[0], (char *)state->utf8_buf, state->utf8_cap, &copied) != napi_ok) {
+            for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+            free(def_bufs);
+            free(defs);
+            napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
+            return NULL;
+          }
+          if (copied + 4U >= state->utf8_cap) {
+            if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &src_len) != napi_ok) {
+              for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+              free(def_bufs);
+              free(defs);
+              napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
+              return NULL;
+            }
+            if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
+              for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+              free(def_bufs);
+              free(defs);
+              napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
+              return NULL;
+            }
+            if (src_len + 1U > state->utf8_cap) {
+              size_t next_cap = src_len + 1U;
+              if (next_cap < state->utf8_cap * 2U && state->utf8_cap <= (size_t)TMT_MIN_MAX_SOURCE_SIZE / 2U) {
+                next_cap = state->utf8_cap * 2U;
+              }
+              uint8_t *grown = (uint8_t *)realloc(state->utf8_buf, next_cap);
+              if (!grown) {
+                for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+                free(def_bufs);
+                free(defs);
+                napi_throw_error(env, NULL, "Out of memory");
+                return NULL;
+              }
+              state->utf8_buf = grown;
+              state->utf8_cap = next_cap;
+            }
+            if (napi_get_value_string_utf8(env, argv[0], (char *)state->utf8_buf, state->utf8_cap, &copied) != napi_ok) {
+              for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+              free(def_bufs);
+              free(defs);
+              napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
+              return NULL;
+            }
+          }
+          src = state->utf8_buf;
+          src_len = copied;
+        }
       }
-      owned_src = (uint8_t *)malloc(src_len + 1U);
-      if (!owned_src) {
-        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
-        free(def_bufs);
-        free(defs);
-        napi_throw_error(env, NULL, "Out of memory");
-        return NULL;
+      if (!src) {
+        if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &src_len) != napi_ok) {
+          for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+          free(def_bufs);
+          free(defs);
+          napi_throw_type_error(env, NULL, "minifyJs expects a string, Buffer, or Uint8Array");
+          return NULL;
+        }
+        if (src_len > TMT_MIN_MAX_SOURCE_SIZE) {
+          for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+          free(def_bufs);
+          free(defs);
+          napi_throw_range_error(env, NULL, "Source exceeds maximum supported size");
+          return NULL;
+        }
+        owned_src = (uint8_t *)malloc(src_len + 1U);
+        if (!owned_src) {
+          for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+          free(def_bufs);
+          free(defs);
+          napi_throw_error(env, NULL, "Out of memory");
+          return NULL;
+        }
+        size_t copied = 0;
+        if (napi_get_value_string_utf8(env, argv[0], (char *)owned_src, src_len + 1U, &copied) != napi_ok) {
+          free(owned_src);
+          for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
+          free(def_bufs);
+          free(defs);
+          napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
+          return NULL;
+        }
+        src = owned_src;
+        src_len = copied;
       }
-      size_t copied = 0;
-      if (napi_get_value_string_utf8(env, argv[0], (char *)owned_src, src_len + 1U, &copied) != napi_ok) {
-        free(owned_src);
-        for (uint32_t i = 0; i < def_count * 2U; i++) free(def_bufs[i]);
-        free(def_bufs);
-        free(defs);
-        napi_throw_error(env, NULL, "Failed to decode UTF-8 string");
-        return NULL;
-      }
-      src = owned_src;
-      src_len = copied;
     }
   }
 
@@ -2727,7 +2797,7 @@ static napi_value minify_js_export(napi_env env, napi_callback_info info) {
   }
 
   napi_value result = NULL;
-  napi_status st = napi_create_string_utf8(env, out.data ? (const char *)out.data : "", out.len, &result);
+  napi_status st = create_source_string(env, out.data ? (const char *)out.data : "", out.len, &result);
   tmt_min_buf_free(&out);
   if (st != napi_ok) {
     napi_throw_error(env, NULL, "Failed to allocate minified string");

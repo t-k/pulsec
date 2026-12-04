@@ -801,6 +801,28 @@ test('ESM semantics P0: single async TLA dep followed by sync sibling dep that r
   }
 });
 
+test('ESM semantics Astra P1: U+2028/U+2029 terminates // line comment and sets ASI newline in /* */ block comment', async () => {
+  const dir = makeTmpDir('pulsec-esm-ls-ps-comment-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/entry.mjs':
+        '// comment with LS\u2028export const a = 40;\n' +
+        '// comment with PS\u2029export const b = 2;\n' +
+        'export const sum = a + b;\n',
+    });
+    const res = bundle({ entry: 'src/entry.mjs', cwd: dir, format: 'esm', treeshake: true });
+    const outFile = path.join(dir, 'bundle.mjs');
+    fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+    const mod = await import(pathToFileURL(outFile).href);
+    assert.equal(mod.a, 40);
+    assert.equal(mod.b, 2);
+    assert.equal(mod.sum, 42);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 /* -------------------------------------------------------------------------
  * 16. P0: Shared async diamond dep inside the SAME cyclic SCC (`a -> b,c; b -> d; c -> d; d -> a`)

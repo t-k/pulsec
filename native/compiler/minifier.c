@@ -1,5 +1,6 @@
 #include "minifier.h"
 #include "pal.h"
+#include "tmt_simd_scan.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -154,12 +155,26 @@ static inline bool is_ident_start_at(const uint8_t *src, uint32_t len, uint32_t 
 
 /* Scan identifier continuation stopping before Unicode NBSP / LS / PS / BOM. */
 static inline uint32_t scan_ident_end(const uint8_t *src, uint32_t len, uint32_t pos, bool *has_escape) {
-  while (pos < len) {
-    uint8_t c = src[pos];
-    if (is_ascii_ident_cont(c)) {
+  for (;;) {
+#if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
+    /* Fast scalar prefix for short identifiers (1..3 bytes), then 16-byte SIMD for medium/long identifiers */
+    uint32_t s0 = pos;
+    while (pos < len && (MIN_LUT[src[pos]] & 2U) != 0) {
       pos++;
-      continue;
+      if (pos - s0 == 4U) {
+        while (pos + 16U <= len) {
+          unsigned run = tmt_ident_run(src + pos);
+          pos += run;
+          if (run < 16U) goto scalar_tail;
+        }
+        break;
+      }
     }
+scalar_tail:
+#endif
+    while (pos < len && (MIN_LUT[src[pos]] & 2U) != 0) pos++;
+    if (pos >= len) break;
+    uint8_t c = src[pos];
     if (c == '\\' && pos + 1U < len && src[pos + 1U] == 'u') {
       *has_escape = true;
       pos += 2U;
@@ -257,7 +272,36 @@ static inline uint32_t scan_line_comment_end(const uint8_t *src, uint32_t len, u
 }
 
 static inline uint32_t scan_block_comment_end(const uint8_t *src, uint32_t len, uint32_t pos, bool *had_nl) {
+#if defined(MIN_USE_NEON)
+  uint8x16_t vst = vdupq_n_u8('*');
+  uint8x16_t vnl = vdupq_n_u8('\n');
+  uint8x16_t vcr = vdupq_n_u8('\r');
+  uint8x16_t ve2 = vdupq_n_u8(0xE2U);
+#elif defined(MIN_USE_SSE2)
+  __m128i vst = _mm_set1_epi8('*');
+  __m128i vnl = _mm_set1_epi8('\n');
+  __m128i vcr = _mm_set1_epi8('\r');
+  __m128i ve2 = _mm_set1_epi8((char)0xE2U);
+#endif
   while (pos + 1U < len) {
+#if defined(MIN_USE_NEON)
+    while (len - pos >= 17U) {
+      uint8x16_t v = vld1q_u8(src + pos);
+      uint8x16_t m = vorrq_u8(vceqq_u8(v, vst),
+                              vorrq_u8(vorrq_u8(vceqq_u8(v, vnl), vceqq_u8(v, vcr)), vceqq_u8(v, ve2)));
+      if (vmaxvq_u8(m) != 0) break;
+      pos += 16U;
+    }
+#elif defined(MIN_USE_SSE2)
+    while (len - pos >= 17U) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(src + pos));
+      __m128i m = _mm_or_si128(_mm_cmpeq_epi8(v, vst),
+                               _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, vnl), _mm_cmpeq_epi8(v, vcr)),
+                                            _mm_cmpeq_epi8(v, ve2)));
+      if (_mm_movemask_epi8(m) != 0) break;
+      pos += 16U;
+    }
+#endif
     uint8_t c = src[pos];
     if (c == '\n' || c == '\r' || is_utf8_ls_ps(src, len, pos)) {
       *had_nl = true;
@@ -307,25 +351,34 @@ enum {
   MTF_SKIP          = 1U << 6,
   MTF_HAS_ESCAPE    = 1U << 7,
   MTF_NUM_HAS_DOT   = 1U << 8,
-  MTF_OBJ_BRACE     = 1U << 9, /* `{` or `}` belonging to an object literal */
+  MTF_OBJ_BRACE     = 1U << 9,  /* `{` or `}` belonging to an object literal */
+  MTF_ARROW_PAREN   = 1U << 10, /* `(` whose matching `)` is immediately followed by `=>` */
+  MTF_DESTRUCT_OBJ  = 1U << 11, /* `{` object brace whose matching `}` is immediately followed by `=` */
 };
 
+/* Compact 16-byte token (33% smaller than 24-byte layout; first_ch avoids touching src in Pass 2/3). */
 typedef struct {
   uint32_t start;
   uint32_t len;
-  uint16_t kind;
-  uint16_t flags;
   int32_t sym_id;
-  int32_t define_idx;
-  uint32_t define_span_toks;
+  uint16_t flags;
+  uint8_t kind;
+  uint8_t first_ch;
 } min_tok_t;
 
-static bool tok_eq(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
-  return t->len == slen && memcmp(src + t->start, s, slen) == 0;
+typedef struct {
+  int32_t define_idx;
+  uint32_t define_span_toks;
+} min_define_hit_t;
+
+static inline bool tok_eq(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
+  return t->len == slen && t->first_ch == (uint8_t)s[0] &&
+         (slen <= 1U || memcmp(src + t->start + 1U, s + 1U, slen - 1U) == 0);
 }
 
-static bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t ch) {
-  return t->kind == MT_PUNCT && t->len == 1U && src[t->start] == ch;
+static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t ch) {
+  (void)src;
+  return t->kind == MT_PUNCT && t->len == 1U && t->first_ch == ch;
 }
 
 static bool is_regex_preceding_keyword(const uint8_t *src, uint32_t s, uint32_t len) {
@@ -527,17 +580,40 @@ typedef struct {
   uint32_t *data;
   uint32_t len;
   uint32_t cap;
+  uint32_t inline_buf[64];
 } u32_stack_t;
 
+static inline void u32_stack_init(u32_stack_t *s) {
+  s->data = s->inline_buf;
+  s->len = 0;
+  s->cap = 64U;
+}
+
+static inline void u32_stack_free(u32_stack_t *s) {
+  if (s->data && s->data != s->inline_buf) free(s->data);
+  s->data = NULL;
+  s->len = 0;
+  s->cap = 0;
+}
+
 static bool u32_stack_push(u32_stack_t *s, uint32_t val) {
-  if (s->len >= s->cap) {
-    uint32_t ncap = s->cap ? s->cap * 2U : 64U;
-    if (ncap < s->cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(uint32_t))) return false;
-    uint32_t *next = (uint32_t *)realloc(s->data, (size_t)ncap * sizeof(uint32_t));
-    if (!next) return false;
-    s->data = next;
-    s->cap = ncap;
+  if (__builtin_expect(s->len < s->cap, 1)) {
+    s->data[s->len++] = val;
+    return true;
   }
+  uint32_t ncap = s->cap ? s->cap * 2U : 64U;
+  if (ncap < s->cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(uint32_t))) return false;
+  uint32_t *next;
+  if (s->data == s->inline_buf) {
+    next = (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t));
+    if (!next) return false;
+    memcpy(next, s->inline_buf, (size_t)s->len * sizeof(uint32_t));
+  } else {
+    next = (uint32_t *)realloc(s->data, (size_t)ncap * sizeof(uint32_t));
+    if (!next) return false;
+  }
+  s->data = next;
+  s->cap = ncap;
   s->data[s->len++] = val;
   return true;
 }
@@ -588,10 +664,14 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   bool regex_allowed = true;
   bool next_paren_is_ctrl = false;
 
-  u32_stack_t paren_ctrl = { NULL, 0, 0 };
-  u32_stack_t tmpl_braces = { NULL, 0, 0 };
-  u32_stack_t brace_is_obj = { NULL, 0, 0 };
+  u32_stack_t paren_ctrl;   u32_stack_init(&paren_ctrl);
+  u32_stack_t paren_open;   u32_stack_init(&paren_open);
+  u32_stack_t tmpl_braces;  u32_stack_init(&tmpl_braces);
+  u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
+  u32_stack_t brace_open;   u32_stack_init(&brace_open);
   uint32_t brace_depth = 0;
+  uint32_t last_closed_paren_open = UINT32_MAX;
+  uint32_t last_closed_obj_open = UINT32_MAX;
   bool ok = true;
 
   if (is_utf8_bom(src, len, 0)) pos = 3U;
@@ -599,7 +679,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   if (pos + 1U < len && src[pos] == '#' && src[pos + 1U] == '!') {
     uint32_t s = pos;
     pos = scan_line_comment_end(src, len, pos + 2U);
-    min_tok_t t = { s, pos - s, MT_SHEBANG, 0, -1, -1, 0 };
+    min_tok_t t = { s, pos - s, -1, 0, MT_SHEBANG, '#' };
     if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
   }
 
@@ -608,27 +688,36 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     while (pos < len) {
       uint8_t c = src[pos];
-      if (is_ws_non_nl(c)) {
+      if (__builtin_expect(c > ' ' && c < 0x80U && c != '/', 1)) break;
+      if (is_ws_non_nl(c) || is_nl(c)) {
+#if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
+        if (pos + 16U <= len) {
+          unsigned run = tmt_space_run(src + pos, &had_nl);
+          if (run > 0U) {
+            pos += run;
+            continue;
+          }
+        }
+#endif
+        if (is_nl(c)) had_nl = true;
         pos++;
         continue;
       }
-      if (is_nl(c)) {
-        had_nl = true;
-        pos++;
-        continue;
-      }
-      if (is_utf8_nbsp(src, len, pos)) {
-        pos += 2U;
-        continue;
-      }
-      if (is_utf8_ls_ps(src, len, pos)) {
-        had_nl = true;
-        pos += 3U;
-        continue;
-      }
-      if (is_utf8_bom(src, len, pos)) {
-        pos += 3U;
-        continue;
+      if (c >= 0x80U) {
+        if (is_utf8_nbsp(src, len, pos)) {
+          pos += 2U;
+          continue;
+        }
+        if (is_utf8_ls_ps(src, len, pos)) {
+          had_nl = true;
+          pos += 3U;
+          continue;
+        }
+        if (is_utf8_bom(src, len, pos)) {
+          pos += 3U;
+          continue;
+        }
+        break;
       }
       if (c == '/' && pos + 1U < len) {
         if (src[pos + 1U] == '/') {
@@ -641,7 +730,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           uint32_t ce = scan_block_comment_end(src, len, pos + 2U, &c_nl);
           if (c_nl) had_nl = true;
           if ((opt_flags & TMT_MIN_KEEP_LEGAL) && is_legal_comment(src, cs, ce)) {
-            min_tok_t lt = { cs, ce - cs, MT_LEGAL_COMMENT, had_nl ? MTF_HAD_NL : 0, -1, -1, 0 };
+            min_tok_t lt = { cs, ce - cs, -1, had_nl ? MTF_HAD_NL : 0, MT_LEGAL_COMMENT, '/' };
             if (!tok_vec_push(out, lt)) { ok = false; goto cleanup; }
             had_nl = false;
           }
@@ -678,10 +767,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         }
         pos++;
       }
-      min_tok_t t = { s, pos - s, MT_TEMPLATE, flags | MTF_EXPR_VALUE, -1, -1, 0 };
+      min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_TEMPLATE, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       regex_allowed = (src[pos - 1U] == '{');
       next_paren_is_ctrl = false;
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -708,10 +799,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         }
         pos++;
       }
-      min_tok_t t = { s, pos - s, MT_TEMPLATE, flags | MTF_EXPR_VALUE, -1, -1, 0 };
+      min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_TEMPLATE, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       regex_allowed = opens_expr;
       next_paren_is_ctrl = false;
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -719,10 +812,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     if (c == '\'' || c == '"') {
       uint32_t s = pos;
       pos = scan_string_end(src, len, pos + 1U, c);
-      min_tok_t t = { s, pos - s, MT_STRING, flags | MTF_EXPR_VALUE, -1, -1, 0 };
+      min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_STRING, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       regex_allowed = false;
       next_paren_is_ctrl = false;
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -748,8 +843,10 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         regex_allowed = false;
       }
       next_paren_is_ctrl = (!prev_dot && !has_esc && is_control_header_kw(src, s, tlen));
-      min_tok_t t = { s, tlen, MT_IDENT, flags, -1, -1, 0 };
+      min_tok_t t = { s, tlen, -1, flags, MT_IDENT, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -759,10 +856,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
       bool has_dot = false;
       pos = scan_number_end(src, len, pos, &has_dot);
       if (has_dot) flags |= MTF_NUM_HAS_DOT;
-      min_tok_t t = { s, pos - s, MT_NUMBER, flags | MTF_EXPR_VALUE, -1, -1, 0 };
+      min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_NUMBER, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       regex_allowed = false;
       next_paren_is_ctrl = false;
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -770,10 +869,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     if (c == '/' && regex_allowed) {
       uint32_t s = pos;
       pos = scan_regex_end(src, len, pos + 1U);
-      min_tok_t t = { s, pos - s, MT_REGEX, flags | MTF_EXPR_VALUE, -1, -1, 0 };
+      min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_REGEX, '/' };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       regex_allowed = false;
       next_paren_is_ctrl = false;
+      last_closed_paren_open = UINT32_MAX;
+      last_closed_obj_open = UINT32_MAX;
       continue;
     }
 
@@ -782,27 +883,41 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     uint32_t plen = scan_punct_len(src, len, pos);
     pos += plen;
 
+    if (plen == 2U && c == '=' && src[s + 1U] == '>' && last_closed_paren_open != UINT32_MAX) {
+      out->items[last_closed_paren_open].flags |= MTF_ARROW_PAREN;
+    } else if (plen == 1U && c == '=' && last_closed_obj_open != UINT32_MAX) {
+      out->items[last_closed_obj_open].flags |= MTF_DESTRUCT_OBJ;
+    }
+    last_closed_paren_open = UINT32_MAX;
+    last_closed_obj_open = UINT32_MAX;
+
     if (plen == 1U) {
       if (c == '(') {
-        if (!u32_stack_push(&paren_ctrl, next_paren_is_ctrl ? 1U : 0U)) { ok = false; goto cleanup; }
+        if (!u32_stack_push(&paren_ctrl, next_paren_is_ctrl ? 1U : 0U) ||
+            !u32_stack_push(&paren_open, out->count)) { ok = false; goto cleanup; }
         regex_allowed = true;
       } else if (c == ')') {
         bool was_ctrl = false;
         if (paren_ctrl.len > 0) was_ctrl = (paren_ctrl.data[--paren_ctrl.len] != 0);
+        if (paren_open.len > 0) last_closed_paren_open = paren_open.data[--paren_open.len];
         regex_allowed = was_ctrl;
         if (!was_ctrl) flags |= MTF_EXPR_VALUE;
       } else if (c == '{') {
         bool is_obj = brace_starts_object_literal(src, out);
-        if (!u32_stack_push(&brace_is_obj, is_obj ? 1U : 0U)) { ok = false; goto cleanup; }
+        if (!u32_stack_push(&brace_is_obj, is_obj ? 1U : 0U) ||
+            !u32_stack_push(&brace_open, out->count)) { ok = false; goto cleanup; }
         if (is_obj) flags |= MTF_OBJ_BRACE;
         brace_depth++;
         regex_allowed = true;
       } else if (c == '}') {
         bool was_obj = false;
+        uint32_t open_idx = UINT32_MAX;
         if (brace_is_obj.len > 0) was_obj = (brace_is_obj.data[--brace_is_obj.len] != 0);
+        if (brace_open.len > 0) open_idx = brace_open.data[--brace_open.len];
         if (brace_depth > 0) brace_depth--;
         if (was_obj) {
           flags |= MTF_OBJ_BRACE | MTF_EXPR_VALUE;
+          last_closed_obj_open = open_idx;
           regex_allowed = false; /* `{ valueOf(){return 8} } / 2` is division, not regex! */
         } else {
           regex_allowed = true;
@@ -826,14 +941,16 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     }
     next_paren_is_ctrl = false;
 
-    min_tok_t t = { s, plen, MT_PUNCT, flags, -1, -1, 0 };
+    min_tok_t t = { s, plen, -1, flags, MT_PUNCT, c };
     if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
   }
 
 cleanup:
-  free(paren_ctrl.data);
-  free(tmpl_braces.data);
-  free(brace_is_obj.data);
+  u32_stack_free(&paren_ctrl);
+  u32_stack_free(&paren_open);
+  u32_stack_free(&tmpl_braces);
+  u32_stack_free(&brace_is_obj);
+  u32_stack_free(&brace_open);
   return ok;
 }
 
@@ -919,7 +1036,8 @@ typedef struct {
   int32_t parent;
   bool is_function;
   bool deopt;
-  uint32_t next_ord; /* O(1) amortized mangled-name cursor per scope */
+  uint32_t next_ord;  /* O(1) amortized mangled-name cursor per scope */
+  uint64_t used_mask; /* Ancestor + self bitset for first 64 precomputed mangled names */
 } min_scope_t;
 
 typedef struct {
@@ -946,6 +1064,7 @@ typedef struct {
   u64_set_t global_names;  /* all free/global names + define replacement idents */
   u64_set_t pinned_names;  /* all pinned symbol names (conservative fast conflict check) */
   u64_set_t used_mangled;  /* `(scope_id << 32) ^ name_hash` for O(1) collision check */
+  min_define_hit_t *define_hits; /* Allocated only when opts->define_count > 0 */
   bool oom;
 } min_scope_ctx_t;
 
@@ -956,6 +1075,7 @@ static void scope_ctx_free(min_scope_ctx_t *sc) {
   free(sc->global_names.keys);
   free(sc->pinned_names.keys);
   free(sc->used_mangled.keys);
+  free(sc->define_hits);
 }
 
 static inline uint64_t mix_scope_name(int32_t scope_id, uint64_t name_hash) {
@@ -1002,6 +1122,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   sc->scopes[id].is_function = is_function;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
   sc->scopes[id].next_ord = 0;
+  sc->scopes[id].used_mask = 0ULL;
   return id;
 }
 
@@ -1085,9 +1206,9 @@ static int32_t scope_declare(min_scope_ctx_t *sc, const uint8_t *src, int32_t si
   return id;
 }
 
-static int32_t scope_lookup(const min_scope_ctx_t *sc, const uint8_t *src, int32_t sid,
-                            uint32_t start, uint32_t len) {
-  uint64_t h = fnv1a_bytes(src + start, len);
+static int32_t scope_lookup_hashed(const min_scope_ctx_t *sc, const uint8_t *src, int32_t sid,
+                                   uint64_t h, uint32_t start, uint32_t len) {
+  if (sc->sym_count == 0) return -1;
   int32_t cur = sid;
   while (cur >= 0) {
     int32_t found = scope_find_in_one(sc, src, cur, h, start, len);
@@ -1262,8 +1383,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   uint32_t n = tv->count;
   bool do_mangle = (opts->flags & TMT_MIN_IDENTIFIERS) != 0;
 
-  u32_stack_t brace_scope = { NULL, 0, 0 };
-  u32_stack_t brace_is_obj = { NULL, 0, 0 };
+  u32_stack_t brace_scope;  u32_stack_init(&brace_scope);
+  u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
 
   int32_t cur_scope = root;
   int32_t pending_fn_scope = -1;
@@ -1288,13 +1409,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       if (!u32_stack_push(&brace_scope, (uint32_t)cur_scope) ||
           !u32_stack_push(&brace_is_obj, is_obj ? 1U : 0U)) { sc->oom = true; break; }
       if (is_obj) {
-        /* If this object brace is followed by `=` (destructuring assignment `({a=0}=...)`), deopt scope */
-        uint32_t close_b = find_matching_delim(src, toks, n, i, '{', '}');
-        if (close_b < n) {
-          uint32_t after = next_code_idx(toks, n, close_b);
-          if (after < n && is_punct_ch(src, &toks[after], '=')) {
-            scope_mark_deopt(sc, cur_scope);
-          }
+        if (toks[i].flags & MTF_DESTRUCT_OBJ) {
+          scope_mark_deopt(sc, cur_scope);
         }
       } else {
         int32_t bs = scope_push(sc, cur_scope, false);
@@ -1369,8 +1485,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
-    /* Arrow function: parenthesized `(a, b) => ...` */
-    if (is_punct_ch(src, &toks[i], '(')) {
+    /* Arrow function: parenthesized `(a, b) => ...` (O(1) filtered by MTF_ARROW_PAREN!) */
+    if ((toks[i].flags & MTF_ARROW_PAREN) != 0 && is_punct_ch(src, &toks[i], '(')) {
       uint32_t close_p = find_matching_delim(src, toks, n, i, '(', ')');
       if (close_p < n) {
         uint32_t after_p = next_code_idx(toks, n, close_p);
@@ -1536,9 +1652,18 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     }
   }
 
-  free(brace_scope.data);
-  free(brace_is_obj.data);
+  u32_stack_free(&brace_scope);
+  u32_stack_free(&brace_is_obj);
   if (sc->oom) { free(tok_scope); return; }
+
+  if (opts->define_count > 0 && n > 0) {
+    sc->define_hits = (min_define_hit_t *)malloc((size_t)n * sizeof(min_define_hit_t));
+    if (!sc->define_hits) { sc->oom = true; free(tok_scope); return; }
+    for (uint32_t i = 0; i < n; i++) {
+      sc->define_hits[i].define_idx = -1;
+      sc->define_hits[i].define_span_toks = 0;
+    }
+  }
 
   /* Second sub-pass: O(1) identifier lookup & scope-aware defines. */
   for (uint32_t i = 0; i < n; i++) {
@@ -1549,8 +1674,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
     /* Label `foo:` check */
     uint32_t ni = next_code_idx(toks, n, i);
-    uint32_t pi = prev_code_idx(toks, i);
     if (ni < n && is_punct_ch(src, &toks[ni], ':')) {
+      uint32_t pi = prev_code_idx(toks, i);
       bool is_ternary = (pi != UINT32_MAX && is_punct_ch(src, &toks[pi], '?'));
       if (!is_ternary && (pi == UINT32_MAX || is_punct_ch(src, &toks[pi], ';') ||
                           is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}'))) {
@@ -1558,28 +1683,67 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
-    int32_t sid = scope_lookup(sc, src, tok_scope[i], toks[i].start, toks[i].len);
+    uint64_t h = fnv1a_bytes(src + toks[i].start, toks[i].len);
+    int32_t sid = scope_lookup_hashed(sc, src, tok_scope[i], h, toks[i].start, toks[i].len);
     if (sid >= 0) {
       toks[i].sym_id = sid;
       sc->syms[sid].use_count++;
     } else {
-      if (!u64_set_insert(&sc->global_names, fnv1a_bytes(src + toks[i].start, toks[i].len))) {
+      if (!u64_set_insert(&sc->global_names, h)) {
         sc->oom = true; break;
       }
-      if (opts->define_count > 0 && !sc->scopes[tok_scope[i]].deopt &&
+      if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt &&
           !(toks[i].flags & MTF_SHORTHAND)) {
         uint32_t span = 0;
         int32_t didx = match_define_at(src, toks, n, i, opts, &span);
         if (didx >= 0) {
-          toks[i].define_idx = didx;
-          toks[i].define_span_toks = span;
+          sc->define_hits[i].define_idx = didx;
+          sc->define_hits[i].define_span_toks = span;
         }
       }
     }
   }
 
-  /* Third sub-pass: O(S) mangled name assignment using hash sets + per-scope cursor! */
+  /* Third sub-pass: O(S) mangled name assignment using 64-bit ancestor bitmask + hash fallback! */
   if (do_mangle && sc->sym_count > 0 && !sc->oom) {
+    /* Compile-time immutable table of the first 64 non-reserved mangled candidates (zero data race across Worker threads). */
+    typedef struct { char name[4]; uint8_t len; uint64_t hash; } fast_mangle_entry_t;
+    static const fast_mangle_entry_t fast_tab[64] = {
+      { "e", 1U, 12638182802509129152ULL }, { "t", 1U, 12638201494206808739ULL },
+      { "n", 1U, 12638194897137039473ULL }, { "r", 1U, 12638208091276578005ULL },
+      { "i", 1U, 12638195996648667684ULL }, { "s", 1U, 12638206991764949794ULL },
+      { "o", 1U, 12638193797625411262ULL }, { "a", 1U, 12638187200555641996ULL },
+      { "d", 1U, 12638183902020757363ULL }, { "c", 1U, 12638189399578898418ULL },
+      { "l", 1U, 12638192698113783051ULL }, { "u", 1U, 12638200394695180528ULL },
+      { "m", 1U, 12638191598602154840ULL }, { "f", 1U, 12638186101044013785ULL },
+      { "p", 1U, 12638205892253321583ULL }, { "g", 1U, 12638185001532385574ULL },
+      { "b", 1U, 12638190499090526629ULL }, { "h", 1U, 12638197096160295895ULL },
+      { "v", 1U, 12638203693230065161ULL }, { "y", 1U, 12638213588834719060ULL },
+      { "w", 1U, 12638202593718436950ULL }, { "k", 1U, 12638198195671924106ULL },
+      { "x", 1U, 12638214688346347271ULL }, { "q", 1U, 12638204792741693372ULL },
+      { "j", 1U, 12638199295183552317ULL }, { "z", 1U, 12638216887369603693ULL },
+      { "E", 1U, 12638217986881231904ULL }, { "T", 1U, 12638236678578911491ULL },
+      { "N", 1U, 12638230081509142225ULL }, { "R", 1U, 12638243275648680757ULL },
+      { "I", 1U, 12638231181020770436ULL }, { "S", 1U, 12638242176137052546ULL },
+      { "O", 1U, 12638228981997514014ULL }, { "A", 1U, 12638222384927744748ULL },
+      { "D", 1U, 12638219086392860115ULL }, { "C", 1U, 12638224583951001170ULL },
+      { "L", 1U, 12638227882485885803ULL }, { "U", 1U, 12638235579067283280ULL },
+      { "M", 1U, 12638226782974257592ULL }, { "F", 1U, 12638221285416116537ULL },
+      { "P", 1U, 12638241076625424335ULL }, { "G", 1U, 12638220185904488326ULL },
+      { "B", 1U, 12638225683462629381ULL }, { "H", 1U, 12638232280532398647ULL },
+      { "V", 1U, 12638238877602167913ULL }, { "Y", 1U, 12638248773206821812ULL },
+      { "W", 1U, 12638237778090539702ULL }, { "K", 1U, 12638233380044026858ULL },
+      { "X", 1U, 12638249872718450023ULL }, { "Q", 1U, 12638239977113796124ULL },
+      { "J", 1U, 12638234479555655069ULL }, { "Z", 1U, 12638252071741706445ULL },
+      { "_", 1U, 12638246574183565390ULL }, { "$", 1U, 12638113533276551859ULL },
+      { "ee", 2U, 616481909148039007ULL },  { "te", 2U, 632811855847011954ULL },
+      { "ne", 2U, 626931667660474876ULL },  { "re", 2U, 638472141707906832ULL },
+      { "ie", 2U, 628022383195470963ULL },  { "se", 2U, 637596930452040101ULL },
+      { "oe", 2U, 626109232962762273ULL },  { "ae", 2U, 620440151008841707ULL },
+      { "de", 2U, 617365916496931426ULL },  { "ce", 2U, 622150991101959573ULL },
+    };
+    const uint32_t fast_end_ord = 64U;
+
     for (uint32_t i = 0; i < sc->sym_count; i++) {
       int32_t s = sc->syms[i].scope_id;
       if (s == root || sc->scopes[s].deopt) {
@@ -1590,10 +1754,19 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
+    /* Precompute global+pinned conflict bitmask for the 64 fast candidates once per file! */
+    uint64_t blocked_mask = 0ULL;
+    for (uint32_t b = 0; b < 64U; b++) {
+      uint64_t ch = fast_tab[b].hash;
+      if (u64_set_has(&sc->global_names, ch) || u64_set_has(&sc->pinned_names, ch)) {
+        blocked_mask |= (1ULL << b);
+      }
+    }
+
     /* Assign shortest unique names in O(S + scopes) top-down scope order!
      * Uses stack buffers for typical files (zero malloc overhead) with heap fallback for huge inputs.
      * Because `scope_push` always assigns `parent < child`, ascending `sid` order guarantees EVERY
-     * symbol in every ancestor scope is registered in `used_mangled` before any child scope runs. */
+     * symbol in every ancestor scope is registered in `used_mask`/`used_mangled` before any child scope runs. */
     int32_t sc_head_stk[256], sc_tail_stk[256], sym_next_stk[512];
     int32_t *sc_head = (sc->scope_count <= 256U) ? sc_head_stk : (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
     int32_t *sc_tail = (sc->scope_count <= 256U) ? sc_tail_stk : (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
@@ -1615,8 +1788,21 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         sc_tail[sid] = (int32_t)i;
       }
       for (uint32_t sid = 0; sid < sc->scope_count && !sc->oom; sid++) {
+        int32_t parent = sc->scopes[sid].parent;
+        uint64_t used = (parent >= 0) ? sc->scopes[parent].used_mask : 0ULL;
         for (int32_t idx = sc_head[sid]; idx >= 0 && !sc->oom; idx = sym_next[idx]) {
           min_sym_t *sym = &sc->syms[idx];
+          uint64_t avail = ~(blocked_mask | used);
+          if (__builtin_expect(avail != 0ULL, 1)) {
+            unsigned bit = (unsigned)__builtin_ctzll(avail);
+            used |= (1ULL << bit);
+            memcpy(sym->mangled, fast_tab[bit].name, (size_t)fast_tab[bit].len + 1U);
+            sym->mangled_len = fast_tab[bit].len;
+            continue;
+          }
+          if (sc->scopes[sid].next_ord < fast_end_ord) {
+            sc->scopes[sid].next_ord = fast_end_ord;
+          }
           for (;;) {
             char cand[16];
             uint32_t clen = encode_mangled_name(sc->scopes[sid].next_ord++, cand);
@@ -1646,6 +1832,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             }
           }
         }
+        sc->scopes[sid].used_mask = used;
       }
       if (sc_head != sc_head_stk) free(sc_head);
       if (sc_tail != sc_tail_stk) free(sc_tail);
@@ -1660,9 +1847,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
  * Pass 3: Safe Syntax Folding & Compact Emit
  * ------------------------------------------------------------------------- */
 
-static bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
-                                uint16_t prev_kind, bool prev_num_has_dot,
-                                uint16_t next_kind) {
+static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
+                                       uint16_t prev_kind, bool prev_num_has_dot,
+                                       uint16_t next_kind) {
   if (prev_kind == MT_REGEX && next_kind == MT_IDENT) return true;
   if (is_ident_cont_byte(prev_ch) && is_ident_cont_byte(next_ch)) return true;
   if (prev_kind == MT_NUMBER && !prev_num_has_dot && next_ch == '.') return true;
@@ -2037,11 +2224,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     uint32_t consume_extra = 0;
     uint8_t num_scratch[32];
 
-    if (toks[i].define_idx >= 0 && opts->defines) {
-      const tmt_min_define_t *def = &opts->defines[toks[i].define_idx];
+    if (__builtin_expect(sc && sc->define_hits != NULL && sc->define_hits[i].define_idx >= 0, 0) && opts->defines) {
+      const tmt_min_define_t *def = &opts->defines[sc->define_hits[i].define_idx];
       emit_ptr = (const uint8_t *)def->value;
       emit_len = def->value_len;
-      consume_extra = toks[i].define_span_toks > 0 ? toks[i].define_span_toks - 1U : 0;
+      consume_extra = sc->define_hits[i].define_span_toks > 0 ? sc->define_hits[i].define_span_toks - 1U : 0;
       wrap_parens = define_value_needs_parens(def->value, def->value_len);
       cur_kind = (emit_len > 0 && is_digit(emit_ptr[0])) ? MT_NUMBER : MT_IDENT;
       cur_num_has_dot = false;
@@ -2207,6 +2394,10 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
       if (!min_buf_push_fast(out, ')')) return false;
       prev_last_ch = ')';
+    } else if (__builtin_expect(emit_len == 1U, 1)) {
+      uint8_t ch = emit_ptr[0];
+      if (!min_buf_push_fast(out, ch)) return false;
+      prev_last_ch = ch;
     } else {
       if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
       prev_last_ch = emit_ptr[emit_len - 1U];

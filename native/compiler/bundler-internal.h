@@ -233,8 +233,10 @@ typedef struct {
   /* Indices of top-level identifiers referenced by this statement (for DCE propagation): */
   uint32_t *ref_decls;     /* local decl indices referenced */
   uint32_t ref_decl_count;
+  uint32_t ref_decl_cap;
   uint32_t *ref_imports;   /* local import binding indices referenced */
   uint32_t ref_import_count;
+  uint32_t ref_import_cap;
 } bnd_stmt_t;
 
 enum {
@@ -338,7 +340,7 @@ typedef struct {
 } bnd_mod_t;
 
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */
-bool bnd_parse_and_strip_module(bnd_mod_t *m);
+bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm);
 void bnd_mod_free(bnd_mod_t *m);
 
 /* Helper: duplicate substring as NUL-terminated C string. */
