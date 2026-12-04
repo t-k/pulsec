@@ -49,5 +49,6 @@ run_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla"
 run_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla"
 run_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla"
 run_tlc_deadlock_checked "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla"
+run_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla"
 
 echo "All TLA+ models verified successfully."

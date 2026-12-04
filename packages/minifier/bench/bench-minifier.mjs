@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import { minify } from '../src/index.mjs';
@@ -76,8 +77,18 @@ const cases = [
   }] : []),
 ];
 
-// Warmup
-const sizes = cases.map(c => Buffer.byteLength(c.fn(), 'utf8'));
+// Warmup & size metrics (raw, gzip, brotli)
+const sizeMetrics = cases.map(c => {
+  const out = c.fn();
+  const buf = Buffer.isBuffer(out) ? out : Buffer.from(out, 'utf8');
+  return {
+    raw: buf.byteLength,
+    gzip: zlib.gzipSync(buf, { level: 9 }).byteLength,
+    brotli: zlib.brotliCompressSync(buf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 },
+    }).byteLength,
+  };
+});
 
 const samples = cases.map(() => []);
 for (let r = 0; r < ROUNDS; r++) {
@@ -92,23 +103,25 @@ for (let r = 0; r < ROUNDS; r++) {
 const results = cases.map((c, i) => ({
   name: c.name,
   ms: median(samples[i]),
-  outKB: (sizes[i] / 1024).toFixed(1),
+  outKB: (sizeMetrics[i].raw / 1024).toFixed(1),
+  gzipKB: (sizeMetrics[i].gzip / 1024).toFixed(1),
+  brKB: (sizeMetrics[i].brotli / 1024).toFixed(1),
 }));
 const fastest = Math.min(...results.map(r => r.ms));
 
 console.log(`\n=== @pulsec/minifier Benchmark (${sizeKB} KB JS, ${ROUNDS} interleaved rounds, median) ===`);
 for (const r of results) {
   const rel = (r.ms / fastest).toFixed(2);
-  console.log(`  ${r.name.padEnd(36)} ${r.ms.toFixed(3).padStart(8)} ms  (${rel}x)  out=${r.outKB} KB`);
+  console.log(`  ${r.name.padEnd(36)} ${r.ms.toFixed(3).padStart(8)} ms  (${rel}x)  raw=${r.outKB} KB  gzip=${r.gzipKB} KB  br=${r.brKB} KB`);
 }
 
 if (summaryPath) {
   const md = [
     `## @pulsec/minifier Benchmark (${sizeKB} KB JS, ${ROUNDS} rounds median)`,
     '',
-    '| Engine | Median (ms) | Relative | Output Size |',
-    '| --- | ---: | ---: | ---: |',
-    ...results.map(r => `| ${r.name} | ${r.ms.toFixed(3)} | ${(r.ms / fastest).toFixed(2)}x | ${r.outKB} KB |`),
+    '| Engine | Median (ms) | Relative | Raw | Gzip | Brotli |',
+    '| --- | ---: | ---: | ---: | ---: | ---: |',
+    ...results.map(r => `| ${r.name} | ${r.ms.toFixed(3)} | ${(r.ms / fastest).toFixed(2)}x | ${r.outKB} KB | ${r.gzipKB} KB | ${r.brKB} KB |`),
     '',
   ].join('\n');
   fs.appendFileSync(summaryPath, md, 'utf8');

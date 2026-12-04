@@ -354,9 +354,13 @@ for (const { suite, entries } of corpus.values()) {
 // 3. Real-world Minify Benchmarks (@pulsec/minifier vs oxc-minify, esbuild)
 // ============================================================================
 for (const { suite, entries } of corpus.values()) {
-  if (!['typescript-checker', 'zod', 'vuejs-core'].includes(suite.id)) continue;
+  if (!['typescript-checker', 'zod', 'vuejs-core', 'threejs'].includes(suite.id)) continue;
   const jsItems = [];
   for (const e of entries) {
+    if (e.path.endsWith('.js')) {
+      jsItems.push({ file: e.path, str: e.bytes.toString('utf8'), buf: e.bytes });
+      continue;
+    }
     try {
       const r = compile(e.bytes, { file: e.path });
       if (r.code && r.diagnostics.length === 0) {
@@ -394,26 +398,39 @@ for (const { suite, entries } of corpus.values()) {
 }
 
 // ============================================================================
-// 4. Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild on Zod)
+// 4. Real-world Bundle Benchmarks (@pulsec/bundler vs rolldown, esbuild on Zod & Three.js)
 // ============================================================================
-const zodSuite = corpus.get('zod');
-if (zodSuite && zodSuite.entries.length > 0) {
-  const tmpRoot = mkdtempSync(join(tmpdir(), 'pulsec-realworld-zod-'));
+const bundleTargets = [
+  {
+    id: 'zod',
+    label: 'Zod',
+    candidates: [
+      'packages/zod/src/v4/classic/index.ts',
+      'packages/zod/src/v4/index.ts',
+      'packages/zod/src/index.ts',
+    ],
+  },
+  {
+    id: 'threejs',
+    label: 'Three.js',
+    candidates: ['src/Three.js'],
+  },
+];
+
+for (const target of bundleTargets) {
+  const bSuite = corpus.get(target.id);
+  if (!bSuite || bSuite.entries.length === 0) continue;
+  const tmpRoot = mkdtempSync(join(tmpdir(), `pulsec-realworld-${target.id}-`));
   try {
-    for (const e of zodSuite.entries) {
+    for (const e of bSuite.entries) {
       const dest = join(tmpRoot, e.path);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, e.bytes);
     }
-    const candidates = [
-      'packages/zod/src/v4/classic/index.ts',
-      'packages/zod/src/v4/index.ts',
-      'packages/zod/src/index.ts',
-    ];
-    const entryRel = candidates.find(c => zodSuite.entries.some(e => e.path === c));
+    const entryRel = target.candidates.find(c => bSuite.entries.some(e => e.path === c));
     if (entryRel) {
       const entryAbs = join(tmpRoot, entryRel);
-      const totalBytes = zodSuite.entries.reduce((s, e) => s + e.bytes.length, 0);
+      const totalBytes = bSuite.entries.reduce((s, e) => s + e.bytes.length, 0);
       for (const isMin of [false, true]) {
         const engines = {
           pulsec: () => pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin }),
@@ -433,8 +450,8 @@ if (zodSuite && zodSuite.entries.length > 0) {
           const comps = [m.rolldown, m.esbuild].filter(v => v !== undefined);
           const bestComp = comps.length > 0 ? Math.min(...comps) : null;
           bundleResults.push({
-            suite: `Zod ${zodSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`,
-            files: zodSuite.entries.length,
+            suite: `${target.label} ${bSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`,
+            files: bSuite.entries.length,
             sizeKB: +(totalBytes / 1024).toFixed(1),
             pulsecMs: +m.pulsec.toFixed(2),
             rolldownMs: m.rolldown !== undefined ? +m.rolldown.toFixed(2) : null,
@@ -442,7 +459,7 @@ if (zodSuite && zodSuite.entries.length > 0) {
             ratioVsBest: bestComp !== null ? +(bestComp / m.pulsec).toFixed(2) : null,
           });
         } catch (err) {
-          if (values.verbose) console.error(`[bundle:zod minify=${isMin}] skipped:`, err.message);
+          if (values.verbose) console.error(`[bundle:${target.id} minify=${isMin}] skipped:`, err.message);
         }
       }
     }

@@ -53,15 +53,92 @@ function normalizeAcceptDepKey(ownerId, depSpec) {
   return depSpec;
 }
 
+function isIdentChar(ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+         (ch >= '0' && ch <= '9') || ch === '_' || ch === '$';
+}
+
+/* Lexer-aware rewrite of `import.meta.hot` / `import.meta.url` outside strings, templates, and comments. */
+function rewriteImportMeta(text, file) {
+  const n = text.length;
+  let out = '';
+  let i = 0;
+  let segStart = 0;
+  const urlLiteral = JSON.stringify(file);
+
+  while (i < n) {
+    const ch = text[i];
+    // Single-line comment
+    if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n' && text[i] !== '\r') i++;
+      continue;
+    }
+    // Block comment
+    if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    // Single/double quoted string
+    if (ch === '\'' || ch === '"') {
+      const q = ch;
+      i++;
+      while (i < n && text[i] !== q) {
+        if (text[i] === '\\' && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    // Template literal (preserve literal text; expressions inside ${...} are left untouched unless top-level)
+    if (ch === '`') {
+      i++;
+      let depth = 0;
+      while (i < n) {
+        if (text[i] === '\\' && i + 1 < n) { i += 2; continue; }
+        if (text[i] === '$' && i + 1 < n && text[i + 1] === '{') { depth++; i += 2; continue; }
+        if (text[i] === '}' && depth > 0) { depth--; i++; continue; }
+        if (text[i] === '`' && depth === 0) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    // Identifier `import.meta.hot` or `import.meta.url` (not preceded by `.` or ident char)
+    if (ch === 'i' && text.startsWith('import.meta.', i) &&
+        (i === 0 || (!isIdentChar(text[i - 1]) && text[i - 1] !== '.'))) {
+      const rest = i + 12;
+      if (text.startsWith('hot', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
+        out += text.slice(segStart, i) + 'hot';
+        i = rest + 3;
+        segStart = i;
+        continue;
+      }
+      if (text.startsWith('url', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
+        out += text.slice(segStart, i) + urlLiteral;
+        i = rest + 3;
+        segStart = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (segStart === 0) return text;
+  return out + text.slice(segStart);
+}
+
 function compileModuleForHmr(file, source) {
   const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
   if (file.endsWith('.json')) {
     return `module.exports = ${text};`;
   }
-  const isTs = /\.[cm]?tsx?$/i.test(file);
-  if (!isTs) return text;
-  const res = pulsec.compile(text, { file, module: 'esm' });
-  return res && typeof res.code === 'string' ? res.code : text;
+  // Rewrite `import.meta.hot` -> `hot` and `import.meta.url` -> JSON string (lexer-aware, never inside strings/comments).
+  const rewritten = rewriteImportMeta(text, file);
+  // Compile both TS and ESM JS to CommonJS so `new Function('exports', 'require', 'hot', 'module', code)` executes real ESM modules.
+  const compileFile = /\.[cm]?tsx?$/i.test(file) ? file : `${file}.ts`;
+  const res = pulsec.compile(rewritten, { file: compileFile, module: 'cjs' });
+  return res && typeof res.code === 'string' ? res.code : rewritten;
 }
 
 /**
@@ -114,13 +191,38 @@ function createHmrRuntime(initialEpoch = 1) {
     factories.set(id, factory);
   }
 
+  function resolveRuntimeId(fromId, spec) {
+    if (factories.has(spec) || instances.has(spec)) return spec;
+    const base = normalizeAcceptDepKey(fromId, spec);
+    if (factories.has(base) || instances.has(base)) return base;
+    const exts = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '/index.ts', '/index.js'];
+    for (const ext of exts) {
+      if (factories.has(base + ext) || instances.has(base + ext)) return base + ext;
+    }
+    if (/\.[cm]?jsx?$/i.test(base)) {
+      const tsCand = base.replace(/\.js$/i, '.ts').replace(/\.jsx$/i, '.tsx').replace(/\.mjs$/i, '.mts');
+      if (factories.has(tsCand) || instances.has(tsCand)) return tsCand;
+    }
+    return base;
+  }
+
+  function makeLocalRequire(fromId) {
+    return function localRequire(spec) {
+      return execModule(resolveRuntimeId(fromId, spec));
+    };
+  }
+
   function execModule(id) {
     if (instances.has(id)) return instances.get(id).exports;
     const factory = factories.get(id);
     if (!factory) throw new Error(`HMR module not registered: ${id}`);
     const inst = createHotContext(id, {});
     instances.set(id, inst);
-    factory(inst.exports, execModule, inst.hot);
+    const modObj = {
+      get exports() { return inst.exports; },
+      set exports(v) { inst.exports = v; },
+    };
+    factory(inst.exports, makeLocalRequire(id), inst.hot, modObj);
     return inst.exports;
   }
 
@@ -150,7 +252,7 @@ function createHmrRuntime(initialEpoch = 1) {
         if (typeof upd.factory === 'function') {
           factories.set(upd.id, upd.factory);
         } else if (typeof upd.code === 'string') {
-          factories.set(upd.id, new Function('exports', 'require', 'hot', upd.code));
+          factories.set(upd.id, new Function('exports', 'require', 'hot', 'module', upd.code));
         }
       }
 
@@ -171,7 +273,11 @@ function createHmrRuntime(initialEpoch = 1) {
             if (!factory) throw new Error(`Missing updated factory for ${tid}`);
             const nextInst = createHotContext(tid, nextData);
             instances.set(tid, nextInst);
-            factory(nextInst.exports, execModule, nextInst.hot);
+            const modObj = {
+              get exports() { return nextInst.exports; },
+              set exports(v) { nextInst.exports = v; },
+            };
+            factory(nextInst.exports, makeLocalRequire(tid), nextInst.hot, modObj);
             reEvaluated.push(tid);
 
             if (boundaryId === tid && oldInst && oldInst.acceptSelfCb) {

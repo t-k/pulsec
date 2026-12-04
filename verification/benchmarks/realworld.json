@@ -79,6 +79,25 @@
       "fileCount": 94,
       "totalBytes": 765436,
       "corpusSha256": "e069a24b80572fe60683295df14958730059633a1999f4278b5f9e4360e0f99a"
+    },
+    {
+      "id": "threejs",
+      "name": "Three.js (src)",
+      "repository": "mrdoob/three.js",
+      "tag": "r179",
+      "revision": "54ac263593c81b669ca9a089491ddd9e240427d2",
+      "kind": "tarball",
+      "include": [
+        "^src/.*\\.js$"
+      ],
+      "exclude": [],
+      "benchmarks": [
+        "minify",
+        "bundle"
+      ],
+      "fileCount": 708,
+      "totalBytes": 4033925,
+      "corpusSha256": "3dd7fd28b52692650376c7d01d4a71752292fee1c397b9216edcc0abda8bb8b7"
     }
   ]
 }

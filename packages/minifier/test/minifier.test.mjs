@@ -196,3 +196,55 @@ test('Sol R1: O(N) mangling scales linearly to 1024 locals in a single scope (<2
   assert.equal(runJs(min), (1023 * 1024) / 2);
   assert.ok(elapsed < 50, `Expected <50ms for 1024 locals, got ${elapsed.toFixed(2)}ms`);
 });
+
+test('size optimizations: void 0, numeric normalization, decl merge, single-stmt unbrace, else-if(false), const-return, compound assign', () => {
+  const src = `
+    function calc(items, factor) {
+      const w = factor !== undefined ? factor : 1.0;
+      const half = 0.5;
+      let sum = 0;
+      let count = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] > 0) {
+          sum = sum + items[i];
+          count = count + 1;
+        } else if (false) {
+          throw new Error("unreachable");
+        }
+      }
+      if (count === 0) {
+        return 0;
+      }
+      const res = { sum: sum * w * half, count };
+      return res;
+    }
+    return calc([2, -1, 4], undefined);
+  `;
+  const min = minifyCode(src);
+  assert.deepEqual(runJs(min), { sum: 3, count: 2 });
+  assert.ok(min.includes('void 0'), `Expected void 0 in: ${min}`);
+  assert.ok(!min.includes('1.0') && min.includes('.5'), `Expected numeric normalization in: ${min}`);
+  assert.ok(!min.includes('unreachable'), `Expected else-if(false) removed in: ${min}`);
+  assert.ok(min.includes('+=') && min.includes('return{'), `Expected compound assign & const-return folding in: ${min}`);
+  // Safety: shadowed undefined must NOT become void 0
+  assert.equal(runJs(minifyCode('function f(undefined) { return undefined; } return f(7);')), 7);
+  // Safety: 1.0.toString() must stay valid
+  assert.equal(runJs(minifyCode('return 1.0.toString();')), '1');
+});
+
+test('Sol R1 regressions: method named if, empty block stmt, ASI const-return/decl-merge, shadowed/delete undefined', () => {
+  assert.equal(runJs(minifyCode('return ({ if() { return 1; } }).if();')), 1);
+  assert.equal(runJs(minifyCode('function f() { if (true) { ; } return 7; } return f();')), 7);
+
+  const m3 = minifyCode('function f(log) { const x = 1\nlog.push(2); return x; } const a = []; return [f(a), a];');
+  assert.deepEqual(runJs(m3), [1, [2]]);
+
+  const m4 = minifyCode('function f(log) { let a = 1\nlog.push(a); let b = 2; return a + b; } const l = []; return [f(l), l];', { identifiers: false });
+  assert.deepEqual(runJs(m4), [3, [1]]);
+
+  const m5 = minifyCode('function f(undefined) { return undefined; } return f(42);', { identifiers: false });
+  assert.equal(runJs(m5), 42);
+
+  const m6 = minifyCode('function f() { return delete undefined; } return f();');
+  assert.equal(runJs(m6), false);
+});

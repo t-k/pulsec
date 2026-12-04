@@ -1,4 +1,5 @@
 #include "bundler-internal.h"
+#include "lowering.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -254,14 +255,33 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
     return false;
   }
 
-  /* Fallback for plain JS inside .ts without TS syntax */
-  uint8_t *copy = (uint8_t *)malloc((size_t)m->raw_len + 1U);
-  if (!copy) return false;
-  memcpy(copy, m->raw_src, m->raw_len);
-  copy[m->raw_len] = '\0';
-  m->js = copy;
-  m->js_len = m->raw_len;
-  return true;
+  /* Fallback to full native FStar/Pulse TypeScript compiler (never silently treat unstripped TS as JS!) */
+  {
+    void *ws = tmt_workspace_alloc();
+    bool checked = false, complete = false, script = false, owned_out = false;
+    tmt_parameter_route prop = TMT_PARAMETER_NONE;
+    size_t fb_len = 0;
+    char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
+      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop, NULL, &owned_out, UINT32_MAX);
+    if (fb && complete && !script) {
+      uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
+      if (owned) {
+        if (fb_len > 0) memcpy(owned, fb, fb_len);
+        owned[fb_len] = '\0';
+        m->js = owned;
+        m->js_len = (uint32_t)fb_len;
+      }
+      if (owned_out) free(fb);
+      tmt_workspace_free(ws);
+      return owned != NULL;
+    }
+    if (owned_out) free(fb);
+    tmt_workspace_free(ws);
+  }
+
+  m->parse_failed = true;
+  m->parse_error = bnd_strdup("Unsupported TypeScript syntax in bundler native compiler");
+  return false;
 }
 
 /* -------------------------------------------------------------------------
@@ -625,10 +645,27 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
   if (toks[s].kind == BT_IDENT && (b_tok_eq(src, &toks[s], "function", 8U) ||
       b_tok_eq(src, &toks[s], "class", 5U) ||
       (b_tok_eq(src, &toks[s], "async", 5U) && s + 1U < e && b_tok_eq(src, &toks[s + 1U], "function", 8U)))) {
-    /* Class with static block or computed keys could have side effects; check conservatively */
+    /* Class purity check (P0): `extends <expr>`, `static` blocks/fields, computed keys `[expr]`,
+     * and decorators `@dec` can all execute side effects at class definition time. */
     if (b_tok_eq(src, &toks[s], "class", 5U)) {
-      for (uint32_t k = s; k < e; k++) {
-        if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "static", 6U)) return false;
+      uint32_t body_open = e;
+      for (uint32_t k = s + 1U; k < e; k++) {
+        if (b_is_p(src, &toks[k], '{')) { body_open = k; break; }
+        if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "extends", 7U)) return false;
+        if (b_is_p(src, &toks[k], '@')) return false;
+      }
+      if (body_open >= e) return false;
+      uint32_t depth = 0, pdepth = 0;
+      for (uint32_t k = body_open; k < e; k++) {
+        if (b_is_p(src, &toks[k], '{')) { depth++; continue; }
+        if (b_is_p(src, &toks[k], '}')) { if (depth > 0) depth--; continue; }
+        if (b_is_p(src, &toks[k], '(')) { pdepth++; continue; }
+        if (b_is_p(src, &toks[k], ')')) { if (pdepth > 0) pdepth--; continue; }
+        if (depth == 1U && pdepth == 0) {
+          if (toks[k].kind == BT_IDENT && b_tok_eq(src, &toks[k], "static", 6U)) return false;
+          if (b_is_p(src, &toks[k], '[')) return false;
+          if (b_is_p(src, &toks[k], '@')) return false;
+        }
       }
     }
     return true;
