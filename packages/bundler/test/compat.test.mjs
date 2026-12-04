@@ -103,7 +103,8 @@ test('compat P0#3: splitting:false preserves lazy dynamic import evaluation and 
     assert.deepEqual(events, ['start', 'loaded']);
     assert.equal(ns1.value, 42);
     assert.equal(ns1[Symbol.toStringTag], 'Module');
-    assert.equal(Object.isFrozen(ns1), true);
+    assert.equal(Object.getPrototypeOf(ns1), null, 'ESM Module Namespace Object has null prototype');
+    assert.equal(Object.isSealed(ns1), true, 'ESM Module Namespace Object is sealed');
 
     // Second call returns cached namespace and does NOT re-execute side effects
     const ns2 = await ctx.App.load();

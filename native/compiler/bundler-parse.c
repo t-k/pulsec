@@ -1,5 +1,6 @@
 #include "bundler-internal.h"
 #include "lowering.h"
+#include "tmt_simd_scan.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   bnd_u64_set_free(&m->inner_and_global_names);
   tmt_min_buf_free(&m->emitted);
   free(m->emitted_orig_lines);
+  free(m->emitted_orig_cols);
   memset(m, 0, sizeof(*m));
 }
 
@@ -315,11 +317,11 @@ typedef struct {
 } bnd_tok_t;
 
 static inline bool b_is_id_start(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80U;
+  return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
 }
 
 static inline bool b_is_id_cont(uint8_t c) {
-  return b_is_id_start(c) || (c >= '0' && c <= '9');
+  return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
 
 static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *lit, uint32_t len) {
@@ -396,12 +398,26 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
       if (c == '/' && pos + 1U < len) {
         if (src[pos + 1U] == '/') {
           pos += 2U;
+          while (len - pos >= 16U) {
+            unsigned adv = tmt_simd_scan(src + pos, '\n', '\r');
+            pos += adv;
+            if (adv < 16U) break;
+          }
           while (pos < len && src[pos] != '\n' && src[pos] != '\r') pos++;
           continue;
         }
         if (src[pos + 1U] == '*') {
           uint32_t cs = pos;
           pos += 2U;
+          while (len - pos >= 17U) {
+            unsigned adv = tmt_comment_run(src + pos, had_nl);
+            pos += adv;
+            if (adv < 16U) {
+              if (src[pos] == '*' && src[pos + 1U] == '/') break;
+              if (src[pos] == '\n' || src[pos] == '\r') had_nl = true;
+              pos++;
+            }
+          }
           while (pos + 1U < len && !(src[pos] == '*' && src[pos + 1U] == '/')) {
             if (src[pos] == '\n' || src[pos] == '\r') had_nl = true;
             pos++;
@@ -465,6 +481,12 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
     if (c == '\'' || c == '"') {
       uint32_t s = pos++;
       while (pos < len) {
+        while (len - pos >= 16U) {
+          unsigned adv = tmt_simd_scan(src + pos, c, '\\');
+          pos += adv;
+          if (adv < 16U) break;
+        }
+        if (pos >= len) break;
         if (src[pos] == c) { pos++; break; }
         if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
         if (src[pos] == '\n' || src[pos] == '\r') break;

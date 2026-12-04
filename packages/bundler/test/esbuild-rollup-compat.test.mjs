@@ -1,0 +1,295 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
+import { SourceMap } from 'node:module';
+import { bundle } from '../src/index.mjs';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeFiles(dir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+  }
+}
+
+/* Full VLQ SourceMap v3 decoder: returns array of { genLine, genCol, srcIdx, origLine, origCol } */
+function decodeAllMappings(mappings) {
+  const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const decodeVlq = (str, st) => {
+    let result = 0, shift = 0, cont = true;
+    while (cont && st.i < str.length) {
+      const digit = b64.indexOf(str[st.i++]);
+      cont = (digit & 32) !== 0;
+      result += (digit & 31) << shift;
+      shift += 5;
+    }
+    return (result & 1) ? -(result >> 1) : (result >> 1);
+  };
+  let srcIdx = 0, origLine = 0, origCol = 0;
+  const out = [];
+  const lines = mappings.split(';');
+  for (let genLine = 0; genLine < lines.length; genLine++) {
+    if (!lines[genLine]) continue;
+    let genCol = 0;
+    for (const seg of lines[genLine].split(',')) {
+      if (!seg) continue;
+      const st = { i: 0 };
+      genCol += decodeVlq(seg, st);
+      if (st.i < seg.length) {
+        srcIdx += decodeVlq(seg, st);
+        origLine += decodeVlq(seg, st);
+        origCol += decodeVlq(seg, st);
+        out.push({ genLine, genCol, srcIdx, origLine, origCol, unmapped: false });
+      } else {
+        out.push({ genLine, genCol, unmapped: true });
+      }
+    }
+  }
+  return out;
+}
+
+/* -------------------------------------------------------------------------
+ * 1. Full SourceMap v3 Composition: TS -> JS -> Bundle -> Minify (multi-source)
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: composed SourceMap v3 maps minified tokens back to multiple TS sources & exact lines', () => {
+  const dir = makeTmpDir('pulsec-er-sm-');
+  try {
+    writeFiles(dir, {
+      'src/math.ts': [
+        'export const deadConst: number = 999;',
+        '// comment line',
+        'export function multiply(a: number, b: number): number {',
+        '  return a * b;',
+        '}',
+      ].join('\n') + '\n',
+      'src/entry.ts': [
+        'import { multiply } from "./math.ts";',
+        'const unusedLocal = 123;',
+        'export const answer: number = multiply(6, 7);',
+      ].join('\n') + '\n',
+    });
+
+    const res = bundle({
+      entry: 'src/entry.ts',
+      cwd: dir,
+      format: 'esm',
+      treeshake: true,
+      minify: true,
+      sourcemap: true,
+    });
+    assert.ok(res.chunks[0].map, 'minified bundle must emit composed sourcemap');
+    const sm = JSON.parse(res.chunks[0].map);
+    assert.equal(sm.version, 3);
+    assert.equal(sm.sources.length, 2);
+    assert.equal(sm.sourcesContent.length, 2);
+
+    const segs = decodeAllMappings(sm.mappings);
+    assert.ok(segs.length >= 4, `expected multi-segment composed mappings, got ${segs.length}`);
+
+    const mathIdx = sm.sources.findIndex(s => s.endsWith('math.ts'));
+    const entryIdx = sm.sources.findIndex(s => s.endsWith('entry.ts'));
+    assert.ok(mathIdx >= 0 && entryIdx >= 0);
+
+    const mathLines = new Set(segs.filter(s => s.srcIdx === mathIdx).map(s => s.origLine));
+    const entryLines = new Set(segs.filter(s => s.srcIdx === entryIdx).map(s => s.origLine));
+
+    assert.ok(mathLines.has(2), `expected math.ts line 2 (multiply) in ${JSON.stringify([...mathLines])}`);
+    assert.ok(entryLines.has(2), `expected entry.ts line 2 (answer) in ${JSON.stringify([...entryLines])}`);
+
+    // Real Node.js SourceMap consumer checks: exact column after `export ` strip, UTF-16 emoji col, CR newline, and unmapped synthetic `export{...}`
+    const dir2 = makeTmpDir('pulsec-er-sm-exact-');
+    try {
+      writeFiles(dir2, {
+        'src/entry.js': 'export const n = 42;\rconst emoji = "😀"; export const afterEmoji = 77;\n',
+      });
+      const r2 = bundle({ entry: 'src/entry.js', cwd: dir2, format: 'esm', minify: true, sourcemap: true, treeshake: false });
+      const sm2 = new SourceMap(JSON.parse(r2.chunks[0].map));
+      const code2 = r2.chunks[0].code;
+
+      const idx42 = code2.indexOf('42');
+      const e42 = sm2.findEntry(0, idx42);
+      assert.equal(e42.originalLine, 0);
+      assert.equal(e42.originalColumn, 17, `expected 42 at original col 17 (after 'export const n = '), got ${e42.originalColumn}`);
+
+      const idx77 = code2.indexOf('77');
+      const e77 = sm2.findEntry(0, idx77);
+      assert.equal(e77.originalLine, 1, 'standalone CR must advance original line to 1');
+
+      const idxExport = code2.lastIndexOf('export{');
+      if (idxExport >= 0) {
+        const all2 = decodeAllMappings(JSON.parse(r2.chunks[0].map).mappings);
+        const expSeg = all2.find(s => s.genLine === 0 && s.genCol === idxExport);
+        assert.ok(expSeg && expSeg.unmapped === true, 'synthetic trailing export{} must start with a 1-field unmapped segment');
+      }
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 2. Rollup/esbuild compat: Scope Hoisting 3-way name collision + shorthand + computed key
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: 3-way name collision, shorthand object expansion, and computed key renaming', () => {
+  const dir = makeTmpDir('pulsec-er-scope-');
+  try {
+    writeFiles(dir, {
+      'src/a.js': `const key = 'alpha'; export const objA = { key, [key]: 1 };`,
+      'src/b.js': `const key = 'beta'; export const objB = { key, [key]: 2 };`,
+      'src/entry.js': `
+        import { objA } from './a.js';
+        import { objB } from './b.js';
+        const key = 'gamma';
+        export const merged = { a: objA, b: objB, c: { key, [key]: 3 } };
+      `,
+    });
+    const res = bundle({ entry: 'src/entry.js', cwd: dir, format: 'iife', globalName: 'Sc' });
+    const ctx = vm.createContext({});
+    vm.runInContext(res.chunks[0].code, ctx);
+    assert.deepEqual(JSON.parse(JSON.stringify(ctx.Sc.merged)), {
+      a: { key: 'alpha', alpha: 1 },
+      b: { key: 'beta', beta: 2 },
+      c: { key: 'gamma', gamma: 3 },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 3. Rollup/esbuild compat: Deep 3-level re-export chain & local export override
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: deep re-export chain, aliased re-export, and default-as-named forwarding', () => {
+  const dir = makeTmpDir('pulsec-er-reexp-');
+  try {
+    writeFiles(dir, {
+      'src/leaf.js': `export default function greet(n) { return 'hi:' + n; }\nexport const base = 10;\n`,
+      'src/mid1.js': `export { default as greet, base as rawBase } from './leaf.js';\n`,
+      'src/mid2.js': `export * from './mid1.js';\nexport const extra = 5;\n`,
+      'src/entry.js': `
+        import { greet, rawBase, extra } from './mid2.js';
+        export const out = greet(rawBase + extra);
+      `,
+    });
+    const res = bundle({ entry: 'src/entry.js', cwd: dir, format: 'iife', globalName: 'Re' });
+    const ctx = vm.createContext({});
+    vm.runInContext(res.chunks[0].code, ctx);
+    assert.equal(ctx.Re.out, 'hi:15');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 4. Rollup/esbuild compat: PURE annotations pruning vs impure argument retention
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: PURE annotations prune pure calls but retain impure arguments', () => {
+  const dir = makeTmpDir('pulsec-er-pure-');
+  try {
+    writeFiles(dir, {
+      'src/entry.js': `
+        const log = [];
+        function mk(x) { return { x }; }
+        function side() { log.push('side'); return 1; }
+        const deadPure = /*#__PURE__*/ mk(42);
+        const keptImpure = /*@__PURE__*/ mk(side());
+        export const events = log;
+      `,
+    });
+    const res = bundle({ entry: 'src/entry.js', cwd: dir, format: 'iife', globalName: 'Pu', treeshake: true });
+    assert.ok(!res.chunks[0].code.includes('deadPure'));
+    const ctx = vm.createContext({});
+    vm.runInContext(res.chunks[0].code, ctx);
+    assert.deepEqual(Array.from(ctx.Pu.events), ['side']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 5. esbuild compat: CJS default function export & __esModule interop
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: CJS function export and __esModule interop', () => {
+  const dir = makeTmpDir('pulsec-er-cjs-');
+  try {
+    writeFiles(dir, {
+      'src/fn.cjs': `module.exports = function(x) { return x * 3; };\n`,
+      'src/esmod.cjs': `Object.defineProperty(exports, '__esModule', { value: true }); exports.default = 7; exports.named = 8;\n`,
+      'src/entry.js': `
+        import triple from './fn.cjs';
+        import defVal, { named } from './esmod.cjs';
+        export const out = triple(defVal) + named;
+      `,
+    });
+    const res = bundle({ entry: 'src/entry.js', cwd: dir, format: 'iife', globalName: 'Cj' });
+    const ctx = vm.createContext({});
+    vm.runInContext(res.chunks[0].code, ctx);
+    assert.equal(ctx.Cj.out, 29);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------
+ * 6. Rollup/esbuild compat: Differential execution of class hierarchy, closures & live bindings
+ * ------------------------------------------------------------------------- */
+test('esbuild/Rollup compat: differential execution matches native Node.js ESM across class/closure/live-binding app', async () => {
+  const dir = makeTmpDir('pulsec-er-diff-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/state.js': `
+        export let counter = 0;
+        export function bump(n = 1) { counter += n; return counter; }
+      `,
+      'src/model.js': `
+        import { bump } from './state.js';
+        export class Base {
+          constructor(name) { this.name = name; }
+          label() { return this.name; }
+        }
+        export class Derived extends Base {
+          constructor(name, step) { super(name); this.step = step; }
+          tick() { return this.label() + ':' + bump(this.step); }
+        }
+      `,
+      'src/entry.js': `
+        import { Derived } from './model.js';
+        import { counter } from './state.js';
+        export function run() {
+          const d = new Derived('job', 3);
+          return [d.tick(), d.tick(), counter];
+        }
+      `,
+    });
+
+    const nativeMod = await import(pathToFileURL(path.join(dir, 'src/entry.js')).href);
+    const expected = nativeMod.run();
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.js',
+        cwd: dir,
+        format: 'iife',
+        globalName: 'App',
+        treeshake: true,
+        minify,
+      });
+      const ctx = vm.createContext({});
+      vm.runInContext(res.chunks[0].code, ctx);
+      assert.deepEqual(Array.from(ctx.App.run()), expected, `mismatch for minify=${minify}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

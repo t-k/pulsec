@@ -298,7 +298,8 @@ typedef struct {
 
   /* Emitted module bytes (populated in parallel in Stage 5) */
   tmt_min_buf_t emitted;
-  uint32_t *emitted_orig_lines; /* 0-based original source line per emitted line (for exact SourceMap v3) */
+  uint32_t *emitted_orig_lines; /* 0-based original source line per emitted line */
+  uint32_t *emitted_orig_cols;  /* 0-based UTF-16 column offset in original line */
   uint32_t emitted_line_count;
   uint32_t emitted_line_cap;
   bool emit_failed;

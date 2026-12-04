@@ -269,3 +269,43 @@ test('ESM semantics differential: bundled & minified output matches unbundled No
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 8. P0: Circular lazy dynamic-import modules do not stack-overflow or deadlock
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: cyclic lazy modules with splitting:false resolve without RangeError or deadlock', async () => {
+  const dir = makeTmpDir('pulsec-esm-lazy-cycle-');
+  try {
+    writeFiles(dir, {
+      'src/a.js': `
+        import { fromB } from './b.js';
+        export function fromA(n) { return n <= 0 ? 'A0' : 'A>' + fromB(n - 1); }
+      `,
+      'src/b.js': `
+        import { fromA } from './a.js';
+        export function fromB(n) { return n <= 0 ? 'B0' : 'B>' + fromA(n - 1); }
+      `,
+      'src/entry.js': `
+        export const loadA = () => import('./a.js');
+      `,
+    });
+
+    const res = bundle({
+      entry: 'src/entry.js',
+      cwd: dir,
+      format: 'iife',
+      globalName: 'CycLazy',
+      splitting: false,
+      treeshake: true,
+    });
+    const ctx = vm.createContext({ Promise, Object, Symbol });
+    vm.runInContext(res.chunks[0].code, ctx);
+
+    const modA = await ctx.CycLazy.loadA();
+    assert.equal(Object.getPrototypeOf(modA), null);
+    assert.equal(Object.isSealed(modA), true);
+    assert.equal(modA.fromA(3), 'A>B>A>B0');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

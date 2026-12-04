@@ -1698,8 +1698,71 @@ static bool is_single_stmt_unbraceable(const uint8_t *src, const min_tok_t *toks
   return pd == 0 && bd == 0;
 }
 
+void tmt_min_map_init(tmt_min_map_t *m) {
+  m->entries = NULL;
+  m->count = 0;
+  m->cap = 0;
+  m->oom = false;
+}
+
+void tmt_min_map_free(tmt_min_map_t *m) {
+  free(m->entries);
+  m->entries = NULL;
+  m->count = 0;
+  m->cap = 0;
+  m->oom = false;
+}
+
+static void min_map_push(tmt_min_map_t *m, uint32_t gl, uint32_t gc, uint32_t sl, uint32_t sc) {
+  if (m->oom) return;
+  if (m->count > 0) {
+    const tmt_min_map_entry_t *last = &m->entries[m->count - 1U];
+    if (last->gen_line == gl && last->gen_col == gc) return;
+  }
+  if (m->count >= m->cap) {
+    uint32_t nc = m->cap ? m->cap * 2U : 256U;
+    if (nc < m->cap || nc > (uint32_t)(0x3FFFFFFFU / sizeof(tmt_min_map_entry_t))) { m->oom = true; return; }
+    tmt_min_map_entry_t *na = (tmt_min_map_entry_t *)realloc(m->entries, (size_t)nc * sizeof(tmt_min_map_entry_t));
+    if (!na) { m->oom = true; return; }
+    m->entries = na;
+    m->cap = nc;
+  }
+  m->entries[m->count++] = (tmt_min_map_entry_t){ gl, gc, sl, sc };
+}
+
+static void min_advance_utf16_pos(const uint8_t *buf, size_t *pos, size_t target,
+                                  uint32_t *line, uint32_t *col) {
+  size_t p = *pos;
+  while (p < target) {
+    uint8_t b = buf[p];
+    if (b == '\n') {
+      (*line)++;
+      *col = 0;
+      p++;
+    } else if (b == '\r') {
+      (*line)++;
+      *col = 0;
+      p += (p + 1U < target && buf[p + 1U] == '\n') ? 2U : 1U;
+    } else if (b < 0x80U) {
+      (*col)++;
+      p++;
+    } else if ((b & 0xC0U) == 0x80U) {
+      /* UTF-8 continuation byte: does not add a UTF-16 code unit */
+      p++;
+    } else if (b >= 0xF0U) {
+      /* 4-byte UTF-8 astral scalar = UTF-16 surrogate pair (2 code units) */
+      (*col) += 2U;
+      p++;
+    } else {
+      (*col)++;
+      p++;
+    }
+  }
+  *pos = p;
+}
+
 static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_opts_t *opts,
-                        const min_scope_ctx_t *sc, tmt_min_buf_t *out) {
+                        const min_scope_ctx_t *sc, tmt_min_buf_t *out, tmt_min_map_t *out_map) {
   min_tok_t *toks = tv->items;
   uint32_t n = tv->count;
   bool do_syntax = (opts->flags & TMT_MIN_SYNTAX) != 0;
@@ -1867,6 +1930,9 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
   uint32_t brace_depth = 0;
   uint8_t active_decl_kw = 0; /* 'l'=let, 'c'=const, 'v'=var */
   uint32_t active_decl_brace = 0;
+  uint32_t map_src_pos = 0, map_src_line = 0, map_src_col = 0;
+  size_t map_out_pos = 0;
+  uint32_t map_gen_line = 0, map_gen_col = 0;
 
   for (uint32_t i = 0; i < n; i++) {
     if (toks[i].flags & MTF_SKIP) continue;
@@ -2092,6 +2158,20 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
     }
 
+    if (__builtin_expect(out_map != NULL, 0) &&
+        (toks[i].kind == MT_IDENT || toks[i].kind == MT_NUMBER || toks[i].kind == MT_STRING ||
+         toks[i].kind == MT_TEMPLATE || toks[i].kind == MT_REGEX)) {
+      /* Advance source & generated UTF-16 line/col cursors monotonically (handles LF/CRLF/CR & surrogate pairs) */
+      size_t ts = (size_t)toks[i].start;
+      size_t sp = (size_t)map_src_pos;
+      if (ts >= sp) {
+        min_advance_utf16_pos(src, &sp, ts, &map_src_line, &map_src_col);
+        map_src_pos = (uint32_t)sp;
+      }
+      min_advance_utf16_pos(out->data, &map_out_pos, out->len, &map_gen_line, &map_gen_col);
+      min_map_push(out_map, map_gen_line, map_gen_col, map_src_line, map_src_col);
+    }
+
     if (is_shorthand_expand) {
       if (!min_buf_append_fast(out, emit_ptr, emit_len)) return false;
       if (!min_buf_push_fast(out, ':')) return false;
@@ -2121,14 +2201,15 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     i += consume_extra;
   }
 
-  return !out->oom;
+  return !out->oom && (!out_map || !out_map->oom);
 }
 
 /* -------------------------------------------------------------------------
  * Public Entry Point
  * ------------------------------------------------------------------------- */
 
-bool tmt_minify_js(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *opts, tmt_min_buf_t *out) {
+bool tmt_minify_js_mapped(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *opts,
+                          tmt_min_buf_t *out, tmt_min_map_t *out_map) {
   if (!out || (!src && len > 0) || len > TMT_MIN_MAX_SOURCE_SIZE) return false;
   tmt_minify_opts_t default_opts = { TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS, NULL, 0 };
   const tmt_minify_opts_t *o = opts ? opts : &default_opts;
@@ -2160,9 +2241,13 @@ bool tmt_minify_js(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *op
     }
   }
 
-  bool ok = emit_tokens(src, &tv, o, need_scope ? &sc : NULL, out);
+  bool ok = emit_tokens(src, &tv, o, need_scope ? &sc : NULL, out, out_map);
 
   if (need_scope) scope_ctx_free(&sc);
   free(tv.items);
   return ok;
+}
+
+bool tmt_minify_js(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *opts, tmt_min_buf_t *out) {
+  return tmt_minify_js_mapped(src, len, opts, out, NULL);
 }

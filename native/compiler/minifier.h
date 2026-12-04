@@ -49,10 +49,31 @@ bool tmt_min_buf_reserve(tmt_min_buf_t *b, size_t extra);
 bool tmt_min_buf_append(tmt_min_buf_t *b, const uint8_t *src, size_t n);
 bool tmt_min_buf_push(tmt_min_buf_t *b, uint8_t ch);
 
+typedef struct {
+  uint32_t gen_line;
+  uint32_t gen_col;
+  uint32_t src_line;
+  uint32_t src_col;
+} tmt_min_map_entry_t;
+
+typedef struct {
+  tmt_min_map_entry_t *entries;
+  uint32_t count;
+  uint32_t cap;
+  bool oom;
+} tmt_min_map_t;
+
+void tmt_min_map_init(tmt_min_map_t *m);
+void tmt_min_map_free(tmt_min_map_t *m);
+
 /*
  * Minify UTF-8 JavaScript source into `out`.
+ * When `out_map` is non-NULL, records token-level generated->source position mappings
+ * for SourceMap v3 composition (zero overhead when `out_map == NULL`).
  * Returns true on success, false on OOM or invalid input size.
  */
+bool tmt_minify_js_mapped(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *opts,
+                          tmt_min_buf_t *out, tmt_min_map_t *out_map);
 bool tmt_minify_js(const uint8_t *src, uint32_t len, const tmt_minify_opts_t *opts, tmt_min_buf_t *out);
 
 #endif
