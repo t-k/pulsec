@@ -447,6 +447,7 @@ test('Source Map v3 P2: TypeScript enum, parameter properties, and TSX JSX prese
       const e7777 = sm.findEntry(line7777, col7777);
       assert.ok(e7777 && e7777.originalSource, `missing mapping for 7777 (minify=${minify})`);
       assert.ok(e7777.originalSource.endsWith('enums.ts'), `expected enums.ts, got ${e7777.originalSource}`);
+      assert.equal(e7777.originalLine, 6, `wrong originalLine for 7777 in enums.ts (minify=${minify})`);
 
       let lineHello = -1, colHello = -1;
       for (let li = 0; li < lines.length; li++) {
@@ -457,6 +458,7 @@ test('Source Map v3 P2: TypeScript enum, parameter properties, and TSX JSX prese
       const eHello = sm.findEntry(lineHello, colHello);
       assert.ok(eHello && eHello.originalSource, `missing mapping for hello (minify=${minify})`);
       assert.ok(eHello.originalSource.endsWith('view.tsx'), `expected view.tsx, got ${eHello.originalSource}`);
+      assert.equal(eHello.originalLine, 3, `wrong originalLine for hello in view.tsx (minify=${minify})`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

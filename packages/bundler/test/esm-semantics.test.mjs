@@ -740,3 +740,63 @@ test('ESM semantics P0: non-TLA lazy DAG evaluates in strict synchronous DFS ord
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+/* -------------------------------------------------------------------------
+ * 15. P0: Mixed single async (TLA) dep + subsequent sync sibling dep resolves without deadlock
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: single async TLA dep followed by sync sibling dep that releases gate resolves to 42', async () => {
+  const dir = makeTmpDir('pulsec-esm-mixed-tla-sync-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/gate.mjs': `
+        export let release;
+        export const gate = new Promise(r => { release = r; });
+      `,
+      'src/a.mjs': `
+        import { gate } from './gate.mjs';
+        await gate;
+        export const a = 41;
+      `,
+      'src/b.mjs': `
+        import { release } from './gate.mjs';
+        release();
+        export const b = 1;
+      `,
+      'src/root.mjs': `
+        import { a } from './a.mjs';
+        import { b } from './b.mjs';
+        export const result = a + b;
+      `,
+      'src/entry.mjs': `
+        export async function run() {
+          const m = await import('./root.mjs');
+          return m.result;
+        }
+      `,
+    });
+
+    const nativeMod = await import(pathToFileURL(path.join(dir, 'src/entry.mjs')).href);
+    const expected = await nativeMod.run();
+    assert.equal(expected, 42);
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.mjs',
+        cwd: dir,
+        format: 'esm',
+        splitting: false,
+        treeshake: true,
+        minify,
+      });
+      const outFile = path.join(dir, `bundle-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const bundledMod = await import(pathToFileURL(outFile).href);
+      const actual = await bundledMod.run();
+      assert.equal(actual, 42, `mixed sync/async TLA failed for minify=${minify}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

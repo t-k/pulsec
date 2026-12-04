@@ -14,6 +14,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->path);
   free(m->raw_src);
   free(m->js);
+  free(m->ts_runs);
   free(m->parse_error);
   for (uint32_t i = 0; i < m->req_count; i++) {
     free(m->reqs[i].specifier);
@@ -225,6 +226,7 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
 
   fs_lower_buf_t lower_buf;
   memset(&lower_buf, 0, sizeof(lower_buf));
+  lower_buf.record_runs = true;
   size_t out_len = 0;
   bool edited = false;
 
@@ -244,6 +246,16 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
     owned[out_len] = '\0';
     m->js = owned;
     m->js_len = (uint32_t)out_len;
+    if (lower_buf.run_count > 0 && lower_buf.runs) {
+      bnd_ts_run_t *runs = (bnd_ts_run_t *)malloc((size_t)lower_buf.run_count * sizeof(bnd_ts_run_t));
+      if (runs) {
+        for (uint32_t ri = 0; ri < lower_buf.run_count; ri++) {
+          runs[ri] = (bnd_ts_run_t){ lower_buf.runs[ri].out, lower_buf.runs[ri].src, lower_buf.runs[ri].length };
+        }
+        m->ts_runs = runs;
+        m->ts_run_count = lower_buf.run_count;
+      }
+    }
     free(out_buf);
     free(lower_buf.data);
     free(lower_buf.runs);
@@ -265,9 +277,10 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
     void *ws = tmt_workspace_alloc();
     bool checked = false, complete = false, script = false, owned_out = false;
     tmt_parameter_route prop = TMT_PARAMETER_NONE;
+    tmt_run_log runs = { NULL, 0, 0, false };
     size_t fb_len = 0;
     char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
-      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop, NULL, &owned_out, UINT32_MAX);
+      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop, &runs, &owned_out, UINT32_MAX);
     if (fb && complete && !script) {
       uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
       if (owned) {
@@ -275,11 +288,23 @@ static bool strip_to_owned_js(bnd_mod_t *m) {
         owned[fb_len] = '\0';
         m->js = owned;
         m->js_len = (uint32_t)fb_len;
+        if (!runs.failed && runs.count > 0 && runs.items) {
+          bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
+          if (cr) {
+            for (size_t ri = 0; ri < runs.count; ri++) {
+              cr[ri] = (bnd_ts_run_t){ runs.items[ri].out, runs.items[ri].src, runs.items[ri].length };
+            }
+            m->ts_runs = cr;
+            m->ts_run_count = (uint32_t)runs.count;
+          }
+        }
       }
+      free(runs.items);
       if (owned_out) free(fb);
       tmt_workspace_free(ws);
       return owned != NULL;
     }
+    free(runs.items);
     if (owned_out) free(fb);
     tmt_workspace_free(ws);
   }

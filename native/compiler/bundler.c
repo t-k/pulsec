@@ -1311,20 +1311,57 @@ static void mod_record_emitted_lines(bnd_mod_t *m, size_t start_off, uint32_t or
   }
 }
 
+/* Map a byte offset in `m->js` back to its exact byte offset in `m->raw_src` using TS/TSX lowering runs. */
+static uint32_t ts_map_js_offset_to_raw(const bnd_mod_t *m, uint32_t js_off) {
+  if (!m->ts_runs || m->ts_run_count == 0) return js_off;
+  uint32_t lo = 0, hi = m->ts_run_count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (m->ts_runs[mid].out <= js_off) lo = mid + 1U;
+    else hi = mid;
+  }
+  if (lo > 0) {
+    const bnd_ts_run_t *r = &m->ts_runs[lo - 1U];
+    if (js_off < r->out + r->length) return r->src + (js_off - r->out);
+    return r->src + r->length;
+  }
+  return m->ts_runs[0].src;
+}
+
+static void mod_js_off_to_orig_lc(const bnd_mod_t *m, uint32_t js_off,
+                                  uint32_t *pos, uint32_t *line, uint32_t *col) {
+  if (m->ts_run_count > 0 && m->raw_src) {
+    uint32_t raw_off = ts_map_js_offset_to_raw(m, js_off);
+    if (raw_off > m->raw_len) raw_off = m->raw_len;
+    if (raw_off < *pos) { *pos = 0; *line = 0; *col = 0; }
+    advance_line_and_utf16_col(m->raw_src, pos, raw_off, line, col);
+  } else {
+    advance_line_and_utf16_col(m->js, pos, js_off, line, col);
+  }
+}
+
 /* Record line mappings for an unpatched source span `[src_start, src_end)` being copied into `m->emitted`,
- * keeping `cur_line_orig` synchronized even after multi-line patches collapse multiple source lines. */
+ * keeping `cur_line_orig` synchronized across both multi-line patches and TS/TSX lowering runs. */
 static void mod_record_unpatched_span_lines(bnd_mod_t *m, const uint8_t *js, uint32_t src_start, uint32_t src_end,
-                                            uint32_t src_line_at_start, uint32_t *io_cur_line_orig, uint32_t *io_cur_line_col) {
-  uint32_t sline = src_line_at_start;
+                                            uint32_t *io_src_pos, uint32_t *io_src_line, uint32_t *io_src_col,
+                                            uint32_t *io_cur_line_orig, uint32_t *io_cur_line_col) {
+  bool has_ts_runs = (m->ts_run_count > 0 && m->raw_src != NULL);
+  uint32_t sline = *io_src_line;
   for (uint32_t p = src_start; p < src_end; p++) {
     uint8_t b = js[p];
     if (b == '\n' || b == '\r') {
       if (b == '\r' && p + 1U < src_end && js[p + 1U] == '\n') p++;
       mod_push_emitted_line(m, *io_cur_line_orig, *io_cur_line_col);
       if (m->emit_failed) return;
-      sline++;
-      *io_cur_line_orig = sline;
-      *io_cur_line_col = 0U;
+      if (has_ts_runs) {
+        mod_js_off_to_orig_lc(m, p + 1U, io_src_pos, io_src_line, io_src_col);
+        *io_cur_line_orig = *io_src_line;
+        *io_cur_line_col = *io_src_col;
+      } else {
+        sline++;
+        *io_cur_line_orig = sline;
+        *io_cur_line_col = 0U;
+      }
     }
   }
 }
@@ -1645,7 +1682,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       /* Keep external imports intact in ESM output (lazy external imports are rejected in Stage 5c when !splitting) */
       bool is_lazy_mod = (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[mid]);
       if (st->is_external_import && g->opts->format == TMT_BND_FMT_ESM && !is_lazy_mod) {
-        if (ectx->want_sm && m->js) advance_line_and_utf16_col(m->js, &sm_src_pos, st->start, &sm_src_line, &sm_src_col);
+        if (ectx->want_sm && m->js) mod_js_off_to_orig_lc(m, st->start, &sm_src_pos, &sm_src_line, &sm_src_col);
         tmt_min_buf_append(&m->emitted, m->js + st->start, st->end - st->start);
         tmt_min_buf_push(&m->emitted, '\n');
         if (ectx->want_sm) {
@@ -1704,7 +1741,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     uint32_t stmt_map_pos = cur;
     uint32_t cur_line_orig = 0, cur_line_col = 0;
     if (ectx->want_sm && m->js) {
-      advance_line_and_utf16_col(m->js, &sm_src_pos, stmt_map_pos, &sm_src_line, &sm_src_col);
+      mod_js_off_to_orig_lc(m, stmt_map_pos, &sm_src_pos, &sm_src_line, &sm_src_col);
       cur_line_orig = sm_src_line;
       cur_line_col = sm_src_col;
       if (inserted_prefix) {
@@ -1717,14 +1754,14 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     while (pi < pcount && patches[pi].start < st->end) {
       if (patches[pi].start > cur) {
         if (ectx->want_sm && m->js) {
-          advance_line_and_utf16_col(m->js, &sm_src_pos, cur, &sm_src_line, &sm_src_col);
-          mod_record_unpatched_span_lines(m, m->js, cur, patches[pi].start, sm_src_line, &cur_line_orig, &cur_line_col);
+          mod_js_off_to_orig_lc(m, cur, &sm_src_pos, &sm_src_line, &sm_src_col);
+          mod_record_unpatched_span_lines(m, m->js, cur, patches[pi].start, &sm_src_pos, &sm_src_line, &sm_src_col, &cur_line_orig, &cur_line_col);
         }
         tmt_min_buf_append(&m->emitted, m->js + cur, patches[pi].start - cur);
       }
       if (ectx->want_sm && m->js) {
         advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
-        advance_line_and_utf16_col(m->js, &sm_src_pos, patches[pi].start, &sm_src_line, &sm_src_col);
+        mod_js_off_to_orig_lc(m, patches[pi].start, &sm_src_pos, &sm_src_line, &sm_src_col);
         mod_push_sm_anchor(m, sm_emit_line, sm_emit_col, sm_src_line, sm_src_col, 1U);
       }
       if (patches[pi].is_shorthand) {
@@ -1736,15 +1773,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       cur = patches[pi].end;
       if (ectx->want_sm && m->js) {
         advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
-        advance_line_and_utf16_col(m->js, &sm_src_pos, cur, &sm_src_line, &sm_src_col);
+        mod_js_off_to_orig_lc(m, cur, &sm_src_pos, &sm_src_line, &sm_src_col);
         mod_push_sm_anchor(m, sm_emit_line, sm_emit_col, sm_src_line, sm_src_col, 0U);
       }
       pi++;
     }
     if (cur < st->end) {
       if (ectx->want_sm && m->js) {
-        advance_line_and_utf16_col(m->js, &sm_src_pos, cur, &sm_src_line, &sm_src_col);
-        mod_record_unpatched_span_lines(m, m->js, cur, st->end, sm_src_line, &cur_line_orig, &cur_line_col);
+        mod_js_off_to_orig_lc(m, cur, &sm_src_pos, &sm_src_line, &sm_src_col);
+        mod_record_unpatched_span_lines(m, m->js, cur, st->end, &sm_src_pos, &sm_src_line, &sm_src_col, &cur_line_orig, &cur_line_col);
       }
       tmt_min_buf_append(&m->emitted, m->js + cur, st->end - cur);
     }
@@ -3039,7 +3076,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 emit_esm_ns_object(&buf, &g, lm, lazy_mods);
                 buf_cstr(&buf, ";\n");
               }
-              /* Count async deps; run sync deps synchronously, and kick off sibling async deps concurrently */
+              /* ECMA-262 InnerModuleEvaluation + ExecuteAsyncModule:
+               * Traverse ALL static lazy deps in exact source order: kick off async deps without
+               * blocking subsequent sync/async siblings, execute sync deps synchronously in DFS order,
+               * and await all collected async Promises only AFTER the full dependency pass completes! */
               uint32_t async_dep_cnt = 0;
               for (uint32_t r = 0; r < m->req_count; r++) {
                 bnd_req_t *rq = &m->reqs[r];
@@ -3049,8 +3089,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 int32_t dcid = lazy_scc[tm];
                 if (dcid == cid || scc_is_async[dcid]) async_dep_cnt++;
               }
-              if (async_dep_cnt >= 2U) {
-                buf_cstr(&buf, "      var __ps = [];\n");
+              if (async_dep_cnt > 0U) {
+                buf_cstr(&buf, "      var __ps = [];\n      try {\n");
                 for (uint32_t r = 0; r < m->req_count; r++) {
                   bnd_req_t *rq = &m->reqs[r];
                   if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
@@ -3059,12 +3099,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   int32_t dcid = lazy_scc[tm];
                   char dep_call[128];
                   int dcl;
-                  if (dcid == cid) dcl = snprintf(dep_call, sizeof(dep_call), "      __ps.push(__eval_m%u());\n", tm);
-                  else if (scc_is_async[dcid]) dcl = snprintf(dep_call, sizeof(dep_call), "      __ps.push(__load_scc_%d(%u));\n", dcid, tm);
-                  else dcl = snprintf(dep_call, sizeof(dep_call), "      __load_scc_%d(%u);\n", dcid, tm);
+                  if (dcid == cid) dcl = snprintf(dep_call, sizeof(dep_call), "        __ps.push(__eval_m%u());\n", tm);
+                  else if (scc_is_async[dcid]) dcl = snprintf(dep_call, sizeof(dep_call), "        __ps.push(__load_scc_%d(%u));\n", dcid, tm);
+                  else dcl = snprintf(dep_call, sizeof(dep_call), "        __load_scc_%d(%u);\n", dcid, tm);
                   if (dcl > 0 && (size_t)dcl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dcl);
                 }
-                buf_cstr(&buf, "      await Promise.all(__ps);\n");
+                buf_cstr(&buf, "      } catch (_se) { for (var _p of __ps) _p.catch(() => {}); throw _se; }\n      await Promise.all(__ps);\n");
               } else {
                 for (uint32_t r = 0; r < m->req_count; r++) {
                   bnd_req_t *rq = &m->reqs[r];
@@ -3073,10 +3113,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   if (!lazy_mods[tm] || tm == lm) continue;
                   int32_t dcid = lazy_scc[tm];
                   char dep_call[128];
-                  int dcl;
-                  if (dcid == cid) dcl = snprintf(dep_call, sizeof(dep_call), "      await __eval_m%u();\n", tm);
-                  else if (scc_is_async[dcid]) dcl = snprintf(dep_call, sizeof(dep_call), "      await __load_scc_%d(%u);\n", dcid, tm);
-                  else dcl = snprintf(dep_call, sizeof(dep_call), "      __load_scc_%d(%u);\n", dcid, tm);
+                  int dcl = snprintf(dep_call, sizeof(dep_call), "      __load_scc_%d(%u);\n", dcid, tm);
                   if (dcl > 0 && (size_t)dcl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dcl);
                 }
               }

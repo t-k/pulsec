@@ -8,6 +8,8 @@ import {
   deltaMinimizeLines,
   deltaMinimizeBundlerCase,
   deepEqualStrict,
+  classifyMismatch,
+  isSameFailure,
 } from '../../../scripts/verify-differential.mjs';
 
 describe('Differential verification & automatic delta-minimizer', () => {
@@ -19,6 +21,19 @@ describe('Differential verification & automatic delta-minimizer', () => {
     assert.equal(deepEqualStrict(Infinity, -Infinity), false);
     assert.equal(deepEqualStrict(42n, 42n), true);
     assert.equal(deepEqualStrict(42n, 42), false);
+  });
+
+  it('isSameFailure preserves reference ok, minify flag, and mismatch category during ddmin', () => {
+    const orig = { passed: false, minify: true, ref: { ok: true, value: 42 }, cand: { ok: true, value: 0 } };
+    const sameCat = { passed: false, minify: true, ref: { ok: true, value: 1 }, cand: { ok: true, value: 2 } };
+    const brokenRef = { passed: false, minify: true, ref: { ok: false, errorName: 'ERR_MODULE_NOT_FOUND' }, cand: { ok: false, errorName: 'BundleError' } };
+    const diffMode = { passed: false, minify: false, ref: { ok: true, value: 1 }, cand: { ok: true, value: 2 } };
+    const diffCat = { passed: false, minify: true, ref: { ok: true, value: 1 }, cand: { ok: false, errorName: 'ReferenceError' } };
+    assert.equal(classifyMismatch(orig), 'value_mismatch');
+    assert.equal(isSameFailure(orig, sameCat), true);
+    assert.equal(isSameFailure(orig, brokenRef), false);
+    assert.equal(isSameFailure(orig, diffMode), false);
+    assert.equal(isSameFailure(orig, diffCat), false);
   });
 
   it('25 seeded multi-module ESM graphs match Node.js native ESM (subprocess+timeout, unminified & minified)', async () => {

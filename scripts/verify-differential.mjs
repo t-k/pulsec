@@ -87,6 +87,25 @@ export function deepEqualStrict(a, b) {
   return JSON.stringify(canonicalizeValue(a)) === JSON.stringify(canonicalizeValue(b));
 }
 
+/* Classify a differential failure so ddmin never mutates a semantic bug into a trivial ModuleNotFound/SyntaxError */
+export function classifyMismatch(res) {
+  if (!res || res.passed) return 'passed';
+  if (!res.cand?.ok) {
+    if (res.cand?.errorName === 'TimeoutError' || res.cand?.errorName === 'BundleTimeout') return 'timeout';
+    if (res.cand?.errorName === 'NativeCrash') return 'native_crash';
+    if (res.cand?.errorName === 'BundleError') return 'bundle_error';
+    return `runtime_error:${res.cand?.errorName || 'Error'}`;
+  }
+  return 'value_mismatch';
+}
+
+export function isSameFailure(origRes, candRes) {
+  if (!candRes || candRes.passed) return false;
+  if (Boolean(origRes.ref?.ok) !== Boolean(candRes.ref?.ok)) return false;
+  if (origRes.minify !== candRes.minify) return false;
+  return classifyMismatch(origRes) === classifyMismatch(candRes);
+}
+
 /* -------------------------------------------------------------------------
  * 1. Bundler Module-Graph Generator
  * ------------------------------------------------------------------------- */
@@ -160,8 +179,9 @@ export function generateBundlerCase(seed) {
     `export { calc_0 as runZero } from './m0.mjs';`,
   ].join('\n') + '\n';
 
-  // Lazy mode: 0=none, 1=cyclic ok (a first), 2=cyclic throwing, 3=cyclic ok (b first), 4=sync non-TLA DAG (C->A->B->Root)
-  const lazyMode = randInt(rng, 0, 4);
+  // Lazy mode: 0=none, 1=cyclic ok (a first), 2=cyclic throwing, 3=cyclic ok (b first),
+  // 4=sync non-TLA DAG (C->A->B->Root), 5=mixed single async TLA + sync sibling releasing gate
+  const lazyMode = randInt(rng, 0, 5);
   if (lazyMode === 1) {
     files['src/lazy_a.mjs'] = [
       `import { record } from './trace.mjs';`,
@@ -211,6 +231,12 @@ export function generateBundlerCase(seed) {
     files['src/lazy_a.mjs'] = `import { record } from './trace.mjs';\nimport { c } from './lazy_c.mjs';\nrecord('sync:A');\nexport const a = c + 'A';\n`;
     files['src/lazy_b.mjs'] = `import { record } from './trace.mjs';\nrecord('sync:B');\nexport const b = 'B';\n`;
     files['src/lazy_root.mjs'] = `import { record } from './trace.mjs';\nimport { a } from './lazy_a.mjs';\nimport { b } from './lazy_b.mjs';\nrecord('sync:Root');\nexport const root = a + b;\n`;
+  } else if (lazyMode === 5) {
+    // Mixed single async (TLA) dep + subsequent sync sibling dep releasing gate
+    files['src/lazy_gate.mjs'] = `export let release;\nexport const gate = new Promise((r) => { release = r; });\n`;
+    files['src/lazy_a.mjs'] = `import { gate } from './lazy_gate.mjs';\nawait gate;\nexport const a = 41;\n`;
+    files['src/lazy_b.mjs'] = `import { release } from './lazy_gate.mjs';\nrelease();\nexport const b = 1;\n`;
+    files['src/lazy_root.mjs'] = `import { a } from './lazy_a.mjs';\nimport { b } from './lazy_b.mjs';\nexport const root = a + b;\n`;
   }
 
   const entryLines = [
@@ -233,7 +259,7 @@ export function generateBundlerCase(seed) {
     entryLines.push(`  const b = await import('./lazy_b.mjs');`);
     entryLines.push(`  const a = await import('./lazy_a.mjs');`);
     entryLines.push(`  lazyOut = [a.la, b.lb, a.readLb()];`);
-  } else if (lazyMode === 4) {
+  } else if (lazyMode === 4 || lazyMode === 5) {
     entryLines.push(`  const r = await import('./lazy_root.mjs');`);
     entryLines.push(`  lazyOut = r.root;`);
   }
@@ -299,10 +325,31 @@ export async function executeEsmEntry(files, entryRel, timeoutMs = 5000) {
   }
 }
 
+/* Optional subprocess isolation for native `bundle()` (guards against native crashes / hangs) */
+const BUNDLE_ISOLATE_SCRIPT = `
+import { pathToFileURL } from 'node:url';
+const { bundle } = await import(pathToFileURL(process.argv[1]).href);
+const opts = JSON.parse(process.argv[2]);
+const res = bundle(opts);
+process.stdout.write(res.chunks[0].code);
+`;
+
+async function bundleWithIsolation(opts, timeoutMs) {
+  const bundlerEntry = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../packages/bundler/src/index.mjs');
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ['--input-type=module', '-e', BUNDLE_ISOLATE_SCRIPT, bundlerEntry, JSON.stringify(opts)],
+    { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }
+  );
+  return stdout;
+}
+
 export async function checkBundlerCase(testCase, opts = {}) {
   const timeoutMs = opts.timeoutMs || 5000;
+  const isolateBundle = opts.isolateBundle === true;
+  const minifyModes = typeof opts.minify === 'boolean' ? [opts.minify] : [false, true];
   const ref = await executeEsmEntry(testCase.files, testCase.entry, timeoutMs);
-  for (const minifyOpt of [false, true]) {
+  for (const minifyOpt of minifyModes) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-diff-bnd-'));
     try {
       for (const [rel, content] of Object.entries(testCase.files)) {
@@ -310,27 +357,36 @@ export async function checkBundlerCase(testCase, opts = {}) {
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content, 'utf8');
       }
-      let res;
+      const bundleOpts = {
+        entry: testCase.entry,
+        cwd: dir,
+        format: 'esm',
+        splitting: false,
+        treeshake: true,
+        minify: minifyOpt,
+      };
+      let bundledCode = '';
       try {
-        res = bundle({
-          entry: testCase.entry,
-          cwd: dir,
-          format: 'esm',
-          splitting: false,
-          treeshake: true,
-          minify: minifyOpt,
-        });
+        bundledCode = isolateBundle
+          ? await bundleWithIsolation(bundleOpts, timeoutMs)
+          : bundle(bundleOpts).chunks[0].code;
       } catch (err) {
+        const isTimeout = err && (err.killed || err.signal === 'SIGKILL' || err.code === 'ETIMEDOUT');
+        const isCrash = err && err.signal && !isTimeout;
         return {
           passed: false,
           minify: minifyOpt,
           ref,
-          cand: { ok: false, errorName: 'BundleError', errorMessage: err?.message || String(err) },
+          cand: {
+            ok: false,
+            errorName: isTimeout ? 'BundleTimeout' : (isCrash ? 'NativeCrash' : 'BundleError'),
+            errorMessage: err?.message || String(err),
+          },
           bundledCode: '',
         };
       }
       const cand = await executeEsmEntry(
-        { 'package.json': JSON.stringify({ type: 'module' }), 'bundle.mjs': res.chunks[0].code },
+        { 'package.json': JSON.stringify({ type: 'module' }), 'bundle.mjs': bundledCode },
         'bundle.mjs',
         timeoutMs
       );
@@ -340,7 +396,7 @@ export async function checkBundlerCase(testCase, opts = {}) {
           minify: minifyOpt,
           ref,
           cand,
-          bundledCode: res.chunks[0].code,
+          bundledCode,
         };
       }
     } finally {
@@ -480,25 +536,27 @@ async function main() {
   let minifierCases = 40;
   let baseSeed = 1337;
   let timeoutMs = 5000;
+  let isolateBundle = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--bundler-cases') bundlerCases = Number(args[++i]);
     else if (args[i] === '--minifier-cases') minifierCases = Number(args[++i]);
     else if (args[i] === '--seed') baseSeed = Number(args[++i]);
     else if (args[i] === '--timeout-ms') timeoutMs = Number(args[++i]);
+    else if (args[i] === '--isolate-bundle') isolateBundle = true;
   }
 
   let failures = 0;
 
   for (let i = 0; i < bundlerCases; i++) {
     const tc = generateBundlerCase(baseSeed + i);
-    const res = await checkBundlerCase(tc, { timeoutMs });
+    const res = await checkBundlerCase(tc, { timeoutMs, isolateBundle });
     if (!res.passed) {
       failures++;
       const minCase = await deltaMinimizeBundlerCase(tc, async (cand) => {
-        const c = await checkBundlerCase(cand, { timeoutMs });
-        return !c.passed;
+        const c = await checkBundlerCase(cand, { timeoutMs, isolateBundle, minify: res.minify });
+        return isSameFailure(res, c);
       });
-      console.error(`[BUNDLER MISMATCH] seed=${tc.seed} minify=${res.minify}`);
+      console.error(`[BUNDLER MISMATCH] seed=${tc.seed} minify=${res.minify} category=${classifyMismatch(res)}`);
       console.error('  ref :', JSON.stringify(res.ref));
       console.error('  cand:', JSON.stringify(res.cand));
       console.error('  minimized files:', JSON.stringify(minCase.files, null, 2));
@@ -513,9 +571,9 @@ async function main() {
       failures++;
       const minLines = await deltaMinimizeLines(tc.code.trimEnd().split('\n'), async (lines) => {
         const check = checkMinifierCase({ seed: tc.seed, code: lines.join('\n') + '\n' });
-        return !check.passed;
+        return isSameFailure(res, check);
       });
-      console.error(`[MINIFIER MISMATCH] seed=${tc.seed}`);
+      console.error(`[MINIFIER MISMATCH] seed=${tc.seed} category=${classifyMismatch(res)}`);
       console.error('  ref :', JSON.stringify(res.ref));
       console.error('  cand:', JSON.stringify(res.cand));
       console.error('  minimized reproducer:\n' + minLines.join('\n'));

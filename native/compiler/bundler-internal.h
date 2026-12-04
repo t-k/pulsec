@@ -252,6 +252,12 @@ typedef struct {
 } bnd_ref_t;
 
 typedef struct {
+  uint32_t out;
+  uint32_t src;
+  uint32_t length;
+} bnd_ts_run_t;
+
+typedef struct {
   const char *ename;
   int32_t mod_id;
   int32_t decl_idx;
@@ -272,6 +278,8 @@ typedef struct {
   uint32_t raw_len;
   uint8_t *js;             /* immutable owned JS after TS/TSX strip (NEVER points to worker scratch!) */
   uint32_t js_len;
+  bnd_ts_run_t *ts_runs;   /* optional TS/TSX lowering runs (out->src byte offset map for 3-stage SourceMaps) */
+  uint32_t ts_run_count;
   bool is_cjs;             /* uses free `require`, `module.exports`, or `exports.*` */
   bool is_json;
   bool has_esm;
