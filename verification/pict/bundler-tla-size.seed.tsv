@@ -1,0 +1,9 @@
+splitting	tlaGraph	bindingKind	reexport	minify	treeshake
+false	none	const_init	direct	false	true
+true	static_sibling_gate	let_init	direct	false	true
+true	static_sibling_gate	let_uninit	entry_reexport	true	true
+false	static_sibling_gate	let_uninit	entry_reexport	false	true
+false	static_sibling_gate	class_decl	entry_reexport	false	true
+true	entry_cycle_tla	class_decl	entry_reexport	true	true
+false	none	function_decl	ns_prop_only	true	true
+false	none	const_init	ns_escaped	true	true

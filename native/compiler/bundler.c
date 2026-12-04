@@ -1801,7 +1801,9 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
       else { buf->oom = true; break; }
       bnd_json_append_escaped(buf, (const uint8_t *)prop, strlen(prop));
       tmt_min_buf_push(buf, ']');
-    } else if (g->mods[tmod].decls[dIdx].hoist_to_chunk_top && g->mods[tmod].decls[dIdx].kind == BND_DECL_LET) {
+    } else if (g->mods[tmod].decls[dIdx].hoist_to_chunk_top &&
+               (g->mods[tmod].decls[dIdx].kind == BND_DECL_LET ||
+                g->mods[tmod].decls[dIdx].kind == BND_DECL_CLASS)) {
       buf_cstr(buf, "__esmR.g(");
       buf_cstr(buf, cn);
       buf_cstr(buf, ", ");
@@ -1851,6 +1853,95 @@ static void bnd_pick_hfn_name(const bnd_mod_t *m, uint32_t di, char *out, size_t
     if (l <= 0 || (size_t)l >= out_cap) { out[0] = '\0'; return; }
     if (!m->js || strstr((const char *)m->js, out) == NULL) return;
   }
+}
+
+static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end) {
+  if (!js || start >= end || end > js_len) return false;
+  /* Check preceding token for prefix ++ / -- */
+  uint32_t p = start;
+  while (p > 0 && (js[p - 1U] == ' ' || js[p - 1U] == '\t' || js[p - 1U] == '\r' || js[p - 1U] == '\n')) p--;
+  if (p >= 2U && ((js[p - 1U] == '+' && js[p - 2U] == '+') || (js[p - 1U] == '-' && js[p - 2U] == '-'))) {
+    return true;
+  }
+  /* Check following token for postfix ++ / -- or assignment operator (=, +=, -=, etc., excluding ==, ===, =>) */
+  uint32_t q = end;
+  while (q < js_len) {
+    if (js[q] == ' ' || js[q] == '\t' || js[q] == '\r' || js[q] == '\n') { q++; continue; }
+    if (js[q] == '/' && q + 1U < js_len && js[q + 1U] == '/') {
+      q += 2U; while (q < js_len && js[q] != '\n' && js[q] != '\r') q++; continue;
+    }
+    if (js[q] == '/' && q + 1U < js_len && js[q + 1U] == '*') {
+      q += 2U; while (q + 1U < js_len && !(js[q] == '*' && js[q + 1U] == '/')) q++;
+      if (q + 1U < js_len) q += 2U;
+      continue;
+    }
+    break;
+  }
+  if (q >= js_len) return false;
+  if (q + 1U < js_len && ((js[q] == '+' && js[q + 1U] == '+') || (js[q] == '-' && js[q + 1U] == '-'))) return true;
+  if (js[q] == '=') {
+    if (q + 1U < js_len && (js[q + 1U] == '=' || js[q + 1U] == '>')) return false;
+    return true;
+  }
+  if (q + 1U < js_len && js[q + 1U] == '=' &&
+      (js[q] == '+' || js[q] == '-' || js[q] == '*' || js[q] == '/' || js[q] == '%' ||
+       js[q] == '&' || js[q] == '|' || js[q] == '^')) {
+    return true;
+  }
+  if (q + 2U < js_len && js[q + 2U] == '=' &&
+      ((js[q] == '*' && js[q + 1U] == '*') || (js[q] == '<' && js[q + 1U] == '<') ||
+       (js[q] == '>' && js[q + 1U] == '>') || (js[q] == '&' && js[q + 1U] == '&') ||
+       (js[q] == '|' && js[q + 1U] == '|') || (js[q] == '?' && js[q + 1U] == '?'))) {
+    return true;
+  }
+  if (q + 3U < js_len && js[q] == '>' && js[q + 1U] == '>' && js[q + 2U] == '>' && js[q + 3U] == '=') return true;
+  return false;
+}
+
+static bool bnd_let_decl_has_init(const bnd_mod_t *m, uint32_t d) {
+  const bnd_decl_t *dc = &m->decls[d];
+  const bnd_stmt_t *st = &m->stmts[dc->stmt_idx];
+  if (!m->js || dc->name_start == UINT32_MAX) return true;
+  /* Check if statement is a destructuring declaration (`let [x] = ...` / `let { x } = ...`): always has `=` */
+  uint32_t stmt_start = (st->kind == BND_STMT_EXPORT_DECL) ? st->strip_prefix_end : st->start;
+  uint32_t min_ns = dc->name_start;
+  for (uint32_t dj = 0; dj < m->decl_count; dj++) {
+    if (m->decls[dj].stmt_idx == dc->stmt_idx && m->decls[dj].name_start < min_ns) {
+      min_ns = m->decls[dj].name_start;
+    }
+  }
+  for (uint32_t k = stmt_start; k < min_ns; k++) {
+    if (m->js[k] == '/' && k + 1U < min_ns && m->js[k + 1U] == '/') {
+      k += 2U; while (k < min_ns && m->js[k] != '\n' && m->js[k] != '\r') k++; continue;
+    }
+    if (m->js[k] == '/' && k + 1U < min_ns && m->js[k + 1U] == '*') {
+      k += 2U; while (k + 1U < min_ns && !(m->js[k] == '*' && m->js[k + 1U] == '/')) k++;
+      if (k + 1U < min_ns) k += 2U;
+      continue;
+    }
+    if (m->js[k] == '[' || m->js[k] == '{') return true;
+  }
+  uint32_t scan_end = st->end;
+  for (uint32_t dj = 0; dj < m->decl_count; dj++) {
+    if (m->decls[dj].stmt_idx == dc->stmt_idx && m->decls[dj].name_start > dc->name_start &&
+        m->decls[dj].name_start < scan_end) {
+      scan_end = m->decls[dj].name_start;
+    }
+  }
+  uint32_t p = dc->name_start + dc->name_len;
+  while (p < scan_end) {
+    if (m->js[p] == ' ' || m->js[p] == '\t' || m->js[p] == '\r' || m->js[p] == '\n') { p++; continue; }
+    if (m->js[p] == '/' && p + 1U < scan_end && m->js[p + 1U] == '/') {
+      p += 2U; while (p < scan_end && m->js[p] != '\n' && m->js[p] != '\r') p++; continue;
+    }
+    if (m->js[p] == '/' && p + 1U < scan_end && m->js[p + 1U] == '*') {
+      p += 2U; while (p + 1U < scan_end && !(m->js[p] == '*' && m->js[p + 1U] == '/')) p++;
+      if (p + 1U < scan_end) p += 2U;
+      continue;
+    }
+    return m->js[p] == '=';
+  }
+  return false;
 }
 
 static void emit_module_worker(void *vctx, uint32_t mid) {
@@ -1947,6 +2038,18 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           patches[pcount++] = (patch_t){ dc->name_start, dc->name_start + dc->name_len, dup, false };
         }
       }
+    } else if (dc->hoist_to_chunk_top && dc->kind == BND_DECL_CLASS) {
+      /* Keep the original class name inside `<canon> = (class OrigName { ... })` so `C.name`
+       * and internal immutable self-references inside class methods match ECMA-262! */
+    } else if (dc->hoist_to_chunk_top && dc->kind == BND_DECL_LET && !bnd_let_decl_has_init(m, d)) {
+      /* Uninitialized hoisted `let x;` -> emit `<canon> = void 0` so chunk-top `__esmR.tdz` is overwritten! */
+      size_t need = strlen(dc->canonical_name) + 12U;
+      char *dup = (char *)malloc(need);
+      if (dup) {
+        snprintf(dup, need, "%s = void 0", dc->canonical_name);
+        temp_strs[tcount++] = dup;
+        patches[pcount++] = (patch_t){ dc->name_start, dc->name_start + dc->name_len, dup, false };
+      }
     } else if (strcmp(dc->name, dc->canonical_name) != 0) {
       patches[pcount++] = (patch_t){ dc->name_start, dc->name_start + dc->name_len, dc->canonical_name, dc->is_shorthand };
     }
@@ -2004,7 +2107,39 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       }
     } else {
       bnd_decl_t *dc = &m->decls[rf->target_idx];
-      if (dc->canonical_name && strcmp(dc->name, dc->canonical_name) != 0) {
+      if (dc->hoist_to_chunk_top && (dc->kind == BND_DECL_LET || dc->kind == BND_DECL_CLASS) && dc->canonical_name) {
+        /* Inside a hoisted class expression body, self-reference `C` refers to the inner immutable class binding. */
+        bool is_inner_class_self = false;
+        if (dc->kind == BND_DECL_CLASS && rf->stmt_idx == dc->stmt_idx && m->js) {
+          uint32_t body_lbrace = m->stmts[dc->stmt_idx].end;
+          for (uint32_t k = dc->name_start + dc->name_len; k < m->stmts[dc->stmt_idx].end; k++) {
+            if (m->js[k] == '{') { body_lbrace = k; break; }
+          }
+          if (rf->start > body_lbrace) is_inner_class_self = true;
+        }
+        if (is_inner_class_self) {
+          /* Keep original inner class binding name untouched */
+        } else if (!bnd_is_write_or_update_ref(m->js, m->js_len, rf->start, rf->start + rf->len)) {
+          /* Unified TDZ-checked read for hoisted `let` / `class` bindings */
+          tmt_min_buf_t gtmp;
+          tmt_min_buf_init(&gtmp);
+          buf_cstr(&gtmp, "(__esmR.g(");
+          buf_cstr(&gtmp, dc->canonical_name);
+          buf_cstr(&gtmp, ", ");
+          bnd_json_append_escaped(&gtmp, (const uint8_t *)dc->name, strlen(dc->name));
+          buf_cstr(&gtmp, "))");
+          if (!gtmp.oom) {
+            char *dup = bnd_strndup((const char *)gtmp.data, gtmp.len);
+            if (dup) {
+              temp_strs[tcount++] = dup;
+              patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, dup, (rf->flags & BND_REF_SHORTHAND) != 0 };
+            }
+          }
+          tmt_min_buf_free(&gtmp);
+        } else if (strcmp(dc->name, dc->canonical_name) != 0) {
+          patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, dc->canonical_name, (rf->flags & BND_REF_SHORTHAND) != 0 };
+        }
+      } else if (dc->canonical_name && strcmp(dc->name, dc->canonical_name) != 0) {
         patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, dc->canonical_name, (rf->flags & BND_REF_SHORTHAND) != 0 };
       }
     }
@@ -2317,15 +2452,32 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     if (st->kind == BND_STMT_EXPORT_DECL) {
       cur = st->strip_prefix_end;
     }
-    if (st->kind == BND_STMT_EXPORT_DECL || st->kind == BND_STMT_DECL) {
+    if (st->kind == BND_STMT_EXPORT_DECL || st->kind == BND_STMT_DECL ||
+        (st->kind == BND_STMT_EXPORT_DEFAULT && st->is_default_fn_or_class)) {
+      const char *hoist_class_cn = NULL;
       uint32_t min_hoist_ns = UINT32_MAX;
       for (uint32_t d = 0; d < m->decl_count; d++) {
-        if (m->decls[d].stmt_idx == s && m->decls[d].hoist_to_chunk_top &&
-            m->decls[d].kind != BND_DECL_FUNCTION && m->decls[d].name_start >= cur) {
+        if (m->decls[d].stmt_idx != s || !m->decls[d].hoist_to_chunk_top) continue;
+        if (m->decls[d].kind == BND_DECL_CLASS && m->decls[d].canonical_name) {
+          hoist_class_cn = m->decls[d].canonical_name;
+          break;
+        }
+        if (m->decls[d].kind != BND_DECL_FUNCTION && m->decls[d].name_start >= cur) {
           if (m->decls[d].name_start < min_hoist_ns) min_hoist_ns = m->decls[d].name_start;
         }
       }
-      if (min_hoist_ns != UINT32_MAX) {
+      if (hoist_class_cn) {
+        if (st->kind == BND_STMT_EXPORT_DEFAULT) cur = st->strip_prefix_end;
+        while (st_emit_end > cur && (m->js[st_emit_end - 1U] == ' ' || m->js[st_emit_end - 1U] == '\t' ||
+                                     m->js[st_emit_end - 1U] == '\r' || m->js[st_emit_end - 1U] == '\n')) {
+          st_emit_end--;
+        }
+        if (st_emit_end > cur && m->js[st_emit_end - 1U] == ';') st_emit_end--;
+        buf_cstr(&m->emitted, hoist_class_cn);
+        buf_cstr(&m->emitted, " = (");
+        wrap_destruct_assign = true;
+        inserted_prefix = true;
+      } else if (min_hoist_ns != UINT32_MAX) {
         /* Check if this hoisted `let`/`var` statement is a destructuring declaration (`let [x] = ...` / `let { a } = ...`),
          * skipping comments so a comment containing '[' before `x = 1` is never misclassified! (Sol R2 #2) */
         uint32_t dpos = UINT32_MAX;
@@ -3218,6 +3370,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     /* Multi-entry or dynamic import code splitting using arbitrary-width bitmasks! */
     uint32_t *roots = (uint32_t *)malloc((size_t)(g.mod_count + 1U) * sizeof(uint32_t));
     uint8_t *root_is_entry = (uint8_t *)calloc(g.mod_count + 1U, 1U);
+    uint8_t *root_is_dyn = (uint8_t *)calloc(g.mod_count + 1U, 1U);
     uint8_t *is_root = (uint8_t *)calloc(g.mod_count, 1U);
     uint32_t root_count = 0;
 
@@ -3225,16 +3378,22 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       if (!is_root[entry_mods[i]]) {
         is_root[entry_mods[i]] = 1U;
         root_is_entry[root_count] = 1U;
+        root_is_dyn[root_count] = 0U;
         roots[root_count++] = entry_mods[i];
       }
     }
+    bool has_split_static_tla = false;
     for (uint32_t m = 0; m < g.mod_count; m++) {
       if (!g.mods[m].any_live) continue;
+      if (splitting && opts->format == TMT_BND_FMT_ESM && g.mods[m].has_tla && !g.mods[m].is_cjs && !is_root[m]) {
+        has_split_static_tla = true;
+      }
       for (uint32_t r = 0; r < g.mods[m].req_count; r++) {
         bnd_req_t *rq = &g.mods[m].reqs[r];
         if (rq->kind == BND_REQ_DYNAMIC_IMPORT && rq->target_mod >= 0 && !is_root[rq->target_mod]) {
           is_root[rq->target_mod] = 1U;
           root_is_entry[root_count] = 0U;
+          root_is_dyn[root_count] = 1U;
           roots[root_count++] = (uint32_t)rq->target_mod;
         }
       }
@@ -3242,6 +3401,18 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
        * multi-entry shared targets are already placed in shared chunks by bitmask grouping,
        * while single-entry targets must stay in their entry chunk to preserve `import`/`export * as`
        * evaluation order even when an unrelated second entry exists (Sol R3 #2). */
+    }
+    /* When `splitting: true` and any non-entry ESM module has top-level await, promote all live
+     * non-CJS modules into independent native ESM chunks so sibling static TLA modules evaluate
+     * concurrently per ECMA-262 without deadlocking on sequential intra-chunk concatenation! */
+    if (has_split_static_tla) {
+      for (uint32_t m = 0; m < g.mod_count; m++) {
+        if (!g.mods[m].any_live || g.mods[m].is_cjs || is_root[m]) continue;
+        is_root[m] = 1U;
+        root_is_entry[root_count] = 0U;
+        root_is_dyn[root_count] = 0U;
+        roots[root_count++] = m;
+      }
     }
 
     uint32_t words = bnd_bitset_words(root_count);
@@ -3302,7 +3473,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       uint64_t *new_masks = (uint64_t *)calloc((size_t)g.mod_count * new_words, sizeof(uint64_t));
       if (!new_masks) {
         free(masks); free(bfs_q); free(bfs_seen);
-        free(roots); free(root_is_entry); free(is_root);
+        free(roots); free(root_is_entry); free(root_is_dyn); free(is_root);
         free(exec_order); free(entry_mods); graph_free(&g);
         out->error_message = bnd_strdup("Out of memory during code splitting");
         return false;
@@ -3345,7 +3516,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       cplans[ci].mods = (uint32_t *)malloc((size_t)(g.mod_count + 1U) * sizeof(uint32_t));
       cplans[ci].entry_mod = (int32_t)rm;
       cplans[ci].is_entry = root_is_entry[r] != 0;
-      cplans[ci].is_dynamic = !cplans[ci].is_entry;
+      cplans[ci].is_dynamic = root_is_dyn[r] != 0;
       memcpy(&plan_masks[(size_t)ci * words], &masks[(size_t)rm * words], (size_t)words * sizeof(uint64_t));
       char *base = path_basename_no_ext(g.mods[rm].path);
       size_t blen = strlen(base);
@@ -3420,6 +3591,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     free(masks);
     free(roots);
     free(root_is_entry);
+    free(root_is_dyn);
     free(is_root);
   }
 
@@ -3697,28 +3869,29 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           lazy_mods[em] = 1U;
           eager_eval_mods[em] = 1U;
           /* Hoist mutable exported bindings to chunk top-level `let` so static entry re-exports preserve live bindings:
-           *  - `function` & `var` have no TDZ -> always safe to hoist (`function` bound before `yield;`, Sol R3 #1 & #3).
-           *  - `const` / `class` -> NEVER hoist (keeps reassignment TypeError & TDZ).
-           *  - `let` -> hoist with `__esmR.tdz` sentinel (preserving cross-module cyclic TDZ via `__esmR.g`) when
-           *    explicitly initialized and no earlier/same-stmt ref can read it before init! (Sol R3 #2, R4 #2 & #3) */
+           *  - `function` & `var` have no TDZ -> always hoist (`function` bound before `yield;`, Sol R3 #1 & #3).
+           *  - `const` -> NEVER hoist (immutable; keeps reassignment TypeError & TDZ; re-exported after eval).
+           *  - `let` (with or without initializer) & `class` -> uniformly hoist with `__esmR.tdz` sentinel;
+           *    uninitialized `let` emits `= void 0`, `class` emits `C = (class C {...})`, and in-module reads
+           *    go through `__esmR.g(...)` so live bindings and TDZ both hold unconditionally! */
           bnd_mod_t *emod = &g.mods[em];
           for (uint32_t s = 0; s < emod->stmt_count; s++) {
             const bnd_stmt_t *st = &emod->stmts[s];
             if (!st->is_live) continue;
-            bool is_hoist_fn_stmt = (st->kind == BND_STMT_EXPORT_DECL || st->kind == BND_STMT_DECL ||
-                                     (st->kind == BND_STMT_EXPORT_DEFAULT && st->is_default_fn_or_class));
-            if (is_hoist_fn_stmt) {
-              uint32_t fn_count = 0, total_decls = 0, fn_di = 0;
+            bool is_hoist_fn_or_cls_stmt = (st->kind == BND_STMT_EXPORT_DECL || st->kind == BND_STMT_DECL ||
+                                            (st->kind == BND_STMT_EXPORT_DEFAULT && st->is_default_fn_or_class));
+            if (is_hoist_fn_or_cls_stmt) {
+              uint32_t fn_count = 0, cls_count = 0, total_decls = 0, target_di = 0;
               for (uint32_t di = 0; di < emod->decl_count; di++) {
                 if (emod->decls[di].stmt_idx != s) continue;
                 total_decls++;
-                if (emod->decls[di].kind == BND_DECL_FUNCTION && emod->decls[di].is_exported &&
-                    emod->decls[di].name_start != UINT32_MAX) {
-                  fn_count++; fn_di = di;
+                if (emod->decls[di].is_exported && emod->decls[di].name_start != UINT32_MAX) {
+                  if (emod->decls[di].kind == BND_DECL_FUNCTION) { fn_count++; target_di = di; }
+                  else if (emod->decls[di].kind == BND_DECL_CLASS) { cls_count++; target_di = di; }
                 }
               }
-              if (total_decls == 1U && fn_count == 1U) {
-                emod->decls[fn_di].hoist_to_chunk_top = true;
+              if (total_decls == 1U && (fn_count == 1U || cls_count == 1U)) {
+                emod->decls[target_di].hoist_to_chunk_top = true;
                 continue;
               }
             }
@@ -3732,63 +3905,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               if (dc->name_start == UINT32_MAX ||
                   (dc->kind != BND_DECL_LET && dc->kind != BND_DECL_VAR)) {
                 all_hoistable = false; break;
-              }
-              if (dc->kind == BND_DECL_LET) {
-                uint32_t next_ns = st->end;
-                for (uint32_t dj = 0; dj < emod->decl_count; dj++) {
-                  if (emod->decls[dj].stmt_idx == s && emod->decls[dj].name_start > dc->name_start &&
-                      emod->decls[dj].name_start < next_ns) {
-                    next_ns = emod->decls[dj].name_start;
-                  }
-                }
-                /* Require an explicit `=` initializer so chunk-top `let x = __esmR.tdz;` is always overwritten! (Sol R4 #2) */
-                if (!emod->js || dc->name_start >= next_ns ||
-                    memchr(emod->js + dc->name_start, '=', next_ns - dc->name_start) == NULL) {
-                  all_hoistable = false; break;
-                }
-                bool ref_in_other_stmt = false;
-                for (uint32_t ri = 0; ri < emod->ref_count; ri++) {
-                  const bnd_ref_t *rf = &emod->refs[ri];
-                  if ((rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != di) continue;
-                  if (rf->stmt_idx != s) ref_in_other_stmt = true;
-                  if (rf->stmt_idx < s) {
-                    bool is_earlier_fn = false;
-                    for (uint32_t fk = 0; fk < emod->decl_count; fk++) {
-                      if (emod->decls[fk].stmt_idx == rf->stmt_idx && emod->decls[fk].kind == BND_DECL_FUNCTION) {
-                        is_earlier_fn = true; break;
-                      }
-                    }
-                    if (!is_earlier_fn) { all_hoistable = false; break; }
-                  } else if (rf->stmt_idx == s && rf->start < next_ns) {
-                    all_hoistable = false; break;
-                  }
-                }
-                if (all_hoistable && ref_in_other_stmt) {
-                  /* If any earlier statement OR this initializer itself references another local declaration
-                   * (e.g. `export let x = [0].map(get)`), it could invoke a function reading `dc` before init! (Sol R3 #2, R4 #3) */
-                  for (uint32_t s2 = 0; s2 < s; s2++) {
-                    const bnd_stmt_t *st2 = &emod->stmts[s2];
-                    if (!st2->is_live || st2->kind == BND_STMT_IMPORT || st2->kind == BND_STMT_REEXPORT ||
-                        st2->kind == BND_STMT_EXPORT_LIST) continue;
-                    bool is_fn_only = false;
-                    for (uint32_t fk = 0; fk < emod->decl_count; fk++) {
-                      if (emod->decls[fk].stmt_idx == s2 && emod->decls[fk].kind == BND_DECL_FUNCTION) {
-                        is_fn_only = true; break;
-                      }
-                    }
-                    if (!is_fn_only && st2->ref_decl_count > 0) { all_hoistable = false; break; }
-                  }
-                  if (all_hoistable) {
-                    for (uint32_t ri = 0; ri < emod->ref_count; ri++) {
-                      const bnd_ref_t *rf = &emod->refs[ri];
-                      if (rf->stmt_idx != s || (rf->flags & BND_REF_IS_IMPORT)) continue;
-                      if (rf->target_idx < emod->decl_count && emod->decls[rf->target_idx].stmt_idx != s) {
-                        all_hoistable = false; break;
-                      }
-                    }
-                  }
-                }
-                if (!all_hoistable) break;
               }
             }
             if (!any_exp || !all_hoistable) continue;
@@ -4377,7 +4493,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               if (m->decls[di].hoist_to_chunk_top && m->decls[di].canonical_name) {
                 buf_cstr(&buf, "let ");
                 buf_cstr(&buf, m->decls[di].canonical_name);
-                if (m->decls[di].kind == BND_DECL_LET) buf_cstr(&buf, " = __esmR.tdz");
+                if (m->decls[di].kind == BND_DECL_LET || m->decls[di].kind == BND_DECL_CLASS) buf_cstr(&buf, " = __esmR.tdz");
                 buf_cstr(&buf, ";\n");
                 SM_SYNC_LINES(-1, 0);
               }

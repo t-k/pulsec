@@ -2348,3 +2348,143 @@ test('ESM semantics Sol static-TLA R4: CJS sibling gate release, cyclic let live
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics P1: splitting:true static TLA gate release and uninitialized let/class live re-exports', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-p1-split-live-'));
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Static TLA sibling gate with splitting:true (4 modules: entry, a, b, gate)
+      'src/gate.mjs': [
+        'let _resolve;',
+        'export const promise = new Promise(r => { _resolve = r; });',
+        'export function release(v) { _resolve(v); }',
+      ].join('\n') + '\n',
+      'src/tla_a.mjs': 'import { promise } from "./gate.mjs"; export const val = await promise;\n',
+      'src/tla_b.mjs': 'import { release } from "./gate.mjs"; release(42);\n',
+      'src/tla_entry.mjs': 'import { val } from "./tla_a.mjs"; import "./tla_b.mjs"; export const out = val;\n',
+      // 2. Uninitialized `export let x;` and `export class C {}` re-exported live bindings (both splitting:false & true)
+      'src/live_dep.mjs': [
+        'await 0;',
+        'export let x;',
+        'export let y = 1, z;',
+        'export class C { static self() { return C; } }',
+        'export function update() {',
+        '  x = 42;',
+        '  z = 99;',
+        '  C = class Replacement {};',
+        '}',
+      ].join('\n') + '\n',
+      'src/live_entry.mjs': 'export { x, y, z, C, update } from "./live_dep.mjs";\n',
+      // 3. Uninitialized `export let` & `export class` TDZ when accessed before declaration in TLA module
+      'src/tdz_uninit_let.mjs': 'await 0; function read() { return x; } export const r = read(); export let x;\n',
+      'src/tdz_uninit_let_entry.mjs': 'export { x, r } from "./tdz_uninit_let.mjs";\n',
+      'src/tdz_class.mjs': 'await 0; function read() { return C; } export const r = read(); export class C {}\n',
+      'src/tdz_class_entry.mjs': 'export { C, r } from "./tdz_class.mjs";\n',
+      // 4. `export let` read in hoisted fn AND mutated later (previously deopted hoist, losing live binding)
+      'src/live_fn_dep.mjs': [
+        'await 0;',
+        'const marker = 1;',
+        'export function get() { return x + marker; }',
+        'export let x = 10;',
+        'export function bump() { x += 5; }',
+      ].join('\n') + '\n',
+      'src/live_fn_entry.mjs': 'export { x, get, bump } from "./live_fn_dep.mjs";\n',
+    });
+
+    // Native Node.js ESM reference
+    const nat1 = await withTimeout(import(pathToFileURL(path.join(dir, 'src/tla_entry.mjs')).href), 3000, 'native TLA gate');
+    assert.equal(nat1.out, 42);
+    const nat2 = await import(pathToFileURL(path.join(dir, 'src/live_entry.mjs')).href);
+    assert.equal(nat2.x, undefined);
+    assert.equal(nat2.y, 1);
+    assert.equal(nat2.z, undefined);
+    assert.equal(nat2.C.name, 'C');
+    const origC = nat2.C;
+    nat2.update();
+    assert.equal(nat2.x, 42);
+    assert.equal(nat2.z, 99);
+    assert.equal(nat2.C.name, 'Replacement');
+    assert.equal(origC.self(), origC);
+    await assert.rejects(() => import(pathToFileURL(path.join(dir, 'src/tdz_uninit_let_entry.mjs')).href), ReferenceError);
+    await assert.rejects(() => import(pathToFileURL(path.join(dir, 'src/tdz_class_entry.mjs')).href), ReferenceError);
+    const nat4 = await import(pathToFileURL(path.join(dir, 'src/live_fn_entry.mjs')).href);
+    assert.equal(nat4.x, 10);
+    assert.equal(nat4.get(), 11);
+    nat4.bump();
+    assert.equal(nat4.x, 15);
+    assert.equal(nat4.get(), 16);
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        // 1. Static TLA gate
+        {
+          const outDir = path.join(dir, `out-tla-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tla_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `TLA gate ${tag}`);
+          assert.equal(mod.out, 42, `TLA gate failed (${tag})`);
+        }
+        // 2. Uninitialized let + class live re-export
+        {
+          const outDir = path.join(dir, `out-live-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/live_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `live re-export ${tag}`);
+          assert.equal(mod.x, undefined, `x init (${tag})`);
+          assert.equal(mod.y, 1, `y init (${tag})`);
+          assert.equal(mod.z, undefined, `z init (${tag})`);
+          assert.equal(mod.C.name, 'C', `C.name init (${tag})`);
+          const c0 = mod.C;
+          mod.update();
+          assert.equal(mod.x, 42, `x live binding (${tag})`);
+          assert.equal(mod.z, 99, `z live binding (${tag})`);
+          assert.equal(mod.C.name, 'Replacement', `C live binding (${tag})`);
+          assert.equal(c0.self(), c0, `C internal self binding (${tag})`);
+        }
+        // 3. TDZ on uninitialized let & class
+        {
+          const outDir = path.join(dir, `out-tdz-let-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tdz_uninit_let_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: false, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          await assert.rejects(() => withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `tdz let ${tag}`), ReferenceError);
+        }
+        {
+          const outDir = path.join(dir, `out-tdz-cls-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/tdz_class_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: false, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          await assert.rejects(() => withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `tdz class ${tag}`), ReferenceError);
+        }
+        // 4. `let` read by hoisted fn + earlier stmt still keeps live binding
+        {
+          const outDir = path.join(dir, `out-live-fn-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/live_fn_entry.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryChunk = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryChunk.fileName)).href), 3000, `live fn ${tag}`);
+          assert.equal(mod.x, 10, `live_fn init (${tag})`);
+          assert.equal(mod.get(), 11, `live_fn get init (${tag})`);
+          mod.bump();
+          assert.equal(mod.x, 15, `live_fn bump (${tag})`);
+          assert.equal(mod.get(), 16, `live_fn get bump (${tag})`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
