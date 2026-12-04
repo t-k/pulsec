@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Standard ESM Dynamic Import Semantics (`splitting: false`)**:
   - Replaced completion-flag lazy wrappers with Promise-cached wrappers (`__lazy_p_mK`) that deduplicate concurrent `Promise.all([import(), import()])` calls and memoize evaluation rejections per ECMA-262.
-  - Added cycle-safe lazy evaluation (`__lazy_started_mK` + pre-bound live-getter namespace) to prevent stack overflows and deadlocks on cyclic lazy module graphs.
+  - Added Tarjan SCC analysis (`compute_lazy_scc`) over lazy module subgraphs: cross-SCC (acyclic DAG) edges unconditionally `await __load_mDep()` so concurrent importers wait for shared async/TLA dependencies and propagate rejections, while intra-SCC cyclic edges use cycle-safe guards (`__lazy_started_mDep`) with pre-bound live-getter namespaces to prevent stack overflows and deadlocks.
   - Upgraded Module Namespace Objects to null-prototype sealed objects (`Object.seal(Object.defineProperties(Object.create(null), ...))`).
   - Explicitly reject external static `import` statements inside lazily loaded modules when `splitting: false` (requiring `splitting: true` to preserve lazy evaluation).
 - **Conditional Exports Separation**: `resolver_resolve` now separates `import` (`import`/`module`/`default`/`node`/`browser`) and `require` (`require`/`node`/`default`) condition sets and `main`/`module` precedence for dual packages.

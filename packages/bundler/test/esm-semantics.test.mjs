@@ -309,3 +309,59 @@ test('ESM semantics P0: cyclic lazy modules with splitting:false resolve without
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 9. P0: Concurrent import() of distinct lazy modules sharing an async TLA dep (SCC-safe)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: concurrent Promise.all([import(a), import(b)]) waits for shared async TLA dep and propagates failure', async () => {
+  const dir = makeTmpDir('pulsec-esm-lazy-tla-race-');
+  try {
+    writeFiles(dir, {
+      'src/shared.js': `
+        globalThis.__sharedCount++;
+        await new Promise((r) => setTimeout(r, 20));
+        export const value = 42;
+      `,
+      'src/a.js': `import { value } from './shared.js'; export const a = value;`,
+      'src/b.js': `import { value } from './shared.js'; export const b = value;`,
+      'src/bad-shared.js': `
+        globalThis.__badCount++;
+        await new Promise((r) => setTimeout(r, 10));
+        throw new Error('shared-boom');
+        export const never = 0;
+      `,
+      'src/fa.js': `import { never } from './bad-shared.js'; export const fa = never;`,
+      'src/fb.js': `import { never } from './bad-shared.js'; export const fb = never;`,
+      'src/entry.js': `
+        export const loadBoth = () => Promise.all([import('./a.js'), import('./b.js')]);
+        export const loadBothFail = () => Promise.allSettled([import('./fa.js'), import('./fb.js')]);
+      `,
+    });
+
+    const res = bundle({
+      entry: 'src/entry.js',
+      cwd: dir,
+      format: 'iife',
+      globalName: 'TlaRace',
+      splitting: false,
+      treeshake: true,
+    });
+    const ctx = vm.createContext({ __sharedCount: 0, __badCount: 0, Promise, setTimeout, Object, Symbol, Error });
+    ctx.globalThis = ctx;
+    vm.runInContext(res.chunks[0].code, ctx);
+
+    const [modA, modB] = await ctx.TlaRace.loadBoth();
+    assert.equal(ctx.__sharedCount, 1);
+    assert.equal(modA.a, 42);
+    assert.equal(modB.b, 42);
+
+    const settled = await ctx.TlaRace.loadBothFail();
+    assert.equal(ctx.__badCount, 1);
+    assert.equal(settled[0].status, 'rejected');
+    assert.equal(settled[1].status, 'rejected');
+    assert.match(String(settled[0].reason), /shared-boom/);
+    assert.match(String(settled[1].reason), /shared-boom/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

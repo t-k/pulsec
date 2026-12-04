@@ -1659,6 +1659,74 @@ static const char *find_mod_export_name_for_decl(const bnd_mod_t *m, int32_t dec
   return NULL;
 }
 
+/* Tarjan SCC over lazy modules' static dependency edges (O(V+E)).
+ * Separates acyclic cross-SCC edges (unconditional `await __load_mDep()` so concurrent importers
+ * and rejections synchronize cleanly) from true cyclic intra-SCC edges (`if (!__lazy_started_mDep)`). */
+typedef struct {
+  const bnd_graph_t *g;
+  const uint8_t *lazy_mods;
+  int32_t *index;
+  int32_t *lowlink;
+  uint8_t *on_stack;
+  uint32_t *stack;
+  uint32_t sp;
+  int32_t cur_index;
+  int32_t *scc_id;
+  int32_t scc_count;
+} tarjan_ctx_t;
+
+static void tarjan_dfs(tarjan_ctx_t *t, uint32_t v) {
+  t->index[v] = t->cur_index;
+  t->lowlink[v] = t->cur_index;
+  t->cur_index++;
+  t->stack[t->sp++] = v;
+  t->on_stack[v] = 1U;
+
+  const bnd_mod_t *m = &t->g->mods[v];
+  for (uint32_t r = 0; r < m->req_count; r++) {
+    const bnd_req_t *rq = &m->reqs[r];
+    if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
+    uint32_t w = (uint32_t)rq->target_mod;
+    if (!t->lazy_mods[w]) continue;
+    if (t->index[w] < 0) {
+      tarjan_dfs(t, w);
+      if (t->lowlink[w] < t->lowlink[v]) t->lowlink[v] = t->lowlink[w];
+    } else if (t->on_stack[w]) {
+      if (t->index[w] < t->lowlink[v]) t->lowlink[v] = t->index[w];
+    }
+  }
+
+  if (t->lowlink[v] == t->index[v]) {
+    int32_t cid = t->scc_count++;
+    for (;;) {
+      uint32_t w = t->stack[--t->sp];
+      t->on_stack[w] = 0U;
+      t->scc_id[w] = cid;
+      if (w == v) break;
+    }
+  }
+}
+
+static int32_t *compute_lazy_scc(const bnd_graph_t *g, const uint8_t *lazy_mods) {
+  uint32_t n = g->mod_count ? g->mod_count : 1U;
+  int32_t *index = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  int32_t *lowlink = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  uint8_t *on_stack = (uint8_t *)calloc(n, 1U);
+  uint32_t *stack = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+  int32_t *scc_id = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+  if (!index || !lowlink || !on_stack || !stack || !scc_id) {
+    free(index); free(lowlink); free(on_stack); free(stack); free(scc_id);
+    return NULL;
+  }
+  for (uint32_t i = 0; i < n; i++) { index[i] = -1; lowlink[i] = -1; scc_id[i] = -1; }
+  tarjan_ctx_t t = { g, lazy_mods, index, lowlink, on_stack, stack, 0, 0, scc_id, 0 };
+  for (uint32_t v = 0; v < g->mod_count; v++) {
+    if (lazy_mods[v] && index[v] < 0) tarjan_dfs(&t, v);
+  }
+  free(index); free(lowlink); free(on_stack); free(stack);
+  return scc_id;
+}
+
 static void emit_lazy_ns_object(tmt_min_buf_t *buf, bnd_graph_t *g, uint32_t mid, const uint8_t *lazy_mods) {
   bnd_mod_t *em = &g->mods[mid];
   if (em->is_cjs) {
@@ -2384,13 +2452,27 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
 
-    /* Emit per-module lazy Promise-cached wrappers when !splitting (ECMA-262 ESM semantics):
-     * - `__lazy_started_mK = 1` + `await Promise.resolve()` breaks cyclic re-entry (no RangeError / deadlock!)
-     * - `__lazy_ns_mK` is initialized with live getters before awaiting deps so cyclic live bindings work
-     * - In-flight Promise `__lazy_p_mK` is shared across concurrent `Promise.all([import(), import()])` calls
-     * - Evaluation rejection is memoized in `__lazy_p_mK` (never re-executes a failed module!)
-     * - Null-prototype sealed Module Namespace Object matches standard ESM semantics */
+    /* Emit per-module lazy Promise-cached wrappers when !splitting (ECMA-262 ESM + Tarjan SCC):
+     * - Cross-SCC (acyclic DAG) edges unconditionally `await __load_mDep()`, ensuring concurrent
+     *   `Promise.all([import('./a'), import('./b')])` wait for shared async/TLA deps and propagate errors.
+     * - Intra-SCC (true cyclic) edges guard with `if (!__lazy_started_mDep)` + `await Promise.resolve()`
+     *   to prevent RangeError stack overflows and deadlocks while preserving cyclic live bindings. */
     if (!splitting) {
+      bool has_any_lazy = false;
+      for (uint32_t i = 0; i < cp->mod_count; i++) {
+        if (lazy_mods[cp->mods[i]]) { has_any_lazy = true; break; }
+      }
+      int32_t *lazy_scc = has_any_lazy ? compute_lazy_scc(&g, lazy_mods) : NULL;
+      if (has_any_lazy && !lazy_scc) {
+        free(sm_lines);
+        tmt_min_buf_free(&buf);
+        free(dyn_targets); free(lazy_mods);
+        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
+        free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
+        tmt_bnd_result_free(out);
+        out->error_message = bnd_strdup("Out of memory computing lazy module SCC");
+        return false;
+      }
       for (uint32_t i = 0; i < cp->mod_count; i++) {
         uint32_t lm = cp->mods[i];
         if (!lazy_mods[lm]) continue;
@@ -2410,14 +2492,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           buf_cstr(&buf, ";\n");
           SM_SYNC_LINES(-1, 0);
         }
-        /* Await direct static lazy dependencies not already on the active evaluation stack (cycle-safe!) */
+        /* Await direct static lazy dependencies: unconditional for cross-SCC (DAG), cycle-guarded for intra-SCC */
         for (uint32_t r = 0; r < m->req_count; r++) {
           bnd_req_t *rq = &m->reqs[r];
           if (rq->kind != BND_REQ_DYNAMIC_IMPORT && rq->target_mod >= 0 &&
               lazy_mods[rq->target_mod] && (uint32_t)rq->target_mod != lm) {
+            bool same_scc = (lazy_scc && lazy_scc[lm] >= 0 && lazy_scc[lm] == lazy_scc[rq->target_mod]);
             char dep_call[128];
-            int dl = snprintf(dep_call, sizeof(dep_call),
-              "    if (!__lazy_started_m%d) await __load_m%d();\n", rq->target_mod, rq->target_mod);
+            int dl = same_scc
+              ? snprintf(dep_call, sizeof(dep_call), "    if (!__lazy_started_m%d) await __load_m%d();\n", rq->target_mod, rq->target_mod)
+              : snprintf(dep_call, sizeof(dep_call), "    await __load_m%d();\n", rq->target_mod);
             if (dl > 0 && (size_t)dl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dl);
           }
         }
@@ -2452,6 +2536,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
         SM_SYNC_LINES(-1, 0);
       }
+      free(lazy_scc);
     }
 
     /* Entry / Shared Chunk Exports (including `export * from` forwarded names! Astra P1 + P0 buf_cstr) */
