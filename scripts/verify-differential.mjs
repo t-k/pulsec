@@ -2,29 +2,36 @@
 /**
  * Differential verification & automatic delta-minimization harness for @pulsec/bundler & @pulsec/minifier.
  *
- * Architecture:
- *   1. Seeded structured program/module-graph generator (ESM graphs, live bindings, re-exports,
- *      Scope Hoisting collisions, shorthand objects, Tree Shaking pure/impure classes, lazy dynamic
- *      imports, cycles, exceptions, and Terser/Test262-style JS syntax edge cases).
- *   2. Reference oracle: executes the unbundled/unminified code directly in Node.js native ESM.
- *   3. Candidate execution: bundles with @pulsec/bundler (unminified + minified) and minifies with
- *      @pulsec/minifier, executing each output in Node.js and comparing:
- *      - return value (deep structural equality)
- *      - side-effect evaluation trace (exact order)
- *      - thrown error type and message
- *   4. Automatic ddmin delta-minimizer: shrinks any failing multi-file or single-file case to a
- *      minimal reproducer for immediate root-cause analysis and regression test extraction.
+ * Features:
+ *   1. Seeded structured program/module-graph generator:
+ *      - ESM graphs: DAGs, diamonds, sync lazy evaluation order (`C -> A -> B -> Root`),
+ *        cyclic lazy SCCs (both entry orders & failure propagation), barrel re-exports,
+ *        namespace imports, live bindings, Scope Hoisting collisions, shorthand objects,
+ *        and Tree Shaking pure/impure classes.
+ *      - Minifier grammar generator: ASI, dead branches with hoisted vars, single-use const,
+ *        try/catch/finally, labeled switch/loops, regex vs div, and strict JS values (`NaN`,
+ *        `-0`, `undefined`, `Infinity`, `BigInt`).
+ *   2. Strict value comparison (`canonicalizeValue` / `deepEqualStrict`): distinguishes `NaN`,
+ *      `-0` vs `+0` (`Object.is`), `undefined`, `Infinity`, `-Infinity`, `BigInt`, and Error types.
+ *   3. Timeout-protected subprocess execution (`--timeout-ms 5000`, `SIGKILL`): prevents async
+ *      deadlocks or infinite loops from hanging the test harness.
+ *   4. Automatic ddmin delta-minimizer for BOTH Minifier (line-level) AND Bundler (multi-file
+ *      + per-file line-level minimization).
  *
  * Usage:
- *   node scripts/verify-differential.mjs [--bundler-cases 30] [--minifier-cases 50] [--seed 42]
+ *   node scripts/verify-differential.mjs [--bundler-cases 30] [--minifier-cases 50] [--seed 42] [--timeout-ms 5000]
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { bundle } from '../packages/bundler/src/index.mjs';
 import { minify } from '../packages/minifier/src/index.mjs';
+
+const execFileAsync = promisify(execFile);
 
 /* Deterministic Mulberry32 PRNG */
 export function createRng(seed) {
@@ -47,6 +54,40 @@ function randInt(rng, min, max) {
 }
 
 /* -------------------------------------------------------------------------
+ * Strict Value Canonicalization (distinguishes NaN, -0, +0, undefined, Infinity, BigInt)
+ * ------------------------------------------------------------------------- */
+export function canonicalizeValue(v) {
+  if (v === undefined) return { $t: 'undef' };
+  if (v === null) return null;
+  if (typeof v === 'number') {
+    if (Number.isNaN(v)) return { $t: 'NaN' };
+    if (Object.is(v, -0)) return { $t: '-0' };
+    if (v === Infinity) return { $t: '+Inf' };
+    if (v === -Infinity) return { $t: '-Inf' };
+    return v;
+  }
+  if (typeof v === 'bigint') return { $t: 'bigint', v: v.toString() };
+  if (typeof v === 'symbol') return { $t: 'sym', v: String(v) };
+  if (typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) {
+      out[i] = (i in v) ? canonicalizeValue(v[i]) : { $t: 'hole' };
+    }
+    return out;
+  }
+  const obj = {};
+  for (const k of Object.keys(v).sort()) {
+    obj[k] = canonicalizeValue(v[k]);
+  }
+  return obj;
+}
+
+export function deepEqualStrict(a, b) {
+  return JSON.stringify(canonicalizeValue(a)) === JSON.stringify(canonicalizeValue(b));
+}
+
+/* -------------------------------------------------------------------------
  * 1. Bundler Module-Graph Generator
  * ------------------------------------------------------------------------- */
 export function generateBundlerCase(seed) {
@@ -57,14 +98,12 @@ export function generateBundlerCase(seed) {
     'src/trace.mjs': `export const log = [];\nexport function record(tag) { log.push(tag); return log.length; }\n`,
   };
 
-  // Shared colliding identifier names to stress Scope Hoisting & shorthand expansion
   const collidingNames = ['val', 'count', 'compute', 'state', 'item'];
 
   for (let i = 0; i < modCount; i++) {
     const lines = [];
     lines.push(`import { record } from './trace.mjs';`);
     const deps = [];
-    // Static DAG edges to higher-indexed modules (guarantees acyclic static core)
     for (let j = i + 1; j < modCount; j++) {
       if (rng() < 0.55) deps.push(j);
     }
@@ -81,14 +120,12 @@ export function generateBundlerCase(seed) {
 
     lines.push(`record('eval:m${i}');`);
 
-    // Colliding local variable + shorthand object
     const cname = pick(rng, collidingNames);
     const initVal = randInt(rng, 1, 25);
     lines.push(`export let val = ${initVal};`);
     lines.push(`const ${cname === 'val' ? 'localTag' : cname} = 'm${i}';`);
     lines.push(`export function bump(delta) { val += delta; record('bump:m${i}:' + val); return val; }`);
 
-    // Optionally add dead pure code and side-effectful class (Tree Shaking differential test)
     if (rng() < 0.45) {
       lines.push(`const unusedPure_${i} = /*#__PURE__*/ (() => 123)();`);
       if (rng() < 0.5) {
@@ -98,14 +135,12 @@ export function generateBundlerCase(seed) {
       }
     }
 
-    // Export default expression or function
     if (rng() < 0.5) {
       lines.push(`export default function defFn_${i}(x) { return { val, tag: ${cname === 'val' ? 'localTag' : cname}, x }; }`);
     } else {
       lines.push(`export default ${initVal * 2};`);
     }
 
-    // Export aggregator combining dependencies
     const parts = [`val`];
     for (let dIdx = 0; dIdx < deps.length; dIdx++) {
       const d = deps[dIdx];
@@ -120,14 +155,13 @@ export function generateBundlerCase(seed) {
     files[`src/m${i}.mjs`] = lines.join('\n') + '\n';
   }
 
-  // Barrel re-export module
   files['src/barrel.mjs'] = [
     `export * from './m0.mjs';`,
     `export { calc_0 as runZero } from './m0.mjs';`,
   ].join('\n') + '\n';
 
-  // Optional lazy dynamic-import module (sometimes cyclic, both entry orders, sometimes throwing)
-  const lazyMode = randInt(rng, 0, 3);
+  // Lazy mode: 0=none, 1=cyclic ok (a first), 2=cyclic throwing, 3=cyclic ok (b first), 4=sync non-TLA DAG (C->A->B->Root)
+  const lazyMode = randInt(rng, 0, 4);
   if (lazyMode === 1) {
     files['src/lazy_a.mjs'] = [
       `import { record } from './trace.mjs';`,
@@ -158,7 +192,6 @@ export function generateBundlerCase(seed) {
       `export function readLa() { return la; }`,
     ].join('\n') + '\n';
   } else if (lazyMode === 3) {
-    // Reverse entry-point order: b imports a (where a = 1 and b = a + 1), starting from b!
     files['src/lazy_a.mjs'] = [
       `import { record } from './trace.mjs';`,
       `import { lb } from './lazy_b.mjs';`,
@@ -172,9 +205,14 @@ export function generateBundlerCase(seed) {
       `record('lazy:b');`,
       `export const lb = la + 1;`,
     ].join('\n') + '\n';
+  } else if (lazyMode === 4) {
+    // Non-TLA sync lazy DAG: Root -> A, B; A -> C (must evaluate strictly C -> A -> B -> Root!)
+    files['src/lazy_c.mjs'] = `import { record } from './trace.mjs';\nrecord('sync:C');\nexport const c = 'C';\n`;
+    files['src/lazy_a.mjs'] = `import { record } from './trace.mjs';\nimport { c } from './lazy_c.mjs';\nrecord('sync:A');\nexport const a = c + 'A';\n`;
+    files['src/lazy_b.mjs'] = `import { record } from './trace.mjs';\nrecord('sync:B');\nexport const b = 'B';\n`;
+    files['src/lazy_root.mjs'] = `import { record } from './trace.mjs';\nimport { a } from './lazy_a.mjs';\nimport { b } from './lazy_b.mjs';\nrecord('sync:Root');\nexport const root = a + b;\n`;
   }
 
-  // Entry module
   const entryLines = [
     `import { log, record } from './trace.mjs';`,
     `import { runZero, val as zeroVal, bump as zeroBump } from './barrel.mjs';`,
@@ -195,6 +233,9 @@ export function generateBundlerCase(seed) {
     entryLines.push(`  const b = await import('./lazy_b.mjs');`);
     entryLines.push(`  const a = await import('./lazy_a.mjs');`);
     entryLines.push(`  lazyOut = [a.la, b.lb, a.readLb()];`);
+  } else if (lazyMode === 4) {
+    entryLines.push(`  const r = await import('./lazy_root.mjs');`);
+    entryLines.push(`  lazyOut = r.root;`);
   }
   entryLines.push(`  return { before, after: zeroVal, total, lazyOut, trace: [...log] };`);
   entryLines.push(`}`);
@@ -203,8 +244,36 @@ export function generateBundlerCase(seed) {
   return { seed, files, entry: 'src/entry.mjs' };
 }
 
-/* Execute an ESM module graph in Node.js native ESM (fresh directory = fresh module cache) */
-async function executeEsmEntry(files, entryRel) {
+/* Execute an ESM module graph in an isolated Node.js subprocess with hard timeout (prevents deadlock hangs) */
+const SUBPROCESS_RUNNER = `
+import { pathToFileURL } from 'node:url';
+function canon(v) {
+  if (v === undefined) return { $t: 'undef' };
+  if (v === null) return null;
+  if (typeof v === 'number') {
+    if (Number.isNaN(v)) return { $t: 'NaN' };
+    if (Object.is(v, -0)) return { $t: '-0' };
+    if (v === Infinity) return { $t: '+Inf' };
+    if (v === -Infinity) return { $t: '-Inf' };
+    return v;
+  }
+  if (typeof v === 'bigint') return { $t: 'bigint', v: v.toString() };
+  if (typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map((x, i) => (i in v ? canon(x) : { $t: 'hole' }));
+  const o = {};
+  for (const k of Object.keys(v).sort()) o[k] = canon(v[k]);
+  return o;
+}
+try {
+  const mod = await import(pathToFileURL(process.argv[2]).href);
+  const value = await mod.run();
+  process.stdout.write(JSON.stringify({ ok: true, value: canon(value) }));
+} catch (err) {
+  process.stdout.write(JSON.stringify({ ok: false, errorName: err?.name || 'Error', errorMessage: err?.message || String(err) }));
+}
+`;
+
+export async function executeEsmEntry(files, entryRel, timeoutMs = 5000) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-diff-run-'));
   try {
     for (const [rel, content] of Object.entries(files)) {
@@ -212,19 +281,27 @@ async function executeEsmEntry(files, entryRel) {
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, content, 'utf8');
     }
-    const url = pathToFileURL(path.join(dir, entryRel)).href;
-    const mod = await import(url);
-    const value = await mod.run();
-    return { ok: true, value };
+    const runnerPath = path.join(dir, '__diff_runner__.mjs');
+    fs.writeFileSync(runnerPath, SUBPROCESS_RUNNER, 'utf8');
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [runnerPath, path.join(dir, entryRel)],
+      { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 }
+    );
+    return JSON.parse(stdout);
   } catch (err) {
+    if (err && (err.killed || err.signal === 'SIGKILL' || err.code === 'ETIMEDOUT')) {
+      return { ok: false, errorName: 'TimeoutError', errorMessage: `Timed out after ${timeoutMs}ms (possible async deadlock or infinite loop)` };
+    }
     return { ok: false, errorName: err?.name || 'Error', errorMessage: err?.message || String(err) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-export async function checkBundlerCase(testCase) {
-  const ref = await executeEsmEntry(testCase.files, testCase.entry);
+export async function checkBundlerCase(testCase, opts = {}) {
+  const timeoutMs = opts.timeoutMs || 5000;
+  const ref = await executeEsmEntry(testCase.files, testCase.entry, timeoutMs);
   for (const minifyOpt of [false, true]) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-diff-bnd-'));
     try {
@@ -254,7 +331,8 @@ export async function checkBundlerCase(testCase) {
       }
       const cand = await executeEsmEntry(
         { 'package.json': JSON.stringify({ type: 'module' }), 'bundle.mjs': res.chunks[0].code },
-        'bundle.mjs'
+        'bundle.mjs',
+        timeoutMs
       );
       if (JSON.stringify(ref) !== JSON.stringify(cand)) {
         return {
@@ -273,46 +351,41 @@ export async function checkBundlerCase(testCase) {
 }
 
 /* -------------------------------------------------------------------------
- * 2. Minifier Expression / Control-Flow Generator
+ * 2. Minifier Expression / Control-Flow Generator (with strict JS edge values)
  * ------------------------------------------------------------------------- */
 export function generateMinifierCase(seed) {
   const rng = createRng(seed);
   const stmts = [
     `const trace = [];`,
-    `function tick(tag, v) { trace.push(tag + ':' + v); return v; }`,
+    `function tick(tag, v) { trace.push([tag, v]); return v; }`,
   ];
 
   const count = randInt(rng, 4, 10);
   for (let i = 0; i < count; i++) {
-    const kind = randInt(rng, 0, 7);
+    const kind = randInt(rng, 0, 8);
     if (kind === 0) {
-      // Dead branch elimination with hoisted var
       const cond = rng() < 0.5 ? 'false' : 'true';
       stmts.push(`if (${cond}) { var h_${i} = tick('br_${i}', ${i}); } else { tick('el_${i}', ${i}); }`);
-      stmts.push(`trace.push('h_${i}:' + typeof h_${i});`);
+      stmts.push(`trace.push(['h_${i}', typeof h_${i}, h_${i}]);`);
     } else if (kind === 1) {
-      // Single-use const inlining & side-effect order
       stmts.push(`function f_${i}(a, b) { const sum = tick('s_${i}', a) + tick('t_${i}', b); return sum; }`);
-      stmts.push(`trace.push('f_${i}:' + f_${i}(${randInt(rng, 1, 9)}, ${randInt(rng, 1, 9)}));`);
+      stmts.push(`trace.push(['f_${i}', f_${i}(${randInt(rng, 1, 9)}, ${randInt(rng, 1, 9)})]);`);
     } else if (kind === 2) {
-      // ASI & return/postfix boundaries
       stmts.push(`function asi_${i}(x) { let y = x; y\n++x; return\n y; }`);
-      stmts.push(`trace.push('asi_${i}:' + asi_${i}(${i}));`);
+      stmts.push(`trace.push(['asi_${i}', asi_${i}(${i})]);`);
     } else if (kind === 3) {
-      // Shorthand object + shadowing + destructuring
-      stmts.push(`{ const k = ${i + 1}; const obj = { k, nested: { k } }; const { k: kk } = obj; trace.push('sh_${i}:' + kk); }`);
+      stmts.push(`{ const k = ${i + 1}; const obj = { k, nested: { k } }; const { k: kk } = obj; trace.push(['sh_${i}', kk]); }`);
     } else if (kind === 4) {
-      // Compound assignment & numeric literals
-      stmts.push(`let acc_${i} = 1000; acc_${i} = acc_${i} + ${randInt(rng, 1, 50)}; trace.push('c_${i}:' + acc_${i});`);
+      stmts.push(`let acc_${i} = 1000; acc_${i} = acc_${i} + ${randInt(rng, 1, 50)}; trace.push(['c_${i}', acc_${i}]);`);
     } else if (kind === 5) {
-      // try / catch / finally + typeof undeclared + delete undefined
-      stmts.push(`try { if (${rng() < 0.5 ? 'true' : 'false'}) throw new TypeError('e${i}'); trace.push('ok_${i}'); } catch (err) { trace.push(err.name + ':' + err.message); } finally { trace.push('fin_${i}:' + (typeof neverDeclared_${i})); }`);
+      stmts.push(`try { if (${rng() < 0.5 ? 'true' : 'false'}) throw new TypeError('e${i}'); trace.push(['ok_${i}', undefined]); } catch (err) { trace.push([err.name, err.message]); } finally { trace.push(['fin_${i}', typeof neverDeclared_${i}]); }`);
     } else if (kind === 6) {
-      // Switch + labeled loop + continue/break
-      stmts.push(`outer_${i}: for (let k = 0; k < 3; k++) { switch (k) { case 1: continue outer_${i}; default: trace.push('sw_${i}:' + k); } }`);
+      stmts.push(`outer_${i}: for (let k = 0; k < 3; k++) { switch (k) { case 1: continue outer_${i}; default: trace.push(['sw_${i}', k]); } }`);
+    } else if (kind === 7) {
+      stmts.push(`const ok_${i} = true && !false && (undefined === void 0) && (/ab+c/.test('abbc')) && (10 / 2 === 5); trace.push(['b_${i}', ok_${i}]);`);
     } else {
-      // Boolean/undefined shortening & regex vs division
-      stmts.push(`const ok_${i} = true && !false && (undefined === void 0) && (/ab+c/.test('abbc')) && (10 / 2 === 5); trace.push('b_${i}:' + ok_${i});`);
+      // Strict edge values: -0, +0, NaN, Infinity, -Infinity, undefined, BigInt
+      stmts.push(`trace.push(['edge_${i}', -0, +0, 0 / 0, 1 / 0, -1 / 0, void 0, ${i}n]);`);
     }
   }
   stmts.push(`trace;`);
@@ -322,7 +395,7 @@ export function generateMinifierCase(seed) {
 function runScriptInVm(code) {
   try {
     const val = vm.runInNewContext(code, {}, { timeout: 2000 });
-    return { ok: true, value: Array.isArray(val) ? Array.from(val) : val };
+    return { ok: true, value: canonicalizeValue(val) };
   } catch (err) {
     return { ok: false, errorName: err?.name || 'Error', errorMessage: err?.message || String(err) };
   }
@@ -336,14 +409,14 @@ export function checkMinifierCase(testCase) {
     identifiers: true,
   });
   const cand = runScriptInVm(min.code);
-  if (JSON.stringify(ref) !== JSON.stringify(cand)) {
+  if (!deepEqualStrict(ref, cand)) {
     return { passed: false, ref, cand, minifiedCode: min.code };
   }
   return { passed: true };
 }
 
 /* -------------------------------------------------------------------------
- * 3. Automatic Delta-Minimizer (ddmin over lines/statements)
+ * 3. Automatic Delta-Minimizers (ddmin for single-file AND multi-file bundler cases)
  * ------------------------------------------------------------------------- */
 export async function deltaMinimizeLines(lines, isStillFailing) {
   let current = [...lines];
@@ -369,6 +442,35 @@ export async function deltaMinimizeLines(lines, isStillFailing) {
   return current;
 }
 
+/**
+ * Multi-file ddmin delta-minimizer for Bundler failures:
+ * 1. Drops unnecessary non-entry files first.
+ * 2. Minimizes lines within each remaining file.
+ */
+export async function deltaMinimizeBundlerCase(testCase, isStillFailing) {
+  let files = { ...testCase.files };
+  // Phase 1: Drop removable files (keep package.json and entry)
+  for (const rel of Object.keys(files)) {
+    if (rel === 'package.json' || rel === testCase.entry) continue;
+    const candidate = { ...files };
+    delete candidate[rel];
+    if (await isStillFailing({ ...testCase, files: candidate })) {
+      files = candidate;
+    }
+  }
+  // Phase 2: Minimize lines inside each remaining source file
+  for (const rel of Object.keys(files)) {
+    if (rel === 'package.json') continue;
+    const lines = files[rel].trimEnd().split('\n');
+    const minimized = await deltaMinimizeLines(lines, async (candLines) => {
+      const candidate = { ...files, [rel]: candLines.join('\n') + '\n' };
+      return isStillFailing({ ...testCase, files: candidate });
+    });
+    files[rel] = minimized.join('\n') + '\n';
+  }
+  return { ...testCase, files };
+}
+
 /* -------------------------------------------------------------------------
  * CLI Runner
  * ------------------------------------------------------------------------- */
@@ -377,22 +479,29 @@ async function main() {
   let bundlerCases = 25;
   let minifierCases = 40;
   let baseSeed = 1337;
+  let timeoutMs = 5000;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--bundler-cases') bundlerCases = Number(args[++i]);
     else if (args[i] === '--minifier-cases') minifierCases = Number(args[++i]);
     else if (args[i] === '--seed') baseSeed = Number(args[++i]);
+    else if (args[i] === '--timeout-ms') timeoutMs = Number(args[++i]);
   }
 
   let failures = 0;
 
   for (let i = 0; i < bundlerCases; i++) {
     const tc = generateBundlerCase(baseSeed + i);
-    const res = await checkBundlerCase(tc);
+    const res = await checkBundlerCase(tc, { timeoutMs });
     if (!res.passed) {
       failures++;
+      const minCase = await deltaMinimizeBundlerCase(tc, async (cand) => {
+        const c = await checkBundlerCase(cand, { timeoutMs });
+        return !c.passed;
+      });
       console.error(`[BUNDLER MISMATCH] seed=${tc.seed} minify=${res.minify}`);
       console.error('  ref :', JSON.stringify(res.ref));
       console.error('  cand:', JSON.stringify(res.cand));
+      console.error('  minimized files:', JSON.stringify(minCase.files, null, 2));
       break;
     }
   }
@@ -417,7 +526,7 @@ async function main() {
   if (failures > 0) {
     process.exit(1);
   }
-  console.log(`Differential verification PASSED: ${bundlerCases} bundler graphs (unminified+minified) + ${minifierCases} minifier programs (seed=${baseSeed})`);
+  console.log(`Differential verification PASSED: ${bundlerCases} bundler graphs (subprocess+timeout, unminified+minified) + ${minifierCases} minifier programs (seed=${baseSeed})`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

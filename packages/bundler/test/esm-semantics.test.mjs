@@ -702,3 +702,41 @@ test('ESM semantics Sol R2: splitting entry export* from shared chunk & aliased 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+/* -------------------------------------------------------------------------
+ * 14. P0: Synchronous non-TLA lazy module evaluation order matches Node.js ESM (`C -> A -> B -> Root`)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: non-TLA lazy DAG evaluates in strict synchronous DFS order (C -> A -> B -> Root)', async () => {
+  const dir = makeTmpDir('pulsec-esm-sync-dfs-order-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/trace.mjs': 'export const order = [];\n',
+      'src/c.mjs': 'import { order } from "./trace.mjs"; order.push("C"); export const c = 1;\n',
+      'src/a.mjs': 'import { order } from "./trace.mjs"; import { c } from "./c.mjs"; order.push("A"); export const a = c + 1;\n',
+      'src/b.mjs': 'import { order } from "./trace.mjs"; order.push("B"); export const b = 10;\n',
+      'src/root.mjs': 'import { order } from "./trace.mjs"; import { a } from "./a.mjs"; import { b } from "./b.mjs"; order.push("Root"); export const r = a + b;\n',
+      'src/entry.mjs': 'import { order } from "./trace.mjs"; export async function run() { const m = await import("./root.mjs"); return { r: m.r, order: [...order] }; }\n',
+    });
+
+    const nativeMod = await import(pathToFileURL(path.join(dir, 'src/entry.mjs')).href);
+    const expected = await nativeMod.run();
+    assert.deepEqual(expected, { r: 12, order: ['C', 'A', 'B', 'Root'] });
+
+    const res = bundle({
+      entry: 'src/entry.mjs',
+      cwd: dir,
+      format: 'esm',
+      splitting: false,
+      treeshake: true,
+    });
+    const outFile = path.join(dir, 'bundle.mjs');
+    fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+    const bundledMod = await import(pathToFileURL(outFile).href);
+    const actual = await bundledMod.run();
+    assert.deepEqual(actual, expected);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

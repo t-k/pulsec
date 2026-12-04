@@ -252,6 +252,12 @@ typedef struct {
 } bnd_ref_t;
 
 typedef struct {
+  const char *ename;
+  int32_t mod_id;
+  int32_t decl_idx;
+} bnd_ns_export_t;
+
+typedef struct {
   uint32_t emitted_line; /* 0-based line within m->emitted */
   uint32_t emitted_col;  /* 0-based UTF-16 column within m->emitted line */
   uint32_t orig_line;    /* 0-based line within m->js */
@@ -270,6 +276,7 @@ typedef struct {
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
+  bool has_tla;            /* top-level `await` outside functions/arrows/classes */
   bool side_effects;       /* from package.json sideEffects (default true) */
   bool eval_live;          /* module evaluation required (Stage 3) */
   bool any_live;           /* at least one stmt or eval is live */
@@ -303,6 +310,11 @@ typedef struct {
 
   /* All local/parameter and unbound global name hashes in this module (Astra Must Fix #3) */
   bnd_u64_set_t inner_and_global_names;
+
+  /* Cached transitive resolved exports table (built once per module, read-only in parallel Stage 5) */
+  bnd_ns_export_t *resolved_exports;
+  uint32_t resolved_export_count;
+  bool resolved_exports_ready;
 
   /* Emitted module bytes (populated in parallel in Stage 5) */
   tmt_min_buf_t emitted;

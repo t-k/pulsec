@@ -400,3 +400,65 @@ test('Source Map v3 Sol R1: multi-line import() patch preserves original line nu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+/* -------------------------------------------------------------------------
+ * 9. P2: TypeScript enum + parameter properties + TSX/JSX Source Map v3 verification
+ * ------------------------------------------------------------------------- */
+test('Source Map v3 P2: TypeScript enum, parameter properties, and TSX JSX preserve valid source mappings', () => {
+  const dir = makeTmpDir('pulsec-sm-ts-enum-jsx-');
+  try {
+    writeFiles(dir, {
+      'src/enums.ts': [
+        'export enum Color {',
+        '  Red = 1,',
+        '  Blue = 2,',
+        '}',
+        'export class Box {',
+        '  constructor(public readonly value: number) {}',
+        '  get() { return this.value + 7777; }',
+        '}',
+      ].join('\n') + '\n',
+      'src/view.tsx': [
+        'import { Color, Box } from "./enums";',
+        'export function render(h: any) {',
+        '  const b = new Box(Color.Blue);',
+        '  return <div data-id={b.get()}>hello</div>;',
+        '}',
+      ].join('\n') + '\n',
+    });
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/view.tsx',
+        cwd: dir,
+        format: 'esm',
+        sourcemap: true,
+        minify,
+      });
+      const sm = new SourceMap(JSON.parse(res.chunks[0].map));
+      const lines = res.chunks[0].code.split('\n');
+      let line7777 = -1, col7777 = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('7777');
+        if (ci >= 0) { line7777 = li; col7777 = ci; break; }
+      }
+      assert.ok(line7777 >= 0, `expected 7777 in bundle (minify=${minify})`);
+      const e7777 = sm.findEntry(line7777, col7777);
+      assert.ok(e7777 && e7777.originalSource, `missing mapping for 7777 (minify=${minify})`);
+      assert.ok(e7777.originalSource.endsWith('enums.ts'), `expected enums.ts, got ${e7777.originalSource}`);
+
+      let lineHello = -1, colHello = -1;
+      for (let li = 0; li < lines.length; li++) {
+        const ci = lines[li].indexOf('hello');
+        if (ci >= 0) { lineHello = li; colHello = ci; break; }
+      }
+      assert.ok(lineHello >= 0, `expected hello in bundle (minify=${minify})`);
+      const eHello = sm.findEntry(lineHello, colHello);
+      assert.ok(eHello && eHello.originalSource, `missing mapping for hello (minify=${minify})`);
+      assert.ok(eHello.originalSource.endsWith('view.tsx'), `expected view.tsx, got ${eHello.originalSource}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

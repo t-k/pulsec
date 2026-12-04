@@ -6,13 +6,25 @@ import {
   generateMinifierCase,
   checkMinifierCase,
   deltaMinimizeLines,
+  deltaMinimizeBundlerCase,
+  deepEqualStrict,
 } from '../../../scripts/verify-differential.mjs';
 
 describe('Differential verification & automatic delta-minimizer', () => {
-  it('25 seeded multi-module ESM graphs match Node.js native ESM (unminified & minified)', async () => {
+  it('deepEqualStrict distinguishes NaN, -0 vs +0, undefined, Infinity, and BigInt', () => {
+    assert.equal(deepEqualStrict(NaN, NaN), true);
+    assert.equal(deepEqualStrict(-0, +0), false);
+    assert.equal(deepEqualStrict(-0, -0), true);
+    assert.equal(deepEqualStrict(undefined, null), false);
+    assert.equal(deepEqualStrict(Infinity, -Infinity), false);
+    assert.equal(deepEqualStrict(42n, 42n), true);
+    assert.equal(deepEqualStrict(42n, 42), false);
+  });
+
+  it('25 seeded multi-module ESM graphs match Node.js native ESM (subprocess+timeout, unminified & minified)', async () => {
     for (let i = 0; i < 25; i++) {
       const tc = generateBundlerCase(2026 + i);
-      const res = await checkBundlerCase(tc);
+      const res = await checkBundlerCase(tc, { timeoutMs: 5000 });
       assert.equal(
         res.passed,
         true,
@@ -33,13 +45,12 @@ describe('Differential verification & automatic delta-minimizer', () => {
     }
   });
 
-  it('deltaMinimizeLines shrinks a multi-line failing input to its minimal reproducer', async () => {
+  it('deltaMinimizeLines & deltaMinimizeBundlerCase shrink failing inputs to minimal reproducers', async () => {
     const input = [
       'const a = 1;',
       'const b = 2;',
       'const trigger = 42;',
       'const c = 3;',
-      'const d = 4;',
       'const boom = trigger + 1;',
       'const e = 5;',
     ];
@@ -47,9 +58,23 @@ describe('Differential verification & automatic delta-minimizer', () => {
       const joined = lines.join('\n');
       return joined.includes('const trigger = 42;') && joined.includes('const boom = trigger + 1;');
     });
-    assert.deepEqual(minimized, [
-      'const trigger = 42;',
-      'const boom = trigger + 1;',
-    ]);
+    assert.deepEqual(minimized, ['const trigger = 42;', 'const boom = trigger + 1;']);
+
+    const bCase = {
+      seed: 1,
+      entry: 'src/entry.mjs',
+      files: {
+        'package.json': '{"type":"module"}',
+        'src/unused.mjs': 'export const u = 1;\n',
+        'src/keep.mjs': 'const noise = 0;\nexport const bug = 99;\n',
+        'src/entry.mjs': 'import { bug } from "./keep.mjs";\nconst pad = 1;\nexport const r = bug;\n',
+      },
+    };
+    const minB = await deltaMinimizeBundlerCase(bCase, async (cand) => {
+      return Boolean(cand.files['src/keep.mjs']?.includes('bug = 99') && cand.files['src/entry.mjs']?.includes('r = bug'));
+    });
+    assert.equal('src/unused.mjs' in minB.files, false);
+    assert.equal(minB.files['src/keep.mjs'].trim(), 'export const bug = 99;');
+    assert.equal(minB.files['src/entry.mjs'].trim(), 'export const r = bug;');
   });
 });

@@ -1591,14 +1591,17 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     }
 
     /* Assign shortest unique names in O(S + scopes) top-down scope order!
-     * Because `scope_push` always assigns `parent < child`, processing scopes in ascending `sid`
-     * order guarantees EVERY symbol in every ancestor scope (including hoisted sibling functions
-     * declared later in source!) is already registered in `used_mangled` before any child scope runs. */
-    int32_t *sc_head = (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
-    int32_t *sc_tail = (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
-    int32_t *sym_next = (int32_t *)malloc((size_t)sc->sym_count * sizeof(int32_t));
+     * Uses stack buffers for typical files (zero malloc overhead) with heap fallback for huge inputs.
+     * Because `scope_push` always assigns `parent < child`, ascending `sid` order guarantees EVERY
+     * symbol in every ancestor scope is registered in `used_mangled` before any child scope runs. */
+    int32_t sc_head_stk[256], sc_tail_stk[256], sym_next_stk[512];
+    int32_t *sc_head = (sc->scope_count <= 256U) ? sc_head_stk : (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
+    int32_t *sc_tail = (sc->scope_count <= 256U) ? sc_tail_stk : (int32_t *)malloc((size_t)sc->scope_count * sizeof(int32_t));
+    int32_t *sym_next = (sc->sym_count <= 512U) ? sym_next_stk : (int32_t *)malloc((size_t)sc->sym_count * sizeof(int32_t));
     if (!sc_head || !sc_tail || !sym_next) {
-      free(sc_head); free(sc_tail); free(sym_next);
+      if (sc_head != sc_head_stk) free(sc_head);
+      if (sc_tail != sc_tail_stk) free(sc_tail);
+      if (sym_next != sym_next_stk) free(sym_next);
       sc->oom = true;
     } else {
       for (uint32_t s = 0; s < sc->scope_count; s++) { sc_head[s] = -1; sc_tail[s] = -1; }
@@ -1644,9 +1647,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           }
         }
       }
-      free(sc_head);
-      free(sc_tail);
-      free(sym_next);
+      if (sc_head != sc_head_stk) free(sc_head);
+      if (sc_tail != sc_tail_stk) free(sc_tail);
+      if (sym_next != sym_next_stk) free(sym_next);
     }
   }
 

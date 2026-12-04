@@ -48,6 +48,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->emitted_orig_lines);
   free(m->emitted_orig_cols);
   free(m->emitted_anchors);
+  free(m->resolved_exports);
   memset(m, 0, sizeof(*m));
 }
 
@@ -1376,6 +1377,13 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
   bool pending_fn_params = false;
   uint8_t obj_stack[256];
   uint32_t obj_sp = 0;
+  /* Track function/class brace depth separately from plain blocks (`if`/`try`/`for`) for exact TLA detection */
+  uint8_t fn_brace_stack[256];
+  uint32_t fn_brace_sp = 0;
+  uint32_t fn_depth = 0;
+  bool pending_fn_brace = false;
+  bool in_concise_arrow = false;
+  uint32_t arrow_paren_depth = 0;
 
   for (uint32_t si = 0; si < span_count; si++) {
     uint32_t ts = spans[si].ts;
@@ -1388,11 +1396,40 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
       continue;
     }
 
+    in_concise_arrow = false;
+    arrow_paren_depth = 0;
+    pending_fn_brace = false;
+
     for (uint32_t k = ts; k <= te; k++) {
+      if (b_is_p(src, &toks[k], '(')) {
+        if (in_concise_arrow) arrow_paren_depth++;
+      } else if (b_is_p(src, &toks[k], ')')) {
+        if (in_concise_arrow) {
+          if (arrow_paren_depth > 0) arrow_paren_depth--;
+          else in_concise_arrow = false;
+        }
+      } else if (in_concise_arrow && arrow_paren_depth == 0 &&
+                 (b_is_p(src, &toks[k], ';') || b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], ']'))) {
+        in_concise_arrow = false;
+      }
+      if (toks[k].kind == BT_PUNCT && toks[k].len == 2U && src[toks[k].start] == '=' && src[toks[k].start + 1U] == '>') {
+        if (k + 1U <= te && b_is_p(src, &toks[k + 1U], '{')) {
+          pending_fn_brace = true;
+        } else {
+          in_concise_arrow = true;
+          arrow_paren_depth = 0;
+        }
+        continue;
+      }
       if (b_is_p(src, &toks[k], '{')) {
         bool is_obj = (toks[k].flags & BTF_OBJ_BRACE) != 0;
         if (obj_sp < 256U) obj_stack[obj_sp] = is_obj ? 1U : 0U;
         obj_sp++;
+        bool is_fn_blk = (!is_obj && (pending_fn_brace || pending_fn_params));
+        pending_fn_brace = false;
+        if (fn_brace_sp < 256U) fn_brace_stack[fn_brace_sp] = is_fn_blk ? 1U : 0U;
+        fn_brace_sp++;
+        if (is_fn_blk) fn_depth++;
         if (!is_obj && fdepth + 1U < 128U) {
           fdepth++;
           if (pending_fn_params) {
@@ -1406,11 +1443,27 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
       if (b_is_p(src, &toks[k], '}')) {
         bool was_obj = false;
         if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] != 0); }
+        if (fn_brace_sp > 0) {
+          fn_brace_sp--;
+          if (fn_brace_sp < 256U && fn_brace_stack[fn_brace_sp] && fn_depth > 0) fn_depth--;
+        }
         if (!was_obj && fdepth > 0) fdepth--;
+        if (in_concise_arrow && arrow_paren_depth == 0) in_concise_arrow = false;
         continue;
       }
 
       if (toks[k].kind != BT_IDENT || (toks[k].flags & BTF_PROP_ACCESS)) continue;
+
+      /* Class bodies (`class C { ... }`) are non-TLA scopes (methods/static blocks handled inside) */
+      if (b_tok_eq(src, &toks[k], "class", 5U)) {
+        pending_fn_brace = true;
+      }
+
+      /* Top-level `await` detection (outside functions, arrows, and class bodies) */
+      if (fn_depth == 0 && !in_concise_arrow && b_tok_eq(src, &toks[k], "await", 5U)) {
+        bool is_obj_key = (k + 1U <= te && b_is_p(src, &toks[k + 1U], ':'));
+        if (!is_obj_key) m->has_tla = true;
+      }
 
       /* Dynamic `import('...')` */
       if (b_tok_eq(src, &toks[k], "import", 6U) && k + 3U <= te &&
