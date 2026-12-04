@@ -1601,14 +1601,36 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m) {
       }
       if (shadowed) continue;
 
-      /* Object literal key `{ key: val }` vs shorthand `{ key }` */
+      /* Object literal key `{ key: val }` vs shorthand `{ key }`, plus contextual method modifiers
+       * (`get`/`set`/`async`/`static` before ident/string/number/`[`/`*` in object or class bodies) */
       bool is_shorthand = false;
+      bool at_member_start = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',') ||
+                                         b_is_p(src, &toks[k - 1U], ';') || b_is_p(src, &toks[k - 1U], '}') ||
+                                         b_is_p(src, &toks[k - 1U], '*') ||
+                                         (toks[k - 1U].kind == BT_IDENT &&
+                                          (b_tok_eq(src, &toks[k - 1U], "get", 3U) ||
+                                           b_tok_eq(src, &toks[k - 1U], "set", 3U) ||
+                                           b_tok_eq(src, &toks[k - 1U], "async", 5U) ||
+                                           b_tok_eq(src, &toks[k - 1U], "static", 6U)))));
+      if (at_member_start && k + 1U <= te) {
+        if ((b_tok_eq(src, &toks[k], "get", 3U) || b_tok_eq(src, &toks[k], "set", 3U) ||
+             b_tok_eq(src, &toks[k], "async", 5U) || b_tok_eq(src, &toks[k], "static", 6U)) &&
+            (toks[k + 1U].kind == BT_IDENT || toks[k + 1U].kind == BT_STRING ||
+             toks[k + 1U].kind == BT_NUMBER || b_is_p(src, &toks[k + 1U], '[') ||
+             b_is_p(src, &toks[k + 1U], '*'))) {
+          continue;
+        }
+      }
       if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] != 0) {
         bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
         if (at_prop && k + 1U <= te) {
           if (b_is_p(src, &toks[k + 1U], ':') || b_is_p(src, &toks[k + 1U], '(')) continue;
           if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}')) is_shorthand = true;
         }
+      } else if (at_member_start && k + 1U <= te && b_is_p(src, &toks[k + 1U], '(')) {
+        /* Class method declaration `foo(...) { ... }` (not a call expression!) */
+        uint32_t cp = find_close(src, toks, te + 1U, k + 1U, '(', ')');
+        if (cp + 1U <= te && b_is_p(src, &toks[cp + 1U], '{')) continue;
       }
 
       /* Free `require('...')` detection (skip `require.resolve`, skip shadowed `require` — Astra Must Fix #6) */

@@ -800,3 +800,64 @@ test('ESM semantics P0: single async TLA dep followed by sync sibling dep that r
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+/* -------------------------------------------------------------------------
+ * 16. P0: Shared async diamond dep inside the SAME cyclic SCC (`a -> b,c; b -> d; c -> d; d -> a`)
+ * ------------------------------------------------------------------------- */
+test('ESM semantics P0: shared async TLA dependency inside the same cyclic SCC awaits completion (returns 23)', async () => {
+  const dir = makeTmpDir('pulsec-esm-scc-shared-async-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/a.mjs': `
+        import { b } from './b.mjs';
+        import { c } from './c.mjs';
+        export const a = b + c;
+      `,
+      'src/b.mjs': `
+        import { v } from './d.mjs';
+        export const b = v + 1;
+      `,
+      'src/c.mjs': `
+        import { v } from './d.mjs';
+        export const c = v + 2;
+      `,
+      'src/d.mjs': `
+        import { a } from './a.mjs';
+        await new Promise(r => setTimeout(r, 10));
+        export const v = 10;
+        export function readA() { return a; }
+      `,
+      'src/entry.mjs': `
+        export async function run() {
+          const m = await import('./a.mjs');
+          const d = await import('./d.mjs');
+          return [m.a, d.readA()];
+        }
+      `,
+    });
+
+    const nativeMod = await import(pathToFileURL(path.join(dir, 'src/entry.mjs')).href);
+    const expected = await nativeMod.run();
+    assert.deepEqual(expected, [23, 23]);
+
+    for (const minify of [false, true]) {
+      const res = bundle({
+        entry: 'src/entry.mjs',
+        cwd: dir,
+        format: 'esm',
+        splitting: false,
+        treeshake: true,
+        minify,
+      });
+      const outFile = path.join(dir, `bundle-${minify ? 'min' : 'raw'}.mjs`);
+      fs.writeFileSync(outFile, res.chunks[0].code, 'utf8');
+      const bundledMod = await import(pathToFileURL(outFile).href);
+      const actual = await bundledMod.run();
+      assert.deepEqual(actual, [23, 23], `shared async SCC failed for minify=${minify}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

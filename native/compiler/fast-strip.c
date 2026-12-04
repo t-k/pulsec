@@ -2268,8 +2268,18 @@ static bool fast_strip_jsx_expr(fs_t *p, fs_lower_buf_t *dst, uint32_t jsx_depth
       if (!next_tok(p)) return false;
     }
     if (simple && tok_is_punc(p, '}')) {
-      return buf_puts(dst, p->size, "(") &&
-             buf_append(dst, p->size, p->src + expr_start, expr_end - expr_start) &&
+      if (!buf_puts(dst, p->size, "(")) return false;
+      if (dst->record_runs && expr_end > expr_start) {
+        if (dst->run_count >= dst->run_cap) {
+          uint32_t nc = dst->run_cap ? dst->run_cap * 2U : 32U;
+          fs_run_t *nr = (fs_run_t *)realloc(dst->runs, (size_t)nc * sizeof(fs_run_t));
+          if (!nr) return false;
+          dst->runs = nr;
+          dst->run_cap = nc;
+        }
+        dst->runs[dst->run_count++] = (fs_run_t){ (uint32_t)dst->len, expr_start, expr_end - expr_start };
+      }
+      return buf_append(dst, p->size, p->src + expr_start, expr_end - expr_start) &&
              buf_puts(dst, p->size, ")");
     }
     restore_mark(p, m);

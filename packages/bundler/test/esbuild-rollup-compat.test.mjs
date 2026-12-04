@@ -448,17 +448,23 @@ test('Source Map v3 P2: TypeScript enum, parameter properties, and TSX JSX prese
       assert.ok(e7777 && e7777.originalSource, `missing mapping for 7777 (minify=${minify})`);
       assert.ok(e7777.originalSource.endsWith('enums.ts'), `expected enums.ts, got ${e7777.originalSource}`);
       assert.equal(e7777.originalLine, 6, `wrong originalLine for 7777 in enums.ts (minify=${minify})`);
+      const expectedCol7777 = '  get() { return this.value + 7777; }'.indexOf('7777');
+      const resolvedCol7777 = minify ? e7777.originalColumn : e7777.originalColumn + (col7777 - e7777.generatedColumn);
+      assert.equal(resolvedCol7777, expectedCol7777, `wrong originalColumn for 7777 in enums.ts (minify=${minify})`);
 
-      let lineHello = -1, colHello = -1;
+      let lineGet = -1, colGet = -1;
       for (let li = 0; li < lines.length; li++) {
-        const ci = lines[li].indexOf('hello');
-        if (ci >= 0) { lineHello = li; colHello = ci; break; }
+        const ci = lines[li].indexOf('.get()');
+        if (ci >= 0) { lineGet = li; colGet = ci + 1; break; }
       }
-      assert.ok(lineHello >= 0, `expected hello in bundle (minify=${minify})`);
-      const eHello = sm.findEntry(lineHello, colHello);
-      assert.ok(eHello && eHello.originalSource, `missing mapping for hello (minify=${minify})`);
-      assert.ok(eHello.originalSource.endsWith('view.tsx'), `expected view.tsx, got ${eHello.originalSource}`);
-      assert.equal(eHello.originalLine, 3, `wrong originalLine for hello in view.tsx (minify=${minify})`);
+      assert.ok(lineGet >= 0, `expected .get() in bundle (minify=${minify})`);
+      const eGet = sm.findEntry(lineGet, colGet);
+      assert.ok(eGet && eGet.originalSource, `missing mapping for .get() (minify=${minify})`);
+      assert.ok(eGet.originalSource.endsWith('view.tsx'), `expected view.tsx, got ${eGet.originalSource}`);
+      assert.equal(eGet.originalLine, 3, `wrong originalLine for .get() in view.tsx (minify=${minify})`);
+      const expectedColGet = '  return <div data-id={b.get()}>hello</div>;'.indexOf('get()');
+      const resolvedColGet = minify ? eGet.originalColumn : eGet.originalColumn + (colGet - eGet.generatedColumn);
+      assert.equal(resolvedColGet, expectedColGet, `wrong originalColumn for .get() in view.tsx (minify=${minify})`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

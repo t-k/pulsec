@@ -458,6 +458,17 @@ for (const target of bundleTargets) {
             esbuildMs: m.esbuild !== undefined ? +m.esbuild.toFixed(2) : null,
             ratioVsBest: bestComp !== null ? +(bestComp / m.pulsec).toFixed(2) : null,
           });
+          if (target.id === 'zod') {
+            const { runZodSuite } = await import('./verify-realworld-compat.mjs');
+            const bundled = pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin });
+            const outMjs = join(tmpRoot, `__zod_verify_${isMin ? 'min' : 'raw'}.mjs`);
+            writeFileSync(outMjs, bundled.chunks[0].code);
+            const zMod = await import(pathToFileURL(outMjs).href);
+            const zOut = await runZodSuite(zMod.z || zMod.default || zMod);
+            if (!zOut || zOut.str !== 'pulsec' || zOut.num !== 42 || zOut.user?.name !== 'ALICE' || zOut.asyncOk !== 'ok:done') {
+              throw new Error(`Zod v4 runtime verification failed (minify=${isMin})`);
+            }
+          }
         } catch (err) {
           if (values.verbose) console.error(`[bundle:${target.id} minify=${isMin}] skipped:`, err.message);
         }

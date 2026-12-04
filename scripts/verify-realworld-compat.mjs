@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { bundle } from '../packages/bundler/src/index.mjs';
 
-async function runZodSuite(z) {
+export async function runZodSuite(z) {
   const results = {};
 
   // 1. Primitives & coercion
@@ -72,14 +72,19 @@ async function main() {
   try {
     if (!zodDir) {
       execFileSync('npm', ['init', '-y'], { cwd: tmp, stdio: 'pipe' });
-      execFileSync('npm', ['install', '--no-audit', '--no-fund', 'zod@3.24.2'], { cwd: tmp, stdio: 'pipe' });
+      /* Align with bench-realworld.mjs (Zod v4!) */
+      execFileSync('npm', ['install', '--no-audit', '--no-fund', 'zod@4'], { cwd: tmp, stdio: 'pipe' });
       zodDir = path.join(tmp, 'node_modules/zod');
     }
 
-    const zodEntry = fs.existsSync(path.join(zodDir, 'lib/index.mjs'))
-      ? path.join(zodDir, 'lib/index.mjs')
-      : path.join(zodDir, 'index.js');
-    assert.ok(fs.existsSync(zodEntry), `Zod entry not found at ${zodEntry}`);
+    const candidates = [
+      'v4/classic/index.js',
+      'v4/index.js',
+      'index.js',
+      'lib/index.mjs',
+    ];
+    const zodEntry = candidates.map((c) => path.join(zodDir, c)).find((p) => fs.existsSync(p));
+    assert.ok(zodEntry, `Zod entry not found under ${zodDir}`);
 
     // 1. Reference execution (unbundled Zod)
     const refMod = await import(pathToFileURL(zodEntry).href);
@@ -109,7 +114,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

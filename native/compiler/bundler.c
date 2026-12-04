@@ -941,11 +941,12 @@ typedef struct {
   int32_t decl_idx;
   bool found;
   bool ambiguous;
+  bool is_namespace;
 } export_target_t;
 
 static export_target_t resolve_export_rec(const bnd_graph_t *g, uint32_t mod_id, const char *name,
                                           uint8_t *visiting, uint32_t depth) {
-  export_target_t none = { -1, -1, false, false };
+  export_target_t none = { -1, -1, false, false, false };
   if (depth > 4096U || visiting[mod_id]) return none;
   visiting[mod_id] = 1U;
 
@@ -957,22 +958,31 @@ static export_target_t resolve_export_rec(const bnd_graph_t *g, uint32_t mod_id,
     if (strcmp(ex->exported_name, name) != 0) continue;
     if (ex->decl_idx >= 0) {
       visiting[mod_id] = 0U;
-      return (export_target_t){ (int32_t)mod_id, ex->decl_idx, true, false };
+      return (export_target_t){ (int32_t)mod_id, ex->decl_idx, true, false, false };
     }
     if (ex->reexport_req >= 0) {
       const bnd_req_t *rq = &m->reqs[ex->reexport_req];
       if (rq->target_mod >= 0) {
+        if (ex->reexport_imported && strcmp(ex->reexport_imported, "*") == 0) {
+          /* ES2020 `export * as ns from './target'` -> Module Namespace Object of `rq->target_mod` */
+          visiting[mod_id] = 0U;
+          return (export_target_t){ rq->target_mod, -1, true, false, true };
+        }
         export_target_t sub = resolve_export_rec(g, (uint32_t)rq->target_mod, ex->reexport_imported, visiting, depth + 1U);
         visiting[mod_id] = 0U;
         return sub;
       }
     }
     if (ex->local_name) {
-      /* `import { a } from './x'; export { a };` */
+      /* `import { a } from './x'; export { a };` or `import * as ns from './x'; export { ns };` */
       for (uint32_t ii = 0; ii < m->import_count; ii++) {
         if (strcmp(m->imports[ii].local_name, ex->local_name) == 0) {
           const bnd_req_t *rq = &m->reqs[m->imports[ii].req_idx];
           if (rq->target_mod >= 0) {
+            if (m->imports[ii].is_namespace) {
+              visiting[mod_id] = 0U;
+              return (export_target_t){ rq->target_mod, -1, true, false, true };
+            }
             export_target_t sub = resolve_export_rec(g, (uint32_t)rq->target_mod, m->imports[ii].imported_name, visiting, depth + 1U);
             visiting[mod_id] = 0U;
             return sub;
@@ -996,7 +1006,7 @@ static export_target_t resolve_export_rec(const bnd_graph_t *g, uint32_t mod_id,
         } else if (star_hit.mod_id != sub.mod_id || star_hit.decl_idx != sub.decl_idx) {
           /* Different origin bindings -> ambiguous star re-export! */
           visiting[mod_id] = 0U;
-          return (export_target_t){ -1, -1, false, true };
+          return (export_target_t){ -1, -1, false, true, false };
         }
       }
     }
@@ -1041,7 +1051,7 @@ static bool collect_all_exports_rec(const bnd_graph_t *g, uint32_t root_mod, uin
     uint64_t eh = bnd_fnv1a_cstr(ename);
     if (bnd_u64_set_has(seen, eh)) continue;
     export_target_t t = resolve_export_rec(g, root_mod, ename, res_vis, 0);
-    if (!t.found || t.ambiguous || t.mod_id < 0 || t.decl_idx < 0) continue;
+    if (!t.found || t.ambiguous || t.mod_id < 0 || (t.decl_idx < 0 && !t.is_namespace)) continue;
     if (!bnd_u64_set_add(seen, eh)) return false;
     if (*out_count >= *out_cap) {
       uint32_t nc = *out_cap ? *out_cap * 2U : 16U;
@@ -1050,7 +1060,7 @@ static bool collect_all_exports_rec(const bnd_graph_t *g, uint32_t root_mod, uin
       *out_entries = na;
       *out_cap = nc;
     }
-    (*out_entries)[(*out_count)++] = (bnd_ns_export_t){ ename, t.mod_id, t.decl_idx };
+    (*out_entries)[(*out_count)++] = (bnd_ns_export_t){ ename, t.mod_id, t.is_namespace ? -1 : t.decl_idx };
   }
   for (uint32_t r = 0; r < cm->req_count; r++) {
     if (!cm->reqs[r].is_star_reexport || cm->reqs[r].target_mod < 0) continue;
@@ -1186,7 +1196,19 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     } else {
       for (uint32_t k = 0; k < m->resolved_export_count && !oom; k++) {
         const bnd_ns_export_t *re = &m->resolved_exports[k];
-        PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
+        if (re->decl_idx >= 0) {
+          PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
+        } else if (re->mod_id >= 0 && !ns_visited[re->mod_id]) {
+          /* Re-exported namespace `export * as ns from './target'` keeps all target exports live */
+          ns_visited[re->mod_id] = 1U;
+          bnd_mod_t *nsmod = &g->mods[re->mod_id];
+          nsmod->any_live = true;
+          if (!ensure_resolved_exports(g, (uint32_t)re->mod_id, star_vis, vis)) { oom = true; break; }
+          for (uint32_t nk = 0; nk < nsmod->resolved_export_count && !oom; nk++) {
+            const bnd_ns_export_t *nre = &nsmod->resolved_exports[nk];
+            if (nre->decl_idx >= 0) PUSH_STMT((uint32_t)nre->mod_id, g->mods[nre->mod_id].decls[nre->decl_idx].stmt_idx);
+          }
+        }
       }
     }
   }
@@ -1210,7 +1232,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       bnd_import_binding_t *ib = &m->imports[ii];
       if (ib->is_namespace) {
         /* Namespace import keeps all resolved exports live (memoized per target module in O(1) on repeats!) */
-        int32_t tm = m->reqs[ib->req_idx].target_mod;
+        int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
         if (tm >= 0 && !ns_visited[tm]) {
           ns_visited[tm] = 1U;
           bnd_mod_t *tmod = &g->mods[tm];
@@ -1220,7 +1242,18 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
           } else {
             for (uint32_t k = 0; k < tmod->resolved_export_count && !oom; k++) {
               const bnd_ns_export_t *re = &tmod->resolved_exports[k];
-              PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
+              if (re->decl_idx >= 0) {
+                PUSH_STMT((uint32_t)re->mod_id, g->mods[re->mod_id].decls[re->decl_idx].stmt_idx);
+              } else if (re->mod_id >= 0 && !ns_visited[re->mod_id]) {
+                ns_visited[re->mod_id] = 1U;
+                bnd_mod_t *nsmod = &g->mods[re->mod_id];
+                nsmod->any_live = true;
+                if (!ensure_resolved_exports(g, (uint32_t)re->mod_id, star_vis, vis)) { oom = true; break; }
+                for (uint32_t nk = 0; nk < nsmod->resolved_export_count && !oom; nk++) {
+                  const bnd_ns_export_t *nre = &nsmod->resolved_exports[nk];
+                  if (nre->decl_idx >= 0) PUSH_STMT((uint32_t)nre->mod_id, g->mods[nre->mod_id].decls[nre->decl_idx].stmt_idx);
+                }
+              }
             }
           }
         }
@@ -1340,6 +1373,37 @@ static void mod_js_off_to_orig_lc(const bnd_mod_t *m, uint32_t js_off,
   }
 }
 
+static void mod_push_sm_anchor(bnd_mod_t *m, uint32_t eline, uint32_t ecol,
+                               uint32_t oline, uint32_t ocol, uint8_t is_patch);
+static void advance_emit_line_col(const uint8_t *buf, size_t *pos, size_t target,
+                                  uint32_t *line, uint32_t *col);
+
+/* Push intra-line column anchors for every TS/TSX lowering run intersecting `[js_start, js_end)` so
+ * columns inside lowered `enum`, parameter properties, and JSX expressions map to exact UTF-16 columns in `raw_src`. */
+static void mod_push_ts_span_anchors(bnd_mod_t *m, uint32_t js_start, uint32_t js_end,
+                                     size_t emit_base_off, uint32_t emit_base_line, uint32_t emit_base_col,
+                                     uint32_t *io_src_pos, uint32_t *io_src_line, uint32_t *io_src_col) {
+  if (!m->ts_runs || m->ts_run_count == 0 || !m->raw_src || js_start >= js_end) return;
+  uint32_t lo = 0, hi = m->ts_run_count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (m->ts_runs[mid].out + m->ts_runs[mid].length <= js_start) lo = mid + 1U;
+    else hi = mid;
+  }
+  size_t epos = emit_base_off;
+  uint32_t eline = emit_base_line, ecol = emit_base_col;
+  for (uint32_t ri = lo; ri < m->ts_run_count; ri++) {
+    const bnd_ts_run_t *r = &m->ts_runs[ri];
+    if (r->out >= js_end) break;
+    uint32_t jp = (r->out > js_start) ? r->out : js_start;
+    size_t target_epos = emit_base_off + (size_t)(jp - js_start);
+    if (target_epos > m->emitted.len) target_epos = m->emitted.len;
+    advance_emit_line_col(m->emitted.data, &epos, target_epos, &eline, &ecol);
+    mod_js_off_to_orig_lc(m, jp, io_src_pos, io_src_line, io_src_col);
+    mod_push_sm_anchor(m, eline, ecol, *io_src_line, *io_src_col, 0U);
+  }
+}
+
 /* Record line mappings for an unpatched source span `[src_start, src_end)` being copied into `m->emitted`,
  * keeping `cur_line_orig` synchronized across both multi-line patches and TS/TSX lowering runs. */
 static void mod_record_unpatched_span_lines(bnd_mod_t *m, const uint8_t *js, uint32_t src_start, uint32_t src_end,
@@ -1455,6 +1519,20 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
     const char *ename = entries[i].ename;
     int32_t tmod = entries[i].mod_id;
     int32_t dIdx = entries[i].decl_idx;
+    if (dIdx < 0) {
+      /* Re-exported Module Namespace Object (`export * as ns from './target'`) */
+      if (!first) buf_cstr(buf, ", ");
+      first = false;
+      tmt_min_buf_push(buf, '[');
+      bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
+      buf_cstr(buf, "]: () => ");
+      char nsref[64];
+      int rl = (lazy_mods && lazy_mods[tmod])
+        ? snprintf(nsref, sizeof(nsref), "__lazy_ns_m%d", tmod)
+        : snprintf(nsref, sizeof(nsref), "__get_ns_m%d()", tmod);
+      if (rl > 0 && (size_t)rl < sizeof(nsref)) tmt_min_buf_append(buf, (const uint8_t *)nsref, (size_t)rl);
+      continue;
+    }
     const char *cn = g->mods[tmod].decls[dIdx].canonical_name;
     if (!cn) continue;
     if (!first) buf_cstr(buf, ", ");
@@ -1538,7 +1616,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   for (uint32_t ii = 0; ii < m->import_count; ii++) {
     bnd_import_binding_t *ib = &m->imports[ii];
     if (!ib->is_namespace) continue;
-    int32_t tm = m->reqs[ib->req_idx].target_mod;
+    int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
     if (tm < 0) continue;
     if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[tm]) continue; /* uses __lazy_ns_mK directly */
     char ns_hdr[128];
@@ -1753,11 +1831,18 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     while (pi < pcount && patches[pi].end <= cur) pi++;
     while (pi < pcount && patches[pi].start < st->end) {
       if (patches[pi].start > cur) {
+        size_t span_emit_base = m->emitted.len;
+        uint32_t span_el = sm_emit_line, span_ec = sm_emit_col;
         if (ectx->want_sm && m->js) {
+          advance_emit_line_col(m->emitted.data, &sm_emit_pos, span_emit_base, &sm_emit_line, &sm_emit_col);
+          span_el = sm_emit_line; span_ec = sm_emit_col;
           mod_js_off_to_orig_lc(m, cur, &sm_src_pos, &sm_src_line, &sm_src_col);
           mod_record_unpatched_span_lines(m, m->js, cur, patches[pi].start, &sm_src_pos, &sm_src_line, &sm_src_col, &cur_line_orig, &cur_line_col);
         }
         tmt_min_buf_append(&m->emitted, m->js + cur, patches[pi].start - cur);
+        if (ectx->want_sm && m->ts_run_count > 0) {
+          mod_push_ts_span_anchors(m, cur, patches[pi].start, span_emit_base, span_el, span_ec, &sm_src_pos, &sm_src_line, &sm_src_col);
+        }
       }
       if (ectx->want_sm && m->js) {
         advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
@@ -1779,11 +1864,18 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       pi++;
     }
     if (cur < st->end) {
+      size_t span_emit_base = m->emitted.len;
+      uint32_t span_el = sm_emit_line, span_ec = sm_emit_col;
       if (ectx->want_sm && m->js) {
+        advance_emit_line_col(m->emitted.data, &sm_emit_pos, span_emit_base, &sm_emit_line, &sm_emit_col);
+        span_el = sm_emit_line; span_ec = sm_emit_col;
         mod_js_off_to_orig_lc(m, cur, &sm_src_pos, &sm_src_line, &sm_src_col);
         mod_record_unpatched_span_lines(m, m->js, cur, st->end, &sm_src_pos, &sm_src_line, &sm_src_col, &cur_line_orig, &cur_line_col);
       }
       tmt_min_buf_append(&m->emitted, m->js + cur, st->end - cur);
+      if (ectx->want_sm && m->ts_run_count > 0) {
+        mod_push_ts_span_anchors(m, cur, st->end, span_emit_base, span_el, span_ec, &sm_src_pos, &sm_src_line, &sm_src_col);
+      }
     }
     tmt_min_buf_push(&m->emitted, '\n');
     if (ectx->want_sm && m->js) {
@@ -2246,6 +2338,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       if (t.found) {
         ib->origin_mod = t.mod_id;
         ib->origin_decl_sym = t.decl_idx;
+        if (t.is_namespace) ib->is_namespace = true;
       }
     }
   }
@@ -2701,7 +2794,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   const bnd_mod_t *tmod = &g.mods[tm];
                   for (uint32_t k = 0; k < tmod->resolved_export_count && !link_oom; k++) {
                     const bnd_ns_export_t *re = &tmod->resolved_exports[k];
-                    if (mod_to_chunk[re->mod_id] != (int32_t)oci) continue;
+                    if (re->decl_idx < 0 || mod_to_chunk[re->mod_id] != (int32_t)oci) continue;
                     ADD_CROSS_SPEC(re->mod_id, re->decl_idx);
                   }
                 }
@@ -2721,7 +2814,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             const bnd_mod_t *em = &g.mods[cp->entry_mod];
             for (uint32_t k = 0; k < em->resolved_export_count && !link_oom; k++) {
               const bnd_ns_export_t *re = &em->resolved_exports[k];
-              if (mod_to_chunk[re->mod_id] != (int32_t)oci) continue;
+              if (re->decl_idx < 0 || mod_to_chunk[re->mod_id] != (int32_t)oci) continue;
               ADD_CROSS_SPEC(re->mod_id, re->decl_idx);
             }
           }
@@ -2828,10 +2921,18 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
       for (uint32_t ii = 0; ii < m->import_count; ii++) {
         if (m->imports[ii].is_namespace) {
-          int32_t tm = m->reqs[m->imports[ii].req_idx].target_mod;
+          int32_t tm = (m->imports[ii].origin_mod >= 0) ? m->imports[ii].origin_mod : m->reqs[m->imports[ii].req_idx].target_mod;
           if (tm >= 0) {
             need_esm_ns_helper = true;
             if (!splitting && !lazy_mods[tm]) static_ns_needed[tm] = 1U;
+          }
+        }
+      }
+      if (m->resolved_exports_ready) {
+        for (uint32_t k = 0; k < m->resolved_export_count; k++) {
+          if (m->resolved_exports[k].decl_idx < 0 && m->resolved_exports[k].mod_id >= 0) {
+            need_esm_ns_helper = true;
+            if (!splitting && !lazy_mods[m->resolved_exports[k].mod_id]) static_ns_needed[m->resolved_exports[k].mod_id] = 1U;
           }
         }
       }
@@ -3052,10 +3153,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             SM_SYNC_LINES(-1, 0);
           } else {
             /* Async (Top-Level Await) SCC (ECMA-262 ExecuteAsyncModule):
-             * Shares one Promise per SCC; sync sub-SCCs run synchronously, sibling async deps run via Promise.all. */
+             * Shares one Promise per SCC AND tracks per-module Promises (`__p[lm]`) + DFS ancestor stack (`anc`)
+             * so shared diamond async deps inside the SAME SCC are awaited (not skipped!), while true cycle
+             * back-edges (`anc[lm]`) break cleanly without deadlock. */
             char shdr[280];
             int shl = snprintf(shdr, sizeof(shdr),
-              "var __lazy_scc_p_%d;\nfunction __load_scc_%d(startId) {\n  if (__lazy_scc_p_%d) return __lazy_scc_p_%d;\n  return (__lazy_scc_p_%d = (async () => {\n    var __done = Object.create(null);\n",
+              "var __lazy_scc_p_%d;\nfunction __load_scc_%d(startId) {\n  if (__lazy_scc_p_%d) return __lazy_scc_p_%d;\n  return (__lazy_scc_p_%d = (async () => {\n    var __p = Object.create(null);\n",
               cid, cid, cid, cid, cid);
             if (shl > 0 && (size_t)shl < sizeof(shdr)) tmt_min_buf_append(&buf, (const uint8_t *)shdr, (size_t)shl);
             SM_SYNC_LINES(-1, 0);
@@ -3064,14 +3167,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               uint32_t i = (uint32_t)idx;
               uint32_t lm = cp->mods[i];
               bnd_mod_t *m = &g.mods[lm];
-              char ehdr[160];
+              char ehdr[280];
               int ehl = snprintf(ehdr, sizeof(ehdr),
-                "    async function __eval_m%u() {\n      if (__done[%u]) return;\n      __done[%u] = 1;\n",
-                lm, lm, lm);
+                "    function __eval_m%u(_anc) {\n      if (_anc[%u]) return Promise.resolve();\n      if (__p[%u]) return __p[%u];\n      var _na = Object.assign(Object.create(null), _anc);\n      _na[%u] = 1;\n      return (__p[%u] = (async () => {\n",
+                lm, lm, lm, lm, lm, lm);
               if (ehl > 0 && (size_t)ehl < sizeof(ehdr)) tmt_min_buf_append(&buf, (const uint8_t *)ehdr, (size_t)ehl);
               if (!m->is_cjs) {
                 char ns_pre[96];
-                int npl = snprintf(ns_pre, sizeof(ns_pre), "      __lazy_ns_m%u = ", lm);
+                int npl = snprintf(ns_pre, sizeof(ns_pre), "        __lazy_ns_m%u = ", lm);
                 if (npl > 0 && (size_t)npl < sizeof(ns_pre)) tmt_min_buf_append(&buf, (const uint8_t *)ns_pre, (size_t)npl);
                 emit_esm_ns_object(&buf, &g, lm, lazy_mods);
                 buf_cstr(&buf, ";\n");
@@ -3090,7 +3193,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 if (dcid == cid || scc_is_async[dcid]) async_dep_cnt++;
               }
               if (async_dep_cnt > 0U) {
-                buf_cstr(&buf, "      var __ps = [];\n      try {\n");
+                buf_cstr(&buf, "        var __ps = [];\n        try {\n");
                 for (uint32_t r = 0; r < m->req_count; r++) {
                   bnd_req_t *rq = &m->reqs[r];
                   if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
@@ -3099,12 +3202,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   int32_t dcid = lazy_scc[tm];
                   char dep_call[128];
                   int dcl;
-                  if (dcid == cid) dcl = snprintf(dep_call, sizeof(dep_call), "        __ps.push(__eval_m%u());\n", tm);
-                  else if (scc_is_async[dcid]) dcl = snprintf(dep_call, sizeof(dep_call), "        __ps.push(__load_scc_%d(%u));\n", dcid, tm);
-                  else dcl = snprintf(dep_call, sizeof(dep_call), "        __load_scc_%d(%u);\n", dcid, tm);
+                  if (dcid == cid) dcl = snprintf(dep_call, sizeof(dep_call), "          __ps.push(__eval_m%u(_na));\n", tm);
+                  else if (scc_is_async[dcid]) dcl = snprintf(dep_call, sizeof(dep_call), "          __ps.push(__load_scc_%d(%u));\n", dcid, tm);
+                  else dcl = snprintf(dep_call, sizeof(dep_call), "          __load_scc_%d(%u);\n", dcid, tm);
                   if (dcl > 0 && (size_t)dcl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dcl);
                 }
-                buf_cstr(&buf, "      } catch (_se) { for (var _p of __ps) _p.catch(() => {}); throw _se; }\n      await Promise.all(__ps);\n");
+                buf_cstr(&buf, "        } catch (_se) { for (var _q of __ps) _q.catch(() => {}); throw _se; }\n        await Promise.all(__ps);\n");
               } else {
                 for (uint32_t r = 0; r < m->req_count; r++) {
                   bnd_req_t *rq = &m->reqs[r];
@@ -3113,7 +3216,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   if (!lazy_mods[tm] || tm == lm) continue;
                   int32_t dcid = lazy_scc[tm];
                   char dep_call[128];
-                  int dcl = snprintf(dep_call, sizeof(dep_call), "      __load_scc_%d(%u);\n", dcid, tm);
+                  int dcl = snprintf(dep_call, sizeof(dep_call), "        __load_scc_%d(%u);\n", dcid, tm);
                   if (dcl > 0 && (size_t)dcl < sizeof(dep_call)) tmt_min_buf_append(&buf, (const uint8_t *)dep_call, (size_t)dcl);
                 }
               }
@@ -3137,20 +3240,20 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               }
               if (m->is_cjs) {
                 char cjs_ns[96];
-                int cnl = snprintf(cjs_ns, sizeof(cjs_ns), "      __lazy_ns_m%u = ", lm);
+                int cnl = snprintf(cjs_ns, sizeof(cjs_ns), "        __lazy_ns_m%u = ", lm);
                 if (cnl > 0 && (size_t)cnl < sizeof(cjs_ns)) tmt_min_buf_append(&buf, (const uint8_t *)cjs_ns, (size_t)cnl);
                 emit_esm_ns_object(&buf, &g, lm, lazy_mods);
                 buf_cstr(&buf, ";\n");
               }
-              buf_cstr(&buf, "    }\n");
+              buf_cstr(&buf, "      })());\n    }\n");
               SM_SYNC_LINES(-1, 0);
             }
 
             buf_cstr(&buf, "    switch (startId) {\n");
             for (int32_t idx = scc_head[cid]; idx >= 0; idx = scc_next[idx]) {
               uint32_t lm = cp->mods[(uint32_t)idx];
-              char ccase[96];
-              int ccl = snprintf(ccase, sizeof(ccase), "      case %u: await __eval_m%u(); break;\n", lm, lm);
+              char ccase[128];
+              int ccl = snprintf(ccase, sizeof(ccase), "      case %u: await __eval_m%u(Object.create(null)); break;\n", lm, lm);
               if (ccl > 0 && (size_t)ccl < sizeof(ccase)) tmt_min_buf_append(&buf, (const uint8_t *)ccase, (size_t)ccl);
             }
             buf_cstr(&buf, "    }\n  })());\n}\n");
@@ -3186,9 +3289,24 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       uint32_t ep_count = g.mods[cp->entry_mod].resolved_export_count;
 
       if (!buf.oom && opts->format == TMT_BND_FMT_ESM && ep_count > 0) {
+        /* Materialize any `export * as ns from './target'` re-exported namespaces before `export { ... }` */
+        for (uint32_t i = 0; i < ep_count; i++) {
+          if (epairs[i].decl_idx < 0 && epairs[i].mod_id >= 0) {
+            char nsl[96];
+            int nl = snprintf(nsl, sizeof(nsl), "const __reexp_ns_%u = __get_ns_m%d();\n", i, epairs[i].mod_id);
+            if (nl > 0 && (size_t)nl < sizeof(nsl)) tmt_min_buf_append(&buf, (const uint8_t *)nsl, (size_t)nl);
+          }
+        }
         bool first_e = true;
         for (uint32_t i = 0; i < ep_count; i++) {
-          const char *cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          char ns_cn[48];
+          const char *cn = NULL;
+          if (epairs[i].decl_idx < 0 && epairs[i].mod_id >= 0) {
+            snprintf(ns_cn, sizeof(ns_cn), "__reexp_ns_%u", i);
+            cn = ns_cn;
+          } else if (epairs[i].decl_idx >= 0) {
+            cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          }
           if (!cn) continue;
           const char *ename = epairs[i].ename;
           if (first_e) { buf_cstr(&buf, "export { "); first_e = false; }
@@ -3203,7 +3321,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (!first_e) buf_cstr(&buf, " };\n");
       } else if (!buf.oom && opts->format == TMT_BND_FMT_CJS && ep_count > 0) {
         for (uint32_t i = 0; i < ep_count; i++) {
-          const char *cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          char ns_cn[48];
+          const char *cn = NULL;
+          if (epairs[i].decl_idx < 0 && epairs[i].mod_id >= 0) {
+            snprintf(ns_cn, sizeof(ns_cn), "__get_ns_m%d()", epairs[i].mod_id);
+            cn = ns_cn;
+          } else if (epairs[i].decl_idx >= 0) {
+            cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          }
           if (!cn) continue;
           const char *ename = epairs[i].ename;
           buf_cstr(&buf, "Object.defineProperty(exports, ");
@@ -3215,7 +3340,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       } else if (!buf.oom && opts->format == TMT_BND_FMT_IIFE && opts->global_name && opts->global_name[0] && ep_count > 0) {
         bool first_e = true;
         for (uint32_t i = 0; i < ep_count; i++) {
-          const char *cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          char ns_cn[48];
+          const char *cn = NULL;
+          if (epairs[i].decl_idx < 0 && epairs[i].mod_id >= 0) {
+            snprintf(ns_cn, sizeof(ns_cn), "__get_ns_m%d()", epairs[i].mod_id);
+            cn = ns_cn;
+          } else if (epairs[i].decl_idx >= 0) {
+            cn = g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].canonical_name;
+          }
           if (!cn) continue;
           const char *ename = epairs[i].ename;
           if (first_e) { buf_cstr(&buf, "return { "); first_e = false; }
