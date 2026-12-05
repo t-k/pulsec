@@ -397,7 +397,7 @@ static inline bool is_punct_ch(const uint8_t *src, const min_tok_t *t, uint8_t c
 
 static bool is_regex_preceding_keyword(const uint8_t *src, uint32_t s, uint32_t len) {
   switch (len) {
-    case 2: return memcmp(src + s, "in", 2) == 0 || memcmp(src + s, "of", 2) == 0 || memcmp(src + s, "do", 2) == 0;
+    case 2: return memcmp(src + s, "in", 2) == 0 || memcmp(src + s, "do", 2) == 0;
     case 3: return memcmp(src + s, "new", 3) == 0;
     case 4: return memcmp(src + s, "case", 4) == 0 || memcmp(src + s, "else", 4) == 0 || memcmp(src + s, "void", 4) == 0;
     case 5: return memcmp(src + s, "throw", 5) == 0 || memcmp(src + s, "yield", 5) == 0 || memcmp(src + s, "await", 5) == 0;
@@ -849,7 +849,10 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
                         (out->items[pi].len == 2 && src[out->items[pi].start] == '?' &&
                          src[out->items[pi].start + 1U] == '.')));
       if (prev_dot) flags |= MTF_PROP_ACCESS;
-      if (!prev_dot && !has_esc && is_regex_preceding_keyword(src, s, tlen)) {
+      bool is_for_of = (!prev_dot && !has_esc && tlen == 2U && memcmp(src + s, "of", 2U) == 0 &&
+                        paren_ctrl.len > 0U && paren_ctrl.data[paren_ctrl.len - 1U] != 0U &&
+                        pi != UINT32_MAX && ((out->items[pi].flags & MTF_EXPR_VALUE) != 0U));
+      if (!prev_dot && !has_esc && (is_regex_preceding_keyword(src, s, tlen) || is_for_of)) {
         flags |= MTF_KEYWORD;
         regex_allowed = true;
       } else {

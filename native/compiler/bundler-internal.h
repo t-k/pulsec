@@ -182,6 +182,7 @@ typedef struct {
   int32_t origin_mod;      /* defining module index, or -1 if external/CJS */
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */
   char *origin_export_name;
+  char *cjs_imp_name;      /* collision-free snapshot identifier for CJS imports */
 } bnd_import_binding_t;
 
 typedef enum {

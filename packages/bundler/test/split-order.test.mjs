@@ -586,9 +586,14 @@ test('split order (fdfb50c follow-up): re-exported CommonJS runs in order and Co
         splitting: true,
         treeshake: true,
         minify,
+        sourcemap: true,
       });
       const colNames = colRes.chunks.map((c) => c.fileName);
       assert.equal(new Set(colNames).size, colNames.length, `helper chunk fileNames are unique (minify=${minify})`);
+      const reexpHelper = colRes.chunks.find((c) => c.fileName.startsWith('chunk-cjs-reexp-') && c.fileName !== 'chunk-cjs-reexp-0-2.js');
+      const reexpMap = reexpHelper && reexpHelper.map ? JSON.parse(reexpHelper.map) : null;
+      assert.ok(reexpMap && reexpMap.version === 3 && reexpMap.mappings.length > 0 && reexpMap.sources.some((s) => s.endsWith('a.mjs')),
+        `CJS reexp helper chunk has populated v3 sourcemap (minify=${minify})`);
       const colOut = path.join(colDir, 'out');
       fs.mkdirSync(colOut, { recursive: true });
       for (const ch of colRes.chunks) fs.writeFileSync(path.join(colOut, ch.fileName), ch.code);

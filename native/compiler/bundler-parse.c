@@ -27,6 +27,7 @@ void bnd_mod_free(bnd_mod_t *m) {
     free(m->imports[i].local_name);
     free(m->imports[i].imported_name);
     free(m->imports[i].origin_export_name);
+    free(m->imports[i].cjs_imp_name);
   }
   free(m->imports);
   for (uint32_t i = 0; i < m->decl_count; i++) {
@@ -504,7 +505,7 @@ static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint
 
 static bool b_is_regex_kw(const uint8_t *s, uint32_t st, uint32_t len) {
   switch (len) {
-    case 2: return memcmp(s + st, "in", 2) == 0 || memcmp(s + st, "of", 2) == 0 || memcmp(s + st, "do", 2) == 0;
+    case 2: return memcmp(s + st, "in", 2) == 0 || memcmp(s + st, "do", 2) == 0;
     case 3: return memcmp(s + st, "new", 3) == 0;
     case 4: return memcmp(s + st, "case", 4) == 0 || memcmp(s + st, "else", 4) == 0 || memcmp(s + st, "void", 4) == 0;
     case 5: return memcmp(s + st, "throw", 5) == 0 || memcmp(s + st, "yield", 5) == 0 || memcmp(s + st, "await", 5) == 0;
@@ -790,7 +791,10 @@ b_id_tail:
                         (toks[count - 1U].len == 2U && src[toks[count - 1U].start] == '?' &&
                          src[toks[count - 1U].start + 1U] == '.')));
       if (prev_dot) flags |= BTF_PROP_ACCESS;
-      if (!prev_dot && b_is_regex_kw(src, s, tlen)) {
+      bool is_for_of = (!prev_dot && tlen == 2U && memcmp(src + s, "of", 2U) == 0 &&
+                        paren_sp > 0U && paren_sp <= 256U && paren_ctrl[paren_sp - 1U] != 0U &&
+                        count > 0U && ((toks[count - 1U].flags & BTF_EXPR_VALUE) != 0U));
+      if (!prev_dot && (b_is_regex_kw(src, s, tlen) || is_for_of)) {
         regex_allowed = true;
       } else {
         flags |= BTF_EXPR_VALUE;

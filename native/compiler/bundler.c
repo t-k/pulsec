@@ -597,20 +597,18 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
   (*pos)++;
   char *res = NULL;
   bool saw_env = false;
-  bool saw_default = false;
   bool all_same = true;
   char *ref_target = NULL;
   while (json_skip_ws(s, len, pos) && s[*pos] != '}') {
     if (s[*pos] != '"') break;
     char *key = json_read_string(s, len, pos);
     if (!key) break;
-    bool is_known_non_env = (strcmp(key, "import") == 0 || strcmp(key, "module") == 0 ||
+    bool is_known_non_env = (strcmp(key, "import") == 0 ||
                              strcmp(key, "require") == 0 || strcmp(key, "default") == 0 ||
                              strcmp(key, "types") == 0);
     bool is_env = is_env_condition_key(key) || !is_known_non_env;
     bool is_def = (strcmp(key, "default") == 0);
     if (is_env) saw_env = true;
-    if (is_def) saw_default = true;
     json_skip_ws(s, len, pos);
     if (*pos < len && s[*pos] == ':') (*pos)++;
     bool match = is_require
@@ -642,11 +640,126 @@ static char *json_extract_export_target(const char *s, size_t len, size_t *pos, 
     if (*pos < len && s[*pos] == ',') (*pos)++;
   }
   free(ref_target);
-  if (out_env_cond && ((saw_env && (!all_same || !saw_default || !res)) || (!all_same && !res))) {
+  if (out_env_cond && ((saw_env && (!all_same || !res)) || (!all_same && !res))) {
     *out_env_cond = true;
   }
   if (*pos < len && s[*pos] == '}') (*pos)++;
   return res;
+}
+
+static void json_collect_export_targets(const char *s, size_t len, size_t *pos, int depth, bool is_require,
+                                        char **out_targets, uint32_t *out_cnt, uint32_t max_targets, bool *out_overflow) {
+  if (depth > 32 || !json_skip_ws(s, len, pos)) return;
+  if (s[*pos] == '"') {
+    char *t = json_read_string(s, len, pos);
+    if (!t) return;
+    /* Node.js exports targets must stay inside the package (`./...`, no `..` traversal or backslashes) */
+    if (t[0] != '.' || t[1] != '/' || strchr(t, '\\') != NULL || strstr(t, "/../") != NULL ||
+        (strlen(t) >= 3U && strcmp(t + strlen(t) - 3U, "/..") == 0)) {
+      free(t);
+      if (out_overflow) *out_overflow = true;
+      return;
+    }
+    for (uint32_t i = 0; i < *out_cnt; i++) {
+      if (strcmp(out_targets[i], t) == 0) { free(t); return; }
+    }
+    if (*out_cnt < max_targets) out_targets[(*out_cnt)++] = t;
+    else { free(t); if (out_overflow) *out_overflow = true; }
+    return;
+  }
+  if (s[*pos] == '[') {
+    (*pos)++;
+    while (json_skip_ws(s, len, pos) && s[*pos] != ']') {
+      size_t before = *pos;
+      json_collect_export_targets(s, len, pos, depth + 1, is_require, out_targets, out_cnt, max_targets, out_overflow);
+      if (*pos == before) json_skip_value(s, len, pos);
+      if (*pos == before) break;
+      json_skip_ws(s, len, pos);
+      if (*pos < len && s[*pos] == ',') (*pos)++;
+    }
+    if (*pos < len && s[*pos] == ']') (*pos)++;
+    return;
+  }
+  if (s[*pos] != '{') { json_skip_value(s, len, pos); return; }
+  (*pos)++;
+  while (json_skip_ws(s, len, pos) && s[*pos] != '}') {
+    if (s[*pos] != '"') break;
+    char *key = json_read_string(s, len, pos);
+    if (!key) break;
+    json_skip_ws(s, len, pos);
+    if (*pos < len && s[*pos] == ':') (*pos)++;
+    bool ignored_branch = (strcmp(key, "types") == 0) ||
+                          (is_require && (strcmp(key, "import") == 0 || strcmp(key, "module") == 0)) ||
+                          (!is_require && strcmp(key, "require") == 0);
+    if (!ignored_branch) {
+      json_collect_export_targets(s, len, pos, depth + 1, is_require, out_targets, out_cnt, max_targets, out_overflow);
+    } else {
+      json_skip_value(s, len, pos);
+    }
+    free(key);
+    json_skip_ws(s, len, pos);
+    if (*pos < len && s[*pos] == ',') (*pos)++;
+  }
+  if (*pos < len && s[*pos] == '}') (*pos)++;
+}
+
+static uint32_t pkg_json_collect_export_targets(const char *s, size_t len, const char *subpath, bool is_require,
+                                                char **out_targets, uint32_t max_targets, bool *out_overflow) {
+  uint32_t cnt = 0;
+  if (out_overflow) *out_overflow = false;
+  size_t pos = 0;
+  if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return 0;
+  pos++;
+  bool is_root = (strcmp(subpath, ".") == 0);
+  while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
+    if (s[pos] != '"') break;
+    char *key = json_read_string(s, len, &pos);
+    if (!key) break;
+    json_skip_ws(s, len, &pos);
+    if (pos < len && s[pos] == ':') pos++;
+    if (strcmp(key, "exports") == 0) {
+      if (json_skip_ws(s, len, &pos)) {
+        if (s[pos] == '"' && is_root) {
+          json_collect_export_targets(s, len, &pos, 0, is_require, out_targets, &cnt, max_targets, out_overflow);
+        } else if (s[pos] == '{') {
+          size_t saved = pos;
+          pos++;
+          bool saw_sub = false;
+          while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
+            if (s[pos] != '"') break;
+            char *ek = json_read_string(s, len, &pos);
+            if (!ek) break;
+            if (ek[0] == '.') saw_sub = true;
+            json_skip_ws(s, len, &pos);
+            if (pos < len && s[pos] == ':') pos++;
+            if (strcmp(ek, subpath) == 0) {
+              json_collect_export_targets(s, len, &pos, 0, is_require, out_targets, &cnt, max_targets, out_overflow);
+            } else {
+              json_skip_value(s, len, &pos);
+            }
+            free(ek);
+            json_skip_ws(s, len, &pos);
+            if (pos < len && s[pos] == ',') pos++;
+          }
+          if (pos < len && s[pos] == '}') pos++;
+          if (!saw_sub && is_root && cnt == 0U && !(out_overflow && *out_overflow)) {
+            size_t p2 = saved;
+            json_collect_export_targets(s, len, &p2, 0, is_require, out_targets, &cnt, max_targets, out_overflow);
+          }
+        } else {
+          json_skip_value(s, len, &pos);
+        }
+      }
+      free(key);
+      break;
+    } else {
+      json_skip_value(s, len, &pos);
+    }
+    free(key);
+    json_skip_ws(s, len, &pos);
+    if (pos < len && s[pos] == ',') pos++;
+  }
+  return cnt;
 }
 
 /* Resolve package.json `exports` / `module` / `browser` / `main` for `subpath` ("." or "./sub").
@@ -816,6 +929,85 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
   return NULL;
 }
 
+static uint32_t resolver_collect_export_paths(bnd_resolver_t *r, const char *from_file, const char *spec,
+                                              bool is_require, char **out_paths, uint32_t max_paths) {
+  if (!from_file || !spec || !spec[0] || is_relative_spec(spec)) return 0;
+  const char *slash = strchr(spec, '/');
+  if (spec[0] == '@' && slash) slash = strchr(slash + 1, '/');
+  char *pkg_name = slash ? bnd_strndup(spec, (size_t)(slash - spec)) : bnd_strdup(spec);
+  char *subpath = NULL;
+  if (slash && slash[1] != '\0') {
+    size_t sl = strlen(slash);
+    subpath = (char *)malloc(sl + 2U);
+    if (subpath) { subpath[0] = '.'; memcpy(subpath + 1, slash, sl + 1U); }
+  } else {
+    subpath = bnd_strdup(".");
+  }
+  if (!pkg_name || !subpath) { free(pkg_name); free(subpath); return 0; }
+  char *cur = path_dirname(from_file);
+  uint32_t out_cnt = 0;
+  for (int up = 0; cur && up < 32 && out_cnt == 0U; up++) {
+    char *nm = path_join_norm(cur, "node_modules");
+    if (nm) {
+      char *pkg_dir = path_join_norm(nm, pkg_name);
+      free(nm);
+      if (pkg_dir) {
+        char *pj = path_join_norm(pkg_dir, "package.json");
+        if (pj) {
+          uint32_t pj_len = 0;
+          uint8_t *pj_data = resolver_read_file(r, pj, &pj_len);
+          free(pj);
+          if (pj_data) {
+            char *raw_targets[16];
+            bool overflow = false;
+            uint32_t raw_cnt = pkg_json_collect_export_targets((const char *)pj_data, pj_len, subpath, is_require, raw_targets, 16U, &overflow);
+            free(pj_data);
+            if (overflow) {
+              for (uint32_t i = 0; i < raw_cnt; i++) free(raw_targets[i]);
+              free(pkg_dir);
+              break;
+            }
+            size_t pkg_dir_len = strlen(pkg_dir);
+            for (uint32_t i = 0; i < raw_cnt; i++) {
+              char *joined = path_join_norm(pkg_dir, raw_targets[i]);
+              free(raw_targets[i]);
+              if (!joined || strncmp(joined, pkg_dir, pkg_dir_len) != 0 ||
+                  (joined[pkg_dir_len] != '/' && joined[pkg_dir_len] != '\\')) {
+                free(joined);
+                for (uint32_t k = 0; k < out_cnt; k++) free(out_paths[k]);
+                out_cnt = 0;
+                for (uint32_t k = i + 1U; k < raw_cnt; k++) free(raw_targets[k]);
+                break;
+              }
+              char *found = resolver_probe(r, joined);
+              free(joined);
+              if (!found) {
+                for (uint32_t k = 0; k < out_cnt; k++) free(out_paths[k]);
+                out_cnt = 0;
+                for (uint32_t k = i + 1U; k < raw_cnt; k++) free(raw_targets[k]);
+                break;
+              }
+              if (out_cnt < max_paths) out_paths[out_cnt++] = found;
+              else free(found);
+            }
+            free(pkg_dir);
+            break;
+          }
+        }
+        free(pkg_dir);
+      }
+    }
+    char *parent = path_dirname(cur);
+    if (!parent || strcmp(parent, cur) == 0) { free(parent); break; }
+    free(cur);
+    cur = parent;
+  }
+  free(cur);
+  free(pkg_name);
+  free(subpath);
+  return out_cnt;
+}
+
 static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require, bool *is_external) {
   *is_external = false;
   if (!spec || !spec[0]) return NULL;
@@ -877,12 +1069,8 @@ static int32_t ext_exp_ht_find(const bnd_mod_t *m, const ext_exp_ht_t *ht, const
   }
 }
 
-static int32_t ext_exp_load(ext_exp_cache_t *c, bnd_resolver_t *r, const char *from_file, const char *spec, bool is_cjs_req) {
-  if (!from_file || !spec) return -1;
-  bool env_cond = false;
-  char *resolved = resolver_resolve_path(r, from_file, spec, is_cjs_req, NULL, &env_cond);
-  /* If package.json branches on runtime environment conditions (`browser`/`node`/etc.), do not pin statically */
-  if (!resolved || env_cond) { free(resolved); return -1; }
+static int32_t ext_exp_load_file(ext_exp_cache_t *c, bnd_resolver_t *r, char *resolved) {
+  if (!resolved) return -1;
   for (uint32_t i = 0; i < c->count; i++) {
     if (c->mods[i].path && strcmp(c->mods[i].path, resolved) == 0) {
       free(resolved);
@@ -933,6 +1121,43 @@ static int32_t ext_exp_load(ext_exp_cache_t *c, bnd_resolver_t *r, const char *f
     }
   }
   return (int32_t)idx;
+}
+
+static int32_t ext_exp_load(ext_exp_cache_t *c, bnd_resolver_t *r, const char *from_file, const char *spec, bool is_cjs_req) {
+  if (!from_file || !spec) return -1;
+  bool env_cond = false;
+  char *resolved = resolver_resolve_path(r, from_file, spec, is_cjs_req, NULL, &env_cond);
+  /* If package.json branches on runtime environment conditions (`browser`/`node`/etc.), do not pin statically */
+  if (!resolved || env_cond) { free(resolved); return -1; }
+  return ext_exp_load_file(c, r, resolved);
+}
+
+static uint32_t ext_exp_load_branches(ext_exp_cache_t *c, bnd_resolver_t *r, const char *from_file, const char *spec,
+                                      bool is_cjs_req, int32_t out_mods[16]) {
+  if (!from_file || !spec) return 0;
+  bool env_cond = false;
+  char *resolved = resolver_resolve_path(r, from_file, spec, is_cjs_req, NULL, &env_cond);
+  if (resolved && !env_cond) {
+    int32_t m = ext_exp_load_file(c, r, resolved);
+    if (m < 0) return 0;
+    out_mods[0] = m;
+    return 1U;
+  }
+  free(resolved);
+  if (!env_cond) return 0;
+  char *paths[16];
+  uint32_t pcnt = resolver_collect_export_paths(r, from_file, spec, is_cjs_req, paths, 16U);
+  if (pcnt == 0U) return 0;
+  uint32_t loaded = 0;
+  for (uint32_t i = 0; i < pcnt; i++) {
+    int32_t m = ext_exp_load_file(c, r, paths[i]);
+    if (m < 0) {
+      for (uint32_t k = i + 1U; k < pcnt; k++) free(paths[k]);
+      return 0;
+    }
+    out_mods[loaded++] = m;
+  }
+  return loaded;
 }
 
 static ext_exp_status_t ext_exp_resolve_origin_rec(ext_exp_cache_t *c, bnd_resolver_t *r, int32_t mod_idx,
@@ -1029,6 +1254,48 @@ static ext_exp_status_t ext_exp_resolve_origin(ext_exp_cache_t *c, bnd_resolver_
                                                int32_t *out_mod, const char **out_name) {
   uint64_t stack_keys[64];
   return ext_exp_resolve_origin_rec(c, r, mod_idx, name, depth, stack_keys, 0U, out_mod, out_name);
+}
+
+/* Resolve `name` across all environment-condition branches of an external specifier.
+ * Returns EXT_EXP_FOUND with `*out_pkg_only == false` when every branch resolves to the exact same origin
+ * `(out_mod, out_name)`; returns EXT_EXP_FOUND with `*out_pkg_only == true` when every branch exports `name`
+ * (so this package is guaranteed to provide `name` in all runtimes, even if branch files differ);
+ * returns EXT_EXP_NOT_FOUND when NO branch exports `name`; returns EXT_EXP_UNKNOWN if branches disagree. */
+static ext_exp_status_t ext_exp_resolve_origin_branches(ext_exp_cache_t *c, bnd_resolver_t *r,
+                                                        const char *from_file, const char *spec, bool is_cjs_req,
+                                                        const char *name, int32_t *out_mod, const char **out_name,
+                                                        bool *out_pkg_only) {
+  *out_mod = -1;
+  *out_name = NULL;
+  if (out_pkg_only) *out_pkg_only = false;
+  int32_t bmods[16];
+  uint32_t bcnt = ext_exp_load_branches(c, r, from_file, spec, is_cjs_req, bmods);
+  if (bcnt == 0U) return EXT_EXP_UNKNOWN;
+  uint32_t found_cnt = 0;
+  bool same_origin = true;
+  int32_t first_m = -1;
+  const char *first_n = NULL;
+  for (uint32_t i = 0; i < bcnt; i++) {
+    int32_t bm = -1;
+    const char *bn = NULL;
+    ext_exp_status_t st = ext_exp_resolve_origin(c, r, bmods[i], name, 0U, &bm, &bn);
+    if (st == EXT_EXP_AMBIGUOUS) return EXT_EXP_AMBIGUOUS;
+    if (st == EXT_EXP_UNKNOWN) return EXT_EXP_UNKNOWN;
+    if (st == EXT_EXP_FOUND) {
+      if (found_cnt == 0U) { first_m = bm; first_n = bn; }
+      else if (first_m != bm || !first_n || !bn || strcmp(first_n, bn) != 0) same_origin = false;
+      found_cnt++;
+    }
+  }
+  if (found_cnt == 0U) return EXT_EXP_NOT_FOUND;
+  if (found_cnt < bcnt) return EXT_EXP_UNKNOWN; /* some env branches export `name` and others do not */
+  if (same_origin) {
+    *out_mod = first_m;
+    *out_name = first_n;
+    return EXT_EXP_FOUND;
+  }
+  if (out_pkg_only) *out_pkg_only = true;
+  return EXT_EXP_FOUND;
 }
 
 static void ext_exp_collect_names_rec(ext_exp_cache_t *c, bnd_resolver_t *r, int32_t mod_idx, uint8_t *vis_mods,
@@ -2721,7 +2988,17 @@ static uint32_t emit_ext_star_ns_for_namespace(tmt_min_buf_t *decls, tmt_min_buf
             }
           }
           count++;
-        } else if (rq->target_mod >= 0 && !vis[rq->target_mod] && !g->mods[rq->target_mod].is_cjs) {
+        } else if (rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs) {
+          uint64_t h = (uint64_t)(uint32_t)rq->target_mod ^ 0xC150C150C150ULL;
+          if (!bnd_u64_set_has(&seen, h)) {
+            if (!bnd_u64_set_add(&seen, h)) { decls->oom = true; list->oom = true; break; }
+            if (count > 0U) buf_cstr(list, ", ");
+            char cnb[64];
+            int cl = snprintf(cnb, sizeof(cnb), "__toESM(__require_m%d())", rq->target_mod);
+            if (cl > 0 && (size_t)cl < sizeof(cnb)) tmt_min_buf_append(list, (const uint8_t *)cnb, (size_t)cl);
+            count++;
+          }
+        } else if (rq->target_mod >= 0 && !vis[rq->target_mod]) {
           vis[rq->target_mod] = 1U;
           q[qt++] = (uint32_t)rq->target_mod;
         }
@@ -3697,6 +3974,21 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
         prev_sig = '`';
         continue;
       }
+      if ((sc >= 'a' && sc <= 'z') || (sc >= 'A' && sc <= 'Z') || sc == '_' || sc == '$') {
+        uint32_t id_s = s++;
+        while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z') ||
+                              (js[s] >= '0' && js[s] <= '9') || js[s] == '_' || js[s] == '$')) s++;
+        uint32_t id_len = s - id_s;
+        bool kw_regex = (prev_sig != '.') && (
+          (id_len == 2U && (memcmp(js + id_s, "in", 2U) == 0 || memcmp(js + id_s, "do", 2U) == 0)) ||
+          (id_len == 3U && memcmp(js + id_s, "new", 3U) == 0) ||
+          (id_len == 4U && (memcmp(js + id_s, "case", 4U) == 0 || memcmp(js + id_s, "void", 4U) == 0 || memcmp(js + id_s, "else", 4U) == 0)) ||
+          (id_len == 5U && (memcmp(js + id_s, "throw", 5U) == 0 || memcmp(js + id_s, "yield", 5U) == 0 || memcmp(js + id_s, "await", 5U) == 0)) ||
+          (id_len == 6U && (memcmp(js + id_s, "return", 6U) == 0 || memcmp(js + id_s, "typeof", 6U) == 0 || memcmp(js + id_s, "delete", 6U) == 0)) ||
+          (id_len == 10U && memcmp(js + id_s, "instanceof", 10U) == 0));
+        prev_sig = kw_regex ? '=' : 'I';
+        continue;
+      }
       if ((sc == '+' || sc == '-') && s + 1U < js_len && js[s + 1U] == sc) {
         s += 2U;
         prev_sig = 'I';
@@ -3838,7 +4130,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
                               ectx->mod_to_chunk && ectx->mod_to_chunk[rq->target_mod] != ectx->mod_to_chunk[mid] &&
                               bnd_cjs_import_needs_stub(ectx->g, m, r));
       if (handled_by_stub) continue;
-      char line[128];
+      char line[256];
       if (rq->kind == BND_REQ_IMPORT) {
         bool has_cjs_imp_binding = false;
         for (uint32_t ii = 0; ii < m->import_count; ii++) {
@@ -3847,14 +4139,41 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
             break;
           }
         }
-        int ll = has_cjs_imp_binding
-          ? snprintf(line, sizeof(line), "var __cjs_m%u_%u = __toESM(__require_m%d());\n", mid, r, rq->target_mod)
-          : snprintf(line, sizeof(line), "__require_m%d();\n", rq->target_mod);
-        tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+        if (has_cjs_imp_binding) {
+          /* Snapshot CJS default/named imports at evaluation time (matches Node ESM-CJS interop,
+           * avoids evaluating unrelated getters via `__toESM`, and guards `module.exports = null`). */
+          int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%d();\n", mid, r, rq->target_mod);
+          if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+          for (uint32_t ii = 0; ii < m->import_count; ii++) {
+            const bnd_import_binding_t *ib = &m->imports[ii];
+            if (ib->req_idx != r || ib->is_namespace) continue;
+            const char *iname = ib->cjs_imp_name;
+            char fbuf[48];
+            if (!iname) { snprintf(fbuf, sizeof(fbuf), "__cjs_imp_m%u_%u", mid, ii); iname = fbuf; }
+            if (ib->is_default) {
+              buf_cstr(&m->emitted, "const ");
+              buf_cstr(&m->emitted, iname);
+              ll = snprintf(line, sizeof(line),
+                            " = (__cjs_m%u_%u && __cjs_m%u_%u.__esModule ? __cjs_m%u_%u.default : __cjs_m%u_%u);\n",
+                            mid, r, mid, r, mid, r, mid, r);
+              if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+            } else if (ib->imported_name) {
+              buf_cstr(&m->emitted, "const ");
+              buf_cstr(&m->emitted, iname);
+              ll = snprintf(line, sizeof(line), " = (__cjs_m%u_%u != null ? __cjs_m%u_%u[", mid, r, mid, r);
+              if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+              bnd_json_append_escaped(&m->emitted, (const uint8_t *)ib->imported_name, strlen(ib->imported_name));
+              buf_cstr(&m->emitted, "] : void 0);\n");
+            }
+          }
+        } else {
+          int ll = snprintf(line, sizeof(line), "__require_m%d();\n", rq->target_mod);
+          if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+        }
       } else if (has_cjs_reexp_decl) {
         /* Read directly from `__require_mK()` without `__toESM`'s `Object.assign` so unrelated getters never run */
         int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%d();\n", mid, r, rq->target_mod);
-        tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+        if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
         for (uint32_t e = 0; e < m->export_count; e++) {
           const bnd_export_t *ex = &m->exports[e];
           if (ex->reexport_req != (int32_t)r || ex->decl_idx < 0) continue;
@@ -3865,17 +4184,17 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (strcmp(ex->reexport_imported, "default") == 0) {
             ll = snprintf(line, sizeof(line), " = (__cjs_m%u_%u && __cjs_m%u_%u.__esModule ? __cjs_m%u_%u.default : __cjs_m%u_%u);\n",
                           mid, r, mid, r, mid, r, mid, r);
-            tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+            if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
           } else {
             ll = snprintf(line, sizeof(line), " = (__cjs_m%u_%u != null ? __cjs_m%u_%u[", mid, r, mid, r);
-            tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+            if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
             bnd_json_append_escaped(&m->emitted, (const uint8_t *)ex->reexport_imported, strlen(ex->reexport_imported));
             buf_cstr(&m->emitted, "] : void 0);\n");
           }
         }
       } else {
         int ll = snprintf(line, sizeof(line), "__require_m%d();\n", rq->target_mod);
-        tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
+        if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(&m->emitted, (const uint8_t *)line, (size_t)ll);
       }
     }
   }
@@ -4084,13 +4403,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           rep = od->canonical_name;
         }
       } else if (ib->origin_mod >= 0 && g->mods[ib->origin_mod].is_cjs) {
-        size_t need = 48U + strlen(ib->imported_name);
-        char *dup = (char *)malloc(need);
-        if (dup) {
-          if (ib->is_default) snprintf(dup, need, "__cjs_m%u_%u.default", mid, ib->req_idx);
-          else snprintf(dup, need, "__cjs_m%u_%u.%s", mid, ib->req_idx, ib->imported_name);
-          temp_strs[tcount++] = dup;
-          rep = dup;
+        if (ib->cjs_imp_name) {
+          rep = ib->cjs_imp_name;
+        } else {
+          char *dup = (char *)malloc(48U);
+          if (dup) {
+            snprintf(dup, 48U, "__cjs_imp_m%u_%u", mid, rf->target_idx);
+            temp_strs[tcount++] = dup;
+            rep = dup;
+          }
         }
       }
       if (rep && (strlen(rep) != rf->len || memcmp(m->js + rf->start, rep, rf->len) != 0)) {
@@ -5352,52 +5673,123 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             const char *found_spec = NULL;
             bool multi_ext = false;
             bool multi_same_mod = true; /* every external `export *` candidate sits in module `found_m` */
+            uint32_t ext_star_mods[32];
+            uint32_t ext_star_reqs[32];
+            uint32_t ext_star_cnt = 0U;
+            bool ext_star_overflow = false;
+            int32_t cjs_star_m = -1, cjs_star_r = -1;
+            bool cjs_star_multi = false;
             while (qh < qt) {
               uint32_t u = sq[qh++];
               const bnd_mod_t *um = &g.mods[u];
               for (uint32_t r = 0; r < um->req_count; r++) {
                 const bnd_req_t *urq = &um->reqs[r];
-                if (!urq->is_star_reexport) continue;
+                if (!urq->is_star_reexport || urq->ns_alias) continue;
                 if (urq->is_external && urq->specifier) {
+                  if (ext_star_cnt < 32U) {
+                    ext_star_mods[ext_star_cnt] = u;
+                    ext_star_reqs[ext_star_cnt] = r;
+                    ext_star_cnt++;
+                  } else {
+                    ext_star_overflow = true;
+                  }
                   if (!found_spec) { found_spec = urq->specifier; found_m = (int32_t)u; found_r = (int32_t)r; }
                   else if (strcmp(found_spec, urq->specifier) != 0) {
                     multi_ext = true;
                     if ((int32_t)u != found_m) multi_same_mod = false;
                   }
+                } else if (urq->target_mod >= 0 && g.mods[urq->target_mod].is_cjs) {
+                  if (cjs_star_m < 0) { cjs_star_m = (int32_t)u; cjs_star_r = (int32_t)r; }
+                  else if (g.mods[cjs_star_m].reqs[cjs_star_r].target_mod != urq->target_mod) cjs_star_multi = true;
                 } else if (urq->target_mod >= 0 && !sv[urq->target_mod]) {
                   sv[urq->target_mod] = 1U;
                   sq[qt++] = (uint32_t)urq->target_mod;
                 }
               }
             }
-            if (found_m >= 0 && multi_ext && !multi_same_mod) continue; /* providers spread over modules: unresolved */
-            if (found_m >= 0) {
-              bnd_mod_t *em = &g.mods[found_m];
-              /* When multiple external `export *` exist in `em`, inspect resolvable external ESM files to
-               * distinguish same-origin diamond re-exports (unique binding) from conflicts, and enable direct live re-exports. */
-              if (multi_ext) {
-                bool any_unknown = false, any_ambig = false, any_found = false;
-                int32_t hit_mod = -1, hit_req = -1;
-                const char *hit_name = NULL;
-                for (uint32_t xr = 0; xr < em->req_count; xr++) {
-                  const bnd_req_t *xrq = &em->reqs[xr];
-                  if (!xrq->is_star_reexport || xrq->ns_alias || !xrq->is_external || !xrq->specifier) continue;
-                  int32_t emod = ext_exp_load(&ext_cache, &g.resolver, em->path, xrq->specifier, ext_cache.is_cjs_output);
-                  int32_t om = -1;
-                  const char *on = NULL;
-                  ext_exp_status_t st = ext_exp_resolve_origin(&ext_cache, &g.resolver, emod, need_name, 0U, &om, &on);
-                  if (st == EXT_EXP_AMBIGUOUS) { any_ambig = true; break; }
-                  if (st == EXT_EXP_UNKNOWN) { any_unknown = true; break; }
-                  if (st == EXT_EXP_FOUND) {
-                    if (!any_found) { any_found = true; hit_mod = om; hit_name = on; hit_req = (int32_t)xr; }
-                    else if (hit_mod != om || !hit_name || !on || strcmp(hit_name, on) != 0) { any_ambig = true; break; }
+            /* Internal CommonJS `export * from './x.cjs'` -> materialize named CJS re-export on `cjs_star_m` */
+            if (found_m < 0 && cjs_star_m >= 0 && !cjs_star_multi) {
+              bnd_mod_t *cem = &g.mods[cjs_star_m];
+              int32_t cjs_stmt_idx = -1;
+              uint32_t crstart = cem->reqs[cjs_star_r].start;
+              for (uint32_t s = 0; s < cem->stmt_count; s++) {
+                if (cem->stmts[s].kind == BND_STMT_REEXPORT && cem->stmts[s].start == crstart) { cjs_stmt_idx = (int32_t)s; break; }
+              }
+              if (cjs_stmt_idx >= 0) {
+                const char *dname = (bnd_is_simple_ident(need_name) && !bnd_is_js_reserved(need_name)) ? need_name : "__cjs_reexp";
+                if (cem->decl_count >= cem->decl_cap) {
+                  uint32_t ncap = cem->decl_cap ? cem->decl_cap * 2U : 8U;
+                  bnd_decl_t *na = (bnd_decl_t *)realloc(cem->decls, (size_t)ncap * sizeof(bnd_decl_t));
+                  if (na) { cem->decls = na; cem->decl_cap = ncap; }
+                }
+                if (cem->export_count >= cem->export_cap) {
+                  uint32_t ncap = cem->export_cap ? cem->export_cap * 2U : 8U;
+                  bnd_export_t *na = (bnd_export_t *)realloc(cem->exports, (size_t)ncap * sizeof(bnd_export_t));
+                  if (na) { cem->exports = na; cem->export_cap = ncap; }
+                }
+                if (cem->decl_count < cem->decl_cap && cem->export_count < cem->export_cap) {
+                  char *ddup = bnd_strdup(dname);
+                  char *edup = bnd_strdup(need_name);
+                  char *idup = bnd_strdup(need_name);
+                  if (ddup && edup && idup) {
+                    uint32_t di = cem->decl_count++;
+                    uint32_t ei = cem->export_count++;
+                    memset(&cem->decls[di], 0, sizeof(bnd_decl_t));
+                    cem->decls[di].name = ddup;
+                    cem->decls[di].name_hash = bnd_fnv1a_cstr(ddup);
+                    cem->decls[di].kind = BND_DECL_CONST;
+                    cem->decls[di].stmt_idx = (uint32_t)cjs_stmt_idx;
+                    cem->decls[di].name_start = UINT32_MAX;
+                    cem->decls[di].is_exported = true;
+                    cem->decls[di].cjs_reexport_idx_plus1 = ei + 1U;
+                    memset(&cem->exports[ei], 0, sizeof(bnd_export_t));
+                    cem->exports[ei].exported_name = edup;
+                    cem->exports[ei].reexport_imported = idup;
+                    cem->exports[ei].reexport_req = cjs_star_r;
+                    cem->exports[ei].decl_idx = (int32_t)di;
+                  } else {
+                    free(ddup); free(edup); free(idup);
                   }
                 }
-                if (!any_unknown && !any_ambig && any_found && hit_req >= 0) {
-                  multi_ext = false;
-                  found_r = hit_req;
+              }
+              continue;
+            }
+            if (found_m >= 0 && multi_ext && !ext_star_overflow) {
+              /* Inspect all external `export *` candidates (even across separate barrel modules!) using
+               * multi-branch conditional-exports analysis to distinguish same-origin diamonds and unique
+               * environment-invariant providers from conflicts. */
+              bool any_unknown = false, any_ambig = false, any_found = false;
+              int32_t hit_mod = -1, hit_u = -1, hit_req = -1;
+              const char *hit_name = NULL;
+              bool hit_pkg_only = false;
+              for (uint32_t xi = 0; xi < ext_star_cnt; xi++) {
+                const bnd_mod_t *xm = &g.mods[ext_star_mods[xi]];
+                const bnd_req_t *xrq = &xm->reqs[ext_star_reqs[xi]];
+                int32_t om = -1;
+                const char *on = NULL;
+                bool pkg_only = false;
+                ext_exp_status_t st = ext_exp_resolve_origin_branches(&ext_cache, &g.resolver, xm->path, xrq->specifier,
+                                                                      ext_cache.is_cjs_output, need_name, &om, &on, &pkg_only);
+                if (st == EXT_EXP_AMBIGUOUS) { any_ambig = true; break; }
+                if (st == EXT_EXP_UNKNOWN) { any_unknown = true; break; }
+                if (st == EXT_EXP_FOUND) {
+                  if (!any_found) {
+                    any_found = true; hit_mod = om; hit_name = on; hit_pkg_only = pkg_only;
+                    hit_u = (int32_t)ext_star_mods[xi]; hit_req = (int32_t)ext_star_reqs[xi];
+                  } else if (hit_pkg_only || pkg_only || hit_mod != om || !hit_name || !on || strcmp(hit_name, on) != 0) {
+                    any_ambig = true; break;
+                  }
                 }
               }
+              if (!any_unknown && !any_ambig && any_found && hit_u >= 0 && hit_req >= 0) {
+                multi_ext = false;
+                found_m = hit_u;
+                found_r = hit_req;
+              }
+            }
+            if (found_m >= 0 && multi_ext && !multi_same_mod) continue; /* unresolved multi-barrel fallback */
+            if (found_m >= 0) {
+              bnd_mod_t *em = &g.mods[found_m];
               int32_t ext_stmt_idx = -1;
               uint32_t rstart = em->reqs[found_r].start;
               for (uint32_t s = 0; s < em->stmt_count; s++) {
@@ -6079,12 +6471,33 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
   }
-  /* Assign collision-free names for CJS external re-export holders and ESM multi-star re-export values
-   * now that all inner/global names and external imports are in `reserved`. */
+  /* Assign collision-free names for CJS import snapshots, CJS external re-export holders, and ESM multi-star
+   * re-export values now that all inner/global names and external imports are in `reserved`. */
   uint32_t ext_val_seq = 0;
   for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
     bnd_mod_t *m = &g.mods[mid];
     if (!m->any_live) continue;
+    for (uint32_t ii = 0; ii < m->import_count && !reserve_oom; ii++) {
+      bnd_import_binding_t *ib = &m->imports[ii];
+      if (ib->is_namespace || ib->req_idx >= m->req_count) continue;
+      int32_t tm = m->reqs[ib->req_idx].target_mod;
+      if (tm < 0 || !g.mods[tm].is_cjs) continue;
+      char base[64], cand[80];
+      snprintf(base, sizeof(base), "__cjs_imp_m%u_%u", mid, ii);
+      uint64_t bh = bnd_fnv1a_cstr(base);
+      const char *chosen = base;
+      uint64_t ch = bh;
+      if (bnd_u64_set_has(&reserved, bh)) {
+        uint32_t suffix = 1U;
+        for (;;) {
+          snprintf(cand, sizeof(cand), "%s$%u", base, suffix++);
+          ch = bnd_fnv1a_cstr(cand);
+          if (!bnd_u64_set_has(&reserved, ch)) { chosen = cand; break; }
+        }
+      }
+      ib->cjs_imp_name = bnd_strdup(chosen);
+      if (!ib->cjs_imp_name || !bnd_u64_set_add(&reserved, ch)) { reserve_oom = true; break; }
+    }
     if (opts->format == TMT_BND_FMT_CJS) {
       for (uint32_t ri = 0; ri < m->req_count && !reserve_oom; ri++) {
         bnd_req_t *rq = &m->reqs[ri];
@@ -6778,6 +7191,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               tmt_min_buf_free(&hbuf);
               link_oom = true;
             } else {
+              tmt_min_map_t hmin_map;
+              tmt_min_map_init(&hmin_map);
+              bool h_did_min = false;
               if (opts->flags & TMT_BND_OPT_MINIFY) {
                 uint32_t mflags = TMT_MIN_WHITESPACE | TMT_MIN_SYNTAX | TMT_MIN_IDENTIFIERS | TMT_MIN_MODULE;
                 if (opts->flags & TMT_BND_OPT_KEEP_NAMES) mflags |= TMT_MIN_KEEP_NAMES;
@@ -6785,9 +7201,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 tmt_minify_opts_t mopts = { mflags, opts->defines, opts->define_count };
                 tmt_min_buf_t hmin;
                 tmt_min_buf_init(&hmin);
-                if (tmt_minify_js_mapped(hbuf.data, (uint32_t)hbuf.len, &mopts, &hmin, NULL)) {
+                if (tmt_minify_js_mapped(hbuf.data, (uint32_t)hbuf.len, &mopts, &hmin, want_sm ? &hmin_map : NULL)) {
                   tmt_min_buf_free(&hbuf);
                   hbuf = hmin;
+                  h_did_min = true;
                 } else {
                   tmt_min_buf_free(&hmin);
                 }
@@ -6795,18 +7212,62 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               if (extra_chunk_count >= extra_chunk_cap) {
                 uint32_t nc = extra_chunk_cap ? extra_chunk_cap * 2U : 4U;
                 tmt_bnd_chunk_t *na = (tmt_bnd_chunk_t *)realloc(extra_chunks, (size_t)nc * sizeof(tmt_bnd_chunk_t));
-                if (!na) { tmt_min_buf_free(&hbuf); link_oom = true; }
+                if (!na) { tmt_min_map_free(&hmin_map); tmt_min_buf_free(&hbuf); link_oom = true; }
                 else { extra_chunks = na; extra_chunk_cap = nc; }
               }
               if (!link_oom) {
                 char *fn_dup = bnd_strdup(hname);
-                if (!fn_dup) { tmt_min_buf_free(&hbuf); link_oom = true; }
+                if (!fn_dup) { tmt_min_map_free(&hmin_map); tmt_min_buf_free(&hbuf); link_oom = true; }
                 else {
                   tmt_bnd_chunk_t *ech = &extra_chunks[extra_chunk_count++];
                   memset(ech, 0, sizeof(*ech));
                   ech->file_name = fn_dup;
                   ech->code = hbuf.data;
                   ech->code_len = hbuf.len;
+                  if (want_sm) {
+                    /* Build SourceMap v3 mapping each re-export line back to its originating `export { ... } from` line */
+                    uint32_t h_sm_cnt = 1U;
+                    for (uint32_t mi = 0; mi < cp->mod_count; mi++) {
+                      const bnd_mod_t *cm = &g.mods[cp->mods[mi]];
+                      for (uint32_t e = 0; e < cm->export_count; e++) {
+                        const bnd_export_t *ex = &cm->exports[e];
+                        if (ex->decl_idx < 0 || ex->reexport_req < 0 || !ex->reexport_imported) continue;
+                        const bnd_decl_t *dc = &cm->decls[ex->decl_idx];
+                        if (!dc->cjs_reexport_idx_plus1 || !dc->canonical_name) continue;
+                        if (cm->reqs[ex->reexport_req].target_mod != (int32_t)smid) continue;
+                        if (!bnd_cjs_import_needs_stub(&g, cm, (uint32_t)ex->reexport_req)) continue;
+                        h_sm_cnt++;
+                      }
+                    }
+                    sm_line_map_t *h_sm = (sm_line_map_t *)malloc((size_t)h_sm_cnt * sizeof(sm_line_map_t));
+                    if (!h_sm || hmin_map.oom) {
+                      free(h_sm);
+                      link_oom = true;
+                    } else {
+                      uint32_t hi = 0;
+                      h_sm[hi++] = (sm_line_map_t){ -1, 0, 0, -1 };
+                      for (uint32_t mi = 0; mi < cp->mod_count; mi++) {
+                        const bnd_mod_t *cm = &g.mods[cp->mods[mi]];
+                        for (uint32_t e = 0; e < cm->export_count; e++) {
+                          const bnd_export_t *ex = &cm->exports[e];
+                          if (ex->decl_idx < 0 || ex->reexport_req < 0 || !ex->reexport_imported) continue;
+                          const bnd_decl_t *dc = &cm->decls[ex->decl_idx];
+                          if (!dc->cjs_reexport_idx_plus1 || !dc->canonical_name) continue;
+                          if (cm->reqs[ex->reexport_req].target_mod != (int32_t)smid) continue;
+                          if (!bnd_cjs_import_needs_stub(&g, cm, (uint32_t)ex->reexport_req)) continue;
+                          uint32_t sp_t = 0, ol_t = 0, oc_t = 0;
+                          if (cm->js) mod_js_off_to_orig_lc(cm, cm->reqs[ex->reexport_req].start, &sp_t, &ol_t, &oc_t);
+                          h_sm[hi++] = (sm_line_map_t){ (int32_t)mi, (int32_t)ol_t, (int32_t)oc_t, -1 };
+                        }
+                      }
+                      if (!build_sourcemap_v3(ech->file_name, &g, cp->mods, cp->mod_count, h_sm, hi,
+                                              h_did_min ? &hmin_map : NULL, &ech->map, &ech->map_len)) {
+                        link_oom = true;
+                      }
+                      free(h_sm);
+                    }
+                  }
+                  tmt_min_map_free(&hmin_map);
                   buf_cstr(&buf, "import { ");
                   tmt_min_buf_append(&buf, reexp_specs.data, reexp_specs.len);
                   buf_cstr(&buf, " } from './");
@@ -7560,7 +8021,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               /* Gather ALL external star targets reachable from `mid`; only relax conflicts when every target resolves */
               uint8_t *evis = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
               uint32_t *eq = (uint32_t *)malloc((size_t)(g.mod_count ? g.mod_count : 1U) * sizeof(uint32_t));
-              int32_t ext_mods[32];
+              const char *ext_froms[32];
+              const char *ext_specs[32];
+              int32_t ext_bmods[32][16];
+              uint32_t ext_bcnt[32];
               uint32_t ext_mc = 0U;
               bool all_ext_resolved = true;
               if (!evis || !eq) {
@@ -7577,9 +8041,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                     if (!rq->is_star_reexport || rq->ns_alias) continue;
                     if (rq->is_external && rq->specifier) {
                       if (ext_mc >= 32U) { all_ext_resolved = false; break; }
-                      int32_t emod = ext_exp_load(&ext_cache, &g.resolver, um->path, rq->specifier, ext_cache.is_cjs_output);
-                      if (emod < 0) { all_ext_resolved = false; break; }
-                      ext_mods[ext_mc++] = emod;
+                      uint32_t bc = ext_exp_load_branches(&ext_cache, &g.resolver, um->path, rq->specifier,
+                                                          ext_cache.is_cjs_output, ext_bmods[ext_mc]);
+                      if (bc == 0U) { all_ext_resolved = false; break; }
+                      ext_froms[ext_mc] = um->path;
+                      ext_specs[ext_mc] = rq->specifier;
+                      ext_bcnt[ext_mc] = bc;
+                      ext_mc++;
                     } else if (rq->target_mod >= 0 && !evis[rq->target_mod] && !g.mods[rq->target_mod].is_cjs) {
                       evis[rq->target_mod] = 1U;
                       eq[eqt++] = (uint32_t)rq->target_mod;
@@ -7601,7 +8069,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   memset(vis_mods, 0, sizeof(vis_mods));
                   const char **mnames = NULL;
                   uint32_t mcnt = 0, mcap = 0;
-                  ext_exp_collect_names_rec(&ext_cache, &g.resolver, ext_mods[ei], vis_mods, &per_mod_seen, &mnames, &mcnt, &mcap);
+                  for (uint32_t bi = 0; bi < ext_bcnt[ei] && !ext_cache.oom; bi++) {
+                    ext_exp_collect_names_rec(&ext_cache, &g.resolver, ext_bmods[ei][bi], vis_mods, &per_mod_seen, &mnames, &mcnt, &mcap);
+                  }
                   for (uint32_t ki = 0; ki < mcnt && !ext_cache.oom; ki++) {
                     const char *kn = mnames[ki];
                     uint64_t kh = bnd_fnv1a_cstr(kn);
@@ -7636,10 +8106,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   for (uint32_t ei = 0; ei < ext_mc; ei++) {
                     int32_t om = -1;
                     const char *on = NULL;
-                    ext_exp_status_t st = ext_exp_resolve_origin(&ext_cache, &g.resolver, ext_mods[ei], kn, 0U, &om, &on);
+                    bool pkg_only = false;
+                    ext_exp_status_t st = ext_exp_resolve_origin_branches(&ext_cache, &g.resolver, ext_froms[ei], ext_specs[ei],
+                                                                          ext_cache.is_cjs_output, kn, &om, &on, &pkg_only);
                     if (st == EXT_EXP_AMBIGUOUS) { any_a = true; break; }
                     if (st == EXT_EXP_UNKNOWN) { any_u = true; break; }
                     if (st == EXT_EXP_FOUND) {
+                      if (pkg_only) { any_a = true; break; }
                       if (fcnt++ == 0U) { hm = om; hn = on; }
                       else if (hm != om || !hn || !on || strcmp(hn, on) != 0) { any_a = true; break; }
                     }
