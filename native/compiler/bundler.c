@@ -881,6 +881,8 @@ typedef struct {
   char *link_error;
 } bnd_graph_t;
 
+#include "bundler-split-order.h"
+
 static void graph_free(bnd_graph_t *g) {
   for (uint32_t i = 0; i < g->mod_count; i++) bnd_mod_free(&g->mods[i]);
   free(g->mods);
@@ -2456,6 +2458,43 @@ static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
          (l == 10U && memcmp(js + s, "instanceof", 10U) == 0);
 }
 
+/* Identifier bytes for the lightweight expression scanners: ASCII word characters, `\uXXXX` escapes and every
+ * non-ASCII UTF-8 byte (`値 / 2` is a division, exactly like `v / 2`). Unicode white space is filtered first by
+ * `bnd_uni_ws_len`. */
+static inline bool bnd_is_id_start_byte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c == '\\' || c >= 0x80U;
+}
+
+static inline bool bnd_is_id_byte(uint8_t c) {
+  return bnd_is_id_start_byte(c) || (c >= '0' && c <= '9');
+}
+
+/* Byte length of a non-ASCII white space / line terminator at `p` (0 if none); `*is_nl` is set for U+2028/U+2029. */
+static inline uint32_t bnd_uni_ws_len(const uint8_t *js, uint32_t limit, uint32_t p, bool *is_nl) {
+  uint8_t c = js[p];
+  if (c == 0xC2U && p + 1U < limit && js[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && p + 2U < limit && js[p + 1U] == 0xBBU && js[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && p + 2U < limit && js[p + 1U] == 0x9AU && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && p + 2U < limit && js[p + 1U] == 0x80U && js[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && p + 2U < limit) {
+    if (js[p + 1U] == 0x80U) {
+      uint8_t t = js[p + 2U];
+      if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
+      if ((t >= 0x80U && t <= 0x8AU) || t == 0xAFU) return 3U;
+    } else if (js[p + 1U] == 0x81U && js[p + 2U] == 0x9FU) {
+      return 3U;
+    }
+  }
+  return 0U;
+}
+
+/* `{` after these keywords opens a statement/class body, never an object literal */
+static inline bool bnd_is_block_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l) {
+  return (l == 4U && memcmp(js + s, "else", 4U) == 0) || (l == 2U && memcmp(js + s, "do", 2U) == 0) ||
+         (l == 3U && memcmp(js + s, "try", 3U) == 0) || (l == 7U && memcmp(js + s, "finally", 7U) == 0) ||
+         (l == 5U && memcmp(js + s, "class", 5U) == 0);
+}
+
 static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p) {
   p++; /* skip opening `/` */
   bool in_cc = false;
@@ -2474,7 +2513,7 @@ static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32
 /* Skip balanced delimiters (`()`, `[]`, `{}`) starting at `pos` inside `[0, limit)`.
  * Handles strings, template literal `${...}` interpolations (bounded recursion), comments,
  * control-condition `)` (`if (x) /}/`), and regex literals (`/}/`). */
-static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch, uint32_t rec_depth) {
+static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch, uint32_t rec_depth, bool expr_ctx) {
   if (pos >= limit || js[pos] != open_ch || rec_depth > 128U) return limit;
   uint32_t d = 1U;
   uint32_t p = pos + 1U;
@@ -2483,21 +2522,36 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
   bool prev_is_ctrl_cond_kw = false;
   uint32_t paren_d = 0U;
   uint8_t paren_is_ctrl[128];
+  /* Last significant token: a punctuator byte, 'i' = operand, 'k' = operator-like keyword (`return`, `typeof`),
+   * 'e' = block-prefix keyword, 'c' = `)` of a control header, 'A' = `=>`. Decides whether `{` opens an object
+   * literal, so that the matching `}` is an operand end (`{ valueOf() {} } / 2` is a division). */
+  uint8_t prev_sig = (open_ch == '{' && expr_ctx) ? (uint8_t)'(' : open_ch;
+  bool top_is_expr = (open_ch != '{') || expr_ctx;
+  uint32_t brace_d = 0U;
+  uint8_t brace_is_obj[128];
+  /* Pending conditional `?` per brace level, so the `:` of `a ? b : {…}` is told apart from a label / `case` */
+  uint8_t tern_pending[129];
+  tern_pending[0] = 0U;
   while (p < limit && d > 0U) {
     uint8_t c = js[p];
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
+    if (c >= 0x80U) {
+      uint32_t wl = bnd_uni_ws_len(js, limit, p, NULL);
+      if (wl) { p += wl; continue; }
+    }
     if (c == '"' || c == '\'' || c == '`') {
       uint8_t q = c; p++;
       while (p < limit && js[p] != q) {
         if (js[p] == '\\' && p + 1U < limit) p += 2U;
         else if (q == '`' && js[p] == '$' && p + 1U < limit && js[p + 1U] == '{') {
-          p = bnd_skip_balanced_rec(js, limit, p + 1U, '{', '}', rec_depth + 1U);
+          p = bnd_skip_balanced_rec(js, limit, p + 1U, '{', '}', rec_depth + 1U, true);
         } else p++;
       }
       if (p < limit) p++;
       prev_can_div = true;
       prev_was_dot = false;
       prev_is_ctrl_cond_kw = false;
+      prev_sig = 'i';
       continue;
     }
     if (c == '/' && p + 1U < limit && js[p + 1U] == '/') {
@@ -2516,6 +2570,7 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
       prev_can_div = true;
       prev_was_dot = false;
       prev_is_ctrl_cond_kw = false;
+      prev_sig = 'i';
       continue;
     }
     if ((c == '+' || c == '-') && p + 1U < limit && js[p + 1U] == c) {
@@ -2532,6 +2587,7 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
       prev_can_div = false;
       prev_was_dot = false;
       prev_is_ctrl_cond_kw = false;
+      prev_sig = '(';
       p++;
       continue;
     }
@@ -2545,17 +2601,59 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
       prev_can_div = !was_ctrl;
       prev_was_dot = false;
       prev_is_ctrl_cond_kw = false;
+      prev_sig = was_ctrl ? 'c' : ')';
       p++;
       continue;
     }
-    if (c == open_ch) { d++; prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; p++; continue; }
-    if (c == close_ch) { d--; prev_can_div = (c != '}'); prev_was_dot = false; prev_is_ctrl_cond_kw = false; p++; continue; }
-    if (c == '[' || c == '{') { prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; p++; continue; }
-    if (c == ']' || c == '}') { prev_can_div = (c != '}'); prev_was_dot = false; prev_is_ctrl_cond_kw = false; p++; continue; }
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+    if (c == '{') {
+      bool is_obj;
+      switch (prev_sig) {
+        case '(': case ',': case '=': case '[': case '?': case '!': case '&': case '|': case '+': case '-':
+        case '*': case '/': case '%': case '<': case '>': case '~': case '^': case '.': case 'k':
+          is_obj = true;
+          break;
+        case 'T': /* `:` of a conditional expression */
+          is_obj = true;
+          break;
+        case ':':
+          /* Property value inside an object literal; label or `case` inside a block */
+          is_obj = brace_d > 0U ? (brace_d <= 128U && brace_is_obj[brace_d - 1U] != 0U) : top_is_expr;
+          break;
+        default:
+          is_obj = false;
+          break;
+      }
+      if (brace_d < 128U) brace_is_obj[brace_d] = is_obj ? 1U : 0U;
+      brace_d++;
+      if (brace_d <= 128U) tern_pending[brace_d] = 0U;
+      if (c == open_ch) d++;
+      prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = '{';
+      p++;
+      continue;
+    }
+    if (c == '}') {
+      bool was_obj = false;
+      if (brace_d > 0U) {
+        brace_d--;
+        if (brace_d < 128U) was_obj = brace_is_obj[brace_d] != 0U;
+      }
+      if (c == close_ch) d--;
+      prev_can_div = was_obj; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = was_obj ? 'i' : '}';
+      p++;
+      continue;
+    }
+    if (c == open_ch) { d++; prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = c; p++; continue; }
+    if (c == close_ch) { d--; prev_can_div = true; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = 'i'; p++; continue; }
+    if (c == '[') { prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = '['; p++; continue; }
+    if (c == ']') { prev_can_div = true; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = 'i'; p++; continue; }
+    if (c == '=' && p + 1U < limit && js[p + 1U] == '>') {
+      prev_can_div = false; prev_was_dot = false; prev_is_ctrl_cond_kw = false; prev_sig = 'A';
+      p += 2U;
+      continue;
+    }
+    if (bnd_is_id_start_byte(c)) {
       uint32_t s = p;
-      while (p < limit && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
-                           (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
+      while (p < limit && bnd_is_id_byte(js[p])) p++;
       uint32_t l = p - s;
       if (prev_is_ctrl_cond_kw && !prev_was_dot && l == 5U && memcmp(js + s, "await", 5U) == 0) {
         /* Keep `prev_is_ctrl_cond_kw` across `for await (...)` */
@@ -2567,6 +2665,7 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
                                 (l == 5U && memcmp(js + s, "while", 5U) == 0));
       }
       prev_can_div = prev_was_dot || !bnd_is_regex_prefix_kw(js, s, l);
+      prev_sig = prev_can_div ? 'i' : (bnd_is_block_prefix_kw(js, s, l) ? 'e' : 'k');
       prev_was_dot = false;
       continue;
     }
@@ -2576,7 +2675,26 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
       prev_can_div = true;
       prev_was_dot = false;
       prev_is_ctrl_cond_kw = false;
+      prev_sig = 'i';
       continue;
+    }
+    prev_sig = c;
+    {
+      uint32_t lvl = brace_d <= 128U ? brace_d : 128U;
+      if (c == '?') {
+        if (p + 1U < limit && (js[p + 1U] == '?' || (js[p + 1U] == '.' && !(p + 2U < limit && js[p + 2U] >= '0' && js[p + 2U] <= '9')))) {
+          /* `??` / `?.` are not conditional operators */
+          prev_was_dot = (js[p + 1U] == '.');
+          prev_can_div = false;
+          prev_is_ctrl_cond_kw = false;
+          p += 2U;
+          continue;
+        }
+        if (tern_pending[lvl] < 255U) tern_pending[lvl]++;
+      } else if (c == ':' && tern_pending[lvl] > 0U) {
+        tern_pending[lvl]--;
+        prev_sig = 'T';
+      }
     }
     prev_was_dot = (c == '.' && !(p + 1U < limit && js[p + 1U] == '.'));
     prev_can_div = false;
@@ -2587,7 +2705,12 @@ static uint32_t bnd_skip_balanced_rec(const uint8_t *js, uint32_t limit, uint32_
 }
 
 static uint32_t bnd_skip_balanced(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch) {
-  return bnd_skip_balanced_rec(js, limit, pos, open_ch, close_ch, 0U);
+  return bnd_skip_balanced_rec(js, limit, pos, open_ch, close_ch, 0U, false);
+}
+
+/* Skip a template literal substitution `${ expr }` starting at its `{` (the contents are an expression) */
+static uint32_t bnd_skip_template_subst(const uint8_t *js, uint32_t limit, uint32_t pos) {
+  return bnd_skip_balanced_rec(js, limit, pos, '{', '}', 0U, true);
 }
 
 /* Scan the end of a concise arrow expression body (`(...) => expr` / `x => expr`), skipping strings,
@@ -2599,12 +2722,19 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
   bool prev_can_div = false;
   bool prev_was_dot = false;
   bool saw_newline = false;
+  /* `function`/`class` keywords at depth 0 whose body `{` has not been consumed yet: a line break before that body
+   * never ends the expression (`() => function ()\n{ ... }`, `() => class extends Base\n{ ... }`). */
+  uint32_t pending_bodies = 0;
   while (p < stmt_end) {
     uint8_t c = js[p];
     if (c == ' ' || c == '\t') { p++; continue; }
     if (c == '\r' || c == '\n') { saw_newline = true; p++; continue; }
     if (c == 0xE2U && p + 2U < stmt_end && js[p + 1U] == 0x80U && (js[p + 2U] == 0xA8U || js[p + 2U] == 0xA9U)) {
       saw_newline = true; p += 3U; continue;
+    }
+    if (c >= 0x80U) {
+      uint32_t wl = bnd_uni_ws_len(js, stmt_end, p, NULL);
+      if (wl) { p += wl; continue; }
     }
     if (c == '/' && p + 1U < stmt_end && js[p + 1U] == '/') {
       p += 2U;
@@ -2621,17 +2751,16 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
       continue;
     }
     /* ASI check at depth 0 after a complete expression followed by a line terminator */
-    if (pd == 0 && bd == 0 && cd == 0 && saw_newline && prev_can_div) {
+    if (pd == 0 && bd == 0 && cd == 0 && saw_newline && prev_can_div && pending_bodies == 0U) {
       bool continues = false;
       if (c == '.' && !(p + 2U < stmt_end && js[p + 1U] == '.' && js[p + 2U] == '.')) continues = true;
       else if (c == '(' || c == '[' || c == '`' || c == '?' || c == ':' || c == '*' || c == '/' || c == '%' ||
                c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '=') continues = true;
       else if ((c == '+' || c == '-') && !(p + 1U < stmt_end && js[p + 1U] == c)) continues = true;
       else if (c == '!' && p + 1U < stmt_end && js[p + 1U] == '=') continues = true;
-      else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+      else if (bnd_is_id_start_byte(c)) {
         uint32_t ie = p;
-        while (ie < stmt_end && ((js[ie] >= 'a' && js[ie] <= 'z') || (js[ie] >= 'A' && js[ie] <= 'Z') ||
-                                 (js[ie] >= '0' && js[ie] <= '9') || js[ie] == '_' || js[ie] == '$')) ie++;
+        while (ie < stmt_end && bnd_is_id_byte(js[ie])) ie++;
         uint32_t il = ie - p;
         if ((il == 2U && memcmp(js + p, "in", 2U) == 0) || (il == 10U && memcmp(js + p, "instanceof", 10U) == 0)) {
           continues = true;
@@ -2645,7 +2774,7 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
       while (p < stmt_end && js[p] != qc) {
         if (js[p] == '\\' && p + 1U < stmt_end) p += 2U;
         else if (qc == '`' && js[p] == '$' && p + 1U < stmt_end && js[p + 1U] == '{') {
-          p = bnd_skip_balanced(js, stmt_end, p + 1U, '{', '}');
+          p = bnd_skip_template_subst(js, stmt_end, p + 1U);
         } else p++;
       }
       if (p < stmt_end) p++;
@@ -2694,12 +2823,24 @@ static uint32_t bnd_skip_arrow_expr_body(const uint8_t *js, uint32_t stmt_end, u
     if (c == ')') { if (pd > 0) pd--; prev_can_div = true; prev_was_dot = false; p++; last_tok_end = p; continue; }
     if (c == '[') { bd++; prev_can_div = false; prev_was_dot = false; p++; last_tok_end = p; continue; }
     if (c == ']') { if (bd > 0) bd--; prev_can_div = true; prev_was_dot = false; p++; last_tok_end = p; continue; }
+    if (c == '{' && pd == 0 && bd == 0 && cd == 0 && pending_bodies > 0U) {
+      /* Function/class body: skip it as a unit; the function/class expression is then a complete operand */
+      pending_bodies--;
+      p = bnd_skip_balanced(js, stmt_end, p, '{', '}');
+      prev_can_div = true;
+      prev_was_dot = false;
+      last_tok_end = p;
+      continue;
+    }
     if (c == '{') { cd++; prev_can_div = false; prev_was_dot = false; p++; last_tok_end = p; continue; }
     if (c == '}') { if (cd > 0) cd--; prev_can_div = true; prev_was_dot = false; p++; last_tok_end = p; continue; }
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+    if (bnd_is_id_start_byte(c)) {
       uint32_t s = p;
-      while (p < stmt_end && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
-                              (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
+      while (p < stmt_end && bnd_is_id_byte(js[p])) p++;
+      if (pd == 0 && bd == 0 && cd == 0 && !prev_was_dot &&
+          ((p - s == 8U && memcmp(js + s, "function", 8U) == 0) || (p - s == 5U && memcmp(js + s, "class", 5U) == 0))) {
+        pending_bodies++;
+      }
       prev_can_div = prev_was_dot || !bnd_is_regex_prefix_kw(js, s, p - s);
       prev_was_dot = false;
       last_tok_end = p;
@@ -2813,7 +2954,7 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
           while (lb < stmt_end && js[lb] != qc) {
             if (js[lb] == '\\' && lb + 1U < stmt_end) lb += 2U;
             else if (qc == '`' && js[lb] == '$' && lb + 1U < stmt_end && js[lb + 1U] == '{') {
-              lb = bnd_skip_balanced(js, stmt_end, lb + 1U, '{', '}');
+              lb = bnd_skip_template_subst(js, stmt_end, lb + 1U);
             } else lb++;
           }
           if (lb < stmt_end) lb++;
@@ -2839,10 +2980,13 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
           prev_was_dot = false;
           continue;
         }
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+        if (c >= 0x80U) {
+          uint32_t wl = bnd_uni_ws_len(js, stmt_end, lb, NULL);
+          if (wl) { lb += wl; continue; }
+        }
+        if (bnd_is_id_start_byte(c)) {
           uint32_t s = lb;
-          while (lb < stmt_end && ((js[lb] >= 'a' && js[lb] <= 'z') || (js[lb] >= 'A' && js[lb] <= 'Z') ||
-                                   (js[lb] >= '0' && js[lb] <= '9') || js[lb] == '_' || js[lb] == '$')) lb++;
+          while (lb < stmt_end && bnd_is_id_byte(js[lb])) lb++;
           uint32_t l = lb - s;
           if (pd == 0 && bd == 0 && !prev_was_dot &&
               ((l == 5U && memcmp(js + s, "class", 5U) == 0) || (l == 8U && memcmp(js + s, "function", 8U) == 0))) {
@@ -2886,10 +3030,9 @@ static bool bnd_find_anon_fn_rhs_span(const uint8_t *js, uint32_t stmt_end, uint
     }
     return false;
   }
-  if ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') || js[p] == '_' || js[p] == '$') {
+  if (bnd_is_id_start_byte(js[p])) {
     uint32_t ie = p + 1U;
-    while (ie < stmt_end && ((js[ie] >= 'a' && js[ie] <= 'z') || (js[ie] >= 'A' && js[ie] <= 'Z') ||
-                             (js[ie] >= '0' && js[ie] <= '9') || js[ie] == '_' || js[ie] == '$')) ie++;
+    while (ie < stmt_end && bnd_is_id_byte(js[ie])) ie++;
     uint32_t ai = bnd_skip_ws_and_comments(js, stmt_end, ie);
     if (ai + 1U < stmt_end && js[ai] == '=' && js[ai + 1U] == '>') {
       uint32_t body = bnd_skip_ws_and_comments(js, stmt_end, ai + 2U);
@@ -4605,22 +4748,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   free(dfs_state);
 
   /* Stage 4: Code Splitting (or single-chunk fast path) */
-  typedef struct {
-    uint32_t *mods;
-    uint32_t mod_count;
-    uint32_t mod_cap;
-    int32_t entry_mod; /* >=0 if static or dynamic entry */
-    bool is_entry;
-    bool is_dynamic;
-    uint32_t *eager_cjs_mods; /* ordered-split CJS modules to execute eagerly at chunk end in source order */
-    uint32_t eager_cjs_count;
-    uint32_t stub_cjs_mod_plus1; /* >0 if this chunk is an eager-CJS stub for module (val - 1) */
-    char *file_name;
-  } chunk_plan_t;
+  typedef bnd_chunk_plan_t chunk_plan_t;
 
   chunk_plan_t *cplans = NULL;
   uint32_t cplan_count = 0;
-  int32_t *mod_to_chunk = (int32_t *)malloc((size_t)(g.mod_count ? g.mod_count : 1U) * sizeof(int32_t));
+  /* One allocation: [0, mod_count) = module -> chunk, [mod_count, 2 * mod_count) = CommonJS module -> stub chunk */
+  int32_t *mod_to_chunk = (int32_t *)malloc((size_t)(g.mod_count ? g.mod_count : 1U) * 2U * sizeof(int32_t));
+  bool split_all_tla = false;
   if (!mod_to_chunk) {
     free(exec_order); free(entry_mods); graph_free(&g);
     out->error_message = bnd_strdup("Out of memory");
@@ -4717,6 +4851,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     /* When `splitting: true` and any statically-reachable non-entry ESM module has top-level await,
      * promote ALL live modules into independent native ESM chunks in O(N) memory (skipping the O(N^2) bitmatrix)! */
     if (has_split_static_tla) {
+      split_all_tla = true;
       for (uint32_t m = 0; m < g.mod_count; m++) {
         if (!g.mods[m].any_live || is_root[m]) continue;
         is_root[m] = 1U;
@@ -4738,7 +4873,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         cplans[ci].mods = (uint32_t *)malloc(sizeof(uint32_t));
         if (!cplans[ci].mods) {
           bnd_u64_set_free(&used_chunk_names);
-          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
           free(cplans); free(roots); free(root_is_entry); free(root_is_dyn); free(is_root);
           free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
           out->error_message = bnd_strdup("Out of memory during code splitting");
@@ -4959,7 +5094,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (!nm) {
           bnd_u64_set_free(&used_chunk_names);
           free(plan_masks); free(masks); free(roots); free(root_is_entry); free(root_is_dyn); free(is_root);
-          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
           free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
           out->error_message = bnd_strdup("Out of memory during code splitting");
           return false;
@@ -4981,317 +5116,17 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
   }
 
-  /* Ordered ESM chunk splitting:
-   * Whenever a module statically imports a same-chunk module BEFORE an external import, cross-chunk import,
-   * or a same-chunk module that transitively imports an external/cross-chunk module (e.g. `main -> one, two`
-   * where `two -> external` or `two` is shared), promote `one` TOGETHER WITH its same-chunk non-entry
-   * transitive dependencies (`leaf`) into a new chunk so:
-   *   1. Native ESM evaluation order (`one -> external -> two`) is preserved even for single-entry graphs.
-   *   2. Private dependencies (`leaf`) move with `one` instead of being stranded in an entry chunk that
-   *      does not export them.
-   *   3. Moved CommonJS modules export `__require_mK` cleanly. */
-  if (splitting && opts->format == TMT_BND_FMT_ESM && g.mod_count > 0U) {
-    int32_t *split_grp = (int32_t *)malloc((size_t)g.mod_count * sizeof(int32_t));
-    uint8_t *has_ext_cross = (uint8_t *)calloc(g.mod_count, 1U);
-    uint32_t *split_roots = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
-    uint32_t *bfs_q = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
-    if (!split_grp || !has_ext_cross || !split_roots || !bfs_q) {
-      free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+  /* Ordered ESM chunk splitting: refine the plan until each root evaluates in native ESM order
+   * (see bundler-split-order.h). TLA graphs already use one chunk per module with source-order imports. */
+  int32_t *stub_of_mod = mod_to_chunk + g.mod_count;
+  for (uint32_t m = 0; m < g.mod_count; m++) stub_of_mod[m] = -1;
+  if (splitting && opts->format == TMT_BND_FMT_ESM && g.mod_count > 0U && !split_all_tla) {
+    if (!bnd_split_plan_order(&g, &cplans, &cplan_count, mod_to_chunk, stub_of_mod)) {
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
       return false;
     }
-    for (;;) {
-      for (uint32_t m = 0; m < g.mod_count; m++) { split_grp[m] = -1; has_ext_cross[m] = 0U; }
-      /* 1. Compute transitive `has_ext_cross[m]` within each chunk */
-      for (uint32_t ci = 0; ci < cplan_count; ci++) {
-        for (uint32_t mi = 0; mi < cplans[ci].mod_count; mi++) {
-          uint32_t cmid = cplans[ci].mods[mi];
-          bnd_mod_t *cm = &g.mods[cmid];
-          for (uint32_t ri = 0; ri < cm->req_count; ri++) {
-            bnd_req_t *rq = &cm->reqs[ri];
-            if (rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT) continue;
-            if (rq->is_external || (rq->target_mod >= 0 && mod_to_chunk[rq->target_mod] != (int32_t)ci)) {
-              has_ext_cross[cmid] = 1U;
-              break;
-            }
-          }
-        }
-        bool prop = true;
-        while (prop) {
-          prop = false;
-          for (uint32_t mi = 0; mi < cplans[ci].mod_count; mi++) {
-            uint32_t cmid = cplans[ci].mods[mi];
-            if (has_ext_cross[cmid]) continue;
-            bnd_mod_t *cm = &g.mods[cmid];
-            for (uint32_t ri = 0; ri < cm->req_count; ri++) {
-              bnd_req_t *rq = &cm->reqs[ri];
-              if ((rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT) &&
-                  rq->target_mod >= 0 && mod_to_chunk[rq->target_mod] == (int32_t)ci &&
-                  has_ext_cross[rq->target_mod]) {
-                has_ext_cross[cmid] = 1U;
-                prop = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-      /* 2. Batch-collect preceding same-chunk roots in FORWARD source order so shared leaves belong to the
-       *    FIRST sibling (`leaf -> one -> two -> ext`), never pull `cmid` itself (guarantees strict progress on cycles!),
-       *    and record per-group eager CJS execution order (`one -> leaf -> ext` AND `one -> ext -> leaf`)! */
-      uint32_t grp_cnt = 0U;
-      typedef struct { uint32_t gid; uint32_t mid; } eager_cjs_ent_t;
-      uint32_t ec_cap = g.mod_count ? g.mod_count : 1U;
-      eager_cjs_ent_t *ec_list = (eager_cjs_ent_t *)malloc((size_t)ec_cap * sizeof(eager_cjs_ent_t));
-      uint8_t *ec_seen = (uint8_t *)calloc(g.mod_count, 1U);
-      uint32_t ec_cnt = 0U;
-      if (!ec_list || !ec_seen) {
-        free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-        free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-        out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-        return false;
-      }
-      for (uint32_t ci = 0; ci < cplan_count; ci++) {
-        /* Walk in reverse post-order (parents/entries before children) so shared dependencies
-         * imported earlier by a parent (e.g. `main -> ext, common, one, parent`, `parent -> two, ext`, `two -> common`)
-         * claim their own chunk before a child's BFS can merge `common` into `two`'s chunk! */
-        for (uint32_t mi = cplans[ci].mod_count; mi-- > 0U; ) {
-          uint32_t cmid = cplans[ci].mods[mi];
-          bnd_mod_t *cm = &g.mods[cmid];
-          int32_t last_ext_ri = -1;
-          for (uint32_t ri = 0; ri < cm->req_count; ri++) {
-            bnd_req_t *rq = &cm->reqs[ri];
-            if (rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT) continue;
-            if (rq->is_external ||
-                (rq->target_mod >= 0 && (mod_to_chunk[rq->target_mod] != (int32_t)ci || has_ext_cross[rq->target_mod]))) {
-              last_ext_ri = (int32_t)ri;
-            }
-          }
-          if (last_ext_ri <= 0) continue;
-          for (uint32_t ri = 0; (int32_t)ri < last_ext_ri; ri++) {
-            bnd_req_t *rq = &cm->reqs[ri];
-            if (rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT) continue;
-            if (rq->target_mod < 0) continue;
-            uint32_t tm = (uint32_t)rq->target_mod;
-            if (mod_to_chunk[tm] != (int32_t)ci) {
-              /* Already in a shared non-entry chunk:
-               * 1. If `tm` shares its chunk with other modules (e.g. a shared ESM module), first isolate `tm`
-               *    into its own CJS chunk so the eager-CJS stub never pulls in unrelated shared ESM early!
-               * 2. Once isolated, create a dedicated eager-CJS stub chunk so static ESM importers execute `tm`
-               *    before subsequent externals WITHOUT leaking eager execution to other entries! */
-              int32_t tc = mod_to_chunk[tm];
-              if (g.mods[tm].is_cjs && tc >= 0 && cplans[tc].entry_mod < 0) {
-                if (cplans[tc].mod_count > 1U) {
-                  if (split_grp[tm] < 0) {
-                    int32_t gid = (int32_t)grp_cnt;
-                    split_roots[grp_cnt++] = tm;
-                    split_grp[tm] = gid;
-                  }
-                  continue;
-                }
-                bool has_stub = false;
-                for (uint32_t sk = 0; sk < cplan_count; sk++) {
-                  if (cplans[sk].stub_cjs_mod_plus1 == tm + 1U) { has_stub = true; break; }
-                }
-                if (!has_stub) {
-                  chunk_plan_t *snc = (chunk_plan_t *)realloc(cplans, (size_t)(cplan_count + 1U) * sizeof(chunk_plan_t));
-                  if (!snc) {
-                    free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-                    for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-                    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-                    out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-                    return false;
-                  }
-                  cplans = snc;
-                  uint32_t sci = cplan_count++;
-                  memset(&cplans[sci], 0, sizeof(chunk_plan_t));
-                  cplans[sci].entry_mod = -1;
-                  cplans[sci].stub_cjs_mod_plus1 = tm + 1U;
-                  char sname[80];
-                  uint64_t shash = bnd_fnv1a_cstr(g.mods[tm].path);
-                  snprintf(sname, sizeof(sname), "chunk-%08x-cjs.js", (uint32_t)(shash ^ (shash >> 32)));
-                  uint32_t sseq = 2U;
-                  for (;;) {
-                    bool clash = false;
-                    for (uint32_t ck = 0; ck < sci; ck++) {
-                      if (cplans[ck].file_name && strcmp(cplans[ck].file_name, sname) == 0) { clash = true; break; }
-                    }
-                    if (!clash) break;
-                    snprintf(sname, sizeof(sname), "chunk-%08x-cjs-%u.js", (uint32_t)(shash ^ (shash >> 32)), sseq++);
-                  }
-                  cplans[sci].file_name = bnd_strdup(sname);
-                  if (!cplans[sci].file_name) {
-                    free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-                    for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-                    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-                    out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-                    return false;
-                  }
-                }
-              }
-              continue;
-            }
-            if (tm == cmid || (int32_t)tm == cplans[ci].entry_mod) continue;
-            if (split_grp[tm] >= 0) {
-              if (g.mods[tm].is_cjs && !ec_seen[tm] && ec_cnt < ec_cap) {
-                ec_seen[tm] = 1U;
-                ec_list[ec_cnt++] = (eager_cjs_ent_t){ (uint32_t)split_grp[tm], tm };
-              }
-              continue;
-            }
-            int32_t gid = (int32_t)grp_cnt;
-            split_roots[grp_cnt++] = tm;
-            if (g.mods[tm].is_cjs && !ec_seen[tm] && ec_cnt < ec_cap) {
-              ec_seen[tm] = 1U;
-              ec_list[ec_cnt++] = (eager_cjs_ent_t){ (uint32_t)gid, tm };
-            }
-            uint32_t bh = 0U, bt = 0U;
-            split_grp[tm] = gid;
-            bfs_q[bt++] = tm;
-            while (bh < bt) {
-              uint32_t u = bfs_q[bh++];
-              bnd_mod_t *um = &g.mods[u];
-              for (uint32_t ur = 0; ur < um->req_count; ur++) {
-                bnd_req_t *urq = &um->reqs[ur];
-                if ((urq->kind == BND_REQ_IMPORT || urq->kind == BND_REQ_REEXPORT || urq->kind == BND_REQ_REQUIRE) &&
-                    urq->target_mod >= 0 && mod_to_chunk[urq->target_mod] == (int32_t)ci) {
-                  uint32_t dep = (uint32_t)urq->target_mod;
-                  /* Never pull `cmid` itself (breaks cycles cleanly!) or the chunk's entry_mod */
-                  if (dep == cmid || (int32_t)dep == cplans[ci].entry_mod || split_grp[dep] >= 0) continue;
-                  split_grp[dep] = gid;
-                  bfs_q[bt++] = dep;
-                }
-              }
-            }
-          }
-        }
-      }
-      /* 2b. Extract any non-entry module stranded in an entry chunk that is referenced from another chunk
-       *     (e.g. cyclic `main -> one -> leaf -> (one, ext)` where `one` moved out while `leaf` stayed in `main.js`).
-       *     Entry chunks never export non-entry module bindings (to keep entry MNO exports clean), so `leaf`
-       *     must live in its own non-entry chunk. */
-      if (grp_cnt == 0U) {
-        for (uint32_t umid = 0; umid < g.mod_count; umid++) {
-          int32_t uc = mod_to_chunk[umid];
-          if (uc < 0) continue;
-          bnd_mod_t *um = &g.mods[umid];
-          for (uint32_t ur = 0; ur < um->req_count; ur++) {
-            bnd_req_t *urq = &um->reqs[ur];
-            if ((urq->kind != BND_REQ_IMPORT && urq->kind != BND_REQ_REEXPORT && urq->kind != BND_REQ_REQUIRE) ||
-                urq->target_mod < 0) continue;
-            uint32_t dep = (uint32_t)urq->target_mod;
-            int32_t dc = mod_to_chunk[dep];
-            if (dc >= 0 && dc != uc && cplans[dc].entry_mod >= 0 && (int32_t)dep != cplans[dc].entry_mod && split_grp[dep] < 0) {
-              int32_t gid = (int32_t)grp_cnt;
-              split_roots[grp_cnt++] = dep;
-              split_grp[dep] = gid;
-            }
-          }
-          for (uint32_t ui = 0; ui < um->import_count; ui++) {
-            int32_t om = um->imports[ui].origin_mod;
-            if (om < 0) continue;
-            uint32_t dep = (uint32_t)om;
-            int32_t dc = mod_to_chunk[dep];
-            if (dc >= 0 && dc != uc && cplans[dc].entry_mod >= 0 && (int32_t)dep != cplans[dc].entry_mod && split_grp[dep] < 0) {
-              int32_t gid = (int32_t)grp_cnt;
-              split_roots[grp_cnt++] = dep;
-              split_grp[dep] = gid;
-            }
-          }
-        }
-      }
-      if (grp_cnt == 0U) { free(ec_list); free(ec_seen); break; }
-      uint32_t old_cplan_count = cplan_count;
-      chunk_plan_t *nc = (chunk_plan_t *)realloc(cplans, (size_t)(old_cplan_count + grp_cnt) * sizeof(chunk_plan_t));
-      if (!nc) {
-        free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-        free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-        out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-        return false;
-      }
-      cplans = nc;
-      /* Zero-initialize ALL new slots immediately before any allocation so OOM cleanup never frees garbage! */
-      memset(&cplans[old_cplan_count], 0, (size_t)grp_cnt * sizeof(chunk_plan_t));
-      cplan_count = old_cplan_count + grp_cnt;
-      for (uint32_t gi = 0; gi < grp_cnt; gi++) {
-        uint32_t new_ci = old_cplan_count + gi;
-        uint32_t rmod = split_roots[gi];
-        char cname[80];
-        uint64_t chash = bnd_fnv1a_cstr(g.mods[rmod].path);
-        snprintf(cname, sizeof(cname), "chunk-%08x.js", (uint32_t)(chash ^ (chash >> 32)));
-        uint32_t cseq = 2U;
-        for (;;) {
-          bool clash = false;
-          for (uint32_t ck = 0; ck < new_ci; ck++) {
-            if (cplans[ck].file_name && strcmp(cplans[ck].file_name, cname) == 0) { clash = true; break; }
-          }
-          if (!clash) break;
-          snprintf(cname, sizeof(cname), "chunk-%08x-%u.js", (uint32_t)(chash ^ (chash >> 32)), cseq++);
-        }
-        cplans[new_ci].file_name = bnd_strdup(cname);
-        cplans[new_ci].entry_mod = -1;
-        if (!cplans[new_ci].file_name) {
-          free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-          free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-          out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-          return false;
-        }
-      }
-      /* Attach ordered eager CJS execution lists to their assigned new chunks */
-      for (uint32_t ei = 0; ei < ec_cnt; ei++) {
-        uint32_t dst = old_cplan_count + ec_list[ei].gid;
-        uint32_t *na = (uint32_t *)realloc(cplans[dst].eager_cjs_mods, (size_t)(cplans[dst].eager_cjs_count + 1U) * sizeof(uint32_t));
-        if (!na) {
-          free(ec_list); free(ec_seen); free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-          for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
-          free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-          out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-          return false;
-        }
-        cplans[dst].eager_cjs_mods = na;
-        cplans[dst].eager_cjs_mods[cplans[dst].eager_cjs_count++] = ec_list[ei].mid;
-      }
-      free(ec_list);
-      free(ec_seen);
-      /* Move modules in original execution order from existing chunks into their assigned new chunks */
-      for (uint32_t ci = 0; ci < old_cplan_count; ci++) {
-        uint32_t w = 0U;
-        for (uint32_t k = 0; k < cplans[ci].mod_count; k++) {
-          uint32_t mid = cplans[ci].mods[k];
-          int32_t gid = split_grp[mid];
-          if (gid < 0) {
-            cplans[ci].mods[w++] = mid;
-          } else {
-            uint32_t dst = old_cplan_count + (uint32_t)gid;
-            if (cplans[dst].mod_count >= cplans[dst].mod_cap) {
-              uint32_t ncap = cplans[dst].mod_cap ? cplans[dst].mod_cap * 2U : 4U;
-              uint32_t *nm = (uint32_t *)realloc(cplans[dst].mods, (size_t)ncap * sizeof(uint32_t));
-              if (!nm) {
-                free(split_grp); free(has_ext_cross); free(split_roots); free(bfs_q);
-                for (uint32_t ck = 0; ck < cplan_count; ck++) { free(cplans[ck].mods); free(cplans[ck].eager_cjs_mods); free(cplans[ck].file_name); }
-                free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
-                out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
-                return false;
-              }
-              cplans[dst].mods = nm;
-              cplans[dst].mod_cap = ncap;
-            }
-            cplans[dst].mods[cplans[dst].mod_count++] = mid;
-            mod_to_chunk[mid] = (int32_t)dst;
-          }
-        }
-        cplans[ci].mod_count = w;
-      }
-    }
-    free(split_grp);
-    free(has_ext_cross);
-    free(split_roots);
-    free(bfs_q);
   }
 
   /* Stage 5a: Scope-Safe Canonical Naming (Astra Must Fix #3: avoid ALL inner local, global & runtime built-in names!) */
@@ -5367,7 +5202,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   }
   if (reserve_oom) {
     bnd_u64_set_free(&reserved);
-    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].eager_cjs_mods); free(cplans[ci].file_name); }
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
     free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
     out->error_message = bnd_strdup("Out of memory reserving canonical names");
     return false;
@@ -5409,7 +5244,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     free(split_ns_owner);
     free(split_ns_cross);
     free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].eager_cjs_mods); free(cplans[ci].file_name); }
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
     free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
     out->error_message = bnd_strdup("Out of memory computing lazy modules");
     return false;
@@ -5439,7 +5274,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       uint32_t *bfs = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
       if (!static_reach || !bfs) {
         free(static_reach); free(bfs); free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-        for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].eager_cjs_mods); free(cplans[ci].file_name); }
+        for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
         free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
         out->error_message = bnd_strdup("Out of memory computing static reachability");
         return false;
@@ -5623,7 +5458,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   const char **chunk_names = (const char **)malloc((size_t)(cplan_count ? cplan_count : 1U) * sizeof(const char *));
   if (!chunk_names) {
     free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].eager_cjs_mods); free(cplans[ci].file_name); }
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
     free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
     out->error_message = bnd_strdup("Out of memory allocating chunk names");
     return false;
@@ -5640,7 +5475,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].eager_cjs_mods); free(cplans[ci].file_name); }
+      for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       out->error_message = bnd_strdup("Out of memory during parallel module emit");
       return false;
@@ -5727,7 +5562,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (ns_pre_oom) {
       free(split_ns_owner); free(split_ns_cross);
       free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       tmt_bnd_result_free(out);
       out->error_message = bnd_strdup("Out of memory precomputing split namespace ownership");
@@ -5813,111 +5648,35 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
      * (respecting exact source import order across both external and internal cross-chunk edges!). */
     bool link_oom = false;
     if (splitting && (cplan_count > 1U || hoist_split_ext)) {
-      typedef struct { uint8_t kind; uint32_t id; uint32_t idx; } split_ord_imp_t; /* 0=chunk, 1=ext_import_stmt, 2=ext_reexport_req */
-      uint32_t ord_cap = cplan_count + 16U;
-      split_ord_imp_t *ord_items = (split_ord_imp_t *)malloc((size_t)ord_cap * sizeof(split_ord_imp_t));
-      uint32_t ord_len = 0;
-      uint8_t *oci_seen = (uint8_t *)calloc(cplan_count, 1U);
-      uint8_t *m_vis = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
-      uint32_t *dfs_m = (uint32_t *)malloc((size_t)(cp->mod_count + 1U) * sizeof(uint32_t));
-      uint32_t *dfs_r = (uint32_t *)malloc((size_t)(cp->mod_count + 1U) * sizeof(uint32_t));
-      #define PUSH_ORD_IMP(k_val, item_id, s_idx) do { \
-        if (ord_len >= ord_cap) { \
-          uint32_t _nc = ord_cap * 2U; \
-          split_ord_imp_t *_na = (split_ord_imp_t *)realloc(ord_items, (size_t)_nc * sizeof(split_ord_imp_t)); \
-          if (!_na) { link_oom = true; break; } \
-          ord_items = _na; ord_cap = _nc; \
-        } \
-        ord_items[ord_len++] = (split_ord_imp_t){ (k_val), (item_id), (s_idx) }; \
-      } while (0)
-      if (!ord_items || !oci_seen || !m_vis || !dfs_m || !dfs_r) {
+      /* The ordered list comes from the same routine the order planner verified (bundler-split-order.h) */
+      bnd_split_imp_list_t ord_list = { NULL, 0, 0 };
+      bnd_split_scratch_t ord_sc;
+      if (!bnd_split_scratch_init(&ord_sc, g.mod_count, cplan_count) ||
+          !bnd_split_collect_imports(&g, cplans, mod_to_chunk, stub_of_mod, ci, hoist_split_ext, &ord_sc, &ord_list)) {
         link_oom = true;
       } else {
-        oci_seen[ci] = 1U;
-        uint32_t start_count = (cp->entry_mod >= 0) ? 1U : cp->mod_count;
-        for (uint32_t si = 0; si < start_count && !link_oom; si++) {
-          uint32_t sm = (cp->entry_mod >= 0) ? (uint32_t)cp->entry_mod : cp->mods[cp->mod_count - 1U - si];
-          if (m_vis[sm]) continue;
-          uint32_t sp = 0;
-          m_vis[sm] = 1U;
-          dfs_m[sp] = sm;
-          dfs_r[sp] = 0U;
-          sp++;
-          while (sp > 0U && !link_oom) {
-            uint32_t cur = dfs_m[sp - 1U];
-            uint32_t rpos = dfs_r[sp - 1U];
-            bnd_mod_t *cm = &g.mods[cur];
-            if (rpos >= cm->req_count) { sp--; continue; }
-            dfs_r[sp - 1U] = rpos + 1U;
-            bnd_req_t *rq = &cm->reqs[rpos];
-            if (hoist_split_ext && rq->kind == BND_REQ_IMPORT && rq->is_external) {
-              for (uint32_t s = 0; s < cm->stmt_count; s++) {
-                if (cm->stmts[s].is_live && cm->stmts[s].kind == BND_STMT_IMPORT &&
-                    cm->stmts[s].is_external_import && cm->stmts[s].start == rq->start) {
-                  PUSH_ORD_IMP(1U, cur, s);
-                  break;
-                }
-              }
-              continue;
-            }
-            if (hoist_split_ext && rq->kind == BND_REQ_REEXPORT && rq->is_external && rq->specifier) {
-              PUSH_ORD_IMP(2U, cur, rpos);
-              continue;
-            }
-            if ((rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT) || rq->target_mod < 0) continue;
-            uint32_t tm = (uint32_t)rq->target_mod;
-            int32_t tc = mod_to_chunk[tm];
-            if (tc == (int32_t)ci) {
-              if (!m_vis[tm]) {
-                m_vis[tm] = 1U;
-                dfs_m[sp] = tm;
-                dfs_r[sp] = 0U;
-                sp++;
-              }
-            } else if (tc >= 0 && (uint32_t)tc < cplan_count) {
-              /* If `tm` has a dedicated eager-CJS stub chunk, import the stub at this exact source position! */
-              int32_t stub_ci = -1;
-              if (g.mods[tm].is_cjs) {
-                for (uint32_t sk = 0; sk < cplan_count; sk++) {
-                  if (cplans[sk].stub_cjs_mod_plus1 == tm + 1U) { stub_ci = (int32_t)sk; break; }
-                }
-              }
-              if (stub_ci >= 0 && stub_ci != (int32_t)ci && !oci_seen[stub_ci]) {
-                oci_seen[stub_ci] = 1U;
-                PUSH_ORD_IMP(0U, (uint32_t)stub_ci, 0U);
-              }
-              if (!oci_seen[tc]) {
-                oci_seen[tc] = 1U;
-                PUSH_ORD_IMP(0U, (uint32_t)tc, 0U);
-              }
-            }
-          }
-        }
         /* Safety net: emit any live external import statements in unvisited modules of this chunk */
-        if (hoist_split_ext && !link_oom) {
+        if (hoist_split_ext) {
           for (uint32_t i = 0; i < cp->mod_count && !link_oom; i++) {
             uint32_t cmid = cp->mods[i];
-            if (m_vis[cmid]) continue;
+            if (ord_sc.m_stamp[cmid] == ord_sc.stamp) continue;
             bnd_mod_t *cm = &g.mods[cmid];
             for (uint32_t s = 0; s < cm->stmt_count && !link_oom; s++) {
               if (cm->stmts[s].is_live && cm->stmts[s].kind == BND_STMT_IMPORT && cm->stmts[s].is_external_import) {
-                PUSH_ORD_IMP(1U, cmid, s);
+                if (!bnd_split_imp_push(&ord_list, 1U, cmid, s, 0U)) link_oom = true;
               }
             }
           }
         }
+        /* Chunks that are only linked (bindings / `require()` wrappers), never statically entered from here */
         for (uint32_t oci = 0; oci < cplan_count && !link_oom; oci++) {
-          if (!oci_seen[oci]) {
-            if (cplans[oci].stub_cjs_mod_plus1 != 0U) continue;
-            oci_seen[oci] = 1U;
-            PUSH_ORD_IMP(0U, oci, 0U);
-          }
+          if (ord_sc.c_stamp[oci] == ord_sc.stamp || cplans[oci].stub_cjs_mod_plus1 != 0U) continue;
+          if (!bnd_split_imp_push(&ord_list, 0U, oci, 0U, 0U)) link_oom = true;
         }
       }
-      #undef PUSH_ORD_IMP
-      free(m_vis);
-      free(dfs_m);
-      free(dfs_r);
+      bnd_split_scratch_free(&ord_sc);
+      bnd_split_imp_t *ord_items = ord_list.items;
+      uint32_t ord_len = ord_list.len;
       for (uint32_t oi = 0; oi < ord_len && !link_oom; oi++) {
         if (ord_items[oi].kind == 1U) {
           const bnd_mod_t *em = &g.mods[ord_items[oi].id];
@@ -6135,14 +5894,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         tmt_min_buf_free(&spec_list);
       }
       free(ord_items);
-      free(oci_seen);
       if (link_oom) {
         free(sm_lines);
         tmt_min_buf_free(&buf);
         free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
         free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
         tmt_bnd_result_free(out);
         out->error_message = bnd_strdup("Out of memory linking cross-chunk imports");
@@ -6168,7 +5926,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-            for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+            for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
             free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
             tmt_bnd_result_free(out);
             out->error_message = bnd_strdup(err);
@@ -6191,7 +5949,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       tmt_bnd_result_free(out);
       out->error_message = bnd_strdup("Out of memory preparing namespace helpers");
@@ -6902,13 +6660,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       tmt_min_buf_t slist;
       tmt_min_buf_init(&slist);
       if (cp->entry_mod < 0) {
-        /* Execute ordered-split CJS roots in exact source import order! */
-        for (uint32_t ei = 0; ei < cp->eager_cjs_count; ei++) {
-          if (mod_to_chunk[cp->eager_cjs_mods[ei]] != (int32_t)ci) continue;
-          char eline[64];
-          int el = snprintf(eline, sizeof(eline), "__require_m%u();\n", cp->eager_cjs_mods[ei]);
-          if (el > 0 && (size_t)el < sizeof(eline)) tmt_min_buf_append(&buf, (const uint8_t *)eline, (size_t)el);
-        }
         for (uint32_t i = 0; i < cp->mod_count; i++) {
           uint32_t mid = cp->mods[i];
           bnd_mod_t *m = &g.mods[mid];
@@ -6963,7 +6714,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       tmt_bnd_result_free(out);
       out->error_message = bnd_strdup("Out of memory assembling chunk");
@@ -7004,7 +6755,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
       tmt_bnd_result_free(out);
       out->error_message = bnd_strdup("Out of memory assembling bundle output");
@@ -7022,7 +6773,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         free(split_ns_owner);
   free(split_ns_cross);
   free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].eager_cjs_mods); free(cplans[k].file_name); }
+        for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
         free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); graph_free(&g);
         tmt_bnd_result_free(out);
         out->error_message = bnd_strdup("Out of memory generating source map");
@@ -7039,7 +6790,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   free(lazy_mods); free(eager_eval_mods);
   for (uint32_t ci = 0; ci < cplan_count; ci++) {
     free(cplans[ci].mods);
-    free(cplans[ci].eager_cjs_mods);
+   
     free(cplans[ci].file_name);
   }
   free(cplans);

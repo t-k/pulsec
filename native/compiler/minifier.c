@@ -1682,12 +1682,15 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
 
   int32_t cur_scope = root;
-  int32_t pending_fn_scope = -1;
   bool pending_class_body = false;
 
-  int32_t *tok_scope = (int32_t *)malloc((size_t)(n ? n : 1U) * sizeof(int32_t));
+  /* One allocation: [0, n) = scope of each token, [n, 2n) = scope opened by the token when it is the `{` of a
+   * function/arrow/catch/for body. Keying on the exact body token keeps a `{` inside a default parameter
+   * (`function f(o = { key: 1 }) {}`, `function f(g = function () {}) {}`) from being taken for the body. */
+  int32_t *tok_scope = (int32_t *)malloc((size_t)(n ? n : 1U) * 2U * sizeof(int32_t));
   if (!tok_scope) { sc->oom = true; return; }
-  for (uint32_t i = 0; i < n; i++) tok_scope[i] = -1;
+  int32_t *fn_body_scope = tok_scope + (n ? n : 1U);
+  for (uint32_t i = 0; i < n; i++) { tok_scope[i] = -1; fn_body_scope[i] = -1; }
 
   uint32_t delim_depth = 0;
   for (uint32_t i = 0; i < n; i++) {
@@ -1701,11 +1704,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
     if (is_punct_ch(src, &toks[i], '{')) {
       bool is_obj = (toks[i].flags & MTF_OBJ_BRACE) != 0;
-      if (pending_fn_scope >= 0) {
+      if (fn_body_scope[i] >= 0) {
         if (!u32_stack_push(&brace_scope, (uint32_t)cur_scope) ||
             !u32_stack_push(&brace_is_obj, 0U)) { sc->oom = true; break; }
-        cur_scope = pending_fn_scope;
-        pending_fn_scope = -1;
+        cur_scope = fn_body_scope[i];
         pending_class_body = false;
         tok_scope[i] = cur_scope;
         continue;
@@ -1847,7 +1849,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           tok_scope[i] = arrow_scope;
           uint32_t body = next_code_idx(toks, n, ni);
           if (body < n && is_punct_ch(src, &toks[body], '{')) {
-            pending_fn_scope = arrow_scope;
+            fn_body_scope[body] = arrow_scope;
           } else if (body < n) {
             /* Expression-body arrow function: tag tokens until enclosing delimiter at depth 0 */
             uint32_t pdep = 0, bdep = 0, cdep = 0;
@@ -1914,9 +1916,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               if (has_default_param) {
                 int32_t bs = scope_push(sc, arrow_scope, true);
                 if (bs >= 0) sc->scopes[bs].is_default_body = true;
-                pending_fn_scope = bs;
+                fn_body_scope[body] = bs;
               } else {
-                pending_fn_scope = arrow_scope;
+                fn_body_scope[body] = arrow_scope;
               }
             } else if (body < n) {
               uint32_t pdep = 0, bdep = 0, cdep = 0;
@@ -2124,9 +2126,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               if (has_default_param) {
                 int32_t bs = scope_push(sc, fn_scope, true);
                 if (bs >= 0) sc->scopes[bs].is_default_body = true;
-                pending_fn_scope = bs;
+                fn_body_scope[after_p] = bs;
               } else {
-                pending_fn_scope = fn_scope;
+                fn_body_scope[after_p] = fn_scope;
               }
             }
           }
@@ -2162,7 +2164,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               }
               uint32_t after_for = next_code_idx(toks, n, close_for);
               if (after_for < n && is_punct_ch(src, &toks[after_for], '{')) {
-                pending_fn_scope = fs;
+                fn_body_scope[after_for] = fs;
               } else if (after_for < n) {
                 uint32_t end_for_body = find_single_stmt_end(src, toks, n, after_for, 0U);
                 for (uint32_t fk = after_for; fk <= end_for_body && fk < n; fk++) {
@@ -2267,7 +2269,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           int32_t esid = scope_declare(sc, src, cs, toks[id].start, toks[id].len, false, false);
           toks[id].sym_id = esid;
           tok_scope[id] = cs;
-          pending_fn_scope = cs;
+          fn_body_scope[lb] = cs;
         }
       }
       continue;
@@ -2327,9 +2329,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 if (has_default_param) {
                 int32_t bs = scope_push(sc, fn_scope, true);
                 if (bs >= 0) sc->scopes[bs].is_default_body = true;
-                pending_fn_scope = bs;
+                fn_body_scope[after_p] = bs;
               } else {
-                pending_fn_scope = fn_scope;
+                fn_body_scope[after_p] = fn_scope;
               }
               }
             }
@@ -2604,6 +2606,8 @@ static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
                                        uint16_t next_kind) {
   if (prev_kind == MT_REGEX && next_kind == MT_IDENT) return true;
   if (is_ident_cont_byte(prev_ch) && is_ident_cont_byte(next_ch)) return true;
+  /* An escaped identifier start (`\u0061`) glued to a word would extend it: `return \u0061` != `return\u0061` */
+  if (next_ch == '\\' && next_kind == MT_IDENT && is_ident_cont_byte(prev_ch)) return true;
   if (prev_kind == MT_NUMBER && !prev_num_has_dot && next_ch == '.') return true;
   if (prev_ch == '+' && next_ch == '+') return true;
   if (prev_ch == '-' && next_ch == '-') return true;

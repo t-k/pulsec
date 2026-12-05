@@ -404,9 +404,25 @@ static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
-static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk) {
+/* Classify a `{` inside a parameter list: 'B' = statement block / function body, '{' = object literal or pattern.
+ * `enclosing` is the tag of the innermost open bracket (0 at the top level of the parameter list). */
+static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint8_t enclosing) {
   if (pk <= min_k) return '{';
   const bnd_tok_t *pv = &toks[pk - 1U];
+  /* Class static initialization block: `class { static { init(); } }` */
+  if (pv->kind == BT_IDENT && pv->len == 6U && memcmp(src + pv->start, "static", 6U) == 0) return 'B';
+  /* Statement position inside a block: `() => { { init(); } }`, `{ a(); { b(); } }`, `{ if (x) {} { c(); } }` */
+  if (enclosing == 'B' && (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}'))) return 'B';
+  /* `case x: { ... }`, `default: { ... }` and `label: { ... }` (but not `cond ? a : { ... }`) */
+  if (enclosing == 'B' && b_is_p(src, pv, ':')) {
+    for (uint32_t q = pk - 1U; q > min_k; q--) {
+      const bnd_tok_t *t = &toks[q - 1U];
+      if (b_is_p(src, t, '?')) return '{';
+      if (b_is_p(src, t, '{') || b_is_p(src, t, ';') || b_is_p(src, t, '}')) return (q == pk - 2U) ? 'B' : '{';
+      if (t->kind == BT_IDENT && ((t->len == 4U && memcmp(src + t->start, "case", 4U) == 0) ||
+                                  (t->len == 7U && memcmp(src + t->start, "default", 7U) == 0))) return 'B';
+    }
+  }
   if (pv->kind == BT_PUNCT && pv->len == 2U && src[pv->start] == '=' && src[pv->start + 1U] == '>') return 'B';
   if (b_is_p(src, pv, ')')) return 'B';
   if (pv->kind == BT_IDENT &&
@@ -1920,7 +1936,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                     if (bd > 0) bd--;
                     continue;
                   }
-                  if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK(b_brace_dstack_tag(src, toks, k + 1U, pk)); cd++; continue; }
+                  if (b_is_p(src, &toks[pk], '{')) {
+                  uint8_t brace_tag = b_brace_dstack_tag(src, toks, k + 1U, pk, dsp > 0 ? dstack[dsp - 1U] : 0U);
+                  PUSH_DSTACK(brace_tag);
+                  cd++;
+                  continue;
+                }
                   if (b_is_p(src, &toks[pk], '}')) {
                     if (in_default && cur_d == def_depth) in_default = false;
                     if (dsp > 0) dsp--;
@@ -2284,7 +2305,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                   if (bd > 0) bd--;
                   continue;
                 }
-                if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK2(b_brace_dstack_tag(src, toks, j + 1U, pk)); cd++; continue; }
+                if (b_is_p(src, &toks[pk], '{')) {
+                  uint8_t brace_tag = b_brace_dstack_tag(src, toks, j + 1U, pk, dsp > 0 ? dstack[dsp - 1U] : 0U);
+                  PUSH_DSTACK2(brace_tag);
+                  cd++;
+                  continue;
+                }
                 if (b_is_p(src, &toks[pk], '}')) {
                   if (in_default && cur_d == def_depth) in_default = false;
                   if (dsp > 0) dsp--;
