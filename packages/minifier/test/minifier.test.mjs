@@ -411,3 +411,35 @@ test('default-parameter object keys, nested function defaults, and escaped ident
   assert.ok(!/return\\u0061/.test(escaped.code), escaped.code);
   assert.equal((await load(escaped.code)).x(8), 4);
 });
+
+test('default initializers with object/array literals do not block mangling; destructuring patterns still pin names (83689ce follow-up)', async () => {
+  const load = async code => import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const outer = 'const outerA = 3, outerB = 4;\n';
+  const cases = [
+    ['export function run(opts = {}, list = []) { const local = opts.k ?? 1; return local + list.length; }', 1],
+    ['export function run(opts = { outerA, k: outerB }, extra) { const local = opts.outerA + opts.k; return local + (extra ?? 0); }', 7],
+    ['export function run(first = [outerA, outerB], second = first.length) { return first[0] + second; }', 5],
+    ['export function run(f = (x, y) => x + y, g = function (p, q = { outerA }) { var v = q.outerA; return p + v; }) { return f(1, 2) + g(1); }', 7],
+    ['export function run({ a = [1, 2], b } = { b: outerB }, tail = a.length) { return a.length + b + tail; }', 8],
+    ['export function run(a = outerA, { b } = { b: a + 1 }, ...rest) { return a + b + rest.length; }', 7],
+    ['export const run = (opts = { nested: { outerA } }, n = opts.nested.outerA) => { const twice = n * 2; return twice; };', 6],
+    ['export const run = (a = (outerA, outerB), b = [a, a]) => { const sum = b[0] + b[1]; return sum; };', 8],
+    ['export class K { m(opts = {}, n = outerA) { const v = n + (opts.x ?? 0); return v; } }\nexport const run = () => new K().m();', 3],
+    ['export const o = { m(opts = { outerB }, n = opts.outerB) { const v = n + 1; return v; } };\nexport const run = () => o.m();', 5],
+    ['export function run(a = 1, b = a) { var a; var c = a + b; return c; }', 2],
+    ['export function run(cb = function named() { return typeof named; }) { return cb(); }', 'function'],
+  ];
+  for (const [body, expected] of cases) {
+    const { code } = minify(outer + body, { module: true });
+    assert.deepEqual((await load(code)).run(), expected, `${body}\n-> ${code}`);
+  }
+
+  /* `{}` / `[]` defaults are expressions, not patterns: parameters and body locals are still shortened */
+  const share = minify('export function share(options = {}, queue = []) { return (wrapperSource) => { let connection = options; return [wrapperSource, connection, queue]; }; }', { module: true }).code;
+  for (const name of ['options', 'queue', 'wrapperSource', 'connection']) assert.ok(!share.includes(name), share);
+  assert.deepEqual((await load(share)).share(1, 2)(3), [3, 1, 2]);
+
+  /* A destructuring pattern keeps its property names */
+  const pattern = minify('export function pick({ alpha, beta = [] }, gamma = {}) { return [alpha, beta.length, gamma]; }', { module: true }).code;
+  assert.deepEqual((await load(pattern)).pick({ alpha: 1 }, 2), [1, 0, 2]);
+});

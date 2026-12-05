@@ -1664,6 +1664,39 @@ static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, 
   return n - 1U;
 }
 
+/* Walks a parameter list token by token. A `{`/`[` in a binding position is a destructuring pattern
+ * (`complex_param`); the same brackets inside a default initializer (`o = {}`, `xs = []`) are plain expressions
+ * and must not stop the function's names from being mangled. Returns true while the token sits in a binding
+ * position, i.e. outside every default initializer. */
+typedef struct {
+  uint32_t init_depth; /* bracket nesting inside the current default initializer */
+  bool in_init;
+} min_param_scan_t;
+
+static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min_param_scan_t *st,
+                                   bool *complex_param, bool *has_default_param) {
+  if (st->in_init) {
+    if (is_punct_ch(src, tok, '(') || is_punct_ch(src, tok, '{') || is_punct_ch(src, tok, '[')) {
+      st->init_depth++;
+    } else if (is_punct_ch(src, tok, ')') || is_punct_ch(src, tok, '}') || is_punct_ch(src, tok, ']')) {
+      if (st->init_depth > 0U) st->init_depth--;
+      else st->in_init = false; /* closes the enclosing pattern: `{ a = 1 }` */
+    } else if (st->init_depth == 0U && is_punct_ch(src, tok, ',')) {
+      st->in_init = false;
+    }
+    return false;
+  }
+  if (is_punct_ch(src, tok, '{') || is_punct_ch(src, tok, '[')) {
+    *complex_param = true;
+  } else if (is_punct_ch(src, tok, '=')) {
+    *has_default_param = true;
+    st->in_init = true;
+    st->init_depth = 0U;
+    return false;
+  }
+  return true;
+}
+
 static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                                        const tmt_minify_opts_t *opts, min_scope_ctx_t *sc) {
   memset(sc, 0, sizeof(*sc));
@@ -1883,19 +1916,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             src[toks[after_p].start] == '=' && src[toks[after_p].start + 1U] == '>') {
           int32_t arrow_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
           if (arrow_scope >= 0) {
-            uint32_t pdepth = 0;
+            min_param_scan_t pscan = { 0U, false };
             bool complex_param = false;
             bool has_default_param = false;
             for (uint32_t k = i + 1U; k < close_p; k++) {
               if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
-              if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '[')) {
-                complex_param = true;
-              }
-              if (is_punct_ch(src, &toks[k], '(')) pdepth++;
-              else if (is_punct_ch(src, &toks[k], ')') && pdepth > 0) pdepth--;
-              else if (pdepth == 0 && is_punct_ch(src, &toks[k], '=')) {
-                has_default_param = true;
-              } else if (!complex_param && pdepth == 0 && toks[k].kind == MT_IDENT) {
+              bool binding_pos = param_scan_step(src, &toks[k], &pscan, &complex_param, &has_default_param);
+              if (binding_pos && !complex_param && toks[k].kind == MT_IDENT) {
                 uint32_t pk = prev_code_idx(toks, k);
                 bool is_param_pos = (pk == i) || (pk != UINT32_MAX && is_punct_ch(src, &toks[pk], ',')) ||
                                     (pk != UINT32_MAX && toks[pk].kind == MT_PUNCT && toks[pk].len == 3U &&
@@ -2095,19 +2122,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           if (after_p < n && is_punct_ch(src, &toks[after_p], '{')) {
             int32_t fn_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
             if (fn_scope >= 0) {
-              uint32_t pdepth = 0;
+              min_param_scan_t pscan = { 0U, false };
               bool complex_param = false;
               bool has_default_param = false;
               for (uint32_t k = j + 1U; k < close_p; k++) {
                 tok_scope[k] = fn_scope;
-                if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '[')) {
-                  complex_param = true;
-                }
-                if (is_punct_ch(src, &toks[k], '(')) pdepth++;
-                else if (is_punct_ch(src, &toks[k], ')') && pdepth > 0) pdepth--;
-                else if (pdepth == 0 && is_punct_ch(src, &toks[k], '=')) {
-                  has_default_param = true;
-                } else if (!complex_param && pdepth == 0 && toks[k].kind == MT_IDENT) {
+                bool binding_pos = param_scan_step(src, &toks[k], &pscan, &complex_param, &has_default_param);
+                if (binding_pos && !complex_param && toks[k].kind == MT_IDENT) {
                   uint32_t pk = prev_code_idx(toks, k);
                   bool is_param_pos = (pk == j) || (pk != UINT32_MAX && is_punct_ch(src, &toks[pk], ',')) ||
                                       (pk != UINT32_MAX && toks[pk].kind == MT_PUNCT && toks[pk].len == 3U &&
@@ -2298,19 +2319,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               toks[i].flags |= MTF_OBJ_KEY;
               int32_t fn_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
               if (fn_scope >= 0) {
-                uint32_t pdepth = 0;
+                min_param_scan_t pscan = { 0U, false };
                 bool complex_param = false;
                 bool has_default_param = false;
                 for (uint32_t k = j + 1U; k < close_p; k++) {
                   tok_scope[k] = fn_scope;
-                  if (is_punct_ch(src, &toks[k], '{') || is_punct_ch(src, &toks[k], '[')) {
-                    complex_param = true;
-                  }
-                  if (is_punct_ch(src, &toks[k], '(')) pdepth++;
-                  else if (is_punct_ch(src, &toks[k], ')') && pdepth > 0) pdepth--;
-                  else if (pdepth == 0 && is_punct_ch(src, &toks[k], '=')) {
-                    has_default_param = true;
-                  } else if (!complex_param && pdepth == 0 && toks[k].kind == MT_IDENT) {
+                  bool binding_pos = param_scan_step(src, &toks[k], &pscan, &complex_param, &has_default_param);
+                  if (binding_pos && !complex_param && toks[k].kind == MT_IDENT) {
                     uint32_t pk = prev_code_idx(toks, k);
                     bool is_param_pos = (pk == j) || (pk != UINT32_MAX && is_punct_ch(src, &toks[pk], ',')) ||
                                         (pk != UINT32_MAX && toks[pk].kind == MT_PUNCT && toks[pk].len == 3U &&
