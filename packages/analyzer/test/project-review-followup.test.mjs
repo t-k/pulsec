@@ -920,3 +920,71 @@ test('a .mjs name hides no TypeScript reading that the context rules would also 
     assert.deepEqual(asMjs.dynamicImports.map((d) => d.specifier), plain.dynamicImports.map((d) => d.specifier), source);
   }
 });
+
+// Type parameter and type argument lists of real TypeScript code: parenthesized and bracketed types,
+// function and constructor types, conditional and mapped types, template literal types, `typeof` /
+// `keyof` / `infer`, and defaults. None of their names is an export.
+const TYPE_LIST_SOURCES = [
+  ['export const a = <S extends (keyof T) & (keyof U), D>(m: S) => m;', ['a']],
+  ['export const a = <S extends M, Id extends (keyof S) & (keyof T), D extends keyof S = never>(m: S): E<{ x: 1 }, never, SqlClient> => g(m);', ['a']],
+  ['export const a = <S extends (T), D>(m: S) => m, b = 1;', ['a', 'b']],
+  ['export const a = <F extends (...args: Array<any>) => any, P>(f: F): F & Pick<P, "x"> => f, b = 1;', ['a', 'b']],
+  ['export const a = <P extends { readonly "~R"?: (_: never) => unknown }, F extends (...args: A) => B>(p: P, f: F) => f, b = 1;', ['a', 'b']],
+  ['export const a = <const A extends Iterable<any> | Record<string, any>>(r: A): R<[A] extends [ReadonlyArray<any>] ? { -readonly [K in keyof A]: A[K] } : never, A> => r, b = 1;', ['a', 'b']],
+  ['export const a = (u: unknown): u is P<`${string}.${string}`, string, any> => h(u), b = 1;', ['a', 'b']],
+  ['export const a = <S>(s: S) =>\n<IE = never, Done = unknown>(): C<A<S["E"]>, IE | X, Done> => g(s), b = 1;', ['a', 'b']],
+  ['export const a = <R, K, E = unknown>(): F<<XE extends E, XA>(key: K, e: G<XA, XE, R>) => H<XA, XE>, never, S | R> => g(), b = 1;', ['a', 'b']],
+  ['export const a = dual<<A, B, E = never>(f: (s: A) => R<B, E>) => (s: O<A>) => R<O<B>, E>, <A, B, E = never>(s: O<A>, f: (s: A) => R<B, E>) => R<O<B>, E>>(2, f), b = 1;', ['a', 'b']],
+  ['export const a = class<in out T, E, RD = never, RE = never> extends B {}, b = 1;', ['a', 'b']],
+  ['export const a = function <T, U = never>(x: T): U { return x; }, b = 1;', ['a', 'b']],
+  ['export const a = <S>(m: S): E<{ readonly insert: (i: S) => E<S>; readonly delete: (id: S) => E<void>; new?: X }, never, SqlClient> => g(m), b = 1;', ['a', 'b']],
+  // Type annotations: no expression has a `<` there.
+  ['export const a: <R, const P extends E<R, P>, Ret, Fn extends (_: W<R, P>, ...args: Args) => Ret>(p: P, f: Fn) => M<R, Ret> = g, b = 1;', ['a', 'b']],
+  ['export const a: E<((o: { readonly k?: "x" | "y" | undefined }) => <A, E, R>(e: F<A, E, R>) => F<A, E | X, R>), never, L> = g, b = 1;', ['a', 'b']],
+  ['export const a: new<T, E, RD = never, RE = never>(d: G<T, E, RD>) => T<T, E, RD, RE> = g, b = 1;', ['a', 'b']],
+  ['export const a: { <V, U extends V>(r: R<N<V>, U>): (s: T<V>) => E<T<U>>; <V>(p: P<V>): E<T<V>> } = g, b = 1;', ['a', 'b']],
+  ['export let a: [I] extends [ReadonlyArray<R<any, any>>] ? R<{ -readonly [K in keyof I]: I[K] }, never> : R<Array<I>, I>, b = 1;', ['a', 'b']],
+  ['export let a: T<`${P}${string}`, Q>, b: U<typeof x, keyof y>, c = 1;', ['a', 'b', 'c']],
+];
+
+test('type parameter and type argument lists register no declarators', () => {
+  const failures = [];
+  for (const [source, expected] of TYPE_LIST_SOURCES) {
+    for (const file of [undefined, 'm.ts']) {
+      const analysis = analyzeModule(source, file ? { file } : undefined);
+      const names = exportNames(analysis);
+      if (JSON.stringify(names) !== JSON.stringify(expected)) failures.push(`${file ?? 'no name'}: ${source} -> ${JSON.stringify(names)}`);
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
+// The JavaScript reading of the same shapes: comparisons whose operands run code.
+const TYPE_LIST_JS_MODULES = [
+  ['export const a = x0 < (sink = 1) > (0), b = 2;'],
+  ['export const a = x0 < x0, b = (sink = 1) > (0);'],
+  ['var keyof = f; export const a = x0 < keyof (1) > (0);'],
+  ['var keyof = f; export const a = x0 < keyof (1) > (0), b = 1;'],
+  ['var infer = f; export const a = [x0 < infer (1) > (0)];'],
+  ['export const a = x0 < `${f()}` > (0);'],
+  ['export const a = x0 < `${x0.m}` > (0), b = 1;'],
+  ['export const a = x0 < x0 < x0 > (f()) > (0);'],
+  ['export const a = x0 < x0 < x0 > (sink = 1) > (0);'],
+  ['export const a = x0 < (x0, sink = 1) > (0), b = 1;'],
+  ['export const a = x0 < [sink = 1] > (0);'],
+  ['export const a = x0 < {k: sink = 1} > (0);'],
+  ['var as = f; export const a = x0 < as (1) > (0);'],
+  ['export const a = x0 < typeof (f()) > (0);'],
+  ['export const a = x0 < x0, b = x0 < x0 > (f());'],
+  ['export const a = x0 < {delete: 1} > (f());'],
+  ['export const a = x0 < delete x0.zz > (0), b = 1;'],
+];
+
+test('the JavaScript reading of type-list shapes agrees with Node.js', async () => {
+  const state = installModuleOracle();
+  const failures = [];
+  for (const [template, expectPure] of TYPE_LIST_JS_MODULES) {
+    await compareWithNode(state, template, failures, { expectPure: expectPure === true });
+  }
+  assert.deepEqual(failures, []);
+});

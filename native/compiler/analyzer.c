@@ -364,6 +364,10 @@ typedef struct {
   /* Nesting (braces + brackets + parentheses) of the default value of a binding pattern element
    * being scanned, 0 outside one. Inside it `=` is an assignment and `...` a spread. */
   uint32_t pattern_default_nesting;
+  /* `<` of a declarator's type annotation that the type-span reader could not match, still open.
+   * A type has no comparisons, so until they close a `,` separates no declarators and a `=` (a
+   * type parameter default) starts no value. */
+  uint32_t type_angle_open;
   uint32_t type_fail_from; /* a failed type-span scan: no `<` in (from, until) can open one */
   uint32_t type_fail_until;
   uint32_t deferred_arrow_ternaries; /* `?` of conditionals open in the arrow body, at its own depth */
@@ -481,6 +485,7 @@ static inline void an_end_init(an_ctx_t *c) {
   c->in_export_var = false;
   c->in_top_var = false;
   c->in_default_expr = false;
+  c->type_angle_open = 0;
   c->expr_stmt_init = false;
   c->cjs_value_init = false;
   c->init_phase = AN_INIT_PATTERN;
@@ -1041,12 +1046,16 @@ static void an_on_line_break(an_ctx_t *c) {
  * never hides an effect. `strict` is true where the `<` could also be a comparison: an assignment
  * or `new` inside then makes it 0. `*member` is set when the span has a member or index access,
  * `*has_import` when it has `import(`, `*has_comma` when a comma separates its arguments.
+ * `*js_unsafe` is set when the span, read as JavaScript after all, would assign or call: a `=`
+ * nested in it (a default `<T = U>` of an inner type parameter list), `keyof (...)` and the like,
+ * `-readonly`. Where the `<` could be a comparison the caller then keeps the JavaScript reading
+ * unless TypeScript syntax around the span decides.
  *
  * The scan is bounded by the statement, not by a byte count: it stops at the first token no type
  * can hold. A scan that stopped at such a token without meeting any `>` is remembered, since every
  * `<` between its start and that token would stop there as well. */
 static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bool *member,
-                                    bool *has_import, bool *has_comma) {
+                                    bool *has_import, bool *has_comma, bool *js_unsafe) {
   const uint8_t *s = c->src;
   uint32_t limit = c->len;
   uint32_t p = start + 1U;
@@ -1054,10 +1063,15 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
   uint32_t nest = 0;
   bool operand = false; /* the previous token ends an operand */
   bool import_kw = false;
+  bool type_kw = false;      /* the previous token is a type operator such as `extends` or `keyof` */
+  bool contextual_kw = false; /* ... one that is a plain name in JavaScript */
+  bool inner_close = false;  /* the previous token is the `>` of nested type arguments */
+  uint32_t default_angle = 0; /* angle level of an inner type parameter list holding a default */
   bool saw_close = false;
   *member = false;
   *has_import = false;
   *has_comma = false;
+  *js_unsafe = false;
   if (c->plain_js) return 0; /* JavaScript has no type arguments */
   if (start > c->type_fail_from && start < c->type_fail_until) return 0;
   while (p < limit) {
@@ -1086,12 +1100,45 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
       if (!closed) return 0;
       operand = true;
       import_kw = false;
+      type_kw = false;
+      inner_close = false;
       continue;
     }
     if (b >= '0' && b <= '9') {
       while (p < limit && (an_is_id_cont_at(s, p, c->len) || s[p] == '.')) p++;
       operand = true;
       import_kw = false;
+      type_kw = false;
+      inner_close = false;
+      continue;
+    }
+    if (b == '`') {
+      /* A template literal type: `${A}.${B}`. Its substitutions may hold names and `.` only, so the
+       * JavaScript reading of it calls nothing; after an operand it would be a tagged template. */
+      if (operand) goto stop;
+      p++;
+      while (p < limit && s[p] != '`') {
+        if (s[p] == '\\') { p += 2U; continue; }
+        if (s[p] == '$' && p + 1U < limit && s[p + 1U] == '{') {
+          p += 2U;
+          while (p < limit && s[p] != '}') {
+            if (an_is_ws(s[p]) || s[p] == '.' || an_is_id_cont_at(s, p, c->len)) {
+              if (s[p] == '.') *member = true;
+              p++;
+            } else {
+              goto stop;
+            }
+          }
+          if (p >= limit) goto stop;
+        }
+        p++;
+      }
+      if (p >= limit) goto stop;
+      p++;
+      operand = true;
+      import_kw = false;
+      type_kw = false;
+      inner_close = false;
       continue;
     }
     if (an_is_id_start_at(s, p, c->len)) {
@@ -1102,35 +1149,91 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
       if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0 && strict) ||
           (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
           (id_len == 6U && memcmp(s + id_s, "delete", 6U) == 0)) {
-        goto stop;
+        /* As an operator these run code. Followed by `:` or `?` they are property keys of an object
+         * type (`{ readonly delete: (id: Id) => E }`), which no operator is. */
+        uint32_t q = p;
+        while (q < limit && an_is_ws(s[q])) q++;
+        if (!(q < limit && (s[q] == ':' || s[q] == '?'))) goto stop;
       }
       import_kw = (id_len == 6U && memcmp(s + id_s, "import", 6U) == 0);
+      /* A `(` after these opens a parenthesized or function type, not a call. */
+      bool reserved_kw = (id_len == 7U && memcmp(s + id_s, "extends", 7U) == 0) ||
+                         (id_len == 6U && memcmp(s + id_s, "typeof", 6U) == 0) ||
+                         (id_len == 2U && memcmp(s + id_s, "in", 2U) == 0) ||
+                         (id_len == 5U && memcmp(s + id_s, "const", 5U) == 0) ||
+                         (id_len == 3U && memcmp(s + id_s, "new", 3U) == 0);
+      contextual_kw = (id_len == 5U && (memcmp(s + id_s, "keyof", 5U) == 0 || memcmp(s + id_s, "infer", 5U) == 0)) ||
+                      (id_len == 8U && memcmp(s + id_s, "readonly", 8U) == 0) ||
+                      (id_len == 6U && memcmp(s + id_s, "unique", 6U) == 0) ||
+                      (id_len == 2U && (memcmp(s + id_s, "is", 2U) == 0 || memcmp(s + id_s, "as", 2U) == 0)) ||
+                      (id_len == 7U && memcmp(s + id_s, "asserts", 7U) == 0) ||
+                      (id_len == 3U && memcmp(s + id_s, "out", 3U) == 0);
+      type_kw = reserved_kw || contextual_kw;
+      inner_close = false;
       operand = true;
       continue;
     }
     bool was_operand = operand;
     bool was_import = import_kw;
+    bool was_type_kw = type_kw;
+    bool was_contextual_kw = contextual_kw;
+    bool was_inner_close = inner_close;
     operand = false;
     import_kw = false;
+    type_kw = false;
+    contextual_kw = false;
+    inner_close = false;
     switch (b) {
       case '<':
-        if (p + 1U < limit && s[p + 1U] == '<') goto stop;
-        angle++;
+        if (p + 1U < limit && s[p + 1U] == '=') goto stop;
+        angle++; /* `<<` is two: `F<<T>(x: T) => T>` */
         break;
       case '>':
         saw_close = true;
+        if (default_angle != 0 && angle == default_angle) {
+          /* The list must be a function type's: `(...)` and then `=>`, which no comparison has. */
+          uint32_t q = p + 1U;
+          while (q < limit && an_is_ws(s[q])) q++;
+          if (q >= limit || s[q] != '(') return 0;
+          uint32_t depth = 0;
+          for (; q < limit; q++) {
+            if (s[q] == '(') depth++;
+            else if (s[q] == ')' && --depth == 0) break;
+            else if (s[q] == ';' || s[q] == '\'' || s[q] == '"' || s[q] == '`' || s[q] == '/') return 0;
+          }
+          if (q >= limit) return 0;
+          q++;
+          while (q < limit && an_is_ws(s[q])) q++;
+          if (!(q + 1U < limit && s[q] == '=' && s[q + 1U] == '>')) return 0;
+          default_angle = 0;
+        }
         angle--;
         if (angle == 0) return (nest == 0) ? p + 1U : 0;
         operand = true;
+        inner_close = true;
         break;
       case '=':
         if (p + 1U < limit && s[p + 1U] == '>') { p++; break; }
-        if (strict) return 0;
         if (p + 1U < limit && s[p + 1U] == '=') goto stop;
+        if (strict) {
+          /* Outside brackets a `=` could make `, name = ...` a declarator, and the span a comparison
+           * chain (`d << A, E = n > (f) > (1)`): no reading as types, unless it is the default of an
+           * inner type parameter list whose `>` is followed by `(...) =>`, checked when it closes.
+           * Inside brackets it assigns. */
+          if (nest == 0 && angle < 2U) return 0;
+          if (nest == 0 && (default_angle == 0 || angle < default_angle)) default_angle = angle;
+          *js_unsafe = true;
+        }
         break;
       case '(':
-        if (was_import) *has_import = true;
-        else if (was_operand) goto stop; /* a call */
+        if (was_import) {
+          *has_import = true;
+        } else if (was_type_kw || was_inner_close) {
+          /* `extends (keyof T)`, `keyof (A | B)`, `<T>(x: T) => U`. Calls inside still stop the scan. */
+          if (was_contextual_kw && strict) *js_unsafe = true; /* `keyof (x)` calls `keyof` in JavaScript */
+        } else if (was_operand) {
+          goto stop; /* a call */
+        }
         nest++;
         break;
       case '[':
@@ -1146,15 +1249,28 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
         operand = true;
         break;
       case '.':
+        if (p + 2U < limit && s[p + 1U] == '.' && s[p + 2U] == '.') {
+          p += 2U; /* `...args: A` in a function type */
+          break;
+        }
         *member = true;
         break;
       case '|': case '&':
         if (p + 1U < limit && s[p + 1U] == b) goto stop;
         break;
-      case '-':
-        /* A negative numeric literal type: `f<-1>()`. */
-        if (was_operand || p + 1U >= limit || s[p + 1U] < '0' || s[p + 1U] > '9') goto stop;
-        break;
+      case '-': case '+': {
+        /* A negative numeric literal type `f<-1>()`, or a mapped type modifier `-readonly` / `-?`. */
+        if (was_operand) goto stop;
+        uint32_t q = p + 1U;
+        while (q < limit && an_is_ws(s[q])) q++;
+        if (b == '-' && q == p + 1U && q < limit && s[q] >= '0' && s[q] <= '9') break;
+        if (q < limit && (s[q] == '?' || (q + 8U <= limit && memcmp(s + q, "readonly", 8U) == 0 &&
+                                          !(q + 8U < limit && an_is_id_cont_at(s, q + 8U, c->len))))) {
+          if (strict) *js_unsafe = true;
+          break;
+        }
+        goto stop;
+      }
       case ';':
         if (nest == 0) goto stop;
         break;
@@ -1921,14 +2037,14 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
         operand = true;
       }
     } else if (b == '<') {
-      bool member = false, has_import = false, has_comma = false, ends_line = false;
-      uint32_t type_end = an_match_type_angle(c, c->pos, operand, &member, &has_import, &has_comma);
+      bool member = false, has_import = false, has_comma = false, js_unsafe = false, ends_line = false;
+      uint32_t type_end = an_match_type_angle(c, c->pos, operand, &member, &has_import, &has_comma, &js_unsafe);
       if (type_end != 0 && operand) {
         /* As in the main loop: after an operand the span is types only if a comma inside it could
          * not separate two pattern elements, or if what follows cannot tell the readings apart. */
         bool comma_in_element = has_comma && depth == 0;
         if (!comma_in_element &&
-            (has_import || !an_can_follow_type_args(c, type_end, false, &ends_line) || ends_line)) {
+            (has_import || js_unsafe || !an_can_follow_type_args(c, type_end, false, &ends_line) || ends_line)) {
           type_end = 0;
         }
       }
@@ -3519,7 +3635,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
         ctx.deferred_arrow_expr = false;
       }
-      if (an_in_init(&ctx) && an_at_statement_depth(&ctx)) {
+      if (an_in_init(&ctx) && an_at_statement_depth(&ctx) &&
+          !(ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0)) {
         an_reset_deferred(&ctx);
         /* A top-level `,` separates declarators. `export default` takes a single expression, so
          * nothing is declared after a `,` there. */
@@ -3610,7 +3727,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
            * defaults of a binding pattern, except inside a default, where `=` assigns:
            * `{ a = (b = 1) }`, `[a = b = 1]`. */
           if (an_at_statement_depth(&ctx)) {
-            ctx.init_phase = AN_INIT_VALUE;
+            if (!(ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0)) {
+              ctx.init_phase = AN_INIT_VALUE;
+              ctx.type_angle_open = 0;
+            }
           } else if (an_in_pattern_default(&ctx)) {
             if (an_in_evaluated_init(&ctx)) ctx.has_side_effect = true;
           } else if (an_in_evaluated_init(&ctx)) {
@@ -4101,8 +4221,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     if (b == '<' && an_in_init(&ctx) && ctx.deferred_body_depth == 0) {
-      if (ctx.pos + 1U < len && src[ctx.pos + 1U] == '<') {
-        /* `<<`: a shift, never the start of type arguments. A following `=` is scanned on its own. */
+      if (ctx.pos + 1U < len && src[ctx.pos + 1U] == '<' &&
+          !(ctx.prev_tok == PREV_EXPR_END && !ctx.plain_js && ctx.pos + 2U < len && src[ctx.pos + 2U] != '=')) {
+        /* `<<`: a shift, never the start of type arguments. A following `=` is scanned on its own.
+         * After an operand it may also open type arguments that start with a type parameter list,
+         * `F<<T>(x: T) => T>`: the span reader below decides, and a shift remains otherwise. */
         ctx.stmt_start_ident = false;
         ctx.pos += 2U;
         ctx.prev_tok = PREV_OTHER;
@@ -4122,12 +4245,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint8_t pb = (k > 0) ? src[k - 1U] : 0;
         certain = pb == '=' || pb == '(' || pb == ',' || pb == '[' || pb == '{' || pb == '?' || pb == ':' ||
                   pb == '!' || pb == '&' || pb == '|' || pb == '+' || pb == '-' || pb == '*' || pb == '%' ||
-                  pb == '^' || pb == '~' || pb == ';' || an_word_before(&ctx, ctx.pos, "default", 7U);
+                  pb == '^' || pb == '~' || pb == ';' || (pb == '>' && k >= 2U && src[k - 2U] == '=') ||
+                  an_word_before(&ctx, ctx.pos, "default", 7U) || an_word_before(&ctx, ctx.pos, "class", 5U) ||
+                  an_word_before(&ctx, ctx.pos, "function", 8U);
       }
       bool member = false;
       bool has_import = false;
       bool has_comma = false;
-      uint32_t type_end = an_match_type_angle(&ctx, ctx.pos, !certain, &member, &has_import, &has_comma);
+      bool js_unsafe = false;
+      uint32_t type_end = an_match_type_angle(&ctx, ctx.pos, !certain, &member, &has_import, &has_comma, &js_unsafe);
       if (type_end != 0 && !certain) {
         /* Elsewhere the span is taken for types only when TypeScript syntax around it says so, or
          * when what follows the `>` makes the two readings indistinguishable to this scan. An
@@ -4143,13 +4269,28 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
                                (after_operand && an_follows_type_operator(&ctx, ctx.pos));
         bool ends_line = false;
         if (!typescript_only &&
-            (has_import || !an_can_follow_type_args(&ctx, type_end, ctx.pending_deferred_body, &ends_line))) {
+            (has_import || js_unsafe || !an_can_follow_type_args(&ctx, type_end, ctx.pending_deferred_body, &ends_line))) {
           type_end = 0;
         }
         if (ends_line) {
           ctx.has_unknown_effect = true;
           type_end = 0;
         }
+      }
+      bool shift = ctx.pos + 1U < len && src[ctx.pos + 1U] == '<';
+      if (type_end == 0 && ctx.init_phase == AN_INIT_TYPE) {
+        /* Not read as one span, but in a type annotation it still opens type arguments. */
+        ctx.type_angle_open += shift ? 2U : 1U;
+        ctx.stmt_start_ident = false;
+        ctx.pos += shift ? 2U : 1U;
+        ctx.prev_tok = PREV_OTHER;
+        continue;
+      }
+      if (type_end == 0 && shift) {
+        ctx.stmt_start_ident = false; /* `a << b`: a shift after all */
+        ctx.pos += 2U;
+        ctx.prev_tok = PREV_OTHER;
+        continue;
       }
       if (type_end != 0) {
         if (member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
@@ -4162,6 +4303,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.prev_tok = after_operand ? PREV_EXPR_END : PREV_OTHER;
         continue;
       }
+    }
+    if (b == '>' && an_in_init(&ctx) && ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0) {
+      ctx.type_angle_open--; /* closes type arguments the span reader could not match */
+      ctx.stmt_start_ident = false;
+      ctx.pos++;
+      ctx.prev_tok = PREV_EXPR_END;
+      continue;
     }
     if (b == '>' && ctx.in_type_stmt && !an_in_init(&ctx)) {
       /* A type statement has no comparisons: `>` closes type arguments and ends an operand. */
