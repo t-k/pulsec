@@ -4245,3 +4245,48 @@ test('ESM semantics regressions (83689ce follow-up R2): escaped identifier refer
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (83689ce follow-up R2): escaped identifier decoding boundaries', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-r2-esc-');
+  try {
+    /* [escaped spelling, decoded name]: hex digit and code point range boundaries */
+    const table = [
+      ['\\u0061', 'a'], ['\\u007A', 'z'], ['\\u007a', 'z'], ['\\u0041', 'A'], ['\\u005A', 'Z'], ['\\u005a', 'Z'],
+      ['\\u0024x', '$x'], ['\\u005Fx', '_x'], ['\\u005fx', '_x'], ['a\\u0030', 'a0'], ['a\\u0039', 'a9'],
+      ['\\u{61}', 'a'], ['\\u{0061}', 'a'], ['\\u{000061}', 'a'], ['\\u{4A}', 'J'], ['\\u{4a}', 'J'],
+      ['\\u00e9', 'é'], ['\\u00E9', 'é'], ['\\u{e9}', 'é'], ['\\u00AA', 'ª'], ['\\u00aa', 'ª'],
+      ['\\u07CA', 'ߊ'], ['\\u0800', 'ࠀ'], ['\\u{800}', 'ࠀ'], ['\\uFFDC', 'ￜ'], ['\\uffdc', 'ￜ'],
+      ['\\u{10000}', '\u{10000}'], ['\\u{1F00}', 'ἀ'], ['\\u{2F800}', '\u{2f800}'], ['\\u{30000}', '\u{30000}'],
+      ['\\u0062\\u0063', 'bc'], ['x\\u0062y\\u{63}z', 'xbycz'], ['\\u0061\\u{62}', 'ab'],
+    ];
+    let i = 0;
+    for (const [escaped, name] of table) {
+      const mod = await bundleAndImport83689(dir, `b${i++}`, {
+        'dep.mjs': `export const ${name} = 8;\n`,
+        'entry.mjs': `import { ${name} } from './dep.mjs';\nconst unrelated = 1;\nexport function main() { return ${escaped} / 2 + unrelated; }\n`,
+      }, { splitting: false, minify: i % 2 === 0 });
+      assert.equal(mod.main(), 5, `${escaped} names ${JSON.stringify(name)}`);
+    }
+
+    /* a long word (over the 256-byte scratch buffer) is left as written and still resolves when unescaped */
+    const longName = `v${'x'.repeat(300)}`;
+    const long = await bundleAndImport83689(dir, 'long', {
+      'entry.mjs': `const ${longName} = 8;\nexport function main() { return ${longName} / 2; }\n`,
+    }, { splitting: false, minify: false });
+    assert.equal(long.main(), 4);
+    const edge = `q${'x'.repeat(250)}`;
+    const nearLimit = await bundleAndImport83689(dir, 'nearLimit', {
+      'entry.mjs': `const ${edge}abcd = 8;\nexport function main() { return ${edge}\\u0061bcd / 2; }\n`,
+    }, { splitting: false, minify: false });
+    assert.equal(nearLimit.main(), 4);
+
+    /* escapes at the very start and end of the module, adjacent words, and an object key */
+    const ends = await bundleAndImport83689(dir, 'ends', {
+      'dep.mjs': 'export const a = 8, b = 2;\n',
+      'entry.mjs': "\\u0069mport_ok; import { a, b } from './dep.mjs'; var import_ok; export const o = { \\u0061: 1 }; export const v = \\u0061 / \\u0062".replace('\\u0069mport_ok; ', ''),
+    }, { splitting: false, minify: false });
+    assert.deepEqual([ends.v, ends.o.a], [4, 1]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
