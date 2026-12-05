@@ -1803,31 +1803,78 @@ static uint32_t bnd_skip_param_default(const uint8_t *src, const bnd_tok_t *toks
 }
 
 /* Collect all binding identifiers from a destructuring/identifier pattern into `cf`,
- * and mark non-computed object pattern keys (`{ key: binding }`) with `BTF_PROP_ACCESS`. */
+ * and mark non-computed object pattern keys (`{ key: binding }`) with `BTF_PROP_ACCESS`.
+ * Returns the index of the last token of the pattern (`se` when it does not end in the range).
+ *
+ * Patterns nest without limit, so this walks them with an explicit stack of the open patterns (1 = object,
+ * 0 = array) instead of recursing. If the stack cannot grow, `m->parse_failed` is set and the caller's
+ * statement scan fails the module: a pattern is never left half collected without an error. */
 static uint32_t bnd_collect_pat_to_frame(
   bnd_mod_t *m, const uint8_t *src, bnd_tok_t *toks, uint32_t start, uint32_t se,
-  bnd_local_frame_t *cf, uint32_t depth
+  bnd_local_frame_t *cf
 ) {
-  if (depth > 32U || start > se) return start;
+  if (start > se) return start;
   if (toks[start].kind == BT_IDENT) {
     /* A name after `.` is a property, never a binding. */
     if (!(toks[start].flags & BTF_PROP_ACCESS)) bnd_frame_add(m, cf, bnd_fnv1a(src + toks[start].start, toks[start].len));
     return start;
   }
-  const bool is_obj = b_is_p(src, &toks[start], '{');
-  const bool is_arr = b_is_p(src, &toks[start], '[');
-  if (!is_obj && !is_arr) return start;
-  const char close_ch = is_obj ? '}' : ']';
-  uint32_t k = start + 1U;
-  while (k <= se && !b_is_p(src, &toks[k], close_ch)) {
-    if (b_is_p(src, &toks[k], ',')) { k++; continue; }
-    if (toks[k].kind == BT_PUNCT && toks[k].len == 3U && memcmp(src + toks[k].start, "...", 3U) == 0) {
+  if (!b_is_p(src, &toks[start], '{') && !b_is_p(src, &toks[start], '[')) return start;
+
+  uint8_t inline_kinds[64];
+  uint8_t *kinds = inline_kinds;
+  uint32_t cap = (uint32_t)sizeof(inline_kinds), sp = 0;
+  uint32_t k = start;
+  uint32_t result = se;
+  for (;;) {
+    /* `toks[k]` (k <= se) is a binding target: a name, a nested pattern, or something that is neither. */
+    if (toks[k].kind == BT_IDENT) {
+      if (!(toks[k].flags & BTF_PROP_ACCESS)) bnd_frame_add(m, cf, bnd_fnv1a(src + toks[k].start, toks[k].len));
       k++;
-      if (k <= se) k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
-      continue;
+    } else if (b_is_p(src, &toks[k], '{') || b_is_p(src, &toks[k], '[')) {
+      if (sp == cap) {
+        uint8_t *nk = NULL;
+        if (cap <= (UINT32_MAX >> 1)) {
+          nk = (uint8_t *)((kinds == inline_kinds) ? malloc((size_t)cap * 2U) : realloc(kinds, (size_t)cap * 2U));
+        }
+        if (!nk) {
+          m->parse_failed = true;
+          goto done;
+        }
+        if (kinds == inline_kinds) memcpy(nk, inline_kinds, sizeof(inline_kinds));
+        kinds = nk;
+        cap *= 2U;
+      }
+      kinds[sp++] = b_is_p(src, &toks[k], '{') ? 1U : 0U;
+      k++;
+      goto members;
+    } else {
+      k++;
     }
-    if (is_obj) {
+  after_target:
+    /* A default initializer is an expression: nothing in it is a binding of this pattern. */
+    if (k <= se && b_is_p(src, &toks[k], '=')) {
+      k = bnd_skip_initializer(src, toks, k + 1U, se + 1U, (uint8_t)(kinds[sp - 1U] ? '}' : ']'));
+    }
+  members:
+    /* Inside the innermost open pattern (sp > 0): advance to its next binding target or close it. */
+    for (;;) {
+      if (k > se) goto done;
+      const bool is_obj = (kinds[sp - 1U] != 0U);
+      if (b_is_p(src, &toks[k], is_obj ? '}' : ']')) {
+        if (--sp == 0U) { result = k; goto done; }
+        k++;
+        goto after_target; /* the closed pattern was a target of its parent */
+      }
+      if (b_is_p(src, &toks[k], ',')) { k++; continue; }
+      if (toks[k].kind == BT_PUNCT && toks[k].len == 3U && memcmp(src + toks[k].start, "...", 3U) == 0) {
+        k++;
+        if (k > se) goto done;
+        break;
+      }
+      if (!is_obj) break;
       if (b_is_p(src, &toks[k], '[')) {
+        /* Computed key `[expr]: target` */
         uint32_t bd = 1U; k++;
         while (k <= se && bd > 0U) {
           if (b_is_p(src, &toks[k], '[')) bd++;
@@ -1836,25 +1883,27 @@ static uint32_t bnd_collect_pat_to_frame(
         }
         if (k <= se && b_is_p(src, &toks[k], ':')) {
           k++;
-          if (k <= se) k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
+          if (k > se) goto done;
+          break;
         }
-      } else if (k + 1U <= se && b_is_p(src, &toks[k + 1U], ':')) {
+        goto after_target;
+      }
+      if (k + 1U <= se && b_is_p(src, &toks[k + 1U], ':')) {
         if (toks[k].kind == BT_IDENT) toks[k].flags |= BTF_PROP_ACCESS;
         k += 2U;
-        if (k <= se) k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
-      } else if (toks[k].kind == BT_IDENT) {
-        if (!(toks[k].flags & BTF_PROP_ACCESS)) bnd_frame_add(m, cf, bnd_fnv1a(src + toks[k].start, toks[k].len));
-        k++;
-      } else {
-        k++;
+        if (k > se) goto done;
+        break;
       }
-    } else {
-      k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
+      if (toks[k].kind == BT_IDENT && !(toks[k].flags & BTF_PROP_ACCESS)) {
+        bnd_frame_add(m, cf, bnd_fnv1a(src + toks[k].start, toks[k].len));
+      }
+      k++;
+      goto after_target;
     }
-    /* A default initializer is an expression: nothing in it is a binding of this pattern. */
-    if (k <= se && b_is_p(src, &toks[k], '=')) k = bnd_skip_initializer(src, toks, k + 1U, se + 1U, (uint8_t)close_ch);
   }
-  return (k <= se) ? k : se;
+done:
+  if (kinds != inline_kinds) free(kinds);
+  return result;
 }
 
 /* Function scopes of the statement being scanned that are not delimited by a `{ }` body alone.
@@ -1957,7 +2006,8 @@ static inline void bnd_arrow_colon(bnd_arrow_scopes_t *a, uint32_t nest, uint32_
 
 /* True when the line break before `cur` certainly ends the expression that `prev` completes (automatic
  * semicolon insertion): `prev` ends an operand and `cur` can only begin a new statement or operand.
- * False whenever that is not certain. */
+ * False whenever that is not certain. The caller must rule out that `cur` is the `{` of a body whose
+ * header `prev` ends (`function g() <newline> {`, `class K <newline> {`): a header is never complete. */
 static bool bnd_asi_ends_expr(const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur) {
   if (!(cur->flags & BTF_HAD_NL)) return false;
   if (cur->kind == BT_IDENT) {
@@ -1970,6 +2020,8 @@ static bool bnd_asi_ends_expr(const uint8_t *src, const bnd_tok_t *prev, const b
   if (prev->kind == BT_NUMBER || prev->kind == BT_STRING || prev->kind == BT_REGEX) return true;
   if (prev->kind == BT_TEMPLATE) return prev->len > 0U && src[prev->start + prev->len - 1U] == '`';
   if (b_is_p(src, prev, ')') || b_is_p(src, prev, ']') || b_is_p(src, prev, '}')) return true;
+  /* `a++ <newline> b`, or `a <newline> ++ <newline> b` where the expression ended even earlier. */
+  if (prev->kind == BT_PUNCT && (b_tok_eq(src, prev, "++", 2U) || b_tok_eq(src, prev, "--", 2U))) return true;
   if (prev->kind != BT_IDENT) return false;
   if (prev->flags & BTF_PROP_ACCESS) return true;
   static const char *const expects_operand[] = {
@@ -1982,6 +2034,83 @@ static bool bnd_asi_ends_expr(const uint8_t *src, const bnd_tok_t *prev, const b
   return true;
 }
 
+/* True when the `function` or `class` keyword at `kw` (for `async function`, the `async`) begins an
+ * expression, false when it begins a declaration. Decided from the token before it: an operand can only
+ * follow an operator, an opening bracket, a `,` or the `${` of a template, and a statement can only follow
+ * `;`, `{`, `}`, `)`, a keyword such as `else`, or a line break after a complete expression. A `:` is
+ * read as that of a property or conditional, not of a label or `case`, like before. */
+static bool bnd_kw_begins_expression(const uint8_t *src, const bnd_tok_t *toks, uint32_t ts, uint32_t kw) {
+  if (kw <= ts) return false;
+  const bnd_tok_t *p = &toks[kw - 1U];
+  if (p->kind == BT_TEMPLATE) {
+    return p->len >= 2U && src[p->start + p->len - 2U] == '$' && src[p->start + p->len - 1U] == '{';
+  }
+  if (p->kind == BT_PUNCT) {
+    if (b_is_p(src, p, ';') || b_is_p(src, p, '{') || b_is_p(src, p, '}') || b_is_p(src, p, ')') || b_is_p(src, p, ']')) return false;
+    /* `a++ <newline> function f() {}` */
+    if (b_tok_eq(src, p, "++", 2U) || b_tok_eq(src, p, "--", 2U)) return false;
+    return true;
+  }
+  if (p->kind != BT_IDENT || (p->flags & BTF_PROP_ACCESS)) return false;
+  if (!(toks[kw].flags & BTF_HAD_NL) &&
+      (b_tok_eq(src, p, "return", 6U) || b_tok_eq(src, p, "throw", 5U) || b_tok_eq(src, p, "yield", 5U))) return true;
+  static const char *const operators[] = { "await", "void", "typeof", "new", "delete", "in", "instanceof", "extends", "case" };
+  for (size_t i = 0; i < sizeof(operators) / sizeof(operators[0]); i++) {
+    if (b_tok_eq(src, p, operators[i], (uint32_t)strlen(operators[i]))) return true;
+  }
+  return false;
+}
+
+/* True when the `:` at `colon` certainly is that of a conditional `a ? b : c` in the block opened at
+ * `blk_open`: its `?` is found before the start of the statement, looking backwards over balanced
+ * brackets. False for a label or a `case`, and whenever that is not certain. */
+static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, uint32_t blk_open, uint32_t colon) {
+  uint32_t depth = 0;
+  for (uint32_t i = colon; i-- > blk_open + 1U; ) {
+    const bnd_tok_t *t = &toks[i];
+    if (t->kind == BT_TEMPLATE) {
+      /* Backwards, a chunk that closes a substitution (`}...`) enters one and `...${` leaves it. */
+      if (t->len > 0U && src[t->start + t->len - 1U] == '{' && t->len >= 2U && src[t->start + t->len - 2U] == '$') {
+        if (depth == 0U) return false;
+        depth--;
+      }
+      if (t->len > 0U && src[t->start] == '}') depth++;
+      continue;
+    }
+    if (b_is_p(src, t, ')') || b_is_p(src, t, ']') || b_is_p(src, t, '}')) { depth++; continue; }
+    if (b_is_p(src, t, '(') || b_is_p(src, t, '[') || b_is_p(src, t, '{')) {
+      if (depth == 0U) return false;
+      depth--;
+      continue;
+    }
+    if (depth != 0U) continue;
+    if (b_is_p(src, t, '?')) return true;
+    if (b_is_p(src, t, ';')) return false;
+    if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
+        (b_tok_eq(src, t, "case", 4U) || b_tok_eq(src, t, "default", 7U))) return false;
+  }
+  return false;
+}
+
+/* True when the file starts with a `"use strict"` directive. */
+static bool bnd_has_use_strict_directive(const uint8_t *src, const bnd_tok_t *toks, uint32_t n) {
+  for (uint32_t i = 0; i < n && toks[i].kind == BT_STRING; i++) {
+    /* A directive is a whole statement: `'use strict'.length` or `'use strict' <newline> (f)()` is not. */
+    if (i + 1U < n && !b_is_p(src, &toks[i + 1U], ';')) {
+      const bnd_tok_t *nx = &toks[i + 1U];
+      if (!(nx->flags & BTF_HAD_NL)) return false;
+      if (nx->kind == BT_IDENT) {
+        if (b_tok_eq(src, nx, "in", 2U) || b_tok_eq(src, nx, "instanceof", 10U)) return false;
+      } else if (nx->kind != BT_STRING && nx->kind != BT_NUMBER && !b_is_p(src, nx, '{') && !b_is_p(src, nx, '}')) {
+        return false;
+      }
+    }
+    if (toks[i].len == 12U && memcmp(src + toks[i].start + 1U, "use strict", 10U) == 0) return true;
+    if (i + 1U < n && b_is_p(src, &toks[i + 1U], ';')) i++;
+  }
+  return false;
+}
+
 /* Collect the binding names of the parameter list `( ... )` between `open_tok` and `close_tok` into `pf`
  * and mark the binding identifiers, so that they are never rewritten as outer imports or declarations.
  * Default initializers are skipped: they are expressions, scanned later with the parameters in scope. */
@@ -1990,7 +2119,7 @@ static void bnd_collect_params_to_frame(bnd_mod_t *m, const uint8_t *src, bnd_to
   uint32_t pk = open_tok + 1U;
   while (pk < close_tok) {
     if (toks[pk].kind == BT_IDENT || b_is_p(src, &toks[pk], '{') || b_is_p(src, &toks[pk], '[')) {
-      uint32_t pe = bnd_collect_pat_to_frame(m, src, toks, pk, close_tok - 1U, pf, 0U);
+      uint32_t pe = bnd_collect_pat_to_frame(m, src, toks, pk, close_tok - 1U, pf);
       for (uint32_t ti = pk; ti <= pe; ti++) {
         if (toks[ti].kind != BT_IDENT || (toks[ti].flags & BTF_PROP_ACCESS)) continue;
         uint64_t th = bnd_fnv1a(src + toks[ti].start, toks[ti].len);
@@ -2018,7 +2147,7 @@ static uint32_t bnd_collect_decl_list_to_frame(
   uint32_t k = start;
   while (k <= se) {
     if (toks[k].kind == BT_IDENT || b_is_p(src, &toks[k], '{') || b_is_p(src, &toks[k], '[')) {
-      k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, 0U) + 1U;
+      k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf) + 1U;
     } else {
       break;
     }
@@ -2062,7 +2191,7 @@ static uint32_t bnd_collect_decl_list_to_frame(
 static void bnd_prescan_block_decls(
   bnd_mod_t *m, const uint8_t *src, bnd_tok_t *toks,
   uint32_t blk_open, uint32_t blk_close,
-  bnd_local_frame_t *blk_frame, bnd_local_frame_t *fn_frame, bool scan_var_hoist
+  bnd_local_frame_t *blk_frame, bnd_local_frame_t *fn_frame, bool scan_var_hoist, bool is_sloppy
 ) {
   uint32_t cdep = 0, pdep = 0;
   for (uint32_t k = blk_open + 1U; k < blk_close; k++) {
@@ -2106,8 +2235,13 @@ static void bnd_prescan_block_decls(
     if (toks[k].kind != BT_IDENT || (toks[k].flags & BTF_PROP_ACCESS)) continue;
 
     if (b_tok_eq(src, &toks[k], "class", 5U)) {
+      /* A class expression (`f = class x {}`, `-class x {}`) binds its name inside itself only. After a
+       * `:` it is taken for a declaration (label, `case`), like before, unless the `:` is certainly
+       * that of a conditional. */
       if (cdep == 0 && pdep == 0 && k + 1U < blk_close && toks[k + 1U].kind == BT_IDENT &&
-          !b_tok_eq(src, &toks[k + 1U], "extends", 7U)) {
+          !b_tok_eq(src, &toks[k + 1U], "extends", 7U) &&
+          (b_is_p(src, &toks[k - 1U], ':') ? !bnd_colon_is_conditional(src, toks, blk_open, k - 1U)
+                                           : !bnd_kw_begins_expression(src, toks, blk_open + 1U, k))) {
         bnd_frame_add(m, blk_frame, bnd_fnv1a(src + toks[k + 1U].start, toks[k + 1U].len));
       }
       /* Skip class body */
@@ -2119,16 +2253,26 @@ static void bnd_prescan_block_decls(
     if (b_tok_eq(src, &toks[k], "function", 8U)) {
       uint32_t ni = k + 1U;
       if (ni < blk_close && b_is_p(src, &toks[ni], '*')) ni++;
-      bool is_decl = (pdep == 0 && (k == blk_open + 1U ||
-                      b_is_p(src, &toks[k - 1U], ';') || b_is_p(src, &toks[k - 1U], '{') ||
-                      b_is_p(src, &toks[k - 1U], '}') || b_is_p(src, &toks[k - 1U], ':') ||
-                      (toks[k - 1U].kind == BT_IDENT && b_tok_eq(src, &toks[k - 1U], "async", 5U)) ||
-                      (toks[k].flags & BTF_HAD_NL) != 0U));
+      /* A declaration starts a statement: at the start of the block, after `;`, `{`, `}` or `:` (a
+       * label or `case`; not the `:` of a conditional), or on a new line that does not continue an
+       * expression (`f = <newline> function x() {}`). For `async function` the same holds for the `async`. */
+      uint32_t kw = k;
+      if (kw > blk_open + 1U && toks[kw - 1U].kind == BT_IDENT && !(toks[kw - 1U].flags & BTF_PROP_ACCESS) &&
+          b_tok_eq(src, &toks[kw - 1U], "async", 5U)) kw--;
+      bool is_decl = (pdep == 0 && (kw == blk_open + 1U ||
+                      b_is_p(src, &toks[kw - 1U], ';') || b_is_p(src, &toks[kw - 1U], '{') ||
+                      b_is_p(src, &toks[kw - 1U], '}') ||
+                      (b_is_p(src, &toks[kw - 1U], ':') && !bnd_colon_is_conditional(src, toks, blk_open, kw - 1U)) ||
+                      ((toks[kw].flags & BTF_HAD_NL) != 0U && !b_is_p(src, &toks[kw - 1U], ':') &&
+                       !bnd_kw_begins_expression(src, toks, blk_open + 1U, kw))));
       if (is_decl && ni < blk_close && toks[ni].kind == BT_IDENT) {
         uint64_t fh = bnd_fnv1a(src + toks[ni].start, toks[ni].len);
-        /* Module code is strict: a function declared in a nested block is scoped to that block, and the
-         * main scan registers it when it enters the block. Only this block's own declarations bind here. */
+        /* Strict code (every ES module): a function declared in a nested block is scoped to that block,
+         * and the main scan registers it when it enters the block. Only this block's own declarations
+         * bind here. Sloppy code (CommonJS without `"use strict"`) also binds the name in the enclosing
+         * function, like a `var`. */
         if (cdep == 0) bnd_frame_add(m, blk_frame, fh);
+        if (is_sloppy && scan_var_hoist && fn_frame) bnd_frame_add(m, fn_frame, fh);
       }
       /* Skip function params + body */
       uint32_t j = ni;
@@ -2188,6 +2332,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   uint32_t fcap = 128U;
   bnd_local_frame_t *frames = (bnd_local_frame_t *)calloc(fcap, sizeof(bnd_local_frame_t));
   bnd_arrow_scopes_t arrows = { NULL, 0U, 0U, NULL, 0U, 0U };
+  /* Stacks of the reference scan (pass 2), allocated there. */
+  uint8_t *obj_stack = NULL;
+  uint8_t *fn_brace_stack = NULL;
+  uint8_t *cls_named_stack = NULL;
+  uint32_t *for_lex_close_stk = NULL;
+  uint32_t for_lex_cap = 0;
   if (!frames) { free(toks); return false; }
 
   stmt_span_t *spans = (stmt_span_t *)malloc((size_t)(n + 1U) * sizeof(stmt_span_t));
@@ -2587,14 +2737,24 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
    * and inner/global name collection (Astra Must Fix #3, #6). */
   uint32_t fdepth = 0;
   bool pending_fn_params = false;
-  uint8_t obj_stack[256];
+  /* One entry per open bracket: 1 = object literal `{`, 2 = class body `{`, 3 = `[` of a computed member
+   * key whose expression runs at the module's top level, 0 = anything else. Every entry is pushed by a
+   * token of its own, so the token count bounds the depth and no nesting is ever left untracked. */
+  const uint32_t nest_cap = n + 1U;
   uint32_t obj_sp = 0;
   /* Track function/class brace depth separately from plain blocks (`if`/`try`/`for`) for exact TLA detection */
-  uint8_t fn_brace_stack[256];
   uint32_t fn_brace_sp = 0;
   uint32_t fn_depth = 0;
   bool pending_fn_brace = false;
-  bool pending_class_brace = false;
+  /* Classes whose header has been entered and whose body `{` has not: they nest (a class in the
+   * heritage of another), and the innermost body comes first. `cls_named_stack[i]` is 1 when the
+   * i-th of them is a named class expression, whose name has a scope frame of its own around the
+   * heritage and the body. */
+  uint32_t pending_class_bodies = 0;
+  obj_stack = (uint8_t *)malloc((size_t)nest_cap);
+  fn_brace_stack = (uint8_t *)malloc((size_t)nest_cap);
+  cls_named_stack = (uint8_t *)malloc((size_t)nest_cap);
+  if (!obj_stack || !fn_brace_stack || !cls_named_stack) goto oom;
 
   /* Build O(1) hash indices for decls/imports and generation arrays for O(1) edge deduplication! */
   bnd_name_ht_build_decls(m, &decl_ht);
@@ -2626,6 +2786,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     }
   }
 
+  /* Only an ES module or a file with a `"use strict"` directive is known to be strict. Function-level
+   * directives are not tracked: such a function is scanned as sloppy code, as it always was. */
+  const bool is_sloppy = !is_explicit_esm && !bnd_has_use_strict_directive(src, toks, n);
+
   for (uint32_t si = 0; si < span_count; si++) {
     uint32_t cur_gen = si + 1U;
     uint32_t ts = spans[si].ts;
@@ -2649,12 +2813,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
      * hash of the name a function expression binds inside itself (0 = none). */
     uint32_t fn_params_open = UINT32_MAX;
     uint64_t fn_params_self_h = 0;
-    /* `obj_sp` inside the body of a class that is not nested in any function (0 = none), and inside a
-     * `[...]` directly in that body (0 = none). The expression of a computed member key there runs as
-     * part of the module's top level, so an `await` in it is top-level await. */
-    uint32_t top_class_nest = 0;
-    uint32_t cls_key_nest = 0;
+    /* Set by the `)` that ends a function's or method's parameter list for the `{` that follows it. */
+    bool pending_fn_body = false;
+    /* The `fn_depth` at which code runs as part of the module's top level: 0, or the depth inside the
+     * computed member key (`[` tagged 3) of a class whose definition itself runs at the top level. The
+     * key expression is evaluated with the class definition, so an `await` in it is top-level await,
+     * however deep such classes nest (`class C { [class D { [await p]() {} }]() {} }`). */
+    uint32_t tla_fn_depth = 0;
     pending_fn_brace = false;
+    pending_class_bodies = 0;
     /* `import.meta` anywhere in the statement, parameter lists included. */
     for (uint32_t mk = ts; mk + 2U <= te; mk++) {
       if (toks[mk].kind == BT_IDENT && !(toks[mk].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[mk], "import", 6U) &&
@@ -2666,14 +2833,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     bool pending_for_paren = false;
     uint32_t for_paren_depth = 0;
     bool seen_for_of_kw = false;
-    uint32_t for_lex_close_stk[32];
     uint32_t for_lex_sp = 0;
     bool for_body_reuses_frame = false;
     bool for_single_stmt_pop = false;
 
     for (uint32_t k = ts; k <= te; k++) {
-      /* A line break that ends the expression statement a concise arrow body belongs to ends the body. */
+      /* A line break that ends the expression statement a concise arrow body belongs to ends the body.
+       * Not while a body is still due: the `{` after a function's or method's `)` or a block arrow's
+       * `=>`, and everything up to the `{` of a class body, continue the header whatever the line breaks. */
       if (arrows.concise_sp > 0U && k > ts && (toks[k].flags & BTF_HAD_NL) &&
+          !pending_fn_brace && pending_class_bodies == 0U &&
           arrows.concise[arrows.concise_sp - 1U].base_nest == BND_NEST() &&
           bnd_asi_ends_expr(src, &toks[k - 1U], &toks[k])) {
         bnd_arrow_end_expr(&arrows, BND_NEST(), &fdepth);
@@ -2687,7 +2856,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (k + 1U <= te && toks[k + 1U].kind == BT_IDENT &&
               (b_tok_eq(src, &toks[k + 1U], "let", 3U) || b_tok_eq(src, &toks[k + 1U], "const", 5U))) {
             uint32_t fcp = find_close(src, toks, te + 1U, k, '(', ')');
-            if (fcp <= te && fcp > k + 1U && for_lex_sp < 32U) {
+            if (fcp <= te && fcp > k + 1U) {
+              if (for_lex_sp >= for_lex_cap) {
+                if (for_lex_cap > (UINT32_MAX >> 1) / (uint32_t)sizeof(uint32_t)) goto oom;
+                const uint32_t nc = for_lex_cap ? for_lex_cap * 2U : 32U;
+                uint32_t *ns = (uint32_t *)realloc(for_lex_close_stk, (size_t)nc * sizeof(uint32_t));
+                if (!ns) goto oom;
+                for_lex_close_stk = ns;
+                for_lex_cap = nc;
+              }
               if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
               fdepth++;
               frames[fdepth].count = 0;
@@ -2696,7 +2873,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
               for_lex_close_stk[for_lex_sp++] = fcp;
             }
           }
-          if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
+          if (obj_sp < nest_cap) obj_stack[obj_sp] = 0U;
           obj_sp++;
           continue;
         }
@@ -2713,7 +2890,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           const bool is_arrow_list = !is_fn_list && pcp + 1U <= te && toks[pcp + 1U].kind == BT_PUNCT &&
             toks[pcp + 1U].len == 2U && src[toks[pcp + 1U].start] == '=' && src[toks[pcp + 1U].start + 1U] == '>';
           const bool is_method_list = !is_fn_list && !is_arrow_list && pcp + 1U <= te && b_is_p(src, &toks[pcp + 1U], '{') &&
-            obj_sp > 0 && obj_sp <= 256U && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
+            obj_sp > 0 && obj_sp <= nest_cap && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
             k > ts && (b_is_p(src, &toks[k - 1U], ']') || toks[k - 1U].kind == BT_IDENT ||
                        toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_NUMBER);
           if (pcp <= te && (is_fn_list || is_arrow_list || is_method_list)) {
@@ -2728,7 +2905,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             fdepth++;
           }
         }
-        if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
+        if (obj_sp < nest_cap) obj_stack[obj_sp] = 0U;
         obj_sp++;
         if (pending_for_paren) {
           pending_for_paren = false;
@@ -2746,6 +2923,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           const uint32_t saved_fdepth = arrows.params[--arrows.params_sp].saved_fdepth;
           if (k + 1U <= te && b_is_p(src, &toks[k + 1U], '{')) {
             pending_fn_brace = true;
+            pending_fn_body = true;
             for_body_reuses_frame = true;
           } else if (fdepth > saved_fdepth) {
             fdepth = saved_fdepth;
@@ -2764,14 +2942,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           }
         }
       } else if (b_is_p(src, &toks[k], '[')) {
-        if (cls_key_nest == 0U && top_class_nest != 0U && obj_sp == top_class_nest && fn_depth == 1U) {
-          cls_key_nest = obj_sp + 1U;
-        }
-        if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
+        /* Directly in the body of a class whose definition runs at the top level: a computed key. */
+        const bool is_top_key = (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 2U &&
+                                 fn_depth == tla_fn_depth + 1U && arrows.concise_sp == 0U && arrows.params_sp == 0U);
+        if (is_top_key) tla_fn_depth = fn_depth;
+        if (obj_sp < nest_cap) obj_stack[obj_sp] = is_top_key ? 3U : 0U;
         obj_sp++;
       } else if (b_is_p(src, &toks[k], ']')) {
-        if (obj_sp > 0) obj_sp--;
-        if (obj_sp < cls_key_nest) cls_key_nest = 0U;
+        if (obj_sp > 0) {
+          obj_sp--;
+          if (obj_sp < nest_cap && obj_stack[obj_sp] == 3U && tla_fn_depth > 0U) tla_fn_depth--;
+        }
         bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
       } else if (b_is_p(src, &toks[k], ';')) {
         bnd_arrow_end_expr(&arrows, BND_NEST(), &fdepth);
@@ -2831,11 +3012,11 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
               if (b_is_p(src, &toks[pk], ',')) { pk++; continue; }
               if (toks[pk].kind == BT_PUNCT && toks[pk].len == 3U && memcmp(src + toks[pk].start, "...", 3U) == 0) {
                 pk++;
-                if (pk < k - 1U) pk = bnd_collect_pat_to_frame(m, src, toks, pk, k - 2U, af, 0U) + 1U;
+                if (pk < k - 1U) pk = bnd_collect_pat_to_frame(m, src, toks, pk, k - 2U, af) + 1U;
                 continue;
               }
               if (toks[pk].kind == BT_IDENT || b_is_p(src, &toks[pk], '{') || b_is_p(src, &toks[pk], '[')) {
-                pk = bnd_collect_pat_to_frame(m, src, toks, pk, k - 2U, af, 0U) + 1U;
+                pk = bnd_collect_pat_to_frame(m, src, toks, pk, k - 2U, af) + 1U;
               } else {
                 pk++;
               }
@@ -2855,18 +3036,27 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
       if (b_is_p(src, &toks[k], '{')) {
         bool is_obj = (toks[k].flags & BTF_OBJ_BRACE) != 0;
-        bool is_cls = (!is_obj && pending_class_brace);
-        if (is_cls) pending_class_brace = false;
-        if (obj_sp < 256U) obj_stack[obj_sp] = is_obj ? 1U : (is_cls ? 2U : 0U);
+        /* The body of a function or arrow in a class heritage (`class A extends (() => { ... })() {`)
+         * comes before the class body it is waited for. */
+        bool is_cls = (!is_obj && pending_class_bodies > 0U && !pending_fn_body && !pending_arrow_body);
+        bool cls_has_name_frame = false;
+        if (is_cls) {
+          pending_class_bodies--;
+          cls_has_name_frame = (pending_class_bodies < nest_cap && cls_named_stack[pending_class_bodies] != 0U);
+        }
+        if (obj_sp < nest_cap) obj_stack[obj_sp] = is_obj ? 1U : (is_cls ? 2U : 0U);
         obj_sp++;
-        bool is_fn_blk = (!is_obj && (pending_fn_brace || pending_fn_params));
+        bool is_fn_blk = (!is_obj && (pending_fn_brace || pending_fn_params || is_cls));
         pending_fn_brace = false;
-        /* 2 = body of a block-bodied arrow function, 1 = any other function or class body */
-        if (fn_brace_sp < 256U) fn_brace_stack[fn_brace_sp] = is_fn_blk ? ((!is_cls && pending_arrow_body) ? 2U : 1U) : 0U;
+        pending_fn_body = false;
+        /* 3 = body of a named class expression, 2 = body of a block-bodied arrow function, 1 = any other
+         * function or class body */
+        if (fn_brace_sp < nest_cap) {
+          fn_brace_stack[fn_brace_sp] = !is_fn_blk ? 0U : (cls_has_name_frame ? 3U : ((!is_cls && pending_arrow_body) ? 2U : 1U));
+        }
         pending_arrow_body = false;
         fn_brace_sp++;
         if (is_fn_blk) fn_depth++;
-        if (is_cls && is_fn_blk && fn_depth == 1U && top_class_nest == 0U && arrows.concise_sp == 0U) top_class_nest = obj_sp;
         if (!is_obj) {
           if (for_body_reuses_frame) {
             for_body_reuses_frame = false;
@@ -2887,7 +3077,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
               for (uint32_t fi = fdepth; fi > 0; fi--) {
                 if (frames[fi].is_fn_frame) { enclosing_fn = &frames[fi]; break; }
               }
-              bnd_prescan_block_decls(m, src, toks, k, blk_end, &frames[fdepth], enclosing_fn, is_fn_blk);
+              bnd_prescan_block_decls(m, src, toks, k, blk_end, &frames[fdepth], enclosing_fn, is_fn_blk, is_sloppy);
             }
           }
         }
@@ -2895,20 +3085,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
       if (b_is_p(src, &toks[k], '}')) {
         bool was_obj = false;
-        if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] == 1U); }
+        if (obj_sp > 0) { obj_sp--; if (obj_sp < nest_cap) was_obj = (obj_stack[obj_sp] == 1U); }
         bool was_arrow_body = false;
+        bool had_name_frame = false;
         if (fn_brace_sp > 0) {
           fn_brace_sp--;
-          if (fn_brace_sp < 256U && fn_brace_stack[fn_brace_sp]) {
+          if (fn_brace_sp < nest_cap && fn_brace_stack[fn_brace_sp]) {
             was_arrow_body = (fn_brace_stack[fn_brace_sp] == 2U);
+            had_name_frame = (fn_brace_stack[fn_brace_sp] == 3U);
             if (fn_depth > 0) fn_depth--;
           }
         }
-        if (obj_sp < top_class_nest) top_class_nest = 0U;
-        if (obj_sp < cls_key_nest) cls_key_nest = 0U;
         /* Concise bodies that began inside the braces end first, then the block's own frame. */
         bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
         if (!was_obj && fdepth > 0) fdepth--;
+        if (had_name_frame && fdepth > 0) fdepth--; /* the frame of the class expression's own name */
         if (was_arrow_body) bnd_arrow_end_tail(&arrows, BND_NEST(), &fdepth);
         continue;
       }
@@ -2954,50 +3145,49 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
 
       /* Class bodies (`class C { ... }`) are non-TLA scopes (methods/static blocks handled inside) */
-      if (b_tok_eq(src, &toks[k], "class", 5U)) {
+      /* The keyword is followed by the class name, `extends` or the body; anything else (`{ class: 1 }`,
+       * a member named `class`) is a property name. */
+      if (b_tok_eq(src, &toks[k], "class", 5U) && k + 1U <= te &&
+          (toks[k + 1U].kind == BT_IDENT || b_is_p(src, &toks[k + 1U], '{'))) {
         pending_fn_brace = true;
-        pending_class_brace = true;
-        if (fdepth > 0 && k + 1U <= te && toks[k + 1U].kind == BT_IDENT &&
-            !b_tok_eq(src, &toks[k + 1U], "extends", 7U)) {
-          bool is_cls_expr = (k > ts &&
-            (b_is_p(src, &toks[k - 1U], '=') || b_is_p(src, &toks[k - 1U], '(') ||
-             b_is_p(src, &toks[k - 1U], '[') || b_is_p(src, &toks[k - 1U], ',') ||
-             b_is_p(src, &toks[k - 1U], ':') || b_is_p(src, &toks[k - 1U], '?') ||
-             b_tok_eq(src, &toks[k - 1U], "=>", 2U) ||
-             (!(toks[k].flags & BTF_HAD_NL) &&
-              (b_tok_eq(src, &toks[k - 1U], "return", 6U) ||
-               b_tok_eq(src, &toks[k - 1U], "throw", 5U) ||
-               b_tok_eq(src, &toks[k - 1U], "yield", 5U))) ||
-             b_tok_eq(src, &toks[k - 1U], "await", 5U) || b_tok_eq(src, &toks[k - 1U], "new", 3U) ||
-             b_tok_eq(src, &toks[k - 1U], "&&", 2U) || b_tok_eq(src, &toks[k - 1U], "||", 2U) ||
-             b_tok_eq(src, &toks[k - 1U], "??", 2U)));
-          uint64_t ch = bnd_fnv1a(src + toks[k + 1U].start, toks[k + 1U].len);
-          bnd_u64_set_add(&m->inner_and_global_names, ch);
-          /* Named class expression binds only inside the class body, NOT the enclosing function! (Sol R2 #4) */
-          if (is_cls_expr) {
+        bool has_name_frame = false;
+        if (toks[k + 1U].kind == BT_IDENT && !b_tok_eq(src, &toks[k + 1U], "extends", 7U)) {
+          /* No declaration stands directly in a parameter list. */
+          const bool is_cls_expr = bnd_kw_begins_expression(src, toks, ts, k) ||
+            (arrows.params_sp > 0U && fdepth == arrows.params[arrows.params_sp - 1U].saved_fdepth + 1U);
+          const uint64_t ch = bnd_fnv1a(src + toks[k + 1U].start, toks[k + 1U].len);
+          if (is_cls_expr && (fdepth > 0 || find_decl_by_name_h(m, &decl_ht, src, toks[k + 1U].start, toks[k + 1U].len, ch) < 0)) {
+            /* A named class expression binds its name inside itself only (heritage and body), never in
+             * the scope around it (Sol R2 #4). Its frame is entered here and left with the class body.
+             * A top-level `var X = class X {}` stays as it was, like the function expression below. */
             if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
-            bnd_local_frame_t *nf = &frames[fdepth + 1U];
-            nf->count = 0;
-            nf->is_fn_frame = false;
-            pending_fn_params = true;
-            bnd_frame_add(m, nf, ch);
-          } else {
+            fdepth++;
+            frames[fdepth].count = 0;
+            frames[fdepth].is_fn_frame = false;
             bnd_frame_add(m, &frames[fdepth], ch);
+            has_name_frame = true;
+            k++;
+          } else if (fdepth > 0) {
+            /* A declaration (an expression only at the top level, see above, never reaches this). */
+            bnd_u64_set_add(&m->inner_and_global_names, ch);
+            bnd_frame_add(m, &frames[fdepth], ch);
+            k++;
           }
-          k++;
         }
+        if (pending_class_bodies < nest_cap) cls_named_stack[pending_class_bodies] = has_name_frame ? 1U : 0U;
+        pending_class_bodies++;
         continue;
       }
 
       /* Top-level `await`: outside every function, arrow and class body (but inside a computed member
-       * key of a top-level class). `await` is a reserved word in a module, so there it is the operator
-       * unless it names a property: after `.` (skipped above) or as a key or method name of an object
-       * literal. No parameter list may await (outside the functions nested in it), so inside one the
-       * word can only be such a name. */
+       * key that runs at the top level, see `tla_fn_depth`). `await` is a reserved word in a module, so
+       * there it is the operator unless it names a property: after `.` (skipped above) or as a key or
+       * method name of an object literal. No parameter list may await (outside the functions nested in
+       * it), so inside one the word can only be such a name. */
       if (b_tok_eq(src, &toks[k], "await", 5U) && arrows.concise_sp == 0U && arrows.params_sp == 0U &&
-          (fn_depth == 0U || (fn_depth == 1U && cls_key_nest != 0U))) {
+          fn_depth == tla_fn_depth) {
         bool is_obj_key = (k + 1U <= te && b_is_p(src, &toks[k + 1U], ':')) ||
-                          (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 1U &&
+                          (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 1U &&
                            b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U));
         if (!is_obj_key) {
           m->has_tla = true;
@@ -3027,34 +3217,25 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (b_tok_eq(src, &toks[k], "function", 8U)) {
         uint32_t pk_before = k;
         if (pk_before > ts && b_tok_eq(src, &toks[pk_before - 1U], "async", 5U)) pk_before--;
-        bool is_fn_expr = (pk_before > ts &&
-          (b_is_p(src, &toks[pk_before - 1U], '=') || b_is_p(src, &toks[pk_before - 1U], '(') ||
-           b_is_p(src, &toks[pk_before - 1U], '[') || b_is_p(src, &toks[pk_before - 1U], ',') ||
-           b_is_p(src, &toks[pk_before - 1U], ':') || b_is_p(src, &toks[pk_before - 1U], '?') ||
-           b_is_p(src, &toks[pk_before - 1U], '!') || b_is_p(src, &toks[pk_before - 1U], '+') ||
-           b_is_p(src, &toks[pk_before - 1U], '-') || b_is_p(src, &toks[pk_before - 1U], '~') ||
-           b_tok_eq(src, &toks[pk_before - 1U], "=>", 2U) ||
-           (!(toks[pk_before].flags & BTF_HAD_NL) &&
-            (b_tok_eq(src, &toks[pk_before - 1U], "return", 6U) ||
-             b_tok_eq(src, &toks[pk_before - 1U], "throw", 5U) ||
-             b_tok_eq(src, &toks[pk_before - 1U], "yield", 5U))) ||
-           b_tok_eq(src, &toks[pk_before - 1U], "await", 5U) || b_tok_eq(src, &toks[pk_before - 1U], "void", 4U) ||
-           b_tok_eq(src, &toks[pk_before - 1U], "typeof", 6U) || b_tok_eq(src, &toks[pk_before - 1U], "new", 3U) ||
-           b_tok_eq(src, &toks[pk_before - 1U], "&&", 2U) || b_tok_eq(src, &toks[pk_before - 1U], "||", 2U) ||
-           b_tok_eq(src, &toks[pk_before - 1U], "??", 2U)));
+        /* No declaration stands directly in a parameter list. */
+        const bool is_fn_expr = bnd_kw_begins_expression(src, toks, ts, pk_before) ||
+          (arrows.params_sp > 0U && fdepth == arrows.params[arrows.params_sp - 1U].saved_fdepth + 1U);
         uint32_t j = k + 1U;
         if (j <= te && b_is_p(src, &toks[j], '*')) j++;
         uint64_t fn_expr_name_h = 0;
         if (j <= te && toks[j].kind == BT_IDENT) {
-          if (fdepth > 0) {
-            uint64_t fh = bnd_fnv1a(src + toks[j].start, toks[j].len);
+          const uint64_t fh = bnd_fnv1a(src + toks[j].start, toks[j].len);
+          if (is_fn_expr && (fdepth > 0 || find_decl_by_name_h(m, &decl_ht, src, toks[j].start, toks[j].len, fh) < 0)) {
+            /* A named function expression binds its name inside itself only, never in the scope around
+             * it (Sol R2 #4): also at the top level of a statement, where no frame surrounds it. The one
+             * exception stays as it was: a top-level `var X = function X() {}` whose name is a top-level
+             * declaration of the module too. Both names hold the same function, the references inside
+             * keep resolving to the declaration, and the declaration is not renamed away from them. */
             bnd_u64_set_add(&m->inner_and_global_names, fh);
-            if (is_fn_expr) {
-              /* Named function expression binds only inside its own body, NOT the enclosing function! (Sol R2 #4) */
-              fn_expr_name_h = fh;
-            } else {
-              bnd_frame_add(m, &frames[fdepth], fh);
-            }
+            fn_expr_name_h = fh;
+          } else if (!is_fn_expr && fdepth > 0) {
+            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            bnd_frame_add(m, &frames[fdepth], fh);
           }
           j++;
         }
@@ -3122,7 +3303,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
          b_tok_eq(src, &toks[k - 1U], "??", 2U) || b_tok_eq(src, &toks[k - 1U], "=>", 2U) ||
          b_tok_eq(src, &toks[k - 1U], "new", 3U) || b_tok_eq(src, &toks[k - 1U], "typeof", 6U) ||
          b_tok_eq(src, &toks[k - 1U], "void", 4U) || b_tok_eq(src, &toks[k - 1U], "await", 5U)));
-      bool in_cls_nl = (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 2U &&
+      bool in_cls_nl = (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 2U &&
                         (toks[k].flags & BTF_HAD_NL) && !prev_continues_expr);
       if ((at_member_start || in_cls_nl) && k + 1U <= te) {
         if ((b_tok_eq(src, &toks[k], "get", 3U) || b_tok_eq(src, &toks[k], "set", 3U) ||
@@ -3133,14 +3314,14 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           continue;
         }
       }
-      if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 1U) {
+      if (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 1U) {
         if (b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U)) continue;
         bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
         if (at_prop && k + 1U <= te) {
           if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}') ||
               b_is_p(src, &toks[k + 1U], '=')) is_shorthand = true;
         }
-      } else if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 2U &&
+      } else if (obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 2U &&
                  (at_member_start || in_cls_nl) &&
                  (k == te || b_is_p(src, &toks[k + 1U], '=') || b_is_p(src, &toks[k + 1U], ';') ||
                   b_is_p(src, &toks[k + 1U], '}') || (toks[k + 1U].flags & BTF_HAD_NL))) {
@@ -3215,6 +3396,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       bnd_u64_set_add(&m->inner_and_global_names, ih);
     }
     #undef BND_NEST
+    if (m->parse_failed) goto oom; /* a pattern stack could not grow (`bnd_collect_pat_to_frame`) */
     fdepth = 0;
     obj_sp = 0;
     fn_brace_sp = 0;
@@ -3240,6 +3422,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   free(frames);
   free(arrows.params);
   free(arrows.concise);
+  free(obj_stack);
+  free(fn_brace_stack);
+  free(cls_named_stack);
+  free(for_lex_close_stk);
   free(spans);
   free(toks);
   return true;
@@ -3253,6 +3439,10 @@ oom:
   free(frames);
   free(arrows.params);
   free(arrows.concise);
+  free(obj_stack);
+  free(fn_brace_stack);
+  free(cls_named_stack);
+  free(for_lex_close_stk);
   free(spans);
   free(toks);
   m->parse_failed = true;

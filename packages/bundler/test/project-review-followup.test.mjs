@@ -188,15 +188,22 @@ const IMPORT_VARIANTS = [
   ['alias', 'import { v as x } from "./dep.mjs";'],
   ['cjsdep', 'import { x } from "./dep.cjs";'],
 ];
-async function compareWithEsm(tmp, name, body, { minifies = [false, true] } = {}) {
+async function compareWithEsm(tmp, name, body, { minifies = [false, true], variants = IMPORT_VARIANTS, skipInvalid = false } = {}) {
   const failures = [];
-  for (const [tag, clause] of IMPORT_VARIANTS) {
+  for (const [tag, clause] of variants) {
     const file = path.join(tmp, `${name}-${tag}.mjs`);
     fs.writeFileSync(file, `${clause}\n${body}\n`);
     delete globalThis.__followup;
-    await import(file);
+    try {
+      await import(file);
+    } catch (err) {
+      // `skipInvalid`: a generated variant that is no valid module (or throws on its own) proves nothing.
+      if (skipInvalid) return null;
+      throw err;
+    }
     const expected = await globalThis.__followup;
     delete globalThis.__followup;
+    if (skipInvalid && expected === undefined) return null; // e.g. the line break made a bare `return`
     assert.notEqual(expected, undefined, `${name}: the unbundled module must set a value`);
     for (const format of ['esm', 'cjs', 'iife']) {
       for (const minify of minifies) {
@@ -461,5 +468,287 @@ test('the format error names the module that really uses the unsupported syntax'
     assert.match(err('meta-nested.mjs'), /^import\.meta in '[^']*[\\/]meta-default\.mjs'/);
     // `import.meta` is no valid script syntax in any wrapper, so a lazily loaded module fails as well.
     assert.match(err('meta-lazy-entry.mjs'), /^import\.meta in '[^']*[\\/]bad\.mjs'/);
+  }
+}));
+
+// Every boundary between two tokens of `source` (split at single spaces) replaced by a line break, one at
+// a time. Variants that are no valid module are skipped by `compareWithEsm(..., { skipInvalid: true })`.
+async function assertSameAsEsmWithLineBreakAnywhere(tmp, sources, minCompared, minifies) {
+  const failures = [];
+  let compared = 0;
+  for (const [name, source] of Object.entries(sources)) {
+    const tokens = source.split(' ');
+    for (let i = 1; i < tokens.length; i++) {
+      const body = `${tokens.slice(0, i).join(' ')}\n${tokens.slice(i).join(' ')}`;
+      const result = await compareWithEsm(tmp, `${name}-nl${i}`, body, { variants: [IMPORT_VARIANTS[1]], skipInvalid: true, minifies });
+      if (result === null) continue;
+      compared++;
+      failures.push(...result);
+    }
+  }
+  assert.ok(compared >= minCompared, `only ${compared} line break variants were valid modules`);
+  assert.equal(failures.length, 0, `\n${failures.join('\n')}`);
+}
+
+test('a line break inside a function, method or class header does not end the enclosing arrow body', withTmp('pulsec-bnd-followup-header-', async (tmp) => {
+  await assertAllSameAsEsm(tmp, {
+    'review-function-body': 'const f=(x)=>function g()\n{ return x; };\nglobalThis.__followup = [f(8)(), x];',
+    'anonymous-function-body': 'const f=(x)=>function ()\n{ return x; };\nglobalThis.__followup = [f(8)(), x];',
+    'async-generator-body': 'const f=(x)=>async function*g()\n{ yield x; };\nglobalThis.__followup = f(8)().next().then((r) => [r.value, x]);',
+    'name-then-parameters': 'const f=(x)=>function g\n(y)\n{ return x + y; };\nglobalThis.__followup = [f(8)(1), x];',
+    'object-method-body': 'const f=(x)=>({ m()\n{ return x; }, get g()\n{ return x; }, async *a()\n{ yield x; }, ["k"]()\n{ return x; } });\nglobalThis.__followup = [f(8).m(), f(8).g, f(8).k(), x];',
+    'class-member-body': 'const f=(x)=>class { m()\n{ return x; } static s()\n{ return x; } static\n{ this.q = x; } };\nglobalThis.__followup = [new (f(8))().m(), f(8).s(), f(8).q, x];',
+    'block-arrow-body': 'const f=(x)=>(y)=>\n{ return x + y; };\nglobalThis.__followup = [f(8)(1), x];',
+    'control-heads-in-nested-function': 'const f=(x)=>function () { if (x)\n{ return x; } for (;;)\n{ break; } while (x)\n{ return 0; } return -1; };\nglobalThis.__followup = [f(8)(), f(0)(), x];',
+    'in-block': 'function o() {\n  const f = (x) => function g()\n  { return x; }\n  return [f(8)(), x];\n}\nglobalThis.__followup = o();',
+    // A line break that really ends the body: the block after it is a statement of its own.
+    'call-then-block-statement': 'function o() {\n  let r = 0;\n  const f = (x) => g()\n  { r = x; }\n  return [f(8), r];\n}\nfunction g() { return 5; }\nglobalThis.__followup = o();',
+    'postfix-then-declaration': 'function o() {\n  let c = 0;\n  const f = (x) => c++\n  function g() { return x; }\n  return [f(8), g(), c];\n}\nglobalThis.__followup = o();',
+    // The body of a function, arrow or class inside a class heritage is not the class body.
+    'heritage-function-body': 'const f = (x) => class extends (function(){ return Object; })() { m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+    'heritage-arrow-body': 'const f = (x) => class extends (() => { return Object; })() { m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+    'heritage-class': 'function o(){ const f = (x) => class extends class { b(){ return x; } } { m(){ return x + this.b(); } }; return [new (f(8))().m(), x]; }\nglobalThis.__followup = o();',
+    'heritage-async-method': 'const p = Promise.resolve(3);\nclass X extends (function(){ return Object; })() { async m(q){ return await q; } }\nglobalThis.__followup = new X().m(p).then((n) => [n, x]);',
+    'class-field-bodies': 'class K {\n f = (x) => x\n g = x\n static s = (x) => function ()\n { return x; }\n m() { return x; }\n}\nconst k = new K();\nglobalThis.__followup = [k.f(5), k.g, k.m(), K.s(7)(), x];',
+    'else-after-concise': 'function o(c){ let f; if (c) f = (x) => x\n else f = (y) => x + y\n return [f(5), x]; }\nglobalThis.__followup = [o(1), o(0)];',
+    'continuation-lines': 'function o(){ const id = (v) => v; const f = (x) => x\n + x\n * x\n , g = (x) => id\n (x)\n [0]\n , h = (x) => "a"\n in x\n return [f(3), g([4]), h({ a: 1 }), x]; }\nglobalThis.__followup = o();',
+    'class-key-is-no-keyword': 'const f = (x) => ({ class: x, function: x }.class)\nconst g = { class: 2 }\nglobalThis.__followup = [f(8), g.class, x];',
+  });
+  // The bundler resolves a line break before a class body as well, but the standalone minifier (outside
+  // this fix) ends the arrow there, so these run unminified.
+  await assertAllSameAsEsm(tmp, {
+    'named-class-body': 'const f=(x)=>class K\n{ m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+    'anonymous-class-body': 'const f=(x)=>class\n{ m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+    'class-heritage-body': 'const f=(x)=>class extends Object\n{ m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+    'class-heritage-call-body': 'const base = () => Object;\nconst f=(x)=>class extends base()\n{ m(){ return x; } };\nglobalThis.__followup = [new (f(8))().m(), x];',
+  }, { minifies: [false] });
+  await assertSameAsEsmWithLineBreakAnywhere(tmp, {
+    'fn': 'const f = ( x ) => function g ( y ) { return x + y ; } ; globalThis.__followup = [ f ( 8 ) ( 1 ) , x ] ;',
+    'async-gen': 'const f = ( x ) => async function * g ( ) { yield x ; } ; globalThis.__followup = f ( 8 ) ( ) . next ( ) . then ( ( r ) => [ r . value , x ] ) ;',
+  }, 60, [false, true]);
+  await assertSameAsEsmWithLineBreakAnywhere(tmp, {
+    'class': 'const f = ( x ) => class K extends Object { m ( ) { return x ; } static s ( y = x ) { return y ; } static { this . q = x ; } } ; globalThis.__followup = [ new ( f ( 8 ) ) ( ) . m ( ) , f ( 8 ) . s ( ) , f ( 8 ) . q , x ] ;',
+    'in-block': 'function o ( ) { const f = ( x ) => function g ( ) { return x ; } ; const h = ( x ) => class { m ( ) { return x ; } } ; return [ f ( 8 ) ( ) , new ( h ( 8 ) ) ( ) . m ( ) , x ] ; } globalThis.__followup = o ( ) ;',
+  }, 80, [false]);
+  await assertSameAsEsmWithLineBreakAnywhere(tmp, {
+    'object': 'const f = ( x ) => ( { m ( y ) { return x + y ; } , get g ( ) { return x ; } , async * a ( ) { yield x ; } , [ "k" ] ( ) { return x ; } } ) ; globalThis.__followup = [ f ( 8 ) . m ( 1 ) , f ( 8 ) . g , f ( 8 ) . k ( ) , x ] ;',
+    'block-arrow': 'const f = ( x ) => ( y ) => { return x + y ; } ; globalThis.__followup = [ f ( 8 ) ( 1 ) , x ] ;',
+    'control': 'const f = ( x ) => function ( ) { if ( x ) { return x ; } for ( ; x ; ) { return 0 ; } while ( x ) { return 0 ; } return - 1 ; } ; globalThis.__followup = [ f ( 8 ) ( ) , f ( 0 ) ( ) , x ] ;',
+    'default-fn': 'function h ( a = 0 === function x ( ) { } , b = x ) { return [ a , b ] ; } globalThis.__followup = h ( ) ;',
+  }, 120, [false, true]);
+}));
+
+test('the name of a function or class expression is bound inside that expression only', withTmp('pulsec-bnd-followup-exprname-', async (tmp) => {
+  const cases = {
+    'review-function-in-default': 'function h(a=null === function x(){}, b=x){return b}\nglobalThis.__followup = h();',
+    'class-in-default': 'function h(a=null === class x {}, b=x){return b}\nglobalThis.__followup = h();',
+    'arrow-default': 'const h=(a=1 + function x(){ return 2; }(), b=x)=>[a,b];\nglobalThis.__followup = h();',
+    'method-default': 'const o = { m(a = 0 < function x(){}, b = x) { return b; } };\nglobalThis.__followup = o.m();',
+    'self-name-top-level': 'const f = function x(n){ return n ? typeof x : 0; };\nglobalThis.__followup = [f(1), x];',
+    'self-name-in-block': 'function o(){ const f = 0 || function x(n){ return n ? typeof x : 0; }; return [f(1), x]; }\nglobalThis.__followup = o();',
+    'self-name-in-default': 'function h(g = 0 || function x(n){ return n ? typeof x : 0; }, y = x){ return [g(1), y]; }\nglobalThis.__followup = h();',
+    'class-self-name-top-level': 'const K = class x { static m(){ return typeof x; } };\nglobalThis.__followup = [K.m(), x];',
+    'class-self-name-in-block': 'function o(){ const K = null ?? class x { static m(){ return typeof x; } }; return [K.m(), x]; }\nglobalThis.__followup = o();',
+    'heritage': 'function o(){ class Q extends function x(){ this.v = typeof x; } {} return [new Q().v, x]; }\nglobalThis.__followup = o();',
+    'concise-body': 'const f = (a) => a === function x(){} ? 0 : x;\nglobalThis.__followup = [f(1), x];',
+    'template': 'function o(){ return [`${function x(){ return 2; }()}`, x]; }\nglobalThis.__followup = o();',
+    // Declarations do bind in their scope: at a statement start, also after automatic semicolon insertion.
+    'declaration-after-asi': 'function o(){ const a = 1\nfunction x(){ return 5; }\nreturn [a, x()]; }\nglobalThis.__followup = [o(), x];',
+    'declaration-after-block': 'function o(){ if (x) {} function x(){ return 5; } return x(); }\nglobalThis.__followup = [o(), x];',
+    'class-declaration-after-asi': 'function o(){ const a = 1\nclass x { static m(){ return 5; } }\nreturn [a, x.m()]; }\nglobalThis.__followup = [o(), x];',
+    // Expression statements and returns inside a block: the pre-scan of the block must not hoist them.
+    'iife-forms': 'let r = [];\n!function x(){ r.push(typeof x); }();\nvoid function x(){ r.push(typeof x); }();\n(function x(){ r.push(typeof x); })();\nglobalThis.__followup = [r, x];',
+    'assigned-on-next-line': 'function o(){ let f; f =\n function x(){ return typeof x; }\n return [f(), x]; }\nglobalThis.__followup = o();',
+    'assigned-async': 'function o(){ let f; f = async function x(){ return typeof x; }\n return f().then((t) => [t, x]); }\nglobalThis.__followup = o();',
+    'assigned-class': 'function o(){ let f; f = class x { static m(){ return typeof x; } }\n return [f.m(), x]; }\nglobalThis.__followup = o();',
+    'returned': 'function o(){ if (!x) return class x {}\n if (!x) return function x(){}\n return [typeof x, x]; }\nglobalThis.__followup = o();',
+    'conditional-arms': 'function o(){ let a; a = x ? 0 : function x(){}; a = !x ? class x {} : a; a = [x ? { k: 1 } : function x(){}, x ? 1 : class x {}][1]; return [a, x]; }\nglobalThis.__followup = o();',
+    'argument-and-spread': 'function o(){ const id = (v) => v; id(function x(){}); id(class x {}); const a = [...function* x(){ yield typeof x; }()]; return [a, typeof x, x]; }\nglobalThis.__followup = o();',
+    'heritage-with-parameters': 'function o(){ const K = class x extends (function(a = 1){ return Object; })() { static m(){ return typeof x; } }; return [K.m(), x]; }\nconst T = class x extends ((a) => Object)(1) { static m(){ return typeof x; } };\nglobalThis.__followup = [o(), T.m(), x];',
+    'heritage-sees-name': 'function o(){ let late; const K = class x extends ((f) => { late = f; return Object; })(() => typeof x) {}; return [late(), x]; }\nglobalThis.__followup = o();',
+    'declaration-after-label-like-conditional': 'function o(n){ const a = n ? 1 : 2\n function x(){ return 5; }\n return [a, x()]; }\nglobalThis.__followup = [o(1), x];',
+    'declaration-in-case': 'function o(n){ switch (n) { case 1: function x(){ return 5; } return x(); } return 0; }\nglobalThis.__followup = [o(1), x];',
+  };
+  const BINARY = ['===', '!==', '==', '!=', '<', '>', '<=', '>=', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>', '+', '-', '&&', '||', '??', ',', 'instanceof'];
+  const UNARY = ['typeof', 'void', 'delete', '!', '~', '-', '+', 'new'];
+  BINARY.forEach((op, i) => {
+    cases[`binary-${i}-default`] = `function h(a = (0 ${op} function x(){}), b = x){ return b; }\nfunction k(a = (0 ${op} class x {}), b = x){ return b; }\nglobalThis.__followup = [h(), k()];`;
+    cases[`binary-${i}-block`] = `function o(){ const a = (0 ${op} function x(){}); const b = [(0 ${op} class x {})]; return x; }\nglobalThis.__followup = o();`;
+  });
+  UNARY.forEach((op, i) => {
+    cases[`unary-${i}-default`] = `function h(a = ${op} function x(){}, b = x){ return b; }\nfunction k(a = ${op} class x {}, b = x){ return b; }\nglobalThis.__followup = [h(), k()];`;
+    cases[`unary-${i}-block`] = `function o(){ const a = ${op} function x(){}; const b = [${op} class x {}]; return x; }\nglobalThis.__followup = o();`;
+  });
+  await assertAllSameAsEsm(tmp, cases);
+}));
+
+test('binding patterns and brackets resolve the same at any nesting depth', withTmp('pulsec-bnd-followup-patdepth-', async (tmp) => {
+  const nest = (open, close, n, inner) => open.repeat(n) + inner + close.repeat(n);
+  const other = 'import { v as other } from "./dep.mjs";\n';
+  for (const depth of [1, 31, 32, 33, 34, 40, 70, 300]) {
+    const arr = (inner) => nest('[', ']', depth, inner);
+    const obj = (inner) => nest('{a:', '}', depth, inner);
+    await assertAllSameAsEsm(tmp, {
+      [`review-function-array-${depth}`]: `${other}function f(${arr('x')}){return [x,other]}\nglobalThis.__followup = f(${arr('8')});`,
+      [`function-object-${depth}`]: `${other}function f(${obj('x')}){return [x,other]}\nglobalThis.__followup = f(${obj('8')});`,
+      [`arrow-array-${depth}`]: `${other}const f = (${arr('x')}, y = x) => [x, y, other];\nglobalThis.__followup = f(${arr('8')});`,
+      [`method-object-default-${depth}`]: `${other}const o = { m(${obj('x = other')} = ${obj('8')}) { return [x, other]; } };\nglobalThis.__followup = o.m();`,
+      [`const-array-${depth}`]: `${other}function f(p){ const ${arr('x')} = p; return [x, other]; }\nglobalThis.__followup = f(${arr('8')});`,
+      [`let-object-${depth}`]: `${other}function f(p){ let ${obj('x')} = p, q = x; return [x, q, other]; }\nglobalThis.__followup = f(${obj('8')});`,
+      [`object-literal-${depth}`]: `${other}function f(x){ const o = ${obj('x')}; return [JSON.stringify(o).length, x, other]; }\nglobalThis.__followup = f(8);`,
+      [`array-literal-${depth}`]: `${other}function f(x){ const o = ${arr('x')}; return [JSON.stringify(o).length, x, other]; }\nglobalThis.__followup = f(8);`,
+      [`blocks-${depth}`]: `${other}function f(){ ${nest('{ ', ' }', depth, 'let x = 8; return [x, other];')} }\nglobalThis.__followup = [f(), x];`,
+      [`for-let-${depth}`]: `function f(){ let s = 0; ${nest('for (let x = 5; x < 6; x++) { ', ' }', depth, 's += x;')} return s; }\nglobalThis.__followup = [f(), x];`,
+      [`parens-${depth}`]: `function f(x){ return ${nest('(', ')', depth, '(y) => x + y')}; }\nglobalThis.__followup = [f(8)(1), x];`,
+    }, { minifies: [false], variants: [IMPORT_VARIANTS[1]] });
+  }
+}));
+
+test('a nested class computed key that awaits is top-level await, a nested async function is not', withTmp('pulsec-bnd-followup-nestedkey-', async (tmp) => {
+  const tla = {
+    'review-nested-key': 'export class C { [class D { [await(1)]() {} }]() {} }\n',
+    'nested-key-3': 'export class C { [class D { [class E { static [await 1] = 1; }]() {} }]() {} }\n',
+    'key-call-form': 'export class X { [await("k")]() {} }\n',
+    'key-after-method': 'export class X { m() { return 1; } static async n(p) { return await p; } [await("k")]() {} }\n',
+    'key-in-heritage-class': 'export class X extends (class Y { [await("k")]() {} }) {}\n',
+    'key-in-class-expression': 'export const X = class Y { [await("k")]() {} };\n',
+    'operator-form-with-arguments': 'export const r = [await 1, () => arguments];\n',
+  };
+  for (const [name, source] of Object.entries(tla)) {
+    writeFiles(tmp, { [`tla-${name}.mjs`]: source });
+    assert.match(bundle({ entry: path.join(tmp, `tla-${name}.mjs`), format: 'esm' }).code, /await/, name);
+    for (const format of ['cjs', 'iife']) {
+      assert.throws(
+        () => bundle({ entry: path.join(tmp, `tla-${name}.mjs`), format }),
+        new RegExp(`^Error: Top-level await in '[^']*tla-${name}\\.mjs' is not supported with output format '${format}'$`),
+        `${name} ${format}`,
+      );
+    }
+  }
+  const p = 'const p = Promise.resolve(2);\n';
+  const ok = {
+    'async-method-in-nested-class': [`${p}class C { [class D { static async m(q) { return await q; } }.m.name]() { return 1; } }\nglobalThis.__followup = new C().m();`, 1],
+    'async-arrow-in-key': [`${p}class C { [(async () => await p, "k")]() { return 1; } }\nglobalThis.__followup = new C().k();`, 1],
+    'async-method-with-key': [`${p}class C { static async ["k"](q) { return await q; } }\nglobalThis.__followup = C.k(p);`, 2],
+    'await-named-members': ['class C { [class D { await() {} static await = "k"; }.await]() { return 1; } }\nglobalThis.__followup = new C().k();', 1],
+  };
+  for (const [name, [source, expected]] of Object.entries(ok)) {
+    writeFiles(tmp, { [`ok-${name}.mjs`]: source + '\n' });
+    for (const format of ['cjs', 'iife']) {
+      const out = bundle({ entry: path.join(tmp, `ok-${name}.mjs`), format });
+      assert.deepEqual(await runScriptBundle(out.code), expected, `${name} ${format}\n${out.code}`);
+    }
+  }
+}));
+
+test('syntax that a class static block rejects for other reasons than `await` does not fail a cjs or iife build', withTmp('pulsec-bnd-followup-probe-', async (tmp) => {
+  // `'await' in { await() {} ... }` makes the scanner suspect top-level await (it reads the `{` after `in`
+  // as a block), so each of these reaches the confirmation step.
+  const members = {
+    'review-arguments-arrow': 'unused: () => arguments',
+    'arguments-nested-arrows': 'unused: () => () => [arguments.length, (a = arguments) => a]',
+    'arguments-function': 'unused: function () { return arguments; }',
+    'new-target': 'unused() { return new.target; }',
+    'super-property': 'unused() { return super.toString; }',
+    'generator': '*unused() { yield 1; }',
+    'label': 'unused: () => { l: for (;;) break l; }',
+    'for-await': 'unused: async () => { for await (const q of []) ; }',
+    'static-block': 'unused: class { static { this.a = 1; } }',
+    'this': 'unused: () => this',
+  };
+  for (const [name, member] of Object.entries(members)) {
+    const forms = {
+      const: `export const present='await' in {await(){}, ${member}};\nglobalThis.__followup = present;\n`,
+      expression: `globalThis.__followup = 'await' in {await(){}, ${member}};\n`,
+      default: `export default 'await' in {await(){}, ${member}};\nglobalThis.__followup = true;\n`,
+    };
+    for (const [form, source] of Object.entries(forms)) {
+      writeFiles(tmp, { [`ok-${name}-${form}.mjs`]: source });
+      for (const format of ['cjs', 'iife']) {
+        for (const minify of [false, true]) {
+          const out = bundle({ entry: path.join(tmp, `ok-${name}-${form}.mjs`), format, minify });
+          assert.equal(runScriptBundle(out.code), true, `${name} ${form} ${format} minify=${minify}\n${out.code}`);
+        }
+      }
+    }
+  }
+}));
+
+async function compareCjsWithNode(tmp, cases, formats) {
+  const failures = [];
+  for (const [name, source] of Object.entries(cases)) {
+    const file = path.join(tmp, `${name}.cjs`);
+    fs.writeFileSync(file, `${source}\n`);
+    delete globalThis.__followup;
+    require(file);
+    const expected = await globalThis.__followup;
+    delete globalThis.__followup;
+    assert.notEqual(expected, undefined, `${name}: the unbundled module must set a value`);
+    const out = path.join(tmp, 'out');
+    fs.mkdirSync(out, { recursive: true });
+    for (const format of formats) {
+      for (const minify of [false, true]) {
+        let code = '';
+        try {
+          code = bundle({ entry: file, format, minify }).code;
+          // Run away from the sources, so that a specifier left unbundled cannot resolve by accident.
+          assert.deepEqual(await runBundle(code, format, out), expected);
+        } catch (err) {
+          failures.push(`${name} ${format} minify=${minify}: ${String(err.message ?? err).split('\n')[0]}\n  source: ${source}\n  bundle: ${code}`);
+        }
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `\n${failures.join('\n')}`);
+}
+
+test('a block-level function of sloppy CommonJS code is visible in its whole function', withTmp('pulsec-bnd-followup-sloppy-', async (tmp) => {
+  // Never called, so the result does not depend on the output being sloppy as well.
+  await compareCjsWithNode(tmp, {
+    'review-local-require': "module.exports=7;function unused(){if(true){function require(){}}return require('./absent.cjs')}\nglobalThis.__followup = module.exports;",
+    'local-require-after-use': "module.exports=7;function unused(){const r = require('./absent.cjs'); { { function require(){} } } return r}\nglobalThis.__followup = module.exports;",
+    'local-require-in-arrow': "module.exports=7;const unused=()=>{try{function require(){}}catch(e){}return require('./absent.cjs')};\nglobalThis.__followup = module.exports;",
+    'local-require-in-method': "module.exports={ unused(){ for(;;){ function require(){} break } return require('./absent.cjs') } };\nglobalThis.__followup = typeof module.exports.unused;",
+  }, ['esm', 'cjs', 'iife']);
+  await compareCjsWithNode(tmp, {
+    'local-require-called': "function f(){ { function require(){ return { x: 9 }; } } return require('./absent.cjs').x; }\nmodule.exports = globalThis.__followup = f();",
+    // A strict file scopes the function to its block: the call outside is the real `require`.
+    'strict-file': "'use strict';\nfunction f(){ { function require(){ return { x: 9 }; } } return require('./dep.cjs').x; }\nmodule.exports = globalThis.__followup = f();",
+    'strict-file-double-quote': "\"use strict\"\nfunction f(){ { function require(){ return { x: 9 }; } } return require('./dep.cjs').x; }\nmodule.exports = globalThis.__followup = f();",
+    'not-a-directive': "'use strict'.length;\nfunction f(){ { function require(){ return { x: 9 }; } } return require('./absent.cjs').x; }\nmodule.exports = globalThis.__followup = f();",
+  }, ['cjs', 'iife']);
+}));
+
+test('a dependency found in a parameter default is bundled the same as one found in a body', withTmp('pulsec-bnd-followup-defaultdep-', async (tmp) => {
+  await compareCjsWithNode(tmp, {
+    'review-import-in-default': "function f(x=import('./dep.mjs')){return x}\nmodule.exports = globalThis.__followup = f().then((n) => n.x);",
+    'import-in-body': "function f(){return import('./dep.mjs')}\nmodule.exports = globalThis.__followup = f().then((n) => n.x);",
+    'import-in-arrow-default': "const f=(x=import('./dep.mjs'))=>x;\nmodule.exports = globalThis.__followup = f().then((n) => n.x);",
+    'import-in-method-default': "const o={f(x=import('./dep.mjs')){return x}};\nmodule.exports = globalThis.__followup = o.f().then((n) => n.x);",
+    'import-and-require': "const o={f(x=import('./dep.mjs'), y=require('./dep.cjs')){return x.then((n) => n.x + y.x)}};\nmodule.exports = globalThis.__followup = o.f();",
+    'require-in-default': "function f(x=require('./dep.cjs')){return x}\nmodule.exports = globalThis.__followup = f().x;",
+    'require-in-arrow-default': "const f=(x=require('./dep.cjs'))=>x;\nmodule.exports = globalThis.__followup = f().x;",
+  }, ['esm', 'cjs', 'iife']);
+  writeFiles(tmp, {
+    'esm-default.mjs': "function f(p=import('./dep.mjs')){return p}\nconst g=(p=import('./dep.mjs'))=>p;\nconst o={m(p=import('./dep.mjs')){return p}};\nglobalThis.__followup = Promise.all([f(), g(), o.m()]).then((a) => a.map((n) => n.x));\n",
+  });
+  const out = path.join(tmp, 'out');
+  for (const format of ['esm', 'cjs', 'iife']) {
+    const code = bundle({ entry: path.join(tmp, 'esm-default.mjs'), format }).code;
+    assert.deepEqual(await runBundle(code, format, out), [1, 1, 1], `${format}\n${code}`);
+  }
+  // With code splitting the specifier becomes the chunk's file name, in a CommonJS module as well.
+  for (const name of ['review-import-in-default', 'import-in-body']) {
+    const res = bundle({ entry: path.join(tmp, `${name}.cjs`), format: 'esm', splitting: true });
+    const splitOut = path.join(tmp, `split-${name}`);
+    fs.mkdirSync(splitOut);
+    fs.writeFileSync(path.join(splitOut, 'package.json'), '{"type":"module"}');
+    for (const ch of res.chunks) fs.writeFileSync(path.join(splitOut, ch.fileName), ch.code);
+    assert.ok(res.chunks.length > 1, name);
+    assert.ok(res.chunks.every((ch) => !ch.code.includes('./dep.mjs')), name);
+    delete globalThis.__followup;
+    await import(path.join(splitOut, res.chunks[0].fileName));
+    assert.equal(await globalThis.__followup, 1, name);
+    delete globalThis.__followup;
   }
 }));

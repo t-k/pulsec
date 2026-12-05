@@ -58,20 +58,26 @@ function parsesAsScript(code) {
 
 // The native scan found top-level `await` or `import.meta` in a statement that reaches a cjs or iife
 // bundle. The scan is lexical, so V8 gets a veto: the build fails only when it agrees. The statement
-// (not the bundle, whose wrappers change what `await` means) is parsed in a context that isolates
-// the construct in question:
-// - an async function body accepts every statement of a module, `await` included, except one that
-//   uses `import.meta`;
-// - a class static block accepts every statement of a module except one that awaits outside the
-//   functions nested in it, and there `await` is no identifier either, so `await(1)` and `await +1`
-//   are rejected as the await expressions they are in a module.
+// (not the bundle, whose wrappers change what `await` means) is parsed in pairs of contexts that
+// differ in nothing but the construct in question, so that a SyntaxError with another cause (an arrow
+// that reads `arguments` is one inside a class) can never count as confirmation:
+// - `import.meta`: an async function body accepts every statement of a module except one using it.
+// - `await` with an operand that cannot continue an identifier (`await p`, `for await`): the statement
+//   parses in an async function body and not in a plain one. The two differ only in what `await` is.
+// - `await` written so that it also reads as an identifier (`await(1)`, `await +1`, `await [0]`): in a
+//   module it is the operator all the same. A class static block rejects `await` as an identifier
+//   outside the functions nested in the statement; an arrow body in a field initializer is under the
+//   same restrictions as the static block except that one, so it must accept the statement. When both
+//   reject it, the cause is something else and nothing is known about `await`: the build goes on.
 // A file that is not known to be an ES module may be a script that uses `await` as a name; like Node,
-// treat it as one when the statement parses as a script.
+// treat it as one unless the statement only parses with `await` as the operator.
 function confirmsFormatSuspect(suspect) {
   const body = suspect.isExpression ? `(${suspect.code}\n)` : suspect.code;
-  if (suspect.kind === 'import.meta') return !parsesAsScript(`async function f(){${body}\n}`);
-  if (parsesAsScript(`class C{static{${body}\n}}`)) return false;
-  return suspect.isEsm || !parsesAsScript(`${body}\n`);
+  const parsesInAsyncFunction = parsesAsScript(`async function f(){${body}\n}`);
+  if (suspect.kind === 'import.meta') return !parsesInAsyncFunction;
+  if (parsesInAsyncFunction && !parsesAsScript(`function f(){${body}\n}`)) return true;
+  if (!suspect.isEsm) return false;
+  return !parsesAsScript(`class C{static{${body}\n}}`) && parsesAsScript(`class C{x=()=>{${body}\n}}`);
 }
 
 module.exports = {

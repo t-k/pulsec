@@ -6439,11 +6439,54 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       : snprintf(hdr, sizeof(hdr), "var __require_m%u = __commonJS(function(exports, module) {\n", mid);
     tmt_min_buf_append(&m->emitted, (const uint8_t *)hdr, (size_t)hlen);
 
-    /* Rewrite internal `require('...')` calls to `__require_mK()` */
+    /* Rewrite internal `require('...')` calls to `__require_mK()`, and internal dynamic `import('...')`
+     * the same way as in an ES module (see `emit_module_worker` step 3 below): the target is part of
+     * the bundle, so the original specifier must not reach the output. */
     uint32_t cursor = 0;
     for (uint32_t r = 0; r < m->req_count; r++) {
       bnd_req_t *rq = &m->reqs[r];
-      if (rq->kind != BND_REQ_REQUIRE || rq->target_mod < 0) continue;
+      if ((rq->kind != BND_REQ_REQUIRE && rq->kind != BND_REQ_DYNAMIC_IMPORT) || rq->target_mod < 0) continue;
+      /* Requests are recorded in source order; never copy backwards if one is not. */
+      if (rq->start < cursor || rq->end < rq->start || rq->end > m->js_len) continue;
+      if (rq->kind == BND_REQ_DYNAMIC_IMPORT) {
+        const char *chunk_name = "";
+        const char *dyn_fmt = NULL;
+        uint32_t rep_start = rq->start, rep_end = rq->end;
+        if (ectx->splitting && ectx->chunk_file_names && ectx->mod_to_chunk) {
+          int32_t cid = ectx->mod_to_chunk[rq->target_mod];
+          if (ectx->facade_of_mod && ectx->facade_of_mod[rq->target_mod] >= 0) cid = ectx->facade_of_mod[rq->target_mod];
+          if (cid < 0 || !ectx->chunk_file_names[cid]) continue;
+          if (!g->mods[rq->target_mod].is_cjs && g->mods[rq->target_mod].has_int_cjs_star &&
+              g->mods[rq->target_mod].dyn_ns_chunk_name) {
+            chunk_name = g->mods[rq->target_mod].dyn_ns_chunk_name;
+            dyn_fmt = "import('./%s').then((__m) => __m.default)";
+          } else {
+            if (rq->spec_start < rq->start || rq->spec_end < rq->spec_start || rq->spec_end > rq->end) continue;
+            chunk_name = ectx->chunk_file_names[cid];
+            dyn_fmt = "'./%s'";
+            rep_start = rq->spec_start;
+            rep_end = rq->spec_end;
+          }
+        } else if (ectx->splitting) {
+          continue;
+        }
+        const size_t dyn_cap = strlen(chunk_name) + 64U;
+        char *dyn = (char *)malloc(dyn_cap);
+        if (!dyn) {
+          m->emitted.oom = true;
+          continue;
+        }
+        const int dlen = dyn_fmt
+          ? snprintf(dyn, dyn_cap, dyn_fmt, chunk_name)
+          : snprintf(dyn, dyn_cap, "Promise.resolve().then(() => __load_m%d())", rq->target_mod);
+        if (dlen > 0 && (size_t)dlen < dyn_cap) {
+          if (rep_start > cursor) tmt_min_buf_append(&m->emitted, m->js + cursor, rep_start - cursor);
+          tmt_min_buf_append(&m->emitted, (const uint8_t *)dyn, (size_t)dlen);
+          cursor = rep_end;
+        }
+        free(dyn);
+        continue;
+      }
       if (rq->start > cursor && rq->start <= m->js_len) {
         tmt_min_buf_append(&m->emitted, m->js + cursor, rq->start - cursor);
       }
