@@ -691,7 +691,8 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
   return res;
 }
 
-static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require) {
+static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, const char *spec, bool is_require, bool *out_blocked) {
+  if (out_blocked) *out_blocked = false;
   if (!spec || !spec[0]) return NULL;
   if (is_relative_spec(spec)) {
     char *dir = path_dirname(from_file);
@@ -736,6 +737,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
                 free(pdata);
                 if (exports_blocked) {
                   /* Package `exports` explicitly restricts/omits this subpath: do NOT fall back to direct probe! */
+                  if (out_blocked) *out_blocked = true;
                   free(target); free(pkg_dir); free(nm); free(cur); free(pkg_name); free(subpath);
                   return NULL;
                 }
@@ -780,8 +782,9 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
     *is_external = true;
     return NULL;
   }
-  char *found = resolver_resolve_path(r, from_file, spec, is_require);
-  if (!found && !is_relative_spec(spec)) *is_external = true;
+  bool blocked = false;
+  char *found = resolver_resolve_path(r, from_file, spec, is_require, &blocked);
+  if (!found && !blocked && !is_relative_spec(spec)) *is_external = true;
   return found;
 }
 
@@ -810,7 +813,7 @@ static void ext_exp_cache_free(ext_exp_cache_t *c) {
 
 static int32_t ext_exp_load(ext_exp_cache_t *c, bnd_resolver_t *r, const char *from_file, const char *spec) {
   if (!from_file || !spec) return -1;
-  char *resolved = resolver_resolve_path(r, from_file, spec, false);
+  char *resolved = resolver_resolve_path(r, from_file, spec, false, NULL);
   if (!resolved) return -1;
   for (uint32_t i = 0; i < c->count; i++) {
     if (c->mods[i].path && strcmp(c->mods[i].path, resolved) == 0) {
