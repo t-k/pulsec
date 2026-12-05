@@ -74,6 +74,10 @@ typedef struct {
   tmt_bnd_chunk_t *chunks;
   uint32_t chunk_count;
   char *error_message; /* non-NULL on error */
+  /* Non-NULL when a module of a `cjs`/`iife` build looks like it uses top-level `await` or `import.meta`,
+   * which that output cannot express. The detection is lexical, so the caller confirms it by parsing the
+   * emitted code and reports this message only when the code really does not parse. */
+  char *format_suspect;
   uint32_t total_modules;
   uint32_t live_modules;
 } tmt_bnd_result_t;

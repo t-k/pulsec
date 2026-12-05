@@ -74,3 +74,27 @@ test('function declarations and expressions are told apart by what precedes the 
     assert.ok(!code.includes('longSelfName'), code);
   }
 });
+
+test('line breaks that end a statement are honoured before a function or a label', () => {
+  sameResult('function f(n) { n++\nfunction g() { return n; }\nreturn g(); } return f(1);');
+  sameResult('function f(n) { n--\nfunction g() { return n; }\nreturn g(); } return f(1);');
+  sameResult('function f() { if (false) return\nasync function fx() {}\nreturn typeof fx; } return f();');
+  sameResult('function f(lbl) { let n = 0; n++\nlbl: for (;;) { break lbl; } return n; } return f(1);');
+  sameResult('function f(lbl) { let n = [0]; n[0]\nlbl: for (;;) { break lbl; } return lbl; } return f(1);');
+  // An operand on a new line is still part of the conditional, not a label.
+  sameResult('function f(cond, value, other) { return cond ? 1 +\n value : typeof\n other; } return [f(1, 2, 3), f(0, 2, 3)];');
+});
+
+test('a function expression named arguments keeps the arguments object', () => {
+  sameResult('return (function arguments() { return arguments.length; })(1, 2);');
+});
+
+test('a block-level function in a strict inner function does not hide the outer binding it shadows only in sloppy code', () => {
+  sameResult('function outer(shared) { return (function () { "use strict"; { function shared() {} } return shared; })(); } return outer(42);');
+  sameResult('function outer(shared) { return (function () { { function shared() { return 7; } } return typeof shared; })(); } return outer(42);');
+});
+
+test('a comma inside a template substitution does not end a parameter default', () => {
+  sameResult('function q() { const PI = 1; const mk = (a = PI, b = `${0, Math.PI}`) => [a, typeof b]; return mk(); } return q();');
+  sameResult('function q(v = `${1, 2}-${[3, 4].length}`, w = v) { return [v, w]; } return q();');
+});

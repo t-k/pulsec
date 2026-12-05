@@ -1631,8 +1631,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     } else {
       c->pos = save;
       /* `export default <expression>` evaluates the expression when the module loads: scan it with
-       * the same rules as a top-level initializer, so calls, `new` and tagged templates count. */
-      c->in_top_var = true;
+       * the same rules as an exported initializer (calls, `new` and tagged templates count; the scalar
+       * path is kept inside braces and a line break after a complete expression ends it). A top-level
+       * `,` cannot occur in the expression, so the binding-pattern step of `in_export_var` never runs. */
+      c->in_export_var = true;
       c->pending_deferred_body = false;
       c->deferred_body_depth = 0;
       c->deferred_arrow_expr = false;

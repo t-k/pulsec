@@ -89,6 +89,54 @@ test('inner bindings that share an import name resolve like unbundled ESM (PICT 
   }
 });
 
+test('arrow parameter scope covers nested functions in defaults and ignores commas inside template substitutions', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-followup-arrow-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'dep.mjs'), 'export const x = 1;\n');
+    const cases = {
+      // A property named like an import inside `${a, b}` is not a parameter: `a = PI` still reads the import.
+      'tmpl.mjs': ['import { x as PI } from "./dep.mjs";\nconst mk = (a = PI, b = `${0, Math.PI}`) => [a, typeof b];\nglobalThis.__followup = mk();', [1, 'string']],
+      'nested-fn.mjs': ['import { x } from "./dep.mjs";\nconst mk = (x, g = function (y = x) { return y; }) => g();\nglobalThis.__followup = [mk(2), x];', [2, 1]],
+      'nested-method.mjs': ['import { x } from "./dep.mjs";\nconst mk = (x, g = { f(y = x) { return y; } }) => g.f();\nglobalThis.__followup = [mk(2), x];', [2, 1]],
+      'nested-arrow.mjs': ['import { x } from "./dep.mjs";\nconst mk = (x, g = (y = x) => y) => g();\nglobalThis.__followup = [mk(2), x];', [2, 1]],
+      'curried.mjs': ['import { x } from "./dep.mjs";\nconst add = (x) => (y) => x + y;\nconst after = x;\nglobalThis.__followup = [add(2)(3), after, x];', [5, 1, 1]],
+      'block-body.mjs': ['import { x } from "./dep.mjs";\nconst mk = (x, y = x) => { var z = x + y; { let x = 9; z += x; } return z; };\nglobalThis.__followup = [mk(2), x];', [13, 1]],
+      'default-reads-import.mjs': ['import { x } from "./dep.mjs";\nconst mk = (a, b = x) => a + b;\nglobalThis.__followup = [mk(2), x];', [3, 1]],
+    };
+    for (const [file, [source, expected]] of Object.entries(cases)) {
+      fs.writeFileSync(path.join(tmp, file), source + '\n');
+      for (const format of ['esm', 'cjs']) {
+        for (const minify of [false, true]) {
+          const out = bundle({ entry: path.join(tmp, file), format, minify });
+          assert.deepEqual(await runBundle(out.code, format, tmp), expected, `${file} ${format} minify=${minify}\n${out.code}`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('cjs and iife builds are not rejected for code that only looks like top-level await', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-followup-nontla-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'arr.mjs'), 'const f = async () => [1, await Promise.resolve(2)];\nglobalThis.__followup = typeof f;\n');
+    fs.writeFileSync(path.join(tmp, 'method.mjs'), 'const m = { await() { return 1; } };\nglobalThis.__followup = m.await();\n');
+    fs.writeFileSync(path.join(tmp, 'class-key.mjs'), 'export class X { [await Promise.resolve(1)]() {} }\n');
+    for (const format of ['cjs', 'iife']) {
+      for (const [file, expected] of [['arr.mjs', 'function'], ['method.mjs', 1]]) {
+        const out = bundle({ entry: path.join(tmp, file), format });
+        delete globalThis.__followup;
+        new Function('require', 'module', 'exports', out.code)(require, { exports: {} }, {});
+        assert.equal(globalThis.__followup, expected, `${file} ${format}\n${out.code}`);
+        delete globalThis.__followup;
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('top-level await and import.meta are rejected for cjs and iife output instead of emitting invalid code', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-followup-fmt-'));
   try {

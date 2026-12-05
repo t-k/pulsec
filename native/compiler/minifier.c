@@ -1911,7 +1911,14 @@ typedef struct {
 static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min_param_scan_t *st,
                                    bool *complex_param, bool *has_default_param) {
   if (st->in_init) {
-    if (is_punct_ch(src, tok, '(') || is_punct_ch(src, tok, '{') || is_punct_ch(src, tok, '[')) {
+    if (tok->kind == MT_TEMPLATE && tok->len > 0U) {
+      /* A template chunk starting with `}` closes a substitution and one ending in `${` opens one:
+       * a `,` inside `${a, b}` does not end the initializer. */
+      if (src[tok->start] == '}' && st->init_depth > 0U) st->init_depth--;
+      if (tok->len >= 2U && src[tok->start + tok->len - 2U] == '$' && src[tok->start + tok->len - 1U] == '{') {
+        st->init_depth++;
+      }
+    } else if (is_punct_ch(src, tok, '(') || is_punct_ch(src, tok, '{') || is_punct_ch(src, tok, '[')) {
       st->init_depth++;
     } else if (is_punct_ch(src, tok, ')') || is_punct_ch(src, tok, '}') || is_punct_ch(src, tok, ']')) {
       /* At depth 0 this closes the enclosing pattern (`{ a = 1 }`): the function is already complex */
@@ -1932,26 +1939,42 @@ static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min
   return true;
 }
 
+/* True for a keyword after which an expression operand is still expected, so a line break after it
+ * does not end the statement. */
+static bool ident_continues_expression(const uint8_t *src, const min_tok_t *t) {
+  if (t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) return false;
+  return (t->flags & MTF_KEYWORD) != 0U ||
+         tok_eq(src, t, "typeof", 6U) || tok_eq(src, t, "void", 4U) || tok_eq(src, t, "delete", 6U) ||
+         tok_eq(src, t, "new", 3U) || tok_eq(src, t, "await", 5U) || tok_eq(src, t, "yield", 5U) ||
+         tok_eq(src, t, "in", 2U) || tok_eq(src, t, "of", 2U) || tok_eq(src, t, "instanceof", 10U) ||
+         tok_eq(src, t, "case", 4U) || tok_eq(src, t, "throw", 5U) || tok_eq(src, t, "extends", 7U);
+}
+
 /* True when the `function` keyword at `i` starts a function expression (its name, if any, is bound only
  * inside the function) rather than a declaration. Unsure cases answer false: a declaration binds the
  * name in the enclosing scope, which is what this pass did before it told the two apart. */
 static bool function_is_expression(const uint8_t *src, const min_tok_t *toks, uint32_t i) {
+  uint32_t head = i; /* first token of the function: `async` when present, else `function` */
   uint32_t pi = prev_code_idx(toks, i);
   if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && !(toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
       tok_eq(src, &toks[pi], "async", 5U) && !(toks[i].flags & MTF_HAD_NL)) {
+    head = pi;
     pi = prev_code_idx(toks, pi);
   }
   if (pi == UINT32_MAX) return false;
+  const bool head_on_new_line = (toks[head].flags & MTF_HAD_NL) != 0U;
   const min_tok_t *pt = &toks[pi];
   if (pt->kind == MT_PUNCT) {
     uint8_t pc = src[pt->start];
     if (pc == ';' || pc == '{' || pc == '}' || pc == ')' || pc == ']') return false;
     if (pc == ':') return (pt->flags & MTF_NO_STMT_START) != 0U;
+    /* `n++` / `n--` followed by a line break end the statement (ASI): a declaration follows. */
+    if (head_on_new_line && pt->len == 2U && (pc == '+' || pc == '-') && src[pt->start + 1U] == pc) return false;
     return true;
   }
   if (pt->kind != MT_IDENT || (pt->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) return false;
   /* `return` / `yield` followed by a line break end the statement (ASI): a declaration follows. */
-  if (tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "yield", 5U)) return (toks[i].flags & MTF_HAD_NL) == 0U;
+  if (tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "yield", 5U)) return !head_on_new_line;
   return tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
          tok_eq(src, pt, "new", 3U) || tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "throw", 5U) ||
          tok_eq(src, pt, "await", 5U) || tok_eq(src, pt, "in", 2U) ||
@@ -1982,6 +2005,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
    * function/arrow/catch/for body. Keying on the exact body token keeps a `{` inside a default parameter
    * (`function f(o = { key: 1 }) {}`, `function f(g = function () {}) {}`) from being taken for the body. */
   int32_t *tok_scope = (int32_t *)malloc((size_t)(n ? n : 1U) * 2U * sizeof(int32_t));
+  uint32_t *blkfn = NULL; /* pairs: name token of a block-level function, its enclosing function scope */
+  uint32_t blkfn_count = 0, blkfn_cap = 0;
   if (!tok_scope) { sc->oom = true; return; }
   int32_t *fn_body_scope = tok_scope + (n ? n : 1U);
   for (uint32_t i = 0; i < n; i++) { tok_scope[i] = -1; fn_body_scope[i] = -1; }
@@ -2377,14 +2402,33 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
         if (function_is_expression(src, toks, i)) {
           /* The name of a function expression is bound only inside the function: declare it in the
-           * function's own scope below, so it neither captures nor is captured by an outer binding. */
-          expr_name_tok = j;
+           * function's own scope below, so it neither captures nor is captured by an outer binding.
+           * A function named `arguments` is left alone: inside it the name means the arguments object. */
+          if (!tok_eq(src, &toks[j], "arguments", 9U)) expr_name_tok = j;
         } else if (scope_nearest_fn(sc, cur_scope) != cur_scope) {
-          /* Declaration in a block: block-scoped in strict code, and additionally visible in the whole
-           * function in sloppy code (Annex B). Bind both scopes and keep the name, so either reading
-           * of a same-named reference stays correct. */
-          scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, true);
-          toks[j].sym_id = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, true);
+          if (is_mod) {
+            /* Module code is strict: the declaration is scoped to its block. */
+            toks[j].sym_id = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, pin);
+          } else {
+            /* Declaration in a block of a script: block-scoped in strict code, and additionally visible
+             * in the whole function in sloppy code (Annex B). Bind both scopes and keep the name; the
+             * binding a strict reader would reach outside the function is pinned after this pass, so
+             * either reading of a same-named reference stays correct. */
+            scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, true);
+            toks[j].sym_id = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, true);
+            if (blkfn_count >= blkfn_cap) {
+              uint32_t ncap = blkfn_cap ? blkfn_cap * 2U : 16U;
+              uint32_t *next = (ncap > blkfn_cap && ncap <= 0x3FFFFFFFU / (2U * sizeof(uint32_t)))
+                ? (uint32_t *)realloc(blkfn, (size_t)ncap * 2U * sizeof(uint32_t)) : NULL;
+              if (next) { blkfn = next; blkfn_cap = ncap; }
+              else sc->oom = true; /* reported after this pass, which frees every buffer */
+            }
+            if (blkfn_count < blkfn_cap) {
+              blkfn[blkfn_count * 2U] = j;
+              blkfn[blkfn_count * 2U + 1U] = (uint32_t)scope_nearest_fn(sc, cur_scope);
+              blkfn_count++;
+            }
+          }
         } else {
           int32_t sid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, pin);
           toks[j].sym_id = sid;
@@ -2696,7 +2740,19 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
   u32_stack_free(&brace_scope);
   u32_stack_free(&brace_is_obj);
-  if (sc->oom) { free(tok_scope); return; }
+  if (sc->oom) { free(blkfn); free(tok_scope); return; }
+
+  /* A script's block-level function also binds its name in the enclosing function in sloppy code only.
+   * In strict code a same-named reference in that function reaches the binding outside it instead, so
+   * that outer binding must keep its name as well. */
+  for (uint32_t bi = 0; bi < blkfn_count; bi++) {
+    const min_tok_t *nt = &toks[blkfn[bi * 2U]];
+    int32_t outer = sc->scopes[blkfn[bi * 2U + 1U]].parent;
+    if (outer < 0) continue;
+    int32_t osid = scope_lookup_hashed(sc, src, outer, fnv1a_bytes(src + nt->start, nt->len), nt->start, nt->len);
+    if (osid >= 0) sc->syms[osid].pinned = true;
+  }
+  free(blkfn);
 
   if (opts->define_count > 0 && n > 0) {
     sc->define_hits = (min_define_hit_t *)malloc((size_t)n * sizeof(min_define_hit_t));
@@ -2738,6 +2794,17 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                           (toks[pi].kind == MT_IDENT && !(toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
                            (tok_eq(src, &toks[pi], "else", 4U) || tok_eq(src, &toks[pi], "do", 2U))))) {
         continue;
+      }
+      /* On a new line after a token that ends an expression (`n++`, a name, a literal, `]`), the
+       * previous statement was closed by ASI: two expressions cannot be adjacent otherwise. */
+      if (!is_ternary && pi != UINT32_MAX && (toks[i].flags & MTF_HAD_NL)) {
+        const min_tok_t *lp = &toks[pi];
+        bool postfix = lp->kind == MT_PUNCT && lp->len == 2U &&
+                       (src[lp->start] == '+' || src[lp->start] == '-') && src[lp->start + 1U] == src[lp->start];
+        if (postfix || is_punct_ch(src, lp, ']') || lp->kind == MT_NUMBER || lp->kind == MT_STRING ||
+            lp->kind == MT_REGEX || (lp->kind == MT_IDENT && !ident_continues_expression(src, lp))) {
+          continue;
+        }
       }
     }
 

@@ -3108,6 +3108,10 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   napi_set_named_property(env, out_obj, "totalModules", nv);
   napi_create_uint32(env, bres.live_modules, &nv);
   napi_set_named_property(env, out_obj, "liveModules", nv);
+  if (bres.format_suspect) {
+    napi_create_string_utf8(env, bres.format_suspect, NAPI_AUTO_LENGTH, &nv);
+    napi_set_named_property(env, out_obj, "formatSuspect", nv);
+  }
 
   tmt_bnd_result_free(&bres);
   return out_obj;

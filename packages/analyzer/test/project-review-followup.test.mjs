@@ -31,3 +31,16 @@ test('declarations and literal default exports stay pure', () => {
     assert.equal(analyzeModule(source).sideEffectStatus, 'pure', source);
   }
 });
+
+test('the statement after an export default expression is judged on its own, with or without a semicolon', () => {
+  assert.notEqual(analyzeModule('export default () => 1\nf();').sideEffectStatus, 'pure');
+  assert.notEqual(analyzeModule('export default () => 1;\nf();').sideEffectStatus, 'pure');
+  assert.equal(analyzeModule('export default () => 1\nexport const a = 2;').sideEffectStatus, 'pure');
+});
+
+test('calls inside an export default object are found regardless of what follows them', () => {
+  assert.notEqual(analyzeModule('export default { x: f() };').sideEffectStatus, 'pure');
+  assert.notEqual(analyzeModule('export default { x: f(), padding: 123456789 };').sideEffectStatus, 'pure');
+  assert.notEqual(analyzeModule('export default { padding: 123456789, other: "abcdefghijklmnop", x: f() };').sideEffectStatus, 'pure');
+  assert.equal(analyzeModule('export default { x: 1, padding: 123456789, other: "abcdefghijklmnop" };').sideEffectStatus, 'pure');
+});

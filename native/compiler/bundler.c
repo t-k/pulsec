@@ -38,6 +38,7 @@ void tmt_bnd_result_free(tmt_bnd_result_t *res) {
   }
   free(res->chunks);
   free(res->error_message);
+  free(res->format_suspect);
   memset(res, 0, sizeof(*res));
 }
 
@@ -8063,7 +8064,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   }
   /* `cjs` and `iife` output wraps modules in a plain function. `import.meta` cannot be expressed there,
    * and top-level `await` only works in a module that is loaded lazily through `import()` (its wrapper
-   * is async). Fail the build instead of emitting code that does not parse. */
+   * is async). `has_tla` / `has_import_meta` come from a lexical scan and can be wrong in both
+   * directions, so this only records a suspicion: the caller parses the emitted code and fails the
+   * build with this message when it does not parse. */
   if (opts->format != TMT_BND_FMT_ESM && g.mod_count > 0U) {
     uint8_t *static_seen = (uint8_t *)calloc(g.mod_count, 1U);
     uint32_t *static_queue = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
@@ -8105,16 +8108,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       const char *fmt_name = opts->format == TMT_BND_FMT_CJS ? "cjs" : "iife";
       const char *mpath = bad->path ? bad->path : "<unknown>";
       size_t need = strlen(what) + strlen(mpath) + strlen(fmt_name) + 64U;
-      char *err = (char *)malloc(need);
-      if (err) {
-        snprintf(err, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
-        out->error_message = err;
-      } else {
+      char *msg = (char *)malloc(need);
+      if (!msg) {
         out->error_message = bnd_strdup("Out of memory");
+        free(entry_mods);
+        graph_free(&g);
+        return false;
       }
-      free(entry_mods);
-      graph_free(&g);
-      return false;
+      snprintf(msg, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
+      free(out->format_suspect);
+      out->format_suspect = msg;
     }
   }
   if (!bnd_precompute_internal_cjs_star(&g)) {

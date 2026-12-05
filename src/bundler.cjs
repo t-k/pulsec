@@ -34,7 +34,23 @@ function bundleNative(config) {
   if (!addon) {
     throw new Error('pulsec native bundler addon is unavailable; rebuild pulsec with `npm run build`');
   }
-  return addon.bundleNative(config);
+  const result = addon.bundleNative(config);
+  if (result.formatSuspect !== undefined) {
+    // The native scan only suspects top-level await / import.meta in a cjs or iife build. V8 decides:
+    // the build fails only when the emitted code really is no valid script.
+    const message = result.formatSuspect;
+    delete result.formatSuspect;
+    const { Script } = require('node:vm');
+    for (const chunk of result.chunks) {
+      try {
+        new Script(chunk.code);
+      } catch (err) {
+        if (err instanceof SyntaxError) throw new Error(message);
+        throw err;
+      }
+    }
+  }
+  return result;
 }
 
 module.exports = {
