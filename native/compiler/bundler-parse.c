@@ -572,6 +572,26 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
   uint32_t tmpl_sp = 0;
   uint8_t brace_obj[256];
   uint32_t brace_sp = 0;
+  uint32_t tern_buf[256];
+  uint32_t *tern_cnt = tern_buf;
+  uint32_t tern_cap = 256U;
+  uint32_t tern_sp = 0;
+  tern_cnt[0] = 0U;
+  bool last_colon_ternary = false;
+  #define TERN_PUSH() do { \
+    tern_sp++; \
+    if (tern_sp >= tern_cap) { \
+      uint32_t _nc = tern_cap * 2U; \
+      uint32_t *_na = (tern_cnt == tern_buf) \
+        ? (uint32_t *)malloc((size_t)_nc * sizeof(uint32_t)) \
+        : (uint32_t *)realloc(tern_cnt, (size_t)_nc * sizeof(uint32_t)); \
+      if (!_na) { if (tern_cnt != tern_buf) free(tern_cnt); free(toks); return false; } \
+      if (tern_cnt == tern_buf) memcpy(_na, tern_buf, sizeof(tern_buf)); \
+      tern_cnt = _na; \
+      tern_cap = _nc; \
+    } \
+    tern_cnt[tern_sp] = 0U; \
+  } while (0)
 
   while (pos < len) {
     bool had_nl = false;
@@ -678,9 +698,9 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 
     if (count >= cap) {
       uint32_t ncap = cap * 2U;
-      if (ncap < cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(bnd_tok_t))) { free(toks); return false; }
+      if (ncap < cap || ncap > (uint32_t)(0x3FFFFFFFU / sizeof(bnd_tok_t))) { if (tern_cnt != tern_buf) free(tern_cnt); free(toks); return false; }
       bnd_tok_t *nt = (bnd_tok_t *)realloc(toks, (size_t)ncap * sizeof(bnd_tok_t));
-      if (!nt) { free(toks); return false; }
+      if (!nt) { if (tern_cnt != tern_buf) free(tern_cnt); free(toks); return false; }
       toks = nt;
       cap = ncap;
     }
@@ -851,10 +871,12 @@ b_id_tail:
       if (c == '(') {
         if (paren_sp < 256U) paren_ctrl[paren_sp] = next_paren_ctrl ? 1U : 0U;
         paren_sp++;
+        TERN_PUSH();
         regex_allowed = true;
       } else if (c == ')') {
         bool wc = false;
         if (paren_sp > 0) { paren_sp--; if (paren_sp < 256U) wc = (paren_ctrl[paren_sp] != 0); }
+        if (tern_sp > 0U) tern_sp--;
         regex_allowed = wc;
         if (!wc) flags |= BTF_EXPR_VALUE;
       } else if (c == '{') {
@@ -866,30 +888,8 @@ b_id_tail:
             if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
               is_obj = true;
             } else if (pc == ':') {
-              if (brace_sp > 0U && brace_sp <= 256U && brace_obj[brace_sp - 1U] != 0U) {
+              if (last_colon_ternary || (brace_sp > 0U && brace_sp <= 256U && brace_obj[brace_sp - 1U] != 0U)) {
                 is_obj = true;
-              } else {
-                /* Inside a block or at top level: distinguish `cond ? a : {}` from `label: {}` / `case 1: {}` / `default: {}` */
-                uint32_t dep = 0, colons = 1;
-                for (uint32_t q = count - 1U; q > 0U; q--) {
-                  const bnd_tok_t *t = &toks[q - 1U];
-                  if (b_is_p(src, t, '}')) {
-                    if (dep == 0U && !(t->flags & BTF_OBJ_BRACE)) break; /* end of preceding statement block */
-                    dep++;
-                    continue;
-                  }
-                  if (b_is_p(src, t, ')') || b_is_p(src, t, ']')) { dep++; continue; }
-                  if (b_is_p(src, t, '(') || b_is_p(src, t, '[') || b_is_p(src, t, '{')) {
-                    if (dep > 0U) { dep--; continue; }
-                    break;
-                  }
-                  if (dep > 0U) continue;
-                  if (b_is_p(src, t, ';')) break;
-                  if (b_is_p(src, t, ':')) { colons++; continue; }
-                  if (b_is_p(src, t, '?') && --colons == 0U) { is_obj = true; break; }
-                  if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
-                      (b_tok_eq(src, t, "case", 4U) || b_tok_eq(src, t, "default", 7U))) break;
-                }
               }
             }
           } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
@@ -898,18 +898,38 @@ b_id_tail:
         }
         if (brace_sp < 256U) brace_obj[brace_sp] = is_obj ? 1U : 0U;
         brace_sp++;
+        TERN_PUSH();
         if (is_obj) flags |= BTF_OBJ_BRACE;
         brace_depth++;
         regex_allowed = true;
       } else if (c == '}') {
         bool wo = false;
         if (brace_sp > 0) { brace_sp--; if (brace_sp < 256U) wo = (brace_obj[brace_sp] != 0); }
+        if (tern_sp > 0U) tern_sp--;
         if (brace_depth > 0) brace_depth--;
         if (wo) { flags |= BTF_OBJ_BRACE | BTF_EXPR_VALUE; regex_allowed = false; }
         else regex_allowed = true;
+      } else if (c == '[') {
+        TERN_PUSH();
+        regex_allowed = true;
       } else if (c == ']') {
+        if (tern_sp > 0U) tern_sp--;
         regex_allowed = false;
         flags |= BTF_EXPR_VALUE;
+      } else if (c == '?') {
+        tern_cnt[tern_sp]++;
+        regex_allowed = true;
+      } else if (c == ':') {
+        if (tern_cnt[tern_sp] > 0U) {
+          tern_cnt[tern_sp]--;
+          last_colon_ternary = true;
+        } else {
+          last_colon_ternary = false;
+        }
+        regex_allowed = true;
+      } else if (c == ';') {
+        tern_cnt[tern_sp] = 0U;
+        regex_allowed = true;
       } else {
         regex_allowed = true;
       }
@@ -920,6 +940,8 @@ b_id_tail:
     toks[count++] = (bnd_tok_t){ s, plen, BT_PUNCT, flags };
   }
 
+  #undef TERN_PUSH
+  if (tern_cnt != tern_buf) free(tern_cnt);
   *out_toks = toks;
   *out_count = count;
   return true;

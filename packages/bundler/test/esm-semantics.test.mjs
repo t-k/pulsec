@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { bundle } from '../src/index.mjs';
 
@@ -4536,6 +4537,228 @@ test('ESM semantics regressions (766a53f follow-up): CJS new EventEmitter, same-
           "export function run() { const before = shared; bumpShared(); return [before, shared, ns.shared, 'version' in ns]; }\n",
       }, { format: 'cjs', splitting: false, minify, external: pairExt });
       assert.deepEqual(cjsSame.run(), [7, 11, 11, false], `CJS same-origin diamond & conflict (${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (fccd21a follow-up): conditional exports external fallback, CJS default re-export lazy getter, ternary fn expr division, destructuring string semicolon write trap', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-fccd21a-');
+  try {
+    /* 1. External packages with browser/node conditional exports must not pin the wrong provider */
+    const condRoot = path.join(dir, 'cond-pkgs');
+    fs.mkdirSync(path.join(condRoot, 'node_modules', 'a-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(condRoot, 'node_modules', 'b-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(condRoot, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'a-pkg', 'package.json'), JSON.stringify({
+      name: 'a-pkg', type: 'module',
+      exports: { '.': { browser: './browser.mjs', node: './node.mjs' } },
+    }));
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'a-pkg', 'browser.mjs'), 'export const v = 11;\n');
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'a-pkg', 'node.mjs'), 'export const other = 1;\n');
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'b-pkg', 'package.json'), JSON.stringify({
+      name: 'b-pkg', type: 'module',
+      exports: { '.': { browser: './browser.mjs', node: './node.mjs' } },
+    }));
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'b-pkg', 'browser.mjs'), 'export const otherB = 2;\n');
+    fs.writeFileSync(path.join(condRoot, 'node_modules', 'b-pkg', 'node.mjs'), 'export const v = 22;\n');
+    fs.writeFileSync(path.join(condRoot, 'bridge.mjs'), "export * from 'a-pkg'; export * from 'b-pkg';\n");
+    fs.writeFileSync(path.join(condRoot, 'entry.mjs'), "import { v } from './bridge.mjs'; export const val = v;\n");
+
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: condRoot, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['a-pkg', 'b-pkg'] });
+      const outDir = path.join(condRoot, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.equal(mod.val, 22, `conditional browser/node external export* (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: condRoot, format: 'cjs', splitting: false, treeshake: true, minify, external: ['a-pkg', 'b-pkg'] });
+      const outDir = path.join(condRoot, `out-cjs-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const outFile = path.join(outDir, 'entry.cjs');
+      fs.writeFileSync(outFile, res.chunks[0].code);
+      const req = createRequire(outFile);
+      const mod = req(outFile);
+      assert.equal(mod.val, 22, `CJS conditional browser/node external export* (minify=${minify})`);
+    }
+
+    /* 1b. External packages with import vs require conditional exports in CJS output */
+    const condIrRoot = path.join(dir, 'cond-ir');
+    fs.mkdirSync(path.join(condIrRoot, 'node_modules', 'ir-a'), { recursive: true });
+    fs.mkdirSync(path.join(condIrRoot, 'node_modules', 'ir-b'), { recursive: true });
+    fs.writeFileSync(path.join(condIrRoot, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-a', 'package.json'), JSON.stringify({
+      name: 'ir-a',
+      exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+    }));
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-a', 'esm.mjs'), 'export const v = 11;\n');
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-a', 'cjs.cjs'), 'exports.other = 1;\n');
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-b', 'package.json'), JSON.stringify({
+      name: 'ir-b',
+      exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+    }));
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-b', 'esm.mjs'), 'export const otherB = 2;\n');
+    fs.writeFileSync(path.join(condIrRoot, 'node_modules', 'ir-b', 'cjs.cjs'), 'exports.v = 33;\n');
+    fs.writeFileSync(path.join(condIrRoot, 'bridge.mjs'), "export * from 'ir-a'; export * from 'ir-b';\n");
+    fs.writeFileSync(path.join(condIrRoot, 'entry.mjs'), "import { v } from './bridge.mjs'; export const val = v;\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: condIrRoot, format: 'cjs', splitting: false, treeshake: true, minify, external: ['ir-a', 'ir-b'] });
+      const outDir = path.join(condIrRoot, `out-cjs-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const outFile = path.join(outDir, 'entry.cjs');
+      fs.writeFileSync(outFile, res.chunks[0].code);
+      const req = createRequire(outFile);
+      const mod = req(outFile);
+      assert.equal(mod.val, 33, `CJS conditional import/require external export* (minify=${minify})`);
+    }
+
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+
+      /* 2. Internal CJS default re-export must not evaluate unrelated getters */
+      const lazyCjs = await bundleAndImport83689(dir, 'cjsDefaultNoGetter', {
+        'x.cjs': "exports.v = 42; Object.defineProperty(exports, 'unused', { enumerable: true, get() { throw new Error('unexpected getter'); } });\n",
+        'entry.mjs': "export { default as api } from './x.cjs'; export const result = 1;\n",
+      }, cfg);
+      assert.deepEqual([lazyCjs.result, lazyCjs.api.v], [1, 42], `internal CJS default re-export skips unrelated getter (${tag})`);
+
+      /* 2b. Internal CJS module.exports = null named re-export must not throw TypeError */
+      const nullCjs = await bundleAndImport83689(dir, 'cjsNullReexp', {
+        'x.cjs': 'exports.value = 1; module.exports = null;\n',
+        'entry.mjs': "export { value } from './x.cjs';\n",
+      }, cfg);
+      assert.equal(nullCjs.value, undefined, `internal CJS module.exports = null named re-export (${tag})`);
+
+      /* 3. Ternary with function expression in middle branch followed by object division (including depth >= 256) */
+      const open260 = '('.repeat(260);
+      const close260 = ')'.repeat(260);
+      const ternDiv = await bundleAndImport83689(dir, 'ternaryFnExprDiv', {
+        'dep.mjs': 'export const n = 3;\n',
+        'entry.mjs': "import { n as divisor } from './dep.mjs';\n" +
+          "export const run = () => false ? function () {} : { valueOf() { return 12; } } / divisor / 2;\n" +
+          `export const deep = () => ${open260}false ? function () {} : { valueOf() { return 12; } } / divisor / 2${close260};\n`,
+      }, cfg);
+      assert.deepEqual([ternDiv.run(), ternDiv.deep()], [2, 2], `ternary fn expr + object division keeps divisor including depth>=256 (${tag})`);
+    }
+
+    /* 1c. CJS output requiring external ESM that transitively export* from conditional import/require packages */
+    const transRoot = path.join(dir, 'cond-trans-esm');
+    fs.mkdirSync(path.join(transRoot, 'node_modules', 'ext-esm-a'), { recursive: true });
+    fs.mkdirSync(path.join(transRoot, 'node_modules', 'ext-esm-b'), { recursive: true });
+    fs.mkdirSync(path.join(transRoot, 'node_modules', 'leaf-a'), { recursive: true });
+    fs.mkdirSync(path.join(transRoot, 'node_modules', 'leaf-b'), { recursive: true });
+    fs.writeFileSync(path.join(transRoot, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-a', 'package.json'), JSON.stringify({
+      name: 'leaf-a',
+      exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+    }));
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-a', 'esm.mjs'), 'export const v = 44;\n');
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-a', 'cjs.cjs'), 'exports.other = 1;\n');
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-b', 'package.json'), JSON.stringify({
+      name: 'leaf-b',
+      exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+    }));
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-b', 'esm.mjs'), 'export const otherB = 2;\n');
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'leaf-b', 'cjs.cjs'), 'exports.v = 99;\n');
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'ext-esm-a', 'package.json'), JSON.stringify({
+      name: 'ext-esm-a', type: 'module', exports: { '.': './index.mjs' },
+    }));
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'ext-esm-a', 'index.mjs'), "export * from 'leaf-a';\n");
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'ext-esm-b', 'package.json'), JSON.stringify({
+      name: 'ext-esm-b', type: 'module', exports: { '.': './index.mjs' },
+    }));
+    fs.writeFileSync(path.join(transRoot, 'node_modules', 'ext-esm-b', 'index.mjs'), "export * from 'leaf-b';\n");
+    fs.writeFileSync(path.join(transRoot, 'bridge.mjs'), "export * from 'ext-esm-a'; export * from 'ext-esm-b';\n");
+    fs.writeFileSync(path.join(transRoot, 'entry.mjs'), "import { v } from './bridge.mjs'; export const val = v;\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: transRoot, format: 'cjs', splitting: false, treeshake: true, minify, external: ['ext-esm-a', 'ext-esm-b'] });
+      const outDir = path.join(transRoot, `out-cjs-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const outFile = path.join(outDir, 'entry.cjs');
+      fs.writeFileSync(outFile, res.chunks[0].code);
+      const req = createRequire(outFile);
+      const mod = req(outFile);
+      assert.equal(mod.val, 44, `CJS output transitive external ESM uses import condition (minify=${minify})`);
+    }
+
+    /* 1d. Conditional exports where `node` and `default` point to the same target must keep same-binding deduplication */
+    const sameCondRoot = path.join(dir, 'cond-same-target');
+    fs.mkdirSync(path.join(sameCondRoot, 'node_modules', 'shared-cond'), { recursive: true });
+    fs.mkdirSync(path.join(sameCondRoot, 'node_modules', 'wrap-a'), { recursive: true });
+    fs.mkdirSync(path.join(sameCondRoot, 'node_modules', 'wrap-b'), { recursive: true });
+    fs.writeFileSync(path.join(sameCondRoot, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'shared-cond', 'package.json'), JSON.stringify({
+      name: 'shared-cond', type: 'module',
+      exports: { '.': { node: './index.mjs', default: './index.mjs' } },
+    }));
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'shared-cond', 'index.mjs'), 'export const v = 42;\n');
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'wrap-a', 'package.json'), JSON.stringify({
+      name: 'wrap-a', type: 'module', exports: { '.': './index.mjs' },
+    }));
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'wrap-a', 'index.mjs'), "export * from 'shared-cond';\n");
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'wrap-b', 'package.json'), JSON.stringify({
+      name: 'wrap-b', type: 'module', exports: { '.': './index.mjs' },
+    }));
+    fs.writeFileSync(path.join(sameCondRoot, 'node_modules', 'wrap-b', 'index.mjs'), "export * from 'shared-cond';\n");
+    fs.writeFileSync(path.join(sameCondRoot, 'bridge.mjs'), "export * from 'wrap-a'; export * from 'wrap-b';\n");
+    fs.writeFileSync(path.join(sameCondRoot, 'entry.mjs'), "import { v } from './bridge.mjs'; import * as ns from './bridge.mjs'; export const out = [v, ns.v];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: sameCondRoot, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['wrap-a', 'wrap-b'] });
+      const outDir = path.join(sameCondRoot, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, [42, 42], `same-target conditional exports keeps diamond deduplication (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* 1e. Nested conditional exports `{ import: { browser, default } }` must propagate env-cond to parent */
+    const nestedCondRoot = path.join(dir, 'cond-nested-env');
+    fs.mkdirSync(path.join(nestedCondRoot, 'node_modules', 'na-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(nestedCondRoot, 'node_modules', 'nb-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(nestedCondRoot, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'na-pkg', 'package.json'), JSON.stringify({
+      name: 'na-pkg', type: 'module',
+      exports: { '.': { import: { browser: './browser.mjs', default: './default.mjs' } } },
+    }));
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'na-pkg', 'browser.mjs'), 'export const v = 11;\n');
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'na-pkg', 'default.mjs'), 'export const otherA = 1;\n');
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'nb-pkg', 'package.json'), JSON.stringify({
+      name: 'nb-pkg', type: 'module',
+      exports: { '.': { import: { browser: './browser.mjs', default: './default.mjs' } } },
+    }));
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'nb-pkg', 'browser.mjs'), 'export const otherB = 2;\n');
+    fs.writeFileSync(path.join(nestedCondRoot, 'node_modules', 'nb-pkg', 'default.mjs'), 'export const v = 55;\n');
+    fs.writeFileSync(path.join(nestedCondRoot, 'bridge.mjs'), "export * from 'na-pkg'; export * from 'nb-pkg';\n");
+    fs.writeFileSync(path.join(nestedCondRoot, 'entry.mjs'), "import { v } from './bridge.mjs'; export const val = v;\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: nestedCondRoot, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['na-pkg', 'nb-pkg'] });
+      const outDir = path.join(nestedCondRoot, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.equal(mod.val, 55, `nested import.{browser,default} external export* (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* 5. Destructuring assignment with string, regex, nested template, or postfix++ division must still trap write as TypeError */
+    for (const minify of [false, true]) {
+      const destr = await bundleAndImport83689(dir, 'cjsDestrSemiWrite', {
+        'ext-cjs.cjs': 'exports.count = 7; exports.read = () => exports.count;\n',
+        'bridge.mjs': "export { count, read } from './ext-cjs.cjs';\n",
+        'entry.mjs': "import { count, read } from './bridge.mjs';\n" +
+          "export function tryDestr() {\n" +
+          "  const errs = []; let tail, n = 4;\n" +
+          "  try { [count, tail = ';'] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { [count, tail = /;/] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { [count, tail = `${`a;b`}`] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { [count, tail = n++ / 2] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { [count, tail = n-- / 2] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  return [errs, read()];\n" +
+          "}\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./ext-cjs.cjs'] });
+      assert.deepEqual(destr.tryDestr(), [['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError'], 7], `destructuring write traps all forms (minify=${minify})`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

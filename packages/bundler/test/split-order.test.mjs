@@ -537,6 +537,64 @@ test('split order (fdfb50c follow-up): re-exported CommonJS runs in order and Co
       }, 'a.js', minify);
       assert.equal(cycNs.observed, 42, `cyclic split read of initialized CJS namespace (minify=${minify})`);
 
+      /* fccd21a follow-up #4: cyclic split read of initialized CommonJS named re-export,
+       * plus Sol/Terra R1 regressions: `__cjs_stub` alias collision, sibling entry without trailing ESM dep,
+       * and unrelated entry not evaluating another entry's throwing getter. */
+      const cycNamed = await load(`cyc-cjs-named-${minify}`, {
+        entries: ['a.mjs', 'c.mjs', 'x.cjs'],
+        files: {
+          'a.mjs': "export { v as __cjs_stub } from './x.cjs';\nimport './b.mjs';\nexport const observed = globalThis.__fdfbObserved;\n",
+          'b.mjs': "import * as a from './a.mjs';\nglobalThis.__fdfbObserved = a.__cjs_stub;\n",
+          'c.mjs': "export { v as other } from './x.cjs';\n",
+          'x.cjs': 'exports.v = 42;\n',
+        },
+      }, 'a.js', minify);
+      assert.equal(cycNamed.observed, 42, `cyclic split read of initialized CJS named re-export (minify=${minify})`);
+      const siblingOther = await load(`cyc-cjs-sibling-${minify}`, {
+        entries: ['a.mjs', 'c.mjs', 'x.cjs'],
+        files: {
+          'a.mjs': "export { v as __cjs_stub } from './x.cjs';\nimport './b.mjs';\nexport const observed = globalThis.__fdfbObserved;\n",
+          'b.mjs': "import * as a from './a.mjs';\nglobalThis.__fdfbObserved = a.__cjs_stub;\n",
+          'c.mjs': "export { v as other } from './x.cjs';\n",
+          'x.cjs': 'exports.v = 42;\n',
+        },
+      }, 'c.js', minify);
+      assert.equal(siblingOther.other, 42, `sibling entry without trailing dep keeps CJS named re-export (minify=${minify})`);
+      const lazyEntry = await load(`cyc-cjs-no-foreign-getter-${minify}`, {
+        entries: ['d.mjs', 'e.mjs', 'x.cjs'],
+        files: {
+          'd.mjs': "import './x.cjs';\nexport const ok = 1;\n",
+          'e.mjs': "export { bad } from './x.cjs';\nimport './f.mjs';\n",
+          'f.mjs': 'export const f = 1;\n',
+          'x.cjs': "exports.v = 42; Object.defineProperty(exports, 'bad', { enumerable: true, get() { throw new Error('foreign getter'); } });\n",
+        },
+      }, 'd.js', minify);
+      assert.equal(lazyEntry.ok, 1, `shared CJS stub does not evaluate another entry's throwing getter (minify=${minify})`);
+
+      /* Sol/Terra R2: entry colliding with helper chunk name `chunk-cjs-reexp-0-2.js` gets unique fileNames */
+      const colDir = path.join(root, `cyc-cjs-name-clash-${minify}`);
+      fs.mkdirSync(path.join(colDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(colDir, 'package.json'), '{"type":"module"}');
+      fs.writeFileSync(path.join(colDir, 'src', 'a.mjs'), "export { v as val } from './x.cjs';\nimport './b.mjs';\nexport const observed = globalThis.__fdfbObserved;\n");
+      fs.writeFileSync(path.join(colDir, 'src', 'b.mjs'), "import * as a from './a.mjs';\nglobalThis.__fdfbObserved = a.val;\n");
+      fs.writeFileSync(path.join(colDir, 'src', 'chunk-cjs-reexp-0-2.mjs'), 'export const collision = 99;\n');
+      fs.writeFileSync(path.join(colDir, 'src', 'x.cjs'), 'exports.v = 42;\n');
+      const colRes = bundle({
+        entries: ['src/a.mjs', 'src/chunk-cjs-reexp-0-2.mjs', 'src/x.cjs'],
+        cwd: colDir,
+        format: 'esm',
+        splitting: true,
+        treeshake: true,
+        minify,
+      });
+      const colNames = colRes.chunks.map((c) => c.fileName);
+      assert.equal(new Set(colNames).size, colNames.length, `helper chunk fileNames are unique (minify=${minify})`);
+      const colOut = path.join(colDir, 'out');
+      fs.mkdirSync(colOut, { recursive: true });
+      for (const ch of colRes.chunks) fs.writeFileSync(path.join(colOut, ch.fileName), ch.code);
+      const colMod = await import(pathToFileURL(path.join(colOut, 'chunk-cjs-reexp-0-2.js')).href);
+      assert.equal(colMod.collision, 99, `entry chunk not overwritten by CJS reexp helper chunk (minify=${minify})`);
+
       /* 766a53f follow-up: `export { default as val } from './x.cjs'` exposes `val` on split entry */
       const reexpVal = await load(`reexp-cjs-val-${minify}`, {
         entries: ['a.mjs', 'x.cjs'],
