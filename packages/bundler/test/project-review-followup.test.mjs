@@ -1059,3 +1059,74 @@ test('a file that is not known to be an ES module stays sloppy in a cjs or iife 
     }
   }
 }));
+
+test('a read inside nested template substitutions is no write, real writes beside them still are', withTmp('pulsec-bnd-followup-tmpl-write-', async (tmp) => {
+  // A read is rewritten without the write trap the bundler puts on assignments to imports.
+  const reads = {
+    'param-default-2': 'globalThis.__followup = ((a = x, { b = `${`${0, x}`, x}` } = {}) => [a, b])();',
+    'param-default-3': 'globalThis.__followup = ((a = x, { b = `${`${`${0, x}`, x}`, x}` } = {}) => [a, b])();',
+    'param-default-array-2': 'globalThis.__followup = ((a = x, [b = `${`${[0, x]}`}`] = []) => [a, b])();',
+    'param-default-object-3': 'globalThis.__followup = ((a = x, { b = `${`${`${({ k: [x] }).k}`}`}` } = {}) => [a, b])();',
+    'destructuring-default-2': 'const { b = `${`${0, x}`, x}` } = {}, [c = `${`${[x, 0]}`}`] = [];\nglobalThis.__followup = [b, c];',
+    'destructuring-default-3': 'let [{ b = `${`${`${{ x }.x}`}`}` }] = [{}];\nglobalThis.__followup = b;',
+    'declarator-1': 'const a = `${0, x}`, b = 2;\nglobalThis.__followup = [a, b];',
+    'declarator-2': 'const a = `${`${0, x}`, x}`, b = 2;\nglobalThis.__followup = [a, b];',
+    'export-declarator-2': 'export const a = `${`${0, x}`}`, b = `${{ x }.x}`;\nglobalThis.__followup = [a, b];',
+    'shorthand-in-substitution': 'const o = `${{ x }.x}${`${{ x, y: [x] }.y}`}`;\nglobalThis.__followup = o;',
+    'object-member-in-default': 'const { b = { x }.x } = {}, [c = [x][0]] = [], { d = { k: [x] }.k } = {};\nglobalThis.__followup = [b, c, d];',
+    'declarator-3': 'var a = `${`${`${0, [x][0]}`}`}`, b = { x }.x;\nglobalThis.__followup = [a, b];',
+    'concise-arrow-2': 'const f = () => `${`${0, x}`, x}`;\nglobalThis.__followup = f();',
+    'concise-arrow-3': 'const f = (y) => `${`${`${y, x}`, [x]}`}`;\nglobalThis.__followup = f(0);',
+    'tagged-and-call': 'const t = (s, ...v) => v.join("|");\nglobalThis.__followup = [t`${`${0, x}`}${x}`, String(`${`${(x)}`}`)];',
+    'in-function': 'function h(a = `${`${0, x}`}`) { const { b = `${`${`${0, x}`}`}` } = {}; return [a, b]; }\nglobalThis.__followup = h();',
+  };
+  for (const [name, body] of Object.entries(reads)) {
+    for (const [tag, clause] of IMPORT_VARIANTS) {
+      const file = path.join(tmp, `read-${name}-${tag}.mjs`);
+      fs.writeFileSync(file, `${clause}\n${body}\n`);
+      for (const format of ['esm', 'cjs', 'iife']) {
+        const code = bundle({ entry: file, format }).code;
+        assert.doesNotMatch(code, /__esmW/, `${name} ${tag} ${format}\n${code}`);
+      }
+    }
+  }
+  await assertAllSameAsEsm(tmp, reads);
+  // A name after a `,` inside a substitution is not another declarator.
+  const exported = path.join(tmp, 'read-export-declarator-2-plain.mjs');
+  for (const format of ['esm', 'cjs']) {
+    const code = bundle({ entry: exported, format }).code;
+    let ns;
+    if (format === 'esm') {
+      fs.writeFileSync(path.join(tmp, 'exported-out.mjs'), code);
+      ns = await import(path.join(tmp, 'exported-out.mjs'));
+    } else {
+      const mod = { exports: {} };
+      new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+      ns = mod.exports;
+    }
+    assert.deepEqual(Object.keys(ns).sort(), ['a', 'b'], `${format}\n${code}`);
+  }
+  // Each write throws a TypeError in an ES module, also when nested templates sit beside it.
+  const tryWrite = (stmt) => `(() => { try { ${stmt}; return "wrote"; } catch (e) { return e.constructor.name; } })()`;
+  const writes = {
+    'assign': `globalThis.__followup = [${tryWrite('x = `${`${0, x}`}`')}, \`\${\`\${0, x}\`}\`];`,
+    'postfix': `globalThis.__followup = [${tryWrite('x++, `${`${`${0, x}`}`}`')}, \`\${\`\${0, x}\`}\`];`,
+    'prefix': `globalThis.__followup = [${tryWrite('`${`${0, x}`}`, --x')}];`,
+    'compound': `globalThis.__followup = [${tryWrite('x += `${`${0, x}`}`')}];`,
+    'array-pattern': `globalThis.__followup = [${tryWrite('[x] = [`${`${0, x}`}`]')}];`,
+    'computed-key-before-target': `globalThis.__followup = [${tryWrite('({ [`${`${0, "k"}`}`]: x } = { k: 1 })')}];`,
+    'object-pattern': `globalThis.__followup = [${tryWrite('({ x } = { x: `${`${0, x}`}` })')}];`,
+    'object-pattern-renamed': `globalThis.__followup = [${tryWrite('({ a: x, b = `${`${`${0, x}`}`}` } = { a: 2 })')}];`,
+    'nested-pattern': `globalThis.__followup = [${tryWrite('[{ k: [x] }, b = `${`${0, x}`}`] = [{ k: [3] }]')}];`,
+    'for-of': `globalThis.__followup = [${tryWrite('for (x of [`${`${0, x}`}`]);')}];`,
+  };
+  for (const [name, body] of Object.entries(writes)) {
+    const file = path.join(tmp, `write-${name}-plain.mjs`);
+    fs.writeFileSync(file, `${IMPORT_VARIANTS[0][1]}\n${body}\n`);
+    for (const format of ['esm', 'cjs', 'iife']) {
+      const code = bundle({ entry: file, format }).code;
+      assert.match(code, /__esmW/, `${name} ${format}\n${code}`);
+    }
+  }
+  await assertAllSameAsEsm(tmp, writes, { variants: [IMPORT_VARIANTS[0], IMPORT_VARIANTS[1]] });
+}));

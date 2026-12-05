@@ -6135,6 +6135,10 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
   if (js[q] == ']' || js[q] == '}' || js[q] == ',') {
     uint32_t s = q;
     uint32_t dep = 0U;
+    /* For a reference inside a template substitution: the brackets left to close before the `}` that ends
+     * it. That `}` is followed by template text, not code, and no target can lie outside it. */
+    const uint32_t tmpl_rel = (ref_flags >> BND_REF_TMPL_REL_SHIFT) & BND_REF_TMPL_REL_MASK;
+    uint32_t closed_outward = 0U;
     uint32_t tmpl_stack[64];
     uint32_t tmpl_sp = 0U;
     uint8_t prev_sig = js[q];
@@ -6238,6 +6242,8 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
       if (sc == '[' || sc == '{' || sc == '(') dep++;
       else if (sc == ']' || sc == '}') {
         if (dep == 0U) {
+          if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) return false;
+          closed_outward++;
           uint32_t after = bnd_skip_ws_and_comments(js, js_len, s + 1U);
           if (after < js_len && js[after] == '=' && !(after + 1U < js_len && (js[after + 1U] == '=' || js[after + 1U] == '>'))) {
             return true;
@@ -6247,6 +6253,9 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
                                          (js[after + 2U] >= '0' && js[after + 2U] <= '9') || js[after + 2U] == '_' || js[after + 2U] == '$'))) {
             return true;
           }
+          /* In a pattern, an element is followed by `,`, its default `=` (handled above) or the end of the
+           * enclosing pattern. Anything else (`{ x }.x`, `[x][0]`, `[x]: v`) makes it an expression. */
+          if (after >= js_len || !(js[after] == ',' || js[after] == ']' || js[after] == '}')) return false;
           prev_sig = sc;
           s++;
           continue;

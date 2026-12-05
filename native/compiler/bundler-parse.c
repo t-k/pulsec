@@ -984,6 +984,10 @@ b_id_tail:
             }
           } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
             is_obj = true;
+          } else if (prev->kind == BT_TEMPLATE && prev->len >= 2U && src[prev->start + prev->len - 1U] == '{' &&
+                     src[prev->start + prev->len - 2U] == '$') {
+            /* A template substitution holds an expression: `${{ x }.x}` */
+            is_obj = true;
           }
         }
         if (brace_sp >= brace_obj_cap) {
@@ -1563,6 +1567,16 @@ static inline int32_t find_import_by_local_h(const bnd_mod_t *m, const bnd_name_
  * Parse & Strip Entry Point (thread-safe per module)
  * ------------------------------------------------------------------------- */
 
+/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
+ * substitution and a chunk starting with `}` closes one. */
+static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
+  int32_t d = 0;
+  if (src[t->start] == '}') d--;
+  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
+  return d;
+}
+
 /* Recursively collect top-level destructuring bindings from `{ a, b: c = 1, ...rest }` or `[x, y]`.
  * Marks shorthand object bindings (`{ isArray }`) with `is_shorthand = true` so Scope Hoisting
  * expands `{ isArray }` -> `{ isArray: isArray$1 }` instead of breaking the property name! */
@@ -1624,18 +1638,21 @@ static uint32_t collect_destr_bindings(
     } else {
       k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
     }
-    /* Skip optional `= default_expr` until `,` or matching close delimiter at depth 0 */
+    /* Skip optional `= default_expr` until `,` or matching close delimiter at depth 0, also outside every
+     * template substitution (`${`${0, x}`, x}`) */
     if (k <= se && b_is_p(src, &toks[k], '=')) {
       uint32_t pd = 0, bd = 0, cd = 0;
+      int32_t td = 0;
       k++;
       while (k <= se) {
-        if (pd == 0 && bd == 0 && cd == 0 && (b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], close_ch))) break;
+        if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && (b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], close_ch))) break;
         if (b_is_p(src, &toks[k], '(')) pd++;
         else if (b_is_p(src, &toks[k], ')') && pd > 0) pd--;
         else if (b_is_p(src, &toks[k], '[')) bd++;
         else if (b_is_p(src, &toks[k], ']') && bd > 0) bd--;
         else if (b_is_p(src, &toks[k], '{')) cd++;
         else if (b_is_p(src, &toks[k], '}') && cd > 0) cd--;
+        else td += bnd_tmpl_depth_delta(src, &toks[k]);
         k++;
       }
     }
@@ -1784,16 +1801,6 @@ static bool bnd_frame_add(bnd_mod_t *m, bnd_local_frame_t *cf, uint64_t h) {
   }
   cf->names[cf->count++] = h;
   return true;
-}
-
-/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
- * substitution and a chunk starting with `}` closes one. */
-static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
-  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
-  int32_t d = 0;
-  if (src[t->start] == '}') d--;
-  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
-  return d;
 }
 
 /* Skip an initializer expression starting at `pk`: returns the index of the token that ends it, or
@@ -2627,10 +2634,13 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if ((is_var || is_let || is_const) && name_t <= se) {
         /* Support comma-separated multi-declarators: `export const a = 1, b = 2;` */
         uint32_t pd = 0, bd = 0, cd = 0;
+        /* Open template substitutions: a `,` in `${0, x}` separates no declarators. */
+        int32_t td = 0;
         bool expect_name = true;
         bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
         for (uint32_t tk = name_t; tk <= se; tk++) {
-          if (pd == 0 && bd == 0 && cd == 0 && expect_name &&
+          if (toks[tk].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[tk]); continue; }
+          if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && expect_name &&
               (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
             tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, true, 0);
             expect_name = false;
@@ -2642,7 +2652,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (b_is_p(src, &toks[tk], ']')) { if (bd > 0) bd--; continue; }
           if (b_is_p(src, &toks[tk], '{')) { cd++; expect_name = false; continue; }
           if (b_is_p(src, &toks[tk], '}')) { if (cd > 0) cd--; continue; }
-          if (pd == 0 && bd == 0 && cd == 0) {
+          if (pd == 0 && bd == 0 && cd == 0 && td <= 0) {
             if (expect_name && toks[tk].kind == BT_IDENT) {
               toks[tk].flags |= BTF_DECL_NAME;
               char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
@@ -2697,10 +2707,13 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (is_fn && name_t <= se && b_is_p(src, &toks[name_t], '*')) name_t++;
       if ((is_var || is_let || is_const) && name_t <= se) {
         uint32_t pd = 0, bd = 0, cd = 0;
+        /* Open template substitutions: a `,` in `${0, x}` separates no declarators. */
+        int32_t td = 0;
         bool expect_name = true;
         bnd_decl_kind_t dkind = is_const ? BND_DECL_CONST : is_let ? BND_DECL_LET : BND_DECL_VAR;
         for (uint32_t tk = name_t; tk <= se; tk++) {
-          if (pd == 0 && bd == 0 && cd == 0 && expect_name &&
+          if (toks[tk].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[tk]); continue; }
+          if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && expect_name &&
               (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
             tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, false, 0);
             expect_name = false;
@@ -2712,7 +2725,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (b_is_p(src, &toks[tk], ']')) { if (bd > 0) bd--; continue; }
           if (b_is_p(src, &toks[tk], '{')) { cd++; expect_name = false; continue; }
           if (b_is_p(src, &toks[tk], '}')) { if (cd > 0) cd--; continue; }
-          if (pd == 0 && bd == 0 && cd == 0) {
+          if (pd == 0 && bd == 0 && cd == 0 && td <= 0) {
             if (expect_name && toks[tk].kind == BT_IDENT) {
               toks[tk].flags |= BTF_DECL_NAME;
               char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
@@ -2828,6 +2841,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     /* Open template substitutions (`${`): together with `obj_sp` this is the bracket nesting depth. */
     uint32_t tmpl_depth = 0;
     #define BND_NEST() (obj_sp + tmpl_depth)
+    /* `obj_sp` when each open substitution began, for the outermost `BND_TMPL_OPEN_CAP` of them. */
+    #define BND_TMPL_OPEN_CAP 64U
+    uint32_t tmpl_open_obj_sp[BND_TMPL_OPEN_CAP];
     /* Set by a block-bodied arrow's `=>` for the `{` that follows it. */
     bool pending_arrow_body = false;
     /* Set by the `function` handler: index of the `(` that opens the function's parameter list, and the
@@ -2995,6 +3011,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
         }
         if (toks[k].len >= 2U && src[toks[k].start + toks[k].len - 2U] == '$' && src[toks[k].start + toks[k].len - 1U] == '{') {
+          if (tmpl_depth < BND_TMPL_OPEN_CAP) tmpl_open_obj_sp[tmpl_depth] = obj_sp;
           tmpl_depth++;
         }
         continue;
@@ -3391,6 +3408,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
       /* Resolve against top-level imports or declarations (O(1) hash index!) */
       uint32_t pflags = b_ref_prev_flags(src, toks, ts, k);
+      /* Inside a template substitution: how many brackets lie between the reference and the `}` that ends
+       * the substitution. Nothing outside it can be an assignment target holding the reference. */
+      if (tmpl_depth > 0U && tmpl_depth <= BND_TMPL_OPEN_CAP && obj_sp >= tmpl_open_obj_sp[tmpl_depth - 1U]) {
+        uint32_t rel = obj_sp - tmpl_open_obj_sp[tmpl_depth - 1U];
+        if (rel < BND_REF_TMPL_REL_MASK) pflags |= (rel + 1U) << BND_REF_TMPL_REL_SHIFT;
+      }
       int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[k].start, toks[k].len, ih);
       if (imp_i >= 0) {
         uint32_t rflags = BND_REF_IS_IMPORT | (is_shorthand ? BND_REF_SHORTHAND : 0U) | pflags;
@@ -3417,6 +3440,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       bnd_u64_set_add(&m->inner_and_global_names, ih);
     }
     #undef BND_NEST
+    #undef BND_TMPL_OPEN_CAP
     if (m->parse_failed) goto oom; /* a pattern stack could not grow (`bnd_collect_pat_to_frame`) */
     fdepth = 0;
     obj_sp = 0;

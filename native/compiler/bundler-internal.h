@@ -269,6 +269,10 @@ enum {
   BND_REF_PREV_DELETE = 1U << 4, /* preceded (unwrapping parens) by `delete` */
   BND_REF_PREV_NEW    = 1U << 5, /* preceded (unwrapping parens) by `new` */
   BND_REF_PREV_LPAREN = 1U << 6, /* preceded (unwrapping parens) by `(` / `]` / `}` */
+  /* Bits 8-15: 0, or 1 + the number of brackets between a reference inside a template substitution and the
+   * `}` that ends the substitution (see `bnd_is_write_or_update_ref`). */
+  BND_REF_TMPL_REL_SHIFT = 8U,
+  BND_REF_TMPL_REL_MASK  = 0xFFU,
 };
 
 typedef struct {
