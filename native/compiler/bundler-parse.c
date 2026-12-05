@@ -421,7 +421,8 @@ static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint
       flags |= BND_REF_PREV_UPDATE;
     } else if (pt->kind == BT_IDENT && b_tok_eq(src, pt, "delete", 6U)) {
       flags |= BND_REF_PREV_DELETE;
-    } else if (pt->kind == BT_IDENT && b_tok_eq(src, pt, "new", 3U)) {
+    } else if (p == tok_idx && pt->kind == BT_IDENT && b_tok_eq(src, pt, "new", 3U)) {
+      /* Only direct `new ns.Ctor()`, NOT `new (ns.getCtor())()` where `new` applies to the call result! */
       flags |= BND_REF_PREV_NEW;
     } else if (b_is_p(src, pt, '(') || b_is_p(src, pt, ']') || b_is_p(src, pt, '}')) {
       flags |= BND_REF_PREV_LPAREN;
@@ -1845,13 +1846,26 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                * and computed destructuring keys `{[k]: x}` resolve against the full param scope!). (Sol R2 #3) */
               for (int pass = 0; pass < 2; pass++) {
                 uint32_t pd = 0, bd = 0, cd = 0;
+                uint8_t dstack_stk[128];
+                uint8_t *dstack = dstack_stk;
+                uint32_t dcap = 128U, dsp = 0;
                 uint32_t comp_key_d = 0;
                 bool in_default = false;
                 uint32_t def_depth = 0;
+                #define PUSH_DSTACK(ch) do { \
+                  if (dsp >= dcap) { \
+                    uint32_t _nc = dcap * 2U; \
+                    uint8_t *_na = (dstack == dstack_stk) ? (uint8_t *)malloc(_nc) : (uint8_t *)realloc(dstack, _nc); \
+                    if (!_na) { if (dstack != dstack_stk) free(dstack); goto oom; } \
+                    if (dstack == dstack_stk) memcpy(_na, dstack_stk, dcap); \
+                    dstack = _na; dcap = _nc; \
+                  } \
+                  dstack[dsp++] = (ch); \
+                } while (0)
                 for (uint32_t pk = k + 1U; pk < cp; pk++) {
                   uint32_t cur_d = pd + bd + cd;
-                  if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
-                  if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
+                  if (b_is_p(src, &toks[pk], '(')) { PUSH_DSTACK('('); pd++; continue; }
+                  if (b_is_p(src, &toks[pk], ')')) { if (dsp > 0) dsp--; if (pd > 0) pd--; continue; }
                   if (b_is_p(src, &toks[pk], '[')) {
                     if (!in_default && cd > 0 && comp_key_d == 0 && pk > k + 1U &&
                         (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
@@ -1859,18 +1873,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                     } else if (comp_key_d > 0) {
                       comp_key_d++;
                     }
+                    PUSH_DSTACK('[');
                     bd++;
                     continue;
                   }
                   if (b_is_p(src, &toks[pk], ']')) {
                     if (comp_key_d > 0) comp_key_d--;
                     if (in_default && cur_d == def_depth) in_default = false;
+                    if (dsp > 0) dsp--;
                     if (bd > 0) bd--;
                     continue;
                   }
-                  if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
+                  if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK('{'); cd++; continue; }
                   if (b_is_p(src, &toks[pk], '}')) {
                     if (in_default && cur_d == def_depth) in_default = false;
+                    if (dsp > 0) dsp--;
                     if (cd > 0) cd--;
                     continue;
                   }
@@ -1909,7 +1926,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                         }
                       }
                       if (!shadowed_param) {
-                        bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
+                        bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
+                        bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
                           (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
                           (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
                            b_is_p(src, &toks[pk + 1U], '=')));
@@ -1918,19 +1936,27 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                         if (imp_i >= 0) {
                           if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
                                           BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                              !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
+                              !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) {
+                            if (dstack != dstack_stk) free(dstack);
+                            goto oom;
+                          }
                         } else {
                           int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
                           if (dec_i >= 0) {
                             if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
                                             (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                                !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
+                                !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) {
+                              if (dstack != dstack_stk) free(dstack);
+                              goto oom;
+                            }
                           }
                         }
                       }
                     }
                   }
                 }
+                #undef PUSH_DSTACK
+                if (dstack != dstack_stk) free(dstack);
               }
             }
             k = cp;
@@ -2181,13 +2207,26 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             }
             for (int pass = 0; pass < 2; pass++) {
               uint32_t pd = 0, bd = 0, cd = 0;
+              uint8_t dstack_stk[128];
+              uint8_t *dstack = dstack_stk;
+              uint32_t dcap = 128U, dsp = 0;
               uint32_t comp_key_d = 0;
               bool in_default = false;
               uint32_t def_depth = 0;
+              #define PUSH_DSTACK2(ch) do { \
+                if (dsp >= dcap) { \
+                  uint32_t _nc = dcap * 2U; \
+                  uint8_t *_na = (dstack == dstack_stk) ? (uint8_t *)malloc(_nc) : (uint8_t *)realloc(dstack, _nc); \
+                  if (!_na) { if (dstack != dstack_stk) free(dstack); goto oom; } \
+                  if (dstack == dstack_stk) memcpy(_na, dstack_stk, dcap); \
+                  dstack = _na; dcap = _nc; \
+                } \
+                dstack[dsp++] = (ch); \
+              } while (0)
               for (uint32_t pk = j + 1U; pk < cp; pk++) {
                 uint32_t cur_d = pd + bd + cd;
-                if (b_is_p(src, &toks[pk], '(')) { pd++; continue; }
-                if (b_is_p(src, &toks[pk], ')')) { if (pd > 0) pd--; continue; }
+                if (b_is_p(src, &toks[pk], '(')) { PUSH_DSTACK2('('); pd++; continue; }
+                if (b_is_p(src, &toks[pk], ')')) { if (dsp > 0) dsp--; if (pd > 0) pd--; continue; }
                 if (b_is_p(src, &toks[pk], '[')) {
                   if (!in_default && cd > 0 && comp_key_d == 0 && pk > j + 1U &&
                       (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
@@ -2195,18 +2234,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                   } else if (comp_key_d > 0) {
                     comp_key_d++;
                   }
+                  PUSH_DSTACK2('[');
                   bd++;
                   continue;
                 }
                 if (b_is_p(src, &toks[pk], ']')) {
                   if (comp_key_d > 0) comp_key_d--;
                   if (in_default && cur_d == def_depth) in_default = false;
+                  if (dsp > 0) dsp--;
                   if (bd > 0) bd--;
                   continue;
                 }
-                if (b_is_p(src, &toks[pk], '{')) { cd++; continue; }
+                if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK2('{'); cd++; continue; }
                 if (b_is_p(src, &toks[pk], '}')) {
                   if (in_default && cur_d == def_depth) in_default = false;
+                  if (dsp > 0) dsp--;
                   if (cd > 0) cd--;
                   continue;
                 }
@@ -2245,7 +2287,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                       }
                     }
                     if (!shadowed_param) {
-                      bool is_sh = (in_default && cd > 0 && pk > 0 && pk + 1U < cp &&
+                      bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
+                      bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
                         (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
                         (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
                          b_is_p(src, &toks[pk + 1U], '=')));
@@ -2254,19 +2297,27 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                       if (imp_i >= 0) {
                         if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
                                         BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                            !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) goto oom;
+                            !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) {
+                          if (dstack != dstack_stk) free(dstack);
+                          goto oom;
+                        }
                       } else {
                         int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
                         if (dec_i >= 0) {
                           if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
                                           (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                              !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
+                              !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) {
+                            if (dstack != dstack_stk) free(dstack);
+                            goto oom;
+                          }
                         }
                       }
                     }
                   }
                 }
               }
+              #undef PUSH_DSTACK2
+              if (dstack != dstack_stk) free(dstack);
             }
           }
           if (cp <= te) k = cp;
