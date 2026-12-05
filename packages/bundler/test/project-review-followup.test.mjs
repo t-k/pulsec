@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { createRequire, SourceMap } from 'node:module';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const { bundle } = require('../src/index.cjs');
@@ -1230,4 +1231,252 @@ test('a statement does not end inside a template substitution that starts a line
     'var-after': 'const s = `${\nnew class { v = x }().v\n}`\nvar t = 1\nglobalThis.__followup = [s, t];',
   };
   await assertAllSameAsEsm(tmp, cases);
+}));
+
+// ---- Review 4 of the follow-up: link check, statement bounds, strict wrapper scope, import(), `this` ----
+
+// Runs `entry` unbundled in Node (an ES module through `import`, CommonJS through `require`) and bundled in
+// every format, and compares what each run leaves in `globalThis.__followup`, awaited.
+async function assertEntrySameAsNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], minifies = [false, true], label = entry } = {}) {
+  delete globalThis.__followup;
+  if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
+  else await import(path.join(tmp, entry));
+  const expected = await globalThis.__followup;
+  delete globalThis.__followup;
+  assert.notEqual(expected, undefined, `${label}: the unbundled module must set a value`);
+  const out = path.join(tmp, 'out');
+  fs.mkdirSync(out, { recursive: true });
+  const failures = [];
+  for (const format of formats) {
+    for (const minify of minifies) {
+      let code = '';
+      try {
+        code = bundle({ entry: path.join(tmp, entry), format, minify, globalName: format === 'iife' ? 'Lib' : undefined }).code;
+        assert.deepEqual(await runBundle(code, format, out), expected);
+      } catch (err) {
+        failures.push(`${label} ${format} minify=${minify}: ${String(err.message ?? err).split('\n')[0]}\n  bundle: ${code}`);
+      }
+    }
+  }
+  assert.equal(failures.length, 0, `\n${failures.join('\n')}`);
+}
+
+test('an export bound at any destructuring depth links, a name that no pattern binds still fails', withTmp('pulsec-bnd-followup-deep-export-', async (tmp) => {
+  const shapes = {
+    array: (d, inner) => `${'['.repeat(d)}${inner}${']'.repeat(d)}`,
+    object: (d, inner) => `${'{ a: '.repeat(d)}${inner}${' }'.repeat(d)}`,
+    mixed: (d, inner) => `${'[{ a: '.repeat(d)}${inner}${' }]'.repeat(d)}`,
+  };
+  for (const [shape, wrap] of Object.entries(shapes)) {
+    for (const depth of [31, 32, 33, 64, 500]) {
+      const name = `${shape}-${depth}`;
+      writeFiles(tmp, {
+        [`dep-${name}.mjs`]: `export const ${wrap(depth, 'x')} = ${wrap(depth, '8')};\nexport let ${wrap(depth, 'w = 3')} = ${wrap(depth, 'undefined')};\n`,
+        [`used-${name}.mjs`]: `import { x, w } from "./dep-${name}.mjs";\nglobalThis.__followup = [42, x, w];\n`,
+        [`unused-${name}.mjs`]: `import { x } from "./dep-${name}.mjs";\nglobalThis.__followup = 42;\n`,
+        [`missing-${name}.mjs`]: `import { y } from "./dep-${name}.mjs";\nglobalThis.__followup = [y];\n`,
+      });
+      await assertEntrySameAsNode(tmp, `used-${name}.mjs`, { minifies: [false] });
+      await assertEntrySameAsNode(tmp, `unused-${name}.mjs`, { minifies: [false] });
+      assertBuildFails(tmp, `missing-${name}.mjs`, /does not provide an export named 'y'/);
+    }
+  }
+}));
+
+test('top-level await in the body of a braceless `if`, `else`, loop or label fails a cjs or iife build', withTmp('pulsec-bnd-followup-tla-body-', async (tmp) => {
+  const tla = {
+    'review-else': 'export {}; if(false) 0; else globalThis.v=await(1);\n',
+    'else-unary': 'if (false) 0; else await +1;\n',
+    'else-if': 'if (false) 0; else if (true) globalThis.v = await(1); else 0;\n',
+    'else-on-new-line': 'if (false) 0\nelse globalThis.v = await(1)\n',
+    'if-braceless': 'if (true) globalThis.v = await(1);\n',
+    'if-braceless-then-else': 'if (true) globalThis.v = await(1); else 0;\n',
+    'nested-if': 'if (true) if (false) 0; else globalThis.v = await(1);\n',
+    'do-while': 'do globalThis.v = await(1); while (false);\n',
+    'do-while-condition': 'do 0; while (await(0));\n',
+    'for-braceless': 'for (let i = 0; i < 1; i++) globalThis.v = await(i);\n',
+    'while-braceless': 'while (!globalThis.v) globalThis.v = await(1);\n',
+    'label': 'lbl: globalThis.v = await(1);\n',
+    'label-loop': 'lbl: for (;;) { globalThis.v = await(1); break lbl; }\n',
+    'try-finally': 'try { 0; } finally { globalThis.v = await(1); }\n',
+    'try-catch-finally': 'try { 0; } catch { 0; } finally { globalThis.v = await(1); }\n',
+    'else-block': 'if (false) { 0; } else { globalThis.v = await(1); }\n',
+    'else-after-block': 'if (false) { 0; }\nelse globalThis.v = await(1);\n',
+  };
+  for (const [name, source] of Object.entries(tla)) {
+    writeFiles(tmp, { [`tla-${name}.mjs`]: source, [`via-${name}.mjs`]: `import "./tla-${name}.mjs";\nglobalThis.__followup = 1;\n` });
+    assert.equal(await runBundle(bundle({ entry: path.join(tmp, `via-${name}.mjs`), format: 'esm' }).code, 'esm', tmp), 1, name);
+    for (const format of ['cjs', 'iife']) {
+      for (const entry of [`tla-${name}.mjs`, `via-${name}.mjs`]) {
+        for (const minify of [false, true]) {
+          assert.throws(
+            () => bundle({ entry: path.join(tmp, entry), format, minify }),
+            new RegExp(`^Error: Top-level await in '[^']*tla-${name}\\.mjs' is not supported with output format '${format}'$`),
+            `${entry} ${format} minify=${minify}`,
+          );
+        }
+      }
+    }
+  }
+  // The same statements without `await` keep working in every format.
+  await assertAllSameAsEsm(tmp, {
+    'braceless-else': 'let r = [];\nif (false) r.push(0); else r.push(x);\nif (x) r.push(1); else if (r) r.push(2); else r.push(3);\nglobalThis.__followup = r;',
+    'braceless-loops': 'let r = [];\nlet i = 0;\ndo r.push(i++); while (i < x + 1)\nfor (const k of [x]) r.push(k);\nlbl: for (;;) { r.push(x); break lbl; }\nwhile (i < 3) i++;\nglobalThis.__followup = [r, i];',
+    'else-on-new-line': 'let r = 0\nif (!x) r = 1\nelse r = 2\nconst after = r + x\nglobalThis.__followup = after;',
+    'nested-braceless': 'let r = 0;\nif (x) if (!x) r = 1; else r = 2; else r = 3;\nglobalThis.__followup = r;',
+  });
+}));
+
+test('`arguments` beside a private name or property of the same spelling does not hide top-level await', withTmp('pulsec-bnd-followup-tla-private-', async (tmp) => {
+  const tla = {
+    'review': 'export const z=[await(1), class { #arguments; #argumentz; }];\n',
+    'private-method': 'export const z=[class { #arguments() { return 1; } static f(o) { return o.#arguments(); } }, await(1), typeof arguments];\n',
+    'key-and-member': 'export const z=[{ arguments: 1, argumentz: 2 }.arguments, globalThis.arguments, await(1), typeof arguments];\n',
+    'candidate-taken': 'const $00000000 = 1;\nexport const z=[$00000000, await(1), typeof arguments];\n',
+  };
+  for (const [name, source] of Object.entries(tla)) {
+    writeFiles(tmp, { [`tla-${name}.mjs`]: source, [`via-${name}.mjs`]: `import "./tla-${name}.mjs";\nglobalThis.__followup = 1;\n` });
+    await import(path.join(tmp, `tla-${name}.mjs`));
+    assert.equal(await runBundle(bundle({ entry: path.join(tmp, `via-${name}.mjs`), format: 'esm' }).code, 'esm', tmp), 1, name);
+    for (const format of ['cjs', 'iife']) {
+      assert.throws(
+        () => bundle({ entry: path.join(tmp, `via-${name}.mjs`), format }),
+        new RegExp(`^Error: Top-level await in '[^']*tla-${name}\\.mjs' is not supported with output format '${format}'$`),
+        `${name} ${format}`,
+      );
+    }
+  }
+}));
+
+test('a lazily loaded ES module reads the bindings of eagerly run ES modules beside CommonJS code', withTmp('pulsec-bnd-followup-lazy-eager-', async (tmp) => {
+  writeFiles(tmp, {
+    's.cjs': 'exports.s = 1;\n',
+    'd.mjs': 'export const v = 5;\nexport function f() { return v + 1; }\nexport class K { static k = 7; }\n',
+    'l.mjs': 'import { v, f, K } from "./d.mjs";\nexport const lv = [v, f(), K.k];\n',
+    'l-ns.mjs': 'import * as d from "./d.mjs";\nexport const lv = [d.v, d.f(), Object.keys(d)];\n',
+    'l-nested.mjs': 'export const lv = import("./l.mjs").then((m) => m.lv);\n',
+    'review.mjs': 'import "./s.cjs";\nimport { v } from "./d.mjs";\nglobalThis.__followup = import("./l.mjs").then((m) => [v, m.lv]);\n',
+    'review-ns.mjs': 'import "./s.cjs";\nimport * as d from "./d.mjs";\nglobalThis.__followup = import("./l-ns.mjs").then((m) => [d.v, m.lv]);\n',
+    'nested.mjs': 'import "./s.cjs";\nimport { v } from "./d.mjs";\nglobalThis.__followup = import("./l-nested.mjs").then(async (m) => [v, await m.lv]);\n',
+    'static-and-lazy.mjs': 'import "./s.cjs";\nimport { lv } from "./l.mjs";\nglobalThis.__followup = import("./l.mjs").then((m) => [lv, m.lv === lv]);\n',
+    'cjs-requires-esm.mjs': 'import "./req.cjs";\nimport { v } from "./d.mjs";\nglobalThis.__followup = import("./l.mjs").then((m) => [v, m.lv, globalThis.__req]);\n',
+    'req.cjs': 'globalThis.__req = require("./d.mjs").v;\n',
+  });
+  for (const entry of ['review.mjs', 'review-ns.mjs', 'nested.mjs', 'static-and-lazy.mjs', 'cjs-requires-esm.mjs']) {
+    await assertEntrySameAsNode(tmp, entry);
+  }
+  delete globalThis.__req;
+}));
+
+test('`import()` in CommonJS or ES module code reaches its target, whatever the code calls `Promise`', withTmp('pulsec-bnd-followup-dyn-', async (tmp) => {
+  writeFiles(tmp, {
+    'dep.mjs': 'export const v = 5;\n',
+    'lazy.mjs': 'export const w = 6;\n',
+    'review.cjs': 'const d = require("./dep.mjs");\nglobalThis.__followup = import("./dep.mjs").then((m) => [m.v, d.v]);\n',
+    'review-promise.cjs': 'const Promise = 42;\nglobalThis.__followup = import("./dep.mjs").then((m) => [m.v, Promise]);\n',
+    'lazy-only.cjs': 'globalThis.__followup = import("./lazy.mjs").then((m) => m.w);\n',
+    'nested-promise.cjs': 'function load() { const Promise = 1, Object = 2, Symbol = 3; return [import("./lazy.mjs"), Promise, Object, Symbol]; }\nconst [p, ...rest] = load();\nglobalThis.__followup = p.then((m) => [m.w, rest]);\n',
+    'esm-nested-promise.mjs': 'function load() { const Promise = 1; return [import("./lazy.mjs"), Promise]; }\nconst [p, q] = load();\nglobalThis.__followup = p.then((m) => [m.w, q]);\n',
+    'esm-top-promise.mjs': 'const Promise = 7;\nglobalThis.__followup = import("./lazy.mjs").then((m) => [m.w, Promise]);\n',
+    'esm-with-cjs.mjs': 'import "./side.cjs";\nimport { v } from "./dep.mjs";\nglobalThis.__followup = globalThis.__side.then((m) => [m.v, v]);\n',
+    'side.cjs': 'globalThis.__side = import("./dep.mjs");\n',
+  });
+  for (const entry of ['review.cjs', 'review-promise.cjs', 'lazy-only.cjs', 'nested-promise.cjs', 'esm-nested-promise.mjs', 'esm-top-promise.mjs', 'esm-with-cjs.mjs']) {
+    await assertEntrySameAsNode(tmp, entry);
+  }
+  delete globalThis.__side;
+}));
+
+// Runs a cjs or iife bundle in a fresh context that has no globals of the host, like a browser script would.
+function runInEmptyContext(code) {
+  const ctx = vm.createContext({});
+  const mod = { exports: {} };
+  vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
+  // A plain copy: arrays of the other context fail a strict deep comparison by prototype alone.
+  return Promise.resolve(ctx.__followup).then((v) => JSON.parse(JSON.stringify(v)));
+}
+
+test('ES module code has no `arguments` at its top level in any format, CommonJS code keeps its own', withTmp('pulsec-bnd-followup-args-', async (tmp) => {
+  const esmProbe = '[typeof arguments, (() => typeof arguments)(), (function () { return typeof arguments; })(), `${typeof arguments}`, (() => { try { return arguments.length; } catch (e) { return e.constructor.name; } })()]';
+  const esmWant = ['undefined', 'undefined', 'object', 'undefined', 'ReferenceError'];
+  writeFiles(tmp, {
+    'review.mjs': 'export const seen = typeof arguments;\nglobalThis.__followup = seen;\n',
+    'esm.mjs': `export const probe = ${esmProbe};\nglobalThis.__followup = probe;\n`,
+    'dep.mjs': `export const probe = ${esmProbe};\n`,
+    // Only its kind: Node's wrapper passes five arguments, the bundle's CommonJS wrapper two (known).
+    'sloppy.cjs': 'module.exports = [typeof arguments, typeof arguments.length];\n',
+    'lazy.mjs': `export const probe = ${esmProbe};\n`,
+    'mixed.mjs': `import sloppy from "./sloppy.cjs";\nimport { probe as dep } from "./dep.mjs";\nglobalThis.__followup = import("./lazy.mjs").then((m) => [sloppy, dep, m.probe, ${esmProbe}]);\n`,
+  });
+  const expected = {
+    'review.mjs': 'undefined',
+    'esm.mjs': esmWant,
+    'mixed.mjs': [['object', 'number'], esmWant, esmWant, esmWant],
+  };
+  for (const [entry, want] of Object.entries(expected)) {
+    for (const format of ['cjs', 'iife']) {
+      for (const minify of [false, true]) {
+        const code = bundle({ entry: path.join(tmp, entry), format, minify, globalName: format === 'iife' ? 'Lib' : undefined }).code;
+        assert.deepEqual(await runInEmptyContext(code), want, `${entry} ${format} minify=${minify}\n${code}`);
+      }
+    }
+    await assertEntrySameAsNode(tmp, entry);
+  }
+}));
+
+test('a function declared in a `case` after a conditional, or after `async` and a line break, is a local', withTmp('pulsec-bnd-followup-case-', async (tmp) => {
+  await assertAllSameAsEsm(tmp, {
+    'review-case': 'function f() { switch (1) { case false ? 0 : 1: function x() { return 7; } return x(); } }\nglobalThis.__followup = [f(), x];',
+    'case-nested-conditional': 'function f() { switch (2) { case true ? (false ? 0 : 2) : 1: function x() { return 7; } return x(); } }\nglobalThis.__followup = [f(), x];',
+    'case-two-conditionals': 'function f() { switch (3) { case 0 ? 1 : 2: case 1 ? 3 : 4: function x() { return 7; } return x(); } }\nglobalThis.__followup = [f(), x];',
+    'case-object-value': 'function f() { switch (1) { case { a: 0 ? 2 : 1 }.a: function x() { return 7; } return x(); } }\nglobalThis.__followup = [f(), x];',
+    'conditional-arm-function': 'function f(c) { return c ? function x() { return 7; } : x; }\nglobalThis.__followup = [f(true)(), f(false)];',
+    'review-async': 'function f(async) { let q; q = async\nfunction x() { return 7; } return x(); }\nglobalThis.__followup = [f(), x];',
+    'async-block': 'function f() { let async = 1, q; { q = async\nfunction x() { return 7; } return x() + q; } }\nglobalThis.__followup = [f(), x];',
+    'async-function-expression': 'const g = async function x() { return 7; };\nglobalThis.__followup = g().then((n) => [n, x]);',
+  });
+}));
+
+test('a namespace call keeps its receiver when a `/` follows `++`/`--` or Unicode whitespace stands before `this`', withTmp('pulsec-bnd-followup-ns-this2-', async (tmp) => {
+  writeFiles(tmp, {
+    'm.mjs': [
+      'export const v = 3;',
+      'export function f() { let n = 12; return n++ / this.v / 2; }',
+      'export function g() { return 0+ this.v; }',
+      'export function h() { let n = 6; return n-- /this.v; }',
+      'export function k() { return　this.v; }',
+      'export function p() { return [this].length +﻿this.v; }',
+      'export function q() { let n = 1; return n++ / 2; }',
+      '',
+    ].join('\n'),
+  });
+  await assertAllSameAsEsm(tmp, {
+    'calls': 'import * as ns from "./m.mjs";\nconst t = (fn) => { try { return fn(); } catch (e) { return e.constructor.name; } };\nglobalThis.__followup = [t(() => ns.f()), t(() => ns.g()), t(() => ns.h()), t(() => ns.k()), t(() => ns.p()), t(() => ns.q())];',
+  }, { variants: [['ns', '']] });
+}));
+
+test('lines after a multi-line `import()` keep their place in the source map', withTmp('pulsec-bnd-followup-sm-dyn-', async (tmp) => {
+  writeFiles(tmp, {
+    'dep.mjs': 'export const v = 5;\n',
+    'review.cjs': 'const p=import(\n "./dep.mjs"\n);\nmodule.exports=p;\n',
+    'esm.mjs': 'const p = import(\n  "./dep.mjs"\n).then((m) => m.v);\nglobalThis.marker = p;\n',
+    'crlf.cjs': 'const p = import(\r\n  "./dep.mjs"\r\n);\r\nmodule.exports = p;\r\n',
+    'two.mjs': 'const a = import(\n"./dep.mjs"\n), b = import(\n\n"./dep.mjs"\n);\nglobalThis.marker = [a, b];\n',
+  });
+  const cases = [['review.cjs', 'module.exports=p', 3], ['esm.mjs', 'globalThis.marker', 3], ['crlf.cjs', 'module.exports = p', 3], ['two.mjs', 'globalThis.marker', 6]];
+  for (const [entry, needle, line] of cases) {
+    for (const format of ['esm', 'cjs', 'iife']) {
+      const r = bundle({ entry: path.join(tmp, entry), format, sourcemap: true });
+      const code = r.chunks[0].code;
+      const sm = new SourceMap(JSON.parse(r.chunks[0].map));
+      const idx = code.indexOf(needle);
+      assert.ok(idx >= 0, `${entry} ${format}: ${needle} not found\n${code}`);
+      const before = code.slice(0, idx);
+      const genLine = before.split(/\r\n|\r|\n/).length - 1;
+      const genCol = idx - Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) - 1;
+      const e = sm.findEntry(genLine, genCol);
+      assert.equal(e.originalLine, line, `${entry} ${format}: ${JSON.stringify(e)}\n${code}`);
+      assert.ok(String(e.originalSource).endsWith(entry), `${entry} ${format}: ${e.originalSource}`);
+    }
+  }
 }));

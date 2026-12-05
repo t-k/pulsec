@@ -327,6 +327,7 @@ typedef struct {
   bool eval_live;          /* module evaluation required (Stage 3) */
   bool any_live;           /* at least one stmt or eval is live */
   bool parse_failed;
+  bool exports_incomplete; /* an export may be missing from `exports` (out of memory): no name is provably absent */
   char *parse_error;
 
   /* Original-order static/dynamic/require module requests (Astra Must Fix #2) */

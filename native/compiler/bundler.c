@@ -2493,8 +2493,8 @@ static int bnd_export_is_provably_missing(const bnd_graph_t *g, uint32_t mod_id,
   while (qh < qt && result == 1) {
     res_node_t cur = q[qh++];
     const bnd_mod_t *m = &g->mods[cur.mod_id];
-    if (m->is_cjs || m->is_json || m->parse_failed || !m->js || m->has_int_cjs_star || m->has_ext_star ||
-        !bnd_mod_is_known_esm(m)) {
+    if (m->is_cjs || m->is_json || m->parse_failed || m->exports_incomplete || !m->js || m->has_int_cjs_star ||
+        m->has_ext_star || !bnd_mod_is_known_esm(m)) {
       result = 0;
       break;
     }
@@ -3114,7 +3114,8 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       continue;
     }
     if (c == '/') {
-      if (prev_non_ws == ')' || prev_non_ws == '}') return true;
+      /* After `++`/`--` a `/` divides (`n++ / 2`) or starts a regular expression (`++ /a/.lastIndex`). */
+      if (prev_non_ws == ')' || prev_non_ws == '}' || prev_non_ws == 'I') return true;
       if (!prev_can_div) {
         cur = bnd_skip_regex_literal(m->js, e, cur);
         prev_non_ws = '"';
@@ -3160,6 +3161,14 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       prev_non_ws = '}';
       prev_can_div = false;
       cur++; continue;
+    }
+    /* Non-ASCII code is Unicode whitespace (`0+\u00a0this`) or part of a name: not worth telling apart. */
+    if (c >= 0x80U || c == '\\') return true;
+    if ((c == '+' || c == '-') && cur + 1U < e && m->js[cur + 1U] == c) {
+      prev_non_ws = 'I';
+      prev_can_div = false;
+      cur += 2U;
+      continue;
     }
     if (bnd_is_id_start_byte(c)) {
       uint32_t ws = cur;
@@ -5340,6 +5349,7 @@ typedef struct {
   const char *val_helper_name;
   const char *write_trap_name;
   const int32_t *stub_of_mod;
+  bool esm_in_function;          /* cjs/iife: ES module code runs inside a function that has `arguments` */
 } emit_ctx_t;
 
 static void bnd_pick_hfn_name(const bnd_mod_t *m, uint32_t di, char *out, size_t out_cap) {
@@ -6566,6 +6576,29 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
   }
 }
 
+/* The call that replaces `import(...)` of module `target` when it is bundled: `__import_m<target>()`, a helper
+ * that the chunk defines outside user code, so a local `Promise` cannot change it and code on either side of
+ * the strict function reaches it. With `keep_breaks`, line breaks of the replaced span `js[s, e)` follow the
+ * call, so that every later line keeps its number (CommonJS code, whose lines map one to one; ES module code
+ * maps its lines through the patches instead). Returns NULL when out of memory; the caller frees the result. */
+static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, int32_t target, bool keep_breaks) {
+  size_t breaks = 0;
+  for (uint32_t i = s; keep_breaks && i < e; i++) {
+    if (js[i] == '\n' || js[i] == '\r') breaks++;
+  }
+  size_t cap = 48U + breaks;
+  char *out = (char *)malloc(cap);
+  if (!out) return NULL;
+  int l = snprintf(out, cap, "__import_m%d()", target);
+  if (l < 0 || (size_t)l >= cap) { free(out); return NULL; }
+  size_t o = (size_t)l;
+  for (uint32_t i = s; keep_breaks && i < e; i++) {
+    if (js[i] == '\n' || js[i] == '\r') out[o++] = (char)js[i];
+  }
+  out[o] = '\0';
+  return out;
+}
+
 static void emit_module_worker(void *vctx, uint32_t mid) {
   emit_ctx_t *ectx = (emit_ctx_t *)vctx;
   bnd_graph_t *g = ectx->g;
@@ -6615,15 +6648,13 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           continue;
         }
         const size_t dyn_cap = strlen(chunk_name) + 64U;
-        char *dyn = (char *)malloc(dyn_cap);
+        char *dyn = dyn_fmt ? (char *)malloc(dyn_cap) : bnd_dyn_import_call(m->js, rep_start, rep_end, rq->target_mod, true);
         if (!dyn) {
           m->emitted.oom = true;
           continue;
         }
-        const int dlen = dyn_fmt
-          ? snprintf(dyn, dyn_cap, dyn_fmt, chunk_name)
-          : snprintf(dyn, dyn_cap, "Promise.resolve().then(() => __load_m%d())", rq->target_mod);
-        if (dlen > 0 && (size_t)dlen < dyn_cap) {
+        const int dlen = dyn_fmt ? snprintf(dyn, dyn_cap, dyn_fmt, chunk_name) : (int)strlen(dyn);
+        if (dlen > 0 && (size_t)dlen < (dyn_fmt ? dyn_cap : (size_t)dlen + 1U)) {
           if (rep_start > cursor) tmt_min_buf_append(&m->emitted, m->js + cursor, rep_start - cursor);
           tmt_min_buf_append(&m->emitted, (const uint8_t *)dyn, (size_t)dlen);
           cursor = rep_end;
@@ -7049,23 +7080,25 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
       }
     } else if (!ectx->splitting) {
-      char *q = (char *)malloc(64U);
+      char *q = bnd_dyn_import_call(m->js, rq->start, rq->end, rq->target_mod, false);
       if (!q) {
         m->emitted.oom = true;
       } else {
-        snprintf(q, 64U, "Promise.resolve().then(() => __load_m%d())", rq->target_mod);
         temp_strs[tcount++] = q;
         patches[pcount++] = (patch_t){ rq->start, rq->end, q, false, 0 };
       }
     }
   }
 
-  /* 3b. Top-level `arguments` isolation inside generator-wrapped lazy/promoted ESM modules (Sol R2 #4, R3 #5):
+  /* 3b. Top-level `arguments` isolation inside generator-wrapped lazy/promoted ESM modules (Sol R2 #4, R3 #5), and
+   *     in every ES module of a cjs or iife bundle, whose code runs inside a function (the strict function, the
+   *     iife, or Node's CommonJS wrapper):
    *     Inside `function*()`, bare `arguments` resolves to the wrapper's Arguments object instead of being
    *     undeclared (`typeof arguments === "undefined"`, direct read throws `ReferenceError`).
    *     Rewrite bare top-level (outside inner `function` & object/class method bodies) `arguments` identifiers
    *     to `__esm_no_arguments`, while skipping regex literals and descending into template `${...}` expressions. */
-  if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[mid] && !m->is_cjs && m->js && m->js_len >= 9U &&
+  if (!ectx->splitting && ectx->lazy_mods && !m->is_cjs && m->js && m->js_len >= 9U &&
+      (ectx->lazy_mods[mid] || (ectx->esm_in_function && bnd_mod_is_known_esm(m))) &&
       strstr((const char *)m->js, "arguments") != NULL) {
     uint32_t fn_braces[64];
     uint32_t fn_depth = 0;
@@ -9905,7 +9938,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     out->error_message = bnd_strdup("Out of memory during emit preparation");
     return false;
   }
-  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod };
+  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod,
+                      opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE };
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
 
@@ -10133,6 +10167,22 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       } \
     } while (0)
     SM_SYNC_LINES(-1, 0);
+    /* With the strict function, the registrations of lazily loaded ES modules go inside it, where the eager ES
+     * module code declares what they read (`v` of a module that is also imported statically). CommonJS code stays
+     * outside to keep its own mode. They are written here while the lazy section runs, with their source map lines,
+     * and moved in once the strict function is open. */
+    tmt_min_buf_t lazy_esm_buf;
+    tmt_min_buf_init(&lazy_esm_buf);
+    sm_line_map_t *lazy_esm_sm = NULL;
+    uint32_t lazy_esm_sm_count = 0, lazy_esm_sm_cap = 0;
+    size_t lazy_esm_cursor = 0;
+    #define LAZY_ESM_SWAP() do { \
+      tmt_min_buf_t _tb = buf; buf = lazy_esm_buf; lazy_esm_buf = _tb; \
+      sm_line_map_t *_tl = sm_lines; sm_lines = lazy_esm_sm; lazy_esm_sm = _tl; \
+      uint32_t _tc = sm_line_count; sm_line_count = lazy_esm_sm_count; lazy_esm_sm_count = _tc; \
+      _tc = sm_line_cap; sm_line_cap = lazy_esm_sm_cap; lazy_esm_sm_cap = _tc; \
+      size_t _tcur = sm_cursor; sm_cursor = lazy_esm_cursor; lazy_esm_cursor = _tcur; \
+    } while (0)
 
     uint8_t *stub_ns_imported = NULL;
     /* Dedicated eager-CJS stub chunk: executes shared CJS in exact importer source order
@@ -11000,6 +11050,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           uint32_t lm = cp->mods[i];
           if (!lazy_mods[lm]) continue;
           bnd_mod_t *m = &g.mods[lm];
+          const bool to_strict_fn = wrap_esm_strict && !m->is_cjs;
+          if (to_strict_fn) LAZY_ESM_SWAP();
           if (eager_eval_mods[lm]) {
             for (uint32_t di = 0; di < m->decl_count; di++) {
               if (m->decls[di].hoist_to_chunk_top && m->decls[di].canonical_name) {
@@ -11219,6 +11271,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             eager_eval_mods[lm] ? ", 1" : "", lm, lm, lm);
           if (mfl > 0 && (size_t)mfl < sizeof(mftr)) tmt_min_buf_append(&buf, (const uint8_t *)mftr, (size_t)mfl);
           SM_SYNC_LINES(-1, 0);
+          if (to_strict_fn) LAZY_ESM_SWAP();
         }
         /* Register a single virtual root (`g.mod_count`) whose dependency list preserves exact static import
          * order from chunk entries, so `await __esmR.eval(root)` runs ECMA-262 Tarjan DFS, sync-throw short-circuit,
@@ -11348,6 +11401,32 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     cjs_action_t *cjs_acts = NULL;
     uint32_t cjs_act_cnt = 0U, cjs_act_cap = 0U;
     uint8_t *cjs_req_ns = NULL;
+    /* `import()` of a bundled module calls `__import_mK()` (see `bnd_dyn_import_call`). With the strict function,
+     * CommonJS code outside it must reach the helper too: the name is declared outside and set at the start of
+     * the strict function, where every `__load_mK` is in scope. */
+    uint8_t *dyn_import_targets = NULL;
+    if (!splitting) {
+      dyn_import_targets = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
+      if (!dyn_import_targets) {
+        buf.oom = true;
+      } else {
+        for (uint32_t i = 0; i < cp->mod_count; i++) {
+          const bnd_mod_t *dm = &g.mods[cp->mods[i]];
+          for (uint32_t r = 0; r < dm->req_count; r++) {
+            const bnd_req_t *rq = &dm->reqs[r];
+            if (rq->kind != BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0 || dyn_import_targets[rq->target_mod]) continue;
+            dyn_import_targets[rq->target_mod] = 1U;
+            char il[160];
+            int ill = wrap_esm_strict
+              ? snprintf(il, sizeof(il), "var __import_m%d;\n", rq->target_mod)
+              : snprintf(il, sizeof(il), "function __import_m%d() { return Promise.resolve().then(() => __load_m%d()); }\n",
+                         rq->target_mod, rq->target_mod);
+            if (ill > 0 && (size_t)ill < sizeof(il)) tmt_min_buf_append(&buf, (const uint8_t *)il, (size_t)ill);
+          }
+        }
+      }
+      SM_SYNC_LINES(-1, 0);
+    }
     if (wrap_esm_strict) {
       /* Pre-declare `var __get_ns_mK;` outside the strict IIFE for any non-CJS module `require()`d by a hoisted CJS wrapper */
       cjs_req_ns = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
@@ -11408,6 +11487,38 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
       if (esm_strict_directive) buf_cstr(&buf, "\"use strict\";\n");
       esm_strict_open = true;
+      for (uint32_t t = 0; dyn_import_targets && t < g.mod_count; t++) {
+        if (!dyn_import_targets[t]) continue;
+        char il[160];
+        int ill = snprintf(il, sizeof(il), "__import_m%u = () => Promise.resolve().then(() => __load_m%u());\n", t, t);
+        if (ill > 0 && (size_t)ill < sizeof(il)) tmt_min_buf_append(&buf, (const uint8_t *)il, (size_t)ill);
+      }
+      SM_SYNC_LINES(-1, 0);
+      if (lazy_esm_buf.oom) buf.oom = true;
+      if (lazy_esm_buf.len > 0U) {
+        tmt_min_buf_append(&buf, lazy_esm_buf.data, lazy_esm_buf.len);
+        if (want_sm && !sm_oom && lazy_esm_sm_count > 0U) {
+          if (sm_line_count > UINT32_MAX - lazy_esm_sm_count) {
+            sm_oom = true;
+          } else {
+            uint32_t need = sm_line_count + lazy_esm_sm_count;
+            if (need > sm_line_cap) {
+              sm_line_map_t *na = (sm_line_map_t *)realloc(sm_lines, (size_t)need * sizeof(sm_line_map_t));
+              if (na) { sm_lines = na; sm_line_cap = need; } else { sm_oom = true; }
+            }
+            if (!sm_oom) {
+              memcpy(sm_lines + sm_line_count, lazy_esm_sm, (size_t)lazy_esm_sm_count * sizeof(sm_line_map_t));
+              sm_line_count = need;
+            }
+          }
+        }
+        sm_cursor = buf.len;
+      }
+      tmt_min_buf_free(&lazy_esm_buf);
+      tmt_min_buf_init(&lazy_esm_buf);
+      free(lazy_esm_sm);
+      lazy_esm_sm = NULL;
+      lazy_esm_sm_count = lazy_esm_sm_cap = 0;
       if (cjs_req_ns) {
         for (uint32_t m_i = 0; m_i < g.mod_count; m_i++) {
           if (cjs_req_ns[m_i]) {
@@ -11740,6 +11851,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(cjs_mod_imp_live);
     }
     free(cjs_req_ns);
+    free(dyn_import_targets);
+    if (lazy_esm_buf.len > 0U) buf.oom = true; /* never left behind: the strict function takes it */
+    tmt_min_buf_free(&lazy_esm_buf);
+    free(lazy_esm_sm);
     free(cjs_acts);
     free(eager_fulfill_at);
     free(eager_async);
@@ -12247,6 +12362,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     free(stub_ns_imported);
     SM_SYNC_LINES(-1, 0);
     #undef SM_SYNC_LINES
+    #undef LAZY_ESM_SWAP
 
     if (sm_oom || buf.oom) {
       FREE_EXTRA_CHUNKS();

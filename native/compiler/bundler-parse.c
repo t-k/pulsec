@@ -132,18 +132,36 @@ static int32_t mod_add_decl(bnd_mod_t *m, const char *name, bnd_decl_kind_t kind
   return (int32_t)(m->decl_count - 1U);
 }
 
-static int32_t mod_add_export(bnd_mod_t *m, const char *exported_name, const char *local_name,
-                              int32_t decl_idx, int32_t reexport_req, const char *reexport_imported,
-                              bool is_default) {
+static int32_t mod_push_export(bnd_mod_t *m, const char *exported_name, const char *local_name,
+                               int32_t decl_idx, int32_t reexport_req, const char *reexport_imported,
+                               bool is_default) {
   bnd_export_t *e;
   BND_PUSH_VEC(m->exports, m->export_count, m->export_cap, bnd_export_t, e);
   e->exported_name = bnd_strdup(exported_name);
   e->local_name = local_name ? bnd_strdup(local_name) : NULL;
+  e->reexport_imported = reexport_imported ? bnd_strdup(reexport_imported) : NULL;
+  if (!e->exported_name || (local_name && !e->local_name) || (reexport_imported && !e->reexport_imported)) {
+    free(e->exported_name);
+    free(e->local_name);
+    free(e->reexport_imported);
+    m->export_count--;
+    return -1;
+  }
   e->decl_idx = decl_idx;
   e->reexport_req = reexport_req;
-  e->reexport_imported = reexport_imported ? bnd_strdup(reexport_imported) : NULL;
   e->is_default = is_default;
   return (int32_t)(m->export_count - 1U);
+}
+
+/* An export that could not be recorded makes the module's export list incomplete, so that the link check
+ * never reports a name as missing only because it was not collected. */
+static int32_t mod_add_export(bnd_mod_t *m, const char *exported_name, const char *local_name,
+                              int32_t decl_idx, int32_t reexport_req, const char *reexport_imported,
+                              bool is_default) {
+  int32_t r = exported_name ? mod_push_export(m, exported_name, local_name, decl_idx, reexport_req,
+                                              reexport_imported, is_default) : -1;
+  if (r < 0) m->exports_incomplete = true;
+  return r;
 }
 
 static int32_t mod_add_stmt(bnd_mod_t *m, bnd_stmt_kind_t kind, uint32_t start, uint32_t end,
@@ -1041,6 +1059,9 @@ b_id_tail:
       } else {
         regex_allowed = true;
       }
+    } else if (plen == 2U && (c == '+' || c == '-') && n1 == c) {
+      /* `++`/`--` right after an operand on the same line is postfix: a `/` after it divides (`n++ / 2`). */
+      regex_allowed = regex_allowed || had_nl;
     } else {
       regex_allowed = true;
     }
@@ -1063,11 +1084,18 @@ fail:
   return false;
 }
 
-/* Rewrites, in place, every identifier token `arguments` of the statement `code` to `argumentz`.
- * For the caller that asks a JavaScript parser what `await` means in a statement of an ES module:
- * `arguments` is an ordinary free identifier there, but a SyntaxError in the class contexts used for
- * that question, and no other token of the statement depends on its spelling. Strings, templates,
- * comments and regular expressions are left alone. Returns false when out of memory. */
+/* Rewrites, in place, every identifier token `arguments` of the statement `code` that names a binding (not a
+ * private name `#arguments` or a property after `.`) to a name of the same length that no identifier of the
+ * statement uses (`$` and 8 base-36 digits). For the caller that asks a JavaScript parser what `await` means in
+ * a statement of an ES module: `arguments` is an ordinary free identifier there, but a SyntaxError in the class
+ * contexts used for that question, and no other token of the statement depends on its spelling. Strings,
+ * templates, comments and regular expressions are left alone. Returns false when out of memory. */
+static uint32_t b_base36_digit(uint8_t c) {
+  if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
+  if (c >= 'a' && c <= 'z') return (uint32_t)(c - 'a') + 10U;
+  return 36U;
+}
+
 bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len) {
   static const char name[] = "arguments";
   const uint32_t name_len = (uint32_t)(sizeof(name) - 1U);
@@ -1075,10 +1103,42 @@ bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len) {
   uint32_t n = 0;
   if (len < name_len) return true;
   if (!b_tokenize(code, len, &toks, &n)) return false;
+  /* Candidate `i` is `$` followed by `i` in 8 base-36 digits; one of the first n + 1 is unused. */
+  uint8_t *used = (uint8_t *)calloc((size_t)n + 1U, 1U);
+  if (!used) { free(toks); return false; }
+  for (uint32_t i = 0; i < n; i++) {
+    const bnd_tok_t *t = &toks[i];
+    if (t->kind != BT_IDENT || t->len != name_len || code[t->start] != '$') continue;
+    uint64_t v = 0;
+    uint32_t j = 1U;
+    for (; j < name_len; j++) {
+      uint32_t d = b_base36_digit(code[t->start + j]);
+      if (d >= 36U) break;
+      v = v * 36U + d;
+    }
+    if (j == name_len && v <= (uint64_t)n) used[v] = 1U;
+  }
+  uint32_t pick = 0;
+  while (pick < n && used[pick]) pick++;
+  free(used);
+  char repl[16];
+  uint32_t v = pick;
+  repl[0] = '$';
+  for (uint32_t j = name_len - 1U; j >= 1U; j--) {
+    uint32_t d = v % 36U;
+    repl[j] = (char)(d < 10U ? '0' + d : 'a' + (d - 10U));
+    v /= 36U;
+  }
   for (uint32_t i = 0; i < n; i++) {
     const bnd_tok_t *t = &toks[i];
     if (t->kind != BT_IDENT || t->len != name_len || t->start > len || len - t->start < name_len) continue;
-    if (memcmp(code + t->start, name, name_len) == 0) code[t->start + name_len - 1U] = 'z';
+    if (memcmp(code + t->start, name, name_len) != 0) continue;
+    if (t->start > 0U && code[t->start - 1U] == '#') continue;
+    if (t->flags & BTF_PROP_ACCESS) continue;
+    if (i > 0U && toks[i - 1U].kind == BT_PUNCT &&
+        ((toks[i - 1U].len == 1U && code[toks[i - 1U].start] == '.') ||
+         (toks[i - 1U].len == 2U && code[toks[i - 1U].start] == '?' && code[toks[i - 1U].start + 1U] == '.'))) continue;
+    memcpy(code + t->start, repl, name_len);
   }
   free(toks);
   return true;
@@ -1357,7 +1417,7 @@ static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *
   return d;
 }
 
-static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
+static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
   /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
   if (toks[start].kind == BT_IDENT && b_tok_eq(src, &toks[start], "import", 6U) &&
       start + 1U < n && !b_is_p(src, &toks[start + 1U], '(') && !b_is_p(src, &toks[start + 1U], '.')) {
@@ -1435,7 +1495,8 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
             b_tok_eq(src, &toks[i], "var", 3U) || b_tok_eq(src, &toks[i], "function", 8U) ||
             b_tok_eq(src, &toks[i], "class", 5U) || b_tok_eq(src, &toks[i], "if", 2U) ||
             b_tok_eq(src, &toks[i], "for", 3U) || b_tok_eq(src, &toks[i], "while", 5U) ||
-            b_tok_eq(src, &toks[i], "try", 3U) || b_tok_eq(src, &toks[i], "switch", 6U)) {
+            b_tok_eq(src, &toks[i], "try", 3U) || b_tok_eq(src, &toks[i], "switch", 6U) ||
+            (b_tok_eq(src, &toks[i], "else", 4U) && !b_is_p(src, &toks[i - 1U], '}'))) {
           /* Do not split `import\n...` or `export\n...` at the first token after keyword */
           if (!b_is_p(src, &toks[i - 1U], '=') && !b_is_p(src, &toks[i - 1U], ',') &&
               !b_is_p(src, &toks[i - 1U], ':') && !b_is_p(src, &toks[i - 1U], '+') &&
@@ -1453,6 +1514,91 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
     }
   }
   return n - 1U;
+}
+
+/* The statement that starts at `start`, including the bodies of `if`/`else`, `for`, `while`, `with`, `do ...
+ * while` and labels when they are not blocks (`if (c) a; else b;` is one statement). Nesting is unbounded:
+ * an explicit stack of the open `if` (1) and `do` (2) heads. When a head is not well formed, or out of memory,
+ * the statement ends where `find_stmt_end_flat` says. */
+static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
+  uint8_t stack_heads[64];
+  uint8_t *heads = stack_heads;
+  uint32_t sp = 0, cap = 64U;
+  uint32_t pos = start;
+  uint32_t end = 0;
+  bool ok = true;
+  bool any_head = false;
+  for (;;) {
+    /* Heads in front of the next statement */
+    while (ok && pos < n) {
+      const bnd_tok_t *t = &toks[pos];
+      if (t->kind != BT_IDENT || (t->flags & BTF_PROP_ACCESS)) break;
+      uint8_t head = 0;
+      if (b_tok_eq(src, t, "if", 2U)) head = 1U;
+      else if (b_tok_eq(src, t, "do", 2U)) head = 2U;
+      else if (b_tok_eq(src, t, "for", 3U) || b_tok_eq(src, t, "while", 5U) || b_tok_eq(src, t, "with", 4U)) head = 3U;
+      else if (pos + 1U < n && b_is_p(src, &toks[pos + 1U], ':') && !b_tok_eq(src, t, "default", 7U) &&
+               !b_tok_eq(src, t, "case", 4U)) head = 4U;
+      if (head == 0U) break;
+      any_head = true;
+      if (head == 4U) { pos += 2U; continue; }
+      if (head == 2U) {
+        pos++;
+      } else {
+        uint32_t op = pos + 1U;
+        if (head == 3U && op < n && toks[op].kind == BT_IDENT && b_tok_eq(src, &toks[op], "await", 5U)) op++;
+        if (op >= n || !b_is_p(src, &toks[op], '(')) { ok = false; break; }
+        uint32_t cp = find_close(src, toks, n, op, '(', ')');
+        if (cp >= n || !b_is_p(src, &toks[cp], ')')) { ok = false; break; }
+        pos = cp + 1U;
+      }
+      if (head == 1U || head == 2U) {
+        if (sp >= cap) {
+          uint8_t *nh = (cap <= UINT32_MAX / 2U)
+            ? (heads == stack_heads ? (uint8_t *)malloc((size_t)cap * 2U) : (uint8_t *)realloc(heads, (size_t)cap * 2U))
+            : NULL;
+          if (!nh) { ok = false; break; }
+          if (heads == stack_heads) memcpy(nh, stack_heads, sp);
+          heads = nh;
+          cap *= 2U;
+        }
+        heads[sp++] = head;
+      }
+    }
+    if (!any_head) break;
+    if (!ok || pos >= n) { ok = false; break; }
+    /* The innermost statement: a block, or what the flat scan finds */
+    if (b_is_p(src, &toks[pos], '{')) {
+      end = find_close(src, toks, n, pos, '{', '}');
+      if (end >= n) { ok = false; break; }
+    } else {
+      end = find_stmt_end_flat(src, toks, n, pos);
+    }
+    /* Close the heads that this statement completes */
+    bool more = false;
+    while (sp > 0U) {
+      uint8_t head = heads[--sp];
+      if (head == 1U) {
+        if (end + 1U < n && toks[end + 1U].kind == BT_IDENT && b_tok_eq(src, &toks[end + 1U], "else", 4U)) {
+          pos = end + 2U;
+          more = true;
+          break;
+        }
+      } else {
+        uint32_t w = end + 1U;
+        if (w >= n || toks[w].kind != BT_IDENT || !b_tok_eq(src, &toks[w], "while", 5U) ||
+            w + 1U >= n || !b_is_p(src, &toks[w + 1U], '(')) { ok = false; break; }
+        uint32_t cp = find_close(src, toks, n, w + 1U, '(', ')');
+        if (cp >= n || !b_is_p(src, &toks[cp], ')')) { ok = false; break; }
+        end = (cp + 1U < n && b_is_p(src, &toks[cp + 1U], ';')) ? cp + 1U : cp;
+      }
+    }
+    if (!ok || !more) break;
+    if (pos >= n) { ok = false; break; }
+  }
+  if (heads != stack_heads) free(heads);
+  if (!ok || !any_head) return find_stmt_end_flat(src, toks, n, start);
+  return end;
 }
 
 /* Open-addressing hash index for O(1) decl/import lookup in Pass 2 (preserves first-match semantics). */
@@ -1580,70 +1726,107 @@ static inline int32_t find_import_by_local_h(const bnd_mod_t *m, const bnd_name_
  * Parse & Strip Entry Point (thread-safe per module)
  * ------------------------------------------------------------------------- */
 
-/* Recursively collect top-level destructuring bindings from `{ a, b: c = 1, ...rest }` or `[x, y]`.
- * Marks shorthand object bindings (`{ isArray }`) with `is_shorthand = true` so Scope Hoisting
- * expands `{ isArray }` -> `{ isArray: isArray$1 }` instead of breaking the property name! */
+/* Collect top-level destructuring bindings from `{ a, b: c = 1, ...rest }` or `[x, y]`, at any nesting
+ * depth (an explicit stack, no recursion). Marks shorthand object bindings (`{ isArray }`) with
+ * `is_shorthand = true` so Scope Hoisting expands `{ isArray }` -> `{ isArray: isArray$1 }` instead of
+ * breaking the property name! Returns the index of the pattern's last token. Out of memory marks the
+ * module's exports incomplete. */
+static void collect_destr_add(bnd_mod_t *m, const uint8_t *src, bnd_tok_t *tok, bnd_decl_kind_t dkind,
+                              uint32_t st_idx, bool is_export, bool shorthand) {
+  tok->flags |= BTF_DECL_NAME;
+  char *dname = bnd_strndup((const char *)(src + tok->start), tok->len);
+  int32_t di = dname ? mod_add_decl(m, dname, dkind, st_idx, tok->start, tok->len, is_export) : -1;
+  if (di >= 0) {
+    m->decls[di].is_shorthand = shorthand;
+    if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
+  } else if (is_export) {
+    m->exports_incomplete = true;
+  }
+  free(dname);
+}
+
 static uint32_t collect_destr_bindings(
   bnd_mod_t *m, const uint8_t *src, bnd_tok_t *toks, uint32_t start, uint32_t se,
-  bnd_decl_kind_t dkind, uint32_t st_idx, bool is_export, uint32_t depth
+  bnd_decl_kind_t dkind, uint32_t st_idx, bool is_export
 ) {
-  if (depth > 32U || start > se) return start;
-  if (toks[start].kind == BT_IDENT) {
-    toks[start].flags |= BTF_DECL_NAME;
-    char *dname = bnd_strndup((const char *)(src + toks[start].start), toks[start].len);
-    int32_t di = mod_add_decl(m, dname, dkind, st_idx, toks[start].start, toks[start].len, is_export);
-    if (is_export && di >= 0) mod_add_export(m, dname, dname, di, -1, NULL, false);
-    free(dname);
-    return start;
-  }
-  const bool is_obj = b_is_p(src, &toks[start], '{');
-  const bool is_arr = b_is_p(src, &toks[start], '[');
-  if (!is_obj && !is_arr) return start;
-  const char close_ch = is_obj ? '}' : ']';
-  uint32_t k = start + 1U;
-  while (k <= se && !b_is_p(src, &toks[k], close_ch)) {
-    if (b_is_p(src, &toks[k], ',')) { k++; continue; }
-    if (toks[k].kind == BT_PUNCT && toks[k].len == 3U && memcmp(src + toks[k].start, "...", 3U) == 0) {
-      k++;
-      if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
-      continue;
-    }
-    if (is_obj) {
-      /* Object entry: `key: pattern [= def]`, `[computed]: pattern [= def]`, or shorthand `ident [= def]`. */
-      if (b_is_p(src, &toks[k], '[')) {
+  if (start > se) return start;
+  /* One entry per open pattern: 1 for `{`, 0 for `[`. */
+  uint8_t stack_kinds[64];
+  uint8_t *kinds = stack_kinds;
+  uint32_t sp = 0, cap = 64U;
+  uint32_t k = start;
+  uint32_t result = se;
+  bool need_target = true;
+  while (k <= se) {
+    if (need_target) {
+      need_target = false;
+      if (toks[k].kind == BT_IDENT) {
+        collect_destr_add(m, src, &toks[k], dkind, st_idx, is_export, false);
+        if (sp == 0) { result = k; break; }
+        k++;
+      } else if (b_is_p(src, &toks[k], '{') || b_is_p(src, &toks[k], '[')) {
+        if (sp >= cap) {
+          uint8_t *nk = (cap <= UINT32_MAX / 2U)
+            ? (kinds == stack_kinds ? (uint8_t *)malloc((size_t)cap * 2U) : (uint8_t *)realloc(kinds, (size_t)cap * 2U))
+            : NULL;
+          if (!nk) { if (is_export) m->exports_incomplete = true; break; }
+          if (kinds == stack_kinds) memcpy(nk, stack_kinds, sp);
+          kinds = nk;
+          cap *= 2U;
+        }
+        kinds[sp++] = b_is_p(src, &toks[k], '{') ? 1U : 0U;
+        k++;
+        continue;
+      } else {
+        /* Not a binding target: the top-level caller moves on by one token. */
+        if (sp == 0) { result = k; break; }
+        k++;
+      }
+    } else {
+      const bool is_obj = kinds[sp - 1U] != 0U;
+      if (b_is_p(src, &toks[k], is_obj ? '}' : ']')) {
+        sp--;
+        if (sp == 0) { result = k; break; }
+        k++;
+      } else if (b_is_p(src, &toks[k], ',')) {
+        k++;
+        continue;
+      } else if (toks[k].kind == BT_PUNCT && toks[k].len == 3U && memcmp(src + toks[k].start, "...", 3U) == 0) {
+        k++;
+        need_target = true;
+        continue;
+      } else if (!is_obj) {
+        need_target = true;
+        continue;
+      } else if (b_is_p(src, &toks[k], '[')) {
+        /* Object entry `[computed]: pattern [= def]` */
         uint32_t bd = 1U; k++;
         while (k <= se && bd > 0U) {
           if (b_is_p(src, &toks[k], '[')) bd++;
           else if (b_is_p(src, &toks[k], ']')) bd--;
           k++;
         }
-        if (k <= se && b_is_p(src, &toks[k], ':')) {
-          k++;
-          if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
-        }
+        if (k <= se && b_is_p(src, &toks[k], ':')) { k++; need_target = true; }
+        continue;
       } else if (k + 1U <= se && b_is_p(src, &toks[k + 1U], ':')) {
+        /* Object entry `key: pattern [= def]` */
         if (toks[k].kind == BT_IDENT) toks[k].flags |= BTF_PROP_ACCESS;
         k += 2U;
-        if (k <= se) k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
+        need_target = true;
+        continue;
       } else if (toks[k].kind == BT_IDENT) {
-        toks[k].flags |= BTF_DECL_NAME;
-        char *dname = bnd_strndup((const char *)(src + toks[k].start), toks[k].len);
-        int32_t di = mod_add_decl(m, dname, dkind, st_idx, toks[k].start, toks[k].len, is_export);
-        if (di >= 0) {
-          m->decls[di].is_shorthand = true;
-          if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
-        }
-        free(dname);
+        /* Shorthand `ident [= def]` */
+        collect_destr_add(m, src, &toks[k], dkind, st_idx, is_export, true);
         k++;
       } else {
         k++;
+        continue;
       }
-    } else {
-      k = collect_destr_bindings(m, src, toks, k, se, dkind, st_idx, is_export, depth + 1U) + 1U;
     }
-    /* Skip optional `= default_expr` until `,` or matching close delimiter at depth 0, also outside every
-     * template substitution (`${`${0, x}`, x}`) */
-    if (k <= se && b_is_p(src, &toks[k], '=')) {
+    /* An element ended: skip its optional `= default_expr` until `,` or the enclosing pattern's close at
+     * depth 0, also outside every template substitution (`${`${0, x}`, x}`) */
+    if (sp > 0 && k <= se && b_is_p(src, &toks[k], '=')) {
+      const char close_ch = kinds[sp - 1U] ? '}' : ']';
       uint32_t pd = 0, bd = 0, cd = 0;
       int32_t td = 0;
       k++;
@@ -1660,7 +1843,8 @@ static uint32_t collect_destr_bindings(
       }
     }
   }
-  return (k <= se) ? k : se;
+  if (kinds != stack_kinds) free(kinds);
+  return result;
 }
 
 /* Words that must keep their escaped spelling: an escaped keyword is not that keyword (`l\u0065t`, `\u0061wait`). */
@@ -2097,6 +2281,8 @@ static bool bnd_kw_begins_expression(const uint8_t *src, const bnd_tok_t *toks, 
  * brackets. False for a label or a `case`, and whenever that is not certain. */
 static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, uint32_t blk_open, uint32_t colon) {
   uint32_t depth = 0;
+  /* `:` of conditionals passed on the way back, each closing a `?` further back (`case c ? 0 : 1:`) */
+  uint32_t closed = 0;
   for (uint32_t i = colon; i-- > blk_open + 1U; ) {
     const bnd_tok_t *t = &toks[i];
     if (t->kind == BT_TEMPLATE) {
@@ -2115,7 +2301,12 @@ static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, 
       continue;
     }
     if (depth != 0U) continue;
-    if (b_is_p(src, t, '?')) return true;
+    if (b_is_p(src, t, ':')) { closed++; continue; }
+    if (b_is_p(src, t, '?')) {
+      if (closed == 0U) return true;
+      closed--;
+      continue;
+    }
     if (b_is_p(src, t, ';')) return false;
     if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
         (b_tok_eq(src, t, "case", 4U) || b_tok_eq(src, t, "default", 7U))) return false;
@@ -2289,7 +2480,7 @@ static void bnd_prescan_block_decls(
        * expression (`f = <newline> function x() {}`). For `async function` the same holds for the `async`. */
       uint32_t kw = k;
       if (kw > blk_open + 1U && toks[kw - 1U].kind == BT_IDENT && !(toks[kw - 1U].flags & BTF_PROP_ACCESS) &&
-          b_tok_eq(src, &toks[kw - 1U], "async", 5U)) kw--;
+          b_tok_eq(src, &toks[kw - 1U], "async", 5U) && !(toks[kw].flags & BTF_HAD_NL)) kw--;
       bool is_decl = (pdep == 0 && (kw == blk_open + 1U ||
                       b_is_p(src, &toks[kw - 1U], ';') || b_is_p(src, &toks[kw - 1U], '{') ||
                       b_is_p(src, &toks[kw - 1U], '}') ||
@@ -2645,7 +2836,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (toks[tk].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[tk]); continue; }
           if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && expect_name &&
               (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
-            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, true, 0);
+            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, true);
             expect_name = false;
             continue;
           }
@@ -2718,7 +2909,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (toks[tk].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[tk]); continue; }
           if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && expect_name &&
               (b_is_p(src, &toks[tk], '{') || b_is_p(src, &toks[tk], '['))) {
-            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, false, 0);
+            tk = collect_destr_bindings(m, src, toks, tk, se, dkind, (uint32_t)st_idx, false);
             expect_name = false;
             continue;
           }
@@ -3257,7 +3448,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       /* Collect inner function parameter names & inner local declarations so they shadow top-level names */
       if (b_tok_eq(src, &toks[k], "function", 8U)) {
         uint32_t pk_before = k;
-        if (pk_before > ts && b_tok_eq(src, &toks[pk_before - 1U], "async", 5U)) pk_before--;
+        /* `async` modifies `function` only on the same line: `q = async <newline> function x() {}` is the
+         * identifier `async`, then a declaration. */
+        if (pk_before > ts && b_tok_eq(src, &toks[pk_before - 1U], "async", 5U) && !(toks[k].flags & BTF_HAD_NL) &&
+            !(toks[pk_before - 1U].flags & BTF_PROP_ACCESS)) pk_before--;
         /* No declaration stands directly in a parameter list. */
         const bool is_fn_expr = bnd_kw_begins_expression(src, toks, ts, pk_before) ||
           (arrows.params_sp > 0U && fdepth == arrows.params[arrows.params_sp - 1U].saved_fdepth + 1U);
