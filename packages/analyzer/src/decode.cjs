@@ -26,6 +26,12 @@ const {
   MOD_FLAG,
 } = native;
 
+// Internal input flag of the native analyzer (AN_OPT_PLAIN_JS in native/compiler/analyzer.c): the
+// file name says plain JavaScript, where `a < b > c` is always a comparison and never type
+// arguments. Without a file name, or for TypeScript names, the analyzer's context rules decide.
+const OPT_PLAIN_JS = 1 << 4;
+const PLAIN_JS_FILE = /\.(?:[cm]?js|jsx)$/i;
+
 function buildNativeOpts(options) {
   let opts = OPT_CJS;
   if (!options) return opts;
@@ -35,6 +41,7 @@ function buildNativeOpts(options) {
   } else if (typeof options.file === 'string' && /\.[jt]sx$/i.test(options.file)) {
     opts |= OPT_TSX;
   }
+  if (typeof options.file === 'string' && PLAIN_JS_FILE.test(options.file)) opts |= OPT_PLAIN_JS;
   return opts;
 }
 

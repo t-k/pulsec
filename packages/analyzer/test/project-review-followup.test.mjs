@@ -650,24 +650,33 @@ async function compareWithNode(state, template, failures, { optional = false, ex
   }
   await new Promise((resolve) => setImmediate(resolve)); // let a dynamic import finish loading
   await new Promise((resolve) => setImmediate(resolve));
-  const analysis = analyzeModule(source);
   const expectedExports = Object.keys(namespace).sort();
+  // Without a file name the context rules alone must keep JavaScript safe; a `.mjs` name also turns
+  // off TypeScript type-argument reading. Both readings must agree with Node.js.
+  for (const options of [undefined, { file: 'module.mjs' }]) {
+    const label = options ? ' (as .mjs)' : '';
+    const analysis = analyzeModule(source, options);
+    checkAgainstNode(analysis, source + label);
+  }
+  return true;
+
+  function checkAgainstNode(analysis, name) {
   const actualExports = exportNames(analysis);
   if (JSON.stringify(actualExports) !== JSON.stringify(expectedExports)) {
-    failures.push(`${JSON.stringify(source)}: exports ${JSON.stringify(actualExports)}, Node.js has ${JSON.stringify(expectedExports)}`);
+    failures.push(`${JSON.stringify(name)}: exports ${JSON.stringify(actualExports)}, Node.js has ${JSON.stringify(expectedExports)}`);
   }
   const loaded = state.loaded.has(id);
   if (analysis.sideEffectStatus === 'pure' && (state.effects > 0 || loaded)) {
-    failures.push(`${JSON.stringify(source)}: pure, Node.js saw ${state.effects} call(s)${loaded ? ' and loaded the dependency' : ''}`);
+    failures.push(`${JSON.stringify(name)}: pure, Node.js saw ${state.effects} call(s)${loaded ? ' and loaded the dependency' : ''}`);
   }
   if (loaded && !runtimeDependencies(analysis).includes(specifier)) {
-    failures.push(`${JSON.stringify(source)}: Node.js loaded the dependency, the analyzer has no run-time import of it`);
+    failures.push(`${JSON.stringify(name)}: Node.js loaded the dependency, the analyzer has no run-time import of it`);
   }
   if (expectPure) {
     if (state.effects > 0 || loaded) failures.push(`${JSON.stringify(source)}: listed as pure, but Node.js saw an effect`);
-    else if (analysis.sideEffectStatus !== 'pure') failures.push(`${JSON.stringify(source)}: ${analysis.sideEffectStatus}, expected pure`);
+    else if (analysis.sideEffectStatus !== 'pure') failures.push(`${JSON.stringify(name)}: ${analysis.sideEffectStatus}, expected pure`);
   }
-  return true;
+  }
 }
 
 test('whole JavaScript modules agree with Node.js on load-time calls, loaded modules and exports', async () => {
@@ -839,5 +848,75 @@ test('round 3 review: type arguments, long type spans and negative literal types
     'interface A { m?(): void }\nexport const z = c ? 1 : 2;',
   ]) {
     assert.equal(status(source), 'pure', JSON.stringify(source));
+  }
+});
+
+test('a plain JavaScript file name turns off type-argument reading in every entry point', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { buildNativeOpts } = require('../src/decode.cjs');
+  const { analyzeBatch, analyzeFiles, buildDependencyGraph } = require('../src/index.cjs');
+  const JS_BIT = 1 << 4;
+  for (const file of ['a.js', 'a.mjs', 'a.cjs', 'a.jsx', 'dir.ts/A.MJS']) {
+    assert.equal(buildNativeOpts({ file }) & JS_BIT, JS_BIT, file);
+  }
+  for (const file of [undefined, 'a.ts', 'a.mts', 'a.cts', 'a.tsx', 'a.d.ts', 'a.json', 'js']) {
+    assert.equal(buildNativeOpts(file === undefined ? undefined : { file }) & JS_BIT, 0, String(file));
+  }
+  // `x < import(...) > (0)` compares in JavaScript, and the import loads a module.
+  const source = 'export const a = x < import("./dep.js") > (0);';
+  for (const options of [undefined, { file: 'm.mjs' }]) {
+    const analysis = analyzeModule(source, options);
+    assert.deepEqual(analysis.dynamicImports.map((d) => d.specifier), ['./dep.js'], JSON.stringify(options));
+    assert.notEqual(analysis.sideEffectStatus, 'pure');
+  }
+  // A TypeScript file keeps reading type arguments.
+  assert.deepEqual(exportNames(analyzeModule('export const a = f<A, B>(1), b = 1;', { file: 'm.ts' })), ['a', 'b']);
+  // Without a name `x0 < y >` + line break may be TypeScript type arguments before a new statement,
+  // so the module is unknown; in a .mjs file it is a comparison, and the module is pure. That
+  // difference shows which entry points pass the file name through.
+  const probe = 'export const a = x0 < y >\nx0;';
+  assert.equal(analyzeModule(probe).sideEffectStatus, 'unknown');
+  assert.equal(analyzeModule(probe, { file: 'm.ts' }).sideEffectStatus, 'unknown');
+  assert.equal(analyzeModule(probe, { file: 'm.mjs' }).sideEffectStatus, 'pure');
+  const [batchJs, batchTs] = analyzeBatch([{ file: 'm.mjs', source: probe }, { file: 'm.ts', source: probe }]);
+  assert.equal(batchJs.sideEffectStatus, 'pure');
+  assert.equal(batchTs.sideEffectStatus, 'unknown');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-js-bit-')));
+  try {
+    const entry = path.join(dir, 'entry.mjs');
+    fs.writeFileSync(entry, source);
+    fs.writeFileSync(path.join(dir, 'dep.js'), probe);
+    const [onDisk, depOnDisk] = analyzeFiles([entry, path.join(dir, 'dep.js')]);
+    assert.deepEqual(onDisk.analysis.dynamicImports.map((d) => d.specifier), ['./dep.js']);
+    assert.equal(depOnDisk.analysis.sideEffectStatus, 'pure');
+    const graph = buildDependencyGraph({ entry });
+    const posix = (p) => p.split(path.sep).join('/');
+    const edges = graph.nodes.get(posix(entry)).edges;
+    assert.ok(edges.some((e) => e.kind === 'dynamic-import' && e.to && e.to.endsWith('/dep.js')), JSON.stringify(edges));
+    assert.equal(graph.nodes.get(posix(path.join(dir, 'dep.js'))).analysis.sideEffectStatus, 'pure');
+    const memGraph = buildDependencyGraph({ entry: 'e.ts', files: { 'e.ts': "import './d.mjs'; import './t.ts';", 'd.mjs': probe, 't.ts': probe } });
+    assert.equal(memGraph.nodes.get('d.mjs').analysis.sideEffectStatus, 'pure');
+    assert.equal(memGraph.nodes.get('t.ts').analysis.sideEffectStatus, 'unknown');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a .mjs name hides no TypeScript reading that the context rules would also reject', () => {
+  // Rows where the no-name answer relies on the context rules: with a .mjs name they must give the
+  // same JavaScript-safe answer (no pure, no lost import, no lost export).
+  for (const source of [
+    'export const a=1 < import("./d.mjs") > 0;',
+    'export const a=1 < x > /[/*]/; export const b=f();',
+    'export const a = x0 < x0 >\nx0\nf();',
+    'export const { [x0 < x0 > (f())]: a } = {};',
+  ]) {
+    const plain = analyzeModule(source);
+    const asMjs = analyzeModule(source, { file: 'm.mjs' });
+    assert.deepEqual(exportNames(asMjs), exportNames(plain), source);
+    assert.notEqual(asMjs.sideEffectStatus, 'pure', source);
+    assert.deepEqual(asMjs.dynamicImports.map((d) => d.specifier), plain.dynamicImports.map((d) => d.specifier), source);
   }
 });

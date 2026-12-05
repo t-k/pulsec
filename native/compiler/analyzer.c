@@ -313,12 +313,17 @@ enum {
 
 #define AN_TERNARY_STACK 32U
 
+/* Input flag set by the JavaScript wrapper when the file name says plain JavaScript (`.js`, `.mjs`,
+ * `.cjs`, `.jsx`): no `<` opens TypeScript type arguments there. Kept beside the TMT_AN_OPT_* bits. */
+#define AN_OPT_PLAIN_JS (1U << 4)
+
 typedef struct {
   const uint8_t *src;
   uint32_t len;
   uint32_t pos;
   uint32_t opts;
   bool is_tsx;
+  bool plain_js; /* AN_OPT_PLAIN_JS: `a < b > c` is always a comparison */
   bool check_cjs;
   bool non_ascii;
   bool has_esm;
@@ -1053,6 +1058,7 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
   *member = false;
   *has_import = false;
   *has_comma = false;
+  if (c->plain_js) return 0; /* JavaScript has no type arguments */
   if (start > c->type_fail_from && start < c->type_fail_until) return 0;
   while (p < limit) {
     uint8_t b = s[p];
@@ -3197,6 +3203,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   ctx.len = len;
   ctx.opts = opts;
   ctx.is_tsx = (opts & TMT_AN_OPT_TSX) != 0;
+  ctx.plain_js = (opts & AN_OPT_PLAIN_JS) != 0;
   ctx.check_cjs = (opts & TMT_AN_OPT_CJS) != 0;
   ctx.non_ascii = (opts & TMT_AN_OPT_HAS_NON_ASCII) != 0;
   ctx.prev_tok = PREV_STMT_START;
