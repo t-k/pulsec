@@ -350,3 +350,32 @@ test('CLI: pulsec --dts and pulsec-dts (--out-dir, --bundle, and safety guards) 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('bundleDeclarationsSync keeps non-ASCII export names and drops side-effect imports of inlined files', () => {
+  const unicode = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: {
+      '/v/index.ts': "export const 日本語: string = 'x';\nexport function ñandú(a: number): number { return a; }\nexport { 日本語 as alias };\nexport { 𝑥 } from './astral';\n",
+      '/v/astral.ts': 'export const 𝑥: number = 1;\n',
+    },
+  });
+  assert.deepEqual(unicode.diagnostics, []);
+  assert.match(unicode.code, /export declare const 日本語: string;/);
+  assert.match(unicode.code, /export declare function ñandú/);
+  assert.doesNotMatch(unicode.code, /^export \{\};$/m);
+  const consumer = "import { 日本語, ñandú, alias, 𝑥 } from './bundle';\nexport const used: [string, number, string, number] = [日本語, ñandú(1), alias, 𝑥];\n";
+  assert.deepEqual(typecheckSingleDts(unicode.code, { 'consumer.ts': consumer }).map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
+
+  const sideEffect = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: {
+      '/v/index.ts': "import './global';\nimport 'some-pkg/register';\nexport const a: number = 1;\n",
+      '/v/global.ts': 'declare global { interface Window { myGlobal: string } }\nexport {};\n',
+    },
+  });
+  assert.deepEqual(sideEffect.diagnostics, []);
+  assert.match(sideEffect.code, /myGlobal: string/);
+  assert.doesNotMatch(sideEffect.code, /import '\.\/global'/);
+  // External side-effect imports are part of the declaration surface and stay.
+  assert.match(sideEffect.code, /import 'some-pkg\/register';/);
+});

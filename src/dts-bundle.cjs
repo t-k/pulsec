@@ -64,12 +64,22 @@ function readSource(filePath, fileMap) {
   return fs.readFileSync(filePath);
 }
 
+// Identifiers follow ECMAScript (Unicode ID_Start / ID_Continue), not just ASCII: `export const 日本語`
+// must be bundled like any other name. Code units of surrogate pairs count as identifier parts, so a
+// name made of astral characters is never split.
+const NON_ASCII_ID_START = /[\p{ID_Start}]/u;
+const NON_ASCII_ID_PART = /[\p{ID_Continue}\u200C\u200D]/u;
+
 function isIdStartChar(c) {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  if (c >= 0xd800 && c <= 0xdfff) return true;
+  return NON_ASCII_ID_START.test(String.fromCharCode(c));
 }
 
 function isIdPartChar(c) {
-  return isIdStartChar(c) || (c >= 48 && c <= 57);
+  if (c < 128) return isIdStartChar(c) || (c >= 48 && c <= 57);
+  if (c >= 0xd800 && c <= 0xdfff) return true;
+  return NON_ASCII_ID_PART.test(String.fromCharCode(c));
 }
 
 function skipWsAndComments(text, pos) {
@@ -349,7 +359,7 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
   let scanFrom = 0;
 
   // Locate and optionally rename the declaration identifier in the header.
-  const hdr = /^((?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+)([A-Za-z_$][\w$]*)/.exec(code);
+  const hdr = /^((?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+)([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(code);
   if (hdr && declName && hdr[2] === declName) {
     const targetName = newDeclName || declName;
     code = hdr[1] + targetName + code.slice(hdr[0].length);
@@ -551,7 +561,7 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
       const prevOk = i === 0 || !isIdPartChar(stmt.charCodeAt(i - 1));
       if (prevOk) {
         const tail = stmt.slice(i);
-        const m = /^import\(\s*(["'])([^"']+)\1\s*\)(?:\.([A-Za-z_$][\w$]*))?/.exec(tail);
+        const m = /^import\(\s*(["'])([^"']+)\1\s*\)(?:\.([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?/u.exec(tail);
         if (m) {
           const full = m[0];
           const spec = m[2];
@@ -633,15 +643,24 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   let hasDefaultExportExpr = null; // e.g. `export default Foo;`
 
   for (const stmt of stmts) {
+    // 0. Side-effect import `import "./x";`: an internal target is inlined into the bundle (the graph
+    //    already follows it), so the statement would point at a file the bundle replaces. An external
+    //    one stays as written.
+    const impSideEffect = /^import\s*(["'])([^"']+)\1\s*;?$/.exec(stmt);
+    if (impSideEffect) {
+      const r = resolveOne(impSideEffect[2]);
+      if (!r.external && r.path) continue;
+    }
+
     // 1. import statements
     // 1a. Combined default + named import: `import C, { A } from "..."`
-    const impDefNamed = /^import\s+(type\s+)?([A-Za-z_$][\w$]*)\s*,\s*\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (impDefNamed) {
       const isType = !!impDefNamed[1];
       const defLocal = impDefNamed[2];
       const spec = impDefNamed[4];
       const items = impDefNamed[3].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
         return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
       }).filter(Boolean);
       const res = resolveOne(spec);
@@ -663,7 +682,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       const isType = !!impNamed[1];
       const spec = impNamed[3];
       const items = impNamed[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
         return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
       }).filter(Boolean);
       const res = resolveOne(spec);
@@ -678,7 +697,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impNs = /^import\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const impNs = /^import\s+(type\s+)?\*\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (impNs) {
       const isType = !!impNs[1];
       const local = impNs[2];
@@ -695,7 +714,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impDef = /^import\s+(type\s+)?([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const impDef = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (impDef) {
       const isType = !!impDef[1];
       const local = impDef[2];
@@ -714,7 +733,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 2. export ... from "..."
-    const expStarNs = /^export\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const expStarNs = /^export\s+(type\s+)?\*\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (expStarNs) {
       const isType = !!expStarNs[1];
       const alias = expStarNs[2];
@@ -752,7 +771,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       const isType = !!expNamedFrom[1];
       const spec = expNamedFrom[3];
       const items = expNamedFrom[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
         return m ? { isType: isType || !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
       }).filter(Boolean);
       const res = resolveOne(spec);
@@ -777,7 +796,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
         for (const part of inner.split(',')) {
           const t = part.trim();
           if (!t) continue;
-          const m = /^(type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(t);
+          const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(t);
           if (m) localExports.push({ isType: isType || !!m[1], local: m[2], exported: m[3] || m[2] });
         }
       }
@@ -785,7 +804,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 4. `export default Identifier;`
-    const expDefId = /^export\s+default\s+([A-Za-z_$][\w$]*)\s*;?$/.exec(stmt);
+    const expDefId = /^export\s+default\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*;?$/u.exec(stmt);
     if (expDefId) {
       hasDefaultExportExpr = { local: expDefId[1], raw: stmt };
       continue;
@@ -794,7 +813,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     // 5. Declaration statement (including `export default interface/class/function ...`)
     const isDefault = /^export\s+default\s+/.test(stmt);
     const isExported = /^export\s+/.test(stmt);
-    const declMatch = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/.exec(stmt);
+    const declMatch = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(stmt);
     decls.push({
       name: declMatch ? declMatch[2] : null,
       exported: isExported,
