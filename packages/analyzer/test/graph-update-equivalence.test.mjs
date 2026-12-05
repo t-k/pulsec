@@ -1,0 +1,188 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { buildDependencyGraph } from '../src/index.mjs';
+
+// `graph.update()` after any sequence of added, removed and changed files must give the graph that a
+// fresh build of the same files gives. The files below make every resolution step depend on files
+// far from the current target: tsconfig `paths` with several targets, package `imports` and
+// `exports` maps, a nested `node_modules` that shadows the root one, and extension/index probing.
+
+const ENTRY_A = "import 'thing'; import 'other'; import '#int'; import 'pkg'; import './rel'; import('./lazy'); import './sub/user';";
+const ENTRY_B = "import 'thing'; import '#int'; import 'pkg/extra'; export const lazy = () => import('./lazy');";
+
+const VARIANTS = {
+  'entry.ts': [ENTRY_A, ENTRY_B],
+  'sub/user.ts': ["import 'pkg'; export const u = 1;", "import 'thing'; import '../rel'; export const u = 2;"],
+  'preferred/thing.ts': ['export const t = 1;'],
+  'preferred/thing/index.ts': ['export const t = 2;'],
+  'fallback/thing.ts': ['export const t = 3;', "import './other'; export const t = 3;"],
+  'fallback/other.ts': ['export const o = 1;'],
+  'rel.ts': ['export const r = 1;'],
+  'rel.js': ['export const r = 2;'],
+  'rel/index.ts': ['export const r = 3;'],
+  'lazy.ts': ['export const l = 1;'],
+  'lazy/index.js': ['export const l = 2;'],
+  'src/int.ts': ['export const i = 1;'],
+  'src/int/index.ts': ['export const i = 2;'],
+  'package.json': [
+    JSON.stringify({ imports: { '#int': './src/int.ts' } }),
+    JSON.stringify({ imports: { '#int': './src/int/index.ts' } }),
+    JSON.stringify({ name: 'root' }),
+  ],
+  'node_modules/pkg/package.json': [
+    JSON.stringify({ name: 'pkg', exports: { '.': './a.js', './extra': './b.js' } }),
+    JSON.stringify({ name: 'pkg', exports: { '.': './b.js', './extra': './a.js' } }),
+    JSON.stringify({ name: 'pkg', main: 'b.js' }),
+  ],
+  'node_modules/pkg/a.js': ['export const a = 1;'],
+  'node_modules/pkg/b.js': ['export const b = 1;'],
+  'node_modules/pkg/index.js': ['export const c = 1;'],
+  'node_modules/pkg/extra.js': ['export const e = 1;'],
+  'sub/node_modules/pkg/package.json': [JSON.stringify({ name: 'pkg', exports: './a.js' })],
+  'sub/node_modules/pkg/a.js': ['export const a = 2;'],
+};
+
+const TSCONFIGS = [
+  { compilerOptions: { baseUrl: '.', paths: { thing: ['preferred/thing', 'fallback/thing'], other: ['fallback/other'] } } },
+  { compilerOptions: { baseUrl: '.', paths: { thing: ['fallback/thing', 'preferred/thing'], other: ['rel'] } } },
+];
+
+const INITIAL = {
+  'entry.ts': ENTRY_A,
+  'sub/user.ts': VARIANTS['sub/user.ts'][0],
+  'fallback/thing.ts': VARIANTS['fallback/thing.ts'][0],
+  'fallback/other.ts': VARIANTS['fallback/other.ts'][0],
+  'rel.js': VARIANTS['rel.js'][0],
+  'lazy/index.js': VARIANTS['lazy/index.js'][0],
+  'src/int/index.ts': VARIANTS['src/int/index.ts'][0],
+  'package.json': VARIANTS['package.json'][0],
+  'node_modules/pkg/package.json': VARIANTS['node_modules/pkg/package.json'][0],
+  'node_modules/pkg/b.js': VARIANTS['node_modules/pkg/b.js'][0],
+};
+
+function prng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// One step: add, remove or change a few files. Returns { path: content | null }.
+function randomStep(rand, files) {
+  const step = {};
+  const count = 1 + Math.floor(rand() * 3);
+  const names = Object.keys(VARIANTS);
+  for (let i = 0; i < count; i++) {
+    const name = names[Math.floor(rand() * names.length)];
+    if (name === 'entry.ts') {
+      step[name] = VARIANTS[name][Math.floor(rand() * 2)];
+      continue;
+    }
+    const present = Object.prototype.hasOwnProperty.call({ ...files, ...step }, name) && ({ ...files, ...step })[name] !== null;
+    const variants = VARIANTS[name];
+    if (present && (variants.length === 1 || rand() < 0.5)) step[name] = null;
+    else step[name] = variants[Math.floor(rand() * variants.length)];
+  }
+  return step;
+}
+
+function snapshot(graph, rel) {
+  const out = {};
+  for (const [file, node] of graph.nodes) {
+    out[rel(file)] = node.edges
+      .map((e) => `${e.kind}:${e.specifier}->${e.to ? rel(e.to) : '-'}:${e.resolved}`)
+      .sort();
+  }
+  return out;
+}
+
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
+const STEPS = 12;
+
+test('update() on in-memory files gives the edges of a fresh build after random add/remove/change sequences', () => {
+  for (const seed of SEEDS) {
+    const rand = prng(seed);
+    const tsconfig = { baseUrl: '.', paths: TSCONFIGS[0].compilerOptions.paths };
+    const files = { ...INITIAL };
+    const options = { entry: 'entry.ts', tsconfig, resolveNodeModules: true };
+    const graph = buildDependencyGraph({ ...options, files: { ...files } });
+    const history = [];
+    for (let i = 0; i < STEPS; i++) {
+      const step = randomStep(rand, files);
+      history.push(step);
+      for (const [k, v] of Object.entries(step)) {
+        if (v === null) delete files[k];
+        else files[k] = v;
+      }
+      graph.update(Object.keys(step), { files: step });
+      const fresh = buildDependencyGraph({ ...options, files: { ...files } });
+      const id = (f) => f;
+      assert.deepEqual(snapshot(graph, id), snapshot(fresh, id), `seed ${seed}, steps ${JSON.stringify(history)}`);
+    }
+  }
+});
+
+test('update() on disk gives the edges of a fresh build after random add/remove/change sequences', () => {
+  for (const seed of SEEDS) {
+    const rand = prng(seed + 100);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-graph-update-')));
+    try {
+      const write = (name, content) => {
+        const abs = path.join(root, name);
+        if (content === null) {
+          fs.rmSync(abs, { force: true });
+        } else {
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.writeFileSync(abs, content);
+        }
+        return abs;
+      };
+      const files = { ...INITIAL };
+      for (const [k, v] of Object.entries(files)) write(k, v);
+      let tsconfigIndex = 0;
+      write('tsconfig.json', JSON.stringify(TSCONFIGS[0]));
+      const options = { entry: path.join(root, 'entry.ts'), tsconfig: path.join(root, 'tsconfig.json'), resolveNodeModules: true };
+      const graph = buildDependencyGraph(options);
+      const rel = (f) => path.relative(root, f);
+      const history = [];
+      for (let i = 0; i < STEPS; i++) {
+        const step = randomStep(rand, files);
+        const changed = [];
+        if (rand() < 0.15) {
+          tsconfigIndex = 1 - tsconfigIndex;
+          changed.push(write('tsconfig.json', JSON.stringify(TSCONFIGS[tsconfigIndex])));
+          step['tsconfig.json'] = `#${tsconfigIndex}`;
+        }
+        history.push(step);
+        for (const [k, v] of Object.entries(step)) {
+          if (k === 'tsconfig.json') continue;
+          changed.push(write(k, v));
+          if (v === null) delete files[k];
+          else files[k] = v;
+        }
+        graph.update(changed);
+        const fresh = buildDependencyGraph(options);
+        assert.deepEqual(snapshot(graph, rel), snapshot(fresh, rel), `seed ${seed}, steps ${JSON.stringify(history)}`);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('update() follows a tsconfig paths target that appears in another directory', () => {
+  const tsconfig = { baseUrl: '.', paths: { thing: ['preferred/thing', 'fallback/thing'] } };
+  const files = { 'entry.ts': "import 'thing';", 'fallback/thing.ts': 'export const t = 1;' };
+  const graph = buildDependencyGraph({ entry: 'entry.ts', tsconfig, files: { ...files } });
+  assert.equal(graph.nodes.get('entry.ts').edges[0].to, 'fallback/thing.ts');
+  graph.update(['preferred/thing.ts'], { files: { 'preferred/thing.ts': 'export const t = 2;' } });
+  assert.equal(graph.nodes.get('entry.ts').edges[0].to, 'preferred/thing.ts');
+  assert.equal(graph.nodes.has('fallback/thing.ts'), false);
+});

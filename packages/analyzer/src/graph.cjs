@@ -981,6 +981,16 @@ class DependencyGraph {
   update(changedFiles, opts = {}) {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
     const updatedFiles = opts.files ? normalizeFileMap(opts.files) : null;
+    const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+    const changedKeys = list.map(f => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))));
+    // Which changed files existed before this update, as far as it can be known: a file that
+    // appears or disappears can change how any specifier resolves (tsconfig `paths` with several
+    // targets, `exports` / `imports` maps, a nearer `node_modules`), so it re-resolves every edge.
+    const existedBefore = new Map();
+    for (const key of changedKeys) {
+      if (this.fileMap && updatedFiles) existedBefore.set(key, hasOwn(this.fileMap, key));
+      else existedBefore.set(key, this._knownToExist(key));
+    }
     if (updatedFiles && this.fileMap) {
       for (const [k, v] of Object.entries(updatedFiles)) {
         if (v === null || v === undefined) delete this.fileMap[k];
@@ -991,16 +1001,32 @@ class DependencyGraph {
     const touchedDirs = new Set();
     const changedSet = new Set();
     let manifestChanged = false;
-    for (let i = 0; i < list.length; i++) {
-      const key = this.fileMap ? normalizeVirtualPath(list[i]) : toPosix(path.resolve(list[i]));
+    let existenceChanged = false;
+    for (let i = 0; i < changedKeys.length; i++) {
+      const key = changedKeys[i];
       changedSet.add(key);
       if (this.cache) this.cache.invalidate(key);
       const base = path.posix.basename(key);
-      if (base === 'package.json' || base === 'tsconfig.json') manifestChanged = true;
+      if (base === 'package.json' || /^tsconfig.*\.json$/.test(base) ||
+          (this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key)) {
+        manifestChanged = true;
+      }
+      const existsNow = this.fileMap ? hasOwn(this.fileMap, key) : fs.existsSync(key);
+      if (existedBefore.get(key) !== existsNow) existenceChanged = true;
       touchedDirs.add(this.fileMap ? path.posix.dirname(key) : path.dirname(key));
     }
+    // A new or removed file can also create or remove its directory, which the listing of every
+    // ancestor records.
+    const invalidated = new Set();
     for (const d of touchedDirs) {
-      this.resolver.invalidateDir(d);
+      let cur = d;
+      for (let depth = 0; depth < 256 && !invalidated.has(cur); depth++) {
+        invalidated.add(cur);
+        this.resolver.invalidateDir(cur);
+        const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
     }
     if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
       this.resolver.reloadTsconfig();
@@ -1041,7 +1067,7 @@ class DependencyGraph {
     //    deletions, extension priority changes (.js -> .ts), or manifest updates.
     for (const [file, node] of this.nodes.entries()) {
       if (changedSet.has(file) || !node.analysis) continue;
-      let needsReresolve = manifestChanged;
+      let needsReresolve = manifestChanged || existenceChanged;
       if (!needsReresolve) {
         for (let i = 0; i < node.edges.length; i++) {
           const e = node.edges[i];
@@ -1106,6 +1132,20 @@ class DependencyGraph {
     }
 
     return this;
+  }
+
+  /**
+   * True when `file` is known to have existed before the current update: it is a node of the graph
+   * that was read, or the resolver's cached listing of its directory has it. Unknown counts as not
+   * existing, which makes the caller re-resolve every edge.
+   */
+  _knownToExist(file) {
+    const node = this.nodes.get(file);
+    if (node && node.analysis) return true;
+    if (this.fileMap) return false;
+    const cache = this.resolver && this.resolver.dirCache;
+    const entries = cache instanceof Map ? cache.get(path.dirname(file)) : undefined;
+    return Boolean(entries && entries.files && entries.files.has(path.basename(file)));
   }
 
   _analyzeAndInsertNode(file) {
