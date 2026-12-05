@@ -314,6 +314,7 @@ typedef struct {
   uint32_t deferred_arrow_brace_depth;
   uint32_t deferred_arrow_paren_depth;
   uint32_t deferred_arrow_bracket_depth;
+  bool init_names_blocked; /* an undecided `<...>` span: later commas may separate types */
   uint32_t deferred_arrow_ternaries; /* `?` of conditionals open in the arrow body, at its own depth */
   bool has_import_meta;
   bool meta_url;
@@ -390,6 +391,7 @@ static inline void an_end_init(an_ctx_t *c) {
   c->in_export_var = false;
   c->in_top_var = false;
   c->in_default_expr = false;
+  c->init_names_blocked = false;
   c->init_phase = AN_INIT_PATTERN;
   an_reset_deferred(c);
 }
@@ -891,9 +893,11 @@ static void an_on_line_break(an_ctx_t *c) {
 }
 
 #define AN_TYPE_SPAN_LIMIT 4096U
+/* Returned when the lookahead limit is reached before the span is decided either way. */
+#define AN_TYPE_SPAN_UNDECIDED UINT32_MAX
 
 /* Reads `<...>` at `start` as TypeScript type arguments or type parameters and returns the offset
- * after the closing `>`, or 0 when the span cannot be read as types. Anything that could run code
+ * after the closing `>`, 0 when the span cannot be read as types, or AN_TYPE_SPAN_UNDECIDED. Anything that could run code
  * (a call, `new`, a template, an update or arithmetic operator) makes it 0, so skipping the span
  * never hides an effect. `after_operand` is true when `<` follows a complete operand, where it
  * could also be a comparison: an assignment inside then makes it 0. `*member` is set when the span
@@ -1006,7 +1010,97 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool after_oper
     }
     p++;
   }
-  return 0;
+  return (limit < c->len) ? AN_TYPE_SPAN_UNDECIDED : 0;
+}
+
+/* TypeScript `enum Name { A = <expr>, ... }` evaluates its member initializers when the module
+ * loads. `p` is the offset after the `enum` keyword or after the name. The body is read ahead, since
+ * the main loop skips it: anything that is not plainly a constant expression counts as an effect, a
+ * member access as an unknown one. `c->pos` is left unchanged. */
+static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
+  const uint8_t *s = c->src;
+  uint32_t len = c->len;
+  uint32_t save = c->pos;
+  c->pos = p;
+  an_skip_ws_and_comments(c);
+  uint32_t name_s = 0, name_e = 0;
+  if (c->pos < len && an_is_id_start_at(s, c->pos, len)) {
+    an_scan_ident(c, &name_s, &name_e);
+    an_skip_ws_and_comments(c);
+  }
+  if (c->pos >= len || s[c->pos] != '{') {
+    c->pos = save;
+    return;
+  }
+  uint32_t q = c->pos + 1U;
+  bool operand = false;
+  bool effect = false;
+  bool unknown = false;
+  while (q < len && !effect) {
+    uint8_t b = s[q];
+    if (b == '}') break;
+    if (b == '\'' || b == '"') {
+      c->pos = q;
+      an_scan_string(c, NULL, NULL);
+      q = c->pos;
+      operand = true;
+    } else if (b == '/' && q + 1U < len && (s[q + 1U] == '/' || s[q + 1U] == '*')) {
+      c->pos = q;
+      if (s[q + 1U] == '/') an_skip_line_comment(c);
+      else an_skip_block_comment(c);
+      q = c->pos;
+    } else if (an_is_ws(b)) {
+      q++;
+    } else if (b >= '0' && b <= '9') {
+      q++;
+      while (q < len && (an_is_id_cont_at(s, q, len) || s[q] == '.')) q++;
+      operand = true;
+    } else if (an_is_id_start_at(s, q, len)) {
+      uint32_t id_s = q;
+      q++;
+      while (q < len && an_is_id_cont_at(s, q, len)) q++;
+      uint32_t id_len = q - id_s;
+      if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0) ||
+          (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
+          (id_len == 6U && memcmp(s + id_s, "delete", 6U) == 0)) {
+        effect = true;
+      }
+      /* `Name.Member` with the enum's own name reads a member defined above: no getter can run. */
+      if (name_e > name_s && id_len == name_e - name_s && memcmp(s + id_s, s + name_s, id_len) == 0 &&
+          q < len && s[q] == '.' && q + 1U < len && an_is_id_start_at(s, q + 1U, len)) {
+        q += 2U;
+        while (q < len && an_is_id_cont_at(s, q, len)) q++;
+      }
+      operand = true;
+    } else if (b == '(') {
+      if (operand) effect = true; /* Call */
+      q++;
+    } else if (b == ')') {
+      operand = true;
+      q++;
+    } else if (b == '.') {
+      unknown = true; /* Member access may invoke a getter */
+      operand = false;
+      q++;
+    } else if (b == '+' || b == '-') {
+      if (q + 1U < len && s[q + 1U] == b) effect = true; /* `++` / `--` */
+      operand = false;
+      q++;
+    } else if (b == '/') {
+      if (!operand) effect = true; /* A regular expression: its text cannot be skipped here */
+      operand = false;
+      q++;
+    } else if (b == '=' || b == ',' || b == '*' || b == '%' || b == '|' || b == '&' || b == '^' ||
+               b == '~' || b == '<' || b == '>') {
+      operand = false;
+      q++;
+    } else {
+      effect = true; /* Template, computed name, object or array literal, conditional, ... */
+    }
+  }
+  if (effect) c->has_side_effect = true;
+  else if (unknown) c->has_unknown_effect = true;
+  c->pos = save;
 }
 
 /* Records every `import("specifier")` type inside the matched type span [start, end) as a type-only
@@ -1793,6 +1887,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_DEFAULT,
                 stmt_start, c->pos, TMT_AN_NONE, TMT_AN_NONE, TMT_AN_NONE, TMT_AN_NONE,
                 TMT_AN_DECL_EXPORT_ASSIGN);
+    /* The assigned expression is evaluated when the module loads, like a default export. */
+    an_end_init(c);
+    c->in_default_expr = true;
+    c->init_phase = AN_INIT_VALUE;
     c->prev_tok = PREV_OTHER;
     return;
   }
@@ -2164,7 +2262,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       an_skip_ws_and_comments(c);
       uint32_t ns = 0, ne = 0;
       if (an_scan_ident(c, &ns, &ne)) {
-        if (!is_declare) c->has_non_facade = true;
+        if (!is_declare) {
+          c->has_non_facade = true;
+          an_note_enum_members(c, ns);
+        }
         an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                     stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_ENUM);
       }
@@ -2179,7 +2280,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
-      if (!is_declare) c->has_non_facade = true;
+      if (!is_declare) {
+        c->has_non_facade = true;
+        an_note_enum_members(c, ns);
+      }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                   stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_ENUM);
     }
@@ -2193,7 +2297,12 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
-      if (!is_declare) c->has_non_facade = true;
+      if (!is_declare) {
+        c->has_non_facade = true;
+        /* A namespace body is code that runs when the module loads. Its statements are not scanned
+         * one by one, so it counts as having effects, as a namespace that is not exported does. */
+        c->has_side_effect = true;
+      }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                   stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_NAMESPACE);
     }
@@ -2319,12 +2428,16 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
 
 static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module) {
   uint32_t save = c->pos;
+  /* `module` / `exports` that starts a statement without being an export assignment is an
+   * expression statement (`module.hot.accept()`) or TypeScript `module M { ... }`: both run code. */
+  bool starts_statement = (c->brace_depth == 0 && c->prev_tok == PREV_STMT_START);
   an_skip_ws_and_comments(c);
 
   if (is_module) {
     /* Expect `.exports` */
     if (c->pos >= c->len || c->src[c->pos] != '.') {
       c->pos = save;
+      if (starts_statement) { c->has_non_facade = true; c->has_side_effect = true; }
       c->prev_tok = PREV_EXPR_END;
       return;
     }
@@ -2332,6 +2445,7 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
     an_skip_ws_and_comments(c);
     if (!an_match_kw(c, c->pos, "exports", 7U)) {
       c->pos = save;
+      if (starts_statement) { c->has_non_facade = true; c->has_side_effect = true; }
       c->prev_tok = PREV_EXPR_END;
       return;
     }
@@ -2369,12 +2483,16 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
         return;
       }
       c->pos = after_prop;
+      if (starts_statement) { c->has_non_facade = true; c->has_side_effect = true; }
       c->prev_tok = PREV_EXPR_END;
       return;
     }
   }
 
+  /* `exports["name"] = value` stays what it was: an export assignment that is not recorded. */
+  bool bracket_assign = (c->pos < c->len && c->src[c->pos] == '[');
   c->pos = save;
+  if (starts_statement && !bracket_assign) { c->has_non_facade = true; c->has_side_effect = true; }
   c->prev_tok = PREV_EXPR_END;
 }
 
@@ -2903,7 +3021,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         /* A top-level `,` separates declarators. `export default` takes a single expression, so
          * nothing is declared after a `,` there. */
         if (!ctx.in_default_expr) ctx.init_phase = AN_INIT_PATTERN;
-        if (ctx.in_export_var) {
+        if (ctx.in_export_var && !ctx.init_names_blocked) {
           an_skip_ws_and_comments(&ctx);
           an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
           ctx.prev_tok = PREV_EXPR_END;
@@ -3255,8 +3373,29 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           (id_len == 4U && memcmp(src + id_s, "type", 4U) == 0) ||
           (id_len == 9U && memcmp(src + id_s, "interface", 9U) == 0) ||
           (id_len == 7U && memcmp(src + id_s, "declare", 7U) == 0);
+        bool is_enum = (id_len == 4U && memcmp(src + id_s, "enum", 4U) == 0);
+        bool is_const_enum = false;
+        bool is_abstract_class = false;
+        if (!is_enum && ((id_len == 5U && memcmp(src + id_s, "const", 5U) == 0) ||
+                         (id_len == 8U && memcmp(src + id_s, "abstract", 8U) == 0))) {
+          uint32_t save_p = ctx.pos;
+          an_skip_ws_and_comments(&ctx);
+          if (id_len == 5U) is_const_enum = an_match_kw(&ctx, ctx.pos, "enum", 4U);
+          else is_abstract_class = an_match_kw(&ctx, ctx.pos, "class", 5U);
+          uint32_t next_p = ctx.pos;
+          ctx.pos = save_p;
+          if (is_const_enum) an_note_enum_members(&ctx, next_p + 4U);
+        }
+        if (is_enum) an_note_enum_members(&ctx, ctx.pos);
+        if (is_abstract_class) {
+          /* `abstract class`: the `class` keyword that follows starts the declaration. */
+          ctx.has_non_facade = true;
+          continue;
+        }
         if (is_type_decl) {
           ctx.in_type_stmt = true;
+        } else if (is_const_enum) {
+          ctx.has_non_facade = true; /* The `enum` keyword that follows is not at a statement start. */
         } else {
           ctx.has_non_facade = true;
           if (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
@@ -3279,8 +3418,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
             (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) ||
             (id_len == 5U && memcmp(src + id_s, "async", 5U) == 0) ||
-            (id_len == 4U && memcmp(src + id_s, "enum", 4U) == 0) ||
-            (id_len == 8U && memcmp(src + id_s, "abstract", 8U) == 0);
+            is_enum;
           if (!is_pure_decl) {
             ctx.stmt_start_ident = true;
             ctx.has_side_effect = true;
@@ -3373,7 +3511,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       bool after_operand = (ctx.prev_tok == PREV_EXPR_END);
       bool member = false;
       uint32_t type_end = an_match_type_angle(&ctx, ctx.pos, after_operand, &member);
-      if (type_end != 0) {
+      if (type_end == AN_TYPE_SPAN_UNDECIDED) {
+        /* Too long to decide. Nothing after it in this statement is trusted: it may still run code,
+         * and its commas may separate types, so they register no declarator. */
+        ctx.has_unknown_effect = true;
+        ctx.init_names_blocked = true;
+      } else if (type_end != 0) {
         if (member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
         an_record_type_imports(&ctx, ctx.pos, type_end);
         for (uint32_t p = ctx.pos; p < type_end && !ctx.non_ascii; p++) {
@@ -3416,6 +3559,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.has_side_effect = true;
     }
     ctx.stmt_start_ident = false;
+    if (b == '!' && ctx.prev_tok == PREV_EXPR_END && !(ctx.pos + 1U < len && src[ctx.pos + 1U] == '=')) {
+      /* TypeScript non-null assertion `x!`: the operand stays complete, so `f!()` is a call and
+       * `a!.b` a member access. JavaScript has no `!` after an operand other than `!=` / `!==`. */
+      ctx.pos++;
+      continue;
+    }
     if (b >= 0x80U) ctx.non_ascii = true;
     ctx.pos++;
     ctx.prev_tok = PREV_OTHER;

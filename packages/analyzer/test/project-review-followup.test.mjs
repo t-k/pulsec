@@ -320,6 +320,71 @@ test('a type statement ends at a line break, also inside a comment or as U+2028/
   }
 });
 
+test('TypeScript-only syntax that runs code on load is never pure', () => {
+  for (const source of [
+    // Non-null assertion before a call, a member call or an index call.
+    'const a = f!();', 'const a = f!.g();', 'const a = a!.b!();', 'const a = x![0]();', 'const a = new C!();',
+    'export default f!();', 'export const a = f!()', 'const a = f!<string>();', 'const a = b!\nf();',
+    // Enum member initializers.
+    'enum E { A = f() }', 'export enum E { A = f() }', 'const enum E { A = f() }', 'export const enum E { A = f() }',
+    'enum E { A = 1, B = "x".length, C = g() }', 'enum E { A = new X }', 'enum E { A = `${f()}` }',
+    'enum E { A = /}/.test(x) ? 1 : 2, B = f() }', 'enum E { A = B.C }', 'enum E { A }\nf();', 'declare enum E { A }\nf();',
+    // Abstract classes follow the rules of other classes.
+    'abstract class Q { static x = f() }', 'export abstract class Q { static x = f() }',
+    'export default abstract class Q { static x = f() }', 'export default abstract class { static x = f() }',
+    'abstract class Q { static { f() } }', 'abstract class Q { [k()]() {} }', 'abstract class Q extends f() {}',
+    'abstract class Q { abstract m(): void; static y = g() }', 'abstract class Q { private static readonly x: number = f() }',
+    'abstract class Q { abstract m(): void }\nf();',
+    // Namespaces and export assignment.
+    'namespace N { f(); }', 'export namespace N { f(); }', 'module M { f(); }', 'namespace A.B { f(); }',
+    'export = f();', 'export = { a: g() };', 'module.hot.accept();', 'module.exports.__defineGetter__("a", g);',
+    'export enum E { A = 1, B = Other.A }',
+    // Decorators, accessors, parameter properties, satisfies, overloads, declare forms before code.
+    '@dec() class Q {}', '@dec(1) export class Q {}', 'class Q { @dec() m() {} }', 'class Q { static accessor x = f() }',
+    'class Q { constructor(private a = 1) {} }\nf();', 'const a = f() satisfies Foo;', 'const a = x satisfies Foo<string>\nf();',
+    'function over(a: number): void\nfunction over(a: any) {}\nf();', 'declare function d(a: number): void;\nf();',
+    'declare class D { m(): void }\nf();', 'declare module "m" { export const x: number }\nf();',
+    'const a = x as\nconst\nf();', 'const a = x as\nconst, b = f();',
+  ]) {
+    assert.notEqual(analyzeModule(source).sideEffectStatus, 'pure', JSON.stringify(source));
+  }
+  for (const source of [
+    'const a = b!;', 'export const a = b! as Foo;', 'const a = b != c;', 'const a = b !== c',
+    'enum E { A, B = 2, C = 1 << 3, D = (A | B) + 1, S = "s" }', 'export enum E { A = 1, B = 2, C = E.A | E.B }',
+    'exports["default"] = value;', 'module.exports = value;', 'exports.a = value;',
+'export const enum E { A = -1, B = ~A }',
+    'declare enum E { A = 1 }', 'export declare enum E { A }', 'declare const enum E { A }',
+    'abstract class Q { abstract m(): void }', 'export abstract class Q { m() { f() } }',
+    'export default abstract class Q { m(): void { f() } }',
+    'declare namespace N { const x: number; function g(): void }', 'declare module "m" { export const x: number }',
+    'declare function d(a: number): void;', 'declare class D { m(): void; static x: number }',
+    'function over(a: number): void;\nfunction over(a: string): void;\nfunction over(a: any) { f() }',
+    'class Q { constructor(private a: number, public readonly b = 1) { f() } }',
+    'const a = { b: 1 } satisfies Foo;', 'const a = x as\nconst', 'const a = [1, 2] as\nconst\nexport const z = 1',
+    'export = Foo;',
+  ]) {
+    assert.equal(analyzeModule(source).sideEffectStatus, 'pure', JSON.stringify(source));
+  }
+  assert.deepEqual(exportNames(analyzeModule('export enum E { A = 1, B = 2 }\nconst a = 1, b = 2;')), ['E']);
+});
+
+test('a type argument list longer than the lookahead limit hides no effect and adds no export', () => {
+  const long = Array.from({ length: 900 }, (_, i) => `T${i}`).join(', ');
+  assert.ok(long.length > 4096);
+  for (const source of [
+    `export const m = new Map<${long}>();`,
+    `export const m = make<${long}>();`,
+    `export const m: Foo<${long}> = make();`,
+    `export const m = x as Foo<${long}>\nf();`,
+    `export default y as Foo<${long}>\nf();`,
+    `export type A = Foo<${long}>\nf();`,
+  ]) {
+    const analysis = analyzeModule(source);
+    assert.notEqual(analysis.sideEffectStatus, 'pure', source.slice(0, 40));
+    assert.ok(exportNames(analysis).every((name) => ['m', 'default', 'A'].includes(name)), source.slice(0, 40) + ' ' + exportNames(analysis).slice(0, 5));
+  }
+});
+
 test('TypeScript shapes found by comparing against real-world sources', () => {
   const status = (source, options) => analyzeModule(source, options).sideEffectStatus;
   const typeImports = (source) => analyzeModule(source).imports.map((entry) => entry.specifier ?? entry.source);
