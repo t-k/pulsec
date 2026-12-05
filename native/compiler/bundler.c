@@ -6286,7 +6286,13 @@ static bool bnd_let_decl_has_init(const bnd_mod_t *m, uint32_t d) {
     uint8_t c = m->js[k];
     if (c == '"' || c == '\'' || c == '`') {
       uint8_t q = c; k++;
-      while (k < dc->name_start && m->js[k] != q) { if (m->js[k] == '\\' && k + 1U < dc->name_start) k += 2U; else k++; }
+      while (k < dc->name_start && m->js[k] != q) {
+        if (m->js[k] == '\\' && k + 1U < dc->name_start) k += 2U;
+        /* A substitution is code that may hold templates of its own (`${`(`}`) */
+        else if (q == '`' && m->js[k] == '$' && k + 1U < dc->name_start && m->js[k + 1U] == '{') {
+          k = bnd_skip_template_subst(m->js, dc->name_start, k + 1U);
+        } else k++;
+      }
       if (k < dc->name_start) k++;
       prev_sig = '0';
       continue;
@@ -7251,19 +7257,8 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
             bool is_prop_or_method = (np < m->js_len && m->js[np] == ':');
             if (!is_prop_or_method && np < m->js_len && m->js[np] == '(') {
               /* Check if `arguments(...) {` is an object/class method definition (Sol R4 #4) */
-              uint32_t mp = np + 1U;
-              uint32_t md = 1U;
-              while (mp < m->js_len && md > 0U) {
-                uint8_t mc = m->js[mp];
-                if (mc == '\'' || mc == '"' || mc == '`') {
-                  mp++; while (mp < m->js_len && m->js[mp] != mc) { if (m->js[mp] == '\\' && mp + 1U < m->js_len) mp++; mp++; }
-                  if (mp < m->js_len) mp++;
-                  continue;
-                }
-                if (mc == '(') md++;
-                else if (mc == ')') md--;
-                mp++;
-              }
+              /* Lexically aware: a `)` or `{` in a template (`${`){`}`), string or regex is not the list end */
+              uint32_t mp = bnd_skip_balanced(m->js, m->js_len, np, '(', ')');
               while (mp < m->js_len && (m->js[mp] == ' ' || m->js[mp] == '\t' || m->js[mp] == '\r' || m->js[mp] == '\n')) mp++;
               if (mp < m->js_len && m->js[mp] == '{') is_prop_or_method = true;
             }

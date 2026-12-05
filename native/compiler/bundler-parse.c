@@ -1347,6 +1347,16 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
 }
 
 /* Find top-level statement end token index (inclusive). */
+/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
+ * substitution and a chunk starting with `}` closes one. */
+static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
+  int32_t d = 0;
+  if (src[t->start] == '}') d--;
+  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
+  return d;
+}
+
 static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
   /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
   if (toks[start].kind == BT_IDENT && b_tok_eq(src, &toks[start], "import", 6U) &&
@@ -1378,7 +1388,10 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
   }
 
   uint32_t pdep = 0, bdep = 0, cdep = 0;
+  /* Open template substitutions: nothing inside `${ ... }` ends the statement (`${\nfunction () {}()\n}`). */
+  int32_t tdep = 0;
   for (uint32_t i = start; i < n; i++) {
+    if (toks[i].kind == BT_TEMPLATE) { tdep += bnd_tmpl_depth_delta(src, &toks[i]); continue; }
     if (b_is_p(src, &toks[i], '(')) { pdep++; continue; }
     if (b_is_p(src, &toks[i], ')')) { if (pdep > 0) pdep--; continue; }
     if (b_is_p(src, &toks[i], '[')) { bdep++; continue; }
@@ -1386,7 +1399,7 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
     if (b_is_p(src, &toks[i], '{')) { cdep++; continue; }
     if (b_is_p(src, &toks[i], '}')) {
       if (cdep > 0) cdep--;
-      if (pdep == 0 && bdep == 0 && cdep == 0) {
+      if (pdep == 0 && bdep == 0 && cdep == 0 && tdep <= 0) {
         /* If block closes a declaration/control statement, check if followed by `else`/`catch`/`finally` or `;` */
         if (i + 1U < n && b_is_p(src, &toks[i + 1U], ';')) return i + 1U;
         if (i + 1U < n && toks[i + 1U].kind == BT_IDENT &&
@@ -1413,7 +1426,7 @@ static uint32_t find_stmt_end(const uint8_t *src, const bnd_tok_t *toks, uint32_
       }
       continue;
     }
-    if (pdep == 0 && bdep == 0 && cdep == 0) {
+    if (pdep == 0 && bdep == 0 && cdep == 0 && tdep <= 0) {
       if (b_is_p(src, &toks[i], ';')) return i;
       /* ASI boundary at newline when next token starts a new top-level keyword */
       if (i > start && (toks[i].flags & BTF_HAD_NL) && toks[i].kind == BT_IDENT && !(toks[i].flags & BTF_PROP_ACCESS)) {
@@ -1566,16 +1579,6 @@ static inline int32_t find_import_by_local_h(const bnd_mod_t *m, const bnd_name_
 /* -------------------------------------------------------------------------
  * Parse & Strip Entry Point (thread-safe per module)
  * ------------------------------------------------------------------------- */
-
-/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
- * substitution and a chunk starting with `}` closes one. */
-static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
-  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
-  int32_t d = 0;
-  if (src[t->start] == '}') d--;
-  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
-  return d;
-}
 
 /* Recursively collect top-level destructuring bindings from `{ a, b: c = 1, ...rest }` or `[x, y]`.
  * Marks shorthand object bindings (`{ isArray }`) with `is_shorthand = true` so Scope Hoisting

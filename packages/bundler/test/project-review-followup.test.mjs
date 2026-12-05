@@ -1182,3 +1182,52 @@ test('a namespace call keeps its receiver when the function reads `this` after a
   for (const [name, source] of Object.entries(deps)) writeFiles(tmp, { [`dep-${name}.mjs`]: `${source}\n` });
   await assertAllSameAsEsm(tmp, Object.fromEntries(Object.keys(deps).map((n) => [n, `import * as ns from "./dep-${n}.mjs";\nglobalThis.__followup = [ns.f(), (0, ns.f)()];`])), { variants: [['ns', '']] });
 }));
+
+test('an uninitialized `let` after a nested template in a top-level-await module is undefined, not the TDZ marker', withTmp('pulsec-bnd-followup-tla-let-', async (tmp) => {
+  const deps = {
+    'paren-in-nested': 'await 0;\nexport let y = `${`(`}`, z;\nexport function setZ() { z = 9; }\n',
+    'bracket-in-nested': 'await 0;\nexport let y = `${`[{`}`, z;\nexport function setZ() { z = 9; }\n',
+    'close-in-nested': 'await 0;\nexport let y = `${`}`}`, z;\nexport function setZ() { z = 9; }\n',
+    'regex-then-template': 'await 0;\nexport let y = /`/.source, z;\nexport function setZ() { z = 9; }\n',
+    'pattern-after-template': 'await 0;\nexport let y = `${`(`}`, { z } = { z: undefined };\nexport function setZ() { z = 9; }\n',
+  };
+  for (const [name, source] of Object.entries(deps)) {
+    writeFiles(tmp, { [`dep-${name}.mjs`]: source, [`entry-${name}.mjs`]: `export { y, z, setZ } from "./dep-${name}.mjs";\n` });
+    const native = await import(path.join(tmp, `entry-${name}.mjs`));
+    const want = [native.y, native.z];
+    const code = bundle({ entry: path.join(tmp, `entry-${name}.mjs`), format: 'esm' }).code;
+    fs.writeFileSync(path.join(tmp, `out-${name}.mjs`), code);
+    const ns = await import(path.join(tmp, `out-${name}.mjs`));
+    assert.deepEqual([ns.y, ns.z], want, `${name}\n${code}`);
+    ns.setZ();
+    assert.equal(ns.z, 9, name);
+  }
+}));
+
+test('top-level `arguments` of a lazily loaded module stays unbound beside templates that look like a method', withTmp('pulsec-bnd-followup-lazy-args-', async (tmp) => {
+  const bodies = {
+    'call-with-nested-template': 'arguments(`${`){`}`)',
+    'call-with-template-text': 'arguments(`){`)',
+    'call-with-string': 'arguments(") {")',
+    'typeof': 'r = typeof arguments',
+  };
+  for (const [name, stmt] of Object.entries(bodies)) {
+    writeFiles(tmp, {
+      [`lazy-${name}.mjs`]: `let r;\ntry { ${stmt}; } catch (e) { r = e.constructor.name; }\nexport { r };\n`,
+      [`entry-${name}.mjs`]: `globalThis.__followup = import("./lazy-${name}.mjs").then((ns) => ns.r);\n`,
+    });
+  }
+  await assertAllSameAsEsm(tmp, Object.fromEntries(Object.keys(bodies).map((n) => [n, `globalThis.__followup = import("./lazy-${n}.mjs").then((ns) => ns.r);`])), { variants: [['lazy', '']] });
+}));
+
+test('a statement does not end inside a template substitution that starts a line with a keyword or a block', withTmp('pulsec-bnd-followup-stmt-tmpl-', async (tmp) => {
+  const cases = {
+    'function-iife': 'const s = `a${\n  function () { return x; }()\n}b`;\nglobalThis.__followup = s;',
+    'class-expression': 'const s = `${\nclass { static n = x }.n\n}`;\nglobalThis.__followup = s;',
+    'nested': 'const s = `${`${\nfunction () { return x; }()\n}`\n}`;\nglobalThis.__followup = s;',
+    'block-then-newline': 'const s = `${(() => { return x; })()\n}${\nfunction () { return 2; }.call()\n}`;\nglobalThis.__followup = s;',
+    'let-and-if': 'let s = `${\n  x ? 1 : 2\n}`\nif (s) s += `${\nfunction () { return 3; }()\n}`\nglobalThis.__followup = s;',
+    'var-after': 'const s = `${\nnew class { v = x }().v\n}`\nvar t = 1\nglobalThis.__followup = [s, t];',
+  };
+  await assertAllSameAsEsm(tmp, cases);
+}));
