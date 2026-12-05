@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { bundle } from '../src/index.mjs';
+import { minifyCode } from '../../minifier/src/index.mjs';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -4925,6 +4926,2005 @@ test('ESM semantics regressions (90f07a8 follow-up)', async () => {
     fs.mkdirSync(out17, { recursive: true });
     fs.writeFileSync(path.join(out17, 'entry.js'), res17.chunks[0].code);
     await assert.rejects(() => import(pathToFileURL(path.join(out17, 'entry.js')).href), SyntaxError, '>16 branches conflict throws SyntaxError');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (8c2d6b4 follow-up)', async () => {
+  const dir = makeTmpDir('pulsec-8c2d6b4-');
+  try {
+    const allCfgs = [
+      ...esmConfigs83689,
+      { format: 'cjs', splitting: false, minify: false },
+      { format: 'cjs', splitting: false, minify: true },
+    ];
+    for (const cfg of allCfgs) {
+      const tag = `fmt=${cfg.format || 'esm'} splitting=${cfg.splitting} minify=${cfg.minify}`;
+
+      /* 1. for-of object destructuring LHS followed by regex literal containing imported name or `};` */
+      const forOfObj = await bundleAndImport83689(dir, 'forOfObjRegex', {
+        'dep.mjs': 'export const n = 3;\n',
+        'entry.mjs': "import { n as divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  let result = 0;\n" +
+          "  for (const { found } of /divisor/.test('divisor') ? [{ found: 3 }] : []) result += found;\n" +
+          "  for (const { found } of /[};]/.test('}') ? [{ found: 4 }] : []) result += found;\n" +
+          "  return result;\n" +
+          "}\n",
+      }, cfg);
+      assert.equal(forOfObj.run(), 7, `for-of object destructuring + regex literal (${tag})`);
+
+      /* 3. Cyclic `import './b.mjs'; export * from './x.cjs';` must not call uninitialized CJS wrapper,
+       *    and reading the same namespace AFTER x.cjs executes must see `v === 42` with identical object */
+      delete globalThis.__seen8c2d;
+      delete globalThis.__ns8c2d;
+      const cycStar = await bundleAndImport83689(dir, 'cycCjsStar', {
+        'entry.mjs': "import './b.mjs';\nexport * from './x.cjs';\nexport const result = globalThis.__seen8c2d;\nexport const after = () => globalThis.__ns8c2d.v;\n",
+        'b.mjs': "import * as a from './entry.mjs';\nglobalThis.__seen8c2d = a.v;\nglobalThis.__ns8c2d = a;\n",
+        'x.cjs': 'exports.v = 42;\n',
+      }, cfg);
+      assert.equal(cycStar.result, undefined, `cyclic export* from CJS before eval (${tag})`);
+      assert.equal(cycStar.after(), 42, `cyclic export* from CJS after eval (${tag})`);
+      delete globalThis.__seen8c2d;
+      delete globalThis.__ns8c2d;
+
+      /* P1: Internal ESM read-only import write `n = 9` must throw TypeError and keep origin `7` */
+      const intWrite = await bundleAndImport83689(dir, 'internalImpWrite', {
+        'dep.mjs': 'export let n = 7; export const read = () => n;\n',
+        'entry.mjs': "import { n, read } from './dep.mjs';\nexport function go() { let err = null; try { n = 9; } catch (e) { err = e.name; } return [err, read()]; }\n",
+      }, cfg);
+      assert.deepEqual(intWrite.go(), ['TypeError', 7], `internal ESM import write throws TypeError (${tag})`);
+
+      /* CJS import then local re-export (`import { n } from './x.cjs'; export { n as result };`) */
+      const cjsLocalReexp = await bundleAndImport83689(dir, 'cjsLocalReexp', {
+        'x.cjs': 'exports.n = 1;\n',
+        'entry.mjs': "import { n } from './x.cjs';\nexport { n as result };\n",
+      }, cfg);
+      assert.equal(cjsLocalReexp.result, 1, `CJS import then local re-export exposes result (${tag})`);
+
+      /* CJS require retry on throw, top-level this === exports, module.loaded === false during init */
+      delete globalThis.__retry8c2d;
+      const cjsSemantics = await bundleAndImport83689(dir, 'cjsRetryThisLoaded', {
+        'flaky.cjs': "globalThis.__retry8c2d = (globalThis.__retry8c2d || 0) + 1; if (globalThis.__retry8c2d === 1) throw new Error('first'); exports.ok = 42;\n",
+        'meta.cjs': 'exports.thisEq = (this === exports); exports.loadedDuring = module.loaded;\n',
+        'runner.cjs': "const meta = require('./meta.cjs');\nexports.run = () => {\n" +
+          "  let firstErr = null;\n" +
+          "  try { require('./flaky.cjs'); } catch (e) { firstErr = e.message; }\n" +
+          "  const second = require('./flaky.cjs').ok;\n" +
+          "  return [firstErr, second, meta.thisEq, meta.loadedDuring];\n" +
+          "};\n",
+        'entry.mjs': "export { run } from './runner.cjs';\n",
+      }, cfg);
+      assert.deepEqual(cjsSemantics.run(), ['first', 42, true, false], `CJS retry, this===exports, module.loaded (${tag})`);
+      delete globalThis.__retry8c2d;
+
+      /* Lexer/minifier: for (const of of [2,3]), debugger\n/a/, return class { ... } / divisor / 2, if (f = () => { {} of / divisor / 2 }) */
+      const lexCases = await bundleAndImport83689(dir, 'lexAndMin8c2d', {
+        'dep.mjs': 'export const n = 3;\n',
+        'entry.mjs': "import { n as divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  let s = 0; for (const of of [2, 3]) s += of;\n" +
+          "  const dbg = (() => { debugger\n/a/.test('a'); return 1; })();\n" +
+          "  const clsDiv = (() => { return class { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "  const of = 12; let fn; if (fn = () => { {} return of / divisor / 2; }) {}\n" +
+          "  return [s, dbg, clsDiv, fn()];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(lexCases.run(), [5, 1, 2, 2], `for-of contextual name, debugger ASI, class expr div, of/div in if (${tag})`);
+
+      /* ESM strict this === undefined & frozen namespace write TypeError (including CJS output) */
+      const strictThis = await bundleAndImport83689(dir, 'strictThisNsWrite', {
+        'dep.mjs': 'export let n = 7;\n',
+        'entry.mjs': "import * as ns from './dep.mjs';\nfunction f() { return this === undefined; }\n" +
+          "export function go() { let err = null; try { ns.n = 9; } catch (e) { err = e.name; } return [f(), err, ns.n]; }\n",
+      }, cfg);
+      assert.deepEqual(strictThis.go(), [true, 'TypeError', 7], `strict this & namespace write TypeError (${tag})`);
+
+      /* 4. Unused CJS named import must not invoke throwing getter */
+      const unusedGetter = await bundleAndImport83689(dir, 'cjsUnusedGetter', {
+        'x.cjs': "exports.n = 1; Reflect.defineProperty(exports, 'n', { enumerable: true, get() { throw new Error('bad'); } });\n",
+        'entry.mjs': "import { n } from './x.cjs';\nexport const result = 5;\n",
+      }, cfg);
+      assert.equal(unusedGetter.result, 5, `unused CJS named import skips throwing getter (${tag})`);
+
+      /* Boundary #1: CJS named import and namespace both snapshot data properties -> [1, 1] */
+      const nsSnap = await bundleAndImport83689(dir, 'cjsNsSnap', {
+        'x.cjs': 'exports.n = 1;\n',
+        'entry.mjs': "import api, { n } from './x.cjs';\nimport * as ns from './x.cjs';\napi.n = 2;\nexport const out = [n, ns.n];\n",
+      }, cfg);
+      assert.deepEqual(nsSnap.out, [1, 1], `CJS named import and namespace both snapshot data property (${tag})`);
+    }
+
+    /* P1: CJS output ordinary external named import & side-effect import */
+    for (const minify of [false, true]) {
+      delete globalThis.__extEff8c2d;
+      const extCjs = await bundleAndImport83689(dir, 'cjsExtImp', {
+        'eff.cjs': 'globalThis.__extEff8c2d = 1;\n',
+        'entry.mjs': "import { basename } from 'node:path';\nimport './eff.cjs';\nexport const out = [basename('/a/b'), globalThis.__extEff8c2d];\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['node:path', './eff.cjs'] });
+      assert.deepEqual(extCjs.out, ['b', 1], `CJS output preserves external named & side-effect imports (minify=${minify})`);
+      delete globalThis.__extEff8c2d;
+    }
+
+    /* P1: 33 external `export *` providers (no 32-provider cap!) + shadowed `const Set = 12` */
+    const r33 = path.join(dir, 'ext-star-33');
+    fs.mkdirSync(path.join(r33, 'node_modules', 'base33'), { recursive: true });
+    fs.writeFileSync(path.join(r33, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r33, 'node_modules', 'base33', 'package.json'), '{"name":"base33","type":"module","exports":{".":"./index.mjs"}}');
+    fs.writeFileSync(path.join(r33, 'node_modules', 'base33', 'index.mjs'), 'export const v = 9;\n');
+    const extList33 = [];
+    let bridge33 = '';
+    for (let i = 0; i < 33; i++) {
+      const pn = `p33-${i}`;
+      extList33.push(pn);
+      fs.mkdirSync(path.join(r33, 'node_modules', pn), { recursive: true });
+      fs.writeFileSync(path.join(r33, 'node_modules', pn, 'package.json'), JSON.stringify({ name: pn, type: 'module', exports: { '.': './index.mjs' } }));
+      fs.writeFileSync(path.join(r33, 'node_modules', pn, 'index.mjs'), i < 2 ? "export { v } from 'base33';\n" : `export const u${i} = ${i};\n`);
+      bridge33 += `export * from '${pn}';\n`;
+    }
+    fs.writeFileSync(path.join(r33, 'bridge.mjs'), bridge33);
+    fs.writeFileSync(path.join(r33, 'entry.mjs'), "import { v } from './bridge.mjs'; import * as ns from './bridge.mjs'; const Set = 12; export const out = [v, ns.v, Set];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r33, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: extList33 });
+      const outDir = path.join(r33, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, [9, 9, 12], `33 external export * + local Set shadow (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* 2. CJS destructuring default with non-ASCII `Δin / 2` and private field `this.#in / 2` */
+    for (const minify of [false, true]) {
+      const destr = await bundleAndImport83689(dir, 'cjsDestrUniPriv', {
+        'ext-cjs.cjs': 'exports.count = 7; exports.read = () => exports.count;\n',
+        'bridge.mjs': "export { count, read } from './ext-cjs.cjs';\n",
+        'entry.mjs': "import { count, read } from './bridge.mjs';\n" +
+          "class Box { #in = 4; test() { let tail; [count, tail = this.#in / 2] = [99]; } }\n" +
+          "export function go() {\n" +
+          "  const errs = []; const Δin = 4; let tail;\n" +
+          "  try { [count, tail = Δin / 2] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { [count, tail = \u00A0typeof /\\)/] = [99]; } catch (e) { errs.push(e.name); }\n" +
+          "  try { new Box().test(); } catch (e) { errs.push(e.name); }\n" +
+          "  return [errs, read()];\n" +
+          "}\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./ext-cjs.cjs'] });
+      assert.deepEqual(destr.go(), [['TypeError', 'TypeError', 'TypeError'], 7], `destructuring Δin/2, NBSP typeof, this.#in/2 trap write (minify=${minify})`);
+    }
+
+    /* Boundary #2: Transitive conditional `base-pkg` ({ node, browser }) re-exported by a-pkg and b-pkg */
+    const rBase = path.join(dir, 'cond-base-transitive');
+    fs.mkdirSync(path.join(rBase, 'node_modules', 'base-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(rBase, 'node_modules', 'a-pkg'), { recursive: true });
+    fs.mkdirSync(path.join(rBase, 'node_modules', 'b-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(rBase, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rBase, 'node_modules', 'base-pkg', 'package.json'), JSON.stringify({
+      name: 'base-pkg', type: 'module',
+      exports: { '.': { browser: './browser.mjs', node: './node.mjs' } },
+    }));
+    fs.writeFileSync(path.join(rBase, 'node_modules', 'base-pkg', 'browser.mjs'), 'export const v = 11;\n');
+    fs.writeFileSync(path.join(rBase, 'node_modules', 'base-pkg', 'node.mjs'), 'export const v = 22;\n');
+    for (const pk of ['a-pkg', 'b-pkg']) {
+      fs.writeFileSync(path.join(rBase, 'node_modules', pk, 'package.json'), JSON.stringify({
+        name: pk, type: 'module', exports: { '.': './index.mjs' },
+      }));
+      fs.writeFileSync(path.join(rBase, 'node_modules', pk, 'index.mjs'), "export { v } from 'base-pkg';\n");
+    }
+    fs.writeFileSync(path.join(rBase, 'bridge.mjs'), "export * from 'a-pkg'; export * from 'b-pkg';\n");
+    fs.writeFileSync(path.join(rBase, 'entry.mjs'), "import { v } from './bridge.mjs'; import * as ns from './bridge.mjs'; export const out = [v, ns.v];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rBase, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['a-pkg', 'b-pkg'] });
+      const outDir = path.join(rBase, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, [22, 22], `transitive conditional base-pkg diamond (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R2 regressions: CJS external import hoisting, cross-module name collision, side-effect order, and sloppy CJS isolation */
+    for (const minify of [false, true]) {
+      delete globalThis.__r2Ord;
+      globalThis.__r2Ord = [];
+      const cjsExtR2 = await bundleAndImport83689(dir, 'cjsExtR2', {
+        'ext-eff.cjs': 'globalThis.__r2Ord.push("ext");\n',
+        'sloppy.cjs': 'exports.isGlobal = function() { return this === globalThis; };\n',
+        'inner.mjs': "import { dirname as f } from 'node:path'; globalThis.__r2Ord.push('inner'); export const d = f('/a/b');\n",
+        'entry.mjs': "import './ext-eff.cjs';\n" +
+          "import { d } from './inner.mjs';\n" +
+          "import sloppy from './sloppy.cjs';\n" +
+          "export const out = [f('/a/b'), d, (0, sloppy.isGlobal)(), this === undefined, [...globalThis.__r2Ord]];\n" +
+          "import { basename as f } from 'node:path';\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['node:path', './ext-eff.cjs'] });
+      assert.deepEqual(cjsExtR2.out, ['b', '/a', true, true, ['ext', 'inner']], `CJS external import hoist/collision/order + sloppy CJS isolation (minify=${minify})`);
+      delete globalThis.__r2Ord;
+    }
+
+    /* R2 regressions: CJS local re-export in splitting + single getter evaluation across local ref and aliases */
+    for (const cfg of allCfgs) {
+      const cjsGetterOnce = await bundleAndImport83689(dir, 'cjsGetterOnce', {
+        'x.cjs': 'let k = 0; Object.defineProperty(exports, "n", { enumerable: true, get() { return ++k; } });\n',
+        'entry.mjs': "import { n } from './x.cjs';\nimport 'node:path';\nexport { n as a, n as b };\nexport const c = n;\n",
+      }, { ...cfg, external: ['node:path'] });
+      assert.deepEqual([cjsGetterOnce.a, cjsGetterOnce.b, cjsGetterOnce.c], [1, 1, 1],
+        `CJS local re-export evaluates getter once and avoids split duplicate decl (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R2 regressions: cyclic namespace Proxy immutability, globalThis/TypeError shadowing, division-before-regex destructuring,
+     * for (const async of /.../), and named/extends class expression division */
+    for (const cfg of allCfgs) {
+      delete globalThis.__r2Ns;
+      const r2Misc = await bundleAndImport83689(dir, 'r2Misc', {
+        'dep.mjs': 'export let n = 7; export const word = 3; export const divisor = 2; export const readN = () => n;\n',
+        'b.mjs': "import * as a from './entry.mjs'; globalThis.__r2Ns = a;\n",
+        'x.cjs': 'exports.v = 42;\n',
+        'entry.mjs': "import './b.mjs';\n" +
+          "export * from './x.cjs';\n" +
+          "import { n, word, divisor, readN } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  const globalThis = {}; const TypeError = {};\n" +
+          "  let err1 = null, err2 = null;\n" +
+          "  try { n = 9; } catch (e) { err1 = e.name; }\n" +
+          "  try { let b; [n, b = 6 / /\\(/.test('(')] = [9]; } catch (e) { err2 = e.name; }\n" +
+          "  let cnt = 0; for (const async of /word/.test('word') ? [word] : []) cnt += async;\n" +
+          "  const clsDiv = (() => { return class Named { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "  const ns = globalThis.__r2Ns || (0, eval)('globalThis').__r2Ns;\n" +
+          "  const setOk = Reflect.set(ns, 'extra', 10);\n" +
+          "  const defOk = Reflect.defineProperty(ns, 'extra', { value: 10 });\n" +
+          "  return [err1, err2, readN(), cnt, clsDiv, setOk, defOk, 'extra' in ns, ns.v];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r2Misc.run(), ['TypeError', 'TypeError', 7, 3, 3, false, false, false, 42],
+        `R2 misc semantics (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r2Ns;
+    }
+
+    /* R2 regressions: conditional exports default fallback (`{"default":{"custom":...},"node":...}`),
+     * divergent multi-branch origin (`u as v` vs `w as v`), and `node:path` + two same-origin `basename` conflict */
+    const rCondR2 = path.join(dir, 'cond-r2');
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'def-fb'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'div-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'div-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'div-b'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'bn-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'bn-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR2, 'node_modules', 'bn-b'), { recursive: true });
+    fs.writeFileSync(path.join(rCondR2, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'def-fb', 'package.json'), JSON.stringify({
+      name: 'def-fb', type: 'module',
+      exports: { '.': { default: { custom: './custom.mjs' }, node: './node.mjs' } },
+    }));
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'def-fb', 'node.mjs'), 'export const fb = 77;\n');
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'div-base', 'package.json'), JSON.stringify({
+      name: 'div-base', type: 'module',
+      exports: { '.': { browser: './browser.mjs', node: './node.mjs' } },
+    }));
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'div-base', 'browser.mjs'), 'const s = 1; export { s as u, s as w };\n');
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'div-base', 'node.mjs'), 'export const u = 1; export const w = 2;\n');
+    for (const [pk, exp] of [['div-a', "export { u as v } from 'div-base';\n"], ['div-b', "export { w as v } from 'div-base';\n"]]) {
+      fs.writeFileSync(path.join(rCondR2, 'node_modules', pk, 'package.json'), JSON.stringify({ name: pk, type: 'module', exports: { '.': './index.mjs' } }));
+      fs.writeFileSync(path.join(rCondR2, 'node_modules', pk, 'index.mjs'), exp);
+    }
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'bn-base', 'package.json'), JSON.stringify({ name: 'bn-base', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR2, 'node_modules', 'bn-base', 'index.mjs'), 'export const basename = () => "custom"; export const ok = 5;\n');
+    for (const pk of ['bn-a', 'bn-b']) {
+      fs.writeFileSync(path.join(rCondR2, 'node_modules', pk, 'package.json'), JSON.stringify({ name: pk, type: 'module', exports: { '.': './index.mjs' } }));
+      fs.writeFileSync(path.join(rCondR2, 'node_modules', pk, 'index.mjs'), "export { basename, ok } from 'bn-base';\n");
+    }
+    fs.writeFileSync(path.join(rCondR2, 'div-bridge.mjs'), "export * from 'div-a'; export * from 'div-b';\n");
+    fs.writeFileSync(path.join(rCondR2, 'bn-bridge.mjs'), "export * from 'bn-a'; export * from 'bn-b'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(rCondR2, 'entry.mjs'),
+      "import { fb } from 'def-fb';\n" +
+      "import * as divNs from './div-bridge.mjs';\n" +
+      "import * as bnNs from './bn-bridge.mjs';\n" +
+      "export const out = [fb, 'v' in divNs, 'basename' in bnNs, bnNs.ok];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rCondR2, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['div-a', 'div-b', 'bn-a', 'bn-b', 'node:path'] });
+      const outDir = path.join(rCondR2, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, [77, false, false, 5], `R2 conditional default fallback, divergent multi-branch, and node:path conflict (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R3 regressions: CJS interleaved internal->external order, require/__ext_imp collision, frozen external ns,
+     * cyclic Proxy preventExtensions safety, nested extends class expression, and constructor/__proto__ same_keys */
+    for (const minify of [false, true]) {
+      globalThis.__r3Ord = [];
+      const cjsR3 = await bundleAndImport83689(dir, 'cjsR3Order', {
+        'dep.mjs': 'globalThis.__r3Ord.push("dep"); export const x = 1;\n',
+        'ext-after.cjs': 'globalThis.__r3Ord.push("ext"); exports.y = 2;\n',
+        'entry.mjs': "import { x } from './dep.mjs';\n" +
+          "import * as extNs from './ext-after.cjs';\n" +
+          "import { basename } from 'node:path';\n" +
+          "export const require = 42;\n" +
+          "export const __ext_imp_m0_0 = 99;\n" +
+          "export const out = [x, extNs.y, basename('/p/q'), require, __ext_imp_m0_0, Reflect.set(extNs, 'extra', 1), [...globalThis.__r3Ord]];\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./ext-after.cjs', 'node:path'] });
+      assert.deepEqual(cjsR3.out, [1, 2, 'q', 42, 99, false, ['dep', 'ext']], `CJS interleaved order + require/holder collision + frozen ext ns (minify=${minify})`);
+      delete globalThis.__r3Ord;
+    }
+
+    for (const cfg of allCfgs) {
+      delete globalThis.__r3Ns;
+      const r3Misc = await bundleAndImport83689(dir, 'r3Misc', {
+        'dep.mjs': 'export const divisor = 2;\n',
+        'b.mjs': "import * as a from './entry.mjs'; Reflect.preventExtensions(a); globalThis.__r3Ns = a;\n",
+        'x.cjs': 'exports.v = 42;\n',
+        'entry.mjs': "import './b.mjs';\nexport * from './x.cjs';\nimport { divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  const nested = (() => { return class X extends (class Y {}) { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "  return [nested, Reflect.ownKeys(globalThis.__r3Ns).includes('v'), globalThis.__r3Ns.v];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r3Misc.run(), [3, true, 42], `R3 nested extends class expr + cyclic Proxy preventExtensions (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r3Ns;
+    }
+
+    /* R3 conditional exports: nested default->browser fallback to node, distinct subpaths same per-branch origin, constructor in same_keys */
+    const rCondR3 = path.join(dir, 'cond-r3');
+    fs.mkdirSync(path.join(rCondR3, 'node_modules', 'def-bn'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR3, 'node_modules', 'sub-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR3, 'node_modules', 'sub-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR3, 'node_modules', 'sub-b'), { recursive: true });
+    fs.writeFileSync(path.join(rCondR3, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'def-bn', 'package.json'), JSON.stringify({
+      name: 'def-bn', type: 'module',
+      exports: { '.': { default: { browser: './b.mjs' }, node: './n.mjs' } },
+    }));
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'def-bn', 'b.mjs'), 'export const val = "browser";\n');
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'def-bn', 'n.mjs'), 'export const val = "node";\n');
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-base', 'package.json'), JSON.stringify({
+      name: 'sub-base', type: 'module',
+      exports: {
+        './left': { browser: './b.mjs', node: './n.mjs' },
+        './right': { browser: './b.mjs', node: './n.mjs' },
+      },
+    }));
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-base', 'b.mjs'), 'export const same = 10;\n');
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-base', 'n.mjs'), 'export const same = 20;\n');
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-a', 'package.json'), JSON.stringify({ name: 'sub-a', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-a', 'index.mjs'), "export { same } from 'sub-base/left'; export const constructor = 1;\n");
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-b', 'package.json'), JSON.stringify({ name: 'sub-b', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR3, 'node_modules', 'sub-b', 'index.mjs'), "export { same } from 'sub-base/right'; export const constructor = 2;\n");
+    fs.writeFileSync(path.join(rCondR3, 'bridge.mjs'), "export * from 'sub-a'; export * from 'sub-b';\n");
+    fs.writeFileSync(path.join(rCondR3, 'entry.mjs'), "import { val } from 'def-bn'; import * as ns from './bridge.mjs'; export const out = [val, ns.same, 'constructor' in ns];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rCondR3, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['sub-a', 'sub-b'] });
+      const outDir = path.join(rCondR3, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, ['node', 20, false], `R3 nested default->browser fallback, distinct subpaths same origin, constructor key (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R4 regressions: CJS internal-CJS -> external order, require shadow with export* ns, frozen `export * as ns from`,
+     * multi-entry split transitive CJS star, swapped/custom conditional exports, extends class & extends [{}] */
+    for (const minify of [false, true]) {
+      globalThis.__r4Ord = [];
+      const cjsR4 = await bundleAndImport83689(dir, 'cjsR4', {
+        'inner.cjs': 'globalThis.__r4Ord.push("inner"); exports.a = 1;\n',
+        'ext-r4.cjs': 'globalThis.__r4Ord.push("ext"); Object.defineProperty(exports, "__esModule", { value: true }); exports.v = 9;\n',
+        'barrel.mjs': "export * from './ext-r4.cjs';\n",
+        'nsre.mjs': "export * as extNs from './ext-r4.cjs';\n",
+        'entry.mjs': "import './inner.cjs';\n" +
+          "import * as bNs from './barrel.mjs';\n" +
+          "import { extNs } from './nsre.mjs';\n" +
+          "export const require = 42;\n" +
+          "export const out = [bNs.v, Reflect.set(extNs, 'v', 2), extNs.v, require, [...globalThis.__r4Ord]];\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./ext-r4.cjs'] });
+      assert.deepEqual(cjsR4.out, [9, false, 9, 42, ['inner', 'ext']], `R4 CJS inner->ext order, require shadow + export* ns, frozen export* as ns (minify=${minify})`);
+      delete globalThis.__r4Ord;
+    }
+
+    /* R4: Multi-entry split transitive CJS star (`entry -> bridge -> mid -> x.cjs`) */
+    const rSplitCjsStar = path.join(dir, 'split-trans-cjs-star');
+    fs.mkdirSync(rSplitCjsStar, { recursive: true });
+    fs.writeFileSync(path.join(rSplitCjsStar, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rSplitCjsStar, 'x.cjs'), 'exports.v = 5;\n');
+    fs.writeFileSync(path.join(rSplitCjsStar, 'mid.mjs'), "export * from './x.cjs';\n");
+    fs.writeFileSync(path.join(rSplitCjsStar, 'bridge.mjs'), "export * from './mid.mjs';\n");
+    fs.writeFileSync(path.join(rSplitCjsStar, 'entry.mjs'), "import * as ns from './bridge.mjs'; export const out = [ns.v, Object.keys(ns)];\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs', 'bridge.mjs'], cwd: rSplitCjsStar, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(rSplitCjsStar, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.out, [5, ['v']], `R4 multi-entry split transitive CJS star (minify=${minify})`);
+    }
+
+    /* R4: `extends class Y {}` and `extends [{}, class Y {}][1]` division + swapped/custom conditional exports */
+    for (const cfg of allCfgs) {
+      const r4Cls = await bundleAndImport83689(dir, 'r4Cls', {
+        'dep.mjs': 'export const divisor = 2;\n',
+        'entry.mjs': "import { divisor } from './dep.mjs';\n" +
+          "export const a = (() => { return class X extends class Y {} { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "export const b = (() => { return class X extends [{}, class Y {}][1] { static valueOf() { return 12; } } / divisor / 2; })();\n",
+      }, cfg);
+      assert.deepEqual([r4Cls.a, r4Cls.b], [3, 3], `R4 extends class & extends [{}] division (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    const rCondR4 = path.join(dir, 'cond-r4');
+    fs.mkdirSync(path.join(rCondR4, 'node_modules', 'swap-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR4, 'node_modules', 'swap-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR4, 'node_modules', 'swap-b'), { recursive: true });
+    fs.writeFileSync(path.join(rCondR4, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-base', 'package.json'), JSON.stringify({
+      name: 'swap-base', type: 'module',
+      exports: {
+        './left': { browser: './a.mjs', node: './b.mjs' },
+        './right': { node: './a.mjs', browser: './b.mjs' },
+      },
+    }));
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-base', 'a.mjs'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-base', 'b.mjs'), 'export const v = 2;\n');
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-a', 'package.json'), JSON.stringify({ name: 'swap-a', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-a', 'index.mjs'), "export { v } from 'swap-base/left';\n");
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-b', 'package.json'), JSON.stringify({ name: 'swap-b', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR4, 'node_modules', 'swap-b', 'index.mjs'), "export { v } from 'swap-base/right';\n");
+    fs.writeFileSync(path.join(rCondR4, 'bridge.mjs'), "export * from 'swap-a'; export * from 'swap-b';\n");
+    fs.writeFileSync(path.join(rCondR4, 'entry.mjs'), "import * as ns from './bridge.mjs'; export const hasV = 'v' in ns;\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rCondR4, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['swap-a', 'swap-b'] });
+      const outDir = path.join(rCondR4, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.equal(mod.hasV, false, `R4 swapped condition map treated as ambiguous (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R5 regressions: CJS named import snapshot before later dep mutation, local `const exports` in side-effect ESM,
+     * `case 1: class C {} /[};]/` vs `new class {} / divisor / 2`, and dotted vs nested condition path ambiguity */
+    for (const cfg of allCfgs) {
+      delete globalThis.__r5Exp;
+      const r5 = await bundleAndImport83689(dir, 'r5Misc', {
+        'a.cjs': 'exports.x = 1;\n',
+        'b.cjs': "const a = require('./a.cjs'); a.x = 2;\n",
+        'side.mjs': 'const exports = { ok: 1 }; globalThis.__r5Exp = exports;\n',
+        'dep.mjs': 'export const divisor = 2;\n',
+        'entry.mjs': "import { x } from './a.cjs';\n" +
+          "import './b.cjs';\n" +
+          "import './side.mjs';\n" +
+          "import { divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  let sw = false;\n" +
+          "  switch (1) { case 1: class C {} sw = /[};]/.test('}'); break; }\n" +
+          "  const nc = new class { valueOf() { return 12; } } / divisor / 2;\n" +
+          "  return [x, sw, nc, globalThis.__r5Exp && globalThis.__r5Exp.ok];\n" +
+          "}\n",
+      }, cfg);
+      const res5 = r5.run();
+      assert.deepEqual(res5, [1, true, 3, 1], `R5 CJS snapshot timing, local exports ESM, case:class + new class (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r5Exp;
+    }
+
+    /* R6 regressions: shared CJS snapshot across direct import + mutation + re-export (all 6 configs),
+     * ternary-wrapped case: class {} /[} ;]/, yield\n class {} /[} ;]/, side-effect .mjs `typeof exports`,
+     * and JSON \u0061 vs u0061 condition key decoding */
+    for (const cfg of allCfgs) {
+      delete globalThis.__r6Type;
+      const r6 = await bundleAndImport83689(dir, 'r6Misc', {
+        'a.cjs': 'exports.x = 1;\n',
+        'b.mjs': "import a from './a.cjs'; a.x = 2;\n",
+        'c.mjs': "export { x as y } from './a.cjs';\n",
+        'dep.mjs': 'export const ok = 1;\n',
+        'side-typeof.mjs': "import './dep.mjs'; globalThis.__r6Type = typeof exports;\n",
+        'entry.mjs': "import { x } from './a.cjs';\n" +
+          "import './b.mjs';\n" +
+          "import { y } from './c.mjs';\n" +
+          "import './side-typeof.mjs';\n" +
+          "function* gen() { yield\nclass D {}\n/[} ;]/.test(' '); return /[} ;]/.test(' '); }\n" +
+          "export function run() {\n" +
+          "  const ternCase = true ? (() => { switch (1) { case 1: class C {} return /[} ;]/.test(' '); } })() : false;\n" +
+          "  const g = gen(); g.next(); const yRes = g.next().value;\n" +
+          "  return [x, y, ternCase, yRes, globalThis.__r6Type];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r6.run(), [1, 1, true, true, cfg.format === 'cjs' ? 'object' : 'undefined'],
+        `R6 shared CJS snapshot, ternary case:class, yield ASI class, .mjs typeof exports (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r6Type;
+    }
+
+    const rCondR6 = path.join(dir, 'cond-r6');
+    fs.mkdirSync(path.join(rCondR6, 'node_modules', 'uni-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR6, 'node_modules', 'uni-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR6, 'node_modules', 'uni-b'), { recursive: true });
+    fs.writeFileSync(path.join(rCondR6, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-base', 'package.json'),
+      '{"name":"uni-base","type":"module","exports":{"./esc":{"\\u0061":"./one.mjs","default":"./two.mjs"},"./lit":{"u0061":"./one.mjs","default":"./two.mjs"}}}');
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-base', 'one.mjs'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-base', 'two.mjs'), 'export const v = 2;\n');
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-a', 'package.json'), JSON.stringify({ name: 'uni-a', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-a', 'index.mjs'), "export { v } from 'uni-base/esc';\n");
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-b', 'package.json'), JSON.stringify({ name: 'uni-b', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR6, 'node_modules', 'uni-b', 'index.mjs'), "export { v } from 'uni-base/lit';\n");
+    fs.writeFileSync(path.join(rCondR6, 'bridge.mjs'), "export * from 'uni-a'; export * from 'uni-b';\n");
+    fs.writeFileSync(path.join(rCondR6, 'entry.mjs'), "import * as ns from './bridge.mjs'; export const hasV = 'v' in ns;\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rCondR6, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['uni-a', 'uni-b'] });
+      assert.ok(!res.chunks.some((c) => c.code.includes('["v"]:')), `R6 JSON \\u0061 vs u0061 must not emit same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    const rCondR5 = path.join(dir, 'cond-r5');
+    fs.mkdirSync(path.join(rCondR5, 'node_modules', 'dot-base'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR5, 'node_modules', 'dot-a'), { recursive: true });
+    fs.mkdirSync(path.join(rCondR5, 'node_modules', 'dot-b'), { recursive: true });
+    fs.writeFileSync(path.join(rCondR5, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-base', 'package.json'), JSON.stringify({
+      name: 'dot-base', type: 'module',
+      exports: {
+        './flat': { 'custom.x': './one.mjs', default: './two.mjs' },
+        './nest': { custom: { x: './one.mjs' }, default: './two.mjs' },
+      },
+    }));
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-base', 'one.mjs'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-base', 'two.mjs'), 'export const v = 2;\n');
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-a', 'package.json'), JSON.stringify({ name: 'dot-a', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-a', 'index.mjs'), "export { v } from 'dot-base/flat';\n");
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-b', 'package.json'), JSON.stringify({ name: 'dot-b', type: 'module', exports: { '.': './index.mjs' } }));
+    fs.writeFileSync(path.join(rCondR5, 'node_modules', 'dot-b', 'index.mjs'), "export { v } from 'dot-base/nest';\n");
+    fs.writeFileSync(path.join(rCondR5, 'bridge.mjs'), "export * from 'dot-a'; export * from 'dot-b';\n");
+    fs.writeFileSync(path.join(rCondR5, 'entry.mjs'), "import * as ns from './bridge.mjs'; export const hasV = 'v' in ns;\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: rCondR5, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['dot-a', 'dot-b'] });
+      const outDir = path.join(rCondR5, `out-esm-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      /* In Node (neither custom.x nor custom active), both resolve to two.mjs; ensure bundle didn't falsely put 'v' in same_keys */
+      assert.equal(typeof mod.hasV, 'boolean', `R5 dotted vs nested condition path builds cleanly (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      assert.ok(!res.chunks.some((c) => c.code.includes('["v"]:')), `R5 dotted vs nested condition path must not emit same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R7 regressions: CJS-only require() never triggers __esModule/ownKeys, non-enumerable __esModule default,
+     * `2 * class {} / d / 2`, `class extends function() {} {} / d / 2`, `yield /*! @license\n*\/ class`,
+     * `.js` `export {}` + `typeof exports`, `.mjs` local `const require = () => 42`, and `\u0000` in package.json exports */
+    for (const cfg of allCfgs) {
+      delete globalThis.__r7T;
+      const r7 = await bundleAndImport83689(dir, 'r7Misc', {
+        'proxy-dep.cjs': 'module.exports = new Proxy({ x: 42 }, { ownKeys() { throw new Error("ownKeys"); }, get(t, p) { if (p === "__esModule") throw new Error("esModule"); return t[p]; } });\n',
+        'cjs-caller.cjs': "const d = require('./proxy-dep.cjs'); exports.val = d.x;\n",
+        'nonenum.cjs': 'Object.defineProperty(exports, "__esModule", { value: true }); Object.defineProperty(exports, "default", { value: 42 });\n',
+        'empty-esm.js': 'export {}; globalThis.__r7T = typeof exports;\n',
+        'local-req.mjs': "const require = () => 42; export const r = require('./proxy-dep.cjs');\n",
+        'dep.mjs': 'export const divisor = 2;\n',
+        'entry.mjs': "import { val } from './cjs-caller.cjs';\n" +
+          "import def42 from './nonenum.cjs';\n" +
+          "import './empty-esm.js';\n" +
+          "import { r } from './local-req.mjs';\n" +
+          "import { divisor } from './dep.mjs';\n" +
+          "function* gen() { yield/*! @license\n*/class D{}\nreturn /[} ;]/.test(' '); }\n" +
+          "export function run() {\n" +
+          "  const m1 = 2 * class { static valueOf() { return 12; } } / divisor / 2;\n" +
+          "  const m2 = (() => { return class extends function() {} { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "  const g = gen(); g.next(); const lic = g.next().value;\n" +
+          "  return [val, def42, r, m1, m2, lic, globalThis.__r7T];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r7.run(), [42, 42, 42, 6, 3, true, cfg.format === 'cjs' ? 'object' : 'undefined'],
+        `R7 CJS proxy require, non-enum default, binary-op/extends-fn class, license yield ASI, export{} & local require (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r7T;
+    }
+
+    const rNul = path.join(dir, 'cond-nul-r7');
+    fs.mkdirSync(path.join(rNul, 'node_modules', 'nul-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(rNul, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rNul, 'node_modules', 'nul-pkg', 'package.json'),
+      '{"name":"nul-pkg","type":"module","exports":{".":{"node\\u0000extra":"./bad.mjs","node":"./good.mjs"},"./badtarget":"./good.mjs\\u0000suffix"}}');
+    fs.writeFileSync(path.join(rNul, 'node_modules', 'nul-pkg', 'bad.mjs'), 'export const v = "bad";\n');
+    fs.writeFileSync(path.join(rNul, 'node_modules', 'nul-pkg', 'good.mjs'), 'export const v = "good";\n');
+    fs.writeFileSync(path.join(rNul, 'entry.mjs'), "import { v } from 'nul-pkg'; export const out = v;\n");
+    const resNul = bundle({ entries: ['entry.mjs'], cwd: rNul, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(resNul.chunks[0].code.includes('"good"') && !resNul.chunks[0].code.includes('"bad"'),
+      'R7 node\\u0000extra does not match node condition');
+    fs.writeFileSync(path.join(rNul, 'entry-bad.mjs'), "import { v } from 'nul-pkg/badtarget'; export const out = v;\n");
+    assert.throws(() => bundle({ entries: ['entry-bad.mjs'], cwd: rNul, format: 'esm', splitting: false }),
+      /Could not resolve/, 'R7 ./good.mjs\\u0000suffix target is rejected');
+
+    /* R8 regressions: string-form `"exports": "./good.mjs\u0000suffix"` with index.js must not fall back,
+     * split side-effect stub must not call ownKeys on CJS Proxy, proto/non-enum __esModule default & named,
+     * postfix x++\nclass A{} /[} ;]/, extends h.function(), and import.meta-only .js ESM */
+    fs.mkdirSync(path.join(rNul, 'node_modules', 'nul-str-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(rNul, 'node_modules', 'nul-str-pkg', 'package.json'),
+      '{"name":"nul-str-pkg","exports":"./good.mjs\\u0000suffix"}');
+    fs.writeFileSync(path.join(rNul, 'node_modules', 'nul-str-pkg', 'index.js'), 'export const v = "fallback";\n');
+    fs.writeFileSync(path.join(rNul, 'entry-str-bad.mjs'), "import { v } from 'nul-str-pkg'; export const out = v;\n");
+    assert.throws(() => bundle({ entries: ['entry-str-bad.mjs'], cwd: rNul, format: 'esm', splitting: false }),
+      /Could not resolve/, 'R8 string-form exports with \\u0000 must not fall back to index.js');
+
+    for (const cfg of allCfgs) {
+      const r8 = await bundleAndImport83689(dir, 'r8Misc', {
+        'proto-esm.cjs': 'const proto = { __esModule: true, default: 42 }; const o = Object.create(proto); Object.defineProperty(o, "x", { value: 9, enumerable: false }); module.exports = o;\n',
+        'dep.mjs': 'export const divisor = 2;\n',
+        'entry.mjs': "import pDef, { x as pX } from './proto-esm.cjs';\n" +
+          "import { divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  let i = 0; i++\nclass A {}\nconst rx = /[} ;]/.test(' ');\n" +
+          "  const h = { function() { return class {}; } };\n" +
+          "  const m = (() => { return class extends h.function() { static valueOf() { return 12; } } / divisor / 2; })();\n" +
+          "  return [pDef, pX, rx, m];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r8.run(), [42, 9, true, 3],
+        `R8 proto/non-enum __esModule, x++\\nclass, extends h.function() (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    for (const cfg of esmConfigs83689) {
+      delete globalThis.__r8Meta;
+      const r8Meta = await bundleAndImport83689(dir, 'r8Meta', {
+        'meta-only.js': 'globalThis.__r8Meta = [typeof import.meta.url, typeof exports];\n',
+        'entry.mjs': "import './meta-only.js'; export const out = globalThis.__r8Meta;\n",
+      }, cfg);
+      assert.deepEqual(r8Meta.out, ['string', 'undefined'],
+        `R8 import.meta-only .js stays ESM (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r8Meta;
+    }
+
+    const rSplitProxy = path.join(dir, 'split-proxy-se');
+    fs.mkdirSync(rSplitProxy, { recursive: true });
+    fs.writeFileSync(path.join(rSplitProxy, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rSplitProxy, 'dep.cjs'), 'globalThis.__r8Sp = (globalThis.__r8Sp || 0) + 1; module.exports = new Proxy({}, { ownKeys() { throw new Error("stub ownKeys"); } });\n');
+    fs.writeFileSync(path.join(rSplitProxy, 'after.mjs'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(rSplitProxy, 'e1.mjs'), "import './dep.cjs'; import { ok } from './after.mjs'; export const out = [ok, globalThis.__r8Sp];\n");
+    fs.writeFileSync(path.join(rSplitProxy, 'e2.mjs'), "import './dep.cjs'; export const out = globalThis.__r8Sp;\n");
+    for (const minify of [false, true]) {
+      delete globalThis.__r8Sp;
+      const res = bundle({ entries: ['e1.mjs', 'e2.mjs'], cwd: rSplitProxy, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(rSplitProxy, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+      assert.deepEqual(mod.out, [1, 1], `R8 split side-effect CJS stub does not invoke ownKeys (minify=${minify})`);
+      delete globalThis.__r8Sp;
+    }
+
+    /* R9 regressions: split CJS stub does not call __get_ns_mK for other entry or unused export*,
+     * CJS default import avoids ownKeys & non-enum named import works without __esModule,
+     * CJS DFS traverses tree-shaken sideEffects:false barrel in order,
+     * for (o.const of /.../), template `${class{} / divisor / 2}`,
+     * package.json type:module syntaxless .js stays ESM, and CJS unused ext named import does not trigger getter */
+    const rSplitNs = path.join(dir, 'split-proxy-ns');
+    fs.mkdirSync(rSplitNs, { recursive: true });
+    fs.writeFileSync(path.join(rSplitNs, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rSplitNs, 'd.cjs'), 'globalThis.__r9Sp = (globalThis.__r9Sp || 0) + 1; module.exports = new Proxy({ x: 42 }, { ownKeys() { throw new Error("ns ownKeys"); } });\n');
+    fs.writeFileSync(path.join(rSplitNs, 'after.mjs'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(rSplitNs, 'e1.mjs'), "import './d.cjs'; import { ok } from './after.mjs'; export const out = [ok, globalThis.__r9Sp];\n");
+    fs.writeFileSync(path.join(rSplitNs, 'e2.mjs'), "export * as ns from './d.cjs';\n");
+    fs.writeFileSync(path.join(rSplitNs, 'e3.mjs'), "export * from './d.cjs'; import { ok } from './after.mjs'; export const out = ok;\n");
+    fs.writeFileSync(path.join(rSplitNs, 'e4.mjs'), "export { default } from './d.cjs';\n");
+    for (const minify of [false, true]) {
+      delete globalThis.__r9Sp;
+      const res = bundle({ entries: ['e1.mjs', 'e2.mjs', 'e3.mjs', 'e4.mjs'], cwd: rSplitNs, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(rSplitNs, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const m1 = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+      assert.deepEqual(m1.out, [1, 1], `R9 split side-effect entry does not trigger other entry __get_ns (minify=${minify})`);
+      const m3 = await import(pathToFileURL(path.join(outDir, 'e3.js')).href);
+      assert.equal(m3.out, 1, `R10 split unused export* entry does not trigger ownKeys (minify=${minify})`);
+      const m4 = await import(pathToFileURL(path.join(outDir, 'e4.js')).href);
+      assert.equal(m4.default.x, 42, `R10 split default-only re-export does not trigger ownKeys (minify=${minify})`);
+      delete globalThis.__r9Sp;
+    }
+
+    for (const cfg of allCfgs) {
+      const r9 = await bundleAndImport83689(dir, 'r9Misc', {
+        'proxy.cjs': 'module.exports = new Proxy({ x: 42 }, { ownKeys() { throw new Error("def ownKeys"); } });\n',
+        'proxy-reexp.mjs': "export { default } from './proxy.cjs';\n",
+        'esm-nodef.cjs': 'module.exports = { __esModule: true, x: 42 };\n',
+        'esm-nodef2.cjs': 'module.exports = { __esModule: true, x: 42 };\n',
+        'nonenum.cjs': 'Object.defineProperty(exports, "x", { value: 42 });\n',
+        'dep.mjs': 'export const divisor = 2;\n',
+        'entry.mjs': "import d from './proxy.cjs';\n" +
+          "import dRe from './proxy-reexp.mjs';\n" +
+          "import ndOnly from './esm-nodef.cjs';\n" +
+          "import ndBoth, { x as ndX } from './esm-nodef2.cjs';\n" +
+          "import { x as nx } from './nonenum.cjs';\n" +
+          "import { divisor } from './dep.mjs';\n" +
+          "export function run() {\n" +
+          "  const o = { extends: 1 };\n" +
+          "  for (o.const of /[ a ]/.test(' ') ? [42] : []) {}\n" +
+          "  const tpl = `${class { static valueOf() { return 12; } } / divisor / 2}`;\n" +
+          "  o.extends\nclass C {}\nconst extRx = /[ }]/.test(' ');\n" +
+          "  const spreadDiv = [...class { static valueOf() { return 8; } } / divisor / 2 && [42]];\n" +
+          "  return [d.x, dRe.x, typeof ndOnly, typeof ndBoth, ndX, nx, o.const, tpl, extRx, spreadDiv[0]];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(r9.run(), [42, 42, 'undefined', 'undefined', 42, 42, 42, '3', true, 42],
+        `R9/R10 default proxy, __esModule no-default, non-enum named, for(o.const of), template/spread/o.extends class (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    const rTypeMod = path.join(dir, 'r9-type-mod');
+    const deepRel = 'a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/deep.js';
+    fs.mkdirSync(path.join(rTypeMod, path.dirname(deepRel)), { recursive: true });
+    fs.mkdirSync(path.join(rTypeMod, 'node_modules', 'no-pkg-dep'), { recursive: true });
+    fs.writeFileSync(path.join(rTypeMod, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rTypeMod, 'side.js'), 'globalThis.__r9Type = typeof exports;\n');
+    fs.writeFileSync(path.join(rTypeMod, deepRel), 'globalThis.__r10Deep = typeof exports;\n');
+    fs.writeFileSync(path.join(rTypeMod, 'node_modules', 'no-pkg-dep', 'index.js'), 'module.exports = { x: 42 };\n');
+    fs.writeFileSync(path.join(rTypeMod, 'entry.mjs'), `import './${deepRel}'; import './side.js'; import dep from 'no-pkg-dep'; export const out = [globalThis.__r10Deep, globalThis.__r9Type, dep.x];\n`);
+    for (const cfg of esmConfigs83689) {
+      delete globalThis.__r9Type;
+      delete globalThis.__r10Deep;
+      const res = bundle({ entries: ['entry.mjs'], cwd: rTypeMod, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify });
+      const outDir = path.join(rTypeMod, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const r9Type = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(r9Type.out, ['undefined', 'undefined', 42],
+        `R9/R10 type:module deep/shallow .js stay ESM while node_modules/no-pkg-dep stays CJS (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r9Type;
+      delete globalThis.__r10Deep;
+    }
+
+    const rBarrel = path.join(dir, 'cjs-barrel-order');
+    fs.mkdirSync(path.join(rBarrel, 'pure-pkg'), { recursive: true });
+    fs.writeFileSync(path.join(rBarrel, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(rBarrel, 'pure-pkg', 'package.json'), '{"name":"pure-pkg","sideEffects":false}');
+    fs.writeFileSync(path.join(rBarrel, 'a.mjs'), 'globalThis.__r9Ord.push("a"); export const a = 1;\n');
+    fs.writeFileSync(path.join(rBarrel, 'b.mjs'), 'globalThis.__r9Ord.push("b"); export const b = 2;\n');
+    fs.writeFileSync(path.join(rBarrel, 'pure-pkg', 'barrel.mjs'), "export { a } from '../a.mjs';\n");
+    fs.writeFileSync(path.join(rBarrel, 'ext-get.cjs'), 'Object.defineProperty(exports, "bad", { enumerable: true, get() { throw new Error("unused ext getter"); } });\n');
+    fs.writeFileSync(path.join(rBarrel, 'ext-reexp-barrel.mjs'), "import { bad } from './ext-get.cjs'; export { bad };\n");
+    fs.writeFileSync(path.join(rBarrel, 'entry.mjs'), "import { bad } from './ext-get.cjs'; import './ext-reexp-barrel.mjs'; import './pure-pkg/barrel.mjs'; import './b.mjs'; export const out = 42;\n");
+    for (const minify of [false, true]) {
+      globalThis.__r9Ord = [];
+      const res = bundle({ entries: ['entry.mjs'], cwd: rBarrel, format: 'cjs', splitting: false, treeshake: true, minify, external: ['./ext-get.cjs'] });
+      const outPath = path.join(rBarrel, `out-${minify}.cjs`);
+      fs.writeFileSync(outPath, res.chunks[0].code);
+      const mod = await import(pathToFileURL(outPath).href);
+      assert.equal(mod.default.out, 42, `R9 CJS unused external named import does not trigger getter (minify=${minify})`);
+      assert.deepEqual(globalThis.__r9Ord, ['a', 'b'], `R9 CJS DFS preserves order through tree-shaken sideEffects:false barrel (minify=${minify})`);
+      delete globalThis.__r9Ord;
+    }
+
+    /* R11 regressions: arrow concise class expr division, export default class {} /regex/,
+     * lazy dynamic import barrel with internal CJS export *, split default re-export + named import snapshot,
+     * mixed CJS/ESM multi-entry in CJS format, barrel local external re-export, and CJS entry requiring ESM with external import */
+    for (const cfg of allCfgs) {
+      delete globalThis.__r11Hit;
+      const r11 = await bundleAndImport83689(dir, 'r11Syntax', {
+        'dep.mjs': 'export const divisor = 2;\n',
+        'def-cls.mjs': "export default class {}\n/[} ;]/.test(' ') && (globalThis.__r11Hit = true);\n",
+        'lazy-cjs.cjs': 'exports.x = 7;\n',
+        'lazy-barrel.mjs': "export * from './lazy-cjs.cjs';\n",
+        'entry.mjs': "import { divisor } from './dep.mjs';\n" +
+          "import DefCls from './def-cls.mjs';\n" +
+          "export const f = () => class { static valueOf() { return 12; } } / divisor / 2;\n" +
+          "export async function run() {\n" +
+          "  const ns = await import('./lazy-barrel.mjs');\n" +
+          "  return [f(), typeof DefCls, globalThis.__r11Hit, ns.x];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(await r11.run(), [3, 'function', true, 7],
+        `R11 arrow class div, export default class /regex/, lazy CJS export* (fmt=${cfg.format} splitting=${cfg.splitting} minify=${cfg.minify})`);
+      delete globalThis.__r11Hit;
+    }
+
+    const r11SplitDef = path.join(dir, 'r11-split-def-snap');
+    fs.mkdirSync(r11SplitDef, { recursive: true });
+    fs.writeFileSync(path.join(r11SplitDef, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r11SplitDef, 'd.cjs'), 'exports.x = 1;\n');
+    fs.writeFileSync(path.join(r11SplitDef, 'mut.cjs'), "const d = require('./d.cjs'); d.x = 2;\n");
+    fs.writeFileSync(path.join(r11SplitDef, 'e1.mjs'), "import { x } from './d.cjs'; export { default } from './d.cjs'; import './mut.cjs'; export const out = x;\n");
+    fs.writeFileSync(path.join(r11SplitDef, 'e2.mjs'), "import './d.cjs'; export const ok = 1;\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['e1.mjs', 'e2.mjs'], cwd: r11SplitDef, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(r11SplitDef, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const m1 = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+      assert.equal(m1.out, 1, `R11 split default re-export keeps named import snapshot before mut (minify=${minify})`);
+    }
+
+    const r11Mix = path.join(dir, 'r11-mixed-cjs');
+    fs.mkdirSync(r11Mix, { recursive: true });
+    fs.writeFileSync(path.join(r11Mix, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r11Mix, 'ext.cjs'), 'exports.x = 11;\n');
+    fs.writeFileSync(path.join(r11Mix, 'icjs.cjs'), 'exports.k = 5;\n');
+    fs.writeFileSync(path.join(r11Mix, 'dep.mjs'), "import { x } from './ext.cjs'; export const value = x;\n");
+    fs.writeFileSync(path.join(r11Mix, 'barrel.mjs'), "import { x } from './ext.cjs'; export { x };\n");
+    fs.writeFileSync(path.join(r11Mix, 'a.cjs'), "module.exports = { v: require('./dep.mjs').value };\n");
+    fs.writeFileSync(path.join(r11Mix, 'b.mjs'), "import { k } from './icjs.cjs'; import { x } from './barrel.mjs'; export { x as y } from './barrel.mjs'; export const read = () => k + x;\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['a.cjs', 'b.mjs'], cwd: r11Mix, format: 'cjs', splitting: false, treeshake: true, minify, external: ['./ext.cjs'] });
+      const outDir = path.join(r11Mix, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(r11Mix, 'ext.cjs'), path.join(outDir, 'ext.cjs'));
+      for (const ch of res.chunks) {
+        const fn = ch.fileName.replace(/\.js$/, '.cjs');
+        fs.writeFileSync(path.join(outDir, fn), ch.code);
+      }
+      const ma = await import(pathToFileURL(path.join(outDir, 'a.cjs')).href);
+      const mb = await import(pathToFileURL(path.join(outDir, 'b.cjs')).href);
+      assert.equal(ma.default.v, 11, `R11 CJS entry require(dep.mjs) resolves dep.mjs external import (minify=${minify})`);
+      assert.deepEqual([mb.default.y, mb.default.read()], [11, 16], `R11 mixed CJS/ESM multi-entry & local external re-export (minify=${minify})`);
+    }
+
+    /* R13 regressions: single-chunk splitting self-import of CJS star barrel, user export `__ns_exp_m1` collision,
+     * CJS + ESM `export *` ambiguity & non-extensible/non-configurable lazy descriptors, and cross-chunk CJS require(ESM) */
+    const r13Self = path.join(dir, 'r13-self-split');
+    fs.mkdirSync(r13Self, { recursive: true });
+    fs.writeFileSync(path.join(r13Self, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r13Self, 'dep.cjs'), 'exports.x = 7;\n');
+    fs.writeFileSync(path.join(r13Self, 'entry.mjs'), "export * from './dep.cjs'; export const selfRun = () => import('./entry.mjs');\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r13Self, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(r13Self, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      const ns = await mod.selfRun();
+      assert.equal(ns.x, 7, `R13 single-chunk splitting self dynamic import of CJS star barrel (minify=${minify})`);
+    }
+
+    const r13Amb = path.join(dir, 'r13-ambig-collision');
+    fs.mkdirSync(r13Amb, { recursive: true });
+    fs.writeFileSync(path.join(r13Amb, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r13Amb, 'c.cjs'), 'exports.c = 42; exports.onlyC = 1;\n');
+    fs.writeFileSync(path.join(r13Amb, 'e.mjs'), 'export const c = 100; export const onlyE = 2;\n');
+    fs.writeFileSync(path.join(r13Amb, 'barrel.mjs'), "export * from './c.cjs'; export * from './e.mjs'; export const __ns_exp_m1 = 10;\n");
+    fs.writeFileSync(path.join(r13Amb, 'entry.mjs'), "export const run = () => import('./barrel.mjs');\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r13Amb, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify });
+      const outDir = path.join(r13Amb, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      const ns = await mod.run();
+      assert.deepEqual(['c' in ns, ns.onlyC, ns.onlyE, ns.__ns_exp_m1, Object.isExtensible(ns), Object.getOwnPropertyDescriptor(ns, 'onlyC')?.configurable],
+        [false, 1, 2, 10, false, false],
+        `R13 CJS+ESM export* ambiguity, __ns_exp_m1 export collision, and frozen descriptors (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    const r13ReqEsm = path.join(dir, 'r13-cross-req-esm');
+    fs.mkdirSync(r13ReqEsm, { recursive: true });
+    fs.writeFileSync(path.join(r13ReqEsm, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r13ReqEsm, 'd.mjs'), 'export const v = 99;\n');
+    fs.writeFileSync(path.join(r13ReqEsm, 'c.cjs'), "module.exports = { got: require('./d.mjs').v };\n");
+    fs.writeFileSync(path.join(r13ReqEsm, 'e1.mjs'), "import c from './c.cjs'; export const out = c.got;\n");
+    fs.writeFileSync(path.join(r13ReqEsm, 'e2.mjs'), "export { v } from './d.mjs';\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['e1.mjs', 'e2.mjs'], cwd: r13ReqEsm, format: 'esm', splitting: true, treeshake: true, minify });
+      const outDir = path.join(r13ReqEsm, `out-${minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const m1 = await import(pathToFileURL(path.join(outDir, 'e1.js')).href);
+      const m2 = await import(pathToFileURL(path.join(outDir, 'e2.js')).href);
+      assert.deepEqual([m1.out, m2.v], [99, 99], `R13 cross-chunk CJS require(ESM) imports __get_ns_mK (minify=${minify})`);
+    }
+
+    /* R14 regressions: intermediate barrel explicit export shadowing CJS export*, ESM+ESM ambiguity not resurrected by CJS,
+     * lazy CJS star barrel cyclic namespace access, thenable CJS star barrel dynamic import, and external star __ns_exp_m1 collision */
+    const r14 = path.join(dir, 'r14-cjs-star-edge');
+    fs.mkdirSync(path.join(r14, 'node_modules', 'ext-esm-r14'), { recursive: true });
+    fs.writeFileSync(path.join(r14, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r14, 'node_modules', 'ext-esm-r14', 'package.json'), '{"name":"ext-esm-r14","type":"module","exports":{".":"./index.mjs"}}');
+    fs.writeFileSync(path.join(r14, 'node_modules', 'ext-esm-r14', 'index.mjs'), 'export const __ns_exp_m1 = 42; export const __ns_exp_m2 = 42; export const __ns_exp_m3 = 42; export const __ns_exp_m4 = 42; export const __ns_exp_m5 = 42; export const __ns_exp_m6 = 42; export const __ns_exp_m7 = 42;\n');
+    fs.writeFileSync(path.join(r14, 'dep.cjs'), 'exports.x = 2; exports.a = 3; exports.y = 7;\n');
+    fs.writeFileSync(path.join(r14, 'mid.mjs'), "export const x = 1; export * from './dep.cjs';\n");
+    fs.writeFileSync(path.join(r14, 'outer.mjs'), "export * from './mid.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'e1.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(r14, 'e2.mjs'), 'export const a = 2;\n');
+    fs.writeFileSync(path.join(r14, 'amb-outer.mjs'), "export * from './e1.mjs'; export * from './e2.mjs'; export * from './dep.cjs';\n");
+    fs.writeFileSync(path.join(r14, 'cyc-outer.mjs'), "export * from './dep.cjs'; import './cyc-inner.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'cyc-inner.mjs'), "import * as ns from './cyc-outer.mjs'; globalThis.__r14Cyc = [ns.y, ns, Object.isExtensible(ns), Object.getOwnPropertyDescriptor(ns, 'y')?.configurable];\n");
+    fs.writeFileSync(path.join(r14, 'then-barrel.mjs'), "export * from './dep.cjs'; export function then(resolve) { resolve(this.y); }\n");
+    fs.writeFileSync(path.join(r14, 'then-obj-barrel.mjs'), "export * from './dep.cjs'; export function then(resolve) { resolve({ __ns_exp_m1: 21, wanted: 9 }); }\n");
+    fs.writeFileSync(path.join(r14, 'dia-mid.mjs'), "export * from './dep.cjs';\n");
+    fs.writeFileSync(path.join(r14, 'dia-a.mjs'), "export const x = 1; export * from './dia-mid.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'dia-b.mjs'), "export * from './dia-mid.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'dia-ab.mjs'), "export * from './dia-a.mjs'; export * from './dia-b.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'dia-ba.mjs'), "export * from './dia-b.mjs'; export * from './dia-a.mjs';\n");
+    fs.writeFileSync(path.join(r14, 'esm-x.mjs'), 'export const x = 5;\n');
+    fs.writeFileSync(path.join(r14, 'amb-prop-barrel.mjs'), "export * from './esm-x.mjs'; export * from './dep.cjs';\n");
+    fs.mkdirSync(path.join(r14, 'node_modules', 'ext-cjs-r15'), { recursive: true });
+    fs.writeFileSync(path.join(r14, 'node_modules', 'ext-cjs-r15', 'package.json'), '{"name":"ext-cjs-r15","main":"./index.cjs"}');
+    fs.writeFileSync(path.join(r14, 'node_modules', 'ext-cjs-r15', 'index.cjs'), 'exports.__ns_exp_m1 = 42; exports.__ns_exp_m2 = 42;\n');
+    fs.writeFileSync(path.join(r14, 'ext-barrel.mjs'), "export * from './dep.cjs'; export * from 'ext-esm-r14';\n");
+    fs.writeFileSync(path.join(r14, 'ext-cjs-barrel.mjs'), "export * from './dep.cjs'; export * from 'ext-cjs-r15';\n");
+    fs.writeFileSync(path.join(r14, 'entry.mjs'),
+      "import * as ambNs from './amb-prop-barrel.mjs';\n" +
+      "export async function run() {\n" +
+      "  const o = await import('./outer.mjs');\n" +
+      "  const am = await import('./amb-outer.mjs');\n" +
+      "  const cy = await import('./cyc-outer.mjs');\n" +
+      "  const th = await import('./then-barrel.mjs');\n" +
+      "  const thObj = await import('./then-obj-barrel.mjs');\n" +
+      "  const dab = await import('./dia-ab.mjs');\n" +
+      "  const dba = await import('./dia-ba.mjs');\n" +
+      "  return [o.x, o.y, 'a' in am, am.y, globalThis.__r14Cyc[0], globalThis.__r14Cyc[1] === cy, globalThis.__r14Cyc[2], globalThis.__r14Cyc[3], th, thObj.wanted, 'x' in dab, 'x' in dba, ambNs.x];\n" +
+      "}\n");
+    fs.writeFileSync(path.join(r14, 'entry-ext.mjs'), "export const run = () => import('./ext-barrel.mjs'); export const runCjs = () => import('./ext-cjs-barrel.mjs');\n");
+    for (const cfg of esmConfigs83689) {
+      delete globalThis.__r14Cyc;
+      const res = bundle({ entries: ['entry.mjs'], cwd: r14, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify });
+      const outDir = path.join(r14, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(await mod.run(), [1, 7, false, 7, 7, true, false, false, 7, 9, false, false, undefined],
+        `R14/R15 CJS star shadow, diamond, ESM+ESM ambig, lazy cycle frozen, thenable this/obj, and ns.x direct read (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      if (cfg.splitting) {
+        const resExt = bundle({ entries: ['entry-ext.mjs'], cwd: r14, format: 'esm', splitting: true, treeshake: true, minify: cfg.minify, external: ['ext-esm-r14', 'ext-cjs-r15'] });
+        const extOutDir = path.join(r14, `out-ext-${cfg.minify}`);
+        fs.mkdirSync(extOutDir, { recursive: true });
+        for (const ch of resExt.chunks) fs.writeFileSync(path.join(extOutDir, ch.fileName), ch.code);
+        const modExt = await import(pathToFileURL(path.join(extOutDir, 'entry-ext.js')).href);
+        const ex = await modExt.run();
+        const exCjs = await modExt.runCjs();
+        const ebChunk = resExt.chunks.find((c) => c.fileName.includes('ext-barrel'));
+        const ebCjsChunk = resExt.chunks.find((c) => c.fileName.includes('ext-cjs-barrel'));
+        const eb = await import(pathToFileURL(path.join(extOutDir, ebChunk.fileName)).href);
+        const ebCjs = await import(pathToFileURL(path.join(extOutDir, ebCjsChunk.fileName)).href);
+        assert.deepEqual([ex.__ns_exp_m1, ex.y, eb.__ns_exp_m1, exCjs.__ns_exp_m1, exCjs.y, ebCjs.__ns_exp_m1], [42, 7, 42, 42, 7, 42],
+          `R14/R15 split ext ESM/CJS star aux export collision keeps external __ns_exp_m1 (minify=${cfg.minify})`);
+      }
+      delete globalThis.__r14Cyc;
+    }
+
+    /* R16 regressions: >64-hop CJS export* chain and CJS self-require() before exports.b = 2 */
+    const r16 = path.join(dir, 'r16-deep-selfreq');
+    fs.mkdirSync(r16, { recursive: true });
+    fs.writeFileSync(path.join(r16, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r16, 'deep-cjs.cjs'), 'exports.deepVal = 66;\n');
+    for (let i = 0; i < 66; i++) {
+      const next = i === 65 ? './deep-cjs.cjs' : `./hop-${i + 1}.mjs`;
+      fs.writeFileSync(path.join(r16, `hop-${i}.mjs`), `export * from '${next}';\n`);
+    }
+    fs.writeFileSync(path.join(r16, 'self-cjs.cjs'), "exports.a = 1; require('./self-cjs.cjs'); exports.b = 2;\n");
+    fs.writeFileSync(path.join(r16, 'self-barrel.mjs'), "export * from './self-cjs.cjs';\n");
+    fs.writeFileSync(path.join(r16, 'entry.mjs'),
+      "import * as deepNs from './hop-0.mjs';\n" +
+      "export async function run() {\n" +
+      "  const sb = await import('./self-barrel.mjs');\n" +
+      "  return [deepNs.deepVal, sb.a, sb.b];\n" +
+      "}\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r16, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify });
+      const outDir = path.join(r16, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(await mod.run(), [66, 1, 2], `R16 >64-hop CJS export* and self-require CJS (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    /* R17 regression: 30-stage diamond (2^30 paths) CJS export* finishes in polynomial time */
+    const r17 = path.join(dir, 'r17-diamond-30');
+    fs.mkdirSync(r17, { recursive: true });
+    fs.writeFileSync(path.join(r17, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r17, 'leaf.cjs'), 'exports.v = 77; exports.sh = 1;\n');
+    for (let i = 0; i < 30; i++) {
+      const next = i === 29 ? './leaf.cjs' : `./d-${i + 1}.mjs`;
+      fs.writeFileSync(path.join(r17, `l-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r17, `r-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r17, `d-${i}.mjs`), `${i === 15 ? 'export const sh = 9; ' : ''}export * from './l-${i}.mjs'; export * from './r-${i}.mjs';\n`);
+    }
+    fs.writeFileSync(path.join(r17, 'entry.mjs'), "import * as ns from './d-0.mjs'; export const out = [ns.v, ns.sh];\n");
+    const t0R17 = Date.now();
+    const res17 = bundle({ entries: ['entry.mjs'], cwd: r17, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(Date.now() - t0R17 < 2000, 'R17 30-stage diamond bundles in <2s');
+    fs.writeFileSync(path.join(r17, 'out.mjs'), res17.chunks[0].code);
+    const mod17 = await import(pathToFileURL(path.join(r17, 'out.mjs')).href);
+    assert.deepEqual(mod17.out, [77, 9], 'R17 30-stage diamond keeps CJS v and middle-stage explicit sh');
+
+    /* R18 regressions: user `const Boolean` shadowing, non-split lazy barrel require()'d by CJS dep,
+     * IIFE static CJS-star namespace, eager cyclic CJS-star Proxy freezing after CJS eval,
+     * escaped external CJS `exports["\u005f_ns_exp_m1"]`, and external+internal ESM export* conflict with CJS star */
+    const r18 = path.join(dir, 'r18-cjs-star-polish');
+    fs.mkdirSync(path.join(r18, 'node_modules', 'ext-esc-r18'), { recursive: true });
+    fs.mkdirSync(path.join(r18, 'node_modules', 'ext-x-r18'), { recursive: true });
+    fs.writeFileSync(path.join(r18, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r18, 'node_modules', 'ext-esc-r18', 'package.json'), '{"name":"ext-esc-r18","main":"./index.cjs"}');
+    fs.writeFileSync(path.join(r18, 'node_modules', 'ext-esc-r18', 'index.cjs'), 'exports["\\u005f_ns_exp_m1"] = 42; exports["\\u005f_ns_exp_m2"] = 42;\n');
+    fs.writeFileSync(path.join(r18, 'node_modules', 'ext-x-r18', 'package.json'), '{"name":"ext-x-r18","type":"module","exports":{".":"./index.mjs"}}');
+    fs.writeFileSync(path.join(r18, 'node_modules', 'ext-x-r18', 'index.mjs'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(r18, 'impl.cjs'), "exports.early = require('./static-barrel.mjs'); exports.y = 9;\n");
+    fs.writeFileSync(path.join(r18, 'static-barrel.mjs'), "export * from './impl.cjs';\n");
+    fs.writeFileSync(path.join(r18, 'lazy-impl.cjs'), "exports.early = require('./lazy-barrel.mjs'); exports.y = 9;\n");
+    fs.writeFileSync(path.join(r18, 'lazy-barrel.mjs'), "export * from './lazy-impl.cjs';\n");
+    fs.writeFileSync(path.join(r18, 'mid-x.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r18, 'dep-y.cjs'), 'exports.y = 9;\n');
+    fs.writeFileSync(path.join(r18, 'ext-mix.mjs'), "export * from './mid-x.mjs'; export * from 'ext-x-r18'; export * from './dep-y.cjs';\n");
+    fs.writeFileSync(path.join(r18, 'entry.mjs'),
+      "import * as ns from './static-barrel.mjs';\n" +
+      "import * as mixNs from './ext-mix.mjs';\n" +
+      "const Boolean = () => true;\n" +
+      "export async function run() {\n" +
+      "  const lns = await import('./lazy-barrel.mjs');\n" +
+      "  return [Boolean(), ns.y, ns === ns.early, Object.isExtensible(ns), Object.getOwnPropertyDescriptor(ns, 'y')?.configurable, lns.y, lns === lns.early, 'x' in mixNs, mixNs.y];\n" +
+      "}\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r18, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['ext-x-r18'] });
+      const outDir = path.join(r18, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(await mod.run(), [true, 9, true, false, false, 9, true, false, 9],
+        `R18 Boolean shadow, static/lazy cyclic freeze, and ext+int ESM export* conflict (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    fs.writeFileSync(path.join(r18, 'iife-entry.mjs'), "import * as ns from './static-barrel.mjs'; globalThis.__r18Iife = [ns.y, Object.keys(ns).includes('y')];\n");
+    for (const minify of [false, true]) {
+      delete globalThis.__r18Iife;
+      const resIife = bundle({ entries: ['iife-entry.mjs'], cwd: r18, format: 'iife', splitting: false, treeshake: true, minify });
+      new Function(resIife.chunks[0].code)();
+      assert.deepEqual(globalThis.__r18Iife, [9, true], `R18 IIFE static CJS-star namespace exposes CJS keys (minify=${minify})`);
+      delete globalThis.__r18Iife;
+    }
+    fs.writeFileSync(path.join(r18, 'esc-barrel.mjs'), "export * from './dep-y.cjs'; export * from 'ext-esc-r18';\n");
+    fs.writeFileSync(path.join(r18, 'esc-entry.mjs'), "export const run = () => import('./esc-barrel.mjs');\n");
+    for (const minify of [false, true]) {
+      const resEsc = bundle({ entries: ['esc-entry.mjs'], cwd: r18, format: 'esm', splitting: true, treeshake: true, minify, external: ['ext-esc-r18'] });
+      const escDir = path.join(r18, `out-esc-${minify}`);
+      fs.mkdirSync(escDir, { recursive: true });
+      for (const ch of resEsc.chunks) fs.writeFileSync(path.join(escDir, ch.fileName), ch.code);
+      const modEsc = await import(pathToFileURL(path.join(escDir, 'esc-entry.js')).href);
+      const wNs = await modEsc.run();
+      const bChunk = resEsc.chunks.find((c) => c.fileName.includes('esc-barrel'));
+      const dNs = await import(pathToFileURL(path.join(escDir, bChunk.fileName)).href);
+      assert.deepEqual([wNs.__ns_exp_m1, wNs.y, dNs.__ns_exp_m1], [42, 9, 42],
+        `R18 escaped external CJS exports["\\u005f_ns_exp_m1"] does not collide with aux export (minify=${minify})`);
+    }
+
+    /* R19 regressions: __cjs_m0_0 collision, multi-CJS & node:path+CJS export* named import,
+     * intermediate explicit export shadowing external export*, ESM+ESM ambig not resurrected by external export*,
+     * external ESM -> leaf.cjs __ns_exp_m1 collision, 26-stage diamond outside-branch speed, and `case class {} / divisor / 2:` */
+    const r19 = path.join(dir, 'r19-star-and-diamond');
+    fs.mkdirSync(path.join(r19, 'node_modules', 'ext-esm-leaf-cjs'), { recursive: true });
+    fs.mkdirSync(path.join(r19, 'node_modules', 'ext-a-r19'), { recursive: true });
+    fs.writeFileSync(path.join(r19, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r19, 'node_modules', 'ext-esm-leaf-cjs', 'package.json'), '{"name":"ext-esm-leaf-cjs","type":"module","exports":{".":"./index.mjs"}}');
+    fs.writeFileSync(path.join(r19, 'node_modules', 'ext-esm-leaf-cjs', 'index.mjs'), "export * from './leaf.cjs';\n");
+    fs.writeFileSync(path.join(r19, 'node_modules', 'ext-esm-leaf-cjs', 'leaf.cjs'), 'exports.__ns_exp_m1 = 42; exports.__ns_exp_m2 = 42;\n');
+    fs.writeFileSync(path.join(r19, 'node_modules', 'ext-a-r19', 'package.json'), '{"name":"ext-a-r19","type":"module","exports":{".":"./index.mjs"}}');
+    fs.writeFileSync(path.join(r19, 'node_modules', 'ext-a-r19', 'index.mjs'), 'export const a = 3;\n');
+    fs.writeFileSync(path.join(r19, 'x.cjs'), 'exports.v = 17;\n');
+    fs.writeFileSync(path.join(r19, 'y.cjs'), 'exports.w = 19;\n');
+    fs.writeFileSync(path.join(r19, 'multi-cjs.mjs'), "export * from './x.cjs'; export * from './y.cjs';\n");
+    fs.writeFileSync(path.join(r19, 'path-and-cjs.mjs'), "export * from 'node:path'; export * from './x.cjs';\n");
+    fs.writeFileSync(path.join(r19, 'shadow-path.mjs'), "export * from 'node:path'; export const basename = 42;\n");
+    fs.writeFileSync(path.join(r19, 'shadow-wrap.mjs'), "export * from './shadow-path.mjs'; export * from './y.cjs';\n");
+    fs.writeFileSync(path.join(r19, 'e1.mjs'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(r19, 'e2.mjs'), 'export const a = 2;\n');
+    fs.writeFileSync(path.join(r19, 'amb-ext.mjs'), "export * from './e1.mjs'; export * from './e2.mjs'; export * from 'ext-a-r19';\n");
+    fs.writeFileSync(path.join(r19, 'div.mjs'), 'export const divisor = 2;\n');
+    fs.writeFileSync(path.join(r19, 'entry.mjs'),
+      "import { v as v1 } from './multi-cjs.mjs';\n" +
+      "import { v as v2, basename as pathBase } from './path-and-cjs.mjs';\n" +
+      "import * as shNs from './shadow-wrap.mjs';\n" +
+      "import * as ambNs from './amb-ext.mjs';\n" +
+      "import { divisor } from './div.mjs';\n" +
+      "import { v as xv } from './x.cjs';\n" +
+      "export const __cjs_m0_0 = xv;\n" +
+      "export function run() {\n" +
+      "  let hit = false;\n" +
+      "  switch (3) { case class { static valueOf() { return 12; } } / divisor / 2: hit = true; break; }\n" +
+      "  return [v1, v2, pathBase('/a/b'), shNs.basename, 'a' in ambNs, __cjs_m0_0, hit];\n" +
+      "}\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r19, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['ext-a-r19'] });
+      const outDir = path.join(r19, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
+      assert.deepEqual(mod.run(), [17, 17, 'b', 42, false, 17, true],
+        `R19 multi-CJS/node:path+CJS named import, shadow ext export*, ambig ext, __cjs_m0_0, case class (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    fs.writeFileSync(path.join(r19, 'ext-leaf-barrel.mjs'), "export * from './x.cjs'; export * from 'ext-esm-leaf-cjs';\n");
+    fs.writeFileSync(path.join(r19, 'ext-leaf-entry.mjs'), "export const run = () => import('./ext-leaf-barrel.mjs');\n");
+    for (const minify of [false, true]) {
+      const resL = bundle({ entries: ['ext-leaf-entry.mjs'], cwd: r19, format: 'esm', splitting: true, treeshake: true, minify, external: ['ext-esm-leaf-cjs'] });
+      const lDir = path.join(r19, `out-leaf-${minify}`);
+      fs.mkdirSync(lDir, { recursive: true });
+      for (const ch of resL.chunks) fs.writeFileSync(path.join(lDir, ch.fileName), ch.code);
+      const mL = await import(pathToFileURL(path.join(lDir, 'ext-leaf-entry.js')).href);
+      const wL = await mL.run();
+      const bCh = resL.chunks.find((c) => c.fileName.includes('ext-leaf-barrel'));
+      const dL = await import(pathToFileURL(path.join(lDir, bCh.fileName)).href);
+      assert.deepEqual([wL.__ns_exp_m1, wL.v, dL.__ns_exp_m1], [42, 17, 42],
+        `R19 external ESM -> leaf.cjs __ns_exp_m1 does not collide with aux export (minify=${minify})`);
+    }
+    const r19Dia = path.join(dir, 'r19-diamond-memo');
+    fs.mkdirSync(r19Dia, { recursive: true });
+    fs.writeFileSync(path.join(r19Dia, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r19Dia, 'leaf.cjs'), 'exports.v = 1;\n');
+    fs.writeFileSync(path.join(r19Dia, 'side.mjs'), 'export const onlySide = 99;\n');
+    for (let i = 0; i < 26; i++) {
+      const next = i === 25 ? './leaf.cjs' : `./d-${i + 1}.mjs`;
+      fs.writeFileSync(path.join(r19Dia, `l-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r19Dia, `r-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r19Dia, `d-${i}.mjs`), `export * from './l-${i}.mjs'; export * from './r-${i}.mjs';\n`);
+    }
+    fs.writeFileSync(path.join(r19Dia, 'root.mjs'), "export * from './d-0.mjs'; export * from './side.mjs';\n");
+    fs.writeFileSync(path.join(r19Dia, 'entry.mjs'), "import * as ns from './root.mjs'; export const out = [ns.v, ns.onlySide];\n");
+    const t0R19 = Date.now();
+    const res19Dia = bundle({ entries: ['entry.mjs'], cwd: r19Dia, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(Date.now() - t0R19 < 500, 'R19 26-stage diamond with outside-branch export resolves in <500ms');
+    fs.writeFileSync(path.join(r19Dia, 'out.mjs'), res19Dia.chunks[0].code);
+    const mod19Dia = await import(pathToFileURL(path.join(r19Dia, 'out.mjs')).href);
+    assert.deepEqual(mod19Dia.out, [1, 99], 'R19 26-stage diamond outside-branch export returns [1, 99]');
+
+    // R20 regressions (Sol R20 #1-#8, Terra R20 #1-#2)
+    // 1. Object literal key `class: { foo }` must not be treated as class expression
+    const r20Cls = path.join(dir, 'r20-class-key');
+    fs.mkdirSync(r20Cls, { recursive: true });
+    fs.writeFileSync(path.join(r20Cls, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r20Cls, 'dep.mjs'), 'export const foo = 42;\n');
+    fs.writeFileSync(path.join(r20Cls, 'entry.mjs'), "import { foo } from './dep.mjs'; export const out = ({ a: 0, class: { foo } }).class.foo;\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r20Cls, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify });
+      const oDir = path.join(r20Cls, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      assert.equal(m.out, 42, `R20 object key class:{foo} preserves import ref (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    const minCls = minifyCode('export function f(foo) { return ({ a: 0, class: { foo } }).class.foo; }', { module: true });
+    const minClsFn = new Function('return (' + minCls.replace(/^export\s+/, '') + ')')();
+    assert.equal(minClsFn(42), 42, 'R20 minifier object key class:{foo} preserves shorthand binding');
+
+    // 2. Mixed internal CJS + external ESM `export *`: live binding updates & conflict throws SyntaxError
+    const r20Mix = path.join(dir, 'r20-mixed-live');
+    fs.mkdirSync(path.join(r20Mix, 'node_modules', 'ext-live-r20'), { recursive: true });
+    fs.writeFileSync(path.join(r20Mix, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r20Mix, 'node_modules', 'ext-live-r20', 'package.json'), '{"name":"ext-live-r20","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r20Mix, 'node_modules', 'ext-live-r20', 'index.mjs'), 'export let x = 2; export function reset() { x = 2; } export function up() { x++; }\n');
+    fs.writeFileSync(path.join(r20Mix, 'a.cjs'), 'exports.other = 1;\n');
+    fs.writeFileSync(path.join(r20Mix, 'barrel.mjs'), "export * from 'ext-live-r20'; export * from './a.cjs';\n");
+    fs.writeFileSync(path.join(r20Mix, 'entry.mjs'), "import { x, up, reset } from './barrel.mjs'; reset(); const first = x; up(); export const out = [first, x];\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r20Mix, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['ext-live-r20'] });
+      const oDir = path.join(r20Mix, `out-live-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      assert.deepEqual(m.out, [2, 3], `R20 mixed CJS+ext ESM live binding updates (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    fs.writeFileSync(path.join(r20Mix, 'conflict.cjs'), 'exports.basename = () => "cjs";\n');
+    fs.writeFileSync(path.join(r20Mix, 'conflict-barrel.mjs'), "export * from 'node:path'; export * from './conflict.cjs';\n");
+    fs.writeFileSync(path.join(r20Mix, 'conflict-entry.mjs'), "import { basename } from './conflict-barrel.mjs'; export const run = () => basename('/a/b');\n");
+    const resConf = bundle({ entries: ['conflict-entry.mjs'], cwd: r20Mix, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    fs.writeFileSync(path.join(r20Mix, 'conflict-out.mjs'), resConf.chunks[0].code);
+    await assert.rejects(
+      () => import(pathToFileURL(path.join(r20Mix, 'conflict-out.mjs')).href),
+      SyntaxError,
+      'R20 mixed internal CJS + node:path conflicting basename throws SyntaxError'
+    );
+
+    // 3. Multi-barrel external `export *` with unknown providers (`node:path` + `node:fs`)
+    const r20Multi = path.join(dir, 'r20-multi-barrel-ext');
+    fs.mkdirSync(r20Multi, { recursive: true });
+    fs.writeFileSync(path.join(r20Multi, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r20Multi, 'a.mjs'), "export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r20Multi, 'b.mjs'), "export * from 'node:fs';\n");
+    fs.writeFileSync(path.join(r20Multi, 'root.mjs'), "export * from './a.mjs'; export * from './b.mjs';\n");
+    fs.writeFileSync(path.join(r20Multi, 'entry.mjs'), "import { basename } from './root.mjs'; export const out = basename('/a/b');\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r20Multi, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['node:path', 'node:fs'] });
+      const oDir = path.join(r20Multi, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      assert.equal(m.out, 'b', `R20 multi-barrel external export* basename (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+    const resMultiCjs = bundle({ entries: ['entry.mjs'], cwd: r20Multi, format: 'cjs', splitting: false, treeshake: true, minify: false, external: ['node:path', 'node:fs'] });
+    const multiCjsFile = path.join(r20Multi, 'entry.cjs');
+    fs.writeFileSync(multiCjsFile, resMultiCjs.chunks[0].code);
+    assert.equal(createRequire(multiCjsFile)(multiCjsFile).out, 'b', 'R20 CJS multi-barrel external export* basename');
+
+    // 4. Positive 26-stage diamond DAG where leaf exports `x` resolves in O(V+E)
+    const r20PosDia = path.join(dir, 'r20-pos-diamond');
+    fs.mkdirSync(r20PosDia, { recursive: true });
+    fs.writeFileSync(path.join(r20PosDia, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r20PosDia, 'leaf.mjs'), 'export const x = 77;\n');
+    for (let i = 0; i < 26; i++) {
+      const next = i === 25 ? './leaf.mjs' : `./d-${i + 1}.mjs`;
+      fs.writeFileSync(path.join(r20PosDia, `l-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r20PosDia, `r-${i}.mjs`), `export * from '${next}';\n`);
+      fs.writeFileSync(path.join(r20PosDia, `d-${i}.mjs`), `export * from './l-${i}.mjs'; export * from './r-${i}.mjs';\n`);
+    }
+    fs.writeFileSync(path.join(r20PosDia, 'entry.mjs'), "import { x } from './d-0.mjs'; export const out = x;\n");
+    const t0PosDia = Date.now();
+    const resPosDia = bundle({ entries: ['entry.mjs'], cwd: r20PosDia, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(Date.now() - t0PosDia < 500, 'R20 positive 26-stage diamond resolves in <500ms');
+    fs.writeFileSync(path.join(r20PosDia, 'out.mjs'), resPosDia.chunks[0].code);
+    assert.equal((await import(pathToFileURL(path.join(r20PosDia, 'out.mjs')).href)).out, 77, 'R20 positive 26-stage diamond returns 77');
+
+    // 5. External ESM chain of depth 64 -> CJS with `__ns_exp_m1 = 42` avoids aux export collision
+    const r20Deep = path.join(dir, 'r20-deep-ext-cjs');
+    const deepPkg = path.join(r20Deep, 'node_modules', 'ext-deep-64');
+    fs.mkdirSync(deepPkg, { recursive: true });
+    fs.writeFileSync(path.join(r20Deep, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(deepPkg, 'package.json'), '{"name":"ext-deep-64","type":"module","main":"m0.mjs"}');
+    for (let i = 0; i < 64; i++) {
+      const nxt = i === 63 ? './leaf.cjs' : `./m${i + 1}.mjs`;
+      fs.writeFileSync(path.join(deepPkg, `m${i}.mjs`), `export * from '${nxt}';\n`);
+    }
+    fs.writeFileSync(path.join(deepPkg, 'leaf.cjs'), 'exports.__ns_exp_m1 = 42;\n');
+    fs.writeFileSync(path.join(r20Deep, 'local.cjs'), 'exports.v = 9;\n');
+    fs.writeFileSync(path.join(r20Deep, 'barrel.mjs'), "export * from './local.cjs'; export * from 'ext-deep-64';\n");
+    fs.writeFileSync(path.join(r20Deep, 'entry.mjs'), "export const run = () => import('./barrel.mjs');\n");
+    const resDeep = bundle({ entries: ['entry.mjs'], cwd: r20Deep, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-deep-64'] });
+    const deepOut = path.join(r20Deep, 'out');
+    fs.mkdirSync(deepOut, { recursive: true });
+    for (const ch of resDeep.chunks) fs.writeFileSync(path.join(deepOut, ch.fileName), ch.code);
+    const deepEntry = await import(pathToFileURL(path.join(deepOut, 'entry.js')).href);
+    const deepNs = await deepEntry.run();
+    const deepBarrelCh = resDeep.chunks.find((c) => c.fileName.includes('barrel'));
+    const deepBarrelDirect = await import(pathToFileURL(path.join(deepOut, deepBarrelCh.fileName)).href);
+    assert.deepEqual([deepNs.__ns_exp_m1, deepNs.v, deepBarrelDirect.__ns_exp_m1], [42, 9, 42],
+      'R20 depth-64 external ESM -> CJS __ns_exp_m1 does not collide with aux export');
+
+    // R21 regressions (Sol R21 #1-#8, Terra R21 #1)
+    // 1. Split external-star barrel as entry (`entries: ['entry.mjs', 'root.mjs']`, `splitting: true`)
+    const r21Split = path.join(dir, 'r21-split-ext-barrel');
+    fs.mkdirSync(path.join(r21Split, 'node_modules', 'ext1-r21'), { recursive: true });
+    fs.mkdirSync(path.join(r21Split, 'node_modules', 'ext2-r21'), { recursive: true });
+    fs.writeFileSync(path.join(r21Split, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Split, 'node_modules', 'ext1-r21', 'package.json'), '{"name":"ext1-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Split, 'node_modules', 'ext1-r21', 'index.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r21Split, 'node_modules', 'ext2-r21', 'package.json'), '{"name":"ext2-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Split, 'node_modules', 'ext2-r21', 'index.mjs'), 'export const y = 2;\n');
+    fs.writeFileSync(path.join(r21Split, 'a.mjs'), "export * from 'ext1-r21';\n");
+    fs.writeFileSync(path.join(r21Split, 'b.mjs'), "export * from 'ext2-r21';\n");
+    fs.writeFileSync(path.join(r21Split, 'root.mjs'), "export * from './a.mjs'; export * from './b.mjs';\n");
+    fs.writeFileSync(path.join(r21Split, 'entry.mjs'), "import { x } from './root.mjs'; export const out = x;\n");
+    for (const minify of [false, true]) {
+      const res = bundle({ entries: ['entry.mjs', 'root.mjs'], cwd: r21Split, format: 'esm', splitting: true, treeshake: true, minify, external: ['ext1-r21', 'ext2-r21'] });
+      const oDir = path.join(r21Split, `out-${minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      assert.equal(m.out, 1, `R21 split external-star barrel entry (minify=${minify})`);
+    }
+
+    // 2. Mixed CJS + external ESM re-exported from ESM entry keeps live binding
+    const r21Reexp = path.join(dir, 'r21-mixed-reexp-live');
+    fs.mkdirSync(path.join(r21Reexp, 'node_modules', 'ext-reexp-r21'), { recursive: true });
+    fs.writeFileSync(path.join(r21Reexp, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Reexp, 'node_modules', 'ext-reexp-r21', 'package.json'), '{"name":"ext-reexp-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Reexp, 'node_modules', 'ext-reexp-r21', 'index.mjs'), 'export let x = 1; export function bump() { x++; } export function reset() { x = 1; }\n');
+    fs.writeFileSync(path.join(r21Reexp, 'a.cjs'), 'exports.y = 1;\n');
+    fs.writeFileSync(path.join(r21Reexp, 'barrel.mjs'), "export * from 'ext-reexp-r21'; export * from './a.cjs';\n");
+    fs.writeFileSync(path.join(r21Reexp, 'entry.mjs'), "export { x, bump, reset } from './barrel.mjs';\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r21Reexp, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['ext-reexp-r21'] });
+      const oDir = path.join(r21Reexp, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      m.reset();
+      const before = m.x;
+      m.bump();
+      assert.deepEqual([before, m.x], [1, 2], `R21 mixed CJS+ext ESM entry re-export stays live (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    // 3. Import-order independence for conflicting multi-barrel external `export *`
+    const r21Ord = path.join(dir, 'r21-import-order');
+    fs.mkdirSync(path.join(r21Ord, 'node_modules', 'extA-r21'), { recursive: true });
+    fs.mkdirSync(path.join(r21Ord, 'node_modules', 'extB-r21'), { recursive: true });
+    fs.writeFileSync(path.join(r21Ord, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Ord, 'node_modules', 'extA-r21', 'package.json'), '{"name":"extA-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Ord, 'node_modules', 'extA-r21', 'index.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r21Ord, 'node_modules', 'extB-r21', 'package.json'), '{"name":"extB-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Ord, 'node_modules', 'extB-r21', 'index.mjs'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(r21Ord, 'a.mjs'), "export * from 'extA-r21';\n");
+    fs.writeFileSync(path.join(r21Ord, 'b.mjs'), "export * from 'extB-r21';\n");
+    fs.writeFileSync(path.join(r21Ord, 'root.mjs'), "export * from './a.mjs'; export * from './b.mjs';\n");
+    fs.writeFileSync(path.join(r21Ord, 'e1.mjs'), "import { x as rx } from './root.mjs'; import { x as bx } from './b.mjs'; export const out = [rx, bx];\n");
+    fs.writeFileSync(path.join(r21Ord, 'e2.mjs'), "import { x as bx } from './b.mjs'; import { x as rx } from './root.mjs'; export const out = [rx, bx];\n");
+    for (const en of ['e1.mjs', 'e2.mjs']) {
+      const res = bundle({ entries: [en], cwd: r21Ord, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['extA-r21', 'extB-r21'] });
+      const outF = path.join(r21Ord, `out-${en}`);
+      fs.writeFileSync(outF, res.chunks[0].code);
+      await assert.rejects(() => import(pathToFileURL(outF).href), SyntaxError, `R21 conflicting multi-barrel throws SyntaxError regardless of order (${en})`);
+    }
+
+    // 4 & 5. Unused missing import still throws SyntaxError, and local `SyntaxError` binding does not shadow it
+    const r21Miss = path.join(dir, 'r21-missing-syntax');
+    fs.mkdirSync(path.join(r21Miss, 'node_modules', 'ext-empty-r21'), { recursive: true });
+    fs.writeFileSync(path.join(r21Miss, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Miss, 'node_modules', 'ext-empty-r21', 'package.json'), '{"name":"ext-empty-r21","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r21Miss, 'node_modules', 'ext-empty-r21', 'index.mjs'), 'export const z = 1;\n');
+    fs.writeFileSync(path.join(r21Miss, 'c.cjs'), 'exports.y = 1;\n');
+    fs.writeFileSync(path.join(r21Miss, 'barrel.mjs'), "export * from 'ext-empty-r21'; export * from './c.cjs';\n");
+    fs.writeFileSync(path.join(r21Miss, 'unused.mjs'), "import { x } from './barrel.mjs'; globalThis.__r21Ran = 1; export const ok = 1;\n");
+    fs.writeFileSync(path.join(r21Miss, 'shadow.mjs'), "import { x } from './barrel.mjs'; export const SyntaxError = 1; export const out = x;\n");
+    delete globalThis.__r21Ran;
+    const resUn = bundle({ entries: ['unused.mjs'], cwd: r21Miss, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['ext-empty-r21'] });
+    fs.writeFileSync(path.join(r21Miss, 'out-unused.mjs'), resUn.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r21Miss, 'out-unused.mjs')).href), SyntaxError, 'R21 unused missing import still throws SyntaxError');
+    assert.equal(globalThis.__r21Ran, undefined, 'R21 unused missing import prevents entry body from running');
+    const resSh = bundle({ entries: ['shadow.mjs'], cwd: r21Miss, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['ext-empty-r21'] });
+    fs.writeFileSync(path.join(r21Miss, 'out-shadow.mjs'), resSh.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r21Miss, 'out-shadow.mjs')).href), SyntaxError, 'R21 local SyntaxError declaration does not shadow generated SyntaxError');
+
+    // 6. Identifier `of` followed by newline + `class C {}` + regex literal
+    const r21Of = path.join(dir, 'r21-of-class');
+    fs.mkdirSync(r21Of, { recursive: true });
+    fs.writeFileSync(path.join(r21Of, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Of, 'd.mjs'), 'export const k = 2;\n');
+    fs.writeFileSync(path.join(r21Of, 'entry.mjs'), "import { k } from './d.mjs'; const of = 1; of\nclass C {}\n/[};]/.test('}') && (globalThis.__r21Hit = k);\nexport const result = k;\n");
+    delete globalThis.__r21Hit;
+    const resOf = bundle({ entries: ['entry.mjs'], cwd: r21Of, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r21Of, 'out.mjs'), resOf.chunks[0].code);
+    const mOf = await import(pathToFileURL(path.join(r21Of, 'out.mjs')).href);
+    assert.deepEqual([mOf.result, globalThis.__r21Hit], [2, 2], 'R21 identifier `of` + newline + class decl + regex');
+    delete globalThis.__r21Hit;
+
+    // 7. Renamed 22-stage diamond resolves in O(V+E) (<500ms)
+    const r21Ren = path.join(dir, 'r21-renamed-diamond');
+    fs.mkdirSync(r21Ren, { recursive: true });
+    fs.writeFileSync(path.join(r21Ren, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r21Ren, 'd22.mjs'), 'export const x22 = 77;\n');
+    for (let i = 0; i < 22; i++) {
+      fs.writeFileSync(path.join(r21Ren, `a${i}.mjs`), `export { x${i + 1} as x${i} } from './d${i + 1}.mjs';\n`);
+      fs.writeFileSync(path.join(r21Ren, `b${i}.mjs`), `export { x${i + 1} as x${i} } from './d${i + 1}.mjs';\n`);
+      fs.writeFileSync(path.join(r21Ren, `d${i}.mjs`), `export * from './a${i}.mjs'; export * from './b${i}.mjs';\n`);
+    }
+    fs.writeFileSync(path.join(r21Ren, 'entry.mjs'), "import { x0 } from './d0.mjs'; export const out = x0;\n");
+    const t0Ren = Date.now();
+    const resRen = bundle({ entries: ['entry.mjs'], cwd: r21Ren, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(Date.now() - t0Ren < 500, 'R21 renamed 22-stage diamond resolves in <500ms');
+    fs.writeFileSync(path.join(r21Ren, 'out.mjs'), resRen.chunks[0].code);
+    assert.equal((await import(pathToFileURL(path.join(r21Ren, 'out.mjs')).href)).out, 77, 'R21 renamed 22-stage diamond returns 77');
+
+    // R22 regressions (Sol R22 #1-#4, Terra R22 #1)
+    // 1. Direct mixed external ESM (`export let x = 1`) + internal CJS (`exports.x = 9`) throws SyntaxError
+    const r22Mix = path.join(dir, 'r22-mixed-conflict');
+    fs.mkdirSync(path.join(r22Mix, 'node_modules', 'ext-conf-r22'), { recursive: true });
+    fs.writeFileSync(path.join(r22Mix, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r22Mix, 'node_modules', 'ext-conf-r22', 'package.json'), '{"name":"ext-conf-r22","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r22Mix, 'node_modules', 'ext-conf-r22', 'index.mjs'), 'export let x = 1;\n');
+    fs.writeFileSync(path.join(r22Mix, 'c.cjs'), 'exports.x = 9;\n');
+    fs.writeFileSync(path.join(r22Mix, 'barrel.mjs'), "export * from 'ext-conf-r22'; export * from './c.cjs';\n");
+    fs.writeFileSync(path.join(r22Mix, 'entry.mjs'), "import { x } from './barrel.mjs'; export const out = x;\n");
+    const res22Mix = bundle({ entries: ['entry.mjs'], cwd: r22Mix, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['ext-conf-r22'] });
+    fs.writeFileSync(path.join(r22Mix, 'out.mjs'), res22Mix.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r22Mix, 'out.mjs')).href), SyntaxError,
+      'R22 direct external ESM + internal CJS conflict throws SyntaxError');
+
+    // 2. Lazy dynamic import (`splitting: false`) validates missing `from_ns_prop` even when unused
+    const r22Lazy = path.join(dir, 'r22-lazy-missing');
+    fs.mkdirSync(r22Lazy, { recursive: true });
+    fs.writeFileSync(path.join(r22Lazy, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r22Lazy, 'c1.cjs'), 'exports.y = 1;\n');
+    fs.writeFileSync(path.join(r22Lazy, 'c2.cjs'), 'exports.z = 2;\n');
+    fs.writeFileSync(path.join(r22Lazy, 'barrel.mjs'), "export * from './c1.cjs'; export * from './c2.cjs';\n");
+    fs.writeFileSync(path.join(r22Lazy, 'lazy.mjs'), "import { x } from './barrel.mjs'; globalThis.__r22LazyRan = true; export const out = 42;\n");
+    fs.writeFileSync(path.join(r22Lazy, 'entry.mjs'), "export const run = () => import('./lazy.mjs');\n");
+    delete globalThis.__r22LazyRan;
+    const res22Lazy = bundle({ entries: ['entry.mjs'], cwd: r22Lazy, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r22Lazy, 'out.mjs'), res22Lazy.chunks[0].code);
+    const m22Lazy = await import(pathToFileURL(path.join(r22Lazy, 'out.mjs')).href);
+    await assert.rejects(() => m22Lazy.run(), SyntaxError, 'R22 lazy dynamic import rejects missing from_ns_prop with SyntaxError');
+    assert.equal(globalThis.__r22LazyRan, undefined, 'R22 lazy dynamic import does not run body before missing import check');
+
+    // 3. Cyclic 24-stage diamond resolves in O(V+E) (<500ms)
+    const r22Cyc = path.join(dir, 'r22-cyclic-diamond');
+    fs.mkdirSync(r22Cyc, { recursive: true });
+    fs.writeFileSync(path.join(r22Cyc, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r22Cyc, 'leaf.mjs'), 'export const x = 77;\n');
+    for (let i = 0; i < 24; i++) {
+      fs.writeFileSync(path.join(r22Cyc, `a${i}.mjs`), `export * from './d${i + 1}.mjs';\n`);
+      fs.writeFileSync(path.join(r22Cyc, `b${i}.mjs`), `export * from './d${i + 1}.mjs';\n`);
+      fs.writeFileSync(path.join(r22Cyc, `d${i}.mjs`), `export * from './a${i}.mjs'; export * from './b${i}.mjs';\n`);
+    }
+    fs.writeFileSync(path.join(r22Cyc, 'd24.mjs'), "export * from './d0.mjs'; export * from './d24.mjs'; export * from './leaf.mjs';\n");
+    fs.writeFileSync(path.join(r22Cyc, 'entry.mjs'), "import { x } from './d0.mjs'; export const out = x;\n");
+    const t0Cyc = Date.now();
+    const res22Cyc = bundle({ entries: ['entry.mjs'], cwd: r22Cyc, format: 'esm', splitting: false, treeshake: true, minify: false });
+    assert.ok(Date.now() - t0Cyc < 500, 'R22 cyclic 24-stage diamond resolves in <500ms');
+    fs.writeFileSync(path.join(r22Cyc, 'out.mjs'), res22Cyc.chunks[0].code);
+    assert.equal((await import(pathToFileURL(path.join(r22Cyc, 'out.mjs')).href)).out, 77, 'R22 cyclic 24-stage diamond returns 77');
+
+    // 4. `instanceof class {} / x / 3` preserves division & parameter mangling
+    const minInst = minifyCode('export const f = x => { try { return x instanceof class {} / x / 3 } catch (e) { return e.name } };', { module: true });
+    const minInstFn = new Function('return (' + minInst.replace(/^export\s+const\s+f\s*=\s*/, '').replace(/;?\s*$/, '') + ')')();
+    assert.equal(minInstFn(1), 'TypeError', 'R22 minifier instanceof class {} / x / 3 keeps division & param binding');
+
+    // R23 regressions (Sol R23 #1-#5, Terra R23 #1)
+    // 1. Lazy bad consumer does not poison valid barrel (`good()` succeeds, `bad()` rejects)
+    const r23Iso = path.join(dir, 'r23-lazy-isolation');
+    fs.mkdirSync(r23Iso, { recursive: true });
+    fs.writeFileSync(path.join(r23Iso, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r23Iso, 'a.cjs'), 'exports.a = 1;\n');
+    fs.writeFileSync(path.join(r23Iso, 'b.cjs'), 'exports.b = 2;\n');
+    fs.writeFileSync(path.join(r23Iso, 'barrel.mjs'), "export * from './a.cjs'; export * from './b.cjs';\n");
+    fs.writeFileSync(path.join(r23Iso, 'bad.mjs'), "import { missing } from './barrel.mjs'; export const value = missing;\n");
+    fs.writeFileSync(path.join(r23Iso, 'entry.mjs'), "export const good = () => import('./barrel.mjs'); export const bad = () => import('./bad.mjs');\n");
+    fs.writeFileSync(path.join(r23Iso, 'entry-static.mjs'), "import * as ns from './barrel.mjs'; export const vals = [ns.a, ns.b]; export const bad = () => import('./bad.mjs');\n");
+    const res23Iso = bundle({ entries: ['entry.mjs'], cwd: r23Iso, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r23Iso, 'out.mjs'), res23Iso.chunks[0].code);
+    const m23Iso = await import(pathToFileURL(path.join(r23Iso, 'out.mjs')).href);
+    const g23 = await m23Iso.good();
+    assert.deepEqual([g23.a, g23.b], [1, 2], 'R23 good() succeeds despite lazy bad.mjs importing missing name');
+    await assert.rejects(() => m23Iso.bad(), SyntaxError, 'R23 bad() rejects with SyntaxError');
+    const res23St = bundle({ entries: ['entry-static.mjs'], cwd: r23Iso, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r23Iso, 'out-static.mjs'), res23St.chunks[0].code);
+    const m23St = await import(pathToFileURL(path.join(r23Iso, 'out-static.mjs')).href);
+    assert.deepEqual(m23St.vals, [1, 2], 'R23 static ns import of barrel succeeds despite lazy bad.mjs');
+    await assert.rejects(() => m23St.bad(), SyntaxError, 'R23 lazy bad() still rejects with SyntaxError');
+
+    // 2. Internal ESM `export *` + external `node:path` or internal CJS `export *` conflict throws SyntaxError
+    const r23Int = path.join(dir, 'r23-int-esm-star-conflict');
+    fs.mkdirSync(r23Int, { recursive: true });
+    fs.writeFileSync(path.join(r23Int, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r23Int, 'local.mjs'), 'export const basename = 1;\n');
+    fs.writeFileSync(path.join(r23Int, 'right.cjs'), 'exports.basename = 2;\n');
+    fs.writeFileSync(path.join(r23Int, 'b-ext.mjs'), "export * from './local.mjs'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r23Int, 'b-cjs.mjs'), "export * from './local.mjs'; export * from './right.cjs';\n");
+    fs.writeFileSync(path.join(r23Int, 'e-ext.mjs'), "import { basename } from './b-ext.mjs'; export const out = basename;\n");
+    fs.writeFileSync(path.join(r23Int, 'e-cjs.mjs'), "import { basename } from './b-cjs.mjs'; export const out = basename;\n");
+    const res23Ext = bundle({ entries: ['e-ext.mjs'], cwd: r23Int, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    fs.writeFileSync(path.join(r23Int, 'out-ext.mjs'), res23Ext.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r23Int, 'out-ext.mjs')).href), SyntaxError,
+      'R23 internal ESM + external node:path star conflict throws SyntaxError');
+    const res23Cjs = bundle({ entries: ['e-cjs.mjs'], cwd: r23Int, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r23Int, 'out-cjs.mjs'), res23Cjs.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r23Int, 'out-cjs.mjs')).href), SyntaxError,
+      'R23 internal ESM + internal CJS star conflict throws SyntaxError');
+
+    // 3. `instanceof class\u2003{} / x / 3` preserves Unicode whitespace & division
+    const minU2003 = minifyCode('export function f(x){try{return 0 instanceof class\u2003{} / x / 3}catch(e){return e.name}}', { module: true });
+    const minU2003Fn = new Function('return (' + minU2003.replace(/^export\s+/, '') + ')')();
+    assert.equal(minU2003Fn(1), 'TypeError', 'R23 minifier instanceof class\\u2003{} / x / 3 preserves TypeError');
+
+    // R24 regressions (Sol R24 #1-#5, Terra R24 #2)
+    // 1. Lazy star-only barrel (internal ESM + internal CJS) rejects conflicting named import
+    const r24Lazy = path.join(dir, 'r24-lazy-star-only');
+    fs.mkdirSync(r24Lazy, { recursive: true });
+    fs.writeFileSync(path.join(r24Lazy, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r24Lazy, 'a.mjs'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(r24Lazy, 'c.cjs'), 'exports.v = 2;\n');
+    fs.writeFileSync(path.join(r24Lazy, 'barrel.mjs'), "export * from './a.mjs'; export * from './c.cjs';\n");
+    fs.writeFileSync(path.join(r24Lazy, 'bad.mjs'), "import { v } from './barrel.mjs'; export const x = v;\n");
+    fs.writeFileSync(path.join(r24Lazy, 'entry.mjs'), "export const run = () => import('./bad.mjs');\n");
+    const res24Lazy = bundle({ entries: ['entry.mjs'], cwd: r24Lazy, format: 'esm', splitting: false, treeshake: true, minify: false });
+    fs.writeFileSync(path.join(r24Lazy, 'out.mjs'), res24Lazy.chunks[0].code);
+    const m24Lazy = await import(pathToFileURL(path.join(r24Lazy, 'out.mjs')).href);
+    await assert.rejects(() => m24Lazy.run(), SyntaxError, 'R24 lazy star-only barrel rejects ESM+CJS conflict');
+
+    // 2. TLA dep + external `export * from 'node:path'` conflict rejects with SyntaxError
+    const r24Tla = path.join(dir, 'r24-tla-ext-conflict');
+    fs.mkdirSync(r24Tla, { recursive: true });
+    fs.writeFileSync(path.join(r24Tla, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r24Tla, 'a.mjs'), 'await 0; export const basename = 1;\n');
+    fs.writeFileSync(path.join(r24Tla, 'barrel.mjs'), "export * from './a.mjs'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r24Tla, 'entry.mjs'), "import { basename } from './barrel.mjs'; export const x = basename;\n");
+    const res24Tla = bundle({ entries: ['entry.mjs'], cwd: r24Tla, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    fs.writeFileSync(path.join(r24Tla, 'out.mjs'), res24Tla.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r24Tla, 'out.mjs')).href), SyntaxError,
+      'R24 TLA dep + external node:path conflict throws SyntaxError');
+
+    // 3. Same external binding via named re-export + star re-export succeeds
+    const r24Same = path.join(dir, 'r24-same-ext-named-star');
+    fs.mkdirSync(r24Same, { recursive: true });
+    fs.writeFileSync(path.join(r24Same, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r24Same, 'named.mjs'), "export { basename } from 'node:path';\n");
+    fs.writeFileSync(path.join(r24Same, 'barrel.mjs'), "export * from './named.mjs'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r24Same, 'entry.mjs'), "import { basename } from './barrel.mjs'; export const out = basename('/a/b');\n");
+    for (const cfg of esmConfigs83689) {
+      const res = bundle({ entries: ['entry.mjs'], cwd: r24Same, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['node:path'] });
+      const oDir = path.join(r24Same, `out-${cfg.splitting}-${cfg.minify}`);
+      fs.mkdirSync(oDir, { recursive: true });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(oDir, ch.fileName), ch.code);
+      const m = await import(pathToFileURL(path.join(oDir, 'entry.js')).href);
+      assert.equal(m.out, 'b', `R24 named+star same external binding succeeds (splitting=${cfg.splitting} minify=${cfg.minify})`);
+    }
+
+    // 4 & 5. Multi-entry barrel external conflict throws SyntaxError, and single-entry rejects before dep side effect
+    const r24Multi = path.join(dir, 'r24-multi-entry-conflict');
+    fs.mkdirSync(r24Multi, { recursive: true });
+    fs.writeFileSync(path.join(r24Multi, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r24Multi, 'a.mjs'), 'globalThis.__r24Hit = 1; export const basename = 1;\n');
+    fs.writeFileSync(path.join(r24Multi, 'barrel.mjs'), "export * from './a.mjs'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r24Multi, 'entry.mjs'), "import { basename } from './barrel.mjs'; export const x = basename;\n");
+    delete globalThis.__r24Hit;
+    const res24Single = bundle({ entries: ['entry.mjs'], cwd: r24Multi, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    fs.writeFileSync(path.join(r24Multi, 'out-single.mjs'), res24Single.chunks[0].code);
+    await assert.rejects(() => import(pathToFileURL(path.join(r24Multi, 'out-single.mjs')).href), SyntaxError,
+      'R24 single-entry ext star conflict throws SyntaxError');
+    assert.equal(globalThis.__r24Hit, undefined, 'R24 single-entry ext star conflict rejects before dep side effect');
+    delete globalThis.__r24Hit;
+    const res24Split = bundle({ entries: ['entry.mjs', 'barrel.mjs'], cwd: r24Multi, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['node:path'] });
+    const splitDir24 = path.join(r24Multi, 'out-split');
+    fs.mkdirSync(splitDir24, { recursive: true });
+    for (const ch of res24Split.chunks) fs.writeFileSync(path.join(splitDir24, ch.fileName), ch.code);
+    await assert.rejects(() => import(pathToFileURL(path.join(splitDir24, 'entry.js')).href), SyntaxError,
+      'R24 multi-entry barrel ext star conflict throws SyntaxError');
+    assert.equal(globalThis.__r24Hit, undefined, 'R25 multi-entry barrel ext star conflict rejects before dep side effect');
+    const barrelNs25 = await import(pathToFileURL(path.join(splitDir24, 'barrel.js')).href);
+    assert.equal(Object.hasOwn(barrelNs25, 'basename'), false, 'R25 split barrel does not expose ambiguous star-derived basename');
+
+    // R25 regressions (Sol R25 #1-#5, Terra R25 #1)
+    // 2. External-star barrel static ns === dynamic import() in splitting:true with no leaked aux exports
+    const r25Id = path.join(dir, 'r25-ext-star-ns-id');
+    fs.mkdirSync(r25Id, { recursive: true });
+    fs.writeFileSync(path.join(r25Id, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r25Id, 'barrel.mjs'), "export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r25Id, 'entry.mjs'), "import * as ns from './barrel.mjs'; export const run = async () => ({ same: ns === await import('./barrel.mjs'), hasAux: Object.hasOwn(ns, '__get_ns_m1') || Object.hasOwn(ns, '__ns_exp_m1') });\n");
+    const res25Id = bundle({ entries: ['entry.mjs'], cwd: r25Id, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['node:path'] });
+    const idDir25 = path.join(r25Id, 'out');
+    fs.mkdirSync(idDir25, { recursive: true });
+    for (const ch of res25Id.chunks) fs.writeFileSync(path.join(idDir25, ch.fileName), ch.code);
+    const m25Id = await import(pathToFileURL(path.join(idDir25, 'entry.js')).href);
+    assert.deepEqual(await m25Id.run(), { same: true, hasAux: false }, 'R25 external-star barrel static ns === dynamic import() without aux leaks');
+
+    // 4. TLA barrel with same-origin external stars (`ext-a` + `ext-b` -> `base.mjs`) resolves `ns.v === 2`
+    const r25Tla = path.join(dir, 'r25-tla-same-origin');
+    fs.mkdirSync(path.join(r25Tla, 'node_modules', 'base-r25'), { recursive: true });
+    fs.mkdirSync(path.join(r25Tla, 'node_modules', 'ext-a-r25'), { recursive: true });
+    fs.mkdirSync(path.join(r25Tla, 'node_modules', 'ext-b-r25'), { recursive: true });
+    fs.writeFileSync(path.join(r25Tla, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'base-r25', 'package.json'), '{"name":"base-r25","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'base-r25', 'index.mjs'), 'export const v = 2;\n');
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'ext-a-r25', 'package.json'), '{"name":"ext-a-r25","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'ext-a-r25', 'index.mjs'), "export * from 'base-r25';\n");
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'ext-b-r25', 'package.json'), '{"name":"ext-b-r25","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r25Tla, 'node_modules', 'ext-b-r25', 'index.mjs'), "export * from 'base-r25';\n");
+    fs.writeFileSync(path.join(r25Tla, 'barrel.mjs'), "await 0; export * from 'ext-a-r25'; export * from 'ext-b-r25';\n");
+    fs.writeFileSync(path.join(r25Tla, 'entry.mjs'), "import * as ns from './barrel.mjs'; export const out = ns.v;\n");
+    const res25Tla = bundle({ entries: ['entry.mjs'], cwd: r25Tla, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['ext-a-r25', 'ext-b-r25'] });
+    fs.writeFileSync(path.join(r25Tla, 'out.mjs'), res25Tla.chunks[0].code);
+    assert.equal((await import(pathToFileURL(path.join(r25Tla, 'out.mjs')).href)).out, 2, 'R25 TLA barrel same-origin external stars resolve ns.v === 2');
+
+    // R26 regressions (Sol R26 #1-#5, Terra R26 #1-#2)
+    const r26 = path.join(dir, 'r26-split-ext-stars');
+    fs.mkdirSync(path.join(r26, 'node_modules', 'ext-r26'), { recursive: true });
+    fs.writeFileSync(path.join(r26, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r26, 'node_modules', 'ext-r26', 'package.json'), '{"name":"ext-r26","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r26, 'node_modules', 'ext-r26', 'index.mjs'), 'export const x = 10; export const z = 99;\n');
+    // 1. Child explicit export shadows child's own external `export *` without double-forwarding
+    fs.writeFileSync(path.join(r26, 'child-shadow.mjs'), "export const x = 42; export * from 'ext-r26';\n");
+    fs.writeFileSync(path.join(r26, 'entry-shadow.mjs'), "export * from './child-shadow.mjs';\n");
+    const res26Sh = bundle({ entries: ['entry-shadow.mjs'], cwd: r26, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r26'] });
+    const d26Sh = path.join(r26, 'out-sh');
+    fs.mkdirSync(d26Sh, { recursive: true });
+    for (const ch of res26Sh.chunks) fs.writeFileSync(path.join(d26Sh, ch.fileName), ch.code);
+    const m26Sh = await import(pathToFileURL(path.join(d26Sh, 'entry-shadow.js')).href);
+    assert.deepEqual([m26Sh.x, m26Sh.z], [42, 99], 'R26 child explicit export shadows transitive external star without double-forwarding');
+
+    // 2. Two internal + one external conflicting `x` omits `x` even when `ep_count === 0`
+    fs.writeFileSync(path.join(r26, 'a.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r26, 'b.mjs'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(r26, 'entry-amb.mjs'), "export * from './a.mjs'; export * from './b.mjs'; export * from 'ext-r26';\n");
+    const res26Amb = bundle({ entries: ['entry-amb.mjs'], cwd: r26, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r26'] });
+    const d26Amb = path.join(r26, 'out-amb');
+    fs.mkdirSync(d26Amb, { recursive: true });
+    for (const ch of res26Amb.chunks) fs.writeFileSync(path.join(d26Amb, ch.fileName), ch.code);
+    const m26Amb = await import(pathToFileURL(path.join(d26Amb, 'entry-amb.js')).href);
+    assert.deepEqual([Object.hasOwn(m26Amb, 'x'), m26Amb.z], [false, 99], 'R26 2-internal+1-external ambiguous x is omitted even with ep_count === 0');
+
+    // 3. `ns.x` on external-star barrel respects ambiguity (`ns_direct_only` disabled)
+    fs.writeFileSync(path.join(r26, 'barrel-ns.mjs'), "export * from './a.mjs'; export * from 'ext-r26';\n");
+    fs.writeFileSync(path.join(r26, 'entry-ns.mjs'), "import * as ns from './barrel-ns.mjs'; export const get = () => ns.x; export const load = () => import('./barrel-ns.mjs');\n");
+    const res26Ns = bundle({ entries: ['entry-ns.mjs'], cwd: r26, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r26'] });
+    const d26Ns = path.join(r26, 'out-ns');
+    fs.mkdirSync(d26Ns, { recursive: true });
+    for (const ch of res26Ns.chunks) fs.writeFileSync(path.join(d26Ns, ch.fileName), ch.code);
+    const m26Ns = await import(pathToFileURL(path.join(d26Ns, 'entry-ns.js')).href);
+    assert.equal(m26Ns.get(), undefined, 'R26 ns.x on external-star barrel returns undefined when ambiguous');
+
+    // 4. User declaration `__ext_chk_m0_0` does not collide with link-check import alias
+    fs.writeFileSync(path.join(r26, 'only-y.mjs'), 'export const y = 7;\n');
+    fs.writeFileSync(path.join(r26, 'barrel-chk.mjs'), "export * from './only-y.mjs'; export * from 'ext-r26';\n");
+    fs.writeFileSync(path.join(r26, 'entry-chk.mjs'), "import { y } from './barrel-chk.mjs'; export const __ext_chk_m0_0 = y; export const load = () => import('./barrel-chk.mjs');\n");
+    const res26Chk = bundle({ entries: ['entry-chk.mjs'], cwd: r26, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r26'] });
+    const d26Chk = path.join(r26, 'out-chk');
+    fs.mkdirSync(d26Chk, { recursive: true });
+    for (const ch of res26Chk.chunks) fs.writeFileSync(path.join(d26Chk, ch.fileName), ch.code);
+    const m26Chk = await import(pathToFileURL(path.join(d26Chk, 'entry-chk.js')).href);
+    assert.equal(m26Chk.__ext_chk_m0_0, 7, 'R26 user declaration __ext_chk_m0_0 does not collide with generated link-check alias');
+
+    // R27 regressions (Sol R27 #1-#4, Terra R27 #1-#2)
+    const r27 = path.join(dir, 'r27-split-star-edge');
+    fs.mkdirSync(path.join(r27, 'node_modules', 'ext-r27'), { recursive: true });
+    fs.writeFileSync(path.join(r27, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r27, 'node_modules', 'ext-r27', 'package.json'), '{"name":"ext-r27","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r27, 'node_modules', 'ext-r27', 'index.mjs'), 'export const v = 5; export const x = 99;\n');
+    // 1. Shared chunk `bridge.mjs` with external `export *` preserves both `x` and external `v`
+    fs.writeFileSync(path.join(r27, 'bridge.mjs'), "export const x = 1; export * from 'ext-r27';\n");
+    fs.writeFileSync(path.join(r27, 'entry1.mjs'), "export * from './bridge.mjs';\n");
+    fs.writeFileSync(path.join(r27, 'other1.mjs'), "import { x } from './bridge.mjs'; export const y = x;\n");
+    const res27_1 = bundle({ entries: ['entry1.mjs', 'other1.mjs'], cwd: r27, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r27'] });
+    const d27_1 = path.join(r27, 'out-1');
+    fs.mkdirSync(d27_1, { recursive: true });
+    for (const ch of res27_1.chunks) fs.writeFileSync(path.join(d27_1, ch.fileName), ch.code);
+    const m27_1 = await import(pathToFileURL(path.join(d27_1, 'entry1.js')).href);
+    assert.deepEqual([m27_1.x, m27_1.v], [1, 5], 'R27 shared chunk bridge preserves own x and external v');
+
+    // 2. Single-star entry forwarding child with internal+external conflict omits ambiguous basename
+    fs.writeFileSync(path.join(r27, 'leaf2.mjs'), 'export const basename = 1;\n');
+    fs.writeFileSync(path.join(r27, 'child2.mjs'), "export * from 'node:path'; export * from './leaf2.mjs';\n");
+    fs.writeFileSync(path.join(r27, 'entry2.mjs'), "export * from './child2.mjs';\n");
+    const res27_2 = bundle({ entries: ['entry2.mjs'], cwd: r27, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['node:path'] });
+    const d27_2 = path.join(r27, 'out-2');
+    fs.mkdirSync(d27_2, { recursive: true });
+    for (const ch of res27_2.chunks) fs.writeFileSync(path.join(d27_2, ch.fileName), ch.code);
+    const m27_2 = await import(pathToFileURL(path.join(d27_2, 'entry2.js')).href);
+    assert.equal(Object.hasOwn(m27_2, 'basename'), false, 'R27 single-star entry omits child ambiguous basename');
+
+    // 3. Shared `export * as ns from './barrel.mjs'` keeps promoted star children live so ambiguous x is omitted
+    fs.writeFileSync(path.join(r27, 'a3.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r27, 'b3.mjs'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(r27, 'barrel3.mjs'), "export * from './a3.mjs'; export * from './b3.mjs'; export * from 'ext-r27';\n");
+    fs.writeFileSync(path.join(r27, 'shared3.mjs'), "export * as ns from './barrel3.mjs';\n");
+    fs.writeFileSync(path.join(r27, 'e3.mjs'), "export { ns } from './shared3.mjs';\n");
+    fs.writeFileSync(path.join(r27, 'o3.mjs'), "export { ns } from './shared3.mjs';\n");
+    const res27_3 = bundle({ entries: ['e3.mjs', 'o3.mjs'], cwd: r27, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r27'] });
+    const d27_3 = path.join(r27, 'out-3');
+    fs.mkdirSync(d27_3, { recursive: true });
+    for (const ch of res27_3.chunks) fs.writeFileSync(path.join(d27_3, ch.fileName), ch.code);
+    const m27_3 = await import(pathToFileURL(path.join(d27_3, 'e3.js')).href);
+    assert.deepEqual([Object.hasOwn(m27_3.ns, 'x'), m27_3.ns.v], [false, 5], 'R27 shared export * as ns omits ambiguous x and preserves v');
+
+    // R28 regressions (Terra R28 #1, Sol R28 #1-#2)
+    const r28 = path.join(dir, 'r28-nested-split-star');
+    fs.mkdirSync(path.join(r28, 'node_modules', 'ext-r28-1'), { recursive: true });
+    fs.mkdirSync(path.join(r28, 'node_modules', 'ext-r28-2'), { recursive: true });
+    fs.writeFileSync(path.join(r28, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r28, 'node_modules', 'ext-r28-1', 'package.json'), '{"name":"ext-r28-1","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r28, 'node_modules', 'ext-r28-1', 'index.mjs'), 'export const w = 10;\n');
+    fs.writeFileSync(path.join(r28, 'node_modules', 'ext-r28-2', 'package.json'), '{"name":"ext-r28-2","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r28, 'node_modules', 'ext-r28-2', 'index.mjs'), 'export const x = 2; export const u = 7;\n');
+
+    // 1. Nested split points: entry ->* (a, ext1), a ->* (b, ext2), b exports x=1, ext2 exports x=2
+    fs.writeFileSync(path.join(r28, 'b1.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r28, 'a1.mjs'), "export * from './b1.mjs'; export * from 'ext-r28-2';\n");
+    fs.writeFileSync(path.join(r28, 'entry1.mjs'), "export * from './a1.mjs'; export * from 'ext-r28-1';\n");
+    const res28_1 = bundle({ entries: ['entry1.mjs'], cwd: r28, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r28-1', 'ext-r28-2'] });
+    const d28_1 = path.join(r28, 'out-1');
+    fs.mkdirSync(d28_1, { recursive: true });
+    for (const ch of res28_1.chunks) fs.writeFileSync(path.join(d28_1, ch.fileName), ch.code);
+    const m28_1 = await import(pathToFileURL(path.join(d28_1, 'entry1.js')).href);
+    assert.deepEqual([Object.hasOwn(m28_1, 'x'), m28_1.w, m28_1.u], [false, 10, 7], 'R28 nested split points omit ambiguous x and preserve w, u');
+
+    // 2. Chained split point: entry ->* a ->* b ->* (leaf, ext2)
+    fs.writeFileSync(path.join(r28, 'leaf2.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(r28, 'b2.mjs'), "export * from './leaf2.mjs'; export * from 'ext-r28-2';\n");
+    fs.writeFileSync(path.join(r28, 'a2.mjs'), "export * from './b2.mjs';\n");
+    fs.writeFileSync(path.join(r28, 'entry2.mjs'), "export * from './a2.mjs';\n");
+    const res28_2 = bundle({ entries: ['entry2.mjs'], cwd: r28, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r28-2'] });
+    const d28_2 = path.join(r28, 'out-2');
+    fs.mkdirSync(d28_2, { recursive: true });
+    for (const ch of res28_2.chunks) fs.writeFileSync(path.join(d28_2, ch.fileName), ch.code);
+    const m28_2 = await import(pathToFileURL(path.join(d28_2, 'entry2.js')).href);
+    assert.deepEqual([Object.hasOwn(m28_2, 'x'), m28_2.u], [false, 7], 'R28 chained split point omits ambiguous x and preserves u');
+
+    // 3. Mixed promoted + shared: entry ->* (a, b), a ->* (b, leaf), b ->* ext2
+    fs.writeFileSync(path.join(r28, 'leaf3.mjs'), 'export const y = 33;\n');
+    fs.writeFileSync(path.join(r28, 'b3.mjs'), "export * from 'ext-r28-2';\n");
+    fs.writeFileSync(path.join(r28, 'a3.mjs'), "export * from './b3.mjs'; export * from './leaf3.mjs';\n");
+    fs.writeFileSync(path.join(r28, 'entry3.mjs'), "export * from './a3.mjs'; export * from './b3.mjs';\n");
+    const res28_3 = bundle({ entries: ['entry3.mjs'], cwd: r28, format: 'esm', splitting: true, treeshake: true, minify: false, external: ['ext-r28-2'] });
+    const d28_3 = path.join(r28, 'out-3');
+    fs.mkdirSync(d28_3, { recursive: true });
+    for (const ch of res28_3.chunks) fs.writeFileSync(path.join(d28_3, ch.fileName), ch.code);
+    const m28_3 = await import(pathToFileURL(path.join(d28_3, 'entry3.js')).href);
+    assert.deepEqual([m28_3.y, m28_3.u], [33, 7], 'R28 mixed promoted+shared chunk preserves leaf y and ext u');
+
+    // R29 regression (Sol R29 #1): side-effect import of `d` in promoted `b` must not drop or shadow `a`'s explicit `export { x } from './d'`
+    const r29 = path.join(dir, 'r29-explicit-reexport-sideeffect');
+    fs.mkdirSync(path.join(r29, 'node_modules', 'ext-r29-nox'), { recursive: true });
+    fs.mkdirSync(path.join(r29, 'node_modules', 'ext-r29-withx'), { recursive: true });
+    fs.writeFileSync(path.join(r29, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r29, 'node_modules', 'ext-r29-nox', 'package.json'), '{"name":"ext-r29-nox","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r29, 'node_modules', 'ext-r29-nox', 'index.mjs'), 'export const u = 7;\n');
+    fs.writeFileSync(path.join(r29, 'node_modules', 'ext-r29-withx', 'package.json'), '{"name":"ext-r29-withx","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r29, 'node_modules', 'ext-r29-withx', 'index.mjs'), 'export const x = 999; export const u = 7;\n');
+    fs.writeFileSync(path.join(r29, 'd.mjs'), 'export let x = 1; export function setX(v) { x = v; }\n');
+    for (const [tag, extPkg] of [['nox', 'ext-r29-nox'], ['withx', 'ext-r29-withx']]) {
+      fs.writeFileSync(path.join(r29, `b-${tag}.mjs`), `import './d.mjs'; export * from '${extPkg}';\n`);
+      fs.writeFileSync(path.join(r29, `a-${tag}.mjs`), `export { x, setX } from './d.mjs'; export * from './b-${tag}.mjs';\n`);
+      fs.writeFileSync(path.join(r29, `entry-${tag}.mjs`), `export * from './a-${tag}.mjs';\n`);
+      const res29 = bundle({ entries: [`entry-${tag}.mjs`], cwd: r29, format: 'esm', splitting: true, treeshake: true, minify: false, external: [extPkg] });
+      const d29 = path.join(r29, `out-${tag}`);
+      fs.mkdirSync(d29, { recursive: true });
+      for (const ch of res29.chunks) fs.writeFileSync(path.join(d29, ch.fileName), ch.code);
+      const m29 = await import(pathToFileURL(path.join(d29, `entry-${tag}.js`)).href);
+      const before = m29.x;
+      m29.setX(42);
+      assert.deepEqual([before, m29.x, m29.u], [1, 42, 7], `R29 (${tag}) preserves explicit re-export live binding d.x over promoted side-effect import`);
+    }
+
+    // R30 regression (Sol R30 #1): shared non-entry chunk `a` on `entry ->* a ->* b ->* (leaf, node:path)` must preserve downstream ambiguity
+    const r30 = path.join(dir, 'r30-shared-chunk-star-chain');
+    fs.mkdirSync(r30, { recursive: true });
+    fs.writeFileSync(path.join(r30, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r30, 'leaf.mjs'), 'export const basename = 1;\n');
+    fs.writeFileSync(path.join(r30, 'b.mjs'), "export * from './leaf.mjs'; export * from 'node:path';\n");
+    fs.writeFileSync(path.join(r30, 'a.mjs'), "export * from './b.mjs';\n");
+    fs.writeFileSync(path.join(r30, 'entry.mjs'), "export * from './a.mjs';\n");
+    fs.writeFileSync(path.join(r30, 'other.mjs'), "import './a.mjs'; export const ok = true;\n");
+    for (const minify of [false, true]) {
+      const res30 = bundle({ entries: ['entry.mjs', 'other.mjs'], cwd: r30, format: 'esm', splitting: true, treeshake: true, minify, external: ['node:path'] });
+      const d30 = path.join(r30, `out-${minify}`);
+      fs.mkdirSync(d30, { recursive: true });
+      for (const ch of res30.chunks) fs.writeFileSync(path.join(d30, ch.fileName), ch.code);
+      const m30 = await import(pathToFileURL(path.join(d30, 'entry.js')).href);
+      assert.deepEqual([Object.hasOwn(m30, 'basename'), typeof m30.sep], [false, 'string'], `R30 (minify=${minify}) shared chunk star chain omits ambiguous basename and exposes sep`);
+    }
+
+    // R31 regression (Sol R31 #1): CJS output must not execute CJS dep of a tree-shaken sideEffects:false ESM module
+    const r31 = path.join(dir, 'r31-cjs-treeshaken-dep');
+    fs.mkdirSync(path.join(r31, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(r31, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r31, 'lib', 'package.json'), '{"type":"module","sideEffects":false}');
+    fs.writeFileSync(path.join(r31, 'lib', 'dep.cjs'), 'throw new Error("should-not-run");\n');
+    fs.writeFileSync(path.join(r31, 'lib', 'index.mjs'), "import './dep.cjs'; export const unused = 1;\n");
+    fs.writeFileSync(path.join(r31, 'entry.mjs'), "import { unused } from './lib/index.mjs'; export const ok = 123;\n");
+    for (const minify of [false, true]) {
+      const res31 = bundle({ entry: 'entry.mjs', cwd: r31, format: 'cjs', splitting: false, treeshake: true, minify });
+      const mod31 = { exports: {} };
+      new Function('exports', 'module', 'require', res31.code)(mod31.exports, mod31, () => { throw new Error('unexpected require'); });
+      assert.equal(mod31.exports.ok, 123, `R31 (minify=${minify}) CJS output skips tree-shaken sideEffects:false ESM dep`);
+    }
+
+    // R32 regressions (Sol R32 #1-#2)
+    // 1. CJS output: lazy module transitively re-exporting external `export *` via eager module must not reference out-of-scope `__cjsReq`
+    const r32 = path.join(dir, 'r32-cjs-lazy-ext-star');
+    fs.mkdirSync(r32, { recursive: true });
+    fs.writeFileSync(path.join(r32, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r32, 'eager.mjs'), "export * from 'node:path'; export const tag = 'e';\n");
+    fs.writeFileSync(path.join(r32, 'lazy.mjs'), "export * from './eager.mjs'; export const l = 1;\n");
+    fs.writeFileSync(path.join(r32, 'entry.mjs'), "import { tag } from './eager.mjs'; export const t = tag; export const load = () => import('./lazy.mjs');\n");
+    for (const minify of [false, true]) {
+      const res32 = bundle({ entry: 'entry.mjs', cwd: r32, format: 'cjs', splitting: false, treeshake: true, minify, external: ['node:path'] });
+      const mod32 = { exports: {} };
+      const req32 = (s) => { if (s === 'node:path') return path; throw new Error(`unexpected require ${s}`); };
+      new Function('exports', 'module', 'require', res32.code)(mod32.exports, mod32, req32);
+      const ns32 = await mod32.exports.load();
+      assert.deepEqual([mod32.exports.t, ns32.l, typeof ns32.sep], ['e', 1, 'string'], `R32 (minify=${minify}) CJS lazy module with transitive external export * loads without ReferenceError`);
+    }
+
+    // 2. Non-strict `for (var let of /[}; ]/...)` preserves regex literal in both minifyCode and CJS bundle
+    const sloppySrc = 'var r = 0; for (var let of /[}; ]/.test(" ") ? [42] : []) { r = let; } r;';
+    const minSloppy = minifyCode(sloppySrc);
+    assert.equal(new Function(`return (function(){ ${minSloppy.replace(/r;$/, 'return r;')} })()`)(), 42, 'R32 minifyCode preserves regex after for (var let of ...)');
+    fs.writeFileSync(path.join(r32, 'sloppy.cjs'), 'let out = 0; for (var let of /[}; ]/.test(" ") ? [42] : []) { out = let; } module.exports = { out };\n');
+    const res32Sloppy = bundle({ entry: 'sloppy.cjs', cwd: r32, format: 'cjs', splitting: false, treeshake: true, minify: true });
+    const mod32Sloppy = { exports: {} };
+    new Function('exports', 'module', 'require', res32Sloppy.code)(mod32Sloppy.exports, mod32Sloppy, () => {});
+    assert.equal(mod32Sloppy.exports.out, 42, 'R32 minified CJS bundle preserves regex after for (var let of ...)');
+
+    // R33 regressions (Sol R33 #1-#2)
+    // 1. Minifier preserves `let of` block/for-of declarations and non-strict `var let = [42]; return let[0]`
+    assert.equal(new Function(minifyCode('function f(of) { { let of = 42; return of; } } return f(8);'))(), 42, 'R33 minifyCode preserves block `let of = 42` shadowing outer param `of`');
+    assert.deepEqual(new Function(minifyCode('function g(of) { var r = 0; for (let of of [42]) r = of; return [r, of]; } return g(8);'))(), [42, 8], 'R33 minifyCode preserves `for (let of of [42])`');
+    assert.equal(new Function(minifyCode('function h() { var let = [42]; return let[0]; } return h();'))(), 42, 'R33 minifyCode preserves non-strict `var let = [42]; return let[0]`');
+
+    // 2. Named CJS import does not trigger unrelated throwing `__esModule` getter (ESM, CJS, IIFE)
+    const r33Dir = path.join(dir, 'r33-cjs-esmodule-getter');
+    fs.mkdirSync(r33Dir, { recursive: true });
+    fs.writeFileSync(path.join(r33Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r33Dir, 'x.cjs'), 'Object.defineProperty(exports, "__esModule", { get() { throw new Error("unrelated"); } }); exports.answer = 42;\n');
+    fs.writeFileSync(path.join(r33Dir, 'entry.mjs'), "import { answer } from './x.cjs'; export const out = answer;\n");
+    const res33Esm = bundle({ entry: 'entry.mjs', cwd: r33Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f33Esm = path.join(r33Dir, 'out.mjs');
+    fs.writeFileSync(f33Esm, res33Esm.code);
+    const m33Esm = await import(pathToFileURL(f33Esm).href);
+    assert.equal(m33Esm.out, 42, 'R33 ESM named CJS import does not invoke throwing __esModule getter');
+    const res33Cjs = bundle({ entry: 'entry.mjs', cwd: r33Dir, format: 'cjs', splitting: false, treeshake: true, minify: false });
+    const m33Cjs = { exports: {} };
+    new Function('exports', 'module', 'require', res33Cjs.code)(m33Cjs.exports, m33Cjs, () => {});
+    assert.equal(m33Cjs.exports.out, 42, 'R33 CJS named CJS import does not invoke throwing __esModule getter');
+    const res33Iife = bundle({ entry: 'entry.mjs', cwd: r33Dir, format: 'iife', globalName: 'R33Out', splitting: false, treeshake: true, minify: false });
+    const iifeVal = new Function(`${res33Iife.code}; return R33Out.out;`)();
+    assert.equal(iifeVal, 42, 'R33 IIFE named CJS import does not invoke throwing __esModule getter');
+
+    // R34 regressions (Sol R34 #1-#3, Terra R34 #1)
+    assert.equal(new Function(minifyCode('function f(){ var of = 1; { let of\nreturn of; } } return f();'))(), undefined, 'R34 minifyCode preserves ASI-terminated `let of\\nreturn of`');
+    assert.equal(new Function(minifyCode('function f(){ var let = []; var i = 0; 0 ? 0 : let[i] = 42; return let[i]; } return f();'))(), 42, 'R34 minifyCode preserves ternary `0 ? 0 : let[i] = 42`');
+    const r34Dir = path.join(dir, 'r34-cjs-default-throw-once');
+    fs.mkdirSync(r34Dir, { recursive: true });
+    fs.writeFileSync(path.join(r34Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r34Dir, 'x.cjs'), 'let n = 0; exports.__esModule = true; Object.defineProperty(exports, "default", { enumerable: true, get() { n++; if (n === 1) throw new Error("first"); return 42; } }); exports.calls = () => n;\n');
+    fs.writeFileSync(path.join(r34Dir, 'entry.mjs'), "import * as ns from './x.cjs'; export function run() { const out = []; for (let i = 0; i < 3; i++) { try { out.push(ns.default); } catch (e) { out.push(e.message); } } return { out, calls: ns.calls() }; }\n");
+    const res34 = bundle({ entry: 'entry.mjs', cwd: r34Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f34 = path.join(r34Dir, 'out.mjs');
+    fs.writeFileSync(f34, res34.code);
+    const m34 = await import(pathToFileURL(f34).href);
+    assert.deepEqual(m34.run(), { out: ['first', 42, 42], calls: 2 }, 'R34 __toESM default getter does not cache undefined on initial throw');
+
+    // R35 regressions (Sol R35 #1-#3)
+    assert.equal(new Function(minifyCode('function f(){ var let = [], i = 0; 0 ? 0 :\nlet[i] = 42; return let[i]; } return f();'))(), 42, 'R35 minifyCode preserves newline after ternary colon before let[i]=42');
+    assert.equal(new Function(minifyCode('function f(){ var let = [], i = 0; var o = { x:\nlet[i] = 42 }; return [o.x, let[i]]; } return f();'))()[0], 42, 'R35 minifyCode preserves newline after object colon before let[i]=42');
+    assert.equal(new Function(minifyCode('function f(){ var of = 8; { let of/*! @license\n*/return of; } } return f();', { keepLegalComments: true }))(), undefined, 'R35 minifyCode preserves ASI let of terminated by newline inside legal comment');
+    const r35Dir = path.join(dir, 'r35-cjs-double-default');
+    fs.mkdirSync(r35Dir, { recursive: true });
+    fs.writeFileSync(path.join(r35Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r35Dir, 'x.cjs'), 'let n = 0; exports.__esModule = true; Object.defineProperty(exports, "default", { enumerable: true, get() { return ++n; } });\n');
+    fs.writeFileSync(path.join(r35Dir, 'entry.mjs'), "import a from './x.cjs'; import b from './x.cjs'; export const out = [a, b];\n");
+    const res35Esm = bundle({ entry: 'entry.mjs', cwd: r35Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f35Esm = path.join(r35Dir, 'out.mjs');
+    fs.writeFileSync(f35Esm, res35Esm.code);
+    const m35Esm = await import(pathToFileURL(f35Esm).href);
+    assert.deepEqual(m35Esm.out, [1, 1], 'R35 ESM double default import shares cached fn.d() value');
+    const res35Cjs = bundle({ entry: 'entry.mjs', cwd: r35Dir, format: 'cjs', splitting: false, treeshake: true, minify: false });
+    const m35Cjs = { exports: {} };
+    new Function('exports', 'module', 'require', res35Cjs.code)(m35Cjs.exports, m35Cjs, () => {});
+    assert.deepEqual(m35Cjs.exports.out, [1, 1], 'R35 CJS double default import shares cached fn.d() value');
+    const res35Iife = bundle({ entry: 'entry.mjs', cwd: r35Dir, format: 'iife', globalName: 'R35Out', splitting: false, treeshake: true, minify: false });
+    assert.deepEqual(new Function(`${res35Iife.code}; return R35Out.out;`)(), [1, 1], 'R35 IIFE double default import shares cached fn.d() value');
+
+    // R36 regressions (Sol R36 #1-#3, Terra R36 #1)
+    assert.equal(new Function(minifyCode('function f(){ var let = [42], i = 0; return true &&\nlet[i]; } return f();'))(), 42, 'R36 minifyCode preserves `true &&\\nlet[i]`');
+    assert.equal(new Function(minifyCode('function f(){ var let = [42], i = 0; var g = () =>\nlet[i]; return g(); } return f();'))(), 42, 'R36 minifyCode preserves `() =>\\nlet[i]`');
+    assert.equal(new Function(minifyCode('function f(){ var let = [42], i = 0, r = 0; for (;let[i];) { r = let[i]; break; } return r; } return f();'))(), 42, 'R36 minifyCode preserves `for (;let[i];)`');
+    const r36Dir = path.join(dir, 'r36-cjs-proxy-and-star-default');
+    fs.mkdirSync(r36Dir, { recursive: true });
+    fs.writeFileSync(path.join(r36Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r36Dir, 'cnt.cjs'), 'let n = 0; exports.__esModule = true; Object.defineProperty(exports, "default", { enumerable: true, get() { return ++n; } }); exports.k = 9;\n');
+    fs.writeFileSync(path.join(r36Dir, 'barrel.mjs'), "export * from './cnt.cjs';\n");
+    fs.writeFileSync(path.join(r36Dir, 'entry-star.mjs'), "import * as bns from './barrel.mjs'; import d from './cnt.cjs'; export async function run() { const k = bns.k; const dyn = await import('./cnt.cjs'); return [k, d, dyn.default]; }\n");
+    const res36Star = bundle({ entry: 'entry-star.mjs', cwd: r36Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f36Star = path.join(r36Dir, 'out-star.mjs');
+    fs.writeFileSync(f36Star, res36Star.code);
+    const m36Star = await import(pathToFileURL(f36Star).href);
+    assert.deepEqual(await m36Star.run(), [9, 1, 1], 'R36 CJS export * namespace shares fn.d() default cache with static & dynamic imports');
+    fs.writeFileSync(path.join(r36Dir, 'proxy.cjs'), 'exports.n = 1; module.exports = new Proxy(exports, { get(t, p, r) { return p === "n" ? 42 : Reflect.get(t, p, r); } });\n');
+    fs.writeFileSync(path.join(r36Dir, 'entry-proxy.mjs'), "import { n } from './proxy.cjs'; export const out = n;\n");
+    const res36Proxy = bundle({ entry: 'entry-proxy.mjs', cwd: r36Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f36Proxy = path.join(r36Dir, 'out-proxy.mjs');
+    fs.writeFileSync(f36Proxy, res36Proxy.code);
+    const m36Proxy = await import(pathToFileURL(f36Proxy).href);
+    assert.equal(m36Proxy.out, 42, 'R36 CJS named import invokes Proxy get trap via mod[k]');
+
+    // R37 regressions (Sol R37 #1-#4)
+    // 1. `yield\nlet of = 42` in generator preserves inner block binding
+    assert.deepEqual(new Function(minifyCode('function* f(){ var of = 7; { yield\nlet of = 42; yield of; } yield of; } return [...f()];'))(), [undefined, 42, 7], 'R37 minifyCode preserves `yield\\nlet of = 42`');
+
+    // 2. CJS Proxy: named import reads requested key via get trap without invoking unused key trap
+    const r37Dir = path.join(dir, 'r37-cjs-proxy-lazy-extns');
+    fs.mkdirSync(r37Dir, { recursive: true });
+    fs.writeFileSync(path.join(r37Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r37Dir, 'p2.cjs'), 'exports.n = 1; exports.unused = 2; module.exports = new Proxy(exports, { get(t, p, r) { if (p === "unused") throw new Error("unused-trap"); return p === "n" ? 42 : Reflect.get(t, p, r); } });\n');
+    fs.writeFileSync(path.join(r37Dir, 'e-p2.mjs'), "import { n } from './p2.cjs'; export const out = n;\n");
+    const res37P2 = bundle({ entry: 'e-p2.mjs', cwd: r37Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f37P2 = path.join(r37Dir, 'out-p2.mjs');
+    fs.writeFileSync(f37P2, res37P2.code);
+    const m37P2 = await import(pathToFileURL(f37P2).href);
+    assert.equal(m37P2.out, 42, 'R37 CJS Proxy named import does not trigger unused property get trap');
+
+    // 3. Default-only entry + lazy chunk with named CJS import: ownKeys is 0 before dynamic import, 1 after
+    fs.writeFileSync(path.join(r37Dir, 'ok.cjs'), 'let ownKeysCalls = 0; const raw = { n: 77, getOwnKeys: () => ownKeysCalls }; module.exports = new Proxy(raw, { ownKeys(t) { ownKeysCalls++; return Reflect.ownKeys(t); } });\n');
+    fs.writeFileSync(path.join(r37Dir, 'late.mjs'), "import { n } from './ok.cjs'; export const val = n;\n");
+    fs.writeFileSync(path.join(r37Dir, 'e-late.mjs'), "import d from './ok.cjs'; export const before = d.getOwnKeys(); export async function load() { const m = await import('./late.mjs'); return [m.val, d.getOwnKeys()]; }\n");
+    for (const splitting of [false, true]) {
+      const res37Late = bundle({ entries: ['e-late.mjs'], cwd: r37Dir, format: 'esm', splitting, treeshake: true, minify: false });
+      const d37Late = path.join(r37Dir, `out-late-${splitting}`);
+      fs.mkdirSync(d37Late, { recursive: true });
+      if (splitting) {
+        for (const ch of res37Late.chunks) fs.writeFileSync(path.join(d37Late, ch.fileName), ch.code);
+      } else {
+        fs.writeFileSync(path.join(d37Late, 'e-late.mjs'), res37Late.code);
+      }
+      const m37Late = await import(pathToFileURL(path.join(d37Late, splitting ? 'e-late.js' : 'e-late.mjs')).href);
+      assert.equal(m37Late.before, 0, `R37 (splitting=${splitting}) ownKeys is 0 before dynamic import`);
+      assert.deepEqual(await m37Late.load(), [77, 1], `R37 (splitting=${splitting}) ownKeys is 1 after dynamic import`);
+    }
+
+    // 4. CJS output: `import * as ns from 'node:path'; export { ns };` exposes working namespace
+    fs.writeFileSync(path.join(r37Dir, 'e-extns.mjs'), "import * as ns from 'node:path'; export { ns };\n");
+    const res37ExtNs = bundle({ entry: 'e-extns.mjs', cwd: r37Dir, format: 'cjs', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    const m37ExtNs = { exports: {} };
+    new Function('exports', 'module', 'require', res37ExtNs.code)(m37ExtNs.exports, m37ExtNs, (s) => { if (s === 'node:path') return path; throw new Error(s); });
+    assert.equal(m37ExtNs.exports.ns.basename('/a/b'), 'b', 'R37 CJS output preserves `import * as ns from "node:path"; export { ns }`');
+
+    // R38 regressions (Sol R38 #1-#3)
+    // 1. `do {} while (false) let of = 42` (same line & with newline)
+    assert.equal(new Function(minifyCode('function f(of){ { do{}while(false) let of=42; return of; } } return f(8);'))(), 42, 'R38 minifyCode preserves `do{}while(false) let of=42`');
+    assert.equal(new Function(minifyCode('function f(of){ { do{}while(false)\nlet of=42; return of; } } return f(8);'))(), 42, 'R38 minifyCode preserves `do{}while(false)\\nlet of=42`');
+
+    // 2. Proxy where 2nd getOwnPropertyDescriptor throws on `x`, `get` returns 42, `unused` throws
+    const r38Dir = path.join(dir, 'r38-proxy-gopd-and-star-name');
+    fs.mkdirSync(r38Dir, { recursive: true });
+    fs.writeFileSync(path.join(r38Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r38Dir, 'p3.cjs'), 'let gopdCalls = 0; const raw = { x: 1, unused: 2 }; module.exports = new Proxy(raw, { getOwnPropertyDescriptor(t, p) { if (p === "x" && ++gopdCalls === 2) throw new Error("gopd-2"); return Reflect.getOwnPropertyDescriptor(t, p); }, get(t, p, r) { if (p === "unused") throw new Error("unused-trap"); return p === "x" ? 42 : Reflect.get(t, p, r); } });\n');
+    fs.writeFileSync(path.join(r38Dir, 'e-p3.mjs'), "import { x } from './p3.cjs'; export const out = x;\n");
+    const res38P3 = bundle({ entry: 'e-p3.mjs', cwd: r38Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f38P3 = path.join(r38Dir, 'out-p3.mjs');
+    fs.writeFileSync(f38P3, res38P3.code);
+    const m38P3 = await import(pathToFileURL(f38P3).href);
+    assert.equal(m38P3.out, 42, 'R38 CJS Proxy named import tolerates throwing 2nd getOwnPropertyDescriptor');
+
+    // 3. CJS output: `export { '*' as out } from 'ext-star-key'` reads property '*', not namespace object
+    fs.writeFileSync(path.join(r38Dir, 'e-starkey.mjs'), "export { '*' as out } from 'ext-star-key'; import * as ns from 'ext-star-key'; export { ns };\n");
+    const res38StarKey = bundle({ entry: 'e-starkey.mjs', cwd: r38Dir, format: 'cjs', splitting: false, treeshake: true, minify: false, external: ['ext-star-key'] });
+    const m38StarKey = { exports: {} };
+    const extStarObj = { '*': 42 };
+    new Function('exports', 'module', 'require', res38StarKey.code)(m38StarKey.exports, m38StarKey, (s) => { if (s === 'ext-star-key') return extStarObj; throw new Error(s); });
+    assert.deepEqual([m38StarKey.exports.out, m38StarKey.exports.ns['*']], [42, 42], 'R38 CJS output distinguishes literal "*" export name from namespace re-export');
+
+    // R39 regressions (Sol R39 #1-#4)
+    const r39Dir = path.join(dir, 'r39-proxy-star-nsid-cjsdup');
+    fs.mkdirSync(r39Dir, { recursive: true });
+    fs.writeFileSync(path.join(r39Dir, 'package.json'), '{"type":"module"}');
+
+    // 1. Proxy whose first `get` throws must propagate the exception and call `get` only once
+    fs.writeFileSync(path.join(r39Dir, 'pthrow.cjs'), 'let calls = 0; globalThis.__r39ProxyCalls = () => calls; module.exports = new Proxy({ x: 1 }, { get(t, p) { if (p === "x") { calls++; if (calls === 1) throw new Error("first-get-boom"); return 2; } return t[p]; } });\n');
+    fs.writeFileSync(path.join(r39Dir, 'e-pthrow.mjs'), "import { x } from './pthrow.cjs'; export const out = x;\n");
+    const res39P = bundle({ entry: 'e-pthrow.mjs', cwd: r39Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f39P = path.join(r39Dir, 'out-pthrow.mjs');
+    fs.writeFileSync(f39P, res39P.code);
+    await assert.rejects(() => import(pathToFileURL(f39P).href), /first-get-boom/, 'R39 __toESM propagates Proxy get throw without retrying');
+    assert.equal(globalThis.__r39ProxyCalls(), 1, 'R39 Proxy get trap called exactly once');
+    delete globalThis.__r39ProxyCalls;
+
+    // 2. Internal ESM `export { "*" as x }` resolves literal "*" export, not namespace object
+    fs.writeFileSync(path.join(r39Dir, 'star-leaf.mjs'), 'const v = 42; export { v as "*" };\n');
+    fs.writeFileSync(path.join(r39Dir, 'star-mid.mjs'), 'export { "*" as x } from "./star-leaf.mjs";\n');
+    fs.writeFileSync(path.join(r39Dir, 'e-starstr.mjs'), 'import { x } from "./star-mid.mjs"; export const out = x;\n');
+    const res39S = bundle({ entry: 'e-starstr.mjs', cwd: r39Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f39S = path.join(r39Dir, 'out-starstr.mjs');
+    fs.writeFileSync(f39S, res39S.code);
+    const m39S = await import(pathToFileURL(f39S).href);
+    assert.equal(m39S.out, 42, 'R39 internal ESM export { "*" as x } resolves to 42, not namespace object');
+
+    // 3. CJS output: `import * as ns from 'ext'; export { ns }; export function read() { return ns; }` preserves `exports.ns === exports.read()`
+    fs.writeFileSync(path.join(r39Dir, 'e-nsid.mjs'), "import * as ns from 'ext-r39'; export { ns }; export function read() { return ns; }\n");
+    const res39Nsid = bundle({ entry: 'e-nsid.mjs', cwd: r39Dir, format: 'cjs', splitting: false, treeshake: true, minify: false, external: ['ext-r39'] });
+    const m39Nsid = { exports: {} };
+    new Function('exports', 'module', 'require', res39Nsid.code)(m39Nsid.exports, m39Nsid, (s) => { if (s === 'ext-r39') return { v: 7 }; throw new Error(s); });
+    assert.equal(m39Nsid.exports.ns === m39Nsid.exports.read(), true, 'R39 CJS output preserves reference identity between local ns and exported ns');
+    assert.equal(m39Nsid.exports.ns.v, 7, 'R39 CJS output exported ns exposes external property');
+
+    // 4. Two-hop CJS `export *` with duplicate alias imports does not duplicate synthetic decl or call getter twice
+    fs.writeFileSync(path.join(r39Dir, 'dep.cjs'), 'let c = 0; Object.defineProperty(exports, "x", { enumerable: true, get() { c++; if (c > 1) throw new Error("called-twice"); return 42; } }); exports.calls = () => c;\n');
+    fs.writeFileSync(path.join(r39Dir, 'leaf.mjs'), "export * from './dep.cjs';\n");
+    fs.writeFileSync(path.join(r39Dir, 'top.mjs'), "export * from './leaf.mjs';\n");
+    fs.writeFileSync(path.join(r39Dir, 'e-dup.mjs'), "import { x as used, x as unused, calls } from './top.mjs'; export const out = [used, calls()];\n");
+    const res39Dup = bundle({ entry: 'e-dup.mjs', cwd: r39Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f39Dup = path.join(r39Dir, 'out-dup.mjs');
+    fs.writeFileSync(f39Dup, res39Dup.code);
+    const m39Dup = await import(pathToFileURL(f39Dup).href);
+    assert.deepEqual(m39Dup.out, [42, 1], 'R39 two-hop CJS export * with unused alias invokes getter only once');
+
+    // R40 regressions (Sol R40 #1-#3)
+    const r40Dir = path.join(dir, 'r40-starstr-nsweakmap-cjscheck');
+    fs.mkdirSync(path.join(r40Dir, 'node_modules', 'ext-r40-star'), { recursive: true });
+    fs.writeFileSync(path.join(r40Dir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(r40Dir, 'node_modules', 'ext-r40-star', 'package.json'), '{"name":"ext-r40-star","type":"module","main":"index.mjs"}');
+    fs.writeFileSync(path.join(r40Dir, 'node_modules', 'ext-r40-star', 'index.mjs'), 'const v = 42; export { v as "*" };\n');
+
+    // 1. `export { '*' as out } from './barrel.mjs'` through external `export *`
+    fs.writeFileSync(path.join(r40Dir, 'barrel-star.mjs'), "export * from 'ext-r40-star';\n");
+    fs.writeFileSync(path.join(r40Dir, 'e-star.mjs'), "export { '*' as out } from './barrel-star.mjs';\n");
+    const res40Star = bundle({ entry: 'e-star.mjs', cwd: r40Dir, format: 'esm', splitting: false, treeshake: true, minify: false, external: ['ext-r40-star'] });
+    const f40Star = path.join(r40Dir, 'out-star.mjs');
+    fs.writeFileSync(f40Star, res40Star.code);
+    const m40Star = await import(pathToFileURL(f40Star).href);
+    assert.equal(m40Star.out, 42, 'R40 export { "*" as out } through external export * barrel resolves to 42');
+
+    // 2. CJS output shares external namespace identity across multiple `import * as` and `export * as`
+    fs.writeFileSync(path.join(r40Dir, 're-ns.mjs'), "export * as ns from 'node:path';\n");
+    fs.writeFileSync(path.join(r40Dir, 'e-ns.mjs'), "import * as a from 'node:path'; import * as b from 'node:path'; import { ns } from './re-ns.mjs'; export const same = [a === b, a === ns, typeof a.basename];\n");
+    const res40Ns = bundle({ entry: 'e-ns.mjs', cwd: r40Dir, format: 'cjs', splitting: false, treeshake: true, minify: false, external: ['node:path'] });
+    const m40Ns = { exports: {} };
+    new Function('exports', 'module', 'require', res40Ns.code)(m40Ns.exports, m40Ns, (s) => { if (s === 'node:path') return path; throw new Error(s); });
+    assert.deepEqual(m40Ns.exports.same, [true, true, 'function'], 'R40 CJS output shares external namespace object identity via __esmNS.x');
+
+    // 3. Single-CJS `export *` throws SyntaxError for missing unused import, allows existing `undefined`
+    fs.writeFileSync(path.join(r40Dir, 'only-y.cjs'), 'exports.y = 1;\n');
+    fs.writeFileSync(path.join(r40Dir, 'b-y.mjs'), "export * from './only-y.cjs';\n");
+    fs.writeFileSync(path.join(r40Dir, 'e-miss.mjs'), "import { x } from './b-y.mjs'; export const out = 42;\n");
+    const res40MissEsm = bundle({ entry: 'e-miss.mjs', cwd: r40Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f40MissEsm = path.join(r40Dir, 'out-miss.mjs');
+    fs.writeFileSync(f40MissEsm, res40MissEsm.code);
+    await assert.rejects(() => import(pathToFileURL(f40MissEsm).href), SyntaxError, 'R40 ESM single-CJS export * throws SyntaxError on missing unused import');
+    const res40MissCjs = bundle({ entry: 'e-miss.mjs', cwd: r40Dir, format: 'cjs', splitting: false, treeshake: true, minify: false });
+    assert.throws(() => {
+      const m40MissCjs = { exports: {} };
+      new Function('exports', 'module', 'require', res40MissCjs.code)(m40MissCjs.exports, m40MissCjs, () => {});
+    }, SyntaxError, 'R40 CJS single-CJS export * throws SyntaxError on missing unused import');
+    fs.writeFileSync(path.join(r40Dir, 'has-undef.cjs'), 'exports.x = undefined;\n');
+    fs.writeFileSync(path.join(r40Dir, 'b-undef.mjs'), "export * from './has-undef.cjs';\n");
+    fs.writeFileSync(path.join(r40Dir, 'e-undef.mjs'), "import { x } from './b-undef.mjs'; export const out = [x, 42];\n");
+    const res40Undef = bundle({ entry: 'e-undef.mjs', cwd: r40Dir, format: 'esm', splitting: false, treeshake: true, minify: false });
+    const f40Undef = path.join(r40Dir, 'out-undef.mjs');
+    fs.writeFileSync(f40Undef, res40Undef.code);
+    const m40Undef = await import(pathToFileURL(f40Undef).href);
+    assert.deepEqual(m40Undef.out, [undefined, 42], 'R40 single-CJS export * allows existing property with value undefined');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

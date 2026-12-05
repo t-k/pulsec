@@ -127,10 +127,6 @@ static inline bool min_buf_append_fast(tmt_min_buf_t *b, const uint8_t *src, siz
   return tmt_min_buf_append(b, src, n);
 }
 
-static inline bool is_utf8_nbsp(const uint8_t *src, uint32_t len, uint32_t pos) {
-  return pos + 1U < len && src[pos] == 0xC2U && src[pos + 1U] == 0xA0U;
-}
-
 static inline bool is_utf8_ls_ps(const uint8_t *src, uint32_t len, uint32_t pos) {
   return pos + 2U < len && src[pos] == 0xE2U && src[pos + 1U] == 0x80U &&
          (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U);
@@ -140,14 +136,34 @@ static inline bool is_utf8_bom(const uint8_t *src, uint32_t len, uint32_t pos) {
   return pos + 2U < len && src[pos] == 0xEFU && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU;
 }
 
+/* ECMAScript WhiteSpace & LineTerminator Unicode sequences (UTF-8):
+ * U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF */
+static inline uint32_t min_uni_ws_len(const uint8_t *src, uint32_t len, uint32_t pos, bool *is_nl_out) {
+  uint8_t b0 = src[pos];
+  if (b0 == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
+  if (pos + 2U >= len) return 0U;
+  uint8_t b1 = src[pos + 1U], b2 = src[pos + 2U];
+  if (b0 == 0xE1U && b1 == 0x9AU && b2 == 0x80U) return 3U; /* U+1680 */
+  if (b0 == 0xE2U) {
+    if (b1 == 0x80U) {
+      if (b2 >= 0x80U && b2 <= 0x8AU) return 3U; /* U+2000..U+200A */
+      if (b2 == 0xA8U || b2 == 0xA9U) { if (is_nl_out) *is_nl_out = true; return 3U; } /* U+2028/U+2029 */
+      if (b2 == 0xAFU) return 3U; /* U+202F */
+    } else if (b1 == 0x81U && b2 == 0x9FU) {
+      return 3U; /* U+205F */
+    }
+  }
+  if (b0 == 0xE3U && b1 == 0x80U && b2 == 0x80U) return 3U; /* U+3000 */
+  if (b0 == 0xEFU && b1 == 0xBBU && b2 == 0xBFU) return 3U; /* U+FEFF */
+  return 0U;
+}
+
 static inline bool is_ident_start_at(const uint8_t *src, uint32_t len, uint32_t pos) {
   uint8_t c = src[pos];
   if (is_ascii_ident_start(c)) return true;
   if (c == '\\' && pos + 1U < len && src[pos + 1U] == 'u') return true;
   if (c >= 0x80U) {
-    if (is_utf8_nbsp(src, len, pos) || is_utf8_ls_ps(src, len, pos) || is_utf8_bom(src, len, pos)) {
-      return false;
-    }
+    if (min_uni_ws_len(src, len, pos, NULL) > 0U) return false;
     return true;
   }
   return false;
@@ -188,7 +204,7 @@ scalar_tail:
       continue;
     }
     if (c >= 0x80U) {
-      if (is_utf8_nbsp(src, len, pos) || is_utf8_ls_ps(src, len, pos) || is_utf8_bom(src, len, pos)) {
+      if (min_uni_ws_len(src, len, pos, NULL) > 0U) {
         break;
       }
       pos++;
@@ -367,7 +383,9 @@ enum {
   MTF_OBJ_BRACE     = 1U << 9,  /* `{` or `}` belonging to an object literal */
   MTF_ARROW_PAREN   = 1U << 10, /* `(` whose matching `)` is immediately followed by `=>` */
   MTF_DESTRUCT_OBJ  = 1U << 11, /* `{` object brace whose matching `}` is immediately followed by `=` */
-  MTF_EXPORT_SHORTHAND = 1U << 12 /* `export { local }` shorthand that expands to `mangled as local` */
+  MTF_EXPORT_SHORTHAND = 1U << 12, /* `export { local }` shorthand that expands to `mangled as local` */
+  MTF_NO_STMT_START = 1U << 13, /* ternary/object `:` or `for (...;...;...)` `;` (never precedes a `let` declaration) */
+  MTF_DO_WHILE_END  = 1U << 14  /* closing `)` of a `do ... while (...)` statement (implicit statement boundary) */
 };
 
 /* Compact 16-byte token (33% smaller than 24-byte layout; first_ch avoids touching src in Pass 2/3). */
@@ -404,6 +422,7 @@ static bool is_regex_preceding_keyword(const uint8_t *src, uint32_t s, uint32_t 
     case 6: return memcmp(src + s, "return", 6) == 0 || memcmp(src + s, "typeof", 6) == 0 ||
                    memcmp(src + s, "delete", 6) == 0 || memcmp(src + s, "export", 6) == 0;
     case 7: return memcmp(src + s, "default", 7) == 0 || memcmp(src + s, "extends", 7) == 0;
+    case 8: return memcmp(src + s, "debugger", 8) == 0;
     case 10: return memcmp(src + s, "instanceof", 10) == 0;
     default: return false;
   }
@@ -414,7 +433,7 @@ static bool is_restricted_keyword(const uint8_t *src, uint32_t s, uint32_t len) 
     case 5: return memcmp(src + s, "throw", 5) == 0 || memcmp(src + s, "break", 5) == 0 ||
                    memcmp(src + s, "yield", 5) == 0 || memcmp(src + s, "async", 5) == 0;
     case 6: return memcmp(src + s, "return", 6) == 0;
-    case 8: return memcmp(src + s, "continue", 8) == 0;
+    case 8: return memcmp(src + s, "continue", 8) == 0 || memcmp(src + s, "debugger", 8) == 0;
     default: return false;
   }
 }
@@ -632,13 +651,18 @@ static bool u32_stack_push(u32_stack_t *s, uint32_t val) {
   return true;
 }
 
-/* Helper: find last non-comment token index in `out`, or UINT32_MAX */
-static uint32_t last_code_tok(const min_tok_vec_t *out) {
-  for (uint32_t i = out->count; i > 0; i--) {
+/* Helper: find last non-comment token index before `limit` in `out`, or UINT32_MAX */
+static uint32_t prev_code_tok(const min_tok_vec_t *out, uint32_t limit) {
+  for (uint32_t i = limit; i > 0; i--) {
     uint16_t k = out->items[i - 1U].kind;
     if (k != MT_LEGAL_COMMENT && k != MT_SHEBANG) return i - 1U;
   }
   return UINT32_MAX;
+}
+
+/* Helper: find last non-comment token index in `out`, or UINT32_MAX */
+static uint32_t last_code_tok(const min_tok_vec_t *out) {
+  return prev_code_tok(out, out->count);
 }
 
 static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t *out) {
@@ -657,8 +681,44 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
   if (prev->kind == MT_IDENT && (prev->flags & MTF_KEYWORD)) {
     return tok_eq(src, prev, "return", 6U) || tok_eq(src, prev, "throw", 5U) ||
            tok_eq(src, prev, "yield", 5U) || tok_eq(src, prev, "await", 5U) ||
-           tok_eq(src, prev, "default", 7U) || tok_eq(src, prev, "in", 2U) ||
-           tok_eq(src, prev, "of", 2U) || tok_eq(src, prev, "typeof", 6U);
+           tok_eq(src, prev, "default", 7U) || tok_eq(src, prev, "in", 2U) || tok_eq(src, prev, "instanceof", 10U) ||
+           (tok_eq(src, prev, "of", 2U) && !(prev->flags & MTF_EXPR_VALUE)) || tok_eq(src, prev, "typeof", 6U);
+  }
+  return false;
+}
+
+static bool token_starts_class_expr(const uint8_t *src, const min_tok_vec_t *out, bool colon_expr, bool had_nl) {
+  uint32_t pi = last_code_tok(out);
+  if (pi == UINT32_MAX) return false;
+  const min_tok_t *pp = &out->items[pi];
+  if (pp->kind == MT_TEMPLATE && pp->len >= 2U &&
+      src[pp->start + pp->len - 2U] == '$' && src[pp->start + pp->len - 1U] == '{') {
+    return true;
+  }
+  if (pp->kind == MT_PUNCT) {
+    if (pp->len == 3U && src[pp->start] == '.' && src[pp->start + 1U] == '.' && src[pp->start + 2U] == '.') return true;
+    if (pp->len == 2U && (src[pp->start] == '+' || src[pp->start] == '-') && src[pp->start + 1U] == src[pp->start]) return false;
+    uint8_t pc = src[pp->start];
+    if (pc == ':') return colon_expr;
+    return (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' ||
+            pc == '+' || pc == '-' || pc == '*' || pc == '/' || pc == '%' ||
+            pc == '<' || pc == '>' || pc == '^' || pc == '&' || pc == '|' ||
+            pc == '!' || pc == '~');
+  }
+  if (pp->kind == MT_IDENT && !(pp->flags & MTF_PROP_ACCESS)) {
+    if (tok_eq(src, pp, "extends", 7U)) return true;
+    if (pp->flags & MTF_KEYWORD) {
+      if (had_nl && (tok_eq(src, pp, "return", 6U) || tok_eq(src, pp, "throw", 5U) ||
+                     tok_eq(src, pp, "yield", 5U))) {
+        return false;
+      }
+      return tok_eq(src, pp, "return", 6U) || tok_eq(src, pp, "throw", 5U) ||
+             tok_eq(src, pp, "yield", 5U) || tok_eq(src, pp, "await", 5U) ||
+             tok_eq(src, pp, "in", 2U) || tok_eq(src, pp, "instanceof", 10U) || tok_eq(src, pp, "case", 4U) ||
+             tok_eq(src, pp, "of", 2U) || tok_eq(src, pp, "typeof", 6U) ||
+             tok_eq(src, pp, "new", 3U) || tok_eq(src, pp, "void", 4U) ||
+             tok_eq(src, pp, "delete", 6U);
+    }
   }
   return false;
 }
@@ -676,7 +736,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   }
   uint32_t pos = 0;
   bool regex_allowed = true;
-  bool next_paren_is_ctrl = false;
+  uint8_t next_paren_is_ctrl = 0;
 
   u32_stack_t paren_ctrl;   u32_stack_init(&paren_ctrl);
   u32_stack_t paren_open;   u32_stack_init(&paren_open);
@@ -684,9 +744,17 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
   u32_stack_t brace_open;   u32_stack_init(&brace_open);
   uint32_t brace_depth = 0;
+  uint32_t bracket_depth = 0U;
+  u32_stack_t tern_stk; u32_stack_init(&tern_stk);
+  bool last_colon_ternary = false;
+  u32_stack_t cls_paren; u32_stack_init(&cls_paren);
+  u32_stack_t cls_brace; u32_stack_init(&cls_brace);
+  u32_stack_t cls_brack; u32_stack_init(&cls_brack);
   uint32_t last_closed_paren_open = UINT32_MAX;
   uint32_t last_closed_obj_open = UINT32_MAX;
+  bool had_nl_since_code = false;
   bool ok = true;
+  if (!u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
 
   if (is_utf8_bom(src, len, 0)) pos = 3U;
 
@@ -718,17 +786,11 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         continue;
       }
       if (c >= 0x80U) {
-        if (is_utf8_nbsp(src, len, pos)) {
-          pos += 2U;
-          continue;
-        }
-        if (is_utf8_ls_ps(src, len, pos)) {
-          had_nl = true;
-          pos += 3U;
-          continue;
-        }
-        if (is_utf8_bom(src, len, pos)) {
-          pos += 3U;
+        bool uni_nl = false;
+        uint32_t uw = min_uni_ws_len(src, len, pos, &uni_nl);
+        if (uw > 0U) {
+          if (uni_nl) had_nl = true;
+          pos += uw;
           continue;
         }
         break;
@@ -744,6 +806,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           uint32_t ce = scan_block_comment_end(src, len, pos + 2U, &c_nl);
           if (c_nl) had_nl = true;
           if ((opt_flags & TMT_MIN_KEEP_LEGAL) && is_legal_comment(src, cs, ce)) {
+            if (had_nl) had_nl_since_code = true;
             min_tok_t lt = { cs, ce - cs, -1, had_nl ? MTF_HAD_NL : 0, MT_LEGAL_COMMENT, '/' };
             if (!tok_vec_push(out, lt)) { ok = false; goto cleanup; }
             had_nl = false;
@@ -756,6 +819,8 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     }
 
     if (pos >= len) break;
+    bool code_had_nl = had_nl || had_nl_since_code;
+    had_nl_since_code = false;
 
     uint8_t c = src[pos];
     uint16_t flags = had_nl ? MTF_HAD_NL : 0;
@@ -849,9 +914,21 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
                         (out->items[pi].len == 2 && src[out->items[pi].start] == '?' &&
                          src[out->items[pi].start + 1U] == '.')));
       if (prev_dot) flags |= MTF_PROP_ACCESS;
+      uint32_t ppi = (pi != UINT32_MAX) ? prev_code_tok(out, pi) : UINT32_MAX;
+      bool ppi_is_var = (ppi != UINT32_MAX && out->items[ppi].kind == MT_IDENT &&
+                         !(out->items[ppi].flags & MTF_PROP_ACCESS) && tok_eq(src, &out->items[ppi], "var", 3U));
+      bool prev_decl_kw = (pi != UINT32_MAX && out->items[pi].kind == MT_IDENT &&
+                           !(out->items[pi].flags & MTF_PROP_ACCESS) &&
+                           (tok_eq(src, &out->items[pi], "var", 3U) || tok_eq(src, &out->items[pi], "const", 5U) ||
+                            (tok_eq(src, &out->items[pi], "let", 3U) && !ppi_is_var)));
+      bool prev_for_of_lhs = (pi != UINT32_MAX && !prev_decl_kw &&
+                              ((out->items[pi].flags & MTF_EXPR_VALUE) != 0U ||
+                               (out->items[pi].kind == MT_PUNCT && out->items[pi].len == 1U &&
+                                (out->items[pi].first_ch == '}' || out->items[pi].first_ch == ']'))));
       bool is_for_of = (!prev_dot && !has_esc && tlen == 2U && memcmp(src + s, "of", 2U) == 0 &&
-                        paren_ctrl.len > 0U && paren_ctrl.data[paren_ctrl.len - 1U] != 0U &&
-                        pi != UINT32_MAX && ((out->items[pi].flags & MTF_EXPR_VALUE) != 0U));
+                        paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
+                        (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == brace_depth &&
+                        prev_for_of_lhs);
       if (!prev_dot && !has_esc && (is_regex_preceding_keyword(src, s, tlen) || is_for_of)) {
         flags |= MTF_KEYWORD;
         regex_allowed = true;
@@ -859,13 +936,52 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         flags |= MTF_EXPR_VALUE;
         regex_allowed = false;
       }
+      bool colon_expr = (last_colon_ternary || (brace_is_obj.len > 0U && brace_is_obj.data[brace_is_obj.len - 1U] == 1U));
+      if (!prev_dot && !has_esc && tlen == 5U && memcmp(src + s, "class", 5U) == 0 && token_starts_class_expr(src, out, colon_expr, code_had_nl)) {
+        uint32_t np = pos;
+        while (np < len) {
+          uint8_t nc = src[np];
+          if (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f' || nc == '\v') { np++; continue; }
+          if (nc >= 0x80U) {
+            uint32_t uw = min_uni_ws_len(src, len, np, NULL);
+            if (uw > 0U) { np += uw; continue; }
+          }
+          if (nc == '/' && np + 1U < len && src[np + 1U] == '/') {
+            np += 2U;
+            while (np < len && src[np] != '\n' && src[np] != '\r') {
+              if (src[np] == 0xE2U && np + 2U < len && src[np + 1U] == 0x80U &&
+                  (src[np + 2U] == 0xA8U || src[np + 2U] == 0xA9U)) break;
+              np++;
+            }
+            continue;
+          }
+          if (nc == '/' && np + 1U < len && src[np + 1U] == '*') {
+            np += 2U;
+            while (np + 1U < len && !(src[np] == '*' && src[np + 1U] == '/')) np++;
+            if (np + 1U < len) np += 2U; else np = len;
+            continue;
+          }
+          break;
+        }
+        if (np < len && (src[np] == '{' || is_ident_start_at(src, len, np))) {
+          if (!u32_stack_push(&cls_paren, (uint32_t)paren_ctrl.len) ||
+              !u32_stack_push(&cls_brace, brace_depth) ||
+              !u32_stack_push(&cls_brack, bracket_depth)) { ok = false; goto cleanup; }
+        }
+      }
       uint32_t prev_code = out->count;
       while (prev_code > 0U && out->items[prev_code - 1U].kind == MT_LEGAL_COMMENT) prev_code--;
-      bool is_for_await = (next_paren_is_ctrl && !prev_dot && !has_esc && tlen == 5U &&
+      bool is_for_await = (next_paren_is_ctrl == 2U && !prev_dot && !has_esc && tlen == 5U &&
                            memcmp(src + s, "await", 5U) == 0 && prev_code > 0U &&
                            out->items[prev_code - 1U].kind == MT_IDENT &&
                            tok_eq(src, &out->items[prev_code - 1U], "for", 3U));
-      next_paren_is_ctrl = (!prev_dot && !has_esc && is_control_header_kw(src, s, tlen)) || is_for_await;
+      if (is_for_await || (!prev_dot && !has_esc && tlen == 3U && memcmp(src + s, "for", 3U) == 0)) {
+        next_paren_is_ctrl = 2U;
+      } else if (!prev_dot && !has_esc && is_control_header_kw(src, s, tlen)) {
+        next_paren_is_ctrl = 1U;
+      } else {
+        next_paren_is_ctrl = 0U;
+      }
       min_tok_t t = { s, tlen, -1, flags, MT_IDENT, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       last_closed_paren_open = UINT32_MAX;
@@ -911,43 +1027,119 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     } else if (plen == 1U && c == '=' && last_closed_obj_open != UINT32_MAX) {
       out->items[last_closed_obj_open].flags |= MTF_DESTRUCT_OBJ;
     }
+    uint32_t prev_closed_paren_open = last_closed_paren_open;
     last_closed_paren_open = UINT32_MAX;
     last_closed_obj_open = UINT32_MAX;
 
     if (plen == 1U) {
       if (c == '(') {
-        if (!u32_stack_push(&paren_ctrl, next_paren_is_ctrl ? 1U : 0U) ||
-            !u32_stack_push(&paren_open, out->count)) { ok = false; goto cleanup; }
+        if (!u32_stack_push(&paren_ctrl, (uint32_t)next_paren_is_ctrl | (brace_depth << 2)) ||
+            !u32_stack_push(&paren_open, out->count) ||
+            !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         regex_allowed = true;
       } else if (c == ')') {
         bool was_ctrl = false;
-        if (paren_ctrl.len > 0) was_ctrl = (paren_ctrl.data[--paren_ctrl.len] != 0);
+        if (paren_ctrl.len > 0) was_ctrl = ((paren_ctrl.data[--paren_ctrl.len] & 3U) != 0U);
         if (paren_open.len > 0) last_closed_paren_open = paren_open.data[--paren_open.len];
+        if (tern_stk.len > 1U) tern_stk.len--;
         regex_allowed = was_ctrl;
         if (!was_ctrl) flags |= MTF_EXPR_VALUE;
       } else if (c == '{') {
-        bool is_obj = brace_starts_object_literal(src, out);
-        if (!u32_stack_push(&brace_is_obj, is_obj ? 1U : 0U) ||
-            !u32_stack_push(&brace_open, out->count)) { ok = false; goto cleanup; }
+        bool is_cls_expr = false;
+        if (cls_paren.len > 0U &&
+            (uint32_t)paren_ctrl.len == cls_paren.data[cls_paren.len - 1U] &&
+            brace_depth == cls_brace.data[cls_brace.len - 1U] &&
+            bracket_depth == cls_brack.data[cls_brack.len - 1U]) {
+          bool is_fn_body = false;
+          uint32_t pv_i = last_code_tok(out);
+          if (pv_i != UINT32_MAX) {
+            const min_tok_t *pv = &out->items[pv_i];
+            if (pv->kind == MT_PUNCT && pv->len == 2U && src[pv->start] == '=' && src[pv->start + 1U] == '>') {
+              is_fn_body = true;
+            } else if (pv->kind == MT_PUNCT && pv->len == 1U && pv->first_ch == ')' && prev_closed_paren_open != UINT32_MAX && prev_closed_paren_open > 0U) {
+              uint32_t fi = prev_closed_paren_open;
+              while (fi > 0U && (out->items[fi - 1U].kind == MT_LEGAL_COMMENT || out->items[fi - 1U].kind == MT_SHEBANG)) fi--;
+              if (fi > 0U) {
+                fi--;
+                if (out->items[fi].kind == MT_IDENT && !(out->items[fi].flags & MTF_PROP_ACCESS) && tok_eq(src, &out->items[fi], "function", 8U)) is_fn_body = true;
+                else if (fi > 0U && ((out->items[fi].kind == MT_IDENT) || (out->items[fi].kind == MT_PUNCT && out->items[fi].len == 1U && out->items[fi].first_ch == '*'))) {
+                  uint32_t fi2 = fi;
+                  while (fi2 > 0U && (out->items[fi2 - 1U].kind == MT_LEGAL_COMMENT || out->items[fi2 - 1U].kind == MT_SHEBANG)) fi2--;
+                  if (fi2 > 0U) {
+                    fi2--;
+                    if (out->items[fi2].kind == MT_IDENT && !(out->items[fi2].flags & MTF_PROP_ACCESS) && tok_eq(src, &out->items[fi2], "function", 8U)) is_fn_body = true;
+                    else if (fi2 > 0U && out->items[fi2].kind == MT_PUNCT && out->items[fi2].len == 1U && out->items[fi2].first_ch == '*') {
+                      uint32_t fi3 = fi2;
+                      while (fi3 > 0U && (out->items[fi3 - 1U].kind == MT_LEGAL_COMMENT || out->items[fi3 - 1U].kind == MT_SHEBANG)) fi3--;
+                      if (fi3 > 0U && out->items[fi3 - 1U].kind == MT_IDENT && !(out->items[fi3 - 1U].flags & MTF_PROP_ACCESS) && tok_eq(src, &out->items[fi3 - 1U], "function", 8U)) is_fn_body = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (!is_fn_body) {
+            is_cls_expr = true;
+            cls_paren.len--; cls_brace.len--; cls_brack.len--;
+          }
+        }
+        bool is_obj = !is_cls_expr && brace_starts_object_literal(src, out);
+        uint32_t bkind = is_obj ? 1U : (is_cls_expr ? 2U : 0U);
+        if (!u32_stack_push(&brace_is_obj, bkind) ||
+            !u32_stack_push(&brace_open, out->count) ||
+            !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         if (is_obj) flags |= MTF_OBJ_BRACE;
         brace_depth++;
         regex_allowed = true;
       } else if (c == '}') {
-        bool was_obj = false;
+        uint32_t bkind = 0U;
         uint32_t open_idx = UINT32_MAX;
-        if (brace_is_obj.len > 0) was_obj = (brace_is_obj.data[--brace_is_obj.len] != 0);
+        if (brace_is_obj.len > 0) bkind = brace_is_obj.data[--brace_is_obj.len];
         if (brace_open.len > 0) open_idx = brace_open.data[--brace_open.len];
+        if (tern_stk.len > 1U) tern_stk.len--;
         if (brace_depth > 0) brace_depth--;
-        if (was_obj) {
+        if (bkind == 1U) {
           flags |= MTF_OBJ_BRACE | MTF_EXPR_VALUE;
           last_closed_obj_open = open_idx;
           regex_allowed = false; /* `{ valueOf(){return 8} } / 2` is division, not regex! */
+        } else if (bkind == 2U) {
+          flags |= MTF_EXPR_VALUE;
+          regex_allowed = false; /* `return class {} / 2` is division, not regex! */
         } else {
           regex_allowed = true;
         }
+      } else if (c == '[') {
+        bracket_depth++;
+        if (!u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
+        regex_allowed = true;
       } else if (c == ']') {
+        if (bracket_depth > 0U) bracket_depth--;
+        if (tern_stk.len > 1U) tern_stk.len--;
         regex_allowed = false;
         flags |= MTF_EXPR_VALUE;
+      } else if (c == '?') {
+        if (tern_stk.len > 0U) tern_stk.data[tern_stk.len - 1U]++;
+        regex_allowed = true;
+      } else if (c == ':') {
+        if (tern_stk.len > 0U && tern_stk.data[tern_stk.len - 1U] > 0U) {
+          tern_stk.data[tern_stk.len - 1U]--;
+          last_colon_ternary = true;
+          flags |= MTF_NO_STMT_START;
+        } else {
+          last_colon_ternary = false;
+          if (brace_is_obj.len > 0U && brace_is_obj.data[brace_is_obj.len - 1U] == 1U) {
+            flags |= MTF_NO_STMT_START;
+          }
+        }
+        regex_allowed = true;
+      } else if (c == ';') {
+        if (tern_stk.len > 0U) tern_stk.data[tern_stk.len - 1U] = 0U;
+        if (paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
+            (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == brace_depth) {
+          flags |= MTF_NO_STMT_START;
+        }
+        last_colon_ternary = false;
+        regex_allowed = true;
       } else {
         regex_allowed = true;
       }
@@ -969,6 +1161,10 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   }
 
 cleanup:
+  u32_stack_free(&tern_stk);
+  u32_stack_free(&cls_paren);
+  u32_stack_free(&cls_brace);
+  u32_stack_free(&cls_brack);
   u32_stack_free(&paren_ctrl);
   u32_stack_free(&paren_open);
   u32_stack_free(&tmpl_braces);
@@ -1293,6 +1489,22 @@ static uint32_t find_matching_delim(const uint8_t *src, const min_tok_t *toks, u
     }
   }
   return count;
+}
+
+static bool had_nl_between(const uint8_t *src, const min_tok_t *toks, uint32_t prev_i, uint32_t next_i) {
+  if ((toks[next_i].flags & MTF_HAD_NL) != 0U) return true;
+  for (uint32_t k = prev_i + 1U; k < next_i; k++) {
+    if ((toks[k].flags & MTF_HAD_NL) != 0U) return true;
+    if (toks[k].kind == MT_LEGAL_COMMENT) {
+      uint32_t s = toks[k].start, e = s + toks[k].len;
+      for (uint32_t p = s; p < e; p++) {
+        uint8_t c = src[p];
+        if (c == '\n' || c == '\r') return true;
+        if (c == 0xE2U && p + 2U < e && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 static uint32_t prev_code_idx(const min_tok_t *toks, uint32_t i) {
@@ -2169,10 +2381,67 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
+    /* Mark closing `)` of `do ... while (...)` as an implicit statement boundary for subsequent `let` declarations */
+    if (tok_eq(src, &toks[i], "do", 2U) && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
+      uint32_t dend = find_single_stmt_end(src, toks, n, i, 0U);
+      if (dend < n && is_punct_ch(src, &toks[dend], ')')) toks[dend].flags |= MTF_DO_WHILE_END;
+    }
+
     /* `const` / `let` / `var` (including multi-declarator `const a = 1, b = 2;`) */
     bool is_var = tok_eq(src, &toks[i], "var", 3U);
-    bool is_let = tok_eq(src, &toks[i], "let", 3U);
+    bool is_let = tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
     bool is_const = tok_eq(src, &toks[i], "const", 5U);
+    if (is_let) {
+      uint32_t lpi = prev_code_idx(toks, i);
+      uint32_t lni = next_code_idx(toks, n, i);
+      bool is_for_lparen = false;
+      if (lpi != UINT32_MAX && is_punct_ch(src, &toks[lpi], '(')) {
+        uint32_t lppi = prev_code_idx(toks, lpi);
+        if (lppi != UINT32_MAX && toks[lppi].kind == MT_IDENT && tok_eq(src, &toks[lppi], "for", 3U)) {
+          is_for_lparen = true;
+        } else if (lppi != UINT32_MAX && toks[lppi].kind == MT_IDENT && tok_eq(src, &toks[lppi], "await", 5U)) {
+          uint32_t lpppi = prev_code_idx(toks, lppi);
+          if (lpppi != UINT32_MAX && toks[lpppi].kind == MT_IDENT && tok_eq(src, &toks[lpppi], "for", 3U)) {
+            is_for_lparen = true;
+          }
+        }
+      }
+      bool at_stmt_or_for = (lpi == UINT32_MAX || is_for_lparen ||
+                             (is_punct_ch(src, &toks[lpi], ';') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
+                             is_punct_ch(src, &toks[lpi], '{') || is_punct_ch(src, &toks[lpi], '}') ||
+                             (is_punct_ch(src, &toks[lpi], ')') && (toks[lpi].flags & MTF_DO_WHILE_END) != 0U) ||
+                             (is_punct_ch(src, &toks[lpi], ':') && !(toks[lpi].flags & MTF_NO_STMT_START)) ||
+                             (toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "export", 6U)) ||
+                             (had_nl_between(src, toks, lpi, i) &&
+                              (((toks[lpi].flags & MTF_EXPR_VALUE) != 0U &&
+                                !(toks[lpi].kind == MT_IDENT && tok_eq(src, &toks[lpi], "var", 3U))) ||
+                               (toks[lpi].kind == MT_IDENT && (tok_eq(src, &toks[lpi], "return", 6U) ||
+                                                               tok_eq(src, &toks[lpi], "break", 5U) ||
+                                                               tok_eq(src, &toks[lpi], "continue", 8U) ||
+                                                               tok_eq(src, &toks[lpi], "debugger", 8U) ||
+                                                               tok_eq(src, &toks[lpi], "yield", 5U))))));
+      bool next_starts_binding = false;
+      if (lni < n) {
+        if (is_punct_ch(src, &toks[lni], '{') || is_punct_ch(src, &toks[lni], '[')) {
+          next_starts_binding = true;
+        } else if (toks[lni].kind == MT_IDENT) {
+          if (tok_eq(src, &toks[lni], "of", 2U) || tok_eq(src, &toks[lni], "in", 2U)) {
+            uint32_t lnni = next_code_idx(toks, n, lni);
+            if ((!is_for_lparen && (lnni >= n || had_nl_between(src, toks, lni, lnni) || is_punct_ch(src, &toks[lnni], '}'))) ||
+                (lnni < n && (is_punct_ch(src, &toks[lnni], '=') || is_punct_ch(src, &toks[lnni], ';') ||
+                              is_punct_ch(src, &toks[lnni], ',') ||
+                              (toks[lnni].kind == MT_IDENT &&
+                               (tok_eq(src, &toks[lnni], "of", 2U) || tok_eq(src, &toks[lnni], "in", 2U)))))) {
+              next_starts_binding = true;
+            }
+          } else {
+            next_starts_binding = true;
+          }
+        }
+      }
+      if (!at_stmt_or_for || !next_starts_binding) is_let = false;
+      else toks[i].flags |= MTF_KEYWORD;
+    }
     if (is_var || is_let || is_const) {
       uint32_t pi = prev_code_idx(toks, i);
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
@@ -2397,7 +2666,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
     }
 
-    /* Contextual keyword guards: never resolve `for (x of y)` / `for ((x) of y)`'s `of` or method/class modifiers as variable refs */
+    /* Contextual keyword guards: never resolve `let` declaration keyword, `for (x of y)` / `for ((x) of y)`'s `of`, or method/class modifiers as variable refs */
+    if (tok_eq(src, &toks[i], "let", 3U) && (toks[i].flags & MTF_KEYWORD)) continue;
     if (tok_eq(src, &toks[i], "of", 2U)) {
       uint32_t pi = prev_code_idx(toks, i);
       if (pi != UINT32_MAX &&

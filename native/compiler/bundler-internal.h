@@ -183,6 +183,7 @@ typedef struct {
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */
   char *origin_export_name;
   char *cjs_imp_name;      /* collision-free snapshot identifier for CJS imports */
+  bool needs_ns_check;     /* validate imported_name in target's merged namespace before consumer runs */
 } bnd_import_binding_t;
 
 typedef enum {
@@ -207,6 +208,10 @@ typedef struct {
   bool hoist_to_chunk_top; /* eager-evaluated lazy TLA export hoisted to top-level `let` for live re-exports (Sol R4 #1) */
   bool has_write_ref;      /* true if any write/update reference targets this decl (precomputed in O(R)) */
   bool ext_multi_star;     /* name imported through several external `export *` of this module: picked at runtime */
+  bool from_ns_prop;       /* name materialized from this module's merged CJS/external `export *` namespace */
+  bool is_star_synth;      /* synthetic decl materialized from `export *` during Stage 2 pre-pass */
+  bool ext_needs_ns_check; /* live external re-export that must also pass merged-namespace conflict check at load time */
+  uint32_t ns_check_mod_plus1; /* 1-based barrel module index whose merged namespace validates `ext_needs_ns_check` */
   uint32_t ext_reexport_idx_plus1; /* 1-based index into `exports[]` for a single external named re-export, or 0 */
   uint32_t cjs_reexport_idx_plus1; /* 1-based index into `exports[]` for a named re-export from an internal CJS module, or 0 */
   char *ext_reexp_val_name;   /* unique binding name for ESM entry re-export of `ext_multi_star` */
@@ -219,6 +224,9 @@ typedef struct {
   int32_t reexport_req;    /* index into `reqs[]` if re-export, else -1 */
   char *reexport_imported; /* imported name in re-export source */
   bool is_default;
+  bool is_star_synth;      /* synthetic export materialized from `export *` during Stage 2 pre-pass */
+  bool is_ns_reexport;     /* synthesized from `import * as ns from '<ext>'; export { ns }` */
+  bool needs_ns_check;     /* validate reexport_imported in target's merged namespace before consumer runs */
 } bnd_export_t;
 
 typedef enum {
@@ -299,6 +307,11 @@ typedef struct {
   bnd_ts_run_t *ts_runs;   /* optional TS/TSX lowering runs (out->src byte offset map for 3-stage SourceMaps) */
   uint32_t ts_run_count;
   bool is_cjs;             /* uses free `require`, `module.exports`, or `exports.*` */
+  bool has_int_cjs_star;   /* ESM module transitively `export *`s an internal CJS module */
+  bool has_ext_star;       /* ESM module transitively `export *`s an external module */
+  char *aux_ns_exp_name;   /* collision-free auxiliary export name for `__ns_exp_m<id>` */
+  char *aux_ns_get_name;   /* collision-free auxiliary export name for `__get_ns_m<id>` */
+  char *dyn_ns_chunk_name; /* wrapper chunk for splitting dynamic import of CJS-star barrel */
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
