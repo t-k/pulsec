@@ -4474,8 +4474,7 @@ static bool bnd_is_simple_ident(const char *s) {
 }
 
 static const char *ESM_NS_HELPER =
-  "var __esmNS = (g, x) => {\n"
-  "  if (x) for (var s of x) for (var e of Object.keys(s)) if (e !== 'default' && !Object.prototype.hasOwnProperty.call(g, e)) g[e] = ((s, e) => () => s[e])(s, e);\n"
+  "var __esmNS = (g) => {\n"
   "  var t = Object.create(null);\n"
   "  for (var k of Object.keys(g).sort()) Object.defineProperty(t, k, { value: void 0, writable: true, enumerable: true, configurable: false });\n"
   "  Object.defineProperty(t, Symbol.toStringTag, { value: 'Module' });\n"
@@ -6572,7 +6571,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           int hl = snprintf(hdr, sizeof(hdr), "var __ns_m%u;\nfunction __get_ns_m%u() { return __ns_m%u || (__ns_m%u = ", mid, mid, mid, mid);
           if (hl > 0 && (size_t)hl < sizeof(hdr)) tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
           if (ext_ns_count > 0U) {
-            buf_cstr(&buf, "__esmNS(");
+            /* Merged inline (not in the shared `__esmNS` helper) so bundles without external stars pay nothing */
+            buf_cstr(&buf, "__esmNS(((g, x) => { for (var s of x) for (var e of Object.keys(s)) "
+                           "if (e !== \"default\" && !Object.prototype.hasOwnProperty.call(g, e)) g[e] = ((s, e) => () => s[e])(s, e); "
+                           "return g; })(");
             emit_esm_ns_getters(&buf, &g, mid, lazy_mods);
             buf_cstr(&buf, ", [");
             for (uint32_t xk = 0; xk < ext_ns_count; xk++) {
@@ -6580,7 +6582,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               int xl = snprintf(xn, sizeof(xn), "%s__ext_nsx_m%u_%u", xk ? ", " : "", mid, xk);
               if (xl > 0 && (size_t)xl < sizeof(xn)) tmt_min_buf_append(&buf, (const uint8_t *)xn, (size_t)xl);
             }
-            buf_cstr(&buf, "])");
+            buf_cstr(&buf, "]))");
           } else {
             emit_esm_ns_object(&buf, &g, mid, lazy_mods);
           }
