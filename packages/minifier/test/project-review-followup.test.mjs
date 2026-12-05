@@ -717,3 +717,55 @@ test('let before a reserved word on the next line is a variable, not a declarati
   sameResult('function w() { let\nof = 1; let\nlongName = 2; return [of, longName]; } return w();');
   sameResult('function w(o, let) { const r = []; for (let in o) r.push(let); return r; } return w({ a: 1 });');
 });
+
+test('await before a line break in a braceless body of an async function takes the next line as its operand', async () => {
+  const heads = [
+    'for (let value = 0; value < 1; value++)', 'for (const value of [0])', 'for (let value in { 0: 1 })',
+    'if (seen)', 'while (seen.length < 1)', 'if (!seen) ; else', 'lbl:', 'for (let value = 0; value < 1; value++) if (1)',
+  ];
+  for (const head of heads) {
+    for (const op of ['await\n', 'await /*c*/\n', 'await\n\n']) {
+      const body = `${head} ${op} seen.push(value)`;
+      for (const fn of ['async function f()', 'async function* g()']) {
+        const call = fn.includes('*') ? '(async () => { const it = g(); let r; while (!(r = await it.next()).done); return r.value; })()' : 'f()';
+        await sameAsyncResult(`${fn} { let value = 9; const seen = []; ${body}; return seen; } return ${call};`);
+      }
+      await sameAsyncResult(`const f = async () => { let value = 9; const seen = []; ${body}; return seen; }; return f();`);
+      await sameAsyncResult(`const o = { async m() { let value = 9; const seen = []; ${body}; return seen; } }; return o.m();`);
+      await sameAsyncResult(`class C { static async m() { let value = 9; const seen = []; ${body}; return seen; } } return C.m();`);
+      // In a non-async function, await is a variable and the line break ends the statement (a `while`
+      // loop would then never end, so it is left out here).
+      if (head.startsWith('while')) continue;
+      await sameAsyncResult(`function f(await) { let value = 9; const seen = []; ${body}; return [seen, await]; } return f(1);`);
+      await sameAsyncResult(`async function outer() { function f(await) { let value = 9; const seen = []; ${body}; return [seen, await]; } return f(1); } return outer();`);
+    }
+  }
+  // do-while with an awaited body.
+  await sameAsyncResult('async function f() { let value = 9; const seen = []; for (let value = 0; value < 2; value++) do await\n seen.push(value); while (0); return seen; } return f();');
+  // yield before a line break ends the yield in a generator, so the next line is a separate statement.
+  sameResult('function* g() { let value = 9; const seen = []; for (let value = 0; value < 1; value++) yield\n seen.push(value); return seen; } const it = g(); let r; while (!(r = it.next()).done); return r.value;');
+  // return before a line break ends the statement as well.
+  sameResult('function f() { let value = 9; const seen = []; for (let value = 0; value < 1; value++) return\n seen.push(value); return seen; } return f();');
+  // Module code: top-level await.
+  const mod = 'let value = 9; const seen = []; for (let value = 0; value < 1; value++) await\n seen.push(value); globalThis.R_ = seen;';
+  const out = minify(mod, { module: true }).code;
+  assert.match(out, /await[\s\S]*push\((\w+)\)/, out);
+  const loopVar = /for\(let (\w+)=/.exec(out)?.[1];
+  assert.equal(/push\((\w+)\)/.exec(out)?.[1], loopVar, out);
+});
+
+test('a direct eval taints the whole function scope, closures created before it included', () => {
+  sameResult('function f() { const read = () => undefined; eval("var undefined = 7"); return read(); } return f();');
+  sameResult('function f() { function read() { return undefined; } eval("var undefined = 7"); return read(); } return f();');
+  sameResult('function f() { const read = () => () => undefined; { eval("var undefined = 7"); } return read()(); } return f();');
+  sameResult('function f() { let longName = 1; const read = () => longName; eval("longName = 7"); return read(); } return f();');
+  sameResult('function f() { const read = () => typeof longName; eval("var longName = 7"); return read(); } return f();');
+});
+
+test('a class field after a keyword-spelled field keeps its name', () => {
+  for (const kw of ['typeof', 'void', 'delete', 'new', 'in', 'instanceof', 'class', 'var', 'let', 'const', 'function', 'async', 'await', 'yield', 'return', 'case']) {
+    for (const second of ['longField = 42', 'longField', 'longField = longField', 'static longField = 42', 'longField() { return 42; }']) {
+      sameResult(`function f(longField) { class A { ${kw}\n${second} } const a = new A(); return [Object.keys(a).sort(), typeof a.longField, typeof A.longField, "${kw}" in a]; } return f(1);`);
+    }
+  }
+});

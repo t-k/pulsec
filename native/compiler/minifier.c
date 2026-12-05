@@ -1343,6 +1343,7 @@ typedef struct {
   bool is_function;
   bool is_default_body;
   bool deopt;
+  bool taint; /* holds a direct `eval` or a `with` (or is the function whose var scope such a block shares) */
   uint32_t next_ord;  /* O(1) amortized mangled-name cursor per scope */
   uint64_t used_mask; /* Ancestor + self bitset for first 64 precomputed mangled names */
 } min_scope_t;
@@ -1429,6 +1430,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   sc->scopes[id].is_function = is_function;
   sc->scopes[id].is_default_body = false;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
+  sc->scopes[id].taint = false;
   sc->scopes[id].next_ord = 0;
   sc->scopes[id].used_mask = 0ULL;
   return id;
@@ -1439,6 +1441,26 @@ static void scope_mark_deopt(min_scope_ctx_t *sc, int32_t sid) {
     sc->scopes[sid].deopt = true;
     sid = sc->scopes[sid].parent;
   }
+}
+
+static int32_t scope_nearest_fn(min_scope_ctx_t *sc, int32_t sid);
+
+/* A direct eval may declare a `var` in the function it runs in, and a `with` puts an object in front of
+ * every name in its body: mark the scope holding one and its function. */
+static void scope_mark_taint(min_scope_ctx_t *sc, int32_t sid) {
+  if (sid < 0) return;
+  sc->scopes[sid].taint = true;
+  int32_t fn = scope_nearest_fn(sc, sid);
+  if (fn >= 0) sc->scopes[fn].taint = true;
+}
+
+/* True when the scope or any scope around it is tainted, wherever the eval or `with` stands in it:
+ * a closure created before `eval("var undefined = 7")` still sees the new binding when it runs. */
+static bool scope_chain_tainted(const min_scope_ctx_t *sc, int32_t sid) {
+  for (; sid >= 0; sid = sc->scopes[sid].parent) {
+    if (sc->scopes[sid].taint) return true;
+  }
+  return false;
 }
 
 static int32_t scope_nearest_fn(min_scope_ctx_t *sc, int32_t sid) {
@@ -1718,7 +1740,102 @@ static bool concise_arrow_is_async(const uint8_t *src, const min_tok_t *toks, ui
          tok_eq(src, &toks[a], "async", 5U);
 }
 
-static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body) {
+/* The `(` that matches the `)` at `toks[close]`, scanning backwards, or UINT32_MAX. */
+static uint32_t find_open_paren_back(const uint8_t *src, const min_tok_t *toks, uint32_t close) {
+  uint32_t depth = 0U;
+  for (uint32_t p = close + 1U; p-- > 0U;) {
+    if (is_punct_ch(src, &toks[p], ')')) depth++;
+    else if (is_punct_ch(src, &toks[p], '(') && --depth == 0U) return p;
+  }
+  return UINT32_MAX;
+}
+
+/* True when `toks[a]` is an `async` modifier (not a property name). */
+static bool is_async_kw(const uint8_t *src, const min_tok_t *toks, uint32_t a) {
+  return a != UINT32_MAX && toks[a].kind == MT_IDENT && (toks[a].flags & MTF_PROP_ACCESS) == 0U &&
+         tok_eq(src, &toks[a], "async", 5U);
+}
+
+/* True when the statement token `toks[idx]` sits in the body of an async function (or async arrow with a
+ * block body), where `await` always takes an operand, even one on the next line. Walks back to the
+ * nearest unclosed `{` that opens a function body; blocks of statements in between are passed through.
+ * Only called for an `await` before a line break, so the backward walk stays rare. At the top level it
+ * returns false: script code treats `await` as a name, and module callers do not ask. */
+static bool enclosing_function_is_async(const uint8_t *src, const min_tok_t *toks, uint32_t idx) {
+  uint32_t depth = 0U;
+  for (uint32_t p = idx; p-- > 0U;) {
+    const min_tok_t *t = &toks[p];
+    if (t->kind == MT_TEMPLATE) {
+      /* A substitution counts as a bracket pair (scanning backwards, a closing chunk opens one). */
+      if (tmpl_opens_subst(src, t)) { if (depth == 0U) return false; depth--; }
+      if (tmpl_closes_subst(src, t)) depth++;
+      continue;
+    }
+    if (t->kind != MT_PUNCT || t->len != 1U) continue;
+    uint8_t c = t->first_ch;
+    if (c == '}' || c == ')' || c == ']') { depth++; continue; }
+    if (c == '(' || c == '[') {
+      if (depth == 0U) return false; /* inside an expression: no statement context to judge */
+      depth--;
+      continue;
+    }
+    if (c != '{') continue;
+    if (depth > 0U) { depth--; continue; }
+    /* An unclosed `{`: the body of a function, or a block to look past. */
+    uint32_t pb = prev_code_idx(toks, p);
+    if (pb == UINT32_MAX) return false;
+    if (tok_eq(src, &toks[pb], "=>", 2U)) {
+      uint32_t params = prev_code_idx(toks, pb);
+      if (params == UINT32_MAX) return false;
+      if (is_punct_ch(src, &toks[params], ')')) params = find_open_paren_back(src, toks, params);
+      return params != UINT32_MAX && is_async_kw(src, toks, prev_code_idx(toks, params));
+    }
+    if (is_punct_ch(src, &toks[pb], ')')) {
+      uint32_t open = find_open_paren_back(src, toks, pb);
+      if (open == UINT32_MAX) return false;
+      uint32_t h = prev_code_idx(toks, open);
+      if (h == UINT32_MAX) return false;
+      if (toks[h].kind == MT_IDENT && (toks[h].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) == 0U &&
+          (tok_eq(src, &toks[h], "if", 2U) || tok_eq(src, &toks[h], "for", 3U) || tok_eq(src, &toks[h], "while", 5U) ||
+           tok_eq(src, &toks[h], "switch", 6U) || tok_eq(src, &toks[h], "catch", 5U) || tok_eq(src, &toks[h], "with", 4U))) {
+        depth = 0U; /* a control statement's block: keep looking outward from its keyword */
+        p = h;
+        continue;
+      }
+      if (tok_eq(src, &toks[h], "await", 5U)) {
+        /* `for await (...) {` */
+        uint32_t hf = prev_code_idx(toks, h);
+        if (hf != UINT32_MAX && tok_eq(src, &toks[hf], "for", 3U)) { p = hf; continue; }
+      }
+      /* A function or method head: `[async] function [*] [name] (`, `[async] [*] name (`, `[async] [*] [key] (`. */
+      uint32_t q = h;
+      if (toks[q].kind == MT_IDENT && !tok_eq(src, &toks[q], "function", 8U)) q = prev_code_idx(toks, q);
+      else if (is_punct_ch(src, &toks[q], ']')) {
+        uint32_t d = 0U;
+        for (;;) {
+          if (is_punct_ch(src, &toks[q], ']')) d++;
+          else if (is_punct_ch(src, &toks[q], '[') && --d == 0U) break;
+          if (q == 0U) return false;
+          q--;
+        }
+        q = prev_code_idx(toks, q);
+      } else if (toks[q].kind == MT_STRING || toks[q].kind == MT_NUMBER) {
+        q = prev_code_idx(toks, q);
+      }
+      if (q != UINT32_MAX && is_punct_ch(src, &toks[q], '*')) q = prev_code_idx(toks, q);
+      if (q != UINT32_MAX && tok_eq(src, &toks[q], "function", 8U)) q = prev_code_idx(toks, q);
+      return is_async_kw(src, toks, q);
+    }
+    /* `else {`, `try {`, `finally {`, `do {`, a label's block or a plain block: look further out. A class
+     * static block or an object literal cannot hold the statement being judged in valid async code. */
+    if (toks[pb].kind == MT_IDENT && tok_eq(src, &toks[pb], "static", 6U)) return false;
+  }
+  return false;
+}
+
+/* `stmt` is set when `body` starts a statement rather than a concise arrow body; `is_mod` for module code. */
+static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body,
+                                     bool stmt, bool is_mod) {
   if (k <= body || !(toks[k].flags & MTF_HAD_NL)) return false;
   uint32_t pk = prev_code_idx(toks, k);
   if (pk == UINT32_MAX || pk < body) return false;
@@ -1730,10 +1847,12 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
     prev_ends_expr = !(tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "throw", 5U) ||
                        tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
                        tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "new", 3U) ||
-                       /* `await` takes an operand on the next line only in an async arrow; elsewhere it
-                        * is a plain identifier. `yield` never does: an arrow is no generator, so it is
-                        * an identifier, and in a generator a line break after `yield` ends it anyway. */
-                       (tok_eq(src, pt, "await", 5U) && concise_arrow_is_async(src, toks, body)) ||
+                       /* `await` takes an operand on the next line in an async function or arrow (and
+                        * anywhere in module code); elsewhere it is a plain identifier. `yield` never does:
+                        * a line break after it ends it in a generator, and elsewhere it is a name. */
+                       (tok_eq(src, pt, "await", 5U) &&
+                        (stmt ? (is_mod || enclosing_function_is_async(src, toks, body))
+                              : concise_arrow_is_async(src, toks, body))) ||
                        tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) ||
                        /* `of` is an operator only in a `for` head, which the tokenizer marks */
                        (tok_eq(src, pt, "of", 2U) && (pt->flags & MTF_KEYWORD) != 0U) ||
@@ -1971,7 +2090,8 @@ static bool is_keep_names_fn_init(const uint8_t *src, const min_tok_t *toks, uin
 }
 
 /* Return the inclusive last token index of a single statement starting at `start` (for braceless `for (let ...)` bodies). */
-static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, uint32_t n, uint32_t start, uint32_t depth) {
+static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, uint32_t n, uint32_t start, uint32_t depth,
+                                     bool is_mod) {
   if (start >= n) return n;
   if (is_punct_ch(src, &toks[start], ';')) return start;
   if (is_punct_ch(src, &toks[start], '{')) {
@@ -1994,11 +2114,11 @@ static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, 
         if (rp < n) {
           uint32_t cons = next_code_idx(toks, n, rp);
           if (cons < n) {
-            uint32_t end_cons = find_single_stmt_end(src, toks, n, cons, depth + 1U);
+            uint32_t end_cons = find_single_stmt_end(src, toks, n, cons, depth + 1U, is_mod);
             uint32_t maybe_else = (end_cons < n) ? next_code_idx(toks, n, end_cons) : n;
             if (maybe_else < n && toks[maybe_else].kind == MT_IDENT && tok_eq(src, &toks[maybe_else], "else", 4U)) {
               uint32_t alt = next_code_idx(toks, n, maybe_else);
-              if (alt < n) return find_single_stmt_end(src, toks, n, alt, depth + 1U);
+              if (alt < n) return find_single_stmt_end(src, toks, n, alt, depth + 1U, is_mod);
             }
             return end_cons;
           }
@@ -2014,13 +2134,13 @@ static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, 
         uint32_t rp = find_matching_delim(src, toks, n, lp, '(', ')');
         if (rp < n) {
           uint32_t body = next_code_idx(toks, n, rp);
-          if (body < n) return find_single_stmt_end(src, toks, n, body, depth + 1U);
+          if (body < n) return find_single_stmt_end(src, toks, n, body, depth + 1U, is_mod);
         }
       }
     } else if (tok_eq(src, &toks[start], "do", 2U)) {
       uint32_t body = next_code_idx(toks, n, start);
       if (body < n) {
-        uint32_t bend = find_single_stmt_end(src, toks, n, body, depth + 1U);
+        uint32_t bend = find_single_stmt_end(src, toks, n, body, depth + 1U, is_mod);
         uint32_t wh = (bend < n) ? next_code_idx(toks, n, bend) : n;
         if (wh < n && toks[wh].kind == MT_IDENT && tok_eq(src, &toks[wh], "while", 5U)) {
           uint32_t lp = next_code_idx(toks, n, wh);
@@ -2077,14 +2197,14 @@ static uint32_t find_single_stmt_end(const uint8_t *src, const min_tok_t *toks, 
       uint32_t col = next_code_idx(toks, n, start);
       if (col < n && is_punct_ch(src, &toks[col], ':')) {
         uint32_t body = next_code_idx(toks, n, col);
-        if (body < n) return find_single_stmt_end(src, toks, n, body, depth + 1U);
+        if (body < n) return find_single_stmt_end(src, toks, n, body, depth + 1U, is_mod);
       }
     }
   }
   uint32_t pdep = 0, bdep = 0, cdep = 0;
   for (uint32_t fk = start; fk < n; fk++) {
     if (pdep == 0 && bdep == 0 && cdep == 0 && fk > start &&
-        is_concise_arrow_asi_end(src, toks, fk, start)) {
+        is_concise_arrow_asi_end(src, toks, fk, start, true, is_mod)) {
       return fk - 1U;
     }
     if (pdep == 0 && bdep == 0 && cdep == 0 &&
@@ -2323,6 +2443,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             is_postfix_update(&toks[pi]) ||
             toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
             toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
+            (toks[pi].kind == MT_IDENT && (toks[pi].flags & MTF_OBJ_KEY) != 0U) ||
             (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
              !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
              !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
@@ -2364,7 +2485,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 is_postfix_update(&toks[pi]) ||
                 toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
                 toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
-                (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
+                (toks[pi].kind == MT_IDENT && (toks[pi].flags & MTF_OBJ_KEY) != 0U) ||
+            (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
                  !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
                  !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
                  !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
@@ -2422,7 +2544,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                   (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
                    is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ';') ||
                    is_punct_ch(src, &toks[k], ',') || tmpl_closes_subst(src, &toks[k]) ||
-                   is_concise_arrow_asi_end(src, toks, k, body))) {
+                   is_concise_arrow_asi_end(src, toks, k, body, false, is_mod))) {
                 break;
               }
               if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
@@ -2490,7 +2612,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                     (is_punct_ch(src, &toks[k], ')') || is_punct_ch(src, &toks[k], ']') ||
                      is_punct_ch(src, &toks[k], '}') || is_punct_ch(src, &toks[k], ';') ||
                      is_punct_ch(src, &toks[k], ',') || tmpl_closes_subst(src, &toks[k]) ||
-                     is_concise_arrow_asi_end(src, toks, k, body))) {
+                     is_concise_arrow_asi_end(src, toks, k, body, false, is_mod))) {
                   break;
                 }
                 if (tok_scope[k] < arrow_scope) tok_scope[k] = arrow_scope;
@@ -2519,17 +2641,20 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     /* Any Unicode-escaped identifier (e.g. `\u0065val`) conservatively deopts current & ancestor scopes */
     if (toks[i].flags & MTF_HAS_ESCAPE) {
       scope_mark_deopt(sc, eff_scope);
+      scope_mark_taint(sc, eff_scope); /* may spell `eval` or `with` */
       continue;
     }
 
     if (tok_eq(src, &toks[i], "eval", 4U)) {
       scope_mark_deopt(sc, eff_scope);
+      scope_mark_taint(sc, eff_scope);
       continue;
     }
     if (tok_eq(src, &toks[i], "with", 4U)) {
       uint32_t nw = next_code_idx(toks, n, i);
       if (nw < n && is_punct_ch(src, &toks[nw], '(')) {
         scope_mark_deopt(sc, eff_scope);
+        scope_mark_taint(sc, eff_scope);
       }
       continue;
     }
@@ -2740,7 +2865,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
     /* Mark closing `)` of `do ... while (...)` as an implicit statement boundary for subsequent `let` declarations */
     if (tok_eq(src, &toks[i], "do", 2U) && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
-      uint32_t dend = find_single_stmt_end(src, toks, n, i, 0U);
+      uint32_t dend = find_single_stmt_end(src, toks, n, i, 0U, is_mod);
       if (dend < n && is_punct_ch(src, &toks[dend], ')')) toks[dend].flags |= MTF_DO_WHILE_END;
     }
 
@@ -2830,7 +2955,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                  * not what the same name in the loop's head refers to (`for (const x of xs) { const xs = x; }`). */
                 if (tok_scope[after_for] < fs) tok_scope[after_for] = fs;
               } else if (after_for < n) {
-                uint32_t end_for_body = find_single_stmt_end(src, toks, n, after_for, 0U);
+                uint32_t end_for_body = find_single_stmt_end(src, toks, n, after_for, 0U, is_mod);
                 for (uint32_t fk = after_for; fk <= end_for_body && fk < n; fk++) {
                   if (tok_scope[fk] < fs) tok_scope[fk] = fs;
                 }
@@ -2955,6 +3080,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                             (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}') ||
                              is_punct_ch(src, &toks[pi], ';') || is_punct_ch(src, &toks[pi], ',') ||
                              is_punct_ch(src, &toks[pi], '*') ||
+                             /* a field name (`typeof\n m() {}`) ends its element at the line break */
+                             (toks[pi].kind == MT_IDENT && (toks[pi].flags & MTF_OBJ_KEY) != 0U &&
+                              (toks[i].flags & MTF_HAD_NL) != 0U) ||
                              (toks[pi].kind == MT_IDENT &&
                               (tok_eq(src, &toks[pi], "static", 6U) || tok_eq(src, &toks[pi], "async", 5U) ||
                                tok_eq(src, &toks[pi], "get", 3U) || tok_eq(src, &toks[pi], "set", 3U)))));
@@ -3131,10 +3259,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       if (!u64_set_insert(&sc->global_names, h)) {
         sc->oom = true; break;
       }
-      /* In a scope that `with` or a direct `eval` reaches (a deopt scope and every scope created inside
-       * it), a free `undefined` may name a property of the `with` object or a `var undefined` that eval
-       * declared, so it must not become `void 0`. */
-      if (sc->scopes[tok_scope[i]].deopt && tok_eq(src, &toks[i], "undefined", 9U)) {
+      /* In a scope that `with` or a direct `eval` reaches (the scope holding it, its function and every
+       * scope inside them, created before or after it), a free `undefined` may name a property of the
+       * `with` object or a `var undefined` that eval declared, so it must not become `void 0`. */
+      if (tok_eq(src, &toks[i], "undefined", 9U) &&
+          (sc->scopes[tok_scope[i]].deopt || scope_chain_tainted(sc, tok_scope[i]))) {
         toks[i].sym_id = MIN_SYM_KEEP_FREE;
       }
       if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt &&
