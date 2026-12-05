@@ -689,3 +689,31 @@ test('a name after a comma in a template substitution inside an object or class 
   const code = minify('(() => { var helper = (f) => f(); return (function () { const x = 1; return (({ b = `${`${0, helper(() => x)}`, x}` } = {}) => [b])(); })(); })();').code;
   assert.ok(!code.includes('helper'), code);
 });
+
+test('of inside a template substitution or a bracket in a for-of head is a variable', () => {
+  for (const iter of [
+    '[`t${of}u`]', '[`t${of--}u`]', '[`${`${of}`}`]', '[`a${0}b${of}c`]', '[`${[of][0]}`]', '[`${{ of }.of}`]',
+    '[`${(of)}`]', '[`${`${`${of}`}`}`]', '[of]', '[[of][0]]', '[{ k: of }.k]', '[`${of\n}`]', '[`${of}`, of]',
+  ]) {
+    for (const head of ['const x', 'let x', 'var x', 'x']) {
+      sameResult(`function w() { var of = 1, x, n = []; for (${head} of ${iter}) n.push(x); return [n, of]; } return w();`);
+      sameResult(`function w(of, x) { const n = []; for (${head} of ${iter}) n.push(x, typeof of); return [n, of]; } return w(1);`);
+    }
+  }
+  // A real for-of after a template in the head of another loop still works.
+  sameResult('function w(of) { const n = []; for (const x of [`${of}`]) for (const y of [x, of]) n.push(y); return n; } return w(2);');
+  sameResult('function w(of) { const n = []; for (const x of `${of}ab`) n.push(x); return n; } return w(2);');
+  const code = minify('function w() { var longName = 1; for (const x of [`t${longName}u`]) {} return longName; }').code;
+  assert.ok(!code.includes('longName'), code);
+});
+
+test('let before a reserved word on the next line is a variable, not a declaration', () => {
+  for (const tail of ['in\n({})', 'in\n{ a: 1 }', 'instanceof\nObject', 'in ({ a: 1 })', 'instanceof Object']) {
+    sameResult(`function w(let) { var f = function () { if (1) return\nlet\n${tail}; }; return [f(), let]; } return w("a");`);
+    sameResult(`function w(let) { var r = [];\nlet\n${tail}\nr.push(let); return r; } return w("a");`);
+    sameResult(`function w(let) { var r; r = 1\nlet\n${tail}\nreturn [r, let]; } return w("a");`);
+  }
+  // A declaration after let still declares.
+  sameResult('function w() { let\nof = 1; let\nlongName = 2; return [of, longName]; } return w();');
+  sameResult('function w(o, let) { const r = []; for (let in o) r.push(let); return r; } return w({ a: 1 });');
+});

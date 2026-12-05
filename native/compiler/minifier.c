@@ -812,6 +812,10 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   u32_stack_t brace_open;   u32_stack_init(&brace_open);
   uint32_t brace_depth = 0;
   uint32_t bracket_depth = 0U;
+  /* Nesting of braces, brackets and template substitutions together. A control paren records it when it
+   * opens: a `for` head's `of` or `;` belongs to the head only at that very level, never inside a
+   * `${...}` or a bracket nested in it, where `of` can only be an identifier. */
+#define MIN_HEAD_LEVEL() (brace_depth + bracket_depth + (uint32_t)tmpl_braces.len)
   u32_stack_t tern_stk; u32_stack_init(&tern_stk);
   bool last_colon_ternary = false;
   u32_stack_t cls_paren; u32_stack_init(&cls_paren);
@@ -996,7 +1000,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
                                 (out->items[pi].first_ch == '}' || out->items[pi].first_ch == ']'))));
       bool is_for_of = (!prev_dot && !has_esc && tlen == 2U && memcmp(src + s, "of", 2U) == 0 &&
                         paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
-                        (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == brace_depth &&
+                        (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == MIN_HEAD_LEVEL() &&
                         prev_for_of_lhs);
       if (!prev_dot && !has_esc && (is_regex_preceding_keyword(src, s, tlen) || is_for_of)) {
         flags |= MTF_KEYWORD;
@@ -1105,7 +1109,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     if (plen == 1U) {
       if (c == '(') {
-        if (!u32_stack_push(&paren_ctrl, (uint32_t)next_paren_is_ctrl | (brace_depth << 2)) ||
+        if (!u32_stack_push(&paren_ctrl, (uint32_t)next_paren_is_ctrl | (MIN_HEAD_LEVEL() << 2)) ||
             !u32_stack_push(&paren_open, out->count) ||
             !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         regex_allowed = true;
@@ -1215,7 +1219,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
       } else if (c == ';') {
         if (tern_stk.len > 0U) tern_stk.data[tern_stk.len - 1U] = 0U;
         if (paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
-            (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == brace_depth) {
+            (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == MIN_HEAD_LEVEL()) {
           flags |= MTF_NO_STMT_START;
         }
         last_colon_ternary = false;
@@ -1254,6 +1258,7 @@ cleanup:
   u32_stack_free(&brace_open);
   return ok;
 }
+#undef MIN_HEAD_LEVEL
 
 /* -------------------------------------------------------------------------
  * Pass 2: O(N) Hash-Indexed Scope Analysis, Define Matching & Mangling
@@ -2779,7 +2784,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         if (is_punct_ch(src, &toks[lni], '{') || is_punct_ch(src, &toks[lni], '[')) {
           next_starts_binding = true;
         } else if (toks[lni].kind == MT_IDENT) {
-          if (tok_eq(src, &toks[lni], "of", 2U) || tok_eq(src, &toks[lni], "in", 2U)) {
+          /* `of` may be the declared name (`let of = 1`, `for (let of of xs)`); `in` and every other
+           * reserved word never is, so `let` before one of them is an identifier (`let\nin\n({})`). */
+          if (tok_eq(src, &toks[lni], "of", 2U)) {
             uint32_t lnni = next_code_idx(toks, n, lni);
             if ((!is_for_lparen && (lnni >= n || had_nl_between(src, toks, lni, lnni) || is_punct_ch(src, &toks[lnni], '}'))) ||
                 (lnni < n && (is_punct_ch(src, &toks[lnni], '=') || is_punct_ch(src, &toks[lnni], ';') ||
