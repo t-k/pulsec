@@ -659,3 +659,33 @@ test('a class field spelled like a keyword ends at a line break and declares not
   const code = minify('function w(longArg) { class A { typeof\n foo() { return longArg; } } return A; }').code;
   assert.ok(!code.includes('longArg') && code.includes('typeof\n'), code);
 });
+
+test('a name after a comma in a template substitution inside an object or class is not a member name', () => {
+  const subs = [
+    '${0, helper(() => x)}', '${`${0, helper(() => x)}`, x}', '${`${`${0, helper(x)}`}`}', '${0, helper(1) + 0}',
+    '${1, helper(function () { return x; })}', '${`a${0, helper(x)}b`}', '${0, get(x)}', '${0, async(x)}', '${0, helper, x}',
+  ];
+  for (const sub of subs) {
+    const t = '`' + sub + '`';
+    const helpers = 'var helper = function (f) { return typeof f === "function" ? f() : f; }, get = helper, async = helper;';
+    for (const site of [
+      `((a = x, { b = ${t} } = {}) => [a, b])()`,
+      `(({ b = ${t} } = {}) => [b])()`,
+      `(function ({ b = ${t} } = {}) { return [b]; })()`,
+      `((a = ${t}) => [a])()`,
+      `(() => { const { b = ${t} } = {}; return [b]; })()`,
+      `(() => { let [b = ${t}] = []; return [b]; })()`,
+      `(() => { const o = { k: ${t}, m() { return ${t}; } }; return [o.k, o.m()]; })()`,
+      `(() => { class C { f = ${t}; static s = ${t}; m() { return ${t}; } } return [new C().f, C.s, new C().m()]; })()`,
+      `((v) => ${t})(0)`,
+      `(() => ({ v: ${t} }).v)()`,
+    ]) {
+      // The helpers live in an outer function and in the enclosing scope of the site.
+      sameResult(`return (() => { ${helpers} return (function () { const x = 1; return ${site}; })(); })();`);
+      sameResult(`function outer(longParam) { ${helpers} const x = longParam; return ${site}; } return outer(1);`);
+    }
+  }
+  // The outer helper is still shortened.
+  const code = minify('(() => { var helper = (f) => f(); return (function () { const x = 1; return (({ b = `${`${0, helper(() => x)}`, x}` } = {}) => [b])(); })(); })();').code;
+  assert.ok(!code.includes('helper'), code);
+});

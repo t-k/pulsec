@@ -2252,6 +2252,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       delim_depth++;
     } else if ((is_punct_ch(src, &toks[i], ')') || is_punct_ch(src, &toks[i], ']')) && delim_depth > 0) {
       delim_depth--;
+    } else if (toks[i].kind == MT_TEMPLATE) {
+      /* A template substitution is a delimiter pair too: `{ b = `${0, helper()}` }` holds no member
+       * `helper` of the object, since the substitution sits one level below the object's own. */
+      if (tmpl_closes_subst(src, &toks[i]) && delim_depth > 0) delim_depth--;
+      if (tmpl_opens_subst(src, &toks[i])) delim_depth++;
     }
 
     if (is_punct_ch(src, &toks[i], '{')) {
