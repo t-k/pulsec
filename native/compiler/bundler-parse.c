@@ -1994,8 +1994,9 @@ static void bnd_prescan_block_decls(
                       (toks[k].flags & BTF_HAD_NL) != 0U));
       if (is_decl && ni < blk_close && toks[ni].kind == BT_IDENT) {
         uint64_t fh = bnd_fnv1a(src + toks[ni].start, toks[ni].len);
+        /* Module code is strict: a function declared in a nested block is scoped to that block, and the
+         * main scan registers it when it enters the block. Only this block's own declarations bind here. */
         if (cdep == 0) bnd_frame_add(m, blk_frame, fh);
-        if (scan_var_hoist && fn_frame) bnd_frame_add(m, fn_frame, fh);
       }
       /* Skip function params + body */
       uint32_t j = ni;
@@ -2067,6 +2068,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         b_is_p(src, &toks[ti + 1U], '.') &&
         toks[ti + 2U].kind == BT_IDENT && b_tok_eq(src, &toks[ti + 2U], "meta", 4U)) {
       m->has_esm = true;
+      m->has_import_meta = true;
       break;
     }
   }
@@ -2582,6 +2584,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                   else if (b_is_p(src, &toks[pk], '}') && cd3 > 0) cd3--;
                   pk++;
                 }
+              }
+            }
+            /* Default initializers see every parameter of the same list (`(x, y = x) =>`), so an identifier
+             * there that names a parameter never resolves to an outer import/declaration. */
+            for (uint32_t ti = k + 1U; tmp_af.count > 0U && ti < acp; ti++) {
+              if (toks[ti].kind != BT_IDENT || (toks[ti].flags & (BTF_PROP_ACCESS | BTF_DECL_NAME))) continue;
+              uint64_t th = bnd_fnv1a(src + toks[ti].start, toks[ti].len);
+              for (uint32_t fi = 0; fi < tmp_af.count; fi++) {
+                if (tmp_af.names[fi] == th) { toks[ti].flags |= BTF_DECL_NAME; break; }
               }
             }
             free(tmp_af.names);

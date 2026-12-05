@@ -1,0 +1,8 @@
+binder	importKind	format	minify	treeshake
+none	esm_named	esm	false	true
+arrow_param_default	esm_named	esm	false	true
+arrow_param_default_write	esm_named	esm	true	true
+block_function	esm_named	esm	false	true
+block_function_if	esm_named	esm	false	true
+arrow_param_default	cjs_named	cjs	true	false
+block_function_if	esm_default	iife	true	false

@@ -1630,6 +1630,12 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       c->nested_class_in_extends = 0;
     } else {
       c->pos = save;
+      /* `export default <expression>` evaluates the expression when the module loads: scan it with
+       * the same rules as a top-level initializer, so calls, `new` and tagged templates count. */
+      c->in_top_var = true;
+      c->pending_deferred_body = false;
+      c->deferred_body_depth = 0;
+      c->deferred_arrow_expr = false;
     }
     an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_DEFAULT,
                 stmt_start, c->pos, TMT_AN_NONE, TMT_AN_NONE, local_s, local_e, TMT_AN_DECL_DEFAULT);
@@ -2391,6 +2397,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
+      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx) &&
+                 ctx.prev_tok == PREV_EXPR_END) {
+        ctx.has_side_effect = true; /* Tagged template: calls the tag function */
       }
       ctx.stmt_start_ident = false;
       ctx.pos++;

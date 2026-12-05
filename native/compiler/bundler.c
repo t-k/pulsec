@@ -8061,6 +8061,62 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {
     g.mods[mid].side_effects = resolver_check_side_effects(&g.resolver, g.mods[mid].path);
   }
+  /* `cjs` and `iife` output wraps modules in a plain function. `import.meta` cannot be expressed there,
+   * and top-level `await` only works in a module that is loaded lazily through `import()` (its wrapper
+   * is async). Fail the build instead of emitting code that does not parse. */
+  if (opts->format != TMT_BND_FMT_ESM && g.mod_count > 0U) {
+    uint8_t *static_seen = (uint8_t *)calloc(g.mod_count, 1U);
+    uint32_t *static_queue = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
+    if (!static_seen || !static_queue) {
+      free(static_seen); free(static_queue);
+      out->error_message = bnd_strdup("Out of memory checking output format support");
+      free(entry_mods);
+      graph_free(&g);
+      return false;
+    }
+    uint32_t qh = 0, qt = 0;
+    for (uint32_t ei = 0; ei < opts->entry_count; ei++) {
+      if (entry_mods[ei] < g.mod_count && !static_seen[entry_mods[ei]]) {
+        static_seen[entry_mods[ei]] = 1U;
+        static_queue[qt++] = entry_mods[ei];
+      }
+    }
+    while (qh < qt) {
+      const bnd_mod_t *sm = &g.mods[static_queue[qh++]];
+      for (uint32_t r = 0; r < sm->req_count; r++) {
+        const bnd_req_t *rq = &sm->reqs[r];
+        if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
+        if ((uint32_t)rq->target_mod < g.mod_count && !static_seen[rq->target_mod]) {
+          static_seen[rq->target_mod] = 1U;
+          static_queue[qt++] = (uint32_t)rq->target_mod;
+        }
+      }
+    }
+    const bnd_mod_t *bad = NULL;
+    const char *what = NULL;
+    for (uint32_t mid = 0; mid < g.mod_count && !bad; mid++) {
+      const bnd_mod_t *fm = &g.mods[mid];
+      if (fm->is_cjs) continue;
+      if (fm->has_tla && static_seen[mid]) { bad = fm; what = "Top-level await"; }
+      else if (fm->has_import_meta) { bad = fm; what = "import.meta"; }
+    }
+    free(static_seen); free(static_queue);
+    if (bad) {
+      const char *fmt_name = opts->format == TMT_BND_FMT_CJS ? "cjs" : "iife";
+      const char *mpath = bad->path ? bad->path : "<unknown>";
+      size_t need = strlen(what) + strlen(mpath) + strlen(fmt_name) + 64U;
+      char *err = (char *)malloc(need);
+      if (err) {
+        snprintf(err, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
+        out->error_message = err;
+      } else {
+        out->error_message = bnd_strdup("Out of memory");
+      }
+      free(entry_mods);
+      graph_free(&g);
+      return false;
+    }
+  }
   if (!bnd_precompute_internal_cjs_star(&g)) {
     out->error_message = bnd_strdup("Out of memory scanning internal CJS star re-exports");
     free(entry_mods);

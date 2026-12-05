@@ -1932,6 +1932,32 @@ static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min
   return true;
 }
 
+/* True when the `function` keyword at `i` starts a function expression (its name, if any, is bound only
+ * inside the function) rather than a declaration. Unsure cases answer false: a declaration binds the
+ * name in the enclosing scope, which is what this pass did before it told the two apart. */
+static bool function_is_expression(const uint8_t *src, const min_tok_t *toks, uint32_t i) {
+  uint32_t pi = prev_code_idx(toks, i);
+  if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && !(toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
+      tok_eq(src, &toks[pi], "async", 5U) && !(toks[i].flags & MTF_HAD_NL)) {
+    pi = prev_code_idx(toks, pi);
+  }
+  if (pi == UINT32_MAX) return false;
+  const min_tok_t *pt = &toks[pi];
+  if (pt->kind == MT_PUNCT) {
+    uint8_t pc = src[pt->start];
+    if (pc == ';' || pc == '{' || pc == '}' || pc == ')' || pc == ']') return false;
+    if (pc == ':') return (pt->flags & MTF_NO_STMT_START) != 0U;
+    return true;
+  }
+  if (pt->kind != MT_IDENT || (pt->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) return false;
+  /* `return` / `yield` followed by a line break end the statement (ASI): a declaration follows. */
+  if (tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "yield", 5U)) return (toks[i].flags & MTF_HAD_NL) == 0U;
+  return tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
+         tok_eq(src, pt, "new", 3U) || tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "throw", 5U) ||
+         tok_eq(src, pt, "await", 5U) || tok_eq(src, pt, "in", 2U) ||
+         tok_eq(src, pt, "of", 2U) || tok_eq(src, pt, "instanceof", 10U) || tok_eq(src, pt, "case", 4U);
+}
+
 static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                                        const tmt_minify_opts_t *opts, min_scope_ctx_t *sc) {
   memset(sc, 0, sizeof(*sc));
@@ -2346,10 +2372,23 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       }
       uint32_t j = next_code_idx(toks, n, i);
       if (j < n && is_punct_ch(src, &toks[j], '*')) j = next_code_idx(toks, n, j);
+      uint32_t expr_name_tok = UINT32_MAX;
       if (j < n && toks[j].kind == MT_IDENT) {
         bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
-        int32_t sid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, pin);
-        toks[j].sym_id = sid;
+        if (function_is_expression(src, toks, i)) {
+          /* The name of a function expression is bound only inside the function: declare it in the
+           * function's own scope below, so it neither captures nor is captured by an outer binding. */
+          expr_name_tok = j;
+        } else if (scope_nearest_fn(sc, cur_scope) != cur_scope) {
+          /* Declaration in a block: block-scoped in strict code, and additionally visible in the whole
+           * function in sloppy code (Annex B). Bind both scopes and keep the name, so either reading
+           * of a same-named reference stays correct. */
+          scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, true);
+          toks[j].sym_id = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, true);
+        } else {
+          int32_t sid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, pin);
+          toks[j].sym_id = sid;
+        }
         j = next_code_idx(toks, n, j);
       }
       if (j < n && is_punct_ch(src, &toks[j], '(')) {
@@ -2359,6 +2398,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           if (after_p < n && is_punct_ch(src, &toks[after_p], '{')) {
             int32_t fn_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, true);
             if (fn_scope >= 0) {
+              if (expr_name_tok != UINT32_MAX) {
+                bool epin = (opts->flags & TMT_MIN_KEEP_NAMES) != 0;
+                toks[expr_name_tok].sym_id = scope_declare(sc, src, fn_scope, toks[expr_name_tok].start,
+                                                           toks[expr_name_tok].len, false, epin);
+              }
               min_param_scan_t pscan = { 0U, false };
               bool complex_param = false;
               bool has_default_param = false;
@@ -2684,8 +2728,15 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     if (ni < n && is_punct_ch(src, &toks[ni], ':')) {
       uint32_t pi = prev_code_idx(toks, i);
       bool is_ternary = (pi != UINT32_MAX && is_punct_ch(src, &toks[pi], '?'));
+      /* A labelled statement also starts after a statement head `if (...)`/`for (...)`/`while (...)`,
+       * after `else`/`do`, and after another label or a `case` clause. An expression can never be
+       * followed by `ident :` there; a ternary/object `:` carries MTF_NO_STMT_START. */
       if (!is_ternary && (pi == UINT32_MAX || is_punct_ch(src, &toks[pi], ';') ||
-                          is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}'))) {
+                          is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], '}') ||
+                          is_punct_ch(src, &toks[pi], ')') ||
+                          (is_punct_ch(src, &toks[pi], ':') && !(toks[pi].flags & MTF_NO_STMT_START)) ||
+                          (toks[pi].kind == MT_IDENT && !(toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
+                           (tok_eq(src, &toks[pi], "else", 4U) || tok_eq(src, &toks[pi], "do", 2U))))) {
         continue;
       }
     }

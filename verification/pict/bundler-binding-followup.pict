@@ -1,0 +1,5 @@
+binder: none, arrow_param_default, arrow_param_default_write, block_function, block_function_if
+importKind: esm_named, cjs_named, esm_default
+format: esm, cjs, iife
+minify: false, true
+treeshake: true, false

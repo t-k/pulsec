@@ -316,6 +316,7 @@ typedef struct {
   bool has_esm;
   bool has_eval_or_with;
   bool has_tla;            /* top-level `await` outside functions/arrows/classes */
+  bool has_import_meta;    /* `import.meta` appears anywhere in the module */
   bool side_effects;       /* from package.json sideEffects (default true) */
   bool eval_live;          /* module evaluation required (Stage 3) */
   bool any_live;           /* at least one stmt or eval is live */
