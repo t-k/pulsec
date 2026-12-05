@@ -98,3 +98,198 @@ test('a comma inside a template substitution does not end a parameter default', 
   sameResult('function q() { const PI = 1; const mk = (a = PI, b = `${0, Math.PI}`) => [a, typeof b]; return mk(); } return q();');
   sameResult('function q(v = `${1, 2}-${[3, 4].length}`, w = v) { return [v, w]; } return q();');
 });
+
+test('an operand of a conditional or a case clause that starts on a new line is never taken for a label', () => {
+  // Prefix `++` / `--` before a line break: the name after it is the operand, not a label.
+  assert.equal(sameResult('function f(c, longName) { return c ? ++\nlongName : 0; } return f(true, 2);'), 'function f(e,t){return e?++t:0}return f(!0,2);');
+  sameResult('function f(c, longName) { return c ? --\nlongName : 0; } return f(true, 2);');
+  sameResult('function f(c, longName) { return c ? longName++ : 0; } return f(true, 2);');
+  sameResult('function f(c, longName) { return c ? longName-- : 0; } return f(true, 2);');
+  // Every other way the middle operand can reach a name on a new line.
+  for (const middle of [
+    'other\n+ longName', 'other +\nlongName', '(other,\nlongName)', '!\nlongName', '-\nlongName', 'typeof\nlongName',
+    'void\nlongName', 'other ||\nlongName', 'other - -\nlongName', 'other++ +\nlongName', 'other ? 1 :\nlongName',
+    '(other)\n? 1 : longName', '`${other}` +\nlongName', 'other[0] ??\nlongName', '[other][0] in\nlongName',
+    '/x/.test(other) ||\nlongName', '"s" +\nlongName', '1 +\nlongName', 'other\n.x ||\nlongName',
+  ]) {
+    const code = sameResult(`function f(c, longName, other) { return c ? ${middle} : 0; } return [f(true, [2], [3]), f(false, [2], [3])];`);
+    assert.ok(!code.includes('longName'), code);
+  }
+  // The same in a `case` clause, whose `:` is not a conditional's.
+  for (const expr of ['++\nlongName', '--\nlongName', '1 +\nlongName', '\nlongName', 'longName', 'z ? 9 : longName', 'z ? 9 :\nlongName', '(z)\n|| longName']) {
+    const code = sameResult(`function f(k, longName, z) { switch (k) { case 5: case ${expr}: return 1; default: return 7; } } return [f(1, 2, 0), f(2, 2, 0), f(3, 2, 0), f(5, 2, 0)];`);
+    assert.ok(!code.includes('longName'), code);
+  }
+  // A label right after a `case` clause, and an object key after a method named `case`.
+  sameResult('function f(k, lbl) { switch (k) { case 2: lbl: for (;;) { break lbl; } return lbl; } return 0; } return f(2, 8);');
+  sameResult('function f(n, lbl) { var o = { case() { return n; },\nlbl: lbl, n: n }; return o.case() + o.lbl + o.n; } return f(1, 2);');
+  // Statement position: postfix ends the statement, prefix on its own line applies to the next name.
+  sameResult('function f(n, lbl) { n++\nlbl: for (;;) { break lbl; } return n + lbl; } return f(1, 2);');
+  sameResult('function f(n, lbl) { n--\nlbl: for (;;) { break lbl; } return n + lbl; } return f(1, 2);');
+  sameResult('function f(n, lbl) { n\n++\nlbl\nreturn [n, lbl]; } return f(1, 2);');
+  sameResult('function f(n, lbl) { n\n--\nlbl\nreturn [n, lbl]; } return f(1, 2);');
+});
+
+test('a label after a statement closed by a line break keeps its name', () => {
+  for (const before of [
+    'if (false) return', 'var s = `a`', 'var s = `a${lbl}b`', 'var s = /x/', 'var s = {}', 'var s = lbl', 'var s = (lbl)',
+    'var s = function () {}', 'var of = 1; of', 'var s = () => lbl', 'var s = 1', 'var s = "t"', 'var s = [lbl]', 's = lbl++',
+    'var s = lbl ? 1 : 2', 'var s = this', 'var s = null', 'debugger',
+  ]) {
+    sameResult(`var s; function f(lbl) { ${before}\nlbl: for (;;) { break lbl; } return [1, lbl]; } return f(1);`);
+  }
+  sameResult('function f(lbl) { for (;;) { break\nlbl: for (;;) { break lbl; } } return lbl; } return f(1);');
+  sameResult('function f(lbl) { var n = 0; lbl\nlbl: for (;;) { if (n++) break lbl; continue lbl; } return n; } return f(0);');
+  // Labels inside a function that is itself an operand of a conditional.
+  sameResult('function f(lbl, c) { return c ? () => { lbl: for (;;) { break lbl; } return lbl; } : lbl; } return [f(1, 1)(), f(2, 0)];');
+  sameResult('function f(lbl, c) { return c ? function () { lbl: for (;;) { break lbl; } return lbl; } : lbl; } return [f(1, 1)(), f(2, 0)];');
+  // Conditionals around templates, object literals and optional chaining still rename their operands.
+  for (const body of [
+    'c ? `${c ? lbl : 0}` : lbl', 'c ? `${lbl}` ? lbl : 0 : lbl', 'c ? { lbl: lbl } : { c: lbl }', 'c ? { ["k"]: lbl } : [lbl]',
+    'c ?.5 + lbl:lbl', 'c?.x ? c ?? lbl : lbl',
+  ]) {
+    const code = sameResult(`function f(lbl, c) { return ${body}; } return [f(1, { x: 1 }), f(2, 0)];`);
+    assert.match(code, /^function f\(e,t\)/, code);
+    assert.ok(!/\blbl\b(?!:)/.test(code), code);
+  }
+});
+
+test('a contextual keyword used as a variable does not turn the function declaration after it into an expression', () => {
+  for (const name of ['of', 'await', 'yield', 'async', 'let', 'get', 'set', 'static', 'from', 'as', 'target', 'meta', 'accessor', 'using']) {
+    sameResult(`function f(${name}) { ${name}\nfunction named() { return ${name}; } return named(); } return f(5);`);
+    sameResult(`function f(${name}) { var x = ${name}\nfunction named() { return ${name} + x; } return named(); } return f(5);`);
+    sameResult(`function f(${name}) { ${name}\nclass Named {} return [typeof Named, ${name}]; } return f(5);`);
+    // `let` followed by a name on the next line is a declaration of that name, which is an error here.
+    if (name !== 'let') {
+      sameResult(`function f(${name}) { ${name}\nasync function named() {} return typeof named + ${name}; } return f(5);`);
+      sameResult(`function f(${name}, other) { ${name}\nother++\nreturn ${name} + other; } return f(5, 1);`);
+    }
+    sameResult(`function f(${name}) { if (${name}) { ${name}\nfunction named() { return ${name}; } } return named(); } return f(5);`);
+  }
+  // `let` on its own line before a reserved word is an expression statement, not a declaration.
+  sameResult('function f(let) { let\nif (let) return let + 1; } return f(5);');
+  sameResult('function f(let) { let\nvar x = let\nreturn x; } return f(5);');
+  sameResult('function f(let) { let\nnew Object\nreturn let; } return f(5);');
+  sameResult('function f(let) { return let instanceof Object; } return f({});');
+  sameResult('function f() { let\nfoo = 3\nreturn foo; } return f();');
+  sameResult('function f() { let async = 1, get = 2, set = 3, of = 4, yield = 5, await = 6, static = 7; return async + get + set + of + yield + await + static; } return f();');
+  // As operators these words still take a function expression, whose name stays inside it.
+  sameResult('function f() { { let named = 7; for (var x of function named() { return [typeof named]; }()) return [x, named]; } } return f();');
+  sameResult('function* f() { let named = 7; const r = yield function named() { return typeof named; }; return [r, named]; } const g = f(); const h = g.next().value; return [h(), g.next(3).value];');
+  sameResult('function f() { { let named = 1; var r = "a" in function named() { return named; }; return [r, named]; } } return f();');
+  // A function written directly in a template substitution is an expression as well.
+  sameResult('function wrap() { var named = 4; function outer() { if (!named) return `${function named() {}}`; return named; } return outer(); } return wrap();');
+  sameResult('function f(named) { var s = `a`\nfunction other() { return named; }\nreturn [s, other()]; } return f(5);');
+  const code = minify('async function f() { { let named = 7; const r = await function longSelfName() { return typeof longSelfName; }(); return [r, named]; } }').code;
+  assert.ok(!code.includes('longSelfName'), code);
+});
+
+test('the name arguments is never renamed or bound to an outer function', () => {
+  const kinds = {
+    'function expression': '(function () { return arguments.length; })(1, 2)',
+    'named function expression': '(function arguments() { return arguments.length; })(1, 2)',
+    'function declaration': '(function () { function inner() { return arguments.length; } return inner(1, 2, 3); })()',
+    'method': '({ m() { return arguments.length; } }).m(1, 2)',
+    'getter': '({ get m() { return arguments.length; } }).m',
+    'class method': 'new (class { m() { return arguments.length; } })().m(1, 2)',
+    'arrow': '(() => arguments)()',
+    'arrow with a block': '(() => { return arguments; })()',
+    'arrow in a function': '(function () { return (() => arguments.length)(); })(1, 2)',
+    'default parameter': '(function (a = arguments.length) { return a; })(undefined, 2)',
+    'arrow in a default parameter': '(function (a = () => arguments.length) { return a(); })(undefined, 2)',
+  };
+  for (const [kind, expr] of Object.entries(kinds)) {
+    for (const outer of [
+      `function outer(arguments) { return [${expr}, arguments]; }`,
+      `function outer() { return [${expr}, arguments.length]; }`,
+      `function outer() { var arguments; return [${expr}, arguments.length]; }`,
+      `function outer() { var arguments = [7]; return [${expr}, arguments]; }`,
+      `function outer() { let arguments = [7]; return [${expr}, arguments]; }`,
+      `function outer() { try { throw [1, 2, 3]; } catch (arguments) { return [${expr}, arguments]; } }`,
+      `function outer(longParam) { return [${expr}, longParam, arguments[0]]; }`,
+    ]) {
+      const code = sameResult(`${outer} return outer(42);`);
+      assert.ok(code.includes('arguments'), `${kind}: ${code}`);
+    }
+  }
+  sameResult('function outer() { function arguments() { return arguments.length; } return arguments(1, 2, 3); } return outer(1, 2);');
+  sameResult('function outer() { var arguments; return arguments.length; } return outer(1, 2);');
+  // Other names in the same functions are still shortened.
+  assert.equal(minify('function outer(longParam) { return arguments[0] + longParam; }').code, 'function outer(e){return arguments[0]+e}');
+});
+
+test('a comma inside a template substitution does not end a declarator, an arrow body or a pattern default', () => {
+  for (const body of [
+    '{ const s = `${0, longParam}`; return s; }',
+    'var s = `${0, longParam}`; return s;',
+    'const f = (p) => `${0, p}${longParam}`; return f(3);',
+    'const f = p => `${0, p}${longParam}`; return f(3);',
+    'const f = p => `${0, p}${longParam}`, g = 2; return f(3) + g;',
+    'const f = p => `${ `${0, p}` }${longParam}`; return f(3);',
+    'for (let i = 0; i < 1; i++) var s = `${0, i}${longParam}`; return s;',
+    'let a = 1, b = `${a, longParam}`, c = 3; return [a, b, c];',
+    'let { a = `${0, longParam}`, b = 2 } = {}; return [a, b];',
+    'let [a = `${0, longParam}`, b = 2] = []; return [a, b];',
+    'const f = ({ a = `${0, longParam}`, b = 2 }) => [a, b]; return f({});',
+    'function f({ a = `${0, longParam}`, b = 2 }) { return [a, b]; } return f({});',
+    'const f = (a, b = `${0, longParam}`, c = b) => [a, b, c]; return f(0);',
+    // An arrow body ends at the `}` that closes the substitution it is written in.
+    'const p = 5, tag = (s, fn, v) => fn(2) + v; return tag`${p => p + longParam}${p}`;',
+    'const p = 5, tag = (s, fn, v) => fn(2) + v; return tag`${p => `${0, p}`}${p + longParam}`;',
+  ]) {
+    const code = sameResult(`function q(longParam) { ${body} } return q(1);`);
+    assert.ok(!code.includes('longParam'), code);
+  }
+});
+
+test('of is a variable everywhere except between the two sides of a for-of head', () => {
+  for (const body of [
+    'for (var i = 0; i < 1; i++) of[0]++; return of;',
+    'for (var i = 0; i < 1; i++) {}\nof[0]++; return of;',
+    'other\nof[0]++\nreturn of;',
+    'var x = [other]\nof[0] += x.length; return of;',
+    'if (other) of = [other]; return of;',
+    'for (const x of of) other += x; return other;',
+    'for (var of of of) other += of; return other;',
+    'for (const [x] of [of]) other += x; return other;',
+    'for ((other) of of) {} return other;',
+    'var o = { m() {} }\nof && (other = 9); return other;',
+  ]) {
+    const code = sameResult(`function f(of, other) { ${body} } return f([1], 2);`);
+    assert.match(code, /^function f\(e,t\)/, code);
+    assert.ok(!/\bof\b(?! ?[\[et(])/.test(code), code);
+  }
+});
+
+test('a line break after a postfix update stays when a bracket follows', () => {
+  sameResult('function f(n, g) { n++\n(g)()\nreturn n; } return f(1, function () {});');
+  sameResult('function f(n, g) { n--\n[g].length\nreturn n; } return f(1, 2);');
+  sameResult('function f(n, g) { n++\n;(g)()\nreturn n; } return f(1, function () {});');
+  // A prefix update on the next line still binds to what follows it.
+  sameResult('function f(n, g) { n\n++\ng\nreturn [n, g]; } return f(1, 2);');
+});
+
+test('a lexical binding that keeps a block-level function out of the function scope is not renamed', () => {
+  // Renaming the loop's `shared` would let the sloppy function-scoped binding appear and hide the outer one.
+  sameResult('function wrap() { var shared = function () { return 4; }; function outer() { for (const shared of [1]) { { function shared() { return 9; } } } return shared(); } return outer(); } return wrap();');
+  sameResult('function wrap() { var shared = function () { return 4; }; function outer() { { let shared = 1; { function shared() { return 9; } } } return shared(); } return outer(); } return wrap();');
+  sameResult('function wrap() { var shared = function () { return 4; }; function outer() { try { throw 1; } catch (shared) { { function shared() { return 9; } } } return shared(); } return outer(); } return wrap();');
+  // Without such a binding the function is visible after its block.
+  sameResult('function wrap() { var shared = function () { return 4; }; function outer() { for (const other of [1]) { { function shared() { return 9; } } } return shared(); } return outer(); } return wrap();');
+});
+
+test('a prefix update before a line break is not read as a postfix one', () => {
+  for (const op of ['++', '--']) {
+    // The body of a concise arrow goes on after the operator.
+    sameResult(`function f(count) { var g = (count, other) => ${op}\ncount; return [g(5, 1), count]; } return f(9);`);
+    sameResult(`function f(count) { var g = count => ${op} // c\ncount; return [g(5), count]; } return f(9);`);
+    sameResult(`function f(count) { var g = count => count${op}\ncount += 10\nreturn [g(5), count]; } return f(9);`);
+    // The operand of a class field initializer is not the name of the next field.
+    sameResult(`function f(count) { class A { x = ${op}\ncount } return [new A().x, count]; } return f(1);`);
+    sameResult(`function f(count) { class A { x = count${op}\ncount = 2 } var a = new A(); return [a.x, a.count, count]; } return f(1);`);
+    sameResult(`function f(count) { class A { static x = ${op}\ncount\nstatic get = 3 } return [A.x, A.get, count]; } return f(1);`);
+    // A block on the line after a postfix update is a block, not an object literal.
+    const code = sameResult(`function f(count) { count${op}\n{ var first = 1, longName = count; }\nreturn [first, longName, count]; } return f(1);`);
+    assert.ok(!code.includes('longName'), code);
+  }
+});
