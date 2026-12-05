@@ -404,6 +404,42 @@ static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
+static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk) {
+  if (pk <= min_k) return '{';
+  const bnd_tok_t *pv = &toks[pk - 1U];
+  if (pv->kind == BT_PUNCT && pv->len == 2U && src[pv->start] == '=' && src[pv->start + 1U] == '>') return 'B';
+  if (b_is_p(src, pv, ')')) return 'B';
+  if (pv->kind == BT_IDENT &&
+      ((pv->len == 4U && memcmp(src + pv->start, "else", 4U) == 0) ||
+       (pv->len == 3U && memcmp(src + pv->start, "try", 3U) == 0) ||
+       (pv->len == 5U && memcmp(src + pv->start, "catch", 5U) == 0) ||
+       (pv->len == 7U && memcmp(src + pv->start, "finally", 7U) == 0) ||
+       (pv->len == 2U && memcmp(src + pv->start, "do", 2U) == 0))) {
+    return 'B';
+  }
+  return '{';
+}
+
+static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint32_t cp) {
+  if (pk <= min_k || pk + 1U >= cp) return false;
+  if (b_is_p(src, &toks[pk + 1U], ':')) {
+    return b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',');
+  }
+  if (b_is_p(src, &toks[pk + 1U], '(')) {
+    uint32_t q = pk;
+    if (q > min_k && b_is_p(src, &toks[q - 1U], '*')) q--;
+    if (q > min_k && toks[q - 1U].kind == BT_IDENT) {
+      const bnd_tok_t *mt = &toks[q - 1U];
+      if ((mt->len == 5U && memcmp(src + mt->start, "async", 5U) == 0) ||
+          (mt->len == 3U && (memcmp(src + mt->start, "get", 3U) == 0 || memcmp(src + mt->start, "set", 3U) == 0))) {
+        q--;
+      }
+    }
+    if (q > min_k && (b_is_p(src, &toks[q - 1U], '{') || b_is_p(src, &toks[q - 1U], ','))) return true;
+  }
+  return false;
+}
+
 /* Inspect tokens strictly before `tok_idx` (unwrapping enclosing `(`) in O(1) using the already-lexed token stream,
  * immune to line/block comments and regex literals (e.g. `/[//]/.test(""); ++x`, `delete ( // c\n ns.x)`). */
 static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_idx, uint32_t tok_idx) {
@@ -1884,7 +1920,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                     if (bd > 0) bd--;
                     continue;
                   }
-                  if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK('{'); cd++; continue; }
+                  if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK(b_brace_dstack_tag(src, toks, k + 1U, pk)); cd++; continue; }
                   if (b_is_p(src, &toks[pk], '}')) {
                     if (in_default && cur_d == def_depth) in_default = false;
                     if (dsp > 0) dsp--;
@@ -1927,6 +1963,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                       }
                       if (!shadowed_param) {
                         bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
+                        if (in_obj_direct && b_is_obj_prop_or_method_key(src, toks, k + 1U, pk, cp)) {
+                          continue;
+                        }
                         bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
                           (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
                           (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
@@ -2245,7 +2284,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                   if (bd > 0) bd--;
                   continue;
                 }
-                if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK2('{'); cd++; continue; }
+                if (b_is_p(src, &toks[pk], '{')) { PUSH_DSTACK2(b_brace_dstack_tag(src, toks, j + 1U, pk)); cd++; continue; }
                 if (b_is_p(src, &toks[pk], '}')) {
                   if (in_default && cur_d == def_depth) in_default = false;
                   if (dsp > 0) dsp--;
@@ -2288,6 +2327,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                     }
                     if (!shadowed_param) {
                       bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
+                      if (in_obj_direct && b_is_obj_prop_or_method_key(src, toks, j + 1U, pk, cp)) {
+                        continue;
+                      }
                       bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
                         (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
                         (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
@@ -2389,9 +2431,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         }
       }
       if (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 1U) {
+        if (b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U)) continue;
         bool at_prop = (k > ts && (b_is_p(src, &toks[k - 1U], '{') || b_is_p(src, &toks[k - 1U], ',')));
         if (at_prop && k + 1U <= te) {
-          if (b_is_p(src, &toks[k + 1U], ':') || b_is_p(src, &toks[k + 1U], '(')) continue;
           if (b_is_p(src, &toks[k + 1U], ',') || b_is_p(src, &toks[k + 1U], '}') ||
               b_is_p(src, &toks[k + 1U], '=')) is_shorthand = true;
         }

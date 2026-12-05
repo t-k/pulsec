@@ -3247,3 +3247,632 @@ test('ESM semantics regressions (baed8f5 follow-up): split leaf/CJS export, defa
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (ef52e8f follow-up) Slice 1: non-cyclic split order, cyclic stranded leaf export, shared CJS before external', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-s1-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/b1-ext.mjs': 'globalThis.__b1Log.push("external");\n',
+      'src/b1-common.mjs': 'globalThis.__b1Log.push("common"); export const state = { value: 0 };\n',
+      'src/b1-one.mjs': 'import { state } from "./b1-common.mjs"; globalThis.__b1Log.push("one"); state.value = 7;\n',
+      'src/b1-two.mjs': 'import { state } from "./b1-common.mjs"; globalThis.__b1Log.push("two"); export const seen = state.value;\n',
+      'src/b1-parent.mjs': 'import { seen } from "./b1-two.mjs"; import "./b1-ext.mjs"; export { seen };\n',
+      'src/b1-main.mjs': 'import "./b1-ext.mjs"; import "./b1-common.mjs"; import "./b1-one.mjs"; import { seen } from "./b1-parent.mjs"; export { seen };\n',
+      'src/b2-ext.mjs': 'globalThis.__b2Log.push("external");\n',
+      'src/b2-leaf.mjs': 'import "./b2-one.mjs"; import "./b2-ext.mjs"; globalThis.__b2Log.push("leaf"); export const n = 42;\n',
+      'src/b2-one.mjs': 'import { n } from "./b2-leaf.mjs"; globalThis.__b2Log.push("one"); export const answer = n;\n',
+      'src/b2-main.mjs': 'export { answer } from "./b2-one.mjs";\n',
+      'src/b4-local.cjs': 'globalThis.__b4Log.push("local"); globalThis.__b4Val = 7; module.exports = { ok: true };\n',
+      'src/b4-ext.mjs': 'globalThis.__b4Log.push("external"); export const observed = globalThis.__b4Val ?? 0;\n',
+      'src/b4-e1.mjs': 'import "./b4-local.cjs"; import { observed } from "./b4-ext.mjs"; export const out = observed;\n',
+      'src/b4-e2.mjs': 'import mod from "./b4-local.cjs"; export const ok = mod.ok;\n',
+    });
+
+    for (const minify of [false, true]) {
+      const tag = `splitting=true minify=${minify}`;
+      {
+        globalThis.__b1Log = [];
+        const outDir = path.join(dir, `b1-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.copyFileSync(path.join(dir, 'src/b1-ext.mjs'), path.join(outDir, 'b1-ext.mjs'));
+        const res = bundle({ entry: 'src/b1-main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, external: ['./b1-ext.mjs'] });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const mainCh = res.chunks.find(c => c.isEntry);
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, mainCh.fileName)).href), 3000, `b1 ${tag}`);
+        assert.equal(mod.seen, 7, `b1 seen (${tag})`);
+        assert.deepEqual(globalThis.__b1Log, ['external', 'common', 'one', 'two'], `b1 order (${tag})`);
+      }
+      {
+        globalThis.__b2Log = [];
+        const outDir = path.join(dir, `b2-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.copyFileSync(path.join(dir, 'src/b2-ext.mjs'), path.join(outDir, 'b2-ext.mjs'));
+        const res = bundle({ entry: 'src/b2-main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, external: ['./b2-ext.mjs'] });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const mainCh = res.chunks.find(c => c.isEntry);
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, mainCh.fileName)).href), 3000, `b2 ${tag}`);
+        assert.equal(mod.answer, 42, `b2 answer (${tag})`);
+        assert.deepEqual(Object.keys(mod), ['answer'], `b2 clean exports (${tag})`);
+        assert.deepEqual(globalThis.__b2Log, ['external', 'leaf', 'one'], `b2 order (${tag})`);
+      }
+      {
+        globalThis.__b4Log = [];
+        globalThis.__b4Val = 0;
+        const outDir = path.join(dir, `b4-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.copyFileSync(path.join(dir, 'src/b4-ext.mjs'), path.join(outDir, 'b4-ext.mjs'));
+        const res = bundle({ entries: ['src/b4-e1.mjs', 'src/b4-e2.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, minify, external: ['./b4-ext.mjs'] });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const e1Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('b4-e1'));
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, e1Ch.fileName)).href), 3000, `b4 ${tag}`);
+        assert.equal(mod.out, 7, `b4 out (${tag})`);
+        assert.deepEqual(globalThis.__b4Log, ['local', 'external'], `b4 order (${tag})`);
+      }
+    }
+  } finally {
+    delete globalThis.__b1Log;
+    delete globalThis.__b2Log;
+    delete globalThis.__b4Log;
+    delete globalThis.__b4Val;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f follow-up) Slice 2: external module re-exports (named, aliased, * as, *, indirect consumer, name collision)', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-s2-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/direct.mjs': 'export { basename } from "node:path"; export { basename as base } from "node:path"; export * as p from "node:path";\n',
+      'src/star.mjs': 'export * from "node:path";\n',
+      'src/mid.mjs': 'export { basename } from "node:path";\n',
+      'src/clash.mjs': 'export const basename = "local";\n',
+      'src/use.mjs': 'import { basename } from "./mid.mjs"; import { basename as localName } from "./clash.mjs"; export const out = basename("/a/b") + ":" + localName;\n',
+      'src/indirect-main.mjs': 'export { out } from "./use.mjs"; export { basename } from "./mid.mjs";\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        {
+          const outDir = path.join(dir, `direct-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/direct.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, external: ['node:path'] });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryCh = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `direct ${tag}`);
+          assert.equal(mod.basename('/a/b'), 'b', `direct basename (${tag})`);
+          assert.equal(mod.base('/a/b'), 'b', `direct base (${tag})`);
+          assert.equal(mod.p.basename('/a/b'), 'b', `direct * as p (${tag})`);
+        }
+        {
+          const outDir = path.join(dir, `star-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/star.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, external: ['node:path'] });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryCh = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `star ${tag}`);
+          assert.equal(mod.basename('/a/b'), 'b', `star basename (${tag})`);
+        }
+        {
+          const outDir = path.join(dir, `indirect-${splitting}-${minify}`);
+          fs.mkdirSync(outDir, { recursive: true });
+          const res = bundle({ entry: 'src/indirect-main.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, external: ['node:path'] });
+          for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+          const entryCh = res.chunks.find(c => c.isEntry);
+          const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `indirect ${tag}`);
+          assert.equal(mod.out, 'b:local', `indirect out (${tag})`);
+          assert.equal(mod.basename('/x/y'), 'y', `indirect basename (${tag})`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f follow-up) Slice 3: default-param explicit object literal property key with colliding module binding', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-s3-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/a.mjs': 'export const score = 1;\n',
+      'src/b.mjs': [
+        'export const score = 10;',
+        'export function run(z = { score: 2, method() { return 3; } }) { return z.score + z.method(); }',
+        'export const runArrow = (z = { score: 4 }) => z.score;',
+        'export function runShorthand(z = { score }) { return z.score; }',
+      ].join('\n') + '\n',
+      'src/main.mjs': 'import { score as s1 } from "./a.mjs"; import { run, runArrow, runShorthand } from "./b.mjs"; export const out = { s1, fn: run(), arrow: runArrow(), sh: runShorthand() };\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        const outDir = path.join(dir, `s3-${splitting}-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        const res = bundle({ entry: 'src/main.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const entryCh = res.chunks.find(c => c.isEntry);
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `s3 ${tag}`);
+        assert.deepEqual(mod.out, { s1: 1, fn: 5, arrow: 4, sh: 10 }, `s3 (${tag})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f follow-up) Slice 4: NamedEvaluation postfix v++/2, regex in class extends /[(]/, ASI newline, regex /}/ in function body', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-s4-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/s4-dep.mjs': [
+        'await 0;',
+        'export let x;',
+        'function factory(re) { return class { static re = re; }; }',
+        'export function runPostfixDiv() {',
+        '  x = v => v++ / 2;',
+        '  const a = x(6);',
+        '  const an = x.name;',
+        '  x = v => v-- / 2;',
+        '  const b = x(8);',
+        '  return { a, an, b };',
+        '}',
+        'export function runClassRegex() {',
+        '  x = class extends factory(/[(]/) {};',
+        '  return { name: x.name, ok: x.re.test("(") };',
+        '}',
+        'export function runAsi() {',
+        '  x = () => 1',
+        '  return { val: x(), name: x.name }',
+        '}',
+        'export function runAsiCont() {',
+        '  let c = 0;',
+        '  x = () => 1',
+        '    + 2',
+        '  ++c',
+        '  return { val: x(), c, name: x.name };',
+        '}',
+        'export function runFnRegexBrace() {',
+        '  x = function () { return /}/.test("}"); };',
+        '  return { ok: x(), name: x.name };',
+        '}',
+      ].join('\n') + '\n',
+      'src/s4-main.mjs': 'export { x, runPostfixDiv, runClassRegex, runAsi, runAsiCont, runFnRegexBrace } from "./s4-dep.mjs";\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        const outDir = path.join(dir, `s4-${splitting}-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        const res = bundle({ entry: 'src/s4-main.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify, keepNames: true });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const entryCh = res.chunks.find(c => c.isEntry);
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `s4 ${tag}`);
+        assert.deepEqual(mod.runPostfixDiv(), { a: 3, an: 'x', b: 4 }, `s4 postfix div (${tag})`);
+        assert.deepEqual(mod.runClassRegex(), { name: 'x', ok: true }, `s4 class regex (${tag})`);
+        assert.deepEqual(mod.runAsi(), { val: 1, name: 'x' }, `s4 asi (${tag})`);
+        assert.deepEqual(mod.runAsiCont(), { val: 3, c: 1, name: 'x' }, `s4 asi cont (${tag})`);
+        assert.deepEqual(mod.runFnRegexBrace(), { ok: true, name: 'x' }, `s4 fn regex brace (${tag})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f follow-up) Slice 5: ns.read() with classify/functional/obj.class identifiers', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-s5-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      'src/s5-lib.mjs': [
+        'export const x = 42;',
+        'export function readClassify() {',
+        '  const classify = true;',
+        '  if (classify) { return this.x; }',
+        '  return 0;',
+        '}',
+        'export function readFunctional() {',
+        '  const functional = true;',
+        '  if (functional) { return this.x; }',
+        '  return 0;',
+        '}',
+        'export function readPropClass(obj) {',
+        '  if (obj.class) { return this.x; }',
+        '  return 0;',
+        '}',
+      ].join('\n') + '\n',
+      'src/s5-main.mjs': 'import * as ns from "./s5-lib.mjs"; export const out = { c: ns.readClassify(), f: ns.readFunctional(), p: ns.readPropClass({ class: true }) };\n',
+    });
+
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const tag = `splitting=${splitting} minify=${minify}`;
+        const outDir = path.join(dir, `s5-${splitting}-${minify}`);
+        fs.mkdirSync(outDir, { recursive: true });
+        const res = bundle({ entry: 'src/s5-main.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, minify });
+        for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+        const entryCh = res.chunks.find(c => c.isEntry);
+        const mod = await withTimeout(import(pathToFileURL(path.join(outDir, entryCh.fileName)).href), 3000, `s5 ${tag}`);
+        assert.deepEqual(mod.out, { c: 42, f: 42, p: 42 }, `s5 (${tag})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f R1 review): unique cyclic chunk names, isolated CJS stubs, ext reexport reserved/CJS/TLA/diamond, class-newline & if-regex, default-param block/getter/async, obj./*c*/class, single-chunk ext order', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-r1-');
+  const withTimeout = (p, ms, label) => Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout (${ms}ms): ${label}`)), ms)),
+  ]);
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Cyclic re-split chunk filename uniqueness
+      'src/c1-ext.mjs': 'globalThis.__c1Log.push("ext");\n',
+      'src/c1-a.mjs': 'import { b } from "./c1-b.mjs"; export const a = b;\n',
+      'src/c1-b.mjs': 'import "./c1-a.mjs"; import "./c1-ext.mjs"; export const b = 42;\n',
+      'src/c1-main.mjs': 'import { a } from "./c1-a.mjs"; import "./c1-ext.mjs"; export { a };\n',
+
+      // 2a. Shared CJS with conditional require in e2 must NOT run when loading e2 alone
+      'src/c2-shared.cjs': 'globalThis.__c2Log.push("shared"); globalThis.__c2Val = 7; module.exports = { v: 7 };\n',
+      'src/c2-ext.mjs': 'globalThis.__c2Log.push("ext"); export const seen = globalThis.__c2Val ?? 0;\n',
+      'src/c2-wrap.cjs': 'if (false) require("./c2-shared.cjs"); module.exports = { ok: true };\n',
+      'src/c2-e1.mjs': 'import "./c2-shared.cjs"; import { seen } from "./c2-ext.mjs"; export const out = seen;\n',
+      'src/c2-e2.mjs': 'import w from "./c2-wrap.cjs"; export const ok = w.ok;\n',
+
+      // 2b. Reversed shared CJS order across two entries: e1 (a->ext1->b), e2 (b->ext2->a)
+      'src/c2r-a.cjs': 'globalThis.__c2rLog.push("a"); module.exports = 1;\n',
+      'src/c2r-b.cjs': 'globalThis.__c2rLog.push("b"); module.exports = 2;\n',
+      'src/c2r-ext1.mjs': 'globalThis.__c2rLog.push("ext1");\n',
+      'src/c2r-ext2.mjs': 'globalThis.__c2rLog.push("ext2");\n',
+      'src/c2r-e1.mjs': 'import a from "./c2r-a.cjs"; import "./c2r-ext1.mjs"; import b from "./c2r-b.cjs"; export const sum = a + b;\n',
+      'src/c2r-e2.mjs': 'import b from "./c2r-b.cjs"; import "./c2r-ext2.mjs"; import a from "./c2r-a.cjs"; export const sum = a + b;\n',
+
+      // 3. External re-export: reserved alias `as class`, CJS output, TLA lazy dep, diamond same-external
+      'src/c3-res.mjs': 'export { basename as class } from "node:path";\n',
+      'src/c3-cjs.mjs': 'export { basename } from "node:path";\n',
+      'src/c3-tla-dep.mjs': 'await 0; export { basename } from "node:path";\n',
+      'src/c3-tla-main.mjs': 'export { basename } from "./c3-tla-dep.mjs";\n',
+      'src/c3-m1.mjs': 'export { basename } from "node:path";\n',
+      'src/c3-m2.mjs': 'export { basename } from "node:path";\n',
+      'src/c3-diam.mjs': 'export * from "./c3-m1.mjs"; export * from "./c3-m2.mjs";\n',
+
+      // 5. NamedEvaluation: `x = () => class\n{}` and `if (true) /}/.test('}')`
+      'src/c5-dep.mjs': [
+        'await 0;',
+        'export let x;',
+        'export function runClassNl() {',
+        '  x = () => class',
+        '  {};',
+        '  return { isFn: typeof x() === "function", name: x.name };',
+        '}',
+        'export function runIfRegex() {',
+        '  x = function () { if (true) /}/.test("}"); return 1; };',
+        '  return { val: x(), name: x.name };',
+        '}',
+      ].join('\n') + '\n',
+      'src/c5-main.mjs': 'export { x, runClassNl, runIfRegex } from "./c5-dep.mjs";\n',
+
+      // 6. Default-param block body call + getter/async method names with colliding binding
+      'src/c6-src.mjs': 'export function source() { return 11; }\n',
+      'src/c6-b.mjs': [
+        'import { source as score } from "./c6-src.mjs";',
+        'export function fBlock(z = () => { return score(); }) { return z(); }',
+        'export function fGetter(z = { get score() { return 2; } }) { return z.score; }',
+        'export const fAsync = (z = { async score() { return 3; } }) => z.score();',
+      ].join('\n') + '\n',
+      'src/c6-main.mjs': 'import { fBlock, fGetter, fAsync } from "./c6-b.mjs"; export const out = { b: fBlock(), g: fGetter(), a: await fAsync() };\n',
+
+      // 7. `obj. /*c*/ class` inside `ns.read()`
+      'src/c7-lib.mjs': 'export const x = 42; export function read(obj) { if (obj. /*c*/ class) { return this.x; } return 0; }\n',
+      'src/c7-main.mjs': 'import * as ns from "./c7-lib.mjs"; export const out = ns.read({ class: true });\n',
+
+      // 8. Single-chunk `splitting: true` external import DFS order: `main -> extA, child`, `child -> extB, extA`
+      'src/c8-extA.mjs': 'globalThis.__c8Log.push("extA");\n',
+      'src/c8-extB.mjs': 'globalThis.__c8Log.push("extB");\n',
+      'src/c8-child.mjs': 'import "./c8-extB.mjs"; import "./c8-extA.mjs"; export const ok = true;\n',
+      'src/c8-main.mjs': 'import "./c8-extA.mjs"; import { ok } from "./c8-child.mjs"; export { ok };\n',
+    });
+
+    // 1. Cyclic re-split unique chunk names
+    {
+      globalThis.__c1Log = [];
+      const outDir = path.join(dir, 'c1');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'src/c1-ext.mjs'), path.join(outDir, 'c1-ext.mjs'));
+      const res = bundle({ entry: 'src/c1-main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, external: ['./c1-ext.mjs'] });
+      const names = res.chunks.map(c => c.fileName);
+      assert.equal(new Set(names).size, names.length, `c1 unique chunk names: ${names.join(', ')}`);
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      const mainCh = res.chunks.find(c => c.isEntry);
+      const mod = await withTimeout(import(pathToFileURL(path.join(outDir, mainCh.fileName)).href), 3000, 'c1');
+      assert.equal(mod.a, 42);
+    }
+
+    // 2a. Shared CJS conditional require in e2 does NOT run when loading e2 alone
+    {
+      const outDir = path.join(dir, 'c2');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'src/c2-ext.mjs'), path.join(outDir, 'c2-ext.mjs'));
+      const res = bundle({ entries: ['src/c2-e1.mjs', 'src/c2-e2.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, external: ['./c2-ext.mjs'] });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      globalThis.__c2Log = [];
+      globalThis.__c2Val = 0;
+      const e2Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('c2-e2'));
+      const mod2 = await withTimeout(import(pathToFileURL(path.join(outDir, e2Ch.fileName)).href), 3000, 'c2-e2');
+      assert.equal(mod2.ok, true);
+      assert.deepEqual(globalThis.__c2Log, [], 'c2 e2 alone must not run shared.cjs');
+
+      const e1Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('c2-e1'));
+      const mod1 = await withTimeout(import(pathToFileURL(path.join(outDir, e1Ch.fileName)).href), 3000, 'c2-e1');
+      assert.equal(mod1.out, 7);
+      assert.deepEqual(globalThis.__c2Log, ['shared', 'ext']);
+    }
+
+    // 2b. Reversed shared CJS order across two entries
+    {
+      const outDir1 = path.join(dir, 'c2r-1');
+      const outDir2 = path.join(dir, 'c2r-2');
+      fs.mkdirSync(outDir1, { recursive: true });
+      fs.mkdirSync(outDir2, { recursive: true });
+      const res = bundle({ entries: ['src/c2r-e1.mjs', 'src/c2r-e2.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, external: ['./c2r-ext1.mjs', './c2r-ext2.mjs'] });
+      for (const d of [outDir1, outDir2]) {
+        fs.copyFileSync(path.join(dir, 'src/c2r-ext1.mjs'), path.join(d, 'c2r-ext1.mjs'));
+        fs.copyFileSync(path.join(dir, 'src/c2r-ext2.mjs'), path.join(d, 'c2r-ext2.mjs'));
+        for (const ch of res.chunks) fs.writeFileSync(path.join(d, ch.fileName), ch.code, 'utf8');
+      }
+      globalThis.__c2rLog = [];
+      const e1Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('c2r-e1'));
+      const m1 = await withTimeout(import(pathToFileURL(path.join(outDir1, e1Ch.fileName)).href), 3000, 'c2r-e1');
+      assert.equal(m1.sum, 3);
+      assert.deepEqual(globalThis.__c2rLog, ['a', 'ext1', 'b']);
+
+      globalThis.__c2rLog = [];
+      const e2Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('c2r-e2'));
+      const m2 = await withTimeout(import(pathToFileURL(path.join(outDir2, e2Ch.fileName)).href), 3000, 'c2r-e2');
+      assert.equal(m2.sum, 3);
+      assert.deepEqual(globalThis.__c2rLog, ['b', 'ext2', 'a']);
+    }
+
+    // 3. External re-export: reserved alias `as class`, CJS output, TLA lazy dep, diamond same-external
+    {
+      const outDir = path.join(dir, 'c3');
+      fs.mkdirSync(outDir, { recursive: true });
+      const resRes = bundle({ entry: 'src/c3-res.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'c3-res.mjs'), resRes.chunks[0].code, 'utf8');
+      const mRes = await import(pathToFileURL(path.join(outDir, 'c3-res.mjs')).href);
+      assert.equal(mRes.class('/a/b'), 'b');
+
+      const resCjs = bundle({ entry: 'src/c3-cjs.mjs', cwd: dir, format: 'cjs', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'c3-cjs.cjs'), resCjs.chunks[0].code, 'utf8');
+      const { createRequire } = await import('node:module');
+      const mCjs = createRequire(import.meta.url)(path.join(outDir, 'c3-cjs.cjs'));
+      assert.equal(mCjs.basename('/a/b'), 'b');
+
+      const resTla = bundle({ entry: 'src/c3-tla-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'c3-tla.mjs'), resTla.chunks[0].code, 'utf8');
+      const mTla = await import(pathToFileURL(path.join(outDir, 'c3-tla.mjs')).href);
+      assert.equal(mTla.basename('/a/b'), 'b');
+
+      const resDiam = bundle({ entry: 'src/c3-diam.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'c3-diam.mjs'), resDiam.chunks[0].code, 'utf8');
+      const mDiam = await import(pathToFileURL(path.join(outDir, 'c3-diam.mjs')).href);
+      assert.equal(mDiam.basename('/a/b'), 'b');
+    }
+
+    // 5. NamedEvaluation: `x = () => class\n{}` and `if (true) /}/.test("}")`
+    {
+      const outDir = path.join(dir, 'c5');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/c5-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, keepNames: true });
+      fs.writeFileSync(path.join(outDir, 'c5.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'c5.mjs')).href);
+      assert.deepEqual(mod.runClassNl(), { isFn: true, name: 'x' });
+      assert.deepEqual(mod.runIfRegex(), { val: 1, name: 'x' });
+    }
+
+    // 6. Default-param block body call + getter/async method names
+    {
+      const outDir = path.join(dir, 'c6');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/c6-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      fs.writeFileSync(path.join(outDir, 'c6.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'c6.mjs')).href);
+      assert.deepEqual(mod.out, { b: 11, g: 2, a: 3 });
+    }
+
+    // 7. `obj. /*c*/ class`
+    {
+      const outDir = path.join(dir, 'c7');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/c7-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      fs.writeFileSync(path.join(outDir, 'c7.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'c7.mjs')).href);
+      assert.equal(mod.out, 42);
+    }
+
+    // 8. Single-chunk `splitting: true` external import DFS order
+    {
+      globalThis.__c8Log = [];
+      const outDir = path.join(dir, 'c8');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'src/c8-extA.mjs'), path.join(outDir, 'c8-extA.mjs'));
+      fs.copyFileSync(path.join(dir, 'src/c8-extB.mjs'), path.join(outDir, 'c8-extB.mjs'));
+      const res = bundle({ entry: 'src/c8-main.mjs', cwd: dir, format: 'esm', splitting: true, treeshake: true, external: ['./c8-extA.mjs', './c8-extB.mjs'] });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      const mainCh = res.chunks.find(c => c.isEntry);
+      const mod = await import(pathToFileURL(path.join(outDir, mainCh.fileName)).href);
+      assert.equal(mod.ok, true);
+      assert.deepEqual(globalThis.__c8Log, ['extA', 'extB']);
+    }
+  } finally {
+    delete globalThis.__c1Log;
+    delete globalThis.__c2Log;
+    delete globalThis.__c2Val;
+    delete globalThis.__c2rLog;
+    delete globalThis.__c8Log;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (ef52e8f R2 review): shared CJS+ESM isolation, eval/arguments/require/exports/CJS-star ext reexport, named import via ext export*, block/for-await regex, catch default-param, 1.\\nthis', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-ef52e8f-r2-');
+  try {
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ type: 'module' }),
+      // 1. Shared CJS + shared ESM: e1 (cjs -> ext -> esm), e2 (esm -> cjs)
+      'src/r2-cjs.cjs': 'globalThis.__r2IsoLog.push("cjs"); module.exports = 1;\n',
+      'src/r2-esm.mjs': 'globalThis.__r2IsoLog.push("esm"); export const e = 2;\n',
+      'src/r2-ext.mjs': 'globalThis.__r2IsoLog.push("ext");\n',
+      'src/r2-e1.mjs': 'import c from "./r2-cjs.cjs"; import "./r2-ext.mjs"; import { e } from "./r2-esm.mjs"; export const out = c + e;\n',
+      'src/r2-e2.mjs': 'import { e } from "./r2-esm.mjs"; import c from "./r2-cjs.cjs"; export const out = c + e;\n',
+
+      // 2. Reserved/strict-mode/CJS aliases & CJS star re-export
+      'src/r2-strict.mjs': 'export { basename as eval, dirname as arguments } from "node:path";\n',
+      'src/r2-cjs-alias.mjs': 'export { basename as require, dirname as exports } from "node:path";\n',
+      'src/r2-cjs-star.mjs': 'export * from "node:path";\n',
+
+      // 3. Named import and named re-export through internal `export * from "node:path"`
+      'src/r2-star-mid.mjs': 'export * from "node:path";\n',
+      'src/r2-star-use.mjs': 'import { basename } from "./r2-star-mid.mjs"; export const val = basename("/a/b");\n',
+      'src/r2-star-main.mjs': 'export { val } from "./r2-star-use.mjs"; export { basename } from "./r2-star-mid.mjs";\n',
+
+      // 4. Block-end regex `if (true) {} /}/` and `for await (...) /}/` in NamedEvaluation
+      'src/r2-rx-dep.mjs': [
+        'await 0;',
+        'export let x;',
+        'export function runBlockRx() {',
+        '  x = function () { if (true) {} /}/.test("}"); return 3; };',
+        '  return { v: x(), n: x.name };',
+        '}',
+        'export async function runForAwaitRx() {',
+        '  x = async function () { for await (const _ of [1]) /}/.test("}"); return 4; };',
+        '  return { v: await x(), n: x.name };',
+        '}',
+      ].join('\n') + '\n',
+      'src/r2-rx-main.mjs': 'export { x, runBlockRx, runForAwaitRx } from "./r2-rx-dep.mjs";\n',
+
+      // 5. Default param `catch { s(); }`
+      'src/r2-cat-src.mjs': 'export function score() { return 19; }\n',
+      'src/r2-cat-main.mjs': 'import { score as s } from "./r2-cat-src.mjs"; export function f(z = () => { try { throw 0; } catch { return s(); } }) { return z(); }\n',
+
+      // 6. Numeric literal trailing dot `1.\nthis.x` in `ns.read()`
+      'src/r2-dot-lib.mjs': 'export const x = 42; export function read() { 1.\nthis.x; return this.x; }\n',
+      'src/r2-dot-main.mjs': 'import * as ns from "./r2-dot-lib.mjs"; export const out = ns.read();\n',
+    });
+
+    // 1. Shared CJS + shared ESM isolation
+    {
+      globalThis.__r2IsoLog = [];
+      const outDir = path.join(dir, 'iso');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.copyFileSync(path.join(dir, 'src/r2-ext.mjs'), path.join(outDir, 'r2-ext.mjs'));
+      const res = bundle({ entries: ['src/r2-e1.mjs', 'src/r2-e2.mjs'], cwd: dir, format: 'esm', splitting: true, treeshake: true, external: ['./r2-ext.mjs'] });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      const e1Ch = res.chunks.find(c => c.isEntry && c.fileName.includes('r2-e1'));
+      const m1 = await import(pathToFileURL(path.join(outDir, e1Ch.fileName)).href);
+      assert.equal(m1.out, 3);
+      assert.deepEqual(globalThis.__r2IsoLog, ['cjs', 'ext', 'esm']);
+    }
+
+    // 2. Strict-mode & CJS external re-export aliases + CJS star
+    {
+      const outDir = path.join(dir, 'ext');
+      fs.mkdirSync(outDir, { recursive: true });
+      const { createRequire } = await import('node:module');
+      const req = createRequire(import.meta.url);
+
+      const rStrict = bundle({ entry: 'src/r2-strict.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'strict.mjs'), rStrict.chunks[0].code, 'utf8');
+      const mStrict = await import(pathToFileURL(path.join(outDir, 'strict.mjs')).href);
+      assert.equal(mStrict.eval('/a/b'), 'b');
+      assert.equal(mStrict.arguments('/a/b'), '/a');
+
+      const rCjsAlias = bundle({ entry: 'src/r2-cjs-alias.mjs', cwd: dir, format: 'cjs', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'cjs-alias.cjs'), rCjsAlias.chunks[0].code, 'utf8');
+      const mCjsAlias = req(path.join(outDir, 'cjs-alias.cjs'));
+      assert.equal(mCjsAlias.require('/a/b'), 'b');
+      assert.equal(mCjsAlias.exports('/a/b'), '/a');
+
+      const rCjsStar = bundle({ entry: 'src/r2-cjs-star.mjs', cwd: dir, format: 'cjs', splitting: false, treeshake: true, external: ['node:path'] });
+      fs.writeFileSync(path.join(outDir, 'cjs-star.cjs'), rCjsStar.chunks[0].code, 'utf8');
+      const mCjsStar = req(path.join(outDir, 'cjs-star.cjs'));
+      assert.equal(mCjsStar.basename('/a/b'), 'b');
+    }
+
+    // 3. Named import & re-export through internal `export * from "node:path"`
+    for (const splitting of [false, true]) {
+      const outDir = path.join(dir, `star-use-${splitting}`);
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/r2-star-main.mjs', cwd: dir, format: 'esm', splitting, treeshake: true, external: ['node:path'] });
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code, 'utf8');
+      const entryCh = res.chunks.find(c => c.isEntry);
+      const mod = await import(pathToFileURL(path.join(outDir, entryCh.fileName)).href);
+      assert.equal(mod.val, 'b');
+      assert.equal(mod.basename('/x/y'), 'y');
+    }
+
+    // 4. Block-end & for-await regex
+    {
+      const outDir = path.join(dir, 'rx');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/r2-rx-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true, keepNames: true });
+      fs.writeFileSync(path.join(outDir, 'rx.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'rx.mjs')).href);
+      assert.deepEqual(mod.runBlockRx(), { v: 3, n: 'x' });
+      assert.deepEqual(await mod.runForAwaitRx(), { v: 4, n: 'x' });
+    }
+
+    // 5. Default param `catch { s(); }`
+    {
+      const outDir = path.join(dir, 'cat');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/r2-cat-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      fs.writeFileSync(path.join(outDir, 'cat.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'cat.mjs')).href);
+      assert.equal(mod.f(), 19);
+    }
+
+    // 6. Numeric literal trailing dot `1.\nthis.x`
+    {
+      const outDir = path.join(dir, 'dot');
+      fs.mkdirSync(outDir, { recursive: true });
+      const res = bundle({ entry: 'src/r2-dot-main.mjs', cwd: dir, format: 'esm', splitting: false, treeshake: true });
+      fs.writeFileSync(path.join(outDir, 'dot.mjs'), res.chunks[0].code, 'utf8');
+      const mod = await import(pathToFileURL(path.join(outDir, 'dot.mjs')).href);
+      assert.equal(mod.out, 42);
+    }
+  } finally {
+    delete globalThis.__r2IsoLog;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
