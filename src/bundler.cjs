@@ -35,22 +35,43 @@ function bundleNative(config) {
     throw new Error('pulsec native bundler addon is unavailable; rebuild pulsec with `npm run build`');
   }
   const result = addon.bundleNative(config);
-  if (result.formatSuspect !== undefined) {
-    // The native scan only suspects top-level await / import.meta in a cjs or iife build. V8 decides:
-    // the build fails only when the emitted code really is no valid script.
-    const message = result.formatSuspect;
-    delete result.formatSuspect;
-    const { Script } = require('node:vm');
-    for (const chunk of result.chunks) {
-      try {
-        new Script(chunk.code);
-      } catch (err) {
-        if (err instanceof SyntaxError) throw new Error(message);
-        throw err;
-      }
+  if (result.formatSuspects !== undefined) {
+    const suspects = result.formatSuspects;
+    delete result.formatSuspects;
+    for (const suspect of suspects) {
+      if (confirmsFormatSuspect(suspect)) throw new Error(suspect.message);
     }
   }
   return result;
+}
+
+function parsesAsScript(code) {
+  const { Script } = require('node:vm');
+  try {
+    new Script(code);
+    return true;
+  } catch (err) {
+    if (err instanceof SyntaxError) return false;
+    throw err;
+  }
+}
+
+// The native scan found top-level `await` or `import.meta` in a statement that reaches a cjs or iife
+// bundle. The scan is lexical, so V8 gets a veto: the build fails only when it agrees. The statement
+// (not the bundle, whose wrappers change what `await` means) is parsed in a context that isolates
+// the construct in question:
+// - an async function body accepts every statement of a module, `await` included, except one that
+//   uses `import.meta`;
+// - a class static block accepts every statement of a module except one that awaits outside the
+//   functions nested in it, and there `await` is no identifier either, so `await(1)` and `await +1`
+//   are rejected as the await expressions they are in a module.
+// A file that is not known to be an ES module may be a script that uses `await` as a name; like Node,
+// treat it as one when the statement parses as a script.
+function confirmsFormatSuspect(suspect) {
+  const body = suspect.isExpression ? `(${suspect.code}\n)` : suspect.code;
+  if (suspect.kind === 'import.meta') return !parsesAsScript(`async function f(){${body}\n}`);
+  if (parsesAsScript(`class C{static{${body}\n}}`)) return false;
+  return suspect.isEsm || !parsesAsScript(`${body}\n`);
 }
 
 module.exports = {

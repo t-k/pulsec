@@ -410,55 +410,6 @@ static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
 }
 
-/* Classify a `{` inside a parameter list: 'B' = statement block / function body, '{' = object literal or pattern.
- * `enclosing` is the tag of the innermost open bracket (0 at the top level of the parameter list). */
-static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint8_t enclosing) {
-  if (pk <= min_k) return '{';
-  const bnd_tok_t *pv = &toks[pk - 1U];
-  /* Class static initialization block: `class { static { init(); } }` */
-  if (pv->kind == BT_IDENT && pv->len == 6U && memcmp(src + pv->start, "static", 6U) == 0) return 'B';
-  /* Statement position inside a block: `() => { { init(); } }`, `{ a(); { b(); } }`, `{ if (x) {} { c(); } }` */
-  if (enclosing == 'B' && (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}'))) return 'B';
-  /* `case x: { ... }`, `default: { ... }` and `label: { ... }` (but not `cond ? a : { ... }`) */
-  if (enclosing == 'B' && b_is_p(src, pv, ':')) {
-    /* Walk back over the expression before the `:`. Every `?` at the same nesting level pairs with one `:`; if
-     * ours gets paired it belongs to a conditional (`case c ? 1 : 2: {` leaves the last `:` to `case`). Brackets
-     * are skipped as a unit, so `case ({ x: 1 }).x: {` is not misread. */
-    uint32_t depth = 0, colons = 1;
-    for (uint32_t q = pk - 1U; q > min_k; q--) {
-      const bnd_tok_t *t = &toks[q - 1U];
-      if (b_is_p(src, t, ')') || b_is_p(src, t, ']')) { depth++; continue; }
-      if (b_is_p(src, t, '}')) {
-        if (depth == 0U && q == pk - 2U) return 'B'; /* `} label: {` */
-        depth++;
-        continue;
-      }
-      if (b_is_p(src, t, '(') || b_is_p(src, t, '[') || b_is_p(src, t, '{')) {
-        if (depth > 0U) { depth--; continue; }
-        return (b_is_p(src, t, '{') && q == pk - 2U) ? 'B' : '{'; /* `{ label: {` */
-      }
-      if (depth > 0U) continue;
-      if (b_is_p(src, t, ';')) return (q == pk - 2U) ? 'B' : '{'; /* `; label: {` */
-      if (b_is_p(src, t, ':')) { colons++; continue; }
-      if (b_is_p(src, t, '?') && --colons == 0U) return '{';
-      if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
-          ((t->len == 4U && memcmp(src + t->start, "case", 4U) == 0) ||
-           (t->len == 7U && memcmp(src + t->start, "default", 7U) == 0))) return 'B';
-    }
-  }
-  if (pv->kind == BT_PUNCT && pv->len == 2U && src[pv->start] == '=' && src[pv->start + 1U] == '>') return 'B';
-  if (b_is_p(src, pv, ')')) return 'B';
-  if (pv->kind == BT_IDENT &&
-      ((pv->len == 4U && memcmp(src + pv->start, "else", 4U) == 0) ||
-       (pv->len == 3U && memcmp(src + pv->start, "try", 3U) == 0) ||
-       (pv->len == 5U && memcmp(src + pv->start, "catch", 5U) == 0) ||
-       (pv->len == 7U && memcmp(src + pv->start, "finally", 7U) == 0) ||
-       (pv->len == 2U && memcmp(src + pv->start, "do", 2U) == 0))) {
-    return 'B';
-  }
-  return '{';
-}
-
 static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint32_t cp) {
   if (pk <= min_k || pk + 1U >= cp) return false;
   if (b_is_p(src, &toks[pk + 1U], ':')) {
@@ -1814,6 +1765,43 @@ static bool bnd_frame_add(bnd_mod_t *m, bnd_local_frame_t *cf, uint64_t h) {
   return true;
 }
 
+/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
+ * substitution and a chunk starting with `}` closes one. */
+static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
+  int32_t d = 0;
+  if (src[t->start] == '}') d--;
+  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
+  return d;
+}
+
+/* Skip an initializer expression starting at `pk`: returns the index of the token that ends it, or
+ * `end` when it runs to the end of the range. A `,` ends it, and so does `close_ch` (pass 0 for none),
+ * unless they are inside `()`, `[]`, `{}` or a template substitution (`${a, b}`) of the initializer. */
+static uint32_t bnd_skip_initializer(const uint8_t *src, const bnd_tok_t *toks, uint32_t pk, uint32_t end, uint8_t close_ch) {
+  uint32_t pd = 0, bd = 0, cd = 0;
+  int32_t td = 0;
+  while (pk < end) {
+    if (pd == 0 && bd == 0 && cd == 0 && td <= 0 &&
+        (b_is_p(src, &toks[pk], ',') || (close_ch != 0U && b_is_p(src, &toks[pk], close_ch)))) break;
+    if (b_is_p(src, &toks[pk], '(')) pd++;
+    else if (b_is_p(src, &toks[pk], ')') && pd > 0) pd--;
+    else if (b_is_p(src, &toks[pk], '[')) bd++;
+    else if (b_is_p(src, &toks[pk], ']') && bd > 0) bd--;
+    else if (b_is_p(src, &toks[pk], '{')) cd++;
+    else if (b_is_p(src, &toks[pk], '}') && cd > 0) cd--;
+    else td += bnd_tmpl_depth_delta(src, &toks[pk]);
+    pk++;
+  }
+  return pk;
+}
+
+/* Skip a parameter default initializer starting at `pk`: returns the index of the `,` that ends it,
+ * or `end` when the initializer runs to the end of the list. */
+static uint32_t bnd_skip_param_default(const uint8_t *src, const bnd_tok_t *toks, uint32_t pk, uint32_t end) {
+  return bnd_skip_initializer(src, toks, pk, end, 0U);
+}
+
 /* Collect all binding identifiers from a destructuring/identifier pattern into `cf`,
  * and mark non-computed object pattern keys (`{ key: binding }`) with `BTF_PROP_ACCESS`. */
 static uint32_t bnd_collect_pat_to_frame(
@@ -1822,7 +1810,8 @@ static uint32_t bnd_collect_pat_to_frame(
 ) {
   if (depth > 32U || start > se) return start;
   if (toks[start].kind == BT_IDENT) {
-    bnd_frame_add(m, cf, bnd_fnv1a(src + toks[start].start, toks[start].len));
+    /* A name after `.` is a property, never a binding. */
+    if (!(toks[start].flags & BTF_PROP_ACCESS)) bnd_frame_add(m, cf, bnd_fnv1a(src + toks[start].start, toks[start].len));
     return start;
   }
   const bool is_obj = b_is_p(src, &toks[start], '{');
@@ -1854,7 +1843,7 @@ static uint32_t bnd_collect_pat_to_frame(
         k += 2U;
         if (k <= se) k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
       } else if (toks[k].kind == BT_IDENT) {
-        bnd_frame_add(m, cf, bnd_fnv1a(src + toks[k].start, toks[k].len));
+        if (!(toks[k].flags & BTF_PROP_ACCESS)) bnd_frame_add(m, cf, bnd_fnv1a(src + toks[k].start, toks[k].len));
         k++;
       } else {
         k++;
@@ -1862,52 +1851,163 @@ static uint32_t bnd_collect_pat_to_frame(
     } else {
       k = bnd_collect_pat_to_frame(m, src, toks, k, se, cf, depth + 1U) + 1U;
     }
-    if (k <= se && b_is_p(src, &toks[k], '=')) {
-      uint32_t pd = 0, bd = 0, cd = 0;
-      k++;
-      while (k <= se) {
-        if (pd == 0 && bd == 0 && cd == 0 && (b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], close_ch))) break;
-        if (b_is_p(src, &toks[k], '(')) pd++;
-        else if (b_is_p(src, &toks[k], ')') && pd > 0) pd--;
-        else if (b_is_p(src, &toks[k], '[')) bd++;
-        else if (b_is_p(src, &toks[k], ']') && bd > 0) bd--;
-        else if (b_is_p(src, &toks[k], '{')) cd++;
-        else if (b_is_p(src, &toks[k], '}') && cd > 0) cd--;
-        k++;
-      }
-    }
+    /* A default initializer is an expression: nothing in it is a binding of this pattern. */
+    if (k <= se && b_is_p(src, &toks[k], '=')) k = bnd_skip_initializer(src, toks, k + 1U, se + 1U, (uint8_t)close_ch);
   }
   return (k <= se) ? k : se;
 }
 
-/* Net template-substitution depth change of a token: a template chunk ending in `${` opens one
- * substitution and a chunk starting with `}` closes one. */
-static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *t) {
-  if (t->kind != BT_TEMPLATE || t->len == 0U) return 0;
-  int32_t d = 0;
-  if (src[t->start] == '}') d--;
-  if (t->len >= 2U && src[t->start + t->len - 2U] == '$' && src[t->start + t->len - 1U] == '{') d++;
-  return d;
+/* Function scopes of the statement being scanned that are not delimited by a `{ }` body alone.
+ *
+ * `params`: parameter lists `(...)` that have been entered and not left yet, of arrows, functions and
+ * methods alike. The parameter frame is pushed at the `(`, so that the default initializers of the list
+ * (and the functions nested in them) see the parameters, and the tokens of the list are scanned like
+ * any other expression. A function or method hands the frame to its body at the `)`, an arrow at the `=>`.
+ *
+ * `concise`: arrows whose expression body is being scanned. `base_nest` is the bracket nesting depth
+ * (`(`, `[`, `{` and template substitutions) at which the body started; the body ends at the first `,`,
+ * `;`, unpaired `:` or statement end at that depth, or at the bracket that closes a lower depth.
+ *
+ * Both are stacks, because parameter defaults and bodies nest arrows without limit; each entry restores
+ * the frame depth that was current before its arrow, so an arrow can never leave a frame behind. */
+typedef struct {
+  uint32_t close_tok;    /* index of the `)` that ends the parameter list */
+  uint32_t saved_fdepth; /* frame depth outside the function */
+  bool has_block_body;   /* function or method: `{` follows the `)`; false for an arrow (`=>` follows) */
+} bnd_arrow_params_t;
+
+typedef struct {
+  uint32_t base_nest;
+  uint32_t saved_fdepth;
+  uint32_t ternaries;    /* `?` seen at `base_nest` inside the body and not yet paired with a `:` */
+} bnd_concise_arrow_t;
+
+typedef struct {
+  bnd_arrow_params_t *params;
+  uint32_t params_sp;
+  uint32_t params_cap;
+  bnd_concise_arrow_t *concise;
+  uint32_t concise_sp;
+  uint32_t concise_cap;
+} bnd_arrow_scopes_t;
+
+static bool bnd_arrow_push_params(bnd_arrow_scopes_t *a, uint32_t close_tok, uint32_t saved_fdepth, bool has_block_body) {
+  if (a->params_sp >= a->params_cap) {
+    if (a->params_cap > (UINT32_MAX >> 1) / (uint32_t)sizeof(bnd_arrow_params_t)) return false;
+    uint32_t nc = a->params_cap ? a->params_cap * 2U : 16U;
+    bnd_arrow_params_t *na = (bnd_arrow_params_t *)realloc(a->params, (size_t)nc * sizeof(bnd_arrow_params_t));
+    if (!na) return false;
+    a->params = na;
+    a->params_cap = nc;
+  }
+  a->params[a->params_sp++] = (bnd_arrow_params_t){ close_tok, saved_fdepth, has_block_body };
+  return true;
 }
 
-/* Skip a parameter default initializer starting at `pk`: returns the index of the `,` that ends it,
- * or `end` when the initializer runs to the end of the list. Commas inside `()`, `[]`, `{}` and
- * template substitutions (`${a, b}`) do not end it. */
-static uint32_t bnd_skip_param_default(const uint8_t *src, const bnd_tok_t *toks, uint32_t pk, uint32_t end) {
-  uint32_t pd = 0, bd = 0, cd = 0;
-  int32_t td = 0;
-  while (pk < end) {
-    if (pd == 0 && bd == 0 && cd == 0 && td <= 0 && b_is_p(src, &toks[pk], ',')) break;
-    if (b_is_p(src, &toks[pk], '(')) pd++;
-    else if (b_is_p(src, &toks[pk], ')') && pd > 0) pd--;
-    else if (b_is_p(src, &toks[pk], '[')) bd++;
-    else if (b_is_p(src, &toks[pk], ']') && bd > 0) bd--;
-    else if (b_is_p(src, &toks[pk], '{')) cd++;
-    else if (b_is_p(src, &toks[pk], '}') && cd > 0) cd--;
-    else td += bnd_tmpl_depth_delta(src, &toks[pk]);
-    pk++;
+static bool bnd_arrow_push_concise(bnd_arrow_scopes_t *a, uint32_t base_nest, uint32_t saved_fdepth) {
+  if (a->concise_sp >= a->concise_cap) {
+    if (a->concise_cap > (UINT32_MAX >> 1) / (uint32_t)sizeof(bnd_concise_arrow_t)) return false;
+    uint32_t nc = a->concise_cap ? a->concise_cap * 2U : 16U;
+    bnd_concise_arrow_t *na = (bnd_concise_arrow_t *)realloc(a->concise, (size_t)nc * sizeof(bnd_concise_arrow_t));
+    if (!na) return false;
+    a->concise = na;
+    a->concise_cap = nc;
   }
-  return pk;
+  a->concise[a->concise_sp++] = (bnd_concise_arrow_t){ base_nest, saved_fdepth, 0U };
+  return true;
+}
+
+/* End the innermost concise arrow: its parameters go out of scope. */
+static inline void bnd_arrow_pop_concise(bnd_arrow_scopes_t *a, uint32_t *fdepth) {
+  const bnd_concise_arrow_t *c = &a->concise[--a->concise_sp];
+  if (*fdepth > c->saved_fdepth) *fdepth = c->saved_fdepth;
+}
+
+/* A bracket closed and the nesting depth is now `nest`: every concise body that began deeper has ended. */
+static inline void bnd_arrow_leave_bracket(bnd_arrow_scopes_t *a, uint32_t nest, uint32_t *fdepth) {
+  while (a->concise_sp > 0U && a->concise[a->concise_sp - 1U].base_nest > nest) bnd_arrow_pop_concise(a, fdepth);
+}
+
+/* The expression at depth `nest` ended (`,`, `;`, a statement boundary): so did the concise bodies there. */
+static inline void bnd_arrow_end_expr(bnd_arrow_scopes_t *a, uint32_t nest, uint32_t *fdepth) {
+  while (a->concise_sp > 0U && a->concise[a->concise_sp - 1U].base_nest >= nest) bnd_arrow_pop_concise(a, fdepth);
+}
+
+/* A block-bodied arrow function ended at depth `nest`. Nothing can continue an arrow function, so a
+ * concise body that ends with it (`a => b => { }`) is complete as well, unless that body still waits
+ * for the `:` of a conditional (`a => c ? b => { } : d`). */
+static inline void bnd_arrow_end_tail(bnd_arrow_scopes_t *a, uint32_t nest, uint32_t *fdepth) {
+  while (a->concise_sp > 0U && a->concise[a->concise_sp - 1U].base_nest >= nest &&
+         a->concise[a->concise_sp - 1U].ternaries == 0U) {
+    bnd_arrow_pop_concise(a, fdepth);
+  }
+}
+
+/* A `:` at depth `nest`: it pairs with a `?` of the innermost concise body there, or else it ends that
+ * body (`c ? x => x : y`, where the `?` came before the arrow) and is offered to the next one. */
+static inline void bnd_arrow_colon(bnd_arrow_scopes_t *a, uint32_t nest, uint32_t *fdepth) {
+  while (a->concise_sp > 0U && a->concise[a->concise_sp - 1U].base_nest >= nest) {
+    if (a->concise[a->concise_sp - 1U].ternaries > 0U) {
+      a->concise[a->concise_sp - 1U].ternaries--;
+      return;
+    }
+    bnd_arrow_pop_concise(a, fdepth);
+  }
+}
+
+/* True when the line break before `cur` certainly ends the expression that `prev` completes (automatic
+ * semicolon insertion): `prev` ends an operand and `cur` can only begin a new statement or operand.
+ * False whenever that is not certain. */
+static bool bnd_asi_ends_expr(const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur) {
+  if (!(cur->flags & BTF_HAD_NL)) return false;
+  if (cur->kind == BT_IDENT) {
+    if ((cur->flags & BTF_PROP_ACCESS) || b_tok_eq(src, cur, "in", 2U) || b_tok_eq(src, cur, "instanceof", 10U) ||
+        b_tok_eq(src, cur, "of", 2U) || b_tok_eq(src, cur, "as", 2U) || b_tok_eq(src, cur, "satisfies", 9U)) return false;
+  } else if (cur->kind != BT_STRING && cur->kind != BT_NUMBER &&
+             !b_is_p(src, cur, '{') && !b_is_p(src, cur, '!') && !b_is_p(src, cur, '~')) {
+    return false;
+  }
+  if (prev->kind == BT_NUMBER || prev->kind == BT_STRING || prev->kind == BT_REGEX) return true;
+  if (prev->kind == BT_TEMPLATE) return prev->len > 0U && src[prev->start + prev->len - 1U] == '`';
+  if (b_is_p(src, prev, ')') || b_is_p(src, prev, ']') || b_is_p(src, prev, '}')) return true;
+  if (prev->kind != BT_IDENT) return false;
+  if (prev->flags & BTF_PROP_ACCESS) return true;
+  static const char *const expects_operand[] = {
+    "typeof", "void", "delete", "new", "in", "instanceof", "await", "yield", "return", "throw",
+    "case", "else", "do", "extends", "of", "as", "satisfies",
+  };
+  for (size_t i = 0; i < sizeof(expects_operand) / sizeof(expects_operand[0]); i++) {
+    if (b_tok_eq(src, prev, expects_operand[i], (uint32_t)strlen(expects_operand[i]))) return false;
+  }
+  return true;
+}
+
+/* Collect the binding names of the parameter list `( ... )` between `open_tok` and `close_tok` into `pf`
+ * and mark the binding identifiers, so that they are never rewritten as outer imports or declarations.
+ * Default initializers are skipped: they are expressions, scanned later with the parameters in scope. */
+static void bnd_collect_params_to_frame(bnd_mod_t *m, const uint8_t *src, bnd_tok_t *toks,
+                                        uint32_t open_tok, uint32_t close_tok, bnd_local_frame_t *pf) {
+  uint32_t pk = open_tok + 1U;
+  while (pk < close_tok) {
+    if (toks[pk].kind == BT_IDENT || b_is_p(src, &toks[pk], '{') || b_is_p(src, &toks[pk], '[')) {
+      uint32_t pe = bnd_collect_pat_to_frame(m, src, toks, pk, close_tok - 1U, pf, 0U);
+      for (uint32_t ti = pk; ti <= pe; ti++) {
+        if (toks[ti].kind != BT_IDENT || (toks[ti].flags & BTF_PROP_ACCESS)) continue;
+        uint64_t th = bnd_fnv1a(src + toks[ti].start, toks[ti].len);
+        for (uint32_t fi = 0; fi < pf->count; fi++) {
+          if (pf->names[fi] == th) { toks[ti].flags |= BTF_DECL_NAME; break; }
+        }
+      }
+      pk = pe + 1U;
+    } else if (b_is_p(src, &toks[pk], '(')) {
+      /* Nothing in a parenthesized group is a parameter. */
+      uint32_t gc = find_close(src, toks, close_tok, pk, '(', ')');
+      pk = (gc < close_tok) ? gc + 1U : close_tok;
+    } else {
+      pk++; /* `,`, `...` */
+    }
+    if (pk < close_tok && b_is_p(src, &toks[pk], '=')) pk = bnd_skip_param_default(src, toks, pk + 1U, close_tok);
+  }
 }
 
 /* Collect all comma-separated declarators following `const`/`let`/`var` into `cf`. */
@@ -1924,9 +2024,10 @@ static uint32_t bnd_collect_decl_list_to_frame(
     }
     if (k <= se && b_is_p(src, &toks[k], '=')) {
       uint32_t pd = 0, bd = 0, cd = 0;
+      int32_t td = 0;
       k++;
       while (k <= se) {
-        if (pd == 0 && bd == 0 && cd == 0) {
+        if (pd == 0 && bd == 0 && cd == 0 && td <= 0) {
           if (b_is_p(src, &toks[k], ',') || b_is_p(src, &toks[k], ';') ||
               b_is_p(src, &toks[k], ')') || b_is_p(src, &toks[k], '}')) break;
           if ((toks[k].flags & BTF_HAD_NL) && k > start &&
@@ -1946,6 +2047,7 @@ static uint32_t bnd_collect_decl_list_to_frame(
         else if (b_is_p(src, &toks[k], ']') && bd > 0) bd--;
         else if (b_is_p(src, &toks[k], '{')) cd++;
         else if (b_is_p(src, &toks[k], '}') && cd > 0) cd--;
+        else td += bnd_tmpl_depth_delta(src, &toks[k]);
         k++;
       }
     }
@@ -2085,6 +2187,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   uint32_t *imp_gen = NULL;
   uint32_t fcap = 128U;
   bnd_local_frame_t *frames = (bnd_local_frame_t *)calloc(fcap, sizeof(bnd_local_frame_t));
+  bnd_arrow_scopes_t arrows = { NULL, 0U, 0U, NULL, 0U, 0U };
   if (!frames) { free(toks); return false; }
 
   stmt_span_t *spans = (stmt_span_t *)malloc((size_t)(n + 1U) * sizeof(stmt_span_t));
@@ -2492,8 +2595,6 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   uint32_t fn_depth = 0;
   bool pending_fn_brace = false;
   bool pending_class_brace = false;
-  bool in_concise_arrow = false;
-  uint32_t arrow_paren_depth = 0;
 
   /* Build O(1) hash indices for decls/imports and generation arrays for O(1) edge deduplication! */
   bnd_name_ht_build_decls(m, &decl_ht);
@@ -2537,10 +2638,31 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       continue;
     }
 
-    in_concise_arrow = false;
-    bool concise_arrow_frame = false;
-    arrow_paren_depth = 0;
+    arrows.params_sp = 0U;
+    arrows.concise_sp = 0U;
+    /* Open template substitutions (`${`): together with `obj_sp` this is the bracket nesting depth. */
+    uint32_t tmpl_depth = 0;
+    #define BND_NEST() (obj_sp + tmpl_depth)
+    /* Set by a block-bodied arrow's `=>` for the `{` that follows it. */
+    bool pending_arrow_body = false;
+    /* Set by the `function` handler: index of the `(` that opens the function's parameter list, and the
+     * hash of the name a function expression binds inside itself (0 = none). */
+    uint32_t fn_params_open = UINT32_MAX;
+    uint64_t fn_params_self_h = 0;
+    /* `obj_sp` inside the body of a class that is not nested in any function (0 = none), and inside a
+     * `[...]` directly in that body (0 = none). The expression of a computed member key there runs as
+     * part of the module's top level, so an `await` in it is top-level await. */
+    uint32_t top_class_nest = 0;
+    uint32_t cls_key_nest = 0;
     pending_fn_brace = false;
+    /* `import.meta` anywhere in the statement, parameter lists included. */
+    for (uint32_t mk = ts; mk + 2U <= te; mk++) {
+      if (toks[mk].kind == BT_IDENT && !(toks[mk].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[mk], "import", 6U) &&
+          b_is_p(src, &toks[mk + 1U], '.') && toks[mk + 2U].kind == BT_IDENT && b_tok_eq(src, &toks[mk + 2U], "meta", 4U)) {
+        st->has_import_meta = true;
+        break;
+      }
+    }
     bool pending_for_paren = false;
     uint32_t for_paren_depth = 0;
     bool seen_for_of_kw = false;
@@ -2548,10 +2670,14 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     uint32_t for_lex_sp = 0;
     bool for_body_reuses_frame = false;
     bool for_single_stmt_pop = false;
-    uint32_t arrow_pre_close_stk[32];
-    uint32_t arrow_pre_sp = 0;
 
     for (uint32_t k = ts; k <= te; k++) {
+      /* A line break that ends the expression statement a concise arrow body belongs to ends the body. */
+      if (arrows.concise_sp > 0U && k > ts && (toks[k].flags & BTF_HAD_NL) &&
+          arrows.concise[arrows.concise_sp - 1U].base_nest == BND_NEST() &&
+          bnd_asi_ends_expr(src, &toks[k - 1U], &toks[k])) {
+        bnd_arrow_end_expr(&arrows, BND_NEST(), &fdepth);
+      }
       if (b_is_p(src, &toks[k], '(')) {
         if (pending_for_paren) {
           pending_for_paren = false;
@@ -2572,193 +2698,38 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           }
           if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
           obj_sp++;
-          if (in_concise_arrow) arrow_paren_depth++;
           continue;
         }
-        /* Arrow function parameter list `(...) =>`: the parameters are in scope from here on, for the
-         * default initializers of the same list (`(x, y = x) =>`, also inside nested functions) and
-         * for the body. Enter the arrow's scope frame now; the `=>` handler finds it through
-         * `arrow_pre_close_stk` and hands it to the body. */
+        /* Parameter list of a function (`function f(...) {`, announced by the `function` handler), of an
+         * arrow (`(...) =>`) or of an object or class method (`foo(a, b) {`, `[sym](a, b) {`): the
+         * parameters are in scope from here on, for the default initializers of the same list
+         * (`(x, y = x) =>`, also inside functions nested in them) and for the body. Enter the scope
+         * frame now; the list is then scanned like any expression, and the `)` (function, method) or
+         * the `=>` (arrow) finds the frame through `arrows.params` and hands it to the body. */
         {
-          uint32_t acp = find_close(src, toks, te + 1U, k, '(', ')');
-          if (acp + 1U <= te && toks[acp + 1U].kind == BT_PUNCT && toks[acp + 1U].len == 2U &&
-              src[toks[acp + 1U].start] == '=' && src[toks[acp + 1U].start + 1U] == '>') {
+          const bool is_fn_list = (fn_params_open == k);
+          fn_params_open = UINT32_MAX;
+          uint32_t pcp = find_close(src, toks, te + 1U, k, '(', ')');
+          const bool is_arrow_list = !is_fn_list && pcp + 1U <= te && toks[pcp + 1U].kind == BT_PUNCT &&
+            toks[pcp + 1U].len == 2U && src[toks[pcp + 1U].start] == '=' && src[toks[pcp + 1U].start + 1U] == '>';
+          const bool is_method_list = !is_fn_list && !is_arrow_list && pcp + 1U <= te && b_is_p(src, &toks[pcp + 1U], '{') &&
+            obj_sp > 0 && obj_sp <= 256U && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
+            k > ts && (b_is_p(src, &toks[k - 1U], ']') || toks[k - 1U].kind == BT_IDENT ||
+                       toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_NUMBER);
+          if (pcp <= te && (is_fn_list || is_arrow_list || is_method_list)) {
             if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
             bnd_local_frame_t *paf = &frames[fdepth + 1U];
             paf->count = 0;
             paf->is_fn_frame = true;
-            uint32_t pk = k + 1U;
-            while (pk < acp) {
-              if (b_is_p(src, &toks[pk], ',')) { pk++; continue; }
-              if (toks[pk].kind == BT_PUNCT && toks[pk].len == 3U && memcmp(src + toks[pk].start, "...", 3U) == 0) { pk++; continue; }
-              if (toks[pk].kind == BT_IDENT || b_is_p(src, &toks[pk], '{') || b_is_p(src, &toks[pk], '[')) {
-                uint32_t pe = bnd_collect_pat_to_frame(m, src, toks, pk, acp - 1U, paf, 0U);
-                for (uint32_t ti = pk; ti <= pe; ti++) {
-                  if (toks[ti].kind == BT_IDENT && !(toks[ti].flags & BTF_PROP_ACCESS)) {
-                    /* Mark binding identifiers so they are not rewritten as outer imports/decls. */
-                    uint64_t th = bnd_fnv1a(src + toks[ti].start, toks[ti].len);
-                    for (uint32_t fi = 0; fi < paf->count; fi++) {
-                      if (paf->names[fi] == th) { toks[ti].flags |= BTF_DECL_NAME; break; }
-                    }
-                  }
-                }
-                pk = pe + 1U;
-              } else {
-                pk++;
-              }
-              if (pk < acp && b_is_p(src, &toks[pk], '=')) pk = bnd_skip_param_default(src, toks, pk + 1U, acp);
-            }
-            if (paf->count > 0U && arrow_pre_sp < 32U) {
-              fdepth++;
-              arrow_pre_close_stk[arrow_pre_sp++] = acp;
-            }
-          }
-        }
-        /* Object or class method parameter list (`foo(a, b) {` or `[sym](a, b) {`):
-         * register parameter names in next frame so they shadow top-level names and are not renamed! */
-        if (obj_sp > 0 && obj_sp <= 256U && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
-            k > ts && (b_is_p(src, &toks[k - 1U], ']') || toks[k - 1U].kind == BT_IDENT ||
-                       toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_NUMBER)) {
-          uint32_t cp = find_close(src, toks, te + 1U, k, '(', ')');
-          if (cp + 1U <= te && b_is_p(src, &toks[cp + 1U], '{')) {
-            if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
-            {
-              bnd_local_frame_t *nf = &frames[fdepth + 1U];
-              nf->count = 0;
-              nf->is_fn_frame = true;
-              pending_fn_params = true;
-              /* Pass 1: collect all parameter bindings (so forward TDZ refs like `f(x = later, later = 4)`
-               * and computed destructuring keys `{[k]: x}` resolve against the full param scope!). (Sol R2 #3) */
-              for (int pass = 0; pass < 2; pass++) {
-                uint32_t pd = 0, bd = 0, cd = 0;
-                uint8_t dstack_stk[128];
-                uint8_t *dstack = dstack_stk;
-                uint32_t dcap = 128U, dsp = 0;
-                uint32_t comp_key_d = 0;
-                bool in_default = false;
-                uint32_t def_depth = 0;
-                #define PUSH_DSTACK(ch) do { \
-                  if (dsp >= dcap) { \
-                    uint32_t _nc = dcap * 2U; \
-                    uint8_t *_na = (dstack == dstack_stk) ? (uint8_t *)malloc(_nc) : (uint8_t *)realloc(dstack, _nc); \
-                    if (!_na) { if (dstack != dstack_stk) free(dstack); goto oom; } \
-                    if (dstack == dstack_stk) memcpy(_na, dstack_stk, dcap); \
-                    dstack = _na; dcap = _nc; \
-                  } \
-                  dstack[dsp++] = (ch); \
-                } while (0)
-                for (uint32_t pk = k + 1U; pk < cp; pk++) {
-                  uint32_t cur_d = pd + bd + cd;
-                  if (b_is_p(src, &toks[pk], '(')) { PUSH_DSTACK('('); pd++; continue; }
-                  if (b_is_p(src, &toks[pk], ')')) { if (dsp > 0) dsp--; if (pd > 0) pd--; continue; }
-                  if (b_is_p(src, &toks[pk], '[')) {
-                    if (!in_default && cd > 0 && comp_key_d == 0 && pk > k + 1U &&
-                        (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
-                      comp_key_d = 1U;
-                    } else if (comp_key_d > 0) {
-                      comp_key_d++;
-                    }
-                    PUSH_DSTACK('[');
-                    bd++;
-                    continue;
-                  }
-                  if (b_is_p(src, &toks[pk], ']')) {
-                    if (comp_key_d > 0) comp_key_d--;
-                    if (in_default && cur_d == def_depth) in_default = false;
-                    if (dsp > 0) dsp--;
-                    if (bd > 0) bd--;
-                    continue;
-                  }
-                  if (b_is_p(src, &toks[pk], '{')) {
-                  uint8_t brace_tag = b_brace_dstack_tag(src, toks, k + 1U, pk, dsp > 0 ? dstack[dsp - 1U] : 0U);
-                  PUSH_DSTACK(brace_tag);
-                  cd++;
-                  continue;
-                }
-                  if (b_is_p(src, &toks[pk], '}')) {
-                    if (in_default && cur_d == def_depth) in_default = false;
-                    if (dsp > 0) dsp--;
-                    if (cd > 0) cd--;
-                    continue;
-                  }
-                  if (!in_default && pd == 0 && comp_key_d == 0 && b_is_p(src, &toks[pk], '=')) {
-                    in_default = true;
-                    def_depth = cur_d;
-                    continue;
-                  }
-                  if (in_default && cur_d == def_depth && b_is_p(src, &toks[pk], ',')) {
-                    in_default = false;
-                    continue;
-                  }
-                  if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
-                    bool is_val_ref = (in_default || comp_key_d > 0 || pd > 0);
-                    if (pass == 0) {
-                      if (!is_val_ref) {
-                        if (cd > 0 && pk + 1U < cp && b_is_p(src, &toks[pk + 1U], ':')) continue;
-                        uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                        bnd_u64_set_add(&m->inner_and_global_names, ph);
-                        if (nf->count >= nf->cap) {
-                          uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
-                          uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
-                          if (na) { nf->names = na; nf->cap = nc; }
-                        }
-                        if (nf->count < nf->cap) nf->names[nf->count++] = ph;
-                      }
-                    } else if (is_val_ref) {
-                      uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                      bool shadowed_param = false;
-                      for (uint32_t fi = 0; fi < nf->count; fi++) {
-                        if (nf->names[fi] == rh) { shadowed_param = true; break; }
-                      }
-                      for (uint32_t f = fdepth; !shadowed_param && f > 0; f--) {
-                        for (uint32_t fi = 0; fi < frames[f].count; fi++) {
-                          if (frames[f].names[fi] == rh) { shadowed_param = true; break; }
-                        }
-                      }
-                      if (!shadowed_param) {
-                        bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
-                        if (in_obj_direct && b_is_obj_prop_or_method_key(src, toks, k + 1U, pk, cp)) {
-                          continue;
-                        }
-                        bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
-                          (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
-                          (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
-                           b_is_p(src, &toks[pk + 1U], '=')));
-                        uint32_t pflags = b_ref_prev_flags(src, toks, ts, pk);
-                        int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
-                        if (imp_i >= 0) {
-                          if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
-                                          BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                              !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) {
-                            if (dstack != dstack_stk) free(dstack);
-                            goto oom;
-                          }
-                        } else {
-                          int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
-                          if (dec_i >= 0) {
-                            if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
-                                            (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                                !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) {
-                              if (dstack != dstack_stk) free(dstack);
-                              goto oom;
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-                #undef PUSH_DSTACK
-                if (dstack != dstack_stk) free(dstack);
-              }
-            }
-            k = cp;
-            continue;
+            /* A named function expression binds its own name inside itself only. */
+            if (is_fn_list && fn_params_self_h) bnd_frame_add(m, paf, fn_params_self_h);
+            bnd_collect_params_to_frame(m, src, toks, k, pcp, paf);
+            if (!bnd_arrow_push_params(&arrows, pcp, fdepth, !is_arrow_list)) goto oom;
+            fdepth++;
           }
         }
         if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
         obj_sp++;
-        if (in_concise_arrow) arrow_paren_depth++;
         if (pending_for_paren) {
           pending_for_paren = false;
           for_paren_depth = 1U;
@@ -2768,9 +2739,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         }
       } else if (b_is_p(src, &toks[k], ')')) {
         if (obj_sp > 0) obj_sp--;
-        if (in_concise_arrow) {
-          if (arrow_paren_depth > 0) arrow_paren_depth--;
-          else { in_concise_arrow = false; if (concise_arrow_frame && fdepth > 0) { fdepth--; concise_arrow_frame = false; } }
+        bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
+        if (arrows.params_sp > 0U && arrows.params[arrows.params_sp - 1U].close_tok == k &&
+            arrows.params[arrows.params_sp - 1U].has_block_body) {
+          /* End of a function's or method's parameter list: its frame becomes the frame of the body. */
+          const uint32_t saved_fdepth = arrows.params[--arrows.params_sp].saved_fdepth;
+          if (k + 1U <= te && b_is_p(src, &toks[k + 1U], '{')) {
+            pending_fn_brace = true;
+            for_body_reuses_frame = true;
+          } else if (fdepth > saved_fdepth) {
+            fdepth = saved_fdepth;
+          }
         }
         if (for_paren_depth > 0) {
           for_paren_depth--;
@@ -2785,38 +2764,50 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           }
         }
       } else if (b_is_p(src, &toks[k], '[')) {
+        if (cls_key_nest == 0U && top_class_nest != 0U && obj_sp == top_class_nest && fn_depth == 1U) {
+          cls_key_nest = obj_sp + 1U;
+        }
         if (obj_sp < 256U) obj_stack[obj_sp] = 0U;
         obj_sp++;
       } else if (b_is_p(src, &toks[k], ']')) {
         if (obj_sp > 0) obj_sp--;
-        if (in_concise_arrow && arrow_paren_depth == 0) {
-          in_concise_arrow = false;
-          if (concise_arrow_frame && fdepth > 0) { fdepth--; concise_arrow_frame = false; }
-        }
+        if (obj_sp < cls_key_nest) cls_key_nest = 0U;
+        bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
       } else if (b_is_p(src, &toks[k], ';')) {
-        if (in_concise_arrow && arrow_paren_depth == 0) {
-          in_concise_arrow = false;
-          if (concise_arrow_frame && fdepth > 0) { fdepth--; concise_arrow_frame = false; }
-        }
+        bnd_arrow_end_expr(&arrows, BND_NEST(), &fdepth);
         if (for_single_stmt_pop && fdepth > 0) { fdepth--; for_single_stmt_pop = false; }
         if (for_paren_depth == 1U) seen_for_of_kw = true;
         pending_for_paren = false;
-      } else if (in_concise_arrow && arrow_paren_depth == 0 && b_is_p(src, &toks[k], ',')) {
-        in_concise_arrow = false;
-        if (concise_arrow_frame && fdepth > 0) { fdepth--; concise_arrow_frame = false; }
+      } else if (b_is_p(src, &toks[k], ',')) {
+        bnd_arrow_end_expr(&arrows, BND_NEST(), &fdepth);
+      } else if (b_is_p(src, &toks[k], '?')) {
+        if (arrows.concise_sp > 0U && arrows.concise[arrows.concise_sp - 1U].base_nest == BND_NEST()) {
+          arrows.concise[arrows.concise_sp - 1U].ternaries++;
+        }
+      } else if (b_is_p(src, &toks[k], ':')) {
+        bnd_arrow_colon(&arrows, BND_NEST(), &fdepth);
+      } else if (toks[k].kind == BT_TEMPLATE) {
+        /* `}...` continues a template after a substitution, `...${` opens one. */
+        if (toks[k].len > 0U && src[toks[k].start] == '}') {
+          if (tmpl_depth > 0U) tmpl_depth--;
+          bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
+        }
+        if (toks[k].len >= 2U && src[toks[k].start + toks[k].len - 2U] == '$' && src[toks[k].start + toks[k].len - 1U] == '{') {
+          tmpl_depth++;
+        }
+        continue;
       }
       if (toks[k].kind == BT_PUNCT && toks[k].len == 2U && src[toks[k].start] == '=' && src[toks[k].start + 1U] == '>') {
         bool is_blk_arrow = (k + 1U <= te && b_is_p(src, &toks[k + 1U], '{'));
-        if (arrow_pre_sp > 0U && k > ts && arrow_pre_close_stk[arrow_pre_sp - 1U] == k - 1U) {
+        if (arrows.params_sp > 0U && k > ts && arrows.params[arrows.params_sp - 1U].close_tok == k - 1U) {
           /* The parameter frame was entered at `(` and is the current frame: the body continues in it. */
-          arrow_pre_sp--;
+          const uint32_t saved_fdepth = arrows.params[--arrows.params_sp].saved_fdepth;
           if (is_blk_arrow) {
             pending_fn_brace = true;
+            pending_arrow_body = true;
             for_body_reuses_frame = true;
-          } else {
-            concise_arrow_frame = true;
-            in_concise_arrow = true;
-            arrow_paren_depth = 0;
+          } else if (!bnd_arrow_push_concise(&arrows, BND_NEST(), saved_fdepth)) {
+            goto oom;
           }
           continue;
         }
@@ -2854,14 +2845,11 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         }
         if (is_blk_arrow) {
           pending_fn_brace = true;
+          pending_arrow_body = true;
           pending_fn_params = true;
         } else {
-          if (af->count > 0U) {
-            fdepth++;
-            concise_arrow_frame = true;
-          }
-          in_concise_arrow = true;
-          arrow_paren_depth = 0;
+          if (!bnd_arrow_push_concise(&arrows, BND_NEST(), fdepth)) goto oom;
+          if (af->count > 0U) fdepth++;
         }
         continue;
       }
@@ -2873,9 +2861,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         obj_sp++;
         bool is_fn_blk = (!is_obj && (pending_fn_brace || pending_fn_params));
         pending_fn_brace = false;
-        if (fn_brace_sp < 256U) fn_brace_stack[fn_brace_sp] = is_fn_blk ? 1U : 0U;
+        /* 2 = body of a block-bodied arrow function, 1 = any other function or class body */
+        if (fn_brace_sp < 256U) fn_brace_stack[fn_brace_sp] = is_fn_blk ? ((!is_cls && pending_arrow_body) ? 2U : 1U) : 0U;
+        pending_arrow_body = false;
         fn_brace_sp++;
         if (is_fn_blk) fn_depth++;
+        if (is_cls && is_fn_blk && fn_depth == 1U && top_class_nest == 0U && arrows.concise_sp == 0U) top_class_nest = obj_sp;
         if (!is_obj) {
           if (for_body_reuses_frame) {
             for_body_reuses_frame = false;
@@ -2905,15 +2896,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (b_is_p(src, &toks[k], '}')) {
         bool was_obj = false;
         if (obj_sp > 0) { obj_sp--; if (obj_sp < 256U) was_obj = (obj_stack[obj_sp] == 1U); }
+        bool was_arrow_body = false;
         if (fn_brace_sp > 0) {
           fn_brace_sp--;
-          if (fn_brace_sp < 256U && fn_brace_stack[fn_brace_sp] && fn_depth > 0) fn_depth--;
+          if (fn_brace_sp < 256U && fn_brace_stack[fn_brace_sp]) {
+            was_arrow_body = (fn_brace_stack[fn_brace_sp] == 2U);
+            if (fn_depth > 0) fn_depth--;
+          }
         }
+        if (obj_sp < top_class_nest) top_class_nest = 0U;
+        if (obj_sp < cls_key_nest) cls_key_nest = 0U;
+        /* Concise bodies that began inside the braces end first, then the block's own frame. */
+        bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
         if (!was_obj && fdepth > 0) fdepth--;
-        if (in_concise_arrow && arrow_paren_depth == 0) {
-          in_concise_arrow = false;
-          if (concise_arrow_frame && fdepth > 0) { fdepth--; concise_arrow_frame = false; }
-        }
+        if (was_arrow_body) bnd_arrow_end_tail(&arrows, BND_NEST(), &fdepth);
         continue;
       }
 
@@ -2993,10 +2989,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         continue;
       }
 
-      /* Top-level `await` detection (outside functions, arrows, and class bodies) */
-      if (fn_depth == 0 && !in_concise_arrow && b_tok_eq(src, &toks[k], "await", 5U)) {
-        bool is_obj_key = (k + 1U <= te && b_is_p(src, &toks[k + 1U], ':'));
-        if (!is_obj_key) m->has_tla = true;
+      /* Top-level `await`: outside every function, arrow and class body (but inside a computed member
+       * key of a top-level class). `await` is a reserved word in a module, so there it is the operator
+       * unless it names a property: after `.` (skipped above) or as a key or method name of an object
+       * literal. No parameter list may await (outside the functions nested in it), so inside one the
+       * word can only be such a name. */
+      if (b_tok_eq(src, &toks[k], "await", 5U) && arrows.concise_sp == 0U && arrows.params_sp == 0U &&
+          (fn_depth == 0U || (fn_depth == 1U && cls_key_nest != 0U))) {
+        bool is_obj_key = (k + 1U <= te && b_is_p(src, &toks[k + 1U], ':')) ||
+                          (obj_sp > 0 && obj_sp <= 256U && obj_stack[obj_sp - 1U] == 1U &&
+                           b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U));
+        if (!is_obj_key) {
+          m->has_tla = true;
+          st->has_tla = true;
+        }
       }
 
       /* Dynamic `import('...')` */
@@ -3052,140 +3058,11 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           }
           j++;
         }
-        if (j <= te && b_is_p(src, &toks[j], '(')) {
-          uint32_t cp = find_close(src, toks, te + 1U, j, '(', ')');
-          if (cp <= te) {
-            if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
-            /* Pre-register params (+ named function expression self-name) in next frame (entered at `{`) */
-            bnd_local_frame_t *nf = &frames[fdepth + 1U];
-            nf->count = 0;
-            nf->is_fn_frame = true;
-            pending_fn_params = true;
-            if (fn_expr_name_h) bnd_frame_add(m, nf, fn_expr_name_h);
-            for (int pass = 0; pass < 2; pass++) {
-              uint32_t pd = 0, bd = 0, cd = 0;
-              uint8_t dstack_stk[128];
-              uint8_t *dstack = dstack_stk;
-              uint32_t dcap = 128U, dsp = 0;
-              uint32_t comp_key_d = 0;
-              bool in_default = false;
-              uint32_t def_depth = 0;
-              #define PUSH_DSTACK2(ch) do { \
-                if (dsp >= dcap) { \
-                  uint32_t _nc = dcap * 2U; \
-                  uint8_t *_na = (dstack == dstack_stk) ? (uint8_t *)malloc(_nc) : (uint8_t *)realloc(dstack, _nc); \
-                  if (!_na) { if (dstack != dstack_stk) free(dstack); goto oom; } \
-                  if (dstack == dstack_stk) memcpy(_na, dstack_stk, dcap); \
-                  dstack = _na; dcap = _nc; \
-                } \
-                dstack[dsp++] = (ch); \
-              } while (0)
-              for (uint32_t pk = j + 1U; pk < cp; pk++) {
-                uint32_t cur_d = pd + bd + cd;
-                if (b_is_p(src, &toks[pk], '(')) { PUSH_DSTACK2('('); pd++; continue; }
-                if (b_is_p(src, &toks[pk], ')')) { if (dsp > 0) dsp--; if (pd > 0) pd--; continue; }
-                if (b_is_p(src, &toks[pk], '[')) {
-                  if (!in_default && cd > 0 && comp_key_d == 0 && pk > j + 1U &&
-                      (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ','))) {
-                    comp_key_d = 1U;
-                  } else if (comp_key_d > 0) {
-                    comp_key_d++;
-                  }
-                  PUSH_DSTACK2('[');
-                  bd++;
-                  continue;
-                }
-                if (b_is_p(src, &toks[pk], ']')) {
-                  if (comp_key_d > 0) comp_key_d--;
-                  if (in_default && cur_d == def_depth) in_default = false;
-                  if (dsp > 0) dsp--;
-                  if (bd > 0) bd--;
-                  continue;
-                }
-                if (b_is_p(src, &toks[pk], '{')) {
-                  uint8_t brace_tag = b_brace_dstack_tag(src, toks, j + 1U, pk, dsp > 0 ? dstack[dsp - 1U] : 0U);
-                  PUSH_DSTACK2(brace_tag);
-                  cd++;
-                  continue;
-                }
-                if (b_is_p(src, &toks[pk], '}')) {
-                  if (in_default && cur_d == def_depth) in_default = false;
-                  if (dsp > 0) dsp--;
-                  if (cd > 0) cd--;
-                  continue;
-                }
-                if (!in_default && pd == 0 && comp_key_d == 0 && b_is_p(src, &toks[pk], '=')) {
-                  in_default = true;
-                  def_depth = cur_d;
-                  continue;
-                }
-                if (in_default && cur_d == def_depth && b_is_p(src, &toks[pk], ',')) {
-                  in_default = false;
-                  continue;
-                }
-                if (toks[pk].kind == BT_IDENT && !(toks[pk].flags & BTF_PROP_ACCESS)) {
-                  bool is_val_ref = (in_default || comp_key_d > 0 || pd > 0);
-                  if (pass == 0) {
-                    if (!is_val_ref) {
-                      if (cd > 0 && pk + 1U < cp && b_is_p(src, &toks[pk + 1U], ':')) continue;
-                      uint64_t ph = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                      bnd_u64_set_add(&m->inner_and_global_names, ph);
-                      if (nf->count >= nf->cap) {
-                        uint32_t nc = nf->cap ? nf->cap * 2U : 8U;
-                        uint64_t *na = (uint64_t *)realloc(nf->names, (size_t)nc * sizeof(uint64_t));
-                        if (na) { nf->names = na; nf->cap = nc; }
-                      }
-                      if (nf->count < nf->cap) nf->names[nf->count++] = ph;
-                    }
-                  } else if (is_val_ref) {
-                    uint64_t rh = bnd_fnv1a(src + toks[pk].start, toks[pk].len);
-                    bool shadowed_param = false;
-                    for (uint32_t fi = 0; fi < nf->count; fi++) {
-                      if (nf->names[fi] == rh) { shadowed_param = true; break; }
-                    }
-                    for (uint32_t f = fdepth; !shadowed_param && f > 0; f--) {
-                      for (uint32_t fi = 0; fi < frames[f].count; fi++) {
-                        if (frames[f].names[fi] == rh) { shadowed_param = true; break; }
-                      }
-                    }
-                    if (!shadowed_param) {
-                      bool in_obj_direct = (dsp > 0 && dstack[dsp - 1U] == '{');
-                      if (in_obj_direct && b_is_obj_prop_or_method_key(src, toks, j + 1U, pk, cp)) {
-                        continue;
-                      }
-                      bool is_sh = (in_default && in_obj_direct && pk > 0 && pk + 1U < cp &&
-                        (b_is_p(src, &toks[pk - 1U], '{') || b_is_p(src, &toks[pk - 1U], ',')) &&
-                        (b_is_p(src, &toks[pk + 1U], ',') || b_is_p(src, &toks[pk + 1U], '}') ||
-                         b_is_p(src, &toks[pk + 1U], '=')));
-                      uint32_t pflags = b_ref_prev_flags(src, toks, ts, pk);
-                      int32_t imp_i = find_import_by_local_h(m, &imp_ht, src, toks[pk].start, toks[pk].len, rh);
-                      if (imp_i >= 0) {
-                        if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)imp_i,
-                                        BND_REF_IS_IMPORT | (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                            !stmt_add_ref_import(st, (uint32_t)imp_i, imp_gen, cur_gen)) {
-                          if (dstack != dstack_stk) free(dstack);
-                          goto oom;
-                        }
-                      } else {
-                        int32_t dec_i = find_decl_by_name_h(m, &decl_ht, src, toks[pk].start, toks[pk].len, rh);
-                        if (dec_i >= 0) {
-                          if (mod_add_ref(m, toks[pk].start, toks[pk].len, stmt_idx, (uint32_t)dec_i,
-                                          (is_sh ? BND_REF_SHORTHAND : 0U) | pflags) < 0 ||
-                              !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) {
-                            if (dstack != dstack_stk) free(dstack);
-                            goto oom;
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-              #undef PUSH_DSTACK2
-              if (dstack != dstack_stk) free(dstack);
-            }
-          }
-          if (cp <= te) k = cp;
+        if (j <= te && b_is_p(src, &toks[j], '(') && find_close(src, toks, te + 1U, j, '(', ')') <= te) {
+          /* The `(` handler enters the parameter scope (with the self-name of a function expression). */
+          fn_params_open = j;
+          fn_params_self_h = fn_expr_name_h;
+          k = j - 1U;
         }
         continue;
       }
@@ -3337,6 +3214,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       /* Unbound global identifier: record so scope hoisting never collides with it */
       bnd_u64_set_add(&m->inner_and_global_names, ih);
     }
+    #undef BND_NEST
     fdepth = 0;
     obj_sp = 0;
     fn_brace_sp = 0;
@@ -3360,6 +3238,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   free(imp_ht.slots);
   for (uint32_t f = 0; f < fcap; f++) free(frames[f].names);
   free(frames);
+  free(arrows.params);
+  free(arrows.concise);
   free(spans);
   free(toks);
   return true;
@@ -3371,6 +3251,8 @@ oom:
   free(imp_ht.slots);
   for (uint32_t f = 0; f < fcap; f++) free(frames[f].names);
   free(frames);
+  free(arrows.params);
+  free(arrows.concise);
   free(spans);
   free(toks);
   m->parse_failed = true;

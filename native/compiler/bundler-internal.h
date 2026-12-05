@@ -250,6 +250,8 @@ typedef struct {
   bool is_anon_default_fn; /* `export default function() {}` -> hoistable named function */
   bool is_external_import; /* `import ... from 'external'` -> keep in output */
   bool is_live;            /* marked by Tree Shaking (Stage 3) */
+  bool has_tla;            /* contains top-level `await` (lexical scan of an ES module) */
+  bool has_import_meta;    /* contains `import.meta` */
   /* Indices of top-level identifiers referenced by this statement (for DCE propagation): */
   uint32_t *ref_decls;     /* local decl indices referenced */
   uint32_t ref_decl_count;

@@ -38,7 +38,11 @@ void tmt_bnd_result_free(tmt_bnd_result_t *res) {
   }
   free(res->chunks);
   free(res->error_message);
-  free(res->format_suspect);
+  for (uint32_t i = 0; i < res->format_suspect_count; i++) {
+    free(res->format_suspects[i].message);
+    free(res->format_suspects[i].code);
+  }
+  free(res->format_suspects);
   memset(res, 0, sizeof(*res));
 }
 
@@ -7797,6 +7801,123 @@ static const char *ESM_NS_HELPER =
   "  return n;\n"
   "};\n";
 
+/* True when the module is certainly an ES module: it has module syntax, a module file extension, or its
+ * package says so. A file without any of these that is not CommonJS either is merely treated as one. */
+static bool bnd_mod_is_known_esm(const bnd_mod_t *m) {
+  if (m->has_esm || m->import_count > 0U || m->export_count > 0U) return true;
+  for (uint32_t r = 0; r < m->req_count; r++) {
+    if (m->reqs[r].kind == BND_REQ_IMPORT || m->reqs[r].kind == BND_REQ_REEXPORT) return true;
+  }
+  if (m->path) {
+    size_t plen = strlen(m->path);
+    if (plen >= 4U && (strcmp(m->path + plen - 4U, ".mjs") == 0 || strcmp(m->path + plen - 4U, ".mts") == 0)) return true;
+  }
+  return false;
+}
+
+static bool bnd_add_format_suspect(tmt_bnd_result_t *out, uint32_t *cap, tmt_bnd_suspect_kind_t kind,
+                                   const bnd_mod_t *m, const bnd_stmt_t *st, const char *fmt_name) {
+  if (out->format_suspect_count >= *cap) {
+    if (*cap > (UINT32_MAX >> 1) / (uint32_t)sizeof(tmt_bnd_format_suspect_t)) return false;
+    uint32_t nc = *cap ? *cap * 2U : 4U;
+    tmt_bnd_format_suspect_t *na =
+      (tmt_bnd_format_suspect_t *)realloc(out->format_suspects, (size_t)nc * sizeof(tmt_bnd_format_suspect_t));
+    if (!na) return false;
+    out->format_suspects = na;
+    *cap = nc;
+  }
+  /* The statement as a script could hold it: without `export`, and for `export default` the expression alone. */
+  uint32_t cs = st->start, ce = st->end;
+  bool is_expression = false;
+  if (ce > m->js_len) ce = m->js_len;
+  if (cs > ce) cs = ce;
+  if (st->kind == BND_STMT_EXPORT_DEFAULT && st->default_expr_start > cs && st->default_expr_start <= ce) {
+    cs = st->default_expr_start;
+    is_expression = true;
+    while (ce > cs && m->js[ce - 1U] == ';') ce--;
+  } else if (st->kind == BND_STMT_EXPORT_DECL && st->strip_prefix_end > cs && st->strip_prefix_end <= ce) {
+    cs = st->strip_prefix_end;
+  }
+  const char *what = kind == TMT_BND_SUSPECT_TLA ? "Top-level await" : "import.meta";
+  const char *mpath = m->path ? m->path : "<unknown>";
+  size_t need = strlen(what) + strlen(mpath) + strlen(fmt_name) + 64U;
+  char *msg = (char *)malloc(need);
+  char *code = (char *)malloc((size_t)(ce - cs) + 1U);
+  if (!msg || !code) {
+    free(msg);
+    free(code);
+    return false;
+  }
+  snprintf(msg, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
+  if (ce > cs) memcpy(code, m->js + cs, (size_t)(ce - cs));
+  code[ce - cs] = '\0';
+  tmt_bnd_format_suspect_t *fs = &out->format_suspects[out->format_suspect_count++];
+  fs->kind = kind;
+  fs->message = msg;
+  fs->code = code;
+  fs->code_len = (size_t)(ce - cs);
+  fs->is_expression = is_expression;
+  fs->is_esm = bnd_mod_is_known_esm(m);
+  return true;
+}
+
+/* `cjs` and `iife` output wraps modules in a plain function. `import.meta` cannot be expressed there, and
+ * top-level `await` only works in a module that is loaded lazily through `import()` alone (its wrapper is
+ * async). Runs after tree shaking, so that only statements that reach the output are reported: one
+ * suspect per statement and construct, for the caller to confirm. Returns false when out of memory. */
+static bool bnd_collect_format_suspects(const bnd_graph_t *g, const tmt_bnd_options_t *opts,
+                                        const uint32_t *entry_mods, tmt_bnd_result_t *out) {
+  if (g->mod_count == 0U) return true;
+  bool any = false;
+  for (uint32_t mid = 0; mid < g->mod_count && !any; mid++) {
+    const bnd_mod_t *fm = &g->mods[mid];
+    any = !fm->is_cjs && (fm->has_tla || fm->has_import_meta);
+  }
+  if (!any) return true;
+  /* Modules that an entry reaches through static imports alone run synchronously. */
+  uint8_t *static_seen = (uint8_t *)calloc(g->mod_count, 1U);
+  uint32_t *static_queue = (uint32_t *)malloc((size_t)g->mod_count * sizeof(uint32_t));
+  if (!static_seen || !static_queue) {
+    free(static_seen);
+    free(static_queue);
+    return false;
+  }
+  uint32_t qh = 0, qt = 0;
+  for (uint32_t ei = 0; ei < opts->entry_count; ei++) {
+    if (entry_mods[ei] < g->mod_count && !static_seen[entry_mods[ei]]) {
+      static_seen[entry_mods[ei]] = 1U;
+      static_queue[qt++] = entry_mods[ei];
+    }
+  }
+  while (qh < qt) {
+    const bnd_mod_t *sm = &g->mods[static_queue[qh++]];
+    for (uint32_t r = 0; r < sm->req_count; r++) {
+      const bnd_req_t *rq = &sm->reqs[r];
+      if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
+      if ((uint32_t)rq->target_mod < g->mod_count && !static_seen[rq->target_mod]) {
+        static_seen[rq->target_mod] = 1U;
+        static_queue[qt++] = (uint32_t)rq->target_mod;
+      }
+    }
+  }
+  const char *fmt_name = opts->format == TMT_BND_FMT_CJS ? "cjs" : "iife";
+  uint32_t cap = out->format_suspect_count;
+  bool ok = true;
+  for (uint32_t mid = 0; mid < g->mod_count && ok; mid++) {
+    const bnd_mod_t *fm = &g->mods[mid];
+    if (fm->is_cjs || !fm->js || !(fm->has_tla || fm->has_import_meta)) continue;
+    for (uint32_t s = 0; s < fm->stmt_count && ok; s++) {
+      const bnd_stmt_t *st = &fm->stmts[s];
+      if (!st->is_live) continue;
+      if (st->has_import_meta) ok = bnd_add_format_suspect(out, &cap, TMT_BND_SUSPECT_IMPORT_META, fm, st, fmt_name);
+      if (ok && st->has_tla && static_seen[mid]) ok = bnd_add_format_suspect(out, &cap, TMT_BND_SUSPECT_TLA, fm, st, fmt_name);
+    }
+  }
+  free(static_seen);
+  free(static_queue);
+  return ok;
+}
+
 bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   tmt_bnd_result_init(out);
   if (!opts || opts->entry_count == 0) {
@@ -8061,64 +8182,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   /* Resolve each module's sideEffects from its nearest package.json, stopping at the package boundary (Sol R4 #5) */
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {
     g.mods[mid].side_effects = resolver_check_side_effects(&g.resolver, g.mods[mid].path);
-  }
-  /* `cjs` and `iife` output wraps modules in a plain function. `import.meta` cannot be expressed there,
-   * and top-level `await` only works in a module that is loaded lazily through `import()` (its wrapper
-   * is async). `has_tla` / `has_import_meta` come from a lexical scan and can be wrong in both
-   * directions, so this only records a suspicion: the caller parses the emitted code and fails the
-   * build with this message when it does not parse. */
-  if (opts->format != TMT_BND_FMT_ESM && g.mod_count > 0U) {
-    uint8_t *static_seen = (uint8_t *)calloc(g.mod_count, 1U);
-    uint32_t *static_queue = (uint32_t *)malloc((size_t)g.mod_count * sizeof(uint32_t));
-    if (!static_seen || !static_queue) {
-      free(static_seen); free(static_queue);
-      out->error_message = bnd_strdup("Out of memory checking output format support");
-      free(entry_mods);
-      graph_free(&g);
-      return false;
-    }
-    uint32_t qh = 0, qt = 0;
-    for (uint32_t ei = 0; ei < opts->entry_count; ei++) {
-      if (entry_mods[ei] < g.mod_count && !static_seen[entry_mods[ei]]) {
-        static_seen[entry_mods[ei]] = 1U;
-        static_queue[qt++] = entry_mods[ei];
-      }
-    }
-    while (qh < qt) {
-      const bnd_mod_t *sm = &g.mods[static_queue[qh++]];
-      for (uint32_t r = 0; r < sm->req_count; r++) {
-        const bnd_req_t *rq = &sm->reqs[r];
-        if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->target_mod < 0) continue;
-        if ((uint32_t)rq->target_mod < g.mod_count && !static_seen[rq->target_mod]) {
-          static_seen[rq->target_mod] = 1U;
-          static_queue[qt++] = (uint32_t)rq->target_mod;
-        }
-      }
-    }
-    const bnd_mod_t *bad = NULL;
-    const char *what = NULL;
-    for (uint32_t mid = 0; mid < g.mod_count && !bad; mid++) {
-      const bnd_mod_t *fm = &g.mods[mid];
-      if (fm->is_cjs) continue;
-      if (fm->has_tla && static_seen[mid]) { bad = fm; what = "Top-level await"; }
-      else if (fm->has_import_meta) { bad = fm; what = "import.meta"; }
-    }
-    free(static_seen); free(static_queue);
-    if (bad) {
-      const char *fmt_name = opts->format == TMT_BND_FMT_CJS ? "cjs" : "iife";
-      const char *mpath = bad->path ? bad->path : "<unknown>";
-      size_t need = strlen(what) + strlen(mpath) + strlen(fmt_name) + 64U;
-      char *msg = (char *)malloc(need);
-      if (!msg) {
-        out->error_message = bnd_strdup("Out of memory");
-        free(entry_mods);
-        graph_free(&g);
-        return false;
-      }
-      snprintf(msg, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
-      free(out->format_suspect);
-      out->format_suspect = msg;
-    }
   }
   if (!bnd_precompute_internal_cjs_star(&g)) {
     out->error_message = bnd_strdup("Out of memory scanning internal CJS star re-exports");
@@ -8632,6 +8695,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   /* Stage 3: O(V+E) Tree Shaking */
   if (!run_tree_shaking(&g, entry_mods, opts->entry_count, (opts->flags & TMT_BND_OPT_TREESHAKE) != 0)) {
     out->error_message = bnd_strdup("Out of memory during tree shaking");
+    free(entry_mods);
+    ext_exp_cache_free(&ext_cache); graph_free(&g);
+    return false;
+  }
+  if (opts->format != TMT_BND_FMT_ESM && !bnd_collect_format_suspects(&g, opts, entry_mods, out)) {
+    out->error_message = bnd_strdup("Out of memory checking output format support");
     free(entry_mods);
     ext_exp_cache_free(&ext_cache); graph_free(&g);
     return false;

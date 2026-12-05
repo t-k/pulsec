@@ -70,14 +70,29 @@ typedef struct {
   uint32_t export_count;
 } tmt_bnd_chunk_t;
 
+/* A statement of a `cjs`/`iife` build that reaches the output and, by the bundler's lexical scan, uses
+ * syntax that output cannot express: top-level `await` or `import.meta`. The caller has a JavaScript
+ * parser at hand and confirms the finding on `code` before it fails the build with `message`. */
+typedef enum {
+  TMT_BND_SUSPECT_TLA = 1,
+  TMT_BND_SUSPECT_IMPORT_META = 2,
+} tmt_bnd_suspect_kind_t;
+
+typedef struct {
+  tmt_bnd_suspect_kind_t kind;
+  char *message;        /* the build error, naming the construct, the module and the format */
+  char *code;           /* source of the statement without `export` / `export default` (not NUL-terminated text: use code_len) */
+  size_t code_len;
+  bool is_expression;   /* `code` is the expression of an `export default` */
+  bool is_esm;          /* the module is known to be an ES module (not merely not CommonJS) */
+} tmt_bnd_format_suspect_t;
+
 typedef struct {
   tmt_bnd_chunk_t *chunks;
   uint32_t chunk_count;
   char *error_message; /* non-NULL on error */
-  /* Non-NULL when a module of a `cjs`/`iife` build looks like it uses top-level `await` or `import.meta`,
-   * which that output cannot express. The detection is lexical, so the caller confirms it by parsing the
-   * emitted code and reports this message only when the code really does not parse. */
-  char *format_suspect;
+  tmt_bnd_format_suspect_t *format_suspects; /* in module and statement order */
+  uint32_t format_suspect_count;
   uint32_t total_modules;
   uint32_t live_modules;
 } tmt_bnd_result_t;

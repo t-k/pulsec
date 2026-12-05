@@ -3108,9 +3108,26 @@ static napi_value bundle_native_export(napi_env env, napi_callback_info info) {
   napi_set_named_property(env, out_obj, "totalModules", nv);
   napi_create_uint32(env, bres.live_modules, &nv);
   napi_set_named_property(env, out_obj, "liveModules", nv);
-  if (bres.format_suspect) {
-    napi_create_string_utf8(env, bres.format_suspect, NAPI_AUTO_LENGTH, &nv);
-    napi_set_named_property(env, out_obj, "formatSuspect", nv);
+  if (bres.format_suspect_count > 0U) {
+    napi_value suspects_arr;
+    napi_create_array_with_length(env, bres.format_suspect_count, &suspects_arr);
+    for (uint32_t i = 0; i < bres.format_suspect_count; i++) {
+      const tmt_bnd_format_suspect_t *fs = &bres.format_suspects[i];
+      napi_value sobj;
+      napi_create_object(env, &sobj);
+      napi_create_string_utf8(env, fs->kind == TMT_BND_SUSPECT_TLA ? "tla" : "import.meta", NAPI_AUTO_LENGTH, &nv);
+      napi_set_named_property(env, sobj, "kind", nv);
+      napi_create_string_utf8(env, fs->message ? fs->message : "", NAPI_AUTO_LENGTH, &nv);
+      napi_set_named_property(env, sobj, "message", nv);
+      napi_create_string_utf8(env, fs->code ? fs->code : "", fs->code ? fs->code_len : 0U, &nv);
+      napi_set_named_property(env, sobj, "code", nv);
+      napi_get_boolean(env, fs->is_expression, &nv);
+      napi_set_named_property(env, sobj, "isExpression", nv);
+      napi_get_boolean(env, fs->is_esm, &nv);
+      napi_set_named_property(env, sobj, "isEsm", nv);
+      napi_set_element(env, suspects_arr, i, sobj);
+    }
+    napi_set_named_property(env, out_obj, "formatSuspects", suspects_arr);
   }
 
   tmt_bnd_result_free(&bres);
