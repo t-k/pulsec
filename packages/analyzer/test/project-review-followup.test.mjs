@@ -580,6 +580,39 @@ const JS_MODULES = [
   ['var type; type = {m() { g(); }} / x0\nexport const z = 1;'],
   ['var async = 1, of = 2; async\nof / 2; export const z = 1;'],
   ['export const a = 1 ? 0 : () => {}\n? 1 : 0\nvar u = f();'],
+  // Found by the adversarial pass: a directive ended by a line break, and a postfix update before `/`.
+  ['"s"\nf(); export const w = 1;'],
+  ["'s' /*\n*/ f(); export const w = 1;"],
+  ['"use strict"\n!f(); export const w = 1;'],
+  ['export const w = 1;\n"s"\n\nf()'],
+  ['"use strict"\nexport const w = 1;', true],
+  ['if (x0) { sink++ / /[/*]/.test(f()) } export const w = 1;'],
+  ['function q() { sink-- / /[/*]/ } export const w = f();'],
+  ['export function q() { sink++ / /[/*]/; } export const w = 1;', true],
+  // A function expression's `}` ends an operand inside a skipped body as well.
+  ['export function q() { return function () { g(); } / 1 ? 1 : 0; } export const w = f();'],
+  ['export function q() { return function* r(a) { g(); } / {} ? 1 : 0; } export const w = f();'],
+  ['export function q() { x0.k = [function () {} / 2]; } export const w = f();'],
+  ['export function q() { if (x0) { g(); } /[/*]/.test(1); function r() {} /[/*]/.test(1); } export const w = f();'],
+  ['export function q() { return typeof function () {} / 2; } export const w = f();'],
+  ['export function q() { return 1, //c\nfunction () { g(); }\n/ 2; }\nexport const w = f();'],
+  ['export function q() { return x0 === { m() { return x0 >> {} / 2; } }; } export const w = f();'],
+  ['export function q() { return x0 > {} / /[/*]/.test(1); } export const w = f();'],
+  ['export function q() { return `${x0}`, //c\nfunction () { g(); }\n/ 2; }\nexport const w = f();'],
+  ['export const a = () => /[/*]/\n.5, x0.m;'],
+  ['export const a = x0\n.5, f();'],
+  ['if (x0) { ({of: function () { g(); } / import(DEP)}); } export const w = 1;'],
+  ['if (x0) { ({k: x0 ? 1 : function () {} / 2}); } export const w = f();'],
+  ['switch (1) { default: function r() {}\n/[/*]/.test(f()); } export const w = 1;'],
+  ['export function q() { switch (x0) { case 1: function r() {}\n/[/*]/.test(1); } } export const w = f();'],
+  ['export default class {}\n/[/*]/.test(f()); export const w = 1;'],
+  ['export default function () {}\n/[/*]/.test(f()); export const w = 1;'],
+  // Unicode line terminators before a keyword are no part of a name.
+  [`export function q() { return x0${LS}instanceof /}/g; } export const w = f();`],
+  [`export function q() { return x0${LS}in /[/*]/; } export const w = f();`],
+  [`export function q() { if (x0) {} else${LS}{ } /[/*]/.test(1); } export const w = f();`],
+  [`if${LS}(x0) /[/*]/.test(f()); export const w = 1;`],
+  [`export function q() { if${LS}(x0) /[/*]/.test(1); } export const w = f();`],
   ['export const a = x0\n? {} : {} /*c*/ /\n/[/*]/\nexport const z = f();'],
   ['var abstract = 1; abstract\nimport(DEP) >= (function (a = () => 1) {}\n/ {}, 1) /*\n*/export const z = f();'],
 ];
@@ -704,6 +737,8 @@ const PATTERN_MODULES = [
   ['for (var [a = import(DEP)] of [[]]) {}'],
   ['for (let { a = f() } = {}; false;) {}'],
   ['for (const { [f()]: a } in { k: 1 }) {}'],
+  [`export const { [x0 >${LS}/}/g]: a, z } = {};`],
+  [`export const { a = x0 >${LS}/}/g, z = f() } = {};`],
 ];
 
 test('computed keys and defaults in binding patterns agree with Node.js', async () => {
@@ -778,6 +813,17 @@ test('round 3 review: type arguments, long type spans and negative literal types
   assert.equal(analyzeModule('export const a = f<typeof import("x")>();').dynamicImports.length +
     analyzeModule('export const a = f<typeof import("x")>();').imports.length, 1);
   assert.notEqual(status('export const a = f<typeof import("x")>();'), 'pure');
+  // A body after a TypeScript return type or heritage clause that ends in `>` is a block.
+  for (const source of [
+    'export function q(): Map<A, Set<B>> { return x; }\n/[/*]/.test(f()); export const w = 1;',
+    'export function q() { function r(): ns.Foo<A>[] { return x; }\n/[/*]/.test(1); } export const w = f();',
+    'export function q() { function r(): Foo<A> { return x; }\n/[/*]/.test(1); } export const w = f();',
+    'export class C extends Base<A> implements I<B> { m(): Foo<T> { g(); } }\n/[/*]/.test(f()); export const w = 1;',
+    'export function q() { class D extends Base<A> { } /[/*]/.test(1); } export const w = f();',
+  ]) {
+    assert.ok(names(source).includes('w'), source);
+    assert.notEqual(status(source), 'pure', source);
+  }
   // Line breaks after TypeScript-only operand ends.
   for (const source of [
     'let a: () => void\nf();', 'export let a: void\nf();', 'export const a = (): void => {}\nf();',

@@ -154,6 +154,29 @@ static inline bool an_is_id_cont(uint8_t c) {
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
 
+/* Byte length of the white space character (ASCII, NBSP, U+2028/U+2029, other Unicode spaces) that
+ * ends just before `p`, or 0. */
+static inline uint32_t an_ws_len_back(const uint8_t *src, uint32_t p) {
+  if (p == 0) return 0;
+  if (an_is_ws(src[p - 1U])) return 1U;
+  if (src[p - 1U] < 0x80U) return 0;
+  if (p >= 2U && an_utf8_ws_len(src, p - 2U, p) == 2U) return 2U;
+  if (p >= 3U && an_utf8_ws_len(src, p - 3U, p) == 3U) return 3U;
+  return 0;
+}
+
+/* Skips white space backward from `p`, Unicode white space included. */
+static inline uint32_t an_skip_ws_back(const uint8_t *src, uint32_t p) {
+  uint32_t n;
+  while ((n = an_ws_len_back(src, p)) > 0) p -= n;
+  return p;
+}
+
+/* True when the byte before `p` belongs to an identifier: not the last byte of Unicode white space. */
+static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
+  return p > 0 && an_is_id_cont(src[p - 1U]) && an_ws_len_back(src, p) == 0;
+}
+
 /*
  * Fast 16-byte SIMD body scanner (requires 17 readable bytes at `p`):
  * Stops at single-byte structural/lexical sentinels:
@@ -329,6 +352,10 @@ typedef struct {
   uint32_t untracked_arrow_block_depth; /* brace depth inside the block of a nested arrow function */
   uint32_t arrow_block_end;     /* offset after the `}` of the last arrow block closed in an initializer */
   uint32_t postfix_update_end;  /* offset after the last postfix `++` / `--` in an initializer */
+  /* The last line comment the main loop skipped: where `//` starts and where its text ends (the
+   * offset of the line terminator), so that a backward scan can step over it. */
+  uint32_t line_comment_start;
+  uint32_t line_comment_text_end;
   /* Nesting (braces + brackets + parentheses) of the default value of a binding pattern element
    * being scanned, 0 outside one. Inside it `=` is an assignment and `...` a spread. */
   uint32_t pattern_default_nesting;
@@ -910,7 +937,9 @@ static bool an_continues_expression(const an_ctx_t *c, uint32_t q) {
   uint8_t b = c->src[q];
   uint8_t n = (q + 1U < c->len) ? c->src[q + 1U] : 0;
   switch (b) {
-    case '.': case ',': case '(': case '[': case '`': case '*': case '/': case '%':
+    case '.':
+      return !(n >= '0' && n <= '9'); /* `.5` is a number, which no operand is followed by */
+    case ',': case '(': case '[': case '`': case '*': case '/': case '%':
     case '=': case '<': case '>': case '&': case '|': case '^': case '?': case ':':
       return true;
     case '+': case '-':
@@ -1378,10 +1407,10 @@ static uint32_t an_after_paren_group(an_ctx_t *c) {
 
 /* True when the token that ends just before `end` (white space aside) is the word `word`. */
 static bool an_word_before(const an_ctx_t *c, uint32_t end, const char *word, uint32_t word_len) {
-  while (end > 0 && an_is_ws(c->src[end - 1U])) end--;
+  end = an_skip_ws_back(c->src, end);
   if (end < word_len || memcmp(c->src + end - word_len, word, word_len) != 0) return false;
   uint32_t start = end - word_len;
-  return start == 0 || (!an_is_id_cont(c->src[start - 1U]) && c->src[start - 1U] != '.');
+  return start == 0 || (!an_id_byte_before(c->src, start) && c->src[start - 1U] != '.');
 }
 
 /* True for the `=` of an assignment operator (`=`, `+=`, `>>=`, `??=`, ...) at `p`, as opposed to
@@ -1838,6 +1867,15 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
   while (c->pos < c->len) {
     uint8_t b = c->src[c->pos];
     if (an_is_ws(b)) { c->pos++; continue; }
+    if (b >= 0x80U) {
+      /* Unicode white space and U+2028/U+2029 separate tokens; they are no identifier. */
+      uint32_t wlen = an_utf8_ws_len(c->src, c->pos, c->len);
+      if (wlen > 0) {
+        c->non_ascii = true;
+        c->pos += wlen;
+        continue;
+      }
+    }
     if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') { an_skip_line_comment(c); continue; }
     if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') { an_skip_block_comment(c); continue; }
     if (depth == 0 && (b == stop1 || b == stop2 || b == ';')) return;
@@ -2845,28 +2883,36 @@ static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an
 /* Update prev_tok from the last non-whitespace token inside [start, end). */
 static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint32_t end) {
   uint32_t p = end;
-  while (p > start && an_is_ws(ctx->src[p - 1U])) p--;
+  for (uint32_t n; p > start && (n = an_ws_len_back(ctx->src, p)) > 0 && p - n >= start;) p -= n;
   if (p == start) return;
   uint8_t last = ctx->src[p - 1U];
   if (last == '.') {
     ctx->prev_tok = PREV_DOT;
   } else if (last == ')' || last == ']') {
     ctx->prev_tok = PREV_EXPR_END;
+  } else if ((last == '+' || last == '-') && p >= 2U && ctx->src[p - 2U] == last &&
+             !(p >= 3U && ctx->src[p - 3U] == last)) {
+    /* `x++` / `x--`: a postfix update after an operand is an operand, and a `/` after it divides.
+     * A prefix one is followed by an operand before any `/`, so reading it as an operand is harmless. */
+    uint32_t q = p - 2U;
+    while (q > 0 && (ctx->src[q - 1U] == ' ' || ctx->src[q - 1U] == '\t')) q--;
+    ctx->prev_tok = (q > 0 && (an_id_byte_before(ctx->src, q) || ctx->src[q - 1U] == ')' || ctx->src[q - 1U] == ']'))
+                      ? PREV_EXPR_END : PREV_OTHER;
   } else if (an_is_id_cont(last)) {
     /* Look back across the identifier to detect keywords like `throw`, `return`, `yield`, `await`. */
     uint32_t id_end = p;
     uint32_t id_start = p;
-    while (id_start > 0 && an_is_id_cont(ctx->src[id_start - 1U])) id_start--;
+    while (an_id_byte_before(ctx->src, id_start)) id_start--;
     uint32_t id_len = id_end - id_start;
     if (id_len <= 10U) {
       /* Check if preceded by '.' (member access like `obj.return` is PREV_EXPR_END, not keyword). */
       uint32_t q = id_start;
-      while (q > 0 && an_is_ws(ctx->src[q - 1U])) q--;
+      q = an_skip_ws_back(ctx->src, q);
       if (q > 0 && ctx->src[q - 1U] == '.') {
         ctx->prev_tok = PREV_EXPR_END;
       } else if (id_len == 2U && ctx->src[id_start] == 'o' && ctx->src[id_start + 1U] == 'f' &&
                  !(q > 0 && (ctx->src[q - 1U] == '}' || ctx->src[q - 1U] == ']' || ctx->src[q - 1U] == '/' ||
-                             an_is_id_cont(ctx->src[q - 1U])))) {
+                             an_id_byte_before(ctx->src, q)))) {
         ctx->prev_tok = PREV_EXPR_END; /* `of` as a name, not the keyword of `for (x of y)` */
       } else {
         ctx->prev_tok = an_classify_ident(ctx->src + id_start, id_len);
@@ -2882,7 +2928,7 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
 /* Skip whitespace and block comments backward from `p`. */
 static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p) {
   for (;;) {
-    while (p > 0 && an_is_ws(src[p - 1U])) p--;
+    p = an_skip_ws_back(src, p);
     if (p >= 2U && src[p - 1U] == '/' && src[p - 2U] == '*') {
       p -= 2U;
       while (p >= 2U && !(src[p - 2U] == '/' && src[p - 1U] == '*')) p--;
@@ -2896,6 +2942,133 @@ static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p) {
 }
 
 /* Backward lookbehind on bare '/' after ')' to distinguish `if (x) /re/` from `(x) / y` and `obj.if(x) / y`. */
+/* True when the `>` that ends just before `end` closes the type arguments of a TypeScript type after
+ * `:`, `extends` or `implements` (`): Map<A, Set<B>> {`), as opposed to a comparison or a shift
+ * (`a > {}`, `a >> {}`). Only names, `,`, `.`, `[]`, `|`, `&` and white space may stand between the
+ * angle brackets. */
+static bool an_angle_closes_type(const uint8_t *src, uint32_t end) {
+  uint32_t p = end;
+  uint32_t angle = 0;
+  uint32_t steps = 0;
+  while (p > 0 && steps < 512U) {
+    steps++;
+    uint8_t b = src[p - 1U];
+    if (b == '>') {
+      angle++;
+      p--;
+    } else if (b == '<') {
+      if (angle == 0) return false;
+      angle--;
+      p--;
+      if (angle == 0) break;
+    } else if (angle > 0 && (an_is_ws(b) || b == ',' || b == '.' || b == '[' || b == ']' || b == '|' || b == '&' ||
+                             (b < 0x80U && (tmt_id_lut[b] & 2U) != 0))) {
+      p--;
+    } else {
+      return false;
+    }
+  }
+  if (angle != 0 || p == 0) return false;
+  /* The generic type's name, a dotted chain */
+  uint32_t name_end = p;
+  while (p > 0 && src[p - 1U] < 0x80U && ((tmt_id_lut[src[p - 1U]] & 2U) != 0 || src[p - 1U] == '.')) p--;
+  if (p == name_end) return false;
+  uint32_t k = an_skip_ws_back(src, p);
+  if (k > 0 && src[k - 1U] == ':') return true;
+  static const char *const words[] = {"extends", "implements"};
+  for (size_t i = 0; i < 2; i++) {
+    uint32_t wl = (uint32_t)strlen(words[i]);
+    if (k >= wl && memcmp(src + k - wl, words[i], wl) == 0 && !an_id_byte_before(src, k - wl)) return true;
+  }
+  return false;
+}
+
+/* Like an_skip_ws_and_comments_back, and also skips a line comment that ends the line before `p`:
+ * the last one the main loop skipped, or a `//` with nothing before it on its line that could open
+ * a string, a template, a regular expression or a block comment. */
+static uint32_t an_skip_ws_and_all_comments_back(const an_ctx_t *c, uint32_t p) {
+  const uint8_t *src = c->src;
+  for (uint32_t rounds = 0; rounds < 64U; rounds++) {
+    p = an_skip_ws_and_comments_back(src, p);
+    if (c->line_comment_text_end != 0 && p == c->line_comment_text_end && c->line_comment_start < p) {
+      p = c->line_comment_start; /* the line comment the main loop skipped last */
+      continue;
+    }
+    uint32_t ls = p;
+    uint32_t steps = 0;
+    while (ls > 0 && src[ls - 1U] != '\n' && src[ls - 1U] != '\r' && steps < 1024U) {
+      if (ls >= 3U && src[ls - 3U] == 0xE2U && src[ls - 2U] == 0x80U && (src[ls - 1U] == 0xA8U || src[ls - 1U] == 0xA9U)) break;
+      ls--;
+      steps++;
+    }
+    if (steps >= 1024U) return p;
+    uint32_t comment = UINT32_MAX;
+    for (uint32_t q = ls; q + 1U < p; q++) {
+      uint8_t b = src[q];
+      if (b == '\'' || b == '"' || b == '`') break;
+      if (b == '/') {
+        if (src[q + 1U] == '/') comment = q;
+        break;
+      }
+    }
+    if (comment == UINT32_MAX) return p;
+    p = comment;
+  }
+  return p;
+}
+
+/* True when the `{` at `brace_pos` opens the body of a function expression: `(...)` before it follows
+ * `function`, `function name` or `function* name`, and `function` stands where an expression is
+ * expected (after an operator, `(`, `[`, `,`, `?`, or `return` / `typeof` / `void` / `delete` / `in` /
+ * `instanceof` / `new` / `yield` / `await` / `throw`, or after `:` directly inside an object literal).
+ * A `/` after the `}` of such a body divides. Anything not recognised, any other `:` included (a
+ * label or a `case`), counts as a declaration. */
+static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos, bool in_object_literal) {
+  const uint8_t *src = c->src;
+  uint32_t p = an_skip_ws_and_comments_back(src, brace_pos);
+  if (p == 0 || src[p - 1U] != ')') return false;
+  p--;
+  uint32_t depth = 1U;
+  uint32_t steps = 0;
+  while (p > 0 && depth > 0 && steps < 512U) {
+    p--;
+    steps++;
+    if (src[p] == ')') depth++;
+    else if (src[p] == '(') depth--;
+  }
+  if (depth != 0) return false;
+  p = an_skip_ws_and_comments_back(src, p);
+  uint32_t name_end = p;
+  while (an_id_byte_before(src, p)) p--;
+  if (p == name_end) {
+    /* No name: `function (` or `function* (` */
+  } else if (!(name_end - p == 8U && memcmp(src + p, "function", 8U) == 0)) {
+    p = an_skip_ws_and_comments_back(src, p); /* a name: `function name(` / `function* name(` */
+  } else {
+    p = name_end; /* `function(` itself */
+  }
+  if (p > 0 && src[p - 1U] == '*') p = an_skip_ws_and_comments_back(src, p - 1U);
+  if (p < 8U || memcmp(src + p - 8U, "function", 8U) != 0 || an_id_byte_before(src, p - 8U)) return false;
+  uint32_t k = an_skip_ws_and_all_comments_back(c, p - 8U);
+  if (k == 0) return false;
+  uint8_t pb = src[k - 1U];
+  if (pb == '=' || pb == '(' || pb == '[' || pb == ',' || pb == '?' || pb == '!' || pb == '&' || pb == '|' ||
+      pb == '+' || pb == '-' || pb == '*' || pb == '%' || pb == '^' || pb == '~' || pb == '<' || pb == '>') {
+    /* `x++ function` and `x-- function` are no JavaScript, so `+` / `-` are binary or unary here. A
+     * `/` is left out: it may close a regular expression literal or a comment. */
+    return true;
+  }
+  /* Directly inside an object literal a `:` ends a key (or a conditional's first branch), not a
+   * label or a `case`. */
+  if (pb == ':' && in_object_literal) return true;
+  static const char *const words[] = {"return", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "throw"};
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+    uint32_t wl = (uint32_t)strlen(words[i]);
+    if (an_word_before(c, k, words[i], wl)) return true;
+  }
+  return false;
+}
+
 static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) {
   uint32_t p = an_skip_ws_and_comments_back(src, slash_pos);
   if (p == 0 || src[p - 1U] != ')') return false;
@@ -2912,7 +3085,7 @@ static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) 
   if (depth != 0) return false;
   p = an_skip_ws_and_comments_back(src, p);
   uint32_t kw_end = p;
-  while (p > 0 && an_is_id_cont(src[p - 1U])) p--;
+  while (an_id_byte_before(src, p)) p--;
   uint32_t kw_len = kw_end - p;
   bool is_ctrl =
     (kw_len == 2U && memcmp(src + p, "if", 2U) == 0) ||
@@ -3086,7 +3259,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint8_t n = src[ctx.pos + 1U];
         if (n == '/') {
           /* A line comment runs up to a line terminator, which ends a statement like a bare one. */
+          ctx.line_comment_start = ctx.pos;
           an_skip_line_comment(&ctx);
+          ctx.line_comment_text_end = ctx.pos;
+          if (ctx.pos > 0 && (src[ctx.pos - 1U] == '\n' || src[ctx.pos - 1U] == '\r')) ctx.line_comment_text_end = ctx.pos - 1U;
+          else if (ctx.pos >= 3U && src[ctx.pos - 3U] == 0xE2U) ctx.line_comment_text_end = ctx.pos - 3U;
           an_on_line_break(&ctx);
           continue;
         }
@@ -3134,6 +3311,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.has_non_facade = true;
           ctx.has_side_effect = true;
           an_begin_expression_statement(&ctx);
+        } else if (q < len && src[q] != ';') {
+          /* Ended by a line break: the next token starts a statement (`"s"` + line break + `f()`). */
+          ctx.prev_tok = PREV_STMT_START;
+          continue;
         }
       }
       ctx.prev_tok = PREV_EXPR_END;
@@ -3169,14 +3350,20 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.brace_depth++;
       if (ctx.brace_depth < 256U) {
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
-        if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
+        bool parent_in_expr = ctx.brace_depth > 1U &&
+                              ((ctx.brace_in_expr[(ctx.brace_depth - 1U) >> 6] >> ((ctx.brace_depth - 1U) & 63U)) & 1U);
+        if (ctx.prev_tok == PREV_EXPR_END && an_is_function_expression_body(&ctx, ctx.pos, parent_in_expr)) {
+          in_expr = true; /* `return function () {} / 2` */
+        } else if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
           in_expr = true; /* `class {`: a class without a name is an expression */
         } else if (in_expr) {
           /* Not the body of an arrow function or a block after `else` / `do`, nor a body after a
            * TypeScript return type that ends in `>` or `void`. */
           uint32_t k = ctx.pos;
-          while (k > 0 && an_is_ws(src[k - 1U])) k--;
-          if ((k > 0 && src[k - 1U] == '>') || an_word_before(&ctx, ctx.pos, "else", 4U) ||
+          k = an_skip_ws_back(src, k);
+          bool after_gt = k > 0 && src[k - 1U] == '>' &&
+                          ((k >= 2U && src[k - 2U] == '=') || an_angle_closes_type(src, k));
+          if (after_gt || an_word_before(&ctx, ctx.pos, "else", 4U) ||
               an_word_before(&ctx, ctx.pos, "do", 2U) || an_word_before(&ctx, ctx.pos, "void", 4U)) {
             in_expr = false;
           }
@@ -3917,7 +4104,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       bool certain = (ctx.init_phase == AN_INIT_TYPE);
       if (!certain && !after_operand) {
         uint32_t k = ctx.pos;
-        while (k > 0 && an_is_ws(src[k - 1U])) k--;
+        k = an_skip_ws_back(src, k);
         uint8_t pb = (k > 0) ? src[k - 1U] : 0;
         certain = pb == '=' || pb == '(' || pb == ',' || pb == '[' || pb == '{' || pb == '?' || pb == ':' ||
                   pb == '!' || pb == '&' || pb == '|' || pb == '+' || pb == '-' || pb == '*' || pb == '%' ||
@@ -3978,6 +4165,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.postfix_update_end = ctx.pos;
         continue;
       }
+    }
+    if ((b == '+' || b == '-') && ctx.pos + 1U < len && src[ctx.pos + 1U] == b && ctx.prev_tok == PREV_EXPR_END) {
+      /* Postfix `x++` anywhere else: still an operand, so a `/` after it divides. (Were it a prefix
+       * `++` after a line break, an operand would follow it before any `/` all the same.) */
+      ctx.stmt_start_ident = false;
+      ctx.pos += 2U;
+      continue;
     }
     if (b == '?' && !(ctx.pos + 1U < len && src[ctx.pos + 1U] == '?') && !(ctx.pos > 0 && src[ctx.pos - 1U] == '?')) {
       uint32_t save_p = ctx.pos;
