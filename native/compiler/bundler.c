@@ -2876,6 +2876,7 @@ static inline bool bnd_is_call_ref(const uint8_t *js, uint32_t js_len, uint32_t 
 }
 
 static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags);
+static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t q, uint32_t ref_flags);
 static uint32_t bnd_skip_balanced(const uint8_t *js, uint32_t limit, uint32_t pos, uint8_t open_ch, uint8_t close_ch);
 
 /* Check if a namespace reference at `[ref_start, ref_end)` is a direct, non-mutating `ns.prop` access. */
@@ -2922,26 +2923,9 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
          (js[op] == '>' && js[op + 1U] == '>') || (js[op] == '&' && js[op + 1U] == '&') ||
          (js[op] == '|' && js[op + 1U] == '|') || (js[op] == '?' && js[op + 1U] == '?'))) return false;
     if (op + 3U < js_len && js[op] == '>' && js[op + 1U] == '>' && js[op + 2U] == '>' && js[op + 3U] == '=') return false;
-    /* Check if inside `[ns.x, other] = ...` or `{ a: ns.x } = ...` destructuring target */
-    if (js[op] == ']' || js[op] == '}' || js[op] == ',') {
-      uint32_t s = op, dep = 0U;
-      while (s < js_len) {
-        if (js[s] == '[' || js[s] == '{' || js[s] == '(') dep++;
-        else if (js[s] == ']' || js[s] == '}') {
-          if (dep == 0U) {
-            uint32_t q = bnd_skip_ws_and_comments(js, js_len, s + 1U);
-            if (q < js_len && js[q] == '=' && !(q + 1U < js_len && (js[q + 1U] == '=' || js[q + 1U] == '>'))) return false;
-            if (q + 2U <= js_len && ((memcmp(js + q, "of", 2U) == 0 || memcmp(js + q, "in", 2U) == 0) &&
-                (q + 2U == js_len || !((js[q + 2U] >= 'a' && js[q + 2U] <= 'z') || (js[q + 2U] >= 'A' && js[q + 2U] <= 'Z') ||
-                                       (js[q + 2U] >= '0' && js[q + 2U] <= '9') || js[q + 2U] == '_' || js[q + 2U] == '$')))) return false;
-            s++; continue;
-          }
-          dep--;
-        } else if (js[s] == ')' && dep > 0U) dep--;
-        else if (dep == 0U && (js[s] == ';' || js[s] == ')')) break;
-        s++;
-      }
-    }
+    /* Inside `[ns.x, other] = ...` or `{ a: ns.x } = ...` destructuring target (lexically aware: a string, template
+     * or regular expression beside it must not end the scan early) */
+    if ((js[op] == ']' || js[op] == '}' || js[op] == ',') && bnd_is_destructuring_target_from(js, js_len, op, ref_flags)) return false;
     if (op + 2U <= js_len && (memcmp(js + op, "of", 2U) == 0 || memcmp(js + op, "in", 2U) == 0) &&
         (op + 2U == js_len || !((js[op + 2U] >= 'a' && js[op + 2U] <= 'z') || (js[op + 2U] >= 'A' && js[op + 2U] <= 'Z') ||
                                 (js[op + 2U] >= '0' && js[op + 2U] <= '9') || js[op + 2U] == '_' || js[op + 2U] == '$'))) {
@@ -2958,6 +2942,11 @@ static bool bnd_parse_ns_prop_access(const uint8_t *js, uint32_t js_len, uint32_
   }
   return true;
 }
+
+static inline bool bnd_is_id_start_byte(uint8_t c);
+static inline uint32_t bnd_id_end(const uint8_t *js, uint32_t p, uint32_t limit);
+static bool bnd_is_regex_prefix_kw(const uint8_t *js, uint32_t s, uint32_t l);
+static uint32_t bnd_skip_regex_literal(const uint8_t *js, uint32_t limit, uint32_t p);
 
 static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   if (!m->js || decl_idx >= m->decl_count) return true;
@@ -3031,9 +3020,12 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
         (r + 8U == e || !((m->js[r + 8U] >= 'a' && m->js[r + 8U] <= 'z') || (m->js[r + 8U] >= 'A' && m->js[r + 8U] <= 'Z') ||
                           (m->js[r + 8U] >= '0' && m->js[r + 8U] <= '9') || m->js[r + 8U] == '_' || m->js[r + 8U] == '$'))) {
       /* Reject IIFE / chained / operator-combined `function() { ... }()` — require `;`, `,`, or EOF right after `}` */
+      /* The body follows the parameter list, which may hold `{` in a default (`function (a = "{") {}`). */
       uint32_t fp = r + 8U;
-      while (fp < e && m->js[fp] != '{') fp++;
+      while (fp < e && m->js[fp] != '(') fp++;
       if (fp >= e) return true;
+      fp = bnd_skip_ws_and_comments(m->js, e, bnd_skip_balanced(m->js, e, fp, '(', ')'));
+      if (fp >= e || m->js[fp] != '{') return true;
       uint32_t rb = bnd_skip_balanced(m->js, e, fp, '{', '}');
       uint32_t after_fn = bnd_skip_ws_and_comments(m->js, e, rb);
       if (after_fn < e && m->js[after_fn] != ';' && m->js[after_fn] != ',') return true;
@@ -3061,7 +3053,10 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
     }
   }
   if (!is_direct_fn) return true;
-  /* Scan BOTH the parameter list `(...)` (default params like `f(x = this?.x)`) AND the direct function body! */
+  /* Scan BOTH the parameter list `(...)` (default params like `f(x = this?.x)`) AND the direct function body!
+   * Template substitutions are code at any nesting depth, so they go through this same loop (`tmpl_open` holds the
+   * brace depth at which each open substitution began); template text and regular expressions are skipped. Where a
+   * `/` cannot be told to start a regular expression or a division (after `)` or `}`), the answer is "may use `this`". */
   while (scan < e && m->js[scan] != '(') scan++;
   if (scan >= e) return false;
   uint32_t cur = scan;
@@ -3069,7 +3064,32 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
   uint32_t nested_this_depth = 0U;
   bool next_brace_binds_this = false;
   uint8_t prev_non_ws = 0U;
+  bool prev_can_div = false;
+  uint32_t tmpl_open[64];
+  uint32_t tmpl_sp = 0U;
+  bool in_tmpl_text = false;
   while (cur < e) {
+    if (in_tmpl_text) {
+      /* Template text up to its end or to the next substitution */
+      while (cur < e && m->js[cur] != '`' && !(m->js[cur] == '$' && cur + 1U < e && m->js[cur + 1U] == '{')) {
+        cur += (m->js[cur] == '\\' && cur + 1U < e) ? 2U : 1U;
+      }
+      if (cur >= e) break;
+      in_tmpl_text = false;
+      if (m->js[cur] == '`') {
+        cur++;
+        prev_can_div = true;
+        prev_non_ws = '`';
+      } else {
+        if (tmpl_sp >= 64U) return true;
+        tmpl_open[tmpl_sp++] = depth;
+        depth++;
+        cur += 2U;
+        prev_can_div = false;
+        prev_non_ws = '{';
+      }
+      continue;
+    }
     uint8_t c = m->js[cur];
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { cur++; continue; }
     if (c == '"' || c == '\'') {
@@ -3077,36 +3097,12 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       while (cur < e && m->js[cur] != q) { if (m->js[cur] == '\\' && cur + 1U < e) cur += 2U; else cur++; }
       if (cur < e) cur++;
       prev_non_ws = '"';
+      prev_can_div = true;
       continue;
     }
     if (c == '`') {
-      /* Scan inside template literal `${...}` interpolations conservatively for `this` */
       cur++;
-      while (cur < e && m->js[cur] != '`') {
-        if (m->js[cur] == '\\' && cur + 1U < e) { cur += 2U; continue; }
-        if (m->js[cur] == '$' && cur + 1U < e && m->js[cur + 1U] == '{') {
-          cur += 2U;
-          uint32_t td = 1U;
-          while (cur < e && td > 0U) {
-            if (m->js[cur] == '{') td++;
-            else if (m->js[cur] == '}') { if (--td == 0U) { cur++; break; } }
-            else if (nested_this_depth == 0U && cur + 4U <= e && memcmp(m->js + cur, "this", 4U) == 0) {
-              bool prev_is_dot = (m->js[cur - 1U] == '.' &&
-                !(cur >= scan + 3U && m->js[cur - 2U] == '.' && m->js[cur - 3U] == '.'));
-              bool pok = !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') ||
-                           (m->js[cur - 1U] >= '0' && m->js[cur - 1U] <= '9') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$' || prev_is_dot);
-              bool nok = (cur + 4U == e) || !((m->js[cur + 4U] >= 'a' && m->js[cur + 4U] <= 'z') || (m->js[cur + 4U] >= 'A' && m->js[cur + 4U] <= 'Z') ||
-                                              (m->js[cur + 4U] >= '0' && m->js[cur + 4U] <= '9') || m->js[cur + 4U] == '_' || m->js[cur + 4U] == '$');
-              if (pok && nok) return true;
-            }
-            cur++;
-          }
-          continue;
-        }
-        cur++;
-      }
-      if (cur < e) cur++;
-      prev_non_ws = '`';
+      in_tmpl_text = true;
       continue;
     }
     if (c == '/' && cur + 1U < e && m->js[cur + 1U] == '/') {
@@ -3117,18 +3113,27 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       if (cur + 1U < e) cur += 2U;
       continue;
     }
+    if (c == '/') {
+      if (prev_non_ws == ')' || prev_non_ws == '}') return true;
+      if (!prev_can_div) {
+        cur = bnd_skip_regex_literal(m->js, e, cur);
+        prev_non_ws = '"';
+        prev_can_div = true;
+        continue;
+      }
+    }
     if (c == '.' && cur + 2U < e && m->js[cur + 1U] == '.' && m->js[cur + 2U] == '.') {
       prev_non_ws = 's';
+      prev_can_div = false;
       cur += 3U;
       continue;
     }
-    if (c >= '0' && c <= '9' &&
-        !((prev_non_ws >= 'a' && prev_non_ws <= 'z') || (prev_non_ws >= 'A' && prev_non_ws <= 'Z') ||
-          prev_non_ws == '_' || prev_non_ws == '$')) {
+    if (c >= '0' && c <= '9') {
       /* Skip entire numeric literal (including trailing decimal dot `1.`) so `.` is never mistaken for member access */
       while (cur < e && ((m->js[cur] >= '0' && m->js[cur] <= '9') || m->js[cur] == '.' || m->js[cur] == '_' ||
                          (m->js[cur] >= 'a' && m->js[cur] <= 'z') || (m->js[cur] >= 'A' && m->js[cur] <= 'Z'))) cur++;
       prev_non_ws = '0';
+      prev_can_div = true;
       continue;
     }
     if (c == '{') {
@@ -3138,57 +3143,43 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
         next_brace_binds_this = false;
       }
       prev_non_ws = '{';
+      prev_can_div = false;
       cur++; continue;
     }
     if (c == '}') {
+      if (tmpl_sp > 0U && depth == tmpl_open[tmpl_sp - 1U] + 1U) {
+        /* End of a substitution: the template text goes on */
+        tmpl_sp--;
+        depth--;
+        cur++;
+        in_tmpl_text = true;
+        continue;
+      }
       if (depth == nested_this_depth) nested_this_depth = 0U;
       if (depth > 0U) depth--;
       prev_non_ws = '}';
+      prev_can_div = false;
       cur++; continue;
     }
-    if (nested_this_depth == 0U) {
-      if (cur + 8U <= e && memcmp(m->js + cur, "function", 8U) == 0) {
-        bool prev_is_member_dot = (prev_non_ws == '.');
-        bool prev_ok = (cur == scan) ||
-          !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') ||
-            (m->js[cur - 1U] >= '0' && m->js[cur - 1U] <= '9') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$' ||
-            prev_is_member_dot);
-        bool next_ok = (cur + 8U == e) ||
-          !((m->js[cur + 8U] >= 'a' && m->js[cur + 8U] <= 'z') || (m->js[cur + 8U] >= 'A' && m->js[cur + 8U] <= 'Z') ||
-            (m->js[cur + 8U] >= '0' && m->js[cur + 8U] <= '9') || m->js[cur + 8U] == '_' || m->js[cur + 8U] == '$');
-        if (prev_ok && next_ok) {
+    if (bnd_is_id_start_byte(c)) {
+      uint32_t ws = cur;
+      uint32_t we = bnd_id_end(m->js, cur, e);
+      if (we == ws) we = ws + 1U;
+      uint32_t wl = we - ws;
+      bool prev_is_member_dot = (prev_non_ws == '.');
+      if (nested_this_depth == 0U && !prev_is_member_dot) {
+        if ((wl == 8U && memcmp(m->js + ws, "function", 8U) == 0) || (wl == 5U && memcmp(m->js + ws, "class", 5U) == 0)) {
           next_brace_binds_this = true;
-          prev_non_ws = 'a';
-          cur += 8U; continue;
+        } else if (wl == 4U && memcmp(m->js + ws, "this", 4U) == 0) {
+          return true;
         }
       }
-      if (cur + 5U <= e && memcmp(m->js + cur, "class", 5U) == 0) {
-        bool prev_is_member_dot = (prev_non_ws == '.');
-        bool prev_ok = (cur == scan) ||
-          !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') ||
-            (m->js[cur - 1U] >= '0' && m->js[cur - 1U] <= '9') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$' ||
-            prev_is_member_dot);
-        bool next_ok = (cur + 5U == e) ||
-          !((m->js[cur + 5U] >= 'a' && m->js[cur + 5U] <= 'z') || (m->js[cur + 5U] >= 'A' && m->js[cur + 5U] <= 'Z') ||
-            (m->js[cur + 5U] >= '0' && m->js[cur + 5U] <= '9') || m->js[cur + 5U] == '_' || m->js[cur + 5U] == '$');
-        if (prev_ok && next_ok) {
-          next_brace_binds_this = true;
-          prev_non_ws = 'a';
-          cur += 5U; continue;
-        }
-      }
-      if (cur + 4U <= e && memcmp(m->js + cur, "this", 4U) == 0) {
-        bool prev_is_member_dot = (prev_non_ws == '.');
-        bool prev_ok = (cur == scan) ||
-          !((m->js[cur - 1U] >= 'a' && m->js[cur - 1U] <= 'z') || (m->js[cur - 1U] >= 'A' && m->js[cur - 1U] <= 'Z') ||
-            (m->js[cur - 1U] >= '0' && m->js[cur - 1U] <= '9') || m->js[cur - 1U] == '_' || m->js[cur - 1U] == '$' ||
-            prev_is_member_dot);
-        bool next_ok = (cur + 4U == e) ||
-          !((m->js[cur + 4U] >= 'a' && m->js[cur + 4U] <= 'z') || (m->js[cur + 4U] >= 'A' && m->js[cur + 4U] <= 'Z') ||
-            (m->js[cur + 4U] >= '0' && m->js[cur + 4U] <= '9') || m->js[cur + 4U] == '_' || m->js[cur + 4U] == '$');
-        if (prev_ok && next_ok) return true;
-      }
+      prev_can_div = prev_is_member_dot || !bnd_is_regex_prefix_kw(m->js, ws, wl);
+      prev_non_ws = 'a';
+      cur = we;
+      continue;
     }
+    prev_can_div = (c == ')' || c == ']');
     prev_non_ws = c;
     cur++;
   }
@@ -6099,6 +6090,151 @@ static uint32_t bnd_uni_ws_len_at(const uint8_t *s, uint32_t len, uint32_t p) {
   return 0U;
 }
 
+/* Whether the reference whose next significant byte is `js[q]` (`]`, `}` or `,`) is an element of a destructuring
+ * assignment target: `[x] = ...`, `[a, x] = ...`, `({ x } = ...)`, `({ a: x } = ...)`, `for ([x] of ...)`. Strings,
+ * templates (nested substitutions included), comments and regular expressions after the reference are skipped.
+ * `ref_flags` carries where the reference sits inside a template substitution (`BND_REF_TMPL_REL_*`). Too deep a
+ * nesting of templates answers true, which keeps the caller on its safe path. */
+static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len, uint32_t q, uint32_t ref_flags) {
+  uint32_t s = q;
+  uint32_t dep = 0U;
+  /* For a reference inside a template substitution: the brackets left to close before the `}` that ends
+   * it. That `}` is followed by template text, not code, and no target can lie outside it. */
+  const uint32_t tmpl_rel = (ref_flags >> BND_REF_TMPL_REL_SHIFT) & BND_REF_TMPL_REL_MASK;
+  uint32_t closed_outward = 0U;
+  uint32_t tmpl_stack[64];
+  uint32_t tmpl_sp = 0U;
+  uint8_t prev_sig = js[q];
+  while (s < js_len) {
+    uint8_t sc = js[s];
+    if (sc == ' ' || sc == '\t' || sc == '\r' || sc == '\n') { s++; continue; }
+    if (sc >= 0x80U) {
+      uint32_t uw = bnd_uni_ws_len_at(js, js_len, s);
+      if (uw > 0U) { s += uw; continue; }
+    }
+    if (sc == '\'' || sc == '"') {
+      s++;
+      while (s < js_len && js[s] != sc) {
+        if (js[s] == '\\' && s + 1U < js_len) s += 2U;
+        else s++;
+      }
+      if (s < js_len) s++;
+      prev_sig = '"';
+      continue;
+    }
+    if (sc == '`') {
+      s++;
+      while (s < js_len && js[s] != '`') {
+        if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
+        if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
+          s += 2U;
+          if (tmpl_sp >= 64U) return true;
+          tmpl_stack[tmpl_sp++] = dep;
+          dep++;
+          prev_sig = '{';
+          goto next_destr_char;
+        }
+        s++;
+      }
+      if (s < js_len) s++;
+      prev_sig = '`';
+      continue;
+    }
+    if (sc == '/' && s + 1U < js_len && (js[s + 1U] == '/' || js[s + 1U] == '*')) {
+      s = bnd_skip_ws_and_comments(js, js_len, s);
+      continue;
+    }
+    if (sc == '/' && (prev_sig == '=' || prev_sig == ',' || prev_sig == '(' || prev_sig == '[' ||
+                      prev_sig == '{' || prev_sig == ':' || prev_sig == '?' || prev_sig == '!' ||
+                      prev_sig == '+' || prev_sig == '-' || prev_sig == '*' || prev_sig == '/' ||
+                      prev_sig == '%' || prev_sig == '&' || prev_sig == '|' || prev_sig == '^' ||
+                      prev_sig == '~' || prev_sig == '<' || prev_sig == '>' || prev_sig == ';')) {
+      s++;
+      bool in_cls = false;
+      while (s < js_len) {
+        if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
+        if (js[s] == '[') in_cls = true;
+        else if (js[s] == ']') in_cls = false;
+        else if (js[s] == '/' && !in_cls) { s++; break; }
+        else if (js[s] == '\n' || js[s] == '\r') break;
+        s++;
+      }
+      while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z'))) s++;
+      prev_sig = 'R';
+      continue;
+    }
+    if (sc == '}' && tmpl_sp > 0U && dep == tmpl_stack[tmpl_sp - 1U] + 1U) {
+      tmpl_sp--;
+      dep--;
+      s++;
+      while (s < js_len && js[s] != '`') {
+        if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
+        if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
+          s += 2U;
+          if (tmpl_sp >= 64U) return true;
+          tmpl_stack[tmpl_sp++] = dep;
+          dep++;
+          prev_sig = '{';
+          goto next_destr_char;
+        }
+        s++;
+      }
+      if (s < js_len) s++;
+      prev_sig = '`';
+      continue;
+    }
+    if ((sc >= 'a' && sc <= 'z') || (sc >= 'A' && sc <= 'Z') || sc == '_' || sc == '$' || sc >= 0x80U) {
+      uint32_t id_s = s++;
+      while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z') ||
+                            (js[s] >= '0' && js[s] <= '9') || js[s] == '_' || js[s] == '$' ||
+                            (js[s] >= 0x80U && bnd_uni_ws_len_at(js, js_len, s) == 0U))) s++;
+      uint32_t id_len = s - id_s;
+      bool kw_regex = (prev_sig != '.' && prev_sig != '#') && (
+        (id_len == 2U && (memcmp(js + id_s, "in", 2U) == 0 || memcmp(js + id_s, "do", 2U) == 0)) ||
+        (id_len == 3U && memcmp(js + id_s, "new", 3U) == 0) ||
+        (id_len == 4U && (memcmp(js + id_s, "case", 4U) == 0 || memcmp(js + id_s, "void", 4U) == 0 || memcmp(js + id_s, "else", 4U) == 0)) ||
+        (id_len == 5U && (memcmp(js + id_s, "throw", 5U) == 0 || memcmp(js + id_s, "yield", 5U) == 0 || memcmp(js + id_s, "await", 5U) == 0)) ||
+        (id_len == 6U && (memcmp(js + id_s, "return", 6U) == 0 || memcmp(js + id_s, "typeof", 6U) == 0 || memcmp(js + id_s, "delete", 6U) == 0)) ||
+        (id_len == 10U && memcmp(js + id_s, "instanceof", 10U) == 0));
+      prev_sig = kw_regex ? '=' : 'I';
+      continue;
+    }
+    if ((sc == '+' || sc == '-') && s + 1U < js_len && js[s + 1U] == sc) {
+      s += 2U;
+      prev_sig = 'I';
+      continue;
+    }
+    if (sc == '[' || sc == '{' || sc == '(') dep++;
+    else if (sc == ']' || sc == '}') {
+      if (dep == 0U) {
+        if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) return false;
+        closed_outward++;
+        uint32_t after = bnd_skip_ws_and_comments(js, js_len, s + 1U);
+        if (after < js_len && js[after] == '=' && !(after + 1U < js_len && (js[after + 1U] == '=' || js[after + 1U] == '>'))) {
+          return true;
+        }
+        if (after + 2U <= js_len && (memcmp(js + after, "of", 2U) == 0 || memcmp(js + after, "in", 2U) == 0) &&
+            (after + 2U == js_len || !((js[after + 2U] >= 'a' && js[after + 2U] <= 'z') || (js[after + 2U] >= 'A' && js[after + 2U] <= 'Z') ||
+                                       (js[after + 2U] >= '0' && js[after + 2U] <= '9') || js[after + 2U] == '_' || js[after + 2U] == '$'))) {
+          return true;
+        }
+        /* In a pattern, an element is followed by `,`, its default `=` (handled above) or the end of the
+         * enclosing pattern. Anything else (`{ x }.x`, `[x][0]`, `[x]: v`) makes it an expression. */
+        if (after >= js_len || !(js[after] == ',' || js[after] == ']' || js[after] == '}')) return false;
+        prev_sig = sc;
+        s++;
+        continue;
+      }
+      dep--;
+    } else if (sc == ')' && dep > 0U) dep--;
+    else if (dep == 0U && (sc == ';' || sc == ')')) break;
+    prev_sig = sc;
+    s++;
+  next_destr_char:;
+  }
+  return false;
+}
+
 static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint32_t start, uint32_t end, uint32_t ref_flags) {
   if (!js || start >= end || end > js_len) return false;
   if (ref_flags & BND_REF_PREV_UPDATE) return true;
@@ -6132,142 +6268,7 @@ static bool bnd_is_write_or_update_ref(const uint8_t *js, uint32_t js_len, uint3
     if (ref_flags & BND_REF_PREV_LPAREN) return true;
   }
   /* Destructuring assignment target `[x] = ...` / `[a, x] = ...` / `({ x } = ...)` / `({ a: x } = ...)` */
-  if (js[q] == ']' || js[q] == '}' || js[q] == ',') {
-    uint32_t s = q;
-    uint32_t dep = 0U;
-    /* For a reference inside a template substitution: the brackets left to close before the `}` that ends
-     * it. That `}` is followed by template text, not code, and no target can lie outside it. */
-    const uint32_t tmpl_rel = (ref_flags >> BND_REF_TMPL_REL_SHIFT) & BND_REF_TMPL_REL_MASK;
-    uint32_t closed_outward = 0U;
-    uint32_t tmpl_stack[64];
-    uint32_t tmpl_sp = 0U;
-    uint8_t prev_sig = js[q];
-    while (s < js_len) {
-      uint8_t sc = js[s];
-      if (sc == ' ' || sc == '\t' || sc == '\r' || sc == '\n') { s++; continue; }
-      if (sc >= 0x80U) {
-        uint32_t uw = bnd_uni_ws_len_at(js, js_len, s);
-        if (uw > 0U) { s += uw; continue; }
-      }
-      if (sc == '\'' || sc == '"') {
-        s++;
-        while (s < js_len && js[s] != sc) {
-          if (js[s] == '\\' && s + 1U < js_len) s += 2U;
-          else s++;
-        }
-        if (s < js_len) s++;
-        prev_sig = '"';
-        continue;
-      }
-      if (sc == '`') {
-        s++;
-        while (s < js_len && js[s] != '`') {
-          if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
-          if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
-            s += 2U;
-            if (tmpl_sp < 64U) tmpl_stack[tmpl_sp++] = dep;
-            dep++;
-            prev_sig = '{';
-            goto next_destr_char;
-          }
-          s++;
-        }
-        if (s < js_len) s++;
-        prev_sig = '`';
-        continue;
-      }
-      if (sc == '/' && s + 1U < js_len && (js[s + 1U] == '/' || js[s + 1U] == '*')) {
-        s = bnd_skip_ws_and_comments(js, js_len, s);
-        continue;
-      }
-      if (sc == '/' && (prev_sig == '=' || prev_sig == ',' || prev_sig == '(' || prev_sig == '[' ||
-                        prev_sig == '{' || prev_sig == ':' || prev_sig == '?' || prev_sig == '!' ||
-                        prev_sig == '+' || prev_sig == '-' || prev_sig == '*' || prev_sig == '/' ||
-                        prev_sig == '%' || prev_sig == '&' || prev_sig == '|' || prev_sig == '^' ||
-                        prev_sig == '~' || prev_sig == '<' || prev_sig == '>' || prev_sig == ';')) {
-        s++;
-        bool in_cls = false;
-        while (s < js_len) {
-          if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
-          if (js[s] == '[') in_cls = true;
-          else if (js[s] == ']') in_cls = false;
-          else if (js[s] == '/' && !in_cls) { s++; break; }
-          else if (js[s] == '\n' || js[s] == '\r') break;
-          s++;
-        }
-        while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z'))) s++;
-        prev_sig = 'R';
-        continue;
-      }
-      if (sc == '}' && tmpl_sp > 0U && dep == tmpl_stack[tmpl_sp - 1U] + 1U) {
-        tmpl_sp--;
-        dep--;
-        s++;
-        while (s < js_len && js[s] != '`') {
-          if (js[s] == '\\' && s + 1U < js_len) { s += 2U; continue; }
-          if (js[s] == '$' && s + 1U < js_len && js[s + 1U] == '{') {
-            s += 2U;
-            if (tmpl_sp < 64U) tmpl_stack[tmpl_sp++] = dep;
-            dep++;
-            prev_sig = '{';
-            goto next_destr_char;
-          }
-          s++;
-        }
-        if (s < js_len) s++;
-        prev_sig = '`';
-        continue;
-      }
-      if ((sc >= 'a' && sc <= 'z') || (sc >= 'A' && sc <= 'Z') || sc == '_' || sc == '$' || sc >= 0x80U) {
-        uint32_t id_s = s++;
-        while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z') ||
-                              (js[s] >= '0' && js[s] <= '9') || js[s] == '_' || js[s] == '$' ||
-                              (js[s] >= 0x80U && bnd_uni_ws_len_at(js, js_len, s) == 0U))) s++;
-        uint32_t id_len = s - id_s;
-        bool kw_regex = (prev_sig != '.' && prev_sig != '#') && (
-          (id_len == 2U && (memcmp(js + id_s, "in", 2U) == 0 || memcmp(js + id_s, "do", 2U) == 0)) ||
-          (id_len == 3U && memcmp(js + id_s, "new", 3U) == 0) ||
-          (id_len == 4U && (memcmp(js + id_s, "case", 4U) == 0 || memcmp(js + id_s, "void", 4U) == 0 || memcmp(js + id_s, "else", 4U) == 0)) ||
-          (id_len == 5U && (memcmp(js + id_s, "throw", 5U) == 0 || memcmp(js + id_s, "yield", 5U) == 0 || memcmp(js + id_s, "await", 5U) == 0)) ||
-          (id_len == 6U && (memcmp(js + id_s, "return", 6U) == 0 || memcmp(js + id_s, "typeof", 6U) == 0 || memcmp(js + id_s, "delete", 6U) == 0)) ||
-          (id_len == 10U && memcmp(js + id_s, "instanceof", 10U) == 0));
-        prev_sig = kw_regex ? '=' : 'I';
-        continue;
-      }
-      if ((sc == '+' || sc == '-') && s + 1U < js_len && js[s + 1U] == sc) {
-        s += 2U;
-        prev_sig = 'I';
-        continue;
-      }
-      if (sc == '[' || sc == '{' || sc == '(') dep++;
-      else if (sc == ']' || sc == '}') {
-        if (dep == 0U) {
-          if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) return false;
-          closed_outward++;
-          uint32_t after = bnd_skip_ws_and_comments(js, js_len, s + 1U);
-          if (after < js_len && js[after] == '=' && !(after + 1U < js_len && (js[after + 1U] == '=' || js[after + 1U] == '>'))) {
-            return true;
-          }
-          if (after + 2U <= js_len && (memcmp(js + after, "of", 2U) == 0 || memcmp(js + after, "in", 2U) == 0) &&
-              (after + 2U == js_len || !((js[after + 2U] >= 'a' && js[after + 2U] <= 'z') || (js[after + 2U] >= 'A' && js[after + 2U] <= 'Z') ||
-                                         (js[after + 2U] >= '0' && js[after + 2U] <= '9') || js[after + 2U] == '_' || js[after + 2U] == '$'))) {
-            return true;
-          }
-          /* In a pattern, an element is followed by `,`, its default `=` (handled above) or the end of the
-           * enclosing pattern. Anything else (`{ x }.x`, `[x][0]`, `[x]: v`) makes it an expression. */
-          if (after >= js_len || !(js[after] == ',' || js[after] == ']' || js[after] == '}')) return false;
-          prev_sig = sc;
-          s++;
-          continue;
-        }
-        dep--;
-      } else if (sc == ')' && dep > 0U) dep--;
-      else if (dep == 0U && (sc == ';' || sc == ')')) break;
-      prev_sig = sc;
-      s++;
-    next_destr_char:;
-    }
-  }
+  if (js[q] == ']' || js[q] == '}' || js[q] == ',') return bnd_is_destructuring_target_from(js, js_len, q, ref_flags);
   return false;
 }
 

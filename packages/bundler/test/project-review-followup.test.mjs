@@ -1130,3 +1130,55 @@ test('a read inside nested template substitutions is no write, real writes besid
   }
   await assertAllSameAsEsm(tmp, writes, { variants: [IMPORT_VARIANTS[0], IMPORT_VARIANTS[1]] });
 }));
+
+test('a destructuring write to a namespace import property throws whatever literals sit beside it', withTmp('pulsec-bnd-followup-ns-write-', async (tmp) => {
+  writeFiles(tmp, { 'live.mjs': 'export let a = 1;\nexport function f() { return this; }\n' });
+  const writes = {
+    'string-default': '[ns.a, b = ")"] = [5]',
+    'template-default': '[ns.a, b = `)`] = [5]',
+    'substitution-default': '[ns.a, b = `${`${0}`})`] = [5]',
+    'regex-default': '[ns.a, b = /[)]/] = [5]',
+    'comment': '[ns.a /* ) */] = [5]',
+    'object-string-default': '({ k: ns.a, s = ";" } = { k: 5 })',
+    'object-template-default': '({ k: ns.a, s = `}=${0}` } = { k: 5 })',
+    'nested': '[{ k: [ns.a] }, b = "]"] = [{ k: [5] }]',
+    'for-of': 'for ([ns.a, b = ")"] of [[5]]);',
+    'in-substitution': 'b = `${[ns.a, s = ")"] = [5]}`',
+  };
+  const reads = {
+    'substitution-text': 'b = `${ns.a}] = ${1}`',
+    'array-then-member': 'b = [ns.a, ")"][0]',
+    'object-then-member': 'b = ({ k: ns.a, s: "}" }).k',
+  };
+  const cases = { ...writes, ...reads };
+  for (const [name, stmt] of Object.entries(cases)) {
+    const file = path.join(tmp, `${name}.mjs`);
+    fs.writeFileSync(file, `import * as ns from "./live.mjs";\nlet r, b, s;\ntry { ${stmt}; r = "wrote"; } catch (e) { r = e.constructor.name; }\nglobalThis.__followup = [r, ns.a, typeof b];\n`);
+    delete globalThis.__followup;
+    await import(file);
+    const expected = globalThis.__followup;
+    assert.equal(expected[0], name in writes ? 'TypeError' : 'wrote', name);
+    for (const format of ['esm', 'cjs', 'iife']) {
+      for (const minify of [false, true]) {
+        const code = bundle({ entry: file, format, minify }).code;
+        assert.deepEqual(await runBundle(code, format, tmp), expected, `${name} ${format} minify=${minify}\n${code}`);
+      }
+    }
+  }
+}));
+
+test('a namespace call keeps its receiver when the function reads `this` after a template or a regex', withTmp('pulsec-bnd-followup-ns-this-', async (tmp) => {
+  const deps = {
+    'nested-template': 'export function f() { return `${`}`}` + (this === undefined); }',
+    'nested-template-3': 'export function f() { return `${`${`}{`}`}` + (this === undefined); }',
+    'regex-backtick': 'export function f() { const r = /`/; return r.source + (this === undefined); }',
+    'regex-class': 'export function f() { return /[`"}]/.source + (this === undefined); }',
+    'regex-after-return': 'export function f() { if (!this) return /`/; return "x" + (this === undefined); }',
+    'const-function': 'export const f = function () { return `${`}`}` + (this === undefined); };',
+    'template-in-params': 'export function f(a = `${`}`}`) { return a + (this === undefined); }',
+    'division': 'export function f() { const n = 4 / 2 / 1; return n + String(this === undefined); }',
+    'no-this': 'export function f() { return `${`}`}` + /`/.source; }',
+  };
+  for (const [name, source] of Object.entries(deps)) writeFiles(tmp, { [`dep-${name}.mjs`]: `${source}\n` });
+  await assertAllSameAsEsm(tmp, Object.fromEntries(Object.keys(deps).map((n) => [n, `import * as ns from "./dep-${n}.mjs";\nglobalThis.__followup = [ns.f(), (0, ns.f)()];`])), { variants: [['ns', '']] });
+}));
