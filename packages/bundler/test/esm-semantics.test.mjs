@@ -4095,3 +4095,84 @@ test('ESM semantics regressions (83689ce follow-up R1): conflicting/missing name
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (83689ce follow-up R1): external export * evaluation order and __proto__, case-expression ternaries, ?. before digits, \\u{...} identifiers', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-r1b-');
+  const L = n => `(globalThis.__r1Log ??= []).push(${JSON.stringify(n)});`;
+  try {
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      const ext = ['./x.mjs', './y.mjs', './z.mjs'];
+      const extFiles = { 'x.mjs': `${L('x')} export const v = 7;`, 'y.mjs': L('y'), 'z.mjs': `${L('z')} export const w = 1;` };
+
+      /* named import over two external stars: each namespace binding stays at its own statement */
+      globalThis.__r1Log = [];
+      const named = await bundleAndImport83689(dir, 'starOrderNamed', {
+        ...extFiles,
+        'barrel.mjs': "export * from './x.mjs'; import './y.mjs'; export * from './z.mjs';\n",
+        'entry.mjs': "import { v } from './barrel.mjs'; export { v };\n",
+      }, { ...cfg, external: ext });
+      assert.deepEqual([named.v, globalThis.__r1Log.join(',')], [7, 'x,y,z'], `named import keeps external order (${tag})`);
+
+      /* namespace import: the merged-namespace imports must not run an external module early */
+      if (cfg.splitting) {
+        globalThis.__r1Log = [];
+        const ns = await bundleAndImport83689(dir, 'starOrderNs', {
+          ...extFiles,
+          'barrel.mjs': "import './y.mjs'; export * from './x.mjs'; export * from './z.mjs';\n",
+          'entry.mjs': "import './z.mjs'; import * as ns from './barrel.mjs'; export const got = [ns.v, ns.w];\n",
+        }, { ...cfg, external: ext });
+        assert.deepEqual([ns.got, globalThis.__r1Log.join(',')], [[7, 1], 'z,y,x'], `namespace import keeps external order (${tag})`);
+      }
+
+      const proto = await bundleAndImport83689(dir, 'starProto', {
+        'x.mjs': 'const p = 5; export { p as __proto__ }; export const q = 1;\n',
+        'barrel.mjs': "export * from './x.mjs';\n",
+        'entry.mjs': "import * as ns from './barrel.mjs'; export const got = [Object.keys(ns), ns.__proto__];\n",
+      }, { ...cfg, external: ['./x.mjs'] });
+      assert.deepEqual(proto.got, [['__proto__', 'q'], 5], `__proto__ export through external star (${tag})`);
+
+      const caseBodies = {
+        caseTernary: 'switch (1) { case true?1:2:{init()} }',
+        caseNestedTernary: 'switch (2) { case true ? false ? 1 : 2 : 3:{init()} }',
+        caseParenObject: 'switch (1) { case ({x:1}).x:{init()} }',
+        caseArrayIndex: 'switch (1) { case [1][0]:{init()} }',
+        defaultAfterCase: 'switch (9) { case 1: break; default:{init()} }',
+      };
+      for (const [name, body] of Object.entries(caseBodies)) {
+        const mod = await bundleAndImport83689(dir, name, {
+          'dep.mjs': 'let calls = 0; export function score() { calls++; } export function count() { return calls; }\n',
+          'entry.mjs': `import { score as init, count } from './dep.mjs';\nexport function main(z = () => { ${body} }) { z(); return count(); }\n`,
+        }, cfg);
+        assert.equal(mod.main(), 1, `${name} (${tag})`);
+      }
+      const keys = await bundleAndImport83689(dir, 'caseTernaryObject', {
+        'dep.mjs': 'export function score() { return 1; }\n',
+        'entry.mjs': "import { score as init } from './dep.mjs';\nexport function main(z = () => { switch (1) { case 1: return init() ? { init: 3 } : { init: 4 }; } }) { return z().init; }\n",
+      }, cfg);
+      assert.equal(keys.main(), 3, `object after a ternary in a case body keeps its key (${tag})`);
+
+      const named2 = {
+        ternaryDotNumber: ['x = () => 1?.5:7;', 'x()', 0.5],
+        optionalChain: ['const o = { p: 4 }; x = () => o?.p;', 'x()', 4],
+        codePointEscapeDivision: ['const a = 8; x = function () { return \\u{61} / 2 };', 'x()', 4],
+        codePointEscapeThenRegexLike: ['const a = 8; x = function () { return \\u{61} / 2 / 2 };', 'x()', 2],
+      };
+      for (const [name, [body, call, expected]] of Object.entries(named2)) {
+        const mod = await bundleAndImport83689(dir, name, {
+          'entry.mjs': "export { x, run } from './dep.mjs';\n",
+          'dep.mjs': `await 0; export let x;\nexport function run() {\n  ${body}\n  return [${call}, x.name];\n}\n`,
+        }, cfg);
+        assert.deepEqual(mod.run(), [expected, 'x'], `${name} (${tag})`);
+      }
+
+      const esc = await bundleAndImport83689(dir, 'codePointEscapeKeyword', {
+        'entry.mjs': 'export function main() { let a = 5; return [\\u{61} instanceof Number, \\u{61} in {}, typeof \\u{61}]; }\n',
+      }, cfg);
+      assert.deepEqual(esc.main(), [false, false, 'number'], `\\u{61} before a keyword operator (${tag})`);
+    }
+  } finally {
+    delete globalThis.__r1Log;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

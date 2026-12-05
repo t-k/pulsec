@@ -75,10 +75,15 @@ static inline bool bnd_split_is_static_req(const bnd_req_t *rq) {
 /* Live external `import` statement that the emitter hoists for request `ri` of module `m`, or -1. */
 static inline int32_t bnd_split_ext_import_stmt(const bnd_mod_t *m, uint32_t ri) {
   const bnd_req_t *rq = &m->reqs[ri];
-  for (uint32_t s = 0; s < m->stmt_count; s++) {
-    if (m->stmts[s].is_live && m->stmts[s].kind == BND_STMT_IMPORT &&
-        m->stmts[s].is_external_import && m->stmts[s].start == rq->start) return (int32_t)s;
+  /* Statements are stored in source order: binary search for the one starting at the request */
+  uint32_t lo = 0, hi = m->stmt_count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (m->stmts[mid].start < rq->start) lo = mid + 1U;
+    else hi = mid;
   }
+  if (lo < m->stmt_count && m->stmts[lo].start == rq->start && m->stmts[lo].is_live &&
+      m->stmts[lo].kind == BND_STMT_IMPORT && m->stmts[lo].is_external_import) return (int32_t)lo;
   return -1;
 }
 
@@ -182,6 +187,9 @@ static inline bool bnd_split_collect_imports(const bnd_graph_t *g, const bnd_chu
  * Evaluation-order model
  * ------------------------------------------------------------------------- */
 
+/* Upper bound for module / request / chunk counts handled by the planner (keeps 32-bit size arithmetic exact) */
+#define BND_SPLIT_MAX_ITEMS 0x0FFFFFFFU
+
 #define BND_EVT_BODY 0ULL
 #define BND_EVT_CJS (1ULL << 62)
 #define BND_EVT_EXT (2ULL << 62)
@@ -210,6 +218,9 @@ typedef struct {
   uint64_t *nat;
   uint64_t *chk;
   uint32_t *chk_ci;        /* per chunk event: the chunk whose evaluation produced it */
+  uint8_t *nat_brk;        /* per native event: CommonJS call that runs at its import position (through a stub) */
+  uint32_t *run_of;        /* per module: index of its native run inside its chunk (bnd_split_runs) */
+  uint32_t *run_cnt;       /* per chunk: last run index seen (bnd_split_runs) */
   uint32_t evt_cap;
   uint32_t stamp;
   uint8_t *flag;           /* per module scratch */
@@ -222,6 +233,7 @@ static inline void bnd_split_model_free(bnd_split_model_t *md) {
   free(md->lists); free(md->req_base); free(md->req_ext_id); free(md->ext_stamp); free(md->cjs_stamp);
   free(md->vis_stamp); free(md->cvis_stamp); free(md->cvis_evt); free(md->frame_ci); free(md->frame_pos);
   free(md->nat); free(md->chk); free(md->chk_ci); free(md->flag);
+  free(md->nat_brk); free(md->run_of); free(md->run_cnt);
   bnd_split_scratch_free(&md->sc);
 }
 
@@ -232,7 +244,12 @@ static inline bool bnd_split_model_init(bnd_split_model_t *md, const bnd_graph_t
   md->req_base = (uint32_t *)malloc(((size_t)n + 1U) * sizeof(uint32_t));
   if (!md->req_base) return false;
   uint32_t total = 0;
-  for (uint32_t m = 0; m < n; m++) { md->req_base[m] = total; total += g->mods[m].req_count; }
+  for (uint32_t m = 0; m < n; m++) {
+    md->req_base[m] = total;
+    /* Keep every size computed below (`total * 2`, `n * 2 + total`) far from wrapping */
+    if (g->mods[m].req_count > BND_SPLIT_MAX_ITEMS - total) return false;
+    total += g->mods[m].req_count;
+  }
   md->req_base[n] = total;
   md->req_ext_id = (uint32_t *)malloc(((size_t)total + 1U) * sizeof(uint32_t));
   /* Dense ids for external specifiers (same specifier text == same external module instance) */
@@ -272,6 +289,10 @@ static inline bool bnd_split_model_init(bnd_split_model_t *md, const bnd_graph_t
   md->chk = (uint64_t *)malloc((size_t)md->evt_cap * sizeof(uint64_t));
   md->chk_ci = (uint32_t *)malloc((size_t)md->evt_cap * sizeof(uint32_t));
   md->flag = (uint8_t *)calloc((size_t)n + 1U, 1U);
+  md->nat_brk = (uint8_t *)calloc((size_t)md->evt_cap, 1U);
+  md->run_of = (uint32_t *)calloc((size_t)n + 1U, sizeof(uint32_t));
+  md->run_cnt = (uint32_t *)calloc((size_t)chunk_cap + 1U, sizeof(uint32_t));
+  if (!md->nat_brk || !md->run_of || !md->run_cnt) return false;
   if (!md->lists || !md->ext_stamp || !md->cjs_stamp || !md->vis_stamp || !md->cvis_stamp || !md->cvis_evt ||
       !md->frame_ci || !md->frame_pos || !md->nat || !md->chk || !md->chk_ci || !md->flag) return false;
   return bnd_split_scratch_init(&md->sc, n, chunk_cap);
@@ -326,7 +347,11 @@ static inline uint32_t bnd_split_native_order(bnd_split_model_t *md, uint32_t ro
     if (rq->target_mod < 0) continue;
     uint32_t tm = (uint32_t)rq->target_mod;
     if (g->mods[tm].is_cjs) {
-      if (cur_live && rq->kind == BND_REQ_IMPORT && md->mod_to_chunk[tm] >= 0) bnd_split_evt_cjs(md, md->nat, &len, tm);
+      if (cur_live && rq->kind == BND_REQ_IMPORT && md->mod_to_chunk[tm] >= 0) {
+        uint32_t before = len;
+        bnd_split_evt_cjs(md, md->nat, &len, tm);
+        if (len > before) md->nat_brk[before] = bnd_cjs_import_needs_stub(g, cm, rpos) ? 1U : 0U;
+      }
       continue;
     }
     if (md->vis_stamp[tm] != stamp) {
@@ -381,6 +406,13 @@ static inline uint32_t bnd_split_chunk_order(bnd_split_model_t *md, uint32_t rc)
       continue;
     }
     const bnd_chunk_plan_t *cp = &md->cplans[ci];
+    if (cp->entry_mod >= 0 && g->mods[cp->entry_mod].is_cjs && md->mod_to_chunk[cp->entry_mod] != (int32_t)ci &&
+        (cp->is_entry || cp->is_dynamic)) {
+      /* CommonJS entry facade: the wrapper lives in a definition chunk and is run here */
+      uint32_t before = len;
+      bnd_split_evt_cjs(md, md->chk, &len, (uint32_t)cp->entry_mod);
+      if (len > before) md->chk_ci[before] = ci;
+    }
     for (uint32_t i = 0; i < cp->mod_count; i++) {
       uint32_t mid = cp->mods[i];
       const bnd_mod_t *m = &g->mods[mid];
@@ -447,7 +479,10 @@ static inline int32_t bnd_split_move_flagged(bnd_split_model_t *md, uint32_t src
     if (md->flag[sp->mods[k]] == want) { if (!moved) first = sp->mods[k]; moved++; }
   }
   int32_t dst = -1;
-  if (moved > 0U && moved < sp->mod_count) dst = bnd_split_new_chunk(md, first, suffix);
+  /* A CommonJS entry chunk may hand over all of its modules: it stays behind as a facade that imports the
+   * wrapper and runs it. */
+  bool facade = want == 1U && sp->entry_mod >= 0 && md->g->mods[sp->entry_mod].is_cjs && md->flag[sp->entry_mod] == 1U;
+  if (moved > 0U && (moved < sp->mod_count || facade)) dst = bnd_split_new_chunk(md, first, suffix);
   if (dst >= 0) {
     bnd_chunk_plan_t *dp = &md->cplans[dst];
     sp = &md->cplans[src];
@@ -559,7 +594,93 @@ static inline int bnd_split_repair(bnd_split_model_t *md, uint32_t nat_len, uint
       return dst >= 0 ? 1 : -1;
     }
   }
+  /* 4. Last resort: give one of the modules involved a chunk of its own (the module that should run now, else
+   *    the one that ran early). Single-module chunks import each other exactly like the modules do, so each
+   *    such split moves the plan toward native order and the number of chunks bounds the number of splits. */
+  for (uint32_t side = 0; side < 2U; side++) {
+    uint64_t e = side == 0U ? a : b;
+    if (BND_EVT_KIND(e) != BND_EVT_BODY) continue;
+    uint32_t xm = BND_EVT_ID(e);
+    int32_t xc = md->mod_to_chunk[xm];
+    if (xc < 0 || bnd_split_esm_count(md, (uint32_t)xc) < 2U) continue;
+    bool is_entry = (int32_t)xm == md->cplans[xc].entry_mod;
+    for (uint32_t k = 0; k < md->cplans[xc].mod_count; k++) {
+      uint32_t mid = md->cplans[xc].mods[k];
+      /* keep CommonJS wrappers with the modules that stay behind */
+      md->flag[mid] = (mid == xm || (is_entry && md->g->mods[mid].is_cjs)) ? 1U : 0U;
+    }
+    int32_t dst = bnd_split_move_flagged(md, (uint32_t)xc, is_entry ? 0U : 1U, "");
+    return dst >= 0 ? 1 : -1;
+  }
+  /*    Both are alone in their chunks: the order is broken by a chunk further up that hoists its imports over
+   *    its bodies (e.g. a shared chunk inside a cycle through several entries). Peel the next module to run
+   *    natively out of such a chunk, preferring chunks already being evaluated at the divergence. */
+  for (uint32_t pass = 0; pass < 2U; pass++) {
+    for (uint32_t j = at; j < nat_len; j++) {
+      uint64_t e = md->nat[j];
+      if (BND_EVT_KIND(e) != BND_EVT_BODY) continue;
+      uint32_t xm = BND_EVT_ID(e);
+      int32_t xc = md->mod_to_chunk[xm];
+      if (xc < 0 || bnd_split_esm_count(md, (uint32_t)xc) < 2U) continue;
+      if (pass == 0U && !(md->cvis_stamp[xc] == md->stamp && md->cvis_evt[xc] <= at)) continue;
+      bool is_entry = (int32_t)xm == md->cplans[xc].entry_mod;
+      for (uint32_t k = 0; k < md->cplans[xc].mod_count; k++) {
+        uint32_t mid = md->cplans[xc].mods[k];
+        md->flag[mid] = (mid == xm || (is_entry && md->g->mods[mid].is_cjs)) ? 1U : 0U;
+      }
+      int32_t dst = bnd_split_move_flagged(md, (uint32_t)xc, is_entry ? 0U : 1U, "");
+      return dst >= 0 ? 1 : -1;
+    }
+  }
   return 0;
+}
+
+/* The bodies of one chunk always run back to back. Modules of a chunk that natively run with something in
+ * between (the body of another chunk, an external module, a CommonJS call made at its import position) can
+ * therefore never share it: split every chunk into its native runs as seen from `root`. This settles in one
+ * pass what bnd_split_repair would otherwise find one divergence at a time.
+ * Returns 1 when a chunk was split, 0 when nothing changed, -1 on failure. */
+static inline int bnd_split_runs(bnd_split_model_t *md, uint32_t root) {
+  uint32_t nat_len = bnd_split_native_order(md, root);
+  uint32_t stamp = ++md->sc.stamp;
+  int32_t prev = -1;
+  bool any = false;
+  for (uint32_t j = 0; j < nat_len; j++) {
+    uint64_t e = md->nat[j];
+    if (BND_EVT_KIND(e) == BND_EVT_EXT) { prev = -1; continue; }
+    if (BND_EVT_KIND(e) == BND_EVT_CJS) { if (md->nat_brk[j]) prev = -1; continue; }
+    uint32_t m = BND_EVT_ID(e);
+    int32_t c = md->mod_to_chunk[m];
+    if (c < 0) continue;
+    if (md->sc.c_stamp[c] != stamp) {
+      md->sc.c_stamp[c] = stamp;
+      md->run_cnt[c] = 0U;
+    } else if (prev != c) {
+      md->run_cnt[c]++;
+      any = true;
+    }
+    md->sc.m_stamp[m] = stamp;
+    md->run_of[m] = md->run_cnt[c];
+    prev = c;
+  }
+  if (!any) return 0;
+  uint32_t old_count = md->cplan_count;
+  for (uint32_t ci = 0; ci < old_count; ci++) {
+    if (md->sc.c_stamp[ci] != stamp || md->run_cnt[ci] == 0U) continue;
+    uint32_t runs = md->run_cnt[ci] + 1U;
+    int32_t em = md->cplans[ci].entry_mod;
+    uint32_t keep = (em >= 0 && md->sc.m_stamp[em] == stamp) ? md->run_of[em] : 0U;
+    for (uint32_t r = 0; r < runs; r++) {
+      if (r == keep) continue;
+      const bnd_chunk_plan_t *cp = &md->cplans[ci];
+      for (uint32_t k = 0; k < cp->mod_count; k++) {
+        uint32_t mid = cp->mods[k];
+        md->flag[mid] = (md->sc.m_stamp[mid] == stamp && md->run_of[mid] == r) ? 1U : 0U;
+      }
+      if (bnd_split_move_flagged(md, ci, 1U, "") < 0) return -1;
+    }
+  }
+  return 1;
 }
 
 /* Move CommonJS wrappers that are required/imported from another chunk, or that must run through a stub, out of
@@ -592,8 +713,13 @@ static inline int bnd_split_isolate_cjs(bnd_split_model_t *md, const uint8_t *ne
     uint32_t qh = 0, qt = 0;
     for (uint32_t k = 0; k < cp->mod_count; k++) {
       uint32_t mid = cp->mods[k];
-      if (!g->mods[mid].is_cjs || (int32_t)mid == cp->entry_mod) continue;
-      if (cross_used[mid] || needs_stub[mid]) { md->flag[mid] = 1U; queue[qt++] = mid; }
+      if (!g->mods[mid].is_cjs) continue;
+      /* The entry's own wrapper only has to leave when another chunk requires it: that chunk must be able to
+       * load the definition without running the entry (`require()` cycles through a CommonJS entry). */
+      if ((int32_t)mid == cp->entry_mod ? cross_used[mid] : (cross_used[mid] || needs_stub[mid])) {
+        md->flag[mid] = 1U;
+        queue[qt++] = mid;
+      }
     }
     if (qt == 0U) continue;
     while (qh < qt) {
@@ -602,8 +728,7 @@ static inline int bnd_split_isolate_cjs(bnd_split_model_t *md, const uint8_t *ne
         const bnd_req_t *rq = &um->reqs[r];
         if (rq->kind != BND_REQ_REQUIRE || rq->target_mod < 0) continue;
         uint32_t dep = (uint32_t)rq->target_mod;
-        if (md->mod_to_chunk[dep] != (int32_t)ci || !g->mods[dep].is_cjs || md->flag[dep] ||
-            (int32_t)dep == cp->entry_mod) continue;
+        if (md->mod_to_chunk[dep] != (int32_t)ci || !g->mods[dep].is_cjs || md->flag[dep]) continue;
         md->flag[dep] = 1U;
         queue[qt++] = dep;
       }
@@ -660,6 +785,7 @@ static inline int bnd_split_extract_stranded(bnd_split_model_t *md) {
 static inline bool bnd_split_plan_order(const bnd_graph_t *g, bnd_chunk_plan_t **cplans_io, uint32_t *cplan_count_io,
                                         int32_t *mod_to_chunk, int32_t *stub_of_mod) {
   uint32_t n = g->mod_count;
+  if (n > BND_SPLIT_MAX_ITEMS || *cplan_count_io > BND_SPLIT_MAX_ITEMS) return false;
   uint32_t chunk_cap = *cplan_count_io + 2U * n + 4U;
   bnd_chunk_plan_t *grown = (bnd_chunk_plan_t *)realloc(*cplans_io, (size_t)chunk_cap * sizeof(bnd_chunk_plan_t));
   if (!grown) return false;
@@ -684,6 +810,9 @@ static inline bool bnd_split_plan_order(const bnd_graph_t *g, bnd_chunk_plan_t *
         if (bnd_cjs_import_needs_stub(g, mm, r)) needs_stub[mm->reqs[r].target_mod] = 1U;
       }
     }
+  }
+  for (uint32_t ci = 0, roots = md.cplan_count; ok && ci < roots; ci++) {
+    if (md.cplans[ci].entry_mod >= 0 && bnd_split_runs(&md, (uint32_t)md.cplans[ci].entry_mod) < 0) ok = false;
   }
   uint32_t next_root = 0;
   uint32_t max_iter = chunk_cap + 8U;

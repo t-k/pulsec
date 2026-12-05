@@ -53,7 +53,7 @@ async function runEntry(root, label, graph, entry, minify) {
   fs.mkdirSync(outDir);
   for (const e of graph.externals) fs.copyFileSync(path.join(dir, 'src', e), path.join(outDir, e));
   for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
-  const bundled = await loadAndLog(path.join(outDir, entry.replace(/\.mjs$/, '.js')));
+  const bundled = await loadAndLog(path.join(outDir, entry.replace(/\.[cm]js$/, '.js')));
   fs.rmSync(dir, { recursive: true, force: true });
   return { native, bundled, chunkCount: res.chunks.length };
 }
@@ -287,5 +287,125 @@ test('split order: random ESM + CommonJS graphs evaluate in native order', withT
   for (let seed = 1; seed <= 250; seed++) seeds.push(seed);
   for (const seed of seeds) {
     await assertNativeOrder(root, `cjs${seed}`, randomGraph(seed, true), [seed % 5 === 0]);
+  }
+}));
+
+test('split order (R1): entry imported by another entry inside a cycle, and a shared chunk in a cycle through entries', withTmpRoot(async root => {
+  /* a -> c, b ; b -> c, d ; d -> b: `c` and `d` are shared by both entries but `d` waits for `b` */
+  const entryEdge = {
+    entries: ['a.mjs', 'b.mjs'],
+    externals: [],
+    files: {
+      'a.mjs': `import './c.mjs'; import './b.mjs'; ${log('a')}`,
+      'b.mjs': `import './c.mjs'; import './d.mjs'; ${log('b')}`,
+      'c.mjs': log('c'),
+      'd.mjs': `import './b.mjs'; ${log('d')}`,
+    },
+  };
+  /* four entries; the shared chunk {m4, m5} sits in a cycle that passes through the entries (fuzzer seed 838) */
+  const deps = { m0: ['m1'], m1: ['m4', 'm5'], m2: [], m3: ['m5', 'm1'], m4: ['m0', 'm3', 'm2'], m5: ['m2', 'm0', 'm4'] };
+  const throughEntries = { entries: ['m0.mjs', 'm1.mjs', 'm2.mjs', 'm3.mjs'], externals: [], files: {} };
+  for (const [name, ds] of Object.entries(deps)) {
+    throughEntries.files[`${name}.mjs`] = `${ds.map(d => `import './${d}.mjs';`).join(' ')} ${log(name)}`;
+  }
+  for (const minify of [false, true]) {
+    const r = await runEntry(root, `entry-edge-${minify}`, entryEdge, 'a.mjs', minify);
+    assert.equal(r.bundled.order, 'c,d,b,a', `entry edge (minify=${minify})`);
+  }
+  await assertNativeOrder(root, 'entry-edge', entryEdge, [false]);
+  await assertNativeOrder(root, 'through-entries', throughEntries, [false, true]);
+}));
+
+test('split order (R1): require() cycle through a CommonJS entry loads without touching an uninitialized wrapper', withTmpRoot(async root => {
+  const graph = {
+    entries: ['a.mjs', 'x.cjs'],
+    externals: [],
+    files: {
+      'a.mjs': `import './p.cjs'; import './b.mjs'; ${log('a')}`,
+      'b.mjs': log('b'),
+      'p.cjs': `require('./x.cjs'); ${log('p')} module.exports = {};`,
+      'x.cjs': `require('./p.cjs'); ${log('x')} module.exports = { tag: 'x' };`,
+    },
+  };
+  for (const minify of [false, true]) {
+    const a = await runEntry(root, `cjs-entry-a-${minify}`, graph, 'a.mjs', minify);
+    assert.equal(a.bundled.order, 'x,p,b,a', `from a (minify=${minify})`);
+    const x = await runEntry(root, `cjs-entry-x-${minify}`, { ...graph, entries: ['a.mjs', 'x.cjs'] }, 'x.cjs', minify);
+    assert.equal(x.bundled.order, 'p,x', `from x (minify=${minify})`);
+    assert.equal(x.bundled.mod.default.tag, 'x');
+  }
+}));
+
+test('split order (R1): interleaved internal and external imports stay in native order and plan in bounded time', withTmpRoot(async root => {
+  const pairs = 300;
+  const files = {};
+  let entry = '';
+  const externals = [];
+  for (let i = 0; i < pairs; i++) {
+    entry += `import './m${i}.mjs'; import './x${i}.mjs';\n`;
+    files[`m${i}.mjs`] = `globalThis.__splitOrderLog.push('m${i}');\n`;
+    files[`x${i}.mjs`] = `globalThis.__splitOrderLog.push('x${i}');\n`;
+    externals.push(`./x${i}.mjs`);
+  }
+  files['entry.mjs'] = `${entry}${log('entry')}`;
+  const started = performance.now();
+  const r = await runEntry(root, 'interleaved', { entries: ['entry.mjs'], externals, files }, 'entry.mjs', false);
+  const elapsed = performance.now() - started;
+  assert.equal(r.bundled.order, r.native.order);
+  assert.ok(r.bundled.order.startsWith('m0,x0,m1,x1,m2,x2'), r.bundled.order.slice(0, 40));
+  /* generous bound: the cubic planner needed seconds for this size, the current one a few milliseconds */
+  assert.ok(elapsed < 5000, `bundling ${pairs} interleaved pairs took ${elapsed.toFixed(0)}ms`);
+}));
+
+/* Random graphs with imports of entries, CommonJS entries and up to four entries */
+function randomEntryGraph(seed) {
+  const r = mulberry32(seed);
+  const n = 3 + Math.floor(r() * 5);
+  const extCount = Math.floor(r() * 3);
+  const entryCount = Math.min(n, 1 + Math.floor(r() * 4));
+  const acyclic = r() < 0.6;
+  const mods = [];
+  for (let i = 0; i < n; i++) mods.push({ name: `m${i}`, cjs: r() < 0.3, deps: [] });
+  for (let i = 0; i < n; i++) {
+    const m = mods[i];
+    const k = Math.floor(r() * 4);
+    for (let j = 0; j < k; j++) {
+      if (!m.cjs && extCount && r() < 0.25) {
+        const e = `x${Math.floor(r() * extCount)}`;
+        if (!m.deps.includes(e)) m.deps.push(e);
+        continue;
+      }
+      const t = Math.floor(r() * n);
+      if (t === i || (acyclic && t <= i) || (m.cjs && !mods[t].cjs)) continue;
+      if (!m.deps.includes(`m${t}`)) m.deps.push(`m${t}`);
+    }
+  }
+  const fileOf = d => (d[0] === 'x' ? `./${d}.mjs` : `./${d}${mods[Number(d.slice(1))].cjs ? '.cjs' : '.mjs'}`);
+  const files = {};
+  for (const m of mods) {
+    files[fileOf(m.name).slice(2)] = m.cjs
+      ? `${m.deps.map(d => `require(${JSON.stringify(fileOf(d))});`).join('\n')}\n${log(m.name)}\nmodule.exports = { n: ${JSON.stringify(m.name)} };\n`
+      : `${m.deps.map(d => `import ${JSON.stringify(fileOf(d))};`).join('\n')}\n${log(m.name)}\nexport const n = ${JSON.stringify(m.name)};\n`;
+  }
+  const externals = [];
+  for (let i = 0; i < extCount; i++) {
+    files[`x${i}.mjs`] = `${log(`x${i}`)}\n`;
+    externals.push(`./x${i}.mjs`);
+  }
+  return {
+    files, externals,
+    entries: mods.slice(0, entryCount).map(m => fileOf(m.name).slice(2)),
+    desc: `seed=${seed} ${mods.map(m => `${m.name}${m.cjs ? '(cjs)' : ''}:[${m.deps}]`).join(' ')}`,
+  };
+}
+
+test('split order (R1): random graphs with entry-to-entry imports and CommonJS entries evaluate in native order', withTmpRoot(async root => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const graph = randomEntryGraph(seed);
+    for (let ei = 0; ei < graph.entries.length; ei++) {
+      const entry = graph.entries[ei];
+      const { native, bundled } = await runEntry(root, `ee${seed}-${ei}`, graph, entry, seed % 5 === 0);
+      assert.equal(bundled.order, native.order, `evaluation order entry=${entry} ${graph.desc}`);
+    }
   }
 }));

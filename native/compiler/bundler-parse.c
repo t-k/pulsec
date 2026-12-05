@@ -415,10 +415,26 @@ static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *to
   if (enclosing == 'B' && (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}'))) return 'B';
   /* `case x: { ... }`, `default: { ... }` and `label: { ... }` (but not `cond ? a : { ... }`) */
   if (enclosing == 'B' && b_is_p(src, pv, ':')) {
+    /* Walk back over the expression before the `:`. Every `?` at the same nesting level pairs with one `:`; if
+     * ours gets paired it belongs to a conditional (`case c ? 1 : 2: {` leaves the last `:` to `case`). Brackets
+     * are skipped as a unit, so `case ({ x: 1 }).x: {` is not misread. */
+    uint32_t depth = 0, colons = 1;
     for (uint32_t q = pk - 1U; q > min_k; q--) {
       const bnd_tok_t *t = &toks[q - 1U];
-      if (b_is_p(src, t, '?')) return '{';
-      if (b_is_p(src, t, '{') || b_is_p(src, t, ';') || b_is_p(src, t, '}')) return (q == pk - 2U) ? 'B' : '{';
+      if (b_is_p(src, t, ')') || b_is_p(src, t, ']')) { depth++; continue; }
+      if (b_is_p(src, t, '}')) {
+        if (depth == 0U && q == pk - 2U) return 'B'; /* `} label: {` */
+        depth++;
+        continue;
+      }
+      if (b_is_p(src, t, '(') || b_is_p(src, t, '[') || b_is_p(src, t, '{')) {
+        if (depth > 0U) { depth--; continue; }
+        return (b_is_p(src, t, '{') && q == pk - 2U) ? 'B' : '{'; /* `{ label: {` */
+      }
+      if (depth > 0U) continue;
+      if (b_is_p(src, t, ';')) return (q == pk - 2U) ? 'B' : '{'; /* `; label: {` */
+      if (b_is_p(src, t, ':')) { colons++; continue; }
+      if (b_is_p(src, t, '?') && --colons == 0U) return '{';
       if (t->kind == BT_IDENT && ((t->len == 4U && memcmp(src + t->start, "case", 4U) == 0) ||
                                   (t->len == 7U && memcmp(src + t->start, "default", 7U) == 0))) return 'B';
     }

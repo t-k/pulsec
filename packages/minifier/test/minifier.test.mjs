@@ -448,3 +448,10 @@ test('default initializers with object/array literals do not block mangling; des
   const pattern = minify('export function pick({ alpha, beta = [] }, gamma = {}) { return [alpha, beta.length, gamma]; }', { module: true }).code;
   assert.deepEqual((await load(pattern)).pick({ alpha: 1 }, 2), [1, 0, 2]);
 });
+
+test('code point escaped identifiers keep the space before keyword operators (83689ce follow-up R1)', async () => {
+  const load = async code => import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const out = minify('export function main() { let a = 5; const o = { 5: 1 }; return [\\u{61} instanceof Number, \\u{61} in o, typeof \\u{61}, \\u{61} / 5]; }\n', { module: true }).code;
+  assert.ok(!/\}instanceof|\}in /.test(out), out);
+  assert.deepEqual((await load(out)).main(), [false, true, 'number', 1]);
+});

@@ -2623,6 +2623,8 @@ static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
   if (is_ident_cont_byte(prev_ch) && is_ident_cont_byte(next_ch)) return true;
   /* An escaped identifier start (`\u0061`) glued to a word would extend it: `return \u0061` != `return\u0061` */
   if (next_ch == '\\' && next_kind == MT_IDENT && is_ident_cont_byte(prev_ch)) return true;
+  /* ... and one that ends with a code point escape (`\\u{61} in o`) must stay apart from the next word */
+  if (prev_ch == '}' && prev_kind == MT_IDENT && (is_ident_cont_byte(next_ch) || next_ch == '\\')) return true;
   if (prev_kind == MT_NUMBER && !prev_num_has_dot && next_ch == '.') return true;
   if (prev_ch == '+' && next_ch == '+') return true;
   if (prev_ch == '-' && next_ch == '-') return true;
