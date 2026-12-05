@@ -579,7 +579,7 @@ test('bundleDeclarationsSync keeps non-ASCII exports, inlined global scripts and
   assert.doesNotMatch(sideEffect.code, /import '\.\/(augment|global)'/);
   assert.match(sideEffect.code, /import 'some-pkg\/register';/);
   assert.match(sideEffect.code, /fromModule: string/);
-  assert.match(sideEffect.code, /declare global \{\n\s+interface Window \{\n\s+fromScript: string;/);
+  assert.match(sideEffect.code, /declare global \{\n\s*interface Window \{\n\s+fromScript: string;/);
 
   const merged = bundleDeclarationsSync({
     entry: 'src/index.ts',
@@ -588,4 +588,29 @@ test('bundleDeclarationsSync keeps non-ASCII exports, inlined global scripts and
   assert.deepEqual(merged.diagnostics, []);
   assert.doesNotMatch(merged.code, /\$1/);
   assert.equal((merged.code.match(/export interface 名/g) || []).length, 2);
+});
+
+test('bundleDeclarationsSync: global script references, multi-line literal types and type-only merged exports', () => {
+  const shadow = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: { 'src/index.ts': 'import "./global";\nexport interface Date { tag: string }\n', 'src/global.ts': 'interface Window { startAt: Date }\n' },
+  });
+  assert.deepEqual(shadow.diagnostics, []);
+  assert.match(shadow.code, /export type \{ Date\$1 as Date \}|Date\$1 as Date/);
+  assert.match(shadow.code, /declare global \{\ninterface Window \{\n\s+startAt: Date;/);
+
+  const literal = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: { 'src/index.ts': 'import "./global";\nexport const a: string = "x";\n', 'src/global.ts': 'type Message = `hello\nworld`;\n' },
+  });
+  assert.deepEqual(literal.diagnostics, []);
+  assert.ok(literal.code.includes('`hello\nworld`'), literal.code);
+
+  const typeOnly = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: { 'src/index.ts': 'export type { X } from "./dep";\n', 'src/dep.ts': 'export interface X { a: string }\nexport const X: number = 1;\n' },
+  });
+  assert.deepEqual(typeOnly.diagnostics, []);
+  assert.doesNotMatch(typeOnly.code, /^export (?:declare )?(?:interface|const) X/m);
+  assert.match(typeOnly.code, /export type \{ X \};/);
 });

@@ -415,3 +415,28 @@ test('bundleDeclarationsSync keeps inlined global scripts global and merged decl
   assert.deepEqual(clash.diagnostics, []);
   assert.deepEqual(diag(clash.code, "import { Flag, Other } from './bundle';\nexport const v: number = Flag.名 + Other;\n"), []);
 });
+
+test('bundleDeclarationsSync: global scripts keep their references, literal types and type-only exports stay exact', () => {
+  const diag = (code, consumer) => typecheckSingleDts(code, { 'consumer.ts': consumer }).map(d => d.code);
+  const shadow = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: { '/v/index.ts': 'import "./global";\nexport interface Date { tag: string }\n', '/v/global.ts': 'interface Window { startAt: Date }\n' },
+  });
+  assert.deepEqual(shadow.diagnostics, []);
+  assert.deepEqual(diag(shadow.code, "import type { Date as D } from './bundle';\nexport const n: number = window.startAt.getTime();\nexport const d: D = { tag: '' };\n"), []);
+
+  const literal = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: { '/v/index.ts': 'import "./global";\nexport const a: string = "x";\n', '/v/global.ts': 'type Message = `hello\nworld`;\n' },
+  });
+  assert.deepEqual(literal.diagnostics, []);
+  assert.deepEqual(diag(literal.code, "import './bundle';\nexport const m: Message = 'hello\\nworld';\n"), []);
+
+  const typeOnly = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: { '/v/index.ts': 'export type { X } from "./dep";\n', '/v/dep.ts': 'export interface X { a: string }\nexport const X: number = 1;\n' },
+  });
+  assert.deepEqual(typeOnly.diagnostics, []);
+  assert.deepEqual(diag(typeOnly.code, "import { X } from './bundle';\nexport const t: X = { a: '' };\n"), []);
+  assert.deepEqual(diag(typeOnly.code, "import { X } from './bundle';\nexport const leak = X;\n"), [1362]);
+});

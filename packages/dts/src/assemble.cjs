@@ -914,6 +914,21 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const moduleRenameMap = new Map();  // file -> Map<localName, globalName>
   for (const file of order) moduleRenameMap.set(file, new Map());
 
+  // 0. A script inlined into a module bundle keeps its declarations global (`declare global`). Inside
+  //    `declare global` a name still resolves through the bundle's module scope first, so every name
+  //    the script declares or mentions is reserved before anything else is named: a module-level
+  //    declaration of the same name is renamed and can no longer capture the script's references.
+  const entryIsModule = !modules.get(entry).isScript;
+  const isGlobalScript = file => file !== entry && entryIsModule && modules.get(file).isScript && !modules.get(file).hasAmbientModule;
+  const ANY_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu;
+  for (const file of order) {
+    if (!isGlobalScript(file)) continue;
+    for (const d of modules.get(file).decls) {
+      if (d.name) usedGlobalNames.add(d.name);
+      for (const m of d.raw.matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
+    }
+  }
+
   // 1. Allocate globally unique names for external imports (preventing collisions across packages).
   // Key: `${spec}\0${kind}\0${imported}` -> { spec, kind, imported, globalLocal, isType }
   const extBindings = new Map();
@@ -957,12 +972,6 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   //    A script inlined into a module bundle keeps its declarations global (`declare global`), so their
   //    names are reserved first and never renamed; a module declaration of the same name then shadows
   //    the global one, exactly as it did in its own file.
-  const entryIsModule = !modules.get(entry).isScript;
-  const isGlobalScript = file => file !== entry && entryIsModule && modules.get(file).isScript && !modules.get(file).hasAmbientModule;
-  for (const file of order) {
-    if (!isGlobalScript(file)) continue;
-    for (const d of modules.get(file).decls) if (d.name) usedGlobalNames.add(d.name);
-  }
   const allocOrder = [entry, ...order.filter(f => f !== entry)];
   for (const file of allocOrder) {
     if (isGlobalScript(file)) continue;
@@ -1416,6 +1425,15 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
   const globalScriptChunks = [];
   const inlineExportedMerge = new Map(); // globalName -> `${file}#${name}` of the declaration exported inline
+  // `file#name` keys whose declarations include a value (const, function, class, enum, namespace, ...).
+  // Exporting any one of merged declarations exports the whole symbol, so a type-only export of such a
+  // name must stay a trailing `export type { … }`.
+  const mergedWithValue = new Set();
+  for (const file of order) {
+    for (const d of modules.get(file).decls) {
+      if (d.name && d.kind !== 'type' && d.kind !== 'interface') mergedWithValue.add(`${file}#${d.name}`);
+    }
+  }
   for (const file of order) {
     const mod = modules.get(file);
     // A side-effect import of an inlined file is dropped, except for a script holding ambient module
@@ -1449,7 +1467,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const mergeKey = d.name ? `${file}#${d.name}` : null;
       const isMergePartner = !!(mergeKey && inlineExportedMerge.get(gname) === mergeKey);
       const canInlineExport = !!(pub && pub.globalName === gname && (!emittedDirectExports.has(gname) || isMergePartner) &&
-        (!pub.typeOnly || d.kind === 'type' || d.kind === 'interface'));
+        (!pub.typeOnly || ((d.kind === 'type' || d.kind === 'interface') && !mergedWithValue.has(mergeKey))));
 
       if (canInlineExport) {
         let line = rewritten;
@@ -1466,8 +1484,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
   if (diagnostics.length > 0) return { code: null, diagnostics };
   if (globalScriptChunks.length > 0) {
-    const body = globalScriptChunks.map(c => c.split('\n').map(l => (l ? `    ${l}` : l)).join('\n')).join('\n');
-    chunks.push(`declare global {\n${body}\n}`);
+    // No re-indentation: a multi-line template literal type would change its value.
+    chunks.push(`declare global {\n${globalScriptChunks.join('\n')}\n}`);
   }
 
   // 6c. Synthesized internal/exported namespaces (`declare namespace M { export { ... }; }`).
