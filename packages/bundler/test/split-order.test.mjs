@@ -1,0 +1,291 @@
+// Differential tests for `splitting: true` evaluation order: every entry of a bundle must run its modules in the
+// same order as native ESM runs the original sources (see native/compiler/bundler-split-order.h).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { bundle } from '../src/index.mjs';
+
+const tsvPath = new URL('../../../verification/pict/bundler-split-order.tsv', import.meta.url);
+const seedPath = new URL('../../../verification/pict/bundler-split-order.seed.tsv', import.meta.url);
+
+function parseTsv(url) {
+  const lines = fs.readFileSync(url, 'utf8').trim().split(/\r?\n/);
+  const headers = lines[0].split('\t');
+  return lines.slice(1).map(l => {
+    const cols = l.split('\t');
+    const obj = {};
+    headers.forEach((h, i) => { obj[h] = cols[i]; });
+    return obj;
+  });
+}
+
+const log = name => `globalThis.__splitOrderLog.push(${JSON.stringify(name)});`;
+
+async function loadAndLog(file) {
+  globalThis.__splitOrderLog = [];
+  try {
+    const mod = await import(pathToFileURL(file).href);
+    return { order: globalThis.__splitOrderLog.join(','), mod };
+  } catch (err) {
+    return { order: `ERR ${String(err).slice(0, 160)} @${globalThis.__splitOrderLog.join(',')}`, mod: null };
+  } finally {
+    delete globalThis.__splitOrderLog;
+  }
+}
+
+/* Evaluate one entry natively and from the split bundle, each in a fresh directory (separate module caches). */
+async function runEntry(root, label, graph, entry, minify) {
+  const dir = path.join(root, label);
+  for (const [rel, content] of Object.entries(graph.files)) {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', rel), content);
+  }
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+  const native = await loadAndLog(path.join(dir, 'src', entry));
+  const res = bundle({
+    entries: graph.entries.map(e => `src/${e}`), cwd: dir, format: 'esm',
+    splitting: true, treeshake: true, minify, external: graph.externals,
+  });
+  const outDir = path.join(dir, 'out');
+  fs.mkdirSync(outDir);
+  for (const e of graph.externals) fs.copyFileSync(path.join(dir, 'src', e), path.join(outDir, e));
+  for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+  const bundled = await loadAndLog(path.join(outDir, entry.replace(/\.mjs$/, '.js')));
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { native, bundled, chunkCount: res.chunks.length };
+}
+
+async function assertNativeOrder(root, label, graph, minifyModes) {
+  for (const minify of minifyModes) {
+    for (let ei = 0; ei < graph.entries.length; ei++) {
+      const tag = `${label} entry=${graph.entries[ei]} minify=${minify}`;
+      const { native, bundled } = await runEntry(root, `${label}-${ei}-${minify}`, graph, graph.entries[ei], minify);
+      assert.ok(!native.order.startsWith('ERR'), `native run failed (${tag}): ${native.order}`);
+      assert.equal(bundled.order, native.order, `evaluation order (${tag}) ${graph.desc ?? ''}`);
+    }
+  }
+}
+
+function withTmpRoot(fn) {
+  return async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pulsec-split-order-'));
+    try {
+      await fn(root);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+test('split order: shared CommonJS wrapper is initialized before a co-shared chunk requires it', withTmpRoot(async root => {
+  const graph = {
+    entries: ['a.mjs', 'b.mjs'],
+    externals: [],
+    files: {
+      'a.mjs': `import { c } from './c.mjs'; ${log('a')} export const v = c;`,
+      'b.mjs': `import e from './e.cjs'; import { c } from './c.mjs'; ${log('b')} export const v = e.x + c;`,
+      'c.mjs': `import e from './e.cjs'; ${log('c')} export const c = e.x;`,
+      'e.cjs': `const f = require('./f.cjs'); ${log('e')} module.exports = { x: f.y };`,
+      'f.cjs': `${log('f')} module.exports = { y: 7 };`,
+    },
+  };
+  for (const minify of [false, true]) {
+    const a = await runEntry(root, `cjs-a-${minify}`, graph, 'a.mjs', minify);
+    assert.equal(a.bundled.order, 'f,e,c,a', `a order minify=${minify}`);
+    assert.equal(a.bundled.mod.v, 7);
+    const b = await runEntry(root, `cjs-b-${minify}`, graph, 'b.mjs', minify);
+    assert.equal(b.bundled.order, b.native.order, `b order minify=${minify}`);
+    assert.equal(b.bundled.mod.v, 14);
+  }
+}));
+
+test('split order: dependency shared with another entry keeps its initialization order', withTmpRoot(async root => {
+  /* `e.cjs` reads the value `d` sets; entry b imports `e` first, entry a imports `d` first */
+  const cjsReader = {
+    entries: ['a.mjs', 'b.mjs'],
+    externals: [],
+    files: {
+      'a.mjs': `import { d } from './d.mjs'; import { c } from './c.mjs'; ${log('a')} export const v = c;`,
+      'b.mjs': `import e from './e.cjs'; import { c } from './c.mjs'; import { d } from './d.mjs'; ${log('b')} export const v = c + d.value;`,
+      'c.mjs': `import e from './e.cjs'; ${log('c')} export const c = e.seen;`,
+      'd.mjs': `${log('d')} globalThis.__splitOrderD = 7; export const d = { value: 7 };`,
+      'e.cjs': `${log('e')} module.exports = { seen: globalThis.__splitOrderD ?? 0 };`,
+    },
+  };
+  /* `f` and `e` share a chunk, but entry b imports `f`, external `y`, then `c -> d -> e` */
+  const externalBetween = {
+    entries: ['a.mjs', 'b.mjs'],
+    externals: ['./y.mjs'],
+    files: {
+      'a.mjs': `import { c } from './c.mjs'; ${log('a')} export const v = c;`,
+      'b.mjs': `import './f.mjs'; import './y.mjs'; import { c } from './c.mjs'; ${log('b')} export const v = c;`,
+      'c.mjs': `import { d } from './d.mjs'; ${log('c')} export const c = d;`,
+      'd.mjs': `import { e } from './e.mjs'; ${log('d')} export const d = e;`,
+      'e.mjs': `import './f.mjs'; ${log('e')} export const e = globalThis.__splitOrderY ?? 0;`,
+      'f.mjs': `${log('f')} export const f = 1;`,
+      'y.mjs': `${log('y')} globalThis.__splitOrderY = 7;`,
+    },
+  };
+  /* single entry, cycle b -> d -> c -> (external y, b): `d` reads what `y` sets */
+  const cycleExternal = {
+    entries: ['a.mjs'],
+    externals: ['./y.mjs'],
+    files: {
+      'a.mjs': `import { b } from './b.mjs'; ${log('a')} export const v = b;`,
+      'b.mjs': `import { d } from './d.mjs'; ${log('b')} export const b = d;`,
+      'c.mjs': `import './y.mjs'; import './b.mjs'; ${log('c')} export const c = 1;`,
+      'd.mjs': `import './c.mjs'; ${log('d')} export const d = globalThis.__splitOrderY ?? 0;`,
+      'y.mjs': `${log('y')} globalThis.__splitOrderY = 7;`,
+    },
+  };
+  try {
+    for (const minify of [false, true]) {
+      delete globalThis.__splitOrderD;
+      const r1 = await runEntry(root, `d-e-${minify}`, cjsReader, 'a.mjs', minify);
+      assert.equal(r1.bundled.order, 'd,e,c,a', `d before e (minify=${minify})`);
+      assert.equal(r1.bundled.mod.v, 7);
+      delete globalThis.__splitOrderY;
+      const r2 = await runEntry(root, `f-y-e-${minify}`, externalBetween, 'b.mjs', minify);
+      assert.equal(r2.bundled.order, 'f,y,e,d,c,b', `external between shared deps (minify=${minify})`);
+      assert.equal(r2.bundled.mod.v, 7);
+      delete globalThis.__splitOrderY;
+      const r3 = await runEntry(root, `cycle-y-${minify}`, cycleExternal, 'a.mjs', minify);
+      assert.equal(r3.bundled.order, 'y,c,d,b,a', `cycle with external first (minify=${minify})`);
+      assert.equal(r3.bundled.mod.v, 7);
+    }
+  } finally {
+    delete globalThis.__splitOrderD;
+    delete globalThis.__splitOrderY;
+  }
+}));
+
+/* Graph for one PICT row: entries import shared `A`/`B` in different orders over a common leaf `L`. */
+function pictGraph(row) {
+  const entryCount = Number(row.entries);
+  const imports = { e0: ['A', 'B'], e1: ['B', 'A'], e2: ['B'], A: ['L'], B: ['L'], L: [] };
+  const cjs = new Set();
+  const externals = [];
+  if (row.sharedCjs === 'first_import') {
+    cjs.add('C');
+    for (let i = 0; i < entryCount; i++) imports[`e${i}`].unshift('C');
+  } else if (row.sharedCjs === 'last_import') {
+    cjs.add('C');
+    for (let i = 0; i < entryCount; i++) imports[`e${i}`].push('C');
+  } else if (row.sharedCjs === 'required_chain') {
+    cjs.add('C');
+    cjs.add('D');
+    imports.C = ['D'];
+    imports.D = [];
+    imports.B.unshift('C');
+    imports.e1.unshift('C');
+  }
+  if (cjs.has('C') && !imports.C) imports.C = [];
+  if (row.external !== 'none') externals.push('./x.mjs');
+  if (row.external === 'before') imports.e0.unshift('x');
+  else if (row.external === 'between') imports.e0.splice(imports.e0.indexOf('B'), 0, 'x');
+  else if (row.external === 'after_leaf') imports.B.push('x');
+  if (row.cycle === 'shared_cycle') imports.L.push('A');
+  else if (row.cycle === 'via_entry') imports.L.push('e0');
+
+  const names = ['A', 'B', 'L', ...cjs];
+  for (let i = 0; i < entryCount; i++) names.push(`e${i}`);
+  const fileOf = n => (n === 'x' ? './x.mjs' : `./${n}${cjs.has(n) ? '.cjs' : '.mjs'}`);
+  const files = {};
+  for (const n of names) {
+    files[fileOf(n).slice(2)] = cjs.has(n)
+      ? `${imports[n].map(d => `require(${JSON.stringify(fileOf(d))});`).join('\n')}\n${log(n)}\nmodule.exports = { n: ${JSON.stringify(n)} };\n`
+      : `${imports[n].map(d => `import ${JSON.stringify(fileOf(d))};`).join('\n')}\n${log(n)}\nexport const n = ${JSON.stringify(n)};\n`;
+  }
+  if (externals.length) files['x.mjs'] = `${log('x')}\n`;
+  const entries = [];
+  for (let i = 0; i < entryCount; i++) entries.push(`e${i}.mjs`);
+  return { files, entries, externals, desc: JSON.stringify(row) };
+}
+
+test('split order PICT: seed rows are all present in bundler-split-order.tsv', () => {
+  const rowKeys = new Set(parseTsv(tsvPath).map(r => JSON.stringify(r)));
+  for (const s of parseTsv(seedPath)) {
+    assert.ok(rowKeys.has(JSON.stringify(s)), `Missing seed row: ${JSON.stringify(s)}`);
+  }
+});
+
+test('split order PICT: every row evaluates each entry in native ESM order', withTmpRoot(async root => {
+  const rows = parseTsv(tsvPath);
+  assert.ok(rows.length >= 15);
+  let i = 0;
+  for (const row of rows) {
+    await assertNativeOrder(root, `pict${i++}`, pictGraph(row), [row.minify === 'true']);
+  }
+}));
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* Random module graph: 3-7 modules, 1-3 entries, optional CommonJS modules, externals, and cycles. */
+function randomGraph(seed, allowCjs) {
+  const r = mulberry32(seed);
+  const n = 3 + Math.floor(r() * 5);
+  const extCount = Math.floor(r() * 3);
+  const entryCount = 1 + Math.floor(r() * 2.5);
+  const acyclic = r() < 0.6;
+  const mods = [];
+  for (let i = 0; i < n; i++) mods.push({ name: `m${i}`, cjs: allowCjs && i >= entryCount && r() < 0.3, deps: [] });
+  for (let i = 0; i < n; i++) {
+    const m = mods[i];
+    const k = Math.floor(r() * 4);
+    for (let j = 0; j < k; j++) {
+      if (!m.cjs && extCount && r() < 0.25) {
+        const e = `x${Math.floor(r() * extCount)}`;
+        if (!m.deps.includes(e)) m.deps.push(e);
+        continue;
+      }
+      const t = Math.floor(r() * n);
+      if (t === i || t < entryCount) continue;
+      if (acyclic && t <= i) continue;
+      if (m.cjs && !mods[t].cjs) continue;
+      if (!m.deps.includes(`m${t}`)) m.deps.push(`m${t}`);
+    }
+  }
+  const fileOf = d => (d[0] === 'x' ? `./${d}.mjs` : `./${d}${mods[Number(d.slice(1))].cjs ? '.cjs' : '.mjs'}`);
+  const files = {};
+  for (const m of mods) {
+    files[fileOf(m.name).slice(2)] = m.cjs
+      ? `${m.deps.map(d => `require(${JSON.stringify(fileOf(d))});`).join('\n')}\n${log(m.name)}\nmodule.exports = { n: ${JSON.stringify(m.name)} };\n`
+      : `${m.deps.map(d => `import ${JSON.stringify(fileOf(d))};`).join('\n')}\n${log(m.name)}\nexport const n = ${JSON.stringify(m.name)};\n`;
+  }
+  const externals = [];
+  for (let i = 0; i < extCount; i++) {
+    files[`x${i}.mjs`] = `${log(`x${i}`)}\n`;
+    externals.push(`./x${i}.mjs`);
+  }
+  return {
+    files, externals,
+    entries: mods.slice(0, entryCount).map(m => `${m.name}.mjs`),
+    desc: `seed=${seed} ${mods.map(m => `${m.name}${m.cjs ? '(cjs)' : ''}:[${m.deps}]`).join(' ')}`,
+  };
+}
+
+test('split order: random ESM graphs evaluate in native order', withTmpRoot(async root => {
+  for (let seed = 1; seed <= 250; seed++) {
+    await assertNativeOrder(root, `esm${seed}`, randomGraph(seed, false), [seed % 5 === 0]);
+  }
+}));
+
+test('split order: random ESM + CommonJS graphs evaluate in native order', withTmpRoot(async root => {
+  /* 1465..2996 include shapes that once diverged (CJS call hoisted behind an external, two-way cyclic chunk) */
+  const seeds = [1465, 1469, 1752, 2180, 2238, 2401, 2503, 2710, 2845, 2996, 4212];
+  for (let seed = 1; seed <= 250; seed++) seeds.push(seed);
+  for (const seed of seeds) {
+    await assertNativeOrder(root, `cjs${seed}`, randomGraph(seed, true), [seed % 5 === 0]);
+  }
+}));

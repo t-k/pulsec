@@ -390,3 +390,24 @@ test('Sol R1 minifier regressions: async() call, for ((x) of), target()\\n{}, co
   const m19 = minify('function f(descriptive = value => value) { return descriptive.name; } export const r = f();', { module: true, keepNames: true }).code;
   assert.equal(runJs(m19.replace('export const r=', 'return ')), 'descriptive');
 });
+
+test('default-parameter object keys, nested function defaults, and escaped identifiers survive module mangling (83689ce follow-up)', async () => {
+  const load = async code => import(`data:text/javascript,${encodeURIComponent(code)}`);
+
+  const keys = minify('function score() { return 1; }\nconst two = 2;\nexport function run(z = { init: 2, score: two }) { return z; }\nexport const k = score;\n', { module: true });
+  const keysMod = await load(keys.code);
+  assert.deepEqual(keysMod.run(), { init: 2, score: 2 });
+  assert.equal(keysMod.k(), 1);
+
+  /* The `{` of a default-parameter function body must not be taken for the outer function body */
+  const nested = minify('const outerValue = 5;\nexport function run(make = function () { var outerValue = 1; return outerValue; }, extra = { outerValue }) { var local = outerValue + make(); return [local, extra.outerValue]; }\n', { module: true });
+  const nestedMod = await load(nested.code);
+  assert.deepEqual(nestedMod.run(), [6, 5]);
+
+  const arrow = minify('const base = 4;\nexport const run = (o = { base: base, twice: () => { return base * 2; } }) => { const base2 = o.base + o.twice(); return base2; };\n', { module: true });
+  assert.equal((await load(arrow.code)).run(), 12);
+
+  const escaped = minify('export let x; x = function (\\u0061) { return \\u0061 / 2; };\n', { module: true });
+  assert.ok(!/return\\u0061/.test(escaped.code), escaped.code);
+  assert.equal((await load(escaped.code)).x(8), 4);
+});

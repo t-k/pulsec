@@ -1,0 +1,8 @@
+entries	sharedCjs	external	cycle	minify
+1	none	none	none	false
+2	required_chain	none	none	false
+2	none	between	none	false
+1	none	before	shared_cycle	false
+2	first_import	between	none	true
+3	last_import	after_leaf	via_entry	true
+2	first_import	none	none	false

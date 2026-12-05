@@ -1,0 +1,5 @@
+entries: 1, 2, 3
+sharedCjs: none, first_import, last_import, required_chain
+external: none, before, between, after_leaf
+cycle: none, shared_cycle, via_entry
+minify: false, true

@@ -3876,3 +3876,169 @@ test('ESM semantics regressions (ef52e8f R2 review): shared CJS+ESM isolation, e
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* -------------------------------------------------------------------------
+ * 83689ce follow-up: default-param blocks, NamedEvaluation scanner, external `export *`
+ * ------------------------------------------------------------------------- */
+async function bundleAndImport83689(dir, name, files, { entry = 'entry.mjs', format = 'esm', splitting, minify, external = [] }) {
+  const srcDir = path.join(dir, name, 'src');
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, rel), content, 'utf8');
+  }
+  fs.writeFileSync(path.join(dir, name, 'package.json'), JSON.stringify({ type: 'module' }));
+  const outDir = path.join(dir, name, `out-${format}-${splitting}-${minify}`);
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const e of external) if (e.startsWith('./')) fs.copyFileSync(path.join(srcDir, e), path.join(outDir, e));
+  const res = bundle({ entry: `src/${entry}`, cwd: path.join(dir, name), format, splitting, treeshake: true, minify, keepNames: true, external });
+  const ext = format === 'cjs' ? '.cjs' : '.js';
+  for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName.replace(/\.js$/, ext)), ch.code, 'utf8');
+  const entryCh = res.chunks.find(c => c.isEntry);
+  const mod = await import(pathToFileURL(path.join(outDir, entryCh.fileName.replace(/\.js$/, ext))).href);
+  return format === 'cjs' ? (mod.default ?? mod) : mod;
+}
+
+const esmConfigs83689 = [];
+for (const splitting of [false, true]) for (const minify of [false, true]) esmConfigs83689.push({ splitting, minify });
+
+test('ESM semantics regressions (83689ce follow-up): default-param static/nested/case/label blocks keep import references', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-dp-');
+  try {
+    const dep = 'export function score() { return 1; }\nexport const two = 2;\n';
+    const other = 'export const init = "other"; export const score = "o";\n';
+    const cases = {
+      staticBlock: ['z = class { static { init(); } }', 'return 2', 2],
+      arrowNestedBlock: ['z = () => { { return init(); } }', 'return z()', 1],
+      caseBlock: ['z = () => { switch (1) { case 1: { return init(); } } }', 'return z()', 1],
+      labelBlock: ['z = () => { lbl: { return init(); } }', 'return z()', 1],
+      blockAfterStatement: ['z = () => { two; { return init(); } }', 'return z()', 1],
+      blockAfterBlock: ['z = () => { if (two) {} { return init(); } }', 'return z()', 1],
+      twoStaticBlocks: ['z = class { static v = 0; static { this.v = init(); } static { this.v += two; } }', 'return z.v', 3],
+      ternaryObjects: ['z = () => { return two ? { init: 5 } : { init }; }', 'return z().init', 5],
+      explicitKeys: ['z = { init: 2, score: two }', 'return z', { init: 2, score: 2 }],
+      methodInBlock: ['z = () => { const o = { init() { return 9; } }; return o.init() + init(); }', 'return z()', 10],
+    };
+    for (const [name, [param, body, expected]] of Object.entries(cases)) {
+      const files = {
+        'dep.mjs': dep,
+        'other.mjs': other,
+        'entry.mjs': `import { score as init, two } from './dep.mjs';\nimport * as o from './other.mjs';\nexport function run(${param}) { ${body}; }\nexport const keep = o;\n`,
+      };
+      for (const cfg of esmConfigs83689) {
+        const mod = await bundleAndImport83689(dir, name, files, cfg);
+        assert.deepEqual(mod.run(), expected, `${name} (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (83689ce follow-up): NamedEvaluation body after newline, object-literal division, non-ASCII identifiers', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-ne-');
+  try {
+    const cases = {
+      arrowFnNewline: ['  x = () => function ()\n  { return 3; };', 'x()()', 3],
+      arrowClassNewline: ['  x = () => class extends Object\n  { static v = 3; };', 'x().v', 3],
+      arrowAsyncFnNewline: ['  x = () => async function ()\n  { return 3; };', 'typeof x()', 'function'],
+      fnThenStatement: ['  x = () => function () { return 6; }\n  const q = 1;', 'x()() + q', 7],
+      objectDivision: ['  x = function () { return { valueOf: () => 8 } / 2; };', 'x()', 4],
+      nestedObjectDivision: ['  x = function () { const o = { a: { valueOf: () => 8 } / 2 }; return o.a; };', 'x()', 4],
+      blockThenRegex: ['  x = function () { if (true) { } /}/.test("}"); return 3; };', 'x()', 3],
+      objectMemberRegex: ['  x = function () { return { r: /}/ }.r.test("}"); };', 'x()', true],
+      arrowObjectDivision: ['  x = () => ({ valueOf: () => 8 }) / 2;', 'x()', 4],
+      unicodeArrowParam: ['  x = 値 => 値 / 2;', 'x(8)', 4],
+      unicodeDivision: ['  x = (値) => { return 値 / 2; };', 'x(8)', 4],
+      unicodeLocals: ['  x = function (値) { const é = 値 / 2; return é / 2; };', 'x(8)', 2],
+      escapedIdentifier: ['  x = function (\\u0061) { return \\u0061 / 2; };', 'x(8)', 4],
+      nbspBeforeDivision: ['  x = (v) => { return v / 2; };', 'x(8)', 4],
+      labelBlockThenRegex: ['  x = function () { a: { break a; } /}/.test("}"); return 3; };', 'x()', 3],
+      ternaryObjectDivision: ['  x = function () { const v = true ? { valueOf: () => 8 } / 2 : { valueOf: () => 1 } / 2; return v; };', 'x()', 4],
+      templateObjectDivision: ['  x = function () { return `${ { valueOf: () => 8 } / 2 }`; };', 'x()', '4'],
+      classMethodObjectDivision: ['  x = class { m() { return { valueOf: () => 8 } / 2; } };', 'new x().m()', 4],
+    };
+    for (const [name, [body, call, expected]] of Object.entries(cases)) {
+      const files = {
+        'entry.mjs': "export { x, run } from './dep.mjs';\n",
+        'dep.mjs': `await 0; export let x;\nexport function run() {\n${body}\n  return [${call}, x.name];\n}\n`,
+      };
+      for (const cfg of esmConfigs83689) {
+        const mod = await bundleAndImport83689(dir, name, files, cfg);
+        assert.deepEqual(mod.run(), [expected, 'x'], `${name} (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ESM semantics regressions (83689ce follow-up): external export * via namespace import and multiple providers, CJS-output default/live re-exports', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-ext-');
+  try {
+    const twoStars = "export * from 'node:path'; export * from 'node:url';\n";
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      const ns = await bundleAndImport83689(dir, 'nsStar', {
+        'bridge.mjs': "export * from 'node:path';\n",
+        'entry.mjs': "import * as p from './bridge.mjs'; export const kind = typeof p.basename; export const listed = Object.keys(p).includes('basename'); export const hasDefault = 'default' in p;\n",
+      }, cfg);
+      assert.deepEqual([ns.kind, ns.listed, ns.hasDefault], ['function', true, false], `namespace over external star (${tag})`);
+
+      const direct = await bundleAndImport83689(dir, 'nsDirect', {
+        'bridge.mjs': "export * from 'node:path';\n",
+        'entry.mjs': "import * as p from './bridge.mjs'; export const v = p.basename('/a/b');\n",
+      }, cfg);
+      assert.equal(direct.v, 'b', `direct namespace member (${tag})`);
+
+      const nsTwo = await bundleAndImport83689(dir, 'nsTwo', {
+        'bridge.mjs': `${twoStars}export const own = 1;\n`,
+        'entry.mjs': "import * as p from './bridge.mjs'; export const v = [typeof p.basename, typeof p.pathToFileURL, p.own, Object.keys(p).includes('own')];\n",
+      }, cfg);
+      assert.deepEqual(nsTwo.v, ['function', 'function', 1, true], `namespace over two external stars (${tag})`);
+
+      const nsDeep = await bundleAndImport83689(dir, 'nsDeep', {
+        'inner.mjs': "export * from 'node:path'; export const sep = 'mine';\n",
+        'bridge.mjs': "export * from './inner.mjs';\n",
+        'entry.mjs': "import * as p from './bridge.mjs'; export const v = [typeof p.basename, p.sep];\n",
+      }, cfg);
+      assert.deepEqual(nsDeep.v, ['function', 'mine'], `transitive external star, local export wins (${tag})`);
+
+      const named = await bundleAndImport83689(dir, 'namedTwo', {
+        'bridge.mjs': twoStars,
+        'entry.mjs': "import { basename, pathToFileURL } from './bridge.mjs'; export const a = basename('/a/b'); export const b = typeof pathToFileURL;\n",
+      }, cfg);
+      assert.deepEqual([named.a, named.b], ['b', 'function'], `named imports over two external stars (${tag})`);
+
+      const reexp = await bundleAndImport83689(dir, 'reexpThree', {
+        'bridge.mjs': `${twoStars}export * from 'node:os';\n`,
+        'entry.mjs': "export { basename, pathToFileURL, EOL } from './bridge.mjs';\n",
+      }, cfg);
+      assert.deepEqual([reexp.basename('/a/b'), typeof reexp.pathToFileURL, typeof reexp.EOL], ['b', 'function', 'string'], `re-export over three external stars (${tag})`);
+    }
+
+    for (const minify of [false, true]) {
+      const cfg = { format: 'cjs', splitting: false, minify };
+      const def = await bundleAndImport83689(dir, 'cjsDefault', {
+        'entry.mjs': "export { default as p, basename as b } from 'node:path';\n",
+      }, cfg);
+      assert.equal(typeof def.p.basename, 'function', `CJS output external default (minify=${minify})`);
+      assert.equal(def.b('/x/y'), 'y', `CJS output external named (minify=${minify})`);
+
+      const live = await bundleAndImport83689(dir, 'cjsLive', {
+        'ext.mjs': 'export let x = 1; export function bump() { x = 3; }\n',
+        'entry.mjs': "export { x, bump } from './ext.mjs';\n",
+      }, { ...cfg, external: ['./ext.mjs'] });
+      assert.equal(live.x, 1, `CJS output external live binding before (minify=${minify})`);
+      live.bump();
+      assert.equal(live.x, 3, `CJS output external live binding after (minify=${minify})`);
+
+      const cjsNamed = await bundleAndImport83689(dir, 'cjsNamedTwo', {
+        'bridge.mjs': twoStars,
+        'entry.mjs': "import { basename, pathToFileURL } from './bridge.mjs'; import * as p from './bridge.mjs'; export const a = basename('/a/b'); export const b = typeof pathToFileURL; export const c = Object.keys(p).includes('dirname');\n",
+      }, cfg);
+      assert.deepEqual([cjsNamed.a, cjsNamed.b, cjsNamed.c], ['b', 'function', true], `CJS output over two external stars (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
