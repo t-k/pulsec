@@ -769,3 +769,23 @@ test('a class field after a keyword-spelled field keeps its name', () => {
     }
   }
 });
+
+test('yield before a line break in a braceless body of a generator ends the statement, whatever the next line starts with', () => {
+  const heads = ['for (let value = 0, n = 0; n < 1; n++)', 'for (const value of [5])', 'if (1)', 'lbl:', 'if (0) ; else'];
+  const nexts = ['(seen.push(value))', '[seen.push(value)]', '+ seen.push(value)', '- seen.push(value)', '`${seen.push(value)}`', '++\nvalue'];
+  for (const head of heads) {
+    for (const next of nexts) {
+      for (const gen of ['function* g()', '({ *g() {', 'class { static *g() {']) {
+        const open = gen.startsWith('(') ? `const o = ${gen}` : gen.startsWith('class') ? `const o = ${gen}` : gen;
+        const close = gen.startsWith('(') ? '} });' : gen.startsWith('class') ? '} };' : '';
+        const body = ` let value = 9; const seen = []; ${head} yield\n${next}; return seen; }${close}`;
+        const it = gen.startsWith('function*') ? 'g()' : 'o.g()';
+        sameResult(`${open} {${body} const it = ${it}; let r; while (!(r = it.next()).done); return r.value;`);
+      }
+      // A function that is no generator reads yield as a name: the next line can continue it.
+      if (!next.startsWith('++')) {
+        sameResult(`function f(yield) { let value = 9; const seen = []; ${head} yield\n${next}; return seen; } return f(function () { return 1; });`);
+      }
+    }
+  }
+});

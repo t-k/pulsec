@@ -1756,18 +1756,21 @@ static bool is_async_kw(const uint8_t *src, const min_tok_t *toks, uint32_t a) {
          tok_eq(src, &toks[a], "async", 5U);
 }
 
-/* True when the statement token `toks[idx]` sits in the body of an async function (or async arrow with a
- * block body), where `await` always takes an operand, even one on the next line. Walks back to the
- * nearest unclosed `{` that opens a function body; blocks of statements in between are passed through.
- * Only called for an `await` before a line break, so the backward walk stays rare. At the top level it
- * returns false: script code treats `await` as a name, and module callers do not ask. */
-static bool enclosing_function_is_async(const uint8_t *src, const min_tok_t *toks, uint32_t idx) {
+#define MIN_FN_ASYNC 1U
+#define MIN_FN_GENERATOR 2U
+
+/* The kind (MIN_FN_ASYNC, MIN_FN_GENERATOR) of the function whose body holds the statement token
+ * `toks[idx]`: in an async function `await` always takes an operand, even one on the next line, and in a
+ * generator a line break after `yield` always ends it. Walks back to the nearest unclosed `{` that opens
+ * a function body; blocks of statements in between are passed through. Only called for an `await` or
+ * `yield` before a line break, so the backward walk stays rare. At the top level it returns 0. */
+static uint32_t enclosing_function_kind(const uint8_t *src, const min_tok_t *toks, uint32_t idx) {
   uint32_t depth = 0U;
   for (uint32_t p = idx; p-- > 0U;) {
     const min_tok_t *t = &toks[p];
     if (t->kind == MT_TEMPLATE) {
       /* A substitution counts as a bracket pair (scanning backwards, a closing chunk opens one). */
-      if (tmpl_opens_subst(src, t)) { if (depth == 0U) return false; depth--; }
+      if (tmpl_opens_subst(src, t)) { if (depth == 0U) return 0U; depth--; }
       if (tmpl_closes_subst(src, t)) depth++;
       continue;
     }
@@ -1775,7 +1778,7 @@ static bool enclosing_function_is_async(const uint8_t *src, const min_tok_t *tok
     uint8_t c = t->first_ch;
     if (c == '}' || c == ')' || c == ']') { depth++; continue; }
     if (c == '(' || c == '[') {
-      if (depth == 0U) return false; /* inside an expression: no statement context to judge */
+      if (depth == 0U) return 0U; /* inside an expression: no statement context to judge */
       depth--;
       continue;
     }
@@ -1783,18 +1786,18 @@ static bool enclosing_function_is_async(const uint8_t *src, const min_tok_t *tok
     if (depth > 0U) { depth--; continue; }
     /* An unclosed `{`: the body of a function, or a block to look past. */
     uint32_t pb = prev_code_idx(toks, p);
-    if (pb == UINT32_MAX) return false;
+    if (pb == UINT32_MAX) return 0U;
     if (tok_eq(src, &toks[pb], "=>", 2U)) {
       uint32_t params = prev_code_idx(toks, pb);
-      if (params == UINT32_MAX) return false;
+      if (params == UINT32_MAX) return 0U;
       if (is_punct_ch(src, &toks[params], ')')) params = find_open_paren_back(src, toks, params);
-      return params != UINT32_MAX && is_async_kw(src, toks, prev_code_idx(toks, params));
+      return (params != UINT32_MAX && is_async_kw(src, toks, prev_code_idx(toks, params))) ? MIN_FN_ASYNC : 0U;
     }
     if (is_punct_ch(src, &toks[pb], ')')) {
       uint32_t open = find_open_paren_back(src, toks, pb);
-      if (open == UINT32_MAX) return false;
+      if (open == UINT32_MAX) return 0U;
       uint32_t h = prev_code_idx(toks, open);
-      if (h == UINT32_MAX) return false;
+      if (h == UINT32_MAX) return 0U;
       if (toks[h].kind == MT_IDENT && (toks[h].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) == 0U &&
           (tok_eq(src, &toks[h], "if", 2U) || tok_eq(src, &toks[h], "for", 3U) || tok_eq(src, &toks[h], "while", 5U) ||
            tok_eq(src, &toks[h], "switch", 6U) || tok_eq(src, &toks[h], "catch", 5U) || tok_eq(src, &toks[h], "with", 4U))) {
@@ -1815,22 +1818,24 @@ static bool enclosing_function_is_async(const uint8_t *src, const min_tok_t *tok
         for (;;) {
           if (is_punct_ch(src, &toks[q], ']')) d++;
           else if (is_punct_ch(src, &toks[q], '[') && --d == 0U) break;
-          if (q == 0U) return false;
+          if (q == 0U) return 0U;
           q--;
         }
         q = prev_code_idx(toks, q);
       } else if (toks[q].kind == MT_STRING || toks[q].kind == MT_NUMBER) {
         q = prev_code_idx(toks, q);
       }
-      if (q != UINT32_MAX && is_punct_ch(src, &toks[q], '*')) q = prev_code_idx(toks, q);
+      uint32_t kind = 0U;
+      if (q != UINT32_MAX && is_punct_ch(src, &toks[q], '*')) { kind |= MIN_FN_GENERATOR; q = prev_code_idx(toks, q); }
       if (q != UINT32_MAX && tok_eq(src, &toks[q], "function", 8U)) q = prev_code_idx(toks, q);
-      return is_async_kw(src, toks, q);
+      if (is_async_kw(src, toks, q)) kind |= MIN_FN_ASYNC;
+      return kind;
     }
     /* `else {`, `try {`, `finally {`, `do {`, a label's block or a plain block: look further out. A class
      * static block or an object literal cannot hold the statement being judged in valid async code. */
-    if (toks[pb].kind == MT_IDENT && tok_eq(src, &toks[pb], "static", 6U)) return false;
+    if (toks[pb].kind == MT_IDENT && tok_eq(src, &toks[pb], "static", 6U)) return 0U;
   }
-  return false;
+  return 0U;
 }
 
 /* `stmt` is set when `body` starts a statement rather than a concise arrow body; `is_mod` for module code. */
@@ -1851,7 +1856,7 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
                         * anywhere in module code); elsewhere it is a plain identifier. `yield` never does:
                         * a line break after it ends it in a generator, and elsewhere it is a name. */
                        (tok_eq(src, pt, "await", 5U) &&
-                        (stmt ? (is_mod || enclosing_function_is_async(src, toks, body))
+                        (stmt ? (is_mod || (enclosing_function_kind(src, toks, body) & MIN_FN_ASYNC) != 0U)
                               : concise_arrow_is_async(src, toks, body))) ||
                        tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) ||
                        /* `of` is an operator only in a `for` head, which the tokenizer marks */
@@ -1869,6 +1874,12 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
     else if (is_postfix_update(pt)) prev_ends_expr = true;
   }
   if (!prev_ends_expr) return false;
+  /* In a generator, `yield` before a line break is a whole expression (no line break may stand between
+   * it and its operand), so the statement ends whatever the next line starts with. */
+  if (stmt && pt->kind == MT_IDENT && (pt->flags & MTF_PROP_ACCESS) == 0U && tok_eq(src, pt, "yield", 5U) &&
+      (enclosing_function_kind(src, toks, body) & MIN_FN_GENERATOR) != 0U) {
+    return true;
+  }
 
   const min_tok_t *ct = &toks[k];
   if ((is_punct_ch(src, ct, '{') || is_heritage_extends(src, toks, k)) && header_awaits_body(src, toks, k, body)) {
