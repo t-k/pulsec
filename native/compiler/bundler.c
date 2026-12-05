@@ -2299,6 +2299,54 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
 }
 
 static bool bnd_is_simple_ident(const char *s);
+static void emit_external_reexport_attrs(tmt_min_buf_t *buf, const bnd_mod_t *em, const bnd_req_t *erq);
+
+/* Bind `__ext_nsx_m<mid>_<k>` to the namespace of every external module that module `mid` re-exports with
+ * `export *`, directly or through internal `export *` chains (first occurrence of each specifier, BFS order).
+ * Returns the number of bindings emitted. */
+static uint32_t emit_ext_star_ns_for_namespace(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_t mid, bool cjs) {
+  bool any_star = false;
+  for (uint32_t r = 0; r < g->mods[mid].req_count && !any_star; r++) any_star = g->mods[mid].reqs[r].is_star_reexport;
+  if (!any_star) return 0U;
+  uint8_t *vis = (uint8_t *)calloc(g->mod_count ? g->mod_count : 1U, 1U);
+  uint32_t *q = (uint32_t *)malloc((size_t)(g->mod_count ? g->mod_count : 1U) * sizeof(uint32_t));
+  bnd_u64_set_t seen = { NULL, 0, 0 };
+  uint32_t count = 0;
+  if (vis && q) {
+    uint32_t qh = 0, qt = 0;
+    vis[mid] = 1U;
+    q[qt++] = mid;
+    while (qh < qt) {
+      const bnd_mod_t *um = &g->mods[q[qh++]];
+      for (uint32_t r = 0; r < um->req_count; r++) {
+        const bnd_req_t *rq = &um->reqs[r];
+        if (!rq->is_star_reexport || rq->ns_alias) continue;
+        if (rq->is_external && rq->specifier) {
+          uint64_t h = bnd_fnv1a_cstr(rq->specifier);
+          if (bnd_u64_set_has(&seen, h) || !bnd_u64_set_add(&seen, h)) continue;
+          char nm[64];
+          int nl = snprintf(nm, sizeof(nm), "__ext_nsx_m%u_%u", mid, count++);
+          buf_cstr(buf, cjs ? "const " : "import * as ");
+          if (nl > 0 && (size_t)nl < sizeof(nm)) tmt_min_buf_append(buf, (const uint8_t *)nm, (size_t)nl);
+          buf_cstr(buf, cjs ? " = require(" : " from ");
+          bnd_json_append_escaped(buf, (const uint8_t *)rq->specifier, strlen(rq->specifier));
+          if (cjs) buf_cstr(buf, ")");
+          else emit_external_reexport_attrs(buf, um, rq);
+          buf_cstr(buf, ";\n");
+        } else if (rq->target_mod >= 0 && !vis[rq->target_mod] && !g->mods[rq->target_mod].is_cjs) {
+          vis[rq->target_mod] = 1U;
+          q[qt++] = (uint32_t)rq->target_mod;
+        }
+      }
+    }
+  } else {
+    buf->oom = true;
+  }
+  bnd_u64_set_free(&seen);
+  free(vis);
+  free(q);
+  return count;
+}
 
 static void emit_external_reexport_attrs(tmt_min_buf_t *buf, const bnd_mod_t *em, const bnd_req_t *erq) {
   if (em->js && erq->spec_end < erq->end && erq->end <= em->js_len) {
@@ -2313,9 +2361,74 @@ static void emit_external_reexport_attrs(tmt_min_buf_t *buf, const bnd_mod_t *em
   }
 }
 
-static void emit_external_reexport_stmt(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t req_idx) {
+static void emit_ext_star_ns_name(tmt_min_buf_t *buf, uint32_t mid, uint32_t req_idx) {
+  char nm[64];
+  int nl = snprintf(nm, sizeof(nm), "__ext_star_m%u_%u", mid, req_idx);
+  if (nl > 0 && (size_t)nl < sizeof(nm)) tmt_min_buf_append(buf, (const uint8_t *)nm, (size_t)nl);
+}
+
+/* Bind the namespaces of this module's external `export *` targets that are needed at runtime. They are emitted
+ * once, together with the first such statement, so they exist even when the sibling statements are tree-shaken. */
+static void emit_ext_star_ns_bindings(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t req_idx, bool cjs) {
+  for (uint32_t r = 0; r < em->req_count; r++) {
+    if (!em->reqs[r].ext_star_ns) continue;
+    if (r != req_idx) return; /* only the first flagged request emits the bindings */
+    break;
+  }
+  if (!em->reqs[req_idx].ext_star_ns) return;
+  for (uint32_t r = 0; r < em->req_count; r++) {
+    const bnd_req_t *rq = &em->reqs[r];
+    if (!rq->ext_star_ns || !rq->specifier) continue;
+    buf_cstr(buf, cjs ? "const " : "import * as ");
+    emit_ext_star_ns_name(buf, mid, r);
+    buf_cstr(buf, cjs ? " = require(" : " from ");
+    bnd_json_append_escaped(buf, (const uint8_t *)rq->specifier, strlen(rq->specifier));
+    if (cjs) buf_cstr(buf, ")");
+    else emit_external_reexport_attrs(buf, em, rq);
+    buf_cstr(buf, ";\n");
+  }
+}
+
+/* `const name = ("name" in A ? A : B)["name"];` for each name imported through several external `export *` of
+ * module `em` (the providing module is only known at runtime). Attached to statement `stmt_idx`. */
+static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t stmt_idx) {
+  for (uint32_t d = 0; d < em->decl_count; d++) {
+    const bnd_decl_t *dc = &em->decls[d];
+    if (!dc->ext_multi_star || dc->stmt_idx != stmt_idx || !dc->canonical_name) continue;
+    const char *ename = NULL;
+    for (uint32_t e = 0; e < em->export_count; e++) {
+      if (em->exports[e].decl_idx == (int32_t)d) { ename = em->exports[e].exported_name; break; }
+    }
+    if (!ename) continue;
+    uint32_t last = UINT32_MAX;
+    for (uint32_t r = 0; r < em->req_count; r++) if (em->reqs[r].ext_star_ns) last = r;
+    if (last == UINT32_MAX) continue;
+    buf_cstr(buf, "const ");
+    buf_cstr(buf, dc->canonical_name);
+    buf_cstr(buf, " = (");
+    for (uint32_t r = 0; r < em->req_count; r++) {
+      if (!em->reqs[r].ext_star_ns) continue;
+      if (r != last) {
+        bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
+        buf_cstr(buf, " in ");
+        emit_ext_star_ns_name(buf, mid, r);
+        buf_cstr(buf, " ? ");
+        emit_ext_star_ns_name(buf, mid, r);
+        buf_cstr(buf, " : ");
+      } else {
+        emit_ext_star_ns_name(buf, mid, r);
+      }
+    }
+    buf_cstr(buf, ")[");
+    bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
+    buf_cstr(buf, "];\n");
+  }
+}
+
+static void emit_external_reexport_stmt(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t req_idx) {
   const bnd_req_t *erq = &em->reqs[req_idx];
   if (!erq->specifier) return;
+  emit_ext_star_ns_bindings(buf, em, mid, req_idx, false);
   if (erq->ns_alias) {
     const char *cn = NULL;
     for (uint32_t e = 0; e < em->export_count; e++) {
@@ -2399,9 +2512,51 @@ static bool bnd_is_js_reserved(const char *s) {
   return false;
 }
 
-static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t req_idx) {
+static void emit_ext_reexp_cjs_holder(tmt_min_buf_t *buf, uint32_t mid, uint32_t req_idx) {
+  char nm[64];
+  int nl = snprintf(nm, sizeof(nm), "__ext_reexp_m%u_%u", mid, req_idx);
+  if (nl > 0 && (size_t)nl < sizeof(nm)) tmt_min_buf_append(buf, (const uint8_t *)nm, (size_t)nl);
+}
+
+/* Expression reading export `imp` of the `require()`d external module held for request `req_idx`.
+ * `default` follows the usual interop: the `default` member of an ES module (namespace object or `__esModule`),
+ * otherwise `module.exports` itself. Reading through the holder keeps the value live. */
+static void emit_ext_reexp_cjs_read(tmt_min_buf_t *buf, uint32_t mid, uint32_t req_idx, const char *imp) {
+  if (strcmp(imp, "default") == 0) {
+    buf_cstr(buf, "(");
+    emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+    buf_cstr(buf, " && (");
+    emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+    buf_cstr(buf, ".__esModule || ");
+    emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+    buf_cstr(buf, "[Symbol.toStringTag] === \"Module\") ? ");
+    emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+    buf_cstr(buf, ".default : ");
+    emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+    buf_cstr(buf, ")");
+    return;
+  }
+  emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+  buf_cstr(buf, "[");
+  bnd_json_append_escaped(buf, (const uint8_t *)imp, strlen(imp));
+  buf_cstr(buf, "]");
+}
+
+/* Export entry of `em` that re-exports a named binding of an external module through declaration `decl_idx` */
+static const bnd_export_t *bnd_find_ext_named_reexport(const bnd_mod_t *em, int32_t decl_idx) {
+  for (uint32_t e = 0; e < em->export_count; e++) {
+    const bnd_export_t *ex = &em->exports[e];
+    if (ex->decl_idx != decl_idx || ex->reexport_req < 0 || !ex->reexport_imported) continue;
+    const bnd_req_t *rq = &em->reqs[ex->reexport_req];
+    if (rq->is_external && !rq->ns_alias) return ex;
+  }
+  return NULL;
+}
+
+static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t req_idx) {
   const bnd_req_t *erq = &em->reqs[req_idx];
   if (!erq->specifier) return;
+  emit_ext_star_ns_bindings(buf, em, mid, req_idx, true);
   if (erq->ns_alias) {
     const char *cn = NULL;
     for (uint32_t e = 0; e < em->export_count; e++) {
@@ -2420,6 +2575,8 @@ static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, 
     }
   }
   {
+    /* Hold the module object and read each binding from it: the entry's export getters read the holder again,
+     * so `default` interop and later mutations of the external binding stay visible to consumers. */
     bool any = false;
     for (uint32_t e = 0; e < em->export_count; e++) {
       const bnd_export_t *ex = &em->exports[e];
@@ -2427,21 +2584,21 @@ static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, 
       const char *cn = em->decls[ex->decl_idx].canonical_name;
       const char *imp = ex->reexport_imported;
       if (!cn || !imp) continue;
-      if (!any) { buf_cstr(buf, "const { "); any = true; }
-      else buf_cstr(buf, ", ");
-      if (bnd_is_simple_ident(imp)) buf_cstr(buf, imp);
-      else bnd_json_append_escaped(buf, (const uint8_t *)imp, strlen(imp));
-      if (strcmp(imp, cn) != 0) {
-        buf_cstr(buf, ": ");
-        buf_cstr(buf, cn);
+      if (!any) {
+        buf_cstr(buf, "const ");
+        emit_ext_reexp_cjs_holder(buf, mid, req_idx);
+        buf_cstr(buf, " = require(");
+        bnd_json_append_escaped(buf, (const uint8_t *)erq->specifier, strlen(erq->specifier));
+        buf_cstr(buf, ");\n");
+        any = true;
       }
+      buf_cstr(buf, "const ");
+      buf_cstr(buf, cn);
+      buf_cstr(buf, " = ");
+      emit_ext_reexp_cjs_read(buf, mid, req_idx, imp);
+      buf_cstr(buf, ";\n");
     }
-    if (any) {
-      buf_cstr(buf, " } = require(");
-      bnd_json_append_escaped(buf, (const uint8_t *)erq->specifier, strlen(erq->specifier));
-      buf_cstr(buf, ");\n");
-      return;
-    }
+    if (any) return;
   }
   buf_cstr(buf, "require(");
   bnd_json_append_escaped(buf, (const uint8_t *)erq->specifier, strlen(erq->specifier));
@@ -3714,8 +3871,8 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         for (uint32_t r = 0; r < m->req_count; r++) {
           if (m->reqs[r].kind == BND_REQ_REEXPORT && m->reqs[r].is_external && m->reqs[r].start == st->start) {
             if (ectx->want_sm && m->js) mod_js_off_to_orig_lc(m, st->start, &sm_src_pos, &sm_src_line, &sm_src_col);
-            if (g->opts->format == TMT_BND_FMT_CJS) emit_external_reexport_cjs(&m->emitted, m, r);
-            else emit_external_reexport_stmt(&m->emitted, m, r);
+            if (g->opts->format == TMT_BND_FMT_CJS) emit_external_reexport_cjs(&m->emitted, m, mid, r);
+            else emit_external_reexport_stmt(&m->emitted, m, mid, r);
             if (ectx->want_sm) {
               mod_record_emitted_lines(m, stmt_emit_start, sm_src_line, sm_src_col);
               advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
@@ -3724,6 +3881,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           }
         }
       }
+      if (st->is_external_import && !is_lazy_mod) emit_ext_multi_star_decls(&m->emitted, m, mid, s);
       continue;
     }
     if (st->kind == BND_STMT_EXPORT_LIST) {
@@ -4316,7 +4474,8 @@ static bool bnd_is_simple_ident(const char *s) {
 }
 
 static const char *ESM_NS_HELPER =
-  "var __esmNS = (g) => {\n"
+  "var __esmNS = (g, x) => {\n"
+  "  if (x) for (var s of x) for (var e of Object.keys(s)) if (e !== 'default' && !Object.prototype.hasOwnProperty.call(g, e)) g[e] = ((s, e) => () => s[e])(s, e);\n"
   "  var t = Object.create(null);\n"
   "  for (var k of Object.keys(g).sort()) Object.defineProperty(t, k, { value: void 0, writable: true, enumerable: true, configurable: false });\n"
   "  Object.defineProperty(t, Symbol.toStringTag, { value: 'Module' });\n"
@@ -4529,7 +4688,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             int32_t found_m = -1, found_r = -1;
             const char *found_spec = NULL;
             bool multi_ext = false;
-            while (qh < qt && !multi_ext) {
+            bool multi_same_mod = true; /* every external `export *` candidate sits in module `found_m` */
+            while (qh < qt) {
               uint32_t u = sq[qh++];
               const bnd_mod_t *um = &g.mods[u];
               for (uint32_t r = 0; r < um->req_count; r++) {
@@ -4537,14 +4697,18 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 if (!urq->is_star_reexport) continue;
                 if (urq->is_external && urq->specifier) {
                   if (!found_spec) { found_spec = urq->specifier; found_m = (int32_t)u; found_r = (int32_t)r; }
-                  else if (strcmp(found_spec, urq->specifier) != 0) { multi_ext = true; break; }
+                  else if (strcmp(found_spec, urq->specifier) != 0) {
+                    multi_ext = true;
+                    if ((int32_t)u != found_m) multi_same_mod = false;
+                  }
                 } else if (urq->target_mod >= 0 && !sv[urq->target_mod]) {
                   sv[urq->target_mod] = 1U;
                   sq[qt++] = (uint32_t)urq->target_mod;
                 }
               }
             }
-            if (found_m >= 0 && !multi_ext) {
+            if (found_m >= 0 && multi_ext && !multi_same_mod) continue; /* providers spread over modules: unresolved */
+            if (found_m >= 0) {
               bnd_mod_t *em = &g.mods[found_m];
               int32_t ext_stmt_idx = -1;
               uint32_t rstart = em->reqs[found_r].start;
@@ -4580,8 +4744,21 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                     memset(&em->exports[ei], 0, sizeof(bnd_export_t));
                     em->exports[ei].exported_name = edup;
                     em->exports[ei].decl_idx = (int32_t)di;
-                    em->exports[ei].reexport_req = found_r;
-                    em->exports[ei].reexport_imported = idup;
+                    if (multi_ext) {
+                      /* Which external module provides the name is only known at runtime: bind every external
+                       * `export *` namespace of this module and pick the provider when the module evaluates. */
+                      em->decls[di].ext_multi_star = true;
+                      em->exports[ei].reexport_req = -1;
+                      free(idup);
+                      for (uint32_t xr = 0; xr < em->req_count; xr++) {
+                        if (em->reqs[xr].is_star_reexport && em->reqs[xr].is_external && em->reqs[xr].specifier) {
+                          em->reqs[xr].ext_star_ns = true;
+                        }
+                      }
+                    } else {
+                      em->exports[ei].reexport_req = found_r;
+                      em->exports[ei].reexport_imported = idup;
+                    }
                   } else {
                     free(ddup); free(edup); free(idup);
                   }
@@ -5696,7 +5873,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
         if (ord_items[oi].kind == 2U) {
           const bnd_mod_t *em = &g.mods[ord_items[oi].id];
-          emit_external_reexport_stmt(&buf, em, ord_items[oi].idx);
+          emit_external_reexport_stmt(&buf, em, ord_items[oi].id, ord_items[oi].idx);
           SM_SYNC_LINES(-1, 0);
           continue;
         }
@@ -6064,7 +6241,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               } else if (st->kind == BND_STMT_REEXPORT) {
                 for (uint32_t r = 0; r < em->req_count; r++) {
                   if (em->reqs[r].kind == BND_REQ_REEXPORT && em->reqs[r].is_external && em->reqs[r].start == st->start) {
-                    emit_external_reexport_stmt(&buf, em, r);
+                    emit_external_reexport_stmt(&buf, em, lm, r);
                     SM_SYNC_LINES(-1, 0);
                     break;
                   }
@@ -6386,9 +6563,27 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         } else {
           /* Shared cached Module Namespace Exotic Object (`staticNs1 === staticNs2 === await import(...)`) */
           char hdr[160];
+          /* External modules re-exported with `export *` (directly or through internal `export *` chains)
+           * contribute their own keys to this namespace: bind their namespaces here and merge them at creation. */
+          uint32_t ext_ns_count = 0;
+          if (!g.mods[mid].is_cjs && (opts->format == TMT_BND_FMT_ESM || opts->format == TMT_BND_FMT_CJS)) {
+            ext_ns_count = emit_ext_star_ns_for_namespace(&buf, &g, mid, opts->format == TMT_BND_FMT_CJS);
+          }
           int hl = snprintf(hdr, sizeof(hdr), "var __ns_m%u;\nfunction __get_ns_m%u() { return __ns_m%u || (__ns_m%u = ", mid, mid, mid, mid);
           if (hl > 0 && (size_t)hl < sizeof(hdr)) tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
-          emit_esm_ns_object(&buf, &g, mid, lazy_mods);
+          if (ext_ns_count > 0U) {
+            buf_cstr(&buf, "__esmNS(");
+            emit_esm_ns_getters(&buf, &g, mid, lazy_mods);
+            buf_cstr(&buf, ", [");
+            for (uint32_t xk = 0; xk < ext_ns_count; xk++) {
+              char xn[64];
+              int xl = snprintf(xn, sizeof(xn), "%s__ext_nsx_m%u_%u", xk ? ", " : "", mid, xk);
+              if (xl > 0 && (size_t)xl < sizeof(xn)) tmt_min_buf_append(&buf, (const uint8_t *)xn, (size_t)xl);
+            }
+            buf_cstr(&buf, "])");
+          } else {
+            emit_esm_ns_object(&buf, &g, mid, lazy_mods);
+          }
           buf_cstr(&buf, "); }\n");
           if (splitting && split_ns_cross && split_ns_cross[mid]) {
             int el = snprintf(hdr, sizeof(hdr), "const __ns_exp_m%u = __get_ns_m%u();\n", mid, mid);
@@ -6549,7 +6744,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               bnd_json_append_escaped(&buf, (const uint8_t *)prop_name, strlen(prop_name));
               buf_cstr(&buf, "]");
             } else {
-              buf_cstr(&buf, g.mods[rmod].decls[epairs[i].decl_idx].canonical_name);
+              const bnd_export_t *ext_ex = bnd_find_ext_named_reexport(&g.mods[rmod], epairs[i].decl_idx);
+              if (ext_ex) emit_ext_reexp_cjs_read(&buf, (uint32_t)rmod, (uint32_t)ext_ex->reexport_req, ext_ex->reexport_imported);
+              else buf_cstr(&buf, g.mods[rmod].decls[epairs[i].decl_idx].canonical_name);
             }
             buf_cstr(&buf, " });\n");
           }

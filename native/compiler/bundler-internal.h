@@ -165,6 +165,7 @@ typedef struct {
   bool is_star_reexport;   /* export * from '...' */
   char *ns_alias;          /* export * as ns from '...' (or NULL) */
   char *resolved_path;     /* pre-resolved in parallel Stage 1 worker (disk mode) */
+  bool ext_star_ns;        /* external `export *` whose namespace `__ext_star_m<mod>_<req>` is needed at runtime */
 } bnd_req_t;
 
 typedef struct {
@@ -203,6 +204,7 @@ typedef struct {
   bool is_shorthand;       /* shorthand object destructuring binding `{ a }` -> `{ a: a$1 }` */
   bool hoist_to_chunk_top; /* eager-evaluated lazy TLA export hoisted to top-level `let` for live re-exports (Sol R4 #1) */
   bool has_write_ref;      /* true if any write/update reference targets this decl (precomputed in O(R)) */
+  bool ext_multi_star;     /* name imported through several external `export *` of this module: picked at runtime */
 } bnd_decl_t;
 
 typedef struct {
