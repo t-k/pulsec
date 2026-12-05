@@ -293,3 +293,35 @@ test('a prefix update before a line break is not read as a postfix one', () => {
     assert.ok(!code.includes('longName'), code);
   }
 });
+
+test('a line break after the block body of an arrow function stays when the next line could continue an expression', () => {
+  // An arrow function cannot be called, indexed, tagged or used as an operand: the line break ends the statement.
+  const nextLines = ['(f)()', '[f][0]()', '`${f()}`', '/x/.test(f()), f()', '+f()', '-f()', '(f)(), (f)()', ';(f)()'];
+  for (const arrow of ['() => { r++; }', 'async () => { r++; }', 'x => { r++; }', 'async x => { r++; }', '(x, y = { k: 1 }) => { r++; }']) {
+    for (const next of nextLines) {
+      // In a declarator initializer, as an assignment right-hand side and as a plain expression statement.
+      sameResult(`let r = 0; const f = ${arrow}\n${next}; return r;`);
+      sameResult(`let r = 0, f; f = ${arrow}\n${next}; return r;`);
+      sameResult(`let r = 0, f = () => { r += 10; }; ${arrow}\n${next}; return r;`);
+      sameResult(`function g() { let r = 0; const longName = 1, f = ${arrow}\n${next}; return r + longName; } return g();`);
+      sameResult(`function g() { let r = 0; const f = ${arrow}\n${next}\nreturn r; } return g();`);
+    }
+  }
+  assert.equal(minify('let r=0;const f=()=>{r++}\n(f)();return r;').code, 'let r=0;const f=()=>{r++}\n(f)();return r;');
+  // Real continuations keep behaving as the source does: these `}` are followed by a call or an index.
+  for (const src of [
+    'let r = 0; const v = function () { r++; return () => 7; }\n(1)(); return [r, v];',
+    'let r = 0; const v = { k: () => 7 }\n["k"](); return [r, v];',
+    'let r = 0; const v = { k: 5 }\n.k; return [r, v];',
+    'let r = 0; const v = class { static k = 3 }\n["k"]; return [r, v];',
+    'let r = 0; const v = (() => { r++; return 2; })\n(); return [r, v];',
+    'let r = 0; const v = function () { return 5; }\n`t`; return [r, v];',
+    'let r = 0; const v = { valueOf() { return 4; } }\n+ 1; return [r, v];',
+    'let r = 0; if (!r) { r += 2; }\n(function () { r++; })(); return r;',
+    'let r = 0; if (!r) r += 2\n;[1].forEach(() => { r++; }); return r;',
+    'let r = 0; for (const x of [1]) { r += x; }\n[1].forEach(() => { r++; }); return r;',
+    'let r = 0; const f = () => { r++; }, g = 2\nf(); return [r, g];',
+  ]) {
+    sameResult(src);
+  }
+});
