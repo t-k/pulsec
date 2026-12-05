@@ -999,6 +999,7 @@ class DependencyGraph {
     }
 
     const touchedDirs = new Set();
+    const appearedOrGoneDirs = new Set();
     const changedSet = new Set();
     let manifestChanged = false;
     let existenceChanged = false;
@@ -1012,21 +1013,30 @@ class DependencyGraph {
         manifestChanged = true;
       }
       const existsNow = this.fileMap ? hasOwn(this.fileMap, key) : fs.existsSync(key);
-      if (existedBefore.get(key) !== existsNow) existenceChanged = true;
-      touchedDirs.add(this.fileMap ? path.posix.dirname(key) : path.dirname(key));
+      const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(key);
+      touchedDirs.add(dir);
+      if (existedBefore.get(key) !== existsNow) {
+        existenceChanged = true;
+        appearedOrGoneDirs.add(dir);
+      }
     }
-    // A new or removed file can also create or remove its directory, which the listing of every
-    // ancestor records.
+    // A content-only change leaves every directory listing as it was. A new or removed file changes
+    // its directory's listing and can also create or remove the directory itself, which the listing
+    // of every ancestor records.
     const invalidated = new Set();
-    for (const d of touchedDirs) {
+    for (const d of appearedOrGoneDirs) {
       let cur = d;
       for (let depth = 0; depth < 256 && !invalidated.has(cur); depth++) {
         invalidated.add(cur);
-        this.resolver.invalidateDir(cur);
         const parent = this.fileMap ? path.posix.dirname(cur) : path.dirname(cur);
         if (parent === cur) break;
         cur = parent;
       }
+    }
+    if (typeof this.resolver.invalidateDirs === 'function') {
+      this.resolver.invalidateDirs(invalidated); // also drops the caches derived from file contents
+    } else {
+      for (const d of (invalidated.size > 0 ? invalidated : touchedDirs)) this.resolver.invalidateDir(d);
     }
     if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
       this.resolver.reloadTsconfig();

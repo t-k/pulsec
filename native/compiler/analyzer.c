@@ -1284,7 +1284,7 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
     }
     p++;
   }
-  return 0;
+  /* The end of the source stops every `<` before it as well. */
 stop:
   if (!saw_close) {
     c->type_fail_from = start;
@@ -1296,6 +1296,22 @@ stop:
 /* True when the name that ends just before `end` (a dotted chain such as `ns.Type`) directly follows
  * the TypeScript operator `as` or `satisfies` on the same line: `x as Foo<...>`. Two names in a row
  * are not JavaScript, so there the `<` cannot be a comparison. */
+/* True when `()` with nothing but white space and comments inside follows `end`. After a `>` that
+ * pair is no JavaScript (`a < b > ()` does not parse), so the `<...>` before it is type arguments. */
+static bool an_empty_parens_follow(an_ctx_t *c, uint32_t end) {
+  uint32_t save = c->pos;
+  c->pos = end;
+  an_skip_ws_and_comments(c);
+  bool open = c->pos < c->len && c->src[c->pos] == '(';
+  if (open) {
+    c->pos++;
+    an_skip_ws_and_comments(c);
+  }
+  bool empty = open && c->pos < c->len && c->src[c->pos] == ')';
+  c->pos = save;
+  return empty;
+}
+
 static bool an_follows_type_operator(const an_ctx_t *c, uint32_t end) {
   const uint8_t *s = c->src;
   uint32_t p = end;
@@ -1977,6 +1993,8 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
  * ------------------------------------------------------------------------- */
 
 static uint8_t an_classify_ident(const uint8_t *s, uint32_t len);
+static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos, bool in_object_literal);
+static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos);
 
 /* Skips an expression inside a binding pattern (a computed key or a default value) up to stop1,
  * stop2 or `;` outside every bracket. It only finds where the expression ends, so that the names
@@ -1986,6 +2004,14 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
   uint32_t depth = 0;
   bool operand = false;   /* the last token ended an operand: a `/` divides, a `<` may open type arguments */
   bool after_dot = false; /* the next name is a property name */
+  /* A function body inside a default holds statements, and a `/` after a statement's end starts a
+   * regular expression as in the main loop: after the `)` of an `if` / `for` / `while` / `with`
+   * head, after the `}` of a block, after `;`. Bit d of `block_brace` is set when the `{` opened at
+   * depth d is a block or a function declaration's body (bit clear: an object literal or the body of
+   * a function expression, whose `}` ends an operand). Past 64 levels every `}` ends an operand. */
+  uint64_t block_brace = 0;
+  bool stmt_boundary = false; /* the last token was `;`, a block's `{` or `}`, a control head's `)`, `=>`,
+                               * or `else` / `do` / `try` / `finally` */
   while (c->pos < c->len) {
     uint8_t b = c->src[c->pos];
     if (an_is_ws(b)) { c->pos++; continue; }
@@ -2002,8 +2028,25 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
     if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') { an_skip_block_comment(c); continue; }
     if (depth == 0 && (b == stop1 || b == stop2 || b == ';')) return;
     bool was_after_dot = after_dot;
+    bool was_boundary = stmt_boundary;
     after_dot = false;
-    if (b == '(' || b == '[' || b == '{') {
+    stmt_boundary = false;
+    if (b == '{') {
+      /* After an operand a `{` follows `)`: a function body or a control statement's block. With
+       * no operand before it, it is an object literal unless it stands where a statement starts. */
+      bool fn_expr_body = !was_boundary && operand &&
+                          an_is_function_expression_body(c, c->pos, depth > 0 && depth <= 64U &&
+                                                                    !(block_brace & (1ULL << (depth - 1U))));
+      bool block = was_boundary || (operand && !fn_expr_body);
+      if (depth < 64U) {
+        if (block) block_brace |= 1ULL << depth;
+        else block_brace &= ~(1ULL << depth);
+      }
+      depth++;
+      c->pos++;
+      operand = false;
+      stmt_boundary = block || fn_expr_body; /* a statement starts inside: `{ {} /re/ }` */
+    } else if (b == '(' || b == '[') {
       depth++;
       c->pos++;
       operand = false;
@@ -2012,6 +2055,21 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       depth--;
       c->pos++;
       operand = true;
+      if (b == '}' && depth < 64U && (block_brace & (1ULL << depth))) {
+        operand = false; /* a block ends a statement: a `/` after it starts a regular expression */
+        stmt_boundary = true;
+      } else if (b == ')' && an_rparen_is_control_header(c->src, c->pos)) {
+        operand = false; /* `if (x) /re/.test(y)`, `if (x) { ... }` */
+        stmt_boundary = true;
+      }
+    } else if (b == ';') {
+      c->pos++;
+      operand = false;
+      stmt_boundary = true;
+    } else if (b == '=' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '>') {
+      c->pos += 2U;
+      operand = false;
+      stmt_boundary = true; /* `=> {` opens a body */
     } else if (b == '\'' || b == '"') {
       if (!an_scan_string(c, NULL, NULL)) return;
       operand = true;
@@ -2043,7 +2101,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
         /* As in the main loop: after an operand the span is types only if a comma inside it could
          * not separate two pattern elements, or if what follows cannot tell the readings apart. */
         bool comma_in_element = has_comma && depth == 0;
-        if (!comma_in_element &&
+        if (!comma_in_element && !an_empty_parens_follow(c, type_end) &&
             (has_import || js_unsafe || !an_can_follow_type_args(c, type_end, false, &ends_line) || ends_line)) {
           type_end = 0;
         }
@@ -2071,6 +2129,13 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
         operand = false;
       } else {
         operand = was_after_dot || an_classify_ident(c->src + is, ie - is) == PREV_EXPR_END;
+        uint32_t il = ie - is;
+        if (!was_after_dot && ((il == 4U && (memcmp(c->src + is, "else", 4U) == 0)) ||
+                               (il == 2U && memcmp(c->src + is, "do", 2U) == 0) ||
+                               (il == 3U && memcmp(c->src + is, "try", 3U) == 0) ||
+                               (il == 7U && memcmp(c->src + is, "finally", 7U) == 0))) {
+          stmt_boundary = true;
+        }
       }
     } else {
       if (b >= 0x80U) c->non_ascii = true;
@@ -3015,7 +3080,10 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
   }
   if (p == start) return;
   uint8_t last = ctx->src[p - 1U];
-  if (last == '.') {
+  if (last == ';' || last == '{') {
+    /* As in the main loop: a statement starts, and a `{` there opens a block, not an object. */
+    ctx->prev_tok = PREV_STMT_START;
+  } else if (last == '.') {
     ctx->prev_tok = PREV_DOT;
   } else if (last == ')' || last == ']') {
     ctx->prev_tok = PREV_EXPR_END;
@@ -3197,7 +3265,12 @@ static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos
   static const char *const words[] = {"return", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "throw"};
   for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
     uint32_t wl = (uint32_t)strlen(words[i]);
-    if (an_word_before(c, k, words[i], wl)) return true;
+    if (an_word_before(c, k, words[i], wl)) {
+      /* `return` and `yield` take no operand across a line break: `return\nfunction h() {}` ends the
+       * return statement there and declares `h`. (`throw` and a line break is a syntax error.) */
+      if (i == 0U || i == 7U) return !an_span_has_line_break(src, k, p - 8U);
+      return true;
+    }
   }
   return false;
 }
@@ -4266,6 +4339,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         bool comma_between_declarators = has_comma && (ctx.in_export_var || ctx.in_top_var) &&
                                          an_at_statement_depth(&ctx);
         bool typescript_only = in_class_heritage || comma_between_declarators ||
+                               an_empty_parens_follow(&ctx, type_end) ||
                                (after_operand && an_follows_type_operator(&ctx, ctx.pos));
         bool ends_line = false;
         if (!typescript_only &&

@@ -988,3 +988,83 @@ test('the JavaScript reading of type-list shapes agrees with Node.js', async () 
   }
   assert.deepEqual(failures, []);
 });
+
+// Round 4 review.
+const ROUND4_JS_MODULES = [
+  'export function q(){return\nfunction h(){} /[/*]/.test(1)} export const z=f();',
+  'export function q(){return\nfunction h(){} /[/*]/g} export const z=f();',
+  'export function q(){return /*c*/\nfunction h(){} /[/*]/.test(1)} export const z=f();',
+  'export function q(){return\nasync function h(){} /[/*]/.test(1)} export const z=f();',
+  'export function q(){return\nfunction* h(){} /[/*]/.test(1)} export const z=f();',
+  'export function q(){return function h(){} /2/1} export const z=f();',
+  'export const {a=function(){if(1) /}/.test(0);}, b}={};',
+  'export const {a=function(){while(0) /}/.test(0);}, b=f()}={};',
+  'export const {a=function(){for(;0;) /}/.test(0);}, b}={}; g();',
+  'export const {a=function(){for(const k of []) /}/.test(0);}, b}={};',
+  'export const [a=function(){if(1) /]/.test(0);}, b]=[];',
+  'export const {a=(1) /2/1, b}={};',
+  'export const {a=function(){if(1) /}/.test(0); else /{/.test(0);}, b=f()}={};',
+  'export const {a=function(){{} /}/.test(0);}, b}={};',
+  'export const {a=function(){x0; {} /}/.test(0);}, b}={};',
+  'function q(){x0; {} /}/.test(0);} export const b = f();',
+  'export const a=function(){x0; {} /}/.test(0);}, b=1;',
+  'export const {a=()=>{if(1){} /]/.test(0);}, b=f()}={};',
+  'export const {a={m(){do{}while(0); /}/.test(0);}}, b}={};',
+  'export const {a=function(){x0.if(1) /2/1;}, b}={};',
+  'export function* q(){yield\nfunction h(){} /[/*]/.test(1)} export const z=f();',
+];
+
+test('round 4 review: regex after a function declaration and after a control head, as Node.js reads them', async () => {
+  const state = installModuleOracle();
+  const failures = [];
+  for (const template of ROUND4_JS_MODULES) await compareWithNode(state, template, failures);
+  assert.deepEqual(failures, []);
+});
+
+test('round 4 review: import() in type arguments stays a type dependency where JavaScript cannot compare', () => {
+  const rows = [
+    // `>` and then `()`: no comparison has an empty pair of parentheses.
+    ['export const v=f<import("./types").T>();', 'type'],
+    ['export const v=f<import("./types").T>()\nexport const w=1;', 'type'],
+    ['export const v=new C<import("./types").T>();', 'type'],
+    ['export const {v=f<import("./types").T>(), w}={};', 'type'],
+    // `>` and then an operand: a comparison after all, which loads the module.
+    ['export const v=f<import("./types").T>(1);', 'dynamic'],
+    ['export const v=f<import("./types").T>(x);', 'dynamic'],
+    ['export const {v=f<import("./types").T>(x), w}={};', 'dynamic'],
+  ];
+  const failures = [];
+  for (const [source, kind] of rows) {
+    for (const file of [undefined, 'm.ts']) {
+      const a = analyzeModule(source, file ? { file } : undefined);
+      const dynamic = a.dynamicImports.some((d) => d.specifier === './types');
+      const typeOnly = a.imports.some((i) => i.specifier === './types' && i.kind === 'type');
+      const got = dynamic ? 'dynamic' : typeOnly ? 'type' : 'none';
+      if (got !== kind) failures.push(`${file ?? 'no name'}: ${source} -> ${got}`);
+    }
+  }
+  // As plain JavaScript the empty call is a syntax error: nothing to agree with, so only check
+  // that the .mjs reading stays the JavaScript one.
+  const js = analyzeModule('export const v=f<import("./types").T>(1);', { file: 'm.mjs' });
+  if (!js.dynamicImports.some((d) => d.specifier === './types')) failures.push('m.mjs lost the dynamic import');
+  assert.deepEqual(failures, []);
+});
+
+test('round 4 review: a comparison chain to the end of a TypeScript file scans in linear time', () => {
+  const chain = (n) => 'export const a = x0' + ' < x0'.repeat(n);
+  const time = (n) => {
+    let best = Infinity;
+    for (let r = 0; r < 3; r++) {
+      const t = process.hrtime.bigint();
+      analyzeModule(chain(n), { file: 'm.ts' });
+      analyzeModule(chain(n));
+      best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
+    }
+    return best;
+  };
+  time(1000);
+  const small = time(2000);
+  const large = time(16000);
+  // Quadratic growth makes 8x the input about 64x slower; linear stays near 8x.
+  assert.ok(large < 50 || large < small * 24, `2k: ${small.toFixed(2)} ms, 16k: ${large.toFixed(2)} ms`);
+});

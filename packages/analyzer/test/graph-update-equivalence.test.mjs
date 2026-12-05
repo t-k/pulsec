@@ -186,3 +186,25 @@ test('update() follows a tsconfig paths target that appears in another directory
   assert.equal(graph.nodes.get('entry.ts').edges[0].to, 'preferred/thing.ts');
   assert.equal(graph.nodes.has('fallback/thing.ts'), false);
 });
+
+test('update() rebuilds the in-memory directory tree only when a file appears or disappears', () => {
+  const files = { 'entry.ts': "import './a/b/c/d/e/f/g/h/leaf';" };
+  for (let i = 0; i < 8000; i++) files[`pkg${i % 40}/m${i}.ts`] = 'export const x = 1;';
+  files['a/b/c/d/e/f/g/h/leaf.ts'] = 'export const leaf = 0;';
+  const graph = buildDependencyGraph({ entry: 'entry.ts', files: { ...files } });
+  const resolver = graph.resolver;
+  let rebuilds = 0;
+  const original = resolver._rebuildVirtualDirs;
+  resolver._rebuildVirtualDirs = function rebuild() {
+    rebuilds++;
+    return original.call(this);
+  };
+  for (let i = 1; i <= 5; i++) {
+    graph.update(['a/b/c/d/e/f/g/h/leaf.ts'], { files: { 'a/b/c/d/e/f/g/h/leaf.ts': `export const leaf = ${i};` } });
+  }
+  assert.equal(rebuilds, 0, 'a content-only change keeps every directory listing');
+  graph.update(['a/b/c/d/e/f/g/h/i/new.ts'], { files: { 'a/b/c/d/e/f/g/h/i/new.ts': 'export {};' } });
+  assert.equal(rebuilds, 1, 'a new file rebuilds the tree once, not once per ancestor');
+  graph.update(['a/b/c/d/e/f/g/h/i/new.ts'], { files: { 'a/b/c/d/e/f/g/h/i/new.ts': null } });
+  assert.equal(rebuilds, 2);
+});

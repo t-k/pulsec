@@ -377,11 +377,23 @@ class FastModuleResolver {
   }
 
   invalidateDir(dirPath) {
-    this.dirCache.delete(dirPath);
+    this.invalidateDirs([dirPath]);
+  }
+
+  /**
+   * Drops the listings of `dirPaths` and the caches derived from file contents (package manifests,
+   * resolutions). The in-memory directory tree is rebuilt once, and only when a listing changed.
+   */
+  invalidateDirs(dirPaths) {
+    let any = false;
+    for (const dirPath of dirPaths) {
+      this.dirCache.delete(dirPath);
+      any = true;
+    }
     this.pkgCache.clear();
     this.sideEffectsCache.clear();
     this.resolveCache.clear();
-    if (this.fileMap) this._rebuildVirtualDirs();
+    if (this.fileMap && any) this._rebuildVirtualDirs();
   }
 
   reloadTsconfig() {
