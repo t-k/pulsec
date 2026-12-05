@@ -367,6 +367,7 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
   }
 
   if (!refRenameMap || refRenameMap.size === 0) return code;
+  const isEnum = /^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s/.test(code);
 
   const len = code.length;
   let out = code.slice(0, scanFrom);
@@ -462,10 +463,15 @@ function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
         const prevIsMemberMod = /(?:^|[\s{;,])(?:readonly|public|protected|private|static|abstract|get|set)$/.test(beforeSlice);
         const isMemberKey = (braceDepth > 0 && (nextIsColon || nextIsMethodOpen) &&
           (lastNonWs === '{' || lastNonWs === ';' || lastNonWs === ',' || prevIsMemberMod));
+        // An enum member name (`{ A = 1, B }`) is a key, not a reference; its initializer is renamed as usual.
+        const nextCh = code[j];
+        const isEnumMember = isEnum && braceDepth === 1 && parenDepth === 0 && (lastNonWs === '{' || lastNonWs === ',') &&
+          (nextCh === ',' || nextCh === '}' || nextCh === '\n' || nextCh === '\r' || nextCh === undefined ||
+           (nextCh === '=' && code[j + 1] !== '=' && code[j + 1] !== '>'));
         const isParamName = (parenDepth > 0 && nextIsColon &&
           (lastNonWs === '(' || lastNonWs === ',' || lastNonWs === '.' || prevIsMemberMod));
 
-        if ((!prevIsDot || prevIsSpread) && !isMemberKey && !isParamName) {
+        if ((!prevIsDot || prevIsSpread) && !isMemberKey && !isParamName && !isEnumMember) {
           out += code.slice(lastCopy, st) + replacement;
           lastCopy = i;
         }
@@ -634,6 +640,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   };
   const rebaseExt = spec => (entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec);
   const stmts = splitDtsStatements(dtsCode);
+  // A file without import/export is a script: its declarations are global, not module-local.
+  const isScript = !stmts.some(st => /^(?:import|export)\b/.test(st));
+  const hasAmbientModule = stmts.some(st => /^(?:declare\s+)?module\s*["']/.test(st));
+  const internalSideEffects = []; // { stmt, target }
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
   const internalImports = []; // { target, kind, isType, items?, local? }
   const reExports = [];       // { target, kind: 'named'|'star'|'ns', isType, items?, alias? }
@@ -649,7 +659,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     const impSideEffect = /^import\s*(["'])([^"']+)\1\s*;?$/.exec(stmt);
     if (impSideEffect) {
       const r = resolveOne(impSideEffect[2]);
-      if (!r.external && r.path) continue;
+      if (!r.external && r.path) {
+        internalSideEffects.push({ stmt, target: r.path });
+        continue;
+      }
     }
 
     // 1. import statements
@@ -823,7 +836,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     });
   }
 
-  return { filePath, externalImports, internalImports, reExports, externalReExports, localExports, decls, hasDefaultExportExpr };
+  return {
+    filePath, externalImports, internalImports, reExports, externalReExports, localExports, decls, hasDefaultExportExpr,
+    isScript, hasAmbientModule, internalSideEffects,
+  };
 }
 
 function discoverGraph(entry, fileMap) {
@@ -939,12 +955,25 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
 
   // 2. Allocate globally unique names for all module declarations (entry gets name priority).
+  //    A script inlined into a module bundle keeps its declarations global (`declare global`), so their
+  //    names are reserved first and never renamed; a module declaration of the same name then shadows
+  //    the global one, exactly as it did in its own file.
+  const entryIsModule = !modules.get(entry).isScript;
+  const isGlobalScript = file => file !== entry && entryIsModule && modules.get(file).isScript && !modules.get(file).hasAmbientModule;
+  for (const file of order) {
+    if (!isGlobalScript(file)) continue;
+    for (const d of modules.get(file).decls) if (d.name) usedGlobalNames.add(d.name);
+  }
   const allocOrder = [entry, ...order.filter(f => f !== entry)];
   for (const file of allocOrder) {
+    if (isGlobalScript(file)) continue;
     const mod = modules.get(file);
     const rmap = moduleRenameMap.get(file);
     for (const d of mod.decls) {
       if (d.name) {
+        // Declarations that merge (interfaces, namespaces, enums, overloads) share one name.
+        const known = symbolGlobalName.get(`${file}#${d.name}`);
+        if (known !== undefined) continue;
         const gname = allocateName(d.name);
         symbolGlobalName.set(`${file}#${d.name}`, gname);
         if (gname !== d.name) rmap.set(d.name, gname);
@@ -1386,8 +1415,23 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const emittedDirectExports = new Set();
   let hasAnyExport = false;
 
+  const globalScriptChunks = [];
+  const inlineExportedMerge = new Map(); // globalName -> `${file}#${name}` of the declaration exported inline
   for (const file of order) {
     const mod = modules.get(file);
+    // A side-effect import of an inlined file is dropped, except for a script holding ambient module
+    // declarations: those cannot be moved into a module bundle, so the import keeps pointing at it.
+    for (const se of mod.internalSideEffects) {
+      const target = modules.get(se.target);
+      if (target && target.isScript && target.hasAmbientModule) chunks.push(se.stmt);
+    }
+    if (isGlobalScript(file)) {
+      for (const d of mod.decls) {
+        const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec, entry);
+        globalScriptChunks.push(rewritten.replace(/^declare\s+/, ''));
+      }
+      continue;
+    }
     const rmap = moduleRenameMap.get(file);
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
@@ -1401,7 +1445,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
 
       const pub = gname ? entryPublicExports.get(gname) : null;
-      const canInlineExport = !!(pub && pub.globalName === gname && !emittedDirectExports.has(gname) &&
+      // Merged declarations (interface + interface, namespace + function, ...) must be all exported or
+      // all local: once one of them is exported inline, the others from the same file follow.
+      const mergeKey = d.name ? `${file}#${d.name}` : null;
+      const isMergePartner = !!(mergeKey && inlineExportedMerge.get(gname) === mergeKey);
+      const canInlineExport = !!(pub && pub.globalName === gname && (!emittedDirectExports.has(gname) || isMergePartner) &&
         (!pub.typeOnly || d.kind === 'type' || d.kind === 'interface'));
 
       if (canInlineExport) {
@@ -1409,6 +1457,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (!/^export\s+/.test(line)) line = `export ${line}`;
         chunks.push(line);
         emittedDirectExports.add(gname);
+        if (mergeKey) inlineExportedMerge.set(gname, mergeKey);
         hasAnyExport = true;
       } else {
         chunks.push(stripExportPrefix(rewritten, true));
@@ -1417,6 +1466,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
 
   if (diagnostics.length > 0) return { code: null, diagnostics };
+  if (globalScriptChunks.length > 0) {
+    const body = globalScriptChunks.map(c => c.split('\n').map(l => (l ? `    ${l}` : l)).join('\n')).join('\n');
+    chunks.push(`declare global {\n${body}\n}`);
+  }
 
   // 6c. Synthesized internal/exported namespaces (`declare namespace M { export { ... }; }`).
   for (const ns of internalNamespaces) {

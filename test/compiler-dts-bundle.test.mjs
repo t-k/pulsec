@@ -379,3 +379,39 @@ test('bundleDeclarationsSync keeps non-ASCII export names and drops side-effect 
   // External side-effect imports are part of the declaration surface and stay.
   assert.match(sideEffect.code, /import 'some-pkg\/register';/);
 });
+
+test('bundleDeclarationsSync keeps inlined global scripts global and merged declarations under one name', () => {
+  const diag = (code, consumer) => typecheckSingleDts(code, { 'consumer.ts': consumer }).map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+  const global = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: {
+      '/v/index.ts': "import './global';\nexport const a: string = 'x';\n",
+      '/v/global.ts': 'interface Window { myGlobal: string }\ndeclare const scriptGlobal: number;\n',
+    },
+  });
+  assert.deepEqual(global.diagnostics, []);
+  assert.match(global.code, /declare global \{/);
+  assert.doesNotMatch(global.code, /import '\.\/global'/);
+  assert.deepEqual(diag(global.code, "import { a } from './bundle';\nexport const s: string = window.myGlobal + a + scriptGlobal;\n"), []);
+
+  for (const name of ['A', '名']) {
+    const merged = bundleDeclarationsSync({
+      entry: '/v/index.ts',
+      files: { '/v/index.ts': `export interface ${name} { a: string }\nexport interface ${name} { b: number }\nexport enum Flag { ${name} = 1, B = ${name}, C }\nexport const k: ${name} = { a: '', b: 1 };\n` },
+    });
+    assert.deepEqual(merged.diagnostics, []);
+    assert.doesNotMatch(merged.code, /\$1/);
+    assert.deepEqual(diag(merged.code, `import { Flag, k, type ${name} } from './bundle';\nexport const v: [number, number, ${name}] = [Flag.${name}, Flag.C, k];\nexport const w: number = k.b;\n`), []);
+  }
+
+  // A clash between files renames the declaration and its references, never an enum member key.
+  const clash = bundleDeclarationsSync({
+    entry: '/v/index.ts',
+    files: {
+      '/v/index.ts': "export { 名 as Other } from './other';\ninterface 名 { a: string }\nexport enum Flag { 名 = 1 }\nexport const k: 名 = { a: '' };\n",
+      '/v/other.ts': 'export const 名: number = 1;\n',
+    },
+  });
+  assert.deepEqual(clash.diagnostics, []);
+  assert.deepEqual(diag(clash.code, "import { Flag, Other } from './bundle';\nexport const v: number = Flag.名 + Other;\n"), []);
+});

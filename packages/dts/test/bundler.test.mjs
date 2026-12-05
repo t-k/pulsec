@@ -557,3 +557,35 @@ test('Astra R4 regressions: internal class diamond value promotion, explicit exp
   assert.equal(r4.diagnostics.length, 0);
   assert.match(r4.code, /`T-\$\{`T-\$\{T\$1\}`\}`/);
 });
+
+test('bundleDeclarationsSync keeps non-ASCII exports, inlined global scripts and merged declarations', () => {
+  const unicode = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: { 'src/index.ts': "export const 日本語: string = 'x';\nexport { 日本語 as alias };\n" },
+  });
+  assert.deepEqual(unicode.diagnostics, []);
+  assert.match(unicode.code, /export declare const 日本語: string;/);
+  assert.doesNotMatch(unicode.code, /^export \{\};$/m);
+
+  const sideEffect = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: {
+      'src/index.ts': "import './augment';\nimport './global';\nimport 'some-pkg/register';\nexport const a: string = 'x';\n",
+      'src/augment.ts': 'declare global { interface Window { fromModule: string } }\nexport {};\n',
+      'src/global.ts': 'interface Window { fromScript: string }\n',
+    },
+  });
+  assert.deepEqual(sideEffect.diagnostics, []);
+  assert.doesNotMatch(sideEffect.code, /import '\.\/(augment|global)'/);
+  assert.match(sideEffect.code, /import 'some-pkg\/register';/);
+  assert.match(sideEffect.code, /fromModule: string/);
+  assert.match(sideEffect.code, /declare global \{\n\s+interface Window \{\n\s+fromScript: string;/);
+
+  const merged = bundleDeclarationsSync({
+    entry: 'src/index.ts',
+    files: { 'src/index.ts': 'export interface 名 { a: string }\nexport interface 名 { b: number }\nexport enum Flag { 名 = 1 }\n' },
+  });
+  assert.deepEqual(merged.diagnostics, []);
+  assert.doesNotMatch(merged.code, /\$1/);
+  assert.equal((merged.code.match(/export interface 名/g) || []).length, 2);
+});
