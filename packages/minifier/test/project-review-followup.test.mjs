@@ -51,3 +51,26 @@ test('a named function expression binds its own name only inside itself', () => 
   const code = sameResult('function f() { const outerValue = 41; const h = function selfName(n) { return n ? selfName(0) + outerValue : 1; }; return h(1); } return f();');
   assert.ok(!code.includes('selfName') && !code.includes('outerValue'), code);
 });
+
+test('function declarations and expressions are told apart by what precedes the keyword', () => {
+  // Declarations: after a call or an index on the previous line (ASI), a directive without `;`, and a `case` clause.
+  sameResult('function f() { var calls = 0; function tick() { calls++; } tick()\nfunction later() { return calls + 1; }\nreturn later(); } return f();');
+  sameResult('function f() { var list = [5]; var first = list[0]\nfunction later() { return first + 1; }\nreturn later(); } return f();');
+  sameResult('function f() { "use strict"\nfunction later() { return 3; }\nreturn later(); } return f();');
+  sameResult('function f(k) { switch (k) { case 1: function inCase() { return 4; } return inCase(); } return 0; } return f(1);');
+  // Expressions: `async function`, and the branch of a conditional after `:`.
+  sameResult('function f() { { let g = 1; var h = async function g() { return typeof g; }; return h().constructor === Promise; } } return f();');
+  sameResult('function f(c) { { let g = 1; var h = c ? 0 : function g() { return typeof g; }; return [h(), g]; } } return f(0);');
+  sameResult('function f() { { let g = 1; return function g() { return typeof g; }(); } } return f();');
+  // After a block's `}` the keyword starts a declaration.
+  sameResult('function f() { if (f) {}\n function later() { return 5; } return later(); } return f();');
+  // `async function` expression: the name and the reference inside it are renamed together.
+  const asyncCode = minify('function f() { { let g = 1; var h = async function g() { return g; }; return h; } } return f();').code;
+  assert.match(asyncCode, /async function (\w+)\(\)\{return \1\}/, asyncCode);
+  // A function expression inside a block is not a block-level declaration: its name is still mangled.
+  for (const head of ['return function', 'return async function', 'var h = async function']) {
+    const src = `function f(c) { if (c) { ${head} longSelfName(n) { return n ? longSelfName(0) : 1; }; } return 0; } return typeof f(1);`;
+    const code = sameResult(src);
+    assert.ok(!code.includes('longSelfName'), code);
+  }
+});
