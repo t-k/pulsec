@@ -2883,7 +2883,14 @@ static bool an_convert_offsets_to_utf16(const uint8_t *src, uint32_t len, tmt_an
 /* Update prev_tok from the last non-whitespace token inside [start, end). */
 static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint32_t end) {
   uint32_t p = end;
-  for (uint32_t n; p > start && (n = an_ws_len_back(ctx->src, p)) > 0 && p - n >= start;) p -= n;
+  while (p > start) {
+    uint8_t b = ctx->src[p - 1U];
+    if (an_is_ws(b)) { p--; continue; }
+    if (b < 0x80U) break;
+    uint32_t n = an_ws_len_back(ctx->src, p);
+    if (n == 0 || p - n < start) break;
+    p -= n;
+  }
   if (p == start) return;
   uint8_t last = ctx->src[p - 1U];
   if (last == '.') {
@@ -2902,7 +2909,11 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
     /* Look back across the identifier to detect keywords like `throw`, `return`, `yield`, `await`. */
     uint32_t id_end = p;
     uint32_t id_start = p;
-    while (an_id_byte_before(ctx->src, id_start)) id_start--;
+    while (id_start > 0) {
+      uint8_t b = ctx->src[id_start - 1U];
+      if (b < 0x80U ? (tmt_id_lut[b] & 2U) == 0 : an_ws_len_back(ctx->src, id_start) != 0) break;
+      id_start--;
+    }
     uint32_t id_len = id_end - id_start;
     if (id_len <= 10U) {
       /* Check if preceded by '.' (member access like `obj.return` is PREV_EXPR_END, not keyword). */
@@ -3217,19 +3228,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          (ctx.class_body_depth > 0 && ctx.brace_depth > ctx.class_body_depth) ||
          (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth) ||
          (ctx.deferred_arrow_expr && ctx.brace_depth > ctx.deferred_arrow_brace_depth))) {
+      /* The previous token only matters where the run stops, so it is derived once from the whole
+       * run (the lookback reads the source, not the chunk). */
+      uint32_t run_start = ctx.pos;
       while (ctx.pos + 17U <= len) {
         unsigned n = an_simd_body_run(src + ctx.pos, ctx.check_cjs, ctx.is_tsx);
-        if (n == 16U) {
-          an_update_prev_from_span(&ctx, ctx.pos, ctx.pos + 16U);
-          ctx.pos += 16U;
-          continue;
-        }
-        if (n > 0) {
-          an_update_prev_from_span(&ctx, ctx.pos, ctx.pos + n);
-          ctx.pos += n;
-        }
-        break;
+        ctx.pos += n;
+        if (n < 16U) break;
       }
+      if (ctx.pos > run_start) an_update_prev_from_span(&ctx, run_start, ctx.pos);
       if (ctx.pos >= len) break;
     }
 
