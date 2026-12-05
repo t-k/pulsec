@@ -4422,3 +4422,122 @@ test('ESM semantics regressions (fdfb50c follow-up): live bindings and same-valu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (766a53f follow-up): CJS new EventEmitter, same-origin vs conflict export*, entry live export*, CJS write TypeError, label/case/U+FEFF regex, comment U+2028', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-766a53f-');
+  try {
+    /* 1. CJS output: `new EventEmitter()` re-exported from `node:events` */
+    for (const minify of [false, true]) {
+      const ev = await bundleAndImport83689(dir, 'cjsNewEventEmitter', {
+        'bridge.mjs': "export { default as EventEmitter } from 'node:events';\n",
+        'entry.mjs': "import { EventEmitter } from './bridge.mjs'; export const run = () => new EventEmitter().eventNames();\n",
+      }, { format: 'cjs', splitting: false, minify });
+      assert.deepEqual(ev.run(), [], `CJS new EventEmitter() (minify=${minify})`);
+
+      /* 4. CJS output: assignment to imported external re-export throws TypeError (even when TypeError is shadowed) without mutating external object */
+      const ro = await bundleAndImport83689(dir, 'cjsReadOnlyAssign', {
+        'ext-cjs.cjs': 'exports.count = 7; exports.read = () => exports.count;\n',
+        'bridge.mjs': "export { count, read } from './ext-cjs.cjs';\n",
+        'entry.mjs': "import { count, read } from './bridge.mjs';\n" +
+          "export function tryAssign(TypeError = Error) { let err = null; try { count = 99; } catch (e) { err = e.name; } return [err, read(), TypeError === Error]; }\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./ext-cjs.cjs'] });
+      assert.deepEqual(ro.tryAssign(), ['TypeError', 7, true], `CJS assignment to imported external throws TypeError (minify=${minify})`);
+    }
+
+    /* R1: cyclic external export*, import-then-export conflict, and two-path internal CJS default re-export */
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      const cycExt = await bundleAndImport83689(dir, 'cyclicExternalStar', {
+        'u.mjs': 'export const x = 55;\n',
+        'a.mjs': "export * from './b.mjs'; export * from './u.mjs';\n",
+        'b.mjs': "export * from './a.mjs';\n",
+        'bridge.mjs': "export * from './a.mjs'; export * from './b.mjs';\n",
+        'entry.mjs': "import { x } from './bridge.mjs'; import * as ns from './bridge.mjs'; export const v = [x, ns.x];\n",
+      }, { ...cfg, external: ['./u.mjs', './a.mjs', './b.mjs'] });
+      assert.deepEqual(cycExt.v, [55, 55], `cyclic external export* resolves unique origin (${tag})`);
+
+      await assert.rejects(bundleAndImport83689(dir, 'importThenExportConflict', {
+        'u.mjs': 'export const x = 1;\n',
+        'a.mjs': "import { x } from './u.mjs'; export { x };\n",
+        'b.mjs': 'export const x = 99;\n',
+        'bridge.mjs': "export * from './a.mjs'; export * from './b.mjs';\n",
+        'entry.mjs': "import { x } from './bridge.mjs'; export const v = x;\n",
+      }, { ...cfg, external: ['./u.mjs', './a.mjs', './b.mjs'] }), /SyntaxError: .*conflicting star exports for name 'x'/, `import-then-export conflict detected (${tag})`);
+
+      const cjsDiamond = await bundleAndImport83689(dir, 'cjsDefaultDiamond', {
+        'x.cjs': 'exports.v = 42;\n',
+        'p.mjs': "export { default as val } from './x.cjs';\n",
+        'q.mjs': "export { default as val } from './x.cjs';\n",
+        'top.mjs': "export * from './p.mjs'; export * from './q.mjs';\n",
+        'entry.mjs': "import { val } from './top.mjs'; export const v = val.v;\n",
+      }, cfg);
+      assert.equal(cjsDiamond.v, 42, `two-path internal CJS default re-export (${tag})`);
+    }
+
+    /* 2. Paired regression: same-origin diamond (`commonpack` via `proxya` + `proxyb`) vs separate same-value (`version = 1`),
+     * plus live binding on public entry `export { x, bump } from './bridge.mjs'` */
+    const pairFiles = {
+      'commonpack.mjs': 'export let shared = 7; export function bumpShared() { shared = 11; }\n',
+      'proxya.mjs': "export { shared, bumpShared } from './commonpack.mjs'; export const version = 1; export let x = 1; export function bump() { x = 3; }\n",
+      'proxyb.mjs': "export { shared } from './commonpack.mjs'; export const version = 1; export const y = 2;\n",
+    };
+    const pairExt = ['./commonpack.mjs', './proxya.mjs', './proxyb.mjs'];
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      const sameOrigin = await bundleAndImport83689(dir, 'sameOriginPair', {
+        ...pairFiles,
+        'bridge.mjs': "export * from './proxya.mjs'; export * from './proxyb.mjs';\n",
+        'entry.mjs': "import { shared, bumpShared } from './bridge.mjs'; import * as ns from './bridge.mjs';\n" +
+          "export function run() { const before = shared; const nsBefore = ns.shared; bumpShared(); return [before, shared, nsBefore, ns.shared, 'version' in ns, Object.keys(ns).includes('version')]; }\n",
+      }, { ...cfg, external: pairExt });
+      assert.deepEqual(sameOrigin.run(), [7, 11, 7, 11, false, false], `same-origin diamond succeeds while same-value conflict omitted (${tag})`);
+
+      await assert.rejects(bundleAndImport83689(dir, 'sameValueConflictPair', {
+        ...pairFiles,
+        'bridge.mjs': "export * from './proxya.mjs'; export * from './proxyb.mjs';\n",
+        'entry.mjs': "import { version } from './bridge.mjs'; export const v = version;\n",
+      }, { ...cfg, external: pairExt }), /SyntaxError: .*conflicting star exports for name 'version'/, `separate same-value conflict still throws (${tag})`);
+
+      /* Public entry re-export live binding */
+      const pubLive = await bundleAndImport83689(dir, 'publicEntryLiveStar', {
+        ...pairFiles,
+        'bridge.mjs': "export * from './proxya.mjs'; export * from './proxyb.mjs';\n",
+        'entry.mjs': "export { x, bump } from './bridge.mjs';\n",
+      }, { ...cfg, external: pairExt });
+      const before = pubLive.x;
+      pubLive.bump();
+      assert.deepEqual([before, pubLive.x], [1, 3], `public entry re-export over external export* stays live (${tag})`);
+
+      /* label: {} /\u0061/, case 1: {} /\u0061/, for\uFEFFawait (...) /\u0061/ */
+      const rx = await bundleAndImport83689(dir, 'regexLabelCaseBom', {
+        'entry.mjs': "export async function run() {\n" +
+          "  let h1 = 0, h2 = 0, h3 = 0;\n" +
+          "  label: {} /\\u0061/.test('a') && h1++;\n" +
+          "  switch (1) { case 1: {} /\\u0061/.test('a') && h2++; }\n" +
+          "  for\uFEFFawait (const s of ['a']) /\\u0061/.test(s) && h3++;\n" +
+          "  return [h1, h2, h3];\n" +
+          "}\n",
+      }, cfg);
+      assert.deepEqual(await rx.run(), [1, 1, 1], `label/case/U+FEFF for-await regex (${tag})`);
+
+      /* U+2028 inside block comment after concise arrow in TLA dep */
+      const cmtNl = await bundleAndImport83689(dir, 'u2028InBlockComment', {
+        'entry.mjs': "export { main } from './dep.mjs';\n",
+        'dep.mjs': "await 0; const v = 9; export let x;\nexport function main() { x = () => v /* \u2028 */ let b = 3; return [x(), x.name, b]; }\n",
+      }, cfg);
+      assert.deepEqual(cmtNl.main(), [9, 'x', 3], `U+2028 inside block comment terminates concise arrow (${tag})`);
+    }
+
+    for (const minify of [false, true]) {
+      const cjsSame = await bundleAndImport83689(dir, 'cjsSameOriginPair', {
+        ...pairFiles,
+        'bridge.mjs': "export * from './proxya.mjs'; export * from './proxyb.mjs';\n",
+        'entry.mjs': "import { shared, bumpShared } from './bridge.mjs'; import * as ns from './bridge.mjs';\n" +
+          "export function run() { const before = shared; bumpShared(); return [before, shared, ns.shared, 'version' in ns]; }\n",
+      }, { format: 'cjs', splitting: false, minify, external: pairExt });
+      assert.deepEqual(cjsSame.run(), [7, 11, 11, false], `CJS same-origin diamond & conflict (${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

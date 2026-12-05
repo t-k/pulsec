@@ -532,6 +532,24 @@ static bool b_is_pure_comment(const uint8_t *s, uint32_t cs, uint32_t ce) {
   return false;
 }
 
+static inline uint32_t b_uni_ws_len(const uint8_t *s, uint32_t len, uint32_t p, bool *is_nl) {
+  uint8_t c = s[p];
+  if (c == 0xC2U && p + 1U < len && s[p + 1U] == 0xA0U) return 2U;
+  if (c == 0xEFU && p + 2U < len && s[p + 1U] == 0xBBU && s[p + 2U] == 0xBFU) return 3U;
+  if (c == 0xE1U && p + 2U < len && s[p + 1U] == 0x9AU && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE3U && p + 2U < len && s[p + 1U] == 0x80U && s[p + 2U] == 0x80U) return 3U;
+  if (c == 0xE2U && p + 2U < len) {
+    if (s[p + 1U] == 0x80U) {
+      uint8_t t = s[p + 2U];
+      if (t == 0xA8U || t == 0xA9U) { if (is_nl) *is_nl = true; return 3U; }
+      if ((t >= 0x80U && t <= 0x8AU) || t == 0xAFU) return 3U;
+    } else if (s[p + 1U] == 0x81U && s[p + 2U] == 0x9FU) {
+      return 3U;
+    }
+  }
+  return 0U;
+}
+
 static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, uint32_t *out_count) {
   uint32_t cap = len / 4U + 32U;
   bnd_tok_t *toks = (bnd_tok_t *)malloc((size_t)cap * sizeof(bnd_tok_t));
@@ -572,9 +590,11 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
         pos++;
         continue;
       }
-      if (c == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) { pos += 2U; continue; }
-      if (c == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-          (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) { had_nl = true; pos += 3U; continue; }
+      if (c >= 0x80U) {
+        bool uni_nl = false;
+        uint32_t wl = b_uni_ws_len(src, len, pos, &uni_nl);
+        if (wl > 0U) { if (uni_nl) had_nl = true; pos += wl; continue; }
+      }
       if (c == '/' && pos + 1U < len) {
         if (src[pos + 1U] == '/') {
           pos += 2U;
@@ -741,11 +761,7 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
 b_id_tail:
 #endif
       while (pos < len && b_is_id_cont(src[pos])) {
-        if (src[pos] >= 0x80U) {
-          if (src[pos] == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) break;
-          if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
-              (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) break;
-        }
+        if (src[pos] >= 0x80U && b_uni_ws_len(src, len, pos, NULL) > 0U) break;
         pos++;
       }
       uint32_t tlen = pos - s;
@@ -847,8 +863,34 @@ b_id_tail:
           const bnd_tok_t *prev = &toks[count - 1U];
           if (prev->kind == BT_PUNCT && !(prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>')) {
             uint8_t pc = src[prev->start];
-            if (pc == '(' || pc == '[' || pc == ',' || pc == ':' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
+            if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
               is_obj = true;
+            } else if (pc == ':') {
+              if (brace_sp > 0U && brace_sp <= 256U && brace_obj[brace_sp - 1U] != 0U) {
+                is_obj = true;
+              } else {
+                /* Inside a block or at top level: distinguish `cond ? a : {}` from `label: {}` / `case 1: {}` / `default: {}` */
+                uint32_t dep = 0, colons = 1;
+                for (uint32_t q = count - 1U; q > 0U; q--) {
+                  const bnd_tok_t *t = &toks[q - 1U];
+                  if (b_is_p(src, t, '}')) {
+                    if (dep == 0U && !(t->flags & BTF_OBJ_BRACE)) break; /* end of preceding statement block */
+                    dep++;
+                    continue;
+                  }
+                  if (b_is_p(src, t, ')') || b_is_p(src, t, ']')) { dep++; continue; }
+                  if (b_is_p(src, t, '(') || b_is_p(src, t, '[') || b_is_p(src, t, '{')) {
+                    if (dep > 0U) { dep--; continue; }
+                    break;
+                  }
+                  if (dep > 0U) continue;
+                  if (b_is_p(src, t, ';')) break;
+                  if (b_is_p(src, t, ':')) { colons++; continue; }
+                  if (b_is_p(src, t, '?') && --colons == 0U) { is_obj = true; break; }
+                  if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
+                      (b_tok_eq(src, t, "case", 4U) || b_tok_eq(src, t, "default", 7U))) break;
+                }
+              }
             }
           } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
             is_obj = true;

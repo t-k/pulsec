@@ -525,6 +525,28 @@ test('split order (fdfb50c follow-up): re-exported CommonJS runs in order and Co
       }, 'a.js', minify);
       assert.equal(nsEsmEntry.observed, 0, `prior ESM runs before CJS namespace (entries=[a,b], minify=${minify})`);
       assert.equal(nsEsmEntry.value.v, 42, `CJS namespace exports remain accessible (entries=[a,b], minify=${minify})`);
+
+      /* 766a53f follow-up #3: cyclic split read of initialized CommonJS namespace re-export */
+      const cycNs = await load(`cyc-cjs-ns-${minify}`, {
+        entries: ['a.mjs', 'x.cjs'],
+        files: {
+          'a.mjs': "export * as ns from './x.cjs';\nimport './b.mjs';\nexport const observed = globalThis.__fdfbObserved;\n",
+          'b.mjs': "import * as a from './a.mjs';\nglobalThis.__fdfbObserved = a.ns.v;\n",
+          'x.cjs': 'exports.v = 42;\n',
+        },
+      }, 'a.js', minify);
+      assert.equal(cycNs.observed, 42, `cyclic split read of initialized CJS namespace (minify=${minify})`);
+
+      /* 766a53f follow-up: `export { default as val } from './x.cjs'` exposes `val` on split entry */
+      const reexpVal = await load(`reexp-cjs-val-${minify}`, {
+        entries: ['a.mjs', 'x.cjs'],
+        files: {
+          'x.cjs': 'globalThis.__fdfbFlag = 7; exports.v = 42;\n',
+          'a.mjs': "export { default as val } from './x.cjs';\nexport const observed = globalThis.__fdfbFlag ?? 0;\n",
+        },
+      }, 'a.js', minify);
+      assert.equal(reexpVal.observed, 7, `re-export default runs CJS (minify=${minify})`);
+      assert.equal(reexpVal.val.v, 42, `re-export default exposes val.v === 42 (minify=${minify})`);
     }
   } finally {
     delete globalThis.__fdfbFlag;
