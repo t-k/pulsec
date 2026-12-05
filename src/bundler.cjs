@@ -69,6 +69,8 @@ function parsesAsScript(code) {
 //   outside the functions nested in the statement; an arrow body in a field initializer is under the
 //   same restrictions as the static block except that one, so it must accept the statement. When both
 //   reject it, the cause is something else and nothing is known about `await`: the build goes on.
+//   `arguments`, a free identifier at the top level of a module but an error in both class arms, would be
+//   such a cause; the native side renames it in the copy of an ES module statement (same length, harmless).
 // A file that is not known to be an ES module may be a script that uses `await` as a name; like Node,
 // treat it as one unless the statement only parses with `await` as the operator.
 function confirmsFormatSuspect(suspect) {

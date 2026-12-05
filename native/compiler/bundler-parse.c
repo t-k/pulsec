@@ -1059,6 +1059,27 @@ fail:
   return false;
 }
 
+/* Rewrites, in place, every identifier token `arguments` of the statement `code` to `argumentz`.
+ * For the caller that asks a JavaScript parser what `await` means in a statement of an ES module:
+ * `arguments` is an ordinary free identifier there, but a SyntaxError in the class contexts used for
+ * that question, and no other token of the statement depends on its spelling. Strings, templates,
+ * comments and regular expressions are left alone. Returns false when out of memory. */
+bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len) {
+  static const char name[] = "arguments";
+  const uint32_t name_len = (uint32_t)(sizeof(name) - 1U);
+  bnd_tok_t *toks = NULL;
+  uint32_t n = 0;
+  if (len < name_len) return true;
+  if (!b_tokenize(code, len, &toks, &n)) return false;
+  for (uint32_t i = 0; i < n; i++) {
+    const bnd_tok_t *t = &toks[i];
+    if (t->kind != BT_IDENT || t->len != name_len || t->start > len || len - t->start < name_len) continue;
+    if (memcmp(code + t->start, name, name_len) == 0) code[t->start + name_len - 1U] = 'z';
+  }
+  free(toks);
+  return true;
+}
+
 static int bnd_hex_val(uint8_t c) {
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);

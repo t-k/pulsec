@@ -752,3 +752,310 @@ test('a dependency found in a parameter default is bundled the same as one found
     delete globalThis.__followup;
   }
 }));
+
+test('top-level await is confirmed whatever else the statement holds', withTmp('pulsec-bnd-followup-tla-mixed-', async (tmp) => {
+  // `arguments` is a free identifier at the top level of a module, but a SyntaxError inside a class, where
+  // the identifier form of `await` gets confirmed. It must not veto a real `await`.
+  const others = {
+    'typeof-arguments': ['typeof arguments', 'undefined'],
+    'arguments-in-arrow': ['typeof (() => arguments)', 'function'],
+    'arguments-in-nested-arrows': ['typeof (() => (a = arguments) => [a, arguments.length])', 'function'],
+    'arguments-in-function': ['(function () { return arguments.length; })(1, 2)', 2],
+    'arguments-in-template': ['`${typeof arguments}`', 'undefined'],
+    'arguments-property': ['({ arguments: 3 }).arguments', 3],
+    'arguments-string': ['"arguments"', 'arguments'],
+  };
+  const awaits = { 'call': 'await(1)', 'unary': 'await +1', 'index': 'await [1][0]', 'plain': 'await 1' };
+  for (const [otherName, [other, otherValue]] of Object.entries(others)) {
+    for (const [awaitName, awaited] of Object.entries(awaits)) {
+      const forms = {
+        const: `export const arr=[${awaited}, ${other}];\nglobalThis.__followup = arr;\n`,
+        'const-reversed': `export const arr=[${other}, ${awaited}].reverse();\nglobalThis.__followup = arr;\n`,
+        expression: `globalThis.__followup = [${awaited}, ${other}];\n`,
+        default: `export default [${awaited}, ${other}];\nglobalThis.__followup = [1, ${other}];\n`,
+      };
+      for (const [form, source] of Object.entries(forms)) {
+        const name = `mixed-${otherName}-${awaitName}-${form}.mjs`;
+        writeFiles(tmp, { [name]: source });
+        const label = `${name}: ${source}`;
+        assert.deepEqual(await runBundle(bundle({ entry: path.join(tmp, name), format: 'esm' }).code, 'esm', tmp), [1, otherValue], label);
+        for (const format of ['cjs', 'iife']) {
+          for (const minify of [false, true]) {
+            assert.throws(
+              () => bundle({ entry: path.join(tmp, name), format, minify }),
+              new RegExp(`^Error: Top-level await in '[^']*${name.replaceAll('.', '\\.')}' is not supported with output format '${format}'$`),
+              `${format} minify=${minify} ${label}`,
+            );
+          }
+        }
+      }
+    }
+  }
+}));
+
+function assertBuildFails(tmp, entry, pattern, label) {
+  for (const format of ['esm', 'cjs', 'iife']) {
+    for (const treeshake of [true, false]) {
+      assert.throws(() => bundle({ entry: path.join(tmp, entry), format, treeshake }), pattern, `${label ?? entry} ${format} treeshake=${treeshake}`);
+    }
+  }
+}
+
+test('importing a name that an ES module does not export fails the build', withTmp('pulsec-bnd-followup-missing-', async (tmp) => {
+  writeFiles(tmp, {
+    'a.mjs': 'export const a = 1;\n',
+    'has-default.mjs': 'export default 5;\nexport const named = 6;\n',
+    'barrel.mjs': 'export * from "./a.mjs";\nexport * from "./has-default.mjs";\n',
+    'cycle-a.mjs': 'export * from "./cycle-b.mjs";\nexport const ca = 1;\n',
+    'cycle-b.mjs': 'export * from "./cycle-a.mjs";\nexport const cb = 2;\n',
+    'mid.mjs': 'export { nope } from "./a.mjs";\nexport const mid = 1;\n',
+  });
+  const missing = {
+    'named.mjs': ['import { nope } from "./a.mjs";\nglobalThis.__followup = nope;\n', 'nope', 'a.mjs'],
+    'alias.mjs': ['import { nope as x } from "./a.mjs";\nglobalThis.__followup = x;\n', 'nope', 'a.mjs'],
+    'unused.mjs': ['import { nope } from "./a.mjs";\nglobalThis.__followup = 1;\n', 'nope', 'a.mjs'],
+    'beside-valid.mjs': ['import { a, nope } from "./a.mjs";\nglobalThis.__followup = a;\n', 'nope', 'a.mjs'],
+    'reexport.mjs': ['export { nope } from "./a.mjs";\nglobalThis.__followup = 1;\n', 'nope', 'a.mjs'],
+    'reexport-alias.mjs': ['export { nope as y } from "./a.mjs";\nglobalThis.__followup = 1;\n', 'nope', 'a.mjs'],
+    'export-imported.mjs': ['import { nope } from "./a.mjs";\nexport { nope };\nglobalThis.__followup = 1;\n', 'nope', 'a.mjs'],
+    'default.mjs': ['import d from "./a.mjs";\nglobalThis.__followup = d;\n', 'default', 'a.mjs'],
+    'default-beside-named.mjs': ['import d, { a } from "./a.mjs";\nglobalThis.__followup = a;\n', 'default', 'a.mjs'],
+    'default-reexport.mjs': ['export { default } from "./a.mjs";\nglobalThis.__followup = 1;\n', 'default', 'a.mjs'],
+    'through-star.mjs': ['import { nope } from "./barrel.mjs";\nglobalThis.__followup = nope;\n', 'nope', 'barrel.mjs'],
+    // `export *` never forwards `default`.
+    'default-through-star.mjs': ['import d from "./barrel.mjs";\nglobalThis.__followup = d;\n', 'default', 'barrel.mjs'],
+    'through-star-cycle.mjs': ['import { nope } from "./cycle-a.mjs";\nglobalThis.__followup = nope;\n', 'nope', 'cycle-a.mjs'],
+    'in-dependency.mjs': ['import { mid } from "./mid.mjs";\nglobalThis.__followup = mid;\n', 'nope', 'a.mjs', 'mid.mjs'],
+    'ts-value-use.ts': ['import { nope } from "./a.mjs";\n(globalThis as any).__followup = nope;\n', 'nope', 'a.mjs'],
+  };
+  for (const [entry, [source, name, target, importer = entry]] of Object.entries(missing)) {
+    writeFiles(tmp, { [entry]: source });
+    if (entry.endsWith('.mjs')) {
+      // Node refuses to link the module for the same reason.
+      await assert.rejects(import(path.join(tmp, entry)), /does not provide an export named/, entry);
+    }
+    const esc = (s) => s.replaceAll('.', '\\.');
+    assertBuildFails(tmp, entry, new RegExp(`^Error: '[^']*${esc(target)}' does not provide an export named '${name}' \\(imported by '[^']*${esc(importer)}'\\)$`));
+  }
+}));
+
+test('names that may exist at run time, or that are types, do not fail the build', withTmp('pulsec-bnd-followup-present-', async (tmp) => {
+  writeFiles(tmp, {
+    'a.mjs': 'export const a = 1;\n',
+    'a.cjs': 'exports.a = 1;\n',
+    'cjs-barrel.mjs': 'export * from "./a.cjs";\nexport const s = 2;\n',
+    'ext-barrel.mjs': 'export * from "node:path";\nexport const s = 2;\n',
+    'ext-named.mjs': 'export { sep, sep as default } from "node:path";\n',
+    'cycle-a.mjs': 'import { cb } from "./cycle-b.mjs";\nexport * from "./cycle-b.mjs";\nexport const ca = 1;\nexport const viaB = () => cb;\n',
+    'cycle-b.mjs': 'import { ca } from "./cycle-a.mjs";\nexport * from "./cycle-a.mjs";\nexport const cb = 2;\nexport const viaA = () => ca;\n',
+    'types.ts': [
+      'export interface T { a: number }',
+      'export type U = string;',
+      'export enum E { A = 4 }',
+      'export namespace N { export const n = 5; }',
+      'export abstract class K { static k = 6; }',
+      'export declare const ambient: number;',
+      'export const v: number = 1;',
+      'export default interface D { d: number }',
+      '',
+    ].join('\n'),
+    'type-list.ts': 'interface L { l: number }\ntype M = number;\nconst w = 7;\nexport { L, M, w };\nexport type { L as L2 };\n',
+  });
+  const present = {
+    'ok.mjs': ['import { a } from "./a.mjs";\nglobalThis.__followup = a;\n', 1],
+    'namespace.mjs': ['import * as ns from "./a.mjs";\nglobalThis.__followup = [String(ns.nope), ns.a];\n', ['undefined', 1]],
+    'namespace-reexport.mjs': ['export * as ns from "./a.mjs";\nimport * as self from "./namespace-reexport.mjs";\nglobalThis.__followup = [String(self.ns.nope), self.ns.a];\n', ['undefined', 1]],
+    'dynamic.mjs': ['globalThis.__followup = import("./a.mjs").then((ns) => [String(ns.nope), ns.a]);\n', ['undefined', 1]],
+    'cjs-target.mjs': ['import { nope, a } from "./a.cjs";\nglobalThis.__followup = [String(nope), a];\n', ['undefined', 1]],
+    'cjs-default.mjs': ['import d from "./a.cjs";\nglobalThis.__followup = d.a;\n', 1],
+    'star-from-cjs.mjs': ['import { a, s } from "./cjs-barrel.mjs";\nglobalThis.__followup = [a, s];\n', [1, 2]],
+    'star-from-external.mjs': ['import { sep, s } from "./ext-barrel.mjs";\nglobalThis.__followup = [typeof sep, s];\n', ['string', 2], ['esm', 'cjs']],
+    'named-from-external.mjs': ['import d, { sep } from "./ext-named.mjs";\nglobalThis.__followup = [typeof sep, d === sep];\n', ['string', true], ['esm', 'cjs']],
+    'star-cycle.mjs': ['import { ca, cb, viaA, viaB } from "./cycle-a.mjs";\nglobalThis.__followup = [ca, cb, viaA(), viaB()];\n', [1, 2, 1, 2]],
+    'ts-types.ts': [
+      'import { T, U, E, N, K, v, ambient } from "./types.ts";\nimport D from "./types.ts";\nconst o: T & D = { a: v, d: 2 };\nconst u: U = "u";\nlet am: typeof ambient;\n(globalThis as any).__followup = [o.a, o.d, u, E.A, N.n, K.k, typeof am];\n',
+      [1, 2, 'u', 4, 5, 6, 'undefined'],
+    ],
+    'ts-type-keyword.ts': ['import { type T, v } from "./types.ts";\nimport type { U } from "./types.ts";\nconst o: T = { a: v };\nconst u: U = "u";\n(globalThis as any).__followup = [o.a, u];\n', [1, 'u']],
+    'ts-type-reexport.ts': ['export { T, U, v } from "./types.ts";\nexport type { T as T2 } from "./types.ts";\n(globalThis as any).__followup = 1;\n', 1],
+    'ts-export-imported-type.ts': ['import { T, v } from "./types.ts";\nexport { T, v };\n(globalThis as any).__followup = v;\n', 1],
+    'ts-type-list.ts': ['import { L, M, w } from "./type-list.ts";\nconst o: L = { l: w };\nconst m: M = 1;\n(globalThis as any).__followup = [o.l, m];\n', [7, 1]],
+  };
+  // An iife bundle has no way to load an external module, so those cases run as esm and cjs only.
+  for (const [entry, [source, expected, formats = ['esm', 'cjs', 'iife']]] of Object.entries(present)) {
+    writeFiles(tmp, { [entry]: source });
+    for (const format of formats) {
+      for (const treeshake of [true, false]) {
+        const label = `${entry} ${format} treeshake=${treeshake}`;
+        let code = '';
+        try {
+          code = bundle({ entry: path.join(tmp, entry), format, treeshake }).code;
+          assert.deepEqual(await runBundle(code, format, tmp), expected);
+        } catch (err) {
+          assert.fail(`${label}: ${err.message}\n${code}`);
+        }
+      }
+    }
+  }
+}));
+
+// Loads `entry` in every way it can be consumed and applies `drive` to each resulting namespace object.
+async function driveEveryOutput(tmp, entry, drive, { formats = ['esm', 'cjs', 'iife'], minifies = [false, true] } = {}) {
+  const results = [];
+  let serial = 0;
+  for (const format of formats) {
+    for (const minify of minifies) {
+      const code = bundle({ entry: path.join(tmp, entry), format, minify, globalName: 'Lib' }).code;
+      let ns;
+      if (format === 'esm') {
+        const file = path.join(tmp, `drive-${entry}-${serial++}.mjs`);
+        fs.writeFileSync(file, code);
+        ns = await import(file);
+      } else if (format === 'cjs') {
+        const mod = { exports: {} };
+        new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+        ns = mod.exports;
+      } else {
+        ns = new Function(`${code}\n;return Lib;`)();
+      }
+      results.push([`${entry} ${format} minify=${minify}`, await drive(ns), code]);
+    }
+  }
+  return results;
+}
+
+test('the exports object of an iife or cjs bundle follows later assignments like an ES module namespace', withTmp('pulsec-bnd-followup-live-', async (tmp) => {
+  const counter = [
+    'export let count = 0;',
+    'export function inc() { count++; return count; }',
+    'export var total = 1;',
+    'export function setTotal(n) { total = n; }',
+    'export function first() { return "first"; }',
+    'export function swapFirst() { first = () => "second"; }',
+    'export class Kind { static label = "old"; }',
+    'export function swapKind() { Kind = class { static label = "new"; }; }',
+    'export default function main() { return "main"; }',
+    'export function swapMain() { main = () => "replaced"; }',
+    'let hidden = "h0";',
+    'export { hidden as shown };',
+    'export function setHidden(v) { hidden = v; }',
+    'export const fixed = 5;',
+    'export let later;',
+    'export function init() { later = "set"; }',
+    '',
+  ].join('\n');
+  writeFiles(tmp, {
+    'counter.mjs': counter,
+    'reexport.mjs': 'export { count, inc, shown, setHidden, default } from "./counter.mjs";\nexport * from "./counter.mjs";\n',
+    'star.mjs': 'export * from "./counter.mjs";\nexport * as inner from "./counter.mjs";\n',
+  });
+  const drive = (ns) => {
+    const before = [ns.count, ns.total, ns.first(), ns.Kind.label, ns.default(), ns.shown, ns.fixed, String(ns.later)];
+    ns.inc(); ns.inc(); ns.setTotal(7); ns.swapFirst(); ns.swapKind(); ns.swapMain(); ns.setHidden('h1'); ns.init();
+    return [before, [ns.count, ns.total, ns.first(), ns.Kind.label, ns.default(), ns.shown, ns.fixed, ns.later], Object.keys(ns).sort()];
+  };
+  const cases = {
+    'counter.mjs': drive,
+    'reexport.mjs': drive,
+    'star.mjs': (ns) => {
+      const before = [ns.count, ns.inner.count, ns.shown];
+      ns.inc(); ns.inner.inc(); ns.setHidden('h1');
+      return [before, [ns.count, ns.inner.count, ns.shown, ns.inner.shown], Object.keys(ns).sort()];
+    },
+  };
+  for (const [entry, driver] of Object.entries(cases)) {
+    const results = await driveEveryOutput(tmp, entry, driver);
+    // The ESM bundle is a real module: its namespace is the reference. `counter.mjs` itself was never imported.
+    const expected = results[0][1];
+    if (entry !== 'star.mjs') {
+      assert.deepEqual(expected.slice(0, 2), [
+        [0, 1, 'first', 'old', 'main', 'h0', 5, 'undefined'],
+        [2, 7, 'second', 'new', 'replaced', 'h1', 5, 'set'],
+      ]);
+    } else {
+      assert.deepEqual(expected.slice(0, 2), [[0, 0, 'h0'], [2, 2, 'h1', 'h1']]);
+    }
+    for (const [label, got, code] of results) assert.deepEqual(got, expected, `${label}\n${code}`);
+  }
+}));
+
+test('exports named `__proto__` or by a string are own properties of the exports object of every format', withTmp('pulsec-bnd-followup-names-', async (tmp) => {
+  writeFiles(tmp, {
+    'names.mjs': 'let p = "p0";\nconst d = "dash";\nexport { p as __proto__, d as "a-b", d as "\\u00e9t\\u00e9" };\nexport function setP(v) { p = v; }\n',
+  });
+  const results = await driveEveryOutput(tmp, 'names.mjs', (ns) => {
+    const before = [Object.getOwnPropertyDescriptor(ns, '__proto__') !== undefined, ns['a-b'], ns['été']];
+    ns.setP('p1');
+    return [before, Object.getOwnPropertyDescriptor(ns, '__proto__')?.get?.() ?? ns.__proto__, Object.keys(ns).sort()];
+  });
+  assert.deepEqual(results[0][1], [[true, 'dash', 'dash'], 'p1', ['__proto__', 'a-b', 'setP', 'été']]);
+  for (const [label, got, code] of results) assert.deepEqual(got, results[0][1], `${label}\n${code}`);
+}));
+
+test('ES module code in an iife or cjs bundle is strict and has no `this`, CommonJS code keeps its own', withTmp('pulsec-bnd-followup-this-', async (tmp) => {
+  const esmProbe = '[this === undefined, (function () { return this; })() === undefined, (() => this)() === undefined, (function () { try { undeclared_followup = 1; delete globalThis.undeclared_followup; return "sloppy"; } catch { return "strict"; } })()]';
+  const cjsProbe = '[this === module.exports, (function () { return this === globalThis; })(), (function () { try { undeclared_followup = 1; delete globalThis.undeclared_followup; return "sloppy"; } catch (e) { return "strict"; } })(), typeof arguments.callee, (function () { with ({ w: 1 }) return w; })()]';
+  const strictOk = [true, true, true, 'strict'];
+  const sloppyOk = [true, true, 'sloppy', 'function', 1];
+  writeFiles(tmp, {
+    'review.mjs': 'export const test=[this,(function(){return this})()];\nglobalThis.__followup = test.map((e) => e === undefined);\n',
+    'esm.mjs': `export const probe = ${esmProbe};\nglobalThis.__followup = probe;\n`,
+    'sloppy.cjs': `module.exports = ${cjsProbe};\n`,
+    'esm-dep.mjs': `export const dep = ${esmProbe};\n`,
+    'lazy.mjs': `export const lazy = ${esmProbe};\n`,
+    'mixed.mjs': `import sloppy from "./sloppy.cjs";\nimport { dep } from "./esm-dep.mjs";\nexport const probe = ${esmProbe};\nglobalThis.__followup = [sloppy, dep, probe];\n`,
+    'require-first.mjs': `import { dep } from "./esm-dep.mjs";\nimport sloppy from "./sloppy.cjs";\nglobalThis.__followup = [sloppy, dep, ${esmProbe}];\n`,
+    'dynamic.mjs': `import sloppy from "./sloppy.cjs";\nglobalThis.__followup = import("./lazy.mjs").then((ns) => [sloppy, ns.lazy, ${esmProbe}]);\n`,
+    'lazy-cjs.mjs': `globalThis.__followup = import("./sloppy.cjs").then((ns) => [ns.default, ${esmProbe}, ${esmProbe}]);\n`,
+    'cjs-entry.cjs': `const own = ${cjsProbe};\nconst { dep } = require("./esm-dep.mjs");\nglobalThis.__followup = [own, dep, dep];\nmodule.exports = own;\n`,
+    'class-and-fn.mjs': 'class A { static s = this === A; m() { return this; } }\nfunction f() { return this; }\nconst o = { f, g() { return this === o; } };\nexport const r = [A.s, new A().m() instanceof A, f() === undefined, o.f() === o, o.g(), f.call(5)];\nglobalThis.__followup = r;\n',
+  });
+  const expected = {
+    'review.mjs': [true, true],
+    'esm.mjs': strictOk,
+    'mixed.mjs': [sloppyOk, strictOk, strictOk],
+    'require-first.mjs': [sloppyOk, strictOk, strictOk],
+    'dynamic.mjs': [sloppyOk, strictOk, strictOk],
+    'lazy-cjs.mjs': [sloppyOk, strictOk, strictOk],
+    'cjs-entry.cjs': [sloppyOk, strictOk, strictOk],
+    'class-and-fn.mjs': [true, true, true, true, true, 5],
+  };
+  for (const [entry, want] of Object.entries(expected)) {
+    for (const format of ['cjs', 'iife']) {
+      for (const globalName of [undefined, 'Lib']) {
+        for (const minify of [false, true]) {
+          const label = `${entry} ${format} globalName=${globalName} minify=${minify}`;
+          let code = '';
+          try {
+            code = bundle({ entry: path.join(tmp, entry), format, minify, globalName }).code;
+            delete globalThis.undeclared_followup;
+            assert.deepEqual(await runBundle(code, format, tmp), want);
+          } catch (err) {
+            assert.fail(`${label}: ${err.message}\n${code}`);
+          } finally {
+            delete globalThis.undeclared_followup;
+          }
+        }
+      }
+    }
+  }
+  // The exports of an ES module entry still reach the global of an iife bundle.
+  const lib = new Function(`${bundle({ entry: path.join(tmp, 'esm.mjs'), format: 'iife', globalName: 'Lib' }).code}\n;return Lib;`)();
+  assert.deepEqual(lib.probe, strictOk);
+  delete globalThis.__followup;
+  const cjsLib = new Function(`${bundle({ entry: path.join(tmp, 'sloppy.cjs'), format: 'iife', globalName: 'Lib' }).code}\n;return Lib;`)();
+  assert.deepEqual(cjsLib, sloppyOk);
+  delete globalThis.undeclared_followup;
+}));
+
+test('a file that is not known to be an ES module stays sloppy in a cjs or iife bundle', withTmp('pulsec-bnd-followup-plain-', async (tmp) => {
+  writeFiles(tmp, {
+    'plain.js': 'var o = { w: 1 };\nwith (o) { globalThis.__followup = [w, (function () { try { undeclared_plain = 1; delete globalThis.undeclared_plain; return "sloppy"; } catch (e) { return "strict"; } })()]; }\n',
+  });
+  for (const format of ['cjs', 'iife']) {
+    for (const minify of [false, true]) {
+      const code = bundle({ entry: path.join(tmp, 'plain.js'), format, minify }).code;
+      assert.deepEqual(await runBundle(code, format, tmp), [1, 'sloppy'], `${format} minify=${minify}\n${code}`);
+    }
+  }
+}));

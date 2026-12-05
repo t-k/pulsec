@@ -2455,6 +2455,134 @@ static export_target_t resolve_export_rec(const bnd_graph_t *g, uint32_t mod_id,
   return resolve_export_rec_ex(g, mod_id, name, visiting, depth, false);
 }
 
+static bool bnd_mod_is_known_esm(const bnd_mod_t *m);
+
+static bool res_queue_push(res_node_t **q, uint32_t *qt, uint32_t *qcap, res_node_t *stack_q, res_node_t node) {
+  if (*qt >= *qcap) {
+    if (*qcap > UINT32_MAX / 2U / (uint32_t)sizeof(res_node_t)) return false;
+    uint32_t ncap = *qcap * 2U;
+    res_node_t *nq = (*q != stack_q)
+      ? (res_node_t *)realloc(*q, (size_t)ncap * sizeof(res_node_t))
+      : (res_node_t *)malloc((size_t)ncap * sizeof(res_node_t));
+    if (!nq) return false;
+    if (*q == stack_q) memcpy(nq, stack_q, (size_t)*qt * sizeof(res_node_t));
+    *q = nq;
+    *qcap = ncap;
+  }
+  (*q)[(*qt)++] = node;
+  return true;
+}
+
+/* For a name that `resolve_export_rec` did not find: 1 when no module can provide it, so that linking the
+ * importer fails in every ES module implementation; 0 when it may still exist at run time or nothing is
+ * known (the search reaches a CommonJS, JSON or external module, or a file that is only treated as an ES
+ * module); -1 when out of memory. Follows the same edges as the resolver, over (module, name) pairs. */
+static int bnd_export_is_provably_missing(const bnd_graph_t *g, uint32_t mod_id, const char *name) {
+  if (!g || mod_id >= g->mod_count || !name) return 0;
+  res_vis_slot_t stack_slots[64];
+  memset(stack_slots, 0, sizeof(stack_slots));
+  res_vis_t rv = { stack_slots, 64U, 0U, false };
+  res_node_t stack_q[64];
+  res_node_t *q = stack_q;
+  uint32_t qh = 0U, qt = 0U, qcap = 64U;
+  int result = 1;
+
+  if (res_vis_insert(&rv, mod_id, name, false) < 0) { result = -1; goto done; }
+  q[qt++] = (res_node_t){ mod_id, name, false };
+
+  while (qh < qt && result == 1) {
+    res_node_t cur = q[qh++];
+    const bnd_mod_t *m = &g->mods[cur.mod_id];
+    if (m->is_cjs || m->is_json || m->parse_failed || !m->js || m->has_int_cjs_star || m->has_ext_star ||
+        !bnd_mod_is_known_esm(m)) {
+      result = 0;
+      break;
+    }
+    bool matched_explicit = false;
+    for (uint32_t i = 0; i < m->export_count && result == 1; i++) {
+      const bnd_export_t *ex = &m->exports[i];
+      if (strcmp(ex->exported_name, cur.name) != 0) continue;
+      matched_explicit = true;
+      uint32_t next_mod = 0;
+      const char *next_name = NULL;
+      if (ex->decl_idx < 0 && ex->reexport_req >= 0 && (uint32_t)ex->reexport_req < m->req_count) {
+        const bnd_req_t *rq = &m->reqs[ex->reexport_req];
+        bool is_ns = ex->is_ns_reexport || rq->ns_alias != NULL ||
+                     (ex->reexport_imported && strcmp(ex->reexport_imported, "*") == 0);
+        if (rq->target_mod >= 0 && (uint32_t)rq->target_mod < g->mod_count && !is_ns && ex->reexport_imported) {
+          next_mod = (uint32_t)rq->target_mod;
+          next_name = ex->reexport_imported;
+        }
+      } else if (ex->decl_idx < 0 && ex->local_name) {
+        for (uint32_t ii = 0; ii < m->import_count; ii++) {
+          const bnd_import_binding_t *ib = &m->imports[ii];
+          if (strcmp(ib->local_name, ex->local_name) != 0) continue;
+          const bnd_req_t *rq = &m->reqs[ib->req_idx];
+          if (rq->target_mod >= 0 && (uint32_t)rq->target_mod < g->mod_count && !ib->is_namespace && ib->imported_name) {
+            next_mod = (uint32_t)rq->target_mod;
+            next_name = ib->imported_name;
+          }
+          break;
+        }
+      }
+      /* Anything else is an export that exists: a declaration, a namespace, or a name of an external module. */
+      if (!next_name) { result = 0; break; }
+      int ins = res_vis_insert(&rv, next_mod, next_name, false);
+      if (ins < 0 || (ins > 0 && !res_queue_push(&q, &qt, &qcap, stack_q, (res_node_t){ next_mod, next_name, false }))) result = -1;
+    }
+    if (matched_explicit || result != 1 || strcmp(cur.name, "default") == 0) continue;
+    for (uint32_t r = 0; r < m->req_count && result == 1; r++) {
+      const bnd_req_t *rq = &m->reqs[r];
+      if (!rq->is_star_reexport || rq->ns_alias) continue;
+      if (rq->target_mod < 0 || (uint32_t)rq->target_mod >= g->mod_count) { result = 0; break; }
+      int ins = res_vis_insert(&rv, (uint32_t)rq->target_mod, cur.name, false);
+      if (ins < 0 || (ins > 0 && !res_queue_push(&q, &qt, &qcap, stack_q, (res_node_t){ (uint32_t)rq->target_mod, cur.name, false }))) result = -1;
+    }
+  }
+
+done:
+  if (q != stack_q) free(q);
+  if (rv.heap) free(rv.slots);
+  return result;
+}
+
+static bool bnd_path_is_typescript(const char *p) {
+  size_t n = p ? strlen(p) : 0U;
+  return (n >= 3U && strcmp(p + n - 3U, ".ts") == 0) ||
+         (n >= 4U && (strcmp(p + n - 4U, ".tsx") == 0 || strcmp(p + n - 4U, ".mts") == 0 || strcmp(p + n - 4U, ".cts") == 0));
+}
+
+/* TypeScript imports types and values with the same syntax, and a type has no export after lowering.
+ * Only a name that the module's code reads can be told to be a value. */
+static bool bnd_import_is_read_as_value(const bnd_mod_t *m, uint32_t import_idx) {
+  for (uint32_t r = 0; r < m->ref_count; r++) {
+    const bnd_ref_t *rf = &m->refs[r];
+    if (!(rf->flags & BND_REF_IS_IMPORT) || rf->target_idx != import_idx) continue;
+    if (rf->stmt_idx < m->stmt_count && m->stmts[rf->stmt_idx].kind == BND_STMT_EXPORT_LIST) continue;
+    return true;
+  }
+  return false;
+}
+
+/* Sets the error for an import or re-export of `name` that can never link. Returns false when it did
+ * (or ran out of memory, with the matching message), true when the build goes on. */
+static bool bnd_check_export_exists(const bnd_graph_t *g, const bnd_mod_t *importer, uint32_t target_mod,
+                                    const char *name, tmt_bnd_result_t *out) {
+  int missing = bnd_export_is_provably_missing(g, target_mod, name);
+  if (missing == 0) return true;
+  if (missing < 0) {
+    out->error_message = bnd_strdup("Out of memory during export resolution");
+    return false;
+  }
+  const char *tpath = g->mods[target_mod].path ? g->mods[target_mod].path : "<unknown>";
+  const char *ipath = importer->path ? importer->path : "<unknown>";
+  size_t need = strlen(tpath) + strlen(name) + strlen(ipath) + 64U;
+  char *err = (char *)malloc(need);
+  if (err) snprintf(err, need, "'%s' does not provide an export named '%s' (imported by '%s')", tpath, name, ipath);
+  out->error_message = err ? err : bnd_strdup("Out of memory during export resolution");
+  return false;
+}
+
 /* -------------------------------------------------------------------------
  * Stage 3: O(V+E) Tree Shaking (separates module eval vs symbol usage)
  * ------------------------------------------------------------------------- */
@@ -7894,13 +8022,20 @@ static bool bnd_add_format_suspect(tmt_bnd_result_t *out, uint32_t *cap, tmt_bnd
   snprintf(msg, need, "%s in '%s' is not supported with output format '%s'", what, mpath, fmt_name);
   if (ce > cs) memcpy(code, m->js + cs, (size_t)(ce - cs));
   code[ce - cs] = '\0';
+  bool is_esm = bnd_mod_is_known_esm(m);
+  /* The copy only serves to ask a parser about `await`; see the callee for why `arguments` goes. */
+  if (kind == TMT_BND_SUSPECT_TLA && is_esm && !bnd_neutralize_arguments_identifiers((uint8_t *)code, ce - cs)) {
+    free(msg);
+    free(code);
+    return false;
+  }
   tmt_bnd_format_suspect_t *fs = &out->format_suspects[out->format_suspect_count++];
   fs->kind = kind;
   fs->message = msg;
   fs->code = code;
   fs->code_len = (size_t)(ce - cs);
   fs->is_expression = is_expression;
-  fs->is_esm = bnd_mod_is_known_esm(m);
+  fs->is_esm = is_esm;
   return true;
 }
 
@@ -8643,6 +8778,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   s2_cache_slot_t *s2_cache = (s2_cache_slot_t *)calloc(s2_cap, sizeof(s2_cache_slot_t));
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {
     bnd_mod_t *m = &g.mods[mid];
+    bool m_is_ts = bnd_path_is_typescript(m->path);
     for (uint32_t ii = 0; ii < m->import_count; ii++) {
       bnd_import_binding_t *ib = &m->imports[ii];
       bnd_req_t *rq = &m->reqs[ib->req_idx];
@@ -8729,6 +8865,31 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         ib->origin_mod = t.mod_id;
         ib->origin_decl_sym = t.decl_idx;
         if (t.is_namespace) ib->is_namespace = true;
+      } else if ((!m_is_ts || bnd_import_is_read_as_value(m, ii)) &&
+                 !bnd_check_export_exists(&g, m, (uint32_t)rq->target_mod, ib->imported_name, out)) {
+        free(s2_cache);
+        free(vis);
+        free(entry_mods);
+        ext_exp_cache_free(&ext_cache); graph_free(&g);
+        return false;
+      }
+    }
+    /* `export { name } from` must link like an import, whether or not anything reads the name. */
+    for (uint32_t ei = 0; ei < m->export_count && !m_is_ts && !m->is_cjs; ei++) {
+      const bnd_export_t *ex = &m->exports[ei];
+      if (ex->decl_idx >= 0 || ex->reexport_req < 0 || (uint32_t)ex->reexport_req >= m->req_count) continue;
+      if (ex->is_star_synth || ex->is_ns_reexport || !ex->reexport_imported || strcmp(ex->reexport_imported, "*") == 0) continue;
+      const bnd_req_t *erq = &m->reqs[ex->reexport_req];
+      if (erq->target_mod < 0 || erq->ns_alias || g.mods[erq->target_mod].is_cjs) continue;
+      export_target_t et = resolve_export_rec(&g, (uint32_t)erq->target_mod, ex->reexport_imported, vis, 0);
+      bool et_ok = !et.oom && (et.found || et.ambiguous);
+      if (et.oom) out->error_message = bnd_strdup("Out of memory during export resolution");
+      if (!et_ok && (et.oom || !bnd_check_export_exists(&g, m, (uint32_t)erq->target_mod, ex->reexport_imported, out))) {
+        free(s2_cache);
+        free(vis);
+        free(entry_mods);
+        ext_exp_cache_free(&ext_cache); graph_free(&g);
+        return false;
       }
     }
   }
@@ -9913,14 +10074,34 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
 
     bool wrap_cjs_esm_strict = (opts->format == TMT_BND_FMT_CJS && !(cp->entry_mod >= 0 && g.mods[cp->entry_mod].is_cjs));
+    /* ES module code is strict and its top-level `this` is undefined, while CommonJS code keeps its own mode
+     * and `this`. A cjs or iife bundle therefore keeps the CommonJS wrappers outside, and runs the ES module
+     * code in a strict function called without a receiver. The same layout as `wrap_cjs_esm_strict`, which
+     * also routes external imports through `require`; this one only adds the strict function.
+     * `esm_strict_directive`: a chunk whose code comes only from files that are not known to be ES modules
+     * (plain scripts) stays sloppy, as Node would run such a file. */
+    bool esm_strict_directive = false;
+    bool chunk_has_cjs = false;
+    if (opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE) {
+      for (uint32_t i = 0; i < cp->mod_count; i++) {
+        const bnd_mod_t *sm = &g.mods[cp->mods[i]];
+        if (sm->is_cjs) chunk_has_cjs = true;
+        else if (!lazy_mods[cp->mods[i]] && bnd_mod_is_known_esm(sm)) esm_strict_directive = true;
+      }
+    }
+    /* Without CommonJS code, the iife function itself is the strict function. Every name of the bundle then
+     * stays in one function scope, as it was before the strict function existed. */
+    bool iife_is_strict = opts->format == TMT_BND_FMT_IIFE && esm_strict_directive && !chunk_has_cjs;
+    bool wrap_esm_strict = wrap_cjs_esm_strict || (esm_strict_directive && !iife_is_strict);
+    bool esm_strict_open = false;
     if (opts->format == TMT_BND_FMT_IIFE) {
+      const char *iife_head = iife_is_strict ? "(function() {\n\"use strict\";\n" : "(() => {\n";
       if (opts->global_name && opts->global_name[0]) {
         buf_cstr(&buf, "var ");
         buf_cstr(&buf, opts->global_name);
-        buf_cstr(&buf, " = (() => {\n");
-      } else {
-        buf_cstr(&buf, "(() => {\n");
+        buf_cstr(&buf, " = ");
       }
+      buf_cstr(&buf, iife_head);
     }
 
     bool want_sm = (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0;
@@ -10848,7 +11029,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           }
 
           char bhdr[96];
-          int bhl = snprintf(bhdr, sizeof(bhdr), "], %sfunction*() {\n  \"use strict\";\n", m->has_tla ? "async " : "");
+          /* Only ES module code is strict: a lazily loaded CommonJS module keeps its own mode. */
+          int bhl = snprintf(bhdr, sizeof(bhdr), "], %sfunction*() {\n%s", m->has_tla ? "async " : "",
+                             m->is_cjs ? "" : "  \"use strict\";\n");
           if (bhl > 0 && (size_t)bhl < sizeof(bhdr)) tmt_min_buf_append(&buf, (const uint8_t *)bhdr, (size_t)bhl);
 
           /* Link-time namespace import bindings (`import * as ns from './eager'`) before `yield;`
@@ -11160,7 +11343,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     cjs_action_t *cjs_acts = NULL;
     uint32_t cjs_act_cnt = 0U, cjs_act_cap = 0U;
     uint8_t *cjs_req_ns = NULL;
-    if (wrap_cjs_esm_strict) {
+    if (wrap_esm_strict) {
       /* Pre-declare `var __get_ns_mK;` outside the strict IIFE for any non-CJS module `require()`d by a hoisted CJS wrapper */
       cjs_req_ns = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
       if (!cjs_req_ns) {
@@ -11209,9 +11392,17 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
         hoisted_eager_cjs = true;
       }
-      buf_cstr(&buf, "(function(");
-      buf_cstr(&buf, cjs_req_name);
-      buf_cstr(&buf, ") {\n\"use strict\";\n");
+      if (wrap_cjs_esm_strict) {
+        buf_cstr(&buf, "(function(");
+        buf_cstr(&buf, cjs_req_name);
+        buf_cstr(&buf, ") {\n");
+      } else {
+        /* An iife whose entry is an ES module returns what the strict function returns: its exports. */
+        bool returns_exports = opts->format == TMT_BND_FMT_IIFE && cp->entry_mod >= 0 && !g.mods[cp->entry_mod].is_cjs;
+        buf_cstr(&buf, returns_exports ? "return (function() {\n" : "(function() {\n");
+      }
+      if (esm_strict_directive) buf_cstr(&buf, "\"use strict\";\n");
+      esm_strict_open = true;
       if (cjs_req_ns) {
         for (uint32_t m_i = 0; m_i < g.mod_count; m_i++) {
           if (cjs_req_ns[m_i]) {
@@ -11863,8 +12054,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           }
           if (!cn) continue;
           const char *ename = epairs[i].ename;
+          /* A getter, not a copy: an export is a live binding, as in the `exports` of the cjs format. As an
+           * accessor, `__proto__` is an own property and does not set the prototype. */
           if (first_e) { buf_cstr(&buf, "return { "); first_e = false; }
           else buf_cstr(&buf, ", ");
+          buf_cstr(&buf, "get ");
           if (bnd_is_simple_ident(ename)) {
             buf_cstr(&buf, ename);
           } else {
@@ -11872,7 +12066,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             bnd_json_append_escaped(&buf, (const uint8_t *)ename, strlen(ename));
             tmt_min_buf_push(&buf, ']');
           }
-          buf_cstr(&buf, ": ");
+          buf_cstr(&buf, "() { return ");
           if (epairs[i].decl_idx >= 0 &&
               (g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].ext_multi_star ||
                g.mods[epairs[i].mod_id].decls[epairs[i].decl_idx].from_ns_prop)) {
@@ -11880,6 +12074,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           } else {
             buf_cstr(&buf, cn);
           }
+          buf_cstr(&buf, "; }");
         }
         if (!first_e) buf_cstr(&buf, " };\n");
       }
@@ -11926,12 +12121,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
       free(ep_skip);
       free(promo_chunks);
-      if (wrap_cjs_esm_strict) {
-        buf_cstr(&buf, "})(typeof require === \"function\" ? require : void 0);\n");
+      if (esm_strict_open) {
+        buf_cstr(&buf, wrap_cjs_esm_strict ? "})(typeof require === \"function\" ? require : void 0);\n" : "})();\n");
+        esm_strict_open = false;
         SM_SYNC_LINES(-1, 0);
       }
     } else if (cp->entry_mod >= 0 && g.mods[cp->entry_mod].is_cjs) {
       char line[96];
+      /* The ES modules of the chunk have run; the CommonJS entry runs outside their strict function. */
+      if (esm_strict_open) {
+        buf_cstr(&buf, "})();\n");
+        esm_strict_open = false;
+        SM_SYNC_LINES(-1, 0);
+      }
       if (opts->format == TMT_BND_FMT_CJS) {
         int ll = snprintf(line, sizeof(line), "module.exports = __require_m%d();\n", cp->entry_mod);
         tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
@@ -11971,6 +12173,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         int ll = snprintf(line, sizeof(line), "return __require_m%d();\n", cp->entry_mod);
         tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
       }
+    }
+
+    if (esm_strict_open) {
+      buf_cstr(&buf, wrap_cjs_esm_strict ? "})(typeof require === \"function\" ? require : void 0);\n" : "})();\n");
+      esm_strict_open = false;
+      SM_SYNC_LINES(-1, 0);
     }
 
     /* Cross-chunk exports for shared chunks (and cross-chunk / dynamic-CJS-star `__get_ns_m<id>` helpers on any chunk) */
