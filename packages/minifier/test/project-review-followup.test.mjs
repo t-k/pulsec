@@ -441,3 +441,221 @@ test('the head of a for loop does not see what the loop body declares', () => {
   assert.ok(!code.includes('index') && !code.includes('item'), code);
   sameResult('function f(list) { let n = 0; for (const g of list) { { function g() { return 9; } } n += typeof g === "number" ? g : 100; } return n; } return f([1, 2]);');
 });
+
+test('a class or function header inside a concise arrow body is not ended by a line break before its body', () => {
+  // `N` marks every token boundary of the header where the line break is tried.
+  const headers = {
+    'classN{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNKN{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNKNextendsNObjectN{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNextendsNObjectN{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNextendsN(0, Object)N{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNextendsNmix(longValue)N{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNextendsNclass {}N{ m() { return longValue; } }': 'new (g(5))().m()',
+    'classNKNextendsNmix`t`N{ m() { return longValue; } }': 'new (g(5))().m()',
+    'functionNinnerN(a)N{ return longValue; }': 'g(5)()',
+    'functionN(a)N{ return longValue; }': 'g(5)()',
+    'functionN*NinnerN()N{ yield longValue; }': 'g(5)().next().value',
+    'async functionNinnerN()N{ return longValue; }': 'typeof g(5)',
+    '(a) =>N{ return longValue; }': 'g(5)()',
+    'a =>N{ return longValue; }': 'g(5)()',
+    'async (a) =>N{ return longValue; }': 'typeof g(5)',
+    '({ m()N{ return longValue; } })': 'g(5).m()',
+    '({ get mN()N{ return longValue; } })': 'g(5).m',
+    '({ set mN(v)N{ this.v = v + longValue; } })': '(o => (o.m = 1, o.v))(g(5))',
+    '({ async mN()N{ return longValue; } })': 'typeof g(5).m',
+    '(() => { if (longValue)N{ return longValue; } return 0; })': 'g(5)()',
+    '(() => { for (;;)N{ return longValue; } })': 'g(5)()',
+    '(() => { tryN{ return longValue; } finallyN{ } })': 'g(5)()',
+  };
+  for (const [header, use] of Object.entries(headers)) {
+    const parts = header.split('N');
+    for (let at = 0; at < parts.length; at++) {
+      // One boundary broken at a time (`at === 0`: none), then all of them.
+      const one = parts.map((part, i) => part + (i === parts.length - 1 ? '' : (i + 1 === at ? '\n' : ' '))).join('');
+      const all = parts.join('\n');
+      for (const expr of at === 0 ? [one, all] : [one]) {
+        for (const src of [
+          `function mix() { return Object; } const g = (longValue) => ${expr}; return ${use};`,
+          `function mix() { return Object; } const g = longValue => ${expr}\nreturn ${use};`,
+          `function f(mix) { const g = (longValue) => ${expr}, other = 1; return [${use}, other]; } return f(() => Object);`,
+          `function f(mix) { class A { static g = (longValue) => ${expr}\nstatic other = 2 } const g = A.g; return [${use}, A.other]; } return f(() => Object);`,
+          `function f(mix, longValue) { class A { static made = ${expr}\nstatic other = 2 } const g = () => A.made; return [${use}, A.other]; } return f(() => Object, 5);`,
+          `function f(mix, longValue) { var made = ${expr}\nvar other = 2; const g = () => made; return [${use}, other]; } return f(() => Object, 5);`,
+          `function f(mix) { let g; for (let i = 0; i < 1; i++) g = (longValue) => ${expr}\nreturn [${use}]; } return f(() => Object);`,
+          `function f(mix) { let g; if (mix) { g = (longValue) => ${expr} } return [${use}]; } return f(() => Object);`,
+          `function f(mix) { const g = [(longValue) => ${expr}][0], h = \`\${(longValue) => ${expr}}\`; return [${use}, typeof h]; } return f(() => Object);`,
+        ]) {
+          const code = sameResult(src);
+          assert.ok(!code.includes('longValue'), code);
+        }
+      }
+    }
+  }
+  // `extends` and a base class on their own lines in a field initializer are not field names.
+  sameResult('function f(longBase) { class A { static made = class extends\nlongBase\n{ }\nstatic other = 2 } return [new A.made() instanceof longBase, A.other]; } return f(Object);');
+  sameResult('function f(longBase) { class A { static made = class\nextends\nlongBase { }\nstatic other = 2 } return [new A.made() instanceof longBase, A.other]; } return f(Object);');
+});
+
+test('after a complete concise arrow body a brace on the next line starts a block', () => {
+  for (const body of [
+    '({ class: x }).class', 'x', 'x.function', '[x][0]', 'f2(x)', '`${x}`', 'x++', 'class { static v = x }.v',
+    'function () { return x; }()', '(class {})', '(function () {})', 'x ? { class: x }.class : 0',
+    'class K extends class {} {}', 'class extends {}.constructor {}', 'function* inner() {}', 'x.class', 'x?.extends',
+    'async', 'x.async', 'x.of', 'x.new', 'of', 'yield', 'await', 'x + of', '[of][0]',
+  ]) {
+    sameResult(`function f2(v) { return v; } let r = 0; const x = 4, async = 1, of = 2, yield = 3, await = 5; const g = (x) => ${body}\n{ r = x; }\nreturn [typeof g(9), r];`);
+    sameResult(`function w(f2) { let r = 0; const x = 4, async = 1, of = 2, yield = 3, await = 5; const g = x => ${body}\n{ r = x; }\nreturn [typeof g(9), r]; } return w(v => v);`);
+    sameResult(`function w(f2, of, yield, await, async) { let r = 0; const x = 4; const g = x => ${body}\n{ r = x; }\nreturn [typeof g(9), r]; } return w(v => v, 2, 3, 5, 1);`);
+  }
+});
+
+test('await on the line before an operand continues the body of an async concise arrow', async () => {
+  for (const head of ['async (x) =>', 'async x =>', 'async (x, y = [1]) =>']) {
+    const src = `return function w(x) { const g = ${head} await\n{ v: x }.v; return g(5); }(4);`;
+    const out = minify(src).code;
+    assert.equal(await new Function(out)(), await new Function(src)(), out);
+  }
+});
+
+test('members spelled class, function or extends do not start a class or function head', () => {
+  for (const src of [
+    'const o = { class: x }; { r = x; } return [o.class, r];',
+    'const o = { class() { r = x; return x; } }; return [o.class(), r];',
+    'const o = { function: x, extends: x }; { r = x; } return [o.function, o.extends, r];',
+    'const o = { async function() { r = x; }, get class() { return x; }, set extends(v) { r += v; } }; o.function(); o.extends = 7; return [o.class, r];',
+    'class A { class() { r = x; return x; } } return [new A().class(), r];',
+    'class A { static class() { r = x; return x; } } return [A.class(), r];',
+    'class A { get class() { r = x; return x; } } return [new A().class, r];',
+    'class A { static class\n= x; static { r = x; } } return [A.class, r];',
+    'class A { function() { r = x; return x; } static extends() { return x; } } return [new A().function(), A.extends(), r];',
+    'class A { function = x; extends = x; m() { r = x; return this.function + this.extends; } } return [new A().m(), r];',
+  ]) {
+    sameResult(`function w(longFn) { let r = 0; const x = 4; ${src} } return w(v => v);`);
+  }
+});
+
+test('the body of a class is found behind a heritage that holds braces of its own', () => {
+  // `static` is a variable of the enclosing sloppy function: renaming the modifier breaks the class.
+  for (const heritage of [
+    'class extends mix() {}', 'mix({ a: 1 })', 'mix(() => { return 1; })', 'function () {}', '{}.constructor',
+    'mix`a${{}}b`', '(class { static t = get })', 'class extends class {} {}', 'new class { constructor() { return Object; } }()',
+  ]) {
+    for (const head of ['class extends', 'class K extends', 'class\nextends\n', 'class K\nextends\n']) {
+      const cls = `${head} ${heritage} { static s = get; static get g() { return get; } get = 2 }`;
+      sameResult(`function f(static, get, mix) { const made = ${cls}; return [static, made.s, made.g, new made().get]; } return f(3, 4, () => Object);`);
+      sameResult(`function f(static, get, mix) { const g = (get) => ${cls}\nconst made = g(4); return [static, made.s, made.g, new made().get]; } return f(3, 4, () => Object);`);
+    }
+  }
+  sameResult('function f(static, get) { class A { m() { class B { static s = get } return B.s } static t = get } return [static, new A().m(), A.t]; } return f(3, 4);');
+});
+
+test('a comma on the next line continues the body of a braceless statement', () => {
+  for (const stmt of ['do o\n, o.x\n while (0)', 'for (let i = 0; i < 1; i++) o\n, o.x', 'if (o) o\n, o.x\nelse o\n, o.y', 'lbl: o\n, o.x']) {
+    sameResult(`function f(let, o) { ${stmt}\nlet named = 2; return named; } return f(1, {});`);
+  }
+  sameResult('function f(longName) { const fns = []; for (let i = 0; i < 2; i++) longName++\n, fns.push(() => i)\nreturn [longName, fns.map(g => g())]; } return f(1);');
+});
+
+test('removing a leading dead branch never turns a later string statement into a directive', () => {
+  const strictProbe = 'return (function () { return this; })() === undefined;';
+  for (const dead of ['if (false) {}', 'if (false) { x = 1; }', 'if (false) {}\n', 'if (false) {} if (false) {}']) {
+    for (const str of ['"use strict"', "'use strict'", '"use strict";', '"other"; "use strict"', '"use strict"\n']) {
+      // A function body, both with a simple and with a non-simple parameter list (where a new directive is a SyntaxError).
+      sameResult(`function f(x) { ${dead} ${str}; ${strictProbe} } return f(1);`);
+      sameResult(`function f(x = 1) { ${dead} ${str}; return [x, (function () { return this; })() === undefined]; } return f();`);
+      sameResult(`const f = (x = 1) => { ${dead} ${str}; return [x, (function () { return this; })() === undefined]; }; return f();`);
+      sameResult(`const o = { m(x = 1) { ${dead} ${str}; return [x, (function () { return this; })() === undefined]; } }; return o.m();`);
+      // The top of the script (here the body of the Function).
+      sameResult(`${dead} ${str}; ${strictProbe}`);
+      // A class static block is not a function body; the result must still parse and behave the same.
+      sameResult(`let r; class A { static { ${dead} ${str}; r = 1; } } return r;`);
+      // Indirect eval runs the output as a real script.
+      const script = `var x = 1; ${dead} ${str}; (function () { return this; })() === undefined;`;
+      const out = minify(script).code;
+      assert.equal((0, eval)(out), (0, eval)(script), out);
+    }
+  }
+  // An else branch survives as a block, which cannot hold a directive.
+  sameResult(`function f(x = 1) { if (false) {} else { "use strict"; } return [x, (function () { return this; })() === undefined]; } return f();`);
+  // A leading dead branch before something other than a string is still removed.
+  const code = minify('function f(x) { if (false) { x++; } return x; }').code;
+  assert.ok(!code.includes('if'), code);
+});
+
+test('a binding named __proto__ keeps its name, so a shorthand property stays an own property', () => {
+  sameResult('function f(__proto__) { return {__proto__}; } const o = f(3); return [Object.keys(o), o.__proto__, Object.getPrototypeOf(o) === Object.prototype];');
+  sameResult('const f = (__proto__) => ({ __proto__, a: 1 }); return Object.keys(f(3));');
+  sameResult('function f(v) { let __proto__ = v; return Object.keys({ __proto__ }); } return f(3);');
+  sameResult('function f(v) { var __proto__ = v; return [Object.keys({ __proto__ }), Object.keys({ ["__proto__"]: __proto__ })]; } return f(3);');
+  sameResult('function f(v) { const p = {}; const o = { __proto__: p }; let __proto__ = v; return [Object.getPrototypeOf(o) === p, Object.keys({ __proto__ })]; } return f(3);');
+  // Destructuring reads the property either way.
+  sameResult('function f(obj) { var { __proto__ = 1 } = obj; return [__proto__ === Object.prototype, Object.keys({ __proto__ })]; } return f({});');
+  sameResult('function f(obj) { let __proto__; ({ __proto__ = 1 } = obj); return Object.keys({ __proto__ }); } return f(Object.create(null));');
+  sameResult('function f(obj) { const { __proto__: p } = obj; return p === Object.prototype; } return f({});');
+  sameResult('function f([__proto__]) { return Object.keys({ __proto__ }); } return f([3]);');
+  sameResult('function f() { try { throw 3; } catch (__proto__) { return Object.keys({ __proto__ }); } } return f();');
+  // Other names are still shortened.
+  const code = minify('function f(longName) { return { longName }; }').code;
+  assert.ok(!code.includes('longName:longName') && code.includes('longName:'), code);
+});
+
+test('undefined inside a with body, or where eval may declare it, is not rewritten', () => {
+  const obj = '({ undefined: 42, longName: 10, DEBUG: 7 })';
+  for (const body of [
+    'with (obj) { return undefined; }',
+    'with (obj) return undefined;',
+    'with (obj) { { return [undefined, typeof undefined]; } }',
+    'with (obj) { return (function () { return undefined; })(); }',
+    'with (obj) { return (() => undefined)(); }',
+    'with (obj) { return function () { return () => { return undefined; }; }()(); }',
+    'with (obj) { return { m() { return undefined; } }.m(); }',
+    'with (obj) { return class { static v = undefined; }.v; }',
+    'with (obj) { return undefined === void 0; }',
+  ]) {
+    sameResult(`function f(obj) { ${body} } return f(${obj});`);
+    sameResult(`function f(obj) { var longName = 1; ${body} } return [f(${obj}), f({})];`);
+  }
+  // Renaming leaves the names a with body can see alone, at any depth.
+  sameResult(`function f(obj) { var longName = 1; with (obj) { return [longName, (function () { return longName; })(), (() => longName)()]; } } return [f(${obj}), f({})];`);
+  sameResult(`function f(obj) { var longName = 1; with (obj) { return function () { var inner = 2; return longName + inner; }(); } } return [f(${obj}), f({})];`);
+  // A define replacement does not reach into a with body.
+  const src = `function f(obj) { with (obj) { return [DEBUG, function () { return DEBUG; }()]; } } return f(${obj});`;
+  const out = minify(src, { define: { DEBUG: 'false' } }).code;
+  assert.deepEqual(new Function(out)(), new Function(src)(), out);
+  // A label spelled undefined, and break or continue to it, stay as written.
+  sameResult('function f() { let n = 0; undefined: for (;;) { n++; if (n > 2) break undefined; } return n; } return f();');
+  sameResult('function f() { let n = 0; undefined:\n for (let i = 0; i < 3; i++) { if (i) continue undefined; n++; } return n; } return f();');
+  sameResult('function f(c) { switch (c) { case undefined: return 1; default: return c ? undefined : 2; } } return [f(), f(0), f(1)];');
+  // eval can declare a local named undefined in sloppy code.
+  sameResult('function f() { eval("var undefined = 5"); return undefined; } return f();');
+  sameResult('function f() { eval("var undefined = 5"); return (() => undefined)(); } return f();');
+  // Without with or eval, undefined is still shortened.
+  const plain = minify('function f(a) { return a === undefined ? undefined : a; }').code;
+  assert.ok(!plain.includes('undefined'), plain);
+});
+
+test('a class field spelled like a keyword ends at a line break and declares nothing', () => {
+  const kws = ['class', 'function', 'let', 'var', 'const', 'if', 'for', 'while', 'switch', 'catch', 'with', 'return', 'throw',
+    'typeof', 'void', 'delete', 'await', 'yield', 'new', 'in', 'of', 'instanceof', 'case', 'else', 'do', 'try', 'finally',
+    'import', 'export', 'async', 'extends', 'super', 'this', 'null', 'true'];
+  for (const kw of kws) {
+    for (const field of [`${kw}`, `static ${kw}`, `${kw} = longArg`, `static ${kw} = 1`]) {
+      sameResult(`function w(longArg) { class A { ${field}\n foo() { var longVar = longArg; return longVar; } } const a = new A(); return [a.foo(), "${kw}" in a, "${kw}" in A]; } return w(3);`);
+    }
+  }
+  // Module code declares a function in a block, so a field spelled `function` must not declare the method after it.
+  for (const kw of ['function', 'class', 'let', 'var', 'const']) {
+    const src = `function w(longArg) { return new (class { ${kw}\n foo() { return longArg; } })().foo(); } globalThis.R_ = w(3);`;
+    const out = minify(src, { module: true }).code;
+    globalThis.R_ = undefined;
+    new Function(out)();
+    assert.equal(globalThis.R_, 3, out);
+  }
+  delete globalThis.R_;
+  // `in` and `instanceof` on the next line still continue a field initializer.
+  sameResult('function w(longArg) { class A { x = "a"\n in longArg; y = longArg\n instanceof\n Object } const a = new A(); return [a.x, a.y]; } return w({ a: 1 });');
+  // Names are still shortened around such fields.
+  const code = minify('function w(longArg) { class A { typeof\n foo() { return longArg; } } return A; }').code;
+  assert.ok(!code.includes('longArg') && code.includes('typeof\n'), code);
+});

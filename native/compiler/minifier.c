@@ -413,6 +413,9 @@ typedef struct {
   uint32_t define_span_toks;
 } min_define_hit_t;
 
+/* `sym_id` of a free name that must be emitted as written (see the `undefined` rewrite). */
+#define MIN_SYM_KEEP_FREE (-2)
+
 static inline bool tok_eq(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
   return t->len == slen && t->first_ch == (uint8_t)s[0] &&
          (slen <= 1U || memcmp(src + t->start + 1U, s + 1U, slen - 1U) == 0);
@@ -1468,6 +1471,10 @@ static int32_t scope_declare(min_scope_ctx_t *sc, const uint8_t *src, int32_t si
    * arguments object in place) must not be renamed with it. Keeping every binding of the name is always
    * right, since then no occurrence of `arguments` changes. */
   if (len == 9U && memcmp(src + start, "arguments", 9U) == 0) pinned = true;
+  /* A shorthand `{ __proto__ }` defines an own property, while the long form `{ __proto__: e }` that a
+   * renamed binding would need sets the prototype instead. Keeping every binding of the name keeps every
+   * shorthand (in literals and patterns alike) as written. */
+  if (len == 9U && memcmp(src + start, "__proto__", 9U) == 0) pinned = true;
 
   /* Per ECMA-262, `function f(p = 1) { var p; }` binds `var p` to the parameter `p` in the parent param scope! */
   if (is_var && sc->scopes[sid].is_default_body && sc->scopes[sid].parent >= 0) {
@@ -1599,20 +1606,135 @@ static uint32_t prev_code_idx(const min_tok_t *toks, uint32_t i) {
   return UINT32_MAX;
 }
 
+/* `class`, `function` or `extends` used as a keyword (not as a property or member name): the head of a
+ * class or function whose body has not started yet. */
+static bool is_header_keyword(const uint8_t *src, const min_tok_t *t) {
+  if (t->kind != MT_IDENT || (t->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) return false;
+  return tok_eq(src, t, "class", 5U) || tok_eq(src, t, "function", 8U) || tok_eq(src, t, "extends", 7U);
+}
+
+/* True when `toks[i]` is the `extends` of a class head: `class extends` or `class Name extends`. */
+static bool is_heritage_extends(const uint8_t *src, const min_tok_t *toks, uint32_t i) {
+  if (toks[i].kind != MT_IDENT || (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U ||
+      !tok_eq(src, &toks[i], "extends", 7U)) {
+    return false;
+  }
+  uint32_t p1 = prev_code_idx(toks, i);
+  if (p1 == UINT32_MAX || toks[p1].kind != MT_IDENT) return false;
+  if (is_header_keyword(src, &toks[p1])) return tok_eq(src, &toks[p1], "class", 5U);
+  if ((toks[p1].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) != 0U) return false;
+  uint32_t p2 = prev_code_idx(toks, p1);
+  return p2 != UINT32_MAX && is_header_keyword(src, &toks[p2]) && tok_eq(src, &toks[p2], "class", 5U);
+}
+
+/* Walks the tokens of `[from, to)` and counts the class and function heads at bracket depth 0 whose
+ * body has not started yet, beginning with `pending` of them already open. A head is never complete
+ * before its body, so no statement can end while the count is above zero. With `stop_at_zero` the walk
+ * returns as soon as a body brace closes the last open head and stores that brace in `*body_brace`;
+ * it also gives up at a `;` or an unmatched closer, where no head can still be open in valid code. */
+static uint32_t count_open_heads(const uint8_t *src, const min_tok_t *toks, uint32_t from, uint32_t to,
+                                 uint32_t pending, bool stop_at_zero, uint32_t *body_brace) {
+  uint32_t depth = 0U;
+  uint32_t prev = UINT32_MAX;
+  for (uint32_t j = from; j < to; j++) {
+    const min_tok_t *t = &toks[j];
+    if (t->kind == MT_LEGAL_COMMENT || t->kind == MT_SHEBANG) continue;
+    if (t->kind == MT_TEMPLATE) {
+      if (tmpl_closes_subst(src, t)) {
+        if (depth > 0U) depth--;
+        else if (stop_at_zero) return pending;
+      }
+      if (tmpl_opens_subst(src, t)) depth++;
+    } else if (t->kind == MT_PUNCT && t->len == 1U) {
+      uint8_t c = t->first_ch;
+      if (c == '{') {
+        /* A brace right after `extends` is an object literal; any other one at depth 0 is the body of the
+         * innermost head still open. */
+        bool after_extends = prev != UINT32_MAX && is_header_keyword(src, &toks[prev]) &&
+                             tok_eq(src, &toks[prev], "extends", 7U);
+        if (depth == 0U && pending > 0U && !after_extends) {
+          pending--;
+          if (stop_at_zero && pending == 0U) {
+            *body_brace = j;
+            return 0U;
+          }
+        }
+        depth++;
+      } else if (c == '(' || c == '[') {
+        depth++;
+      } else if (c == ')' || c == ']' || c == '}') {
+        if (depth > 0U) depth--;
+        else if (stop_at_zero) return pending;
+      } else if (c == ';' && depth == 0U && stop_at_zero) {
+        return pending;
+      }
+    } else if (depth == 0U && is_header_keyword(src, t) && !tok_eq(src, t, "extends", 7U)) {
+      pending++;
+    }
+    prev = j;
+  }
+  return pending;
+}
+
+/* True when a class or function head that starts at bracket depth 0 in `[body, k)` still waits for its
+ * body at `toks[k]`. */
+static bool header_awaits_body(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body) {
+  return count_open_heads(src, toks, body, k, 0U, false, NULL) > 0U;
+}
+
+/* The `{` that opens the body of the class whose `class` keyword is `toks[class_kw]`, or `n` when the
+ * tokens after it do not form a class head. The heritage may itself hold whole classes, functions and
+ * object literals (`class extends mix({}) {`, `class extends class {} {`). */
+static uint32_t find_class_body_brace(const uint8_t *src, const min_tok_t *toks, uint32_t n, uint32_t class_kw) {
+  uint32_t body_brace = n;
+  (void)count_open_heads(src, toks, class_kw + 1U, n, 1U, true, &body_brace);
+  return body_brace;
+}
+
+/* True when the concise arrow body that starts at `toks[body]` belongs to an `async` arrow function. */
+static bool concise_arrow_is_async(const uint8_t *src, const min_tok_t *toks, uint32_t body) {
+  uint32_t arrow = prev_code_idx(toks, body);
+  if (arrow == UINT32_MAX) return false;
+  uint32_t p = prev_code_idx(toks, arrow);
+  if (p == UINT32_MAX) return false;
+  if (is_punct_ch(src, &toks[p], ')')) {
+    uint32_t depth = 0U;
+    for (;;) {
+      if (is_punct_ch(src, &toks[p], ')')) depth++;
+      else if (is_punct_ch(src, &toks[p], '(') && --depth == 0U) break;
+      if (p == 0U) return false;
+      p--;
+    }
+  } else if (toks[p].kind != MT_IDENT) {
+    return false;
+  }
+  uint32_t a = prev_code_idx(toks, p);
+  return a != UINT32_MAX && toks[a].kind == MT_IDENT && (toks[a].flags & MTF_PROP_ACCESS) == 0U &&
+         tok_eq(src, &toks[a], "async", 5U);
+}
+
 static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, uint32_t k, uint32_t body) {
   if (k <= body || !(toks[k].flags & MTF_HAD_NL)) return false;
   uint32_t pk = prev_code_idx(toks, k);
   if (pk == UINT32_MAX || pk < body) return false;
   const min_tok_t *pt = &toks[pk];
   bool prev_ends_expr = false;
-  if (pt->kind == MT_IDENT) {
+  if (pt->kind == MT_IDENT && (pt->flags & MTF_PROP_ACCESS) != 0U) {
+    prev_ends_expr = true; /* `a.class`, `a.in`: a property name, whatever its spelling */
+  } else if (pt->kind == MT_IDENT) {
     prev_ends_expr = !(tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "throw", 5U) ||
                        tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
                        tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "new", 3U) ||
-                       tok_eq(src, pt, "await", 5U) || tok_eq(src, pt, "yield", 5U) ||
+                       /* `await` takes an operand on the next line only in an async arrow; elsewhere it
+                        * is a plain identifier. `yield` never does: an arrow is no generator, so it is
+                        * an identifier, and in a generator a line break after `yield` ends it anyway. */
+                       (tok_eq(src, pt, "await", 5U) && concise_arrow_is_async(src, toks, body)) ||
                        tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) ||
-                       tok_eq(src, pt, "of", 2U) || tok_eq(src, pt, "else", 4U) ||
-                       tok_eq(src, pt, "case", 4U) || tok_eq(src, pt, "async", 5U) ||
+                       /* `of` is an operator only in a `for` head, which the tokenizer marks */
+                       (tok_eq(src, pt, "of", 2U) && (pt->flags & MTF_KEYWORD) != 0U) ||
+                       tok_eq(src, pt, "else", 4U) ||
+                       /* not `async`: before a line break it is a plain identifier */
+                       tok_eq(src, pt, "case", 4U) ||
                        tok_eq(src, pt, "class", 5U) || tok_eq(src, pt, "function", 8U) ||
                        tok_eq(src, pt, "extends", 7U));
   } else if (pt->kind == MT_NUMBER || pt->kind == MT_STRING || pt->kind == MT_TEMPLATE || pt->kind == MT_REGEX) {
@@ -1625,12 +1747,15 @@ static bool is_concise_arrow_asi_end(const uint8_t *src, const min_tok_t *toks, 
   if (!prev_ends_expr) return false;
 
   const min_tok_t *ct = &toks[k];
+  if ((is_punct_ch(src, ct, '{') || is_heritage_extends(src, toks, k)) && header_awaits_body(src, toks, k, body)) {
+    return false;
+  }
   if (ct->kind == MT_PUNCT) {
     uint8_t cc = ct->first_ch;
     if (ct->len == 2U && ((cc == '+' && src[ct->start + 1U] == '+') || (cc == '-' && src[ct->start + 1U] == '-'))) {
       return true;
     }
-    if (cc == '.' || cc == '?' || cc == ':' || cc == '(' || cc == '[' || cc == '=' ||
+    if (cc == '.' || cc == '?' || cc == ':' || cc == '(' || cc == '[' || cc == '=' || cc == ',' ||
         cc == '&' || cc == '|' || cc == '^' || cc == '+' || cc == '-' || cc == '*' ||
         cc == '/' || cc == '%' || cc == '<' || cc == '>') {
       return false;
@@ -2103,7 +2228,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
 
   int32_t cur_scope = root;
-  bool pending_class_body = false;
+  /* Body braces of the class heads seen so far, innermost last: a class in another's heritage is pushed
+   * later and its body comes first. */
+  u32_stack_t class_body_braces; u32_stack_init(&class_body_braces);
 
   /* One allocation: [0, n) = scope of each token, [n, 2n) = scope opened by the token when it is the `{` of a
    * function/arrow/catch/for body. Keying on the exact body token keeps a `{` inside a default parameter
@@ -2133,12 +2260,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         if (!u32_stack_push(&brace_scope, (uint32_t)cur_scope) ||
             !u32_stack_push(&brace_is_obj, 0U)) { sc->oom = true; break; }
         cur_scope = fn_body_scope[i];
-        pending_class_body = false;
         tok_scope[i] = cur_scope;
         continue;
       }
-      uint32_t brace_tag = is_obj ? (delim_depth + 1U) : (pending_class_body ? (0x80000000U | (delim_depth + 1U)) : 0U);
-      pending_class_body = false;
+      while (class_body_braces.len > 0U && class_body_braces.data[class_body_braces.len - 1U] < i) class_body_braces.len--;
+      bool is_class_body = class_body_braces.len > 0U && class_body_braces.data[class_body_braces.len - 1U] == i;
+      if (is_class_body) class_body_braces.len--;
+      uint32_t brace_tag = is_obj ? (delim_depth + 1U) : (is_class_body ? (0x80000000U | (delim_depth + 1U)) : 0U);
       if (!u32_stack_push(&brace_scope, (uint32_t)cur_scope) ||
           !u32_stack_push(&brace_is_obj, brace_tag)) { sc->oom = true; break; }
       if (is_obj) {
@@ -2172,9 +2300,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    /* Mark class field names (`class C { field = 1; static x; }`) as property keys so they NEVER mangle! */
+    /* Mark class field names (`class C { field = 1; static x; }`) as property keys so they NEVER mangle!
+     * A field may be spelled like a keyword (`class`, `var`, `typeof`, ...): marked as a key, it neither
+     * declares the name on the next line nor lets the line break after it go. */
     if (brace_is_obj.len > 0 && brace_is_obj.data[brace_is_obj.len - 1U] == (0x80000000U | (delim_depth + 1U)) &&
-        toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) && !is_method_disallowed_kw(src, &toks[i])) {
+        toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS)) {
       uint32_t pi = prev_code_idx(toks, i);
       uint32_t ni = next_code_idx(toks, n, i);
       bool prev_ends_class_elem =
@@ -2183,7 +2313,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             is_postfix_update(&toks[pi]) ||
             toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
             toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
-            (toks[pi].kind == MT_IDENT &&
+            (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
              !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
              !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
              !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
@@ -2192,7 +2322,10 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                              (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], ';') ||
                               is_punct_ch(src, &toks[pi], '}') ||
                               (toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "static", 6U)) ||
-                              ((toks[i].flags & MTF_HAD_NL) != 0 && prev_ends_class_elem)));
+                              /* `in` and `instanceof` on a new line continue the initializer before them */
+                              ((toks[i].flags & MTF_HAD_NL) != 0 && prev_ends_class_elem &&
+                               !is_heritage_extends(src, toks, i) && !tok_eq(src, &toks[i], "in", 2U) &&
+                               !tok_eq(src, &toks[i], "instanceof", 10U))));
       if (at_field_start && ni < n &&
           (is_punct_ch(src, &toks[ni], '=') || is_punct_ch(src, &toks[ni], ';') ||
            is_punct_ch(src, &toks[ni], '}') || (toks[ni].flags & MTF_HAD_NL) != 0)) {
@@ -2221,7 +2354,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
                 is_postfix_update(&toks[pi]) ||
                 toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
                 toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
-                (toks[pi].kind == MT_IDENT &&
+                (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
                  !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
                  !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
                  !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
@@ -2472,8 +2605,13 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     }
 
     /* `class [Name]` declaration / expression */
-    if (tok_eq(src, &toks[i], "class", 5U)) {
-      pending_class_body = true;
+    if (tok_eq(src, &toks[i], "class", 5U) && !(toks[i].flags & MTF_OBJ_KEY)) {
+      /* A class head continues with a name, `extends` or its body. Anything else (`class(){}`, `class = 1`
+       * in a class body) is a member that happens to be spelled `class`. */
+      uint32_t head_next = next_code_idx(toks, n, i);
+      if (head_next >= n || (toks[head_next].kind != MT_IDENT && !is_punct_ch(src, &toks[head_next], '{'))) continue;
+      uint32_t class_body = find_class_body_brace(src, toks, n, i);
+      if (class_body < n && !u32_stack_push(&class_body_braces, class_body)) { sc->oom = true; break; }
       uint32_t pi = prev_code_idx(toks, i);
       bool is_export_decl = (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && tok_eq(src, &toks[pi], "export", 6U));
       bool is_stmt_pos = (pi == UINT32_MAX || is_export_decl ||
@@ -2494,8 +2632,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    /* `function [name](params) { ... }` */
-    if (tok_eq(src, &toks[i], "function", 8U)) {
+    /* `function [name](params) { ... }` (not a class field spelled `function`) */
+    if (tok_eq(src, &toks[i], "function", 8U) && !(toks[i].flags & MTF_OBJ_KEY)) {
       uint32_t pi = prev_code_idx(toks, i);
       bool is_export_decl = false;
       if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT) {
@@ -2597,9 +2735,11 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     }
 
     /* `const` / `let` / `var` (including multi-declarator `const a = 1, b = 2;`) */
-    bool is_var = tok_eq(src, &toks[i], "var", 3U);
-    bool is_let = tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
-    bool is_const = tok_eq(src, &toks[i], "const", 5U);
+    /* A class field spelled `var`/`let`/`const` is a key, not a declaration of the name after it. */
+    bool decl_kw_ok = (toks[i].flags & MTF_OBJ_KEY) == 0U;
+    bool is_var = decl_kw_ok && tok_eq(src, &toks[i], "var", 3U);
+    bool is_let = decl_kw_ok && tok_eq(src, &toks[i], "let", 3U) && toks[i].sym_id < 0;
+    bool is_const = decl_kw_ok && tok_eq(src, &toks[i], "const", 5U);
     if (is_let) {
       uint32_t lpi = prev_code_idx(toks, i);
       uint32_t lni = next_code_idx(toks, n, i);
@@ -2853,6 +2993,7 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
   u32_stack_free(&brace_scope);
   u32_stack_free(&brace_is_obj);
+  u32_stack_free(&class_body_braces);
   if (sc->oom) { free(blkfn); free(tok_scope); return; }
 
   /* A script's block-level function also binds its name in the enclosing function in sloppy code only.
@@ -2977,6 +3118,12 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       if (is_js_reserved((const char *)(src + toks[i].start), toks[i].len)) continue;
       if (!u64_set_insert(&sc->global_names, h)) {
         sc->oom = true; break;
+      }
+      /* In a scope that `with` or a direct `eval` reaches (a deopt scope and every scope created inside
+       * it), a free `undefined` may name a property of the `with` object or a `var undefined` that eval
+       * declared, so it must not become `void 0`. */
+      if (sc->scopes[tok_scope[i]].deopt && tok_eq(src, &toks[i], "undefined", 9U)) {
+        toks[i].sym_id = MIN_SYM_KEEP_FREE;
       }
       if (sc->define_hits && !sc->scopes[tok_scope[i]].deopt &&
           !(toks[i].flags & MTF_SHORTHAND)) {
@@ -3353,8 +3500,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         uint32_t after = next_code_idx(toks, n, close_then);
         bool has_else = (after < n && toks[after].kind == MT_IDENT && tok_eq(src, &toks[after], "else", 4U));
         if (!has_else) {
-          /* Avoid exposing a leading string literal as a directive prologue (e.g. "use strict") */
-          if (pi == UINT32_MAX && after < n && toks[after].kind == MT_STRING) continue;
+          /* Removing the branch must never expose a string statement as part of a directive prologue: at
+           * the top of a script, a function body or anywhere a prologue may still be running, a new
+           * `"use strict"` changes meaning (and is a SyntaxError behind a non-simple parameter list). Which
+           * statements came first is not tracked here, so the branch stays before any string. */
+          if (after < n && toks[after].kind == MT_STRING) continue;
           uint32_t drop_start = is_else_if ? pi : i;
           for (uint32_t k = drop_start; k <= close_then; k++) toks[k].flags |= MTF_SKIP;
           i = close_then;
@@ -3637,11 +3787,16 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
           emit_len = 2U;
           cur_kind = MT_NUMBER;
           cur_num_has_dot = false;
-        } else if (sc && tok_eq(src, &toks[i], "undefined", 9U) &&
+        } else if (sc && toks[i].sym_id != MIN_SYM_KEEP_FREE && tok_eq(src, &toks[i], "undefined", 9U) &&
                    (ni >= n || !is_assign_or_update_punct(src, &toks[ni])) &&
+                   /* `undefined:` labels a statement (a conditional's or a `case`'s `:` is marked) */
+                   !(ni < n && is_punct_ch(src, &toks[ni], ':') &&
+                     (toks[ni].flags & (MTF_NO_STMT_START | MTF_CASE_COLON)) == 0U) &&
                    !(prev_tok_idx != UINT32_MAX && toks[prev_tok_idx].kind == MT_IDENT &&
                      (tok_eq(src, &toks[prev_tok_idx], "as", 2U) ||
-                      tok_eq(src, &toks[prev_tok_idx], "delete", 6U))) &&
+                      tok_eq(src, &toks[prev_tok_idx], "delete", 6U) ||
+                      tok_eq(src, &toks[prev_tok_idx], "break", 5U) ||
+                      tok_eq(src, &toks[prev_tok_idx], "continue", 8U))) &&
                    !(prev_tok_idx != UINT32_MAX && toks[prev_tok_idx].kind == MT_PUNCT && toks[prev_tok_idx].len == 2U &&
                      ((src[toks[prev_tok_idx].start] == '+' && src[toks[prev_tok_idx].start + 1U] == '+') ||
                       (src[toks[prev_tok_idx].start] == '-' && src[toks[prev_tok_idx].start + 1U] == '-')))) {
@@ -3800,7 +3955,9 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
     if (toks[i].kind != MT_LEGAL_COMMENT) {
       prev_was_restricted = (toks[i].kind == MT_IDENT && !(toks[i].flags & MTF_PROP_ACCESS) &&
                              is_restricted_keyword(src, toks[i].start, toks[i].len));
+      /* A member name ends a class element even when it is spelled like an operator (`typeof`, `in`). */
       prev_was_expr_end = (toks[i].flags & MTF_EXPR_VALUE) != 0 ||
+                          (toks[i].kind == MT_IDENT && (toks[i].flags & MTF_OBJ_KEY) != 0) ||
                           (toks[i].kind == MT_PUNCT && toks[i].len == 1U &&
                            (src[toks[i].start] == ')' || src[toks[i].start] == ']' || src[toks[i].start] == '}'));
       prev_tok_idx = i;
