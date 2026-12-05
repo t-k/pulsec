@@ -325,3 +325,119 @@ test('a line break after the block body of an arrow function stays when the next
     sameResult(src);
   }
 });
+
+function sameResultWith(options, source) {
+  const expected = new Function(source)();
+  const out = minify(source, options);
+  let actual;
+  try {
+    actual = new Function(out.code)();
+  } catch (err) {
+    assert.fail(`${err.name}: ${err.message}\n${out.code}`);
+  }
+  assert.deepEqual(actual, expected, out.code);
+  return out.code;
+}
+
+async function sameAsyncResult(source, options = {}) {
+  const expected = await new Function(source)();
+  const out = minify(source, options);
+  let actual;
+  try {
+    actual = await new Function(out.code)();
+  } catch (err) {
+    assert.fail(`${err.name}: ${err.message}\n${out.code}`);
+  }
+  assert.deepEqual(actual, expected, out.code);
+  return out.code;
+}
+
+test('the operand of a prefix update can be an object literal, whose property names stay', () => {
+  for (const op of ['++', '--']) {
+    sameResult(`function f(longValue) { return ${op}{ longValue }.longValue; } return f(3);`);
+    sameResult(`function f(longValue) { return ${op}\n{ longValue }.longValue; } return f(3);`);
+    sameResult(`function f(longValue) { var o = { longValue }; ${op}{ o }.o.longValue; return o; } return f(3);`);
+    sameResult(`function f(longValue) { return typeof ${op}{ longValue, other: longValue }.other; } return f(3);`);
+    sameResult(`function f(longValue) { return ${op}[longValue][0] + ${op}(longValue); } return f(3);`);
+    // Right after the `${` of a template the operator is a prefix one as well.
+    sameResult(`function f(longValue) { return \`t\${${op}{ longValue }.longValue}u\`; } return f(3);`);
+    sameResult(`function f(longValue) { return \`t\${${op}\n{ longValue }.longValue}u\`; } return f(3);`);
+    sameResult(`function f(longValue) { var g = longValue => \`t\${${op}\nlongValue}u\`; return [g(7), longValue]; } return f(3);`);
+    // After a postfix update a line break ends the statement: the brace opens a block.
+    sameResult(`function f(count) { count${op}\n{ var first = 1, longName = count; }\nreturn [first, longName, count]; } return f(1);`);
+    sameResult(`function f(count, lbl) { count${op}\n{ lbl: for (;;) { break lbl; } }\nreturn [count, lbl]; } return f(1, 2);`);
+  }
+});
+
+test('a line break hidden behind a kept legal comment still ends the statement', () => {
+  const keep = { keepLegalComments: true };
+  // The comment sits after the break, spans it, or comes before it.
+  for (const gap of ['\n/*!keep*/', '\n/*!keep*/ /*!more*/', ' /*!ke\nep*/ ', ' /*!keep*/\n', '\n/*!keep*/\n', ' /*!a*/ /*!b\nc*/ /*!d*/ ']) {
+    for (const src of [
+      `function f() { if (false) return${gap}function named() { return 7; } return named(); } return f();`,
+      `function f() { if (false) return${gap}async function named() { return 7; } return typeof named; } return f();`,
+      `function f(n) { n++${gap}function named() { return n; } return named(); } return f(1);`,
+      `function f(n, lbl) { n++${gap}lbl: for (;;) { break lbl; } return [n, lbl]; } return f(1, 2);`,
+      `function f(n, m) { n${gap}++m\nreturn [n, m]; } return f(1, 2);`,
+      `function f(n, m) { n = m${gap}m = 5\nreturn [n, m]; } return f(1, 2);`,
+      `function f(n, m) { var g = n => n${gap}m++\nreturn [g(3), m]; } return f(1, 2);`,
+      `function f(n, m) { var g = () => { n++; }${gap}(m)\nreturn [typeof g, n]; } return f(1, 2);`,
+      `function f(n, m) { n++${gap}(m)\nreturn [n, m]; } return f(1, 2);`,
+      `function f(n, m) { n++${gap}{ var first = 1, longName = m; }\nreturn [first, longName, n]; } return f(1, 2);`,
+      `function f(n) { var of = n; of${gap}function named() { return of; } return named(); } return f(1);`,
+      `function f(let) { let${gap}function named() { return let; } return named(); } return f(1);`,
+      `function f(n) { n${gap}class Named {} return [typeof Named, n]; } return f(1);`,
+      `function f(n) { if (n) return${gap}{ lab: function named() { return 7; } } return named(); } return f(0);`,
+      `function f(n) { class A { x = n${gap}y = 2 } var a = new A(); return [a.x, a.y]; } return f(1);`,
+      `function f(n) { const first = n${gap}let second = 2\nreturn [first, second]; } return f(1);`,
+    ]) {
+      const code = sameResultWith(keep, src);
+      assert.ok(code.includes('/*!'), code);
+      // The same source without the option must agree as well.
+      sameResult(src);
+    }
+  }
+  // A comment with no line break around it changes nothing.
+  sameResultWith(keep, 'function f(n) { return /*!keep*/ function named() { return typeof named; }() + n; } return f(1);');
+  sameResultWith(keep, 'function f(n, m) { return n /*!keep*/ ++ + m; } return f(1, 2);');
+});
+
+test('a brace on the line after return or yield opens a block', () => {
+  sameResult('function f() { if (false) return\n{ lab: function named() { return 7; } } return named(); } return f();');
+  sameResult('function f(lab) { if (!lab) return\n{ lab: for (;;) { break lab; } } return lab; } return f(3);');
+  sameResult('function f(yield) { yield\n{ lab: function named() { return yield; } } return named(); } return f(3);');
+  sameResult('function* g(longValue) { var r = yield\n{ lab: var later = longValue; }\nreturn [r, later]; } var it = g(4); it.next(); return it.next(9).value;');
+  // On the same line it is an object literal.
+  sameResult('function f(longValue) { return { longValue }; } return f(3);');
+  sameResult('function* g(longValue) { var r = yield { longValue }; return r; } var it = g(4); return [it.next().value, it.next(9).value];');
+});
+
+test('await and of as operators take a named function expression on the next line', async () => {
+  await sameAsyncResult('async function f() { const named = 7; const r = await\nfunction named() { return 2; }(); return [r, named]; } return f();');
+  await sameAsyncResult('async function f() { { let named = 7; const r = await\nasync function named() { return typeof named; }(); return [r, named]; } } return f();');
+  await sameAsyncResult('var named = 7; return (async () => { const r = await\nfunction named() { return 2; }(); return [r, named]; })();');
+  await sameAsyncResult('async function f(named) { const g = async () => await\nfunction named() { return typeof named; }(); return [await g(), named]; } return f(7);');
+  sameResult('function f() { const named = 7; let out; for (const x of\nfunction named() { return [typeof named]; }()) out = x; return [out, named]; } return f();');
+  sameResult('function f(of) { const named = 7; let out; for (of of\nfunction named() { return [typeof named]; }()) out = of; return [out, named]; } return f();');
+  // `await` as a plain variable: the function after the line break is a declaration, also next to an outer binding.
+  sameResult('function wrap() { var named = 1; function f(await) { await\nfunction named() { return await; } return named(); } return [f(5), named]; } return wrap();');
+  sameResult('function wrap() { var named = 1; function f(await) { if (await) { await\nfunction named() { return await; } } return named(); } return [f(5), named]; } return wrap();');
+  // Other names around an ambiguous `await` are still shortened.
+  const code = await sameAsyncResult('async function f(longValue) { const r = await\nfunction named() { return longValue; }(); return r; } return f(4);');
+  assert.ok(!code.includes('longValue'), code);
+  // Module code: `await` is always the operator, so the name is free to be shortened.
+  const mod = minify('const named = 7; const r = await\nfunction named() { return typeof named; }(); export { r, named };', { module: true }).code;
+  assert.match(mod, /function (\w+)\(\)\{return typeof \1\}/, mod);
+});
+
+test('the head of a for loop does not see what the loop body declares', () => {
+  sameResult('function f(items) { let n = 0; for (const x of [items]) { const items = x; n += items.length; } return n; } return f([1, 2]);');
+  sameResult('function f(items) { let n = 0; for (const x in items) { let items = x; n += items; } return n; } return f({ a: 1 });');
+  sameResult('function f(limit) { let n = 0; for (let i = 0; i < limit; i++) { const limit = 10; n += limit; } return n; } return f(2);');
+  sameResult('function f(helper) { let n = 0; for (const x of [helper()]) { class helper {} n += x; } return n; } return f(() => 3);');
+  sameResult('function f(helper) { "use strict"; let n = 0; for (const x of [helper()]) { function helper() { return 9; } n += x + helper(); } return n; } return f(() => 3);');
+  // The loop variable is still visible in the body, closures included, and still shortened.
+  const code = sameResult('function f(list) { const fns = []; for (let index = 0; index < list.length; index++) { const item = list[index]; fns.push(() => item + index); } return fns.map(g => g()); } return f([5, 6]);');
+  assert.ok(!code.includes('index') && !code.includes('item'), code);
+  sameResult('function f(list) { let n = 0; for (const g of list) { { function g() { return 9; } } n += typeof g === "number" ? g : 100; } return n; } return f([1, 2]);');
+});

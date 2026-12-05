@@ -718,7 +718,7 @@ static uint32_t last_code_tok(const min_tok_vec_t *out) {
   return prev_code_tok(out, out->count);
 }
 
-static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t *out) {
+static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t *out, bool had_nl) {
   uint32_t pi = last_code_tok(out);
   if (pi == UINT32_MAX) return false;
   const min_tok_t *prev = &out->items[pi];
@@ -730,8 +730,9 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
     if (prev->len == 3U && src[prev->start] == '.' && src[prev->start + 1U] == '.' && src[prev->start + 2U] == '.') return true;
     if (prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>') return false;
     uint8_t pc = src[prev->start];
-    /* `n++\n { ... }`: no operand of `++` / `--` starts with `{`, so this is a block after a statement. */
-    if (prev->len == 2U && (pc == '+' || pc == '-') && src[prev->start + 1U] == pc) return false;
+    /* A postfix update ends its expression (`n++\n { ... }` is a block after a statement); a prefix one
+     * still needs its operand (`++{ a }.a`). */
+    if (prev->len == 2U && (pc == '+' || pc == '-') && src[prev->start + 1U] == pc) return !is_postfix_update(prev);
     if (pc == ':') return (prev->flags & MTF_NO_STMT_START) != 0U;
     if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' ||
         pc == '+' || pc == '-' || pc == '&' || pc == '|' || pc == '!' || pc == '~') {
@@ -740,6 +741,8 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
     return false;
   }
   if (prev->kind == MT_IDENT && (prev->flags & MTF_KEYWORD)) {
+    /* `return` / `yield` followed by a line break end the statement (ASI): a block follows. */
+    if (had_nl && (tok_eq(src, prev, "return", 6U) || tok_eq(src, prev, "yield", 5U))) return false;
     return tok_eq(src, prev, "return", 6U) || tok_eq(src, prev, "throw", 5U) ||
            tok_eq(src, prev, "yield", 5U) || tok_eq(src, prev, "await", 5U) ||
            tok_eq(src, prev, "default", 7U) || tok_eq(src, prev, "in", 2U) || tok_eq(src, prev, "instanceof", 10U) ||
@@ -884,7 +887,9 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     had_nl_since_code = false;
 
     uint8_t c = src[pos];
-    uint16_t flags = had_nl ? MTF_HAD_NL : 0;
+    /* A line break in front of, or inside, a kept legal comment counts for the code token after it too:
+     * everything that asks "does this token start a new line" must see through the comment. */
+    uint16_t flags = code_had_nl ? MTF_HAD_NL : 0;
 
     /* Template tail continuation `}` closing `${ ... }` */
     if (c == '}' && tmpl_braces.len > 0 && brace_depth == tmpl_braces.data[tmpl_braces.len - 1U]) {
@@ -1147,7 +1152,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
             cls_paren.len--; cls_brace.len--; cls_brack.len--;
           }
         }
-        bool is_obj = !is_cls_expr && brace_starts_object_literal(src, out);
+        bool is_obj = !is_cls_expr && brace_starts_object_literal(src, out, code_had_nl);
         uint32_t bkind = is_obj ? 1U : (is_cls_expr ? 2U : 0U);
         if (!u32_stack_push(&brace_is_obj, bkind) ||
             !u32_stack_push(&brace_open, out->count) ||
@@ -1217,7 +1222,9 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
       }
     } else if (plen == 2U && ((c == '+' && src[s + 1U] == '+') || (c == '-' && src[s + 1U] == '-'))) {
       uint32_t pi = last_code_tok(out);
-      if (pi != UINT32_MAX && (out->items[pi].flags & MTF_EXPR_VALUE) && !had_nl) {
+      /* Postfix only right after a value on the same line; the `${` of a template is not one. */
+      if (pi != UINT32_MAX && (out->items[pi].flags & MTF_EXPR_VALUE) && !code_had_nl &&
+          !tmpl_opens_subst(src, &out->items[pi])) {
         regex_allowed = false;
         flags |= MTF_EXPR_VALUE;
       } else {
@@ -2011,7 +2018,34 @@ static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min
 /* True when the `function` keyword at `i` starts a function expression (its name, if any, is bound only
  * inside the function) rather than a declaration. Unsure cases answer false: a declaration binds the
  * name in the enclosing scope, which is what this pass did before it told the two apart. */
-static bool function_is_expression(const uint8_t *src, const min_tok_t *toks, uint32_t i) {
+#define MIN_KEEP_NAME_EVERYWHERE UINT32_MAX
+
+/* Appends a pair to a growing array of pairs; false when memory runs out (the array stays valid). */
+static bool u32_pairs_push(uint32_t **pairs, uint32_t *count, uint32_t *cap, uint32_t first, uint32_t second) {
+  if (*count >= *cap) {
+    uint32_t ncap = *cap ? *cap * 2U : 16U;
+    if (ncap <= *cap || ncap > 0x3FFFFFFFU / (2U * sizeof(uint32_t))) return false;
+    uint32_t *next = (uint32_t *)realloc(*pairs, (size_t)ncap * 2U * sizeof(uint32_t));
+    if (!next) return false;
+    *pairs = next;
+    *cap = ncap;
+  }
+  (*pairs)[*count * 2U] = first;
+  (*pairs)[*count * 2U + 1U] = second;
+  (*count)++;
+  return true;
+}
+
+typedef enum {
+  MIN_FN_DECLARATION = 0,
+  MIN_FN_EXPRESSION,
+  /* After `await` and a line break in a script: an expression if `await` is the operator, a declaration
+   * if it is a variable. The caller keeps the function's name unchanged everywhere, which is right for
+   * both readings. */
+  MIN_FN_EITHER
+} min_fn_kind_t;
+
+static min_fn_kind_t function_is_expression(const uint8_t *src, const min_tok_t *toks, uint32_t i, bool is_mod) {
   uint32_t head = i; /* first token of the function: `async` when present, else `function` */
   uint32_t pi = prev_code_idx(toks, i);
   if (pi != UINT32_MAX && toks[pi].kind == MT_IDENT && !(toks[pi].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
@@ -2019,32 +2053,36 @@ static bool function_is_expression(const uint8_t *src, const min_tok_t *toks, ui
     head = pi;
     pi = prev_code_idx(toks, pi);
   }
-  if (pi == UINT32_MAX) return false;
+  if (pi == UINT32_MAX) return MIN_FN_DECLARATION;
   const bool head_on_new_line = (toks[head].flags & MTF_HAD_NL) != 0U;
   const min_tok_t *pt = &toks[pi];
   if (pt->kind == MT_PUNCT) {
     uint8_t pc = src[pt->start];
-    if (pc == ';' || pc == '{' || pc == '}' || pc == ')' || pc == ']') return false;
-    if (pc == ':') return (pt->flags & MTF_NO_STMT_START) != 0U;
+    if (pc == ';' || pc == '{' || pc == '}' || pc == ')' || pc == ']') return MIN_FN_DECLARATION;
+    if (pc == ':') return (pt->flags & MTF_NO_STMT_START) != 0U ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
     /* `n++` / `n--` followed by a line break end the statement (ASI): a declaration follows. */
-    if (head_on_new_line && pt->len == 2U && (pc == '+' || pc == '-') && src[pt->start + 1U] == pc) return false;
-    return true;
+    if (head_on_new_line && is_postfix_update(pt)) return MIN_FN_DECLARATION;
+    return MIN_FN_EXPRESSION;
   }
   /* Directly inside a template substitution (`${function f() {}}`) only an expression can stand. */
-  if (tmpl_opens_subst(src, pt)) return true;
-  if (pt->kind != MT_IDENT || (pt->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) return false;
-  /* `return` followed by a line break ends the statement (ASI). `yield`, `await` and `of` are operators
-   * only in some contexts and plain identifiers elsewhere (`of\n function f() {}`), which this pass cannot
-   * tell apart; on the same line an identifier cannot be followed by `function`, so there they are
-   * operators. After a line break the answer is "declaration". */
-  if (tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "yield", 5U) || tok_eq(src, pt, "await", 5U) ||
-      tok_eq(src, pt, "of", 2U)) {
-    return !head_on_new_line;
+  if (tmpl_opens_subst(src, pt)) return MIN_FN_EXPRESSION;
+  if (pt->kind != MT_IDENT || (pt->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) return MIN_FN_DECLARATION;
+  /* `return` and `yield` followed by a line break end the statement (ASI), whether `yield` is the operator
+   * or a variable; on the same line neither a variable nor a finished statement can precede `function`. */
+  if (tok_eq(src, pt, "return", 6U) || tok_eq(src, pt, "yield", 5U)) {
+    return head_on_new_line ? MIN_FN_DECLARATION : MIN_FN_EXPRESSION;
   }
+  /* The tokenizer marks `of` as a keyword exactly in the head of a `for` after the loop's left-hand side;
+   * anywhere else it is a variable, after which only a declaration can start (on a new line). */
+  if (tok_eq(src, pt, "of", 2U)) return (pt->flags & MTF_KEYWORD) != 0U ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
+  /* `await` is the operator in module code and on the same line as `function`. After a line break in a
+   * script it is the operator inside async functions and a variable elsewhere. */
+  if (tok_eq(src, pt, "await", 5U)) return (is_mod || !head_on_new_line) ? MIN_FN_EXPRESSION : MIN_FN_EITHER;
   /* Reserved words: never identifiers, and an operand must follow them. */
-  return tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
-         tok_eq(src, pt, "new", 3U) || tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "throw", 5U) ||
-         tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) || tok_eq(src, pt, "case", 4U);
+  return (tok_eq(src, pt, "typeof", 6U) || tok_eq(src, pt, "void", 4U) ||
+          tok_eq(src, pt, "new", 3U) || tok_eq(src, pt, "delete", 6U) || tok_eq(src, pt, "throw", 5U) ||
+          tok_eq(src, pt, "in", 2U) || tok_eq(src, pt, "instanceof", 10U) || tok_eq(src, pt, "case", 4U))
+             ? MIN_FN_EXPRESSION : MIN_FN_DECLARATION;
 }
 
 static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
@@ -2071,7 +2109,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
    * function/arrow/catch/for body. Keying on the exact body token keeps a `{` inside a default parameter
    * (`function f(o = { key: 1 }) {}`, `function f(g = function () {}) {}`) from being taken for the body. */
   int32_t *tok_scope = (int32_t *)malloc((size_t)(n ? n : 1U) * 2U * sizeof(int32_t));
-  uint32_t *blkfn = NULL; /* pairs: name token of a block-level function, the block scope that declares it */
+  /* Pairs: name token of a block-level function, the block scope that declares it. A second value of
+   * MIN_KEEP_NAME_EVERYWHERE asks instead that no binding of that name be renamed anywhere. */
+  uint32_t *blkfn = NULL;
   uint32_t blkfn_count = 0, blkfn_cap = 0;
   if (!tok_scope) { sc->oom = true; return; }
   int32_t *fn_body_scope = tok_scope + (n ? n : 1U);
@@ -2472,10 +2512,15 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       uint32_t expr_name_tok = UINT32_MAX;
       if (j < n && toks[j].kind == MT_IDENT) {
         bool pin = (!is_mod && cur_scope == root) || is_export_decl || ((opts->flags & TMT_MIN_KEEP_NAMES) != 0);
-        if (function_is_expression(src, toks, i)) {
+        min_fn_kind_t fn_kind = function_is_expression(src, toks, i, is_mod);
+        if (fn_kind != MIN_FN_DECLARATION) {
           /* The name of a function expression is bound only inside the function: declare it in the
            * function's own scope below, so it neither captures nor is captured by an outer binding. */
           expr_name_tok = j;
+          if (fn_kind == MIN_FN_EITHER &&
+              !u32_pairs_push(&blkfn, &blkfn_count, &blkfn_cap, j, MIN_KEEP_NAME_EVERYWHERE)) {
+            sc->oom = true; /* reported after this pass, which frees every buffer */
+          }
         } else if (scope_nearest_fn(sc, cur_scope) != cur_scope) {
           if (is_mod) {
             /* Module code is strict: the declaration is scoped to its block. */
@@ -2487,17 +2532,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
              * either reading of a same-named reference stays correct. */
             scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, true);
             toks[j].sym_id = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, true, true);
-            if (blkfn_count >= blkfn_cap) {
-              uint32_t ncap = blkfn_cap ? blkfn_cap * 2U : 16U;
-              uint32_t *next = (ncap > blkfn_cap && ncap <= 0x3FFFFFFFU / (2U * sizeof(uint32_t)))
-                ? (uint32_t *)realloc(blkfn, (size_t)ncap * 2U * sizeof(uint32_t)) : NULL;
-              if (next) { blkfn = next; blkfn_cap = ncap; }
-              else sc->oom = true; /* reported after this pass, which frees every buffer */
-            }
-            if (blkfn_count < blkfn_cap) {
-              blkfn[blkfn_count * 2U] = j;
-              blkfn[blkfn_count * 2U + 1U] = (uint32_t)cur_scope;
-              blkfn_count++;
+            if (!u32_pairs_push(&blkfn, &blkfn_count, &blkfn_cap, j, (uint32_t)cur_scope)) {
+              sc->oom = true; /* reported after this pass, which frees every buffer */
             }
           }
         } else {
@@ -2638,7 +2674,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               }
               uint32_t after_for = next_code_idx(toks, n, close_for);
               if (after_for < n && is_punct_ch(src, &toks[after_for], '{')) {
-                fn_body_scope[after_for] = fs;
+                /* The body block is a scope of its own inside the loop scope: a name it declares is
+                 * not what the same name in the loop's head refers to (`for (const x of xs) { const xs = x; }`). */
+                if (tok_scope[after_for] < fs) tok_scope[after_for] = fs;
               } else if (after_for < n) {
                 uint32_t end_for_body = find_single_stmt_end(src, toks, n, after_for, 0U);
                 for (uint32_t fk = after_for; fk <= end_for_body && fk < n; fk++) {
@@ -2825,6 +2863,19 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
   for (uint32_t bi = 0; bi < blkfn_count; bi++) {
     const min_tok_t *nt = &toks[blkfn[bi * 2U]];
     const uint64_t nh = fnv1a_bytes(src + nt->start, nt->len);
+    if (blkfn[bi * 2U + 1U] == MIN_KEEP_NAME_EVERYWHERE) {
+      /* `await\n function name() {}` in a script: whether the function is an expression or a declaration
+       * depends on what `await` is there. With every binding of the name kept, no occurrence of the name
+       * changes, so each reference still reaches what it reached in the source under either reading. */
+      for (uint32_t si = 0; si < sc->sym_count; si++) {
+        const min_sym_t *sym = &sc->syms[si];
+        if (sym->hash == nh && sym->name_len == nt->len &&
+            memcmp(src + sym->name_start, src + nt->start, nt->len) == 0) {
+          sc->syms[si].pinned = true;
+        }
+      }
+      continue;
+    }
     int32_t block = (int32_t)blkfn[bi * 2U + 1U];
     int32_t fn = scope_nearest_fn(sc, block);
     for (int32_t s = sc->scopes[block].parent; s >= 0 && s != fn; s = sc->scopes[s].parent) {
@@ -3437,6 +3488,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
   bool prev_was_expr_end = false;
   bool prev_was_shebang = false;
   uint32_t prev_tok_idx = UINT32_MAX;
+  uint8_t prev_code_last_ch = 0; /* last byte written for the token at prev_tok_idx (kept comments excluded) */
   uint32_t paren_depth = 0;
   uint32_t bracket_depth = 0;
   uint32_t brace_depth = 0;
@@ -3508,6 +3560,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
           prev_was_restricted = false;
           prev_was_expr_end = false;
           prev_tok_idx = i;
+          prev_code_last_ch = ',';
           continue;
         }
       }
@@ -3667,7 +3720,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         if (prev_was_restricted) {
           must_nl = true;
         } else if (prev_tok_idx != UINT32_MAX && is_punct_ch(src, &toks[prev_tok_idx], '}') &&
-                   !(toks[prev_tok_idx].flags & MTF_OBJ_BRACE) && prev_last_ch == '}' &&
+                   !(toks[prev_tok_idx].flags & MTF_OBJ_BRACE) && prev_code_last_ch == '}' &&
                    (first_ch == '(' || first_ch == '[' || first_ch == '+' || first_ch == '-' ||
                     first_ch == '`' || first_ch == '/')) {
           /* `x = () => { ... }\n (f)()`: the block body of an arrow function cannot be called, indexed,
@@ -3751,6 +3804,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                           (toks[i].kind == MT_PUNCT && toks[i].len == 1U &&
                            (src[toks[i].start] == ')' || src[toks[i].start] == ']' || src[toks[i].start] == '}'));
       prev_tok_idx = i;
+      prev_code_last_ch = prev_last_ch;
     }
     i += consume_extra;
   }
