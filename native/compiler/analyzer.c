@@ -314,6 +314,7 @@ typedef struct {
   uint32_t deferred_arrow_brace_depth;
   uint32_t deferred_arrow_paren_depth;
   uint32_t deferred_arrow_bracket_depth;
+  uint32_t deferred_arrow_ternaries; /* `?` of conditionals open in the arrow body, at its own depth */
   bool has_import_meta;
   bool meta_url;
   bool meta_resolve;
@@ -324,6 +325,10 @@ typedef struct {
   bool in_type_stmt;
   bool in_export_var;
   bool in_top_var;
+  bool in_default_expr;             /* scanning the expression of `export default <expression>` */
+  uint8_t init_phase;               /* AN_INIT_*: which part of a declarator is being scanned */
+  uint32_t arrow_params_depth;      /* paren depth inside an arrow function's parameter list, 0 if none */
+  uint32_t line_break_peeked_to;    /* next token offset already examined by an_on_line_break */
   bool stmt_start_ident;
   uint32_t ternary_depth;
   bool type_wait_rhs;
@@ -348,7 +353,58 @@ typedef struct {
 } an_ctx_t;
 
 static inline bool an_in_deferred_export_init(const an_ctx_t *c) {
-  return c->deferred_body_depth > 0 || c->deferred_arrow_expr;
+  return c->deferred_body_depth > 0 || c->deferred_arrow_expr ||
+         /* The parameter list of a function expression or method whose body is still to come. */
+         (c->pending_deferred_body && c->paren_depth > c->pending_deferred_paren_depth) ||
+         /* The parameter list of an arrow function: defaults and types run nothing at load. */
+         (c->arrow_params_depth > 0 && c->paren_depth >= c->arrow_params_depth);
+}
+
+/* Three top-level positions hold an expression that is evaluated when the module loads: the
+ * declarators of `export const/let/var` (in_export_var), those of a plain top-level `const/let/var`
+ * (in_top_var), and `export default <expression>` (in_default_expr). They share the detection of
+ * calls, `new`, tagged templates and assignments, the deferral of function, arrow and class bodies,
+ * and the rules that end the statement. Only in_export_var registers the name after a top-level `,`. */
+enum {
+  AN_INIT_PATTERN = 0, /* binding name or pattern of a declarator */
+  AN_INIT_TYPE = 1,    /* TypeScript type annotation of a declarator */
+  AN_INIT_VALUE = 2,   /* the evaluated expression */
+};
+
+static inline bool an_in_init(const an_ctx_t *c) {
+  return c->in_export_var || c->in_top_var || c->in_default_expr;
+}
+
+static inline bool an_at_statement_depth(const an_ctx_t *c) {
+  return c->brace_depth == 0 && c->paren_depth == 0 && c->bracket_depth == 0;
+}
+
+static inline void an_reset_deferred(an_ctx_t *c) {
+  c->pending_deferred_body = false;
+  c->deferred_body_depth = 0;
+  c->deferred_arrow_expr = false;
+  c->arrow_params_depth = 0;
+}
+
+static inline void an_end_init(an_ctx_t *c) {
+  c->in_export_var = false;
+  c->in_top_var = false;
+  c->in_default_expr = false;
+  c->init_phase = AN_INIT_PATTERN;
+  an_reset_deferred(c);
+}
+
+/* Inside the body of a class. Its members follow the class rules of the main loop (`static`,
+ * computed keys, decorators), the same for a class expression as for a class declaration. */
+static inline bool an_in_class_body(const an_ctx_t *c) {
+  return c->class_body_depth > 0 && c->brace_depth >= c->class_body_depth;
+}
+
+/* The evaluated part of an initializer: outside any function, arrow or class body it contains, and
+ * outside a declarator's type annotation. In JavaScript no `:` can follow a declarator's binding, so
+ * the annotation phase is only ever entered for a TypeScript type, which runs nothing. */
+static inline bool an_in_evaluated_init(const an_ctx_t *c) {
+  return an_in_init(c) && c->init_phase != AN_INIT_TYPE && !an_in_deferred_export_init(c) && !an_in_class_body(c);
 }
 
 static inline bool an_match_kw(const an_ctx_t *c, uint32_t pos, const char *kw, uint32_t kw_len) {
@@ -740,6 +796,327 @@ static void an_skip_balanced(an_ctx_t *c, uint8_t open_ch, uint8_t close_ch) {
       c->pos++;
     }
   }
+}
+
+/* -------------------------------------------------------------------------
+ * Statement ends and TypeScript type spans inside top-level initializers
+ * ------------------------------------------------------------------------- */
+
+static bool an_span_has_line_break(const uint8_t *src, uint32_t start, uint32_t end) {
+  for (uint32_t p = start; p < end; p++) {
+    uint8_t b = src[p];
+    if (b == '\n' || b == '\r') return true;
+    if (b == 0xE2U && p + 2U < end && src[p + 1U] == 0x80U && (src[p + 2U] == 0xA8U || src[p + 2U] == 0xA9U)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* A token that, after a complete expression and a line break, still belongs to that expression.
+ * `++`, `--` and a unary `!` start a new statement there. */
+static bool an_continues_expression(const an_ctx_t *c, uint32_t q) {
+  if (q >= c->len) return false;
+  uint8_t b = c->src[q];
+  uint8_t n = (q + 1U < c->len) ? c->src[q + 1U] : 0;
+  switch (b) {
+    case '.': case ',': case '(': case '[': case '`': case '*': case '/': case '%':
+    case '=': case '<': case '>': case '&': case '|': case '^': case '?': case ':':
+      return true;
+    case '+': case '-':
+      return n != b;
+    case '!':
+      return n == '=';
+    case 'i':
+      return an_match_kw(c, q, "in", 2U) || an_match_kw(c, q, "instanceof", 10U);
+    default:
+      return false;
+  }
+}
+
+/* A reserved word that can only begin a statement, so an initializer never continues with it. */
+static bool an_starts_statement_only(const an_ctx_t *c, uint32_t q) {
+  if (q >= c->len) return false;
+  switch (c->src[q]) {
+    case 'b': return an_match_kw(c, q, "break", 5U);
+    case 'c': return an_match_kw(c, q, "const", 5U) || an_match_kw(c, q, "continue", 8U);
+    case 'd': return an_match_kw(c, q, "do", 2U) || an_match_kw(c, q, "debugger", 8U);
+    case 'e': return an_match_kw(c, q, "enum", 4U);
+    case 'f': return an_match_kw(c, q, "for", 3U);
+    case 'i': return an_match_kw(c, q, "if", 2U);
+    case 'r': return an_match_kw(c, q, "return", 6U);
+    case 's': return an_match_kw(c, q, "switch", 6U);
+    case 't': return an_match_kw(c, q, "throw", 5U) || an_match_kw(c, q, "try", 3U);
+    case 'v': return an_match_kw(c, q, "var", 3U);
+    case 'w': return an_match_kw(c, q, "while", 5U) || an_match_kw(c, q, "with", 4U);
+    default: return false;
+  }
+}
+
+/* Called after a line terminator was consumed: a bare one, one inside a comment, or U+2028/U+2029.
+ * Ends the initializer or type statement being scanned when automatic semicolon insertion ends it
+ * there, so that the next token is judged as the start of a statement. */
+static void an_on_line_break(an_ctx_t *c) {
+  bool init = an_in_init(c);
+  if (!init && !c->in_type_stmt) return;
+  if (!an_at_statement_depth(c) || c->jsx_depth != 0) return;
+  if (c->pos < c->line_break_peeked_to) return; /* same gap, already decided */
+  uint32_t save = c->pos;
+  an_skip_ws_and_comments(c);
+  uint32_t q = c->pos;
+  c->pos = save;
+  c->line_break_peeked_to = q;
+
+  bool at_end = q >= c->len;
+  bool complete = c->prev_tok == PREV_EXPR_END;
+  bool continues = an_continues_expression(c, q);
+  bool ended = false;
+  if (init) {
+    if (at_end || (complete && !continues) || (c->prev_tok != PREV_DOT && an_starts_statement_only(c, q))) {
+      an_end_init(c);
+      c->ternary_depth = 0;
+      ended = true;
+    }
+  }
+  if (c->in_type_stmt && !c->type_wait_rhs && complete) {
+    /* A declaration's body or heritage clause may start on the next line. */
+    bool type_continues = continues || (!at_end && c->src[q] == '{') ||
+                          an_match_kw(c, q, "extends", 7U) || an_match_kw(c, q, "implements", 10U);
+    if (!type_continues) {
+      c->in_type_stmt = false;
+      ended = true;
+    }
+  }
+  if (ended) c->prev_tok = PREV_STMT_START;
+}
+
+#define AN_TYPE_SPAN_LIMIT 4096U
+
+/* Reads `<...>` at `start` as TypeScript type arguments or type parameters and returns the offset
+ * after the closing `>`, or 0 when the span cannot be read as types. Anything that could run code
+ * (a call, `new`, a template, an update or arithmetic operator) makes it 0, so skipping the span
+ * never hides an effect. `after_operand` is true when `<` follows a complete operand, where it
+ * could also be a comparison: an assignment inside then makes it 0. `*member` is set when the span
+ * has a member or index access. */
+static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool after_operand, bool *member) {
+  const uint8_t *s = c->src;
+  uint32_t limit = (c->len - start > AN_TYPE_SPAN_LIMIT) ? start + AN_TYPE_SPAN_LIMIT : c->len;
+  uint32_t p = start + 1U;
+  uint32_t angle = 1U;
+  uint32_t nest = 0;
+  bool operand = false; /* the previous token ends an operand */
+  bool import_kw = false;
+  *member = false;
+  while (p < limit) {
+    uint8_t b = s[p];
+    if (an_is_ws(b)) { p++; continue; }
+    if (b >= 0x80U) {
+      uint32_t wlen = an_utf8_ws_len(s, p, c->len);
+      if (wlen > 0) { p += wlen; continue; }
+    }
+    if (b == '/') {
+      if (p + 1U >= limit || (s[p + 1U] != '/' && s[p + 1U] != '*')) return 0;
+      uint32_t save = c->pos;
+      c->pos = p;
+      if (s[p + 1U] == '/') an_skip_line_comment(c);
+      else an_skip_block_comment(c);
+      p = c->pos;
+      c->pos = save;
+      continue;
+    }
+    if (b == '\'' || b == '"') {
+      uint32_t save = c->pos;
+      c->pos = p;
+      bool closed = an_scan_string(c, NULL, NULL);
+      p = c->pos;
+      c->pos = save;
+      if (!closed) return 0;
+      operand = true;
+      import_kw = false;
+      continue;
+    }
+    if (b >= '0' && b <= '9') {
+      while (p < limit && (an_is_id_cont(s[p]) || s[p] == '.')) p++;
+      operand = true;
+      import_kw = false;
+      continue;
+    }
+    if (an_is_id_start_at(s, p, c->len)) {
+      uint32_t id_s = p;
+      p++;
+      while (p < limit && an_is_id_cont_at(s, p, c->len)) p++;
+      uint32_t id_len = p - id_s;
+      if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0) ||
+          (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
+          (id_len == 6U && memcmp(s + id_s, "delete", 6U) == 0)) {
+        return 0;
+      }
+      import_kw = (id_len == 6U && memcmp(s + id_s, "import", 6U) == 0);
+      operand = true;
+      continue;
+    }
+    bool was_operand = operand;
+    bool was_import = import_kw;
+    operand = false;
+    import_kw = false;
+    switch (b) {
+      case '<':
+        if (p + 1U < limit && s[p + 1U] == '<') return 0;
+        angle++;
+        break;
+      case '>':
+        angle--;
+        if (angle == 0) return (nest == 0) ? p + 1U : 0;
+        operand = true;
+        break;
+      case '=':
+        if (p + 1U < limit && s[p + 1U] == '>') { p++; break; }
+        if (after_operand) return 0;
+        if (p + 1U < limit && s[p + 1U] == '=') return 0;
+        break;
+      case '(':
+        if (was_operand && !was_import) return 0; /* a call */
+        nest++;
+        break;
+      case '[':
+        if (was_operand) *member = true;
+        nest++;
+        break;
+      case '{':
+        nest++;
+        break;
+      case ')': case ']': case '}':
+        if (nest == 0) return 0;
+        nest--;
+        operand = true;
+        break;
+      case '.':
+        *member = true;
+        break;
+      case '|': case '&':
+        if (p + 1U < limit && s[p + 1U] == b) return 0;
+        break;
+      case ';':
+        if (nest == 0) return 0;
+        break;
+      case ',': case '?': case ':':
+        break;
+      default:
+        return 0;
+    }
+    p++;
+  }
+  return 0;
+}
+
+/* Records every `import("specifier")` type inside the matched type span [start, end) as a type-only
+ * import, as the main loop does for one in a type annotation. */
+static void an_record_type_imports(an_ctx_t *c, uint32_t start, uint32_t end) {
+  const uint8_t *s = c->src;
+  uint32_t save = c->pos;
+  uint32_t p = start;
+  while (p < end && !c->buf->oom) {
+    uint8_t b = s[p];
+    if (b == '\'' || b == '"') {
+      c->pos = p;
+      an_scan_string(c, NULL, NULL);
+      p = c->pos;
+    } else if (b == '/' && p + 1U < end && (s[p + 1U] == '/' || s[p + 1U] == '*')) {
+      c->pos = p;
+      if (s[p + 1U] == '/') an_skip_line_comment(c);
+      else an_skip_block_comment(c);
+      p = c->pos;
+    } else if (an_is_id_start_at(s, p, c->len)) {
+      uint32_t id_s = p;
+      p++;
+      while (p < end && an_is_id_cont_at(s, p, c->len)) p++;
+      if (p - id_s != 6U || memcmp(s + id_s, "import", 6U) != 0) continue;
+      c->pos = p;
+      an_skip_ws_and_comments(c);
+      if (c->pos >= end || s[c->pos] != '(') continue;
+      c->pos++;
+      an_skip_ws_and_comments(c);
+      uint32_t spec_s = 0, spec_e = 0;
+      if (c->pos >= end || !an_scan_string(c, &spec_s, &spec_e)) continue;
+      an_skip_ws_and_comments(c);
+      if (c->pos >= end || s[c->pos] != ')') continue;
+      c->has_esm = true;
+      an_push_rec(c->buf, TMT_AN_REC_IMPORT, TMT_AN_FLAG_TYPE_ONLY,
+                  id_s, c->pos + 1U, spec_s, spec_e, TMT_AN_NONE, TMT_AN_NONE, 0);
+      p = c->pos + 1U;
+    } else {
+      p++;
+    }
+  }
+  c->pos = save;
+}
+
+/* True when a parenthesized group whose `)` is followed by the token at `p` is the parameter list of
+ * an arrow function: `=>` follows, directly or after a TypeScript return type. */
+static bool an_arrow_follows(const an_ctx_t *c, uint32_t p) {
+  const uint8_t *s = c->src;
+  if (p + 1U < c->len && s[p] == '=' && s[p + 1U] == '>') return true;
+  /* `) :` is a return type unless the colon belongs to a conditional expression. */
+  if (p >= c->len || s[p] != ':' || c->ternary_depth > 0) return false;
+  uint32_t limit = (c->len - p > 1024U) ? p + 1024U : c->len;
+  uint32_t nest = 0;
+  uint32_t angle = 0;
+  for (p++; p < limit; p++) {
+    uint8_t b = s[p];
+    if (b == '=') {
+      if (p + 1U >= limit || s[p + 1U] != '>') return false;
+      if (nest == 0) return true;
+      p++;
+    } else if (b == '(' || b == '[' || b == '{') {
+      nest++;
+    } else if (b == ')' || b == ']' || b == '}') {
+      if (nest == 0) return false;
+      nest--;
+    } else if (b == '<') {
+      angle++;
+    } else if (b == '>') {
+      if (angle > 0) angle--;
+    } else if (b == ';' || b == '`') {
+      return false;
+    } else if (b == ',') {
+      if (nest == 0 && angle == 0) return false;
+    } else if (b == '\'' || b == '"') {
+      uint32_t e = p + 1U;
+      while (e < limit && s[e] != b) e += (s[e] == '\\') ? 2U : 1U;
+      if (e >= limit) return false;
+      p = e;
+    }
+  }
+  return false;
+}
+
+/* With c->pos at a `(`, returns the offset of the first token after the matching `)`, or c->len. */
+static uint32_t an_after_paren_group(an_ctx_t *c) {
+  uint32_t save = c->pos;
+  an_skip_balanced(c, '(', ')');
+  an_skip_ws_and_comments(c);
+  uint32_t after = c->pos;
+  c->pos = save;
+  return after;
+}
+
+/* True when the token that ends just before `end` (white space aside) is the word `word`. */
+static bool an_word_before(const an_ctx_t *c, uint32_t end, const char *word, uint32_t word_len) {
+  while (end > 0 && an_is_ws(c->src[end - 1U])) end--;
+  if (end < word_len || memcmp(c->src + end - word_len, word, word_len) != 0) return false;
+  uint32_t start = end - word_len;
+  return start == 0 || (!an_is_id_cont(c->src[start - 1U]) && c->src[start - 1U] != '.');
+}
+
+/* True for the `=` of an assignment operator (`=`, `+=`, `>>=`, `??=`, ...) at `p`, as opposed to
+ * a comparison (`==`, `!=`, `<=`, `>=`) or an arrow. */
+static bool an_is_assignment_eq(const uint8_t *s, uint32_t p, uint32_t len) {
+  if (p + 1U < len && (s[p + 1U] == '=' || s[p + 1U] == '>')) return false;
+  if (p == 0) return true;
+  uint8_t prev = s[p - 1U];
+  if (prev == '=' || prev == '!') return false;
+  if (prev == '<' || prev == '>') return p >= 2U && s[p - 2U] == prev;
+  return true;
 }
 
 /* Parse optional `with { ... }` or `assert { ... }` import attributes. */
@@ -1628,16 +2005,17 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       c->class_decl_paren_depth = c->paren_depth;
       c->class_decl_bracket_depth = c->bracket_depth;
       c->nested_class_in_extends = 0;
+    } else if (c->pos == save && an_match_kw(c, c->pos, "interface", 9U)) {
+      /* TypeScript `export default interface Name { ... }`. `interface` is reserved in module code,
+       * so this is never an expression. */
+      c->in_type_stmt = true;
     } else {
       c->pos = save;
-      /* `export default <expression>` evaluates the expression when the module loads: scan it with
-       * the same rules as an exported initializer (calls, `new` and tagged templates count; the scalar
-       * path is kept inside braces and a line break after a complete expression ends it). A top-level
-       * `,` cannot occur in the expression, so the binding-pattern step of `in_export_var` never runs. */
-      c->in_export_var = true;
-      c->pending_deferred_body = false;
-      c->deferred_body_depth = 0;
-      c->deferred_arrow_expr = false;
+      /* `export default <expression>` evaluates the expression when the module loads. It is scanned
+       * as an initializer value in a state of its own, which never registers a declarator name. */
+      an_end_init(c);
+      c->in_default_expr = true;
+      c->init_phase = AN_INIT_VALUE;
     }
     an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_DEFAULT,
                 stmt_start, c->pos, TMT_AN_NONE, TMT_AN_NONE, local_s, local_e, TMT_AN_DECL_DEFAULT);
@@ -1836,6 +2214,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     an_parse_binding_pattern(c, stmt_start, var_kind, exp_flags, 0);
     if (c->buf->oom) return;
+    an_end_init(c);
     c->in_export_var = true;
     c->export_var_kind = var_kind;
     c->export_var_flags = exp_flags;
@@ -1931,7 +2310,7 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   if (c->brace_depth == 0) {
     c->has_non_facade = true;
     c->has_side_effect = true;
-  } else if (c->in_export_var && !an_in_deferred_export_init(c)) {
+  } else if (an_in_evaluated_init(c)) {
     c->has_side_effect = true;
   }
   an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
@@ -2316,9 +2695,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
   while (ctx.pos < len) {
     /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible).
-     * Stay on the scalar path at direct class-body depth or inside exported variable initializers
-     * so `static { ... }`, static fields, computed keys `{ [register()]: true }`, and decorators are never skipped. */
-    if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth && !ctx.in_export_var) {
+     * Stay on the scalar path at direct class-body depth or inside the evaluated part of a top-level
+     * initializer so `static { ... }`, static fields, computed keys `{ [register()]: true }`, calls in
+     * object literals, and decorators are never skipped. A function or arrow body inside an initializer
+     * is not evaluated, so it takes the fast path again. */
+    if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth &&
+        (!an_in_init(&ctx) ||
+         (ctx.class_body_depth > 0 && ctx.brace_depth > ctx.class_body_depth) ||
+         (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth) ||
+         (ctx.deferred_arrow_expr && ctx.brace_depth > ctx.deferred_arrow_brace_depth))) {
       while (ctx.pos + 17U <= len) {
         unsigned n = an_simd_body_run(src + ctx.pos, ctx.check_cjs, ctx.is_tsx);
         if (n == 16U) {
@@ -2339,26 +2724,18 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Whitespace (ASCII & UTF-8 NBSP/LS/PS/BOM) */
     if (an_is_ws(b)) {
-      if ((b == '\n' || b == '\r') && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
-        if (ctx.in_type_stmt && !ctx.type_wait_rhs && ctx.prev_tok == PREV_EXPR_END) {
-          ctx.in_type_stmt = false;
-        }
-        if (ctx.in_export_var && ctx.prev_tok == PREV_EXPR_END) {
-          ctx.in_export_var = false;
-          ctx.pending_deferred_body = false;
-          ctx.deferred_body_depth = 0;
-          ctx.deferred_arrow_expr = false;
-          ctx.prev_tok = PREV_STMT_START;
-        }
-      }
       ctx.pos++;
+      if (b == '\n' || b == '\r') an_on_line_break(&ctx);
       continue;
     }
     if (b >= 0x80U) {
       uint32_t wlen = an_utf8_ws_len(src, ctx.pos, len);
       if (wlen > 0) {
+        /* U+2028 and U+2029 (E2 80 A8/A9) are line terminators. */
+        bool line_break = (wlen == 3U && b == 0xE2U && (src[ctx.pos + 2U] == 0xA8U || src[ctx.pos + 2U] == 0xA9U));
         ctx.non_ascii = true;
         ctx.pos += wlen;
+        if (line_break) an_on_line_break(&ctx);
         continue;
       }
     }
@@ -2368,11 +2745,18 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.pos + 1U < len) {
         uint8_t n = src[ctx.pos + 1U];
         if (n == '/') {
+          /* A line comment runs up to a line terminator, which ends a statement like a bare one. */
           an_skip_line_comment(&ctx);
+          an_on_line_break(&ctx);
           continue;
         }
         if (n == '*') {
+          uint32_t comment_start = ctx.pos;
           an_skip_block_comment(&ctx);
+          if ((an_in_init(&ctx) || ctx.in_type_stmt) && an_at_statement_depth(&ctx) &&
+              an_span_has_line_break(src, comment_start, ctx.pos)) {
+            an_on_line_break(&ctx);
+          }
           continue;
         }
       }
@@ -2399,8 +2783,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
-      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx) &&
-                 ctx.prev_tok == PREV_EXPR_END) {
+      } else if (an_in_evaluated_init(&ctx) && ctx.prev_tok == PREV_EXPR_END) {
         ctx.has_side_effect = true; /* Tagged template: calls the tag function */
       }
       ctx.stmt_start_ident = false;
@@ -2428,7 +2811,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.bracket_depth == ctx.class_decl_bracket_depth) {
         ctx.class_body_depth = ctx.brace_depth;
         ctx.in_class_decl = false;
-      } else if ((ctx.in_export_var || ctx.in_top_var) && ctx.pending_deferred_body && ctx.deferred_body_depth == 0 &&
+      } else if (an_in_init(&ctx) && ctx.pending_deferred_body && ctx.deferred_body_depth == 0 &&
                  ctx.paren_depth == ctx.pending_deferred_paren_depth) {
         ctx.deferred_body_depth = ctx.brace_depth;
         ctx.pending_deferred_body = false;
@@ -2446,8 +2829,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.class_body_depth > 0 && ctx.brace_depth < ctx.class_body_depth) {
         ctx.class_body_depth = 0;
       }
+      /* Inside an initializer, a `}` that closes a function or arrow body, or that returns to the
+       * statement's own depth (object literal, class body), ends an operand: a call, a division or
+       * the end of the statement can follow it. */
+      bool closes_init_operand = an_in_init(&ctx) && an_at_statement_depth(&ctx);
       if (ctx.deferred_body_depth > 0 && ctx.brace_depth < ctx.deferred_body_depth) {
         ctx.deferred_body_depth = 0;
+        closes_init_operand = true;
       }
       if (ctx.deferred_arrow_expr && ctx.brace_depth < ctx.deferred_arrow_brace_depth) {
         ctx.deferred_arrow_expr = false;
@@ -2468,7 +2856,22 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           an_skip_jsx_child_text(&ctx);
         }
       } else {
-        ctx.prev_tok = PREV_STMT_START;
+        ctx.prev_tok = closes_init_operand ? PREV_EXPR_END : PREV_STMT_START;
+        if (ctx.in_type_stmt && !an_in_init(&ctx) && an_at_statement_depth(&ctx)) {
+          /* The `}` of an interface, a declared module or an object type ends the type statement
+           * unless the type goes on (`{ a: 1 } | B`, `Foo<{ a: 1 }>`, `{ a: 1 }[]`). */
+          uint32_t save_p = ctx.pos;
+          an_skip_ws_and_comments(&ctx);
+          uint32_t q = ctx.pos;
+          ctx.pos = save_p;
+          uint8_t nb = (q < len) ? src[q] : 0;
+          bool type_continues = nb == '|' || nb == '&' || nb == '[' || nb == '.' || nb == ',' || nb == '?' ||
+                                nb == ':' || nb == '>' || nb == '=' || an_match_kw(&ctx, q, "extends", 7U);
+          if (!type_continues) {
+            ctx.in_type_stmt = false;
+            ctx.type_wait_rhs = false;
+          }
+        }
       }
       continue;
     }
@@ -2480,12 +2883,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0) {
         ctx.in_type_stmt = false;
         ctx.type_wait_rhs = false;
-        ctx.in_export_var = false;
-        ctx.in_top_var = false;
         ctx.ternary_depth = 0;
-        ctx.pending_deferred_body = false;
-        ctx.deferred_body_depth = 0;
-        ctx.deferred_arrow_expr = false;
+        an_end_init(&ctx);
       }
       ctx.prev_tok = PREV_STMT_START;
       continue;
@@ -2499,10 +2898,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
         ctx.deferred_arrow_expr = false;
       }
-      if ((ctx.in_export_var || ctx.in_top_var) && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
-        ctx.pending_deferred_body = false;
-        ctx.deferred_body_depth = 0;
-        ctx.deferred_arrow_expr = false;
+      if (an_in_init(&ctx) && an_at_statement_depth(&ctx)) {
+        an_reset_deferred(&ctx);
+        /* A top-level `,` separates declarators. `export default` takes a single expression, so
+         * nothing is declared after a `,` there. */
+        if (!ctx.in_default_expr) ctx.init_phase = AN_INIT_PATTERN;
         if (ctx.in_export_var) {
           an_skip_ws_and_comments(&ctx);
           an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
@@ -2521,7 +2921,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
           ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
           ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
-        ctx.deferred_arrow_expr = false;
+        /* `c ? () => a : b` ends the arrow body at `:`. In `x => x ? a : b` the `:` belongs to a
+         * conditional inside the body. */
+        if (ctx.deferred_arrow_ternaries > 0) ctx.deferred_arrow_ternaries--;
+        else ctx.deferred_arrow_expr = false;
       }
       if (ctx.ternary_depth > 0) {
         ctx.ternary_depth--;
@@ -2529,6 +2932,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       } else if (was_label) {
         ctx.prev_tok = PREV_STMT_START;
       } else {
+        /* A `:` right after a declarator's binding starts its TypeScript type annotation. */
+        if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
+          ctx.init_phase = AN_INIT_TYPE;
+        }
         /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
         ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
       }
@@ -2537,7 +2944,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     if (b == '=' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '>') {
       ctx.pos += 2U;
       ctx.stmt_start_ident = false;
-      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
+      /* `=>` inside a type annotation belongs to a function type and defers nothing. */
+      if (an_in_evaluated_init(&ctx)) {
         uint32_t save_p = ctx.pos;
         an_skip_ws_and_comments(&ctx);
         if (ctx.pos < len && src[ctx.pos] == '{') {
@@ -2545,6 +2953,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.pending_deferred_paren_depth = ctx.paren_depth;
         } else {
           ctx.deferred_arrow_expr = true;
+          ctx.deferred_arrow_ternaries = 0;
           ctx.deferred_arrow_brace_depth = ctx.brace_depth;
           ctx.deferred_arrow_paren_depth = ctx.paren_depth;
           ctx.deferred_arrow_bracket_depth = ctx.bracket_depth;
@@ -2557,13 +2966,24 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     if (b == '=' || b == '|' || b == '&') {
       ctx.stmt_start_ident = false;
       if (ctx.in_type_stmt) ctx.type_wait_rhs = true;
+      if (b == '=' && an_in_init(&ctx) && an_is_assignment_eq(src, ctx.pos, len)) {
+        if (ctx.init_phase != AN_INIT_VALUE) {
+          /* The `=` after a declarator's binding or type starts its value. Deeper ones are the
+           * defaults of a binding pattern. */
+          if (an_at_statement_depth(&ctx)) ctx.init_phase = AN_INIT_VALUE;
+        } else if (an_in_evaluated_init(&ctx)) {
+          /* An assignment in the evaluated expression. Parameter defaults are not seen here: a
+           * parameter list is not evaluated. */
+          ctx.has_side_effect = true;
+        }
+      }
       ctx.pos++;
       ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == '.') {
       ctx.stmt_start_ident = false;
-      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
+      if (an_in_evaluated_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos++;
@@ -2584,9 +3004,26 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
-      } else if ((ctx.in_class_decl || ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx))) && ctx.prev_tok == PREV_EXPR_END) {
-        /* Function call inside top-level var initializer or class extends clause. */
-        ctx.has_side_effect = true;
+      } else if (ctx.in_class_decl) {
+        if (ctx.prev_tok == PREV_EXPR_END) ctx.has_side_effect = true; /* Call in a class extends clause */
+      } else if (an_in_evaluated_init(&ctx) && !ctx.has_side_effect &&
+                 /* `function (` and `function name(` open a parameter list. */
+                 !(ctx.pending_deferred_body && ctx.paren_depth == ctx.pending_deferred_paren_depth)) {
+        /* A `(` in the evaluated part of an initializer opens a call, a parameter list or a grouping.
+         * What follows the matching `)` tells them apart. Once an effect is known the lookahead is
+         * skipped: it could change nothing. */
+        bool after_operand = (ctx.prev_tok == PREV_EXPR_END);
+        uint32_t after = an_after_paren_group(&ctx);
+        if (an_arrow_follows(&ctx, after) && (!after_operand || an_word_before(&ctx, ctx.pos, "async", 5U))) {
+          /* `(...) =>` or `async (...) =>`: parameter defaults and types run nothing at load. */
+          ctx.arrow_params_depth = ctx.paren_depth + 1U;
+        } else if (after_operand && ctx.brace_depth > 0 && after < len && src[after] == '{') {
+          /* `name(...) {` in an object literal defines a method: no call is followed by `{`. */
+          ctx.pending_deferred_body = true;
+          ctx.pending_deferred_paren_depth = ctx.paren_depth;
+        } else if (after_operand) {
+          ctx.has_side_effect = true; /* Function call */
+        }
       }
       ctx.paren_depth++;
       ctx.pos++;
@@ -2599,6 +3036,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.deferred_arrow_expr = false;
       }
       ctx.pos++;
+      if (ctx.arrow_params_depth > ctx.paren_depth) ctx.arrow_params_depth = 0;
       if (ctx.dyn_depth > 0 && ctx.dyn_paren_stack[ctx.dyn_depth - 1U] == ctx.paren_depth) {
         uint32_t ridx = ctx.dyn_rec_stack[--ctx.dyn_depth];
         if (ridx < ctx.buf->count) {
@@ -2613,8 +3051,22 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
-      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx) && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
-        ctx.has_unknown_effect = true;
+      } else if (an_in_evaluated_init(&ctx)) {
+        if (ctx.prev_tok == PREV_EXPR_END) {
+          ctx.has_unknown_effect = true; /* Index access may invoke a getter */
+        } else if (ctx.brace_depth > 0 && !ctx.has_unknown_effect && !ctx.has_side_effect) {
+          /* Inside an object literal `[` opens an array literal or a computed key. A computed key
+           * (`[k]: v`, `[k]() {}`, `[k]<T>() {}`) converts its operand to a property key, which can
+           * run code; an array literal is as pure as its elements. */
+          uint32_t save_p = ctx.pos;
+          an_skip_balanced(&ctx, '[', ']');
+          an_skip_ws_and_comments(&ctx);
+          uint32_t after = ctx.pos;
+          ctx.pos = save_p;
+          if (after < len && (src[after] == ':' || src[after] == '(' || src[after] == '<')) {
+            ctx.has_unknown_effect = true;
+          }
+        }
       } else if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
         ctx.has_unknown_effect = true;
       }
@@ -2635,7 +3087,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == '?' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '.') {
       ctx.stmt_start_ident = false;
-      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
+      if (an_in_evaluated_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos += 2U;
@@ -2664,16 +3116,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           }
           ctx.pos = after;
           if (ctx.brace_depth == 0) {
-            if (ctx.in_export_var && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+            if (an_in_init(&ctx) && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
               /* Check if this is a dynamic `import(...)` inside initializer vs new top-level `import` statement */
               uint32_t p2 = ctx.pos;
               while (p2 < len && an_is_ws(src[p2])) p2++;
               if (p2 >= len || (src[p2] != '(' && src[p2] != '.')) {
-                ctx.in_export_var = false;
+                an_end_init(&ctx);
                 ctx.in_type_stmt = false;
-                ctx.pending_deferred_body = false;
-                ctx.deferred_body_depth = 0;
-                ctx.deferred_arrow_expr = false;
               }
             }
             an_parse_static_import(&ctx, id_start);
@@ -2709,12 +3158,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             ctx.prev_tok = PREV_EXPR_END;
             continue;
           }
-          ctx.in_export_var = false;
+          an_end_init(&ctx);
           ctx.in_type_stmt = false;
           ctx.type_wait_rhs = false;
-          ctx.pending_deferred_body = false;
-          ctx.deferred_body_depth = 0;
-          ctx.deferred_arrow_expr = false;
           ctx.pos = after;
           an_parse_static_export(&ctx, id_start);
           continue;
@@ -2765,11 +3211,27 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       an_scan_ident(&ctx, &id_s, &id_e);
       uint32_t id_len = id_e - id_s;
       ctx.type_wait_rhs = false;
+      /* TypeScript `expr as T` / `expr satisfies T`: the operator follows a complete operand on the
+       * same line (a line break before it would have ended the statement). A type follows. */
+      bool ts_type_operator = false;
       if (ctx.in_class_decl && id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
         ctx.nested_class_in_extends++;
-      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
-        if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
+      } else if (ctx.in_class_decl && id_len == 7U && memcmp(src + id_s, "extends", 7U) == 0) {
+        /* `class extends Base`: directly after `class` the keyword dispatch above is skipped. */
+        ctx.has_unknown_effect = true;
+      } else if (an_in_evaluated_init(&ctx) && ctx.prev_tok != PREV_DOT) {
+        /* After `.` these words are property names. Followed by `:` they are object literal keys. */
+        uint32_t after_id = ctx.pos;
+        while (after_id < len && an_is_ws(src[after_id])) after_id++;
+        bool is_key = (after_id < len && src[after_id] == ':' && ctx.ternary_depth == 0);
+        if (is_key) {
+          /* `{ new: 1 }`, `{ function: f() }` */
+        } else if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
           ctx.has_side_effect = true;
+        } else if (id_len == 6U && memcmp(src + id_s, "delete", 6U) == 0) {
+          ctx.has_side_effect = true;
+        } else if (id_len == 5U && memcmp(src + id_s, "await", 5U) == 0) {
+          ctx.has_unknown_effect = true; /* Reads `then` of the operand */
         } else if (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) {
           ctx.pending_deferred_body = true;
           ctx.pending_deferred_paren_depth = ctx.paren_depth;
@@ -2779,8 +3241,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.class_decl_paren_depth = ctx.paren_depth;
           ctx.class_decl_bracket_depth = ctx.bracket_depth;
           ctx.nested_class_in_extends = 0;
+        } else if (ctx.prev_tok == PREV_EXPR_END &&
+                   ((id_len == 2U && memcmp(src + id_s, "as", 2U) == 0) ||
+                    (id_len == 9U && memcmp(src + id_s, "satisfies", 9U) == 0))) {
+          ts_type_operator = true;
         }
       }
+      bool after_ts_type_operator = (ctx.prev_tok == PREV_TYPE_CTX);
       ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         /* Top-level non-import/export statement: check if pure declaration or side effect */
@@ -2804,10 +3271,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             (id_len == 3U && memcmp(src + id_s, "let", 3U) == 0) ||
             (id_len == 3U && memcmp(src + id_s, "var", 3U) == 0);
           if (is_var_decl) {
+            an_end_init(&ctx);
             ctx.in_top_var = true;
-            ctx.pending_deferred_body = false;
-            ctx.deferred_body_depth = 0;
-            ctx.deferred_arrow_expr = false;
           }
           bool is_pure_decl =
             is_var_decl ||
@@ -2822,14 +3287,23 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           }
         }
       }
-      ctx.prev_tok = an_classify_ident(src + id_s, id_len);
+      if (ctx.in_type_stmt && !an_in_init(&ctx) && id_len == 4U && memcmp(src + id_s, "void", 4U) == 0) {
+        ctx.prev_tok = PREV_EXPR_END; /* The type `void`, as in `declare function f(): void` */
+      } else if (ts_type_operator) {
+        ctx.prev_tok = PREV_TYPE_CTX;
+      } else if (after_ts_type_operator && id_len == 5U && memcmp(src + id_s, "const", 5U) == 0) {
+        ctx.prev_tok = PREV_EXPR_END; /* `as const` completes the operand */
+      } else {
+        ctx.prev_tok = an_classify_ident(src + id_s, id_len);
+      }
       continue;
     }
 
     /* Numbers */
     if (b >= '0' && b <= '9') {
       ctx.pos++;
-      while (ctx.pos < len && (an_is_id_cont(src[ctx.pos]) || src[ctx.pos] == '.')) {
+      /* Stop at Unicode white space: U+2028/U+2029 after a number end the line. */
+      while (ctx.pos < len && (an_is_id_cont_at(src, ctx.pos, len) || src[ctx.pos] == '.')) {
         if (src[ctx.pos] >= 0x80U) ctx.non_ascii = true;
         ctx.pos++;
       }
@@ -2885,12 +3359,54 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       }
     }
 
-    if (b == '?' && !(ctx.pos + 1U < len && src[ctx.pos + 1U] == '?')) {
+    if (b == '<' && an_in_init(&ctx) && ctx.deferred_body_depth == 0) {
+      if (ctx.pos + 1U < len && src[ctx.pos + 1U] == '<') {
+        /* `<<`: a shift, never the start of type arguments. A following `=` is scanned on its own. */
+        ctx.stmt_start_ident = false;
+        ctx.pos += 2U;
+        ctx.prev_tok = PREV_OTHER;
+        continue;
+      }
+      /* TypeScript type arguments (`new Map<K, V>()`, `f<T>(x)`, `x as Map<K, V>`) or type parameters
+       * (`<T, U>(a: T) => a`). The span holds only types: its commas separate no declarators and after
+       * it the scan goes on as if it were absent, so `f<T>(x)` and tag<T>`x` still count as calls. */
+      bool after_operand = (ctx.prev_tok == PREV_EXPR_END);
+      bool member = false;
+      uint32_t type_end = an_match_type_angle(&ctx, ctx.pos, after_operand, &member);
+      if (type_end != 0) {
+        if (member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
+        an_record_type_imports(&ctx, ctx.pos, type_end);
+        for (uint32_t p = ctx.pos; p < type_end && !ctx.non_ascii; p++) {
+          if (src[p] >= 0x80U) ctx.non_ascii = true;
+        }
+        ctx.stmt_start_ident = false;
+        ctx.pos = type_end;
+        ctx.prev_tok = after_operand ? PREV_EXPR_END : PREV_OTHER;
+        continue;
+      }
+    }
+    if (b == '>' && ctx.in_type_stmt && !an_in_init(&ctx)) {
+      /* A type statement has no comparisons: `>` closes type arguments and ends an operand. */
+      ctx.stmt_start_ident = false;
+      ctx.pos++;
+      ctx.prev_tok = PREV_EXPR_END;
+      continue;
+    }
+    if ((b == '+' || b == '-') && ctx.pos + 1U < len && src[ctx.pos + 1U] == b && an_in_evaluated_init(&ctx)) {
+      ctx.has_side_effect = true; /* `++` / `--` write to their operand */
+    }
+    if (b == '?' && !(ctx.pos + 1U < len && src[ctx.pos + 1U] == '?') && !(ctx.pos > 0 && src[ctx.pos - 1U] == '?')) {
       uint32_t save_p = ctx.pos;
       ctx.pos++;
       an_skip_ws_and_comments(&ctx);
       if (ctx.pos < len && src[ctx.pos] != ':' && src[ctx.pos] != ',' && src[ctx.pos] != ')') {
         ctx.ternary_depth++;
+        if (ctx.deferred_arrow_expr &&
+            ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
+            ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
+            ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
+          ctx.deferred_arrow_ternaries++;
+        }
       }
       ctx.pos = save_p;
     }
