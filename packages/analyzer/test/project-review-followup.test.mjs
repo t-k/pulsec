@@ -368,7 +368,7 @@ test('TypeScript-only syntax that runs code on load is never pure', () => {
   assert.deepEqual(exportNames(analyzeModule('export enum E { A = 1, B = 2 }\nconst a = 1, b = 2;')), ['E']);
 });
 
-test('a type argument list longer than the lookahead limit hides no effect and adds no export', () => {
+test('a long type argument list hides no effect and adds no export', () => {
   const long = Array.from({ length: 900 }, (_, i) => `T${i}`).join(', ');
   assert.ok(long.length > 4096);
   for (const source of [
@@ -404,4 +404,394 @@ test('TypeScript shapes found by comparing against real-world sources', () => {
     typeImports('export declare const p: import("a").X<import("b").Y<import("c").Z>>;').sort(),
     ['a', 'b', 'c'],
   );
+});
+
+// A stronger oracle for whole JavaScript modules: Node.js loads each one and reports, at once, how
+// many stubbed calls ran while it loaded, which modules it actually loaded, and its export names.
+// `DEP` in a source stands for a module specifier that records being loaded.
+const PROPERTY_WORDS = [
+  'function', 'class', 'async', 'get', 'set', 'static', 'new', 'delete', 'typeof', 'void', 'await', 'yield',
+  'enum', 'interface', 'type', 'abstract', 'declare', 'namespace', 'module', 'of', 'in', 'as', 'satisfies',
+  'let', 'import', 'export', 'default', 'return', 'this', 'super', 'null', 'true', 'var', 'const', 'if',
+  'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'throw', 'try', 'catch', 'finally',
+  'with', 'instanceof', 'debugger', 'extends', 'implements', 'require', 'exports',
+];
+
+// [source with W for the word, the row is skipped when Node.js rejects it]
+const PROPERTY_WORD_SOURCES = [
+  ['export const o = true ? {W: f()} : {};', false],
+  ['export const o = !x0 ? {} : {W: f()}, p = 2;', false],
+  ['export const o = {W /*c*/: f()};', false],
+  ['export const o = {W\n: f()};', false],
+  ['export const o = {W: 1}.W\nf();', false],
+  ['export const o = {W: () => g()}, p = 1;', false],
+  ['export const o = {W() { g(); }, z: 1}, p = 1;', false],
+  ['export const o = {W() { g(); }, z: f()};', false],
+  ['export const o = {get W() { return g(); }, set W(v) { g(); }}, p = 1;', false],
+  ['export const o = {async W() { g(); }, *W() { g(); }}, p = f();', false],
+  ['export const o = x0.W, p = f();', false],
+  ['export const o = x0?.W, p = 2;', false],
+  ['export const o = x0.W\nf();', false],
+  ['export default () => x0.W //c\nf();', false],
+  ['export default () => x0.W\nf();', false],
+  ['export default () => x0?.W /*\n*/f();', false],
+  ['export default () => x0.W\n(f)();', false],
+  ['export default x0.W\nexport const z = f();', false],
+  ['export default {W: 1}\nf();', false],
+  ['export default class { W() { g(); } static W() { g(); } }\nf();', false],
+  ['const W = 1; export const o = {W, z: f()};', true],
+  ['const W = 1; export const o = {W}, p = 2;', true],
+  ['var W; W = f();', true],
+  ['var W = f; W(1);', true],
+  ['var W = f; W\n(1);', true],
+  ['var W = {}; W.x = f();', true],
+  ['var W = 1; export default () => W\nf();', true],
+  ['var W = 1; export const a = W, b = f();', true],
+];
+
+// [source, loading it is expected to be reported pure (checked only when true)]
+const LS = String.fromCharCode(0x2028);
+
+const JS_MODULES = [
+  // A comparison chain is not a type argument list.
+  ['export const a=1 < import(DEP) > 0;'],
+  ['export const a=1 < x0 > /[/*]/; export const b=f();'],
+  ['export const a = x0 < x0 > (f());'],
+  ['export const a = x0 < typeof import(DEP) > (0);'],
+  ['export const a = x0 < import(DEP).then > (0);'],
+  ['export const a = x0 < x0 >\n/[/*]/.test(f()); export const b = 1;'],
+  ['export const a = x0 < x0 > x0, b = f();'],
+  ['export const a = [x0 < x0, x0 > (f())];'],
+  ['export const a = x0 < x0, b = x0 > (1);'],
+  ['export const a = x0 < x0 > {}, b = 2;'],
+  ['export const a = x0 < x0 > [f()];'],
+  ['export const a = x0 < x0 > [], b = f();'],
+  ['export const a = x0 < x0 >= f();'],
+  ['export const a = x0 < x0 >> f();'],
+  ['export const a = x0 < x0 > -1, b = 2;'],
+  ['export const a = x0 < x0 > (0), b = 2;'],
+  ['export const a = x0 < (x0, x0) > (0), b = 2;'],
+  ['export const a = x0 < x0 > x0 ? f() : 1;'],
+  ['export const a = x0 < x0 > `${f()}`;'],
+  ['export const a = x0 < new Foo > (0);'],
+  ['export const a = x0 < x0 > /=/.test(f()), b = 1;'],
+  ['export const a = x0 < x0 > x0\nf();'],
+  ['export const a = x0 < x0 >\nx0\nf();'],
+  ['export const a = () => x0 < x0 > /[/*]/; export const b=f();'],
+  ['export default x0 < x0 > /[/*]/; export const b=f();'],
+  ['export default (x0 < x0 > /[/*]/); export const b=f();'],
+  ['export const a = x0 < x0, b = x0 < x0, c = x0 < x0 > x0, d = 1;', true],
+  ['export const a = [x0 < x0, x0 < x0, x0 < x0], b = 1;', true],
+  ['const lt = x0 < x0; export const a = lt, b = 2;', true],
+  // Dynamic imports that run on load are run-time dependencies.
+  ['export const a = x0 ? import(DEP) : 0;'],
+  ['export default [import(DEP)];'],
+  ['export const a = {k: import(DEP)};'],
+  ['export const a = (0, import(DEP));'],
+  ['export const a = !x0 || import(DEP);'],
+  ['export const a = x0 < x0 ? 0 : import(DEP);'],
+  ['export const a = 1; lbl: import(DEP);'],
+  ['export const a = 1\nimport(DEP);'],
+  ['export default () => import(DEP)\nexport const z = 1;'],
+  ['export default () => import(DEP)\nf();'],
+  // The `:` of a conditional is not a return type, and a `:` nested deeper does not close it.
+  ['export const a = x0 ? {k: 1}.k + (f()) : x => x;'],
+  ['export const a = x0 ? ({k: 1}, (f())) : x => x;'],
+  ['export const a = x0 ? [{k: 1}, (f())] : x => x;'],
+  ['export const a = x0 ?.5 + (f()) : x => x;'],
+  ['export const a = x0 ? x0 ? {k: 1}.k : (f()) : x => x;'],
+  ['export const a = x0 ? (f()) : x => x, b = 2;'],
+  ['export const a = !x0 ? (f()) : x => x, b = 2;'],
+  ['export const a = x0 ? x => x ? {k: g()} : (g()) : (f());'],
+  // Automatic semicolon insertion after an operand, whatever token ends it.
+  ['var of = 1; export default () => of\nf();'],
+  ['export default () => sink++\nf();'],
+  ['export const a = () => sink--\nf();'],
+  ['export default () => import.meta\nf();'],
+  ['export default () => this\nf();'],
+  ['export default () => null\nf();'],
+  ['export default () => /re/\nf();'],
+  ['export default () => /re/g\nf();'],
+  ['export default () => `t`\nf();'],
+  ['export default () => x0.m\n(f)();', true],
+  ['export default () => 1\n/2/g; f();'],
+  ['export default () => x0\n!f();'],
+  ['export const a = x0\n!f();'],
+  ['export const a = x0 /*\n*/ !f();'],
+  ['export const a = x0\n++sink;'],
+  ['export const a = x0\n~f();'],
+  ['export const a = x0\n-f();'],
+  ['export default () => x0\n-f();', true],
+  ['export default () => { g(); }\n-f();'],
+  ['export default () => { g(); }\n(f)();'],
+  ['export default () => { g(); }\n`${f()}`;'],
+  ['export default function () { g(); }\n(f)();'],
+  ['export default class {}\n(f)();'],
+  ['export const a = function () { g(); }\n`${f()}`;'],
+  ['export const a = class {}\nf();'],
+  ['export const a = [() => x0.delete\n, f()];'],
+  ['export const a = {k: () => x0.class}\nf();'],
+  ['export const a = () => typeof x0\nf();'],
+  ['export const a = () => void 0\nf();'],
+  ['export const a = async () => await x0\nf();'],
+  ['export const a = () => x0 in x0\nf();'],
+  ['export const a = () => x0 instanceof Foo\nf();'],
+  ['export const a = () => new Foo\nf();'],
+  ['export const a = () => new Foo()\nf();'],
+  ['export const a = () => x0.m``\nf();'],
+  ['export const a = () => [x0]\nf();'],
+  ['export const a = () => ({})\nf();'],
+  ['export const a = () => x0\n;f();'],
+  ['export const a = () => "s"\nf();'],
+  ['export const a = () => 1.5e3\nf();'],
+  ['export const a = () => 0x1fn\nf();'],
+  ['export const a = () => x0?.[0]\nf();'],
+  ['export const a = () => x0?.()\nf();'],
+  // Assignments hidden in patterns and names that look like declaration keywords.
+  ['export const {a = (sink = 1)} = {};'],
+  ['export const [a = f()] = [];'],
+  ['var type; type = f();'],
+  ['var type = f; type\n(1);'],
+  ['var declare = {}; declare.x = f();'],
+  ['var async = f; async(1);'],
+  ['var async = f; async\n(1);'],
+  ['var abstract = 1; abstract\nf();'],
+  ['var namespace = f; namespace(1);'],
+  ['var module = f; module(1);'],
+  ['var type = 1, interface_ = 2; export { type };', true],
+  // Found by generating random modules and comparing with Node.js.
+  ['export const a = () => { g(); }\n/[/*]/.test(f());'],
+  ['export const a = () => sink++\n`${f()}`;'],
+  ['export const a = () => x0 instanceof /[/*]/; export const b = f();'],
+  [`export const a = /re/g${LS}f();`],
+  [`export const a = function () { of / 2 }${LS}!f();`],
+  ['/[/*]/.test(f()); export const z = 1;'],
+  ['1..toString(f()); export const z = 1;'],
+  ['"s".concat(f()); export const z = 1;'],
+  ['.5.toString(f()); export const z = 1;'],
+  ['"use strict";\nexport const z = 1;', true],
+  ['export const {v = 1} = function (a = function (b = 1) {} / 0) {} /*\n*/ export const z = f;'],
+  ['export const a = x0 < x0 >\nx0.m\n`${f()}`;'],
+  ['var require; require = f();'],
+  ['export const a = function () { return {k: 1} / /[/*]/.test(1); }; export const z = f();'],
+  ['export const a = function () { (class { m() {} } / [], 0); }; export const z = f();'],
+  ['export const a = class { x = class { m() {} } /**/ / 2 }\nexport const z = f();'],
+  ['export const a = class { x = function () {} / 2 }\nexport const z = f();'],
+  ['var type; type = {m() { g(); }} / x0\nexport const z = 1;'],
+  ['var async = 1, of = 2; async\nof / 2; export const z = 1;'],
+  ['export const a = 1 ? 0 : () => {}\n? 1 : 0\nvar u = f();'],
+  ['export const a = x0\n? {} : {} /*c*/ /\n/[/*]/\nexport const z = f();'],
+  ['var abstract = 1; abstract\nimport(DEP) >= (function (a = () => 1) {}\n/ {}, 1) /*\n*/export const z = f();'],
+];
+
+function installModuleOracle() {
+  const state = installStubs();
+  state.loaded = new Set();
+  globalThis.__dep = (id) => { state.loaded.add(id); };
+  return state;
+}
+
+let depCounter = 0;
+function withDependency(source) {
+  const id = ++depCounter;
+  const specifier = `data:text/javascript,globalThis.__dep(${id})`;
+  return { id, specifier, source: source.replaceAll('DEP', JSON.stringify(specifier)) };
+}
+
+function runtimeDependencies(analysis) {
+  return [
+    ...analysis.imports.filter((entry) => entry.kind !== 'type').map((entry) => entry.specifier),
+    ...analysis.dynamicImports.map((entry) => entry.specifier),
+  ];
+}
+
+async function compareWithNode(state, template, failures, { optional = false, expectPure = false } = {}) {
+  const { id, specifier, source } = withDependency(template);
+  state.effects = 0;
+  let namespace;
+  try {
+    namespace = await importSource(source);
+  } catch (error) {
+    if (!optional) failures.push(`${JSON.stringify(source)}: the oracle rejected the row: ${error.message}`);
+    return false;
+  }
+  await new Promise((resolve) => setImmediate(resolve)); // let a dynamic import finish loading
+  await new Promise((resolve) => setImmediate(resolve));
+  const analysis = analyzeModule(source);
+  const expectedExports = Object.keys(namespace).sort();
+  const actualExports = exportNames(analysis);
+  if (JSON.stringify(actualExports) !== JSON.stringify(expectedExports)) {
+    failures.push(`${JSON.stringify(source)}: exports ${JSON.stringify(actualExports)}, Node.js has ${JSON.stringify(expectedExports)}`);
+  }
+  const loaded = state.loaded.has(id);
+  if (analysis.sideEffectStatus === 'pure' && (state.effects > 0 || loaded)) {
+    failures.push(`${JSON.stringify(source)}: pure, Node.js saw ${state.effects} call(s)${loaded ? ' and loaded the dependency' : ''}`);
+  }
+  if (loaded && !runtimeDependencies(analysis).includes(specifier)) {
+    failures.push(`${JSON.stringify(source)}: Node.js loaded the dependency, the analyzer has no run-time import of it`);
+  }
+  if (expectPure) {
+    if (state.effects > 0 || loaded) failures.push(`${JSON.stringify(source)}: listed as pure, but Node.js saw an effect`);
+    else if (analysis.sideEffectStatus !== 'pure') failures.push(`${JSON.stringify(source)}: ${analysis.sideEffectStatus}, expected pure`);
+  }
+  return true;
+}
+
+test('whole JavaScript modules agree with Node.js on load-time calls, loaded modules and exports', async () => {
+  const state = installModuleOracle();
+  const failures = [];
+  for (const [template, expectPure] of JS_MODULES) {
+    await compareWithNode(state, template, failures, { expectPure: expectPure === true });
+  }
+  assert.deepEqual(failures, []);
+});
+
+test('CommonJS export values are scanned like initializers', () => {
+  for (const source of ['module.exports = f();', 'exports.x = f();', 'module.exports = {a: f()};', 'module.exports = 1\nf();']) {
+    assert.notEqual(analyzeModule(source).sideEffectStatus, 'pure', JSON.stringify(source));
+  }
+  for (const source of ['module.exports = {a: 1};', 'module.exports = value;', 'exports.x = function () { f(); };']) {
+    assert.equal(analyzeModule(source).sideEffectStatus, 'pure', JSON.stringify(source));
+  }
+});
+
+// Computed keys and defaults of a binding pattern are evaluated when the declaration runs.
+const PATTERN_MODULES = [
+  ['export const { [f()]: a } = {};'],
+  ['export const { [(await import(DEP)).key]: a } = {};'],
+  ['export const { a = f() } = {};'],
+  ['export const { a = import(DEP) } = {};'],
+  ['export const { b: { [f()]: a } } = { b: {} };'],
+  ['export const [{ [f()]: a }] = [{}];'],
+  ['export const [[a = f()]] = [[]];'],
+  ['export const { b: [a = import(DEP)] } = { b: [] };'],
+  ['export const { [f() ? "a" : "b"]: a, [x0.m]: b = g() } = {};'],
+  ['export const { [`${f()}`]: a } = {};'],
+  ['export const { [tag`k`]: a } = {};'],
+  ['export const { [new Foo()]: a } = {};'],
+  ['export const { [sink = 1]: a } = {};'],
+  ['export const { [/]/.test("]") ? f() : 0]: a, z } = {};'],
+  ['export const { [/[/*]/.test("") ? 0 : f()]: a, z } = {};'],
+  ['export const { a = /}/.test(f()), z } = {};'],
+  ['export const { a = x0 < 1, z } = {};'],
+  ['export const { a = x0 < 1, z = f() } = {};'],
+  ['export const { a = "}" + f(), z } = {};'],
+  ['export const { a = () => { g(); }, z = f() } = {};'],
+  ['export const { a = function () { g(); }, z } = {};', true],
+  ['export const { a = (b, c) => [b, c], z } = {};', true],
+  ['export const { [x0 < x0 > (f())]: a } = {};'],
+  ['export const { [(f(), "a")]: a, ...rest } = {};'],
+  ['export const [a = sink = 1] = [];'],
+  ['export const { a = (0, sink = 1), z } = {};'],
+  ['export const { a = [sink = 1] } = {};'],
+  ['export const { a = {k: sink = 1} } = {};'],
+  ['export const { b: { c = 1 } = {}, d: { e = 2 } = {} } = {};', true],
+  ['export const { b: [c = 1] = [], d = () => { g(); }, ...r } = {};', true],
+  ['export const { a = (x = 1) => x, z } = {};', true],
+  ['export const { ["k"]: a } = {};', true],
+  ['export const { 0: a, "b": c, d: { e }, ...rest } = { d: {} };', true],
+  ['export const [a, , b = 1, ...c] = [];', true],
+  ['export let { [f()]: a } = {}, b = 1;'],
+  ['export var { a = 1 } = {}, [b = f()] = [];'],
+  ['const { [f()]: a } = {}; export { a };'],
+  ['const { [(await import(DEP)).key]: a } = {};'],
+  ['let [a = f()] = []; export { a };'],
+  ['var { b: [c = import(DEP)] } = { b: [] };'],
+  ['const { a = f(), z } = {}; export const y = 1;'],
+  ['const { a = 1, z } = {}; export const y = 1;', true],
+  ['for (const { [f()]: a } of [{}]) {}'],
+  ['for (const { [(await import(DEP)).key]: a } of [{}]) {}'],
+  ['for (var [a = import(DEP)] of [[]]) {}'],
+  ['for (let { a = f() } = {}; false;) {}'],
+  ['for (const { [f()]: a } in { k: 1 }) {}'],
+];
+
+test('computed keys and defaults in binding patterns agree with Node.js', async () => {
+  const state = installModuleOracle();
+  const failures = [];
+  for (const [template, expectPure] of PATTERN_MODULES) {
+    await compareWithNode(state, template, failures, { expectPure: expectPure === true });
+  }
+  assert.deepEqual(failures, []);
+});
+
+test('reserved and contextual words as property names agree with Node.js', async () => {
+  const state = installModuleOracle();
+  const failures = [];
+  let rows = 0;
+  for (const word of PROPERTY_WORDS) {
+    for (const [template, optional] of PROPERTY_WORD_SOURCES) {
+      if (await compareWithNode(state, template.replaceAll('W', word), failures, { optional })) rows++;
+    }
+  }
+  // Every row that needs no binding of the word must have been accepted by Node.js.
+  const required = PROPERTY_WORD_SOURCES.filter(([, optional]) => !optional).length;
+  assert.ok(rows >= PROPERTY_WORDS.length * required, `only ${rows} rows ran`);
+  assert.deepEqual(failures, []);
+});
+
+test('round 3 review: type arguments, long type spans and negative literal types in TypeScript', () => {
+  const names = (source, options) => exportNames(analyzeModule(source, options));
+  const status = (source, options) => analyzeModule(source, options).sideEffectStatus;
+  const long = 'T'.repeat(4100);
+  // A real second declarator after a long type argument list is kept.
+  assert.deepEqual(names(`export let a=g<${long}>(), b=2;`), ['a', 'b']);
+  assert.notEqual(status(`export let a=g<${long}>(), b=2;`), 'pure');
+  assert.deepEqual(names(`export let a=new Map<${long}, ${long}>(), b=2;`), ['a', 'b']);
+  assert.deepEqual(names(`export let a=x as Foo<${long}, ${long}>, b=2;`), ['a', 'b']);
+  assert.deepEqual(names(`export let a: Foo<${long}, ${long}> = g(), b=2;`), ['a', 'b']);
+  assert.deepEqual(names(`export const a = <${long}, U>(x: U) => x, b = 2;`), ['a', 'b']);
+  // Negative numeric literal types.
+  assert.deepEqual(names('export const v=f<-1, number>();'), ['v']);
+  assert.notEqual(status('export const v=f<-1, number>();'), 'pure');
+  assert.deepEqual(names('export const v = x as Foo<-1, 2>, w = 1;'), ['v', 'w']);
+  // Type argument lists are still skipped where TypeScript syntax marks them.
+  for (const [source, expected] of [
+    ['export const a = new Map<string, number>(), b = 1;', ['a', 'b']],
+    ['export const a = f<A, B>(1), b = 1;', ['a', 'b']],
+    ['export const a = tag<A, B>`x`, b = 1;', ['a', 'b']],
+    ['export const a = x as Map<A, B>, b = 1;', ['a', 'b']],
+    ['export const a = x satisfies Map<A, B>, b = 1;', ['a', 'b']],
+    ['export const a = x as ns.Map<A, B> | undefined, b = 1;', ['a', 'b']],
+    ['export const a = <A, B>(x: A, y: B) => x, b = 1;', ['a', 'b']],
+    ['export const a = (x: Map<A, B>): Map<A, B> => x, b = 1;', ['a', 'b']],
+    ['export const a = function (x: Map<A, B>): Map<A, B> { return x; }, b = 1;', ['a', 'b']],
+    ['export const a = class extends Base<A, B> implements I<A, B> {}, b = 1;', ['a', 'b']],
+    ['export const a: Map<A, B> = x, b: Set<A> = y;', ['a', 'b']],
+    ['export const a = <Map<A, B>>x, b = 1;', ['a', 'b']],
+    ['export const a = { m<A, B>(x: A): B { return x; } }, b = 1;', ['a', 'b']],
+    ['export default <A, B>(x: A, y: B) => x;', ['default']],
+    ['export default class extends Base<A, B> {}', ['default']],
+    ['export const a = new Foo<A, B>, b = 1;', ['a', 'b']],
+    ['export const a = new Foo<A, B>\nexport const b = 1;', ['a', 'b']],
+  ]) {
+    assert.deepEqual(names(source), expected, source);
+  }
+  // A type-only import inside type arguments is a type import only where the span is certainly types.
+  const kinds = (source) => {
+    const analysis = analyzeModule(source);
+    return [analysis.imports.map((entry) => entry.kind).join(','), analysis.dynamicImports.length];
+  };
+  assert.deepEqual(kinds('export const a: Foo<import("x").T> = y;'), ['type', 0]);
+  assert.deepEqual(kinds('export const a = y as Foo<import("x").T>;'), ['type', 0]);
+  assert.deepEqual(kinds('export const a = <T extends import("x").T>(v: T) => v;'), ['type', 0]);
+  assert.equal(analyzeModule('export const a = f<typeof import("x")>();').dynamicImports.length +
+    analyzeModule('export const a = f<typeof import("x")>();').imports.length, 1);
+  assert.notEqual(status('export const a = f<typeof import("x")>();'), 'pure');
+  // Line breaks after TypeScript-only operand ends.
+  for (const source of [
+    'let a: () => void\nf();', 'export let a: void\nf();', 'export const a = (): void => {}\nf();',
+    'let a: Foo<void>\nf();', 'let a: string[]\nf();', 'let a: { x: 1 }\nf();', 'export const a = b!\nf();',
+    'export const a = () => b!\nf();', 'export const a = () => x as Foo\nf();', 'export const a = () => <Foo>x\nf();',
+    'type = f();', 'declare.x = f();', 'type\n(f)();', 'async(1);', 'async\nfunction g() {}\nf();',
+  ]) {
+    assert.notEqual(status(source), 'pure', JSON.stringify(source));
+  }
+  for (const source of [
+    'let a: () => void', 'export let a: void, b: number', 'type A = number', 'declare const a: number',
+    'async function g() { f(); }',
+    'interface A { m?(): void }\nexport const z = c ? 1 : 2;',
+  ]) {
+    assert.equal(status(source), 'pure', JSON.stringify(source));
+  }
 });
