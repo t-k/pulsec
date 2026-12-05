@@ -2400,28 +2400,25 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
       if (em->exports[e].decl_idx == (int32_t)d) { ename = em->exports[e].exported_name; break; }
     }
     if (!ename) continue;
-    uint32_t last = UINT32_MAX;
-    for (uint32_t r = 0; r < em->req_count; r++) if (em->reqs[r].ext_star_ns) last = r;
-    if (last == UINT32_MAX) continue;
+    /* Native ESM rejects a name that no `export *` target provides, and one that several targets provide as
+     * different bindings. The targets are external, so both are checked when the module evaluates; bindings are
+     * told apart by value, the closest approximation available at runtime. */
     buf_cstr(buf, "const ");
     buf_cstr(buf, dc->canonical_name);
-    buf_cstr(buf, " = (");
+    buf_cstr(buf, " = ((x, n) => { var f, c = 0; for (var s of x) if (n in s) { if (!c++) f = s; "
+                  "else if (!Object.is(f[n], s[n])) throw new SyntaxError(\"The requested module contains conflicting star exports for name '\" + n + \"'\"); } "
+                  "if (!c) throw new SyntaxError(\"The requested module does not provide an export named '\" + n + \"'\"); "
+                  "return f[n]; })([");
+    bool first = true;
     for (uint32_t r = 0; r < em->req_count; r++) {
       if (!em->reqs[r].ext_star_ns) continue;
-      if (r != last) {
-        bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
-        buf_cstr(buf, " in ");
-        emit_ext_star_ns_name(buf, mid, r);
-        buf_cstr(buf, " ? ");
-        emit_ext_star_ns_name(buf, mid, r);
-        buf_cstr(buf, " : ");
-      } else {
-        emit_ext_star_ns_name(buf, mid, r);
-      }
+      if (!first) buf_cstr(buf, ", ");
+      first = false;
+      emit_ext_star_ns_name(buf, mid, r);
     }
-    buf_cstr(buf, ")[");
+    buf_cstr(buf, "], ");
     bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
-    buf_cstr(buf, "];\n");
+    buf_cstr(buf, ");\n");
   }
 }
 
@@ -5318,6 +5315,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
     /* Reserve generated per-module / per-import / re-export runtime helper names (Sol R2 #6 + Sol R3 #5 + Sol R4 #4) */
     uint32_t total_reexp_ns = 0;
+    uint32_t total_ext_star = 0, star_mod_count = 0;
     for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
       char rbuf[64];
       static const char *const pfxs[] = { "__get_ns_m", "__ns_m", "__ns_ext_m", "__ns_exp_m", "__lazy_ns_m", "__load_m" };
@@ -5337,6 +5335,35 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
       for (uint32_t ei = 0; ei < rm->export_count; ei++) {
         if (rm->exports[ei].decl_idx < 0) total_reexp_ns++;
+      }
+      /* External re-export holders / namespaces: `__ext_reexp_m<mid>_<req>`, `__ext_star_m<mid>_<req>` */
+      bool has_star = false;
+      for (uint32_t ri = 0; ri < rm->req_count && !reserve_oom; ri++) {
+        const bnd_req_t *rq = &rm->reqs[ri];
+        if (rq->is_star_reexport) has_star = true;
+        if (!rq->is_external || rq->kind != BND_REQ_REEXPORT) continue;
+        static const char *const xpfx[] = { "__ext_reexp_m", "__ext_star_m" };
+        for (size_t pi = 0; pi < sizeof(xpfx) / sizeof(xpfx[0]); pi++) {
+          int rl = snprintf(rbuf, sizeof(rbuf), "%s%u_%u", xpfx[pi], mid, ri);
+          if (rl > 0 && (size_t)rl < sizeof(rbuf)) {
+            if (!bnd_u64_set_add(&reserved, bnd_fnv1a((const uint8_t *)rbuf, (size_t)rl))) { reserve_oom = true; break; }
+          }
+        }
+        if (rq->is_star_reexport) total_ext_star++;
+      }
+      if (has_star) star_mod_count++;
+    }
+    /* `__ext_nsx_m<mid>_<k>`: at most one per external `export *` in the graph, for modules that have `export *` */
+    for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom && total_ext_star > 0U && star_mod_count > 0U; mid++) {
+      const bnd_mod_t *rm = &g.mods[mid];
+      bool has_star = false;
+      for (uint32_t ri = 0; ri < rm->req_count && !has_star; ri++) has_star = rm->reqs[ri].is_star_reexport;
+      for (uint32_t k = 0; has_star && k < total_ext_star; k++) {
+        char rbuf[64];
+        int rl = snprintf(rbuf, sizeof(rbuf), "__ext_nsx_m%u_%u", mid, k);
+        if (rl > 0 && (size_t)rl < sizeof(rbuf)) {
+          if (!bnd_u64_set_add(&reserved, bnd_fnv1a((const uint8_t *)rbuf, (size_t)rl))) { reserve_oom = true; break; }
+        }
       }
     }
     uint32_t total_reexp_lazy = 0;
@@ -6572,8 +6599,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           if (hl > 0 && (size_t)hl < sizeof(hdr)) tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
           if (ext_ns_count > 0U) {
             /* Merged inline (not in the shared `__esmNS` helper) so bundles without external stars pay nothing */
-            buf_cstr(&buf, "__esmNS(((g, x) => { for (var s of x) for (var e of Object.keys(s)) "
-                           "if (e !== \"default\" && !Object.prototype.hasOwnProperty.call(g, e)) g[e] = ((s, e) => () => s[e])(s, e); "
+            buf_cstr(&buf, "__esmNS(((g, x) => { var m = Object.create(null), e; for (var s of x) for (e of Object.keys(s)) "
+                           "if (e !== \"default\" && !Object.prototype.hasOwnProperty.call(g, e)) { "
+                           "if (!(e in m)) m[e] = s; else if (m[e] && !Object.is(m[e][e], s[e])) m[e] = 0; } "
+                           "for (e in m) if (m[e]) g[e] = ((s, e) => () => s[e])(m[e], e); "
                            "return g; })(");
             emit_esm_ns_getters(&buf, &g, mid, lazy_mods);
             buf_cstr(&buf, ", [");

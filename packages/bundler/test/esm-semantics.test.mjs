@@ -4042,3 +4042,56 @@ test('ESM semantics regressions (83689ce follow-up): external export * via names
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (83689ce follow-up R1): conflicting/missing names over external export * and synthetic name collisions', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-r1-');
+  try {
+    /* `basename` and `sep` differ between node:path/posix and node:path/win32 on every platform */
+    const conflicting = "export * from 'node:path/posix'; export * from 'node:path/win32';\n";
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      await assert.rejects(bundleAndImport83689(dir, 'ambiguousNamed', {
+        'bridge.mjs': conflicting,
+        'entry.mjs': "import { basename } from './bridge.mjs'; export const v = typeof basename;\n",
+      }, cfg), /SyntaxError: .*conflicting star exports for name 'basename'/, `conflicting named import (${tag})`);
+
+      await assert.rejects(bundleAndImport83689(dir, 'missingNamed', {
+        'bridge.mjs': "export * from 'node:path'; export * from 'node:url';\n",
+        'entry.mjs': "import { noSuchExport } from './bridge.mjs'; export const v = typeof noSuchExport;\n",
+      }, cfg), /SyntaxError: .*does not provide an export named 'noSuchExport'/, `missing named import (${tag})`);
+
+      const ns = await bundleAndImport83689(dir, 'ambiguousNs', {
+        'bridge.mjs': `${conflicting}export const own = 1;\n`,
+        'entry.mjs': "import * as p from './bridge.mjs'; export const v = [Object.keys(p).includes('basename'), 'sep' in p, p.own, typeof p.basename];\n",
+      }, cfg);
+      assert.deepEqual(ns.v, [false, false, 1, 'undefined'], `conflicting names are left out of the namespace (${tag})`);
+
+      /* Same binding reachable through two specifiers of one module instance is not a conflict */
+      const same = await bundleAndImport83689(dir, 'sameBinding', {
+        'bridge.mjs': "export * from 'node:url'; export * from 'url';\n",
+        'entry.mjs': "import { pathToFileURL } from './bridge.mjs'; import * as u from './bridge.mjs'; export const v = [typeof pathToFileURL, typeof u.fileURLToPath];\n",
+      }, cfg);
+      assert.deepEqual(same.v, ['function', 'function'], `same binding through two stars (${tag})`);
+
+      const collide = await bundleAndImport83689(dir, 'syntheticNames', {
+        'bridge.mjs': "export * from 'node:path'; export * from 'node:url';\n",
+        'entry.mjs': "import * as ns from './bridge.mjs';\nimport { basename } from './bridge.mjs';\n" +
+          "const __ext_nsx_m1_0 = 7, __ext_nsx_m1_1 = 8, __ext_star_m1_0 = 9, __ext_star_m1_1 = 10, __ext_reexp_m1_0 = 11;\n" +
+          "export const v = [typeof ns.dirname, basename('/a/b'), __ext_nsx_m1_0 + __ext_nsx_m1_1 + __ext_star_m1_0 + __ext_star_m1_1 + __ext_reexp_m1_0];\n",
+      }, cfg);
+      assert.deepEqual(collide.v, ['function', 'b', 45], `synthetic names do not collide with user declarations (${tag})`);
+    }
+
+    for (const minify of [false, true]) {
+      const cjs = await bundleAndImport83689(dir, 'syntheticNamesCjs', {
+        'bridge.mjs': "export { default as p, basename } from 'node:path'; export * from 'node:url'; export * from 'node:os';\n",
+        'entry.mjs': "import * as ns from './bridge.mjs';\nimport { EOL } from './bridge.mjs';\n" +
+          "const __ext_reexp_m1_0 = 1, __ext_star_m1_1 = 2, __ext_star_m1_2 = 3, __ext_nsx_m1_0 = 4, __ext_nsx_m1_1 = 5;\n" +
+          "export const v = [typeof ns.p.basename, ns.basename('/a/b'), typeof EOL, typeof ns.pathToFileURL, __ext_reexp_m1_0 + __ext_star_m1_1 + __ext_star_m1_2 + __ext_nsx_m1_0 + __ext_nsx_m1_1];\n",
+      }, { format: 'cjs', splitting: false, minify });
+      assert.deepEqual(cjs.v, ['function', 'b', 'string', 'function', 15], `CJS output synthetic names (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

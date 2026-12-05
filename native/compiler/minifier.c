@@ -1679,8 +1679,8 @@ static inline bool param_scan_step(const uint8_t *src, const min_tok_t *tok, min
     if (is_punct_ch(src, tok, '(') || is_punct_ch(src, tok, '{') || is_punct_ch(src, tok, '[')) {
       st->init_depth++;
     } else if (is_punct_ch(src, tok, ')') || is_punct_ch(src, tok, '}') || is_punct_ch(src, tok, ']')) {
+      /* At depth 0 this closes the enclosing pattern (`{ a = 1 }`): the function is already complex */
       if (st->init_depth > 0U) st->init_depth--;
-      else st->in_init = false; /* closes the enclosing pattern: `{ a = 1 }` */
     } else if (st->init_depth == 0U && is_punct_ch(src, tok, ',')) {
       st->in_init = false;
     }

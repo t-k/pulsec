@@ -439,6 +439,11 @@ test('default initializers with object/array literals do not block mangling; des
   for (const name of ['options', 'queue', 'wrapperSource', 'connection']) assert.ok(!share.includes(name), share);
   assert.deepEqual((await load(share)).share(1, 2)(3), [3, 1, 2]);
 
+  /* Brackets after a call inside an initializer are still part of the initializer, not a pattern */
+  const indexed = minify('const table = [[5]];\nconst pick = (rows) => rows;\nexport function run(firstValue = pick(table)[0][0], fallback = { k: [1] }.k[0]) { const total = firstValue + fallback; return total; }', { module: true }).code;
+  for (const name of ['firstValue', 'fallback', 'total']) assert.ok(!indexed.includes(name), indexed);
+  assert.equal((await load(indexed)).run(), 6);
+
   /* A destructuring pattern keeps its property names */
   const pattern = minify('export function pick({ alpha, beta = [] }, gamma = {}) { return [alpha, beta.length, gamma]; }', { module: true }).code;
   assert.deepEqual((await load(pattern)).pick({ alpha: 1 }, 2), [1, 0, 2]);
