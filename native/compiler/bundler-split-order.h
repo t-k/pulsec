@@ -92,7 +92,7 @@ static inline int32_t bnd_split_ext_import_stmt(const bnd_mod_t *m, uint32_t ri)
  * to run at the import position through a stub chunk. */
 static inline bool bnd_cjs_import_needs_stub(const bnd_graph_t *g, const bnd_mod_t *m, uint32_t ri) {
   const bnd_req_t *rq = &m->reqs[ri];
-  if (rq->kind != BND_REQ_IMPORT || rq->target_mod < 0 || !g->mods[rq->target_mod].is_cjs) return false;
+  if (!bnd_split_is_static_req(rq) || rq->target_mod < 0 || !g->mods[rq->target_mod].is_cjs) return false;
   for (uint32_t k = ri + 1U; k < m->req_count; k++) {
     const bnd_req_t *nx = &m->reqs[k];
     if (!bnd_split_is_static_req(nx)) continue;
@@ -347,7 +347,7 @@ static inline uint32_t bnd_split_native_order(bnd_split_model_t *md, uint32_t ro
     if (rq->target_mod < 0) continue;
     uint32_t tm = (uint32_t)rq->target_mod;
     if (g->mods[tm].is_cjs) {
-      if (cur_live && rq->kind == BND_REQ_IMPORT && md->mod_to_chunk[tm] >= 0) {
+      if (cur_live && md->mod_to_chunk[tm] >= 0) {
         uint32_t before = len;
         bnd_split_evt_cjs(md, md->nat, &len, tm);
         if (len > before) md->nat_brk[before] = bnd_cjs_import_needs_stub(g, cm, rpos) ? 1U : 0U;
@@ -426,7 +426,7 @@ static inline uint32_t bnd_split_chunk_order(bnd_split_model_t *md, uint32_t rc)
       }
       for (uint32_t r = 0; r < m->req_count; r++) {
         const bnd_req_t *rq = &m->reqs[r];
-        if (rq->kind == BND_REQ_IMPORT && rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs &&
+        if (bnd_split_is_static_req(rq) && rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs &&
             md->mod_to_chunk[rq->target_mod] >= 0) {
           uint32_t before = len;
           bnd_split_evt_cjs(md, md->chk, &len, (uint32_t)rq->target_mod);

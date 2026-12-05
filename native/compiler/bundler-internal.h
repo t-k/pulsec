@@ -166,6 +166,7 @@ typedef struct {
   char *ns_alias;          /* export * as ns from '...' (or NULL) */
   char *resolved_path;     /* pre-resolved in parallel Stage 1 worker (disk mode) */
   bool ext_star_ns;        /* external `export *` whose namespace `__ext_star_m<mod>_<req>` is needed at runtime */
+  char *ext_reexp_holder;  /* unique holder name for CJS output external named re-export (avoids inner shadowing) */
 } bnd_req_t;
 
 typedef struct {
@@ -205,6 +206,8 @@ typedef struct {
   bool hoist_to_chunk_top; /* eager-evaluated lazy TLA export hoisted to top-level `let` for live re-exports (Sol R4 #1) */
   bool has_write_ref;      /* true if any write/update reference targets this decl (precomputed in O(R)) */
   bool ext_multi_star;     /* name imported through several external `export *` of this module: picked at runtime */
+  uint32_t ext_reexport_idx_plus1; /* 1-based index into `exports[]` for a single external named re-export, or 0 */
+  char *ext_reexp_val_name;   /* unique binding name for ESM entry re-export of `ext_multi_star` */
 } bnd_decl_t;
 
 typedef struct {
@@ -347,6 +350,7 @@ typedef struct {
   uint32_t emitted_anchor_count;
   uint32_t emitted_anchor_cap;
   bool emit_failed;
+  bool uses_val_helper;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
 } bnd_mod_t;
 

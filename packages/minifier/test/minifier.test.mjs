@@ -455,3 +455,26 @@ test('code point escaped identifiers keep the space before keyword operators (83
   assert.ok(!/\}instanceof|\}in /.test(out), out);
   assert.deepEqual((await load(out)).main(), [false, true, 'number', 1]);
 });
+
+test('direct eval in default parameter initializers and for-await regex literals (fdfb50c follow-up)', async () => {
+  const load = async code => import(`data:text/javascript,${encodeURIComponent(code)}`);
+  for (const keepNames of [false, true]) {
+    const fnOut = minify("export function run(longValue = 3, opts = [eval('longValue')]) { return opts[0]; }\n", { module: true, keepNames }).code;
+    assert.equal((await load(fnOut)).run(), 3, `function default eval (keepNames=${keepNames}): ${fnOut}`);
+
+    const arrowOut = minify("export const run = (longValue = 3, opts = [eval('longValue')]) => opts[0];\n", { module: true, keepNames }).code;
+    assert.equal((await load(arrowOut)).run(), 3, `arrow default eval (keepNames=${keepNames}): ${arrowOut}`);
+
+    const methodOut = minify("export class K { run(longValue = 3, opts = [eval('longValue')]) { return opts[0]; } }\n", { module: true, keepNames }).code;
+    assert.equal(new ((await load(methodOut)).K)().run(), 3, `method default eval (keepNames=${keepNames}): ${methodOut}`);
+  }
+
+  const regexOut = minify("export async function run() { let hit = 0; for await (const s of ['a']) /\\u0061/.test(s) && hit++; return hit; }\n", { module: true }).code;
+  assert.equal(await (await load(regexOut)).run(), 1, `for-await regex: ${regexOut}`);
+
+  const legalRegexOut = minify("export async function run() { let hit = 0; for /*! Keep */ await (const s of ['a  b']) /a  b/.test(s) && hit++; return hit; }\n", { module: true, keepLegalComments: true }).code;
+  assert.equal(await (await load(legalRegexOut)).run(), 1, `for-await regex with legal comment: ${legalRegexOut}`);
+
+  const topForAwait = minify("for /*! Keep */ await (const s of ['a  b']) /a  b/.test(s);\n", { module: true, keepLegalComments: true }).code;
+  assert.ok(topForAwait.includes('/a  b/'), `top-level for-await regex preserved: ${topForAwait}`);
+});

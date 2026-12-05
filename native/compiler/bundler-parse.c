@@ -20,6 +20,7 @@ void bnd_mod_free(bnd_mod_t *m) {
     free(m->reqs[i].specifier);
     free(m->reqs[i].ns_alias);
     free(m->reqs[i].resolved_path);
+    free(m->reqs[i].ext_reexp_holder);
   }
   free(m->reqs);
   for (uint32_t i = 0; i < m->import_count; i++) {
@@ -31,6 +32,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   for (uint32_t i = 0; i < m->decl_count; i++) {
     free(m->decls[i].name);
     free(m->decls[i].canonical_name);
+    free(m->decls[i].ext_reexp_val_name);
   }
   free(m->decls);
   for (uint32_t i = 0; i < m->export_count; i++) {
@@ -758,7 +760,10 @@ b_id_tail:
         flags |= BTF_EXPR_VALUE;
         regex_allowed = false;
       }
-      next_paren_ctrl = (!prev_dot && b_is_ctrl_kw(src, s, tlen));
+      bool is_for_await = (next_paren_ctrl && !prev_dot && tlen == 5U && memcmp(src + s, "await", 5U) == 0 &&
+                           count > 0U && toks[count - 1U].kind == BT_IDENT &&
+                           b_tok_eq(src, &toks[count - 1U], "for", 3U));
+      next_paren_ctrl = (!prev_dot && b_is_ctrl_kw(src, s, tlen)) || is_for_await;
       toks[count++] = (bnd_tok_t){ s, tlen, BT_IDENT, flags };
       continue;
     }

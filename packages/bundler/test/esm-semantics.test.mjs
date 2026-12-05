@@ -4290,3 +4290,135 @@ test('ESM semantics regressions (83689ce follow-up R2): escaped identifier decod
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (fdfb50c follow-up): live bindings and same-value conflicts over external export *, for-await regex, U+2028 arrow end, default-param eval', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-fdfb50c-');
+  try {
+    const extFiles = {
+      'xpack.mjs': 'export let x = 1; export function bump() { x = 3; return this; } export const version = 1;\n',
+      'ypack.mjs': 'export const y = 2; export const version = 1;\n',
+    };
+    const extSpec = ['./xpack.mjs', './ypack.mjs'];
+
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+
+      /* 3. Live binding through multiple external `export *` */
+      const liveStar = await bundleAndImport83689(dir, 'liveMultiStar', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { x, bump } from './bridge.mjs'; export function run() { const before = x; const self = bump(); return [before, x, self === undefined]; }\n",
+      }, { ...cfg, external: extSpec });
+      assert.deepEqual(liveStar.run(), [1, 3, true], `live binding over multiple external export * (${tag})`);
+
+      /* 4. Separate external modules exporting the same value must still conflict */
+      await assert.rejects(bundleAndImport83689(dir, 'sameValConflictNamed', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { version } from './bridge.mjs'; export const v = version;\n",
+      }, { ...cfg, external: extSpec }), /SyntaxError: .*conflicting star exports for name 'version'/, `same-value conflict named import (${tag})`);
+
+      const sameValNs = await bundleAndImport83689(dir, 'sameValConflictNs', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import * as ns from './bridge.mjs'; export const v = ['version' in ns, Object.keys(ns).includes('version'), ns.y];\n",
+      }, { ...cfg, external: extSpec });
+      assert.deepEqual(sameValNs.v, [false, false, 2], `same-value conflict omitted from namespace (${tag})`);
+
+      /* 5. `for await (...) /\u0061/` must keep the regex intact */
+      const forAwait = await bundleAndImport83689(dir, 'forAwaitRegex', {
+        'entry.mjs': "export async function run() { let hit = 0; for await (const s of ['a']) /\\u0061/.test(s) && hit++; return hit; }\n",
+      }, cfg);
+      assert.equal(await forAwait.run(), 1, `for-await regex escaped char (${tag})`);
+
+      /* 6. U+2028 / U+2029 after identifier at end of concise arrow in TLA dep */
+      const lsSep = await bundleAndImport83689(dir, 'u2028Arrow', {
+        'entry.mjs': "export { main } from './dep.mjs';\n",
+        'dep.mjs': "await 0; const v = 9; export let x;\nexport function main() { x = () => v\u2028let b = 3; return [x(), x.name, b]; }\n",
+      }, cfg);
+      assert.deepEqual(lsSep.main(), [9, 'x', 3], `U+2028 after arrow body identifier (${tag})`);
+
+      /* 7. Direct eval inside default parameter initializer under bundle minify */
+      const defEval = await bundleAndImport83689(dir, 'defParamEval', {
+        'entry.mjs': "export function run(longValue = 3, opts = [eval('longValue')]) { return opts[0]; }\n",
+      }, cfg);
+      assert.equal(defEval.run(), 3, `direct eval in default param (${tag})`);
+    }
+
+    for (const minify of [false, true]) {
+      const cfg = { format: 'cjs', splitting: false, minify, external: extSpec };
+      const cjsStar = await bundleAndImport83689(dir, 'cjsLiveMultiStar', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { x, bump } from './bridge.mjs'; export function run() { const before = x; const self = bump(); return [before, x, self === undefined]; }\n",
+      }, cfg);
+      assert.deepEqual(cjsStar.run(), [1, 3, true], `CJS live binding over multiple external export * (minify=${minify})`);
+
+      const cjsExplicit = await bundleAndImport83689(dir, 'cjsLiveExplicit', {
+        ...extFiles,
+        'bridge.mjs': "export { x, bump } from './xpack.mjs';\n",
+        'entry.mjs': "import { x, bump } from './bridge.mjs'; export function run() { const before = x; const self = bump(); return [before, x, self === undefined]; }\n",
+      }, cfg);
+      assert.deepEqual(cjsExplicit.run(), [1, 3, true], `CJS live binding over explicit external re-export (minify=${minify})`);
+
+      await assert.rejects(bundleAndImport83689(dir, 'cjsSameValConflictNamed', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { version } from './bridge.mjs'; export const v = version;\n",
+      }, cfg), /SyntaxError: .*conflicting star exports for name 'version'/, `CJS same-value conflict named import (minify=${minify})`);
+
+      /* R1/R2/R3: CJS live read must not be shadowed by local params (`__ext_reexp_*` / `__esmV`), must keep `this === ns` on `ns.fn()`, keep ASI on `default`, and not eagerly invoke getters */
+      const cjsEdge = await bundleAndImport83689(dir, 'cjsLiveEdge', {
+        'gpack.cjs': "'use strict'; let reads = 0; exports.getReads = () => reads; Object.defineProperty(exports, 'val', { enumerable: true, get() { reads++; return 42; } }); exports.who = function () { return this; }; exports.tag = function () { const self = this; return function () { this.self = self; }; };\n",
+        'bridge.mjs': "export { val, getReads, who, tag, default as def } from './gpack.cjs';\n",
+        'entry.mjs': "import { val, getReads, who, tag, def } from './bridge.mjs'; import * as ns from './bridge.mjs';\n" +
+          "export const beforeReads = getReads();\n" +
+          "let hits = 0; function inc() { hits++; }\n" +
+          "export function asiCheck(__esmV = () => () => 99) { inc()\nwho(); inc()\nns.val; inc()\ndef; const inst = new tag`x`; return [hits, who() === undefined, who?.() === undefined, inst.self === undefined, typeof __esmV]; }\n" +
+          "export function shadowed(__ext_reexp_m1_0 = { val: 99 }, __ext_reexp_m0_0 = { val: 88 }) { return [val, ns.val, ns.who() === ns, ns.who \uFEFF () === ns, (ns.who // c\u2028()) === ns, __ext_reexp_m1_0.val + __ext_reexp_m0_0.val]; }\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./gpack.cjs'] });
+      assert.equal(cjsEdge.beforeReads, 0, `CJS external re-export does not eagerly read getter (minify=${minify})`);
+      assert.deepEqual(cjsEdge.asiCheck(), [3, true, true, true, 'function'], `CJS ASI boundary, __esmV shadow & detached/tagged call this (minify=${minify})`);
+      assert.deepEqual(cjsEdge.shadowed(), [42, 42, true, true, true, 187], `CJS holder collision & ns.who() this (minify=${minify})`);
+    }
+
+    /* R1/R2/R3: ESM entry re-export over multi-star: alias dedup, `__reexp_ext_0` collision, `ns.fn()` this, TLA bridge, cross-entry re-export */
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+      const esmEdge = await bundleAndImport83689(dir, 'esmMultiStarEdge', {
+        ...extFiles,
+        'bridge.mjs': "export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { y as __reexp_ext_0 } from './ypack.mjs'; import * as ns from './bridge.mjs'; export { x as a, x as b } from './bridge.mjs'; export const v = [__reexp_ext_0, ns.bump() === ns];\n",
+      }, { ...cfg, external: extSpec });
+      assert.deepEqual([esmEdge.a, esmEdge.b, esmEdge.v], [3, 3, [2, true]], `ESM multi-alias & __reexp_ext_0 collision & ns.bump() this (${tag})`);
+
+      const tlaBridge = await bundleAndImport83689(dir, 'esmMultiStarTla', {
+        ...extFiles,
+        'bridge.mjs': "await 0; export * from './xpack.mjs'; export * from './ypack.mjs';\n",
+        'entry.mjs': "import { x, bump } from './bridge.mjs'; export function run() { const before = x; bump(); return [before, x]; }\n",
+      }, { ...cfg, external: extSpec });
+      assert.deepEqual(tlaBridge.run(), [1, 3], `TLA bridge over multiple external export * (${tag})`);
+    }
+
+    /* R2/R3: Split ESM cross-entry import & named re-export of a multi-star export from another entry chunk */
+    for (const minify of [false, true]) {
+      const sub = path.join(dir, `crossEntryMultiStar-${minify}`);
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, 'package.json'), '{"type":"module"}');
+      fs.writeFileSync(path.join(sub, 'xpack.mjs'), 'export let x = 7; export const nil = null;\n');
+      fs.writeFileSync(path.join(sub, 'ypack.mjs'), 'export const y = 2;\n');
+      fs.writeFileSync(path.join(sub, 'a.mjs'), "export * from './xpack.mjs'; export * from './ypack.mjs';\n");
+      fs.writeFileSync(path.join(sub, 'b.mjs'), "export { x as z, nil } from './a.mjs';\n");
+      const res = bundle({ entries: ['a.mjs', 'b.mjs'], cwd: sub, format: 'esm', splitting: true, treeshake: true, minify, external: extSpec });
+      const outDir = path.join(sub, 'out');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'xpack.mjs'), 'export let x = 7; export const nil = null;\n');
+      fs.writeFileSync(path.join(outDir, 'ypack.mjs'), 'export const y = 2;\n');
+      for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+      const bMod = await import(pathToFileURL(path.join(outDir, 'b.js')).href);
+      assert.deepEqual([bMod.z, bMod.nil], [7, null], `cross-entry multi-star re-export value (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

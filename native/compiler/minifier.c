@@ -856,7 +856,13 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         flags |= MTF_EXPR_VALUE;
         regex_allowed = false;
       }
-      next_paren_is_ctrl = (!prev_dot && !has_esc && is_control_header_kw(src, s, tlen));
+      uint32_t prev_code = out->count;
+      while (prev_code > 0U && out->items[prev_code - 1U].kind == MT_LEGAL_COMMENT) prev_code--;
+      bool is_for_await = (next_paren_is_ctrl && !prev_dot && !has_esc && tlen == 5U &&
+                           memcmp(src + s, "await", 5U) == 0 && prev_code > 0U &&
+                           out->items[prev_code - 1U].kind == MT_IDENT &&
+                           tok_eq(src, &out->items[prev_code - 1U], "for", 3U));
+      next_paren_is_ctrl = (!prev_dot && !has_esc && is_control_header_kw(src, s, tlen)) || is_for_await;
       min_tok_t t = { s, tlen, -1, flags, MT_IDENT, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
       last_closed_paren_open = UINT32_MAX;
@@ -1973,20 +1979,22 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
 
     if (toks[i].kind != MT_IDENT || (toks[i].flags & MTF_PROP_ACCESS)) continue;
 
+    int32_t eff_scope = (tok_scope[i] >= 0) ? tok_scope[i] : cur_scope;
+
     /* Any Unicode-escaped identifier (e.g. `\u0065val`) conservatively deopts current & ancestor scopes */
     if (toks[i].flags & MTF_HAS_ESCAPE) {
-      scope_mark_deopt(sc, cur_scope);
+      scope_mark_deopt(sc, eff_scope);
       continue;
     }
 
     if (tok_eq(src, &toks[i], "eval", 4U)) {
-      scope_mark_deopt(sc, cur_scope);
+      scope_mark_deopt(sc, eff_scope);
       continue;
     }
     if (tok_eq(src, &toks[i], "with", 4U)) {
       uint32_t nw = next_code_idx(toks, n, i);
       if (nw < n && is_punct_ch(src, &toks[nw], '(')) {
-        scope_mark_deopt(sc, cur_scope);
+        scope_mark_deopt(sc, eff_scope);
       }
       continue;
     }

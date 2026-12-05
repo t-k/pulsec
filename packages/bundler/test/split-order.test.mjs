@@ -456,3 +456,79 @@ test('split order (R2): dynamic import of a CommonJS module whose wrapper moved 
     delete globalThis.__splitOrderLog;
   }
 }));
+
+test('split order (fdfb50c follow-up): re-exported CommonJS runs in order and CommonJS namespace import does not run before prior ESM', withTmpRoot(async root => {
+  const load = async (label, graph, entry, minify) => {
+    const dir = path.join(root, label);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    for (const [rel, content] of Object.entries(graph.files)) fs.writeFileSync(path.join(dir, 'src', rel), content);
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+    const res = bundle({ entries: graph.entries.map(e => `src/${e}`), cwd: dir, format: 'esm', splitting: true, treeshake: true, minify });
+    fs.mkdirSync(path.join(dir, 'out'));
+    for (const ch of res.chunks) fs.writeFileSync(path.join(dir, 'out', ch.fileName), ch.code);
+    delete globalThis.__fdfbFlag;
+    delete globalThis.__fdfbObserved;
+    globalThis.__splitOrderLog = [];
+    return import(pathToFileURL(path.join(dir, 'out', entry)).href);
+  };
+  try {
+    for (const minify of [false, true]) {
+      /* 1. Re-exported CommonJS must execute before the re-exporter's body */
+      const reexports = [
+        ['star', "export * from './x.cjs';\nexport const observed = globalThis.__fdfbFlag ?? 0;\n"],
+        ['default', "export { default as x } from './x.cjs';\nexport const observed = globalThis.__fdfbFlag ?? 0;\n"],
+        ['empty', "export {} from './x.cjs';\nexport const observed = globalThis.__fdfbFlag ?? 0;\n"],
+      ];
+      for (const [kind, aSrc] of reexports) {
+        const mod = await load(`reexp-cjs-${kind}-${minify}`, {
+          entries: ['a.mjs', 'x.cjs'],
+          files: {
+            'x.cjs': 'globalThis.__fdfbFlag = 7; exports.v = 42;\n',
+            'a.mjs': aSrc,
+          },
+        }, 'a.js', minify);
+        assert.equal(mod.observed, 7, `re-export (${kind}) runs shared CJS (minify=${minify})`);
+      }
+
+      /* Re-exporting CJS before a following ESM import keeps x -> after order */
+      const reexpOrder = await load(`reexp-cjs-order-${minify}`, {
+        entries: ['a.mjs', 'x.cjs'],
+        files: {
+          'x.cjs': `${log('x')} globalThis.__fdfbFlag = 7; exports.v = 42;\n`,
+          'after.mjs': `${log('after')} globalThis.__fdfbObserved = globalThis.__fdfbFlag ?? 0;\n`,
+          'a.mjs': "export * from './x.cjs';\nimport './after.mjs';\nexport const observed = globalThis.__fdfbObserved;\n",
+        },
+      }, 'a.js', minify);
+      assert.equal(reexpOrder.observed, 7, `re-export CJS runs before following ESM (minify=${minify})`);
+      assert.deepEqual(globalThis.__splitOrderLog, ['x', 'after'], `re-export CJS order (minify=${minify})`);
+
+      /* 2. Namespace import of shared CJS must not run before a prior ESM import */
+      const nsCjsEntry = await load(`ns-cjs-entry-${minify}`, {
+        entries: ['a.mjs', 'x.cjs'],
+        files: {
+          'x.cjs': 'globalThis.__fdfbFlag = 7; exports.v = 42;\n',
+          'prior.mjs': 'globalThis.__fdfbObserved = globalThis.__fdfbFlag ?? 0;\n',
+          'a.mjs': "import './prior.mjs';\nimport * as ns from './x.cjs';\nexport const value = ns;\nexport const observed = globalThis.__fdfbObserved;\n",
+        },
+      }, 'a.js', minify);
+      assert.equal(nsCjsEntry.observed, 0, `prior ESM runs before CJS namespace (entries=[a,x], minify=${minify})`);
+      assert.equal(nsCjsEntry.value.v, 42, `CJS namespace exports remain accessible (entries=[a,x], minify=${minify})`);
+
+      const nsEsmEntry = await load(`ns-esm-entry-${minify}`, {
+        entries: ['a.mjs', 'b.mjs'],
+        files: {
+          'x.cjs': 'globalThis.__fdfbFlag = 7; exports.v = 42;\n',
+          'prior.mjs': 'globalThis.__fdfbObserved = globalThis.__fdfbFlag ?? 0;\n',
+          'a.mjs': "import './prior.mjs';\nimport * as ns from './x.cjs';\nexport const value = ns;\nexport const observed = globalThis.__fdfbObserved;\n",
+          'b.mjs': "import x from './x.cjs';\nexport const bv = x.v;\n",
+        },
+      }, 'a.js', minify);
+      assert.equal(nsEsmEntry.observed, 0, `prior ESM runs before CJS namespace (entries=[a,b], minify=${minify})`);
+      assert.equal(nsEsmEntry.value.v, 42, `CJS namespace exports remain accessible (entries=[a,b], minify=${minify})`);
+    }
+  } finally {
+    delete globalThis.__fdfbFlag;
+    delete globalThis.__fdfbObserved;
+    delete globalThis.__splitOrderLog;
+  }
+}));
