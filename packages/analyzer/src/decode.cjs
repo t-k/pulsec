@@ -6,8 +6,8 @@ function loadPulsecAnalyzer() {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
       return require('../../../src/analyzer.cjs');
-    } catch {
-      // fall through to package resolution
+    } catch (err) {
+      if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
     }
   }
   return require('pulsec/analyzer');

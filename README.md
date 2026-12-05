@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/pulsec)](https://www.npmjs.com/package/pulsec)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Fast native TypeScript, TSX, and JavaScript compiler for Node.js, built around a **formally verified F\* / Pulse core parser** extracted to zero-dependency C11 via KaRaMeL.
+Fast native TypeScript, TSX, and JavaScript compiler for Node.js, with a handwritten C11/SIMD fast path checked by V8 and a fallback parser written in F\*/Pulse (proved memory-safe and terminating, extracted to C11 via KaRaMeL).
 
 ## Install
 
@@ -14,7 +14,7 @@ Fast native TypeScript, TSX, and JavaScript compiler for Node.js, built around a
 npm install pulsec
 ```
 
-`pulsec` installs prebuilt native addons for these systems, with no compiler and no install script needed:
+`pulsec` installs prebuilt native addons for these systems, with no C/C++ compiler needed when a matching platform package is installed (an `install` script runs only as a fallback when no prebuilt package matches or `PULSEC_BUILD_FROM_SOURCE=1` is set):
 
 | System | Package |
 | --- | --- |
@@ -163,7 +163,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes across all packages.
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
-- **Layered formal verification & explicit TCB**: Core parser memory safety, bounds-safe scanning, and termination are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; an unpatched F\*/Pulse **Translation Validator** (`verifyErasure` / `compile(..., { certify: true })`) certifies emitted outputs against a byte-level erasure spec; handwritten C buffer/UTF-8/VLQ/enum primitives (`fast-strip.c`, `lowering.c`, `dts.c`, `source-map.h`) are verified with CBMC; NEON/SSE2 SIMD kernels (`tmt_simd_scan.h`) are equivalence-proved against scalar specs in Z3; batch concurrency and release ordering are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
+- **Layered formal verification & explicit TCB**: Fallback parser memory safety, bounds-safe scanning, and termination (not functional parsing correctness) are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; production builds patch 13 functions of the extracted parser with handwritten SIMD/memcmp fast paths outside the proof. An unpatched F\*/Pulse **Translation Validator** (`verifyErasure` / `compile(..., { certify: true })`) can certify, on request, emitted outputs for a small subset (ASCII `export const` declarations with primitive type annotations); everything else reports `unsupported`. A few buffer-growth, UTF-8, VLQ, and enum-arithmetic helper functions inside `fast-strip.c`, `lowering.c`, `dts.c`, and `source-map.h` are bounded-model-checked with CBMC on 4–64 byte inputs (the transformation logic itself is not); five of the SIMD kernels in `tmt_simd_scan.h` are equivalence-proved against scalar specs on a hand-transcribed bit-vector model in Z3; batch concurrency and release ordering protocols are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
 - **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `isolatedDeclarations` `.d.ts` emission.
 
 ## Requirements

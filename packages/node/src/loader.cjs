@@ -13,8 +13,8 @@ function loadPulsec() {
       const resolved = require.resolve('../../../src/compiler.cjs');
       pulsecDir = path.dirname(resolved);
       return require(resolved);
-    } catch {
-      // fall through to package resolution
+    } catch (err) {
+      if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
     }
   }
   const resolved = require.resolve('pulsec');

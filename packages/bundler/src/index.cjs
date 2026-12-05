@@ -8,8 +8,8 @@ function loadNativeBundler() {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
       return require('../../../src/bundler.cjs');
-    } catch {
-      // fall through
+    } catch (err) {
+      if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
     }
   }
   return require('pulsec/bundler');

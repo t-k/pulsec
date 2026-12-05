@@ -296,6 +296,7 @@ function lowerJsxToAutomatic(source) {
     if (source[afterFirst] === ':') return true;
     if (source[j] === '.') return true;
     const afterName = afterFirst;
+    if (afterName >= n) return false;
     const ch = source[afterName];
     if (ch === '>' || ch === '/') return true;
     // Generic arrow `<T, ...>` or `<T extends ...>` or `<T = ...>` is NOT JSX

@@ -1,19 +1,25 @@
 #!/usr/bin/env node
 /**
- * Idempotently publishes the `@pulsec/*` workspace packages to npm in dependency order:
+ * Idempotently publishes the 7 `@pulsec/*` workspace packages to npm in dependency order:
  *   1. @pulsec/vite
  *   2. @pulsec/vitest (depends on @pulsec/vite)
  *   3. @pulsec/node
  *   4. @pulsec/dts
+ *   5. @pulsec/analyzer
+ *   6. @pulsec/minifier
+ *   7. @pulsec/bundler (depends on @pulsec/analyzer and @pulsec/minifier)
  *
- * Skips any package whose exact `<name>@<version>` is already present on the npm registry,
+ * Skips any package whose exact `<name>@<version>` is already present on the npm registry
+ * with matching `dist.integrity` (failing if the published tarball differs),
  * making reruns safe under GitHub Actions Trusted Publisher (OIDC) or token-based initial publishes.
  *
  * Usage:
  *   node scripts/publish-packages.mjs [--provenance] [--dry-run]
  */
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,9 +39,9 @@ const PACKAGES = [
   'packages/bundler',
 ];
 
-function isAlreadyPublished(name, version) {
+function publishedIntegrity(name, version) {
   const spec = `${name}@${version}`;
-  const res = spawnSync(npmBin, ['view', spec, 'version', '--json'], {
+  const res = spawnSync(npmBin, ['view', spec, 'dist.integrity', '--json'], {
     encoding: 'utf8',
     shell: process.platform === 'win32',
   });
@@ -43,13 +49,41 @@ function isAlreadyPublished(name, version) {
   if (res.status !== 0) {
     try {
       const parsed = JSON.parse(text);
-      if (parsed?.error?.code === 'E404') return false;
+      if (parsed?.error?.code === 'E404') return null;
     } catch {
       // fall through
     }
     throw new Error(`npm view ${spec} failed (exit ${res.status}): ${res.stderr || text}`);
   }
-  return text.length > 0;
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return typeof parsed === 'string' ? parsed : null;
+  } catch {
+    return text;
+  }
+}
+
+function localTarballIntegrity(pkgDir) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-pack-'));
+  try {
+    const res = spawnSync(npmBin, ['pack', '--pack-destination', tmpDir, '--json'], {
+      cwd: pkgDir,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    if (res.status !== 0) {
+      throw new Error(`npm pack failed in ${pkgDir}: ${res.stderr || res.stdout}`);
+    }
+    const files = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tgz'));
+    if (files.length !== 1) {
+      throw new Error(`Expected 1 tarball from npm pack in ${pkgDir}, got ${files.length}`);
+    }
+    const bytes = fs.readFileSync(path.join(tmpDir, files[0]));
+    return 'sha512-' + crypto.createHash('sha512').update(bytes).digest('base64');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 for (const rel of PACKAGES) {
@@ -62,8 +96,16 @@ for (const rel of PACKAGES) {
   if (!fs.existsSync(path.join(pkgDir, 'LICENSE'))) {
     throw new Error(`Missing LICENSE in ${rel}`);
   }
-  if (isAlreadyPublished(name, version)) {
-    console.log(`[publish-packages] skip ${name}@${version} (already on npm)`);
+  const existingIntegrity = publishedIntegrity(name, version);
+  if (existingIntegrity !== null) {
+    const expectedIntegrity = localTarballIntegrity(pkgDir);
+    if (existingIntegrity !== expectedIntegrity) {
+      throw new Error(
+        `[publish-packages] integrity mismatch for already-published ${name}@${version}: ` +
+        `registry=${existingIntegrity}, local=${expectedIntegrity}`
+      );
+    }
+    console.log(`[publish-packages] skip ${name}@${version} (already on npm with matching integrity)`);
     continue;
   }
   const args = ['publish', '--access', 'public'];

@@ -19,6 +19,12 @@ export type CompileModule = 'preserve' | 'esm' | 'cjs';
 
 export type CompileJsx = 'automatic' | 'classic' | 'preserve';
 
+/**
+ * Compilation route identifier.
+ * Note: `'pulse'` covers both the default handwritten C fast path (`fast-strip.c`) and the
+ * KaRaMeL-extracted F*\/Pulse fallback parser; pass `{ details: true }` and inspect
+ * `result.details.engine` (`'native-fast-strip'` vs `'native-pulse'`) to distinguish them.
+ */
 export type CompileBackend =
   | 'pulse'
   | 'javascript'

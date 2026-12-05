@@ -659,9 +659,12 @@ function validJavaScriptTsModule(addon, source, text, file, format, directive = 
       // 2. Pure-JS module that passes Node's stripTypeScriptTypes verbatim (identity output) while
       //    avoiding all SWC/TS 6.0.3 syntax divergences checked above (hasEscapedKeyword already ran).
       const stripped = strip(text, file);
-      if (stripped.code === text && verifyRuntimeExports(stripped, file, addon, source).code !== null) {
+      if (stripped.code === text &&
+          !/\bexport\s+as\s+namespace\b/.test(text) &&
+          verifyRuntimeExports(stripped, file, addon, source).code !== null) {
         code = text;
       } else if (stripped.code === null && stripped.diagnostics[0]?.message &&
+          !/\bexport\s+as\s+namespace\b/.test(text) &&
           require('./compiler-ts-lower.cjs').validPureJsWithSwcRelaxations(text, stripped.diagnostics[0].message) &&
           verifyRuntimeExports({ backend: 'javascript', code: text, sourceMap: null, diagnostics: [] }, file, addon, source).code !== null) {
         code = text;
@@ -810,6 +813,14 @@ function stripUncached(source, file) {
           }]);
         }
       }
+    }
+    if (/\bexport\s+as\s+namespace\b/.test(code) ||
+        (source.includes(':') && (source.includes('type') || source.includes('interface') || source.includes('declare')) &&
+         /(?:^|[;{}])\s*[A-Za-z_$][\w$]*\s*:\s*(?:$|[\r\n\s]*(?:[})]|export\b|import\b))/.test(code))) {
+      return fail('node-strip', [{
+        file, code: 'ERR_INVALID_TYPESCRIPT_SYNTAX', severity: 'error',
+        message: 'Type erasure produced invalid JavaScript syntax', start: 0, end: 0,
+      }]);
     }
     return { backend: 'node-strip', code, sourceMap: null, diagnostics: [] };
   } catch (error) {

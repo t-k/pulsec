@@ -115,6 +115,7 @@ export function generateBundlerCase(seed) {
   const files = {
     'package.json': JSON.stringify({ type: 'module' }),
     'src/trace.mjs': `export const log = [];\nexport function record(tag) { log.push(tag); return log.length; }\n`,
+    'src/cjs_dep.cjs': `exports.cjsVal = ${randInt(rng, 10, 50)};\n`,
   };
 
   const collidingNames = ['val', 'count', 'compute', 'state', 'item'];
@@ -161,11 +162,24 @@ export function generateBundlerCase(seed) {
     }
 
     const parts = [`val`];
+    if (rng() < 0.4) {
+      lines.push(`import { cjsVal } from './cjs_dep.cjs'`);
+      lines.push(`function shadow_${i}() { let tmp = 1, cjsVal = 2; const fn = (cjsVal) => { cjsVal = 4; return cjsVal; }; const { cjsVal: picked } = { cjsVal: 7 }; return tmp + cjsVal + fn(0) + picked; }`);
+      parts.push(`(cjsVal + shadow_${i}())`);
+    }
+    if (rng() < 0.35) {
+      lines.push(`const noSemi_${i} = ${initVal}`);
+      lines.push(`(function() { record('iife:m${i}:' + noSemi_${i}); })()`);
+    }
     for (let dIdx = 0; dIdx < deps.length; dIdx++) {
       const d = deps[dIdx];
       if (useNamespace && dIdx === 0) {
         parts.push(`(ns_${d}.bump(1) + ns_${d}.val + Object.keys(ns_${d}).length)`);
       } else {
+        if (rng() < 0.4) {
+          lines.push(`function hoistShadow_${i}_${d}() { const r = val_${d}(); function val_${d}() { return ${d + 5}; } return r; }`);
+          parts.push(`hoistShadow_${i}_${d}()`);
+        }
         parts.push(`(bump_${d}(2) + val_${d} + (typeof def_${d} === 'function' ? def_${d}(3).val : def_${d}))`);
       }
     }
@@ -418,7 +432,7 @@ export function generateMinifierCase(seed) {
 
   const count = randInt(rng, 4, 10);
   for (let i = 0; i < count; i++) {
-    const kind = randInt(rng, 0, 8);
+    const kind = randInt(rng, 0, 11);
     if (kind === 0) {
       const cond = rng() < 0.5 ? 'false' : 'true';
       stmts.push(`if (${cond}) { var h_${i} = tick('br_${i}', ${i}); } else { tick('el_${i}', ${i}); }`);
@@ -436,7 +450,13 @@ export function generateMinifierCase(seed) {
     } else if (kind === 5) {
       stmts.push(`try { if (${rng() < 0.5 ? 'true' : 'false'}) throw new TypeError('e${i}'); trace.push(['ok_${i}', undefined]); } catch (err) { trace.push([err.name, err.message]); } finally { trace.push(['fin_${i}', typeof neverDeclared_${i}]); }`);
     } else if (kind === 6) {
-      stmts.push(`outer_${i}: for (let k = 0; k < 3; k++) { switch (k) { case 1: continue outer_${i}; default: trace.push(['sw_${i}', k]); } }`);
+      stmts.push(`outer_${i}: for (let k = 0; k < 3; k++) { switch (k) { case 1: { tick('cb_${i}', k); continue outer_${i}; } default: trace.push(['sw_${i}', k]); } }`);
+    } else if (kind === 9) {
+      stmts.push(`function sw_${i}(v) { let r = 0; let n = 2; while (n--); tick('w_${i}', n)\nr = r + v; return r; } trace.push(['sw9_${i}', sw_${i}(${i + 1})]);`);
+    } else if (kind === 10) {
+      stmts.push(`function lbl_${i}(a, b) { let out = 0; if (a) { out: if (b) out = 1; } else out = 2; out: for (let k = 0; k < 2; k++) { out += 1; break out; } return out; } trace.push(['l10_${i}', lbl_${i}(true, false), lbl_${i}(false, true)]);`);
+    } else if (kind === 11) {
+      stmts.push(`function obj_${i}(alpha, beta) { return { ...{ alpha, beta }, t: \`\${{ true: 1 }.true}\` }; } trace.push(['o11_${i}', obj_${i}(${i}, ${i + 2})]);`);
     } else if (kind === 7) {
       stmts.push(`const ok_${i} = true && !false && (undefined === void 0) && (/ab+c/.test('abbc')) && (10 / 2 === 5); trace.push(['b_${i}', ok_${i}]);`);
     } else {

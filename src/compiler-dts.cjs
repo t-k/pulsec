@@ -77,11 +77,27 @@ function fallbackTypeScript(source, file) {
       }],
     };
   }
-  const out = ts.transpileDeclaration(source, {
-    fileName: file,
-    reportDiagnostics: true,
-    compilerOptions: { isolatedDeclarations: true, declaration: true },
-  });
+  let out;
+  try {
+    out = ts.transpileDeclaration(source, {
+      fileName: file,
+      reportDiagnostics: true,
+      compilerOptions: { isolatedDeclarations: true, declaration: true },
+    });
+  } catch (err) {
+    return {
+      backend: 'typescript',
+      code: null,
+      diagnostics: [{
+        file,
+        code: 'TYPESCRIPT_FAILURE',
+        severity: 'error',
+        message: err && err.message ? String(err.message) : String(err),
+        start: 0,
+        end: 0,
+      }],
+    };
+  }
   const diagnostics = (out.diagnostics || []).map(d => ({
     file,
     code: `TS${d.code}`,

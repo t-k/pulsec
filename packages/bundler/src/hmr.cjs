@@ -493,6 +493,30 @@ function encodeWsTextFrame(text) {
   return Buffer.concat([header, payload]);
 }
 
+function isAllowedLocalHost(hostHeader, allowedHosts) {
+  if (!hostHeader) return true;
+  const raw = String(hostHeader).trim().toLowerCase();
+  if (!raw) return true;
+  let hostname;
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    if (end < 0) return false;
+    hostname = raw.slice(0, end + 1);
+  } else {
+    const colon = raw.indexOf(':');
+    hostname = colon >= 0 ? raw.slice(0, colon) : raw;
+  }
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]') {
+    return true;
+  }
+  if (Array.isArray(allowedHosts)) {
+    for (const h of allowedHosts) {
+      if (typeof h === 'string' && h.toLowerCase() === hostname) return true;
+    }
+  }
+  return false;
+}
+
 function isAllowedLocalOrigin(origin) {
   if (!origin) return true; /* Non-browser clients without Origin header */
   try {
@@ -525,6 +549,11 @@ function createDevServer(options = {}, bundleFn) {
   syncChunks(initial);
 
   const server = http.createServer((req, res) => {
+    if (!isAllowedLocalHost(req.headers.host, options.allowedHosts)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
     const urlPath = (req.url || '/').split('?')[0];
     const key = urlPath === '/' ? 'bundle.js' : urlPath.replace(/^\/+/, '');
     if (latestChunks.has(key)) {
@@ -540,7 +569,7 @@ function createDevServer(options = {}, bundleFn) {
     const reqPath = (req.url || '/').split('?')[0];
     const origin = req.headers.origin;
     const key = req.headers['sec-websocket-key'];
-    if (!key || !isAllowedLocalOrigin(origin) || (reqPath !== '/' && reqPath !== '/__pulsec_hmr')) {
+    if (!key || !isAllowedLocalHost(req.headers.host, options.allowedHosts) || !isAllowedLocalOrigin(origin) || (reqPath !== '/' && reqPath !== '/__pulsec_hmr')) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;

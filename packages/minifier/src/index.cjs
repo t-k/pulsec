@@ -6,8 +6,8 @@ function loadNative() {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
     try {
       return require('../../../src/minifier.cjs');
-    } catch {
-      // fall through
+    } catch (err) {
+      if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
     }
   }
   return require('pulsec/minifier');

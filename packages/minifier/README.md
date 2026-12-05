@@ -16,7 +16,7 @@ npm install @pulsec/minifier
 - **Native C11 + SIMD Speed**: Zero-copy `Buffer` / `Uint8Array` and `string` input, leading `oxc-minify` and `esbuild` in CI benchmarks on both Linux x64 and macOS ARM64.
 - **Competitive Compressed Size**: Whitespace/comment stripping, `true`/`false`/`undefined` shortening, numeric normalization, consecutive declaration merging, single-statement brace stripping, dead branch elimination (`if (false)` / `else if (false)`), single-use `const x = expr; return x` inlining, and compound assignment folding — matching esbuild and oxc-minify gzip/Brotli sizes.
 - **Scope-Aware Safety**: Respects lexical scopes, `eval`/`with` deoptimization, hoisted `var` declarations, ASI boundaries, shorthand property expansion, and `delete undefined`.
-- **Formal Verification**: Output buffer growth and bounds verified with CBMC and C with PAL (F\*/Pulse).
+- **Formal Verification**: Output buffer capacity calculation (`min_next_buf_cap`) is proved overflow-free in C with PAL, and `tmt_min_buf_reserve`/`tmt_min_buf_append` are bounded-model-checked with CBMC on 4-byte inputs (the minification passes themselves are tested differentially rather than formally proved).
 
 ## Programmatic API
 

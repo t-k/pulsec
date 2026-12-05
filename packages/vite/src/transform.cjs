@@ -5,8 +5,8 @@ function loadPulsec() {
   if (!__dirname.includes(`${nodePath.sep}node_modules${nodePath.sep}`)) {
     try {
       return require('../../../src/compiler.cjs');
-    } catch {
-      // fall through to package resolution
+    } catch (err) {
+      if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
     }
   }
   return require('pulsec');

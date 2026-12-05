@@ -895,6 +895,8 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
       const napi_status created = flags & emit_mapped ? create_mapped_result(env, source, size, code, size, NULL, input_ascii, &result) :
         input_ascii ? napi_create_string_latin1(env, code, size, &result) : create_source_string(env, code, size, &result);
       free(planned);
+      if (state && runs.items) { state->runs_buf = runs.items; state->runs_cap = runs.capacity; runs.items = NULL; }
+      else { free(runs.items); runs.items = NULL; }
       NAPI(created);
       return result;
     }
@@ -920,6 +922,8 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
         if (fs_out && tmt_valid_module_source_latin1(fs_out, fs_len)) {
           if ((flags & emit_mapped) && fs_len < size) {
             napi_value text_val, map_val;
+            if (state && runs.items) { state->runs_buf = runs.items; state->runs_cap = runs.capacity; runs.items = NULL; }
+            else { free(runs.items); runs.items = NULL; }
             NAPI(napi_create_string_latin1(env, fs_out, fs_len, &text_val));
             NAPI(napi_create_string_latin1(env, "", 0, &map_val));
             NAPI(napi_create_array_with_length(env, 2, &result));
@@ -931,11 +935,14 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
           length = fs_len;
           output_owned = false;
           if ((flags & emit_mapped) && fs_len != size) {
-            runs.items = malloc(sizeof(tmt_run));
+            if (!runs.items || runs.capacity < 1) {
+              free(runs.items);
+              runs.items = malloc(sizeof(tmt_run));
+              runs.capacity = runs.items ? 1 : 0;
+            }
             if (runs.items) {
               runs.items[0] = (tmt_run){ .out = 0, .src = 0, .length = width };
               runs.count = 1;
-              runs.capacity = 1;
             }
           }
           goto publish;
@@ -957,6 +964,8 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
       const napi_status created = flags & emit_mapped
         ? create_mapped_result(env, source, size, (const char *)source, size, NULL, true, &result)
         : napi_create_string_latin1(env, (const char *)source, size, &result);
+      if (state && runs.items) { state->runs_buf = runs.items; state->runs_cap = runs.capacity; runs.items = NULL; }
+      else { free(runs.items); runs.items = NULL; }
       NAPI(created);
       return result;
     }

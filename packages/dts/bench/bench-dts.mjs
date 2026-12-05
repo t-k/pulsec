@@ -94,7 +94,7 @@ try {
     ts = require('typescript');
   } catch {
     try {
-      ts = require('/Users/tk/work/pulsec/node_modules/typescript');
+      ts = require('../../../node_modules/typescript');
     } catch {
       ts = null;
     }

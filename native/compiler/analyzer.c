@@ -323,6 +323,9 @@ typedef struct {
   bool has_top_import;
   bool in_type_stmt;
   bool in_export_var;
+  bool in_top_var;
+  bool stmt_start_ident;
+  uint32_t ternary_depth;
   bool type_wait_rhs;
   uint32_t export_var_kind;
   uint32_t export_var_flags;
@@ -2385,6 +2388,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Template literals */
     if (b == '`') {
+      if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
+        ctx.has_non_facade = true;
+        ctx.has_side_effect = true;
+      }
+      ctx.stmt_start_ident = false;
       ctx.pos++;
       if (an_scan_template_chunk(&ctx, NULL)) {
         ctx.prev_tok = PREV_OTHER;
@@ -2396,6 +2404,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Braces */
     if (b == '{') {
+      if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
+        ctx.has_non_facade = true;
+        ctx.has_side_effect = true;
+      }
+      ctx.stmt_start_ident = false;
       ctx.brace_depth++;
       if (ctx.in_class_decl && ctx.class_body_depth == 0 &&
           ctx.nested_class_in_extends == 0 &&
@@ -2404,7 +2417,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.bracket_depth == ctx.class_decl_bracket_depth) {
         ctx.class_body_depth = ctx.brace_depth;
         ctx.in_class_decl = false;
-      } else if (ctx.in_export_var && ctx.pending_deferred_body && ctx.deferred_body_depth == 0 &&
+      } else if ((ctx.in_export_var || ctx.in_top_var) && ctx.pending_deferred_body && ctx.deferred_body_depth == 0 &&
                  ctx.paren_depth == ctx.pending_deferred_paren_depth) {
         ctx.deferred_body_depth = ctx.brace_depth;
         ctx.pending_deferred_body = false;
@@ -2452,10 +2465,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Punctuation */
     if (b == ';') {
       ctx.pos++;
+      ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0) {
         ctx.in_type_stmt = false;
         ctx.type_wait_rhs = false;
         ctx.in_export_var = false;
+        ctx.in_top_var = false;
+        ctx.ternary_depth = 0;
         ctx.pending_deferred_body = false;
         ctx.deferred_body_depth = 0;
         ctx.deferred_arrow_expr = false;
@@ -2465,39 +2481,52 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == ',') {
       ctx.pos++;
+      ctx.stmt_start_ident = false;
       if (ctx.deferred_arrow_expr &&
           ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
           ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
           ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
         ctx.deferred_arrow_expr = false;
       }
-      if (ctx.in_export_var && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
+      if ((ctx.in_export_var || ctx.in_top_var) && ctx.brace_depth == 0 && ctx.paren_depth == 0 && ctx.bracket_depth == 0) {
         ctx.pending_deferred_body = false;
         ctx.deferred_body_depth = 0;
         ctx.deferred_arrow_expr = false;
-        an_skip_ws_and_comments(&ctx);
-        an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
-        ctx.prev_tok = PREV_EXPR_END;
-        continue;
+        if (ctx.in_export_var) {
+          an_skip_ws_and_comments(&ctx);
+          an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
+          ctx.prev_tok = PREV_EXPR_END;
+          continue;
+        }
       }
       ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == ':') {
       ctx.pos++;
+      bool was_label = ctx.stmt_start_ident;
+      ctx.stmt_start_ident = false;
       if (ctx.deferred_arrow_expr &&
           ctx.brace_depth == ctx.deferred_arrow_brace_depth &&
           ctx.paren_depth == ctx.deferred_arrow_paren_depth &&
           ctx.bracket_depth == ctx.deferred_arrow_bracket_depth) {
         ctx.deferred_arrow_expr = false;
       }
-      /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
-      ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
+      if (ctx.ternary_depth > 0) {
+        ctx.ternary_depth--;
+        ctx.prev_tok = PREV_OTHER;
+      } else if (was_label) {
+        ctx.prev_tok = PREV_STMT_START;
+      } else {
+        /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
+        ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
+      }
       continue;
     }
     if (b == '=' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '>') {
       ctx.pos += 2U;
-      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+      ctx.stmt_start_ident = false;
+      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
         uint32_t save_p = ctx.pos;
         an_skip_ws_and_comments(&ctx);
         if (ctx.pos < len && src[ctx.pos] == '{') {
@@ -2515,13 +2544,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '=' || b == '|' || b == '&') {
+      ctx.stmt_start_ident = false;
       if (ctx.in_type_stmt) ctx.type_wait_rhs = true;
       ctx.pos++;
       ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == '.') {
-      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+      ctx.stmt_start_ident = false;
+      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos++;
@@ -2529,6 +2560,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '@') {
+      ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0 || (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth)) {
         ctx.has_side_effect = true;
       }
@@ -2537,8 +2569,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '(') {
-      if ((ctx.in_class_decl || (ctx.in_export_var && !an_in_deferred_export_init(&ctx))) && ctx.prev_tok == PREV_EXPR_END) {
-        /* Function call inside exported var initializer or class extends clause. */
+      ctx.stmt_start_ident = false;
+      if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
+        ctx.has_non_facade = true;
+        ctx.has_side_effect = true;
+      } else if ((ctx.in_class_decl || ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx))) && ctx.prev_tok == PREV_EXPR_END) {
+        /* Function call inside top-level var initializer or class extends clause. */
         ctx.has_side_effect = true;
       }
       ctx.paren_depth++;
@@ -2562,7 +2598,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '[') {
-      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx) && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
+      ctx.stmt_start_ident = false;
+      if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
+        ctx.has_non_facade = true;
+        ctx.has_side_effect = true;
+      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx) && (ctx.brace_depth > 0 || ctx.prev_tok == PREV_EXPR_END)) {
         ctx.has_unknown_effect = true;
       } else if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
         ctx.has_unknown_effect = true;
@@ -2573,6 +2613,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == ']') {
+      ctx.stmt_start_ident = false;
       if (ctx.bracket_depth > 0) ctx.bracket_depth--;
       if (ctx.deferred_arrow_expr && ctx.bracket_depth < ctx.deferred_arrow_bracket_depth) {
         ctx.deferred_arrow_expr = false;
@@ -2582,7 +2623,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '?' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '.') {
-      if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+      ctx.stmt_start_ident = false;
+      if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos += 2U;
@@ -2714,7 +2756,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.type_wait_rhs = false;
       if (ctx.in_class_decl && id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
         ctx.nested_class_in_extends++;
-      } else if (ctx.in_export_var && !an_in_deferred_export_init(&ctx)) {
+      } else if ((ctx.in_export_var || ctx.in_top_var) && !an_in_deferred_export_init(&ctx)) {
         if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
           ctx.has_side_effect = true;
         } else if (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) {
@@ -2728,6 +2770,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.nested_class_in_extends = 0;
         }
       }
+      ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         /* Top-level non-import/export statement: check if pure declaration or side effect */
         bool is_type_decl =
@@ -2745,16 +2788,25 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             ctx.class_decl_bracket_depth = ctx.bracket_depth;
             ctx.nested_class_in_extends = 0;
           }
-          bool is_pure_decl =
-            (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
-            (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) ||
+          bool is_var_decl =
             (id_len == 5U && memcmp(src + id_s, "const", 5U) == 0) ||
             (id_len == 3U && memcmp(src + id_s, "let", 3U) == 0) ||
-            (id_len == 3U && memcmp(src + id_s, "var", 3U) == 0) ||
+            (id_len == 3U && memcmp(src + id_s, "var", 3U) == 0);
+          if (is_var_decl) {
+            ctx.in_top_var = true;
+            ctx.pending_deferred_body = false;
+            ctx.deferred_body_depth = 0;
+            ctx.deferred_arrow_expr = false;
+          }
+          bool is_pure_decl =
+            is_var_decl ||
+            (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
+            (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) ||
             (id_len == 5U && memcmp(src + id_s, "async", 5U) == 0) ||
             (id_len == 4U && memcmp(src + id_s, "enum", 4U) == 0) ||
             (id_len == 8U && memcmp(src + id_s, "abstract", 8U) == 0);
           if (!is_pure_decl) {
+            ctx.stmt_start_ident = true;
             ctx.has_side_effect = true;
           }
         }
@@ -2797,12 +2849,46 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       }
       bool in_jsx_children = (ctx.jsx_depth > an_current_jsx_base(&ctx));
       if ((in_jsx_children || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_is_id_start_at(src, ctx.pos + 1U, len))) {
-        ctx.pos++;
-        an_scan_jsx_open_tag(&ctx);
-        continue;
+        bool is_ts_generic = false;
+        if (!in_jsx_children && nb != '>') {
+          uint32_t save_p = ctx.pos;
+          ctx.pos++;
+          uint32_t ts_id_s = 0, ts_id_l = 0;
+          if (an_scan_ident(&ctx, &ts_id_s, &ts_id_l)) {
+            an_skip_ws_and_comments(&ctx);
+            if (ctx.pos < len) {
+              uint8_t la = src[ctx.pos];
+              if (la == ',' || la == '=' || an_match_kw(&ctx, ctx.pos, "extends", 7U)) {
+                is_ts_generic = true;
+              }
+            }
+          }
+          ctx.pos = save_p;
+        }
+        if (!is_ts_generic) {
+          ctx.stmt_start_ident = false;
+          ctx.pos++;
+          an_scan_jsx_open_tag(&ctx);
+          continue;
+        }
       }
     }
 
+    if (b == '?' && !(ctx.pos + 1U < len && src[ctx.pos + 1U] == '?')) {
+      uint32_t save_p = ctx.pos;
+      ctx.pos++;
+      an_skip_ws_and_comments(&ctx);
+      if (ctx.pos < len && src[ctx.pos] != ':' && src[ctx.pos] != ',' && src[ctx.pos] != ')') {
+        ctx.ternary_depth++;
+      }
+      ctx.pos = save_p;
+    }
+    if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START &&
+        (b == '!' || b == '~' || b == '+' || b == '-')) {
+      ctx.has_non_facade = true;
+      ctx.has_side_effect = true;
+    }
+    ctx.stmt_start_ident = false;
     if (b >= 0x80U) ctx.non_ascii = true;
     ctx.pos++;
     ctx.prev_tok = PREV_OTHER;

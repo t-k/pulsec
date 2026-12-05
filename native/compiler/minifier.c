@@ -246,7 +246,11 @@ static inline uint32_t scan_string_end(const uint8_t *src, uint32_t len, uint32_
     uint8_t c = src[pos];
     if (c == quote) return pos + 1U;
     if (c == '\\') {
-      pos += (pos + 1U < len) ? 2U : 1U;
+      if (pos + 2U < len && src[pos + 1U] == '\r' && src[pos + 2U] == '\n') {
+        pos += 3U;
+      } else {
+        pos += (pos + 1U < len) ? 2U : 1U;
+      }
       continue;
     }
     if (c == '\n' || c == '\r') return pos;
@@ -486,7 +490,11 @@ static uint32_t scan_regex_end(const uint8_t *src, uint32_t len, uint32_t pos) {
   while (pos < len) {
     uint8_t c = src[pos];
     if (c == '\\') {
-      pos += (pos + 1U < len) ? 2U : 1U;
+      if (pos + 2U < len && src[pos + 1U] == '\r' && src[pos + 2U] == '\n') {
+        pos += 3U;
+      } else {
+        pos += (pos + 1U < len) ? 2U : 1U;
+      }
       continue;
     }
     if (c == '[') {
@@ -669,10 +677,16 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
   uint32_t pi = last_code_tok(out);
   if (pi == UINT32_MAX) return false;
   const min_tok_t *prev = &out->items[pi];
+  if (prev->kind == MT_TEMPLATE && prev->len >= 2U &&
+      src[prev->start + prev->len - 2U] == '$' && src[prev->start + prev->len - 1U] == '{') {
+    return true;
+  }
   if (prev->kind == MT_PUNCT) {
+    if (prev->len == 3U && src[prev->start] == '.' && src[prev->start + 1U] == '.' && src[prev->start + 2U] == '.') return true;
     if (prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>') return false;
     uint8_t pc = src[prev->start];
-    if (pc == '(' || pc == '[' || pc == ',' || pc == ':' || pc == '=' || pc == '?' ||
+    if (pc == ':') return (prev->flags & MTF_NO_STMT_START) != 0U;
+    if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' ||
         pc == '+' || pc == '-' || pc == '&' || pc == '|' || pc == '!' || pc == '~') {
       return true;
     }
@@ -2655,6 +2669,16 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     if (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) continue;
     if (toks[i].sym_id >= 0) continue;
 
+    /* Label target after `break` / `continue` (without newline) */
+    if (!(toks[i].flags & MTF_HAD_NL)) {
+      uint32_t pi_brk = prev_code_idx(toks, i);
+      if (pi_brk != UINT32_MAX && toks[pi_brk].kind == MT_IDENT &&
+          !(toks[pi_brk].flags & MTF_PROP_ACCESS) &&
+          (tok_eq(src, &toks[pi_brk], "break", 5U) || tok_eq(src, &toks[pi_brk], "continue", 8U))) {
+        continue;
+      }
+    }
+
     /* Label `foo:` check */
     uint32_t ni = next_code_idx(toks, n, i);
     if (ni < n && is_punct_ch(src, &toks[ni], ':')) {
@@ -2916,7 +2940,8 @@ static inline bool needs_space_between(uint8_t prev_ch, uint8_t next_ch,
 
 static bool prev_requires_statement(const uint8_t *src, const min_tok_t *toks, uint32_t pi) {
   if (pi == UINT32_MAX) return false;
-  if (is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ':')) return true;
+  if (is_punct_ch(src, &toks[pi], ')')) return (toks[pi].flags & MTF_EXPR_VALUE) == 0U;
+  if (is_punct_ch(src, &toks[pi], ':')) return (toks[pi].flags & MTF_NO_STMT_START) == 0U;
   if (toks[pi].kind == MT_IDENT &&
       (tok_eq(src, &toks[pi], "else", 4U) || tok_eq(src, &toks[pi], "do", 2U))) {
     return true;
@@ -2929,8 +2954,10 @@ static bool is_single_stmt_unbraceable(const uint8_t *src, const min_tok_t *toks
   uint32_t first = open_brace + 1U;
   while (first < close_brace && (toks[first].flags & MTF_SKIP)) first++;
   if (first >= close_brace) return false;
-  /* Disallow lexical/function/class declarations, nested if (dangling else), or blocks */
+  /* Disallow lexical/function/class declarations, nested if (dangling else), labels, or blocks */
   if (toks[first].kind == MT_IDENT) {
+    uint32_t nf = next_code_idx(toks, close_brace, first);
+    if (nf < close_brace && is_punct_ch(src, &toks[nf], ':')) return false;
     if (tok_eq(src, &toks[first], "let", 3U) || tok_eq(src, &toks[first], "const", 5U) ||
         tok_eq(src, &toks[first], "class", 5U) || tok_eq(src, &toks[first], "function", 8U) ||
         tok_eq(src, &toks[first], "async", 5U) || tok_eq(src, &toks[first], "if", 2U) ||
@@ -3036,11 +3063,40 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
 
   /* Safe dead-branch elimination for `if (false) { ... }` and single-stmt brace stripping */
   if (do_syntax) {
+    uint8_t cls_brace_stk[64];
+    uint32_t cls_bd = 0;
+    uint32_t cls_pd = 0;
+    bool cls_pending = false;
+    uint32_t cls_pending_pd = 0;
     for (uint32_t i = 0; i + 4U < n; i++) {
-      if (toks[i].kind != MT_IDENT || (toks[i].flags & (MTF_SKIP | MTF_PROP_ACCESS))) continue;
+      if (toks[i].flags & MTF_SKIP) continue;
+      if (toks[i].kind == MT_PUNCT) {
+        if (is_punct_ch(src, &toks[i], '(')) { cls_pd++; continue; }
+        if (is_punct_ch(src, &toks[i], ')')) { if (cls_pd > 0) cls_pd--; continue; }
+        if (is_punct_ch(src, &toks[i], '{')) {
+          bool is_cls_b = cls_pending && (cls_pd == cls_pending_pd);
+          if (is_cls_b) cls_pending = false;
+          if (cls_bd < 64U) cls_brace_stk[cls_bd] = is_cls_b ? 1U : 0U;
+          cls_bd++;
+          continue;
+        }
+        if (is_punct_ch(src, &toks[i], '}')) {
+          if (cls_bd > 0) cls_bd--;
+          continue;
+        }
+        continue;
+      }
+      if (toks[i].kind != MT_IDENT || (toks[i].flags & MTF_PROP_ACCESS)) continue;
       uint32_t tlen = toks[i].len;
-      if (tlen != 2U && tlen != 3U && tlen != 5U) continue;
       uint8_t c0 = src[toks[i].start];
+      if (tlen == 5U && c0 == 'c' && memcmp(src + toks[i].start, "class", 5U) == 0) {
+        cls_pending = true;
+        cls_pending_pd = cls_pd;
+        continue;
+      }
+      bool in_cls_body = (cls_bd > 0 && cls_bd <= 64U && cls_brace_stk[cls_bd - 1U] != 0U);
+      if (in_cls_body) continue;
+      if (tlen != 2U && tlen != 3U && tlen != 5U) continue;
       if (tlen == 2U && c0 == 'i' && src[toks[i].start + 1U] == 'f' &&
           is_punct_ch(src, &toks[i + 1U], '(') &&
           toks[i + 2U].kind == MT_IDENT &&
@@ -3242,7 +3298,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
       uint32_t next_i = i + 1U;
       while (next_i < n && (toks[next_i].flags & MTF_SKIP)) next_i++;
-      if (next_i < n && is_punct_ch(src, &toks[next_i], '}')) {
+      if (next_i < n && is_punct_ch(src, &toks[next_i], '}') &&
+          !prev_requires_statement(src, toks, prev_tok_idx)) {
         active_decl_kw = 0;
         continue;
       }
@@ -3370,10 +3427,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       /* Compound assignment folding: `a = a + b;` -> `a+=b;` for local non-shorthand bindings at statement start */
       bool stmt_assign_ctx = (prev_tok_idx == UINT32_MAX ||
                               is_punct_ch(src, &toks[prev_tok_idx], ';') ||
-                              is_punct_ch(src, &toks[prev_tok_idx], '{') ||
+                              (is_punct_ch(src, &toks[prev_tok_idx], '{') && !(toks[prev_tok_idx].flags & MTF_OBJ_BRACE)) ||
                               is_punct_ch(src, &toks[prev_tok_idx], '}') ||
-                              is_punct_ch(src, &toks[prev_tok_idx], ')'));
-      if (do_syntax && stmt_assign_ctx && !is_shorthand_expand && !(toks[i].flags & MTF_PROP_ACCESS) && i + 4U < n &&
+                              (is_punct_ch(src, &toks[prev_tok_idx], ')') &&
+                               (!(toks[prev_tok_idx].flags & MTF_EXPR_VALUE) || (toks[i].flags & MTF_HAD_NL))));
+      if (do_syntax && stmt_assign_ctx && !is_shorthand_expand && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_SHORTHAND)) && i + 4U < n &&
           is_punct_ch(src, &toks[i + 1U], '=') &&
           toks[i + 2U].kind == MT_IDENT && toks[i + 2U].sym_id == toks[i].sym_id &&
           !(toks[i + 2U].flags & MTF_PROP_ACCESS) &&
@@ -3422,7 +3480,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                    ((first_ch == '+' && emit_ptr[1] == '+') || (first_ch == '-' && emit_ptr[1] == '-'))) {
           must_nl = true;
         } else if (prev_was_expr_end &&
-                   (cur_kind == MT_IDENT || cur_kind == MT_NUMBER || cur_kind == MT_STRING ||
+                   (cur_kind == MT_IDENT || toks[i].kind == MT_IDENT || cur_kind == MT_NUMBER || cur_kind == MT_STRING ||
                     cur_kind == MT_REGEX || cur_kind == MT_TEMPLATE ||
                     first_ch == '{' || first_ch == '!' || first_ch == '~')) {
           if (prev_last_ch != ';' && prev_last_ch != '{' && prev_last_ch != ',' &&

@@ -44,7 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Source Map v3 Full Composition (`Bundle + Minify`)**: Added `tmt_minify_js_mapped` (`native/compiler/minifier.c`) and composed minifier token mappings with statement-level bundle mappings in `native/compiler/bundler.c`, supporting UTF-16 code-unit columns, LF/CRLF/standalone-CR newlines, `export` prefix column offsets, and ECMA-426 1-field unmapped segments for synthetic wrappers (`export{...}`).
 - **Bundler SIMD Scanner Integration**: Integrated shared NEON/SSE2 `tmt_simd_scan.h` (`tmt_id_lut`, `tmt_simd_scan`, `tmt_comment_run`) into `native/compiler/bundler-parse.c` with overflow-safe remaining-length checks.
-- **C with PAL Unbounded Tree Shaking Proofs**: Added `bnd_ts_next_wq_cap` and `bnd_ts_mark_live_bit` F\*/Pulse proofs in `native/compiler/bundler-internal.h`, exercised directly inside `run_tree_shaking()`.
+- **C with PAL Tree-Shaking Helper Proofs**: Added `bnd_ts_next_wq_cap` and `bnd_ts_mark_live_bit` F\*/Pulse proofs in `native/compiler/bundler-internal.h`, exercised directly inside `run_tree_shaking()`.
 - **Compatibility & Browser E2E Tests**: Added `packages/bundler/test/esm-semantics.test.mjs`, `packages/bundler/test/esbuild-rollup-compat.test.mjs`, and real headless Chrome CDP HMR E2E test (`packages/bundler/test/hmr-browser.test.mjs`).
 - **Documentation**: Added root `CHANGELOG.md`, expanded `@pulsec/bundler` and `@pulsec/minifier` READMEs, and documented the `@pulsec/*` package ecosystem in `README.md`.
 

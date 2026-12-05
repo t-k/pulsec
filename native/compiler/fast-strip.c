@@ -2050,7 +2050,7 @@ static bool eval_enum_unary(fs_t *p, const fs_enum_member_t *ms, uint32_t count,
   if (p->tok.kind == TOK_ID) {
     const uint32_t len = p->tok.end - p->tok.start;
     for (uint32_t i = 0; i < count; i++) {
-      if (!ms[i].is_str && ms[i].name_len == len &&
+      if (!ms[i].is_str && !ms[i].is_expr && ms[i].name_len == len &&
           memcmp(p->src + ms[i].name_start, p->src + p->tok.start, len) == 0) {
         *out = ms[i].val;
         return next_tok(p);
@@ -2137,8 +2137,8 @@ static bool eval_enum_bitor(fs_t *p, const fs_enum_member_t *ms, uint32_t count,
 
 static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
                                  const uint8_t *ns_name, uint32_t ns_len) {
-  /* Current token is `enum`. Requires p->lb != NULL. */
-  if (!p->lb) return false;
+  /* Current token is `enum`. Requires p->lb != NULL. Block-scoped enums need `let E;` -> decline fast-strip. */
+  if (!p->lb || (p->depth > 0 && !ns_name)) return false;
   if (!next_tok(p) || is_ts_reserved_type_name(p)) return false;
   const uint32_t name_start = p->tok.start;
   const uint32_t name_len = p->tok.end - p->tok.start;
@@ -2178,6 +2178,7 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
           restore_mark(p, em);
           const uint32_t expr_s = p->tok.start;
           uint32_t epd = 0, ebd = 0;
+          bool prev_dot = false;
           while (p->tok.kind != TOK_EOF) {
             if (epd == 0 && ebd == 0 && (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) break;
             if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || p->tok.kind == TOK_ARROW ||
@@ -2186,6 +2187,17 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
                 p->tok.kw == KW_AS || p->tok.kw == KW_SATISFIES) {
               return false;
             }
+            if (p->tok.kind == TOK_ID && !prev_dot) {
+              const uint32_t tlen = p->tok.end - p->tok.start;
+              for (uint32_t mi = 0; mi < count; mi++) {
+                if (members[mi].name_len == tlen &&
+                    memcmp(p->src + members[mi].name_start, p->src + p->tok.start, tlen) == 0) {
+                  /* Self-member reference in computed initializer requires `E.Member` qualification -> decline fast-strip */
+                  return false;
+                }
+              }
+            }
+            prev_dot = tok_is_punc(p, '.');
             if (tok_is_punc(p, '(')) epd++;
             else if (tok_is_punc(p, ')')) { if (epd == 0) return false; epd--; }
             else if (tok_is_punc(p, '[')) ebd++;

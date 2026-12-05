@@ -385,11 +385,11 @@ static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path)
 
   /* Walk up looking for nearest package.json, stopping early if ANY parent directory
    * is already cached in `se_cache`, and memoizing every visited intermediate directory! */
-  uint64_t visited_hashes[16];
+  uint64_t visited_hashes[64];
   int visited_count = 0;
   char *cur = dir;
   bool has_se = true;
-  for (int depth = 0; depth < 16 && cur; depth++) {
+  for (int depth = 0; depth < 64 && cur; depth++) {
     uint64_t ch = (depth == 0) ? dh : bnd_fnv1a_cstr(cur);
     if (depth > 0) {
       int8_t pc = bool_cache_get(&r->se_cache, ch);
@@ -886,6 +886,106 @@ static uint32_t pkg_json_collect_export_targets(const char *s, size_t len, const
   return cnt;
 }
 
+/* Match Node.js subpath pattern (`prefix*suffix`) against `subpath`.
+ * Returns `strlen(prefix)` on match (setting `*out_cap` / `*out_cap_len`), or -1 on mismatch. */
+static int match_subpath_pattern(const char *pat, const char *subpath, const char **out_cap, size_t *out_cap_len) {
+  const char *star = strchr(pat, '*');
+  if (!star || strchr(star + 1, '*') != NULL) return -1;
+  size_t plen = (size_t)(star - pat);
+  size_t slen = strlen(star + 1);
+  size_t len = strlen(subpath);
+  if (len < plen + slen) return -1;
+  if (memcmp(subpath, pat, plen) != 0) return -1;
+  if (slen > 0 && memcmp(subpath + len - slen, star + 1, slen) != 0) return -1;
+  if (out_cap) *out_cap = subpath + plen;
+  if (out_cap_len) *out_cap_len = len - plen - slen;
+  return (int)plen;
+}
+
+static char *subst_pattern_target(const char *target, const char *cap, size_t cap_len) {
+  if (!target) return NULL;
+  const char *star = strchr(target, '*');
+  if (!star) return bnd_strdup(target);
+  size_t tlen = strlen(target);
+  size_t cnt = 0;
+  for (const char *p = target; *p; p++) if (*p == '*') cnt++;
+  size_t out_len = tlen - cnt + cnt * cap_len;
+  char *out = (char *)malloc(out_len + 1U);
+  if (!out) return NULL;
+  char *w = out;
+  for (const char *p = target; *p; p++) {
+    if (*p == '*') {
+      if (cap_len > 0) { memcpy(w, cap, cap_len); w += cap_len; }
+    } else {
+      *w++ = *p;
+    }
+  }
+  *w = '\0';
+  return out;
+}
+
+/* Resolve package.json `imports` (`#...` subpath imports, supporting exact keys and `*` patterns). */
+static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spec, bool is_require, bool *out_oom) {
+  size_t pos = 0;
+  if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return NULL;
+  pos++;
+  char *exact_match = NULL;
+  char *pat_match = NULL;
+  int best_plen = -1;
+  bool oom = false;
+  while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
+    if (s[pos] != '"') break;
+    char *key = json_read_string(s, len, &pos);
+    if (!key) { oom = true; break; }
+    json_skip_ws(s, len, &pos);
+    if (pos < len && s[pos] == ':') pos++;
+    if (strcmp(key, "imports") == 0 && json_skip_ws(s, len, &pos) && s[pos] == '{') {
+      pos++;
+      while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
+        if (s[pos] != '"') break;
+        char *ik = json_read_string(s, len, &pos);
+        if (!ik) { oom = true; break; }
+        json_skip_ws(s, len, &pos);
+        if (pos < len && s[pos] == ':') pos++;
+        if (strcmp(ik, spec) == 0) {
+          free(exact_match);
+          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, NULL, &oom);
+        } else {
+          const char *cap = NULL;
+          size_t cap_len = 0;
+          int plen = match_subpath_pattern(ik, spec, &cap, &cap_len);
+          if (plen > best_plen) {
+            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, NULL, &oom);
+            if (raw) {
+              char *sub = subst_pattern_target(raw, cap, cap_len);
+              free(raw);
+              if (!sub) { oom = true; }
+              else { free(pat_match); pat_match = sub; best_plen = plen; }
+            }
+          } else {
+            json_skip_value(s, len, &pos);
+          }
+        }
+        free(ik);
+        if (oom) break;
+        json_skip_ws(s, len, &pos);
+        if (pos < len && s[pos] == ',') pos++;
+      }
+      if (pos < len && s[pos] == '}') pos++;
+      free(key);
+      break;
+    } else {
+      json_skip_value(s, len, &pos);
+    }
+    free(key);
+    json_skip_ws(s, len, &pos);
+    if (pos < len && s[pos] == ',') pos++;
+  }
+  if (oom) { free(exact_match); free(pat_match); if (out_oom) *out_oom = true; return NULL; }
+  if (exact_match) { free(pat_match); return exact_match; }
+  return pat_match;
+}
+
 /* Resolve package.json `exports` / `module` / `browser` / `main` for `subpath` ("." or "./sub").
  * If `exports` is present and blocks/omits `subpath` (e.g. `"./internal": null`), sets `*exports_blocked = true`. */
 static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpath, bool is_require,
@@ -897,7 +997,8 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
   pos++;
   bool has_exports = false;
   bool oom = false;
-  char *exp_match = NULL, *f_module = NULL, *f_browser = NULL, *f_main = NULL;
+  char *exp_match = NULL, *pat_match = NULL, *f_module = NULL, *f_browser = NULL, *f_main = NULL;
+  int best_plen = -1;
   bool is_root = (strcmp(subpath, ".") == 0);
   while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
     if (s[pos] != '"') break;
@@ -924,6 +1025,21 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
             if (strcmp(ek, subpath) == 0) {
               free(exp_match);
               exp_match = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+            } else if (ek[0] == '.' && strchr(ek, '*') != NULL) {
+              const char *cap = NULL;
+              size_t cap_len = 0;
+              int plen = match_subpath_pattern(ek, subpath, &cap, &cap_len);
+              if (plen > best_plen) {
+                char *raw = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
+                if (raw) {
+                  char *sub = subst_pattern_target(raw, cap, cap_len);
+                  free(raw);
+                  if (!sub) { oom = true; }
+                  else { free(pat_match); pat_match = sub; best_plen = plen; }
+                }
+              } else {
+                json_skip_value(s, len, &pos);
+              }
             } else {
               json_skip_value(s, len, &pos);
             }
@@ -933,7 +1049,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
             if (pos < len && s[pos] == ',') pos++;
           }
           if (pos < len && s[pos] == '}') pos++;
-          if (!oom && !saw_subpath_keys && !exp_match && is_root && !(out_env_cond && *out_env_cond)) {
+          if (!oom && !saw_subpath_keys && !exp_match && !pat_match && is_root && !(out_env_cond && *out_env_cond)) {
             pos = saved;
             exp_match = json_extract_export_target(s, len, &pos, 0, is_require, out_env_cond, &oom);
           }
@@ -959,16 +1075,19 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
     if (pos < len && s[pos] == ',') pos++;
   }
   if (oom) {
-    free(exp_match); free(f_module); free(f_browser); free(f_main);
+    free(exp_match); free(pat_match); free(f_module); free(f_browser); free(f_main);
     *exports_blocked = true;
     if (out_env_cond) *out_env_cond = true;
     return NULL;
   }
   if (has_exports) {
     free(f_module); free(f_browser); free(f_main);
-    if (!exp_match) *exports_blocked = true;
-    return exp_match;
+    char *chosen = exp_match ? exp_match : pat_match;
+    if (exp_match) free(pat_match);
+    if (!chosen) *exports_blocked = true;
+    return chosen;
   }
+  free(pat_match);
   if (out_env_cond && f_browser && (f_main || f_module)) *out_env_cond = true;
   char *res = is_require
     ? (f_main ? f_main : f_module ? f_module : f_browser)
@@ -1079,6 +1198,44 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
     free(joined);
     return found;
   }
+  if (spec[0] == '#') {
+    /* Subpath imports (`package.json` `"imports"`): walk up to nearest package.json */
+    char *cur = path_dirname(from_file);
+    for (int depth = 0; depth < 64 && cur; depth++) {
+      char *pkg_json = path_join_norm(cur, "package.json");
+      if (pkg_json) {
+        uint32_t plen = 0;
+        uint8_t *pdata = resolver_read_file(r, pkg_json, &plen);
+        free(pkg_json);
+        if (pdata) {
+          bool imp_oom = false;
+          char *target = pkg_json_resolve_imports((const char *)pdata, (size_t)plen, spec, is_require, &imp_oom);
+          free(pdata);
+          if (target) {
+            char *found = NULL;
+            if (is_relative_spec(target)) {
+              char *joined = path_join_norm(cur, target);
+              if (joined) { found = resolver_probe(r, joined); free(joined); }
+            } else if (target[0] != '#') {
+              found = resolver_resolve_path(r, from_file, target, is_require, out_blocked, out_env_cond);
+            }
+            free(target);
+            free(cur);
+            return found;
+          }
+          if (out_blocked) *out_blocked = true;
+          free(cur);
+          return NULL;
+        }
+      }
+      char *parent = path_dirname(cur);
+      if (!parent || strcmp(parent, cur) == 0) { free(parent); break; }
+      free(cur);
+      cur = parent;
+    }
+    free(cur);
+    return NULL;
+  }
   /* Bare specifier: try node_modules (with package.json exports/module/main) if enabled */
   if (r->opts->flags & TMT_BND_OPT_RESOLVE_NM) {
     /* Split bare spec into package name (`pkg` or `@scope/pkg`) and subpath (`.` or `./sub`) */
@@ -1095,7 +1252,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
     }
 
     char *cur = path_dirname(from_file);
-    for (int depth = 0; depth < 16 && cur; depth++) {
+    for (int depth = 0; depth < 64 && cur; depth++) {
       char *nm = path_join_norm(cur, "node_modules");
       if (nm) {
         if (pkg_name && subpath) {
@@ -2979,7 +3136,7 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       m->eval_live = true;
       m->any_live = true;
       for (uint32_t s = 0; s < m->stmt_count && !oom; s++) {
-        if (m->stmts[s].has_side_effect || m->stmts[s].is_external_import) PUSH_STMT(mid, s);
+        if (m->has_eval_or_with || m->stmts[s].has_side_effect || m->stmts[s].is_external_import) PUSH_STMT(mid, s);
       }
       for (uint32_t ii = 0; ii < m->import_count && !oom; ii++) {
         const bnd_import_binding_t *ib = &m->imports[ii];
@@ -3016,7 +3173,10 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
   for (uint32_t i = 0; i < entry_count; i++) root_marked[entry_mods[i]] = 1U;
   for (uint32_t mid = 0; mid < g->mod_count; mid++) {
     for (uint32_t r = 0; r < g->mods[mid].req_count; r++) {
-      if (g->mods[mid].reqs[r].kind == BND_REQ_DYNAMIC_IMPORT && g->mods[mid].reqs[r].target_mod >= 0) {
+      if ((g->mods[mid].reqs[r].kind == BND_REQ_DYNAMIC_IMPORT ||
+           (g->mods[mid].reqs[r].kind == BND_REQ_REQUIRE && g->mods[mid].reqs[r].target_mod >= 0 &&
+            !g->mods[g->mods[mid].reqs[r].target_mod].is_cjs)) &&
+          g->mods[mid].reqs[r].target_mod >= 0) {
         root_marked[g->mods[mid].reqs[r].target_mod] = 1U;
       }
     }
@@ -3731,7 +3891,27 @@ static void collect_cjs_actions_iter(const bnd_graph_t *g, uint32_t start_mid,
       uint32_t tm = (uint32_t)rq->target_mod;
       if (g->mods[tm].is_cjs) {
         if (!g->mods[tm].any_live || (!m->any_live && rq->kind != BND_REQ_REEXPORT)) continue;
-        if (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT) {
+        if (!vis[tm]) {
+          vis[tm] = 1U;
+          for (uint32_t cr = 0; cr < g->mods[tm].req_count && !*oom; cr++) {
+            const bnd_req_t *crq = &g->mods[tm].reqs[cr];
+            if (crq->kind == BND_REQ_REQUIRE && !crq->is_external && crq->target_mod >= 0 &&
+                !g->mods[crq->target_mod].is_cjs && !vis[crq->target_mod]) {
+              collect_cjs_actions_iter(g, (uint32_t)crq->target_mod, mod_chunk_idx, lazy_mods, vis, acts, cnt, cap, oom);
+            }
+          }
+          if (!*oom && mod_chunk_idx[tm] >= 0 && !(lazy_mods && lazy_mods[tm])) {
+            if (*cnt >= *cap) {
+              uint32_t nc = *cap ? *cap * 2U : 32U;
+              cjs_action_t *na = (cjs_action_t *)realloc(*acts, (size_t)nc * sizeof(cjs_action_t));
+              if (!na) { *oom = true; break; }
+              *acts = na;
+              *cap = nc;
+            }
+            (*acts)[(*cnt)++] = (cjs_action_t){ 0U, tm, (uint32_t)mod_chunk_idx[tm] };
+          }
+        }
+        if (!*oom && (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT)) {
           if (*cnt >= *cap) {
             uint32_t nc = *cap ? *cap * 2U : 32U;
             cjs_action_t *na = (cjs_action_t *)realloc(*acts, (size_t)nc * sizeof(cjs_action_t));
@@ -3740,17 +3920,6 @@ static void collect_cjs_actions_iter(const bnd_graph_t *g, uint32_t start_mid,
             *cap = nc;
           }
           (*acts)[(*cnt)++] = (cjs_action_t){ 4U, mid, r };
-        }
-        if (!vis[tm] && mod_chunk_idx[tm] >= 0 && !(lazy_mods && lazy_mods[tm])) {
-          vis[tm] = 1U;
-          if (*cnt >= *cap) {
-            uint32_t nc = *cap ? *cap * 2U : 32U;
-            cjs_action_t *na = (cjs_action_t *)realloc(*acts, (size_t)nc * sizeof(cjs_action_t));
-            if (!na) { *oom = true; break; }
-            *acts = na;
-            *cap = nc;
-          }
-          (*acts)[(*cnt)++] = (cjs_action_t){ 0U, tm, (uint32_t)mod_chunk_idx[tm] };
         }
       } else if (!vis[tm] && !(lazy_mods && lazy_mods[tm])) {
         if (ssp >= scap) {
@@ -6278,15 +6447,15 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       if (g->mods[rq->target_mod].is_cjs) {
         clen = snprintf(call, sizeof(call), "__require_m%d()", rq->target_mod);
       } else if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[rq->target_mod]) {
-        clen = snprintf(call, sizeof(call), "__lazy_ns_m%d", rq->target_mod);
+        clen = snprintf(call, sizeof(call), g->mods[rq->target_mod].is_json ? "__lazy_ns_m%d.default" : "__lazy_ns_m%d", rq->target_mod);
       } else if (ectx->splitting && ectx->mod_to_chunk && ectx->cplans &&
                  ectx->mod_to_chunk[rq->target_mod] >= 0 &&
                  ectx->mod_to_chunk[rq->target_mod] != ectx->mod_to_chunk[mid] &&
                  ectx->cplans[ectx->mod_to_chunk[rq->target_mod]].entry_mod == rq->target_mod &&
                  !g->mods[rq->target_mod].has_int_cjs_star) {
-        clen = snprintf(call, sizeof(call), "__ns_ext_m%d", rq->target_mod);
+        clen = snprintf(call, sizeof(call), g->mods[rq->target_mod].is_json ? "__ns_ext_m%d.default" : "__ns_ext_m%d", rq->target_mod);
       } else {
-        clen = snprintf(call, sizeof(call), "__get_ns_m%d()", rq->target_mod);
+        clen = snprintf(call, sizeof(call), g->mods[rq->target_mod].is_json ? "__get_ns_m%d().default" : "__get_ns_m%d()", rq->target_mod);
       }
       tmt_min_buf_append(&m->emitted, (const uint8_t *)call, (size_t)clen);
       cursor = rq->end;
@@ -7156,12 +7325,16 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     }
     if (wrap_destruct_assign) buf_cstr(&m->emitted, ");");
     else if ((st->kind == BND_STMT_EXPORT_DEFAULT && !st->is_default_fn_or_class && !st->is_anon_default_fn) ||
-             st->kind == BND_STMT_OTHER) {
+             st->kind == BND_STMT_OTHER || st->kind == BND_STMT_DECL || st->kind == BND_STMT_EXPORT_DECL) {
       size_t k = m->emitted.len;
       while (k > stmt_emit_start && (m->emitted.data[k - 1U] == ' ' || m->emitted.data[k - 1U] == '\t' ||
                                      m->emitted.data[k - 1U] == '\r' || m->emitted.data[k - 1U] == '\n')) k--;
-      if (k > stmt_emit_start && m->emitted.data[k - 1U] != ';' &&
-          (st->kind != BND_STMT_OTHER || m->emitted.data[k - 1U] != '}')) {
+      bool is_fn_or_cls_decl = ((st->kind == BND_STMT_DECL || st->kind == BND_STMT_EXPORT_DECL) &&
+                                k > stmt_emit_start && m->emitted.data[k - 1U] == '}' &&
+                                ((m->emitted.len - stmt_emit_start >= 8U && memcmp(m->emitted.data + stmt_emit_start, "function", 8U) == 0) ||
+                                 (m->emitted.len - stmt_emit_start >= 5U && memcmp(m->emitted.data + stmt_emit_start, "class", 5U) == 0) ||
+                                 (m->emitted.len - stmt_emit_start >= 5U && memcmp(m->emitted.data + stmt_emit_start, "async", 5U) == 0)));
+      if (k > stmt_emit_start && m->emitted.data[k - 1U] != ';' && !is_fn_or_cls_decl) {
         /* If the statement ends with a `//` line comment, emit `\n;` so `;` isn't commented out */
         size_t ls = k;
         while (ls > stmt_emit_start && m->emitted.data[ls - 1U] != '\n' && m->emitted.data[ls - 1U] != '\r') ls--;
@@ -9111,9 +9284,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     return false;
   }
 
+  /* Reserve top-level names of modules containing direct `eval`/`with` first so they are not renamed */
+  for (int eval_pass = 0; eval_pass < 2; eval_pass++) {
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {
     bnd_mod_t *m = &g.mods[mid];
     if (!m->any_live) continue;
+    if ((eval_pass == 0) != m->has_eval_or_with) continue;
     for (uint32_t d = 0; d < m->decl_count; d++) {
       bnd_decl_t *dc = &m->decls[d];
       if (!m->stmts[dc->stmt_idx].is_live) continue;
@@ -9134,6 +9310,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
       }
     }
+  }
   }
   bnd_u64_set_free(&reserved);
 
@@ -10811,7 +10988,28 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
     cjs_action_t *cjs_acts = NULL;
     uint32_t cjs_act_cnt = 0U, cjs_act_cap = 0U;
+    uint8_t *cjs_req_ns = NULL;
     if (wrap_cjs_esm_strict) {
+      /* Pre-declare `var __get_ns_mK;` outside the strict IIFE for any non-CJS module `require()`d by a hoisted CJS wrapper */
+      cjs_req_ns = (uint8_t *)calloc(g.mod_count ? g.mod_count : 1U, 1U);
+      if (!cjs_req_ns) {
+        buf.oom = true;
+      } else {
+        for (uint32_t i = 0; i < cp->mod_count; i++) {
+          uint32_t mid = cp->mods[i];
+          if (!g.mods[mid].is_cjs) continue;
+          for (uint32_t r = 0; r < g.mods[mid].req_count; r++) {
+            const bnd_req_t *rq = &g.mods[mid].reqs[r];
+            if (rq->kind == BND_REQ_REQUIRE && rq->target_mod >= 0 && !g.mods[rq->target_mod].is_cjs &&
+                !cjs_req_ns[rq->target_mod]) {
+              cjs_req_ns[rq->target_mod] = 1U;
+              char gdl[48];
+              int gdl_len = snprintf(gdl, sizeof(gdl), "var __get_ns_m%d;\n", rq->target_mod);
+              if (gdl_len > 0 && (size_t)gdl_len < sizeof(gdl)) tmt_min_buf_append(&buf, (const uint8_t *)gdl, (size_t)gdl_len);
+            }
+          }
+        }
+      }
       /* Emit non-lazy CJS module wrappers BEFORE entering strict mode so sloppy CJS modules preserve Node semantics.
        * Sync the 1-line wrapper header as unmapped (`-1`) so CJS source line 1 maps to source line 1. */
       if (!hoisted_eager_cjs) {
@@ -10843,6 +11041,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       buf_cstr(&buf, "(function(");
       buf_cstr(&buf, cjs_req_name);
       buf_cstr(&buf, ") {\n\"use strict\";\n");
+      if (cjs_req_ns) {
+        for (uint32_t m_i = 0; m_i < g.mod_count; m_i++) {
+          if (cjs_req_ns[m_i]) {
+            char bnd_l[64];
+            int bl = snprintf(bnd_l, sizeof(bnd_l), "__get_ns_m%u = __ns_fn_m%u;\n", m_i, m_i);
+            if (bl > 0 && (size_t)bl < sizeof(bnd_l)) tmt_min_buf_append(&buf, (const uint8_t *)bnd_l, (size_t)bl);
+          }
+        }
+      }
       SM_SYNC_LINES(-1, 0);
       /* Build interleaved DFS action list so external imports/re-exports and internal modules evaluate in exact native ESM order */
       int32_t *mci = (int32_t *)malloc((size_t)(g.mod_count ? g.mod_count : 1U) * sizeof(int32_t));
@@ -11011,7 +11218,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             ext_ns_count = emit_cjs_star_entries_all_paths(&cjs_star_list, &g, mid, &has_internal_cjs_star);
             if (cjs_star_list.oom) buf.oom = true;
           }
-          int hl = snprintf(hdr, sizeof(hdr), "var __ns_m%u;\nfunction __get_ns_m%u() { return __ns_m%u || (__ns_m%u = ", mid, mid, mid, mid);
+          int hl = (cjs_req_ns && cjs_req_ns[mid])
+            ? snprintf(hdr, sizeof(hdr), "var __ns_m%u;\nfunction __ns_fn_m%u() { return __ns_m%u || (__ns_m%u = ", mid, mid, mid, mid)
+            : snprintf(hdr, sizeof(hdr), "var __ns_m%u;\nfunction __get_ns_m%u() { return __ns_m%u || (__ns_m%u = ", mid, mid, mid, mid);
           if (hl > 0 && (size_t)hl < sizeof(hdr)) tmt_min_buf_append(&buf, (const uint8_t *)hdr, (size_t)hl);
           if (ext_ns_count > 0U) {
             /* For multiple external `export *`, collect keys statically proven to share one origin declaration */
@@ -11163,6 +11372,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       for (uint32_t k = 0; k < g.mod_count; k++) free(cjs_mod_imp_live[k]);
       free(cjs_mod_imp_live);
     }
+    free(cjs_req_ns);
     free(cjs_acts);
     free(eager_fulfill_at);
     free(eager_async);
