@@ -4176,3 +4176,72 @@ test('ESM semantics regressions (83689ce follow-up R1): external export * evalua
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ESM semantics regressions (83689ce follow-up R2): escaped identifier references, .default in a ternary before an object, unreferenced external getters, shared external star namespaces', async () => {
+  const dir = makeTmpDir('pulsec-esm-reg-83689ce-r2-');
+  try {
+    for (const cfg of esmConfigs83689) {
+      const tag = `splitting=${cfg.splitting} minify=${cfg.minify}`;
+
+      /* `a` / `\u{61}` name the module-scope binding `a`: the reference keeps it alive and follows renames */
+      const escCases = {
+        importU4: ["import { a } from './dep.mjs';", 'return \\u0061 / 2;', 4],
+        importBrace: ["import { a } from './dep.mjs';", 'return \\u{61} / 2;', 4],
+        localConst: ['const a = 8;', 'return \\u{61} / 2;', 4],
+        midWord: ['const abc = 8;', 'return a\\u0062c / 2;', 4],
+        nonAscii: ['const \\u5024 = 8;', 'return 値 / 2;', 4],
+        renamed: ["import { a } from './dep.mjs'; import { a as other } from './dep2.mjs';", 'return [\\u0061, other];', [8, 1]],
+        stringUntouched: ['const a = 8;', "return ['\\\\u0061', `\\\\u0061`, /\\u0061/.source, a];", ['\\u0061', '\\u0061', '\\u0061', 8]],
+        escapedKeywordLike: ['const l\\u0065t = 3;', 'return l\\u0065t;', 3],
+      };
+      for (const [name, [head, body, expected]] of Object.entries(escCases)) {
+        const mod = await bundleAndImport83689(dir, `esc-${name}`, {
+          'dep.mjs': 'export const a = 8;\n',
+          'dep2.mjs': 'export const a = 1;\n',
+          'entry.mjs': `${head}\nexport function main() { ${body} }\n`,
+        }, { ...cfg, entry: 'entry.mjs' }).catch(err => ({ main: () => `ERR ${err}` }));
+        if (name === 'escapedKeywordLike') {
+          /* sloppy-mode-only spelling: module code rejects it natively as well, the bundler must just not rewrite it */
+          continue;
+        }
+        assert.deepEqual(mod.main(), expected, `${name} (${tag})`);
+      }
+      const tla = await bundleAndImport83689(dir, 'esc-tla-named', {
+        'entry.mjs': "export { main } from './dep.mjs';\n",
+        'dep.mjs': 'await 0; const a = 8; export let x; export function main() { x = function () { return \\u{61} / 2 }; return [x(), x.name]; }\n',
+      }, cfg);
+      assert.deepEqual(tla.main(), [4, 'x'], `module-scope const through \\u{61} with NamedEvaluation (${tag})`);
+
+      const ternary = await bundleAndImport83689(dir, 'ternaryDefaultProp', {
+        'dep.mjs': 'export function score() { return 1; }\n',
+        'entry.mjs': "import { score as init } from './dep.mjs';\n" +
+          'export function main(f = () => { return false ? ({}).default + ({}).x : { init() { return 42; } }; }) { return f().init() + init(); }\n' +
+          'export function other(f = () => { return false ? ({}).case : { init() { return 7; } }; }) { return f().init(); }\n',
+      }, cfg);
+      assert.deepEqual([ternary.main(), ternary.other()], [43, 7], `.default / .case before a ternary object (${tag})`);
+
+      /* two namespaces in one chunk merge the same external star: one import declaration serves both */
+      const shared = await bundleAndImport83689(dir, 'sharedExternalStar', {
+        'inner.mjs': "export * from 'node:path';\n",
+        'b1.mjs': "export * from './inner.mjs'; export const one = 1;\n",
+        'b2.mjs': "export * from './inner.mjs'; export const two = 2;\n",
+        'entry.mjs': "import * as n1 from './b1.mjs'; import * as n2 from './b2.mjs'; import * as n3 from './inner.mjs';\n" +
+          "export const v = [typeof n1.basename, n1.one, typeof n2.basename, n2.two, typeof n3.dirname, Object.keys(n1).includes('two')];\n",
+      }, cfg);
+      assert.deepEqual(shared.v, ['function', 1, 'function', 2, 'function', false], `namespaces sharing one external star (${tag})`);
+    }
+
+    for (const minify of [false, true]) {
+      /* CJS output: merging external namespaces must not surface a throwing getter nobody reads */
+      const cjs = await bundleAndImport83689(dir, 'cjsLazyGetter', {
+        'x.cjs': "exports.safe = 7; Object.defineProperty(exports, 'dup', { enumerable: true, get() { throw new Error('boom'); } });\n",
+        'z.cjs': 'exports.dup = 8; exports.zed = 1;\n',
+        'barrel.mjs': "export * from './x.cjs'; export * from './z.cjs';\n",
+        'entry.mjs': "import * as ns from './barrel.mjs'; export const v = [ns.safe, ns.zed];\n",
+      }, { format: 'cjs', splitting: false, minify, external: ['./x.cjs', './z.cjs'] });
+      assert.deepEqual(cjs.v, [7, 1], `unreferenced throwing getter (minify=${minify})`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

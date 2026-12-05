@@ -409,3 +409,50 @@ test('split order (R1): random graphs with entry-to-entry imports and CommonJS e
     }
   }
 }));
+
+test('split order (R2): dynamic import of a CommonJS module whose wrapper moved to a definition chunk resolves to its facade', withTmpRoot(async root => {
+  const load = async (label, graph, entry, minify) => {
+    const dir = path.join(root, label);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    for (const [rel, content] of Object.entries(graph.files)) fs.writeFileSync(path.join(dir, 'src', rel), content);
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+    const res = bundle({ entries: graph.entries.map(e => `src/${e}`), cwd: dir, format: 'esm', splitting: true, treeshake: true, minify });
+    fs.mkdirSync(path.join(dir, 'out'));
+    for (const ch of res.chunks) fs.writeFileSync(path.join(dir, 'out', ch.fileName), ch.code);
+    globalThis.__splitOrderLog = [];
+    const mod = await import(pathToFileURL(path.join(dir, 'out', entry)).href);
+    return mod;
+  };
+  try {
+    for (const minify of [false, true]) {
+      /* x.cjs is an entry, required by p.cjs (another chunk) and loaded with import() */
+      const entryFacade = await load(`dyn-entry-${minify}`, {
+        entries: ['a.mjs', 'x.cjs'],
+        files: {
+          'a.mjs': "import './p.cjs'; export const load = () => import('./x.cjs');",
+          'p.cjs': "module.exports = require('./x.cjs');",
+          'x.cjs': `${log('x')} module.exports = { value: 42 };`,
+        },
+      }, 'a.js', minify);
+      assert.equal((await entryFacade.load()).default.value, 42, `CommonJS entry (minify=${minify})`);
+      assert.deepEqual(globalThis.__splitOrderLog, ['x'], 'the wrapper runs once');
+
+      /* x.cjs is only a dynamic import target, also required statically through p.cjs inside a cycle */
+      const dynFacade = await load(`dyn-cycle-${minify}`, {
+        entries: ['a.mjs'],
+        files: {
+          'a.mjs': `import './q.mjs'; ${log('a')} export const load = () => import('./x.cjs');`,
+          'q.mjs': `import p from './p.cjs'; import './r.mjs'; ${log('q')} export const pv = p;`,
+          'r.mjs': log('r'),
+          'p.cjs': `const x = require('./x.cjs'); ${log('p')} module.exports = { x };`,
+          'x.cjs': `require('./p.cjs'); ${log('x')} module.exports = { tag: 'x' };`,
+        },
+      }, 'a.js', minify);
+      assert.deepEqual(globalThis.__splitOrderLog, ['x', 'p', 'r', 'q', 'a'], `static part (minify=${minify})`);
+      assert.equal((await dynFacade.load()).default.tag, 'x', `dynamic CommonJS target (minify=${minify})`);
+      assert.deepEqual(globalThis.__splitOrderLog, ['x', 'p', 'r', 'q', 'a'], 'import() does not run the wrapper again');
+    }
+  } finally {
+    delete globalThis.__splitOrderLog;
+  }
+}));

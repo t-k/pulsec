@@ -435,8 +435,9 @@ static inline uint8_t b_brace_dstack_tag(const uint8_t *src, const bnd_tok_t *to
       if (b_is_p(src, t, ';')) return (q == pk - 2U) ? 'B' : '{'; /* `; label: {` */
       if (b_is_p(src, t, ':')) { colons++; continue; }
       if (b_is_p(src, t, '?') && --colons == 0U) return '{';
-      if (t->kind == BT_IDENT && ((t->len == 4U && memcmp(src + t->start, "case", 4U) == 0) ||
-                                  (t->len == 7U && memcmp(src + t->start, "default", 7U) == 0))) return 'B';
+      if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
+          ((t->len == 4U && memcmp(src + t->start, "case", 4U) == 0) ||
+           (t->len == 7U && memcmp(src + t->start, "default", 7U) == 0))) return 'B';
     }
   }
   if (pv->kind == BT_PUNCT && pv->len == 2U && src[pv->start] == '=' && src[pv->start + 1U] == '>') return 'B';
@@ -1439,6 +1440,111 @@ static uint32_t collect_destr_bindings(
   return (k <= se) ? k : se;
 }
 
+/* Words that must keep their escaped spelling: an escaped keyword is not that keyword (`l\u0065t`, `\u0061wait`). */
+static bool b_is_keyword_like(const uint8_t *w, uint32_t len) {
+  static const char *const kws[] = {
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "let", "static", "await", "async", "of", "get", "set", "implements", "interface", "package", "private",
+    "protected", "public", "arguments", "eval", "undefined", "as", "from", "target", "meta",
+  };
+  for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
+    if (strlen(kws[i]) == len && memcmp(kws[i], w, len) == 0) return true;
+  }
+  return false;
+}
+
+/* Decode `\uXXXX` / `\u{X...}` at `js[p]` into UTF-8. Returns the number of source bytes consumed (0 if it is
+ * not a well-formed identifier escape) and stores the encoded bytes in `out` (`*out_len` <= 4). */
+static uint32_t b_decode_ident_escape(const uint8_t *js, uint32_t p, uint32_t len, uint8_t *out, uint32_t *out_len) {
+  if (p + 2U >= len || js[p] != '\\' || js[p + 1U] != 'u') return 0U;
+  uint32_t q = p + 2U, cpt = 0U, digits = 0U;
+  bool braced = js[q] == '{';
+  if (braced) q++;
+  while (q < len) {
+    uint8_t c = js[q];
+    uint32_t v;
+    if (c >= '0' && c <= '9') v = (uint32_t)(c - '0');
+    else if (c >= 'a' && c <= 'f') v = (uint32_t)(c - 'a') + 10U;
+    else if (c >= 'A' && c <= 'F') v = (uint32_t)(c - 'A') + 10U;
+    else break;
+    cpt = (cpt << 4) | v;
+    digits++;
+    q++;
+    if (cpt > 0x10FFFFU) return 0U;
+    if (!braced && digits == 4U) break;
+  }
+  if (braced) {
+    if (digits == 0U || q >= len || js[q] != '}') return 0U;
+    q++;
+  } else if (digits != 4U) {
+    return 0U;
+  }
+  if (cpt >= 0xD800U && cpt <= 0xDFFFU) return 0U;
+  if (cpt < 0x80U) {
+    /* only ASCII characters that can be part of an identifier */
+    if (!((cpt >= 'a' && cpt <= 'z') || (cpt >= 'A' && cpt <= 'Z') || (cpt >= '0' && cpt <= '9') || cpt == '_' || cpt == '$')) return 0U;
+    out[0] = (uint8_t)cpt;
+    *out_len = 1U;
+  } else if (cpt < 0x800U) {
+    out[0] = (uint8_t)(0xC0U | (cpt >> 6)); out[1] = (uint8_t)(0x80U | (cpt & 0x3FU));
+    *out_len = 2U;
+  } else if (cpt < 0x10000U) {
+    out[0] = (uint8_t)(0xE0U | (cpt >> 12)); out[1] = (uint8_t)(0x80U | ((cpt >> 6) & 0x3FU));
+    out[2] = (uint8_t)(0x80U | (cpt & 0x3FU));
+    *out_len = 3U;
+  } else {
+    out[0] = (uint8_t)(0xF0U | (cpt >> 18)); out[1] = (uint8_t)(0x80U | ((cpt >> 12) & 0x3FU));
+    out[2] = (uint8_t)(0x80U | ((cpt >> 6) & 0x3FU)); out[3] = (uint8_t)(0x80U | (cpt & 0x3FU));
+    *out_len = 4U;
+  }
+  return q - p;
+}
+
+/* An identifier written with Unicode escapes names the same binding as its decoded spelling (`\u0061` is `a`).
+ * Rewrite such identifiers to the decoded spelling so that reference resolution, tree shaking and renaming see
+ * one name. The word is padded with spaces to its original length: every source offset stays valid.
+ * `toks` locates escapes outside strings, templates, regular expressions and comments. Returns true if `js`
+ * changed (the token stream is then stale). */
+static bool b_normalize_escaped_idents(uint8_t *js, uint32_t len, const bnd_tok_t *toks, uint32_t n) {
+  bool changed = false;
+  uint32_t done_until = 0;
+  for (uint32_t i = 0; i + 1U < n; i++) {
+    const bnd_tok_t *t = &toks[i];
+    if (t->kind != BT_PUNCT || t->len != 1U || js[t->start] != '\\' || t->start < done_until) continue;
+    if (toks[i + 1U].kind != BT_IDENT || toks[i + 1U].start != t->start + 1U || js[t->start + 1U] != 'u') continue;
+    uint32_t ws = t->start;
+    while (ws > done_until && b_is_id_cont(js[ws - 1U])) ws--;
+    uint8_t word[256];
+    uint32_t wl = 0, r = ws;
+    bool ok = true, any = false;
+    while (r < len) {
+      if (b_is_id_cont(js[r])) {
+        if (wl >= sizeof(word)) { ok = false; break; }
+        word[wl++] = js[r++];
+        continue;
+      }
+      if (js[r] != '\\') break;
+      uint8_t enc[4];
+      uint32_t el = 0;
+      uint32_t used = b_decode_ident_escape(js, r, len, enc, &el);
+      if (used == 0U || wl + el > sizeof(word)) { ok = false; break; }
+      memcpy(word + wl, enc, el);
+      wl += el;
+      r += used;
+      any = true;
+    }
+    if (ok && any && wl > 0U && !(word[0] >= '0' && word[0] <= '9') && !b_is_keyword_like(word, wl)) {
+      memcpy(js + ws, word, wl);
+      memset(js + ws + wl, ' ', (size_t)(r - ws - wl));
+      changed = true;
+    }
+    done_until = r > t->start ? r : t->start + 1U;
+  }
+  return changed;
+}
+
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   if (!strip_to_owned_js(m, want_sm)) {
     m->parse_failed = true;
@@ -1454,6 +1560,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     m->parse_failed = true;
     m->parse_error = bnd_strdup("Out of memory tokenizing module");
     return false;
+  }
+  if (len > 0U && memchr(src, '\\', len) != NULL && b_normalize_escaped_idents(m->js, len, toks, n)) {
+    free(toks);
+    toks = NULL;
+    n = 0;
+    if (!b_tokenize(src, len, &toks, &n)) {
+      m->parse_failed = true;
+      m->parse_error = bnd_strdup("Out of memory tokenizing module");
+      return false;
+    }
   }
 
   /* Track statement token spans (exact upper bound is `n + 1`: every statement has >= 1 token). */
