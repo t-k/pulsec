@@ -6674,6 +6674,11 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         if (dlen > 0 && (size_t)dlen < (dyn_fmt ? dyn_cap : (size_t)dlen + 1U)) {
           if (rep_start > cursor) tmt_min_buf_append(&m->emitted, m->js + cursor, rep_start - cursor);
           tmt_min_buf_append(&m->emitted, (const uint8_t *)dyn, (size_t)dlen);
+          /* CommonJS lines map one to one: keep the line breaks of a replaced multi-line `import(...)` after the
+           * replacement (`bnd_dyn_import_call` does the same), so that later lines keep their numbers. */
+          for (uint32_t bi = rep_start; dyn_fmt && bi < rep_end; bi++) {
+            if (m->js[bi] == '\n' || m->js[bi] == '\r') tmt_min_buf_append(&m->emitted, m->js + bi, 1U);
+          }
           cursor = rep_end;
         }
         free(dyn);

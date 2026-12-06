@@ -263,3 +263,38 @@ test('B3: a direct eval whose names the bundle cannot keep fails the build with 
   }
   delete globalThis.q;
 }));
+
+test('B9: with code splitting, lines after a multi-line `import()` of a CommonJS-backed barrel keep their place', withTmp('pulsec-pre-b9-', async (tmp) => {
+  writeFiles(tmp, {
+    // `export *` of CommonJS: the call becomes `import('./chunk').then((__m) => __m.default)`.
+    'barrel.mjs': 'export * from "./c.cjs";\nexport const w = 1;\n',
+    'c.cjs': 'exports.v = 5;\n',
+    'plain.mjs': 'export const v = 6;\n',
+    'lf.cjs': 'const p = import(\n  "./barrel.mjs"\n).then((m) =>\n  m.v);\nmodule.exports = p;\nglobalThis.__r = p;\n',
+    'crlf.cjs': 'const p = import(\r\n  "./barrel.mjs"\r\n).then((m) =>\r\n  m.v);\r\nmodule.exports = p;\r\nglobalThis.__r = p;\r\n',
+    'spec.cjs': 'const p = import(\n  "./plain.mjs"\n).then((m) =>\n  m.v);\nmodule.exports = p;\nglobalThis.__r = p;\n',
+  });
+  for (const entry of ['lf.cjs', 'crlf.cjs', 'spec.cjs']) {
+    const res = bundle({ entry: path.join(tmp, entry), format: 'esm', splitting: true, sourcemap: true });
+    const chunk = res.chunks[0];
+    const sm = new SourceMap(JSON.parse(chunk.map));
+    for (const [needle, line] of [['module.exports = p', 4], ['globalThis.__r = p', 5]]) {
+      const idx = chunk.code.indexOf(needle);
+      assert.ok(idx >= 0, `${entry}: ${needle}\n${chunk.code}`);
+      const before = chunk.code.slice(0, idx);
+      const genLine = before.split(/\r\n|\r|\n/).length - 1;
+      const genCol = idx - Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) - 1;
+      const e = sm.findEntry(genLine, genCol);
+      assert.equal(e.originalLine, line, `${entry} ${needle}: ${JSON.stringify(e)}\n${chunk.code}`);
+      assert.ok(String(e.originalSource).endsWith(entry), `${entry}: ${e.originalSource}`);
+    }
+    const out = path.join(tmp, `out-${entry}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
+    delete globalThis.__r;
+    await import(path.join(out, chunk.fileName));
+    assert.equal(await globalThis.__r, entry === 'spec.cjs' ? 6 : 5, entry);
+    delete globalThis.__r;
+  }
+}));
