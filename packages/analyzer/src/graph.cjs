@@ -1049,7 +1049,8 @@ class DependencyGraph {
         cur = parent;
       }
     }
-    if (typeof this.resolver.invalidateDirs === 'function') {
+    const customInvalidateDir = this.resolver.invalidateDir !== FastModuleResolver.prototype.invalidateDir;
+    if (!customInvalidateDir && typeof this.resolver.invalidateDirs === 'function') {
       this.resolver.invalidateDirs(invalidated); // also drops the caches derived from file contents
     } else {
       for (const d of (invalidated.size > 0 ? invalidated : touchedDirs)) this.resolver.invalidateDir(d);

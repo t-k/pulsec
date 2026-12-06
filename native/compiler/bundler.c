@@ -6983,17 +6983,12 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
           int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u.default;\n", g->mods[mid].runtime_name_id, r);
           if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
         } else if (ib->imported_name) {
-          if (!emitted_req) {
-            emitted_req = true;
-            int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%u(2);\n", g->mods[mid].runtime_name_id, r, g->mods[rq->target_mod].runtime_name_id);
-            if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
-          }
           buf_cstr(dst, "const ");
           buf_cstr(dst, iname);
-          int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u[", g->mods[mid].runtime_name_id, r);
+          int ll = snprintf(line, sizeof(line), " = __require_m%u(5, ", g->mods[rq->target_mod].runtime_name_id);
           if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
           bnd_json_append_escaped(dst, (const uint8_t *)ib->imported_name, strlen(ib->imported_name));
-          buf_cstr(dst, "];\n");
+          buf_cstr(dst, ");\n");
         }
       }
       if (need_local_reexp) {
@@ -7020,19 +7015,19 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
             buf_cstr(dst, src_imp);
             buf_cstr(dst, ";\n");
           } else {
-            if (!emitted_req) {
-              emitted_req = true;
-              int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%u(2);\n", g->mods[mid].runtime_name_id, r, g->mods[rq->target_mod].runtime_name_id);
-              if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
-            }
             if (strcmp(ex->reexport_imported, "default") == 0) {
+              if (!emitted_req) {
+                emitted_req = true;
+                int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%u(2);\n", g->mods[mid].runtime_name_id, r, g->mods[rq->target_mod].runtime_name_id);
+                if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
+              }
               int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u.default;\n", g->mods[mid].runtime_name_id, r);
               if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
             } else {
-              int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u[", g->mods[mid].runtime_name_id, r);
+              int ll = snprintf(line, sizeof(line), " = __require_m%u(5, ", g->mods[rq->target_mod].runtime_name_id);
               if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
               bnd_json_append_escaped(dst, (const uint8_t *)ex->reexport_imported, strlen(ex->reexport_imported));
-              buf_cstr(dst, "];\n");
+              buf_cstr(dst, ");\n");
             }
           }
         }
@@ -7056,7 +7051,7 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
         buf_cstr(dst, dc->canonical_name);
         int ll = snprintf(line, sizeof(line), " = __require_m%u(1);\n", g->mods[rq->target_mod].runtime_name_id);
         if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
-      } else {
+      } else if (strcmp(ex->reexport_imported, "default") == 0) {
         if (!emitted_reexp_snap) {
           emitted_reexp_snap = true;
           int ll = snprintf(line, sizeof(line), "var __cjs_m%u_%u = __require_m%u(2);\n", g->mods[mid].runtime_name_id, r, g->mods[rq->target_mod].runtime_name_id);
@@ -7064,15 +7059,15 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
         }
         buf_cstr(dst, "const ");
         buf_cstr(dst, dc->canonical_name);
-        if (strcmp(ex->reexport_imported, "default") == 0) {
-          int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u.default;\n", g->mods[mid].runtime_name_id, r);
-          if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
-        } else {
-          int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u[", g->mods[mid].runtime_name_id, r);
-          if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
-          bnd_json_append_escaped(dst, (const uint8_t *)ex->reexport_imported, strlen(ex->reexport_imported));
-          buf_cstr(dst, "];\n");
-        }
+        int ll = snprintf(line, sizeof(line), " = __cjs_m%u_%u.default;\n", g->mods[mid].runtime_name_id, r);
+        if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
+      } else {
+        buf_cstr(dst, "const ");
+        buf_cstr(dst, dc->canonical_name);
+        int ll = snprintf(line, sizeof(line), " = __require_m%u(5, ", g->mods[rq->target_mod].runtime_name_id);
+        if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
+        bnd_json_append_escaped(dst, (const uint8_t *)ex->reexport_imported, strlen(ex->reexport_imported));
+        buf_cstr(dst, ");\n");
       }
     }
   } else {
@@ -8542,7 +8537,7 @@ static const char ESM_LAZY_EVAL_HELPER[] =
  * ------------------------------------------------------------------------- */
 
 static const char *COMMONJS_HELPER =
-  "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, sv, sa, s, dSet = 0, dVal, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = dVal = void 0; loaded = snapped = dSet = 0; throw e; } } return mod.exports; }, snap = (ex) => { snapped = 1; if (names && ex === init) { var gopd; try { gopd = Object.getOwnPropertyDescriptor; } catch (_) {} if (typeof gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } } }, gd = () => { if (!dSet) { var m = run(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; dSet = 1; } return dVal; }; return (mode) => { if (mode === 3) return loaded; if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2 && s) return s; var m = run(); if (mode === 4) { if (loaded && !snapped && !s) snap(m); return m; } if (!s) { var ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; s = ns; } return s; }; };\n"
+  "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, sv, sa, s, nv, dSet = 0, dVal, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = nv = dVal = void 0; loaded = snapped = dSet = 0; throw e; } } return mod.exports; }, snap = (ex) => { snapped = 1; if (names && ex === init) { var gopd; try { gopd = Object.getOwnPropertyDescriptor; } catch (_) {} if (typeof gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } } }, gd = () => { if (!dSet) { var m = run(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; dSet = 1; } return dVal; }, gm = () => { if (s) return s; var m = run(), ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; return s = ns; }; return (mode, key) => { if (mode === 3) return loaded; if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2) return gm(); if (mode === 5) { var ns = gm(); if (!loaded) return ns[key]; if (!nv) nv = { __proto__: null }; return key in nv ? nv[key] : (nv[key] = ns[key]); } var m = run(); if (loaded && !snapped && !s) snap(m); return m; }; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1)) { var hs = sv && k in sv, d = hs ? 0 : Object.getOwnPropertyDescriptor(mod, k); if (hs || d) Object.defineProperty(res, k, hs || 'value' in d ? ((v) => ({ get: () => { var d2, ok = 1; try { d2 = Object.getOwnPropertyDescriptor(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && 'value' in d2 && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: hs ? !(sa && sa[k] === 2) : d.enumerable }))(hs ? sv[k] : d.value) : { get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default' && !(k in res)) Object.defineProperty(res, k, { get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
 static size_t bnd_cjs_body_end(const uint8_t *ed, size_t el, size_t hdr_end) {
@@ -11351,10 +11346,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   if (rl > 0 && (size_t)rl < sizeof(rline)) tmt_min_buf_append(&reexp_body, (const uint8_t *)rline, (size_t)rl);
                 } else {
                   has_named_reexp = true;
-                  int rl = snprintf(rline, sizeof(rline), " = __cjs_exp_m%u(2)[", g.mods[smid].runtime_name_id);
+                  int rl = snprintf(rline, sizeof(rline), " = __cjs_exp_m%u(5, ", g.mods[smid].runtime_name_id);
                   if (rl > 0 && (size_t)rl < sizeof(rline)) tmt_min_buf_append(&reexp_body, (const uint8_t *)rline, (size_t)rl);
                   bnd_json_append_escaped(&reexp_body, (const uint8_t *)ex->reexport_imported, strlen(ex->reexport_imported));
-                  buf_cstr(&reexp_body, "];\n");
+                  buf_cstr(&reexp_body, ");\n");
                 }
               }
             }
@@ -13170,9 +13165,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           cll = snprintf(cl, sizeof(cl), "const __cstar_m%u_%u = ", g.mods[cp->entry_mod].runtime_name_id, x++);
           if (cll > 0 && (size_t)cll < sizeof(cl)) tmt_min_buf_append(&buf, (const uint8_t *)cl, (size_t)cll);
           buf_cstr(&buf, cstar_req);
-          buf_cstr(&buf, "(2)[");
+          buf_cstr(&buf, "(5, ");
           bnd_json_append_escaped(&buf, (const uint8_t *)cstar_set->ents[i].prop, strlen(cstar_set->ents[i].prop));
-          buf_cstr(&buf, "];\n");
+          buf_cstr(&buf, ");\n");
         }
         bool first_e = true;
         reexp_ns_idx = 0;

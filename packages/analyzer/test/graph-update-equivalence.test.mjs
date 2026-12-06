@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildDependencyGraph } from '../src/index.mjs';
+import { buildDependencyGraph, FastModuleResolver } from '../src/index.mjs';
 
 // `graph.update()` after any sequence of added, removed and changed files must give the graph that a
 // fresh build of the same files gives. The files below make every resolution step depend on files
@@ -265,4 +265,35 @@ test('update() resolves index.ts when notified with a newly added directory path
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('update() invokes overridden invalidateDir() on a FastModuleResolver subclass', () => {
+  const files = {
+    'entry.ts': 'import { x } from "route"; export { x };',
+    'a.ts': 'export const x = 1;',
+    'b.ts': 'export const x = 2;',
+    'routes.json': '"a"',
+  };
+  class RouteResolver extends FastModuleResolver {
+    resolve(from, specifier, mode) {
+      if (specifier === 'route') {
+        this.target ??= JSON.parse(files['routes.json']);
+        specifier = `./${this.target}.ts`;
+      }
+      return super.resolve(from, specifier, mode);
+    }
+    invalidateDir(dir) {
+      this.target = undefined;
+      super.invalidateDir(dir);
+    }
+  }
+  const resolver = new RouteResolver({ fileMap: files });
+  const graph = buildDependencyGraph({ entry: 'entry.ts', files, resolver });
+  assert.deepEqual(graph.getDependencies('entry.ts'), ['a.ts']);
+  files['routes.json'] = '"b"';
+  graph.update('routes.json', { files: { 'routes.json': files['routes.json'] } });
+  const fresh = buildDependencyGraph({ entry: 'entry.ts', files, resolver: new RouteResolver({ fileMap: files }) });
+  assert.deepEqual(graph.getDependencies('entry.ts'), ['b.ts']);
+  assert.deepEqual(graph.getDependents('b.ts'), ['entry.ts']);
+  assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p));
 });

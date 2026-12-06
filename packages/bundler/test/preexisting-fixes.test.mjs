@@ -2359,6 +2359,23 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       }
       assert.equal((await import(path.join(out43b, 'entry43b.js'))).result, 1, `sol43-m2 minify=${minify}`);
     }
+
+    // Sol 46th M2: split export * and named import of same CJS getter evaluate getter once.
+    writeFiles(tmp, {
+      'dep46.cjs': 'exports.x = 0;\nlet reads = 0;\nObject.defineProperty(exports, "x", { get() { if (++reads > 1) throw new Error("x read twice"); return 7; } });\n',
+      'a46.mjs': 'export * from "./dep46.cjs";\n',
+      'b46.mjs': 'import { x } from "./dep46.cjs";\nexport const result = x;\n',
+    });
+    for (const minify of [false, true]) {
+      const out46 = path.join(tmp, `sol46-m2-${minify}`);
+      fs.mkdirSync(out46, { recursive: true });
+      fs.writeFileSync(path.join(out46, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'a46.mjs'), path.join(tmp, 'b46.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+        fs.writeFileSync(path.join(out46, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out46, 'a46.js'))).x, 7, `sol46-m2 a minify=${minify}`);
+      assert.equal((await import(path.join(out46, 'b46.js'))).result, 7, `sol46-m2 b minify=${minify}`);
+    }
   } finally {
     Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
     for (const k of fpKeys) delete Function.prototype[k];
