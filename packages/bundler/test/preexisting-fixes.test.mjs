@@ -298,3 +298,25 @@ test('B9: with code splitting, lines after a multi-line `import()` of a CommonJS
     delete globalThis.__r;
   }
 }));
+
+test('B4, B5, B8 (already fixed): import() in a CommonJS default, the blamed module, escaped `arguments` beside await', withTmp('pulsec-pre-b458-', async (tmp) => {
+  writeFiles(tmp, {
+    'dep.mjs': 'export const v = 5;\n',
+    // B4
+    'default.cjs': 'function f(x = import("./dep.mjs")) { return x; }\nglobalThis.__r = f().then((m) => m.v);\n',
+    // B5
+    'entry.mjs': "export const o = { await() {} };\nimport './bad.mjs';\n",
+    'bad.mjs': 'globalThis.x = import.meta.url;\n',
+    // B8: `\u0061rguments` is `arguments`, an error in the class contexts that confirm top-level await.
+    'tla-esc.mjs': 'export const z = [await (1), () => \\u0061rguments];\nglobalThis.__r = 1;\n',
+    'tla-esc2.mjs': 'export const z = [await 1, () => argument\\u0073];\nglobalThis.__r = 1;\n',
+    'looks-esc.mjs': "export const present = 'await' in { await() {}, unused: () => \\u0061rguments };\nglobalThis.__r = present;\n",
+  });
+  await assertSameAsNode(tmp, ['default.cjs', 'looks-esc.mjs']);
+  for (const format of ['cjs', 'iife']) {
+    assert.throws(() => bundle({ entry: path.join(tmp, 'entry.mjs'), format }), /^Error: import\.meta in '[^']*[\\/]bad\.mjs'/);
+    for (const entry of ['tla-esc.mjs', 'tla-esc2.mjs']) {
+      assert.throws(() => bundle({ entry: path.join(tmp, entry), format }), new RegExp(`^Error: Top-level await in '[^']*[\\\\/]${entry.replace('.', '\\.')}'`), `${entry} ${format}`);
+    }
+  }
+}));
