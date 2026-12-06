@@ -5517,6 +5517,67 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
   }
 }
 
+/* Globals and helpers that generated code reads by name at the top level: no top-level binding of the bundle may
+ * take one of these names. */
+static const char *const bnd_builtin_reserved[] = {
+  "Object", "Symbol", "Promise", "Reflect", "Proxy", "globalThis", "SyntaxError", "TypeError",
+  "__esmNS", "__esmR", "__commonJS", "__toESM"
+};
+
+static bool bnd_is_builtin_reserved(const char *name) {
+  for (size_t i = 0; i < sizeof(bnd_builtin_reserved) / sizeof(bnd_builtin_reserved[0]); i++) {
+    if (strcmp(name, bnd_builtin_reserved[i]) == 0) return true;
+  }
+  return false;
+}
+
+/* An external import statement of esm output. It is kept as written unless one of its bindings was renamed (its
+ * local takes a name in `bnd_builtin_reserved`, see `cjs_imp_name`): then it is written again from its bindings,
+ * `import { default as Object$1, "x" as y } from "ext"` and `import * as Symbol$1 from "ext"`, with the import
+ * attributes and the rest of the statement after the specifier as written. */
+static void emit_external_import_stmt_esm(tmt_min_buf_t *buf, const bnd_mod_t *m, const bnd_stmt_t *st) {
+  int32_t req = -1;
+  for (uint32_t r = 0; r < m->req_count; r++) {
+    if (m->reqs[r].kind == BND_REQ_IMPORT && m->reqs[r].is_external && m->reqs[r].start == st->start) { req = (int32_t)r; break; }
+  }
+  bool renamed = false;
+  for (uint32_t i = 0; req >= 0 && i < m->import_count; i++) {
+    const bnd_import_binding_t *ib = &m->imports[i];
+    if (ib->req_idx == (uint32_t)req && ib->local_name && ib->cjs_imp_name && strcmp(ib->cjs_imp_name, ib->local_name) != 0) renamed = true;
+  }
+  const bnd_req_t *rq = req >= 0 ? &m->reqs[req] : NULL;
+  if (!renamed || !rq || rq->spec_end > st->end || rq->spec_start >= rq->spec_end) {
+    tmt_min_buf_append(buf, m->js + st->start, st->end - st->start);
+    tmt_min_buf_push(buf, '\n');
+    return;
+  }
+  bool any_named = false;
+  for (uint32_t i = 0; i < m->import_count; i++) {
+    const bnd_import_binding_t *ib = &m->imports[i];
+    if (ib->req_idx != (uint32_t)req || !ib->local_name || ib->is_namespace) continue;
+    buf_cstr(buf, any_named ? ", " : "import { ");
+    any_named = true;
+    const char *imp = ib->is_default ? "default" : (ib->imported_name ? ib->imported_name : "default");
+    bnd_json_append_escaped(buf, (const uint8_t *)imp, strlen(imp));
+    buf_cstr(buf, " as ");
+    buf_cstr(buf, ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name);
+  }
+  if (any_named) {
+    buf_cstr(buf, " } from ");
+    tmt_min_buf_append(buf, m->js + rq->spec_start, st->end - rq->spec_start);
+    tmt_min_buf_push(buf, '\n');
+  }
+  for (uint32_t i = 0; i < m->import_count; i++) {
+    const bnd_import_binding_t *ib = &m->imports[i];
+    if (ib->req_idx != (uint32_t)req || !ib->local_name || !ib->is_namespace) continue;
+    buf_cstr(buf, "import * as ");
+    buf_cstr(buf, ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name);
+    buf_cstr(buf, " from ");
+    tmt_min_buf_append(buf, m->js + rq->spec_start, st->end - rq->spec_start);
+    tmt_min_buf_push(buf, '\n');
+  }
+}
+
 static void emit_external_reexport_stmt(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t req_idx) {
   const bnd_req_t *erq = &em->reqs[req_idx];
   if (!erq->specifier) return;
@@ -7594,8 +7655,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       bool is_lazy_mod = (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[mid]);
       if (st->is_external_import && g->opts->format == TMT_BND_FMT_ESM && !is_lazy_mod && !ectx->hoist_split_ext_imports) {
         if (ectx->want_sm && m->js) mod_js_off_to_orig_lc(m, st->start, &sm_src_pos, &sm_src_line, &sm_src_col);
-        tmt_min_buf_append(&m->emitted, m->js + st->start, st->end - st->start);
-        tmt_min_buf_push(&m->emitted, '\n');
+        emit_external_import_stmt_esm(&m->emitted, m, st);
         if (ectx->want_sm) {
           mod_record_emitted_lines(m, stmt_emit_start, sm_src_line, sm_src_col);
           advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
@@ -9910,12 +9970,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   bnd_u64_set_t reserved = { NULL, 0, 0 };
   bool reserve_oom = false;
   {
-    static const char *const builtin_reserved[] = {
-      "Object", "Symbol", "Promise", "Reflect", "Proxy", "globalThis", "SyntaxError", "TypeError",
-      "__esmNS", "__esmR", "__commonJS", "__toESM"
-    };
-    for (size_t bi = 0; bi < sizeof(builtin_reserved) / sizeof(builtin_reserved[0]); bi++) {
-      if (!bnd_u64_set_add(&reserved, bnd_fnv1a_cstr(builtin_reserved[bi]))) { reserve_oom = true; break; }
+    for (size_t bi = 0; bi < sizeof(bnd_builtin_reserved) / sizeof(bnd_builtin_reserved[0]); bi++) {
+      if (!bnd_u64_set_add(&reserved, bnd_fnv1a_cstr(bnd_builtin_reserved[bi]))) { reserve_oom = true; break; }
     }
     if (opts->format == TMT_BND_FMT_CJS && !reserve_oom) {
       static const char *const cjs_reserved[] = { "exports", "module", "require" };
@@ -10058,8 +10114,24 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       bool is_cjs_int = (!ib->is_namespace && tm >= 0 && g.mods[tm].is_cjs);
       bool is_cjs_ext = (opts->format == TMT_BND_FMT_CJS && m->reqs[ib->req_idx].is_external &&
                          m->reqs[ib->req_idx].kind == BND_REQ_IMPORT && ib->local_name != NULL);
-      if (!is_cjs_int && !is_cjs_ext) continue;
+      /* An esm external import keeps its local unless the local hides a global that generated code reads. */
+      bool is_esm_ext_builtin = (opts->format == TMT_BND_FMT_ESM && m->reqs[ib->req_idx].is_external &&
+                                 m->reqs[ib->req_idx].kind == BND_REQ_IMPORT && ib->local_name != NULL &&
+                                 bnd_is_builtin_reserved(ib->local_name));
+      if (!is_cjs_int && !is_cjs_ext && !is_esm_ext_builtin) continue;
       char base[64], cand[80];
+      if (is_esm_ext_builtin) {
+        uint32_t suffix = 1U;
+        uint64_t ch;
+        for (;;) {
+          snprintf(cand, sizeof(cand), "%s$%u", ib->local_name, suffix++);
+          ch = bnd_fnv1a_cstr(cand);
+          if (!bnd_u64_set_has(&reserved, ch)) break;
+        }
+        ib->cjs_imp_name = bnd_strdup(cand);
+        if (!ib->cjs_imp_name || !bnd_u64_set_add(&reserved, ch)) { reserve_oom = true; break; }
+        continue;
+      }
       /* Under a direct `eval` the snapshot is the binding the code reads by name: keep it when it is free. */
       if (m->has_direct_eval && ib->local_name && strlen(ib->local_name) < sizeof(base)) snprintf(base, sizeof(base), "%s", ib->local_name);
       else snprintf(base, sizeof(base), is_cjs_int ? "__cjs_imp_m%u_%u" : "__ext_bind_m%u_%u", mid, ii);
@@ -10903,8 +10975,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (ord_items[oi].kind == 1U) {
           const bnd_mod_t *em = &g.mods[ord_items[oi].id];
           const bnd_stmt_t *est = &em->stmts[ord_items[oi].idx];
-          tmt_min_buf_append(&buf, em->js + est->start, est->end - est->start);
-          tmt_min_buf_push(&buf, '\n');
+          emit_external_import_stmt_esm(&buf, em, est);
           if (want_sm && !sm_oom) {
             int32_t ext_src_i = -1;
             for (uint32_t mi = 0; mi < cp->mod_count; mi++) {
@@ -11659,8 +11730,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               const bnd_stmt_t *st = &em->stmts[s];
               if (!st->is_live || !st->is_external_import) continue;
               if (st->kind == BND_STMT_IMPORT) {
-                tmt_min_buf_append(&buf, em->js + st->start, st->end - st->start);
-                tmt_min_buf_push(&buf, '\n');
+                emit_external_import_stmt_esm(&buf, em, st);
                 SM_SYNC_LINES(-1, 0);
               } else if (st->kind == BND_STMT_REEXPORT) {
                 for (uint32_t r = 0; r < em->req_count; r++) {

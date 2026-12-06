@@ -748,3 +748,17 @@ test('M5: a CommonJS module reached first through an uncalled require() runs at 
   writeFiles(tmp, files);
   await assertSameAsNode(tmp, Object.keys(cases).map((dir) => `${dir}/e.mjs`));
 }));
+
+test('esm output: an external import whose local is named like a global that generated code reads is renamed', withTmp('pulsec-pre-ext-builtin-', async (tmp) => {
+  const ext = { external: ['node:path'] };
+  writeFiles(tmp, {
+    'c.cjs': 'exports.v = 5;\n',
+    'dep.mjs': 'export const d = 6;\n',
+    // Each import form, with names the helpers (`__toESM`, `__esmNS`, ...) read from the global scope.
+    'forms.mjs': 'import Object from "node:path";\nimport * as Symbol from "node:path";\nimport { sep as Reflect, join as Promise } from "node:path";\nimport Proxy, { basename as TypeError } from "node:path";\nimport * as globalThis from "node:path";\nimport { v } from "./c.cjs";\nimport * as cns from "./c.cjs";\nimport * as dns from "./dep.mjs";\nexport { Object as O };\nexport * from "./c.cjs";\nglobalThis.join;\nconst g = Function("return this")();\ng.__r = [typeof Object.join, typeof Symbol.sep, Reflect, Promise("a", "b"), typeof Proxy, TypeError("/x/y"), typeof globalThis.join, v, cns.v, dns.d, Object.keys(dns), typeof g.Object.create];\n',
+    'syntax.mjs': 'import { sep as SyntaxError } from "node:path";\nimport * as ns from "./c.cjs";\nconst g = Function("return this")();\ng.__r = [SyntaxError, ns.v, typeof Object.create];\n',
+  });
+  await assertSameAsNode(tmp, ['forms.mjs', 'syntax.mjs'], { formats: ['esm', 'cjs'], modes: ['host'], bundleOptions: ext });
+  const code = bundle({ entry: path.join(tmp, 'forms.mjs'), format: 'esm', ...ext }).code;
+  assert.match(code, /import \{ "default" as Object\$1 \} from "node:path"/);
+}));
