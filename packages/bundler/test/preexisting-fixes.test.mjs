@@ -1757,3 +1757,85 @@ test('Sol 29th review: inherited module.exports on first require and zero descri
     }
   }
 }));
+
+test('Sol 30th review + Carbon consult: external throwing getter, prototype Proxy trap, post-require default replace, and throwing named getter', withTmp('pulsec-pre-cjs-sol30-', async (tmp) => {
+  // M1: external boot module defining throwing getter on Object.getPrototypeOf does not break plain CJS default import.
+  writeFiles(tmp, {
+    'boot.mjs': 'Object.defineProperty(Object, "getPrototypeOf", { configurable: true, get() { throw new Error("unexpected getPrototypeOf read"); } });\n',
+    'dep1.cjs': 'module.exports = 42;\n',
+    'entry1.mjs': 'import "./boot.mjs";\nimport x from "./dep1.cjs";\nexport const result = x;\n',
+  });
+  const origGpo = Object.getOwnPropertyDescriptor(Object, 'getPrototypeOf');
+  try {
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const out = path.join(tmp, `m1-${splitting}-${minify}`);
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+        fs.copyFileSync(path.join(tmp, 'boot.mjs'), path.join(out, 'boot.mjs'));
+        for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs')], format: 'esm', external: ['./boot.mjs'], splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+        }
+        try {
+          assert.equal((await import(path.join(out, 'entry1.js'))).result, 42, `m1 splitting=${splitting} minify=${minify}`);
+        } finally {
+          Object.defineProperty(Object, 'getPrototypeOf', origGpo);
+        }
+      }
+    }
+  } finally {
+    Object.defineProperty(Object, 'getPrototypeOf', origGpo);
+  }
+
+  // M2: inherited module.exports via prototype Proxy does not trigger extra getOwnPropertyDescriptor trap.
+  writeFiles(tmp, {
+    'dep2.cjs': 'let reads = 0;\nexports.x = 1;\nexports.reads = () => reads;\nObject.setPrototypeOf(module, new Proxy({ exports }, { getOwnPropertyDescriptor(target, key) { if (key === "exports") reads++; return Reflect.getOwnPropertyDescriptor(target, key); } }));\ndelete module.exports;\n',
+    'entry2.mjs': 'import { x, reads } from "./dep2.cjs";\nexport const result = [x, reads()];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Carbon prevention 1: replacing module.exports via require() before default import is reflected by `import d from`.
+  writeFiles(tmp, {
+    'dep3.cjs': 'exports.v = 1;\nexports.replace = () => { module.exports = { v: 2 }; };\n',
+    'pre3.cjs': 'require("./dep3.cjs").replace();\n',
+    'entry3.mjs': 'import "./pre3.cjs";\nimport d from "./dep3.cjs";\nexport const result = d.v;\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `p1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry3.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out, 'entry3.js'))).result, 2, `p1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Carbon prevention 3: throwing named getter is evaluated once on first read (boom:1, not boom:2).
+  writeFiles(tmp, {
+    'boom.cjs': 'let reads = 0;\nObject.defineProperty(exports, "x", { enumerable: true, get() { throw new Error("boom:" + ++reads); } });\n',
+    'entry4.mjs': 'import { x } from "./boom.cjs";\nexport const result = x;\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `p3-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry4.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      await assert.rejects(import(path.join(out, 'entry4.js')), /boom:1/, `p3 splitting=${splitting} minify=${minify}`);
+    }
+  }
+}));
