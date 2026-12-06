@@ -3249,14 +3249,18 @@ static bool bnd_decl_call_may_use_this(const bnd_mod_t *m, uint32_t decl_idx) {
       uint32_t wl = we - ws;
       bool prev_is_member_dot = (prev_non_ws == '.');
       if (nested_this_depth == 0U && !prev_is_member_dot) {
-        if ((wl == 8U && memcmp(m->js + ws, "function", 8U) == 0) || (wl == 5U && memcmp(m->js + ws, "class", 5U) == 0)) {
+        if (wl == 8U && memcmp(m->js + ws, "function", 8U) == 0) {
           next_brace_binds_this = true;
-        } else if (wl == 4U && memcmp(m->js + ws, "this", 4U) == 0) {
+        } else if ((wl == 5U && memcmp(m->js + ws, "class", 5U) == 0) ||
+                   (wl == 4U && memcmp(m->js + ws, "this", 4U) == 0)) {
           return true;
         }
       }
+      bool is_ctx_kw = !prev_is_member_dot &&
+        ((wl == 2U && memcmp(m->js + ws, "of", 2U) == 0) ||
+         (wl == 5U && (memcmp(m->js + ws, "await", 5U) == 0 || memcmp(m->js + ws, "yield", 5U) == 0)));
       prev_can_div = prev_is_member_dot || !bnd_is_regex_prefix_kw(m->js, ws, wl);
-      prev_non_ws = 'a';
+      prev_non_ws = is_ctx_kw ? 'I' : 'a';
       cur = we;
       continue;
     }

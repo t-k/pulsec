@@ -2334,6 +2334,31 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         delete Object.prototype.value;
       }
     }
+
+    // Sol 43rd M1 & M2: computed class property in template and division after contextual keyword `of` preserve namespace `this`.
+    writeFiles(tmp, {
+      'dep43a.mjs': 'export const x = 1;\nexport function f() { return `${new (class { [this.x] = 7 })()[1]}`; }\n',
+      'entry43a.mjs': 'import * as ns from "./dep43a.mjs";\nexport const result = ns.f();\n',
+      'dep43b.mjs': 'export const x = 4;\nexport function f(of = 8) { return of / this.x / 2; }\n',
+      'entry43b.mjs': 'import * as ns from "./dep43b.mjs";\nexport const result = ns.f();\n',
+    });
+    for (const minify of [false, true]) {
+      const out43a = path.join(tmp, `sol43-m1-${minify}`);
+      fs.mkdirSync(out43a, { recursive: true });
+      fs.writeFileSync(path.join(out43a, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry43a.mjs')], format: 'esm', splitting: false, treeshake: true, minify }).chunks) {
+        fs.writeFileSync(path.join(out43a, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out43a, 'entry43a.js'))).result, '7', `sol43-m1 minify=${minify}`);
+
+      const out43b = path.join(tmp, `sol43-m2-${minify}`);
+      fs.mkdirSync(out43b, { recursive: true });
+      fs.writeFileSync(path.join(out43b, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry43b.mjs')], format: 'esm', splitting: false, treeshake: true, minify }).chunks) {
+        fs.writeFileSync(path.join(out43b, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out43b, 'entry43b.js'))).result, 1, `sol43-m2 minify=${minify}`);
+    }
   } finally {
     Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
     for (const k of fpKeys) delete Function.prototype[k];
