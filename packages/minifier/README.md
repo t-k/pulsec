@@ -42,6 +42,8 @@ const result = minify(`
 console.log(result.code);
 ```
 
+With `identifiers: true`, renaming changes what `fn.name` and `Class.name` return. Set `keepNames: true` if the program reads `.name`.
+
 ## CLI
 
 ```bash

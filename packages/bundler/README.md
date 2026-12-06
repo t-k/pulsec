@@ -55,6 +55,34 @@ await server.listen();
 await server.close();
 ```
 
+## Semantics and known limitations
+
+The bundle is meant to behave like the unbundled program run by Node.js. The differences below are deliberate. When an output format cannot express what a source needs, the build fails with a diagnostic that names the file and position.
+
+### CommonJS interop follows bundler conventions
+
+An ES module that imports a CommonJS module sees it the way esbuild and webpack present it, not the way Node.js does:
+
+- The namespace holds every own enumerable property of `module.exports`, plus `default`. Node.js lists only the names its static lexer finds, and adds a `"module.exports"` key that pulsec does not provide.
+- `default` is `module.exports`, or `module.exports.default` when the module sets `__esModule`.
+- A named import that Node.js rejects at link time is accepted and reads the property at run time. An example is `import { x } from './d.cjs'` where `d.cjs` runs `module.exports = { x: 1 }`.
+- Named imports and namespace properties hold the values `module.exports` had when the module finished loading. Later assignments to `exports.x` are visible through `default.x` only.
+
+### Limits of CommonJS in a bundle
+
+- A CommonJS module is wrapped as `function (exports, module)`. Its top-level `arguments` has length 2, and `arguments[1]` is `module`. Node.js passes five arguments (`exports`, `require`, `module`, `__filename`, `__dirname`). Use the named bindings.
+- Free references to `require`, `__filename` and `__dirname` are left as they are. With `format: 'cjs'`, and with `format: 'iife'` loaded as a CommonJS file, they refer to the output file, not to the source file. With `format: 'esm'` they are not defined unless the host defines them.
+- With `format: 'esm'` the whole output is an ES module, so CommonJS modules and plain scripts in it run in strict mode. With `'cjs'` and `'iife'` they keep sloppy mode.
+- An ES module that is reached only through `require()` is evaluated when the bundle starts, in dependency order. Node.js evaluates it when the `require()` call runs, and never if the call does not run.
+
+### Function and class names
+
+`minify: true` shortens names, and two modules that declare the same top-level name get distinct names in the bundle (`helper` and `helper$1`). Both change what `fn.name` and `Class.name` return. Set `keepNames: true` if the program reads `.name`. It keeps the original value in both cases.
+
+### The `iife` global
+
+`globalName` receives an object whose properties are getters, so `Lib.count` follows a later change to an exported `let`. A copy such as `Object.assign({}, Lib)` or `const { count } = Lib` holds the value at the time of the copy.
+
 ## CLI
 
 ```bash
