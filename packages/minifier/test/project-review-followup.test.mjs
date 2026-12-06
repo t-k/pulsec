@@ -851,3 +851,41 @@ test('round 5: method keys preserve the enclosing async or generator context', a
     sameResult('const o={get ' + key + '(){return 3},set ' + key + '(v){this.v=v}};o.' + access + '=4;return [o.v,o.' + access + ']');
   }
 });
+
+const literalNames = ['true', 'false', 'null', 'undefined', 'Infinity'];
+
+test('literal spellings in property and pattern names survive syntax compression', () => {
+  for (const name of literalNames) {
+    const sources = [
+      `const {${name}:x}={${name}:1};return x`,
+      `let x;({nested:{${name}:x}}={nested:{${name}:2}});return x`,
+      `class C{static ${name}=3}return [Object.keys(C),C.${name}]`,
+      `let n=1;class C{x=n++\n${name}=3}return new C().${name}`,
+      `const o={get ${name}(){return 4}};return o?.${name}`,
+    ];
+    for (const source of sources) {
+      for (const identifiers of [true, false]) {
+        const { code } = minify(source, { identifiers });
+        assert.deepEqual(new Function(code)(), new Function(source)(), code);
+      }
+    }
+  }
+});
+
+test('literal spellings in import and export names match the original module namespace', async () => {
+  const url = (source) => 'data:text/javascript,' + encodeURIComponent(source);
+  for (const name of literalNames) {
+    const source = `const x=1;export{x as ${name}}`;
+    const dep = JSON.stringify(url(source));
+    for (const input of [source, `import{${name} as local}from ${dep};export{local}`,
+                         `export{${name} as published}from ${dep}`, `export * as ${name} from ${dep}`]) {
+      const ns = await import(url(input));
+      for (const module of [true, false]) {
+        for (const identifiers of [true, false]) {
+          const { code } = minify(input, { module, identifiers });
+          assert.deepEqual(Object.entries(await import(url(code))), Object.entries(ns), code);
+        }
+      }
+    }
+  }
+});

@@ -3579,6 +3579,27 @@ static void min_advance_utf16_pos(const uint8_t *buf, size_t *pos, size_t target
   *pos = p;
 }
 
+/* A spelling such as `true` can be an IdentifierName in a pattern, member or module list,
+ * even when scope analysis is disabled. Only shorten it after an expression introducer. */
+static bool literal_value_position(const uint8_t *src, const min_tok_t *toks, uint32_t i, uint32_t next, uint32_t n) {
+  uint32_t pi = prev_code_idx(toks, i);
+  if (pi == UINT32_MAX) return false;
+  const min_tok_t *prev = &toks[pi];
+  if (prev->kind == MT_PUNCT) {
+    if (is_punct_ch(src, prev, ',')) {
+      /* The last argument or array element cannot be an exported name or a property key. */
+      return next < n && (is_punct_ch(src, &toks[next], ')') || is_punct_ch(src, &toks[next], ']'));
+    }
+    if (is_punct_ch(src, prev, '(') || is_punct_ch(src, prev, '[') || is_punct_ch(src, prev, ':')) return true;
+    return !is_postfix_update(prev) && strchr("=!?+-*/%&|^~<>", prev->first_ch) != NULL;
+  }
+  if (tmpl_opens_subst(src, prev)) return true;
+  if (prev->kind != MT_IDENT || (toks[i].flags & MTF_HAD_NL)) return false;
+  return tok_eq(src, prev, "return", 6U) || tok_eq(src, prev, "throw", 5U) ||
+         tok_eq(src, prev, "default", 7U) || tok_eq(src, prev, "case", 4U) ||
+         tok_eq(src, prev, "typeof", 6U) || tok_eq(src, prev, "void", 4U);
+}
+
 static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_opts_t *opts,
                         const min_scope_ctx_t *sc, tmt_min_buf_t *out, tmt_min_map_t *out_map) {
   min_tok_t *toks = tv->items;
@@ -3913,7 +3934,7 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                            is_punct_ch(src, &toks[ni], '(') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '?' && src[toks[ni].start + 1U] == '.') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '*' && src[toks[ni].start + 1U] == '*')));
-      if (!unsafe_next) {
+      if (!unsafe_next && literal_value_position(src, toks, i, ni, n)) {
         if (tok_eq(src, &toks[i], "true", 4U)) {
           emit_ptr = (const uint8_t *)"!0";
           emit_len = 2U;
