@@ -5350,9 +5350,18 @@ typedef struct {
   const char *write_trap_name;
   const int32_t *stub_of_mod;
   const char *args_read;
-  const char *args_typeof;
+  const char *args_helper;
   bool esm_in_function;          /* cjs/iife: ES module code runs inside a function that has `arguments` */
 } emit_ctx_t;
+
+/* Script hosts and CommonJS loaders may evaluate the same IIFE in different scopes.
+ * Compile a fixed global reader on first use, before performing the observable lookup.
+ * Hosts which disable string compilation use the reader supplied by the output format. */
+static const char *const ARGS_READER =
+  "(fallback => { let read; return soft => { if (!read) { try {"
+  " read = (0, eval)('soft => soft ? typeof arguments : arguments');"
+  " } catch { read = fallback; } } return read(soft); }; })";
+static const char *const SCRIPT_ARGS = "(soft => soft ? typeof arguments : arguments)";
 
 static void bnd_pick_hfn_name(const bnd_mod_t *m, uint32_t di, char *out, size_t out_cap) {
   for (uint32_t salt = 0; salt < 10000U; salt++) {
@@ -6802,7 +6811,9 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     if (!m->stmts[rf->stmt_idx].is_live) continue;
     if (rf->flags & BND_REF_FREE_ARGUMENTS) {
       if (!ectx->splitting && (ectx->lazy_mods[mid] || (ectx->esm_in_function && bnd_mod_is_known_esm(m)))) {
-        const char *read = (rf->flags & BND_REF_TYPEOF_ARGUMENTS) ? ectx->args_typeof : ectx->args_read;
+        const char *read = ectx->args_read;
+        if (rf->flags & BND_REF_ARGUMENTS_TYPEOF_OPERATOR) read = ectx->args_helper;
+        if (rf->flags & BND_REF_TYPEOF_ARGUMENTS) read = "(1)";
         patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, read, (rf->flags & BND_REF_SHORTHAND) != 0, 0 };
         m->uses_args_helper = true;
       }
@@ -9751,11 +9762,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     out->error_message = bnd_strdup("Out of memory during emit preparation");
     return false;
   }
-  char args_helper[32], args_read[40], args_typeof[40];
+  char args_helper[32], args_read[40];
   snprintf(args_helper, sizeof(args_helper), "__args_m%u", g.mods[0].runtime_name_id);
   snprintf(args_read, sizeof(args_read), "(%s())", args_helper);
-  snprintf(args_typeof, sizeof(args_typeof), "(%s(1))", args_helper);
-  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod, args_read, args_typeof,
+  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod, args_read, args_helper,
                       opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE };
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
@@ -9936,10 +9946,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
      * also routes external imports through `require`; this one only adds the strict function.
      * `esm_strict_directive`: a chunk whose code comes only from files that are not known to be ES modules
      * (plain scripts) stays sloppy, as Node would run such a file. */
+    bool need_args_helper = false;
     bool esm_strict_directive = false;
     bool chunk_has_cjs = false;
-    if (opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE) {
-      for (uint32_t i = 0; i < cp->mod_count; i++) {
+    for (uint32_t i = 0; i < cp->mod_count; i++) {
+      if (g.mods[cp->mods[i]].uses_args_helper) need_args_helper = true;
+      if (opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE) {
         const bnd_mod_t *sm = &g.mods[cp->mods[i]];
         if (sm->is_cjs) chunk_has_cjs = true;
         else if (!lazy_mods[cp->mods[i]] && bnd_mod_is_known_esm(sm)) esm_strict_directive = true;
@@ -9951,13 +9963,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     bool wrap_esm_strict = wrap_cjs_esm_strict || (esm_strict_directive && !iife_is_strict);
     bool esm_strict_open = false;
     if (opts->format == TMT_BND_FMT_IIFE) {
-      const char *iife_head = iife_is_strict ? "(function() {\n\"use strict\";\n" : "(() => {\n";
       if (opts->global_name && opts->global_name[0]) {
         buf_cstr(&buf, "var ");
         buf_cstr(&buf, opts->global_name);
         buf_cstr(&buf, " = ");
       }
-      buf_cstr(&buf, iife_head);
+      buf_cstr(&buf, iife_is_strict ? "(function(" : "((");
+      if (need_args_helper) buf_cstr(&buf, args_helper);
+      buf_cstr(&buf, iife_is_strict ? ") {\n\"use strict\";\n" : ") => {\n");
     }
 
     bool want_sm = (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0;
@@ -10739,16 +10752,24 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (need_cjs_helper) {
       tmt_min_buf_append(&buf, (const uint8_t *)COMMONJS_HELPER, strlen(COMMONJS_HELPER));
     }
-    bool need_args_helper = false, need_val_helper = false, need_write_trap = false;
+    bool need_val_helper = false, need_write_trap = false;
     for (uint32_t i = 0; i < cp->mod_count; i++) {
-      if (g.mods[cp->mods[i]].uses_args_helper) need_args_helper = true;
       if (g.mods[cp->mods[i]].uses_val_helper) need_val_helper = true;
       if (g.mods[cp->mods[i]].uses_write_trap) need_write_trap = true;
     }
-    if (need_args_helper) {
+    if (need_args_helper && opts->format != TMT_BND_FMT_IIFE) {
       buf_cstr(&buf, "var ");
       buf_cstr(&buf, args_helper);
-      buf_cstr(&buf, " = (g => soft => { if (soft || 'arguments' in g) return g.arguments; throw new g.ReferenceError('arguments is not defined'); })(globalThis);\n");
+      buf_cstr(&buf, " = ");
+      if (opts->format == TMT_BND_FMT_ESM) {
+        buf_cstr(&buf, SCRIPT_ARGS);
+      } else {
+        buf_cstr(&buf, ARGS_READER);
+        buf_cstr(&buf, "(soft => { if (soft) return typeof globalThis.arguments;"
+                       " if ('arguments' in globalThis) return globalThis.arguments;"
+                       " throw new globalThis.ReferenceError('arguments is not defined'); })");
+      }
+      buf_cstr(&buf, ";\n");
     }
     if (need_val_helper) {
       buf_cstr(&buf, "var ");
@@ -12180,7 +12201,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
 
     if (opts->format == TMT_BND_FMT_IIFE) {
-      tmt_min_buf_append(&buf, (const uint8_t *)"})();\n", 6U);
+      buf_cstr(&buf, "})(");
+      if (need_args_helper) {
+        buf_cstr(&buf, ARGS_READER);
+        buf_cstr(&buf, SCRIPT_ARGS);
+      }
+      buf_cstr(&buf, ");\n");
     }
 
   assemble_chunk_done:

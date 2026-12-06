@@ -451,19 +451,20 @@ static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok
 
 /* Only typeof applied directly to an identifier tolerates an absent binding. Parentheses
  * preserve that reference, whereas a member access, call or tagged template first reads it. */
-static bool bnd_is_typeof_operand(const uint8_t *src, const bnd_tok_t *toks, uint32_t start,
-                                  uint32_t ident, uint32_t end) {
+static const bnd_tok_t *bnd_arguments_typeof_operator(const uint8_t *src, const bnd_tok_t *toks,
+                                                      uint32_t start, uint32_t ident, uint32_t end) {
   uint32_t left = ident, right = ident;
   while (left > start && right < end && b_is_p(src, &toks[left - 1U], '(') && b_is_p(src, &toks[right + 1U], ')')) {
     left--;
     right++;
   }
   if (left == start || (toks[left - 1U].flags & BTF_PROP_ACCESS) ||
-      !b_tok_eq(src, &toks[left - 1U], "typeof", 6U)) return false;
-  if (right == end) return true;
+      !b_tok_eq(src, &toks[left - 1U], "typeof", 6U)) return NULL;
+  if (right == end) return &toks[left - 1U];
   const bnd_tok_t *next = &toks[right + 1U];
-  return !(b_is_p(src, next, '.') || b_is_p(src, next, '[') || b_is_p(src, next, '(') ||
-           b_tok_eq(src, next, "?.", 2U) || (next->kind == BT_TEMPLATE && src[next->start] == '`'));
+  if (b_is_p(src, next, '.') || b_is_p(src, next, '[') || b_is_p(src, next, '(') ||
+      b_tok_eq(src, next, "?.", 2U) || (next->kind == BT_TEMPLATE && src[next->start] == '`')) return NULL;
+  return &toks[left - 1U];
 }
 
 /* Inspect tokens strictly before `tok_idx` (unwrapping enclosing `(`) in O(1) using the already-lexed token stream,
@@ -3681,7 +3682,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (!operand) continue;
         }
         uint32_t flags = BND_REF_FREE_ARGUMENTS | (is_shorthand ? BND_REF_SHORTHAND : 0U);
-        if (bnd_is_typeof_operand(src, toks, ts, k, te)) flags |= BND_REF_TYPEOF_ARGUMENTS;
+        const bnd_tok_t *op = bnd_arguments_typeof_operator(src, toks, ts, k, te);
+        if (op) {
+          if (mod_add_ref(m, op->start, op->len, stmt_idx, UINT32_MAX,
+                          BND_REF_FREE_ARGUMENTS | BND_REF_ARGUMENTS_TYPEOF_OPERATOR) < 0) goto oom;
+          flags |= BND_REF_TYPEOF_ARGUMENTS;
+        }
         if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, UINT32_MAX, flags) < 0) goto oom;
       }
 

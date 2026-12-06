@@ -1593,3 +1593,28 @@ async function compareAfterScript(tmp, setup, expr) {
 test('typeof an unbound arguments does not read global ReferenceError', withTmp('pulsec-args-error-', async tmp => {
   await compareAfterScript(tmp, 'Object.defineProperty(globalThis,"ReferenceError",{get(){throw new Error("getter")}})', 'typeof arguments');
 }));
+
+test('free arguments reads use the global lexical binding in script and CommonJS hosts', withTmp('pulsec-args-lexical-', async tmp => {
+  const setups = [
+    'let arguments = 17; globalThis.arguments = 42',
+    'let arguments = 17; globalThis.arguments = "property"',
+    'Object.defineProperty(globalThis,"ReferenceError",{get(){throw new Error("getter")}})',
+    'globalThis.reads = 0; Object.defineProperty(globalThis,"arguments",{get(){globalThis.reads++; throw new Error("read")}})',
+    'globalThis.reads = 0; Object.defineProperty(globalThis,"arguments",{get(){return ++globalThis.reads}})',
+    '',
+  ];
+  for (const setup of setups) {
+    for (const expr of ['arguments', 'typeof /* operand */ (\n(arguments))']) {
+      await compareAfterScript(tmp, setup, expr);
+    }
+  }
+}));
+
+test('standalone IIFE reads global lexical arguments with VM string compilation disabled', withTmp('pulsec-args-static-', async tmp => {
+  const entry = path.join(tmp, 'entry.mjs');
+  fs.writeFileSync(entry, 'export {}; globalThis.result = [typeof arguments, arguments, this];');
+  const ctx = vm.createContext({}, { codeGeneration: { strings: false } });
+  vm.runInContext('let arguments=17; globalThis.arguments=42;', ctx);
+  vm.runInContext(bundle({ entry, format: 'iife' }).code, ctx);
+  assert.deepEqual(Array.from(ctx.result), ['number', 17, undefined]);
+}));
