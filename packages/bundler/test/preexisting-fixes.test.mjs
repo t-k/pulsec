@@ -1954,4 +1954,38 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out, 'entry10.js'))).result, [['default'], true, 1], `sol33-m2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 34th M1: enumerating namespace keys does not perform a second getOwnPropertyDescriptor lookup on sv keys.
+  writeFiles(tmp, {
+    'dep11.cjs': 'exports.x = 1;\nlet count = 0;\nmodule.exports = new Proxy(exports, { getOwnPropertyDescriptor(target, key) { if (key === "x" && ++count === 2) throw new Error("second lookup"); return Reflect.getOwnPropertyDescriptor(target, key); } });\n',
+    'entry11.mjs': 'import * as ns from "./dep11.cjs";\nexport const result = Object.keys(ns).sort();\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol34-m1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry11.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry11.js'))).result, ['default', 'x'], `sol34-m1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Sol 34th M2: Proxy ownKeys hiding x does not trigger late getOwnPropertyDescriptor lookup or restore x.
+  writeFiles(tmp, {
+    'dep12.cjs': 'exports.x = 1;\nlet hidden = false;\nlet late = 0;\nObject.defineProperty(exports, "late", { configurable: true, get: () => late });\nmodule.exports = new Proxy(exports, { ownKeys() { hidden = true; return []; }, getOwnPropertyDescriptor(target, key) { if (hidden && key === "x") { late++; throw new Error("hidden x"); } return Reflect.getOwnPropertyDescriptor(target, key); } });\n',
+    'entry12.mjs': 'import * as ns from "./dep12.cjs";\nexport const result = [Object.keys(ns), ns.x === undefined, ns.default.x, ns.default.late];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol34-m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry12.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry12.js'))).result, [['default'], true, 1, 0], `sol34-m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
 }));
