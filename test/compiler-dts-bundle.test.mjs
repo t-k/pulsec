@@ -750,6 +750,14 @@ test('a namespace re-export holds the default export and what the module re-expo
     // Negative guard 3: unrelated external value star + mixed localExport and direct external re-export preserves type X.
     unrelatedExtValueStarKeepsDirectExtTypeReExport: { files: { 'a.ts': 'import { X } from "lib";\nexport { X };\n', 'b.ts': 'export { X } from "lib";\n', 'sub.ts': 'export * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "other";\nexport type * from "./sub";\n' },
       consumer: 'import type { X } from "./bundle"; declare const x: X; const v: 1 = x.x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n' },
+    // 16th Sol review Repro A (internal import & external import): localExport alongside star direct external re-export keeps type X under unrelated external star.
+    localExportWithStarDirectExtKeepsTypeUnderOtherStarInternal: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'import { X } from "./a";\nexport { X };\nexport * from "./a";\n', 'index.ts': 'export * from "other";\nexport type * from "./relay";\n' },
+      consumer: 'import { y, type X } from "./bundle"; declare const x: X; const one: 1 = x.x; const two: 2 = y;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n' },
+    localExportWithStarDirectExtKeepsTypeUnderOtherStarExternal: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'import { X } from "lib";\nexport { X };\nexport * from "./a";\n', 'index.ts': 'export * from "other";\nexport type * from "./relay";\n' },
+      consumer: 'import { y, type X } from "./bundle"; declare const x: X; const one: 1 = x.x; const two: 2 = y;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n' },
+    // 16th Sol review Repro B: explicit type-only localExport alongside star direct external type re-export keeps TS1362 against external value star.
+    localTypeExportWithStarDirectExtKeepsTypeOnlyAgainstFacade: { files: { 'a.ts': 'export type { X } from "lib";\n', 'relay.ts': 'import { X } from "lib";\nexport type { X };\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\nexport * from "facade";\n' },
+      consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

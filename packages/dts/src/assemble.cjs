@@ -1837,6 +1837,26 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     return false;
   };
+  const hasDirectExternalReExport = (f, name, seen = new Set()) => {
+    const key = `${f}\0${name}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    const mod = modules.get(f);
+    if (!mod) return false;
+    for (const ext of mod.externalReExports) {
+      if (ext.kind === 'named' && ext.items.some(i => i.exported === name)) return true;
+      if (ext.kind === 'ns' && ext.alias === name) return true;
+    }
+    for (const re of mod.reExports) {
+      if (re.kind === 'named') {
+        const it = re.items.find(i => i.exported === name);
+        if (it && hasDirectExternalReExport(re.target, it.imported, seen)) return true;
+      } else if (re.kind === 'star' && name !== 'default') {
+        if (hasDirectExternalReExport(re.target, name, seen)) return true;
+      }
+    }
+    return false;
+  };
   for (const name of memberNames(entry)) {
     if (name === 'default') continue;
     const r = resolveMember(entry, name, new Set());
@@ -1845,7 +1865,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-    } else if (r.typeOnly && r.viaLocalExport && hasUnshadowedExtValueStar(entry, name)) {
+    } else if (r.typeOnly && r.viaLocalExport && !hasDirectExternalReExport(entry, name) && hasUnshadowedExtValueStar(entry, name)) {
       entryPublicExports.delete(name);
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
