@@ -10748,7 +10748,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (need_args_helper) {
       buf_cstr(&buf, "var ");
       buf_cstr(&buf, args_helper);
-      buf_cstr(&buf, " = ((g, E) => soft => { if (soft || 'arguments' in g) return g.arguments; throw new E('arguments is not defined'); })(globalThis, globalThis.ReferenceError);\n");
+      buf_cstr(&buf, " = (g => soft => { if (soft || 'arguments' in g) return g.arguments; throw new g.ReferenceError('arguments is not defined'); })(globalThis);\n");
     }
     if (need_val_helper) {
       buf_cstr(&buf, "var ");

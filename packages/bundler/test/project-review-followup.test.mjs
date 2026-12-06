@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire, SourceMap } from 'node:module';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const { bundle } = require('../src/index.cjs');
@@ -1550,4 +1551,45 @@ test('round 5: generated module helpers do not capture user bindings', withTmp('
   for (const file of ['entry.mjs', 'arrow.mjs', 'load-name.mjs', 'entry.cjs', 'binding.cjs', 'eval.mjs']) {
     await assertEntrySameAsNode(tmp, file, { formats: ['cjs', 'iife'] });
   }
+}));
+
+// SourceTextModule requires a Node flag. Use the same realm setup for the original
+// module, the standalone script, and the bundle inside a CommonJS function.
+async function runAfterScript(setup, code, format) {
+  const ctx = vm.createContext({});
+  vm.runInContext(setup, ctx);
+  try {
+    if (format === 'esm') {
+      const mod = new vm.SourceTextModule(code, { context: ctx });
+      await mod.link(() => {});
+      await mod.evaluate();
+    } else if (format === 'iife') {
+      vm.runInContext(code, ctx);
+    } else {
+      const mod = { exports: {} };
+      vm.runInContext(`(function(module,exports){\n${code}\n})`, ctx)(mod, mod.exports);
+    }
+    return { value: ctx.result, reads: ctx.reads };
+  } catch (err) {
+    return { error: [err.name, err.message], reads: ctx.reads };
+  }
+}
+
+async function compareAfterScript(tmp, setup, expr) {
+  const source = `export {}; globalThis.result = ${expr};`;
+  const entry = path.join(tmp, 'entry.mjs');
+  fs.writeFileSync(entry, source);
+  const oracle = `const vm=require("node:vm"); (${runAfterScript})(...JSON.parse(require("node:fs").readFileSync(0,"utf8"))).then(v=>process.stdout.write(JSON.stringify(v)));`;
+  const expected = JSON.parse(execFileSync(process.execPath, ['--experimental-vm-modules', '--disable-warning=ExperimentalWarning', '-e', oracle], {
+    input: JSON.stringify([setup, source, 'esm']), encoding: 'utf8',
+  }));
+  for (const format of ['iife', 'cjs']) {
+    const { code } = bundle({ entry, format });
+    const actual = await runAfterScript(setup, code, format);
+    assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, `${format} ${expr}\n${code}`);
+  }
+}
+
+test('typeof an unbound arguments does not read global ReferenceError', withTmp('pulsec-args-error-', async tmp => {
+  await compareAfterScript(tmp, 'Object.defineProperty(globalThis,"ReferenceError",{get(){throw new Error("getter")}})', 'typeof arguments');
 }));
