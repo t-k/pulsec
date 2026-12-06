@@ -449,6 +449,23 @@ static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok
   return false;
 }
 
+/* Only typeof applied directly to an identifier tolerates an absent binding. Parentheses
+ * preserve that reference, whereas a member access, call or tagged template first reads it. */
+static bool bnd_is_typeof_operand(const uint8_t *src, const bnd_tok_t *toks, uint32_t start,
+                                  uint32_t ident, uint32_t end) {
+  uint32_t left = ident, right = ident;
+  while (left > start && right < end && b_is_p(src, &toks[left - 1U], '(') && b_is_p(src, &toks[right + 1U], ')')) {
+    left--;
+    right++;
+  }
+  if (left == start || (toks[left - 1U].flags & BTF_PROP_ACCESS) ||
+      !b_tok_eq(src, &toks[left - 1U], "typeof", 6U)) return false;
+  if (right == end) return true;
+  const bnd_tok_t *next = &toks[right + 1U];
+  return !(b_is_p(src, next, '.') || b_is_p(src, next, '[') || b_is_p(src, next, '(') ||
+           b_tok_eq(src, next, "?.", 2U) || (next->kind == BT_TEMPLATE && src[next->start] == '`'));
+}
+
 /* Inspect tokens strictly before `tok_idx` (unwrapping enclosing `(`) in O(1) using the already-lexed token stream,
  * immune to line/block comments and regex literals (e.g. `/[//]/.test(""); ++x`, `delete ( // c\n ns.x)`). */
 static uint32_t b_ref_prev_flags(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_idx, uint32_t tok_idx) {
@@ -1855,7 +1872,7 @@ static bool b_is_keyword_like(const uint8_t *w, uint32_t len) {
     "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
     "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
     "let", "static", "await", "async", "of", "get", "set", "implements", "interface", "package", "private",
-    "protected", "public", "arguments", "eval", "undefined", "as", "from", "target", "meta",
+    "protected", "public", "eval", "undefined", "as", "from", "target", "meta",
   };
   for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
     if (strlen(kws[i]) == len && memcmp(kws[i], w, len) == 0) return true;
@@ -2569,10 +2586,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
   /* Generated calls can occur in any scope, including CommonJS code emitted verbatim.
    * Keep every identifier with a runtime-helper prefix, even if it is never referenced. */
+  bool has_arguments_name = false;
   for (uint32_t ti = 0; ti < n; ti++) {
     const bnd_tok_t *t = &toks[ti];
     if (t->kind != BT_IDENT || t->len < 8U) continue;
     const uint8_t *name = src + t->start;
+    if (b_tok_eq(src, t, "arguments", 9U)) has_arguments_name = true;
     if (name[0] != '_' || name[1] != '_') continue;
     if ((t->len > 8U && memcmp(name, "__load_m", 8U) == 0) ||
         (t->len > 10U && memcmp(name, "__import_m", 10U) == 0) ||
@@ -3145,6 +3164,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             bnd_local_frame_t *paf = &frames[fdepth + 1U];
             paf->count = 0;
             paf->is_fn_frame = true;
+            if (has_arguments_name && !is_arrow_list && !bnd_frame_add(m, paf, bnd_fnv1a_cstr("arguments"))) goto oom;
             /* A named function expression binds its own name inside itself only. */
             if (is_fn_list && fn_params_self_h) bnd_frame_add(m, paf, fn_params_self_h);
             bnd_collect_params_to_frame(m, src, toks, k, pcp, paf);
@@ -3356,7 +3376,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
 
       /* `for` / `for await` header tracking for contextual `of` keyword */
       if (b_tok_eq(src, &toks[k], "for", 3U)) {
-        pending_for_paren = true;
+        /* In a member list, for(...) is a method with its own parameter frame. */
+        pending_for_paren = !(obj_sp && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U));
         continue;
       }
       if (pending_for_paren && !b_tok_eq(src, &toks[k], "await", 5U)) {
@@ -3647,6 +3668,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, (uint32_t)dec_i, rflags) < 0 ||
             !stmt_add_ref_decl(st, (uint32_t)dec_i, decl_gen, cur_gen)) goto oom;
         continue;
+      }
+
+      if (b_tok_eq(src, &toks[k], "arguments", 9U)) {
+        const bnd_tok_t *prev = k > ts ? &toks[k - 1U] : NULL;
+        if (prev && !(toks[k].flags & BTF_HAD_NL) &&
+            (b_tok_eq(src, prev, "break", 5U) || b_tok_eq(src, prev, "continue", 8U))) continue;
+        if (k < te && b_is_p(src, &toks[k + 1U], ':')) {
+          /* A labelled statement can start here only if no preceding operator takes this name. */
+          bool operand = prev && b_is_p(src, prev, ':') ? bnd_colon_is_conditional(src, toks, ts, k - 1U) :
+                         bnd_kw_begins_expression(src, toks, ts, k);
+          if (!operand) continue;
+        }
+        uint32_t flags = BND_REF_FREE_ARGUMENTS | (is_shorthand ? BND_REF_SHORTHAND : 0U);
+        if (bnd_is_typeof_operand(src, toks, ts, k, te)) flags |= BND_REF_TYPEOF_ARGUMENTS;
+        if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, UINT32_MAX, flags) < 0) goto oom;
       }
 
       /* Unbound global identifier: record so scope hoisting never collides with it */

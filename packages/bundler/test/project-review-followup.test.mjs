@@ -1482,6 +1482,61 @@ test('lines after a multi-line `import()` keep their place in the source map', w
   }
 }));
 
+test('round 5: ESM arguments references follow Node in fresh CJS and IIFE contexts', withTmp('pulsec-args-', async (tmp) => {
+  const cases = {
+    private: 'export class C{#arguments=7;read(){return this.#arguments}}globalThis.__followup=new C().read()',
+    field: 'export class C{arguments=17}globalThis.__followup=new C().arguments',
+    method: 'export {};globalThis.__followup=({f(a=arguments[1]){return a}}).f(undefined,8)',
+    computed: 'export {};globalThis.__followup=(new class { ["f"](a=()=>arguments[1]){return a()} }).f(undefined,9)',
+    ternary: 'export {};globalThis.__followup=true?typeof arguments:"unused"',
+    global: 'export {};globalThis.arguments=42;globalThis.__followup=arguments',
+    shorthand: 'export {};globalThis.arguments=7;globalThis.__followup=[({arguments}).arguments,(()=>arguments)()]',
+    escaped: String.raw`export {};globalThis.__followup=typeof arg\u0075ments`,
+    label: 'export {};arguments: for (;;) {break arguments}globalThis.__followup=3',
+    caseKey: 'export {};globalThis.arguments=5;switch(5){case false?0:arguments:globalThis.__followup=5}',
+    reserved: 'export {};globalThis.__followup=({for(a=arguments[1]){return a}}).for(undefined,3)',
+    lookup: 'export {};const read=()=>({arguments});globalThis.arguments=1;const a=read();globalThis.arguments=8;globalThis.__followup=[a.arguments,read().arguments]',
+    scope: 'export {};globalThis.__followup=[this===undefined, (function(){return this})()===undefined, typeof (arguments), (()=>{try{return typeof arguments.length}catch(e){return e.name}})()]',
+  };
+  const failures = [];
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'arguments');
+  try {
+    for (const [name, source] of Object.entries(cases)) {
+      delete globalThis.arguments;
+      const file = path.join(tmp, name + '.mjs');
+      fs.writeFileSync(file, source);
+      await import(file);
+      const expected = globalThis.__followup;
+      if (name === 'global') assert.equal(expected, globalThis.arguments);
+      for (const format of ['cjs', 'iife']) {
+        try {
+          const { code } = bundle({ entry: file, format });
+          assert.deepEqual(await runInEmptyContext(code), expected);
+          if (format === 'iife') {
+            const ctx = vm.createContext({});
+            vm.runInContext(code, ctx);
+            assert.deepEqual(JSON.parse(JSON.stringify(ctx.__followup)), expected);
+          } else {
+            delete globalThis.arguments;
+            delete globalThis.__followup;
+            const out = path.join(tmp, name + '.cjs');
+            fs.writeFileSync(out, code);
+            require(out);
+            assert.deepEqual(globalThis.__followup, expected);
+          }
+        } catch (err) {
+          failures.push([name, format, err.message]);
+        }
+      }
+    }
+  } finally {
+    delete globalThis.__followup;
+    delete globalThis.arguments;
+    if (original) Object.defineProperty(globalThis, 'arguments', original);
+  }
+  assert.deepEqual(failures, []);
+}));
+
 test('round 5: generated module helpers do not capture user bindings', withTmp('pulsec-helper-names-', async (tmp) => {
   writeFiles(tmp, {
     'dep.mjs': 'export const v=5',

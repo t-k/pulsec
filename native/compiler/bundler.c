@@ -5349,6 +5349,8 @@ typedef struct {
   const char *val_helper_name;
   const char *write_trap_name;
   const int32_t *stub_of_mod;
+  const char *args_read;
+  const char *args_typeof;
   bool esm_in_function;          /* cjs/iife: ES module code runs inside a function that has `arguments` */
 } emit_ctx_t;
 
@@ -6798,6 +6800,14 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   for (uint32_t r = 0; r < m->ref_count; r++) {
     bnd_ref_t *rf = &m->refs[r];
     if (!m->stmts[rf->stmt_idx].is_live) continue;
+    if (rf->flags & BND_REF_FREE_ARGUMENTS) {
+      if (!ectx->splitting && (ectx->lazy_mods[mid] || (ectx->esm_in_function && bnd_mod_is_known_esm(m)))) {
+        const char *read = (rf->flags & BND_REF_TYPEOF_ARGUMENTS) ? ectx->args_typeof : ectx->args_read;
+        patches[pcount++] = (patch_t){ rf->start, rf->start + rf->len, read, (rf->flags & BND_REF_SHORTHAND) != 0, 0 };
+        m->uses_args_helper = true;
+      }
+      continue;
+    }
     if (rf->flags & BND_REF_IS_IMPORT) {
       bnd_import_binding_t *ib = &m->imports[rf->target_idx];
       const char *rep = NULL;
@@ -7087,237 +7097,6 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         temp_strs[tcount++] = q;
         patches[pcount++] = (patch_t){ rq->start, rq->end, q, false, 0 };
       }
-    }
-  }
-
-  /* 3b. Top-level `arguments` isolation inside generator-wrapped lazy/promoted ESM modules (Sol R2 #4, R3 #5), and
-   *     in every ES module of a cjs or iife bundle, whose code runs inside a function (the strict function, the
-   *     iife, or Node's CommonJS wrapper):
-   *     Inside `function*()`, bare `arguments` resolves to the wrapper's Arguments object instead of being
-   *     undeclared (`typeof arguments === "undefined"`, direct read throws `ReferenceError`).
-   *     Rewrite bare top-level (outside inner `function` & object/class method bodies) `arguments` identifiers
-   *     to `__esm_no_arguments`, while skipping regex literals and descending into template `${...}` expressions. */
-  if (!ectx->splitting && ectx->lazy_mods && !m->is_cjs && m->js && m->js_len >= 9U &&
-      (ectx->lazy_mods[mid] || (ectx->esm_in_function && bnd_mod_is_known_esm(m))) &&
-      strstr((const char *)m->js, "arguments") != NULL) {
-    uint32_t fn_braces[64];
-    uint32_t fn_depth = 0;
-    uint32_t tpl_braces[64];
-    uint32_t tpl_depth = 0;
-    uint8_t paren_is_fn[64];
-    uint8_t paren_is_ctrl_cond[64];
-    uint32_t paren_d = 0;
-    uint32_t brace_d = 0;
-    bool pending_fn_brace = false;
-    bool last_rparen_was_method = false;
-    bool prev_can_div = false;
-    bool prev_can_start_method_params = false;
-    bool prev_is_ctrl_cond_kw = false;
-    uint32_t k = 0;
-    uint8_t prev_non_ws = 0;
-    while (k < m->js_len) {
-      uint8_t c = m->js[k];
-      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { k++; continue; }
-      if (c == '/' && k + 1U < m->js_len && m->js[k + 1U] == '/') {
-        k += 2U; while (k < m->js_len && m->js[k] != '\n' && m->js[k] != '\r') k++; continue;
-      }
-      if (c == '/' && k + 1U < m->js_len && m->js[k + 1U] == '*') {
-        k += 2U; while (k + 1U < m->js_len && !(m->js[k] == '*' && m->js[k + 1U] == '/')) k++;
-        if (k + 1U < m->js_len) k += 2U;
-        continue;
-      }
-      if (c == '/' && !prev_can_div) {
-        /* Regex literal: skip including character classes `[...]` and escapes */
-        k++;
-        bool in_cc = false;
-        while (k < m->js_len) {
-          uint8_t rc = m->js[k];
-          if (rc == '\\' && k + 1U < m->js_len) { k += 2U; continue; }
-          if (rc == '[') { in_cc = true; k++; continue; }
-          if (rc == ']') { in_cc = false; k++; continue; }
-          if (rc == '/' && !in_cc) { k++; break; }
-          if (rc == '\n' || rc == '\r') break;
-          k++;
-        }
-        while (k < m->js_len && ((m->js[k] >= 'a' && m->js[k] <= 'z') || (m->js[k] >= 'A' && m->js[k] <= 'Z'))) k++;
-        prev_non_ws = '/';
-        prev_can_div = true;
-        prev_can_start_method_params = false;
-        continue;
-      }
-      if (c == '\'' || c == '"') {
-        uint8_t q = c; k++;
-        while (k < m->js_len && m->js[k] != q) { if (m->js[k] == '\\' && k + 1U < m->js_len) k++; k++; }
-        if (k < m->js_len) k++;
-        prev_non_ws = q;
-        prev_can_div = true;
-        prev_can_start_method_params = true;
-        continue;
-      }
-      if (c == '`') {
-        k++;
-        while (k < m->js_len) {
-          if (m->js[k] == '\\' && k + 1U < m->js_len) { k += 2U; continue; }
-          if (m->js[k] == '`') { k++; prev_non_ws = '`'; prev_can_div = true; prev_can_start_method_params = false; break; }
-          if (m->js[k] == '$' && k + 1U < m->js_len && m->js[k + 1U] == '{') {
-            k += 2U;
-            if (tpl_depth < 64U) tpl_braces[tpl_depth++] = brace_d;
-            brace_d++;
-            prev_non_ws = '{';
-            prev_can_div = false;
-            prev_can_start_method_params = false;
-            break;
-          }
-          k++;
-        }
-        continue;
-      }
-      if (c == '(') {
-        if (paren_d < 64U) {
-          paren_is_fn[paren_d] = prev_can_start_method_params ? 1U : 0U;
-          paren_is_ctrl_cond[paren_d] = prev_is_ctrl_cond_kw ? 1U : 0U;
-        }
-        paren_d++;
-        prev_non_ws = '(';
-        prev_can_div = false;
-        prev_can_start_method_params = false;
-        prev_is_ctrl_cond_kw = false;
-        k++; continue;
-      }
-      if (c == ')') {
-        if (paren_d > 0) paren_d--;
-        last_rparen_was_method = (paren_d < 64U && paren_is_fn[paren_d] != 0U);
-        bool was_ctrl_cond = (paren_d < 64U && paren_is_ctrl_cond[paren_d] != 0U);
-        prev_non_ws = ')';
-        prev_can_div = !was_ctrl_cond;
-        prev_can_start_method_params = false;
-        prev_is_ctrl_cond_kw = false;
-        k++; continue;
-      }
-      if (c == '{') {
-        brace_d++;
-        if (pending_fn_brace || (prev_non_ws == ')' && last_rparen_was_method)) {
-          if (fn_depth < 64U) fn_braces[fn_depth++] = brace_d;
-          pending_fn_brace = false;
-        }
-        last_rparen_was_method = false;
-        prev_non_ws = '{';
-        prev_can_div = false;
-        prev_can_start_method_params = false;
-        k++; continue;
-      }
-      if (c == '}') {
-        if (tpl_depth > 0 && tpl_braces[tpl_depth - 1U] + 1U == brace_d) {
-          tpl_depth--;
-          if (brace_d > 0) brace_d--;
-          k++;
-          while (k < m->js_len) {
-            if (m->js[k] == '\\' && k + 1U < m->js_len) { k += 2U; continue; }
-            if (m->js[k] == '`') { k++; prev_non_ws = '`'; prev_can_div = true; prev_can_start_method_params = false; break; }
-            if (m->js[k] == '$' && k + 1U < m->js_len && m->js[k + 1U] == '{') {
-              k += 2U;
-              if (tpl_depth < 64U) tpl_braces[tpl_depth++] = brace_d;
-              brace_d++;
-              prev_non_ws = '{';
-              prev_can_div = false;
-              prev_can_start_method_params = false;
-              break;
-            }
-            k++;
-          }
-          continue;
-        }
-        if (fn_depth > 0 && fn_braces[fn_depth - 1U] == brace_d) fn_depth--;
-        if (brace_d > 0) brace_d--;
-        prev_non_ws = '}';
-        prev_can_div = false;
-        prev_can_start_method_params = false;
-        k++; continue;
-      }
-      if (c >= '0' && c <= '9') {
-        while (k < m->js_len && ((m->js[k] >= '0' && m->js[k] <= '9') || (m->js[k] >= 'a' && m->js[k] <= 'z') ||
-                                 (m->js[k] >= 'A' && m->js[k] <= 'Z') || m->js[k] == '.' || m->js[k] == '_')) k++;
-        prev_non_ws = '0';
-        prev_can_div = true;
-        prev_can_start_method_params = true;
-        continue;
-      }
-      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
-        uint32_t s = k++;
-        while (k < m->js_len && ((m->js[k] >= 'a' && m->js[k] <= 'z') || (m->js[k] >= 'A' && m->js[k] <= 'Z') ||
-                                 (m->js[k] >= '0' && m->js[k] <= '9') || m->js[k] == '_' || m->js[k] == '$')) k++;
-        uint32_t ilen = k - s;
-        bool is_kw_prefix = false;
-        bool is_ctrl_kw = false;
-        bool is_ctrl_cond_kw = false;
-        if (prev_non_ws != '.') {
-          if (ilen == 8U && memcmp(m->js + s, "function", 8U) == 0) {
-            pending_fn_brace = true;
-            is_kw_prefix = true;
-          } else if ((ilen == 2U && (memcmp(m->js + s, "if", 2U) == 0 || memcmp(m->js + s, "in", 2U) == 0 ||
-                                     memcmp(m->js + s, "of", 2U) == 0 || memcmp(m->js + s, "do", 2U) == 0)) ||
-                     (ilen == 3U && (memcmp(m->js + s, "for", 3U) == 0 || memcmp(m->js + s, "new", 3U) == 0)) ||
-                     (ilen == 4U && (memcmp(m->js + s, "with", 4U) == 0 || memcmp(m->js + s, "case", 4U) == 0 ||
-                                     memcmp(m->js + s, "void", 4U) == 0 || memcmp(m->js + s, "else", 4U) == 0)) ||
-                     (ilen == 5U && (memcmp(m->js + s, "while", 5U) == 0 || memcmp(m->js + s, "catch", 5U) == 0 ||
-                                     memcmp(m->js + s, "throw", 5U) == 0 || memcmp(m->js + s, "await", 5U) == 0 ||
-                                     memcmp(m->js + s, "yield", 5U) == 0)) ||
-                     (ilen == 6U && (memcmp(m->js + s, "switch", 6U) == 0 || memcmp(m->js + s, "return", 6U) == 0 ||
-                                     memcmp(m->js + s, "typeof", 6U) == 0 || memcmp(m->js + s, "delete", 6U) == 0)) ||
-                     (ilen == 10U && memcmp(m->js + s, "instanceof", 10U) == 0)) {
-            is_kw_prefix = true;
-            is_ctrl_kw = true;
-            if ((ilen == 2U && memcmp(m->js + s, "if", 2U) == 0) ||
-                (ilen == 3U && memcmp(m->js + s, "for", 3U) == 0) ||
-                (ilen == 4U && memcmp(m->js + s, "with", 4U) == 0) ||
-                (ilen == 5U && memcmp(m->js + s, "while", 5U) == 0)) {
-              is_ctrl_cond_kw = true;
-            }
-          } else if (fn_depth == 0 && !pending_fn_brace && ilen == 9U && memcmp(m->js + s, "arguments", 9U) == 0) {
-            uint32_t np = k;
-            while (np < m->js_len) {
-              if (m->js[np] == ' ' || m->js[np] == '\t' || m->js[np] == '\r' || m->js[np] == '\n') { np++; continue; }
-              if (m->js[np] == '/' && np + 1U < m->js_len && m->js[np + 1U] == '/') {
-                np += 2U; while (np < m->js_len && m->js[np] != '\n' && m->js[np] != '\r') np++; continue;
-              }
-              if (m->js[np] == '/' && np + 1U < m->js_len && m->js[np + 1U] == '*') {
-                np += 2U; while (np + 1U < m->js_len && !(m->js[np] == '*' && m->js[np + 1U] == '/')) np++;
-                if (np + 1U < m->js_len) np += 2U;
-                continue;
-              }
-              break;
-            }
-            bool is_prop_or_method = (np < m->js_len && m->js[np] == ':');
-            if (!is_prop_or_method && np < m->js_len && m->js[np] == '(') {
-              /* Check if `arguments(...) {` is an object/class method definition (Sol R4 #4) */
-              /* Lexically aware: a `)` or `{` in a template (`${`){`}`), string or regex is not the list end */
-              uint32_t mp = bnd_skip_balanced(m->js, m->js_len, np, '(', ')');
-              while (mp < m->js_len && (m->js[mp] == ' ' || m->js[mp] == '\t' || m->js[mp] == '\r' || m->js[mp] == '\n')) mp++;
-              if (mp < m->js_len && m->js[mp] == '{') is_prop_or_method = true;
-            }
-            if (!is_prop_or_method) {
-              if (pcount >= pcap) {
-                uint32_t ncap = pcap * 2U;
-                patch_t *np_arr = (patch_t *)realloc(patches, (size_t)ncap * sizeof(patch_t));
-                if (!np_arr) { m->emit_failed = true; break; }
-                patches = np_arr; pcap = ncap;
-              }
-              patches[pcount++] = (patch_t){ s, k, "__esm_no_arguments", false, 0 };
-            }
-          }
-        }
-        bool was_dot = (prev_non_ws == '.');
-        prev_non_ws = 'a';
-        prev_can_div = !is_kw_prefix;
-        prev_can_start_method_params = !is_ctrl_kw && !was_dot;
-        prev_is_ctrl_cond_kw = is_ctrl_cond_kw;
-        continue;
-      }
-      prev_non_ws = c;
-      prev_can_div = (c == ']');
-      prev_can_start_method_params = (c == ']');
-      prev_is_ctrl_cond_kw = false;
-      k++;
     }
   }
 
@@ -9972,7 +9751,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     out->error_message = bnd_strdup("Out of memory during emit preparation");
     return false;
   }
-  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod,
+  char args_helper[32], args_read[40], args_typeof[40];
+  snprintf(args_helper, sizeof(args_helper), "__args_m%u", g.mods[0].runtime_name_id);
+  snprintf(args_read, sizeof(args_read), "(%s())", args_helper);
+  snprintf(args_typeof, sizeof(args_typeof), "(%s(1))", args_helper);
+  emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod, args_read, args_typeof,
                       opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE };
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
@@ -10956,10 +10739,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (need_cjs_helper) {
       tmt_min_buf_append(&buf, (const uint8_t *)COMMONJS_HELPER, strlen(COMMONJS_HELPER));
     }
-    bool need_val_helper = false, need_write_trap = false;
+    bool need_args_helper = false, need_val_helper = false, need_write_trap = false;
     for (uint32_t i = 0; i < cp->mod_count; i++) {
+      if (g.mods[cp->mods[i]].uses_args_helper) need_args_helper = true;
       if (g.mods[cp->mods[i]].uses_val_helper) need_val_helper = true;
       if (g.mods[cp->mods[i]].uses_write_trap) need_write_trap = true;
+    }
+    if (need_args_helper) {
+      buf_cstr(&buf, "var ");
+      buf_cstr(&buf, args_helper);
+      buf_cstr(&buf, " = ((g, E) => soft => { if (soft || 'arguments' in g) return g.arguments; throw new E('arguments is not defined'); })(globalThis, globalThis.ReferenceError);\n");
     }
     if (need_val_helper) {
       buf_cstr(&buf, "var ");

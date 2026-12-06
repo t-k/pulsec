@@ -269,6 +269,8 @@ enum {
   BND_REF_PREV_DELETE = 1U << 4, /* preceded (unwrapping parens) by `delete` */
   BND_REF_PREV_NEW    = 1U << 5, /* preceded (unwrapping parens) by `new` */
   BND_REF_PREV_LPAREN = 1U << 6, /* preceded (unwrapping parens) by `(` / `]` / `}` */
+  BND_REF_FREE_ARGUMENTS = 1U << 16, /* unbound in the source module, target_idx = UINT32_MAX */
+  BND_REF_TYPEOF_ARGUMENTS = 1U << 17, /* bare operand of typeof */
   /* Bits 8-15: 0, or 1 + the number of brackets between a reference inside a template substitution and the
    * `}` that ends the substitution (see `bnd_is_write_or_update_ref`). */
   BND_REF_TMPL_REL_SHIFT = 8U,
@@ -375,6 +377,7 @@ typedef struct {
   uint32_t emitted_anchor_count;
   uint32_t emitted_anchor_cap;
   bool emit_failed;
+  bool uses_args_helper;
   bool uses_val_helper;
   bool uses_write_trap;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
