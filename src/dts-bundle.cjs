@@ -974,13 +974,32 @@ function discoverGraph(entry, fileMap) {
 // that the bundle could give to a declaration or import (or their `$n` variants). With TypeScript
 // installed only the candidates that really resolve to a global are kept; without it every candidate
 // is reserved, which can only rename more module-local declarations than needed.
-// Calls `visit(name)` for each identifier outside comments and string literals that does not name a
-// member (`a.Date`; `...Date`, a spread in a tuple type, is a reference). Escapes must be decoded.
-function scanReferenceNames(text, visit) {
+// Names that bind rather than refer, so they are not references to globals: after one of these words
+// a name is declared (`interface Date`, `namespace N`, `infer T`), and after one of the modifiers a
+// member is (`readonly Date: 1`).
+const DECLARING_WORDS = new Set(['interface', 'type', 'class', 'enum', 'namespace', 'module', 'function', 'const', 'let', 'var', 'infer']);
+const MEMBER_MODIFIERS = new Set(['readonly', 'static', 'public', 'private', 'protected', 'abstract', 'declare', 'get', 'set', 'accessor', 'override']);
+const HEADER_MODIFIERS = new Set(['export', 'declare', 'default', 'abstract']);
+const TYPE_PARAMETER_MODIFIERS = new Set(['in', 'out', 'const']);
+
+// Splits a declaration into tokens: `{ id: name }`, `{ p: char }` for punctuation, `{ s: true }` for
+// a string or the text of a template literal, and `{ n: true }` for a number. Comments are dropped.
+// The type expressions inside a template literal's `${...}` are tokens too.
+function tokenizeDeclaration(text) {
+  const tokens = [];
   const len = text.length;
-  let prev = 0;
-  let beforePrev = 0;
+  const braces = []; // true for a brace that opened `${` in a template literal
   let i = 0;
+  const readTemplate = () => {
+    // At the text of a template literal: up to the closing backtick or the next `${`.
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c === 92) { i += 2; continue; }
+      if (c === 96) { i++; return; }
+      if (c === 36 && text.charCodeAt(i + 1) === 123) { i += 2; braces.push(true); return; }
+      i++;
+    }
+  };
   while (i < len) {
     const c = text.charCodeAt(i);
     if (c === 32 || c === 9 || c === 10 || c === 13) {
@@ -995,24 +1014,115 @@ function scanReferenceNames(text, visit) {
       i++;
       while (i < len && text.charCodeAt(i) !== c) i += text.charCodeAt(i) === 92 ? 2 : 1;
       i++;
-      beforePrev = prev;
-      prev = c;
+      tokens.push({ s: true });
+    } else if (c === 96) {
+      i++;
+      tokens.push({ s: true });
+      readTemplate();
+    } else if (c === 125 && braces.length > 0 && braces[braces.length - 1]) {
+      braces.pop();
+      readTemplate();
     } else if (isIdStartChar(c)) {
       let j = i + 1;
       while (j < len && isIdPartChar(text.charCodeAt(j))) j++;
-      if (prev !== 46 || beforePrev === 46) visit(text.slice(i, j));
+      tokens.push({ id: text.slice(i, j) });
       i = j;
-      beforePrev = prev;
-      prev = 65;
-    } else {
-      // A digit run is skipped whole, so `1e5` reads no identifier `e5`.
-      if (c >= 48 && c <= 57) {
-        while (i + 1 < len && isIdPartChar(text.charCodeAt(i + 1))) i++;
-      }
+    } else if (c >= 48 && c <= 57) {
+      // A digit run is read whole, so `1e5` holds no identifier `e5`.
       i++;
-      beforePrev = prev;
-      prev = c;
+      while (i < len && isIdPartChar(text.charCodeAt(i))) i++;
+      tokens.push({ n: true });
+    } else {
+      if (c === 123) braces.push(false);
+      else if (c === 125) braces.pop();
+      tokens.push({ p: c });
+      i++;
     }
+  }
+  return tokens;
+}
+
+// Reports whether the name at token `index` is bound inside the declaration, so it is no reference to
+// a global: a type parameter of the header binds in the whole text (`type T<Date> = Date[]`), and a
+// declaration directly inside the body of a namespace or ambient module binds in that body
+// (`namespace N { type Date = 1; namespace M { type A = Date } }`). `declare global { ... }` binds
+// nothing here: what it declares is global.
+function declarationLocals(tokens) {
+  const header = new Set();
+  let i = 0;
+  while (i < tokens.length && HEADER_MODIFIERS.has(tokens[i].id)) i++;
+  const kind = tokens[i]?.id;
+  if ((kind === 'type' || kind === 'interface' || kind === 'class' || kind === 'function') && tokens[i + 1]?.id && tokens[i + 2]?.p === 60) {
+    let angle = 0;
+    let other = 0;
+    for (let j = i + 2; j < tokens.length; j++) {
+      const t = tokens[j];
+      if (t.p === 60) angle++;
+      else if (t.p === 62 && tokens[j - 1].p !== 61) { if (--angle === 0) break; }
+      else if (t.p === 40 || t.p === 91 || t.p === 123) other++;
+      else if (t.p === 41 || t.p === 93 || t.p === 125) other--;
+      else if (t.id && angle === 1 && other === 0) {
+        let k = j - 1;
+        while (tokens[k].id && TYPE_PARAMETER_MODIFIERS.has(tokens[k].id)) k--;
+        if (tokens[k].p === 60 || tokens[k].p === 44) {
+          if (TYPE_PARAMETER_MODIFIERS.has(t.id) && tokens[j + 1]?.id) continue;
+          header.add(t.id);
+        }
+      }
+    }
+  }
+  // Namespace bodies: [start, end, names] for each.
+  const bodies = [];
+  const frames = [];
+  let namespaceHeader = false;
+  for (let j = 0; j < tokens.length; j++) {
+    const t = tokens[j];
+    if (t.p === 123) {
+      frames.push({ start: j, names: namespaceHeader ? new Set() : null });
+      namespaceHeader = false;
+    } else if (t.p === 125) {
+      const frame = frames.pop();
+      if (frame && frame.names) bodies.push([frame.start, j, frame.names]);
+    } else if (t.p === 59) {
+      namespaceHeader = false;
+    } else if ((t.id === 'namespace' || t.id === 'module') && tokens[j - 1]?.p !== 46 && (tokens[j + 1]?.id || tokens[j + 1]?.s)) {
+      namespaceHeader = true;
+    }
+    const names = frames.length > 0 ? frames[frames.length - 1].names : null;
+    if (names && t.id && tokens[j + 1]?.id && tokens[j - 1]?.p !== 46) {
+      if (t.id !== 'infer' && DECLARING_WORDS.has(t.id)) names.add(tokens[j + 1].id);
+      else if (t.id === 'import' && tokens[j + 2]?.p === 61) names.add(tokens[j + 1].id);
+    }
+  }
+  return (name, index) => header.has(name) || bodies.some(([s, e, names]) => s < index && index < e && names.has(name));
+}
+
+// Calls `visit(name)` for each identifier outside comments and string literals that may refer to a
+// binding outside the declaration. Skipped are member names after `.` (`...Date`, a spread in a tuple
+// type, is a reference), names declared after DECLARING_WORDS, the names in `declarationLocals`, and
+// keys: a name after `{`, `;`, `,` or `(` (or after a modifier there) followed by `:` or `?:` names a
+// property or parameter, and one after `{` or `;` followed by `(` or `<` names a method. A conditional
+// type's `? X :` is not a key: `?` precedes X. Escapes must be decoded.
+function scanReferenceNames(text, visit) {
+  const tokens = tokenizeDeclaration(text);
+  const isLocal = declarationLocals(tokens);
+  for (let i = 0; i < tokens.length; i++) {
+    const name = tokens[i].id;
+    if (!name || isLocal(name, i)) continue;
+    const prev = tokens[i - 1] || {};
+    const beforePrev = tokens[i - 2] || {};
+    if (prev.p === 46 && beforePrev.p !== 46) continue;
+    if (prev.id && DECLARING_WORDS.has(prev.id)) continue;
+    const atKeyStart = prev.p === 123 || prev.p === 59;
+    const afterModifier = prev.id && MEMBER_MODIFIERS.has(prev.id) &&
+      (beforePrev.p === 123 || beforePrev.p === 59 || beforePrev.p === 44 || beforePrev.p === 40);
+    if (atKeyStart || afterModifier || prev.p === 44 || prev.p === 40) {
+      let next = tokens[i + 1] || {};
+      if (next.p === 63) next = tokens[i + 2] || {};
+      if (next.p === 58) continue;
+      if ((atKeyStart || afterModifier) && (next.p === 40 || next.p === 60)) continue;
+    }
+    visit(name);
   }
 }
 

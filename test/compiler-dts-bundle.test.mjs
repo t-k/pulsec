@@ -595,7 +595,34 @@ test('without TypeScript a module-local type still never captures a reference to
     member: {
       files: { 'a.ts': 'declare const g: Record<"Date", 1>;\nexport interface A { x: typeof g.Date; /* Date */ s: "Date" }\n', 'b.ts': 'export interface Date { y: number }\n', 'index.ts': 'export { A } from "./a";\nexport type { Date } from "./b";\n' },
       consumer: 'import type { A, Date } from "./bundle"; declare const a: A; const one: 1 = a.x; const s: "Date" = a.s; declare const d: Date; d.y.toFixed();',
+    },    // Keys, parameter names, header type parameters, names a namespace declares and template literal
+    // text bind or spell the name without referring to a global, so nothing is reserved for them.
+    bindings: {
+      files: {
+        // .d.ts inputs go straight to the assembler: emitting declarations from a namespace in .ts
+        // would itself need TypeScript.
+        'a.d.ts': [
+          'export interface A { Date: 1 }',
+          'export interface B { readonly Date?: 2 }',
+          'export interface C { Date<T>(): T }',
+          'export type F = (Date: number) => void;',
+          'export type W<Date extends unknown[] = []> = Date[];',
+          'export interface V<in out Date> { v: (d: Date) => Date }',
+          'export declare namespace N { type Date = 1; namespace M { type B = Date } }',
+          'export type S = `Date${string}`;',
+        ].join('\n') + '\n',
+        'b.d.ts': 'export interface Date { y: number }\n',
+        'index.d.ts': 'export * from "./a";\nexport type { Date } from "./b";\n',
+      },
+      consumer: 'import type { A, W, V, N, S, Date } from "./bundle"; declare const a: A; const one: 1 = a.Date; const w: W<[1]> = [[1]]; declare const v: V<1>; const vv: 1 = v.v(1); const b: N.M.B = 1; const s: S = "Datex"; declare const d: Date; d.y.toFixed();',
     },
+    // References that look like the forms above: each must still reserve the global name.
+    conditional: { files: { 'a.ts': 'export type C<T> = T extends 1 ? Date : 2;\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
+    readonlyArray: { files: { 'a.ts': 'export type F = (x: readonly Date[]) => void;\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
+    templateHole: { files: { 'a.ts': 'export type S = `a${Date extends 1 ? "x" : "y"}`;\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
+    namespaceBody: { files: { 'a.d.ts': 'export declare namespace N { type X = 1; type Y = Date }\n', 'b.d.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.d.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
+    otherTypeParameter: { files: { 'a.ts': 'export type W<T> = Date | T;\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
+    globalAugmentation: { files: { 'a.d.ts': 'declare global { interface Date { extra: 1 } }\nexport interface A { x: Date }\n', 'b.d.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.d.ts': 'export * from "./a";\nexport type { T } from "./b";\n' } },
   };
   // The child process cannot load TypeScript; the bundles it prints are checked here.
   const child = `
@@ -607,10 +634,21 @@ test('without TypeScript a module-local type still never captures a reference to
     };
     const cases = JSON.parse(process.argv[1]);
     const out = {};
+    const assemblers = {
+      './src/dts.cjs': require('./src/dts-bundle.cjs').__internal.assembleBundle,
+      './packages/dts/src/index.cjs': require('./packages/dts/src/assemble.cjs').assembleBundle,
+    };
     for (const api of ['./src/dts.cjs', './packages/dts/src/index.cjs']) {
       const { bundleDeclarationsSync } = require(api);
       for (const [name, files] of Object.entries(cases)) {
-        const r = bundleDeclarationsSync({ entry: '/v/index.ts', files: Object.fromEntries(Object.entries(files).map(([f, s]) => ['/v/' + f, s])) });
+        let r;
+        if (files['index.d.ts']) {
+          const order = Object.keys(files).filter(f => f !== 'index.d.ts').concat('index.d.ts').map(f => '/v/' + f);
+          const dts = new Map(order.map(f => [f, files[f.slice(3)]]));
+          r = assemblers[api]('/v/index.d.ts', order, dts, null, (from, spec) => ({ path: '/v/' + spec.slice(2) + '.d.ts', external: false }));
+        } else {
+          r = bundleDeclarationsSync({ entry: '/v/index.ts', files: Object.fromEntries(Object.entries(files).map(([f, s]) => ['/v/' + f, s])) });
+        }
         out[api + ' ' + name] = { code: r.code, diagnostics: r.diagnostics.map(d => d.code) };
       }
     }
@@ -631,7 +669,7 @@ test('without TypeScript a module-local type still never captures a reference to
     }
     assert.deepEqual(result.diagnostics, [], key);
     // Member names, comments and strings are not references: nothing is renamed for them.
-    if (name === 'member') assert.doesNotMatch(result.code, /\$1/, key);
+    if (name === 'member' || name === 'bindings') assert.doesNotMatch(result.code, /\$1/, key);
     const diagnostics = typecheckSingleDts(result.code, { 'use.ts': cases[name].consumer });
     assert.deepEqual(diagnostics.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`), [], `${key}\n${result.code}`);
   }
