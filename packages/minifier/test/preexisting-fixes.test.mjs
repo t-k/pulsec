@@ -182,6 +182,9 @@ test('a slash after the body of a function expression divides', async () => {
       'let x=2; let v; v=function(){} / x / 2; return String(v)',
       'let x=2; function mk(){ return function(){} / x / 2 } return String(mk())',
       'let x=2; const v=[function(){} / x / 2, (async function named(){} / x / 2)]; return String(v)',
+      'let x=2; let r; for (const v of function(){} / x / 2 || [7]) r=v; return r',
+      'let x=2; let r; switch(0){case function(){} / x / 2:break;default:r=2;} return r',
+      'let x=2; return String(await\nfunction(){} / x / 2)',
       // A declaration ends a statement: a regular expression follows.
       'let x="x"; function d(){}\n/x/.test(x) && (x="y"); return x',
       'let x="x"; function g(){ return\nfunction f(){}\n/x/.test(x) } return String(g())',

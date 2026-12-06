@@ -638,6 +638,23 @@ test('a namespace re-export holds the default export and what the module re-expo
     // `export type *` passes on types only: the value read is an error, as in the sources.
     externalThroughTypeStar: { files: { 'a.ts': 'export const y = 2;\nexport type * from "./b";\n', 'b.ts': 'export { x } from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
       consumer: 'import { ns } from "./bundle";\n// @ts-expect-error\nconst x: 1 = ns.x;\nconst t: typeof ns.x = 1; const y: 2 = ns.y;', ambient: lib },
+    lineCommentLs: { files: { 'a.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from // note\u2028"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 2 = ns.x;' },
+    lineCommentPs: { files: { 'a.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from // note\u2029"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 2 = ns.x;' },
+    lineCommentCrLf: { files: { 'a.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from // note\r\n"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 2 = ns.x;' },
+    // The value path wins over the type-only path, in either order.
+    typeStarThenValueStar: { files: { 'a.ts': 'export const y = 2;\nexport type * from "./b";\nexport * from "./c";\n', 'b.ts': 'export { x } from "lib";\n', 'c.ts': 'export * from "./b";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    valueStarThenTypeStar: { files: { 'a.ts': 'export const y = 2;\nexport * from "./c";\nexport type * from "./b";\n', 'b.ts': 'export { x } from "lib";\n', 'c.ts': 'export * from "./b";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    // What the module names itself hides the same name from its star.
+    explicitExternalOverStar: { files: { 'a.ts': 'export * from "./b";\nexport { x } from "lib";\n', 'b.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    explicitInternalOverStar: { files: { 'a.ts': 'export * from "./b";\nexport const x = 5;\n', 'b.ts': 'export { x } from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 5 = ns.x;', ambient: lib },
+    externalImportExportedLocally: { files: { 'a.ts': 'import { x as t } from "lib";\nexport { t as y };\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const y: 1 = ns.y;', ambient: lib },
+    externalNamespaceImportExportedLocally: { files: { 'a.ts': 'import * as L from "lib";\nexport { L };\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const y: 2 = ns.L.y;', ambient: lib },
     externalThroughStar: { files: { 'a.ts': 'export * as inner from "lib";\n', 'b.ts': 'export * from "./a";\n', 'index.ts': 'export * as ns from "./b";\n' },
       consumer: 'import { ns } from "./bundle"; const x: 1 = ns.inner.x;', ambient: lib },
   });

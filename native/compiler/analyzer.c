@@ -557,6 +557,15 @@ static inline void an_reset_deferred(an_ctx_t *c) {
   c->arrow_params_depth = 0;
 }
 
+/* True when the property name that ends before `pos` is `valueOf` or `toString`, as a name or a string: an operator
+ * or a template applied to the object calls it. */
+static bool an_conversion_hook_before(const uint8_t *src, uint32_t pos) {
+  while (pos > 0U && an_is_ws(src[pos - 1U])) pos--;
+  if (pos > 0U && (src[pos - 1U] == '"' || src[pos - 1U] == '\'')) pos--;
+  if (pos >= 7U && memcmp(src + pos - 7U, "valueOf", 7U) == 0) return true;
+  return pos >= 8U && memcmp(src + pos - 8U, "toString", 8U) == 0;
+}
+
 static inline void an_end_init(an_ctx_t *c) {
   c->in_export_var = false;
   c->in_top_var = false;
@@ -4043,6 +4052,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.params_brace_depth = ctx.brace_depth;
         } else if (after_operand && ctx.brace_depth > 0 && after < len && src[after] == '{') {
           /* `name(...) {` in an object literal defines a method: no call is followed by `{`. */
+          if (an_conversion_hook_before(src, ctx.pos)) ctx.has_unknown_effect = true; /* `+{ valueOf() { ... } }` */
           ctx.pending_arrow_block = false;
           ctx.pending_deferred_body = true;
           ctx.params_brace_depth = ctx.brace_depth;
@@ -4304,6 +4314,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         bool is_key = (after_id < len && src[after_id] == ':');
         if (is_key) {
           /* `{ new: 1 }`, `{ function: f() }` */
+          if (an_conversion_hook_before(src, id_s + id_len)) ctx.has_unknown_effect = true; /* `{ valueOf: f }` */
         } else if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
           ctx.has_side_effect = true;
         } else if (id_len == 6U && memcmp(src + id_s, "delete", 6U) == 0) {

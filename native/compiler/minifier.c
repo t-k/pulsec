@@ -786,11 +786,15 @@ static bool brace_opens_function_expr_body(const uint8_t *src, const min_tok_vec
   if (pv->kind == MT_IDENT) {
     if (pv->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) return false;
     if (tok_eq(src, pv, "typeof", 6U) || tok_eq(src, pv, "void", 4U) || tok_eq(src, pv, "new", 3U) ||
-        tok_eq(src, pv, "delete", 6U) || tok_eq(src, pv, "in", 2U) || tok_eq(src, pv, "instanceof", 10U)) return true;
+        tok_eq(src, pv, "delete", 6U) || tok_eq(src, pv, "in", 2U) || tok_eq(src, pv, "instanceof", 10U) ||
+        tok_eq(src, pv, "case", 4U)) return true;
+    /* The `of` of `for (x of ...)`; a plain name `of` ends an operand. */
+    if (tok_eq(src, pv, "of", 2U)) return (pv->flags & MTF_EXPR_VALUE) == 0U;
+    /* `await` as the operator takes its operand from the next line too. */
+    if (tok_eq(src, pv, "await", 5U)) return (pv->flags & MTF_EXPR_VALUE) == 0U || !(out->items[first].flags & MTF_HAD_NL);
     /* A line break after `return` or `yield` ends the statement: a declaration follows. */
     if (out->items[first].flags & MTF_HAD_NL) return false;
-    return tok_eq(src, pv, "return", 6U) || tok_eq(src, pv, "throw", 5U) || tok_eq(src, pv, "yield", 5U) ||
-           tok_eq(src, pv, "await", 5U);
+    return tok_eq(src, pv, "return", 6U) || tok_eq(src, pv, "throw", 5U) || tok_eq(src, pv, "yield", 5U);
   }
   if (pv->kind != MT_PUNCT) return false;
   uint8_t c = src[pv->start];

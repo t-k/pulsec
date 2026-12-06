@@ -1470,3 +1470,18 @@ test('a binding pattern that reads a getter, a proxy or an iterator is never rep
     assert.notEqual(status(source), 'pure', source);
   }
 });
+
+test('an object that defines valueOf or toString is never pure: an operator or a template calls it', async () => {
+  const status = (source) => analyzeModule(source, { file: 'e.mjs', cjs: false }).sideEffectStatus;
+  globalThis.__hook = 0;
+  const n = (await import(`data:text/javascript,${encodeURIComponent('export const n = +{ valueOf() { globalThis.__hook++; return 2; } };')}`)).n;
+  assert.deepEqual([n, globalThis.__hook], [2, 1]);
+  delete globalThis.__hook;
+  for (const source of ['export const n = +{ valueOf() { globalThis.r = 1; return 2; } };', 'export const n = ({ valueOf() { return 2; } }) + 1;',
+    'export const n = `${{ toString() { return "ok"; } }}`;', 'export const n = +{ valueOf: function () { return 2; } };',
+    'export const n = +{ valueOf: () => 2 };', 'export const n = +{ "valueOf"() { return 2; } };', 'export const n = +{ [Symbol.toPrimitive]() { return 2; } };']) {
+    assert.notEqual(status(source), 'pure', source);
+  }
+  // Other methods are only defined.
+  assert.equal(status('export const o = { render() { g(); }, a: 1 };'), 'pure');
+});

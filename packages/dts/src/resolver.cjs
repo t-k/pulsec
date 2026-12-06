@@ -262,10 +262,10 @@ function extractModuleSpecifiers(sourceText) {
   const skipWs = pos => {
     while (pos < len) {
       const c = sourceText[pos];
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { pos++; continue; }
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') { pos++; continue; }
       if (c === '/' && sourceText[pos + 1] === '/') {
         pos += 2;
-        while (pos < len && sourceText[pos] !== '\n' && sourceText[pos] !== '\r') pos++;
+        while (pos < len && sourceText[pos] !== '\n' && sourceText[pos] !== '\r' && sourceText[pos] !== '\u2028' && sourceText[pos] !== '\u2029') pos++;
         continue;
       }
       if (c === '/' && sourceText[pos + 1] === '*') {
@@ -306,7 +306,7 @@ function extractModuleSpecifiers(sourceText) {
     if (c === '\n') { prevNonWs = '\n'; i++; continue; }
     if (c === '/' && sourceText[i + 1] === '/') {
       i += 2;
-      while (i < len && sourceText[i] !== '\n' && sourceText[i] !== '\r') i++;
+      while (i < len && sourceText[i] !== '\n' && sourceText[i] !== '\r' && sourceText[i] !== '\u2028' && sourceText[i] !== '\u2029') i++;
       continue;
     }
     if (c === '/' && sourceText[i + 1] === '*') {
@@ -319,7 +319,7 @@ function extractModuleSpecifiers(sourceText) {
       let j = i + 1;
       let inClass = false;
       let closed = false;
-      while (j < len && sourceText[j] !== '\n' && sourceText[j] !== '\r') {
+      while (j < len && sourceText[j] !== '\n' && sourceText[j] !== '\r' && sourceText[j] !== '\u2028' && sourceText[j] !== '\u2029') {
         const rc = sourceText[j];
         if (rc === '\\') { j += 2; continue; }
         if (rc === '[') inClass = true;
@@ -462,7 +462,7 @@ function extractModuleSpecifiers(sourceText) {
           const ch = sourceText[scan];
           if (ch === '/' && sourceText[scan + 1] === '/') {
             scan += 2;
-            while (scan < len && sourceText[scan] !== '\n' && sourceText[scan] !== '\r') scan++;
+            while (scan < len && sourceText[scan] !== '\n' && sourceText[scan] !== '\r' && sourceText[scan] !== '\u2028' && sourceText[scan] !== '\u2029') scan++;
             continue;
           }
           if (ch === '/' && sourceText[scan + 1] === '*') {

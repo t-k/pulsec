@@ -1301,3 +1301,37 @@ test('the code of a direct eval with a CR LF line continuation or an escaped nam
   writeFiles(tmp, { 's.mjs': 'import { y as x } from "./d.mjs";\nglobalThis.__r = ["a \\\r\n x", x];\n', 'd.mjs': 'export const y = 2;\n' });
   await assertSameAsNode(tmp, 's.mjs');
 }));
+
+test('a split entry imports the loader of a CommonJS module in another chunk to read a star name', withTmp('pulsec-sol6-split-', async (tmp) => {
+  writeFiles(tmp, { 'e.mjs': 'import { y } from "./a.mjs";\nglobalThis.__r6 = y;\n', 'other.mjs': 'export * from "./a.mjs";\n',
+    'a.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'exports.x = 1;\nexports.y = 2;\n' });
+  for (const minify of [false, true]) {
+    const out = path.join(tmp, `out-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    const res = bundle({ entries: [path.join(tmp, 'e.mjs'), path.join(tmp, 'other.mjs')], format: 'esm', splitting: true, minify });
+    for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    const entries = res.chunks.filter((c) => c.isEntry).map((c) => c.fileName);
+    delete globalThis.__r6;
+    await import(path.join(out, entries.find((n) => n.startsWith('e'))));
+    const other = await import(path.join(out, entries.find((n) => n.startsWith('other'))));
+    assert.deepEqual([globalThis.__r6, { ...other }], [2, { x: 1, y: 2 }], `minify=${minify}`);
+  }
+}));
+
+test('a function after for-of, await and case is an expression', withTmp('pulsec-sol6-fn-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.mjs': 'export const y = 2;\n',
+    'for-of.mjs': 'import { y as x } from "./d.mjs";\nfor (const v of function () {} / x / 2 || [7]) globalThis.__r = [v];\n',
+    'case.mjs': 'import { y as x } from "./d.mjs";\nswitch (0) { case function () {} / x / 2: break; default: globalThis.__r = [2]; }\n',
+  });
+  await assertSameAsNode(tmp, ['for-of.mjs', 'case.mjs']);
+  // Top-level await has no cjs or iife form: esm only.
+  writeFiles(tmp, { 'await.mjs': 'import { y as x } from "./d.mjs";\nexport const r = String(await\nfunction () {} / x / 2);\n' });
+  const file = path.join(tmp, 'await-out.mjs');
+  fs.writeFileSync(file, bundle({ entry: path.join(tmp, 'await.mjs'), format: 'esm' }).code);
+  assert.equal((await import(file)).r, 'NaN');
+  // The code of a direct eval is read the same way.
+  writeFiles(tmp, { 'eval.mjs': 'export {};\nglobalThis.__r = eval("switch(0){case function(){} / (typeof arguments === \'object\' && 1) / 2:}");\n' });
+  assert.throws(() => bundle({ entry: path.join(tmp, 'eval.mjs'), format: 'cjs' }), /the code reads `arguments`/);
+}));

@@ -618,10 +618,13 @@ static bool b_fn_expr_body_opens(const uint8_t *src, const bnd_tok_t *toks, uint
     return pv->len >= 2U && src[pv->start + pv->len - 2U] == '$' && src[pv->start + pv->len - 1U] == '{';
   }
   if (pv->kind == BT_IDENT) {
-    /* `of` may be a plain name that ends a statement, so a function after it is taken as a declaration. */
-    static const char *const kw[] = { "typeof", "void", "new", "delete", "in", "instanceof" };
-    static const char *const asi_kw[] = { "return", "throw", "yield", "await" };
+    /* `await` is read as the operator, which it is in a module and in an async function: a line break after it
+     * ends nothing. */
+    static const char *const kw[] = { "typeof", "void", "new", "delete", "in", "instanceof", "case", "await" };
+    static const char *const asi_kw[] = { "return", "throw", "yield" };
     if (pv->flags & BTF_PROP_ACCESS) return false;
+    /* The `of` of `for (x of ...)` (the tokenizer tells it from a plain name, which ends an operand). */
+    if (b_tok_eq(src, pv, "of", 2U)) return (pv->flags & BTF_EXPR_VALUE) == 0;
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) if (b_tok_eq(src, pv, kw[i], (uint32_t)strlen(kw[i]))) return true;
     /* A line break after `return` or `yield` ends the statement: a declaration follows. */
     if (toks[fi].flags & BTF_HAD_NL) return false;

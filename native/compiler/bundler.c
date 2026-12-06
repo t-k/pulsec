@@ -6780,6 +6780,8 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
   for (uint32_t i = 0; i < g->mod_count; i++) {
     const bnd_mod_t *cm = &g->mods[i];
     if (cm->is_cjs || !cm->any_live) continue;
+    /* Split chunks hand the names of a star to each other through the namespace of the module. */
+    if ((g->opts->flags & TMT_BND_OPT_SPLITTING) != 0) ns_read[i] = 1U;
     for (uint32_t d = 0; !ns_read[i] && d < cm->decl_count; d++) {
       if (cm->decls[d].is_star_synth || cm->decls[d].from_ns_prop) ns_read[i] = 1U;
     }
@@ -13070,9 +13072,24 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         /* A CommonJS name is read once its module has run, as Node does after the module runs. */
         for (uint32_t i = 0, x = 0; cstar_extra && cstar_set && i < cstar_set->count; i++) {
           if (!cstar_extra[i]) continue;
-          char cl[96];
-          int cll = snprintf(cl, sizeof(cl), "const __cstar_m%u_%u = __require_m%u.m()[", g.mods[cp->entry_mod].runtime_name_id, x++,
-                             g.mods[cstar_set->ents[i].mod].runtime_name_id);
+          char cl[160];
+          int32_t cmod = cstar_set->ents[i].mod;
+          int32_t cchunk = splitting ? mod_to_chunk[cmod] : -1;
+          int cll;
+          if (cchunk >= 0 && cchunk != (int32_t)ci && cplans[cchunk].file_name) {
+            /* The CommonJS module lives in another chunk: its loader is imported under a name of this read. */
+            cll = snprintf(cl, sizeof(cl), "import { __require_m%u as __cstar_m%u_%u_req } from './", g.mods[cmod].runtime_name_id,
+                           g.mods[cp->entry_mod].runtime_name_id, x);
+            if (cll > 0 && (size_t)cll < sizeof(cl)) tmt_min_buf_append(&buf, (const uint8_t *)cl, (size_t)cll);
+            buf_cstr(&buf, cplans[cchunk].file_name);
+            buf_cstr(&buf, "';\n");
+            cll = snprintf(cl, sizeof(cl), "const __cstar_m%u_%u = __cstar_m%u_%u_req.m()[", g.mods[cp->entry_mod].runtime_name_id, x,
+                           g.mods[cp->entry_mod].runtime_name_id, x);
+            x++;
+          } else {
+            cll = snprintf(cl, sizeof(cl), "const __cstar_m%u_%u = __require_m%u.m()[", g.mods[cp->entry_mod].runtime_name_id, x++,
+                           g.mods[cmod].runtime_name_id);
+          }
           if (cll > 0 && (size_t)cll < sizeof(cl)) tmt_min_buf_append(&buf, (const uint8_t *)cl, (size_t)cll);
           bnd_json_append_escaped(&buf, (const uint8_t *)cstar_set->ents[i].prop, strlen(cstar_set->ents[i].prop));
           buf_cstr(&buf, "];\n");
