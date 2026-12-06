@@ -687,6 +687,11 @@ function moduleNameValue(token) {
     });
 }
 
+// The local name that holds a namespace exported as `alias`: a string name is no identifier.
+function namespaceLocalName(alias) {
+  return renderModuleName(alias) === alias ? alias : '_ns';
+}
+
 function renderModuleName(name) {
   return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name) ? name : JSON.stringify(name);
 }
@@ -739,7 +744,9 @@ const IMPORT_TYPE_QUERY = identifierPattern(String.raw`^import\(\s*(["'])([^"']+
 const IMPORT_DEFAULT_AND_NAMED = identifierPattern(String.raw`^import\s+(type\s+)?(@ID)\s*,\s*\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$`, 'su');
 const IMPORT_NAMESPACE = identifierPattern(String.raw`^import\s+(type\s+)?\*\s+as\s+(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
 const IMPORT_DEFAULT = identifierPattern(String.raw`^import\s+(type\s+)?(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
-const EXPORT_STAR_AS = identifierPattern(String.raw`^export\s+(type\s+)?\*\s+as\s+(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
+// The exported name of a namespace may be a string: `export * as "x-y" from "./a"`.
+const QUOTED_NAME = String.raw`"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'`;
+const EXPORT_STAR_AS = new RegExp(String.raw`^export(?:\s+(type)\s*|\s*)\*\s*as(?:\s+(${IDENTIFIER_SOURCE})\s+|\s*(${QUOTED_NAME})\s*)from\s*["']([^"']+)["']\s*;?$`, 'su');
 const EXPORT_DEFAULT_NAME = identifierPattern(String.raw`^export\s+default\s+(@ID)\s*;?$`, 'u');
 const DECLARATION_NAME = identifierPattern(String.raw`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
 
@@ -854,8 +861,8 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     const expStarNs = EXPORT_STAR_AS.exec(stmt);
     if (expStarNs) {
       const isType = !!expStarNs[1];
-      const alias = decodeIdentifierEscapes(expStarNs[2]);
-      const spec = expStarNs[3];
+      const alias = moduleNameValue(expStarNs[2] || expStarNs[3]);
+      const spec = expStarNs[4];
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -868,7 +875,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const expStar = /^export\s+(type\s+)?\*\s+from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const expStar = /^export(?:\s+(type)\s*|\s*)\*\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expStar) {
       const isType = !!expStar[1];
       const spec = expStar[2];
@@ -1002,6 +1009,15 @@ const TYPE_PARAMETER_MODIFIERS = new Set(['in', 'out', 'const']);
 // Splits a declaration into tokens: `{ id: name }`, `{ p: char }` for punctuation, `{ s: true }` for
 // a string or the text of a template literal, and `{ n: true }` for a number. Comments are dropped.
 // The type expressions inside a template literal's `${...}` are tokens too.
+// The length of a well-formed identifier escape (`\uXXXX` or `\u{X...}`) at `text[i]`, or 0.
+const IDENTIFIER_ESCAPE_AT = /\\u(?:\{([\da-fA-F]+)\}|[\da-fA-F]{4})/y;
+function identifierEscapeLength(text, i) {
+  IDENTIFIER_ESCAPE_AT.lastIndex = i;
+  const m = IDENTIFIER_ESCAPE_AT.exec(text);
+  if (!m) return 0;
+  return m[1] !== undefined && parseInt(m[1], 16) > 0x10ffff ? 0 : m[0].length;
+}
+
 function tokenizeDeclaration(text) {
   const tokens = [];
   const len = text.length;
@@ -1039,10 +1055,21 @@ function tokenizeDeclaration(text) {
     } else if (c === 125 && braces.length > 0 && braces[braces.length - 1]) {
       braces.pop();
       readTemplate();
-    } else if (isIdStartChar(c)) {
-      let j = i + 1;
-      while (j < len && isIdPartChar(text.charCodeAt(j))) j++;
-      tokens.push({ id: text.slice(i, j) });
+    } else if (isIdStartChar(c) || (c === 92 && identifierEscapeLength(text, i) > 0)) {
+      // An escape is decoded here, in the identifier it belongs to. Decoding the whole text first
+      // would also turn an escaped quote inside a string literal into a quote.
+      let j = i;
+      let escaped = false;
+      while (j < len) {
+        const cj = text.charCodeAt(j);
+        if (isIdPartChar(cj)) { j++; continue; }
+        const skip = cj === 92 ? identifierEscapeLength(text, j) : 0;
+        if (skip === 0) break;
+        escaped = true;
+        j += skip;
+      }
+      const word = text.slice(i, j);
+      tokens.push({ id: escaped ? decodeIdentifierEscapes(word) : word });
       i = j;
     } else if (c >= 48 && c <= 57) {
       // A digit run is read whole, so `1e5` holds no identifier `e5`.
@@ -1156,7 +1183,7 @@ function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames, bin
       }
     }
     for (const name of names) allocatable.add(name);
-    for (const re of mod.reExports) if (re.kind === 'ns') allocatable.add(re.alias);
+    for (const re of mod.reExports) if (re.kind === 'ns') allocatable.add(namespaceLocalName(re.alias));
     topLevel.set(file, names);
   }
   const isCandidate = name => {
@@ -1169,8 +1196,7 @@ function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames, bin
     const own = topLevel.get(file);
     let mentioned = null;
     for (const d of modules.get(file).decls) {
-      const text = d.raw.includes('\\') ? decodeIdentifierEscapes(d.raw) : d.raw;
-      scanReferenceNames(text, name => {
+      scanReferenceNames(d.raw, name => {
         if (!own.has(name) && isCandidate(name)) (mentioned ||= new Set()).add(name);
       });
     }
@@ -1636,7 +1662,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           } else if (subRe.kind === 'ns' && subRe.alias !== 'default') {
             if (!seenInternalNsAliases.has(subRe.alias)) {
               seenInternalNsAliases.add(subRe.alias);
-              const gns = allocateName(subRe.alias);
+              const gns = allocateName(namespaceLocalName(subRe.alias));
               internalNamespaces.push({
                 globalName: gns,
                 targetFile: subRe.target,
@@ -1651,7 +1677,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       collectStarExternalReExports(re.target, re.isType, new Set([`${entry}\x000`, `${entry}\x001`]));
     } else if (re.kind === 'ns') {
       seenInternalNsAliases.add(re.alias);
-      const gns = allocateName(re.alias);
+      const gns = allocateName(namespaceLocalName(re.alias));
       internalNamespaces.push({ globalName: gns, targetFile: re.target, exported: true, exportAlias: re.alias, typeOnly: re.isType });
     }
   }
@@ -1662,7 +1688,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     entryExternalReExports.push(`export ${rec.isType ? 'type ' : ''}* from ${JSON.stringify(rec.spec)};`);
   }
   for (const rec of extNsReExports.values()) {
-    entryExternalReExports.push(`export ${rec.isType ? 'type ' : ''}* as ${rec.alias} from ${JSON.stringify(rec.spec)};`);
+    entryExternalReExports.push(`export ${rec.isType ? 'type ' : ''}* as ${renderModuleName(rec.alias)} from ${JSON.stringify(rec.spec)};`);
   }
   const namedReBySpec = new Map();
   for (const rec of extNamedReExports.values()) {
@@ -1800,7 +1826,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     } else {
       chunks.push(`declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
       if (ns.exported) {
-        const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${ns.exportAlias}`;
+        const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${renderModuleName(ns.exportAlias)}`;
         chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
         hasAnyExport = true;
       }

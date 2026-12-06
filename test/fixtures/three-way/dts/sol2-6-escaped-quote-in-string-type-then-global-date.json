@@ -1,0 +1,15 @@
+{
+  "suite": "dts",
+  "name": "sol2-6-escaped-quote-in-string-type-then-global-date",
+  "description": "A string literal type that holds an escaped quote, followed by a free reference to the global Date; another module declares its own Date.",
+  "origin": "Sol review 2 #6",
+  "expect": "preexisting",
+  "expectAgainst": "main d0340c5 (candidate 3b3e21d)",
+  "files": {
+    "a.ts": "export type A = [\"\\u0022\", Date];\n",
+    "b.ts": "interface Date { x: 1 }\nexport type B = Date;\n",
+    "index.ts": "export { A } from \"./a\";\nexport { B } from \"./b\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "import type { A, B } from \"__MOD__\";\ndeclare const x: A;\nx[1].getTime();\ndeclare const b: B;\nconst one: 1 = b.x;\nexport { one };\n"
+}

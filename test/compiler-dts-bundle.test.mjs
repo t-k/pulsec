@@ -556,6 +556,47 @@ test('comments anywhere in a named import or export list are ignored', () => {
   }
 });
 
+test('an escape inside a string literal type is not decoded before the references are read', () => {
+  // Decoding `"""` to `"""` first made the scan lose the `Date` after it, so the local `Date` of
+  // another module captured the reference.
+  const b = 'interface Date { x: 1 }\nexport type B = Date;\n';
+  const index = 'export { A } from "./a";\nexport { B } from "./b";\n';
+  const consumer = 'import type { A, B } from "./bundle"; declare const x: A; x[1].getTime(); declare const y: B; const one: 1 = y.x;';
+  checkBundleCases({
+    doubleQuote: { files: { 'a.ts': 'export type A = ["\\u0022", Date];\n', 'b.ts': b, 'index.ts': index }, consumer },
+    singleQuote: { files: { 'a.ts': "export type A = ['\\u0027', Date];\n", 'b.ts': b, 'index.ts': index }, consumer },
+    bracedQuote: { files: { 'a.ts': 'export type A = ["\\u{22}", Date];\n', 'b.ts': b, 'index.ts': index }, consumer },
+    backtick: { files: { 'a.ts': 'export type A = ["\\u0060", Date];\n', 'b.ts': b, 'index.ts': index }, consumer },
+    backslash: { files: { 'a.ts': 'export type A = ["\\\\", Date];\n', 'b.ts': b, 'index.ts': index }, consumer },
+    // The reference itself is written with an escape: it still names the global.
+    escapedReference: { files: { 'a.ts': 'export type A = ["\\u0022", D\\u0061te];\n', 'b.ts': b, 'index.ts': index }, consumer },
+    bracedReference: { files: { 'a.ts': 'export type A = ["\\u0022", D\\u{61}te];\n', 'b.ts': b, 'index.ts': index }, consumer },
+  });
+});
+
+test('a namespace re-export may have a string name', () => {
+  const a = 'export const x = 1;\n';
+  const consumer = 'import { "x-y" as mod } from "./bundle"; const x: 1 = mod.x;';
+  checkBundleCases({
+    direct: { files: { 'a.ts': a, 'index.ts': 'export * as "x-y" from "./a";\n' }, consumer },
+    singleQuoted: { files: { 'a.ts': a, 'index.ts': "export * as 'x-y' from './a';\n" }, consumer },
+    noSpaces: { files: { 'a.ts': a, 'index.ts': 'export*as"x-y"from"./a";\n' }, consumer },
+    throughStar: { files: { 'a.ts': a, 'm.ts': 'export * as "x-y" from "./a";\n', 'index.ts': 'export * from "./m";\n' }, consumer },
+    starNoSpaces: { files: { 'a.ts': a, 'm.ts': 'export * as "x-y" from "./a";\n', 'index.ts': 'export*from"./m";\n' }, consumer },
+    two: { files: { 'a.ts': a, 'b.ts': 'export const y = 2;\n', 'index.ts': 'export * as "x-y" from "./a";\nexport * as "p q" from "./b";\n' },
+      consumer: 'import { "x-y" as m, "p q" as n } from "./bundle"; const x: 1 = m.x; const y: 2 = n.y;' },
+    besideLocalName: { files: { 'a.ts': a, 'index.ts': 'export * as "x-y" from "./a";\nexport declare const _ns: string;\n' },
+      consumer: 'import { "x-y" as m, _ns } from "./bundle"; const x: 1 = m.x; const s: string = _ns;' },
+    identifier: { files: { 'a.ts': a, 'index.ts': 'export * as mod from "./a";\n' }, consumer: 'import { mod } from "./bundle"; const x: 1 = mod.x;' },
+    escapedIdentifier: { files: { 'a.ts': a, 'index.ts': 'export * as m\\u006fd from "./a";\n' }, consumer: 'import { mod } from "./bundle"; const x: 1 = mod.x;' },
+  });
+  for (const [api, bundle] of dtsBundlers) {
+    const result = bundle({ entry: '/v/index.ts', files: { '/v/index.ts': 'export * as "x-y" from "ext";\nexport type * as "t y" from "ext2";\n' } });
+    assert.match(result.code, /export \* as "x-y" from "ext";/, api);
+    assert.match(result.code, /export type \* as "t y" from "ext2";/, api);
+  }
+});
+
 test('a module-local type never captures another module\'s reference to a global', () => {
   checkBundleCases({
     interface: {
