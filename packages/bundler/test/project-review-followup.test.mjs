@@ -1460,10 +1460,11 @@ test('lines after a multi-line `import()` keep their place in the source map', w
     'dep.mjs': 'export const v = 5;\n',
     'review.cjs': 'const p=import(\n "./dep.mjs"\n);\nmodule.exports=p;\n',
     'esm.mjs': 'const p = import(\n  "./dep.mjs"\n).then((m) => m.v);\nglobalThis.marker = p;\n',
+    'collision.mjs': 'function load(__import_m1) { return import(\n "./dep.mjs"\n); }\nglobalThis.marker = [typeof arguments, load(0)];\n',
     'crlf.cjs': 'const p = import(\r\n  "./dep.mjs"\r\n);\r\nmodule.exports = p;\r\n',
     'two.mjs': 'const a = import(\n"./dep.mjs"\n), b = import(\n\n"./dep.mjs"\n);\nglobalThis.marker = [a, b];\n',
   });
-  const cases = [['review.cjs', 'module.exports=p', 3], ['esm.mjs', 'globalThis.marker', 3], ['crlf.cjs', 'module.exports = p', 3], ['two.mjs', 'globalThis.marker', 6]];
+  const cases = [['review.cjs', 'module.exports=p', 3], ['esm.mjs', 'globalThis.marker', 3], ['crlf.cjs', 'module.exports = p', 3], ['two.mjs', 'globalThis.marker', 6], ['collision.mjs', 'globalThis.marker', 3]];
   for (const [entry, needle, line] of cases) {
     for (const format of ['esm', 'cjs', 'iife']) {
       const r = bundle({ entry: path.join(tmp, entry), format, sourcemap: true });
@@ -1478,5 +1479,20 @@ test('lines after a multi-line `import()` keep their place in the source map', w
       assert.equal(e.originalLine, line, `${entry} ${format}: ${JSON.stringify(e)}\n${code}`);
       assert.ok(String(e.originalSource).endsWith(entry), `${entry} ${format}: ${e.originalSource}`);
     }
+  }
+}));
+
+test('round 5: generated module helpers do not capture user bindings', withTmp('pulsec-helper-names-', async (tmp) => {
+  writeFiles(tmp, {
+    'dep.mjs': 'export const v=5',
+    'entry.mjs': 'function load(__import_m1){return import("./dep.mjs")}globalThis.__followup=load(42).then(m=>m.v)',
+    'eval.mjs': 'const __import_m1=42;globalThis.__followup=import("./dep.mjs").then(m=>[m.v,__import_m1,eval("__import_m1")])',
+    'arrow.mjs': 'globalThis.__followup=((__import_m1,__import_m2)=>import("./dep.mjs"))(1,2).then(m=>[m.v,typeof __load_m1])',
+    'load-name.mjs': 'globalThis.__followup=import("./dep.mjs").then(m=>[m.v,typeof __load_m1])',
+    'binding.cjs': 'const __import_m1=42;globalThis.__followup=import("./dep.mjs").then(m=>[m.v,__import_m1])',
+    'entry.cjs': 'function load(__get_ns_m1){return require("./dep.mjs").v}globalThis.__followup=load(42)',
+  });
+  for (const file of ['entry.mjs', 'arrow.mjs', 'load-name.mjs', 'entry.cjs', 'binding.cjs', 'eval.mjs']) {
+    await assertEntrySameAsNode(tmp, file, { formats: ['cjs', 'iife'] });
   }
 }));

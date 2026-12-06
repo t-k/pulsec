@@ -316,6 +316,7 @@ typedef struct {
   bool has_int_cjs_star;   /* ESM module transitively `export *`s an internal CJS module */
   bool has_ext_star;       /* ESM module transitively `export *`s an external module */
   char *aux_ns_exp_name;   /* collision-free auxiliary export name for `__ns_exp_m<id>` */
+  uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers */
   char *aux_ns_get_name;   /* collision-free auxiliary export name for `__get_ns_m<id>` */
   char *dyn_ns_chunk_name; /* wrapper chunk for splitting dynamic import of CJS-star barrel */
   bool is_json;
@@ -357,6 +358,7 @@ typedef struct {
 
   /* All local/parameter and unbound global name hashes in this module (Astra Must Fix #3) */
   bnd_u64_set_t inner_and_global_names;
+  bnd_u64_set_t runtime_names_in_source; /* candidate helper names found at any lexical depth */
 
   /* Cached transitive resolved exports table (built once per module, read-only in parallel Stage 5) */
   bnd_ns_export_t *resolved_exports;

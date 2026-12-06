@@ -52,6 +52,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->stmts);
   free(m->refs);
   bnd_u64_set_free(&m->inner_and_global_names);
+  bnd_u64_set_free(&m->runtime_names_in_source);
   tmt_min_buf_free(&m->emitted);
   free(m->emitted_orig_lines);
   free(m->emitted_orig_cols);
@@ -2565,6 +2566,21 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   stmt_span_t *spans = (stmt_span_t *)malloc((size_t)(n + 1U) * sizeof(stmt_span_t));
   uint32_t span_count = 0;
   if (!spans) { free(frames); free(toks); return false; }
+
+  /* Generated calls can occur in any scope, including CommonJS code emitted verbatim.
+   * Keep every identifier with a runtime-helper prefix, even if it is never referenced. */
+  for (uint32_t ti = 0; ti < n; ti++) {
+    const bnd_tok_t *t = &toks[ti];
+    if (t->kind != BT_IDENT || t->len < 8U) continue;
+    const uint8_t *name = src + t->start;
+    if (name[0] != '_' || name[1] != '_') continue;
+    if ((t->len > 8U && memcmp(name, "__load_m", 8U) == 0) ||
+        (t->len > 10U && memcmp(name, "__import_m", 10U) == 0) ||
+        (t->len > 10U && memcmp(name, "__get_ns_m", 10U) == 0) ||
+        (t->len > 8U && memcmp(name, "__args_m", 8U) == 0)) {
+      if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
+    }
+  }
 
   /* Detect `import.meta` anywhere in the module as explicit ESM syntax */
   for (uint32_t ti = 0; ti + 2U < n; ti++) {
