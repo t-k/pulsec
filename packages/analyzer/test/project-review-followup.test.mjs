@@ -1169,3 +1169,15 @@ test('postfix updates before function declarations preserve the following regex 
     }
   }
 });
+
+const dividedOperands = [
+  'class C{} / 2', 'class {} / 2', '1 / function(){} / 2',
+  '1 ? 0 : function(){} / 2', '1 ? 0 : function named(){} / 2',
+  '1 / /* comment */ async function named(){} / 2',
+];
+
+test('division after an operand in a pattern default preserves every exported binding', async () => {
+  for (const expr of dividedOperands) {
+    await checkRound6Module(`export const {a=${expr},b}={}; globalThis.calls++; export const z=1;`);
+  }
+});
