@@ -367,7 +367,15 @@ function splitDtsStatements(dtsCode) {
 }
 
 // Binds one declaration module on its own (no lib, no imports followed). Returns null on syntax errors.
-function bindDeclarationModule(ts, source) {
+// `cache` (source text -> result) lets one bundle bind each module once.
+function bindDeclarationModule(ts, source, cache) {
+  if (cache && cache.has(source)) return cache.get(source);
+  const bound = bindDeclarationModuleUncached(ts, source);
+  if (cache) cache.set(source, bound);
+  return bound;
+}
+
+function bindDeclarationModuleUncached(ts, source) {
   const input = 'module.d.ts';
   const sf = ts.createSourceFile(input, source, ts.ScriptTarget.Latest, true);
   if (sf.parseDiagnostics.length) return null;
@@ -381,8 +389,8 @@ function bindDeclarationModule(ts, source) {
 // of the module declares, and references to its own `declare global` augmentations. Once modules
 // share one scope, a declaration of such a name in another module would capture the reference.
 // Declaration names, member names, and the names of other modules in import and export lists are
-// not references. Without TypeScript this returns null and nothing is reserved.
-function globalReferences(source, candidates) {
+// not references. Without TypeScript this returns null.
+function globalReferences(source, candidates, cache) {
   let ts;
   try {
     ts = require('typescript');
@@ -391,7 +399,7 @@ function globalReferences(source, candidates) {
     return null;
   }
   const found = new Set();
-  const bound = bindDeclarationModule(ts, source);
+  const bound = bindDeclarationModule(ts, source, cache);
   if (!bound) return found;
   const { sf, checker } = bound;
   const inGlobalAugmentation = decl => {
@@ -427,7 +435,7 @@ function globalReferences(source, candidates) {
 
 // Bind the original declaration module, including its imports and merged namespaces.
 // Only edit identifiers that refer to one of the module bindings being moved.
-function renameDeclarations(file, source, decls, renames, diagnostics) {
+function renameDeclarations(file, source, decls, renames, diagnostics, cache) {
   if (!renames.size) return;
   const fail = (message, start = 0, end = start) => {
     diagnostics.push({ file, code: 'UNSAFE_DECLARATION_RENAME', severity: 'error', message, start, end });
@@ -450,7 +458,7 @@ function renameDeclarations(file, source, decls, renames, diagnostics) {
     }
     return;
   }
-  const bound = bindDeclarationModule(ts, source);
+  const bound = bindDeclarationModule(ts, source, cache);
   if (!bound) {
     fail('Cannot resolve names in a declaration module with syntax errors');
     return;
@@ -960,19 +968,64 @@ function discoverGraph(entry, fileMap) {
 
 // A module's references to globals (`Date` in `x: Date`) must still mean the global once all modules
 // share one scope, so those names are reserved: a declaration or import of the same name in another
-// module is then renamed. Only names the bundle could give to a declaration or import (or their `$n`
-// variants) are looked up, and a module is bound only when its text mentions such a name that the
-// module does not itself bind at top level.
-function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames) {
-  const ANY_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu;
+// module is then renamed. The candidates of a module are the names in its declarations, outside
+// comments, strings and member accesses (`a.Date`), that the module does not bind at top level and
+// that the bundle could give to a declaration or import (or their `$n` variants). With TypeScript
+// installed only the candidates that really resolve to a global are kept; without it every candidate
+// is reserved, which can only rename more module-local declarations than needed.
+// Calls `visit(name)` for each identifier outside comments and string literals that does not name a
+// member (`a.Date`; `...Date`, a spread in a tuple type, is a reference). Escapes must be decoded.
+function scanReferenceNames(text, visit) {
+  const len = text.length;
+  let prev = 0;
+  let beforePrev = 0;
+  let i = 0;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i++;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < len && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) i++;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+    } else if (c === 34 || c === 39) {
+      i++;
+      while (i < len && text.charCodeAt(i) !== c) i += text.charCodeAt(i) === 92 ? 2 : 1;
+      i++;
+      beforePrev = prev;
+      prev = c;
+    } else if (isIdStartChar(c)) {
+      let j = i + 1;
+      while (j < len && isIdPartChar(text.charCodeAt(j))) j++;
+      if (prev !== 46 || beforePrev === 46) visit(text.slice(i, j));
+      i = j;
+      beforePrev = prev;
+      prev = 65;
+    } else {
+      // A digit run is skipped whole, so `1e5` reads no identifier `e5`.
+      if (c >= 48 && c <= 57) {
+        while (i + 1 < len && isIdPartChar(text.charCodeAt(i + 1))) i++;
+      }
+      i++;
+      beforePrev = prev;
+      prev = c;
+    }
+  }
+}
+
+function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames, bindCache) {
   const allocatable = new Set(['_default']);
   const topLevel = new Map();
   for (const [file, mod] of modules) {
     const names = new Set();
     for (const d of mod.decls) if (d.name) names.add(d.name);
-    for (const imp of [...mod.externalImports, ...mod.internalImports]) {
-      if (imp.kind === 'named') for (const it of imp.items) names.add(it.local);
-      else names.add(imp.local);
+    for (const list of [mod.externalImports, mod.internalImports]) {
+      for (const imp of list) {
+        if (imp.kind === 'named') for (const it of imp.items) names.add(it.local);
+        else names.add(imp.local);
+      }
     }
     for (const name of names) allocatable.add(name);
     for (const re of mod.reExports) if (re.kind === 'ns') allocatable.add(re.alias);
@@ -980,19 +1033,21 @@ function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames) {
   }
   const isCandidate = name => {
     if (allocatable.has(name)) return true;
+    if (!name.includes('$')) return false;
     const numbered = /^(.+)\$\d+$/.exec(name);
     return !!numbered && allocatable.has(numbered[1]);
   };
   for (const file of files) {
-    const source = dtsByFile.get(file);
     const own = topLevel.get(file);
-    const mentioned = new Set();
-    for (const m of decodeIdentifierEscapes(source).matchAll(ANY_IDENTIFIER)) {
-      if (!own.has(m[0]) && isCandidate(m[0])) mentioned.add(m[0]);
+    let mentioned = null;
+    for (const d of modules.get(file).decls) {
+      const text = d.raw.includes('\\') ? decodeIdentifierEscapes(d.raw) : d.raw;
+      scanReferenceNames(text, name => {
+        if (!own.has(name) && isCandidate(name)) (mentioned ||= new Set()).add(name);
+      });
     }
-    if (!mentioned.size) continue;
-    const found = globalReferences(source, name => mentioned.has(name));
-    if (!found) return;
+    if (!mentioned) continue;
+    const found = globalReferences(dtsByFile.get(file), name => mentioned.has(name), bindCache) ?? mentioned;
     for (const name of found) usedGlobalNames.add(name);
   }
 }
@@ -1037,7 +1092,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const m of decodeIdentifierEscapes(d.raw).matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
     }
   }
-  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, dtsByFile, usedGlobalNames);
+  const bindCache = new Map();
+  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, dtsByFile, usedGlobalNames, bindCache);
 
   // 1. Allocate globally unique names for external imports (preventing collisions across packages).
   // Key: `${spec}\0${kind}\0${imported}` -> { spec, kind, imported, globalLocal, isType }
@@ -1558,7 +1614,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
       continue;
     }
-    renameDeclarations(file, dtsByFile.get(file), mod.decls, moduleRenameMap.get(file), diagnostics);
+    renameDeclarations(file, dtsByFile.get(file), mod.decls, moduleRenameMap.get(file), diagnostics, bindCache);
     if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);

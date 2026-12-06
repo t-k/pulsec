@@ -580,3 +580,59 @@ test('a module-local type never captures another module\'s reference to a global
     assert.doesNotMatch(result.code, /\$1/, api);
   }
 });
+
+test('without TypeScript a module-local type still never captures a reference to a global', () => {
+  const cases = {
+    interface: { files: { 'a.ts': 'export interface A { x: Date }\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export { A } from "./a";\nexport type { T } from "./b";\n' } },
+    exported: {
+      files: { 'a.ts': 'export interface A { x: Date }\n', 'b.ts': 'export interface Date { y: number }\n', 'index.ts': 'export { A } from "./a";\nexport type { Date as D } from "./b";\n' },
+      consumer: 'import type { A, D } from "./bundle"; declare const a: A; a.x.getTime(); declare const d: D; d.y.toFixed();',
+    },
+    entryShadow: {
+      files: { 'a.ts': 'export interface A { x: Date }\n', 'index.ts': 'export { A } from "./a";\nexport interface Date { y: number }\n' },
+      consumer: 'import type { A, Date as D } from "./bundle"; declare const a: A; a.x.getTime(); declare const d: D; d.y.toFixed();',
+    },
+    member: {
+      files: { 'a.ts': 'declare const g: Record<"Date", 1>;\nexport interface A { x: typeof g.Date; /* Date */ s: "Date" }\n', 'b.ts': 'export interface Date { y: number }\n', 'index.ts': 'export { A } from "./a";\nexport type { Date } from "./b";\n' },
+      consumer: 'import type { A, Date } from "./bundle"; declare const a: A; const one: 1 = a.x; const s: "Date" = a.s; declare const d: Date; d.y.toFixed();',
+    },
+  };
+  // The child process cannot load TypeScript; the bundles it prints are checked here.
+  const child = `
+    const Module = require('node:module');
+    const resolve = Module._resolveFilename;
+    Module._resolveFilename = function (request, ...rest) {
+      if (request === 'typescript' || request.startsWith('typescript/')) throw Object.assign(new Error('blocked'), { code: 'MODULE_NOT_FOUND' });
+      return resolve.call(this, request, ...rest);
+    };
+    const cases = JSON.parse(process.argv[1]);
+    const out = {};
+    for (const api of ['./src/dts.cjs', './packages/dts/src/index.cjs']) {
+      const { bundleDeclarationsSync } = require(api);
+      for (const [name, files] of Object.entries(cases)) {
+        const r = bundleDeclarationsSync({ entry: '/v/index.ts', files: Object.fromEntries(Object.entries(files).map(([f, s]) => ['/v/' + f, s])) });
+        out[api + ' ' + name] = { code: r.code, diagnostics: r.diagnostics.map(d => d.code) };
+      }
+    }
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const run = spawnSync(process.execPath, ['-e', child, JSON.stringify(Object.fromEntries(Object.entries(cases).map(([k, v]) => [k, v.files])))], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const results = JSON.parse(run.stdout);
+  for (const [key, result] of Object.entries(results)) {
+    const name = key.split(' ')[1];
+    if (!cases[name].consumer) {
+      // A body that mentions the renamed declaration needs TypeScript: a diagnostic, never a wrong bundle.
+      assert.equal(result.code, null, key);
+      assert.deepEqual(result.diagnostics, ['UNSAFE_DECLARATION_RENAME'], key);
+      continue;
+    }
+    assert.deepEqual(result.diagnostics, [], key);
+    // Member names, comments and strings are not references: nothing is renamed for them.
+    if (name === 'member') assert.doesNotMatch(result.code, /\$1/, key);
+    const diagnostics = typecheckSingleDts(result.code, { 'use.ts': cases[name].consumer });
+    assert.deepEqual(diagnostics.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`), [], `${key}\n${result.code}`);
+  }
+});
