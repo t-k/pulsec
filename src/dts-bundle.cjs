@@ -1838,8 +1838,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     return false;
   };
-  const directExternalReExportKind = (f, name) => {
-    let seenValue = false;
+  const findDirectExternalReExport = (f, name) => {
+    let valueTarget = null;
     let seenType = false;
     const visited = new Map();
     const walk = (cur, curName, inheritedType) => {
@@ -1854,14 +1854,14 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           for (const it of ext.items) {
             if (it.exported !== curName) continue;
             if (inheritedType || ext.isType || it.isType) seenType = true;
-            else seenValue = true;
+            else if (!valueTarget) valueTarget = { kind: 'named', spec: ext.spec, imported: it.imported };
           }
         } else if (ext.kind === 'ns' && ext.alias === curName) {
           if (inheritedType || ext.isType) seenType = true;
-          else seenValue = true;
+          else if (!valueTarget) valueTarget = { kind: 'ns', spec: ext.spec };
         }
       }
-      if (seenValue) return;
+      if (valueTarget) return;
       for (const re of mod.reExports) {
         if (re.kind === 'named') {
           for (const it of re.items) {
@@ -1871,12 +1871,31 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         } else if (re.kind === 'star' && curName !== 'default') {
           walk(re.target, curName, inheritedType || re.isType);
         }
-        if (seenValue) return;
+        if (valueTarget) return;
       }
     };
     walk(f, name, false);
-    if (seenValue) return 'value';
-    return seenType ? 'type' : 'none';
+    if (valueTarget) return { kind: 'value', target: valueTarget };
+    return { kind: seenType ? 'type' : 'none', target: null };
+  };
+  const setSingleExtReExport = (name, ext, typeOnly) => {
+    entryPublicExports.delete(name);
+    if (ext.kind === 'named' || ext.kind === 'default') {
+      const imported = ext.kind === 'default' ? 'default' : ext.imported;
+      for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== ext.spec || rec.imported !== imported)) extNamedReExports.delete(k);
+      const k = `${ext.spec}\0${name}`;
+      const prev = extNamedReExports.get(k);
+      if (!prev) extNamedReExports.set(k, { spec: ext.spec, imported, exported: name, isType: typeOnly });
+      else prev.isType = typeOnly;
+    } else if (ext.kind === 'ns') {
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+      for (const [k, rec] of extNsReExports) if (rec.alias === name && rec.spec !== ext.spec) extNsReExports.delete(k);
+      const k = `${ext.spec}\0${name}`;
+      const prev = extNsReExports.get(k);
+      if (!prev) extNsReExports.set(k, { spec: ext.spec, alias: name, isType: typeOnly });
+      else prev.isType = typeOnly;
+    }
   };
   for (const name of memberNames(entry)) {
     if (name === 'default') continue;
@@ -1886,49 +1905,19 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-    } else if (r.typeOnly && r.viaLocalExport && hasUnshadowedExtValueStar(entry, name)) {
-      const directKind = directExternalReExportKind(entry, name);
-      if (directKind === 'none') {
+    } else if (r.typeOnly && hasUnshadowedExtValueStar(entry, name)) {
+      const direct = findDirectExternalReExport(entry, name);
+      if (direct.kind === 'value') {
+        setSingleExtReExport(name, direct.target, false);
+      } else if (direct.kind === 'none' && r.viaLocalExport) {
         entryPublicExports.delete(name);
         for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
         for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-      } else if (directKind === 'type') {
-        if (r.ext.kind === 'named' || r.ext.kind === 'default') {
-          const imported = r.ext.kind === 'default' ? 'default' : r.ext.imported;
-          entryPublicExports.delete(name);
-          for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-          for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== r.ext.spec || rec.imported !== imported)) extNamedReExports.delete(k);
-          const k = `${r.ext.spec}\0${name}`;
-          const prev = extNamedReExports.get(k);
-          if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported, exported: name, isType: r.typeOnly });
-          else prev.isType = r.typeOnly;
-        } else if (r.ext.kind === 'ns') {
-          entryPublicExports.delete(name);
-          for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
-          for (const [k, rec] of extNsReExports) if (rec.alias === name && rec.spec !== r.ext.spec) extNsReExports.delete(k);
-          const k = `${r.ext.spec}\0${name}`;
-          const prev = extNsReExports.get(k);
-          if (!prev) extNsReExports.set(k, { spec: r.ext.spec, alias: name, isType: r.typeOnly });
-          else prev.isType = r.typeOnly;
-        }
+      } else {
+        setSingleExtReExport(name, r.ext, r.typeOnly);
       }
-    } else if (r.ext.kind === 'named' || r.ext.kind === 'default') {
-      const imported = r.ext.kind === 'default' ? 'default' : r.ext.imported;
-      entryPublicExports.delete(name);
-      for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-      for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== r.ext.spec || rec.imported !== imported)) extNamedReExports.delete(k);
-      const k = `${r.ext.spec}\0${name}`;
-      const prev = extNamedReExports.get(k);
-      if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported, exported: name, isType: r.typeOnly });
-      else prev.isType = r.typeOnly;
-    } else if (r.ext.kind === 'ns') {
-      entryPublicExports.delete(name);
-      for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
-      for (const [k, rec] of extNsReExports) if (rec.alias === name && rec.spec !== r.ext.spec) extNsReExports.delete(k);
-      const k = `${r.ext.spec}\0${name}`;
-      const prev = extNsReExports.get(k);
-      if (!prev) extNsReExports.set(k, { spec: r.ext.spec, alias: name, isType: r.typeOnly });
-      else prev.isType = r.typeOnly;
+    } else {
+      setSingleExtReExport(name, r.ext, r.typeOnly);
     }
   }
   const entryExternalReExports = [];

@@ -764,6 +764,12 @@ test('a namespace re-export holds the default export and what the module re-expo
     // Guard against dropping X under an unrelated external value star when direct external value re-export exists alongside type-only localExport.
     unrelatedExtValueStarKeepsTypeWithDirectValueStar: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'import type { X } from "lib";\nexport { X };\nexport * from "./a";\n', 'index.ts': 'export * from "other";\nexport * from "./relay";\n' },
       consumer: 'import { y, type X } from "./bundle"; declare const x: X; const one: 1 = x.x; const two: 2 = y;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n' },
+    // 18th Sol review M1: deduplicate multiple external value re-exports when direct external value path exists under type-only localExport.
+    dedupDirectExtValueReExportsUnderLocalTypeExport: { files: { 'a.ts': 'export { X } from "lib";\n', 'b.ts': 'import { X } from "facade";\nexport { X };\n', 'bridge.ts': 'export { X } from "./b";\n', 'relay.ts': 'import type { X } from "lib";\nexport { X };\nexport * from "./a";\nexport * from "./bridge";\n', 'index.ts': 'export * from "facade";\nexport * from "./relay";\n' },
+      consumer: 'import type { X } from "./bundle"; declare const x: X; const one: 1 = x.x;', ambient: 'declare module "lib" { export interface X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // 18th Sol review M2: explicit `export type { X } from "lib"` alongside `export * from "./a"` does not hide preceding external value star.
+    extValueStarBeforeDirectExportTypeWithDirectValueStar: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'export type { X } from "lib";\nexport * from "./a";\n', 'index.ts': 'export * from "facade";\nexport * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const one: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });
