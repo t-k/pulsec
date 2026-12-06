@@ -680,3 +680,36 @@ test('M4: a parenthesized direct eval reads the import by name, and a direct eva
     }
   }
 }));
+
+test('M5: a CommonJS module reached first through an uncalled require() runs at the place of a later static import', withTmp('pulsec-pre-m5-', async (tmp) => {
+  const log = '(globalThis.__log ||= []).push';
+  const done = 'globalThis.__r = [globalThis.__log, typeof v === "undefined" ? null : v]; delete globalThis.__log;\n';
+  const common = {
+    'a.cjs': `${log}("a"); exports.load = () => require("./c.cjs");\n`,
+    'c.cjs': `${log}("c"); exports.v = 5;\n`,
+    'b.mjs': `${log}("b"); export {};\n`,
+    'd.cjs': `${log}("d");\n`,
+    'f.mjs': `${log}("f");\n`,
+    'x.mjs': `${log}("x");\n`,
+  };
+  // Each case in its own directory: Node runs every module once per process.
+  const cases = {
+    main: { 'e.mjs': `import "./a.cjs"; import "./c.cjs"; import "./b.mjs";\n${done}` },
+    // The static import of c sits in a dependency: c runs before that dependency's next import.
+    w1: { 'dd.mjs': `import "./c.cjs"; import "./f.mjs"; ${log}("d");\n`, 'e.mjs': `import "./a.cjs"; import "./dd.mjs";\n${done}` },
+    // The next module placed is another CommonJS module: c runs before it.
+    w2: { 'e.mjs': `import "./x.mjs"; import "./a.cjs"; import "./c.cjs"; import "./d.cjs";\n${done}` },
+    // Names read from c, and a re-export of it.
+    named: { 'e.mjs': `import "./a.cjs"; import { v } from "./c.cjs"; import "./b.mjs";\n${done}` },
+    reexp: { 'm.mjs': `export { v } from "./c.cjs"; ${log}("m");\n`, 'e.mjs': `import "./a.cjs"; import { v } from "./m.mjs"; import "./b.mjs";\n${done}` },
+    // A require() that runs at once keeps c inside its requirer.
+    eager: { 'a.cjs': `${log}("a"); require("./c.cjs");\n`, 'e.mjs': `import "./a.cjs"; import "./b.mjs"; import "./c.cjs";\n${done}` },
+  };
+  const files = {};
+  for (const [dir, own] of Object.entries(cases)) {
+    for (const [name, src] of Object.entries({ ...common, ...own })) files[`${dir}/${name}`] = src;
+  }
+  for (const dir of Object.keys(cases)) fs.mkdirSync(path.join(tmp, dir));
+  writeFiles(tmp, files);
+  await assertSameAsNode(tmp, Object.keys(cases).map((dir) => `${dir}/e.mjs`));
+}));

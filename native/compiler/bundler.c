@@ -2017,6 +2017,9 @@ typedef struct {
   const tmt_bnd_options_t *opts;
   char *link_error;
   bnd_u64_set_t cjs_snap_pairs; /* ((chunk_id + 1) << 32) | (cjs_mod_id + 1) needing eager __toESM snapshot */
+  /* Late import slots of CommonJS modules (Stage 3, see `late_slot_before` there): owned arrays */
+  uint32_t *late_slot_buf;
+  uint8_t *late_slot_has;
 } bnd_graph_t;
 
 #include "bundler-split-order.h"
@@ -2027,6 +2030,8 @@ static void graph_free(bnd_graph_t *g) {
   free(g->path_ht);
   free(g->link_error);
   bnd_u64_set_free(&g->cjs_snap_pairs);
+  free(g->late_slot_buf);
+  free(g->late_slot_has);
   resolver_free(&g->resolver);
 }
 
@@ -9369,8 +9374,20 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   typedef struct { uint32_t mod_id; uint32_t req_pos; } dfs_frame_t;
   dfs_frame_t *stk = (dfs_frame_t *)malloc((size_t)(g.mod_count + 16U) * sizeof(dfs_frame_t));
   uint32_t sp = 0;
-  if (!exec_order || !dfs_state || !stk) {
-    free(exec_order); free(dfs_state); free(stk); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+  /* A CommonJS module first reached through `require` and imported statically later by an ES module runs at that
+   * import's place: `late_slot_cjs[k]` is called right before module `late_slot_before[k]` (the next module that
+   * follows the import in evaluation order, the importer at the latest). `late_slot_pend` holds those of the import
+   * edges seen since the last module was placed. Each module gets one such call at most. */
+  g.late_slot_buf = (uint32_t *)malloc((size_t)(g.mod_count + 1U) * 3U * sizeof(uint32_t));
+  g.late_slot_has = (uint8_t *)calloc(g.mod_count + 1U, 1U);
+  uint32_t *late_slot_before = g.late_slot_buf;
+  uint32_t *late_slot_cjs = late_slot_before ? late_slot_before + g.mod_count + 1U : NULL;
+  uint32_t *late_slot_pend = late_slot_before ? late_slot_cjs + g.mod_count + 1U : NULL;
+  uint8_t *late_slot_has = g.late_slot_has;
+  uint32_t late_slot_count = 0U, late_slot_pend_n = 0U;
+  if (!exec_order || !dfs_state || !stk || !late_slot_before || !late_slot_has) {
+    free(exec_order); free(dfs_state); free(stk);
+    free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
     out->error_message = bnd_strdup("Out of memory");
     return false;
   }
@@ -9402,9 +9419,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             pushed = true;
             break;
           }
+          if (pass == 0U && dfs_state[tm] == 2U && g.mods[tm].is_cjs && g.mods[tm].any_live && !g.mods[tm].eval_at_import_slot &&
+              !late_slot_has[tm] && !m->is_cjs && m->any_live && (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT)) {
+            late_slot_has[tm] = 1U;
+            late_slot_pend[late_slot_pend_n++] = tm;
+          }
         }
         if (!pushed) {
           dfs_state[top->mod_id] = 2U;
+          for (uint32_t k = 0; k < late_slot_pend_n; k++) {
+            late_slot_before[late_slot_count] = top->mod_id;
+            late_slot_cjs[late_slot_count++] = late_slot_pend[k];
+          }
+          late_slot_pend_n = 0U;
           exec_order[exec_len++] = top->mod_id;
           sp--;
         }
@@ -12246,6 +12273,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       uint32_t i = wrap_cjs_esm_strict ? cjs_acts[li_act].idx : li_act;
       uint32_t mid = cp->mods[i];
       bnd_mod_t *m = &g.mods[mid];
+      /* (The cjs layout calls the CommonJS module at the import itself.) */
+      if (cjs_slot_calls && !wrap_cjs_esm_strict && !lazy_mods[mid]) {
+        for (uint32_t k = 0; k < late_slot_count; k++) {
+          if (late_slot_before[k] != mid) continue;
+          const uint32_t lm = late_slot_cjs[k];
+          if (lazy_mods[lm] || g.mods[lm].emitted.len == 0 || cp->entry_mod == (int32_t)lm) continue;
+          char slot_call[48];
+          int scl = snprintf(slot_call, sizeof(slot_call), g.mods[lm].cjs_names_live ? "__require_m%u.m();\n" : "__require_m%u();\n",
+                             g.mods[lm].runtime_name_id);
+          if (scl > 0 && (size_t)scl < sizeof(slot_call)) tmt_min_buf_append(&buf, (const uint8_t *)slot_call, (size_t)scl);
+          SM_SYNC_LINES(-1, 0);
+        }
+      }
       if (!splitting && eager_eval_mods[mid]) {
         if (!emitted_eager_root) {
           emitted_eager_root = true;
