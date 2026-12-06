@@ -486,3 +486,41 @@ test('string-literal export names survive declaration bundling', () => {
     assert.deepEqual(typecheckSingleDts(result.code, { 'use.ts': consumer }).map(d => d.code), [], result.code);
   }
 });
+
+// Both declaration bundlers (the root `pulsec/dts` and `@pulsec/dts`) must agree on these cases. The
+// expected result is TypeScript's own check of the unbundled sources: the consumer has 0 diagnostics.
+const dtsBundlers = [
+  ['pulsec/dts', require('../src/dts.cjs').bundleDeclarationsSync],
+  ['@pulsec/dts', require('../packages/dts/src/index.cjs').bundleDeclarationsSync],
+];
+const checkBundleCases = cases => {
+  for (const [api, bundle] of dtsBundlers) {
+    for (const [name, { files, consumer }] of Object.entries(cases)) {
+      const result = bundle({ entry: '/v/index.ts', files: Object.fromEntries(Object.entries(files).map(([f, s]) => [`/v/${f}`, s])) });
+      assert.deepEqual(result.diagnostics, [], `${api} ${name}`);
+      const diagnostics = typecheckSingleDts(result.code, { 'use.ts': consumer });
+      assert.deepEqual(diagnostics.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`), [], `${api} ${name}\n${result.code}`);
+    }
+  }
+};
+
+test('escaped declaration names take part in collision checks', () => {
+  checkBundleCases({
+    fixed: { files: { 'g.ts': 'interface Window { x: Date }', 'index.ts': 'import "./g";\nexport interface D\\u0061te { tag: string }' },
+      consumer: 'import type { Date as D } from "./bundle"; const n: number = window.x.getTime(); const d: D = { tag: "" };' },
+    braced: { files: { 'g.ts': 'interface Window { x: Date }', 'index.ts': 'import "./g";\nexport type \\u{44}ate = { tag: string }' },
+      consumer: 'import type { Date as D } from "./bundle"; const n: number = window.x.getTime(); const d: D = { tag: "" };' },
+    klass: { files: { 'g.ts': 'interface Window { y: Map<string, number> }', 'index.ts': 'import "./g";\nexport declare class M\\u0061p { only: 1 }' },
+      consumer: 'import { Map as M } from "./bundle"; const n: number | undefined = window.y.get("k"); declare const m: M; const one: 1 = m.only;' },
+    twoModules: { files: { 'a.ts': 'export interface Fo\\u006f { a: string }', 'b.ts': 'export interface Foo { b: number }', 'index.ts': 'export { Foo as A } from "./a";\nexport { Foo as B } from "./b";' },
+      consumer: 'import type { A, B } from "./bundle"; const a: A = { a: "x" }; const b: B = { b: 1 };' },
+    escapedSpecifier: { files: { 'a.ts': 'export interface Foo { a: string }', 'index.ts': 'import { F\\u006fo as L\\u006fcal } from "./a";\nexport { Fo\\u006f } from "./a";\nexport type Alias = Local;' },
+      consumer: 'import type { Foo, Alias } from "./bundle"; const a: Foo = { a: "x" }; const b: Alias = a;' },
+  });
+  // An escaped name that collides with nothing is emitted as written.
+  for (const [api, bundle] of dtsBundlers) {
+    const result = bundle({ entry: '/v/index.ts', files: { '/v/index.ts': 'export interface D\\u0061te { tag: string }' } });
+    assert.deepEqual(result.diagnostics, [], api);
+    assert.equal(result.code, 'export interface D\\u0061te { tag: string }\n', api);
+  }
+});

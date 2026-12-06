@@ -78,6 +78,12 @@ function decodeIdentifierEscapes(text) {
   });
 }
 
+// An IdentifierName as written, Unicode escapes included. Decode a match before comparing names:
+// `Date` and `Date` are the same binding.
+const IDENTIFIER_SOURCE = String.raw`(?:[\p{ID_Start}$_]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})(?:[\p{ID_Continue}$‌‍]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})*`;
+const identifierPattern = (template, flags) => new RegExp(template.replaceAll('@ID', IDENTIFIER_SOURCE), flags);
+const DECLARATION_HEADER = identifierPattern(String.raw`^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
+
 function isIdStartChar(c) {
   if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   if (c >= 0xd800 && c <= 0xdfff) return true;
@@ -374,14 +380,14 @@ function renameDeclarations(file, source, decls, renames, diagnostics) {
     if (err.code !== 'MODULE_NOT_FOUND') throw err;
     // The native-only path can still rename headers when no body mentions a moving binding.
     for (const d of decls) {
-      const header = /^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(d.raw);
-      const end = header && header[1] === d.name ? header[0].length : 0;
+      const header = DECLARATION_HEADER.exec(d.raw);
+      const end = header && decodeIdentifierEscapes(header[1]) === d.name ? header[0].length : 0;
       const body = decodeIdentifierEscapes(d.raw.slice(end));
       if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
         fail('Install TypeScript to resolve declaration names across nested scopes', d.start);
         return;
       }
-      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, end - d.name.length) + renames.get(d.name) + d.raw.slice(end);
+      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, end - header[1].length) + renames.get(d.name) + d.raw.slice(end);
     }
     return;
   }
@@ -523,11 +529,11 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
       const prevOk = i === 0 || !isIdPartChar(stmt.charCodeAt(i - 1));
       if (prevOk) {
         const tail = stmt.slice(i);
-        const m = /^import\(\s*(["'])([^"']+)\1\s*\)(?:\.([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?/u.exec(tail);
+        const m = IMPORT_TYPE_QUERY.exec(tail);
         if (m) {
           const full = m[0];
           const spec = m[2];
-          const member = m[3] || null;
+          const member = m[3] ? decodeIdentifierEscapes(m[3]) : null;
           const res = resolveSpec
             ? resolveSpec(filePath, spec)
             : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
@@ -589,9 +595,9 @@ function stripExportPrefix(stmt, keepDeclare) {
 }
 
 // Match whole specifiers so punctuation inside a quoted ModuleExportName stays in the name.
-const MODULE_NAME = String.raw`(?:[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')`;
+const MODULE_NAME = String.raw`(?:${IDENTIFIER_SOURCE}|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')`;
 function moduleNameValue(token) {
-  if (token[0] !== '"' && token[0] !== "'") return token;
+  if (token[0] !== '"' && token[0] !== "'") return decodeIdentifierEscapes(token);
   return token.slice(1, -1).replace(/\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(\r\n|[\s\S]))/g,
     (_, braced, fixed, hex, ch) => {
       if (ch === undefined) return String.fromCodePoint(parseInt(braced || fixed || hex, 16));
@@ -618,6 +624,14 @@ function namedSpecifiers(body, isType, from, to, diagnostics, file) {
   }
   return items;
 }
+
+const IMPORT_TYPE_QUERY = identifierPattern(String.raw`^import\(\s*(["'])([^"']+)\1\s*\)(?:\.(@ID))?`, 'u');
+const IMPORT_DEFAULT_AND_NAMED = identifierPattern(String.raw`^import\s+(type\s+)?(@ID)\s*,\s*\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$`, 'su');
+const IMPORT_NAMESPACE = identifierPattern(String.raw`^import\s+(type\s+)?\*\s+as\s+(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
+const IMPORT_DEFAULT = identifierPattern(String.raw`^import\s+(type\s+)?(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
+const EXPORT_STAR_AS = identifierPattern(String.raw`^export\s+(type\s+)?\*\s+as\s+(@ID)\s+from\s*["']([^"']+)["']\s*;?$`, 'su');
+const EXPORT_DEFAULT_NAME = identifierPattern(String.raw`^export\s+default\s+(@ID)\s*;?$`, 'u');
+const DECLARATION_NAME = identifierPattern(String.raw`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
 
 function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, entryFile) {
   const resolveOne = spec => {
@@ -654,10 +668,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
 
     // 1. import statements
     // 1a. Combined default + named import: `import C, { A } from "..."`
-    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const impDefNamed = IMPORT_DEFAULT_AND_NAMED.exec(stmt);
     if (impDefNamed) {
       const isType = !!impDefNamed[1];
-      const defLocal = impDefNamed[2];
+      const defLocal = decodeIdentifierEscapes(impDefNamed[2]);
       const spec = impDefNamed[4];
       const items = namedSpecifiers(impDefNamed[3], isType, 'imported', 'local', diagnostics, filePath);
       const res = resolveOne(spec);
@@ -691,10 +705,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impNs = /^import\s+(type\s+)?\*\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const impNs = IMPORT_NAMESPACE.exec(stmt);
     if (impNs) {
       const isType = !!impNs[1];
-      const local = impNs[2];
+      const local = decodeIdentifierEscapes(impNs[2]);
       const spec = impNs[3];
       const res = resolveOne(spec);
       if (!res.external) {
@@ -708,10 +722,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impDef = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const impDef = IMPORT_DEFAULT.exec(stmt);
     if (impDef) {
       const isType = !!impDef[1];
-      const local = impDef[2];
+      const local = decodeIdentifierEscapes(impDef[2]);
       const spec = impDef[3];
       const res = resolveOne(spec);
       if (!res.external) {
@@ -727,10 +741,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 2. export ... from "..."
-    const expStarNs = /^export\s+(type\s+)?\*\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s+from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const expStarNs = EXPORT_STAR_AS.exec(stmt);
     if (expStarNs) {
       const isType = !!expStarNs[1];
-      const alias = expStarNs[2];
+      const alias = decodeIdentifierEscapes(expStarNs[2]);
       const spec = expStarNs[3];
       const res = resolveOne(spec);
       if (!res.external) {
@@ -787,18 +801,18 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 4. `export default Identifier;`
-    const expDefId = /^export\s+default\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*;?$/u.exec(stmt);
+    const expDefId = EXPORT_DEFAULT_NAME.exec(stmt);
     if (expDefId) {
-      hasDefaultExportExpr = { local: expDefId[1], raw: stmt };
+      hasDefaultExportExpr = { local: decodeIdentifierEscapes(expDefId[1]), raw: stmt };
       continue;
     }
 
     // 5. Declaration statement (including `export default interface/class/function ...`)
     const isDefault = /^export\s+default\s+/.test(stmt);
     const isExported = /^export\s+/.test(stmt);
-    const declMatch = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(stmt);
+    const declMatch = DECLARATION_NAME.exec(stmt);
     decls.push({
-      name: declMatch ? declMatch[2] : null,
+      name: declMatch ? decodeIdentifierEscapes(declMatch[2]) : null,
       exported: isExported,
       isDefault,
       raw: stmt,
