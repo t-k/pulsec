@@ -1507,6 +1507,10 @@ test('converting an object literal is never pure, however its keys are written',
   for (const gap of ['\t', '\n', '\u00a0']) {
     assert.notEqual(analyzeModule(`export const x=1<${gap}(0,{\\u0076alueOf(){globalThis.hit=1;return 2}});`, { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure', JSON.stringify(gap));
   }
+  // `>` and a `<` next to a comment, without spaces.
+  for (const op of ['>', '/**/</**/']) {
+    assert.notEqual(analyzeModule(`export let hit = 0;\nexport const x = 1${op}((true ? {\n  \\u0076alueOf() { hit = 1; return 2; }\n} : 2) as unknown as number);`, { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure', op);
+  }
   // Type arguments are not comparisons.
   assert.equal(analyzeModule('export default { a: 1 } as Record<string, number>;', { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure');
   // A literal that no operator touches is only built.

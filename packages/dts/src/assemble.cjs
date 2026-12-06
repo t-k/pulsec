@@ -1514,7 +1514,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (name === 'default') return internalAt(f, name);
     return undefined;
   };
-  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : `e\0${r.ext.spec}\0${r.ext.kind === 'default' ? 'default' : r.ext.imported ?? '*'}`);
+  // Two names of one external module may be one declaration (`export { C as default }`), which cannot be told
+  // from here: they count as the same binding.
+  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : `e\0${r.ext.spec}`);
   const resolveMember = (f, name, path) => {
     const key = `${f}\0${name}`;
     if (memberMemo.has(key)) return memberMemo.get(key);
@@ -1824,6 +1826,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const prev = extNamedReExports.get(k);
       if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported: r.ext.imported, exported: name, isType: r.typeOnly });
       else prev.isType = r.typeOnly;
+    } else if (r.ext.kind === 'ns') {
+      // The name is an external namespace: a named re-export that a star collected under it is shadowed.
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
     }
   }
   const entryExternalReExports = [];

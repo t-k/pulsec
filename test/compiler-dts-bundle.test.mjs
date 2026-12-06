@@ -699,6 +699,12 @@ test('a namespace re-export holds the default export and what the module re-expo
     // A name that its own module exports as a type stays a type when a later star shows the same binding as a value.
     explicitTypeExportStaysType: { files: { 'c.ts': 'export default class C { foo!: 1 }\n', 'a.ts': 'export type { default as X } from "./c";\n', 'b.ts': 'export { default as X } from "./c";\n', 'relay.ts': 'export * from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();' },
+    // Two names of one external module may be one declaration.
+    typeStarThenValueOfExternalAlias: { files: { 'a.ts': 'export { C as X } from "lib";\n', 'b.ts': 'export { default as X } from "lib";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class C { x: 1 }\n export { C as default }; }\n' },
+    // An explicit external namespace shadows the named re-export that a star brings under the same name.
+    externalNamespaceShadowsStarName: { files: { 'a.ts': 'export { C as X } from "facade";\n', 'b.ts': 'import * as X from "lib";\nexport { X };\n', 'relay.ts': 'export * from "./a";\nexport { X } from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as C from "lib"; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });
