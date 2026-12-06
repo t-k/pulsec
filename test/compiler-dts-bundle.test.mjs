@@ -798,6 +798,13 @@ test('a namespace re-export holds the default export and what the module re-expo
     // 21st Sol review M2: `export type *` over external type-only alias Y followed by `export *` over class X keeps Y's type-onlyness.
     typeStarTypeAliasThenValueStarKeepsTypeOnlyAlias: { files: { 'a.ts': 'export { Y as X } from "lib";\n', 'b.ts': 'export { X } from "lib";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; declare const v: X; const one: 1 = v.x;\n// @ts-expect-error\nnew X();', ambient: 'declare module "lib" { export class X { x: 1 }\n export type { X as Y }; }\n' },
+    // 23rd Sol review M1: same internal module namespace reached via `import * as Y; export { Y as X }` and `export * as X` restores value across `export type *`.
+    typeStarThenValueStarSameInternalNsAliased: { files: { 'mod.ts': 'export const value = 1;\n', 'a.ts': 'import * as Y from "./mod";\nexport { Y as X };\n', 'b.ts': 'export * as X from "./mod";\n', 'index.ts': 'export type * from "./a";\nexport * from "./b";\n' },
+      consumer: 'import { X } from "./bundle"; const v: 1 = X.value;' },
+    typeStarThenValueStarSameInternalNsSameName: { files: { 'mod.ts': 'export const value = 1;\n', 'a.ts': 'import * as X from "./mod";\nexport { X };\n', 'b.ts': 'export * as X from "./mod";\n', 'index.ts': 'export type * from "./a";\nexport * from "./b";\n' },
+      consumer: 'import { X } from "./bundle"; const v: 1 = X.value;' },
+    typeStarOnlyInternalNsStaysTypeOnly: { files: { 'mod.ts': 'export const value = 1;\n', 'a.ts': 'import * as Y from "./mod";\nexport { Y as X };\n', 'index.ts': 'export type * from "./a";\n' },
+      consumer: 'import { X } from "./bundle"; type Check = typeof X;\n// @ts-expect-error\nconst v: 1 = X.value;' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

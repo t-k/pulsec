@@ -1518,8 +1518,14 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     return undefined;
   };
   // External modules are opaque: two external bindings (even from different specifiers, via re-exports)
-  // may refer to the same declaration, whereas internal bindings have distinct global names.
-  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : 'e');
+  // may refer to the same declaration, whereas internal bindings have distinct global names (and synthesized
+  // internal namespaces are identified by their target module, not their allocated alias).
+  const nsTargetByGlobal = new Map();
+  const memberIdentity = (r) => {
+    if (r.internal === undefined) return 'e';
+    const nsTarget = nsTargetByGlobal.get(r.internal);
+    return nsTarget !== undefined ? `ns\0${nsTarget}` : `i\0${r.internal}`;
+  };
   const resolveMember = (f, name, path) => {
     const key = `${f}\0${name}`;
     if (memberMemo.has(key)) return memberMemo.get(key);
@@ -1602,6 +1608,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!gns) {
       gns = allocateName(local);
       nsGlobalForTarget.set(key, gns);
+      nsTargetByGlobal.set(gns, targetFile);
       internalNamespaces.push({ globalName: gns, targetFile, exported: false, typeOnly });
     }
     return gns;
@@ -1612,6 +1619,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!gns) {
       gns = allocateName(namespaceLocalName(alias));
       nsGlobalForTarget.set(key, gns);
+      nsTargetByGlobal.set(gns, targetFile);
       internalNamespaces.push({ globalName: gns, targetFile, exported: false, typeOnly });
     }
     return gns;
