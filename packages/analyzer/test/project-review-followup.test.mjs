@@ -1485,3 +1485,27 @@ test('an object that defines valueOf or toString is never pure: an operator or a
   // Other methods are only defined.
   assert.equal(status('export const o = { render() { g(); }, a: 1 };'), 'pure');
 });
+
+test('converting an object literal is never pure, however its keys are written', () => {
+  const status = (source) => analyzeModule(source, { file: 'e.mjs', cjs: false }).sideEffectStatus;
+  for (const source of ['export const n = +{ \\u0076alueOf() { globalThis.hit = 1; return 2; } };', 'export const n = +{ "value\\u004ff"() { return 2; } };',
+    'export const n = +{ valueOf /* note */ () { return 2; } };', 'export const n = +{ "valueOf": function () { return 2; } };',
+    'function valueOf() { return 2; }\nexport const n = +{ valueOf };', 'function valueOf() { return 2; }\nexport const n = ({ valueOf }) == 1;',
+    'function valueOf() { return 2; }\nexport const n = 1 - (({ valueOf }));', 'function toString() { return "a"; }\nexport const n = `${{ toString }}`;',
+    'function valueOf() { return 2; }\nexport const n = { valueOf } /* c */ * 2;']) {
+    assert.notEqual(status(source), 'pure', source);
+  }
+  // A literal that no operator touches is only built.
+  for (const source of ['export const o = { a: 1, b: [{ c: 2 }] };', 'export const p = 1 + 2, o = { a: -1, b: 1e-5 };', 'export const f = () => ({ a: 1 + 2 });',
+    'export const o = { a: 1, f() { return 1 + 2; } };']) {
+    assert.equal(status(source), 'pure', source);
+  }
+});
+
+test('a line continuation is not part of a string export name', async () => {
+  for (const nl of ['\n', '\r', '\r\n', '\u2028', '\u2029']) {
+    const source = `const x = 1; export { x as "ab\\${nl}cd" };`;
+    const expected = Object.keys(await import(`data:text/javascript,${encodeURIComponent(source)}`));
+    assert.deepEqual(analyzeModule(source, { file: 'e.mjs', cjs: false }).exports.map((e) => e.name ?? e), expected, JSON.stringify(nl));
+  }
+});

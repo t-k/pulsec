@@ -566,6 +566,24 @@ static bool an_conversion_hook_before(const uint8_t *src, uint32_t pos) {
   return pos >= 8U && memcmp(src + pos - 8U, "toString", 8U) == 0;
 }
 
+static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p);
+
+/* True when the operand that starts at `pos` (after any `(` before it) is converted to a primitive by what stands
+ * before it: an arithmetic, bitwise, relational or equality operator, or the opening of a template substitution. */
+static bool an_coercing_operator_before(const uint8_t *src, uint32_t pos) {
+  for (;;) {
+    pos = an_skip_ws_and_comments_back(src, pos);
+    if (pos > 0U && src[pos - 1U] == '(') { pos--; continue; }
+    break;
+  }
+  if (pos == 0U) return false;
+  uint8_t c = src[pos - 1U], p = pos >= 2U ? src[pos - 2U] : 0U;
+  if (c == '{') return p == '$';
+  if (c == '>') return p != '='; /* not `=>` */
+  if (c == '=') return p == '=' || p == '!' || p == '+' || p == '-' || p == '*' || p == '/' || p == '%' || p == '&' || p == '|' || p == '^' || p == '<' || p == '>';
+  return c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '&' || c == '|' || c == '^' || c == '~';
+}
+
 static inline void an_end_init(an_ctx_t *c) {
   c->in_export_var = false;
   c->in_top_var = false;
@@ -776,7 +794,7 @@ static bool an_scan_string(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
         return true;
       }
       if (b == '\\') {
-        c->pos += 2U;
+        c->pos += (c->pos + 2U < c->len && c->src[c->pos + 1U] == '\r' && c->src[c->pos + 2U] == '\n') ? 3U : 2U; /* `\` CR LF is one line continuation */
         if (c->pos > c->len) c->pos = c->len;
         continue;
       }
@@ -802,7 +820,7 @@ static bool an_scan_string(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
       return true;
     }
     if (b == '\\') {
-      c->pos += 2U;
+      c->pos += (c->pos + 2U < c->len && c->src[c->pos + 1U] == '\r' && c->src[c->pos + 2U] == '\n') ? 3U : 2U; /* `\` CR LF is one line continuation */
       if (c->pos > c->len) c->pos = c->len;
       continue;
     }
@@ -3732,6 +3750,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint64_t bit = (uint64_t)1 << (ctx.brace_depth & 63U);
         if (in_expr) ctx.brace_in_expr[ctx.brace_depth >> 6] |= bit;
         else ctx.brace_in_expr[ctx.brace_depth >> 6] &= ~bit;
+        if (in_expr && an_in_evaluated_init(&ctx) && an_coercing_operator_before(src, ctx.pos)) {
+          /* `+{ valueOf() { ... } }`, `${{ toString: f }}`: converting an object literal to a primitive calls
+           * what it defines, however the key is spelled. */
+          ctx.has_unknown_effect = true;
+        }
       }
       if (ctx.in_class_decl && ctx.class_body_depth == 0 &&
           ctx.nested_class_in_extends == 0 &&
@@ -3755,6 +3778,18 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == type_literal_depth) type_literal_depth = 0;
       bool closes_expr_brace = ctx.brace_depth > 1U && ctx.brace_depth < 256U &&
                                (ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U;
+      if (ctx.brace_depth > 0U && ctx.brace_depth < 256U && an_in_evaluated_init(&ctx) &&
+          ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U)) {
+        /* `({ valueOf() { ... } }) + 1` */
+        uint32_t saved = ctx.pos;
+        do { ctx.pos++; an_skip_ws_and_comments(&ctx); } while (ctx.pos < len && src[ctx.pos] == ')');
+        uint8_t n0 = ctx.pos < len ? src[ctx.pos] : 0U, n1 = ctx.pos + 1U < len ? src[ctx.pos + 1U] : 0U;
+        if (n0 == '+' || n0 == '-' || n0 == '*' || n0 == '/' || n0 == '%' || n0 == '<' || n0 == '>' || n0 == '&' ||
+            n0 == '|' || n0 == '^' || ((n0 == '=' || n0 == '!') && n1 == '=')) {
+          ctx.has_unknown_effect = true;
+        }
+        ctx.pos = saved;
+      }
       if (ctx.brace_depth > 0) ctx.brace_depth--;
       if (ctx.in_class_decl && ctx.nested_class_in_extends > 0 &&
           ctx.brace_depth == ctx.class_decl_brace_depth) {

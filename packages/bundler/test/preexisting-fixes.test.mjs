@@ -1335,3 +1335,48 @@ test('a function after for-of, await and case is an expression', withTmp('pulsec
   writeFiles(tmp, { 'eval.mjs': 'export {};\nglobalThis.__r = eval("switch(0){case function(){} / (typeof arguments === \'object\' && 1) / 2:}");\n' });
   assert.throws(() => bundle({ entry: path.join(tmp, 'eval.mjs'), format: 'cjs' }), /the code reads `arguments`/);
 }));
+
+// The seventh Sol review.
+async function runSplitEntries(tmp, files, options) {
+  writeFiles(tmp, files);
+  const results = [];
+  for (const minify of [false, true]) {
+    const out = path.join(tmp, `out-${options.splitting}-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    const res = bundle({ entries: [path.join(tmp, 'e.mjs'), path.join(tmp, 'other.mjs')], format: 'esm', minify, ...options });
+    for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    const names = res.chunks.map((c) => c.fileName);
+    const e = await import(path.join(out, names.find((n) => /^e\./.test(n))));
+    const other = await import(path.join(out, names.find((n) => /^other\./.test(n))));
+    results.push([{ ...e }, { ...other }]);
+  }
+  return results;
+}
+
+test('a split star of a CommonJS module shows the values it had when it finished loading', withTmp('pulsec-sol7-split-', async (tmp) => {
+  const results = await runSplitEntries(tmp, { 'e.mjs': 'import c from "./c.cjs";\nc.x = 3;\n', 'other.mjs': 'export * from "./a.mjs";\n',
+    'a.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'exports.x = 1;\n' }, { splitting: true });
+  assert.deepEqual(results, [[{}, { x: 1 }], [{}, { x: 1 }]]);
+}));
+
+test('entries that share a module each hold it when splitting is off', withTmp('pulsec-sol7-entries-', async (tmp) => {
+  const files = { 'e.mjs': 'import { x } from "./a.mjs";\nexport const e = x;\n', 'other.mjs': 'import { x } from "./a.mjs";\nexport const other = x;\n',
+    'a.mjs': 'export const x = 2;\n' };
+  for (const splitting of [false, true]) {
+    assert.deepEqual(await runSplitEntries(tmp, files, { splitting }), [[{ e: 2 }, { other: 2 }], [{ e: 2 }, { other: 2 }]], `splitting=${splitting}`);
+  }
+  const names = (splitting) => bundle({ entries: ['/v/a/index.mjs', '/v/b/index.mjs'], files: { '/v/a/index.mjs': 'export const a = 1;', '/v/b/index.mjs': 'export const b = 2;' }, format: 'esm', splitting })
+    .chunks.map((c) => c.fileName);
+  assert.deepEqual(names(false), names(true));
+}));
+
+test('a name that the source of a CommonJS module shows reads as undefined when the object lacks it', withTmp('pulsec-sol7-shown-', async (tmp) => {
+  writeFiles(tmp, { 'shown.mjs': 'import { x } from "./a.mjs";\nglobalThis.__r = [String(x)];\n', 'a.mjs': 'export * from "./d.cjs";\n', 'd.cjs': 'if (false) exports.x = 1;\n' });
+  await assertSameAsNode(tmp, ['shown.mjs']);
+  // A name that the source does not show is still an error.
+  writeFiles(tmp, { 'missing.mjs': 'import { zz } from "./a.mjs";\nglobalThis.__r = [String(zz)];\n' });
+  const file = path.join(tmp, 'missing-out.mjs');
+  fs.writeFileSync(file, bundle({ entry: path.join(tmp, 'missing.mjs'), format: 'esm' }).code);
+  await assert.rejects(import(file), /does not provide an export named 'zz'/);
+}));

@@ -191,3 +191,16 @@ test('a slash after the body of a function expression divides', async () => {
     ]) await compare(body, module);
   }
 });
+
+test('a method on the line after a field named by a keyword is a method', async () => {
+  for (const module of [false, true]) {
+    for (const body of [
+      'class C{return\nasync m(){const x=2;return await /x/.test("x")}} return (new C).m()',
+      'class C{return\n*m(){const x=2;yield /x/.test("x")}} return (new C).m().next().value',
+      'class C{return;async m(){const x=2;return await /x/.test("x")}} return (new C).m()',
+      'class C{foo\nasync m(){const x=2;return await /x/.test("x")}} return (new C).m()',
+      'class C{static\nasync m(){const x=2;return await /x/.test("x")}} return C.m()',
+      'class C{static yield\nstatic *m(){const x=2;yield /x/.test("x")}} return C.m().next().value',
+    ]) await compare(body, module);
+  }
+});

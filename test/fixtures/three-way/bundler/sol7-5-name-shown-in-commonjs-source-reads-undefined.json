@@ -1,0 +1,28 @@
+{
+  "suite": "bundler",
+  "name": "sol7-5-name-shown-in-commonjs-source-reads-undefined",
+  "description": "A name that the source of a CommonJS module shows is a name of its star even when the object lacks it.",
+  "origin": "Sol review 7 #5",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "files": {
+    "entry.mjs": "import { x } from \"./a.mjs\";\nglobalThis.__fz = [String(x)];\n",
+    "a.mjs": "export * from \"./d.cjs\";\n",
+    "d.cjs": "if (false) exports.x = 1;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": true
+    }
+  ]
+}

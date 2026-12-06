@@ -1,0 +1,14 @@
+{
+  "suite": "dts",
+  "name": "sol7-10-no-break-space-after-from",
+  "description": "U+00A0 after `from` is white space.",
+  "origin": "Sol review 7 #10",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "files": {
+    "a.ts": "export const x = 1;\n",
+    "index.ts": "export * as ns from\u00a0\"./a\";"
+  },
+  "entry": "index.ts",
+  "consumer": "import { ns } from \"__MOD__\";\nconst x: 1 = ns.x;\nexport { x };\n"
+}

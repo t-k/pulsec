@@ -90,7 +90,8 @@ function unescapeJsString(s) {
     else if (next === 'f') out += '\f';
     else if (next === 'v') out += '\v';
     else if (next === '0') out += '\0';
-    else if (next === '\n' || next === '\r') {
+    else if (next === '\n' || next === '\r' || next === '\u2028' || next === '\u2029') {
+      // a line continuation: nothing is added
       if (next === '\r' && s[i + 1] === '\n') i++;
     } else {
       out += next;

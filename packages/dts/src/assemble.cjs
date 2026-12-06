@@ -100,7 +100,7 @@ function skipWsAndComments(text, pos) {
   const len = text.length;
   while (pos < len) {
     const c = text[pos];
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') { pos++; continue; }
+    if (/\s/.test(c)) { pos++; continue; }
     if (c === '/' && text[pos + 1] === '/') {
       pos += 2;
       while (pos < len && text[pos] !== '\n' && text[pos] !== '\r' && text[pos] !== '\u2028' && text[pos] !== '\u2029') pos++;
@@ -1451,35 +1451,93 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     return out;
   };
 
-  // Helper to resolve external named/ns re-exports relayed through internal modules.
-  const resolveExternalNamedExport = (targetFile, exportedName, seen = new Set()) => {
-    if (seen.has(targetFile)) return null;
-    seen.add(targetFile);
-    const mod = modules.get(targetFile);
+  // One rule at every module on the way: what a module names itself comes before what its stars bring, and
+  // among stars a value comes before a type. A result is `{ internal }` (a name declared in the bundle) or
+  // `{ ext }` (a name of an external module), with `typeOnly`.
+  const memberMemo = new Map();
+  let memberCuts = 0;
+  const internalAt = (f, name) => {
+    const t = resolveExportTarget(f, name);
+    return t ? { internal: t.globalName, typeOnly: t.typeOnly } : null;
+  };
+  const withType = (r, isType) => (r && isType && !r.typeOnly ? { ...r, typeOnly: true } : r);
+  // `undefined` when the module does not name `name` itself; `null` when it does and nothing stands behind it.
+  const explicitIn = (f, name, path) => {
+    const mod = modules.get(f);
     if (!mod) return null;
-    for (const extRec of mod.externalReExports) {
-      if (extRec.kind === 'named') {
-        const hit = extRec.items.find(it => it.exported === exportedName);
-        if (hit) {
-          return { spec: extRec.spec, imported: hit.imported, isType: extRec.isType || hit.isType };
-        }
-      } else if (extRec.kind === 'ns' && extRec.alias === exportedName) {
-        return { kind: 'ns', spec: extRec.spec, isType: extRec.isType };
+    for (const ext of mod.externalReExports) {
+      if (ext.kind === 'named') {
+        const it = ext.items.find(i => i.exported === name);
+        if (it) return { ext: { kind: 'named', spec: ext.spec, imported: it.imported }, typeOnly: !!(ext.isType || it.isType) };
+      } else if (ext.kind === 'ns' && ext.alias === name) {
+        return { ext: { kind: 'ns', spec: ext.spec }, typeOnly: !!ext.isType };
       }
     }
-    for (const subRe of mod.reExports) {
-      if (subRe.kind === 'named') {
-        const hit = subRe.items.find(it => it.exported === exportedName);
-        if (hit) {
-          const found = resolveExternalNamedExport(subRe.target, hit.imported, seen);
-          if (found) return { ...found, isType: found.isType || subRe.isType || hit.isType };
+    for (const le of mod.localExports) {
+      if (le.exported !== name) continue;
+      // `import { x as t } from "lib"; export { t as y };`
+      for (const imp of mod.externalImports) {
+        const item = imp.kind === 'named' ? imp.items.find(it => it.local === le.local) : (imp.local === le.local ? imp : null);
+        if (item) {
+          return {
+            ext: { kind: imp.kind, spec: imp.spec, imported: item.imported, viaImport: true },
+            typeOnly: !!(imp.isType || item.isType || le.isType),
+          };
         }
-      } else if (subRe.kind === 'star' && exportedName !== 'default') {
-        const found = resolveExternalNamedExport(subRe.target, exportedName, seen);
-        if (found) return { ...found, isType: found.isType || subRe.isType };
+      }
+      for (const imp of mod.internalImports) {
+        if (imp.kind === 'named') {
+          const it = imp.items.find(i => i.local === le.local);
+          if (it) return withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType);
+        } else if (imp.kind === 'default' && imp.local === le.local) {
+          return withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType);
+        }
+      }
+      return internalAt(f, name);
+    }
+    if (mod.decls.some(d => d.exported && !d.isDefault && d.name === name)) return internalAt(f, name);
+    for (const re of mod.reExports) {
+      if (re.kind === 'named') {
+        const it = re.items.find(i => i.exported === name);
+        if (it) return withType(resolveMember(re.target, it.imported, path), re.isType || it.isType);
+      } else if (re.kind === 'ns' && re.alias === name) {
+        return internalAt(f, name);
       }
     }
-    return null;
+    if (name === 'default') return internalAt(f, name);
+    return undefined;
+  };
+  const resolveMember = (f, name, path) => {
+    const key = `${f}\0${name}`;
+    if (memberMemo.has(key)) return memberMemo.get(key);
+    if (path.has(key)) { memberCuts++; return null; }
+    path.add(key);
+    const cutsBefore = memberCuts;
+    let result = explicitIn(f, name, path);
+    if (result === undefined) {
+      result = null;
+      const mod = modules.get(f);
+      if (mod && name !== 'default') {
+        for (const re of mod.reExports) {
+          if (re.kind !== 'star') continue;
+          const hit = withType(resolveMember(re.target, name, path), re.isType);
+          if (!hit) continue;
+          if (!hit.typeOnly) { result = hit; break; }
+          result = result || hit;
+        }
+      }
+    }
+    path.delete(key);
+    // A result that a cycle cut short depends on where the walk started.
+    if (memberCuts === cutsBefore) memberMemo.set(key, result);
+    return result;
+  };
+  // Helper to resolve external named/ns re-exports relayed through internal modules.
+  const resolveExternalNamedExport = (targetFile, exportedName) => {
+    const r = resolveMember(targetFile, exportedName, new Set());
+    if (!r || !r.ext) return null;
+    if (r.ext.kind === 'ns') return { kind: 'ns', spec: r.ext.spec, isType: r.typeOnly };
+    return { spec: r.ext.spec, imported: r.ext.kind === 'default' ? 'default' : r.ext.imported, isType: r.typeOnly };
   };
 
   // 4. Synthesize namespace wrappers for internal `import * as D from "./d"` and `export * as M from "./a"`.
@@ -1757,80 +1815,43 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       } else if (!isType) rec.isType = false;
       out.set(exported, { globalName: rec.globalLocal, typeOnly: isType });
     };
-    // Names taken from outside so far: a later path may turn a type into a value (`export type *` and `export *`
-    // of the same module).
-    const external = new Map(); // name -> true when type only
-    const canAdd = (f, name, isType) => {
-      if (f !== file && name === 'default') return false;
-      if (external.has(name)) return external.get(name) && !isType;
-      // What the module itself names comes before a name from one of its stars.
-      return !out.has(name) || (f === file && !explicitNames.has(name));
-    };
-    const addExternal = (name, isType, add) => { external.set(name, isType); add(); };
-    const mod0 = modules.get(file);
-    const explicitNames = new Set();
-    if (mod0) {
-      for (const d of mod0.decls) if (d.exported && d.name) explicitNames.add(d.name);
-      // Only what resolves inside the bundle: a name passed on from outside is added below.
-      const externalLocals = new Set();
-      for (const imp of mod0.externalImports) {
-        if (imp.kind === 'named') for (const it of imp.items) externalLocals.add(it.local);
-        else externalLocals.add(imp.local);
-      }
-      for (const le of mod0.localExports) if (!externalLocals.has(le.local)) explicitNames.add(le.exported);
-      for (const re of mod0.reExports) {
-        if (re.kind === 'named') { for (const it of re.items) if (resolveExportTarget(re.target, it.imported)) explicitNames.add(it.exported); }
-        else if (re.kind === 'ns') explicitNames.add(re.alias);
-      }
-    }
-    // `typeOnly`: the module is reached through an `export type *`.
-    const visited = new Map(); // file -> reached as a value
-    const visit = (f, typeOnly) => {
-      if (visited.has(f) && (visited.get(f) || typeOnly)) return;
-      visited.set(f, !typeOnly);
+    const names = new Set(out.keys());
+    names.add('default');
+    const gathered = new Set();
+    const gather = (f) => {
+      if (gathered.has(f)) return;
+      gathered.add(f);
       const mod = modules.get(f);
       if (!mod) return;
+      const add = (name) => { if (name !== 'default' || f === file) names.add(name); };
       for (const ext of mod.externalReExports) {
-        if (ext.kind === 'ns') {
-          const isType = ext.isType || typeOnly;
-          if (canAdd(f, ext.alias, isType)) addExternal(ext.alias, isType, () => addExternalNamespace(ext.alias, ext.spec, isType));
-        } else if (ext.kind === 'named') {
-          for (const it of ext.items) {
-            const isType = ext.isType || it.isType || typeOnly;
-            if (canAdd(f, it.exported, isType)) addExternal(it.exported, isType, () => addExternalNamed(it.exported, ext.spec, it.imported, isType));
-          }
-        }
+        if (ext.kind === 'named') for (const it of ext.items) add(it.exported);
+        else if (ext.kind === 'ns') add(ext.alias);
       }
-      // `import { x as t } from "lib"; export { t as y };`
-      for (const le of mod.localExports) {
-        for (const imp of mod.externalImports) {
-          const item = imp.kind === 'named' ? imp.items.find(it => it.local === le.local) : (imp.local === le.local ? imp : null);
-          if (!item) continue;
-          const isType = imp.isType || item.isType || le.isType || typeOnly;
-          if (!canAdd(f, le.exported, isType)) continue;
-          const rec = extBindings.get(imp.kind === 'named' ? `${imp.spec}\0named\0${item.imported}` : `${imp.spec}\0${imp.kind}\0*`);
-          if (!rec) continue;
-          if (!isType) rec.isType = false;
-          addExternal(le.exported, isType, () => out.set(le.exported, { globalName: rec.globalLocal, typeOnly: isType }));
-        }
-      }
+      for (const le of mod.localExports) add(le.exported);
       for (const re of mod.reExports) {
-        if (re.kind === 'star') {
-          visit(re.target, typeOnly || re.isType);
-        } else if (re.kind === 'named') {
-          // A name that an internal module passes on from an external one.
-          for (const it of re.items) {
-            const found = resolveExternalNamedExport(re.target, it.imported);
-            if (!found) continue;
-            const isType = found.isType || re.isType || it.isType || typeOnly;
-            if (!canAdd(f, it.exported, isType)) continue;
-            if (found.kind === 'ns') addExternal(it.exported, isType, () => addExternalNamespace(it.exported, found.spec, isType));
-            else addExternal(it.exported, isType, () => addExternalNamed(it.exported, found.spec, found.imported, isType));
-          }
-        }
+        if (re.kind === 'named') for (const it of re.items) add(it.exported);
+        else if (re.kind === 'ns') add(re.alias);
+        else if (re.kind === 'star') gather(re.target);
       }
     };
-    visit(file, false);
+    gather(file);
+    for (const name of names) {
+      const r = resolveMember(file, name, new Set());
+      if (!r) continue;
+      if (r.internal !== undefined) {
+        out.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
+      } else if (r.ext.viaImport) {
+        const rec = extBindings.get(r.ext.kind === 'named' ? `${r.ext.spec}\0named\0${r.ext.imported}` : `${r.ext.spec}\0${r.ext.kind}\0*`);
+        if (!rec) continue;
+        if (!r.typeOnly) rec.isType = false;
+        out.set(name, { globalName: rec.globalLocal, typeOnly: r.typeOnly });
+      } else if (r.ext.kind === 'ns') {
+        addExternalNamespace(name, r.ext.spec, r.typeOnly);
+      } else {
+        addExternalNamed(name, r.ext.spec, r.ext.imported, r.typeOnly);
+      }
+    }
     return out;
   };
   for (let i = 0; i < internalNamespaces.length; i++) {

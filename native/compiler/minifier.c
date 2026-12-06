@@ -961,6 +961,8 @@ static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, b
     }
     /* After a field whose initializer ends at a line break (`x = 1\n m() {}`). */
     if ((out->items[first].flags & MTF_HAD_NL) != 0U && (qt->flags & MTF_EXPR_VALUE) != 0U) return kind;
+    /* After a field without an initializer whose name is a keyword (`return\n m() {}`). */
+    if ((out->items[first].flags & MTF_HAD_NL) != 0U && qt->kind == MT_IDENT) return kind;
   }
   return UINT32_MAX;
 }

@@ -262,7 +262,7 @@ function extractModuleSpecifiers(sourceText) {
   const skipWs = pos => {
     while (pos < len) {
       const c = sourceText[pos];
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') { pos++; continue; }
+      if (/\s/.test(c)) { pos++; continue; }
       if (c === '/' && sourceText[pos + 1] === '/') {
         pos += 2;
         while (pos < len && sourceText[pos] !== '\n' && sourceText[pos] !== '\r' && sourceText[pos] !== '\u2028' && sourceText[pos] !== '\u2029') pos++;

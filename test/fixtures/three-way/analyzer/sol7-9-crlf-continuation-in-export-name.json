@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "sol7-9-crlf-continuation-in-export-name",
+  "description": "A line continuation is not part of a string export name.",
+  "origin": "Sol review 7 #9",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "source": "const x = 1; export { x as \"ab\\\r\ncd\" };\n"
+}

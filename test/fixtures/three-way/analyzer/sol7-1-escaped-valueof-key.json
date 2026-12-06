@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "sol7-1-escaped-valueof-key",
+  "description": "Converting an object literal calls its valueOf, however the key is written.",
+  "origin": "Sol review 7 #1",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "source": "export const n = +{ \\u0076alueOf() { globalThis.hit = 1; return 2; } };\n"
+}

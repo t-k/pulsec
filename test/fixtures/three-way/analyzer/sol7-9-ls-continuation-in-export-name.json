@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "sol7-9-ls-continuation-in-export-name",
+  "description": "U+2028 after a backslash is a line continuation.",
+  "origin": "Sol review 7 #9",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "source": "const x = 1; export { x as \"ab\\\u2028cd\" };\n"
+}

@@ -657,6 +657,23 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { ns } from "./bundle"; const y: 2 = ns.L.y;', ambient: lib },
     externalThroughStar: { files: { 'a.ts': 'export * as inner from "lib";\n', 'b.ts': 'export * from "./a";\n', 'index.ts': 'export * as ns from "./b";\n' },
       consumer: 'import { ns } from "./bundle"; const x: 1 = ns.inner.x;', ambient: lib },
+    // The same rule at every module on the way: an explicit name before a star, a value before a type.
+    explicitTypeOverStarValue: { files: { 'a.ts': 'export const y = 3;\nexport type { x } from "lib";\nexport * from "./b";\n', 'b.ts': 'export { x } from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle";\n// @ts-expect-error\nconst x: 1 = ns.x;\nconst t: typeof ns.x = 1; const y: 3 = ns.y;', ambient: lib },
+    explicitExternalOverStarBehindStar: { files: { 'a.ts': 'export * from "./b";\n', 'b.ts': 'export * from "./c";\nexport { x } from "lib";\n', 'c.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    explicitExternalOverStarBehindName: { files: { 'a.ts': 'export { x } from "./b";\n', 'b.ts': 'export * from "./c";\nexport { x } from "lib";\n', 'c.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    valuePathBehindName: { files: { 'a.ts': 'export { x } from "./b";\n', 'b.ts': 'export type * from "./c";\nexport * from "./d";\n', 'c.ts': 'export { x } from "lib";\n', 'd.ts': 'export * from "./c";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    externalImportExportedLocallyBehindName: { files: { 'a.ts': 'export { w as x } from "./b";\n', 'b.ts': 'import { x as t } from "lib";\nexport { t as w };\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;', ambient: lib },
+    valuePathBehindNameAtEntry: { files: { 'b.ts': 'export type * from "./c";\nexport * from "./d";\n', 'c.ts': 'export { x } from "lib";\n', 'd.ts': 'export * from "./c";\n', 'index.ts': 'export { x } from "./b";\n' },
+      consumer: 'import { x } from "./bundle"; const y: 1 = x;', ambient: lib },
+    externalImportExportedLocallyAtEntry: { files: { 'b.ts': 'import { x as t } from "lib";\nexport { t as w };\n', 'index.ts': 'export { w as x } from "./b";\n' },
+      consumer: 'import { x } from "./bundle"; const y: 1 = x;', ambient: lib },
+    noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
+    noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });
 });
 

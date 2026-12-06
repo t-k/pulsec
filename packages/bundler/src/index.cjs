@@ -82,12 +82,32 @@ function buildNativeConfig(options = {}) {
   return cfg;
 }
 
+// Without splitting no chunk can import another, so each entry gets a bundle of its own that holds every module it
+// reaches. A module that two entries share is in both, and runs once in each.
+function bundleEachEntry(cfg) {
+  const merged = { chunks: [], totalModules: 0, liveModules: 0 };
+  const taken = new Set();
+  for (const entry of cfg.entries) {
+    const res = native.bundleNative({ ...cfg, entries: [entry] });
+    for (const chunk of res.chunks) {
+      // Two entries with the same base name: the later one takes a numbered name, as with splitting.
+      let fileName = chunk.fileName;
+      for (let n = 1; taken.has(fileName); n++) fileName = chunk.fileName.replace(/(\.[^.]*)?$/, `-${n}$1`);
+      taken.add(fileName);
+      merged.chunks.push(fileName === chunk.fileName ? chunk : { ...chunk, fileName });
+    }
+    merged.totalModules += res.totalModules;
+    merged.liveModules += res.liveModules;
+  }
+  return merged;
+}
+
 /**
  * Bundle one or more JS/TS/TSX entry points in a single native C11+SIMD pass.
  */
 function bundle(options = {}) {
   const cfg = buildNativeConfig(options);
-  const res = native.bundleNative(cfg);
+  const res = cfg.entries.length > 1 && options.splitting !== true ? bundleEachEntry(cfg) : native.bundleNative(cfg);
 
   if (options.write === true && options.outDir) {
     const outDir = path.resolve(options.outDir);

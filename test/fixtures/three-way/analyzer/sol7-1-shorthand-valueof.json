@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "sol7-1-shorthand-valueof",
+  "description": "A shorthand property is a conversion hook too.",
+  "origin": "Sol review 7 #1",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate ddbc3fe+)",
+  "source": "function valueOf() { globalThis.hit = 1; return 2; }\nexport const n = +{ valueOf };\n"
+}
