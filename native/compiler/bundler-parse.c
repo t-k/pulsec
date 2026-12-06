@@ -3546,7 +3546,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (b_tok_eq(src, &toks[k], "eval", 4U) || b_tok_eq(src, &toks[k], "with", 4U)) {
         m->has_eval_or_with = true;
         /* A direct `eval(...)` reads any name in scope, including import bindings, by its spelling. */
-        if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
+        /* `(eval)(...)` and `((eval))(...)` are direct too: a parenthesized name is still a reference to it. */
+        uint32_t ev_close = 0U, ev_open = 0U;
+        while (k + ev_close + 1U <= te && b_is_p(src, &toks[k + ev_close + 1U], ')')) ev_close++;
+        while (ev_open < k - ts && b_is_p(src, &toks[k - ev_open - 1U], '(')) ev_open++;
+        const bool paren_call = ev_close > 0U && ev_open >= ev_close && k + ev_close + 1U <= te &&
+                                b_is_p(src, &toks[k + ev_close + 1U], '(');
+        if (paren_call && toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS)) {
+          m->has_direct_eval = true;
+          if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+        } else if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
             b_is_p(src, &toks[k + 1U], '(')) {
           const uint8_t ctx = (obj_sp > 0 && obj_sp <= nest_cap) ? obj_stack[obj_sp - 1U] : 0U;
           const bnd_tok_t *pv = k > ts ? &toks[k - 1U] : NULL;

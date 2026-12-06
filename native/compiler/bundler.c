@@ -8501,6 +8501,30 @@ static const char *bnd_eval_lost_name(const bnd_graph_t *g, const bnd_mod_t *m, 
   return lost;
 }
 
+/* An import binding is read-only: a direct eval that assigns it (`eval("x = 7")`) throws a TypeError. Once the
+ * bundle keeps the name (bnd_eval_lost_name), the eval reaches the binding it is bound to, which refuses the write only
+ * when it is a `const` of an ES module, a namespace object or a CommonJS import (`const` snapshots), or an external
+ * import kept as an import in esm output. Return the first import name of `m` whose binding a direct eval could write, or NULL. */
+static const char *bnd_eval_writable_import(const bnd_graph_t *g, const bnd_mod_t *m) {
+  for (uint32_t ii = 0; ii < m->import_count; ii++) {
+    const bnd_import_binding_t *ib = &m->imports[ii];
+    if (!ib->local_name || ib->req_idx >= m->req_count) continue;
+    const bnd_req_t *rq = &m->reqs[ib->req_idx];
+    if (rq->is_external) {
+      if (g->opts->format == TMT_BND_FMT_ESM && (!ib->cjs_imp_name || strcmp(ib->cjs_imp_name, ib->local_name) == 0)) continue;
+      return ib->local_name;
+    }
+    if (ib->is_namespace) continue;
+    const int32_t tm = rq->target_mod;
+    /* A CommonJS import is a `const` snapshot of the value (bnd_eval_lost_name keeps only those) */
+    if (tm >= 0 && g->mods[tm].is_cjs && ib->cjs_imp_name && strcmp(ib->cjs_imp_name, ib->local_name) == 0) continue;
+    if (tm < 0 || g->mods[tm].is_cjs || ib->origin_mod < 0 || ib->origin_decl_sym < 0) return ib->local_name;
+    const bnd_mod_t *om = &g->mods[ib->origin_mod];
+    if (om->is_cjs || om->decls[ib->origin_decl_sym].kind != BND_DECL_CONST) return ib->local_name;
+  }
+  return NULL;
+}
+
 bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   tmt_bnd_result_init(out);
   if (!opts || opts->entry_count == 0) {
@@ -10391,9 +10415,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (!m->any_live || m->is_cjs || !m->has_direct_eval) continue;
     bool eval_oom = false;
     const char *lost = bnd_eval_lost_name(&g, m, lazy_mods, splitting, &eval_oom);
-    if (!lost && !eval_oom) continue;
+    const char *writable = (lost || eval_oom) ? NULL : bnd_eval_writable_import(&g, m);
+    if (!lost && !eval_oom && !writable) continue;
     char err[1024];
     if (eval_oom) snprintf(err, sizeof(err), "Out of memory checking names read by direct eval");
+    else if (writable) snprintf(err, sizeof(err),
+                  "Module '%s' calls eval() directly, which may assign the import '%s', but in the bundle that import is "
+                  "not read-only (only an imported `const` or namespace stays so), so the assignment would not throw; "
+                  "use an indirect eval or pass the value explicitly", m->path, writable);
     else snprintf(err, sizeof(err),
                   "Module '%s' calls eval() directly, which may read '%s' by name, but the bundle cannot keep that name "
                   "for the binding (it is renamed, shared with another module, or read through a namespace); "

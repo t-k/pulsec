@@ -216,16 +216,15 @@ test('B3: a direct eval reads the import bindings and top-level names of its mod
   writeFiles(tmp, {
     'dep.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\nexport function inc() { x++; }\n',
     'dep.cjs': 'exports.c = 3;\nexports.d = 4;\n',
-    'named.mjs': 'import { x } from "./dep.mjs";\nglobalThis.__r = eval("x");\n',
+    // (Only imported `const`s, namespaces and CommonJS imports: other imports fail the build, see M4.)
+    'named.mjs': 'import { y } from "./dep.mjs";\nglobalThis.__r = eval("y");\n',
     'alias-fn.mjs': 'import { y as yy } from "./dep.mjs";\nfunction f() { return eval("yy + 1"); }\nglobalThis.__r = f();\n',
-    'default.mjs': 'import d from "./dep.mjs";\nglobalThis.__r = eval("d");\n',
     'ns.mjs': 'import * as ns from "./dep.mjs";\nglobalThis.__r = eval("[ns.x, ns.y, ns.default, Object.keys(ns)]");\n',
     'cjs.mjs': 'import { c } from "./dep.cjs";\nimport cd from "./dep.cjs";\nimport * as cn from "./dep.cjs";\nglobalThis.__r = eval("[c, cd.d, cn.c, cn.default.d]");\n',
-    'live.mjs': 'import { x, inc } from "./dep.mjs";\ninc();\nglobalThis.__r = [eval("x"), x];\n',
     'own.mjs': 'const a = 5;\nlet b = 6;\nfunction g() { return 8; }\nclass K { static k = 9; }\nglobalThis.__r = eval("[a, b, g(), K.k]");\n',
     // Node runs `dep.mjs` once per process, after `live.mjs` changed `x`: read a fresh copy.
     'dep2.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\n',
-    'mixed.mjs': 'import { x, y as yy } from "./dep2.mjs";\nimport d from "./dep2.mjs";\nimport * as ns from "./dep2.mjs";\nimport { c } from "./dep.cjs";\nconst own = 1;\nglobalThis.__r = eval("[x, yy, d, ns.y, c, own]");\n',
+    'mixed.mjs': 'import { y as yy } from "./dep2.mjs";\nimport * as ns from "./dep2.mjs";\nimport { c } from "./dep.cjs";\nconst own = 1;\nglobalThis.__r = eval("[yy, ns.x, ns.default, ns.y, c, own]");\n',
     // Lazily loaded: the module's own names are read inside its loader.
     'lazy-own.mjs': 'const a = 5;\nexport const r = eval("a");\n',
     'lazy.mjs': 'globalThis.__r = import("./lazy-own.mjs").then((m) => m.r);\n',
@@ -233,7 +232,7 @@ test('B3: a direct eval reads the import bindings and top-level names of its mod
     'indirect.mjs': 'import "./clash.mjs";\nconst x = 2;\nconst o = { eval(s) { return s; } };\nclass C { eval() { return 1; } }\nglobalThis.__r = [x, (0, eval)("typeof x"), o.eval("x"), new C().eval()];\n',
     'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
   });
-  await assertSameAsNode(tmp, ['named.mjs', 'alias-fn.mjs', 'default.mjs', 'ns.mjs', 'cjs.mjs', 'live.mjs', 'own.mjs', 'mixed.mjs', 'lazy.mjs', 'indirect.mjs']);
+  await assertSameAsNode(tmp, ['named.mjs', 'alias-fn.mjs', 'ns.mjs', 'cjs.mjs', 'own.mjs', 'mixed.mjs', 'lazy.mjs', 'indirect.mjs']);
   delete globalThis.q;
 }));
 
@@ -243,7 +242,7 @@ test('B3: a direct eval whose names the bundle cannot keep fails the build with 
     'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
     'own.mjs': 'import "./clash.mjs";\nconst x = 2;\nglobalThis.__r = eval("x");\n',
     // Two modules with direct eval and the same top-level name share one scope in the bundle.
-    'other-eval.mjs': 'const x = 3;\nexport function f() { return eval("x"); }\n',
+    'other-eval.mjs': 'const x = 3;\nexport const f = () => eval("x");\n',
     'two.mjs': 'import { f } from "./other-eval.mjs";\nconst x = 2;\nglobalThis.__r = [eval("x"), f()];\n',
     // An unbound global `x` read by another module.
     'global-read.mjs': 'export function g() { return typeof x; }\n',
@@ -649,4 +648,35 @@ test('M2: in iife output a direct eval in ES module code sees no `arguments`, an
     await assertSameAsNode(tmp, entry, { formats: ['esm'] });
   }
   delete globalThis.t;
+}));
+
+test('M4: a parenthesized direct eval reads the import by name, and a direct eval cannot write an import', withTmp('pulsec-pre-m4-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.mjs': 'export const x = 42;\nexport let l = 1;\nexport default 7;\nexport function fn() { return 1; }\nexport class K {}\n',
+    'c.cjs': 'exports.c = 3;\n',
+    'paren.mjs': 'import { x as y } from "./d.mjs";\nglobalThis.__r = [(eval)("y"), ((eval))("y + 1"), (() => (eval)("y"))()];\n',
+    // `(0, eval)` and `eval?.()` stay indirect: they read the global scope.
+    'indirect.mjs': 'import "./clash.mjs";\nconst x = 2;\nglobalThis.__r = [x, (0, eval)("typeof x"), eval?.("typeof x")];\n',
+    'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
+    // Writes to read-only imports throw in the bundle too.
+    'write-ro.mjs': 'import { x } from "./d.mjs";\nimport * as ns from "./d.mjs";\nimport { c } from "./c.cjs";\nconst t = (s) => { try { eval(s); return "ok"; } catch (e) { return e.name; } };\nglobalThis.__r = [t("x = 7"), t("ns = 7"), t("c = 7"), (eval)("x"), x, c];\n',
+  });
+  await assertSameAsNode(tmp, ['paren.mjs', 'indirect.mjs', 'write-ro.mjs']);
+  delete globalThis.q;
+  // A writable binding behind the import (`let`, function, class, default expression): the build fails, also for reads.
+  writeFiles(tmp, {
+    'let.mjs': 'import { l } from "./d.mjs";\nlet err; try { eval("l = 7"); } catch (e) { err = e.name; }\nglobalThis.__r = [l, err];\n',
+    'let-paren.mjs': 'import { l } from "./d.mjs";\nglobalThis.__r = (eval)("l");\n',
+    'fn.mjs': 'import { fn } from "./d.mjs";\nglobalThis.__r = eval("fn()");\n',
+    'cls.mjs': 'import { K } from "./d.mjs";\nglobalThis.__r = eval("typeof K");\n',
+    'def.mjs': 'import d from "./d.mjs";\nglobalThis.__r = eval("d");\n',
+  });
+  for (const [entry, name] of [['let.mjs', 'l'], ['let-paren.mjs', 'l'], ['fn.mjs', 'fn'], ['cls.mjs', 'K'], ['def.mjs', 'd']]) {
+    for (const format of ['esm', 'cjs', 'iife']) {
+      for (const minify of [false, true]) {
+        assert.throws(() => bundle({ entry: path.join(tmp, entry), format, minify }),
+          new RegExp(`calls eval\\(\\) directly, which may assign the import '${name}'`), `${entry} ${format} minify=${minify}`);
+      }
+    }
+  }
 }));
