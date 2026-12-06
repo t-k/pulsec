@@ -1298,3 +1298,29 @@ test('identifiers spelled with Unicode escapes are read whole in every scan', as
     }
   }
 });
+
+test('every ECMAScript white space and line terminator separates tokens', async () => {
+  const spaces = [];
+  for (let cp = 0; cp <= 0x10ffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    if (/\p{Zs}/u.test(String.fromCodePoint(cp))) spaces.push(cp);
+  }
+  // WhiteSpace is TAB, VT, FF, ZWNBSP and every Zs; LineTerminator is LF, CR, LS and PS.
+  const separators = [0x09, 0x0b, 0x0c, 0xfeff, ...spaces, 0x0a, 0x0d, 0x2028, 0x2029];
+  assert.ok(spaces.includes(0x1680) && spaces.includes(0x205f) && spaces.length >= 17, String(spaces));
+  for (const cp of separators) {
+    const ws = String.fromCodePoint(cp);
+    for (const source of [`export${ws}const${ws}a${ws}=${ws}1;${ws}export${ws}function${ws}f(){}`, `export${ws}{${ws}b${ws}as${ws}c${ws}};const b=1;`]) {
+      const namespace = await importSource(`${source}\n// ${cp}`);
+      for (const input of [source, Buffer.from(source)]) {
+        assert.deepEqual(exportNames(analyzeModule(input, { file: 'e.mjs' })), Object.keys(namespace), `U+${cp.toString(16)}`);
+      }
+    }
+    const hot = analyzeModule(`import.meta.hot${ws}.${ws}accept${ws}(${ws}"./a.js"${ws})`, { file: 'e.mjs' }).importMeta.hmrAccept;
+    assert.deepEqual(hot.acceptedSpecifiers, ['./a.js'], `U+${cp.toString(16)}`);
+    // Scans that read ahead (enum members, `import()` types in type arguments) skip it too.
+    assert.equal(analyzeModule(`enum E {${ws}A${ws}=${ws}1${ws}} export const y = 2;`, { file: 'e.ts' }).sideEffectStatus, 'pure', `U+${cp.toString(16)}`);
+    const typeArgs = analyzeModule(`export const a = x0${ws}<${ws}import("./t.js").x${ws}>${ws}();`, { file: 'e.ts' });
+    assert.deepEqual(typeArgs.imports.map(i => [i.specifier, i.kind]), [['./t.js', 'type']], `U+${cp.toString(16)}`);
+  }
+});

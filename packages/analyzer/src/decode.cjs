@@ -103,7 +103,8 @@ function skipWsAndComments(text, pos) {
   const n = text.length;
   while (pos < n) {
     const ch = text.charCodeAt(pos);
-    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12 || ch === 0xFEFF || ch === 0x00A0) {
+    // JavaScript's \s is exactly ECMAScript WhiteSpace and LineTerminator.
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || (ch > 127 && /\s/.test(text[pos])) || ch === 11 || ch === 12) {
       pos++;
       continue;
     }

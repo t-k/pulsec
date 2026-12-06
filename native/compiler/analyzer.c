@@ -113,7 +113,9 @@ static inline bool an_is_ws(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
-/* Returns byte length of a UTF-8 whitespace/BOM/line-separator sequence at src[pos], or 0. */
+/* Returns the byte length of the ECMAScript WhiteSpace or LineTerminator at src[pos], or 0: TAB, VT,
+ * FF, SP, LF, CR, ZWNBSP (U+FEFF), LS/PS (U+2028/U+2029) and every Zs character (U+00A0, U+1680,
+ * U+2000..U+200A, U+202F, U+205F, U+3000). */
 static inline uint32_t an_utf8_ws_len(const uint8_t *src, uint32_t pos, uint32_t len) {
   if (pos >= len) return 0;
   uint8_t b = src[pos];
@@ -122,11 +124,15 @@ static inline uint32_t an_utf8_ws_len(const uint8_t *src, uint32_t pos, uint32_t
   if (b == 0xC2U && pos + 1U < len && src[pos + 1U] == 0xA0U) return 2U;
   /* BOM: EF BB BF */
   if (b == 0xEFU && pos + 2U < len && src[pos + 1U] == 0xBBU && src[pos + 2U] == 0xBFU) return 3U;
+  /* Ogham space mark U+1680: E1 9A 80 */
+  if (b == 0xE1U && pos + 2U < len && src[pos + 1U] == 0x9AU && src[pos + 2U] == 0x80U) return 3U;
   /* LS/PS (E2 80 A8/A9) and Unicode spaces (E2 80 80..8A, E2 80 AF) */
   if (b == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U) {
     uint8_t b2 = src[pos + 2U];
     if (b2 == 0xA8U || b2 == 0xA9U || b2 == 0xAFU || (b2 >= 0x80U && b2 <= 0x8AU)) return 3U;
   }
+  /* Medium mathematical space U+205F: E2 81 9F */
+  if (b == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x81U && src[pos + 2U] == 0x9FU) return 3U;
   /* Ideographic space U+3000: E3 80 80 */
   if (b == 0xE3U && pos + 2U < len && src[pos + 1U] == 0x80U && src[pos + 2U] == 0x80U) return 3U;
   return 0U;
@@ -1483,8 +1489,8 @@ static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
       if (s[q + 1U] == '/') an_skip_line_comment(c);
       else an_skip_block_comment(c);
       q = c->pos;
-    } else if (an_is_ws(b)) {
-      q++;
+    } else if (an_utf8_ws_len(s, q, len) > 0) {
+      q += an_utf8_ws_len(s, q, len); /* Unicode white space included */
     } else if (b >= '0' && b <= '9') {
       q++;
       while (q < len && (an_is_id_cont_at(s, q, len) || s[q] == '.')) q++;
@@ -1552,6 +1558,8 @@ static void an_record_type_imports(an_ctx_t *c, uint32_t start, uint32_t end) {
       if (s[p + 1U] == '/') an_skip_line_comment(c);
       else an_skip_block_comment(c);
       p = c->pos;
+    } else if (b >= 0x80U && an_utf8_ws_len(s, p, end) > 0) {
+      p += an_utf8_ws_len(s, p, end); /* Unicode white space, never the start of a name */
     } else if (an_at_id_start(s, p, c->len)) {
       uint32_t id_s = p;
       p = an_skip_id_parts(s, p, end, c->len);
