@@ -1720,3 +1720,40 @@ test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and 
     assert.equal((await import(path.join(out, 'entry4.js'))).result, 1, `m4 minify=${minify}`);
   }
 }));
+
+test('Sol 29th review: inherited module.exports on first require and zero descriptor reads on named import', withTmp('pulsec-pre-cjs-sol29-', async (tmp) => {
+  // M1: inherited module.exports after `delete module.exports` is preserved on first require().
+  writeFiles(tmp, {
+    'dep1.cjs': 'exports.x = 1;\nObject.setPrototypeOf(module, { exports });\ndelete module.exports;\n',
+    'pre1.cjs': 'module.exports = require("./dep1.cjs")?.x;\n',
+    'entry1.mjs': 'import first from "./pre1.cjs";\nimport { x } from "./dep1.cjs";\nexport const result = [first, x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry1.js'))).result, [1, 1], `m1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // M2: named import does not invoke user-patched Object.getOwnPropertyDescriptor(module, 'exports').
+  writeFiles(tmp, {
+    'dep2.cjs': 'const get = Object.getOwnPropertyDescriptor;\nlet reads = 0;\nObject.getOwnPropertyDescriptor = (object, key) => { if (object === module && key === "exports") reads++; return get(object, key); };\nexports.x = 1;\nexports.reads = () => { Object.getOwnPropertyDescriptor = get; return reads; };\n',
+    'entry2.mjs': 'import { x, reads } from "./dep2.cjs";\nexport const result = [x, reads()];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
+}));

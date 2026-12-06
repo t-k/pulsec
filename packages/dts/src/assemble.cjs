@@ -1337,6 +1337,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
 
   // 3. Resolve exports recursively through declarations, localExports, internalImports, and reExports.
+  const checkingExtStar = new Set();
   const resolveExportTarget = (file, exportName, seen = new Set()) => {
     const visitKey = `${file}#${exportName}`;
     if (seen.has(visitKey)) return null;
@@ -1399,6 +1400,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
     }
 
+    let deferredNs = null;
     for (const re of mod.reExports) {
       if (re.kind === 'named') {
         for (const it of re.items) {
@@ -1412,7 +1414,19 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType };
       } else if (re.kind === 'ns' && re.alias === exportName && file !== entry) {
         // `export * as inner from "./a"` read from another module: the namespace is declared once.
-        return { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType };
+        if (hasUnresolvedExternalStar(re.target)) {
+          if (!deferredNs) deferredNs = re;
+        } else {
+          return { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType };
+        }
+      }
+    }
+    if (deferredNs && !checkingExtStar.has(visitKey)) {
+      checkingExtStar.add(visitKey);
+      const hasExt = mod.reExports.some(re => re.kind === 'star' && resolveExternalNamedExport(re.target, exportName));
+      checkingExtStar.delete(visitKey);
+      if (!hasExt) {
+        return { globalName: internalNamespaceName(deferredNs.target, deferredNs.alias, deferredNs.isType), typeOnly: deferredNs.isType };
       }
     }
     return null;
@@ -1440,6 +1454,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const t = resolveExportTarget(file, le.exported);
       if (t) out.set(le.exported, t);
     }
+    const deferredNs = [];
     for (const re of mod.reExports) {
       if (re.kind === 'named') {
         for (const it of re.items) {
@@ -1456,6 +1471,15 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           else if (prev.typeOnly && !nextTypeOnly) prev.typeOnly = false;
         }
       } else if (re.kind === 'ns' && re.alias !== 'default' && file !== entry) {
+        if (hasUnresolvedExternalStar(re.target)) {
+          deferredNs.push(re);
+        } else {
+          out.set(re.alias, { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType });
+        }
+      }
+    }
+    for (const re of deferredNs) {
+      if (!out.has(re.alias) && !mod.reExports.some(s => s.kind === 'star' && resolveExternalNamedExport(s.target, re.alias))) {
         out.set(re.alias, { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType });
       }
     }
@@ -1471,33 +1495,18 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const t = resolveExportTarget(f, name);
     return t ? { internal: t.globalName, typeOnly: t.typeOnly } : null;
   };
-  // True when `file` has no exports that can be materialized into a synthesized namespace, only opaque
-  // external `export *` re-exports. Letting `explicitIn` fall through to sibling stars preserves `main`'s
-  // resolution without fabricating an empty `declare namespace` or an inaccurate `export * as` that adds `default`.
-  const hasOnlyUnresolvedExternalStars = (file) => {
-    let hasExtStar = false;
-    const seen = new Set();
-    const walk = (f) => {
-      if (seen.has(f)) return true;
-      seen.add(f);
-      const mod = modules.get(f);
-      if (!mod) return true;
-      if (mod.decls.some(d => d.exported)) return false;
-      if (mod.localExports.length > 0 || mod.hasDefaultExportExpr) return false;
-      for (const ext of mod.externalReExports) {
-        if (ext.kind === 'star') hasExtStar = true;
-        else return false;
-      }
-      for (const re of mod.reExports) {
-        if (re.kind === 'star') {
-          if (!walk(re.target)) return false;
-        } else {
-          return false;
-        }
-      }
-      return true;
-    };
-    return walk(file) && hasExtStar;
+  // True when `file` (or an internal `export *` behind it) contains an opaque external `export *`.
+  // A synthesized `declare namespace` cannot represent those unknown members, so sibling stars are tried first.
+  const hasUnresolvedExternalStar = (file, seen = new Set()) => {
+    if (seen.has(file)) return false;
+    seen.add(file);
+    const mod = modules.get(file);
+    if (!mod) return false;
+    if (mod.externalReExports.some(ext => ext.kind === 'star')) return true;
+    for (const re of mod.reExports) {
+      if (re.kind === 'star' && hasUnresolvedExternalStar(re.target, seen)) return true;
+    }
+    return false;
   };
   // True iff `getExportsOfModule(startFile).get(target.escapedName) === target` in TypeScript:
   // `startFile` exports `origin` directly from its inline `export` declaration without stepping through an alias.
@@ -1574,7 +1583,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           return clearTypeStarMap(viaLocal(withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType)));
         } else if (imp.kind === 'ns' && imp.local === le.local) {
           // `import * as n from "./b"; export { n as b };`
-          if (hasOnlyUnresolvedExternalStars(imp.target)) return undefined;
+          if (hasUnresolvedExternalStar(imp.target)) {
+            return { incompleteNs: () => ({ internal: importedNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) }) };
+          }
           return { internal: importedNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
         }
       }
@@ -1586,7 +1597,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         const it = re.items.find(i => i.exported === name);
         if (it) return clearTypeStarMap(withType(resolveMember(re.target, it.imported, path), re.isType || it.isType));
       } else if (re.kind === 'ns' && re.alias === name) {
-        if (hasOnlyUnresolvedExternalStars(re.target)) return undefined;
+        if (hasUnresolvedExternalStar(re.target)) {
+          return { incompleteNs: () => internalAt(f, name) };
+        }
         return internalAt(f, name);
       }
     }
@@ -1609,6 +1622,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     path.add(key);
     const cutsBefore = memberCuts;
     let result = explicitIn(f, name, path);
+    let fallbackNs = null;
+    if (result && result.incompleteNs) {
+      fallbackNs = result.incompleteNs;
+      result = undefined;
+    }
     if (result === undefined) {
       result = null;
       const mod = modules.get(f);
@@ -1642,6 +1660,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (!result.typeOnly && !result.viaLocalExport) break;
         }
       }
+      if (!result && fallbackNs) result = fallbackNs();
     }
     path.delete(key);
     // A result that a cycle cut short depends on where the walk started.
