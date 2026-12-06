@@ -1527,3 +1527,66 @@ test('splitting does not read CommonJS default getter twice when default is impo
     assert.deepEqual(mod.result, [1, 1, 1], `minify=${minify}`);
   }
 }));
+
+test('splitting does not pre-read __esModule getter or primitive module.exports properties', withTmp('pulsec-sol25-esmodule-getter-', async (tmp) => {
+  for (const minify of [false, true]) {
+    // 1. __esModule getter called once on default import, and 0 times when default is not imported.
+    writeFiles(tmp, {
+      'data.cjs': 'let reads = 0;\nexports.__esModule = true;\nObject.defineProperty(exports, "__esModule", { get() { return ++reads === 1; } });\nexports.default = 7;\nexports.getReads = () => reads;\n',
+      'a.mjs': 'import d, { getReads } from "./data.cjs";\nexport const result = [d === 7, getReads()];\n',
+      'named.mjs': 'import { getReads } from "./data.cjs";\nexport const reads = getReads();\n',
+    });
+    for (const splitting of [false, true]) {
+      const outA = path.join(tmp, `out-a-${minify}-${splitting}`);
+      fs.mkdirSync(outA, { recursive: true });
+      fs.writeFileSync(path.join(outA, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'a.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(outA, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(outA, 'a.js'))).result, [true, 1], `a minify=${minify} splitting=${splitting}`);
+
+      const outN = path.join(tmp, `out-n-${minify}-${splitting}`);
+      fs.mkdirSync(outN, { recursive: true });
+      fs.writeFileSync(path.join(outN, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'named.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(outN, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(outN, 'named.js'))).reads, 0, `named minify=${minify} splitting=${splitting}`);
+    }
+
+    // 2. Throwing __esModule getter propagates boom:1 on default import and never fires on named-only import.
+    writeFiles(tmp, {
+      'boom.cjs': 'let reads = 0;\nexports.__esModule = true;\nObject.defineProperty(exports, "__esModule", { get() { throw Error("boom:" + ++reads); } });\nexports.x = 1;\nexports.getReads = () => reads;\n',
+      'boom-d.mjs': 'import d, { x } from "./boom.cjs";\nexport const out = [d, x];\n',
+      'boom-n.mjs': 'import { x, getReads } from "./boom.cjs";\nexport const out = [x, getReads()];\n',
+    });
+    const outBd = path.join(tmp, `out-bd-${minify}`);
+    fs.mkdirSync(outBd, { recursive: true });
+    fs.writeFileSync(path.join(outBd, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'boom-d.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(outBd, chunk.fileName), chunk.code);
+    }
+    await assert.rejects(() => import(path.join(outBd, 'boom-d.js')), /boom:1/, `boom-d minify=${minify}`);
+
+    const outBn = path.join(tmp, `out-bn-${minify}`);
+    fs.mkdirSync(outBn, { recursive: true });
+    fs.writeFileSync(path.join(outBn, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'boom-n.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(outBn, chunk.fileName), chunk.code);
+    }
+    assert.deepEqual((await import(path.join(outBn, 'boom-n.js'))).out, [1, 0], `boom-n minify=${minify}`);
+
+    // 3. Primitive module.exports ("hello") must not expose string.length via fn.n pre-read.
+    writeFiles(tmp, {
+      'prim.cjs': 'if (false) exports.length = 1;\nmodule.exports = "hello";\n',
+      'prim-e.mjs': 'import d, { length } from "./prim.cjs";\nexport const out = [d, length];\n',
+    });
+    const outP = path.join(tmp, `out-p-${minify}`);
+    fs.mkdirSync(outP, { recursive: true });
+    fs.writeFileSync(path.join(outP, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'prim-e.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(outP, chunk.fileName), chunk.code);
+    }
+    assert.deepEqual((await import(path.join(outP, 'prim-e.js'))).out, ['hello', undefined], `prim minify=${minify}`);
+  }
+}));

@@ -7363,7 +7363,8 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       if (!names.oom && names.count > 0U) {
         bool has_named = false;
         for (uint32_t ni = 0; ni < names.count; ni++) {
-          if (strcmp(names.names[ni], "default") != 0) { has_named = true; break; }
+          const char *nm = names.names[ni];
+          if (strcmp(nm, "default") != 0 && strcmp(nm, "__esModule") != 0) { has_named = true; break; }
         }
         if (has_named) {
           char mark[64];
@@ -7371,11 +7372,12 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (ml > 0 && (size_t)ml < sizeof(mark)) tmt_min_buf_append(&m->emitted, (const uint8_t *)mark, (size_t)ml);
           bool first = true;
           for (uint32_t ni = 0; ni < names.count; ni++) {
-            /* `default` is resolved lazily and cached by `fn.d`, never read from `fn.v`. */
-            if (strcmp(names.names[ni], "default") == 0) continue;
+            const char *nm = names.names[ni];
+            /* `default` and `__esModule` are resolved lazily by `fn.d` / `__toESM`, never pre-read into `fn.v`. */
+            if (strcmp(nm, "default") == 0 || strcmp(nm, "__esModule") == 0) continue;
             if (!first) tmt_min_buf_append(&m->emitted, (const uint8_t *)", ", 2U);
             first = false;
-            bnd_json_append_escaped(&m->emitted, (const uint8_t *)names.names[ni], strlen(names.names[ni]));
+            bnd_json_append_escaped(&m->emitted, (const uint8_t *)nm, strlen(nm));
           }
           tmt_min_buf_append(&m->emitted, (const uint8_t *)"];\n", 3U);
         }
@@ -8533,7 +8535,7 @@ static const char ESM_LAZY_EVAL_HELPER[] =
  * ------------------------------------------------------------------------- */
 
 static const char *COMMONJS_HELPER =
-  "var __commonJS = (cb) => { var mod, dSet = 0, dVal, fn = () => { if (!mod) { mod = { exports: {}, loaded: false }; try { cb.call(mod.exports, mod.exports, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } if (fn.n && mod.exports != null) { fn.v = Object.create(null); fn.a = Object.create(null); for (var k of fn.n) { try { var kd = Object.getOwnPropertyDescriptor(mod.exports, k); } catch (_) { continue; } if (kd) { if (!kd.enumerable) fn.a[k] = 2; try { fn.v[k] = mod.exports[k]; } catch (_) {} } else fn.a[k] = 1; } } } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => fn.s || (fn.s = __toESM(fn(), fn.d, fn.v, fn.a)); return fn; };\n"
+  "var __commonJS = (cb) => { var mod, dSet = 0, dVal, fn = () => { if (!mod) { mod = { exports: {}, loaded: false }; try { cb.call(mod.exports, mod.exports, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } if (fn.n && mod.exports && (typeof mod.exports === 'object' || typeof mod.exports === 'function')) { fn.v = Object.create(null); fn.a = Object.create(null); for (var k of fn.n) { try { var kd = Object.getOwnPropertyDescriptor(mod.exports, k); } catch (_) { continue; } if (kd) { if (!kd.enumerable) fn.a[k] = 2; try { fn.v[k] = mod.exports[k]; } catch (_) {} } else fn.a[k] = 1; } } } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => fn.s || (fn.s = __toESM(fn(), fn.d, fn.v, fn.a)); return fn; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1) && !(sv && k in sv)) { var d = Object.getOwnPropertyDescriptor(mod, k); if (d) Object.defineProperty(res, k, 'value' in d ? ((v) => ({ get: () => { var d2, ok = 1; try { d2 = Object.getOwnPropertyDescriptor(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && 'value' in d2 && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: d.enumerable }))(d.value) : { get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default') Object.defineProperty(res, k, { get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
 static bool bnd_is_simple_ident(const char *s) {

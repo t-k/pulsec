@@ -1306,6 +1306,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   //    A script inlined into a module bundle keeps its declarations global (`declare global`), so their
   //    names are reserved first and never renamed; a module declaration of the same name then shadows
   //    the global one, exactly as it did in its own file.
+  const declOriginByGlobal = new Map(); // globalName -> { file, name } for inline-exported declarations
   const allocOrder = [entry, ...order.filter(f => f !== entry)];
   for (const file of allocOrder) {
     if (isGlobalScript(file)) continue;
@@ -1315,14 +1316,21 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       if (d.name) {
         // Declarations that merge (interfaces, namespaces, enums, overloads) share one name.
         const known = symbolGlobalName.get(`${file}#${d.name}`);
-        if (known !== undefined) continue;
+        if (known !== undefined) {
+          if (d.exported && !declOriginByGlobal.has(known)) {
+            declOriginByGlobal.set(known, { file, name: d.isDefault ? 'default' : d.name });
+          }
+          continue;
+        }
         const gname = allocateName(d.name);
         symbolGlobalName.set(`${file}#${d.name}`, gname);
+        if (d.exported) declOriginByGlobal.set(gname, { file, name: d.isDefault ? 'default' : d.name });
         if (gname !== d.name) rmap.set(d.name, gname);
         if (d.isDefault) defaultGlobalName.set(file, gname);
       } else if (d.isDefault) {
         const gname = allocateName('_default');
         d.syntheticName = gname;
+        if (d.exported) declOriginByGlobal.set(gname, { file, name: 'default' });
         defaultGlobalName.set(file, gname);
       }
     }
@@ -1463,8 +1471,47 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const t = resolveExportTarget(f, name);
     return t ? { internal: t.globalName, typeOnly: t.typeOnly } : null;
   };
+  // True iff `getExportsOfModule(startFile).get(target.escapedName) === target` in TypeScript:
+  // `startFile` exports `origin` directly from its inline `export` declaration without stepping through an alias.
+  const exportsDirectDecl = (startFile, origin) => {
+    if (!origin) return false;
+    if (origin.name === 'default') {
+      const m = modules.get(startFile);
+      return !!(startFile === origin.file && m && m.decls.some(d => d.exported && d.isDefault));
+    }
+    const seen = new Set();
+    const visit = (f) => {
+      if (seen.has(f)) return 'none';
+      seen.add(f);
+      const m = modules.get(f);
+      if (!m) return 'none';
+      for (const ext of m.externalReExports) {
+        if (ext.kind === 'named' && ext.items.some(i => i.exported === origin.name)) return 'other';
+        if (ext.kind === 'ns' && ext.alias === origin.name) return 'other';
+      }
+      if (m.localExports.some(le => le.exported === origin.name)) return 'other';
+      if (m.decls.some(d => d.exported && !d.isDefault && d.name === origin.name)) {
+        return f === origin.file ? 'direct' : 'other';
+      }
+      for (const re of m.reExports) {
+        if (re.kind === 'named' && re.items.some(i => i.exported === origin.name)) return 'other';
+        if (re.kind === 'ns' && re.alias === origin.name) return 'other';
+      }
+      let starRes = 'none';
+      for (const re of m.reExports) {
+        if (re.kind !== 'star') continue;
+        const sub = visit(re.target);
+        if (starRes === 'none' && sub !== 'none') starRes = sub;
+      }
+      return starRes;
+    };
+    return visit(startFile) === 'direct';
+  };
   // An explicit `export type { X }` / `import type`: the name is a type for good (`viaTypeStar` is dropped).
-  const withType = (r, isType) => (r && isType && (!r.typeOnly || r.viaTypeStar) ? { ...r, typeOnly: true, viaTypeStar: false } : r);
+  const withType = (r, isType) => (r && isType && (!r.typeOnly || r.viaTypeStar)
+    ? { ...r, typeOnly: true, viaTypeStar: false, inTypeStarMap: false, typeStarLocksValue: false }
+    : r);
+  const clearTypeStarMap = (r) => (r && r.inTypeStarMap ? { ...r, inTypeStarMap: false } : r);
   const viaLocal = (r) => (r && r.ext && !r.viaLocalExport ? { ...r, viaLocalExport: true } : r);
   // `undefined` when the module does not name `name` itself; `null` when it does and nothing stands behind it.
   const explicitIn = (f, name, path) => {
@@ -1494,9 +1541,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const imp of mod.internalImports) {
         if (imp.kind === 'named') {
           const it = imp.items.find(i => i.local === le.local);
-          if (it) return viaLocal(withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType));
+          if (it) return clearTypeStarMap(viaLocal(withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType)));
         } else if (imp.kind === 'default' && imp.local === le.local) {
-          return viaLocal(withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType));
+          return clearTypeStarMap(viaLocal(withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType)));
         } else if (imp.kind === 'ns' && imp.local === le.local) {
           // `import * as n from "./b"; export { n as b };`
           return { internal: importedNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
@@ -1508,7 +1555,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     for (const re of mod.reExports) {
       if (re.kind === 'named') {
         const it = re.items.find(i => i.exported === name);
-        if (it) return withType(resolveMember(re.target, it.imported, path), re.isType || it.isType);
+        if (it) return clearTypeStarMap(withType(resolveMember(re.target, it.imported, path), re.isType || it.isType));
       } else if (re.kind === 'ns' && re.alias === name) {
         return internalAt(f, name);
       }
@@ -1541,14 +1588,24 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           const found = resolveMember(re.target, name, path);
           if (!found) continue;
           // `export type *` hides the value without making the name a type for good.
-          const hit = re.isType && !found.typeOnly ? { ...found, typeOnly: true, viaTypeStar: true } : found;
+          let hit = found;
+          if (re.isType) {
+            const locks = found.internal !== undefined && exportsDirectDecl(re.target, declOriginByGlobal.get(found.internal));
+            if (!found.typeOnly) {
+              hit = { ...found, typeOnly: true, viaTypeStar: true, inTypeStarMap: true, typeStarLocksValue: locks };
+            } else if (found.viaTypeStar && (!found.inTypeStarMap || found.typeStarLocksValue !== locks)) {
+              hit = { ...found, inTypeStarMap: true, typeStarLocksValue: locks };
+            }
+          }
           // The first star that brings the name decides, as in TypeScript. A later star changes only how the
           // same binding is seen: a value where `export type *` alone hid it. A name that its own module
           // exports as a type (`export type { X }`) stays a type.
           if (!result) {
             result = hit;
           } else if (result.viaTypeStar && result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) {
-            result = { ...result, typeOnly: false, viaTypeStar: false, viaLocalExport: !!(result.viaLocalExport && hit.viaLocalExport) };
+            result = { ...result, typeOnly: false, viaTypeStar: false, inTypeStarMap: false, typeStarLocksValue: false, viaLocalExport: !!(result.viaLocalExport && hit.viaLocalExport) };
+          } else if (result.inTypeStarMap && !hit.inTypeStarMap && memberIdentity(result) === memberIdentity(hit)) {
+            result = { ...result, inTypeStarMap: false };
           } else if (result.viaLocalExport && hit.ext && !hit.viaLocalExport) {
             result = { ...result, viaLocalExport: false };
           }
@@ -2044,17 +2101,18 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     for (const name of names) {
       const r = resolveMember(file, name, new Set());
       if (!r) continue;
+      const nsTypeOnly = !!(r.typeOnly && (!r.viaTypeStar || r.inTypeStarMap || r.typeStarLocksValue));
       if (r.internal !== undefined) {
-        out.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
+        out.set(name, { globalName: r.internal, typeOnly: nsTypeOnly });
       } else if (r.ext.viaImport) {
         const rec = extBindings.get(r.ext.kind === 'named' ? `${r.ext.spec}\0named\0${r.ext.imported}` : `${r.ext.spec}\0${r.ext.kind}\0*`);
         if (!rec) continue;
-        if (!r.typeOnly) rec.isType = false;
-        out.set(name, { globalName: rec.globalLocal, typeOnly: r.typeOnly });
+        if (!nsTypeOnly) rec.isType = false;
+        out.set(name, { globalName: rec.globalLocal, typeOnly: nsTypeOnly });
       } else if (r.ext.kind === 'ns') {
-        addExternalNamespace(name, r.ext.spec, r.typeOnly);
+        addExternalNamespace(name, r.ext.spec, nsTypeOnly);
       } else {
-        addExternalNamed(name, r.ext.spec, r.ext.imported, r.typeOnly);
+        addExternalNamed(name, r.ext.spec, r.ext.imported, nsTypeOnly);
       }
     }
     return out;
