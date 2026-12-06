@@ -363,6 +363,10 @@ typedef struct {
    * expected (after an operator, `(`, `,`, `:`, `return`), so it opened an object literal or a
    * pattern and a `/` after its `}` divides. */
   uint64_t brace_in_expr[4];
+  /* Paren and bracket depth at which each open brace (by depth, below 256) was opened: a token is
+   * directly in the innermost brace when both still match. */
+  uint32_t brace_paren_depth[256];
+  uint32_t brace_bracket_depth[256];
   bool expr_stmt_init;          /* the initializer state holds a top-level expression statement */
   bool cjs_value_init;          /* the initializer state holds the value of a CommonJS export */
   uint32_t cjs_value_start;     /* offset after the `=` of that export assignment */
@@ -395,6 +399,9 @@ typedef struct {
   uint32_t arrow_params_depth;      /* paren depth inside an arrow function's parameter list, 0 if none */
   uint32_t line_break_peeked_to;    /* next token offset already examined by an_on_line_break */
   bool stmt_start_ident;
+  /* Offset + 1 of a `{` that follows the `:` of a nested label or of a `case`/`default` clause: it
+   * opens a block, not an object literal, so a `/` after its `}` starts a regex. 0 if none. */
+  uint32_t block_after_colon;
   uint32_t ternary_depth;
   /* Nesting at which each open `?` of a conditional was seen, so that a `:` deeper inside (an
    * object key, a type annotation) is not taken for its `:`. Beyond the stack only the count is kept. */
@@ -3602,8 +3609,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         type_literal_depth = ctx.brace_depth;
       }
       if (ctx.brace_depth < 256U) {
+        ctx.brace_paren_depth[ctx.brace_depth] = ctx.paren_depth;
+        ctx.brace_bracket_depth[ctx.brace_depth] = ctx.bracket_depth;
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
-        if (expr_body) {
+        if (ctx.block_after_colon == ctx.pos + 1U) {
+          in_expr = false; /* `case 1: {}`, `{ label: {} }` */
+        } else if (expr_body) {
           in_expr = true; /* `return function () {} / 2` */
         } else if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
           in_expr = true; /* `class {`: a class without a name is an expression */
@@ -3799,6 +3810,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (ctx.in_default_expr && an_at_statement_depth(&ctx)) an_end_init(&ctx); /* `label:` is no expression */
         ctx.prev_tok = PREV_STMT_START;
       } else {
+        /* Directly in a block, a function body or a `switch` body, a `:` that closes no conditional
+         * ends a label or a `case`/`default` clause (top-level labels are found above). Object keys sit
+         * in an expression brace and member type annotations in a class body or a type statement. */
+        if (ctx.brace_depth > 0U && ctx.brace_depth < 256U &&
+            ctx.paren_depth == ctx.brace_paren_depth[ctx.brace_depth] &&
+            ctx.bracket_depth == ctx.brace_bracket_depth[ctx.brace_depth] &&
+            !((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U) &&
+            ctx.class_body_depth != ctx.brace_depth && !ctx.in_type_stmt) {
+          uint32_t save_p = ctx.pos;
+          an_skip_ws_and_comments(&ctx);
+          if (ctx.pos < len && src[ctx.pos] == '{') ctx.block_after_colon = ctx.pos + 1U;
+          ctx.pos = save_p;
+        }
         /* A `:` right after a declarator's binding starts its TypeScript type annotation. */
         if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
           ctx.init_phase = AN_INIT_TYPE;

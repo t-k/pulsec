@@ -83,3 +83,34 @@ test('JSX elements and fragments invoke their factory at evaluation time', async
   const deferred = await compare('export const render=()=> <div/>;', 'input.tsx', 0);
   assert.equal(deferred.sideEffectStatus, 'pure');
 });
+
+test('a regex after an empty block that follows a label or a case clause preserves later exports', async () => {
+  for (const regex of ['/[/*]/', '/`/', "/'/", '/"/', '/[/*]/.test(probe())']) {
+    for (const template of [
+      'lbl: {} R;\nexport const x = 1;',
+      '{ lbl: {} R; }\nexport const x = 1;',
+      'function q(){ lbl: {} R; }\nexport const x = 1;',
+      'if (1) { lbl: {}\nR; }\nexport const x = 1;',
+      'outer: inner: {} R;\nexport const x = 1;',
+      'switch (1) { case 1: {} R; }\nexport const x = 1;',
+      'switch (1) { case 1: lbl: {}\nR; }\nexport const x = 1;',
+      'switch (2) { case 1: break; default: {} R; }\nexport const x = 1;',
+      '(() => { lbl: {} R; })();\nexport const x = 1;',
+      '[function () { switch (1) { case 1: {}\nR; } }][0]();\nexport const x = 1;',
+    ]) {
+      const runs = regex.includes('probe') && !template.startsWith('function');
+      await compare(template.replace('R', regex), undefined, runs ? 1 : 0);
+      await compare(template.replace('R', regex), 'm.mjs', runs ? 1 : 0);
+    }
+  }
+});
+
+test('a type literal after a parameter or member annotation still ends an operand', async () => {
+  for (const source of [
+    'function q() { const g = (o: { a: number }) => o; return [g({ a: 6 }).a / 2 / 1] }\nexport const x = q();',
+    'function q() { return ((o: { a: number } = { a: 6 }) => o.a)() / 2 / 1 }\nexport const x = q();',
+    'function q() { switch (1) { case 1: return (o: { a: 1 }) => o } }\nexport const x = 1;',
+  ]) {
+    await compare(source, 'm.ts', 0);
+  }
+});
