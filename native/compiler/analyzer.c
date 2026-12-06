@@ -3552,7 +3552,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.pos > run_start) {
         /* A keyword prefix or the end of a SIMD run may fall inside a longer identifier.
          * Classify the whole word (e.g. class or somefunction) before reading the next token. */
-        if (ctx.pos < len && an_id_byte_before(src, ctx.pos) && an_at_id_start(src, ctx.pos, len)) {
+        if (ctx.pos >= run_start + 2U && ctx.pos < len && src[ctx.pos] == '{' && src[ctx.pos - 1U] == 'u' &&
+            src[ctx.pos - 2U] == '\\') {
+          /* The run stopped at the `{` of a braced escape (`x\u{30}`), which is part of a name, not a
+           * block: read the rest of the identifier from the escape. */
+          ctx.pos -= 2U;
+          an_scan_ident(&ctx, NULL, NULL);
+        } else if (ctx.pos < len && an_id_byte_before(src, ctx.pos) && an_at_id_start(src, ctx.pos, len)) {
           an_scan_ident(&ctx, NULL, NULL);
         }
         uint32_t end = an_skip_ws_back(src, ctx.pos);

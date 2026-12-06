@@ -1364,3 +1364,29 @@ test('a regular expression after Unicode white space in a destructuring default 
     }
   }
 });
+
+test('a braced escape inside a block is part of a name, not a brace', async () => {
+  // Inside `{ ... }` the fast body scan stopped at the `{` of `\u{30}` and counted it as a block, so
+  // the `/` after the name started a regular expression and hid the rest of the module.
+  const sources = [
+    'if (x\\u0030) { x\\u{30} / /[/*]/.test(f()) } export const w = 1;',
+    'export function e0() { return \\u{78}0.m() in \\u{79} / {}; }x\\u0030.o\\u{66};export const e2 = {};',
+    '{ \\u{78}0 / /[/*]/.test(f()) } export const w = 1;',
+    'function g() { return x\\u{30}\\u{30} / 2 / /[/*]/.test(f()); } export const w = 1;',
+  ];
+  for (const [index, source] of sources.entries()) {
+    globalThis.f = () => {};
+    globalThis.x0 = { m() {}, of: 1 };
+    globalThis.x00 = 4;
+    globalThis.y = {};
+    try {
+      const namespace = await importSource(`${source}\n// ${index}`);
+      assert.deepEqual(exportNames(analyzeModule(source, { file: 'e.mjs' })), Object.keys(namespace), source);
+    } finally {
+      delete globalThis.f;
+      delete globalThis.x0;
+      delete globalThis.x00;
+      delete globalThis.y;
+    }
+  }
+});
