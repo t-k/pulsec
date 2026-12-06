@@ -1192,3 +1192,67 @@ test('division after the same operands in a function and at module scope preserv
     await checkRound6Module(`export const n=${expr}; globalThis.calls++; export const z=1;`);
   }
 });
+
+test('exports named with Unicode escapes match the names Node.js exposes', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'analyzer-escapes-'));
+  const B = '\\';
+  try {
+    writeFileSync(join(dir, 'dep.mjs'), 'export const a = 1, b = 2;');
+    const cases = [
+      [`export const ${B}u0061 = 1;`, [['a', 'a']]],
+      [`export function ${B}u0061(){}`, [['a', 'a']]],
+      [`export async function ${B}u0061(){}`, [['a', 'a']]],
+      [`export function* ${B}u0061(){}`, [['a', 'a']]],
+      [`const ${B}u0061 = 1; export { ${B}u0061 as b };`, [['b', 'a']]],
+      [`const a = 1; export { a as ${B}u0062 };`, [['b', 'a']]],
+      [`const a = 1; export { a as "${B}u0062" };`, [['b', 'a']]],
+      [`const a = 1; export { a as "${B}x62" };`, [['b', 'a']]],
+      [`export const ${B}u{61}bc = 1;`, [['abc', 'abc']]],
+      [`export let x${B}u0062 = 1, y = 2;`, [['xb', 'xb'], ['y', 'y']]],
+      [`export class ${B}u0043 {}`, [['C', 'C']]],
+      [`export const ${B}u{1D49C} = 1;`, [['\u{1D49C}', '\u{1D49C}']]],
+      [`export var ${B}u0061, b;`, [['a', 'a'], ['b', 'b']]],
+      [`export const { ${B}u0061 } = {a:1};`, [['a', 'a']]],
+      [`export const [${B}u0061] = [1];`, [['a', 'a']]],
+      [`export const { x: ${B}u0061 } = {x:1};`, [['a', 'a']]],
+      [`export const const${B}u0061 = 1;`, [['consta', 'consta']]],
+      [`export const ${B}u0066rom = 1, ${B}u0061s = 2;`, [['from', 'from'], ['as', 'as']]],
+      [`export * as ${B}u006e from './dep.mjs';`, [['n', null]]],
+      [`export { ${B}u0061 } from './dep.mjs';`, [['a', 'a']]],
+      [`export { a as ${B}u0062, b as "${B}u0063" } from './dep.mjs';`, [['b', 'a'], ['c', 'b']]],
+    ];
+    for (const [i, [source, expected]] of cases.entries()) {
+      const file = join(dir, `e${i}.mjs`);
+      writeFileSync(file, source);
+      const namespace = await import(pathToFileURL(file).href);
+      const result = analyzeModule(source, { file: 'e.mjs' });
+      const names = [
+        ...result.exports.map(e => [e.name, e.local]),
+        ...result.reexports.flatMap(r => r.namespaceAlias !== null ? [[r.namespaceAlias, null]] : r.bindings.map(b => [b.exported, b.imported])),
+      ];
+      assert.deepEqual(names.map(([name]) => name).sort(), Object.keys(namespace), source);
+      assert.deepEqual(names, expected, source);
+    }
+
+    // Node's CommonJS lexer reads no escapes, so these name no export there or here.
+    for (const source of [`exports.${B}u0061 = 1;`, `module.exports.${B}u0061 = 1;`, `exports.a${B}u0062 = 1;`]) {
+      const file = join(dir, `c${source.length}.cjs`);
+      writeFileSync(file, source);
+      const namespace = await import(pathToFileURL(file).href);
+      assert.deepEqual(Object.keys(namespace).filter(k => k !== 'default' && k !== 'module.exports'), [], source);
+      assert.deepEqual(analyzeModule(source, { file: 'c.cjs' }).cjsExports.filter(e => !e.isModuleExports), [], source);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('imports named with Unicode escapes report decoded names', () => {
+  const B = '\\';
+  const [imp] = analyzeModule(`import { ${B}u0061 as ${B}u0062, "${B}u0063" as d } from './dep.mjs';`, { file: 'e.mjs' }).imports;
+  assert.deepEqual(imp.bindings.map(b => [b.imported, b.local]), [['a', 'b'], ['c', 'd']]);
+});

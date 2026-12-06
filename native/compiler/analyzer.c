@@ -146,6 +146,33 @@ static inline bool an_is_id_cont_at(const uint8_t *src, uint32_t pos, uint32_t l
   return an_utf8_ws_len(src, pos, len) == 0U;
 }
 
+static inline uint32_t an_hex_digit(uint8_t c) {
+  if (c >= '0' && c <= '9') return (uint32_t)(c - '0');
+  if (c >= 'a' && c <= 'f') return (uint32_t)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (uint32_t)(c - 'A' + 10);
+  return 16U;
+}
+
+/* Byte length of a Unicode escape in an identifier at src[pos] (`\u0061` or `\u{61}` up to
+ * U+10FFFF), or 0. Spans keep the escape as written; consumers decode the name. */
+static inline uint32_t an_ident_escape_len(const uint8_t *src, uint32_t pos, uint32_t len) {
+  if (pos + 2U >= len || src[pos] != '\\' || src[pos + 1U] != 'u') return 0;
+  uint32_t p = pos + 2U;
+  if (src[p] == '{') {
+    uint32_t value = 0, digits = 0;
+    for (p++; p < len && an_hex_digit(src[p]) < 16U; p++, digits++) {
+      value = value * 16U + an_hex_digit(src[p]);
+      if (value > 0x10FFFFU) return 0;
+    }
+    return digits > 0 && p < len && src[p] == '}' ? p + 1U - pos : 0;
+  }
+  if (pos + 6U > len) return 0;
+  for (uint32_t i = 0; i < 4U; i++) {
+    if (an_hex_digit(src[p + i]) >= 16U) return 0;
+  }
+  return 6U;
+}
+
 static inline bool an_is_id_start(uint8_t c) {
   return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
 }
@@ -549,6 +576,8 @@ static inline bool an_match_kw(const an_ctx_t *c, uint32_t pos, const char *kw, 
   if (pos > c->len || kw_len > c->len - pos) return false;
   if (memcmp(c->src + pos, kw, kw_len) != 0) return false;
   if (pos + kw_len < c->len && an_is_id_cont_at(c->src, pos + kw_len, c->len)) return false;
+  /* `const\u0061` is the identifier `consta`, not the keyword. */
+  if (an_ident_escape_len(c->src, pos + kw_len, c->len) > 0) return false;
   return true;
 }
 
@@ -861,14 +890,28 @@ static void an_skip_regex(an_ctx_t *c) {
   }
 }
 
+/* Scans an IdentifierName, Unicode escapes included (`\u0061bc` is `abc`). An escaped keyword is
+ * an identifier, which keyword checks get for free: they compare the bytes as written. */
 static bool an_scan_ident(an_ctx_t *c, uint32_t *out_s, uint32_t *out_e) {
-  if (c->pos >= c->len || !an_is_id_start_at(c->src, c->pos, c->len)) return false;
+  if (c->pos >= c->len) return false;
   uint32_t start = c->pos;
-  if (c->src[c->pos] >= 0x80U) c->non_ascii = true;
-  c->pos++;
-  while (c->pos < c->len && an_is_id_cont_at(c->src, c->pos, c->len)) {
+  uint32_t esc = an_ident_escape_len(c->src, c->pos, c->len);
+  if (esc > 0) {
+    c->pos += esc;
+  } else {
+    if (!an_is_id_start_at(c->src, c->pos, c->len)) return false;
     if (c->src[c->pos] >= 0x80U) c->non_ascii = true;
     c->pos++;
+  }
+  while (c->pos < c->len) {
+    if (an_is_id_cont_at(c->src, c->pos, c->len)) {
+      if (c->src[c->pos] >= 0x80U) c->non_ascii = true;
+      c->pos++;
+    } else if ((esc = an_ident_escape_len(c->src, c->pos, c->len)) > 0) {
+      c->pos += esc;
+    } else {
+      break;
+    }
   }
   if (out_s) *out_s = start;
   if (out_e) *out_e = c->pos;
@@ -2986,7 +3029,8 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
     c->pos++;
     an_skip_ws_and_comments(c);
     uint32_t ps = 0, pe = 0;
-    if (an_scan_ident(c, &ps, &pe)) {
+    /* Node's CommonJS lexer reads no escapes, so `exports.\u0061 = 1` names no export. */
+    if (an_scan_ident(c, &ps, &pe) && memchr(c->src + ps, '\\', pe - ps) == NULL) {
       uint32_t after_prop = c->pos;
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == '=' &&

@@ -223,6 +223,12 @@ function decodeRawAnalysis(raw, source) {
   const slice = isStr
     ? (s, e) => source.slice(s, e)
     : (s, e) => buf.toString('utf8', s, e);
+  // An ES module binding or export name as Node exposes it: escapes in an identifier
+  // (`\u0061`) or a string name (`"\x61"`) are decoded. Spans still point at the source text.
+  const moduleName = (s, e) => {
+    const text = slice(s, e);
+    return text.indexOf('\\') < 0 ? text : unescapeJsString(text);
+  };
 
   const mflags = raw[0];
   const count = raw[1];
@@ -266,8 +272,8 @@ function decodeRawAnalysis(raw, source) {
             : 'named';
         bindings[b] = {
           kind: bKind,
-          imported: impS !== NONE ? slice(impS, impE) : (bKind === 'default' ? 'default' : '*'),
-          local: locS !== NONE ? slice(locS, locE) : '',
+          imported: impS !== NONE ? moduleName(impS, impE) : (bKind === 'default' ? 'default' : '*'),
+          local: locS !== NONE ? moduleName(locS, locE) : '',
           isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
         };
       }
@@ -297,8 +303,8 @@ function decodeRawAnalysis(raw, source) {
       const isDefault = (flags & REC_FLAG.DEFAULT) !== 0;
       const isType = (flags & REC_FLAG.TYPE_ONLY) !== 0;
       exportsList.push({
-        name: nameS !== NONE ? slice(nameS, nameE) : (isDefault ? 'default' : ''),
-        local: locS !== NONE ? slice(locS, locE) : null,
+        name: nameS !== NONE ? moduleName(nameS, nameE) : (isDefault ? 'default' : ''),
+        local: locS !== NONE ? moduleName(locS, locE) : null,
         kind: isDefault ? 'default' : (isType ? 'type' : 'value'),
         isType,
         declaration: DECL_KIND[declId] || 'none',
@@ -326,12 +332,12 @@ function decodeRawAnalysis(raw, source) {
         const impE = raw[bb + 4];
         const expS = raw[bb + 5];
         const expE = raw[bb + 6];
-        const exported = expS !== NONE ? slice(expS, expE) : '';
+        const exported = expS !== NONE ? moduleName(expS, expE) : '';
         if ((bf & REC_FLAG.NAMESPACE) !== 0) {
           namespaceAlias = exported;
         }
         bindings[b] = {
-          imported: impS !== NONE ? slice(impS, impE) : '*',
+          imported: impS !== NONE ? moduleName(impS, impE) : '*',
           exported,
           isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
         };
