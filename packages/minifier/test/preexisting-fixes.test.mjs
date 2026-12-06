@@ -56,6 +56,15 @@ test('a script closing comment can follow leading trivia or a line break inside 
   }
 });
 
+test('script comment delimiters at end of input are removed', () => {
+  for (const marker of ['<!--', '-->']) {
+    const source = '1;\n'+marker;
+    const output = minify(source).code;
+    assert.equal(runInNewContext(output), runInNewContext(source));
+    assert.ok(!output.includes(marker), output);
+  }
+});
+
 test('HTML comment spellings in literals and separated operators keep their meaning', async () => {
   for (const module of [false, true]) {
     await compare("let a=2,b=4;return JSON.stringify(['<!--','-->',a < ! --b,a-->0])", module);
