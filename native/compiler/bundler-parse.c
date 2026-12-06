@@ -2666,7 +2666,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   bool has_arguments_name = false;
   for (uint32_t ti = 0; ti < n; ti++) {
     const bnd_tok_t *t = &toks[ti];
-    if (t->kind != BT_IDENT || t->len < 8U) continue;
+    if (t->kind != BT_IDENT || t->len < 6U) continue;
     const uint8_t *name = src + t->start;
     if (b_tok_eq(src, t, "arguments", 9U)) has_arguments_name = true;
     if (name[0] != '_' || name[1] != '_') continue;
@@ -2680,6 +2680,15 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         /* Namespace import locals `__ns_m<mid>_<import>` */
         (t->len > 6U && memcmp(name, "__ns_m", 6U) == 0)) {
       if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
+    }
+    /* Identifiers that start like a fixed helper (`__esmR`, `__esmNS`, `__commonJS`, `__toESM`) or a hoisted function
+     * (`__hfn_`): the bundle names its helpers apart from all of them (a free one reads a global). */
+    static const char *const fixed[] = { "__esmR", "__esmNS", "__commonJS", "__toESM", "__hfn_" };
+    for (size_t fi = 0; fi < sizeof(fixed) / sizeof(fixed[0]); fi++) {
+      const uint32_t fl = (uint32_t)strlen(fixed[fi]);
+      if (t->len >= fl && memcmp(name, fixed[fi], fl) == 0) {
+        if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
+      }
     }
     /* `__reexp_ns_m<id>_<n>`, `__reexp_lazy_m<id>_<n>`, `__cstar_m<id>_<n>`: keep `<prefix><id>`, which then names
      * no helper of the bundle (any `<n>` would clash otherwise). */

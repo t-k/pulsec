@@ -35,6 +35,19 @@ typedef struct {
   uint32_t cap;
 } bnd_u64_set_t;
 
+/* Names of the fixed runtime helpers of a bundle (`__esmR`, `__esmNS`, `__commonJS`, `__toESM`). They keep these
+ * names unless some module mentions one (it may read a global of that name): then all four take a suffix `_<n>` that
+ * no module mentions. */
+typedef struct {
+  char esmR[24];
+  char esmNS[24];
+  char commonJS[24];
+  char toESM[24];
+  bool renamed;
+  /* Every helper-shaped identifier of every module (`runtime_names_in_source` of all), for names picked late */
+  const bnd_u64_set_t *src_names;
+} bnd_helper_names_t;
+
 static inline void bnd_u64_set_free(bnd_u64_set_t *s) {
   free(s->keys);
   s->keys = NULL;
@@ -392,6 +405,7 @@ typedef struct {
   bool uses_val_helper;
   bool uses_write_trap;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
+  const bnd_helper_names_t *hn; /* the bundle's helper names (NULL: the fixed names) */
 } bnd_mod_t;
 
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */

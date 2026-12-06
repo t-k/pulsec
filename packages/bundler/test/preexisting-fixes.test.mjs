@@ -885,3 +885,38 @@ test('an unread namespace import of a CommonJS module does not list its keys', w
     assert.ok(r.filter((x) => x === 'ownKeys:py').length <= 1, `${format}: ${JSON.stringify(r)}`);
   }
 }));
+
+test('a free read of a global named like a fixed helper reads the global, not the helper', withTmp('pulsec-pre-fixed-helpers-', async (tmp) => {
+  const names = ['__esmR', '__esmNS', '__commonJS', '__toESM'];
+  writeFiles(tmp, {
+    'set.mjs': `${names.map((n, i) => `globalThis.${n} = "g${i}";`).join(' ')}\nexport {};\n`,
+    'dep.cjs': 'exports.v = 1;\n',
+    // A lazily loaded module (the evaluator `__esmR`) with a hoisted function, a namespace (`__esmNS`) and CommonJS.
+    'lz.mjs': 'export let w = 2;\nexport function hf() { return w; }\n',
+    'e.mjs': `import "./set.mjs";\nimport * as ns from "./dep.cjs";\nimport { v } from "./dep.cjs";\nglobalThis.__r = import("./lz.mjs").then((m) => [v, ns.v, m.w, m.hf(), ${names.join(', ')}, ${names.map((n) => `typeof ${n}`).join(', ')}]);\n`,
+    // The names with the suffix the helpers would take next, read as well.
+    'set2.mjs': `${names.map((n, i) => `globalThis.${n} = "h${i}"; globalThis.${n}_1 = "s${i}";`).join(' ')}\nexport {};\n`,
+    'dep2.cjs': 'exports.v = 3;\n',
+    'lz2.mjs': 'export let w = 4;\n',
+    'e2.mjs': `import "./set2.mjs";\nimport * as ns from "./dep2.cjs";\nglobalThis.__r = import("./lz2.mjs").then((m) => [ns.v, m.w, ${names.join(', ')}, ${names.map((n) => `${n}_1`).join(', ')}]);\n`,
+    // Read only by a CommonJS module.
+    'set3.cjs': `${names.map((n, i) => `globalThis.${n} = "c${i}";`).join(' ')}\n`,
+    'r3.cjs': `require("./set3.cjs");\nmodule.exports = [${names.map((n) => `typeof ${n} === "string" ? ${n} : typeof ${n}`).join(', ')}];\n`,
+    'e3.mjs': 'import r from "./r3.cjs";\nimport * as ns from "./dep.cjs";\nglobalThis.__r = [r, ns.v];\n',
+  });
+  try {
+    // Only the host: the empty context has no globals set by an earlier entry, and each entry sets its own.
+    await assertSameAsNode(tmp, ['e.mjs', 'e2.mjs', 'e3.mjs'], { modes: ['host'] });
+  } finally {
+    for (const n of names) { delete globalThis[n]; delete globalThis[`${n}_1`]; }
+  }
+}));
+
+test('a hoisted function of a module with top-level await keeps apart from a name it imports', withTmp('pulsec-pre-hfn-', async (tmp) => {
+  writeFiles(tmp, {
+    'other.mjs': 'function __hfn_0() { return 7; }\nfunction __hfn_1() { return 8; }\nexport { __hfn_0 as g, __hfn_1 as g1 };\n',
+    'th.mjs': 'import { g as k, g1 as k1 } from "./other.mjs";\nawait 0;\nexport function f() { return k() + k1(); }\nexport function f2() { return 1; }\n',
+    'e.mjs': 'import { f, f2 } from "./th.mjs";\nglobalThis.__r = [f(), f2()];\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs'], { formats: ['esm'] });
+}));
