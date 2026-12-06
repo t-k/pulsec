@@ -1005,6 +1005,7 @@ static void an_on_line_break(an_ctx_t *c) {
   c->pos = save;
   c->line_break_peeked_to = q;
 
+  if (c->in_class_decl && q < c->len && (c->src[q] == '{' || an_match_kw(c, q, "extends", 7U))) return;
   if (q == c->function_body) return; /* the function expression still needs its body */
   bool at_end = q >= c->len;
   bool complete = c->prev_tok == PREV_EXPR_END;
@@ -2007,45 +2008,55 @@ static uint8_t an_classify_ident(const uint8_t *s, uint32_t len);
 enum { AN_GROUP, AN_CONTROL_HEAD, AN_FUNCTION_PARAMS, AN_BLOCK, AN_OBJECT, AN_CLASS_BODY, AN_CONDITIONAL };
 
 typedef struct {
-  uint8_t local[32];
-  uint8_t *extra;
+  uint32_t local[32];
+  uint32_t *extra;
   size_t capacity;
 } an_groups_t;
 
-static void an_set_group(an_ctx_t *c, an_groups_t *g, uint32_t depth, uint8_t kind) {
-  if (depth < sizeof(g->local)) {
+static void an_set_group(an_ctx_t *c, an_groups_t *g, uint32_t depth, uint32_t kind) {
+  if (depth < 32U) {
     g->local[depth] = kind;
     return;
   }
-  size_t i = depth - sizeof(g->local);
+  size_t i = depth - 32U;
   if (i >= g->capacity) {
     if (kind == AN_GROUP) return; /* zero is the ordinary, untracked kind */
     size_t cap = i < SIZE_MAX / 2U ? (i + 1U) * 2U : i + 1U;
-    uint8_t *extra = (uint8_t *)realloc(g->extra, cap);
+    if (cap > SIZE_MAX / sizeof(*g->extra)) { c->buf->oom = true; return; }
+    uint32_t *extra = (uint32_t *)realloc(g->extra, cap * sizeof(*extra));
     if (!extra) { c->buf->oom = true; return; }
-    memset(extra + g->capacity, 0, cap - g->capacity);
+    memset(extra + g->capacity, 0, (cap - g->capacity) * sizeof(*extra));
     g->extra = extra;
     g->capacity = cap;
   }
   g->extra[i] = kind;
 }
 
-static uint8_t an_group_at(const an_groups_t *g, uint32_t depth) {
-  if (depth < sizeof(g->local)) return g->local[depth];
-  size_t i = depth - sizeof(g->local);
+static uint32_t an_group_at(const an_groups_t *g, uint32_t depth) {
+  if (depth < 32U) return g->local[depth];
+  size_t i = depth - 32U;
   return i < g->capacity ? g->extra[i] : AN_GROUP;
 }
 
 static bool an_head_in_expression(const an_ctx_t *c, uint32_t keyword, uint32_t prev_end, bool expression_prefix);
 
-/* Remember the lexical goal at the opening parenthesis, before any default value or literal
- * in the head. The normal forward scan consumes the head and matches its closing token. */
+/* Remember the opening delimiter of an expression head. For an extends clause, the base is
+ * itself an expression: wait for its operand to finish at the original delimiter depth. */
 typedef struct {
   uint32_t open;
   uint8_t kind;
+  an_groups_t heritage;
 } an_pending_head_t;
 
-static void an_note_head(an_ctx_t *c, uint32_t word, uint32_t prev_end, bool expression_prefix, an_pending_head_t *head) {
+static bool an_class_body_here(an_ctx_t *c, an_pending_head_t *head, uint32_t depth, bool after_base) {
+  if (head->kind == AN_CLASS_BODY && c->pos == head->open) return true;
+  uint32_t pending = an_group_at(&head->heritage, depth);
+  if (!after_base || !pending) return false;
+  an_set_group(c, &head->heritage, depth, pending - 1U);
+  return true;
+}
+
+static void an_note_head(an_ctx_t *c, uint32_t word, uint32_t prev_end, bool expression_prefix, uint32_t depth, an_pending_head_t *head) {
   uint32_t end = c->pos;
   uint32_t len = end - word;
   uint8_t kind = AN_FUNCTION_PARAMS;
@@ -2075,9 +2086,15 @@ static void an_note_head(an_ctx_t *c, uint32_t word, uint32_t prev_end, bool exp
       c->pos++;
       an_skip_ws_and_comments(c);
     }
-    if (an_scan_ident(c, NULL, NULL)) an_skip_ws_and_comments(c);
+    if (!(class_head && an_match_kw(c, c->pos, "extends", 7U)) && an_scan_ident(c, NULL, NULL)) an_skip_ws_and_comments(c);
+    if (class_head && an_match_kw(c, c->pos, "extends", 7U)) {
+      an_set_group(c, &head->heritage, depth, an_group_at(&head->heritage, depth) + 1U);
+    }
   }
-  if (c->pos < c->len && c->src[c->pos] == (kind == AN_CLASS_BODY ? '{' : '(')) *head = (an_pending_head_t){ c->pos, kind };
+  if (c->pos < c->len && c->src[c->pos] == (kind == AN_CLASS_BODY ? '{' : '(')) {
+    head->open = c->pos;
+    head->kind = kind;
+  }
   c->pos = end;
 }
 
@@ -2091,7 +2108,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
   bool operand = false;   /* the last token ended an operand: a `/` divides, a `<` may open type arguments */
   bool after_dot = false; /* the next name is a property name */
   an_groups_t groups = {0};
-  an_pending_head_t head = { TMT_AN_NONE, AN_GROUP };
+  an_pending_head_t head = { .open = TMT_AN_NONE };
   uint8_t prev_kind = AN_GROUP;
   bool stmt_boundary = false;
   while (c->pos < c->len && !c->buf->oom) {
@@ -2111,7 +2128,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
     if (b == '{') {
       /* After an operand a `{` follows `)`: a function body or a control statement's block. With
        * no operand before it, it is an object literal unless it stands where a statement starts. */
-      bool fn_expr_body = prior == AN_FUNCTION_PARAMS || (head.kind == AN_CLASS_BODY && c->pos == head.open);
+      bool fn_expr_body = prior == AN_FUNCTION_PARAMS || an_class_body_here(c, &head, depth, operand);
       bool block = was_boundary || (operand && !fn_expr_body);
       an_set_group(c, &groups, frames++, block ? AN_BLOCK : (fn_expr_body ? AN_GROUP : AN_OBJECT));
       depth++;
@@ -2141,11 +2158,6 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       } else if (b == ')' && closed == AN_FUNCTION_PARAMS) {
         prev_kind = AN_FUNCTION_PARAMS;
       }
-    } else if (b == '?' && !(c->pos + 1U < c->len && (c->src[c->pos + 1U] == '?' || c->src[c->pos + 1U] == '.')) &&
-               !(c->pos > 0 && c->src[c->pos - 1U] == '?')) {
-      an_set_group(c, &groups, frames++, AN_CONDITIONAL);
-      c->pos++;
-      operand = false;
     } else if (b == ':') {
       uint8_t kind = frames ? an_group_at(&groups, frames - 1U) : AN_GROUP;
       expression_prefix = kind == AN_OBJECT || kind == AN_CONDITIONAL;
@@ -2210,6 +2222,11 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       c->pos += (b == '.') ? 1U : 2U;
       after_dot = !(c->pos < c->len && c->src[c->pos] >= '0' && c->src[c->pos] <= '9');
       operand = false;
+    } else if (b == '?' && !(c->pos + 1U < c->len && c->src[c->pos + 1U] == '?') &&
+               !(c->pos > 0 && c->src[c->pos - 1U] == '?')) {
+      an_set_group(c, &groups, frames++, AN_CONDITIONAL);
+      c->pos++;
+      operand = false;
     } else if (b >= '0' && b <= '9') {
       while (c->pos < c->len && (an_is_id_cont_at(c->src, c->pos, c->len) || c->src[c->pos] == '.')) c->pos++;
       operand = true;
@@ -2222,7 +2239,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
         uint8_t token = an_classify_ident(c->src + is, ie - is);
         operand = was_after_dot || token == PREV_EXPR_END;
         if (!was_after_dot && token == PREV_CTRL_KW) prev_kind = AN_CONTROL_HEAD;
-        if (!was_after_dot) an_note_head(c, is, prev_end, follows_prefix, &head);
+        if (!was_after_dot) an_note_head(c, is, prev_end, follows_prefix, depth, &head);
         uint32_t il = ie - is;
         if (!was_after_dot && ((il == 4U && (memcmp(c->src + is, "else", 4U) == 0)) ||
                                (il == 2U && memcmp(c->src + is, "do", 2U) == 0) ||
@@ -2237,6 +2254,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       operand = false;
     }
   }
+  free(head.heritage.extra);
   free(groups.extra);
 }
 
@@ -3282,7 +3300,7 @@ static bool an_angle_closes_type(const uint8_t *src, uint32_t end) {
   return false;
 }
 
-/* Decide at the function keyword, while its preceding token is known. */
+/* Decide at the function or class keyword, while its preceding token is known. */
 static bool an_head_in_expression(const an_ctx_t *c, uint32_t keyword, uint32_t k, bool expression_prefix) {
   const uint8_t *src = c->src;
   if (expression_prefix) return true;
@@ -3297,7 +3315,7 @@ static bool an_head_in_expression(const an_ctx_t *c, uint32_t keyword, uint32_t 
       pb == '+' || pb == '-' || pb == '*' || pb == '%' || pb == '^' || pb == '~' || pb == '<' || pb == '>') {
     return true;
   }
-  static const char *const words[] = {"return", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "throw"};
+  static const char *const words[] = {"return", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "throw", "extends"};
   for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
     uint32_t wl = (uint32_t)strlen(words[i]);
     if (an_word_before(c, k, words[i], wl)) {
@@ -3418,7 +3436,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   }
 
   an_groups_t parens = {0};
-  an_pending_head_t head = { TMT_AN_NONE, AN_GROUP };
+  an_pending_head_t head = { .open = TMT_AN_NONE };
   ctx.function_body = TMT_AN_NONE;
   uint32_t prev_end = 0, expression_prefix_end = TMT_AN_NONE;
   bool consumed_token = true;
@@ -3572,10 +3590,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.has_side_effect = true;
       }
       ctx.stmt_start_ident = false;
+      bool expr_body = ctx.pos == ctx.function_body ||
+                       an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
       ctx.brace_depth++;
       if (ctx.brace_depth < 256U) {
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
-        if (ctx.pos == ctx.function_body || (head.kind == AN_CLASS_BODY && ctx.pos == head.open)) {
+        if (expr_body) {
           in_expr = true; /* `return function () {} / 2` */
         } else if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
           in_expr = true; /* `class {`: a class without a name is an expression */
@@ -4122,7 +4142,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         bool in_object = ctx.brace_depth > 0 && ctx.brace_depth < 256U &&
                          ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U);
         bool after_key = in_object && prev_end && src[prev_end - 1U] == ':';
-        an_note_head(&ctx, id_s, prev_end, after_key || prev_end == expression_prefix_end, &head);
+        an_note_head(&ctx, id_s, prev_end, after_key || prev_end == expression_prefix_end, an_nesting(&ctx), &head);
       }
       /* `of` is the keyword of `for (x of y)` only after the binding it iterates into: a name, `]` or
        * `}`. Anywhere else (after an operator, `(`, `,`, at the start of a statement) it is a name. */
@@ -4484,6 +4504,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     ctx.prev_tok = PREV_OTHER;
   }
 
+  free(head.heritage.extra);
   free(parens.extra);
   if (out->buf.oom) {
     tmt_an_result_free(out);

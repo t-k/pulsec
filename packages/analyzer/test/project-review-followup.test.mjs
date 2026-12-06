@@ -1142,15 +1142,15 @@ test('an array inside an arrow body preserves the surrounding array initializer'
   }
 });
 
-async function checkRound6Module(source) {
+async function checkRound6Module(source, expectedCalls = 1) {
   globalThis.calls = 0;
   try {
     const namespace = await importSource(source);
-    assert.equal(globalThis.calls, 1, source);
+    assert.equal(globalThis.calls, expectedCalls, source);
     for (const options of [undefined, { file: 'entry.mjs' }]) {
       const result = analyzeModule(source, options);
       assert.deepEqual(exportNames(result), Object.keys(namespace), source);
-      assert.equal(result.sideEffectStatus, 'effectful', source);
+      if (globalThis.calls) assert.equal(result.sideEffectStatus, 'effectful', source);
     }
   } finally {
     delete globalThis.calls;
@@ -1173,17 +1173,21 @@ test('postfix updates before function declarations preserve the following regex 
 const dividedOperands = [
   'class C{} / 2', 'class {} / 2', '1 / function(){} / 2',
   '1 ? 0 : function(){} / 2', '1 ? 0 : function named(){} / 2',
-  '1 / /* comment */ async function named(){} / 2',
+  '1 / /* comment */ async function named(){} / 2', '1?.5:function(){} / 2',
+  'class C\n{} / 2', 'class C\nextends Object\n{} / 2', 'class C extends Object{} / 2', 'class extends class extends Object{} {} / 2',
+  'class C extends (class extends Object{}) {} / 2', 'class extends function(){} {} / 2',
 ];
 
 test('division after an operand in a pattern default preserves every exported binding', async () => {
   for (const expr of dividedOperands) {
+    await checkRound6Module(`export const {a=${expr},b}={}; export const z=1;`, 0);
     await checkRound6Module(`export const {a=${expr},b}={}; globalThis.calls++; export const z=1;`);
   }
 });
 
 test('division after the same operands in a function and at module scope preserves later exports', async () => {
   for (const expr of dividedOperands) {
+    await checkRound6Module(`export function q(){const n=${expr}} export const z=1;`, 0);
     await checkRound6Module(`export function q(){const n=${expr}} globalThis.calls++; export const z=1;`);
     await checkRound6Module(`export const n=${expr}; globalThis.calls++; export const z=1;`);
   }
