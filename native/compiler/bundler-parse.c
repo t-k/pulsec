@@ -257,6 +257,49 @@ static bool ends_with_ci(const char *s, const char *suf) {
   return true;
 }
 
+/* The full native TypeScript compiler (its proved parser takes at most 1 MiB). Returns 1 and sets `m->js` on success,
+ * 0 when it cannot strip the file or the file is not of a kind it may take (a script unless `accept_script`, a module
+ * when `script_only`), -1 when out of memory. */
+static int bnd_ts_full_strip(bnd_mod_t *m, bool want_sm, bool accept_script, bool script_only) {
+  if (m->raw_len > 1048576U) return 0;
+  void *ws = tmt_workspace_alloc();
+  if (!ws) return -1;
+  bool checked = false, complete = false, script = false, owned_out = false;
+  tmt_parameter_route prop = TMT_PARAMETER_NONE;
+  tmt_run_log runs = { NULL, 0, 0, false };
+  size_t fb_len = 0;
+  char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
+    TMT_ENUMS_UNKNOWN, !script_only, accept_script, &fb_len, &checked, &complete, &script, &prop,
+    want_sm ? &runs : NULL, &owned_out, UINT32_MAX);
+  int res = 0;
+  if (fb && complete && (!script || accept_script) && (script || !script_only)) {
+    uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
+    if (owned) {
+      if (fb_len > 0) memcpy(owned, fb, fb_len);
+      owned[fb_len] = '\0';
+      m->js = owned;
+      m->js_len = (uint32_t)fb_len;
+      if (!runs.failed && runs.count > 0 && runs.items) {
+        bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
+        if (cr) {
+          for (size_t ri = 0; ri < runs.count; ri++) {
+            cr[ri] = (bnd_ts_run_t){ runs.items[ri].out, runs.items[ri].src, runs.items[ri].length };
+          }
+          m->ts_runs = cr;
+          m->ts_run_count = (uint32_t)runs.count;
+        }
+      }
+      res = 1;
+    } else {
+      res = -1;
+    }
+  }
+  free(runs.items);
+  if (owned_out) free(fb);
+  tmt_workspace_free(ws);
+  return res;
+}
+
 static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
@@ -305,6 +348,25 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
     : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
 
+  /* Without `import` or `export`, a TypeScript file is a script (as TypeScript emits it and Node runs it), but the fast
+   * path ends it with `export {};` to make it a module. Ask the full compiler, and keep a script a script. An `.mts`
+   * file, or one in a `"type": "module"` package, is a module whatever its syntax. */
+  static const char marker[] = "export {};\n";
+  const size_t mlen = sizeof(marker) - 1U;
+  const bool may_be_script = !is_tsx && !m->has_esm && !ends_with_ci(m->path, ".mts");
+  const bool marker_added = may_be_script && emitted && !lower_buf.failed && out_len >= mlen &&
+                            memcmp(emitted + out_len - mlen, marker, mlen) == 0 &&
+                            !(m->raw_len >= mlen && memcmp(m->raw_src + m->raw_len - mlen, marker, mlen) == 0);
+  if (marker_added) {
+    /* Only a script answer replaces the fast path's module. */
+    int r = bnd_ts_full_strip(m, want_sm, true, true);
+    if (r != 0) {
+      free(out_buf);
+      free(lower_buf.data);
+      free(lower_buf.runs);
+      return r > 0;
+    }
+  }
   if (emitted && !lower_buf.failed) {
     /* Zero-copy ownership transfer when emitted points to out_buf or lower_buf.data! */
     if (emitted == out_buf && out_len < scratch_cap) {
@@ -354,43 +416,11 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     return false;
   }
 
-  /* Fallback to full native FStar/Pulse TypeScript compiler (enforce 1 MiB precondition of proved parser!) */
-  if (m->raw_len <= 1048576U) {
-    void *ws = tmt_workspace_alloc();
-    bool checked = false, complete = false, script = false, owned_out = false;
-    tmt_parameter_route prop = TMT_PARAMETER_NONE;
-    tmt_run_log runs = { NULL, 0, 0, false };
-    size_t fb_len = 0;
-    char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
-      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop,
-      want_sm ? &runs : NULL, &owned_out, UINT32_MAX);
-    if (fb && complete && !script) {
-      uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
-      if (owned) {
-        if (fb_len > 0) memcpy(owned, fb, fb_len);
-        owned[fb_len] = '\0';
-        m->js = owned;
-        m->js_len = (uint32_t)fb_len;
-        if (!runs.failed && runs.count > 0 && runs.items) {
-          bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
-          if (cr) {
-            for (size_t ri = 0; ri < runs.count; ri++) {
-              cr[ri] = (bnd_ts_run_t){ runs.items[ri].out, runs.items[ri].src, runs.items[ri].length };
-            }
-            m->ts_runs = cr;
-            m->ts_run_count = (uint32_t)runs.count;
-          }
-        }
-      }
-      free(runs.items);
-      if (owned_out) free(fb);
-      tmt_workspace_free(ws);
-      return owned != NULL;
-    }
-    free(runs.items);
-    if (owned_out) free(fb);
-    tmt_workspace_free(ws);
-  }
+  /* Fallback to the full native TypeScript compiler. A script stays a script (see `may_be_script`). */
+  int fr = 0;
+  if (!m->has_esm && !ends_with_ci(m->path, ".mts")) fr = bnd_ts_full_strip(m, want_sm, true, true);
+  if (fr == 0) fr = bnd_ts_full_strip(m, want_sm, false, false);
+  if (fr != 0) return fr > 0;
 
   m->parse_failed = true;
   m->parse_error = bnd_strdup("Unsupported TypeScript syntax in bundler native compiler");

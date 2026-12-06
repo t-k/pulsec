@@ -816,3 +816,25 @@ test('`export *` of a CommonJS module that re-exports a bundled ES module: esm l
   }
   assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
 }));
+
+test('B11: a TypeScript file without import or export is bundled as a script, as Node runs it', withTmp('pulsec-pre-b11-', async (tmp) => {
+  // Non-strict code tells a script from a module: `this` of a plain call is the global object there.
+  const mode = 'function mode(): string { return (function (this: unknown) { return typeof this; })(); }\n';
+  writeFiles(tmp, {
+    'plain.ts': 'globalThis.__r = (function () { return typeof this; })();\n',
+    'typed.ts': `const x: number = 1;\nfunction f(a: string): string { return a + x; }\n${mode}globalThis.__r = [f("v"), mode()];\n`,
+    'erased.ts': `interface I { a: number }\ntype T = string;\nconst o: I = { a: 2 };\nconst t: T = "t";\n${mode}globalThis.__r = [o.a, t, mode()];\n`,
+    'erased2.ts': `interface I { a: number }\nconst o: I = { a: 3 };\n${mode}globalThis.__s = [o.a, mode()];\n`,
+    'from-esm.mjs': 'import "./erased2.ts";\nglobalThis.__r = [globalThis.__s, "esm"];\n',
+    // With an export it is a module: strict.
+    'module.ts': `export const a: number = 1;\n${mode}globalThis.__r = [a, mode()];\n`,
+  });
+  // (esm output runs a script beside ES module code in strict mode, the limit B6 leaves: only cjs and iife keep it
+  // non-strict. esm output is checked without the mode below.)
+  await assertSameAsNode(tmp, ['plain.ts', 'typed.ts', 'erased.ts', 'from-esm.mjs', 'module.ts'], { formats: ['cjs', 'iife'] });
+  delete globalThis.__s;
+  writeFiles(tmp, {
+    'esm-typed.ts': 'const x: number = 1;\ninterface I { a: number }\nconst o: I = { a: 2 };\nfunction f(a: string): string { return a + x; }\nglobalThis.__r = [f("v"), o.a];\n',
+  });
+  await assertSameAsNode(tmp, ['esm-typed.ts'], { formats: ['esm'] });
+}));
