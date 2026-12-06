@@ -1141,3 +1141,31 @@ test('an array inside an arrow body preserves the surrounding array initializer'
     assert.deepEqual(analyzeModule(source, { file }).exports.map(e => e.name), ['list', 'kept']);
   }
 });
+
+async function checkRound6Module(source) {
+  globalThis.calls = 0;
+  try {
+    const namespace = await importSource(source);
+    assert.equal(globalThis.calls, 1, source);
+    for (const options of [undefined, { file: 'entry.mjs' }]) {
+      const result = analyzeModule(source, options);
+      assert.deepEqual(exportNames(result), Object.keys(namespace), source);
+      assert.equal(result.sideEffectStatus, 'effectful', source);
+    }
+  } finally {
+    delete globalThis.calls;
+  }
+}
+
+test('postfix updates before function declarations preserve the following regex and exports', async () => {
+  for (const op of ['++', '--']) {
+    for (const fn of ['function', 'async function']) {
+      for (const separator of ['\n', '/*\n*/', ';']) {
+        await checkRound6Module(`export function outer(n){n${op}${separator}${fn} f(){} /[/*]/.test(0)} globalThis.calls++; export const z=1;`);
+      }
+      for (const separator of ['', '\n']) {
+        await checkRound6Module(`export function outer(n){n${op}${op[0]}${separator}${fn} f(){} / 2} globalThis.calls++; export const z=1;`);
+      }
+    }
+  }
+});

@@ -3265,10 +3265,13 @@ static bool an_function_in_expression(const an_ctx_t *c, uint32_t keyword, uint3
   const uint8_t *src = c->src;
   if (k == 0) return false;
   uint8_t pb = src[k - 1U];
+  /* After a complete update, ASI can introduce a declaration. In `n+++function`, the last
+   * token is a binary plus; the same distinction applies to minus. */
+  if ((pb == '+' || pb == '-') && k >= 2U && src[k - 2U] == pb && !(k >= 3U && src[k - 3U] == pb)) {
+    return false;
+  }
   if (pb == '=' || pb == '(' || pb == '[' || pb == ',' || pb == '?' || pb == '!' || pb == '&' || pb == '|' ||
       pb == '+' || pb == '-' || pb == '*' || pb == '%' || pb == '^' || pb == '~' || pb == '<' || pb == '>') {
-    /* `x++ function` and `x-- function` are no JavaScript, so `+` / `-` are binary or unary here. A
-     * `/` is left out: it may close a regular expression literal or a comment. */
     return true;
   }
   /* Directly inside an object literal a `:` ends a key (or a conditional's first branch), not a
