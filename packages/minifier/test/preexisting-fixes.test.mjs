@@ -82,8 +82,25 @@ for (const [name, body] of [
   ['postfix update', 'function f(yield){yield++\nreturn yield}return f(4)'],
   ['nested generator', 'function f(yield){return JSON.stringify([yield,...function*(){yield 3}()])}return f(2)'],
   ['block after await', 'function f(await,longName){await\n{longName();}return 3}return f(1,()=>0)'],
+  // The enclosing function is async: the name is plain again only inside the inner non-async function.
+  ['await after a nested function closes', 'const g=function(await,longName){return await / longName / 2};return JSON.stringify([g(12,3), await /2/.source])'],
+  ['await after a concise async arrow ends at ;', 'function f(await,longName){const g=async x=>await /1/.source;return JSON.stringify([await / longName / 1, typeof g])}return f(6,3)'],
+  ['await after a concise async arrow ends at ,', 'function f(await,longName){const g=async x=>await x, h=await / longName / 1;return JSON.stringify([h, typeof g])}return f(6,3)'],
+  ['await after a concise async arrow ends at a line break', 'function f(await,longName){let g=async x=>await x\nawait\n{longName()}return 2}return f(6,()=>0)'],
+  ['await in a method named while', 'function f(await,longName){const o={async while(){return 1}};return await / longName / 1}return f(6,3)'],
+  ['yield inside a non-generator arrow in a generator', 'function f(yield,longName){return JSON.stringify([...function*(){yield (() => yield / longName / 1)()}()])}return f(6,3)'],
+  ['yield after a generator method', 'function f(yield,longName){const o={*g(){yield 1}};return JSON.stringify([yield / longName / 1,...o.g()])}return f(6,3)'],
+  ['await before a static class field', 'function f(await,static){return JSON.stringify([class{x=await\nstatic y=1}.y,static])}return f(1,2)'],
 ]) {
-  test(`sloppy contextual identifier in ${name}`, { todo: 'Needs forward function context during tokenization' }, async () => {
+  test(`sloppy contextual identifier in ${name}`, async () => {
     await compare(body, false);
   });
 }
+
+test('await and yield stay operators in async functions, generators and modules', async () => {
+  for (const module of [false, true]) {
+    await compare('async function g(x){return await /2/.source}function*h(){yield /3/.source}return JSON.stringify([await g(), ...h()])', module);
+    await compare('const g=async x=>await\n/4/.source;return g()', module);
+    await compare('const o={async *m(){yield await /5/.source}};for await (const v of o.m()) return v', module);
+  }
+});

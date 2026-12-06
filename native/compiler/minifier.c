@@ -791,6 +791,133 @@ static bool token_starts_class_expr(const uint8_t *src, const min_tok_vec_t *out
 }
 
 /* -------------------------------------------------------------------------
+ * Function contexts of the tokenizer
+ *
+ * `await` is an operator only in async functions and module code, and `yield` only in generators; an
+ * arrow function is async only with its own `async` keyword and is never a generator. Elsewhere in a
+ * sloppy script both are plain identifiers, and the tokenizer must know which one it reads to tell a
+ * regex from a division after it, a postfix `++` from a prefix one and a block from an object literal.
+ *
+ * The tokenizer keeps a stack of the functions it is inside. An entry packs the kind (async, generator,
+ * arrow), the state and a nesting level:
+ *   - PARAMS: the parameters of a function or method head; level is the depth of its `(`. Parameters
+ *     follow the function being defined (`await` is reserved in an async function's parameters).
+ *   - PENDING: the head is complete and the next token decides: a `{` opens the body; for an arrow any
+ *     other token starts a concise body; for anything else the guess was wrong and the entry is dropped.
+ *   - BRACE: a body in braces; level is the brace depth inside its `{`.
+ *   - CONCISE: a concise arrow body; level is the total bracket nesting where it starts. It ends at a
+ *     closer below that level, at a `,` or `;` on it, at a `:` of a conditional opened before the arrow,
+ *     and at a line break where automatic semicolon insertion ends the expression.
+ * Arrow parameters are read before the `=>` shows that they are parameters, so they keep the enclosing
+ * context; that only differs in code that is an early error anyway.
+ * ------------------------------------------------------------------------- */
+
+#define MIN_CTX_ASYNC   1U
+#define MIN_CTX_GEN     2U
+#define MIN_CTX_ARROW   4U
+#define MIN_CTX_KIND_MASK 7U
+#define MIN_CTX_PARAMS  (0U << 3)
+#define MIN_CTX_PENDING (1U << 3)
+#define MIN_CTX_BRACE   (2U << 3)
+#define MIN_CTX_CONCISE (3U << 3)
+#define MIN_CTX_STATE_MASK (3U << 3)
+#define MIN_CTX_LEVEL_SHIFT 5U
+#define MIN_CTX_PACK(kind, state, level) ((kind) | (state) | ((level) << MIN_CTX_LEVEL_SHIFT))
+#define MIN_CTX_LEVEL(e) ((e) >> MIN_CTX_LEVEL_SHIFT)
+
+/* Kinds of an entry of the tokenizer's brace stack. */
+#define MIN_BRACE_BLOCK      0U
+#define MIN_BRACE_OBJECT     1U
+#define MIN_BRACE_CLASS_EXPR 2U
+#define MIN_BRACE_CLASS_DECL 3U
+
+static inline bool tok_is_plain_word(const uint8_t *src, const min_tok_t *t, const char *s, uint32_t slen) {
+  return t->kind == MT_IDENT && (t->flags & (MTF_PROP_ACCESS | MTF_HAS_ESCAPE)) == 0U && tok_eq(src, t, s, slen);
+}
+
+/* Kind bits (MIN_CTX_ASYNC, MIN_CTX_GEN) of the function whose head `[async] function [*] [name] (` ends
+ * at the last token of `out`, or UINT32_MAX when the `(` about to be read opens no such head. */
+static uint32_t function_keyword_head_kind(const uint8_t *src, const min_tok_vec_t *out) {
+  uint32_t p = last_code_tok(out);
+  if (p == UINT32_MAX) return UINT32_MAX;
+  uint32_t kind = 0U;
+  if (out->items[p].kind == MT_IDENT && !tok_is_plain_word(src, &out->items[p], "function", 8U)) {
+    if (out->items[p].flags & MTF_PROP_ACCESS) return UINT32_MAX;
+    p = prev_code_tok(out, p);
+    if (p == UINT32_MAX) return UINT32_MAX;
+  }
+  if (is_punct_ch(src, &out->items[p], '*')) {
+    kind |= MIN_CTX_GEN;
+    p = prev_code_tok(out, p);
+    if (p == UINT32_MAX) return UINT32_MAX;
+  }
+  if (!tok_is_plain_word(src, &out->items[p], "function", 8U)) return UINT32_MAX;
+  uint32_t a = prev_code_tok(out, p);
+  if (a != UINT32_MAX && tok_is_plain_word(src, &out->items[a], "async", 5U) &&
+      (out->items[p].flags & MTF_HAD_NL) == 0U) {
+    kind |= MIN_CTX_ASYNC;
+  }
+  return kind;
+}
+
+/* Kind bits of the method whose head `[static] [async] [*] [get|set] key (` ends at the last token of
+ * `out`, or UINT32_MAX. Only called for a `(` directly inside an object literal or a class body. */
+static uint32_t method_head_kind(const uint8_t *src, const min_tok_vec_t *out, bool in_class) {
+  uint32_t key = last_code_tok(out);
+  if (key == UINT32_MAX) return UINT32_MAX;
+  const min_tok_t *kt = &out->items[key];
+  if (kt->kind == MT_IDENT) {
+    if (kt->flags & MTF_PROP_ACCESS) return UINT32_MAX;
+  } else if (kt->kind == MT_STRING || kt->kind == MT_NUMBER) {
+    /* a literal key */
+  } else if (is_punct_ch(src, kt, ']')) {
+    uint32_t depth = 0U;
+    for (;;) {
+      if (is_punct_ch(src, &out->items[key], ']')) depth++;
+      else if (is_punct_ch(src, &out->items[key], '[') && --depth == 0U) break;
+      if (key == 0U) return UINT32_MAX;
+      key--;
+    }
+  } else {
+    return UINT32_MAX;
+  }
+  uint32_t kind = 0U;
+  uint32_t first = key;
+  uint32_t q = prev_code_tok(out, key);
+  if (q != UINT32_MAX && is_punct_ch(src, &out->items[q], '*')) {
+    kind |= MIN_CTX_GEN;
+    first = q;
+    q = prev_code_tok(out, q);
+  }
+  if (q != UINT32_MAX && tok_is_plain_word(src, &out->items[q], "async", 5U) &&
+      (out->items[first].flags & MTF_HAD_NL) == 0U) {
+    kind |= MIN_CTX_ASYNC;
+    first = q;
+    q = prev_code_tok(out, q);
+  }
+  if (q == UINT32_MAX) return UINT32_MAX;
+  const min_tok_t *qt = &out->items[q];
+  if (is_punct_ch(src, qt, '{') || is_punct_ch(src, qt, ',') ||
+      tok_is_plain_word(src, qt, "get", 3U) || tok_is_plain_word(src, qt, "set", 3U)) {
+    return kind;
+  }
+  if (in_class) {
+    if (is_punct_ch(src, qt, ';') || is_punct_ch(src, qt, '}') || tok_is_plain_word(src, qt, "static", 6U)) {
+      return kind;
+    }
+    /* After a field whose initializer ends at a line break (`x = 1\n m() {}`). */
+    if ((out->items[first].flags & MTF_HAD_NL) != 0U && (qt->flags & MTF_EXPR_VALUE) != 0U) return kind;
+  }
+  return UINT32_MAX;
+}
+
+/* `await` or `yield` where the tokenizer found it to be an operator (elsewhere it is a plain name). */
+static inline bool is_operator_await_yield(const uint8_t *src, const min_tok_t *t) {
+  return t->kind == MT_IDENT && (t->flags & MTF_KEYWORD) != 0U &&
+         (tok_eq(src, t, "await", 5U) || tok_eq(src, t, "yield", 5U));
+}
+
+/* -------------------------------------------------------------------------
  * Pass 1: Tokenize JS source with exact regex/template/newline/object-brace tracking
  * ------------------------------------------------------------------------- */
 
@@ -821,11 +948,35 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   u32_stack_t cls_paren; u32_stack_init(&cls_paren);
   u32_stack_t cls_brace; u32_stack_init(&cls_brace);
   u32_stack_t cls_brack; u32_stack_init(&cls_brack);
+  u32_stack_t cls_expr;  u32_stack_init(&cls_expr);
+  /* MIN_NESTING() inside each open brace: a token is directly in the innermost brace when they match. */
+  u32_stack_t brace_nest; u32_stack_init(&brace_nest);
+  /* Functions the tokenizer is inside (see "Function contexts of the tokenizer"). `fn_tern` holds, for a
+   * concise arrow body, the count of open conditionals at its level when it started. */
+  u32_stack_t fn_ctx; u32_stack_init(&fn_ctx);
+  u32_stack_t fn_tern; u32_stack_init(&fn_tern);
+  const bool is_module = (opt_flags & TMT_MIN_MODULE) != 0U;
   uint32_t last_closed_paren_open = UINT32_MAX;
   uint32_t last_closed_obj_open = UINT32_MAX;
   bool had_nl_since_code = false;
   bool ok = true;
   if (!u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
+#define MIN_NESTING() (brace_depth + bracket_depth + (uint32_t)tmpl_braces.len + (uint32_t)paren_open.len)
+#define MIN_DIRECTLY_IN_BRACE() (brace_nest.len > 0U && brace_nest.data[brace_nest.len - 1U] == MIN_NESTING())
+#define MIN_CTX_TOP() (fn_ctx.data[fn_ctx.len - 1U])
+#define MIN_CTX_POP() do { fn_ctx.len--; fn_tern.len--; } while (0)
+  /* Ends the bodies and parameter lists that a closing token has just left. */
+#define MIN_CTX_UNWIND(nesting) do { \
+    while (fn_ctx.len > 0U) { \
+      uint32_t e_ = MIN_CTX_TOP(), st_ = e_ & MIN_CTX_STATE_MASK; \
+      if (st_ == MIN_CTX_CONCISE && MIN_CTX_LEVEL(e_) > (nesting)) { MIN_CTX_POP(); continue; } \
+      if (st_ == MIN_CTX_BRACE && MIN_CTX_LEVEL(e_) > brace_depth) { MIN_CTX_POP(); continue; } \
+      if (st_ == MIN_CTX_PARAMS && MIN_CTX_LEVEL(e_) > (uint32_t)paren_open.len) { \
+        fn_ctx.data[fn_ctx.len - 1U] = (e_ & ~MIN_CTX_STATE_MASK) | MIN_CTX_PENDING; \
+      } \
+      break; \
+    } \
+  } while (0)
 
   if (is_utf8_bom(src, len, 0)) pos = 3U;
 
@@ -909,6 +1060,40 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
      * everything that asks "does this token start a new line" must see through the comment. */
     uint16_t flags = code_had_nl ? MTF_HAD_NL : 0;
 
+    if (fn_ctx.len > 0U) {
+      uint32_t e = MIN_CTX_TOP();
+      if ((e & MIN_CTX_STATE_MASK) == MIN_CTX_PENDING) {
+        if (c == '{') {
+          fn_ctx.data[fn_ctx.len - 1U] = MIN_CTX_PACK(e & MIN_CTX_KIND_MASK, MIN_CTX_BRACE, brace_depth + 1U);
+        } else if (e & MIN_CTX_ARROW) {
+          fn_ctx.data[fn_ctx.len - 1U] = MIN_CTX_PACK(e & MIN_CTX_KIND_MASK, MIN_CTX_CONCISE, MIN_NESTING());
+          fn_tern.data[fn_tern.len - 1U] = tern_stk.len > 0U ? (tern_stk.data[tern_stk.len - 1U] & MIN_TERN_COUNT_MASK) : 0U;
+        } else {
+          MIN_CTX_POP();
+        }
+      } else if (code_had_nl) {
+        /* A line break ends a concise arrow body when the next token cannot continue its expression. */
+        uint32_t pi = last_code_tok(out);
+        const min_tok_t *pt = pi != UINT32_MAX ? &out->items[pi] : NULL;
+        bool prev_ends = pt != NULL && ((pt->flags & MTF_EXPR_VALUE) != 0U || is_punct_ch(src, pt, '}'));
+        bool next_starts = c == '{' || c == '\'' || c == '"' || is_digit(c) ||
+                           ((c == '+' || c == '-') && pos + 1U < len && src[pos + 1U] == c);
+        if (!next_starts && is_ident_start_at(src, len, pos)) {
+          bool esc_ = false;
+          uint32_t we = scan_ident_end(src, len, pos, &esc_);
+          next_starts = !((we - pos == 2U && memcmp(src + pos, "in", 2U) == 0) ||
+                          (we - pos == 10U && memcmp(src + pos, "instanceof", 10U) == 0));
+        }
+        if (prev_ends && next_starts) {
+          uint32_t nest = MIN_NESTING();
+          while (fn_ctx.len > 0U && (MIN_CTX_TOP() & MIN_CTX_STATE_MASK) == MIN_CTX_CONCISE &&
+                 MIN_CTX_LEVEL(MIN_CTX_TOP()) >= nest) {
+            MIN_CTX_POP();
+          }
+        }
+      }
+    }
+
     /* Template tail continuation `}` closing `${ ... }` */
     if (c == '}' && tmpl_braces.len > 0 && brace_depth == tmpl_braces.data[tmpl_braces.len - 1U]) {
       uint32_t s = pos;
@@ -932,6 +1117,8 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
       }
       min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_TEMPLATE, c };
       if (!tok_vec_push(out, t)) { ok = false; goto cleanup; }
+      /* The chunk closes the substitution, whether or not it opens another one. */
+      MIN_CTX_UNWIND(MIN_NESTING() - (src[pos - 1U] == '{' ? 1U : 0U));
       regex_allowed = (src[pos - 1U] == '{');
       next_paren_is_ctrl = false;
       last_closed_paren_open = UINT32_MAX;
@@ -1013,7 +1200,14 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
                         paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
                         (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == MIN_HEAD_LEVEL() &&
                         prev_for_of_lhs);
-      if (!prev_dot && !has_esc && (is_regex_preceding_keyword(src, s, tlen) || is_for_of)) {
+      bool is_operator_word = is_regex_preceding_keyword(src, s, tlen);
+      if (is_operator_word && tlen == 5U && (memcmp(src + s, "await", 5U) == 0 || memcmp(src + s, "yield", 5U) == 0)) {
+        /* An operator only in an async function (or module code) and a generator respectively; elsewhere a
+         * plain identifier. */
+        uint32_t fk = fn_ctx.len > 0U ? (MIN_CTX_TOP() & MIN_CTX_KIND_MASK) : 0U;
+        is_operator_word = src[s] == 'a' ? (is_module || (fk & MIN_CTX_ASYNC) != 0U) : (fk & MIN_CTX_GEN) != 0U;
+      }
+      if (!prev_dot && !has_esc && (is_operator_word || is_for_of)) {
         flags |= MTF_KEYWORD;
         regex_allowed = true;
       } else {
@@ -1021,7 +1215,11 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         regex_allowed = false;
       }
       bool colon_expr = (last_colon_ternary || (brace_is_obj.len > 0U && brace_is_obj.data[brace_is_obj.len - 1U] == 1U));
-      if (!prev_dot && !has_esc && tlen == 5U && memcmp(src + s, "class", 5U) == 0 && token_starts_class_expr(src, out, colon_expr, code_had_nl)) {
+      bool class_is_expr = false;
+      /* A class declaration or expression; `class` directly in an object literal or a class body is a key. */
+      if (!prev_dot && !has_esc && tlen == 5U && memcmp(src + s, "class", 5U) == 0 &&
+          ((class_is_expr = token_starts_class_expr(src, out, colon_expr, code_had_nl)) ||
+           !(MIN_DIRECTLY_IN_BRACE() && brace_is_obj.data[brace_is_obj.len - 1U] != MIN_BRACE_BLOCK))) {
         uint32_t np = pos;
         while (np < len) {
           uint8_t nc = src[np];
@@ -1050,7 +1248,8 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         if (np < len && (src[np] == '{' || is_ident_start_at(src, len, np))) {
           if (!u32_stack_push(&cls_paren, (uint32_t)paren_ctrl.len) ||
               !u32_stack_push(&cls_brace, brace_depth) ||
-              !u32_stack_push(&cls_brack, bracket_depth)) { ok = false; goto cleanup; }
+              !u32_stack_push(&cls_brack, bracket_depth) ||
+              !u32_stack_push(&cls_expr, class_is_expr ? 1U : 0U)) { ok = false; goto cleanup; }
         }
       }
       if (!prev_dot && !has_esc && tlen == 4U && memcmp(src + s, "case", 4U) == 0 && tern_stk.len > 0U) {
@@ -1109,6 +1308,24 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
     uint32_t plen = scan_punct_len(src, len, pos);
     pos += plen;
 
+    if (plen == 2U && c == '=' && src[s + 1U] == '>') {
+      /* `[async] (params) =>` or `[async] param =>`: the arrow's own `async` makes its body async. */
+      uint32_t head = last_closed_paren_open;
+      if (head == UINT32_MAX) {
+        uint32_t pi = last_code_tok(out);
+        if (pi != UINT32_MAX && out->items[pi].kind == MT_IDENT) head = pi;
+      }
+      uint32_t akind = MIN_CTX_ARROW;
+      if (head != UINT32_MAX) {
+        uint32_t ai = prev_code_tok(out, head);
+        if (ai != UINT32_MAX && tok_is_plain_word(src, &out->items[ai], "async", 5U) &&
+            (out->items[head].flags & MTF_HAD_NL) == 0U) {
+          akind |= MIN_CTX_ASYNC;
+        }
+      }
+      if (!u32_stack_push(&fn_ctx, MIN_CTX_PACK(akind, MIN_CTX_PENDING, 0U)) ||
+          !u32_stack_push(&fn_tern, 0U)) { ok = false; goto cleanup; }
+    }
     if (plen == 2U && c == '=' && src[s + 1U] == '>' && last_closed_paren_open != UINT32_MAX) {
       out->items[last_closed_paren_open].flags |= MTF_ARROW_PAREN;
     } else if (plen == 1U && c == '=' && last_closed_obj_open != UINT32_MAX) {
@@ -1120,19 +1337,32 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     if (plen == 1U) {
       if (c == '(') {
+        uint32_t head_kind = UINT32_MAX;
+        uint32_t bk = brace_is_obj.len > 0U ? brace_is_obj.data[brace_is_obj.len - 1U] : MIN_BRACE_BLOCK;
+        if (bk != MIN_BRACE_BLOCK && MIN_DIRECTLY_IN_BRACE()) {
+          /* A method may be named like a statement keyword (`while() {}`): its `(` is no control head. */
+          head_kind = method_head_kind(src, out, bk != MIN_BRACE_OBJECT);
+          if (head_kind != UINT32_MAX) next_paren_is_ctrl = 0U;
+        }
+        if (head_kind == UINT32_MAX && !next_paren_is_ctrl) head_kind = function_keyword_head_kind(src, out);
         if (!u32_stack_push(&paren_ctrl, (uint32_t)next_paren_is_ctrl | (MIN_HEAD_LEVEL() << 2)) ||
             !u32_stack_push(&paren_open, out->count) ||
             !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
+        if (head_kind != UINT32_MAX &&
+            (!u32_stack_push(&fn_ctx, MIN_CTX_PACK(head_kind, MIN_CTX_PARAMS, (uint32_t)paren_open.len)) ||
+             !u32_stack_push(&fn_tern, 0U))) { ok = false; goto cleanup; }
         regex_allowed = true;
       } else if (c == ')') {
         bool was_ctrl = false;
         if (paren_ctrl.len > 0) was_ctrl = ((paren_ctrl.data[--paren_ctrl.len] & 3U) != 0U);
         if (paren_open.len > 0) last_closed_paren_open = paren_open.data[--paren_open.len];
         if (tern_stk.len > 1U) tern_stk.len--;
+        MIN_CTX_UNWIND(MIN_NESTING());
         regex_allowed = was_ctrl;
         if (!was_ctrl) flags |= MTF_EXPR_VALUE;
       } else if (c == '{') {
         bool is_cls_expr = false;
+        bool cls_was_expr = false;
         if (cls_paren.len > 0U &&
             (uint32_t)paren_ctrl.len == cls_paren.data[cls_paren.len - 1U] &&
             brace_depth == cls_brace.data[cls_brace.len - 1U] &&
@@ -1165,18 +1395,27 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
               }
             }
           }
+          /* The body of a function or method in the class head's heritage (`extends function () {} {`). */
+          if (fn_ctx.len > 0U && (MIN_CTX_TOP() & MIN_CTX_STATE_MASK) == MIN_CTX_BRACE &&
+              MIN_CTX_LEVEL(MIN_CTX_TOP()) == brace_depth + 1U) {
+            is_fn_body = true;
+          }
           if (!is_fn_body) {
             is_cls_expr = true;
-            cls_paren.len--; cls_brace.len--; cls_brack.len--;
+            cls_was_expr = cls_expr.data[cls_expr.len - 1U] != 0U;
+            cls_paren.len--; cls_brace.len--; cls_brack.len--; cls_expr.len--;
           }
         }
         bool is_obj = !is_cls_expr && brace_starts_object_literal(src, out, code_had_nl);
-        uint32_t bkind = is_obj ? 1U : (is_cls_expr ? 2U : 0U);
+        uint32_t bkind = is_obj ? MIN_BRACE_OBJECT
+                       : !is_cls_expr ? MIN_BRACE_BLOCK
+                       : cls_was_expr ? MIN_BRACE_CLASS_EXPR : MIN_BRACE_CLASS_DECL;
         if (!u32_stack_push(&brace_is_obj, bkind) ||
             !u32_stack_push(&brace_open, out->count) ||
             !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         if (is_obj) flags |= MTF_OBJ_BRACE;
         brace_depth++;
+        if (!u32_stack_push(&brace_nest, MIN_NESTING())) { ok = false; goto cleanup; }
         regex_allowed = true;
       } else if (c == '}') {
         uint32_t bkind = 0U;
@@ -1185,11 +1424,17 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         if (brace_open.len > 0) open_idx = brace_open.data[--brace_open.len];
         if (tern_stk.len > 1U) tern_stk.len--;
         if (brace_depth > 0) brace_depth--;
+        if (brace_nest.len > 0U) brace_nest.len--;
+        /* A class head whose body never came at this level (`class` as a field name) is dropped. */
+        while (cls_brace.len > 0U && cls_brace.data[cls_brace.len - 1U] > brace_depth) {
+          cls_paren.len--; cls_brace.len--; cls_brack.len--; cls_expr.len--;
+        }
+        MIN_CTX_UNWIND(MIN_NESTING());
         if (bkind == 1U) {
           flags |= MTF_OBJ_BRACE | MTF_EXPR_VALUE;
           last_closed_obj_open = open_idx;
           regex_allowed = false; /* `{ valueOf(){return 8} } / 2` is division, not regex! */
-        } else if (bkind == 2U) {
+        } else if (bkind == MIN_BRACE_CLASS_EXPR) {
           flags |= MTF_EXPR_VALUE;
           regex_allowed = false; /* `return class {} / 2` is division, not regex! */
         } else {
@@ -1202,6 +1447,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
       } else if (c == ']') {
         if (bracket_depth > 0U) bracket_depth--;
         if (tern_stk.len > 1U) tern_stk.len--;
+        MIN_CTX_UNWIND(MIN_NESTING());
         regex_allowed = false;
         flags |= MTF_EXPR_VALUE;
       } else if (c == '?') {
@@ -1211,6 +1457,12 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         }
         regex_allowed = true;
       } else if (c == ':') {
+        /* The `:` of a conditional opened before a concise arrow body ends that body. */
+        while (fn_ctx.len > 0U && (MIN_CTX_TOP() & MIN_CTX_STATE_MASK) == MIN_CTX_CONCISE &&
+               MIN_CTX_LEVEL(MIN_CTX_TOP()) == MIN_NESTING() && tern_stk.len > 0U &&
+               (tern_stk.data[tern_stk.len - 1U] & MIN_TERN_COUNT_MASK) <= fn_tern.data[fn_tern.len - 1U]) {
+          MIN_CTX_POP();
+        }
         if (tern_stk.len > 0U && (tern_stk.data[tern_stk.len - 1U] & MIN_TERN_COUNT_MASK) > 0U) {
           tern_stk.data[tern_stk.len - 1U]--;
           last_colon_ternary = true;
@@ -1227,7 +1479,15 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           }
         }
         regex_allowed = true;
-      } else if (c == ';') {
+      } else if (c == ';' || c == ',') {
+        /* Either ends every concise arrow body that started at this level. */
+        while (fn_ctx.len > 0U && (MIN_CTX_TOP() & MIN_CTX_STATE_MASK) == MIN_CTX_CONCISE &&
+               MIN_CTX_LEVEL(MIN_CTX_TOP()) >= MIN_NESTING()) {
+          MIN_CTX_POP();
+        }
+        if (c == ',') {
+          regex_allowed = true;
+        } else {
         if (tern_stk.len > 0U) tern_stk.data[tern_stk.len - 1U] = 0U;
         if (paren_ctrl.len > 0U && (paren_ctrl.data[paren_ctrl.len - 1U] & 3U) == 2U &&
             (paren_ctrl.data[paren_ctrl.len - 1U] >> 2) == MIN_HEAD_LEVEL()) {
@@ -1235,6 +1495,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         }
         last_colon_ternary = false;
         regex_allowed = true;
+        }
       } else {
         regex_allowed = true;
       }
@@ -1258,6 +1519,15 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   }
 
 cleanup:
+#undef MIN_CTX_UNWIND
+#undef MIN_CTX_POP
+#undef MIN_CTX_TOP
+#undef MIN_DIRECTLY_IN_BRACE
+#undef MIN_NESTING
+  u32_stack_free(&fn_ctx);
+  u32_stack_free(&fn_tern);
+  u32_stack_free(&cls_expr);
+  u32_stack_free(&brace_nest);
   u32_stack_free(&tern_stk);
   u32_stack_free(&cls_paren);
   u32_stack_free(&cls_brace);
@@ -2460,8 +2730,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
              !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
              !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
-             !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
-             !tok_eq(src, &toks[pi], "instanceof", 10U) && !tok_eq(src, &toks[pi], "yield", 5U))));
+             !is_operator_await_yield(src, &toks[pi]) && !tok_eq(src, &toks[pi], "in", 2U) &&
+             !tok_eq(src, &toks[pi], "instanceof", 10U))));
       bool at_field_start = (pi != UINT32_MAX &&
                              (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], ';') ||
                               is_punct_ch(src, &toks[pi], '}') ||
@@ -2502,8 +2772,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
             (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
                  !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
                  !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
-                 !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "in", 2U) &&
-                 !tok_eq(src, &toks[pi], "instanceof", 10U) && !tok_eq(src, &toks[pi], "yield", 5U))));
+                 !is_operator_await_yield(src, &toks[pi]) && !tok_eq(src, &toks[pi], "in", 2U) &&
+                 !tok_eq(src, &toks[pi], "instanceof", 10U))));
           at_mod_start = (pi != UINT32_MAX &&
                           (is_punct_ch(src, &toks[pi], '{') || is_punct_ch(src, &toks[pi], ';') ||
                            is_punct_ch(src, &toks[pi], '}') ||
@@ -3239,6 +3509,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     /* The tokenizer marks `of` as a keyword only in the head of a `for` after the loop's left-hand side;
      * anywhere else (`x\n of++`, `for (;;) of[0]`) it is a variable. */
     if (tok_eq(src, &toks[i], "of", 2U) && (toks[i].flags & MTF_KEYWORD)) continue;
+    /* The tokenizer marks `await` and `yield` as keywords only where they are operators. */
+    if ((tok_eq(src, &toks[i], "await", 5U) || tok_eq(src, &toks[i], "yield", 5U)) && (toks[i].flags & MTF_KEYWORD)) continue;
     /* Contextual `async` keyword guard: only `async function`, `async (...) =>`, or `async ident =>`!
      * (Class/object member modifiers `get`/`set`/`static`/`async` are already marked `MTF_OBJ_KEY` in pass 1.) */
     if (tok_eq(src, &toks[i], "async", 5U) && ni < n && !(toks[ni].flags & MTF_HAD_NL)) {
