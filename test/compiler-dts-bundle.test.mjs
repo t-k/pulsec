@@ -770,6 +770,9 @@ test('a namespace re-export holds the default export and what the module re-expo
     // 18th Sol review M2: explicit `export type { X } from "lib"` alongside `export * from "./a"` does not hide preceding external value star.
     extValueStarBeforeDirectExportTypeWithDirectValueStar: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'export type { X } from "lib";\nexport * from "./a";\n', 'index.ts': 'export * from "facade";\nexport * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const one: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // 19th Sol review M1: explicit `export type { X } from "lib"` keeps its own imported name `X` instead of being replaced by a shadowed star's `Y as X`.
+    explicitExportTypeKeepsOwnImportedNameOverShadowedStar: { files: { 'a.ts': 'export { Y as X } from "lib";\n', 'relay.ts': 'export type { X } from "lib";\nexport * from "./a";\n', 'index.ts': 'export * from "other";\nexport * from "./relay";\n' },
+      consumer: 'import type { X } from "./bundle"; declare const x: X; const one: 1 = x.x;', ambient: 'declare module "lib" { export interface X { x: 1 } export class Y { y: 2 } }\ndeclare module "other" { export const unrelated: 3; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

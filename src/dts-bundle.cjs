@@ -1908,7 +1908,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     } else if (r.typeOnly && hasUnshadowedExtValueStar(entry, name)) {
       const direct = findDirectExternalReExport(entry, name);
       if (direct.kind === 'value') {
-        setSingleExtReExport(name, direct.target, false);
+        const target = r.viaLocalExport && r.ext.spec !== direct.target.spec ? direct.target : r.ext;
+        setSingleExtReExport(name, target, false);
       } else if (direct.kind === 'none' && r.viaLocalExport) {
         entryPublicExports.delete(name);
         for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
