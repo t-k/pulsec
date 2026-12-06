@@ -525,6 +525,19 @@ test('escaped declaration names take part in collision checks', () => {
   }
 });
 
+test('a name with a braced escape (\\u{...}) does not open a block', () => {
+  // The `{` and `}` of `\u{6d}` are part of the name: splitting statements on them cut the
+  // declaration in two (`interface Pro\u{6d}` and `ise {`).
+  checkBundleCases({
+    interface: { files: { 'u.ts': 'export interface Uses { x: Promise<number> }\n', 'l.ts': 'interface Pro\\u{6d}ise { tag: string }\nexport type Local = Pro\\u{6d}ise;\n', 'index.ts': 'export type { Uses } from "./u";\nexport type { Local } from "./l";\n' },
+      consumer: 'import type { Uses, Local } from "./bundle"; declare const u: Uses; u.x.then(n => n.toFixed()); const l: Local = { tag: "" };' },
+    klass: { files: { 'u.ts': 'export interface Uses { x: Date }\n', 'l.ts': 'export declare class Dat\\u{65} { tag: string }\n', 'index.ts': 'export type { Uses } from "./u";\nexport { Date as Local } from "./l";\n' },
+      consumer: 'import type { Uses, Local } from "./bundle"; declare const u: Uses; u.x.getTime(); declare const l: Local; const t: string = l.tag;' },
+    star: { files: { 'a.ts': 'export interface Va\\u{6c}ue { a: string }\nexport type Use = Value;\n', 'b.ts': 'export interface Value { b: number }\n', 'index.ts': 'export * from "./a";\nexport { V\\u{61}lue as B } from "./b";\nexport type A = import("./a").Value;\n' },
+      consumer: 'import type { Value, Use, A, B } from "./bundle"; const v: Value = { a: "" }; const u: Use = v; const a: A = v; const b: B = { b: 1 };' },
+  });
+});
+
 test('comments anywhere in a named import or export list are ignored', () => {
   const two = 'export interface A { a: 1 }\nexport interface B { b: 2 }\n';
   const useAB = 'import type { A, B } from "./bundle"; const a: A = { a: 1 }; const b: B = { b: 2 };';

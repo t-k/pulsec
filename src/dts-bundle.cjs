@@ -179,6 +179,7 @@ function extractRelativeSpecifiers(sourceText) {
       if (!hitExpr && i < len && sourceText[i] === '`') i++;
       continue;
     }
+    if (c === '\\') { i = skipIdentifierEscape(sourceText, i); continue; }
     if (c === '{') { braceDepth++; i++; continue; }
     if (c === '}') {
       if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
@@ -262,6 +263,7 @@ function extractRelativeSpecifiers(sourceText) {
         j = skipWsAndComments(sourceText, j);
         if (j >= len) break;
         const ch = sourceText[j];
+        if (ch === '\\') { j = skipIdentifierEscape(sourceText, j); continue; }
         if (ch === '{') { dBrace++; j++; continue; }
         if (ch === '}') { if (dBrace > 0) dBrace--; j++; continue; }
         if (ch === ';' && dBrace === 0) { j++; break; }
@@ -289,6 +291,16 @@ function extractRelativeSpecifiers(sourceText) {
     i++;
   }
   return specs;
+}
+
+// Returns the position after a backslash outside strings and comments: in declarations it can only
+// start an identifier escape, and the braces of `\u{...}` belong to the name, not to a block.
+function skipIdentifierEscape(text, i) {
+  if (text[i + 1] === 'u' && text[i + 2] === '{') {
+    const end = text.indexOf('}', i + 3);
+    return end < 0 ? text.length : end + 1;
+  }
+  return i + 2;
 }
 
 // Splits emitted `.d.ts` text into top-level statements while respecting comments, strings, and `{ ... }` blocks.
@@ -331,6 +343,10 @@ function splitDtsStatements(dtsCode) {
           else i++;
         }
         i++;
+        continue;
+      }
+      if (c === '\\') {
+        i = skipIdentifierEscape(dtsCode, i);
         continue;
       }
       if (c === '(') paren++;
@@ -564,6 +580,7 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
       if (!hitExpr && i < len && stmt[i] === '`') i++;
       continue;
     }
+    if (ch === '\\') { i = skipIdentifierEscape(stmt, i); continue; }
     if (ch === '{') { braceDepth++; i++; continue; }
     if (ch === '}') {
       if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
