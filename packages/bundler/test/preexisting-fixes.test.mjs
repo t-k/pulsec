@@ -467,12 +467,15 @@ test('the entry exports the names of a CommonJS module it re-exports with `expor
   assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
 }));
 
-test('`export *` of a CommonJS module whose names are not static: esm output fails with the reason, cjs and iife copy them', withTmp('pulsec-pre-cjs-star-dyn-', async (tmp) => {
+test('`export *` of a CommonJS module whose names are not static: esm lists the names Node detects, cjs and iife copy them', withTmp('pulsec-pre-cjs-star-dyn-', async (tmp) => {
   const dyn = {
     'loop.cjs': 'for (const k of ["p", "q"]) exports[k] = 1;\n',
     'assign.cjs': 'Object.assign(exports, { p: 1, q: 1 });\n',
     'umd.cjs': '(function (f) { f(exports); })(function (e) { e.p = 1; e.q = 1; });\n',
     'define.cjs': 'Object.defineProperty(exports, "p", { enumerable: true, value: 1 });\nObject.defineProperty(exports, "q", { enumerable: true, get: () => 1 });\n',
+    // Common shapes with some names Node detects and others it does not.
+    'fn-param.cjs': 'function f(exports) { exports.q = 1; }\nf(exports);\nexports.p = 1;\n',
+    'factory.cjs': '(function (root, factory) { factory(exports); })(this, function (exports) { exports.q = 1; });\nexports.p = 1;\n',
   };
   const failures = [];
   for (const name of Object.keys(dyn)) {
@@ -480,11 +483,43 @@ test('`export *` of a CommonJS module whose names are not static: esm output fai
     const dir = path.join(tmp, name.replace(/\W/g, '_'));
     fs.mkdirSync(dir);
     writeFiles(dir, files);
-    for (const minify of [false, true]) {
-      assert.throws(() => bundle({ entry: path.join(dir, 'entry.mjs'), format: 'esm', minify }),
-        new RegExp(`'[^']*[\\\\/]entry\\.mjs' re-exports .*'[^']*[\\\\/]${name.replace('.', '\\.')}'.*cannot be determined`), `${name} minify=${minify}`);
-    }
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['esm'] }).then((f) => f.map((x) => `${name}: ${x}`)));
+    fs.rmSync(path.join(dir, 'entry_mjs'), { recursive: true });
     failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['cjs', 'iife'], expect: { p: 1, q: 1, z: 2 } }).then((f) => f.map((x) => `${name}: ${x}`)));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+  // A re-export of a module outside the bundle: Node reads its names when it runs, so esm output cannot list them.
+  writeFiles(tmp, { 'ext.cjs': 'module.exports = require("ext");\n', 'ext-entry.mjs': 'export * from "./ext.cjs";\n' });
+  for (const minify of [false, true]) {
+    assert.throws(() => bundle({ entry: path.join(tmp, 'ext-entry.mjs'), format: 'esm', minify, external: ['ext'] }),
+      /'[^']*[\\/]ext-entry\.mjs' re-exports .*'[^']*[\\/]ext\.cjs'.*cannot be determined .*\(it re-exports a module that is not a bundled CommonJS module/, `minify=${minify}`);
+  }
+}));
+
+test('`export *` of CommonJS: user names like the generated ones, and a user `Object`, do not change the exports', withTmp('pulsec-pre-cjs-star-names-', async (tmp) => {
+  const shared = {
+    'c.cjs': 'exports.a = 1;\nexports.b = 2;\n',
+    'dyn.cjs': 'function f(e) { e.d = 4; }\nf(exports);\nexports.s = 3;\n',
+    'm.mjs': 'export const mv = 5;\n',
+  };
+  const failures = [];
+  for (const id of [0, 1, 2, 3, 4]) {
+    const names = [`__cstar_m${id}_0`, `__cstar_m${id}_1`, `__reexp_ns_m${id}_0`, `__reexp_lazy_m${id}_0`, `__reexp_ns_${id}`];
+    // As top-level bindings of the entry, and as globals read by another module.
+    const top = names.map((n, i) => `export const ${n} = "user${i}";\n`).join('');
+    const reader = `export const seen = [${names.map((n) => `typeof ${n}`).join(', ')}];\n`;
+    for (const [entry, source] of [
+      [`top-${id}.mjs`, `export * from "./c.cjs";\nexport * as ns from "./m.mjs";\n${top}`],
+      [`global-${id}.mjs`, `export * from "./c.cjs";\nexport * as ns from "./m.mjs";\nexport * from "./reader.mjs";\n`],
+    ]) {
+      failures.push(...await exportDiffs(tmp, { ...shared, 'reader.mjs': reader, [entry]: source }, entry));
+    }
+  }
+  // A user `Object` beside the run-time copy of CommonJS names and of an external module's names.
+  for (const decl of ['const Object = { keys: () => ["x"] };', 'function Object() {}', 'class Object {}', 'var Object = 1;']) {
+    const entry = `object-${failures.length}-${decl.split(' ')[0]}.mjs`;
+    const files = { ...shared, 'other.mjs': `${decl}\nexport const ot = typeof Object;\n`, [entry]: `export * from "./dyn.cjs";\nexport * from "./other.mjs";\n${decl}\nexport const t = typeof Object;\n` };
+    failures.push(...await exportDiffs(tmp, files, entry, { formats: ['cjs', 'iife'], expect: { d: 4, ot: decl.startsWith('var') ? 'number' : decl.startsWith('const') ? 'object' : 'function', s: 3, t: decl.startsWith('var') ? 'number' : decl.startsWith('const') ? 'object' : 'function' } }));
   }
   assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
 }));

@@ -2651,6 +2651,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         (t->len > 6U && memcmp(name, "__ns_m", 6U) == 0)) {
       if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
     }
+    /* `__reexp_ns_m<id>_<n>`, `__reexp_lazy_m<id>_<n>`, `__cstar_m<id>_<n>`: keep `<prefix><id>`, which then names
+     * no helper of the bundle (any `<n>` would clash otherwise). */
+    static const char *const indexed[] = { "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m" };
+    for (size_t pi = 0; pi < sizeof(indexed) / sizeof(indexed[0]); pi++) {
+      const uint32_t pl = (uint32_t)strlen(indexed[pi]);
+      if (t->len <= pl || memcmp(name, indexed[pi], pl) != 0) continue;
+      uint32_t de = pl;
+      while (de < t->len && name[de] >= '0' && name[de] <= '9') de++;
+      if (de > pl && !bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, de))) goto oom;
+    }
   }
 
   /* Detect `import.meta` anywhere in the module as explicit ESM syntax */

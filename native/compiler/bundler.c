@@ -4890,6 +4890,10 @@ typedef struct {
   int32_t *dyn_via;
   const char **dyn_reason;
   uint32_t dyn_count;
+  /* The first module whose names Node reads in a way the bundle cannot repeat before it runs (a re-export of a module
+   * outside the bundle). Other dynamic modules only have names that Node does not detect either. */
+  int32_t hard_mod, hard_via;
+  const char *hard_reason;
   uint32_t dyn_cap;
   bool oom;
 } bnd_cstar_ctx_t;
@@ -4897,6 +4901,7 @@ typedef struct {
 static bool bnd_cstar_ctx_init(bnd_cstar_ctx_t *c, const bnd_graph_t *g) {
   memset(c, 0, sizeof(*c));
   c->g = g;
+  c->hard_via = -1;
   uint32_t n = g->mod_count ? g->mod_count : 1U;
   c->sets = (bnd_cstar_set_t *)calloc(n, sizeof(bnd_cstar_set_t));
   c->scans = (bnd_cjs_names_t *)calloc(n, sizeof(bnd_cjs_names_t));
@@ -4988,7 +4993,14 @@ static void bnd_cstar_cjs_names(bnd_cstar_ctx_t *c, bnd_cstar_set_t *set, uint32
       if (m->reqs[r].kind == BND_REQ_REQUIRE && m->reqs[r].start == sc->reexport_starts[i]) { target = m->reqs[r].target_mod; break; }
     }
     if (target >= 0 && c->g->mods[target].is_cjs) bnd_cstar_cjs_names(c, set, (uint32_t)target, owner, via);
-    else bnd_cstar_add_dyn(c, (int32_t)owner, via, "it re-exports a module that is not a bundled CommonJS module");
+    else {
+      bnd_cstar_add_dyn(c, (int32_t)owner, via, "it re-exports a module that is not a bundled CommonJS module");
+      if (!c->hard_reason) {
+        c->hard_mod = (int32_t)owner;
+        c->hard_via = via;
+        c->hard_reason = "it re-exports a module that is not a bundled CommonJS module, whose names Node reads when it runs";
+      }
+    }
   }
   c->cjs_visiting[mid] = 0U;
 }
@@ -5055,6 +5067,7 @@ static bnd_cstar_set_t *bnd_cstar_names(bnd_cstar_ctx_t *c, uint32_t mid) {
     }
     /* A dynamic module reached through a re-exported CommonJS module is reported for that module. */
     for (uint32_t i = 0; i < c->dyn_count; i++) if (c->dyn_via[i] < 0) c->dyn_via[i] = (int32_t)mid;
+    if (c->hard_reason && c->hard_via < 0) c->hard_via = (int32_t)mid;
   }
   bnd_str_idx_map_free(&own);
   set->state = 2U;
@@ -9911,7 +9924,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
     }
     /* Reserve generated per-module / per-import / re-export runtime helper names (Sol R2 #6 + Sol R3 #5 + Sol R4 #4) */
-    uint32_t total_reexp_ns = 0;
     for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
       char rbuf[64];
       /* `__require_m`, `__lazy_ns_m` and `__ns_ext_m` take the module's runtime_name_id, chosen below. */
@@ -9933,7 +9945,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
       }
       for (uint32_t ei = 0; ei < rm->export_count && !reserve_oom; ei++) {
-        if (rm->exports[ei].decl_idx < 0) total_reexp_ns++;
         if (rm->exports[ei].needs_ns_check) {
           int rl = snprintf(rbuf, sizeof(rbuf), "__ext_chk_e%u_%u", mid, ei);
           if (rl > 0 && (size_t)rl < sizeof(rbuf)) {
@@ -9955,24 +9966,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
       }
     }
-    uint32_t total_reexp_lazy = 0;
-    for (uint32_t mid = 0; mid < g.mod_count; mid++) {
-      if (g.mods[mid].any_live) total_reexp_lazy += g.mods[mid].export_count;
-    }
-    for (uint32_t ri = 0; ri < total_reexp_ns && !reserve_oom; ri++) {
-      char rbuf[48];
-      int rl = snprintf(rbuf, sizeof(rbuf), "__reexp_ns_%u", ri);
-      if (rl > 0 && (size_t)rl < sizeof(rbuf)) {
-        if (!bnd_u64_set_add(&reserved, bnd_fnv1a((const uint8_t *)rbuf, (size_t)rl))) { reserve_oom = true; break; }
-      }
-    }
-    for (uint32_t ri = 0; ri < total_reexp_lazy && !reserve_oom; ri++) {
-      char rbuf[48];
-      int rl = snprintf(rbuf, sizeof(rbuf), "__reexp_lazy_%u", ri);
-      if (rl > 0 && (size_t)rl < sizeof(rbuf)) {
-        if (!bnd_u64_set_add(&reserved, bnd_fnv1a((const uint8_t *)rbuf, (size_t)rl))) { reserve_oom = true; break; }
-      }
-    }
+    /* (`__reexp_ns_m<id>_<n>`, `__reexp_lazy_m<id>_<n>` and `__cstar_m<id>_<n>` take the entry's `runtime_name_id`,
+     * which no identifier of any module starts, see `runtime_names_in_source`.) */
   }
   for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
     bnd_mod_t *m = &g.mods[mid];
@@ -10005,7 +10000,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
     /* Every helper that user code may sit between: CommonJS code is emitted as written, with `require()`
      * replaced by one of these, and ES module code reads imports through them. */
-    static const char *const prefixes[] = { "__import_m", "__load_m", "__get_ns_m", "__args_m", "__require_m", "__lazy_ns_m", "__ns_ext_m" };
+    static const char *const prefixes[] = { "__import_m", "__load_m", "__get_ns_m", "__args_m", "__require_m", "__lazy_ns_m", "__ns_ext_m",
+                                            "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m" };
     uint32_t id = mid;
     for (;;) {
       uint64_t hashes[sizeof(prefixes) / sizeof(prefixes[0])];
@@ -10492,8 +10488,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
   }
 
-  /* An esm entry lists its names in `export { ... }`: the names of a CommonJS module under `export *` must be known
-   * before it runs. Fail rather than emit a bundle without them. */
+  /* An esm entry lists its names in `export { ... }`: it lists the names Node detects in the source of a CommonJS module
+   * under `export *` (Node does not read the keys at run time either). Fail only where Node reads names the bundle
+   * cannot know before the module runs. */
   if (opts->format == TMT_BND_FMT_ESM) {
     for (uint32_t ci = 0; ci < cplan_count; ci++) {
       int32_t em = cplans[ci].entry_mod;
@@ -10505,12 +10502,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       bool fail = true;
       if (!cs_ok || cs.oom) {
         snprintf(err, sizeof(err), "Out of memory reading the names of CommonJS modules under export *");
-      } else if (cs.dyn_count > 0U) {
-        const bnd_mod_t *via = cs.dyn_via[0] >= 0 ? &g.mods[cs.dyn_via[0]] : &g.mods[em];
+      } else if (cs.hard_reason) {
+        const bnd_mod_t *via = cs.hard_via >= 0 ? &g.mods[cs.hard_via] : &g.mods[em];
         snprintf(err, sizeof(err),
                  "Module '%.500s' re-exports the names of CommonJS module '%.500s' with export *, but they cannot be determined "
                  "before it runs (%s), so the esm format cannot list them; use the cjs or iife format, or export the names one by one",
-                 via->path ? via->path : "<unknown>", g.mods[cs.dyn_mods[0]].path ? g.mods[cs.dyn_mods[0]].path : "<unknown>", cs.dyn_reason[0]);
+                 via->path ? via->path : "<unknown>", g.mods[cs.hard_mod].path ? g.mods[cs.hard_mod].path : "<unknown>", cs.hard_reason);
       } else {
         fail = false;
       }
@@ -12741,8 +12738,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             if (!direct_ext_ns && !direct_shared_ns && !direct_stub_ns) {
               char nsl[96];
               int nl = (!splitting && lazy_mods && lazy_mods[rmod])
-                ? snprintf(nsl, sizeof(nsl), "const __reexp_ns_%u = __lazy_ns_m%u;\n", reexp_ns_idx++, g.mods[rmod].runtime_name_id)
-                : snprintf(nsl, sizeof(nsl), "const __reexp_ns_%u = __get_ns_m%u();\n", reexp_ns_idx++, g.mods[rmod].runtime_name_id);
+                ? snprintf(nsl, sizeof(nsl), "const __reexp_ns_m%u_%u = __lazy_ns_m%u;\n", g.mods[cp->entry_mod].runtime_name_id, reexp_ns_idx++, g.mods[rmod].runtime_name_id)
+                : snprintf(nsl, sizeof(nsl), "const __reexp_ns_m%u_%u = __get_ns_m%u();\n", g.mods[cp->entry_mod].runtime_name_id, reexp_ns_idx++, g.mods[rmod].runtime_name_id);
               if (nl > 0 && (size_t)nl < sizeof(nsl)) tmt_min_buf_append(&buf, (const uint8_t *)nsl, (size_t)nl);
             }
           } else if (epairs[i].decl_idx >= 0 && !splitting && lazy_mods && lazy_mods[epairs[i].mod_id] &&
@@ -12756,7 +12753,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               }
             }
             char lbuf[96];
-            int ll = snprintf(lbuf, sizeof(lbuf), "const __reexp_lazy_%u = __lazy_ns_m%u[", reexp_lazy_idx++, g.mods[rmod].runtime_name_id);
+            int ll = snprintf(lbuf, sizeof(lbuf), "const __reexp_lazy_m%u_%u = __lazy_ns_m%u[", g.mods[cp->entry_mod].runtime_name_id, reexp_lazy_idx++, g.mods[rmod].runtime_name_id);
             if (ll > 0 && (size_t)ll < sizeof(lbuf)) tmt_min_buf_append(&buf, (const uint8_t *)lbuf, (size_t)ll);
             bnd_json_append_escaped(&buf, (const uint8_t *)prop_name, strlen(prop_name));
             buf_cstr(&buf, "];\n");
@@ -12806,13 +12803,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             bool direct_stub_ns = (splitting && !direct_ext_ns && g.mods[rmod].is_cjs && stub_ns_imported && stub_ns_imported[rmod]);
             if (direct_ext_ns) snprintf(ns_cn, sizeof(ns_cn), "__ns_ext_m%u", g.mods[rmod].runtime_name_id);
             else if (direct_shared_ns || direct_stub_ns) snprintf(ns_cn, sizeof(ns_cn), "__ns_exp_m%d", rmod);
-            else snprintf(ns_cn, sizeof(ns_cn), "__reexp_ns_%u", reexp_ns_idx++);
+            else snprintf(ns_cn, sizeof(ns_cn), "__reexp_ns_m%u_%u", g.mods[cp->entry_mod].runtime_name_id, reexp_ns_idx++);
             cn = ns_cn;
           } else if (epairs[i].decl_idx >= 0) {
             int32_t rmod = epairs[i].mod_id;
             if (!splitting && lazy_mods && lazy_mods[rmod] &&
                 !g.mods[rmod].decls[epairs[i].decl_idx].hoist_to_chunk_top) {
-              snprintf(ns_cn, sizeof(ns_cn), "__reexp_lazy_%u", reexp_lazy_idx++);
+              snprintf(ns_cn, sizeof(ns_cn), "__reexp_lazy_m%u_%u", g.mods[cp->entry_mod].runtime_name_id, reexp_lazy_idx++);
               cn = ns_cn;
             } else if (g.mods[rmod].decls[epairs[i].decl_idx].ext_multi_star ||
                        g.mods[rmod].decls[epairs[i].decl_idx].from_ns_prop) {
