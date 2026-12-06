@@ -8130,6 +8130,20 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     processed = batch_end;
   }
 
+  /* A file with neither module syntax nor CommonJS names (a plain script) runs in Node as a CommonJS module:
+   * sloppy, with its own scope and `this`. Beside ES module code, which a cjs or iife bundle runs in a strict
+   * function, bundle it as CommonJS so that it keeps that mode. (An esm bundle is strict as a whole.) */
+  if (opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE) {
+    bool has_esm_code = false;
+    for (uint32_t mid = 0; mid < g.mod_count && !has_esm_code; mid++) {
+      has_esm_code = !g.mods[mid].is_cjs && !g.mods[mid].is_json && bnd_mod_is_known_esm(&g.mods[mid]);
+    }
+    for (uint32_t mid = 0; has_esm_code && mid < g.mod_count; mid++) {
+      bnd_mod_t *pm = &g.mods[mid];
+      if (!pm->is_cjs && !pm->is_json && !bnd_mod_is_known_esm(pm)) pm->is_cjs = true;
+    }
+  }
+
   /* Materialize synthetic declarations for named re-exports from internal CommonJS modules
    * (e.g. `export { default as val } from './x.cjs'`) so split/non-split entries expose them. */
   for (uint32_t mid = 0; mid < g.mod_count; mid++) {

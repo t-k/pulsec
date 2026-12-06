@@ -320,3 +320,18 @@ test('B4, B5, B8 (already fixed): import() in a CommonJS default, the blamed mod
     }
   }
 }));
+
+test('B6: a plain script beside ES module code stays sloppy in cjs and iife output, as Node runs it', withTmp('pulsec-pre-b6-', async (tmp) => {
+  // Neither module syntax nor CommonJS names: Node runs such a `.js` file as CommonJS.
+  const probe = (tag) => `globalThis.__s${tag} = [(function () { return this === undefined ? "strict" : "sloppy"; })(), (function (a) { arguments[0] = 2; return a; })(1), (function () { try { undeclared_b6 = 1; delete globalThis.undeclared_b6; return "sloppy"; } catch (e) { return "strict"; } })(), typeof this, (function () { var o = { w: 1 }; with (o) return w; })()];\nvar shared = "${tag}";\n`;
+  writeFiles(tmp, {
+    'p1.js': probe(1),
+    'p2.js': probe(2),
+    'dep.mjs': 'export const v = 5;\nexport const strict = (function () { return this === undefined; })();\n',
+    'side.mjs': 'import "./p1.js";\nimport "./p2.js";\nexport const k = 1;\nconst shared = "esm";\nglobalThis.__r = [globalThis.__s1, globalThis.__s2, shared, (function () { return this === undefined; })()];\n',
+    'lazy.mjs': 'import { v } from "./dep.mjs";\nglobalThis.__r = import("./p1.js").then(() => [globalThis.__s1, v]);\n',
+    'plain-entry.js': `const d = require("./dep.mjs");\n${probe(3)}globalThis.__r = [globalThis.__s3, d.v, d.strict];\n`,
+  });
+  await assertSameAsNode(tmp, ['side.mjs', 'lazy.mjs', 'plain-entry.js'], { formats: ['cjs', 'iife'] });
+  for (const k of ['__s1', '__s2', '__s3']) delete globalThis[k];
+}));
