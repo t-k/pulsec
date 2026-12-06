@@ -610,10 +610,39 @@ function renderModuleName(name) {
   return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name) ? name : JSON.stringify(name);
 }
 
+// Comments are trivia anywhere in a specifier list, so each one becomes a space. A quoted name is
+// copied as written: `"a/*b"` stays a name. An unclosed comment leaves the list unreadable.
+function blankComments(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) return text;
+      out += ' ';
+      i = end + 2;
+    } else if (c === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+      out += ' ';
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
 function namedSpecifiers(body, isType, from, to, diagnostics, file) {
   const item = new RegExp(String.raw`\s*(?:(type)\s+)?(${MODULE_NAME})(?:\s+as\s+(${MODULE_NAME}))?\s*(?:,|$)`, 'uy');
   const items = [];
-  const text = body.trim();
+  const text = blankComments(body).trim();
   while (item.lastIndex < text.length) {
     const match = item.exec(text);
     if (!match) {

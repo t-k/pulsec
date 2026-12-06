@@ -524,3 +524,21 @@ test('escaped declaration names take part in collision checks', () => {
     assert.equal(result.code, 'export interface D\\u0061te { tag: string }\n', api);
   }
 });
+
+test('comments anywhere in a named import or export list are ignored', () => {
+  const two = 'export interface A { a: 1 }\nexport interface B { b: 2 }\n';
+  const useAB = 'import type { A, B } from "./bundle"; const a: A = { a: 1 }; const b: B = { b: 2 };';
+  checkBundleCases({
+    trailing: { files: { 'a.ts': two, 'index.ts': 'export { A, /* keep */ } from "./a";\nexport type { B } from "./a";\n' }, consumer: useAB },
+    middle: { files: { 'a.ts': two, 'index.ts': 'export { A /* keep */, B } from "./a";\n' }, consumer: useAB },
+    leading: { files: { 'a.ts': two, 'index.ts': 'export { /* c */ A, B } from "./a";\n' }, consumer: useAB },
+    line: { files: { 'a.ts': two, 'index.ts': 'export {\n  A, // first\n  B, // second\n} from "./a";\n' }, consumer: useAB },
+    local: { files: { 'a.ts': two, 'index.ts': 'import { A /* imp */, B, /* t */ } from "./a";\nexport { A /* loc */, B, };\n' }, consumer: useAB },
+    asComment: { files: { 'a.ts': two, 'index.ts': 'export { A as /* x */ C, B } from "./a";\n' }, consumer: 'import type { C, B } from "./bundle"; const a: C = { a: 1 }; const b: B = { b: 2 };' },
+    quoted: { files: { 'a.ts': two, 'index.ts': 'export { A as "x/*y", B as "p//q" /* z */ } from "./a";\n' }, consumer: 'import type { "x/*y" as X, "p//q" as Y } from "./bundle"; const a: X = { a: 1 }; const b: Y = { b: 2 };' },
+  });
+  for (const [api, bundle] of dtsBundlers) {
+    const result = bundle({ entry: '/v/index.ts', files: { '/v/a.ts': two, '/v/index.ts': 'export { A /* open } from "./a";\n' } });
+    assert.equal(result.code, null, api);
+  }
+});
