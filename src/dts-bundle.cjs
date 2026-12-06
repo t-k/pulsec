@@ -1838,45 +1838,88 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     return false;
   };
-  const findDirectExternalReExport = (f, name) => {
-    let valueTarget = null;
-    let seenType = false;
-    const visited = new Map();
-    const walk = (cur, curName, inheritedType) => {
-      const key = `${cur}\0${curName}`;
-      const prev = visited.get(key);
-      if (prev === true || (prev === false && inheritedType)) return;
-      visited.set(key, !inheritedType);
-      const mod = modules.get(cur);
-      if (!mod) return;
-      for (const ext of mod.externalReExports) {
-        if (ext.kind === 'named') {
-          for (const it of ext.items) {
-            if (it.exported !== curName) continue;
-            if (inheritedType || ext.isType || it.isType) seenType = true;
-            else if (!valueTarget) valueTarget = { kind: 'named', spec: ext.spec, imported: it.imported };
+  const resolveDirectExternalNamed = (targetFile, exportedName, seen = new Set()) => {
+    if (seen.has(targetFile)) return null;
+    seen.add(targetFile);
+    const mod = modules.get(targetFile);
+    if (!mod) return null;
+    for (const extRec of mod.externalReExports) {
+      if (extRec.kind === 'named') {
+        const hit = extRec.items.find(it => it.exported === exportedName);
+        if (hit) return { kind: 'named', spec: extRec.spec, imported: hit.imported, isType: !!(extRec.isType || hit.isType) };
+      } else if (extRec.kind === 'ns' && extRec.alias === exportedName) {
+        return { kind: 'ns', spec: extRec.spec, isType: !!extRec.isType };
+      }
+    }
+    for (const subRe of mod.reExports) {
+      if (subRe.kind === 'named') {
+        const hit = subRe.items.find(it => it.exported === exportedName);
+        if (hit) {
+          const found = resolveDirectExternalNamed(subRe.target, hit.imported, seen);
+          if (found) return { ...found, isType: !!(found.isType || subRe.isType || hit.isType) };
+        }
+      } else if (subRe.kind === 'star' && exportedName !== 'default') {
+        const found = resolveDirectExternalNamed(subRe.target, exportedName, seen);
+        if (found) return { ...found, isType: !!(found.isType || subRe.isType) };
+      }
+    }
+    return null;
+  };
+  const collectDirectStarExtForName = (entryFile, name) => {
+    const namedBySpec = new Map();
+    const nsBySpec = new Map();
+    const addNamed = (spec, imported, isType) => {
+      const prev = namedBySpec.get(spec);
+      if (!prev) namedBySpec.set(spec, { kind: 'named', spec, imported, isType: !!isType });
+      else if (!isType) prev.isType = false;
+    };
+    const addNs = (spec, isType) => {
+      const prev = nsBySpec.get(spec);
+      if (!prev) nsBySpec.set(spec, { kind: 'ns', spec, isType: !!isType });
+      else if (!isType) prev.isType = false;
+    };
+    const walkStar = (targetFile, inheritedTypeOnly, seen) => {
+      const visitKey = `${targetFile}\x00${inheritedTypeOnly ? 1 : 0}`;
+      if (seen.has(visitKey)) return;
+      seen.add(visitKey);
+      const subMod = modules.get(targetFile);
+      if (!subMod) return;
+      for (const extRec of subMod.externalReExports) {
+        const typeFlag = !!(extRec.isType || inheritedTypeOnly);
+        if (extRec.kind === 'ns') {
+          if (extRec.alias === name) addNs(extRec.spec, typeFlag);
+        } else if (extRec.kind === 'named') {
+          for (const it of extRec.items) {
+            if (it.exported === name) addNamed(extRec.spec, it.imported, typeFlag || it.isType);
           }
-        } else if (ext.kind === 'ns' && ext.alias === curName) {
-          if (inheritedType || ext.isType) seenType = true;
-          else if (!valueTarget) valueTarget = { kind: 'ns', spec: ext.spec };
         }
       }
-      if (valueTarget) return;
-      for (const re of mod.reExports) {
-        if (re.kind === 'named') {
-          for (const it of re.items) {
-            if (it.exported !== curName) continue;
-            walk(re.target, it.imported, inheritedType || re.isType || it.isType);
+      for (const subRe of subMod.reExports) {
+        if (subRe.kind === 'star') {
+          walkStar(subRe.target, inheritedTypeOnly || subRe.isType, seen);
+        } else if (subRe.kind === 'named') {
+          for (const it of subRe.items) {
+            if (it.exported !== name) continue;
+            if (resolveExportTarget(subRe.target, it.imported)) continue;
+            const extTarget = resolveDirectExternalNamed(subRe.target, it.imported);
+            if (extTarget) {
+              const forceType = !!(inheritedTypeOnly || subRe.isType || it.isType || extTarget.isType);
+              if (extTarget.kind === 'ns') addNs(extTarget.spec, forceType);
+              else addNamed(extTarget.spec, extTarget.imported, forceType);
+            }
           }
-        } else if (re.kind === 'star' && curName !== 'default') {
-          walk(re.target, curName, inheritedType || re.isType);
         }
-        if (valueTarget) return;
       }
     };
-    walk(f, name, false);
-    if (valueTarget) return { kind: 'value', target: valueTarget };
-    return { kind: seenType ? 'type' : 'none', target: null };
+    const mod = modules.get(entryFile);
+    if (mod) {
+      for (const re of mod.reExports) {
+        if (re.kind === 'star') {
+          walkStar(re.target, re.isType, new Set([`${entryFile}\x000`, `${entryFile}\x001`]));
+        }
+      }
+    }
+    return [...nsBySpec.values(), ...namedBySpec.values()];
   };
   const setSingleExtReExport = (name, ext, typeOnly) => {
     entryPublicExports.delete(name);
@@ -1905,17 +1948,26 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
-    } else if (r.typeOnly && hasUnshadowedExtValueStar(entry, name)) {
-      const direct = findDirectExternalReExport(entry, name);
-      if (direct.kind === 'value') {
-        const target = r.viaLocalExport && r.ext.spec !== direct.target.spec ? direct.target : r.ext;
-        setSingleExtReExport(name, target, false);
-      } else if (direct.kind === 'none' && r.viaLocalExport) {
-        entryPublicExports.delete(name);
-        for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
-        for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+    } else if (hasUnshadowedExtValueStar(entry, name)) {
+      const records = collectDirectStarExtForName(entry, name);
+      if (records.length === 0) {
+        if (r.viaLocalExport) {
+          entryPublicExports.delete(name);
+          for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+          for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+        } else {
+          setSingleExtReExport(name, r.ext, r.typeOnly);
+        }
+      } else if (records.length === 1) {
+        setSingleExtReExport(name, records[0], records[0].isType);
       } else {
-        setSingleExtReExport(name, r.ext, r.typeOnly);
+        const valueRec = records.find(rec => !rec.isType);
+        if (valueRec) {
+          const match = !r.viaLocalExport && records.find(rec => !rec.isType && rec.kind === (r.ext.kind === 'ns' ? 'ns' : 'named') && rec.spec === r.ext.spec);
+          setSingleExtReExport(name, match || valueRec, false);
+        } else {
+          setSingleExtReExport(name, r.ext, r.typeOnly);
+        }
       }
     } else {
       setSingleExtReExport(name, r.ext, r.typeOnly);
