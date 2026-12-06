@@ -1369,6 +1369,11 @@ test('entries that share a module each hold it when splitting is off', withTmp('
   const names = (splitting) => bundle({ entries: ['/v/a/index.mjs', '/v/b/index.mjs'], files: { '/v/a/index.mjs': 'export const a = 1;', '/v/b/index.mjs': 'export const b = 2;' }, format: 'esm', splitting })
     .chunks.map((c) => c.fileName);
   assert.deepEqual(names(false), names(true));
+  // A renamed chunk and its source map agree on the name.
+  for (const splitting of [false, true]) {
+    const res = bundle({ entries: ['/v/a/e.mjs', '/v/b/e.mjs'], files: { '/v/a/e.mjs': 'export const x = 1;', '/v/b/e.mjs': 'export const y = 2;' }, format: 'esm', splitting, sourcemap: true });
+    assert.deepEqual(res.chunks.map((c) => [c.fileName, JSON.parse(c.map).file]), [['e.js', 'e.js'], ['e-1.js', 'e-1.js']], `splitting=${splitting}`);
+  }
 }));
 
 test('a name that the source of a CommonJS module shows reads as undefined when the object lacks it', withTmp('pulsec-sol7-shown-', async (tmp) => {
@@ -1379,4 +1384,35 @@ test('a name that the source of a CommonJS module shows reads as undefined when 
   const file = path.join(tmp, 'missing-out.mjs');
   fs.writeFileSync(file, bundle({ entry: path.join(tmp, 'missing.mjs'), format: 'esm' }).code);
   await assert.rejects(import(file), /does not provide an export named 'zz'/);
+}));
+
+// The eighth Sol review.
+test('a split named import reads the values a CommonJS module had when it finished loading', withTmp('pulsec-sol8-split-', async (tmp) => {
+  const load = async (files, tag) => {
+    writeFiles(tmp, files);
+    const all = [];
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `out-${tag}-${minify}`);
+      fs.mkdirSync(out);
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      const entries = Object.keys(files).filter((f) => f === 'e.mjs' || f === 'other.mjs');
+      const res = bundle({ entries: entries.map((f) => path.join(tmp, f)), format: 'esm', splitting: true, minify });
+      for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      const seen = [];
+      for (const f of entries) {
+        const ns = await import(path.join(out, f.replace(/\.mjs$/, '.js')));
+        seen.push(Object.fromEntries(Object.keys(ns).map((k) => [k, String(ns[k])])));
+      }
+      all.push(seen);
+    }
+    return all;
+  };
+  // A getter of a name that nothing reads may throw: its error stays inside, as in Node.
+  assert.deepEqual(await load({ 'e.mjs': 'import { y } from "./c.cjs";\nexport const value = y;\n',
+    'c.cjs': 'exports.y = 2;\nif (false) exports.x = 1;\nObject.defineProperty(exports, "x", { enumerable: true, get() { throw Error("read x"); } });\n' }, 'getter'),
+  [[{ value: '2' }], [{ value: '2' }]]);
+  const base = { 'e.mjs': 'import c from "./c.cjs";\nc.x = 3;\n', 'a.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'exports.x = 1;\n' };
+  assert.deepEqual(await load({ ...base, 'other.mjs': 'import { x } from "./a.mjs";\nexport const value = x;\n' }, 'named'), [[{}, { value: '1' }], [{}, { value: '1' }]]);
+  // A name that the object lacked when the module finished loading does not take a later value.
+  assert.deepEqual(await load({ ...base, 'other.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'if (false) exports.x = 1;\n' }, 'absent'), [[{}, { x: 'undefined' }], [{}, { x: 'undefined' }]]);
 }));

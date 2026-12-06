@@ -4385,8 +4385,9 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         } else if (prev_tok_idx != UINT32_MAX && is_punct_ch(src, &toks[prev_tok_idx], '}') &&
                    !(toks[prev_tok_idx].flags & MTF_OBJ_BRACE) && prev_code_last_ch == '}' &&
                    (first_ch == '(' || first_ch == '[' || first_ch == '+' || first_ch == '-' ||
-                    first_ch == '`' || first_ch == '/')) {
-          /* `x = () => { ... }\n (f)()`: the block body of an arrow function cannot be called, indexed,
+                    first_ch == '`' || first_ch == '/' || first_ch == '*')) {
+          /* `x = () => { ... }\n *m() {}` in a class body: the generator method starts a new element.
+           * `x = () => { ... }\n (f)()`: the block body of an arrow function cannot be called, indexed,
            * tagged or used as an operand, so the line break ends the statement. This pass does not know
            * which `}` close an arrow body; keeping the source's line break after any `}` that is not an
            * object literal's is right for all of them (a function expression's `}` is still followed by

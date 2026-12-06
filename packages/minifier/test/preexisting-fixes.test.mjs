@@ -201,6 +201,10 @@ test('a method on the line after a field named by a keyword is a method', async 
       'class C{foo\nasync m(){const x=2;return await /x/.test("x")}} return (new C).m()',
       'class C{static\nasync m(){const x=2;return await /x/.test("x")}} return C.m()',
       'class C{static yield\nstatic *m(){const x=2;yield /x/.test("x")}} return C.m().next().value',
+      // The line break between a field that holds an arrow function and a generator method stays.
+      'class C{x=()=>{}\n*m(){yield 1}} return (new C).m().next().value',
+      'class C{static x=()=>{}\nstatic *m(){yield 1}\n*["k"](){yield 2}} return String([C.m().next().value, (new C).k().next().value])',
+      'let f=function(){return 6}\n* 2; return f',
     ]) await compare(body, module);
   }
 });

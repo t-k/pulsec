@@ -672,6 +672,12 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { x } from "./bundle"; const y: 1 = x;', ambient: lib },
     externalImportExportedLocallyAtEntry: { files: { 'b.ts': 'import { x as t } from "lib";\nexport { t as w };\n', 'index.ts': 'export { w as x } from "./b";\n' },
       consumer: 'import { x } from "./bundle"; const y: 1 = x;', ambient: lib },
+    mergedInterfaceAndConst: { files: { 'a.ts': 'export interface A { x: number }\nexport const A = 3;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const t: ns.A = { x: 0 }; const v: 3 = ns.A;' },
+    explicitExternalOverStarAtEntry: { files: { 'b.ts': 'export * from "./c";\nexport { x } from "lib";\n', 'c.ts': 'export const x = 2;\n', 'index.ts': 'export { x } from "./b";\n' },
+      consumer: 'import { x } from "./bundle"; const v: 1 = x;', ambient: lib },
+    internalNamespaceImportExportedLocally: { files: { 'a.ts': 'import * as n from "./b";\nexport { n as b };\n', 'b.ts': 'export const t = 1;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const v: 1 = ns.b.t;' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

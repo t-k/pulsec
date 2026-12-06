@@ -1362,9 +1362,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
 
     if (symbolGlobalName.has(visitKey)) {
-      const decl = mod.decls.find(d => d.name === exportName);
-      if (decl && decl.exported) {
-        return { globalName: symbolGlobalName.get(visitKey), typeOnly: decl.kind === 'type' || decl.kind === 'interface' };
+      // Merged declarations (`interface A` and `const A`): a value when any of them is one.
+      const decls = mod.decls.filter(d => d.name === exportName && d.exported);
+      if (decls.length > 0) {
+        return { globalName: symbolGlobalName.get(visitKey), typeOnly: decls.every(d => d.kind === 'type' || d.kind === 'interface') };
       }
     }
 
@@ -1491,6 +1492,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (it) return withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType);
         } else if (imp.kind === 'default' && imp.local === le.local) {
           return withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType);
+        } else if (imp.kind === 'ns' && imp.local === le.local) {
+          // `import * as n from "./b"; export { n as b };`
+          return { internal: internalNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
         }
       }
       return internalAt(f, name);
@@ -1695,12 +1699,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   for (const re of entryMod.reExports) {
     if (re.kind === 'named') {
       for (const it of re.items) {
-        const t = resolveExportTarget(re.target, it.imported);
+        const extTarget = resolveExternalNamedExport(re.target, it.imported);
+        const t = extTarget ? null : resolveExportTarget(re.target, it.imported);
         if (t) {
           entryPublicExports.set(it.exported, { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType });
           continue;
         }
-        const extTarget = resolveExternalNamedExport(re.target, it.imported);
         if (extTarget) {
           const forceType = extTarget.isType || re.isType || it.isType;
           if (extTarget.kind === 'ns') {

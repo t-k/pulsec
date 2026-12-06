@@ -7354,8 +7354,9 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     const char *ftr = "\n});\n";
     tmt_min_buf_append(&m->emitted, (const uint8_t *)ftr, strlen(ftr));
     if (m->cjs_names_live && (g->opts->flags & TMT_BND_OPT_SPLITTING) != 0) {
-      /* Any chunk may be the first to load the module: its names are read right then, before the chunk that
-       * shows them runs. */
+      /* Any chunk may be the first to load the module, and another may change the object before the chunk that
+       * reads its names runs. The values of the names that the source shows are kept when the module finishes
+       * loading (`.v`, and `.a` for a name the object lacks then), as Node does; `__toESM` reads them. */
       bnd_cjs_names_t names;
       memset(&names, 0, sizeof(names));
       bnd_scan_cjs_export_names(m, &names);
@@ -8522,8 +8523,8 @@ static const char ESM_LAZY_EVAL_HELPER[] =
  * ------------------------------------------------------------------------- */
 
 static const char *COMMONJS_HELPER =
-  "var __commonJS = (cb) => { var mod, dSet = 0, dVal, fn = () => { if (!mod) { mod = { exports: {}, loaded: false }; try { cb.call(mod.exports, mod.exports, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } if (fn.n && mod.exports != null) { fn.v = Object.create(null); for (var k of fn.n) if (Object.prototype.hasOwnProperty.call(mod.exports, k)) fn.v[k] = mod.exports[k]; } } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => fn.s || (fn.s = __toESM(fn(), fn.d)); return fn; };\n"
-  "var __toESM = (mod, gd) => { var res = Object.create(null), dSet = 0, dVal; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default') { var d = Object.getOwnPropertyDescriptor(mod, k); if (d) Object.defineProperty(res, k, 'value' in d ? ((v) => ({ get: () => { var d2, ok = 1; try { d2 = Object.getOwnPropertyDescriptor(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && 'value' in d2 && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: d.enumerable }))(d.value) : { get: () => mod[k], enumerable: d.enumerable }); } } Object.defineProperty(res, 'default', { get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
+  "var __commonJS = (cb) => { var mod, dSet = 0, dVal, fn = () => { if (!mod) { mod = { exports: {}, loaded: false }; try { cb.call(mod.exports, mod.exports, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } if (fn.n && mod.exports != null) { fn.v = Object.create(null); fn.a = Object.create(null); for (var k of fn.n) { if (Object.prototype.hasOwnProperty.call(mod.exports, k)) { try { fn.v[k] = mod.exports[k]; } catch (_) { fn.v[k] = void 0; } } else fn.a[k] = 1; } } } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => fn.s || (fn.s = __toESM(fn(), fn.d, fn.v, fn.a)); return fn; };\n"
+  "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && k in sa)) { var d = Object.getOwnPropertyDescriptor(mod, k); if (d) Object.defineProperty(res, k, 'value' in d ? ((v) => ({ get: () => { var d2, ok = 1; try { d2 = Object.getOwnPropertyDescriptor(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && 'value' in d2 && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: d.enumerable }))(sv && k in sv ? sv[k] : d.value) : { get: () => mod[k], enumerable: d.enumerable }); } } Object.defineProperty(res, 'default', { get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
 static bool bnd_is_simple_ident(const char *s) {
   if (!s || !s[0]) return false;
@@ -13138,23 +13139,6 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           }
           cll = snprintf(cl, sizeof(cl), "const __cstar_m%u_%u = ", g.mods[cp->entry_mod].runtime_name_id, x++);
           if (cll > 0 && (size_t)cll < sizeof(cl)) tmt_min_buf_append(&buf, (const uint8_t *)cl, (size_t)cll);
-          if (splitting) {
-            /* Another chunk may have loaded the module earlier: the values it had when it finished loading were
-             * kept then (`.v`), for the names that its source shows. */
-            buf_cstr(&buf, "(");
-            buf_cstr(&buf, cstar_req);
-            buf_cstr(&buf, "(), ");
-            buf_cstr(&buf, cstar_req);
-            buf_cstr(&buf, ".v && ");
-            bnd_json_append_escaped(&buf, (const uint8_t *)cstar_set->ents[i].prop, strlen(cstar_set->ents[i].prop));
-            buf_cstr(&buf, " in ");
-            buf_cstr(&buf, cstar_req);
-            buf_cstr(&buf, ".v) ? ");
-            buf_cstr(&buf, cstar_req);
-            buf_cstr(&buf, ".v[");
-            bnd_json_append_escaped(&buf, (const uint8_t *)cstar_set->ents[i].prop, strlen(cstar_set->ents[i].prop));
-            buf_cstr(&buf, "] : ");
-          }
           buf_cstr(&buf, cstar_req);
           buf_cstr(&buf, ".m()[");
           bnd_json_append_escaped(&buf, (const uint8_t *)cstar_set->ents[i].prop, strlen(cstar_set->ents[i].prop));

@@ -82,6 +82,24 @@ function buildNativeConfig(options = {}) {
   return cfg;
 }
 
+// The source map names the file it describes, and the code may name its map.
+function renameChunk(chunk, fileName) {
+  const renamed = { ...chunk, fileName };
+  if (typeof chunk.map === 'string') {
+    const map = JSON.parse(chunk.map);
+    if (map.file === chunk.fileName) {
+      map.file = fileName;
+      renamed.map = JSON.stringify(map);
+    }
+  }
+  const url = `//# sourceMappingURL=${chunk.fileName}.map`;
+  if (typeof chunk.code === 'string' && chunk.code.trimEnd().endsWith(url)) {
+    const at = chunk.code.lastIndexOf(url);
+    renamed.code = `${chunk.code.slice(0, at)}//# sourceMappingURL=${fileName}.map${chunk.code.slice(at + url.length)}`;
+  }
+  return renamed;
+}
+
 // Without splitting no chunk can import another, so each entry gets a bundle of its own that holds every module it
 // reaches. A module that two entries share is in both, and runs once in each.
 function bundleEachEntry(cfg) {
@@ -94,7 +112,7 @@ function bundleEachEntry(cfg) {
       let fileName = chunk.fileName;
       for (let n = 1; taken.has(fileName); n++) fileName = chunk.fileName.replace(/(\.[^.]*)?$/, `-${n}$1`);
       taken.add(fileName);
-      merged.chunks.push(fileName === chunk.fileName ? chunk : { ...chunk, fileName });
+      merged.chunks.push(fileName === chunk.fileName ? chunk : renameChunk(chunk, fileName));
     }
     merged.totalModules += res.totalModules;
     merged.liveModules += res.liveModules;

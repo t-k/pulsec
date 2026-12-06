@@ -1492,12 +1492,15 @@ test('converting an object literal is never pure, however its keys are written',
     'export const n = +{ valueOf /* note */ () { return 2; } };', 'export const n = +{ "valueOf": function () { return 2; } };',
     'function valueOf() { return 2; }\nexport const n = +{ valueOf };', 'function valueOf() { return 2; }\nexport const n = ({ valueOf }) == 1;',
     'function valueOf() { return 2; }\nexport const n = 1 - (({ valueOf }));', 'function toString() { return "a"; }\nexport const n = `${{ toString }}`;',
-    'function valueOf() { return 2; }\nexport const n = { valueOf } /* c */ * 2;']) {
+    'function valueOf() { return 2; }\nexport const n = { valueOf } /* c */ * 2;',
+    // The operator reaches the literal through a comment or another expression.
+    'export const n = +( // note\n  { \\u0076alueOf() { return 2; } }\n);', 'export const n = +(0, { \\u0076alueOf() { return 2; } });',
+    'export const n = +(null ?? { \\u0076alueOf() { return 2; } });', 'function valueOf() { return 2; }\nexport const n = (1 ? { valueOf } : 0) * 2;']) {
     assert.notEqual(status(source), 'pure', source);
   }
   // A literal that no operator touches is only built.
   for (const source of ['export const o = { a: 1, b: [{ c: 2 }] };', 'export const p = 1 + 2, o = { a: -1, b: 1e-5 };', 'export const f = () => ({ a: 1 + 2 });',
-    'export const o = { a: 1, f() { return 1 + 2; } };']) {
+    'export const o = { a: 1, f() { return 1 + 2; } };', 'export const o = { a: [1 + 2] }, n = 1 + 2;', 'export const f = () => { const o = { a: 1 }; return 1 + 2; };']) {
     assert.equal(status(source), 'pure', source);
   }
 });

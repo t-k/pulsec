@@ -452,6 +452,8 @@ typedef struct {
   bool has_top_import;
   bool in_type_stmt;
   bool in_export_var;
+  uint32_t init_coerce_depth;  /* least brace depth of a converting operator in this initializer (UINT32_MAX: none) */
+  uint32_t init_object_depth;  /* greatest brace depth at which an object literal opened in it (UINT32_MAX: none) */
   bool decl_destructures;      /* the declarator being read binds a pattern (`{ a }`, `[a]`), seen before its type */
   bool in_top_var;
   bool in_default_expr;             /* scanning the expression of `export default <expression>` */
@@ -593,6 +595,8 @@ static inline void an_end_init(an_ctx_t *c) {
   c->cjs_value_init = false;
   c->init_phase = AN_INIT_PATTERN;
   c->decl_destructures = false;
+  c->init_coerce_depth = UINT32_MAX;
+  c->init_object_depth = UINT32_MAX;
   an_reset_deferred(c);
 }
 
@@ -3750,6 +3754,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint64_t bit = (uint64_t)1 << (ctx.brace_depth & 63U);
         if (in_expr) ctx.brace_in_expr[ctx.brace_depth >> 6] |= bit;
         else ctx.brace_in_expr[ctx.brace_depth >> 6] &= ~bit;
+        if (in_expr && !expr_body && an_in_evaluated_init(&ctx)) {
+          /* An operator of the same initializer that is not inside this literal may reach it through other
+           * expressions (`+(0, { valueOf })`, `+(null ?? { valueOf })`, a comment in between). */
+          uint32_t at = ctx.brace_depth - 1U;
+          if (ctx.init_object_depth == UINT32_MAX || at > ctx.init_object_depth) ctx.init_object_depth = at;
+          if (ctx.init_coerce_depth <= ctx.init_object_depth) ctx.has_unknown_effect = true;
+        }
         if (in_expr && an_in_evaluated_init(&ctx) && an_coercing_operator_before(src, ctx.pos)) {
           /* `+{ valueOf() { ... } }`, `${{ toString: f }}`: converting an object literal to a primitive calls
            * what it defines, however the key is spelled. */
@@ -3909,6 +3920,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          * nothing is declared after a `,` there. */
         if (!ctx.in_default_expr) ctx.init_phase = AN_INIT_PATTERN;
         ctx.decl_destructures = false;
+        ctx.init_coerce_depth = UINT32_MAX;
+        ctx.init_object_depth = UINT32_MAX;
         if (ctx.in_export_var) {
           an_skip_ws_and_comments(&ctx);
           uint32_t pattern_start = ctx.pos;
@@ -4687,6 +4700,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b >= 0x80U) ctx.non_ascii = true;
+    if (an_in_evaluated_init(&ctx) &&
+        (b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '<' || b == '&' || b == '|' || b == '^' || b == '~' ||
+         (b == '>' && !(ctx.pos > 0U && src[ctx.pos - 1U] == '=')) ||
+         ((b == '=' || b == '!') && ctx.pos + 1U < len && src[ctx.pos + 1U] == '='))) {
+      if (ctx.brace_depth < ctx.init_coerce_depth) ctx.init_coerce_depth = ctx.brace_depth;
+      if (ctx.init_object_depth != UINT32_MAX && ctx.init_coerce_depth <= ctx.init_object_depth) ctx.has_unknown_effect = true;
+    }
     ctx.pos++;
     ctx.prev_tok = PREV_OTHER;
   }
