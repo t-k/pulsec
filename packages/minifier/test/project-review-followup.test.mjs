@@ -789,3 +789,25 @@ test('yield before a line break in a braceless body of a generator ends the stat
     }
   }
 });
+
+test('round 5: method keys preserve the enclosing async or generator context', async () => {
+  for (const [key, access] of [
+    ['if', 'if'], ['for', 'for'], ['while', 'while'], ['switch', 'switch'], ['catch', 'catch'],
+    ['with', 'with'], ['function', 'function'], ['["if"]', 'if'], ['"for"', 'for'],
+  ]) {
+    for (const container of ['instance', 'static', 'object']) {
+      const receiver = container === 'instance' ? '(new A())' : 'A';
+      for (const kind of ['async', '*', 'async *']) {
+        const loop = 'let value=9;const seen=[];for(let value=0;value<1;value++) ';
+        const keyword = kind.includes('*') ? 'yield\n(seen.push(value))' : 'await\nseen.push(value)';
+        const method = (container === 'static' ? 'static ' : '') + kind + ' ' + key + '(){' + loop + keyword + ';return seen}';
+        const decl = container === 'object' ? 'const A={' + method + '};' : 'class A{' + method + '}';
+        const call = receiver + '.' + access + '()';
+        const run = kind.includes('*') ? 'const it=' + call + ';return (async()=>{await it.next();return (await it.next()).value})()' : 'return ' + call;
+        await sameAsyncResult(decl + run);
+      }
+    }
+    await sameAsyncResult('async function outer(){class A{v=1' + (key.startsWith('[') ? ';' : '') + '\n' + key + '(await){let value=9;const seen=[];for(let value=0;value<1;value++)await\n seen.push(value);return seen}}return new A().' + access + '(3)}return outer()');
+    sameResult('const o={get ' + key + '(){return 3},set ' + key + '(v){this.v=v}};o.' + access + '=4;return [o.v,o.' + access + ']');
+  }
+});
