@@ -1608,3 +1608,46 @@ test('splitting evaluates a module.exports getter only once on initial load', wi
     }
   }
 }));
+
+test('splitting handles named getters that replace module.exports without triggering stale Proxy ownKeys or changing default', withTmp('pulsec-sol27-replace-mod-exports-', async (tmp) => {
+  // M1: named getter replaces module.exports, old Proxy throws on ownKeys after read (single chunk & shared chunk).
+  writeFiles(tmp, {
+    'data1.cjs': 'exports.x = 1;\nlet read = false;\nObject.defineProperty(exports, "x", { enumerable: true, get() { read = true; module.exports = { x: 1 }; return 1; } });\nmodule.exports = new Proxy(exports, { ownKeys(target) { if (read) throw new Error("ownKeys after x"); return Reflect.ownKeys(target); } });\n',
+    'entry1.mjs': 'import { x } from "./data1.cjs";\nexport const result = x;\n',
+    'entry1b.mjs': 'import { x } from "./data1.cjs";\nexport const other = x;\n',
+  });
+  for (const minify of [false, true]) {
+    const outSingle = path.join(tmp, `m1-single-${minify}`);
+    fs.mkdirSync(outSingle, { recursive: true });
+    fs.writeFileSync(path.join(outSingle, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(outSingle, chunk.fileName), chunk.code);
+    }
+    assert.equal((await import(path.join(outSingle, 'entry1.js'))).result, 1, `m1 single minify=${minify}`);
+
+    const outShared = path.join(tmp, `m1-shared-${minify}`);
+    fs.mkdirSync(outShared, { recursive: true });
+    fs.writeFileSync(path.join(outShared, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs'), path.join(tmp, 'entry1b.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(outShared, chunk.fileName), chunk.code);
+    }
+    assert.equal((await import(path.join(outShared, 'entry1.js'))).result, 1, `m1 shared minify=${minify}`);
+  }
+
+  // M2: named getter replaces module.exports; default and named must both see 1.
+  writeFiles(tmp, {
+    'data2.cjs': 'exports.x = 1;\nObject.defineProperty(exports, "x", { enumerable: true, get() { module.exports = { x: 2 }; return 1; } });\n',
+    'entry2.mjs': 'import d, { x } from "./data2.cjs";\nexport const result = [d.x, x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 1], `m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
+}));
