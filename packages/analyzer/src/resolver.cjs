@@ -521,7 +521,9 @@ class FastModuleResolver {
         if (raw !== undefined) {
           data = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'));
         }
-      } else if (this.fileExists(pkgJsonPath)) {
+      } else {
+        // Read it directly: a missing file throws. Listing the directory first would enumerate every ancestor on
+        // the way up to the nearest package.json, and one of them may hold tens of thousands of entries.
         data = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
       }
     } catch {

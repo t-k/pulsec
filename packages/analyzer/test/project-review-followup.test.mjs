@@ -1390,3 +1390,33 @@ test('a braced escape inside a block is part of a name, not a brace', async () =
     }
   }
 });
+
+test('looking for the nearest package.json does not list the directories above the project', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { buildDependencyGraph } = require('../src/index.cjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-an-walk-')));
+  const src = path.join(root, 'deep', 'src');
+  try {
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), '{ "sideEffects": false }');
+    fs.writeFileSync(path.join(src, 'entry.ts'), 'import { a } from "./a.js";\nexport const b = a;\n');
+    fs.writeFileSync(path.join(src, 'a.ts'), 'export const a = 1;\n');
+    const listed = [];
+    const original = fs.readdirSync;
+    fs.readdirSync = (dir, ...rest) => { listed.push(String(dir)); return original(dir, ...rest); };
+    let graph;
+    try {
+      graph = buildDependencyGraph({ entry: path.join(src, 'entry.ts'), concurrency: 1 });
+    } finally {
+      fs.readdirSync = original;
+    }
+    // The package.json two levels up is still found.
+    const text = JSON.stringify(graph);
+    assert.ok(text.includes('a.ts'), 'the import is resolved');
+    assert.deepEqual(listed.filter((dir) => !dir.startsWith(src)), [], 'only directories of the sources are listed');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
