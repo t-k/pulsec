@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "astra-u205f-after-export",
+  "description": "Same as the U+1680 case with U+205F.",
+  "origin": "Astra To Be design review 2026-12-06, section 2 (1)",
+  "expect": "preexisting",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "source": "export const a = 1;\n"
+}

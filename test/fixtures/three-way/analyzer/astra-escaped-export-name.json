@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "astra-escaped-export-name",
+  "description": "Node exports the decoded name `abc`; the analyzer reports no export.",
+  "origin": "Sol review 1 triage M7 (c6)",
+  "expect": "preexisting",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "source": "export const \\u{61}bc = 1;\n"
+}

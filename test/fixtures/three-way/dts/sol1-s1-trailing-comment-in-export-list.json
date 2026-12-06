@@ -1,0 +1,14 @@
+{
+  "suite": "dts",
+  "name": "sol1-s1-trailing-comment-in-export-list",
+  "description": "`export { A, /* keep */ } from \"./a\"`: main bundles it; ed905e6 fails with INVALID_SPECIFIER in both APIs.",
+  "origin": "Astra To Be design review 2026-12-06, section 3 (triage S1 orig)",
+  "expect": "regression",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "files": {
+    "a.ts": "export interface A {}\n",
+    "index.ts": "export { A, /* keep */ } from \"./a\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "import type { A } from \"__MOD__\";\nconst a: A = {};\nexport { a };\n"
+}
