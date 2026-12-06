@@ -1515,9 +1515,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (name === 'default') return internalAt(f, name);
     return undefined;
   };
-  // Two names of one external module may be one declaration (`export { C as default }`), which cannot be told
-  // from here: they count as the same binding.
-  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : `e\0${r.ext.spec}`);
+  // External modules are opaque: two external bindings (even from different specifiers, via re-exports)
+  // may refer to the same declaration, whereas internal bindings have distinct global names.
+  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : 'e');
   const resolveMember = (f, name, path) => {
     const key = `${f}\0${name}`;
     if (memberMemo.has(key)) return memberMemo.get(key);
@@ -1820,17 +1820,24 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (r.internal !== undefined) {
       entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
-    } else if (r.ext.kind === 'named' && !r.ext.viaImport) {
+      for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+    } else if (r.ext.kind === 'named' || r.ext.kind === 'default') {
+      const imported = r.ext.kind === 'default' ? 'default' : r.ext.imported;
       entryPublicExports.delete(name);
-      for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== r.ext.spec || rec.imported !== r.ext.imported)) extNamedReExports.delete(k);
+      for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== r.ext.spec || rec.imported !== imported)) extNamedReExports.delete(k);
       const k = `${r.ext.spec}\0${name}`;
       const prev = extNamedReExports.get(k);
-      if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported: r.ext.imported, exported: name, isType: r.typeOnly });
+      if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported, exported: name, isType: r.typeOnly });
       else prev.isType = r.typeOnly;
-    } else if (r.ext.kind === 'ns' && [...extNsReExports.values()].some((rec) => rec.alias === name)) {
-      // The name is an external namespace that is re-exported as such: a named re-export that a star collected
-      // under it is shadowed. Where no such re-export is made, the collected one is what publishes the name.
+    } else if (r.ext.kind === 'ns') {
+      entryPublicExports.delete(name);
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+      for (const [k, rec] of extNsReExports) if (rec.alias === name && rec.spec !== r.ext.spec) extNsReExports.delete(k);
+      const k = `${r.ext.spec}\0${name}`;
+      const prev = extNsReExports.get(k);
+      if (!prev) extNsReExports.set(k, { spec: r.ext.spec, alias: name, isType: r.typeOnly });
+      else prev.isType = r.typeOnly;
     }
   }
   const entryExternalReExports = [];

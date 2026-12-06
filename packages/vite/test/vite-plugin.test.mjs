@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import pulsec from '../src/index.mjs';
+
+const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-empty-'));
+process.on('exit', () => {
+  try { fs.rmSync(emptyRoot, { recursive: true, force: true }); } catch {}
+});
 
 test('@pulsec/vite configures enforce: pre and excludes TS/TSX/JSX from esbuild by default', () => {
   const plugin = pulsec();
   assert.equal(plugin.name, 'pulsec:vite');
   assert.equal(plugin.enforce, 'pre');
-  const cfg = plugin.config();
+  const cfg = plugin.config({ root: emptyRoot });
   assert.ok(cfg && cfg.esbuild && cfg.esbuild.exclude instanceof RegExp);
   assert.equal(cfg.esbuild.exclude.test('/app/src/a.ts'), true);
   assert.equal(cfg.esbuild.exclude.test('/app/src/a.js'), false);
 
   const fullDisable = pulsec({ disableEsbuild: true });
-  assert.deepEqual(fullDisable.config(), { esbuild: false });
+  assert.deepEqual(fullDisable.config({ root: emptyRoot }), { esbuild: false });
 
   const keepEsbuild = pulsec({ disableEsbuild: false });
-  assert.equal(keepEsbuild.config(), undefined);
+  assert.equal(keepEsbuild.config({ root: emptyRoot }), undefined);
 });
 
 test('@pulsec/vite transforms TS/TSX/JSX, skips asset queries, plain JS, and node_modules', () => {
@@ -106,7 +114,7 @@ test('Astra review regressions: exclude preserves Vite esbuild, include skips CS
 
 test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json keeps .tsx in esbuild pipeline', () => {
   const preactViaEsbuild = pulsec();
-  const cfg1 = preactViaEsbuild.config({ esbuild: { jsxImportSource: 'preact' } });
+  const cfg1 = preactViaEsbuild.config({ root: emptyRoot, esbuild: { jsxImportSource: 'preact' } });
   assert.equal(cfg1.esbuild.exclude.test('/app/src/a.ts'), true);
   assert.equal(cfg1.esbuild.exclude.test('/app/src/App.tsx'), false);
   assert.equal(preactViaEsbuild.transform('export const App = () => <div/>;\n', '/app/src/App.tsx'), null);
@@ -126,7 +134,7 @@ test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json
 
     // R3: node_modules TS is NOT excluded from esbuild by default; inherited tsconfig jsxImportSource is detected.
     const defaultPlugin = pulsec();
-    const defCfg = defaultPlugin.config({});
+    const defCfg = defaultPlugin.config({ root: emptyRoot });
     assert.equal(defCfg.esbuild.exclude.test('/app/node_modules/pkg/index.ts'), false);
     assert.equal(defCfg.esbuild.exclude.test('/app/src/App.tsx'), false);
     assert.equal(defCfg.esbuild.exclude.test('/app/src/index.ts'), true);
@@ -157,7 +165,7 @@ test('Astra R2 regressions: custom jsxImportSource in config() and tsconfig.json
     assert.equal(nestedPlugin.transform('export const App = () => <div/>;\n', path.join(nestedSrc, 'App.tsx')), null);
 
     const preservePlugin = pulsec({ jsx: 'preserve' });
-    assert.equal(preservePlugin.config({}).esbuild.exclude.test('/app/src/App.tsx'), false);
+    assert.equal(preservePlugin.config({ root: emptyRoot }).esbuild.exclude.test('/app/src/App.tsx'), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -167,29 +175,29 @@ test('@pulsec/vite switches natively between esbuild (Vite 5-7) and OXC (Vite 8+
   const plugin = pulsec();
 
   // Vite 7 -> esbuild
-  const v7Cfg = plugin.config.call({ meta: { viteVersion: '7.2.0' } }, {});
+  const v7Cfg = plugin.config.call({ meta: { viteVersion: '7.2.0' } }, { root: emptyRoot });
   assert.ok(v7Cfg && v7Cfg.esbuild && v7Cfg.esbuild.exclude instanceof RegExp);
   assert.equal('oxc' in v7Cfg, false);
 
   // Vite 8 -> oxc
-  const v8Cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, {});
+  const v8Cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, { root: emptyRoot });
   assert.ok(v8Cfg && v8Cfg.oxc && v8Cfg.oxc.exclude instanceof RegExp);
   assert.equal('esbuild' in v8Cfg, false);
   assert.equal(v8Cfg.oxc.exclude.test('/app/src/index.ts'), true);
   assert.equal(v8Cfg.oxc.exclude.test('/app/src/App.tsx'), false);
 
   // Rolldown meta -> oxc
-  const rdCfg = plugin.config.call({ meta: { rolldownVersion: '1.0.0' } }, {});
+  const rdCfg = plugin.config.call({ meta: { rolldownVersion: '1.0.0' } }, { root: emptyRoot });
   assert.ok(rdCfg && rdCfg.oxc && rdCfg.oxc.exclude instanceof RegExp);
 
   // UserConfig with oxc key -> oxc
-  const oxcUserCfg = plugin.config({ oxc: {} });
+  const oxcUserCfg = plugin.config({ root: emptyRoot, oxc: {} });
   assert.ok(oxcUserCfg && oxcUserCfg.oxc && oxcUserCfg.oxc.exclude instanceof RegExp);
 
   // disableBuiltinTransform: true on Vite 8 -> { oxc: false }
   const disPlugin = pulsec({ disableBuiltinTransform: true });
-  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '8.1.0' } }, {}), { oxc: false });
-  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '6.3.0' } }, {}), { esbuild: false });
+  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '8.1.0' } }, { root: emptyRoot }), { oxc: false });
+  assert.deepEqual(disPlugin.config.call({ meta: { viteVersion: '6.3.0' } }, { root: emptyRoot }), { esbuild: false });
 });
 
 test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class fields, target, Vue SFC)', () => {
@@ -289,11 +297,11 @@ test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class 
     const compatPlugin = pulsec();
     const compatCfg = compatPlugin.config.call(
       { meta: { viteVersion: '8.4.1' } },
-      { esbuild: { jsx: 'automatic', jsxImportSource: 'preact' } },
+      { root: emptyRoot, esbuild: { jsx: 'automatic', jsxImportSource: 'preact' } },
     );
     assert.ok(compatCfg && compatCfg.esbuild && compatCfg.esbuild.exclude instanceof RegExp);
     assert.equal('oxc' in compatCfg, false);
-    assert.equal(compatPlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { oxc: false }), undefined);
+    assert.equal(compatPlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { root: emptyRoot, oxc: false }), undefined);
 
     // 8b. Nested child tsconfig with useDefineForClassFields: false keeps built-in transpiler active.
     const parentDir = path.join(tmp, 'nested-cf');
@@ -372,9 +380,9 @@ test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class 
 
     // 9b. Existing esbuild.exclude / oxc.exclude is preserved as an array rather than overwritten.
     const mergePlugin = pulsec();
-    const mergedEsbuild = mergePlugin.config({ esbuild: { exclude: /vendor/ } });
+    const mergedEsbuild = mergePlugin.config({ root: emptyRoot, esbuild: { exclude: /vendor/ } });
     assert.ok(Array.isArray(mergedEsbuild.esbuild.exclude) && mergedEsbuild.esbuild.exclude.length === 2);
-    const mergedOxc = mergePlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { oxc: { exclude: /vendor/ } });
+    const mergedOxc = mergePlugin.config.call({ meta: { viteVersion: '8.4.1' } }, { root: emptyRoot, oxc: { exclude: /vendor/ } });
     assert.ok(Array.isArray(mergedOxc.oxc.exclude) && mergedOxc.oxc.exclude.length === 2);
 
     // 9c. Relative root path resolves tsconfig properly, and .cts is never delegated to Vite 8 OXC.
@@ -387,35 +395,32 @@ test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class 
   }
 });
 
-test('@pulsec/vite does not count agent worktrees under .claude toward the nested tsconfig scan', async () => {
-  const fs = await import('node:fs');
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-claude-'));
-  try {
-    // A checkout that holds agent worktrees has more directories under `.claude` than the scan cap.
-    const worktree = path.join(tmp, '.claude', 'worktrees', 'agent');
-    for (let i = 0; i < 520; i++) fs.mkdirSync(path.join(worktree, `d${i}`), { recursive: true });
-    // A worktree is another checkout, not a part of this project: its tsconfig does not decide here.
-    fs.writeFileSync(path.join(worktree, 'tsconfig.json'),
-      JSON.stringify({ compilerOptions: { experimentalDecorators: true, emitDecoratorMetadata: true } }));
-    const cfg = pulsec().config({ root: tmp });
-    assert.ok(cfg && cfg.esbuild && cfg.esbuild.exclude instanceof RegExp);
-
-    // The rest of `.claude` is part of the project: a tsconfig there that needs the built-in transform keeps it.
-    fs.mkdirSync(path.join(tmp, '.claude', 'feature'), { recursive: true });
-    fs.writeFileSync(path.join(tmp, '.claude', 'feature', 'tsconfig.json'), JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }));
-    assert.equal(pulsec().config({ root: tmp }), undefined);
-
-    // The cap still applies to the directories of the project itself.
-    const big = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cap-'));
+test('@pulsec/vite scans nested tsconfigs under .claude and .claude/worktrees and enforces the scan cap', async () => {
+  for (const rel of [
+    path.join('.claude', 'feature'),
+    path.join('.claude', 'worktrees', 'feature'),
+    path.join('src', '.claude', 'worktrees', 'feature'),
+  ]) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-claude-'));
     try {
-      for (let i = 0; i < 520; i++) fs.mkdirSync(path.join(big, 'src', `d${i}`), { recursive: true });
-      assert.equal(pulsec().config({ root: big }), undefined);
+      const sub = path.join(tmp, rel);
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, 'tsconfig.json'), JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }));
+      const plugin = pulsec();
+      // Built-in transpiler stays active so delegated class files under `.claude/**` are never left untransformed.
+      assert.equal(plugin.config({ root: tmp }), undefined, rel);
+      assert.equal(plugin.transform('export class Feature { value: number = 7; }\n', path.join(sub, 'feature.ts')), null, rel);
     } finally {
-      fs.rmSync(big, { recursive: true, force: true });
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
+  }
+
+  // The scan cap still fails safe by keeping the built-in transpiler active.
+  const big = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cap-'));
+  try {
+    for (let i = 0; i < 520; i++) fs.mkdirSync(path.join(big, 'src', `d${i}`), { recursive: true });
+    assert.equal(pulsec().config({ root: big }), undefined);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(big, { recursive: true, force: true });
   }
 });

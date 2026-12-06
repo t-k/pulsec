@@ -615,8 +615,6 @@ function isSemIncompatibleForBuiltinExclude(sem, explicitTarget) {
   return false;
 }
 
-// `.worktree` and `.claude/worktrees` hold other checkouts of the repository (git and agent worktrees), not parts
-// of this project. The rest of `.claude` is scanned like any directory.
 const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.worktree', 'coverage', '.vite']);
 
 function hasIncompatibleProjectTsconfig(rootDir, tsconfigOption, explicitTarget) {
@@ -661,8 +659,7 @@ function hasIncompatibleProjectTsconfig(rootDir, tsconfigOption, explicitTarget)
       if (ent.name === 'tsconfig.json' && dir !== root && (ent.isFile() || ent.isSymbolicLink())) {
         const subSem = getTsconfigSemanticsForPath(path.join(dir, 'tsconfig.json'));
         if (isSemIncompatibleForBuiltinExclude(subSem, explicitTarget)) return true;
-      } else if (ent.isDirectory() && !SKIP_SCAN_DIRS.has(ent.name) &&
-                 !(ent.name === 'worktrees' && path.basename(dir) === '.claude')) {
+      } else if (ent.isDirectory() && !SKIP_SCAN_DIRS.has(ent.name)) {
         stack.push(path.join(dir, ent.name));
       }
     }

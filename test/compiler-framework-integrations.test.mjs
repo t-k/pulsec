@@ -205,18 +205,23 @@ test('NestJS integration: experimentalDecorators + emitDecoratorMetadata enables
 });
 
 test('Vitest integration: preserves source maps for coverage/stack traces and supports Vite 8 OXC config', () => {
-  const plugin = pulsecVitest({ sourceMap: true });
-  const cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, {});
-  assert.ok(cfg && cfg.oxc && cfg.oxc.exclude instanceof RegExp);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vitest-integ-'));
+  try {
+    const plugin = pulsecVitest({ sourceMap: true });
+    const cfg = plugin.config.call({ meta: { viteVersion: '8.0.0' } }, { root: tmp });
+    assert.ok(cfg && cfg.oxc && cfg.oxc.exclude instanceof RegExp);
 
-  const testSrc = [
-    'export enum Role { Admin = "admin", User = "user" }',
-    'export function checkRole(role: Role): boolean {',
-    '  return role === Role.Admin;',
-    '}',
-  ].join('\n') + '\n';
-  const out = plugin.transform(testSrc, '/repo/src/auth.ts');
-  assert.ok(out);
-  assert.ok(out.map && out.map.version === 3 && out.map.mappings.length > 0);
-  assert.match(out.code, /Role\["Admin"\]\s*=\s*"admin"/);
+    const testSrc = [
+      'export enum Role { Admin = "admin", User = "user" }',
+      'export function checkRole(role: Role): boolean {',
+      '  return role === Role.Admin;',
+      '}',
+    ].join('\n') + '\n';
+    const out = plugin.transform(testSrc, '/repo/src/auth.ts');
+    assert.ok(out);
+    assert.ok(out.map && out.map.version === 3 && out.map.mappings.length > 0);
+    assert.match(out.code, /Role\["Admin"\]\s*=\s*"admin"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

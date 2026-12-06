@@ -708,6 +708,20 @@ test('a namespace re-export holds the default export and what the module re-expo
     // An imported external namespace that is not re-exported as such leaves the star's name in place.
     importedExternalNamespaceKeepsStarName: { files: { 'a.ts': 'export { C as X } from "facade";\n', 'relay.ts': 'import * as X from "lib";\nexport { X };\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as C from "lib"; }\n' },
+    // 14th Sol review M1: external namespace value is not hidden by a type-only named re-export collected from another star.
+    externalNamespaceNotHiddenByTypeReExport: { files: { 'a.ts': 'import { X } from "facade";\nexport { X };\n', 'b.ts': 'export type { X } from "./a";\n', 'relay.ts': 'import * as X from "lib";\nexport { X };\nexport * from "facade";\nexport * from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
+    // 14th Sol review M3: relaying an external named import does not duplicate X alongside a star re-export.
+    externalNamedImportRelayNoDuplicate: { files: { 'a.ts': 'import { X } from "lib";\nexport { X };\n', 'b.ts': 'export { X } from "facade";\n', 'relay.ts': 'export { X } from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // 14th Sol review M4: reaching the same external class through different specifiers preserves the value path across `export type *`.
+    typeStarThenValueAcrossExternalSpecifiers: { files: { 'a.ts': 'import { X } from "lib";\nexport { X };\n', 'b.ts': 'export { X } from "facade";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // Additional shadowing invariants: external named shadows star external ns, and external ns shadows star internal decl.
+    externalNamedShadowsStarExternalNs: { files: { 'a.ts': 'export * as X from "lib";\n', 'relay.ts': 'export { X } from "facade";\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
+    externalNsShadowsStarInternalDecl: { files: { 'a.ts': 'export const X = 2;\n', 'relay.ts': 'export * as X from "lib";\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });
