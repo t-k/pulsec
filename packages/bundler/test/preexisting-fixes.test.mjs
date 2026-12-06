@@ -1822,20 +1822,47 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
     }
   }
 
-  // Carbon prevention 3: throwing named getter is evaluated once on first read (boom:1, not boom:2).
+  // Sol 31st M1: wrapped Object.getOwnPropertyDescriptor throwing on key === "exports" does not break split named import.
   writeFiles(tmp, {
-    'boom.cjs': 'let reads = 0;\nObject.defineProperty(exports, "x", { enumerable: true, get() { throw new Error("boom:" + ++reads); } });\n',
-    'entry4.mjs': 'import { x } from "./boom.cjs";\nexport const result = x;\n',
+    'boot-gopd.mjs': 'const original = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (obj, key) => { if (key === "exports") throw new Error("descriptor exports"); return original(obj, key); };\n',
+    'dep4.cjs': 'module.exports = {};\nmodule.exports.x = 42;\n',
+    'entry4.mjs': 'import "./boot-gopd.mjs";\nimport { x } from "./dep4.cjs";\nexport const result = x;\n',
+  });
+  const origGopd = Object.getOwnPropertyDescriptor;
+  try {
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const out = path.join(tmp, `sol31-m1-${splitting}-${minify}`);
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+        for (const chunk of bundle({ entries: [path.join(tmp, 'entry4.mjs')], format: 'esm', splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+        }
+        try {
+          assert.equal((await import(path.join(out, 'entry4.js'))).result, 42, `sol31-m1 splitting=${splitting} minify=${minify}`);
+        } finally {
+          Object.getOwnPropertyDescriptor = origGopd;
+        }
+      }
+    }
+  } finally {
+    Object.getOwnPropertyDescriptor = origGopd;
+  }
+
+  // Sol 31st M2: getter that throws on load but succeeds after enable() returns 42 on first ns.x read.
+  writeFiles(tmp, {
+    'dep5.cjs': 'let ready = false;\nexports.x = 0;\nObject.defineProperty(exports, "x", { get() { if (!ready) throw new Error("not ready"); return 42; } });\nexports.enable = () => { ready = true; };\n',
+    'entry5.mjs': 'import * as ns from "./dep5.cjs";\nns.enable();\nexport const result = ns.x;\n',
   });
   for (const splitting of [false, true]) {
     for (const minify of [false, true]) {
-      const out = path.join(tmp, `p3-${splitting}-${minify}`);
+      const out = path.join(tmp, `sol31-m2-${splitting}-${minify}`);
       fs.mkdirSync(out, { recursive: true });
       fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
-      for (const chunk of bundle({ entries: [path.join(tmp, 'entry4.mjs')], format: 'esm', splitting, minify }).chunks) {
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry5.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      await assert.rejects(import(path.join(out, 'entry4.js')), /boom:1/, `p3 splitting=${splitting} minify=${minify}`);
+      assert.equal((await import(path.join(out, 'entry5.js'))).result, 42, `sol31-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 }));
