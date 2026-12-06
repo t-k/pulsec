@@ -67,7 +67,7 @@ async function runOutput(code, format, mode, dir) {
 }
 
 // The entry sets `globalThis.__r` (maybe to a promise). Returns one line per output that differs.
-async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], modes = ['host', 'empty'] } = {}) {
+async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], modes = ['host', 'empty'], bundleOptions = {} } = {}) {
   delete globalThis.__r;
   const expected = await settle(async () => {
     if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
@@ -83,7 +83,7 @@ async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], mod
     for (const minify of [false, true]) {
       let code = '';
       try {
-        code = bundle({ entry: path.join(tmp, entry), format, minify }).code;
+        code = bundle({ entry: path.join(tmp, entry), format, minify, ...bundleOptions }).code;
       } catch (err) {
         failures.push(`${entry} ${format} minify=${minify}: build failed: ${err.message}`);
         continue;
@@ -216,16 +216,15 @@ test('B3: a direct eval reads the import bindings and top-level names of its mod
   writeFiles(tmp, {
     'dep.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\nexport function inc() { x++; }\n',
     'dep.cjs': 'exports.c = 3;\nexports.d = 4;\n',
-    'named.mjs': 'import { x } from "./dep.mjs";\nglobalThis.__r = eval("x");\n',
+    // (Only imported `const`s, namespaces and CommonJS imports: other imports fail the build, see M4.)
+    'named.mjs': 'import { y } from "./dep.mjs";\nglobalThis.__r = eval("y");\n',
     'alias-fn.mjs': 'import { y as yy } from "./dep.mjs";\nfunction f() { return eval("yy + 1"); }\nglobalThis.__r = f();\n',
-    'default.mjs': 'import d from "./dep.mjs";\nglobalThis.__r = eval("d");\n',
     'ns.mjs': 'import * as ns from "./dep.mjs";\nglobalThis.__r = eval("[ns.x, ns.y, ns.default, Object.keys(ns)]");\n',
     'cjs.mjs': 'import { c } from "./dep.cjs";\nimport cd from "./dep.cjs";\nimport * as cn from "./dep.cjs";\nglobalThis.__r = eval("[c, cd.d, cn.c, cn.default.d]");\n',
-    'live.mjs': 'import { x, inc } from "./dep.mjs";\ninc();\nglobalThis.__r = [eval("x"), x];\n',
     'own.mjs': 'const a = 5;\nlet b = 6;\nfunction g() { return 8; }\nclass K { static k = 9; }\nglobalThis.__r = eval("[a, b, g(), K.k]");\n',
     // Node runs `dep.mjs` once per process, after `live.mjs` changed `x`: read a fresh copy.
     'dep2.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\n',
-    'mixed.mjs': 'import { x, y as yy } from "./dep2.mjs";\nimport d from "./dep2.mjs";\nimport * as ns from "./dep2.mjs";\nimport { c } from "./dep.cjs";\nconst own = 1;\nglobalThis.__r = eval("[x, yy, d, ns.y, c, own]");\n',
+    'mixed.mjs': 'import { y as yy } from "./dep2.mjs";\nimport * as ns from "./dep2.mjs";\nimport { c } from "./dep.cjs";\nconst own = 1;\nglobalThis.__r = eval("[yy, ns.x, ns.default, ns.y, c, own]");\n',
     // Lazily loaded: the module's own names are read inside its loader.
     'lazy-own.mjs': 'const a = 5;\nexport const r = eval("a");\n',
     'lazy.mjs': 'globalThis.__r = import("./lazy-own.mjs").then((m) => m.r);\n',
@@ -233,7 +232,7 @@ test('B3: a direct eval reads the import bindings and top-level names of its mod
     'indirect.mjs': 'import "./clash.mjs";\nconst x = 2;\nconst o = { eval(s) { return s; } };\nclass C { eval() { return 1; } }\nglobalThis.__r = [x, (0, eval)("typeof x"), o.eval("x"), new C().eval()];\n',
     'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
   });
-  await assertSameAsNode(tmp, ['named.mjs', 'alias-fn.mjs', 'default.mjs', 'ns.mjs', 'cjs.mjs', 'live.mjs', 'own.mjs', 'mixed.mjs', 'lazy.mjs', 'indirect.mjs']);
+  await assertSameAsNode(tmp, ['named.mjs', 'alias-fn.mjs', 'ns.mjs', 'cjs.mjs', 'own.mjs', 'mixed.mjs', 'lazy.mjs', 'indirect.mjs']);
   delete globalThis.q;
 }));
 
@@ -243,7 +242,7 @@ test('B3: a direct eval whose names the bundle cannot keep fails the build with 
     'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
     'own.mjs': 'import "./clash.mjs";\nconst x = 2;\nglobalThis.__r = eval("x");\n',
     // Two modules with direct eval and the same top-level name share one scope in the bundle.
-    'other-eval.mjs': 'const x = 3;\nexport function f() { return eval("x"); }\n',
+    'other-eval.mjs': 'const x = 3;\nexport const f = () => eval("x");\n',
     'two.mjs': 'import { f } from "./other-eval.mjs";\nconst x = 2;\nglobalThis.__r = [eval("x"), f()];\n',
     // An unbound global `x` read by another module.
     'global-read.mjs': 'export function g() { return typeof x; }\n',
@@ -362,4 +361,562 @@ test('B10: a CommonJS module that an ES module imports runs at its place among t
   for (const e of entries) writeFiles(tmp, Object.fromEntries(Object.entries(files).map(([n, c]) => [`${e.slice(0, -4)}/${n}`, c])));
   await assertSameAsNode(tmp, entries.map((e) => `${e.slice(0, -4)}/${e}`));
   delete globalThis.__log;
+}));
+
+// The exports of the bundle: names (sorted) and values. iife output is read from the global `Lib`.
+async function exportsOfOutput(code, format, mode, dir) {
+  const shape = (o) => JSON.parse(JSON.stringify(Object.fromEntries(Object.keys(o).filter((k) => k !== 'module.exports').sort().map((k) => [k, o[k] === undefined ? '<undefined>' : o[k]]))));
+  if (format === 'esm') {
+    const file = path.join(dir, `exp-${serial++}.mjs`);
+    fs.writeFileSync(file, code);
+    return shape(await import(file));
+  }
+  if (mode === 'empty') {
+    const ctx = vm.createContext({});
+    if (format === 'iife') { vm.runInContext(code, ctx); return shape(vm.runInContext('Lib', ctx)); }
+    const mod = { exports: {} };
+    vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
+    return shape(mod.exports);
+  }
+  if (format === 'iife') {
+    // `var Lib` makes a global that cannot be deleted: clear it instead.
+    try {
+      vm.runInThisContext(code);
+      return shape(globalThis.Lib);
+    } finally {
+      globalThis.Lib = undefined;
+    }
+  }
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+  return shape(mod.exports);
+}
+
+// Each entry runs in its own directory (Node runs a module once per process). `expect` overrides Node's names
+// (cjs and iife copy the names of a CommonJS module whose names are not static at run time).
+async function exportDiffs(tmp, files, entry, { formats = ['esm', 'cjs', 'iife'], expect } = {}) {
+  const dir = path.join(tmp, entry.replace(/\W/g, '_'));
+  fs.mkdirSync(dir);
+  writeFiles(dir, files);
+  const want = expect ?? JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(await import(path.join(dir, entry)))
+    .filter(([k]) => k !== 'module.exports').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, v === undefined ? '<undefined>' : v]))));
+  const out = path.join(dir, 'out');
+  fs.mkdirSync(out);
+  const failures = [];
+  for (const format of formats) {
+    for (const minify of [false, true]) {
+      let code;
+      try {
+        code = bundle({ entry: path.join(dir, entry), format, minify, globalName: format === 'iife' ? 'Lib' : undefined }).code;
+      } catch (err) {
+        failures.push(`${entry} ${format} minify=${minify}: build failed: ${err.message}`);
+        continue;
+      }
+      for (const mode of format === 'esm' ? ['host'] : ['host', 'empty']) {
+        const got = await settle(() => exportsOfOutput(code, format, mode, out));
+        if (JSON.stringify(got) !== JSON.stringify({ value: want })) failures.push(`${entry} ${format} minify=${minify} ${mode}: ${JSON.stringify(got)} != ${JSON.stringify(want)}\n${code}`);
+      }
+    }
+  }
+  return failures;
+}
+
+test('the entry exports the names of a CommonJS module it re-exports with `export *`, as Node does', withTmp('pulsec-pre-cjs-star-', async (tmp) => {
+  const cjs = {
+    'c1.cjs': 'exports.v = 5;\nexports["s-t"] = 6;\nmodule.exports.w = 7;\nmodule.exports[\'q\'] = 8;\nexports.default = 9;\nexports.v2 = exports.v3 = 10;\nexports.v == 1;\n',
+    'c2.cjs': 'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = 1;\nexports.m = 2;\n',
+    'c3.cjs': 'const a = 1, b = 2;\nmodule.exports = { a, b: b, "c d": a, };\n',
+    'c4.cjs': 'module.exports = require("./c1.cjs");\n',
+    'c5.cjs': 'var x = { y: 3 };\nObject.defineProperty(exports, "g", { enumerable: true, get: function () { return x.y; } });\nObject.defineProperty(exports, "g2", { get() { return x.y; } });\n',
+    'c6.cjs': 'exports.v = 60;\nexports.only6 = 61;\n',
+    'c7.cjs': 'if (false) exports.h = 1;\nfunction f() { exports.i = 2; }\nf();\nexports.j = typeof exports;\n',
+    'c8.cjs': 'const r = require("./c1.cjs");\nmodule.exports = { ...require("./c6.cjs"), r };\n',
+    'c9.cjs': 'module.exports = ((o) => o)({ p: 1 });\n',
+    'c11.cjs': 'const p = 1;\nmodule.exports = { p, q: 1, r: p };\n',
+    'c10.cjs': 'exports = module.exports = function () {};\nexports.fv = 1;\nmodule.exports.fw = 2;\n',
+    'd.mjs': 'export const v = 50;\nexport const dk = 51;\n',
+    'mid.mjs': 'export * from "./c1.cjs";\nexport const k = 1;\n',
+    'mid2.mjs': 'export { v } from "./c1.cjs";\n',
+    'mid3.mjs': 'import { v as vv } from "./c1.cjs";\nexport { vv as v };\n',
+  };
+  const entries = {
+    'basic.mjs': 'export * from "./c1.cjs";\nexport const z = 1;\n',
+    'esmodule.mjs': 'export * from "./c2.cjs";\n',
+    'literal.mjs': 'export * from "./c3.cjs";\n',
+    'reexport.mjs': 'export * from "./c4.cjs";\n',
+    'getter.mjs': 'export * from "./c5.cjs";\n',
+    // A value other than an object literal: no names but `default`, as in Node.
+    'value.mjs': 'export * from "./c9.cjs";\nexport * from "./c10.cjs";\nexport const z = 1;\n',
+    // An object literal is read up to the first member whose value is not a name, as in Node.
+    'literal-part.mjs': 'export * from "./c11.cjs";\n',
+    'unset.mjs': 'export * from "./c7.cjs";\n',
+    'spread.mjs': 'export * from "./c8.cjs";\n',
+    // An own export hides the name; an ES module and another CommonJS module with the name make it ambiguous.
+    'own.mjs': 'export * from "./c1.cjs";\nexport const v = 0;\nexport default 3;\n',
+    'esm-clash.mjs': 'export * from "./c1.cjs";\nexport * from "./d.mjs";\n',
+    'cjs-clash.mjs': 'export * from "./c1.cjs";\nexport * from "./c6.cjs";\n',
+    'nested.mjs': 'export * from "./mid.mjs";\nexport const e = 2;\n',
+    // One binding reached on two paths is not ambiguous.
+    'same.mjs': 'export * from "./c1.cjs";\nexport * from "./mid.mjs";\n',
+    'same-named.mjs': 'export * from "./c1.cjs";\nexport * from "./mid2.mjs";\n',
+    'same-import.mjs': 'export * from "./c1.cjs";\nexport * from "./mid3.mjs";\n',
+    'imports-too.mjs': 'import { v } from "./c1.cjs";\nexport * from "./c1.cjs";\nexport const z = v;\n',
+  };
+  const failures = [];
+  for (const [entry, source] of Object.entries(entries)) failures.push(...await exportDiffs(tmp, { ...cjs, [entry]: source }, entry));
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));
+
+test('`export *` of a CommonJS module whose names are not static: esm lists the names Node detects, cjs and iife copy them', withTmp('pulsec-pre-cjs-star-dyn-', async (tmp) => {
+  const dyn = {
+    'loop.cjs': 'for (const k of ["p", "q"]) exports[k] = 1;\n',
+    'assign.cjs': 'Object.assign(exports, { p: 1, q: 1 });\n',
+    'umd.cjs': '(function (f) { f(exports); })(function (e) { e.p = 1; e.q = 1; });\n',
+    'define.cjs': 'Object.defineProperty(exports, "p", { enumerable: true, value: 1 });\nObject.defineProperty(exports, "q", { enumerable: true, get: () => 1 });\n',
+    // Common shapes with some names Node detects and others it does not.
+    'fn-param.cjs': 'function f(exports) { exports.q = 1; }\nf(exports);\nexports.p = 1;\n',
+    'factory.cjs': '(function (root, factory) { factory(exports); })(this, function (exports) { exports.q = 1; });\nexports.p = 1;\n',
+  };
+  const failures = [];
+  for (const name of Object.keys(dyn)) {
+    const files = { [name]: dyn[name], 'entry.mjs': `export * from "./${name}";\nexport const z = 2;\n` };
+    const dir = path.join(tmp, name.replace(/\W/g, '_'));
+    fs.mkdirSync(dir);
+    writeFiles(dir, files);
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['esm'] }).then((f) => f.map((x) => `${name}: ${x}`)));
+    fs.rmSync(path.join(dir, 'entry_mjs'), { recursive: true });
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['cjs', 'iife'], expect: { p: 1, q: 1, z: 2 } }).then((f) => f.map((x) => `${name}: ${x}`)));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+  // A re-export of a module outside the bundle: Node reads its names when it runs, so esm output cannot list them.
+  writeFiles(tmp, { 'ext.cjs': 'module.exports = require("ext");\n', 'ext-entry.mjs': 'export * from "./ext.cjs";\n' });
+  for (const minify of [false, true]) {
+    assert.throws(() => bundle({ entry: path.join(tmp, 'ext-entry.mjs'), format: 'esm', minify, external: ['ext'] }),
+      /'[^']*[\\/]ext-entry\.mjs' re-exports .*'[^']*[\\/]ext\.cjs'.*cannot be determined .*\(it re-exports a module that is not a bundled CommonJS module/, `minify=${minify}`);
+  }
+}));
+
+test('`export *` of CommonJS: user names like the generated ones, and a user `Object`, do not change the exports', withTmp('pulsec-pre-cjs-star-names-', async (tmp) => {
+  const shared = {
+    'c.cjs': 'exports.a = 1;\nexports.b = 2;\n',
+    'dyn.cjs': 'function f(e) { e.d = 4; }\nf(exports);\nexports.s = 3;\n',
+    'm.mjs': 'export const mv = 5;\n',
+  };
+  const failures = [];
+  for (const id of [0, 1, 2, 3, 4]) {
+    const names = [`__cstar_m${id}_0`, `__cstar_m${id}_1`, `__reexp_ns_m${id}_0`, `__reexp_lazy_m${id}_0`, `__reexp_ns_${id}`];
+    // As top-level bindings of the entry, and as globals read by another module.
+    const top = names.map((n, i) => `export const ${n} = "user${i}";\n`).join('');
+    const reader = `export const seen = [${names.map((n) => `typeof ${n}`).join(', ')}];\n`;
+    for (const [entry, source] of [
+      [`top-${id}.mjs`, `export * from "./c.cjs";\nexport * as ns from "./m.mjs";\n${top}`],
+      [`global-${id}.mjs`, `export * from "./c.cjs";\nexport * as ns from "./m.mjs";\nexport * from "./reader.mjs";\n`],
+    ]) {
+      failures.push(...await exportDiffs(tmp, { ...shared, 'reader.mjs': reader, [entry]: source }, entry));
+    }
+  }
+  // A user `Object` beside the run-time copy of CommonJS names and of an external module's names.
+  for (const decl of ['const Object = { keys: () => ["x"] };', 'function Object() {}', 'class Object {}', 'var Object = 1;']) {
+    const entry = `object-${failures.length}-${decl.split(' ')[0]}.mjs`;
+    const files = { ...shared, 'other.mjs': `${decl}\nexport const ot = typeof Object;\n`, [entry]: `export * from "./dyn.cjs";\nexport * from "./other.mjs";\n${decl}\nexport const t = typeof Object;\n` };
+    failures.push(...await exportDiffs(tmp, files, entry, { formats: ['cjs', 'iife'], expect: { d: 4, ot: decl.startsWith('var') ? 'number' : decl.startsWith('const') ? 'object' : 'function', s: 3, t: decl.startsWith('var') ? 'number' : decl.startsWith('const') ? 'object' : 'function' } }));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));
+
+test('iife globalName with dots assigns a property path; a name that is not one fails the build', withTmp('pulsec-pre-global-name-', async (tmp) => {
+  writeFiles(tmp, { 'entry.mjs': 'export const v = 1;\nexport default 2;\n' });
+  const entry = path.join(tmp, 'entry.mjs');
+  for (const minify of [false, true]) {
+    for (const [globalName, read] of [['a.b.Lib', 'a.b.Lib'], ['Lib', 'Lib'], ['$x._y.default', '$x._y.default'], ['ns.class', 'ns.class']]) {
+      const code = bundle({ entry, format: 'iife', globalName, minify }).code;
+      const ctx = vm.createContext({});
+      vm.runInContext(code, ctx);
+      assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext(read, ctx))), { default: 2, v: 1 }, `${globalName} minify=${minify}\n${code}`);
+      // An object that already sits on the path is kept.
+      const ctx2 = vm.createContext({});
+      vm.runInContext('var a = { keep: 1, b: { keep: 2 } }; var $x = { keep: 3 }; var ns = { keep: 4 };', ctx2);
+      vm.runInContext(code, ctx2);
+      assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext(read, ctx2))), { default: 2, v: 1 }, `${globalName} minify=${minify}`);
+      assert.equal(vm.runInContext('JSON.stringify([a.keep, a.b.keep, $x.keep, ns.keep])', ctx2), '[1,2,3,4]');
+    }
+    for (const globalName of ['a..b', '.a', 'a.', 'a-b', 'a b', '1a', 'a.1b', 'class', 'let.x', 'a;b', 'a.b-c', 'a b', 'a=1', 'a(b)']) {
+      assert.throws(() => bundle({ entry, format: 'iife', globalName, minify }), /globalName '.*' is not a valid name/, `${JSON.stringify(globalName)} minify=${minify}`);
+    }
+  }
+}));
+
+// Declarations the bundle renames because another module uses the same name. `out` lists `.name` values.
+const KEEP_NAMES_FILES = {
+  'a.mjs': [
+    'export function helper() {}',
+    'export async function* agen() {}',
+    'export class Box {}',
+    'export class Sub extends (0, Box) { static seen = this.name; }',
+    'export class Stat { static name = "custom"; }',
+    'export class StatM { static name() { return "m"; } }',
+    'export const arrow = () => 1;',
+    'export const asyncArrow = async (x) => x;',
+    'export let fnExpr = function () {};',
+    'export var gen = function* () {};',
+    'export const anonCls = class { static seen = this.name; };',
+    'export const Named = class Inner {};',
+    'export const notFn = (() => () => 1)();',
+    'const early = local.name;',
+    'function local() {}',
+    'export const localNames = [early, local.name];',
+    '',
+  ].join('\n'),
+  'b.mjs': 'export default function () {}\n',
+  'c.mjs': 'export default class { static seen = this.name; }\n',
+  'd.mjs': 'export default () => 1;\n',
+  'f.mjs': 'export default function local() {}\n',
+  'entry.mjs': [
+    'import * as a from "./a.mjs";',
+    'import b from "./b.mjs";',
+    'import c from "./c.mjs";',
+    'import d from "./d.mjs";',
+    'import f from "./f.mjs";',
+    'const early = [helper.name, agen.name];',
+    'function helper() {}',
+    'async function* agen() {}',
+    'class Box { static seen = this.name; }',
+    'class Sub {}',
+    'class Stat {}',
+    'class StatM {}',
+    'const arrow = () => 2, asyncArrow = 3, fnExpr = function () {}, gen = 4;',
+    'let anonCls = class {}, Named = 5, notFn = 6, local = () => 7;',
+    'function __default() {}',
+    'globalThis.__r = [',
+    '  [a.helper, a.agen, a.Box, a.Sub, a.Stat, a.arrow, a.asyncArrow, a.fnExpr, a.gen, a.anonCls, a.Named, a.notFn].map((x) => x.name),',
+    '  a.StatM.name(), a.Sub.seen, a.anonCls.seen, a.localNames,',
+    '  [b.name, c.name, c.seen, d.name, f.name],',
+    '  early, [helper.name, agen.name, Box.name, Box.seen, Sub.name, Stat.name, StatM.name, arrow.name, fnExpr.name, anonCls.name, local.name, __default.name],',
+    '];',
+    '',
+  ].join('\n'),
+};
+
+test('keepNames keeps the `.name` of a declaration that the bundle renames', withTmp('pulsec-pre-keep-names-', async (tmp) => {
+  writeFiles(tmp, KEEP_NAMES_FILES);
+  // A copy shows that the unbundled program runs (Node runs each module once).
+  fs.mkdirSync(path.join(tmp, 'check'));
+  writeFiles(path.join(tmp, 'check'), KEEP_NAMES_FILES);
+  delete globalThis.__r;
+  await import(path.join(tmp, 'check', 'entry.mjs'));
+  assert.ok(Array.isArray(globalThis.__r), 'the unbundled program runs');
+  await assertSameAsNode(tmp, 'entry.mjs', { bundleOptions: { keepNames: true } });
+}));
+
+test('keepNames keeps the `.name` of renamed declarations with code splitting', withTmp('pulsec-pre-keep-names-split-', async (tmp) => {
+  writeFiles(tmp, { ...KEEP_NAMES_FILES, 'package.json': '{"type":"module"}', 'other.mjs': 'import { helper, Box } from "./a.mjs";\nfunction Box2() {}\nexport const o = [helper.name, Box.name, Box2.name];\n' });
+  delete globalThis.__r;
+  await import(path.join(tmp, 'entry.mjs'));
+  const expected = JSON.stringify(globalThis.__r);
+  const failures = [];
+  for (const minify of [false, true]) {
+    const res = bundle({ entries: [path.join(tmp, 'entry.mjs'), path.join(tmp, 'other.mjs')], format: 'esm', splitting: true, minify, keepNames: true });
+    const out = path.join(tmp, `out-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
+    delete globalThis.__r;
+    await import(path.join(out, res.chunks[0].fileName));
+    const got = JSON.stringify(globalThis.__r);
+    if (got !== expected) failures.push(`minify=${minify}: ${got} != ${expected}\n${res.chunks.map((c) => `// ${c.fileName}\n${c.code}`).join('\n')}`);
+  }
+  delete globalThis.__r;
+  assert.equal(failures.length, 0, failures.join('\n'));
+}));
+
+test('without keepNames the output does not change', withTmp('pulsec-pre-keep-names-off-', async (tmp) => {
+  writeFiles(tmp, KEEP_NAMES_FILES);
+  for (const format of ['esm', 'cjs', 'iife']) {
+    for (const minify of [false, true]) {
+      const code = bundle({ entry: path.join(tmp, 'entry.mjs'), format, minify }).code;
+      assert.ok(!code.includes('"name"'), `${format} minify=${minify}`);
+    }
+  }
+}));
+
+test('M1: an unused named import of a CommonJS module does not list its keys (no `ownKeys` call)', withTmp('pulsec-pre-m1-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.cjs': 'exports.x = 1;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });\n',
+    'unused.mjs': 'import { x } from "./d.cjs";\nglobalThis.__r = 42;\n',
+    'dead.mjs': 'import { x } from "./d.cjs";\nfunction unused() { return x; }\nglobalThis.__r = 43;\n',
+    'default.mjs': 'import d from "./d.cjs";\nglobalThis.__r = 44;\n',
+    'bare.mjs': 'import "./d.cjs";\nglobalThis.__r = 45;\n',
+    'mid.mjs': 'import { x } from "./d.cjs";\nexport const k = 1;\n',
+    'via.mjs': 'import { k } from "./mid.mjs";\nglobalThis.__r = k;\n',
+  });
+  await assertSameAsNode(tmp, ['unused.mjs', 'dead.mjs', 'default.mjs', 'bare.mjs', 'via.mjs']);
+}));
+
+test('M2: in iife output a direct eval in ES module code sees no `arguments`, and top-level `this` stays undefined', withTmp('pulsec-pre-m2-', async (tmp) => {
+  writeFiles(tmp, {
+    'c.cjs': 'module.exports = 1;\n',
+    'plain.mjs': 'export {};\nglobalThis.__r = eval("typeof arguments");\n',
+    'mixed.mjs': 'import x from "./c.cjs";\nglobalThis.__r = [x, eval("typeof arguments")];\n',
+    'nested.mjs': 'export {};\nfunction f() { return eval("typeof arguments"); }\nglobalThis.__r = [f(), (() => eval("typeof arguments"))()];\n',
+    // `this` only inside functions, methods and classes: still an arrow.
+    // (`this` in a class field or a static block counts as top-level: the detection over-reports there.)
+    'inner-this.mjs': 'export {};\nconst o = { m() { return this === o; } };\nclass K { m() { return this; } }\nfunction g() { return this; }\nglobalThis.__r = [o.m(), new K().m() instanceof K, g(), eval("typeof arguments")];\n',
+    // Top-level `this` without eval (the fix of the previous review): undefined, also with CommonJS beside it.
+    'top-this.mjs': 'export {};\nconst a = () => this;\nglobalThis.__r = [typeof this, typeof a(), typeof (() => { return this; })()];\n',
+    'top-this-cjs.mjs': 'import x from "./c.cjs";\nglobalThis.__r = [x, typeof this];\n',
+    // A direct eval inside a function reads that function's `arguments`: it may share the bundle with top-level `this`.
+    'fn-eval-this.mjs': 'export {};\nfunction f() { return eval("arguments.length"); }\nglobalThis.__r = [typeof this, f(1, 2)];\n',
+  });
+  await assertSameAsNode(tmp, ['plain.mjs', 'mixed.mjs', 'nested.mjs', 'inner-this.mjs', 'top-this.mjs', 'top-this-cjs.mjs', 'fn-eval-this.mjs'], { formats: ['iife'] });
+  // Both in one bundle: the eval would see the function's `arguments`, so the build fails.
+  writeFiles(tmp, {
+    'both.mjs': 'export {};\nglobalThis.t = typeof this;\nglobalThis.__r = eval("typeof arguments");\n',
+    'split-this.mjs': 'export const t = typeof this;\n',
+    'split.mjs': 'import { t } from "./split-this.mjs";\nglobalThis.__r = [t, eval("typeof arguments")];\n',
+  });
+  for (const entry of ['both.mjs', 'split.mjs']) {
+    for (const minify of [false, true]) {
+      assert.throws(() => bundle({ entry: path.join(tmp, entry), format: 'iife', minify }),
+        /calls eval\(\) directly, and module '[^']*' may read `this` at its top level/, `${entry} minify=${minify}`);
+    }
+    // (cjs output runs inside the CommonJS wrapper of the host, which has `arguments`: a known limit.)
+    await assertSameAsNode(tmp, entry, { formats: ['esm'] });
+  }
+  delete globalThis.t;
+}));
+
+test('M4: a parenthesized direct eval reads the import by name, and a direct eval cannot write an import', withTmp('pulsec-pre-m4-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.mjs': 'export const x = 42;\nexport let l = 1;\nexport default 7;\nexport function fn() { return 1; }\nexport class K {}\n',
+    'c.cjs': 'exports.c = 3;\n',
+    'paren.mjs': 'import { x as y } from "./d.mjs";\nglobalThis.__r = [(eval)("y"), ((eval))("y + 1"), (() => (eval)("y"))()];\n',
+    // `(0, eval)` and `eval?.()` stay indirect: they read the global scope.
+    'indirect.mjs': 'import "./clash.mjs";\nconst x = 2;\nglobalThis.__r = [x, (0, eval)("typeof x"), eval?.("typeof x")];\n',
+    'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
+    // Writes to read-only imports throw in the bundle too.
+    'write-ro.mjs': 'import { x } from "./d.mjs";\nimport * as ns from "./d.mjs";\nimport { c } from "./c.cjs";\nconst t = (s) => { try { eval(s); return "ok"; } catch (e) { return e.name; } };\nglobalThis.__r = [t("x = 7"), t("ns = 7"), t("c = 7"), (eval)("x"), x, c];\n',
+  });
+  await assertSameAsNode(tmp, ['paren.mjs', 'indirect.mjs', 'write-ro.mjs']);
+  delete globalThis.q;
+  // A writable binding behind the import (`let`, function, class, default expression): the build fails, also for reads.
+  writeFiles(tmp, {
+    'let.mjs': 'import { l } from "./d.mjs";\nlet err; try { eval("l = 7"); } catch (e) { err = e.name; }\nglobalThis.__r = [l, err];\n',
+    'let-paren.mjs': 'import { l } from "./d.mjs";\nglobalThis.__r = (eval)("l");\n',
+    'fn.mjs': 'import { fn } from "./d.mjs";\nglobalThis.__r = eval("fn()");\n',
+    'cls.mjs': 'import { K } from "./d.mjs";\nglobalThis.__r = eval("typeof K");\n',
+    'def.mjs': 'import d from "./d.mjs";\nglobalThis.__r = eval("d");\n',
+  });
+  for (const [entry, name] of [['let.mjs', 'l'], ['let-paren.mjs', 'l'], ['fn.mjs', 'fn'], ['cls.mjs', 'K'], ['def.mjs', 'd']]) {
+    for (const format of ['esm', 'cjs', 'iife']) {
+      for (const minify of [false, true]) {
+        assert.throws(() => bundle({ entry: path.join(tmp, entry), format, minify }),
+          new RegExp(`calls eval\\(\\) directly, which may assign the import '${name}'`), `${entry} ${format} minify=${minify}`);
+      }
+    }
+  }
+}));
+
+test('M5: a CommonJS module reached first through an uncalled require() runs at the place of a later static import', withTmp('pulsec-pre-m5-', async (tmp) => {
+  const log = '(globalThis.__log ||= []).push';
+  const done = 'globalThis.__r = [globalThis.__log, typeof v === "undefined" ? null : v]; delete globalThis.__log;\n';
+  const common = {
+    'a.cjs': `${log}("a"); exports.load = () => require("./c.cjs");\n`,
+    'c.cjs': `${log}("c"); exports.v = 5;\n`,
+    'b.mjs': `${log}("b"); export {};\n`,
+    'd.cjs': `${log}("d");\n`,
+    'f.mjs': `${log}("f");\n`,
+    'x.mjs': `${log}("x");\n`,
+  };
+  // Each case in its own directory: Node runs every module once per process.
+  const cases = {
+    main: { 'e.mjs': `import "./a.cjs"; import "./c.cjs"; import "./b.mjs";\n${done}` },
+    // The static import of c sits in a dependency: c runs before that dependency's next import.
+    w1: { 'dd.mjs': `import "./c.cjs"; import "./f.mjs"; ${log}("d");\n`, 'e.mjs': `import "./a.cjs"; import "./dd.mjs";\n${done}` },
+    // The next module placed is another CommonJS module: c runs before it.
+    w2: { 'e.mjs': `import "./x.mjs"; import "./a.cjs"; import "./c.cjs"; import "./d.cjs";\n${done}` },
+    // Names read from c, and a re-export of it.
+    named: { 'e.mjs': `import "./a.cjs"; import { v } from "./c.cjs"; import "./b.mjs";\n${done}` },
+    reexp: { 'm.mjs': `export { v } from "./c.cjs"; ${log}("m");\n`, 'e.mjs': `import "./a.cjs"; import { v } from "./m.mjs"; import "./b.mjs";\n${done}` },
+    // A require() that runs at once keeps c inside its requirer.
+    eager: { 'a.cjs': `${log}("a"); require("./c.cjs");\n`, 'e.mjs': `import "./a.cjs"; import "./b.mjs"; import "./c.cjs";\n${done}` },
+  };
+  const files = {};
+  for (const [dir, own] of Object.entries(cases)) {
+    for (const [name, src] of Object.entries({ ...common, ...own })) files[`${dir}/${name}`] = src;
+  }
+  for (const dir of Object.keys(cases)) fs.mkdirSync(path.join(tmp, dir));
+  writeFiles(tmp, files);
+  await assertSameAsNode(tmp, Object.keys(cases).map((dir) => `${dir}/e.mjs`));
+}));
+
+test('esm output: an external import whose local is named like a global that generated code reads is renamed', withTmp('pulsec-pre-ext-builtin-', async (tmp) => {
+  const ext = { external: ['node:path'] };
+  writeFiles(tmp, {
+    'c.cjs': 'exports.v = 5;\n',
+    'dep.mjs': 'export const d = 6;\n',
+    // Each import form, with names the helpers (`__toESM`, `__esmNS`, ...) read from the global scope.
+    'forms.mjs': 'import Object from "node:path";\nimport * as Symbol from "node:path";\nimport { sep as Reflect, join as Promise } from "node:path";\nimport Proxy, { basename as TypeError } from "node:path";\nimport * as globalThis from "node:path";\nimport { v } from "./c.cjs";\nimport * as cns from "./c.cjs";\nimport * as dns from "./dep.mjs";\nexport { Object as O };\nexport * from "./c.cjs";\nglobalThis.join;\nconst g = Function("return this")();\ng.__r = [typeof Object.join, typeof Symbol.sep, Reflect, Promise("a", "b"), typeof Proxy, TypeError("/x/y"), typeof globalThis.join, v, cns.v, dns.d, Object.keys(dns), typeof g.Object.create];\n',
+    'syntax.mjs': 'import { sep as SyntaxError } from "node:path";\nimport * as ns from "./c.cjs";\nconst g = Function("return this")();\ng.__r = [SyntaxError, ns.v, typeof Object.create];\n',
+  });
+  await assertSameAsNode(tmp, ['forms.mjs', 'syntax.mjs'], { formats: ['esm', 'cjs'], modes: ['host'], bundleOptions: ext });
+  const code = bundle({ entry: path.join(tmp, 'forms.mjs'), format: 'esm', ...ext }).code;
+  assert.match(code, /import \{ "default" as Object\$1 \} from "node:path"/);
+}));
+
+test('B14: user bindings named like any generated name the bundle would use do not change the result', withTmp('pulsec-pre-b14-', async (tmp) => {
+  const gen = /__(?:cjs_m|ns_exp_m|cjs_exp_m|ext_chk_[me]|ext_star_m|ext_nsx_m|fin_ns_m|reexp_ns_m|reexp_lazy_m|cstar_m|require_m|get_ns_m|lazy_ns_m|ns_ext_m|import_m|load_m|args_m)\d+(?:_\d+)?\b/g;
+  const harvest = (res) => [...new Set((res.chunks ?? [res]).flatMap((c) => [...c.code.matchAll(gen)].map((m) => m[0])))].sort();
+  const base = {
+    'c.cjs': 'exports.a = 1;\nexports.b = 2;\n',
+    'lazy.mjs': 'await 0;\nexport * from "./c.cjs";\nexport * as ns from "./star.mjs";\nexport const t = 1;\n',
+    'star.mjs': 'export * from "./c.cjs";\nexport const s = 3;\n',
+  };
+  const entry = (names) => `import { a } from "./c.cjs";\nimport d from "./c.cjs";\nimport { u } from "./user.mjs";\nimport { seen } from "./reader.mjs";\n${names.map((n, i) => `const ${n} = "e${i}";\n`).join('')}` +
+    `export * from "./star.mjs";\nexport const r = [a, d.b];\nglobalThis.__r = import("./lazy.mjs").then((m) => [m.a, m.t, m.ns.s, m.ns.a, r, u, seen, [${names.join(', ')}]]);\n`;
+  const user = (names) => `${names.map((n, i) => `const ${n} = "u${i}";\n`).join('')}export const u = [${names.map((n) => `${n}, ((${n}) => ${n})(7), (() => { const ${n} = 8; return ${n}; })()`).join(', ')}];\n`;
+  const reader = (names) => `export const seen = [${names.map((n) => `typeof ${n}`).join(', ')}];\n`;
+  const plain = (dir) => writeFiles(dir, { ...base, 'e.mjs': entry([]), 'user.mjs': user([]), 'reader.mjs': reader([]) });
+  plain(tmp);
+  const names = new Set();
+  for (const format of ['esm', 'cjs', 'iife']) for (const minify of [false]) names.add(harvest(bundle({ entry: path.join(tmp, 'e.mjs'), format, minify })));
+  const all = [...new Set([...names].flat())];
+  // Names of other modules' ids too: the ids move once these names are taken.
+  for (const n of [...all]) for (let k = 0; k < 6; k++) all.push(n.replace(/\d+(?=(_\d+)?$)/, String(k)));
+  const used = [...new Set(all)].sort();
+  assert.ok(used.some((n) => n.startsWith('__cjs_m')) && used.some((n) => n.startsWith('__fin_ns_m')) && used.some((n) => n.startsWith('__cstar_m')), used.join(' '));
+  const dir = path.join(tmp, 'named');
+  fs.mkdirSync(dir);
+  writeFiles(dir, { ...base, 'e.mjs': entry(used), 'user.mjs': user(used), 'reader.mjs': reader(used) });
+  await assertSameAsNode(dir, 'e.mjs');
+}));
+
+test('`export *` of a CommonJS module that re-exports a bundled ES module: esm lists the names Node detects', withTmp('pulsec-pre-cjs-star-esm-', async (tmp) => {
+  const esm = { 'esm.mjs': 'export const x = 1;\nexport default 2;\n' };
+  const cases = {
+    // require() of an ES module returns its namespace: Node detects no names.
+    only: { 'c.cjs': 'module.exports = require("./esm.mjs");\n' },
+    beside: { 'c.cjs': 'exports.y = 3;\nmodule.exports = require("./esm.mjs");\n' },
+    // Also through another CommonJS module.
+    via: { 'c.cjs': 'module.exports = require("./d.cjs");\n', 'd.cjs': 'exports.v = 6;\nmodule.exports = require("./esm.mjs");\n' },
+  };
+  // (`y` is a name Node detects: it reads undefined from the namespace, in every format.)
+  const expectCopied = { only: { x: 1, z: 5 }, beside: { x: 1, y: '<undefined>', z: 5 } };
+  const failures = [];
+  for (const [name, own] of Object.entries(cases)) {
+    const files = { ...esm, ...own, 'entry.mjs': 'export * from "./c.cjs";\nexport const z = 5;\n' };
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, files);
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['esm'] }).then((f) => f.map((x) => `${name}: ${x}`)));
+    fs.rmSync(path.join(dir, 'entry_mjs'), { recursive: true });
+    // cjs and iife copy the names at run time. (Not `via`: there the ES module runs after the CommonJS module that
+    // requires it, the evaluation time of a required ES module that B13 leaves to the evaluation plan.)
+    if (name === 'via') continue;
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['cjs', 'iife'], expect: expectCopied[name] }).then((f) => f.map((x) => `${name}: ${x}`)));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));
+
+test('B11: a TypeScript file without import or export is bundled as a script, as Node runs it', withTmp('pulsec-pre-b11-', async (tmp) => {
+  // Non-strict code tells a script from a module: `this` of a plain call is the global object there.
+  const mode = 'function mode(): string { return (function (this: unknown) { return typeof this; })(); }\n';
+  writeFiles(tmp, {
+    'plain.ts': 'globalThis.__r = (function () { return typeof this; })();\n',
+    'typed.ts': `const x: number = 1;\nfunction f(a: string): string { return a + x; }\n${mode}globalThis.__r = [f("v"), mode()];\n`,
+    'erased.ts': `interface I { a: number }\ntype T = string;\nconst o: I = { a: 2 };\nconst t: T = "t";\n${mode}globalThis.__r = [o.a, t, mode()];\n`,
+    'erased2.ts': `interface I { a: number }\nconst o: I = { a: 3 };\n${mode}globalThis.__s = [o.a, mode()];\n`,
+    'from-esm.mjs': 'import "./erased2.ts";\nglobalThis.__r = [globalThis.__s, "esm"];\n',
+    // With an export it is a module: strict.
+    'module.ts': `export const a: number = 1;\n${mode}globalThis.__r = [a, mode()];\n`,
+  });
+  // (esm output runs a script beside ES module code in strict mode, the limit B6 leaves: only cjs and iife keep it
+  // non-strict. esm output is checked without the mode below.)
+  await assertSameAsNode(tmp, ['plain.ts', 'typed.ts', 'erased.ts', 'from-esm.mjs', 'module.ts'], { formats: ['cjs', 'iife'] });
+  delete globalThis.__s;
+  writeFiles(tmp, {
+    'esm-typed.ts': 'const x: number = 1;\ninterface I { a: number }\nconst o: I = { a: 2 };\nfunction f(a: string): string { return a + x; }\nglobalThis.__r = [f("v"), o.a];\n',
+  });
+  await assertSameAsNode(tmp, ['esm-typed.ts'], { formats: ['esm'] });
+}));
+
+test('a CommonJS module required only inside a function and imported before an ES module runs at its import', withTmp('pulsec-pre-lazyreq-order-', async (tmp) => {
+  // Node runs r, c, x: the static import of c.cjs runs it before x.mjs, whatever the uncalled require() in r.cjs.
+  writeFiles(tmp, {
+    'r.cjs': '(globalThis.__r ||= []).push("r");\nexports.load = () => require("./c.cjs");\n',
+    'c.cjs': '(globalThis.__r ||= []).push("c");\nexports.cx = 5;\n',
+    'x.mjs': '(globalThis.__r ||= []).push("x");\nexport {};\n',
+    'e.mjs': 'import r from "./r.cjs";\nimport { cx } from "./c.cjs";\nimport "./x.mjs";\nglobalThis.__r.push(cx, typeof r.load);\n',
+    // The same with the require() called later (own modules: Node caches them across entries).
+    'r2.cjs': '(globalThis.__r ||= []).push("r");\nexports.load = () => require("./c2.cjs");\n',
+    'c2.cjs': '(globalThis.__r ||= []).push("c");\nexports.cx = 5;\n',
+    'x2.mjs': '(globalThis.__r ||= []).push("x");\nexport {};\n',
+    'e2.mjs': 'import r from "./r2.cjs";\nimport { cx } from "./c2.cjs";\nimport "./x2.mjs";\nglobalThis.__r.push(cx, r.load().cx);\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs', 'e2.mjs']);
+}));
+
+test('an unread namespace import of a CommonJS module does not list its keys', withTmp('pulsec-pre-ns-unread-', async (tmp) => {
+  // Node lists the names of CommonJS from the source, never through ownKeys; an unread `import * as` needs no names.
+  // Each entry has its own modules, since Node caches a module across the entries of one test.
+  const proxy = (tag) => `(globalThis.__r ||= []).push("eval:${tag}");\nexports.pa = 1;\nconst T = (t) => globalThis.__r.push(t + ":${tag}");\n` +
+    'module.exports = new Proxy({ pa: 1, pb: 2 }, {\n  ownKeys(t) { T("ownKeys"); return Reflect.ownKeys(t); },\n  getPrototypeOf(t) { T("getPrototypeOf"); return Reflect.getPrototypeOf(t); },\n});\n';
+  writeFiles(tmp, {
+    'px.cjs': proxy('px'),
+    'pxu.mjs': 'import * as pxn from "./px.cjs";\n(globalThis.__r ||= []).push("eval:pxu");\nexport const pxv = [];\n',
+    'e.mjs': 'import { pxv } from "./pxu.mjs";\nglobalThis.__r.push(pxv.length);\n',
+    // Two unread namespace imports beside a used one.
+    'qa.cjs': proxy('qa'),
+    'qb.cjs': proxy('qb'),
+    // (A used named import may list the keys once, the esbuild convention; this one is a plain object.)
+    'qc.cjs': 'exports.pa = 1;\n',
+    'e3.mjs': 'import * as a from "./qa.cjs";\nimport * as b from "./qb.cjs";\nimport { pa } from "./qc.cjs";\nglobalThis.__r.push(pa);\n',
+    // Read only in a function that never runs: still read, so the names may be listed, but at most once.
+    'py.cjs': proxy('py'),
+    'pxf.mjs': 'import * as pyn from "./py.cjs";\nexport function f() { return pyn.pa; }\n(globalThis.__r ||= []).push("eval:pxf");\n',
+    'e2.mjs': 'import { f } from "./pxf.mjs";\nglobalThis.__r.push(typeof f);\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs', 'e3.mjs']);
+  const out = path.join(tmp, 'out');
+  fs.mkdirSync(out, { recursive: true });
+  for (const format of ['esm', 'cjs', 'iife']) {
+    const code = bundle({ entry: path.join(tmp, 'e2.mjs'), format }).code;
+    const r = await runOutput(code, format, 'host', out);
+    assert.deepEqual(r.filter((x) => !/^(ownKeys|getPrototypeOf):/.test(x)), ['eval:py', 'eval:pxf', 'function'], format);
+    assert.ok(r.filter((x) => x === 'ownKeys:py').length <= 1, `${format}: ${JSON.stringify(r)}`);
+  }
+}));
+
+test('a free read of a global named like a fixed helper reads the global, not the helper', withTmp('pulsec-pre-fixed-helpers-', async (tmp) => {
+  const names = ['__esmR', '__esmNS', '__commonJS', '__toESM'];
+  writeFiles(tmp, {
+    'set.mjs': `${names.map((n, i) => `globalThis.${n} = "g${i}";`).join(' ')}\nexport {};\n`,
+    'dep.cjs': 'exports.v = 1;\n',
+    // A lazily loaded module (the evaluator `__esmR`) with a hoisted function, a namespace (`__esmNS`) and CommonJS.
+    'lz.mjs': 'export let w = 2;\nexport function hf() { return w; }\n',
+    'e.mjs': `import "./set.mjs";\nimport * as ns from "./dep.cjs";\nimport { v } from "./dep.cjs";\nglobalThis.__r = import("./lz.mjs").then((m) => [v, ns.v, m.w, m.hf(), ${names.join(', ')}, ${names.map((n) => `typeof ${n}`).join(', ')}]);\n`,
+    // The names with the suffix the helpers would take next, read as well.
+    'set2.mjs': `${names.map((n, i) => `globalThis.${n} = "h${i}"; globalThis.${n}_1 = "s${i}";`).join(' ')}\nexport {};\n`,
+    'dep2.cjs': 'exports.v = 3;\n',
+    'lz2.mjs': 'export let w = 4;\n',
+    'e2.mjs': `import "./set2.mjs";\nimport * as ns from "./dep2.cjs";\nglobalThis.__r = import("./lz2.mjs").then((m) => [ns.v, m.w, ${names.join(', ')}, ${names.map((n) => `${n}_1`).join(', ')}]);\n`,
+    // Read only by a CommonJS module.
+    'set3.cjs': `${names.map((n, i) => `globalThis.${n} = "c${i}";`).join(' ')}\n`,
+    'r3.cjs': `require("./set3.cjs");\nmodule.exports = [${names.map((n) => `typeof ${n} === "string" ? ${n} : typeof ${n}`).join(', ')}];\n`,
+    'e3.mjs': 'import r from "./r3.cjs";\nimport * as ns from "./dep.cjs";\nglobalThis.__r = [r, ns.v];\n',
+  });
+  try {
+    // Only the host: the empty context has no globals set by an earlier entry, and each entry sets its own.
+    await assertSameAsNode(tmp, ['e.mjs', 'e2.mjs', 'e3.mjs'], { modes: ['host'] });
+  } finally {
+    for (const n of names) { delete globalThis[n]; delete globalThis[`${n}_1`]; }
+  }
+}));
+
+test('a hoisted function of a module with top-level await keeps apart from a name it imports', withTmp('pulsec-pre-hfn-', async (tmp) => {
+  writeFiles(tmp, {
+    'other.mjs': 'function __hfn_0() { return 7; }\nfunction __hfn_1() { return 8; }\nexport { __hfn_0 as g, __hfn_1 as g1 };\n',
+    'th.mjs': 'import { g as k, g1 as k1 } from "./other.mjs";\nawait 0;\nexport function f() { return k() + k1(); }\nexport function f2() { return 1; }\n',
+    'e.mjs': 'import { f, f2 } from "./th.mjs";\nglobalThis.__r = [f(), f2()];\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs'], { formats: ['esm'] });
 }));

@@ -257,6 +257,49 @@ static bool ends_with_ci(const char *s, const char *suf) {
   return true;
 }
 
+/* The full native TypeScript compiler (its proved parser takes at most 1 MiB). Returns 1 and sets `m->js` on success,
+ * 0 when it cannot strip the file or the file is not of a kind it may take (a script unless `accept_script`, a module
+ * when `script_only`), -1 when out of memory. */
+static int bnd_ts_full_strip(bnd_mod_t *m, bool want_sm, bool accept_script, bool script_only) {
+  if (m->raw_len > 1048576U) return 0;
+  void *ws = tmt_workspace_alloc();
+  if (!ws) return -1;
+  bool checked = false, complete = false, script = false, owned_out = false;
+  tmt_parameter_route prop = TMT_PARAMETER_NONE;
+  tmt_run_log runs = { NULL, 0, 0, false };
+  size_t fb_len = 0;
+  char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
+    TMT_ENUMS_UNKNOWN, !script_only, accept_script, &fb_len, &checked, &complete, &script, &prop,
+    want_sm ? &runs : NULL, &owned_out, UINT32_MAX);
+  int res = 0;
+  if (fb && complete && (!script || accept_script) && (script || !script_only)) {
+    uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
+    if (owned) {
+      if (fb_len > 0) memcpy(owned, fb, fb_len);
+      owned[fb_len] = '\0';
+      m->js = owned;
+      m->js_len = (uint32_t)fb_len;
+      if (!runs.failed && runs.count > 0 && runs.items) {
+        bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
+        if (cr) {
+          for (size_t ri = 0; ri < runs.count; ri++) {
+            cr[ri] = (bnd_ts_run_t){ runs.items[ri].out, runs.items[ri].src, runs.items[ri].length };
+          }
+          m->ts_runs = cr;
+          m->ts_run_count = (uint32_t)runs.count;
+        }
+      }
+      res = 1;
+    } else {
+      res = -1;
+    }
+  }
+  free(runs.items);
+  if (owned_out) free(fb);
+  tmt_workspace_free(ws);
+  return res;
+}
+
 static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
   if (ends_with_ci(m->path, ".json")) {
     m->is_json = true;
@@ -305,6 +348,25 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     ? tmt_fast_strip_tsx(m->raw_src, m->raw_len, 0, out_buf, &out_len, &edited, &lower_buf)
     : tmt_fast_strip_module_ex(m->raw_src, m->raw_len, 0, true, out_buf, &out_len, &edited, &lower_buf);
 
+  /* Without `import` or `export`, a TypeScript file is a script (as TypeScript emits it and Node runs it), but the fast
+   * path ends it with `export {};` to make it a module. Ask the full compiler, and keep a script a script. An `.mts`
+   * file, or one in a `"type": "module"` package, is a module whatever its syntax. */
+  static const char marker[] = "export {};\n";
+  const size_t mlen = sizeof(marker) - 1U;
+  const bool may_be_script = !is_tsx && !m->has_esm && !ends_with_ci(m->path, ".mts");
+  const bool marker_added = may_be_script && emitted && !lower_buf.failed && out_len >= mlen &&
+                            memcmp(emitted + out_len - mlen, marker, mlen) == 0 &&
+                            !(m->raw_len >= mlen && memcmp(m->raw_src + m->raw_len - mlen, marker, mlen) == 0);
+  if (marker_added) {
+    /* Only a script answer replaces the fast path's module. */
+    int r = bnd_ts_full_strip(m, want_sm, true, true);
+    if (r != 0) {
+      free(out_buf);
+      free(lower_buf.data);
+      free(lower_buf.runs);
+      return r > 0;
+    }
+  }
   if (emitted && !lower_buf.failed) {
     /* Zero-copy ownership transfer when emitted points to out_buf or lower_buf.data! */
     if (emitted == out_buf && out_len < scratch_cap) {
@@ -354,43 +416,11 @@ static bool strip_to_owned_js(bnd_mod_t *m, bool want_sm) {
     return false;
   }
 
-  /* Fallback to full native FStar/Pulse TypeScript compiler (enforce 1 MiB precondition of proved parser!) */
-  if (m->raw_len <= 1048576U) {
-    void *ws = tmt_workspace_alloc();
-    bool checked = false, complete = false, script = false, owned_out = false;
-    tmt_parameter_route prop = TMT_PARAMETER_NONE;
-    tmt_run_log runs = { NULL, 0, 0, false };
-    size_t fb_len = 0;
-    char *fb = tmt_emit_annotated_module_ws(ws, m->raw_src, m->raw_len,
-      TMT_ENUMS_UNKNOWN, true, false, &fb_len, &checked, &complete, &script, &prop,
-      want_sm ? &runs : NULL, &owned_out, UINT32_MAX);
-    if (fb && complete && !script) {
-      uint8_t *owned = (uint8_t *)malloc(fb_len + 1U);
-      if (owned) {
-        if (fb_len > 0) memcpy(owned, fb, fb_len);
-        owned[fb_len] = '\0';
-        m->js = owned;
-        m->js_len = (uint32_t)fb_len;
-        if (!runs.failed && runs.count > 0 && runs.items) {
-          bnd_ts_run_t *cr = (bnd_ts_run_t *)malloc(runs.count * sizeof(bnd_ts_run_t));
-          if (cr) {
-            for (size_t ri = 0; ri < runs.count; ri++) {
-              cr[ri] = (bnd_ts_run_t){ runs.items[ri].out, runs.items[ri].src, runs.items[ri].length };
-            }
-            m->ts_runs = cr;
-            m->ts_run_count = (uint32_t)runs.count;
-          }
-        }
-      }
-      free(runs.items);
-      if (owned_out) free(fb);
-      tmt_workspace_free(ws);
-      return owned != NULL;
-    }
-    free(runs.items);
-    if (owned_out) free(fb);
-    tmt_workspace_free(ws);
-  }
+  /* Fallback to the full native TypeScript compiler. A script stays a script (see `may_be_script`). */
+  int fr = 0;
+  if (!m->has_esm && !ends_with_ci(m->path, ".mts")) fr = bnd_ts_full_strip(m, want_sm, true, true);
+  if (fr == 0) fr = bnd_ts_full_strip(m, want_sm, false, false);
+  if (fr != 0) return fr > 0;
 
   m->parse_failed = true;
   m->parse_error = bnd_strdup("Unsupported TypeScript syntax in bundler native compiler");
@@ -2586,7 +2616,8 @@ static void bnd_prescan_block_decls(
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   if (!strip_to_owned_js(m, want_sm)) {
     m->parse_failed = true;
-    if (!m->parse_error) m->parse_error = bnd_strdup("Failed to strip or allocate module source");
+    /* Every failure but an allocation failure sets its own message. */
+    if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory stripping module source");
     return false;
   }
 
@@ -2636,7 +2667,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   bool has_arguments_name = false;
   for (uint32_t ti = 0; ti < n; ti++) {
     const bnd_tok_t *t = &toks[ti];
-    if (t->kind != BT_IDENT || t->len < 8U) continue;
+    if (t->kind != BT_IDENT || t->len < 6U) continue;
     const uint8_t *name = src + t->start;
     if (b_tok_eq(src, t, "arguments", 9U)) has_arguments_name = true;
     if (name[0] != '_' || name[1] != '_') continue;
@@ -2650,6 +2681,27 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         /* Namespace import locals `__ns_m<mid>_<import>` */
         (t->len > 6U && memcmp(name, "__ns_m", 6U) == 0)) {
       if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
+    }
+    /* Identifiers that start like a fixed helper (`__esmR`, `__esmNS`, `__commonJS`, `__toESM`) or a hoisted function
+     * (`__hfn_`): the bundle names its helpers apart from all of them (a free one reads a global). */
+    static const char *const fixed[] = { "__esmR", "__esmNS", "__commonJS", "__toESM", "__hfn_" };
+    for (size_t fi = 0; fi < sizeof(fixed) / sizeof(fixed[0]); fi++) {
+      const uint32_t fl = (uint32_t)strlen(fixed[fi]);
+      if (t->len >= fl && memcmp(name, fixed[fi], fl) == 0) {
+        if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
+      }
+    }
+    /* `__reexp_ns_m<id>_<n>`, `__reexp_lazy_m<id>_<n>`, `__cstar_m<id>_<n>`: keep `<prefix><id>`, which then names
+     * no helper of the bundle (any `<n>` would clash otherwise). */
+    static const char *const indexed[] = { "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m", "__cjs_m", "__ns_exp_m", "__cjs_exp_m",
+                                           "__ext_chk_m", "__ext_chk_e", "__ext_star_m", "__ext_nsx_m", "__fin_ns_m",
+                                           "__import_m", "__load_m", "__get_ns_m", "__args_m", "__require_m", "__lazy_ns_m", "__ns_ext_m" };
+    for (size_t pi = 0; pi < sizeof(indexed) / sizeof(indexed[0]); pi++) {
+      const uint32_t pl = (uint32_t)strlen(indexed[pi]);
+      if (t->len <= pl || memcmp(name, indexed[pi], pl) != 0) continue;
+      uint32_t de = pl;
+      while (de < t->len && name[de] >= '0' && name[de] <= '9') de++;
+      if (de > pl && !bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, de))) goto oom;
     }
   }
 
@@ -3062,6 +3114,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   /* Track function/class brace depth separately from plain blocks (`if`/`try`/`for`) for exact TLA detection */
   uint32_t fn_brace_sp = 0;
   uint32_t fn_depth = 0;
+  /* Function and method bodies (not arrow or class bodies) open around the current token: `this` inside none of them
+   * is the module's own `this`. Bit 0x10 of `fn_brace_stack` marks such a body. */
+  uint32_t this_fn_depth = 0;
   bool pending_fn_brace = false;
   /* Classes whose header has been entered and whose body `{` has not: they nest (a class in the
    * heritage of another), and the innermost body comes first. `cls_named_stack[i]` is 1 when the
@@ -3158,6 +3213,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     bool for_single_stmt_pop = false;
 
     for (uint32_t k = ts; k <= te; k++) {
+      if (this_fn_depth == 0U && toks[k].kind == BT_IDENT && !(toks[k].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[k], "this", 4U)) {
+        m->may_use_top_this = true;
+      }
       /* A line break that ends the expression statement a concise arrow body belongs to ends the body.
        * Not while a body is still due: the `{` after a function's or method's `)` or a block arrow's
        * `=>`, and everything up to the `{` of a class body, continue the header whatever the line breaks. */
@@ -3375,6 +3433,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
          * function or class body */
         if (fn_brace_sp < nest_cap) {
           fn_brace_stack[fn_brace_sp] = !is_fn_blk ? 0U : (cls_has_name_frame ? 3U : ((!is_cls && pending_arrow_body) ? 2U : 1U));
+          if (is_fn_blk && !is_cls && !pending_arrow_body) {
+            fn_brace_stack[fn_brace_sp] |= 0x10U;
+            this_fn_depth++;
+          }
         }
         pending_arrow_body = false;
         fn_brace_sp++;
@@ -3412,9 +3474,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bool had_name_frame = false;
         if (fn_brace_sp > 0) {
           fn_brace_sp--;
-          if (fn_brace_sp < nest_cap && fn_brace_stack[fn_brace_sp]) {
-            was_arrow_body = (fn_brace_stack[fn_brace_sp] == 2U);
-            had_name_frame = (fn_brace_stack[fn_brace_sp] == 3U);
+          if (fn_brace_sp < nest_cap && (fn_brace_stack[fn_brace_sp] & 0x10U) && this_fn_depth > 0U) this_fn_depth--;
+          if (fn_brace_sp < nest_cap && (fn_brace_stack[fn_brace_sp] & 0x0FU)) {
+            was_arrow_body = ((fn_brace_stack[fn_brace_sp] & 0x0FU) == 2U);
+            had_name_frame = ((fn_brace_stack[fn_brace_sp] & 0x0FU) == 3U);
             if (fn_depth > 0) fn_depth--;
           }
         }
@@ -3535,7 +3598,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       if (b_tok_eq(src, &toks[k], "eval", 4U) || b_tok_eq(src, &toks[k], "with", 4U)) {
         m->has_eval_or_with = true;
         /* A direct `eval(...)` reads any name in scope, including import bindings, by its spelling. */
-        if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
+        /* `(eval)(...)` and `((eval))(...)` are direct too: a parenthesized name is still a reference to it. */
+        uint32_t ev_close = 0U, ev_open = 0U;
+        while (k + ev_close + 1U <= te && b_is_p(src, &toks[k + ev_close + 1U], ')')) ev_close++;
+        while (ev_open < k - ts && b_is_p(src, &toks[k - ev_open - 1U], '(')) ev_open++;
+        const bool paren_call = ev_close > 0U && ev_open >= ev_close && k + ev_close + 1U <= te &&
+                                b_is_p(src, &toks[k + ev_close + 1U], '(');
+        if (paren_call && toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS)) {
+          m->has_direct_eval = true;
+          if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+        } else if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
             b_is_p(src, &toks[k + 1U], '(')) {
           const uint8_t ctx = (obj_sp > 0 && obj_sp <= nest_cap) ? obj_stack[obj_sp - 1U] : 0U;
           const bnd_tok_t *pv = k > ts ? &toks[k - 1U] : NULL;
@@ -3546,7 +3618,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}') || b_is_p(src, pv, '*') ||
              (pv->kind == BT_IDENT && (b_tok_eq(src, pv, "static", 6U) || b_tok_eq(src, pv, "async", 5U) ||
                                        b_tok_eq(src, pv, "get", 3U) || b_tok_eq(src, pv, "set", 3U))));
-          if (!is_name && !is_obj_method && !is_cls_method) m->has_direct_eval = true;
+          if (!is_name && !is_obj_method && !is_cls_method) {
+            m->has_direct_eval = true;
+            if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+          }
         }
       }
 
@@ -3768,6 +3843,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     obj_sp = 0;
     fn_brace_sp = 0;
     fn_depth = 0;
+    this_fn_depth = 0;
   }
   if (m->parse_failed) goto oom;
 
@@ -3816,4 +3892,229 @@ oom:
   m->parse_failed = true;
   m->parse_error = bnd_strdup("Out of memory while parsing module");
   return false;
+}
+
+/* -------------------------------------------------------------------------
+ * Static export names of a CommonJS module, as Node's cjs-module-lexer reads them
+ * ------------------------------------------------------------------------- */
+
+void bnd_cjs_names_free(bnd_cjs_names_t *n) {
+  if (!n) return;
+  for (uint32_t i = 0; i < n->count; i++) free(n->names[i]);
+  free(n->names);
+  free(n->reexport_starts);
+  memset(n, 0, sizeof(*n));
+}
+
+static void cjs_names_add(bnd_cjs_names_t *out, char *name) {
+  if (!name) { out->oom = true; return; }
+  for (uint32_t i = 0; i < out->count; i++) {
+    if (strcmp(out->names[i], name) == 0) { free(name); return; }
+  }
+  if (out->count >= out->cap) {
+    uint32_t nc = out->cap ? out->cap * 2U : 8U;
+    char **na = (char **)realloc(out->names, (size_t)nc * sizeof(char *));
+    if (!na) { free(name); out->oom = true; return; }
+    out->names = na;
+    out->cap = nc;
+  }
+  out->names[out->count++] = name;
+}
+
+static void cjs_names_add_tok(bnd_cjs_names_t *out, const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind == BT_STRING) { cjs_names_add(out, unquote_str(src, t)); return; }
+  char *s = (char *)malloc((size_t)t->len + 1U);
+  if (s) { memcpy(s, src + t->start, t->len); s[t->len] = '\0'; }
+  cjs_names_add(out, s);
+}
+
+static void cjs_names_add_reexport(bnd_cjs_names_t *out, uint32_t require_start) {
+  if (out->reexport_count >= out->reexport_cap) {
+    uint32_t nc = out->reexport_cap ? out->reexport_cap * 2U : 4U;
+    uint32_t *na = (uint32_t *)realloc(out->reexport_starts, (size_t)nc * sizeof(uint32_t));
+    if (!na) { out->oom = true; return; }
+    out->reexport_starts = na;
+    out->reexport_cap = nc;
+  }
+  out->reexport_starts[out->reexport_count++] = require_start;
+}
+
+static inline bool cjs_tok_is(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i, const char *lit) {
+  return i < n && toks[i].len == strlen(lit) && memcmp(src + toks[i].start, lit, toks[i].len) == 0 &&
+         (toks[i].kind == BT_PUNCT || toks[i].kind == BT_IDENT);
+}
+
+static inline bool cjs_tok_kind(const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind) {
+  return i < n && toks[i].kind == kind;
+}
+
+/* `require("x")` at `i` (four tokens). */
+static bool cjs_is_require_call(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  return cjs_tok_is(src, toks, n, i, "require") && cjs_tok_is(src, toks, n, i + 1U, "(") &&
+         cjs_tok_kind(toks, n, i + 2U, BT_STRING) && cjs_tok_is(src, toks, n, i + 3U, ")");
+}
+
+/* `exports` or `module.exports` at `i`, not a property (`o.exports`): the index after it, or 0. */
+static uint32_t cjs_exports_ref_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  if (i > 0U && (cjs_tok_is(src, toks, n, i - 1U, ".") || cjs_tok_is(src, toks, n, i - 1U, "?."))) return 0U;
+  if (cjs_tok_is(src, toks, n, i, "exports") && toks[i].kind == BT_IDENT) return i + 1U;
+  if (cjs_tok_is(src, toks, n, i, "module") && toks[i].kind == BT_IDENT && cjs_tok_is(src, toks, n, i + 1U, ".") &&
+      cjs_tok_is(src, toks, n, i + 2U, "exports")) return i + 3U;
+  return 0U;
+}
+
+/* The descriptor of `Object.defineProperty(exports, "a", <descriptor>)` from its `{` at `i`, in the forms the
+ * lexer reads: `{ [enumerable: true,] value: ...` or `{ [enumerable: true,] get[: function [name]]() { return
+ * a[.b | ["b"]][;] }[,] })`. */
+static bool cjs_descriptor_is_readable(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  if (!cjs_tok_is(src, toks, n, i, "{")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, "enumerable")) {
+    if (!cjs_tok_is(src, toks, n, i + 1U, ":") || !cjs_tok_is(src, toks, n, i + 2U, "true") ||
+        !cjs_tok_is(src, toks, n, i + 3U, ",")) return false;
+    i += 4U;
+  }
+  if (cjs_tok_is(src, toks, n, i, "value")) return cjs_tok_is(src, toks, n, i + 1U, ":");
+  if (!cjs_tok_is(src, toks, n, i, "get")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, ":")) {
+    if (!cjs_tok_is(src, toks, n, i + 1U, "function")) return false;
+    i += 2U;
+    if (cjs_tok_kind(toks, n, i, BT_IDENT)) i++;
+  }
+  if (!cjs_tok_is(src, toks, n, i, "(") || !cjs_tok_is(src, toks, n, i + 1U, ")") || !cjs_tok_is(src, toks, n, i + 2U, "{") ||
+      !cjs_tok_is(src, toks, n, i + 3U, "return") || !cjs_tok_kind(toks, n, i + 4U, BT_IDENT)) return false;
+  i += 5U;
+  if (cjs_tok_is(src, toks, n, i, ".")) {
+    if (!cjs_tok_kind(toks, n, i + 1U, BT_IDENT)) return false;
+    i += 2U;
+  } else if (cjs_tok_is(src, toks, n, i, "[")) {
+    if (!cjs_tok_kind(toks, n, i + 1U, BT_STRING) || !cjs_tok_is(src, toks, n, i + 2U, "]")) return false;
+    i += 3U;
+  }
+  if (cjs_tok_is(src, toks, n, i, ";")) i++;
+  if (!cjs_tok_is(src, toks, n, i, "}")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, ",")) i++;
+  return cjs_tok_is(src, toks, n, i, "}") && cjs_tok_is(src, toks, n, i + 1U, ")");
+}
+
+/* `module.exports = { a, b: c, "d": e, ...require("x") }` from its `{` at `i`, as the lexer reads it: the names
+ * up to the first member of another form. True when every member has one of these forms. */
+static bool cjs_scan_object_literal(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i, bnd_cjs_names_t *out) {
+  i++;
+  for (;;) {
+    if (cjs_tok_is(src, toks, n, i, "}")) return true;
+    if (cjs_tok_kind(toks, n, i, BT_IDENT) || cjs_tok_kind(toks, n, i, BT_STRING)) {
+      uint32_t key = i++;
+      if (cjs_tok_is(src, toks, n, i, ":")) {
+        if (!cjs_tok_kind(toks, n, i + 1U, BT_IDENT)) return false;
+        i += 2U;
+      } else if (toks[key].kind == BT_STRING) {
+        return false;
+      }
+      cjs_names_add_tok(out, src, &toks[key]);
+    } else if (cjs_tok_is(src, toks, n, i, "...") && cjs_is_require_call(src, toks, n, i + 1U)) {
+      cjs_names_add_reexport(out, toks[i + 1U].start);
+      i += 5U;
+    } else {
+      return false;
+    }
+    if (cjs_tok_is(src, toks, n, i, "}")) return true;
+    if (!cjs_tok_is(src, toks, n, i, ",")) return false;
+    i++;
+  }
+}
+
+static bool cjs_tok_is_assign_op(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind != BT_PUNCT || t->len == 0U || src[t->start + t->len - 1U] != '=') return false;
+  if (t->len == 1U) return true;
+  /* `==`, `===`, `!=`, `!==`, `<=`, `>=` compare; `=>` does not end in `=`. */
+  uint8_t c0 = src[t->start];
+  if (c0 == '=' || c0 == '!') return false;
+  if (t->len == 2U && (c0 == '<' || c0 == '>')) return false;
+  return true;
+}
+
+void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!m->js) return;
+  const uint8_t *src = m->js;
+  bnd_tok_t *toks = NULL;
+  uint32_t n = 0;
+  if (!b_tokenize(src, m->js_len, &toks, &n)) { out->oom = true; return; }
+  for (uint32_t k = 0; k < n && !out->oom; k++) {
+    if (toks[k].kind != BT_IDENT) continue;
+    bool after_dot = k > 0U && (cjs_tok_is(src, toks, n, k - 1U, ".") || cjs_tok_is(src, toks, n, k - 1U, "?."));
+    if (after_dot) continue;
+    /* `Object.defineProperty(exports, "a", { ... })` */
+    if (cjs_tok_is(src, toks, n, k, "Object") && cjs_tok_is(src, toks, n, k + 1U, ".") &&
+        cjs_tok_is(src, toks, n, k + 2U, "defineProperty") && cjs_tok_is(src, toks, n, k + 3U, "(")) {
+      uint32_t e = cjs_exports_ref_end(src, toks, n, k + 4U);
+      if (e == 0U) continue;
+      if (cjs_tok_is(src, toks, n, e, ",") && cjs_tok_kind(toks, n, e + 1U, BT_STRING) && cjs_tok_is(src, toks, n, e + 2U, ",")) {
+        if (cjs_descriptor_is_readable(src, toks, n, e + 3U)) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        else if (!out->dynamic_reason) out->dynamic_reason = "it defines a property of exports with a descriptor whose name Node does not read";
+      } else if (!out->dynamic_reason) {
+        out->dynamic_reason = "it defines a property of exports whose name is computed";
+      }
+      k = e - 1U;
+      continue;
+    }
+    bool is_module = cjs_tok_is(src, toks, n, k, "module");
+    bool is_exports = cjs_tok_is(src, toks, n, k, "exports");
+    if (!is_module && !is_exports) continue;
+    bool after_typeof = k > 0U && cjs_tok_is(src, toks, n, k - 1U, "typeof");
+    bool is_key = k > 0U && cjs_tok_is(src, toks, n, k + 1U, ":") &&
+                  (cjs_tok_is(src, toks, n, k - 1U, "{") || cjs_tok_is(src, toks, n, k - 1U, ","));
+    if (after_typeof || is_key) continue;
+    uint32_t e = cjs_exports_ref_end(src, toks, n, k);
+    if (e == 0U) {
+      /* `module` itself, not `module.exports` */
+      if (cjs_tok_is(src, toks, n, k + 1U, ".") && cjs_tok_kind(toks, n, k + 2U, BT_IDENT)) { k += 2U; continue; }
+      if (!out->dynamic_reason) out->dynamic_reason = "it passes module to other code";
+      continue;
+    }
+    k = e - 1U;
+    if (e >= n) continue;
+    if (cjs_tok_is(src, toks, n, e, ".")) {
+      if (cjs_tok_kind(toks, n, e + 1U, BT_IDENT)) {
+        if (cjs_tok_is(src, toks, n, e + 2U, "=")) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        k = e + 1U;
+      }
+      continue;
+    }
+    if (cjs_tok_is(src, toks, n, e, "?.")) continue;
+    if (cjs_tok_is(src, toks, n, e, "[")) {
+      if (cjs_tok_kind(toks, n, e + 1U, BT_STRING) && cjs_tok_is(src, toks, n, e + 2U, "]")) {
+        if (cjs_tok_is(src, toks, n, e + 3U, "=")) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        k = e + 2U;
+        continue;
+      }
+      uint32_t close = find_close(src, toks, n, e, '[', ']');
+      if (close + 1U < n && cjs_tok_is_assign_op(src, &toks[close + 1U]) && !out->dynamic_reason) {
+        out->dynamic_reason = "it assigns a property of exports whose name is computed";
+      }
+      continue;
+    }
+    if (cjs_tok_is(src, toks, n, e, "=")) {
+      /* `exports = ...` rebinds the parameter only (`exports = module.exports = f` goes on to `module.exports`). */
+      if (is_exports) continue;
+      uint32_t r = e + 1U;
+      if (cjs_is_require_call(src, toks, n, r) &&
+          (r + 4U >= n || cjs_tok_is(src, toks, n, r + 4U, ";") || cjs_tok_is(src, toks, n, r + 4U, "}") ||
+           (toks[r + 4U].flags & BTF_HAD_NL))) {
+        cjs_names_add_reexport(out, toks[r].start);
+        k = r + 3U;
+      } else if (cjs_tok_is(src, toks, n, r, "{")) {
+        /* Node keeps the names before a member it cannot read, and so does the bundle. */
+        (void)cjs_scan_object_literal(src, toks, n, r, out);
+      }
+      /* Any other value: Node gives an importer its `default` and the names found elsewhere only, and so does the
+       * bundle (`module.exports = function () {}`, `= new Proxy(...)`). */
+      continue;
+    }
+    if (!out->dynamic_reason) out->dynamic_reason = "it passes exports to other code";
+  }
+  free(toks);
 }

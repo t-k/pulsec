@@ -35,6 +35,19 @@ typedef struct {
   uint32_t cap;
 } bnd_u64_set_t;
 
+/* Names of the fixed runtime helpers of a bundle (`__esmR`, `__esmNS`, `__commonJS`, `__toESM`). They keep these
+ * names unless some module mentions one (it may read a global of that name): then all four take a suffix `_<n>` that
+ * no module mentions. */
+typedef struct {
+  char esmR[24];
+  char esmNS[24];
+  char commonJS[24];
+  char toESM[24];
+  bool renamed;
+  /* Every helper-shaped identifier of every module (`runtime_names_in_source` of all), for names picked late */
+  const bnd_u64_set_t *src_names;
+} bnd_helper_names_t;
+
 static inline void bnd_u64_set_free(bnd_u64_set_t *s) {
   free(s->keys);
   s->keys = NULL;
@@ -327,7 +340,12 @@ typedef struct {
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
+  bool may_use_top_this;   /* `this` may appear outside every function and method body (arrows and class bodies included):
+                            * the ES module code then needs a function called without a receiver. Over-reports. */
+  bool has_top_direct_eval; /* a direct eval outside every function and method body, where a wrapper's `arguments` is in scope */
   bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
+  bool cjs_names_live;     /* CommonJS module whose names (not only the default) a live import, re-export or `export *` of
+                            * an eagerly evaluated ES module reads: its slot call also takes the ES module view (`.m()`) */
   bool eval_at_import_slot; /* CommonJS module that an ES module imports before anything requires it: Node runs it at its
                              * place among the imported modules, so the bundle calls it there */
   bool has_tla;            /* top-level `await` outside functions/arrows/classes */
@@ -387,11 +405,32 @@ typedef struct {
   bool uses_val_helper;
   bool uses_write_trap;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
+  const bnd_helper_names_t *hn; /* the bundle's helper names (NULL: the fixed names) */
 } bnd_mod_t;
 
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm);
 bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len);
+
+/* The export names that Node's CommonJS lexer (cjs-module-lexer) finds in a CommonJS module, read the same way:
+ * `exports.a =`, `module.exports["a"] =`, `Object.defineProperty(exports, "a", { value | get })`,
+ * `module.exports = { a, b: c, ...require("x") }` and `module.exports = require("x")`. A re-export is recorded
+ * as the byte offset of its `require` in `js` (the `start` of the request). `dynamic_reason` is set when the
+ * module may also write names into its exports that the lexer cannot read (computed keys, `exports` passed to
+ * other code): its names are then known only at run time. A module that assigns `module.exports` a value the lexer
+ * reads only in part has no other names, as in Node. */
+typedef struct {
+  char **names;
+  uint32_t count;
+  uint32_t cap;
+  uint32_t *reexport_starts;
+  uint32_t reexport_count;
+  uint32_t reexport_cap;
+  const char *dynamic_reason; /* static string, or NULL */
+  bool oom;
+} bnd_cjs_names_t;
+void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out);
+void bnd_cjs_names_free(bnd_cjs_names_t *n);
 void bnd_mod_free(bnd_mod_t *m);
 
 /* Helper: duplicate substring as NUL-terminated C string. */
