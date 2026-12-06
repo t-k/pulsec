@@ -3,8 +3,8 @@
   "name": "sol1-5-uncalled-require-then-static-import-order",
   "description": "a.cjs only defines a function that would require c.cjs; the later static import must still evaluate c.cjs before b.mjs (Node: a, c, b).",
   "origin": "Sol review 1 #5 (triage M5 v4)",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "a.cjs": "(globalThis.__obs.log).push(\"a\");\nexports.load = () => require(\"./c.cjs\");\n",
     "b.mjs": "(globalThis.__obs.log).push(\"b\");\nexport {};\n",

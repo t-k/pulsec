@@ -3,7 +3,7 @@
   "name": "astra-u1680-after-export",
   "description": "U+1680 is white space: Node exports `a`; the analyzer reports [] (its white-space table lacks U+1680 and U+205F).",
   "origin": "Astra To Be design review 2026-12-06, section 2 (1)",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "source": "export const a = 1;\n"
 }

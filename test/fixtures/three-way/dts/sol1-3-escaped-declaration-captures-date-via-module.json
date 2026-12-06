@@ -3,8 +3,8 @@
   "name": "sol1-3-escaped-declaration-captures-date-via-module",
   "description": "Module form of the same capture: u.ts uses the global Date, the entry declares D\\u0061te.",
   "origin": "Sol review 1 #3, module variant",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "g.ts": "export interface W { x: Date }\n",
     "e.ts": "export type { W } from \"./g\";\nexport interface D\\u0061te { tag: string }\n"

@@ -3,8 +3,8 @@
   "name": "trap-contract-unused",
   "description": "An unused named import of a CommonJS module whose module.exports is a Proxy: the contract allows no ownKeys call (Node makes none). The candidate enumerates the exports once outside splitting.",
   "origin": "team-lead request 2026-12-06: Proxy trap observation (design 13.1)",
-  "expect": "regression",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "px.cjs": "globalThis.__obs.log.push(\"eval:px\");\nexports.pa = 1; exports.pb = 2; exports.pg = 3;\nconst T = (t, k) => { globalThis.__obs.traps.push({ m: \"px\", t, k: typeof k === \"symbol\" ? k.toString() : k, at: globalThis.__obs.log.length }); };\nconst target = { pa: 1, pb: 2 };\nObject.defineProperty(target, \"pg\", { enumerable: true, configurable: true, get() { T(\"getter\", \"pg\"); return 3; } });\nmodule.exports = new Proxy(target, {\n  ownKeys(t) { T(\"ownKeys\", undefined); return Reflect.ownKeys(t); },\n  getPrototypeOf(t) { T(\"getPrototypeOf\", undefined); return Reflect.getPrototypeOf(t); },\n  getOwnPropertyDescriptor(t, k) { T(\"gopd\", k); return Reflect.getOwnPropertyDescriptor(t, k); },\n  get(t, k, r) { T(\"get\", k); return Reflect.get(t, k, r); },\n  has(t, k) { T(\"has\", k); return Reflect.has(t, k); },\n  set(t, k, v, r) { T(\"set\", k); return Reflect.set(t, k, v, r); },\n  defineProperty(t, k, d) { T(\"defineProperty\", k); return Reflect.defineProperty(t, k, d); },\n  deleteProperty(t, k) { T(\"deleteProperty\", k); return Reflect.deleteProperty(t, k); },\n});",
     "pxu.mjs": "import { pa } from \"./px.cjs\";\nglobalThis.__obs.log.push(\"eval:pxu\");\nexport const pxv = [];\n",

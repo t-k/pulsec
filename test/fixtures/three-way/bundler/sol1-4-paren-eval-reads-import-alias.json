@@ -3,8 +3,8 @@
   "name": "sol1-4-paren-eval-reads-import-alias",
   "description": "(eval)(\"y\") is a direct eval and reads the import alias y (42). main and ed905e6 drop or rename the binding.",
   "origin": "Sol review 1 #4 (triage M4 a)",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "entry.mjs": "import { x as y } from \"./d.mjs\";\nglobalThis.__fz = (eval)(\"y\");\n",
     "d.mjs": "export const x = 42;\n"

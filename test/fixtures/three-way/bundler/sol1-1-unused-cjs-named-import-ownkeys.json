@@ -3,8 +3,8 @@
   "name": "sol1-1-unused-cjs-named-import-ownkeys",
   "description": "An unused named import of a CommonJS module must not enumerate its exports: Node and main give 42, ed905e6 throws \"ownKeys\" in all formats.",
   "origin": "Sol review 1 #1 (triage M1); docs.local/reviews/2026-12-06-followup-sol-review-1-triage.md",
-  "expect": "regression",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "e.mjs": "import { x } from \"./d.cjs\";\nglobalThis.__fz = 42;\n",
     "d.cjs": "exports.x = 1;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error(\"ownKeys\"); } });\n"

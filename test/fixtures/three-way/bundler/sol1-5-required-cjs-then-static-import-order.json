@@ -4,7 +4,7 @@
   "description": "a.cjs requires c.cjs, then the entry imports c.cjs and b.mjs: Node evaluates c, a, b. main gives b, c, a; ed905e6 fixes it (the intended improvement of 0c34a41). Kept as a guard next to the uncalled-require case.",
   "origin": "Sol review 1 #5 context (triage M5 v1 shape); improvement of 0c34a41",
   "expect": "improvement",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "a.cjs": "require(\"./c.cjs\");\n(globalThis.__obs.log).push(\"a\");\n",
     "b.mjs": "(globalThis.__obs.log).push(\"b\");\nexport {};\n",

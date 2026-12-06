@@ -3,8 +3,8 @@
   "name": "night-cjs-required-lazily-and-imported-before-esm",
   "description": "e.mjs imports r.cjs (which only wraps require(\"./c.cjs\") in a function), then c.cjs, then x.mjs. Node evaluates r, c, x. main evaluates x first (x, r, c); the candidate evaluates c after x (r, x, c).",
   "origin": "verify-three-way nightly seed=20261206 scale=0.2 (iife/host log difference), shrunk by hand",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate 54e1323)",
   "files": {
     "r.cjs": "globalThis.__obs.log.push(\"r\");\nexports.load = () => require(\"./c.cjs\");\n",
     "c.cjs": "globalThis.__obs.log.push(\"c\");\nexports.cx = 5;\n",
