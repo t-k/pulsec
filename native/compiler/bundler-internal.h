@@ -183,6 +183,7 @@ typedef struct {
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */
   char *origin_export_name;
   char *cjs_imp_name;      /* collision-free snapshot identifier for CJS imports */
+  char ns_local_name[48];  /* namespace import: the local that holds the namespace (`__ns_m<mid>_<import>[$n]`) */
   bool needs_ns_check;     /* validate imported_name in target's merged namespace before consumer runs */
 } bnd_import_binding_t;
 
@@ -319,7 +320,8 @@ typedef struct {
   bool has_int_cjs_star;   /* ESM module transitively `export *`s an internal CJS module */
   bool has_ext_star;       /* ESM module transitively `export *`s an external module */
   char *aux_ns_exp_name;   /* collision-free auxiliary export name for `__ns_exp_m<id>` */
-  uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers */
+  uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers (`__require_m<id>`,
+                             * `__get_ns_m<id>`, `__lazy_ns_m<id>`, `__ns_ext_m<id>`, `__import_m<id>`, ...) */
   char *aux_ns_get_name;   /* collision-free auxiliary export name for `__get_ns_m<id>` */
   char *dyn_ns_chunk_name; /* wrapper chunk for splitting dynamic import of CJS-star barrel */
   bool is_json;

@@ -1,0 +1,168 @@
+// Errors that `main` (d0340c5) already had, listed as B1-B10 in the review of 2026-12-06.
+// The oracle is the unbundled ES module or CommonJS module run by Node: values, exceptions and exports.
+// cjs and iife output also runs in an empty `vm` context; iife output always runs as a script.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire, SourceMap } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { bundle } = require('../src/index.cjs');
+
+function withTmp(prefix, fn) {
+  return async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    try {
+      await fn(tmp);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+}
+
+function writeFiles(tmp, files) {
+  for (const [name, source] of Object.entries(files)) fs.writeFileSync(path.join(tmp, name), source);
+}
+
+// A value or the constructor name of what was thrown, as JSON (functions by kind only).
+async function settle(run) {
+  try {
+    const v = await run();
+    return { value: JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'function' ? 'function' : x === undefined ? '<undefined>' : x)) ?? 'null') };
+  } catch (err) {
+    return { throws: err?.constructor?.name ?? String(err) };
+  }
+}
+
+let serial = 0;
+async function runOutput(code, format, mode, dir) {
+  if (mode === 'empty') {
+    const ctx = vm.createContext({});
+    if (format === 'iife') vm.runInContext(code, ctx);
+    else {
+      const mod = { exports: {} };
+      vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
+    }
+    return await ctx.__r;
+  }
+  delete globalThis.__r;
+  try {
+    if (format === 'esm') {
+      const file = path.join(dir, `out-${serial++}.mjs`);
+      fs.writeFileSync(file, code);
+      await import(file);
+    } else if (format === 'iife') {
+      vm.runInThisContext(code);
+    } else {
+      const mod = { exports: {} };
+      new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+    }
+    return await globalThis.__r;
+  } finally {
+    delete globalThis.__r;
+  }
+}
+
+// The entry sets `globalThis.__r` (maybe to a promise). Returns one line per output that differs.
+async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], modes = ['host', 'empty'] } = {}) {
+  delete globalThis.__r;
+  const expected = await settle(async () => {
+    if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
+    else await import(path.join(tmp, entry));
+    return globalThis.__r;
+  });
+  delete globalThis.__r;
+  assert.ok(!('value' in expected) || expected.value !== null, `${entry}: the unbundled module must set a value`);
+  const out = path.join(tmp, 'out');
+  fs.mkdirSync(out, { recursive: true });
+  const failures = [];
+  for (const format of formats) {
+    for (const minify of [false, true]) {
+      let code = '';
+      try {
+        code = bundle({ entry: path.join(tmp, entry), format, minify }).code;
+      } catch (err) {
+        failures.push(`${entry} ${format} minify=${minify}: build failed: ${err.message}`);
+        continue;
+      }
+      for (const mode of format === 'esm' ? ['host'] : modes) {
+        const got = await settle(() => runOutput(code, format, mode, out));
+        if (JSON.stringify(got) !== JSON.stringify(expected)) {
+          failures.push(`${entry} ${format} minify=${minify} ${mode}: ${JSON.stringify(got)} != ${JSON.stringify(expected)}\n${code}`);
+        }
+      }
+    }
+  }
+  return failures;
+}
+
+async function assertSameAsNode(tmp, entries, options) {
+  const failures = [];
+  for (const entry of [].concat(entries)) failures.push(...await diffsFromNode(tmp, entry, options));
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}
+
+test('B1: a user binding named like a generated helper does not hide the helper', withTmp('pulsec-pre-b1-', async (tmp) => {
+  const files = {
+    'dep.mjs': 'export const v = 5;\n',
+    'dep.cjs': 'exports.v = 6;\n',
+    // A CommonJS module that `import()` loads lazily while an eager module requires it.
+    'lazy.cjs': 'exports.v = 7;\n',
+  };
+  const entries = [];
+  const add = (name, source) => { files[name] = source; entries.push(name); };
+  for (const id of [0, 1, 2, 3]) {
+    for (const prefix of ['__require_m', '__get_ns_m', '__lazy_ns_m', '__ns_ext_m', '__cjs_m']) {
+      const name = `${prefix}${id}`;
+      add(`req-param-${name}.cjs`, `function f(${name}) { return [require("./dep.cjs").v, require("./dep.mjs").v, ${name}]; }\nglobalThis.__r = f(1);\n`);
+      add(`req-local-${name}.cjs`, `function f() { const ${name} = 2; return [require("./dep.cjs").v, require("./dep.mjs").v, ${name}]; }\nglobalThis.__r = f();\n`);
+      add(`req-top-${name}.cjs`, `var ${name} = 3;\nglobalThis.__r = [require("./dep.cjs").v, require("./dep.mjs").v, ${name}];\n`);
+      add(`imp-param-${name}.mjs`, `import * as ns from "./dep.mjs";\nimport * as cns from "./dep.cjs";\nimport { v as cv } from "./dep.cjs";\nfunction f(${name}) { return [ns.v, cns.v, cv, ${name}]; }\nglobalThis.__r = f(1);\n`);
+      add(`imp-top-${name}.mjs`, `import * as ns from "./dep.mjs";\nimport * as cns from "./dep.cjs";\nconst ${name} = 3;\nglobalThis.__r = [ns.v, cns.v, ${name}];\n`);
+      add(`lazy-${name}.mjs`, `import "./dep.cjs";\nfunction f(${name}) { return import("./lazy.cjs").then((m) => [m.v, m.default.v, ${name}]); }\nglobalThis.__r = f(1);\n`);
+      add(`lazy-esm-${name}.mjs`, `import { v } from "./dep.mjs";\nfunction f(${name}) { return import("./dep.mjs").then((m) => [m.v, v, ${name}]); }\nglobalThis.__r = f(1);\n`);
+    }
+    for (const ii of [0, 1, 2]) {
+      const name = `__ns_m${id}_${ii}`;
+      add(`ns-param-${name}.mjs`, `import * as ns from "./dep.mjs";\nimport * as cns from "./dep.cjs";\nfunction f(${name}) { return [ns.v, cns.v, ${name}]; }\nglobalThis.__r = f(1);\n`);
+      add(`ns-top-${name}.mjs`, `import * as cns from "./dep.cjs";\nimport * as ns from "./dep.mjs";\nconst ${name} = 3;\nglobalThis.__r = [ns.v, cns.v, ${name}];\n`);
+    }
+  }
+  writeFiles(tmp, files);
+  await assertSameAsNode(tmp, entries);
+}));
+
+test('B1: with code splitting, chunks agree on the helper names they export and import', withTmp('pulsec-pre-b1-split-', async (tmp) => {
+  const failures = [];
+  for (const id of [0, 1, 2, 3, 4]) {
+    for (const prefix of ['__require_m', '__get_ns_m', '__lazy_ns_m', '__ns_ext_m']) {
+      const name = `${prefix}${id}`;
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(dir);
+      writeFiles(dir, {
+        'dep.cjs': 'exports.v = 6;\n',
+        'dep.mjs': 'export const v = 5;\n',
+        'a.cjs': `function f(${name}) { return [require("./dep.cjs").v, require("./dep.mjs").v, ${name}]; }\nglobalThis.__r = f(1);\n`,
+        'b.mjs': `import * as ns from "./dep.mjs";\nimport c from "./dep.cjs";\nconst ${name} = 2;\nglobalThis.__r = [ns.v, c.v, ${name}, await import("./a.cjs").then(() => globalThis.__r)];\n`,
+      });
+      delete globalThis.__r;
+      await import(path.join(dir, 'b.mjs'));
+      const expected = JSON.stringify(await globalThis.__r);
+      for (const minify of [false, true]) {
+        const res = bundle({ entries: [path.join(dir, 'b.mjs'), path.join(dir, 'a.cjs')], format: 'esm', splitting: true, minify });
+        const out = path.join(dir, `out-${minify}`);
+        fs.mkdirSync(out);
+        fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+        for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
+        delete globalThis.__r;
+        const got = JSON.stringify((await settle(async () => { await import(path.join(out, res.chunks[0].fileName)); return globalThis.__r; })));
+        if (got !== JSON.stringify({ value: JSON.parse(expected) })) failures.push(`${name} minify=${minify}: ${got} != ${expected}\n${res.chunks.map((c) => `// ${c.fileName}\n${c.code}`).join('\n')}`);
+      }
+    }
+  }
+  delete globalThis.__r;
+  assert.equal(failures.length, 0, failures.join('\n'));
+}));

@@ -2597,7 +2597,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     if ((t->len > 8U && memcmp(name, "__load_m", 8U) == 0) ||
         (t->len > 10U && memcmp(name, "__import_m", 10U) == 0) ||
         (t->len > 10U && memcmp(name, "__get_ns_m", 10U) == 0) ||
-        (t->len > 8U && memcmp(name, "__args_m", 8U) == 0)) {
+        (t->len > 8U && memcmp(name, "__args_m", 8U) == 0) ||
+        (t->len > 11U && memcmp(name, "__require_m", 11U) == 0) ||
+        (t->len > 11U && memcmp(name, "__lazy_ns_m", 11U) == 0) ||
+        (t->len > 10U && memcmp(name, "__ns_ext_m", 10U) == 0) ||
+        /* Namespace import locals `__ns_m<mid>_<import>` */
+        (t->len > 6U && memcmp(name, "__ns_m", 6U) == 0)) {
       if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
     }
   }
