@@ -5747,6 +5747,7 @@ typedef struct {
   const char *args_read;
   const char *args_helper;
   bool esm_in_function;          /* cjs/iife: ES module code runs inside a function that has `arguments` */
+  uint32_t cplan_count;
 } emit_ctx_t;
 
 /* CommonJS output runs inside Node's module function, whose `arguments` hides the global one, so a
@@ -7353,7 +7354,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     }
     const char *ftr = "\n});\n";
     tmt_min_buf_append(&m->emitted, (const uint8_t *)ftr, strlen(ftr));
-    if (m->cjs_names_live && (g->opts->flags & TMT_BND_OPT_SPLITTING) != 0) {
+    if (m->cjs_names_live && (g->opts->flags & TMT_BND_OPT_SPLITTING) != 0 && ectx->cplan_count > 1U) {
       /* Any chunk may be the first to load the module, and another may change the object before the chunk that
        * reads its names runs. The values of the names that the source shows are kept when the module finishes
        * loading (`.v`, and `.a` for a name the object lacks then), as Node does; `__toESM` reads them. */
@@ -8535,7 +8536,7 @@ static const char ESM_LAZY_EVAL_HELPER[] =
  * ------------------------------------------------------------------------- */
 
 static const char *COMMONJS_HELPER =
-  "var __commonJS = (cb) => { var mod, init, dSet = 0, dVal, inM = 0, fn = () => { if (!mod) { init = {}; var gopd; if (!inM && fn.n) try { gopd = Object.getOwnPropertyDescriptor; } catch (_) {} mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = init = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } var ex = mod.exports; fn.e = ex; if (!inM && fn.n && ex === init) { var g2; try { g2 = Object.getOwnPropertyDescriptor; } catch (_) {} if (typeof gopd === 'function' || typeof g2 === 'function') { fn.v = { __proto__: null }; fn.a = { __proto__: null }; for (var i = 0; i < fn.n.length; i++) { var k = fn.n[i], kd = void 0; if (typeof gopd === 'function') try { kd = gopd(ex, k); } catch (_) {} if (!kd && g2 !== gopd && typeof g2 === 'function') try { kd = g2(ex, k); } catch (_) {} if (kd) { if ('value' in kd) { if (!kd.enumerable) fn.a[k] = 2; fn.v[k] = kd.value; } } else if (!(k in ex)) fn.a[k] = 1; } } } return ex; } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => { if (!fn.s) { var m; if (!mod) { inM = 1; try { m = fn(); } finally { inM = 0; } } else m = fn(); fn.s = m === init ? __toESM(m, fn.d, fn.v, fn.a) : __toESM(m, fn.d); } return fn.s; }; return fn; };\n"
+  "var __commonJS = (cb) => { var mod, init, dSet = 0, dVal, inM = 0, fn = () => { if (!mod) { init = {}; var gopd; if (!inM && fn.n) try { gopd = Object.getOwnPropertyDescriptor; } catch (_) {} mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; fn.l = 1; } catch (e) { mod = init = void 0; dSet = 0; delete fn.e; delete fn.s; delete fn.l; throw e; } var ex = mod.exports; fn.e = ex; if (!inM && fn.n && ex === init) { var g2, g2Set = 0; fn.v = { __proto__: null }; fn.a = { __proto__: null }; for (var i = 0; i < fn.n.length; i++) { var k = fn.n[i], kd = void 0; if (typeof gopd === 'function') try { kd = gopd(ex, k); } catch (_) {} if (!kd) { if (!g2Set) { g2Set = 1; try { g2 = Object.getOwnPropertyDescriptor; } catch (_) {} } if (g2 !== gopd && typeof g2 === 'function') { try { kd = g2(ex, k); } catch (_) {} if (kd) { try { if (!(k in ex)) kd = void 0; } catch (_) { kd = void 0; } } } } if (kd) { if ('value' in kd) { if (!kd.enumerable) fn.a[k] = 2; fn.v[k] = kd.value; } } else { try { if (!(k in ex)) fn.a[k] = 1; } catch (_) {} } } } return ex; } return fn.e = mod.exports; }; fn.d = () => dSet ? dVal : (dVal = ((m) => m && m.__esModule ? m.default : m)(fn()), dSet = 1, dVal); fn.m = () => { if (!fn.s) { var m; if (!mod) { inM = 1; try { m = fn(); } finally { inM = 0; } } else m = fn(); fn.s = m === init ? __toESM(m, fn.d, fn.v, fn.a) : __toESM(m, fn.d); } return fn.s; }; return fn; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1)) { var hs = sv && k in sv, d = hs ? 0 : Object.getOwnPropertyDescriptor(mod, k); if (hs || d) Object.defineProperty(res, k, hs || 'value' in d ? ((v) => ({ get: () => { var d2, ok = 1; try { d2 = Object.getOwnPropertyDescriptor(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && 'value' in d2 && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: hs ? !(sa && sa[k] === 2) : d.enumerable }))(hs ? sv[k] : d.value) : { get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default' && !(k in res)) Object.defineProperty(res, k, { get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
 static bool bnd_is_simple_ident(const char *s) {
@@ -10911,7 +10912,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   snprintf(args_helper, sizeof(args_helper), "__args_m%u", g.mods[0].runtime_name_id);
   snprintf(args_read, sizeof(args_read), "(%s())", args_helper);
   emit_ctx_t ectx = { &g, chunk_names, mod_to_chunk, splitting, lazy_mods, (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0, hoist_split_ext, facade_of_mod, opts->format == TMT_BND_FMT_CJS, cplans, val_helper_name, write_trap_name, stub_of_mod, args_read, args_helper,
-                      opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE };
+                      opts->format == TMT_BND_FMT_CJS || opts->format == TMT_BND_FMT_IIFE, cplan_count };
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
 

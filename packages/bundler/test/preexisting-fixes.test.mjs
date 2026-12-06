@@ -2118,4 +2118,55 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out, 'entry18.js'))).result, [['default', 'x'], 1], `sol37-m2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 38th M1-M3: prototype Proxy has-trap, fake g2 descriptor for absent x, and gopd getter (single- and multi-chunk).
+  writeFiles(tmp, {
+    'dep19.cjs': 'if (false) exports.x = 1;\nObject.setPrototypeOf(exports, new Proxy({}, { has() { throw new Error("unexpected has"); } }));\n',
+    'pre19.cjs': 'require("./dep19.cjs");\n',
+    'entry19.mjs': 'import "./pre19.cjs";\nimport * as ns from "./dep19.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+    'extra19.mjs': 'import * as ns from "./dep19.cjs";\nexport const extra = Object.keys(ns).sort();\n',
+    'dep20.cjs': 'if (false) exports.x = 1;\nconst original = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (obj, key) => (key === "x" ? { value: 99, enumerable: true } : original(obj, key));\n',
+    'pre20.cjs': 'const original = Object.getOwnPropertyDescriptor;\ntry { require("./dep20.cjs"); } finally { Object.getOwnPropertyDescriptor = original; }\n',
+    'entry20.mjs': 'import "./pre20.cjs";\nimport * as ns from "./dep20.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+    'extra20.mjs': 'import * as ns from "./dep20.cjs";\nexport const extra = Object.keys(ns).sort();\n',
+    'dep21.cjs': 'exports.x = 1;\nconst original = Object.getOwnPropertyDescriptor;\nObject.defineProperty(Object, "getOwnPropertyDescriptor", { configurable: true, get() { globalThis.descriptorReads++; return original; } });\n',
+    'pre21.cjs': 'globalThis.descriptorReads = 0;\nconst original = Object.getOwnPropertyDescriptor(Object, "getOwnPropertyDescriptor");\ntry { require("./dep21.cjs"); } finally { Object.defineProperty(Object, "getOwnPropertyDescriptor", original); }\n',
+    'entry21.mjs': 'import "./pre21.cjs";\nimport * as ns from "./dep21.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x, globalThis.descriptorReads];\n',
+    'extra21.mjs': 'import * as ns from "./dep21.cjs";\nexport const extra = Object.keys(ns).sort();\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      for (const multi of [false, true]) {
+        if (multi && !splitting) continue;
+        const tag = `${splitting}-${minify}-${multi}`;
+        const out19 = path.join(tmp, `sol38-m1-${tag}`);
+        fs.mkdirSync(out19, { recursive: true });
+        fs.writeFileSync(path.join(out19, 'package.json'), '{"type":"module"}');
+        const entries19 = multi ? [path.join(tmp, 'entry19.mjs'), path.join(tmp, 'extra19.mjs')] : [path.join(tmp, 'entry19.mjs')];
+        for (const chunk of bundle({ entries: entries19, format: 'esm', splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out19, chunk.fileName), chunk.code);
+        }
+        assert.deepEqual((await import(path.join(out19, 'entry19.js'))).result, [['default'], undefined], `sol38-m1 ${tag}`);
+
+        const out20 = path.join(tmp, `sol38-m2-${tag}`);
+        fs.mkdirSync(out20, { recursive: true });
+        fs.writeFileSync(path.join(out20, 'package.json'), '{"type":"module"}');
+        const entries20 = multi ? [path.join(tmp, 'entry20.mjs'), path.join(tmp, 'extra20.mjs')] : [path.join(tmp, 'entry20.mjs')];
+        for (const chunk of bundle({ entries: entries20, format: 'esm', splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out20, chunk.fileName), chunk.code);
+        }
+        assert.deepEqual((await import(path.join(out20, 'entry20.js'))).result, [['default'], undefined], `sol38-m2 ${tag}`);
+
+        const out21 = path.join(tmp, `sol38-m3-${tag}`);
+        fs.mkdirSync(out21, { recursive: true });
+        fs.writeFileSync(path.join(out21, 'package.json'), '{"type":"module"}');
+        const entries21 = multi ? [path.join(tmp, 'entry21.mjs'), path.join(tmp, 'extra21.mjs')] : [path.join(tmp, 'entry21.mjs')];
+        for (const chunk of bundle({ entries: entries21, format: 'esm', splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out21, chunk.fileName), chunk.code);
+        }
+        assert.deepEqual((await import(path.join(out21, 'entry21.js'))).result, [['default', 'x'], 1, 0], `sol38-m3 ${tag}`);
+        delete globalThis.descriptorReads;
+      }
+    }
+  }
 }));
