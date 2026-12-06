@@ -2697,7 +2697,12 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           sc->scopes[cur_scope].deopt = true;
         }
       } else {
-        int32_t bs = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, false);
+        /* A class static block is a function body for `var`: `static { var x }` declares x in the block. */
+        uint32_t sp = prev_code_idx(toks, i);
+        bool is_static_block = sp != UINT32_MAX && toks[sp].kind == MT_IDENT && (toks[sp].flags & MTF_OBJ_KEY) != 0 &&
+                               tok_eq(src, &toks[sp], "static", 6U) && brace_is_obj.len >= 2U &&
+                               (brace_is_obj.data[brace_is_obj.len - 2U] & 0x80000000U) != 0;
+        int32_t bs = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, is_static_block);
         if (bs >= 0) cur_scope = bs;
       }
       tok_scope[i] = cur_scope;

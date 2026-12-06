@@ -1189,3 +1189,76 @@ test('a line break after a function body does not end a statement that goes on',
   });
   await assertSameAsNode(tmp, ['called.mjs', 'indexed.mjs', 'tagged.mjs', 'arrow.mjs']);
 }));
+
+test('the body of a function expression ends an operand, and a block ends a statement', withTmp('pulsec-sol4-stmt-', async (tmp) => {
+  writeFiles(tmp, {
+    // A block of its own after a declaration: the next line is a new statement.
+    'block.mjs': 'let x = 0;\nexport const f = 0\n{}\n(1), x = 2;\nglobalThis.__r = [x];\n',
+    'block-index.mjs': 'let x = [0];\nconst f = 0\n{}\n[x[0]] = [3];\nglobalThis.__r = [x, f];\n',
+    'division.mjs': 'export const f = function () {}\n/2; globalThis.__r = [Number.isNaN(f)];\n',
+    'division-class.mjs': 'const C = class {}\n/2; globalThis.__r = [Number.isNaN(C)];\n',
+    'assign.mjs': 'let f, g;\nf = function () { return () => 7 }\n(1)\ng = function () {}\n/2\nglobalThis.__r = [typeof f, f(), Number.isNaN(g)];\n',
+    'return.mjs': 'function mk() { return function () { return 6 }\n/2 }\nglobalThis.__r = [Number.isNaN(mk())];\n',
+    // A declaration, an arrow function body and a control block still end the statement.
+    'declaration.mjs': 'function d() {}\n(function () { globalThis.__q = 1 })()\nlet v = 0; if (true) { v = 1 }\n/x/.test("x") && (v = 2)\nglobalThis.__r = [typeof d, globalThis.__q, v];\n',
+  });
+  await assertSameAsNode(tmp, ['block.mjs', 'block-index.mjs', 'division.mjs', 'division-class.mjs', 'assign.mjs', 'return.mjs', 'declaration.mjs']);
+}));
+
+test('keepNames reads a function or class body that starts on the line after its header', withTmp('pulsec-sol4-kn-', async (tmp) => {
+  const entry = 'import { f as g } from "./d.mjs";\nexport const f = 2;\nglobalThis.__r = [g.name, typeof g()];\n';
+  const cases = {
+    fn: 'export const f = () => function ()\n{};\n',
+    cls: 'export const f = () => class\n{};\n',
+    block: 'export const f = () => 1\n{ globalThis.__blk = 1 }\n',
+    own: 'export const f = function ()\n{ return 1 }\n',
+  };
+  for (const [name, source] of Object.entries(cases)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': entry, 'd.mjs': source });
+    await assertSameAsNode(dir, 'e.mjs', { bundleOptions: { keepNames: true } });
+  }
+}));
+
+test('an import() that never runs and an unused namespace import read no CommonJS keys', withTmp('pulsec-sol4-star-', async (tmp) => {
+  const chain = {
+    'a.mjs': 'export const x = 3;\nexport * from "./b.mjs";\n',
+    'b.mjs': 'export * from "./d.cjs";\n',
+    'd.cjs': 'exports.x = 2;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });\n',
+  };
+  const entries = {
+    dropped: 'import { x } from "./a.mjs";\nconst unused = () => import("./a.mjs");\nglobalThis.__r = [x];\n',
+    kept: 'import { x } from "./a.mjs";\nglobalThis.__keep = () => import("./a.mjs");\nglobalThis.__r = [x];\n',
+    namespace: 'import { x } from "./a.mjs";\nimport * as n from "./a.mjs";\nconst unused = () => n.y;\nglobalThis.__r = [x];\n',
+  };
+  for (const [name, source] of Object.entries(entries)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': source, ...chain });
+    await assertSameAsNode(dir, 'e.mjs');
+  }
+  // The namespace that import() returns still has the names of the CommonJS module.
+  const dir = path.join(tmp, 'read');
+  fs.mkdirSync(dir);
+  writeFiles(dir, { 'e.mjs': 'import { x } from "./a.mjs";\nexport const r = import("./a.mjs").then((n) => [x, n.x, n.y]);\n',
+    'a.mjs': chain['a.mjs'], 'b.mjs': chain['b.mjs'], 'd.cjs': 'exports.x = 2;\nexports.y = 5;\n' });
+  const file = path.join(dir, 'out.mjs');
+  fs.writeFileSync(file, bundle({ entry: path.join(dir, 'e.mjs'), format: 'esm' }).code);
+  assert.deepEqual(await (await import(file)).r, [3, 3, 5]);
+}));
+
+test('the code of a direct eval with an escaped NUL or a line continuation is diagnosed', withTmp('pulsec-sol4-eval-', async (tmp) => {
+  const reads = (source, format) => {
+    writeFiles(tmp, { 'e.mjs': `export {};\n${source}\n` });
+    try { bundle({ entry: path.join(tmp, 'e.mjs'), format }); return null; } catch (err) { return String(err.message); }
+  };
+  for (const source of ['globalThis.__r = eval("/*\\0*/ this");', 'globalThis.__r = eval("/*\\x00*/ this");', 'globalThis.__r = eval("/*\\u0000*/ this");',
+    'globalThis.__r = eval("/*\\u{00}*/ this");', 'globalThis.__r = eval("th\\\nis");']) {
+    assert.match(reads(source, 'iife') ?? '', /calls eval\(\) directly/, JSON.stringify(source));
+    assert.equal(reads(source, 'esm'), null, JSON.stringify(source));
+  }
+  assert.match(reads('globalThis.__r = eval("typeof argu\\\nments");', 'cjs') ?? '', /the code reads `arguments`/);
+  // Other escapes are read: no word, no diagnostic.
+  assert.equal(reads('globalThis.__r = eval("\'\\u0041\\x41\' + 1");', 'iife'), null);
+}));

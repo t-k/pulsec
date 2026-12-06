@@ -162,3 +162,14 @@ test('contextual await and yield across the pairwise table', async () => {
   }
   assert.ok(valid >= 10, `only ${valid} rows are valid JavaScript`);
 });
+
+test('a var in a class static block is a binding of that block', async () => {
+  for (const module of [false, true]) {
+    for (const body of [
+      'let inner=6; function f(){class C{static{var inner=3; this.x=inner}} return [C.x,inner]} return JSON.stringify(f())',
+      'let inner=6; class C{static{var inner=3; this.x=inner}} return JSON.stringify([C.x,inner])',
+      'function f(){var a=1; class C{static{ if(true){var a=2} this.x=a } static y=a} return [C.x,C.y,a]} return JSON.stringify(f())',
+      'function f(){let q=5; class C{static{ var w=q+1; this.x=w } static { var w=9; this.z=w+q }} return [C.x,C.z,typeof w]} return JSON.stringify(f())',
+    ]) await compare(body, module);
+  }
+});

@@ -452,6 +452,7 @@ typedef struct {
   bool has_top_import;
   bool in_type_stmt;
   bool in_export_var;
+  bool decl_array_pattern;     /* that pattern is, or holds, an array pattern: the value is iterated */
   bool decl_destructures;      /* the declarator being read binds a pattern (`{ a }`, `[a]`), seen before its type */
   bool destructured_literal;   /* its value is a literal: only an accessor or method defined in it runs on the reads */
   bool in_top_var;
@@ -558,23 +559,6 @@ static inline void an_reset_deferred(an_ctx_t *c) {
   c->arrow_params_depth = 0;
 }
 
-/* True when the text before `pos` ends a binding pattern (`}` or `]`), white space and block comments aside. */
-static bool an_pattern_ends_before(const uint8_t *src, uint32_t pos) {
-  while (pos > 0U) {
-    uint8_t c = src[pos - 1U];
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { pos--; continue; }
-    if (c == '/' && pos >= 4U && src[pos - 2U] == '*') {
-      uint32_t q = pos - 2U;
-      while (q >= 2U && !(src[q - 2U] == '/' && src[q - 1U] == '*')) q--;
-      if (q < 2U) return false;
-      pos = q - 2U;
-      continue;
-    }
-    return c == '}' || c == ']';
-  }
-  return false;
-}
-
 static inline void an_end_init(an_ctx_t *c) {
   c->in_export_var = false;
   c->in_top_var = false;
@@ -584,6 +568,7 @@ static inline void an_end_init(an_ctx_t *c) {
   c->cjs_value_init = false;
   c->init_phase = AN_INIT_PATTERN;
   c->decl_destructures = false;
+  c->decl_array_pattern = false;
   c->destructured_literal = false;
   an_reset_deferred(c);
 }
@@ -3699,6 +3684,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Braces */
     if (b == '{') {
+      if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
+        ctx.decl_destructures = true; /* the binding of this declarator is a pattern */
+      }
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
@@ -3881,6 +3869,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          * nothing is declared after a `,` there. */
         if (!ctx.in_default_expr) ctx.init_phase = AN_INIT_PATTERN;
         ctx.decl_destructures = false;
+        ctx.decl_array_pattern = false;
         ctx.destructured_literal = false;
         if (ctx.in_export_var) {
           an_skip_ws_and_comments(&ctx);
@@ -3934,8 +3923,6 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         /* A `:` right after a declarator's binding starts its TypeScript type annotation. */
         if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
           ctx.init_phase = AN_INIT_TYPE;
-          /* `const { x }: T = value` destructures as `const { x } = value` does (see the `=` below). */
-          if (an_pattern_ends_before(src, ctx.pos - 1U)) ctx.decl_destructures = true;
         }
         /* Top-level `: import(...)` in variable/parameter type annotations is a TS type position. */
         ctx.prev_tok = (ctx.brace_depth == 0) ? PREV_TYPE_CTX : PREV_OTHER;
@@ -3988,15 +3975,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
               /* A binding pattern reads the properties of the value, or iterates it: a getter, a proxy or an
                * iterator of the value runs, as with a member access. */
               if ((ctx.in_export_var || ctx.in_top_var) &&
-                  (ctx.decl_destructures || (ctx.init_phase == AN_INIT_PATTERN && an_pattern_ends_before(src, ctx.pos)))) {
-                /* A literal value has no proxy and no foreign iterator: only what it defines itself can run. */
-                uint32_t v = ctx.pos + 1U;
-                while (v < len && (src[v] == ' ' || src[v] == '\t' || src[v] == '\n' || src[v] == '\r')) v++;
-                bool literal = v < len && (src[v] == '{' || src[v] == '[' || src[v] == '"' || src[v] == '\'' ||
-                                           (src[v] >= '0' && src[v] <= '9'));
-                if (literal) ctx.destructured_literal = true;
+                  ctx.decl_destructures) {
+                /* An object literal has no proxy: only an accessor or method that it defines itself can run on
+                 * the reads. Any other value may run a getter, a proxy trap or an iterator; an array literal
+                 * takes its iterator from Array.prototype, which other code may have replaced. */
+                uint32_t saved = ctx.pos;
+                ctx.pos++;
+                an_skip_ws_and_comments(&ctx);
+                bool object_literal = ctx.pos < len && src[ctx.pos] == '{';
+                ctx.pos = saved;
+                if (object_literal && !ctx.decl_array_pattern) ctx.destructured_literal = true;
                 else ctx.has_unknown_effect = true;
               }
+              ctx.decl_array_pattern = false;
               ctx.decl_destructures = false;
               ctx.init_phase = AN_INIT_VALUE;
               ctx.type_angle_open = 0;
@@ -4112,6 +4103,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '[') {
+      if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && !an_in_pattern_default(&ctx)) {
+        /* `{ ["k"]: a }`: a `[` at the start of a property of an object pattern is a computed key, no pattern. */
+        uint32_t pb = ctx.pos;
+        while (pb > 0U && an_is_ws(src[pb - 1U])) pb--;
+        bool computed_key = ctx.brace_depth > 0U && ctx.brace_depth < 256U &&
+                            ctx.bracket_depth == ctx.brace_bracket_depth[ctx.brace_depth] &&
+                            ctx.paren_depth == ctx.brace_paren_depth[ctx.brace_depth] &&
+                            pb > 0U && (src[pb - 1U] == '{' || src[pb - 1U] == ',');
+        if (!computed_key) ctx.decl_array_pattern = true;
+      }
+      if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
+        ctx.decl_destructures = true; /* the binding of this declarator is a pattern */
+      }
       ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;

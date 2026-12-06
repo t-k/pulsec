@@ -593,6 +593,45 @@ static inline uint32_t b_uni_ws_len(const uint8_t *s, uint32_t len, uint32_t p, 
   return 0U;
 }
 
+/* True when a `{` that would become token `count` opens the body of a function expression: `function [*] [name]
+ * (...)` stands before it, and the `function` (or its `async`) is where an operand is expected. The `}` of such a
+ * body ends an operand, as that of a class expression does: a `/` after it divides, and a `(` calls. */
+static bool b_fn_expr_body_opens(const uint8_t *src, const bnd_tok_t *toks, uint32_t count, bool in_object, bool colon_is_ternary) {
+  if (count < 3U || !b_is_p(src, &toks[count - 1U], ')')) return false;
+  uint32_t pd = 1U, oi = count - 1U;
+  while (oi > 0U && pd > 0U) {
+    oi--;
+    if (b_is_p(src, &toks[oi], ')')) pd++;
+    else if (b_is_p(src, &toks[oi], '(')) pd--;
+  }
+  if (pd != 0U || oi == 0U) return false;
+  uint32_t fi = oi - 1U;
+  if (toks[fi].kind == BT_IDENT && !b_tok_eq(src, &toks[fi], "function", 8U) && fi > 0U) fi--; /* name */
+  if (b_is_p(src, &toks[fi], '*') && fi > 0U) fi--;
+  if (toks[fi].kind != BT_IDENT || (toks[fi].flags & BTF_PROP_ACCESS) || !b_tok_eq(src, &toks[fi], "function", 8U)) return false;
+  if (fi > 0U && toks[fi - 1U].kind == BT_IDENT && !(toks[fi - 1U].flags & BTF_PROP_ACCESS) &&
+      b_tok_eq(src, &toks[fi - 1U], "async", 5U) && !(toks[fi].flags & BTF_HAD_NL)) fi--;
+  if (fi == 0U) return false; /* a declaration at the start of the file */
+  const bnd_tok_t *pv = &toks[fi - 1U];
+  if (pv->kind == BT_IDENT) {
+    static const char *const kw[] = { "return", "typeof", "void", "new", "delete", "yield", "await", "in", "of", "instanceof", "throw" };
+    if (pv->flags & BTF_PROP_ACCESS) return false;
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) if (b_tok_eq(src, pv, kw[i], (uint32_t)strlen(kw[i]))) return true;
+    return false;
+  }
+  if (pv->kind != BT_PUNCT) return false;
+  uint8_t c = src[pv->start];
+  if (pv->len == 1U) {
+    if (c == ':') return in_object || colon_is_ternary;
+    return c == '=' || c == '(' || c == '[' || c == ',' || c == '?' || c == '!' || c == '+' || c == '-' || c == '*' ||
+           c == '%' || c == '&' || c == '|' || c == '^' || c == '~' || c == '<' || c == '>' || c == '/';
+  }
+  /* `=>`, `&&`, `||`, `??`, `==`, `+=`, `...`, `**`, `<<`, ...: an operand follows. `++`/`--`/`?.`/`)`... do not. */
+  if (pv->len == 2U && (c == '+' || c == '-') && src[pv->start + 1U] == c) return false;
+  if (pv->len == 2U && c == '?' && src[pv->start + 1U] == '.') return false;
+  return true;
+}
+
 static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, uint32_t *out_count) {
   uint32_t cap = len / 4U + 32U;
   bnd_tok_t *toks = (bnd_tok_t *)malloc((size_t)cap * sizeof(bnd_tok_t));
@@ -1108,7 +1147,8 @@ b_id_tail:
           brace_obj = nb;
           brace_obj_cap = ncap;
         }
-        brace_obj[brace_sp] = is_obj ? 1U : (is_cls_expr ? 2U : 0U);
+        const bool is_fn_expr = !is_obj && !is_cls_expr && b_fn_expr_body_opens(src, toks, count, brace_sp > 0U && brace_obj[brace_sp - 1U] == 1U, last_colon_ternary);
+        brace_obj[brace_sp] = is_obj ? 1U : (is_cls_expr ? 2U : (is_fn_expr ? 3U : 0U));
         brace_sp++;
         TERN_PUSH();
         if (is_obj) flags |= BTF_OBJ_BRACE;
@@ -1120,7 +1160,7 @@ b_id_tail:
         if (tern_sp > 0U) tern_sp--;
         if (brace_depth > 0) brace_depth--;
         if (wo == 1U) { flags |= BTF_OBJ_BRACE | BTF_EXPR_VALUE; regex_allowed = false; }
-        else if (wo == 2U) { flags |= BTF_EXPR_VALUE; regex_allowed = false; }
+        else if (wo == 2U || wo == 3U) { flags |= BTF_EXPR_VALUE; regex_allowed = false; } /* class or function expression */
         else regex_allowed = true;
       } else if (c == '[') {
         bracket_depth++;
@@ -1284,6 +1324,9 @@ static char *unquote_str(const uint8_t *src, const bnd_tok_t *t) {
     else if (esc == 'f') { out[w++] = '\f'; }
     else if (esc == 'v') { out[w++] = '\v'; }
     else if (esc == '0' && (i >= len || s[i] < '0' || s[i] > '9')) { out[w++] = '\0'; }
+    else if (esc == '\n') { /* a line continuation stands for nothing */ }
+    else if (esc == '\r') { if (i < len && s[i] == '\n') i++; }
+    else if (esc == 0xE2U && i + 1U < len && s[i] == 0x80U && (s[i + 1U] == 0xA8U || s[i + 1U] == 0xA9U)) { i += 2U; }
     else if (esc == 'x' && i + 1U < len) {
       int h0 = bnd_hex_val(s[i]), h1 = bnd_hex_val(s[i + 1U]);
       if (h0 >= 0 && h1 >= 0) {
@@ -1506,26 +1549,18 @@ static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *
   return d;
 }
 
-/* In a `const`/`let`/`var` statement that starts at `start`, the `}` at `close` ends the body of a function
- * expression or class, and the next line starts with `(`, `[`, `+`, `-` or a template: the expression goes on
- * (`const f = function () { ... } <newline> (1)` calls the function). After the body of an arrow function such a
- * token cannot follow, so a statement ends there. */
-static bool bnd_decl_body_is_called(const uint8_t *src, const bnd_tok_t *toks, uint32_t start, uint32_t close) {
-  const bnd_tok_t *nx = &toks[close + 1U];
-  if (!(b_is_p(src, nx, '(') || b_is_p(src, nx, '[') || b_is_p(src, nx, '+') || b_is_p(src, nx, '-') ||
-        nx->kind == BT_TEMPLATE)) return false;
-  uint32_t kw = start;
-  if (toks[kw].kind == BT_IDENT && b_tok_eq(src, &toks[kw], "export", 6U)) kw++;
-  if (kw >= close || toks[kw].kind != BT_IDENT ||
-      !(b_tok_eq(src, &toks[kw], "const", 5U) || b_tok_eq(src, &toks[kw], "let", 3U) || b_tok_eq(src, &toks[kw], "var", 3U))) return false;
-  uint32_t depth = 0, open = close;
-  for (;;) {
-    if (b_is_p(src, &toks[open], '}')) depth++;
-    else if (b_is_p(src, &toks[open], '{') && --depth == 0U) break;
-    if (open == start) return false;
-    open--;
+/* After the `}` that ends an operand (`prev`), the token `cur` on a new line can only start a statement: no
+ * expression goes on with a name, a literal, a block or a prefix operator. */
+static bool bnd_asi_after_operand(const uint8_t *src, const bnd_tok_t *prev, const bnd_tok_t *cur) {
+  (void)prev;
+  if (cur->kind == BT_IDENT) {
+    return (cur->flags & BTF_PROP_ACCESS) == 0 && !b_tok_eq(src, cur, "in", 2U) && !b_tok_eq(src, cur, "instanceof", 10U);
   }
-  return open > start && !b_tok_eq(src, &toks[open - 1U], "=>", 2U);
+  if (cur->kind == BT_STRING || cur->kind == BT_NUMBER || cur->kind == BT_REGEX) return true;
+  if (cur->kind != BT_PUNCT) return false; /* a template tags the operand */
+  return b_is_p(src, cur, '{') || b_is_p(src, cur, '}') || b_is_p(src, cur, ';') || b_is_p(src, cur, '!') ||
+         b_is_p(src, cur, '~') || b_is_p(src, cur, '@') || b_is_p(src, cur, '#') ||
+         b_tok_eq(src, cur, "++", 2U) || b_tok_eq(src, cur, "--", 2U);
 }
 
 /* True for a token that can only continue an expression and never begins a statement: the line break before it
@@ -1596,8 +1631,10 @@ static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, ui
              b_tok_eq(src, &toks[i + 1U], "finally", 7U) || b_tok_eq(src, &toks[i + 1U], "from", 4U))) {
           continue;
         }
-        if (!(toks[i].flags & BTF_OBJ_BRACE) && i + 1U < n && (toks[i + 1U].flags & BTF_HAD_NL) &&
-            bnd_decl_body_is_called(src, toks, start, i)) {
+        if (!(toks[i].flags & BTF_OBJ_BRACE) && (toks[i].flags & BTF_EXPR_VALUE) && i + 1U < n &&
+            (toks[i + 1U].flags & BTF_HAD_NL) && !bnd_asi_after_operand(src, &toks[i], &toks[i + 1U])) {
+          /* The body of a function expression or class expression ends an operand: the next line goes on with the
+           * expression unless it can only start a statement (`function () {} <newline> (1)` calls). */
           continue;
         }
         if (!(toks[i].flags & BTF_OBJ_BRACE)) {
@@ -2489,10 +2526,16 @@ static void bnd_note_anon_init(bnd_mod_t *m, int32_t di, const uint8_t *src, con
     if (pd == 0 && bd == 0 && cd == 0 && e > init && (toks[e].flags & BTF_HAD_NL) && !b_is_p(src, &toks[e], ';')) {
       /* A line break outside every bracket: the statement may end here without a `;`. */
       const bnd_tok_t *pv = &toks[e - 1U];
-      if (bnd_asi_ends_expr(src, pv, &toks[e])) break;
+      /* `() => function () <newline> { }`: the `{` opens the body of the header before it. */
+      if (b_is_p(src, &toks[e], '{')) {
+        uint32_t close = find_close(src, toks, se + 1U, e, '{', '}');
+        if (close > se || !(toks[close].flags & BTF_EXPR_VALUE)) break; /* a block: the statement ended */
+      } else if (bnd_asi_ends_expr(src, pv, &toks[e])) break;
+      else {
       bool pv_wants_operand = pv->kind == BT_PUNCT && !b_is_p(src, pv, ')') && !b_is_p(src, pv, ']') &&
                               !b_is_p(src, pv, '}') && !b_tok_eq(src, pv, "++", 2U) && !b_tok_eq(src, pv, "--", 2U);
       if (!pv_wants_operand && !bnd_tok_only_continues(src, &toks[e])) return; /* not certain either way */
+      }
     }
     if (b_is_p(src, &toks[e], '(')) pd++;
     else if (b_is_p(src, &toks[e], '[')) bd++;
@@ -2563,6 +2606,27 @@ static char *b_ident_text(const uint8_t *src, const bnd_tok_t *t) {
  * parentheses; its escapes are decoded and it is read as tokens, so a word inside a string of that code does not
  * count. Code built at run time is not known; reading either word at the top level of an ES module has no use, so
  * such an eval is let through. */
+/* True when the string or template token holds an escape for U+0000: the decoded text, a C string, would end
+ * there and hide the code after it. */
+static bool b_literal_escapes_nul(const uint8_t *src, const bnd_tok_t *t) {
+  const uint8_t *s = src + t->start;
+  for (uint32_t i = 0; i + 1U < t->len; i++) {
+    if (s[i] == 0U) return true;
+    if (s[i] != '\\') continue;
+    uint8_t e = s[++i];
+    if (e == '0') return true; /* `\0`, and a legacy octal escape that a module rejects anyway */
+    if (e == 'x') { if (i + 2U < t->len && s[i + 1U] == '0' && s[i + 2U] == '0') return true; continue; }
+    if (e != 'u') continue;
+    uint32_t j = i + 1U;
+    bool braced = j < t->len && s[j] == '{';
+    if (braced) j++;
+    uint32_t digits = 0;
+    while (j < t->len && s[j] == '0') { j++; digits++; }
+    if (braced ? (digits > 0U && j < t->len && s[j] == '}') : digits >= 4U) return true;
+  }
+  return false;
+}
+
 static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *toks, uint32_t open, uint32_t te) {
   m->has_top_direct_eval = true;
   uint32_t p = open + 1U, wraps = 0;
@@ -2580,7 +2644,7 @@ static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *t
   }
   if (p > te || (!b_is_p(src, &toks[p], ')') && !b_is_p(src, &toks[p], ','))) return;
   bool reads_this = true, reads_arguments = true; /* when the code cannot be read here */
-  char *code = unquote_str(src, lit);
+  char *code = b_literal_escapes_nul(src, lit) ? NULL : unquote_str(src, lit);
   bnd_tok_t *ct = NULL;
   uint32_t cn = 0;
   if (code && b_tokenize((const uint8_t *)code, (uint32_t)strlen(code), &ct, &cn)) {

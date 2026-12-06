@@ -256,7 +256,7 @@ function runDts(items, engines) {
       out.push(rec('dts', tc.name, v.label, v.verdict, {
         base: v.base ? { outcome: v.base.outcome, diff: v.base.diff } : null,
         cand: { outcome: v.cand.outcome, diff: v.cand.diff },
-        replay: { suite: 'dts', files: tc.files, entry: tc.entry, consumer: tc.consumer, libs: tc.libs, apis: [v.label] },
+        replay: { suite: 'dts', files: tc.files, entry: tc.entry, consumer: tc.consumer, libs: tc.libs, ambient: tc.ambient, apis: [v.label] },
       }));
     }
   }
@@ -274,7 +274,7 @@ async function runFixture(fx, engines, opts) {
   } else if (fx.suite === 'analyzer') {
     records = await runAnalyzer([{ name: fx.name, source: fx.source, origin: 'fixture' }], engines);
   } else if (fx.suite === 'dts') {
-    records = runDts([{ name: fx.name, files: fx.files, entry: fx.entry, consumer: fx.consumer, libs: fx.libs }], engines);
+    records = runDts([{ name: fx.name, files: fx.files, entry: fx.entry, consumer: fx.consumer, libs: fx.libs, ambient: fx.ambient }], engines);
     if (fx.apis) records = records.filter((r) => fx.apis.includes(r.variant));
   } else {
     throw new Error(`${fx.file}: unknown suite ${fx.suite}`);

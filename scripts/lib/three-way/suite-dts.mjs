@@ -52,7 +52,7 @@ export function typeCheck(files, { libs = [] } = {}) {
 export const DTS_APIS = ['root', 'pkg'];
 
 /**
- * @param {{ name: string, files: Record<string,string>, entry: string, consumer: string, libs?: string[] }} tc
+ * @param {{ name: string, files: Record<string,string>, entry: string, consumer: string, libs?: string[], ambient?: string[] }} tc
  *   `consumer` imports "__MOD__", which is replaced by the entry (oracle) or the bundle (engines).
  */
 export function checkDtsCase3(tc, engines) {
@@ -76,7 +76,9 @@ export function checkDtsCase3(tc, engines) {
         v[label] = { outcome: 'mismatch', diff: `build failed: ${(r.diagnostics ?? []).map((d) => `${d.code}: ${d.message}`).join(' | ')}` };
         continue;
       }
-      const diags = typeCheck({ 'bundle.d.ts': r.code, 'consumer.ts': tc.consumer.replaceAll('__MOD__', './bundle') }, { libs: tc.libs });
+      // Ambient declarations of external modules (`*.d.ts` of the case that no module imports) go with the bundle.
+      const ambient = Object.fromEntries(Object.entries(tc.files).filter(([f]) => tc.ambient?.includes(f)));
+      const diags = typeCheck({ ...ambient, 'bundle.d.ts': r.code, 'consumer.ts': tc.consumer.replaceAll('__MOD__', './bundle') }, { libs: tc.libs });
       v[label] = diags.length
         ? { outcome: 'mismatch', diff: diags.join(' | '), output: r.code }
         : { outcome: 'match' };

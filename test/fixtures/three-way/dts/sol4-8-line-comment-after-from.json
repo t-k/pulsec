@@ -1,0 +1,14 @@
+{
+  "suite": "dts",
+  "name": "sol4-8-line-comment-after-from",
+  "description": "A line comment between `from` and the module name is trivia.",
+  "origin": "Sol review 4 #8",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f23c1e5+)",
+  "files": {
+    "a.ts": "export const x = 1;\n",
+    "index.ts": "export * as ns from // note\n\"./a\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "import { ns } from \"__MOD__\";\nconst x: 1 = ns.x;\nexport { x };\n"
+}

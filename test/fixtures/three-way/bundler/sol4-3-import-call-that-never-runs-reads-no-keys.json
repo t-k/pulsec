@@ -1,0 +1,43 @@
+{
+  "suite": "bundler",
+  "name": "sol4-3-import-call-that-never-runs-reads-no-keys",
+  "description": "An import() in a dropped statement does not make the bundle list the keys of a CommonJS module.",
+  "origin": "Sol review 4 #3",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate f23c1e5+)",
+  "files": {
+    "entry.mjs": "import { x } from \"./a.mjs\";\nconst unused = () => import(\"./a.mjs\");\nglobalThis.__fz = [x];\n",
+    "a.mjs": "export const x = 3;\nexport * from \"./b.mjs\";\n",
+    "b.mjs": "export * from \"./d.cjs\";\n",
+    "d.cjs": "exports.x = 2;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error(\"ownKeys\"); } });\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

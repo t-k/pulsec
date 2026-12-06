@@ -1,0 +1,40 @@
+{
+  "suite": "bundler",
+  "name": "sol4-5-division-after-function-expression",
+  "description": "A `/` on the line after the body of a function expression divides.",
+  "origin": "Sol review 4 #5",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f23c1e5+)",
+  "files": {
+    "entry.mjs": "export const f = function () {}\n/2; globalThis.__fz = [Number.isNaN(f)];\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

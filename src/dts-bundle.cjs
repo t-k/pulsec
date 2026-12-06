@@ -701,7 +701,7 @@ function namespaceLocalName(alias) {
 // trivia anywhere in it (`export /*a*/ * as /*b*/ ns /*c*/ from "./m"`). Other statements stay as written.
 function moduleHeaderText(stmt) {
   if (!/^(?:import|export)\b/.test(stmt) || !/\/[/*]/.test(stmt)) return stmt;
-  if (!/(?:\bfrom|^import)\s*(?:\/\*[\s\S]*?\*\/\s*)*["'][^"']*["']\s*;?\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/\s*)*$/.test(stmt)) return stmt;
+  if (!/(?:\bfrom|^import)\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))\s*)*["'][^"']*["']\s*;?\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/\s*)*$/.test(stmt)) return stmt;
   if (/^export\s+(?:declare|default)\b/.test(stmt)) return stmt;
   return blankComments(stmt).trim();
 }
@@ -1733,6 +1733,51 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // 6. Emit final bundled `.d.ts`.
   const chunks = [];
 
+  // The members of each synthesized namespace. Unlike `export *`, a namespace holds the default export, and
+  // what the module re-exports from an external module needs an import of its own, emitted below.
+  const namespaceMembers = (file) => {
+    const out = collectModuleExports(file);
+    const def = resolveExportTarget(file, 'default');
+    if (def) out.set('default', def);
+    const visit = (f, seen) => {
+      if (seen.has(f)) return;
+      seen.add(f);
+      const mod = modules.get(f);
+      if (!mod) return;
+      for (const ext of mod.externalReExports) {
+        if (ext.kind === 'ns') {
+          if (out.has(ext.alias) || (f !== file && ext.alias === 'default')) continue;
+          const key = `${ext.spec}\0ns\0*`;
+          let rec = extBindings.get(key);
+          if (!rec) {
+            rec = { spec: ext.spec, kind: 'ns', imported: '*', globalLocal: allocateName(namespaceLocalName(ext.alias)), isType: ext.isType };
+            extBindings.set(key, rec);
+          } else if (!ext.isType) rec.isType = false;
+          out.set(ext.alias, { globalName: rec.globalLocal, typeOnly: ext.isType });
+        } else if (ext.kind === 'named') {
+          for (const it of ext.items) {
+            if (out.has(it.exported) || (f !== file && it.exported === 'default')) continue;
+            const isType = ext.isType || it.isType;
+            const key = `${ext.spec}\0named\0${it.imported}`;
+            let rec = extBindings.get(key);
+            if (!rec) {
+              const want = it.exported === 'default' || RESERVED_WORDS.has(it.exported) || renderModuleName(it.exported) !== it.exported ? '_ext' : it.exported;
+              rec = { spec: ext.spec, kind: 'named', imported: it.imported, globalLocal: allocateName(want), isType };
+              extBindings.set(key, rec);
+            } else if (!isType) rec.isType = false;
+            out.set(it.exported, { globalName: rec.globalLocal, typeOnly: isType });
+          }
+        }
+      }
+      for (const re of mod.reExports) if (re.kind === 'star') visit(re.target, seen);
+    };
+    visit(file, new Set());
+    return out;
+  };
+  for (let i = 0; i < internalNamespaces.length; i++) {
+    internalNamespaces[i].members = namespaceMembers(internalNamespaces[i].targetFile);
+  }
+
   // 6a. External bare imports (sorted deterministically by specifier).
   const bySpec = new Map();
   for (const rec of extBindings.values()) {
@@ -1831,7 +1876,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
   // 6c. Synthesized internal/exported namespaces (`declare namespace M { export { ... }; }`).
   for (const ns of internalNamespaces) {
-    const subExports = collectModuleExports(ns.targetFile);
+    const subExports = ns.members ?? namespaceMembers(ns.targetFile);
     const valueItems = [];
     const typeItems = [];
     for (const [expName, rec] of subExports.entries()) {

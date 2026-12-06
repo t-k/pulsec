@@ -728,11 +728,12 @@ const PATTERN_MODULES = [
   ['export const { a = [sink = 1] } = {};'],
   ['export const { a = {k: sink = 1} } = {};'],
   ['export const { b: { c = 1 } = {}, d: { e = 2 } = {} } = {};', true],
-  ['export const { b: [c = 1] = [], d = () => { g(); }, ...r } = {};', true],
+  // An array pattern iterates: the iterator comes from Array.prototype, which other code may have replaced.
+  ['export const { b: [c = 1] = [], d = () => { g(); }, ...r } = {};'],
   ['export const { a = (x = 1) => x, z } = {};', true],
   ['export const { ["k"]: a } = {};', true],
   ['export const { 0: a, "b": c, d: { e }, ...rest } = { d: {} };', true],
-  ['export const [a, , b = 1, ...c] = [];', true],
+  ['export const [a, , b = 1, ...c] = [];'],
   ['export let { [f()]: a } = {}, b = 1;'],
   ['export var { a = 1 } = {}, [b = f()] = [];'],
   ['const { [f()]: a } = {}; export { a };'],
@@ -1442,9 +1443,28 @@ test('a binding pattern that reads a getter, a proxy or an iterator is never rep
   for (const source of ['const o = { x: 1 }; export const { x }: { x: number } = o;', 'declare const o: any; export const [a]: any[] = o;']) {
     assert.notEqual(analyzeModule(source, { file: 'e.ts' }).sideEffectStatus, 'pure', source);
   }
-  // A literal that defines no accessor or method runs nothing.
-  for (const source of ['export const { x } = { x: 1 };', 'export const [a, b] = [1, 2];', 'export const { length } = "abc";',
-    'export const { a: { b } } = { a: { b: 1 } };', 'export const { f } = { f: function () { g(); } };']) {
+  // The pattern is found whatever stands between it and the `=`.
+  for (const source of ['export const { x } // comment\n= { get x() { return 2; } };', 'export const { x }\u00a0= { get x() { return 2; } };',
+    'export const { x } /* a */ = /* b */ { get x() { return 2; } };', 'export const { x }\n\n=\n{ get x() { return 2; } };']) {
+    assert.notEqual(status(source), 'pure', JSON.stringify(source));
+  }
+  // An array literal takes its iterator from Array.prototype, a string its properties from String.prototype.
+  globalThis.__seen = 0;
+  const original = Array.prototype[Symbol.iterator];
+  try {
+    Array.prototype[Symbol.iterator] = function* () { globalThis.__seen++; yield 2; };
+    await import(`data:text/javascript,${encodeURIComponent('export const [x] = []; // inherited')}`);
+  } finally {
+    Array.prototype[Symbol.iterator] = original;
+  }
+  assert.equal(globalThis.__seen, 1);
+  delete globalThis.__seen;
+  for (const source of ['export const [x] = [];', 'export const [a, b] = [1, 2];', 'export const { a: [b] } = { a: [1] };', 'export const { length } = "abc";']) {
+    assert.notEqual(status(source), 'pure', source);
+  }
+  // An object literal that defines no accessor or method runs nothing, and a computed key is no array pattern.
+  for (const source of ['export const { x } = { x: 1 };', 'export const { a: { b } } = { a: { b: 1 } };',
+    'export const { f } = { f: function () { g(); } };', 'export const { ["k"]: a } = {};', 'export const { x = [1] } = {};']) {
     assert.equal(status(source), 'pure', source);
   }
 });

@@ -495,10 +495,10 @@ const dtsBundlers = [
 ];
 const checkBundleCases = cases => {
   for (const [api, bundle] of dtsBundlers) {
-    for (const [name, { files, consumer }] of Object.entries(cases)) {
+    for (const [name, { files, consumer, ambient }] of Object.entries(cases)) {
       const result = bundle({ entry: '/v/index.ts', files: Object.fromEntries(Object.entries(files).map(([f, s]) => [`/v/${f}`, s])) });
       assert.deepEqual(result.diagnostics, [], `${api} ${name}`);
-      const diagnostics = typecheckSingleDts(result.code, { 'use.ts': consumer });
+      const diagnostics = typecheckSingleDts(result.code, { 'use.ts': consumer.replace(/^declare module "lib"[^\n]*\n/, ''), ...(ambient ? { 'ext-lib.d.ts': ambient } : {}) });
       assert.deepEqual(diagnostics.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`), [], `${api} ${name}\n${result.code}`);
     }
   }
@@ -614,6 +614,24 @@ test('a namespace re-export may be named with a reserved word, hold comments, an
       consumer: 'import { inner, y, t } from "./bundle"; const p: 1 = inner.x; const q: 1 = y; const r: 2 = t.v;' },
     namedFromNamespace: { files: { 'a.ts': a, 'b.ts': 'export * as inner from "./a";\n', 'index.ts': 'export { inner as renamed } from "./b";\n' },
       consumer: 'import { renamed } from "./bundle"; const x: 1 = renamed.x;' },
+  });
+});
+
+test('a namespace re-export holds the default export and what the module re-exports from outside', () => {
+  const lib = 'declare module "lib" { export const x: 1; export const y: 2; }\n';
+  checkBundleCases({
+    lineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\n"./a";\n' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
+    lineCommentNamed: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export { x } from // one\n// two\n"./a";\n' }, consumer: 'import { x } from "./bundle"; const y: 1 = x;' },
+    defaultValue: { files: { 'a.ts': 'export default 1;\nexport const x = 2;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const d: 1 = ns.default; const x: 2 = ns.x;' },
+    defaultClass: { files: { 'a.ts': 'export default class K { v: 3 = 3 }\n', 'index.ts': 'import * as m from "./a";\nexport declare const k: m.default;\nexport * as ns from "./a";\n' },
+      consumer: 'import { ns, k } from "./bundle"; const v: 3 = k.v; const w: 3 = new ns.default().v;' },
+    externalNamespace: { files: { 'a.ts': 'export * as inner from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: `${lib}import { ns } from "./bundle"; const x: 1 = ns.inner.x;`, ambient: lib },
+    externalNamed: { files: { 'a.ts': 'export { y as z } from "lib";\nexport const own = 4;\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const z: 2 = ns.z; const o: 4 = ns.own;', ambient: lib },
+    externalThroughStar: { files: { 'a.ts': 'export * as inner from "lib";\n', 'b.ts': 'export * from "./a";\n', 'index.ts': 'export * as ns from "./b";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 1 = ns.inner.x;', ambient: lib },
   });
 });
 

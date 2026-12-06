@@ -6758,22 +6758,23 @@ static inline bool bnd_chunk_needs_cjs_snap(const bnd_graph_t *g, int32_t ci, ui
 }
 
 static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to_chunk, const uint8_t *lazy_mods) {
-  /* ns_read[t]: the names that module t gets through its own `export *` may be read. Starts with the modules whose
-   * namespace object may be built (a namespace import, `import()`, `require()`) and those that take a name through
-   * a star; an `export *` of t in such a module then passes it on to t. */
+  /* ns_read[t]: the names that module t gets through its own `export *` are read when the bundle starts. Starts
+   * with the modules that a live namespace import names and those that take a name through a star; an `export *`
+   * of t in such a module then passes it on to t. The namespace that `import()` or `require()` returns is built
+   * when that call runs, and reads the keys then. */
   uint8_t *ns_read = (uint8_t *)calloc(g->mod_count ? g->mod_count : 1U, 1U);
   if (!ns_read) return false;
   for (uint32_t i = 0; i < g->mod_count; i++) {
     const bnd_mod_t *pm = &g->mods[i];
-    for (uint32_t r = 0; r < pm->req_count; r++) {
-      const bnd_req_t *rq = &pm->reqs[r];
-      if (rq->target_mod < 0) continue;
-      if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->kind == BND_REQ_REQUIRE) ns_read[rq->target_mod] = 1U;
-    }
-    for (uint32_t ii = 0; ii < pm->import_count; ii++) {
-      const bnd_import_binding_t *ib = &pm->imports[ii];
-      if (!ib->is_namespace || ib->req_idx >= pm->req_count) continue;
-      if (pm->reqs[ib->req_idx].target_mod >= 0) ns_read[pm->reqs[ib->req_idx].target_mod] = 1U;
+    if (pm->import_count > 0U && !pm->is_cjs) {
+      uint8_t *ns_live = bnd_build_mod_imp_live(pm);
+      if (!ns_live) { free(ns_read); return false; }
+      for (uint32_t ii = 0; ii < pm->import_count; ii++) {
+        const bnd_import_binding_t *ib = &pm->imports[ii];
+        if (!ib->is_namespace || !ns_live[ii] || ib->req_idx >= pm->req_count) continue;
+        if (pm->reqs[ib->req_idx].target_mod >= 0) ns_read[pm->reqs[ib->req_idx].target_mod] = 1U;
+      }
+      free(ns_live);
     }
   }
   for (uint32_t i = 0; i < g->mod_count; i++) {
