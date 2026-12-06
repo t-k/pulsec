@@ -982,6 +982,7 @@ class DependencyGraph {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
     const updatedFiles = opts.files ? normalizeFileMap(opts.files) : null;
     const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+    const isFileOnDisk = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
     const changedKeys = list.map(f => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))));
     // Which changed files existed before this update, as far as it can be known: a file that
     // appears or disappears can change how any specifier resolves (tsconfig `paths` with several
@@ -1012,7 +1013,7 @@ class DependencyGraph {
           (this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key)) {
         manifestChanged = true;
       }
-      const existsNow = this.fileMap ? hasOwn(this.fileMap, key) : fs.existsSync(key);
+      const existsNow = this.fileMap ? hasOwn(this.fileMap, key) : isFileOnDisk(key);
       const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(key);
       touchedDirs.add(dir);
       if (existedBefore.get(key) !== existsNow) {
@@ -1053,7 +1054,7 @@ class DependencyGraph {
 
       const exists = this.fileMap
         ? Object.prototype.hasOwnProperty.call(this.fileMap, file)
-        : fs.existsSync(file);
+        : isFileOnDisk(file);
 
       if (!exists) {
         this.nodes.delete(file);

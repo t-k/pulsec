@@ -208,3 +208,34 @@ test('update() rebuilds the in-memory directory tree only when a file appears or
   graph.update(['a/b/c/d/e/f/g/h/i/new.ts'], { files: { 'a/b/c/d/e/f/g/h/i/new.ts': null } });
   assert.equal(rebuilds, 2);
 });
+
+test('update() re-resolves when a file is replaced by a directory of the same name', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-graph-file-to-dir-'));
+  try {
+    const entry = path.join(root, 'entry.ts');
+    const dep = path.join(root, 'dep');
+    const depTs = path.join(root, 'dep.ts');
+    fs.writeFileSync(entry, 'import { value } from "./dep"; export { value };\n');
+    fs.writeFileSync(dep, 'export const value = 1;\n');
+    fs.writeFileSync(depTs, 'export const value = 2;\n');
+
+    const graph = buildDependencyGraph({ entry });
+    const normEntry = entry.replace(/\\/g, '/');
+    const normDep = dep.replace(/\\/g, '/');
+    const normDepTs = depTs.replace(/\\/g, '/');
+    assert.equal(graph.nodes.get(normEntry).edges[0].to, normDep);
+
+    fs.unlinkSync(dep);
+    fs.mkdirSync(dep);
+    graph.update(dep);
+
+    const fresh = buildDependencyGraph({ entry });
+    assert.equal(graph.nodes.get(normEntry).edges[0].to, normDepTs);
+    assert.equal(fresh.nodes.get(normEntry).edges[0].to, normDepTs);
+    assert.equal(graph.nodes.has(normDep), false);
+    const rel = (p) => path.relative(root, p).replace(/\\/g, '/');
+    assert.deepEqual(snapshot(graph, rel), snapshot(fresh, rel));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
