@@ -6752,6 +6752,19 @@ static uint8_t *bnd_build_mod_imp_live(const bnd_mod_t *m) {
   return imp_live;
 }
 
+/* Whether the namespace object of import `ii` (`import * as ns`) is read: by a live reference (the predicate that
+ * decides which named imports of CommonJS take their snapshot, `bnd_build_mod_imp_live`), or by an export of the local.
+ * An unread namespace is not built, so its module's keys are not listed (no `ownKeys` call, as in Node). */
+static bool bnd_ns_import_read(const bnd_mod_t *m, const uint8_t *imp_live, uint32_t ii) {
+  const bnd_import_binding_t *ib = &m->imports[ii];
+  if (!imp_live || imp_live[ii]) return true;
+  if (!ib->local_name) return true;
+  for (uint32_t e = 0; e < m->export_count; e++) {
+    if (m->exports[e].local_name && strcmp(m->exports[e].local_name, ib->local_name) == 0) return true;
+  }
+  return false;
+}
+
 static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, const bnd_mod_t *m, uint32_t mid,
                                       uint32_t r, bool splitting, const int32_t *stub_of_mod, const int32_t *mod_to_chunk,
                                       const uint8_t *imp_live) {
@@ -7247,9 +7260,12 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
    * For lazy modules (!splitting && lazy_mods[mid]), these bindings are emitted BEFORE `yield;` in
    * the lazy generator header so hoisted functions can read them during link/cyclic eval! */
   if (ectx->splitting || !ectx->lazy_mods || !ectx->lazy_mods[mid]) {
-    for (uint32_t ii = 0; ii < m->import_count; ii++) {
+    uint8_t *ns_live = m->import_count ? bnd_build_mod_imp_live(m) : NULL;
+    if (m->import_count && !ns_live) m->emitted.oom = true;
+    for (uint32_t ii = 0; ii < m->import_count && ns_live; ii++) {
       bnd_import_binding_t *ib = &m->imports[ii];
       if (!ib->is_namespace || ib->ns_direct_only) continue;
+      if (!bnd_ns_import_read(m, ns_live, ii)) continue;
       int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
       if (tm < 0) continue;
       if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[tm]) continue; /* uses __lazy_ns_mK directly */
@@ -7259,6 +7275,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         tmt_min_buf_append(&m->emitted, (const uint8_t *)ns_hdr, (size_t)nl);
       }
     }
+    free(ns_live);
   }
 
   /* Collect all byte patches for live statements */
@@ -11829,15 +11846,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
           /* Link-time namespace import bindings (`import * as ns from './eager'`) before `yield;`
            * so hoisted functions called during cyclic evaluation never hit TDZ on `__ns_m<lm>_<ii>`! */
-          for (uint32_t ii = 0; ii < m->import_count; ii++) {
+          uint8_t *ns_live = m->import_count ? bnd_build_mod_imp_live(m) : NULL;
+          if (m->import_count && !ns_live) buf.oom = true;
+          for (uint32_t ii = 0; ii < m->import_count && ns_live; ii++) {
             bnd_import_binding_t *ib = &m->imports[ii];
             if (!ib->is_namespace || ib->ns_direct_only) continue;
+            if (!bnd_ns_import_read(m, ns_live, ii)) continue;
             int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
             if (tm < 0 || lazy_mods[tm]) continue;
             char ns_hdr[128];
             int nl = snprintf(ns_hdr, sizeof(ns_hdr), "  const %s = __get_ns_m%u();\n", ib->ns_local_name, g.mods[tm].runtime_name_id);
             if (nl > 0 && (size_t)nl < sizeof(ns_hdr)) tmt_min_buf_append(&buf, (const uint8_t *)ns_hdr, (size_t)nl);
           }
+          free(ns_live);
 
           /* Link-time initialization of hoisted exported functions BEFORE `yield;` so cyclic modules
            * can call them before this module's body executes AND reassignments mutate the chunk-top `let`! (Sol R3 #1 & #3) */

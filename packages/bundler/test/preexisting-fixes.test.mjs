@@ -854,3 +854,34 @@ test('a CommonJS module required only inside a function and imported before an E
   });
   await assertSameAsNode(tmp, ['e.mjs', 'e2.mjs']);
 }));
+
+test('an unread namespace import of a CommonJS module does not list its keys', withTmp('pulsec-pre-ns-unread-', async (tmp) => {
+  // Node lists the names of CommonJS from the source, never through ownKeys; an unread `import * as` needs no names.
+  // Each entry has its own modules, since Node caches a module across the entries of one test.
+  const proxy = (tag) => `(globalThis.__r ||= []).push("eval:${tag}");\nexports.pa = 1;\nconst T = (t) => globalThis.__r.push(t + ":${tag}");\n` +
+    'module.exports = new Proxy({ pa: 1, pb: 2 }, {\n  ownKeys(t) { T("ownKeys"); return Reflect.ownKeys(t); },\n  getPrototypeOf(t) { T("getPrototypeOf"); return Reflect.getPrototypeOf(t); },\n});\n';
+  writeFiles(tmp, {
+    'px.cjs': proxy('px'),
+    'pxu.mjs': 'import * as pxn from "./px.cjs";\n(globalThis.__r ||= []).push("eval:pxu");\nexport const pxv = [];\n',
+    'e.mjs': 'import { pxv } from "./pxu.mjs";\nglobalThis.__r.push(pxv.length);\n',
+    // Two unread namespace imports beside a used one.
+    'qa.cjs': proxy('qa'),
+    'qb.cjs': proxy('qb'),
+    // (A used named import may list the keys once, the esbuild convention; this one is a plain object.)
+    'qc.cjs': 'exports.pa = 1;\n',
+    'e3.mjs': 'import * as a from "./qa.cjs";\nimport * as b from "./qb.cjs";\nimport { pa } from "./qc.cjs";\nglobalThis.__r.push(pa);\n',
+    // Read only in a function that never runs: still read, so the names may be listed, but at most once.
+    'py.cjs': proxy('py'),
+    'pxf.mjs': 'import * as pyn from "./py.cjs";\nexport function f() { return pyn.pa; }\n(globalThis.__r ||= []).push("eval:pxf");\n',
+    'e2.mjs': 'import { f } from "./pxf.mjs";\nglobalThis.__r.push(typeof f);\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs', 'e3.mjs']);
+  const out = path.join(tmp, 'out');
+  fs.mkdirSync(out, { recursive: true });
+  for (const format of ['esm', 'cjs', 'iife']) {
+    const code = bundle({ entry: path.join(tmp, 'e2.mjs'), format }).code;
+    const r = await runOutput(code, format, 'host', out);
+    assert.deepEqual(r.filter((x) => !/^(ownKeys|getPrototypeOf):/.test(x)), ['eval:py', 'eval:pxf', 'function'], format);
+    assert.ok(r.filter((x) => x === 'ownKeys:py').length <= 1, `${format}: ${JSON.stringify(r)}`);
+  }
+}));
