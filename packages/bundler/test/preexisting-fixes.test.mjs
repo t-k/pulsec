@@ -1510,3 +1510,20 @@ test('multiple entries without splitting count shared dependencies once in total
     assert.equal((await import(path.join(outUsed, 'b.js'))).b, 5);
   }
 }));
+
+test('splitting does not read CommonJS default getter twice when default is imported', withTmp('pulsec-sol24-default-getter-', async (tmp) => {
+  for (const minify of [false, true]) {
+    writeFiles(tmp, {
+      'data.cjs': 'exports.__esModule = true;\nexports.default = 0;\nlet reads = 0;\nObject.defineProperty(exports, "default", { get() { return ++reads; } });\nexports.x = 1;\nexports.getReads = () => reads;\n',
+      'a.mjs': 'import d, { x, getReads } from "./data.cjs";\nexport const result = [d, x, getReads()];\n',
+    });
+    const out = path.join(tmp, `out-${minify}`);
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'a.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    }
+    const mod = await import(path.join(out, 'a.js'));
+    assert.deepEqual(mod.result, [1, 1, 1], `minify=${minify}`);
+  }
+}));

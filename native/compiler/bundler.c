@@ -7361,14 +7361,24 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       memset(&names, 0, sizeof(names));
       bnd_scan_cjs_export_names(m, &names);
       if (!names.oom && names.count > 0U) {
-        char mark[64];
-        int ml = snprintf(mark, sizeof(mark), "__require_m%u.n = [", m->runtime_name_id);
-        if (ml > 0 && (size_t)ml < sizeof(mark)) tmt_min_buf_append(&m->emitted, (const uint8_t *)mark, (size_t)ml);
+        bool has_named = false;
         for (uint32_t ni = 0; ni < names.count; ni++) {
-          if (ni > 0U) tmt_min_buf_append(&m->emitted, (const uint8_t *)", ", 2U);
-          bnd_json_append_escaped(&m->emitted, (const uint8_t *)names.names[ni], strlen(names.names[ni]));
+          if (strcmp(names.names[ni], "default") != 0) { has_named = true; break; }
         }
-        tmt_min_buf_append(&m->emitted, (const uint8_t *)"];\n", 3U);
+        if (has_named) {
+          char mark[64];
+          int ml = snprintf(mark, sizeof(mark), "__require_m%u.n = [", m->runtime_name_id);
+          if (ml > 0 && (size_t)ml < sizeof(mark)) tmt_min_buf_append(&m->emitted, (const uint8_t *)mark, (size_t)ml);
+          bool first = true;
+          for (uint32_t ni = 0; ni < names.count; ni++) {
+            /* `default` is resolved lazily and cached by `fn.d`, never read from `fn.v`. */
+            if (strcmp(names.names[ni], "default") == 0) continue;
+            if (!first) tmt_min_buf_append(&m->emitted, (const uint8_t *)", ", 2U);
+            first = false;
+            bnd_json_append_escaped(&m->emitted, (const uint8_t *)names.names[ni], strlen(names.names[ni]));
+          }
+          tmt_min_buf_append(&m->emitted, (const uint8_t *)"];\n", 3U);
+        }
       }
       bnd_cjs_names_free(&names);
     }

@@ -805,6 +805,8 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { X } from "./bundle"; const v: 1 = X.value;' },
     typeStarOnlyInternalNsStaysTypeOnly: { files: { 'mod.ts': 'export const value = 1;\n', 'a.ts': 'import * as Y from "./mod";\nexport { Y as X };\n', 'index.ts': 'export type * from "./a";\n' },
       consumer: 'import { X } from "./bundle"; type Check = typeof X;\n// @ts-expect-error\nconst v: 1 = X.value;' },
+    typeStarThenValueStarSameInternalNsInReExportedNs: { files: { 'mod.ts': 'export const value = 1;\n', 'a.ts': 'import * as Y from "./mod";\nexport { Y as X };\n', 'b.ts': 'export * as X from "./mod";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * as N from "./relay";\n' },
+      consumer: 'import { N } from "./bundle"; const v: 1 = N.X.value;' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });
