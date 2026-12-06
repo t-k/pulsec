@@ -82,3 +82,44 @@ jobs:
             node -e "const { compile } = require('pulsec'); const r = compile('export const x: number = 1;\n', { file: 'a.ts' }); if (r.backend !== 'pulse' || !r.code) process.exit(1);"
             printf 'export const x: number = 1;\n' | npx --no-install pulsec --file stdin.ts --source-map - >/dev/null
           )
+
+  three-way:
+    name: Three-way differential (Node, base branch, this PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the base branch as the baseline
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .three-way-baseline
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm ci --prefer-offline
+      - run: npm run build
+      - name: Build the baseline
+        working-directory: .three-way-baseline
+        run: |
+          npm ci --prefer-offline
+          npm run build
+      - name: Compare (fixtures, PICT rows and fixed seeds)
+        env:
+          PULSEC_BASELINE: ${{ github.workspace }}/.three-way-baseline
+        run: node scripts/verify-three-way.mjs --profile pr --save-failures three-way-failures --json three-way-report.json
+      - name: Upload shrunk failures
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: three-way-failures
+          path: |
+            three-way-failures
+            three-way-report.json
+          if-no-files-found: ignore
+          retention-days: 14

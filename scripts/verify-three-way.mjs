@@ -23,6 +23,7 @@
  *   --check-expect         fail when a fixture's verdict differs from the `expect` recorded in it
  *   --fixture <file.json>  run one fixture (replay a saved failure); repeatable
  *   --save-failures <dir>  shrink every regression/mismatch (and pre-existing with --strict) and save it as a fixture
+ *   --save-preexisting     also shrink and save pre-existing errors (without failing the run)
  *   --max-saved <n>        stop saving after n cases (default 20)
  *   --json <file>          write the full report as JSON
  *   --concurrency <n>      bundler cases run in parallel (default 4)
@@ -57,7 +58,7 @@ const SUITES = ['fixtures', 'bundler', 'minifier', 'analyzer', 'dts'];
 
 export function parseArgs(argv) {
   const o = { profile: 'pr', suites: SUITES, baseline: process.env.PULSEC_BASELINE || null, seed: null, scale: 1, strict: false,
-    checkExpect: false, fixtures: [], saveDir: null, maxSaved: 20, json: null, concurrency: 4, verbose: false };
+    checkExpect: false, fixtures: [], saveDir: null, savePreexisting: false, maxSaved: 20, json: null, concurrency: 4, verbose: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -71,6 +72,7 @@ export function parseArgs(argv) {
     else if (a === '--fixture') o.fixtures.push(next());
     else if (a === '--save-failures') o.saveDir = path.resolve(next());
     else if (a === '--max-saved') o.maxSaved = Number(next());
+    else if (a === '--save-preexisting') o.savePreexisting = true;
     else if (a === '--json') o.json = path.resolve(next());
     else if (a === '--concurrency') o.concurrency = Math.max(1, Number(next()));
     else if (a === '--verbose') o.verbose = true;
@@ -388,12 +390,18 @@ export async function main(argv = process.argv.slice(2)) {
   const failing = records.filter((r) => verdictFails(r.verdict, { strict: opts.strict }));
   if (failing.length) failed = true;
 
-  if (opts.saveDir && failing.length) {
-    console.log(`\nShrinking ${failing.length} failing variant(s) into ${opts.saveDir} ...`);
+  const toSave = opts.savePreexisting
+    ? records.filter((r) => verdictFails(r.verdict, { strict: true }))
+    : failing;
+  if (opts.saveDir && toSave.length) {
+    console.log(`\nShrinking ${toSave.length} variant(s) into ${opts.saveDir} ...`);
     const seen = new Set();
     let saved = 0;
-    for (const r of failing) {
-      const key = `${r.name}|${r.verdict}|${diffCategory(r.cand.diff)}`;
+    // Regressions first, then two-way mismatches, then pre-existing errors.
+    const order = [VERDICT.REGRESSION, VERDICT.MISMATCH, VERDICT.PREEXISTING];
+    for (const r of [...toSave].sort((a, b) => order.indexOf(a.verdict) - order.indexOf(b.verdict))) {
+      // One saved case per kind of failure: the same root cause tends to show up in many generated cases.
+      const key = `${r.suite}|${r.verdict}|${r.variant}|${String(r.cand.diff ?? '').slice(0, 60)}`;
       if (seen.has(key) || r.suite === 'fixtures') continue;
       seen.add(key);
       let replay = r.replay;

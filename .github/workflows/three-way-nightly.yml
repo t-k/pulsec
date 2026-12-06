@@ -1,0 +1,84 @@
+name: Three-way exploration
+
+# Nightly random exploration of the three-way comparison (Node, a baseline build, main).
+# Every error is shrunk and uploaded as fixtures; see `node scripts/verify-three-way.mjs --help` for replaying one
+# and keeping it under test/fixtures/three-way.
+
+on:
+  schedule:
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Base seed (default: the date as YYYYMMDD)'
+        required: false
+        default: ''
+      scale:
+        description: 'Multiplier of the nightly case counts'
+        required: false
+        default: '1'
+      baseline_ref:
+        description: 'Baseline ref (default: the latest v* tag)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: three-way-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  explore:
+    name: Explore (bundler, minifier, analyzer, dts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose the baseline
+        id: baseline
+        env:
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          ref="$BASELINE_REF"
+          if [ -z "$ref" ]; then ref=$(git describe --tags --abbrev=0 --match 'v*' HEAD); fi
+          git rev-parse --verify "$ref^{commit}" >/dev/null
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Check out the baseline
+        env:
+          REF: ${{ steps.baseline.outputs.ref }}
+        run: git worktree add --detach .three-way-baseline "$REF"
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm ci --prefer-offline
+      - run: npm run build
+      - name: Build the baseline
+        working-directory: .three-way-baseline
+        run: |
+          npm ci --prefer-offline
+          npm run build
+      - name: Explore
+        env:
+          PULSEC_BASELINE: ${{ github.workspace }}/.three-way-baseline
+          SEED: ${{ inputs.seed }}
+          SCALE: ${{ inputs.scale || '1' }}
+        run: |
+          args=(--profile nightly --save-preexisting --scale "$SCALE" --save-failures three-way-failures --max-saved 60 --json three-way-report.json)
+          if [ -n "$SEED" ]; then args+=(--seed "$SEED"); fi
+          node scripts/verify-three-way.mjs "${args[@]}"
+      - name: Upload shrunk failures
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: three-way-nightly
+          path: |
+            three-way-failures
+            three-way-report.json
+          if-no-files-found: ignore
+          retention-days: 30
