@@ -838,3 +838,19 @@ test('B11: a TypeScript file without import or export is bundled as a script, as
   });
   await assertSameAsNode(tmp, ['esm-typed.ts'], { formats: ['esm'] });
 }));
+
+test('a CommonJS module required only inside a function and imported before an ES module runs at its import', withTmp('pulsec-pre-lazyreq-order-', async (tmp) => {
+  // Node runs r, c, x: the static import of c.cjs runs it before x.mjs, whatever the uncalled require() in r.cjs.
+  writeFiles(tmp, {
+    'r.cjs': '(globalThis.__r ||= []).push("r");\nexports.load = () => require("./c.cjs");\n',
+    'c.cjs': '(globalThis.__r ||= []).push("c");\nexports.cx = 5;\n',
+    'x.mjs': '(globalThis.__r ||= []).push("x");\nexport {};\n',
+    'e.mjs': 'import r from "./r.cjs";\nimport { cx } from "./c.cjs";\nimport "./x.mjs";\nglobalThis.__r.push(cx, typeof r.load);\n',
+    // The same with the require() called later (own modules: Node caches them across entries).
+    'r2.cjs': '(globalThis.__r ||= []).push("r");\nexports.load = () => require("./c2.cjs");\n',
+    'c2.cjs': '(globalThis.__r ||= []).push("c");\nexports.cx = 5;\n',
+    'x2.mjs': '(globalThis.__r ||= []).push("x");\nexport {};\n',
+    'e2.mjs': 'import r from "./r2.cjs";\nimport { cx } from "./c2.cjs";\nimport "./x2.mjs";\nglobalThis.__r.push(cx, r.load().cx);\n',
+  });
+  await assertSameAsNode(tmp, ['e.mjs', 'e2.mjs']);
+}));
