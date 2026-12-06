@@ -8233,6 +8233,15 @@ static bool bnd_is_simple_ident(const char *s) {
   return true;
 }
 
+/* Whether ES module code of chunk `cp` may read its top-level `this` (see `may_use_top_this`). */
+static bool bnd_chunk_may_use_top_this(const bnd_graph_t *g, const bnd_chunk_plan_t *cp) {
+  for (uint32_t i = 0; i < cp->mod_count; i++) {
+    const bnd_mod_t *m = &g->mods[cp->mods[i]];
+    if (!m->is_cjs && m->any_live && m->may_use_top_this) return true;
+  }
+  return false;
+}
+
 /* A word that cannot name a variable in `var <word>`, in sloppy or strict code. */
 static bool bnd_is_reserved_binding_word(const char *s, size_t len) {
   static const char *const words[] = {
@@ -10397,6 +10406,36 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     return false;
   }
 
+  /* An iife runs ES module code that may read its top-level `this` in a function called without a receiver, whose
+   * `arguments` a direct eval outside the functions of a module would see (an ES module has none). Fail rather than
+   * let the eval read them. */
+  if (opts->format == TMT_BND_FMT_IIFE) {
+    for (uint32_t ci = 0; ci < cplan_count; ci++) {
+      const bnd_chunk_plan_t *pc = &cplans[ci];
+      if (!bnd_chunk_may_use_top_this(&g, pc)) continue;
+      const bnd_mod_t *ev = NULL, *th = NULL;
+      for (uint32_t i = 0; i < pc->mod_count; i++) {
+        const bnd_mod_t *m = &g.mods[pc->mods[i]];
+        if (m->is_cjs || !m->any_live) continue;
+        if (!ev && m->has_top_direct_eval && bnd_mod_is_known_esm(m)) ev = m;
+        if (!th && m->may_use_top_this) th = m;
+      }
+      if (!ev || !th) continue;
+      char err[1536];
+      snprintf(err, sizeof(err),
+               "Module '%.500s' calls eval() directly, and module '%.500s' may read `this` at its top level: the iife format "
+               "then runs ES module code in a function called without a receiver, whose `arguments` the eval would see "
+               "(an ES module has none); use an indirect eval, or the esm or cjs format",
+               ev->path ? ev->path : "<unknown>", th->path ? th->path : "<unknown>");
+      free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
+      free(split_ns_owner); free(split_ns_cross);
+      for (uint32_t cj = 0; cj < cplan_count; cj++) { free(cplans[cj].mods); free(cplans[cj].file_name); }
+      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+      out->error_message = bnd_strdup(err);
+      return false;
+    }
+  }
+
   /* An esm entry lists its names in `export { ... }`: the names of a CommonJS module under `export *` must be known
    * before it runs. Fail rather than emit a bundle without them. */
   if (opts->format == TMT_BND_FMT_ESM) {
@@ -10682,11 +10721,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     bool iife_is_strict = opts->format == TMT_BND_FMT_IIFE && esm_strict_directive && !chunk_has_cjs;
     bool wrap_esm_strict = wrap_cjs_esm_strict || (esm_strict_directive && !iife_is_strict);
     bool esm_strict_open = false;
+    /* The strict function of an iife is an arrow, which has no `arguments` that a direct eval could read, unless ES
+     * module code may read its top-level `this`: an arrow would pass the script's `this` (the global object) where
+     * an ES module has undefined, so a function called without a receiver is used (bnd_iife_this_eval_conflict). */
+    bool iife_strict_fn = opts->format == TMT_BND_FMT_IIFE && bnd_chunk_may_use_top_this(&g, cp);
     if (opts->format == TMT_BND_FMT_IIFE) {
       if (opts->global_name && opts->global_name[0]) bnd_emit_global_name_prefix(&buf, opts->global_name);
-      buf_cstr(&buf, iife_is_strict ? "(function(" : "((");
+      buf_cstr(&buf, iife_is_strict && iife_strict_fn ? "(function(" : "((");
       if (need_args_helper) buf_cstr(&buf, args_helper);
-      buf_cstr(&buf, iife_is_strict ? ") {\n\"use strict\";\n" : ") => {\n");
+      buf_cstr(&buf, iife_is_strict ? (iife_strict_fn ? ") {\n\"use strict\";\n" : ") => {\n\"use strict\";\n") : ") => {\n");
     }
 
     bool want_sm = (opts->flags & TMT_BND_OPT_SOURCEMAP) != 0;
@@ -12047,7 +12090,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       } else {
         /* An iife whose entry is an ES module returns what the strict function returns: its exports. */
         bool returns_exports = opts->format == TMT_BND_FMT_IIFE && cp->entry_mod >= 0 && !g.mods[cp->entry_mod].is_cjs;
-        buf_cstr(&buf, returns_exports ? "return (function() {\n" : "(function() {\n");
+        if (opts->format == TMT_BND_FMT_IIFE && !iife_strict_fn) buf_cstr(&buf, returns_exports ? "return (() => {\n" : "(() => {\n");
+        else buf_cstr(&buf, returns_exports ? "return (function() {\n" : "(function() {\n");
       }
       if (esm_strict_directive) buf_cstr(&buf, "\"use strict\";\n");
       esm_strict_open = true;

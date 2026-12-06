@@ -617,3 +617,36 @@ test('M1: an unused named import of a CommonJS module does not list its keys (no
   });
   await assertSameAsNode(tmp, ['unused.mjs', 'dead.mjs', 'default.mjs', 'bare.mjs', 'via.mjs']);
 }));
+
+test('M2: in iife output a direct eval in ES module code sees no `arguments`, and top-level `this` stays undefined', withTmp('pulsec-pre-m2-', async (tmp) => {
+  writeFiles(tmp, {
+    'c.cjs': 'module.exports = 1;\n',
+    'plain.mjs': 'export {};\nglobalThis.__r = eval("typeof arguments");\n',
+    'mixed.mjs': 'import x from "./c.cjs";\nglobalThis.__r = [x, eval("typeof arguments")];\n',
+    'nested.mjs': 'export {};\nfunction f() { return eval("typeof arguments"); }\nglobalThis.__r = [f(), (() => eval("typeof arguments"))()];\n',
+    // `this` only inside functions, methods and classes: still an arrow.
+    // (`this` in a class field or a static block counts as top-level: the detection over-reports there.)
+    'inner-this.mjs': 'export {};\nconst o = { m() { return this === o; } };\nclass K { m() { return this; } }\nfunction g() { return this; }\nglobalThis.__r = [o.m(), new K().m() instanceof K, g(), eval("typeof arguments")];\n',
+    // Top-level `this` without eval (the fix of the previous review): undefined, also with CommonJS beside it.
+    'top-this.mjs': 'export {};\nconst a = () => this;\nglobalThis.__r = [typeof this, typeof a(), typeof (() => { return this; })()];\n',
+    'top-this-cjs.mjs': 'import x from "./c.cjs";\nglobalThis.__r = [x, typeof this];\n',
+    // A direct eval inside a function reads that function's `arguments`: it may share the bundle with top-level `this`.
+    'fn-eval-this.mjs': 'export {};\nfunction f() { return eval("arguments.length"); }\nglobalThis.__r = [typeof this, f(1, 2)];\n',
+  });
+  await assertSameAsNode(tmp, ['plain.mjs', 'mixed.mjs', 'nested.mjs', 'inner-this.mjs', 'top-this.mjs', 'top-this-cjs.mjs', 'fn-eval-this.mjs'], { formats: ['iife'] });
+  // Both in one bundle: the eval would see the function's `arguments`, so the build fails.
+  writeFiles(tmp, {
+    'both.mjs': 'export {};\nglobalThis.t = typeof this;\nglobalThis.__r = eval("typeof arguments");\n',
+    'split-this.mjs': 'export const t = typeof this;\n',
+    'split.mjs': 'import { t } from "./split-this.mjs";\nglobalThis.__r = [t, eval("typeof arguments")];\n',
+  });
+  for (const entry of ['both.mjs', 'split.mjs']) {
+    for (const minify of [false, true]) {
+      assert.throws(() => bundle({ entry: path.join(tmp, entry), format: 'iife', minify }),
+        /calls eval\(\) directly, and module '[^']*' may read `this` at its top level/, `${entry} minify=${minify}`);
+    }
+    // (cjs output runs inside the CommonJS wrapper of the host, which has `arguments`: a known limit.)
+    await assertSameAsNode(tmp, entry, { formats: ['esm'] });
+  }
+  delete globalThis.t;
+}));

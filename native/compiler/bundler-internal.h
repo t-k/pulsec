@@ -327,6 +327,9 @@ typedef struct {
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
+  bool may_use_top_this;   /* `this` may appear outside every function and method body (arrows and class bodies included):
+                            * the ES module code then needs a function called without a receiver. Over-reports. */
+  bool has_top_direct_eval; /* a direct eval outside every function and method body, where a wrapper's `arguments` is in scope */
   bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
   bool cjs_names_live;     /* CommonJS module whose names (not only the default) a live import, re-export or `export *` of
                             * an eagerly evaluated ES module reads: its slot call also takes the ES module view (`.m()`) */

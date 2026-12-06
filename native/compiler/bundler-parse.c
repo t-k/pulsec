@@ -3062,6 +3062,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   /* Track function/class brace depth separately from plain blocks (`if`/`try`/`for`) for exact TLA detection */
   uint32_t fn_brace_sp = 0;
   uint32_t fn_depth = 0;
+  /* Function and method bodies (not arrow or class bodies) open around the current token: `this` inside none of them
+   * is the module's own `this`. Bit 0x10 of `fn_brace_stack` marks such a body. */
+  uint32_t this_fn_depth = 0;
   bool pending_fn_brace = false;
   /* Classes whose header has been entered and whose body `{` has not: they nest (a class in the
    * heritage of another), and the innermost body comes first. `cls_named_stack[i]` is 1 when the
@@ -3158,6 +3161,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     bool for_single_stmt_pop = false;
 
     for (uint32_t k = ts; k <= te; k++) {
+      if (this_fn_depth == 0U && toks[k].kind == BT_IDENT && !(toks[k].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[k], "this", 4U)) {
+        m->may_use_top_this = true;
+      }
       /* A line break that ends the expression statement a concise arrow body belongs to ends the body.
        * Not while a body is still due: the `{` after a function's or method's `)` or a block arrow's
        * `=>`, and everything up to the `{` of a class body, continue the header whatever the line breaks. */
@@ -3375,6 +3381,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
          * function or class body */
         if (fn_brace_sp < nest_cap) {
           fn_brace_stack[fn_brace_sp] = !is_fn_blk ? 0U : (cls_has_name_frame ? 3U : ((!is_cls && pending_arrow_body) ? 2U : 1U));
+          if (is_fn_blk && !is_cls && !pending_arrow_body) {
+            fn_brace_stack[fn_brace_sp] |= 0x10U;
+            this_fn_depth++;
+          }
         }
         pending_arrow_body = false;
         fn_brace_sp++;
@@ -3412,9 +3422,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bool had_name_frame = false;
         if (fn_brace_sp > 0) {
           fn_brace_sp--;
-          if (fn_brace_sp < nest_cap && fn_brace_stack[fn_brace_sp]) {
-            was_arrow_body = (fn_brace_stack[fn_brace_sp] == 2U);
-            had_name_frame = (fn_brace_stack[fn_brace_sp] == 3U);
+          if (fn_brace_sp < nest_cap && (fn_brace_stack[fn_brace_sp] & 0x10U) && this_fn_depth > 0U) this_fn_depth--;
+          if (fn_brace_sp < nest_cap && (fn_brace_stack[fn_brace_sp] & 0x0FU)) {
+            was_arrow_body = ((fn_brace_stack[fn_brace_sp] & 0x0FU) == 2U);
+            had_name_frame = ((fn_brace_stack[fn_brace_sp] & 0x0FU) == 3U);
             if (fn_depth > 0) fn_depth--;
           }
         }
@@ -3546,7 +3557,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}') || b_is_p(src, pv, '*') ||
              (pv->kind == BT_IDENT && (b_tok_eq(src, pv, "static", 6U) || b_tok_eq(src, pv, "async", 5U) ||
                                        b_tok_eq(src, pv, "get", 3U) || b_tok_eq(src, pv, "set", 3U))));
-          if (!is_name && !is_obj_method && !is_cls_method) m->has_direct_eval = true;
+          if (!is_name && !is_obj_method && !is_cls_method) {
+            m->has_direct_eval = true;
+            if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+          }
         }
       }
 
@@ -3768,6 +3782,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     obj_sp = 0;
     fn_brace_sp = 0;
     fn_depth = 0;
+    this_fn_depth = 0;
   }
   if (m->parse_failed) goto oom;
 
