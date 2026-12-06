@@ -2653,7 +2653,9 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     }
     /* `__reexp_ns_m<id>_<n>`, `__reexp_lazy_m<id>_<n>`, `__cstar_m<id>_<n>`: keep `<prefix><id>`, which then names
      * no helper of the bundle (any `<n>` would clash otherwise). */
-    static const char *const indexed[] = { "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m" };
+    static const char *const indexed[] = { "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m", "__cjs_m", "__ns_exp_m", "__cjs_exp_m",
+                                           "__ext_chk_m", "__ext_chk_e", "__ext_star_m", "__ext_nsx_m", "__fin_ns_m",
+                                           "__import_m", "__load_m", "__get_ns_m", "__args_m", "__require_m", "__lazy_ns_m", "__ns_ext_m" };
     for (size_t pi = 0; pi < sizeof(indexed) / sizeof(indexed[0]); pi++) {
       const uint32_t pl = (uint32_t)strlen(indexed[pi]);
       if (t->len <= pl || memcmp(name, indexed[pi], pl) != 0) continue;

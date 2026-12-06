@@ -762,3 +762,30 @@ test('esm output: an external import whose local is named like a global that gen
   const code = bundle({ entry: path.join(tmp, 'forms.mjs'), format: 'esm', ...ext }).code;
   assert.match(code, /import \{ "default" as Object\$1 \} from "node:path"/);
 }));
+
+test('B14: user bindings named like any generated name the bundle would use do not change the result', withTmp('pulsec-pre-b14-', async (tmp) => {
+  const gen = /__(?:cjs_m|ns_exp_m|cjs_exp_m|ext_chk_[me]|ext_star_m|ext_nsx_m|fin_ns_m|reexp_ns_m|reexp_lazy_m|cstar_m|require_m|get_ns_m|lazy_ns_m|ns_ext_m|import_m|load_m|args_m)\d+(?:_\d+)?\b/g;
+  const harvest = (res) => [...new Set((res.chunks ?? [res]).flatMap((c) => [...c.code.matchAll(gen)].map((m) => m[0])))].sort();
+  const base = {
+    'c.cjs': 'exports.a = 1;\nexports.b = 2;\n',
+    'lazy.mjs': 'await 0;\nexport * from "./c.cjs";\nexport * as ns from "./star.mjs";\nexport const t = 1;\n',
+    'star.mjs': 'export * from "./c.cjs";\nexport const s = 3;\n',
+  };
+  const entry = (names) => `import { a } from "./c.cjs";\nimport d from "./c.cjs";\nimport { u } from "./user.mjs";\nimport { seen } from "./reader.mjs";\n${names.map((n, i) => `const ${n} = "e${i}";\n`).join('')}` +
+    `export * from "./star.mjs";\nexport const r = [a, d.b];\nglobalThis.__r = import("./lazy.mjs").then((m) => [m.a, m.t, m.ns.s, m.ns.a, r, u, seen, [${names.join(', ')}]]);\n`;
+  const user = (names) => `${names.map((n, i) => `const ${n} = "u${i}";\n`).join('')}export const u = [${names.map((n) => `${n}, ((${n}) => ${n})(7), (() => { const ${n} = 8; return ${n}; })()`).join(', ')}];\n`;
+  const reader = (names) => `export const seen = [${names.map((n) => `typeof ${n}`).join(', ')}];\n`;
+  const plain = (dir) => writeFiles(dir, { ...base, 'e.mjs': entry([]), 'user.mjs': user([]), 'reader.mjs': reader([]) });
+  plain(tmp);
+  const names = new Set();
+  for (const format of ['esm', 'cjs', 'iife']) for (const minify of [false]) names.add(harvest(bundle({ entry: path.join(tmp, 'e.mjs'), format, minify })));
+  const all = [...new Set([...names].flat())];
+  // Names of other modules' ids too: the ids move once these names are taken.
+  for (const n of [...all]) for (let k = 0; k < 6; k++) all.push(n.replace(/\d+(?=(_\d+)?$)/, String(k)));
+  const used = [...new Set(all)].sort();
+  assert.ok(used.some((n) => n.startsWith('__cjs_m')) && used.some((n) => n.startsWith('__fin_ns_m')) && used.some((n) => n.startsWith('__cstar_m')), used.join(' '));
+  const dir = path.join(tmp, 'named');
+  fs.mkdirSync(dir);
+  writeFiles(dir, { ...base, 'e.mjs': entry(used), 'user.mjs': user(used), 'reader.mjs': reader(used) });
+  await assertSameAsNode(dir, 'e.mjs');
+}));
