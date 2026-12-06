@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { Script, runInNewContext } from 'node:vm';
 import { minify } from '../src/index.mjs';
 
 async function compare(body, module) {
@@ -103,4 +103,62 @@ test('await and yield stay operators in async functions, generators and modules'
     await compare('const g=async x=>await\n/4/.source;return g()', module);
     await compare('const o={async *m(){yield await /5/.source}};for await (const v of o.m()) return v', module);
   }
+});
+
+// PICT pairwise table (container x word x follower x goal) from the coverage ledger m1.pict, with its
+// seed rows. Node decides which rows are valid; each valid row must keep its result after minifying.
+const contextualRows = [
+  ['function', 'await', 'division', 'script'],
+  ['generator', 'yield', 'division', 'script'],
+  ['async', 'await', 'division', 'module'],
+  ['conciseArrow', 'await', 'division', 'script'],
+  ['function', 'yield', 'forOf', 'script'],
+  ['async', 'yield', 'forOf', 'module'],
+  ['async', 'yield', 'postfix', 'script'],
+  ['generator', 'await', 'postfix', 'module'],
+  ['blockArrow', 'await', 'forOf', 'module'],
+  ['method', 'await', 'forOf', 'script'],
+  ['function', 'yield', 'postfix', 'module'],
+  ['blockArrow', 'yield', 'division', 'script'],
+  ['method', 'yield', 'postfix', 'module'],
+  ['generator', 'await', 'forOf', 'script'],
+  ['conciseArrow', 'yield', 'postfix', 'module'],
+  ['conciseArrow', 'await', 'forOf', 'script'],
+  ['blockArrow', 'await', 'postfix', 'script'],
+  ['method', 'yield', 'division', 'script'],
+];
+
+function contextualSource([container, word, follower, goal]) {
+  const expr = follower === 'division' ? `${word} / d /g.length` : follower === 'postfix' ? `[${word}++, ${word}]` : null;
+  const stmt = expr ? `return ${expr}` : `for (const ${word} of [d]) return ${word}`;
+  const body = {
+    function: `(function(){ ${stmt} })()`,
+    conciseArrow: `(() => ${expr ?? `[d].map(${word} => ${word})[0]`})()`,
+    blockArrow: `(() => { ${stmt} })()`,
+    method: `({m(){ ${stmt} }}).m()`,
+    generator: `(function*(){ ${stmt} })().next().value`,
+    async: `(async function(){ ${stmt} })()`,
+  }[container];
+  const params = goal === 'module' ? 'd' : `${word}, d`;
+  const args = goal === 'module' ? '3' : '6, 3';
+  return `const g='ab';function outer(${params}){return ${body}}return JSON.stringify(await outer(${args}))`;
+}
+
+test('contextual await and yield across the pairwise table', async () => {
+  let valid = 0;
+  for (const row of contextualRows) {
+    const body = contextualSource(row);
+    const module = row[3] === 'module';
+    const wrapped = module ? `export default (async function(){${body}\n})()` : `(async function(){${body}\n})()`;
+    try {
+      if (module) await import(`data:text/javascript,${encodeURIComponent(wrapped)}#pict-${valid}-${row.join('-')}`);
+      else new Script(wrapped);
+    } catch (error) {
+      if (error instanceof SyntaxError) continue;
+      throw error;
+    }
+    valid++;
+    await compare(body, module);
+  }
+  assert.ok(valid >= 10, `only ${valid} rows are valid JavaScript`);
 });
