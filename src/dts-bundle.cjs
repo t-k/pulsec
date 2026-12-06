@@ -81,7 +81,7 @@ function decodeIdentifierEscapes(text) {
 
 // An IdentifierName as written, Unicode escapes included. Decode a match before comparing names:
 // `D\u0061te` and `Date` are the same binding.
-const IDENTIFIER_SOURCE = String.raw`(?:[\p{ID_Start}$_]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})(?:[\p{ID_Continue}$‌‍]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})*`;
+const IDENTIFIER_SOURCE = String.raw`(?:[\p{ID_Start}$_]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})(?:[\p{ID_Continue}$\u200C\u200D]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})*`;
 const identifierPattern = (template, flags) => new RegExp(template.replaceAll('@ID', IDENTIFIER_SOURCE), flags);
 const DECLARATION_HEADER = identifierPattern(String.raw`^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
 
@@ -965,7 +965,7 @@ function discoverGraph(entry, fileMap) {
 // variants) are looked up, and a module is bound only when its text mentions such a name that the
 // module does not itself bind at top level.
 function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames) {
-  const ANY_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*/gu;
+  const ANY_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu;
   const allocatable = new Set(['_default']);
   const topLevel = new Map();
   for (const [file, mod] of modules) {
