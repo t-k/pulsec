@@ -1590,3 +1590,21 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
     assert.deepEqual((await import(path.join(outP, 'prim-e.js'))).out, ['hello', undefined], `prim minify=${minify}`);
   }
 }));
+
+test('splitting evaluates a module.exports getter only once on initial load', withTmp('pulsec-sol26-mod-exports-getter-', async (tmp) => {
+  writeFiles(tmp, {
+    'data.cjs': 'const api = exports;\nexports.x = 0;\nObject.defineProperty(module, "exports", { get() { api.x++; return api; } });\n',
+    'entry.mjs': 'import { x } from "./data.cjs";\nexport const result = x;\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `out-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out, 'entry.js'))).result, 1, `splitting=${splitting} minify=${minify}`);
+    }
+  }
+}));
