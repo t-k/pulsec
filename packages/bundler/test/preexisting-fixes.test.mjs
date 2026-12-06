@@ -2023,4 +2023,51 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out, 'entry14.js'))).result, [99, 42], `sol35-c2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 36th M1: temporarily patched hasOwnProperty or gopd inside dep.cjs does not drop real exports.
+  writeFiles(tmp, {
+    'dep15.cjs': 'exports.x = 1;\n',
+    'pre15.cjs': 'const hasOwn = Object.prototype.hasOwnProperty;\nObject.prototype.hasOwnProperty = function (key) { if (key === "x" && this.x === 1) return false; return hasOwn.call(this, key); };\ntry { require("./dep15.cjs"); } finally { Object.prototype.hasOwnProperty = hasOwn; }\n',
+    'entry15.mjs': 'import "./pre15.cjs";\nimport * as ns from "./dep15.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+    'dep15b.cjs': 'exports.x = 1;\nconst orig = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (o, k) => (o === exports && k === "x" ? undefined : orig(o, k));\nexports.restore = () => { Object.getOwnPropertyDescriptor = orig; };\n',
+    'pre15b.cjs': 'require("./dep15b.cjs").restore();\n',
+    'entry15b.mjs': 'import "./pre15b.cjs";\nimport * as ns from "./dep15b.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol36-m1a-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry15.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry15.js'))).result, [['default', 'x'], 1], `sol36-m1a splitting=${splitting} minify=${minify}`);
+
+      const outB = path.join(tmp, `sol36-m1b-${splitting}-${minify}`);
+      fs.mkdirSync(outB, { recursive: true });
+      fs.writeFileSync(path.join(outB, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry15b.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(outB, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(outB, 'entry15b.js'))).result, [['default', 'restore', 'x'], 1], `sol36-m1b splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Sol 36th M2: redefining accessor to data property before namespace creation keeps ns.x pinned to 2 after later assignment.
+  writeFiles(tmp, {
+    'dep16.cjs': 'exports.x = 0;\nObject.defineProperty(exports, "x", { configurable: true, enumerable: true, get() { return 1; } });\n',
+    'pre16.cjs': 'const dep = require("./dep16.cjs");\nObject.defineProperty(dep, "x", { value: 2, writable: true });\n',
+    'entry16.mjs': 'import "./pre16.cjs";\nimport * as ns from "./dep16.cjs";\nconst before = ns.x;\nns.default.x = 3;\nexport const result = [before, ns.default.x, ns.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol36-m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry16.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry16.js'))).result, [2, 3, 2], `sol36-m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
 }));
