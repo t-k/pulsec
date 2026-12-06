@@ -542,3 +542,41 @@ test('comments anywhere in a named import or export list are ignored', () => {
     assert.equal(result.code, null, api);
   }
 });
+
+test('a module-local type never captures another module\'s reference to a global', () => {
+  checkBundleCases({
+    interface: {
+      files: { 'a.ts': 'export interface A { x: Date }\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export { A } from "./a";\nexport type { T } from "./b";\n' },
+      consumer: 'import type { A, T } from "./bundle"; declare const a: A; a.x.getTime(); declare const t: T; t.y.toFixed();',
+    },
+    alias: {
+      files: { 'a.ts': 'export interface A { x: Promise<number> }\n', 'b.ts': 'type Promise<T> = { z: T };\nexport type T = Promise<string>;\n', 'index.ts': 'export { A } from "./a";\nexport type { T } from "./b";\n' },
+      consumer: 'import type { A, T } from "./bundle"; declare const a: A; a.x.then(() => 1); declare const t: T; t.z.length;',
+    },
+    entryUse: {
+      files: { 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export type { T } from "./b";\nexport declare function now(): Date;\n' },
+      consumer: 'import { now, type T } from "./bundle"; now().getTime(); declare const t: T; t.y.toFixed();',
+    },
+    exported: {
+      files: { 'a.ts': 'export interface A { x: Date }\n', 'b.ts': 'export interface Date { y: number }\n', 'index.ts': 'export { A } from "./a";\nexport type { Date as D } from "./b";\n' },
+      consumer: 'import type { A, D } from "./bundle"; declare const a: A; a.x.getTime(); declare const d: D; d.y.toFixed();',
+    },
+    klass: {
+      files: { 'a.ts': 'export declare const m: Map<string, number>;\n', 'b.ts': 'declare class Map { q: 1 }\nexport declare const n: Map;\n', 'index.ts': 'export { m } from "./a";\nexport { n } from "./b";\n' },
+      consumer: 'import { m, n } from "./bundle"; m.get("k"); const q: 1 = n.q;',
+    },
+    entryShadow: {
+      files: { 'a.ts': 'export interface A { x: Date }\n', 'index.ts': 'export { A } from "./a";\nexport interface Date { y: number }\n' },
+      consumer: 'import type { A, Date as D } from "./bundle"; declare const a: A; a.x.getTime(); declare const d: D; d.y.toFixed();',
+    },
+    globalAugmentation: {
+      files: { 'a.ts': 'declare global { interface Date { extra: 1 } }\nexport interface A { x: Date }\n', 'b.ts': 'interface Date { y: number }\nexport type T = Date;\n', 'index.ts': 'export { A } from "./a";\nexport type { T } from "./b";\n' },
+      consumer: 'import type { A, T } from "./bundle"; declare const a: A; a.x.getTime(); const e: 1 = a.x.extra; declare const t: T; t.y.toFixed();',
+    },
+  });
+  // Without a collision nothing is renamed.
+  for (const [api, bundle] of dtsBundlers) {
+    const result = bundle({ entry: '/v/index.ts', files: { '/v/a.ts': 'export interface A { x: Date }\n', '/v/index.ts': 'export { A } from "./a";\n' } });
+    assert.doesNotMatch(result.code, /\$1/, api);
+  }
+});

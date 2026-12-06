@@ -367,6 +367,65 @@ function splitDtsStatements(dtsCode) {
   return stmts;
 }
 
+// Binds one declaration module on its own (no lib, no imports followed). Returns null on syntax errors.
+function bindDeclarationModule(ts, source) {
+  const input = 'module.d.ts';
+  const sf = ts.createSourceFile(input, source, ts.ScriptTarget.Latest, true);
+  if (sf.parseDiagnostics.length) return null;
+  const options = { noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === input ? sf : undefined;
+  return { sf, checker: ts.createProgram([input], options, host).getTypeChecker() };
+}
+
+// Names among `candidates` that the module reads from the global scope: references that no binding
+// of the module declares, and references to its own `declare global` augmentations. Once modules
+// share one scope, a declaration of such a name in another module would capture the reference.
+// Declaration names, member names, and the names of other modules in import and export lists are
+// not references. Without TypeScript this returns null and nothing is reserved.
+function globalReferences(source, candidates) {
+  let ts;
+  try {
+    ts = require('typescript');
+  } catch (err) {
+    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+    return null;
+  }
+  const found = new Set();
+  const bound = bindDeclarationModule(ts, source);
+  if (!bound) return found;
+  const { sf, checker } = bound;
+  const inGlobalAugmentation = decl => {
+    for (let n = decl.parent; n; n = n.parent) {
+      if (ts.isModuleDeclaration(n) && ts.isGlobalScopeAugmentation(n)) return true;
+    }
+    return false;
+  };
+  // An unresolved name comes back as the checker's placeholder symbol, which has no declarations.
+  const isGlobal = symbol => !symbol || !symbol.declarations || !symbol.declarations.length || symbol.declarations.some(inGlobalAugmentation);
+  const referencedSymbol = node => {
+    const p = node.parent;
+    if (ts.isExportSpecifier(p)) {
+      // `export { X as Y }`: only the local X of an export without `from` is a reference.
+      if (p.parent.parent.moduleSpecifier || node !== (p.propertyName || p.name)) return false;
+      return checker.getExportSpecifierLocalTargetSymbol(p);
+    }
+    if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isImportEqualsDeclaration(p)) return false;
+    if ((ts.isQualifiedName(p) && p.right === node) || (ts.isPropertyAccessExpression(p) && p.name === node)) return false;
+    if (p.name === node || p.propertyName === node || p.parameterName === node || p.qualifier === node) return false;
+    return checker.getSymbolAtLocation(node);
+  };
+  const visit = node => {
+    if (ts.isIdentifier(node) && !found.has(node.text) && candidates(node.text)) {
+      const symbol = referencedSymbol(node);
+      if (symbol !== false && isGlobal(symbol)) found.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
 // Bind the original declaration module, including its imports and merged namespaces.
 // Only edit identifiers that refer to one of the module bindings being moved.
 function renameDeclarations(file, source, decls, renames, diagnostics) {
@@ -392,16 +451,12 @@ function renameDeclarations(file, source, decls, renames, diagnostics) {
     }
     return;
   }
-  const input = 'module.d.ts';
-  const sf = ts.createSourceFile(input, source, ts.ScriptTarget.Latest, true);
-  if (sf.parseDiagnostics.length) {
+  const bound = bindDeclarationModule(ts, source);
+  if (!bound) {
     fail('Cannot resolve names in a declaration module with syntax errors');
     return;
   }
-  const options = { noLib: true, noResolve: true, types: [] };
-  const host = ts.createCompilerHost(options);
-  host.getSourceFile = name => name === input ? sf : undefined;
-  const checker = ts.createProgram([input], options, host).getTypeChecker();
+  const { sf, checker } = bound;
   const meanings = ts.SymbolFlags.Type | ts.SymbolFlags.Value | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
   const top = name => checker.resolveName(name, sf, meanings, false);
   const symbols = new Map();
@@ -904,6 +959,45 @@ function discoverGraph(entry, fileMap) {
   return { entry: normalizedEntry, order, sources, diagnostics };
 }
 
+// A module's references to globals (`Date` in `x: Date`) must still mean the global once all modules
+// share one scope, so those names are reserved: a declaration or import of the same name in another
+// module is then renamed. Only names the bundle could give to a declaration or import (or their `$n`
+// variants) are looked up, and a module is bound only when its text mentions such a name that the
+// module does not itself bind at top level.
+function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames) {
+  const ANY_IDENTIFIER = /[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*/gu;
+  const allocatable = new Set(['_default']);
+  const topLevel = new Map();
+  for (const [file, mod] of modules) {
+    const names = new Set();
+    for (const d of mod.decls) if (d.name) names.add(d.name);
+    for (const imp of [...mod.externalImports, ...mod.internalImports]) {
+      if (imp.kind === 'named') for (const it of imp.items) names.add(it.local);
+      else names.add(imp.local);
+    }
+    for (const name of names) allocatable.add(name);
+    for (const re of mod.reExports) if (re.kind === 'ns') allocatable.add(re.alias);
+    topLevel.set(file, names);
+  }
+  const isCandidate = name => {
+    if (allocatable.has(name)) return true;
+    const numbered = /^(.+)\$\d+$/.exec(name);
+    return !!numbered && allocatable.has(numbered[1]);
+  };
+  for (const file of files) {
+    const source = dtsByFile.get(file);
+    const own = topLevel.get(file);
+    const mentioned = new Set();
+    for (const m of decodeIdentifierEscapes(source).matchAll(ANY_IDENTIFIER)) {
+      if (!own.has(m[0]) && isCandidate(m[0])) mentioned.add(m[0]);
+    }
+    if (!mentioned.size) continue;
+    const found = globalReferences(source, name => mentioned.has(name));
+    if (!found) return;
+    for (const name of found) usedGlobalNames.add(name);
+  }
+}
+
 function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const diagnostics = [];
   const modules = new Map();
@@ -944,6 +1038,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const m of decodeIdentifierEscapes(d.raw).matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
     }
   }
+  reserveGlobalReferences(order.filter(file => !isGlobalScript(file)), modules, dtsByFile, usedGlobalNames);
 
   // 1. Allocate globally unique names for external imports (preventing collisions across packages).
   // Key: `${spec}\0${kind}\0${imported}` -> { spec, kind, imported, globalLocal, isType }
