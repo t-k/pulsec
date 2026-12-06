@@ -8841,6 +8841,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           uint32_t tm = (uint32_t)rq->target_mod;
           if (!dfs_state[tm]) {
             dfs_state[tm] = 1U;
+            /* Node evaluates a CommonJS module that an ES module imports at its post-order place among the
+             * importer's dependencies; one reached first through `require` runs inside its requirer instead. */
+            g.mods[tm].eval_at_import_slot = pass == 0U && g.mods[tm].is_cjs && !m->is_cjs &&
+              (rq->kind == BND_REQ_IMPORT || rq->kind == BND_REQ_REEXPORT);
             stk[sp++] = (dfs_frame_t){ tm, 0 };
             pushed = true;
             break;
@@ -11406,6 +11410,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (eager_eval_mods[cp->mods[i]]) { hoisted_eager_cjs = true; break; }
       }
     }
+    /* Modules evaluated through the top-level-await registry keep their own order: call no CommonJS module at its
+     * import slot then (the importer still calls it, as before). */
+    const bool cjs_slot_calls = !splitting && !hoisted_eager_cjs;
     cjs_action_t *cjs_acts = NULL;
     uint32_t cjs_act_cnt = 0U, cjs_act_cap = 0U;
     uint8_t *cjs_req_ns = NULL;
@@ -11664,6 +11671,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             SM_SYNC_LINES((int32_t)i, 0);
           }
         }
+      }
+      if (cjs_slot_calls && m->is_cjs && m->eval_at_import_slot && !lazy_mods[mid] && m->emitted.len > 0 &&
+          cp->entry_mod != (int32_t)mid) {
+        char slot_call[48];
+        int scl = snprintf(slot_call, sizeof(slot_call), "__require_m%u();\n", m->runtime_name_id);
+        if (scl > 0 && (size_t)scl < sizeof(slot_call)) tmt_min_buf_append(&buf, (const uint8_t *)slot_call, (size_t)scl);
+        SM_SYNC_LINES(-1, 0);
       }
       if (static_ns_needed[mid] && (splitting || !lazy_mods[mid])) {
         bool has_own_ns_prop = false;

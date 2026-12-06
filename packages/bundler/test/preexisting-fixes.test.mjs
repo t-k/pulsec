@@ -335,3 +335,31 @@ test('B6: a plain script beside ES module code stays sloppy in cjs and iife outp
   await assertSameAsNode(tmp, ['side.mjs', 'lazy.mjs', 'plain-entry.js'], { formats: ['cjs', 'iife'] });
   for (const k of ['__s1', '__s2', '__s3']) delete globalThis[k];
 }));
+
+test('B10: a CommonJS module that an ES module imports runs at its place among the imported modules', withTmp('pulsec-pre-b10-order-', async (tmp) => {
+  const log = (n) => `(globalThis.__log ??= []).push(${JSON.stringify(n)});\n`;
+  const done = 'const __l = globalThis.__log; delete globalThis.__log; globalThis.__r = __l;\n';
+  const files = {
+    'a.mjs': log('a'),
+    'b.mjs': log('b'),
+    'c.cjs': `${log('c')}exports.v = 1;\n`,
+    'j.cjs': `${log('j1')}require("./k.cjs");\n${log('j2')}`,
+    'k.cjs': log('k'),
+    'n1.cjs': `${log('n1')}require("./n2.cjs");\n`,
+    'n2.cjs': log('n2'),
+    'na.mjs': `import "./n1.cjs";\n${log('na')}`,
+    'between.mjs': `import "./a.mjs";\nimport "./c.cjs";\nimport "./b.mjs";\n${log('e')}${done}`,
+    'first.mjs': `import "./c.cjs";\nimport "./a.mjs";\n${log('e')}${done}`,
+    'named.mjs': `import "./a.mjs";\nimport { v } from "./c.cjs";\nimport "./b.mjs";\n${log('e')}${done}globalThis.__r.push(v);\n`,
+    'required-first.mjs': `import "./j.cjs";\nimport "./k.cjs";\n${log('e')}${done}`,
+    'imported-first.mjs': `import "./k.cjs";\nimport "./j.cjs";\n${log('e')}${done}`,
+    'nested.mjs': `import "./b.mjs";\nimport "./na.mjs";\n${log('e')}${done}`,
+    'lazy.mjs': `${log('e')}globalThis.__r = import("./between.mjs").then(() => globalThis.__r);\n`,
+  };
+  // Node runs a module once per process: each entry gets its own copy of the modules.
+  const entries = ['between.mjs', 'first.mjs', 'named.mjs', 'required-first.mjs', 'imported-first.mjs', 'nested.mjs', 'lazy.mjs'];
+  for (const e of entries) fs.mkdirSync(path.join(tmp, e.slice(0, -4)));
+  for (const e of entries) writeFiles(tmp, Object.fromEntries(Object.entries(files).map(([n, c]) => [`${e.slice(0, -4)}/${n}`, c])));
+  await assertSameAsNode(tmp, entries.map((e) => `${e.slice(0, -4)}/${e}`));
+  delete globalThis.__log;
+}));
