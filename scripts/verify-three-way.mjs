@@ -45,6 +45,7 @@ import { createRng } from './verify-differential.mjs';
 import { checkBundlerCase3, configLabel } from './lib/three-way/suite-bundler.mjs';
 import { generateBundlerCase3, randomRow, splitRow } from './lib/three-way/gen-bundler.mjs';
 import { checkMinifierItems } from './lib/three-way/suite-minifier.mjs';
+import { describeGate, gateMetamorphic } from './lib/three-way/metamorphic-gate.mjs';
 import { fuzz3Program, legacyProgram, methodProgram } from './lib/three-way/gen-minifier.mjs';
 import { checkAnalyzerItems } from './lib/three-way/suite-analyzer.mjs';
 import { ATTACKS, grammarModules } from './lib/three-way/gen-analyzer.mjs';
@@ -142,7 +143,7 @@ function withTransforms(items, rng, names, getText, setText, extra = {}) {
       let changed;
       try { changed = TRANSFORMS[t].fn(text, rng, { module: it.kind !== 'body' && it.kind !== 'script', ...extra }); } catch { continue; }
       if (changed === text) continue;
-      out.push({ ...setText(it, changed), name: `${it.name}~${t}`, transform: t, untransformed: it.name });
+      out.push({ ...setText(it, changed), name: `${it.name}~${t}`, transform: t, untransformed: it.name, original: text });
     }
   }
   return out;
@@ -219,7 +220,7 @@ async function runBundler(entries, engines, opts) {
     return r.variants.map((v) => rec('bundler', tc.name, v.label, v.verdict, {
       base: v.base ? { outcome: v.base.outcome, diff: v.base.diff } : null,
       cand: { outcome: v.cand.outcome, diff: v.cand.diff },
-      replay: { suite: 'bundler', files: tc.files, entry: tc.entry, features: tc.features, row, limits: tc.limits, oracleMayThrow: tc.oracleMayThrow,
+      replay: { suite: 'bundler', files: tc.files, entry: tc.entry, features: tc.features, row, limits: tc.limits, oracleMayThrow: tc.oracleMayThrow, trapContract: tc.trapContract,
         configs: [{ ...v.config, runModes: [v.mode] }] },
     }));
   });
@@ -266,7 +267,7 @@ function runDts(items, engines) {
 async function runFixture(fx, engines, opts) {
   let records;
   if (fx.suite === 'bundler') {
-    const tc = { name: fx.name, files: fx.files, entry: fx.entry, limits: fx.limits, oracleMayThrow: fx.oracleMayThrow };
+    const tc = { name: fx.name, files: fx.files, entry: fx.entry, limits: fx.limits, oracleMayThrow: fx.oracleMayThrow, trapContract: fx.trapContract };
     records = await runBundler([{ tc, configs: fx.configs }], engines, opts);
   } else if (fx.suite === 'minifier') {
     records = await runMinifier([{ name: fx.name, kind: fx.kind, code: fx.code, options: fx.options }], engines);
@@ -292,7 +293,7 @@ async function shrinkRecord(r, engines, opts) {
   const replay = r.replay;
   const same = (r2) => r2 && r2.verdict === r.verdict && diffCategory(r2.cand.diff) === diffCategory(r.cand.diff);
   if (replay.suite === 'bundler') {
-    const tc = { name: r.name, files: replay.files, entry: replay.entry, limits: replay.limits, oracleMayThrow: replay.oracleMayThrow };
+    const tc = { name: r.name, files: replay.files, entry: replay.entry, limits: replay.limits, oracleMayThrow: replay.oracleMayThrow, trapContract: replay.trapContract };
     const min = await shrinkFiles(tc, async (cand) => {
       const out = await runBundler([{ tc: { ...tc, files: cand.files }, configs: replay.configs }], engines, { ...opts, concurrency: 1 });
       return same(out[0]);
@@ -350,6 +351,7 @@ export async function main(argv = process.argv.slice(2)) {
   const records = [];
   const timing = {};
   const fixtureExpect = [];
+  const metamorphic = {};
   for (const suite of opts.suites) {
     const t = Date.now();
     if (suite === 'fixtures') {
@@ -361,8 +363,13 @@ export async function main(argv = process.argv.slice(2)) {
         fixtureExpect.push({ fixture: fx, got });
       }
     } else if (suite === 'bundler') records.push(...await runBundler(bundlerSet(opts), engines, opts));
-    else if (suite === 'minifier') records.push(...await runMinifier(minifierSet(opts), engines));
-    else if (suite === 'analyzer') records.push(...await runAnalyzer(analyzerSet(opts), engines));
+    else if (suite === 'minifier' || suite === 'analyzer') {
+      // A meaning-preserving transform is used only when Node agrees it preserved the meaning.
+      const gated = await gateMetamorphic(suite, suite === 'minifier' ? minifierSet(opts) : analyzerSet(opts));
+      metamorphic[suite] = gated.stats;
+      console.log(describeGate(suite, gated.stats));
+      records.push(...await (suite === 'minifier' ? runMinifier : runAnalyzer)(gated.items, engines));
+    }
     else if (suite === 'dts') records.push(...runDts(dtsSet(opts), engines));
     timing[suite] = Date.now() - t;
   }
@@ -422,7 +429,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (opts.json) {
     fs.mkdirSync(path.dirname(opts.json), { recursive: true });
-    fs.writeFileSync(opts.json, JSON.stringify({ opts: { ...opts, baseline: engines.base?.root ?? null }, summary, timing, records: records.map(({ replay, ...r }) => (r.verdict === VERDICT.PASS ? r : { ...r, replay })) }, null, 2));
+    fs.writeFileSync(opts.json, JSON.stringify({ opts: { ...opts, baseline: engines.base?.root ?? null }, summary, timing, metamorphic, records: records.map(({ replay, ...r }) => (r.verdict === VERDICT.PASS ? r : { ...r, replay })) }, null, 2));
   }
   console.log(`\n${failed ? 'FAILED' : 'OK'} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${engines.base ? (opts.strict ? 'strict: pre-existing errors fail' : 'regressions fail; pre-existing errors are reported only') : 'two-way: every mismatch fails'})`);
   return failed ? 1 : 0;

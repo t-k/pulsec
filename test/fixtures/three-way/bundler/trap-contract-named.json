@@ -1,0 +1,60 @@
+{
+  "suite": "bundler",
+  "name": "trap-contract-named",
+  "description": "A used named import of the same Proxy: the contract allows one ownKeys call at the import position (esbuild __toESM); both builds stay within it.",
+  "origin": "team-lead request 2026-12-06: Proxy trap observation (design 13.1)",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "files": {
+    "px.cjs": "globalThis.__obs.log.push(\"eval:px\");\nexports.pa = 1; exports.pb = 2; exports.pg = 3;\nconst T = (t, k) => { globalThis.__obs.traps.push({ m: \"px\", t, k: typeof k === \"symbol\" ? k.toString() : k, at: globalThis.__obs.log.length }); };\nconst target = { pa: 1, pb: 2 };\nObject.defineProperty(target, \"pg\", { enumerable: true, configurable: true, get() { T(\"getter\", \"pg\"); return 3; } });\nmodule.exports = new Proxy(target, {\n  ownKeys(t) { T(\"ownKeys\", undefined); return Reflect.ownKeys(t); },\n  getPrototypeOf(t) { T(\"getPrototypeOf\", undefined); return Reflect.getPrototypeOf(t); },\n  getOwnPropertyDescriptor(t, k) { T(\"gopd\", k); return Reflect.getOwnPropertyDescriptor(t, k); },\n  get(t, k, r) { T(\"get\", k); return Reflect.get(t, k, r); },\n  has(t, k) { T(\"has\", k); return Reflect.has(t, k); },\n  set(t, k, v, r) { T(\"set\", k); return Reflect.set(t, k, v, r); },\n  defineProperty(t, k, d) { T(\"defineProperty\", k); return Reflect.defineProperty(t, k, d); },\n  deleteProperty(t, k) { T(\"deleteProperty\", k); return Reflect.deleteProperty(t, k); },\n});",
+    "pxu.mjs": "import { pa, pg } from \"./px.cjs\";\nglobalThis.__obs.log.push(\"eval:pxu\");\nexport const pxv = [pa, pg];\n",
+    "e.mjs": "import { pxv } from \"./pxu.mjs\";\nglobalThis.__fz = pxv;\n"
+  },
+  "entry": "e.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host"
+      ]
+    },
+    {
+      "format": "esm",
+      "splitting": true,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host"
+      ]
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ],
+  "trapContract": {
+    "module": "px",
+    "use": "named",
+    "importer": "eval:pxu",
+    "cjsMarker": "eval:px"
+  }
+}

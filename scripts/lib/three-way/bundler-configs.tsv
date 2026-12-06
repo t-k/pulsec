@@ -1,26 +1,56 @@
-format	splitting	treeshake	minify	runMode	entry	cjsEdge	cjsStrict	evalForm	genNames	braceAfterOp	topThisArgs	unusedImport	legacy
-esm	off	on	off	host	esm	none	sloppy	none	off	off	off	off	off
-esm	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
-cjs	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
-iife	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
-iife	off	on	off	empty	esm	none	sloppy	direct	off	off	on	off	off
-esm	off	on	off	host	esm	uncalledRequire	sloppy	none	off	off	off	off	off
-iife	off	on	off	host	esm	require	sloppy	paren	off	off	off	off	off
-esm	on	on	on	host	esm	dynamic	strict	none	on	on	on	off	on
-cjs	off	off	on	empty	cjs	static	strict	indirect	on	on	on	on	off
-iife	off	off	on	empty	esm	dynamic	sloppy	paren	on	off	off	on	on
-esm	on	off	off	host	esm	none	strict	paren	off	on	on	off	on
-cjs	off	off	off	empty	esm	uncalledRequire	sloppy	paren	on	on	on	on	on
-esm	on	on	off	host	esm	static	strict	paren	off	off	off	off	on
-iife	off	on	on	empty	cjs	static	sloppy	none	off	on	off	off	off
-esm	on	on	off	host	cjs	dynamic	sloppy	indirect	off	off	off	off	off
-cjs	off	off	on	empty	esm	require	strict	direct	on	on	on	on	on
-iife	off	on	on	empty	esm	require	strict	indirect	off	on	on	off	on
-esm	on	on	on	host	cjs	dynamic	sloppy	direct	off	on	off	off	off
-iife	off	on	on	empty	esm	uncalledRequire	strict	indirect	on	on	on	on	on
-cjs	off	off	off	empty	esm	require	sloppy	none	on	off	on	off	on
-esm	on	on	on	host	cjs	require	strict	paren	on	off	on	on	off
-iife	off	on	on	empty	esm	static	sloppy	direct	off	off	off	on	on
-esm	on	off	on	host	cjs	none	sloppy	indirect	on	off	on	on	off
-esm	on	off	on	host	cjs	uncalledRequire	sloppy	direct	off	on	on	off	off
-cjs	off	on	off	empty	esm	dynamic	strict	none	off	off	on	off	off
+format	splitting	treeshake	minify	runMode	entry	cjsEdge	cjsStrict	evalForm	genNames	braceAfterOp	topThisArgs	unusedImport	legacy	cjsProxy
+esm	off	on	off	host	esm	none	sloppy	none	off	off	off	off	off	off
+esm	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off	off
+cjs	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off	off
+iife	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off	off
+iife	off	on	off	empty	esm	none	sloppy	direct	off	off	on	off	off	off
+esm	off	on	off	host	esm	uncalledRequire	sloppy	none	off	off	off	off	off	off
+iife	off	on	off	host	esm	require	sloppy	paren	off	off	off	off	off	off
+esm	on	on	on	host	esm	dynamic	strict	none	on	on	on	off	on	off
+cjs	off	off	on	empty	cjs	static	strict	indirect	on	on	on	on	off	off
+esm	off	off	off	host	esm	static	sloppy	indirect	off	on	off	on	on	unused
+iife	off	off	on	empty	cjs	dynamic	strict	direct	on	off	off	off	off	unused
+cjs	off	off	off	host	esm	uncalledRequire	strict	paren	on	off	on	off	on	default
+esm	off	off	on	host	esm	require	strict	direct	off	on	on	on	on	named
+esm	on	off	off	host	esm	dynamic	sloppy	paren	off	off	off	on	off	lazyNamed
+cjs	off	on	on	host	esm	none	sloppy	indirect	on	on	off	off	on	namespaceUnused
+iife	off	off	on	empty	esm	uncalledRequire	sloppy	paren	off	on	on	on	on	require
+iife	off	on	off	empty	cjs	dynamic	strict	indirect	off	off	on	on	off	namespaceUnused
+iife	off	on	on	empty	cjs	require	sloppy	none	off	on	off	on	off	default
+esm	on	on	off	host	cjs	static	strict	direct	on	off	off	off	off	require
+iife	off	on	off	empty	cjs	uncalledRequire	sloppy	indirect	on	off	off	off	off	named
+cjs	off	on	on	empty	esm	uncalledRequire	strict	direct	on	on	on	off	on	lazyNamed
+iife	off	off	on	empty	esm	require	strict	indirect	on	on	on	on	on	lazyNamed
+esm	on	on	on	host	esm	static	sloppy	indirect	on	off	off	on	on	default
+iife	off	off	off	empty	cjs	static	sloppy	none	on	on	off	off	off	lazyNamed
+cjs	off	on	off	empty	esm	dynamic	strict	indirect	on	on	on	on	off	require
+esm	on	on	on	host	cjs	static	strict	paren	off	on	off	on	off	named
+esm	on	off	on	host	cjs	none	strict	paren	on	off	off	off	off	default
+iife	off	on	on	host	esm	dynamic	sloppy	indirect	on	off	off	off	on	namespace
+esm	on	on	off	host	esm	dynamic	strict	none	off	on	off	on	on	named
+cjs	off	off	off	empty	cjs	none	strict	none	off	on	on	on	off	namespace
+esm	on	off	on	host	cjs	require	strict	none	off	on	on	off	off	bare
+iife	off	off	off	empty	esm	static	sloppy	indirect	on	on	on	on	on	reexport
+esm	on	off	off	host	esm	static	sloppy	paren	off	on	off	on	on	namespaceUnused
+esm	on	off	on	host	cjs	require	sloppy	none	on	off	on	on	off	require
+iife	off	on	off	empty	esm	static	sloppy	indirect	on	off	off	on	on	bare
+esm	on	on	on	host	cjs	dynamic	strict	direct	off	off	off	off	off	reexport
+cjs	off	on	off	host	cjs	dynamic	strict	direct	on	on	on	off	off	bare
+esm	on	on	off	host	esm	uncalledRequire	sloppy	direct	on	on	on	off	on	namespace
+cjs	off	off	on	empty	esm	require	strict	paren	on	off	off	on	on	reexport
+esm	off	off	off	host	esm	require	strict	paren	off	on	off	off	on	namespace
+cjs	off	off	off	empty	esm	uncalledRequire	sloppy	none	on	on	off	off	on	reexport
+iife	off	on	off	empty	esm	uncalledRequire	sloppy	direct	off	off	on	on	on	namespaceUnused
+esm	on	off	on	host	esm	static	sloppy	indirect	on	on	on	off	on	namespace
+iife	off	off	on	host	cjs	none	strict	direct	off	off	on	on	off	reexport
+esm	on	on	off	host	esm	require	strict	paren	off	on	on	off	on	unused
+cjs	off	on	off	empty	esm	none	sloppy	none	off	off	off	on	off	unused
+esm	off	off	on	host	esm	none	strict	paren	on	on	on	on	off	require
+esm	on	on	off	host	cjs	none	strict	paren	on	off	off	on	off	named
+esm	off	on	off	host	cjs	none	strict	paren	on	off	on	on	off	bare
+esm	on	on	on	host	cjs	dynamic	strict	direct	on	off	on	off	off	default
+cjs	off	on	on	empty	cjs	none	strict	direct	on	off	off	on	off	lazyNamed
+iife	off	on	on	empty	esm	uncalledRequire	strict	paren	off	on	off	on	on	unused
+esm	on	off	off	host	esm	require	strict	none	off	on	off	on	on	namespaceUnused
+esm	on	off	on	host	esm	uncalledRequire	strict	none	off	off	on	on	on	bare
+cjs	off	on	on	empty	cjs	static	sloppy	paren	off	off	on	off	off	named

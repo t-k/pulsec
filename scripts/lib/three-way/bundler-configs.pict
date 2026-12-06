@@ -16,6 +16,7 @@ braceAfterOp: off, on
 topThisArgs: off, on
 unusedImport: off, on
 legacy: off, on
+cjsProxy: off, default, named, unused, namespace, namespaceUnused, require, reexport, bare, lazyNamed
 
 IF [format] <> "esm" THEN [splitting] = "off";
 IF [format] = "esm" THEN [runMode] = "host";

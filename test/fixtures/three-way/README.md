@@ -21,8 +21,10 @@ Each case is compared three ways: the oracle (the unbundled program run by Node,
 
 Suite fields:
 
-- bundler: `files`, `entry`, `configs` (`format`, `splitting`, `treeshake`, `minify`, `runModes`), optional `limits` (probe keys ignored per format) and `oracleMayThrow`. The entry sets `globalThis.__fz` to the result and modules push to `globalThis.__obs.log`.
+- bundler: `files`, `entry`, `configs` (`format`, `splitting`, `treeshake`, `minify`, `runModes`), optional `limits` (probe keys ignored per format), `oracleMayThrow` and `trapContract` (`{ module, use, importer, cjsMarker }`: Proxy traps pushed to `globalThis.__obs.traps` are judged by `scripts/lib/three-way/trap-contract.mjs`, which documents the tolerated esbuild-convention differences). The entry sets `globalThis.__fz` to the result and modules push to `globalThis.__obs.log`.
 - minifier: `kind` (`script`, `body` or `module`), `code`, `options`.
+
+Generated metamorphic variants (minifier and analyzer) are used only when Node gives the same result before and after the transform; the run prints how many were dropped.
 - analyzer: `source` (`DEP` stands for a module whose loading the oracle observes).
 - dts: `files`, `entry`, `consumer` (imports `"__MOD__"`), optional `libs` and `apis`.
 

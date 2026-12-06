@@ -15,6 +15,8 @@ import { generateBundlerCase3, CONFIG_VALUES, FEATURE_VALUES } from '../../../sc
 import { generateDtsCase, DTS_TARGETS } from '../../../scripts/lib/three-way/gen-dts.mjs';
 import { fuzz3Program } from '../../../scripts/lib/three-way/gen-minifier.mjs';
 import { TRANSFORMS } from '../../../scripts/lib/three-way/metamorphic.mjs';
+import { describeGate, gateMetamorphic } from '../../../scripts/lib/three-way/metamorphic-gate.mjs';
+import { judgeTraps } from '../../../scripts/lib/three-way/trap-contract.mjs';
 import { createRng } from '../../../scripts/verify-differential.mjs';
 import { main as threeWayMain } from '../../../scripts/verify-three-way.mjs';
 
@@ -119,6 +121,66 @@ describe('three-way wiring with stand-in engines', () => {
     assert.deepEqual(d.variants.map((v) => `${v.label}:${v.verdict}`), ['root:regression', 'pkg:regression']);
   });
 
+  it('bundler: Proxy traps are judged by the interop contract, not by equality with Node', async () => {
+    // Node's trace for a named import of px.cjs (lexer names pa, pb, pg): gopd + get per name, the getter once.
+    const at1 = (t, k) => ({ m: 'px', t, k, at: 1 });
+    const node = { phase: 'ok', log: ['eval:px', 'eval:pxu'], traps: ['pa', 'pb', 'pg'].flatMap((k) => [at1('gopd', k), at1('get', k)]).concat(at1('getter', 'pg')) };
+    const contract = (use) => ({ module: 'px', use, importer: 'eval:pxu', cjsMarker: 'eval:px' });
+    const run = (traps, extra = {}) => ({ phase: 'ok', log: ['eval:px', 'eval:pxu'], traps, ...extra });
+    // esbuild's __toESM at the import position: getPrototypeOf, ownKeys, a descriptor per key, lazy reads.
+    const toEsm = [at1('getPrototypeOf'), at1('ownKeys'), at1('gopd', 'pa'), at1('gopd', 'pb'), at1('gopd', 'pg'), at1('get', '__esModule'), { m: 'px', t: 'get', k: 'pa', at: 2 }, { m: 'px', t: 'getter', k: 'pg', at: 2 }];
+    assert.equal(judgeTraps(contract('named'), node, node), null);
+    assert.equal(judgeTraps(contract('named'), node, run(toEsm)), null);
+    assert.equal(judgeTraps(contract('default'), node, run([{ m: 'px', t: 'get', k: 'pa', at: 2 }])), null);
+    assert.match(judgeTraps(contract('unused'), node, run(toEsm)), /ownKeys 1x \(contract: at most 0/);
+    assert.match(judgeTraps(contract('default'), node, run(toEsm)), /getPrototypeOf 1x/);
+    assert.match(judgeTraps(contract('named'), node, run([...toEsm, at1('ownKeys')])), /ownKeys 2x/);
+    assert.match(judgeTraps(contract('named'), node, run([{ m: 'px', t: 'ownKeys', at: 2 }])), /not at the import position/);
+    assert.match(judgeTraps(contract('named'), node, run([{ m: 'px', t: 'ownKeys', at: 0 }])), /before eval:px ran/);
+    assert.match(judgeTraps(contract('named'), node, run([at1('has', 'pa')])), /traps Node never ran: has pa/);
+    assert.equal(judgeTraps(contract('named'), node, run([at1('has', '__esModule')])), null);
+    assert.match(judgeTraps(contract('default'), node, run([at1('get', 'then')])), /get then/);
+    assert.match(judgeTraps(contract('default'), node, run([at1('gopd', 'zz')])), /getOwnPropertyDescriptor zz/);
+    // A different failure is reported by the phase, not twice.
+    assert.equal(judgeTraps(contract('unused'), node, run(toEsm, { phase: 'load' })), null);
+  });
+
+  it('bundler: the cjsProxy generator records traps in Node, and an enumerating bundle of an unused import is a regression', async () => {
+    const tc = generateBundlerCase3(7, { cjsProxy: 'unused' });
+    assert.deepEqual(tc.trapContract, { module: 'px', use: 'unused', importer: 'eval:pxu', cjsMarker: 'eval:px' });
+    // Stand-ins: run the sources as they are (Node's behaviour) or enumerate px.cjs's exports first, as __toESM does.
+    const viaNode = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `export * from ${JSON.stringify(entry)};\n`, isEntry: true }] }) };
+    const enumerating = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `import ${JSON.stringify(path.join(path.dirname(entry), 'enum.mjs'))};\nexport * from ${JSON.stringify(entry)};\n`, isEntry: true }] }) };
+    const files = { ...tc.files, 'enum.mjs': 'import { createRequire } from "node:module";\nconst p = createRequire(import.meta.url)("./px.cjs");\nObject.keys(p);\n' };
+    const withEnum = { ...tc, files };
+    const r = await checkBundlerCase3(withEnum, [{ format: 'esm', splitting: false, treeshake: true, minify: false }], { base: viaNode, cand: enumerating });
+    assert.equal(r.oracleValid, true);
+    assert.ok(r.oracle.traps.some((e) => e.t === 'getter' && e.k === 'pg'), JSON.stringify(r.oracle.traps));
+    assert.ok(!r.oracle.traps.some((e) => e.t === 'ownKeys'));
+    assert.equal(r.variants[0].base.comps.traps, null);
+    assert.match(r.variants[0].cand.comps.traps, /ownKeys 1x/);
+    assert.equal(r.variants[0].verdict, VERDICT.REGRESSION);
+  });
+
+  it('metamorphic variants are kept only when Node gives the same result before and after', async () => {
+    const original = 'return [typeof undefined, 1 + 1];';
+    const items = [
+      { name: 'p', kind: 'body', code: original },
+      { name: 'p~escapeIdentifiers', kind: 'body', code: 'return [typeof undefin\\u0065d, 1 + 1];', transform: 'escapeIdentifiers', original },
+      { name: 'p~unicodeSpace', kind: 'body', code: 'return [typeof undefined, 1 + 2];', transform: 'unicodeSpace', original },
+      { name: 'p~evalIndirect', kind: 'body', code: 'return [typeof undefined, 3];', transform: 'evalIndirect', original },
+    ];
+    const { items: kept, stats } = await gateMetamorphic('minifier', items);
+    assert.deepEqual(kept.map((x) => x.name), ['p', 'p~escapeIdentifiers', 'p~evalIndirect']);
+    assert.deepEqual(stats.dropped, { unicodeSpace: 1 });
+    assert.deepEqual(stats.controlsChanged, { evalIndirect: 1 });
+    assert.match(describeGate('minifier', stats), /dropped 1 not preserved \(unicodeSpace=1\)/);
+    // The analyzer oracle runs the same source twice without the module cache hiding its effects.
+    const src = 'export const a = f();';
+    const an = await gateMetamorphic('analyzer', [{ name: 'a~unicodeSpace', source: `export const a = f(); `, transform: 'unicodeSpace', original: src }, { name: 'a~escapeIdentifiers', source: 'export const a = \\u0066();', transform: 'escapeIdentifiers', original: src }]);
+    assert.equal(an.items.length, 2, JSON.stringify(an.stats));
+  });
+
   it('dts consumers are checked in an independent project: an inlined-away import cannot reach the sources', () => {
     const tcase = { name: 'iso', files: { 'a.ts': 'export interface A { a: string }\n', 'e.ts': 'export type { A } from "./a";\n' }, entry: 'e.ts', consumer: 'import type { A } from "__MOD__";\nconst a: A = { a: "x" };\nexport { a };\n' };
     const leaky = { dts: { root: () => ({ code: 'export type { A } from "./a";\n' }), pkg: () => ({ code: 'export type { A } from "./a";\n' }) } };
@@ -144,8 +206,13 @@ describe('three-way generators and transforms', () => {
       if (row.legacy === 'on') assert.equal(row.entry, 'esm');
     }
     // The required combinations (seed file) are all in the generated table.
-    const seeds = fs.readFileSync(path.join(LIB, 'bundler-configs.seed.tsv'), 'utf8').trim().split('\n').slice(1);
-    for (const s of seeds) assert.ok(rows.includes(s), `seed row missing from bundler-configs.tsv: ${s}`);
+    // A blank seed value leaves the factor to PICT.
+    const seeds = fs.readFileSync(path.join(LIB, 'bundler-configs.seed.tsv'), 'utf8').replace(/\n+$/, '').split('\n').slice(1);
+    for (const s of seeds) {
+      const want = s.split('\t');
+      const hit = rows.some((r) => r.split('\t').every((v, i) => !want[i] || want[i] === v));
+      assert.ok(hit, `seed row missing from bundler-configs.tsv: ${s}`);
+    }
   });
 
   it('dts cases type-check against their unbundled sources', () => {

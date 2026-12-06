@@ -3,7 +3,9 @@
  * loses only the remaining jobs. Usage: node runner-child.mjs <jobs.json>
  *
  * Protocol for generated programs:
- *   - `globalThis.__obs.log` is a fresh array per job: modules push evaluation-order and trap events to it.
+ *   - `globalThis.__obs.log` is a fresh array per job: modules push evaluation-order events to it.
+ *   - `globalThis.__obs.traps` is a fresh array per job: Proxy traps and getters push
+ *     `{ m: <module>, t: <trap>, k: <key>, at: <log length at the time> }` to it (see trap-contract.mjs).
  *   - The entry sets `globalThis.__fz` to the result (a value or a promise).
  *
  * Job kinds:
@@ -13,6 +15,7 @@
  *   iife-host   vm.runInThisContext(code): a classic script, not wrapped in a function
  *   iife-empty  vm.runInContext(code) in an empty context
  *   cjs-entry   require(file) of an original CommonJS entry; exports are not observed
+ *   program     run a minifier test program in a fresh vm context
  *   analyzer    import a module source from a data: URL and count calls to instrumented globals
  */
 import fs from 'node:fs';
@@ -72,12 +75,13 @@ async function settle(getResult, timeoutMs) {
 async function runJsJob(job) {
   const timeoutMs = job.timeoutMs ?? 3000;
   const before = new Set(Object.getOwnPropertyNames(globalThis));
-  globalThis.__obs = { log: [] };
+  globalThis.__obs = { log: [], traps: [] };
   delete globalThis.__fz;
   let ctx = null;
   let exportsOfJob = () => null;
-  const obs = { phase: 'ok', error: null, value: null, exports: null, log: [] };
+  const obs = { phase: 'ok', error: null, value: null, exports: null, log: [], traps: [] };
   const logArr = () => (ctx ? ctx.__obs?.log : globalThis.__obs?.log) ?? [];
+  const trapArr = () => (ctx ? ctx.__obs?.traps : globalThis.__obs?.traps) ?? [];
   try {
     try {
       if (job.kind === 'esm') {
@@ -88,7 +92,7 @@ async function runJsJob(job) {
         exportsOfJob = () => m;
       } else if (job.kind === 'cjs-empty') {
         ctx = vm.createContext({});
-        vm.runInContext('globalThis.__obs = { log: [] };', ctx);
+        vm.runInContext('globalThis.__obs = { log: [], traps: [] };', ctx);
         const mod = vm.runInContext('({ exports: {} })', ctx);
         const fn = vm.runInContext(`(function (module, exports) {\n${fs.readFileSync(job.file, 'utf8')}\n})`, ctx, { filename: job.file, timeout: timeoutMs });
         fn(mod, mod.exports);
@@ -98,7 +102,7 @@ async function runJsJob(job) {
         exportsOfJob = () => (job.globalName ? globalThis[job.globalName] : null);
       } else if (job.kind === 'iife-empty') {
         ctx = vm.createContext({});
-        vm.runInContext('globalThis.__obs = { log: [] };', ctx);
+        vm.runInContext('globalThis.__obs = { log: [], traps: [] };', ctx);
         vm.runInContext(fs.readFileSync(job.file, 'utf8'), ctx, { filename: job.file, timeout: timeoutMs });
         exportsOfJob = () => (job.globalName ? ctx[job.globalName] : null);
       } else {
@@ -109,6 +113,7 @@ async function runJsJob(job) {
       obs.error = obs.phase === 'timeout' ? 'Timeout' : errName(err);
       obs.message = errMessage(err);
       obs.log = canon(Array.from(logArr()));
+      obs.traps = canon(Array.from(trapArr()));
       return obs;
     }
     const res = await settle(() => (ctx ? ctx.__fz : globalThis.__fz), timeoutMs);
@@ -125,6 +130,7 @@ async function runJsJob(job) {
     }
     // Snapshot the log before reading exports: reading may run getters.
     obs.log = canon(Array.from(logArr()));
+    obs.traps = canon(Array.from(trapArr()));
     if (job.kind !== 'cjs-entry' && job.observeExports !== false) {
       obs.exports = exportsOf(exportsOfJob());
     }
@@ -160,7 +166,9 @@ async function runAnalyzerJob(job) {
   aState.effects = 0;
   let ns;
   try {
-    ns = await import('data:text/javascript;charset=utf-8,' + encodeURIComponent(source));
+    // A unique trailing comment: the same source imported twice would otherwise come from the module cache
+    // without running again (no effects observed).
+    ns = await import('data:text/javascript;charset=utf-8,' + encodeURIComponent(`${source}\n/*${id}*/`));
   } catch (err) {
     return { phase: 'load', error: errName(err), source, spec };
   }

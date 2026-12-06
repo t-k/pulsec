@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { judgeTraps } from './trap-contract.mjs';
 import { classifyComponents, compareComponents, describeComponents, isAgreedDiagnostic } from './judge.mjs';
 import { makeTempDir, runJobs, writeFiles } from './exec.mjs';
 import { FORMAT_LIMITS } from './gen-bundler.mjs';
@@ -60,7 +61,7 @@ function stripLimited(obs, keys) {
 }
 
 /**
- * @param {{ name: string, files: Record<string,string>, entry: string, limits?: Record<string,string[]>, oracleMayThrow?: boolean }} tc
+ * @param {{ name: string, files: Record<string,string>, entry: string, limits?: Record<string,string[]>, oracleMayThrow?: boolean, trapContract?: object }} tc
  * @param {Array<{ format: string, splitting: boolean, treeshake: boolean, minify: boolean, runModes?: string[] }>} configs
  * @param {{ base: object|null, cand: object }} engines
  */
@@ -115,6 +116,8 @@ export async function checkBundlerCase3(tc, configs, engines, { timeoutMs = 3000
           side.obs = stripLimited(results.get(`${label}:${v.key}`), limits);
           if (!entryIsEsm) side.obs = { ...side.obs, exports: null };
           side.comps = compareComponents(want, side.obs);
+          // Proxy traps are not compared for equality: Node is the reference within the interop contract.
+          if (tc.trapContract) side.comps.traps = judgeTraps(tc.trapContract, oracle, side.obs);
           side.diff = describeComponents(side.comps);
           side.outcome = side.diff ? 'mismatch' : 'match';
         }

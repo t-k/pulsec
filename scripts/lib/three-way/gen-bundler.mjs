@@ -14,6 +14,9 @@
  *   topThisArgs   off | on     top-level `this` / `arguments` probes (and the round-5 `arguments` forms)
  *   unusedImport  off | on     an unused named import of a CommonJS module whose exports throw from ownKeys
  *   legacy        off | on     the original differential generator's graph (cycles, TLA, barrels)
+ *   cjsProxy      off | default | named | unused | namespace | namespaceUnused | require | reexport | bare | lazyNamed
+ *                 how px.cjs, whose module.exports is a Proxy recording its traps and a getter, is imported;
+ *                 judged by trap-contract.mjs (the case carries `trapContract`)
  * The shapes are taken from the round-6 scratch fuzzer (fuzz-r6b.mjs) and the Sol round-1 findings.
  */
 import { createRng, generateBundlerCase as generateLegacyCase } from '../../verify-differential.mjs';
@@ -28,6 +31,7 @@ export const FEATURE_VALUES = Object.freeze({
   topThisArgs: ['off', 'on'],
   unusedImport: ['off', 'on'],
   legacy: ['off', 'on'],
+  cjsProxy: ['off', 'default', 'named', 'unused', 'namespace', 'namespaceUnused', 'require', 'reexport', 'bare', 'lazyNamed'],
 });
 
 export const CONFIG_VALUES = Object.freeze({
@@ -126,6 +130,8 @@ export function generateBundlerCase3(seed, features) {
     helperTop(),
   ].join('\n');
 
+  const trapContract = addCjsProxy(files, f.cjsProxy);
+
   // l.mjs: loaded lazily with import().
   const lReadsNs = chance(0.5);
   files['l.mjs'] = [
@@ -188,6 +194,10 @@ export function generateBundlerCase3(seed, features) {
       imports.push('import * as un from "./u.mjs";');
       outs.push('uu: un.uu', 'pt: un.pt');
     }
+    if (trapContract) {
+      imports.push('import { pxv as pxvIn } from "./d.mjs";');
+      outs.push('pxv: await pxvIn');
+    }
     if (f.evalForm !== 'none') {
       const form = EVAL_FORMS[f.evalForm];
       files['ev.mjs'] = [
@@ -226,7 +236,7 @@ export function generateBundlerCase3(seed, features) {
       `globalThis.__fz = (async () => ({ ${outs.join(', ')} }))();`,
     ];
     files['entry.mjs'] = body.join('\n') + '\n';
-    return { name: `bundler-${seed}`, seed, files, entry: 'entry.mjs', features: f };
+    return { name: `bundler-${seed}`, seed, files, entry: 'entry.mjs', features: f, trapContract };
   }
 
   // CommonJS entry: require() the ES module first and log nothing before it (Node evaluates a required ES
@@ -255,6 +265,7 @@ export function generateBundlerCase3(seed, features) {
     files['d.mjs'] = `import { uu } from "./u.mjs";\nexport { uu };\n${files['d.mjs']}`;
     outs.push('uu: d.uu');
   }
+  if (trapContract) outs.push('pxv: d.pxv');
   if (f.evalForm !== 'none') {
     const form = EVAL_FORMS[f.evalForm];
     files['ev.mjs'] = [
@@ -272,7 +283,60 @@ export function generateBundlerCase3(seed, features) {
   lines.push(`const probes = { ${outs.join(', ')} };`);
   lines.push('globalThis.__fz = Promise.all(Object.values(probes)).then((vals) => Object.fromEntries(Object.keys(probes).map((k, i) => [k, vals[i]])));');
   files['entry.cjs'] = lines.join('\n') + '\n';
-  return { name: `bundler-${seed}`, seed, files, entry: 'entry.cjs', features: f };
+  return { name: `bundler-${seed}`, seed, files, entry: 'entry.cjs', features: f, trapContract };
+}
+
+const PX_TRAP = (t, k) => `T(${JSON.stringify(t)}, ${k})`;
+
+/**
+ * px.cjs: module.exports is a Proxy that records ownKeys, getPrototypeOf, getOwnPropertyDescriptor, get, has,
+ * set, defineProperty and deleteProperty, plus a getter `pg`. `exports.pa =` forms let cjs-module-lexer find the
+ * names. d.mjs re-exports `pxv` (the values read through the import) from the importing module.
+ */
+function addCjsProxy(files, use) {
+  if (!use || use === 'off') return null;
+  files['px.cjs'] = [
+    LOG('eval:px'),
+    'exports.pa = 1; exports.pb = 2; exports.pg = 3;',
+    'const T = (t, k) => { globalThis.__obs.traps.push({ m: "px", t, k: typeof k === "symbol" ? k.toString() : k, at: globalThis.__obs.log.length }); };',
+    'const target = { pa: 1, pb: 2 };',
+    `Object.defineProperty(target, "pg", { enumerable: true, configurable: true, get() { ${PX_TRAP('getter', '"pg"')}; return 3; } });`,
+    'module.exports = new Proxy(target, {',
+    `  ownKeys(t) { ${PX_TRAP('ownKeys', 'undefined')}; return Reflect.ownKeys(t); },`,
+    `  getPrototypeOf(t) { ${PX_TRAP('getPrototypeOf', 'undefined')}; return Reflect.getPrototypeOf(t); },`,
+    `  getOwnPropertyDescriptor(t, k) { ${PX_TRAP('gopd', 'k')}; return Reflect.getOwnPropertyDescriptor(t, k); },`,
+    `  get(t, k, r) { ${PX_TRAP('get', 'k')}; return Reflect.get(t, k, r); },`,
+    `  has(t, k) { ${PX_TRAP('has', 'k')}; return Reflect.has(t, k); },`,
+    `  set(t, k, v, r) { ${PX_TRAP('set', 'k')}; return Reflect.set(t, k, v, r); },`,
+    `  defineProperty(t, k, d) { ${PX_TRAP('defineProperty', 'k')}; return Reflect.defineProperty(t, k, d); },`,
+    `  deleteProperty(t, k) { ${PX_TRAP('deleteProperty', 'k')}; return Reflect.deleteProperty(t, k); },`,
+    '});',
+  ].join('\n');
+  let importer = 'eval:pxu';
+  let from = './pxu.mjs';
+  const body = {
+    default: ['import pxd from "./px.cjs";', 'export const pxv = [pxd.pa, pxd.pg];'],
+    named: ['import { pa, pg } from "./px.cjs";', 'export const pxv = [pa, pg];'],
+    unused: ['import { pa } from "./px.cjs";', 'export const pxv = [];'],
+    namespace: ['import * as pxn from "./px.cjs";', 'export const pxv = [pxn.pa, pxn.default.pb];'],
+    namespaceUnused: ['import * as pxn from "./px.cjs";', 'export const pxv = [];'],
+    require: ['import pxr from "./pxr.cjs";', 'export const pxv = pxr.v;'],
+    reexport: ['export { pa, pg } from "./px.cjs";', ''],
+    bare: ['import "./px.cjs";', 'export const pxv = [];'],
+    lazyNamed: ['', 'export const pxv = import("./pxl.mjs").then((m) => m.v);'],
+  }[use];
+  files['pxu.mjs'] = `${body[0]}\n${LOG('eval:pxu')}\n${body[1]}\n`;
+  if (use === 'require') files['pxr.cjs'] = 'const p = require("./px.cjs");\nexports.v = [p.pa, p.pg];\n';
+  if (use === 'reexport') {
+    files['pxw.mjs'] = 'import { pa, pg } from "./pxu.mjs";\nexport const pxv = [pa, pg];\n';
+    from = './pxw.mjs';
+  }
+  if (use === 'lazyNamed') {
+    files['pxl.mjs'] = `import { pa, pg } from "./px.cjs";\n${LOG('eval:pxl')}\nexport const v = [pa, pg];\n`;
+    importer = 'eval:pxl';
+  }
+  files['d.mjs'] = `import { pxv } from "${from}";\nexport { pxv };\n${files['d.mjs']}`;
+  return { module: 'px', use, importer, cjsMarker: 'eval:px' };
 }
 
 export function defaultFeatures() {
