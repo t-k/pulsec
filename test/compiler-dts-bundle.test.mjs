@@ -818,11 +818,13 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { Outer } from "./bundle"; type Check = (typeof Outer.X)["value"]; const two: Check = 2;\n// @ts-expect-error\nOuter.X.value;' },
     directEntryReExportOverTypeStarExtAliasStaysTS1362: { files: { 'leafExt.ts': 'export { X } from "lib";\n', 'a.ts': 'export type * from "./leafExt";\n', 'b.ts': 'export const X = { value: 1 } as const;\n', 'middle.ts': 'export { X } from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./middle";\n' },
       consumer: 'import { X } from "./bundle"; type Check = (typeof X)["value"]; const two: Check = 2;\n// @ts-expect-error\nX.value;', ambient: 'declare module "lib" { export const X: { readonly value: 2 }; }\n' },
-    // 27th Sol review M3: `export * as X from "./a"` where `a.ts` is a pure external star barrel resolves to `export * as X from "lib"`.
+    // 27th Sol review M3 & 28th Sol review M5/M6: pure external star barrel namespace falls through to sibling star without adding `default` or making X type-only.
     pureExternalStarBarrelAsNamespaceReExport: { files: { 'a.ts': 'export * from "lib";\n', 'b.ts': 'export * as X from "lib";\n', 'relay.ts': 'export * as X from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const v: 1 = X.value; const ns: typeof import("lib") = X;', ambient: 'declare module "lib" { export const value: 1; }\n' },
-    pureExternalStarBarrelDirectEntryNamespace: { files: { 'a.ts': 'export * from "lib";\n', 'index.ts': 'export * as X from "./a";\n' },
-      consumer: 'import { X } from "./bundle"; const v: 1 = X.value; const ns: typeof import("lib") = X;', ambient: 'declare module "lib" { export const value: 1; }\n' },
+    pureExternalStarBarrelDoesNotAddDefault: { files: { 'a.ts': 'export * from "lib";\n', 'b.ts': 'export * as X from "other";\n', 'relay.ts': 'export * as X from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x; type HasDefault = "default" extends keyof typeof X ? true : false; const check: HasDefault = false;', ambient: 'declare module "lib" { export const x: 1; const d: 2; export default d; }\ndeclare module "other" { export const x: 1; }\n' },
+    pureExternalTypeStarBarrelKeepsValueNamespace: { files: { 'a.ts': 'export type * from "lib";\n', 'b.ts': 'export * as X from "lib";\n', 'relay.ts': 'export * as X from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; void X;', ambient: 'declare module "lib" { export const x: 1; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

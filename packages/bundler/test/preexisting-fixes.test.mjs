@@ -1651,3 +1651,72 @@ test('splitting handles named getters that replace module.exports without trigge
     }
   }
 }));
+
+test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and delete module.exports match Node', withTmp('pulsec-sol28-cjs-', async (tmp) => {
+  // M1: second require() sees replaced module.exports.
+  writeFiles(tmp, {
+    'dep1.cjs': 'exports.value = 1;\nexports.replace = () => { module.exports = { value: 2 }; };\n',
+    'entry1.cjs': 'const first = require("./dep1.cjs");\nfirst.replace();\nmodule.exports = [first.value, require("./dep1.cjs").value];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.cjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry1.js'))).default, [1, 2], `m1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // M2: setting module.loaded = true mid-evaluation does not break cyclic require().
+  writeFiles(tmp, {
+    'entry2.cjs': 'module.exports = require("./a2.cjs");\n',
+    'a2.cjs': 'exports.value = 1;\nmodule.loaded = true;\nexports.seen = require("./b2.cjs");\n',
+    'b2.cjs': 'module.exports = require("./a2.cjs").value;\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.cjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry2.js'))).default, { value: 1, seen: 1 }, `m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // M3: plain require() without named pre-reads does not call Object.getOwnPropertyDescriptor(module, 'exports').
+  writeFiles(tmp, {
+    'dep3.cjs': 'const desc = Object.getOwnPropertyDescriptor;\nlet reads = 0;\nObject.getOwnPropertyDescriptor = (obj, key) => { if (obj === module && key === "exports") reads++; return desc(obj, key); };\nexports.reads = () => { Object.getOwnPropertyDescriptor = desc; return reads; };\n',
+    'entry3.cjs': 'const dep = require("./dep3.cjs");\nmodule.exports = dep.reads();\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `m3-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry3.cjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.equal((await import(path.join(out, 'entry3.js'))).default, 0, `m3 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // M4: named getter deleting module.exports does not trigger stale Proxy ownKeys.
+  writeFiles(tmp, {
+    'dep4.cjs': 'exports.x = 1;\nlet read = false;\nObject.defineProperty(exports, "x", { enumerable: true, get() { read = true; delete module.exports; return 1; } });\nmodule.exports = new Proxy(exports, { ownKeys(target) { if (read) throw new Error("ownKeys after x"); return Reflect.ownKeys(target); } });\n',
+    'entry4.mjs': 'import { x } from "./dep4.cjs";\nexport const result = x;\n',
+  });
+  for (const minify of [false, true]) {
+    const out = path.join(tmp, `m4-${minify}`);
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'entry4.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+      fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    }
+    assert.equal((await import(path.join(out, 'entry4.js'))).result, 1, `m4 minify=${minify}`);
+  }
+}));
