@@ -328,6 +328,8 @@ typedef struct {
   bool has_esm;
   bool has_eval_or_with;
   bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
+  bool cjs_names_live;     /* CommonJS module whose names (not only the default) a live import, re-export or `export *` of
+                            * an eagerly evaluated ES module reads: its slot call also takes the ES module view (`.m()`) */
   bool eval_at_import_slot; /* CommonJS module that an ES module imports before anything requires it: Node runs it at its
                              * place among the imported modules, so the bundle calls it there */
   bool has_tla;            /* top-level `await` outside functions/arrows/classes */

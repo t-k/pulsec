@@ -604,3 +604,16 @@ test('without keepNames the output does not change', withTmp('pulsec-pre-keep-na
     }
   }
 }));
+
+test('M1: an unused named import of a CommonJS module does not list its keys (no `ownKeys` call)', withTmp('pulsec-pre-m1-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.cjs': 'exports.x = 1;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });\n',
+    'unused.mjs': 'import { x } from "./d.cjs";\nglobalThis.__r = 42;\n',
+    'dead.mjs': 'import { x } from "./d.cjs";\nfunction unused() { return x; }\nglobalThis.__r = 43;\n',
+    'default.mjs': 'import d from "./d.cjs";\nglobalThis.__r = 44;\n',
+    'bare.mjs': 'import "./d.cjs";\nglobalThis.__r = 45;\n',
+    'mid.mjs': 'import { x } from "./d.cjs";\nexport const k = 1;\n',
+    'via.mjs': 'import { k } from "./mid.mjs";\nglobalThis.__r = k;\n',
+  });
+  await assertSameAsNode(tmp, ['unused.mjs', 'dead.mjs', 'default.mjs', 'bare.mjs', 'via.mjs']);
+}));

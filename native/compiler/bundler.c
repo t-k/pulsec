@@ -6592,6 +6592,7 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
         if (tm >= 0 && g->mods[tm].is_cjs) {
           uint64_t k = (((uint64_t)(uint32_t)(ci + 1)) << 32) | ((uint64_t)(uint32_t)tm + 1ULL);
           if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) { free(imp_live); return false; }
+          g->mods[tm].cjs_names_live = true;
         }
       }
       free(imp_live);
@@ -6607,6 +6608,14 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
       if (dc->stmt_idx < cm->stmt_count && cm->stmts[dc->stmt_idx].is_live) {
         uint64_t k = (((uint64_t)(uint32_t)(ci + 1)) << 32) | ((uint64_t)(uint32_t)tm + 1ULL);
         if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) return false;
+        g->mods[tm].cjs_names_live = true;
+      }
+    }
+    /* `export *` of a CommonJS module lists its names whenever the namespace of the module is read. */
+    if (cm->any_live) {
+      for (uint32_t r = 0; r < cm->req_count; r++) {
+        const bnd_req_t *rq = &cm->reqs[r];
+        if (rq->is_star_reexport && rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs) g->mods[rq->target_mod].cjs_names_live = true;
       }
     }
   }
@@ -6830,27 +6839,6 @@ static char *bnd_dyn_import_call(const uint8_t *js, uint32_t s, uint32_t e, uint
   return out;
 }
 
-/* Whether a live, eagerly evaluated ES module imports or re-exports names (not only the default) of CommonJS
- * module `cm`: a module loaded only by `import()` reads them later, when it is loaded. */
-static bool bnd_cjs_names_imported(const bnd_graph_t *g, uint32_t cm, const uint8_t *lazy_mods) {
-  for (uint32_t i = 0; i < g->mod_count; i++) {
-    const bnd_mod_t *im = &g->mods[i];
-    if (!im->any_live || im->is_cjs || (lazy_mods && lazy_mods[i])) continue;
-    for (uint32_t k = 0; k < im->import_count; k++) {
-      const bnd_import_binding_t *ib = &im->imports[k];
-      if (ib->req_idx < im->req_count && im->reqs[ib->req_idx].target_mod == (int32_t)cm && (ib->is_namespace || !ib->is_default)) return true;
-    }
-    for (uint32_t r = 0; r < im->req_count; r++) {
-      if (im->reqs[r].target_mod == (int32_t)cm && im->reqs[r].kind == BND_REQ_REEXPORT && im->reqs[r].is_star_reexport) return true;
-    }
-    for (uint32_t e = 0; e < im->export_count; e++) {
-      const bnd_export_t *ex = &im->exports[e];
-      if (ex->reexport_req >= 0 && (uint32_t)ex->reexport_req < im->req_count && im->reqs[ex->reexport_req].target_mod == (int32_t)cm &&
-          (!ex->reexport_imported || strcmp(ex->reexport_imported, "default") != 0)) return true;
-    }
-  }
-  return false;
-}
 
 /* -------------------------------------------------------------------------
  * keepNames: the `.name` of a declaration that the bundle renames
@@ -12238,7 +12226,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         char slot_call[48];
         /* When an ES module reads names of it, `.m()` also takes the ES module view of the exports there, as Node
          * does right after the module runs; a default-only import never lists the keys, as before. */
-        int scl = snprintf(slot_call, sizeof(slot_call), bnd_cjs_names_imported(&g, mid, lazy_mods) ? "__require_m%u.m();\n" : "__require_m%u();\n",
+        int scl = snprintf(slot_call, sizeof(slot_call), g.mods[mid].cjs_names_live ? "__require_m%u.m();\n" : "__require_m%u();\n",
                            m->runtime_name_id);
         if (scl > 0 && (size_t)scl < sizeof(slot_call)) tmt_min_buf_append(&buf, (const uint8_t *)slot_call, (size_t)scl);
         SM_SYNC_LINES(-1, 0);
