@@ -982,15 +982,25 @@ class DependencyGraph {
     const list = Array.isArray(changedFiles) ? changedFiles : [changedFiles];
     const updatedFiles = opts.files ? normalizeFileMap(opts.files) : null;
     const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
-    const isFileOnDisk = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+    const kindOnDisk = (p) => {
+      try {
+        const st = fs.statSync(p);
+        if (st.isFile()) return 'file';
+        if (st.isDirectory()) return 'dir';
+        return 'none';
+      } catch {
+        return 'none';
+      }
+    };
     const changedKeys = list.map(f => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))));
-    // Which changed files existed before this update, as far as it can be known: a file that
-    // appears or disappears can change how any specifier resolves (tsconfig `paths` with several
-    // targets, `exports` / `imports` maps, a nearer `node_modules`), so it re-resolves every edge.
-    const existedBefore = new Map();
+    // Which changed entries existed (and as file vs dir) before this update: a file or directory
+    // that appears, disappears, or changes kind can change how any specifier resolves (tsconfig `paths`
+    // with several targets, `exports` / `imports` maps, `index.*`, a nearer `node_modules`), so it
+    // invalidates the relevant directory listings and re-resolves every edge.
+    const kindBefore = new Map();
     for (const key of changedKeys) {
-      if (this.fileMap && updatedFiles) existedBefore.set(key, hasOwn(this.fileMap, key));
-      else existedBefore.set(key, this._knownToExist(key));
+      if (this.fileMap && updatedFiles) kindBefore.set(key, hasOwn(this.fileMap, key) ? 'file' : 'none');
+      else kindBefore.set(key, this._knownKind(key));
     }
     if (updatedFiles && this.fileMap) {
       for (const [k, v] of Object.entries(updatedFiles)) {
@@ -1013,12 +1023,17 @@ class DependencyGraph {
           (this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key)) {
         manifestChanged = true;
       }
-      const existsNow = this.fileMap ? hasOwn(this.fileMap, key) : isFileOnDisk(key);
+      const kindNow = this.fileMap ? (hasOwn(this.fileMap, key) ? 'file' : 'none') : kindOnDisk(key);
       const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(key);
       touchedDirs.add(dir);
-      if (existedBefore.get(key) !== existsNow) {
+      const prevKind = kindBefore.get(key);
+      if (prevKind !== kindNow) {
         existenceChanged = true;
         appearedOrGoneDirs.add(dir);
+      }
+      if (prevKind === 'dir' || kindNow === 'dir') {
+        existenceChanged = true;
+        appearedOrGoneDirs.add(key);
       }
     }
     // A content-only change leaves every directory listing as it was. A new or removed file changes
@@ -1054,7 +1069,7 @@ class DependencyGraph {
 
       const exists = this.fileMap
         ? Object.prototype.hasOwnProperty.call(this.fileMap, file)
-        : isFileOnDisk(file);
+        : kindOnDisk(file) === 'file';
 
       if (!exists) {
         this.nodes.delete(file);
@@ -1150,13 +1165,17 @@ class DependencyGraph {
    * that was read, or the resolver's cached listing of its directory has it. Unknown counts as not
    * existing, which makes the caller re-resolve every edge.
    */
-  _knownToExist(file) {
+  _knownKind(file) {
     const node = this.nodes.get(file);
-    if (node && node.analysis) return true;
-    if (this.fileMap) return false;
+    if (node && node.analysis) return 'file';
+    if (this.fileMap) return 'none';
     const cache = this.resolver && this.resolver.dirCache;
     const entries = cache instanceof Map ? cache.get(path.dirname(file)) : undefined;
-    return Boolean(entries && entries.files && entries.files.has(path.basename(file)));
+    if (!entries) return 'none';
+    const base = path.basename(file);
+    if (entries.files && entries.files.has(base)) return 'file';
+    if (entries.dirs && entries.dirs.has(base)) return 'dir';
+    return 'none';
   }
 
   _analyzeAndInsertNode(file) {

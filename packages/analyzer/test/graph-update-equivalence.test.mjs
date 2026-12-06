@@ -239,3 +239,30 @@ test('update() re-resolves when a file is replaced by a directory of the same na
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('update() resolves index.ts when notified with a newly added directory path', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-graph-add-dir-'));
+  try {
+    const entry = path.join(root, 'entry.ts');
+    const depDir = path.join(root, 'dep');
+    const depIndex = path.join(depDir, 'index.ts');
+    fs.writeFileSync(entry, 'import { value } from "./dep"; export { value };\n');
+
+    const graph = buildDependencyGraph({ entry });
+    assert.deepEqual(graph.getDependencies(entry), []);
+
+    fs.mkdirSync(depDir);
+    fs.writeFileSync(depIndex, 'export const value = 3;\n');
+    graph.update(depDir);
+
+    const fresh = buildDependencyGraph({ entry });
+    const normDepIndex = depIndex.replace(/\\/g, '/');
+    assert.deepEqual(graph.getDependencies(entry), [normDepIndex]);
+    assert.deepEqual(fresh.getDependencies(entry), [normDepIndex]);
+    assert.deepEqual(graph.getDependents(depIndex), [entry.replace(/\\/g, '/')]);
+    const rel = (p) => path.relative(root, p).replace(/\\/g, '/');
+    assert.deepEqual(snapshot(graph, rel), snapshot(fresh, rel));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
