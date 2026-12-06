@@ -1988,4 +1988,39 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out, 'entry12.js'))).result, [['default'], true, 1, 0], `sol34-m2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 35th M1: Proxy returning key in ownKeys but undefined from getOwnPropertyDescriptor keeps key out of namespace.
+  writeFiles(tmp, {
+    'dep13.cjs': 'exports.x = 1;\nlet listed = false;\nmodule.exports = new Proxy(exports, { ownKeys() { listed = true; return ["x"]; }, getOwnPropertyDescriptor(target, key) { if (listed && key === "x") { listed = false; return undefined; } return Reflect.getOwnPropertyDescriptor(target, key); } });\n',
+    'entry13.mjs': 'import * as ns from "./dep13.cjs";\nexport const result = [Object.keys(ns), Object.hasOwn(ns, "x")];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol35-m1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry13.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry13.js'))).result, [['default'], false], `sol35-m1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Carbon consult 35 M2: replacing module.exports after initial require() does not leak stale fn.v/fn.a into namespace.
+  writeFiles(tmp, {
+    'dep14.cjs': 'exports.x = 1;\nif (false) exports.y = 2;\nexports.replace = () => { module.exports = { x: 99, y: 42 }; };\n',
+    'pre14.cjs': 'require("./dep14.cjs").replace();\n',
+    'entry14.mjs': 'import "./pre14.cjs";\nimport * as ns from "./dep14.cjs";\nexport const result = [ns.x, ns.y];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol35-c2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry14.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry14.js'))).result, [99, 42], `sol35-c2 splitting=${splitting} minify=${minify}`);
+    }
+  }
 }));
