@@ -2197,4 +2197,98 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       delete globalThis.reads;
     }
   }
+
+  // Sol 40th M1-M3 + Carbon consult 40: unexecuted require getter, Function.prototype.* throwing getters, host gopd restore, pre-require mutation, and CJS entry ESM load.
+  writeFiles(tmp, {
+    'dep25.cjs': 'exports.x = 1;\n',
+    'loader25.cjs': 'module.exports = () => require("./dep25.cjs").x;\n',
+    'entry25.mjs': 'import load from "./loader25.cjs";\nexport const result = [typeof load, globalThis.reads];\n',
+    'extra25.mjs': 'import * as ns from "./dep25.cjs";\nexport const extra = ns.x;\n',
+    'entry26.mjs': 'import * as ns from "./dep25.cjs";\nexport const result = ns.x;\n',
+    'pre27.cjs': 'Object.getOwnPropertyDescriptor = globalThis.realGopd;\nrequire("./dep25.cjs");\n',
+    'entry27.mjs': 'import "./pre27.cjs";\nimport * as ns from "./dep25.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+    'dep28.cjs': 'exports.x = 1;\n',
+    'pre28.cjs': 'const d = require("./dep28.cjs");\nd.x = 2;\n',
+    'entry28.mjs': 'import "./pre28.cjs";\nimport * as ns from "./dep28.cjs";\nns.default.x = 3;\nexport const result = ns.x;\n',
+    'extra28.mjs': 'export * from "./dep28.cjs";\n',
+    'dep29.cjs': 'exports.x = 1;\n',
+    'other29.mjs': 'export * from "./dep29.cjs";\n',
+  });
+  const savedGopdDesc = Object.getOwnPropertyDescriptor(Object, 'getOwnPropertyDescriptor');
+  const realGopd = Object.getOwnPropertyDescriptor;
+  const fpKeys = ['g', 'n', 'v', 'a', 'd', 'm', 's', 'e', 'l'];
+  try {
+    for (const minify of [false, true]) {
+      // M1: unexecuted require() never invokes host getter on Object.getOwnPropertyDescriptor.
+      const out25 = path.join(tmp, `sol40-m1-${minify}`);
+      fs.mkdirSync(out25, { recursive: true });
+      fs.writeFileSync(path.join(out25, 'package.json'), '{"type":"module"}');
+      const res25 = bundle({ entries: [path.join(tmp, 'entry25.mjs'), path.join(tmp, 'extra25.mjs')], format: 'esm', splitting: true, minify });
+      assert.ok(res25.chunks.length >= 3, `sol40-m1 chunks=${res25.chunks.length}`);
+      for (const chunk of res25.chunks) fs.writeFileSync(path.join(out25, chunk.fileName), chunk.code);
+      globalThis.reads = 0;
+      Object.defineProperty(Object, 'getOwnPropertyDescriptor', { configurable: true, get() { globalThis.reads++; return realGopd; } });
+      try {
+        assert.deepEqual((await import(path.join(out25, 'entry25.js'))).result, ['function', 0], `sol40-m1 minify=${minify}`);
+      } finally {
+        Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+        delete globalThis.reads;
+      }
+
+      // M2: Function.prototype throwing getters/setters on g,n,v,a,d,m,s,e,l do not break CJS import.
+      const out26 = path.join(tmp, `sol40-m2-${minify}`);
+      fs.mkdirSync(out26, { recursive: true });
+      fs.writeFileSync(path.join(out26, 'package.json'), '{"type":"module"}');
+      const res26 = bundle({ entries: [path.join(tmp, 'entry26.mjs'), path.join(tmp, 'extra25.mjs')], format: 'esm', splitting: true, minify });
+      assert.ok(res26.chunks.length >= 3, `sol40-m2 chunks=${res26.chunks.length}`);
+      for (const chunk of res26.chunks) fs.writeFileSync(path.join(out26, chunk.fileName), chunk.code);
+      for (const k of fpKeys) Object.defineProperty(Function.prototype, k, { configurable: true, get() { throw new Error(`fp get ${k}`); }, set() { throw new Error(`fp set ${k}`); } });
+      try {
+        assert.equal((await import(path.join(out26, 'entry26.js'))).result, 1, `sol40-m2 minify=${minify}`);
+      } finally {
+        for (const k of fpKeys) delete Function.prototype[k];
+      }
+
+      // M3: host replaces gopd before import, pre.cjs restores it before require(), ns.x stays 1 (not 99).
+      const out27 = path.join(tmp, `sol40-m3-${minify}`);
+      fs.mkdirSync(out27, { recursive: true });
+      fs.writeFileSync(path.join(out27, 'package.json'), '{"type":"module"}');
+      const res27 = bundle({ entries: [path.join(tmp, 'entry27.mjs'), path.join(tmp, 'extra25.mjs')], format: 'esm', splitting: true, minify });
+      assert.ok(res27.chunks.length >= 3, `sol40-m3 chunks=${res27.chunks.length}`);
+      for (const chunk of res27.chunks) fs.writeFileSync(path.join(out27, chunk.fileName), chunk.code);
+      globalThis.realGopd = realGopd;
+      Object.getOwnPropertyDescriptor = (obj, key) => (key === 'x' ? { value: 99, enumerable: true } : realGopd(obj, key));
+      try {
+        assert.deepEqual((await import(path.join(out27, 'entry27.js'))).result, [['default', 'x'], 1], `sol40-m3 minify=${minify}`);
+      } finally {
+        Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+        delete globalThis.realGopd;
+      }
+
+      // Carbon 40 #4: pre-require mutation before first ESM import is visible (2), post-ESM mutation (3) is not.
+      const out28 = path.join(tmp, `sol40-c4-${minify}`);
+      fs.mkdirSync(out28, { recursive: true });
+      fs.writeFileSync(path.join(out28, 'package.json'), '{"type":"module"}');
+      const res28 = bundle({ entries: [path.join(tmp, 'entry28.mjs'), path.join(tmp, 'extra28.mjs')], format: 'esm', splitting: true, minify });
+      for (const chunk of res28.chunks) fs.writeFileSync(path.join(out28, chunk.fileName), chunk.code);
+      assert.equal((await import(path.join(out28, 'entry28.js'))).result, 2, `sol40-c4 entry minify=${minify}`);
+      assert.equal((await import(path.join(out28, 'extra28.js'))).x, 2, `sol40-c4 extra minify=${minify}`);
+
+      // Carbon 40 #5: CJS entry loaded via ESM import() snapshots before caller mutates default.x = 3.
+      const out29 = path.join(tmp, `sol40-c5-${minify}`);
+      fs.mkdirSync(out29, { recursive: true });
+      fs.writeFileSync(path.join(out29, 'package.json'), '{"type":"module"}');
+      const res29 = bundle({ entries: [path.join(tmp, 'dep29.cjs'), path.join(tmp, 'other29.mjs')], format: 'esm', splitting: true, minify });
+      for (const chunk of res29.chunks) fs.writeFileSync(path.join(out29, chunk.fileName), chunk.code);
+      const m1 = await import(path.join(out29, 'dep29.js'));
+      m1.default.x = 3;
+      const m2 = await import(path.join(out29, 'other29.js'));
+      assert.equal(m2.x, 1, `sol40-c5 minify=${minify}`);
+    }
+  } finally {
+    Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+    for (const k of fpKeys) delete Function.prototype[k];
+    delete globalThis.reads;
+    delete globalThis.realGopd;
+  }
 }));
