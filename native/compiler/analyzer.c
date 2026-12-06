@@ -3439,6 +3439,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   an_pending_head_t head = { .open = TMT_AN_NONE };
   ctx.function_body = TMT_AN_NONE;
   uint32_t prev_end = 0, expression_prefix_end = TMT_AN_NONE;
+  uint32_t type_literal_depth = 0;
   bool consumed_token = true;
   while (ctx.pos < len && !ctx.buf->oom) {
     if (consumed_token) prev_end = ctx.pos;
@@ -3593,6 +3594,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       bool expr_body = ctx.pos == ctx.function_body ||
                        an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
       ctx.brace_depth++;
+      /* A TSX type literal can contain a call signature starting with <T>.
+       * Keep the annotation context through its members and nested literals. */
+      if (ctx.is_tsx && !ctx.plain_js && !type_literal_depth &&
+          (ctx.prev_tok == PREV_TYPE_CTX || ctx.in_type_stmt ||
+           (an_in_init(&ctx) && ctx.init_phase == AN_INIT_TYPE))) {
+        type_literal_depth = ctx.brace_depth;
+      }
       if (ctx.brace_depth < 256U) {
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
         if (expr_body) {
@@ -3634,6 +3642,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '}') {
+      if (ctx.brace_depth == type_literal_depth) type_literal_depth = 0;
       bool closes_expr_brace = ctx.brace_depth > 1U && ctx.brace_depth < 256U &&
                                (ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U;
       if (ctx.brace_depth > 0) ctx.brace_depth--;
@@ -4303,7 +4312,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     /* JSX tag text guard in TSX mode: handle `<Tag ...>...</Tag>`, `<>...</>`, and closing `</Tag>` */
-    if (ctx.is_tsx && b == '<' && ctx.pos + 1U < len) {
+    if (ctx.is_tsx && !type_literal_depth && b == '<' && ctx.pos + 1U < len) {
       uint8_t nb = src[ctx.pos + 1U];
       if (nb == '/') {
         /* Closing JSX tag `</Tag>` or `</>` — consume to '>' so '/' is never treated as a regex! */
@@ -4342,6 +4351,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.pos = save_p;
         }
         if (!is_ts_generic) {
+          /* An element or fragment calls the configured JSX factory when evaluated. */
+          if (an_in_evaluated_init(&ctx) ||
+              (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START)) {
+            ctx.has_side_effect = true;
+            ctx.has_non_facade = true;
+          }
           ctx.stmt_start_ident = false;
           ctx.pos++;
           an_scan_jsx_open_tag(&ctx);
