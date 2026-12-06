@@ -1,0 +1,44 @@
+{
+  "suite": "bundler",
+  "name": "sol3-3-keepnames-name-read-by-later-declarator",
+  "description": "keepNames: a later declarator reads the name of a function whose body holds a regular expression with a comma.",
+  "origin": "Sol review 3 #3",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ac8b689+)",
+  "files": {
+    "entry.mjs": "import { f as g, n } from \"./d.mjs\";\nexport const f = 2;\nglobalThis.__fz = [g.name, n];\n",
+    "d.mjs": "export let f = () => /,/.test(\",\"), n = f.name;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "keepNames": true
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    }
+  ]
+}

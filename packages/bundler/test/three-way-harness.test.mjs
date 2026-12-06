@@ -63,6 +63,13 @@ describe('three-way verdicts', () => {
     assert.deepEqual(Object.keys(proto), ['__proto__', 'a']);
     assert.equal(Object.getPrototypeOf(proto), Object.prototype);
     assert.notEqual(JSON.stringify(proto), JSON.stringify(canon({ a: 1 })));
+    // A key that only the candidate has is a difference, also when the name is inherited by every object.
+    for (const key of ['__proto__', 'constructor', 'toString']) {
+      const base = { phase: 'ok', value: canon({}) };
+      const extra = { phase: 'ok', value: canon({ [key]: 17 }) };
+      assert.equal(compareComponents(base, extra)[`value.${key}`], `value.${key} unexpected`, key);
+      assert.match(compareComponents(extra, base)[`value.${key}`], /\(missing\)/, key);
+    }
     const o = { get bad() { throw new TypeError('x'); }, ok: 1 };
     assert.deepEqual(canon(o), { bad: { $t: 'throws', name: 'TypeError' }, ok: 1 });
     const p = new Proxy({}, { ownKeys() { throw new RangeError('k'); } });

@@ -687,9 +687,23 @@ function moduleNameValue(token) {
     });
 }
 
-// The local name that holds a namespace exported as `alias`: a string name is no identifier.
+const RESERVED_WORDS = new Set(('break case catch class const continue debugger default delete do else enum export extends false ' +
+  'finally for function if import in instanceof new null return super switch this throw true try typeof var void while ' +
+  'with implements interface let package private protected public static yield await').split(' '));
+
+// The local name that holds a namespace exported as `alias`: a string name or a reserved word
+// (`export * as class from`) declares nothing.
 function namespaceLocalName(alias) {
-  return renderModuleName(alias) === alias ? alias : '_ns';
+  return renderModuleName(alias) === alias && !RESERVED_WORDS.has(alias) ? alias : '_ns';
+}
+
+// The text of an import or export statement that names a module, with its comments blanked: they are
+// trivia anywhere in it (`export /*a*/ * as /*b*/ ns /*c*/ from "./m"`). Other statements stay as written.
+function moduleHeaderText(stmt) {
+  if (!/^(?:import|export)\b/.test(stmt) || !/\/[/*]/.test(stmt)) return stmt;
+  if (!/(?:\bfrom|^import)\s*(?:\/\*[\s\S]*?\*\/\s*)*["'][^"']*["']\s*;?\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/\s*)*$/.test(stmt)) return stmt;
+  if (/^export\s+(?:declare|default)\b/.test(stmt)) return stmt;
+  return blankComments(stmt).trim();
 }
 
 function renderModuleName(name) {
@@ -770,7 +784,8 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   const decls = [];           // { name, exported, isDefault, raw, kind }
   let hasDefaultExportExpr = null; // e.g. `export default Foo;`
 
-  for (const { text: stmt, start } of stmts) {
+  for (const { text: rawStmt, start } of stmts) {
+    const stmt = moduleHeaderText(rawStmt);
     // 0. Side-effect import `import "./x";`: an internal target is inlined into the bundle (the graph
     //    already follows it), so the statement would point at a file the bundle replaces. An external
     //    one stays as written.
@@ -1387,6 +1402,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       } else if (re.kind === 'star' && exportName !== 'default') {
         const t = resolveExportTarget(re.target, exportName, seen);
         if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType };
+      } else if (re.kind === 'ns' && re.alias === exportName && file !== entry) {
+        // `export * as inner from "./a"` read from another module: the namespace is declared once.
+        return { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType };
       }
     }
     return null;
@@ -1427,6 +1445,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (!prev) out.set(name, { globalName: rec.globalName, typeOnly: nextTypeOnly });
           else if (prev.typeOnly && !nextTypeOnly) prev.typeOnly = false;
         }
+      } else if (re.kind === 'ns' && re.alias !== 'default' && file !== entry) {
+        out.set(re.alias, { globalName: internalNamespaceName(re.target, re.alias, re.isType), typeOnly: re.isType });
       }
     }
     return out;
@@ -1466,6 +1486,18 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // 4. Synthesize namespace wrappers for internal `import * as D from "./d"` and `export * as M from "./a"`.
   const internalNamespaces = []; // { globalName, targetFile, exported: boolean, exportAlias?: string, typeOnly: boolean }
   const nsGlobalForTarget = new Map(); // `${targetFile}\0${preferred}` -> globalName
+  // The name of the namespace that holds the exports of `targetFile` for a module that re-exports it as
+  // `alias` (`export * as alias from`), declared on first use.
+  const internalNamespaceName = (targetFile, alias, typeOnly) => {
+    const key = `${targetFile}\0${alias}\0re`;
+    let gns = nsGlobalForTarget.get(key);
+    if (!gns) {
+      gns = allocateName(namespaceLocalName(alias));
+      nsGlobalForTarget.set(key, gns);
+      internalNamespaces.push({ globalName: gns, targetFile, exported: false, typeOnly });
+    }
+    return gns;
+  };
 
   for (const file of order) {
     const mod = modules.get(file);
@@ -1659,19 +1691,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
                 else addExtNamed(extTarget.spec, extTarget.imported, it.exported, forceType);
               }
             }
-          } else if (subRe.kind === 'ns' && subRe.alias !== 'default') {
-            if (!seenInternalNsAliases.has(subRe.alias)) {
-              seenInternalNsAliases.add(subRe.alias);
-              const gns = allocateName(namespaceLocalName(subRe.alias));
-              internalNamespaces.push({
-                globalName: gns,
-                targetFile: subRe.target,
-                exported: true,
-                exportAlias: subRe.alias,
-                typeOnly: inheritedTypeOnly || subRe.isType,
-              });
-            }
           }
+          // An internal `export * as ns` under the star comes with the other names of the module
+          // (collectModuleExports).
         }
       };
       collectStarExternalReExports(re.target, re.isType, new Set([`${entry}\x000`, `${entry}\x001`]));

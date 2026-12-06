@@ -1420,3 +1420,31 @@ test('looking for the nearest package.json does not list the directories above t
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a binding pattern that reads a getter, a proxy or an iterator is never reported as pure', async () => {
+  const status = (source) => analyzeModule(source, { file: 'e.mjs', cjs: false }).sideEffectStatus;
+  // Each of these runs code when the module loads (checked below with Node.js).
+  const running = [
+    'export const { x } = { get x() { globalThis.__seen++; return 2; } };',
+    'const { x } = { get x() { globalThis.__seen++; return 2; } }; export { x };',
+    'export const y = 1, { x } = { get x() { globalThis.__seen++; return 2; } };',
+    'export const [a] = { [Symbol.iterator]() { globalThis.__seen++; return [1][Symbol.iterator](); } };',
+    'const o = new Proxy({}, { get() { globalThis.__seen++; return 1; } }); export const { x } = o;',
+    'const o = { *[Symbol.iterator]() { globalThis.__seen++; yield 1; } }; export const [a] = o;',
+  ];
+  for (const source of running) {
+    globalThis.__seen = 0;
+    await import(`data:text/javascript,${encodeURIComponent(source)}`);
+    assert.ok(globalThis.__seen > 0, `runs code: ${source}`);
+    assert.notEqual(status(source), 'pure', source);
+  }
+  delete globalThis.__seen;
+  for (const source of ['const o = { x: 1 }; export const { x }: { x: number } = o;', 'declare const o: any; export const [a]: any[] = o;']) {
+    assert.notEqual(analyzeModule(source, { file: 'e.ts' }).sideEffectStatus, 'pure', source);
+  }
+  // A literal that defines no accessor or method runs nothing.
+  for (const source of ['export const { x } = { x: 1 };', 'export const [a, b] = [1, 2];', 'export const { length } = "abc";',
+    'export const { a: { b } } = { a: { b: 1 } };', 'export const { f } = { f: function () { g(); } };']) {
+    assert.equal(status(source), 'pure', source);
+  }
+});

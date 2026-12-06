@@ -479,21 +479,6 @@ static bool b_bytes_have(const uint8_t *s, uint32_t len, const char *w) {
   return false;
 }
 
-/* A direct eval outside every function, called at the `(` token `open`. The wrapper of a cjs or iife bundle does not
- * give its code the `this` and the missing `arguments` of an ES module. Note what the code is seen to read: only a
- * single string literal (or a template without substitutions) is read here. Code built at run time is not known;
- * reading either word at the top level of an ES module has no use, so such an eval is let through. */
-static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *toks, uint32_t open, uint32_t te) {
-  m->has_top_direct_eval = true;
-  if (open + 2U > te) return;
-  const bnd_tok_t *lit = &toks[open + 1U];
-  const bnd_tok_t *close = &toks[open + 2U];
-  if (lit->kind != BT_STRING && lit->kind != BT_TEMPLATE) return;
-  if (close->kind != BT_PUNCT || close->len != 1U || src[close->start] != ')') return;
-  if (b_bytes_have(src + lit->start, lit->len, "this")) m->top_eval_reads_this = true;
-  if (b_bytes_have(src + lit->start, lit->len, "arguments")) m->top_eval_reads_arguments = true;
-}
-
 static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint32_t cp) {
   if (pk <= min_k || pk + 1U >= cp) return false;
   if (b_is_p(src, &toks[pk + 1U], ':')) {
@@ -1521,6 +1506,46 @@ static inline int32_t bnd_tmpl_depth_delta(const uint8_t *src, const bnd_tok_t *
   return d;
 }
 
+/* In a `const`/`let`/`var` statement that starts at `start`, the `}` at `close` ends the body of a function
+ * expression or class, and the next line starts with `(`, `[`, `+`, `-` or a template: the expression goes on
+ * (`const f = function () { ... } <newline> (1)` calls the function). After the body of an arrow function such a
+ * token cannot follow, so a statement ends there. */
+static bool bnd_decl_body_is_called(const uint8_t *src, const bnd_tok_t *toks, uint32_t start, uint32_t close) {
+  const bnd_tok_t *nx = &toks[close + 1U];
+  if (!(b_is_p(src, nx, '(') || b_is_p(src, nx, '[') || b_is_p(src, nx, '+') || b_is_p(src, nx, '-') ||
+        nx->kind == BT_TEMPLATE)) return false;
+  uint32_t kw = start;
+  if (toks[kw].kind == BT_IDENT && b_tok_eq(src, &toks[kw], "export", 6U)) kw++;
+  if (kw >= close || toks[kw].kind != BT_IDENT ||
+      !(b_tok_eq(src, &toks[kw], "const", 5U) || b_tok_eq(src, &toks[kw], "let", 3U) || b_tok_eq(src, &toks[kw], "var", 3U))) return false;
+  uint32_t depth = 0, open = close;
+  for (;;) {
+    if (b_is_p(src, &toks[open], '}')) depth++;
+    else if (b_is_p(src, &toks[open], '{') && --depth == 0U) break;
+    if (open == start) return false;
+    open--;
+  }
+  return open > start && !b_tok_eq(src, &toks[open - 1U], "=>", 2U);
+}
+
+/* True for a token that can only continue an expression and never begins a statement: the line break before it
+ * ends nothing (`c ? () => { ... } <newline> : other`, `function () {} <newline> .bind(x)`). */
+static bool bnd_tok_only_continues(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind == BT_IDENT) {
+    return !(t->flags & BTF_PROP_ACCESS) && (b_tok_eq(src, t, "in", 2U) || b_tok_eq(src, t, "instanceof", 10U));
+  }
+  if (t->kind != BT_PUNCT) return false;
+  static const char *const cont[] = {
+    ":", "?", ",", ".", "?.", ")", "]", "=", "*", "%", "&&", "||", "??", "|", "&", "^", "<", ">", "<=", ">=",
+    "==", "===", "!=", "!==", "**", "<<", ">>", ">>>", "=>", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=",
+    ">>>=", "&=", "|=", "^=", "&&=", "||=", "?\?=",
+  };
+  for (size_t i = 0; i < sizeof(cont) / sizeof(cont[0]); i++) {
+    if (b_tok_eq(src, t, cont[i], (uint32_t)strlen(cont[i]))) return true;
+  }
+  return false;
+}
+
 static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t start) {
   /* Static `import ... 'spec'` terminates right after specifier (plus optional `with {...}` and `;`). */
   if (toks[start].kind == BT_IDENT && b_tok_eq(src, &toks[start], "import", 6U) &&
@@ -1571,9 +1596,13 @@ static uint32_t find_stmt_end_flat(const uint8_t *src, const bnd_tok_t *toks, ui
              b_tok_eq(src, &toks[i + 1U], "finally", 7U) || b_tok_eq(src, &toks[i + 1U], "from", 4U))) {
           continue;
         }
+        if (!(toks[i].flags & BTF_OBJ_BRACE) && i + 1U < n && (toks[i + 1U].flags & BTF_HAD_NL) &&
+            bnd_decl_body_is_called(src, toks, start, i)) {
+          continue;
+        }
         if (!(toks[i].flags & BTF_OBJ_BRACE)) {
           /* Statement-ending block (function/class/if/for/while/try/export {}) */
-          if (i + 1U >= n || (toks[i + 1U].flags & BTF_HAD_NL) ||
+          if (i + 1U >= n || ((toks[i + 1U].flags & BTF_HAD_NL) && !bnd_tok_only_continues(src, &toks[i + 1U])) ||
               (toks[start].kind == BT_IDENT &&
                (b_tok_eq(src, &toks[start], "function", 8U) || b_tok_eq(src, &toks[start], "class", 5U) ||
                 b_tok_eq(src, &toks[start], "if", 2U) || b_tok_eq(src, &toks[start], "for", 3U) ||
@@ -2443,6 +2472,142 @@ static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, 
   return false;
 }
 
+/* keepNames: records on declaration `di` whether the initializer of the declarator named at `toks[name_tk]` is an
+ * anonymous function, arrow function or class definition and nothing else (`f = () => 0`, not `f = function () {}()`
+ * or `f = function () {}.bind(x)`): only then does the definition take the name of the binding. `se` is the last
+ * token of the statement. */
+static void bnd_note_anon_init(bnd_mod_t *m, int32_t di, const uint8_t *src, const bnd_tok_t *toks,
+                               uint32_t name_tk, uint32_t se) {
+  if (di < 0 || name_tk + 2U > se || !b_is_p(src, &toks[name_tk + 1U], '=')) return;
+  uint32_t init = name_tk + 2U;
+  /* The last token of the initializer: before the `,` or `;` outside every bracket. */
+  uint32_t pd = 0, bd = 0, cd = 0, e = init;
+  int32_t td = 0;
+  for (; e <= se; e++) {
+    if (toks[e].kind == BT_TEMPLATE) { td += bnd_tmpl_depth_delta(src, &toks[e]); continue; }
+    if (td > 0) continue;
+    if (pd == 0 && bd == 0 && cd == 0 && e > init && (toks[e].flags & BTF_HAD_NL) && !b_is_p(src, &toks[e], ';')) {
+      /* A line break outside every bracket: the statement may end here without a `;`. */
+      const bnd_tok_t *pv = &toks[e - 1U];
+      if (bnd_asi_ends_expr(src, pv, &toks[e])) break;
+      bool pv_wants_operand = pv->kind == BT_PUNCT && !b_is_p(src, pv, ')') && !b_is_p(src, pv, ']') &&
+                              !b_is_p(src, pv, '}') && !b_tok_eq(src, pv, "++", 2U) && !b_tok_eq(src, pv, "--", 2U);
+      if (!pv_wants_operand && !bnd_tok_only_continues(src, &toks[e])) return; /* not certain either way */
+    }
+    if (b_is_p(src, &toks[e], '(')) pd++;
+    else if (b_is_p(src, &toks[e], '[')) bd++;
+    else if (b_is_p(src, &toks[e], '{')) cd++;
+    else if (b_is_p(src, &toks[e], ')')) { if (pd == 0) return; pd--; }
+    else if (b_is_p(src, &toks[e], ']')) { if (bd == 0) return; bd--; }
+    else if (b_is_p(src, &toks[e], '}')) { if (cd == 0) return; cd--; }
+    else if (pd == 0 && bd == 0 && cd == 0 && (b_is_p(src, &toks[e], ',') || b_is_p(src, &toks[e], ';'))) break;
+  }
+  if (pd != 0 || bd != 0 || cd != 0 || td != 0 || e == init) return;
+  e--;
+  uint32_t lim = e + 1U;
+  uint32_t p = init;
+  uint8_t kind = 0;
+  if (toks[p].kind == BT_IDENT && !(toks[p].flags & BTF_PROP_ACCESS) && b_tok_eq(src, &toks[p], "class", 5U)) {
+    /* `class {` or `class extends <expression> {`, and the body closes the initializer. */
+    uint32_t q = p + 1U;
+    if (q < lim && toks[q].kind == BT_IDENT && !b_tok_eq(src, &toks[q], "extends", 7U)) return; /* named */
+    while (q < lim && !b_is_p(src, &toks[q], '{')) {
+      if (b_is_p(src, &toks[q], '(')) q = find_close(src, toks, lim, q, '(', ')');
+      else if (b_is_p(src, &toks[q], '[')) q = find_close(src, toks, lim, q, '[', ']');
+      if (q < lim) q++;
+    }
+    if (q >= lim || find_close(src, toks, lim, q, '{', '}') != e) return;
+    kind = 2;
+  } else {
+    if (toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "async", 5U) && p + 1U < lim &&
+        !(toks[p + 1U].flags & BTF_HAD_NL) &&
+        (toks[p + 1U].kind == BT_IDENT || b_is_p(src, &toks[p + 1U], '('))) p++;
+    if (toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "function", 8U)) {
+      uint32_t q = p + 1U;
+      if (q < lim && b_is_p(src, &toks[q], '*')) q++;
+      if (q >= lim || !b_is_p(src, &toks[q], '(')) return; /* named */
+      q = find_close(src, toks, lim, q, '(', ')');
+      if (q + 1U >= lim || !b_is_p(src, &toks[q + 1U], '{')) return;
+      if (find_close(src, toks, lim, q + 1U, '{', '}') != e) return;
+      kind = 1;
+    } else {
+      /* An arrow function reaches to the end of the initializer. */
+      uint32_t q;
+      if (b_is_p(src, &toks[p], '(')) q = find_close(src, toks, lim, p, '(', ')');
+      else if (toks[p].kind == BT_IDENT) q = p;
+      else return;
+      if (q + 1U >= lim || !b_tok_eq(src, &toks[q + 1U], "=>", 2U)) return;
+      kind = 1;
+    }
+  }
+  m->decls[di].anon_init_kind = kind;
+  m->decls[di].anon_init_end = toks[e].start + toks[e].len;
+}
+
+/* The text of an identifier token, with its Unicode escapes decoded. */
+static char *b_ident_text(const uint8_t *src, const bnd_tok_t *t) {
+  uint8_t *q = (uint8_t *)malloc((size_t)t->len + 3U);
+  if (!q) return NULL;
+  q[0] = '"';
+  memcpy(q + 1U, src + t->start, t->len);
+  q[t->len + 1U] = '"';
+  bnd_tok_t fake = { 0U, t->len + 2U, BT_STRING, 0U };
+  char *out = unquote_str(q, &fake);
+  free(q);
+  return out;
+}
+
+/* A direct eval outside every function, called at the `(` token `open`. The wrapper of a cjs or iife bundle does not
+ * give its code the `this` and the missing `arguments` of an ES module. Note what the code is seen to read. The code
+ * is known when the first argument is a string literal or a template without substitutions, in any number of
+ * parentheses; its escapes are decoded and it is read as tokens, so a word inside a string of that code does not
+ * count. Code built at run time is not known; reading either word at the top level of an ES module has no use, so
+ * such an eval is let through. */
+static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *toks, uint32_t open, uint32_t te) {
+  m->has_top_direct_eval = true;
+  uint32_t p = open + 1U, wraps = 0;
+  while (p <= te && b_is_p(src, &toks[p], '(')) { p++; wraps++; }
+  if (p > te) return;
+  const bnd_tok_t *lit = &toks[p];
+  if (lit->kind == BT_TEMPLATE) {
+    if (lit->len < 2U || src[lit->start] != '`' || src[lit->start + lit->len - 1U] != '`') return;
+  } else if (lit->kind != BT_STRING) {
+    return;
+  }
+  p++;
+  for (; wraps > 0U; wraps--, p++) {
+    if (p > te || !b_is_p(src, &toks[p], ')')) return;
+  }
+  if (p > te || (!b_is_p(src, &toks[p], ')') && !b_is_p(src, &toks[p], ','))) return;
+  bool reads_this = true, reads_arguments = true; /* when the code cannot be read here */
+  char *code = unquote_str(src, lit);
+  bnd_tok_t *ct = NULL;
+  uint32_t cn = 0;
+  if (code && b_tokenize((const uint8_t *)code, (uint32_t)strlen(code), &ct, &cn)) {
+    bool nested_eval = false;
+    reads_this = reads_arguments = false;
+    for (uint32_t i = 0; i < cn; i++) {
+      if (ct[i].kind != BT_IDENT || (ct[i].flags & BTF_PROP_ACCESS)) continue;
+      char *w = b_ident_text((const uint8_t *)code, &ct[i]);
+      if (!w) { reads_this = reads_arguments = true; break; }
+      if (strcmp(w, "this") == 0) reads_this = true;
+      else if (strcmp(w, "arguments") == 0) reads_arguments = true;
+      else if (strcmp(w, "eval") == 0 || strcmp(w, "Function") == 0) nested_eval = true;
+      free(w);
+    }
+    if (nested_eval) {
+      /* Code that evaluates code again: any mention counts. */
+      uint32_t cl = (uint32_t)strlen(code);
+      if (b_bytes_have((const uint8_t *)code, cl, "this") || b_bytes_have((const uint8_t *)code, cl, "\\")) reads_this = true;
+      if (b_bytes_have((const uint8_t *)code, cl, "arguments") || b_bytes_have((const uint8_t *)code, cl, "\\")) reads_arguments = true;
+    }
+  }
+  free(ct);
+  free(code);
+  if (reads_this) m->top_eval_reads_this = true;
+  if (reads_arguments) m->top_eval_reads_arguments = true;
+}
+
 /* True when the file starts with a `"use strict"` directive. */
 static bool bnd_has_use_strict_directive(const uint8_t *src, const bnd_tok_t *toks, uint32_t n) {
   for (uint32_t i = 0; i < n && toks[i].kind == BT_STRING; i++) {
@@ -3033,6 +3198,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
               toks[tk].flags |= BTF_DECL_NAME;
               char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
               int32_t di = mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[tk].start, toks[tk].len, true);
+              bnd_note_anon_init(m, di, src, toks, tk, se);
               mod_add_export(m, dname, dname, di, -1, NULL, false);
               free(dname);
               expect_name = false;
@@ -3105,7 +3271,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             if (expect_name && toks[tk].kind == BT_IDENT) {
               toks[tk].flags |= BTF_DECL_NAME;
               char *dname = bnd_strndup((const char *)(src + toks[tk].start), toks[tk].len);
-              mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[tk].start, toks[tk].len, false);
+              bnd_note_anon_init(m, mod_add_decl(m, dname, dkind, (uint32_t)st_idx, toks[tk].start, toks[tk].len, false),
+                                 src, toks, tk, se);
               free(dname);
               expect_name = false;
             } else if (b_is_p(src, &toks[tk], ',')) {
@@ -3973,6 +4140,9 @@ static bool cjs_ident_was_escaped(const bnd_mod_t *m, uint32_t start) {
   return lo < m->esc_ident_count && m->esc_ident_starts[lo] == start;
 }
 
+/* The kind that bnd_scan_cjs_export_names gives an identifier written with an escape. */
+#define CJS_TOK_ESCAPED ((uint16_t)0xFFFFU)
+
 static void cjs_names_add_tok(bnd_cjs_names_t *out, const uint8_t *src, const bnd_tok_t *t) {
   if (t->kind == BT_STRING) { cjs_names_add(out, unquote_str(src, t)); return; }
   /* Node's lexer does not read a name written with an escape (`exports.\u0061 = 1`): no static name. */
@@ -4098,6 +4268,13 @@ void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
   bnd_tok_t *toks = NULL;
   uint32_t n = 0;
   if (!b_tokenize(src, m->js_len, &toks, &n)) { out->oom = true; return; }
+  /* Node's lexer reads no word that is written with an escape, as a name or as part of a pattern
+   * (`module.\u0065xports.a = 1`, `{ \u0062: k, a: k }`, `r\u0065quire("./x")`): such a token matches nothing here,
+   * and a pattern stops at it. */
+  for (uint32_t k = 0, x = 0; k < n && x < m->esc_ident_count; k++) {
+    while (x < m->esc_ident_count && m->esc_ident_starts[x] < toks[k].start) x++;
+    if (x < m->esc_ident_count && m->esc_ident_starts[x] == toks[k].start && toks[k].kind == BT_IDENT) toks[k].kind = CJS_TOK_ESCAPED;
+  }
   for (uint32_t k = 0; k < n && !out->oom; k++) {
     if (toks[k].kind != BT_IDENT) continue;
     bool after_dot = k > 0U && (cjs_tok_is(src, toks, n, k - 1U, ".") || cjs_tok_is(src, toks, n, k - 1U, "?."));
@@ -4127,7 +4304,8 @@ void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
     uint32_t e = cjs_exports_ref_end(src, toks, n, k);
     if (e == 0U) {
       /* `module` itself, not `module.exports` */
-      if (cjs_tok_is(src, toks, n, k + 1U, ".") && cjs_tok_kind(toks, n, k + 2U, BT_IDENT)) { k += 2U; continue; }
+      if (cjs_tok_is(src, toks, n, k + 1U, ".") &&
+          (cjs_tok_kind(toks, n, k + 2U, BT_IDENT) || cjs_tok_kind(toks, n, k + 2U, CJS_TOK_ESCAPED))) { k += 2U; continue; }
       if (!out->dynamic_reason) out->dynamic_reason = "it passes module to other code";
       continue;
     }

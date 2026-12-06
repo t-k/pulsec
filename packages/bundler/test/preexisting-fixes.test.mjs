@@ -1061,3 +1061,131 @@ test('a direct eval outside the functions of an ES module does not read the wrap
   await assertSameAsNode(tmp, ['fn.mjs', 'plain.mjs']);
   await assertSameAsNode(tmp, 'src-this.mjs', { formats: ['esm', 'cjs', 'iife'], modes: ['empty'] });
 }));
+
+// ---- Sol review 3 (2026-12-06) ----
+
+test('keepNames: only an initializer that is exactly an anonymous function takes the name', withTmp('pulsec-sol3-kn-', async (tmp) => {
+  const entry = (rest) => `import { f as g, n } from "./d.mjs";\nexport const f = 2;\n${rest}\n`;
+  const cases = {
+    // A regular expression next to a division, a comma inside one, a template with `}` and `,`.
+    regexDivision: ['globalThis.__r = [Number.isNaN(g()), n];', 'export let f = () => /,//2, n = 1;'],
+    regexComma: ['globalThis.__r = [g.name, n, g()];', 'export let f = () => /,/.test(","), n = f.name;'],
+    template: ['globalThis.__r = [g.name, n, g()];', 'export const f = () => `${[1, 2].join(",")},}`, n = f.name;'],
+    // The value of a call, a bound function and a member are no function definitions.
+    iife: ['globalThis.__r = [g, n];', 'export const f = function () { return 42; }(), n = f;'],
+    iifeLast: ['globalThis.__r = [g, n];', 'export const n = 1, f = function () { return 42; }();'],
+    bound: ['globalThis.__r = [g.name, n];', 'export const f = function () {}.bind(null), n = 1;'],
+    classMember: ['globalThis.__r = [typeof g, n];', 'export const f = class { static x = 1; }.x, n = 1;'],
+    // A later initializer replaces the function with one that refuses a new name.
+    replaced: ['globalThis.__r = [g === n];', 'export let f = () => /,/, n = (f = new Proxy(() => 0, { defineProperty() { throw new Error("name trap"); } }));'],
+    // Classes, generators and async functions.
+    classExpr: ['globalThis.__r = [g.name, n];', 'export const f = class {}, n = f.name;'],
+    generator: ['globalThis.__r = [g.name, n];', 'export const f = async function* () {}, n = f.name;'],
+    // Without semicolons.
+    noSemicolon: ['globalThis.__r = [g.name, n, g()];', 'export var f = async () => {}\n, n = f.name\nglobalThis.zz = 1'],
+    nextStatement: ['globalThis.__r = [g.name, n, g()];', 'export const n = 1, f = () => 7\nglobalThis.zz = 1'],
+  };
+  for (const [name, [rest, dep]] of Object.entries(cases)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': entry(rest), 'd.mjs': `${dep}\n` });
+    await assertSameAsNode(dir, 'e.mjs', { bundleOptions: { keepNames: true } });
+  }
+  // Where the end of the function is not certain the name is left alone: the value and the run stay right.
+  const loose = {
+    increment: 'let y = 1\nexport const n = 1, f = () => 7\n++y',
+    called: 'export const n = 1, f = function () { return () => 7 }\n(1)',
+  };
+  for (const [name, dep] of Object.entries(loose)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': entry('globalThis.__r = [typeof g, typeof g(), n];'), 'd.mjs': `${dep}\n` });
+    await assertSameAsNode(dir, 'e.mjs', { bundleOptions: { keepNames: true } });
+  }
+}));
+
+test('an unused export * above a CommonJS module reads no keys through two levels', withTmp('pulsec-sol3-star-', async (tmp) => {
+  const trap = 'globalThis.__ran = (globalThis.__ran || 0) + 1;\nexports.x = 2;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });\n';
+  const cases = {
+    unused: { 'e.mjs': 'import { x } from "./a.mjs";\nglobalThis.__r = [x, globalThis.__ran];\ndelete globalThis.__ran;\n', 'a.mjs': 'export const x = 3;\nexport * from "./b.mjs";\n', 'b.mjs': 'export * from "./d.cjs";\n', 'd.cjs': trap },
+    used: { 'e.mjs': 'import { x, y } from "./a.mjs";\nglobalThis.__r = [x, y];\n', 'a.mjs': 'export const x = 3;\nexport * from "./b.mjs";\n', 'b.mjs': 'export * from "./d.cjs";\n', 'd.cjs': 'exports.x = 2;\nexports.y = 5;\n' },
+    namespace: { 'e.mjs': 'import * as n from "./a.mjs";\nglobalThis.__r = [n.x, n.y];\n', 'a.mjs': 'export const x = 3;\nexport * from "./b.mjs";\n', 'b.mjs': 'export * from "./d.cjs";\n', 'd.cjs': 'exports.x = 2;\nexports.y = 5;\n' },
+    middleUsed: { 'e.mjs': 'import { x } from "./a.mjs";\nimport { y } from "./b.mjs";\nglobalThis.__r = [x, y];\n', 'a.mjs': 'export const x = 3;\nexport * from "./b.mjs";\n', 'b.mjs': 'export * from "./d.cjs";\n', 'd.cjs': 'exports.x = 2;\nexports.y = 5;\n' },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, files);
+    await assertSameAsNode(dir, 'e.mjs');
+  }
+}));
+
+test('CommonJS syntax written with an escape is read as Node reads it', withTmp('pulsec-sol3-esc-', async (tmp) => {
+  const cases = {
+    moduleExportsEscaped: ['module.\\u0065xports.a = 1;\n', 42],
+    moduleEscaped: ['m\\u006fdule.exports.a = 1;\n', 42],
+    // Node stops at the escaped key or value and keeps the names before it.
+    keyBefore: ['const k = 1;\nmodule.exports = { \\u0062: k, a: k };\n', 42],
+    valueEscaped: ['const k = 1;\nmodule.exports = { a: \\u006b };\n', 42],
+    keyAfter: ['const k = 1;\nmodule.exports = { a: k, \\u0062: k };\n', undefined],
+    definePropertyEscaped: ['Object.d\\u0065fineProperty(exports, "a", { enumerable: true, value: 1 });\n', 42],
+    plain: ['exports.a = 1;\n', undefined],
+  };
+  for (const [name, [cjs, expected]] of Object.entries(cases)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': 'export * from "./a.mjs";\nexport * from "./d.cjs";\n', 'a.mjs': 'export const a = 42;\n', 'd.cjs': cjs });
+    assert.equal((await import(path.join(dir, 'e.mjs'))).a, expected, `${name}: node`);
+    const file = path.join(dir, 'out.mjs');
+    fs.writeFileSync(file, bundle({ entry: path.join(dir, 'e.mjs'), format: 'esm' }).code);
+    assert.equal((await import(file)).a, expected, `${name}: esm`);
+  }
+}));
+
+test('the code of a direct eval is read through parentheses, a trailing comma and escapes', withTmp('pulsec-sol3-eval-', async (tmp) => {
+  const reads = (source, format) => {
+    writeFiles(tmp, { 'e.mjs': `export {};\n${source}\n` });
+    try { bundle({ entry: path.join(tmp, 'e.mjs'), format }); return null; } catch (err) { return String(err.message); }
+  };
+  for (const source of ['globalThis.__r = eval(("this"));', 'globalThis.__r = eval("this",);', 'globalThis.__r = eval("\\x74his");',
+    'globalThis.__r = eval("th\\u0069s");', 'globalThis.__r = eval("this", 1);', 'globalThis.__r = eval("eval(\'this\')");']) {
+    assert.match(reads(source, 'iife') ?? '', /the code reads `this`/, source);
+    assert.equal(reads(source, 'cjs'), null, source);
+    assert.equal(reads(source, 'esm'), null, source);
+  }
+  for (const source of ['globalThis.__r = eval("typeof arg\\u0075ments");', 'globalThis.__r = eval((`typeof arguments`));']) {
+    assert.match(reads(source, 'cjs') ?? '', /the code reads `arguments`/, source);
+    assert.equal(reads(source, 'iife'), null, source);
+  }
+  // A word inside a string of the code, or as a property name, is no read.
+  writeFiles(tmp, {
+    'string.mjs': 'export {};\nglobalThis.__r = [eval("\'this\'"), eval("\'arguments\'.length"), eval("({ a: 1 }).a")];\n',
+    'member.mjs': 'export {};\nconst o = { this: 1, arguments: 2 };\nglobalThis.__r = [eval("o.this + o.arguments")];\n',
+  });
+  await assertSameAsNode(tmp, ['string.mjs', 'member.mjs']);
+  // A module loaded with import() runs in a function unless the bundle is split: the message says so.
+  writeFiles(tmp, { 'lazy.mjs': 'globalThis.__r = import("./lazy-dep.mjs").then((m) => [m.t]);\n', 'lazy-dep.mjs': 'export const t = eval("typeof arguments");\n' });
+  assert.throws(() => bundle({ entry: path.join(tmp, 'lazy.mjs'), format: 'esm' }), /loaded with import\(\) runs in a function unless the bundle is split.*esm format with splitting/);
+}));
+
+test('a line break after a function body does not end a statement that goes on', withTmp('pulsec-rw-stmt-', async (tmp) => {
+  // Found by bundling Effect: `cond ? (f) => { ... } <newline> : other` was cut after the `}`.
+  writeFiles(tmp, {
+    'ternary.mjs': 'const c = typeof globalThis.nope === "function"\n  ? (f) => {\n    return 1\n  }\n  : (f) => {\n    return 2\n  }\nglobalThis.__r = [c()]\n',
+    'ternary-fn.mjs': 'var c = true\nconst s = c ? function (f) { return 1 }\n  : 2\nexport const t = c ? () => { return 3 }\n  : 4\nglobalThis.__r = [s(), t()]\n',
+    'member.mjs': 'const b = function () { return this.v }\n  .bind({ v: 5 })\nconst l = [1, 2].map((x) => { return x * 2 })\n  .length\nglobalThis.__r = [b(), l]\n',
+    'operators.mjs': 'const f = function () { return 1 }\n  || 2\nconst g = null\n  ?? function () { return 3 }\nconst list = [function () {}\n  , 7]\nglobalThis.__r = [f(), g(), list[1]]\n',
+    // A new statement after the body still starts one.
+    'next.mjs': 'const f = function () { return 1 }\nconst g = () => { return 2 }\nlet n = 0\nfunction h() { n++ }\nh()\nglobalThis.__r = [f(), g(), n]\n',
+  });
+  await assertSameAsNode(tmp, ['ternary.mjs', 'ternary-fn.mjs', 'member.mjs', 'operators.mjs', 'next.mjs']);
+  // After the body of a function expression or class, a line that starts with `(`, `[`, `+` or a template goes on
+  // with the expression. After the body of an arrow function it starts a statement.
+  writeFiles(tmp, {
+    'called.mjs': 'const f = function () { return () => 7 }\n(1)\nexport const g = function () { return () => 8 }\n(1)\nglobalThis.__r = [typeof f, f(), g()]\n',
+    'indexed.mjs': 'const f = function () { return [5, 6] }\n[0]\nconst C = class { static v = 1 }\n["v"]\nglobalThis.__r = [typeof f, C]\n',
+    'tagged.mjs': 'const f = function (s) { return s[0] }\n`x`\nconst p = function () {}\n+ 1\nglobalThis.__r = [f, typeof p]\n',
+    'arrow.mjs': 'let q = 0\nconst m = () => { q++ }\n(() => { q += 10 })()\nglobalThis.__r = [typeof m, q]\n',
+  });
+  await assertSameAsNode(tmp, ['called.mjs', 'indexed.mjs', 'tagged.mjs', 'arrow.mjs']);
+}));

@@ -6758,8 +6758,9 @@ static inline bool bnd_chunk_needs_cjs_snap(const bnd_graph_t *g, int32_t ci, ui
 }
 
 static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to_chunk, const uint8_t *lazy_mods) {
-  /* ns_read[t]: the namespace object of module t may be built (a namespace import, `import()`, `require()`, or an
-   * `export *` of t in another module). */
+  /* ns_read[t]: the names that module t gets through its own `export *` may be read. Starts with the modules whose
+   * namespace object may be built (a namespace import, `import()`, `require()`) and those that take a name through
+   * a star; an `export *` of t in such a module then passes it on to t. */
   uint8_t *ns_read = (uint8_t *)calloc(g->mod_count ? g->mod_count : 1U, 1U);
   if (!ns_read) return false;
   for (uint32_t i = 0; i < g->mod_count; i++) {
@@ -6767,12 +6768,34 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
     for (uint32_t r = 0; r < pm->req_count; r++) {
       const bnd_req_t *rq = &pm->reqs[r];
       if (rq->target_mod < 0) continue;
-      if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->kind == BND_REQ_REQUIRE || rq->is_star_reexport) ns_read[rq->target_mod] = 1U;
+      if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->kind == BND_REQ_REQUIRE) ns_read[rq->target_mod] = 1U;
     }
     for (uint32_t ii = 0; ii < pm->import_count; ii++) {
       const bnd_import_binding_t *ib = &pm->imports[ii];
       if (!ib->is_namespace || ib->req_idx >= pm->req_count) continue;
       if (pm->reqs[ib->req_idx].target_mod >= 0) ns_read[pm->reqs[ib->req_idx].target_mod] = 1U;
+    }
+  }
+  for (uint32_t i = 0; i < g->mod_count; i++) {
+    const bnd_mod_t *cm = &g->mods[i];
+    if (cm->is_cjs || !cm->any_live) continue;
+    if ((g->opts->flags & TMT_BND_OPT_SPLITTING) != 0) ns_read[i] = 1U;
+    for (uint32_t d = 0; !ns_read[i] && d < cm->decl_count; d++) {
+      if (cm->decls[d].is_star_synth || cm->decls[d].from_ns_prop) ns_read[i] = 1U;
+    }
+    for (uint32_t e = 0; !ns_read[i] && e < cm->export_count; e++) {
+      if (cm->exports[e].is_star_synth) ns_read[i] = 1U;
+    }
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (uint32_t i = 0; i < g->mod_count; i++) {
+      const bnd_mod_t *pm = &g->mods[i];
+      if (!ns_read[i] || pm->is_cjs) continue;
+      for (uint32_t r = 0; r < pm->req_count; r++) {
+        const bnd_req_t *rq = &pm->reqs[r];
+        if (rq->is_star_reexport && rq->target_mod >= 0 && !ns_read[rq->target_mod]) { ns_read[rq->target_mod] = 1U; changed = true; }
+      }
     }
   }
   for (uint32_t i = 0; i < g->mod_count; i++) {
@@ -6813,13 +6836,7 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
      * the namespace of this module may be read. When every name is hidden by an export of this module and nothing
      * reads the namespace, the CommonJS module is only evaluated. */
     if (cm->any_live) {
-      bool star_used = ns_read[i] != 0U || (g->opts->flags & TMT_BND_OPT_SPLITTING) != 0;
-      for (uint32_t d = 0; !star_used && d < cm->decl_count; d++) {
-        if (cm->decls[d].is_star_synth || cm->decls[d].from_ns_prop) star_used = true;
-      }
-      for (uint32_t e = 0; !star_used && e < cm->export_count; e++) {
-        if (cm->exports[e].is_star_synth) star_used = true;
-      }
+      bool star_used = ns_read[i] != 0U;
       for (uint32_t r = 0; star_used && r < cm->req_count; r++) {
         const bnd_req_t *rq = &cm->reqs[r];
         if (rq->is_star_reexport && rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs) g->mods[rq->target_mod].cjs_names_live = true;
@@ -7206,41 +7223,6 @@ static bool bnd_kn_class_has_static_name(const uint8_t *js, uint32_t lbrace, uin
 }
 
 /* `Object.defineProperty(<target>, "name", { value: "<name>", configurable: true });` */
-/* The first `,` outside brackets from `p` (the end of a declarator's initializer), or `end`. */
-static uint32_t bnd_kn_init_comma(const uint8_t *js, uint32_t p, uint32_t end) {
-  while (p < end) {
-    uint8_t c = js[p];
-    if (c == ',') return p;
-    if (c == '"' || c == '\'' || c == '`') {
-      p++;
-      while (p < end && js[p] != c) { if (js[p] == '\\') p++; p++; }
-      p++;
-      continue;
-    }
-    if (c == '(' || c == '[' || c == '{') { p = bnd_kn_skip_group(js, p, end); continue; }
-    if (c == ')' || c == ']' || c == '}') return end;
-    if (c == '/' && p + 1U < end && (js[p + 1U] == '/' || js[p + 1U] == '*')) { p = bnd_kn_skip_ws(js, p, end); continue; }
-    p++;
-  }
-  return end;
-}
-
-/* For a declarator that is not the last of its statement: the `,` that ends its initializer (which starts at
- * `init`), or `end` if it cannot be placed for certain. `next_name` is where the next name of the statement is
- * declared. Only white space, comments and the opening of a pattern (`[`, `{`, an elision) may stand between that
- * comma and the next name: a comma found inside a literal by mistake is followed by the end of that literal. */
-static uint32_t bnd_kn_declarator_end(const uint8_t *js, uint32_t init, uint32_t next_name, uint32_t end) {
-  uint32_t comma = bnd_kn_init_comma(js, init, end);
-  if (comma >= next_name) return end;
-  uint32_t p = comma + 1U;
-  for (;;) {
-    p = bnd_kn_skip_ws(js, p, next_name);
-    if (p >= next_name) return p == next_name ? comma : end;
-    if (js[p] != '[' && js[p] != '{' && js[p] != ',') return end;
-    p++;
-  }
-}
-
 static void bnd_kn_append_name_arg(tmt_min_buf_t *b, const char *name) {
   buf_cstr(b, ", \"name\", { value: ");
   bnd_json_append_escaped(b, (const uint8_t *)name, strlen(name));
@@ -7497,45 +7479,25 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     } else if (dc->name_start != UINT32_MAX) {
       /* `const/let/var name = <anonymous function or class>` */
       uint32_t q = bnd_kn_skip_ws(m->js, dc->name_start + dc->name_len, st_end);
-      if (q < st_end && m->js[q] == '=' && !(q + 1U < st_end && (m->js[q + 1U] == '=' || m->js[q + 1U] == '>'))) {
+      if (dc->anon_init_kind != 0 && dc->anon_init_end > q && dc->anon_init_end <= st_end && q < st_end && m->js[q] == '=') {
         anon = bnd_kn_anon_fn_at(m->js, q + 1U, st_end, &lbrace);
+        if (anon != (int)dc->anon_init_kind) anon = 0;
         init_eq = q;
       }
     }
-    /* A later declarator of the same statement runs before the statement ends and may read the name, freeze the
-     * function or assign the binding: the name is then set where the function is created. */
-    uint32_t next_name = UINT32_MAX;
     if (anon == 1 && init_eq != UINT32_MAX) {
-      for (uint32_t o = 0; o < m->decl_count; o++) {
-        const bnd_decl_t *od = &m->decls[o];
-        if (od->stmt_idx == dc->stmt_idx && od->name_start != UINT32_MAX && od->name_start > dc->name_start &&
-            od->name_start < next_name) next_name = od->name_start;
-      }
-    }
-    if (anon == 1 && next_name != UINT32_MAX) {
-      uint32_t comma = next_name < st_end ? bnd_kn_declarator_end(m->js, init_eq + 1U, next_name, st_end) : st_end;
+      /* `f = () => 0` -> `f = Object.defineProperty(() => 0, "name", { ... })`: the name is set where the function
+       * is created, before a later declarator of the statement reads it, freezes the function or assigns the
+       * binding. */
       tmt_min_buf_t fix;
       tmt_min_buf_init(&fix);
-      if (comma < st_end) {
-        /* `f = () => 0, g = ...` -> `f = Object.defineProperty(() => 0, "name", { ... }), g = ...` */
-        bnd_kn_append_name_arg(&fix, orig);
-        char *tail = fix.oom ? NULL : bnd_strndup((const char *)fix.data, fix.len);
-        tmt_min_buf_free(&fix);
-        if (!tail) { m->emit_failed = true; break; }
-        temp_strs[tcount++] = tail;
-        patches[pcount++] = (patch_t){ init_eq, init_eq + 1U, "= Object.defineProperty(", false, 0 };
-        patches[pcount++] = (patch_t){ comma, comma, tail, false, 0 };
-      } else {
-        /* The end of the initializer is not certain: set the name after the statement, and only if the binding
-         * still holds a function that takes it. */
-        buf_cstr(&kn_after[dc->stmt_idx], "typeof ");
-        buf_cstr(&kn_after[dc->stmt_idx], dc->canonical_name);
-        buf_cstr(&kn_after[dc->stmt_idx], " === \"function\" && Reflect.defineProperty(");
-        buf_cstr(&kn_after[dc->stmt_idx], dc->canonical_name);
-        bnd_kn_append_name_arg(&kn_after[dc->stmt_idx], orig);
-        tmt_min_buf_push(&kn_after[dc->stmt_idx], ';');
-        tmt_min_buf_free(&fix);
-      }
+      bnd_kn_append_name_arg(&fix, orig);
+      char *tail = fix.oom ? NULL : bnd_strndup((const char *)fix.data, fix.len);
+      tmt_min_buf_free(&fix);
+      if (!tail) { m->emit_failed = true; break; }
+      temp_strs[tcount++] = tail;
+      patches[pcount++] = (patch_t){ init_eq, init_eq + 1U, "= Object.defineProperty(", false, 0 };
+      patches[pcount++] = (patch_t){ dc->anon_init_end, dc->anon_init_end, tail, false, 0 };
     } else if (anon == 1) {
       bnd_kn_append_fix(&kn_after[dc->stmt_idx], dc->canonical_name, orig);
     } else if (anon == 2 && !bnd_kn_class_has_static_name(m->js, lbrace, st_end)) {
@@ -10769,14 +10731,14 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     const bnd_chunk_plan_t *pc = &cplans[ci];
     const bool iife_fn = opts->format == TMT_BND_FMT_IIFE && bnd_chunk_may_use_top_this(&g, pc);
     const bnd_mod_t *ev = NULL, *th = NULL;
-    bool reads_arguments = false;
+    bool reads_arguments = false, ev_lazy = false;
     for (uint32_t i = 0; i < pc->mod_count && !ev; i++) {
       const bnd_mod_t *m = &g.mods[pc->mods[i]];
       if (m->is_cjs || !m->any_live || !m->has_top_direct_eval || !bnd_mod_is_known_esm(m)) continue;
       const bool lazy_fn = !splitting && lazy_mods && lazy_mods[pc->mods[i]];
       const bool in_fn = lazy_fn || iife_fn || opts->format == TMT_BND_FMT_CJS;
       const bool in_arrow = !in_fn && opts->format == TMT_BND_FMT_IIFE;
-      if (in_fn && m->top_eval_reads_arguments) { ev = m; reads_arguments = true; }
+      if (in_fn && m->top_eval_reads_arguments) { ev = m; reads_arguments = true; ev_lazy = lazy_fn; }
       else if (in_arrow && m->top_eval_reads_this) ev = m;
     }
     if (!ev) continue;
@@ -10792,6 +10754,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                "then runs ES module code in a function called without a receiver, whose `arguments` the eval would see "
                "(an ES module has none); use an indirect eval, or the esm format",
                ev->path ? ev->path : "<unknown>", th->path ? th->path : "<unknown>");
+    else if (reads_arguments && ev_lazy) snprintf(err, sizeof(err),
+               "Module '%.500s' calls eval() directly outside its functions, and the code reads `arguments`: a module "
+               "loaded with import() runs in a function unless the bundle is split, and the eval would see the `arguments` "
+               "of that function (an ES module has none); use an indirect eval, or the esm format with splitting",
+               ev->path ? ev->path : "<unknown>");
     else if (reads_arguments) snprintf(err, sizeof(err),
                "Module '%.500s' calls eval() directly outside its functions, and the code reads `arguments`: here the "
                "bundle runs ES module code in a function, whose `arguments` the eval would see (an ES module has none); "

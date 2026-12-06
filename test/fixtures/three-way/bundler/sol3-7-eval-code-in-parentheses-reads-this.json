@@ -1,0 +1,40 @@
+{
+  "suite": "bundler",
+  "name": "sol3-7-eval-code-in-parentheses-reads-this",
+  "description": "eval((\"this\")) reads `this` as eval(\"this\") does: the iife build fails with the agreed diagnostic.",
+  "origin": "Sol review 3 #7",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ac8b689+)",
+  "files": {
+    "entry.mjs": "export {};\nglobalThis.__fz = [eval((\"this\")) === undefined, eval(\"'this'\")];\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

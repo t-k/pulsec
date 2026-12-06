@@ -216,6 +216,9 @@ typedef struct {
   uint32_t stmt_idx;       /* owning top-level statement index */
   uint32_t name_start;     /* byte offset of declaration name in `js` (or UINT32_MAX) */
   uint32_t name_len;
+  uint32_t anon_init_end;  /* keepNames: `name = <anonymous function or class>` and nothing else: byte end of that
+                            * definition in `js`; 0 when the initializer is anything else */
+  uint8_t anon_init_kind;  /* 1 = function or arrow function, 2 = class */
   char *canonical_name;    /* final scope-hoisted name (assigned in Stage 5) */
   bool is_exported;
   bool is_shorthand;       /* shorthand object destructuring binding `{ a }` -> `{ a: a$1 }` */

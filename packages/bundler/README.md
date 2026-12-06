@@ -80,7 +80,8 @@ An ES module that imports a CommonJS module sees it the way esbuild and webpack 
 
 In an ES module, a direct `eval` outside every function sees no `arguments`, and its `this` is `undefined`. A script has no such place. ES module code of a `cjs` bundle, and of a module loaded with `import()` in a bundle without `splitting`, runs in a function, where the eval would see the function's `arguments`. An `iife` runs it in an arrow function, where the eval would see the `this` of the script.
 
-- The build fails when the eval is given a string literal that names what its place gets wrong: `eval("typeof arguments")` in a function, `eval("this")` in an arrow function.
+- The build fails when the eval is given a string literal whose code names what its place gets wrong: `eval("typeof arguments")` in a function, `eval("this")` in an arrow function. The literal may stand in parentheses and use escapes; a word inside a string of that code (`eval("'this'")`) does not count. The message names the module, not the position of the call.
+- An `iife` uses a function instead of an arrow function when a module of the bundle may read `this` outside its functions. `eval("this")` then builds, and `eval("typeof arguments")` fails.
 - Code built at run time (`eval(code)`) is not checked. If it reads `this` or `arguments` there, the result differs from the ES module.
 - A direct `eval` inside a function is not affected.
 

@@ -1,0 +1,44 @@
+{
+  "suite": "bundler",
+  "name": "sol3-2-keepnames-immediately-called-function",
+  "description": "keepNames: the value of `function () {}()` is no function and takes no name.",
+  "origin": "Sol review 3 #2",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate ac8b689+)",
+  "files": {
+    "entry.mjs": "import { f as g, n } from \"./d.mjs\";\nexport const f = 2;\nglobalThis.__fz = [g, n];\n",
+    "d.mjs": "export const f = function () { return 42; }(), n = f;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "keepNames": true
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    }
+  ]
+}

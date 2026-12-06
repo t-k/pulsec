@@ -143,11 +143,11 @@ export function compareComponents(oracle, obs) {
   if (isPlainValue(oracle.value)) {
     for (const k of Object.keys(oracle.value)) {
       const a = stableStringify(oracle.value[k]);
-      const b = isPlainValue(obs.value) ? stableStringify(obs.value[k]) : undefined;
+      const b = isPlainValue(obs.value) && Object.hasOwn(obs.value, k) ? stableStringify(obs.value[k]) : undefined;
       out[`value.${k}`] = a === b ? null : `value.${k} ${trim(b ?? '(missing)')} != ${trim(a)}`;
     }
     if (isPlainValue(obs.value)) {
-      for (const k of Object.keys(obs.value)) if (!(k in oracle.value)) out[`value.${k}`] = `value.${k} unexpected`;
+      for (const k of Object.keys(obs.value)) if (!Object.hasOwn(oracle.value, k)) out[`value.${k}`] = `value.${k} unexpected`;
     }
   } else {
     const a = stableStringify(oracle.value);

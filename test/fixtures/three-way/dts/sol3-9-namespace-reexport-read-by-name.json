@@ -1,0 +1,16 @@
+{
+  "suite": "dts",
+  "name": "sol3-9-namespace-reexport-read-by-name",
+  "description": "A namespace re-export is read by name from another module, and through `export *`.",
+  "origin": "Sol review 3 #9",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ac8b689+)",
+  "files": {
+    "a.ts": "export const x = 1;\nexport interface T { v: 2 }\n",
+    "b.ts": "export * as inner from \"./a\";\n",
+    "c.ts": "import { inner } from \"./b\";\nexport declare const y: typeof inner.x;\nexport declare const t: inner.T;\n",
+    "index.ts": "export * from \"./b\";\nexport { y, t } from \"./c\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "import { inner, y, t } from \"__MOD__\";\nconst a: 1 = inner.x;\nconst b: 1 = y;\nconst c: 2 = t.v;\nexport { a, b, c };\n"
+}

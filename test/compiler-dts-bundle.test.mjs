@@ -597,6 +597,26 @@ test('a namespace re-export may have a string name', () => {
   }
 });
 
+test('a namespace re-export may be named with a reserved word, hold comments, and nest', () => {
+  const a = 'export const x = 1;\nexport interface T { v: 2 }\n';
+  checkBundleCases({
+    reservedString: { files: { 'a.ts': a, 'index.ts': 'export * as "class" from "./a";\n' }, consumer: 'import { class as M } from "./bundle"; const x: 1 = M.x;' },
+    reservedWord: { files: { 'a.ts': a, 'index.ts': 'export * as function from "./a";\n' }, consumer: 'import { function as M } from "./bundle"; const x: 1 = M.x;' },
+    comments: { files: { 'a.ts': a, 'index.ts': 'export /*one*/ *as/*two*/"x-y"/*three*/from "./a";\n' }, consumer: 'import { "x-y" as mod } from "./bundle"; const x: 1 = mod.x;' },
+    commentsStar: { files: { 'a.ts': a, 'index.ts': 'export /*one*/ * /*two*/ from /*three*/ "./a"; // four\n' }, consumer: 'import { x } from "./bundle"; const y: 1 = x;' },
+    commentsNamed: { files: { 'a.ts': a, 'index.ts': 'export /*one*/ { x /*two*/ as z } /*three*/ from "./a";\n' }, consumer: 'import { z } from "./bundle"; const y: 1 = z;' },
+    nested: { files: { 'a.ts': a, 'b.ts': 'export * as inner from "./a";\n', 'index.ts': 'export * as outer from "./b";\n' },
+      consumer: 'import { outer } from "./bundle"; const x: 1 = outer.inner.x; declare const t: outer.inner.T; const v: 2 = t.v;' },
+    nestedTwice: { files: { 'a.ts': a, 'b.ts': 'export * as inner from "./a";\n', 'c.ts': 'export * as mid from "./b";\n', 'index.ts': 'export * as outer from "./c";\n' },
+      consumer: 'import { outer } from "./bundle"; const x: 1 = outer.mid.inner.x;' },
+    readByName: { files: { 'a.ts': a, 'b.ts': 'export * as inner from "./a";\n', 'c.ts': 'import { inner } from "./b";\nexport declare const y: typeof inner.x;\nexport declare const t: inner.T;\n',
+      'index.ts': 'export * from "./b";\nexport { y, t } from "./c";\n' },
+      consumer: 'import { inner, y, t } from "./bundle"; const p: 1 = inner.x; const q: 1 = y; const r: 2 = t.v;' },
+    namedFromNamespace: { files: { 'a.ts': a, 'b.ts': 'export * as inner from "./a";\n', 'index.ts': 'export { inner as renamed } from "./b";\n' },
+      consumer: 'import { renamed } from "./bundle"; const x: 1 = renamed.x;' },
+  });
+});
+
 test('a module-local type never captures another module\'s reference to a global', () => {
   checkBundleCases({
     interface: {

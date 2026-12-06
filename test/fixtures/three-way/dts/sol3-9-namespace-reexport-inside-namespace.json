@@ -1,0 +1,15 @@
+{
+  "suite": "dts",
+  "name": "sol3-9-namespace-reexport-inside-namespace",
+  "description": "A namespace re-export of a module that is itself re-exported as a namespace is a member of that namespace.",
+  "origin": "Sol review 3 #9",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate ac8b689+)",
+  "files": {
+    "a.ts": "export const x = 1;\n",
+    "b.ts": "export * as inner from \"./a\";\n",
+    "index.ts": "export * as outer from \"./b\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "import { outer } from \"__MOD__\";\nconst x: 1 = outer.inner.x;\nexport { x };\n"
+}
