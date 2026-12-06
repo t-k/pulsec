@@ -660,6 +660,46 @@ test('a class field spelled like a keyword ends at a line break and declares not
   assert.ok(!code.includes('longArg') && code.includes('typeof\n'), code);
 });
 
+test('a class field keeps its boundary before a generator or computed method', async () => {
+  for (const field of ['typeof', 'in', 'instanceof', 'x', '#private', '"s"', '0', '[k]']) {
+    for (const modifier of ['', 'static ']) {
+      for (const head of ['class A', 'const A = class']) {
+        for (const [method, call] of [
+          ['*g() { yield 1 }', 'A.prototype.g().next().value'],
+          ['[k]() { return 2 }', 'A.prototype[k]()'],
+          ['*[k]() { yield 3 }', 'A.prototype[k]().next().value'],
+          ['["m"]() { return 2 }', 'A.prototype.m()'],
+          ['async *g() { yield 4 }', '(await A.prototype.g().next()).value'],
+        ]) {
+          const probe = field === '#private' ? 'static has(o) { return #private in o }' : '';
+          const brand = field === '#private' ? ', A.has(a), A.has(A)' : '';
+          await sameAsyncResult(`async function run() {
+            const k = "key";
+            ${head} { ${modifier}${field}\n${method} ${probe} };
+            const a = new A();
+            return [Object.keys(a), Object.keys(A), ${call}${brand}];
+          } return run();`);
+        }
+      }
+    }
+  }
+});
+
+test('line breaks preserve contextual class field names and method modifiers', () => {
+  for (const field of ['get', 'set', 'async']) {
+    sameResult(`class A { ${field}\n*g() { yield 1 } } const a = new A(); return [Object.keys(a), [...a.g()]];`);
+  }
+  sameResult('class A { async\n["m"]() { return 2 } } const a = new A(); return [Object.keys(a), a.m()];');
+  sameResult('class A { get\n["m"]() { return 2 } set\n["m"](v) { this.x = v } } const a = new A(); a.m = 3; return [Object.keys(a), a.m, a.x];');
+  sameResult('class A { static\n*g() { yield 1 } static\n["m"]() { return 2 } } return [Object.keys(new A()), [...A.g()], A.m()];');
+  sameResult('class A { static static\n*g() { yield 1 } } return [Object.keys(A), [...new A().g()]];');
+});
+
+test('multiplication and indexing across a line break still continue an expression', () => {
+  sameResult('class A { x = 2\n*3; y = [4]\n[0] } const a = new A(); return [a.x, a.y];');
+  assert.equal(sameResult('return [2\n*3, [4]\n[0]];'), 'return[2*3,[4][0]];');
+});
+
 test('a name after a comma in a template substitution inside an object or class is not a member name', () => {
   const subs = [
     '${0, helper(() => x)}', '${`${0, helper(() => x)}`, x}', '${`${`${0, helper(x)}`}`}', '${0, helper(1) + 0}',

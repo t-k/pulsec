@@ -4029,6 +4029,12 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
         } else if (toks[i].kind == MT_PUNCT && toks[i].len == 2U &&
                    ((first_ch == '+' && emit_ptr[1] == '+') || (first_ch == '-' && emit_ptr[1] == '-'))) {
           must_nl = true;
+        } else if (brace_depth > 0 && prev_tok_idx != UINT32_MAX &&
+                   (is_punct_ch(src, &toks[i], '*') || is_punct_ch(src, &toks[i], '[')) &&
+                   (toks[prev_tok_idx].kind == MT_IDENT || toks[prev_tok_idx].kind == MT_STRING ||
+                    toks[prev_tok_idx].kind == MT_NUMBER || is_punct_ch(src, &toks[prev_tok_idx], ']'))) {
+          /* An uninitialized class field can end here. Keeping the source newline also preserves a modifier or a continued expression. */
+          must_nl = true;
         } else if (prev_was_expr_end &&
                    (cur_kind == MT_IDENT || toks[i].kind == MT_IDENT || cur_kind == MT_NUMBER || cur_kind == MT_STRING ||
                     cur_kind == MT_REGEX || cur_kind == MT_TEMPLATE ||
