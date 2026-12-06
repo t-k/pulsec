@@ -8,7 +8,9 @@
  *   module    a strict script that leaves its result in globalThis.R_ (fuzz3 MODE=module)
  */
 import vm from 'node:vm';
+import fs from 'node:fs';
 import { canon, classify, stableStringify } from './judge.mjs';
+import { makeTempDir, runJobs } from './exec.mjs';
 
 const SCRIPT_TIMEOUT_MS = 300;
 const ASYNC_TIMEOUT_MS = 300;
@@ -19,6 +21,7 @@ function wrap(kind, code) {
   return code;
 }
 
+/** In-process run (tests only; the suite runs programs in child processes). */
 export async function runProgram(kind, code) {
   let script;
   try {
@@ -55,27 +58,60 @@ function leaksSource(obs) {
   return obs.phase === 'ok' && /function[ (*]|=>|class [A-Za-z{]/.test(stableStringify(obs.value) ?? '');
 }
 
-/**
- * @param {{ name: string, kind: 'script'|'body'|'module', code: string, options?: object }} tc
- */
-export async function checkMinifierCase3(tc, engines) {
-  const oracle = await runProgram(tc.kind, tc.code);
-  const oracleValid = (oracle.phase === 'ok' || oracle.phase === 'run') && !leaksSource(oracle);
-  const rec = { name: tc.name, origin: tc.origin, kind: tc.kind, code: tc.code, options: tc.options, oracle, oracleValid };
-  for (const [label, engine] of [['base', engines.base], ['cand', engines.cand]]) {
-    if (!engine) continue;
-    if (!oracleValid) { rec[label] = { outcome: 'match' }; continue; }
-    let out;
-    try {
-      out = engine.minify(tc.code, tc.options ?? { module: tc.kind === 'module' }).code;
-    } catch (err) {
-      rec[label] = { outcome: 'mismatch', diff: `minify threw: ${String(err?.message ?? err).split('\n')[0]}` };
-      continue;
-    }
-    const obs = await runProgram(tc.kind, out);
-    const ok = same(oracle, obs);
-    rec[label] = { outcome: ok ? 'match' : 'mismatch', diff: ok ? null : `${JSON.stringify(obs)} != ${JSON.stringify(oracle)}`, output: ok ? undefined : out };
+function minifyWith(engine, tc) {
+  try {
+    return { code: engine.minify(tc.code, tc.options ?? { module: tc.kind === 'module' }).code };
+  } catch (err) {
+    return { error: `minify threw: ${String(err?.message ?? err).split('\n')[0]}` };
   }
-  rec.verdict = classify({ oracleValid, base: rec.base ? rec.base.outcome : null, cand: rec.cand.outcome });
-  return rec;
+}
+
+/**
+ * Programs run in child processes (a program can crash Node itself; see the nightly notes), in batches.
+ * @param {Array<{ name: string, kind: 'script'|'body'|'module', code: string, options?: object }>} items
+ */
+export async function checkMinifierItems(items, engines, { batch = 300 } = {}) {
+  const dir = makeTempDir('pulsec-3way-min-');
+  const out = [];
+  try {
+    for (let i = 0; i < items.length; i += batch) {
+      const slice = items.slice(i, i + batch);
+      const jobs = [];
+      const outputs = slice.map((tc, k) => {
+        jobs.push({ id: `o:${k}`, kind: 'program', programKind: tc.kind, code: tc.code });
+        const o = {};
+        for (const [label, engine] of [['base', engines.base], ['cand', engines.cand]]) {
+          if (!engine) continue;
+          o[label] = minifyWith(engine, tc);
+          if (o[label].code != null) jobs.push({ id: `${label}:${k}`, kind: 'program', programKind: tc.kind, code: o[label].code });
+        }
+        return o;
+      });
+      const results = await runJobs(jobs, { workDir: dir, timeoutMs: 60000 });
+      slice.forEach((tc, k) => {
+        const oracle = results.get(`o:${k}`);
+        const oracleValid = (oracle.phase === 'ok' || oracle.phase === 'run') && !leaksSource(oracle);
+        const rec = { name: tc.name, origin: tc.origin, kind: tc.kind, code: tc.code, options: tc.options, transform: tc.transform, oracle, oracleValid };
+        for (const label of ['base', 'cand']) {
+          const o = outputs[k][label];
+          if (!o) continue;
+          if (!oracleValid) { rec[label] = { outcome: 'match' }; continue; }
+          if (o.error) { rec[label] = { outcome: 'mismatch', diff: o.error }; continue; }
+          const obs = results.get(`${label}:${k}`);
+          const ok = same(oracle, obs);
+          rec[label] = { outcome: ok ? 'match' : 'mismatch', diff: ok ? null : `${JSON.stringify(obs)} != ${JSON.stringify(oracle)}`, output: ok ? undefined : o.code };
+        }
+        rec.verdict = classify({ oracleValid, base: rec.base ? rec.base.outcome : null, cand: rec.cand.outcome });
+        out.push(rec);
+      });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return out;
+}
+
+/** One case (used by the tests and shrinking). */
+export async function checkMinifierCase3(tc, engines) {
+  return (await checkMinifierItems([tc], engines))[0];
 }

@@ -204,7 +204,9 @@ export function generateBundlerCase3(seed, features) {
       const legacy = generateLegacyCase(seed);
       for (const [rel, content] of Object.entries(legacy.files)) {
         if (rel === 'package.json') continue;
-        files[rel] = content;
+        // The legacy graph's ASI trap (`const x = 1\n(function () {...})()`) throws when the module loads, which
+        // hides every other probe of the case: keep it in one case of three.
+        files[rel] = seed % 3 === 0 ? content : content.replace(/^(const noSemi_\d+ = \d+)$/gm, '$1;');
       }
       imports.push('import { run as legacyRun } from "./src/entry.mjs";');
       outs.push('legacy: await legacyRun()');
@@ -246,9 +248,12 @@ export function generateBundlerCase3(seed, features) {
     outs.push(`dyn: ${hiddenImport('./c.cjs', true)}.then((m) => m.default.cx)`);
   }
   if (f.unusedImport === 'on') {
+    // Reached through a static import of d.mjs: a named import reached only through import() may enumerate the
+    // CommonJS exports by contract (esm-semantics.test.mjs: one ownKeys call after a lazy named import).
     files['p.cjs'] = `${LOG('eval:p')}\nexports.x = 1;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });`;
     files['u.mjs'] = `import { x } from "./p.cjs";\n${LOG('eval:u')}\nexport const uu = 1;`;
-    outs.push('uu: import("./u.mjs").then((m) => m.uu)');
+    files['d.mjs'] = `import { uu } from "./u.mjs";\nexport { uu };\n${files['d.mjs']}`;
+    outs.push('uu: d.uu');
   }
   if (f.evalForm !== 'none') {
     const form = EVAL_FORMS[f.evalForm];

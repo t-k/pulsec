@@ -44,7 +44,7 @@ import { VERDICT, verdictFails } from './lib/three-way/judge.mjs';
 import { createRng } from './verify-differential.mjs';
 import { checkBundlerCase3, configLabel } from './lib/three-way/suite-bundler.mjs';
 import { generateBundlerCase3, randomRow, splitRow } from './lib/three-way/gen-bundler.mjs';
-import { checkMinifierCase3 } from './lib/three-way/suite-minifier.mjs';
+import { checkMinifierItems } from './lib/three-way/suite-minifier.mjs';
 import { fuzz3Program, legacyProgram, methodProgram } from './lib/three-way/gen-minifier.mjs';
 import { checkAnalyzerItems } from './lib/three-way/suite-analyzer.mjs';
 import { ATTACKS, grammarModules } from './lib/three-way/gen-analyzer.mjs';
@@ -225,17 +225,14 @@ async function runBundler(entries, engines, opts) {
 }
 
 async function runMinifier(items, engines) {
-  const out = [];
-  for (const tc of items) {
-    const r = await checkMinifierCase3(tc, engines);
-    out.push(rec('minifier', tc.name, tc.kind, r.verdict, {
-      base: r.base ? { outcome: r.base.outcome, diff: r.base.diff } : null,
-      cand: { outcome: r.cand.outcome, diff: r.cand.diff },
-      transform: tc.transform,
-      replay: { suite: 'minifier', kind: tc.kind, code: tc.code, options: tc.options },
-    }));
-  }
-  return out;
+  const res = await checkMinifierItems(items, engines);
+  return res.map((r) => rec('minifier', r.name, r.kind, r.verdict, {
+    base: r.base ? { outcome: r.base.outcome, diff: r.base.diff } : null,
+    cand: { outcome: r.cand.outcome, diff: r.cand.diff },
+    transform: r.transform,
+    oracleCrash: r.oracle.phase === 'crash' ? true : undefined,
+    replay: { suite: 'minifier', kind: r.kind, code: r.code, options: r.options },
+  }));
 }
 
 async function runAnalyzer(items, engines) {

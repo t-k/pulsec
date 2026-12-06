@@ -169,11 +169,42 @@ async function runAnalyzerJob(job) {
   return { phase: 'ok', exports: Object.keys(ns).sort(), effects: aState.effects, loaded: aState.loaded.has(id), source, spec };
 }
 
+/* ---- minifier programs: a fresh vm context per run ---- */
+function wrapProgram(kind, code) {
+  if (kind === 'body') return `(function(){${code}\n})()`;
+  if (kind === 'module') return `"use strict"; (function(){${code}\n})(); R_`;
+  return code;
+}
+
+async function runProgramJob(job) {
+  let script;
+  try {
+    script = new vm.Script(wrapProgram(job.programKind, job.code));
+  } catch (err) {
+    return { phase: 'syntax', error: errName(err) };
+  }
+  try {
+    let v = script.runInNewContext({}, { timeout: job.timeoutMs ?? 300 });
+    if (v && typeof v.then === 'function') {
+      const res = await settle(() => v, job.asyncTimeoutMs ?? 300);
+      if (res.timeout) return { phase: 'timeout' };
+      if ('err' in res) return { phase: 'run', error: errName(res.err) };
+      v = res.value;
+    }
+    return { phase: 'ok', value: canon(v) };
+  } catch (err) {
+    if (err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return { phase: 'timeout' };
+    return { phase: 'run', error: errName(err) };
+  }
+}
+
 const jobs = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 for (const job of jobs) {
   let obs;
   try {
-    obs = job.kind === 'analyzer' ? await runAnalyzerJob(job) : await runJsJob(job);
+    if (job.kind === 'analyzer') obs = await runAnalyzerJob(job);
+    else if (job.kind === 'program') obs = await runProgramJob(job);
+    else obs = await runJsJob(job);
   } catch (err) {
     obs = { phase: 'harness', error: errName(err), message: String(err?.message ?? err) };
   }

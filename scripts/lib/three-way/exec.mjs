@@ -23,11 +23,30 @@ export function writeFiles(dir, files) {
 }
 
 /**
- * Run jobs in one child process. Returns Map<id, observation>.
+ * Run jobs in child processes. Returns Map<id, observation>. When a child dies (a crash of Node itself, an
+ * uncaught hang), the job it was running is recorded as a crash or a timeout and the remaining jobs continue
+ * in a new child.
  * @param {object[]} jobs
- * @param {{ timeoutMs?: number, workDir: string }} opts total wall-clock limit for the whole batch
+ * @param {{ timeoutMs?: number, workDir: string }} opts wall-clock limit for one child
  */
-export function runJobs(jobs, { timeoutMs = 20000, workDir }) {
+export async function runJobs(jobs, { timeoutMs = 20000, workDir }) {
+  const results = new Map();
+  let pending = jobs;
+  while (pending.length) {
+    const { got, killedForTimeout, exit } = await runChild(pending, { timeoutMs, workDir });
+    for (const [id, obs] of got) results.set(id, obs);
+    const rest = pending.filter((j) => !results.has(j.id));
+    if (rest.length === 0) break;
+    // The first job without a result is the one that brought the child down.
+    results.set(rest[0].id, killedForTimeout
+      ? { phase: 'timeout', error: 'Timeout', value: null, exports: null, log: [] }
+      : { phase: 'crash', error: `exit:${exit}`, value: null, exports: null, log: [] });
+    pending = rest.slice(1);
+  }
+  return results;
+}
+
+function runChild(jobs, { timeoutMs, workDir }) {
   const jobsFile = path.join(workDir, `jobs-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
   fs.writeFileSync(jobsFile, JSON.stringify(jobs));
   return new Promise((resolve) => {
@@ -40,21 +59,14 @@ export function runJobs(jobs, { timeoutMs = 20000, workDir }) {
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       fs.rmSync(jobsFile, { force: true });
-      const results = new Map();
+      const got = new Map();
       for (const line of out.split('\n')) {
         if (!line.trim()) continue;
         let rec;
         try { rec = JSON.parse(line); } catch { continue; }
-        if (rec.id !== undefined) results.set(rec.id, rec.obs);
+        if (rec.id !== undefined) got.set(rec.id, rec.obs);
       }
-      for (const job of jobs) {
-        if (!results.has(job.id)) {
-          results.set(job.id, killedForTimeout
-            ? { phase: 'timeout', error: 'Timeout', value: null, exports: null, log: [] }
-            : { phase: 'crash', error: `exit:${code ?? signal}`, value: null, exports: null, log: [] });
-        }
-      }
-      resolve(results);
+      resolve({ got, killedForTimeout, exit: code ?? signal });
     });
   });
 }
