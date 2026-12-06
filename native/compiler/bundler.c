@@ -2079,6 +2079,7 @@ static int32_t graph_intern_mod(bnd_graph_t *g, const char *norm_path) {
   memset(m, 0, sizeof(*m));
   m->id = id;
   m->path = bnd_strdup(norm_path);
+  if (!m->path) { g->mod_count--; return -1; }
   m->chunk_id = -1;
   m->side_effects = true; /* populated in parallel after Stage 1 */
 
@@ -2155,7 +2156,10 @@ static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
     m->parse_error = bnd_strdup("Failed to read module file");
     return;
   }
-  bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0);
+  if (!bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0)) {
+    m->parse_failed = true;
+    if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory while parsing module");
+  }
   /* Parallel relative-import disk probing: eliminates sequential stat() syscalls on main thread! */
   if (!m->parse_failed && g->resolver.count == 0 && m->req_count > 0) {
     char *dir = path_dirname(m->path);
@@ -8891,9 +8895,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     cplans[0].entry_mod = (int32_t)entry_mods[0];
     cplans[0].is_entry = true;
     char *base = path_basename_no_ext(g.mods[entry_mods[0]].path);
-    size_t bl = strlen(base);
-    cplans[0].file_name = (char *)malloc(bl + 4U);
-    snprintf(cplans[0].file_name, bl + 4U, "%s.js", base);
+    size_t bl = base ? strlen(base) : 0U;
+    cplans[0].file_name = base ? (char *)malloc(bl + 4U) : NULL;
+    if (cplans[0].file_name) snprintf(cplans[0].file_name, bl + 4U, "%s.js", base);
     free(base);
   } else {
     /* Multi-entry or dynamic import code splitting using arbitrary-width bitmasks! */
@@ -8993,9 +8997,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         cplans[ci].is_dynamic = root_is_dyn[r] != 0;
         mod_to_chunk[rm] = (int32_t)ci;
         char *base = path_basename_no_ext(g.mods[rm].path);
-        size_t blen = strlen(base);
+        size_t blen = base ? strlen(base) : 0U;
         size_t fcap = blen + 32U;
-        char *fn = (char *)malloc(fcap);
+        char *fn = base ? (char *)malloc(fcap) : NULL;
         if (fn) {
           if (cplans[ci].is_entry) snprintf(fn, fcap, "%s.js", base);
           else snprintf(fn, fcap, "%s-%08x.js", base, (uint32_t)(bnd_fnv1a_cstr(g.mods[rm].path) & 0xFFFFFFFFU));
@@ -9003,7 +9007,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
             snprintf(fn, fcap, "%s-%u.js", base, dup_idx++);
           }
-          bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
+          /* A chunk without a name fails the build before Stage 5a. */
+          if (!bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn))) { free(fn); fn = NULL; }
           cplans[ci].file_name = fn;
         }
         free(base);
@@ -9190,9 +9195,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       cplans[ci].is_dynamic = root_is_dyn[r] != 0;
       memcpy(&plan_masks[(size_t)ci * words], &masks[(size_t)rm * words], (size_t)words * sizeof(uint64_t));
       char *base = path_basename_no_ext(g.mods[rm].path);
-      size_t blen = strlen(base);
+      size_t blen = base ? strlen(base) : 0U;
       size_t fcap = blen + 32U;
-      char *fn = (char *)malloc(fcap);
+      char *fn = base ? (char *)malloc(fcap) : NULL;
       if (fn) {
         if (cplans[ci].is_entry) snprintf(fn, fcap, "%s.js", base);
         else snprintf(fn, fcap, "%s-%08x.js", base, (uint32_t)(bnd_fnv1a_cstr(g.mods[rm].path) & 0xFFFFFFFFU));
@@ -9200,7 +9205,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
           snprintf(fn, fcap, "%s-%u.js", base, dup_idx++);
         }
-        bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
+        if (!bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn))) { free(fn); fn = NULL; }
         cplans[ci].file_name = fn;
       }
       free(base);
@@ -9250,8 +9255,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         while (bnd_u64_set_has(&used_chunk_names, bnd_fnv1a_cstr(fn))) {
           snprintf(fn, sizeof(fn), "chunk-%u.js", ++cid_num);
         }
-        bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn));
-        cplans[ci].file_name = bnd_strdup(fn);
+        cplans[ci].file_name = bnd_u64_set_add(&used_chunk_names, bnd_fnv1a_cstr(fn)) ? bnd_strdup(fn) : NULL;
         found = (int32_t)ci;
       }
       if (cplans[found].mod_count >= cplans[found].mod_cap) {
@@ -9293,6 +9297,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       out->error_message = bnd_strdup("Out of memory splitting ordered chunks");
       return false;
     }
+  }
+
+  /* A chunk whose name or module list could not be allocated would be skipped, or its `import()` calls left
+   * unreplaced: fail instead. */
+  for (uint32_t ci = 0; ci < cplan_count; ci++) {
+    if (cplans[ci].file_name && (cplans[ci].mods || cplans[ci].mod_count == 0U)) continue;
+    for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
+    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+    out->error_message = bnd_strdup("Out of memory planning chunks");
+    return false;
   }
 
   /* Stage 5a: Scope-Safe Canonical Naming (Astra Must Fix #3: avoid ALL inner local, global & runtime built-in names!) */
@@ -9567,17 +9581,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   }
 
   /* Reserve top-level names of modules containing direct `eval`/`with` first so they are not renamed */
-  for (int eval_pass = 0; eval_pass < 2; eval_pass++) {
-  for (uint32_t mid = 0; mid < g.mod_count; mid++) {
+  /* Out of memory fails the build: a name missing from `reserved` could be given to a second declaration. */
+  bool naming_oom = false;
+  for (int eval_pass = 0; eval_pass < 2 && !naming_oom; eval_pass++) {
+  for (uint32_t mid = 0; mid < g.mod_count && !naming_oom; mid++) {
     bnd_mod_t *m = &g.mods[mid];
     if (!m->any_live) continue;
     if ((eval_pass == 0) != m->has_eval_or_with) continue;
-    for (uint32_t d = 0; d < m->decl_count; d++) {
+    for (uint32_t d = 0; d < m->decl_count && !naming_oom; d++) {
       bnd_decl_t *dc = &m->decls[d];
       if (!m->stmts[dc->stmt_idx].is_live || dc->canonical_name) continue;
       if (!bnd_u64_set_has(&reserved, dc->name_hash)) {
         dc->canonical_name = bnd_strdup(dc->name);
-        bnd_u64_set_add(&reserved, dc->name_hash);
+        if (!dc->canonical_name || !bnd_u64_set_add(&reserved, dc->name_hash)) naming_oom = true;
       } else {
         uint32_t suffix = 1U;
         char cand[256];
@@ -9586,7 +9602,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           uint64_t ch = bnd_fnv1a_cstr(cand);
           if (!bnd_u64_set_has(&reserved, ch)) {
             dc->canonical_name = bnd_strdup(cand);
-            bnd_u64_set_add(&reserved, ch);
+            if (!dc->canonical_name || !bnd_u64_set_add(&reserved, ch)) naming_oom = true;
             break;
           }
         }
@@ -9594,7 +9610,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
     /* A direct `eval` reads an import binding by its local name: name the declaration it resolves to after it
      * when no other name is in the way (`bnd_eval_lost_name` fails the build otherwise). */
-    for (uint32_t ii = 0; eval_pass == 0 && m->has_direct_eval && ii < m->import_count; ii++) {
+    for (uint32_t ii = 0; eval_pass == 0 && m->has_direct_eval && ii < m->import_count && !naming_oom; ii++) {
       const bnd_import_binding_t *ib = &m->imports[ii];
       if (ib->is_namespace || !ib->local_name || ib->origin_mod < 0 || ib->origin_decl_sym < 0) continue;
       bnd_mod_t *om = &g.mods[ib->origin_mod];
@@ -9603,11 +9619,17 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       const uint64_t lh = bnd_fnv1a_cstr(ib->local_name);
       if (bnd_u64_set_has(&reserved, lh)) continue;
       od->canonical_name = bnd_strdup(ib->local_name);
-      bnd_u64_set_add(&reserved, lh);
+      if (!od->canonical_name || !bnd_u64_set_add(&reserved, lh)) naming_oom = true;
     }
   }
   }
   bnd_u64_set_free(&reserved);
+  if (naming_oom) {
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
+    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+    out->error_message = bnd_strdup("Out of memory assigning canonical names");
+    return false;
+  }
 
   /* Compute lazy dynamic-import modules when !splitting (P0 #3: preserve lazy evaluation & MNO) */
   uint8_t *split_ns_owner = NULL;
@@ -9907,7 +9929,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   }
 
   /* Stage 5c: Assemble Final Chunks (Cross-Chunk Imports/Exports, Format Wrappers, Inline Minify, SourceMap) */
-  out->chunks = (tmt_bnd_chunk_t *)calloc(cplan_count, sizeof(tmt_bnd_chunk_t));
+  out->chunks = (tmt_bnd_chunk_t *)calloc(cplan_count ? cplan_count : 1U, sizeof(tmt_bnd_chunk_t));
+  if (!out->chunks) {
+    free(split_ns_owner); free(split_ns_cross);
+    free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
+    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+    out->error_message = bnd_strdup("Out of memory assembling chunks");
+    return false;
+  }
   out->chunk_count = cplan_count;
   out->total_modules = g.mod_count;
   for (uint32_t m = 0; m < g.mod_count; m++) if (g.mods[m].any_live) out->live_modules++;
@@ -10032,6 +10062,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     tmt_bnd_chunk_t *ch = &out->chunks[ci];
     ch->file_name = bnd_strdup(cp->file_name);
     ch->entry_point = (cp->entry_mod >= 0) ? bnd_strdup(g.mods[cp->entry_mod].path) : NULL;
+    if (!ch->file_name || (cp->entry_mod >= 0 && !ch->entry_point)) {
+      FREE_EXTRA_CHUNKS();
+      free(split_ns_owner); free(split_ns_cross);
+      free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
+      for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
+      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+      tmt_bnd_result_free(out);
+      out->error_message = bnd_strdup("Out of memory assembling chunk");
+      return false;
+    }
     ch->is_entry = cp->is_entry;
     ch->is_dynamic_entry = cp->is_dynamic;
 

@@ -65,13 +65,15 @@ void bnd_mod_free(bnd_mod_t *m) {
  * Dynamic push helpers for module IR arrays
  * ------------------------------------------------------------------------- */
 
+/* Appends to a vector of module `m`. Out of memory sets `m->parse_failed`, so that a record that went missing
+ * fails the parse instead of leaving a declaration, export or reference out of the bundle. */
 #define BND_PUSH_VEC(arr, count, cap, elem_t, out_ptr)                       \
   do {                                                                       \
     if ((count) >= (cap)) {                                                  \
       uint32_t _nc = (cap) ? (cap) * 2U : 16U;                               \
-      if (_nc < (cap) || _nc > (uint32_t)(0x3FFFFFFFU / sizeof(elem_t))) return -1; \
+      if (_nc < (cap) || _nc > (uint32_t)(0x3FFFFFFFU / sizeof(elem_t))) { m->parse_failed = true; return -1; } \
       elem_t *_na = (elem_t *)realloc((arr), (size_t)_nc * sizeof(elem_t));  \
-      if (!_na) return -1;                                                   \
+      if (!_na) { m->parse_failed = true; return -1; }                       \
       (arr) = _na;                                                           \
       (cap) = _nc;                                                           \
     }                                                                        \
@@ -85,6 +87,11 @@ static int32_t mod_add_req(bnd_mod_t *m, bnd_req_kind_t kind, const char *spec,
   BND_PUSH_VEC(m->reqs, m->req_count, m->req_cap, bnd_req_t, r);
   r->kind = kind;
   r->specifier = bnd_strdup(spec);
+  if (!r->specifier) {
+    m->req_count--;
+    m->parse_failed = true;
+    return -1;
+  }
   r->start = start;
   r->end = end;
   r->spec_start = spec_start;
@@ -103,6 +110,7 @@ static int32_t mod_add_import(bnd_mod_t *m, const char *local, const char *impor
     free(b->local_name);
     free(b->imported_name);
     m->import_count--;
+    m->parse_failed = true;
     return -1;
   }
   b->local_len = (uint32_t)strlen(local);
@@ -122,6 +130,7 @@ static int32_t mod_add_decl(bnd_mod_t *m, const char *name, bnd_decl_kind_t kind
   d->name = bnd_strdup(name);
   if (!d->name) {
     m->decl_count--;
+    m->parse_failed = true;
     return -1;
   }
   d->name_hash = bnd_fnv1a_cstr(name);
@@ -146,6 +155,7 @@ static int32_t mod_push_export(bnd_mod_t *m, const char *exported_name, const ch
     free(e->local_name);
     free(e->reexport_imported);
     m->export_count--;
+    m->parse_failed = true;
     return -1;
   }
   e->decl_idx = decl_idx;
@@ -161,7 +171,10 @@ static int32_t mod_add_export(bnd_mod_t *m, const char *exported_name, const cha
                               bool is_default) {
   int32_t r = exported_name ? mod_push_export(m, exported_name, local_name, decl_idx, reexport_req,
                                               reexport_imported, is_default) : -1;
-  if (r < 0) m->exports_incomplete = true;
+  if (r < 0) {
+    m->exports_incomplete = true;
+    if (!exported_name) m->parse_failed = true; /* the caller's copy of the name ran out of memory */
+  }
   return r;
 }
 
@@ -1775,6 +1788,7 @@ static void collect_destr_add(bnd_mod_t *m, const uint8_t *src, bnd_tok_t *tok, 
   tok->flags |= BTF_DECL_NAME;
   char *dname = bnd_strndup((const char *)(src + tok->start), tok->len);
   int32_t di = dname ? mod_add_decl(m, dname, dkind, st_idx, tok->start, tok->len, is_export) : -1;
+  if (!dname) m->parse_failed = true;
   if (di >= 0) {
     m->decls[di].is_shorthand = shorthand;
     if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
@@ -1808,7 +1822,7 @@ static uint32_t collect_destr_bindings(
           uint8_t *nk = (cap <= UINT32_MAX / 2U)
             ? (kinds == stack_kinds ? (uint8_t *)malloc((size_t)cap * 2U) : (uint8_t *)realloc(kinds, (size_t)cap * 2U))
             : NULL;
-          if (!nk) { if (is_export) m->exports_incomplete = true; break; }
+          if (!nk) { if (is_export) m->exports_incomplete = true; m->parse_failed = true; break; }
           if (kinds == stack_kinds) memcpy(nk, stack_kinds, sp);
           kinds = nk;
           cap *= 2U;
@@ -2013,15 +2027,27 @@ static bool bnd_ensure_frames(bnd_local_frame_t **frames, uint32_t *fcap, uint32
   return true;
 }
 
+/* Records a name that hides top-level names (`inner_and_global_names`). Out of memory sets `m->parse_failed`,
+ * which fails the parse at the end of the statement: a name that went missing would let a top-level binding
+ * be renamed to it, or an inner binding resolve to an import. */
+static bool bnd_note_inner_name(bnd_mod_t *m, uint64_t h) {
+  if (bnd_u64_set_add(&m->inner_and_global_names, h)) return true;
+  m->parse_failed = true;
+  return false;
+}
+
+/* Binds `h` in frame `cf`. Out of memory sets `m->parse_failed` (see `bnd_note_inner_name`): callers that
+ * ignore the result still fail the parse. */
 static bool bnd_frame_add(bnd_mod_t *m, bnd_local_frame_t *cf, uint64_t h) {
-  if (!bnd_u64_set_add(&m->inner_and_global_names, h)) return false;
+  if (!bnd_note_inner_name(m, h)) return false;
   for (uint32_t i = 0; i < cf->count; i++) {
     if (cf->names[i] == h) return true;
   }
   if (cf->count >= cf->cap) {
+    if (cf->cap > (UINT32_MAX >> 1)) { m->parse_failed = true; return false; }
     uint32_t nc = cf->cap ? cf->cap * 2U : 8U;
     uint64_t *na = (uint64_t *)realloc(cf->names, (size_t)nc * sizeof(uint64_t));
-    if (!na) return false;
+    if (!na) { m->parse_failed = true; return false; }
     cf->names = na;
     cf->cap = nc;
   }
@@ -2709,7 +2735,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                 } else {
                   loc_name = bnd_strdup(imp_name);
                 }
-                mod_add_import(m, loc_name, imp_name, (uint32_t)req_i, false, strcmp(imp_name, "default") == 0);
+                mod_add_import(m, loc_name, imp_name, (uint32_t)req_i, false, imp_name && strcmp(imp_name, "default") == 0);
                 free(imp_name);
                 free(loc_name);
               } else {
@@ -2738,6 +2764,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "as", 2U) &&
             toks[p + 1U].kind == BT_IDENT) {
           ns_alias = bnd_strndup((const char *)(src + toks[p + 1U].start), toks[p + 1U].len);
+          if (!ns_alias) m->parse_failed = true;
           p += 2U;
         }
         if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "from", 4U) &&
@@ -2798,7 +2825,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             } else {
               exp = bnd_strdup(loc);
             }
-            if (is_reexport) {
+            if (!loc || !exp) m->parse_failed = true;
+            else if (is_reexport) {
               mod_add_export(m, exp, NULL, -1, req_i, loc, strcmp(exp, "default") == 0);
             } else {
               mod_add_export(m, exp, loc, -1, -1, NULL, strcmp(exp, "default") == 0);
@@ -3464,7 +3492,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             k++;
           } else if (fdepth > 0) {
             /* A declaration (an expression only at the top level, see above, never reaches this). */
-            bnd_u64_set_add(&m->inner_and_global_names, ch);
+            bnd_note_inner_name(m, ch);
             bnd_frame_add(m, &frames[fdepth], ch);
             k++;
           }
@@ -3543,10 +3571,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
              * exception stays as it was: a top-level `var X = function X() {}` whose name is a top-level
              * declaration of the module too. Both names hold the same function, the references inside
              * keep resolving to the declaration, and the declaration is not renamed away from them. */
-            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            bnd_note_inner_name(m, fh);
             fn_expr_name_h = fh;
           } else if (!is_fn_expr && fdepth > 0) {
-            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            bnd_note_inner_name(m, fh);
             bnd_frame_add(m, &frames[fdepth], fh);
           }
           j++;
@@ -3731,7 +3759,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
 
       /* Unbound global identifier: record so scope hoisting never collides with it */
-      bnd_u64_set_add(&m->inner_and_global_names, ih);
+      bnd_note_inner_name(m, ih);
     }
     #undef BND_NEST
     #undef BND_TMPL_OPEN_CAP
@@ -3741,6 +3769,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     fn_brace_sp = 0;
     fn_depth = 0;
   }
+  if (m->parse_failed) goto oom;
 
   if (!m->is_cjs && m->path && !m->has_esm && m->import_count == 0U && m->export_count == 0U) {
     bool has_imp_req = false;
