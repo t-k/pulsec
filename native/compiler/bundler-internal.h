@@ -392,6 +392,26 @@ typedef struct {
 /* Parse and strip a single module (thread-safe, operates strictly on `m` with local scratch). */
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm);
 bool bnd_neutralize_arguments_identifiers(uint8_t *code, uint32_t len);
+
+/* The export names that Node's CommonJS lexer (cjs-module-lexer) finds in a CommonJS module, read the same way:
+ * `exports.a =`, `module.exports["a"] =`, `Object.defineProperty(exports, "a", { value | get })`,
+ * `module.exports = { a, b: c, ...require("x") }` and `module.exports = require("x")`. A re-export is recorded
+ * as the byte offset of its `require` in `js` (the `start` of the request). `dynamic_reason` is set when the
+ * module may also write names into its exports that the lexer cannot read (computed keys, `exports` passed to
+ * other code): its names are then known only at run time. A module that assigns `module.exports` a value the lexer
+ * reads only in part has no other names, as in Node. */
+typedef struct {
+  char **names;
+  uint32_t count;
+  uint32_t cap;
+  uint32_t *reexport_starts;
+  uint32_t reexport_count;
+  uint32_t reexport_cap;
+  const char *dynamic_reason; /* static string, or NULL */
+  bool oom;
+} bnd_cjs_names_t;
+void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out);
+void bnd_cjs_names_free(bnd_cjs_names_t *n);
 void bnd_mod_free(bnd_mod_t *m);
 
 /* Helper: duplicate substring as NUL-terminated C string. */

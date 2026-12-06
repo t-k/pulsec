@@ -3817,3 +3817,228 @@ oom:
   m->parse_error = bnd_strdup("Out of memory while parsing module");
   return false;
 }
+
+/* -------------------------------------------------------------------------
+ * Static export names of a CommonJS module, as Node's cjs-module-lexer reads them
+ * ------------------------------------------------------------------------- */
+
+void bnd_cjs_names_free(bnd_cjs_names_t *n) {
+  if (!n) return;
+  for (uint32_t i = 0; i < n->count; i++) free(n->names[i]);
+  free(n->names);
+  free(n->reexport_starts);
+  memset(n, 0, sizeof(*n));
+}
+
+static void cjs_names_add(bnd_cjs_names_t *out, char *name) {
+  if (!name) { out->oom = true; return; }
+  for (uint32_t i = 0; i < out->count; i++) {
+    if (strcmp(out->names[i], name) == 0) { free(name); return; }
+  }
+  if (out->count >= out->cap) {
+    uint32_t nc = out->cap ? out->cap * 2U : 8U;
+    char **na = (char **)realloc(out->names, (size_t)nc * sizeof(char *));
+    if (!na) { free(name); out->oom = true; return; }
+    out->names = na;
+    out->cap = nc;
+  }
+  out->names[out->count++] = name;
+}
+
+static void cjs_names_add_tok(bnd_cjs_names_t *out, const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind == BT_STRING) { cjs_names_add(out, unquote_str(src, t)); return; }
+  char *s = (char *)malloc((size_t)t->len + 1U);
+  if (s) { memcpy(s, src + t->start, t->len); s[t->len] = '\0'; }
+  cjs_names_add(out, s);
+}
+
+static void cjs_names_add_reexport(bnd_cjs_names_t *out, uint32_t require_start) {
+  if (out->reexport_count >= out->reexport_cap) {
+    uint32_t nc = out->reexport_cap ? out->reexport_cap * 2U : 4U;
+    uint32_t *na = (uint32_t *)realloc(out->reexport_starts, (size_t)nc * sizeof(uint32_t));
+    if (!na) { out->oom = true; return; }
+    out->reexport_starts = na;
+    out->reexport_cap = nc;
+  }
+  out->reexport_starts[out->reexport_count++] = require_start;
+}
+
+static inline bool cjs_tok_is(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i, const char *lit) {
+  return i < n && toks[i].len == strlen(lit) && memcmp(src + toks[i].start, lit, toks[i].len) == 0 &&
+         (toks[i].kind == BT_PUNCT || toks[i].kind == BT_IDENT);
+}
+
+static inline bool cjs_tok_kind(const bnd_tok_t *toks, uint32_t n, uint32_t i, uint16_t kind) {
+  return i < n && toks[i].kind == kind;
+}
+
+/* `require("x")` at `i` (four tokens). */
+static bool cjs_is_require_call(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  return cjs_tok_is(src, toks, n, i, "require") && cjs_tok_is(src, toks, n, i + 1U, "(") &&
+         cjs_tok_kind(toks, n, i + 2U, BT_STRING) && cjs_tok_is(src, toks, n, i + 3U, ")");
+}
+
+/* `exports` or `module.exports` at `i`, not a property (`o.exports`): the index after it, or 0. */
+static uint32_t cjs_exports_ref_end(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  if (i > 0U && (cjs_tok_is(src, toks, n, i - 1U, ".") || cjs_tok_is(src, toks, n, i - 1U, "?."))) return 0U;
+  if (cjs_tok_is(src, toks, n, i, "exports") && toks[i].kind == BT_IDENT) return i + 1U;
+  if (cjs_tok_is(src, toks, n, i, "module") && toks[i].kind == BT_IDENT && cjs_tok_is(src, toks, n, i + 1U, ".") &&
+      cjs_tok_is(src, toks, n, i + 2U, "exports")) return i + 3U;
+  return 0U;
+}
+
+/* The descriptor of `Object.defineProperty(exports, "a", <descriptor>)` from its `{` at `i`, in the forms the
+ * lexer reads: `{ [enumerable: true,] value: ...` or `{ [enumerable: true,] get[: function [name]]() { return
+ * a[.b | ["b"]][;] }[,] })`. */
+static bool cjs_descriptor_is_readable(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i) {
+  if (!cjs_tok_is(src, toks, n, i, "{")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, "enumerable")) {
+    if (!cjs_tok_is(src, toks, n, i + 1U, ":") || !cjs_tok_is(src, toks, n, i + 2U, "true") ||
+        !cjs_tok_is(src, toks, n, i + 3U, ",")) return false;
+    i += 4U;
+  }
+  if (cjs_tok_is(src, toks, n, i, "value")) return cjs_tok_is(src, toks, n, i + 1U, ":");
+  if (!cjs_tok_is(src, toks, n, i, "get")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, ":")) {
+    if (!cjs_tok_is(src, toks, n, i + 1U, "function")) return false;
+    i += 2U;
+    if (cjs_tok_kind(toks, n, i, BT_IDENT)) i++;
+  }
+  if (!cjs_tok_is(src, toks, n, i, "(") || !cjs_tok_is(src, toks, n, i + 1U, ")") || !cjs_tok_is(src, toks, n, i + 2U, "{") ||
+      !cjs_tok_is(src, toks, n, i + 3U, "return") || !cjs_tok_kind(toks, n, i + 4U, BT_IDENT)) return false;
+  i += 5U;
+  if (cjs_tok_is(src, toks, n, i, ".")) {
+    if (!cjs_tok_kind(toks, n, i + 1U, BT_IDENT)) return false;
+    i += 2U;
+  } else if (cjs_tok_is(src, toks, n, i, "[")) {
+    if (!cjs_tok_kind(toks, n, i + 1U, BT_STRING) || !cjs_tok_is(src, toks, n, i + 2U, "]")) return false;
+    i += 3U;
+  }
+  if (cjs_tok_is(src, toks, n, i, ";")) i++;
+  if (!cjs_tok_is(src, toks, n, i, "}")) return false;
+  i++;
+  if (cjs_tok_is(src, toks, n, i, ",")) i++;
+  return cjs_tok_is(src, toks, n, i, "}") && cjs_tok_is(src, toks, n, i + 1U, ")");
+}
+
+/* `module.exports = { a, b: c, "d": e, ...require("x") }` from its `{` at `i`, as the lexer reads it: the names
+ * up to the first member of another form. True when every member has one of these forms. */
+static bool cjs_scan_object_literal(const uint8_t *src, const bnd_tok_t *toks, uint32_t n, uint32_t i, bnd_cjs_names_t *out) {
+  i++;
+  for (;;) {
+    if (cjs_tok_is(src, toks, n, i, "}")) return true;
+    if (cjs_tok_kind(toks, n, i, BT_IDENT) || cjs_tok_kind(toks, n, i, BT_STRING)) {
+      uint32_t key = i++;
+      if (cjs_tok_is(src, toks, n, i, ":")) {
+        if (!cjs_tok_kind(toks, n, i + 1U, BT_IDENT)) return false;
+        i += 2U;
+      } else if (toks[key].kind == BT_STRING) {
+        return false;
+      }
+      cjs_names_add_tok(out, src, &toks[key]);
+    } else if (cjs_tok_is(src, toks, n, i, "...") && cjs_is_require_call(src, toks, n, i + 1U)) {
+      cjs_names_add_reexport(out, toks[i + 1U].start);
+      i += 5U;
+    } else {
+      return false;
+    }
+    if (cjs_tok_is(src, toks, n, i, "}")) return true;
+    if (!cjs_tok_is(src, toks, n, i, ",")) return false;
+    i++;
+  }
+}
+
+static bool cjs_tok_is_assign_op(const uint8_t *src, const bnd_tok_t *t) {
+  if (t->kind != BT_PUNCT || t->len == 0U || src[t->start + t->len - 1U] != '=') return false;
+  if (t->len == 1U) return true;
+  /* `==`, `===`, `!=`, `!==`, `<=`, `>=` compare; `=>` does not end in `=`. */
+  uint8_t c0 = src[t->start];
+  if (c0 == '=' || c0 == '!') return false;
+  if (t->len == 2U && (c0 == '<' || c0 == '>')) return false;
+  return true;
+}
+
+void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!m->js) return;
+  const uint8_t *src = m->js;
+  bnd_tok_t *toks = NULL;
+  uint32_t n = 0;
+  if (!b_tokenize(src, m->js_len, &toks, &n)) { out->oom = true; return; }
+  for (uint32_t k = 0; k < n && !out->oom; k++) {
+    if (toks[k].kind != BT_IDENT) continue;
+    bool after_dot = k > 0U && (cjs_tok_is(src, toks, n, k - 1U, ".") || cjs_tok_is(src, toks, n, k - 1U, "?."));
+    if (after_dot) continue;
+    /* `Object.defineProperty(exports, "a", { ... })` */
+    if (cjs_tok_is(src, toks, n, k, "Object") && cjs_tok_is(src, toks, n, k + 1U, ".") &&
+        cjs_tok_is(src, toks, n, k + 2U, "defineProperty") && cjs_tok_is(src, toks, n, k + 3U, "(")) {
+      uint32_t e = cjs_exports_ref_end(src, toks, n, k + 4U);
+      if (e == 0U) continue;
+      if (cjs_tok_is(src, toks, n, e, ",") && cjs_tok_kind(toks, n, e + 1U, BT_STRING) && cjs_tok_is(src, toks, n, e + 2U, ",")) {
+        if (cjs_descriptor_is_readable(src, toks, n, e + 3U)) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        else if (!out->dynamic_reason) out->dynamic_reason = "it defines a property of exports with a descriptor whose name Node does not read";
+      } else if (!out->dynamic_reason) {
+        out->dynamic_reason = "it defines a property of exports whose name is computed";
+      }
+      k = e - 1U;
+      continue;
+    }
+    bool is_module = cjs_tok_is(src, toks, n, k, "module");
+    bool is_exports = cjs_tok_is(src, toks, n, k, "exports");
+    if (!is_module && !is_exports) continue;
+    bool after_typeof = k > 0U && cjs_tok_is(src, toks, n, k - 1U, "typeof");
+    bool is_key = k > 0U && cjs_tok_is(src, toks, n, k + 1U, ":") &&
+                  (cjs_tok_is(src, toks, n, k - 1U, "{") || cjs_tok_is(src, toks, n, k - 1U, ","));
+    if (after_typeof || is_key) continue;
+    uint32_t e = cjs_exports_ref_end(src, toks, n, k);
+    if (e == 0U) {
+      /* `module` itself, not `module.exports` */
+      if (cjs_tok_is(src, toks, n, k + 1U, ".") && cjs_tok_kind(toks, n, k + 2U, BT_IDENT)) { k += 2U; continue; }
+      if (!out->dynamic_reason) out->dynamic_reason = "it passes module to other code";
+      continue;
+    }
+    k = e - 1U;
+    if (e >= n) continue;
+    if (cjs_tok_is(src, toks, n, e, ".")) {
+      if (cjs_tok_kind(toks, n, e + 1U, BT_IDENT)) {
+        if (cjs_tok_is(src, toks, n, e + 2U, "=")) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        k = e + 1U;
+      }
+      continue;
+    }
+    if (cjs_tok_is(src, toks, n, e, "?.")) continue;
+    if (cjs_tok_is(src, toks, n, e, "[")) {
+      if (cjs_tok_kind(toks, n, e + 1U, BT_STRING) && cjs_tok_is(src, toks, n, e + 2U, "]")) {
+        if (cjs_tok_is(src, toks, n, e + 3U, "=")) cjs_names_add_tok(out, src, &toks[e + 1U]);
+        k = e + 2U;
+        continue;
+      }
+      uint32_t close = find_close(src, toks, n, e, '[', ']');
+      if (close + 1U < n && cjs_tok_is_assign_op(src, &toks[close + 1U]) && !out->dynamic_reason) {
+        out->dynamic_reason = "it assigns a property of exports whose name is computed";
+      }
+      continue;
+    }
+    if (cjs_tok_is(src, toks, n, e, "=")) {
+      /* `exports = ...` rebinds the parameter only (`exports = module.exports = f` goes on to `module.exports`). */
+      if (is_exports) continue;
+      uint32_t r = e + 1U;
+      if (cjs_is_require_call(src, toks, n, r) &&
+          (r + 4U >= n || cjs_tok_is(src, toks, n, r + 4U, ";") || cjs_tok_is(src, toks, n, r + 4U, "}") ||
+           (toks[r + 4U].flags & BTF_HAD_NL))) {
+        cjs_names_add_reexport(out, toks[r].start);
+        k = r + 3U;
+      } else if (cjs_tok_is(src, toks, n, r, "{")) {
+        /* Node keeps the names before a member it cannot read, and so does the bundle. */
+        (void)cjs_scan_object_literal(src, toks, n, r, out);
+      }
+      /* Any other value: Node gives an importer its `default` and the names found elsewhere only, and so does the
+       * bundle (`module.exports = function () {}`, `= new Proxy(...)`). */
+      continue;
+    }
+    if (!out->dynamic_reason) out->dynamic_reason = "it passes exports to other code";
+  }
+  free(toks);
+}

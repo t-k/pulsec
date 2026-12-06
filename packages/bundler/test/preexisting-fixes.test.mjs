@@ -364,6 +364,132 @@ test('B10: a CommonJS module that an ES module imports runs at its place among t
   delete globalThis.__log;
 }));
 
+// The exports of the bundle: names (sorted) and values. iife output is read from the global `Lib`.
+async function exportsOfOutput(code, format, mode, dir) {
+  const shape = (o) => JSON.parse(JSON.stringify(Object.fromEntries(Object.keys(o).filter((k) => k !== 'module.exports').sort().map((k) => [k, o[k] === undefined ? '<undefined>' : o[k]]))));
+  if (format === 'esm') {
+    const file = path.join(dir, `exp-${serial++}.mjs`);
+    fs.writeFileSync(file, code);
+    return shape(await import(file));
+  }
+  if (mode === 'empty') {
+    const ctx = vm.createContext({});
+    if (format === 'iife') { vm.runInContext(code, ctx); return shape(vm.runInContext('Lib', ctx)); }
+    const mod = { exports: {} };
+    vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
+    return shape(mod.exports);
+  }
+  if (format === 'iife') {
+    // `var Lib` makes a global that cannot be deleted: clear it instead.
+    try {
+      vm.runInThisContext(code);
+      return shape(globalThis.Lib);
+    } finally {
+      globalThis.Lib = undefined;
+    }
+  }
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+  return shape(mod.exports);
+}
+
+// Each entry runs in its own directory (Node runs a module once per process). `expect` overrides Node's names
+// (cjs and iife copy the names of a CommonJS module whose names are not static at run time).
+async function exportDiffs(tmp, files, entry, { formats = ['esm', 'cjs', 'iife'], expect } = {}) {
+  const dir = path.join(tmp, entry.replace(/\W/g, '_'));
+  fs.mkdirSync(dir);
+  writeFiles(dir, files);
+  const want = expect ?? JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(await import(path.join(dir, entry)))
+    .filter(([k]) => k !== 'module.exports').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, v === undefined ? '<undefined>' : v]))));
+  const out = path.join(dir, 'out');
+  fs.mkdirSync(out);
+  const failures = [];
+  for (const format of formats) {
+    for (const minify of [false, true]) {
+      let code;
+      try {
+        code = bundle({ entry: path.join(dir, entry), format, minify, globalName: format === 'iife' ? 'Lib' : undefined }).code;
+      } catch (err) {
+        failures.push(`${entry} ${format} minify=${minify}: build failed: ${err.message}`);
+        continue;
+      }
+      for (const mode of format === 'esm' ? ['host'] : ['host', 'empty']) {
+        const got = await settle(() => exportsOfOutput(code, format, mode, out));
+        if (JSON.stringify(got) !== JSON.stringify({ value: want })) failures.push(`${entry} ${format} minify=${minify} ${mode}: ${JSON.stringify(got)} != ${JSON.stringify(want)}\n${code}`);
+      }
+    }
+  }
+  return failures;
+}
+
+test('the entry exports the names of a CommonJS module it re-exports with `export *`, as Node does', withTmp('pulsec-pre-cjs-star-', async (tmp) => {
+  const cjs = {
+    'c1.cjs': 'exports.v = 5;\nexports["s-t"] = 6;\nmodule.exports.w = 7;\nmodule.exports[\'q\'] = 8;\nexports.default = 9;\nexports.v2 = exports.v3 = 10;\nexports.v == 1;\n',
+    'c2.cjs': 'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = 1;\nexports.m = 2;\n',
+    'c3.cjs': 'const a = 1, b = 2;\nmodule.exports = { a, b: b, "c d": a, };\n',
+    'c4.cjs': 'module.exports = require("./c1.cjs");\n',
+    'c5.cjs': 'var x = { y: 3 };\nObject.defineProperty(exports, "g", { enumerable: true, get: function () { return x.y; } });\nObject.defineProperty(exports, "g2", { get() { return x.y; } });\n',
+    'c6.cjs': 'exports.v = 60;\nexports.only6 = 61;\n',
+    'c7.cjs': 'if (false) exports.h = 1;\nfunction f() { exports.i = 2; }\nf();\nexports.j = typeof exports;\n',
+    'c8.cjs': 'const r = require("./c1.cjs");\nmodule.exports = { ...require("./c6.cjs"), r };\n',
+    'c9.cjs': 'module.exports = ((o) => o)({ p: 1 });\n',
+    'c11.cjs': 'const p = 1;\nmodule.exports = { p, q: 1, r: p };\n',
+    'c10.cjs': 'exports = module.exports = function () {};\nexports.fv = 1;\nmodule.exports.fw = 2;\n',
+    'd.mjs': 'export const v = 50;\nexport const dk = 51;\n',
+    'mid.mjs': 'export * from "./c1.cjs";\nexport const k = 1;\n',
+    'mid2.mjs': 'export { v } from "./c1.cjs";\n',
+    'mid3.mjs': 'import { v as vv } from "./c1.cjs";\nexport { vv as v };\n',
+  };
+  const entries = {
+    'basic.mjs': 'export * from "./c1.cjs";\nexport const z = 1;\n',
+    'esmodule.mjs': 'export * from "./c2.cjs";\n',
+    'literal.mjs': 'export * from "./c3.cjs";\n',
+    'reexport.mjs': 'export * from "./c4.cjs";\n',
+    'getter.mjs': 'export * from "./c5.cjs";\n',
+    // A value other than an object literal: no names but `default`, as in Node.
+    'value.mjs': 'export * from "./c9.cjs";\nexport * from "./c10.cjs";\nexport const z = 1;\n',
+    // An object literal is read up to the first member whose value is not a name, as in Node.
+    'literal-part.mjs': 'export * from "./c11.cjs";\n',
+    'unset.mjs': 'export * from "./c7.cjs";\n',
+    'spread.mjs': 'export * from "./c8.cjs";\n',
+    // An own export hides the name; an ES module and another CommonJS module with the name make it ambiguous.
+    'own.mjs': 'export * from "./c1.cjs";\nexport const v = 0;\nexport default 3;\n',
+    'esm-clash.mjs': 'export * from "./c1.cjs";\nexport * from "./d.mjs";\n',
+    'cjs-clash.mjs': 'export * from "./c1.cjs";\nexport * from "./c6.cjs";\n',
+    'nested.mjs': 'export * from "./mid.mjs";\nexport const e = 2;\n',
+    // One binding reached on two paths is not ambiguous.
+    'same.mjs': 'export * from "./c1.cjs";\nexport * from "./mid.mjs";\n',
+    'same-named.mjs': 'export * from "./c1.cjs";\nexport * from "./mid2.mjs";\n',
+    'same-import.mjs': 'export * from "./c1.cjs";\nexport * from "./mid3.mjs";\n',
+    'imports-too.mjs': 'import { v } from "./c1.cjs";\nexport * from "./c1.cjs";\nexport const z = v;\n',
+  };
+  const failures = [];
+  for (const [entry, source] of Object.entries(entries)) failures.push(...await exportDiffs(tmp, { ...cjs, [entry]: source }, entry));
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));
+
+test('`export *` of a CommonJS module whose names are not static: esm output fails with the reason, cjs and iife copy them', withTmp('pulsec-pre-cjs-star-dyn-', async (tmp) => {
+  const dyn = {
+    'loop.cjs': 'for (const k of ["p", "q"]) exports[k] = 1;\n',
+    'assign.cjs': 'Object.assign(exports, { p: 1, q: 1 });\n',
+    'umd.cjs': '(function (f) { f(exports); })(function (e) { e.p = 1; e.q = 1; });\n',
+    'define.cjs': 'Object.defineProperty(exports, "p", { enumerable: true, value: 1 });\nObject.defineProperty(exports, "q", { enumerable: true, get: () => 1 });\n',
+  };
+  const failures = [];
+  for (const name of Object.keys(dyn)) {
+    const files = { [name]: dyn[name], 'entry.mjs': `export * from "./${name}";\nexport const z = 2;\n` };
+    const dir = path.join(tmp, name.replace(/\W/g, '_'));
+    fs.mkdirSync(dir);
+    writeFiles(dir, files);
+    for (const minify of [false, true]) {
+      assert.throws(() => bundle({ entry: path.join(dir, 'entry.mjs'), format: 'esm', minify }),
+        new RegExp(`'[^']*[\\\\/]entry\\.mjs' re-exports .*'[^']*[\\\\/]${name.replace('.', '\\.')}'.*cannot be determined`), `${name} minify=${minify}`);
+    }
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['cjs', 'iife'], expect: { p: 1, q: 1, z: 2 } }).then((f) => f.map((x) => `${name}: ${x}`)));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));
+
 test('iife globalName with dots assigns a property path; a name that is not one fails the build', withTmp('pulsec-pre-global-name-', async (tmp) => {
   writeFiles(tmp, { 'entry.mjs': 'export const v = 1;\nexport default 2;\n' });
   const entry = path.join(tmp, 'entry.mjs');
