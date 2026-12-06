@@ -386,3 +386,31 @@ test('@pulsec/vite honors tsconfig.json semantics (decorators, jsx modes, class 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('@pulsec/vite does not count agent worktrees under .claude toward the nested tsconfig scan', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-claude-'));
+  try {
+    // A checkout that holds agent worktrees has more directories under `.claude` than the scan cap.
+    const worktree = path.join(tmp, '.claude', 'worktrees', 'agent');
+    for (let i = 0; i < 520; i++) fs.mkdirSync(path.join(worktree, `d${i}`), { recursive: true });
+    // A worktree is another checkout, not a part of this project: its tsconfig does not decide here.
+    fs.writeFileSync(path.join(worktree, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { experimentalDecorators: true, emitDecoratorMetadata: true } }));
+    const cfg = pulsec().config({ root: tmp });
+    assert.ok(cfg && cfg.esbuild && cfg.esbuild.exclude instanceof RegExp);
+
+    // The cap still applies to the directories of the project itself.
+    const big = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cap-'));
+    try {
+      for (let i = 0; i < 520; i++) fs.mkdirSync(path.join(big, 'src', `d${i}`), { recursive: true });
+      assert.equal(pulsec().config({ root: big }), undefined);
+    } finally {
+      fs.rmSync(big, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -615,7 +615,8 @@ function isSemIncompatibleForBuiltinExclude(sem, explicitTarget) {
   return false;
 }
 
-const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.worktree', 'coverage', '.vite']);
+// `.worktree` and `.claude` hold other checkouts of the repository (git and agent worktrees), not parts of this project.
+const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.worktree', '.claude', 'coverage', '.vite']);
 
 function hasIncompatibleProjectTsconfig(rootDir, tsconfigOption, explicitTarget) {
   if (tsconfigOption === false) return false;
