@@ -66,7 +66,8 @@ An ES module that imports a CommonJS module sees it the way esbuild and webpack 
 - The namespace holds every own enumerable property of `module.exports`, plus `default`. Node.js lists only the names its static lexer finds, and adds a `"module.exports"` key that pulsec does not provide.
 - `default` is `module.exports`, or `module.exports.default` when the module sets `__esModule`.
 - A named import that Node.js rejects at link time is accepted and reads the property at run time. An example is `import { x } from './d.cjs'` where `d.cjs` runs `module.exports = { x: 1 }`.
-- Named imports and namespace properties hold the values `module.exports` had when the module finished loading. Later assignments to `exports.x` are visible through `default.x` only.
+- Named imports and namespace properties hold the values that the data properties of `module.exports` had when the module finished loading. Later assignments to `exports.x` are visible through `default.x` only. For a property defined with a getter, a named import holds what the getter returned at that time, and the namespace property calls the getter at every read.
+- Under `export * from './d.cjs'`, the names that the module is seen to export in its source are the names of the star, as in Node.js. When two stars provide the same name, a bundle that reads the name through the re-exporting module decides with the keys the CommonJS module has at run time.
 
 ### Limits of CommonJS in a bundle
 
@@ -75,13 +76,21 @@ An ES module that imports a CommonJS module sees it the way esbuild and webpack 
 - With `format: 'esm'` the whole output is an ES module, so CommonJS modules and plain scripts in it run in strict mode. With `'cjs'` and `'iife'` they keep sloppy mode.
 - An ES module that is reached only through `require()` is evaluated when the bundle starts, in dependency order. Node.js evaluates it when the `require()` call runs, and never if the call does not run.
 
+### Direct `eval` at the top level of an ES module
+
+In an ES module, a direct `eval` outside every function sees no `arguments`, and its `this` is `undefined`. A script has no such place. ES module code of a `cjs` bundle, and of a module loaded with `import()` in a bundle without `splitting`, runs in a function, where the eval would see the function's `arguments`. An `iife` runs it in an arrow function, where the eval would see the `this` of the script.
+
+- The build fails when the eval is given a string literal that names what its place gets wrong: `eval("typeof arguments")` in a function, `eval("this")` in an arrow function.
+- Code built at run time (`eval(code)`) is not checked. If it reads `this` or `arguments` there, the result differs from the ES module.
+- A direct `eval` inside a function is not affected.
+
 ### Function and class names
 
 `minify: true` shortens names, and two modules that declare the same top-level name get distinct names in the bundle (`helper` and `helper$1`). Both change what `fn.name` and `Class.name` return. Set `keepNames: true` if the program reads `.name`. It keeps the original value in both cases.
 
 ### The `iife` global
 
-`globalName` receives an object whose properties are getters, so `Lib.count` follows a later change to an exported `let`. A copy such as `Object.assign({}, Lib)` or `const { count } = Lib` holds the value at the time of the copy.
+For an ES module entry, `globalName` receives an object whose properties are getters, so `Lib.count` follows a later change to an exported `let`. A copy such as `Object.assign({}, Lib)` or `const { count } = Lib` holds the value at the time of the copy. For a CommonJS entry, `globalName` receives `module.exports` itself.
 
 ## CLI
 

@@ -28,6 +28,7 @@ function buildOnce(engine, absEntry, config) {
       splitting: config.splitting,
       treeshake: config.treeshake,
       minify: config.minify,
+      keepNames: config.keepNames,
       globalName: config.format === 'iife' ? 'Lib' : undefined,
     });
     return { ok: true, chunks: res.chunks?.length ? res.chunks : [{ fileName: 'bundle.js', code: res.code, isEntry: true }] };

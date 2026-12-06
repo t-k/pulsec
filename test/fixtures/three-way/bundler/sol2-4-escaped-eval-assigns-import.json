@@ -1,0 +1,41 @@
+{
+  "suite": "bundler",
+  "name": "sol2-4-escaped-eval-assigns-import",
+  "description": "`(\\u0065val)(\"x=2\")` cannot assign an import: Node throws a TypeError; the bundle fails with the agreed diagnostic.",
+  "origin": "Sol review 2 #4",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "import { x } from \"./d.mjs\";\ntry { (\\u0065val)(\"x=2\"); } catch (e) { globalThis.err = e.name; }\nglobalThis.__fz = [x, globalThis.err];\n",
+    "d.mjs": "export let x = 1;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "suite": "bundler",
+  "name": "sol2-2-export-star-cjs-hidden-by-explicit-export",
+  "description": "Every name of the CommonJS module under `export *` is hidden by an export of the module: no key of it is read.",
+  "origin": "Sol review 2 #2",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "import { x } from \"./b.mjs\";\nglobalThis.__fz = [x];\n",
+    "b.mjs": "export const x = 3;\nexport * from \"./d.cjs\";\n",
+    "d.cjs": "exports.x = 2;\nmodule.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error(\"ownKeys\"); } });\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

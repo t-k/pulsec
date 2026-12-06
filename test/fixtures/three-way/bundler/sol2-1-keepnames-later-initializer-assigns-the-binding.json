@@ -1,0 +1,44 @@
+{
+  "suite": "bundler",
+  "name": "sol2-1-keepnames-later-initializer-assigns-the-binding",
+  "description": "keepNames: a later initializer of the same statement assigns the renamed binding a number. 3b3e21d sets .name on it after the statement and throws.",
+  "origin": "Sol review 2 #1",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "import { f as g } from \"./d.mjs\";\nexport const f = 2;\nglobalThis.__fz = [g];\n",
+    "d.mjs": "export let f = () => 0, dummy = (f = 1);\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "keepNames": true
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    }
+  ]
+}

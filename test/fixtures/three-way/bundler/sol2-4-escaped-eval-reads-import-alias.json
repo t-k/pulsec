@@ -1,0 +1,41 @@
+{
+  "suite": "bundler",
+  "name": "sol2-4-escaped-eval-reads-import-alias",
+  "description": "`\\u0065val(\"zz\")` is a direct eval and reads the import alias.",
+  "origin": "Sol review 2 #4",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "import { y as zz } from \"./d.mjs\";\nglobalThis.__fz = [\\u0065val(\"zz\"), (\\u0065val)(\"zz + 1\")];\n",
+    "d.mjs": "export const y = 42;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

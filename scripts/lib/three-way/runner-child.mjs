@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { canon } from './judge.mjs';
+import { canon, setOwn } from './judge.mjs';
 
 const require = createRequire(import.meta.url);
 let unhandled = 0;
@@ -41,8 +41,8 @@ function exportsOf(obj) {
   for (const k of keys.sort()) {
     if (HIDDEN_EXPORT_KEYS.has(k)) continue;
     let v;
-    try { v = obj[k]; } catch (err) { out[k] = { $t: 'throws', name: String(err?.name) }; continue; }
-    out[k] = canon(v);
+    try { v = obj[k]; } catch (err) { setOwn(out, k, { $t: 'throws', name: String(err?.name) }); continue; }
+    setOwn(out, k, canon(v));
   }
   return out;
 }

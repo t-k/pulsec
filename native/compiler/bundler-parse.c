@@ -14,6 +14,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->path);
   free(m->raw_src);
   free(m->js);
+  free(m->esc_ident_starts);
   free(m->ts_runs);
   free(m->parse_error);
   free(m->aux_ns_exp_name);
@@ -470,6 +471,27 @@ static inline bool b_tok_eq(const uint8_t *s, const bnd_tok_t *t, const char *li
 
 static inline bool b_is_p(const uint8_t *s, const bnd_tok_t *t, uint8_t ch) {
   return t->kind == BT_PUNCT && t->len == 1U && s[t->start] == ch;
+}
+
+static bool b_bytes_have(const uint8_t *s, uint32_t len, const char *w) {
+  uint32_t wl = (uint32_t)strlen(w);
+  for (uint32_t i = 0; i + wl <= len; i++) if (memcmp(s + i, w, wl) == 0) return true;
+  return false;
+}
+
+/* A direct eval outside every function, called at the `(` token `open`. The wrapper of a cjs or iife bundle does not
+ * give its code the `this` and the missing `arguments` of an ES module. Note what the code is seen to read: only a
+ * single string literal (or a template without substitutions) is read here. Code built at run time is not known;
+ * reading either word at the top level of an ES module has no use, so such an eval is let through. */
+static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *toks, uint32_t open, uint32_t te) {
+  m->has_top_direct_eval = true;
+  if (open + 2U > te) return;
+  const bnd_tok_t *lit = &toks[open + 1U];
+  const bnd_tok_t *close = &toks[open + 2U];
+  if (lit->kind != BT_STRING && lit->kind != BT_TEMPLATE) return;
+  if (close->kind != BT_PUNCT || close->len != 1U || src[close->start] != ')') return;
+  if (b_bytes_have(src + lit->start, lit->len, "this")) m->top_eval_reads_this = true;
+  if (b_bytes_have(src + lit->start, lit->len, "arguments")) m->top_eval_reads_arguments = true;
 }
 
 static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok_t *toks, uint32_t min_k, uint32_t pk, uint32_t cp) {
@@ -1930,14 +1952,15 @@ static uint32_t collect_destr_bindings(
   return result;
 }
 
-/* Words that must keep their escaped spelling: an escaped keyword is not that keyword (`l\u0065t`, `\u0061wait`). */
+/* Words that must keep their escaped spelling: an escaped keyword is not that keyword (`l\u0065t`, `\u0061wait`).
+ * `eval` is not one of them: `\u0065val(x)` is a direct eval like `eval(x)`. */
 static bool b_is_keyword_like(const uint8_t *w, uint32_t len) {
   static const char *const kws[] = {
     "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
     "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
     "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
     "let", "static", "await", "async", "of", "get", "set", "implements", "interface", "package", "private",
-    "protected", "public", "eval", "undefined", "as", "from", "target", "meta",
+    "protected", "public", "undefined", "as", "from", "target", "meta",
   };
   for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
     if (strlen(kws[i]) == len && memcmp(kws[i], w, len) == 0) return true;
@@ -1996,9 +2019,12 @@ static uint32_t b_decode_ident_escape(const uint8_t *js, uint32_t p, uint32_t le
  * Rewrite such identifiers to the decoded spelling so that reference resolution, tree shaking and renaming see
  * one name. The word is padded with spaces to its original length: every source offset stays valid.
  * `toks` locates escapes outside strings, templates, regular expressions and comments. Returns true if `js`
- * changed (the token stream is then stale). */
-static bool b_normalize_escaped_idents(uint8_t *js, uint32_t len, const bnd_tok_t *toks, uint32_t n) {
+ * changed (the token stream is then stale). The start of every rewritten identifier is appended to
+ * `m->esc_ident_starts`: Node does not read an escaped name as an export of a CommonJS module. `*oom` is set if
+ * that list cannot grow. */
+static bool b_normalize_escaped_idents(bnd_mod_t *m, uint8_t *js, uint32_t len, const bnd_tok_t *toks, uint32_t n, bool *oom) {
   bool changed = false;
+  uint32_t esc_cap = 0;
   uint32_t done_until = 0;
   for (uint32_t i = 0; i + 1U < n; i++) {
     const bnd_tok_t *t = &toks[i];
@@ -2026,6 +2052,14 @@ static bool b_normalize_escaped_idents(uint8_t *js, uint32_t len, const bnd_tok_
       any = true;
     }
     if (ok && any && wl > 0U && !(word[0] >= '0' && word[0] <= '9') && !b_is_keyword_like(word, wl)) {
+      if (m->esc_ident_count >= esc_cap) {
+        uint32_t nc = esc_cap ? esc_cap * 2U : 8U;
+        uint32_t *na = (uint32_t *)realloc(m->esc_ident_starts, (size_t)nc * sizeof(uint32_t));
+        if (!na) { *oom = true; return changed; }
+        m->esc_ident_starts = na;
+        esc_cap = nc;
+      }
+      m->esc_ident_starts[m->esc_ident_count++] = ws;
       memcpy(js + ws, word, wl);
       memset(js + ws + wl, ' ', (size_t)(r - ws - wl));
       changed = true;
@@ -2630,10 +2664,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     m->parse_error = bnd_strdup("Out of memory tokenizing module");
     return false;
   }
-  if (len > 0U && memchr(src, '\\', len) != NULL && b_normalize_escaped_idents(m->js, len, toks, n)) {
+  bool esc_oom = false;
+  m->esc_ident_count = 0;
+  if (len > 0U && memchr(src, '\\', len) != NULL && b_normalize_escaped_idents(m, m->js, len, toks, n, &esc_oom)) {
     free(toks);
     toks = NULL;
     n = 0;
+    if (esc_oom) {
+      m->parse_failed = true;
+      m->parse_error = bnd_strdup("Out of memory tokenizing module");
+      return false;
+    }
     if (!b_tokenize(src, len, &toks, &n)) {
       m->parse_failed = true;
       m->parse_error = bnd_strdup("Out of memory tokenizing module");
@@ -3606,7 +3647,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                                 b_is_p(src, &toks[k + ev_close + 1U], '(');
         if (paren_call && toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS)) {
           m->has_direct_eval = true;
-          if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+          if (this_fn_depth == 0U) b_note_top_eval(m, src, toks, k + ev_close + 1U, te);
         } else if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
             b_is_p(src, &toks[k + 1U], '(')) {
           const uint8_t ctx = (obj_sp > 0 && obj_sp <= nest_cap) ? obj_stack[obj_sp - 1U] : 0U;
@@ -3620,7 +3661,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                                        b_tok_eq(src, pv, "get", 3U) || b_tok_eq(src, pv, "set", 3U))));
           if (!is_name && !is_obj_method && !is_cls_method) {
             m->has_direct_eval = true;
-            if (this_fn_depth == 0U) m->has_top_direct_eval = true;
+            if (this_fn_depth == 0U) b_note_top_eval(m, src, toks, k + 1U, te);
           }
         }
       }
@@ -3921,8 +3962,21 @@ static void cjs_names_add(bnd_cjs_names_t *out, char *name) {
   out->names[out->count++] = name;
 }
 
+/* Was the identifier at `start` written with a Unicode escape? */
+static bool cjs_ident_was_escaped(const bnd_mod_t *m, uint32_t start) {
+  uint32_t lo = 0, hi = m->esc_ident_count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (m->esc_ident_starts[mid] < start) lo = mid + 1U;
+    else hi = mid;
+  }
+  return lo < m->esc_ident_count && m->esc_ident_starts[lo] == start;
+}
+
 static void cjs_names_add_tok(bnd_cjs_names_t *out, const uint8_t *src, const bnd_tok_t *t) {
   if (t->kind == BT_STRING) { cjs_names_add(out, unquote_str(src, t)); return; }
+  /* Node's lexer does not read a name written with an escape (`exports.\u0061 = 1`): no static name. */
+  if (out->mod && cjs_ident_was_escaped(out->mod, t->start)) return;
   char *s = (char *)malloc((size_t)t->len + 1U);
   if (s) { memcpy(s, src + t->start, t->len); s[t->len] = '\0'; }
   cjs_names_add(out, s);
@@ -4038,6 +4092,7 @@ static bool cjs_tok_is_assign_op(const uint8_t *src, const bnd_tok_t *t) {
 
 void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
   memset(out, 0, sizeof(*out));
+  out->mod = m;
   if (!m->js) return;
   const uint8_t *src = m->js;
   bnd_tok_t *toks = NULL;
@@ -4064,6 +4119,7 @@ void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out) {
     bool is_module = cjs_tok_is(src, toks, n, k, "module");
     bool is_exports = cjs_tok_is(src, toks, n, k, "exports");
     if (!is_module && !is_exports) continue;
+    if (cjs_ident_was_escaped(m, toks[k].start)) continue; /* `\u0065xports.a = 1`: Node reads no name here */
     bool after_typeof = k > 0U && cjs_tok_is(src, toks, n, k - 1U, "typeof");
     bool is_key = k > 0U && cjs_tok_is(src, toks, n, k + 1U, ":") &&
                   (cjs_tok_is(src, toks, n, k - 1U, "{") || cjs_tok_is(src, toks, n, k - 1U, ","));

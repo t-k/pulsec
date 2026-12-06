@@ -327,6 +327,8 @@ typedef struct {
   uint32_t raw_len;
   uint8_t *js;             /* immutable owned JS after TS/TSX strip (NEVER points to worker scratch!) */
   uint32_t js_len;
+  uint32_t *esc_ident_starts; /* ascending `js` offsets of the identifiers that were written with a Unicode escape */
+  uint32_t esc_ident_count;
   bnd_ts_run_t *ts_runs;   /* optional TS/TSX lowering runs (out->src byte offset map for 3-stage SourceMaps) */
   uint32_t ts_run_count;
   bool is_cjs;             /* uses free `require`, `module.exports`, or `exports.*` */
@@ -342,6 +344,8 @@ typedef struct {
   bool has_eval_or_with;
   bool may_use_top_this;   /* `this` may appear outside every function and method body (arrows and class bodies included):
                             * the ES module code then needs a function called without a receiver. Over-reports. */
+  bool top_eval_reads_this;      /* such an eval is given a string literal that names `this` */
+  bool top_eval_reads_arguments; /* ... or `arguments` */
   bool has_top_direct_eval; /* a direct eval outside every function and method body, where a wrapper's `arguments` is in scope */
   bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
   bool cjs_names_live;     /* CommonJS module whose names (not only the default) a live import, re-export or `export *` of
@@ -428,6 +432,7 @@ typedef struct {
   uint32_t reexport_cap;
   const char *dynamic_reason; /* static string, or NULL */
   bool oom;
+  const bnd_mod_t *mod;       /* the module being scanned (borrowed) */
 } bnd_cjs_names_t;
 void bnd_scan_cjs_export_names(const bnd_mod_t *m, bnd_cjs_names_t *out);
 void bnd_cjs_names_free(bnd_cjs_names_t *n);

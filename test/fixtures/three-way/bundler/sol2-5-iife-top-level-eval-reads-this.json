@@ -1,0 +1,40 @@
+{
+  "suite": "bundler",
+  "name": "sol2-5-iife-top-level-eval-reads-this",
+  "description": "eval(\"this\") at the top level of an ES module is undefined. An iife cannot give it both that and no `arguments`: the build fails with the agreed diagnostic.",
+  "origin": "Sol review 2 #5",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "export {};\nglobalThis.__fz = [eval(\"this\") === undefined];\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

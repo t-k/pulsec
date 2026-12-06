@@ -58,6 +58,11 @@ describe('three-way verdicts', () => {
   it('canon distinguishes NaN, -0, undefined and BigInt, hides function names and records throwing reads', () => {
     assert.deepEqual(canon([NaN, -0, 0, undefined, 1n]), [{ $t: 'NaN' }, { $t: '-0' }, 0, { $t: 'undef' }, { $t: 'bigint', v: '1' }]);
     assert.deepEqual(canon(function named() {}), { $t: 'fn' });
+    // `__proto__` is an own key like any other: it is neither lost nor taken for the prototype.
+    const proto = canon({ ['__proto__']: 17, a: 1 });
+    assert.deepEqual(Object.keys(proto), ['__proto__', 'a']);
+    assert.equal(Object.getPrototypeOf(proto), Object.prototype);
+    assert.notEqual(JSON.stringify(proto), JSON.stringify(canon({ a: 1 })));
     const o = { get bad() { throw new TypeError('x'); }, ok: 1 };
     assert.deepEqual(canon(o), { bad: { $t: 'throws', name: 'TypeError' }, ok: 1 });
     const p = new Proxy({}, { ownKeys() { throw new RangeError('k'); } });

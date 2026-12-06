@@ -6758,6 +6758,23 @@ static inline bool bnd_chunk_needs_cjs_snap(const bnd_graph_t *g, int32_t ci, ui
 }
 
 static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to_chunk, const uint8_t *lazy_mods) {
+  /* ns_read[t]: the namespace object of module t may be built (a namespace import, `import()`, `require()`, or an
+   * `export *` of t in another module). */
+  uint8_t *ns_read = (uint8_t *)calloc(g->mod_count ? g->mod_count : 1U, 1U);
+  if (!ns_read) return false;
+  for (uint32_t i = 0; i < g->mod_count; i++) {
+    const bnd_mod_t *pm = &g->mods[i];
+    for (uint32_t r = 0; r < pm->req_count; r++) {
+      const bnd_req_t *rq = &pm->reqs[r];
+      if (rq->target_mod < 0) continue;
+      if (rq->kind == BND_REQ_DYNAMIC_IMPORT || rq->kind == BND_REQ_REQUIRE || rq->is_star_reexport) ns_read[rq->target_mod] = 1U;
+    }
+    for (uint32_t ii = 0; ii < pm->import_count; ii++) {
+      const bnd_import_binding_t *ib = &pm->imports[ii];
+      if (!ib->is_namespace || ib->req_idx >= pm->req_count) continue;
+      if (pm->reqs[ib->req_idx].target_mod >= 0) ns_read[pm->reqs[ib->req_idx].target_mod] = 1U;
+    }
+  }
   for (uint32_t i = 0; i < g->mod_count; i++) {
     const bnd_mod_t *cm = &g->mods[i];
     if (cm->is_cjs || (lazy_mods && lazy_mods[i])) continue;
@@ -6765,14 +6782,14 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
     if (ci < 0) continue;
     if (cm->import_count > 0U) {
       uint8_t *imp_live = bnd_build_mod_imp_live(cm);
-      if (!imp_live) return false;
+      if (!imp_live) { free(ns_read); return false; }
       for (uint32_t ii = 0; ii < cm->import_count; ii++) {
         const bnd_import_binding_t *ib = &cm->imports[ii];
         if (!imp_live[ii] || ib->is_default || ib->req_idx >= cm->req_count) continue;
         int32_t tm = cm->reqs[ib->req_idx].target_mod;
         if (tm >= 0 && g->mods[tm].is_cjs) {
           uint64_t k = (((uint64_t)(uint32_t)(ci + 1)) << 32) | ((uint64_t)(uint32_t)tm + 1ULL);
-          if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) { free(imp_live); return false; }
+          if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) { free(imp_live); free(ns_read); return false; }
           g->mods[tm].cjs_names_live = true;
         }
       }
@@ -6788,18 +6805,28 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
       if (!dc->cjs_reexport_idx_plus1 || !dc->canonical_name) continue;
       if (dc->stmt_idx < cm->stmt_count && cm->stmts[dc->stmt_idx].is_live) {
         uint64_t k = (((uint64_t)(uint32_t)(ci + 1)) << 32) | ((uint64_t)(uint32_t)tm + 1ULL);
-        if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) return false;
+        if (!bnd_u64_set_add(&g->cjs_snap_pairs, k)) { free(ns_read); return false; }
         g->mods[tm].cjs_names_live = true;
       }
     }
-    /* `export *` of a CommonJS module lists its names whenever the namespace of the module is read. */
+    /* `export *` of a CommonJS module lists its names when a name of this module comes through the star, or when
+     * the namespace of this module may be read. When every name is hidden by an export of this module and nothing
+     * reads the namespace, the CommonJS module is only evaluated. */
     if (cm->any_live) {
-      for (uint32_t r = 0; r < cm->req_count; r++) {
+      bool star_used = ns_read[i] != 0U || (g->opts->flags & TMT_BND_OPT_SPLITTING) != 0;
+      for (uint32_t d = 0; !star_used && d < cm->decl_count; d++) {
+        if (cm->decls[d].is_star_synth || cm->decls[d].from_ns_prop) star_used = true;
+      }
+      for (uint32_t e = 0; !star_used && e < cm->export_count; e++) {
+        if (cm->exports[e].is_star_synth) star_used = true;
+      }
+      for (uint32_t r = 0; star_used && r < cm->req_count; r++) {
         const bnd_req_t *rq = &cm->reqs[r];
         if (rq->is_star_reexport && rq->target_mod >= 0 && g->mods[rq->target_mod].is_cjs) g->mods[rq->target_mod].cjs_names_live = true;
       }
     }
   }
+  free(ns_read);
   return true;
 }
 
@@ -7179,6 +7206,47 @@ static bool bnd_kn_class_has_static_name(const uint8_t *js, uint32_t lbrace, uin
 }
 
 /* `Object.defineProperty(<target>, "name", { value: "<name>", configurable: true });` */
+/* The first `,` outside brackets from `p` (the end of a declarator's initializer), or `end`. */
+static uint32_t bnd_kn_init_comma(const uint8_t *js, uint32_t p, uint32_t end) {
+  while (p < end) {
+    uint8_t c = js[p];
+    if (c == ',') return p;
+    if (c == '"' || c == '\'' || c == '`') {
+      p++;
+      while (p < end && js[p] != c) { if (js[p] == '\\') p++; p++; }
+      p++;
+      continue;
+    }
+    if (c == '(' || c == '[' || c == '{') { p = bnd_kn_skip_group(js, p, end); continue; }
+    if (c == ')' || c == ']' || c == '}') return end;
+    if (c == '/' && p + 1U < end && (js[p + 1U] == '/' || js[p + 1U] == '*')) { p = bnd_kn_skip_ws(js, p, end); continue; }
+    p++;
+  }
+  return end;
+}
+
+/* For a declarator that is not the last of its statement: the `,` that ends its initializer (which starts at
+ * `init`), or `end` if it cannot be placed for certain. `next_name` is where the next name of the statement is
+ * declared. Only white space, comments and the opening of a pattern (`[`, `{`, an elision) may stand between that
+ * comma and the next name: a comma found inside a literal by mistake is followed by the end of that literal. */
+static uint32_t bnd_kn_declarator_end(const uint8_t *js, uint32_t init, uint32_t next_name, uint32_t end) {
+  uint32_t comma = bnd_kn_init_comma(js, init, end);
+  if (comma >= next_name) return end;
+  uint32_t p = comma + 1U;
+  for (;;) {
+    p = bnd_kn_skip_ws(js, p, next_name);
+    if (p >= next_name) return p == next_name ? comma : end;
+    if (js[p] != '[' && js[p] != '{' && js[p] != ',') return end;
+    p++;
+  }
+}
+
+static void bnd_kn_append_name_arg(tmt_min_buf_t *b, const char *name) {
+  buf_cstr(b, ", \"name\", { value: ");
+  bnd_json_append_escaped(b, (const uint8_t *)name, strlen(name));
+  buf_cstr(b, ", configurable: true })");
+}
+
 static void bnd_kn_append_fix(tmt_min_buf_t *b, const char *target, const char *name) {
   buf_cstr(b, "Object.defineProperty(");
   buf_cstr(b, target);
@@ -7346,7 +7414,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
 
   /* Collect all byte patches for live statements */
   bool keep_names = (g->opts->flags & TMT_BND_OPT_KEEP_NAMES) != 0;
-  uint32_t pcap = m->decl_count * (keep_names ? 2U : 1U) + m->ref_count * 3U + m->req_count + 16U;
+  uint32_t pcap = m->decl_count * (keep_names ? 3U : 1U) + m->ref_count * 3U + m->req_count + 16U;
   uint32_t tcap = pcap;
   patch_t *patches = (patch_t *)malloc((size_t)pcap * sizeof(patch_t));
   char **temp_strs = (char **)calloc(tcap, sizeof(char *));
@@ -7410,6 +7478,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
     const char *orig = dc->name_start == UINT32_MAX ? "default" : dc->name;
     if (!orig || strcmp(orig, dc->canonical_name) == 0) continue;
     uint32_t lbrace = UINT32_MAX;
+    uint32_t init_eq = UINT32_MAX;
     int anon = 0;
     if (dc->kind == BND_DECL_FUNCTION) {
       if (dc->name_start == UINT32_MAX && !st->is_anon_default_fn) continue;
@@ -7430,9 +7499,44 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       uint32_t q = bnd_kn_skip_ws(m->js, dc->name_start + dc->name_len, st_end);
       if (q < st_end && m->js[q] == '=' && !(q + 1U < st_end && (m->js[q + 1U] == '=' || m->js[q + 1U] == '>'))) {
         anon = bnd_kn_anon_fn_at(m->js, q + 1U, st_end, &lbrace);
+        init_eq = q;
       }
     }
-    if (anon == 1) {
+    /* A later declarator of the same statement runs before the statement ends and may read the name, freeze the
+     * function or assign the binding: the name is then set where the function is created. */
+    uint32_t next_name = UINT32_MAX;
+    if (anon == 1 && init_eq != UINT32_MAX) {
+      for (uint32_t o = 0; o < m->decl_count; o++) {
+        const bnd_decl_t *od = &m->decls[o];
+        if (od->stmt_idx == dc->stmt_idx && od->name_start != UINT32_MAX && od->name_start > dc->name_start &&
+            od->name_start < next_name) next_name = od->name_start;
+      }
+    }
+    if (anon == 1 && next_name != UINT32_MAX) {
+      uint32_t comma = next_name < st_end ? bnd_kn_declarator_end(m->js, init_eq + 1U, next_name, st_end) : st_end;
+      tmt_min_buf_t fix;
+      tmt_min_buf_init(&fix);
+      if (comma < st_end) {
+        /* `f = () => 0, g = ...` -> `f = Object.defineProperty(() => 0, "name", { ... }), g = ...` */
+        bnd_kn_append_name_arg(&fix, orig);
+        char *tail = fix.oom ? NULL : bnd_strndup((const char *)fix.data, fix.len);
+        tmt_min_buf_free(&fix);
+        if (!tail) { m->emit_failed = true; break; }
+        temp_strs[tcount++] = tail;
+        patches[pcount++] = (patch_t){ init_eq, init_eq + 1U, "= Object.defineProperty(", false, 0 };
+        patches[pcount++] = (patch_t){ comma, comma, tail, false, 0 };
+      } else {
+        /* The end of the initializer is not certain: set the name after the statement, and only if the binding
+         * still holds a function that takes it. */
+        buf_cstr(&kn_after[dc->stmt_idx], "typeof ");
+        buf_cstr(&kn_after[dc->stmt_idx], dc->canonical_name);
+        buf_cstr(&kn_after[dc->stmt_idx], " === \"function\" && Reflect.defineProperty(");
+        buf_cstr(&kn_after[dc->stmt_idx], dc->canonical_name);
+        bnd_kn_append_name_arg(&kn_after[dc->stmt_idx], orig);
+        tmt_min_buf_push(&kn_after[dc->stmt_idx], ';');
+        tmt_min_buf_free(&fix);
+      }
+    } else if (anon == 1) {
       bnd_kn_append_fix(&kn_after[dc->stmt_idx], dc->canonical_name, orig);
     } else if (anon == 2 && !bnd_kn_class_has_static_name(m->js, lbrace, st_end)) {
       tmt_min_buf_t fix;
@@ -10656,34 +10760,53 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     return false;
   }
 
-  /* An iife runs ES module code that may read its top-level `this` in a function called without a receiver, whose
-   * `arguments` a direct eval outside the functions of a module would see (an ES module has none). Fail rather than
-   * let the eval read them. */
-  if (opts->format == TMT_BND_FMT_IIFE) {
-    for (uint32_t ci = 0; ci < cplan_count; ci++) {
-      const bnd_chunk_plan_t *pc = &cplans[ci];
-      if (!bnd_chunk_may_use_top_this(&g, pc)) continue;
-      const bnd_mod_t *ev = NULL, *th = NULL;
-      for (uint32_t i = 0; i < pc->mod_count; i++) {
+  /* A direct eval outside the functions of an ES module sees no `arguments`, and `this` is undefined. A script has no
+   * such place: in a function the eval sees the function's `arguments`, and in an arrow function it sees the `this` of
+   * the script (the global object). ES module code of a cjs bundle, and a module that is evaluated lazily, runs in a
+   * function. An iife runs it in an arrow function, or in a function called without a receiver if the code itself
+   * may read its top-level `this`. Fail if the eval is seen to read what its place gets wrong (b_note_top_eval). */
+  for (uint32_t ci = 0; ci < cplan_count; ci++) {
+    const bnd_chunk_plan_t *pc = &cplans[ci];
+    const bool iife_fn = opts->format == TMT_BND_FMT_IIFE && bnd_chunk_may_use_top_this(&g, pc);
+    const bnd_mod_t *ev = NULL, *th = NULL;
+    bool reads_arguments = false;
+    for (uint32_t i = 0; i < pc->mod_count && !ev; i++) {
+      const bnd_mod_t *m = &g.mods[pc->mods[i]];
+      if (m->is_cjs || !m->any_live || !m->has_top_direct_eval || !bnd_mod_is_known_esm(m)) continue;
+      const bool lazy_fn = !splitting && lazy_mods && lazy_mods[pc->mods[i]];
+      const bool in_fn = lazy_fn || iife_fn || opts->format == TMT_BND_FMT_CJS;
+      const bool in_arrow = !in_fn && opts->format == TMT_BND_FMT_IIFE;
+      if (in_fn && m->top_eval_reads_arguments) { ev = m; reads_arguments = true; }
+      else if (in_arrow && m->top_eval_reads_this) ev = m;
+    }
+    if (!ev) continue;
+    if (reads_arguments && iife_fn) {
+      for (uint32_t i = 0; i < pc->mod_count && !th; i++) {
         const bnd_mod_t *m = &g.mods[pc->mods[i]];
-        if (m->is_cjs || !m->any_live) continue;
-        if (!ev && m->has_top_direct_eval && bnd_mod_is_known_esm(m)) ev = m;
-        if (!th && m->may_use_top_this) th = m;
+        if (!m->is_cjs && m->any_live && m->may_use_top_this) th = m;
       }
-      if (!ev || !th) continue;
-      char err[1536];
-      snprintf(err, sizeof(err),
+    }
+    char err[1536];
+    if (th) snprintf(err, sizeof(err),
                "Module '%.500s' calls eval() directly, and module '%.500s' may read `this` at its top level: the iife format "
                "then runs ES module code in a function called without a receiver, whose `arguments` the eval would see "
-               "(an ES module has none); use an indirect eval, or the esm or cjs format",
+               "(an ES module has none); use an indirect eval, or the esm format",
                ev->path ? ev->path : "<unknown>", th->path ? th->path : "<unknown>");
-      free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
-      free(split_ns_owner); free(split_ns_cross);
-      for (uint32_t cj = 0; cj < cplan_count; cj++) { free(cplans[cj].mods); free(cplans[cj].file_name); }
-      free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
-      out->error_message = bnd_strdup(err);
-      return false;
-    }
+    else if (reads_arguments) snprintf(err, sizeof(err),
+               "Module '%.500s' calls eval() directly outside its functions, and the code reads `arguments`: here the "
+               "bundle runs ES module code in a function, whose `arguments` the eval would see (an ES module has none); "
+               "use an indirect eval, or the esm format",
+               ev->path ? ev->path : "<unknown>");
+    else snprintf(err, sizeof(err),
+               "Module '%.500s' calls eval() directly outside its functions, and the code reads `this`: the iife format "
+               "runs ES module code in an arrow function, where the eval would see the `this` of the script (an ES module "
+               "has undefined); write `undefined`, or use the esm or cjs format", ev->path ? ev->path : "<unknown>");
+    free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
+    free(split_ns_owner); free(split_ns_cross);
+    for (uint32_t cj = 0; cj < cplan_count; cj++) { free(cplans[cj].mods); free(cplans[cj].file_name); }
+    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+    out->error_message = bnd_strdup(err);
+    return false;
   }
 
   /* An esm entry lists its names in `export { ... }`: it lists the names Node detects in the source of a CommonJS module

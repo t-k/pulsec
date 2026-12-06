@@ -1,0 +1,44 @@
+{
+  "suite": "bundler",
+  "name": "sol2-1-keepnames-later-initializer-freezes-the-function",
+  "description": "keepNames: a later initializer of the same statement freezes the renamed function and reads its name.",
+  "origin": "Sol review 2 #1",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
+  "files": {
+    "entry.mjs": "import { f as g, n } from \"./d.mjs\";\nexport const f = 2;\nglobalThis.__fz = [typeof g, g.name, n];\n",
+    "d.mjs": "export let f = () => 0, n = Object.freeze(f).name;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "keepNames": true
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    }
+  ]
+}

@@ -3,8 +3,8 @@
   "name": "sol2-7-namespace-reexport-with-string-name",
   "description": "`export * as \"x-y\" from \"./a\"`: the namespace is exported under a string name.",
   "origin": "Sol review 2 #7",
-  "expect": "preexisting",
-  "expectAgainst": "main d0340c5 (candidate 3b3e21d)",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate b65405e+)",
   "files": {
     "a.ts": "export const x = 1;\n",
     "index.ts": "export * as \"x-y\" from \"./a\";\n"

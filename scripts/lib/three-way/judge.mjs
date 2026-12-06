@@ -20,6 +20,11 @@ export const VERDICT = Object.freeze({
   SKIP: 'skip',
 });
 
+/** Sets an own property: an assignment to the key `__proto__` would set the prototype and lose the key. */
+export function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 /** Build failures that the project agreed to accept instead of a matching value. */
 export const AGREED_DIAGNOSTICS = [
   /calls eval\(\) directly/,
@@ -89,8 +94,8 @@ export function canon(v, depth = 0, seen = new Set()) {
     const out = {};
     for (const k of Object.keys(v).sort()) {
       let x;
-      try { x = v[k]; } catch (err) { out[k] = { $t: 'throws', name: String(err?.name) }; continue; }
-      out[k] = canon(x, depth + 1, seen);
+      try { x = v[k]; } catch (err) { setOwn(out, k, { $t: 'throws', name: String(err?.name) }); continue; }
+      setOwn(out, k, canon(x, depth + 1, seen));
     }
     return out;
   } catch (err) {
