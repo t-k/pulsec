@@ -1474,3 +1474,39 @@ test('a split CommonJS getter that throws still throws when the namespace proper
     assert.equal((await import(path.join(out, 'e.js'))).read(), 'read x', `minify=${minify}`);
   }
 }));
+
+test('multiple entries without splitting count shared dependencies once in totalModules and liveModules', withTmp('pulsec-sol22-totals-', async (tmp) => {
+  const unusedShared = {
+    '/v/package.json': '{"sideEffects":false}',
+    '/v/a.mjs': 'import { shared } from "./dep.mjs"; export const a = 1;\n',
+    '/v/b.mjs': 'import { shared } from "./dep.mjs"; export const b = 2;\n',
+    '/v/dep.mjs': 'export const shared = 3;\n',
+  };
+  const usedShared = {
+    '/v/package.json': '{"sideEffects":false}',
+    '/v/a.mjs': 'import { shared } from "./dep.mjs"; export const a = shared + 1;\n',
+    '/v/b.mjs': 'import { shared } from "./dep.mjs"; export const b = shared + 2;\n',
+    '/v/dep.mjs': 'export const shared = 3;\n',
+  };
+  for (const splitting of [false, true]) {
+    const rUnused = bundle({ entries: ['/v/a.mjs', '/v/b.mjs'], splitting, format: 'esm', files: unusedShared });
+    assert.equal(rUnused.totalModules, 3, `unused splitting=${splitting}`);
+    assert.equal(rUnused.liveModules, 2, `unused splitting=${splitting}`);
+    const outUnused = path.join(tmp, `unused-${splitting}`);
+    fs.mkdirSync(outUnused, { recursive: true });
+    fs.writeFileSync(path.join(outUnused, 'package.json'), '{"type":"module"}');
+    for (const chunk of rUnused.chunks) fs.writeFileSync(path.join(outUnused, chunk.fileName), chunk.code);
+    assert.equal((await import(path.join(outUnused, 'a.js'))).a, 1);
+    assert.equal((await import(path.join(outUnused, 'b.js'))).b, 2);
+
+    const rUsed = bundle({ entries: ['/v/a.mjs', '/v/b.mjs'], splitting, format: 'esm', files: usedShared });
+    assert.equal(rUsed.totalModules, 3, `used splitting=${splitting}`);
+    assert.equal(rUsed.liveModules, 3, `used splitting=${splitting}`);
+    const outUsed = path.join(tmp, `used-${splitting}`);
+    fs.mkdirSync(outUsed, { recursive: true });
+    fs.writeFileSync(path.join(outUsed, 'package.json'), '{"type":"module"}');
+    for (const chunk of rUsed.chunks) fs.writeFileSync(path.join(outUsed, chunk.fileName), chunk.code);
+    assert.equal((await import(path.join(outUsed, 'a.js'))).a, 4);
+    assert.equal((await import(path.join(outUsed, 'b.js'))).b, 5);
+  }
+}));

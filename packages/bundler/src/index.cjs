@@ -125,6 +125,12 @@ function bundleEachEntry(cfg) {
     merged.totalModules += res.totalModules;
     merged.liveModules += res.liveModules;
   }
+  // Shared dependencies across distinct entries must be counted once in graph-wide module totals, matching splitting: true.
+  if (done.size > 1) {
+    const whole = native.bundleNative(cfg);
+    merged.totalModules = whole.totalModules;
+    merged.liveModules = whole.liveModules;
+  }
   return merged;
 }
 
