@@ -5354,9 +5354,10 @@ typedef struct {
   bool esm_in_function;          /* cjs/iife: ES module code runs inside a function that has `arguments` */
 } emit_ctx_t;
 
-/* Script hosts and CommonJS loaders may evaluate the same IIFE in different scopes.
- * Compile a fixed global reader on first use, before performing the observable lookup.
- * Hosts which disable string compilation use the reader supplied by the output format. */
+/* CommonJS output runs inside Node's module function, whose `arguments` hides the global one, so a
+ * fixed global reader is compiled on first use (indirect eval runs in the global scope); hosts which
+ * disable string compilation use the reader supplied by the output format. IIFE output never uses
+ * this: it passes SCRIPT_ARGS from the script's top level instead. */
 static const char *const ARGS_READER =
   "(fallback => { let read; return soft => { if (!read) { try {"
   " read = (0, eval)('soft => soft ? typeof arguments : arguments');"
@@ -12202,10 +12203,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
     if (opts->format == TMT_BND_FMT_IIFE) {
       buf_cstr(&buf, "})(");
-      if (need_args_helper) {
-        buf_cstr(&buf, ARGS_READER);
-        buf_cstr(&buf, SCRIPT_ARGS);
-      }
+      /* An IIFE is a browser script: no string compilation (`eval`), which a Content-Security-Policy
+       * without 'unsafe-eval' would refuse and report. The reader is an arrow passed in from the
+       * script's top level, so it sees the global lexical environment directly. */
+      if (need_args_helper) buf_cstr(&buf, SCRIPT_ARGS);
       buf_cstr(&buf, ");\n");
     }
 
