@@ -74,6 +74,7 @@ An ES module that imports a CommonJS module sees it the way esbuild and webpack 
 - A CommonJS module is wrapped as `function (exports, module)`. Its top-level `arguments` has length 2, and `arguments[1]` is `module`. Node.js passes five arguments (`exports`, `require`, `module`, `__filename`, `__dirname`). Use the named bindings.
 - Free references to `require`, `__filename` and `__dirname` are left as they are. With `format: 'cjs'`, and with `format: 'iife'` loaded as a CommonJS file, they refer to the output file, not to the source file. With `format: 'esm'` they are not defined unless the host defines them.
 - With `format: 'esm'` the whole output is an ES module, so CommonJS modules and plain scripts in it run in strict mode. With `'cjs'` and `'iife'` they keep sloppy mode.
+- With `splitting: true`, the namespace object of an ES module that an `import()` names is built when the chunk of that module loads, not when the `import()` runs. If the module has `export * from './d.cjs'`, the keys of `module.exports` are listed at that time, even when the `import()` never runs. Without `splitting` they are listed when the `import()` runs.
 - An ES module that is reached only through `require()` is evaluated when the bundle starts, in dependency order. Node.js evaluates it when the `require()` call runs, and never if the call does not run.
 
 ### Direct `eval` at the top level of an ES module

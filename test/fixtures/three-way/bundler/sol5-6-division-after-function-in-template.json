@@ -1,0 +1,41 @@
+{
+  "suite": "bundler",
+  "name": "sol5-6-division-after-function-in-template",
+  "description": "A `/` after a function expression in a template substitution divides.",
+  "origin": "Sol review 5 #6",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "entry.mjs": "import { y as x } from \"./d.mjs\";\nexport const v = `${function () {} / x / 2}`;\nglobalThis.__fz = [v];\n",
+    "d.mjs": "export const y = 2;\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

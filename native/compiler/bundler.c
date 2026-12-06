@@ -6780,7 +6780,6 @@ static bool bnd_precompute_cjs_snap_needed(bnd_graph_t *g, const int32_t *mod_to
   for (uint32_t i = 0; i < g->mod_count; i++) {
     const bnd_mod_t *cm = &g->mods[i];
     if (cm->is_cjs || !cm->any_live) continue;
-    if ((g->opts->flags & TMT_BND_OPT_SPLITTING) != 0) ns_read[i] = 1U;
     for (uint32_t d = 0; !ns_read[i] && d < cm->decl_count; d++) {
       if (cm->decls[d].is_star_synth || cm->decls[d].from_ns_prop) ns_read[i] = 1U;
     }

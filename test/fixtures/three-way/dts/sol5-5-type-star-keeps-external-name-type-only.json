@@ -1,0 +1,19 @@
+{
+  "suite": "dts",
+  "name": "sol5-5-type-star-keeps-external-name-type-only",
+  "description": "`export type *` passes on an external name as a type only.",
+  "origin": "Sol review 5 #5",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "lib.d.ts": "declare module \"lib\" {\n  export const x: 1;\n}\n",
+    "a.ts": "export const y = 2;\nexport type * from \"./b\";\n",
+    "b.ts": "export { x } from \"lib\";\n",
+    "index.ts": "export * as ns from \"./a\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "/// <reference path=\"./lib.d.ts\" />\nimport { ns } from \"__MOD__\";\n// @ts-expect-error\nconst x: 1 = ns.x;\nexport { x };\n",
+  "ambient": [
+    "lib.d.ts"
+  ]
+}

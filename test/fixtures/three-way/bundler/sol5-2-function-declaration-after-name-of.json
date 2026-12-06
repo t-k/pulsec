@@ -1,0 +1,40 @@
+{
+  "suite": "bundler",
+  "name": "sol5-2-function-declaration-after-name-of",
+  "description": "A function after the plain name `of` on its own line is a declaration: the next line is a new statement.",
+  "origin": "Sol review 5 #2",
+  "expect": "pass",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "entry.mjs": "let z = 0;\nexport const of = 0;\nof\nfunction f() {}\n(1), z = 2;\nglobalThis.__fz = [z];\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

@@ -173,3 +173,18 @@ test('a var in a class static block is a binding of that block', async () => {
     ]) await compare(body, module);
   }
 });
+
+test('a slash after the body of a function expression divides', async () => {
+  for (const module of [false, true]) {
+    for (const body of [
+      'let x=2; const v=`${function(){} / x / 2}`; return v',
+      'let x=2; const v=function(){} / x / 2; return String(v)',
+      'let x=2; let v; v=function(){} / x / 2; return String(v)',
+      'let x=2; function mk(){ return function(){} / x / 2 } return String(mk())',
+      'let x=2; const v=[function(){} / x / 2, (async function named(){} / x / 2)]; return String(v)',
+      // A declaration ends a statement: a regular expression follows.
+      'let x="x"; function d(){}\n/x/.test(x) && (x="y"); return x',
+      'let x="x"; function g(){ return\nfunction f(){}\n/x/.test(x) } return String(g())',
+    ]) await compare(body, module);
+  }
+});

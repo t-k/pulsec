@@ -698,6 +698,7 @@ test('CommonJS export values are scanned like initializers', () => {
 });
 
 // Computed keys and defaults of a binding pattern are evaluated when the declaration runs.
+// No row is expected to be pure: a pattern reads through the prototype chain of its value, even of a literal.
 const PATTERN_MODULES = [
   ['export const { [f()]: a } = {};'],
   ['export const { [(await import(DEP)).key]: a } = {};'],
@@ -719,20 +720,20 @@ const PATTERN_MODULES = [
   ['export const { a = x0 < 1, z = f() } = {};'],
   ['export const { a = "}" + f(), z } = {};'],
   ['export const { a = () => { g(); }, z = f() } = {};'],
-  ['export const { a = function () { g(); }, z } = {};', true],
-  ['export const { a = (b, c) => [b, c], z } = {};', true],
+  ['export const { a = function () { g(); }, z } = {};'],
+  ['export const { a = (b, c) => [b, c], z } = {};'],
   ['export const { [x0 < x0 > (f())]: a } = {};'],
   ['export const { [(f(), "a")]: a, ...rest } = {};'],
   ['export const [a = sink = 1] = [];'],
   ['export const { a = (0, sink = 1), z } = {};'],
   ['export const { a = [sink = 1] } = {};'],
   ['export const { a = {k: sink = 1} } = {};'],
-  ['export const { b: { c = 1 } = {}, d: { e = 2 } = {} } = {};', true],
+  ['export const { b: { c = 1 } = {}, d: { e = 2 } = {} } = {};'],
   // An array pattern iterates: the iterator comes from Array.prototype, which other code may have replaced.
   ['export const { b: [c = 1] = [], d = () => { g(); }, ...r } = {};'],
-  ['export const { a = (x = 1) => x, z } = {};', true],
-  ['export const { ["k"]: a } = {};', true],
-  ['export const { 0: a, "b": c, d: { e }, ...rest } = { d: {} };', true],
+  ['export const { a = (x = 1) => x, z } = {};'],
+  ['export const { ["k"]: a } = {};'],
+  ['export const { 0: a, "b": c, d: { e }, ...rest } = { d: {} };'],
   ['export const [a, , b = 1, ...c] = [];'],
   ['export let { [f()]: a } = {}, b = 1;'],
   ['export var { a = 1 } = {}, [b = f()] = [];'],
@@ -741,7 +742,7 @@ const PATTERN_MODULES = [
   ['let [a = f()] = []; export { a };'],
   ['var { b: [c = import(DEP)] } = { b: [] };'],
   ['const { a = f(), z } = {}; export const y = 1;'],
-  ['const { a = 1, z } = {}; export const y = 1;', true],
+  ['const { a = 1, z } = {}; export const y = 1;'],
   ['for (const { [f()]: a } of [{}]) {}'],
   ['for (const { [(await import(DEP)).key]: a } of [{}]) {}'],
   ['for (var [a = import(DEP)] of [[]]) {}'],
@@ -1462,9 +1463,10 @@ test('a binding pattern that reads a getter, a proxy or an iterator is never rep
   for (const source of ['export const [x] = [];', 'export const [a, b] = [1, 2];', 'export const { a: [b] } = { a: [1] };', 'export const { length } = "abc";']) {
     assert.notEqual(status(source), 'pure', source);
   }
-  // An object literal that defines no accessor or method runs nothing, and a computed key is no array pattern.
-  for (const source of ['export const { x } = { x: 1 };', 'export const { a: { b } } = { a: { b: 1 } };',
-    'export const { f } = { f: function () { g(); } };', 'export const { ["k"]: a } = {};', 'export const { x = [1] } = {};']) {
-    assert.equal(status(source), 'pure', source);
+  // A literal reads through its prototype chain too: an inherited getter, or one on Object.prototype.
+  for (const source of ['const proto = { get x() { globalThis.r = 1; return 2; } };\nexport const { x = /x/ } = { __proto__: proto };',
+    'const proto = { get x() { return 2; } };\nexport const { x } = { __proto__: proto };', 'export const { x } = { x: 1 };',
+    'export const { a: { b } } = { a: { b: 1 } };', 'export const { ["k"]: a } = {};', 'export const { x = [1] } = {};']) {
+    assert.notEqual(status(source), 'pure', source);
   }
 });

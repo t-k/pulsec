@@ -613,10 +613,19 @@ static bool b_fn_expr_body_opens(const uint8_t *src, const bnd_tok_t *toks, uint
       b_tok_eq(src, &toks[fi - 1U], "async", 5U) && !(toks[fi].flags & BTF_HAD_NL)) fi--;
   if (fi == 0U) return false; /* a declaration at the start of the file */
   const bnd_tok_t *pv = &toks[fi - 1U];
+  if (pv->kind == BT_TEMPLATE) {
+    /* `${function () {} / x}` */
+    return pv->len >= 2U && src[pv->start + pv->len - 2U] == '$' && src[pv->start + pv->len - 1U] == '{';
+  }
   if (pv->kind == BT_IDENT) {
-    static const char *const kw[] = { "return", "typeof", "void", "new", "delete", "yield", "await", "in", "of", "instanceof", "throw" };
+    /* `of` may be a plain name that ends a statement, so a function after it is taken as a declaration. */
+    static const char *const kw[] = { "typeof", "void", "new", "delete", "in", "instanceof" };
+    static const char *const asi_kw[] = { "return", "throw", "yield", "await" };
     if (pv->flags & BTF_PROP_ACCESS) return false;
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++) if (b_tok_eq(src, pv, kw[i], (uint32_t)strlen(kw[i]))) return true;
+    /* A line break after `return` or `yield` ends the statement: a declaration follows. */
+    if (toks[fi].flags & BTF_HAD_NL) return false;
+    for (size_t i = 0; i < sizeof(asi_kw) / sizeof(asi_kw[0]); i++) if (b_tok_eq(src, pv, asi_kw[i], (uint32_t)strlen(asi_kw[i]))) return true;
     return false;
   }
   if (pv->kind != BT_PUNCT) return false;
@@ -843,7 +852,11 @@ static bool b_tokenize(const uint8_t *src, uint32_t len, bnd_tok_t **out_toks, u
         }
         if (pos >= len) break;
         if (src[pos] == c) { pos++; break; }
-        if (src[pos] == '\\') { pos += (pos + 1U < len) ? 2U : 1U; continue; }
+        if (src[pos] == '\\') {
+          /* A line continuation may be CR LF: both belong to it. */
+          pos += (pos + 2U < len && src[pos + 1U] == '\r' && src[pos + 2U] == '\n') ? 3U : (pos + 1U < len) ? 2U : 1U;
+          continue;
+        }
         if (src[pos] == '\n' || src[pos] == '\r') break;
         pos++;
       }
@@ -2528,8 +2541,10 @@ static void bnd_note_anon_init(bnd_mod_t *m, int32_t di, const uint8_t *src, con
       const bnd_tok_t *pv = &toks[e - 1U];
       /* `() => function () <newline> { }`: the `{` opens the body of the header before it. */
       if (b_is_p(src, &toks[e], '{')) {
+        /* The body of the arrow function, function or class whose header stands before it, or an object after an
+         * operator; else a block, and the statement ended. */
         uint32_t close = find_close(src, toks, se + 1U, e, '{', '}');
-        if (close > se || !(toks[close].flags & BTF_EXPR_VALUE)) break; /* a block: the statement ended */
+        if (!b_tok_eq(src, pv, "=>", 2U) && (close > se || !(toks[close].flags & BTF_EXPR_VALUE))) break;
       } else if (bnd_asi_ends_expr(src, pv, &toks[e])) break;
       else {
       bool pv_wants_operand = pv->kind == BT_PUNCT && !b_is_p(src, pv, ')') && !b_is_p(src, pv, ']') &&
@@ -2649,7 +2664,8 @@ static void b_note_top_eval(bnd_mod_t *m, const uint8_t *src, const bnd_tok_t *t
   uint32_t cn = 0;
   if (code && b_tokenize((const uint8_t *)code, (uint32_t)strlen(code), &ct, &cn)) {
     bool nested_eval = false;
-    reads_this = reads_arguments = false;
+    /* A name written with an escape in the code (`\u0061rguments`) is not read here: any name may be meant. */
+    reads_this = reads_arguments = strstr(code, "\\u") != NULL;
     for (uint32_t i = 0; i < cn; i++) {
       if (ct[i].kind != BT_IDENT || (ct[i].flags & BTF_PROP_ACCESS)) continue;
       char *w = b_ident_text((const uint8_t *)code, &ct[i]);

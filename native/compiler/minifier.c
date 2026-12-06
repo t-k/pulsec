@@ -754,6 +754,56 @@ static bool brace_starts_object_literal(const uint8_t *src, const min_tok_vec_t 
   return false;
 }
 
+/* True when a `{` that comes next opens the body of a function expression: `function [*] [name] (...)` stands
+ * before it, with the `function` (or its `async`) where an operand is expected. The `}` of that body ends an
+ * operand, so a `/` after it divides. */
+static bool brace_opens_function_expr_body(const uint8_t *src, const min_tok_vec_t *out) {
+  uint32_t i = last_code_tok(out);
+  if (i == UINT32_MAX || !is_punct_ch(src, &out->items[i], ')')) return false;
+  uint32_t depth = 1U;
+  while (depth > 0U) {
+    i = prev_code_tok(out, i);
+    if (i == UINT32_MAX) return false;
+    if (is_punct_ch(src, &out->items[i], ')')) depth++;
+    else if (is_punct_ch(src, &out->items[i], '(')) depth--;
+  }
+  i = prev_code_tok(out, i);
+  if (i == UINT32_MAX) return false;
+  if (out->items[i].kind == MT_IDENT && !tok_eq(src, &out->items[i], "function", 8U)) i = prev_code_tok(out, i); /* name */
+  if (i != UINT32_MAX && is_punct_ch(src, &out->items[i], '*')) i = prev_code_tok(out, i);
+  if (i == UINT32_MAX || out->items[i].kind != MT_IDENT || (out->items[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) ||
+      !tok_eq(src, &out->items[i], "function", 8U)) return false;
+  uint32_t first = i;
+  uint32_t a = prev_code_tok(out, i);
+  if (a != UINT32_MAX && out->items[a].kind == MT_IDENT && !(out->items[a].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) &&
+      tok_eq(src, &out->items[a], "async", 5U) && !(out->items[i].flags & MTF_HAD_NL)) first = a;
+  uint32_t b = prev_code_tok(out, first);
+  if (b == UINT32_MAX) return false;
+  const min_tok_t *pv = &out->items[b];
+  if (pv->kind == MT_TEMPLATE) {
+    return pv->len >= 2U && src[pv->start + pv->len - 2U] == '$' && src[pv->start + pv->len - 1U] == '{';
+  }
+  if (pv->kind == MT_IDENT) {
+    if (pv->flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) return false;
+    if (tok_eq(src, pv, "typeof", 6U) || tok_eq(src, pv, "void", 4U) || tok_eq(src, pv, "new", 3U) ||
+        tok_eq(src, pv, "delete", 6U) || tok_eq(src, pv, "in", 2U) || tok_eq(src, pv, "instanceof", 10U)) return true;
+    /* A line break after `return` or `yield` ends the statement: a declaration follows. */
+    if (out->items[first].flags & MTF_HAD_NL) return false;
+    return tok_eq(src, pv, "return", 6U) || tok_eq(src, pv, "throw", 5U) || tok_eq(src, pv, "yield", 5U) ||
+           tok_eq(src, pv, "await", 5U);
+  }
+  if (pv->kind != MT_PUNCT) return false;
+  uint8_t c = src[pv->start];
+  if (pv->len == 1U) {
+    if (c == ':') return (pv->flags & MTF_NO_STMT_START) != 0U && !(pv->flags & MTF_CASE_COLON);
+    return c == '=' || c == '(' || c == '[' || c == ',' || c == '?' || c == '!' || c == '+' || c == '-' || c == '*' ||
+           c == '%' || c == '&' || c == '|' || c == '^' || c == '~' || c == '<' || c == '>' || c == '/';
+  }
+  if (pv->len == 2U && (c == '+' || c == '-') && src[pv->start + 1U] == c) return false;
+  if (pv->len == 2U && c == '?' && src[pv->start + 1U] == '.') return false;
+  return true;
+}
+
 static bool token_starts_class_expr(const uint8_t *src, const min_tok_vec_t *out, bool colon_expr, bool had_nl) {
   uint32_t pi = last_code_tok(out);
   if (pi == UINT32_MAX) return false;
@@ -937,6 +987,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
   u32_stack_t tmpl_braces;  u32_stack_init(&tmpl_braces);
   u32_stack_t brace_is_obj; u32_stack_init(&brace_is_obj);
   u32_stack_t brace_open;   u32_stack_init(&brace_open);
+  u32_stack_t brace_fn_expr; u32_stack_init(&brace_fn_expr); /* 1 for the body of a function expression */
   uint32_t brace_depth = 0;
   uint32_t bracket_depth = 0U;
   /* Nesting of braces, brackets and template substitutions together. A control paren records it when it
@@ -1410,6 +1461,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         uint32_t bkind = is_obj ? MIN_BRACE_OBJECT
                        : !is_cls_expr ? MIN_BRACE_BLOCK
                        : cls_was_expr ? MIN_BRACE_CLASS_EXPR : MIN_BRACE_CLASS_DECL;
+        if (!u32_stack_push(&brace_fn_expr, bkind == MIN_BRACE_BLOCK && brace_opens_function_expr_body(src, out) ? 1U : 0U)) { ok = false; goto cleanup; }
         if (!u32_stack_push(&brace_is_obj, bkind) ||
             !u32_stack_push(&brace_open, out->count) ||
             !u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
@@ -1422,6 +1474,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
         uint32_t open_idx = UINT32_MAX;
         if (brace_is_obj.len > 0) bkind = brace_is_obj.data[--brace_is_obj.len];
         if (brace_open.len > 0) open_idx = brace_open.data[--brace_open.len];
+        bool closes_fn_expr = brace_fn_expr.len > 0U && brace_fn_expr.data[--brace_fn_expr.len] != 0U;
         if (tern_stk.len > 1U) tern_stk.len--;
         if (brace_depth > 0) brace_depth--;
         if (brace_nest.len > 0U) brace_nest.len--;
@@ -1434,7 +1487,7 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           flags |= MTF_OBJ_BRACE | MTF_EXPR_VALUE;
           last_closed_obj_open = open_idx;
           regex_allowed = false; /* `{ valueOf(){return 8} } / 2` is division, not regex! */
-        } else if (bkind == MIN_BRACE_CLASS_EXPR) {
+        } else if (bkind == MIN_BRACE_CLASS_EXPR || closes_fn_expr) {
           flags |= MTF_EXPR_VALUE;
           regex_allowed = false; /* `return class {} / 2` is division, not regex! */
         } else {
@@ -1537,6 +1590,7 @@ cleanup:
   u32_stack_free(&tmpl_braces);
   u32_stack_free(&brace_is_obj);
   u32_stack_free(&brace_open);
+  u32_stack_free(&brace_fn_expr);
   return ok;
 }
 #undef MIN_HEAD_LEVEL

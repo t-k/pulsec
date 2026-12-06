@@ -1,0 +1,44 @@
+{
+  "suite": "bundler",
+  "name": "sol5-1-keepnames-arrow-body-on-next-line",
+  "description": "keepNames: the `{` on the line after `=>` is the body of the arrow function.",
+  "origin": "Sol review 5 #1",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "entry.mjs": "import { f as g } from \"./d.mjs\";\nexport const f = 2;\nglobalThis.__fz = [g.name, typeof g()];\n",
+    "d.mjs": "export const f = () =>\n{};\n"
+  },
+  "entry": "entry.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "keepNames": true
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ],
+      "keepNames": true
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "suite": "dts",
+  "name": "sol5-9-external-name-relayed-by-named-reexport",
+  "description": "A namespace holds an external name that an internal module passes on by name.",
+  "origin": "Sol review 5 #9",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "lib.d.ts": "declare module \"lib\" {\n  export const x: 1;\n}\n",
+    "a.ts": "export { x as y } from \"./b\";\n",
+    "b.ts": "export { x } from \"lib\";\n",
+    "index.ts": "export * as ns from \"./a\";\n"
+  },
+  "entry": "index.ts",
+  "consumer": "/// <reference path=\"./lib.d.ts\" />\nimport { ns } from \"__MOD__\";\nconst y: 1 = ns.y;\nexport { y };\n",
+  "ambient": [
+    "lib.d.ts"
+  ]
+}

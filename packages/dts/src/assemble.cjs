@@ -700,7 +700,7 @@ function namespaceLocalName(alias) {
 // trivia anywhere in it (`export /*a*/ * as /*b*/ ns /*c*/ from "./m"`). Other statements stay as written.
 function moduleHeaderText(stmt) {
   if (!/^(?:import|export)\b/.test(stmt) || !/\/[/*]/.test(stmt)) return stmt;
-  if (!/(?:\bfrom|^import)\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))\s*)*["'][^"']*["']\s*;?\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/\s*)*$/.test(stmt)) return stmt;
+  if (!/(?:\bfrom|^import)\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n\r\u2028\u2029]*(?:[\n\r\u2028\u2029]|$))\s*)*["'][^"']*["']\s*;?\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/\s*)*$/.test(stmt)) return stmt;
   if (/^export\s+(?:declare|default)\b/.test(stmt)) return stmt;
   return blankComments(stmt).trim();
 }
@@ -1738,39 +1738,58 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const out = collectModuleExports(file);
     const def = resolveExportTarget(file, 'default');
     if (def) out.set('default', def);
-    const visit = (f, seen) => {
+    const addExternalNamespace = (alias, spec, isType) => {
+      const key = `${spec}\0ns\0*`;
+      let rec = extBindings.get(key);
+      if (!rec) {
+        rec = { spec, kind: 'ns', imported: '*', globalLocal: allocateName(namespaceLocalName(alias)), isType };
+        extBindings.set(key, rec);
+      } else if (!isType) rec.isType = false;
+      out.set(alias, { globalName: rec.globalLocal, typeOnly: isType });
+    };
+    const addExternalNamed = (exported, spec, imported, isType) => {
+      const key = `${spec}\0named\0${imported}`;
+      let rec = extBindings.get(key);
+      if (!rec) {
+        const want = exported === 'default' || RESERVED_WORDS.has(exported) || renderModuleName(exported) !== exported ? '_ext' : exported;
+        rec = { spec, kind: 'named', imported, globalLocal: allocateName(want), isType };
+        extBindings.set(key, rec);
+      } else if (!isType) rec.isType = false;
+      out.set(exported, { globalName: rec.globalLocal, typeOnly: isType });
+    };
+    // `typeOnly`: the module is reached through an `export type *`.
+    const visit = (f, seen, typeOnly) => {
       if (seen.has(f)) return;
       seen.add(f);
       const mod = modules.get(f);
       if (!mod) return;
+      const hidden = name => out.has(name) || (f !== file && name === 'default');
       for (const ext of mod.externalReExports) {
         if (ext.kind === 'ns') {
-          if (out.has(ext.alias) || (f !== file && ext.alias === 'default')) continue;
-          const key = `${ext.spec}\0ns\0*`;
-          let rec = extBindings.get(key);
-          if (!rec) {
-            rec = { spec: ext.spec, kind: 'ns', imported: '*', globalLocal: allocateName(namespaceLocalName(ext.alias)), isType: ext.isType };
-            extBindings.set(key, rec);
-          } else if (!ext.isType) rec.isType = false;
-          out.set(ext.alias, { globalName: rec.globalLocal, typeOnly: ext.isType });
+          if (!hidden(ext.alias)) addExternalNamespace(ext.alias, ext.spec, ext.isType || typeOnly);
         } else if (ext.kind === 'named') {
           for (const it of ext.items) {
-            if (out.has(it.exported) || (f !== file && it.exported === 'default')) continue;
-            const isType = ext.isType || it.isType;
-            const key = `${ext.spec}\0named\0${it.imported}`;
-            let rec = extBindings.get(key);
-            if (!rec) {
-              const want = it.exported === 'default' || RESERVED_WORDS.has(it.exported) || renderModuleName(it.exported) !== it.exported ? '_ext' : it.exported;
-              rec = { spec: ext.spec, kind: 'named', imported: it.imported, globalLocal: allocateName(want), isType };
-              extBindings.set(key, rec);
-            } else if (!isType) rec.isType = false;
-            out.set(it.exported, { globalName: rec.globalLocal, typeOnly: isType });
+            if (!hidden(it.exported)) addExternalNamed(it.exported, ext.spec, it.imported, ext.isType || it.isType || typeOnly);
           }
         }
       }
-      for (const re of mod.reExports) if (re.kind === 'star') visit(re.target, seen);
+      for (const re of mod.reExports) {
+        if (re.kind === 'star') {
+          visit(re.target, seen, typeOnly || re.isType);
+        } else if (re.kind === 'named') {
+          // A name that an internal module passes on from an external one.
+          for (const it of re.items) {
+            if (hidden(it.exported)) continue;
+            const found = resolveExternalNamedExport(re.target, it.imported);
+            if (!found) continue;
+            const isType = found.isType || re.isType || it.isType || typeOnly;
+            if (found.kind === 'ns') addExternalNamespace(it.exported, found.spec, isType);
+            else addExternalNamed(it.exported, found.spec, found.imported, isType);
+          }
+        }
+      }
     };
-    visit(file, new Set());
+    visit(file, new Set(), false);
     return out;
   };
   for (let i = 0; i < internalNamespaces.length; i++) {

@@ -630,6 +630,14 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: `${lib}import { ns } from "./bundle"; const x: 1 = ns.inner.x;`, ambient: lib },
     externalNamed: { files: { 'a.ts': 'export { y as z } from "lib";\nexport const own = 4;\n', 'index.ts': 'export * as ns from "./a";\n' },
       consumer: 'import { ns } from "./bundle"; const z: 2 = ns.z; const o: 4 = ns.own;', ambient: lib },
+    lineCommentCr: { files: { 'a.ts': 'export const x = 2;\n', 'index.ts': 'export * as ns from // note\r"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 2 = ns.x;' },
+    externalRelayedByName: { files: { 'a.ts': 'export { x as y } from "./b";\n', 'b.ts': 'export { x } from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const y: 1 = ns.y;', ambient: lib },
+    externalNamespaceRelayedByName: { files: { 'a.ts': 'export { inner as mid } from "./b";\n', 'b.ts': 'export * as inner from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const y: 2 = ns.mid.y;', ambient: lib },
+    // `export type *` passes on types only: the value read is an error, as in the sources.
+    externalThroughTypeStar: { files: { 'a.ts': 'export const y = 2;\nexport type * from "./b";\n', 'b.ts': 'export { x } from "lib";\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle";\n// @ts-expect-error\nconst x: 1 = ns.x;\nconst t: typeof ns.x = 1; const y: 2 = ns.y;', ambient: lib },
     externalThroughStar: { files: { 'a.ts': 'export * as inner from "lib";\n', 'b.ts': 'export * from "./a";\n', 'index.ts': 'export * as ns from "./b";\n' },
       consumer: 'import { ns } from "./bundle"; const x: 1 = ns.inner.x;', ambient: lib },
   });

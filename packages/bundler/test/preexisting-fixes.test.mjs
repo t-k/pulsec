@@ -1262,3 +1262,42 @@ test('the code of a direct eval with an escaped NUL or a line continuation is di
   // Other escapes are read: no word, no diagnostic.
   assert.equal(reads('globalThis.__r = eval("\'\\u0041\\x41\' + 1");', 'iife'), null);
 }));
+
+test('a function after a name or a line break is a declaration; one in a template substitution is an expression', withTmp('pulsec-sol5-fn-', async (tmp) => {
+  writeFiles(tmp, {
+    'd.mjs': 'export const y = 2;\n',
+    // `of` is a plain name here: the function is a declaration and the next line a new statement.
+    'of.mjs': 'let z = 0;\nexport const of = 0;\nof\nfunction f() {}\n(1), z = 2;\nglobalThis.__r = [z];\n',
+    'of-regex.mjs': 'export const of = 0;\nof\nfunction f() {}\n/foo{1}/.test("foo") && (globalThis.__q = 1);\nglobalThis.__r = [globalThis.__q];\n',
+    'yield.mjs': 'import { y as x } from "./d.mjs";\nfunction* g() { yield\nfunction f() {}\nglobalThis.__r = [/x/.source + x] }\n[...g()];\n',
+    'return.mjs': 'function g() { return\nfunction f() {}\n/x/.test("x") }\nglobalThis.__r = [String(g())];\n',
+    'for-of.mjs': 'const out = [];\nfor (const v of function* () { yield 4 }()) out.push(v);\nglobalThis.__r = out;\n',
+    'template.mjs': 'import { y as x } from "./d.mjs";\nexport const v = `${function () {} / x / 2}`;\nglobalThis.__r = [v, `${1}${function () {} / x / 2}`];\n',
+  });
+  await assertSameAsNode(tmp, ['of.mjs', 'of-regex.mjs', 'yield.mjs', 'return.mjs', 'for-of.mjs', 'template.mjs']);
+}));
+
+test('keepNames reads the body of an arrow function that starts on the next line', withTmp('pulsec-sol5-kn-', async (tmp) => {
+  const entry = 'import { f as g } from "./d.mjs";\nexport const f = 2;\nglobalThis.__r = [g.name, typeof g()];\n';
+  const cases = { newline: 'export const f = () =>\n{};\n', comment: 'export const f = () => /* a\n b */ {};\n', object: 'export const f = () =>\n({});\n' };
+  for (const [name, source] of Object.entries(cases)) {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, { 'e.mjs': entry, 'd.mjs': source });
+    await assertSameAsNode(dir, 'e.mjs', { bundleOptions: { keepNames: true } });
+  }
+}));
+
+test('the code of a direct eval with a CR LF line continuation or an escaped name is diagnosed', withTmp('pulsec-sol5-eval-', async (tmp) => {
+  const reads = (source, format) => {
+    writeFiles(tmp, { 'e.mjs': `export {};\n${source}\n` });
+    try { bundle({ entry: path.join(tmp, 'e.mjs'), format }); return null; } catch (err) { return String(err.message); }
+  };
+  for (const source of ['globalThis.__r = eval("typeof \\\r\narguments");', 'globalThis.__r = eval("typeof \\\\u0061rguments");', 'globalThis.__r = eval("typeof argu\\\\u006dents");']) {
+    assert.match(reads(source, 'cjs') ?? '', /the code reads `arguments`/, JSON.stringify(source));
+    assert.equal(reads(source, 'esm'), null, JSON.stringify(source));
+  }
+  // A string with a CR LF continuation is one token: the words after it are not rewritten.
+  writeFiles(tmp, { 's.mjs': 'import { y as x } from "./d.mjs";\nglobalThis.__r = ["a \\\r\n x", x];\n', 'd.mjs': 'export const y = 2;\n' });
+  await assertSameAsNode(tmp, 's.mjs');
+}));

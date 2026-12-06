@@ -1,0 +1,14 @@
+{
+  "suite": "dts",
+  "name": "sol5-10-line-comment-ended-by-cr",
+  "description": "A line comment after `from` may end with a lone CR.",
+  "origin": "Sol review 5 #10",
+  "expect": "improvement",
+  "expectAgainst": "main d0340c5 (candidate f359cbe+)",
+  "files": {
+    "a.ts": "export const x = 2;\n",
+    "index.ts": "export * as ns from // note\r\"./a\";"
+  },
+  "entry": "index.ts",
+  "consumer": "import { ns } from \"__MOD__\";\nconst x: 2 = ns.x;\nexport { x };\n"
+}

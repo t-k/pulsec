@@ -452,9 +452,7 @@ typedef struct {
   bool has_top_import;
   bool in_type_stmt;
   bool in_export_var;
-  bool decl_array_pattern;     /* that pattern is, or holds, an array pattern: the value is iterated */
   bool decl_destructures;      /* the declarator being read binds a pattern (`{ a }`, `[a]`), seen before its type */
-  bool destructured_literal;   /* its value is a literal: only an accessor or method defined in it runs on the reads */
   bool in_top_var;
   bool in_default_expr;             /* scanning the expression of `export default <expression>` */
   uint8_t init_phase;               /* AN_INIT_*: which part of a declarator is being scanned */
@@ -568,8 +566,6 @@ static inline void an_end_init(an_ctx_t *c) {
   c->cjs_value_init = false;
   c->init_phase = AN_INIT_PATTERN;
   c->decl_destructures = false;
-  c->decl_array_pattern = false;
-  c->destructured_literal = false;
   an_reset_deferred(c);
 }
 
@@ -3869,8 +3865,6 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          * nothing is declared after a `,` there. */
         if (!ctx.in_default_expr) ctx.init_phase = AN_INIT_PATTERN;
         ctx.decl_destructures = false;
-        ctx.decl_array_pattern = false;
-        ctx.destructured_literal = false;
         if (ctx.in_export_var) {
           an_skip_ws_and_comments(&ctx);
           uint32_t pattern_start = ctx.pos;
@@ -3974,20 +3968,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             if (!(ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0)) {
               /* A binding pattern reads the properties of the value, or iterates it: a getter, a proxy or an
                * iterator of the value runs, as with a member access. */
-              if ((ctx.in_export_var || ctx.in_top_var) &&
-                  ctx.decl_destructures) {
-                /* An object literal has no proxy: only an accessor or method that it defines itself can run on
-                 * the reads. Any other value may run a getter, a proxy trap or an iterator; an array literal
-                 * takes its iterator from Array.prototype, which other code may have replaced. */
-                uint32_t saved = ctx.pos;
-                ctx.pos++;
-                an_skip_ws_and_comments(&ctx);
-                bool object_literal = ctx.pos < len && src[ctx.pos] == '{';
-                ctx.pos = saved;
-                if (object_literal && !ctx.decl_array_pattern) ctx.destructured_literal = true;
-                else ctx.has_unknown_effect = true;
+              if ((ctx.in_export_var || ctx.in_top_var) && ctx.decl_destructures) {
+                /* Even a literal value reads through its prototype chain (`{ __proto__: p }`, a name it does not
+                 * define, the iterator of an array), where other code may have put a getter. */
+                ctx.has_unknown_effect = true;
               }
-              ctx.decl_array_pattern = false;
               ctx.decl_destructures = false;
               ctx.init_phase = AN_INIT_VALUE;
               ctx.type_angle_open = 0;
@@ -4058,7 +4043,6 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.params_brace_depth = ctx.brace_depth;
         } else if (after_operand && ctx.brace_depth > 0 && after < len && src[after] == '{') {
           /* `name(...) {` in an object literal defines a method: no call is followed by `{`. */
-          if (ctx.destructured_literal) ctx.has_unknown_effect = true; /* `const { x } = { get x() { ... } }` */
           ctx.pending_arrow_block = false;
           ctx.pending_deferred_body = true;
           ctx.params_brace_depth = ctx.brace_depth;
@@ -4103,16 +4087,6 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if (b == '[') {
-      if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && !an_in_pattern_default(&ctx)) {
-        /* `{ ["k"]: a }`: a `[` at the start of a property of an object pattern is a computed key, no pattern. */
-        uint32_t pb = ctx.pos;
-        while (pb > 0U && an_is_ws(src[pb - 1U])) pb--;
-        bool computed_key = ctx.brace_depth > 0U && ctx.brace_depth < 256U &&
-                            ctx.bracket_depth == ctx.brace_bracket_depth[ctx.brace_depth] &&
-                            ctx.paren_depth == ctx.brace_paren_depth[ctx.brace_depth] &&
-                            pb > 0U && (src[pb - 1U] == '{' || src[pb - 1U] == ',');
-        if (!computed_key) ctx.decl_array_pattern = true;
-      }
       if ((ctx.in_export_var || ctx.in_top_var) && ctx.init_phase == AN_INIT_PATTERN && an_at_statement_depth(&ctx)) {
         ctx.decl_destructures = true; /* the binding of this declarator is a pattern */
       }
