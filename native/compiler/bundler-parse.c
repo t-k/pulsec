@@ -2616,7 +2616,8 @@ static void bnd_prescan_block_decls(
 bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
   if (!strip_to_owned_js(m, want_sm)) {
     m->parse_failed = true;
-    if (!m->parse_error) m->parse_error = bnd_strdup("Failed to strip or allocate module source");
+    /* Every failure but an allocation failure sets its own message. */
+    if (!m->parse_error) m->parse_error = bnd_strdup("Out of memory stripping module source");
     return false;
   }
 

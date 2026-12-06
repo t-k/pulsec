@@ -259,6 +259,8 @@ typedef struct {
   bnd_bool_cache_t se_cache;   /* directory path -> sideEffects (eliminates repeated package.json scans!) */
   bnd_bool_cache_t type_mod_cache; /* directory path -> package.json "type":"module" */
   const tmt_bnd_options_t *opts;
+  /* An allocation failed while resolving (main thread only): a NULL result then means out of memory, not "not found" */
+  bool oom;
 } bnd_resolver_t;
 
 static bool resolver_init(bnd_resolver_t *r, const tmt_bnd_options_t *opts) {
@@ -378,6 +380,15 @@ static uint8_t *resolver_read_file(const bnd_resolver_t *r, const char *p, uint3
 #endif
 }
 
+/* `resolver_read_file` for the resolver on the main thread: a file that is there but cannot be read for want of memory
+ * (a virtual file always is in memory) sets `r->oom`. */
+static uint8_t *resolver_read_file_m(bnd_resolver_t *r, const char *p, uint32_t *out_len) {
+  errno = 0;
+  uint8_t *d = resolver_read_file(r, p, out_len);
+  if (!d && (errno == ENOMEM || (r->count > 0 && resolver_find_vfile(r, p)))) r->oom = true;
+  return d;
+}
+
 static bool resolver_check_side_effects(bnd_resolver_t *r, const char *mod_path) {
   char *dir = path_dirname(mod_path);
   if (!dir) return true;
@@ -484,7 +495,7 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
     static const char *const REMAPS[] = { ".ts", ".tsx", ".js" };
     for (size_t i = 0; i < 3U; i++) {
       char *cand = (char *)malloc(bl + 4U);
-      if (!cand) return NULL;
+      if (!cand) { r->oom = true; return NULL; }
       memcpy(cand, base, bl - 3U);
       strcpy(cand + bl - 3U, REMAPS[i]);
       if (resolver_file_exists(r, cand)) return cand;
@@ -494,7 +505,7 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
     static const char *const REMAPS[] = { ".mts", ".mjs" };
     for (size_t i = 0; i < 2U; i++) {
       char *cand = (char *)malloc(bl + 2U);
-      if (!cand) return NULL;
+      if (!cand) { r->oom = true; return NULL; }
       memcpy(cand, base, bl - 4U);
       strcpy(cand + bl - 4U, REMAPS[i]);
       if (resolver_file_exists(r, cand)) return cand;
@@ -504,20 +515,22 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
     static const char *const REMAPS[] = { ".cts", ".cjs" };
     for (size_t i = 0; i < 2U; i++) {
       char *cand = (char *)malloc(bl + 2U);
-      if (!cand) return NULL;
+      if (!cand) { r->oom = true; return NULL; }
       memcpy(cand, base, bl - 4U);
       strcpy(cand + bl - 4U, REMAPS[i]);
       if (resolver_file_exists(r, cand)) return cand;
       free(cand);
     }
   } else if (resolver_file_exists(r, base)) {
-    return bnd_strdup(base);
+    char *dup = bnd_strdup(base);
+    if (!dup) r->oom = true;
+    return dup;
   }
 
   /* 2. Append runtime extensions */
   for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
     char *cand = (char *)malloc(bl + strlen(EXTS[i]) + 1U);
-    if (!cand) return NULL;
+    if (!cand) { r->oom = true; return NULL; }
     memcpy(cand, base, bl);
     strcpy(cand + bl, EXTS[i]);
     if (resolver_file_exists(r, cand)) return cand;
@@ -527,7 +540,7 @@ static char *resolver_probe(bnd_resolver_t *r, const char *base) {
   /* 3. Directory index.* */
   for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
     char *cand = (char *)malloc(bl + 7U + strlen(EXTS[i]));
-    if (!cand) return NULL;
+    if (!cand) { r->oom = true; return NULL; }
     memcpy(cand, base, bl);
     memcpy(cand + bl, "/index", 6U);
     strcpy(cand + bl + 6U, EXTS[i]);
@@ -1023,7 +1036,7 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
 /* Resolve package.json `exports` / `module` / `browser` / `main` for `subpath` ("." or "./sub").
  * If `exports` is present and blocks/omits `subpath` (e.g. `"./internal": null`), sets `*exports_blocked = true`. */
 static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpath, bool is_require,
-                                    bool *exports_blocked, bool *out_env_cond) {
+                                    bool *exports_blocked, bool *out_env_cond, bool *out_oom) {
   *exports_blocked = false;
   if (out_env_cond) *out_env_cond = false;
   size_t pos = 0;
@@ -1110,6 +1123,7 @@ static char *pkg_json_resolve_entry(const char *s, size_t len, const char *subpa
   }
   if (oom) {
     free(exp_match); free(pat_match); free(f_module); free(f_browser); free(f_main);
+    if (out_oom) *out_oom = true;
     *exports_blocked = true;
     if (out_env_cond) *out_env_cond = true;
     return NULL;
@@ -1224,10 +1238,10 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
   if (!spec || !spec[0]) return NULL;
   if (is_relative_spec(spec)) {
     char *dir = path_dirname(from_file);
-    if (!dir) return NULL;
+    if (!dir) { r->oom = true; return NULL; }
     char *joined = path_join_norm(dir, spec);
     free(dir);
-    if (!joined) return NULL;
+    if (!joined) { r->oom = true; return NULL; }
     char *found = resolver_probe(r, joined);
     free(joined);
     return found;
@@ -1235,21 +1249,25 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
   if (spec[0] == '#') {
     /* Subpath imports (`package.json` `"imports"`): walk up to nearest package.json */
     char *cur = path_dirname(from_file);
+    if (!cur) r->oom = true;
     for (int depth = 0; depth < 64 && cur; depth++) {
       char *pkg_json = path_join_norm(cur, "package.json");
+      if (!pkg_json) r->oom = true;
       if (pkg_json) {
         uint32_t plen = 0;
-        uint8_t *pdata = resolver_read_file(r, pkg_json, &plen);
+        uint8_t *pdata = resolver_read_file_m(r, pkg_json, &plen);
         free(pkg_json);
         if (pdata) {
           bool imp_oom = false;
           char *target = pkg_json_resolve_imports((const char *)pdata, (size_t)plen, spec, is_require, &imp_oom);
           free(pdata);
+          if (imp_oom) r->oom = true;
           if (target) {
             char *found = NULL;
             if (is_relative_spec(target)) {
               char *joined = path_join_norm(cur, target);
               if (joined) { found = resolver_probe(r, joined); free(joined); }
+              else r->oom = true;
             } else if (target[0] != '#') {
               found = resolver_resolve_path(r, from_file, target, is_require, out_blocked, out_env_cond);
             }
@@ -1263,6 +1281,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         }
       }
       char *parent = path_dirname(cur);
+      if (!parent) r->oom = true;
       if (!parent || strcmp(parent, cur) == 0) { free(parent); break; }
       free(cur);
       cur = parent;
@@ -1286,20 +1305,26 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
     }
 
     char *cur = path_dirname(from_file);
+    if (!pkg_name || !subpath || !cur) r->oom = true;
     for (int depth = 0; depth < 64 && cur; depth++) {
       char *nm = path_join_norm(cur, "node_modules");
+      if (!nm) r->oom = true;
       if (nm) {
         if (pkg_name && subpath) {
           char *pkg_dir = path_join_norm(nm, pkg_name);
+          if (!pkg_dir) r->oom = true;
           if (pkg_dir) {
             char *pkg_json = path_join_norm(pkg_dir, "package.json");
+            if (!pkg_json) r->oom = true;
             if (pkg_json) {
               uint32_t plen = 0;
-              uint8_t *pdata = resolver_read_file(r, pkg_json, &plen);
+              uint8_t *pdata = resolver_read_file_m(r, pkg_json, &plen);
               free(pkg_json);
               if (pdata) {
-                bool exports_blocked = false;
-                char *target = pkg_json_resolve_entry((const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, out_env_cond);
+                bool exports_blocked = false, entry_oom = false;
+                char *target = pkg_json_resolve_entry((const char *)pdata, (size_t)plen, subpath, is_require, &exports_blocked, out_env_cond,
+                                                      &entry_oom);
+                if (entry_oom) r->oom = true;
                 free(pdata);
                 if (exports_blocked) {
                   /* Package `exports` explicitly restricts/omits this subpath: do NOT fall back to direct probe! */
@@ -1310,6 +1335,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
                 if (target) {
                   char *joined = path_join_norm(pkg_dir, target);
                   free(target);
+                  if (!joined) r->oom = true;
                   if (joined) {
                     char *found = resolver_probe(r, joined);
                     free(joined);
@@ -1323,6 +1349,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         }
         char *pkg_base = path_join_norm(nm, spec);
         free(nm);
+        if (!pkg_base) r->oom = true;
         if (pkg_base) {
           char *found = resolver_probe(r, pkg_base);
           free(pkg_base);
@@ -1330,6 +1357,7 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         }
       }
       char *parent = path_dirname(cur);
+      if (!parent) r->oom = true;
       if (!parent || strcmp(parent, cur) == 0) { free(parent); break; }
       free(cur);
       cur = parent;
@@ -1444,7 +1472,8 @@ static char *resolver_resolve(bnd_resolver_t *r, const char *from_file, const ch
   }
   bool blocked = false;
   char *found = resolver_resolve_path(r, from_file, spec, is_require, &blocked, NULL);
-  if (!found && !blocked && !is_relative_spec(spec)) *is_external = true;
+  /* (Out of memory is no reason to keep a bare specifier external: the caller reports it.) */
+  if (!found && !blocked && !r->oom && !is_relative_spec(spec)) *is_external = true;
   return found;
 }
 
@@ -2187,10 +2216,12 @@ done:
 static void stage1_load_and_parse_worker(void *ctx, uint32_t idx) {
   bnd_graph_t *g = (bnd_graph_t *)ctx;
   bnd_mod_t *m = &g->mods[idx];
+  errno = 0;
   m->raw_src = resolver_read_file(&g->resolver, m->path, &m->raw_len);
   if (!m->raw_src) {
     m->parse_failed = true;
-    m->parse_error = bnd_strdup("Failed to read module file");
+    /* A virtual file the resolver found is in memory: only an allocation can fail to copy it. */
+    m->parse_error = bnd_strdup(g->resolver.count > 0 || errno == ENOMEM ? "Out of memory reading module file" : "Failed to read module file");
     return;
   }
   if (!bnd_parse_and_strip_module(m, (g->opts->flags & TMT_BND_OPT_SOURCEMAP) != 0)) {
@@ -8735,9 +8766,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (!ep) { free(entry_mods); out->error_message = bnd_strdup("Out of memory"); graph_free(&g); return false; }
     char *probed = resolver_probe(&g.resolver, ep);
     free(ep);
-    if (!probed) {
+    if (!probed || g.resolver.oom) {
+      free(probed);
       char err[512];
-      snprintf(err, sizeof(err), "Could not resolve entry point: %s", opts->entries[i]);
+      snprintf(err, sizeof(err), "%s: %s", g.resolver.oom ? "Out of memory resolving entry point" : "Could not resolve entry point",
+               opts->entries[i]);
       out->error_message = bnd_strdup(err);
       free(entry_mods);
       graph_free(&g);
@@ -8778,6 +8811,16 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         } else {
           bool is_req = (g.mods[mid].reqs[r].kind == BND_REQ_REQUIRE);
           resolved = resolver_resolve(&g.resolver, from_path, spec, is_req, &is_ext);
+        }
+        if (g.resolver.oom) {
+          /* An allocation failed on the way: whatever was found may not be what the specifier names. */
+          free(resolved);
+          char err[512];
+          snprintf(err, sizeof(err), "Out of memory resolving '%s' from '%s'", spec, from_path);
+          out->error_message = bnd_strdup(err);
+          free(entry_mods);
+          graph_free(&g);
+          return false;
         }
         g.mods[mid].reqs[r].is_external = is_ext;
         if (resolved) {
@@ -8842,7 +8885,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         } else {
           /* Unresolved non-external internal dependency -> link error (Astra P1) */
           char err[512];
-          snprintf(err, sizeof(err), "Could not resolve '%s' from '%s'", spec, from_path);
+          snprintf(err, sizeof(err), "%s '%s' from '%s'", g.resolver.oom ? "Out of memory resolving" : "Could not resolve",
+                   spec, from_path);
           out->error_message = bnd_strdup(err);
           free(entry_mods);
           graph_free(&g);
