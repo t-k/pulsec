@@ -2169,4 +2169,32 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       }
     }
   }
+
+  // Sol 39th M1-M3: multi-chunk absent x with prototype Proxy has-trap, inherited x + fake gopd, and gopd getter.
+  writeFiles(tmp, {
+    'pre22.cjs': 'globalThis.reads = 0;\nconst saved = Object.getOwnPropertyDescriptor(Object, "getOwnPropertyDescriptor");\ntry { require("./dep22.cjs"); } finally { Object.defineProperty(Object, "getOwnPropertyDescriptor", saved); }\n',
+    'dep22.cjs': 'if (false) exports.x = 1;\nObject.setPrototypeOf(exports, new Proxy({}, { has() { globalThis.reads++; return true; } }));\nconst original = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (obj, key) => (obj === exports && key === "x" ? { get() { return 7; }, enumerable: true } : original(obj, key));\n',
+    'entry22.mjs': 'import "./pre22.cjs";\nimport * as ns from "./dep22.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x, globalThis.reads];\n',
+    'extra22.mjs': 'import * as ns from "./dep22.cjs";\nexport const extra = Object.keys(ns);\n',
+    'pre23.cjs': 'globalThis.reads = 0;\nconst saved = Object.getOwnPropertyDescriptor(Object, "getOwnPropertyDescriptor");\ntry { require("./dep23.cjs"); } finally { Object.defineProperty(Object, "getOwnPropertyDescriptor", saved); }\n',
+    'dep23.cjs': 'if (false) exports.x = 1;\nObject.setPrototypeOf(exports, { x: 7 });\nconst original = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (obj, key) => (obj === exports && key === "x" ? { value: 99, enumerable: true } : original(obj, key));\n',
+    'entry23.mjs': 'import "./pre23.cjs";\nimport * as ns from "./dep23.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x, globalThis.reads];\n',
+    'extra23.mjs': 'import * as ns from "./dep23.cjs";\nexport const extra = Object.keys(ns);\n',
+    'pre24.cjs': 'globalThis.reads = 0;\nconst saved = Object.getOwnPropertyDescriptor(Object, "getOwnPropertyDescriptor");\ntry { require("./dep24.cjs"); } finally { Object.defineProperty(Object, "getOwnPropertyDescriptor", saved); }\n',
+    'dep24.cjs': 'if (false) exports.x = 1;\nconst original = Object.getOwnPropertyDescriptor;\nObject.defineProperty(Object, "getOwnPropertyDescriptor", { configurable: true, get() { globalThis.reads++; return original; } });\n',
+    'entry24.mjs': 'import "./pre24.cjs";\nimport * as ns from "./dep24.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x, globalThis.reads];\n',
+    'extra24.mjs': 'import * as ns from "./dep24.cjs";\nexport const extra = Object.keys(ns);\n',
+  });
+  for (const minify of [false, true]) {
+    for (const [id, eName, xName] of [['m1', 'entry22', 'extra22'], ['m2', 'entry23', 'extra23'], ['m3', 'entry24', 'extra24']]) {
+      const out = path.join(tmp, `sol39-${id}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      const res = bundle({ entries: [path.join(tmp, `${eName}.mjs`), path.join(tmp, `${xName}.mjs`)], format: 'esm', splitting: true, minify });
+      assert.ok(res.chunks.length >= 3, `sol39-${id} chunks=${res.chunks.length}`);
+      for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      assert.deepEqual((await import(path.join(out, `${eName}.js`))).result, [['default'], undefined, 0], `sol39-${id} minify=${minify}`);
+      delete globalThis.reads;
+    }
+  }
 }));
