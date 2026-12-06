@@ -208,3 +208,15 @@ test('a method on the line after a field named by a keyword is a method', async 
     ]) await compare(body, module);
   }
 });
+
+test('the name of a class expression is bound inside the class only', () => {
+  const run = (source, options) => String(runInNewContext(minify(source, { module: false, ...options }).code));
+  // `define` replaces free names, and this name is not one.
+  assert.equal(run('(class LongName {}).name.length > 0', { define: { LongName: '42' } }), 'true');
+  assert.equal(run('(class LongName { static v = typeof LongName }).v + LongName', { define: { LongName: '42' } }), 'function42');
+  // With keepNames the class keeps its name, whatever an outer binding of the same name becomes.
+  assert.equal(run('function f(LongName){return (class LongName{}).name+LongName} f(7)', { keepNames: true }), 'LongName7');
+  // References inside the class reach the class, not an outer binding of the same name.
+  assert.equal(run('function f(){const A=1; const C=class A{static g(){return typeof A}}; return C.g()+A} f()'), 'function1');
+  assert.equal(run('function f(){const B=class {}; const C=class K extends B{static n(){return K===C}}; return C.n()} f()'), 'true');
+});

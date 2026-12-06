@@ -3176,6 +3176,23 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
           int32_t csid = scope_declare(sc, src, cur_scope, toks[j].start, toks[j].len, false, pin);
           toks[j].sym_id = csid;
         }
+      } else if (class_body < n) {
+        uint32_t j = next_code_idx(toks, n, i);
+        /* The tokenizer marks the `}` that closes a class expression as the end of a value; after `case x:` or
+         * a label the class is a declaration, whose name stays a binding of the enclosing block. */
+        uint32_t class_close = find_matching_delim(src, toks, n, class_body, '{', '}');
+        bool is_class_expr = class_close < n && (toks[class_close].flags & MTF_EXPR_VALUE) != 0;
+        if (is_class_expr && j < n && toks[j].kind == MT_IDENT && !tok_eq(src, &toks[j], "extends", 7U)) {
+          /* The name of a class expression is bound in the class only, heritage included: it is neither an
+           * outer binding nor a free name (`define` leaves it). */
+          int32_t class_scope = scope_push(sc, tok_scope[i] >= 0 ? tok_scope[i] : cur_scope, false);
+          if (class_scope >= 0) {
+            /* Kept as written, with or without `keepNames`: until now such a name was never renamed (it was
+             * read as a free name), and code reads it through `.name`. */
+            toks[j].sym_id = scope_declare(sc, src, class_scope, toks[j].start, toks[j].len, false, true);
+            for (uint32_t k = j; k <= class_body; k++) tok_scope[k] = class_scope;
+          }
+        }
       }
       continue;
     }

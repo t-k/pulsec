@@ -1495,12 +1495,18 @@ test('converting an object literal is never pure, however its keys are written',
     'function valueOf() { return 2; }\nexport const n = { valueOf } /* c */ * 2;',
     // The operator reaches the literal through a comment or another expression.
     'export const n = +( // note\n  { \\u0076alueOf() { return 2; } }\n);', 'export const n = +(0, { \\u0076alueOf() { return 2; } });',
-    'export const n = +(null ?? { \\u0076alueOf() { return 2; } });', 'function valueOf() { return 2; }\nexport const n = (1 ? { valueOf } : 0) * 2;']) {
+    'export const n = +(null ?? { \\u0076alueOf() { return 2; } });',
+    // Operators that other branches of the scanner consume, `in`, and a template.
+    'export const x = 1 / (0, { \\u0076alueOf() { return 2; } });', 'export const x = 1 << (0, { \\u0076alueOf() { return 2; } });',
+    'export const x = (0, { \\u0074oString() { return "k"; } }) in { k: 1 };', 'export const x = `a${(0, { \\u0074oString() { return "x"; } })}`;', 'function valueOf() { return 2; }\nexport const n = (1 ? { valueOf } : 0) * 2;']) {
     assert.notEqual(status(source), 'pure', source);
   }
+  // Type arguments are not comparisons.
+  assert.equal(analyzeModule('export default { a: 1 } as Record<string, number>;', { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure');
   // A literal that no operator touches is only built.
   for (const source of ['export const o = { a: 1, b: [{ c: 2 }] };', 'export const p = 1 + 2, o = { a: -1, b: 1e-5 };', 'export const f = () => ({ a: 1 + 2 });',
-    'export const o = { a: 1, f() { return 1 + 2; } };', 'export const o = { a: [1 + 2] }, n = 1 + 2;', 'export const f = () => { const o = { a: 1 }; return 1 + 2; };']) {
+    'export const o = { a: 1, f() { return 1 + 2; } };', 'export const o = { a: [1 + 2] }, n = 1 + 2;', 'export const f = () => { const o = { a: 1 }; return 1 + 2; };',
+    'export const o = { inner: 1, min: 2 }, p = { a: /x/ };', 'export const o = { a: 1 }; // a - b\nexport const p = { b: 2 }; /* x*y */']) {
     assert.equal(status(source), 'pure', source);
   }
 });

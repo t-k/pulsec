@@ -1419,9 +1419,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!mod) return out;
     for (const d of mod.decls) {
       if (d.exported && !d.isDefault && d.name) {
+        // Merged declarations (`const A` and `interface A`): a value when any of them is one.
+        const prev = out.get(d.name);
         out.set(d.name, {
           globalName: symbolGlobalName.get(`${file}#${d.name}`),
-          typeOnly: d.kind === 'type' || d.kind === 'interface',
+          typeOnly: (d.kind === 'type' || d.kind === 'interface') && (!prev || prev.typeOnly),
         });
       }
     }
@@ -1494,7 +1496,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           return withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType);
         } else if (imp.kind === 'ns' && imp.local === le.local) {
           // `import * as n from "./b"; export { n as b };`
-          return { internal: internalNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
+          return { internal: importedNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
         }
       }
       return internalAt(f, name);
@@ -1536,6 +1538,32 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (memberCuts === cutsBefore) memberMemo.set(key, result);
     return result;
   };
+  // Every name that `file` may export through what it and the modules behind its stars name themselves.
+  const memberNames = (file) => {
+    const names = new Set();
+    const gathered = new Set();
+    const gather = (f) => {
+      if (gathered.has(f)) return;
+      gathered.add(f);
+      const mod = modules.get(f);
+      if (!mod) return;
+      const add = (name) => { if (name !== 'default' || f === file) names.add(name); };
+      for (const d of mod.decls) if (d.exported && !d.isDefault && d.name) add(d.name);
+      for (const ext of mod.externalReExports) {
+        if (ext.kind === 'named') for (const it of ext.items) add(it.exported);
+        else if (ext.kind === 'ns') add(ext.alias);
+      }
+      for (const le of mod.localExports) add(le.exported);
+      for (const re of mod.reExports) {
+        if (re.kind === 'named') for (const it of re.items) add(it.exported);
+        else if (re.kind === 'ns') add(re.alias);
+        else if (re.kind === 'star') gather(re.target);
+      }
+    };
+    gather(file);
+    return names;
+  };
+
   // Helper to resolve external named/ns re-exports relayed through internal modules.
   const resolveExternalNamedExport = (targetFile, exportedName) => {
     const r = resolveMember(targetFile, exportedName, new Set());
@@ -1549,6 +1577,17 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const nsGlobalForTarget = new Map(); // `${targetFile}\0${preferred}` -> globalName
   // The name of the namespace that holds the exports of `targetFile` for a module that re-exports it as
   // `alias` (`export * as alias from`), declared on first use.
+  // The namespace that `import * as local from "./target"` names: one for the import and for an export of it.
+  function importedNamespaceName(targetFile, local, typeOnly) {
+    const key = `${targetFile}\0${local}`;
+    let gns = nsGlobalForTarget.get(key);
+    if (!gns) {
+      gns = allocateName(local);
+      nsGlobalForTarget.set(key, gns);
+      internalNamespaces.push({ globalName: gns, targetFile, exported: false, typeOnly });
+    }
+    return gns;
+  }
   const internalNamespaceName = (targetFile, alias, typeOnly) => {
     const key = `${targetFile}\0${alias}\0re`;
     let gns = nsGlobalForTarget.get(key);
@@ -1614,13 +1653,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           rmap.set(imp.local, t.globalName);
         }
       } else if (imp.kind === 'ns') {
-        const key = `${imp.target}\0${imp.local}`;
-        let gns = nsGlobalForTarget.get(key);
-        if (!gns) {
-          gns = allocateName(imp.local);
-          nsGlobalForTarget.set(key, gns);
-          internalNamespaces.push({ globalName: gns, targetFile: imp.target, exported: false, typeOnly: imp.isType });
-        }
+        const gns = importedNamespaceName(imp.target, imp.local, imp.isType);
         if (gns !== imp.local) rmap.set(imp.local, gns);
       }
     }
@@ -1682,9 +1715,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
   for (const d of entryMod.decls) {
     if (d.exported && !d.isDefault && d.name) {
+      const prev = entryPublicExports.get(d.name);
       entryPublicExports.set(d.name, {
         globalName: symbolGlobalName.get(`${entry}#${d.name}`),
-        typeOnly: d.kind === 'type' || d.kind === 'interface',
+        typeOnly: (d.kind === 'type' || d.kind === 'interface') && (!prev || prev.typeOnly),
       });
     }
   }
@@ -1766,6 +1800,24 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
 
   // Materialize merged external re-export statements deterministically.
+  // The entry follows the rule of every other module: what a module names itself comes before its stars, and a
+  // value before a type. What the passes above collected is corrected by it, name by name.
+  for (const name of memberNames(entry)) {
+    if (name === 'default') continue;
+    const r = resolveMember(entry, name, new Set());
+    if (!r) continue;
+    if (r.internal !== undefined) {
+      entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+    } else if (r.ext.kind === 'named' && !r.ext.viaImport) {
+      entryPublicExports.delete(name);
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name && (rec.spec !== r.ext.spec || rec.imported !== r.ext.imported)) extNamedReExports.delete(k);
+      const k = `${r.ext.spec}\0${name}`;
+      const prev = extNamedReExports.get(k);
+      if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported: r.ext.imported, exported: name, isType: r.typeOnly });
+      else prev.isType = r.typeOnly;
+    }
+  }
   const entryExternalReExports = [];
   for (const rec of extStarReExports.values()) {
     entryExternalReExports.push(`export ${rec.isType ? 'type ' : ''}* from ${JSON.stringify(rec.spec)};`);
@@ -1821,25 +1873,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     };
     const names = new Set(out.keys());
     names.add('default');
-    const gathered = new Set();
-    const gather = (f) => {
-      if (gathered.has(f)) return;
-      gathered.add(f);
-      const mod = modules.get(f);
-      if (!mod) return;
-      const add = (name) => { if (name !== 'default' || f === file) names.add(name); };
-      for (const ext of mod.externalReExports) {
-        if (ext.kind === 'named') for (const it of ext.items) add(it.exported);
-        else if (ext.kind === 'ns') add(ext.alias);
-      }
-      for (const le of mod.localExports) add(le.exported);
-      for (const re of mod.reExports) {
-        if (re.kind === 'named') for (const it of re.items) add(it.exported);
-        else if (re.kind === 'ns') add(re.alias);
-        else if (re.kind === 'star') gather(re.target);
-      }
-    };
-    gather(file);
+    for (const name of memberNames(file)) names.add(name);
     for (const name of names) {
       const r = resolveMember(file, name, new Set());
       if (!r) continue;

@@ -37,6 +37,17 @@ console.log(graph.findUnusedExports());
 console.log(graph.getAffectedModules('src/math.ts'));
 ```
 
+## Side-effect status and its limits
+
+`sideEffectStatus` is `pure`, `unknown` or `effectful`. It comes from a single pass over the tokens of the module, without a syntax tree, so it is an estimate that leans to `unknown`:
+
+- `pure` is reported only for forms the scanner recognizes as free of effects. Treat `unknown` as "may have effects".
+- A declaration that destructures, and an initializer that holds both an object literal and an operator or template outside that literal, are reported `unknown`: converting an object to a primitive can call `valueOf`, `toString` or `Symbol.toPrimitive`. A type can trigger the same answer (`{ b: 1 } as A & { b: 1 }`).
+- An object literal with a key spelled `valueOf` or `toString`, or with a computed key, is reported `unknown` wherever it is.
+- Known gap, where a module with an effect is still reported `pure`: an object whose conversion method is written with an escape in its name and that reaches the operator through a variable (`const o = { \u0076alueOf() { ... } }; export const n = +o;`). Operators on variables are taken to be free of effects.
+
+Do not rely on `pure` alone to drop a module whose correctness matters; pair it with the `sideEffects` field of `package.json`, as bundlers do.
+
 ## CLI
 
 ```bash

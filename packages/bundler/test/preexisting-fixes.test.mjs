@@ -1413,6 +1413,16 @@ test('a split named import reads the values a CommonJS module had when it finish
   [[{ value: '2' }], [{ value: '2' }]]);
   const base = { 'e.mjs': 'import c from "./c.cjs";\nc.x = 3;\n', 'a.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'exports.x = 1;\n' };
   assert.deepEqual(await load({ ...base, 'other.mjs': 'import { x } from "./a.mjs";\nexport const value = x;\n' }, 'named'), [[{}, { value: '1' }], [{}, { value: '1' }]]);
+  // The ninth Sol review: a getter runs once, and a later delete or redefinition does not reach the names.
+  delete globalThis.__hits;
+  assert.deepEqual(await load({ 'e.mjs': 'import { x } from "./c.cjs";\nexport { x };\n',
+    'c.cjs': 'exports.x = 0;\nObject.defineProperty(exports, ["x"].join(""), { get() { return globalThis.__hits = (globalThis.__hits || 0) + 1; } });\n' }, 'once'),
+  [[{ x: '1' }], [{ x: '2' }]]);
+  assert.equal(globalThis.__hits, 2); // one call for each of the two builds
+  delete globalThis.__hits;
+  const star = { 'other.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'exports.x = 1;\n' };
+  assert.deepEqual(await load({ 'e.mjs': 'import c from "./c.cjs";\ndelete c.x;\n', ...star }, 'deleted'), [[{}, { x: '1' }], [{}, { x: '1' }]]);
+  assert.deepEqual(await load({ 'e.mjs': 'import c from "./c.cjs";\nObject.defineProperty(c, "x", { get() { return 3; } });\n', ...star }, 'redefined'), [[{}, { x: '1' }], [{}, { x: '1' }]]);
   // A name that the object lacked when the module finished loading does not take a later value.
   assert.deepEqual(await load({ ...base, 'other.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'if (false) exports.x = 1;\n' }, 'absent'), [[{}, { x: 'undefined' }], [{}, { x: 'undefined' }]]);
 }));
