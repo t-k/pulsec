@@ -402,6 +402,11 @@ test('@pulsec/vite does not count agent worktrees under .claude toward the neste
     const cfg = pulsec().config({ root: tmp });
     assert.ok(cfg && cfg.esbuild && cfg.esbuild.exclude instanceof RegExp);
 
+    // The rest of `.claude` is part of the project: a tsconfig there that needs the built-in transform keeps it.
+    fs.mkdirSync(path.join(tmp, '.claude', 'feature'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.claude', 'feature', 'tsconfig.json'), JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }));
+    assert.equal(pulsec().config({ root: tmp }), undefined);
+
     // The cap still applies to the directories of the project itself.
     const big = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cap-'));
     try {

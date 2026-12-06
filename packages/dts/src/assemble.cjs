@@ -1826,8 +1826,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const prev = extNamedReExports.get(k);
       if (!prev) extNamedReExports.set(k, { spec: r.ext.spec, imported: r.ext.imported, exported: name, isType: r.typeOnly });
       else prev.isType = r.typeOnly;
-    } else if (r.ext.kind === 'ns') {
-      // The name is an external namespace: a named re-export that a star collected under it is shadowed.
+    } else if (r.ext.kind === 'ns' && [...extNsReExports.values()].some((rec) => rec.alias === name)) {
+      // The name is an external namespace that is re-exported as such: a named re-export that a star collected
+      // under it is shadowed. Where no such re-export is made, the collected one is what publishes the name.
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
     }
   }

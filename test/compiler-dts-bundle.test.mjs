@@ -705,6 +705,9 @@ test('a namespace re-export holds the default export and what the module re-expo
     // An explicit external namespace shadows the named re-export that a star brings under the same name.
     externalNamespaceShadowsStarName: { files: { 'a.ts': 'export { C as X } from "facade";\n', 'b.ts': 'import * as X from "lib";\nexport { X };\n', 'relay.ts': 'export * from "./a";\nexport { X } from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as C from "lib"; }\n' },
+    // An imported external namespace that is not re-exported as such leaves the star's name in place.
+    importedExternalNamespaceKeepsStarName: { files: { 'a.ts': 'export { C as X } from "facade";\n', 'relay.ts': 'import * as X from "lib";\nexport { X };\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as C from "lib"; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

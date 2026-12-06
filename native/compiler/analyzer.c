@@ -3617,7 +3617,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         (b == '<' && (ctx.plain_js || b1 <= ' ' || b1 >= 0x80U || b1 == '<' || b1 == '=' || b1 == '(' || b1 == '/')) ||
         /* A `>` that closes no bracket opened in this initializer is an operator. */
         (b == '>' && !(ctx.pos > 0U && src[ctx.pos - 1U] == '=') &&
-         (ctx.plain_js || ctx.ts_angle_depth == 0U || b1 == '=' ||
+         (ctx.plain_js || ctx.ts_angle_depth == 0U || b1 == '=' || b1 == '>' ||
           (ctx.pos > 0U && src[ctx.pos - 1U] == ' '))) ||
         ((b == '=' || b == '!') && b1 == '=') ||
         (b == 'i' && b1 == 'n' && !(ctx.pos + 2U < len && an_at_id_part(src, ctx.pos + 2U, len)) &&
@@ -4655,6 +4655,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         continue;
       }
       if (type_end != 0) {
+        /* The span is read whole, its `>` included: the bracket counted for this `<` is closed. */
+        if (ctx.ts_angle_depth > 0U) ctx.ts_angle_depth--;
         if (member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
         if (has_import) an_record_type_imports(&ctx, ctx.pos, type_end);
         for (uint32_t p = ctx.pos; p < type_end && !ctx.non_ascii; p++) {
