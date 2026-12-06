@@ -589,6 +589,37 @@ function stripExportPrefix(stmt, keepDeclare) {
   return s;
 }
 
+// Match whole specifiers so punctuation inside a quoted ModuleExportName stays in the name.
+const MODULE_NAME = String.raw`(?:[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')`;
+function moduleNameValue(token) {
+  if (token[0] !== '"' && token[0] !== "'") return token;
+  return token.slice(1, -1).replace(/\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(\r\n|[\s\S]))/g,
+    (_, braced, fixed, hex, ch) => {
+      if (ch === undefined) return String.fromCodePoint(parseInt(braced || fixed || hex, 16));
+      if (/[\r\n\u2028\u2029]/.test(ch)) return '';
+      return ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' })[ch] ?? ch;
+    });
+}
+
+function renderModuleName(name) {
+  return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name) ? name : JSON.stringify(name);
+}
+
+function namedSpecifiers(body, isType, from, to, diagnostics, file) {
+  const item = new RegExp(String.raw`\s*(?:(type)\s+)?(${MODULE_NAME})(?:\s+as\s+(${MODULE_NAME}))?\s*(?:,|$)`, 'uy');
+  const items = [];
+  const text = body.trim();
+  while (item.lastIndex < text.length) {
+    const match = item.exec(text);
+    if (!match) {
+      diagnostics.push({ file, code: 'INVALID_SPECIFIER', severity: 'error', message: 'Cannot read named import or export', start: 0, end: 0 });
+      break;
+    }
+    items.push({ isType: isType || !!match[1], [from]: moduleNameValue(match[2]), [to]: moduleNameValue(match[3] ?? match[2]) });
+  }
+  return items;
+}
+
 function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, entryFile) {
   const resolveOne = spec => {
     if (resolveSpec) return resolveSpec(filePath, spec);
@@ -624,15 +655,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
 
     // 1. import statements
     // 1a. Combined default + named import: `import C, { A } from "..."`
-    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (impDefNamed) {
       const isType = !!impDefNamed[1];
       const defLocal = impDefNamed[2];
       const spec = impDefNamed[4];
-      const items = impDefNamed[3].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(impDefNamed[3], isType, 'imported', 'local', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -647,14 +675,11 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impNamed = /^import\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const impNamed = /^import\s+(type\s+)?\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (impNamed) {
       const isType = !!impNamed[1];
       const spec = impNamed[3];
-      const items = impNamed[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(impNamed[2], isType, 'imported', 'local', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -736,14 +761,11 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const expNamedFrom = /^export\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const expNamedFrom = /^export\s+(type\s+)?\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expNamedFrom) {
       const isType = !!expNamedFrom[1];
       const spec = expNamedFrom[3];
-      const items = expNamedFrom[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: isType || !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(expNamedFrom[2], isType, 'imported', 'exported', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -758,18 +780,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 3. export { ... }; (local re-export)
-    const expLocal = /^export\s+(type\s+)?\{([^{}]*)\}\s*;?$/s.exec(stmt);
+    const expLocal = /^export\s+(type\s+)?\{(.*)\}\s*;?$/s.exec(stmt);
     if (expLocal) {
       const isType = !!expLocal[1];
-      const inner = expLocal[2].trim();
-      if (inner) {
-        for (const part of inner.split(',')) {
-          const t = part.trim();
-          if (!t) continue;
-          const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(t);
-          if (m) localExports.push({ isType: isType || !!m[1], local: m[2], exported: m[3] || m[2] });
-        }
-      }
+      for (const item of namedSpecifiers(expLocal[2], isType, 'local', 'exported', diagnostics, filePath)) localExports.push(item);
       continue;
     }
 
@@ -1341,7 +1355,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const allType = list.every(it => it.isType);
     const parts = list.map(it => {
       const prefix = !allType && it.isType ? 'type ' : '';
-      return it.imported === it.exported ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.exported}`;
+      return it.imported === it.exported ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${renderModuleName(it.exported)}`;
     });
     entryExternalReExports.push(`export ${allType ? 'type ' : ''}{ ${parts.join(', ')} } from ${JSON.stringify(spec)};`);
   }
@@ -1372,7 +1386,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const allType = b.named.every(it => it.isType);
       const rendered = b.named.map(it => {
         const prefix = !allType && it.isType ? 'type ' : '';
-        return it.imported === it.globalLocal ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.globalLocal}`;
+        return it.imported === it.globalLocal ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${it.globalLocal}`;
       });
       chunks.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(spec)};`);
     }
@@ -1453,7 +1467,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const valueItems = [];
     const typeItems = [];
     for (const [expName, rec] of subExports.entries()) {
-      const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${expName}`;
+      const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${renderModuleName(expName)}`;
       if (rec.typeOnly) typeItems.push(spec);
       else valueItems.push(spec);
     }
@@ -1493,7 +1507,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const trailingTypes = [];
   for (const [exportedName, rec] of entryPublicExports.entries()) {
     if (emittedDirectExports.has(exportedName)) continue;
-    const spec = exportedName === rec.globalName ? exportedName : `${rec.globalName} as ${exportedName}`;
+    const spec = exportedName === rec.globalName ? exportedName : `${rec.globalName} as ${renderModuleName(exportedName)}`;
     if (rec.typeOnly) trailingTypes.push(spec);
     else trailingValues.push(spec);
   }

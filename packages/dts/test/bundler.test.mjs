@@ -662,3 +662,15 @@ test('a rename that would capture a type parameter reports a diagnostic', () => 
   assert.equal(result.code, null);
   assert.deepEqual(result.diagnostics.map(d => d.code), ['UNSAFE_DECLARATION_RENAME']);
 });
+test('string-literal export names survive declaration bundling', () => {
+  const files = {
+    'dep.ts': 'const x = 1; export { x as "x-y", x as "a,b}", x as "" };',
+    'index.ts': 'export { "a,b}" as "quoted-name", "x-y" } from "./dep";',
+  };
+  for (const [entry, name] of [['dep.ts', 'x-y'], ['dep.ts', 'a,b}'], ['dep.ts', ''], ['index.ts', 'quoted-name']]) {
+    const result = bundleDeclarationsSync({ entry, files });
+    assert.deepEqual(result.diagnostics, []);
+    const consumer = `import type { ${JSON.stringify(name)} as Z } from "./bundle"; declare const z: typeof Z; const one: 1 = z;`;
+    assert.deepEqual(typecheckSingleDts(result.code, { 'use.ts': consumer }).map(d => d.code), [], result.code);
+  }
+});
