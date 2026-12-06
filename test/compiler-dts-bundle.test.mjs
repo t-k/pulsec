@@ -790,6 +790,14 @@ test('a namespace re-export holds the default export and what the module re-expo
     // Carbon audit multi-spec deduplication guard under external value star.
     multiSpecDirectExternalStarNoDuplicateTS2300: { files: { 'a.ts': 'export { X } from "lib";\n', 'b.ts': 'export { X } from "facade";\n', 'relay.ts': 'export type { X } from "lib";\nexport * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "facade";\nexport * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const one: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // 21st Sol review M1 (base & 1-external-reexport variant): internal star export is preserved under unrelated external value star.
+    internalStarExportPreservedUnderOtherExtStar: { files: { 'child.ts': 'export const x: 1 = 1;\n', 'relay.ts': 'import { x } from "lib";\nexport { x };\nexport * from "./child";\n', 'index.ts': 'export * from "other";\nexport * from "./relay";\n' },
+      consumer: 'import { x } from "./bundle"; const check: 1 = x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "other" { export const q: 3; }\n' },
+    internalStarExportPreservedWithSingleDirectExtUnderOtherStar: { files: { 'child.ts': 'export const x: 1 = 1;\n', 'bad.ts': 'export { y as x } from "lib";\n', 'relay.ts': 'import { x } from "lib";\nexport { x };\nexport * from "./child";\nexport * from "./bad";\n', 'index.ts': 'export * from "other";\nexport * from "./relay";\n' },
+      consumer: 'import { x } from "./bundle"; const check: 1 = x;', ambient: 'declare module "lib" { export const x: 1; export const y: 2; }\ndeclare module "other" { export const q: 3; }\n' },
+    // 21st Sol review M2: `export type *` over external type-only alias Y followed by `export *` over class X keeps Y's type-onlyness.
+    typeStarTypeAliasThenValueStarKeepsTypeOnlyAlias: { files: { 'a.ts': 'export { Y as X } from "lib";\n', 'b.ts': 'export { X } from "lib";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; declare const v: X; const one: 1 = v.x;\n// @ts-expect-error\nnew X();', ambient: 'declare module "lib" { export class X { x: 1 }\n export type { X as Y }; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

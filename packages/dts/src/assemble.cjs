@@ -1542,7 +1542,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (!result) {
             result = hit;
           } else if (result.viaTypeStar && result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) {
-            result = !result.viaLocalExport && hit.viaLocalExport ? { ...hit, viaLocalExport: false } : hit;
+            result = { ...result, typeOnly: false, viaTypeStar: false, viaLocalExport: !!(result.viaLocalExport && hit.viaLocalExport) };
           } else if (result.viaLocalExport && hit.ext && !hit.viaLocalExport) {
             result = { ...result, viaLocalExport: false };
           }
@@ -1948,6 +1948,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
     } else if (hasUnshadowedExtValueStar(entry, name)) {
+      if (entryPublicExports.has(name)) {
+        for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+        for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+        continue;
+      }
       const records = collectDirectStarExtForName(entry, name);
       if (records.length === 0) {
         if (r.viaLocalExport) {
