@@ -1,0 +1,17 @@
+{
+  "suite": "dts",
+  "name": "sol1-3-escaped-declaration-captures-global-date",
+  "description": "The entry declares D\\u0061te (= Date); the global Window.x: Date must keep meaning the global Date. Checked in an independent consumer project, main fails too (it leaves `import \"./g\"` unresolvable and `interface Window` at module scope), so this is pre-existing there; ed905e6 inlines the global script but the escaped declaration captures Date.",
+  "origin": "Sol review 1 #3 (triage M3 base)",
+  "expect": "preexisting",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "files": {
+    "g.ts": "interface Window { x: Date }\n",
+    "e.ts": "import \"./g\";\nexport interface D\\u0061te { tag: string }\n"
+  },
+  "entry": "e.ts",
+  "consumer": "import \"__MOD__\";\nconst n: number = window.x.getTime();\n",
+  "libs": [
+    "dom"
+  ]
+}

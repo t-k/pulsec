@@ -1,0 +1,22 @@
+# Bundler three-way PR set: each generated row is one case (seed = row number).
+# Regenerate: pict bundler-configs.pict /e:bundler-configs.seed.tsv /r:10582 > bundler-configs.tsv
+# Output settings
+format: esm, cjs, iife
+splitting: off, on
+treeshake: on, off
+minify: off, on
+runMode: host, empty
+# Input features
+entry: esm, cjs
+cjsEdge: none, static, require, uncalledRequire, dynamic
+cjsStrict: sloppy, strict
+evalForm: none, direct, paren, indirect
+genNames: off, on
+braceAfterOp: off, on
+topThisArgs: off, on
+unusedImport: off, on
+legacy: off, on
+
+IF [format] <> "esm" THEN [splitting] = "off";
+IF [format] = "esm" THEN [runMode] = "host";
+IF [legacy] = "on" THEN [entry] = "esm";

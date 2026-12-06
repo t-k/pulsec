@@ -1,0 +1,40 @@
+{
+  "suite": "bundler",
+  "name": "sol1-2-iife-direct-eval-typeof-arguments",
+  "description": "An ES module has no `arguments`: eval(\"typeof arguments\") gives \"undefined\". main wraps iife output in an arrow; ed905e6 uses a strict function whose `arguments` the eval reads (\"object\"). The cjs format is a documented limit (Node's CommonJS wrapper has `arguments`).",
+  "origin": "Sol review 1 #2 (triage M2)",
+  "expect": "regression",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "files": {
+    "e.mjs": "export {};\nglobalThis.__fz = { evArgs: eval(\"typeof arguments\") };\n"
+  },
+  "entry": "e.mjs",
+  "configs": [
+    {
+      "format": "esm",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false
+    },
+    {
+      "format": "cjs",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    },
+    {
+      "format": "iife",
+      "splitting": false,
+      "treeshake": true,
+      "minify": false,
+      "runModes": [
+        "host",
+        "empty"
+      ]
+    }
+  ]
+}

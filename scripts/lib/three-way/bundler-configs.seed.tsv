@@ -1,0 +1,10 @@
+format	splitting	treeshake	minify	runMode	entry	cjsEdge	cjsStrict	evalForm	genNames	braceAfterOp	topThisArgs	unusedImport	legacy
+esm	off	on	off	host	esm	none	sloppy	none	off	off	off	off	off
+esm	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
+cjs	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
+iife	off	on	off	host	esm	none	sloppy	none	off	off	off	on	off
+iife	off	on	off	empty	esm	none	sloppy	direct	off	off	on	off	off
+esm	off	on	off	host	esm	uncalledRequire	sloppy	none	off	off	off	off	off
+iife	off	on	off	host	esm	require	sloppy	paren	off	off	off	off	off
+esm	on	on	on	host	esm	dynamic	strict	none	on	on	on	off	on
+cjs	off	off	on	empty	cjs	static	strict	indirect	on	on	on	on	off
