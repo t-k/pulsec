@@ -363,3 +363,25 @@ test('B10: a CommonJS module that an ES module imports runs at its place among t
   await assertSameAsNode(tmp, entries.map((e) => `${e.slice(0, -4)}/${e}`));
   delete globalThis.__log;
 }));
+
+test('iife globalName with dots assigns a property path; a name that is not one fails the build', withTmp('pulsec-pre-global-name-', async (tmp) => {
+  writeFiles(tmp, { 'entry.mjs': 'export const v = 1;\nexport default 2;\n' });
+  const entry = path.join(tmp, 'entry.mjs');
+  for (const minify of [false, true]) {
+    for (const [globalName, read] of [['a.b.Lib', 'a.b.Lib'], ['Lib', 'Lib'], ['$x._y.default', '$x._y.default'], ['ns.class', 'ns.class']]) {
+      const code = bundle({ entry, format: 'iife', globalName, minify }).code;
+      const ctx = vm.createContext({});
+      vm.runInContext(code, ctx);
+      assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext(read, ctx))), { default: 2, v: 1 }, `${globalName} minify=${minify}\n${code}`);
+      // An object that already sits on the path is kept.
+      const ctx2 = vm.createContext({});
+      vm.runInContext('var a = { keep: 1, b: { keep: 2 } }; var $x = { keep: 3 }; var ns = { keep: 4 };', ctx2);
+      vm.runInContext(code, ctx2);
+      assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext(read, ctx2))), { default: 2, v: 1 }, `${globalName} minify=${minify}`);
+      assert.equal(vm.runInContext('JSON.stringify([a.keep, a.b.keep, $x.keep, ns.keep])', ctx2), '[1,2,3,4]');
+    }
+    for (const globalName of ['a..b', '.a', 'a.', 'a-b', 'a b', '1a', 'a.1b', 'class', 'let.x', 'a;b', 'a.b-c', 'a b', 'a=1', 'a(b)']) {
+      assert.throws(() => bundle({ entry, format: 'iife', globalName, minify }), /globalName '.*' is not a valid name/, `${JSON.stringify(globalName)} minify=${minify}`);
+    }
+  }
+}));

@@ -7807,6 +7807,69 @@ static bool bnd_is_simple_ident(const char *s) {
   return true;
 }
 
+/* A word that cannot name a variable in `var <word>`, in sloppy or strict code. */
+static bool bnd_is_reserved_binding_word(const char *s, size_t len) {
+  static const char *const words[] = {
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+    "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
+    "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return",
+    "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+  };
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+    if (strlen(words[i]) == len && memcmp(words[i], s, len) == 0) return true;
+  }
+  return false;
+}
+
+/* `globalName` of the iife format: ASCII identifiers separated by dots (`a.b.Lib`). The first one names a
+ * variable, so it cannot be a reserved word; the others name properties, which may be. */
+static bool bnd_global_name_is_valid(const char *s) {
+  if (!s || !s[0]) return false;
+  const char *part = s;
+  bool first = true;
+  for (;;) {
+    size_t len = 0;
+    while (part[len] && part[len] != '.') len++;
+    if (len == 0) return false;
+    unsigned char c0 = (unsigned char)part[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) return false;
+    for (size_t i = 1; i < len; i++) {
+      unsigned char c = (unsigned char)part[i];
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$')) return false;
+    }
+    if (first && bnd_is_reserved_binding_word(part, len)) return false;
+    first = false;
+    if (!part[len]) return true;
+    part += len + 1U;
+  }
+}
+
+/* Assigns the iife result to `globalName`. For `a.b.Lib`, as esbuild does, an object already on the path is
+ * kept and a missing one is created: `var a = a || {}; a.b = a.b || {}; a.b.Lib = `. One line, so the source map
+ * line count of the header does not change. */
+static void bnd_emit_global_name_prefix(tmt_min_buf_t *buf, const char *name) {
+  const char *dot = strchr(name, '.');
+  if (!dot) {
+    buf_cstr(buf, "var ");
+    buf_cstr(buf, name);
+    buf_cstr(buf, " = ");
+    return;
+  }
+  buf_cstr(buf, "var ");
+  tmt_min_buf_append(buf, (const uint8_t *)name, (size_t)(dot - name));
+  buf_cstr(buf, " = ");
+  tmt_min_buf_append(buf, (const uint8_t *)name, (size_t)(dot - name));
+  buf_cstr(buf, " || {}; ");
+  for (const char *next = strchr(dot + 1, '.'); next; next = strchr(next + 1, '.')) {
+    tmt_min_buf_append(buf, (const uint8_t *)name, (size_t)(next - name));
+    buf_cstr(buf, " = ");
+    tmt_min_buf_append(buf, (const uint8_t *)name, (size_t)(next - name));
+    buf_cstr(buf, " || {}; ");
+  }
+  buf_cstr(buf, name);
+  buf_cstr(buf, " = ");
+}
+
 static const char *ESM_NS_HELPER =
   "var __esmNS = (g) => {\n"
   "  var t = Object.create(null);\n"
@@ -8007,6 +8070,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   tmt_bnd_result_init(out);
   if (!opts || opts->entry_count == 0) {
     out->error_message = bnd_strdup("At least one entry point is required");
+    return false;
+  }
+
+  if (opts->format == TMT_BND_FMT_IIFE && opts->global_name && opts->global_name[0] &&
+      !bnd_global_name_is_valid(opts->global_name)) {
+    char err[400];
+    snprintf(err, sizeof(err), "globalName '%.200s' is not a valid name: use identifiers separated by dots, such as 'a.b.Lib'",
+             opts->global_name);
+    out->error_message = bnd_strdup(err);
     return false;
   }
 
@@ -10152,11 +10224,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     bool wrap_esm_strict = wrap_cjs_esm_strict || (esm_strict_directive && !iife_is_strict);
     bool esm_strict_open = false;
     if (opts->format == TMT_BND_FMT_IIFE) {
-      if (opts->global_name && opts->global_name[0]) {
-        buf_cstr(&buf, "var ");
-        buf_cstr(&buf, opts->global_name);
-        buf_cstr(&buf, " = ");
-      }
+      if (opts->global_name && opts->global_name[0]) bnd_emit_global_name_prefix(&buf, opts->global_name);
       buf_cstr(&buf, iife_is_strict ? "(function(" : "((");
       if (need_args_helper) buf_cstr(&buf, args_helper);
       buf_cstr(&buf, iife_is_strict ? ") {\n\"use strict\";\n" : ") => {\n");

@@ -6,6 +6,7 @@ export interface BundleOptions {
   cwd?: string;
   files?: Record<string, string | Uint8Array>;
   format?: BundleFormat;
+  /** iife only: the variable, or a dotted property path such as `a.b.Lib`, that receives the exports. */
   globalName?: string;
   external?: string[];
   define?: Record<string, string>;
