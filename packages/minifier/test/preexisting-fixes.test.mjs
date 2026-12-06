@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { minify } from '../src/index.mjs';
+
+async function compare(body, module) {
+  const source = module ? `export default (async function(){${body}\n})()` : `(async function(){${body}\n})()`;
+  const run = async (code, tag) => module
+    ? (await import(`data:text/javascript,${encodeURIComponent(code)}#${tag}`)).default
+    : runInNewContext(code);
+  const expected = await run(source, 'source');
+  const output = minify(source, { module }).code;
+  assert.deepEqual(await run(output, 'output'), expected, output);
+}
+
+for (const module of [false, true]) {
+  const goal = module ? 'module' : 'script';
+
+  test(`${goal} keeps var inside keyword-named methods`, async () => {
+    for (const key of ['delete', 'catch', 'if', 'function']) {
+      await compare(`let count=1; function outer(){count++;return {${key}(){var count=5;return count}}} return outer().${key}()+count`, module);
+    }
+  });
+
+  test(`${goal} initializes the catch parameter when a var declaration shares its name`, async () => {
+    for (const write of ['var caught=3;', 'var [caught]=[3];', 'for(var caught of [3]){}']) {
+      for (const nested of [false, true]) {
+        await compare(`let observed;try{throw 7}catch(caught){${nested ? '{'+write+'}' : write}observed=caught}return JSON.stringify([observed,caught])`, module);
+      }
+    }
+  });
+
+  test(`${goal} keeps labels after automatic semicolon insertion`, async () => {
+    for (const before of ['n++', 'if(false)return', '`value${n}`']) {
+      await compare(`function f(label){let n=1;${before}\nlabel:for(;;){break label}return n+label}return f(3)`, module);
+    }
+  });
+
+  test(`${goal} scopes named function expressions after await and of`, async () => {
+    await compare('const named=7;const r=await\nfunction named(){return 2}();for(const x of\nfunction named(){return [1]}())return JSON.stringify([r,x,named])', module);
+  });
+}
+
+test('script HTML comments terminate at all four JavaScript line terminators', async () => {
+  for (const nl of ['\n', '\r', '\u2028', '\u2029']) {
+    await compare(`let value=1; <!-- value=8${nl}value++;${nl} --> value=9${nl}return value`, false);
+    await compare(`let a=1,b=3;return a<!--b;${nl}`, false);
+  }
+});
+
+test('a script closing comment can follow leading trivia or a line break inside a kept comment', () => {
+  for (const source of ['  /*! heading */ --> ignored\n1', 'let a=1; /*! line\nbreak */ --> ignored\na']) {
+    const expected = runInNewContext(source);
+    const output = minify(source, { keepLegalComments: true }).code;
+    assert.equal(runInNewContext(output), expected, output);
+  }
+});
+
+test('HTML comment spellings in literals and separated operators keep their meaning', async () => {
+  for (const module of [false, true]) {
+    await compare("let a=2,b=4;return JSON.stringify(['<!--','-->',a < ! --b,a-->0])", module);
+  }
+  const source = 'export const x=1;<!-- comment\n';
+  const load = code => import('data:text/javascript,'+encodeURIComponent(code));
+  await assert.rejects(load(source), SyntaxError);
+  await assert.rejects(load(minify(source,{module:true}).code), SyntaxError);
+});
+
+for (const [name, body] of [
+  ['await division', 'function f(await,longName){return await / longName / 2}return f(12,3)'],
+  ['yield division', 'function f(yield,longName){return yield / longName / 2}return f(12,3)'],
+  ['for-of binding', 'function f(of){for(const await of [3])return await}return f(1)'],
+  ['postfix update', 'function f(yield){yield++\nreturn yield}return f(4)'],
+  ['nested generator', 'function f(yield){return JSON.stringify([yield,...function*(){yield 3}()])}return f(2)'],
+  ['block after await', 'function f(await,longName){await\n{longName();}return 3}return f(1,()=>0)'],
+]) {
+  test(`sloppy contextual identifier in ${name}`, { todo: 'Needs forward function context during tokenization' }, async () => {
+    await compare(body, false);
+  });
+}

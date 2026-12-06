@@ -841,7 +841,18 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     while (pos < len) {
       uint8_t c = src[pos];
-      if (__builtin_expect(c > ' ' && c < 0x80U && c != '/', 1)) break;
+      if (__builtin_expect(c > ' ' && c < 0x80U && c != '/', 1)) {
+        /* Annex B HTML comments are single-line comments in scripts. The closing
+         * spelling is also a valid postfix decrement and comparison within a line. */
+        if (!(opt_flags & TMT_MIN_MODULE) &&
+            ((c == '<' && len - pos >= 4U && memcmp(src + pos, "<!--", 4U) == 0) ||
+             (c == '-' && len - pos >= 3U && memcmp(src + pos, "-->", 3U) == 0 &&
+              (had_nl || had_nl_since_code || last_code_tok(out) == UINT32_MAX)))) {
+          pos = scan_line_comment_end(src, len, pos + 3U);
+          continue;
+        }
+        break;
+      }
       if (is_ws_non_nl(c) || is_nl(c)) {
 #if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
         if (pos + 16U <= len) {
@@ -1491,8 +1502,17 @@ static int32_t scope_find_in_one(const min_scope_ctx_t *sc, const uint8_t *src, 
 static int32_t scope_declare(min_scope_ctx_t *sc, const uint8_t *src, int32_t sid,
                              uint32_t start, uint32_t len, bool is_var, bool pinned) {
   if (sc->oom || sid < 0) return -1;
-  if (is_var) sid = scope_nearest_fn(sc, sid);
   uint64_t h = fnv1a_bytes(src + start, len);
+  while (is_var && sid > 0 && !sc->scopes[sid].is_function) {
+    /* A var binding is hoisted, but its initializer assigns through the current
+     * environment. In catch (x) { var x = value } both bindings need the same spelling. */
+    int32_t shadow = scope_find_in_one(sc, src, sid, h, start, len);
+    if (shadow >= 0) {
+      sc->syms[shadow].pinned = true;
+      pinned = true;
+    }
+    sid = sc->scopes[sid].parent;
+  }
   /* Every non-arrow function has its own `arguments`, which no declaration made here models: a reference
    * resolved to an outer function's binding of that name (or to a `var arguments;`, which leaves the
    * arguments object in place) must not be renamed with it. Keeping every binding of the name is always
