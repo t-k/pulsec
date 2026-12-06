@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { typecheckSingleDts } from './typecheck-single-dts.mjs';
 import {
   bundleDeclarations,
   bundleDeclarationsSync,
@@ -16,24 +17,6 @@ import {
 } from '../src/dts.mjs';
 
 const require = createRequire(import.meta.url);
-
-function typecheckSingleDts(dtsCode, extraFiles = {}) {
-  const files = { 'bundle.d.ts': dtsCode, ...extraFiles };
-  const options = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, skipDefaultLibCheck: true };
-  const host = ts.createCompilerHost(options);
-  const origGetSourceFile = host.getSourceFile.bind(host);
-  const origFileExists = host.fileExists.bind(host);
-  const origReadFile = host.readFile.bind(host);
-  host.getSourceFile = (name, lang) => {
-    const key = name.replace(/^.*\//, '');
-    if (Object.hasOwn(files, key)) return ts.createSourceFile(name, files[key], lang, true);
-    return origGetSourceFile(name, lang);
-  };
-  host.fileExists = name => Object.hasOwn(files, name.replace(/^.*\//, '')) || origFileExists(name);
-  host.readFile = name => Object.hasOwn(files, name.replace(/^.*\//, '')) ? files[name.replace(/^.*\//, '')] : origReadFile(name);
-  const program = ts.createProgram(Object.keys(files), options, host);
-  return ts.getPreEmitDiagnostics(program);
-}
 
 test('pulsec/dts dual ESM/CJS subpath exports all APIs without loading dts-bundle on root import', () => {
   const cjs = require('../src/dts.cjs');
@@ -439,4 +422,16 @@ test('bundleDeclarationsSync: global scripts keep their references, literal type
   assert.deepEqual(typeOnly.diagnostics, []);
   assert.deepEqual(diag(typeOnly.code, "import { X } from './bundle';\nexport const t: X = { a: '' };\n"), []);
   assert.deepEqual(diag(typeOnly.code, "import { X } from './bundle';\nexport const leak = X;\n"), [1362]);
+});
+
+test('escaped global type names keep their meaning after bundling', () => {
+  for (const name of [String.raw`D\u0061te`, String.raw`\u{44}ate`]) {
+    const result = bundleDeclarationsSync({
+      entry: 'index.ts',
+      files: { 'index.ts': 'import "./g"; export interface Date { tag: string }', 'g.ts': `interface Window { startAt: ${name} }` },
+    });
+    assert.deepEqual(result.diagnostics, []);
+    const diagnostics = typecheckSingleDts(result.code, { 'use.ts': 'import type { Date } from "./bundle"; window.startAt.getTime(); declare const d: Date; d.tag;' });
+    assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
+  }
 });

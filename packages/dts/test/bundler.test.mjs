@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { typecheckSingleDts } from '../../../test/typecheck-single-dts.mjs';
 import {
   buildDeclarations,
   bundleDeclarations,
@@ -613,4 +614,15 @@ test('bundleDeclarationsSync: global script references, multi-line literal types
   assert.deepEqual(typeOnly.diagnostics, []);
   assert.doesNotMatch(typeOnly.code, /^export (?:declare )?(?:interface|const) X/m);
   assert.match(typeOnly.code, /export type \{ X \};/);
+});
+test('escaped global type names keep their meaning after bundling', () => {
+  for (const name of [String.raw`D\u0061te`, String.raw`\u{44}ate`]) {
+    const result = bundleDeclarationsSync({
+      entry: 'index.ts',
+      files: { 'index.ts': 'import "./g"; export interface Date { tag: string }', 'g.ts': `interface Window { startAt: ${name} }` },
+    });
+    assert.deepEqual(result.diagnostics, []);
+    const diagnostics = typecheckSingleDts(result.code, { 'use.ts': 'import type { Date } from "./bundle"; window.startAt.getTime(); declare const d: Date; d.tag;' });
+    assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
+  }
 });

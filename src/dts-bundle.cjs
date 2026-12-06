@@ -70,6 +70,15 @@ function readSource(filePath, fileMap) {
 const NON_ASCII_ID_START = /[\p{ID_Start}]/u;
 const NON_ASCII_ID_PART = /[\p{ID_Continue}\u200C\u200D]/u;
 
+// Global name reservation is conservative, including words in comments and literals.
+// Ignore out-of-range escapes in that text while decoding all valid identifier escapes.
+function decodeIdentifierEscapes(text) {
+  return text.replace(/\\u(?:\{([\da-fA-F]+)\}|([\da-fA-F]{4}))/g, (raw, braced, fixed) => {
+    const point = parseInt(braced || fixed, 16);
+    return point <= 0x10ffff ? String.fromCodePoint(point) : raw;
+  });
+}
+
 function isIdStartChar(c) {
   if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   if (c >= 0xd800 && c <= 0xdfff) return true;
@@ -926,7 +935,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!isGlobalScript(file)) continue;
     for (const d of modules.get(file).decls) {
       if (d.name) usedGlobalNames.add(d.name);
-      for (const m of d.raw.matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
+      for (const m of decodeIdentifierEscapes(d.raw).matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
     }
   }
 
