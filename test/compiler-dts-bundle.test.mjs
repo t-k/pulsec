@@ -690,6 +690,9 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { x } from "./bundle"; const v: 1 = x;', ambient: lib },
     internalNamespaceImportThroughStar: { files: { 'a.ts': 'import * as n from "./b";\nexport { n as b };\n', 'b.ts': 'export const t = 1;\n', 'index.ts': 'export * from "./a";\n' },
       consumer: 'import { b } from "./bundle"; const v: 1 = b.t;' },
+    // Two stars bring different bindings of one name: the first decides, as in TypeScript.
+    firstStarDecidesBetweenBindings: { files: { 'a.ts': 'export interface X { tag: 1 }\n', 'b.ts': 'export * from "./c";\nexport { X } from "./a";\n', 'c.ts': 'export const X = 2;\n', 'index.ts': 'export * from "./b";\nexport * from "./c";\n' },
+      consumer: 'import type { X } from "./bundle"; const v: X = { tag: 1 };' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

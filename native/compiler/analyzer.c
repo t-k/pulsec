@@ -3613,12 +3613,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         (b == '/' && b1 != '/' && b1 != '*') ||
         /* In TypeScript `<` and `>` also bracket type arguments (`{} as Record<string, number>`), which are
          * written without a space inside: there only a spaced or doubled one is read as an operator. */
-        (b == '<' && (ctx.plain_js || b1 == ' ' || b1 == '<' || b1 == '=')) ||
+        (b == '<' && (ctx.plain_js || b1 == ' ' || b1 == '<' || b1 == '=' || b1 == '(')) ||
         (b == '>' && !(ctx.pos > 0U && src[ctx.pos - 1U] == '=') &&
          (ctx.plain_js || b1 == '>' || b1 == '=' || (ctx.pos > 0U && (src[ctx.pos - 1U] == ' ' || src[ctx.pos - 1U] == '>')))) ||
         ((b == '=' || b == '!') && b1 == '=') ||
         (b == 'i' && b1 == 'n' && !(ctx.pos + 2U < len && an_at_id_part(src, ctx.pos + 2U, len)) &&
-         !(ctx.pos > 0U && (an_at_id_part(src, ctx.pos - 1U, len) || src[ctx.pos - 1U] == '.')));
+         !(ctx.pos > 0U && src[ctx.pos - 1U] < 0x80U && (an_at_id_part(src, ctx.pos - 1U, len) || src[ctx.pos - 1U] == '.')));
       if (converts) {
         if (ctx.brace_depth < ctx.init_coerce_depth) ctx.init_coerce_depth = ctx.brace_depth;
         if (ctx.init_object_depth != UINT32_MAX && ctx.init_coerce_depth <= ctx.init_object_depth) ctx.has_unknown_effect = true;

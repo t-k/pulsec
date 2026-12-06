@@ -1426,3 +1426,31 @@ test('a split named import reads the values a CommonJS module had when it finish
   // A name that the object lacked when the module finished loading does not take a later value.
   assert.deepEqual(await load({ ...base, 'other.mjs': 'export * from "./c.cjs";\n', 'c.cjs': 'if (false) exports.x = 1;\n' }, 'absent'), [[{}, { x: 'undefined' }], [{}, { x: 'undefined' }]]);
 }));
+
+// The tenth Sol review: regressions of the fixes above.
+test('keeping the names of a split CommonJS module touches nothing that Node would not', withTmp('pulsec-sol10-split-', async (tmp) => {
+  for (const minify of [false, true]) {
+    // An entry that only requires the module does not fail on a name that another entry imports.
+    writeFiles(tmp, { 'r.cjs': 'module.exports = require("./c.cjs").x;\n', 'e.mjs': 'import { x } from "./c.cjs";\nexport { x };\n',
+      'c.cjs': 'exports.x = 1;\nif (false) exports.y = 2;\nmodule.exports = new Proxy(exports, { getOwnPropertyDescriptor(target, key) { if (key === "y") throw new Error("descriptor y"); return Reflect.getOwnPropertyDescriptor(target, key); } });\n' });
+    const out = path.join(tmp, `out-r-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'r.cjs'), path.join(tmp, 'e.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    assert.equal((await import(path.join(out, 'r.js'))).default, 1, `minify=${minify}`);
+    // A property that is not enumerable is not in the namespace, with or without splitting.
+    writeFiles(tmp, { 'k.mjs': 'import * as ns from "./n.cjs";\nexport const keys = Object.keys(ns).sort();\nexport const x = ns.x;\n',
+      'n.cjs': 'exports.x = 1;\nObject.defineProperty(exports, "x", { enumerable: false });\n' });
+    const file = path.join(out, 'k.js');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'k.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    const k = await import(file);
+    assert.deepEqual([k.keys, k.x], [['default'], undefined], `minify=${minify}`);
+  }
+}));
+
+test('the same file named twice is one entry when splitting is off', () => {
+  const files = { '/v/e.mjs': 'globalThis.runs = (globalThis.runs || 0) + 1;\n' };
+  for (const splitting of [false, true]) {
+    assert.deepEqual(bundle({ entries: ['/v/e.mjs', '/v/./e.mjs'], files, format: 'esm', splitting }).chunks.map((c) => c.fileName), ['e.js'], `splitting=${splitting}`);
+  }
+});

@@ -1501,6 +1501,9 @@ test('converting an object literal is never pure, however its keys are written',
     'export const x = (0, { \\u0074oString() { return "k"; } }) in { k: 1 };', 'export const x = `a${(0, { \\u0074oString() { return "x"; } })}`;', 'function valueOf() { return 2; }\nexport const n = (1 ? { valueOf } : 0) * 2;']) {
     assert.notEqual(status(source), 'pure', source);
   }
+  // A comparison without spaces in TypeScript, and `in` after a no-break space.
+  assert.notEqual(analyzeModule('export const x=1<(0,{\\u0076alueOf(){globalThis.hit=1;return 2}});', { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure');
+  assert.notEqual(status('export const x=(0,{\\u0074oString(){globalThis.hit=1;return "k"}})\u00a0in {k:1};'), 'pure');
   // Type arguments are not comparisons.
   assert.equal(analyzeModule('export default { a: 1 } as Record<string, number>;', { file: 'e.ts', cjs: false }).sideEffectStatus, 'pure');
   // A literal that no operator touches is only built.

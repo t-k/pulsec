@@ -105,7 +105,12 @@ function renameChunk(chunk, fileName) {
 function bundleEachEntry(cfg) {
   const merged = { chunks: [], totalModules: 0, liveModules: 0 };
   const taken = new Set();
+  const done = new Set();
   for (const entry of cfg.entries) {
+    // The same file named twice (`e.mjs` and `./e.mjs`) is one entry.
+    const resolved = path.resolve(cfg.cwd, entry);
+    if (done.has(resolved)) continue;
+    done.add(resolved);
     const res = native.bundleNative({ ...cfg, entries: [entry] });
     for (const chunk of res.chunks) {
       // Two entries with the same base name: the later one takes a numbered name, as with splitting.
