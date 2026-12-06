@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { typecheckSingleDts } from '../../../test/typecheck-single-dts.mjs';
 import {
   buildDeclarations,
   bundleDeclarations,
@@ -613,4 +614,63 @@ test('bundleDeclarationsSync: global script references, multi-line literal types
   assert.deepEqual(typeOnly.diagnostics, []);
   assert.doesNotMatch(typeOnly.code, /^export (?:declare )?(?:interface|const) X/m);
   assert.match(typeOnly.code, /export type \{ X \};/);
+});
+test('escaped global type names keep their meaning after bundling', () => {
+  for (const name of [String.raw`D\u0061te`, String.raw`\u{44}ate`]) {
+    const result = bundleDeclarationsSync({
+      entry: 'index.ts',
+      files: { 'index.ts': 'import "./g"; export interface Date { tag: string }', 'g.ts': `interface Window { startAt: ${name} }` },
+    });
+    assert.deepEqual(result.diagnostics, []);
+    const diagnostics = typecheckSingleDts(result.code, { 'use.ts': 'import type { Date } from "./bundle"; window.startAt.getTime(); declare const d: Date; d.tag;' });
+    assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
+  }
+});
+test('declaration renames respect namespace, member and generic scopes', () => {
+  const result = bundleDeclarationsSync({
+    entry: 'index.ts',
+    files: {
+      'g.ts': 'interface Window { startAt: Date }',
+      'index.ts': [
+        'import "./g";',
+        'export interface Date { tag: string }',
+        'export namespace N { export interface Date { y: string } export type Inner = Date }',
+        'export namespace Re { export { Date } }',
+        'export interface C { Date?(): Date; other?: Date; f<Date>(x: Date): Date }',
+        'export type Pair<Date, Date$1> = [Date, Date$1];',
+      ].join('\n'),
+    },
+  });
+  assert.deepEqual(result.diagnostics, []);
+  const diagnostics = typecheckSingleDts(result.code, { 'use.ts': [
+    'import type { Date, N, Re, C, Pair } from "./bundle";',
+    'declare const c: C, n: N.Date, inner: N.Inner, p: Pair<number, string>;',
+    'const tag: string = c.Date!().tag, other: Date | undefined = c.other;',
+    'const y: string = n.y + inner.y, one: 1 = c.f<1>(1);',
+    'const pair: [number, string] = p; declare const re: Re.Date; re.tag; window.startAt.getTime();',
+  ].join('\n') });
+  assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
+});
+test('a rename that would capture a type parameter reports a diagnostic', () => {
+  const result = bundleDeclarationsSync({
+    entry: 'index.ts',
+    files: {
+      'index.ts': 'import type { Original as Alias } from "./dep"; export type Outer<Original> = [Alias, Original];',
+      'dep.ts': 'export interface Original { x: number }',
+    },
+  });
+  assert.equal(result.code, null);
+  assert.deepEqual(result.diagnostics.map(d => d.code), ['UNSAFE_DECLARATION_RENAME']);
+});
+test('string-literal export names survive declaration bundling', () => {
+  const files = {
+    'dep.ts': 'const x = 1; export { x as "x-y", x as "a,b}", x as "", x as "default" };',
+    'index.ts': 'export { "a,b}" as "quoted-name", "x-y" } from "./dep";',
+  };
+  for (const [entry, name] of [['dep.ts', 'x-y'], ['dep.ts', 'a,b}'], ['dep.ts', ''], ['dep.ts', 'default'], ['index.ts', 'quoted-name']]) {
+    const result = bundleDeclarationsSync({ entry, files });
+    assert.deepEqual(result.diagnostics, []);
+    const consumer = `import type { ${JSON.stringify(name)} as Z } from "./bundle"; declare const z: typeof Z; const one: 1 = z;`;
+    assert.deepEqual(typecheckSingleDts(result.code, { 'use.ts': consumer }).map(d => d.code), [], result.code);
+  }
 });

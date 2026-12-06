@@ -70,6 +70,15 @@ function readSource(filePath, fileMap) {
 const NON_ASCII_ID_START = /[\p{ID_Start}]/u;
 const NON_ASCII_ID_PART = /[\p{ID_Continue}\u200C\u200D]/u;
 
+// Global name reservation is conservative, including words in comments and literals.
+// Ignore out-of-range escapes in that text while decoding all valid identifier escapes.
+function decodeIdentifierEscapes(text) {
+  return text.replace(/\\u(?:\{([\da-fA-F]+)\}|([\da-fA-F]{4}))/g, (raw, braced, fixed) => {
+    const point = parseInt(braced || fixed, 16);
+    return point <= 0x10ffff ? String.fromCodePoint(point) : raw;
+  });
+}
+
 function isIdStartChar(c) {
   if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
   if (c >= 0xd800 && c <= 0xdfff) return true;
@@ -347,140 +356,88 @@ function splitDtsStatements(dtsCode) {
       i++;
     }
     const stmt = dtsCode.slice(start, i).trim();
-    if (stmt) stmts.push(stmt);
+    if (stmt) stmts.push({ text: stmt, start });
   }
   return stmts;
 }
 
-// Rewrites only the top-level declaration header name (e.g. `declare class Old` -> `declare class New`)
-// and then rewrites symbol references in the remainder without touching property/member keys.
-function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
-  let code = stmt;
-  let scanFrom = 0;
-
-  // Locate and optionally rename the declaration identifier in the header.
-  const hdr = /^((?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+)([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(code);
-  if (hdr && declName && hdr[2] === declName) {
-    const targetName = newDeclName || declName;
-    code = hdr[1] + targetName + code.slice(hdr[0].length);
-    scanFrom = hdr[1].length + targetName.length;
+// Bind the original declaration module, including its imports and merged namespaces.
+// Only edit identifiers that refer to one of the module bindings being moved.
+function renameDeclarations(file, source, decls, renames, diagnostics) {
+  if (!renames.size) return;
+  const fail = (message, start = 0, end = start) => {
+    diagnostics.push({ file, code: 'UNSAFE_DECLARATION_RENAME', severity: 'error', message, start, end });
+  };
+  let ts;
+  try {
+    ts = require('typescript');
+  } catch (err) {
+    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+    // The native-only path can still rename headers when no body mentions a moving binding.
+    for (const d of decls) {
+      const header = /^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(d.raw);
+      const end = header && header[1] === d.name ? header[0].length : 0;
+      const body = decodeIdentifierEscapes(d.raw.slice(end));
+      if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
+        fail('Install TypeScript to resolve declaration names across nested scopes', d.start);
+        return;
+      }
+      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, end - d.name.length) + renames.get(d.name) + d.raw.slice(end);
+    }
+    return;
   }
-
-  if (!refRenameMap || refRenameMap.size === 0) return code;
-  const isEnum = /^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s/.test(code);
-
-  const len = code.length;
-  let out = code.slice(0, scanFrom);
-  let lastCopy = scanFrom;
-  let i = scanFrom;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  const templateBraceStack = [];
-
-  while (i < len) {
-    const c = code.charCodeAt(i);
-    if (c === 47 /* / */ && i + 1 < len) {
-      const next = code.charCodeAt(i + 1);
-      if (next === 47) {
-        i += 2;
-        while (i < len && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
-        continue;
-      }
-      if (next === 42) {
-        const end = code.indexOf('*/', i + 2);
-        i = end < 0 ? len : end + 2;
-        continue;
-      }
+  const input = 'module.d.ts';
+  const sf = ts.createSourceFile(input, source, ts.ScriptTarget.Latest, true);
+  if (sf.parseDiagnostics.length) {
+    fail('Cannot resolve names in a declaration module with syntax errors');
+    return;
+  }
+  const options = { noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === input ? sf : undefined;
+  const checker = ts.createProgram([input], options, host).getTypeChecker();
+  const meanings = ts.SymbolFlags.Type | ts.SymbolFlags.Value | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
+  const top = name => checker.resolveName(name, sf, meanings, false);
+  const symbols = new Map();
+  for (const [name, target] of renames) {
+    const symbol = top(name);
+    if (!symbol) {
+      fail(`Cannot resolve the declaration binding "${name}"`);
+      return;
     }
-    if (c === 34 || c === 39) {
-      const s = readQuotedString(code, i);
-      i = s ? s.end : i + 1;
-      continue;
+    symbols.set(symbol, target);
+  }
+  const statements = new Map(sf.statements.map(st => [st.getStart(sf), st]));
+  for (const d of decls) {
+    const st = statements.get(d.start);
+    if (!st || st.end > d.start + d.raw.length) {
+      fail('Cannot align the declaration with its syntax tree', d.start);
+      return;
     }
-    if (c === 96 /* ` */) {
-      // Skip template literal static text; descend into `${ ... }` interpolations for identifier renaming.
-      i++;
-      let hitExpr = false;
-      while (i < len && code.charCodeAt(i) !== 96) {
-        if (code.charCodeAt(i) === 92) { i += 2; continue; }
-        if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
-          i += 2;
-          braceDepth++;
-          templateBraceStack.push(braceDepth);
-          hitExpr = true;
-          break;
-        }
-        i++;
-      }
-      if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
-      continue;
-    }
-    if (c === 123 /* { */) { braceDepth++; i++; continue; }
-    if (c === 125 /* } */) {
-      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
-        templateBraceStack.pop();
-        if (braceDepth > 0) braceDepth--;
-        i++;
-        let hitExpr = false;
-        while (i < len && code.charCodeAt(i) !== 96) {
-          if (code.charCodeAt(i) === 92) { i += 2; continue; }
-          if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
-            i += 2;
-            braceDepth++;
-            templateBraceStack.push(braceDepth);
-            hitExpr = true;
-            break;
+    let text = '', from = d.start;
+    const visit = node => {
+      if (ts.isIdentifier(node) && renames.has(node.text)) {
+        const spec = node.parent;
+        const localExport = ts.isExportSpecifier(spec) && !spec.parent.parent.moduleSpecifier &&
+          node === (spec.propertyName || spec.name);
+        const symbol = localExport ? checker.getExportSpecifierLocalTargetSymbol(spec) : checker.getSymbolAtLocation(node);
+        const target = symbols.get(symbol);
+        if (target) {
+          const visible = checker.resolveName(target, node, meanings, false);
+          if (visible && visible !== top(target)) {
+            fail(`Renaming "${node.text}" to "${target}" would capture a nested binding`, node.getStart(sf), node.end);
+            return;
           }
-          i++;
-        }
-        if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
-        continue;
-      }
-      if (braceDepth > 0) braceDepth--;
-      i++;
-      continue;
-    }
-    if (c === 40 /* ( */) { parenDepth++; i++; continue; }
-    if (c === 41 /* ) */) { if (parenDepth > 0) parenDepth--; i++; continue; }
-
-    if (isIdStartChar(c)) {
-      const st = i;
-      i++;
-      while (i < len && isIdPartChar(code.charCodeAt(i))) i++;
-      const id = code.slice(st, i);
-      const replacement = refRenameMap.get(id);
-      if (replacement !== undefined) {
-        const prevIsDot = st > 0 && code.charCodeAt(st - 1) === 46;
-        const prevIsSpread = prevIsDot && st >= 3 && code.charCodeAt(st - 2) === 46 && code.charCodeAt(st - 3) === 46;
-
-        // Determine if `id` is a property/parameter/method name (never rename member keys).
-        let j = i;
-        while (j < len && (code[j] === ' ' || code[j] === '\t')) j++;
-        const nextIsColon = code[j] === ':' || (code[j] === '?' && code[j + 1] === ':');
-        const nextIsMethodOpen = code[j] === '(' || code[j] === '<';
-        const beforeSlice = code.slice(Math.max(0, st - 40), st).trimEnd();
-        const lastNonWs = beforeSlice.length > 0 ? beforeSlice[beforeSlice.length - 1] : '';
-        const prevIsMemberMod = /(?:^|[\s{;,])(?:readonly|public|protected|private|static|abstract|get|set)$/.test(beforeSlice);
-        const isMemberKey = (braceDepth > 0 && (nextIsColon || nextIsMethodOpen) &&
-          (lastNonWs === '{' || lastNonWs === ';' || lastNonWs === ',' || prevIsMemberMod));
-        // An enum member name (`{ A = 1, B }`) is a key, not a reference; its initializer is renamed as usual.
-        const nextCh = code[j];
-        const isEnumMember = isEnum && braceDepth === 1 && parenDepth === 0 && (lastNonWs === '{' || lastNonWs === ',') &&
-          (nextCh === ',' || nextCh === '}' || nextCh === '\n' || nextCh === '\r' || nextCh === undefined ||
-           (nextCh === '=' && code[j + 1] !== '=' && code[j + 1] !== '>'));
-        const isParamName = (parenDepth > 0 && nextIsColon &&
-          (lastNonWs === '(' || lastNonWs === ',' || lastNonWs === '.' || prevIsMemberMod));
-
-        if ((!prevIsDot || prevIsSpread) && !isMemberKey && !isParamName && !isEnumMember) {
-          out += code.slice(lastCopy, st) + replacement;
-          lastCopy = i;
+          text += source.slice(from, node.getStart(sf)) + target;
+          if (localExport && !spec.propertyName) text += ` as ${node.getText(sf)}`;
+          from = node.end;
         }
       }
-      continue;
-    }
-    i++;
+      ts.forEachChild(node, visit);
+    };
+    visit(st);
+    if (from !== d.start) d.raw = text + source.slice(from, d.start + d.raw.length);
   }
-  return out + code.slice(lastCopy);
 }
 
 function rebaseExternalSpec(entryFile, fromFile, spec) {
@@ -632,6 +589,37 @@ function stripExportPrefix(stmt, keepDeclare) {
   return s;
 }
 
+// Match whole specifiers so punctuation inside a quoted ModuleExportName stays in the name.
+const MODULE_NAME = String.raw`(?:[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')`;
+function moduleNameValue(token) {
+  if (token[0] !== '"' && token[0] !== "'") return token;
+  return token.slice(1, -1).replace(/\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|(\r\n|[\s\S]))/g,
+    (_, braced, fixed, hex, ch) => {
+      if (ch === undefined) return String.fromCodePoint(parseInt(braced || fixed || hex, 16));
+      if (/[\r\n\u2028\u2029]/.test(ch)) return '';
+      return ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' })[ch] ?? ch;
+    });
+}
+
+function renderModuleName(name) {
+  return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name) ? name : JSON.stringify(name);
+}
+
+function namedSpecifiers(body, isType, from, to, diagnostics, file) {
+  const item = new RegExp(String.raw`\s*(?:(type)\s+)?(${MODULE_NAME})(?:\s+as\s+(${MODULE_NAME}))?\s*(?:,|$)`, 'uy');
+  const items = [];
+  const text = body.trim();
+  while (item.lastIndex < text.length) {
+    const match = item.exec(text);
+    if (!match) {
+      diagnostics.push({ file, code: 'INVALID_SPECIFIER', severity: 'error', message: 'Cannot read named import or export', start: 0, end: 0 });
+      break;
+    }
+    items.push({ isType: isType || !!match[1], [from]: moduleNameValue(match[2]), [to]: moduleNameValue(match[3] ?? match[2]) });
+  }
+  return items;
+}
+
 function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, entryFile) {
   const resolveOne = spec => {
     if (resolveSpec) return resolveSpec(filePath, spec);
@@ -641,8 +629,8 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   const rebaseExt = spec => (entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec);
   const stmts = splitDtsStatements(dtsCode);
   // A file without import/export is a script: its declarations are global, not module-local.
-  const isScript = !stmts.some(st => /^(?:import|export)\b/.test(st));
-  const hasAmbientModule = stmts.some(st => /^(?:declare\s+)?module\s*["']/.test(st));
+  const isScript = !stmts.some(({ text: st }) => /^(?:import|export)\b/.test(st));
+  const hasAmbientModule = stmts.some(({ text: st }) => /^(?:declare\s+)?module\s*["']/.test(st));
   const internalSideEffects = []; // { stmt, target }
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
   const internalImports = []; // { target, kind, isType, items?, local? }
@@ -652,7 +640,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   const decls = [];           // { name, exported, isDefault, raw, kind }
   let hasDefaultExportExpr = null; // e.g. `export default Foo;`
 
-  for (const stmt of stmts) {
+  for (const { text: stmt, start } of stmts) {
     // 0. Side-effect import `import "./x";`: an internal target is inlined into the bundle (the graph
     //    already follows it), so the statement would point at a file the bundle replaces. An external
     //    one stays as written.
@@ -667,15 +655,12 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
 
     // 1. import statements
     // 1a. Combined default + named import: `import C, { A } from "..."`
-    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
+    const impDefNamed = /^import\s+(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)\s*,\s*\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/su.exec(stmt);
     if (impDefNamed) {
       const isType = !!impDefNamed[1];
       const defLocal = impDefNamed[2];
       const spec = impDefNamed[4];
-      const items = impDefNamed[3].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(impDefNamed[3], isType, 'imported', 'local', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -690,14 +675,11 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const impNamed = /^import\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const impNamed = /^import\s+(type\s+)?\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (impNamed) {
       const isType = !!impNamed[1];
       const spec = impNamed[3];
-      const items = impNamed[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: !!m[1], imported: m[2], local: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(impNamed[2], isType, 'imported', 'local', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -779,14 +761,11 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       }
       continue;
     }
-    const expNamedFrom = /^export\s+(type\s+)?\{([^{}]+)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
+    const expNamedFrom = /^export\s+(type\s+)?\{(.*)\}\s*from\s*["']([^"']+)["']\s*;?$/s.exec(stmt);
     if (expNamedFrom) {
       const isType = !!expNamedFrom[1];
       const spec = expNamedFrom[3];
-      const items = expNamedFrom[2].split(',').map(s => s.trim()).filter(Boolean).map(part => {
-        const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(part);
-        return m ? { isType: isType || !!m[1], imported: m[2], exported: m[3] || m[2] } : null;
-      }).filter(Boolean);
+      const items = namedSpecifiers(expNamedFrom[2], isType, 'imported', 'exported', diagnostics, filePath);
       const res = resolveOne(spec);
       if (!res.external) {
         if (!res.path) {
@@ -801,18 +780,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 3. export { ... }; (local re-export)
-    const expLocal = /^export\s+(type\s+)?\{([^{}]*)\}\s*;?$/s.exec(stmt);
+    const expLocal = /^export\s+(type\s+)?\{(.*)\}\s*;?$/s.exec(stmt);
     if (expLocal) {
       const isType = !!expLocal[1];
-      const inner = expLocal[2].trim();
-      if (inner) {
-        for (const part of inner.split(',')) {
-          const t = part.trim();
-          if (!t) continue;
-          const m = /^(type\s+)?([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)(?:\s+as\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*))?$/u.exec(t);
-          if (m) localExports.push({ isType: isType || !!m[1], local: m[2], exported: m[3] || m[2] });
-        }
-      }
+      for (const item of namedSpecifiers(expLocal[2], isType, 'local', 'exported', diagnostics, filePath)) localExports.push(item);
       continue;
     }
 
@@ -832,6 +803,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       exported: isExported,
       isDefault,
       raw: stmt,
+      start,
       kind: declMatch ? declMatch[1] : 'other',
     });
   }
@@ -926,7 +898,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!isGlobalScript(file)) continue;
     for (const d of modules.get(file).decls) {
       if (d.name) usedGlobalNames.add(d.name);
-      for (const m of d.raw.matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
+      for (const m of decodeIdentifierEscapes(d.raw).matchAll(ANY_IDENTIFIER)) usedGlobalNames.add(m[0]);
     }
   }
 
@@ -1026,7 +998,6 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           }
         }
       }
-      return null;
     }
 
     if (symbolGlobalName.has(visitKey)) {
@@ -1066,7 +1037,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType };
           }
         }
-      } else if (re.kind === 'star') {
+      } else if (re.kind === 'star' && exportName !== 'default') {
         const t = resolveExportTarget(re.target, exportName, seen);
         if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType };
       }
@@ -1383,7 +1354,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const allType = list.every(it => it.isType);
     const parts = list.map(it => {
       const prefix = !allType && it.isType ? 'type ' : '';
-      return it.imported === it.exported ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.exported}`;
+      return it.imported === it.exported ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${renderModuleName(it.exported)}`;
     });
     entryExternalReExports.push(`export ${allType ? 'type ' : ''}{ ${parts.join(', ')} } from ${JSON.stringify(spec)};`);
   }
@@ -1414,7 +1385,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const allType = b.named.every(it => it.isType);
       const rendered = b.named.map(it => {
         const prefix = !allType && it.isType ? 'type ' : '';
-        return it.imported === it.globalLocal ? `${prefix}${it.imported}` : `${prefix}${it.imported} as ${it.globalLocal}`;
+        return it.imported === it.globalLocal ? `${prefix}${renderModuleName(it.imported)}` : `${prefix}${renderModuleName(it.imported)} as ${it.globalLocal}`;
       });
       chunks.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(spec)};`);
     }
@@ -1450,11 +1421,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
       continue;
     }
-    const rmap = moduleRenameMap.get(file);
+    renameDeclarations(file, dtsByFile.get(file), mod.decls, moduleRenameMap.get(file), diagnostics);
+    if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
-      let rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec, entry);
-      rewritten = rewriteDeclaration(rewritten, d.name, gname, rmap);
+      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec, entry);
 
       if (file === entry && d.isDefault) {
         chunks.push(rewritten);
@@ -1495,7 +1466,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const valueItems = [];
     const typeItems = [];
     for (const [expName, rec] of subExports.entries()) {
-      const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${expName}`;
+      const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${renderModuleName(expName)}`;
       if (rec.typeOnly) typeItems.push(spec);
       else valueItems.push(spec);
     }
@@ -1535,7 +1506,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const trailingTypes = [];
   for (const [exportedName, rec] of entryPublicExports.entries()) {
     if (emittedDirectExports.has(exportedName)) continue;
-    const spec = exportedName === rec.globalName ? exportedName : `${rec.globalName} as ${exportedName}`;
+    const spec = exportedName === rec.globalName ? exportedName : `${rec.globalName} as ${renderModuleName(exportedName)}`;
     if (rec.typeOnly) trailingTypes.push(spec);
     else trailingValues.push(spec);
   }

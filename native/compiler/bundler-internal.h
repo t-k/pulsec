@@ -183,6 +183,7 @@ typedef struct {
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */
   char *origin_export_name;
   char *cjs_imp_name;      /* collision-free snapshot identifier for CJS imports */
+  char ns_local_name[48];  /* namespace import: the local that holds the namespace (`__ns_m<mid>_<import>[$n]`) */
   bool needs_ns_check;     /* validate imported_name in target's merged namespace before consumer runs */
 } bnd_import_binding_t;
 
@@ -271,6 +272,7 @@ enum {
   BND_REF_PREV_LPAREN = 1U << 6, /* preceded (unwrapping parens) by `(` / `]` / `}` */
   BND_REF_FREE_ARGUMENTS = 1U << 16, /* unbound in the source module, target_idx = UINT32_MAX */
   BND_REF_TYPEOF_ARGUMENTS = 1U << 17, /* bare operand of typeof */
+  BND_REF_ARGUMENTS_TYPEOF_OPERATOR = 1U << 18, /* typeof keyword paired with the bare operand */
   /* Bits 8-15: 0, or 1 + the number of brackets between a reference inside a template substitution and the
    * `}` that ends the substitution (see `bnd_is_write_or_update_ref`). */
   BND_REF_TMPL_REL_SHIFT = 8U,
@@ -318,12 +320,16 @@ typedef struct {
   bool has_int_cjs_star;   /* ESM module transitively `export *`s an internal CJS module */
   bool has_ext_star;       /* ESM module transitively `export *`s an external module */
   char *aux_ns_exp_name;   /* collision-free auxiliary export name for `__ns_exp_m<id>` */
-  uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers */
+  uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers (`__require_m<id>`,
+                             * `__get_ns_m<id>`, `__lazy_ns_m<id>`, `__ns_ext_m<id>`, `__import_m<id>`, ...) */
   char *aux_ns_get_name;   /* collision-free auxiliary export name for `__get_ns_m<id>` */
   char *dyn_ns_chunk_name; /* wrapper chunk for splitting dynamic import of CJS-star barrel */
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
+  bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
+  bool eval_at_import_slot; /* CommonJS module that an ES module imports before anything requires it: Node runs it at its
+                             * place among the imported modules, so the bundle calls it there */
   bool has_tla;            /* top-level `await` outside functions/arrows/classes */
   bool has_import_meta;    /* `import.meta` appears anywhere in the module */
   bool side_effects;       /* from package.json sideEffects (default true) */

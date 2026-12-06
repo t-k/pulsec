@@ -65,13 +65,15 @@ void bnd_mod_free(bnd_mod_t *m) {
  * Dynamic push helpers for module IR arrays
  * ------------------------------------------------------------------------- */
 
+/* Appends to a vector of module `m`. Out of memory sets `m->parse_failed`, so that a record that went missing
+ * fails the parse instead of leaving a declaration, export or reference out of the bundle. */
 #define BND_PUSH_VEC(arr, count, cap, elem_t, out_ptr)                       \
   do {                                                                       \
     if ((count) >= (cap)) {                                                  \
       uint32_t _nc = (cap) ? (cap) * 2U : 16U;                               \
-      if (_nc < (cap) || _nc > (uint32_t)(0x3FFFFFFFU / sizeof(elem_t))) return -1; \
+      if (_nc < (cap) || _nc > (uint32_t)(0x3FFFFFFFU / sizeof(elem_t))) { m->parse_failed = true; return -1; } \
       elem_t *_na = (elem_t *)realloc((arr), (size_t)_nc * sizeof(elem_t));  \
-      if (!_na) return -1;                                                   \
+      if (!_na) { m->parse_failed = true; return -1; }                       \
       (arr) = _na;                                                           \
       (cap) = _nc;                                                           \
     }                                                                        \
@@ -85,6 +87,11 @@ static int32_t mod_add_req(bnd_mod_t *m, bnd_req_kind_t kind, const char *spec,
   BND_PUSH_VEC(m->reqs, m->req_count, m->req_cap, bnd_req_t, r);
   r->kind = kind;
   r->specifier = bnd_strdup(spec);
+  if (!r->specifier) {
+    m->req_count--;
+    m->parse_failed = true;
+    return -1;
+  }
   r->start = start;
   r->end = end;
   r->spec_start = spec_start;
@@ -103,6 +110,7 @@ static int32_t mod_add_import(bnd_mod_t *m, const char *local, const char *impor
     free(b->local_name);
     free(b->imported_name);
     m->import_count--;
+    m->parse_failed = true;
     return -1;
   }
   b->local_len = (uint32_t)strlen(local);
@@ -122,6 +130,7 @@ static int32_t mod_add_decl(bnd_mod_t *m, const char *name, bnd_decl_kind_t kind
   d->name = bnd_strdup(name);
   if (!d->name) {
     m->decl_count--;
+    m->parse_failed = true;
     return -1;
   }
   d->name_hash = bnd_fnv1a_cstr(name);
@@ -146,6 +155,7 @@ static int32_t mod_push_export(bnd_mod_t *m, const char *exported_name, const ch
     free(e->local_name);
     free(e->reexport_imported);
     m->export_count--;
+    m->parse_failed = true;
     return -1;
   }
   e->decl_idx = decl_idx;
@@ -161,7 +171,10 @@ static int32_t mod_add_export(bnd_mod_t *m, const char *exported_name, const cha
                               bool is_default) {
   int32_t r = exported_name ? mod_push_export(m, exported_name, local_name, decl_idx, reexport_req,
                                               reexport_imported, is_default) : -1;
-  if (r < 0) m->exports_incomplete = true;
+  if (r < 0) {
+    m->exports_incomplete = true;
+    if (!exported_name) m->parse_failed = true; /* the caller's copy of the name ran out of memory */
+  }
   return r;
 }
 
@@ -451,19 +464,20 @@ static inline bool b_is_obj_prop_or_method_key(const uint8_t *src, const bnd_tok
 
 /* Only typeof applied directly to an identifier tolerates an absent binding. Parentheses
  * preserve that reference, whereas a member access, call or tagged template first reads it. */
-static bool bnd_is_typeof_operand(const uint8_t *src, const bnd_tok_t *toks, uint32_t start,
-                                  uint32_t ident, uint32_t end) {
+static const bnd_tok_t *bnd_arguments_typeof_operator(const uint8_t *src, const bnd_tok_t *toks,
+                                                      uint32_t start, uint32_t ident, uint32_t end) {
   uint32_t left = ident, right = ident;
   while (left > start && right < end && b_is_p(src, &toks[left - 1U], '(') && b_is_p(src, &toks[right + 1U], ')')) {
     left--;
     right++;
   }
   if (left == start || (toks[left - 1U].flags & BTF_PROP_ACCESS) ||
-      !b_tok_eq(src, &toks[left - 1U], "typeof", 6U)) return false;
-  if (right == end) return true;
+      !b_tok_eq(src, &toks[left - 1U], "typeof", 6U)) return NULL;
+  if (right == end) return &toks[left - 1U];
   const bnd_tok_t *next = &toks[right + 1U];
-  return !(b_is_p(src, next, '.') || b_is_p(src, next, '[') || b_is_p(src, next, '(') ||
-           b_tok_eq(src, next, "?.", 2U) || (next->kind == BT_TEMPLATE && src[next->start] == '`'));
+  if (b_is_p(src, next, '.') || b_is_p(src, next, '[') || b_is_p(src, next, '(') ||
+      b_tok_eq(src, next, "?.", 2U) || (next->kind == BT_TEMPLATE && src[next->start] == '`')) return NULL;
+  return &toks[left - 1U];
 }
 
 /* Inspect tokens strictly before `tok_idx` (unwrapping enclosing `(`) in O(1) using the already-lexed token stream,
@@ -1011,14 +1025,34 @@ b_id_tail:
           const bnd_tok_t *prev = &toks[count - 1U];
           if (prev->kind == BT_PUNCT && !(prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>')) {
             uint8_t pc = src[prev->start];
-            if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
+            /* A `{` right after a postfix `++`/`--` is only valid on a new line (ASI): a block. */
+            const bool is_update = prev->len == 2U && (pc == '+' || pc == '-') && src[prev->start + 1U] == pc;
+            if (is_update) {
+              is_obj = false;
+            } else if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-' ||
+                       /* binary operators (`||`, `&&`, `|`, `&`, `^`, `*`, `/`, `%`, `<`, `>`, `**`, `<<`, ...),
+                        * `~` and the spread `...`: an expression follows */
+                       pc == '|' || pc == '&' || pc == '^' || pc == '*' || pc == '/' || pc == '%' || pc == '<' || pc == '>' ||
+                       pc == '~' || pc == '.') {
               is_obj = true;
             } else if (pc == ':') {
               if (last_colon_ternary || (brace_sp > 0U && brace_obj[brace_sp - 1U] == 1U)) {
                 is_obj = true;
               }
             }
-          } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
+          } else if (prev->kind == BT_IDENT && !(prev->flags & BTF_PROP_ACCESS) &&
+                     (b_tok_eq(src, prev, "default", 7U) || b_tok_eq(src, prev, "typeof", 6U) ||
+                      b_tok_eq(src, prev, "void", 4U) || b_tok_eq(src, prev, "delete", 6U) ||
+                      b_tok_eq(src, prev, "in", 2U) || b_tok_eq(src, prev, "instanceof", 10U) ||
+                      b_tok_eq(src, prev, "new", 3U) || b_tok_eq(src, prev, "case", 4U))) {
+            /* Operators and clauses that an expression follows */
+            is_obj = true;
+          } else if (prev->kind == BT_IDENT && !(prev->flags & BTF_PROP_ACCESS) && !had_nl &&
+                     (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "throw", 5U) ||
+                      b_tok_eq(src, prev, "yield", 5U) || b_tok_eq(src, prev, "await", 5U) ||
+                      b_tok_eq(src, prev, "of", 2U))) {
+            /* The same on one line; a line break ends `return`/`yield` (ASI), and `await`, `yield` or `of`
+             * may also be a plain name that ends an expression statement before a block. */
             is_obj = true;
           } else if (prev->kind == BT_TEMPLATE && prev->len >= 2U && src[prev->start + prev->len - 1U] == '{' &&
                      src[prev->start + prev->len - 2U] == '$') {
@@ -1754,6 +1788,7 @@ static void collect_destr_add(bnd_mod_t *m, const uint8_t *src, bnd_tok_t *tok, 
   tok->flags |= BTF_DECL_NAME;
   char *dname = bnd_strndup((const char *)(src + tok->start), tok->len);
   int32_t di = dname ? mod_add_decl(m, dname, dkind, st_idx, tok->start, tok->len, is_export) : -1;
+  if (!dname) m->parse_failed = true;
   if (di >= 0) {
     m->decls[di].is_shorthand = shorthand;
     if (is_export) mod_add_export(m, dname, dname, di, -1, NULL, false);
@@ -1787,7 +1822,7 @@ static uint32_t collect_destr_bindings(
           uint8_t *nk = (cap <= UINT32_MAX / 2U)
             ? (kinds == stack_kinds ? (uint8_t *)malloc((size_t)cap * 2U) : (uint8_t *)realloc(kinds, (size_t)cap * 2U))
             : NULL;
-          if (!nk) { if (is_export) m->exports_incomplete = true; break; }
+          if (!nk) { if (is_export) m->exports_incomplete = true; m->parse_failed = true; break; }
           if (kinds == stack_kinds) memcpy(nk, stack_kinds, sp);
           kinds = nk;
           cap *= 2U;
@@ -1992,15 +2027,27 @@ static bool bnd_ensure_frames(bnd_local_frame_t **frames, uint32_t *fcap, uint32
   return true;
 }
 
+/* Records a name that hides top-level names (`inner_and_global_names`). Out of memory sets `m->parse_failed`,
+ * which fails the parse at the end of the statement: a name that went missing would let a top-level binding
+ * be renamed to it, or an inner binding resolve to an import. */
+static bool bnd_note_inner_name(bnd_mod_t *m, uint64_t h) {
+  if (bnd_u64_set_add(&m->inner_and_global_names, h)) return true;
+  m->parse_failed = true;
+  return false;
+}
+
+/* Binds `h` in frame `cf`. Out of memory sets `m->parse_failed` (see `bnd_note_inner_name`): callers that
+ * ignore the result still fail the parse. */
 static bool bnd_frame_add(bnd_mod_t *m, bnd_local_frame_t *cf, uint64_t h) {
-  if (!bnd_u64_set_add(&m->inner_and_global_names, h)) return false;
+  if (!bnd_note_inner_name(m, h)) return false;
   for (uint32_t i = 0; i < cf->count; i++) {
     if (cf->names[i] == h) return true;
   }
   if (cf->count >= cf->cap) {
+    if (cf->cap > (UINT32_MAX >> 1)) { m->parse_failed = true; return false; }
     uint32_t nc = cf->cap ? cf->cap * 2U : 8U;
     uint64_t *na = (uint64_t *)realloc(cf->names, (size_t)nc * sizeof(uint64_t));
-    if (!na) return false;
+    if (!na) { m->parse_failed = true; return false; }
     cf->names = na;
     cf->cap = nc;
   }
@@ -2596,7 +2643,12 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     if ((t->len > 8U && memcmp(name, "__load_m", 8U) == 0) ||
         (t->len > 10U && memcmp(name, "__import_m", 10U) == 0) ||
         (t->len > 10U && memcmp(name, "__get_ns_m", 10U) == 0) ||
-        (t->len > 8U && memcmp(name, "__args_m", 8U) == 0)) {
+        (t->len > 8U && memcmp(name, "__args_m", 8U) == 0) ||
+        (t->len > 11U && memcmp(name, "__require_m", 11U) == 0) ||
+        (t->len > 11U && memcmp(name, "__lazy_ns_m", 11U) == 0) ||
+        (t->len > 10U && memcmp(name, "__ns_ext_m", 10U) == 0) ||
+        /* Namespace import locals `__ns_m<mid>_<import>` */
+        (t->len > 6U && memcmp(name, "__ns_m", 6U) == 0)) {
       if (!bnd_u64_set_add(&m->runtime_names_in_source, bnd_fnv1a(name, t->len))) goto oom;
     }
   }
@@ -2683,7 +2735,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
                 } else {
                   loc_name = bnd_strdup(imp_name);
                 }
-                mod_add_import(m, loc_name, imp_name, (uint32_t)req_i, false, strcmp(imp_name, "default") == 0);
+                mod_add_import(m, loc_name, imp_name, (uint32_t)req_i, false, imp_name && strcmp(imp_name, "default") == 0);
                 free(imp_name);
                 free(loc_name);
               } else {
@@ -2712,6 +2764,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "as", 2U) &&
             toks[p + 1U].kind == BT_IDENT) {
           ns_alias = bnd_strndup((const char *)(src + toks[p + 1U].start), toks[p + 1U].len);
+          if (!ns_alias) m->parse_failed = true;
           p += 2U;
         }
         if (p + 1U <= se && toks[p].kind == BT_IDENT && b_tok_eq(src, &toks[p], "from", 4U) &&
@@ -2772,7 +2825,8 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             } else {
               exp = bnd_strdup(loc);
             }
-            if (is_reexport) {
+            if (!loc || !exp) m->parse_failed = true;
+            else if (is_reexport) {
               mod_add_export(m, exp, NULL, -1, req_i, loc, strcmp(exp, "default") == 0);
             } else {
               mod_add_export(m, exp, loc, -1, -1, NULL, strcmp(exp, "default") == 0);
@@ -3438,7 +3492,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
             k++;
           } else if (fdepth > 0) {
             /* A declaration (an expression only at the top level, see above, never reaches this). */
-            bnd_u64_set_add(&m->inner_and_global_names, ch);
+            bnd_note_inner_name(m, ch);
             bnd_frame_add(m, &frames[fdepth], ch);
             k++;
           }
@@ -3480,6 +3534,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       /* Detect `eval` or `with` */
       if (b_tok_eq(src, &toks[k], "eval", 4U) || b_tok_eq(src, &toks[k], "with", 4U)) {
         m->has_eval_or_with = true;
+        /* A direct `eval(...)` reads any name in scope, including import bindings, by its spelling. */
+        if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
+            b_is_p(src, &toks[k + 1U], '(')) {
+          const uint8_t ctx = (obj_sp > 0 && obj_sp <= nest_cap) ? obj_stack[obj_sp - 1U] : 0U;
+          const bnd_tok_t *pv = k > ts ? &toks[k - 1U] : NULL;
+          /* not `function eval(`, nor a method `eval(){}` of an object literal or a class body */
+          const bool is_name = pv && pv->kind == BT_IDENT && b_tok_eq(src, pv, "function", 8U);
+          const bool is_obj_method = ctx == 1U && b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U);
+          const bool is_cls_method = ctx == 2U && pv &&
+            (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}') || b_is_p(src, pv, '*') ||
+             (pv->kind == BT_IDENT && (b_tok_eq(src, pv, "static", 6U) || b_tok_eq(src, pv, "async", 5U) ||
+                                       b_tok_eq(src, pv, "get", 3U) || b_tok_eq(src, pv, "set", 3U))));
+          if (!is_name && !is_obj_method && !is_cls_method) m->has_direct_eval = true;
+        }
       }
 
       /* Collect inner function parameter names & inner local declarations so they shadow top-level names */
@@ -3503,10 +3571,10 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
              * exception stays as it was: a top-level `var X = function X() {}` whose name is a top-level
              * declaration of the module too. Both names hold the same function, the references inside
              * keep resolving to the declaration, and the declaration is not renamed away from them. */
-            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            bnd_note_inner_name(m, fh);
             fn_expr_name_h = fh;
           } else if (!is_fn_expr && fdepth > 0) {
-            bnd_u64_set_add(&m->inner_and_global_names, fh);
+            bnd_note_inner_name(m, fh);
             bnd_frame_add(m, &frames[fdepth], fh);
           }
           j++;
@@ -3681,12 +3749,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
           if (!operand) continue;
         }
         uint32_t flags = BND_REF_FREE_ARGUMENTS | (is_shorthand ? BND_REF_SHORTHAND : 0U);
-        if (bnd_is_typeof_operand(src, toks, ts, k, te)) flags |= BND_REF_TYPEOF_ARGUMENTS;
+        const bnd_tok_t *op = bnd_arguments_typeof_operator(src, toks, ts, k, te);
+        if (op) {
+          if (mod_add_ref(m, op->start, op->len, stmt_idx, UINT32_MAX,
+                          BND_REF_FREE_ARGUMENTS | BND_REF_ARGUMENTS_TYPEOF_OPERATOR) < 0) goto oom;
+          flags |= BND_REF_TYPEOF_ARGUMENTS;
+        }
         if (mod_add_ref(m, toks[k].start, toks[k].len, stmt_idx, UINT32_MAX, flags) < 0) goto oom;
       }
 
       /* Unbound global identifier: record so scope hoisting never collides with it */
-      bnd_u64_set_add(&m->inner_and_global_names, ih);
+      bnd_note_inner_name(m, ih);
     }
     #undef BND_NEST
     #undef BND_TMPL_OPEN_CAP
@@ -3696,6 +3769,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     fn_brace_sp = 0;
     fn_depth = 0;
   }
+  if (m->parse_failed) goto oom;
 
   if (!m->is_cjs && m->path && !m->has_esm && m->import_count == 0U && m->export_count == 0U) {
     bool has_imp_req = false;

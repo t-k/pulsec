@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire, SourceMap } from 'node:module';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const { bundle } = require('../src/index.cjs');
@@ -49,6 +50,9 @@ async function runBundle(code, format, dir) {
     const file = path.join(dir, `out-${Math.random().toString(36).slice(2)}.mjs`);
     fs.writeFileSync(file, code);
     await import(file);
+  } else if (format === 'iife') {
+    // An IIFE is a script: run it at a script's top level, not inside a function that has `arguments`.
+    vm.runInThisContext(code);
   } else {
     new Function('require', 'module', 'exports', code)(require, { exports: {} }, {});
   }
@@ -1388,10 +1392,11 @@ test('`import()` in CommonJS or ES module code reaches its target, whatever the 
 }));
 
 // Runs a cjs or iife bundle in a fresh context that has no globals of the host, like a browser script would.
-function runInEmptyContext(code) {
+function runInEmptyContext(code, format = 'cjs') {
   const ctx = vm.createContext({});
   const mod = { exports: {} };
-  vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
+  if (format === 'iife') vm.runInContext(code, ctx); // a script, as a browser runs it
+  else vm.runInContext(`(function (module, exports) {\n${code}\n})`, ctx)(mod, mod.exports);
   // A plain copy: arrays of the other context fail a strict deep comparison by prototype alone.
   return Promise.resolve(ctx.__followup).then((v) => JSON.parse(JSON.stringify(v)));
 }
@@ -1417,7 +1422,7 @@ test('ES module code has no `arguments` at its top level in any format, CommonJS
     for (const format of ['cjs', 'iife']) {
       for (const minify of [false, true]) {
         const code = bundle({ entry: path.join(tmp, entry), format, minify, globalName: format === 'iife' ? 'Lib' : undefined }).code;
-        assert.deepEqual(await runInEmptyContext(code), want, `${entry} ${format} minify=${minify}\n${code}`);
+        assert.deepEqual(await runInEmptyContext(code, format), want, `${entry} ${format} minify=${minify}\n${code}`);
       }
     }
     await assertEntrySameAsNode(tmp, entry);
@@ -1511,7 +1516,7 @@ test('round 5: ESM arguments references follow Node in fresh CJS and IIFE contex
       for (const format of ['cjs', 'iife']) {
         try {
           const { code } = bundle({ entry: file, format });
-          assert.deepEqual(await runInEmptyContext(code), expected);
+          assert.deepEqual(await runInEmptyContext(code, format), expected);
           if (format === 'iife') {
             const ctx = vm.createContext({});
             vm.runInContext(code, ctx);
@@ -1549,5 +1554,86 @@ test('round 5: generated module helpers do not capture user bindings', withTmp('
   });
   for (const file of ['entry.mjs', 'arrow.mjs', 'load-name.mjs', 'entry.cjs', 'binding.cjs', 'eval.mjs']) {
     await assertEntrySameAsNode(tmp, file, { formats: ['cjs', 'iife'] });
+  }
+}));
+
+// SourceTextModule requires a Node flag. Use the same realm setup for the original
+// module, the standalone script, and the bundle inside a CommonJS function.
+async function runAfterScript(setup, code, format) {
+  const ctx = vm.createContext({});
+  vm.runInContext(setup, ctx);
+  try {
+    if (format === 'esm') {
+      const mod = new vm.SourceTextModule(code, { context: ctx });
+      await mod.link(() => {});
+      await mod.evaluate();
+    } else if (format === 'iife') {
+      vm.runInContext(code, ctx);
+    } else {
+      const mod = { exports: {} };
+      vm.runInContext(`(function(module,exports){\n${code}\n})`, ctx)(mod, mod.exports);
+    }
+    return { value: ctx.result, reads: ctx.reads };
+  } catch (err) {
+    return { error: [err.name, err.message], reads: ctx.reads };
+  }
+}
+
+async function compareAfterScript(tmp, setup, expr) {
+  const source = `export {}; globalThis.result = ${expr};`;
+  const entry = path.join(tmp, 'entry.mjs');
+  fs.writeFileSync(entry, source);
+  const oracle = `const vm=require("node:vm"); (${runAfterScript})(...JSON.parse(require("node:fs").readFileSync(0,"utf8"))).then(v=>process.stdout.write(JSON.stringify(v)));`;
+  const expected = JSON.parse(execFileSync(process.execPath, ['--experimental-vm-modules', '--disable-warning=ExperimentalWarning', '-e', oracle], {
+    input: JSON.stringify([setup, source, 'esm']), encoding: 'utf8',
+  }));
+  for (const format of ['iife', 'cjs']) {
+    const { code } = bundle({ entry, format });
+    const actual = await runAfterScript(setup, code, format);
+    assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, `${format} ${expr}\n${code}`);
+  }
+}
+
+test('typeof an unbound arguments does not read global ReferenceError', withTmp('pulsec-args-error-', async tmp => {
+  await compareAfterScript(tmp, 'Object.defineProperty(globalThis,"ReferenceError",{get(){throw new Error("getter")}})', 'typeof arguments');
+}));
+
+test('free arguments reads use the global lexical binding in script and CommonJS hosts', withTmp('pulsec-args-lexical-', async tmp => {
+  const setups = [
+    'let arguments = 17; globalThis.arguments = 42',
+    'let arguments = 17; globalThis.arguments = "property"',
+    'Object.defineProperty(globalThis,"ReferenceError",{get(){throw new Error("getter")}})',
+    'globalThis.reads = 0; Object.defineProperty(globalThis,"arguments",{get(){globalThis.reads++; throw new Error("read")}})',
+    'globalThis.reads = 0; Object.defineProperty(globalThis,"arguments",{get(){return ++globalThis.reads}})',
+    '',
+  ];
+  for (const setup of setups) {
+    for (const expr of ['arguments', 'typeof /* operand */ (\n(arguments))']) {
+      await compareAfterScript(tmp, setup, expr);
+    }
+  }
+}));
+
+test('standalone IIFE reads global lexical arguments with VM string compilation disabled', withTmp('pulsec-args-static-', async tmp => {
+  const entry = path.join(tmp, 'entry.mjs');
+  fs.writeFileSync(entry, 'export {}; globalThis.result = [typeof arguments, arguments, this];');
+  const ctx = vm.createContext({}, { codeGeneration: { strings: false } });
+  vm.runInContext('let arguments=17; globalThis.arguments=42;', ctx);
+  vm.runInContext(bundle({ entry, format: 'iife' }).code, ctx);
+  assert.deepEqual(Array.from(ctx.result), ['number', 17, undefined]);
+}));
+
+test('iife output reads a free `arguments` without string compilation (CSP without unsafe-eval)', withTmp('pulsec-bnd-followup-csp-', async (tmp) => {
+  writeFiles(tmp, { 'csp.mjs': 'export {};\nglobalThis.__followup = [typeof arguments, (() => { try { return arguments; } catch (e) { return e.name; } })()];\n' });
+  for (const minify of [false, true]) {
+    const { code } = bundle({ entry: path.join(tmp, 'csp.mjs'), format: 'iife', minify });
+    assert.doesNotMatch(code, /\beval\b|\bFunction\s*\(/, code);
+    const ctx = vm.createContext({}, { codeGeneration: { strings: false } });
+    vm.runInContext(code, ctx);
+    assert.deepEqual(JSON.parse(JSON.stringify(ctx.__followup)), ['undefined', 'ReferenceError']);
+    const lexical = vm.createContext({}, { codeGeneration: { strings: false } });
+    vm.runInContext('let arguments = 17;', lexical);
+    vm.runInContext(code, lexical);
+    assert.deepEqual(JSON.parse(JSON.stringify(lexical.__followup)), ['number', 17]);
   }
 }));
