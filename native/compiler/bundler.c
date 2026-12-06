@@ -6852,6 +6852,159 @@ static bool bnd_cjs_names_imported(const bnd_graph_t *g, uint32_t cm, const uint
   return false;
 }
 
+/* -------------------------------------------------------------------------
+ * keepNames: the `.name` of a declaration that the bundle renames
+ *
+ * A function or class gets its `.name` from its declaration, or from the binding that an anonymous function or
+ * class initializes. Renaming the binding (`helper` -> `helper$1`) changes it. With `keepNames`, a renamed
+ * declaration gets its name back: a function declaration at the start of its module (it is hoisted), a class in
+ * a static block before any other static code runs, and an anonymous function after its statement.
+ * ------------------------------------------------------------------------- */
+
+/* Skips white space and comments from `p`. */
+static uint32_t bnd_kn_skip_ws(const uint8_t *js, uint32_t p, uint32_t end) {
+  while (p < end) {
+    uint8_t c = js[p];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') { p++; continue; }
+    if (c == '/' && p + 1U < end && js[p + 1U] == '/') { p += 2U; while (p < end && js[p] != '\n' && js[p] != '\r') p++; continue; }
+    if (c == '/' && p + 1U < end && js[p + 1U] == '*') {
+      p += 2U;
+      while (p + 1U < end && !(js[p] == '*' && js[p + 1U] == '/')) p++;
+      p = (p + 1U < end) ? p + 2U : end;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+static inline bool bnd_kn_id_byte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80U;
+}
+
+static bool bnd_kn_word_at(const uint8_t *js, uint32_t p, uint32_t end, const char *w) {
+  size_t n = strlen(w);
+  if ((size_t)(end - p) < n || memcmp(js + p, w, n) != 0) return false;
+  return p + n >= end || !bnd_kn_id_byte(js[p + n]);
+}
+
+/* From an opening bracket at `p`, the index after its closing bracket (strings, templates and comments skipped),
+ * or `end`. */
+static uint32_t bnd_kn_skip_group(const uint8_t *js, uint32_t p, uint32_t end) {
+  uint32_t depth = 0;
+  while (p < end) {
+    uint8_t c = js[p];
+    if (c == '"' || c == '\'' || c == '`') {
+      uint8_t q = c;
+      p++;
+      while (p < end && js[p] != q) { if (js[p] == '\\') p++; p++; }
+      p++;
+      continue;
+    }
+    if (c == '/' && p + 1U < end && (js[p + 1U] == '/' || js[p + 1U] == '*')) { p = bnd_kn_skip_ws(js, p, end); continue; }
+    if (c == '(' || c == '[' || c == '{') depth++;
+    else if (c == ')' || c == ']' || c == '}') {
+      if (depth == 0U) return end;
+      if (--depth == 0U) return p + 1U;
+    }
+    p++;
+  }
+  return end;
+}
+
+/* An anonymous function or class expression at `p`: 1 for a function or an arrow function, 2 for a class (with
+ * `*out_lbrace` at the `{` of its body), 0 otherwise (a named one keeps its own name). */
+static int bnd_kn_anon_fn_at(const uint8_t *js, uint32_t p, uint32_t end, uint32_t *out_lbrace) {
+  p = bnd_kn_skip_ws(js, p, end);
+  if (p >= end) return 0;
+  if (bnd_kn_word_at(js, p, end, "class")) {
+    uint32_t q = bnd_kn_skip_ws(js, p + 5U, end);
+    if (q < end && js[q] == '{') { *out_lbrace = q; return 2; }
+    if (!bnd_kn_word_at(js, q, end, "extends")) return 0;
+    q += 7U;
+    while (q < end) {
+      q = bnd_kn_skip_ws(js, q, end);
+      if (q >= end) return 0;
+      uint8_t c = js[q];
+      if (c == '{') { *out_lbrace = q; return 2; }
+      if (c == '(' || c == '[') { q = bnd_kn_skip_group(js, q, end); continue; }
+      if (bnd_kn_word_at(js, q, end, "class") || bnd_kn_word_at(js, q, end, "function")) return 0; /* not worth reading */
+      q++;
+    }
+    return 0;
+  }
+  bool is_async = false;
+  if (bnd_kn_word_at(js, p, end, "async")) {
+    uint32_t q = bnd_kn_skip_ws(js, p + 5U, end);
+    if (q < end && (bnd_kn_id_byte(js[q]) || js[q] == '(')) { is_async = true; p = q; }
+  }
+  if (bnd_kn_word_at(js, p, end, "function")) {
+    uint32_t q = bnd_kn_skip_ws(js, p + 8U, end);
+    if (q < end && js[q] == '*') q = bnd_kn_skip_ws(js, q + 1U, end);
+    return (q < end && js[q] == '(') ? 1 : 0;
+  }
+  uint32_t q;
+  if (js[p] == '(') {
+    q = bnd_kn_skip_group(js, p, end);
+  } else if (bnd_kn_id_byte(js[p]) && !(js[p] >= '0' && js[p] <= '9')) {
+    q = p;
+    while (q < end && bnd_kn_id_byte(js[q])) q++;
+  } else {
+    return 0;
+  }
+  (void)is_async;
+  q = bnd_kn_skip_ws(js, q, end);
+  return (q + 1U < end && js[q] == '=' && js[q + 1U] == '>') ? 1 : 0;
+}
+
+/* The `{` of the body of a class declaration whose name ends at `p`, or `end`. */
+static uint32_t bnd_kn_class_decl_lbrace(const uint8_t *js, uint32_t p, uint32_t end) {
+  uint32_t q = bnd_kn_skip_ws(js, p, end);
+  if (q < end && js[q] == '{') return q;
+  if (!bnd_kn_word_at(js, q, end, "extends")) return end;
+  q += 7U;
+  while (q < end) {
+    q = bnd_kn_skip_ws(js, q, end);
+    if (q >= end) return end;
+    uint8_t c = js[q];
+    if (c == '{') return q;
+    if (c == '(' || c == '[') { q = bnd_kn_skip_group(js, q, end); continue; }
+    if (bnd_kn_word_at(js, q, end, "class") || bnd_kn_word_at(js, q, end, "function")) return end;
+    q++;
+  }
+  return end;
+}
+
+/* True when the class body from `lbrace` may define its own static `name` (`static name`, `static get name`,
+ * `static ["name"]`, ...): its own name then stays. Reads every `static` word of the body, also in nested code,
+ * so it may answer true for a body without one. */
+static bool bnd_kn_class_has_static_name(const uint8_t *js, uint32_t lbrace, uint32_t end) {
+  uint32_t close = bnd_kn_skip_group(js, lbrace, end);
+  for (uint32_t p = lbrace + 1U; p + 6U <= close; p++) {
+    if ((p > 0U && bnd_kn_id_byte(js[p - 1U])) || !bnd_kn_word_at(js, p, close, "static")) continue;
+    uint32_t q = bnd_kn_skip_ws(js, p + 6U, close);
+    for (int i = 0; i < 2; i++) {
+      if (bnd_kn_word_at(js, q, close, "get") || bnd_kn_word_at(js, q, close, "set") || bnd_kn_word_at(js, q, close, "async")) {
+        uint32_t r = bnd_kn_skip_ws(js, q + (js[q] == 'a' ? 5U : 3U), close);
+        if (r < close && (bnd_kn_id_byte(js[r]) || js[r] == '[' || js[r] == '"' || js[r] == '\'' || js[r] == '*')) q = r;
+      }
+      if (q < close && js[q] == '*') q = bnd_kn_skip_ws(js, q + 1U, close);
+    }
+    if (bnd_kn_word_at(js, q, close, "name") || (q < close && js[q] == '[')) return true;
+    if (q + 6U <= close && (js[q] == '"' || js[q] == '\'') && memcmp(js + q + 1U, "name", 4U) == 0 && js[q + 5U] == js[q]) return true;
+  }
+  return false;
+}
+
+/* `Object.defineProperty(<target>, "name", { value: "<name>", configurable: true });` */
+static void bnd_kn_append_fix(tmt_min_buf_t *b, const char *target, const char *name) {
+  buf_cstr(b, "Object.defineProperty(");
+  buf_cstr(b, target);
+  buf_cstr(b, ", \"name\", { value: ");
+  bnd_json_append_escaped(b, (const uint8_t *)name, strlen(name));
+  buf_cstr(b, ", configurable: true });");
+}
+
 static void emit_module_worker(void *vctx, uint32_t mid) {
   emit_ctx_t *ectx = (emit_ctx_t *)vctx;
   bnd_graph_t *g = ectx->g;
@@ -7006,7 +7159,8 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
   }
 
   /* Collect all byte patches for live statements */
-  uint32_t pcap = m->decl_count + m->ref_count * 3U + m->req_count + 16U;
+  bool keep_names = (g->opts->flags & TMT_BND_OPT_KEEP_NAMES) != 0;
+  uint32_t pcap = m->decl_count * (keep_names ? 2U : 1U) + m->ref_count * 3U + m->req_count + 16U;
   uint32_t tcap = pcap;
   patch_t *patches = (patch_t *)malloc((size_t)pcap * sizeof(patch_t));
   char **temp_strs = (char **)calloc(tcap, sizeof(char *));
@@ -7051,6 +7205,63 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       patches[pcount++] = (patch_t){ dc->name_start, dc->name_start + dc->name_len, dc->canonical_name, dc->is_shorthand, 0 };
     }
   }
+
+  /* keepNames (see bnd_kn_anon_fn_at): fixes for function declarations go before the statements, fixes for
+   * anonymous functions after their statement (`kn_after[s]`), and a class gets a static block. */
+  tmt_min_buf_t kn_pre;
+  tmt_min_buf_init(&kn_pre);
+  tmt_min_buf_t *kn_after = NULL;
+  if (keep_names && m->js && !m->emit_failed) {
+    kn_after = (tmt_min_buf_t *)calloc(m->stmt_count ? m->stmt_count : 1U, sizeof(tmt_min_buf_t));
+    if (!kn_after) m->emit_failed = true;
+  }
+  for (uint32_t d = 0; kn_after && d < m->decl_count; d++) {
+    bnd_decl_t *dc = &m->decls[d];
+    if (!m->stmts[dc->stmt_idx].is_live || !dc->canonical_name || dc->hoist_to_chunk_top || dc->is_shorthand) continue;
+    const bnd_stmt_t *st = &m->stmts[dc->stmt_idx];
+    uint32_t st_end = st->end <= m->js_len ? st->end : m->js_len;
+    /* An anonymous `export default` takes the name "default". */
+    const char *orig = dc->name_start == UINT32_MAX ? "default" : dc->name;
+    if (!orig || strcmp(orig, dc->canonical_name) == 0) continue;
+    uint32_t lbrace = UINT32_MAX;
+    int anon = 0;
+    if (dc->kind == BND_DECL_FUNCTION) {
+      if (dc->name_start == UINT32_MAX && !st->is_anon_default_fn) continue;
+      bnd_kn_append_fix(&kn_pre, dc->canonical_name, orig);
+      tmt_min_buf_push(&kn_pre, '\n');
+      continue;
+    }
+    if (dc->kind == BND_DECL_CLASS) {
+      if (dc->name_start == UINT32_MAX) continue;
+      lbrace = bnd_kn_class_decl_lbrace(m->js, dc->name_start + dc->name_len, st_end);
+      if (lbrace >= st_end) continue;
+      anon = 2;
+    } else if (dc->kind == BND_DECL_DEFAULT_EXPR) {
+      if (st->kind != BND_STMT_EXPORT_DEFAULT || st->default_expr_start >= st_end) continue;
+      anon = bnd_kn_anon_fn_at(m->js, st->default_expr_start, st_end, &lbrace);
+    } else if (dc->name_start != UINT32_MAX) {
+      /* `const/let/var name = <anonymous function or class>` */
+      uint32_t q = bnd_kn_skip_ws(m->js, dc->name_start + dc->name_len, st_end);
+      if (q < st_end && m->js[q] == '=' && !(q + 1U < st_end && (m->js[q + 1U] == '=' || m->js[q + 1U] == '>'))) {
+        anon = bnd_kn_anon_fn_at(m->js, q + 1U, st_end, &lbrace);
+      }
+    }
+    if (anon == 1) {
+      bnd_kn_append_fix(&kn_after[dc->stmt_idx], dc->canonical_name, orig);
+    } else if (anon == 2 && !bnd_kn_class_has_static_name(m->js, lbrace, st_end)) {
+      tmt_min_buf_t fix;
+      tmt_min_buf_init(&fix);
+      buf_cstr(&fix, " static { ");
+      bnd_kn_append_fix(&fix, "this", orig);
+      buf_cstr(&fix, " }");
+      char *dup = fix.oom ? NULL : bnd_strndup((const char *)fix.data, fix.len);
+      tmt_min_buf_free(&fix);
+      if (!dup) { m->emit_failed = true; break; }
+      temp_strs[tcount++] = dup;
+      patches[pcount++] = (patch_t){ lbrace + 1U, lbrace + 1U, dup, false, 0 };
+    }
+  }
+  if (kn_pre.oom) m->emit_failed = true;
 
   /* 2. Reference patches (local decl renames & cross-module import rewrites) */
   for (uint32_t r = 0; r < m->ref_count; r++) {
@@ -7356,6 +7567,9 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
 
   if (pcount > 1U) qsort(patches, pcount, sizeof(patch_t), cmp_patch);
 
+  if (kn_pre.len > 0U) tmt_min_buf_append(&m->emitted, kn_pre.data, kn_pre.len);
+  tmt_min_buf_free(&kn_pre);
+
   /* Emit each live statement applying sorted patches in a single linear pass (O(N) monotonic SourceMap cursor) */
   uint32_t pi = 0;
   uint32_t sm_src_pos = 0, sm_src_line = 0, sm_src_col = 0;
@@ -7598,8 +7812,22 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       mod_push_emitted_line(m, cur_line_orig, cur_line_col);
       advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
     }
+    if (kn_after && kn_after[s].len > 0U) {
+      /* On a line of its own: the statement may end with a line comment. */
+      tmt_min_buf_append(&m->emitted, kn_after[s].data, kn_after[s].len);
+      tmt_min_buf_push(&m->emitted, '\n');
+      if (kn_after[s].oom) m->emitted.oom = true;
+      if (ectx->want_sm && m->js) {
+        mod_push_emitted_line(m, cur_line_orig, cur_line_col);
+        advance_emit_line_col(m->emitted.data, &sm_emit_pos, m->emitted.len, &sm_emit_line, &sm_emit_col);
+      }
+    }
   }
 
+  if (kn_after) {
+    for (uint32_t i = 0; i < m->stmt_count; i++) tmt_min_buf_free(&kn_after[i]);
+    free(kn_after);
+  }
   for (uint32_t i = 0; i < tcount; i++) free(temp_strs[i]);
   free(temp_strs);
   free(patches);

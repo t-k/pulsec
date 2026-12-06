@@ -67,7 +67,7 @@ async function runOutput(code, format, mode, dir) {
 }
 
 // The entry sets `globalThis.__r` (maybe to a promise). Returns one line per output that differs.
-async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], modes = ['host', 'empty'] } = {}) {
+async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], modes = ['host', 'empty'], bundleOptions = {} } = {}) {
   delete globalThis.__r;
   const expected = await settle(async () => {
     if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
@@ -83,7 +83,7 @@ async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], mod
     for (const minify of [false, true]) {
       let code = '';
       try {
-        code = bundle({ entry: path.join(tmp, entry), format, minify }).code;
+        code = bundle({ entry: path.join(tmp, entry), format, minify, ...bundleOptions }).code;
       } catch (err) {
         failures.push(`${entry} ${format} minify=${minify}: build failed: ${err.message}`);
         continue;
@@ -508,6 +508,99 @@ test('iife globalName with dots assigns a property path; a name that is not one 
     }
     for (const globalName of ['a..b', '.a', 'a.', 'a-b', 'a b', '1a', 'a.1b', 'class', 'let.x', 'a;b', 'a.b-c', 'a b', 'a=1', 'a(b)']) {
       assert.throws(() => bundle({ entry, format: 'iife', globalName, minify }), /globalName '.*' is not a valid name/, `${JSON.stringify(globalName)} minify=${minify}`);
+    }
+  }
+}));
+
+// Declarations the bundle renames because another module uses the same name. `out` lists `.name` values.
+const KEEP_NAMES_FILES = {
+  'a.mjs': [
+    'export function helper() {}',
+    'export async function* agen() {}',
+    'export class Box {}',
+    'export class Sub extends (0, Box) { static seen = this.name; }',
+    'export class Stat { static name = "custom"; }',
+    'export class StatM { static name() { return "m"; } }',
+    'export const arrow = () => 1;',
+    'export const asyncArrow = async (x) => x;',
+    'export let fnExpr = function () {};',
+    'export var gen = function* () {};',
+    'export const anonCls = class { static seen = this.name; };',
+    'export const Named = class Inner {};',
+    'export const notFn = (() => () => 1)();',
+    'const early = local.name;',
+    'function local() {}',
+    'export const localNames = [early, local.name];',
+    '',
+  ].join('\n'),
+  'b.mjs': 'export default function () {}\n',
+  'c.mjs': 'export default class { static seen = this.name; }\n',
+  'd.mjs': 'export default () => 1;\n',
+  'f.mjs': 'export default function local() {}\n',
+  'entry.mjs': [
+    'import * as a from "./a.mjs";',
+    'import b from "./b.mjs";',
+    'import c from "./c.mjs";',
+    'import d from "./d.mjs";',
+    'import f from "./f.mjs";',
+    'const early = [helper.name, agen.name];',
+    'function helper() {}',
+    'async function* agen() {}',
+    'class Box { static seen = this.name; }',
+    'class Sub {}',
+    'class Stat {}',
+    'class StatM {}',
+    'const arrow = () => 2, asyncArrow = 3, fnExpr = function () {}, gen = 4;',
+    'let anonCls = class {}, Named = 5, notFn = 6, local = () => 7;',
+    'function __default() {}',
+    'globalThis.__r = [',
+    '  [a.helper, a.agen, a.Box, a.Sub, a.Stat, a.arrow, a.asyncArrow, a.fnExpr, a.gen, a.anonCls, a.Named, a.notFn].map((x) => x.name),',
+    '  a.StatM.name(), a.Sub.seen, a.anonCls.seen, a.localNames,',
+    '  [b.name, c.name, c.seen, d.name, f.name],',
+    '  early, [helper.name, agen.name, Box.name, Box.seen, Sub.name, Stat.name, StatM.name, arrow.name, fnExpr.name, anonCls.name, local.name, __default.name],',
+    '];',
+    '',
+  ].join('\n'),
+};
+
+test('keepNames keeps the `.name` of a declaration that the bundle renames', withTmp('pulsec-pre-keep-names-', async (tmp) => {
+  writeFiles(tmp, KEEP_NAMES_FILES);
+  // A copy shows that the unbundled program runs (Node runs each module once).
+  fs.mkdirSync(path.join(tmp, 'check'));
+  writeFiles(path.join(tmp, 'check'), KEEP_NAMES_FILES);
+  delete globalThis.__r;
+  await import(path.join(tmp, 'check', 'entry.mjs'));
+  assert.ok(Array.isArray(globalThis.__r), 'the unbundled program runs');
+  await assertSameAsNode(tmp, 'entry.mjs', { bundleOptions: { keepNames: true } });
+}));
+
+test('keepNames keeps the `.name` of renamed declarations with code splitting', withTmp('pulsec-pre-keep-names-split-', async (tmp) => {
+  writeFiles(tmp, { ...KEEP_NAMES_FILES, 'package.json': '{"type":"module"}', 'other.mjs': 'import { helper, Box } from "./a.mjs";\nfunction Box2() {}\nexport const o = [helper.name, Box.name, Box2.name];\n' });
+  delete globalThis.__r;
+  await import(path.join(tmp, 'entry.mjs'));
+  const expected = JSON.stringify(globalThis.__r);
+  const failures = [];
+  for (const minify of [false, true]) {
+    const res = bundle({ entries: [path.join(tmp, 'entry.mjs'), path.join(tmp, 'other.mjs')], format: 'esm', splitting: true, minify, keepNames: true });
+    const out = path.join(tmp, `out-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
+    delete globalThis.__r;
+    await import(path.join(out, res.chunks[0].fileName));
+    const got = JSON.stringify(globalThis.__r);
+    if (got !== expected) failures.push(`minify=${minify}: ${got} != ${expected}\n${res.chunks.map((c) => `// ${c.fileName}\n${c.code}`).join('\n')}`);
+  }
+  delete globalThis.__r;
+  assert.equal(failures.length, 0, failures.join('\n'));
+}));
+
+test('without keepNames the output does not change', withTmp('pulsec-pre-keep-names-off-', async (tmp) => {
+  writeFiles(tmp, KEEP_NAMES_FILES);
+  for (const format of ['esm', 'cjs', 'iife']) {
+    for (const minify of [false, true]) {
+      const code = bundle({ entry: path.join(tmp, 'entry.mjs'), format, minify }).code;
+      assert.ok(!code.includes('"name"'), `${format} minify=${minify}`);
     }
   }
 }));
