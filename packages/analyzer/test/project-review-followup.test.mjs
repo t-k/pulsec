@@ -1068,3 +1068,55 @@ test('round 4 review: a comparison chain to the end of a TypeScript file scans i
   // Quadratic growth makes 8x the input about 64x slower; linear stays near 8x.
   assert.ok(large < 50 || large < small * 24, `2k: ${small.toFixed(2)} ms, 16k: ${large.toFixed(2)} ms`);
 });
+
+test('round 5: literal and comment contents do not close control heads or parameter lists', async () => {
+  const bodies = [
+    'if(")") /;/.test(0);',
+    'while(`){/}`) /}/.test(0);',
+    'for(; /[){/]/.test("");) /;/.test(0);',
+    'if(0 /* ) } / */) /;/.test(0);',
+    'if(0 // )\n) /;/.test(0);',
+    'if(' + '('.repeat(100) + '")"' + ')'.repeat(100) + ') /;/.test(0);',
+    'if("' + ')'.repeat(600) + '") /;/.test(0);',
+    'const n = function(x=")"){} / 2; obj.if(")") / 2;',
+  ];
+  const failures = [];
+  try {
+    for (const body of bodies) {
+      const source = 'export const {a=function(){' + body + '}, b}={};\nexport const z=++globalThis.calls;';
+      globalThis.calls = 0;
+      const namespace = await importSource(source);
+      assert.equal(globalThis.calls, 1);
+      for (const options of [undefined, { file: 'entry.mjs' }]) {
+        const got = analyzeModule(source, options);
+        if (got.sideEffectStatus !== 'effectful' || JSON.stringify(exportNames(got)) !== JSON.stringify(Object.keys(namespace))) {
+          failures.push([body, got.sideEffectStatus, exportNames(got)]);
+        }
+      }
+    }
+  } finally {
+    delete globalThis.calls;
+  }
+  assert.deepEqual(failures, []);
+});
+
+test('round 5: a function keyword inside a longer name is an operand before division', () => {
+  for (const ident of ['somefunction', '長function']) {
+    const source = 'function f(){' + ident + ' / import("real");} export const z=1;';
+    const result = analyzeModule(source, { file: 'entry.mjs' });
+    assert.deepEqual(result.dynamicImports.map((imp) => imp.specifier), ['real'], source);
+    assert.deepEqual(exportNames(result), ['z'], source);
+  }
+});
+
+test('round 5: async function parameters and for-await heads keep their lexical goal across trivia', () => {
+  for (const [source, specifiers] of [
+    ['async function f(){for /*x*/ await (const x of [")"]) /import("ghost")/.test(x)} export const z=1;', []],
+    ['function f(){const n=async /*x*/ function(x=")"){} / import("real");} export const z=1;', ['real']],
+    ['export const n=function(x=")")//hi\n{} / import("real"); export const z=1;', ['real']],
+  ]) {
+    const result = analyzeModule(source, {file: 'entry.mjs'});
+    assert.deepEqual(result.dynamicImports.map((imp) => imp.specifier), specifiers, source);
+    assert.ok(exportNames(result).includes('z'), source);
+  }
+});

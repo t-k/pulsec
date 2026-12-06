@@ -180,9 +180,9 @@ static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
 /*
  * Fast 16-byte SIMD body scanner (requires 17 readable bytes at `p`):
  * Stops at single-byte structural/lexical sentinels:
- *   '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
+ *   '(', ')', '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
  * AND 2-byte keyword bigrams:
- *   "im" (import), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
+ *   "im" (import), "fu"/"fo" (function/for), "as" (async), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
  * Bigram matching avoids stopping on common letters like 'i','e','r','m' in normal identifiers.
  * Returns number of skippable bytes in [0..16].
  */
@@ -196,8 +196,8 @@ static const uint8_t an_struct_lo[16] = {
   /* 5: */            0,
   /* 6: */            0,
   /* 7: '\'' (0x27) */ 1U << 2,
-  /* 8: */            0,
-  /* 9: */            0,
+  /* 8: '(' (0x28) */ 1U << 2,
+  /* 9: ')' (0x29) */ 1U << 2,
   /* 10: */           0,
   /* 11: '{' (0x7B) */ 1U << 7,
   /* 12: */           0,
@@ -215,8 +215,8 @@ static const uint8_t an_struct_lo_tsx[16] = {
   /* 5: */            0,
   /* 6: */            0,
   /* 7: '\'' (0x27) */ 1U << 2,
-  /* 8: */            0,
-  /* 9: */            0,
+  /* 8: '(' (0x28) */ 1U << 2,
+  /* 9: ')' (0x29) */ 1U << 2,
   /* 10: */           0,
   /* 11: '{' (0x7B) */ 1U << 7,
   /* 12: '<' (0x3C) */ 1U << 3,
@@ -240,6 +240,8 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v0, vdupq_n_u8(0x0FU)));
   const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4));
   uint8x16_t hits = vorrq_u8(vtstq_u8(lo, hi), vcgeq_u8(v0, vdupq_n_u8(0x80U)));
+  hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('f')), vorrq_u8(vceqq_u8(v1, vdupq_n_u8('u')), vceqq_u8(v1, vdupq_n_u8('o')))));
+  hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('a')), vceqq_u8(v1, vdupq_n_u8('s'))));
   /* Bigram "im" */
   hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('i')), vceqq_u8(v1, vdupq_n_u8('m'))));
   if (check_cjs) {
@@ -257,6 +259,10 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
   __m128i hits = _mm_cmpeq_epi8(v0, _mm_set1_epi8('{'));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('}')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('(')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8(')')));
+  hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('f')), _mm_or_si128(_mm_cmpeq_epi8(v1, _mm_set1_epi8('u')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('o')))));
+  hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('a')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('s'))));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('\'')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('"')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('`')));
@@ -278,11 +284,11 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   for (unsigned i = 0; i < 16U; i++) {
     uint8_t c = p[i];
     uint8_t n = p[i + 1U];
-    if (c >= 0x80U || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
+    if (c >= 0x80U || c == '(' || c == ')' || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
       return i;
     }
     if (is_tsx && c == '<') return i;
-    if (c == 'i' && n == 'm') return i;
+    if ((c == 'i' && n == 'm') || (c == 'f' && (n == 'u' || n == 'o')) || (c == 'a' && n == 's')) return i;
     if (check_cjs && ((c == 'r' && n == 'e') || (c == 'm' && n == 'o') || (c == 'e' && n == 'x'))) {
       return i;
     }
@@ -301,7 +307,7 @@ enum {
   PREV_DOT = 2,
   PREV_KEYWORD_DIV = 3, /* keyword after which '/' starts a regex */
   PREV_DECL_KW = 4,     /* function / class / var / let / const */
-  PREV_CTRL_KW = 5,     /* if / while / for / with — '(' after these closes to PREV_KEYWORD_DIV */
+  PREV_CTRL_KW = 5,     /* if / while / for / with */
   PREV_TYPE_CTX = 6,    /* after `type`, `interface`, or `typeof` where `import(...)` is a TS type */
   PREV_OTHER = 7,
 };
@@ -356,11 +362,8 @@ typedef struct {
   uint32_t cjs_value_start;     /* offset after the `=` of that export assignment */
   uint32_t untracked_arrow_block_depth; /* brace depth inside the block of a nested arrow function */
   uint32_t arrow_block_end;     /* offset after the `}` of the last arrow block closed in an initializer */
+  uint32_t function_body; /* upcoming body brace of a function expression */
   uint32_t postfix_update_end;  /* offset after the last postfix `++` / `--` in an initializer */
-  /* The last line comment the main loop skipped: where `//` starts and where its text ends (the
-   * offset of the line terminator), so that a backward scan can step over it. */
-  uint32_t line_comment_start;
-  uint32_t line_comment_text_end;
   /* Nesting (braces + brackets + parentheses) of the default value of a binding pattern element
    * being scanned, 0 outside one. Inside it `=` is an assignment and `...` a spread. */
   uint32_t pattern_default_nesting;
@@ -996,6 +999,7 @@ static void an_on_line_break(an_ctx_t *c) {
   c->pos = save;
   c->line_break_peeked_to = q;
 
+  if (q == c->function_body) return; /* the function expression still needs its body */
   bool at_end = q >= c->len;
   bool complete = c->prev_tok == PREV_EXPR_END;
   bool continues = an_continues_expression(c, q);
@@ -1993,8 +1997,81 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
  * ------------------------------------------------------------------------- */
 
 static uint8_t an_classify_ident(const uint8_t *s, uint32_t len);
-static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos, bool in_object_literal);
-static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos);
+/* Kinds of delimiters whose closing token changes how the next slash is read. */
+enum { AN_GROUP, AN_CONTROL_HEAD, AN_FUNCTION_PARAMS, AN_BLOCK, AN_OBJECT };
+
+typedef struct {
+  uint8_t local[32];
+  uint8_t *extra;
+  size_t capacity;
+} an_groups_t;
+
+static void an_set_group(an_ctx_t *c, an_groups_t *g, uint32_t depth, uint8_t kind) {
+  if (depth < sizeof(g->local)) {
+    g->local[depth] = kind;
+    return;
+  }
+  size_t i = depth - sizeof(g->local);
+  if (i >= g->capacity) {
+    if (kind == AN_GROUP) return; /* zero is the ordinary, untracked kind */
+    size_t cap = i < SIZE_MAX / 2U ? (i + 1U) * 2U : i + 1U;
+    uint8_t *extra = (uint8_t *)realloc(g->extra, cap);
+    if (!extra) { c->buf->oom = true; return; }
+    memset(extra + g->capacity, 0, cap - g->capacity);
+    g->extra = extra;
+    g->capacity = cap;
+  }
+  g->extra[i] = kind;
+}
+
+static uint8_t an_group_at(const an_groups_t *g, uint32_t depth) {
+  if (depth < sizeof(g->local)) return g->local[depth];
+  size_t i = depth - sizeof(g->local);
+  return i < g->capacity ? g->extra[i] : AN_GROUP;
+}
+
+static bool an_function_in_expression(const an_ctx_t *c, uint32_t keyword, uint32_t prev_end, bool in_object);
+
+/* Remember the lexical goal at the opening parenthesis, before any default value or literal
+ * in the head. The normal forward scan consumes the head and matches its closing token. */
+typedef struct {
+  uint32_t open;
+  uint8_t kind;
+} an_pending_head_t;
+
+static void an_note_head(an_ctx_t *c, uint32_t word, uint32_t prev_end, bool in_object, an_pending_head_t *head) {
+  uint32_t end = c->pos;
+  uint32_t len = end - word;
+  uint8_t kind = AN_FUNCTION_PARAMS;
+  if (len == 3U && memcmp(c->src + word, "for", 3U) == 0) {
+    kind = AN_CONTROL_HEAD;
+    an_skip_ws_and_comments(c);
+    if (an_match_kw(c, c->pos, "await", 5U)) {
+      c->pos += 5U;
+      an_skip_ws_and_comments(c);
+    }
+  } else {
+    bool async = len == 5U && memcmp(c->src + word, "async", 5U) == 0;
+    if (!async && !(len == 8U && memcmp(c->src + word, "function", 8U) == 0)) return;
+    if (!an_function_in_expression(c, word, prev_end, in_object)) return;
+    an_skip_ws_and_comments(c);
+    if (async) {
+      if (an_span_has_line_break(c->src, end, c->pos) || !an_match_kw(c, c->pos, "function", 8U)) {
+        c->pos = end;
+        return;
+      }
+      c->pos += 8U;
+      an_skip_ws_and_comments(c);
+    }
+    if (c->pos < c->len && c->src[c->pos] == '*') {
+      c->pos++;
+      an_skip_ws_and_comments(c);
+    }
+    if (an_scan_ident(c, NULL, NULL)) an_skip_ws_and_comments(c);
+  }
+  if (c->pos < c->len && c->src[c->pos] == '(') *head = (an_pending_head_t){ c->pos, kind };
+  c->pos = end;
+}
 
 /* Skips an expression inside a binding pattern (a computed key or a default value) up to stop1,
  * stop2 or `;` outside every bracket. It only finds where the expression ends, so that the names
@@ -2004,29 +2081,18 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
   uint32_t depth = 0;
   bool operand = false;   /* the last token ended an operand: a `/` divides, a `<` may open type arguments */
   bool after_dot = false; /* the next name is a property name */
-  /* A function body inside a default holds statements, and a `/` after a statement's end starts a
-   * regular expression as in the main loop: after the `)` of an `if` / `for` / `while` / `with`
-   * head, after the `}` of a block, after `;`. Bit d of `block_brace` is set when the `{` opened at
-   * depth d is a block or a function declaration's body (bit clear: an object literal or the body of
-   * a function expression, whose `}` ends an operand). Past 64 levels every `}` ends an operand. */
-  uint64_t block_brace = 0;
-  bool stmt_boundary = false; /* the last token was `;`, a block's `{` or `}`, a control head's `)`, `=>`,
-                               * or `else` / `do` / `try` / `finally` */
-  while (c->pos < c->len) {
+  an_groups_t groups = {0};
+  an_pending_head_t head = { TMT_AN_NONE, AN_GROUP };
+  uint8_t prev_kind = AN_GROUP;
+  bool stmt_boundary = false;
+  while (c->pos < c->len && !c->buf->oom) {
+    uint32_t prev_end = c->pos;
+    an_skip_ws_and_comments(c);
+    if (c->pos == c->len) break;
     uint8_t b = c->src[c->pos];
-    if (an_is_ws(b)) { c->pos++; continue; }
-    if (b >= 0x80U) {
-      /* Unicode white space and U+2028/U+2029 separate tokens; they are no identifier. */
-      uint32_t wlen = an_utf8_ws_len(c->src, c->pos, c->len);
-      if (wlen > 0) {
-        c->non_ascii = true;
-        c->pos += wlen;
-        continue;
-      }
-    }
-    if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '/') { an_skip_line_comment(c); continue; }
-    if (b == '/' && c->pos + 1U < c->len && c->src[c->pos + 1U] == '*') { an_skip_block_comment(c); continue; }
-    if (depth == 0 && (b == stop1 || b == stop2 || b == ';')) return;
+    if (depth == 0 && (b == stop1 || b == stop2 || b == ';')) break;
+    uint8_t prior = prev_kind;
+    prev_kind = AN_GROUP;
     bool was_after_dot = after_dot;
     bool was_boundary = stmt_boundary;
     after_dot = false;
@@ -2034,33 +2100,34 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
     if (b == '{') {
       /* After an operand a `{` follows `)`: a function body or a control statement's block. With
        * no operand before it, it is an object literal unless it stands where a statement starts. */
-      bool fn_expr_body = !was_boundary && operand &&
-                          an_is_function_expression_body(c, c->pos, depth > 0 && depth <= 64U &&
-                                                                    !(block_brace & (1ULL << (depth - 1U))));
+      bool fn_expr_body = prior == AN_FUNCTION_PARAMS;
       bool block = was_boundary || (operand && !fn_expr_body);
-      if (depth < 64U) {
-        if (block) block_brace |= 1ULL << depth;
-        else block_brace &= ~(1ULL << depth);
-      }
+      an_set_group(c, &groups, depth, block ? AN_BLOCK : (fn_expr_body ? AN_GROUP : AN_OBJECT));
       depth++;
       c->pos++;
       operand = false;
       stmt_boundary = block || fn_expr_body; /* a statement starts inside: `{ {} /re/ }` */
     } else if (b == '(' || b == '[') {
+      uint8_t kind = b == '(' && c->pos == head.open ? head.kind :
+                     b == '(' && prior == AN_CONTROL_HEAD ? AN_CONTROL_HEAD : AN_GROUP;
+      an_set_group(c, &groups, depth, kind);
       depth++;
       c->pos++;
       operand = false;
     } else if (b == ')' || b == ']' || b == '}') {
-      if (depth == 0) return;
+      if (depth == 0) break;
       depth--;
       c->pos++;
       operand = true;
-      if (b == '}' && depth < 64U && (block_brace & (1ULL << depth))) {
+      uint8_t closed = an_group_at(&groups, depth);
+      if (b == '}' && closed == AN_BLOCK) {
         operand = false; /* a block ends a statement: a `/` after it starts a regular expression */
         stmt_boundary = true;
-      } else if (b == ')' && an_rparen_is_control_header(c->src, c->pos)) {
+      } else if (b == ')' && closed == AN_CONTROL_HEAD) {
         operand = false; /* `if (x) /re/.test(y)`, `if (x) { ... }` */
         stmt_boundary = true;
+      } else if (b == ')' && closed == AN_FUNCTION_PARAMS) {
+        prev_kind = AN_FUNCTION_PARAMS;
       }
     } else if (b == ';') {
       c->pos++;
@@ -2071,7 +2138,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       operand = false;
       stmt_boundary = true; /* `=> {` opens a body */
     } else if (b == '\'' || b == '"') {
-      if (!an_scan_string(c, NULL, NULL)) return;
+      if (!an_scan_string(c, NULL, NULL)) break;
       operand = true;
     } else if (b == '`') {
       uint32_t saved_tmpl = c->tmpl_depth, saved_brace = c->brace_depth;
@@ -2128,7 +2195,10 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
         c->pos++;
         operand = false;
       } else {
-        operand = was_after_dot || an_classify_ident(c->src + is, ie - is) == PREV_EXPR_END;
+        uint8_t token = an_classify_ident(c->src + is, ie - is);
+        operand = was_after_dot || token == PREV_EXPR_END;
+        if (!was_after_dot && token == PREV_CTRL_KW) prev_kind = AN_CONTROL_HEAD;
+        if (!was_after_dot) an_note_head(c, is, prev_end, depth > 0 && an_group_at(&groups, depth - 1U) == AN_OBJECT, &head);
         uint32_t il = ie - is;
         if (!was_after_dot && ((il == 4U && (memcmp(c->src + is, "else", 4U) == 0)) ||
                                (il == 2U && memcmp(c->src + is, "do", 2U) == 0) ||
@@ -2143,6 +2213,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
       operand = false;
     }
   }
+  free(groups.extra);
 }
 
 static void an_parse_binding_pattern(an_ctx_t *c, uint32_t stmt_start, uint32_t decl_kind,
@@ -2939,16 +3010,20 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
 static uint8_t an_classify_ident(const uint8_t *s, uint32_t len) {
   switch (len) {
     case 2:
+      if (memcmp(s, "if", 2) == 0) return PREV_CTRL_KW;
       if (memcmp(s, "in", 2) == 0 || memcmp(s, "of", 2) == 0 || memcmp(s, "do", 2) == 0) return PREV_KEYWORD_DIV;
       return PREV_EXPR_END;
     case 3:
+      if (memcmp(s, "for", 3) == 0) return PREV_CTRL_KW;
       if (memcmp(s, "new", 3) == 0) return PREV_KEYWORD_DIV;
       if (memcmp(s, "var", 3) == 0 || memcmp(s, "let", 3) == 0) return PREV_DECL_KW;
       return PREV_EXPR_END;
     case 4:
+      if (memcmp(s, "with", 4) == 0) return PREV_CTRL_KW;
       if (memcmp(s, "case", 4) == 0 || memcmp(s, "else", 4) == 0 || memcmp(s, "void", 4) == 0) return PREV_KEYWORD_DIV;
       return PREV_EXPR_END;
     case 5:
+      if (memcmp(s, "while", 5) == 0) return PREV_CTRL_KW;
       if (memcmp(s, "throw", 5) == 0 || memcmp(s, "yield", 5) == 0 || memcmp(s, "await", 5) == 0) return PREV_KEYWORD_DIV;
       if (memcmp(s, "const", 5) == 0 || memcmp(s, "class", 5) == 0) return PREV_DECL_KW;
       return PREV_EXPR_END;
@@ -3109,7 +3184,7 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
       /* Check if preceded by '.' (member access like `obj.return` is PREV_EXPR_END, not keyword). */
       uint32_t q = id_start;
       q = an_skip_ws_back(ctx->src, q);
-      if (q > 0 && ctx->src[q - 1U] == '.') {
+      if ((q > 0 && ctx->src[q - 1U] == '.') || (q <= start && ctx->prev_tok == PREV_DOT)) {
         ctx->prev_tok = PREV_EXPR_END;
       } else if (id_len == 2U && ctx->src[id_start] == 'o' && ctx->src[id_start + 1U] == 'f' &&
                  !(q > 0 && (ctx->src[q - 1U] == '}' || ctx->src[q - 1U] == ']' || ctx->src[q - 1U] == '/' ||
@@ -3142,7 +3217,6 @@ static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p) {
   return p;
 }
 
-/* Backward lookbehind on bare '/' after ')' to distinguish `if (x) /re/` from `(x) / y` and `obj.if(x) / y`. */
 /* True when the `>` that ends just before `end` closes the type arguments of a TypeScript type after
  * `:`, `extends` or `implements` (`): Map<A, Set<B>> {`), as opposed to a comparison or a shift
  * (`a > {}`, `a >> {}`). Only names, `,`, `.`, `[]`, `|`, `&` and white space may stand between the
@@ -3184,73 +3258,9 @@ static bool an_angle_closes_type(const uint8_t *src, uint32_t end) {
   return false;
 }
 
-/* Like an_skip_ws_and_comments_back, and also skips a line comment that ends the line before `p`:
- * the last one the main loop skipped, or a `//` with nothing before it on its line that could open
- * a string, a template, a regular expression or a block comment. */
-static uint32_t an_skip_ws_and_all_comments_back(const an_ctx_t *c, uint32_t p) {
+/* Decide at the function keyword, while its preceding token is known. */
+static bool an_function_in_expression(const an_ctx_t *c, uint32_t keyword, uint32_t k, bool in_object_literal) {
   const uint8_t *src = c->src;
-  for (uint32_t rounds = 0; rounds < 64U; rounds++) {
-    p = an_skip_ws_and_comments_back(src, p);
-    if (c->line_comment_text_end != 0 && p == c->line_comment_text_end && c->line_comment_start < p) {
-      p = c->line_comment_start; /* the line comment the main loop skipped last */
-      continue;
-    }
-    uint32_t ls = p;
-    uint32_t steps = 0;
-    while (ls > 0 && src[ls - 1U] != '\n' && src[ls - 1U] != '\r' && steps < 1024U) {
-      if (ls >= 3U && src[ls - 3U] == 0xE2U && src[ls - 2U] == 0x80U && (src[ls - 1U] == 0xA8U || src[ls - 1U] == 0xA9U)) break;
-      ls--;
-      steps++;
-    }
-    if (steps >= 1024U) return p;
-    uint32_t comment = UINT32_MAX;
-    for (uint32_t q = ls; q + 1U < p; q++) {
-      uint8_t b = src[q];
-      if (b == '\'' || b == '"' || b == '`') break;
-      if (b == '/') {
-        if (src[q + 1U] == '/') comment = q;
-        break;
-      }
-    }
-    if (comment == UINT32_MAX) return p;
-    p = comment;
-  }
-  return p;
-}
-
-/* True when the `{` at `brace_pos` opens the body of a function expression: `(...)` before it follows
- * `function`, `function name` or `function* name`, and `function` stands where an expression is
- * expected (after an operator, `(`, `[`, `,`, `?`, or `return` / `typeof` / `void` / `delete` / `in` /
- * `instanceof` / `new` / `yield` / `await` / `throw`, or after `:` directly inside an object literal).
- * A `/` after the `}` of such a body divides. Anything not recognised, any other `:` included (a
- * label or a `case`), counts as a declaration. */
-static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos, bool in_object_literal) {
-  const uint8_t *src = c->src;
-  uint32_t p = an_skip_ws_and_comments_back(src, brace_pos);
-  if (p == 0 || src[p - 1U] != ')') return false;
-  p--;
-  uint32_t depth = 1U;
-  uint32_t steps = 0;
-  while (p > 0 && depth > 0 && steps < 512U) {
-    p--;
-    steps++;
-    if (src[p] == ')') depth++;
-    else if (src[p] == '(') depth--;
-  }
-  if (depth != 0) return false;
-  p = an_skip_ws_and_comments_back(src, p);
-  uint32_t name_end = p;
-  while (an_id_byte_before(src, p)) p--;
-  if (p == name_end) {
-    /* No name: `function (` or `function* (` */
-  } else if (!(name_end - p == 8U && memcmp(src + p, "function", 8U) == 0)) {
-    p = an_skip_ws_and_comments_back(src, p); /* a name: `function name(` / `function* name(` */
-  } else {
-    p = name_end; /* `function(` itself */
-  }
-  if (p > 0 && src[p - 1U] == '*') p = an_skip_ws_and_comments_back(src, p - 1U);
-  if (p < 8U || memcmp(src + p - 8U, "function", 8U) != 0 || an_id_byte_before(src, p - 8U)) return false;
-  uint32_t k = an_skip_ws_and_all_comments_back(c, p - 8U);
   if (k == 0) return false;
   uint8_t pb = src[k - 1U];
   if (pb == '=' || pb == '(' || pb == '[' || pb == ',' || pb == '?' || pb == '!' || pb == '&' || pb == '|' ||
@@ -3268,41 +3278,11 @@ static bool an_is_function_expression_body(const an_ctx_t *c, uint32_t brace_pos
     if (an_word_before(c, k, words[i], wl)) {
       /* `return` and `yield` take no operand across a line break: `return\nfunction h() {}` ends the
        * return statement there and declares `h`. (`throw` and a line break is a syntax error.) */
-      if (i == 0U || i == 7U) return !an_span_has_line_break(src, k, p - 8U);
+      if (i == 0U || i == 7U) return !an_span_has_line_break(src, k, keyword);
       return true;
     }
   }
   return false;
-}
-
-static bool an_rparen_is_control_header(const uint8_t *src, uint32_t slash_pos) {
-  uint32_t p = an_skip_ws_and_comments_back(src, slash_pos);
-  if (p == 0 || src[p - 1U] != ')') return false;
-  uint32_t depth = 1U;
-  p--;
-  uint32_t steps = 0;
-  while (p > 0 && depth > 0 && steps < 512U) {
-    p--;
-    steps++;
-    uint8_t ch = src[p];
-    if (ch == ')') depth++;
-    else if (ch == '(') depth--;
-  }
-  if (depth != 0) return false;
-  p = an_skip_ws_and_comments_back(src, p);
-  uint32_t kw_end = p;
-  while (an_id_byte_before(src, p)) p--;
-  uint32_t kw_len = kw_end - p;
-  bool is_ctrl =
-    (kw_len == 2U && memcmp(src + p, "if", 2U) == 0) ||
-    (kw_len == 3U && memcmp(src + p, "for", 3U) == 0) ||
-    (kw_len == 4U && memcmp(src + p, "with", 4U) == 0) ||
-    (kw_len == 5U && memcmp(src + p, "while", 5U) == 0);
-  if (!is_ctrl) return false;
-  /* Exclude member call `obj.if(ok) / require("real")` */
-  uint32_t before_kw = an_skip_ws_and_comments_back(src, p);
-  if (before_kw > 0 && src[before_kw - 1U] == '.') return false;
-  return true;
 }
 
 static inline uint32_t an_current_jsx_base(const an_ctx_t *ctx) {
@@ -3412,7 +3392,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
   }
 
-  while (ctx.pos < len) {
+  an_groups_t parens = {0};
+  an_pending_head_t head = { TMT_AN_NONE, AN_GROUP };
+  ctx.function_body = TMT_AN_NONE;
+  uint32_t prev_end = 0;
+  bool consumed_token = true;
+  while (ctx.pos < len && !ctx.buf->oom) {
+    if (consumed_token) prev_end = ctx.pos;
+    consumed_token = true;
     /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible).
      * Stay on the scalar path at direct class-body depth or inside the evaluated part of a top-level
      * initializer so `static { ... }`, static fields, computed keys `{ [register()]: true }`, calls in
@@ -3432,7 +3419,16 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.pos += n;
         if (n < 16U) break;
       }
-      if (ctx.pos > run_start) an_update_prev_from_span(&ctx, run_start, ctx.pos);
+      if (ctx.pos > run_start) {
+        /* A keyword prefix or the end of a SIMD run may fall inside a longer identifier.
+         * Classify the whole word (e.g. class or somefunction) before reading the next token. */
+        if (ctx.pos < len && an_id_byte_before(src, ctx.pos) && an_is_id_start_at(src, ctx.pos, len)) {
+          an_scan_ident(&ctx, NULL, NULL);
+        }
+        uint32_t end = an_skip_ws_back(src, ctx.pos);
+        if (end > run_start) prev_end = end;
+        an_update_prev_from_span(&ctx, run_start, ctx.pos);
+      }
       if (ctx.pos >= len) break;
     }
 
@@ -3440,6 +3436,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Whitespace (ASCII & UTF-8 NBSP/LS/PS/BOM) */
     if (an_is_ws(b)) {
+      consumed_token = false;
       ctx.pos++;
       if (b == '\n' || b == '\r') an_on_line_break(&ctx);
       continue;
@@ -3451,6 +3448,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         bool line_break = (wlen == 3U && b == 0xE2U && (src[ctx.pos + 2U] == 0xA8U || src[ctx.pos + 2U] == 0xA9U));
         ctx.non_ascii = true;
         ctx.pos += wlen;
+        consumed_token = false;
         if (line_break) an_on_line_break(&ctx);
         continue;
       }
@@ -3462,15 +3460,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint8_t n = src[ctx.pos + 1U];
         if (n == '/') {
           /* A line comment runs up to a line terminator, which ends a statement like a bare one. */
-          ctx.line_comment_start = ctx.pos;
+          consumed_token = false;
           an_skip_line_comment(&ctx);
-          ctx.line_comment_text_end = ctx.pos;
-          if (ctx.pos > 0 && (src[ctx.pos - 1U] == '\n' || src[ctx.pos - 1U] == '\r')) ctx.line_comment_text_end = ctx.pos - 1U;
-          else if (ctx.pos >= 3U && src[ctx.pos - 3U] == 0xE2U) ctx.line_comment_text_end = ctx.pos - 3U;
           an_on_line_break(&ctx);
           continue;
         }
         if (n == '*') {
+          consumed_token = false;
           uint32_t comment_start = ctx.pos;
           an_skip_block_comment(&ctx);
           if ((an_in_init(&ctx) || ctx.in_type_stmt) && an_at_statement_depth(&ctx) &&
@@ -3480,7 +3476,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           continue;
         }
       }
-      bool is_regex = (ctx.prev_tok != PREV_EXPR_END) || an_rparen_is_control_header(src, ctx.pos);
+      bool is_regex = (ctx.prev_tok != PREV_EXPR_END);
       if (is_regex) {
         if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
           /* `/re/.test(f());`: an expression statement */
@@ -3553,9 +3549,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.brace_depth++;
       if (ctx.brace_depth < 256U) {
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
-        bool parent_in_expr = ctx.brace_depth > 1U &&
-                              ((ctx.brace_in_expr[(ctx.brace_depth - 1U) >> 6] >> ((ctx.brace_depth - 1U) & 63U)) & 1U);
-        if (ctx.prev_tok == PREV_EXPR_END && an_is_function_expression_body(&ctx, ctx.pos, parent_in_expr)) {
+        if (ctx.pos == ctx.function_body) {
           in_expr = true; /* `return function () {} / 2` */
         } else if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
           in_expr = true; /* `class {`: a class without a name is an expression */
@@ -3878,13 +3872,21 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.has_side_effect = true; /* Function call */
         }
       }
+      uint8_t kind = ctx.pos == head.open ? head.kind :
+                     ctx.prev_tok == PREV_CTRL_KW ? AN_CONTROL_HEAD : AN_GROUP;
+      an_set_group(&ctx, &parens, ctx.paren_depth, kind);
       ctx.paren_depth++;
       ctx.pos++;
       ctx.prev_tok = PREV_OTHER;
       continue;
     }
     if (b == ')') {
-      if (ctx.paren_depth > 0) ctx.paren_depth--;
+      uint8_t closed = AN_GROUP;
+      if (ctx.paren_depth > 0) {
+        ctx.paren_depth--;
+        closed = an_group_at(&parens, ctx.paren_depth);
+        an_set_group(&ctx, &parens, ctx.paren_depth, AN_GROUP);
+      }
       if (ctx.deferred_arrow_expr && ctx.paren_depth < ctx.deferred_arrow_paren_depth) {
         ctx.deferred_arrow_expr = false;
       }
@@ -3896,7 +3898,13 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.buf->data[(size_t)ridx * TMT_AN_RECORD_WORDS + 2U] = ctx.pos;
         }
       }
-      ctx.prev_tok = PREV_EXPR_END;
+      if (closed == AN_FUNCTION_PARAMS) {
+        uint32_t save = ctx.pos;
+        an_skip_ws_and_comments(&ctx);
+        if (ctx.pos < len && src[ctx.pos] == '{') ctx.function_body = ctx.pos;
+        ctx.pos = save;
+      }
+      ctx.prev_tok = closed == AN_CONTROL_HEAD ? PREV_STMT_START : PREV_EXPR_END;
       continue;
     }
     if (b == '[') {
@@ -3962,12 +3970,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Keywords & identifiers */
     if (an_is_id_start_at(src, ctx.pos, len)) {
       uint32_t id_start = ctx.pos;
-      /* Only ASCII identifier continuation bytes immediately before id_start can indicate landing
-       * mid-identifier after a SIMD skip (UTF-8 BOM/NBSP trailing bytes are NOT identifier chars). */
-      bool preceded_by_id = (id_start > 0 && src[id_start - 1U] < 0x80U && (tmt_id_lut[src[id_start - 1U]] & 2U) != 0);
-
       /* Fast dispatch on first byte for target keywords */
-      if (!preceded_by_id && ctx.prev_tok != PREV_DOT && ctx.prev_tok != PREV_DECL_KW) {
+      if (ctx.prev_tok != PREV_DOT && ctx.prev_tok != PREV_DECL_KW) {
         if (b == 'i' && an_match_kw(&ctx, id_start, "import", 6U)) {
           uint32_t after = id_start + 6U;
           /* Exclude object property `{ import: 1 }` */
@@ -4087,6 +4091,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       /* A name after `.` or `?.` is a property name whatever its spelling: it ends an operand and
        * starts nothing. */
       bool after_dot = (ctx.prev_tok == PREV_DOT);
+      if (!after_dot) {
+        bool in_object = ctx.brace_depth > 0 && ctx.brace_depth < 256U &&
+                         ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U);
+        an_note_head(&ctx, id_s, prev_end, in_object, &head);
+      }
       /* `of` is the keyword of `for (x of y)` only after the binding it iterates into: a name, `]` or
        * `}`. Anywhere else (after an operator, `(`, `,`, at the start of a statement) it is a name. */
       bool of_is_name = false;
@@ -4447,6 +4456,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     ctx.prev_tok = PREV_OTHER;
   }
 
+  free(parens.extra);
   if (out->buf.oom) {
     tmt_an_result_free(out);
     return false;
