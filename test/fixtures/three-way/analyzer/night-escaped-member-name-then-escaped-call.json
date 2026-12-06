@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "night-escaped-member-name-then-escaped-call",
+  "description": "An escaped property name (x0.\\u{73}uper) at the end of an arrow body, then a line starting with an escaped call (\\u0066()): the candidate reports the module pure although f() runs when it loads. Unescaped, both report it effectful; main reports this one effectful.",
+  "origin": "verify-three-way nightly seed=20261206 scale=0.2, analyzer attack2 + escapeIdentifiers, shrunk by hand",
+  "expect": "regression",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "source": "export default () => x0.\\u{73}uper\n;\\u0066()\n"
+}

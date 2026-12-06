@@ -134,13 +134,13 @@ function bundlerSet(opts) {
   });
 }
 
-function withTransforms(items, rng, names, getText, setText) {
+function withTransforms(items, rng, names, getText, setText, extra = {}) {
   const out = [];
   for (const it of items) {
     for (const t of names) {
       const text = getText(it);
       let changed;
-      try { changed = TRANSFORMS[t].fn(text, rng, { module: it.kind !== 'body' && it.kind !== 'script' }); } catch { continue; }
+      try { changed = TRANSFORMS[t].fn(text, rng, { module: it.kind !== 'body' && it.kind !== 'script', ...extra }); } catch { continue; }
       if (changed === text) continue;
       out.push({ ...setText(it, changed), name: `${it.name}~${t}`, transform: t, untransformed: it.name });
     }
@@ -162,7 +162,9 @@ function minifierSet(opts) {
   const rng = createRng(s + 7);
   const sample = base.filter((x) => x.origin === 'fuzz3').slice(0, pr ? 40 : base.length);
   const meta = withTransforms(sample, rng, ['escapeIdentifiers', 'unicodeSpace', 'unicodeSpaceStraddle', 'evalParen', 'evalIndirect'],
-    (it) => it.code, (it, code) => ({ ...it, code }));
+    (it) => it.code, (it, code) => ({ ...it, code }),
+    // Replace every space: programs compare function source text (`f < g`), which a partial replacement changes.
+    { p: 1 });
   return [...base, ...meta];
 }
 
@@ -394,13 +396,19 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(`\nShrinking ${toSave.length} variant(s) into ${opts.saveDir} ...`);
     const seen = new Set();
     let saved = 0;
+    const perSuite = {};
     // Regressions first, then two-way mismatches, then pre-existing errors.
     const order = [VERDICT.REGRESSION, VERDICT.MISMATCH, VERDICT.PREEXISTING];
     for (const r of [...toSave].sort((a, b) => order.indexOf(a.verdict) - order.indexOf(b.verdict))) {
       // One saved case per kind of failure: the same root cause tends to show up in many generated cases.
-      const key = `${r.suite}|${r.verdict}|${r.variant}|${String(r.cand.diff ?? '').slice(0, 60)}`;
-      if (seen.has(key) || r.suite === 'fixtures') continue;
+      const key = `${r.suite}|${r.verdict}|${String(r.variant).split(/[+/]/)[0]}|${String(r.cand.diff ?? '').replace(/\d+/g, 'N').slice(0, 50)}`;
+      // Fixed cases are saved again only when replayed explicitly with --fixture (to shrink them further).
+      if (seen.has(key) || (r.suite === 'fixtures' && !opts.fixtures.length)) continue;
       seen.add(key);
+      // Keep room for every suite: at most a quarter of --max-saved each.
+      const suiteKey = r.fixtureSuite ?? r.suite;
+      if ((perSuite[suiteKey] ?? 0) >= Math.ceil(opts.maxSaved / 4)) continue;
+      perSuite[suiteKey] = (perSuite[suiteKey] ?? 0) + 1;
       let replay = r.replay;
       try { replay = await shrinkRecord(r, engines, opts); } catch (err) { console.log(`  shrink failed for ${r.name}: ${err.message}`); }
       const file = saveFixture(opts.saveDir, {
@@ -416,7 +424,7 @@ export async function main(argv = process.argv.slice(2)) {
     fs.mkdirSync(path.dirname(opts.json), { recursive: true });
     fs.writeFileSync(opts.json, JSON.stringify({ opts: { ...opts, baseline: engines.base?.root ?? null }, summary, timing, records: records.map(({ replay, ...r }) => (r.verdict === VERDICT.PASS ? r : { ...r, replay })) }, null, 2));
   }
-  console.log(`\n${failed ? 'FAILED' : 'OK'} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${opts.strict ? 'strict' : 'pre-existing errors reported, not failing'})`);
+  console.log(`\n${failed ? 'FAILED' : 'OK'} in ${((Date.now() - t0) / 1000).toFixed(1)}s (${engines.base ? (opts.strict ? 'strict: pre-existing errors fail' : 'regressions fail; pre-existing errors are reported only') : 'two-way: every mismatch fails'})`);
   return failed ? 1 : 0;
 }
 

@@ -1,0 +1,9 @@
+{
+  "suite": "analyzer",
+  "name": "night-u205f-before-regex-in-destructuring-default",
+  "description": "U+205F between if(...) and a regular expression literal /}/ inside an arrow used as a destructuring default: the candidate drops the export b that follows. With an ASCII space both keep it.",
+  "origin": "verify-three-way nightly seed=20261206 scale=0.2, analyzer attack8 + unicodeSpaceStraddle, shrunk by hand",
+  "expect": "regression",
+  "expectAgainst": "main d0340c5 (candidate ed905e6)",
+  "source": "export const [a=()=>{if(1) /}/.test(0);}, b=f()]=[];\n"
+}
