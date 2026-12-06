@@ -3581,17 +3581,20 @@ static void min_advance_utf16_pos(const uint8_t *buf, size_t *pos, size_t target
 
 /* A spelling such as `true` can be an IdentifierName in a pattern, member or module list,
  * even when scope analysis is disabled. Only shorten it after an expression introducer. */
-static bool literal_value_position(const uint8_t *src, const min_tok_t *toks, uint32_t i, uint32_t next, uint32_t n) {
+static bool literal_value_position(const uint8_t *src, const min_tok_t *toks, uint32_t i, uint32_t next, uint32_t n, bool identifier) {
   uint32_t pi = prev_code_idx(toks, i);
   if (pi == UINT32_MAX) return false;
   const min_tok_t *prev = &toks[pi];
   if (prev->kind == MT_PUNCT) {
     if (is_punct_ch(src, prev, ',')) {
       /* The last argument or array element cannot be an exported name or a property key. */
-      return next < n && (is_punct_ch(src, &toks[next], ')') || is_punct_ch(src, &toks[next], ']'));
+      return !identifier && next < n && (is_punct_ch(src, &toks[next], ')') || is_punct_ch(src, &toks[next], ']'));
     }
-    if (is_punct_ch(src, prev, '(') || is_punct_ch(src, prev, '[') || is_punct_ch(src, prev, ':')) return true;
-    return !is_postfix_update(prev) && strchr("=!?+-*/%&|^~<>", prev->first_ch) != NULL;
+    /* Parentheses can group an assignment target or a for-in/of binding. Brackets and
+     * property colons can introduce destructuring targets. */
+    if (is_punct_ch(src, prev, '(') || is_punct_ch(src, prev, '[') || is_punct_ch(src, prev, ':')) return !identifier;
+    if (tok_eq(src, prev, "++", 2U) || tok_eq(src, prev, "--", 2U)) return false;
+    return strchr("=!?+-*/%&|^~<>", prev->first_ch) != NULL;
   }
   if (tmpl_opens_subst(src, prev)) return true;
   if (prev->kind != MT_IDENT || (toks[i].flags & MTF_HAD_NL)) return false;
@@ -3934,7 +3937,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                            is_punct_ch(src, &toks[ni], '(') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '?' && src[toks[ni].start + 1U] == '.') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '*' && src[toks[ni].start + 1U] == '*')));
-      if (!unsafe_next && literal_value_position(src, toks, i, ni, n)) {
+      bool is_undefined = tok_eq(src, &toks[i], "undefined", 9U);
+      if (!unsafe_next && literal_value_position(src, toks, i, ni, n, is_undefined)) {
         if (tok_eq(src, &toks[i], "true", 4U)) {
           emit_ptr = (const uint8_t *)"!0";
           emit_len = 2U;
@@ -3945,19 +3949,8 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
           emit_len = 2U;
           cur_kind = MT_NUMBER;
           cur_num_has_dot = false;
-        } else if (sc && toks[i].sym_id != MIN_SYM_KEEP_FREE && tok_eq(src, &toks[i], "undefined", 9U) &&
-                   (ni >= n || !is_assign_or_update_punct(src, &toks[ni])) &&
-                   /* `undefined:` labels a statement (a conditional's or a `case`'s `:` is marked) */
-                   !(ni < n && is_punct_ch(src, &toks[ni], ':') &&
-                     (toks[ni].flags & (MTF_NO_STMT_START | MTF_CASE_COLON)) == 0U) &&
-                   !(prev_tok_idx != UINT32_MAX && toks[prev_tok_idx].kind == MT_IDENT &&
-                     (tok_eq(src, &toks[prev_tok_idx], "as", 2U) ||
-                      tok_eq(src, &toks[prev_tok_idx], "delete", 6U) ||
-                      tok_eq(src, &toks[prev_tok_idx], "break", 5U) ||
-                      tok_eq(src, &toks[prev_tok_idx], "continue", 8U))) &&
-                   !(prev_tok_idx != UINT32_MAX && toks[prev_tok_idx].kind == MT_PUNCT && toks[prev_tok_idx].len == 2U &&
-                     ((src[toks[prev_tok_idx].start] == '+' && src[toks[prev_tok_idx].start + 1U] == '+') ||
-                      (src[toks[prev_tok_idx].start] == '-' && src[toks[prev_tok_idx].start + 1U] == '-')))) {
+        } else if (is_undefined && sc && toks[i].sym_id != MIN_SYM_KEEP_FREE &&
+                   (ni >= n || !is_assign_or_update_punct(src, &toks[ni]))) {
           emit_ptr = (const uint8_t *)"void 0";
           emit_len = 6U;
           cur_kind = MT_NUMBER;

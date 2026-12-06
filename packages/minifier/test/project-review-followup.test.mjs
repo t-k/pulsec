@@ -889,3 +889,19 @@ test('literal spellings in import and export names match the original module nam
     }
   }
 });
+
+test('undefined stays a reference in writes, patterns, loop heads and constructor calls', () => {
+  for (const statement of [
+    'for(undefined of []){}', 'for(undefined in {k:1}){}', 'for((undefined) of [1]){}',
+    'new undefined', 'new undefined()', 'undefined=1', '(undefined)=1',
+    'undefined+=1', 'undefined??=1', '++undefined', '(undefined)--', '++(undefined)',
+    '[undefined]=[1]', '[,undefined]=[1,2]', '({x:undefined}={x:1})',
+    '({x:[undefined]}={x:[1]})', 'for({x:undefined} of [{x:1}]){}',
+  ]) {
+    for (const directive of ['', '"use strict";']) {
+      sameResult(`${directive}try{${statement};return 1}catch(e){return e.name}`);
+    }
+  }
+  sameResult('return delete (undefined)');
+  sameResult('function f(undefined){[undefined]=[2];return undefined}return f(1)');
+});
