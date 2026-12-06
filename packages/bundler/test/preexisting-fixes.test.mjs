@@ -1453,4 +1453,24 @@ test('the same file named twice is one entry when splitting is off', () => {
   for (const splitting of [false, true]) {
     assert.deepEqual(bundle({ entries: ['/v/e.mjs', '/v/./e.mjs'], files, format: 'esm', splitting }).chunks.map((c) => c.fileName), ['e.js'], `splitting=${splitting}`);
   }
+  // The resolver decides what is the same module: an extension it completes is, two distinct virtual files are not.
+  assert.deepEqual(bundle({ entries: ['e', 'e.mjs'], files: { 'e.mjs': 'globalThis.runs = 1;\n' }, format: 'iife', splitting: false }).chunks.map((c) => c.fileName), ['e.js']);
+  const two = bundle({ cwd: '/virtual-review', entries: ['e.mjs', '/virtual-review/e.mjs'], format: 'iife', splitting: false,
+    files: { 'e.mjs': 'globalThis.runs = (globalThis.runs || []).concat(1);\n', '/virtual-review/e.mjs': 'globalThis.runs = (globalThis.runs || []).concat(2);\n' } });
+  const sandbox = {};
+  vm.createContext(sandbox);
+  for (const chunk of two.chunks) vm.runInContext(chunk.code, sandbox);
+  assert.equal(String(sandbox.runs), '1,2');
 });
+
+test('a split CommonJS getter that throws still throws when the namespace property is read', withTmp('pulsec-sol11-getter-', async (tmp) => {
+  for (const minify of [false, true]) {
+    writeFiles(tmp, { 'c.cjs': 'exports.x = 0;\nObject.defineProperty(exports, "x", { get() { throw Error("read x"); } });\n',
+      'e.mjs': 'import * as ns from "./c.cjs";\nexport const read = () => { try { return ns.x; } catch (e) { return e.message; } };\n' });
+    const out = path.join(tmp, `out-${minify}`);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+    for (const chunk of bundle({ entries: [path.join(tmp, 'e.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+    assert.equal((await import(path.join(out, 'e.js'))).read(), 'read x', `minify=${minify}`);
+  }
+}));

@@ -1464,7 +1464,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const t = resolveExportTarget(f, name);
     return t ? { internal: t.globalName, typeOnly: t.typeOnly } : null;
   };
-  const withType = (r, isType) => (r && isType && !r.typeOnly ? { ...r, typeOnly: true } : r);
+  // An explicit `export type { X }` / `import type`: the name is a type for good (`viaTypeStar` is dropped).
+  const withType = (r, isType) => (r && isType && (!r.typeOnly || r.viaTypeStar) ? { ...r, typeOnly: true, viaTypeStar: false } : r);
   // `undefined` when the module does not name `name` itself; `null` when it does and nothing stands behind it.
   const explicitIn = (f, name, path) => {
     const mod = modules.get(f);
@@ -1514,7 +1515,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (name === 'default') return internalAt(f, name);
     return undefined;
   };
-  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : `e\0${r.ext.kind}\0${r.ext.spec}\0${r.ext.imported ?? '*'}`);
+  const memberIdentity = (r) => (r.internal !== undefined ? `i\0${r.internal}` : `e\0${r.ext.spec}\0${r.ext.kind === 'default' ? 'default' : r.ext.imported ?? '*'}`);
   const resolveMember = (f, name, path) => {
     const key = `${f}\0${name}`;
     if (memberMemo.has(key)) return memberMemo.get(key);
@@ -1528,12 +1529,15 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       if (mod && name !== 'default') {
         for (const re of mod.reExports) {
           if (re.kind !== 'star') continue;
-          const hit = withType(resolveMember(re.target, name, path), re.isType);
-          if (!hit) continue;
+          const found = resolveMember(re.target, name, path);
+          if (!found) continue;
+          // `export type *` hides the value without making the name a type for good.
+          const hit = re.isType && !found.typeOnly ? { ...found, typeOnly: true, viaTypeStar: true } : found;
           // The first star that brings the name decides, as in TypeScript. A later star changes only how the
-          // same binding is seen: a value where the first path showed its type alone.
+          // same binding is seen: a value where `export type *` alone hid it. A name that its own module
+          // exports as a type (`export type { X }`) stays a type.
           if (!result) result = hit;
-          else if (result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) result = hit;
+          else if (result.viaTypeStar && result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) result = hit;
           if (!result.typeOnly) break;
         }
       }

@@ -693,6 +693,12 @@ test('a namespace re-export holds the default export and what the module re-expo
     // Two stars bring different bindings of one name: the first decides, as in TypeScript.
     firstStarDecidesBetweenBindings: { files: { 'a.ts': 'export interface X { tag: 1 }\n', 'b.ts': 'export * from "./c";\nexport { X } from "./a";\n', 'c.ts': 'export const X = 2;\n', 'index.ts': 'export * from "./b";\nexport * from "./c";\n' },
       consumer: 'import type { X } from "./bundle"; const v: X = { tag: 1 };' },
+    // `export type *` hides the value of a binding that a later star shows as a value, however each path names it.
+    typeStarThenValueOfExternalDefault: { files: { 'a.ts': 'import Foo from "lib";\nexport { Foo as X };\n', 'b.ts': 'export { default as X } from "lib";\n', 'relay.ts': 'export type * from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; new X();', ambient: 'declare module "lib" { export default class C { foo: 1 } }\n' },
+    // A name that its own module exports as a type stays a type when a later star shows the same binding as a value.
+    explicitTypeExportStaysType: { files: { 'c.ts': 'export default class C { foo!: 1 }\n', 'a.ts': 'export type { default as X } from "./c";\n', 'b.ts': 'export { default as X } from "./c";\n', 'relay.ts': 'export * from "./a";\nexport * from "./b";\n', 'index.ts': 'export { X } from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

@@ -107,11 +107,14 @@ function bundleEachEntry(cfg) {
   const taken = new Set();
   const done = new Set();
   for (const entry of cfg.entries) {
-    // The same file named twice (`e.mjs` and `./e.mjs`) is one entry.
-    const resolved = path.resolve(cfg.cwd, entry);
-    if (done.has(resolved)) continue;
-    done.add(resolved);
     const res = native.bundleNative({ ...cfg, entries: [entry] });
+    // The same module named twice (`e.mjs`, `./e.mjs`, `e`) is one entry. The native resolver decides what is
+    // the same: it knows the extensions it completes and which virtual files are distinct.
+    const resolved = res.chunks.find((chunk) => chunk.isEntry)?.entryPoint;
+    if (resolved !== undefined) {
+      if (done.has(resolved)) continue;
+      done.add(resolved);
+    }
     for (const chunk of res.chunks) {
       // Two entries with the same base name: the later one takes a numbered name, as with splitting.
       let fileName = chunk.fileName;
