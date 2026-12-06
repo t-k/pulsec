@@ -3447,7 +3447,8 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
     bnd_mod_t *m = &g->mods[mid];
     for (uint32_t ii = 0; ii < m->import_count && !oom; ii++) {
       bnd_import_binding_t *ib = &m->imports[ii];
-      if (!ib->is_namespace) continue;
+      /* A direct `eval` may read the namespace object itself. */
+      if (!ib->is_namespace || m->has_direct_eval) continue;
       int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
       if (tm < 0 || g->mods[tm].is_cjs || g->mods[tm].has_tla || g->mods[tm].has_int_cjs_star || g->mods[tm].has_ext_star) continue;
       if (!ensure_resolved_exports(g, (uint32_t)tm, star_vis, vis)) { oom = true; break; }
@@ -3487,8 +3488,10 @@ static bool run_tree_shaking(bnd_graph_t *g, const uint32_t *entry_mods, uint32_
       uint32_t di = st->ref_decls[i];
       if (di < m->decl_count) PUSH_STMT(mid, m->decls[di].stmt_idx);
     }
-    for (uint32_t i = 0; i < st->ref_import_count && !oom; i++) {
-      uint32_t ii = st->ref_imports[i];
+    /* A direct `eval` may read any import binding of the module, referenced elsewhere or not. */
+    const uint32_t imp_n = m->has_direct_eval ? m->import_count : st->ref_import_count;
+    for (uint32_t i = 0; i < imp_n && !oom; i++) {
+      uint32_t ii = m->has_direct_eval ? i : st->ref_imports[i];
       if (ii >= m->import_count) continue;
       bnd_import_binding_t *ib = &m->imports[ii];
       if (ib->is_namespace) {
@@ -6400,6 +6403,8 @@ static uint8_t *bnd_build_mod_imp_live(const bnd_mod_t *m) {
   if (!m->import_count) return NULL;
   uint8_t *imp_live = (uint8_t *)calloc(m->import_count, 1U);
   if (!imp_live) return NULL;
+  /* A direct `eval` may read any import binding. */
+  if (m->has_direct_eval) memset(imp_live, 1, m->import_count);
   for (uint32_t rfi = 0; rfi < m->ref_count; rfi++) {
     if ((m->refs[rfi].flags & BND_REF_IS_IMPORT) && m->refs[rfi].target_idx < m->import_count &&
         m->stmts[m->refs[rfi].stmt_idx].is_live) {
@@ -7921,6 +7926,52 @@ static bool bnd_collect_format_suspects(const bnd_graph_t *g, const tmt_bnd_opti
   return ok;
 }
 
+/* A module that calls `eval(...)` directly reads its top-level names and import bindings by their spelling. The
+ * bundle keeps a name only where it can (Stage 5a): return the first one that it does not keep in `m` as a
+ * binding of the same spelling and value, or NULL. Bindings of a lazily loaded module are read through its
+ * namespace object, so none of them reaches an `eval` under its name. Sets `*oom` when out of memory. */
+static const char *bnd_eval_lost_name(const bnd_graph_t *g, const bnd_mod_t *m, const uint8_t *lazy_mods, bool splitting,
+                                      bool *oom) {
+  for (uint32_t d = 0; d < m->decl_count; d++) {
+    const bnd_decl_t *dc = &m->decls[d];
+    if (dc->name_start == UINT32_MAX || dc->is_star_synth || dc->from_ns_prop || !m->stmts[dc->stmt_idx].is_live) continue;
+    if (!dc->canonical_name || strcmp(dc->canonical_name, dc->name) != 0) return dc->name;
+  }
+  uint8_t *imp_live = bnd_build_mod_imp_live(m);
+  if (m->import_count && !imp_live) { *oom = true; return NULL; }
+  const char *lost = NULL;
+  for (uint32_t ii = 0; ii < m->import_count && !lost; ii++) {
+    const bnd_import_binding_t *ib = &m->imports[ii];
+    if (!ib->local_name || ib->req_idx >= m->req_count) continue;
+    const bnd_req_t *rq = &m->reqs[ib->req_idx];
+    if (rq->is_external) {
+      /* External imports keep their local name in esm output; elsewhere they become snapshots. */
+      if (ib->cjs_imp_name && strcmp(ib->cjs_imp_name, ib->local_name) != 0) lost = ib->local_name;
+      continue;
+    }
+    const int32_t tm = ib->is_namespace && ib->origin_mod >= 0 ? ib->origin_mod : rq->target_mod;
+    if (tm < 0 || (!splitting && lazy_mods && (lazy_mods[tm] || lazy_mods[ib->origin_mod >= 0 ? ib->origin_mod : tm]))) {
+      lost = ib->local_name;
+    } else if (ib->is_namespace) {
+      if (ib->ns_direct_only || strcmp(ib->ns_local_name, ib->local_name) != 0) lost = ib->local_name;
+    } else if (g->mods[tm].is_cjs) {
+      if (!imp_live || !imp_live[ii] || !ib->cjs_imp_name || strcmp(ib->cjs_imp_name, ib->local_name) != 0) lost = ib->local_name;
+    } else if (ib->origin_mod < 0 || ib->origin_decl_sym < 0) {
+      lost = ib->local_name;
+    } else {
+      const bnd_mod_t *om = &g->mods[ib->origin_mod];
+      const bnd_decl_t *od = &om->decls[ib->origin_decl_sym];
+      if (!om->stmts[od->stmt_idx].is_live || !od->canonical_name || strcmp(od->canonical_name, ib->local_name) != 0 ||
+          od->ext_multi_star || od->from_ns_prop || od->is_star_synth || od->ext_reexport_idx_plus1 != 0U ||
+          od->cjs_reexport_idx_plus1 != 0U || od->hoist_to_chunk_top) {
+        lost = ib->local_name;
+      }
+    }
+  }
+  free(imp_live);
+  return lost;
+}
+
 bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   tmt_bnd_result_init(out);
   if (!opts || opts->entry_count == 0) {
@@ -9365,7 +9416,13 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     for (uint32_t ii = 0; ii < g.mods[mid].import_count && !reserve_oom; ii++) {
       bnd_import_binding_t *ib = &g.mods[mid].imports[ii];
       if (!ib->is_namespace) continue;
-      snprintf(ib->ns_local_name, sizeof(ib->ns_local_name), "__ns_m%u_%u", mid, ii);
+      /* Under a direct `eval` the local is the binding the code reads by name: keep it when it is free. */
+      if (g.mods[mid].has_direct_eval && ib->local_name && strlen(ib->local_name) < sizeof(ib->ns_local_name) &&
+          !bnd_u64_set_has(&reserved, bnd_fnv1a_cstr(ib->local_name)) && !bnd_u64_set_has(&source_helpers, bnd_fnv1a_cstr(ib->local_name))) {
+        snprintf(ib->ns_local_name, sizeof(ib->ns_local_name), "%s", ib->local_name);
+      } else {
+        snprintf(ib->ns_local_name, sizeof(ib->ns_local_name), "__ns_m%u_%u", mid, ii);
+      }
       uint64_t nh = bnd_fnv1a_cstr(ib->ns_local_name);
       for (uint32_t suffix = 1U; bnd_u64_set_has(&reserved, nh) || bnd_u64_set_has(&source_helpers, nh); suffix++) {
         snprintf(ib->ns_local_name, sizeof(ib->ns_local_name), "__ns_m%u_%u$%u", mid, ii, suffix);
@@ -9390,7 +9447,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                          m->reqs[ib->req_idx].kind == BND_REQ_IMPORT && ib->local_name != NULL);
       if (!is_cjs_int && !is_cjs_ext) continue;
       char base[64], cand[80];
-      snprintf(base, sizeof(base), is_cjs_int ? "__cjs_imp_m%u_%u" : "__ext_bind_m%u_%u", mid, ii);
+      /* Under a direct `eval` the snapshot is the binding the code reads by name: keep it when it is free. */
+      if (m->has_direct_eval && ib->local_name && strlen(ib->local_name) < sizeof(base)) snprintf(base, sizeof(base), "%s", ib->local_name);
+      else snprintf(base, sizeof(base), is_cjs_int ? "__cjs_imp_m%u_%u" : "__ext_bind_m%u_%u", mid, ii);
       uint64_t bh = bnd_fnv1a_cstr(base);
       const char *chosen = base;
       uint64_t ch = bh;
@@ -9496,7 +9555,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if ((eval_pass == 0) != m->has_eval_or_with) continue;
     for (uint32_t d = 0; d < m->decl_count; d++) {
       bnd_decl_t *dc = &m->decls[d];
-      if (!m->stmts[dc->stmt_idx].is_live) continue;
+      if (!m->stmts[dc->stmt_idx].is_live || dc->canonical_name) continue;
       if (!bnd_u64_set_has(&reserved, dc->name_hash)) {
         dc->canonical_name = bnd_strdup(dc->name);
         bnd_u64_set_add(&reserved, dc->name_hash);
@@ -9513,6 +9572,19 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           }
         }
       }
+    }
+    /* A direct `eval` reads an import binding by its local name: name the declaration it resolves to after it
+     * when no other name is in the way (`bnd_eval_lost_name` fails the build otherwise). */
+    for (uint32_t ii = 0; eval_pass == 0 && m->has_direct_eval && ii < m->import_count; ii++) {
+      const bnd_import_binding_t *ib = &m->imports[ii];
+      if (ib->is_namespace || !ib->local_name || ib->origin_mod < 0 || ib->origin_decl_sym < 0) continue;
+      bnd_mod_t *om = &g.mods[ib->origin_mod];
+      bnd_decl_t *od = &om->decls[ib->origin_decl_sym];
+      if (od->canonical_name || !om->stmts[od->stmt_idx].is_live) continue;
+      const uint64_t lh = bnd_fnv1a_cstr(ib->local_name);
+      if (bnd_u64_set_has(&reserved, lh)) continue;
+      od->canonical_name = bnd_strdup(ib->local_name);
+      bnd_u64_set_add(&reserved, lh);
     }
   }
   }
@@ -9736,6 +9808,28 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       free(static_reach);
       free(bfs);
     }
+  }
+
+  /* A direct `eval` must find every name it may read under its own spelling: fail rather than emit a bundle in
+   * which it reads another binding, or none. */
+  for (uint32_t mid = 0; mid < g.mod_count; mid++) {
+    const bnd_mod_t *m = &g.mods[mid];
+    if (!m->any_live || m->is_cjs || !m->has_direct_eval) continue;
+    bool eval_oom = false;
+    const char *lost = bnd_eval_lost_name(&g, m, lazy_mods, splitting, &eval_oom);
+    if (!lost && !eval_oom) continue;
+    char err[1024];
+    if (eval_oom) snprintf(err, sizeof(err), "Out of memory checking names read by direct eval");
+    else snprintf(err, sizeof(err),
+                  "Module '%s' calls eval() directly, which may read '%s' by name, but the bundle cannot keep that name "
+                  "for the binding (it is renamed, shared with another module, or read through a namespace); "
+                  "use an indirect eval or pass the value explicitly", m->path, lost);
+    free(dyn_targets); free(lazy_mods); free(eager_eval_mods);
+    free(split_ns_owner); free(split_ns_cross);
+    for (uint32_t ci = 0; ci < cplan_count; ci++) { free(cplans[ci].mods); free(cplans[ci].file_name); }
+    free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
+    out->error_message = bnd_strdup(err);
+    return false;
   }
 
   /* Stage 5b: Parallel Module Emit across all worker threads! */

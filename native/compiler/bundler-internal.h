@@ -327,6 +327,7 @@ typedef struct {
   bool is_json;
   bool has_esm;
   bool has_eval_or_with;
+  bool has_direct_eval;    /* calls `eval(...)` directly: the names in scope must keep their spelling */
   bool has_tla;            /* top-level `await` outside functions/arrows/classes */
   bool has_import_meta;    /* `import.meta` appears anywhere in the module */
   bool side_effects;       /* from package.json sideEffects (default true) */

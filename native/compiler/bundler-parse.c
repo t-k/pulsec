@@ -3506,6 +3506,20 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       /* Detect `eval` or `with` */
       if (b_tok_eq(src, &toks[k], "eval", 4U) || b_tok_eq(src, &toks[k], "with", 4U)) {
         m->has_eval_or_with = true;
+        /* A direct `eval(...)` reads any name in scope, including import bindings, by its spelling. */
+        if (toks[k].len == 4U && src[toks[k].start] == 'e' && !(toks[k].flags & BTF_PROP_ACCESS) && k < te &&
+            b_is_p(src, &toks[k + 1U], '(')) {
+          const uint8_t ctx = (obj_sp > 0 && obj_sp <= nest_cap) ? obj_stack[obj_sp - 1U] : 0U;
+          const bnd_tok_t *pv = k > ts ? &toks[k - 1U] : NULL;
+          /* not `function eval(`, nor a method `eval(){}` of an object literal or a class body */
+          const bool is_name = pv && pv->kind == BT_IDENT && b_tok_eq(src, pv, "function", 8U);
+          const bool is_obj_method = ctx == 1U && b_is_obj_prop_or_method_key(src, toks, ts, k, te + 1U);
+          const bool is_cls_method = ctx == 2U && pv &&
+            (b_is_p(src, pv, '{') || b_is_p(src, pv, ';') || b_is_p(src, pv, '}') || b_is_p(src, pv, '*') ||
+             (pv->kind == BT_IDENT && (b_tok_eq(src, pv, "static", 6U) || b_tok_eq(src, pv, "async", 5U) ||
+                                       b_tok_eq(src, pv, "get", 3U) || b_tok_eq(src, pv, "set", 3U))));
+          if (!is_name && !is_obj_method && !is_cls_method) m->has_direct_eval = true;
+        }
       }
 
       /* Collect inner function parameter names & inner local declarations so they shadow top-level names */

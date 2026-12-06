@@ -211,3 +211,55 @@ test('B2: a `{` after an operator or an expression keyword opens an object, whos
   writeFiles(tmp, files);
   await assertSameAsNode(tmp, entries);
 }));
+
+test('B3: a direct eval reads the import bindings and top-level names of its module, or the build fails', withTmp('pulsec-pre-b3-', async (tmp) => {
+  writeFiles(tmp, {
+    'dep.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\nexport function inc() { x++; }\n',
+    'dep.cjs': 'exports.c = 3;\nexports.d = 4;\n',
+    'named.mjs': 'import { x } from "./dep.mjs";\nglobalThis.__r = eval("x");\n',
+    'alias-fn.mjs': 'import { y as yy } from "./dep.mjs";\nfunction f() { return eval("yy + 1"); }\nglobalThis.__r = f();\n',
+    'default.mjs': 'import d from "./dep.mjs";\nglobalThis.__r = eval("d");\n',
+    'ns.mjs': 'import * as ns from "./dep.mjs";\nglobalThis.__r = eval("[ns.x, ns.y, ns.default, Object.keys(ns)]");\n',
+    'cjs.mjs': 'import { c } from "./dep.cjs";\nimport cd from "./dep.cjs";\nimport * as cn from "./dep.cjs";\nglobalThis.__r = eval("[c, cd.d, cn.c, cn.default.d]");\n',
+    'live.mjs': 'import { x, inc } from "./dep.mjs";\ninc();\nglobalThis.__r = [eval("x"), x];\n',
+    'own.mjs': 'const a = 5;\nlet b = 6;\nfunction g() { return 8; }\nclass K { static k = 9; }\nglobalThis.__r = eval("[a, b, g(), K.k]");\n',
+    // Node runs `dep.mjs` once per process, after `live.mjs` changed `x`: read a fresh copy.
+    'dep2.mjs': 'export let x = 1;\nexport const y = 2;\nexport default 7;\n',
+    'mixed.mjs': 'import { x, y as yy } from "./dep2.mjs";\nimport d from "./dep2.mjs";\nimport * as ns from "./dep2.mjs";\nimport { c } from "./dep.cjs";\nconst own = 1;\nglobalThis.__r = eval("[x, yy, d, ns.y, c, own]");\n',
+    // Lazily loaded: the module's own names are read inside its loader.
+    'lazy-own.mjs': 'const a = 5;\nexport const r = eval("a");\n',
+    'lazy.mjs': 'globalThis.__r = import("./lazy-own.mjs").then((m) => m.r);\n',
+    // Not a direct eval: the module may be renamed freely.
+    'indirect.mjs': 'import "./clash.mjs";\nconst x = 2;\nconst o = { eval(s) { return s; } };\nclass C { eval() { return 1; } }\nglobalThis.__r = [x, (0, eval)("typeof x"), o.eval("x"), new C().eval()];\n',
+    'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
+  });
+  await assertSameAsNode(tmp, ['named.mjs', 'alias-fn.mjs', 'default.mjs', 'ns.mjs', 'cjs.mjs', 'live.mjs', 'own.mjs', 'mixed.mjs', 'lazy.mjs', 'indirect.mjs']);
+  delete globalThis.q;
+}));
+
+test('B3: a direct eval whose names the bundle cannot keep fails the build with the name', withTmp('pulsec-pre-b3-fail-', async (tmp) => {
+  writeFiles(tmp, {
+    // Another module binds `x` inside a function: the top-level `x` of the eval module would be renamed.
+    'clash.mjs': 'export function f(x) { return x; }\nglobalThis.q = f(1);\n',
+    'own.mjs': 'import "./clash.mjs";\nconst x = 2;\nglobalThis.__r = eval("x");\n',
+    // Two modules with direct eval and the same top-level name share one scope in the bundle.
+    'other-eval.mjs': 'const x = 3;\nexport function f() { return eval("x"); }\n',
+    'two.mjs': 'import { f } from "./other-eval.mjs";\nconst x = 2;\nglobalThis.__r = [eval("x"), f()];\n',
+    // An unbound global `x` read by another module.
+    'global-read.mjs': 'export function g() { return typeof x; }\n',
+    'global.mjs': 'import { g } from "./global-read.mjs";\nconst x = 2;\nglobalThis.__r = [eval("x"), g()];\n',
+    // Two eval modules import one binding under different names.
+    'dep.mjs': 'export const v = 5;\n',
+    'alias-a.mjs': 'import { v as a } from "./dep.mjs";\nexport const ra = eval("a");\n',
+    'aliases.mjs': 'import { ra } from "./alias-a.mjs";\nimport { v as b } from "./dep.mjs";\nglobalThis.__r = [ra, eval("b")];\n',
+  });
+  for (const [entry, name] of [['own.mjs', 'x'], ['two.mjs', 'x'], ['global.mjs', 'x'], ['aliases.mjs', '[ab]']]) {
+    for (const format of ['esm', 'cjs', 'iife']) {
+      for (const minify of [false, true]) {
+        assert.throws(() => bundle({ entry: path.join(tmp, entry), format, minify }),
+          new RegExp(`calls eval\\(\\) directly, which may read '${name}' by name`), `${entry} ${format} minify=${minify}`);
+      }
+    }
+  }
+  delete globalThis.q;
+}));
