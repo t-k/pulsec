@@ -1920,4 +1920,38 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
     Object.getOwnPropertyDescriptor = origGopd;
     delete globalThis.exportsDescriptorReads;
   }
+
+  // Sol 33rd M1: Proxy get trap returning a different value than the data descriptor is respected.
+  writeFiles(tmp, {
+    'dep9.cjs': 'exports.x = 1;\nmodule.exports = new Proxy(exports, { get(target, key, receiver) { return key === "x" ? 42 : Reflect.get(target, key, receiver); } });\n',
+    'entry9.mjs': 'import { x } from "./dep9.cjs";\nimport * as ns from "./dep9.cjs";\nexport const result = [x, ns.x, ns.default.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol33-m1-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry9.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry9.js'))).result, [42, 42, 42], `sol33-m1 splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Sol 33rd M2: Proxy ownKeys hiding a statically detected name keeps it out of namespace keys and lookup.
+  writeFiles(tmp, {
+    'dep10.cjs': 'exports.x = 1;\nmodule.exports = new Proxy(exports, { ownKeys() { return []; } });\n',
+    'entry10.mjs': 'import * as ns from "./dep10.cjs";\nexport const result = [Object.keys(ns), ns.x === undefined, ns.default.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol33-m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry10.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry10.js'))).result, [['default'], true, 1], `sol33-m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
 }));
