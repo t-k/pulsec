@@ -2313,6 +2313,27 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out30b, 'extra30.js'))).result, [1, 1], `sol41-m1 split entry2 minify=${minify}`);
       delete globalThis.reads;
     }
+
+    // Sol 42nd M1: Object.prototype.value does not cause snap() to misclassify an accessor descriptor as a data property.
+    writeFiles(tmp, {
+      'dep31.cjs': 'exports.x = 0;\nObject.defineProperty(exports, "x", { configurable: true, enumerable: true, get() { return 7; } });\nObject.prototype.value = 91;\n',
+      'side31.mjs': 'import "./dep31.cjs";\ndelete Object.prototype.value;\nexport const result = 0;\n',
+      'named31.mjs': 'import { x } from "./dep31.cjs";\nexport const result = x;\n',
+    });
+    for (const minify of [false, true]) {
+      const out31 = path.join(tmp, `sol42-m1-${minify}`);
+      fs.mkdirSync(out31, { recursive: true });
+      fs.writeFileSync(path.join(out31, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'side31.mjs'), path.join(tmp, 'named31.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+        fs.writeFileSync(path.join(out31, chunk.fileName), chunk.code);
+      }
+      try {
+        assert.equal((await import(path.join(out31, 'side31.js'))).result, 0, `sol42-m1 side minify=${minify}`);
+        assert.equal((await import(path.join(out31, 'named31.js'))).result, 7, `sol42-m1 named minify=${minify}`);
+      } finally {
+        delete Object.prototype.value;
+      }
+    }
   } finally {
     Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
     for (const k of fpKeys) delete Function.prototype[k];
