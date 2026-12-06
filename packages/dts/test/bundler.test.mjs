@@ -626,3 +626,39 @@ test('escaped global type names keep their meaning after bundling', () => {
     assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
   }
 });
+test('declaration renames respect namespace, member and generic scopes', () => {
+  const result = bundleDeclarationsSync({
+    entry: 'index.ts',
+    files: {
+      'g.ts': 'interface Window { startAt: Date }',
+      'index.ts': [
+        'import "./g";',
+        'export interface Date { tag: string }',
+        'export namespace N { export interface Date { y: string } export type Inner = Date }',
+        'export namespace Re { export { Date } }',
+        'export interface C { Date?(): Date; other?: Date; f<Date>(x: Date): Date }',
+        'export type Pair<Date, Date$1> = [Date, Date$1];',
+      ].join('\n'),
+    },
+  });
+  assert.deepEqual(result.diagnostics, []);
+  const diagnostics = typecheckSingleDts(result.code, { 'use.ts': [
+    'import type { Date, N, Re, C, Pair } from "./bundle";',
+    'declare const c: C, n: N.Date, inner: N.Inner, p: Pair<number, string>;',
+    'const tag: string = c.Date!().tag, other: Date | undefined = c.other;',
+    'const y: string = n.y + inner.y, one: 1 = c.f<1>(1);',
+    'const pair: [number, string] = p; declare const re: Re.Date; re.tag; window.startAt.getTime();',
+  ].join('\n') });
+  assert.deepEqual(diagnostics.map(d => d.code), [], result.code);
+});
+test('a rename that would capture a type parameter reports a diagnostic', () => {
+  const result = bundleDeclarationsSync({
+    entry: 'index.ts',
+    files: {
+      'index.ts': 'import type { Original as Alias } from "./dep"; export type Outer<Original> = [Alias, Original];',
+      'dep.ts': 'export interface Original { x: number }',
+    },
+  });
+  assert.equal(result.code, null);
+  assert.deepEqual(result.diagnostics.map(d => d.code), ['UNSAFE_DECLARATION_RENAME']);
+});

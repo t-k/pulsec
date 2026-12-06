@@ -355,140 +355,88 @@ function splitDtsStatements(dtsCode) {
       i++;
     }
     const stmt = dtsCode.slice(start, i).trim();
-    if (stmt) stmts.push(stmt);
+    if (stmt) stmts.push({ text: stmt, start });
   }
   return stmts;
 }
 
-// Rewrites only the top-level declaration header name (e.g. `declare class Old` -> `declare class New`)
-// and then rewrites symbol references in the remainder without touching property/member keys.
-function rewriteDeclaration(stmt, declName, newDeclName, refRenameMap) {
-  let code = stmt;
-  let scanFrom = 0;
-
-  // Locate and optionally rename the declaration identifier in the header.
-  const hdr = /^((?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+)([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(code);
-  if (hdr && declName && hdr[2] === declName) {
-    const targetName = newDeclName || declName;
-    code = hdr[1] + targetName + code.slice(hdr[0].length);
-    scanFrom = hdr[1].length + targetName.length;
+// Bind the original declaration module, including its imports and merged namespaces.
+// Only edit identifiers that refer to one of the module bindings being moved.
+function renameDeclarations(file, source, decls, renames, diagnostics) {
+  if (!renames.size) return;
+  const fail = (message, start = 0, end = start) => {
+    diagnostics.push({ file, code: 'UNSAFE_DECLARATION_RENAME', severity: 'error', message, start, end });
+  };
+  let ts;
+  try {
+    ts = require('typescript');
+  } catch (err) {
+    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+    // The native-only path can still rename headers when no body mentions a moving binding.
+    for (const d of decls) {
+      const header = /^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+([\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*)/u.exec(d.raw);
+      const end = header && header[1] === d.name ? header[0].length : 0;
+      const body = decodeIdentifierEscapes(d.raw.slice(end));
+      if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
+        fail('Install TypeScript to resolve declaration names across nested scopes', d.start);
+        return;
+      }
+      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, end - d.name.length) + renames.get(d.name) + d.raw.slice(end);
+    }
+    return;
   }
-
-  if (!refRenameMap || refRenameMap.size === 0) return code;
-  const isEnum = /^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s/.test(code);
-
-  const len = code.length;
-  let out = code.slice(0, scanFrom);
-  let lastCopy = scanFrom;
-  let i = scanFrom;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  const templateBraceStack = [];
-
-  while (i < len) {
-    const c = code.charCodeAt(i);
-    if (c === 47 /* / */ && i + 1 < len) {
-      const next = code.charCodeAt(i + 1);
-      if (next === 47) {
-        i += 2;
-        while (i < len && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
-        continue;
-      }
-      if (next === 42) {
-        const end = code.indexOf('*/', i + 2);
-        i = end < 0 ? len : end + 2;
-        continue;
-      }
+  const input = 'module.d.ts';
+  const sf = ts.createSourceFile(input, source, ts.ScriptTarget.Latest, true);
+  if (sf.parseDiagnostics.length) {
+    fail('Cannot resolve names in a declaration module with syntax errors');
+    return;
+  }
+  const options = { noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === input ? sf : undefined;
+  const checker = ts.createProgram([input], options, host).getTypeChecker();
+  const meanings = ts.SymbolFlags.Type | ts.SymbolFlags.Value | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
+  const top = name => checker.resolveName(name, sf, meanings, false);
+  const symbols = new Map();
+  for (const [name, target] of renames) {
+    const symbol = top(name);
+    if (!symbol) {
+      fail(`Cannot resolve the declaration binding "${name}"`);
+      return;
     }
-    if (c === 34 || c === 39) {
-      const s = readQuotedString(code, i);
-      i = s ? s.end : i + 1;
-      continue;
+    symbols.set(symbol, target);
+  }
+  const statements = new Map(sf.statements.map(st => [st.getStart(sf), st]));
+  for (const d of decls) {
+    const st = statements.get(d.start);
+    if (!st || st.end > d.start + d.raw.length) {
+      fail('Cannot align the declaration with its syntax tree', d.start);
+      return;
     }
-    if (c === 96 /* ` */) {
-      // Skip template literal static text; descend into `${ ... }` interpolations for identifier renaming.
-      i++;
-      let hitExpr = false;
-      while (i < len && code.charCodeAt(i) !== 96) {
-        if (code.charCodeAt(i) === 92) { i += 2; continue; }
-        if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
-          i += 2;
-          braceDepth++;
-          templateBraceStack.push(braceDepth);
-          hitExpr = true;
-          break;
-        }
-        i++;
-      }
-      if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
-      continue;
-    }
-    if (c === 123 /* { */) { braceDepth++; i++; continue; }
-    if (c === 125 /* } */) {
-      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
-        templateBraceStack.pop();
-        if (braceDepth > 0) braceDepth--;
-        i++;
-        let hitExpr = false;
-        while (i < len && code.charCodeAt(i) !== 96) {
-          if (code.charCodeAt(i) === 92) { i += 2; continue; }
-          if (code.charCodeAt(i) === 36 && code.charCodeAt(i + 1) === 123) {
-            i += 2;
-            braceDepth++;
-            templateBraceStack.push(braceDepth);
-            hitExpr = true;
-            break;
+    let text = '', from = d.start;
+    const visit = node => {
+      if (ts.isIdentifier(node) && renames.has(node.text)) {
+        const spec = node.parent;
+        const localExport = ts.isExportSpecifier(spec) && !spec.parent.parent.moduleSpecifier &&
+          node === (spec.propertyName || spec.name);
+        const symbol = localExport ? checker.getExportSpecifierLocalTargetSymbol(spec) : checker.getSymbolAtLocation(node);
+        const target = symbols.get(symbol);
+        if (target) {
+          const visible = checker.resolveName(target, node, meanings, false);
+          if (visible && visible !== top(target)) {
+            fail(`Renaming "${node.text}" to "${target}" would capture a nested binding`, node.getStart(sf), node.end);
+            return;
           }
-          i++;
-        }
-        if (!hitExpr && i < len && code.charCodeAt(i) === 96) i++;
-        continue;
-      }
-      if (braceDepth > 0) braceDepth--;
-      i++;
-      continue;
-    }
-    if (c === 40 /* ( */) { parenDepth++; i++; continue; }
-    if (c === 41 /* ) */) { if (parenDepth > 0) parenDepth--; i++; continue; }
-
-    if (isIdStartChar(c)) {
-      const st = i;
-      i++;
-      while (i < len && isIdPartChar(code.charCodeAt(i))) i++;
-      const id = code.slice(st, i);
-      const replacement = refRenameMap.get(id);
-      if (replacement !== undefined) {
-        const prevIsDot = st > 0 && code.charCodeAt(st - 1) === 46;
-        const prevIsSpread = prevIsDot && st >= 3 && code.charCodeAt(st - 2) === 46 && code.charCodeAt(st - 3) === 46;
-
-        // Determine if `id` is a property/parameter/method name (never rename member keys).
-        let j = i;
-        while (j < len && (code[j] === ' ' || code[j] === '\t')) j++;
-        const nextIsColon = code[j] === ':' || (code[j] === '?' && code[j + 1] === ':');
-        const nextIsMethodOpen = code[j] === '(' || code[j] === '<';
-        const beforeSlice = code.slice(Math.max(0, st - 40), st).trimEnd();
-        const lastNonWs = beforeSlice.length > 0 ? beforeSlice[beforeSlice.length - 1] : '';
-        const prevIsMemberMod = /(?:^|[\s{;,])(?:readonly|public|protected|private|static|abstract|get|set)$/.test(beforeSlice);
-        const isMemberKey = (braceDepth > 0 && (nextIsColon || nextIsMethodOpen) &&
-          (lastNonWs === '{' || lastNonWs === ';' || lastNonWs === ',' || prevIsMemberMod));
-        // An enum member name (`{ A = 1, B }`) is a key, not a reference; its initializer is renamed as usual.
-        const nextCh = code[j];
-        const isEnumMember = isEnum && braceDepth === 1 && parenDepth === 0 && (lastNonWs === '{' || lastNonWs === ',') &&
-          (nextCh === ',' || nextCh === '}' || nextCh === '\n' || nextCh === '\r' || nextCh === undefined ||
-           (nextCh === '=' && code[j + 1] !== '=' && code[j + 1] !== '>'));
-        const isParamName = (parenDepth > 0 && nextIsColon &&
-          (lastNonWs === '(' || lastNonWs === ',' || lastNonWs === '.' || prevIsMemberMod));
-
-        if ((!prevIsDot || prevIsSpread) && !isMemberKey && !isParamName && !isEnumMember) {
-          out += code.slice(lastCopy, st) + replacement;
-          lastCopy = i;
+          text += source.slice(from, node.getStart(sf)) + target;
+          if (localExport && !spec.propertyName) text += ` as ${node.getText(sf)}`;
+          from = node.end;
         }
       }
-      continue;
-    }
-    i++;
+      ts.forEachChild(node, visit);
+    };
+    visit(st);
+    if (from !== d.start) d.raw = text + source.slice(from, d.start + d.raw.length);
   }
-  return out + code.slice(lastCopy);
 }
 
 function rebaseExternalSpec(entryFile, fromFile, spec) {
@@ -649,8 +597,8 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   const rebaseExt = spec => (entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec);
   const stmts = splitDtsStatements(dtsCode);
   // A file without import/export is a script: its declarations are global, not module-local.
-  const isScript = !stmts.some(st => /^(?:import|export)\b/.test(st));
-  const hasAmbientModule = stmts.some(st => /^(?:declare\s+)?module\s*["']/.test(st));
+  const isScript = !stmts.some(({ text: st }) => /^(?:import|export)\b/.test(st));
+  const hasAmbientModule = stmts.some(({ text: st }) => /^(?:declare\s+)?module\s*["']/.test(st));
   const internalSideEffects = []; // { stmt, target }
   const externalImports = []; // { spec, kind: 'named'|'ns'|'default', isType, items?, local? }
   const internalImports = []; // { target, kind, isType, items?, local? }
@@ -660,7 +608,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
   const decls = [];           // { name, exported, isDefault, raw, kind }
   let hasDefaultExportExpr = null; // e.g. `export default Foo;`
 
-  for (const stmt of stmts) {
+  for (const { text: stmt, start } of stmts) {
     // 0. Side-effect import `import "./x";`: an internal target is inlined into the bundle (the graph
     //    already follows it), so the statement would point at a file the bundle replaces. An external
     //    one stays as written.
@@ -840,6 +788,7 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
       exported: isExported,
       isDefault,
       raw: stmt,
+      start,
       kind: declMatch ? declMatch[1] : 'other',
     });
   }
@@ -1458,11 +1407,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
       continue;
     }
-    const rmap = moduleRenameMap.get(file);
+    renameDeclarations(file, dtsByFile.get(file), mod.decls, moduleRenameMap.get(file), diagnostics);
+    if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
-      let rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec, entry);
-      rewritten = rewriteDeclaration(rewritten, d.name, gname, rmap);
+      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveExportTarget, diagnostics, resolveSpec, entry);
 
       if (file === entry && d.isDefault) {
         chunks.push(rewritten);
