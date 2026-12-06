@@ -789,3 +789,30 @@ test('B14: user bindings named like any generated name the bundle would use do n
   writeFiles(dir, { ...base, 'e.mjs': entry(used), 'user.mjs': user(used), 'reader.mjs': reader(used) });
   await assertSameAsNode(dir, 'e.mjs');
 }));
+
+test('`export *` of a CommonJS module that re-exports a bundled ES module: esm lists the names Node detects', withTmp('pulsec-pre-cjs-star-esm-', async (tmp) => {
+  const esm = { 'esm.mjs': 'export const x = 1;\nexport default 2;\n' };
+  const cases = {
+    // require() of an ES module returns its namespace: Node detects no names.
+    only: { 'c.cjs': 'module.exports = require("./esm.mjs");\n' },
+    beside: { 'c.cjs': 'exports.y = 3;\nmodule.exports = require("./esm.mjs");\n' },
+    // Also through another CommonJS module.
+    via: { 'c.cjs': 'module.exports = require("./d.cjs");\n', 'd.cjs': 'exports.v = 6;\nmodule.exports = require("./esm.mjs");\n' },
+  };
+  // (`y` is a name Node detects: it reads undefined from the namespace, in every format.)
+  const expectCopied = { only: { x: 1, z: 5 }, beside: { x: 1, y: '<undefined>', z: 5 } };
+  const failures = [];
+  for (const [name, own] of Object.entries(cases)) {
+    const files = { ...esm, ...own, 'entry.mjs': 'export * from "./c.cjs";\nexport const z = 5;\n' };
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir);
+    writeFiles(dir, files);
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['esm'] }).then((f) => f.map((x) => `${name}: ${x}`)));
+    fs.rmSync(path.join(dir, 'entry_mjs'), { recursive: true });
+    // cjs and iife copy the names at run time. (Not `via`: there the ES module runs after the CommonJS module that
+    // requires it, the evaluation time of a required ES module that B13 leaves to the evaluation plan.)
+    if (name === 'via') continue;
+    failures.push(...await exportDiffs(dir, files, 'entry.mjs', { formats: ['cjs', 'iife'], expect: expectCopied[name] }).then((f) => f.map((x) => `${name}: ${x}`)));
+  }
+  assert.equal(failures.length, 0, `${failures.length} outputs differ:\n${failures.join('\n')}`);
+}));

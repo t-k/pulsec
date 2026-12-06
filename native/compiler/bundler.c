@@ -4993,7 +4993,11 @@ static void bnd_cstar_cjs_names(bnd_cstar_ctx_t *c, bnd_cstar_set_t *set, uint32
       if (m->reqs[r].kind == BND_REQ_REQUIRE && m->reqs[r].start == sc->reexport_starts[i]) { target = m->reqs[r].target_mod; break; }
     }
     if (target >= 0 && c->g->mods[target].is_cjs) bnd_cstar_cjs_names(c, set, (uint32_t)target, owner, via);
-    else {
+    else if (target >= 0) {
+      /* `require()` of an ES module returns its namespace object: Node detects no names in it (cjs and iife still
+       * copy them at run time, as for the other names Node does not detect). */
+      bnd_cstar_add_dyn(c, (int32_t)owner, via, "it re-exports an ES module");
+    } else {
       bnd_cstar_add_dyn(c, (int32_t)owner, via, "it re-exports a module that is not a bundled CommonJS module");
       if (!c->hard_reason) {
         c->hard_mod = (int32_t)owner;
