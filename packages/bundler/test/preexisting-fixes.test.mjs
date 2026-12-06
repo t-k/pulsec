@@ -166,3 +166,48 @@ test('B1: with code splitting, chunks agree on the helper names they export and 
   delete globalThis.__r;
   assert.equal(failures.length, 0, failures.join('\n'));
 }));
+
+test('B2: a `{` after an operator or an expression keyword opens an object, whose keys are not import names', withTmp('pulsec-pre-b2-', async (tmp) => {
+  // `y` is renamed in the bundle: an ES module import (`x as y`) or a CommonJS import snapshot.
+  const imports = {
+    esm: 'import { x as y } from "./dep.mjs";',
+    cjs: 'import { x as y } from "./dep.cjs";',
+  };
+  const exprs = [
+    '0 || {y}', '1 && {y}', '0||{y: 2}', '1&&{y(){ return 3; }}.y()', 'null ?? {y}', '"y" in {y}', '"y"in{y:1}',
+    '[typeof {y}, typeof{y}.y]', 'void {y}', 'delete {y}.y', '({y}) instanceof Object && {y} instanceof Object',
+    '1 | {y}.y', '1 & {y}.y', '1 ^ {y}.y', '2 * {y}.y', '2 / {y}.y', '2 % {y}.y', '2 ** {y}.y', '1 < {y}.y', '1 > {y}.y',
+    '1 << {y}.y', '1 >> {y}.y', '1 >>> {y}.y', '1 <= {y}.y', '1 >= {y}.y', '1 == {y}.y', '1 != {y}.y', '~{y}.y', '-{y}.y',
+    '[...{y: [1]}.y]', '({...{y}})', '`${{y}.y}`', '`a${0}b${{y}.y}`', 'new {y: class { z = 4; }}.y().z',
+    '1 ? {y} : {y: 9}', '(() => {y})()', '[0, {y}]', '0 || \n{y}', '1 &&\n{y}',
+  ];
+  const files = { 'dep.mjs': 'export const x = 1;\n', 'dep.cjs': 'exports.x = 1;\n' };
+  const entries = [];
+  exprs.forEach((expr, i) => {
+    for (const [kind, clause] of Object.entries(imports)) {
+      const name = `e${i}-${kind}.mjs`;
+      files[name] = `${clause}\nconst a = ${expr};\nfunction f() { return ${expr}; }\nglobalThis.__r = [a, f(), y];\n`;
+      entries.push(name);
+    }
+  });
+  // Still blocks: after a postfix update and a line break, after `return`, `yield` or a name and a line break.
+  for (const [kind, clause] of Object.entries(imports)) {
+    const blocks = {
+      update: 'let n = 0, out = [];\nn++\n{ out.push(y) }\nglobalThis.__r = [n, out];\n',
+      'return-nl': 'function f() {\n  return\n  { y }\n}\nglobalThis.__r = [f(), y];\n',
+      'yield-nl': 'function* g() {\n  yield\n  { y }\n}\nglobalThis.__r = [[...g()], y];\n',
+      label: 'const out = [];\nif (y) { y: out.push(y) }\n{ y: { out.push(y) } }\nglobalThis.__r = out;\n',
+      'case-block': 'const out = [];\nswitch (1) { case 1: { out.push(y) } }\nglobalThis.__r = out;\n',
+    };
+    for (const [b, body] of Object.entries(blocks)) {
+      const name = `block-${b}-${kind}.mjs`;
+      files[name] = `${clause}\n${body}`;
+      entries.push(name);
+    }
+  }
+  // CommonJS code with a `{` after `||`: its own names stay as written.
+  files['own.cjs'] = 'const { x: y } = require("./dep.mjs");\nconst a = 0 || {y}, b = "y" in {y};\nglobalThis.__r = [a, b, y];\n';
+  entries.push('own.cjs');
+  writeFiles(tmp, files);
+  await assertSameAsNode(tmp, entries);
+}));

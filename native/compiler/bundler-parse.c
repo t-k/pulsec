@@ -1012,14 +1012,34 @@ b_id_tail:
           const bnd_tok_t *prev = &toks[count - 1U];
           if (prev->kind == BT_PUNCT && !(prev->len == 2U && src[prev->start] == '=' && src[prev->start + 1U] == '>')) {
             uint8_t pc = src[prev->start];
-            if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-') {
+            /* A `{` right after a postfix `++`/`--` is only valid on a new line (ASI): a block. */
+            const bool is_update = prev->len == 2U && (pc == '+' || pc == '-') && src[prev->start + 1U] == pc;
+            if (is_update) {
+              is_obj = false;
+            } else if (pc == '(' || pc == '[' || pc == ',' || pc == '=' || pc == '?' || pc == '!' || pc == '+' || pc == '-' ||
+                       /* binary operators (`||`, `&&`, `|`, `&`, `^`, `*`, `/`, `%`, `<`, `>`, `**`, `<<`, ...),
+                        * `~` and the spread `...`: an expression follows */
+                       pc == '|' || pc == '&' || pc == '^' || pc == '*' || pc == '/' || pc == '%' || pc == '<' || pc == '>' ||
+                       pc == '~' || pc == '.') {
               is_obj = true;
             } else if (pc == ':') {
               if (last_colon_ternary || (brace_sp > 0U && brace_obj[brace_sp - 1U] == 1U)) {
                 is_obj = true;
               }
             }
-          } else if (prev->kind == BT_IDENT && (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "default", 7U))) {
+          } else if (prev->kind == BT_IDENT && !(prev->flags & BTF_PROP_ACCESS) &&
+                     (b_tok_eq(src, prev, "default", 7U) || b_tok_eq(src, prev, "typeof", 6U) ||
+                      b_tok_eq(src, prev, "void", 4U) || b_tok_eq(src, prev, "delete", 6U) ||
+                      b_tok_eq(src, prev, "in", 2U) || b_tok_eq(src, prev, "instanceof", 10U) ||
+                      b_tok_eq(src, prev, "new", 3U) || b_tok_eq(src, prev, "case", 4U))) {
+            /* Operators and clauses that an expression follows */
+            is_obj = true;
+          } else if (prev->kind == BT_IDENT && !(prev->flags & BTF_PROP_ACCESS) && !had_nl &&
+                     (b_tok_eq(src, prev, "return", 6U) || b_tok_eq(src, prev, "throw", 5U) ||
+                      b_tok_eq(src, prev, "yield", 5U) || b_tok_eq(src, prev, "await", 5U) ||
+                      b_tok_eq(src, prev, "of", 2U))) {
+            /* The same on one line; a line break ends `return`/`yield` (ASI), and `await`, `yield` or `of`
+             * may also be a plain name that ends an expression statement before a block. */
             is_obj = true;
           } else if (prev->kind == BT_TEMPLATE && prev->len >= 2U && src[prev->start + prev->len - 1U] == '{' &&
                      src[prev->start + prev->len - 2U] == '$') {
