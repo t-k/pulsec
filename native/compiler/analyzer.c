@@ -180,9 +180,9 @@ static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
 /*
  * Fast 16-byte SIMD body scanner (requires 17 readable bytes at `p`):
  * Stops at single-byte structural/lexical sentinels:
- *   '(', ')', '[', ']', '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
+ *   '(', ')', '[', ']', '{', '}', '?', ':', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
  * AND 2-byte keyword bigrams:
- *   "im" (import), "fu"/"fo" (function/for), "as" (async), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
+ *   "im" (import), "fu"/"fo" (function/for), "as" (async), "cl" (class), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
  * Bigram matching avoids stopping on common letters like 'i','e','r','m' in normal identifiers.
  * Returns number of skippable bytes in [0..16].
  */
@@ -198,12 +198,12 @@ static const uint8_t an_struct_lo[16] = {
   /* 7: '\'' (0x27) */ 1U << 2,
   /* 8: '(' (0x28) */ 1U << 2,
   /* 9: ')' (0x29) */ 1U << 2,
-  /* 10: */           0,
+  /* 10: ':' */       1U << 3,
   /* 11: '[', '{' */ (1U << 5) | (1U << 7),
   /* 12: */           0,
   /* 13: ']', '}' */ (1U << 5) | (1U << 7),
   /* 14: */           0,
-  /* 15: '/' (0x2F) */ 1U << 2,
+  /* 15: '/', '?' */  (1U << 2) | (1U << 3),
 };
 
 static const uint8_t an_struct_lo_tsx[16] = {
@@ -217,12 +217,12 @@ static const uint8_t an_struct_lo_tsx[16] = {
   /* 7: '\'' (0x27) */ 1U << 2,
   /* 8: '(' (0x28) */ 1U << 2,
   /* 9: ')' (0x29) */ 1U << 2,
-  /* 10: */           0,
+  /* 10: ':' */       1U << 3,
   /* 11: '[', '{' */ (1U << 5) | (1U << 7),
   /* 12: '<' (0x3C) */ 1U << 3,
   /* 13: ']', '}' */ (1U << 5) | (1U << 7),
   /* 14: */           0,
-  /* 15: '/' (0x2F) */ 1U << 2,
+  /* 15: '/', '?' */  (1U << 2) | (1U << 3),
 };
 
 static const uint8_t an_hi_bits[16] = {
@@ -242,6 +242,7 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   uint8x16_t hits = vorrq_u8(vtstq_u8(lo, hi), vcgeq_u8(v0, vdupq_n_u8(0x80U)));
   hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('f')), vorrq_u8(vceqq_u8(v1, vdupq_n_u8('u')), vceqq_u8(v1, vdupq_n_u8('o')))));
   hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('a')), vceqq_u8(v1, vdupq_n_u8('s'))));
+  hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('c')), vceqq_u8(v1, vdupq_n_u8('l'))));
   /* Bigram "im" */
   hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('i')), vceqq_u8(v1, vdupq_n_u8('m'))));
   if (check_cjs) {
@@ -269,6 +270,9 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('"')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('`')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('/')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('?')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8(':')));
+  hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('c')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('l'))));
   if (is_tsx) {
     hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('<')));
   }
@@ -289,7 +293,7 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
     if (c >= 0x80U || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
       return i;
     }
-    if (is_tsx && c == '<') return i;
+    if ((is_tsx && c == '<') || c == '?' || c == ':' || (c == 'c' && n == 'l')) return i;
     if ((c == 'i' && n == 'm') || (c == 'f' && (n == 'u' || n == 'o')) || (c == 'a' && n == 's')) return i;
     if (check_cjs && ((c == 'r' && n == 'e') || (c == 'm' && n == 'o') || (c == 'e' && n == 'x'))) {
       return i;
@@ -3416,7 +3420,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   an_groups_t parens = {0};
   an_pending_head_t head = { TMT_AN_NONE, AN_GROUP };
   ctx.function_body = TMT_AN_NONE;
-  uint32_t prev_end = 0;
+  uint32_t prev_end = 0, expression_prefix_end = TMT_AN_NONE;
   bool consumed_token = true;
   while (ctx.pos < len && !ctx.buf->oom) {
     if (consumed_token) prev_end = ctx.pos;
@@ -3509,6 +3513,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.prev_tok = PREV_EXPR_END;
       } else {
         ctx.pos++;
+        expression_prefix_end = ctx.pos;
         ctx.prev_tok = PREV_OTHER;
       }
       continue;
@@ -3570,7 +3575,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.brace_depth++;
       if (ctx.brace_depth < 256U) {
         bool in_expr = (ctx.prev_tok == PREV_OTHER || ctx.prev_tok == PREV_KEYWORD_DIV);
-        if (ctx.pos == ctx.function_body) {
+        if (ctx.pos == ctx.function_body || (head.kind == AN_CLASS_BODY && ctx.pos == head.open)) {
           in_expr = true; /* `return function () {} / 2` */
         } else if (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) {
           in_expr = true; /* `class {`: a class without a name is an expression */
@@ -3759,6 +3764,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       }
       if (an_ternary_open_here(&ctx)) {
         ctx.ternary_depth--;
+        expression_prefix_end = ctx.pos;
         ctx.prev_tok = PREV_OTHER;
       } else if (was_label) {
         if (ctx.in_default_expr && an_at_statement_depth(&ctx)) an_end_init(&ctx); /* `label:` is no expression */
@@ -4115,7 +4121,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (!after_dot) {
         bool in_object = ctx.brace_depth > 0 && ctx.brace_depth < 256U &&
                          ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U);
-        an_note_head(&ctx, id_s, prev_end, in_object && prev_end && src[prev_end - 1U] == ':', &head);
+        bool after_key = in_object && prev_end && src[prev_end - 1U] == ':';
+        an_note_head(&ctx, id_s, prev_end, after_key || prev_end == expression_prefix_end, &head);
       }
       /* `of` is the keyword of `for (x of y)` only after the binding it iterates into: a name, `]` or
        * `}`. Anywhere else (after an operator, `(`, `,`, at the start of a statement) it is a name. */

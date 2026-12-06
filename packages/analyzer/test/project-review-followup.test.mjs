@@ -1181,3 +1181,10 @@ test('division after an operand in a pattern default preserves every exported bi
     await checkRound6Module(`export const {a=${expr},b}={}; globalThis.calls++; export const z=1;`);
   }
 });
+
+test('division after the same operands in a function and at module scope preserves later exports', async () => {
+  for (const expr of dividedOperands) {
+    await checkRound6Module(`export function q(){const n=${expr}} globalThis.calls++; export const z=1;`);
+    await checkRound6Module(`export const n=${expr}; globalThis.calls++; export const z=1;`);
+  }
+});
