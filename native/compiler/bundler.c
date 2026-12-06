@@ -5525,6 +5525,36 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
 
 /* Globals and helpers that generated code reads by name at the top level: no top-level binding of the bundle may
  * take one of these names. */
+/* Minify a chunk. The minifier fails only when out of memory or when the chunk is larger than it takes; either way
+ * the build fails with that cause (an unminified chunk is not what was asked for). On failure returns a message for
+ * the chunk `name` (or NULL when even that cannot be allocated) and leaves `*io` as it was. */
+static bool bnd_minify_chunk(tmt_min_buf_t *io, const tmt_minify_opts_t *mopts, tmt_min_map_t *map, const char *name,
+                             char **err) {
+  *err = NULL;
+  const char *cname = name ? name : "<chunk>";
+  if (io->len > (size_t)TMT_MIN_MAX_SOURCE_SIZE) {
+    size_t need = strlen(cname) + 128U;
+    char *msg = (char *)malloc(need);
+    if (msg) snprintf(msg, need, "Cannot minify chunk '%s': it is %zu bytes, more than the minifier takes (%u bytes)",
+                      cname, io->len, (unsigned)TMT_MIN_MAX_SOURCE_SIZE);
+    *err = msg;
+    return false;
+  }
+  tmt_min_buf_t min_out;
+  tmt_min_buf_init(&min_out);
+  if (tmt_minify_js_mapped(io->data, (uint32_t)io->len, mopts, &min_out, map) && !min_out.oom && !(map && map->oom)) {
+    tmt_min_buf_free(io);
+    *io = min_out;
+    return true;
+  }
+  tmt_min_buf_free(&min_out);
+  size_t need = strlen(cname) + 64U;
+  char *msg = (char *)malloc(need);
+  if (msg) snprintf(msg, need, "Out of memory minifying chunk '%s'", cname);
+  *err = msg;
+  return false;
+}
+
 static const char *const bnd_builtin_reserved[] = {
   "Object", "Symbol", "Promise", "Reflect", "Proxy", "globalThis", "SyntaxError", "TypeError",
   "__esmNS", "__esmR", "__commonJS", "__toESM"
@@ -10910,6 +10940,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     /* Cross-chunk + external static imports in exact DFS pre-order from chunk entry
      * (respecting exact source import order across both external and internal cross-chunk edges!). */
     bool link_oom = false;
+    char *link_err = NULL; /* the cause, when it is not out of memory */
     if (splitting && (cplan_count > 1U || hoist_split_ext)) {
       /* The ordered list comes from the same routine the order planner verified (bundler-split-order.h) */
       bnd_split_imp_list_t ord_list = { NULL, 0, 0 };
@@ -11102,17 +11133,15 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 if (opts->flags & TMT_BND_OPT_KEEP_NAMES) mflags |= TMT_MIN_KEEP_NAMES;
                 if (opts->flags & TMT_BND_OPT_KEEP_LEGAL) mflags |= TMT_MIN_KEEP_LEGAL;
                 tmt_minify_opts_t mopts = { mflags, opts->defines, opts->define_count };
-                tmt_min_buf_t hmin;
-                tmt_min_buf_init(&hmin);
-                if (tmt_minify_js_mapped(hbuf.data, (uint32_t)hbuf.len, &mopts, &hmin, want_sm ? &hmin_map : NULL)) {
-                  tmt_min_buf_free(&hbuf);
-                  hbuf = hmin;
+                if (bnd_minify_chunk(&hbuf, &mopts, want_sm ? &hmin_map : NULL, hname, &link_err)) {
                   h_did_min = true;
                 } else {
-                  tmt_min_buf_free(&hmin);
+                  tmt_min_map_free(&hmin_map);
+                  tmt_min_buf_free(&hbuf);
+                  link_oom = true;
                 }
               }
-              if (extra_chunk_count >= extra_chunk_cap) {
+              if (!link_oom && extra_chunk_count >= extra_chunk_cap) {
                 uint32_t nc = extra_chunk_cap ? extra_chunk_cap * 2U : 4U;
                 tmt_bnd_chunk_t *na = (tmt_bnd_chunk_t *)realloc(extra_chunks, (size_t)nc * sizeof(tmt_bnd_chunk_t));
                 if (!na) { tmt_min_map_free(&hmin_map); tmt_min_buf_free(&hbuf); link_oom = true; }
@@ -11483,7 +11512,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
         free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
         tmt_bnd_result_free(out);
-        out->error_message = bnd_strdup("Out of memory linking cross-chunk imports");
+        out->error_message = link_err ? link_err : bnd_strdup("Out of memory linking cross-chunk imports");
         return false;
       }
     }
@@ -13239,6 +13268,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     tmt_min_map_t min_map;
     tmt_min_map_init(&min_map);
     bool did_minify = false;
+    char *min_err = NULL; /* why minifying failed */
     if ((opts->flags & TMT_BND_OPT_MINIFY) || opts->define_count > 0) {
       uint32_t mflags = 0;
       if (opts->flags & TMT_BND_OPT_MINIFY) {
@@ -13251,14 +13281,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       }
       if (opts->format == TMT_BND_FMT_ESM) mflags |= TMT_MIN_MODULE;
       tmt_minify_opts_t mopts = { mflags, opts->defines, opts->define_count };
-      tmt_min_buf_t min_out;
-      tmt_min_buf_init(&min_out);
-      if (tmt_minify_js_mapped(buf.data, (uint32_t)buf.len, &mopts, &min_out, want_sm ? &min_map : NULL)) {
-        tmt_min_buf_free(&buf);
-        buf = min_out;
-        did_minify = true;
-      } else {
-        tmt_min_buf_free(&min_out);
+      if (!buf.oom) {
+        if (bnd_minify_chunk(&buf, &mopts, want_sm ? &min_map : NULL, ch->file_name, &min_err)) did_minify = true;
+        else buf.oom = true;
       }
     }
 
@@ -13273,7 +13298,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       for (uint32_t k = 0; k < cplan_count; k++) { free(cplans[k].mods); free(cplans[k].file_name); }
       free(cplans); free(mod_to_chunk); free(exec_order); free(entry_mods); ext_exp_cache_free(&ext_cache); graph_free(&g);
       tmt_bnd_result_free(out);
-      out->error_message = bnd_strdup("Out of memory assembling bundle output");
+      out->error_message = min_err ? min_err : bnd_strdup("Out of memory assembling bundle output");
       return false;
     }
 
