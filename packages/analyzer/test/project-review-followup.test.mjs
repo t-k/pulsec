@@ -1324,3 +1324,43 @@ test('every ECMAScript white space and line terminator separates tokens', async 
     assert.deepEqual(typeArgs.imports.map(i => [i.specifier, i.kind]), [['./t.js', 'type']], `U+${cp.toString(16)}`);
   }
 });
+
+// Cases found by the three-way verification (Node.js, main, this branch), checked against Node.js.
+test('an escaped member name ending an arrow body does not hide the call on the next line', async () => {
+  for (const member of ['super', '\\u{73}uper', '\\u0073uper', 'm']) {
+    for (const call of ['f()', '\\u0066()']) {
+      const source = `export default () => x0.${member}\n;${call}\n`;
+      let calls = 0;
+      globalThis.f = () => { calls++; };
+      globalThis.x0 = {};
+      try {
+        const namespace = await importSource(`${source}// ${member} ${call}`);
+        const result = analyzeModule(source, { file: 'e.mjs' });
+        assert.deepEqual(exportNames(result), Object.keys(namespace), source);
+        assert.equal(calls, 1, source);
+        assert.equal(result.sideEffectStatus, 'effectful', source);
+      } finally {
+        delete globalThis.f;
+        delete globalThis.x0;
+      }
+    }
+  }
+});
+
+test('a regular expression after Unicode white space in a destructuring default keeps the exports after it', async () => {
+  for (const cp of [0x20, 0x09, 0xa0, 0x1680, 0x205f, 0x3000, 0xfeff, 0x2028]) {
+    const ws = String.fromCodePoint(cp);
+    const source = `export const [a=()=>{if(1)${ws}/}/.test(0);}, b=f()]=[];\n`;
+    let calls = 0;
+    globalThis.f = () => { calls++; };
+    try {
+      const namespace = await importSource(`${source}// ${cp}`);
+      const result = analyzeModule(source, { file: 'e.mjs' });
+      assert.deepEqual(exportNames(result), Object.keys(namespace), `U+${cp.toString(16)}`);
+      assert.equal(calls, 1);
+      assert.equal(result.sideEffectStatus, 'effectful', `U+${cp.toString(16)}`);
+    } finally {
+      delete globalThis.f;
+    }
+  }
+});
