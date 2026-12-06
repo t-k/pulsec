@@ -2070,4 +2070,52 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.deepEqual((await import(path.join(out, 'entry16.js'))).result, [2, 3, 2], `sol36-m2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 37th M1: gopd patched before require() and restored inside dep.cjs (or after require() in finally) keeps real x.
+  writeFiles(tmp, {
+    'dep17.cjs': 'exports.x = 1;\nglobalThis.restoreDescriptor();\n',
+    'pre17.cjs': 'const original = Object.getOwnPropertyDescriptor;\nglobalThis.restoreDescriptor = () => { Object.getOwnPropertyDescriptor = original; };\nObject.getOwnPropertyDescriptor = (obj, key) => (key === "x" ? undefined : original(obj, key));\nrequire("./dep17.cjs");\n',
+    'entry17.mjs': 'import "./pre17.cjs";\nimport * as ns from "./dep17.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+    'dep17b.cjs': 'exports.x = 1;\n',
+    'pre17b.cjs': 'const original = Object.getOwnPropertyDescriptor;\nObject.getOwnPropertyDescriptor = (obj, key) => (key === "x" ? undefined : original(obj, key));\ntry { require("./dep17b.cjs"); } finally { Object.getOwnPropertyDescriptor = original; }\n',
+    'entry17b.mjs': 'import "./pre17b.cjs";\nimport * as ns from "./dep17b.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol37-m1a-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry17.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry17.js'))).result, [['default', 'x'], 1], `sol37-m1a splitting=${splitting} minify=${minify}`);
+      delete globalThis.restoreDescriptor;
+
+      const outB = path.join(tmp, `sol37-m1b-${splitting}-${minify}`);
+      fs.mkdirSync(outB, { recursive: true });
+      fs.writeFileSync(path.join(outB, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry17b.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(outB, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(outB, 'entry17b.js'))).result, [['default', 'x'], 1], `sol37-m1b splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Sol 37th M2: temporarily throwing Object.create during require() does not break CJS load.
+  writeFiles(tmp, {
+    'dep18.cjs': 'exports.x = 1;\n',
+    'pre18.cjs': 'const original = Object.create;\nObject.create = () => { throw new Error("temporary"); };\ntry { require("./dep18.cjs"); } finally { Object.create = original; }\n',
+    'entry18.mjs': 'import "./pre18.cjs";\nimport * as ns from "./dep18.cjs";\nexport const result = [Object.keys(ns).sort(), ns.x];\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out = path.join(tmp, `sol37-m2-${splitting}-${minify}`);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry18.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+      }
+      assert.deepEqual((await import(path.join(out, 'entry18.js'))).result, [['default', 'x'], 1], `sol37-m2 splitting=${splitting} minify=${minify}`);
+    }
+  }
 }));
