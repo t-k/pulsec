@@ -722,6 +722,34 @@ test('a namespace re-export holds the default export and what the module re-expo
       consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
     externalNsShadowsStarInternalDecl: { files: { 'a.ts': 'export const X = 2;\n', 'relay.ts': 'export * as X from "lib";\nexport * from "./a";\n', 'index.ts': 'export * from "./relay";\n' },
       consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\n' },
+    // 15th Sol review M1 (6 combinations: named/default/ns x both star orders) + Carbon-identified latent regressions A/B + negative guards.
+    extValueStarThenTypeStarNamedImport: { files: { 'relay.ts': 'import { X } from "lib";\nexport { X };\n', 'index.ts': 'export * from "facade";\nexport type * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    typeStarNamedImportThenExtValueStar: { files: { 'relay.ts': 'import { X } from "lib";\nexport { X };\n', 'index.ts': 'export type * from "./relay";\nexport * from "facade";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    extValueStarThenTypeStarDefaultImport: { files: { 'relay.ts': 'import X from "lib";\nexport { X };\n', 'index.ts': 'export * from "facade";\nexport type * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export default class X { x: 1 } }\ndeclare module "facade" { export { default as X } from "lib"; }\n' },
+    typeStarDefaultImportThenExtValueStar: { files: { 'relay.ts': 'import X from "lib";\nexport { X };\n', 'index.ts': 'export type * from "./relay";\nexport * from "facade";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export default class X { x: 1 } }\ndeclare module "facade" { export { default as X } from "lib"; }\n' },
+    extValueStarThenTypeStarNsImport: { files: { 'relay.ts': 'import * as X from "lib";\nexport { X };\n', 'index.ts': 'export * from "facade";\nexport type * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
+    typeStarNsImportThenExtValueStar: { files: { 'relay.ts': 'import * as X from "lib";\nexport { X };\n', 'index.ts': 'export type * from "./relay";\nexport * from "facade";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
+    // Latent regression A: `import type` + local export under value star alongside external value star.
+    extValueStarWithImportTypeLocalExport: { files: { 'relay.ts': 'import type { X } from "lib";\nexport { X };\n', 'index.ts': 'export * from "facade";\nexport * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // Latent regression B: two-hop local export via internal import under `export type *` alongside external value star.
+    extValueStarWithTwoHopLocalExport: { files: { 'a.ts': 'export { X } from "lib";\n', 'relay.ts': 'import { X } from "./a";\nexport { X };\n', 'index.ts': 'export * from "facade";\nexport type * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // Negative guard 1: without an unshadowed external value star, `export type *` keeps X as type-only.
+    typeStarLocalExportWithoutExtValueStar: { files: { 'relay.ts': 'import { X } from "lib";\nexport { X };\n', 'index.ts': 'export type * from "facade";\nexport type * from "./relay";\n' },
+      consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n' },
+    // Negative guard 2: submodule shadows its own external value star with explicit type-only local export.
+    submoduleShadowsOwnExtValueStar: { files: { 'b.ts': 'export * from "facade";\nimport * as X from "lib";\nexport type { X };\n', 'index.ts': 'export * from "./b";\n' },
+      consumer: 'import { X } from "./bundle"; type Check = typeof X;\n// @ts-expect-error\nconst x: 1 = X.x;', ambient: 'declare module "lib" { export const x: 1; }\ndeclare module "facade" { export * as X from "lib"; }\n' },
+    // Negative guard 3: unrelated external value star + mixed localExport and direct external re-export preserves type X.
+    unrelatedExtValueStarKeepsDirectExtTypeReExport: { files: { 'a.ts': 'import { X } from "lib";\nexport { X };\n', 'b.ts': 'export { X } from "lib";\n', 'sub.ts': 'export * from "./a";\nexport * from "./b";\n', 'index.ts': 'export * from "other";\nexport type * from "./sub";\n' },
+      consumer: 'import type { X } from "./bundle"; declare const x: X; const v: 1 = x.x;', ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n' },
     noBreakSpaceAfterFrom: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
     noBreakSpaceAfterLineComment: { files: { 'a.ts': 'export const x = 1;\n', 'index.ts': 'export * as ns from // note\u2028\u00A0"./a";' }, consumer: 'import { ns } from "./bundle"; const x: 1 = ns.x;' },
   });

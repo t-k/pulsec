@@ -1465,6 +1465,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   };
   // An explicit `export type { X }` / `import type`: the name is a type for good (`viaTypeStar` is dropped).
   const withType = (r, isType) => (r && isType && (!r.typeOnly || r.viaTypeStar) ? { ...r, typeOnly: true, viaTypeStar: false } : r);
+  const viaLocal = (r) => (r && r.ext && !r.viaLocalExport ? { ...r, viaLocalExport: true } : r);
   // `undefined` when the module does not name `name` itself; `null` when it does and nothing stands behind it.
   const explicitIn = (f, name, path) => {
     const mod = modules.get(f);
@@ -1486,15 +1487,16 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           return {
             ext: { kind: imp.kind, spec: imp.spec, imported: item.imported, viaImport: true },
             typeOnly: !!(imp.isType || item.isType || le.isType),
+            viaLocalExport: true,
           };
         }
       }
       for (const imp of mod.internalImports) {
         if (imp.kind === 'named') {
           const it = imp.items.find(i => i.local === le.local);
-          if (it) return withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType);
+          if (it) return viaLocal(withType(resolveMember(imp.target, it.imported, path), le.isType || imp.isType || it.isType));
         } else if (imp.kind === 'default' && imp.local === le.local) {
-          return withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType);
+          return viaLocal(withType(resolveMember(imp.target, 'default', path), le.isType || imp.isType));
         } else if (imp.kind === 'ns' && imp.local === le.local) {
           // `import * as n from "./b"; export { n as b };`
           return { internal: importedNamespaceName(imp.target, imp.local, imp.isType), typeOnly: !!(le.isType || imp.isType) };
@@ -1537,9 +1539,14 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           // The first star that brings the name decides, as in TypeScript. A later star changes only how the
           // same binding is seen: a value where `export type *` alone hid it. A name that its own module
           // exports as a type (`export type { X }`) stays a type.
-          if (!result) result = hit;
-          else if (result.viaTypeStar && result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) result = hit;
-          if (!result.typeOnly) break;
+          if (!result) {
+            result = hit;
+          } else if (result.viaTypeStar && result.typeOnly && !hit.typeOnly && memberIdentity(result) === memberIdentity(hit)) {
+            result = !result.viaLocalExport && hit.viaLocalExport ? { ...hit, viaLocalExport: false } : hit;
+          } else if (result.viaLocalExport && hit.ext && !hit.viaLocalExport) {
+            result = { ...result, viaLocalExport: false };
+          }
+          if (!result.typeOnly && !result.viaLocalExport) break;
         }
       }
     }
@@ -1812,12 +1819,34 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // Materialize merged external re-export statements deterministically.
   // The entry follows the rule of every other module: what a module names itself comes before its stars, and a
   // value before a type. What the passes above collected is corrected by it, name by name.
+  const namesExplicitly = (mod, name) => (
+    name === 'default' ||
+    mod.decls.some(d => d.exported && !d.isDefault && d.name === name) ||
+    mod.localExports.some(le => le.exported === name) ||
+    mod.externalReExports.some(ext => (ext.kind === 'named' && ext.items.some(i => i.exported === name)) || (ext.kind === 'ns' && ext.alias === name)) ||
+    mod.reExports.some(re => (re.kind === 'named' && re.items.some(i => i.exported === name)) || (re.kind === 'ns' && re.alias === name))
+  );
+  const hasUnshadowedExtValueStar = (f, name, seen = new Set()) => {
+    if (seen.has(f)) return false;
+    seen.add(f);
+    const mod = modules.get(f);
+    if (!mod || namesExplicitly(mod, name)) return false;
+    if (mod.externalReExports.some(ext => ext.kind === 'star' && !ext.isType)) return true;
+    for (const re of mod.reExports) {
+      if (re.kind === 'star' && !re.isType && hasUnshadowedExtValueStar(re.target, name, seen)) return true;
+    }
+    return false;
+  };
   for (const name of memberNames(entry)) {
     if (name === 'default') continue;
     const r = resolveMember(entry, name, new Set());
     if (!r) continue;
     if (r.internal !== undefined) {
       entryPublicExports.set(name, { globalName: r.internal, typeOnly: r.typeOnly });
+      for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
+      for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
+    } else if (r.typeOnly && r.viaLocalExport && hasUnshadowedExtValueStar(entry, name)) {
+      entryPublicExports.delete(name);
       for (const [k, rec] of extNamedReExports) if (rec.exported === name) extNamedReExports.delete(k);
       for (const [k, rec] of extNsReExports) if (rec.alias === name) extNsReExports.delete(k);
     } else if (r.ext.kind === 'named' || r.ext.kind === 'default') {
