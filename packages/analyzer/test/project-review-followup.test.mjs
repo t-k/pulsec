@@ -1256,3 +1256,45 @@ test('imports named with Unicode escapes report decoded names', () => {
   const [imp] = analyzeModule(`import { ${B}u0061 as ${B}u0062, "${B}u0063" as d } from './dep.mjs';`, { file: 'e.mjs' }).imports;
   assert.deepEqual(imp.bindings.map(b => [b.imported, b.local]), [['a', 'b'], ['c', 'd']]);
 });
+
+test('identifiers spelled with Unicode escapes are read whole in every scan', async () => {
+  const { default: ts } = await import('typescript');
+  const B = '\\';
+  const f = `${B}u0066`, x0 = `${B}u00780`, a = `${B}u0061`, braced = `${B}u{66}`;
+  const cases = [
+    // A type annotation, type arguments, a template literal type and an enum, in TypeScript.
+    ['e.ts', `let x: ${a} = 1 as any; export const y = 2;`, false],
+    ['e.ts', `declare const x0: any; export const a = ${x0}<${x0}>(0), b = 1;`],
+    ['e.ts', `declare const x0: any; export const a = ${x0}<\`\${${x0}}\`>(0), b = 1;`],
+    ['e.ts', `declare const x0: any; export const a = ${x0}<${x0}.${a}>(0), b = 1;`],
+    ['e.ts', `enum E { A = 1, B = ${f}() } export const y = 2;`],
+    ['e.ts', `export type ${a} = number; export const y = ${f}();`],
+    // A statement that starts with an escaped name, and names around keywords and regular expressions.
+    ['e.mjs', `"s"\n${f}(); export const w = 1;`],
+    ['e.mjs', `export const w = 1;\n${braced}()`],
+    ['e.mjs', `export default () => x0.function\n${f}()`],
+    ['e.mjs', `export const r = ${braced} / 2 / ${f}();`],
+    ['e.mjs', `var ${B}u{61}return = 4; export const r = ${B}u{61}return / 2 / ${f}();`],
+    ['e.mjs', `import ${a} from 'data:text/javascript,export default 1'; export const r = ${a};`, false],
+  ];
+  for (const [index, [file, source, effect]] of cases.entries()) {
+    const js = file.endsWith('.ts')
+      ? ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+      : source;
+    let calls = 0;
+    globalThis.f = () => { calls++; return 1; };
+    globalThis.x0 = () => { calls++; return 1; };
+    try {
+      // A distinct URL for every case: two cases can transpile to the same JavaScript.
+      const namespace = await importSource(`${js}\n// ${index}`);
+      const result = analyzeModule(source, { file });
+      assert.deepEqual(exportNames(result).filter(name => !result.exports.find(e => e.name === name).isType), Object.keys(namespace), source);
+      if (effect === false) continue;
+      assert.ok(calls > 0, source);
+      assert.equal(result.sideEffectStatus, 'effectful', source);
+    } finally {
+      delete globalThis.f;
+      delete globalThis.x0;
+    }
+  }
+});

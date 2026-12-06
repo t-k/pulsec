@@ -173,10 +173,6 @@ static inline uint32_t an_ident_escape_len(const uint8_t *src, uint32_t pos, uin
   return 6U;
 }
 
-static inline bool an_is_id_start(uint8_t c) {
-  return (tmt_id_lut[c] & 1U) != 0 || c >= 0x80U;
-}
-
 static inline bool an_is_id_cont(uint8_t c) {
   return (tmt_id_lut[c] & 2U) != 0 || c >= 0x80U;
 }
@@ -199,9 +195,39 @@ static inline uint32_t an_skip_ws_back(const uint8_t *src, uint32_t p) {
   return p;
 }
 
+/* True when a braced escape (`\u{61}`) ends just before `p`. A `\u0061` escape ends in a hex digit,
+ * which reads as an identifier byte anyway. */
+static inline bool an_braced_escape_before(const uint8_t *src, uint32_t p) {
+  if (p < 5U || src[p - 1U] != '}') return false;
+  uint32_t q = p - 1U;
+  while (q > 3U && an_hex_digit(src[q - 1U]) < 16U) q--;
+  return q < p - 1U && src[q - 1U] == '{' && src[q - 2U] == 'u' && src[q - 3U] == '\\';
+}
+
 /* True when the byte before `p` belongs to an identifier: not the last byte of Unicode white space. */
 static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
-  return p > 0 && an_is_id_cont(src[p - 1U]) && an_ws_len_back(src, p) == 0;
+  return p > 0 && ((an_is_id_cont(src[p - 1U]) && an_ws_len_back(src, p) == 0) || an_braced_escape_before(src, p));
+}
+
+/* An identifier starts at src[pos]: an ID_Start character or a Unicode escape. Every scan that reads
+ * identifiers goes through these, so `\u0061` is never cut into `\` and `u0061`. */
+static inline bool an_at_id_start(const uint8_t *src, uint32_t pos, uint32_t len) {
+  return an_is_id_start_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0;
+}
+
+/* An identifier continues at src[pos]: an ID_Continue character or a Unicode escape. */
+static inline bool an_at_id_part(const uint8_t *src, uint32_t pos, uint32_t len) {
+  return an_is_id_cont_at(src, pos, len) || an_ident_escape_len(src, pos, len) > 0;
+}
+
+/* Offset after the identifier characters and escapes from `p`, at most `limit`. */
+static inline uint32_t an_skip_id_parts(const uint8_t *src, uint32_t p, uint32_t limit, uint32_t len) {
+  while (p < limit) {
+    uint32_t n = an_is_id_cont_at(src, p, len) ? 1U : an_ident_escape_len(src, p, len);
+    if (n == 0 || p + n > limit) break;
+    p += n;
+  }
+  return p;
 }
 
 /*
@@ -575,9 +601,8 @@ static inline bool an_in_evaluated_init(const an_ctx_t *c) {
 static inline bool an_match_kw(const an_ctx_t *c, uint32_t pos, const char *kw, uint32_t kw_len) {
   if (pos > c->len || kw_len > c->len - pos) return false;
   if (memcmp(c->src + pos, kw, kw_len) != 0) return false;
-  if (pos + kw_len < c->len && an_is_id_cont_at(c->src, pos + kw_len, c->len)) return false;
   /* `const\u0061` is the identifier `consta`, not the keyword. */
-  if (an_ident_escape_len(c->src, pos + kw_len, c->len) > 0) return false;
+  if (pos + kw_len < c->len && an_at_id_part(c->src, pos + kw_len, c->len)) return false;
   return true;
 }
 
@@ -1183,9 +1208,9 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
         if (s[p] == '$' && p + 1U < limit && s[p + 1U] == '{') {
           p += 2U;
           while (p < limit && s[p] != '}') {
-            if (an_is_ws(s[p]) || s[p] == '.' || an_is_id_cont_at(s, p, c->len)) {
+            if (an_is_ws(s[p]) || s[p] == '.' || an_at_id_part(s, p, c->len)) {
               if (s[p] == '.') *member = true;
-              p++;
+              p = an_is_ws(s[p]) || s[p] == '.' ? p + 1U : an_skip_id_parts(s, p, limit, c->len);
             } else {
               goto stop;
             }
@@ -1202,10 +1227,9 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
       inner_close = false;
       continue;
     }
-    if (an_is_id_start_at(s, p, c->len)) {
+    if (an_at_id_start(s, p, c->len)) {
       uint32_t id_s = p;
-      p++;
-      while (p < limit && an_is_id_cont_at(s, p, c->len)) p++;
+      p = an_skip_id_parts(s, p, limit, c->len);
       uint32_t id_len = p - id_s;
       if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0 && strict) ||
           (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
@@ -1326,7 +1350,7 @@ static uint32_t an_match_type_angle(an_ctx_t *c, uint32_t start, bool strict, bo
         while (q < limit && an_is_ws(s[q])) q++;
         if (b == '-' && q == p + 1U && q < limit && s[q] >= '0' && s[q] <= '9') break;
         if (q < limit && (s[q] == '?' || (q + 8U <= limit && memcmp(s + q, "readonly", 8U) == 0 &&
-                                          !(q + 8U < limit && an_is_id_cont_at(s, q + 8U, c->len))))) {
+                                          !(q + 8U < limit && an_at_id_part(s, q + 8U, c->len))))) {
           if (strict) *js_unsafe = true;
           break;
         }
@@ -1419,7 +1443,7 @@ static bool an_can_follow_type_args(an_ctx_t *c, uint32_t type_end, bool body_ma
    * comparison in JavaScript (`a < b >` + line break + operand). The caller keeps the JavaScript
    * reading, in which nothing is skipped, and gives up on telling whether the module has effects. */
   *ends_line = an_span_has_line_break(s, type_end, q) && !an_continues_expression(c, q) &&
-               an_is_id_start_at(s, q, c->len);
+               an_at_id_start(s, q, c->len);
   return *ends_line;
 }
 
@@ -1434,7 +1458,7 @@ static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
   c->pos = p;
   an_skip_ws_and_comments(c);
   uint32_t name_s = 0, name_e = 0;
-  if (c->pos < len && an_is_id_start_at(s, c->pos, len)) {
+  if (c->pos < len && an_at_id_start(s, c->pos, len)) {
     an_scan_ident(c, &name_s, &name_e);
     an_skip_ws_and_comments(c);
   }
@@ -1465,10 +1489,9 @@ static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
       q++;
       while (q < len && (an_is_id_cont_at(s, q, len) || s[q] == '.')) q++;
       operand = true;
-    } else if (an_is_id_start_at(s, q, len)) {
+    } else if (an_at_id_start(s, q, len)) {
       uint32_t id_s = q;
-      q++;
-      while (q < len && an_is_id_cont_at(s, q, len)) q++;
+      q = an_skip_id_parts(s, q, len, len);
       uint32_t id_len = q - id_s;
       if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0) ||
           (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
@@ -1477,9 +1500,8 @@ static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
       }
       /* `Name.Member` with the enum's own name reads a member defined above: no getter can run. */
       if (name_e > name_s && id_len == name_e - name_s && memcmp(s + id_s, s + name_s, id_len) == 0 &&
-          q < len && s[q] == '.' && q + 1U < len && an_is_id_start_at(s, q + 1U, len)) {
-        q += 2U;
-        while (q < len && an_is_id_cont_at(s, q, len)) q++;
+          q < len && s[q] == '.' && q + 1U < len && an_at_id_start(s, q + 1U, len)) {
+        q = an_skip_id_parts(s, q + 1U, len, len);
       }
       operand = true;
     } else if (b == '(') {
@@ -1530,10 +1552,9 @@ static void an_record_type_imports(an_ctx_t *c, uint32_t start, uint32_t end) {
       if (s[p + 1U] == '/') an_skip_line_comment(c);
       else an_skip_block_comment(c);
       p = c->pos;
-    } else if (an_is_id_start_at(s, p, c->len)) {
+    } else if (an_at_id_start(s, p, c->len)) {
       uint32_t id_s = p;
-      p++;
-      while (p < end && an_is_id_cont_at(s, p, c->len)) p++;
+      p = an_skip_id_parts(s, p, end, c->len);
       if (p - id_s != 6U || memcmp(s + id_s, "import", 6U) != 0) continue;
       c->pos = p;
       an_skip_ws_and_comments(c);
@@ -1875,7 +1896,7 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
     uint32_t save = c->pos;
     c->pos += 6U;
     an_skip_ws_and_comments(c);
-    if (c->pos < c->len && an_is_id_start(c->src[c->pos]) && !an_match_kw(c, c->pos, "from", 4U)) {
+    if (c->pos < c->len && an_at_id_start(c->src, c->pos, c->len) && !an_match_kw(c, c->pos, "from", 4U)) {
       imp_flags |= TMT_AN_FLAG_SOURCE;
     } else {
       c->pos = save;
@@ -1883,7 +1904,7 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
   }
 
   /* Default binding or TS `import x = require('...')` / `import x = A.B` */
-  if (c->pos < c->len && an_is_id_start(c->src[c->pos])) {
+  if (c->pos < c->len && an_at_id_start(c->src, c->pos, c->len)) {
     uint32_t id_s = 0, id_e = 0;
     an_scan_ident(c, &id_s, &id_e);
     an_skip_ws_and_comments(c);
@@ -2280,7 +2301,7 @@ static void an_skip_pattern_expr(an_ctx_t *c, uint8_t stop1, uint8_t stop2, uint
     } else if (b >= '0' && b <= '9') {
       while (c->pos < c->len && (an_is_id_cont_at(c->src, c->pos, c->len) || c->src[c->pos] == '.')) c->pos++;
       operand = true;
-    } else if (an_is_id_start_at(c->src, c->pos, c->len)) {
+    } else if (an_at_id_start(c->src, c->pos, c->len)) {
       uint32_t is = 0, ie = 0;
       if (!an_scan_ident(c, &is, &ie)) {
         c->pos++;
@@ -2430,7 +2451,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_skip_ws_and_comments(c);
     if (c->pos < c->len && (c->src[c->pos] == '{' || c->src[c->pos] == '*')) {
       exp_flags |= TMT_AN_FLAG_TYPE_ONLY;
-    } else if (c->pos < c->len && an_is_id_start_at(c->src, c->pos, c->len)) {
+    } else if (c->pos < c->len && an_at_id_start(c->src, c->pos, c->len)) {
       /* `export type Foo = ...` */
       uint32_t name_s = 0, name_e = 0;
       an_scan_ident(c, &name_s, &name_e);
@@ -3263,7 +3284,7 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
     while (q > 0 && (ctx->src[q - 1U] == ' ' || ctx->src[q - 1U] == '\t')) q--;
     ctx->prev_tok = (q > 0 && (an_id_byte_before(ctx->src, q) || ctx->src[q - 1U] == ')' || ctx->src[q - 1U] == ']'))
                       ? PREV_EXPR_END : PREV_OTHER;
-  } else if (an_is_id_cont(last)) {
+  } else if (an_is_id_cont(last) || an_braced_escape_before(ctx->src, p)) {
     /* Look back across the identifier to detect keywords like `throw`, `return`, `yield`, `await`. */
     uint32_t id_end = p;
     uint32_t id_start = p;
@@ -3272,8 +3293,14 @@ static inline void an_update_prev_from_span(an_ctx_t *ctx, uint32_t start, uint3
       if (b < 0x80U ? (tmt_id_lut[b] & 2U) == 0 : an_ws_len_back(ctx->src, id_start) != 0) break;
       id_start--;
     }
+    /* An identifier with an escape in it is never a keyword. */
+    bool escaped = an_braced_escape_before(ctx->src, id_start) ||
+                   (id_start > 0 && ctx->src[id_start - 1U] == '\\' && ctx->src[id_start] == 'u') ||
+                   last == '}';
     uint32_t id_len = id_end - id_start;
-    if (id_len <= 10U) {
+    if (escaped) {
+      ctx->prev_tok = PREV_EXPR_END;
+    } else if (id_len <= 10U) {
       /* Check if preceded by '.' (member access like `obj.return` is PREV_EXPR_END, not keyword). */
       uint32_t q = id_start;
       q = an_skip_ws_back(ctx->src, q);
@@ -3517,7 +3544,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.pos > run_start) {
         /* A keyword prefix or the end of a SIMD run may fall inside a longer identifier.
          * Classify the whole word (e.g. class or somefunction) before reading the next token. */
-        if (ctx.pos < len && an_id_byte_before(src, ctx.pos) && an_is_id_start_at(src, ctx.pos, len)) {
+        if (ctx.pos < len && an_id_byte_before(src, ctx.pos) && an_at_id_start(src, ctx.pos, len)) {
           an_scan_ident(&ctx, NULL, NULL);
         }
         uint32_t end = an_skip_ws_back(src, ctx.pos);
@@ -4092,7 +4119,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     /* Keywords & identifiers */
-    if (an_is_id_start_at(src, ctx.pos, len)) {
+    if (an_at_id_start(src, ctx.pos, len)) {
       uint32_t id_start = ctx.pos;
       /* Fast dispatch on first byte for target keywords */
       if (ctx.prev_tok != PREV_DOT && ctx.prev_tok != PREV_DECL_KW) {
@@ -4279,7 +4306,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
          * statement has after a name. */
         uint32_t same_line = ctx.pos;
         while (same_line < len && (src[same_line] == ' ' || src[same_line] == '\t')) same_line++;
-        bool name_follows = same_line > ctx.pos && an_is_id_start_at(src, same_line, len) &&
+        bool name_follows = same_line > ctx.pos && an_at_id_start(src, same_line, len) &&
                             !an_match_kw(&ctx, same_line, "in", 2U) && !an_match_kw(&ctx, same_line, "instanceof", 10U);
         bool is_type_decl = name_follows &&
           ((id_len == 4U && memcmp(src + id_s, "type", 4U) == 0) ||
@@ -4401,7 +4428,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         continue;
       }
       bool in_jsx_children = (ctx.jsx_depth > an_current_jsx_base(&ctx));
-      if ((in_jsx_children || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_is_id_start_at(src, ctx.pos + 1U, len))) {
+      if ((in_jsx_children || ctx.prev_tok != PREV_EXPR_END) && (nb == '>' || an_at_id_start(src, ctx.pos + 1U, len))) {
         bool is_ts_generic = false;
         if (!in_jsx_children && nb != '>') {
           uint32_t save_p = ctx.pos;
