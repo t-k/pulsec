@@ -1865,4 +1865,59 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       assert.equal((await import(path.join(out, 'entry5.js'))).result, 42, `sol31-m2 splitting=${splitting} minify=${minify}`);
     }
   }
+
+  // Sol 32nd M1: first-read throwing getter propagates its error (and repeated throwing getter throws boom:1).
+  writeFiles(tmp, {
+    'dep6.cjs': 'let reads = 0;\nexports.x = 0;\nObject.defineProperty(exports, "x", { get() { if (++reads === 1) throw new Error("first x read"); return 42; } });\n',
+    'entry6.mjs': 'import { x } from "./dep6.cjs";\nexport const result = x;\n',
+    'dep7.cjs': 'let reads = 0;\nexports.x = 0;\nObject.defineProperty(exports, "x", { get() { throw new Error("boom:" + ++reads); } });\n',
+    'entry7.mjs': 'import { x } from "./dep7.cjs";\nexport const result = x;\n',
+  });
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const out6 = path.join(tmp, `sol32-m1a-${splitting}-${minify}`);
+      fs.mkdirSync(out6, { recursive: true });
+      fs.writeFileSync(path.join(out6, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry6.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out6, chunk.fileName), chunk.code);
+      }
+      await assert.rejects(import(path.join(out6, 'entry6.js')), /first x read/, `sol32-m1a splitting=${splitting} minify=${minify}`);
+
+      const out7 = path.join(tmp, `sol32-m1b-${splitting}-${minify}`);
+      fs.mkdirSync(out7, { recursive: true });
+      fs.writeFileSync(path.join(out7, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry7.mjs')], format: 'esm', splitting, minify }).chunks) {
+        fs.writeFileSync(path.join(out7, chunk.fileName), chunk.code);
+      }
+      await assert.rejects(import(path.join(out7, 'entry7.js')), /boom:1/, `sol32-m1b splitting=${splitting} minify=${minify}`);
+    }
+  }
+
+  // Sol 32nd M2: wrapped Object.getOwnPropertyDescriptor counting key === "exports" stays 0.
+  writeFiles(tmp, {
+    'boot-count.mjs': 'const original = Object.getOwnPropertyDescriptor;\nglobalThis.exportsDescriptorReads = 0;\nObject.getOwnPropertyDescriptor = (obj, key) => { if (key === "exports") globalThis.exportsDescriptorReads++; return original(obj, key); };\n',
+    'dep8.cjs': 'module.exports = {};\nmodule.exports.x = 42;\n',
+    'entry8.mjs': 'import "./boot-count.mjs";\nimport { x } from "./dep8.cjs";\nexport const result = [x, globalThis.exportsDescriptorReads];\n',
+  });
+  try {
+    for (const splitting of [false, true]) {
+      for (const minify of [false, true]) {
+        const out = path.join(tmp, `sol32-m2-${splitting}-${minify}`);
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
+        for (const chunk of bundle({ entries: [path.join(tmp, 'entry8.mjs')], format: 'esm', splitting, minify }).chunks) {
+          fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
+        }
+        try {
+          assert.deepEqual((await import(path.join(out, 'entry8.js'))).result, [42, 0], `sol32-m2 splitting=${splitting} minify=${minify}`);
+        } finally {
+          Object.getOwnPropertyDescriptor = origGopd;
+          delete globalThis.exportsDescriptorReads;
+        }
+      }
+    }
+  } finally {
+    Object.getOwnPropertyDescriptor = origGopd;
+    delete globalThis.exportsDescriptorReads;
+  }
 }));
