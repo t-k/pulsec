@@ -180,7 +180,7 @@ static inline bool an_id_byte_before(const uint8_t *src, uint32_t p) {
 /*
  * Fast 16-byte SIMD body scanner (requires 17 readable bytes at `p`):
  * Stops at single-byte structural/lexical sentinels:
- *   '(', ')', '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
+ *   '(', ')', '[', ']', '{', '}', '\'', '"', '`', '/', (optional '<' in TSX), or any byte >= 0x80
  * AND 2-byte keyword bigrams:
  *   "im" (import), "fu"/"fo" (function/for), "as" (async), and when check_cjs: "re" (require), "mo" (module), "ex" (exports).
  * Bigram matching avoids stopping on common letters like 'i','e','r','m' in normal identifiers.
@@ -199,9 +199,9 @@ static const uint8_t an_struct_lo[16] = {
   /* 8: '(' (0x28) */ 1U << 2,
   /* 9: ')' (0x29) */ 1U << 2,
   /* 10: */           0,
-  /* 11: '{' (0x7B) */ 1U << 7,
+  /* 11: '[', '{' */ (1U << 5) | (1U << 7),
   /* 12: */           0,
-  /* 13: '}' (0x7D) */ 1U << 7,
+  /* 13: ']', '}' */ (1U << 5) | (1U << 7),
   /* 14: */           0,
   /* 15: '/' (0x2F) */ 1U << 2,
 };
@@ -218,9 +218,9 @@ static const uint8_t an_struct_lo_tsx[16] = {
   /* 8: '(' (0x28) */ 1U << 2,
   /* 9: ')' (0x29) */ 1U << 2,
   /* 10: */           0,
-  /* 11: '{' (0x7B) */ 1U << 7,
+  /* 11: '[', '{' */ (1U << 5) | (1U << 7),
   /* 12: '<' (0x3C) */ 1U << 3,
-  /* 13: '}' (0x7D) */ 1U << 7,
+  /* 13: ']', '}' */ (1U << 5) | (1U << 7),
   /* 14: */           0,
   /* 15: '/' (0x2F) */ 1U << 2,
 };
@@ -259,6 +259,8 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
   __m128i hits = _mm_cmpeq_epi8(v0, _mm_set1_epi8('{'));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('}')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('[')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8(']')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('(')));
   hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8(')')));
   hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('f')), _mm_or_si128(_mm_cmpeq_epi8(v1, _mm_set1_epi8('u')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('o')))));
@@ -284,7 +286,7 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   for (unsigned i = 0; i < 16U; i++) {
     uint8_t c = p[i];
     uint8_t n = p[i + 1U];
-    if (c >= 0x80U || c == '(' || c == ')' || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
+    if (c >= 0x80U || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/') {
       return i;
     }
     if (is_tsx && c == '<') return i;

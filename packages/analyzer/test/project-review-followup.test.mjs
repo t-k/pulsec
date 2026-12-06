@@ -1120,3 +1120,24 @@ test('round 5: async function parameters and for-await heads keep their lexical 
     assert.ok(exportNames(result).includes('z'), source);
   }
 });
+
+test('an indexed read inside a function preserves the export after an as const initializer', () => {
+  const source = [
+    'function read(cases) { return cases[0] }',
+    'const id = x => x',
+    'const empty = {} as const',
+    'export const scopeMake = 1',
+  ].join('\n');
+  for (const file of ['x.ts', 'x.tsx']) {
+    const result = analyzeModule(source, { file });
+    assert.deepEqual(result.exports.map(e => e.name), ['scopeMake']);
+    assert.equal(result.sideEffectStatus, 'pure');
+  }
+});
+
+test('an array inside an arrow body preserves the surrounding array initializer', () => {
+  const source = 'export const list = [() => { return [cases] }, other], kept = 1';
+  for (const file of ['x.ts', 'x.tsx']) {
+    assert.deepEqual(analyzeModule(source, { file }).exports.map(e => e.name), ['list', 'kept']);
+  }
+});
