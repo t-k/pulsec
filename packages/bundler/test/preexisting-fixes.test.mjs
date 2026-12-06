@@ -2285,6 +2285,34 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       const m2 = await import(path.join(out29, 'other29.js'));
       assert.equal(m2.x, 1, `sol40-c5 minify=${minify}`);
     }
+
+    // Sol 41st M1: cached namespace reuse in mode 2 does not re-evaluate module.exports getter.
+    writeFiles(tmp, {
+      'dep30.cjs': 'exports.x = 1;\nObject.defineProperty(module, "exports", { get() { globalThis.reads++; return exports; } });\n',
+      'entry30.mjs': 'import { x } from "./dep30.cjs";\nexport const result = [x, globalThis.reads];\n',
+      'extra30.mjs': 'import { x } from "./dep30.cjs";\nexport const result = [x, globalThis.reads];\n',
+    });
+    for (const minify of [false, true]) {
+      const out30a = path.join(tmp, `sol41-m1-nosplit-${minify}`);
+      fs.mkdirSync(out30a, { recursive: true });
+      fs.writeFileSync(path.join(out30a, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry30.mjs')], format: 'esm', splitting: false, minify }).chunks) {
+        fs.writeFileSync(path.join(out30a, chunk.fileName), chunk.code);
+      }
+      globalThis.reads = 0;
+      assert.deepEqual((await import(path.join(out30a, 'entry30.js'))).result, [1, 1], `sol41-m1 nosplit minify=${minify}`);
+
+      const out30b = path.join(tmp, `sol41-m1-split-${minify}`);
+      fs.mkdirSync(out30b, { recursive: true });
+      fs.writeFileSync(path.join(out30b, 'package.json'), '{"type":"module"}');
+      for (const chunk of bundle({ entries: [path.join(tmp, 'entry30.mjs'), path.join(tmp, 'extra30.mjs')], format: 'esm', splitting: true, minify }).chunks) {
+        fs.writeFileSync(path.join(out30b, chunk.fileName), chunk.code);
+      }
+      globalThis.reads = 0;
+      assert.deepEqual((await import(path.join(out30b, 'entry30.js'))).result, [1, 1], `sol41-m1 split entry1 minify=${minify}`);
+      assert.deepEqual((await import(path.join(out30b, 'extra30.js'))).result, [1, 1], `sol41-m1 split entry2 minify=${minify}`);
+      delete globalThis.reads;
+    }
   } finally {
     Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
     for (const k of fpKeys) delete Function.prototype[k];
