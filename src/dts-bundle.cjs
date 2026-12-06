@@ -998,7 +998,6 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           }
         }
       }
-      return null;
     }
 
     if (symbolGlobalName.has(visitKey)) {
@@ -1038,7 +1037,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType || it.isType };
           }
         }
-      } else if (re.kind === 'star') {
+      } else if (re.kind === 'star' && exportName !== 'default') {
         const t = resolveExportTarget(re.target, exportName, seen);
         if (t) return { globalName: t.globalName, typeOnly: t.typeOnly || re.isType };
       }
