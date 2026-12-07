@@ -967,16 +967,29 @@ test('Round 2 review fixes: statement label after case/ternary-case and external
     }, { format: 'cjs', splitting: false, minify }, { external: ['fake-tag-cjs'] });
     assert.deepEqual(value, [1, 1, 2, 'Module', true, true, 2], `minify=${minify}`);
 
-    // Throwing `process.getBuiltinModule` fallback safety
+    // Throwing `process.getBuiltinModule` fallback safety for both tagged CJS and genuine external ESM (no default, live mutable named, shared MNO identity)
     const origGetBuiltin = process.getBuiltinModule;
     try {
       process.getBuiltinModule = () => { throw new Error('blocked builtin'); };
       const { value: fbVal } = await runBundled({
         'node_modules/plain-cjs/package.json': '{"name":"plain-cjs","main":"./index.cjs"}\n',
         'node_modules/plain-cjs/index.cjs': 'module.exports = { x: 7, [Symbol.toStringTag]: "Module" };\n',
-        'entry.mjs': 'import def, * as ns from "plain-cjs";\nexport const run = () => [def.x, ns.default === def];\n',
-      }, { format: 'cjs', splitting: false, minify }, { external: ['plain-cjs'] });
-      assert.deepEqual(fbVal, [7, true], `fallback minify=${minify}`);
+        'node_modules/pure-esm/package.json': '{"name":"pure-esm","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pure-esm/index.mjs': 'export let live = 10;\nexport function inc() { live += 5; }\n',
+        'reexp-esm.mjs': 'export * as esmNs2 from "pure-esm";\n',
+        'entry.mjs': `
+          import def, * as ns from "plain-cjs";
+          import { live, inc } from "pure-esm";
+          import * as esmNs1 from "pure-esm";
+          import { esmNs2 } from "./reexp-esm.mjs";
+          export function run() {
+            const before = live;
+            inc();
+            return [def.x, ns.default === def, before, live, "default" in esmNs1, esmNs1 === esmNs2, esmNs1.live];
+          }
+        `,
+      }, { format: 'cjs', splitting: false, minify }, { external: ['plain-cjs', 'pure-esm'] });
+      assert.deepEqual(fbVal, [7, true, 10, 15, false, true, 15], `fallback minify=${minify}`);
     } finally {
       process.getBuiltinModule = origGetBuiltin;
     }

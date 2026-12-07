@@ -324,6 +324,10 @@ test('Round 2 review fixes: for-loop ASI/nested/if-else/destructuring scopes, ob
       analyzeModule('const o = { a, require, b };\nconst r = foo(a, { require });\nconst { a: x = [{ require }] } = src;\nmodule.exports = require("./real");\n', { file: 'obj-val.cjs' }).requires.map(x => x.specifier),
       ['./real'],
     );
+    assert.deepEqual(
+      analyzeModule('let value;\nconst arr = [0, { require }, value = 3];\nconst arr2 = [0, require, value = 4];\nmodule.exports = require("./dep.cjs");\n', { file: 'arr-lit-assign.cjs' }).requires.map(x => x.specifier),
+      ['./dep.cjs'],
+    );
   }
   for (const src of [
     'import { dep } from "./dep.js";\nconst f = dep => dep++\n[dep];\nexport { f };\n',

@@ -1656,7 +1656,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
         nsMembers = parseNamespaceBodyMembers(extractNamespaceBodyText(nd.raw), `${virtualPath}#${localName}`, nsCtx);
       }
       if (td) {
-        nsMap.set(expName, { kind: 'type', tp: extractDeclTypeParameters(td.raw), nsMembers: nsMembers && nsMembers.size > 0 ? nsMembers : null, ctx: nsCtx });
+        nsMap.set(expName, { kind: 'type', tp: extractDeclTypeParameters(td.raw), nsMembers: nsMembers && nsMembers.size > 0 ? nsMembers : null, ctx: nsCtx, declName: localName, rawDecl: td.raw, declKind: td.kind });
       } else if (nsMembers && nsMembers.size > 0) {
         nsMap.set(expName, { kind: 'namespace', tp: null, nsMembers, ctx: nsCtx });
       }
@@ -1776,7 +1776,9 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
       const hasT = localHasType.has(localName);
       const nsM = localNsMembers.get(localName) || null;
       if (hasT) {
-        return { kind: 'type', tp: localTypeTp.get(localName) || null, nsMembers: nsM, ctx: fileCtx, declName: localName };
+        const tDecls = localTypeDecls.get(localName) || [];
+        const firstT = tDecls[0];
+        return { kind: 'type', tp: localTypeTp.get(localName) || null, nsMembers: nsM, ctx: fileCtx, declName: localName, rawDecl: firstT ? firstT.raw : null, declKind: firstT ? firstT.kind : null };
       }
       if (nsM) {
         return { kind: 'namespace', tp: null, nsMembers: nsM, ctx: fileCtx, declName: localName };
@@ -2638,6 +2640,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // BEFORE `7a` emits top-level external `import` statements!
   const extHelperChunks = [];
   const materializedPrivateHelpers = new Map(); // `${filePath}#${localName}` -> globalHelperName
+  const nominalHelperNames = new Set();
   const internalNsByGlobal = new Map();
   for (const ns of internalNamespaces) internalNsByGlobal.set(ns.globalName, ns);
   const extByGlobalLocal = new Map();
@@ -2646,6 +2649,24 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     for (const rec of extBindings.values()) extByGlobalLocal.set(rec.globalLocal, rec);
   };
   refreshExtByGlobal();
+
+  const stripClassPrivateBrandMembers = rawClass => {
+    const bodyText = extractNamespaceBodyText(rawClass);
+    if (!bodyText) return rawClass;
+    const openIdx = rawClass.indexOf(bodyText) - 1;
+    const closeIdx = openIdx + 1 + bodyText.length;
+    if (openIdx < 0) return rawClass;
+    const memberStmts = splitDtsStatements(bodyText);
+    const kept = [];
+    for (const st of memberStmts) {
+      const t = st.text.trim();
+      if (/^(?:static\s+)?(?:readonly\s+)?(?:private|protected)\b/.test(t) || /^(?:static\s+)?(?:readonly\s+)?#/.test(t)) {
+        continue;
+      }
+      kept.push(t);
+    }
+    return `${rawClass.slice(0, openIdx + 1)} ${kept.join(' ')} ${rawClass.slice(closeIdx)}`;
+  };
 
   const materializeExtRefId = (id, ctx, pkgSpec, pkgExportedMap, attrs, visiting = new Set()) => {
     if (!ctx || !ctx.localAllNames.has(id)) return null; // global / ambient type
@@ -2678,7 +2699,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const hName = allocateName(`_${namespaceLocalName(id)}`);
       materializedPrivateHelpers.set(hKey, hName);
       const decls = ctx.localTypeDecls.get(id);
+      let isNominal = false;
       for (const d of decls) {
+        if (d.kind === 'enum' || (d.kind === 'class' && /\b(?:private|protected)\b|#/.test(d.raw))) {
+          isNominal = true;
+        }
         const subRenames = new Map([[id, hName]]);
         const depIds = new Set();
         scanReferenceNames(d.raw, refName => {
@@ -2692,11 +2717,16 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             materializedPrivateHelpers.delete(hKey);
             return null;
           }
+          if (nominalHelperNames.has(mapped)) isNominal = true;
           subRenames.set(depId, mapped);
         }
-        const stripped = stripExportPrefix(d.raw, true, false);
+        let stripped = stripExportPrefix(d.raw, true, false);
+        if (d.kind === 'class' && isNominal) {
+          stripped = stripClassPrivateBrandMembers(stripped);
+        }
         extHelperChunks.push(rewriteDeclarationIdentifiers(stripped, subRenames, true));
       }
+      if (isNominal) nominalHelperNames.add(hName);
       return hName;
     }
     return undefined; // unresolved local (e.g. pure value) -> cannot represent in type position
@@ -2706,19 +2736,75 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!tp) return { ok: true, tp: null };
     if (!info || !info.ctx || !tp.refIds || tp.refIds.length === 0) return { ok: true, tp };
     const renameMap = new Map();
+    let usesNominalHelper = false;
     for (const id of tp.refIds) {
       if (!info.ctx.localAllNames.has(id)) continue;
       const mapped = materializeExtRefId(id, info.ctx, pkgSpec, pkgExportedMap, attrs);
       if (mapped === undefined || mapped === null) return { ok: false, tp: null };
+      if (nominalHelperNames.has(mapped)) usesNominalHelper = true;
       if (mapped !== id) renameMap.set(id, mapped);
     }
-    if (renameMap.size === 0) return { ok: true, tp };
+    let inlineDeclTemplate = null;
+    if (usesNominalHelper && info.rawDecl && (info.declKind === 'type' || info.declKind === 'interface')) {
+      const bodyRenames = new Map(renameMap);
+      const bodyDeps = new Set();
+      scanReferenceNames(info.rawDecl, refName => {
+        if (refName !== info.declName && !TS_BUILTIN_TYPE_KEYWORDS.has(refName) && info.ctx.localAllNames.has(refName)) {
+          bodyDeps.add(refName);
+        }
+      });
+      let bodyOk = true;
+      for (const depId of bodyDeps) {
+        if (bodyRenames.has(depId)) continue;
+        const mapped = materializeExtRefId(depId, info.ctx, pkgSpec, pkgExportedMap, attrs);
+        if (mapped === undefined || mapped === null) { bodyOk = false; break; }
+        if (mapped !== depId) bodyRenames.set(depId, mapped);
+      }
+      if (bodyOk) {
+        inlineDeclTemplate = { rawDecl: stripExportPrefix(info.rawDecl, true, false).replace(/^declare\s+/, ''), declName: info.declName, declKind: info.declKind, bodyRenames };
+      }
+    }
     const wrapped = `type _X${tp.header} = 1;`;
-    const rewritten = rewriteDeclarationIdentifiers(wrapped, renameMap, false);
+    const rewritten = renameMap.size > 0 ? rewriteDeclarationIdentifiers(wrapped, renameMap, false) : wrapped;
     const openAngle = rewritten.indexOf('<');
     const eqIdx = rewritten.lastIndexOf('=');
     const newHeader = openAngle >= 0 && eqIdx > openAngle ? rewritten.slice(openAngle, eqIdx).trim() : tp.header;
-    return { ok: true, tp: { ...tp, header: newHeader } };
+    return { ok: true, tp: { ...tp, header: newHeader, inlineDeclTemplate } };
+  };
+
+  const renderInlinedNominalDecl = (expName, tp, rhsName, indent) => {
+    const tpl = tp && tp.inlineDeclTemplate;
+    if (!tpl) return null;
+    const rmap = new Map(tpl.bodyRenames);
+    if (tpl.declName && tpl.declName !== expName) rmap.set(tpl.declName, expName);
+    const rewritten = rewriteDeclarationIdentifiers(tpl.rawDecl, rmap, true);
+    if (tpl.declKind === 'type' && tp.paramNames && tp.paramNames.length === 1) {
+      // Preserve exact nominal default type identity (`ns.Box` === `ext.Box`) when called with default argument
+      const defMatch = /=\s*([^>=]+)>\s*=/.exec(rewritten);
+      const closeHdr = rewritten.indexOf(tp.header);
+      if (defMatch && closeHdr >= 0) {
+        const afterHdr = closeHdr + tp.header.length;
+        const eqPos = rewritten.indexOf('=', afterHdr);
+        if (eqPos >= 0) {
+          const defType = defMatch[1].trim();
+          const p0 = tp.paramNames[0];
+          const rhsBody = rewritten.slice(eqPos + 1).trim().replace(/;$/, '');
+          return `${indent}type ${expName}${tp.header} = [${p0}] extends [${defType}] ? ([${defType}] extends [${p0}] ? ${rhsName} : (${rhsBody})) : (${rhsBody});`;
+        }
+      }
+    }
+    return `${indent}${rewritten}`;
+  };
+
+  const prewarmExtNsTree = (nsMembers, pkgSpec, pkgExportedMap, attrs, seenMaps = new Set()) => {
+    if (!nsMembers || seenMaps.has(nsMembers)) return;
+    seenMaps.add(nsMembers);
+    for (const [, mInfo] of nsMembers.entries()) {
+      if (mInfo.tp) mInfo.resolvedTp = resolveSafeExternalTp(mInfo.tp, mInfo, pkgSpec, pkgExportedMap, attrs);
+      if (mInfo.nsMembers && mInfo.nsMembers.size > 0) {
+        prewarmExtNsTree(mInfo.nsMembers, pkgSpec, pkgExportedMap, attrs, seenMaps);
+      }
+    }
   };
 
   // Pre-scan all `starBindings.length > 0` namespaces (and any nested namespaces inside them) so all helper imports
@@ -2752,12 +2838,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             rec.safeNsGlobal = newGlobal;
             refreshExtByGlobal();
           }
-          for (const [, mInfo] of discovered.entries()) {
-            if (mInfo.tp) resolveSafeExternalTp(mInfo.tp, mInfo, extRec.spec, discovered, extRec.attrs);
-          }
+          prewarmExtNsTree(discovered, extRec.spec, discovered, extRec.attrs);
         } else if (discovered.has(extRec.imported)) {
           const dInfo = discovered.get(extRec.imported);
           if (dInfo.tp) dInfo.resolvedTp = resolveSafeExternalTp(dInfo.tp, dInfo, extRec.spec, discovered, extRec.attrs);
+          if (dInfo.nsMembers) prewarmExtNsTree(dInfo.nsMembers, extRec.spec, discovered, extRec.attrs);
         }
       }
     }
@@ -2766,6 +2851,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         const discovered = discoverExternalTypeNames(rec.spec, ns.targetFile, fileMap, extTypeCache);
         if (rec.info && rec.info.tp) {
           rec.resolvedTp = resolveSafeExternalTp(rec.info.tp, rec.info, rec.spec, discovered, rec.attrs);
+        }
+        if (rec.info && rec.info.nsMembers) {
+          prewarmExtNsTree(rec.info.nsMembers, rec.spec, discovered, rec.attrs);
         }
       }
     }
@@ -2877,22 +2965,30 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   // 7c. Synthesized internal/exported namespaces.
   refreshExtByGlobal();
 
-  const emitExternalNsTypeTree = (nsMembers, basePath, pkgSpec, pkgExportedMap, attrs, outLines, indent) => {
+  const emitExternalNsTypeTree = (nsMembers, basePath, pkgSpec, pkgExportedMap, attrs, outLines, indent, seenMaps = new Set()) => {
+    if (!nsMembers || seenMaps.has(nsMembers)) return;
+    const nextSeen = new Set(seenMaps);
+    nextSeen.add(nsMembers);
     for (const [mName, mInfo] of nsMembers.entries()) {
       if (renderModuleName(mName) !== mName || RESERVED_WORDS.has(mName) || mName === 'default') continue;
       const qual = `${basePath}.${mName}`;
       if (mInfo.kind === 'type') {
-        const resTp = resolveSafeExternalTp(mInfo.tp, mInfo, pkgSpec, pkgExportedMap, attrs);
+        const resTp = mInfo.resolvedTp || resolveSafeExternalTp(mInfo.tp, mInfo, pkgSpec, pkgExportedMap, attrs);
         if (resTp.ok) {
           const tp = resTp.tp;
-          outLines.push(tp
-            ? `${indent}type ${mName}${tp.header} = ${qual}${tp.args};`
-            : `${indent}type ${mName} = ${qual};`);
+          const inlined = tp && tp.inlineDeclTemplate ? renderInlinedNominalDecl(mName, tp, qual, indent) : null;
+          if (inlined) {
+            outLines.push(inlined);
+          } else {
+            outLines.push(tp
+              ? `${indent}type ${mName}${tp.header} = ${qual}${tp.args};`
+              : `${indent}type ${mName} = ${qual};`);
+          }
         }
       }
-      if (mInfo.nsMembers && mInfo.nsMembers.size > 0) {
+      if (mInfo.nsMembers && mInfo.nsMembers.size > 0 && !nextSeen.has(mInfo.nsMembers)) {
         const subLines = [];
-        emitExternalNsTypeTree(mInfo.nsMembers, qual, pkgSpec, pkgExportedMap, attrs, subLines, `${indent}    `);
+        emitExternalNsTypeTree(mInfo.nsMembers, qual, pkgSpec, pkgExportedMap, attrs, subLines, `${indent}    `, nextSeen);
         if (subLines.length > 0) {
           outLines.push(`${indent}namespace ${mName} {\n${subLines.join('\n')}\n${indent}}`);
         }
@@ -2964,16 +3060,21 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         hasTypeMeaning = rec.typeOnly;
       }
       if (hasTypeMeaning) {
-        let rhsName = rec.globalName;
-        if (rhsName === expName) {
-          rhsName = allocateName(`_${ns.globalName}_${expName}`);
-          chunks.push(tp
-            ? `type ${rhsName}${tp.header} = ${rec.globalName}${tp.args};`
-            : `type ${rhsName} = ${rec.globalName};`);
+        const inlined = tp && tp.inlineDeclTemplate ? renderInlinedNominalDecl(expName, tp, rec.globalName, indent) : null;
+        if (inlined) {
+          typeAliasLines.push(inlined);
+        } else {
+          let rhsName = rec.globalName;
+          if (rhsName === expName) {
+            rhsName = allocateName(`_${ns.globalName}_${expName}`);
+            chunks.push(tp
+              ? `type ${rhsName}${tp.header} = ${rec.globalName}${tp.args};`
+              : `type ${rhsName} = ${rec.globalName};`);
+          }
+          typeAliasLines.push(tp
+            ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
+            : `${indent}type ${expName} = ${rhsName};`);
         }
-        typeAliasLines.push(tp
-          ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
-          : `${indent}type ${expName} = ${rhsName};`);
       }
       if (nestedExtNs && nestedExtNs.size > 0) {
         let baseName = rec.globalName;
@@ -2996,17 +3097,22 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (info && info.kind === 'type') {
           const resTp = rec.resolvedTp || resolveSafeExternalTp(info.tp, info, rec.spec, discovered, rec.attrs);
           if (resTp.ok) {
-            let rhsName = rec.globalName;
             const tp = resTp.tp;
-            if (rhsName === expName) {
-              rhsName = allocateName(`_${ns.globalName}_${expName}`);
-              chunks.push(tp
-                ? `type ${rhsName}${tp.header} = ${rec.globalName}${tp.args};`
-                : `type ${rhsName} = ${rec.globalName};`);
+            const inlined = tp && tp.inlineDeclTemplate ? renderInlinedNominalDecl(expName, tp, rec.globalName, indent) : null;
+            if (inlined) {
+              typeAliasLines.push(inlined);
+            } else {
+              let rhsName = rec.globalName;
+              if (rhsName === expName) {
+                rhsName = allocateName(`_${ns.globalName}_${expName}`);
+                chunks.push(tp
+                  ? `type ${rhsName}${tp.header} = ${rec.globalName}${tp.args};`
+                  : `type ${rhsName} = ${rec.globalName};`);
+              }
+              typeAliasLines.push(tp
+                ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
+                : `${indent}type ${expName} = ${rhsName};`);
             }
-            typeAliasLines.push(tp
-              ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
-              : `${indent}type ${expName} = ${rhsName};`);
           }
         }
         if (info && info.nsMembers && info.nsMembers.size > 0) {

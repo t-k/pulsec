@@ -4402,6 +4402,7 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
                                   an_word_before(c, before_brace, "const", 5U) ||
                                   an_word_before(c, before_brace, "let", 3U) ||
                                   an_word_before(c, before_brace, "var", 3U))) {
+          saw_comma_since_id = false;
           scan--;
           continue;
         }
@@ -4420,6 +4421,7 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
           c->pos = sp_pos;
           if (is_computed_key) return false;
         }
+        saw_comma_since_id = false;
         scan--;
         continue;
       }
@@ -6751,6 +6753,7 @@ static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos) {
     uint32_t scan = fk;
     uint32_t blim = scan > 4096U ? scan - 4096U : 0U;
     int32_t bb = 0, pb = 0, kb = 0;
+    uint32_t unclosed_brackets = 0U;
     bool saw_comma = false, has_decl_kw = false;
     while (scan > blim) {
       scan = an_skip_ws_and_comments_back(c->src, scan);
@@ -6764,7 +6767,12 @@ static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos) {
         break;
       }
       if (ch == '[') {
-        if (kb > 0) kb--;
+        if (kb > 0) {
+          kb--;
+        } else {
+          unclosed_brackets++;
+          saw_comma = false; /* commas inside `[...]` are array elements, not multi-declarator separators */
+        }
         scan--;
         continue;
       }
@@ -6796,25 +6804,28 @@ static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos) {
     P.enum_self_name = (an_str_t){ NULL, 0U, false };
     P.in_cjs_value = false;
     an_ast_skip_balanced(&P, '{', '}');
-    for (;;) {
+    while (unclosed_brackets > 0U && P.pos < P.end) {
       an_ast_skip_ws(&P);
-      if (P.pos < P.end && P.src[P.pos] == ']') {
-        P.pos++;
-        continue;
-      }
       if (P.pos < P.end && P.src[P.pos] == '=' &&
           !(P.pos + 1U < P.end && (P.src[P.pos + 1U] == '=' || P.src[P.pos + 1U] == '>'))) {
-        /* Either the declarator's `= init` OR an inner pattern element default `= def` inside `[...]` */
-        return true;
+        /* Default initializer `{ require } = def` directly on the pattern element itself */
+        P.pos++;
+        (void)an_ast_parse_expr(&P, AN_PREC_ASSIGN, 0U);
+        continue;
       }
       if (P.pos < P.end && P.src[P.pos] == ',') {
-        /* Could be next element inside `[ { require }, b ] = xs` */
         P.pos++;
         an_ast_skip_binding_pattern_no_bind(&P);
         continue;
       }
-      break;
+      if (P.pos < P.end && P.src[P.pos] == ']') {
+        P.pos++;
+        unclosed_brackets--;
+        continue;
+      }
+      return false;
     }
+    an_ast_skip_ws(&P);
     if (!c->plain_js && P.pos < P.end && P.src[P.pos] == '!') { P.pos++; an_ast_skip_ws(&P); }
     if (!c->plain_js && P.pos < P.end && P.src[P.pos] == ':') {
       P.pos++;
