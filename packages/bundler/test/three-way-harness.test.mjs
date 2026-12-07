@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { VERDICT, canon, classify, classifyComponents, compareComponents, verdictFails, isAgreedDiagnostic } from '../../../scripts/lib/three-way/judge.mjs';
 import { checkBundlerCase3 } from '../../../scripts/lib/three-way/suite-bundler.mjs';
 import { checkMinifierCase3, runProgram } from '../../../scripts/lib/three-way/suite-minifier.mjs';
@@ -161,8 +161,8 @@ describe('three-way wiring with stand-in engines', () => {
     const tc = generateBundlerCase3(7, { cjsProxy: 'unused' });
     assert.deepEqual(tc.trapContract, { module: 'px', use: 'unused', importer: 'eval:pxu', cjsMarker: 'eval:px' });
     // Stand-ins: run the sources as they are (Node's behaviour) or enumerate px.cjs's exports first, as __toESM does.
-    const viaNode = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `export * from ${JSON.stringify(entry)};\n`, isEntry: true }] }) };
-    const enumerating = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `import ${JSON.stringify(path.join(path.dirname(entry), 'enum.mjs'))};\nexport * from ${JSON.stringify(entry)};\n`, isEntry: true }] }) };
+    const viaNode = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `export * from ${JSON.stringify(pathToFileURL(entry).href)};\n`, isEntry: true }] }) };
+    const enumerating = { bundle: ({ entry }) => ({ chunks: [{ fileName: 'e.js', code: `import ${JSON.stringify(pathToFileURL(path.join(path.dirname(entry), 'enum.mjs')).href)};\nexport * from ${JSON.stringify(pathToFileURL(entry).href)};\n`, isEntry: true }] }) };
     const files = { ...tc.files, 'enum.mjs': 'import { createRequire } from "node:module";\nconst p = createRequire(import.meta.url)("./px.cjs");\nObject.keys(p);\n' };
     const withEnum = { ...tc, files };
     const r = await checkBundlerCase3(withEnum, [{ format: 'esm', splitting: false, treeshake: true, minify: false }], { base: viaNode, cand: enumerating });

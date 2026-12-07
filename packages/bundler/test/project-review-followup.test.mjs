@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const importFile = (p) => import(pathToFileURL(p).href);
 import { createRequire, SourceMap } from 'node:module';
 import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
@@ -49,7 +51,7 @@ async function runBundle(code, format, dir) {
   if (format === 'esm') {
     const file = path.join(dir, `out-${Math.random().toString(36).slice(2)}.mjs`);
     fs.writeFileSync(file, code);
-    await import(file);
+    await importFile(file);
   } else if (format === 'iife') {
     // An IIFE is a script: run it at a script's top level, not inside a function that has `arguments`.
     vm.runInThisContext(code);
@@ -200,7 +202,7 @@ async function compareWithEsm(tmp, name, body, { minifies = [false, true], varia
     fs.writeFileSync(file, `${clause}\n${body}\n`);
     delete globalThis.__followup;
     try {
-      await import(file);
+      await importFile(file);
     } catch (err) {
       // `skipInvalid`: a generated variant that is no valid module (or throws on its own) proves nothing.
       if (skipInvalid) return null;
@@ -752,7 +754,7 @@ test('a dependency found in a parameter default is bundled the same as one found
     assert.ok(res.chunks.length > 1, name);
     assert.ok(res.chunks.every((ch) => !ch.code.includes('./dep.mjs')), name);
     delete globalThis.__followup;
-    await import(path.join(splitOut, res.chunks[0].fileName));
+    await importFile(path.join(splitOut, res.chunks[0].fileName));
     assert.equal(await globalThis.__followup, 1, name);
     delete globalThis.__followup;
   }
@@ -837,7 +839,7 @@ test('importing a name that an ES module does not export fails the build', withT
     writeFiles(tmp, { [entry]: source });
     if (entry.endsWith('.mjs')) {
       // Node refuses to link the module for the same reason.
-      await assert.rejects(import(path.join(tmp, entry)), /does not provide an export named/, entry);
+      await assert.rejects(importFile(path.join(tmp, entry)), /does not provide an export named/, entry);
     }
     const esc = (s) => s.replaceAll('.', '\\.');
     assertBuildFails(tmp, entry, new RegExp(`^Error: '[^']*${esc(target)}' does not provide an export named '${name}' \\(imported by '[^']*${esc(importer)}'\\)$`));
@@ -915,7 +917,7 @@ async function driveEveryOutput(tmp, entry, drive, { formats = ['esm', 'cjs', 'i
       if (format === 'esm') {
         const file = path.join(tmp, `drive-${entry}-${serial++}.mjs`);
         fs.writeFileSync(file, code);
-        ns = await import(file);
+        ns = await importFile(file);
       } else if (format === 'cjs') {
         const mod = { exports: {} };
         new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
@@ -1103,7 +1105,7 @@ test('a read inside nested template substitutions is no write, real writes besid
     let ns;
     if (format === 'esm') {
       fs.writeFileSync(path.join(tmp, 'exported-out.mjs'), code);
-      ns = await import(path.join(tmp, 'exported-out.mjs'));
+      ns = await importFile(path.join(tmp, 'exported-out.mjs'));
     } else {
       const mod = { exports: {} };
       new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
@@ -1160,7 +1162,7 @@ test('a destructuring write to a namespace import property throws whatever liter
     const file = path.join(tmp, `${name}.mjs`);
     fs.writeFileSync(file, `import * as ns from "./live.mjs";\nlet r, b, s;\ntry { ${stmt}; r = "wrote"; } catch (e) { r = e.constructor.name; }\nglobalThis.__followup = [r, ns.a, typeof b];\n`);
     delete globalThis.__followup;
-    await import(file);
+    await importFile(file);
     const expected = globalThis.__followup;
     assert.equal(expected[0], name in writes ? 'TypeError' : 'wrote', name);
     for (const format of ['esm', 'cjs', 'iife']) {
@@ -1198,11 +1200,11 @@ test('an uninitialized `let` after a nested template in a top-level-await module
   };
   for (const [name, source] of Object.entries(deps)) {
     writeFiles(tmp, { [`dep-${name}.mjs`]: source, [`entry-${name}.mjs`]: `export { y, z, setZ } from "./dep-${name}.mjs";\n` });
-    const native = await import(path.join(tmp, `entry-${name}.mjs`));
+    const native = await importFile(path.join(tmp, `entry-${name}.mjs`));
     const want = [native.y, native.z];
     const code = bundle({ entry: path.join(tmp, `entry-${name}.mjs`), format: 'esm' }).code;
     fs.writeFileSync(path.join(tmp, `out-${name}.mjs`), code);
-    const ns = await import(path.join(tmp, `out-${name}.mjs`));
+    const ns = await importFile(path.join(tmp, `out-${name}.mjs`));
     assert.deepEqual([ns.y, ns.z], want, `${name}\n${code}`);
     ns.setZ();
     assert.equal(ns.z, 9, name);
@@ -1244,7 +1246,7 @@ test('a statement does not end inside a template substitution that starts a line
 async function assertEntrySameAsNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], minifies = [false, true], label = entry } = {}) {
   delete globalThis.__followup;
   if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
-  else await import(path.join(tmp, entry));
+  else await importFile(path.join(tmp, entry));
   const expected = await globalThis.__followup;
   delete globalThis.__followup;
   assert.notEqual(expected, undefined, `${label}: the unbundled module must set a value`);
@@ -1340,7 +1342,7 @@ test('`arguments` beside a private name or property of the same spelling does no
   };
   for (const [name, source] of Object.entries(tla)) {
     writeFiles(tmp, { [`tla-${name}.mjs`]: source, [`via-${name}.mjs`]: `import "./tla-${name}.mjs";\nglobalThis.__followup = 1;\n` });
-    await import(path.join(tmp, `tla-${name}.mjs`));
+    await importFile(path.join(tmp, `tla-${name}.mjs`));
     assert.equal(await runBundle(bundle({ entry: path.join(tmp, `via-${name}.mjs`), format: 'esm' }).code, 'esm', tmp), 1, name);
     for (const format of ['cjs', 'iife']) {
       assert.throws(
@@ -1510,7 +1512,7 @@ test('round 5: ESM arguments references follow Node in fresh CJS and IIFE contex
       delete globalThis.arguments;
       const file = path.join(tmp, name + '.mjs');
       fs.writeFileSync(file, source);
-      await import(file);
+      await importFile(file);
       const expected = globalThis.__followup;
       if (name === 'global') assert.equal(expected, globalThis.arguments);
       for (const format of ['cjs', 'iife']) {

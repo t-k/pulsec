@@ -388,6 +388,7 @@ class FastModuleResolver {
     let any = false;
     for (const dirPath of dirPaths) {
       this.dirCache.delete(dirPath);
+      if (!this.fileMap) this.dirCache.delete(path.resolve(dirPath));
       any = true;
     }
     this.pkgCache.clear();

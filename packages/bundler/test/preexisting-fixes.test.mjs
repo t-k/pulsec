@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const importFile = (p) => import(pathToFileURL(p).href);
 import vm from 'node:vm';
 import { createRequire, SourceMap } from 'node:module';
 
@@ -53,7 +55,7 @@ async function runOutput(code, format, mode, dir) {
     if (format === 'esm') {
       const file = path.join(dir, `out-${serial++}.mjs`);
       fs.writeFileSync(file, code);
-      await import(file);
+      await importFile(file);
     } else if (format === 'iife') {
       vm.runInThisContext(code);
     } else {
@@ -71,7 +73,7 @@ async function diffsFromNode(tmp, entry, { formats = ['esm', 'cjs', 'iife'], mod
   delete globalThis.__r;
   const expected = await settle(async () => {
     if (entry.endsWith('.cjs')) require(path.join(tmp, entry));
-    else await import(path.join(tmp, entry));
+    else await importFile(path.join(tmp, entry));
     return globalThis.__r;
   });
   delete globalThis.__r;
@@ -149,7 +151,7 @@ test('B1: with code splitting, chunks agree on the helper names they export and 
         'b.mjs': `import * as ns from "./dep.mjs";\nimport c from "./dep.cjs";\nconst ${name} = 2;\nglobalThis.__r = [ns.v, c.v, ${name}, await import("./a.cjs").then(() => globalThis.__r)];\n`,
       });
       delete globalThis.__r;
-      await import(path.join(dir, 'b.mjs'));
+      await importFile(path.join(dir, 'b.mjs'));
       const expected = JSON.stringify(await globalThis.__r);
       for (const minify of [false, true]) {
         const res = bundle({ entries: [path.join(dir, 'b.mjs'), path.join(dir, 'a.cjs')], format: 'esm', splitting: true, minify });
@@ -158,7 +160,7 @@ test('B1: with code splitting, chunks agree on the helper names they export and 
         fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
         for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
         delete globalThis.__r;
-        const got = JSON.stringify((await settle(async () => { await import(path.join(out, res.chunks[0].fileName)); return globalThis.__r; })));
+        const got = JSON.stringify((await settle(async () => { await importFile(path.join(out, res.chunks[0].fileName)); return globalThis.__r; })));
         if (got !== JSON.stringify({ value: JSON.parse(expected) })) failures.push(`${name} minify=${minify}: ${got} != ${expected}\n${res.chunks.map((c) => `// ${c.fileName}\n${c.code}`).join('\n')}`);
       }
     }
@@ -292,7 +294,7 @@ test('B9: with code splitting, lines after a multi-line `import()` of a CommonJS
     fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
     for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
     delete globalThis.__r;
-    await import(path.join(out, chunk.fileName));
+    await importFile(path.join(out, chunk.fileName));
     assert.equal(await globalThis.__r, entry === 'spec.cjs' ? 6 : 5, entry);
     delete globalThis.__r;
   }
@@ -369,7 +371,7 @@ async function exportsOfOutput(code, format, mode, dir) {
   if (format === 'esm') {
     const file = path.join(dir, `exp-${serial++}.mjs`);
     fs.writeFileSync(file, code);
-    return shape(await import(file));
+    return shape(await importFile(file));
   }
   if (mode === 'empty') {
     const ctx = vm.createContext({});
@@ -398,7 +400,7 @@ async function exportDiffs(tmp, files, entry, { formats = ['esm', 'cjs', 'iife']
   const dir = path.join(tmp, entry.replace(/\W/g, '_'));
   fs.mkdirSync(dir);
   writeFiles(dir, files);
-  const want = expect ?? JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(await import(path.join(dir, entry)))
+  const want = expect ?? JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(await importFile(path.join(dir, entry)))
     .filter(([k]) => k !== 'module.exports').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => [k, v === undefined ? '<undefined>' : v]))));
   const out = path.join(dir, 'out');
   fs.mkdirSync(out);
@@ -603,7 +605,7 @@ test('keepNames keeps the `.name` of a declaration that the bundle renames', wit
   fs.mkdirSync(path.join(tmp, 'check'));
   writeFiles(path.join(tmp, 'check'), KEEP_NAMES_FILES);
   delete globalThis.__r;
-  await import(path.join(tmp, 'check', 'entry.mjs'));
+  await importFile(path.join(tmp, 'check', 'entry.mjs'));
   assert.ok(Array.isArray(globalThis.__r), 'the unbundled program runs');
   await assertSameAsNode(tmp, 'entry.mjs', { bundleOptions: { keepNames: true } });
 }));
@@ -611,7 +613,7 @@ test('keepNames keeps the `.name` of a declaration that the bundle renames', wit
 test('keepNames keeps the `.name` of renamed declarations with code splitting', withTmp('pulsec-pre-keep-names-split-', async (tmp) => {
   writeFiles(tmp, { ...KEEP_NAMES_FILES, 'package.json': '{"type":"module"}', 'other.mjs': 'import { helper, Box } from "./a.mjs";\nfunction Box2() {}\nexport const o = [helper.name, Box.name, Box2.name];\n' });
   delete globalThis.__r;
-  await import(path.join(tmp, 'entry.mjs'));
+  await importFile(path.join(tmp, 'entry.mjs'));
   const expected = JSON.stringify(globalThis.__r);
   const failures = [];
   for (const minify of [false, true]) {
@@ -621,7 +623,7 @@ test('keepNames keeps the `.name` of renamed declarations with code splitting', 
     fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
     for (const ch of res.chunks) fs.writeFileSync(path.join(out, ch.fileName), ch.code);
     delete globalThis.__r;
-    await import(path.join(out, res.chunks[0].fileName));
+    await importFile(path.join(out, res.chunks[0].fileName));
     const got = JSON.stringify(globalThis.__r);
     if (got !== expected) failures.push(`minify=${minify}: ${got} != ${expected}\n${res.chunks.map((c) => `// ${c.fileName}\n${c.code}`).join('\n')}`);
   }
@@ -986,7 +988,7 @@ test('a CommonJS name written with an escape is no static export name', withTmp(
   const exportsOf = async (dir, format) => {
     const file = path.join(dir, `out-${format}.${format === 'esm' ? 'mjs' : 'cjs'}`);
     fs.writeFileSync(file, bundle({ entry: path.join(dir, 'e.mjs'), format }).code);
-    const ns = format === 'esm' ? await import(file) : require(file);
+    const ns = format === 'esm' ? await importFile(file) : require(file);
     return ns.a;
   };
   const cases = {
@@ -1001,7 +1003,7 @@ test('a CommonJS name written with an escape is no static export name', withTmp(
     fs.mkdirSync(dir);
     writeFiles(dir, { 'e.mjs': 'export * from "./a.mjs";\nexport * from "./d.cjs";\n', 'a.mjs': 'export const a = 42;\n', 'd.cjs': cjs });
     // Node does not read the escaped name, so the `a` of a.mjs is the only one and is exported.
-    assert.equal((await import(path.join(dir, 'e.mjs'))).a, 42, `${name}: node`);
+    assert.equal((await importFile(path.join(dir, 'e.mjs'))).a, 42, `${name}: node`);
     assert.equal(await exportsOf(dir, 'esm'), 42, `${name}: esm`);
     assert.equal(await exportsOf(dir, 'cjs'), 42, `${name}: cjs`);
   }
@@ -1009,7 +1011,7 @@ test('a CommonJS name written with an escape is no static export name', withTmp(
   const dir = path.join(tmp, 'plain');
   fs.mkdirSync(dir);
   writeFiles(dir, { 'e.mjs': 'export * from "./a.mjs";\nexport * from "./d.cjs";\n', 'a.mjs': 'export const a = 42;\n', 'd.cjs': 'exports.a = 1;\n' });
-  assert.equal((await import(path.join(dir, 'e.mjs'))).a, undefined, 'plain: node');
+  assert.equal((await importFile(path.join(dir, 'e.mjs'))).a, undefined, 'plain: node');
   assert.equal(await exportsOf(dir, 'esm'), undefined, 'plain: esm');
 }));
 
@@ -1135,10 +1137,10 @@ test('CommonJS syntax written with an escape is read as Node reads it', withTmp(
     const dir = path.join(tmp, name);
     fs.mkdirSync(dir);
     writeFiles(dir, { 'e.mjs': 'export * from "./a.mjs";\nexport * from "./d.cjs";\n', 'a.mjs': 'export const a = 42;\n', 'd.cjs': cjs });
-    assert.equal((await import(path.join(dir, 'e.mjs'))).a, expected, `${name}: node`);
+    assert.equal((await importFile(path.join(dir, 'e.mjs'))).a, expected, `${name}: node`);
     const file = path.join(dir, 'out.mjs');
     fs.writeFileSync(file, bundle({ entry: path.join(dir, 'e.mjs'), format: 'esm' }).code);
-    assert.equal((await import(file)).a, expected, `${name}: esm`);
+    assert.equal((await importFile(file)).a, expected, `${name}: esm`);
   }
 }));
 
@@ -1245,7 +1247,7 @@ test('an import() that never runs and an unused namespace import read no CommonJ
     'a.mjs': chain['a.mjs'], 'b.mjs': chain['b.mjs'], 'd.cjs': 'exports.x = 2;\nexports.y = 5;\n' });
   const file = path.join(dir, 'out.mjs');
   fs.writeFileSync(file, bundle({ entry: path.join(dir, 'e.mjs'), format: 'esm' }).code);
-  assert.deepEqual(await (await import(file)).r, [3, 3, 5]);
+  assert.deepEqual(await (await importFile(file)).r, [3, 3, 5]);
 }));
 
 test('the code of a direct eval with an escaped NUL or a line continuation is diagnosed', withTmp('pulsec-sol4-eval-', async (tmp) => {
@@ -1313,8 +1315,8 @@ test('a split entry imports the loader of a CommonJS module in another chunk to 
     for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
     const entries = res.chunks.filter((c) => c.isEntry).map((c) => c.fileName);
     delete globalThis.__r6;
-    await import(path.join(out, entries.find((n) => n.startsWith('e'))));
-    const other = await import(path.join(out, entries.find((n) => n.startsWith('other'))));
+    await importFile(path.join(out, entries.find((n) => n.startsWith('e'))));
+    const other = await importFile(path.join(out, entries.find((n) => n.startsWith('other'))));
     assert.deepEqual([globalThis.__r6, { ...other }], [2, { x: 1, y: 2 }], `minify=${minify}`);
   }
 }));
@@ -1330,7 +1332,7 @@ test('a function after for-of, await and case is an expression', withTmp('pulsec
   writeFiles(tmp, { 'await.mjs': 'import { y as x } from "./d.mjs";\nexport const r = String(await\nfunction () {} / x / 2);\n' });
   const file = path.join(tmp, 'await-out.mjs');
   fs.writeFileSync(file, bundle({ entry: path.join(tmp, 'await.mjs'), format: 'esm' }).code);
-  assert.equal((await import(file)).r, 'NaN');
+  assert.equal((await importFile(file)).r, 'NaN');
   // The code of a direct eval is read the same way.
   writeFiles(tmp, { 'eval.mjs': 'export {};\nglobalThis.__r = eval("switch(0){case function(){} / (typeof arguments === \'object\' && 1) / 2:}");\n' });
   assert.throws(() => bundle({ entry: path.join(tmp, 'eval.mjs'), format: 'cjs' }), /the code reads `arguments`/);
@@ -1347,8 +1349,8 @@ async function runSplitEntries(tmp, files, options) {
     const res = bundle({ entries: [path.join(tmp, 'e.mjs'), path.join(tmp, 'other.mjs')], format: 'esm', minify, ...options });
     for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
     const names = res.chunks.map((c) => c.fileName);
-    const e = await import(path.join(out, names.find((n) => /^e\./.test(n))));
-    const other = await import(path.join(out, names.find((n) => /^other\./.test(n))));
+    const e = await importFile(path.join(out, names.find((n) => /^e\./.test(n))));
+    const other = await importFile(path.join(out, names.find((n) => /^other\./.test(n))));
     results.push([{ ...e }, { ...other }]);
   }
   return results;
@@ -1383,7 +1385,7 @@ test('a name that the source of a CommonJS module shows reads as undefined when 
   writeFiles(tmp, { 'missing.mjs': 'import { zz } from "./a.mjs";\nglobalThis.__r = [String(zz)];\n' });
   const file = path.join(tmp, 'missing-out.mjs');
   fs.writeFileSync(file, bundle({ entry: path.join(tmp, 'missing.mjs'), format: 'esm' }).code);
-  await assert.rejects(import(file), /does not provide an export named 'zz'/);
+  await assert.rejects(importFile(file), /does not provide an export named 'zz'/);
 }));
 
 // The eighth Sol review.
@@ -1400,7 +1402,7 @@ test('a split named import reads the values a CommonJS module had when it finish
       for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       const seen = [];
       for (const f of entries) {
-        const ns = await import(path.join(out, f.replace(/\.mjs$/, '.js')));
+        const ns = await importFile(path.join(out, f.replace(/\.mjs$/, '.js')));
         seen.push(Object.fromEntries(Object.keys(ns).map((k) => [k, String(ns[k])])));
       }
       all.push(seen);
@@ -1437,13 +1439,13 @@ test('keeping the names of a split CommonJS module touches nothing that Node wou
     fs.mkdirSync(out);
     fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
     for (const chunk of bundle({ entries: [path.join(tmp, 'r.cjs'), path.join(tmp, 'e.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
-    assert.equal((await import(path.join(out, 'r.js'))).default, 1, `minify=${minify}`);
+    assert.equal((await importFile(path.join(out, 'r.js'))).default, 1, `minify=${minify}`);
     // A property that is not enumerable is not in the namespace, with or without splitting.
     writeFiles(tmp, { 'k.mjs': 'import * as ns from "./n.cjs";\nexport const keys = Object.keys(ns).sort();\nexport const x = ns.x;\n',
       'n.cjs': 'exports.x = 1;\nObject.defineProperty(exports, "x", { enumerable: false });\n' });
     const file = path.join(out, 'k.js');
     for (const chunk of bundle({ entries: [path.join(tmp, 'k.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
-    const k = await import(file);
+    const k = await importFile(file);
     assert.deepEqual([k.keys, k.x], [['default'], undefined], `minify=${minify}`);
   }
 }));
@@ -1471,7 +1473,7 @@ test('a split CommonJS getter that throws still throws when the namespace proper
     fs.mkdirSync(out);
     fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
     for (const chunk of bundle({ entries: [path.join(tmp, 'e.mjs')], format: 'esm', splitting: true, minify }).chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
-    assert.equal((await import(path.join(out, 'e.js'))).read(), 'read x', `minify=${minify}`);
+    assert.equal((await importFile(path.join(out, 'e.js'))).read(), 'read x', `minify=${minify}`);
   }
 }));
 
@@ -1496,8 +1498,8 @@ test('multiple entries without splitting count shared dependencies once in total
     fs.mkdirSync(outUnused, { recursive: true });
     fs.writeFileSync(path.join(outUnused, 'package.json'), '{"type":"module"}');
     for (const chunk of rUnused.chunks) fs.writeFileSync(path.join(outUnused, chunk.fileName), chunk.code);
-    assert.equal((await import(path.join(outUnused, 'a.js'))).a, 1);
-    assert.equal((await import(path.join(outUnused, 'b.js'))).b, 2);
+    assert.equal((await importFile(path.join(outUnused, 'a.js'))).a, 1);
+    assert.equal((await importFile(path.join(outUnused, 'b.js'))).b, 2);
 
     const rUsed = bundle({ entries: ['/v/a.mjs', '/v/b.mjs'], splitting, format: 'esm', files: usedShared });
     assert.equal(rUsed.totalModules, 3, `used splitting=${splitting}`);
@@ -1506,8 +1508,8 @@ test('multiple entries without splitting count shared dependencies once in total
     fs.mkdirSync(outUsed, { recursive: true });
     fs.writeFileSync(path.join(outUsed, 'package.json'), '{"type":"module"}');
     for (const chunk of rUsed.chunks) fs.writeFileSync(path.join(outUsed, chunk.fileName), chunk.code);
-    assert.equal((await import(path.join(outUsed, 'a.js'))).a, 4);
-    assert.equal((await import(path.join(outUsed, 'b.js'))).b, 5);
+    assert.equal((await importFile(path.join(outUsed, 'a.js'))).a, 4);
+    assert.equal((await importFile(path.join(outUsed, 'b.js'))).b, 5);
   }
 }));
 
@@ -1523,7 +1525,7 @@ test('splitting does not read CommonJS default getter twice when default is impo
     for (const chunk of bundle({ entries: [path.join(tmp, 'a.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
     }
-    const mod = await import(path.join(out, 'a.js'));
+    const mod = await importFile(path.join(out, 'a.js'));
     assert.deepEqual(mod.result, [1, 1, 1], `minify=${minify}`);
   }
 }));
@@ -1543,7 +1545,7 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
       for (const chunk of bundle({ entries: [path.join(tmp, 'a.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(outA, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(outA, 'a.js'))).result, [true, 1], `a minify=${minify} splitting=${splitting}`);
+      assert.deepEqual((await importFile(path.join(outA, 'a.js'))).result, [true, 1], `a minify=${minify} splitting=${splitting}`);
 
       const outN = path.join(tmp, `out-n-${minify}-${splitting}`);
       fs.mkdirSync(outN, { recursive: true });
@@ -1551,7 +1553,7 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
       for (const chunk of bundle({ entries: [path.join(tmp, 'named.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(outN, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(outN, 'named.js'))).reads, 0, `named minify=${minify} splitting=${splitting}`);
+      assert.equal((await importFile(path.join(outN, 'named.js'))).reads, 0, `named minify=${minify} splitting=${splitting}`);
     }
 
     // 2. Throwing __esModule getter propagates boom:1 on default import and never fires on named-only import.
@@ -1566,7 +1568,7 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
     for (const chunk of bundle({ entries: [path.join(tmp, 'boom-d.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(outBd, chunk.fileName), chunk.code);
     }
-    await assert.rejects(() => import(path.join(outBd, 'boom-d.js')), /boom:1/, `boom-d minify=${minify}`);
+    await assert.rejects(() => importFile(path.join(outBd, 'boom-d.js')), /boom:1/, `boom-d minify=${minify}`);
 
     const outBn = path.join(tmp, `out-bn-${minify}`);
     fs.mkdirSync(outBn, { recursive: true });
@@ -1574,7 +1576,7 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
     for (const chunk of bundle({ entries: [path.join(tmp, 'boom-n.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(outBn, chunk.fileName), chunk.code);
     }
-    assert.deepEqual((await import(path.join(outBn, 'boom-n.js'))).out, [1, 0], `boom-n minify=${minify}`);
+    assert.deepEqual((await importFile(path.join(outBn, 'boom-n.js'))).out, [1, 0], `boom-n minify=${minify}`);
 
     // 3. Primitive module.exports ("hello") must not expose string.length via fn.n pre-read.
     writeFiles(tmp, {
@@ -1587,7 +1589,7 @@ test('splitting does not pre-read __esModule getter or primitive module.exports 
     for (const chunk of bundle({ entries: [path.join(tmp, 'prim-e.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(outP, chunk.fileName), chunk.code);
     }
-    assert.deepEqual((await import(path.join(outP, 'prim-e.js'))).out, ['hello', undefined], `prim minify=${minify}`);
+    assert.deepEqual((await importFile(path.join(outP, 'prim-e.js'))).out, ['hello', undefined], `prim minify=${minify}`);
   }
 }));
 
@@ -1604,7 +1606,7 @@ test('splitting evaluates a module.exports getter only once on initial load', wi
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out, 'entry.js'))).result, 1, `splitting=${splitting} minify=${minify}`);
+      assert.equal((await importFile(path.join(out, 'entry.js'))).result, 1, `splitting=${splitting} minify=${minify}`);
     }
   }
 }));
@@ -1623,7 +1625,7 @@ test('splitting handles named getters that replace module.exports without trigge
     for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(outSingle, chunk.fileName), chunk.code);
     }
-    assert.equal((await import(path.join(outSingle, 'entry1.js'))).result, 1, `m1 single minify=${minify}`);
+    assert.equal((await importFile(path.join(outSingle, 'entry1.js'))).result, 1, `m1 single minify=${minify}`);
 
     const outShared = path.join(tmp, `m1-shared-${minify}`);
     fs.mkdirSync(outShared, { recursive: true });
@@ -1631,7 +1633,7 @@ test('splitting handles named getters that replace module.exports without trigge
     for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs'), path.join(tmp, 'entry1b.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(outShared, chunk.fileName), chunk.code);
     }
-    assert.equal((await import(path.join(outShared, 'entry1.js'))).result, 1, `m1 shared minify=${minify}`);
+    assert.equal((await importFile(path.join(outShared, 'entry1.js'))).result, 1, `m1 shared minify=${minify}`);
   }
 
   // M2: named getter replaces module.exports; default and named must both see 1.
@@ -1647,7 +1649,7 @@ test('splitting handles named getters that replace module.exports without trigge
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 1], `m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry2.js'))).result, [1, 1], `m2 splitting=${splitting} minify=${minify}`);
     }
   }
 }));
@@ -1666,7 +1668,7 @@ test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and 
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.cjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry1.js'))).default, [1, 2], `m1 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry1.js'))).default, [1, 2], `m1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1684,7 +1686,7 @@ test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and 
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.cjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry2.js'))).default, { value: 1, seen: 1 }, `m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry2.js'))).default, { value: 1, seen: 1 }, `m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1701,7 +1703,7 @@ test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and 
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry3.cjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out, 'entry3.js'))).default, 0, `m3 splitting=${splitting} minify=${minify}`);
+      assert.equal((await importFile(path.join(out, 'entry3.js'))).default, 0, `m3 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1717,7 +1719,7 @@ test('CommonJS re-require, cyclic module.loaded mutation, descriptor reads, and 
     for (const chunk of bundle({ entries: [path.join(tmp, 'entry4.mjs')], format: 'esm', splitting: true, minify }).chunks) {
       fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
     }
-    assert.equal((await import(path.join(out, 'entry4.js'))).result, 1, `m4 minify=${minify}`);
+    assert.equal((await importFile(path.join(out, 'entry4.js'))).result, 1, `m4 minify=${minify}`);
   }
 }));
 
@@ -1736,7 +1738,7 @@ test('Sol 29th review: inherited module.exports on first require and zero descri
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry1.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry1.js'))).result, [1, 1], `m1 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry1.js'))).result, [1, 1], `m1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1753,7 +1755,7 @@ test('Sol 29th review: inherited module.exports on first require and zero descri
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
     }
   }
 }));
@@ -1777,7 +1779,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
           fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
         }
         try {
-          assert.equal((await import(path.join(out, 'entry1.js'))).result, 42, `m1 splitting=${splitting} minify=${minify}`);
+          assert.equal((await importFile(path.join(out, 'entry1.js'))).result, 42, `m1 splitting=${splitting} minify=${minify}`);
         } finally {
           Object.defineProperty(Object, 'getPrototypeOf', origGpo);
         }
@@ -1800,7 +1802,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry2.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry2.js'))).result, [1, 0], `m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1818,7 +1820,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry3.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out, 'entry3.js'))).result, 2, `p1 splitting=${splitting} minify=${minify}`);
+      assert.equal((await importFile(path.join(out, 'entry3.js'))).result, 2, `p1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1839,7 +1841,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
           fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
         }
         try {
-          assert.equal((await import(path.join(out, 'entry4.js'))).result, 42, `sol31-m1 splitting=${splitting} minify=${minify}`);
+          assert.equal((await importFile(path.join(out, 'entry4.js'))).result, 42, `sol31-m1 splitting=${splitting} minify=${minify}`);
         } finally {
           Object.getOwnPropertyDescriptor = origGopd;
         }
@@ -1862,7 +1864,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry5.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out, 'entry5.js'))).result, 42, `sol31-m2 splitting=${splitting} minify=${minify}`);
+      assert.equal((await importFile(path.join(out, 'entry5.js'))).result, 42, `sol31-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1881,7 +1883,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry6.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out6, chunk.fileName), chunk.code);
       }
-      await assert.rejects(import(path.join(out6, 'entry6.js')), /first x read/, `sol32-m1a splitting=${splitting} minify=${minify}`);
+      await assert.rejects(importFile(path.join(out6, 'entry6.js')), /first x read/, `sol32-m1a splitting=${splitting} minify=${minify}`);
 
       const out7 = path.join(tmp, `sol32-m1b-${splitting}-${minify}`);
       fs.mkdirSync(out7, { recursive: true });
@@ -1889,7 +1891,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry7.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out7, chunk.fileName), chunk.code);
       }
-      await assert.rejects(import(path.join(out7, 'entry7.js')), /boom:1/, `sol32-m1b splitting=${splitting} minify=${minify}`);
+      await assert.rejects(importFile(path.join(out7, 'entry7.js')), /boom:1/, `sol32-m1b splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1909,7 +1911,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
           fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
         }
         try {
-          assert.deepEqual((await import(path.join(out, 'entry8.js'))).result, [42, 0], `sol32-m2 splitting=${splitting} minify=${minify}`);
+          assert.deepEqual((await importFile(path.join(out, 'entry8.js'))).result, [42, 0], `sol32-m2 splitting=${splitting} minify=${minify}`);
         } finally {
           Object.getOwnPropertyDescriptor = origGopd;
           delete globalThis.exportsDescriptorReads;
@@ -1934,7 +1936,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry9.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry9.js'))).result, [42, 42, 42], `sol33-m1 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry9.js'))).result, [42, 42, 42], `sol33-m1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1951,7 +1953,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry10.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry10.js'))).result, [['default'], true, 1], `sol33-m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry10.js'))).result, [['default'], true, 1], `sol33-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1968,7 +1970,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry11.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry11.js'))).result, ['default', 'x'], `sol34-m1 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry11.js'))).result, ['default', 'x'], `sol34-m1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -1985,7 +1987,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry12.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry12.js'))).result, [['default'], true, 1, 0], `sol34-m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry12.js'))).result, [['default'], true, 1, 0], `sol34-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2002,7 +2004,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry13.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry13.js'))).result, [['default'], false], `sol35-m1 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry13.js'))).result, [['default'], false], `sol35-m1 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2020,7 +2022,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry14.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry14.js'))).result, [99, 42], `sol35-c2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry14.js'))).result, [99, 42], `sol35-c2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2041,7 +2043,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry15.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry15.js'))).result, [['default', 'x'], 1], `sol36-m1a splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry15.js'))).result, [['default', 'x'], 1], `sol36-m1a splitting=${splitting} minify=${minify}`);
 
       const outB = path.join(tmp, `sol36-m1b-${splitting}-${minify}`);
       fs.mkdirSync(outB, { recursive: true });
@@ -2049,7 +2051,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry15b.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(outB, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(outB, 'entry15b.js'))).result, [['default', 'restore', 'x'], 1], `sol36-m1b splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(outB, 'entry15b.js'))).result, [['default', 'restore', 'x'], 1], `sol36-m1b splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2067,7 +2069,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry16.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry16.js'))).result, [2, 3, 2], `sol36-m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry16.js'))).result, [2, 3, 2], `sol36-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2088,7 +2090,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry17.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry17.js'))).result, [['default', 'x'], 1], `sol37-m1a splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry17.js'))).result, [['default', 'x'], 1], `sol37-m1a splitting=${splitting} minify=${minify}`);
       delete globalThis.restoreDescriptor;
 
       const outB = path.join(tmp, `sol37-m1b-${splitting}-${minify}`);
@@ -2097,7 +2099,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry17b.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(outB, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(outB, 'entry17b.js'))).result, [['default', 'x'], 1], `sol37-m1b splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(outB, 'entry17b.js'))).result, [['default', 'x'], 1], `sol37-m1b splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2115,7 +2117,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry18.mjs')], format: 'esm', splitting, minify }).chunks) {
         fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
       }
-      assert.deepEqual((await import(path.join(out, 'entry18.js'))).result, [['default', 'x'], 1], `sol37-m2 splitting=${splitting} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, 'entry18.js'))).result, [['default', 'x'], 1], `sol37-m2 splitting=${splitting} minify=${minify}`);
     }
   }
 
@@ -2146,7 +2148,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         for (const chunk of bundle({ entries: entries19, format: 'esm', splitting, minify }).chunks) {
           fs.writeFileSync(path.join(out19, chunk.fileName), chunk.code);
         }
-        assert.deepEqual((await import(path.join(out19, 'entry19.js'))).result, [['default'], undefined], `sol38-m1 ${tag}`);
+        assert.deepEqual((await importFile(path.join(out19, 'entry19.js'))).result, [['default'], undefined], `sol38-m1 ${tag}`);
 
         const out20 = path.join(tmp, `sol38-m2-${tag}`);
         fs.mkdirSync(out20, { recursive: true });
@@ -2155,7 +2157,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         for (const chunk of bundle({ entries: entries20, format: 'esm', splitting, minify }).chunks) {
           fs.writeFileSync(path.join(out20, chunk.fileName), chunk.code);
         }
-        assert.deepEqual((await import(path.join(out20, 'entry20.js'))).result, [['default'], undefined], `sol38-m2 ${tag}`);
+        assert.deepEqual((await importFile(path.join(out20, 'entry20.js'))).result, [['default'], undefined], `sol38-m2 ${tag}`);
 
         const out21 = path.join(tmp, `sol38-m3-${tag}`);
         fs.mkdirSync(out21, { recursive: true });
@@ -2164,7 +2166,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         for (const chunk of bundle({ entries: entries21, format: 'esm', splitting, minify }).chunks) {
           fs.writeFileSync(path.join(out21, chunk.fileName), chunk.code);
         }
-        assert.deepEqual((await import(path.join(out21, 'entry21.js'))).result, [['default', 'x'], 1, 0], `sol38-m3 ${tag}`);
+        assert.deepEqual((await importFile(path.join(out21, 'entry21.js'))).result, [['default', 'x'], 1, 0], `sol38-m3 ${tag}`);
         delete globalThis.descriptorReads;
       }
     }
@@ -2193,7 +2195,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       const res = bundle({ entries: [path.join(tmp, `${eName}.mjs`), path.join(tmp, `${xName}.mjs`)], format: 'esm', splitting: true, minify });
       assert.ok(res.chunks.length >= 3, `sol39-${id} chunks=${res.chunks.length}`);
       for (const chunk of res.chunks) fs.writeFileSync(path.join(out, chunk.fileName), chunk.code);
-      assert.deepEqual((await import(path.join(out, `${eName}.js`))).result, [['default'], undefined, 0], `sol39-${id} minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out, `${eName}.js`))).result, [['default'], undefined, 0], `sol39-${id} minify=${minify}`);
       delete globalThis.reads;
     }
   }
@@ -2229,7 +2231,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       globalThis.reads = 0;
       Object.defineProperty(Object, 'getOwnPropertyDescriptor', { configurable: true, get() { globalThis.reads++; return realGopd; } });
       try {
-        assert.deepEqual((await import(path.join(out25, 'entry25.js'))).result, ['function', 0], `sol40-m1 minify=${minify}`);
+        assert.deepEqual((await importFile(path.join(out25, 'entry25.js'))).result, ['function', 0], `sol40-m1 minify=${minify}`);
       } finally {
         Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
         delete globalThis.reads;
@@ -2244,7 +2246,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of res26.chunks) fs.writeFileSync(path.join(out26, chunk.fileName), chunk.code);
       for (const k of fpKeys) Object.defineProperty(Function.prototype, k, { configurable: true, get() { throw new Error(`fp get ${k}`); }, set() { throw new Error(`fp set ${k}`); } });
       try {
-        assert.equal((await import(path.join(out26, 'entry26.js'))).result, 1, `sol40-m2 minify=${minify}`);
+        assert.equal((await importFile(path.join(out26, 'entry26.js'))).result, 1, `sol40-m2 minify=${minify}`);
       } finally {
         for (const k of fpKeys) delete Function.prototype[k];
       }
@@ -2259,7 +2261,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       globalThis.realGopd = realGopd;
       Object.getOwnPropertyDescriptor = (obj, key) => (key === 'x' ? { value: 99, enumerable: true } : realGopd(obj, key));
       try {
-        assert.deepEqual((await import(path.join(out27, 'entry27.js'))).result, [['default', 'x'], 1], `sol40-m3 minify=${minify}`);
+        assert.deepEqual((await importFile(path.join(out27, 'entry27.js'))).result, [['default', 'x'], 1], `sol40-m3 minify=${minify}`);
       } finally {
         Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
         delete globalThis.realGopd;
@@ -2271,8 +2273,8 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       fs.writeFileSync(path.join(out28, 'package.json'), '{"type":"module"}');
       const res28 = bundle({ entries: [path.join(tmp, 'entry28.mjs'), path.join(tmp, 'extra28.mjs')], format: 'esm', splitting: true, minify });
       for (const chunk of res28.chunks) fs.writeFileSync(path.join(out28, chunk.fileName), chunk.code);
-      assert.equal((await import(path.join(out28, 'entry28.js'))).result, 2, `sol40-c4 entry minify=${minify}`);
-      assert.equal((await import(path.join(out28, 'extra28.js'))).x, 2, `sol40-c4 extra minify=${minify}`);
+      assert.equal((await importFile(path.join(out28, 'entry28.js'))).result, 2, `sol40-c4 entry minify=${minify}`);
+      assert.equal((await importFile(path.join(out28, 'extra28.js'))).x, 2, `sol40-c4 extra minify=${minify}`);
 
       // Carbon 40 #5: CJS entry loaded via ESM import() snapshots before caller mutates default.x = 3.
       const out29 = path.join(tmp, `sol40-c5-${minify}`);
@@ -2280,9 +2282,9 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       fs.writeFileSync(path.join(out29, 'package.json'), '{"type":"module"}');
       const res29 = bundle({ entries: [path.join(tmp, 'dep29.cjs'), path.join(tmp, 'other29.mjs')], format: 'esm', splitting: true, minify });
       for (const chunk of res29.chunks) fs.writeFileSync(path.join(out29, chunk.fileName), chunk.code);
-      const m1 = await import(path.join(out29, 'dep29.js'));
+      const m1 = await importFile(path.join(out29, 'dep29.js'));
       m1.default.x = 3;
-      const m2 = await import(path.join(out29, 'other29.js'));
+      const m2 = await importFile(path.join(out29, 'other29.js'));
       assert.equal(m2.x, 1, `sol40-c5 minify=${minify}`);
     }
 
@@ -2300,7 +2302,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         fs.writeFileSync(path.join(out30a, chunk.fileName), chunk.code);
       }
       globalThis.reads = 0;
-      assert.deepEqual((await import(path.join(out30a, 'entry30.js'))).result, [1, 1], `sol41-m1 nosplit minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out30a, 'entry30.js'))).result, [1, 1], `sol41-m1 nosplit minify=${minify}`);
 
       const out30b = path.join(tmp, `sol41-m1-split-${minify}`);
       fs.mkdirSync(out30b, { recursive: true });
@@ -2309,8 +2311,8 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         fs.writeFileSync(path.join(out30b, chunk.fileName), chunk.code);
       }
       globalThis.reads = 0;
-      assert.deepEqual((await import(path.join(out30b, 'entry30.js'))).result, [1, 1], `sol41-m1 split entry1 minify=${minify}`);
-      assert.deepEqual((await import(path.join(out30b, 'extra30.js'))).result, [1, 1], `sol41-m1 split entry2 minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out30b, 'entry30.js'))).result, [1, 1], `sol41-m1 split entry1 minify=${minify}`);
+      assert.deepEqual((await importFile(path.join(out30b, 'extra30.js'))).result, [1, 1], `sol41-m1 split entry2 minify=${minify}`);
       delete globalThis.reads;
     }
 
@@ -2328,8 +2330,8 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
         fs.writeFileSync(path.join(out31, chunk.fileName), chunk.code);
       }
       try {
-        assert.equal((await import(path.join(out31, 'side31.js'))).result, 0, `sol42-m1 side minify=${minify}`);
-        assert.equal((await import(path.join(out31, 'named31.js'))).result, 7, `sol42-m1 named minify=${minify}`);
+        assert.equal((await importFile(path.join(out31, 'side31.js'))).result, 0, `sol42-m1 side minify=${minify}`);
+        assert.equal((await importFile(path.join(out31, 'named31.js'))).result, 7, `sol42-m1 named minify=${minify}`);
       } finally {
         delete Object.prototype.value;
       }
@@ -2349,7 +2351,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry43a.mjs')], format: 'esm', splitting: false, treeshake: true, minify }).chunks) {
         fs.writeFileSync(path.join(out43a, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out43a, 'entry43a.js'))).result, '7', `sol43-m1 minify=${minify}`);
+      assert.equal((await importFile(path.join(out43a, 'entry43a.js'))).result, '7', `sol43-m1 minify=${minify}`);
 
       const out43b = path.join(tmp, `sol43-m2-${minify}`);
       fs.mkdirSync(out43b, { recursive: true });
@@ -2357,7 +2359,7 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'entry43b.mjs')], format: 'esm', splitting: false, treeshake: true, minify }).chunks) {
         fs.writeFileSync(path.join(out43b, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out43b, 'entry43b.js'))).result, 1, `sol43-m2 minify=${minify}`);
+      assert.equal((await importFile(path.join(out43b, 'entry43b.js'))).result, 1, `sol43-m2 minify=${minify}`);
     }
 
     // Sol 46th M2: split export * and named import of same CJS getter evaluate getter once.
@@ -2373,8 +2375,8 @@ test('Sol 30th review + Carbon consult: external throwing getter, prototype Prox
       for (const chunk of bundle({ entries: [path.join(tmp, 'a46.mjs'), path.join(tmp, 'b46.mjs')], format: 'esm', splitting: true, minify }).chunks) {
         fs.writeFileSync(path.join(out46, chunk.fileName), chunk.code);
       }
-      assert.equal((await import(path.join(out46, 'a46.js'))).x, 7, `sol46-m2 a minify=${minify}`);
-      assert.equal((await import(path.join(out46, 'b46.js'))).result, 7, `sol46-m2 b minify=${minify}`);
+      assert.equal((await importFile(path.join(out46, 'a46.js'))).x, 7, `sol46-m2 a minify=${minify}`);
+      assert.equal((await importFile(path.join(out46, 'b46.js'))).result, 7, `sol46-m2 b minify=${minify}`);
     }
   } finally {
     Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);

@@ -1023,8 +1023,9 @@ class DependencyGraph {
           (this.resolver.tsconfigPath && toPosix(path.resolve(this.resolver.tsconfigPath)) === key)) {
         manifestChanged = true;
       }
-      const kindNow = this.fileMap ? (hasOwn(this.fileMap, key) ? 'file' : 'none') : kindOnDisk(key);
-      const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(key);
+      const diskPath = this.fileMap ? key : path.resolve(key);
+      const kindNow = this.fileMap ? (hasOwn(this.fileMap, key) ? 'file' : 'none') : kindOnDisk(diskPath);
+      const dir = this.fileMap ? path.posix.dirname(key) : path.dirname(diskPath);
       touchedDirs.add(dir);
       const prevKind = kindBefore.get(key);
       if (prevKind !== kindNow) {
@@ -1033,7 +1034,7 @@ class DependencyGraph {
       }
       if (prevKind === 'dir' || kindNow === 'dir') {
         existenceChanged = true;
-        appearedOrGoneDirs.add(key);
+        appearedOrGoneDirs.add(diskPath);
       }
     }
     // A content-only change leaves every directory listing as it was. A new or removed file changes
@@ -1171,9 +1172,12 @@ class DependencyGraph {
     if (node && node.analysis) return 'file';
     if (this.fileMap) return 'none';
     const cache = this.resolver && this.resolver.dirCache;
-    const entries = cache instanceof Map ? cache.get(path.dirname(file)) : undefined;
+    const diskPath = path.resolve(file);
+    const entries = cache instanceof Map
+      ? (cache.get(path.dirname(diskPath)) ?? cache.get(path.dirname(file)))
+      : undefined;
     if (!entries) return 'none';
-    const base = path.basename(file);
+    const base = path.basename(diskPath);
     if (entries.files && entries.files.has(base)) return 'file';
     if (entries.dirs && entries.dirs.has(base)) return 'dir';
     return 'none';
