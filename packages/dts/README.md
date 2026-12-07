@@ -48,3 +48,8 @@ export default defineConfig({
 npx pulsec-dts --bundle --tsconfig tsconfig.json --out dist/index.d.ts src/index.ts
 npx pulsec-dts --out-dir dist/types --tsconfig tsconfig.json src
 ```
+
+## Notes on Single-File `.d.ts` Bundling
+
+When an internal module is re-exported as a synthesized namespace (`export * as ns from "./dep"`) and `"./dep"` itself has `export * from "ext"`, `@pulsec/dts` resolves `"ext"`'s `.d.ts` entry from `files` or `node_modules` (`package.json` `"exports"` / `"types"` / `"typings"` or `index.d.ts`) so both runtime value properties (`Omit<typeof _star, "default">`) and type members (`ns.SomeType`) are preserved on `ns`. If `"ext"` has no `.d.ts` available in `files` or `node_modules` at bundle time (for example, an unresolvable ambient `declare module "ext"`), TypeScript's single-file declaration grammar (`TS1194` / `TS2440`) only permits forwarding `"ext"`'s value shape via `typeof _star`; provide `"ext"`'s `.d.ts` in `node_modules` or `files` when `ns.SomeType` type-member access is needed.
+

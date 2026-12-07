@@ -64,7 +64,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.4.1"
+    "pulsec": "^0.4.6"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"

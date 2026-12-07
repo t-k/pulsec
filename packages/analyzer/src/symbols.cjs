@@ -173,17 +173,20 @@ function collectPatternBindingsFromParen(code, openParenPos, len, outNames) {
 function collectPatternNamesInSpan(code, start, end, outNames, inObjPattern) {
   let i = start;
   let expectBinding = true;
+  let inObjTarget = false;
   while (i < end) {
     i = skipTrivia(code, i, end);
     if (i >= end) break;
     const cc = code.charCodeAt(i);
     if (cc === 44) { // ','
       expectBinding = true;
+      inObjTarget = false;
       i++;
       continue;
     }
     if (cc === 46 && i + 2 < end && code.charCodeAt(i + 1) === 46 && code.charCodeAt(i + 2) === 46) {
       expectBinding = true;
+      inObjTarget = true;
       i += 3;
       continue;
     }
@@ -193,16 +196,10 @@ function collectPatternNamesInSpan(code, start, end, outNames, inObjPattern) {
         collectPatternNamesInSpan(code, i + 1, close - 1, outNames, true);
         i = close;
         expectBinding = false;
+        inObjTarget = false;
         continue;
       }
-      if (cc === 91) { // '['
-        const close = skipBalancedSimple(code, i, end, 91, 93);
-        collectPatternNamesInSpan(code, i + 1, close - 1, outNames, false);
-        i = close;
-        expectBinding = false;
-        continue;
-      }
-      if (inObjPattern && (cc === 39 || cc === 34 || cc === 91)) {
+      if (inObjPattern && !inObjTarget && (cc === 39 || cc === 34 || cc === 91)) {
         if (cc === 91) i = skipBalancedSimple(code, i, end, 91, 93);
         else {
           const q = cc;
@@ -218,9 +215,18 @@ function collectPatternNamesInSpan(code, start, end, outNames, inObjPattern) {
         if (i < end && code.charCodeAt(i) === 58) {
           i++;
           expectBinding = true;
+          inObjTarget = true;
         } else {
           expectBinding = false;
         }
+        continue;
+      }
+      if (cc === 91) { // '['
+        const close = skipBalancedSimple(code, i, end, 91, 93);
+        collectPatternNamesInSpan(code, i + 1, close - 1, outNames, false);
+        i = close;
+        expectBinding = false;
+        inObjTarget = false;
         continue;
       }
       const id = scanJsIdent(code, i, end);
@@ -230,15 +236,17 @@ function collectPatternNamesInSpan(code, start, end, outNames, inObjPattern) {
           continue;
         }
         const nextPos = skipTrivia(code, id.end, end);
-        if (inObjPattern && nextPos < end && code.charCodeAt(nextPos) === 58) {
+        if (inObjPattern && !inObjTarget && nextPos < end && code.charCodeAt(nextPos) === 58) {
           // `{ propKey: targetPattern }`
           i = nextPos + 1;
           expectBinding = true;
+          inObjTarget = true;
           continue;
         }
         if (id.word !== 'this') outNames.push(id.word);
         i = id.end;
         expectBinding = false;
+        inObjTarget = false;
         continue;
       }
     }
@@ -767,6 +775,53 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         i += 2;
         continue;
       }
+    }
+
+    // Numeric literals (`123`, `0xff`, `.5`, `1e-3`, `1n`)
+    if ((cc >= 48 && cc <= 57) || (cc === 46 && i + 1 < len && code.charCodeAt(i + 1) >= 48 && code.charCodeAt(i + 1) <= 57)) {
+      if (cc === 48 && i + 1 < len) {
+        const nx = code.charCodeAt(i + 1);
+        if (nx === 120 || nx === 88 || nx === 98 || nx === 66 || nx === 111 || nx === 79) {
+          i += 2;
+          while (i < len && (isIdentPart(code.charCodeAt(i)) || code.charCodeAt(i) === 95)) i++;
+          prevNonWs = 'num';
+          prevWord = '';
+          canStartRegex = false;
+          stmtStart = false;
+          expectingDeclKind = '';
+          justDeclaredVar = false;
+          continue;
+        }
+      }
+      while (i < len && ((code.charCodeAt(i) >= 48 && code.charCodeAt(i) <= 57) || code.charCodeAt(i) === 95)) i++;
+      if (i < len && code.charCodeAt(i) === 46 && !(i + 1 < len && code.charCodeAt(i + 1) === 46)) {
+        i++;
+        while (i < len && ((code.charCodeAt(i) >= 48 && code.charCodeAt(i) <= 57) || code.charCodeAt(i) === 95)) i++;
+      }
+      if (i < len && (code.charCodeAt(i) === 101 || code.charCodeAt(i) === 69)) {
+        i++;
+        if (i < len && (code.charCodeAt(i) === 43 || code.charCodeAt(i) === 45)) i++;
+        while (i < len && ((code.charCodeAt(i) >= 48 && code.charCodeAt(i) <= 57) || code.charCodeAt(i) === 95)) i++;
+      }
+      if (i < len && code.charCodeAt(i) === 110) i++;
+      prevNonWs = 'num';
+      prevWord = '';
+      canStartRegex = false;
+      stmtStart = false;
+      expectingDeclKind = '';
+      justDeclaredVar = false;
+      continue;
+    }
+
+    // Spread / rest `...` (never member access `.`)
+    if (cc === 46 && i + 2 < len && code.charCodeAt(i + 1) === 46 && code.charCodeAt(i + 2) === 46) {
+      prevNonWs = '...';
+      prevWord = '';
+      canStartRegex = true;
+      stmtStart = false;
+      justDeclaredVar = false;
+      i += 3;
+      continue;
     }
 
     // Arrow `=>`

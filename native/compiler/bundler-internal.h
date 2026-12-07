@@ -412,6 +412,7 @@ typedef struct {
   bool uses_args_helper;
   bool uses_val_helper;
   bool uses_write_trap;
+  bool uses_ext_snap;
   int32_t chunk_id;        /* assigned chunk index in Stage 4 */
   const bnd_helper_names_t *hn; /* the bundle's helper names (NULL: the fixed names) */
 } bnd_mod_t;

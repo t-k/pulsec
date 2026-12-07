@@ -2347,8 +2347,9 @@ done:
  * the frame depth that was current before its arrow, so an arrow can never leave a frame behind. */
 typedef struct {
   uint32_t close_tok;    /* index of the `)` that ends the parameter list */
-  uint32_t saved_fdepth; /* frame depth outside the function */
-  bool has_block_body;   /* function or method: `{` follows the `)`; false for an arrow (`=>` follows) */
+  uint32_t saved_fdepth; /* frame depth outside the function or catch clause */
+  bool has_block_body;   /* function, method, or catch: `{` follows the `)`; false for an arrow (`=>` follows) */
+  bool is_catch_list;    /* true for `catch (...) { ... }` (lexical block scope, not a function scope) */
 } bnd_arrow_params_t;
 
 typedef struct {
@@ -2366,7 +2367,7 @@ typedef struct {
   uint32_t concise_cap;
 } bnd_arrow_scopes_t;
 
-static bool bnd_arrow_push_params(bnd_arrow_scopes_t *a, uint32_t close_tok, uint32_t saved_fdepth, bool has_block_body) {
+static bool bnd_arrow_push_params(bnd_arrow_scopes_t *a, uint32_t close_tok, uint32_t saved_fdepth, bool has_block_body, bool is_catch_list) {
   if (a->params_sp >= a->params_cap) {
     if (a->params_cap > (UINT32_MAX >> 1) / (uint32_t)sizeof(bnd_arrow_params_t)) return false;
     uint32_t nc = a->params_cap ? a->params_cap * 2U : 16U;
@@ -2375,7 +2376,7 @@ static bool bnd_arrow_push_params(bnd_arrow_scopes_t *a, uint32_t close_tok, uin
     a->params = na;
     a->params_cap = nc;
   }
-  a->params[a->params_sp++] = (bnd_arrow_params_t){ close_tok, saved_fdepth, has_block_body };
+  a->params[a->params_sp++] = (bnd_arrow_params_t){ close_tok, saved_fdepth, has_block_body, is_catch_list };
   return true;
 }
 
@@ -2490,11 +2491,11 @@ static bool bnd_kw_begins_expression(const uint8_t *src, const bnd_tok_t *toks, 
 /* True when the `:` at `colon` certainly is that of a conditional `a ? b : c` in the block opened at
  * `blk_open`: its `?` is found before the start of the statement, looking backwards over balanced
  * brackets. False for a label or a `case`, and whenever that is not certain. */
-static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, uint32_t blk_open, uint32_t colon) {
+static bool bnd_colon_is_conditional_from(const uint8_t *src, const bnd_tok_t *toks, uint32_t start_tok, uint32_t colon, bool allow_case) {
   uint32_t depth = 0;
   /* `:` of conditionals passed on the way back, each closing a `?` further back (`case c ? 0 : 1:`) */
   uint32_t closed = 0;
-  for (uint32_t i = colon; i-- > blk_open + 1U; ) {
+  for (uint32_t i = colon; i-- > start_tok; ) {
     const bnd_tok_t *t = &toks[i];
     if (t->kind == BT_TEMPLATE) {
       /* Backwards, a chunk that closes a substitution (`}...`) enters one and `...${` leaves it. */
@@ -2519,10 +2520,16 @@ static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, 
       continue;
     }
     if (b_is_p(src, t, ';')) return false;
-    if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS) &&
-        (b_tok_eq(src, t, "case", 4U) || b_tok_eq(src, t, "default", 7U))) return false;
+    if (t->kind == BT_IDENT && !(t->flags & BTF_PROP_ACCESS)) {
+      if (b_tok_eq(src, t, "case", 4U)) return allow_case && closed == 0U;
+      if (b_tok_eq(src, t, "default", 7U)) return false;
+    }
   }
   return false;
+}
+
+static bool bnd_colon_is_conditional(const uint8_t *src, const bnd_tok_t *toks, uint32_t blk_open, uint32_t colon) {
+  return bnd_colon_is_conditional_from(src, toks, blk_open + 1U, colon, false);
 }
 
 /* keepNames: records on declaration `di` whether the initializer of the declarator named at `toks[name_tk]` is an
@@ -3478,6 +3485,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
     /* Set by the `function` handler: index of the `(` that opens the function's parameter list, and the
      * hash of the name a function expression binds inside itself (0 = none). */
     uint32_t fn_params_open = UINT32_MAX;
+    uint32_t catch_params_open = UINT32_MAX;
     uint64_t fn_params_self_h = 0;
     /* Set by the `)` that ends a function's or method's parameter list for the `{` that follows it. */
     bool pending_fn_body = false;
@@ -3554,24 +3562,26 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
          * the `=>` (arrow) finds the frame through `arrows.params` and hands it to the body. */
         {
           const bool is_fn_list = (fn_params_open == k);
+          const bool is_catch_list = (!is_fn_list && catch_params_open == k);
           fn_params_open = UINT32_MAX;
+          catch_params_open = UINT32_MAX;
           uint32_t pcp = find_close(src, toks, te + 1U, k, '(', ')');
-          const bool is_arrow_list = !is_fn_list && pcp + 1U <= te && toks[pcp + 1U].kind == BT_PUNCT &&
+          const bool is_arrow_list = !is_fn_list && !is_catch_list && pcp + 1U <= te && toks[pcp + 1U].kind == BT_PUNCT &&
             toks[pcp + 1U].len == 2U && src[toks[pcp + 1U].start] == '=' && src[toks[pcp + 1U].start + 1U] == '>';
-          const bool is_method_list = !is_fn_list && !is_arrow_list && pcp + 1U <= te && b_is_p(src, &toks[pcp + 1U], '{') &&
+          const bool is_method_list = !is_fn_list && !is_catch_list && !is_arrow_list && pcp + 1U <= te && b_is_p(src, &toks[pcp + 1U], '{') &&
             obj_sp > 0 && obj_sp <= nest_cap && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U) &&
             k > ts && (b_is_p(src, &toks[k - 1U], ']') || toks[k - 1U].kind == BT_IDENT ||
                        toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_NUMBER);
-          if (pcp <= te && (is_fn_list || is_arrow_list || is_method_list)) {
+          if (pcp <= te && (is_fn_list || is_catch_list || is_arrow_list || is_method_list)) {
             if (!bnd_ensure_frames(&frames, &fcap, fdepth + 2U)) goto oom;
             bnd_local_frame_t *paf = &frames[fdepth + 1U];
             paf->count = 0;
-            paf->is_fn_frame = true;
-            if (has_arguments_name && !is_arrow_list && !bnd_frame_add(m, paf, bnd_fnv1a_cstr("arguments"))) goto oom;
+            paf->is_fn_frame = !is_catch_list;
+            if (has_arguments_name && !is_arrow_list && !is_catch_list && !bnd_frame_add(m, paf, bnd_fnv1a_cstr("arguments"))) goto oom;
             /* A named function expression binds its own name inside itself only. */
             if (is_fn_list && fn_params_self_h) bnd_frame_add(m, paf, fn_params_self_h);
             bnd_collect_params_to_frame(m, src, toks, k, pcp, paf);
-            if (!bnd_arrow_push_params(&arrows, pcp, fdepth, !is_arrow_list)) goto oom;
+            if (!bnd_arrow_push_params(&arrows, pcp, fdepth, !is_arrow_list, is_catch_list)) goto oom;
             fdepth++;
           }
         }
@@ -3589,14 +3599,16 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         bnd_arrow_leave_bracket(&arrows, BND_NEST(), &fdepth);
         if (arrows.params_sp > 0U && arrows.params[arrows.params_sp - 1U].close_tok == k &&
             arrows.params[arrows.params_sp - 1U].has_block_body) {
-          /* End of a function's or method's parameter list: its frame becomes the frame of the body. */
-          const uint32_t saved_fdepth = arrows.params[--arrows.params_sp].saved_fdepth;
+          /* End of a function's, method's, or catch clause's parameter list: its frame becomes the frame of the body. */
+          const bnd_arrow_params_t popped = arrows.params[--arrows.params_sp];
           if (k + 1U <= te && b_is_p(src, &toks[k + 1U], '{')) {
-            pending_fn_brace = true;
-            pending_fn_body = true;
+            if (!popped.is_catch_list) {
+              pending_fn_brace = true;
+              pending_fn_body = true;
+            }
             for_body_reuses_frame = true;
-          } else if (fdepth > saved_fdepth) {
-            fdepth = saved_fdepth;
+          } else if (fdepth > popped.saved_fdepth) {
+            fdepth = popped.saved_fdepth;
           }
         }
         if (for_paren_depth > 0) {
@@ -3781,6 +3793,22 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
       }
 
       if (toks[k].kind != BT_IDENT || (toks[k].flags & BTF_PROP_ACCESS)) continue;
+
+      /* `catch (...) { ... }` binds a lexical block parameter frame without creating a function scope */
+      if (b_tok_eq(src, &toks[k], "catch", 5U) &&
+          !(obj_sp > 0 && obj_sp <= nest_cap && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U))) {
+        if (k + 1U <= te && b_is_p(src, &toks[k + 1U], '(')) catch_params_open = k + 1U;
+        continue;
+      }
+
+      /* `break <label>` / `continue <label>`: the label is in the label namespace, never a value reference */
+      if ((b_tok_eq(src, &toks[k], "break", 5U) || b_tok_eq(src, &toks[k], "continue", 8U)) &&
+          !(obj_sp > 0 && obj_sp <= nest_cap && (obj_stack[obj_sp - 1U] == 1U || obj_stack[obj_sp - 1U] == 2U))) {
+        if (k + 1U <= te && !(toks[k + 1U].flags & BTF_HAD_NL) && toks[k + 1U].kind == BT_IDENT) {
+          k++;
+        }
+        continue;
+      }
 
       /* `for` / `for await` header tracking for contextual `of` keyword */
       if (b_tok_eq(src, &toks[k], "for", 3U)) {
@@ -4037,6 +4065,17 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         /* Class method declaration `foo(...) { ... }` (not a call expression!) */
         uint32_t cp = find_close(src, toks, te + 1U, k + 1U, '(', ')');
         if (cp + 1U <= te && b_is_p(src, &toks[cp + 1U], '{')) continue;
+      }
+
+      /* Statement label `label: ...` (distinct from ternary `cond ? a : b` and `case x:`) */
+      if (k + 1U <= te && b_is_p(src, &toks[k + 1U], ':') &&
+          !(obj_sp > 0 && obj_sp <= nest_cap && obj_stack[obj_sp - 1U] == 1U)) {
+        const bnd_tok_t *prev_lbl = k > ts ? &toks[k - 1U] : NULL;
+        bool is_val_colon = bnd_colon_is_conditional_from(src, toks, ts, k + 1U, true) ||
+                            (prev_lbl && b_is_p(src, prev_lbl, ':')
+                               ? bnd_colon_is_conditional_from(src, toks, ts, k - 1U, true)
+                               : bnd_kw_begins_expression(src, toks, ts, k));
+        if (!is_val_colon) continue;
       }
 
       /* Free `require('...')` detection (skip `require.resolve`, skip shadowed/declared `require`, skip explicit ESM) */

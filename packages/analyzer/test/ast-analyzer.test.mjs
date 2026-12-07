@@ -127,3 +127,115 @@ test('Track C-1 Symbol Usage: regex literals, optional chaining, Unicode escapes
   assert.ok(edgeUsage.bindings.find((b) => b.local === 'usedDiv')?.used);
   assert.ok(edgeUsage.bindings.find((b) => b.local === '𐐷astral')?.used);
 });
+
+test('Round 1 review fixes: for-loop lexical scope, strict vs sloppy block function hoisting, TDZ, computed pattern keys, and O(1) root bindings', () => {
+  // 1. `for (let/const require ...)` does NOT leak past loop body (both `{ ... }` and single-statement body)
+  assert.deepEqual(
+    analyzeModule('for (let require of []) { require("./local"); }\nrequire("./real");\n', { file: 'loop1.js' }).requires.map(r => r.specifier),
+    ['./real'],
+  );
+  assert.deepEqual(
+    analyzeModule('for (const require of []) require("./local");\nrequire("./real-after-single");\n', { file: 'loop2.js' }).requires.map(r => r.specifier),
+    ['./real-after-single'],
+  );
+
+  // 2. Strict mode / ES module block-scoped `function require() {}` does NOT hoist to enclosing function scope
+  assert.deepEqual(
+    analyzeModule('export function f() { { function require() {} } return require("./real-esm"); }\n', { file: 'mod.ts' }).requires.map(r => r.specifier),
+    ['./real-esm'],
+  );
+  assert.deepEqual(
+    analyzeModule('export function f() { require("./real-before"); { function require() {} } }\n', { file: 'mod.ts' }).requires.map(r => r.specifier),
+    ['./real-before'],
+  );
+  assert.deepEqual(
+    analyzeModule('"use strict";\nfunction f() { { function require() {} } return require("./real-strict"); }\n', { file: 'strict.js' }).requires.map(r => r.specifier),
+    ['./real-strict'],
+  );
+  // Sloppy CommonJS (without ESM or `"use strict"`) hoists block `function require` to enclosing function
+  assert.deepEqual(
+    analyzeModule('function f() { if (true) { require("./shadowed-sloppy"); } { function require() {} } }\n', { file: 'sloppy.cjs' }).requires,
+    [],
+  );
+
+  // 3. TDZ before `let` / `const` / `class` in the same scope shadows CJS `require` / `module` / `exports`
+  assert.deepEqual(
+    analyzeModule('function f() { require("ghost"); const require = x => x; return require; }\n', { file: 'tdz1.js' }).requires,
+    [],
+  );
+  assert.deepEqual(
+    analyzeModule('exports.x = 1;\nlet exports = {};\n', { file: 'tdz2.js' }).cjsExports,
+    [],
+  );
+  assert.deepEqual(
+    analyzeModule('module.exports = 1;\nclass module {}\n', { file: 'tdz3.js' }).cjsExports,
+    [],
+  );
+  // Computed key `{ [require]: a }` in parameter destructuring does NOT shadow `require`
+  assert.deepEqual(
+    analyzeModule('function f({ [require]: a }) { return require("./not-shadowed"); }\n', { file: 'comp-key.js' }).requires.map(r => r.specifier),
+    ['./not-shadowed'],
+  );
+
+  // 4. Type alias ASI before side-effect statements (`type A = "x"\nfoo()`, `[1]\nfoo()`, `B\n(foo())`)
+  for (const src of [
+    'type A = "x"\nfoo()\n',
+    'type A = 1\nfoo()\n',
+    'type A = `a`\nfoo()\n',
+    'type A = [1]\nfoo()\n',
+    'type A = -1\nfoo()\n',
+    'type A = 1n\nfoo()\n',
+    'type A = B\n(foo())\n',
+    'type A = B\n[foo()]\n',
+    'type A = B\nnew Foo()\n',
+  ]) {
+    const r = analyzeModule(src, { file: 'asi.ts' });
+    assert.equal(r.sideEffectStatus, 'effectful', `Expected effectful for:\n${src}`);
+    assert.equal(r.sideEffectFreeHint, false);
+  }
+
+  // 5. O(1) root binding hash table: 16,000 top-level `const nameN = 1;` declarations analyze well under 100ms
+  const lines = [];
+  for (let i = 0; i < 16000; i++) lines.push(`const name${i} = 1;`);
+  const bigSrc = lines.join('\n');
+  const t0 = performance.now();
+  const bigRes = analyzeModule(bigSrc, { file: 'big.js' });
+  const elapsed = performance.now() - t0;
+  assert.equal(bigRes.sideEffectStatus, 'pure');
+  assert.ok(elapsed < 100, `Expected 16k declarations in <100ms, got ${elapsed.toFixed(1)}ms`);
+});
+
+test('Round 1 review fixes: symbol usage for ?.5 ternary division, computed destructuring keys, and spread operators', () => {
+  // `?.5 / x / 2` ternary division
+  {
+    const src = 'import { x } from "./dep";\nexport const f = a => a ?.5 / x / 2 : 0;\n';
+    const usage = analyzeModuleSymbolUsage('ternary.js', src, analyzeModule(src, { file: 'ternary.js' }));
+    assert.equal(usage.bindings.find(b => b.local === 'x')?.used, true);
+  }
+
+  // Computed destructuring keys `{ [x]: a }` across function, arrow, catch, nested, and default value
+  for (const body of [
+    'export function f({ [x]: a }) { return a; }',
+    'export const f = ({ [x]: a }) => a;',
+    'export const f = ({ [x + 1]: a = 1 }) => a;',
+    'export const f = ({ nested: { [x.k]: a } }) => a;',
+    'export function f() { try {} catch ({ [x]: a }) { return a; } }',
+    'export async function* f({ [x]: a }) { yield a; }',
+  ]) {
+    const src = `import { x } from "./dep.js";\n${body}\n`;
+    const usage = analyzeModuleSymbolUsage('comp.js', src, analyzeModule(src, { file: 'comp.js' }));
+    assert.equal(usage.bindings.find(b => b.local === 'x')?.used, true, body);
+  }
+
+  // Spread `...x` in object, array, and call arguments
+  for (const body of [
+    'export const a = { ...x };',
+    'export const a = [...x];',
+    'export const a = fn(...x);',
+  ]) {
+    const src = `import { x } from "./dep.js";\n${body}\n`;
+    const usage = analyzeModuleSymbolUsage('spread.js', src, analyzeModule(src, { file: 'spread.js' }));
+    assert.equal(usage.bindings.find(b => b.local === 'x')?.used, true, body);
+  }
+});
+

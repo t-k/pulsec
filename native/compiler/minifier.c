@@ -1218,6 +1218,17 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     /* String literal */
     if (c == '\'' || c == '"') {
+      if (MIN_DIRECTLY_IN_BRACE() && brace_is_obj.data[brace_is_obj.len - 1U] >= MIN_BRACE_CLASS_EXPR &&
+          code_had_nl && brace_cls_eq.data[brace_cls_eq.len - 1U] != 0U) {
+        uint32_t pi = last_code_tok(out);
+        if (pi != UINT32_MAX) {
+          const min_tok_t *pt = &out->items[pi];
+          bool pt_ends_expr = (pt->flags & MTF_EXPR_VALUE) != 0U ||
+                              (pt->kind == MT_PUNCT && pt->len == 1U &&
+                               (pt->first_ch == ')' || pt->first_ch == ']' || pt->first_ch == '}'));
+          if (pt_ends_expr) brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
+        }
+      }
       uint32_t s = pos;
       pos = scan_string_end(src, len, pos + 1U, c);
       min_tok_t t = { s, pos - s, -1, flags | MTF_EXPR_VALUE, MT_STRING, c };
@@ -1350,6 +1361,17 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
 
     /* Number literal */
     if (is_digit(c) || (c == '.' && pos + 1U < len && is_digit(src[pos + 1U]))) {
+      if (MIN_DIRECTLY_IN_BRACE() && brace_is_obj.data[brace_is_obj.len - 1U] >= MIN_BRACE_CLASS_EXPR &&
+          code_had_nl && brace_cls_eq.data[brace_cls_eq.len - 1U] != 0U) {
+        uint32_t pi = last_code_tok(out);
+        if (pi != UINT32_MAX) {
+          const min_tok_t *pt = &out->items[pi];
+          bool pt_ends_expr = (pt->flags & MTF_EXPR_VALUE) != 0U ||
+                              (pt->kind == MT_PUNCT && pt->len == 1U &&
+                               (pt->first_ch == ')' || pt->first_ch == ']' || pt->first_ch == '}'));
+          if (pt_ends_expr) brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
+        }
+      }
       uint32_t s = pos;
       bool has_dot = false;
       pos = scan_number_end(src, len, pos, &has_dot);

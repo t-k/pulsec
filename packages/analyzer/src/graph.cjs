@@ -17,7 +17,7 @@ function normalizeFileMap(rawFiles) {
   if (!rawFiles) return null;
   const out = Object.create(null);
   for (const [k, v] of Object.entries(rawFiles)) {
-    out[normalizeVirtualPath(k)] = v;
+    out[normalizeVirtualPath(k)] = v instanceof Uint8Array ? Uint8Array.prototype.slice.call(v) : v;
   }
   return out;
 }

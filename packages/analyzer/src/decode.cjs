@@ -30,7 +30,9 @@ const {
 // file name says plain JavaScript, where `a < b > c` is always a comparison and never type
 // arguments. Without a file name, or for TypeScript names, the analyzer's context rules decide.
 const OPT_PLAIN_JS = 1 << 4;
+const OPT_ESM_FILE = 1 << 5;
 const PLAIN_JS_FILE = /\.(?:[cm]?js|jsx)$/i;
+const ESM_EXT_FILE = /\.(?:mjs|mts)$/i;
 
 function buildNativeOpts(options) {
   let opts = OPT_CJS;
@@ -41,7 +43,10 @@ function buildNativeOpts(options) {
   } else if (typeof options.file === 'string' && /\.[jt]sx$/i.test(options.file)) {
     opts |= OPT_TSX;
   }
-  if (typeof options.file === 'string' && PLAIN_JS_FILE.test(options.file)) opts |= OPT_PLAIN_JS;
+  if (typeof options.file === 'string') {
+    if (PLAIN_JS_FILE.test(options.file)) opts |= OPT_PLAIN_JS;
+    if (ESM_EXT_FILE.test(options.file)) opts |= OPT_ESM_FILE;
+  }
   return opts;
 }
 

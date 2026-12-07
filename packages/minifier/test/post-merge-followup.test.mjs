@@ -211,3 +211,27 @@ test('Class field ASI before operator-spelled field vs multiline binary in/insta
     assert.deepEqual(new Function(out.code)(), [1, true, 7, true, true], out.code);
   }
 });
+
+test('Round 1 review fixes: class field ASI resets before string-named and number-named fields preceding operator-spelled fields', () => {
+  for (const identifiers of [false, true]) {
+    const src = `
+      class C {
+        x = 1
+        "a"
+        in
+        g() { return 42; }
+        static y = 2
+        2
+        instanceof
+        h() { return 99; }
+      }
+      return (() => {
+        const c = new C();
+        return [c.x, "a" in c, "in" in c, c.g(), C.y, 2 in c, "instanceof" in c, c.h()];
+      })();
+    `;
+    const out = minify(src, { whitespace: true, identifiers, syntax: true, module: false });
+    assert.deepEqual(new Function(out.code)(), [1, true, true, 42, 2, true, true, 99], out.code);
+  }
+});
+

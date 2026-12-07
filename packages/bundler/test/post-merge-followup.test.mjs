@@ -726,3 +726,172 @@ test('PICT 2-way matrix: all 65 bundler-followup-postmerge.tsv rows pass', async
     }
   }
 });
+
+test('Round 1 review fixes: catch parameter and label shadowing of external/CJS imports across all configs', async () => {
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'dep.cjs': 'exports.x = 1;\n',
+      'entry.mjs': `
+        import { error, warn } from "node:console";
+        import { x } from "./dep.cjs";
+        export function run() {
+          let r1, r2, r3 = 0, r4;
+          try { throw new Error("boom"); } catch (error) { r1 = error.message; }
+          try { throw { warn: "destr" }; } catch ({ warn }) { r2 = warn; }
+          error: for (let i = 0; i < 3; i++) {
+            if (i === 1) continue error;
+            r3 += 10;
+            if (i === 2) break error;
+          }
+          try { throw 10; } catch (x) { x = 2; x++; r4 = x; }
+          return [r1, r2, r3, r4, x, typeof error, typeof warn];
+        }
+      `,
+    }, cfg);
+    assert.deepEqual(value, ['boom', 'destr', 20, 3, 1, 'function', 'function'], JSON.stringify(cfg));
+  }
+});
+
+test('Round 1 review fixes: userland trailing-slash and non-builtin subpath packages bundle from node_modules', async () => {
+  for (const cfg of SIX_CONFIGS) {
+    const { value, chunks } = await runBundled({
+      'node_modules/buffer/package.json': '{"name":"buffer","main":"index.js"}\n',
+      'node_modules/buffer/index.js': 'exports.Buffer = { from: (s) => "userland:" + s };\n',
+      'node_modules/events/package.json': '{"name":"events","main":"index.js"}\n',
+      'node_modules/events/index.js': 'exports.tag = "events-userland";\n',
+      'node_modules/util/util.js': 'exports.helper = () => "util-subpath";\n',
+      'cjs-user.cjs': 'const b = require("buffer/");\nmodule.exports = b.Buffer.from("cjs");\n',
+      'entry.mjs': `
+        import { Buffer } from "buffer/";
+        import { tag } from "events/";
+        import { helper } from "util/util.js";
+        import cjsVal from "./cjs-user.cjs";
+        import { readFile } from "fs/promises";
+        import { sep } from "node:path";
+        export function run() {
+          return [Buffer.from("esm"), tag, helper(), cjsVal, typeof readFile, typeof sep];
+        }
+      `,
+    }, cfg, { resolveNodeModules: true });
+    assert.deepEqual(value, ['userland:esm', 'events-userland', 'util-subpath', 'userland:cjs', 'function', 'string'], JSON.stringify(cfg));
+    for (const ch of chunks) {
+      assert.doesNotMatch(ch.code, /["']buffer\/["']/);
+      assert.doesNotMatch(ch.code, /["']events\/["']/);
+      assert.doesNotMatch(ch.code, /["']util\/util\.js["']/);
+    }
+  }
+});
+
+test('Round 1 review fixes: CJS output keeps external ESM live while snapshotting plain external CommonJS named imports', async () => {
+  for (const minify of [false, true]) {
+    const cfg = { format: 'cjs', splitting: false, minify };
+    const { value } = await runBundled({
+      'node_modules/ext-esm/package.json': '{"name":"ext-esm","type":"module","exports":"./index.mjs"}\n',
+      'node_modules/ext-esm/index.mjs': 'export let n = 1;\nexport function bump() { return ++n; }\n',
+      'node_modules/ext-cjs/package.json': '{"name":"ext-cjs","main":"./index.cjs"}\n',
+      'node_modules/ext-cjs/index.cjs': 'exports.n = 1;\nexports.bump = () => ++exports.n;\nObject.defineProperty(exports, "unusedTrap", { enumerable: true, get() { throw new Error("unused getter triggered"); } });\n',
+      'entry.mjs': `
+        import { n as esmN, bump as esmBump } from "ext-esm";
+        import { n as cjsN, bump as cjsBump } from "ext-cjs";
+        export function run() {
+          const eBefore = esmN;
+          esmBump();
+          const cBefore = cjsN;
+          cjsBump();
+          return [eBefore, esmN, cBefore, cjsN];
+        }
+      `,
+    }, cfg, { external: ['ext-esm', 'ext-cjs'] });
+    assert.deepEqual(value, [1, 2, 1, 1], `minify=${minify}`);
+  }
+});
+
+test('Round 1 review fixes: direct eval with aliased re-exported external import and >=80-char external import collision', async () => {
+  // Aliased external re-export (`local` -> `value` -> `x`) with direct `eval("x")` must reject at build time, never emit ReferenceError
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      assert.throws(() => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-eval-ext-'));
+        try {
+          fs.writeFileSync(path.join(dir, 'relay.mjs'), 'import { v as local } from "pkg";\nexport { local as value };\n');
+          fs.writeFileSync(path.join(dir, 'entry.mjs'), 'import { value as x } from "./relay.mjs";\nexport function run() { return [x, eval("x")]; }\n');
+          bundle({
+            entry: path.join(dir, 'entry.mjs'),
+            cwd: dir,
+            outDir: path.join(dir, 'dist'),
+            format: 'esm',
+            splitting,
+            minify,
+            external: ['pkg'],
+          });
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }, /calls eval\(\) directly/);
+    }
+  }
+
+  // Matching local name (`local` -> `value` -> `local`) with direct `eval("local")` succeeds in ESM output
+  for (const splitting of [false, true]) {
+    for (const minify of [false, true]) {
+      const { value } = await runBundled({
+        'node_modules/pkg/package.json': '{"name":"pkg","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg/index.mjs': 'export const v = 42;\n',
+        'relay.mjs': 'import { v as local } from "pkg";\nexport { local as value };\n',
+        'entry.mjs': 'import { value as local } from "./relay.mjs";\nexport function run() { return [local, eval("local")]; }\n',
+      }, { format: 'esm', splitting, minify }, { external: ['pkg'] });
+      assert.deepEqual(value, [42, 42]);
+    }
+  }
+
+  // >=85-byte external import local name collision across 3 live modules terminates immediately and runs accurately
+  const longIdent = 'veryLongExternalImportIdentifierNameExceedingEightyBytesForCollisionTerminationCheck_alpha';
+  assert.ok(longIdent.length >= 85);
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/pkg-a/index.mjs': 'export const v = 10;\n',
+      'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+      'node_modules/pkg-b/index.mjs': 'export const v = 20;\n',
+      'node_modules/pkg-b/package.json': '{"name":"pkg-b","type":"module","exports":"./index.mjs"}\n',
+      'node_modules/pkg-c/index.mjs': 'export const v = 12;\n',
+      'node_modules/pkg-c/package.json': '{"name":"pkg-c","type":"module","exports":"./index.mjs"}\n',
+      'm1.mjs': `import { v as ${longIdent} } from "pkg-a";\nexport const a = () => ${longIdent};\n`,
+      'm2.mjs': `import { v as ${longIdent} } from "pkg-b";\nexport const b = () => ${longIdent};\n`,
+      'entry.mjs': `import { v as ${longIdent} } from "pkg-c";\nimport { a } from "./m1.mjs";\nimport { b } from "./m2.mjs";\nexport const run = () => a() + b() + ${longIdent};\n`,
+    }, cfg, { external: ['pkg-a', 'pkg-b', 'pkg-c'] });
+    assert.equal(value, 42, JSON.stringify(cfg));
+  }
+});
+
+test('Round 1 review fixes: Object.prototype.get/set pollution resistance on namespace getOwnPropertyDescriptor traps', async () => {
+  for (const cfg of SIX_CONFIGS) {
+    try {
+      const { value } = await runBundled({
+        'node_modules/ext-ns/package.json': '{"name":"ext-ns","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/ext-ns/index.mjs': 'export const extVal = 9;\n',
+        'barrel.mjs': 'export const ownVal = 3;\nexport * from "ext-ns";\n',
+        'entry.mjs': `
+          import * as ns from "./barrel.mjs";
+          export function run() {
+            Object.prototype.get = function () { return 999; };
+            Object.prototype.set = function () {};
+            try {
+              const keys = Object.keys(ns);
+              const copy = { ...ns };
+              const json = JSON.stringify(ns);
+              return [keys, copy.ownVal, copy.extVal, json];
+            } finally {
+              delete Object.prototype.get;
+              delete Object.prototype.set;
+            }
+          }
+        `,
+      }, cfg, { external: ['ext-ns'] });
+      assert.deepEqual(value, [['extVal', 'ownVal'], 3, 9, '{"extVal":9,"ownVal":3}'], JSON.stringify(cfg));
+    } finally {
+      delete Object.prototype.get;
+      delete Object.prototype.set;
+    }
+  }
+});
+

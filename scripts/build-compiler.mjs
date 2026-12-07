@@ -403,6 +403,11 @@ try {
   }
   for (const name of binaries) renameSync(resolve(scratch, name), resolve(output, name));
   if (checked.status !== 0) rmSync(resolve(output, javascript), { force: true });
+  const dtsAssembleSrc = resolve(root, 'src/dts-assemble.cjs');
+  const dtsAssemblePkgDir = resolve(root, 'packages/dts/src');
+  if (existsSync(dtsAssembleSrc) && existsSync(dtsAssemblePkgDir)) {
+    copyFileSync(dtsAssembleSrc, resolve(dtsAssemblePkgDir, 'assemble-core.cjs'));
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

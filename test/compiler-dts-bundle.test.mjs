@@ -1319,3 +1319,83 @@ test('PICT dts-symbol-graph matrix (32 combinations) typechecks cleanly across b
     );
   });
 });
+
+test('Round 1 review fixes: import attributes (resolution-mode), synthesized namespaces (type-only value + external star types), and standalone @pulsec/dts compatibility', () => {
+  // 1. Re-export and import with `with { "resolution-mode": "require" }` (both `.d.ts` and `.ts` entries across both APIs)
+  for (const [api, bundle] of dtsBundlers) {
+    for (const [name, entry, files, consumer, ambient] of [
+      [
+        'internalReExportWithResolutionMode',
+        '/v/index.d.ts',
+        {
+          '/v/dep.d.ts': 'export interface X { ok: 1 }\n',
+          '/v/index.d.ts': 'export type { X } from "./dep.js" with { "resolution-mode": "require" };\n',
+        },
+        'import type { X } from "./bundle"; const x: X = { ok: 1 }; void x;',
+        null,
+      ],
+      [
+        'typeOnlyBarrelAsNamespaceUsedAsValueAndType',
+        '/v/index.d.ts',
+        {
+          '/v/dep.d.ts': 'export type X = string;\nexport interface Box<T = number> { v: T }\n',
+          '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+        },
+        'import { ns } from "./bundle"; const value = ns; const s: ns.X = "hi"; const b: ns.Box<string> = { v: s }; void value; void b;',
+        null,
+      ],
+      [
+        'resolvableExtStarBarrelAsNamespaceExposesTypesAndValues',
+        '/v/index.d.ts',
+        {
+          '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext/index.d.ts': 'export interface Ext { id: number }\nexport type Generic<T> = { item: T };\nexport declare const val: 42;\n',
+          '/v/dep.d.ts': 'export * from "ext";\n',
+          '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+        },
+        'import { ns } from "./bundle"; const e: ns.Ext = { id: 1 }; const g: ns.Generic<string> = { item: "ok" }; const n: 42 = ns.val; const v = ns; void e; void g; void n; void v;',
+        'declare module "ext" { export interface Ext { id: number } export type Generic<T> = { item: T }; export const val: 42; }\n',
+      ],
+    ]) {
+      const result = bundle({ entry, files });
+      assert.deepEqual(result.diagnostics, [], `${api} ${name}`);
+      const diags = typecheckSingleDts(result.code, {
+        'use.ts': consumer,
+        ...(ambient ? { 'ambient-ext.d.ts': ambient } : {}),
+      });
+      assert.deepEqual(
+        diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} ${name}\n${result.code}`,
+      );
+    }
+  }
+
+  // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`
+  const srcCore = readFileSync(new URL('../src/dts-assemble.cjs', import.meta.url), 'utf8');
+  const pkgCore = readFileSync(new URL('../packages/dts/src/assemble-core.cjs', import.meta.url), 'utf8');
+  assert.equal(pkgCore, srcCore, 'packages/dts/src/assemble-core.cjs must stay byte-identical to src/dts-assemble.cjs');
+
+  // 3. `@pulsec/dts` `loadSharedAssemble` fallback when paired with older `pulsec` (no `__internal` as in 0.4.1, or old `__internal` without `symbolGraphVersion: 2` as in 0.4.3..0.4.6)
+  const { loadSharedAssemble } = require('../packages/dts/src/assemble.cjs');
+  for (const mockPulsecDts of [
+    {},
+    { __internal: undefined },
+    { __internal: { assembleBundle: () => ({ code: 'OLD', diagnostics: [] }) } },
+  ]) {
+    const loaded = loadSharedAssemble(() => mockPulsecDts);
+    assert.equal(loaded.symbolGraphVersion, 2);
+    assert.equal(typeof loaded.assembleBundle, 'function');
+    const dtsByFile = new Map([
+      ['/v/dep.d.ts', 'export * from "external";\n'],
+      ['/v/index.d.ts', 'export * as ns from "./dep";\n'],
+    ]);
+    const out = loaded.assembleBundle('/v/index.d.ts', ['/v/dep.d.ts', '/v/index.d.ts'], dtsByFile, {
+      '/v/dep.d.ts': 'export * from "external";\n',
+      '/v/index.d.ts': 'export * as ns from "./dep";\n',
+    });
+    assert.deepEqual(out.diagnostics, []);
+    assert.match(out.code, /Omit<typeof _star, "default">/);
+  }
+});
+

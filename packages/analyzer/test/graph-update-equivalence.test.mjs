@@ -448,3 +448,23 @@ test('update() resolves files added, modified, or removed in new directories via
     fs.rmSync(tmpDisk, { recursive: true, force: true });
   }
 });
+
+test('Round 1 review fix: update() detects in-place mutations on a reused Buffer / Uint8Array instance', () => {
+  const buf = Buffer.from('import "./a.js";\n');
+  const files = {
+    'index.js': buf,
+    'a.js': 'export const a = 1;\n',
+    'b.js': 'export const b = 2;\n',
+  };
+  const graph = buildDependencyGraph({ entry: 'index.js', files });
+  assert.deepEqual(graph.getDependencies('index.js'), ['a.js']);
+
+  // Mutate `a` -> `b` in place on the exact same Buffer object
+  buf[buf.indexOf('./a.js') + 2] = 'b'.charCodeAt(0);
+  graph.update([], { files: { 'index.js': buf } });
+
+  const fresh = buildDependencyGraph({ entry: 'index.js', files });
+  assert.deepEqual(graph.getDependencies('index.js'), ['b.js']);
+  assert.deepEqual(graph.getDependencies('index.js'), fresh.getDependencies('index.js'));
+});
+
