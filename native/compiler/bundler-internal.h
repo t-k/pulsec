@@ -231,6 +231,7 @@ typedef struct {
   uint32_t ns_check_mod_plus1; /* 1-based barrel module index whose merged namespace validates `ext_needs_ns_check` */
   uint32_t ext_reexport_idx_plus1; /* 1-based index into `exports[]` for a single external named re-export, or 0 */
   uint32_t cjs_reexport_idx_plus1; /* 1-based index into `exports[]` for a named re-export from an internal CJS module, or 0 */
+  uint32_t esm_ext_imp_plus1;      /* 1-based index into `imports[]` for `import ... from '<ext>'; export { ... }` in ESM */
   char *ext_reexp_val_name;   /* unique binding name for ESM entry re-export of `ext_multi_star` */
 } bnd_decl_t;
 

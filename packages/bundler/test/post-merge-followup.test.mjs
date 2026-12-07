@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { bundle } = require('../src/index.cjs');
 
-const importFile = (p) => import(pathToFileURL(p).href);
+const importFile = (p) => import(`${pathToFileURL(p).href}?t=${Date.now()}-${Math.random()}`);
 
 const SIX_CONFIGS = [
   { format: 'esm', splitting: false, minify: false },
@@ -21,7 +21,13 @@ const SIX_CONFIGS = [
   { format: 'cjs', splitting: false, minify: true },
 ];
 
-async function runExportedRun(files, cfg, extraOpts = {}) {
+const EIGHT_CONFIGS = [
+  ...SIX_CONFIGS,
+  { format: 'iife', splitting: false, minify: false },
+  { format: 'iife', splitting: false, minify: true },
+];
+
+async function runBundled(files, cfg, extraOpts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-pm-'));
   try {
     for (const [rel, src] of Object.entries(files)) {
@@ -31,48 +37,54 @@ async function runExportedRun(files, cfg, extraOpts = {}) {
     }
     const outDir = path.join(dir, 'dist');
     fs.mkdirSync(outDir, { recursive: true });
+    if (cfg.format === 'esm') {
+      fs.writeFileSync(path.join(outDir, 'package.json'), '{"type":"module"}\n');
+    }
+    const entryRel = extraOpts.entryRel || 'entry.mjs';
+    const rawOpts = { ...extraOpts };
+    delete rawOpts.entryRel;
+    delete rawOpts.afterLoad;
     const res = bundle({
-      entry: path.join(dir, 'entry.mjs'),
+      entry: path.join(dir, entryRel),
       cwd: dir,
       outDir,
       format: cfg.format,
       splitting: cfg.splitting,
       minify: cfg.minify,
       treeshake: cfg.treeshake ?? true,
-      ...extraOpts,
+      ...(cfg.format === 'iife' ? { globalName: 'Lib' } : {}),
+      ...rawOpts,
     });
     for (const ch of res.chunks) {
-      const ext = cfg.format === 'cjs' ? '.cjs' : '.mjs';
-      const fname = ch.fileName.replace(/\.js$/, ext);
-      let code = ch.code;
-      if (cfg.format === 'esm' && cfg.splitting) {
-        code = code.replace(/(['"])(\.\/[^'"]+)\.js\1/g, '$1$2.mjs$1');
+      const fname = cfg.format === 'cjs' ? ch.fileName.replace(/\.js$/, '.cjs') : ch.fileName;
+      fs.writeFileSync(path.join(outDir, fname), ch.code);
+      if (ch.map) {
+        fs.writeFileSync(path.join(outDir, `${fname}.map`), ch.map);
       }
-      fs.writeFileSync(path.join(outDir, fname), code);
     }
     const entryChunk = res.chunks.find((c) => c.isEntry) || res.chunks[0];
-    const entryExt = cfg.format === 'cjs' ? '.cjs' : '.mjs';
-    const entryOut = path.join(outDir, entryChunk.fileName.replace(/\.js$/, entryExt));
+    const entryFname = cfg.format === 'cjs' ? entryChunk.fileName.replace(/\.js$/, '.cjs') : entryChunk.fileName;
+    const entryOut = path.join(outDir, entryFname);
     if (cfg.format === 'esm') {
       const mod = await importFile(entryOut);
-      return { mod, value: typeof mod.run === 'function' ? await mod.run() : undefined, chunks: res.chunks };
+      const value = extraOpts.afterLoad
+        ? await extraOpts.afterLoad(mod)
+        : typeof mod.run === 'function' ? await mod.run() : undefined;
+      return { mod, value, chunks: res.chunks };
     }
     if (cfg.format === 'cjs') {
       const req = createRequire(entryOut);
       const mod = req(entryOut);
       return { mod, value: typeof mod.run === 'function' ? await mod.run() : undefined, chunks: res.chunks };
     }
-    const ctx = vm.createContext({ globalThis: {} });
-    ctx.globalThis = ctx;
-    vm.runInContext(entryChunk.code, ctx);
-    const lib = ctx.Lib;
+    const lib = new Function(`${entryChunk.code}\nreturn typeof Lib !== 'undefined' ? Lib : undefined;`)();
     return { mod: lib, value: lib && typeof lib.run === 'function' ? await lib.run() : undefined, chunks: res.chunks };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-test('Finding #5: ternary `?` immediately followed by `.5` preserves subsequent division and import references across all 6 configs + IIFE', async () => {
+test('Finding #5: ternary `?` immediately followed by `.5` preserves subsequent division and import references across all 8 configs', async () => {
   const files = {
     'dep.mjs': 'export const n = 3;\n',
     'entry.mjs': `
@@ -82,9 +94,629 @@ test('Finding #5: ternary `?` immediately followed by `.5` preserves subsequent 
       }
     `,
   };
-  for (const cfg of [...SIX_CONFIGS, { format: 'iife', splitting: false, minify: false }, { format: 'iife', splitting: false, minify: true }]) {
-    const extra = cfg.format === 'iife' ? { globalName: 'Lib' } : {};
-    const { value } = await runExportedRun(files, cfg, extra);
+  for (const cfg of EIGHT_CONFIGS) {
+    const { value } = await runBundled(files, cfg);
     assert.equal(value, 2, JSON.stringify(cfg));
+  }
+});
+
+test('Finding #1: destructuring default arrow with regex after if/while/empty-block rejects writing to imported binding across all 8 configs', async () => {
+  const variants = [
+    '[count, tail = () => { if (true) /}/.test("x"); }] = [99];',
+    '[count, tail = () => { while (false) /}/.test("x"); }] = [99];',
+    '[count, tail = () => { {} /}/.test("x"); }] = [99];',
+    '({ count, tail = () => { for (;false;) /}/.test("x"); } } = { count: 99 });',
+  ];
+  for (const stmt of variants) {
+    const files = {
+      'bridge.mjs': 'export let count = 7;\n',
+      'entry.mjs': `
+        import { count } from './bridge.mjs';
+        export function run() {
+          let tail;
+          let error = null;
+          try {
+            ${stmt}
+          } catch (e) {
+            error = e.name;
+          }
+          return [error, count];
+        }
+      `,
+    };
+    for (const cfg of EIGHT_CONFIGS) {
+      const { value } = await runBundled(files, cfg);
+      assert.deepEqual(value, ['TypeError', 7], `${stmt} :: ${JSON.stringify(cfg)}`);
+    }
+  }
+});
+
+test('Finding #2: external ESM mutable named and default exports stay live in CJS output (and all 6 configs)', async () => {
+  const files = {
+    'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-a/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\nexport { v as default };\n',
+    'entry.mjs': `
+      import d, { v, bump } from 'pkg-a';
+      import * as ns from 'pkg-a';
+      export function run() {
+        const before = [v, d, ns.v, ns.default];
+        bump();
+        return [before, [v, d, ns.v, ns.default]];
+      }
+    `,
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files, cfg, { external: ['pkg-a'] });
+    assert.deepEqual(value, [[1, 1, 1, 1], [3, 3, 3, 3]], JSON.stringify(cfg));
+  }
+});
+
+test('Finding #3: re-exporting externally imported names via `export { v, bump }` preserves live public exports across all 6 configs', async () => {
+  const files = {
+    'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-a/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\nexport { v as default };\n',
+    'entry.mjs': `
+      import d, { v, bump } from 'pkg-a';
+      import * as ns from 'pkg-a';
+      export { v, bump, d as defVal, ns };
+    `,
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-bnd-f3-'));
+    try {
+      for (const [rel, src] of Object.entries(files)) {
+        const abs = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, src);
+      }
+      const outDir = path.join(dir, 'dist');
+      fs.mkdirSync(outDir, { recursive: true });
+      if (cfg.format === 'esm') fs.writeFileSync(path.join(outDir, 'package.json'), '{"type":"module"}\n');
+      const res = bundle({
+        entry: path.join(dir, 'entry.mjs'),
+        cwd: dir,
+        outDir,
+        format: cfg.format,
+        splitting: cfg.splitting,
+        minify: cfg.minify,
+        external: ['pkg-a'],
+      });
+      for (const ch of res.chunks) {
+        const fname = cfg.format === 'cjs' ? ch.fileName.replace(/\.js$/, '.cjs') : ch.fileName;
+        fs.writeFileSync(path.join(outDir, fname), ch.code);
+      }
+      const entryChunk = res.chunks.find((c) => c.isEntry) || res.chunks[0];
+      const entryOut = path.join(outDir, cfg.format === 'cjs' ? entryChunk.fileName.replace(/\.js$/, '.cjs') : entryChunk.fileName);
+      const mod = cfg.format === 'esm' ? await importFile(entryOut) : createRequire(entryOut)(entryOut);
+      const before = [mod.v, mod.defVal, mod.ns.v];
+      mod.bump();
+      const after = [mod.v, mod.defVal, mod.ns.v];
+      assert.deepEqual([before, after], [[1, 1, 1], [3, 3, 3]], JSON.stringify(cfg));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Also test internal relay `import { v, bump } from 'pkg-a'; export { v as rv, bump };`
+  const relayFiles = {
+    'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-a/index.mjs': 'export let v = 10;\nexport function bump() { v = 25; }\n',
+    'relay.mjs': 'import { v, bump } from "pkg-a";\nexport { v as rv, bump };\n',
+    'entry.mjs': 'import { rv, bump } from "./relay.mjs";\nexport function run() { const b = rv; bump(); return [b, rv]; }\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(relayFiles, cfg, { external: ['pkg-a'] });
+    assert.deepEqual(value, [10, 25], `relay :: ${JSON.stringify(cfg)}`);
+  }
+});
+
+test('Finding #4: circular dependency involving CJS matches Node across all 4 import/re-export orderings and all 8 configs', async () => {
+  const cases = [
+    {
+      name: '4A: CJS import before cyclic ESM import -> 1',
+      files: {
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { get } from "./a.mjs";\nglobalThis.__obs4 = get();\n',
+        'a.mjs': 'import { n } from "./x.cjs";\nimport "./b.mjs";\nexport function get() { return n; }\nexport const run = () => [globalThis.__obs4, get()];\n',
+      },
+      expected: [1, 1],
+    },
+    {
+      name: '4B: CJS import after cyclic ESM import -> undefined during cycle, 1 after',
+      files: {
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { get } from "./a.mjs";\nglobalThis.__obs4 = get();\n',
+        'a.mjs': 'import "./b.mjs";\nimport { n } from "./x.cjs";\nexport function get() { return n; }\nexport const run = () => [globalThis.__obs4, get()];\n',
+      },
+      expected: [undefined, 1],
+    },
+    {
+      name: '4C: CJS explicit re-export before cyclic ESM import -> 1',
+      files: {
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { n } from "./a.mjs";\nglobalThis.__obs4 = n;\n',
+        'a.mjs': 'export { n } from "./x.cjs";\nimport "./b.mjs";\nexport const run = () => globalThis.__obs4;\n',
+      },
+      expected: 1,
+    },
+    {
+      name: '4D: CJS explicit re-export after cyclic ESM import -> undefined during cycle, 1 on export',
+      files: {
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { n } from "./a.mjs";\nglobalThis.__obs4 = n;\nexport const readLater = () => n;\n',
+        'a.mjs': 'import { readLater } from "./b.mjs";\nexport { n } from "./x.cjs";\nexport const run = () => [globalThis.__obs4, readLater()];\n',
+      },
+      expected: [undefined, 1],
+    },
+  ];
+
+  for (const tc of cases) {
+    for (const cfg of EIGHT_CONFIGS) {
+      delete globalThis.__obs4;
+      const { value } = await runBundled(tc.files, cfg, { entryRel: 'a.mjs' });
+      assert.deepEqual(value, tc.expected, `${tc.name} :: ${JSON.stringify(cfg)}`);
+    }
+  }
+  delete globalThis.__obs4;
+});
+
+test('External export * conditions 5a-5f match Node across all 6 configs', async () => {
+  // 5a: Two external packages with browser/node conditional exports converging per-environment to the same declaration
+  const files5a = {
+    'node_modules/shared/package.json': '{"name":"shared","type":"module","exports":{"browser":"./browser.mjs","node":"./node.mjs"}}\n',
+    'node_modules/shared/browser.mjs': 'export const v = "browser-v";\n',
+    'node_modules/shared/node.mjs': 'export const v = "node-v";\n',
+    'node_modules/pkg-1/package.json': '{"name":"pkg-1","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs"}}\n',
+    'node_modules/pkg-1/b.mjs': 'export { v } from "shared";\n',
+    'node_modules/pkg-1/n.mjs': 'export { v } from "shared";\n',
+    'node_modules/pkg-2/package.json': '{"name":"pkg-2","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs"}}\n',
+    'node_modules/pkg-2/b.mjs': 'export * from "shared";\n',
+    'node_modules/pkg-2/n.mjs': 'export * from "shared";\n',
+    'barrel.mjs': 'export * from "pkg-1";\nexport * from "pkg-2";\n',
+    'entry.mjs': 'import { v } from "./barrel.mjs";\nimport * as ns from "./barrel.mjs";\nexport const run = () => [v, ns.v, "v" in ns];\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files5a, cfg, { external: ['pkg-1', 'pkg-2', 'shared'] });
+    assert.deepEqual(value, ['node-v', 'node-v', true], `5a :: ${JSON.stringify(cfg)}`);
+  }
+
+  // 5b: Same base.v re-exported via 2 external paths + export * from 'node:path'
+  const files5b = {
+    'node_modules/base/package.json': '{"name":"base","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/base/index.mjs': 'export const v = 42;\n',
+    'node_modules/left/package.json': '{"name":"left","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/left/index.mjs': 'export * from "base";\n',
+    'node_modules/right/package.json': '{"name":"right","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/right/index.mjs': 'export { v } from "base";\n',
+    'barrel.mjs': 'export * from "left";\nexport * from "right";\nexport * from "node:path";\n',
+    'entry.mjs': 'import { v, sep } from "./barrel.mjs";\nexport const run = () => [v, typeof sep];\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files5b, cfg, { external: ['left', 'right', 'base', 'node:path'] });
+    assert.deepEqual(value, [42, 'string'], `5b :: ${JSON.stringify(cfg)}`);
+  }
+
+  // 5c: Two external packages both re-exporting node:path's `sep` as `v`
+  const files5c = {
+    'node_modules/p1/package.json': '{"name":"p1","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/p1/index.mjs': 'export { sep as v } from "node:path";\n',
+    'node_modules/p2/package.json': '{"name":"p2","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/p2/index.mjs': 'import { sep } from "path";\nexport { sep as v };\n',
+    'barrel.mjs': 'export * from "p1";\nexport * from "p2";\n',
+    'entry.mjs': 'import { v } from "./barrel.mjs";\nimport * as ns from "./barrel.mjs";\nexport const run = () => [v === pathSep, ns.v === pathSep];\nconst pathSep = v;\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files5c, cfg, { external: ['p1', 'p2', 'node:path', 'path'] });
+    assert.deepEqual(value, [true, true], `5c :: ${JSON.stringify(cfg)}`);
+  }
+
+  // 5d: Unique mutable `v` and `bump` via star alongside another external dep and `node:path`
+  const files5d = {
+    'node_modules/pkg-mut/package.json': '{"name":"pkg-mut","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-mut/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\n',
+    'node_modules/pkg-other/package.json': '{"name":"pkg-other","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-other/index.mjs': 'export const other = 9;\n',
+    'b1.mjs': 'export * from "pkg-mut";\n',
+    'b2.mjs': 'export * from "pkg-other";\nexport * from "node:path";\n',
+    'barrel.mjs': 'export * from "./b1.mjs";\nexport * from "./b2.mjs";\n',
+    'entry.mjs': 'import { v, bump } from "./barrel.mjs";\nexport function run() { const before = v; bump(); return [before, v]; }\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files5d, cfg, { external: ['pkg-mut', 'pkg-other', 'node:path'] });
+    assert.deepEqual(value, [1, 3], `5d :: ${JSON.stringify(cfg)}`);
+  }
+
+  // 5e: External package without `exports`, where `module` and `main` point to different files
+  const files5e = {
+    'node_modules/pkg-legacy/package.json': '{"name":"pkg-legacy","main":"./main.mjs","module":"./module.mjs"}\n',
+    'node_modules/pkg-legacy/main.mjs': 'export const fromMain = 10;\n',
+    'node_modules/pkg-legacy/module.mjs': 'export const v = 999;\nexport const fromMain = 10;\n',
+    'node_modules/pkg-real/package.json': '{"name":"pkg-real","type":"module","exports":"./index.mjs"}\n',
+    'node_modules/pkg-real/index.mjs': 'export const v = 77;\n',
+    'barrel.mjs': 'export * from "pkg-legacy";\nexport * from "pkg-real";\n',
+    'entry.mjs': 'import { v } from "./barrel.mjs";\nexport const run = () => v;\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled(files5e, cfg, { external: ['pkg-legacy', 'pkg-real'] });
+    assert.equal(value, 77, `5e :: ${JSON.stringify(cfg)}`);
+  }
+
+  // 5f: External CJS exporting primitive null / 7 / 'hello' alongside another external ESM providing target name
+  for (const primLiteral of ['null', '7', '"hello"']) {
+    const files5f = {
+      'node_modules/pkg-prim/package.json': '{"name":"pkg-prim","main":"./index.cjs"}\n',
+      'node_modules/pkg-prim/index.cjs': `module.exports = ${primLiteral};\n`,
+      'node_modules/pkg-esm/package.json': '{"name":"pkg-esm","type":"module","exports":"./index.mjs"}\n',
+      'node_modules/pkg-esm/index.mjs': 'export const targetVal = 55;\n',
+      'barrel.mjs': 'export * from "pkg-prim";\nexport * from "pkg-esm";\n',
+      'entry.mjs': 'import { targetVal } from "./barrel.mjs";\nimport * as ns from "./barrel.mjs";\nexport const run = () => [targetVal, ns.targetVal];\n',
+    };
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled(files5f, cfg, { external: ['pkg-prim', 'pkg-esm'] });
+      assert.deepEqual(value, [55, 55], `5f(${primLiteral}) :: ${JSON.stringify(cfg)}`);
+    }
+  }
+});
+
+test('Track A-3 (#1-#5): CJS default star rejection, single module.exports getter read, host gopd restore, Object.prototype.value pollution, and keyword property this', async () => {
+  // A3-1: Default import through `export * from "./data.cjs"` fails at bundle link time
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-a3-1-'));
+  try {
+    fs.writeFileSync(path.join(dir1, 'data.cjs'), 'exports.default = 42;\n');
+    fs.writeFileSync(path.join(dir1, 'relay.mjs'), 'export * from "./data.cjs";\n');
+    fs.writeFileSync(path.join(dir1, 'entry.mjs'), 'import d from "./relay.mjs";\nexport const run = () => d;\n');
+    for (const cfg of SIX_CONFIGS) {
+      assert.throws(
+        () => bundle({ entry: path.join(dir1, 'entry.mjs'), cwd: dir1, format: cfg.format, splitting: cfg.splitting, minify: cfg.minify }),
+        /default/i,
+        `A3-1 :: ${JSON.stringify(cfg)}`
+      );
+    }
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+  }
+
+  // A3-2: `module.exports` getter evaluated once when combining `import { x }` and `import * as ns`
+  const files2 = {
+    'dep.cjs': 'exports.x = 1;\nObject.defineProperty(module, "exports", { get() { globalThis.__a32Reads++; return exports; } });\n',
+    'entry.mjs': 'import { x } from "./dep.cjs";\nimport * as ns from "./dep.cjs";\nexport const run = () => [x, ns.x, ns.default.x, globalThis.__a32Reads];\n',
+  };
+  for (const cfg of SIX_CONFIGS) {
+    globalThis.__a32Reads = 0;
+    const { value } = await runBundled(files2, cfg);
+    assert.deepEqual(value, [1, 1, 1, 1], `A3-2 :: ${JSON.stringify(cfg)}`);
+  }
+  delete globalThis.__a32Reads;
+
+  // A3-3: Host replaces Object.getOwnPropertyDescriptor before load and restore.mjs restores it
+  const savedGopdDesc = Object.getOwnPropertyDescriptor(Object, 'getOwnPropertyDescriptor');
+  const realGopd = Object.getOwnPropertyDescriptor;
+  const files3 = {
+    'dep.cjs': 'exports.x = 1;\n',
+    'restore.mjs': 'Object.getOwnPropertyDescriptor = globalThis.__realGopd;\n',
+    'entry.mjs': 'import "./dep.cjs";\nimport "./restore.mjs";\nimport { x } from "./dep.cjs";\nexport const run = () => x;\n',
+  };
+  try {
+    for (const cfg of SIX_CONFIGS) {
+      globalThis.__realGopd = realGopd;
+      Object.getOwnPropertyDescriptor = (obj, key) => (key === 'x' ? { value: 99, enumerable: true } : realGopd(obj, key));
+      try {
+        const { value } = await runBundled(files3, cfg);
+        assert.equal(value, 1, `A3-3 :: ${JSON.stringify(cfg)}`);
+      } finally {
+        Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+      }
+    }
+  } finally {
+    Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+    delete globalThis.__realGopd;
+  }
+
+  // A3-4: Object.prototype.value pollution active while __toESM defines accessor descriptors
+  const files4 = {
+    'dep.cjs': 'exports.x = 1;\nObject.defineProperty(exports, "y", { enumerable: true, get() { return 7; } });\nObject.prototype.value = 91;\n',
+    'entry.mjs': 'import * as ns from "./dep.cjs";\nexport function run() { const r = [ns.x, ns.y]; delete Object.prototype.value; return r; }\n',
+  };
+  try {
+    for (const cfg of SIX_CONFIGS) {
+      delete Object.prototype.value;
+      const { value } = await runBundled(files4, cfg);
+      assert.deepEqual(value, [1, 7], `A3-4 :: ${JSON.stringify(cfg)}`);
+    }
+  } finally {
+    delete Object.prototype.value;
+  }
+
+  // A3-5: Object literal with keyword property `function: { x: this.x }` preserves namespace receiver `this`
+  const files5 = {
+    'dep.mjs': 'export const x = 4;\nexport function f() { return { function: { x: this.x } }.function.x; }\n',
+    'entry.mjs': 'import * as ns from "./dep.mjs";\nexport const run = () => ns.f();\n',
+  };
+  for (const cfg of EIGHT_CONFIGS) {
+    const { value } = await runBundled(files5, cfg);
+    assert.equal(value, 4, `A3-5 :: ${JSON.stringify(cfg)}`);
+  }
+});
+
+test('Track B: splitting: true dynamic import() of CJS-star barrel defers namespace construction and CJS ownKeys until import() runs', async () => {
+  const files = {
+    'dep.cjs': `
+      const raw = { a: 10, b: 20 };
+      exports.a = 10;
+      exports.b = 20;
+      module.exports = new Proxy(raw, {
+        ownKeys(t) {
+          globalThis.__trackBOwnKeys = (globalThis.__trackBOwnKeys || 0) + 1;
+          return Reflect.ownKeys(t);
+        },
+        getOwnPropertyDescriptor(t, k) {
+          return Reflect.getOwnPropertyDescriptor(t, k);
+        },
+      });
+    `,
+    'target.mjs': `
+      export const staticVal = 99;
+      export * from './dep.cjs';
+    `,
+    'entry.mjs': `
+      import { staticVal } from './target.mjs';
+      export const loadTarget = () => import(
+        /* keep multiline for B9 sourcemap */
+        './target.mjs'
+      );
+      export { staticVal };
+    `,
+  };
+
+  for (const minify of [false, true]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-track-b-'));
+    try {
+      for (const [rel, src] of Object.entries(files)) {
+        fs.writeFileSync(path.join(dir, rel), src);
+      }
+      const outDir = path.join(dir, 'dist');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'package.json'), '{"type":"module"}\n');
+      const res = bundle({
+        entry: path.join(dir, 'entry.mjs'),
+        cwd: dir,
+        outDir,
+        format: 'esm',
+        splitting: true,
+        minify,
+        sourcemap: true,
+      });
+      for (const ch of res.chunks) {
+        fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
+        assert.ok(ch.map && ch.map.length > 0, `sourcemap emitted for ${ch.fileName} (minify=${minify})`);
+      }
+      globalThis.__trackBOwnKeys = 0;
+      const entryMod = await importFile(path.join(outDir, 'entry.js'));
+      assert.equal(entryMod.staticVal, 99);
+      assert.equal(globalThis.__trackBOwnKeys, 0, `ownKeys must be 0 before import() runs (minify=${minify})`);
+
+      const ns1 = await entryMod.loadTarget();
+      assert.ok(globalThis.__trackBOwnKeys >= 1, `ownKeys runs when import() executes (minify=${minify})`);
+      const keysAfterFirst = globalThis.__trackBOwnKeys;
+      assert.equal(ns1.a, 10);
+      assert.equal(ns1.b, 20);
+      assert.equal(ns1.staticVal, 99);
+
+      const ns2 = await entryMod.loadTarget();
+      assert.equal(ns1, ns2, `singleton MNO cached across repeated import() (minify=${minify})`);
+      assert.equal(globalThis.__trackBOwnKeys, keysAfterFirst, `cached MNO does not re-run ownKeys (minify=${minify})`);
+    } finally {
+      delete globalThis.__trackBOwnKeys;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('PICT 2-way matrix: all 65 bundler-followup-postmerge.tsv rows pass', async () => {
+  const tsvPath = path.resolve(import.meta.dirname, '../../../verification/pict/bundler-followup-postmerge.tsv');
+  const lines = fs.readFileSync(tsvPath, 'utf8').trim().split('\n');
+  const rows = lines.slice(1).map((line) => {
+    const [scenario, format, splitting, minify, treeshake] = line.split('\t');
+    return {
+      scenario,
+      cfg: {
+        format,
+        splitting: splitting === 'true',
+        minify: minify === 'true',
+        treeshake: treeshake === 'true',
+      },
+    };
+  });
+  assert.equal(rows.length, 65);
+
+  const realGopd = Object.getOwnPropertyDescriptor;
+  const savedGopdDesc = Object.getOwnPropertyDescriptor(Object, 'getOwnPropertyDescriptor');
+
+  for (let i = 0; i < rows.length; i++) {
+    const { scenario, cfg } = rows[i];
+    const tag = `row#${i + 1} ${scenario} ${JSON.stringify(cfg)}`;
+    if (scenario === 'destruct_regex_if' || scenario === 'destruct_regex_block') {
+      const stmt = scenario === 'destruct_regex_if'
+        ? '[count, tail = () => { if (true) /}/.test("x"); }] = [99];'
+        : '[count, tail = () => { {} /}/.test("x"); }] = [99];';
+      const { value } = await runBundled({
+        'bridge.mjs': 'export let count = 7;\n',
+        'entry.mjs': `import { count } from "./bridge.mjs";\nexport function run() { let tail, err = null; try { ${stmt} } catch (e) { err = e.name; } return [err, count]; }\n`,
+      }, cfg);
+      assert.deepEqual(value, ['TypeError', 7], tag);
+    } else if (scenario === 'ext_esm_live') {
+      const { value } = await runBundled({
+        'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-a/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\n',
+        'entry.mjs': 'import { v, bump } from "pkg-a";\nexport function run() { const b = v; bump(); return [b, v]; }\n',
+      }, cfg, { external: ['pkg-a'] });
+      assert.deepEqual(value, [1, 3], tag);
+    } else if (scenario === 'ext_local_reexport') {
+      const { mod } = await runBundled({
+        'node_modules/pkg-a/package.json': '{"name":"pkg-a","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-a/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\n',
+        'entry.mjs': 'import { v, bump } from "pkg-a";\nexport { v, bump };\n',
+      }, cfg, { external: ['pkg-a'] });
+      const b = mod.v;
+      mod.bump();
+      assert.deepEqual([b, mod.v], [1, 3], tag);
+    } else if (scenario === 'cjs_cycle_before' || scenario === 'cjs_cycle_after') {
+      delete globalThis.__obsPict;
+      const aSrc = scenario === 'cjs_cycle_before'
+        ? 'import { n } from "./x.cjs";\nimport "./b.mjs";\nexport function get() { return n; }\nexport const run = () => [globalThis.__obsPict, get()];\n'
+        : 'import "./b.mjs";\nimport { n } from "./x.cjs";\nexport function get() { return n; }\nexport const run = () => [globalThis.__obsPict, get()];\n';
+      const { value } = await runBundled({
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { get } from "./a.mjs";\nglobalThis.__obsPict = get();\n',
+        'a.mjs': aSrc,
+      }, cfg, { entryRel: 'a.mjs' });
+      assert.deepEqual(value, scenario === 'cjs_cycle_before' ? [1, 1] : [undefined, 1], tag);
+      delete globalThis.__obsPict;
+    } else if (scenario === 'cjs_reexp_cycle_before' || scenario === 'cjs_reexp_cycle_after') {
+      delete globalThis.__obsPict;
+      const aSrc = scenario === 'cjs_reexp_cycle_before'
+        ? 'export { n } from "./x.cjs";\nimport "./b.mjs";\nexport const run = () => [globalThis.__obsPict, 1];\n'
+        : 'import { rd } from "./b.mjs";\nexport { n } from "./x.cjs";\nexport const run = () => [globalThis.__obsPict, rd()];\n';
+      const { value } = await runBundled({
+        'x.cjs': 'exports.n = 1;\n',
+        'b.mjs': 'import { n } from "./a.mjs";\nglobalThis.__obsPict = n;\nexport const rd = () => n;\n',
+        'a.mjs': aSrc,
+      }, cfg, { entryRel: 'a.mjs' });
+      assert.deepEqual(value, scenario === 'cjs_reexp_cycle_before' ? [1, 1] : [undefined, 1], tag);
+      delete globalThis.__obsPict;
+    } else if (scenario === 'ext_star_cond_diamond') {
+      const { value } = await runBundled({
+        'node_modules/shared/package.json': '{"name":"shared","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs"}}\n',
+        'node_modules/shared/b.mjs': 'export const v = "b";\n',
+        'node_modules/shared/n.mjs': 'export const v = "n";\n',
+        'node_modules/p1/package.json': '{"name":"p1","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs"}}\n',
+        'node_modules/p1/b.mjs': 'export { v } from "shared";\n',
+        'node_modules/p1/n.mjs': 'export { v } from "shared";\n',
+        'node_modules/p2/package.json': '{"name":"p2","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs"}}\n',
+        'node_modules/p2/b.mjs': 'export * from "shared";\n',
+        'node_modules/p2/n.mjs': 'export * from "shared";\n',
+        'barrel.mjs': 'export * from "p1";\nexport * from "p2";\n',
+        'entry.mjs': 'import { v } from "./barrel.mjs";\nexport const run = () => v;\n',
+      }, cfg, { external: ['p1', 'p2', 'shared'] });
+      assert.equal(value, 'n', tag);
+    } else if (scenario === 'ext_star_builtin_merge') {
+      const { value } = await runBundled({
+        'node_modules/base/package.json': '{"name":"base","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/base/index.mjs': 'export const v = 42;\n',
+        'node_modules/left/package.json': '{"name":"left","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/left/index.mjs': 'export * from "base";\n',
+        'node_modules/right/package.json': '{"name":"right","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/right/index.mjs': 'export { v } from "base";\n',
+        'barrel.mjs': 'export * from "left";\nexport * from "right";\nexport * from "node:path";\n',
+        'entry.mjs': 'import { v } from "./barrel.mjs";\nexport const run = () => v;\n',
+      }, cfg, { external: ['left', 'right', 'base', 'node:path'] });
+      assert.equal(value, 42, tag);
+    } else if (scenario === 'ext_star_builtin_sep') {
+      const { value } = await runBundled({
+        'node_modules/p1/package.json': '{"name":"p1","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/p1/index.mjs': 'export { sep as v } from "node:path";\n',
+        'node_modules/p2/package.json': '{"name":"p2","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/p2/index.mjs': 'import { sep } from "path";\nexport { sep as v };\n',
+        'barrel.mjs': 'export * from "p1";\nexport * from "p2";\n',
+        'entry.mjs': 'import { v } from "./barrel.mjs";\nexport const run = () => typeof v;\n',
+      }, cfg, { external: ['p1', 'p2', 'node:path', 'path'] });
+      assert.equal(value, 'string', tag);
+    } else if (scenario === 'ext_star_live_mut') {
+      const { value } = await runBundled({
+        'node_modules/pkg-mut/package.json': '{"name":"pkg-mut","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-mut/index.mjs': 'export let v = 1;\nexport function bump() { v = 3; }\n',
+        'node_modules/pkg-other/package.json': '{"name":"pkg-other","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-other/index.mjs': 'export const other = 9;\n',
+        'barrel.mjs': 'export * from "pkg-mut";\nexport * from "pkg-other";\nexport * from "node:path";\n',
+        'entry.mjs': 'import { v, bump } from "./barrel.mjs";\nexport function run() { const b = v; bump(); return [b, v]; }\n',
+      }, cfg, { external: ['pkg-mut', 'pkg-other', 'node:path'] });
+      assert.deepEqual(value, [1, 3], tag);
+    } else if (scenario === 'ext_pkg_module_main') {
+      const { value } = await runBundled({
+        'node_modules/pkg-legacy/package.json': '{"name":"pkg-legacy","main":"./main.mjs","module":"./module.mjs"}\n',
+        'node_modules/pkg-legacy/main.mjs': 'export const fromMain = 10;\n',
+        'node_modules/pkg-legacy/module.mjs': 'export const v = 999;\n',
+        'node_modules/pkg-real/package.json': '{"name":"pkg-real","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-real/index.mjs': 'export const v = 77;\n',
+        'barrel.mjs': 'export * from "pkg-legacy";\nexport * from "pkg-real";\n',
+        'entry.mjs': 'import { v } from "./barrel.mjs";\nexport const run = () => v;\n',
+      }, cfg, { external: ['pkg-legacy', 'pkg-real'] });
+      assert.equal(value, 77, tag);
+    } else if (scenario === 'ext_cjs_prim_star') {
+      const { value } = await runBundled({
+        'node_modules/pkg-prim/package.json': '{"name":"pkg-prim","main":"./index.cjs"}\n',
+        'node_modules/pkg-prim/index.cjs': 'module.exports = null;\n',
+        'node_modules/pkg-esm/package.json': '{"name":"pkg-esm","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/pkg-esm/index.mjs': 'export const targetVal = 55;\n',
+        'barrel.mjs': 'export * from "pkg-prim";\nexport * from "pkg-esm";\n',
+        'entry.mjs': 'import { targetVal } from "./barrel.mjs";\nexport const run = () => targetVal;\n',
+      }, cfg, { external: ['pkg-prim', 'pkg-esm'] });
+      assert.equal(value, 55, tag);
+    } else if (scenario === 'ternary_dot_num') {
+      const { value } = await runBundled({
+        'dep.mjs': 'export const n = 3;\n',
+        'entry.mjs': 'import { n as divisor } from "./dep.mjs";\nexport const run = () => false?.5:{ valueOf() { return 12 } } / divisor / 2;\n',
+      }, cfg);
+      assert.equal(value, 2, tag);
+    } else if (scenario === 'cjs_getter_single_read') {
+      globalThis.__pictReads = 0;
+      const { value } = await runBundled({
+        'dep.cjs': 'exports.x = 1;\nObject.defineProperty(module, "exports", { get() { globalThis.__pictReads++; return exports; } });\n',
+        'entry.mjs': 'import { x } from "./dep.cjs";\nimport * as ns from "./dep.cjs";\nexport const run = () => [x, ns.x, globalThis.__pictReads];\n',
+      }, cfg);
+      assert.deepEqual(value, [1, 1, 1], tag);
+      delete globalThis.__pictReads;
+    } else if (scenario === 'cjs_gopd_restore') {
+      globalThis.__realGopd = realGopd;
+      Object.getOwnPropertyDescriptor = (o, k) => (k === 'x' ? { value: 99, enumerable: true } : realGopd(o, k));
+      try {
+        const { value } = await runBundled({
+          'dep.cjs': 'exports.x = 1;\n',
+          'restore.mjs': 'Object.getOwnPropertyDescriptor = globalThis.__realGopd;\n',
+          'entry.mjs': 'import "./dep.cjs";\nimport "./restore.mjs";\nimport { x } from "./dep.cjs";\nexport const run = () => x;\n',
+        }, cfg);
+        assert.equal(value, 1, tag);
+      } finally {
+        Object.defineProperty(Object, 'getOwnPropertyDescriptor', savedGopdDesc);
+        delete globalThis.__realGopd;
+      }
+    } else if (scenario === 'obj_proto_value_pollute') {
+      try {
+        delete Object.prototype.value;
+        const { value } = await runBundled({
+          'dep.cjs': 'exports.x = 1;\nObject.defineProperty(exports, "y", { enumerable: true, get() { return 7; } });\nObject.prototype.value = 91;\n',
+          'entry.mjs': 'import * as ns from "./dep.cjs";\nexport function run() { const r = [ns.x, ns.y]; delete Object.prototype.value; return r; }\n',
+        }, cfg);
+        assert.deepEqual(value, [1, 7], tag);
+      } finally {
+        delete Object.prototype.value;
+      }
+    } else if (scenario === 'this_kw_prop_obj') {
+      const { value } = await runBundled({
+        'dep.mjs': 'export const x = 4;\nexport function f() { return { function: { x: this.x } }.function.x; }\n',
+        'entry.mjs': 'import * as ns from "./dep.mjs";\nexport const run = () => ns.f();\n',
+      }, cfg);
+      assert.equal(value, 4, tag);
+    } else if (scenario === 'dyn_import_cjs_star_lazy') {
+      globalThis.__pictOwnKeys = 0;
+      try {
+        const { value } = await runBundled({
+          'dep.cjs': 'const raw = { a: 10 };\nexports.a = 10;\nmodule.exports = new Proxy(raw, { ownKeys(t) { globalThis.__pictOwnKeys++; return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); } });\n',
+          'target.mjs': 'export const fixed = 5;\nexport * from "./dep.cjs";\n',
+          'entry.mjs': 'import { fixed } from "./target.mjs";\nexport const load = () => import("./target.mjs");\nexport { fixed };\n',
+        }, cfg, {
+          afterLoad: async (mod) => {
+            const beforeKeys = globalThis.__pictOwnKeys;
+            const ns = await mod.load();
+            return [mod.fixed, beforeKeys, ns.a];
+          },
+        });
+        assert.deepEqual(value, [5, 0, 10], tag);
+      } finally {
+        delete globalThis.__pictOwnKeys;
+      }
+    } else {
+      assert.fail(`Unknown PICT scenario: ${scenario}`);
+    }
   }
 });
