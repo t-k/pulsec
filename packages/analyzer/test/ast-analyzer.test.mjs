@@ -414,6 +414,8 @@ test('Round 5 review fixes: static block var require isolation, for-loop lexical
     ['import { dep } from "./dep.mjs";\nexport function run(c, f) { for (const dep of []) if (c) f(); else f(dep); }\n', false],
     ['import { dep } from "./dep.mjs";\nexport function run(c) { for (const dep of []) if (c) {} while (dep) break; }\n', true],
     ['import { dep } from "./dep.mjs";\nexport function run(f) { for (const dep of []) do f(dep); while (dep); }\n', false],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (let dep of []) do {} while (false)\nreturn dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) void {}, dep; }\n', false],
     ['import { dep } from "./dep.mjs";\nexport function run() { const o = { m() { var dep = 1; } }; return [o, dep]; }\n', true],
     ['import { dep } from "./dep.mjs";\nexport function run() { class C { m() { var dep = 1; } } return [C, dep]; }\n', true],
   ]) {

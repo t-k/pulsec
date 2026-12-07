@@ -12835,7 +12835,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
                " for (var i = 0; i < ks.length; i++) { var k = ks[i], d; try { d = _g(m, k); } catch (_) { d = 0; }"
                " Object.defineProperty(o, k, d && _h.call(d, \"value\")"
-               " ? { __proto__: null, enumerable: true, value: d.value }"
+               " ? ((k, v) => ({ __proto__: null, enumerable: true, get: () => { var d2, ok = 1; try { d2 = _g(m, k); } catch (_) { ok = 0; } return !ok || (d2 && _h.call(d2, \"value\") && Object.is(d2.value, v)) ? m[k] : v; } }))(k, d.value)"
                " : (!d ? { __proto__: null, enumerable: true, value: void 0 }"
                " : ((k) => { var _s = 0, _v; return { __proto__: null, enumerable: true, get: () => (_c && _h.call(_c, k)) ? _c[k] : (_s ? _v : (_v = m[k], _s = 1, _c && (_c[k] = _v), _v)) }; })(k))); }"
                " return o; }; })();\n");

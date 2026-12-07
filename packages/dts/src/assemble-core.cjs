@@ -1563,47 +1563,33 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     for (let guard = 0; guard < 32; guard++) {
       const pkgDir = normalizeVirtualPath(path.posix.join(curDir, 'node_modules', pkgName));
       const pkgJsonText = readFileText(normalizeVirtualPath(path.posix.join(pkgDir, 'package.json')));
-      const condOrder = resolutionMode === 'require'
-        ? ['require', 'default']
+      const activeConds = resolutionMode === 'require'
+        ? new Set(['types', 'require', 'default'])
         : resolutionMode === 'import'
-          ? ['import', 'default']
-          : ['import', 'default', 'require'];
-      const extractTypesTarget = exp => {
+          ? new Set(['types', 'import', 'default'])
+          : new Set(['types', 'import', 'default', 'require']);
+      const EXPORT_BLOCKED = Symbol('blocked');
+      const resolveExportTarget = (exp, wildcardVal) => {
+        if (exp === null) return EXPORT_BLOCKED;
         if (!exp) return null;
-        if (typeof exp === 'string') return DTS_FILE_RE.test(exp) ? exp : null;
+        if (typeof exp === 'string') {
+          const resolvedT = wildcardVal !== null ? exp.replace(/\*/g, () => wildcardVal) : exp;
+          return tryDtsCandidate(resolvedT);
+        }
         if (Array.isArray(exp)) {
           for (const item of exp) {
-            const t = extractTypesTarget(item);
-            if (t) return t;
+            const hit = resolveExportTarget(item, wildcardVal);
+            if (hit === EXPORT_BLOCKED) return EXPORT_BLOCKED;
+            if (hit) return hit;
           }
           return null;
         }
         if (typeof exp === 'object') {
-          if (typeof exp.types === 'string') return exp.types;
-          if (exp.types && typeof exp.types === 'object') {
-            const t = extractTypesTarget(exp.types);
-            if (t) return t;
-          }
-          for (const cond of condOrder) {
-            if (exp[cond]) { const t = extractTypesTarget(exp[cond]); if (t) return t; }
-          }
-        }
-        return null;
-      };
-      const extractAnyTarget = exp => {
-        if (!exp) return null;
-        if (typeof exp === 'string') return exp;
-        if (Array.isArray(exp)) {
-          for (const item of exp) {
-            const t = extractAnyTarget(item);
-            if (t) return t;
-          }
-          return null;
-        }
-        if (typeof exp === 'object') {
-          if (typeof exp.types === 'string') return exp.types;
-          for (const cond of condOrder) {
-            if (exp[cond]) { const t = extractAnyTarget(exp[cond]); if (t) return t; }
+          for (const key of Object.keys(exp)) {
+            if (!activeConds.has(key)) continue;
+            const hit = resolveExportTarget(exp[key], wildcardVal);
+            if (hit === EXPORT_BLOCKED) return EXPORT_BLOCKED;
+            if (hit) return hit;
           }
         }
         return null;
@@ -1637,7 +1623,12 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
             const rootExp = pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) && Object.prototype.hasOwnProperty.call(pkg.exports, '.')
               ? pkg.exports['.']
               : pkg.exports;
-            const relT = extractTypesTarget(rootExp) || pkg.types || pkg.typings;
+            if (rootExp !== undefined) {
+              const hit = resolveExportTarget(rootExp, null);
+              if (hit === EXPORT_BLOCKED) return null;
+              if (hit) return hit;
+            }
+            const relT = pkg.types || pkg.typings;
             const hit = tryDtsCandidate(relT);
             if (hit) return hit;
           } catch {
@@ -1679,17 +1670,13 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
                   }
                 }
               }
-              if (matchedKeyFound && matchedTarget === null) {
+              if (!matchedKeyFound || matchedTarget === null) {
                 return null;
               }
-              if (matchedTarget !== null && matchedTarget !== undefined) {
-                const rawT = extractTypesTarget(matchedTarget) || extractAnyTarget(matchedTarget);
-                if (typeof rawT === 'string') {
-                  const resolvedT = wildcardMatch !== null ? rawT.replace(/\*/g, () => wildcardMatch) : rawT;
-                  const hit = tryDtsCandidate(resolvedT);
-                  if (hit) return hit;
-                }
-              }
+              const hit = resolveExportTarget(matchedTarget, wildcardMatch);
+              if (hit === EXPORT_BLOCKED) return null;
+              if (hit) return hit;
+              return null;
             }
           } catch {
             // ignore invalid JSON
@@ -2907,6 +2894,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             if (def === id && targetIdx < 0 && declBodyUsesParam(expInfo.rawDecl, expInfo.declKind, getParamName(params[pi]))) targetIdx = pi;
           }
           if (targetIdx >= 0 && reqPrefix <= targetIdx) {
+            let reqHasConstraint = false;
+            for (let pi = 0; pi < reqPrefix; pi++) {
+              if (/\bextends\b/.test(params[pi])) { reqHasConstraint = true; break; }
+            }
+            if (reqHasConstraint) continue;
             const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);
             refreshExtByGlobal();
             const lhsArgs = reqPrefix > 0 ? `<${Array(reqPrefix).fill('any').join(', ')}>` : '';

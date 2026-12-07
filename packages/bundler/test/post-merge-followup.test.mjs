@@ -1141,5 +1141,15 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
     }, { format: 'esm', splitting: true, minify: false });
     assert.deepEqual(value, [77, true, false], 'R3 preventExtensions with dead-branch ghost export');
   }
+
+  // 6) R4 Sol #2: external CJS Proxy get trap must be respected by __extSnap when descriptor value is unchanged
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r5-proxy/package.json': '{"name":"pkg-r5-proxy","main":"./index.cjs"}\n',
+      'node_modules/pkg-r5-proxy/index.cjs': 'module.exports = new Proxy({ v: 1 }, { get(t, k, r) { return k === "v" ? 2 : Reflect.get(t, k, r); } });\nif (false) exports.v = 1;\n',
+      'entry.mjs': 'import { v } from "pkg-r5-proxy";\nexport function run() { return v; }\n',
+    }, cfg, { external: ['pkg-r5-proxy'] });
+    assert.equal(value, 2, `R4 external CJS Proxy get trap ${JSON.stringify(cfg)}`);
+  }
 });
 

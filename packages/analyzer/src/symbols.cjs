@@ -454,6 +454,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let pendingExprFnOrClass = false;
   let pendingFnBodyScope = false;
   let prevClosedNonCtrlParen = false;
+  let prevClosedCtrlParen = false;
+  let prevClosedDoWhileParen = false;
+  let pendingDoWhileParen = false;
   let prevWasFor = false;
 
   const addDeclaredName = (name, declKind) => {
@@ -511,7 +514,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     const isForSingle = top.kind === 'for' && top.headerClosed && top.bodyBraceDepth < 0 && top.bodyStarted;
     if (!isArrow && !isForSingle) return;
     if (braceDepth !== top.braceDepth || parenDepth !== top.parenDepth || bracketDepth !== top.bracketDepth) return;
-    if (canStartRegex) return;
+    if (canStartRegex && !(isForSingle && prevClosedDoWhileParen)) return;
     if (prevWord === 'typeof' || prevWord === 'void' || prevWord === 'delete' || prevWord === 'new' ||
         prevWord === 'await' || prevWord === 'yield' || prevWord === 'in' || prevWord === 'instanceof' ||
         prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'extends') {
@@ -673,7 +676,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (cc === 40) { // '('
       const isForHeader = prevWord === 'for' || (prevWord === 'await' && prevWasFor);
       const isCtrlParen = prevWord === 'if' || prevWord === 'while' || prevWord === 'for' || prevWord === 'with' || prevWord === 'switch' || isForHeader;
-      ctrlParenStack.push(isCtrlParen);
+      ctrlParenStack.push(pendingDoWhileParen && prevWord === 'while' ? 2 : (isCtrlParen ? 1 : 0));
+      pendingDoWhileParen = false;
       parenDepth++;
       if (isForHeader) {
         scopeStack.push({
@@ -738,7 +742,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     }
 
     if (cc === 41) { // ')'
-      const closedCtrl = ctrlParenStack.length > 0 ? ctrlParenStack.pop() : false;
+      const closedCtrlKind = ctrlParenStack.length > 0 ? ctrlParenStack.pop() : 0;
+      const closedCtrl = closedCtrlKind !== 0;
+      const closedDoWhile = closedCtrlKind === 2;
       if (parenDepth > 0) parenDepth--;
       while (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'param' &&
              parenDepth < scopeStack[scopeStack.length - 1].parenDepth) {
@@ -764,6 +770,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       justDeclaredVar = false;
       prevClosedNonCtrlParen = !closedCtrl;
+      prevClosedCtrlParen = closedCtrl;
+      prevClosedDoWhileParen = closedDoWhile;
       prevNonWs = ')';
       prevWord = '';
       canStartRegex = closedCtrl;
@@ -793,9 +801,11 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isStaticBlk = prevWord === 'static';
         const isArrowBlk = prevNonWs === '=>';
         const isMethodBlk = prevNonWs === ')' && prevClosedNonCtrlParen;
+        const isCtrlBlk = prevNonWs === ')' && prevClosedCtrlParen;
         const isFnBlk = pendingFnBodyScope || isArrowBlk || isStaticBlk || isMethodBlk;
         pendingFnBodyScope = false;
         prevClosedNonCtrlParen = false;
+        prevClosedCtrlParen = false;
         if (scopeStack.length > 1) {
           const top = scopeStack[scopeStack.length - 1];
           if (top.kind === 'for' && top.headerClosed && !top.bodyStarted && top.bodyBraceDepth < 0 && braceDepth === top.braceDepth + 1) {
@@ -809,7 +819,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           for (let p = 0; p < pendingArrowNames.length; p++) names.add(pendingArrowNames[p]);
           pendingArrowNames = null;
         }
-        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace, isFn: isFnBlk });
+        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace && !isCtrlBlk, isFn: isFnBlk });
       }
       prevNonWs = '{';
       prevWord = '';
@@ -844,7 +854,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
                              (nextWordAfterBrace === 'while' && top.pendingDoWhile);
         if (top.kind === 'for' && top.headerClosed &&
             ((top.bodyBraceDepth >= 0 && braceDepth < top.bodyBraceDepth) ||
-             (!continuesFor && top.bodyBraceDepth < 0 && top.bodyStarted &&
+             (!closedExprBrace && !continuesFor && top.bodyBraceDepth < 0 && top.bodyStarted &&
               braceDepth === top.braceDepth && parenDepth === top.parenDepth && bracketDepth === top.bracketDepth) ||
              braceDepth < top.braceDepth)) {
           scopeStack.pop();
@@ -1142,7 +1152,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (ftop.kind === 'for' && ftop.headerClosed && ftop.bodyBraceDepth < 0 &&
             braceDepth === ftop.braceDepth && parenDepth === ftop.parenDepth && bracketDepth === ftop.bracketDepth) {
           if (kw === 'do') ftop.pendingDoWhile = true;
-          else if (kw === 'while' && ftop.pendingDoWhile) ftop.pendingDoWhile = false;
+          else if (kw === 'while' && ftop.pendingDoWhile) { ftop.pendingDoWhile = false; pendingDoWhileParen = true; }
         }
       }
       prevWasFor = kw === 'for';

@@ -1687,6 +1687,58 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     assert.doesNotMatch(r5ReqMode.code, /OnlyEsm/);
     assert.match(r5ReqMode.code, /DollarAmp/);
 
+    // R4 review #3 + Terra #1/#2: manifest key order (`default` before `require`), unexported subpath blocking, conditional `null`, and `A extends never`
+    const r5ManifestOrder = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': JSON.stringify({
+          name: 'ext',
+          exports: {
+            './ord': {
+              default: './types/def.d.ts',
+              require: './types/req.d.ts',
+            },
+            './condnull': {
+              require: null,
+              default: './types/def.d.ts',
+            },
+          },
+        }) + '\n',
+        '/v/node_modules/ext/types/def.d.ts': 'export interface FromDef { d: 1 }\n',
+        '/v/node_modules/ext/types/req.d.ts': 'export interface FromReq { r: 1 }\n',
+        '/v/node_modules/ext/private.d.ts': 'export interface LeakedPrivate { p: 1 }\n',
+        '/v/dord.d.ts': 'export * from "ext/ord" with { "resolution-mode": "require" };\n',
+        '/v/dpriv.d.ts': 'export * from "ext/private";\n',
+        '/v/dnull.d.ts': 'export * from "ext/condnull" with { "resolution-mode": "require" };\n',
+        '/v/index.d.ts': 'export * as o from "./dord.js";\nexport * as p from "./dpriv.js";\nexport * as n from "./dnull.js";\n',
+      },
+    });
+    assert.deepEqual(r5ManifestOrder.diagnostics, [], `${api} r5ManifestOrder`);
+    assert.match(r5ManifestOrder.code, /FromDef/);
+    assert.doesNotMatch(r5ManifestOrder.code, /FromReq/);
+    assert.doesNotMatch(r5ManifestOrder.code, /LeakedPrivate/);
+
+    // R4 review #4: `Carrier<A extends never, T = Hidden>` must not emit `Carrier<any>` (TS2344)
+    const r5Never = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': 'declare class Hidden { private brand; id: string; }\nexport type Carrier<A extends never, T = Hidden> = { item: T };\nexport interface Box<T extends Hidden = Hidden> { value: T }\n',
+        '/v/barrel.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+      },
+    });
+    assert.deepEqual(r5Never.diagnostics, [], `${api} r5Never`);
+    const neverDiags = typecheckSingleDts(r5Never.code, {
+      'use.ts': 'import { ns } from "./bundle"; declare const b: ns.Box; const s: string = b.value.id; export { s };\n',
+      'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Carrier<A extends never, T = Hidden> = { item: T }; export interface Box<T extends Hidden = Hidden> { value: T } }\n',
+    });
+    assert.deepEqual(
+      neverDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} r5Never\n${r5Never.code}`,
+    );
+
     // R3 review #5 + Terra #2: intersection Carrier<A, T = Hidden>, keyof KeyBox<T = Hidden>, and generic HiddenG<T = string>
     const r5InferEdge = bundle({
       entry: '/v/index.d.ts',
