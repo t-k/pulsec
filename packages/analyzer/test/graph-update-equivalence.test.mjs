@@ -299,7 +299,7 @@ test('update() invokes overridden invalidateDir() on a FastModuleResolver subcla
 });
 
 test('update() invalidates touchedDirs alongside invalidated dirs for custom invalidateDir() subclasses', () => {
-  for (const mode of ['add', 'delete']) {
+  for (const mode of ['add', 'delete', 'ancestor-add']) {
     const files = {
       'entry.ts': 'import { x } from "route"; export { x };',
       'cfg/routes.json': '"a"',
@@ -307,6 +307,7 @@ test('update() invalidates touchedDirs alongside invalidated dirs for custom inv
       'cfg/b.ts': 'export const x = 2;',
       ...(mode === 'delete' ? { 'other/old.ts': 'export {};' } : {}),
     };
+    const invalidatedDirs = [];
     class RouteResolver extends FastModuleResolver {
       resolve(from, specifier, modeArg) {
         if (specifier === 'route') {
@@ -316,6 +317,7 @@ test('update() invalidates touchedDirs alongside invalidated dirs for custom inv
         return super.resolve(from, specifier, modeArg);
       }
       invalidateDir(dir) {
+        invalidatedDirs.push(dir);
         if (dir === 'cfg') this.target = undefined;
         super.invalidateDir(dir);
       }
@@ -323,13 +325,16 @@ test('update() invalidates touchedDirs alongside invalidated dirs for custom inv
     const graph = buildDependencyGraph({ entry: 'entry.ts', files, resolver: new RouteResolver({ fileMap: files }) });
     const updates = mode === 'add'
       ? { 'cfg/routes.json': '"b"', 'other/new.ts': 'export {};' }
-      : { 'cfg/routes.json': '"b"', 'other/old.ts': null };
+      : mode === 'delete'
+        ? { 'cfg/routes.json': '"b"', 'other/old.ts': null }
+        : { 'cfg/routes.json': '"b"', 'cfg/sub/new.ts': 'export {};' };
     for (const [k, v] of Object.entries(updates)) {
       if (v === null) delete files[k];
       else files[k] = v;
     }
     graph.update(Object.keys(updates), { files: updates });
     const fresh = buildDependencyGraph({ entry: 'entry.ts', files, resolver: new RouteResolver({ fileMap: files }) });
+    assert.equal(invalidatedDirs.filter((d) => d === 'cfg').length, 1, mode);
     assert.deepEqual(graph.getDependencies('entry.ts'), ['cfg/b.ts'], mode);
     assert.deepEqual(graph.getDependents('cfg/b.ts'), ['entry.ts'], mode);
     assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p), mode);
