@@ -1001,7 +1001,7 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
   for (const cfg of SIX_CONFIGS) {
     const { value } = await runBundled({
       'node_modules/pkg-r5-1/package.json': '{"name":"pkg-r5-1","main":"./index.cjs"}\n',
-      'node_modules/pkg-r5-1/index.cjs': 'let n = 1, calls = 0;\nexports.v = 0;\nexports.late = 0;\ndelete exports.late;\nObject.defineProperty(exports, "v", {\n  enumerable: true,\n  get: function () { calls++; return n; }\n});\nexports.bump = () => { n = 3; exports.late = 9; };\nexports.getCalls = () => calls;\n',
+      'node_modules/pkg-r5-1/index.cjs': 'let n = 1, calls = 0;\nconst def = Object.defineProperty;\nexports.v = 0;\nexports.late = 0;\ndelete exports.late;\ndef(exports, "v", {\n  enumerable: true,\n  get: function () { calls++; return n; }\n});\nexports.bump = () => { n = 3; exports.late = 9; };\nexports.getCalls = () => calls;\n',
       'entry.mjs': 'import { v, late, bump, getCalls } from "pkg-r5-1";\nexport function run() { const b1 = v, l1 = late; bump(); return [b1, v, v, getCalls(), l1, late]; }\n',
     }, cfg, { external: ['pkg-r5-1'] });
     assert.deepEqual(value, [1, 1, 1, 1, undefined, undefined], `#1 ${JSON.stringify(cfg)}`);
@@ -1096,7 +1096,7 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
   for (const cfg of SIX_CONFIGS) {
     const { value } = await runBundled({
       'node_modules/pkg-r5-shared/package.json': '{"name":"pkg-r5-shared","main":"./index.cjs"}\n',
-      'node_modules/pkg-r5-shared/index.cjs': 'let n = 0;\nexports.v = 0;\nObject.defineProperty(exports, "v", { enumerable: true, get() { return ++n; } });\n',
+      'node_modules/pkg-r5-shared/index.cjs': 'let n = 0;\nconst def = Object.defineProperty;\nexports.v = 0;\ndef(exports, "v", { enumerable: true, get() { return ++n; } });\n',
       'entry.mjs': 'import { v as a } from "pkg-r5-shared";\nimport { v as b } from "pkg-r5-shared";\nexport function run() { return [a, b, a]; }\n',
     }, cfg, { external: ['pkg-r5-shared'] });
     assert.deepEqual(value, [1, 1, 1], `R1 shared getter memoization ${JSON.stringify(cfg)}`);
