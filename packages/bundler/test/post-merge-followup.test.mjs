@@ -1117,9 +1117,29 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
   for (const cfg of SIX_CONFIGS) {
     const { value } = await runBundled({
       'x.cjs': 'exports.n = 1;\nexports.addLate = () => { exports.late = 9; };\n',
-      'entry.mjs': 'import * as ns from "./x.cjs";\nimport { addLate } from "./x.cjs";\nexport function run() { addLate(); return [Reflect.ownKeys(ns).includes("n"), Reflect.ownKeys(ns).includes("late")]; }\n',
+      'entry.mjs': 'import * as ns from "./x.cjs";\nimport { addLate } from "./x.cjs";\nexport function run() { addLate(); return [Object.isExtensible(ns), Reflect.ownKeys(ns).includes("n"), Reflect.ownKeys(ns).includes("late")]; }\n',
     }, cfg);
-    assert.deepEqual(value, [true, false], `R2 CJS ns snapshot timing ${JSON.stringify(cfg)}`);
+    assert.deepEqual(value, [false, true, false], `R2/R3 CJS ns snapshot & isExtensible ${JSON.stringify(cfg)}`);
+  }
+
+  // 4) R3 Sol #1 + Terra #1: 70 long CJS export names must not overflow fixed buffer in split ESM namespace proxy
+  {
+    const cjsLines = Array.from({ length: 70 }, (_, idx) => `exports.longExportPropertyName_${idx} = ${idx};`).join('\n') + '\n';
+    const { value } = await runBundled({
+      'many.cjs': cjsLines,
+      'entry.mjs': 'import * as ns from "./many.cjs";\nexport function run() { return [Object.keys(ns).filter(k => k.startsWith("longExportPropertyName_")).length, ns.longExportPropertyName_69]; }\n',
+    }, { format: 'esm', splitting: true, minify: false });
+    assert.deepEqual(value, [70, 69], 'R3 70 long CJS export names');
+  }
+
+  // 5) R3 Sol #2: preventExtensions in cycle with dead-branch static export `if (false) exports.ghost = 1` must not throw on Object.keys
+  {
+    const { value } = await runBundled({
+      'entry.mjs': 'import "./b.mjs";\nexport * as ns from "./x.cjs";\nexport function run() { const r = globalThis.__r5Ref; return [r.n, Object.keys(r).includes("n"), Object.isExtensible(r)]; }\n',
+      'b.mjs': 'import * as e from "./entry.mjs";\nObject.preventExtensions(e.ns);\nglobalThis.__r5Ref = e.ns;\n',
+      'x.cjs': 'exports.n = 77;\nif (false) exports.ghost = 1;\n',
+    }, { format: 'esm', splitting: true, minify: false });
+    assert.deepEqual(value, [77, true, false], 'R3 preventExtensions with dead-branch ghost export');
   }
 });
 

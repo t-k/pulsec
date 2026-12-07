@@ -1512,7 +1512,13 @@ function extractNamespaceBodyText(rawDecl) {
   return '';
 }
 
-function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
+function extractResolutionMode(attrs) {
+  if (!attrs || typeof attrs !== 'string') return null;
+  const m = /["']?resolution-mode["']?\s*:\s*["'](require|import)["']/.exec(attrs);
+  return m ? m[1] : null;
+}
+
+function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMode = null) {
   const readFileText = p => {
     if (fileMap) {
       if (!Object.prototype.hasOwnProperty.call(fileMap, p)) return null;
@@ -1557,6 +1563,11 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
     for (let guard = 0; guard < 32; guard++) {
       const pkgDir = normalizeVirtualPath(path.posix.join(curDir, 'node_modules', pkgName));
       const pkgJsonText = readFileText(normalizeVirtualPath(path.posix.join(pkgDir, 'package.json')));
+      const condOrder = resolutionMode === 'require'
+        ? ['require', 'default']
+        : resolutionMode === 'import'
+          ? ['import', 'default']
+          : ['import', 'default', 'require'];
       const extractTypesTarget = exp => {
         if (!exp) return null;
         if (typeof exp === 'string') return DTS_FILE_RE.test(exp) ? exp : null;
@@ -1573,9 +1584,9 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
             const t = extractTypesTarget(exp.types);
             if (t) return t;
           }
-          if (exp.import) { const t = extractTypesTarget(exp.import); if (t) return t; }
-          if (exp.default) { const t = extractTypesTarget(exp.default); if (t) return t; }
-          if (exp.require) { const t = extractTypesTarget(exp.require); if (t) return t; }
+          for (const cond of condOrder) {
+            if (exp[cond]) { const t = extractTypesTarget(exp[cond]); if (t) return t; }
+          }
         }
         return null;
       };
@@ -1591,9 +1602,9 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
         }
         if (typeof exp === 'object') {
           if (typeof exp.types === 'string') return exp.types;
-          if (exp.import) { const t = extractAnyTarget(exp.import); if (t) return t; }
-          if (exp.default) { const t = extractAnyTarget(exp.default); if (t) return t; }
-          if (exp.require) { const t = extractAnyTarget(exp.require); if (t) return t; }
+          for (const cond of condOrder) {
+            if (exp[cond]) { const t = extractAnyTarget(exp[cond]); if (t) return t; }
+          }
         }
         return null;
       };
@@ -1674,7 +1685,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
               if (matchedTarget !== null && matchedTarget !== undefined) {
                 const rawT = extractTypesTarget(matchedTarget) || extractAnyTarget(matchedTarget);
                 if (typeof rawT === 'string') {
-                  const resolvedT = wildcardMatch !== null ? rawT.replace(/\*/g, wildcardMatch) : rawT;
+                  const resolvedT = wildcardMatch !== null ? rawT.replace(/\*/g, () => wildcardMatch) : rawT;
                   const hit = tryDtsCandidate(resolvedT);
                   if (hit) return hit;
                 }
@@ -1701,7 +1712,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
     return null;
   };
 
-  const missKey = `miss:${spec}\0${path.posix.dirname(toPosix(fromFile))}`;
+  const missKey = `miss:${resolutionMode || ''}\0${spec}\0${path.posix.dirname(toPosix(fromFile))}`;
   if (cache.has(missKey)) return cache.get(missKey);
   const resolvedEntry = resolveExtDtsEntry(spec, fromFile);
   if (!resolvedEntry) {
@@ -2711,7 +2722,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     );
     const extStarTypes = new Map();
     for (const st of allExtStars) {
-      const discovered = discoverExternalTypeNames(st.spec, targetFile, fileMap, extTypeCache);
+      const discovered = discoverExternalTypeNames(st.spec, targetFile, fileMap, extTypeCache, extractResolutionMode(st.attrs));
       for (const [expName, info] of discovered.entries()) {
         if (out.has(expName) || extStarTypes.has(expName) || expName === 'default') continue;
         if (renderModuleName(expName) !== expName || RESERVED_WORDS.has(expName)) continue;
@@ -2804,7 +2815,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       // stripping private members breaks nominal type compatibility (`TS2345`) and weakens constraints.
       // Instead, recover the exact original nominal type via conditional type `infer` from any
       // exported generic type in the same package whose type parameter defaults to `id`.
-      if (isNominal && pkgExportedMap) {
+      const targetIsGeneric = decls.some(d => extractDeclTypeParameters(d.raw) !== null);
+      if (isNominal && !targetIsGeneric && pkgExportedMap) {
         const splitTopLevelParams = header => {
           const inner = header.slice(1, -1);
           const parts = [];
@@ -2850,7 +2862,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           const m = /^(?:(?:in|out|const)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(paramStr.trim());
           return m ? m[1] : null;
         };
-        const declBodyUsesParam = (rawDecl, paramName) => {
+        const declBodyUsesParam = (rawDecl, declKind, paramName) => {
           if (!rawDecl || !paramName) return false;
           const openAngle = rawDecl.indexOf('<');
           if (openAngle < 0) return false;
@@ -2864,14 +2876,24 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             }
           }
           if (closeAngle < 0) return false;
-          const body = rawDecl.slice(closeAngle + 1);
+          const body = rawDecl.slice(closeAngle + 1).trim();
+          if (declKind === 'type') {
+            const eqIdx = body.indexOf('=');
+            if (eqIdx < 0) return false;
+            const rhs = body.slice(eqIdx + 1).trim();
+            if (!rhs.startsWith('{')) return false;
+          } else if (declKind !== 'interface') {
+            return false;
+          }
           let found = false;
-          let hasExtends = false;
+          let hasUnsafeOp = false;
           scanReferenceNames(body, refName => {
             if (refName === paramName) found = true;
-            if (refName === 'extends') hasExtends = true;
+            if (refName === 'extends' || refName === 'keyof' || refName === 'typeof' || refName === 'infer') {
+              hasUnsafeOp = true;
+            }
           });
-          return found && !hasExtends;
+          return found && !hasUnsafeOp;
         };
         for (const [expK, expInfo] of pkgExportedMap.entries()) {
           if (expInfo.kind !== 'type' || !expInfo.tp || !expInfo.tp.header || expInfo.ctx !== ctx) continue;
@@ -2882,7 +2904,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           for (let pi = 0; pi < params.length; pi++) {
             const def = getParamDefault(params[pi]);
             if (def === null) reqPrefix = pi + 1;
-            if (def === id && targetIdx < 0 && declBodyUsesParam(expInfo.rawDecl, getParamName(params[pi]))) targetIdx = pi;
+            if (def === id && targetIdx < 0 && declBodyUsesParam(expInfo.rawDecl, expInfo.declKind, getParamName(params[pi]))) targetIdx = pi;
           }
           if (targetIdx >= 0 && reqPrefix <= targetIdx) {
             const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);
@@ -3012,7 +3034,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const targetDecls = declByGlobal.get(rec.globalName);
       const extRec = !targetDecls ? extByGlobalLocal.get(rec.globalName) : null;
       if (extRec) {
-        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache);
+        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache, extractResolutionMode(extRec.attrs));
         if (extRec.kind === 'ns') {
           if (rec.globalName === expName && discovered.size > 0) {
             const oldGlobal = extRec.globalLocal;
@@ -3039,7 +3061,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     if (ns.extStarTypes) {
       for (const [, rec] of ns.extStarTypes.entries()) {
-        const discovered = discoverExternalTypeNames(rec.spec, ns.targetFile, fileMap, extTypeCache);
+        const discovered = discoverExternalTypeNames(rec.spec, ns.targetFile, fileMap, extTypeCache, extractResolutionMode(rec.attrs));
         if (rec.info && rec.info.tp) {
           rec.resolvedTp = resolveSafeExternalTp(rec.info.tp, rec.info, rec.spec, discovered, rec.attrs);
         }
@@ -3202,7 +3224,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const targetDecls = declByGlobal.get(rec.globalName);
       const extRec = !targetDecls ? extByGlobalLocal.get(rec.globalName) : null;
       if (extRec && extRec.kind === 'ns') {
-        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache);
+        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache, extractResolutionMode(extRec.attrs));
         if (discovered.size > 0) {
           const baseGlobal = rec.safeNsGlobal || rec.globalName;
           const subLines = [];
@@ -3228,7 +3250,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           }
         }
       } else if (extRec) {
-        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache);
+        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache, extractResolutionMode(extRec.attrs));
         if (discovered.size > 0) {
           if (discovered.has(extRec.imported)) {
             const dInfo = discovered.get(extRec.imported);
@@ -3284,7 +3306,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (extStarTypes) {
       for (const [expName, rec] of extStarTypes.entries()) {
         const info = rec.info;
-        const discovered = discoverExternalTypeNames(rec.spec, ns.targetFile, fileMap, extTypeCache);
+        const discovered = discoverExternalTypeNames(rec.spec, ns.targetFile, fileMap, extTypeCache, extractResolutionMode(rec.attrs));
         if (info && info.kind === 'type') {
           const resTp = rec.resolvedTp || resolveSafeExternalTp(info.tp, info, rec.spec, discovered, rec.attrs);
           if (resTp.ok) {

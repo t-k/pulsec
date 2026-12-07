@@ -1659,6 +1659,61 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     assert.doesNotMatch(r5ExtPri.code, /WrongM/);
     assert.match(r5ExtPri.code, /RightC/);
     assert.doesNotMatch(r5ExtPri.code, /WrongC/);
+
+    // R3 review #4 + Should Fix: resolution-mode: "require" selects require condition, and wildcard `$&` is preserved verbatim
+    const r5ReqMode = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': JSON.stringify({
+          name: 'ext',
+          exports: {
+            './dual': {
+              import: { types: './types/esm.d.ts' },
+              require: { types: './types/cjs.d.ts' },
+            },
+            './wild/*': { types: './types/*.d.ts' },
+          },
+        }) + '\n',
+        '/v/node_modules/ext/types/esm.d.ts': 'export interface OnlyEsm { e: 1 }\n',
+        '/v/node_modules/ext/types/cjs.d.ts': 'export interface OnlyCjs { c: 1 }\n',
+        '/v/node_modules/ext/types/$&.d.ts': 'export interface DollarAmp { d: 1 }\n',
+        '/v/dreq.d.ts': 'export * from "ext/dual" with { "resolution-mode": "require" };\n',
+        '/v/dwild.d.ts': 'export * from "ext/wild/$&";\n',
+        '/v/index.d.ts': 'export * as rq from "./dreq.js";\nexport * as dw from "./dwild.js";\n',
+      },
+    });
+    assert.deepEqual(r5ReqMode.diagnostics, [], `${api} r5ReqMode`);
+    assert.match(r5ReqMode.code, /OnlyCjs/);
+    assert.doesNotMatch(r5ReqMode.code, /OnlyEsm/);
+    assert.match(r5ReqMode.code, /DollarAmp/);
+
+    // R3 review #5 + Terra #2: intersection Carrier<A, T = Hidden>, keyof KeyBox<T = Hidden>, and generic HiddenG<T = string>
+    const r5InferEdge = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': [
+          'declare class Hidden { private brand; id: string; }',
+          'export type Carrier<A, T = Hidden> = A & { item: T };',
+          'export type KeyBox<T = Hidden> = { key: keyof T };',
+          'export interface Box<T extends Hidden = Hidden> { value: T }',
+          'declare class HiddenG<T = string> { private brand; x: T; }',
+          'export interface WrapG<T extends HiddenG<number> = HiddenG<number>> { g: T }',
+        ].join('\n') + '\n',
+        '/v/barrel.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+      },
+    });
+    assert.deepEqual(r5InferEdge.diagnostics, [], `${api} r5InferEdge`);
+    const inferEdgeDiags = typecheckSingleDts(r5InferEdge.code, {
+      'use.ts': 'import { ns } from "./bundle"; declare const b: ns.Box; declare const w: ns.WrapG; const s: string = b.value.id; const n: number = w.g.x; export { s, n };\n',
+      'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Carrier<A, T = Hidden> = A & { item: T }; export type KeyBox<T = Hidden> = { key: keyof T }; export interface Box<T extends Hidden = Hidden> { value: T } class HiddenG<T = string> { private brand; x: T; } export interface WrapG<T extends HiddenG<number> = HiddenG<number>> { g: T } }\n',
+    });
+    assert.deepEqual(
+      inferEdgeDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} r5InferEdge\n${r5InferEdge.code}`,
+    );
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`

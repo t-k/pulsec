@@ -592,6 +592,16 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           continue;
         }
       }
+    }
+
+    if (scopeStack.length > 1 && cc !== 123) {
+      const ftop = scopeStack[scopeStack.length - 1];
+      if (ftop.kind === 'for' && ftop.headerClosed && ftop.bodyBraceDepth < 0 && !ftop.bodyStarted) {
+        ftop.bodyStarted = true;
+      }
+    }
+
+    if (cc === 47) {
       if (canStartRegex) {
         i++;
         let inCharClass = false;
@@ -658,13 +668,6 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       stmtStart = false;
       expectingDeclKind = '';
       continue;
-    }
-
-    if (scopeStack.length > 1 && cc !== 123) {
-      const ftop = scopeStack[scopeStack.length - 1];
-      if (ftop.kind === 'for' && ftop.headerClosed && ftop.bodyBraceDepth < 0 && !ftop.bodyStarted) {
-        ftop.bodyStarted = true;
-      }
     }
 
     if (cc === 40) { // '('

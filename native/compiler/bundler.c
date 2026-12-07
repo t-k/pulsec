@@ -4318,50 +4318,47 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
                                const bnd_chunk_plan_t *cplans, int32_t cur_chunk) {
   const bnd_mod_t *em = &g->mods[mid];
   if (em->is_cjs) {
-    char tmp[3072];
+    char part1[1536];
     uint32_t rid = em->runtime_name_id;
-    tmt_min_buf_t pre_keys;
-    tmt_min_buf_init(&pre_keys);
-    buf_cstr(&pre_keys, "\"default\"");
-    bnd_cjs_names_t cnames;
-    memset(&cnames, 0, sizeof(cnames));
-    bnd_scan_cjs_export_names(em, &cnames);
-    if (!cnames.oom) {
-      uint32_t lim = cnames.count < 64U ? cnames.count : 64U;
-      for (uint32_t ci = 0; ci < lim; ci++) {
-        const char *nm = cnames.names[ci];
-        if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
-        tmt_min_buf_push(&pre_keys, ',');
-        bnd_json_append_escaped(&pre_keys, (const uint8_t *)nm, strlen(nm));
-      }
-    }
-    bnd_cjs_names_free(&cnames);
-    tmt_min_buf_push(&pre_keys, '\0');
-    const char *pk_str = pre_keys.data ? (const char *)pre_keys.data : "\"default\"";
-    int tl = snprintf(tmp, sizeof(tmp),
+    int l1 = snprintf(part1, sizeof(part1),
       "(() => { var _r, _t, _m = () => { if (_r) return _r; if (typeof __require_m%u !== \"function\" || !__require_m%u(3)) return 0; "
       "var m = __require_m%u(2), g = Object.create(null); for (var k of Object.keys(m)) g[k] = ((k) => () => m[k])(k); _r = __esmNS(g); "
       "if (_t && Object.isExtensible(_t)) { for (var k of Reflect.ownKeys(_t)) if (k !== Symbol.toStringTag && !(k in _r)) delete _t[k]; "
       "for (var k of Reflect.ownKeys(_r)) if (k !== Symbol.toStringTag) Object.defineProperty(_t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(_t); } "
       "return _r; }; if (_m()) return _r; if (typeof __require_m%u === \"function\") __require_m%u(6); "
       "_t = Object.create(null); Object.defineProperty(_t, Symbol.toStringTag, { __proto__: null, value: \"Module\" }); "
-      "for (var _k of [%s]) Object.defineProperty(_t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: true }); "
+      "for (var _k of [\"default\"",
+      rid, rid, rid, rid, rid);
+    if (l1 <= 0 || (size_t)l1 >= sizeof(part1)) { buf->oom = true; return; }
+    bnd_rt_n(buf, &g->hn, part1, (size_t)l1);
+    bnd_cjs_names_t cnames;
+    memset(&cnames, 0, sizeof(cnames));
+    bnd_scan_cjs_export_names(em, &cnames);
+    if (cnames.oom) {
+      bnd_cjs_names_free(&cnames);
+      buf->oom = true;
+      return;
+    }
+    for (uint32_t ci = 0; ci < cnames.count; ci++) {
+      const char *nm = cnames.names[ci];
+      if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
+      tmt_min_buf_push(buf, ',');
+      bnd_json_append_escaped(buf, (const uint8_t *)nm, strlen(nm));
+    }
+    bnd_cjs_names_free(&cnames);
+    static const char part2[] =
+      "]) Object.defineProperty(_t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: true }); "
       "return new Proxy(_t, { __proto__: null, "
       "get(o, p, r) { var x = _m(); if (!x) return p === Symbol.toStringTag ? \"Module\" : void 0; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? void 0 : Reflect.get(x, p, x); }, "
-      "getOwnPropertyDescriptor(o, p) { var x = _m(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); var d = Reflect.getOwnPropertyDescriptor(x, p); if (!d) return void 0; if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return d; }, "
-      "has(o, p) { var x = _m(); if (!x) return p in o; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? false : (p in x); }, "
-      "ownKeys(o) { var x = _m(); if (!x) return Reflect.ownKeys(o); return Object.isExtensible(o) ? Reflect.ownKeys(x) : Reflect.ownKeys(o).filter(k => k === Symbol.toStringTag || (k in x)); }, "
+      "getOwnPropertyDescriptor(o, p) { var x = _m(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); var d = Reflect.getOwnPropertyDescriptor(x, p); if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; if (!d) return od; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return d; }, "
+      "has(o, p) { var x = _m(); if (!x) return p in o; return !Object.isExtensible(o) ? (p in o) : (p in x); }, "
+      "ownKeys(o) { var x = _m(); if (!x) return Reflect.ownKeys(o); return Object.isExtensible(o) ? Reflect.ownKeys(x) : Reflect.ownKeys(o); }, "
+      "isExtensible(o) { _m(); return Reflect.isExtensible(o); }, "
       "set() { return false; }, "
       "defineProperty(o, p, d) { var x = _m(); return x ? Reflect.defineProperty(x, p, d) : (p === Symbol.toStringTag && !(\"get\" in d) && !(\"set\" in d) && d.configurable !== true && d.enumerable !== true && d.writable !== true && (!(\"value\" in d) || d.value === \"Module\")); }, "
       "deleteProperty(o, p) { var x = _m(); return x ? Reflect.deleteProperty(x, p) : (p !== Symbol.toStringTag); }, "
-      "setPrototypeOf(_, v) { return v === null; } }); })()",
-      rid, rid, rid, rid, rid, pk_str);
-    tmt_min_buf_free(&pre_keys);
-    if (tl > 0 && (size_t)tl < sizeof(tmp)) {
-      bnd_rt_n(buf, &g->hn, tmp, (size_t)tl);
-    } else {
-      buf->oom = true;
-    }
+      "setPrototypeOf(_, v) { return v === null; } }); })()";
+    bnd_rt_n(buf, &g->hn, part2, sizeof(part2) - 1U);
     return;
   }
   bnd_rt(buf, &g->hn, "__esmNS(");
