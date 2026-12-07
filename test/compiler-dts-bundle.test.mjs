@@ -1388,8 +1388,29 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           '/v/dep.d.ts': 'export * from "ext";\nexport * from "./internal-box.js";\n',
           '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
         },
-        'import { ns } from "./bundle"; const n: number = ns.foo(); const n2: number = ns.localFoo(); const nv: 1 = ns.NS.v; const b: ns.Bar<{ k: string }> = { val: { k: "a" } }; const p: ns.Props = { p: {}, u: {} }; const ib: ns.InternalBox = { a: {}, b: {} }; void n; void n2; void nv; void b; void p; void ib;',
+        'import { ns } from "./bundle"; const n: number = ns.foo(); const n2: number = ns.localFoo(); const nv: ns.NS.T = ns.NS.v; const w1: ns.W = { h: { h: 1 } }; const w2: ns.W<{ h: 1; x: 2 }> = { h: { h: 1, x: 2 } }; const b: ns.Bar<{ k: string }> = { val: { k: "a" } }; const p: ns.Props = { p: {}, u: {} }; const ib: ns.InternalBox = { a: {}, b: {} }; void n; void n2; void nv; void w1; void w2; void b; void p; void ib;',
         'declare module "ext" { export function foo(): number; export function localFoo(): number; export interface Bar<T = {}> { val: T } export namespace NS { export type T = 1; export const v: T; } interface Hidden { h: 1 } export type W<H extends Hidden = Hidden> = { h: H }; export interface Props<T extends object = {}, U = T> { p: T; u: U } }\n',
+      ],
+      [
+        'round3ExplicitConstrainedGenericsWithoutConstraintImportAndExternalNsTypeMembers',
+        '/v/index.d.ts',
+        {
+          '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext/index.d.ts': [
+            'interface Hidden { h: 1 }',
+            'export interface Item { id: string }',
+            'export type WReq<H extends Hidden> = { h: H };',
+            'export type Box<T extends Item = Item> = { item: T };',
+            'export declare namespace Sub { export type Flag = true; }',
+          ].join('\n') + '\n',
+          '/v/dep1.d.ts': 'export type { WReq, Box } from "ext";\nexport type * as inner from "ext";\n',
+          '/v/dep2.d.ts': 'export type { Box } from "ext";\nexport type * as inner from "ext";\nexport * from "other-ext";\n',
+          '/v/node_modules/other-ext/package.json': '{"name":"other-ext","types":"./index.d.ts"}\n',
+          '/v/node_modules/other-ext/index.d.ts': 'export declare const otherVal: 7;\n',
+          '/v/index.d.ts': 'export * as ns1 from "./dep1.js";\nexport * as ns2 from "./dep2.js";\n',
+        },
+        'import { ns1, ns2 } from "./bundle"; const v1 = ns1; const w: ns1.WReq<{ h: 1 }> = { h: { h: 1 } }; const b1: ns1.Box = { item: { id: "a" } }; const f1: ns1.inner.Sub.Flag = true; const b2: ns2.Box = { item: { id: "b" } }; const f2: ns2.inner.Sub.Flag = true; const ov: 7 = ns2.otherVal; void v1; void w; void b1; void f1; void b2; void f2; void ov;',
+        'declare module "ext" { interface Hidden { h: 1 } export interface Item { id: string } export type WReq<H extends Hidden> = { h: H }; export type Box<T extends Item = Item> = { item: T }; export namespace Sub { export type Flag = true; } }\ndeclare module "other-ext" { export const otherVal: 7; }\n',
       ],
     ]) {
       const result = bundle({ entry, files });
@@ -1404,6 +1425,21 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         `${api} ${name}\n${result.code}`,
       );
     }
+
+    // Package boundary check: relative `export *` or `"types"` escaping `node_modules/ext` must not leak sibling package types
+    const boundaryOut = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': 'export interface OwnType { ok: 1 }\nexport * from "../ext-other/index.js";\n',
+        '/v/node_modules/ext-other/index.d.ts': 'export interface LeakedSiblingType { bad: 1 }\n',
+        '/v/dep.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+      },
+    });
+    assert.deepEqual(boundaryOut.diagnostics, []);
+    assert.match(boundaryOut.code, /OwnType/);
+    assert.doesNotMatch(boundaryOut.code, /LeakedSiblingType/);
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`

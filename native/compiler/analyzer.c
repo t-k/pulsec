@@ -4247,7 +4247,7 @@ static void an_collect_pattern_cjs_shadow_span(an_ctx_t *c, uint32_t start, uint
 }
 
 static uint32_t an_compute_arrow_expr_end(an_ctx_t *c, uint32_t body_start);
-static uint32_t an_compute_for_stmt_end(an_ctx_t *c, uint32_t for_open_paren);
+static uint32_t an_compute_for_stmt_end(an_ctx_t *c, uint32_t for_open_paren, uint8_t *out_for_shadow);
 static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos);
 
 static void an_collect_paren_cjs_shadow(an_ctx_t *c, uint32_t open_paren, uint32_t close_paren, uint8_t *out_shadow) {
@@ -4385,7 +4385,7 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
     uint32_t scan = k;
     uint32_t limit = scan > 4096U ? scan - 4096U : 0U;
     int32_t b_bal = 0, p_bal = 0, k_bal = 0;
-    bool saw_top_eq = false;
+    bool saw_comma_since_id = false;
     while (scan > limit) {
       scan = an_skip_ws_and_comments_back(c->src, scan);
       if (scan <= limit) break;
@@ -4435,14 +4435,17 @@ static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
       }
       if (b_bal == 0 && p_bal == 0 && k_bal == 0) {
         if (ch == ';') break;
-        if (ch == '=' && !(scan >= 2U && (c->src[scan - 2U] == '=' || c->src[scan - 2U] == '!' ||
-                                          c->src[scan - 2U] == '<' || c->src[scan - 2U] == '>'))) {
-          saw_top_eq = true;
+        if (ch == '=') {
+          if (!(scan >= 2U && (c->src[scan - 2U] == '=' || c->src[scan - 2U] == '!' ||
+                               c->src[scan - 2U] == '<' || c->src[scan - 2U] == '>'))) {
+            /* An `=` before any top-level `,` means this identifier sits inside the current declarator's initializer RHS! */
+            if (!saw_comma_since_id) return false;
+          }
         }
-        if (ch == ',') saw_top_eq = false; /* earlier declarator's `= init,` ended before `,`! */
-        if (!saw_top_eq && (an_word_before(c, scan, "const", 5U) ||
-                            an_word_before(c, scan, "let", 3U) ||
-                            an_word_before(c, scan, "var", 3U))) {
+        if (ch == ',') saw_comma_since_id = true;
+        if (an_word_before(c, scan, "const", 5U) ||
+            an_word_before(c, scan, "let", 3U) ||
+            an_word_before(c, scan, "var", 3U)) {
           bool is_var = an_word_before(c, scan, "var", 3U);
           uint32_t kw_len = an_word_before(c, scan, "const", 5U) ? 5U : 3U;
           uint32_t before_kw = an_skip_ws_and_comments_back(c->src, scan - kw_len);
@@ -5978,6 +5981,7 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
     bool is_logical = false;
     bool is_comma = false;
     bool is_instanceof = false;
+    bool is_in_op = false;
 
     if (op == ',') {
       prec = AN_PREC_COMMA; oplen = 1U; is_comma = true;
@@ -6066,7 +6070,7 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
     } else if (op == '&') {
       prec = AN_PREC_BIT_AND; oplen = 1U; is_coercing = true;
     } else if (op == 'i' && an_ast_kw_at(P, P->pos, "in", 2U)) {
-      prec = AN_PREC_REL; oplen = 2U; is_coercing = true;
+      prec = AN_PREC_REL; oplen = 2U; is_coercing = true; is_in_op = true;
     } else if (op == 'i' && an_ast_kw_at(P, P->pos, "instanceof", 10U)) {
       prec = AN_PREC_REL; oplen = 10U; is_instanceof = true;
     } else {
@@ -6098,7 +6102,13 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
     } else if (is_coercing) {
       uint16_t u_sh = lsh | rsh;
       if ((u_sh & AN_SH_NON_PRIM) != 0U) beff = an_eff_max(beff, AN_EFF_UNKNOWN);
-      bool is_rel_or_eq = (prec == AN_PREC_REL || prec == AN_PREC_EQ);
+      if (is_in_op) {
+        /* `x in y` throws `TypeError` whenever `y` is a known primitive (`1`, `1n`, `'s'`, `true`, `null`, `undefined`) */
+        if ((rsh & (AN_SH_PRIM | AN_SH_BIGINT | AN_SH_STRING | AN_SH_HOOK_OBJ)) != 0U) {
+          beff = an_eff_max(beff, AN_EFF_UNKNOWN);
+        }
+      }
+      bool is_rel_or_eq = (!is_in_op && (prec == AN_PREC_REL || prec == AN_PREC_EQ));
       if (op == '+' && oplen == 1U && (lsh == AN_SH_STRING || rsh == AN_SH_STRING)) {
         bsh = AN_SH_STRING;
       } else if (!is_rel_or_eq && (u_sh & AN_SH_BIGINT) != 0U) {
@@ -6109,7 +6119,8 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
           beff = an_eff_max(beff, AN_EFF_UNKNOWN);
         }
         if ((op == '/' || op == '%' || (op == '*' && oplen == 2U))) {
-          /* BigInt `/ 0n`, `% 0n`, and `** -1n` throw `RangeError`: only pure when RHS is a non-zero positive BigInt literal */
+          /* BigInt `/ 0n`, `% 0n`, `** -1n`, and huge `** 1073741824n` throw `RangeError`:
+           * only pure when RHS is a small non-zero positive BigInt literal (or `0n` for `**`). */
           bool safe_rhs = false;
           if (rhs && rhs->kind == AN_ND_EXPR_LIT && rhs->end > rhs->start + 1U && P->src[rhs->end - 1U] == 'n') {
             uint32_t ds = rhs->start;
@@ -6118,14 +6129,18 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
                  P->src[ds + 1U] == 'B' || P->src[ds + 1U] == 'o' || P->src[ds + 1U] == 'O')) {
               ds += 2U;
             }
-            for (uint32_t di = ds; di + 1U < rhs->end; di++) {
-              uint8_t dc = P->src[di];
-              if ((dc >= '1' && dc <= '9') || (dc >= 'a' && dc <= 'f') || (dc >= 'A' && dc <= 'F')) {
-                safe_rhs = true;
-                break;
+            bool is_exp = (op == '*' && oplen == 2U);
+            uint32_t digit_span = (rhs->end - 1U) - ds;
+            if (!is_exp || digit_span <= 2U) {
+              for (uint32_t di = ds; di + 1U < rhs->end; di++) {
+                uint8_t dc = P->src[di];
+                if ((dc >= '1' && dc <= '9') || (dc >= 'a' && dc <= 'f') || (dc >= 'A' && dc <= 'F')) {
+                  safe_rhs = true;
+                  break;
+                }
               }
             }
-            if (op == '*' && oplen == 2U && rhs->end == rhs->start + 2U && P->src[rhs->start] == '0') {
+            if (is_exp && rhs->end == rhs->start + 2U && P->src[rhs->start] == '0') {
               safe_rhs = true; /* `x ** 0n === 1n` never throws */
             }
           }
@@ -6610,7 +6625,51 @@ static void an_ast_skip_stmt(an_ast_p_t *P, uint32_t depth) {
   else P->pos = sp;
 }
 
-static uint32_t an_compute_for_stmt_end(an_ctx_t *c, uint32_t for_open_paren) {
+static bool an_span_may_have_cjs_name(const uint8_t *src, uint32_t s, uint32_t e, bool has_u_esc) {
+  if (e <= s) return false;
+  size_t span = (size_t)(e - s);
+  if (has_u_esc && memchr(src + s, '\\', span) != NULL) return true;
+  if (span < 6U) return false;
+  const uint8_t *base = src + s;
+  const uint8_t *end6 = src + e - 5U;
+  for (const uint8_t *p = base; p < end6; ) {
+    const uint8_t *hit = (const uint8_t *)memchr(p, 'm', (size_t)(end6 - p));
+    if (!hit) break;
+    if (memcmp(hit, "module", 6U) == 0) return true;
+    p = hit + 1;
+  }
+  if (span < 7U) return false;
+  const uint8_t *end7 = src + e - 6U;
+  for (const uint8_t *p = base; p < end7; ) {
+    const uint8_t *hit = (const uint8_t *)memchr(p, 'r', (size_t)(end7 - p));
+    if (!hit) break;
+    if (memcmp(hit, "require", 7U) == 0) return true;
+    p = hit + 1;
+  }
+  for (const uint8_t *p = base; p < end7; ) {
+    const uint8_t *hit = (const uint8_t *)memchr(p, 'e', (size_t)(end7 - p));
+    if (!hit) break;
+    if (memcmp(hit, "exports", 7U) == 0) return true;
+    p = hit + 1;
+  }
+  return false;
+}
+
+static void an_ast_skip_binding_pattern_no_bind(an_ast_p_t *P) {
+  an_ast_skip_ws(P);
+  if (P->pos >= P->end) return;
+  if (P->pos + 2U < P->end && P->src[P->pos] == '.' && P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.') {
+    P->pos += 3U;
+    an_ast_skip_ws(P);
+  }
+  if (P->pos >= P->end) return;
+  if (P->src[P->pos] == '{') an_ast_skip_balanced(P, '{', '}');
+  else if (P->src[P->pos] == '[') an_ast_skip_balanced(P, '[', ']');
+  else if (an_at_id_start(P->src, P->pos, P->end)) an_ast_scan_ident(P, NULL, NULL);
+}
+
+static uint32_t an_compute_for_stmt_end(an_ctx_t *c, uint32_t for_open_paren, uint8_t *out_for_shadow) {
+  *out_for_shadow = 0U;
   an_ast_p_t P;
   P.ctx = c;
   P.src = c->src;
@@ -6620,6 +6679,46 @@ static uint32_t an_compute_for_stmt_end(an_ctx_t *c, uint32_t for_open_paren) {
   P.enum_self_name = (an_str_t){ NULL, 0U, false };
   P.in_cjs_value = false;
   an_ast_skip_balanced(&P, '(', ')');
+  uint32_t hdr_close = P.pos;
+  if (hdr_close <= for_open_paren + 2U) return 0U;
+  if (!an_span_may_have_cjs_name(c->src, for_open_paren + 1U, hdr_close - 1U, c->has_u_escape)) {
+    return 0U; /* Fast path: header cannot bind `require`, `module`, or `exports` */
+  }
+  /* Inspect whether the `for (...)` header starts with `let` or `const` and binds any CJS name */
+  an_ast_p_t H = P;
+  H.pos = for_open_paren + 1U;
+  H.end = hdr_close - 1U;
+  an_ast_skip_ws(&H);
+  bool is_let = an_ast_kw_at(&H, H.pos, "let", 3U);
+  bool is_const = !is_let && an_ast_kw_at(&H, H.pos, "const", 5U);
+  if (!is_let && !is_const) return 0U;
+  uint32_t pat_s = H.pos + (is_const ? 5U : 3U);
+  H.pos = pat_s;
+  /* Advance to the end of the `let`/`const` declarator list (before `;`, `of`, or `in` at depth 0) */
+  for (;;) {
+    an_ast_skip_binding_pattern_no_bind(&H);
+    uint32_t pat_e = H.pos;
+    an_collect_pattern_cjs_shadow_span(c, pat_s, pat_e, false, out_for_shadow, 0U);
+    an_ast_skip_ws(&H);
+    if (!c->plain_js && H.pos < H.end && H.src[H.pos] == '!') { H.pos++; an_ast_skip_ws(&H); }
+    if (!c->plain_js && H.pos < H.end && H.src[H.pos] == ':') {
+      H.pos++;
+      an_ast_parse_ts_type(&H, false, 0U);
+      an_ast_skip_ws(&H);
+    }
+    if (H.pos < H.end && H.src[H.pos] == '=' && !(H.pos + 1U < H.end && H.src[H.pos + 1U] == '=')) {
+      H.pos++;
+      (void)an_ast_parse_expr(&H, AN_PREC_ASSIGN, 0U);
+      an_ast_skip_ws(&H);
+    }
+    if (H.pos < H.end && H.src[H.pos] == ',') {
+      H.pos++;
+      pat_s = H.pos;
+      continue;
+    }
+    break;
+  }
+  if (*out_for_shadow == 0U) return 0U;
   an_ast_skip_stmt(&P, 0U);
   return P.pos;
 }
@@ -6634,6 +6733,60 @@ static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos) {
     if (pc == ':' || pc == ',' || pc == '[') return true;
   }
   if (fk > 0U && (c->src[fk - 1U] == ',' || c->src[fk - 1U] == '[')) {
+    /* Fast O(1) bailout on ordinary object literals `{ a: 1 }` in large object arrays:
+     * if a flat `{ ... }` contains no nested `{` and no `require`/`module`/`exports`/`\u`, `is_pattern_brace` is irrelevant! */
+    uint32_t qp = brace_pos + 1U;
+    uint32_t qlim = brace_pos + 256U < c->len ? brace_pos + 256U : c->len;
+    bool flat_closed = false;
+    while (qp < qlim) {
+      uint8_t qb = c->src[qp];
+      if (qb == '{') break;
+      if (qb == '}') { flat_closed = true; break; }
+      qp++;
+    }
+    if (flat_closed && !an_span_may_have_cjs_name(c->src, brace_pos + 1U, qp, c->has_u_escape)) {
+      return false;
+    }
+    /* Verify backward first that we are on the LHS of a `const`/`let`/`var` declarator (before any `=` of this declarator)! */
+    uint32_t scan = fk;
+    uint32_t blim = scan > 4096U ? scan - 4096U : 0U;
+    int32_t bb = 0, pb = 0, kb = 0;
+    bool saw_comma = false, has_decl_kw = false;
+    while (scan > blim) {
+      scan = an_skip_ws_and_comments_back(c->src, scan);
+      if (scan <= blim) break;
+      uint8_t ch = c->src[scan - 1U];
+      if (ch == '}') { bb++; scan--; continue; }
+      if (ch == ')') { pb++; scan--; continue; }
+      if (ch == ']') { kb++; scan--; continue; }
+      if (ch == '{') {
+        if (bb > 0) { bb--; scan--; continue; }
+        break;
+      }
+      if (ch == '[') {
+        if (kb > 0) kb--;
+        scan--;
+        continue;
+      }
+      if (ch == '(') {
+        if (pb > 0) { pb--; scan--; continue; }
+        break;
+      }
+      if (bb == 0 && pb == 0 && kb == 0) {
+        if (ch == ';') break;
+        if (ch == '=' && !(scan >= 2U && (c->src[scan - 2U] == '=' || c->src[scan - 2U] == '!' ||
+                                          c->src[scan - 2U] == '<' || c->src[scan - 2U] == '>'))) {
+          if (!saw_comma) return false;
+        }
+        if (ch == ',') saw_comma = true;
+        if (an_word_before(c, scan, "const", 5U) || an_word_before(c, scan, "let", 3U) || an_word_before(c, scan, "var", 3U)) {
+          has_decl_kw = true;
+          break;
+        }
+      }
+      scan--;
+    }
+    if (!has_decl_kw) return false;
     an_ast_p_t P;
     P.ctx = c;
     P.src = c->src;
@@ -6643,7 +6796,25 @@ static bool an_is_destructuring_brace_at(an_ctx_t *c, uint32_t brace_pos) {
     P.enum_self_name = (an_str_t){ NULL, 0U, false };
     P.in_cjs_value = false;
     an_ast_skip_balanced(&P, '{', '}');
-    an_ast_skip_ws(&P);
+    for (;;) {
+      an_ast_skip_ws(&P);
+      if (P.pos < P.end && P.src[P.pos] == ']') {
+        P.pos++;
+        continue;
+      }
+      if (P.pos < P.end && P.src[P.pos] == '=' &&
+          !(P.pos + 1U < P.end && (P.src[P.pos + 1U] == '=' || P.src[P.pos + 1U] == '>'))) {
+        /* Either the declarator's `= init` OR an inner pattern element default `= def` inside `[...]` */
+        return true;
+      }
+      if (P.pos < P.end && P.src[P.pos] == ',') {
+        /* Could be next element inside `[ { require }, b ] = xs` */
+        P.pos++;
+        an_ast_skip_binding_pattern_no_bind(&P);
+        continue;
+      }
+      break;
+    }
     if (!c->plain_js && P.pos < P.end && P.src[P.pos] == '!') { P.pos++; an_ast_skip_ws(&P); }
     if (!c->plain_js && P.pos < P.end && P.src[P.pos] == ':') {
       P.pos++;
@@ -6790,6 +6961,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (bp[1] == 'u') { ctx.has_u_escape = true; break; }
         bp = (const uint8_t *)memchr(bp + 1U, '\\', (size_t)(end_p - (bp + 1U)));
       }
+    }
+    if (ctx.check_cjs && !an_span_may_have_cjs_name(src, 0U, len, ctx.has_u_escape)) {
+      ctx.check_cjs = false;
     }
   }
   ctx.root_scope = an_scope_push(&ctx, true, false, 0U);
@@ -7462,11 +7636,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           fk = an_skip_ws_and_comments_back(src, fk - 5U);
         }
         if (an_word_before(&ctx, fk, "for", 3U)) {
-          uint32_t fend = an_compute_for_stmt_end(&ctx, ctx.pos);
-          an_scope_t *fsc = an_scope_push(&ctx, false, false, 0U);
-          if (fsc) {
-            fsc->is_for_scope = true;
-            fsc->for_end_pos = fend;
+          uint8_t for_sh = 0U;
+          uint32_t fend = an_compute_for_stmt_end(&ctx, ctx.pos, &for_sh);
+          if (fend > ctx.pos && for_sh != 0U) {
+            an_scope_t *fsc = an_scope_push(&ctx, false, false, for_sh);
+            if (fsc) {
+              fsc->is_for_scope = true;
+              fsc->for_end_pos = fend;
+            }
           }
         }
       }

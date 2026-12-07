@@ -955,14 +955,31 @@ test('Round 2 review fixes: statement label after case/ternary-case and external
       'node_modules/fake-tag-cjs/index.cjs': 'const pkg = { n: 1, bump() { pkg.n++; }, [Symbol.toStringTag]: "Module" };\nmodule.exports = pkg;\n',
       'entry.mjs': `
         import val, { n, bump } from "fake-tag-cjs";
+        import * as ns from "fake-tag-cjs";
+        import { nsRef } from "./reexp.mjs";
         export function run() {
           const before = n;
           bump();
-          return [before, n, val.n, val[Symbol.toStringTag]];
+          return [before, n, val.n, val[Symbol.toStringTag], ns.default === val, nsRef.default === val, ns.n];
         }
       `,
+      'reexp.mjs': 'export * as nsRef from "fake-tag-cjs";\n',
     }, { format: 'cjs', splitting: false, minify }, { external: ['fake-tag-cjs'] });
-    assert.deepEqual(value, [1, 1, 2, 'Module'], `minify=${minify}`);
+    assert.deepEqual(value, [1, 1, 2, 'Module', true, true, 2], `minify=${minify}`);
+
+    // Throwing `process.getBuiltinModule` fallback safety
+    const origGetBuiltin = process.getBuiltinModule;
+    try {
+      process.getBuiltinModule = () => { throw new Error('blocked builtin'); };
+      const { value: fbVal } = await runBundled({
+        'node_modules/plain-cjs/package.json': '{"name":"plain-cjs","main":"./index.cjs"}\n',
+        'node_modules/plain-cjs/index.cjs': 'module.exports = { x: 7, [Symbol.toStringTag]: "Module" };\n',
+        'entry.mjs': 'import def, * as ns from "plain-cjs";\nexport const run = () => [def.x, ns.default === def];\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['plain-cjs'] });
+      assert.deepEqual(fbVal, [7, true], `fallback minify=${minify}`);
+    } finally {
+      process.getBuiltinModule = origGetBuiltin;
+    }
   }
 });
 

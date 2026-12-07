@@ -486,7 +486,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     }
     const nc = code.charCodeAt(nx);
     const nc1 = nx + 1 < len ? code.charCodeAt(nx + 1) : 0;
-    const isPunctCont = nc === 46 || nc === 40 || nc === 91 || nc === 96 || nc === 63 || nc === 58 || nc === 44 ||
+    const isPostfixUpdate = prevNonWs === '++' || prevNonWs === '--';
+    const isPunctCont = nc === 46 || (!isPostfixUpdate && (nc === 40 || nc === 91 || nc === 96)) || nc === 63 || nc === 58 || nc === 44 ||
                         nc === 42 || nc === 47 || nc === 37 || nc === 38 || nc === 124 || nc === 94 ||
                         nc === 60 || nc === 62 || nc === 61 ||
                         (nc === 33 && nc1 === 61) ||
@@ -699,7 +700,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
     if (cc === 123) { // '{'
       const isObjOrExprBrace = !inFnParamList && (pendingExprFnOrClass || (!stmtStart && canStartRegex && prevNonWs !== '=>'));
-      pendingExprFnOrClass = false;
+      if (!inFnParamList) pendingExprFnOrClass = false;
       if (expectingDeclKind === 'var' && braceDepth > 0) {
         const names = [];
         const close = skipBalancedSimple(code, i, len, 123, 125);

@@ -309,6 +309,37 @@ test('Round 2 review fixes: for-loop ASI/nested/if-else/destructuring scopes, ob
     assert.equal(r.sideEffectStatus, 'pure', pureBiSrc);
     assert.equal(r.sideEffectFreeHint, true, pureBiSrc);
   }
+
+  // 6. Round 3 fixes: nested array-object destructuring (`const [{ b: require }] = p`, `const a = 1, { b: require } = p`, `for (const [{ require }] of xs)`),
+  //    arrow postfix ASI (`dep => dep++\n[dep]`), function expression with default param object division (`function(x = {}) {} / dep / 2`),
+  //    and BigInt `1n in 1n` / `2n ** 1073741824n` throwing expressions
+  {
+    assert.deepEqual(analyzeModule('const [{ b: require }] = p;\nrequire("./shadow");\n', { file: 'arr-obj.cjs' }).requires, []);
+    assert.deepEqual(analyzeModule('const a = 1, { b: require } = p;\nrequire("./shadow");\n', { file: 'multi-obj.cjs' }).requires, []);
+    assert.deepEqual(
+      analyzeModule('for (const [{ require }] of xs) require("./shadow");\nrequire("./real");\n', { file: 'for-arr-obj.cjs' }).requires.map(x => x.specifier),
+      ['./real'],
+    );
+    assert.deepEqual(
+      analyzeModule('const o = { a, require, b };\nconst r = foo(a, { require });\nconst { a: x = [{ require }] } = src;\nmodule.exports = require("./real");\n', { file: 'obj-val.cjs' }).requires.map(x => x.specifier),
+      ['./real'],
+    );
+  }
+  for (const src of [
+    'import { dep } from "./dep.js";\nconst f = dep => dep++\n[dep];\nexport { f };\n',
+    'import { dep } from "./dep.js";\nexport const f = function(x = {}) {} / dep / 2;\n',
+  ]) {
+    const usage = analyzeModuleSymbolUsage('sym-r3.js', src, analyzeModule(src, { file: 'sym-r3.js' }));
+    assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, true, src);
+  }
+  for (const throwingSrc of [
+    'export const x = 1n in 1n;\n',
+    'export const x = 2n ** 1073741824n;\n',
+  ]) {
+    const r = analyzeModule(throwingSrc, { file: 'bi-r3.js' });
+    assert.notEqual(r.sideEffectStatus, 'pure', throwingSrc);
+    assert.equal(r.sideEffectFreeHint, false, throwingSrc);
+  }
 });
 
 
