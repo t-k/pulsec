@@ -110,4 +110,20 @@ test('Track C-1 Symbol Usage: regex literals, optional chaining, Unicode escapes
   assert.ok(usedEntry && usedEntry.used, 'Unicode-escaped reference marks usedFn as used');
   assert.ok(unusedEntry && !unusedEntry.used, 'regex/optional-chain/arrow-shadowed occurrences do not mark unusedShadowed as used');
   assert.deepEqual(usage.unusedImports.map((u) => u.local), ['unusedShadowed']);
+
+  // Default async anonymous function parameter shadowing, return-regex vs member `.return` division, and braced/astral escapes
+  const edgeSrc = [
+    'import { usedDiv, unusedShadowed, 𐐷astral } from "./dep.js";',
+    'export default async function (unusedShadowed) {',
+    '  const o = { return: 8 };',
+    '  const q = o.return / usedDiv / 2;',
+    `  if (q > 0) return /unusedShadowed/.test(String(${B}u{10437}astral));`,
+    '  return unusedShadowed;',
+    '}',
+  ].join('\n');
+  const edgeAnalysis = analyzeModule(edgeSrc, { file: 'edge.js' });
+  const edgeUsage = analyzeModuleSymbolUsage('edge.js', edgeSrc, edgeAnalysis);
+  assert.deepEqual(edgeUsage.unusedImports.map((u) => u.local), ['unusedShadowed']);
+  assert.ok(edgeUsage.bindings.find((b) => b.local === 'usedDiv')?.used);
+  assert.ok(edgeUsage.bindings.find((b) => b.local === '𐐷astral')?.used);
 });

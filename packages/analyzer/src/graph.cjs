@@ -998,7 +998,7 @@ class DependencyGraph {
     if (updatedFiles && this.fileMap) {
       for (const [k, v] of Object.entries(updatedFiles)) {
         const hadKey = hasOwn(this.fileMap, k);
-        const hasKeyNow = v !== null && v !== undefined;
+        const hasKeyNow = v != null;
         if (hadKey !== hasKeyNow || (hasKeyNow && !sourcesEqual(this.fileMap[k], v))) {
           changedKeySet.add(k);
         }
@@ -1015,16 +1015,13 @@ class DependencyGraph {
       else kindBefore.set(key, this._knownKind(key));
     }
     if (updatedFiles && this.fileMap) {
-      const mirrorResolverMap = this.resolver && this.resolver.fileMap && this.resolver.fileMap !== this.fileMap
-        ? this.resolver.fileMap
-        : null;
       for (const [k, v] of Object.entries(updatedFiles)) {
-        if (v === null || v === undefined) {
+        if (v == null) {
           delete this.fileMap[k];
-          if (mirrorResolverMap) delete mirrorResolverMap[k];
+          if (this.resolver.fileMap) delete this.resolver.fileMap[k];
         } else {
           this.fileMap[k] = v;
-          if (mirrorResolverMap) mirrorResolverMap[k] = v;
+          if (this.resolver.fileMap) this.resolver.fileMap[k] = v;
         }
       }
     }

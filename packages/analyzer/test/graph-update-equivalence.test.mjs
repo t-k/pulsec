@@ -393,4 +393,58 @@ test('update() resolves files added, modified, or removed in new directories via
   assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p));
   assert.deepEqual(graph.getDependencies('sub/deep/leaf.ts'), ['sub/deep/extra.ts']);
   assert.deepEqual(graph.getDependencies('keep/unchanged.ts'), []);
+
+  // Step 3: Custom external FastModuleResolver mirrors opts.files additions/undefined-deletions,
+  // and unchanged entries in opts.files do NOT invalidate untouched directories or non-existent removals.
+  const customFiles = {
+    'e.ts': 'import "./untouched/keep";\n',
+    'untouched/keep.ts': 'export const k = 1;\n',
+  };
+  const invalidated = [];
+  class TrackingResolver extends FastModuleResolver {
+    invalidateDir(dir) {
+      invalidated.push(dir);
+      super.invalidateDir(dir);
+    }
+  }
+  const customResolver = new TrackingResolver({ fileMap: customFiles });
+  const customGraph = buildDependencyGraph({ entry: 'e.ts', files: customFiles, resolver: customResolver });
+  assert.deepEqual(customGraph.getDependencies('e.ts'), ['untouched/keep.ts']);
+
+  invalidated.length = 0;
+  customGraph.update('e.ts', {
+    files: {
+      'e.ts': 'import "./untouched/keep"; import "./added/new";\n',
+      'untouched/keep.ts': 'export const k = 1;\n',
+      'added/new.ts': 'export const n = 2;\n',
+      'never-existed/ghost.ts': undefined,
+      'never-existed-null/ghost.ts': null,
+    },
+  });
+  assert.deepEqual(customGraph.getDependencies('e.ts'), ['untouched/keep.ts', 'added/new.ts']);
+  assert.equal(invalidated.includes('untouched'), false);
+  assert.equal(invalidated.includes('never-existed'), false);
+  assert.equal(invalidated.includes('never-existed-null'), false);
+
+  customGraph.update([], {
+    files: {
+      'added/new.ts': undefined,
+    },
+  });
+  assert.deepEqual(customGraph.getDependencies('e.ts'), ['untouched/keep.ts']);
+  customGraph.update('e.ts');
+  assert.deepEqual(customGraph.getDependencies('e.ts'), ['untouched/keep.ts']);
+
+  // Disk-backed graph ignores stray opts.files without throwing when this.fileMap is null.
+  const tmpDisk = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-graph-disk-opts-'));
+  try {
+    const diskEntry = path.join(tmpDisk, 'entry.ts');
+    fs.writeFileSync(diskEntry, 'export const ok = 1;\n');
+    const diskGraph = buildDependencyGraph({ entry: diskEntry });
+    diskGraph.update([], { files: { 'stray.ts': 'export const s = 1;\n' } });
+    diskGraph.update([diskEntry]);
+    assert.deepEqual(diskGraph.getDependencies(diskEntry), []);
+  } finally {
+    fs.rmSync(tmpDisk, { recursive: true, force: true });
+  }
 });

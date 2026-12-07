@@ -192,3 +192,22 @@ test('PICT matrix: minifier class elements and escaped identifiers (all 37 rows)
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Class field ASI before operator-spelled field vs multiline binary in/instanceof continuation with regex', () => {
+  for (const identifiers of [false, true]) {
+    const src = `
+      class Box {
+        init = 1
+        typeof
+        g() { return 7; }
+        hasSlash = "/"
+          in { "/": true } && /\\//.test("/")
+        isRe = (/x/)
+          instanceof RegExp && /x/.test("x")
+      }
+      return (() => { const b = new Box(); return [b.init, "typeof" in b, b.g(), b.hasSlash, b.isRe]; })();
+    `;
+    const out = minify(src, { whitespace: true, identifiers, syntax: true, module: false });
+    assert.deepEqual(new Function(out.code)(), [1, true, 7, true, true], out.code);
+  }
+});

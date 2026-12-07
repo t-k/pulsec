@@ -1024,6 +1024,16 @@ test('Track A-4 and Track C-2 unified symbol-graph regressions pass across pulse
       ambient: 'declare module "lib" { export const v: 1; }\n',
       consumer: 'import { v } from "./bundle"; const x: 1 = v; void x;',
     },
+    namedFromExternalTypeStarAndValueStarBarrel: {
+      files: { 'a.ts': 'export type * from "lib";\nexport * from "lib";\n', 'index.ts': 'export { v } from "./a";\n' },
+      ambient: 'declare module "lib" { export const v: 1; }\n',
+      consumer: 'import { v } from "./bundle"; const x: 1 = v; void x;',
+    },
+    namedFromExternalTypeStarOnlyBarrelStaysType: {
+      files: { 'a.ts': 'export type * from "lib";\n', 'index.ts': 'export { v } from "./a";\n' },
+      ambient: 'declare module "lib" { export class v { n: 1 } }\n',
+      consumer: 'import { v } from "./bundle"; declare const inst: v; const one: 1 = inst.n; void one;\n// @ts-expect-error\nnew v();',
+    },
     entryNsShadowsStarConst: {
       files: { 'a.ts': 'export const a = 1;\n', 'c.ts': 'export const x = 2;\n', 'index.ts': 'export * as x from "./a";\nexport * from "./c";\n' },
       consumer: 'import { x } from "./bundle"; const v: 1 = x.a; void v;',

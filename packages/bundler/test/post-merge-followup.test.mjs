@@ -90,13 +90,19 @@ test('Finding #5: ternary `?` immediately followed by `.5` preserves subsequent 
     'entry.mjs': `
       import { n as divisor } from './dep.mjs';
       export function run() {
-        return false?.5:{ valueOf() { return 12 } } / divisor / 2;
+        const a = false?.5:{ valueOf() { return 12 } } / divisor / 2;
+        const b = false?.0:{ valueOf() { return 12 } } / divisor / 2;
+        const c = false?.9:{ valueOf() { return 12 } } / divisor / 2;
+        const d = ({ k: 6 })?.// line comment right after ?. (ASCII 47 < '0')
+          k / divisor;
+        const e = ({ $k: 6 })?.$k / divisor;
+        return [a, b, c, d, e];
       }
     `,
   };
   for (const cfg of EIGHT_CONFIGS) {
     const { value } = await runBundled(files, cfg);
-    assert.equal(value, 2, JSON.stringify(cfg));
+    assert.deepEqual(value, [2, 2, 2, 2, 2], JSON.stringify(cfg));
   }
 });
 
