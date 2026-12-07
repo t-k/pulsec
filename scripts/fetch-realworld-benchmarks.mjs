@@ -127,9 +127,30 @@ function buildFilter(suite) {
 }
 
 async function fetchBuffer(url) {
-  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) });
-  assert.ok(response.ok, `HTTP ${response.status} fetching ${url}`);
-  return Buffer.from(await response.arrayBuffer());
+  const headers = { 'user-agent': 'pulsec-benchmark-fetcher' };
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  if (token && url.includes('github.com')) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  const maxAttempts = 5;
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const response = await fetch(url, { redirect: 'follow', headers, signal: AbortSignal.timeout(120_000) });
+    if (response.ok) {
+      return Buffer.from(await response.arrayBuffer());
+    }
+    lastStatus = response.status;
+    if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
+      const retryAfterSec = Number.parseInt(response.headers.get('retry-after') ?? '', 10);
+      const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(retryAfterSec * 1000, 30_000)
+        : Math.min(2000 * (2 ** (attempt - 1)), 20_000);
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      continue;
+    }
+    break;
+  }
+  assert.ok(false, `HTTP ${lastStatus} fetching ${url}`);
 }
 
 function readCachedSuite(suiteDir, suite) {
