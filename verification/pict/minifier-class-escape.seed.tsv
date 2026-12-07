@@ -1,0 +1,10 @@
+construct	nextElem	identifiers	syntax	module
+kw_field_in	method	false	false	true
+kw_field_after_field	method	true	true	true
+accessor_kw_field	method	true	true	true
+accessor_ident_field	method	true	true	true
+field_then_decorator	method	false	false	true
+single_arrow_escaped	method	true	true	true
+async_arrow_escaped	method	true	true	true
+export_escaped	method	true	true	true
+import_escaped	method	true	true	true

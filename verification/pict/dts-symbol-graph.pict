@@ -1,0 +1,5 @@
+sourceKind: local_decl_merged, ext_named_import_reexp, ext_default_import_reexp, ext_ns_import_reexp, int_ns_import_reexp, ext_star_barrel
+relayPattern: direct, type_star_then_val_star, val_star_then_type_star, explicit_type_shadows_star, explicit_ns_shadows_star
+entryForm: named_reexport, star_reexport, ns_reexport
+otherExtStar: none, unrelated_ext_star, type_only_facade_star
+api: pulsec_dts, pkg_dts

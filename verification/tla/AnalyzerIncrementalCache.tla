@@ -66,8 +66,45 @@ InvalidateAllCache ==
   /\ cacheEdges' = [m \in Modules |-> {}]
   /\ UNCHANGED <<diskExists, diskEdges, nodes, fwd, rev>>
 
+\* Virtual fileMap patch (`opts.files`) where `listed` is a subset of actually modified keys:
+\* diffing `patchExists`/`patchEdges` against `diskExists`/`diskEdges` captures all changed keys `changed`.
+PatchVirtualFiles(listed, patchDom, patchExists, patchEdges) ==
+  /\ listed \subseteq Modules
+  /\ patchDom \subseteq Modules
+  /\ patchExists \in [Modules -> BOOLEAN]
+  /\ patchEdges \in [Modules -> EdgeSets]
+  /\ LET nextExists == [x \in Modules |-> IF x \in patchDom THEN patchExists[x] ELSE diskExists[x]]
+         nextDisk == [x \in Modules |->
+                        IF x \in patchDom
+                        THEN (IF patchExists[x] THEN patchEdges[x] ELSE {})
+                        ELSE diskEdges[x]]
+         diffKeys == { x \in patchDom :
+                        (nextExists[x] # diskExists[x]) \/ (nextDisk[x] # diskEdges[x]) }
+         effectiveChanged == listed \cup diffKeys
+         nextNodes == FullReachable(nextExists, nextDisk)
+         nextFwd == [x \in Modules |-> IF x \in nextNodes THEN nextDisk[x] \cap nextNodes ELSE {}]
+         nextRev == [u \in Modules |-> { v \in nextNodes : u \in nextFwd[v] }]
+         nextCacheValid == [x \in Modules |->
+                              IF x \in effectiveChanged THEN (x \in nextNodes)
+                              ELSE IF x \in nextNodes THEN TRUE
+                              ELSE cacheValid[x]]
+         nextCacheEdges == [x \in Modules |->
+                              IF x \in effectiveChanged THEN (IF x \in nextNodes THEN nextDisk[x] ELSE {})
+                              ELSE IF x \in nextNodes /\ ~cacheValid[x] THEN nextDisk[x]
+                              ELSE cacheEdges[x]]
+     IN /\ diskExists' = nextExists
+        /\ diskEdges' = nextDisk
+        /\ nodes' = nextNodes
+        /\ fwd' = nextFwd
+        /\ rev' = nextRev
+        /\ cacheValid' = nextCacheValid
+        /\ cacheEdges' = nextCacheEdges
+
 Next ==
   \/ \E m \in Modules, ex \in BOOLEAN, e \in EdgeSets : EditFileAndUpdate(m, ex, e)
+  \/ \E m \in Modules, ex \in BOOLEAN, e \in EdgeSets :
+       PatchVirtualFiles({}, {m}, [x \in Modules |-> IF x = m THEN ex ELSE diskExists[x]],
+                                  [x \in Modules |-> IF x = m THEN e ELSE diskEdges[x]])
   \/ InvalidateAllCache
 
 Spec == Init /\ [][Next]_<<diskExists, diskEdges, cacheValid, cacheEdges, nodes, fwd, rev>>

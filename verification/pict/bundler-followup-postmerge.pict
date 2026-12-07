@@ -1,0 +1,9 @@
+scenario: destruct_regex_if, destruct_regex_block, ext_esm_live, ext_local_reexport, cjs_cycle_before, cjs_cycle_after, cjs_reexp_cycle_before, cjs_reexp_cycle_after, ext_star_cond_diamond, ext_star_builtin_merge, ext_star_builtin_sep, ext_star_live_mut, ext_pkg_module_main, ext_cjs_prim_star, ternary_dot_num, cjs_getter_single_read, cjs_gopd_restore, obj_proto_value_pollute, this_kw_prop_obj, dyn_import_cjs_star_lazy
+format: esm, cjs, iife
+splitting: false, true
+minify: false, true
+treeshake: true, false
+IF [splitting] = "true" THEN [format] = "esm";
+IF [scenario] IN {"ext_esm_live", "ext_local_reexport", "ext_star_cond_diamond", "ext_star_builtin_merge", "ext_star_builtin_sep", "ext_star_live_mut", "ext_pkg_module_main", "ext_cjs_prim_star"} THEN [format] <> "iife";
+IF [scenario] = "cjs_gopd_restore" THEN [splitting] = "false";
+IF [scenario] = "dyn_import_cjs_star_lazy" THEN [splitting] = "true";

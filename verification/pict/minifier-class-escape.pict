@@ -1,0 +1,6 @@
+construct: kw_field_in, kw_field_after_field, accessor_kw_field, accessor_ident_field, field_then_decorator, single_arrow_escaped, async_arrow_escaped, export_escaped, import_escaped
+nextElem: method, computed_method, private_method, static_field
+identifiers: false, true
+syntax: false, true
+module: true, false
+IF [construct] IN {"export_escaped", "import_escaped"} THEN [module] = "true";

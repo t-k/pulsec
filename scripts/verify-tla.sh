@@ -52,5 +52,6 @@ run_tlc_deadlock_checked "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWor
 run_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla"
 run_tlc_deadlock_checked "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla"
 run_tlc_deadlock_checked "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla"
+run_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "BundlerLazyDynamicImportNs.tla"
 
 echo "All TLA+ models verified successfully."
