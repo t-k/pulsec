@@ -968,3 +968,344 @@ test('without TypeScript a module-local type still never captures a reference to
     assert.deepEqual(diagnostics.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`), [], `${key}\n${result.code}`);
   }
 });
+
+test('Track A-4 and Track C-2 unified symbol-graph regressions pass across pulsec/dts and @pulsec/dts', async () => {
+  const dtsApis = [
+    ['pulsec/dts sync', opts => require('../src/dts.cjs').bundleDeclarationsSync(opts)],
+    ['pulsec/dts async', opts => require('../src/dts.cjs').bundleDeclarations(opts)],
+    ['@pulsec/dts sync', opts => require('../packages/dts/src/index.cjs').bundleDeclarationsSync(opts)],
+    ['@pulsec/dts async', opts => require('../packages/dts/src/index.cjs').bundleDeclarations(opts)],
+  ];
+  const cases = {
+    virtualDtsResolutionParity: {
+      files: { 'lib.d.ts': 'export interface A { ok: 1 }\n', 'index.ts': 'export type { A } from "./lib";\n' },
+      consumer: 'import type { A } from "./bundle"; const a: A = { ok: 1 }; void a;',
+    },
+    virtualDmtsDctsAndIndexDts: {
+      files: {
+        'm.d.mts': 'export interface M { m: 1 }\n',
+        'c.d.cts': 'export interface C { c: 2 }\n',
+        'sub/index.d.ts': 'export interface S { s: 3 }\n',
+        'index.ts': 'export type { M } from "./m.mjs";\nexport type { C } from "./c.cjs";\nexport type { S } from "./sub";\n',
+      },
+      consumer: 'import type { M, C, S } from "./bundle"; const x: [M, C, S] = [{ m: 1 }, { c: 2 }, { s: 3 }]; void x;',
+    },
+    entryLocalExtNamedReExport: {
+      files: { 'index.ts': 'import { X } from "lib";\nexport { X };\n' },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    entryLocalExtDefaultReExport: {
+      files: { 'index.ts': 'import X from "lib";\nexport { X };\n' },
+      ambient: 'declare module "lib" { export default class X { x: 1 } }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    entryLocalExtNsReExport: {
+      files: { 'index.ts': 'import * as X from "lib";\nexport { X };\n' },
+      ambient: 'declare module "lib" { export const x: 1; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x; void x;',
+    },
+    starRelayLocalExtNsReExport: {
+      files: { 'relay.ts': 'import * as X from "lib";\nexport { X };\n', 'index.ts': 'export * from "./relay";\n' },
+      ambient: 'declare module "lib" { export const x: 1; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = X.x; void x;',
+    },
+    typeStarRelayLocalExtNamedUnderOtherStar: {
+      files: { 'relay.ts': 'import { X } from "lib";\nexport { X };\n', 'index.ts': 'export * from "other";\nexport type * from "./relay";\n' },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "other" { export const y: 2; }\n',
+      consumer: 'import { y, type X } from "./bundle"; declare const x: X; const one: 1 = x.x; const two: 2 = y; void [one, two];',
+    },
+    namedRelayInternalNsLocalReExport: {
+      files: { 'a.ts': 'export const z = 1;\n', 'b.ts': 'import * as n from "./a";\nexport { n as z };\n', 'index.ts': 'export { z } from "./b";\n' },
+      consumer: 'import { z } from "./bundle"; const v: 1 = z.z; void v;',
+    },
+    namedFromExternalStarBarrel: {
+      files: { 'a.ts': 'export * from "lib";\n', 'index.ts': 'export { v } from "./a";\n' },
+      ambient: 'declare module "lib" { export const v: 1; }\n',
+      consumer: 'import { v } from "./bundle"; const x: 1 = v; void x;',
+    },
+    entryNsShadowsStarConst: {
+      files: { 'a.ts': 'export const a = 1;\n', 'c.ts': 'export const x = 2;\n', 'index.ts': 'export * as x from "./a";\nexport * from "./c";\n' },
+      consumer: 'import { x } from "./bundle"; const v: 1 = x.a; void v;',
+    },
+    mergedClassAndInterfaceInSynthesizedNs: {
+      files: { 'a.d.ts': 'export declare class X {}\nexport interface X { marker: 2 }\n', 'index.ts': 'export * as ns from "./a";\n' },
+      consumer: 'import { ns } from "./bundle"; const x: 2 = new ns.X().marker; void x;',
+    },
+    extStarPlusLocalInNsShadowsSiblingStar: {
+      files: {
+        'leaf.ts': 'export * from "lib";\nexport const local = 1;\n',
+        'sibling.ts': 'export const X = 2;\n',
+        'relay.ts': 'export * as X from "./leaf";\nexport * from "./sibling";\n',
+        'index.ts': 'export { X } from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export const external: 3; }\n',
+      consumer: 'import { X } from "./bundle"; const one: 1 = X.local; const three: 3 = X.external; void [one, three];',
+    },
+    typeStarOnlyBarrelInstantiatesValueNs: {
+      files: { 'a.ts': 'export type * from "lib";\n', 'index.ts': 'export * as X from "./a";\n' },
+      ambient: 'declare module "lib" { export const x: 1; const d: 2; export default d; }\n',
+      consumer: 'import { X } from "./bundle"; void X;',
+    },
+    swappedDefaultUnderTypeStarAndValueStar: {
+      files: {
+        'a.ts': 'export { default as X } from "lib";\n',
+        'b.ts': 'import Foo from "lib";\nexport { Foo as X };\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export { X } from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export default class C { foo: 1 } }\n',
+      consumer: 'import { X } from "./bundle"; const one: 1 = new X().foo; void one;',
+    },
+    explicitTypeDefaultStaysTypeThroughEntryStar: {
+      files: {
+        'c.ts': 'export default class C { foo: 1 = 1 }\n',
+        'a.ts': 'export type { default as X } from "./c";\n',
+        'b.ts': 'export { default as X } from "./c";\n',
+        'relay.ts': 'export * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export * from "./relay";\n',
+      },
+      consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();',
+    },
+    swappedExternalAliasesEntryNamed: {
+      files: {
+        'a.ts': 'export { default as X } from "lib";\n',
+        'b.ts': 'export { C as X } from "lib";\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export { X } from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class C { x: 1 }\nexport { C as default }; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    sameInternalNsViaTypeStarAndValueStarInNs: {
+      files: {
+        'leaf.ts': 'export const u = 2;\n',
+        'n.ts': 'export * as L from "./leaf";\n',
+        'a.ts': 'export { L as X } from "./n";\n',
+        'b.ts': 'export * as X from "./leaf";\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export * as ns from "./relay";\n',
+      },
+      consumer: 'import { ns } from "./bundle"; const u: 2 = ns.X.u; void u;',
+    },
+    extAcrossSpecifiersNamed: {
+      files: {
+        'a.ts': 'export { X } from "lib";\n',
+        'b.ts': 'export { X } from "facade";\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export { X } from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    extAcrossSpecifiersStar: {
+      files: {
+        'a.ts': 'export { X } from "lib";\n',
+        'b.ts': 'export { X } from "facade";\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export * from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    extAcrossSpecifiersInNs: {
+      files: {
+        'a.ts': 'export { X } from "lib";\n',
+        'b.ts': 'export { X } from "facade";\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "./b";\n',
+        'index.ts': 'export * as ns from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { ns } from "./bundle"; const x: 1 = new ns.X().x; void x;',
+    },
+    relayTypeStarThenExtStarNamedAtEntry: {
+      files: {
+        'a.ts': 'import { X } from "lib";\nexport { X };\n',
+        'relay.ts': 'export type * from "./a";\nexport * from "facade";\n',
+        'index.ts': 'export { X } from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    typeStarLocalThenExplicitTypeWithExtStar: {
+      files: {
+        'a.ts': 'import { X } from "lib";\nexport { X };\n',
+        'b.ts': 'export * from "facade";\nexport type { X } from "lib";\n',
+        'index.ts': 'export type * from "./a";\nexport * from "./b";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; const x: 1 = new X().x; void x;',
+    },
+    typeOnlyFacadeStarWithLocalImportType: {
+      files: {
+        'a.ts': 'export { X } from "lib";\n',
+        'relay.ts': 'import type { X } from "lib";\nexport { X };\nexport * from "./a";\n',
+        'index.ts': 'export * from "facade";\nexport * from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 } }\ndeclare module "facade" { export type { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; type Check = X;\n// @ts-expect-error\nnew X();',
+    },
+    extValueStarBeforeLocalDefaultImportTypeWithTypeStar: {
+      files: {
+        'b.ts': 'export { X } from "lib";\n',
+        'a.ts': 'import type X from "lib";\nexport { X };\nexport type * from "./b";\n',
+        'index.ts': 'export * from "facade";\nexport * from "./a";\n',
+      },
+      ambient: 'declare module "lib" { export class X { v: 1 }\nexport default X; }\ndeclare module "facade" { export { X } from "lib"; }\n',
+      consumer: 'import { X } from "./bundle"; const one: 1 = new X().v; void one;',
+    },
+    explicitNamedTypeRelayShadowsStarUnderOtherExtStar: {
+      files: {
+        'a.ts': 'export { Y as X } from "lib";\n',
+        'typed.ts': 'export type { X } from "lib";\n',
+        'relay.ts': 'export type { X } from "./typed";\nexport * from "./a";\n',
+        'index.ts': 'export * from "other";\nexport * from "./relay";\n',
+      },
+      ambient: 'declare module "lib" { export class X { x: 1 }\nexport type { X as Y }; }\ndeclare module "other" { export const q: 3; }\n',
+      consumer: 'import { X } from "./bundle"; declare const v: X; const one: 1 = v.x; void one;\n// @ts-expect-error\nnew X();',
+    },
+    valueNsUnderTypeStarThenTypeNsUnderValueStar: {
+      files: {
+        'mod.ts': 'export const value = 1;\n',
+        'a.ts': 'import * as Y from "./mod";\nexport { Y as X };\n',
+        'b.ts': 'import type * as Y from "./mod";\nexport { Y as X };\n',
+        'index.ts': 'export type * from "./a";\nexport * from "./b";\n',
+      },
+      consumer: 'import { X } from "./bundle"; const v: 1 = X.value; void v;',
+    },
+  };
+
+  for (const [name, { files, consumer, ambient }] of Object.entries(cases)) {
+    const vfiles = Object.fromEntries(Object.entries(files).map(([f, s]) => [`/v/${f}`, s]));
+    for (const [api, fn] of dtsApis) {
+      const result = await fn({ entry: '/v/index.ts', files: vfiles });
+      assert.deepEqual(result.diagnostics, [], `${api} ${name}`);
+      const diags = typecheckSingleDts(result.code, {
+        'use.ts': consumer,
+        ...(ambient ? { 'ext-lib.d.ts': ambient } : {}),
+      });
+      assert.deepEqual(
+        diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} ${name}\n${result.code}`,
+      );
+    }
+  }
+});
+
+test('PICT dts-symbol-graph matrix (32 combinations) typechecks cleanly across both APIs', () => {
+  const tsvPath = fileURLToPath(new URL('../verification/pict/dts-symbol-graph.tsv', import.meta.url));
+  const lines = readFileSync(tsvPath, 'utf8').trim().split(/\r?\n/);
+  const headers = lines[0].split('\t');
+  const rows = lines.slice(1).map(l => {
+    const vals = l.split('\t');
+    return Object.fromEntries(headers.map((h, i) => [h, vals[i]]));
+  });
+  assert.equal(rows.length, 32);
+
+  const pulsecBundle = require('../src/dts.cjs').bundleDeclarationsSync;
+  const pkgBundle = require('../packages/dts/src/index.cjs').bundleDeclarationsSync;
+  const ambient = [
+    'declare module "lib" { export class X { x: 1; marker: 2 } export default X; export const k: 1; }',
+    'declare module "unrelated" { export const u: 7; }',
+    'declare module "facade" { export interface FacadeOnly { f: 9 } export type { X } from "lib"; }',
+  ].join('\n') + '\n';
+
+  rows.forEach((row, idx) => {
+    const files = {};
+    let isNsValue = false;
+    if (row.sourceKind === 'local_decl_merged') {
+      files['src.d.ts'] = 'export declare class X { x: 1 }\nexport interface X { marker: 2 }\n';
+    } else if (row.sourceKind === 'ext_named_import_reexp') {
+      files['src.ts'] = 'import { X } from "lib";\nexport { X };\n';
+    } else if (row.sourceKind === 'ext_default_import_reexp') {
+      files['src.ts'] = 'import X from "lib";\nexport { X };\n';
+    } else if (row.sourceKind === 'ext_ns_import_reexp') {
+      files['src.ts'] = 'import * as X from "lib";\nexport { X };\n';
+      isNsValue = true;
+    } else if (row.sourceKind === 'int_ns_import_reexp') {
+      files['leaf.ts'] = 'export const k = 1;\n';
+      files['src.ts'] = 'import * as n from "./leaf";\nexport { n as X };\n';
+      isNsValue = true;
+    } else if (row.sourceKind === 'ext_star_barrel') {
+      files['src.ts'] = 'export * from "lib";\nexport const local = 1;\n';
+    }
+
+    let expectsTypeOnlyX = false;
+    let expectsWrappedNsX = false;
+    if (row.relayPattern === 'direct') {
+      files['relay.ts'] = 'export * from "./src";\n';
+    } else if (row.relayPattern === 'type_star_then_val_star') {
+      files['r1.ts'] = 'export type * from "./src";\n';
+      files['r2.ts'] = 'export * from "./src";\n';
+      files['relay.ts'] = 'export * from "./r1";\nexport * from "./r2";\n';
+      if (row.sourceKind === 'ext_star_barrel') expectsTypeOnlyX = true;
+    } else if (row.relayPattern === 'val_star_then_type_star') {
+      files['r1.ts'] = 'export * from "./src";\n';
+      files['r2.ts'] = 'export type * from "./src";\n';
+      files['relay.ts'] = 'export * from "./r1";\nexport * from "./r2";\n';
+    } else if (row.relayPattern === 'explicit_type_shadows_star') {
+      files['typed.ts'] = 'export type { X } from "./src";\n';
+      files['relay.ts'] = 'export type { X } from "./typed";\nexport * from "./src";\n';
+      expectsTypeOnlyX = true;
+    } else if (row.relayPattern === 'explicit_ns_shadows_star') {
+      files['sibling.ts'] = 'export const X = 999;\n';
+      files['relay.ts'] = 'export * as X from "./src";\nexport * from "./sibling";\n';
+      expectsWrappedNsX = true;
+    }
+
+    const extPrefix = row.otherExtStar === 'unrelated_ext_star'
+      ? 'export * from "unrelated";\n'
+      : row.otherExtStar === 'type_only_facade_star'
+        ? 'export * from "facade";\n'
+        : '';
+
+    if (row.entryForm === 'named_reexport') {
+      files['index.ts'] = `${extPrefix}export { X } from "./relay";\n`;
+    } else if (row.entryForm === 'star_reexport') {
+      files['index.ts'] = `${extPrefix}export * from "./relay";\n`;
+    } else if (row.entryForm === 'ns_reexport') {
+      files['index.ts'] = `${extPrefix}export * as Outer from "./relay";\n`;
+    }
+
+    let consumer;
+    if (row.entryForm === 'ns_reexport') {
+      if (expectsWrappedNsX) {
+        consumer = isNsValue
+          ? 'import { Outer } from "./bundle"; const one: 1 = Outer.X.X.k; void one;'
+          : 'import { Outer } from "./bundle"; const inst = new Outer.X.X(); const one: 1 = inst.x; void one;';
+      } else if (expectsTypeOnlyX) {
+        consumer = isNsValue
+          ? 'import { Outer } from "./bundle"; type T = typeof Outer.X; const one: T["k"] = 1; void one;\n// @ts-expect-error\nvoid Outer.X.k;'
+          : 'import { Outer } from "./bundle"; declare const inst: Outer.X; const one: 1 = inst.x; void one;\n// @ts-expect-error\nnew Outer.X();';
+      } else {
+        consumer = isNsValue
+          ? 'import { Outer } from "./bundle"; const one: 1 = Outer.X.k; void one;'
+          : 'import { Outer } from "./bundle"; const inst = new Outer.X(); const one: 1 = inst.x; void one;';
+      }
+    } else if (expectsWrappedNsX) {
+      consumer = isNsValue
+        ? 'import { X } from "./bundle"; const one: 1 = X.X.k; void one;'
+        : 'import { X } from "./bundle"; const inst = new X.X(); const one: 1 = inst.x; void one;';
+    } else if (expectsTypeOnlyX) {
+      consumer = isNsValue
+        ? 'import { X } from "./bundle"; type T = typeof X; const one: T["k"] = 1; void one;\n// @ts-expect-error\nvoid X.k;'
+        : 'import { X } from "./bundle"; declare const inst: X; const one: 1 = inst.x; void one;\n// @ts-expect-error\nnew X();';
+    } else {
+      consumer = isNsValue
+        ? 'import { X } from "./bundle"; const one: 1 = X.k; void one;'
+        : 'import { X } from "./bundle"; const inst = new X(); const one: 1 = inst.x; void one;';
+    }
+
+    const vfiles = Object.fromEntries(Object.entries(files).map(([f, s]) => [`/v/${f}`, s]));
+    const fn = row.api === 'pulsec_dts' ? pulsecBundle : pkgBundle;
+    const res = fn({ entry: '/v/index.ts', files: vfiles });
+    assert.deepEqual(res.diagnostics, [], `PICT row #${idx + 1}`);
+    const diags = typecheckSingleDts(res.code, { 'use.ts': consumer, 'ext-lib.d.ts': ambient });
+    assert.deepEqual(
+      diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `PICT row #${idx + 1} (${JSON.stringify(row)})\n${res.code}`,
+    );
+  });
+});
