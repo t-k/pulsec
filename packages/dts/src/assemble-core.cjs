@@ -1605,7 +1605,12 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
         }
         const stripped = cand.replace(/\.(?:[cm]?js)$/i, '');
         if (stripped !== cand) {
-          for (const ext of ['.d.ts', '.d.mts', '.d.cts']) {
+          const exts = /\.mjs$/i.test(cand)
+            ? ['.d.mts', '.d.ts', '.d.cts']
+            : /\.cjs$/i.test(cand)
+              ? ['.d.cts', '.d.ts', '.d.mts']
+              : ['.d.ts', '.d.mts', '.d.cts'];
+          for (const ext of exts) {
             const dCand = `${stripped}${ext}`;
             if (isInsideDir(dCand, pkgDir) && readFileText(dCand) !== null) {
               return { entryPath: dCand, pkgDir };
@@ -2861,10 +2866,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (closeAngle < 0) return false;
           const body = rawDecl.slice(closeAngle + 1);
           let found = false;
+          let hasExtends = false;
           scanReferenceNames(body, refName => {
             if (refName === paramName) found = true;
+            if (refName === 'extends') hasExtends = true;
           });
-          return found;
+          return found && !hasExtends;
         };
         for (const [expK, expInfo] of pkgExportedMap.entries()) {
           if (expInfo.kind !== 'type' || !expInfo.tp || !expInfo.tp.header || expInfo.ctx !== ctx) continue;

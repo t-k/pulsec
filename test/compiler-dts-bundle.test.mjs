@@ -1612,6 +1612,53 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     assert.match(r5SubEdge.code, /FromSpecific/);
     assert.doesNotMatch(r5SubEdge.code, /FromGeneric/);
     assert.doesNotMatch(r5SubEdge.code, /ShouldNotLeak/);
+
+    // R2 review #3: conditional type default `type Probe<T = Hidden> = T extends { id: string } ? "yes" : "no"` must not collapse to `never`
+    const r5Cond = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': 'declare class Hidden { private brand; id: string; }\nexport type Probe<T = Hidden> = T extends { id: string } ? "yes" : "no";\n',
+        '/v/barrel.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+      },
+    });
+    assert.deepEqual(r5Cond.diagnostics, [], `${api} r5Cond`);
+    const condDiags = typecheckSingleDts(r5Cond.code, {
+      'use.ts': 'import { ns } from "./bundle"; const ok: ns.Probe = "yes"; export { ok };\n',
+      'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Probe<T = Hidden> = T extends { id: string } ? "yes" : "no"; }\n',
+    });
+    assert.deepEqual(
+      condDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} r5Cond\n${r5Cond.code}`,
+    );
+
+    // R2 review #4: .mjs target prefers .d.mts over .d.ts, and .cjs target prefers .d.cts over .d.ts
+    const r5ExtPri = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': JSON.stringify({
+          name: 'ext',
+          exports: {
+            './m': './types/m.mjs',
+            './c': './types/c.cjs',
+          },
+        }) + '\n',
+        '/v/node_modules/ext/types/m.d.ts': 'export interface WrongM { bad: 1 }\n',
+        '/v/node_modules/ext/types/m.d.mts': 'export interface RightM { ok: 1 }\n',
+        '/v/node_modules/ext/types/c.d.ts': 'export interface WrongC { bad: 1 }\n',
+        '/v/node_modules/ext/types/c.d.cts': 'export interface RightC { ok: 1 }\n',
+        '/v/dm.d.ts': 'export * from "ext/m";\n',
+        '/v/dc.d.ts': 'export * from "ext/c";\n',
+        '/v/index.d.ts': 'export * as m from "./dm.js";\nexport * as c from "./dc.js";\n',
+      },
+    });
+    assert.deepEqual(r5ExtPri.diagnostics, [], `${api} r5ExtPri`);
+    assert.match(r5ExtPri.code, /RightM/);
+    assert.doesNotMatch(r5ExtPri.code, /WrongM/);
+    assert.match(r5ExtPri.code, /RightC/);
+    assert.doesNotMatch(r5ExtPri.code, /WrongC/);
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`

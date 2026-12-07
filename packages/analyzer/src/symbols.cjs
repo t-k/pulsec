@@ -537,7 +537,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       const nextId = scanJsIdent(code, nx, len);
       if (nextId && !nextId.escaped &&
           (nextId.word === 'in' || nextId.word === 'instanceof' || nextId.word === 'as' || nextId.word === 'satisfies' ||
-           (isForSingle && (nextId.word === 'else' || nextId.word === 'catch' || nextId.word === 'finally' || nextId.word === 'while')))) {
+           (isForSingle && (nextId.word === 'else' || nextId.word === 'catch' || nextId.word === 'finally' ||
+                            (nextId.word === 'while' && top.pendingDoWhile))))) {
         return;
       }
     }
@@ -681,6 +682,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           headerParenDepth: parenDepth,
           headerClosed: false,
           bodyStarted: false,
+          pendingDoWhile: false,
           bodyBraceDepth: -1,
         });
       }
@@ -827,19 +829,19 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         closedExprBrace = !!scopeStack.pop().isExprBrace;
       }
       const nextAfterBrace = skipTrivia(code, i + 1, len);
-      let nextContinuesStmt = false;
+      let nextWordAfterBrace = '';
       if (nextAfterBrace < len && isIdentStart(code.charCodeAt(nextAfterBrace))) {
         const nextId = scanJsIdent(code, nextAfterBrace, len);
-        if (nextId && !nextId.escaped &&
-            (nextId.word === 'else' || nextId.word === 'catch' || nextId.word === 'finally' || nextId.word === 'while')) {
-          nextContinuesStmt = true;
-        }
+        if (nextId && !nextId.escaped) nextWordAfterBrace = nextId.word;
       }
       while (scopeStack.length > 1) {
         const top = scopeStack[scopeStack.length - 1];
+        const continuesFor = nextWordAfterBrace === 'else' || nextWordAfterBrace === 'catch' ||
+                             nextWordAfterBrace === 'finally' ||
+                             (nextWordAfterBrace === 'while' && top.pendingDoWhile);
         if (top.kind === 'for' && top.headerClosed &&
             ((top.bodyBraceDepth >= 0 && braceDepth < top.bodyBraceDepth) ||
-             (!nextContinuesStmt && top.bodyBraceDepth < 0 && top.bodyStarted &&
+             (!continuesFor && top.bodyBraceDepth < 0 && top.bodyStarted &&
               braceDepth === top.braceDepth && parenDepth === top.parenDepth && bracketDepth === top.bracketDepth) ||
              braceDepth < top.braceDepth)) {
           scopeStack.pop();
@@ -1132,6 +1134,14 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       justDeclaredVar = false;
       canStartRegex = prevNonWs !== '.' && REGEX_KEYWORDS.has(kw);
+      if (prevNonWs !== '.' && scopeStack.length > 1) {
+        const ftop = scopeStack[scopeStack.length - 1];
+        if (ftop.kind === 'for' && ftop.headerClosed && ftop.bodyBraceDepth < 0 &&
+            braceDepth === ftop.braceDepth && parenDepth === ftop.parenDepth && bracketDepth === ftop.bracketDepth) {
+          if (kw === 'do') ftop.pendingDoWhile = true;
+          else if (kw === 'while' && ftop.pendingDoWhile) ftop.pendingDoWhile = false;
+        }
+      }
       prevWasFor = kw === 'for';
       prevNonWs = 'id';
       prevWord = kw;
@@ -1141,7 +1151,19 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     const ch = code[i];
     if (ch === ';') {
       popExpiredArrowScopes(true);
-      popExpiredForScopes(true);
+      const nextAfterSemi = skipTrivia(code, i + 1, len);
+      let nextWordAfterSemi = '';
+      if (nextAfterSemi < len && isIdentStart(code.charCodeAt(nextAfterSemi))) {
+        const nextId = scanJsIdent(code, nextAfterSemi, len);
+        if (nextId && !nextId.escaped) nextWordAfterSemi = nextId.word;
+      }
+      const ftopSemi = scopeStack.length > 1 ? scopeStack[scopeStack.length - 1] : null;
+      const semiContinuesFor = ftopSemi && ftopSemi.kind === 'for' && ftopSemi.headerClosed && ftopSemi.bodyBraceDepth < 0 &&
+        (nextWordAfterSemi === 'else' || nextWordAfterSemi === 'catch' || nextWordAfterSemi === 'finally' ||
+         (nextWordAfterSemi === 'while' && ftopSemi.pendingDoWhile));
+      if (!semiContinuesFor) {
+        popExpiredForScopes(true);
+      }
       stmtStart = true;
       canStartRegex = true;
       if (inTypeStmt && braceDepth === typeStmtBraceDepth) {

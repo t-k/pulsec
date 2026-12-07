@@ -4318,23 +4318,45 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
                                const bnd_chunk_plan_t *cplans, int32_t cur_chunk) {
   const bnd_mod_t *em = &g->mods[mid];
   if (em->is_cjs) {
-    char tmp[2048];
+    char tmp[3072];
     uint32_t rid = em->runtime_name_id;
+    tmt_min_buf_t pre_keys;
+    tmt_min_buf_init(&pre_keys);
+    buf_cstr(&pre_keys, "\"default\"");
+    bnd_cjs_names_t cnames;
+    memset(&cnames, 0, sizeof(cnames));
+    bnd_scan_cjs_export_names(em, &cnames);
+    if (!cnames.oom) {
+      uint32_t lim = cnames.count < 64U ? cnames.count : 64U;
+      for (uint32_t ci = 0; ci < lim; ci++) {
+        const char *nm = cnames.names[ci];
+        if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
+        tmt_min_buf_push(&pre_keys, ',');
+        bnd_json_append_escaped(&pre_keys, (const uint8_t *)nm, strlen(nm));
+      }
+    }
+    bnd_cjs_names_free(&cnames);
+    tmt_min_buf_push(&pre_keys, '\0');
+    const char *pk_str = pre_keys.data ? (const char *)pre_keys.data : "\"default\"";
     int tl = snprintf(tmp, sizeof(tmp),
       "(() => { var _r, _t, _m = () => { if (_r) return _r; if (typeof __require_m%u !== \"function\" || !__require_m%u(3)) return 0; "
       "var m = __require_m%u(2), g = Object.create(null); for (var k of Object.keys(m)) g[k] = ((k) => () => m[k])(k); _r = __esmNS(g); "
-      "if (_t && Object.isExtensible(_t)) { for (var k of Reflect.ownKeys(_r)) if (k !== Symbol.toStringTag) Object.defineProperty(_t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(_t); } "
-      "return _r; }; if (_m()) return _r; _t = Object.create(null); Object.defineProperty(_t, Symbol.toStringTag, { __proto__: null, value: \"Module\" }); "
+      "if (_t && Object.isExtensible(_t)) { for (var k of Reflect.ownKeys(_t)) if (k !== Symbol.toStringTag && !(k in _r)) delete _t[k]; "
+      "for (var k of Reflect.ownKeys(_r)) if (k !== Symbol.toStringTag) Object.defineProperty(_t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(_t); } "
+      "return _r; }; if (_m()) return _r; if (typeof __require_m%u === \"function\") __require_m%u(6); "
+      "_t = Object.create(null); Object.defineProperty(_t, Symbol.toStringTag, { __proto__: null, value: \"Module\" }); "
+      "for (var _k of [%s]) Object.defineProperty(_t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: true }); "
       "return new Proxy(_t, { __proto__: null, "
-      "get(o, p, r) { var x = _m(); return x ? Reflect.get(x, p, x) : Reflect.get(o, p, r); }, "
-      "getOwnPropertyDescriptor(o, p) { var x = _m(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); var d = Reflect.getOwnPropertyDescriptor(x, p); return (d && !Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? void 0 : d; }, "
-      "has(o, p) { var x = _m(); return x ? (p in x) : (p in o); }, "
-      "ownKeys(o) { var x = _m(); return (x && (Object.isExtensible(o) || Reflect.ownKeys(o).length === Reflect.ownKeys(x).length)) ? Reflect.ownKeys(x) : Reflect.ownKeys(o); }, "
+      "get(o, p, r) { var x = _m(); if (!x) return p === Symbol.toStringTag ? \"Module\" : void 0; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? void 0 : Reflect.get(x, p, x); }, "
+      "getOwnPropertyDescriptor(o, p) { var x = _m(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); var d = Reflect.getOwnPropertyDescriptor(x, p); if (!d) return void 0; if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return d; }, "
+      "has(o, p) { var x = _m(); if (!x) return p in o; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? false : (p in x); }, "
+      "ownKeys(o) { var x = _m(); if (!x) return Reflect.ownKeys(o); return Object.isExtensible(o) ? Reflect.ownKeys(x) : Reflect.ownKeys(o).filter(k => k === Symbol.toStringTag || (k in x)); }, "
       "set() { return false; }, "
       "defineProperty(o, p, d) { var x = _m(); return x ? Reflect.defineProperty(x, p, d) : (p === Symbol.toStringTag && !(\"get\" in d) && !(\"set\" in d) && d.configurable !== true && d.enumerable !== true && d.writable !== true && (!(\"value\" in d) || d.value === \"Module\")); }, "
       "deleteProperty(o, p) { var x = _m(); return x ? Reflect.deleteProperty(x, p) : (p !== Symbol.toStringTag); }, "
       "setPrototypeOf(_, v) { return v === null; } }); })()",
-      rid, rid, rid);
+      rid, rid, rid, rid, rid, pk_str);
+    tmt_min_buf_free(&pre_keys);
     if (tl > 0 && (size_t)tl < sizeof(tmp)) {
       bnd_rt_n(buf, &g->hn, tmp, (size_t)tl);
     } else {
@@ -9176,7 +9198,7 @@ static const char ESM_LAZY_EVAL_HELPER[] =
  * ------------------------------------------------------------------------- */
 
 static const char *COMMONJS_HELPER =
-  "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, sv, sa, s, nv, dSet = 0, dVal, esmExSet = 0, esmEx, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = nv = dVal = esmEx = void 0; loaded = snapped = dSet = esmExSet = 0; throw e; } } return mod.exports; }, getEx = () => { if (esmExSet) return esmEx; var m = run(); if (loaded) { esmEx = m; esmExSet = 1; } return m; }, snap = (ex) => { snapped = 1; if (names && ex === init && typeof _gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = _gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = _gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } }, gd = () => { if (!dSet) { var m = getEx(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; if (loaded) dSet = 1; } return dVal; }, gm = () => { if (s) return s; var m = getEx(), ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; return s = ns; }; return (mode, key) => { if (mode === 3) return loaded; if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2) return gm(); if (mode === 5) { var ns = gm(); if (!loaded) return ns[key]; if (!nv) nv = { __proto__: null }; return key in nv ? nv[key] : (nv[key] = ns[key]); } var m = getEx(); if (loaded && !snapped && !s) snap(m); return m; }; };\n"
+  "var __commonJS = (cb, names) => { var mod, init, loaded = 0, snapped = 0, nsw = 0, sv, sa, s, nv, dSet = 0, dVal, esmExSet = 0, esmEx, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, run = () => { if (!mod) { init = {}; mod = { exports: init, loaded: false }; try { cb.call(init, init, mod); mod.loaded = true; loaded = 1; } catch (e) { mod = init = s = sv = sa = nv = dVal = esmEx = void 0; loaded = snapped = dSet = esmExSet = 0; throw e; } } return mod.exports; }, getEx = () => { if (esmExSet) return esmEx; var m = run(); if (loaded) { esmEx = m; esmExSet = 1; } return m; }, snap = (ex) => { snapped = 1; if (names && ex === init && typeof _gopd === 'function') { sv = { __proto__: null }; sa = { __proto__: null }; for (var i = 0; i < names.length; i++) { var k = names[i], kd; try { kd = _gopd(ex, k); } catch (_) { continue; } if (kd) { var vd; try { vd = _gopd(kd, 'value'); } catch (_) { continue; } if (vd) { if (!kd.enumerable) sa[k] = 2; sv[k] = kd.value; } } else sa[k] = 1; } } }, gd = () => { if (!dSet) { var m = getEx(); if (loaded && !snapped && !s) snap(m); dVal = m && m.__esModule ? m.default : m; if (loaded) dSet = 1; } return dVal; }, gm = () => { if (s) return s; var m = getEx(), ns = m === init ? __toESM(m, gd, sv, sa) : __toESM(m, gd); if (!loaded) return ns; snapped = 1; return s = ns; }; return (mode, key) => { if (mode === 3) return loaded; if (mode === 6) { nsw = 1; return; } if (!mode) return run(); if (mode === 1) return gd(); if (mode === 2) return gm(); if (mode === 5) { var ns = gm(); if (!loaded) return ns[key]; if (!nv) nv = { __proto__: null }; return key in nv ? nv[key] : (nv[key] = ns[key]); } var m = getEx(); if (loaded && !snapped && !s) { if (nsw) gm(); else snap(m); } return m; }; };\n"
   "var __toESM = (mod, gd, sv, sa) => { var res = Object.create(null), dSet = 0, dVal, _gopd = typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor, _hop = Object.prototype.hasOwnProperty; if (mod && (typeof mod === 'object' || typeof mod === 'function')) { for (let k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(sa && sa[k] === 1)) { var hs = sv && k in sv, d = hs ? 0 : _gopd(mod, k); if (hs || d) Object.defineProperty(res, k, hs || _hop.call(d, 'value') ? ((v) => ({ __proto__: null, get: () => { var d2, ok = 1; try { d2 = _gopd(mod, k); } catch (_) { ok = 0; } return !ok || (d2 && _hop.call(d2, 'value') && Object.is(d2.value, v)) ? mod[k] : v; }, enumerable: hs ? !(sa && sa[k] === 2) : d.enumerable }))(hs ? sv[k] : d.value) : { __proto__: null, get: () => mod[k], enumerable: d.enumerable }); } } if (sv) for (let k in sv) if (k !== 'default' && !(k in res)) Object.defineProperty(res, k, { __proto__: null, get: ((v) => () => v)(sv[k]), enumerable: !(sa && sa[k] === 2) }); Object.defineProperty(res, 'default', { __proto__: null, get: gd || (() => dSet ? dVal : (dVal = (mod && mod.__esModule ? mod.default : mod), dSet = 1, dVal)), enumerable: true }); return res; };\n";
 
 static size_t bnd_cjs_body_end(const uint8_t *ed, size_t el, size_t hdr_end) {

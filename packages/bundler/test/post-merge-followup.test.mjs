@@ -1102,14 +1102,24 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
     assert.deepEqual(value, [1, 1, 1], `R1 shared getter memoization ${JSON.stringify(cfg)}`);
   }
 
-  // 2) Lazy CJS namespace Proxy must not throw when Object.preventExtensions(ns) is called before CJS evaluates
+  // 2) Lazy CJS namespace Proxy must not throw when Object.preventExtensions(ns) is called before CJS evaluates,
+  //    and get / has / ownKeys / getOwnPropertyDescriptor must remain consistent after evaluation (R2 Sol #2)
   for (const minify of [false, true]) {
     const { value } = await runBundled({
-      'entry.mjs': 'import "./b.mjs";\nexport * as ns from "./x.cjs";\nexport function run() { return [globalThis.__r5Pre, globalThis.__r5Ref?.n]; }\n',
+      'entry.mjs': 'import "./b.mjs";\nexport * as ns from "./x.cjs";\nexport function run() { const r = globalThis.__r5Ref; return [globalThis.__r5Pre, r?.n, "n" in r, Reflect.ownKeys(r).includes("n"), Object.getOwnPropertyDescriptor(r, "n")?.value]; }\n',
       'b.mjs': 'import * as e from "./entry.mjs";\nObject.preventExtensions(e.ns);\nglobalThis.__r5Pre = e.ns?.n;\nglobalThis.__r5Ref = e.ns;\n',
       'x.cjs': 'exports.n = 77;\n',
     }, { format: 'esm', splitting: true, minify });
-    assert.deepEqual(value, [undefined, 77], `R1 lazy CJS proxy preventExtensions minify=${minify}`);
+    assert.deepEqual(value, [undefined, 77, true, true, 77], `R2 lazy CJS proxy preventExtensions minify=${minify}`);
+  }
+
+  // 3) Split ESM CJS namespace keys must freeze on CJS evaluation completion, not leak post-eval mutations (R2 Sol #1)
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'x.cjs': 'exports.n = 1;\nexports.addLate = () => { exports.late = 9; };\n',
+      'entry.mjs': 'import * as ns from "./x.cjs";\nimport { addLate } from "./x.cjs";\nexport function run() { addLate(); return [Reflect.ownKeys(ns).includes("n"), Reflect.ownKeys(ns).includes("late")]; }\n',
+    }, cfg);
+    assert.deepEqual(value, [true, false], `R2 CJS ns snapshot timing ${JSON.stringify(cfg)}`);
   }
 });
 
