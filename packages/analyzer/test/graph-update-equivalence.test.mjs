@@ -340,3 +340,57 @@ test('update() invalidates touchedDirs alongside invalidated dirs for custom inv
     assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p), mode);
   }
 });
+
+test('update() resolves files added, modified, or removed in new directories via opts.files even when omitted from changedFiles', () => {
+  const files = {
+    'e.ts': 'export const x = 0;\n',
+    'keep/unchanged.ts': 'import { v } from "../later/mod"; export { v };\n',
+  };
+  const graph = buildDependencyGraph({
+    entries: ['e.ts', 'keep/unchanged.ts'],
+    files,
+    resolveNodeModules: true,
+  });
+  assert.deepEqual(graph.getDependencies('e.ts'), []);
+  assert.deepEqual(graph.getDependencies('keep/unchanged.ts'), []);
+
+  // Step 1: Add files in brand-new directories (`sub/index.ts`, `later/mod.ts`, `node_modules/pkg/index.js`)
+  // via `opts.files` while passing only `'e.ts'` as `changedFiles`.
+  files['e.ts'] = 'import "./sub"; import "pkg";\n';
+  files['sub/index.ts'] = 'import "./deep/leaf"; export const s = 1;\n';
+  files['sub/deep/leaf.ts'] = 'export const leaf = 2;\n';
+  files['later/mod.ts'] = 'export const v = 3;\n';
+  files['node_modules/pkg/package.json'] = JSON.stringify({ name: 'pkg', main: 'index.js' });
+  files['node_modules/pkg/index.js'] = 'export const p = 4;\n';
+
+  graph.update('e.ts', { files });
+  let fresh = buildDependencyGraph({
+    entries: ['e.ts', 'keep/unchanged.ts'],
+    files,
+    resolveNodeModules: true,
+  });
+  assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p));
+  assert.deepEqual(graph.getDependencies('e.ts'), ['sub/index.ts', 'node_modules/pkg/index.js']);
+  assert.deepEqual(graph.getDependencies('sub/index.ts'), ['sub/deep/leaf.ts']);
+  assert.deepEqual(graph.getDependencies('keep/unchanged.ts'), ['later/mod.ts']);
+
+  // Step 2: Modify a dependency's imports and delete another file via `opts.files` patch without listing them in `changedFiles`.
+  files['sub/deep/leaf.ts'] = 'import "./extra"; export const leaf = 20;\n';
+  files['sub/deep/extra.ts'] = 'export const extra = 99;\n';
+  delete files['later/mod.ts'];
+  graph.update('e.ts', {
+    files: {
+      'sub/deep/leaf.ts': files['sub/deep/leaf.ts'],
+      'sub/deep/extra.ts': files['sub/deep/extra.ts'],
+      'later/mod.ts': null,
+    },
+  });
+  fresh = buildDependencyGraph({
+    entries: ['e.ts', 'keep/unchanged.ts'],
+    files,
+    resolveNodeModules: true,
+  });
+  assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p));
+  assert.deepEqual(graph.getDependencies('sub/deep/leaf.ts'), ['sub/deep/extra.ts']);
+  assert.deepEqual(graph.getDependencies('keep/unchanged.ts'), []);
+});

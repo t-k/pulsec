@@ -388,6 +388,203 @@ enum {
  * `.cjs`, `.jsx`): no `<` opens TypeScript type arguments there. Kept beside the TMT_AN_OPT_* bits. */
 #define AN_OPT_PLAIN_JS (1U << 4)
 
+/* -------------------------------------------------------------------------
+ * Bump Arena, Canonical Escape Decoding, Lexical Scopes & AST Representation
+ * ------------------------------------------------------------------------- */
+
+#ifdef __CPROVER__
+#define AN_ARENA_INLINE_BYTES 128U
+#define AN_ARENA_CHUNK_BYTES 128U
+#define AN_AST_MAX_DEPTH 16U
+#else
+#define AN_ARENA_INLINE_BYTES 4096U
+#define AN_ARENA_CHUNK_BYTES 32768U
+#define AN_AST_MAX_DEPTH 256U
+#endif
+
+typedef struct an_arena_chunk {
+  struct an_arena_chunk *next;
+  size_t size;
+  size_t used;
+  _Alignas(8) uint8_t data[];
+} an_arena_chunk_t;
+
+typedef struct {
+  an_arena_chunk_t *head;
+  an_arena_chunk_t *cur;
+  size_t inline_used;
+  bool oom;
+  _Alignas(8) uint8_t inline_buf[AN_ARENA_INLINE_BYTES];
+} an_arena_t;
+
+static inline void an_arena_init(an_arena_t *a) {
+  a->head = NULL;
+  a->cur = NULL;
+  a->inline_used = 0;
+  a->oom = false;
+}
+
+static inline void an_arena_free(an_arena_t *a) {
+  an_arena_chunk_t *c = a->head;
+  while (c) {
+    an_arena_chunk_t *next = c->next;
+    free(c);
+    c = next;
+  }
+  a->head = NULL;
+  a->cur = NULL;
+  a->inline_used = 0;
+}
+
+static void *an_arena_alloc(an_arena_t *a, size_t bytes, size_t align) {
+  if (a->oom) return NULL;
+  if (bytes == 0) bytes = 1U;
+  if (!a->cur) {
+    size_t mask = align - 1U;
+    size_t aligned = (a->inline_used + mask) & ~mask;
+    if (aligned >= a->inline_used && aligned <= AN_ARENA_INLINE_BYTES &&
+        bytes <= AN_ARENA_INLINE_BYTES - aligned) {
+      void *p = a->inline_buf + aligned;
+      a->inline_used = aligned + bytes;
+      return p;
+    }
+  } else {
+    uintptr_t base = (uintptr_t)a->cur->data + a->cur->used;
+    size_t pad = (size_t)((align - (base & (align - 1U))) & (align - 1U));
+    if (pad <= a->cur->size - a->cur->used && bytes <= a->cur->size - a->cur->used - pad) {
+      void *p = a->cur->data + a->cur->used + pad;
+      a->cur->used += pad + bytes;
+      return p;
+    }
+  }
+  if (bytes > SIZE_MAX - sizeof(an_arena_chunk_t) - align) {
+    a->oom = true;
+    return NULL;
+  }
+  size_t chunk_sz = bytes + align;
+  if (chunk_sz < AN_ARENA_CHUNK_BYTES) chunk_sz = AN_ARENA_CHUNK_BYTES;
+  if (chunk_sz > SIZE_MAX - sizeof(an_arena_chunk_t)) {
+    a->oom = true;
+    return NULL;
+  }
+  an_arena_chunk_t *nc = (an_arena_chunk_t *)malloc(sizeof(an_arena_chunk_t) + chunk_sz);
+  if (!nc) {
+    a->oom = true;
+    return NULL;
+  }
+  nc->next = NULL;
+  nc->size = chunk_sz;
+  nc->used = 0;
+  if (a->cur) a->cur->next = nc;
+  else a->head = nc;
+  a->cur = nc;
+  uintptr_t base = (uintptr_t)nc->data;
+  size_t pad = (size_t)((align - (base & (align - 1U))) & (align - 1U));
+  void *p = nc->data + pad;
+  nc->used = pad + bytes;
+  return p;
+}
+
+typedef struct {
+  const uint8_t *ptr;
+  uint32_t len;
+  bool escaped;
+} an_str_t;
+
+enum {
+  AN_SHADOW_REQUIRE = 1U << 0,
+  AN_SHADOW_MODULE  = 1U << 1,
+  AN_SHADOW_EXPORTS = 1U << 2,
+};
+
+enum {
+  AN_EFF_PURE = 0,
+  AN_EFF_UNKNOWN = 1,
+  AN_EFF_EFFECTFUL = 2,
+};
+
+enum {
+  AN_SH_PRIM       = 1U << 0,
+  AN_SH_IDENT      = 1U << 1,
+  AN_SH_PLAIN_OBJ  = 1U << 2,
+  AN_SH_HOOK_OBJ   = 1U << 3,
+  AN_SH_ARRAY      = 1U << 4,
+  AN_SH_FN         = 1U << 5,
+  AN_SH_CLASS      = 1U << 6,
+  AN_SH_NON_PRIM   = (AN_SH_PLAIN_OBJ | AN_SH_HOOK_OBJ | AN_SH_ARRAY | AN_SH_FN | AN_SH_CLASS),
+};
+
+typedef struct an_sym {
+  struct an_sym *next;
+  const uint8_t *name;
+  uint32_t name_len;
+  uint8_t shape;
+} an_sym_t;
+
+typedef struct an_scope {
+  struct an_scope *parent;
+  struct an_scope *fn_scope;
+  an_sym_t *syms;
+  uint32_t brace_depth;
+  uint32_t paren_depth;
+  uint32_t bracket_depth;
+  uint8_t shadow_cjs;
+  uint8_t hoisted_cjs;
+  bool is_arrow_expr;
+  uint32_t arrow_end_pos;
+} an_scope_t;
+
+typedef struct an_cjs_cand {
+  struct an_cjs_cand *next;
+  an_scope_t *fn_scope;
+  uint32_t rec_idx;
+  uint8_t cjs_bit;
+} an_cjs_cand_t;
+
+typedef enum {
+  AN_ND_PROGRAM = 1,
+  AN_ND_VAR_DECLARATOR,
+  AN_ND_EXPORT_EXPR,
+  AN_ND_CLASS_DECL,
+  AN_ND_ENUM_DECL,
+  AN_ND_PAT_IDENT,
+  AN_ND_PAT_DESTRUCTURE,
+  AN_ND_EXPR_LIT,
+  AN_ND_EXPR_IDENT,
+  AN_ND_EXPR_ARRAY,
+  AN_ND_EXPR_OBJECT,
+  AN_ND_EXPR_FN,
+  AN_ND_EXPR_CLASS,
+  AN_ND_EXPR_UNARY,
+  AN_ND_EXPR_BINARY,
+  AN_ND_EXPR_ASSIGN,
+  AN_ND_EXPR_COND,
+  AN_ND_EXPR_MEMBER,
+  AN_ND_EXPR_CALL,
+  AN_ND_EXPR_TEMPLATE,
+  AN_ND_EXPR_JSX,
+  AN_ND_EXPR_TS_AS,
+  AN_ND_TYPE_EXPR,
+} an_node_kind_t;
+
+typedef struct an_ast_node {
+  struct an_ast_node *next_sibling;
+  struct an_ast_node *first_child;
+  uint32_t start;
+  uint32_t end;
+  uint8_t kind;
+  uint8_t eff;
+  uint8_t shape;
+  uint8_t op;
+} an_ast_node_t;
+
+enum {
+  AN_SPAN_NONE = 0,
+  AN_SPAN_DECLARATOR = 1,
+  AN_SPAN_DEFAULT_EXPR = 2,
+  AN_SPAN_CJS_VALUE = 3,
+};
+
 typedef struct {
   const uint8_t *src;
   uint32_t len;
@@ -489,8 +686,36 @@ typedef struct {
   uint32_t dyn_paren_stack[AN_MAX_DYN_DEPTH];
   uint32_t dyn_depth;
   uint8_t prev_tok;
+  bool has_backslash;
+  bool has_u_escape;
+  bool next_fn_body_is_catch;
+  bool has_explicit_cjs;
+  bool eval_span_active;
+  bool eval_span_ambiguous;
+  uint8_t eval_span_kind;
+  uint8_t pending_scope_shadow;
+  uint8_t param_list_shadow;
+  uint8_t next_fn_body_shadow;
+  uint8_t pending_arrow_expr_shadow;
+  uint32_t param_list_paren_depth;
+  uint32_t next_fn_body_brace;
+  uint32_t pending_arrow_expr_end;
+  uint32_t eval_span_start;
+  uint32_t eval_span_var_kind;
+  uint32_t top_var_kind;
+  uint32_t top_class_start;
+  an_scope_t *root_scope;
+  an_scope_t *cur_scope;
+  an_cjs_cand_t *cjs_cands;
+  an_ast_node_t *program_ast;
+  an_ast_node_t *program_last_child;
+  an_arena_t arena;
   tmt_an_buf_t *buf;
 } an_ctx_t;
+
+static void an_flush_eval_span(an_ctx_t *c, uint32_t span_end);
+static void an_flush_top_class(an_ctx_t *c, uint32_t class_end);
+static void an_ast_eval_enum(an_ctx_t *c, uint32_t p);
 
 static inline bool an_in_deferred_export_init(const an_ctx_t *c) {
   return c->deferred_body_depth > 0 || c->deferred_arrow_expr ||
@@ -560,34 +785,24 @@ static inline void an_reset_deferred(an_ctx_t *c) {
   c->arrow_params_depth = 0;
 }
 
-/* True when the property name that ends before `pos` is `valueOf` or `toString`, as a name or a string: an operator
- * or a template applied to the object calls it. */
-static bool an_conversion_hook_before(const uint8_t *src, uint32_t pos) {
-  while (pos > 0U && an_is_ws(src[pos - 1U])) pos--;
-  if (pos > 0U && (src[pos - 1U] == '"' || src[pos - 1U] == '\'')) pos--;
-  if (pos >= 7U && memcmp(src + pos - 7U, "valueOf", 7U) == 0) return true;
-  return pos >= 8U && memcmp(src + pos - 8U, "toString", 8U) == 0;
-}
-
 static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p);
+static void an_scope_bind_raw(an_ctx_t *c, an_scope_t *sc, uint32_t s, uint32_t e, bool is_var_or_fn, uint8_t shape);
+static bool an_cjs_is_shadowed(an_ctx_t *c, uint8_t bit);
+static void an_record_cjs_cand(an_ctx_t *c, uint32_t rec_idx, uint8_t bit);
+static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e);
 
-/* True when the operand that starts at `pos` (after any `(` before it) is converted to a primitive by what stands
- * before it: an arithmetic, bitwise, relational or equality operator, or the opening of a template substitution. */
-static bool an_coercing_operator_before(const uint8_t *src, uint32_t pos) {
-  for (;;) {
-    pos = an_skip_ws_and_comments_back(src, pos);
-    if (pos > 0U && src[pos - 1U] == '(') { pos--; continue; }
-    break;
-  }
-  if (pos == 0U) return false;
-  uint8_t c = src[pos - 1U], p = pos >= 2U ? src[pos - 2U] : 0U;
-  if (c == '{') return p == '$';
-  if (c == '>') return p != '='; /* not `=>` */
-  if (c == '=') return p == '=' || p == '!' || p == '+' || p == '-' || p == '*' || p == '/' || p == '%' || p == '&' || p == '|' || p == '^' || p == '<' || p == '>';
-  return c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '&' || c == '|' || c == '^' || c == '~';
+static inline void an_begin_eval_span(an_ctx_t *c, uint8_t kind, uint32_t start, uint32_t var_kind) {
+  c->eval_span_active = true;
+  c->eval_span_ambiguous = false;
+  c->eval_span_kind = kind;
+  c->eval_span_start = start;
+  c->eval_span_var_kind = var_kind;
 }
 
-static inline void an_end_init(an_ctx_t *c) {
+static inline void an_end_init_at(an_ctx_t *c, uint32_t span_end) {
+  if (c->eval_span_active) {
+    an_flush_eval_span(c, span_end);
+  }
   c->in_export_var = false;
   c->in_top_var = false;
   c->in_default_expr = false;
@@ -599,6 +814,10 @@ static inline void an_end_init(an_ctx_t *c) {
   c->init_coerce_depth = UINT32_MAX;
   c->init_object_depth = UINT32_MAX;
   an_reset_deferred(c);
+}
+
+static inline void an_end_init(an_ctx_t *c) {
+  an_end_init_at(c, c->pos);
 }
 
 /* A top-level expression statement (`a.b = { ... } / c`, `f(x)`, `/re/.test(y)`) already counts
@@ -1092,7 +1311,7 @@ static bool an_starts_statement_only(const an_ctx_t *c, uint32_t q) {
   if (q >= c->len) return false;
   switch (c->src[q]) {
     case 'b': return an_match_kw(c, q, "break", 5U);
-    case 'c': return an_match_kw(c, q, "const", 5U) || an_match_kw(c, q, "continue", 8U);
+    case 'c': return ((c->plain_js || c->prev_tok != PREV_TYPE_CTX) && an_match_kw(c, q, "const", 5U)) || an_match_kw(c, q, "continue", 8U);
     case 'd': return an_match_kw(c, q, "do", 2U) || an_match_kw(c, q, "debugger", 8U);
     case 'e': return an_match_kw(c, q, "enum", 4U);
     case 'f': return an_match_kw(c, q, "for", 3U);
@@ -1492,87 +1711,7 @@ static bool an_can_follow_type_args(an_ctx_t *c, uint32_t type_end, bool body_ma
  * the main loop skips it: anything that is not plainly a constant expression counts as an effect, a
  * member access as an unknown one. `c->pos` is left unchanged. */
 static void an_note_enum_members(an_ctx_t *c, uint32_t p) {
-  const uint8_t *s = c->src;
-  uint32_t len = c->len;
-  uint32_t save = c->pos;
-  c->pos = p;
-  an_skip_ws_and_comments(c);
-  uint32_t name_s = 0, name_e = 0;
-  if (c->pos < len && an_at_id_start(s, c->pos, len)) {
-    an_scan_ident(c, &name_s, &name_e);
-    an_skip_ws_and_comments(c);
-  }
-  if (c->pos >= len || s[c->pos] != '{') {
-    c->pos = save;
-    return;
-  }
-  uint32_t q = c->pos + 1U;
-  bool operand = false;
-  bool effect = false;
-  bool unknown = false;
-  while (q < len && !effect) {
-    uint8_t b = s[q];
-    if (b == '}') break;
-    if (b == '\'' || b == '"') {
-      c->pos = q;
-      an_scan_string(c, NULL, NULL);
-      q = c->pos;
-      operand = true;
-    } else if (b == '/' && q + 1U < len && (s[q + 1U] == '/' || s[q + 1U] == '*')) {
-      c->pos = q;
-      if (s[q + 1U] == '/') an_skip_line_comment(c);
-      else an_skip_block_comment(c);
-      q = c->pos;
-    } else if (an_utf8_ws_len(s, q, len) > 0) {
-      q += an_utf8_ws_len(s, q, len); /* Unicode white space included */
-    } else if (b >= '0' && b <= '9') {
-      q++;
-      while (q < len && (an_is_id_cont_at(s, q, len) || s[q] == '.')) q++;
-      operand = true;
-    } else if (an_at_id_start(s, q, len)) {
-      uint32_t id_s = q;
-      q = an_skip_id_parts(s, q, len, len);
-      uint32_t id_len = q - id_s;
-      if ((id_len == 3U && memcmp(s + id_s, "new", 3U) == 0) ||
-          (id_len == 5U && (memcmp(s + id_s, "await", 5U) == 0 || memcmp(s + id_s, "yield", 5U) == 0)) ||
-          (id_len == 6U && memcmp(s + id_s, "delete", 6U) == 0)) {
-        effect = true;
-      }
-      /* `Name.Member` with the enum's own name reads a member defined above: no getter can run. */
-      if (name_e > name_s && id_len == name_e - name_s && memcmp(s + id_s, s + name_s, id_len) == 0 &&
-          q < len && s[q] == '.' && q + 1U < len && an_at_id_start(s, q + 1U, len)) {
-        q = an_skip_id_parts(s, q + 1U, len, len);
-      }
-      operand = true;
-    } else if (b == '(') {
-      if (operand) effect = true; /* Call */
-      q++;
-    } else if (b == ')') {
-      operand = true;
-      q++;
-    } else if (b == '.') {
-      unknown = true; /* Member access may invoke a getter */
-      operand = false;
-      q++;
-    } else if (b == '+' || b == '-') {
-      if (q + 1U < len && s[q + 1U] == b) effect = true; /* `++` / `--` */
-      operand = false;
-      q++;
-    } else if (b == '/') {
-      if (!operand) effect = true; /* A regular expression: its text cannot be skipped here */
-      operand = false;
-      q++;
-    } else if (b == '=' || b == ',' || b == '*' || b == '%' || b == '|' || b == '&' || b == '^' ||
-               b == '~' || b == '<' || b == '>') {
-      operand = false;
-      q++;
-    } else {
-      effect = true; /* Template, computed name, object or array literal, conditional, ... */
-    }
-  }
-  if (effect) c->has_side_effect = true;
-  else if (unknown) c->has_unknown_effect = true;
-  c->pos = save;
+  an_ast_eval_enum(c, p);
 }
 
 /* Records every `import("specifier")` type inside the matched type span [start, end) as a type-only
@@ -1972,6 +2111,8 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
           if (c->pos < c->len && c->src[c->pos] == ')') c->pos++;
           an_consume_semi(c);
           c->has_cjs = true;
+          c->has_explicit_cjs = true;
+          if (c->root_scope) an_scope_bind_raw(c, c->root_scope, id_s, id_e, true, AN_SH_IDENT);
           /* Repurpose the reserved header record as TMT_AN_REC_REQUIRE */
           uint32_t *slot = c->buf->data + ((size_t)rec_idx * TMT_AN_RECORD_WORDS);
           slot[0] = (TMT_AN_REC_REQUIRE & 0xFFU) | (req_flags << 8);
@@ -2102,6 +2243,17 @@ static void an_parse_static_import(an_ctx_t *c, uint32_t stmt_start) {
   slot[5] = attr_s;
   slot[6] = attr_e;
   slot[7] = bindings;
+
+  if (c->root_scope && !(imp_flags & TMT_AN_FLAG_TYPE_ONLY)) {
+    for (uint32_t bi = 0; bi < bindings; bi++) {
+      uint32_t *bslot = c->buf->data + ((size_t)(rec_idx + 1U + bi) * TMT_AN_RECORD_WORDS);
+      uint32_t bf = bslot[0] >> 8;
+      if (!(bf & TMT_AN_FLAG_TYPE_ONLY) && bslot[5] != TMT_AN_NONE && bslot[6] > bslot[5]) {
+        uint8_t imp_shape = (bf & TMT_AN_FLAG_NAMESPACE) ? AN_SH_PLAIN_OBJ : AN_SH_IDENT;
+        an_scope_bind_raw(c, c->root_scope, bslot[5], bslot[6], true, imp_shape);
+      }
+    }
+  }
 
   c->has_esm = true;
   c->has_top_import = true;
@@ -2474,6 +2626,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
   if (c->src[c->pos] == '=') {
     c->pos++;
     c->has_cjs = true;
+    c->has_explicit_cjs = true;
     c->has_non_facade = true;
     an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_DEFAULT,
                 stmt_start, c->pos, TMT_AN_NONE, TMT_AN_NONE, TMT_AN_NONE, TMT_AN_NONE,
@@ -2482,6 +2635,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     an_end_init(c);
     c->in_default_expr = true;
     c->init_phase = AN_INIT_VALUE;
+    an_begin_eval_span(c, AN_SPAN_DEFAULT_EXPR, c->pos, 0);
     c->prev_tok = PREV_OTHER;
     return;
   }
@@ -2682,13 +2836,19 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       c->pos += 8U;
       an_skip_ws_and_comments(c);
       if (c->pos < c->len && c->src[c->pos] == '*') { c->pos++; an_skip_ws_and_comments(c); }
-      an_scan_ident(c, &local_s, &local_e);
+      if (an_scan_ident(c, &local_s, &local_e) && c->root_scope) {
+        an_scope_bind_raw(c, c->root_scope, local_s, local_e, true, AN_SH_FN);
+      }
     } else if (an_match_kw(c, c->pos, "class", 5U)) {
+      uint32_t cls_start = save;
       c->pos += 5U;
       an_skip_ws_and_comments(c);
       if (!an_match_kw(c, c->pos, "extends", 7U)) {
-        an_scan_ident(c, &local_s, &local_e);
+        if (an_scan_ident(c, &local_s, &local_e) && c->root_scope) {
+          an_scope_bind_raw(c, c->root_scope, local_s, local_e, false, AN_SH_CLASS);
+        }
       }
+      c->top_class_start = cls_start;
       c->in_class_decl = true;
       c->class_decl_brace_depth = c->brace_depth;
       c->class_decl_paren_depth = c->paren_depth;
@@ -2705,6 +2865,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       an_end_init(c);
       c->in_default_expr = true;
       c->init_phase = AN_INIT_VALUE;
+      an_begin_eval_span(c, AN_SPAN_DEFAULT_EXPR, c->pos, 0);
     }
     an_push_rec(c->buf, TMT_AN_REC_EXPORT, TMT_AN_FLAG_DEFAULT,
                 stmt_start, c->pos, TMT_AN_NONE, TMT_AN_NONE, local_s, local_e, TMT_AN_DECL_DEFAULT);
@@ -2772,7 +2933,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       if (c->pos < c->len && c->src[c->pos] == '*') { c->pos++; an_skip_ws_and_comments(c); }
       uint32_t ns = 0, ne = 0;
       if (an_scan_ident(c, &ns, &ne)) {
-        if (!is_declare) c->has_non_facade = true;
+        if (!is_declare) {
+          c->has_non_facade = true;
+          if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, true, AN_SH_FN);
+        }
         an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                     stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_FUNCTION);
       }
@@ -2788,7 +2952,10 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     if (c->pos < c->len && c->src[c->pos] == '*') { c->pos++; an_skip_ws_and_comments(c); }
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
-      if (!is_declare) c->has_non_facade = true;
+      if (!is_declare) {
+        c->has_non_facade = true;
+        if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, true, AN_SH_FN);
+      }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
                   stmt_start, ne, ns, ne, ns, ne, TMT_AN_DECL_FUNCTION);
     }
@@ -2808,6 +2975,8 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       if (an_scan_ident(c, &ns, &ne)) {
         if (!is_declare) {
           c->has_non_facade = true;
+          if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, false, AN_SH_CLASS);
+          c->top_class_start = save;
           c->in_class_decl = true;
           c->class_decl_brace_depth = c->brace_depth;
           c->class_decl_paren_depth = c->paren_depth;
@@ -2824,12 +2993,15 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
   }
 
   if (an_match_kw(c, c->pos, "class", 5U)) {
+    uint32_t cls_start = c->pos;
     c->pos += 5U;
     an_skip_ws_and_comments(c);
     uint32_t ns = 0, ne = 0;
     if (an_scan_ident(c, &ns, &ne)) {
       if (!is_declare) {
         c->has_non_facade = true;
+        if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, false, AN_SH_CLASS);
+        c->top_class_start = cls_start;
         c->in_class_decl = true;
         c->class_decl_brace_depth = c->brace_depth;
         c->class_decl_paren_depth = c->paren_depth;
@@ -2855,6 +3027,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
       if (an_scan_ident(c, &ns, &ne)) {
         if (!is_declare) {
           c->has_non_facade = true;
+          if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, false, AN_SH_PLAIN_OBJ);
           an_note_enum_members(c, ns);
         }
         an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
@@ -2873,6 +3046,7 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     if (an_scan_ident(c, &ns, &ne)) {
       if (!is_declare) {
         c->has_non_facade = true;
+        if (c->root_scope) an_scope_bind_raw(c, c->root_scope, ns, ne, false, AN_SH_PLAIN_OBJ);
         an_note_enum_members(c, ns);
       }
       an_push_rec(c->buf, TMT_AN_REC_EXPORT, exp_flags,
@@ -2920,6 +3094,9 @@ static void an_parse_static_export(an_ctx_t *c, uint32_t stmt_start) {
     c->export_var_kind = var_kind;
     c->export_var_flags = exp_flags;
     c->export_var_stmt_start = stmt_start;
+    if (!is_declare) {
+      an_begin_eval_span(c, AN_SPAN_DECLARATOR, pattern_start, var_kind);
+    }
     c->prev_tok = PREV_EXPR_END;
     if (pattern_start < c->len && (c->src[pattern_start] == '{' || c->src[pattern_start] == '[')) {
       c->pos = pattern_start;
@@ -3021,19 +3198,26 @@ static void an_parse_require_call(an_ctx_t *c, uint32_t start) {
   } else if (an_in_evaluated_init(c)) {
     c->has_side_effect = true;
   }
-  an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
+  uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_REQUIRE, flags, start, c->pos, spec_s, spec_e, 0, 0, 0);
+  an_record_cjs_cand(c, ridx, AN_SHADOW_REQUIRE);
   c->prev_tok = PREV_EXPR_END;
 }
 
 /* The value assigned by a statement `module.exports = <expr>` / `exports.name = <expr>` is
  * evaluated when the module loads. It is scanned like the expression of `export default`. */
-static void an_begin_cjs_export_value(an_ctx_t *c, bool starts_statement) {
+static void an_begin_cjs_export_value(an_ctx_t *c, bool starts_statement, uint32_t lhs_start) {
   if (!starts_statement || (an_in_init(c) && !c->cjs_value_init)) return;
-  an_end_init(c);
+  uint32_t prev_end = lhs_start;
+  if (c->eval_span_active && c->eval_span_kind == AN_SPAN_CJS_VALUE) {
+    uint32_t k = an_skip_ws_and_comments_back(c->src, lhs_start);
+    if (k > 0 && c->src[k - 1U] == ',') prev_end = k - 1U;
+  }
+  an_end_init_at(c, prev_end);
   c->in_default_expr = true;
   c->init_phase = AN_INIT_VALUE;
   c->cjs_value_init = true;
   c->cjs_value_start = c->pos;
+  an_begin_eval_span(c, AN_SPAN_CJS_VALUE, c->pos, 0);
 }
 
 static uint32_t an_skip_ws_and_comments_back(const uint8_t *src, uint32_t p);
@@ -3077,9 +3261,10 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
       c->pos++;
       c->has_cjs = true;
       if (c->brace_depth == 0) c->has_non_facade = true;
-      an_push_rec(c->buf, TMT_AN_REC_CJS_EXPORT, TMT_AN_FLAG_MODULE_EXPORTS,
-                  start, c->pos, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
-      an_begin_cjs_export_value(c, starts_export);
+      uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_CJS_EXPORT, TMT_AN_FLAG_MODULE_EXPORTS,
+                                  start, c->pos, TMT_AN_NONE, TMT_AN_NONE, 0, 0, 0);
+      an_record_cjs_cand(c, ridx, AN_SHADOW_MODULE);
+      an_begin_cjs_export_value(c, starts_export, start);
       c->prev_tok = PREV_OTHER;
       return;
     }
@@ -3101,9 +3286,10 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
         c->pos++;
         c->has_cjs = true;
         if (c->brace_depth == 0) c->has_non_facade = true;
-        an_push_rec(c->buf, TMT_AN_REC_CJS_EXPORT, TMT_AN_FLAG_EXPORTS_PROP,
-                    start, c->pos, ps, pe, 0, 0, 0);
-        an_begin_cjs_export_value(c, starts_export);
+        uint32_t ridx = an_push_rec(c->buf, TMT_AN_REC_CJS_EXPORT, TMT_AN_FLAG_EXPORTS_PROP,
+                                    start, c->pos, ps, pe, 0, 0, 0);
+        an_record_cjs_cand(c, ridx, is_module ? AN_SHADOW_MODULE : AN_SHADOW_EXPORTS);
+        an_begin_cjs_export_value(c, starts_export, start);
         c->prev_tok = PREV_OTHER;
         return;
       }
@@ -3119,7 +3305,8 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
     /* `exports = module.exports = value`: the local alias is set, nothing else happens. */
     c->pos++;
     c->has_cjs = true;
-    an_begin_cjs_export_value(c, true);
+    an_record_cjs_cand(c, TMT_AN_NONE, AN_SHADOW_EXPORTS);
+    an_begin_cjs_export_value(c, true, start);
     c->prev_tok = PREV_OTHER;
     return;
   }
@@ -3139,7 +3326,8 @@ static void an_try_parse_cjs_export(an_ctx_t *c, uint32_t start, bool is_module)
             (c->pos + 1U >= c->len || c->src[c->pos + 1U] != '=')) {
           c->pos++;
           c->has_cjs = true;
-          an_begin_cjs_export_value(c, true);
+          an_record_cjs_cand(c, TMT_AN_NONE, is_module ? AN_SHADOW_MODULE : AN_SHADOW_EXPORTS);
+          an_begin_cjs_export_value(c, true, start);
           c->prev_tok = PREV_OTHER;
           return;
         }
@@ -3519,7 +3707,2686 @@ static void an_skip_jsx_child_text(an_ctx_t *ctx) {
 }
 
 /* -------------------------------------------------------------------------
- * Main single-pass module analyzer
+ * Canonical Escape Decoding, Lexical Scopes & Arena AST Parser / Evaluator
+ * ------------------------------------------------------------------------- */
+
+static inline uint32_t an_utf8_encode_cp(uint32_t cp, uint8_t *dst) {
+  if (cp <= 0x7FU) {
+    dst[0] = (uint8_t)cp;
+    return 1U;
+  }
+  if (cp <= 0x7FFU) {
+    dst[0] = (uint8_t)(0xC0U | (cp >> 6));
+    dst[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 2U;
+  }
+  if (cp <= 0xFFFFU) {
+    dst[0] = (uint8_t)(0xE0U | (cp >> 12));
+    dst[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+    dst[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 3U;
+  }
+  if (cp <= 0x10FFFFU) {
+    dst[0] = (uint8_t)(0xF0U | (cp >> 18));
+    dst[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+    dst[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+    dst[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 4U;
+  }
+  dst[0] = '?';
+  return 1U;
+}
+
+static an_str_t an_decode_ident_utf8(an_ctx_t *c, uint32_t s, uint32_t e) {
+  an_str_t out = { c->src + s, (e > s) ? (e - s) : 0U, false };
+  if (out.len == 0U || memchr(c->src + s, '\\', out.len) == NULL) return out;
+  /* Decoded UTF-8 is never longer than raw escaped ASCII (`\uXXXX` is 6B -> max 3B, `\u{10FFFF}` is 10B -> 4B). */
+  uint8_t *buf = (uint8_t *)an_arena_alloc(&c->arena, (size_t)out.len + 4U, 1U);
+  if (!buf) {
+    c->buf->oom = true;
+    return out;
+  }
+  uint32_t w = 0;
+  uint32_t p = s;
+  while (p < e) {
+    uint32_t esc = an_ident_escape_len(c->src, p, e);
+    if (esc > 0U) {
+      uint32_t cp = 0;
+      if (c->src[p + 2U] == '{') {
+        for (uint32_t k = p + 3U; k + 1U < p + esc; k++) {
+          cp = (cp << 4) | an_hex_digit(c->src[k]);
+        }
+      } else {
+        for (uint32_t k = p + 2U; k < p + 6U; k++) {
+          cp = (cp << 4) | an_hex_digit(c->src[k]);
+        }
+        /* Combine surrogate pair `\uD800..\uDBFF` + `\uDC00..\uDFFF` */
+        if (cp >= 0xD800U && cp <= 0xDBFFU && an_ident_escape_len(c->src, p + 6U, e) == 6U &&
+            c->src[p + 8U] != '{') {
+          uint32_t lo = 0;
+          for (uint32_t k = p + 8U; k < p + 12U; k++) lo = (lo << 4) | an_hex_digit(c->src[k]);
+          if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+            cp = 0x10000U + (((cp - 0xD800U) << 10) | (lo - 0xDC00U));
+            esc = 12U;
+          }
+        }
+      }
+      w += an_utf8_encode_cp(cp, buf + w);
+      p += esc;
+    } else {
+      buf[w++] = c->src[p++];
+    }
+  }
+  out.ptr = buf;
+  out.len = w;
+  out.escaped = true;
+  return out;
+}
+
+static an_str_t an_decode_str_utf8(an_ctx_t *c, uint32_t s, uint32_t e) {
+  an_str_t out = { c->src + s, (e > s) ? (e - s) : 0U, false };
+  if (out.len == 0U || memchr(c->src + s, '\\', out.len) == NULL) return out;
+  /* An `\xFF` escape (4B) decodes to 2B UTF-8, so `out.len + 4U` is always sufficient. */
+  uint8_t *buf = (uint8_t *)an_arena_alloc(&c->arena, (size_t)out.len + 4U, 1U);
+  if (!buf) {
+    c->buf->oom = true;
+    return out;
+  }
+  uint32_t w = 0;
+  uint32_t p = s;
+  while (p < e) {
+    if (c->src[p] != '\\' || p + 1U >= e) {
+      buf[w++] = c->src[p++];
+      continue;
+    }
+    p++;
+    uint8_t nx = c->src[p++];
+    if (nx == 'n') buf[w++] = '\n';
+    else if (nx == 'r') buf[w++] = '\r';
+    else if (nx == 't') buf[w++] = '\t';
+    else if (nx == 'b') buf[w++] = '\b';
+    else if (nx == 'f') buf[w++] = '\f';
+    else if (nx == 'v') buf[w++] = '\v';
+    else if (nx == '0') buf[w++] = '\0';
+    else if (nx == '\n') { /* line continuation */ }
+    else if (nx == '\r') {
+      if (p < e && c->src[p] == '\n') p++;
+    } else if (nx == 0xE2U && p + 1U < e && c->src[p] == 0x80U &&
+               (c->src[p + 1U] == 0xA8U || c->src[p + 1U] == 0xA9U)) {
+      p += 2U; /* LS / PS line continuation */
+    } else if (nx == 'x' && p + 2U <= e && an_hex_digit(c->src[p]) < 16U && an_hex_digit(c->src[p + 1U]) < 16U) {
+      uint32_t cp = (an_hex_digit(c->src[p]) << 4) | an_hex_digit(c->src[p + 1U]);
+      w += an_utf8_encode_cp(cp, buf + w);
+      p += 2U;
+    } else if (nx == 'u') {
+      if (p < e && c->src[p] == '{') {
+        uint32_t q = p + 1U, cp = 0, digits = 0;
+        while (q < e && an_hex_digit(c->src[q]) < 16U && cp <= 0x10FFFFU) {
+          cp = (cp << 4) | an_hex_digit(c->src[q++]);
+          digits++;
+        }
+        if (digits > 0U && cp <= 0x10FFFFU && q < e && c->src[q] == '}') {
+          w += an_utf8_encode_cp(cp, buf + w);
+          p = q + 1U;
+          continue;
+        }
+        buf[w++] = 'u';
+      } else if (p + 4U <= e && an_hex_digit(c->src[p]) < 16U && an_hex_digit(c->src[p + 1U]) < 16U &&
+                 an_hex_digit(c->src[p + 2U]) < 16U && an_hex_digit(c->src[p + 3U]) < 16U) {
+        uint32_t cp = (an_hex_digit(c->src[p]) << 12) | (an_hex_digit(c->src[p + 1U]) << 8) |
+                      (an_hex_digit(c->src[p + 2U]) << 4) | an_hex_digit(c->src[p + 3U]);
+        p += 4U;
+        if (cp >= 0xD800U && cp <= 0xDBFFU && p + 6U <= e && c->src[p] == '\\' && c->src[p + 1U] == 'u' &&
+            an_hex_digit(c->src[p + 2U]) < 16U && an_hex_digit(c->src[p + 3U]) < 16U &&
+            an_hex_digit(c->src[p + 4U]) < 16U && an_hex_digit(c->src[p + 5U]) < 16U) {
+          uint32_t lo = (an_hex_digit(c->src[p + 2U]) << 12) | (an_hex_digit(c->src[p + 3U]) << 8) |
+                        (an_hex_digit(c->src[p + 4U]) << 4) | an_hex_digit(c->src[p + 5U]);
+          if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+            cp = 0x10000U + (((cp - 0xD800U) << 10) | (lo - 0xDC00U));
+            p += 6U;
+          }
+        }
+        w += an_utf8_encode_cp(cp, buf + w);
+      } else {
+        buf[w++] = 'u';
+      }
+    } else {
+      buf[w++] = nx;
+    }
+  }
+  out.ptr = buf;
+  out.len = w;
+  out.escaped = true;
+  return out;
+}
+
+static inline uint8_t an_cjs_bit_for_str(an_str_t s) {
+  if (s.len == 7U && memcmp(s.ptr, "require", 7U) == 0) return AN_SHADOW_REQUIRE;
+  if (s.len == 6U && memcmp(s.ptr, "module", 6U) == 0) return AN_SHADOW_MODULE;
+  if (s.len == 7U && memcmp(s.ptr, "exports", 7U) == 0) return AN_SHADOW_EXPORTS;
+  return 0U;
+}
+
+static inline bool an_is_hook_key(an_str_t s) {
+  return (s.len == 7U && memcmp(s.ptr, "valueOf", 7U) == 0) ||
+         (s.len == 8U && memcmp(s.ptr, "toString", 8U) == 0);
+}
+
+static an_scope_t *an_scope_push(an_ctx_t *c, bool is_fn_body, bool is_arrow_expr, uint8_t extra_shadow) {
+  an_scope_t *sc = (an_scope_t *)an_arena_alloc(&c->arena, sizeof(an_scope_t), _Alignof(an_scope_t));
+  if (!sc) {
+    c->buf->oom = true;
+    return c->cur_scope;
+  }
+  an_scope_t *parent = c->cur_scope;
+  sc->parent = parent;
+  sc->fn_scope = (is_fn_body || !parent) ? sc : parent->fn_scope;
+  sc->syms = NULL;
+  sc->brace_depth = c->brace_depth;
+  sc->paren_depth = c->paren_depth;
+  sc->bracket_depth = c->bracket_depth;
+  sc->shadow_cjs = (parent ? parent->shadow_cjs : 0U) | extra_shadow;
+  sc->hoisted_cjs = 0U;
+  sc->is_arrow_expr = is_arrow_expr;
+  sc->arrow_end_pos = UINT32_MAX;
+  c->cur_scope = sc;
+  return sc;
+}
+
+static inline void an_scope_pop_expired(an_ctx_t *c) {
+  while (c->cur_scope && c->cur_scope->parent) {
+    an_scope_t *sc = c->cur_scope;
+    if (sc->is_arrow_expr) {
+      if (c->pos >= sc->arrow_end_pos || c->brace_depth < sc->brace_depth ||
+          c->paren_depth < sc->paren_depth || c->bracket_depth < sc->bracket_depth) {
+        c->cur_scope = sc->parent;
+        continue;
+      }
+      break;
+    }
+    if (c->brace_depth < sc->brace_depth) {
+      c->cur_scope = sc->parent;
+      continue;
+    }
+    break;
+  }
+}
+
+static void an_scope_bind_str(an_ctx_t *c, an_scope_t *sc, an_str_t name, bool is_var_or_fn, uint8_t shape) {
+  if (!sc || name.len == 0U) return;
+  uint8_t bit = an_cjs_bit_for_str(name);
+  if (bit != 0U) {
+    sc->shadow_cjs |= bit;
+    if (is_var_or_fn && sc->fn_scope) {
+      sc->fn_scope->shadow_cjs |= bit;
+      sc->fn_scope->hoisted_cjs |= bit;
+    }
+    /* Propagate shadow_cjs down to active child scopes if binding into an ancestor scope */
+    for (an_scope_t *p = c->cur_scope; p && p != sc; p = p->parent) {
+      if (!is_var_or_fn || p->fn_scope == sc->fn_scope || sc == c->root_scope) {
+        p->shadow_cjs |= bit;
+      }
+    }
+  }
+  if (sc == c->root_scope) {
+    for (an_sym_t *it = sc->syms; it; it = it->next) {
+      if (it->name_len == name.len && memcmp(it->name, name.ptr, name.len) == 0) {
+        it->shape |= shape;
+        return;
+      }
+    }
+    an_sym_t *sym = (an_sym_t *)an_arena_alloc(&c->arena, sizeof(an_sym_t), _Alignof(an_sym_t));
+    if (!sym) {
+      c->buf->oom = true;
+      return;
+    }
+    sym->next = sc->syms;
+    sym->name = name.ptr;
+    sym->name_len = name.len;
+    sym->shape = shape;
+    sc->syms = sym;
+  }
+}
+
+static void an_scope_bind_raw(an_ctx_t *c, an_scope_t *sc, uint32_t s, uint32_t e, bool is_var_or_fn, uint8_t shape) {
+  if (!sc || e <= s || e > c->len) return;
+  an_str_t name = an_decode_ident_utf8(c, s, e);
+  an_scope_bind_str(c, sc, name, is_var_or_fn, shape);
+}
+
+static uint8_t an_scope_lookup_root_shape(const an_ctx_t *c, an_str_t name) {
+  if (!c->root_scope || name.len == 0U) return AN_SH_IDENT;
+  for (const an_sym_t *it = c->root_scope->syms; it; it = it->next) {
+    if (it->name_len == name.len && memcmp(it->name, name.ptr, name.len) == 0) {
+      return it->shape;
+    }
+  }
+  return AN_SH_IDENT;
+}
+
+static bool an_cjs_is_shadowed(an_ctx_t *c, uint8_t bit) {
+  an_scope_pop_expired(c);
+  if (c->param_list_paren_depth > 0U && c->paren_depth >= c->param_list_paren_depth &&
+      (c->param_list_shadow & bit) != 0U) {
+    return true;
+  }
+  for (const an_scope_t *sc = c->cur_scope; sc; sc = sc->parent) {
+    if ((sc->shadow_cjs & bit) != 0U || (sc->hoisted_cjs & bit) != 0U) return true;
+  }
+  return false;
+}
+
+static void an_record_cjs_cand(an_ctx_t *c, uint32_t rec_idx, uint8_t bit) {
+  if (!c->cur_scope) return;
+  an_cjs_cand_t *cand = (an_cjs_cand_t *)an_arena_alloc(&c->arena, sizeof(an_cjs_cand_t), _Alignof(an_cjs_cand_t));
+  if (!cand) {
+    c->buf->oom = true;
+    return;
+  }
+  cand->next = c->cjs_cands;
+  cand->fn_scope = c->cur_scope->fn_scope ? c->cur_scope->fn_scope : c->root_scope;
+  cand->rec_idx = rec_idx;
+  cand->cjs_bit = bit;
+  c->cjs_cands = cand;
+}
+
+static void an_finalize_cjs_records(an_ctx_t *c) {
+  if (!c->cjs_cands) return;
+  bool any_removed = false;
+  bool any_unrecorded_kept = false;
+  for (an_cjs_cand_t *it = c->cjs_cands; it; it = it->next) {
+    bool drop = false;
+    for (const an_scope_t *sc = it->fn_scope; sc; sc = sc->parent) {
+      if ((sc->hoisted_cjs & it->cjs_bit) != 0U) {
+        drop = true;
+        break;
+      }
+    }
+    if (drop) {
+      if (it->rec_idx != TMT_AN_NONE && it->rec_idx < c->buf->count) {
+        c->buf->data[(size_t)it->rec_idx * TMT_AN_RECORD_WORDS] = 0U; /* mark tombstoned */
+        any_removed = true;
+      }
+    } else if (it->rec_idx == TMT_AN_NONE) {
+      any_unrecorded_kept = true;
+    }
+  }
+  if (any_removed) {
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < c->buf->count; i++) {
+      uint32_t *slot = c->buf->data + ((size_t)i * TMT_AN_RECORD_WORDS);
+      if ((slot[0] & 0xFFU) == 0U) continue;
+      if (dst != i) {
+        memcpy(c->buf->data + ((size_t)dst * TMT_AN_RECORD_WORDS), slot, TMT_AN_RECORD_WORDS * sizeof(uint32_t));
+      }
+      dst++;
+    }
+    c->buf->count = dst;
+  }
+  bool any_cjs_rec = c->has_explicit_cjs || any_unrecorded_kept;
+  for (uint32_t i = 0; i < c->buf->count && !any_cjs_rec; i++) {
+    uint32_t kind = c->buf->data[(size_t)i * TMT_AN_RECORD_WORDS] & 0xFFU;
+    if (kind == TMT_AN_REC_REQUIRE || kind == TMT_AN_REC_CJS_EXPORT) any_cjs_rec = true;
+  }
+  c->has_cjs = any_cjs_rec;
+}
+
+/* Scan binding pattern inside `[start, end)` for CJS shadow names (`require`, `module`, `exports`). */
+static void an_collect_pattern_cjs_shadow_span(an_ctx_t *c, uint32_t start, uint32_t end,
+                                               bool in_obj, uint8_t *out_shadow, uint32_t depth) {
+  if (depth > AN_AST_MAX_DEPTH) return;
+  uint32_t save = c->pos;
+  c->pos = start;
+  bool expect_bind = true;
+  while (c->pos < end && !c->buf->oom) {
+    uint32_t iter_start = c->pos;
+    an_skip_ws_and_comments(c);
+    if (c->pos >= end) break;
+    uint8_t b = c->src[c->pos];
+    if (b == ',') {
+      expect_bind = true;
+      c->pos++;
+      continue;
+    }
+    if (b == '.' && c->pos + 2U < end && c->src[c->pos + 1U] == '.' && c->src[c->pos + 2U] == '.') {
+      expect_bind = true;
+      c->pos += 3U;
+      continue;
+    }
+    if (expect_bind) {
+      if (b == '{') {
+        uint32_t open_p = c->pos;
+        an_skip_balanced(c, '{', '}');
+        uint32_t close_p = c->pos <= end ? c->pos : end;
+        if (close_p > open_p + 1U) {
+          an_collect_pattern_cjs_shadow_span(c, open_p + 1U, close_p - 1U, true, out_shadow, depth + 1U);
+        }
+        c->pos = close_p;
+        expect_bind = false;
+        continue;
+      }
+      if (b == '[') {
+        uint32_t open_p = c->pos;
+        an_skip_balanced(c, '[', ']');
+        uint32_t close_p = c->pos <= end ? c->pos : end;
+        if (close_p > open_p + 1U) {
+          an_collect_pattern_cjs_shadow_span(c, open_p + 1U, close_p - 1U, false, out_shadow, depth + 1U);
+        }
+        c->pos = close_p;
+        expect_bind = false;
+        continue;
+      }
+      if (in_obj && (b == '\'' || b == '"')) {
+        an_scan_string(c, NULL, NULL);
+        an_skip_ws_and_comments(c);
+        if (c->pos < end && c->src[c->pos] == ':') {
+          c->pos++;
+          expect_bind = true;
+        } else {
+          expect_bind = false;
+        }
+        continue;
+      }
+      if (an_at_id_start(c->src, c->pos, end)) {
+        uint32_t is = 0, ie = 0;
+        an_scan_ident(c, &is, &ie);
+        an_str_t id = an_decode_ident_utf8(c, is, ie);
+        if (!id.escaped &&
+            ((id.len == 6U && memcmp(id.ptr, "public", 6U) == 0) ||
+             (id.len == 7U && memcmp(id.ptr, "private", 7U) == 0) ||
+             (id.len == 9U && memcmp(id.ptr, "protected", 9U) == 0) ||
+             (id.len == 8U && memcmp(id.ptr, "readonly", 8U) == 0) ||
+             (id.len == 8U && memcmp(id.ptr, "override", 8U) == 0))) {
+          continue;
+        }
+        an_skip_ws_and_comments(c);
+        if (in_obj && c->pos < end && c->src[c->pos] == ':') {
+          c->pos++;
+          expect_bind = true;
+          continue;
+        }
+        if (!(id.len == 4U && memcmp(id.ptr, "this", 4U) == 0)) {
+          *out_shadow |= an_cjs_bit_for_str(id);
+        }
+        expect_bind = false;
+        continue;
+      }
+    }
+    /* Skip `: Type` or `= DefaultExpr` up to `,` at top level of this span */
+    if (b == '(') an_skip_balanced(c, '(', ')');
+    else if (b == '[') an_skip_balanced(c, '[', ']');
+    else if (b == '{') an_skip_balanced(c, '{', '}');
+    else if (b == '\'' || b == '"') an_scan_string(c, NULL, NULL);
+    else if (b == '`') {
+      uint32_t st = c->tmpl_depth, sb = c->brace_depth;
+      c->pos++;
+      while (an_scan_template_chunk(c, NULL)) {
+        while (c->pos < end && c->src[c->pos] != '}') c->pos++;
+        if (c->pos < end) c->pos++;
+      }
+      c->tmpl_depth = st;
+      c->brace_depth = sb;
+    } else if (b == '<') {
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(c, c->pos, false, &m, &hi, &hc, &ju);
+      if (te > c->pos && te <= end) c->pos = te;
+      else c->pos++;
+    } else {
+      c->pos++;
+    }
+    if (c->pos == iter_start) c->pos++;
+  }
+  c->pos = save;
+}
+
+static uint32_t an_compute_arrow_expr_end(an_ctx_t *c, uint32_t body_start);
+
+static void an_collect_paren_cjs_shadow(an_ctx_t *c, uint32_t open_paren, uint32_t close_paren, uint8_t *out_shadow) {
+  *out_shadow = 0U;
+  if (close_paren <= open_paren + 1U) return;
+  if (!c->has_u_escape && close_paren - open_paren < 7U) return; /* shorter than `(module)` */
+  an_collect_pattern_cjs_shadow_span(c, open_paren + 1U, close_paren - 1U, false, out_shadow, 0U);
+}
+
+/* Check whether an identifier `id_s..id_e` (whose canonical name is `require`, `module`, or `exports`)
+ * stands in a declaration position (`const`/`let`/`var`/`function`/`class`, single arrow param, or destructuring).
+ * Returns true and binds it into `cur_scope` when it is a non-`declare` runtime declaration. */
+static bool an_check_local_cjs_decl(an_ctx_t *c, uint32_t id_s, uint32_t id_e) {
+  an_str_t name = an_decode_ident_utf8(c, id_s, id_e);
+  uint8_t bit = an_cjs_bit_for_str(name);
+  if (bit == 0U) return false;
+
+  /* Quick forward check: single-ident arrow `require => ...` or object key `{ require: value }`. */
+  uint32_t save = c->pos;
+  c->pos = id_e;
+  bool nl_after = an_skip_ws_check_nl(c);
+  uint32_t after_p = c->pos;
+  uint8_t after_b = after_p < c->len ? c->src[after_p] : 0U;
+  c->pos = save;
+
+  if (!nl_after && after_b == '=' && after_p + 1U < c->len && c->src[after_p + 1U] == '>') {
+    uint32_t sp = c->pos;
+    c->pos = after_p + 2U;
+    an_skip_ws_and_comments(c);
+    uint32_t body_p = c->pos;
+    c->pos = sp;
+    if (body_p < c->len && c->src[body_p] == '{') {
+      c->next_fn_body_brace = body_p;
+      c->next_fn_body_shadow = bit;
+    } else if (body_p < c->len) {
+      uint32_t end_p = an_compute_arrow_expr_end(c, body_p);
+      an_scope_t *sc = an_scope_push(c, true, true, bit);
+      if (sc) sc->arrow_end_pos = end_p;
+    }
+    return true;
+  }
+
+  uint32_t k = an_skip_ws_and_comments_back(c->src, id_s);
+  if (k == 0U) return false;
+
+  /* Direct `function [*] require(...)` or `class require` or `const/let/var require` */
+  uint32_t kw_end = k;
+  if (kw_end > 0U && c->src[kw_end - 1U] == '*') {
+    kw_end = an_skip_ws_and_comments_back(c->src, kw_end - 1U);
+  }
+  if (an_word_before(c, kw_end, "function", 8U)) {
+    uint32_t before_fn = an_skip_ws_and_comments_back(c->src, kw_end - 8U);
+    if (an_word_before(c, before_fn, "async", 5U)) {
+      before_fn = an_skip_ws_and_comments_back(c->src, before_fn - 5U);
+    }
+    if (an_word_before(c, before_fn, "declare", 7U)) return true; /* ambient: not CJS call, no runtime shadow */
+    /* Bodyless TS overload `function require(id: string): any;` has `;` after return type; check `{` vs `;` */
+    uint32_t sp = c->pos;
+    c->pos = id_e;
+    an_skip_ws_and_comments(c);
+    if (c->pos < c->len && c->src[c->pos] == '<') {
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(c, c->pos, false, &m, &hi, &hc, &ju);
+      if (te > c->pos) { c->pos = te; an_skip_ws_and_comments(c); }
+    }
+    if (c->pos < c->len && c->src[c->pos] == '(') {
+      an_skip_balanced(c, '(', ')');
+      an_skip_ws_and_comments(c);
+      if (c->pos < c->len && c->src[c->pos] == ':') {
+        while (c->pos < c->len && c->src[c->pos] != '{' && c->src[c->pos] != ';' &&
+               c->src[c->pos] != '\n' && c->src[c->pos] != '\r') {
+          if (c->src[c->pos] == '(') an_skip_balanced(c, '(', ')');
+          else if (c->src[c->pos] == '{') break;
+          else c->pos++;
+        }
+      }
+    }
+    bool has_body = c->pos < c->len && c->src[c->pos] == '{';
+    c->pos = sp;
+    if (has_body) {
+      /* Named function expression (`= function require() {}`) scopes `require` only to its own body! */
+      bool is_decl = (before_fn == 0U) || c->src[before_fn - 1U] == ';' || c->src[before_fn - 1U] == '{' ||
+                     c->src[before_fn - 1U] == '}' || an_word_before(c, before_fn, "export", 6U) ||
+                     an_word_before(c, before_fn, "default", 7U);
+      if (!is_decl) {
+        uint32_t gap_s = before_fn;
+        while (gap_s < kw_end && (c->src[gap_s] != '\n' && c->src[gap_s] != '\r')) gap_s++;
+        /* Check if preceded by newline after statement end */
+        if (an_span_has_line_break(c->src, before_fn, kw_end - 8U) &&
+            c->src[before_fn - 1U] != '=' && c->src[before_fn - 1U] != '(' && c->src[before_fn - 1U] != ',' &&
+            c->src[before_fn - 1U] != ':' && c->src[before_fn - 1U] != '?') {
+          is_decl = true;
+        }
+      }
+      if (is_decl) an_scope_bind_str(c, c->cur_scope, name, true, AN_SH_FN);
+      else c->pending_scope_shadow |= bit;
+    }
+    return true;
+  }
+  if (an_word_before(c, k, "class", 5U)) {
+    uint32_t before_cls = an_skip_ws_and_comments_back(c->src, k - 5U);
+    if (an_word_before(c, before_cls, "abstract", 8U)) {
+      before_cls = an_skip_ws_and_comments_back(c->src, before_cls - 8U);
+    }
+    if (!an_word_before(c, before_cls, "declare", 7U)) {
+      bool is_decl = (before_cls == 0U) || c->src[before_cls - 1U] == ';' || c->src[before_cls - 1U] == '{' ||
+                     c->src[before_cls - 1U] == '}' || an_word_before(c, before_cls, "export", 6U) ||
+                     an_word_before(c, before_cls, "default", 7U);
+      if (is_decl) an_scope_bind_str(c, c->cur_scope, name, false, AN_SH_CLASS);
+      else c->pending_scope_shadow |= bit;
+    }
+    return true;
+  }
+  if (an_word_before(c, k, "const", 5U) || an_word_before(c, k, "let", 3U) || an_word_before(c, k, "var", 3U)) {
+    bool is_var = an_word_before(c, k, "var", 3U);
+    uint32_t kw_len = an_word_before(c, k, "const", 5U) ? 5U : 3U;
+    uint32_t before_kw = an_skip_ws_and_comments_back(c->src, k - kw_len);
+    if (!an_word_before(c, before_kw, "declare", 7U)) {
+      an_scope_bind_str(c, c->cur_scope, name, is_var, AN_SH_IDENT);
+    }
+    return true;
+  }
+
+  /* Multi-declarator `const a = 1, require = 2` or destructuring `const { x: [require] } = obj`:
+   * Walk backward up to 4096 bytes to the nearest enclosing statement boundary (`;`, `{` of a block, or BOF). */
+  uint8_t prev_ch = c->src[k - 1U];
+  if (prev_ch == ',' || prev_ch == '{' || prev_ch == '[' || prev_ch == ':' || prev_ch == '.') {
+    if ((prev_ch == '{' || prev_ch == ',') && after_b == ':') {
+      return false; /* `{ require: 1 }` is an object/pattern property key, not the bound target */
+    }
+    uint32_t scan = k;
+    uint32_t limit = scan > 4096U ? scan - 4096U : 0U;
+    int32_t b_bal = 0, p_bal = 0, k_bal = 0;
+    bool saw_top_eq = false;
+    while (scan > limit) {
+      scan = an_skip_ws_and_comments_back(c->src, scan);
+      if (scan <= limit) break;
+      uint8_t ch = c->src[scan - 1U];
+      if (ch == '}') { b_bal++; scan--; continue; }
+      if (ch == ')') { p_bal++; scan--; continue; }
+      if (ch == ']') { k_bal++; scan--; continue; }
+      if (ch == '{') {
+        if (b_bal > 0) { b_bal--; scan--; continue; }
+        /* Unmatched `{`: could be destructuring pattern `{ require }` or block `{`! */
+        uint32_t before_brace = an_skip_ws_and_comments_back(c->src, scan - 1U);
+        if (before_brace > 0U && (c->src[before_brace - 1U] == ':' || c->src[before_brace - 1U] == ',' ||
+                                  c->src[before_brace - 1U] == '[' ||
+                                  an_word_before(c, before_brace, "const", 5U) ||
+                                  an_word_before(c, before_brace, "let", 3U) ||
+                                  an_word_before(c, before_brace, "var", 3U))) {
+          scan--;
+          continue;
+        }
+        break;
+      }
+      if (ch == '[') {
+        if (k_bal > 0) { k_bal--; scan--; continue; }
+        scan--;
+        continue;
+      }
+      if (ch == '(') {
+        if (p_bal > 0) { p_bal--; scan--; continue; }
+        /* Could be `for (const ...` or `catch (require)` */
+        uint32_t before_p = an_skip_ws_and_comments_back(c->src, scan - 1U);
+        if (an_word_before(c, before_p, "catch", 5U)) {
+          c->pending_scope_shadow |= bit;
+          return true;
+        }
+        break;
+      }
+      if (b_bal == 0 && p_bal == 0 && k_bal == 0) {
+        if (ch == ';') break;
+        if (ch == '=' && !(scan >= 2U && (c->src[scan - 2U] == '=' || c->src[scan - 2U] == '!' ||
+                                          c->src[scan - 2U] == '<' || c->src[scan - 2U] == '>'))) {
+          saw_top_eq = true;
+        }
+        if (ch == ',') saw_top_eq = false; /* earlier declarator's `= init,` ended before `,`! */
+        if (!saw_top_eq && (an_word_before(c, scan, "const", 5U) ||
+                            an_word_before(c, scan, "let", 3U) ||
+                            an_word_before(c, scan, "var", 3U))) {
+          bool is_var = an_word_before(c, scan, "var", 3U);
+          uint32_t kw_len = an_word_before(c, scan, "const", 5U) ? 5U : 3U;
+          uint32_t before_kw = an_skip_ws_and_comments_back(c->src, scan - kw_len);
+          if (!an_word_before(c, before_kw, "declare", 7U)) {
+            if (before_kw > 0U && c->src[before_kw - 1U] == '(' &&
+                an_word_before(c, an_skip_ws_and_comments_back(c->src, before_kw - 1U), "for", 3U)) {
+              if (is_var) an_scope_bind_str(c, c->cur_scope, name, true, AN_SH_IDENT);
+              else c->pending_scope_shadow |= bit;
+            } else {
+              an_scope_bind_str(c, c->cur_scope, name, is_var, AN_SH_IDENT);
+            }
+          }
+          return true;
+        }
+      }
+      scan--;
+    }
+  }
+  return false;
+}
+
+/* ---- Arena AST Node Allocation & Recursive-Descent / Pratt / TS-Type Parser ---- */
+
+typedef struct {
+  an_ctx_t *ctx;
+  const uint8_t *src;
+  uint32_t pos;
+  uint32_t end;
+  uint32_t open_ternaries;
+  an_str_t enum_self_name;
+  bool in_cjs_value;
+} an_ast_p_t;
+
+enum {
+  AN_PREC_NONE = 0,
+  AN_PREC_COMMA = 1,
+  AN_PREC_ASSIGN = 2,
+  AN_PREC_COND = 3,
+  AN_PREC_COAL = 4,
+  AN_PREC_OR = 5,
+  AN_PREC_AND = 6,
+  AN_PREC_BIT_OR = 7,
+  AN_PREC_BIT_XOR = 8,
+  AN_PREC_BIT_AND = 9,
+  AN_PREC_EQ = 10,
+  AN_PREC_REL = 11,
+  AN_PREC_SHIFT = 12,
+  AN_PREC_ADD = 13,
+  AN_PREC_MUL = 14,
+  AN_PREC_EXP = 15,
+  AN_PREC_UNARY = 16,
+  AN_PREC_POSTFIX = 17,
+};
+
+static inline uint8_t an_eff_max(uint8_t a, uint8_t b) {
+  return a >= b ? a : b;
+}
+
+static an_ast_node_t *an_ast_new(an_ctx_t *c, uint8_t kind, uint32_t start, uint32_t end,
+                                 uint8_t eff, uint8_t shape) {
+  an_ast_node_t *nd = (an_ast_node_t *)an_arena_alloc(&c->arena, sizeof(an_ast_node_t), _Alignof(an_ast_node_t));
+  if (!nd) {
+    c->buf->oom = true;
+    return NULL;
+  }
+  nd->next_sibling = NULL;
+  nd->first_child = NULL;
+  nd->start = start;
+  nd->end = end;
+  nd->kind = kind;
+  nd->eff = eff;
+  nd->shape = shape;
+  nd->op = 0;
+  return nd;
+}
+
+static inline void an_ast_add_child(an_ast_node_t *parent, an_ast_node_t *child) {
+  if (!parent || !child) return;
+  if (!parent->first_child) {
+    parent->first_child = child;
+  } else {
+    an_ast_node_t *cur = parent->first_child;
+    while (cur->next_sibling) cur = cur->next_sibling;
+    cur->next_sibling = child;
+  }
+}
+
+static inline void an_ast_add_top(an_ctx_t *c, an_ast_node_t *node) {
+  if (!c->program_ast || !node) return;
+  if (!c->program_last_child) {
+    c->program_ast->first_child = node;
+    c->program_last_child = node;
+  } else {
+    c->program_last_child->next_sibling = node;
+    c->program_last_child = node;
+  }
+}
+
+static bool an_ast_skip_ws(an_ast_p_t *P) {
+  bool nl = false;
+  while (P->pos < P->end) {
+    uint8_t b = P->src[P->pos];
+    if (b == '\n' || b == '\r') { nl = true; P->pos++; continue; }
+    if (an_is_ws(b)) { P->pos++; continue; }
+    if (b == '/' && P->pos + 1U < P->end) {
+      uint8_t n = P->src[P->pos + 1U];
+      if (n == '/') {
+        P->pos += 2U;
+        while (P->pos < P->end && P->src[P->pos] != '\n' && P->src[P->pos] != '\r') {
+          if (P->src[P->pos] == 0xE2U && P->pos + 2U < P->end && P->src[P->pos + 1U] == 0x80U &&
+              (P->src[P->pos + 2U] == 0xA8U || P->src[P->pos + 2U] == 0xA9U)) {
+            P->pos += 3U;
+            break;
+          }
+          P->pos++;
+        }
+        nl = true;
+        continue;
+      }
+      if (n == '*') {
+        uint32_t cs = P->pos + 2U;
+        P->pos += 2U;
+        while (P->pos + 1U < P->end && !(P->src[P->pos] == '*' && P->src[P->pos + 1U] == '/')) P->pos++;
+        P->pos = (P->pos + 1U < P->end) ? (P->pos + 2U) : P->end;
+        if (!nl && an_span_has_line_break(P->src, cs, P->pos)) nl = true;
+        continue;
+      }
+    }
+    if (b >= 0x80U) {
+      uint32_t wl = an_utf8_ws_len(P->src, P->pos, P->end);
+      if (wl > 0U) {
+        if (wl == 3U && b == 0xE2U && (P->src[P->pos + 2U] == 0xA8U || P->src[P->pos + 2U] == 0xA9U)) nl = true;
+        P->pos += wl;
+        continue;
+      }
+    }
+    break;
+  }
+  return nl;
+}
+
+static bool an_ast_scan_ident(an_ast_p_t *P, uint32_t *out_s, uint32_t *out_e) {
+  if (P->pos >= P->end || !an_at_id_start(P->src, P->pos, P->end)) return false;
+  uint32_t s = P->pos;
+  P->pos = an_skip_id_parts(P->src, P->pos, P->end, P->end);
+  if (out_s) *out_s = s;
+  if (out_e) *out_e = P->pos;
+  return P->pos > s;
+}
+
+static inline bool an_ast_kw_at(const an_ast_p_t *P, uint32_t pos, const char *kw, uint32_t kw_len) {
+  if (pos > P->end || kw_len > P->end - pos) return false;
+  if (memcmp(P->src + pos, kw, kw_len) != 0) return false;
+  if (pos + kw_len < P->end && an_at_id_part(P->src, pos + kw_len, P->end)) return false;
+  return true;
+}
+
+static bool an_ast_scan_string(an_ast_p_t *P, uint32_t *out_s, uint32_t *out_e) {
+  if (P->pos >= P->end) return false;
+  uint8_t q = P->src[P->pos];
+  if (q != '\'' && q != '"') return false;
+  P->pos++;
+  uint32_t s = P->pos;
+  while (P->pos < P->end) {
+    uint8_t b = P->src[P->pos];
+    if (b == q) {
+      if (out_s) *out_s = s;
+      if (out_e) *out_e = P->pos;
+      P->pos++;
+      return true;
+    }
+    if (b == '\\') {
+      P->pos += (P->pos + 2U < P->end && P->src[P->pos + 1U] == '\r' && P->src[P->pos + 2U] == '\n') ? 3U : 2U;
+      if (P->pos > P->end) P->pos = P->end;
+      continue;
+    }
+    if (b == '\n' || b == '\r') {
+      if (out_s) *out_s = s;
+      if (out_e) *out_e = P->pos;
+      return false;
+    }
+    P->pos++;
+  }
+  if (out_s) *out_s = s;
+  if (out_e) *out_e = P->pos;
+  return false;
+}
+
+static void an_ast_skip_regex(an_ast_p_t *P) {
+  if (P->pos < P->end && P->src[P->pos] == '/') P->pos++;
+  bool in_cls = false;
+  while (P->pos < P->end) {
+    uint8_t b = P->src[P->pos++];
+    if (b == '\\') { if (P->pos < P->end) P->pos++; continue; }
+    if (b == '[') { in_cls = true; continue; }
+    if (b == ']') { in_cls = false; continue; }
+    if (b == '/' && !in_cls) {
+      while (P->pos < P->end && an_is_id_cont_at(P->src, P->pos, P->end)) P->pos++;
+      return;
+    }
+    if (b == '\n' || b == '\r') return;
+    if (b == 0xE2U && P->pos + 1U < P->end && P->src[P->pos] == 0x80U &&
+        (P->src[P->pos + 1U] == 0xA8U || P->src[P->pos + 1U] == 0xA9U)) {
+      P->pos--;
+      return;
+    }
+  }
+}
+
+/* Goal-aware balanced skip inside `[P->pos, P->end)` that respects strings, templates, comments, and regexes! */
+static bool an_ast_skip_balanced(an_ast_p_t *P, uint8_t open_ch, uint8_t close_ch) {
+  if (P->pos >= P->end || P->src[P->pos] != open_ch) return false;
+  P->pos++;
+  uint32_t depth = 1U;
+  bool can_regex = true;
+  while (P->pos < P->end && depth > 0U) {
+    bool nl = an_ast_skip_ws(P);
+    (void)nl;
+    if (P->pos >= P->end) break;
+    uint8_t b = P->src[P->pos];
+    if (b == open_ch) {
+      depth++;
+      P->pos++;
+      can_regex = true;
+    } else if (b == close_ch) {
+      depth--;
+      P->pos++;
+      can_regex = false;
+    } else if (b == '\'' || b == '"') {
+      an_ast_scan_string(P, NULL, NULL);
+      can_regex = false;
+    } else if (b == '`') {
+      P->pos++;
+      while (P->pos < P->end) {
+        uint8_t tb = P->src[P->pos];
+        if (tb == '\\') { P->pos += 2U; if (P->pos > P->end) P->pos = P->end; continue; }
+        if (tb == '`') { P->pos++; break; }
+        if (tb == '$' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '{') {
+          P->pos++; /* at '{' */
+          an_ast_skip_balanced(P, '{', '}');
+          continue;
+        }
+        P->pos++;
+      }
+      can_regex = false;
+    } else if (b == '/') {
+      if (can_regex) {
+        an_ast_skip_regex(P);
+        can_regex = false;
+      } else {
+        P->pos++;
+        can_regex = true;
+      }
+    } else if (b == '(') {
+      /* Track control headers `if (...) /re/` inside balanced `{ ... }` bodies! */
+      an_ast_skip_balanced(P, '(', ')');
+      can_regex = false;
+    } else if (b == '{') {
+      an_ast_skip_balanced(P, '{', '}');
+      can_regex = true;
+    } else if (b == '[') {
+      an_ast_skip_balanced(P, '[', ']');
+      can_regex = false;
+    } else if (an_at_id_start(P->src, P->pos, P->end)) {
+      uint32_t is = 0, ie = 0;
+      an_ast_scan_ident(P, &is, &ie);
+      uint32_t il = ie - is;
+      if ((il == 2U && memcmp(P->src + is, "if", 2U) == 0) ||
+          (il == 3U && memcmp(P->src + is, "for", 3U) == 0) ||
+          (il == 5U && memcmp(P->src + is, "while", 5U) == 0) ||
+          (il == 4U && memcmp(P->src + is, "with", 4U) == 0)) {
+        an_ast_skip_ws(P);
+        if (il == 3U && an_ast_kw_at(P, P->pos, "await", 5U)) {
+          P->pos += 5U;
+          an_ast_skip_ws(P);
+        }
+        if (P->pos < P->end && P->src[P->pos] == '(') {
+          an_ast_skip_balanced(P, '(', ')');
+          can_regex = true;
+          continue;
+        }
+      }
+      uint8_t cls = an_classify_ident(P->src + is, il);
+      can_regex = (cls == PREV_KEYWORD_DIV || cls == PREV_CTRL_KW);
+    } else if (b >= '0' && b <= '9') {
+      P->pos++;
+      while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+      can_regex = false;
+    } else if ((b == '+' || b == '-') && P->pos + 1U < P->end && P->src[P->pos + 1U] == b) {
+      P->pos += 2U;
+    } else {
+      can_regex = (b != ')' && b != ']');
+      P->pos++;
+    }
+  }
+  return depth == 0U;
+}
+
+static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t depth);
+static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth);
+
+/* Parse a TypeScript type expression into an `AN_ND_TYPE_EXPR` AST node.
+ * When `stop_before_arrow` is true (arrow return type `: RetType =>`), stops before the outer `=>`
+ * while still consuming nested function types `(x: A) => B`! */
+static an_ast_node_t *an_ast_parse_ts_type(an_ast_p_t *P, bool stop_before_arrow, uint32_t depth) {
+  uint32_t start = P->pos;
+  if (depth > AN_AST_MAX_DEPTH || P->ctx->buf->oom) {
+    P->pos = P->end;
+    return an_ast_new(P->ctx, AN_ND_TYPE_EXPR, start, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+  }
+  an_ast_skip_ws(P);
+  /* Leading union/intersection `| A` or `& A` */
+  while (P->pos < P->end && (P->src[P->pos] == '|' || P->src[P->pos] == '&')) {
+    P->pos++;
+    an_ast_skip_ws(P);
+  }
+
+  for (;;) {
+    uint32_t seg_guard = P->pos;
+    bool parenthesized_head = false;
+
+    /* Prefix type modifiers / operators */
+    for (;;) {
+      if (an_ast_kw_at(P, P->pos, "readonly", 8U)) { P->pos += 8U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "keyof", 5U)) { P->pos += 5U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "unique", 6U)) { P->pos += 6U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "typeof", 6U)) { P->pos += 6U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "infer", 5U)) { P->pos += 5U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "asserts", 7U)) { P->pos += 7U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "abstract", 8U)) { P->pos += 8U; an_ast_skip_ws(P); continue; }
+      if (an_ast_kw_at(P, P->pos, "new", 3U)) { P->pos += 3U; an_ast_skip_ws(P); parenthesized_head = true; continue; }
+      break;
+    }
+
+    if (P->pos >= P->end) break;
+    uint8_t b = P->src[P->pos];
+
+    /* Primary type */
+    if (b == '<') {
+      /* Generic function type `<T, U>(x: T) => U` */
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+      if (te > P->pos && te <= P->end) {
+        P->pos = te;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '(') {
+          an_ast_skip_balanced(P, '(', ')');
+          parenthesized_head = true;
+        }
+      } else {
+        break;
+      }
+    } else if (b == '(') {
+      an_ast_skip_balanced(P, '(', ')');
+      parenthesized_head = true;
+    } else if (b == '{') {
+      an_ast_skip_balanced(P, '{', '}');
+    } else if (b == '[') {
+      an_ast_skip_balanced(P, '[', ']');
+    } else if (b == '\'' || b == '"') {
+      an_ast_scan_string(P, NULL, NULL);
+    } else if (b == '`') {
+      /* Template literal type `` `/${string}` `` */
+      P->pos++;
+      while (P->pos < P->end) {
+        uint8_t tb = P->src[P->pos];
+        if (tb == '\\') { P->pos += 2U; if (P->pos > P->end) P->pos = P->end; continue; }
+        if (tb == '`') { P->pos++; break; }
+        if (tb == '$' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '{') {
+          P->pos++;
+          an_ast_skip_balanced(P, '{', '}');
+          continue;
+        }
+        P->pos++;
+      }
+    } else if ((b == '-' || b == '+') && P->pos + 1U < P->end &&
+               (P->src[P->pos + 1U] >= '0' && P->src[P->pos + 1U] <= '9')) {
+      P->pos += 2U;
+      while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+    } else if (b >= '0' && b <= '9') {
+      P->pos++;
+      while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+    } else if (an_at_id_start(P->src, P->pos, P->end)) {
+      uint32_t is = 0, ie = 0;
+      an_ast_scan_ident(P, &is, &ie);
+      if (ie - is == 6U && memcmp(P->src + is, "import", 6U) == 0) {
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '(') an_ast_skip_balanced(P, '(', ')');
+      }
+    } else {
+      break;
+    }
+
+    /* Postfix chains: `.Member`, `<TypeArgs>`, `[Index]` (no newline before `[`), `is TargetType` */
+    for (;;) {
+      uint32_t pre_ws = P->pos;
+      bool nl = an_ast_skip_ws(P);
+      if (P->pos >= P->end) break;
+      uint8_t nb = P->src[P->pos];
+      if (nb == '.' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '.')) {
+        P->pos++;
+        an_ast_skip_ws(P);
+        an_ast_scan_ident(P, NULL, NULL);
+        parenthesized_head = false;
+        continue;
+      }
+      if (!nl && nb == '<' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
+        bool m = false, hi = false, hc = false, ju = false;
+        uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+        if (te > P->pos && te <= P->end) {
+          P->pos = te;
+          parenthesized_head = false;
+          continue;
+        }
+      }
+      if (!nl && nb == '[') {
+        an_ast_skip_balanced(P, '[', ']');
+        parenthesized_head = false;
+        continue;
+      }
+      if (!nl && an_ast_kw_at(P, P->pos, "is", 2U)) {
+        P->pos += 2U;
+        an_ast_parse_ts_type(P, stop_before_arrow, depth + 1U);
+        parenthesized_head = false;
+        break;
+      }
+      if (parenthesized_head && nb == '=' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '>') {
+        /* Function type `(a: A) => RetType` */
+        P->pos += 2U;
+        an_ast_parse_ts_type(P, stop_before_arrow, depth + 1U);
+        parenthesized_head = false;
+        break;
+      }
+      P->pos = pre_ws;
+      break;
+    }
+
+    /* Infix type operators: `|`, `&`, or conditional `extends Check ? TrueType : FalseType` */
+    uint32_t pre_op = P->pos;
+    bool nl_op = an_ast_skip_ws(P);
+    if (P->pos >= P->end) break;
+    uint8_t ob = P->src[P->pos];
+    if (stop_before_arrow && ob == '=' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '>') {
+      P->pos = pre_op;
+      break;
+    }
+    if ((ob == '|' || ob == '&') && !(P->pos + 1U < P->end && (P->src[P->pos + 1U] == ob || P->src[P->pos + 1U] == '='))) {
+      P->pos++;
+      an_ast_skip_ws(P);
+      continue;
+    }
+    if (!nl_op && an_ast_kw_at(P, P->pos, "extends", 7U)) {
+      P->pos += 7U;
+      an_ast_parse_ts_type(P, stop_before_arrow, depth + 1U);
+      uint32_t pre_q = P->pos;
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == '?') {
+        P->pos++;
+        an_ast_parse_ts_type(P, stop_before_arrow, depth + 1U);
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_parse_ts_type(P, stop_before_arrow, depth + 1U);
+        }
+      } else {
+        P->pos = pre_q;
+      }
+      break;
+    }
+    P->pos = pre_op;
+    if (P->pos == seg_guard) break;
+    break;
+  }
+  return an_ast_new(P->ctx, AN_ND_TYPE_EXPR, start, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+}
+
+/* Check whether `(` at `open_paren` inside `P` has a parameter type `:` or empty `()` so `: RetType =>`
+ * is unambiguous even inside a conditional consequent. */
+static bool an_ast_paren_has_ts_param_hint(an_ast_p_t *P, uint32_t open_paren, uint32_t close_paren) {
+  uint32_t save = P->pos;
+  P->pos = open_paren + 1U;
+  an_ast_skip_ws(P);
+  if (P->pos + 1U >= close_paren) {
+    P->pos = save;
+    return true; /* `()` empty parameter list cannot be a JS parenthesized expression! */
+  }
+  bool hint = false;
+  while (P->pos + 1U < close_paren) {
+    uint8_t b = P->src[P->pos];
+    if (b == ':') { hint = true; break; }
+    if (b == '?' && P->pos + 2U < close_paren) {
+      uint32_t t = P->pos + 1U;
+      while (t + 1U < close_paren && an_is_ws(P->src[t])) t++;
+      if (P->src[t] == ':' || P->src[t] == ',' || P->src[t] == ')' || P->src[t] == '=') { hint = true; break; }
+    }
+    if (b == '(') an_ast_skip_balanced(P, '(', ')');
+    else if (b == '[') an_ast_skip_balanced(P, '[', ']');
+    else if (b == '{') an_ast_skip_balanced(P, '{', '}');
+    else if (b == '\'' || b == '"') an_ast_scan_string(P, NULL, NULL);
+    else P->pos++;
+  }
+  P->pos = save;
+  return hint;
+}
+
+/* Try to match `(params) [: RetType] =>` starting at `open_paren`. If matched, advances `P->pos`
+ * right past `=>` and returns true; otherwise restores `P->pos` and returns false. */
+static bool an_ast_try_arrow_head_from_paren(an_ast_p_t *P) {
+  uint32_t save = P->pos;
+  if (P->pos >= P->end || P->src[P->pos] != '(') return false;
+  uint32_t open_p = P->pos;
+  if (!an_ast_skip_balanced(P, '(', ')')) {
+    P->pos = save;
+    return false;
+  }
+  uint32_t close_p = P->pos;
+  bool nl = an_ast_skip_ws(P);
+  if (!nl && P->pos + 1U < P->end && P->src[P->pos] == '=' && P->src[P->pos + 1U] == '>') {
+    P->pos += 2U;
+    return true;
+  }
+  if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':' &&
+      (P->open_ternaries == 0U || an_ast_paren_has_ts_param_hint(P, open_p, close_p))) {
+    P->pos++;
+    an_ast_parse_ts_type(P, /*stop_before_arrow=*/true, 1U);
+    an_ast_skip_ws(P);
+    if (P->pos + 1U < P->end && P->src[P->pos] == '=' && P->src[P->pos + 1U] == '>') {
+      P->pos += 2U;
+      return true;
+    }
+  }
+  P->pos = save;
+  return false;
+}
+
+static void an_ast_skip_arrow_body(an_ast_p_t *P, uint32_t depth, bool *out_is_block) {
+  an_ast_skip_ws(P);
+  if (P->pos < P->end && P->src[P->pos] == '{') {
+    if (out_is_block) *out_is_block = true;
+    an_ast_skip_balanced(P, '{', '}');
+  } else {
+    if (out_is_block) *out_is_block = false;
+    uint32_t saved_tern = P->open_ternaries;
+    P->open_ternaries = 0U;
+    (void)an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+    P->open_ternaries = saved_tern;
+  }
+}
+
+static void an_ast_skip_jsx_element(an_ast_p_t *P, uint32_t depth) {
+  if (depth > AN_AST_MAX_DEPTH || P->pos >= P->end || P->src[P->pos] != '<') return;
+  P->pos++; /* consume '<' */
+  uint32_t tag_depth = 0U;
+  for (;;) {
+    /* Scan opening tag attributes */
+    bool self_close = false;
+    while (P->pos < P->end) {
+      uint8_t b = P->src[P->pos];
+      if (b == '{') {
+        an_ast_skip_balanced(P, '{', '}');
+        continue;
+      }
+      if (b == '\'' || b == '"') {
+        an_ast_scan_string(P, NULL, NULL);
+        continue;
+      }
+      if (b == '/' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '>') {
+        P->pos += 2U;
+        self_close = true;
+        break;
+      }
+      if (b == '>') {
+        P->pos++;
+        tag_depth++;
+        break;
+      }
+      P->pos++;
+    }
+    if (self_close && tag_depth == 0U) return;
+
+    /* Scan JSX children until tag_depth returns to 0 */
+    while (P->pos < P->end && tag_depth > 0U) {
+      uint8_t cb = P->src[P->pos];
+      if (cb == '{') {
+        an_ast_skip_balanced(P, '{', '}');
+        continue;
+      }
+      if (cb == '<') {
+        if (P->pos + 1U < P->end && P->src[P->pos + 1U] == '/') {
+          P->pos += 2U;
+          while (P->pos < P->end && P->src[P->pos] != '>') P->pos++;
+          if (P->pos < P->end) P->pos++;
+          tag_depth--;
+          continue;
+        }
+        /* Nested opening JSX tag */
+        P->pos++;
+        break;
+      }
+      P->pos++;
+    }
+    if (tag_depth == 0U || P->pos >= P->end) return;
+  }
+}
+
+/* Parse ObjectLiteral `{ ... }` into `AN_ND_EXPR_OBJECT` with canonical `\uXXXX`/string conversion-hook checks! */
+static an_ast_node_t *an_ast_parse_object_lit(an_ast_p_t *P, uint32_t depth) {
+  uint32_t start = P->pos;
+  if (P->pos < P->end && P->src[P->pos] == '{') P->pos++;
+  uint8_t eff = AN_EFF_PURE;
+  bool has_hook = false;
+  bool closed = false;
+  uint32_t saved_tern = P->open_ternaries;
+  P->open_ternaries = 0U;
+
+  while (P->pos < P->end && !P->ctx->buf->oom) {
+    uint32_t iter_guard = P->pos;
+    an_ast_skip_ws(P);
+    if (P->pos >= P->end) break;
+    if (P->src[P->pos] == '}') {
+      P->pos++;
+      closed = true;
+      break;
+    }
+    if (P->src[P->pos] == ',') {
+      P->pos++;
+      continue;
+    }
+    /* Spread `{ ...expr }` */
+    if (P->pos + 2U < P->end && P->src[P->pos] == '.' && P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.') {
+      P->pos += 3U;
+      an_ast_node_t *sp = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+      eff = an_eff_max(eff, an_eff_max(sp ? sp->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+      has_hook = true;
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+      continue;
+    }
+
+    /* Optional method/accessor modifiers: `async`, `get`, `set`, `*` */
+    bool is_accessor = false;
+    bool is_method_mod = false;
+    if (P->src[P->pos] == '*') {
+      P->pos++;
+      is_method_mod = true;
+      an_ast_skip_ws(P);
+    } else if (an_ast_kw_at(P, P->pos, "async", 5U) ||
+               an_ast_kw_at(P, P->pos, "get", 3U) ||
+               an_ast_kw_at(P, P->pos, "set", 3U)) {
+      uint32_t mod_s = P->pos;
+      uint32_t mod_len = (P->src[mod_s] == 'a') ? 5U : 3U;
+      bool was_acc = (mod_len == 3U);
+      P->pos += mod_len;
+      bool nl = an_ast_skip_ws(P);
+      /* Only a modifier when NOT followed directly by `:`, `(`, `<`, `,`, `}` (and no newline after `async`) */
+      uint8_t nx = P->pos < P->end ? P->src[P->pos] : 0U;
+      if ((mod_len == 5U && nl) || nx == ':' || nx == '(' || nx == '<' || nx == ',' || nx == '}' || nx == 0U) {
+        P->pos = mod_s;
+      } else {
+        is_accessor = was_acc;
+        is_method_mod = !was_acc;
+        if (P->pos < P->end && P->src[P->pos] == '*') {
+          P->pos++;
+          an_ast_skip_ws(P);
+        }
+      }
+    }
+
+    /* Property key: `[computed]`, `'str'`, `123`, or IdentifierName */
+    an_str_t key_str = { NULL, 0U, false };
+    bool key_is_ident = false;
+    if (P->pos < P->end && P->src[P->pos] == '[') {
+      P->pos++;
+      an_ast_skip_ws(P);
+      /* Check simple string literal key `["k"]` */
+      uint32_t save_k = P->pos, ks = 0, ke = 0;
+      bool simple_str = false;
+      if (P->pos < P->end && (P->src[P->pos] == '\'' || P->src[P->pos] == '"') && an_ast_scan_string(P, &ks, &ke)) {
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ']') {
+          P->pos++;
+          key_str = an_decode_str_utf8(P->ctx, ks, ke);
+          simple_str = true;
+        }
+      }
+      if (!simple_str) {
+        P->pos = save_k;
+        an_ast_node_t *ke_nd = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+        eff = an_eff_max(eff, an_eff_max(ke_nd ? ke_nd->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+        has_hook = true;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ']') P->pos++;
+      }
+    } else if (P->pos < P->end && (P->src[P->pos] == '\'' || P->src[P->pos] == '"')) {
+      uint32_t ks = 0, ke = 0;
+      if (!an_ast_scan_string(P, &ks, &ke)) { eff = an_eff_max(eff, AN_EFF_UNKNOWN); break; }
+      key_str = an_decode_str_utf8(P->ctx, ks, ke);
+    } else if (P->pos < P->end && P->src[P->pos] >= '0' && P->src[P->pos] <= '9') {
+      P->pos++;
+      while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+    } else if (P->pos < P->end && an_at_id_start(P->src, P->pos, P->end)) {
+      uint32_t ks = 0, ke = 0;
+      an_ast_scan_ident(P, &ks, &ke);
+      key_str = an_decode_ident_utf8(P->ctx, ks, ke);
+      key_is_ident = true;
+    } else {
+      P->pos++;
+      eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      continue;
+    }
+
+    if (key_str.ptr && an_is_hook_key(key_str)) {
+      has_hook = true;
+      eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+    }
+    if (is_accessor) has_hook = true;
+
+    an_ast_skip_ws(P);
+    if (P->pos < P->end && P->src[P->pos] == ':') {
+      P->pos++;
+      if (key_str.ptr && key_str.len == 9U && memcmp(key_str.ptr, "__proto__", 9U) == 0) {
+        has_hook = true;
+      }
+      an_ast_node_t *val = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+      if (val) eff = an_eff_max(eff, val->eff);
+    } else if (P->pos < P->end && (P->src[P->pos] == '(' || P->src[P->pos] == '<' || is_method_mod || is_accessor)) {
+      /* Method or accessor definition `m<T>(params): Ret { body }` */
+      if (P->src[P->pos] == '<') {
+        bool m = false, hi = false, hc = false, ju = false;
+        uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+        if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+      }
+      if (P->pos < P->end && P->src[P->pos] == '(') {
+        an_ast_skip_balanced(P, '(', ')');
+        an_ast_skip_ws(P);
+      }
+      if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':') {
+        P->pos++;
+        an_ast_parse_ts_type(P, false, depth + 1U);
+        an_ast_skip_ws(P);
+      }
+      if (P->pos < P->end && P->src[P->pos] == '{') {
+        if (!an_ast_skip_balanced(P, '{', '}')) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      }
+    } else if (key_is_ident) {
+      /* Shorthand property `{ x }`: reading an identifier at module scope is pure (`valueOf`/`toString` caught above) */
+    }
+    an_ast_skip_ws(P);
+    if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+    if (P->pos == iter_guard) P->pos++;
+  }
+
+  P->open_ternaries = saved_tern;
+  if (!closed) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+  return an_ast_new(P->ctx, AN_ND_EXPR_OBJECT, start, P->pos, eff,
+                    has_hook ? AN_SH_HOOK_OBJ : AN_SH_PLAIN_OBJ);
+}
+
+/* Parse ClassDeclaration / ClassExpression into `AN_ND_CLASS_DECL` / `AN_ND_EXPR_CLASS`. */
+static an_ast_node_t *an_ast_parse_class(an_ast_p_t *P, uint32_t depth) {
+  uint32_t start = P->pos;
+  if (depth > AN_AST_MAX_DEPTH || P->ctx->buf->oom) {
+    P->pos = P->end;
+    return an_ast_new(P->ctx, AN_ND_EXPR_CLASS, start, P->pos, AN_EFF_UNKNOWN, AN_SH_CLASS);
+  }
+  uint8_t eff = AN_EFF_PURE;
+  an_ast_skip_ws(P);
+  while (P->pos < P->end && P->src[P->pos] == '@') {
+    eff = AN_EFF_EFFECTFUL;
+    P->pos++;
+    (void)an_ast_parse_expr(P, AN_PREC_POSTFIX, depth + 1U);
+    an_ast_skip_ws(P);
+  }
+  if (an_ast_kw_at(P, P->pos, "abstract", 8U)) {
+    P->pos += 8U;
+    an_ast_skip_ws(P);
+  }
+  if (an_ast_kw_at(P, P->pos, "class", 5U)) {
+    P->pos += 5U;
+    an_ast_skip_ws(P);
+  }
+  /* Optional class name (when not `extends` or `implements`) */
+  if (P->pos < P->end && an_at_id_start(P->src, P->pos, P->end) &&
+      !an_ast_kw_at(P, P->pos, "extends", 7U) && !an_ast_kw_at(P, P->pos, "implements", 10U)) {
+    an_ast_scan_ident(P, NULL, NULL);
+    an_ast_skip_ws(P);
+  }
+  /* Optional `<TypeParams>` */
+  if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == '<') {
+    bool m = false, hi = false, hc = false, ju = false;
+    uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+    if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+  }
+  /* Optional `extends HeritageExpr` */
+  if (an_ast_kw_at(P, P->pos, "extends", 7U)) {
+    P->pos += 7U;
+    an_ast_node_t *base = an_ast_parse_expr(P, AN_PREC_POSTFIX, depth + 1U);
+    eff = an_eff_max(eff, an_eff_max(base ? base->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+    an_ast_skip_ws(P);
+    if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == '<') {
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+      if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+    }
+  }
+  /* Optional `implements T1, T2` */
+  if (!P->ctx->plain_js && an_ast_kw_at(P, P->pos, "implements", 10U)) {
+    P->pos += 10U;
+    for (;;) {
+      an_ast_parse_ts_type(P, false, depth + 1U);
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ',') { P->pos++; continue; }
+      break;
+    }
+  }
+
+  an_ast_skip_ws(P);
+  if (P->pos >= P->end || P->src[P->pos] != '{') {
+    eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+    return an_ast_new(P->ctx, AN_ND_EXPR_CLASS, start, P->pos, eff, AN_SH_CLASS);
+  }
+  P->pos++; /* consume '{' */
+  bool closed = false;
+
+  while (P->pos < P->end && !P->ctx->buf->oom) {
+    uint32_t iter_guard = P->pos;
+    an_ast_skip_ws(P);
+    if (P->pos >= P->end) break;
+    uint8_t mb = P->src[P->pos];
+    if (mb == '}') { P->pos++; closed = true; break; }
+    if (mb == ';') { P->pos++; continue; }
+
+    while (P->pos < P->end && P->src[P->pos] == '@') {
+      eff = AN_EFF_EFFECTFUL;
+      P->pos++;
+      (void)an_ast_parse_expr(P, AN_PREC_POSTFIX, depth + 1U);
+      an_ast_skip_ws(P);
+    }
+    if (P->pos >= P->end || P->src[P->pos] == '}') continue;
+
+    /* Check `static { ... }` block vs member modifiers */
+    bool is_static = false;
+    bool is_declare = false;
+    bool is_abstract = false;
+    for (;;) {
+      an_ast_skip_ws(P);
+      if (P->pos >= P->end) break;
+      if (P->src[P->pos] == '*') { P->pos++; continue; }
+      uint32_t ms = P->pos;
+      uint32_t mlen = 0;
+      bool mod_static = false, mod_decl = false, mod_abs = false;
+      if (an_ast_kw_at(P, ms, "static", 6U)) { mlen = 6U; mod_static = true; }
+      else if (an_ast_kw_at(P, ms, "public", 6U) || an_ast_kw_at(P, ms, "get", 3U) || an_ast_kw_at(P, ms, "set", 3U)) {
+        mlen = (P->src[ms] == 'p') ? 6U : 3U;
+      } else if (an_ast_kw_at(P, ms, "private", 7U) || an_ast_kw_at(P, ms, "declare", 7U)) {
+        mlen = 7U;
+        mod_decl = (P->src[ms] == 'd');
+      } else if (an_ast_kw_at(P, ms, "protected", 9U)) { mlen = 9U; }
+      else if (an_ast_kw_at(P, ms, "readonly", 8U) || an_ast_kw_at(P, ms, "override", 8U) ||
+               an_ast_kw_at(P, ms, "abstract", 8U) || an_ast_kw_at(P, ms, "accessor", 8U)) {
+        mlen = 8U;
+        mod_abs = (P->src[ms] == 'a' && P->src[ms + 1U] == 'b');
+      } else if (an_ast_kw_at(P, ms, "async", 5U)) { mlen = 5U; }
+      else break;
+
+      P->pos = ms + mlen;
+      bool nl = an_ast_skip_ws(P);
+      uint8_t nx = P->pos < P->end ? P->src[P->pos] : 0U;
+      if (mod_static && nx == '{') {
+        /* `static { ... }` initialization block */
+        eff = AN_EFF_EFFECTFUL;
+        an_ast_skip_balanced(P, '{', '}');
+        goto next_member;
+      }
+      /* If followed by `(`, `<`, `:`, `?`, `!`, `=`, `;`, `}`, or newline before field end, this word IS the member name! */
+      if (nx == '(' || nx == '<' || nx == ':' || nx == '?' || nx == '!' || nx == '=' || nx == ';' || nx == '}' || nx == 0U ||
+          (nl && nx != '[' && nx != '#' && nx != '*' && !an_at_id_start(P->src, P->pos, P->end) && nx != '\'' && nx != '"')) {
+        P->pos = ms;
+        break;
+      }
+      if (mod_static) is_static = true;
+      if (mod_decl) is_declare = true;
+      if (mod_abs) is_abstract = true;
+    }
+
+    an_ast_skip_ws(P);
+    if (P->pos >= P->end || P->src[P->pos] == '}') continue;
+
+    /* Member key: `[computed]`, `#priv`, `'str'`, `123`, or `ident` */
+    if (P->src[P->pos] == '[') {
+      P->pos++;
+      an_ast_node_t *ck = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+      if (!is_declare) {
+        eff = an_eff_max(eff, an_eff_max(ck ? ck->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+      }
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ']') P->pos++;
+    } else if (P->src[P->pos] == '#') {
+      P->pos++;
+      an_ast_scan_ident(P, NULL, NULL);
+    } else if (P->src[P->pos] == '\'' || P->src[P->pos] == '"') {
+      an_ast_scan_string(P, NULL, NULL);
+    } else if (P->src[P->pos] >= '0' && P->src[P->pos] <= '9') {
+      P->pos++;
+      while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+    } else if (an_at_id_start(P->src, P->pos, P->end)) {
+      an_ast_scan_ident(P, NULL, NULL);
+    } else {
+      P->pos++;
+      eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      continue;
+    }
+
+    /* Optional `?` or `!` on member */
+    an_ast_skip_ws(P);
+    while (P->pos < P->end && (P->src[P->pos] == '?' || P->src[P->pos] == '!')) {
+      P->pos++;
+      an_ast_skip_ws(P);
+    }
+
+    /* Method `<T>(params)[: Ret] { body }` vs Field `[: Type] [= InitExpr]` */
+    if (P->pos < P->end && P->src[P->pos] == '<') {
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+      if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+    }
+    if (P->pos < P->end && P->src[P->pos] == '(') {
+      /* Method or constructor (static or instance: defining a method has no runtime effect!) */
+      an_ast_skip_balanced(P, '(', ')');
+      an_ast_skip_ws(P);
+      if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':') {
+        P->pos++;
+        an_ast_parse_ts_type(P, false, depth + 1U);
+        an_ast_skip_ws(P);
+      }
+      if (P->pos < P->end && P->src[P->pos] == '{') {
+        if (!an_ast_skip_balanced(P, '{', '}')) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      } else if (P->pos < P->end && P->src[P->pos] == ';') {
+        P->pos++;
+      }
+    } else {
+      /* Class field */
+      if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':') {
+        P->pos++;
+        an_ast_parse_ts_type(P, false, depth + 1U);
+        an_ast_skip_ws(P);
+      }
+      if (P->pos < P->end && P->src[P->pos] == '=' &&
+          !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
+        P->pos++;
+        an_ast_node_t *finit = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+        if (is_static && !is_declare && !is_abstract) {
+          eff = an_eff_max(eff, an_eff_max(finit ? finit->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+        }
+      } else if (is_static && !is_declare && !is_abstract) {
+        eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      }
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ';') P->pos++;
+    }
+
+  next_member:
+    if (P->pos == iter_guard) P->pos++;
+  }
+
+  if (!closed) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+  return an_ast_new(P->ctx, AN_ND_EXPR_CLASS, start, P->pos, eff, AN_SH_CLASS);
+}
+
+/* Full Pratt Expression AST Parser & Value-Shape / Side-Effect Evaluator */
+static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t depth) {
+  uint32_t start = P->pos;
+  if (depth > AN_AST_MAX_DEPTH || P->ctx->buf->oom) {
+    P->pos = P->end;
+    return an_ast_new(P->ctx, AN_ND_EXPR_IDENT, start, P->pos, AN_EFF_UNKNOWN, AN_SH_NON_PRIM);
+  }
+  an_ast_skip_ws(P);
+  if (P->pos >= P->end) {
+    return an_ast_new(P->ctx, AN_ND_EXPR_IDENT, start, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+  }
+
+  an_ast_node_t *lhs = NULL;
+  bool lhs_is_arrow_block = false;
+  bool lhs_is_postfix = false;
+  uint8_t b = P->src[P->pos];
+  uint32_t tok_s = P->pos;
+
+  /* ---- Prefix (`nud`) ---- */
+  if (b == '\'' || b == '"') {
+    bool ok = an_ast_scan_string(P, NULL, NULL);
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, ok ? AN_EFF_PURE : AN_EFF_UNKNOWN, AN_SH_PRIM);
+  } else if (b >= '0' && b <= '9') {
+    P->pos++;
+    while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+  } else if (b == '.' && P->pos + 1U < P->end && P->src[P->pos + 1U] >= '0' && P->src[P->pos + 1U] <= '9') {
+    P->pos += 2U;
+    while (P->pos < P->end && an_is_id_cont_at(P->src, P->pos, P->end)) P->pos++;
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+  } else if (b == '`') {
+    P->pos++;
+    uint8_t teff = AN_EFF_PURE;
+    bool closed = false;
+    while (P->pos < P->end) {
+      uint8_t tb = P->src[P->pos];
+      if (tb == '\\') {
+        P->pos += 2U;
+        if (P->pos > P->end) P->pos = P->end;
+        continue;
+      }
+      if (tb == '`') {
+        P->pos++;
+        closed = true;
+        break;
+      }
+      if (tb == '$' && P->pos + 1U < P->end && P->src[P->pos + 1U] == '{') {
+        P->pos += 2U;
+        uint32_t st = P->open_ternaries;
+        P->open_ternaries = 0U;
+        an_ast_node_t *sub = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+        P->open_ternaries = st;
+        if (sub) {
+          teff = an_eff_max(teff, sub->eff);
+          if ((sub->shape & AN_SH_NON_PRIM) != 0U) teff = an_eff_max(teff, AN_EFF_UNKNOWN);
+        }
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '}') P->pos++;
+        continue;
+      }
+      P->pos++;
+    }
+    if (!closed) teff = an_eff_max(teff, AN_EFF_UNKNOWN);
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_TEMPLATE, tok_s, P->pos, teff, AN_SH_PRIM);
+  } else if (b == '/') {
+    an_ast_skip_regex(P);
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PLAIN_OBJ);
+  } else if (b == '[') {
+    P->pos++;
+    uint8_t aeff = AN_EFF_PURE;
+    bool closed = false;
+    uint32_t st = P->open_ternaries;
+    P->open_ternaries = 0U;
+    while (P->pos < P->end && !P->ctx->buf->oom) {
+      uint32_t ig = P->pos;
+      an_ast_skip_ws(P);
+      if (P->pos >= P->end) break;
+      if (P->src[P->pos] == ']') { P->pos++; closed = true; break; }
+      if (P->src[P->pos] == ',') { P->pos++; continue; }
+      bool spread = (P->pos + 2U < P->end && P->src[P->pos] == '.' &&
+                     P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.');
+      if (spread) P->pos += 3U;
+      an_ast_node_t *el = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+      if (el) aeff = an_eff_max(aeff, el->eff);
+      if (spread) aeff = an_eff_max(aeff, AN_EFF_UNKNOWN);
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+      if (P->pos == ig) P->pos++;
+    }
+    P->open_ternaries = st;
+    if (!closed) aeff = an_eff_max(aeff, AN_EFF_UNKNOWN);
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_ARRAY, tok_s, P->pos, aeff, AN_SH_ARRAY);
+  } else if (b == '{') {
+    lhs = an_ast_parse_object_lit(P, depth + 1U);
+  } else if (b == '(') {
+    if (an_ast_try_arrow_head_from_paren(P)) {
+      an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+      lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+    } else {
+      P->pos++;
+      uint32_t st = P->open_ternaries;
+      P->open_ternaries = 0U;
+      an_ast_node_t *inner = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+      P->open_ternaries = st;
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ')') P->pos++;
+      lhs = inner ? inner : an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+    }
+  } else if (b == '@') {
+    lhs = an_ast_parse_class(P, depth + 1U);
+  } else if (b == '<') {
+    bool handled_angle = false;
+    if (P->ctx->is_tsx && P->pos + 1U < P->end) {
+      uint8_t nb = P->src[P->pos + 1U];
+      if (nb == '>' || an_at_id_start(P->src, P->pos + 1U, P->end)) {
+        bool is_ts_generic = false;
+        if (nb != '>') {
+          uint32_t sp = P->pos;
+          P->pos++;
+          if (an_ast_scan_ident(P, NULL, NULL)) {
+            an_ast_skip_ws(P);
+            if (P->pos < P->end) {
+              uint8_t la = P->src[P->pos];
+              if (la == ',' || la == '=' || an_ast_kw_at(P, P->pos, "extends", 7U)) {
+                is_ts_generic = true;
+              }
+            }
+          }
+          P->pos = sp;
+        }
+        if (!is_ts_generic) {
+          an_ast_skip_jsx_element(P, depth + 1U);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_JSX, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_PLAIN_OBJ);
+          handled_angle = true;
+        }
+      }
+    }
+    if (!handled_angle && !P->ctx->plain_js) {
+      bool m = false, hi = false, hc = false, ju = false;
+      uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+      if (te > P->pos && te <= P->end) {
+        P->pos = te;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '(' && an_ast_try_arrow_head_from_paren(P)) {
+          an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+          handled_angle = true;
+        } else {
+          an_ast_node_t *sub = an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_TS_AS, tok_s, P->pos,
+                           sub ? sub->eff : AN_EFF_UNKNOWN, sub ? sub->shape : AN_SH_IDENT);
+          an_ast_add_child(lhs, sub);
+          handled_angle = true;
+        }
+      }
+    }
+    if (!handled_angle) {
+      P->pos++;
+      lhs = an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+    }
+  } else if ((b == '+' || b == '-') && P->pos + 1U < P->end && P->src[P->pos + 1U] == b) {
+    /* Prefix `++` / `--` */
+    P->pos += 2U;
+    (void)an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_PRIM);
+  } else if (b == '+' || b == '-' || b == '~' || b == '!') {
+    bool coercing = (b != '!');
+    P->pos++;
+    an_ast_node_t *opd = an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+    uint8_t ueff = opd ? opd->eff : AN_EFF_UNKNOWN;
+    if (coercing && opd && (opd->shape & AN_SH_NON_PRIM) != 0U) {
+      ueff = an_eff_max(ueff, AN_EFF_UNKNOWN);
+    }
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, ueff, AN_SH_PRIM);
+    an_ast_add_child(lhs, opd);
+  } else if (an_at_id_start(P->src, P->pos, P->end)) {
+    uint32_t is = 0, ie = 0;
+    an_ast_scan_ident(P, &is, &ie);
+    an_str_t id = an_decode_ident_utf8(P->ctx, is, ie);
+
+    /* Contextual `async`: arrow or function expression vs ordinary identifier */
+    if (!id.escaped && id.len == 5U && memcmp(id.ptr, "async", 5U) == 0) {
+      uint32_t after_async = P->pos;
+      bool nl = an_ast_skip_ws(P);
+      if (!nl && an_ast_kw_at(P, P->pos, "function", 8U)) {
+        P->pos += 8U;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '*') { P->pos++; an_ast_skip_ws(P); }
+        if (P->pos < P->end && an_at_id_start(P->src, P->pos, P->end)) { an_ast_scan_ident(P, NULL, NULL); an_ast_skip_ws(P); }
+        if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == '<') {
+          bool m = false, hi = false, hc = false, ju = false;
+          uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+          if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+        }
+        if (P->pos < P->end && P->src[P->pos] == '(') { an_ast_skip_balanced(P, '(', ')'); an_ast_skip_ws(P); }
+        if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_parse_ts_type(P, false, depth + 1U);
+          an_ast_skip_ws(P);
+        }
+        if (P->pos < P->end && P->src[P->pos] == '{') an_ast_skip_balanced(P, '{', '}');
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+      } else if (!nl && P->pos < P->end && P->src[P->pos] == '<' && !P->ctx->plain_js) {
+        uint32_t sp = P->pos;
+        bool m = false, hi = false, hc = false, ju = false;
+        uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+        if (te > P->pos && te <= P->end) {
+          P->pos = te;
+          an_ast_skip_ws(P);
+          if (P->pos < P->end && P->src[P->pos] == '(' && an_ast_try_arrow_head_from_paren(P)) {
+            an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+            lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+          } else {
+            P->pos = after_async;
+          }
+        } else {
+          P->pos = sp;
+          P->pos = after_async;
+        }
+      } else if (!nl && P->pos < P->end && P->src[P->pos] == '(' && an_ast_try_arrow_head_from_paren(P)) {
+        an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+      } else if (!nl && P->pos < P->end && an_at_id_start(P->src, P->pos, P->end)) {
+        uint32_t ps = 0, pe = 0;
+        an_ast_scan_ident(P, &ps, &pe);
+        bool nl2 = an_ast_skip_ws(P);
+        if (!nl2 && P->pos + 1U < P->end && P->src[P->pos] == '=' && P->src[P->pos + 1U] == '>') {
+          P->pos += 2U;
+          an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+        } else {
+          P->pos = after_async;
+        }
+      } else {
+        P->pos = after_async;
+      }
+    }
+
+    if (!lhs && !id.escaped) {
+      if (id.len == 8U && memcmp(id.ptr, "function", 8U) == 0) {
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '*') { P->pos++; an_ast_skip_ws(P); }
+        if (P->pos < P->end && an_at_id_start(P->src, P->pos, P->end)) { an_ast_scan_ident(P, NULL, NULL); an_ast_skip_ws(P); }
+        if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == '<') {
+          bool m = false, hi = false, hc = false, ju = false;
+          uint32_t te = an_match_type_angle(P->ctx, P->pos, false, &m, &hi, &hc, &ju);
+          if (te > P->pos && te <= P->end) { P->pos = te; an_ast_skip_ws(P); }
+        }
+        if (P->pos < P->end && P->src[P->pos] == '(') { an_ast_skip_balanced(P, '(', ')'); an_ast_skip_ws(P); }
+        if (!P->ctx->plain_js && P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_parse_ts_type(P, false, depth + 1U);
+          an_ast_skip_ws(P);
+        }
+        if (P->pos < P->end && P->src[P->pos] == '{') an_ast_skip_balanced(P, '{', '}');
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+      } else if ((id.len == 5U && memcmp(id.ptr, "class", 5U) == 0) ||
+                 (id.len == 8U && memcmp(id.ptr, "abstract", 8U) == 0)) {
+        uint32_t save_c = P->pos;
+        an_ast_skip_ws(P);
+        if (id.len == 5U || an_ast_kw_at(P, P->pos, "class", 5U)) {
+          P->pos = tok_s;
+          lhs = an_ast_parse_class(P, depth + 1U);
+        } else {
+          P->pos = save_c;
+        }
+      } else if (id.len == 3U && memcmp(id.ptr, "new", 3U) == 0) {
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '.') {
+          P->pos++;
+          an_ast_skip_ws(P);
+          an_ast_scan_ident(P, NULL, NULL);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_MEMBER, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+        } else {
+          (void)an_ast_parse_expr(P, AN_PREC_POSTFIX, depth + 1U);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_CALL, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_HOOK_OBJ);
+        }
+      } else if (id.len == 6U && memcmp(id.ptr, "typeof", 6U) == 0) {
+        an_ast_node_t *opd = an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, opd ? opd->eff : AN_EFF_PURE, AN_SH_PRIM);
+      } else if (id.len == 4U && memcmp(id.ptr, "void", 4U) == 0) {
+        an_ast_node_t *opd = an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, opd ? opd->eff : AN_EFF_PURE, AN_SH_PRIM);
+      } else if (id.len == 6U && memcmp(id.ptr, "delete", 6U) == 0) {
+        (void)an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_PRIM);
+      } else if (id.len == 5U && memcmp(id.ptr, "await", 5U) == 0) {
+        an_ast_node_t *opd = an_ast_parse_expr(P, AN_PREC_UNARY, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos,
+                         an_eff_max(opd ? opd->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN), AN_SH_IDENT);
+      } else if (id.len == 5U && memcmp(id.ptr, "yield", 5U) == 0) {
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '*') P->pos++;
+        (void)an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_IDENT);
+      } else if (id.len == 6U && memcmp(id.ptr, "import", 6U) == 0) {
+        uint32_t save_i = P->pos;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == '.') {
+          P->pos++;
+          an_ast_skip_ws(P);
+          if (an_ast_kw_at(P, P->pos, "meta", 4U)) {
+            P->pos += 4U;
+            /* `import.meta` and `import.meta.<prop>` are pure to read */
+            uint32_t save_m = P->pos;
+            an_ast_skip_ws(P);
+            if (P->pos < P->end && P->src[P->pos] == '.' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '.')) {
+              P->pos++;
+              an_ast_skip_ws(P);
+              if (!an_ast_scan_ident(P, NULL, NULL)) P->pos = save_m;
+            } else {
+              P->pos = save_m;
+            }
+            lhs = an_ast_new(P->ctx, AN_ND_EXPR_MEMBER, tok_s, P->pos, AN_EFF_PURE, AN_SH_PLAIN_OBJ);
+          } else {
+            P->pos = save_i;
+          }
+        } else if (P->pos < P->end && P->src[P->pos] == '(') {
+          an_ast_skip_balanced(P, '(', ')');
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_CALL, tok_s, P->pos, AN_EFF_EFFECTFUL, AN_SH_PLAIN_OBJ);
+        } else {
+          P->pos = save_i;
+        }
+      } else if ((id.len == 4U && (memcmp(id.ptr, "true", 4U) == 0 || memcmp(id.ptr, "null", 4U) == 0)) ||
+                 (id.len == 5U && memcmp(id.ptr, "false", 5U) == 0) ||
+                 (id.len == 9U && memcmp(id.ptr, "undefined", 9U) == 0) ||
+                 (id.len == 4U && memcmp(id.ptr, "this", 4U) == 0)) {
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+      }
+    }
+
+    if (!lhs) {
+      /* Single-parameter arrow `x => body` or ordinary identifier reference */
+      uint32_t save_a = P->pos;
+      bool nl_a = an_ast_skip_ws(P);
+      if (!nl_a && P->pos + 1U < P->end && P->src[P->pos] == '=' && P->src[P->pos + 1U] == '>') {
+        P->pos += 2U;
+        an_ast_skip_arrow_body(P, depth, &lhs_is_arrow_block);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_FN, tok_s, P->pos, AN_EFF_PURE, AN_SH_FN);
+      } else {
+        P->pos = save_a;
+        /* Inside `enum Name`, `Name.<Member>` is a pure constant lookup */
+        if (P->enum_self_name.len > 0U && id.len == P->enum_self_name.len &&
+            memcmp(id.ptr, P->enum_self_name.ptr, id.len) == 0) {
+          uint32_t save_e = P->pos;
+          an_ast_skip_ws(P);
+          if (P->pos < P->end && P->src[P->pos] == '.' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '.')) {
+            P->pos++;
+            an_ast_skip_ws(P);
+            if (an_ast_scan_ident(P, NULL, NULL)) {
+              lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+            } else {
+              P->pos = save_e;
+            }
+          } else {
+            P->pos = save_e;
+          }
+        }
+        /* In a CJS export value, reading unshadowed `module.exports` or `exports["k"]` is pure */
+        if (!lhs && P->in_cjs_value && !id.escaped) {
+          if (id.len == 6U && memcmp(id.ptr, "module", 6U) == 0 && !an_cjs_is_shadowed(P->ctx, AN_SHADOW_MODULE)) {
+            uint32_t sm = P->pos;
+            an_ast_skip_ws(P);
+            if (P->pos < P->end && P->src[P->pos] == '.') {
+              P->pos++;
+              an_ast_skip_ws(P);
+              if (an_ast_kw_at(P, P->pos, "exports", 7U)) {
+                P->pos += 7U;
+                lhs = an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_PURE, AN_SH_IDENT);
+              } else {
+                P->pos = sm;
+              }
+            } else {
+              P->pos = sm;
+            }
+          } else if (id.len == 7U && memcmp(id.ptr, "exports", 7U) == 0 && !an_cjs_is_shadowed(P->ctx, AN_SHADOW_EXPORTS)) {
+            uint32_t sm = P->pos;
+            an_ast_skip_ws(P);
+            if (P->pos < P->end && P->src[P->pos] == '[') {
+              P->pos++;
+              an_ast_skip_ws(P);
+              if (P->pos < P->end && (P->src[P->pos] == '\'' || P->src[P->pos] == '"') && an_ast_scan_string(P, NULL, NULL)) {
+                an_ast_skip_ws(P);
+                if (P->pos < P->end && P->src[P->pos] == ']') {
+                  P->pos++;
+                  lhs = an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_PURE, AN_SH_IDENT);
+                } else {
+                  P->pos = sm;
+                }
+              } else {
+                P->pos = sm;
+              }
+            } else {
+              P->pos = sm;
+            }
+          }
+        }
+        if (!lhs) {
+          uint8_t sh = (P->enum_self_name.len > 0U) ? AN_SH_PRIM : an_scope_lookup_root_shape(P->ctx, id);
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_PURE, sh);
+        }
+      }
+    }
+  } else {
+    P->pos++;
+    lhs = an_ast_new(P->ctx, AN_ND_EXPR_IDENT, tok_s, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+  }
+
+  /* ---- Infix & Postfix (`led`) ---- */
+  while (!P->ctx->buf->oom) {
+    uint32_t pre_ws = P->pos;
+    bool nl = an_ast_skip_ws(P);
+    if (P->pos >= P->end) { P->pos = pre_ws; break; }
+
+    uint8_t op = P->src[P->pos];
+    uint8_t op1 = (P->pos + 1U < P->end) ? P->src[P->pos + 1U] : 0U;
+
+    /* Arrow block body (`() => {}`) only admits `?` conditional or same-line `as`/`satisfies` */
+    if (lhs_is_arrow_block && op != '?' &&
+        !(!nl && !P->ctx->plain_js && (an_ast_kw_at(P, P->pos, "as", 2U) || an_ast_kw_at(P, P->pos, "satisfies", 9U)))) {
+      P->pos = pre_ws;
+      break;
+    }
+
+    /* Postfix `++` / `--` (no LineTerminator before it!) */
+    if (!nl && (op == '+' || op == '-') && op1 == op && min_prec <= AN_PREC_POSTFIX) {
+      P->pos += 2U;
+      lhs = an_ast_new(P->ctx, AN_ND_EXPR_UNARY, start, P->pos, AN_EFF_EFFECTFUL, AN_SH_PRIM);
+      lhs_is_postfix = true;
+      continue;
+    }
+
+    /* TS non-null assertion `x!` (same line, not `!=`) */
+    if (!nl && !P->ctx->plain_js && op == '!' && op1 != '=' && min_prec <= AN_PREC_POSTFIX) {
+      P->pos++;
+      continue;
+    }
+
+    /* TS `expr as T` / `expr satisfies T` (no LineTerminator before `as` / `satisfies`) */
+    if (!nl && !P->ctx->plain_js && min_prec <= AN_PREC_REL &&
+        (an_ast_kw_at(P, P->pos, "as", 2U) || an_ast_kw_at(P, P->pos, "satisfies", 9U))) {
+      P->pos += (op == 'a') ? 2U : 9U;
+      an_ast_node_t *tn = an_ast_parse_ts_type(P, false, depth + 1U);
+      an_ast_node_t *wrap = an_ast_new(P->ctx, AN_ND_EXPR_TS_AS, start, P->pos, lhs->eff, lhs->shape);
+      an_ast_add_child(wrap, lhs);
+      an_ast_add_child(wrap, tn);
+      lhs = wrap;
+      lhs_is_arrow_block = false;
+      continue;
+    }
+
+    /* TS `<TypeArgs>` on callee / expression (`f<A, B>(1)`, `Array<number>`, `tag<T>\`x\``) */
+    if (!P->ctx->plain_js && op == '<' && min_prec <= AN_PREC_POSTFIX &&
+        !(op1 == '<' && !(P->pos + 2U < P->end && P->src[P->pos + 2U] != '='))) {
+      bool member = false, has_import = false, has_comma = false, js_unsafe = false;
+      uint32_t te = an_match_type_angle(P->ctx, P->pos, true, &member, &has_import, &has_comma, &js_unsafe);
+      if (te > P->pos && te <= P->end) {
+        bool ts_only = an_empty_parens_follow(P->ctx, te) || an_follows_type_operator(P->ctx, P->pos);
+        bool ends_line = false;
+        if (!ts_only && (has_import || js_unsafe || !an_can_follow_type_args(P->ctx, te, false, &ends_line))) {
+          te = 0U;
+        }
+        if (ends_line) {
+          lhs->eff = an_eff_max(lhs->eff, AN_EFF_UNKNOWN);
+          te = 0U;
+        }
+        if (te > P->pos) {
+          if (member && !ts_only) lhs->eff = an_eff_max(lhs->eff, AN_EFF_UNKNOWN);
+          P->pos = te;
+          continue;
+        }
+      }
+    }
+
+    /* Member / Call / Tagged Template (blocked across line break after `x++`) */
+    if (!(lhs_is_postfix && nl) && min_prec <= AN_PREC_POSTFIX) {
+      /* `.prop` or `?.prop` / `?.[idx]` / `?.(args)` */
+      bool opt_chain = (op == '?' && op1 == '.' &&
+                        !(P->pos + 2U < P->end && P->src[P->pos + 2U] >= '0' && P->src[P->pos + 2U] <= '9'));
+      if ((op == '.' && !(op1 >= '0' && op1 <= '9') && !(op1 == '.' && P->pos + 2U < P->end && P->src[P->pos + 2U] == '.')) ||
+          opt_chain) {
+        P->pos += opt_chain ? 2U : 1U;
+        an_ast_skip_ws(P);
+        if (opt_chain && P->pos < P->end && P->src[P->pos] == '(') {
+          an_ast_skip_balanced(P, '(', ')');
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_CALL, start, P->pos, AN_EFF_EFFECTFUL, AN_SH_IDENT);
+          lhs_is_postfix = false;
+          continue;
+        }
+        if (opt_chain && P->pos < P->end && P->src[P->pos] == '[') {
+          P->pos++;
+          uint32_t st = P->open_ternaries;
+          P->open_ternaries = 0U;
+          an_ast_node_t *idx = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+          P->open_ternaries = st;
+          an_ast_skip_ws(P);
+          if (P->pos < P->end && P->src[P->pos] == ']') P->pos++;
+          uint8_t meff = an_eff_max(lhs->eff, an_eff_max(idx ? idx->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_MEMBER, start, P->pos, meff, AN_SH_IDENT);
+          lhs_is_postfix = false;
+          continue;
+        }
+        if (P->pos < P->end && P->src[P->pos] == '#') P->pos++;
+        an_ast_scan_ident(P, NULL, NULL);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_MEMBER, start, P->pos,
+                         an_eff_max(lhs->eff, AN_EFF_UNKNOWN), AN_SH_IDENT);
+        lhs_is_postfix = false;
+        continue;
+      }
+      if (op == '[') {
+        P->pos++;
+        uint32_t st = P->open_ternaries;
+        P->open_ternaries = 0U;
+        an_ast_node_t *idx = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+        P->open_ternaries = st;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ']') P->pos++;
+        uint8_t meff = an_eff_max(lhs->eff, an_eff_max(idx ? idx->eff : AN_EFF_UNKNOWN, AN_EFF_UNKNOWN));
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_MEMBER, start, P->pos, meff, AN_SH_IDENT);
+        lhs_is_postfix = false;
+        continue;
+      }
+      if (op == '(') {
+        P->pos++;
+        uint32_t st = P->open_ternaries;
+        P->open_ternaries = 0U;
+        while (P->pos < P->end && !P->ctx->buf->oom) {
+          uint32_t ig = P->pos;
+          an_ast_skip_ws(P);
+          if (P->pos >= P->end) break;
+          if (P->src[P->pos] == ')') { P->pos++; break; }
+          if (P->src[P->pos] == '.' && P->pos + 2U < P->end && P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.') {
+            P->pos += 3U;
+          }
+          (void)an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+          an_ast_skip_ws(P);
+          if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+          if (P->pos == ig) P->pos++;
+        }
+        P->open_ternaries = st;
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_CALL, start, P->pos, AN_EFF_EFFECTFUL, AN_SH_IDENT);
+        lhs_is_postfix = false;
+        continue;
+      }
+      if (op == '`') {
+        /* Tagged template literal calls the tag function */
+        (void)an_ast_parse_expr(P, AN_PREC_POSTFIX, depth + 1U);
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_CALL, start, P->pos, AN_EFF_EFFECTFUL, AN_SH_IDENT);
+        lhs_is_postfix = false;
+        continue;
+      }
+    }
+
+    /* Binary / Conditional / Assignment / Comma operators */
+    int prec = 0;
+    uint32_t oplen = 0;
+    bool right_assoc = false;
+    bool is_assign = false;
+    bool is_coercing = false;
+    bool is_logical = false;
+    bool is_comma = false;
+    bool is_instanceof = false;
+
+    if (op == ',') {
+      prec = AN_PREC_COMMA; oplen = 1U; is_comma = true;
+    } else if (op == '?' && op1 == '?') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_COAL; oplen = 2U; is_logical = true;
+      }
+    } else if (op == '?' && !(op1 == '.' && !(P->pos + 2U < P->end && P->src[P->pos + 2U] >= '0' && P->src[P->pos + 2U] <= '9'))) {
+      if (min_prec > AN_PREC_COND) { P->pos = pre_ws; break; }
+      P->pos++;
+      P->open_ternaries++;
+      an_ast_node_t *cons = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+      if (P->open_ternaries > 0U) P->open_ternaries--;
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ':') P->pos++;
+      an_ast_node_t *alt = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+      uint8_t ceff = an_eff_max(lhs->eff, an_eff_max(cons ? cons->eff : AN_EFF_UNKNOWN, alt ? alt->eff : AN_EFF_UNKNOWN));
+      uint8_t csh = (cons ? cons->shape : AN_SH_IDENT) | (alt ? alt->shape : AN_SH_IDENT);
+      lhs = an_ast_new(P->ctx, AN_ND_EXPR_COND, start, P->pos, ceff, csh);
+      lhs_is_arrow_block = false;
+      lhs_is_postfix = false;
+      continue;
+    } else if (op == '|' && op1 == '|') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_OR; oplen = 2U; is_logical = true;
+      }
+    } else if (op == '&' && op1 == '&') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_AND; oplen = 2U; is_logical = true;
+      }
+    } else if ((op == '=' || op == '!') && op1 == '=') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_EQ; oplen = 3U; /* `===` / `!==`: strict, never coerces */
+      } else {
+        prec = AN_PREC_EQ; oplen = 2U; is_coercing = true; /* `==` / `!=` */
+      }
+    } else if (op == '=' && op1 != '>') {
+      if (lhs_is_postfix && nl) { P->pos = pre_ws; break; }
+      prec = AN_PREC_ASSIGN; oplen = 1U; right_assoc = true; is_assign = true;
+    } else if ((op == '+' || op == '-' || op == '%' || op == '&' || op == '|' || op == '^') && op1 == '=') {
+      prec = AN_PREC_ASSIGN; oplen = 2U; right_assoc = true; is_assign = true;
+    } else if (op == '*' && op1 == '*') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_EXP; oplen = 2U; right_assoc = true; is_coercing = true;
+      }
+    } else if ((op == '*' || op == '/') && op1 == '=') {
+      prec = AN_PREC_ASSIGN; oplen = 2U; right_assoc = true; is_assign = true;
+    } else if (op == '<' && op1 == '<') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_SHIFT; oplen = 2U; is_coercing = true;
+      }
+    } else if (op == '>' && op1 == '>') {
+      if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '>') {
+        if (P->pos + 3U < P->end && P->src[P->pos + 3U] == '=') {
+          prec = AN_PREC_ASSIGN; oplen = 4U; right_assoc = true; is_assign = true;
+        } else {
+          prec = AN_PREC_SHIFT; oplen = 3U; is_coercing = true;
+        }
+      } else if (P->pos + 2U < P->end && P->src[P->pos + 2U] == '=') {
+        prec = AN_PREC_ASSIGN; oplen = 3U; right_assoc = true; is_assign = true;
+      } else {
+        prec = AN_PREC_SHIFT; oplen = 2U; is_coercing = true;
+      }
+    } else if ((op == '<' || op == '>') && op1 == '=') {
+      prec = AN_PREC_REL; oplen = 2U; is_coercing = true;
+    } else if (op == '<' || op == '>') {
+      prec = AN_PREC_REL; oplen = 1U; is_coercing = true;
+    } else if (op == '+' || op == '-') {
+      prec = AN_PREC_ADD; oplen = 1U; is_coercing = true;
+    } else if (op == '*' || op == '/' || op == '%') {
+      prec = AN_PREC_MUL; oplen = 1U; is_coercing = true;
+    } else if (op == '|') {
+      prec = AN_PREC_BIT_OR; oplen = 1U; is_coercing = true;
+    } else if (op == '^') {
+      prec = AN_PREC_BIT_XOR; oplen = 1U; is_coercing = true;
+    } else if (op == '&') {
+      prec = AN_PREC_BIT_AND; oplen = 1U; is_coercing = true;
+    } else if (op == 'i' && an_ast_kw_at(P, P->pos, "in", 2U)) {
+      prec = AN_PREC_REL; oplen = 2U; is_coercing = true;
+    } else if (op == 'i' && an_ast_kw_at(P, P->pos, "instanceof", 10U)) {
+      prec = AN_PREC_REL; oplen = 10U; is_instanceof = true;
+    } else {
+      P->pos = pre_ws;
+      break;
+    }
+
+    if (prec < min_prec) {
+      P->pos = pre_ws;
+      break;
+    }
+
+    P->pos += oplen;
+    an_ast_node_t *rhs = an_ast_parse_expr(P, right_assoc ? prec : (prec + 1), depth + 1U);
+    uint8_t beff = an_eff_max(lhs->eff, rhs ? rhs->eff : AN_EFF_UNKNOWN);
+    uint8_t bsh = AN_SH_PRIM;
+    if (is_assign) {
+      beff = AN_EFF_EFFECTFUL;
+      bsh = rhs ? rhs->shape : AN_SH_IDENT;
+    } else if (is_comma) {
+      bsh = rhs ? rhs->shape : AN_SH_IDENT;
+    } else if (is_logical) {
+      bsh = lhs->shape | (rhs ? rhs->shape : AN_SH_IDENT);
+    } else if (is_instanceof) {
+      beff = an_eff_max(beff, AN_EFF_UNKNOWN);
+    } else if (is_coercing) {
+      uint8_t u_sh = lhs->shape | (rhs ? rhs->shape : 0U);
+      if ((u_sh & AN_SH_NON_PRIM) != 0U) beff = an_eff_max(beff, AN_EFF_UNKNOWN);
+    }
+    lhs = an_ast_new(P->ctx, is_assign ? AN_ND_EXPR_ASSIGN : AN_ND_EXPR_BINARY, start, P->pos, beff, bsh);
+    lhs_is_arrow_block = false;
+    lhs_is_postfix = false;
+  }
+
+  return lhs;
+}
+
+/* Parse a BindingPattern (`ident`, `{ ... }`, `[ ... ]`) in a declarator, evaluating any computed
+ * property keys and default value expressions! */
+static an_ast_node_t *an_ast_parse_pattern(an_ast_p_t *P, bool is_var, uint32_t depth, an_str_t *out_single_ident) {
+  uint32_t start = P->pos;
+  if (out_single_ident) *out_single_ident = (an_str_t){ NULL, 0U, false };
+  if (depth > AN_AST_MAX_DEPTH || P->ctx->buf->oom) {
+    P->pos = P->end;
+    return an_ast_new(P->ctx, AN_ND_PAT_DESTRUCTURE, start, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+  }
+  an_ast_skip_ws(P);
+  if (P->pos >= P->end) {
+    return an_ast_new(P->ctx, AN_ND_PAT_IDENT, start, P->pos, AN_EFF_PURE, AN_SH_IDENT);
+  }
+
+  uint8_t b = P->src[P->pos];
+  if (b == '{') {
+    P->pos++;
+    uint8_t peff = AN_EFF_PURE;
+    bool closed = false;
+    while (P->pos < P->end && !P->ctx->buf->oom) {
+      uint32_t ig = P->pos;
+      an_ast_skip_ws(P);
+      if (P->pos >= P->end) break;
+      if (P->src[P->pos] == '}') { P->pos++; closed = true; break; }
+      if (P->src[P->pos] == ',') { P->pos++; continue; }
+      if (P->pos + 2U < P->end && P->src[P->pos] == '.' && P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.') {
+        P->pos += 3U;
+        an_ast_node_t *rp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+        if (rp) peff = an_eff_max(peff, rp->eff);
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+        continue;
+      }
+      if (P->src[P->pos] == '[') {
+        P->pos++;
+        an_ast_node_t *ck = an_ast_parse_expr(P, AN_PREC_COMMA, depth + 1U);
+        if (ck) peff = an_eff_max(peff, ck->eff);
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ']') P->pos++;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_node_t *sp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+          if (sp) peff = an_eff_max(peff, sp->eff);
+        }
+      } else if (P->src[P->pos] == '\'' || P->src[P->pos] == '"') {
+        an_ast_scan_string(P, NULL, NULL);
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_node_t *sp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+          if (sp) peff = an_eff_max(peff, sp->eff);
+        }
+      } else if (P->src[P->pos] >= '0' && P->src[P->pos] <= '9') {
+        P->pos++;
+        while (P->pos < P->end && (an_is_id_cont_at(P->src, P->pos, P->end) || P->src[P->pos] == '.')) P->pos++;
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_node_t *sp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+          if (sp) peff = an_eff_max(peff, sp->eff);
+        }
+      } else if (an_at_id_start(P->src, P->pos, P->end)) {
+        uint32_t ks = 0, ke = 0;
+        an_ast_scan_ident(P, &ks, &ke);
+        an_ast_skip_ws(P);
+        if (P->pos < P->end && P->src[P->pos] == ':') {
+          P->pos++;
+          an_ast_node_t *sp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+          if (sp) peff = an_eff_max(peff, sp->eff);
+        } else if (P->ctx->root_scope) {
+          an_scope_bind_raw(P->ctx, P->ctx->root_scope, ks, ke, is_var, AN_SH_IDENT);
+        }
+      }
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == '=' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
+        P->pos++;
+        an_ast_node_t *def = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+        if (def) peff = an_eff_max(peff, def->eff);
+      }
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+      if (P->pos == ig) P->pos++;
+    }
+    if (!closed) peff = an_eff_max(peff, AN_EFF_UNKNOWN);
+    return an_ast_new(P->ctx, AN_ND_PAT_DESTRUCTURE, start, P->pos, peff, AN_SH_IDENT);
+  }
+
+  if (b == '[') {
+    P->pos++;
+    uint8_t peff = AN_EFF_PURE;
+    bool closed = false;
+    while (P->pos < P->end && !P->ctx->buf->oom) {
+      uint32_t ig = P->pos;
+      an_ast_skip_ws(P);
+      if (P->pos >= P->end) break;
+      if (P->src[P->pos] == ']') { P->pos++; closed = true; break; }
+      if (P->src[P->pos] == ',') { P->pos++; continue; }
+      if (P->pos + 2U < P->end && P->src[P->pos] == '.' && P->src[P->pos + 1U] == '.' && P->src[P->pos + 2U] == '.') {
+        P->pos += 3U;
+      }
+      an_ast_node_t *sp = an_ast_parse_pattern(P, is_var, depth + 1U, NULL);
+      if (sp) peff = an_eff_max(peff, sp->eff);
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == '=' && !(P->pos + 1U < P->end && P->src[P->pos + 1U] == '=')) {
+        P->pos++;
+        an_ast_node_t *def = an_ast_parse_expr(P, AN_PREC_ASSIGN, depth + 1U);
+        if (def) peff = an_eff_max(peff, def->eff);
+      }
+      an_ast_skip_ws(P);
+      if (P->pos < P->end && P->src[P->pos] == ',') P->pos++;
+      if (P->pos == ig) P->pos++;
+    }
+    if (!closed) peff = an_eff_max(peff, AN_EFF_UNKNOWN);
+    return an_ast_new(P->ctx, AN_ND_PAT_DESTRUCTURE, start, P->pos, peff, AN_SH_IDENT);
+  }
+
+  uint32_t is = 0, ie = 0;
+  if (an_ast_scan_ident(P, &is, &ie)) {
+    if (out_single_ident) *out_single_ident = an_decode_ident_utf8(P->ctx, is, ie);
+    return an_ast_new(P->ctx, AN_ND_PAT_IDENT, start, P->pos, AN_EFF_PURE, AN_SH_IDENT);
+  }
+  return an_ast_new(P->ctx, AN_ND_PAT_IDENT, start, P->pos, AN_EFF_UNKNOWN, AN_SH_IDENT);
+}
+
+static void an_apply_ast_effect(an_ctx_t *c, uint8_t eff) {
+  if (eff == AN_EFF_EFFECTFUL) c->has_side_effect = true;
+  else if (eff == AN_EFF_UNKNOWN) c->has_unknown_effect = true;
+}
+
+static void an_flush_eval_span(an_ctx_t *c, uint32_t span_end) {
+  if (!c->eval_span_active) return;
+  uint8_t kind = c->eval_span_kind;
+  uint32_t start = c->eval_span_start;
+  uint32_t var_kind = c->eval_span_var_kind;
+  bool ambig = c->eval_span_ambiguous;
+  c->eval_span_active = false;
+  c->eval_span_ambiguous = false;
+  c->eval_span_kind = AN_SPAN_NONE;
+
+  if (span_end > c->len) span_end = c->len;
+  if (start >= span_end || c->buf->oom) return;
+
+  an_ast_p_t P;
+  P.ctx = c;
+  P.src = c->src;
+  P.pos = start;
+  P.end = span_end;
+  P.open_ternaries = 0U;
+  P.enum_self_name = (an_str_t){ NULL, 0U, false };
+  P.in_cjs_value = (kind == AN_SPAN_CJS_VALUE);
+
+  an_ast_skip_ws(&P);
+  if (P.pos >= P.end) return;
+
+  uint8_t eff = ambig ? AN_EFF_UNKNOWN : AN_EFF_PURE;
+  if (kind == AN_SPAN_DECLARATOR) {
+    bool is_var = (var_kind == TMT_AN_DECL_VAR);
+    an_str_t single_id = { NULL, 0U, false };
+    an_ast_node_t *pat = an_ast_parse_pattern(&P, is_var, 0U, &single_id);
+    if (pat) eff = an_eff_max(eff, pat->eff);
+    an_ast_skip_ws(&P);
+    if (!c->plain_js && P.pos < P.end && P.src[P.pos] == '!' &&
+        !(P.pos + 1U < P.end && P.src[P.pos + 1U] == '=')) {
+      P.pos++;
+      an_ast_skip_ws(&P);
+    }
+    an_ast_node_t *tannot = NULL;
+    if (!c->plain_js && P.pos < P.end && P.src[P.pos] == ':') {
+      P.pos++;
+      tannot = an_ast_parse_ts_type(&P, false, 0U);
+      an_ast_skip_ws(&P);
+    }
+    an_ast_node_t *init = NULL;
+    uint8_t bind_shape = AN_SH_PRIM;
+    if (P.pos < P.end && P.src[P.pos] == '=' && !(P.pos + 1U < P.end && P.src[P.pos + 1U] == '=')) {
+      P.pos++;
+      init = an_ast_parse_expr(&P, AN_PREC_ASSIGN, 0U);
+      if (init) {
+        eff = an_eff_max(eff, init->eff);
+        bind_shape = init->shape;
+      }
+      if (pat && pat->kind == AN_ND_PAT_DESTRUCTURE) {
+        eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+      }
+    }
+    if (single_id.ptr && c->root_scope) {
+      an_scope_bind_str(c, c->root_scope, single_id, is_var, bind_shape);
+    }
+    an_ast_skip_ws(&P);
+    if (P.pos < P.end && P.src[P.pos] == ';') { P.pos++; an_ast_skip_ws(&P); }
+    if (P.pos < P.end) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+
+    an_ast_node_t *decl_nd = an_ast_new(c, AN_ND_VAR_DECLARATOR, start, span_end, eff, bind_shape);
+    an_ast_add_child(decl_nd, pat);
+    an_ast_add_child(decl_nd, tannot);
+    an_ast_add_child(decl_nd, init);
+    an_ast_add_top(c, decl_nd);
+  } else {
+    an_ast_node_t *expr = an_ast_parse_expr(&P, AN_PREC_COMMA, 0U);
+    if (expr) eff = an_eff_max(eff, expr->eff);
+    an_ast_skip_ws(&P);
+    if (P.pos < P.end && P.src[P.pos] == ';') { P.pos++; an_ast_skip_ws(&P); }
+    if (P.pos < P.end) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+
+    an_ast_node_t *exp_nd = an_ast_new(c, AN_ND_EXPORT_EXPR, start, span_end, eff, expr ? expr->shape : AN_SH_IDENT);
+    an_ast_add_child(exp_nd, expr);
+    an_ast_add_top(c, exp_nd);
+  }
+
+  an_apply_ast_effect(c, eff);
+}
+
+static void an_flush_top_class(an_ctx_t *c, uint32_t class_end) {
+  if (c->top_class_start == TMT_AN_NONE) return;
+  uint32_t start = c->top_class_start;
+  c->top_class_start = TMT_AN_NONE;
+  if (class_end > c->len) class_end = c->len;
+  if (start >= class_end || c->buf->oom) return;
+
+  an_ast_p_t P;
+  P.ctx = c;
+  P.src = c->src;
+  P.pos = start;
+  P.end = class_end;
+  P.open_ternaries = 0U;
+  P.enum_self_name = (an_str_t){ NULL, 0U, false };
+  P.in_cjs_value = false;
+
+  an_ast_node_t *cls = an_ast_parse_class(&P, 0U);
+  if (cls) {
+    cls->kind = AN_ND_CLASS_DECL;
+    an_ast_add_top(c, cls);
+    an_apply_ast_effect(c, cls->eff);
+  }
+}
+
+static void an_ast_eval_enum(an_ctx_t *c, uint32_t p) {
+  uint32_t save = c->pos;
+  c->pos = p;
+  an_skip_ws_and_comments(c);
+  uint32_t ns = 0, ne = 0;
+  an_str_t enum_name = { NULL, 0U, false };
+  if (c->pos < c->len && an_at_id_start(c->src, c->pos, c->len)) {
+    an_scan_ident(c, &ns, &ne);
+    enum_name = an_decode_ident_utf8(c, ns, ne);
+    if (c->root_scope) an_scope_bind_str(c, c->root_scope, enum_name, false, AN_SH_PLAIN_OBJ);
+    an_skip_ws_and_comments(c);
+  }
+  if (c->pos >= c->len || c->src[c->pos] != '{') {
+    c->pos = save;
+    return;
+  }
+  uint32_t body_open = c->pos;
+  an_ast_p_t P;
+  P.ctx = c;
+  P.src = c->src;
+  P.pos = body_open;
+  P.end = c->len;
+  P.open_ternaries = 0U;
+  P.enum_self_name = enum_name;
+  P.in_cjs_value = false;
+  c->pos = save;
+
+  P.pos++; /* consume '{' */
+  uint8_t eff = AN_EFF_PURE;
+  bool closed = false;
+  while (P.pos < P.end && !c->buf->oom) {
+    uint32_t ig = P.pos;
+    an_ast_skip_ws(&P);
+    if (P.pos >= P.end) break;
+    if (P.src[P.pos] == '}') { P.pos++; closed = true; break; }
+    if (P.src[P.pos] == ',') { P.pos++; continue; }
+    /* Member name: ident or string (computed `[...]` in enum is effectful/non-const) */
+    if (P.src[P.pos] == '\'' || P.src[P.pos] == '"') {
+      an_ast_scan_string(&P, NULL, NULL);
+    } else if (an_at_id_start(P.src, P.pos, P.end)) {
+      an_ast_scan_ident(&P, NULL, NULL);
+    } else {
+      eff = AN_EFF_EFFECTFUL;
+      break;
+    }
+    an_ast_skip_ws(&P);
+    if (P.pos < P.end && P.src[P.pos] == '=' && !(P.pos + 1U < P.end && P.src[P.pos + 1U] == '=')) {
+      P.pos++;
+      an_ast_node_t *init = an_ast_parse_expr(&P, AN_PREC_ASSIGN, 1U);
+      if (init) {
+        eff = an_eff_max(eff, init->eff);
+        /* In enum member initializers, object/array/template/conditional/function forms run non-trivial TS emit or effects */
+        if (init->kind == AN_ND_EXPR_OBJECT || init->kind == AN_ND_EXPR_ARRAY ||
+            init->kind == AN_ND_EXPR_FN || init->kind == AN_ND_EXPR_CLASS) {
+          eff = AN_EFF_EFFECTFUL;
+        }
+      }
+    }
+    an_ast_skip_ws(&P);
+    if (P.pos < P.end && P.src[P.pos] == ',') P.pos++;
+    if (P.pos == ig) P.pos++;
+  }
+  if (!closed) eff = an_eff_max(eff, AN_EFF_UNKNOWN);
+  an_ast_node_t *en_nd = an_ast_new(c, AN_ND_ENUM_DECL, p, P.pos, eff, AN_SH_PLAIN_OBJ);
+  an_ast_add_top(c, en_nd);
+  an_apply_ast_effect(c, eff);
+}
+
+static uint32_t an_compute_arrow_expr_end(an_ctx_t *c, uint32_t body_start) {
+  an_ast_p_t P;
+  P.ctx = c;
+  P.src = c->src;
+  P.pos = body_start;
+  P.end = c->len;
+  P.open_ternaries = 0U;
+  P.enum_self_name = (an_str_t){ NULL, 0U, false };
+  P.in_cjs_value = false;
+  (void)an_ast_parse_expr(&P, AN_PREC_ASSIGN, 0U);
+  return P.pos;
+}
+
+static void an_check_paren_cjs_params(an_ctx_t *c) {
+  /* Called with c->pos at `(` when c->check_cjs && c->param_list_paren_depth == 0.
+   * Fast filter: member calls `obj.fn(...)` and control headers `if/while/for/with/switch (...)`
+   * never open a function/arrow/`catch` parameter list. */
+  if (c->prev_tok == PREV_CTRL_KW) return;
+  uint32_t k = an_skip_ws_back(c->src, c->pos);
+  if (an_word_before(c, k, "switch", 6U)) return;
+  bool is_catch = an_word_before(c, k, "catch", 5U);
+  if (!is_catch && c->prev_tok == PREV_EXPR_END) {
+    /* Preceded by an identifier or `]` / `)`. Check if member call `obj.foo(...)` or top-level call `foo(...)`. */
+    uint32_t id_s = k;
+    while (id_s > 0U && c->src[id_s - 1U] < 0x80U && (tmt_id_lut[c->src[id_s - 1U]] & 2U) != 0U) id_s--;
+    uint32_t before_id = an_skip_ws_back(c->src, id_s);
+    if (before_id > 0U && c->src[before_id - 1U] == '.') return; /* `obj.foo(...)` is always a call */
+    if (c->brace_depth == 0U && !an_word_before(c, k, "async", 5U)) {
+      /* At top-level outside `{ ... }`, `foo(...)` is a parameter list only after `function [*] foo`. */
+      uint32_t fn_k = before_id;
+      if (fn_k > 0U && c->src[fn_k - 1U] == '*') fn_k = an_skip_ws_back(c->src, fn_k - 1U);
+      if (!an_word_before(c, fn_k, "function", 8U)) return;
+    }
+  }
+
+  uint32_t open_p = c->pos;
+  uint32_t save = c->pos;
+  an_skip_balanced(c, '(', ')');
+  uint32_t close_p = c->pos;
+  an_skip_ws_and_comments(c);
+  uint32_t after = c->pos;
+  c->pos = save;
+  if (after >= c->len) return;
+
+  if (is_catch && c->src[after] == '{') {
+    uint8_t sh = 0U;
+    an_collect_paren_cjs_shadow(c, open_p, close_p, &sh);
+    c->next_fn_body_brace = after;
+    c->next_fn_body_shadow = sh;
+    c->next_fn_body_is_catch = true;
+    return;
+  }
+
+  /* Arrow parameter list `(params) [: RetType] =>` */
+  bool can_arrow = (c->prev_tok != PREV_EXPR_END) || an_word_before(c, k, "async", 5U);
+  if (can_arrow && an_arrow_follows(c, after)) {
+    uint8_t sh = 0U;
+    an_collect_paren_cjs_shadow(c, open_p, close_p, &sh);
+    /* Locate `=>` */
+    uint32_t arrow_p = after;
+    if (c->src[arrow_p] == ':') {
+      an_ast_p_t TP = { c, c->src, arrow_p + 1U, c->len, 0U, { NULL, 0U, false }, false };
+      (void)an_ast_parse_ts_type(&TP, true, 0U);
+      an_ast_skip_ws(&TP);
+      arrow_p = TP.pos;
+    }
+    if (arrow_p + 1U < c->len && c->src[arrow_p] == '=' && c->src[arrow_p + 1U] == '>') {
+      c->pos = arrow_p + 2U;
+      an_skip_ws_and_comments(c);
+      uint32_t body_p = c->pos;
+      c->pos = save;
+      c->param_list_shadow = sh;
+      c->param_list_paren_depth = c->paren_depth + 1U;
+      if (body_p < c->len && c->src[body_p] == '{') {
+        c->next_fn_body_brace = body_p;
+        c->next_fn_body_shadow = sh;
+      } else if (sh != 0U && body_p < c->len) {
+        c->pending_arrow_expr_shadow = sh;
+        c->pending_arrow_expr_end = an_compute_arrow_expr_end(c, body_p);
+      }
+    }
+    return;
+  }
+
+  /* Function / method / constructor / accessor body `(params) [: RetType] {` */
+  uint32_t brace_p = TMT_AN_NONE;
+  if (c->src[after] == '{') {
+    brace_p = after;
+  } else if (!c->plain_js && c->src[after] == ':' && !an_ternary_open_here(c)) {
+    an_ast_p_t TP = { c, c->src, after + 1U, c->len, 0U, { NULL, 0U, false }, false };
+    (void)an_ast_parse_ts_type(&TP, false, 0U);
+    an_ast_skip_ws(&TP);
+    if (TP.pos < c->len && c->src[TP.pos] == '{') brace_p = TP.pos;
+  }
+  if (brace_p != TMT_AN_NONE) {
+    uint8_t sh = 0U;
+    an_collect_paren_cjs_shadow(c, open_p, close_p, &sh);
+    c->next_fn_body_brace = brace_p;
+    c->next_fn_body_shadow = sh;
+    c->param_list_shadow = sh;
+    c->param_list_paren_depth = c->paren_depth + 1U;
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * Main module analyzer (Arena AST + Scoped SIMD Body Skip)
  * ------------------------------------------------------------------------- */
 
 bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_result_t *out) {
@@ -3540,6 +6407,24 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   ctx.non_ascii = (opts & TMT_AN_OPT_HAS_NON_ASCII) != 0;
   ctx.prev_tok = PREV_STMT_START;
   ctx.buf = &out->buf;
+  an_arena_init(&ctx.arena);
+  ctx.top_class_start = TMT_AN_NONE;
+  ctx.next_fn_body_brace = TMT_AN_NONE;
+  ctx.init_coerce_depth = UINT32_MAX;
+  ctx.init_object_depth = UINT32_MAX;
+  {
+    const uint8_t *bp = (const uint8_t *)memchr(src, '\\', len);
+    if (bp != NULL) {
+      ctx.has_backslash = true;
+      const uint8_t *end_p = src + len;
+      while (bp && bp + 1U < end_p) {
+        if (bp[1] == 'u') { ctx.has_u_escape = true; break; }
+        bp = (const uint8_t *)memchr(bp + 1U, '\\', (size_t)(end_p - (bp + 1U)));
+      }
+    }
+  }
+  ctx.root_scope = an_scope_push(&ctx, true, false, 0U);
+  ctx.program_ast = an_ast_new(&ctx, AN_ND_PROGRAM, 0U, len, AN_EFF_PURE, 0U);
 
   /* Skip UTF-8 BOM if present */
   if (len >= 3U && src[0] == 0xEFU && src[1] == 0xBBU && src[2] == 0xBFU) {
@@ -3571,6 +6456,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
      * is not evaluated, so it takes the fast path again. So does an expression statement: it is an
      * effect already, and only its extent matters. */
     if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth &&
+        !(ctx.has_u_escape && ctx.check_cjs) &&
         (!an_in_init(&ctx) || ctx.expr_stmt_init ||
          (ctx.class_body_depth > 0 && ctx.brace_depth > ctx.class_body_depth) ||
          (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth) ||
@@ -3603,11 +6489,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
 
     uint8_t b = src[ctx.pos];
+    bool ast_owns_effect = ctx.eval_span_active || (ctx.top_class_start != TMT_AN_NONE);
 
     /* What converts an operand to a primitive in an evaluated initializer: an arithmetic, bitwise, relational or
      * equality operator, `in`, and a template (its substitutions). Read here, before the branches that consume
      * some of them. A regular expression counts too, which errs on the safe side. */
-    if (an_in_evaluated_init(&ctx)) {
+    if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
       uint8_t b1 = ctx.pos + 1U < len ? src[ctx.pos + 1U] : 0U;
       bool converts =
         b == '+' || b == '-' || b == '*' || b == '%' || b == '&' || b == '|' || b == '^' || b == '~' || b == '`' ||
@@ -3727,7 +6614,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
         an_begin_expression_statement(&ctx);
-      } else if (an_in_evaluated_init(&ctx) && ctx.prev_tok == PREV_EXPR_END) {
+      } else if (!ast_owns_effect && an_in_evaluated_init(&ctx) && ctx.prev_tok == PREV_EXPR_END) {
         ctx.has_side_effect = true; /* Tagged template: calls the tag function */
       }
       ctx.stmt_start_ident = false;
@@ -3752,7 +6639,19 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.stmt_start_ident = false;
       bool expr_body = ctx.pos == ctx.function_body ||
                        an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
+      bool at_next_fn_brace = (ctx.pos == ctx.next_fn_body_brace);
+      bool is_fn_brace = (at_next_fn_brace && !ctx.next_fn_body_is_catch) || (ctx.pos == ctx.function_body) ||
+                         ctx.pending_arrow_block || (an_in_init(&ctx) && ctx.pending_deferred_body);
+      uint8_t extra_sh = ctx.pending_scope_shadow;
+      ctx.pending_scope_shadow = 0U;
+      if (at_next_fn_brace) {
+        extra_sh |= ctx.next_fn_body_shadow;
+        ctx.next_fn_body_shadow = 0U;
+        ctx.next_fn_body_is_catch = false;
+        ctx.next_fn_body_brace = TMT_AN_NONE;
+      }
       ctx.brace_depth++;
+      an_scope_push(&ctx, is_fn_brace, false, extra_sh);
       /* A TSX type literal can contain a call signature starting with <T>.
        * Keep the annotation context through its members and nested literals. */
       if (ctx.is_tsx && !ctx.plain_js && !type_literal_depth &&
@@ -3785,17 +6684,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         uint64_t bit = (uint64_t)1 << (ctx.brace_depth & 63U);
         if (in_expr) ctx.brace_in_expr[ctx.brace_depth >> 6] |= bit;
         else ctx.brace_in_expr[ctx.brace_depth >> 6] &= ~bit;
-        if (in_expr && !expr_body && an_in_evaluated_init(&ctx)) {
+        if (!ast_owns_effect && in_expr && !expr_body && an_in_evaluated_init(&ctx)) {
           /* An operator of the same initializer that is not inside this literal may reach it through other
            * expressions (`+(0, { valueOf })`, `+(null ?? { valueOf })`, a comment in between). */
           uint32_t at = ctx.brace_depth - 1U;
           if (ctx.init_object_depth == UINT32_MAX || at > ctx.init_object_depth) ctx.init_object_depth = at;
           if (ctx.init_coerce_depth <= ctx.init_object_depth) ctx.has_unknown_effect = true;
-        }
-        if (in_expr && an_in_evaluated_init(&ctx) && an_coercing_operator_before(src, ctx.pos)) {
-          /* `+{ valueOf() { ... } }`, `${{ toString: f }}`: converting an object literal to a primitive calls
-           * what it defines, however the key is spelled. */
-          ctx.has_unknown_effect = true;
         }
       }
       if (ctx.in_class_decl && ctx.class_body_depth == 0 &&
@@ -3820,7 +6714,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == type_literal_depth) type_literal_depth = 0;
       bool closes_expr_brace = ctx.brace_depth > 1U && ctx.brace_depth < 256U &&
                                (ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U;
-      if (ctx.brace_depth > 0U && ctx.brace_depth < 256U && an_in_evaluated_init(&ctx) &&
+      if (!ast_owns_effect && ctx.brace_depth > 0U && ctx.brace_depth < 256U && an_in_evaluated_init(&ctx) &&
           ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U)) {
         /* `({ valueOf() { ... } }) + 1` */
         uint32_t saved = ctx.pos;
@@ -3833,12 +6727,16 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.pos = saved;
       }
       if (ctx.brace_depth > 0) ctx.brace_depth--;
+      an_scope_pop_expired(&ctx);
       if (ctx.in_class_decl && ctx.nested_class_in_extends > 0 &&
           ctx.brace_depth == ctx.class_decl_brace_depth) {
         ctx.nested_class_in_extends--;
       }
       if (ctx.class_body_depth > 0 && ctx.brace_depth < ctx.class_body_depth) {
         ctx.class_body_depth = 0;
+        if (ctx.brace_depth == 0 && ctx.top_class_start != TMT_AN_NONE) {
+          an_flush_top_class(&ctx, ctx.pos + 1U);
+        }
       }
       /* Inside an initializer, a `}` that closes a function or arrow body, or that returns to the
        * statement's own depth (object literal, class body), ends an operand: a call, a division or
@@ -3921,20 +6819,24 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
 
     /* Punctuation */
     if (b == ';') {
+      uint32_t semi_pos = ctx.pos;
       ctx.pos++;
       ctx.stmt_start_ident = false;
       if (ctx.brace_depth == 0) {
         ctx.in_type_stmt = false;
         ctx.type_wait_rhs = false;
         ctx.ternary_depth = 0;
-        an_end_init(&ctx);
+        an_end_init_at(&ctx, semi_pos);
       }
+      an_scope_pop_expired(&ctx);
       ctx.prev_tok = PREV_STMT_START;
       continue;
     }
     if (b == ',') {
+      uint32_t comma_pos = ctx.pos;
       ctx.pos++;
       ctx.stmt_start_ident = false;
+      an_scope_pop_expired(&ctx);
       if (an_in_pattern_default(&ctx) && an_nesting(&ctx) == ctx.pattern_default_nesting) {
         ctx.pattern_default_nesting = 0;
       }
@@ -3946,6 +6848,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       }
       if (an_in_init(&ctx) && an_at_statement_depth(&ctx) &&
           !(ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0)) {
+        if (!ctx.in_default_expr && ctx.eval_span_active) {
+          an_flush_eval_span(&ctx, comma_pos);
+        }
         an_reset_deferred(&ctx);
         /* A top-level `,` separates declarators. `export default` takes a single expression, so
          * nothing is declared after a `,` there. */
@@ -3957,12 +6862,18 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           an_skip_ws_and_comments(&ctx);
           uint32_t pattern_start = ctx.pos;
           an_parse_binding_pattern(&ctx, ctx.export_var_stmt_start, ctx.export_var_kind, ctx.export_var_flags, 0);
+          if (!(ctx.export_var_flags & TMT_AN_FLAG_TYPE_ONLY)) {
+            an_begin_eval_span(&ctx, AN_SPAN_DECLARATOR, pattern_start, ctx.export_var_kind);
+          }
           ctx.prev_tok = PREV_EXPR_END;
           if (pattern_start < len && (src[pattern_start] == '{' || src[pattern_start] == '[')) {
             ctx.pos = pattern_start;
             ctx.prev_tok = PREV_OTHER;
           }
           continue;
+        }
+        if (ctx.in_top_var) {
+          an_begin_eval_span(&ctx, AN_SPAN_DECLARATOR, ctx.pos, ctx.top_var_kind);
         }
       }
       ctx.prev_tok = PREV_OTHER;
@@ -4056,7 +6967,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             if (!(ctx.init_phase == AN_INIT_TYPE && ctx.type_angle_open > 0)) {
               /* A binding pattern reads the properties of the value, or iterates it: a getter, a proxy or an
                * iterator of the value runs, as with a member access. */
-              if ((ctx.in_export_var || ctx.in_top_var) && ctx.decl_destructures) {
+              if (!ast_owns_effect && (ctx.in_export_var || ctx.in_top_var) && ctx.decl_destructures) {
                 /* Even a literal value reads through its prototype chain (`{ __proto__: p }`, a name it does not
                  * define, the iterator of an array), where other code may have put a getter. */
                 ctx.has_unknown_effect = true;
@@ -4066,11 +6977,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
               ctx.type_angle_open = 0;
             }
           } else if (an_in_pattern_default(&ctx)) {
-            if (an_in_evaluated_init(&ctx)) ctx.has_side_effect = true;
+            if (!ast_owns_effect && an_in_evaluated_init(&ctx)) ctx.has_side_effect = true;
           } else if (an_in_evaluated_init(&ctx)) {
             ctx.pattern_default_nesting = an_nesting(&ctx);
           }
-        } else if (an_in_evaluated_init(&ctx)) {
+        } else if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
           /* An assignment in the evaluated expression. Parameter defaults are not seen here: a
            * parameter list is not evaluated. */
           ctx.has_side_effect = true;
@@ -4093,7 +7004,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true; /* `.5.toFixed(f());`: an expression statement */
         ctx.has_side_effect = true;
-      } else if (an_in_evaluated_init(&ctx)) {
+      } else if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos++;
@@ -4102,7 +7013,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == '@') {
       ctx.stmt_start_ident = false;
-      if (ctx.brace_depth == 0 || (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth)) {
+      if (ctx.brace_depth == 0 || (!ast_owns_effect && ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth)) {
         ctx.has_side_effect = true;
       }
       ctx.pos++;
@@ -4111,12 +7022,15 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     }
     if (b == '(') {
       ctx.stmt_start_ident = false;
+      if (ctx.check_cjs && ctx.param_list_paren_depth == 0U) {
+        an_check_paren_cjs_params(&ctx);
+      }
       if (ctx.brace_depth == 0 && ctx.prev_tok == PREV_STMT_START) {
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
         an_begin_expression_statement(&ctx);
       } else if (ctx.in_class_decl) {
-        if (ctx.prev_tok == PREV_EXPR_END) ctx.has_side_effect = true; /* Call in a class extends clause */
+        if (!ast_owns_effect && ctx.prev_tok == PREV_EXPR_END) ctx.has_side_effect = true; /* Call in a class extends clause */
       } else if (an_in_evaluated_init(&ctx) && !ctx.has_side_effect &&
                  /* `function (` and `function name(` open a parameter list. */
                  !(ctx.pending_deferred_body && ctx.paren_depth == ctx.pending_deferred_paren_depth)) {
@@ -4131,12 +7045,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.params_brace_depth = ctx.brace_depth;
         } else if (after_operand && ctx.brace_depth > 0 && after < len && src[after] == '{') {
           /* `name(...) {` in an object literal defines a method: no call is followed by `{`. */
-          if (an_conversion_hook_before(src, ctx.pos)) ctx.has_unknown_effect = true; /* `+{ valueOf() { ... } }` */
           ctx.pending_arrow_block = false;
           ctx.pending_deferred_body = true;
           ctx.params_brace_depth = ctx.brace_depth;
           ctx.pending_deferred_paren_depth = ctx.paren_depth;
-        } else if (after_operand) {
+        } else if (!ast_owns_effect && after_operand) {
           ctx.has_side_effect = true; /* Function call */
         }
       }
@@ -4159,6 +7072,17 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.deferred_arrow_expr = false;
       }
       ctx.pos++;
+      an_scope_pop_expired(&ctx);
+      if (ctx.param_list_paren_depth > 0U && ctx.paren_depth < ctx.param_list_paren_depth) {
+        ctx.param_list_paren_depth = 0U;
+        ctx.param_list_shadow = 0U;
+        if (ctx.pending_arrow_expr_shadow != 0U) {
+          an_scope_t *asc = an_scope_push(&ctx, true, true, ctx.pending_arrow_expr_shadow);
+          if (asc) asc->arrow_end_pos = ctx.pending_arrow_expr_end;
+          ctx.pending_arrow_expr_shadow = 0U;
+          ctx.pending_arrow_expr_end = 0U;
+        }
+      }
       if (ctx.arrow_params_depth > ctx.paren_depth) ctx.arrow_params_depth = 0;
       if (ctx.dyn_depth > 0 && ctx.dyn_paren_stack[ctx.dyn_depth - 1U] == ctx.paren_depth) {
         uint32_t ridx = ctx.dyn_rec_stack[--ctx.dyn_depth];
@@ -4184,7 +7108,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.has_non_facade = true;
         ctx.has_side_effect = true;
         an_begin_expression_statement(&ctx);
-      } else if (an_in_evaluated_init(&ctx)) {
+      } else if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
         if (ctx.prev_tok == PREV_EXPR_END) {
           ctx.has_unknown_effect = true; /* Index access may invoke a getter */
         } else if (ctx.brace_depth > 0 && !ctx.has_unknown_effect && !ctx.has_side_effect) {
@@ -4209,7 +7133,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             ctx.has_unknown_effect = true;
           }
         }
-      } else if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
+      } else if (!ast_owns_effect && ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
         ctx.has_unknown_effect = true;
       }
       ctx.bracket_depth++;
@@ -4224,13 +7148,14 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.deferred_arrow_expr = false;
       }
       ctx.pos++;
+      an_scope_pop_expired(&ctx);
       ctx.prev_tok = PREV_EXPR_END;
       continue;
     }
     if (b == '?' && ctx.pos + 1U < len && src[ctx.pos + 1U] == '.' &&
         !(ctx.pos + 2U < len && src[ctx.pos + 2U] >= '0' && src[ctx.pos + 2U] <= '9')) {
       ctx.stmt_start_ident = false;
-      if (an_in_evaluated_init(&ctx)) {
+      if (!ast_owns_effect && an_in_evaluated_init(&ctx)) {
         ctx.has_unknown_effect = true;
       }
       ctx.pos += 2U;
@@ -4241,6 +7166,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     /* Keywords & identifiers */
     if (an_at_id_start(src, ctx.pos, len)) {
       uint32_t id_start = ctx.pos;
+      bool cjs_decl_checked = false;
       /* Fast dispatch on first byte for target keywords */
       if (ctx.prev_tok != PREV_DOT && ctx.prev_tok != PREV_DECL_KW) {
         if (b == 'i' && an_match_kw(&ctx, id_start, "import", 6U)) {
@@ -4266,7 +7192,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
               uint32_t p2 = ctx.pos;
               while (p2 < len && an_is_ws(src[p2])) p2++;
               if (p2 >= len || (src[p2] != '(' && src[p2] != '.')) {
-                an_end_init(&ctx);
+                an_end_init_at(&ctx, id_start);
                 ctx.in_type_stmt = false;
               }
             }
@@ -4303,7 +7229,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
             ctx.prev_tok = PREV_EXPR_END;
             continue;
           }
-          an_end_init(&ctx);
+          an_end_init_at(&ctx, id_start);
           ctx.in_type_stmt = false;
           ctx.type_wait_rhs = false;
           ctx.pos = after;
@@ -4312,7 +7238,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         }
 
         if (ctx.in_class_decl && b == 'e' && an_match_kw(&ctx, id_start, "extends", 7U)) {
-          ctx.has_unknown_effect = true;
+          if (!ast_owns_effect) ctx.has_unknown_effect = true;
           ctx.pos = id_start + 7U;
           ctx.prev_tok = PREV_OTHER;
           continue;
@@ -4320,33 +7246,45 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth &&
             b == 's' && an_match_kw(&ctx, id_start, "static", 6U)) {
           ctx.pos = id_start + 6U;
-          uint32_t save_p = ctx.pos;
-          an_skip_ws_and_comments(&ctx);
-          if (ctx.pos < len && src[ctx.pos] == '{') {
-            ctx.has_side_effect = true;
-          } else {
-            ctx.has_unknown_effect = true;
+          if (!ast_owns_effect) {
+            uint32_t save_p = ctx.pos;
+            an_skip_ws_and_comments(&ctx);
+            if (ctx.pos < len && src[ctx.pos] == '{') {
+              ctx.has_side_effect = true;
+            } else {
+              ctx.has_unknown_effect = true;
+            }
+            ctx.pos = save_p;
           }
-          ctx.pos = save_p;
           ctx.prev_tok = PREV_OTHER;
           continue;
         }
 
         if (ctx.check_cjs) {
           if (b == 'r' && an_match_kw(&ctx, id_start, "require", 7U)) {
-            ctx.pos = id_start + 7U;
-            an_parse_require_call(&ctx, id_start);
-            continue;
-          }
-          if (b == 'm' && an_match_kw(&ctx, id_start, "module", 6U)) {
-            ctx.pos = id_start + 6U;
-            an_try_parse_cjs_export(&ctx, id_start, true);
-            continue;
-          }
-          if (b == 'e' && an_match_kw(&ctx, id_start, "exports", 7U)) {
-            ctx.pos = id_start + 7U;
-            an_try_parse_cjs_export(&ctx, id_start, false);
-            continue;
+            cjs_decl_checked = true;
+            if (!an_check_local_cjs_decl(&ctx, id_start, id_start + 7U) &&
+                !an_cjs_is_shadowed(&ctx, AN_SHADOW_REQUIRE)) {
+              ctx.pos = id_start + 7U;
+              an_parse_require_call(&ctx, id_start);
+              continue;
+            }
+          } else if (b == 'm' && an_match_kw(&ctx, id_start, "module", 6U)) {
+            cjs_decl_checked = true;
+            if (!an_check_local_cjs_decl(&ctx, id_start, id_start + 6U) &&
+                !an_cjs_is_shadowed(&ctx, AN_SHADOW_MODULE)) {
+              ctx.pos = id_start + 6U;
+              an_try_parse_cjs_export(&ctx, id_start, true);
+              continue;
+            }
+          } else if (b == 'e' && an_match_kw(&ctx, id_start, "exports", 7U)) {
+            cjs_decl_checked = true;
+            if (!an_check_local_cjs_decl(&ctx, id_start, id_start + 7U) &&
+                !an_cjs_is_shadowed(&ctx, AN_SHADOW_EXPORTS)) {
+              ctx.pos = id_start + 7U;
+              an_try_parse_cjs_export(&ctx, id_start, false);
+              continue;
+            }
           }
         }
       }
@@ -4356,12 +7294,21 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       an_scan_ident(&ctx, &id_s, &id_e);
       uint32_t id_len = id_e - id_s;
       ctx.type_wait_rhs = false;
+      bool after_dot = (ctx.prev_tok == PREV_DOT);
+      if (ctx.check_cjs && !after_dot && !cjs_decl_checked &&
+          (id_len == 6U || id_len == 7U || (ctx.has_u_escape && id_len >= 6U))) {
+        if (!an_check_local_cjs_decl(&ctx, id_s, id_e) && ctx.has_u_escape && ctx.prev_tok != PREV_DECL_KW) {
+          an_str_t dec = an_decode_ident_utf8(&ctx, id_s, id_e);
+          if (dec.escaped && dec.len == 7U && memcmp(dec.ptr, "require", 7U) == 0 &&
+              !an_cjs_is_shadowed(&ctx, AN_SHADOW_REQUIRE)) {
+            an_parse_require_call(&ctx, id_s);
+            continue;
+          }
+        }
+      }
       /* TypeScript `expr as T` / `expr satisfies T`: the operator follows a complete operand on the
        * same line (a line break before it would have ended the statement). A type follows. */
       bool ts_type_operator = false;
-      /* A name after `.` or `?.` is a property name whatever its spelling: it ends an operand and
-       * starts nothing. */
-      bool after_dot = (ctx.prev_tok == PREV_DOT);
       if (!after_dot) {
         bool in_object = ctx.brace_depth > 0 && ctx.brace_depth < 256U &&
                          ((ctx.brace_in_expr[ctx.brace_depth >> 6] >> (ctx.brace_depth & 63U)) & 1U);
@@ -4382,7 +7329,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.nested_class_in_extends++;
       } else if (ctx.in_class_decl && id_len == 7U && memcmp(src + id_s, "extends", 7U) == 0) {
         /* `class extends Base`: directly after `class` the keyword dispatch above is skipped. */
-        ctx.has_unknown_effect = true;
+        if (!ast_owns_effect) ctx.has_unknown_effect = true;
       } else if (an_in_evaluated_init(&ctx)) {
         /* Followed by `:` these words are object literal keys. */
         uint32_t save_p = ctx.pos;
@@ -4393,13 +7340,12 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         bool is_key = (after_id < len && src[after_id] == ':');
         if (is_key) {
           /* `{ new: 1 }`, `{ function: f() }` */
-          if (an_conversion_hook_before(src, id_s + id_len)) ctx.has_unknown_effect = true; /* `{ valueOf: f }` */
         } else if (id_len == 3U && memcmp(src + id_s, "new", 3U) == 0) {
-          ctx.has_side_effect = true;
+          if (!ast_owns_effect) ctx.has_side_effect = true;
         } else if (id_len == 6U && memcmp(src + id_s, "delete", 6U) == 0) {
-          ctx.has_side_effect = true;
+          if (!ast_owns_effect) ctx.has_side_effect = true;
         } else if (id_len == 5U && memcmp(src + id_s, "await", 5U) == 0) {
-          ctx.has_unknown_effect = true; /* Reads `then` of the operand */
+          if (!ast_owns_effect) ctx.has_unknown_effect = true; /* Reads `then` of the operand */
         } else if (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) {
           ctx.pending_arrow_block = false;
           ctx.pending_deferred_body = true;
@@ -4450,6 +7396,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         if (is_abstract_class) {
           /* `abstract class`: the `class` keyword that follows starts the declaration. */
           ctx.has_non_facade = true;
+          if (!ctx.in_type_stmt) ctx.top_class_start = id_s;
           continue;
         }
         if (is_type_decl) {
@@ -4459,19 +7406,44 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         } else {
           ctx.has_non_facade = true;
           if (id_len == 5U && memcmp(src + id_s, "class", 5U) == 0) {
+            if (ctx.top_class_start == TMT_AN_NONE) ctx.top_class_start = id_s;
             ctx.in_class_decl = true;
             ctx.class_decl_brace_depth = ctx.brace_depth;
             ctx.class_decl_paren_depth = ctx.paren_depth;
             ctx.class_decl_bracket_depth = ctx.bracket_depth;
             ctx.nested_class_in_extends = 0;
+            uint32_t sp = ctx.pos, cs = 0, ce = 0;
+            an_skip_ws_and_comments(&ctx);
+            if (!an_match_kw(&ctx, ctx.pos, "extends", 7U) && an_scan_ident(&ctx, &cs, &ce) && ctx.root_scope) {
+              an_scope_bind_raw(&ctx, ctx.root_scope, cs, ce, false, AN_SH_CLASS);
+            }
+            ctx.pos = sp;
+          }
+          bool is_fn_decl =
+            (id_len == 8U && memcmp(src + id_s, "function", 8U) == 0) ||
+            (id_len == 5U && memcmp(src + id_s, "async", 5U) == 0 &&
+             an_match_kw(&ctx, same_line, "function", 8U));
+          if (is_fn_decl && ctx.root_scope) {
+            uint32_t sp = ctx.pos, fs = 0, fe = 0;
+            if (id_len == 5U) ctx.pos = same_line + 8U;
+            an_skip_ws_and_comments(&ctx);
+            if (ctx.pos < len && src[ctx.pos] == '*') { ctx.pos++; an_skip_ws_and_comments(&ctx); }
+            if (an_scan_ident(&ctx, &fs, &fe)) {
+              an_scope_bind_raw(&ctx, ctx.root_scope, fs, fe, true, AN_SH_FN);
+            }
+            ctx.pos = sp;
           }
           bool is_var_decl =
             (id_len == 5U && memcmp(src + id_s, "const", 5U) == 0) ||
             (id_len == 3U && memcmp(src + id_s, "let", 3U) == 0) ||
             (id_len == 3U && memcmp(src + id_s, "var", 3U) == 0);
           if (is_var_decl) {
-            an_end_init(&ctx);
+            uint32_t vkind = (id_len == 5U) ? TMT_AN_DECL_CONST :
+                             (src[id_s] == 'l' ? TMT_AN_DECL_LET : TMT_AN_DECL_VAR);
+            an_end_init_at(&ctx, id_s);
             ctx.in_top_var = true;
+            ctx.top_var_kind = vkind;
+            an_begin_eval_span(&ctx, AN_SPAN_DECLARATOR, ctx.pos, vkind);
           }
           bool is_pure_decl =
             is_var_decl ||
@@ -4635,7 +7607,8 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           type_end = 0;
         }
         if (ends_line) {
-          ctx.has_unknown_effect = true;
+          if (ctx.eval_span_active) ctx.eval_span_ambiguous = true;
+          else ctx.has_unknown_effect = true;
           type_end = 0;
         }
       }
@@ -4657,7 +7630,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       if (type_end != 0) {
         /* The span is read whole, its `>` included: the bracket counted for this `<` is closed. */
         if (ctx.ts_angle_depth > 0U) ctx.ts_angle_depth--;
-        if (member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
+        if (!ast_owns_effect && member && an_in_evaluated_init(&ctx)) ctx.has_unknown_effect = true;
         if (has_import) an_record_type_imports(&ctx, ctx.pos, type_end);
         for (uint32_t p = ctx.pos; p < type_end && !ctx.non_ascii; p++) {
           if (src[p] >= 0x80U) ctx.non_ascii = true;
@@ -4683,7 +7656,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       continue;
     }
     if ((b == '+' || b == '-') && ctx.pos + 1U < len && src[ctx.pos + 1U] == b && an_in_init(&ctx)) {
-      if (an_in_evaluated_init(&ctx)) ctx.has_side_effect = true; /* `++` / `--` write to their operand */
+      if (!ast_owns_effect && an_in_evaluated_init(&ctx)) ctx.has_side_effect = true; /* `++` / `--` write to their operand */
       if (ctx.prev_tok == PREV_EXPR_END) {
         /* Postfix: the operand stays complete, so a line break after it can end the statement. */
         ctx.stmt_start_ident = false;
@@ -4737,6 +7710,16 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
     ctx.prev_tok = PREV_OTHER;
   }
 
+  an_end_init_at(&ctx, len);
+  if (ctx.top_class_start != TMT_AN_NONE) {
+    an_flush_top_class(&ctx, len);
+  }
+  if (!out->buf.oom && !ctx.arena.oom) {
+    an_finalize_cjs_records(&ctx);
+  } else {
+    out->buf.oom = true;
+  }
+  an_arena_free(&ctx.arena);
   free(head.heritage.extra);
   free(parens.extra);
   if (out->buf.oom) {

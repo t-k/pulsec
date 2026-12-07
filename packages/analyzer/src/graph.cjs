@@ -992,7 +992,19 @@ class DependencyGraph {
         return 'none';
       }
     };
-    const changedKeys = list.map(f => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))));
+    const changedKeySet = new Set(
+      list.map(f => (this.fileMap ? normalizeVirtualPath(f) : toPosix(path.resolve(f))))
+    );
+    if (updatedFiles && this.fileMap) {
+      for (const [k, v] of Object.entries(updatedFiles)) {
+        const hadKey = hasOwn(this.fileMap, k);
+        const hasKeyNow = v !== null && v !== undefined;
+        if (hadKey !== hasKeyNow || (hasKeyNow && !sourcesEqual(this.fileMap[k], v))) {
+          changedKeySet.add(k);
+        }
+      }
+    }
+    const changedKeys = Array.from(changedKeySet);
     // Which changed entries existed (and as file vs dir) before this update: a file or directory
     // that appears, disappears, or changes kind can change how any specifier resolves (tsconfig `paths`
     // with several targets, `exports` / `imports` maps, `index.*`, a nearer `node_modules`), so it
@@ -1003,9 +1015,17 @@ class DependencyGraph {
       else kindBefore.set(key, this._knownKind(key));
     }
     if (updatedFiles && this.fileMap) {
+      const mirrorResolverMap = this.resolver && this.resolver.fileMap && this.resolver.fileMap !== this.fileMap
+        ? this.resolver.fileMap
+        : null;
       for (const [k, v] of Object.entries(updatedFiles)) {
-        if (v === null || v === undefined) delete this.fileMap[k];
-        else this.fileMap[k] = v;
+        if (v === null || v === undefined) {
+          delete this.fileMap[k];
+          if (mirrorResolverMap) delete mirrorResolverMap[k];
+        } else {
+          this.fileMap[k] = v;
+          if (mirrorResolverMap) mirrorResolverMap[k] = v;
+        }
       }
     }
 

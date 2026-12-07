@@ -6,7 +6,7 @@ Designed as a reusable foundation for bundlers, linters, tree shakers, increment
 
 ## Features
 
-- **Single-pass C11 + NEON/SSE2 SIMD scanner**: Zero AST allocation, flat `Uint32Array` record wire format, fast bigram block-body SIMD skipping.
+- **Arena AST + NEON/SSE2 SIMD analyzer**: Stack-first bump-arena AST + lexical scope & symbol-shape analysis for module declarations, paired with fast bigram block-body SIMD skipping and a flat `Uint32Array` record wire format.
 - **Complete TS/ESM/CJS syntax coverage**:
   - Static `import` (default, named, namespace, side-effect-only, `import type`, inline `type`, string-literal names, `import defer`, `import source`, `with`/`assert` attributes, TS `import x = require(...)`)
   - Static `export` (`const`/`let`/`var` including destructuring patterns, `function`/`async function*`, `class`/`abstract class`, `enum`/`const enum`, `namespace`/`module`, `interface`/`type`, `declare`, `export default`, `export { ... }`, `export =`, `export as namespace`)
@@ -39,14 +39,12 @@ console.log(graph.getAffectedModules('src/math.ts'));
 
 ## Side-effect status and its limits
 
-`sideEffectStatus` is `pure`, `unknown` or `effectful`. It comes from a single pass over the tokens of the module, without a syntax tree, so it is an estimate that leans to `unknown`:
+`sideEffectStatus` is `pure`, `unknown` or `effectful`. Top-level declarations, classes, enums, and CommonJS export values are parsed into a bump-arena AST with TypeScript type-expression separation, canonical Unicode/string escape decoding, lexical scope tracking (including parameter, block, arrow, and hoisted `var`/`function` shadowing of CommonJS bindings), and module-level value-shape propagation:
 
-- `pure` is reported only for forms the scanner recognizes as free of effects. Treat `unknown` as "may have effects".
-- A declaration that destructures, and an initializer that holds both an object literal and an operator or template outside that literal, are reported `unknown`: converting an object to a primitive can call `valueOf`, `toString` or `Symbol.toPrimitive`. A type can trigger the same answer (`{ b: 1 } as A & { b: 1 }`).
-- An object literal with a key spelled `valueOf` or `toString`, or with a computed key, is reported `unknown` wherever it is.
-- Known gap, where a module with an effect is still reported `pure`: an object whose conversion method is written with an escape in its name and that reaches the operator through a variable (`const o = { \u0076alueOf() { ... } }; export const n = +o;`). Operators on variables are taken to be free of effects.
-
-Do not rely on `pure` alone to drop a module whose correctness matters; pair it with the `sideEffects` field of `package.json`, as bundlers do.
+- `pure` is reported only for forms proven free of module-load effects; treat `unknown` as "may have effects".
+- Destructuring declarations, member/index reads, class `extends` clauses, static class fields, computed keys, and primitive coercions (`+`, `-`, `*`, `/`, `%`, bitwise/relational/`==`/`in`, template substitutions) applied to non-primitive expressions or module-local variables holding objects, arrays, functions, or classes are reported `unknown` (including conversion hooks spelled with Unicode or string escapes such as `{ \u0076alueOf() { ... } }` or `{ "value\u004ff"() { ... } }`, even when reached through a variable).
+- TypeScript type assertions and annotations (`{ b: 1 } as A & { b: 1 }`, `satisfies`), non-coerced object/array literals (`[1 + 2, { a: 1 }]`), and static class methods (`class C { static m() {} }`) are distinguished from runtime operators and reported `pure`.
+- Because static analysis of a single module cannot inspect values imported from external modules or mutations made to built-in prototypes elsewhere, pair `sideEffectStatus` with the `sideEffects` field of `package.json` when dropping modules in production builds.
 
 ## CLI
 
