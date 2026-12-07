@@ -474,6 +474,55 @@ static bool is_restricted_keyword(const uint8_t *src, uint32_t s, uint32_t len) 
   }
 }
 
+/* Hard ECMAScript keywords that can NEVER be local variable bindings (even in sloppy mode).
+ * Excludes contextual keywords (`let`, `of`, `get`, `set`, `async`, `await`, `yield`, `static`,
+ * `public`, `private`, `protected`, `package`, `interface`, `implements`, `eval`, `arguments`). */
+static inline bool is_js_never_binding(const uint8_t *s, uint32_t len) {
+  switch (len) {
+    case 2:
+      return (s[0] == 'i' && (s[1] == 'f' || s[1] == 'n')) ||
+             (s[0] == 'd' && s[1] == 'o');
+    case 3:
+      return (s[0] == 'v' && s[1] == 'a' && s[2] == 'r') ||
+             (s[0] == 'f' && s[1] == 'o' && s[2] == 'r') ||
+             (s[0] == 'n' && s[1] == 'e' && s[2] == 'w') ||
+             (s[0] == 't' && s[1] == 'r' && s[2] == 'y');
+    case 4:
+      return (s[0] == 't' && (memcmp(s, "this", 4) == 0 || memcmp(s, "true", 4) == 0)) ||
+             (s[0] == 'n' && memcmp(s, "null", 4) == 0) ||
+             (s[0] == 'e' && (memcmp(s, "else", 4) == 0 || memcmp(s, "enum", 4) == 0)) ||
+             (s[0] == 'c' && memcmp(s, "case", 4) == 0) ||
+             (s[0] == 'v' && memcmp(s, "void", 4) == 0) ||
+             (s[0] == 'w' && memcmp(s, "with", 4) == 0);
+    case 5:
+      return (s[0] == 'c' && (memcmp(s, "const", 5) == 0 || memcmp(s, "class", 5) == 0 || memcmp(s, "catch", 5) == 0)) ||
+             (s[0] == 'f' && memcmp(s, "false", 5) == 0) ||
+             (s[0] == 'w' && memcmp(s, "while", 5) == 0) ||
+             (s[0] == 'b' && memcmp(s, "break", 5) == 0) ||
+             (s[0] == 't' && memcmp(s, "throw", 5) == 0) ||
+             (s[0] == 's' && memcmp(s, "super", 5) == 0);
+    case 6:
+      return (s[0] == 'r' && memcmp(s, "return", 6) == 0) ||
+             (s[0] == 't' && memcmp(s, "typeof", 6) == 0) ||
+             (s[0] == 'e' && memcmp(s, "export", 6) == 0) ||
+             (s[0] == 'i' && memcmp(s, "import", 6) == 0) ||
+             (s[0] == 's' && memcmp(s, "switch", 6) == 0) ||
+             (s[0] == 'd' && memcmp(s, "delete", 6) == 0);
+    case 7:
+      return (s[0] == 'd' && memcmp(s, "default", 7) == 0) ||
+             (s[0] == 'e' && memcmp(s, "extends", 7) == 0) ||
+             (s[0] == 'f' && memcmp(s, "finally", 7) == 0);
+    case 8:
+      return (s[0] == 'f' && memcmp(s, "function", 8) == 0) ||
+             (s[0] == 'c' && memcmp(s, "continue", 8) == 0) ||
+             (s[0] == 'd' && memcmp(s, "debugger", 8) == 0);
+    case 10:
+      return s[0] == 'i' && memcmp(s, "instanceof", 10) == 0;
+    default:
+      return false;
+  }
+}
+
 static bool is_js_reserved(const char *s, uint32_t len) {
   switch (len) {
     case 2:
@@ -1748,6 +1797,7 @@ typedef struct {
   bool is_default_body;
   bool deopt;
   bool taint; /* holds a direct `eval` or a `with` (or is the function whose var scope such a block shares) */
+  bool has_syms;
   uint32_t next_ord;  /* O(1) amortized mangled-name cursor per scope */
   uint64_t used_mask; /* Ancestor + self bitset for first 64 precomputed mangled names */
 } min_scope_t;
@@ -1970,6 +2020,7 @@ static int32_t scope_push(min_scope_ctx_t *sc, int32_t parent, bool is_function)
   sc->scopes[id].is_default_body = false;
   sc->scopes[id].deopt = (parent >= 0) ? sc->scopes[parent].deopt : false;
   sc->scopes[id].taint = false;
+  sc->scopes[id].has_syms = false;
   sc->scopes[id].next_ord = 0;
   sc->scopes[id].used_mask = 0ULL;
   return id;
@@ -2102,6 +2153,7 @@ static int32_t scope_declare_impl(min_scope_ctx_t *sc, const uint8_t *src, int32
   sc->sym_ht[idx].scope_id = sid;
   sc->sym_ht[idx].hash = h;
   sc->sym_ht[idx].sym_id = id;
+  sc->scopes[sid].has_syms = true;
   return id;
 }
 
@@ -2124,8 +2176,10 @@ static int32_t scope_lookup_bytes(const min_scope_ctx_t *sc, const uint8_t *src,
   if (sc->sym_count == 0) return -1;
   int32_t cur = sid;
   while (cur >= 0) {
-    int32_t found = scope_find_in_one_bytes(sc, src, cur, h, name_ptr, len);
-    if (found >= 0) return found;
+    if (sc->scopes[cur].has_syms) {
+      int32_t found = scope_find_in_one_bytes(sc, src, cur, h, name_ptr, len);
+      if (found >= 0) return found;
+    }
     cur = sc->scopes[cur].parent;
   }
   return -1;
@@ -3819,6 +3873,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
     if (toks[i].kind != MT_IDENT) continue;
     if (toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY)) continue;
     if (toks[i].sym_id >= 0) continue;
+    if (!sc->define_hits && !(toks[i].flags & MTF_HAS_ESCAPE) &&
+        is_js_never_binding(src + toks[i].start, toks[i].len)) continue;
 
     /* Label target after `break` / `continue` (without newline) */
     if (!(toks[i].flags & MTF_HAD_NL)) {
@@ -4575,7 +4631,11 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
     } else if (do_syntax && toks[i].kind == MT_IDENT &&
                !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY | MTF_SHORTHAND)) &&
-               toks[i].sym_id < 0) {
+               toks[i].sym_id < 0 &&
+               ((emit_len == 4U && emit_ptr[0] == 't' && memcmp(emit_ptr, "true", 4U) == 0) ||
+                (emit_len == 5U && emit_ptr[0] == 'f' && memcmp(emit_ptr, "false", 5U) == 0) ||
+                (emit_len == 9U && emit_ptr[0] == 'u' && sc && toks[i].sym_id != MIN_SYM_KEEP_FREE &&
+                 memcmp(emit_ptr, "undefined", 9U) == 0))) {
       /* Shorten `true` -> `!0`, `false` -> `!1`, `undefined` -> `void 0` when safe wrt precedence & member access */
       uint32_t ni = next_code_idx(toks, n, i);
       bool unsafe_next = (ni < n && toks[ni].kind == MT_PUNCT &&
@@ -4583,20 +4643,19 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
                            is_punct_ch(src, &toks[ni], '(') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '?' && src[toks[ni].start + 1U] == '.') ||
                            (toks[ni].len == 2U && src[toks[ni].start] == '*' && src[toks[ni].start + 1U] == '*')));
-      bool is_undefined = tok_eq(src, &toks[i], "undefined", 9U);
+      bool is_undefined = (emit_len == 9U);
       if (!unsafe_next && literal_value_position(src, toks, i, ni, n, is_undefined)) {
-        if (tok_eq(src, &toks[i], "true", 4U)) {
+        if (emit_len == 4U) {
           emit_ptr = (const uint8_t *)"!0";
           emit_len = 2U;
           cur_kind = MT_NUMBER;
           cur_num_has_dot = false;
-        } else if (tok_eq(src, &toks[i], "false", 5U)) {
+        } else if (emit_len == 5U) {
           emit_ptr = (const uint8_t *)"!1";
           emit_len = 2U;
           cur_kind = MT_NUMBER;
           cur_num_has_dot = false;
-        } else if (is_undefined && sc && toks[i].sym_id != MIN_SYM_KEEP_FREE &&
-                   (ni >= n || !is_assign_or_update_punct(src, &toks[ni]))) {
+        } else if (ni >= n || !is_assign_or_update_punct(src, &toks[ni])) {
           emit_ptr = (const uint8_t *)"void 0";
           emit_len = 6U;
           cur_kind = MT_NUMBER;

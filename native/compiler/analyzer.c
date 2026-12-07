@@ -291,6 +291,38 @@ static const uint8_t an_hi_bits[16] = {
   0xFFU,   0xFFU,   0xFFU,   0xFFU,
 };
 
+static const uint8_t an_fast_lo[16] = {
+  /* 0: '`' (0x60) */ 1U << 6,
+  /* 1: */            0,
+  /* 2: '"' (0x22) */ 1U << 2,
+  /* 3: */            0,
+  /* 4: */            0,
+  /* 5: */            0,
+  /* 6: */            0,
+  /* 7: '\'' (0x27) */ 1U << 2,
+  /* 8: */            0,
+  /* 9: */            0,
+  /* 10: */           0,
+  /* 11: '{' (0x7B) */ 1U << 7,
+  /* 12: */           0,
+  /* 13: '}' (0x7D) */ 1U << 7,
+  /* 14: */           0,
+  /* 15: '/' (0x2F) */ 1U << 2,
+};
+
+static inline unsigned an_simd_fast_body_run(const uint8_t *p) {
+  const uint8x16_t v0 = vld1q_u8(p);
+  const uint8x16_t v1 = vld1q_u8(p + 1);
+  const uint8x16_t lo_tbl = vld1q_u8(an_fast_lo);
+  const uint8x16_t hi_tbl = vld1q_u8(an_hi_bits);
+  const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v0, vdupq_n_u8(0x0FU)));
+  const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4));
+  uint8x16_t hits = vorrq_u8(vtstq_u8(lo, hi), vcgeq_u8(v0, vdupq_n_u8(0x80U)));
+  hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, vdupq_n_u8('i')), vceqq_u8(v1, vdupq_n_u8('m'))));
+  const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
+  return mask ? (unsigned)(__builtin_ctzll(mask) >> 2) : 16U;
+}
+
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
   const uint8x16_t v0 = vld1q_u8(p);
   const uint8x16_t v1 = vld1q_u8(p + 1);
@@ -314,6 +346,20 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   return mask ? (unsigned)(__builtin_ctzll(mask) >> 2) : 16U;
 }
 #elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
+static inline unsigned an_simd_fast_body_run(const uint8_t *p) {
+  const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+  const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
+  __m128i hits = _mm_cmpeq_epi8(v0, _mm_set1_epi8('{'));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('}')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('\'')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('"')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('`')));
+  hits = _mm_or_si128(hits, _mm_cmpeq_epi8(v0, _mm_set1_epi8('/')));
+  hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, _mm_set1_epi8('i')), _mm_cmpeq_epi8(v1, _mm_set1_epi8('m'))));
+  int mask = _mm_movemask_epi8(hits) | _mm_movemask_epi8(v0);
+  return mask ? (unsigned)__builtin_ctz((unsigned)mask) : 16U;
+}
+
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
   const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
   const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
@@ -345,6 +391,16 @@ static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool i
   return mask ? (unsigned)__builtin_ctz((unsigned)mask) : 16U;
 }
 #else
+static inline unsigned an_simd_fast_body_run(const uint8_t *p) {
+  for (unsigned i = 0; i < 16U; i++) {
+    uint8_t c = p[i];
+    if (c >= 0x80U || c == '{' || c == '}' || c == '\'' || c == '"' || c == '`' || c == '/' || (c == 'i' && p[i + 1U] == 'm')) {
+      return i;
+    }
+  }
+  return 16U;
+}
+
 static inline unsigned an_simd_body_run(const uint8_t *p, bool check_cjs, bool is_tsx) {
   for (unsigned i = 0; i < 16U; i++) {
     uint8_t c = p[i];
@@ -6648,6 +6704,184 @@ static void an_ast_skip_stmt(an_ast_p_t *P, uint32_t depth) {
   else P->pos = sp;
 }
 
+static void an_prescan_src(const uint8_t *src, uint32_t len, bool check_cjs,
+                           bool *out_has_bs, bool *out_has_uesc, bool *out_has_cjs) {
+  bool has_bs = false, has_uesc = false, has_cjs = false;
+  uint32_t i = 0U;
+#if !defined(TMT_SCALAR_SCANS) && (defined(__aarch64__) || defined(_M_ARM64))
+  const uint8x16_t v_bs = vdupq_n_u8('\\');
+  const uint8x16_t v_m = vdupq_n_u8('m'), v_o = vdupq_n_u8('o');
+  const uint8x16_t v_r = vdupq_n_u8('r'), v_e = vdupq_n_u8('e'), v_x = vdupq_n_u8('x');
+  while (i + 17U <= len) {
+    uint8x16_t v0 = vld1q_u8(src + i);
+    uint8x16_t hits = vceqq_u8(v0, v_bs);
+    if (check_cjs && !has_cjs) {
+      uint8x16_t v1 = vld1q_u8(src + i + 1U);
+      hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, v_m), vceqq_u8(v1, v_o)));
+      hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, v_r), vceqq_u8(v1, v_e)));
+      hits = vorrq_u8(hits, vandq_u8(vceqq_u8(v0, v_e), vceqq_u8(v1, v_x)));
+    }
+    uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hits), 4)), 0);
+    while (mask) {
+      unsigned off = (unsigned)(__builtin_ctzll(mask) >> 2);
+      uint32_t p = i + off;
+      uint8_t c = src[p];
+      if (c == '\\') {
+        has_bs = true;
+        if (p + 1U < len && src[p + 1U] == 'u') { has_uesc = true; has_cjs = check_cjs; }
+      } else if (check_cjs && !has_cjs) {
+        if ((c == 'm' && p + 6U <= len && memcmp(src + p, "module", 6U) == 0) ||
+            (c == 'r' && p + 7U <= len && memcmp(src + p, "require", 7U) == 0) ||
+            (c == 'e' && p + 7U <= len && memcmp(src + p, "exports", 7U) == 0)) {
+          has_cjs = true;
+        }
+      }
+      if (has_uesc && (!check_cjs || has_cjs)) {
+        *out_has_bs = true; *out_has_uesc = true; *out_has_cjs = has_cjs;
+        return;
+      }
+      mask &= ~(0xFULL << (off << 2));
+    }
+    i += 16U;
+  }
+#elif !defined(TMT_SCALAR_SCANS) && defined(__x86_64__) && defined(__SSE2__)
+  const __m128i v_bs = _mm_set1_epi8('\\');
+  const __m128i v_m = _mm_set1_epi8('m'), v_o = _mm_set1_epi8('o');
+  const __m128i v_r = _mm_set1_epi8('r'), v_e = _mm_set1_epi8('e'), v_x = _mm_set1_epi8('x');
+  while (i + 17U <= len) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+    __m128i hits = _mm_cmpeq_epi8(v0, v_bs);
+    if (check_cjs && !has_cjs) {
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(src + i + 1U));
+      hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, v_m), _mm_cmpeq_epi8(v1, v_o)));
+      hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, v_r), _mm_cmpeq_epi8(v1, v_e)));
+      hits = _mm_or_si128(hits, _mm_and_si128(_mm_cmpeq_epi8(v0, v_e), _mm_cmpeq_epi8(v1, v_x)));
+    }
+    int mask = _mm_movemask_epi8(hits);
+    while (mask) {
+      unsigned off = (unsigned)__builtin_ctz((unsigned)mask);
+      uint32_t p = i + off;
+      uint8_t c = src[p];
+      if (c == '\\') {
+        has_bs = true;
+        if (p + 1U < len && src[p + 1U] == 'u') { has_uesc = true; has_cjs = check_cjs; }
+      } else if (check_cjs && !has_cjs) {
+        if ((c == 'm' && p + 6U <= len && memcmp(src + p, "module", 6U) == 0) ||
+            (c == 'r' && p + 7U <= len && memcmp(src + p, "require", 7U) == 0) ||
+            (c == 'e' && p + 7U <= len && memcmp(src + p, "exports", 7U) == 0)) {
+          has_cjs = true;
+        }
+      }
+      if (has_uesc && (!check_cjs || has_cjs)) {
+        *out_has_bs = true; *out_has_uesc = true; *out_has_cjs = has_cjs;
+        return;
+      }
+      mask &= mask - 1;
+    }
+    i += 16U;
+  }
+#endif
+  for (; i < len; i++) {
+    uint8_t c = src[i];
+    if (c == '\\') {
+      has_bs = true;
+      if (i + 1U < len && src[i + 1U] == 'u') { has_uesc = true; has_cjs = check_cjs; }
+    } else if (check_cjs && !has_cjs) {
+      if ((c == 'm' && i + 6U <= len && memcmp(src + i, "module", 6U) == 0) ||
+          (c == 'r' && i + 7U <= len && memcmp(src + i, "require", 7U) == 0) ||
+          (c == 'e' && i + 7U <= len && memcmp(src + i, "exports", 7U) == 0)) {
+        has_cjs = true;
+      }
+    }
+  }
+  *out_has_bs = has_bs;
+  *out_has_uesc = has_uesc;
+  *out_has_cjs = has_cjs;
+}
+
+static int an_fast_body_skip(an_ctx_t *c, uint32_t stop_depth) {
+  /* Returns: 1 = reached EOF, 0 = stopped at stop_depth '}' / 'import' / '`' cleanly, -1 = saw single '/' (rollback!) */
+  const uint8_t *src = c->src;
+  const uint32_t len = c->len;
+  uint32_t pos = c->pos;
+  while (pos < len) {
+    while (pos + 17U <= len) {
+      unsigned n = an_simd_fast_body_run(src + pos);
+      pos += n;
+      if (n < 16U) break;
+    }
+    if (pos >= len) { c->pos = pos; return 1; }
+    uint8_t b = src[pos];
+    if (b == '{') {
+      c->brace_depth++;
+      pos++;
+      continue;
+    }
+    if (b == '}') {
+      if (c->brace_depth <= stop_depth) {
+        c->pos = pos;
+        return 0; /* Let main loop close the outer function/deferred brace cleanly */
+      }
+      c->brace_depth--;
+      pos++;
+      continue;
+    }
+    if (b == '"' || b == '\'') {
+      uint8_t q = b;
+      pos++;
+      while (pos < len) {
+        uint8_t ch = src[pos++];
+        if (ch == q) break;
+        if (ch == '\\' && pos < len) { pos++; continue; }
+        if (ch >= 0x80U) c->non_ascii = true;
+      }
+      continue;
+    }
+    if (b == '/') {
+      if (pos + 1U < len && src[pos + 1U] == '/') {
+        pos += 2U;
+        while (pos < len && src[pos] != '\n' && src[pos] != '\r') {
+          if (src[pos] >= 0x80U) c->non_ascii = true;
+          pos++;
+        }
+        continue;
+      }
+      if (pos + 1U < len && src[pos + 1U] == '*') {
+        pos += 2U;
+        while (pos + 1U < len && !(src[pos] == '*' && src[pos + 1U] == '/')) {
+          if (src[pos] >= 0x80U) c->non_ascii = true;
+          pos++;
+        }
+        pos = (pos + 1U < len) ? (pos + 2U) : len;
+        continue;
+      }
+      /* Single '/': rollback this body to the exact full-context scanner so regex vs division is 100% exact */
+      return -1;
+    }
+    if (b == 'i' && pos + 1U < len && src[pos + 1U] == 'm') {
+      if (pos + 6U <= len && memcmp(src + pos, "import", 6U) == 0 &&
+          (pos == 0U || !an_at_id_part(src, pos - 1U, len)) &&
+          (pos + 6U == len || !an_at_id_part(src, pos + 6U, len))) {
+        c->pos = pos;
+        return 0; /* Let main loop handle dynamic `import(...)` or `import.meta` */
+      }
+      pos += 2U;
+      continue;
+    }
+    if (b == '`') {
+      return -1; /* Rollback to main loop for template literal and enclosing control-header context */
+    }
+    if (b >= 0x80U) {
+      c->non_ascii = true;
+      pos++;
+      continue;
+    }
+    pos++;
+  }
+  c->pos = pos;
+  return 1;
+}
+
 static bool an_span_may_have_cjs_name(const uint8_t *src, uint32_t s, uint32_t e, bool has_u_esc) {
   if (e <= s) return false;
   size_t span = (size_t)(e - s);
@@ -6985,18 +7219,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   ctx.init_coerce_depth = UINT32_MAX;
   ctx.init_object_depth = UINT32_MAX;
   {
-    const uint8_t *bp = (const uint8_t *)memchr(src, '\\', len);
-    if (bp != NULL) {
-      ctx.has_backslash = true;
-      const uint8_t *end_p = src + len;
-      while (bp && bp + 1U < end_p) {
-        if (bp[1] == 'u') { ctx.has_u_escape = true; break; }
-        bp = (const uint8_t *)memchr(bp + 1U, '\\', (size_t)(end_p - (bp + 1U)));
-      }
-    }
-    if (ctx.check_cjs && !an_span_may_have_cjs_name(src, 0U, len, ctx.has_u_escape)) {
-      ctx.check_cjs = false;
-    }
+    bool has_bs = false, has_uesc = false, has_cjs = false;
+    an_prescan_src(src, len, ctx.check_cjs, &has_bs, &has_uesc, &has_cjs);
+    ctx.has_backslash = has_bs;
+    ctx.has_u_escape = has_uesc;
+    if (ctx.check_cjs && !has_cjs) ctx.check_cjs = false;
   }
   ctx.root_scope = an_scope_push(&ctx, true, false, 0U);
   ctx.program_ast = an_ast_new(&ctx, AN_ND_PROGRAM, 0U, len, AN_EFF_PURE, 0U);
@@ -7020,16 +7247,44 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
   ctx.function_body = TMT_AN_NONE;
   uint32_t prev_end = 0, expression_prefix_end = TMT_AN_NONE;
   uint32_t type_literal_depth = 0;
+  uint32_t fast_skip_deny_depth = 0;
   bool consumed_token = true;
   while (ctx.pos < len && !ctx.buf->oom) {
     if (consumed_token) prev_end = ctx.pos;
     consumed_token = true;
+    if (fast_skip_deny_depth > 0U && ctx.brace_depth < fast_skip_deny_depth) fast_skip_deny_depth = 0U;
     /* Fast SIMD body skip inside `{ ... }` blocks (no top-level static import/export possible).
      * Stay on the scalar path at direct class-body depth or inside the evaluated part of a top-level
      * initializer so `static { ... }`, static fields, computed keys `{ [register()]: true }`, calls in
      * object literals, and decorators are never skipped. A function or arrow body inside an initializer
      * is not evaluated, so it takes the fast path again. So does an expression statement: it is an
      * effect already, and only its extent matters. */
+    if (fast_skip_deny_depth == 0U && ctx.brace_depth > 0 && !ctx.check_cjs && !ctx.is_tsx &&
+        ctx.class_body_depth == 0 && ctx.tmpl_depth == 0 &&
+        (!an_in_init(&ctx) || ctx.expr_stmt_init ||
+         (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth))) {
+      uint32_t stop_depth = (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth)
+                              ? ctx.deferred_body_depth
+                              : 1U;
+      uint32_t run_start = ctx.pos;
+      uint32_t save_depth = ctx.brace_depth;
+      bool save_non_ascii = ctx.non_ascii;
+      int fs_rc = an_fast_body_skip(&ctx, stop_depth);
+      if (fs_rc < 0) {
+        ctx.pos = run_start;
+        ctx.brace_depth = save_depth;
+        ctx.non_ascii = save_non_ascii;
+        fast_skip_deny_depth = stop_depth;
+      } else {
+        if (fs_rc > 0) break;
+        if (ctx.pos > run_start) {
+          uint32_t end = an_skip_ws_back(src, ctx.pos);
+          if (end > run_start) prev_end = end;
+          an_update_prev_from_span(&ctx, run_start, ctx.pos);
+        }
+        if (ctx.pos >= len) break;
+      }
+    }
     if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth &&
         !ctx.fn_directive_open &&
         !(ctx.has_u_escape && ctx.check_cjs) &&
@@ -7257,9 +7512,11 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       an_scope_pop_expired(&ctx);
       bool is_pat_brace = (!is_fn_brace && ctx.check_cjs && an_is_destructuring_brace_at(&ctx, ctx.pos));
       ctx.brace_depth++;
-      an_scope_t *bsc = an_scope_push(&ctx, is_fn_brace, false, extra_sh);
-      if (bsc && is_pat_brace) bsc->is_pattern_brace = true;
-      ctx.fn_directive_open = is_fn_brace;
+      if (ctx.check_cjs || ctx.brace_depth == 1U) {
+        an_scope_t *bsc = an_scope_push(&ctx, is_fn_brace, false, extra_sh);
+        if (bsc && is_pat_brace) bsc->is_pattern_brace = true;
+      }
+      ctx.fn_directive_open = ctx.check_cjs && is_fn_brace;
       /* A TSX type literal can contain a call signature starting with <T>.
        * Keep the annotation context through its members and nested literals. */
       if (ctx.is_tsx && !ctx.plain_js && !type_literal_depth &&
