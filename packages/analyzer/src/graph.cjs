@@ -1053,7 +1053,7 @@ class DependencyGraph {
     if (!customInvalidateDir && typeof this.resolver.invalidateDirs === 'function') {
       this.resolver.invalidateDirs(invalidated); // also drops the caches derived from file contents
     } else {
-      for (const d of (invalidated.size > 0 ? invalidated : touchedDirs)) this.resolver.invalidateDir(d);
+      for (const d of new Set([...touchedDirs, ...invalidated])) this.resolver.invalidateDir(d);
     }
     if (manifestChanged && typeof this.resolver.reloadTsconfig === 'function') {
       this.resolver.reloadTsconfig();

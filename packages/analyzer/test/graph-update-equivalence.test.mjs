@@ -297,3 +297,41 @@ test('update() invokes overridden invalidateDir() on a FastModuleResolver subcla
   assert.deepEqual(graph.getDependents('b.ts'), ['entry.ts']);
   assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p));
 });
+
+test('update() invalidates touchedDirs alongside invalidated dirs for custom invalidateDir() subclasses', () => {
+  for (const mode of ['add', 'delete']) {
+    const files = {
+      'entry.ts': 'import { x } from "route"; export { x };',
+      'cfg/routes.json': '"a"',
+      'cfg/a.ts': 'export const x = 1;',
+      'cfg/b.ts': 'export const x = 2;',
+      ...(mode === 'delete' ? { 'other/old.ts': 'export {};' } : {}),
+    };
+    class RouteResolver extends FastModuleResolver {
+      resolve(from, specifier, modeArg) {
+        if (specifier === 'route') {
+          this.target ??= JSON.parse(files['cfg/routes.json']);
+          specifier = `./cfg/${this.target}.ts`;
+        }
+        return super.resolve(from, specifier, modeArg);
+      }
+      invalidateDir(dir) {
+        if (dir === 'cfg') this.target = undefined;
+        super.invalidateDir(dir);
+      }
+    }
+    const graph = buildDependencyGraph({ entry: 'entry.ts', files, resolver: new RouteResolver({ fileMap: files }) });
+    const updates = mode === 'add'
+      ? { 'cfg/routes.json': '"b"', 'other/new.ts': 'export {};' }
+      : { 'cfg/routes.json': '"b"', 'other/old.ts': null };
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === null) delete files[k];
+      else files[k] = v;
+    }
+    graph.update(Object.keys(updates), { files: updates });
+    const fresh = buildDependencyGraph({ entry: 'entry.ts', files, resolver: new RouteResolver({ fileMap: files }) });
+    assert.deepEqual(graph.getDependencies('entry.ts'), ['cfg/b.ts'], mode);
+    assert.deepEqual(graph.getDependents('cfg/b.ts'), ['entry.ts'], mode);
+    assert.deepEqual(snapshot(graph, (p) => p), snapshot(fresh, (p) => p), mode);
+  }
+});
