@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { bundle } = require('../src/index.cjs');
 
-const importFile = (p) => import(`${pathToFileURL(p).href}?t=${Date.now()}-${Math.random()}`);
+const importFile = (p) => import(pathToFileURL(p).href);
 
 const SIX_CONFIGS = [
   { format: 'esm', splitting: false, minify: false },
@@ -995,5 +995,98 @@ test('Round 2 review fixes: statement label after case/ternary-case and external
     }
   }
 });
+
+test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cases + PICT, destructuring regex 6 constructs, and semantic conditional exports', async () => {
+  // #1: External CJS getter & missing property snapshotting in CJS output (and all 6 configs)
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r5-1/package.json': '{"name":"pkg-r5-1","main":"./index.cjs"}\n',
+      'node_modules/pkg-r5-1/index.cjs': 'let n = 1, calls = 0;\nObject.defineProperty(exports, "v", {\n  enumerable: true,\n  get: function () { calls++; return n; }\n});\nexports.bump = () => { n = 3; exports.late = 9; };\nexports.getCalls = () => calls;\nif (false) { exports.v = 1; exports.late = 1; }\n',
+      'entry.mjs': 'import { v, late, bump, getCalls } from "pkg-r5-1";\nexport function run() { const b1 = v, l1 = late; bump(); return [b1, v, v, getCalls(), l1, late]; }\n',
+    }, cfg, { external: ['pkg-r5-1'] });
+    assert.deepEqual(value, [1, 1, 1, 1, undefined, undefined], `#1 ${JSON.stringify(cfg)}`);
+  }
+
+  // #2: Cycle initialization matrix driven by PICT (verification/pict/bundler-round5-cycle.tsv)
+  const pictRows = fs.readFileSync(new URL('../../../verification/pict/bundler-round5-cycle.tsv', import.meta.url), 'utf8')
+    .trim().split('\n').slice(1).map(l => {
+      const [format, depKind, order, minify] = l.split('\t');
+      return { format, depKind, order, minify: minify === 'true' };
+    });
+  for (const row of pictRows) {
+    const cfg = row.format === 'split-esm'
+      ? { format: 'esm', splitting: true, minify: row.minify }
+      : { format: row.format, splitting: false, minify: row.minify };
+    if (row.depKind === 'internal_cjs_ns') {
+      const entrySrc = row.order === 'before_cycle'
+        ? 'import * as n from "./x.cjs";\nimport "./b.mjs";\nexport function get() { return n?.n; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n'
+        : 'import "./b.mjs";\nimport * as n from "./x.cjs";\nexport function get() { return n?.n; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n';
+      const { value } = await runBundled({
+        'entry.mjs': entrySrc,
+        'b.mjs': 'import { get } from "./entry.mjs";\nglobalThis.__r5Obs = get();\n',
+        'x.cjs': 'exports.n = 1;\n',
+      }, cfg);
+      assert.deepEqual(value, [row.order === 'before_cycle' ? 1 : undefined, 1], `PICT ${JSON.stringify(row)}`);
+    } else if (row.depKind === 'internal_cjs_reexp_ns') {
+      const entrySrc = row.order === 'before_cycle'
+        ? 'export * as ns from "./x.cjs";\nimport "./b.mjs";\nexport function run() { return [globalThis.__r5Obs, globalThis.__r5Ref?.n]; }\n'
+        : 'import "./b.mjs";\nexport * as ns from "./x.cjs";\nexport function run() { return [globalThis.__r5Obs, globalThis.__r5Ref?.n]; }\n';
+      const { value } = await runBundled({
+        'entry.mjs': entrySrc,
+        'b.mjs': 'import * as e from "./entry.mjs";\nglobalThis.__r5Obs = e.ns?.n;\nglobalThis.__r5Ref = e.ns;\n',
+        'x.cjs': 'exports.n = 1;\n',
+      }, cfg);
+      assert.deepEqual(value, [row.order === 'before_cycle' ? 1 : undefined, 1], `PICT ${JSON.stringify(row)}`);
+    } else if (row.depKind === 'internal_cjs_multi_imp') {
+      const { value } = await runBundled({
+        'entry.mjs': 'import { n as a } from "./x.cjs";\nimport "./b.mjs";\nimport { n as b } from "./x.cjs";\nexport function get() { return [a, b]; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n',
+        'b.mjs': 'import { get } from "./entry.mjs";\nglobalThis.__r5Obs = get();\n',
+        'x.cjs': 'exports.n = 1;\n',
+      }, cfg);
+      assert.deepEqual(value, [[1, 1], [1, 1]], `PICT ${JSON.stringify(row)}`);
+    } else if (row.depKind === 'external_esm' && cfg.format === 'cjs') {
+      const entrySrc = row.order === 'before_cycle'
+        ? 'import { x } from "ext-r5-e";\nimport "./b.mjs";\nexport function get() { return x; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n'
+        : 'import "./b.mjs";\nimport { x } from "ext-r5-e";\nexport function get() { return x; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n';
+      const { value } = await runBundled({
+        'node_modules/ext-r5-e/package.json': '{"name":"ext-r5-e","type":"module","exports":"./index.mjs"}\n',
+        'node_modules/ext-r5-e/index.mjs': 'export const x = 42;\n',
+        'entry.mjs': entrySrc,
+        'b.mjs': 'import { get } from "./entry.mjs";\ntry { globalThis.__r5Obs = get(); } catch (e) { globalThis.__r5Obs = e.name; }\n',
+      }, cfg, { external: ['ext-r5-e'] });
+      assert.deepEqual(value, [row.order === 'before_cycle' ? 42 : 'ReferenceError', 42], `PICT ${JSON.stringify(row)}`);
+    }
+  }
+
+  // #3: Destructuring import write rejection with regex after 6 constructs
+  for (const pre of ['function f() {}', 'function* g() {}', 'async function af() {}', 'class C {}', 'lbl: {}', 'debugger']) {
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled({
+        'dep.mjs': 'export let count = 7;\n',
+        'entry.mjs': `import { count } from "./dep.mjs";\nexport function run() { let tail; try { [count, tail = () => { ${pre}\n /}/.test("x"); }] = [99]; return ["no-throw", count]; } catch (e) { return [e.name, count]; } }\n`,
+      }, cfg);
+      assert.deepEqual(value, ['TypeError', 7], `#3 (${pre}) ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // #4: Semantically equivalent conditional exports with different tree shapes
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/base-r5/package.json': '{"name":"base-r5","type":"module","exports":{"./b":"./b.mjs","./n":"./n.mjs"}}\n',
+      'node_modules/base-r5/b.mjs': 'export const v = 11;\n',
+      'node_modules/base-r5/n.mjs': 'export const v = 22;\n',
+      'node_modules/p1-r5/package.json': '{"name":"p1-r5","type":"module","exports":{"browser":"./b.mjs","node":"./n.mjs","default":"./n.mjs"}}\n',
+      'node_modules/p1-r5/b.mjs': 'export { v } from "base-r5/b";\n',
+      'node_modules/p1-r5/n.mjs': 'export { v } from "base-r5/n";\n',
+      'node_modules/p2-r5/package.json': '{"name":"p2-r5","type":"module","exports":{"browser":"./b.mjs","default":{"default":"./n.mjs"}}}\n',
+      'node_modules/p2-r5/b.mjs': 'export { v } from "base-r5/b";\n',
+      'node_modules/p2-r5/n.mjs': 'export { v } from "base-r5/n";\n',
+      'barrel.mjs': 'export * from "p1-r5";\nexport * from "p2-r5";\n',
+      'entry.mjs': 'import { v } from "./barrel.mjs";\nimport * as ns from "./barrel.mjs";\nexport function run() { return [v, ns.v]; }\n',
+    }, cfg, { external: ['p1-r5', 'p2-r5', 'base-r5'] });
+    assert.deepEqual(value, [22, 22], `#4 ${JSON.stringify(cfg)}`);
+  }
+});
+
 
 

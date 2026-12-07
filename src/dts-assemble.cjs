@@ -1556,30 +1556,74 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
     let curDir = path.posix.dirname(toPosix(referrer));
     for (let guard = 0; guard < 32; guard++) {
       const pkgDir = normalizeVirtualPath(path.posix.join(curDir, 'node_modules', pkgName));
+      const pkgJsonText = readFileText(normalizeVirtualPath(path.posix.join(pkgDir, 'package.json')));
+      const extractTypesTarget = exp => {
+        if (!exp) return null;
+        if (typeof exp === 'string') return DTS_FILE_RE.test(exp) ? exp : null;
+        if (Array.isArray(exp)) {
+          for (const item of exp) {
+            const t = extractTypesTarget(item);
+            if (t) return t;
+          }
+          return null;
+        }
+        if (typeof exp === 'object') {
+          if (typeof exp.types === 'string') return exp.types;
+          if (exp.types && typeof exp.types === 'object') {
+            const t = extractTypesTarget(exp.types);
+            if (t) return t;
+          }
+          if (exp.import) { const t = extractTypesTarget(exp.import); if (t) return t; }
+          if (exp.default) { const t = extractTypesTarget(exp.default); if (t) return t; }
+          if (exp.require) { const t = extractTypesTarget(exp.require); if (t) return t; }
+        }
+        return null;
+      };
+      const extractAnyTarget = exp => {
+        if (!exp) return null;
+        if (typeof exp === 'string') return exp;
+        if (Array.isArray(exp)) {
+          for (const item of exp) {
+            const t = extractAnyTarget(item);
+            if (t) return t;
+          }
+          return null;
+        }
+        if (typeof exp === 'object') {
+          if (typeof exp.types === 'string') return exp.types;
+          if (exp.import) { const t = extractAnyTarget(exp.import); if (t) return t; }
+          if (exp.default) { const t = extractAnyTarget(exp.default); if (t) return t; }
+          if (exp.require) { const t = extractAnyTarget(exp.require); if (t) return t; }
+        }
+        return null;
+      };
+      const tryDtsCandidate = relT => {
+        if (typeof relT !== 'string') return null;
+        const cand = normalizeVirtualPath(path.posix.join(pkgDir, relT));
+        if (isInsideDir(cand, pkgDir) && DTS_FILE_RE.test(cand) && readFileText(cand) !== null) {
+          return { entryPath: cand, pkgDir };
+        }
+        const stripped = cand.replace(/\.(?:[cm]?js)$/i, '');
+        if (stripped !== cand) {
+          for (const ext of ['.d.ts', '.d.mts', '.d.cts']) {
+            const dCand = `${stripped}${ext}`;
+            if (isInsideDir(dCand, pkgDir) && readFileText(dCand) !== null) {
+              return { entryPath: dCand, pkgDir };
+            }
+          }
+        }
+        return null;
+      };
       if (!subpath) {
-        const pkgJsonText = readFileText(normalizeVirtualPath(path.posix.join(pkgDir, 'package.json')));
         if (pkgJsonText) {
           try {
             const pkg = JSON.parse(pkgJsonText);
-            const extractTypesTarget = exp => {
-              if (!exp) return null;
-              if (typeof exp === 'string') return DTS_FILE_RE.test(exp) ? exp : null;
-              if (typeof exp === 'object') {
-                if (typeof exp.types === 'string') return exp.types;
-                if (exp['.']) return extractTypesTarget(exp['.']);
-                if (exp.import) { const t = extractTypesTarget(exp.import); if (t) return t; }
-                if (exp.default) { const t = extractTypesTarget(exp.default); if (t) return t; }
-                if (exp.require) { const t = extractTypesTarget(exp.require); if (t) return t; }
-              }
-              return null;
-            };
-            const relT = extractTypesTarget(pkg.exports) || pkg.types || pkg.typings;
-            if (typeof relT === 'string') {
-              const cand = normalizeVirtualPath(path.posix.join(pkgDir, relT));
-              if (isInsideDir(cand, pkgDir) && DTS_FILE_RE.test(cand) && readFileText(cand) !== null) {
-                return { entryPath: cand, pkgDir };
-              }
-            }
+            const rootExp = pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports) && Object.prototype.hasOwnProperty.call(pkg.exports, '.')
+              ? pkg.exports['.']
+              : pkg.exports;
+            const relT = extractTypesTarget(rootExp) || pkg.types || pkg.typings;
+            const hit = tryDtsCandidate(relT);
+            if (hit) return hit;
           } catch {
             // ignore invalid JSON
           }
@@ -1589,6 +1633,44 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
           if (isInsideDir(cand, pkgDir) && readFileText(cand) !== null) return { entryPath: cand, pkgDir };
         }
       } else {
+        if (pkgJsonText) {
+          try {
+            const pkg = JSON.parse(pkgJsonText);
+            if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+              const subKey = `.${subpath}`;
+              let matchedTarget = null;
+              let wildcardMatch = null;
+              if (Object.prototype.hasOwnProperty.call(pkg.exports, subKey)) {
+                matchedTarget = pkg.exports[subKey];
+              } else {
+                let bestPrefixLen = -1;
+                for (const key of Object.keys(pkg.exports)) {
+                  const starIdx = key.indexOf('*');
+                  if (starIdx < 0 || key.indexOf('*', starIdx + 1) >= 0) continue;
+                  const prefix = key.slice(0, starIdx);
+                  const suffix = key.slice(starIdx + 1);
+                  if (subKey.length >= prefix.length + suffix.length &&
+                      subKey.startsWith(prefix) && subKey.endsWith(suffix) &&
+                      prefix.length > bestPrefixLen) {
+                    bestPrefixLen = prefix.length;
+                    matchedTarget = pkg.exports[key];
+                    wildcardMatch = subKey.slice(prefix.length, subKey.length - suffix.length);
+                  }
+                }
+              }
+              if (matchedTarget !== null && matchedTarget !== undefined) {
+                const rawT = extractTypesTarget(matchedTarget) || extractAnyTarget(matchedTarget);
+                if (typeof rawT === 'string') {
+                  const resolvedT = wildcardMatch !== null ? rawT.replace(/\*/g, wildcardMatch) : rawT;
+                  const hit = tryDtsCandidate(resolvedT);
+                  if (hit) return hit;
+                }
+              }
+            }
+          } catch {
+            // ignore invalid JSON
+          }
+        }
         const subBase = normalizeVirtualPath(path.posix.join(pkgDir, subpath));
         if (isInsideDir(subBase, pkgDir)) {
           const stripped = subBase.replace(/\.(?:[cm]?[jt]sx?)$/i, '');
@@ -2704,6 +2786,75 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (d.kind === 'enum' || (d.kind === 'class' && /\b(?:private|protected)\b|#/.test(d.raw))) {
           isNominal = true;
         }
+      }
+      // For nominal private types (e.g. classes with `private`/`protected`/`#` members or enums),
+      // stripping private members breaks nominal type compatibility (`TS2345`) and weakens constraints.
+      // Instead, recover the exact original nominal type via conditional type `infer` from any
+      // exported generic type in the same package whose type parameter defaults to `id`.
+      if (isNominal && pkgExportedMap) {
+        const splitTopLevelParams = header => {
+          const inner = header.slice(1, -1);
+          const parts = [];
+          let depthA = 0, depthP = 0, depthB = 0, depthC = 0, start = 0;
+          for (let ci = 0; ci < inner.length; ci++) {
+            const ch = inner[ci];
+            if (ch === '<') depthA++;
+            else if (ch === '>') depthA = Math.max(0, depthA - 1);
+            else if (ch === '(') depthP++;
+            else if (ch === ')') depthP = Math.max(0, depthP - 1);
+            else if (ch === '[') depthB++;
+            else if (ch === ']') depthB = Math.max(0, depthB - 1);
+            else if (ch === '{') depthC++;
+            else if (ch === '}') depthC = Math.max(0, depthC - 1);
+            else if (ch === ',' && depthA === 0 && depthP === 0 && depthB === 0 && depthC === 0) {
+              parts.push(inner.slice(start, ci).trim());
+              start = ci + 1;
+            }
+          }
+          const tail = inner.slice(start).trim();
+          if (tail) parts.push(tail);
+          return parts;
+        };
+        const getParamDefault = paramStr => {
+          let depthA = 0, depthP = 0, depthB = 0, depthC = 0;
+          for (let ci = 0; ci < paramStr.length; ci++) {
+            const ch = paramStr[ci];
+            if (ch === '<') depthA++;
+            else if (ch === '>') depthA = Math.max(0, depthA - 1);
+            else if (ch === '(') depthP++;
+            else if (ch === ')') depthP = Math.max(0, depthP - 1);
+            else if (ch === '[') depthB++;
+            else if (ch === ']') depthB = Math.max(0, depthB - 1);
+            else if (ch === '{') depthC++;
+            else if (ch === '}') depthC = Math.max(0, depthC - 1);
+            else if (ch === '=' && paramStr[ci + 1] !== '>' && depthA === 0 && depthP === 0 && depthB === 0 && depthC === 0) {
+              return paramStr.slice(ci + 1).trim();
+            }
+          }
+          return null;
+        };
+        for (const [expK, expInfo] of pkgExportedMap.entries()) {
+          if (expInfo.kind !== 'type' || !expInfo.tp || !expInfo.tp.header || expInfo.ctx !== ctx) continue;
+          const params = splitTopLevelParams(expInfo.tp.header);
+          if (params.length === 0) continue;
+          let targetIdx = -1;
+          let reqPrefix = 0;
+          for (let pi = 0; pi < params.length; pi++) {
+            const def = getParamDefault(params[pi]);
+            if (def === null) reqPrefix = pi + 1;
+            if (def === id && targetIdx < 0) targetIdx = pi;
+          }
+          if (targetIdx >= 0 && reqPrefix <= targetIdx) {
+            const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);
+            refreshExtByGlobal();
+            const lhsArgs = reqPrefix > 0 ? `<${Array(reqPrefix).fill('any').join(', ')}>` : '';
+            const rhsArgs = params.map((_, pi) => (pi === targetIdx ? 'infer __T' : 'any')).join(', ');
+            extHelperChunks.push(`type ${hName} = ${hRec.globalLocal}${lhsArgs} extends ${hRec.globalLocal}<${rhsArgs}> ? __T : never;`);
+            return hName;
+          }
+        }
+      }
+      for (const d of decls) {
         const subRenames = new Map([[id, hName]]);
         const depIds = new Set();
         scanReferenceNames(d.raw, refName => {

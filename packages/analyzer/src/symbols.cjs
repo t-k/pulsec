@@ -452,6 +452,40 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let varTypeAnnotBraceDepth = 0;
   let pendingArrowNames = null;
   let pendingExprFnOrClass = false;
+  let pendingFnBodyScope = false;
+  let prevWasFor = false;
+
+  const addDeclaredName = (name, declKind) => {
+    if (scopeStack.length <= 1) return;
+    if (declKind === 'var') {
+      for (let s = scopeStack.length - 1; s >= 1; s--) {
+        if (scopeStack[s].isFn) {
+          scopeStack[s].names.add(name);
+          return;
+        }
+      }
+      scopeStack[scopeStack.length - 1].names.add(name);
+      return;
+    }
+    scopeStack[scopeStack.length - 1].names.add(name);
+  };
+
+  const popExpiredForScopes = (onStmtEnd) => {
+    while (scopeStack.length > 1) {
+      const top = scopeStack[scopeStack.length - 1];
+      if (top.kind !== 'for') break;
+      if (braceDepth < top.braceDepth || parenDepth < top.parenDepth || bracketDepth < top.bracketDepth) {
+        scopeStack.pop();
+        continue;
+      }
+      if (top.headerClosed && top.bodyBraceDepth < 0 && onStmtEnd &&
+          braceDepth === top.braceDepth && parenDepth === top.parenDepth && bracketDepth === top.bracketDepth) {
+        scopeStack.pop();
+        continue;
+      }
+      break;
+    }
+  };
 
   const popExpiredArrowScopes = (onComma) => {
     while (scopeStack.length > 1) {
@@ -619,9 +653,22 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     }
 
     if (cc === 40) { // '('
-      const isCtrlParen = prevWord === 'if' || prevWord === 'while' || prevWord === 'for' || prevWord === 'with' || prevWord === 'switch';
+      const isForHeader = prevWord === 'for' || (prevWord === 'await' && prevWasFor);
+      const isCtrlParen = prevWord === 'if' || prevWord === 'while' || prevWord === 'for' || prevWord === 'with' || prevWord === 'switch' || isForHeader;
       ctrlParenStack.push(isCtrlParen);
       parenDepth++;
+      if (isForHeader) {
+        scopeStack.push({
+          names: new Set(),
+          kind: 'for',
+          braceDepth,
+          parenDepth: parenDepth - 1,
+          bracketDepth,
+          headerParenDepth: parenDepth,
+          headerClosed: false,
+          bodyBraceDepth: -1,
+        });
+      }
       if (expectingDeclKind === 'catch') {
         expectingDeclKind = '';
         const names = [];
@@ -632,6 +679,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         }
       } else if (expectingFnParams) {
         expectingFnParams = false;
+        pendingFnBodyScope = true;
         inFnParamList = true;
         fnParamDepth = 1;
         fnParamBraceDepth = 0;
@@ -676,6 +724,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
              parenDepth < scopeStack[scopeStack.length - 1].parenDepth) {
         scopeStack.pop();
       }
+      if (scopeStack.length > 1) {
+        const top = scopeStack[scopeStack.length - 1];
+        if (top.kind === 'for' && !top.headerClosed && parenDepth < top.headerParenDepth) {
+          top.headerClosed = true;
+        }
+      }
       popExpiredArrowScopes(false);
       if (inFnParamList) {
         fnParamDepth--;
@@ -701,20 +755,30 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (cc === 123) { // '{'
       const isObjOrExprBrace = !inFnParamList && (pendingExprFnOrClass || (!stmtStart && canStartRegex && prevNonWs !== '=>'));
       if (!inFnParamList) pendingExprFnOrClass = false;
-      if (expectingDeclKind === 'var' && braceDepth > 0) {
+      if ((expectingDeclKind === 'var' || expectingDeclKind === 'lex') && scopeStack.length > 1) {
+        const declK = expectingDeclKind;
         const names = [];
         const close = skipBalancedSimple(code, i, len, 123, 125);
         collectPatternNamesInSpan(code, i + 1, close - 1, names, true);
-        const curScope = scopeStack[scopeStack.length - 1].names;
-        for (let p = 0; p < names.length; p++) curScope.add(names[p]);
+        for (let p = 0; p < names.length; p++) addDeclaredName(names[p], declK);
         expectingDeclKind = '';
       }
       braceDepth++;
       if (inFnParamList) {
         fnParamBraceDepth++;
         expectParamName = false;
-        scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: false });
+        scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: false, isFn: false });
       } else {
+        const isStaticBlk = prevWord === 'static';
+        const isArrowBlk = prevNonWs === '=>';
+        const isFnBlk = pendingFnBodyScope || isArrowBlk || isStaticBlk;
+        pendingFnBodyScope = false;
+        if (scopeStack.length > 1) {
+          const top = scopeStack[scopeStack.length - 1];
+          if (top.kind === 'for' && top.headerClosed && top.bodyBraceDepth < 0 && braceDepth === top.braceDepth + 1) {
+            top.bodyBraceDepth = braceDepth;
+          }
+        }
         const names = new Set();
         for (let p = 0; p < pendingBlockNames.length; p++) names.add(pendingBlockNames[p]);
         pendingBlockNames = [];
@@ -722,7 +786,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           for (let p = 0; p < pendingArrowNames.length; p++) names.add(pendingArrowNames[p]);
           pendingArrowNames = null;
         }
-        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace });
+        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace, isFn: isFnBlk });
       }
       prevNonWs = '{';
       prevWord = '';
@@ -739,9 +803,19 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (braceDepth > 0) braceDepth--;
       if (inFnParamList && fnParamBraceDepth > 0) fnParamBraceDepth--;
       popExpiredArrowScopes(false);
+      popExpiredForScopes(true);
       let closedExprBrace = false;
       if (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'block') {
         closedExprBrace = !!scopeStack.pop().isExprBrace;
+      }
+      while (scopeStack.length > 1) {
+        const top = scopeStack[scopeStack.length - 1];
+        if (top.kind === 'for' && top.headerClosed &&
+            ((top.bodyBraceDepth >= 0 && braceDepth < top.bodyBraceDepth) || braceDepth < top.braceDepth)) {
+          scopeStack.pop();
+          continue;
+        }
+        break;
       }
       if (inInterfaceStmt && braceDepth === typeStmtBraceDepth) {
         inTypeStmt = false;
@@ -775,12 +849,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     }
 
     if (cc === 91) { // '['
-      if (expectingDeclKind === 'var' && braceDepth > 0) {
+      if ((expectingDeclKind === 'var' || expectingDeclKind === 'lex') && scopeStack.length > 1) {
+        const declK = expectingDeclKind;
         const names = [];
         const close = skipBalancedSimple(code, i, len, 91, 93);
         collectPatternNamesInSpan(code, i + 1, close - 1, names, false);
-        const curScope = scopeStack[scopeStack.length - 1].names;
-        for (let p = 0; p < names.length; p++) curScope.add(names[p]);
+        for (let p = 0; p < names.length; p++) addDeclaredName(names[p], declK);
         expectingDeclKind = '';
       }
       bracketDepth++;
@@ -941,10 +1015,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         continue;
       }
 
-      if (expectingDeclKind === 'var' || expectingDeclKind === 'fn') {
-        if (scopeStack.length > 1) {
-          scopeStack[scopeStack.length - 1].names.add(word);
-        }
+      if (expectingDeclKind === 'var' || expectingDeclKind === 'lex' || expectingDeclKind === 'fn') {
+        addDeclaredName(word, expectingDeclKind);
         expectingDeclKind = '';
         justDeclaredVar = true;
         prevNonWs = 'id';
@@ -955,7 +1027,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       if (kw === 'const' || kw === 'let' || kw === 'var') {
-        expectingDeclKind = 'var';
+        expectingDeclKind = kw === 'var' ? 'var' : 'lex';
         if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
         prevNonWs = 'kw';
         prevWord = kw;
@@ -1030,6 +1102,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       justDeclaredVar = false;
       canStartRegex = prevNonWs !== '.' && REGEX_KEYWORDS.has(kw);
+      prevWasFor = kw === 'for';
       prevNonWs = 'id';
       prevWord = kw;
       continue;
@@ -1038,6 +1111,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     const ch = code[i];
     if (ch === ';') {
       popExpiredArrowScopes(true);
+      popExpiredForScopes(true);
       stmtStart = true;
       canStartRegex = true;
       if (inTypeStmt && braceDepth === typeStmtBraceDepth) {

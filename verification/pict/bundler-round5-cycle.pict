@@ -1,0 +1,8 @@
+format: esm, split-esm, cjs, iife
+depKind: internal_cjs_ns, internal_cjs_reexp_ns, internal_cjs_multi_imp, external_esm
+order: before_cycle, after_cycle, split_around_cycle
+minify: false, true
+
+IF [depKind] = "internal_cjs_multi_imp" THEN [order] = "split_around_cycle";
+IF [depKind] <> "internal_cjs_multi_imp" THEN [order] <> "split_around_cycle";
+IF [depKind] = "external_esm" THEN [format] IN {"esm", "cjs"};

@@ -1476,6 +1476,51 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           '}',
         ].join('\n') + '\n',
       ],
+      [
+        'round5PrivateBrandedClassInterfaceAndMultiParamAndSubpathExports',
+        '/v/index.d.ts',
+        {
+          '/v/node_modules/ext/package.json': '{"name":"ext","type":"module","exports":{".":{"types":"./index.d.ts"},"./sub":{"types":"./types/sub.d.ts"},"./wild/*":{"types":"./types/*.d.ts"}}}\n',
+          '/v/node_modules/ext/index.d.ts': [
+            'declare class Hidden { private brand; id: string; }',
+            'export interface Box<T extends Hidden = Hidden> { item: T; }',
+            'export type Pair<T extends Hidden = Hidden, U = string> = { a: T; b: U };',
+            'export type Single<T extends Hidden = Hidden> = { x: T };',
+            'export declare function make(): Box;',
+            'export declare function take(x: Box): void;',
+            'export declare function makePair(): Pair;',
+            'export declare function takePair(x: Pair): void;',
+          ].join('\n') + '\n',
+          '/v/node_modules/ext/types/sub.d.ts': 'export interface SubBox { id: string; }\n',
+          '/v/node_modules/ext/types/extra.d.ts': 'export interface WildBox { ok: true; }\n',
+          '/v/barrel.d.ts': 'export * from "ext";\nexport * from "ext/sub";\nexport * from "ext/wild/extra";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+        [
+          'import { ns } from "./bundle";',
+          'const b: ns.Box = ns.make();',
+          'ns.take(b);',
+          'const p: ns.Pair = ns.makePair();',
+          'ns.takePair(p);',
+          'const sb: ns.SubBox = { id: "ok" };',
+          'const wb: ns.WildBox = { ok: true };',
+          'void sb; void wb;',
+        ].join('\n'),
+        [
+          'declare module "ext" {',
+          '  class Hidden { private brand; id: string; }',
+          '  export interface Box<T extends Hidden = Hidden> { item: T; }',
+          '  export type Pair<T extends Hidden = Hidden, U = string> = { a: T; b: U };',
+          '  export type Single<T extends Hidden = Hidden> = { x: T };',
+          '  export function make(): Box;',
+          '  export function take(x: Box): void;',
+          '  export function makePair(): Pair;',
+          '  export function takePair(x: Pair): void;',
+          '}',
+          'declare module "ext/sub" { export interface SubBox { id: string; } }',
+          'declare module "ext/wild/extra" { export interface WildBox { ok: true; } }',
+        ].join('\n') + '\n',
+      ],
     ]) {
       const result = bundle({ entry, files });
       assert.deepEqual(result.diagnostics, [], `${api} ${name}`);
@@ -1504,6 +1549,23 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
     assert.deepEqual(boundaryOut.diagnostics, []);
     assert.match(boundaryOut.code, /OwnType/);
     assert.doesNotMatch(boundaryOut.code, /LeakedSiblingType/);
+
+    // Round 5 #8 negative check: nominal private-brand class constraint must still reject plain structural objects (`TS2344`)
+    const r5Neg = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': 'declare class Hidden { private brand; id: string; }\nexport type Single<T extends Hidden = Hidden> = { x: T };\n',
+        '/v/barrel.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+      },
+    });
+    assert.deepEqual(r5Neg.diagnostics, [], `${api} r5Neg`);
+    const negDiags = typecheckSingleDts(r5Neg.code, {
+      'use.ts': 'import { ns } from "./bundle"; type Bad = ns.Single<{ id: string }>;\n',
+      'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Single<T extends Hidden = Hidden> = { x: T }; }\n',
+    });
+    assert.ok(negDiags.some(d => d.code === 2344), `${api} r5Neg must reject with TS2344, got: ${negDiags.map(d => d.code).join(',')}\n${r5Neg.code}`);
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`

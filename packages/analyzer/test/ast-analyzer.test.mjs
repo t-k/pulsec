@@ -346,4 +346,35 @@ test('Round 2 review fixes: for-loop ASI/nested/if-else/destructuring scopes, ob
   }
 });
 
+test('Round 5 review fixes: static block var require isolation, for-loop lexical scope & block var hoist, and local undefined / CJS +this impurity', () => {
+  // #5: static block `var require` is scoped to the static block and must not shadow outer `require`
+  {
+    const r = analyzeModule('class C { static { var require; } }\nrequire("./real.cjs");\n', { file: 'static-blk.cjs' });
+    assert.deepEqual(r.requires.map(x => x.specifier), ['./real.cjs']);
+  }
+
+  // #6: for-loop lexical declarations (destructuring and simple) must not shadow post-loop import usage,
+  // while block-scoped `var` hoists to enclosing function scope and shadows the import
+  for (const [src, expectedUsed] of [
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const { dep } of []) {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (let dep = 0; dep < 1; dep++) {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { if (false) { var dep = 1; } return dep; }\n', false],
+  ]) {
+    const usage = analyzeModuleSymbolUsage('for-r5.mjs', src, analyzeModule(src, { file: 'for-r5.mjs' }));
+    assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, expectedUsed, src);
+  }
+
+  // #7: locally bound `undefined` and CJS `+this` coercion must not be classified as pure
+  for (const [file, src] of [
+    ['local-undef.mjs', 'const undefined = 1n;\nexport const x = +undefined;\n'],
+    ['cjs-this.cjs', 'exports.valueOf = function () { globalThis.observed = 1; return 2; };\nexports.x = +this;\n'],
+  ]) {
+    const r = analyzeModule(src, { file });
+    assert.notEqual(r.sideEffectStatus, 'pure', file);
+    assert.equal(r.sideEffectFreeHint, false, file);
+  }
+});
+
+
 

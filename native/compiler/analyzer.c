@@ -4042,6 +4042,21 @@ static void an_scope_bind_raw(an_ctx_t *c, an_scope_t *sc, uint32_t s, uint32_t 
   an_scope_bind_str(c, sc, name, bind_kind, shape);
 }
 
+static bool an_scope_has_root_sym(const an_ctx_t *c, an_str_t name) {
+  if (!c->root_scope || !c->root_sym_ht || c->root_sym_cap == 0U || name.len == 0U) return false;
+  uint32_t h = an_hash_bytes(name.ptr, name.len);
+  uint32_t mask = c->root_sym_cap - 1U;
+  uint32_t idx = h & mask;
+  while (c->root_sym_ht[idx]) {
+    const an_sym_t *it = c->root_sym_ht[idx];
+    if (it->hash == h && it->name_len == name.len && memcmp(it->name, name.ptr, name.len) == 0) {
+      return true;
+    }
+    idx = (idx + 1U) & mask;
+  }
+  return false;
+}
+
 static uint16_t an_scope_lookup_root_shape(const an_ctx_t *c, an_str_t name) {
   if (!c->root_scope || !c->root_sym_ht || c->root_sym_cap == 0U || name.len == 0U) return AN_SH_IDENT;
   uint32_t h = an_hash_bytes(name.ptr, name.len);
@@ -5745,10 +5760,16 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
           P->pos = save_i;
         }
       } else if ((id.len == 4U && (memcmp(id.ptr, "true", 4U) == 0 || memcmp(id.ptr, "null", 4U) == 0)) ||
-                 (id.len == 5U && memcmp(id.ptr, "false", 5U) == 0) ||
-                 (id.len == 9U && memcmp(id.ptr, "undefined", 9U) == 0) ||
-                 (id.len == 4U && memcmp(id.ptr, "this", 4U) == 0)) {
+                 (id.len == 5U && memcmp(id.ptr, "false", 5U) == 0)) {
         lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+      } else if (id.len == 9U && memcmp(id.ptr, "undefined", 9U) == 0) {
+        if (!an_scope_has_root_sym(P->ctx, id)) {
+          lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
+        }
+      } else if (id.len == 4U && memcmp(id.ptr, "this", 4U) == 0) {
+        /* In CommonJS / scripts, top-level `this` is an object (`exports` / global) whose valueOf/toString
+         * may have side effects or throw under coercion (`+this`, `${this}`), though reading `this` alone is pure. */
+        lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_HOOK_OBJ);
       }
     }
 
@@ -7222,8 +7243,9 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       bool expr_body = ctx.pos == ctx.function_body ||
                        an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
       bool at_next_fn_brace = (ctx.pos == ctx.next_fn_body_brace);
+      bool is_static_block = an_word_before(&ctx, ctx.pos, "static", 6U);
       bool is_fn_brace = (at_next_fn_brace && !ctx.next_fn_body_is_catch) || (ctx.pos == ctx.function_body) ||
-                         ctx.pending_arrow_block || (an_in_init(&ctx) && ctx.pending_deferred_body);
+                         ctx.pending_arrow_block || is_static_block || (an_in_init(&ctx) && ctx.pending_deferred_body);
       uint8_t extra_sh = ctx.pending_scope_shadow;
       ctx.pending_scope_shadow = 0U;
       if (at_next_fn_brace) {

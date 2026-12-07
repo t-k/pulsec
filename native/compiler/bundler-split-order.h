@@ -99,6 +99,20 @@ static inline bool bnd_cjs_import_needs_stub(const bnd_graph_t *g, const bnd_mod
     if (nx->is_external) return true;
     if (nx->target_mod >= 0 && !g->mods[nx->target_mod].is_cjs) return true;
   }
+  if (rq->kind == BND_REQ_IMPORT) {
+    for (uint32_t p = 0U; p < ri; p++) {
+      const bnd_req_t *pr = &m->reqs[p];
+      if (pr->kind == BND_REQ_IMPORT && !pr->is_external && pr->target_mod == rq->target_mod) {
+        for (uint32_t k = p + 1U; k < m->req_count; k++) {
+          const bnd_req_t *nx = &m->reqs[k];
+          if (!bnd_split_is_static_req(nx)) continue;
+          if (nx->is_external) return true;
+          if (nx->target_mod >= 0 && !g->mods[nx->target_mod].is_cjs) return true;
+        }
+        break;
+      }
+    }
+  }
   return false;
 }
 
