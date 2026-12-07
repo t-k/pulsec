@@ -601,6 +601,7 @@ typedef struct an_scope {
   bool is_for_scope;
   bool is_pattern_brace;
   bool is_strict_fn;
+  bool is_class_body;
   uint32_t arrow_end_pos;
   uint32_t for_end_pos;
 } an_scope_t;
@@ -764,6 +765,7 @@ typedef struct {
   uint8_t prev_tok;
   bool has_backslash;
   bool has_u_escape;
+  bool saw_pure_undefined;
   bool next_fn_body_is_catch;
   bool has_explicit_cjs;
   bool eval_span_active;
@@ -3982,6 +3984,7 @@ static an_scope_t *an_scope_push(an_ctx_t *c, bool is_fn_body, bool is_arrow_exp
   sc->is_for_scope = false;
   sc->is_pattern_brace = false;
   sc->is_strict_fn = parent ? (parent->fn_scope ? parent->fn_scope->is_strict_fn : false) : false;
+  sc->is_class_body = false;
   if (c->class_body_depth > 0U && c->brace_depth >= c->class_body_depth) {
     sc->is_strict_fn = true;
   }
@@ -4062,6 +4065,9 @@ static void an_scope_bind_str(an_ctx_t *c, an_scope_t *sc, an_str_t name, uint8_
     }
   }
   if (sc == c->root_scope) {
+    if (c->saw_pure_undefined && name.len == 9U && memcmp(name.ptr, "undefined", 9U) == 0) {
+      c->has_unknown_effect = true;
+    }
     uint32_t h = an_hash_bytes(name.ptr, name.len);
     if (c->root_sym_cap == 0U || (c->root_sym_cnt + 1U) * 10U >= c->root_sym_cap * 7U) {
       if (!an_root_sym_ht_grow(c)) return;
@@ -5820,6 +5826,7 @@ static an_ast_node_t *an_ast_parse_expr(an_ast_p_t *P, int min_prec, uint32_t de
         lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
       } else if (id.len == 9U && memcmp(id.ptr, "undefined", 9U) == 0) {
         if (!an_scope_has_root_sym(P->ctx, id)) {
+          P->ctx->saw_pure_undefined = true;
           lhs = an_ast_new(P->ctx, AN_ND_EXPR_LIT, tok_s, P->pos, AN_EFF_PURE, AN_SH_PRIM);
         }
       } else if (id.len == 4U && memcmp(id.ptr, "this", 4U) == 0) {
@@ -6841,7 +6848,14 @@ static int an_fast_body_skip(an_ctx_t *c, uint32_t stop_depth) {
       if (pos + 1U < len && src[pos + 1U] == '/') {
         pos += 2U;
         while (pos < len && src[pos] != '\n' && src[pos] != '\r') {
-          if (src[pos] >= 0x80U) c->non_ascii = true;
+          if (src[pos] >= 0x80U) {
+            c->non_ascii = true;
+            if (src[pos] == 0xE2U && pos + 2U < len && src[pos + 1U] == 0x80U &&
+                (src[pos + 2U] == 0xA8U || src[pos + 2U] == 0xA9U)) {
+              pos += 3U;
+              break;
+            }
+          }
           pos++;
         }
         continue;
@@ -6860,10 +6874,10 @@ static int an_fast_body_skip(an_ctx_t *c, uint32_t stop_depth) {
     }
     if (b == 'i' && pos + 1U < len && src[pos + 1U] == 'm') {
       if (pos + 6U <= len && memcmp(src + pos, "import", 6U) == 0 &&
-          (pos == 0U || !an_at_id_part(src, pos - 1U, len)) &&
-          (pos + 6U == len || !an_at_id_part(src, pos + 6U, len))) {
-        c->pos = pos;
-        return 0; /* Let main loop handle dynamic `import(...)` or `import.meta` */
+          (pos == 0U || src[pos - 1U] >= 0x80U || !an_at_id_part(src, pos - 1U, len)) &&
+          (pos + 6U == len || src[pos + 6U] >= 0x80U || !an_at_id_part(src, pos + 6U, len))) {
+        /* Roll back to exact scanner so `import(...)`, member `import`, NBSP, and paren tracking are 100% exact. */
+        return -1;
       }
       pos += 2U;
       continue;
@@ -7260,7 +7274,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
      * is not evaluated, so it takes the fast path again. So does an expression statement: it is an
      * effect already, and only its extent matters. */
     if (fast_skip_deny_depth == 0U && ctx.brace_depth > 0 && !ctx.check_cjs && !ctx.is_tsx &&
-        ctx.class_body_depth == 0 && ctx.tmpl_depth == 0 &&
+        ctx.class_body_depth == 0 && ctx.tmpl_depth == 0 && ctx.dyn_depth == 0 &&
         (!an_in_init(&ctx) || ctx.expr_stmt_init ||
          (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth))) {
       uint32_t stop_depth = (ctx.deferred_body_depth > 0 && ctx.brace_depth >= ctx.deferred_body_depth)
@@ -7286,6 +7300,7 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       }
     }
     if (ctx.brace_depth > 0 && ctx.brace_depth != ctx.class_body_depth &&
+        !(ctx.cur_scope && ctx.cur_scope->is_class_body && ctx.brace_depth == ctx.cur_scope->brace_depth) &&
         !ctx.fn_directive_open &&
         !(ctx.has_u_escape && ctx.check_cjs) &&
         (!an_in_init(&ctx) || ctx.expr_stmt_init ||
@@ -7495,10 +7510,41 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
         ctx.has_side_effect = true;
       }
       ctx.stmt_start_ident = false;
-      bool expr_body = ctx.pos == ctx.function_body ||
-                       an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
+      bool cls_body_here = (ctx.pos != ctx.function_body) &&
+                           an_class_body_here(&ctx, &head, an_nesting(&ctx), ctx.prev_tok == PREV_EXPR_END);
+      bool expr_body = (ctx.pos == ctx.function_body) || cls_body_here;
+      bool is_cls_body = cls_body_here ||
+                         (ctx.prev_tok == PREV_DECL_KW && an_word_before(&ctx, ctx.pos, "class", 5U)) ||
+                         (ctx.in_class_decl && ctx.class_body_depth == 0 && ctx.nested_class_in_extends == 0 &&
+                          ctx.brace_depth == ctx.class_decl_brace_depth &&
+                          ctx.paren_depth == ctx.class_decl_paren_depth &&
+                          ctx.bracket_depth == ctx.class_decl_bracket_depth);
+      if (!is_cls_body && ctx.check_cjs) {
+        uint32_t k = an_skip_ws_and_comments_back(src, ctx.pos);
+        if (k >= 5U && memcmp(src + k - 5U, "class", 5U) == 0 &&
+            (k == 5U || !an_at_id_part(src, k - 6U, len))) {
+          is_cls_body = true;
+        } else if (k > 0U && src[k - 1U] < 0x80U && (tmt_id_lut[src[k - 1U]] & 2U) != 0) {
+          uint32_t id_s2 = k;
+          while (id_s2 > 0U && src[id_s2 - 1U] < 0x80U && (tmt_id_lut[src[id_s2 - 1U]] & 2U) != 0) id_s2--;
+          uint32_t k2 = an_skip_ws_and_comments_back(src, id_s2);
+          if (k2 >= 5U && memcmp(src + k2 - 5U, "class", 5U) == 0 &&
+              (k2 == 5U || !an_at_id_part(src, k2 - 6U, len))) {
+            is_cls_body = true;
+          }
+        }
+      }
+      bool in_direct_cls = (ctx.class_body_depth > 0U && ctx.brace_depth == ctx.class_body_depth) ||
+                           (ctx.cur_scope && ctx.cur_scope->is_class_body && ctx.brace_depth == ctx.cur_scope->brace_depth);
+      bool is_static_block = false;
+      if (in_direct_cls) {
+        uint32_t sk = an_skip_ws_and_comments_back(src, ctx.pos);
+        if (sk >= 6U && memcmp(src + sk - 6U, "static", 6U) == 0 &&
+            (sk == 6U || !an_at_id_part(src, sk - 7U, len))) {
+          is_static_block = true;
+        }
+      }
       bool at_next_fn_brace = (ctx.pos == ctx.next_fn_body_brace);
-      bool is_static_block = an_word_before(&ctx, ctx.pos, "static", 6U);
       bool is_fn_brace = (at_next_fn_brace && !ctx.next_fn_body_is_catch) || (ctx.pos == ctx.function_body) ||
                          ctx.pending_arrow_block || is_static_block || (an_in_init(&ctx) && ctx.pending_deferred_body);
       uint8_t extra_sh = ctx.pending_scope_shadow;
@@ -7514,7 +7560,10 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
       ctx.brace_depth++;
       if (ctx.check_cjs || ctx.brace_depth == 1U) {
         an_scope_t *bsc = an_scope_push(&ctx, is_fn_brace, false, extra_sh);
-        if (bsc && is_pat_brace) bsc->is_pattern_brace = true;
+        if (bsc) {
+          if (is_pat_brace) bsc->is_pattern_brace = true;
+          if (is_cls_body) bsc->is_class_body = true;
+        }
       }
       ctx.fn_directive_open = ctx.check_cjs && is_fn_brace;
       /* A TSX type literal can contain a call signature starting with <T>.
@@ -8126,15 +8175,21 @@ bool tmt_analyze_module(const uint8_t *src, uint32_t len, uint32_t opts, tmt_an_
           ctx.prev_tok = PREV_OTHER;
           continue;
         }
-        if (ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth &&
+        if (((ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) ||
+             (ctx.cur_scope && ctx.cur_scope->is_class_body && ctx.brace_depth == ctx.cur_scope->brace_depth)) &&
             b == 's' && an_match_kw(&ctx, id_start, "static", 6U)) {
           ctx.pos = id_start + 6U;
-          if (!ast_owns_effect) {
+          {
             uint32_t save_p = ctx.pos;
             an_skip_ws_and_comments(&ctx);
             if (ctx.pos < len && src[ctx.pos] == '{') {
-              ctx.has_side_effect = true;
-            } else {
+              ctx.next_fn_body_brace = ctx.pos;
+              ctx.next_fn_body_is_catch = false;
+              ctx.next_fn_body_shadow = 0U;
+              if (!ast_owns_effect && ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
+                ctx.has_side_effect = true;
+              }
+            } else if (!ast_owns_effect && ctx.class_body_depth > 0 && ctx.brace_depth == ctx.class_body_depth) {
               ctx.has_unknown_effect = true;
             }
             ctx.pos = save_p;

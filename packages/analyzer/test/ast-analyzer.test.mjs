@@ -365,16 +365,54 @@ test('Round 5 review fixes: static block var require isolation, for-loop lexical
     assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, expectedUsed, src);
   }
 
-  // #7: locally bound `undefined` and CJS `+this` coercion must not be classified as pure
+  // #7: locally bound `undefined` (including forward TDZ binding) and CJS `+this` coercion must not be classified as pure
   for (const [file, src] of [
     ['local-undef.mjs', 'const undefined = 1n;\nexport const x = +undefined;\n'],
+    ['local-undef-tdz.mjs', 'export const x = +undefined;\nconst undefined = 1n;\n'],
     ['cjs-this.cjs', 'exports.valueOf = function () { globalThis.observed = 1; return 2; };\nexports.x = +this;\n'],
   ]) {
     const r = analyzeModule(src, { file });
     assert.notEqual(r.sideEffectStatus, 'pure', file);
     assert.equal(r.sideEffectFreeHint, false, file);
   }
+
+  // R1 review fixes:
+  // 1) dynamic import with options object inside function body keeps exact end offset
+  {
+    const src = 'export function f() { return import("./x.mjs", { with: { type: "json" } }); }\n';
+    const r = analyzeModule(src, { file: 'dyn-opt.mjs' });
+    assert.equal(r.dynamicImports.length, 1);
+    assert.equal(r.dynamicImports[0].specifier, './x.mjs');
+    assert.equal(src.slice(r.dynamicImports[0].start, r.dynamicImports[0].end), 'import("./x.mjs", { with: { type: "json" } })');
+  }
+  // 2) an_fast_body_skip edge cases: NBSP before import, U+2028 in // comment, and member o./**/import()
+  {
+    const rNbsp = analyzeModule('export function f() { return\u00A0import("./nbsp.mjs"); }\n', { file: 'nbsp.mjs' });
+    assert.deepEqual(rNbsp.dynamicImports.map(d => d.specifier), ['./nbsp.mjs']);
+    const rLs = analyzeModule('export function f() { // c\u2028return import("./ls.mjs"); }\n', { file: 'ls.mjs' });
+    assert.deepEqual(rLs.dynamicImports.map(d => d.specifier), ['./ls.mjs']);
+    const rMem = analyzeModule('export function f(o) { return o./**/import("./fake.mjs"); }\n', { file: 'mem.mjs' });
+    assert.deepEqual(rMem.dynamicImports, []);
+  }
+  // 3) static /* comment */ { var require; } and non-class `static\n{ var require; }`
+  {
+    const r1 = analyzeModule('class C { static /* c */ { var require; } }\nrequire("./real1.cjs");\n', { file: 'st-c1.cjs' });
+    assert.deepEqual(r1.requires.map(x => x.specifier), ['./real1.cjs']);
+    const r2 = analyzeModule('function f() { class C { static /* c */ { var require; } } require("./real2.cjs"); }\n', { file: 'st-c2.cjs' });
+    assert.deepEqual(r2.requires.map(x => x.specifier), ['./real2.cjs']);
+    const r3 = analyzeModule('function f() { static\n{ var require; } require("./fake3.cjs"); }\n', { file: 'st-c3.cjs' });
+    assert.deepEqual(r3.requires, []);
+  }
+  // 4) symbols.cjs: single-stmt for ASI, nested for, for + if/else, and object/class method var isolation
+  for (const [src, expectedUsed] of [
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) console.log(dep)\nreturn dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (let dep of []) for (let x of []) {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run(c) { for (const dep of []) if (c) {} else console.log(dep); }\n', false],
+    ['import { dep } from "./dep.mjs";\nexport function run() { const o = { m() { var dep = 1; } }; return [o, dep]; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { class C { m() { var dep = 1; } } return [C, dep]; }\n', true],
+  ]) {
+    const usage = analyzeModuleSymbolUsage('for-r5-r1.mjs', src, analyzeModule(src, { file: 'for-r5-r1.mjs' }));
+    assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, expectedUsed, src);
+  }
 });
-
-
 

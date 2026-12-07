@@ -1638,12 +1638,15 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
             const pkg = JSON.parse(pkgJsonText);
             if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
               const subKey = `.${subpath}`;
+              let matchedKeyFound = false;
               let matchedTarget = null;
               let wildcardMatch = null;
               if (Object.prototype.hasOwnProperty.call(pkg.exports, subKey)) {
+                matchedKeyFound = true;
                 matchedTarget = pkg.exports[subKey];
               } else {
                 let bestPrefixLen = -1;
+                let bestSuffixLen = -1;
                 for (const key of Object.keys(pkg.exports)) {
                   const starIdx = key.indexOf('*');
                   if (starIdx < 0 || key.indexOf('*', starIdx + 1) >= 0) continue;
@@ -1651,12 +1654,17 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
                   const suffix = key.slice(starIdx + 1);
                   if (subKey.length >= prefix.length + suffix.length &&
                       subKey.startsWith(prefix) && subKey.endsWith(suffix) &&
-                      prefix.length > bestPrefixLen) {
+                      (prefix.length > bestPrefixLen || (prefix.length === bestPrefixLen && suffix.length > bestSuffixLen))) {
                     bestPrefixLen = prefix.length;
+                    bestSuffixLen = suffix.length;
+                    matchedKeyFound = true;
                     matchedTarget = pkg.exports[key];
                     wildcardMatch = subKey.slice(prefix.length, subKey.length - suffix.length);
                   }
                 }
+              }
+              if (matchedKeyFound && matchedTarget === null) {
+                return null;
               }
               if (matchedTarget !== null && matchedTarget !== undefined) {
                 const rawT = extractTypesTarget(matchedTarget) || extractAnyTarget(matchedTarget);
@@ -2833,6 +2841,31 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           }
           return null;
         };
+        const getParamName = paramStr => {
+          const m = /^(?:(?:in|out|const)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)/.exec(paramStr.trim());
+          return m ? m[1] : null;
+        };
+        const declBodyUsesParam = (rawDecl, paramName) => {
+          if (!rawDecl || !paramName) return false;
+          const openAngle = rawDecl.indexOf('<');
+          if (openAngle < 0) return false;
+          let depthA = 0, closeAngle = -1;
+          for (let ci = openAngle; ci < rawDecl.length; ci++) {
+            const ch = rawDecl[ci];
+            if (ch === '<') depthA++;
+            else if (ch === '>') {
+              depthA--;
+              if (depthA === 0) { closeAngle = ci; break; }
+            }
+          }
+          if (closeAngle < 0) return false;
+          const body = rawDecl.slice(closeAngle + 1);
+          let found = false;
+          scanReferenceNames(body, refName => {
+            if (refName === paramName) found = true;
+          });
+          return found;
+        };
         for (const [expK, expInfo] of pkgExportedMap.entries()) {
           if (expInfo.kind !== 'type' || !expInfo.tp || !expInfo.tp.header || expInfo.ctx !== ctx) continue;
           const params = splitTopLevelParams(expInfo.tp.header);
@@ -2842,7 +2875,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           for (let pi = 0; pi < params.length; pi++) {
             const def = getParamDefault(params[pi]);
             if (def === null) reqPrefix = pi + 1;
-            if (def === id && targetIdx < 0) targetIdx = pi;
+            if (def === id && targetIdx < 0 && declBodyUsesParam(expInfo.rawDecl, getParamName(params[pi]))) targetIdx = pi;
           }
           if (targetIdx >= 0 && reqPrefix <= targetIdx) {
             const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);

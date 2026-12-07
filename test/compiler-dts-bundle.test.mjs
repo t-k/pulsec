@@ -1566,6 +1566,52 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
       'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Single<T extends Hidden = Hidden> = { x: T }; }\n',
     });
     assert.ok(negDiags.some(d => d.code === 2344), `${api} r5Neg must reject with TS2344, got: ${negDiags.map(d => d.code).join(',')}\n${r5Neg.code}`);
+
+    // R1 review #8: Phantom<T = Hidden> = string must not be chosen for `infer` (would infer `unknown` and break Box<T extends Hidden = Hidden>)
+    const r5Phantom = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+        '/v/node_modules/ext/index.d.ts': 'declare class Hidden { private brand; id: string; }\nexport type Phantom<T = Hidden> = string;\nexport interface Box<T extends Hidden = Hidden> { value: T }\n',
+        '/v/barrel.d.ts': 'export * from "ext";\n',
+        '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+      },
+    });
+    assert.deepEqual(r5Phantom.diagnostics, [], `${api} r5Phantom`);
+    const phantomDiags = typecheckSingleDts(r5Phantom.code, {
+      'use.ts': 'import { ns } from "./bundle"; declare const b: ns.Box; const s: string = b.value.id; export { s };\n',
+      'ambient-ext.d.ts': 'declare module "ext" { class Hidden { private brand; id: string; } export type Phantom<T = Hidden> = string; export interface Box<T extends Hidden = Hidden> { value: T } }\n',
+    });
+    assert.deepEqual(
+      phantomDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} r5Phantom\n${r5Phantom.code}`,
+    );
+
+    // R1 review #9: subpath exports wildcard longest-suffix tie-break and explicit `null` blocking
+    const r5SubEdge = bundle({
+      entry: '/v/index.d.ts',
+      files: {
+        '/v/node_modules/ext/package.json': JSON.stringify({
+          name: 'ext',
+          exports: {
+            './wild/*': { types: './types/generic.d.ts' },
+            './wild/*.js': { types: './types/specific.d.ts' },
+            './blocked': null,
+          },
+        }) + '\n',
+        '/v/node_modules/ext/types/generic.d.ts': 'export interface FromGeneric { g: 1 }\n',
+        '/v/node_modules/ext/types/specific.d.ts': 'export interface FromSpecific { s: 1 }\n',
+        '/v/node_modules/ext/blocked.d.ts': 'export interface ShouldNotLeak { bad: 1 }\n',
+        '/v/dep1.d.ts': 'export * from "ext/wild/foo.js";\n',
+        '/v/dep2.d.ts': 'export * from "ext/blocked";\n',
+        '/v/index.d.ts': 'export * as w from "./dep1.js";\nexport * as b from "./dep2.js";\n',
+      },
+    });
+    assert.deepEqual(r5SubEdge.diagnostics, [], `${api} r5SubEdge`);
+    assert.match(r5SubEdge.code, /FromSpecific/);
+    assert.doesNotMatch(r5SubEdge.code, /FromGeneric/);
+    assert.doesNotMatch(r5SubEdge.code, /ShouldNotLeak/);
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`

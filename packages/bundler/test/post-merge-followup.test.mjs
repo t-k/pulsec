@@ -1044,7 +1044,7 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
         'x.cjs': 'exports.n = 1;\n',
       }, cfg);
       assert.deepEqual(value, [[1, 1], [1, 1]], `PICT ${JSON.stringify(row)}`);
-    } else if (row.depKind === 'external_esm' && cfg.format === 'cjs') {
+    } else if (row.depKind === 'external_esm') {
       const entrySrc = row.order === 'before_cycle'
         ? 'import { x } from "ext-r5-e";\nimport "./b.mjs";\nexport function get() { return x; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n'
         : 'import "./b.mjs";\nimport { x } from "ext-r5-e";\nexport function get() { return x; }\nexport function run() { return [globalThis.__r5Obs, get()]; }\n';
@@ -1054,7 +1054,11 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
         'entry.mjs': entrySrc,
         'b.mjs': 'import { get } from "./entry.mjs";\ntry { globalThis.__r5Obs = get(); } catch (e) { globalThis.__r5Obs = e.name; }\n',
       }, cfg, { external: ['ext-r5-e'] });
-      assert.deepEqual(value, [row.order === 'before_cycle' ? 42 : 'ReferenceError', 42], `PICT ${JSON.stringify(row)}`);
+      if (cfg.format === 'cjs') {
+        assert.deepEqual(value, [row.order === 'before_cycle' ? 42 : 'ReferenceError', 42], `PICT ${JSON.stringify(row)}`);
+      } else {
+        assert.deepEqual(value, [42, 42], `PICT ${JSON.stringify(row)}`);
+      }
     }
   }
 
@@ -1086,7 +1090,26 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
     }, cfg, { external: ['p1-r5', 'p2-r5', 'base-r5'] });
     assert.deepEqual(value, [22, 22], `#4 ${JSON.stringify(cfg)}`);
   }
+
+  // R1 review fixes:
+  // 1) Shared __extSnap getter memoization across multiple imports of the same external CJS module
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r5-shared/package.json': '{"name":"pkg-r5-shared","main":"./index.cjs"}\n',
+      'node_modules/pkg-r5-shared/index.cjs': 'let n = 0;\nObject.defineProperty(exports, "v", { enumerable: true, get() { return ++n; } });\nif (false) exports.v = 1;\n',
+      'entry.mjs': 'import { v as a } from "pkg-r5-shared";\nimport { v as b } from "pkg-r5-shared";\nexport function run() { return [a, b, a]; }\n',
+    }, cfg, { external: ['pkg-r5-shared'] });
+    assert.deepEqual(value, [1, 1, 1], `R1 shared getter memoization ${JSON.stringify(cfg)}`);
+  }
+
+  // 2) Lazy CJS namespace Proxy must not throw when Object.preventExtensions(ns) is called before CJS evaluates
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'entry.mjs': 'import "./b.mjs";\nexport * as ns from "./x.cjs";\nexport function run() { return [globalThis.__r5Pre, globalThis.__r5Ref?.n]; }\n',
+      'b.mjs': 'import * as e from "./entry.mjs";\nObject.preventExtensions(e.ns);\nglobalThis.__r5Pre = e.ns?.n;\nglobalThis.__r5Ref = e.ns;\n',
+      'x.cjs': 'exports.n = 77;\n',
+    }, { format: 'esm', splitting: true, minify });
+    assert.deepEqual(value, [undefined, 77], `R1 lazy CJS proxy preventExtensions minify=${minify}`);
+  }
 });
-
-
 
