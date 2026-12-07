@@ -125,9 +125,14 @@ static char *normalize_posix_path(const char *in) {
 }
 
 static char *path_dirname(const char *p) {
+  bool is_drive = ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':';
   const char *slash = strrchr(p, '/');
-  if (!slash) return bnd_strdup(".");
+  if (!slash) {
+    if (is_drive && p[2] == '\0') return bnd_strdup(p);
+    return bnd_strdup(".");
+  }
   if (slash == p) return bnd_strdup("/");
+  if (is_drive && slash == p + 2) return bnd_strndup(p, 3U);
   return bnd_strndup(p, (size_t)(slash - p));
 }
 
