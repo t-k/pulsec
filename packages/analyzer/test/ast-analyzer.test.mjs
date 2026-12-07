@@ -239,3 +239,76 @@ test('Round 1 review fixes: symbol usage for ?.5 ternary division, computed dest
   }
 });
 
+test('Round 2 review fixes: for-loop ASI/nested/if-else/destructuring scopes, object destructuring CJS shadowing, arrow ASI & object division usage, and BigInt throwing expressions', () => {
+  // 1. Single-statement `for` body with `if ... else ...` (unbraced & braced)
+  for (const src of [
+    'for (let require of []) if (true) require("./shadow1"); else require("./shadow2"); require("./real");\n',
+    'for (let require of []) if (true) { require("./shadow1"); } else { require("./shadow2"); } require("./real");\n',
+  ]) {
+    const r = analyzeModule(src, { file: 'for-if.cjs' });
+    assert.deepEqual(r.requires.map(x => x.specifier), ['./real'], src);
+  }
+
+  // 2. Braceless ASI `for` body, nested `for`, and `for` header object destructuring
+  {
+    const r1 = analyzeModule('for (const module of mods) use(module)\nmodule.exports = require("./real")\n', { file: 'for-asi.cjs' });
+    assert.deepEqual(r1.cjsExports.map(x => x.name), ['default']);
+    assert.deepEqual(r1.requires.map(x => x.specifier), ['./real']);
+
+    const r2 = analyzeModule('for (const module of mods) for (const d of module.deps) { use(d); }\nmodule.exports = require("./real");\n', { file: 'for-nested-mod.cjs' });
+    assert.deepEqual(r2.cjsExports.map(x => x.name), ['default']);
+    assert.deepEqual(r2.requires.map(x => x.specifier), ['./real']);
+
+    const r3 = analyzeModule('for (const require of fns) for (const d of ds) { require(d); }\nconst x = require("./real");\n', { file: 'for-nested-req.cjs' });
+    assert.deepEqual(r3.requires.map(x => x.specifier), ['./real']);
+
+    const r4 = analyzeModule('for (const { require } of fns) { require("./shadow"); }\nrequire("./real");\n', { file: 'for-destr.cjs' });
+    assert.deepEqual(r4.requires.map(x => x.specifier), ['./real']);
+  }
+
+  // 3. Declaration object destructuring: `const { [require("./real")]: a } = o`, `const { require } = o`, `const { a: require } = o`
+  {
+    const rc = analyzeModule('const { [require("./real")]: a } = o;\n', { file: 'comp-key.cjs' });
+    assert.deepEqual(rc.requires.map(x => x.specifier), ['./real']);
+
+    const rs1 = analyzeModule('const { require } = o;\nrequire("./shadow");\n', { file: 'obj-shorthand.cjs' });
+    assert.deepEqual(rs1.requires, []);
+
+    const rs2 = analyzeModule('const { a: require } = o;\nrequire("./shadow");\n', { file: 'obj-renamed.cjs' });
+    assert.deepEqual(rs2.requires, []);
+  }
+
+  // 4. `symbols.cjs`: ASI concise arrow body `const f = dep => dep\ndep();` and object literal division `{ valueOf(){ return 12 } } / dep / 2`
+  for (const src of [
+    'import { dep } from "./dep.js";\nconst f = dep => dep\ndep();\nexport { f };\n',
+    'import { dep } from "./dep.js";\nexport const r = { valueOf(){ return 12 } } / dep / 2;\n',
+  ]) {
+    const usage = analyzeModuleSymbolUsage('sym-r2.js', src, analyzeModule(src, { file: 'sym-r2.js' }));
+    assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, true, src);
+  }
+
+  // 5. BigInt throwing expressions are not marked pure / `sideEffectFreeHint: true`
+  for (const throwingSrc of [
+    'export const x = 1n + 1;\n',
+    'export const x = 1n / 0n;\n',
+    'export const x = 1n % 0n;\n',
+    'export const x = 2n ** -1n;\n',
+    'export const x = 1n >>> 1n;\n',
+    'export const x = +1n;\n',
+  ]) {
+    const r = analyzeModule(throwingSrc, { file: 'bi-throw.js' });
+    assert.notEqual(r.sideEffectStatus, 'pure', throwingSrc);
+    assert.equal(r.sideEffectFreeHint, false, throwingSrc);
+  }
+  for (const pureBiSrc of [
+    'export const x = 6n / 2n + 1n;\n',
+    'export const x = 1n + "ok";\n',
+    'export const x = 2n ** 0n;\n',
+  ]) {
+    const r = analyzeModule(pureBiSrc, { file: 'bi-pure.js' });
+    assert.equal(r.sideEffectStatus, 'pure', pureBiSrc);
+    assert.equal(r.sideEffectFreeHint, true, pureBiSrc);
+  }
+});
+
+

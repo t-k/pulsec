@@ -1356,6 +1356,41 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         'import { ns } from "./bundle"; const e: ns.Ext = { id: 1 }; const g: ns.Generic<string> = { item: "ok" }; const n: 42 = ns.val; const v = ns; void e; void g; void n; void v;',
         'declare module "ext" { export interface Ext { id: number } export type Generic<T> = { item: T }; export const val: 42; }\n',
       ],
+      [
+        'typeOnlyExternalGenericAndNestedTypeNamespaceInExportStarAs',
+        '/v/index.d.ts',
+        {
+          '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext/index.d.ts': 'export interface Box<T> { item: T }\n',
+          '/v/child.d.ts': 'export interface Foo { ok: 1 }\n',
+          '/v/dep.d.ts': 'export type { Box } from "ext";\nexport type * as inner from "./child.js";\n',
+          '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+        },
+        'import { ns } from "./bundle"; const v = ns; const b: ns.Box<string> = { item: "hi" }; const f: ns.inner.Foo = { ok: 1 }; void v; void b; void f;',
+        'declare module "ext" { export interface Box<T> { item: T } }\n',
+      ],
+      [
+        'extStarWithValueReexportsNamespaceHiddenConstraintsAndObjectDefaultGenerics',
+        '/v/index.d.ts',
+        {
+          '/v/node_modules/ext/package.json': '{"name":"ext","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext/impl.d.ts': 'export declare function foo(): number;\nexport interface Bar<T = {}> { val: T }\n',
+          '/v/node_modules/ext/index.d.ts': [
+            'import { foo as localFoo } from "./impl.js";',
+            'export { localFoo };',
+            'export { foo, Bar } from "./impl.js";',
+            'export declare namespace NS { export type T = 1; export const v: T; }',
+            'interface Hidden { h: 1 }',
+            'export type W<H extends Hidden = Hidden> = { h: H };',
+            'export interface Props<T extends object = {}, U = T> { p: T; u: U }',
+          ].join('\n') + '\n',
+          '/v/internal-box.d.ts': 'export interface InternalBox<T extends object = {}, U = T> { a: T; b: U }\n',
+          '/v/dep.d.ts': 'export * from "ext";\nexport * from "./internal-box.js";\n',
+          '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+        },
+        'import { ns } from "./bundle"; const n: number = ns.foo(); const n2: number = ns.localFoo(); const nv: 1 = ns.NS.v; const b: ns.Bar<{ k: string }> = { val: { k: "a" } }; const p: ns.Props = { p: {}, u: {} }; const ib: ns.InternalBox = { a: {}, b: {} }; void n; void n2; void nv; void b; void p; void ib;',
+        'declare module "ext" { export function foo(): number; export function localFoo(): number; export interface Bar<T = {}> { val: T } export namespace NS { export type T = 1; export const v: T; } interface Hidden { h: 1 } export type W<H extends Hidden = Hidden> = { h: H }; export interface Props<T extends object = {}, U = T> { p: T; u: U } }\n',
+      ],
     ]) {
       const result = bundle({ entry, files });
       assert.deepEqual(result.diagnostics, [], `${api} ${name}`);

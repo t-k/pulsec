@@ -349,7 +349,7 @@ function splitDtsStatements(dtsCode) {
     if (i >= len) break;
 
     const start = i;
-    let brace = 0, paren = 0, bracket = 0;
+    let brace = 0, paren = 0, bracket = 0, angle = 0;
     let sawBlock = false;
     const headSlice = dtsCode.slice(i, i + 80);
     const isBlockDecl = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:interface|class|enum|namespace)\b/.test(headSlice);
@@ -388,19 +388,26 @@ function splitDtsStatements(dtsCode) {
       else if (c === ')') { if (paren > 0) paren--; }
       else if (c === '[') bracket++;
       else if (c === ']') { if (bracket > 0) bracket--; }
-      else if (c === '{') { brace++; sawBlock = true; }
+      else if (c === '<' && brace === 0 && paren === 0 && bracket === 0) angle++;
+      else if (c === '>' && brace === 0 && paren === 0 && bracket === 0 && dtsCode[i - 1] !== '=') {
+        if (angle > 0) angle--;
+      }
+      else if (c === '{') {
+        if (brace === 0 && paren === 0 && bracket === 0 && angle === 0) sawBlock = true;
+        brace++;
+      }
       else if (c === '}') {
         if (brace > 0) brace--;
-        if (isBlockDecl && sawBlock && brace === 0 && paren === 0 && bracket === 0) {
+        if (isBlockDecl && sawBlock && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
           i++;
           while (i < len && (dtsCode[i] === ' ' || dtsCode[i] === '\t')) i++;
           if (dtsCode[i] === ';') i++;
           break;
         }
-      } else if (c === ';' && brace === 0 && paren === 0 && bracket === 0) {
+      } else if (c === ';' && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
         i++;
         break;
-      } else if ((c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') && brace === 0 && paren === 0 && bracket === 0 && i > start) {
+      } else if ((c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') && brace === 0 && paren === 0 && bracket === 0 && angle === 0 && i > start) {
         let nextPos = i + 1;
         while (nextPos < len && /\s/.test(dtsCode[nextPos])) {
           nextPos++;
@@ -1345,6 +1352,12 @@ function reserveGlobalReferences(files, modules, dtsByFile, usedGlobalNames, bin
   }
 }
 
+const TS_BUILTIN_TYPE_KEYWORDS = new Set([
+  'extends', 'keyof', 'typeof', 'infer', 'readonly', 'unique', 'in', 'out', 'const', 'is', 'asserts',
+  'any', 'unknown', 'never', 'void', 'null', 'undefined', 'boolean', 'number', 'string', 'symbol', 'bigint', 'object',
+  'true', 'false',
+]);
+
 function extractDeclTypeParameters(rawDecl) {
   // Extracts `<T, U = string>` header from `interface Foo<T, U = string>` / `type Foo<T> = ...` / `class Foo<T>` if present.
   const m = DECLARATION_NAME.exec(rawDecl);
@@ -1369,14 +1382,14 @@ function extractDeclTypeParameters(rawDecl) {
       angle--;
       if (angle === 0) {
         const paramHeader = rawDecl.slice(open, i + 1);
-        // Extract bare type parameter names for the RHS application `<T, U>`
+        // Extract bare type parameter names for the RHS application `<T, U>` and free referenced type identifiers
         const tokens = tokenizeDeclaration(`type _X${paramHeader} = 1;`);
         const paramNames = [];
-        let a = 0, o = 0;
+        let a = 0, o = 0, endTIdx = tokens.length;
         for (let tIdx = 2; tIdx < tokens.length; tIdx++) {
           const tok = tokens[tIdx];
           if (tok.p === 60) a++;
-          else if (tok.p === 62 && tokens[tIdx - 1]?.p !== 61) { if (--a === 0) break; }
+          else if (tok.p === 62 && tokens[tIdx - 1]?.p !== 61) { if (--a === 0) { endTIdx = tIdx; break; } }
           else if (tok.p === 40 || tok.p === 91 || tok.p === 123) o++;
           else if (tok.p === 41 || tok.p === 93 || tok.p === 125) o--;
           else if (tok.id && a === 1 && o === 0) {
@@ -1388,7 +1401,28 @@ function extractDeclTypeParameters(rawDecl) {
             }
           }
         }
-        return paramNames.length > 0 ? { header: paramHeader, args: `<${paramNames.join(', ')}>` } : null;
+        if (paramNames.length === 0) return null;
+        const paramSet = new Set(paramNames);
+        const refIds = [];
+        let braceLvl = 0;
+        for (let tIdx = 2; tIdx < endTIdx; tIdx++) {
+          const tok = tokens[tIdx];
+          if (tok.p === 123) { braceLvl++; continue; }
+          if (tok.p === 125) { if (braceLvl > 0) braceLvl--; continue; }
+          if (!tok.id || paramSet.has(tok.id) || TS_BUILTIN_TYPE_KEYWORDS.has(tok.id)) continue;
+          const prevP = tokens[tIdx - 1]?.p;
+          const nextP = tokens[tIdx + 1]?.p;
+          if (prevP === 46) continue; // `.Member`
+          if (braceLvl > 0 && (prevP === 123 || prevP === 59 || prevP === 44) &&
+              (nextP === 58 || nextP === 63 || nextP === 40 || nextP === 60)) {
+            continue; // object type literal property/method key `{ prop: T }`
+          }
+          if (nextP === 58 && (prevP === 40 || prevP === 44)) {
+            continue; // function type parameter label `(x: T) => U`
+          }
+          refIds.push(tok.id);
+        }
+        return { header: paramHeader, args: `<${paramNames.join(', ')}>`, paramNames, refIds };
       }
     }
     i++;
@@ -1401,9 +1435,10 @@ function extractDeclTypeParameters(rawDecl) {
 // ---------------------------------------------------------------------------
 
 function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
-  if (cache.has(spec)) return cache.get(spec);
+  const cacheKey = `${spec}\0${fromFile}`;
+  if (cache.has(cacheKey)) return cache.get(cacheKey);
   const out = new Map(); // exportedName -> { header, args } | null
-  cache.set(spec, out);
+  cache.set(cacheKey, out);
 
   const readFileText = p => {
     if (fileMap) {
@@ -1419,10 +1454,28 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
     return null;
   };
 
+  const isInsideDir = (cand, dir) => cand.startsWith(dir.endsWith('/') ? dir : `${dir}/`);
+
+  const resolveRelativeDts = (referrer, relSpec, rootPkgDir) => {
+    const resolved = resolveModuleSpec(referrer, relSpec, fileMap);
+    if (resolved && DTS_FILE_RE.test(resolved) && (!rootPkgDir || isInsideDir(resolved, rootPkgDir)) && readFileText(resolved) !== null) {
+      return resolved;
+    }
+    const baseDir = path.posix.dirname(toPosix(referrer));
+    const rawTarget = normalizeVirtualPath(path.posix.join(baseDir, relSpec));
+    const stripped = rawTarget.replace(/\.(?:[cm]?[jt]sx?)$/i, '');
+    for (const cand of [rawTarget, `${rawTarget}.d.ts`, `${rawTarget}.d.mts`, `${rawTarget}.d.cts`, `${stripped}.d.ts`, `${stripped}.d.mts`, `${stripped}.d.cts`, `${rawTarget}/index.d.ts`]) {
+      if (DTS_FILE_RE.test(cand) && (!rootPkgDir || isInsideDir(cand, rootPkgDir)) && readFileText(cand) !== null) {
+        return cand;
+      }
+    }
+    return null;
+  };
+
   const resolveExtDtsEntry = (pkgSpec, referrer) => {
     if (isRelativeSpec(pkgSpec)) {
-      const resolved = resolveModuleSpec(referrer, pkgSpec, fileMap);
-      return resolved && DTS_FILE_RE.test(resolved) ? resolved : null;
+      const entry = resolveRelativeDts(referrer, pkgSpec, null);
+      return entry ? { entryPath: entry, pkgDir: null } : null;
     }
     const parts = pkgSpec.startsWith('@') ? pkgSpec.split('/').slice(0, 2) : [pkgSpec.split('/')[0]];
     const pkgName = parts.join('/');
@@ -1450,7 +1503,9 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
             const relT = extractTypesTarget(pkg.exports) || pkg.types || pkg.typings;
             if (typeof relT === 'string') {
               const cand = normalizeVirtualPath(path.posix.join(pkgDir, relT));
-              if (readFileText(cand) !== null) return cand;
+              if (isInsideDir(cand, pkgDir) && DTS_FILE_RE.test(cand) && readFileText(cand) !== null) {
+                return { entryPath: cand, pkgDir };
+              }
             }
           } catch {
             // ignore invalid JSON
@@ -1458,12 +1513,17 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
         }
         for (const idx of ['index.d.ts', 'index.d.mts', 'index.d.cts']) {
           const cand = normalizeVirtualPath(path.posix.join(pkgDir, idx));
-          if (readFileText(cand) !== null) return cand;
+          if (isInsideDir(cand, pkgDir) && readFileText(cand) !== null) return { entryPath: cand, pkgDir };
         }
       } else {
         const subBase = normalizeVirtualPath(path.posix.join(pkgDir, subpath));
-        for (const cand of [subBase, `${subBase}.d.ts`, `${subBase}.d.mts`, `${subBase}.d.cts`, `${subBase}/index.d.ts`]) {
-          if (DTS_FILE_RE.test(cand) && readFileText(cand) !== null) return cand;
+        if (isInsideDir(subBase, pkgDir)) {
+          const stripped = subBase.replace(/\.(?:[cm]?[jt]sx?)$/i, '');
+          for (const cand of [subBase, `${subBase}.d.ts`, `${subBase}.d.mts`, `${subBase}.d.cts`, `${stripped}.d.ts`, `${subBase}/index.d.ts`]) {
+            if (isInsideDir(cand, pkgDir) && DTS_FILE_RE.test(cand) && readFileText(cand) !== null) {
+              return { entryPath: cand, pkgDir };
+            }
+          }
         }
       }
       const parent = path.posix.dirname(curDir);
@@ -1473,66 +1533,133 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache) {
     return null;
   };
 
-  const visitedFiles = new Set();
-  const scanFile = dtsPath => {
-    if (!dtsPath || visitedFiles.has(dtsPath)) return;
-    visitedFiles.add(dtsPath);
+  const fileExportsCache = new Map(); // dtsPath -> Map<exportedName, { tp, localNames }>
+  const scanFile = (dtsPath, rootPkgDir) => {
+    if (!dtsPath) return new Map();
+    if (fileExportsCache.has(dtsPath)) return fileExportsCache.get(dtsPath);
+    const modOut = new Map();
+    fileExportsCache.set(dtsPath, modOut);
     const text = readFileText(dtsPath);
-    if (text === null) return;
+    if (text === null) return modOut;
     const diags = [];
     const parsed = parseDtsModule(dtsPath, text, fileMap, diags, null, null);
     const localTypeTp = new Map();
     const localHasType = new Set();
+    const localAllNames = new Set();
     for (const d of parsed.decls) {
-      if (d.name && (d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum' || d.kind === 'namespace')) {
+      if (d.name) localAllNames.add(d.name);
+      // Only `interface`, `type`, `class`, and `enum` can appear on the RHS of `type X = _X_t;` (`namespace` alone fails TS2709).
+      if (d.name && (d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum')) {
         localHasType.add(d.name);
         if (!localTypeTp.has(d.name)) {
           localTypeTp.set(d.name, extractDeclTypeParameters(d.raw));
         }
       }
     }
+    const localImportedType = new Map(); // local -> { tp, localNames }
     for (const imp of parsed.externalImports) {
+      const extMap = discoverExternalTypeNames(imp.spec, dtsPath, fileMap, cache);
       if (imp.kind === 'named') {
-        for (const it of imp.items) localHasType.add(it.local);
+        for (const it of imp.items) {
+          localAllNames.add(it.local);
+          if (extMap.has(it.imported)) {
+            localImportedType.set(it.local, { tp: extMap.get(it.imported), localNames: localAllNames });
+          }
+        }
       } else if (imp.local) {
-        localHasType.add(imp.local);
+        localAllNames.add(imp.local);
+        if (imp.kind === 'default' && extMap.has('default')) {
+          localImportedType.set(imp.local, { tp: extMap.get('default'), localNames: localAllNames });
+        }
       }
     }
     for (const imp of parsed.internalImports) {
+      const targetDts = imp.rawSpec ? resolveRelativeDts(dtsPath, imp.rawSpec, rootPkgDir) : (imp.target && DTS_FILE_RE.test(imp.target) ? imp.target : null);
+      const subMap = targetDts ? scanFile(targetDts, rootPkgDir) : null;
       if (imp.kind === 'named') {
-        for (const it of imp.items) localHasType.add(it.local);
+        for (const it of imp.items) {
+          localAllNames.add(it.local);
+          if (subMap && subMap.has(it.imported)) {
+            localImportedType.set(it.local, subMap.get(it.imported));
+          }
+        }
       } else if (imp.local) {
-        localHasType.add(imp.local);
+        localAllNames.add(imp.local);
+        if (imp.kind === 'default' && subMap && subMap.has('default')) {
+          localImportedType.set(imp.local, subMap.get('default'));
+        }
       }
     }
     for (const e of parsed.explicitExports) {
-      if (e.exported === 'default') continue;
       if (e.kind === 'decl') {
-        if (e.name && localHasType.has(e.name) && !out.has(e.exported)) {
-          out.set(e.exported, localTypeTp.get(e.name) || null);
+        if (e.name && localHasType.has(e.name) && !modOut.has(e.exported)) {
+          modOut.set(e.exported, { tp: localTypeTp.get(e.name) || null, localNames: localAllNames });
         }
       } else if (e.kind === 'local') {
-        if (localHasType.has(e.local) && !out.has(e.exported)) {
-          out.set(e.exported, localTypeTp.get(e.local) || null);
+        if (localHasType.has(e.local) && !modOut.has(e.exported)) {
+          modOut.set(e.exported, { tp: localTypeTp.get(e.local) || null, localNames: localAllNames });
+        } else if (localImportedType.has(e.local) && !modOut.has(e.exported)) {
+          modOut.set(e.exported, localImportedType.get(e.local));
         }
-      } else if (e.kind === 'extNamed' || e.kind === 'intNamed') {
-        if (!out.has(e.exported)) out.set(e.exported, null);
+      } else if (e.kind === 'intNamed') {
+        const targetDts = e.rawSpec ? resolveRelativeDts(dtsPath, e.rawSpec, rootPkgDir) : (e.target && DTS_FILE_RE.test(e.target) ? e.target : null);
+        if (targetDts) {
+          const subMap = scanFile(targetDts, rootPkgDir);
+          if (subMap.has(e.imported) && !modOut.has(e.exported)) {
+            modOut.set(e.exported, subMap.get(e.imported));
+          }
+        }
+      } else if (e.kind === 'extNamed' && e.spec) {
+        const extMap = discoverExternalTypeNames(e.spec, dtsPath, fileMap, cache);
+        if (extMap.has(e.imported) && !modOut.has(e.exported)) {
+          modOut.set(e.exported, { tp: extMap.get(e.imported), localNames: localAllNames });
+        }
       }
     }
     for (const st of parsed.allStars) {
-      if (!st.isExternal && st.target) {
-        scanFile(st.target);
+      if (!st.isExternal) {
+        const targetDts = st.rawSpec ? resolveRelativeDts(dtsPath, st.rawSpec, rootPkgDir) : (st.target && DTS_FILE_RE.test(st.target) ? st.target : null);
+        if (targetDts) {
+          const subMap = scanFile(targetDts, rootPkgDir);
+          for (const [k, v] of subMap.entries()) {
+            if (k !== 'default' && !modOut.has(k)) modOut.set(k, v);
+          }
+        }
       } else if (st.isExternal && st.spec) {
         const sub = discoverExternalTypeNames(st.spec, dtsPath, fileMap, cache);
         for (const [k, v] of sub.entries()) {
-          if (!out.has(k)) out.set(k, v);
+          if (k !== 'default' && !modOut.has(k)) modOut.set(k, { tp: v, localNames: new Set() });
         }
       }
     }
+    return modOut;
   };
 
-  const entryPath = resolveExtDtsEntry(spec, fromFile);
-  if (entryPath) scanFile(entryPath);
+  const resolvedEntry = resolveExtDtsEntry(spec, fromFile);
+  if (resolvedEntry) {
+    const rawExports = scanFile(resolvedEntry.entryPath, resolvedEntry.pkgDir);
+    const candidates = new Map();
+    for (const [k, info] of rawExports.entries()) {
+      if (k !== 'default') candidates.set(k, info);
+    }
+    // Fixed-point filter: exclude generic types whose constraint/default references a private or unexported-import name
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [k, info] of Array.from(candidates.entries())) {
+        if (info.tp && info.tp.refIds && info.tp.refIds.length > 0) {
+          const hasUnexportedLocalRef = info.tp.refIds.some(id => info.localNames.has(id) && !candidates.has(id));
+          if (hasUnexportedLocalRef) {
+            candidates.delete(k);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const [k, info] of candidates.entries()) {
+      out.set(k, info.tp || null);
+    }
+  }
   return out;
 }
 
@@ -2423,21 +2550,52 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   }
 
   // 7c. Synthesized internal/exported namespaces.
-  const pushNonInstantiatedTypeAliases = (ns, entries, extStarTypes, typeAliasLines) => {
+  const internalNsByGlobal = new Map();
+  for (const ns of internalNamespaces) internalNsByGlobal.set(ns.globalName, ns);
+  const extByGlobalLocal = new Map();
+  for (const rec of extBindings.values()) extByGlobalLocal.set(rec.globalLocal, rec);
+
+  const pushNonInstantiatedTypeAliases = (ns, entries, extStarTypes, typeAliasLines, indent = '    ', seenNs = new Set()) => {
+    seenNs.add(ns.globalName);
     for (const [expName, rec] of entries) {
       if (renderModuleName(expName) !== expName || RESERVED_WORDS.has(expName)) continue;
+      const childNs = internalNsByGlobal.get(rec.globalName);
+      if (childNs) {
+        if (seenNs.has(childNs.globalName)) continue;
+        const nestedLines = [];
+        pushNonInstantiatedTypeAliases(childNs, childNs.members.entries(), childNs.extStarTypes || null, nestedLines, `${indent}    `, new Set(seenNs));
+        typeAliasLines.push(`${indent}namespace ${expName} {\n${nestedLines.join('\n')}\n${indent}}`);
+        continue;
+      }
       const targetDecls = declByGlobal.get(rec.globalName);
-      const hasTypeMeaning = targetDecls
-        ? targetDecls.some(d => d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum' || d.kind === 'namespace')
-        : rec.typeOnly;
-      if (!hasTypeMeaning) continue;
+      const extRec = !targetDecls ? extByGlobalLocal.get(rec.globalName) : null;
+      if (extRec && extRec.kind === 'ns') continue;
+      let hasTypeMeaning = false;
       let tp = null;
       if (targetDecls) {
-        for (const td of targetDecls) {
-          tp = extractDeclTypeParameters(td.raw);
-          if (tp) break;
+        hasTypeMeaning = targetDecls.some(d => d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum');
+        if (hasTypeMeaning) {
+          for (const td of targetDecls) {
+            tp = extractDeclTypeParameters(td.raw);
+            if (tp) break;
+          }
         }
+      } else if (extRec) {
+        const discovered = discoverExternalTypeNames(extRec.spec, ns.targetFile, fileMap, extTypeCache);
+        if (discovered.size > 0) {
+          if (discovered.has(extRec.imported)) {
+            hasTypeMeaning = true;
+            tp = discovered.get(extRec.imported) || null;
+          } else {
+            hasTypeMeaning = false;
+          }
+        } else {
+          hasTypeMeaning = rec.typeOnly;
+        }
+      } else {
+        hasTypeMeaning = rec.typeOnly;
       }
+      if (!hasTypeMeaning) continue;
       let rhsName = rec.globalName;
       if (rhsName === expName) {
         rhsName = allocateName(`_${ns.globalName}_${expName}`);
@@ -2446,8 +2604,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           : `type ${rhsName} = ${rec.globalName};`);
       }
       typeAliasLines.push(tp
-        ? `    type ${expName}${tp.header} = ${rhsName}${tp.args};`
-        : `    type ${expName} = ${rhsName};`);
+        ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
+        : `${indent}type ${expName} = ${rhsName};`);
     }
     if (extStarTypes) {
       for (const [expName, rec] of extStarTypes.entries()) {
@@ -2460,8 +2618,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             : `type ${rhsName} = ${rec.globalName};`);
         }
         typeAliasLines.push(tp
-          ? `    type ${expName}${tp.header} = ${rhsName}${tp.args};`
-          : `    type ${expName} = ${rhsName};`);
+          ? `${indent}type ${expName}${tp.header} = ${rhsName}${tp.args};`
+          : `${indent}type ${expName} = ${rhsName};`);
       }
     }
   };
@@ -2519,12 +2677,6 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       else valueItems.push(spec);
     }
 
-    // Any synthesized namespace used as a value (`export * as ns` / `import * as ns`) that has zero runtime value
-    // members (`valueItems.length === 0`) AND no `export type` of a value declaration (`const`/`function`/`class`/`enum`
-    // re-exported as type-only, which already instantiates `declare namespace` with `Outer.X` for `typeof Outer.X`)
-    // would remain uninstantiated in TypeScript (`TS2708` on `const v = ns`), and `export type { X }` inside `declare namespace ns`
-    // conflicts with `declare var ns: {}` (`TS2300`). Merge `declare var ns: {}` with a non-instantiated
-    // `declare namespace ns { type X = ...; }` so both value access (`ns`) and type access (`ns.X`) succeed cleanly!
     const hasValueBackedTypeExport = Array.from(subExports.values()).some(rec => {
       if (!rec.typeOnly) return false;
       const targetDecls = declByGlobal.get(rec.globalName);

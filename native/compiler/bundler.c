@@ -12568,8 +12568,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       buf_cstr(&buf,
                " = (m, ks) => { if (m == null || (typeof m !== \"object\" && typeof m !== \"function\")) return m;"
                " var _g = typeof Reflect === \"object\" && Reflect && typeof Reflect.getOwnPropertyDescriptor === \"function\" ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor,"
-               " _h = Object.prototype.hasOwnProperty, td; try { td = _g(m, Symbol.toStringTag); } catch (_) { td = 0; }"
-               " if (td && td.value === \"Module\") return m;"
+               " _h = Object.prototype.hasOwnProperty, _u = typeof process === \"object\" && process && typeof process.getBuiltinModule === \"function\" ? process.getBuiltinModule(\"node:util\") : 0, isM = 0;"
+               " if (_u && _u.types && typeof _u.types.isModuleNamespaceObject === \"function\") { try { isM = _u.types.isModuleNamespaceObject(m); } catch (_) { isM = 0; } }"
+               " else if (typeof m === \"object\") { try { var td = _g(m, Symbol.toStringTag); isM = !!(Object.getPrototypeOf(m) === null && !Object.isExtensible(m) && td && td.value === \"Module\" && !td.writable && !td.enumerable && !td.configurable); } catch (_) { isM = 0; } }"
+               " if (isM) return m;"
                " var o = { __proto__: null }, dSet = 0, dVal;"
                " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"

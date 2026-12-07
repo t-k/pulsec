@@ -1548,6 +1548,17 @@ static bool tokenize_js(const uint8_t *src, uint32_t len, uint32_t opt_flags, mi
           regex_allowed = true;
         }
       } else if (c == '[') {
+        if (MIN_DIRECTLY_IN_BRACE() && brace_is_obj.data[brace_is_obj.len - 1U] >= MIN_BRACE_CLASS_EXPR &&
+            code_had_nl && brace_cls_eq.data[brace_cls_eq.len - 1U] != 0U) {
+          uint32_t pi = last_code_tok(out);
+          if (pi != UINT32_MAX) {
+            const min_tok_t *pt = &out->items[pi];
+            if (pt->kind == MT_PUNCT && pt->len == 2U &&
+                (memcmp(src + pt->start, "++", 2U) == 0 || memcmp(src + pt->start, "--", 2U) == 0)) {
+              brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
+            }
+          }
+        }
         bracket_depth++;
         if (!u32_stack_push(&tern_stk, 0U)) { ok = false; goto cleanup; }
         regex_allowed = true;
@@ -2999,6 +3010,24 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
         brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
       } else if (is_punct_ch(src, &toks[i], '=')) {
         brace_cls_eq.data[brace_cls_eq.len - 1U] = 1U;
+      } else if (brace_cls_eq.data[brace_cls_eq.len - 1U] != 0U && (toks[i].flags & MTF_HAD_NL) != 0) {
+        uint32_t pi = prev_code_idx(toks, i);
+        if (pi != UINT32_MAX) {
+          if (is_punct_ch(src, &toks[i], '[') && is_postfix_update(&toks[pi])) {
+            brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
+          } else if (toks[i].kind == MT_STRING || toks[i].kind == MT_NUMBER) {
+            bool prev_ends = is_punct_ch(src, &toks[pi], ')') || is_punct_ch(src, &toks[pi], ']') ||
+                             is_punct_ch(src, &toks[pi], '}') || is_postfix_update(&toks[pi]) ||
+                             toks[pi].kind == MT_NUMBER || toks[pi].kind == MT_STRING ||
+                             toks[pi].kind == MT_REGEX || toks[pi].kind == MT_TEMPLATE ||
+                             (toks[pi].kind == MT_IDENT && !is_header_keyword(src, &toks[pi]) &&
+                              !tok_eq(src, &toks[pi], "typeof", 6U) && !tok_eq(src, &toks[pi], "void", 4U) &&
+                              !tok_eq(src, &toks[pi], "delete", 6U) && !tok_eq(src, &toks[pi], "new", 3U) &&
+                              !tok_eq(src, &toks[pi], "await", 5U) && !tok_eq(src, &toks[pi], "yield", 5U) &&
+                              !tok_eq(src, &toks[pi], "in", 2U) && !tok_eq(src, &toks[pi], "instanceof", 10U));
+            if (prev_ends) brace_cls_eq.data[brace_cls_eq.len - 1U] = 0U;
+          }
+        }
       }
     }
 

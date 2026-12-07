@@ -4073,7 +4073,7 @@ bool bnd_parse_and_strip_module(bnd_mod_t *m, bool want_sm) {
         const bnd_tok_t *prev_lbl = k > ts ? &toks[k - 1U] : NULL;
         bool is_val_colon = bnd_colon_is_conditional_from(src, toks, ts, k + 1U, true) ||
                             (prev_lbl && b_is_p(src, prev_lbl, ':')
-                               ? bnd_colon_is_conditional_from(src, toks, ts, k - 1U, true)
+                               ? bnd_colon_is_conditional_from(src, toks, ts, k - 1U, false)
                                : bnd_kw_begins_expression(src, toks, ts, k));
         if (!is_val_colon) continue;
       }

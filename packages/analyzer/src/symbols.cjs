@@ -451,6 +451,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let inVarTypeAnnot = false;
   let varTypeAnnotBraceDepth = 0;
   let pendingArrowNames = null;
+  let pendingExprFnOrClass = false;
 
   const popExpiredArrowScopes = (onComma) => {
     while (scopeStack.length > 1) {
@@ -466,6 +467,40 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       break;
     }
+  };
+
+  const maybePopAsiArrowScope = (fromPos) => {
+    const top = scopeStack[scopeStack.length - 1];
+    if (!top || top.kind !== 'arrowExpr') return;
+    if (braceDepth !== top.braceDepth || parenDepth !== top.parenDepth || bracketDepth !== top.bracketDepth) return;
+    if (canStartRegex) return;
+    if (prevWord === 'typeof' || prevWord === 'void' || prevWord === 'delete' || prevWord === 'new' ||
+        prevWord === 'await' || prevWord === 'yield' || prevWord === 'in' || prevWord === 'instanceof' ||
+        prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'extends') {
+      return;
+    }
+    const nx = skipTrivia(code, fromPos, len);
+    if (nx >= len) {
+      popExpiredArrowScopes(true);
+      return;
+    }
+    const nc = code.charCodeAt(nx);
+    const nc1 = nx + 1 < len ? code.charCodeAt(nx + 1) : 0;
+    const isPunctCont = nc === 46 || nc === 40 || nc === 91 || nc === 96 || nc === 63 || nc === 58 || nc === 44 ||
+                        nc === 42 || nc === 47 || nc === 37 || nc === 38 || nc === 124 || nc === 94 ||
+                        nc === 60 || nc === 62 || nc === 61 ||
+                        (nc === 33 && nc1 === 61) ||
+                        (nc === 43 && nc1 !== 43) ||
+                        (nc === 45 && nc1 !== 45);
+    if (isPunctCont) return;
+    if (isIdentStart(nc)) {
+      const nextId = scanJsIdent(code, nx, len);
+      if (nextId && !nextId.escaped &&
+          (nextId.word === 'in' || nextId.word === 'instanceof' || nextId.word === 'as' || nextId.word === 'satisfies')) {
+        return;
+      }
+    }
+    popExpiredArrowScopes(true);
   };
 
   const isShadowed = name => {
@@ -485,6 +520,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (inTypeStmt && !inInterfaceStmt && braceDepth === typeStmtBraceDepth && prevNonWs === 'id') {
           inTypeStmt = false;
         }
+        maybePopAsiArrowScope(i + 1);
       }
       i++;
       continue;
@@ -496,13 +532,20 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const next = code.charCodeAt(i + 1);
         if (next === 47) {
           i += 2;
-          while (i < len && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
+          while (i < len && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13 &&
+                 code.charCodeAt(i) !== 0x2028 && code.charCodeAt(i) !== 0x2029) i++;
           continue;
         }
         if (next === 42) {
           i += 2;
-          while (i + 1 < len && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+          let hadNl = false;
+          while (i + 1 < len && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) {
+            const bc = code.charCodeAt(i);
+            if (bc === 10 || bc === 13 || bc === 0x2028 || bc === 0x2029) hadNl = true;
+            i++;
+          }
           i = i + 1 < len ? i + 2 : len;
+          if (hadNl) maybePopAsiArrowScope(i);
           continue;
         }
       }
@@ -655,6 +698,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     }
 
     if (cc === 123) { // '{'
+      const isObjOrExprBrace = !inFnParamList && (pendingExprFnOrClass || (!stmtStart && canStartRegex && prevNonWs !== '=>'));
+      pendingExprFnOrClass = false;
       if (expectingDeclKind === 'var' && braceDepth > 0) {
         const names = [];
         const close = skipBalancedSimple(code, i, len, 123, 125);
@@ -667,7 +712,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (inFnParamList) {
         fnParamBraceDepth++;
         expectParamName = false;
-        scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth });
+        scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: false });
       } else {
         const names = new Set();
         for (let p = 0; p < pendingBlockNames.length; p++) names.add(pendingBlockNames[p]);
@@ -676,7 +721,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           for (let p = 0; p < pendingArrowNames.length; p++) names.add(pendingArrowNames[p]);
           pendingArrowNames = null;
         }
-        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth });
+        scopeStack.push({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace });
       }
       prevNonWs = '{';
       prevWord = '';
@@ -693,15 +738,16 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (braceDepth > 0) braceDepth--;
       if (inFnParamList && fnParamBraceDepth > 0) fnParamBraceDepth--;
       popExpiredArrowScopes(false);
+      let closedExprBrace = false;
       if (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'block') {
-        scopeStack.pop();
+        closedExprBrace = !!scopeStack.pop().isExprBrace;
       }
       if (inInterfaceStmt && braceDepth === typeStmtBraceDepth) {
         inTypeStmt = false;
         inInterfaceStmt = false;
       }
       i++;
-      canStartRegex = true;
+      canStartRegex = !closedExprBrace;
       if (tmplBraceStack.length > 0 && tmplBraceStack[tmplBraceStack.length - 1] === braceDepth) {
         tmplBraceStack.pop();
         canStartRegex = false;
@@ -713,7 +759,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
             i += 2;
             tmplBraceStack.push(braceDepth);
             braceDepth++;
-            scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth });
+            scopeStack.push({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: false });
             canStartRegex = true;
             break;
           }
@@ -722,7 +768,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       prevNonWs = '}';
       prevWord = '';
-      stmtStart = true;
+      stmtStart = !closedExprBrace;
       expectingDeclKind = '';
       continue;
     }
@@ -928,6 +974,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
       if (kw === 'function' || kw === 'class') {
         expectingDeclKind = stmtStart ? 'fn' : 'expr';
+        pendingExprFnOrClass = !stmtStart;
         if (kw === 'function') expectingFnParams = true;
         if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
         prevNonWs = 'kw';

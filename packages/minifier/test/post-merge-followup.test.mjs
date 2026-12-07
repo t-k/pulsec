@@ -235,3 +235,28 @@ test('Round 1 review fixes: class field ASI resets before string-named and numbe
   }
 });
 
+test('Round 2 review fixes: class field postfix ++/-- ASI before computed-name field and operator-spelled field', () => {
+  for (const identifiers of [false, true]) {
+    const src = `
+      let v = 0;
+      class C {
+        p = v++
+        [1]
+        in
+        g() { return 42; }
+        q = v--
+        [2]
+        instanceof
+        h() { return 7; }
+      }
+      return (() => {
+        const c = new C();
+        return [c.p, v, 1 in c, "in" in c, c.g(), c.q, 2 in c, "instanceof" in c, c.h()];
+      })();
+    `;
+    const out = minify(src, { whitespace: true, identifiers, syntax: true, module: false });
+    assert.deepEqual(new Function(out.code)(), [0, 0, true, true, 42, 1, true, true, 7], out.code);
+  }
+});
+
+

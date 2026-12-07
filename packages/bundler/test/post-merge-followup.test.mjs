@@ -895,3 +895,75 @@ test('Round 1 review fixes: Object.prototype.get/set pollution resistance on nam
   }
 });
 
+test('Round 2 review fixes: statement label after case/ternary-case and external CommonJS with Symbol.toStringTag === "Module"', async () => {
+  // 1. `case 0: lbl: for (;;) break lbl;` and `case c ? 0 : 1: lbl:` with CJS, external, and renamed ESM imports across all configs
+  for (const cfg of EIGHT_CONFIGS) {
+    const useExt = cfg.format !== 'iife';
+    const { value } = await runBundled({
+      'dep.cjs': 'exports.bar = 2;\n',
+      'a.mjs': 'export const clash = 10;\n',
+      'b.mjs': 'import { clash } from "./a.mjs";\nexport const readA = () => clash;\n',
+      ...(useExt ? {
+        'node_modules/ext-lbl/package.json': '{"name":"ext-lbl","main":"./index.cjs"}\n',
+        'node_modules/ext-lbl/index.cjs': 'exports.extLbl = 5;\n',
+      } : {
+        'ext-fallback.mjs': 'export const extLbl = 5;\n',
+      }),
+      'entry.mjs': `
+        import { bar } from "./dep.cjs";
+        import { readA } from "./b.mjs";
+        import { extLbl } from ${useExt ? '"ext-lbl"' : '"./ext-fallback.mjs"'};
+        const clash = 20;
+        export function run() {
+          let total = 0;
+          const cond = true;
+          switch (0) {
+            case 0:
+              bar: for (;;) {
+                total += bar;
+                break bar;
+              }
+              break;
+          }
+          switch (1) {
+            case cond ? 1 : 0:
+              extLbl: for (;;) {
+                total += extLbl;
+                break extLbl;
+              }
+              break;
+          }
+          switch (2) {
+            case 2:
+              clash: for (;;) {
+                total += clash + readA();
+                break clash;
+              }
+              break;
+          }
+          return total;
+        }
+      `,
+    }, cfg, useExt ? { external: ['ext-lbl'] } : {});
+    assert.equal(value, 37, JSON.stringify(cfg));
+  }
+
+  // 2. Plain CommonJS external with own `[Symbol.toStringTag]: "Module"` keeps default = module.exports and snapshots own data properties
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'node_modules/fake-tag-cjs/package.json': '{"name":"fake-tag-cjs","main":"./index.cjs"}\n',
+      'node_modules/fake-tag-cjs/index.cjs': 'const pkg = { n: 1, bump() { pkg.n++; }, [Symbol.toStringTag]: "Module" };\nmodule.exports = pkg;\n',
+      'entry.mjs': `
+        import val, { n, bump } from "fake-tag-cjs";
+        export function run() {
+          const before = n;
+          bump();
+          return [before, n, val.n, val[Symbol.toStringTag]];
+        }
+      `,
+    }, { format: 'cjs', splitting: false, minify }, { external: ['fake-tag-cjs'] });
+    assert.deepEqual(value, [1, 1, 2, 'Module'], `minify=${minify}`);
+  }
+});
+
+
