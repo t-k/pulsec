@@ -12801,8 +12801,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " var o = { __proto__: null }, dSet = 0, dVal;"
                " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
-               " for (var i = 0; i < ks.length; i++) { var k = ks[i], v = m[k];"
-               " Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
+               " for (var i = 0; i < ks.length; i++) { var k = ks[i], d; try { d = _g(m, k); } catch (_) { d = 0; }"
+               " Object.defineProperty(o, k, d && _h.call(d, \"value\")"
+               " ? { __proto__: null, enumerable: true, value: d.value }"
+               " : (!d ? { __proto__: null, enumerable: true, value: void 0 }"
+               " : ((k) => { var _s = 0, _v; return { __proto__: null, enumerable: true, get: () => _s ? _v : (_v = m[k], _s = 1, _v) }; })(k))); }"
                " return o; };\n");
     }
     if (!need_esm_ns_helper && opts->format == TMT_BND_FMT_CJS) {
@@ -13127,7 +13130,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
 
           if (m->is_cjs) {
             char cjs_ns[96];
-            int cnl = snprintf(cjs_ns, sizeof(cjs_ns), "  __lazy_ns_m%u = ", g.mods[lm].runtime_name_id);
+            int cnl = snprintf(cjs_ns, sizeof(cjs_ns), "  __require_m%u(4);\n  __lazy_ns_m%u = ", g.mods[lm].runtime_name_id, g.mods[lm].runtime_name_id);
             if (cnl > 0 && (size_t)cnl < sizeof(cjs_ns)) tmt_min_buf_append(&buf, (const uint8_t *)cjs_ns, (size_t)cnl);
             emit_esm_ns_object(&buf, &g, lm, lazy_mods, opts->format == TMT_BND_FMT_CJS, splitting, mod_to_chunk, cplans, (int32_t)ci);
             buf_cstr(&buf, ";\n");
