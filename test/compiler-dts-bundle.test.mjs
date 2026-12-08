@@ -2209,7 +2209,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         );
       }
 
-      // eb1c1e8 follow-up (Reg #7 + R1): merged namespace generic constraint helper (`_Hidden`) referencing external imported `Constraint`
+      // eb1c1e8 follow-up (Reg #7 + R1 + R2): merged namespace generic constraint helper + namespace-local type shadowing outer import
       {
         const extDts = [
           'import type { Constraint } from "ext-eb-r7-dep";',
@@ -2217,6 +2217,11 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           'export declare function F(): 1;',
           'export declare namespace F {',
           '  export interface Box<T extends Hidden<number> = Hidden<number>> { item: T; }',
+          '}',
+          'export declare function G(): 1;',
+          'export declare namespace G {',
+          '  export interface Constraint { localOnly: true; }',
+          '  export interface LocalBox<T extends Constraint = Constraint> { item: T; }',
           '}',
         ].join('\n') + '\n';
         const out = bundle({
@@ -2233,7 +2238,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         });
         assert.deepEqual(out.diagnostics, [], `${api} Reg #7 merged namespace generic helper`);
         const diags = typecheckSingleDts(out.code, {
-          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1, c: { tag: "c" } } }; const r: 1 = ns.F(); export { b, r };\n',
+          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1, c: { tag: "c" } } }; const lb: ns.G.LocalBox = { item: { localOnly: true } }; const r: 1 = ns.F(); export { b, lb, r };\n',
           'ambient.d.ts': `declare module "ext-eb-r7-dep" { export interface Constraint { tag: "c"; } }\ndeclare module "ext-eb-r7" {\n${extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '')}}\n`,
         });
         assert.deepEqual(

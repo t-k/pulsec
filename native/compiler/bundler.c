@@ -1036,12 +1036,15 @@ static char *subst_pattern_target(const char *target, const char *cap, size_t ca
 }
 
 /* Resolve package.json `imports` (`#...` subpath imports, supporting exact keys and `*` patterns). */
-static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spec, bool is_require, bool *out_oom) {
+static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spec, bool is_require, bool *out_env_cond, bool *out_oom) {
   size_t pos = 0;
+  if (out_env_cond) *out_env_cond = false;
   if (!json_skip_ws(s, len, &pos) || s[pos] != '{') return NULL;
   pos++;
   char *exact_match = NULL;
   char *pat_match = NULL;
+  bool exact_env = false;
+  bool pat_env = false;
   int best_plen = -1;
   bool oom = false;
   while (json_skip_ws(s, len, &pos) && s[pos] != '}') {
@@ -1060,18 +1063,20 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
         if (pos < len && s[pos] == ':') pos++;
         if (strcmp(ik, spec) == 0) {
           free(exact_match);
-          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, NULL, &oom);
+          exact_env = false;
+          exact_match = json_extract_export_target(s, len, &pos, 0, is_require, &exact_env, &oom);
         } else {
           const char *cap = NULL;
           size_t cap_len = 0;
           int plen = match_subpath_pattern(ik, spec, &cap, &cap_len);
           if (plen > best_plen) {
-            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, NULL, &oom);
+            bool cur_env = false;
+            char *raw = json_extract_export_target(s, len, &pos, 0, is_require, &cur_env, &oom);
             if (raw) {
               char *sub = subst_pattern_target(raw, cap, cap_len);
               free(raw);
               if (!sub) { oom = true; }
-              else { free(pat_match); pat_match = sub; best_plen = plen; }
+              else { free(pat_match); pat_match = sub; best_plen = plen; pat_env = cur_env; }
             }
           } else {
             json_skip_value(s, len, &pos);
@@ -1093,7 +1098,8 @@ static char *pkg_json_resolve_imports(const char *s, size_t len, const char *spe
     if (pos < len && s[pos] == ',') pos++;
   }
   if (oom) { free(exact_match); free(pat_match); if (out_oom) *out_oom = true; return NULL; }
-  if (exact_match) { free(pat_match); return exact_match; }
+  if (exact_match) { free(pat_match); if (out_env_cond && exact_env) *out_env_cond = true; return exact_match; }
+  if (pat_match && out_env_cond && pat_env) *out_env_cond = true;
   return pat_match;
 }
 
@@ -1329,7 +1335,9 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
         free(pkg_json);
         if (pdata) {
           bool imp_oom = false;
-          char *target = pkg_json_resolve_imports((const char *)pdata, (size_t)plen, spec, is_require, &imp_oom);
+          bool imp_env = false;
+          char *target = pkg_json_resolve_imports((const char *)pdata, (size_t)plen, spec, is_require, &imp_env, &imp_oom);
+          if (out_env_cond && imp_env) *out_env_cond = true;
           free(pdata);
           if (imp_oom) r->oom = true;
           if (target) {
@@ -4313,12 +4321,33 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
   free(tmp_entries);
 }
 
+static size_t bnd_cjs_skip_trivia(const uint8_t *js, size_t jl, size_t p) {
+  while (p < jl) {
+    uint8_t c = js[p];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
+    if (c == '/' && p + 1U < jl && js[p + 1U] == '/') {
+      p += 2U;
+      while (p < jl && js[p] != '\n' && js[p] != '\r') p++;
+      continue;
+    }
+    if (c == '/' && p + 1U < jl && js[p + 1U] == '*') {
+      p += 2U;
+      while (p + 1U < jl && !(js[p] == '*' && js[p + 1U] == '/')) p++;
+      p = (p + 1U < jl) ? p + 2U : jl;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
 static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
   if (!js || jl == 0U) return true;
   uint32_t brace_depth = 0U;
   uint32_t paren_depth = 0U;
   bool cond_seen = false;
   bool in_concise_arrow = false;
+  bool prev_was_incdec = false;
   uint8_t prev_sig = ';';
   size_t i = 0U;
   while (i < jl) {
@@ -4406,25 +4435,18 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           cond_seen = true;
         }
         if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
-          if (brace_depth > 0U || cond_seen || in_concise_arrow) return false;
-          /* Reject prefix update operators (`++exports.x`, `--exports.x`, `++(exports.x)`). */
-          size_t b = s;
-          while (b > 0U && (js[b - 1U] == ' ' || js[b - 1U] == '\t' || js[b - 1U] == '\r' || js[b - 1U] == '\n' || js[b - 1U] == '(')) b--;
-          if (b >= 2U && ((js[b - 1U] == '+' && js[b - 2U] == '+') || (js[b - 1U] == '-' && js[b - 2U] == '-'))) return false;
-          size_t p = i;
-          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          if (brace_depth > 0U || cond_seen || in_concise_arrow || prev_was_incdec) return false;
+          size_t p = bnd_cjs_skip_trivia(js, jl, i);
           if (p >= jl || js[p] != '.') return false;
-          p++;
-          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          p = bnd_cjs_skip_trivia(js, jl, p + 1U);
           if (p >= jl || !((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') || js[p] == '_' || js[p] == '$')) return false;
           while (p < jl && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
                             (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
-          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          p = bnd_cjs_skip_trivia(js, jl, p);
           bool wrapped_paren = false;
           while (p < jl && js[p] == ')') {
             wrapped_paren = true;
-            p++;
-            while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+            p = bnd_cjs_skip_trivia(js, jl, p + 1U);
           }
           if (p < jl) {
             uint8_t ac = js[p];
@@ -4434,34 +4456,41 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
             } else if ((ac == '+' && p + 1U < jl && (js[p + 1U] == '+' || js[p + 1U] == '=')) ||
                        (ac == '-' && p + 1U < jl && (js[p + 1U] == '-' || js[p + 1U] == '=')) ||
                        ((ac == '*' || ac == '/' || ac == '%' || ac == '^' || ac == '&' || ac == '|') && p + 1U < jl && js[p + 1U] == '=') ||
-                       ((ac == '&' || ac == '|' || ac == '?') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
-                       ((ac == '<' || ac == '>') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
+                       ((ac == '*' || ac == '&' || ac == '|' || ac == '?' || ac == '<' || ac == '>') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
                        (ac == '>' && p + 3U < jl && js[p + 1U] == '>' && js[p + 2U] == '>' && js[p + 3U] == '=')) {
-              /* Compound/logical/update assignment (`||=`, `+=`, `++`, `(exports.x)++`, `(exports.x) ||= 2`, etc.) is dynamic. */
+              /* Compound/logical/update assignment (`**=`, `||=`, `+=`, `++`, `(exports.x)++`, etc.) is dynamic. */
               return false;
             }
           }
         }
       }
+      prev_was_incdec = false;
       prev_sig = 'I';
       continue;
     }
-    if (c == '{') { brace_depth++; prev_sig = '{'; i++; continue; }
-    if (c == '}') { if (brace_depth > 0U) brace_depth--; prev_sig = '}'; i++; continue; }
+    if (c == '{') { brace_depth++; prev_was_incdec = false; prev_sig = '{'; i++; continue; }
+    if (c == '}') { if (brace_depth > 0U) brace_depth--; prev_was_incdec = false; prev_sig = '}'; i++; continue; }
     if (c == '(') { paren_depth++; prev_sig = '('; i++; continue; }
-    if (c == ')') { if (paren_depth > 0U) paren_depth--; prev_sig = ')'; i++; continue; }
+    if (c == ')') { if (paren_depth > 0U) paren_depth--; prev_was_incdec = false; prev_sig = ')'; i++; continue; }
+    if ((c == '+' && i + 1U < jl && js[i + 1U] == '+') || (c == '-' && i + 1U < jl && js[i + 1U] == '-')) {
+      prev_was_incdec = true;
+      prev_sig = c;
+      i += 2U;
+      continue;
+    }
     if (c == ';') {
       if (brace_depth == 0U && paren_depth == 0U) in_concise_arrow = false;
+      prev_was_incdec = false;
       prev_sig = ';';
       i++;
       continue;
     }
     if (c == '=' && i + 1U < jl && js[i + 1U] == '>') {
       if (brace_depth == 0U) {
-        size_t p = i + 2U;
-        while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+        size_t p = bnd_cjs_skip_trivia(js, jl, i + 2U);
         if (p < jl && js[p] != '{') in_concise_arrow = true;
       }
+      prev_was_incdec = false;
       prev_sig = '>';
       i += 2U;
       continue;
@@ -4469,6 +4498,7 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
     if (c == '?' || (c == '&' && i + 1U < jl && js[i + 1U] == '&') || (c == '|' && i + 1U < jl && js[i + 1U] == '|')) {
       if (brace_depth == 0U) cond_seen = true;
     }
+    prev_was_incdec = false;
     prev_sig = c;
     i++;
   }
@@ -11616,7 +11646,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     /* Every helper that user code may sit between: CommonJS code is emitted as written, with `require()`
      * replaced by one of these, and ES module code reads imports through them. */
     static const char *const prefixes[] = { "__import_m", "__load_m", "__get_ns_m", "__args_m", "__require_m", "__lazy_ns_m", "__ns_ext_m",
-                                            "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m", "__cjs_m", "__ns_exp_m", "__cjs_exp_m",
+                                            "__reexp_ns_m", "__reexp_lazy_m", "__cstar_m", "__cjs_m", "__cjs_d_m", "__cjs_e_m", "__ns_exp_m", "__cjs_exp_m",
                                             "__ext_chk_m", "__ext_chk_e", "__ext_star_m", "__ext_nsx_m", "__fin_ns_m" };
     uint32_t id = mid;
     for (;;) {
@@ -15172,7 +15202,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           for (uint32_t ei = 0; ei < opts->entry_count; ei++) {
             if (entry_mods[ei] == (uint32_t)cp->entry_mod) { is_explicit_entry = true; break; }
           }
-          if (splitting && is_explicit_entry && bnd_is_static_only_cjs(g.mods[cp->entry_mod].js, g.mods[cp->entry_mod].js_len)) {
+          if (splitting && is_explicit_entry) {
             bnd_cjs_names_t entry_cnames;
             memset(&entry_cnames, 0, sizeof(entry_cnames));
             bnd_scan_cjs_export_names(&g.mods[cp->entry_mod], &entry_cnames);
@@ -15184,10 +15214,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 const char *nm = entry_cnames.names[ci2];
                 if (!nm || strcmp(nm, "default") == 0) continue;
                 any_named = true;
-                int vl = snprintf(line, sizeof(line), "const __cjs_e_m%u_%u = __cjs_d_m%u[", erid, ci2, erid);
-                tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
+                char eline[256];
+                int vl = snprintf(eline, sizeof(eline), "const __cjs_e_m%u_%u = __cjs_d_m%u != null && (typeof __cjs_d_m%u === \"object\" || typeof __cjs_d_m%u === \"function\") ? __cjs_d_m%u[", erid, ci2, erid, erid, erid, erid);
+                tmt_min_buf_append(&buf, (const uint8_t *)eline, (size_t)vl);
                 bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
-                buf_cstr(&buf, "];\n");
+                buf_cstr(&buf, "] : void 0;\n");
               }
               if (any_named) {
                 buf_cstr(&buf, "export { ");

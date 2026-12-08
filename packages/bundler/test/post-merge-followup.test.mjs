@@ -1822,14 +1822,27 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
       }, { format: 'esm', splitting: true, minify }, { entry: 'entry.cjs' });
       assert.equal(vSelfDyn, 1, `R1 CJS entry self-dynamic-import minify=${minify}`);
 
-      for (const body of ['++exports.extra; exports.n = 1;\n', '(exports.extra) ||= 2; exports.n = 1;\n', '(exports.extra)++; exports.n = 1;\n']) {
+      for (const body of [
+        '++exports.extra; exports.n = 1;\n',
+        '++ /* c */ exports.extra; exports.n = 1;\n',
+        'exports.extra /* c */ ++; exports.n = 1;\n',
+        'exports.extra **= 2; exports.n = 1;\n',
+        '(exports.extra) ||= 2; exports.n = 1;\n',
+        '(exports.extra)++; exports.n = 1;\n',
+      ]) {
         const { value: vUpd } = await runBundled({
           'd.cjs': body,
           'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r1Upd = get();\n',
           'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r1Upd; return ["extra" in ns, Object.keys(ns).includes("extra"), ns.n]; }\n',
         }, { format: 'esm', splitting: false, minify });
-        assert.deepEqual(vUpd, [true, true, 1], `R1 update/compound exports (${body.trim()}) stays dynamic minify=${minify}`);
+        assert.deepEqual(vUpd, [true, true, 1], `R1/R2 update/compound exports (${body.trim()}) stays dynamic minify=${minify}`);
       }
+
+      // R2 review: explicit CJS entry with conditional export & `__cjs_d_m0` free variable
+      const { value: vCjsD } = await runBundled({
+        'entry.cjs': 'if (true) exports.n = typeof __cjs_d_m0; exports.run = () => exports.n;\n',
+      }, { format: 'esm', splitting: true, minify }, { entry: 'entry.cjs' });
+      assert.equal(vCjsD, 'undefined', `R2 explicit CJS entry conditional export + __cjs_d_m0 collision avoidance minify=${minify}`);
     }
   }
 });

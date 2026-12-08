@@ -1782,7 +1782,11 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     };
     for (const [nm, ds] of localDeclsByName.entries()) {
       const td = ds.find(d => d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum');
-      if (td) nsCtx.localTypeDecls.set(nm, ds.filter(d => d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum'));
+      if (td) {
+        nsCtx.localTypeDecls.set(nm, ds.filter(d => d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum'));
+        nsCtx.localExtImports.delete(nm);
+        nsCtx.localIntImports.delete(nm);
+      }
     }
     const addMember = (expName, localName) => {
       if (expName === 'default' || nsMap.has(expName)) return;
