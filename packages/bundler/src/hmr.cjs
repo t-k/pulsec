@@ -155,7 +155,7 @@ function rewriteImportMeta(text, file) {
   let pendingExprBodyParenDepth = 0;
   let rootTernaryDepth = 0;
   let bracketDepth = 0;
-  const parenStack = []; // { kw, forStart, awaitUsingStart, inForLhs, braceDepth, bracketDepth }
+  const parenStack = []; // { kw, forStart, awaitUsingStart, bindingStart, inForLhs, braceDepth, bracketDepth }
   const braceStack = []; // { kind: 'template' | 'expr' | 'block', ternaryDepth: number }
 
   function scanTemplateChunk() {
@@ -294,6 +294,7 @@ function rewriteImportMeta(text, file) {
         kw: ctrlKw,
         forStart: isFor ? skipHmrTrivia(text, i + 1) : -1,
         awaitUsingStart: -1,
+        bindingStart: -1,
         inForLhs: isFor,
         braceDepth: braceStack.length,
         bracketDepth,
@@ -366,10 +367,12 @@ function rewriteImportMeta(text, file) {
       if (atForStart && word === 'await') topParen.awaitUsingStart = skipHmrTrivia(text, i);
       const isForDeclaration = (atForStart && (word === 'const' || word === 'let' || word === 'var')) ||
         (inForLhs && start === topParen.awaitUsingStart && word === 'using');
-      const isAsyncForBinding = atForStart && topParen.kw === 'for await';
+      if (isForDeclaration) topParen.bindingStart = skipHmrTrivia(text, i);
+      const isForBinding = (inForLhs && start === topParen.bindingStart) ||
+        (atForStart && topParen.kw === 'for await' && word === 'async');
       const isForOf = inForLhs && word === 'of' && !wasExprOp;
       if (isForOf || (inForLhs && word === 'in' && !wasExprOp)) topParen.inForLhs = false;
-      allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
+      allowRegex = !prevWasDot && !isForBinding && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
         lastKeyword = 'for await';
       } else if (!prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with')) {
@@ -378,8 +381,8 @@ function rewriteImportMeta(text, file) {
         lastKeyword = '';
       }
       // Preserve `prevWasExprOp` across `async` in expression position (`= async function() {} / x`)
-      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForDeclaration || isForOf ||
-        (word === 'async' && wasExprOp && !isAsyncForBinding));
+      prevWasExprOp = !prevWasDot && !isForBinding &&
+        (EXPR_OP_KEYWORDS.has(word) || isForDeclaration || isForOf || (word === 'async' && wasExprOp));
       prevWasDot = false;
       continue;
     }

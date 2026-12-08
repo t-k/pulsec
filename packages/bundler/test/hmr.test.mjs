@@ -459,12 +459,15 @@ test('public HMR patches preserve regex literals after contextual and computed f
 
 test('HMR preserves regex after await-using and for-await bindings', async (t) => {
   const cases = [
-    ['await using', 'for (await using /* resource */ of of', ''],
+    ['await using of', 'for (await using /* resource */ of of', ''],
+    ['await using async', 'for (await using async of', ''],
+    ['const async', 'for (const async of', ''],
+    ['for await const async', 'for await (const async of', ''],
     ['for await', 'for await (async of', 'let async;'],
   ];
   for (const [name, header, declarations] of cases) {
     await t.test(name, async (t) => {
-      if (name === 'await using') {
+      if (name.startsWith('await using')) {
         try {
           new Function('return async function () { for (await using resource of []) {} }');
         } catch (error) {
