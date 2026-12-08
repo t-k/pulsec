@@ -61,13 +61,21 @@ function isIdentChar(ch) {
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
-  'new', 'of', 'await', 'yield', 'do', 'else',
+  'new', 'await', 'yield', 'do', 'else',
 ]);
 
 const EXPR_OP_KEYWORDS = new Set([
   'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
-  'new', 'of', 'await', 'yield',
+  'new', 'await', 'yield',
 ]);
+
+function decodeUnicodeEscapes(text) {
+  if (!text.includes('\\u')) return text;
+  return text.replace(/\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g, (m, braced, hex4) => {
+    const cp = parseInt(braced || hex4, 16);
+    return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+  });
+}
 
 function toModuleUrl(file) {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(file)) return file;
@@ -78,9 +86,10 @@ function toModuleUrl(file) {
 }
 
 function chooseHotParam(text) {
+  const decoded = decodeUnicodeEscapes(text);
   let name = '__pulsec_hot__';
   let idx = 1;
-  while (text.includes(name)) {
+  while (text.includes(name) || decoded.includes(name)) {
     name = `__pulsec_hot_${idx++}__`;
   }
   return name;
@@ -282,11 +291,13 @@ function rewriteImportMeta(text, file) {
       i++;
       while (i < n && isIdentChar(text[i])) i++;
       const word = text.slice(start, i);
-      if (!prevWasDot && (word === 'function' || word === 'class') && prevWasExprOp) {
+      const wasExprOp = prevWasExprOp;
+      if (!prevWasDot && (word === 'function' || word === 'class') && wasExprOp) {
         pendingExprBody = true;
         pendingExprBodyParenDepth = 0;
       }
-      allowRegex = !prevWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      const isForOf = !prevWasDot && word === 'of' && parenStack.length > 0 && parenStack[parenStack.length - 1] === true;
+      allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
       // Preserve `lastKeyword = 'for'` across `for await (...)`
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
         lastKeyword = 'for';
@@ -295,7 +306,8 @@ function rewriteImportMeta(text, file) {
       } else {
         lastKeyword = '';
       }
-      prevWasExprOp = !prevWasDot && EXPR_OP_KEYWORDS.has(word);
+      // Preserve `prevWasExprOp` across `async` in expression position (`= async function() {} / x`)
+      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForOf || (word === 'async' && wasExprOp));
       prevWasDot = false;
       continue;
     }

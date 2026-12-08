@@ -256,3 +256,63 @@ test('Terra R3: mixed numeric and + string enum expressions match TypeScript acr
     assert.deepEqual(actual.E, expected.E, `Mismatch on (${file}, ${sizeKind}, map=${sourceMap}, engine=${res.details.engine})`);
   }
 });
+
+
+test('Sol R1 #1: enum fast-strip declines self-qualified E.A / f(E) so constant folding matches TypeScript', () => {
+  const body = [
+    'function f(o: { A: number }) { o.A = 9; return 0; }',
+    'export enum E { A = 2, B = f(E) - 0, C = E.A - 1 }',
+  ].join('\n') + '\n';
+  for (const [file, sizeKind, sourceMap] of [
+    ['e.mts', 'short', false],
+    ['e.ts', 'over_8k', false],
+    ['e.ts', 'over_8k', true],
+  ]) {
+    const src = padSource(sizeKind, body);
+    const res = compile(src, { file, sourceMap, details: true });
+    assert.equal(res.diagnostics.length, 0);
+    const actual = evalModule(res.code);
+    assert.equal(actual.E.C, 1, `E.C must be 1 (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E[1], 'C', `E[1] must be "C" (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E[8], undefined);
+  }
+});
+
+test('Sol R1 #8: verify-pal.sh fails non-zero and creates no .ok cache when CC_PRE preprocessing fails', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-verify-pal-cc-test-'));
+  try {
+    const palRoot = path.join(tmp, 'pal');
+    fs.mkdirSync(path.join(palRoot, 'pulse'), { recursive: true });
+    const cacheDir = path.join(tmp, 'cache');
+
+    const fakePal = path.join(tmp, 'fake-pal.sh');
+    fs.writeFileSync(fakePal, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const fakeFstar = path.join(tmp, 'fake-fstar.sh');
+    fs.writeFileSync(fakeFstar, '#!/bin/sh\necho "F* fake"\nexit 0\n', { mode: 0o755 });
+    const fakeCc = path.join(tmp, 'fake-cc.sh');
+    fs.writeFileSync(fakeCc, '#!/bin/sh\necho "FAKE_PREPROCESS_ERROR" >&2\nexit 17\n', { mode: 0o755 });
+
+    const proc = spawnSync('sh', ['scripts/verify-pal.sh', '--no-cache'], {
+      cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+      env: {
+        ...process.env,
+        PAL_EXE: fakePal,
+        PAL_ROOT: palRoot,
+        FSTAR_EXE: fakeFstar,
+        CC_PRE: fakeCc,
+        PAL_CACHE_DIR: cacheDir,
+      },
+      encoding: 'utf8',
+    });
+
+    assert.notEqual(proc.status, 0, `verify-pal.sh must fail when CC_PRE fails; stdout=${proc.stdout}`);
+    assert.match(proc.stdout + proc.stderr, /FAILED \(preprocess exit=17\)/);
+    assert.match(proc.stdout + proc.stderr, /FAKE_PREPROCESS_ERROR/);
+    const okFiles = fs.existsSync(cacheDir)
+      ? fs.readdirSync(cacheDir).filter((f) => f.endsWith('.ok'))
+      : [];
+    assert.deepEqual(okFiles, [], 'No .ok stamp file may be created when preprocessing fails');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

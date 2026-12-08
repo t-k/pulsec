@@ -73,13 +73,28 @@ verify_kernel_bg() {
   mod_cache="$cache/fstar_${safe_label}"
   mkdir -p "$mod_cache"
 
+  pp="$scratch/${idx}_${safe_label}.pp"
+  pp_status=0
+  # shellcheck disable=SC2086
+  "$cc_pre" -E -P $INC -DC2PULSE -DTMT_SCALAR_SCANS "$src" >"$pp" 2>"${logf}.pp_err" || pp_status=$?
+  if [ "$pp_status" -ne 0 ]; then
+    {
+      printf '[pal %d/6] %-20s FAILED (preprocess exit=%d)\n' "$idx" "$label" "$pp_status"
+      cat "${logf}.pp_err"
+    } >"$logf"
+    rm -f "$pp" "${logf}.pp_err"
+    echo "$pp_status" >"$rcf"
+    return 0
+  fi
+  rm -f "${logf}.pp_err"
+
   digest=$(
     {
       printf 'v=2\npal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
-      # shellcheck disable=SC2086
-      "$cc_pre" -E -P $INC -DC2PULSE -DTMT_SCALAR_SCANS "$src"
+      cat "$pp"
     } | sha256_stdin
   )
+  rm -f "$pp"
   short_dig=$(printf '%.12s' "$digest")
   stamp="$cache/${safe_label}_${digest}.ok"
 

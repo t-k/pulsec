@@ -511,3 +511,23 @@ test('P2#5 minifier registers destructured catch bindings so undefined/define re
   );
   assert.equal((await load(m4.code)).f(), 55, `catch ({ a: undefined }) corrupted: ${m4.code}`);
 });
+
+
+test('Sol R1 #3: minifier preserves catch destructuring default-value TDZ and nested array patterns', async () => {
+  const load = async (code) => import(`data:text/javascript,${encodeURIComponent(code)}`);
+
+  // 1. Default value referencing later catch binding `undefined` must throw ReferenceError (TDZ), not become `void 0`
+  const m1 = minify(
+    'export function f() { try { throw {}; } catch ({ a = undefined, undefined = 5 }) { return a; } }\n',
+    { module: true }
+  );
+  const mod1 = await load(m1.code);
+  assert.throws(() => mod1.f(), ReferenceError, `catch TDZ corrupted: ${m1.code}`);
+
+  // 2. Nested array destructuring inside object catch pattern `{ a: [undefined] }`
+  const m2 = minify(
+    'export function f() { try { throw { a: [5] }; } catch ({ a: [undefined] }) { return undefined; } }\n',
+    { module: true }
+  );
+  assert.equal((await load(m2.code)).f(), 5, `catch ({ a: [undefined] }) corrupted: ${m2.code}`);
+});

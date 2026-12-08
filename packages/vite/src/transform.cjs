@@ -96,6 +96,46 @@ const PRE_ES2022_TARGETS = new Set([
   'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021',
 ]);
 
+function hasClassKeywordOutsideTrivia(code) {
+  if (!code.includes('class')) return false;
+  const n = code.length;
+  let i = 0;
+  while (i < n) {
+    const ch = code.charCodeAt(i);
+    if (ch === 47 && i + 1 < n) { // '/'
+      const nx = code.charCodeAt(i + 1);
+      if (nx === 47) { i += 2; while (i < n && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++; continue; }
+      if (nx === 42) { i += 2; while (i + 1 < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++; i = Math.min(n, i + 2); continue; }
+    }
+    if (ch === 39 || ch === 34) { // ' or "
+      i++;
+      while (i < n && code.charCodeAt(i) !== ch) { if (code.charCodeAt(i) === 92 && i + 1 < n) i += 2; else i++; }
+      if (i < n) i++;
+      continue;
+    }
+    if (ch === 96) { // `
+      i++;
+      let depth = 0;
+      while (i < n) {
+        const tc = code.charCodeAt(i);
+        if (tc === 92 && i + 1 < n) { i += 2; continue; }
+        if (tc === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) { depth++; i += 2; continue; }
+        if (tc === 125 && depth > 0) { depth--; i++; continue; }
+        if (tc === 96 && depth === 0) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === 99 && code.startsWith('class', i)) { // 'c'
+      const prev = i > 0 ? code[i - 1] : '';
+      const next = i + 5 < n ? code[i + 5] : '';
+      if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next)) return true;
+    }
+    i++;
+  }
+  return false;
+}
+
 function needsClassFieldDelegation(sem, effTarget) {
   if (!sem) return false;
   if (sem.useDefineForClassFields === false) return true;
@@ -266,7 +306,7 @@ function createPulsecTransform(options = {}) {
     // (`useDefineForClassFields: false`, or `useDefineForClassFields: true` on pre-ES2022 targets).
     // For `.cts` (excluded by Vite 8's default OXC filter), preserve semantics directly via pulsec's
     // `useDefineForClassFields` option instead of silently dropping the setting.
-    const needsClassFields = needsClassFieldDelegation(sem, effTarget) && /\bclass\b/.test(code);
+    const needsClassFields = needsClassFieldDelegation(sem, effTarget) && hasClassKeywordOutsideTrivia(code);
     const isCts = cleanId.toLowerCase().endsWith('.cts');
     if (needsClassFields && !isCts) {
       stats.skipped++;

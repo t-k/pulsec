@@ -2654,11 +2654,15 @@ static void scope_declare_destruct_pinned(min_scope_ctx_t *sc, const uint8_t *sr
       continue;
     }
     if (is_punct_ch(src, &toks[k], '[')) {
-      /* Inside an object pattern `{ [computedKey]: binding }`, `[...]` is a value expression, not a binding! */
+      /* Inside an object pattern `{ [computedKey]: binding }`, `[...]` is a computed key ONLY after `{` or `,`,
+       * NOT after `:` (which is a nested array binding pattern `{ a: [x] }`). */
       if (nest > 0U && nest <= 32U && (brace_stack_is_obj & (1U << (nest - 1U)))) {
-        uint32_t cb = find_matching_delim(src, toks, end, k, '[', ']');
-        k = (cb < end) ? cb + 1U : end;
-        continue;
+        uint32_t pk = prev_code_idx(toks, k);
+        if (pk == UINT32_MAX || is_punct_ch(src, &toks[pk], '{') || is_punct_ch(src, &toks[pk], ',')) {
+          uint32_t cb = find_matching_delim(src, toks, end, k, '[', ']');
+          k = (cb < end) ? cb + 1U : end;
+          continue;
+        }
       }
       if (nest < 32U) brace_stack_is_obj &= ~(1U << nest);
       nest++;
@@ -3836,6 +3840,9 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               toks[id].sym_id = esid;
               tok_scope[id] = cs;
             } else if (id < p2 && (is_punct_ch(src, &toks[id], '{') || is_punct_ch(src, &toks[id], '['))) {
+              for (uint32_t ck = p1 + 1U; ck < p2; ck++) {
+                tok_scope[ck] = cs;
+              }
               scope_declare_destruct_pinned(sc, src, toks, n, p1 + 1U, p2, cs, false);
             }
             fn_body_scope[lb] = cs;

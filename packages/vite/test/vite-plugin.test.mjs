@@ -449,3 +449,21 @@ test('P2#7 @pulsec/vite preserves useDefineForClassFields: false semantics on .c
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('Sol R1 P3: @pulsec/vite strip mode ignores "class" inside strings/comments on .cts files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cts-strip-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ESNext', useDefineForClassFields: false } }),
+    );
+    const plugin = pulsec({ mode: 'strip' });
+    plugin.config({ root: tmp });
+    const out = plugin.transform('/* class Foo {} */\nexport const kind: string = "class";\n', path.join(tmp, 'mod.cts'));
+    assert.ok(out && typeof out.code === 'string');
+    assert.match(out.code, /"class"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

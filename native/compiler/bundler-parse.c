@@ -1425,10 +1425,16 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
     else break;
   }
   if (s >= e) return true;
-  /* `void <pure_expr>` is pure iff its operand is pure (e.g. `void 0`) */
+  /* `void <literal>` or `void (<pure_expr>)` when it spans the entire `[s, e)` (never `void 0 + /re/`) */
   if (toks[s].kind == BT_IDENT && !(toks[s].flags & BTF_PROP_ACCESS) &&
       b_tok_eq(src, &toks[s], "void", 4U) && s + 1U < e) {
-    return expr_is_pure_depth(src, toks, s + 1U, e, rec_depth + 1U);
+    if (s + 2U == e) {
+      return expr_is_pure_depth(src, toks, s + 1U, e, rec_depth + 1U);
+    }
+    if (b_is_p(src, &toks[s + 1U], '(') && find_close(src, toks, e, s + 1U, '(', ')') == e - 1U) {
+      return expr_is_pure_depth(src, toks, s + 2U, e - 1U, rec_depth + 1U);
+    }
+    return false;
   }
   /* Function or class expression is pure ONLY when it spans the entire `[s, e)` slice (not `(fn(){}, sideEffect())`) */
   if (toks[s].kind == BT_IDENT && (b_tok_eq(src, &toks[s], "function", 8U) ||
@@ -1595,7 +1601,7 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
   /* Standalone BigInt literal (no operators; BigInt arithmetic can throw RangeError/TypeError) */
   if (e == s + 1U && toks[s].kind == BT_NUMBER) return true;
   if (e == s + 1U && (toks[s].kind == BT_STRING || toks[s].kind == BT_REGEX)) return true;
-  /* Pure primitive literal expressions: non-BigInt numbers, strings, regexes, true/false/null with safe operators */
+  /* Pure primitive literal expressions: non-BigInt numbers, strings, true/false/null with safe operators (never regex/object coercion) */
   bool has_bigint = false;
   bool has_op = false;
   uint32_t pdep = 0;
@@ -1604,7 +1610,7 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
       if (toks[k].len > 0U && src[toks[k].start + toks[k].len - 1U] == 'n') has_bigint = true;
       continue;
     }
-    if (toks[k].kind == BT_STRING || toks[k].kind == BT_REGEX) continue;
+    if (toks[k].kind == BT_STRING) continue;
     if (toks[k].kind == BT_IDENT) {
       if (toks[k].flags & BTF_PROP_ACCESS) return false;
       /* Only keyword literals (`true`, `false`, `null`); NEVER `undefined` (can be shadowed by a local binding) */

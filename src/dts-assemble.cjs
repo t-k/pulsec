@@ -798,8 +798,10 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     const isDefault = /^export\s+default\s+/.test(rawStmt);
     const isExported = /^export\s+/.test(rawStmt);
     const declMatch = DECLARATION_NAME.exec(rawStmt);
+    const rawDeclName = declMatch ? decodeIdentifierEscapes(declMatch[2]) : null;
+    const isAnonClassKw = !!(declMatch && declMatch[1] === 'class' && (rawDeclName === 'extends' || rawDeclName === 'implements'));
     const declRec = {
-      name: declMatch ? decodeIdentifierEscapes(declMatch[2]) : null,
+      name: declMatch && !isAnonClassKw ? rawDeclName : null,
       exported: isExported,
       isDefault,
       raw: rawStmt,
@@ -1104,16 +1106,17 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
   return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
+const DTS_TRIVIA = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
+const ANON_DEFAULT_FN_RE = new RegExp(`^((?:declare\\s+)?)function(${DTS_TRIVIA}(?:<|\\())`);
+const ANON_DEFAULT_CLS_RE = new RegExp(`^((?:declare\\s+)?(?:abstract\\s+)?)class(${DTS_TRIVIA}(?:<|\\{|(?:extends|implements)\\b))`);
+
 function injectSyntheticDefaultName(stmt, syntheticName) {
   const body = stmt.replace(/^export\s+default\s+/, '');
-  if (/^(?:declare\s+)?function\s*(?:<|\()/.test(body)) {
-    return body.replace(/^((?:declare\s+)?)function(\s*(?:<|\())/, (_, p1, p2) => `${p1}function ${syntheticName}${p2}`);
+  if (ANON_DEFAULT_FN_RE.test(body)) {
+    return body.replace(ANON_DEFAULT_FN_RE, (_, p1, p2) => `${p1}function ${syntheticName}${p2}`);
   }
-  if (/^(?:declare\s+)?(?:abstract\s+)?class(?:\s*(?:<|\{)|\s+(?:extends|implements)\b)/.test(body)) {
-    return body.replace(
-      /^((?:declare\s+)?(?:abstract\s+)?)class(\s*(?:<|\{)|\s+(?:extends|implements)\b)/,
-      (_, p1, p2) => `${p1}class ${syntheticName}${p2}`,
-    );
+  if (ANON_DEFAULT_CLS_RE.test(body)) {
+    return body.replace(ANON_DEFAULT_CLS_RE, (_, p1, p2) => `${p1}class ${syntheticName}${p2}`);
   }
   return stmt;
 }
@@ -3525,7 +3528,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         : rewritten;
 
       const pub = gname ? entryPublicExports.get(gname) : null;
-      const mergeKey = d.name ? `${file}#${d.name}` : null;
+      const mergeKey = d.name ? `${file}#${d.name}` : (d.syntheticName ? `${file}#default` : null);
       const isMergePartner = !!(mergeKey && inlineExportedMerge.get(gname) === mergeKey);
       const hasMergedVal = !!(mergeKey && mergedWithValue.has(mergeKey));
       const canInlineExport = !!(pub && pub.globalName === gname && (!emittedDirectExports.has(gname) || isMergePartner) &&

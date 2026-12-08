@@ -579,3 +579,22 @@ test('Terra R1: PURE member callee getter side effects inside arrays/objects are
   const mod = await evalEsm(res.code);
   assert.equal(mod.getterCalls, 1, `PURE obj.method() getter must not be dropped:\n${res.code}`);
 });
+
+
+test('Sol R1 #2: tree-shaking preserves RegExp coercion in void 0 + /probe/', async () => {
+  const res = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'let hits = 0;',
+        'const orig = RegExp.prototype.valueOf;',
+        'RegExp.prototype.valueOf = function () { hits += 1; return 1; };',
+        'const unused = void 0 + /probe/;',
+        'RegExp.prototype.valueOf = orig;',
+        'export { hits };',
+      ].join('\n') + '\n',
+    },
+  });
+  const mod = await evalEsm(res.code);
+  assert.equal(mod.hits, 1, `void 0 + /probe/ coercion must not be dropped:\n${res.code}`);
+});

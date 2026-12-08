@@ -2370,3 +2370,53 @@ test('P2#6 anonymous export default function and class declarations emit valid n
     );
   }
 });
+
+
+test('Sol R1 #4 & #5: anonymous default class extends (with comments) and overloaded anonymous default functions bundle cleanly', () => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  for (const [api, bundle] of [
+    ['pulsec/dts', bundleDeclarationsSync],
+    ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
+  ]) {
+    // Sol R1 #4: `export default class extends Error {}` and `export default class /* hi */ extends Error {}`
+    const extRes = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/a.ts': 'export default class extends Error { code: number = 1; }\n',
+        '/v/b.ts': 'export default class /* hi */ extends Error { tag: string = "b"; }\n',
+        '/v/entry.ts': 'export { default as X } from "./a";\nexport { default as Y } from "./b";\n',
+      },
+    });
+    assert.deepEqual(extRes.diagnostics, [], `${api} anon extends diagnostics`);
+    const extDiags = typecheckSingleDts(extRes.code, {
+      'use.ts': 'import { X, Y } from "./bundle"; const x = new X(); const y = new Y(); const m: string = x.message + y.tag; const c: number = x.code; export { m, c };\n',
+    });
+    assert.deepEqual(
+      extDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} anon extends typecheck failed:\n${extRes.code}`,
+    );
+
+    // Sol R1 #5: overloaded anonymous default functions re-exported as `_default`
+    const ovRes = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/a.ts': [
+          'export default function (x: string): string;',
+          'export default function (x: number): number;',
+          'export default function (x: any): any { return x; }',
+        ].join('\n') + '\n',
+        '/v/entry.ts': 'export { default as _default } from "./a";\n',
+      },
+    });
+    assert.deepEqual(ovRes.diagnostics, [], `${api} anon overload diagnostics`);
+    const ovDiags = typecheckSingleDts(ovRes.code, {
+      'use.ts': 'import { _default } from "./bundle"; const s: string = _default("a"); const n: number = _default(1); export { s, n };\n',
+    });
+    assert.deepEqual(
+      ovDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} anon overload typecheck failed:\n${ovRes.code}`,
+    );
+  }
+});

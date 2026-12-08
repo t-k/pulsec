@@ -259,13 +259,16 @@ test('P2#9 LoaderFsCache does not return deleted file even when directory mtime 
     const itemJs = path.join(tmp, 'item.js');
 
     fs.writeFileSync(itemTs, 'export const v = 1;\n');
-    const dirStatBefore = fs.statSync(tmp);
+    const fixedTime = new Date(Math.floor(Date.now() / 1000) * 1000);
+    fs.utimesSync(tmp, fixedTime, fixedTime);
     assert.equal(cache.resolveCandidate(itemJs), itemTs);
+    const cachedMtimeMs = cache.getDir(tmp, false).mtimeMs;
 
-    // Replace item.ts with item.js and force directory mtime back to the exact same timestamp
+    // Replace item.ts with item.js and force directory mtime back to the exact cached integer-second timestamp
     fs.unlinkSync(itemTs);
     fs.writeFileSync(itemJs, 'export const v = 2;\n');
-    fs.utimesSync(tmp, dirStatBefore.atime, dirStatBefore.mtime);
+    fs.utimesSync(tmp, fixedTime, fixedTime);
+    assert.equal(fs.statSync(tmp).mtimeMs, cachedMtimeMs, 'directory mtimeMs must be identical across replace');
 
     // Must NOT return deleted item.ts; must resolve item.js
     assert.equal(cache.resolveCandidate(itemJs), itemJs);

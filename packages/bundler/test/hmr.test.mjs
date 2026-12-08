@@ -275,3 +275,40 @@ test('Terra R4: createHmrRuntime preserves legacy code-only updates using hot wi
   assert.equal(res.applied, true, JSON.stringify(res));
   assert.equal(rt2.require('collide.js').sum, 30);
 });
+
+
+test('Sol R1 #6 & #7: HMR handles division after `of` and `async function`, and Unicode-escaped `__pulsec_hot__` binding', () => {
+  const b = createBundler({
+    entry: 'entry.js',
+    files: {
+      'entry.js': 'export const ok = 0;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('entry.js', (exports, _req, hot) => {
+    exports.ok = 0;
+    hot.accept();
+  });
+  rt.require('entry.js');
+
+  const patch = b.update(['entry.js'], {
+    files: {
+      'entry.js': [
+        'const of = 28;',
+        'const \\u005f_pulsec_hot__ = 7;',
+        'export const x = of / import.meta.url.length;',
+        'export const y = async function() {} / import.meta.url.length;',
+        'export const z = \\u005f_pulsec_hot__;',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch.type, 'update', JSON.stringify(patch));
+  assert.equal(patch.updates[0].hotParam, '__pulsec_hot_1__');
+  const applied = rt.applyPatch(patch);
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  const mod = rt.require('entry.js');
+  assert.equal(mod.x, 28 / 'file:///entry.js'.length);
+  assert.ok(Number.isNaN(mod.y));
+  assert.equal(mod.z, 7);
+});

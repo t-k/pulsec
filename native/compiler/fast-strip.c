@@ -2241,6 +2241,10 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
             }
             if (p->tok.kind == TOK_ID && !prev_dot) {
               const uint32_t tlen = p->tok.end - p->tok.start;
+              if (tlen == name_len && memcmp(p->src + name_start, p->src + p->tok.start, name_len) == 0) {
+                /* Enum's own name (e.g. `E.A` or `f(E)`) may need constant folding or mutate E -> decline fast-strip */
+                return false;
+              }
               if (!fs_enum_is_reserved(p->src + p->tok.start, tlen)) {
                 for (uint32_t mi = 0; mi < count; mi++) {
                   if (members[mi].name_len == tlen &&
