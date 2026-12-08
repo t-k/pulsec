@@ -244,6 +244,16 @@ typedef struct {
 } fs_ns_t;
 
 typedef struct {
+  uint32_t start, len, outer_namespace;
+} fs_enum_qualifier_t;
+
+typedef struct {
+  fs_enum_qualifier_t inline_items[32];
+  fs_enum_qualifier_t *items;
+  size_t count, capacity;
+} fs_enum_qualifiers_t;
+
+typedef struct {
   uint8_t scope_kind[64];
   uint8_t scope_class_extends[64];
   uint32_t scope_class_body_start[64];
@@ -258,6 +268,8 @@ typedef struct {
   uint32_t top_lowered_starts[64];
   uint32_t top_lowered_lens[64];
   uint32_t top_lowered_count;
+  fs_enum_qualifiers_t enum_qualifier_refs;
+  fs_enum_qualifiers_t nested_enum_bindings;
   uint32_t top_mergeable_starts[256];
   uint32_t top_mergeable_lens[256];
   uint8_t top_mergeable_exported[256];
@@ -2160,30 +2172,67 @@ static bool eval_enum_bitor(fs_t *p, const fs_enum_member_t *ms, uint32_t count,
   return true;
 }
 
-/* Look for possible declarations on either side of the enum, including forward references.
- * This is a conservative scan, so declaration-shaped text in trivia can also be recorded. */
-static bool collect_enum_qualifiers(const fs_t *p, tok_t *names, uint32_t *count, uint32_t capacity) {
-  uint32_t i = 0;
-  while (i < p->size) {
-    if (!is_id_cont(p->src[i])) { i++; continue; }
-    const uint32_t start = i++;
-    while (i < p->size && is_id_cont(p->src[i])) i++;
-    const uint32_t len = i - start;
-    const uint8_t *word = p->src + start;
-    const uint8_t kw = classify_kw(word, len);
-    if (kw != KW_ENUM && kw != KW_NAMESPACE && kw != KW_MODULE && kw != KW_IMPORT) continue;
-    fs_t probe = {.src = p->src, .size = p->size, .pos = i};
-    if (!next_tok(&probe) || probe.tok.kind != TOK_ID) continue;
-    const tok_t name = probe.tok;
-    if (!next_tok(&probe)) continue;
-    const bool declares_name = kw == KW_IMPORT ? tok_is_punc(&probe, '=') :
-      tok_is_punc(&probe, '{') || (kw != KW_ENUM && tok_is_punc(&probe, '.'));
-    if (declares_name) {
-      if (*count >= capacity) return false;
-      names[(*count)++] = name;
+static bool same_enum_qualifier(const fs_t *p, fs_enum_qualifier_t qualifier, uint32_t start, uint32_t len) {
+  return qualifier.len == len &&
+         memcmp(p->src + qualifier.start, p->src + start, len) == 0;
+}
+
+static uint32_t enum_outer_namespace(const fs_scopes_t *sc) {
+  return sc->ns_depth ? sc->ns_stack[0].name_start + 1U : 0U;
+}
+
+static void init_enum_qualifiers(fs_enum_qualifiers_t *list) {
+  list->items = list->inline_items;
+  list->count = 0;
+  list->capacity = sizeof(list->inline_items) / sizeof(list->inline_items[0]);
+}
+
+static void free_enum_qualifiers(fs_enum_qualifiers_t *list) {
+  if (list->items != list->inline_items) free(list->items);
+}
+
+static bool add_enum_qualifier(fs_enum_qualifiers_t *list, fs_enum_qualifier_t qualifier) {
+  if (list->count == list->capacity) {
+    if (list->capacity > SIZE_MAX / 2 / sizeof(*list->items)) return false;
+    const size_t capacity = list->capacity * 2;
+    const bool from_inline = list->items == list->inline_items;
+    fs_enum_qualifier_t *heap = from_inline
+      ? malloc(capacity * sizeof(*heap))
+      : realloc(list->items, capacity * sizeof(*heap));
+    if (!heap) return false;
+    if (from_inline) memcpy(heap, list->inline_items, sizeof(list->inline_items));
+    list->items = heap;
+    list->capacity = capacity;
+  }
+  list->items[list->count++] = qualifier;
+  return true;
+}
+
+/* Treat reopened and sibling namespaces under the same outer namespace conservatively. */
+static bool record_nested_enum_binding(fs_scopes_t *sc, uint32_t start, uint32_t len) {
+  return add_enum_qualifier(&sc->nested_enum_bindings, (fs_enum_qualifier_t){start, len, enum_outer_namespace(sc)});
+}
+
+static bool record_enum_qualifier(fs_t *p, tok_t tok) {
+  fs_scopes_t *sc = p->sc;
+  const fs_enum_qualifier_t ref = {tok.start, tok.end - tok.start, enum_outer_namespace(sc)};
+  return add_enum_qualifier(&sc->enum_qualifier_refs, ref);
+}
+
+static bool matches_declared_enum_qualifier(const fs_t *p) {
+  const fs_scopes_t *sc = p->sc;
+  for (size_t i = 0; i < sc->enum_qualifier_refs.count; i++) {
+    const fs_enum_qualifier_t ref = sc->enum_qualifier_refs.items[i];
+    for (uint32_t j = 0; j < sc->top_lowered_count; j++) {
+      if (same_enum_qualifier(p, ref, sc->top_lowered_starts[j], sc->top_lowered_lens[j])) return true;
+    }
+    if (!ref.outer_namespace) continue;
+    for (size_t j = 0; j < sc->nested_enum_bindings.count; j++) {
+      const fs_enum_qualifier_t decl = sc->nested_enum_bindings.items[j];
+      if (ref.outer_namespace == decl.outer_namespace && same_enum_qualifier(p, ref, decl.start, decl.len)) return true;
     }
   }
-  return true;
+  return false;
 }
 
 static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
@@ -2193,6 +2242,7 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
   if (!next_tok(p) || is_ts_reserved_type_name(p)) return false;
   const uint32_t name_start = p->tok.start;
   const uint32_t name_len = p->tok.end - p->tok.start;
+  if (ns_name && !record_nested_enum_binding(p->sc, name_start, name_len)) return false;
   if (!next_tok(p) || !tok_is_punc(p, '{')) return false;
   if (!next_tok(p)) return false;
 
@@ -2200,9 +2250,6 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
   uint32_t count = 0;
   int64_t next_val = 0;
   bool has_next = true;
-  bool checked_qualified = false;
-  tok_t qualifiers[64];
-  uint32_t qualifier_count = 0;
   while (!tok_is_punc(p, '}')) {
     if (count >= 256 || p->tok.kind != TOK_ID) return false;
     fs_enum_member_t m = { .name_start = p->tok.start, .name_len = p->tok.end - p->tok.start };
@@ -2242,23 +2289,19 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
           uint32_t epd = 0, ebd = 0;
           bool prev_dot = false;
           bool prev_was_property = false;
+          bool after_global_dot = false;
           tok_t prev = {0};
           bool has_top_numeric_op = false;
           while (p->tok.kind != TOK_EOF) {
             if (epd == 0 && ebd == 0 && (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) break;
-            const bool dot = tok_is_punc(p, '.');
-            if (dot && prev.kind == TOK_ID && !prev_was_property) {
-              if (!checked_qualified) {
-                if (!collect_enum_qualifiers(p, qualifiers, &qualifier_count, 64)) return false;
-                checked_qualified = true;
+            const bool dot = tok_is_punc(p, '.') || p->tok.kind == TOK_QDOT;
+            if (dot) {
+              const bool global_dot = prev.kind == TOK_ID && !prev_was_property &&
+                prev.end - prev.start == 10U && memcmp(p->src + prev.start, "globalThis", 10U) == 0;
+              if (prev.kind == TOK_ID && (!prev_was_property || after_global_dot)) {
+                if (!record_enum_qualifier(p, prev)) return false;
               }
-              const uint32_t len = prev.end - prev.start;
-              if (len == 10U && memcmp(p->src + prev.start, "globalThis", 10U) == 0) return false;
-              for (uint32_t qi = 0; qi < qualifier_count; qi++) {
-                const tok_t qualifier = qualifiers[qi];
-                if (qualifier.end - qualifier.start == len &&
-                    memcmp(p->src + qualifier.start, p->src + prev.start, len) == 0) return false;
-              }
+              after_global_dot = global_dot;
             }
             if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || tok_is_punc(p, '?') || tok_is_punc(p, ':') ||
                 p->tok.kind == TOK_ARROW || p->tok.kind == TOK_STR ||
@@ -3261,6 +3304,8 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (sc->top_lowered_count >= 64) return false;
           top_lowered_starts[sc->top_lowered_count] = name_s;
           top_lowered_lens[sc->top_lowered_count++] = name_l;
+        } else if (!record_nested_enum_binding(sc, name_s, name_l)) {
+          return false;
         }
         if (!lb_flush_to(p, decl_s)) return false;
         if (!merged_with_decl) {
@@ -3327,6 +3372,7 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
           if (!next_tok(p) || p->tok.had_nl || is_ts_reserved_type_name(p)) return false;
           const uint32_t name_s = p->tok.start, name_l = p->tok.end - p->tok.start;
           if (!next_tok(p) || !tok_is_punc(p, '{')) return false;
+          if (!record_nested_enum_binding(sc, name_s, name_l)) return false;
           if (!lb_flush_to(p, exp_start)) return false;
           if (!lb_puts(p, "var ") || !lb_append(p, source + name_s, name_l) ||
               !lb_puts(p, ";\n(function (") || !lb_append(p, source + name_s, name_l) || !lb_puts(p, ") {\n")) {
@@ -4751,7 +4797,13 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   /* Decline leading directive prologues in JSX mode so import injection never precedes `'use client'`/`'use strict'` */
   if (jsx && p.tok.kind == TOK_STR) return NULL;
 
-  if (!fast_strip_body(&p, esm, false, 0, 0, 0)) return NULL;
+  init_enum_qualifiers(&scopes.enum_qualifier_refs);
+  init_enum_qualifiers(&scopes.nested_enum_bindings);
+  /* Check actual declarations only after parsing, including forward enum references. */
+  const bool parsed = fast_strip_body(&p, esm, false, 0, 0, 0) && !matches_declared_enum_qualifier(&p);
+  free_enum_qualifiers(&scopes.enum_qualifier_refs);
+  free_enum_qualifiers(&scopes.nested_enum_bindings);
+  if (!parsed) return NULL;
   if (!esm && !p.has_runtime_mod) return NULL;
   if (!p.has_runtime_stmt) {
     /* Type-only `.mts` module: emit `export {};\n` directly when comment-free;

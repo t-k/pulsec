@@ -81,6 +81,10 @@ function isWsChar(ch) {
   return false;
 }
 
+function isHmrLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
 function skipHmrTrivia(text, pos) {
   const n = text.length;
   let i = pos;
@@ -89,7 +93,7 @@ function skipHmrTrivia(text, pos) {
     if (isWsChar(ch)) { i++; continue; }
     if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
       i += 2;
-      while (i < n && text[i] !== '\n' && text[i] !== '\r' && text[i] !== '\u2028' && text[i] !== '\u2029') i++;
+      while (i < n && !isHmrLineTerminator(text[i])) i++;
       continue;
     }
     if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
@@ -155,6 +159,7 @@ function rewriteImportMeta(text, file) {
   let pendingExprBodyParenDepth = 0;
   let rootTernaryDepth = 0;
   let bracketDepth = 0;
+  let lineBreak = false;
   const parenStack = []; // { kw, forStart, awaitUsingStart, bindingStart, inForLhs, braceDepth, bracketDepth }
   const braceStack = []; // { kind: 'template' | 'expr' | 'block', ternaryDepth: number }
 
@@ -187,22 +192,28 @@ function rewriteImportMeta(text, file) {
     const ch = text[i];
     // Whitespace
     if (isWsChar(ch)) {
+      lineBreak ||= isHmrLineTerminator(ch);
       i++;
       continue;
     }
     // Single-line comment
     if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
       i += 2;
-      while (i < n && text[i] !== '\n' && text[i] !== '\r' && text[i] !== '\u2028' && text[i] !== '\u2029') i++;
+      while (i < n && !isHmrLineTerminator(text[i])) i++;
       continue;
     }
     // Block comment
     if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
       i += 2;
-      while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) {
+        lineBreak ||= isHmrLineTerminator(text[i]);
+        i++;
+      }
       i = Math.min(n, i + 2);
       continue;
     }
+    const afterLineBreak = lineBreak;
+    lineBreak = false;
     // Regex literal vs division operator
     if (ch === '/') {
       if (allowRegex) {
@@ -211,7 +222,7 @@ function rewriteImportMeta(text, file) {
         while (i < n) {
           const rc = text[i];
           if (rc === '\\' && i + 1 < n) { i += 2; continue; }
-          if (rc === '\n' || rc === '\r') break;
+          if (isHmrLineTerminator(rc)) break;
           if (rc === '[') { inClass = true; i++; continue; }
           if (rc === ']') { inClass = false; i++; continue; }
           if (rc === '/' && !inClass) {
@@ -417,11 +428,15 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if ((ch === '+' && i + 1 < n && text[i + 1] === '+') || (ch === '-' && i + 1 < n && text[i + 1] === '-')) {
-      allowRegex = false;
+      allowRegex ||= afterLineBreak;
       prevWasDot = false;
       prevWasExprOp = false;
       lastKeyword = '';
       i += 2;
+      continue;
+    }
+    if (ch === '!' && !allowRegex && !afterLineBreak && text[i + 1] !== '=') { // Postfix TS non-null assertion
+      i++;
       continue;
     }
     if (ch === ';') {

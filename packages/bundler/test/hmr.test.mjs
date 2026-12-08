@@ -500,3 +500,34 @@ test('HMR preserves regex after await-using and for-await bindings', async (t) =
     });
   }
 });
+
+test('HMR preserves regex after non-null for-of targets and prefix updates', async (t) => {
+  const cases = [
+    ['non-null binding', 'let x: string | undefined; for (x! of /import.meta.hot/.source) value += x;'],
+    ['line break prefix', 'let n = 1; n\n++ /import.meta.url/.lastIndex; value = "import.meta.hot";'],
+    ['comment line break prefix', 'let n = 1; n /* break\u2028 */ ++ /import.meta.url/.lastIndex; value = "import.meta.hot";'],
+  ];
+  for (const [name, body] of cases) {
+    await t.test(name, () => {
+      const initial = 'export function run() { return ""; }\nif (import.meta.hot) import.meta.hot.accept();';
+      const b = createBundler({ entry: 'entry.ts', files: { 'entry.ts': initial } });
+      const rt = createHmrRuntime(0);
+      rt.register('entry.ts', (exports, _req, hot) => {
+        exports.run = () => '';
+        hot.accept();
+      });
+      rt.require('entry.ts');
+      const next = [
+        'export function run() { let value = "";',
+        body,
+        'return value; }',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n');
+      const patch = b.update(['entry.ts'], { files: { 'entry.ts': next } });
+      assert.equal(patch.type, 'update', JSON.stringify(patch));
+      const applied = rt.applyPatch(patch);
+      assert.equal(applied.action, 'updated', JSON.stringify(applied));
+      assert.equal(rt.require('entry.ts').run(), 'import.meta.hot');
+    });
+  }
+});

@@ -2517,3 +2517,74 @@ test('PICT: anonymous default declarations after line comments bundle with valid
     });
   }
 });
+
+const PREFIX_TRIVIA_ROWS = [
+  ['core', 'class', 'after_default', 'CR'],
+  ['package', 'abstract_class', 'after_abstract', 'none'],
+  ['core', 'function', 'after_default', 'LS'],
+  ['package', 'class', 'after_default', 'PS'],
+  ['package', 'function', 'after_default', 'CRLF'],
+  ['core', 'abstract_class', 'after_default', 'LF'],
+  ['core', 'class', 'after_default', 'CRLF'],
+  ['package', 'abstract_class', 'after_default', 'LS'],
+  ['core', 'function', 'after_default', 'PS'],
+  ['package', 'abstract_class', 'after_default', 'PS'],
+  ['package', 'function', 'after_default', 'LF'],
+  ['package', 'class', 'after_default', 'LF'],
+  ['package', 'function', 'after_default', 'CR'],
+  ['core', 'abstract_class', 'after_default', 'CRLF'],
+  ['core', 'class', 'after_default', 'LS'],
+  ['core', 'abstract_class', 'after_abstract', 'none'],
+  ['package', 'abstract_class', 'after_default', 'CR'],
+];
+
+test('PICT: comments in anonymous default declaration prefixes preserve the synthetic binding', async (t) => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  const lines = { LF: '\n', CRLF: '\r\n', CR: '\r', LS: '\u2028', PS: '\u2029' };
+  for (const [api, kind, position, lineEnd] of PREFIX_TRIVIA_ROWS) {
+    await t.test([api, kind, position, lineEnd].join(' '), () => {
+      const bundle = api === 'core' ? bundleDeclarationsSync : pkgDts.bundleDeclarationsSync;
+      const comment = lineEnd === 'none' ? '/*' + 'x'.repeat(100) + '*/ ' : '// declaration prefix' + lines[lineEnd];
+      const signature = kind === 'function' ? 'function (x: number): number;' : 'class { value: number; }';
+      const declaration = position === 'after_abstract'
+        ? 'abstract ' + comment + signature
+        : comment + (kind === 'abstract_class' ? 'abstract ' : '') + signature;
+      const out = bundle({
+        entry: 'entry.d.ts',
+        files: {
+          'entry.d.ts': 'export { default as A, Tail } from "./a";',
+          'a.d.ts': 'export default ' + declaration + ' export interface Tail { tail: number; }',
+        },
+      });
+      assert.deepEqual(out.diagnostics, []);
+      const use = kind === 'function' ? 'export const n: number = A(1);' : 'export type Value = InstanceType<typeof A>["value"];';
+      const diagnostics = typecheckSingleDts(out.code, { 'use.ts': 'import { A } from "./bundle"; ' + use });
+      assert.deepEqual(diagnostics.map(d => d.code), [], out.code);
+    });
+  }
+});
+
+test('DTS declaration prefixes keep commented names and distinguish default expressions', () => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  for (const bundle of [bundleDeclarationsSync, pkgDts.bundleDeclarationsSync]) {
+    for (const declaration of [
+      'export /* prefix */ default class { value: number; }',
+      'export default/* prefix */class { value: number; }',
+      'export default /* prefix */ class Named { value: number; }',
+      'declare class X { value: number; }\nexport default /* before */ X\n/* between */\nclass C {}',
+    ]) {
+      const out = bundle({
+        entry: 'entry.d.ts',
+        files: {
+          'entry.d.ts': 'export { default as A } from "./a";',
+          'a.d.ts': declaration,
+        },
+      });
+      assert.deepEqual(out.diagnostics, [], declaration);
+      const issues = typecheckSingleDts(out.code, {
+        'use.ts': 'import { A } from "./bundle"; export const value: number = new A().value;',
+      });
+      assert.deepEqual(issues.map(d => d.code), [], out.code);
+    }
+  }
+});

@@ -340,19 +340,22 @@ const FOLLOWUP_ROWS = [
   ['tsx', 'short', false, 'string', 'jsx_escaped_jsxs'],
   ['tsx', 'short', false, 'string', 'jsx_escaped_fragment'],
   ['mts', 'short', false, 'string', 'namespace_constant'],
-  ['tsx', 'over_2k', true, 'buffer', 'enum_foreign_index'],
-  ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_jsx'],
+  ['mts', 'short', false, 'string', 'enum_foreign_optional'],
+  ['mts', 'short', false, 'buffer', 'enum_foreign_optional'],
+  ['tsx', 'over_8k', false, 'buffer', 'enum_foreign_optional'],
+  ['tsx', 'over_2k', true, 'buffer', 'jsx_escaped_jsx'],
+  ['mts', 'over_8k', true, 'buffer', 'enum_foreign_index'],
+  ['ts', 'over_2k', true, 'string', 'enum_foreign_optional'],
   ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_jsxs'],
-  ['tsx', 'over_2k', true, 'string', 'jsx_escaped_fragment'],
+  ['tsx', 'over_2k', false, 'buffer', 'enum_foreign_index'],
+  ['tsx', 'over_2k', true, 'string', 'jsx_escaped_jsxs'],
+  ['mts', 'over_2k', true, 'string', 'enum_foreign_numeric'],
+  ['ts', 'over_8k', true, 'buffer', 'namespace_constant'],
   ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_fragment'],
-  ['mts', 'over_2k', true, 'buffer', 'enum_foreign_numeric'],
-  ['ts', 'over_8k', true, 'string', 'enum_foreign_index'],
-  ['tsx', 'over_2k', false, 'string', 'jsx_escaped_jsx'],
-  ['ts', 'over_2k', true, 'buffer', 'namespace_constant'],
-  ['mts', 'over_8k', true, 'buffer', 'namespace_constant'],
-  ['tsx', 'short', true, 'buffer', 'namespace_constant'],
-  ['ts', 'short', false, 'buffer', 'enum_foreign_index'],
-  ['tsx', 'over_2k', false, 'buffer', 'jsx_escaped_jsxs'],
+  ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_jsx'],
+  ['tsx', 'over_2k', true, 'string', 'namespace_constant'],
+  ['ts', 'short', true, 'string', 'enum_foreign_index'],
+  ['tsx', 'over_2k', true, 'string', 'jsx_escaped_fragment'],
 ];
 
 test('PICT: qualified enum constants and escaped JSX helper names agree across compiler routes', async (t) => {
@@ -364,7 +367,8 @@ test('PICT: qualified enum constants and escaped JSX helper names agree across c
   for (const [ext, inputSize, sourceMap, inputFormat, construct] of FOLLOWUP_ROWS) {
     await t.test([ext, inputSize, sourceMap, inputFormat, construct].join(' '), () => {
       const jsx = jsxCases[construct];
-      const reference = construct === 'enum_foreign_index' ? 'F["A"]' : 'F.A';
+      const references = { enum_foreign_index: 'F["A"]', enum_foreign_optional: 'F?.A' };
+      const reference = references[construct] ?? 'F.A';
       const declaration = construct === 'namespace_constant' ? 'namespace F { export const A = 2; }' : 'enum F { A = 2 }';
       const body = jsx
         ? `export function view(${jsx[0]}: unknown) { return ${jsx[1]}; }\n`
@@ -388,8 +392,21 @@ test('PICT: qualified enum constants and escaped JSX helper names agree across c
   }
 });
 
-test('JSX fallback declines braced escapes that spell a runtime helper', () => {
+test('JSX fallback allocates an unoccupied alias for escaped runtime helpers', () => {
   const { lowerJsxToAutomatic } = require('../src/compiler-jsx-lower.cjs');
-  const source = String.raw`export function view(_j\u{73}x: unknown) { return <svg:path/>; }`;
-  assert.equal(lowerJsxToAutomatic(source), null);
+  const source = String.raw`export function view(_j\u{73}x: unknown, _jsx_1: unknown) { return <svg:path/>; }`;
+  const code = lowerJsxToAutomatic(source);
+  assert.match(code, /jsx as _jsx_2/);
+  assert.match(code, /return _jsx_2\("svg:path",/);
+});
+
+test('a local enum named globalThis retains its constant values across compiler routes', () => {
+  const body = [
+    'enum globalThis { A = 2 }',
+    'function mutate(o: { A: number }) { o.A = 9; return 0; }',
+    'export enum E { X = mutate(globalThis) - 0, Y = globalThis.A - 1 }',
+  ].join('\n');
+  const res = compile(padSource('over_8k', body), { file: 'case.ts', details: true });
+  assert.deepEqual(res.diagnostics, []);
+  assert.equal(evalModule(res.code).E.Y, 1, res.details.engine);
 });

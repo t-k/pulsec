@@ -1991,7 +1991,9 @@ function compile(input, options = {}, declinedNative = false) {
           }
           // A unicode escape could spell a helper name without the text _tmt: only the escapes of its letters
           // and the braced form, which can pad them, keep a JSX file off this route.
-          if (runtime() && (!jsxFile || !source.includes('\\u') || !/\\u(?:\{|00(?:5f|74|6d))/i.test(source.toString('latin1')))) {
+          const unsafeNativeJsxHelper = jsxFile && source.includes('\\u') &&
+            /\\u(?:\{|00(?:5f|74|6d))/i.test(source.toString('latin1'));
+          if (runtime() && !unsafeNativeJsxHelper) {
             const mixed = addon.lower(source, jsxFile, typed, jsx === 'classic', true);
             if (mixed !== null) {
               if (typeof mixed !== 'string') {
@@ -2005,7 +2007,7 @@ function compile(input, options = {}, declinedNative = false) {
             }
           }
           if (typed && jsxFile && format === 'preserve' && jsx !== 'preserve' && (runtime() || jsx === 'automatic') &&
-              (!source.includes('\\u') || !/\\u(?:\{|00(?:5f|74|6d))/i.test(source.toString('latin1')))) {
+              (!unsafeNativeJsxHelper || jsx === 'automatic')) {
             const text = typeof stableInput === 'string' ? stableInput : source.toString();
             const tsLower = require('./compiler-ts-lower.cjs');
             const cjsPre = tsLower.preprocessPreserveCjs(text, true);
@@ -2050,7 +2052,7 @@ function compile(input, options = {}, declinedNative = false) {
                   }
                   maskedWork = out;
                 }
-                if (runtime() && (cjsPre.changed || ambPre !== text || (nsPre && nsPre.changed) || maskedWork !== work)) {
+                if (!unsafeNativeJsxHelper && runtime() && (cjsPre.changed || ambPre !== text || (nsPre && nsPre.changed) || maskedWork !== work)) {
                   work = maskedWork;
                   // If erasing an ambient block exposed a leading string directive (e.g. "use client";),
                   // leave directive/helper-import placement to TypeScript.

@@ -116,12 +116,23 @@ function lowerJsxToAutomatic(source) {
   if (!source.includes('<') || source.includes('\u2028') || source.includes('\u2029')) return null;
   const helperName = /\b(?:_jsx|_jsxs|_Fragment)\b/;
   if (helperName.test(source)) return null;
+  let jsxName = '_jsx';
+  let jsxsName = '_jsxs';
+  let fragmentName = '_Fragment';
   if (source.includes('\\u')) {
     const decoded = source.replace(/\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g, (escape, braced, four) => {
       const cp = parseInt(braced ?? four, 16);
       return cp < 128 ? String.fromCharCode(cp) : escape;
     });
-    if (helperName.test(decoded)) return null;
+    const occupied = new Set(decoded.match(/\b(?:_jsx|_jsxs|_Fragment)(?:_[0-9]+)?\b/g));
+    const available = (base) => {
+      let name = base;
+      for (let suffix = 1; occupied.has(name); suffix++) name = base + '_' + suffix;
+      return name;
+    };
+    jsxName = available(jsxName);
+    jsxsName = available(jsxsName);
+    fragmentName = available(fragmentName);
   }
 
   const n = source.length;
@@ -522,21 +533,21 @@ function lowerJsxToAutomatic(source) {
     let tagExpr;
     if (isFragment) {
       usedFragment = true;
-      tagExpr = '_Fragment';
+      tagExpr = fragmentName;
     } else if (isNamespacedTag || (!tagName.includes('.') && tagName[0] >= 'a' && tagName[0] <= 'z')) {
       tagExpr = JSON.stringify(tagName);
     } else {
       tagExpr = tagName;
     }
 
-    let fnName = '_jsx';
+    let fnName = jsxName;
     const hasSpreadChild = children.some(c => c.startsWith('...'));
     if (children.length === 1 && !hasSpreadChild) {
       usedJsx = true;
       props.push(`children: ${children[0]}`);
     } else if (children.length > 1 || hasSpreadChild) {
       usedJsxs = true;
-      fnName = '_jsxs';
+      fnName = jsxsName;
       props.push(`children: [${children.join(', ')}]`);
     } else {
       usedJsx = true;
@@ -657,9 +668,9 @@ function lowerJsxToAutomatic(source) {
   if (failed || !loweredAny) return null;
 
   const specs = [];
-  if (usedJsx) specs.push('jsx as _jsx');
-  if (usedJsxs) specs.push('jsxs as _jsxs');
-  if (usedFragment) specs.push('Fragment as _Fragment');
+  if (usedJsx) specs.push('jsx as ' + jsxName);
+  if (usedJsxs) specs.push('jsxs as ' + jsxsName);
+  if (usedFragment) specs.push('Fragment as ' + fragmentName);
   const importLine = `import { ${specs.join(', ')} } from ${JSON.stringify(importSource + '/jsx-runtime')};\n`;
   return importLine + out;
 }

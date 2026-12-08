@@ -56,21 +56,39 @@ test('enum runtime properties and unrelated JSX escapes compile without the Type
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const pad = '/*' + 'x'.repeat(9000) + '*/\n';
   writeFileSync(join(base, 'property.ts'), pad + [
-    '// enum initialization',
+    '// enum config { an example in a comment',
+    'const example = "enum config {";',
+    'namespace NS { export enum config { A = 4 } }',
     'enum Other { A = 4 }',
     'enum configs { A = 4 }',
     'enum safety { A = 4 }',
     'const config = { Other: { module: 2 } };',
-    'export enum E { Y = config.Other.module - 1 }',
+    'namespace Runtime { export enum Nested { A = config.Other.module - 1 } }',
+    'export enum E { Y = config.Other.module - 1, Z = globalThis.Math.PI - 1, W = config?.Other.module - 1 }',
+    'export const nested = Runtime.Nested.A;',
   ].join('\n'));
-  writeFileSync(join(base, 'escape.tsx'), String.raw`export const x = <svg:path>{'\u0061'}</svg:path>;`);
+  writeFileSync(join(base, 'escape.tsx'), String.raw`export const x = <svg:path>{'\u005fjsx'}</svg:path>;`);
   const property = run(base, ['property.ts']);
   assert.ifError(property.error);
   assert.equal(property.status, 0, property.stderr);
-  const code = property.stdout.replace('export var E', 'var E');
-  assert.equal(new Function(code + '\nreturn E.Y;')(), 1);
+  const code = property.stdout.replace(/\bexport (?=var E|const nested)/g, '');
+  assert.deepEqual(new Function(code + '\nreturn [E.Y, E.Z, E.W, nested];')(), [1, Math.PI - 1, 1, 1]);
   const escape = run(base, ['escape.tsx']);
   assert.ifError(escape.error);
   assert.equal(escape.status, 0, escape.stderr);
-  assert.match(escape.stdout, /_jsx\("svg:path",/);
+  assert.match(escape.stdout, /_jsx_1\("svg:path",/);
+});
+
+test('many ordinary enum qualifier names compile without the TypeScript peer', t => {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-cli-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const declarations = Array.from({ length: 129 }, (_, i) => 'const config' + i + ' = { n: 2 };');
+  const accesses = Array.from({ length: declarations.length }, (_, i) => 'config' + i + '.n');
+  const pad = '/*' + 'x'.repeat(9000) + '*/\n';
+  const source = pad + declarations.join('\n') + '\nexport enum E { Y = ' + accesses.join(' - ') + ' }';
+  writeFileSync(join(base, 'many-properties.ts'), source);
+  const result = run(base, ['many-properties.ts']);
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(new Function(result.stdout.replace('export var E', 'var E') + '\nreturn E.Y;')(), -254);
 });

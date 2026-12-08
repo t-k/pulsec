@@ -94,8 +94,6 @@ function decodeIdentifierEscapes(text) {
 // `D\u0061te` and `Date` are the same binding.
 const IDENTIFIER_SOURCE = String.raw`(?:[\p{ID_Start}$_]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})(?:[\p{ID_Continue}$\u200C\u200D]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})*`;
 const identifierPattern = (template, flags) => new RegExp(template.replaceAll('@ID', IDENTIFIER_SOURCE), flags);
-const DECLARATION_HEADER = identifierPattern(String.raw`^(?:(?:export|default|declare|abstract|const)\s+)*(?:const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
-const DECLARATION_NAME = identifierPattern(String.raw`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+(@ID)`, 'u');
 const IMPORT_TYPE_QUERY = identifierPattern(String.raw`^import\(\s*(["'])([^"']+)\1\s*\)(?:\.(@ID))?`, 'u');
 
 function isIdStartChar(c) {
@@ -338,6 +336,60 @@ function extractRelativeSpecifiers(sourceText) {
   return specs;
 }
 
+const DTS_IDENTIFIER_AT = identifierPattern('@ID', 'uy');
+const DTS_DECL_KINDS = new Set(['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum', 'namespace']);
+const DTS_BLOCK_KINDS = new Set(['class', 'interface', 'enum', 'namespace']);
+const DTS_AMBIENT_KINDS = new Set(['const', 'let', 'var', 'function', 'class', 'enum', 'namespace']);
+const DTS_LINE_TERMINATOR = /[\r\n\u2028\u2029]/;
+
+function dtsKeywordAt(text, start, word) {
+  const end = start + word.length;
+  return text.startsWith(word, start) && !isIdPartChar(text.charCodeAt(end)) && text[end] !== '\\';
+}
+
+function readDtsExportPrefix(text, pos = 0) {
+  const start = skipWsAndComments(text, pos);
+  if (!dtsKeywordAt(text, start, 'export')) return null;
+  const exportEnd = start + 6;
+  const afterExport = skipWsAndComments(text, exportEnd);
+  const defaultStart = dtsKeywordAt(text, afterExport, 'default') ? afterExport : -1;
+  return { start, exportEnd, defaultStart, end: defaultStart < 0 ? exportEnd : defaultStart + 7 };
+}
+
+function withoutDtsExportPrefix(text, prefix) {
+  if (!prefix) return text;
+  const between = prefix.defaultStart < 0 ? '' : text.slice(prefix.exportEnd, prefix.defaultStart);
+  return (text.slice(0, prefix.start) + between + text.slice(prefix.end)).trimStart();
+}
+
+function readDtsDeclarationHead(text, pos = 0) {
+  const start = skipWsAndComments(text, pos);
+  let kindStart = start;
+  let declared = false;
+  for (const word of ['declare', 'abstract']) {
+    if (!dtsKeywordAt(text, kindStart, word)) continue;
+    const end = kindStart + word.length;
+    kindStart = skipWsAndComments(text, end);
+    if (DTS_LINE_TERMINATOR.test(text.slice(end, kindStart))) return null;
+    if (word === 'declare') declared = true;
+  }
+  if (dtsKeywordAt(text, kindStart, 'const')) {
+    const afterConst = skipWsAndComments(text, kindStart + 5);
+    if (dtsKeywordAt(text, afterConst, 'enum')) kindStart = afterConst;
+  }
+  DTS_IDENTIFIER_AT.lastIndex = kindStart;
+  const kind = DTS_IDENTIFIER_AT.exec(text)?.[0];
+  if (!DTS_DECL_KINDS.has(kind)) return null;
+  const end = DTS_IDENTIFIER_AT.lastIndex;
+  const nameStart = skipWsAndComments(text, end);
+  DTS_IDENTIFIER_AT.lastIndex = nameStart;
+  const rawName = DTS_IDENTIFIER_AT.exec(text)?.[0];
+  const name = rawName && !(kind === 'class' && (rawName === 'extends' || rawName === 'implements'))
+    ? decodeIdentifierEscapes(rawName)
+    : null;
+  return { start, end, kind, declared, name, nameStart, nameEnd: name ? DTS_IDENTIFIER_AT.lastIndex : nameStart };
+}
+
 // Splits emitted `.d.ts` text into top-level statements while respecting comments, strings, and `{ ... }` blocks.
 function splitDtsStatements(dtsCode) {
   const stmts = [];
@@ -351,8 +403,10 @@ function splitDtsStatements(dtsCode) {
     const start = i;
     let brace = 0, paren = 0, bracket = 0, angle = 0;
     let sawBlock = false;
-    const headSlice = dtsCode.slice(i, i + 80);
-    const isBlockDecl = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:const\s+)?(?:interface|class|enum|namespace)\b/.test(headSlice);
+    const prefix = readDtsExportPrefix(dtsCode, start);
+    const head = readDtsDeclarationHead(dtsCode, prefix?.end ?? start);
+    const headEnd = head?.end ?? start;
+    const isBlockDecl = head && DTS_BLOCK_KINDS.has(head.kind);
 
     while (i < len) {
       const c = dtsCode[i];
@@ -407,7 +461,7 @@ function splitDtsStatements(dtsCode) {
       } else if (c === ';' && brace === 0 && paren === 0 && bracket === 0 && angle === 0) {
         i++;
         break;
-      } else if ((c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') && brace === 0 && paren === 0 && bracket === 0 && angle === 0 && i > start) {
+      } else if ((c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') && brace === 0 && paren === 0 && bracket === 0 && angle === 0 && i >= headEnd && i > start) {
         let nextPos = i + 1;
         while (nextPos < len && /\s/.test(dtsCode[nextPos])) {
           nextPos++;
@@ -795,18 +849,17 @@ function parseDtsModule(filePath, dtsCode, fileMap, diagnostics, resolveSpec, en
     }
 
     // 3. Declaration statement (including `export default interface/class/function ...`)
-    const isDefault = /^export\s+default\s+/.test(rawStmt);
-    const isExported = /^export\s+/.test(rawStmt);
-    const declMatch = DECLARATION_NAME.exec(rawStmt);
-    const rawDeclName = declMatch ? decodeIdentifierEscapes(declMatch[2]) : null;
-    const isAnonClassKw = !!(declMatch && declMatch[1] === 'class' && (rawDeclName === 'extends' || rawDeclName === 'implements'));
+    const prefix = readDtsExportPrefix(rawStmt);
+    const isExported = prefix !== null;
+    const isDefault = isExported && prefix.defaultStart >= 0;
+    const head = readDtsDeclarationHead(rawStmt, prefix?.end ?? 0);
     const declRec = {
-      name: declMatch && !isAnonClassKw ? rawDeclName : null,
+      name: head?.name ?? null,
       exported: isExported,
       isDefault,
       raw: rawStmt,
       start,
-      kind: declMatch ? declMatch[1] : 'other',
+      kind: head?.kind ?? 'other',
     };
     decls.push(declRec);
     if (isExported) {
@@ -905,14 +958,15 @@ function renameDeclarations(file, source, decls, renames, diagnostics, cache) {
   } catch (err) {
     if (err.code !== 'MODULE_NOT_FOUND') throw err;
     for (const d of decls) {
-      const header = DECLARATION_HEADER.exec(d.raw);
-      const end = header && decodeIdentifierEscapes(header[1]) === d.name ? header[0].length : 0;
+      const prefix = readDtsExportPrefix(d.raw);
+      const head = readDtsDeclarationHead(d.raw, prefix?.end ?? 0);
+      const end = head?.name === d.name ? head.nameEnd : 0;
       const body = decodeIdentifierEscapes(d.raw.slice(end));
       if (Array.from(body.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*/gu)).some(m => renames.has(m[0]))) {
         fail('Install TypeScript to resolve declaration names across nested scopes', d.start);
         return;
       }
-      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, end - header[1].length) + renames.get(d.name) + d.raw.slice(end);
+      if (end && renames.has(d.name)) d.raw = d.raw.slice(0, head.nameStart) + renames.get(d.name) + d.raw.slice(end);
     }
     return;
   }
@@ -1106,27 +1160,19 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
   return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
-const DTS_TRIVIA = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*[\r\n\u2028\u2029])*`;
-const ANON_DEFAULT_FN_RE = new RegExp(`^((?:declare\\s+)?)function(${DTS_TRIVIA}(?:<|\\())`);
-const ANON_DEFAULT_CLS_RE = new RegExp(`^((?:declare\\s+)?(?:abstract\\s+)?)class(${DTS_TRIVIA}(?:<|\\{|(?:extends|implements)\\b))`);
-
 function injectSyntheticDefaultName(stmt, syntheticName) {
-  const body = stmt.replace(/^export\s+default\s+/, '');
-  if (ANON_DEFAULT_FN_RE.test(body)) {
-    return body.replace(ANON_DEFAULT_FN_RE, (_, p1, p2) => `${p1}function ${syntheticName}${p2}`);
-  }
-  if (ANON_DEFAULT_CLS_RE.test(body)) {
-    return body.replace(ANON_DEFAULT_CLS_RE, (_, p1, p2) => `${p1}class ${syntheticName}${p2}`);
-  }
-  return stmt;
+  const prefix = readDtsExportPrefix(stmt);
+  const head = readDtsDeclarationHead(stmt, prefix?.end ?? 0);
+  if (!head || head.name || (head.kind !== 'function' && head.kind !== 'class')) return stmt;
+  return withoutDtsExportPrefix(stmt.slice(0, head.end) + ' ' + syntheticName + stmt.slice(head.end), prefix);
 }
 
 function stripExportPrefix(stmt, keepDeclare, forceAmbientInterface = false) {
-  let s = stmt.replace(/^export\s+(?:default\s+)?/, '');
-  if (keepDeclare && /^(?:const|let|var|function|class|abstract\s+class|enum|const\s+enum|namespace)\b/.test(s)) {
-    s = `declare ${s}`;
-  } else if (forceAmbientInterface && /^interface\b/.test(s)) {
-    s = `declare ${s}`;
+  const s = withoutDtsExportPrefix(stmt, readDtsExportPrefix(stmt));
+  const head = readDtsDeclarationHead(s);
+  if (head && !head.declared &&
+      ((keepDeclare && DTS_AMBIENT_KINDS.has(head.kind)) || (forceAmbientInterface && head.kind === 'interface'))) {
+    return s.slice(0, head.start) + 'declare ' + s.slice(head.start);
   }
   return s;
 }
@@ -1377,10 +1423,10 @@ const TS_BUILTIN_TYPE_KEYWORDS = new Set([
 
 function extractDeclTypeParameters(rawDecl) {
   // Extracts `<T, U = string>` header from `interface Foo<T, U = string>` / `type Foo<T> = ...` / `class Foo<T>` if present.
-  const m = DECLARATION_NAME.exec(rawDecl);
-  if (!m) return null;
-  let i = m[0].length;
-  i = skipWsAndComments(rawDecl, i);
+  const prefix = readDtsExportPrefix(rawDecl);
+  const head = readDtsDeclarationHead(rawDecl, prefix?.end ?? 0);
+  if (!head?.name) return null;
+  let i = skipWsAndComments(rawDecl, head.nameEnd);
   if (rawDecl[i] !== '<') return null;
   const open = i;
   let angle = 0;
@@ -3559,7 +3605,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
       if (canInlineExport) {
         let line = namedRewritten;
-        if (!/^export\s+/.test(line) || /^export\s+default\s+/.test(line)) {
+        if (d.isDefault || !readDtsExportPrefix(line)) {
           line = `export ${stripExportPrefix(line, true, hasMergedVal)}`;
         }
         chunks.push(line);
