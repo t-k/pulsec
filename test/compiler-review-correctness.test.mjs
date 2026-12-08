@@ -194,3 +194,37 @@ exit 42
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('Terra R2: enum members named NaN, Infinity, undefined resolve to prior members across all compile paths', () => {
+  const body = [
+    'export enum E {',
+    '  NaN = 1,',
+    '  B = NaN,',
+    '  B2 = NaN + 10,',
+    '  Infinity = 2,',
+    '  C = Infinity,',
+    '  C2 = Infinity * 3,',
+    '  undefined = 3,',
+    '  D = undefined,',
+    '  D2 = undefined + 4,',
+    '}',
+  ].join('\n') + '\n';
+  for (const [file, sizeKind, sourceMap] of [
+    ['e.ts', 'short', false],
+    ['e.mts', 'short', false],
+    ['e.ts', 'over_8k', false],
+    ['e.ts', 'over_8k', true],
+  ]) {
+    const src = padSource(sizeKind, body);
+    const res = compile(src, { file, sourceMap, details: true });
+    assert.equal(res.diagnostics.length, 0);
+    const actual = evalModule(res.code);
+    assert.equal(actual.E.B, 1, `B=NaN (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E.B2, 11, `B2=NaN+10 (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E.C, 2, `C=Infinity (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E.C2, 6, `C2=Infinity*3 (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E.D, 3, `D=undefined (${file}, ${sizeKind}, engine=${res.details.engine})`);
+    assert.equal(actual.E.D2, 7, `D2=undefined+4 (${file}, ${sizeKind}, engine=${res.details.engine})`);
+  }
+});

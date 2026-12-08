@@ -2031,8 +2031,8 @@ static bool parse_int_literal(const uint8_t *s, uint32_t len, int64_t *out) {
 
 static bool fs_enum_is_reserved(const uint8_t *word, uint32_t len) {
   static const char *const words[] = {
-    "true", "false", "null", "this", "undefined", "NaN", "Infinity", "void", "typeof",
-    "new", "delete", "await", "yield", "super", "in", "instanceof", "function", "class", "async", "import",
+    "true", "false", "null", "this", "void", "typeof",
+    "new", "delete", "await", "yield", "super", "in", "instanceof", "function", "class", "import",
     "break", "case", "catch", "const", "continue", "debugger", "default", "do", "else", "enum", "export", "extends",
     "finally", "for", "if", "return", "switch", "throw", "try", "var", "while", "with", "let", "static", "implements",
     "interface", "package", "private", "protected", "public"
