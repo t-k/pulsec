@@ -1836,8 +1836,12 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     const localExtImports = new Map(); // local -> { spec, imported }
     const localIntImports = new Map(); // local -> { targetInfo }
 
+    const localHasValue = new Set();
     for (const d of parsed.decls) {
       if (d.name) localAllNames.add(d.name);
+      if (d.name && (d.kind === 'var' || d.kind === 'const' || d.kind === 'let' || d.kind === 'function' || d.kind === 'class' || d.kind === 'enum')) {
+        localHasValue.add(d.name);
+      }
       if (d.name && (d.kind === 'interface' || d.kind === 'type' || d.kind === 'class' || d.kind === 'enum')) {
         localHasType.add(d.name);
         if (!localTypeTp.has(d.name)) {
@@ -1922,7 +1926,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         return { kind: 'type', tp: localTypeTp.get(localName) || null, nsMembers: nsM, ctx: fileCtx, declName: localName, rawDecl: firstT ? firstT.raw : null, declKind: firstT ? firstT.kind : null };
       }
       if (nsM) {
-        return { kind: 'namespace', tp: null, nsMembers: nsM, ctx: fileCtx, declName: localName };
+        return { kind: 'namespace', tp: null, nsMembers: nsM, ctx: fileCtx, declName: localName, isValue: localHasValue.has(localName) || !!nsM.hasValueMember };
       }
       return null;
     };
@@ -3349,7 +3353,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             if (info.nsMembers && info.nsMembers.size > 0) {
               mergedNsList.push({ k, nsMembers: info.nsMembers, globalName: tRec.globalName, spec: sb.spec, discovered, attrs: sb.attrs });
             }
-          } else if (!isTypeOnlyExp && info && info.kind === 'namespace' && info.nsMembers && info.nsMembers.hasValueMember) {
+          } else if (!isTypeOnlyExp && info && info.kind === 'namespace' && (info.isValue || (info.nsMembers && info.nsMembers.hasValueMember))) {
             importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
             if (info.nsMembers.size > 0 && extStarTypes && extStarTypes.has(k)) {
               const tRec = extStarTypes.get(k);

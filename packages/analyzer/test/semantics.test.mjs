@@ -435,4 +435,17 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
     assert.equal(b.references.length, 1, f);
     assert.equal(b.references[0].kind, 'value', f);
   }
+
+  // R3 review: class field multiline generic type annotation keeps kind === 'type'
+  const r3ClsGraph = buildDependencyGraph({
+    entry: 'src/cls-gen-nl.ts',
+    files: {
+      'src/dep.ts': 'export class Dep {}\n',
+      'src/cls-gen-nl.ts': 'import { Dep } from "./dep";\nexport class C {\n  field: Promise<\n    Dep>;\n}\n',
+    },
+  });
+  const gn = r3ClsGraph.getModuleSymbolUsage('src/cls-gen-nl.ts').bindings.find(x => x.local === 'Dep');
+  assert.equal(gn.used, true);
+  assert.equal(gn.references.length, 1);
+  assert.equal(gn.references[0].kind, 'type');
 });

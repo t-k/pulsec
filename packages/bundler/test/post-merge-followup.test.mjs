@@ -1683,6 +1683,43 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import * as ns from "pkg-r2-nsg";\nexport function run() { const c = globalThis.__nsgCalls; delete globalThis.__nsgCalls; return [ns.n, c]; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r2-nsg'] });
       assert.deepEqual(vNsGetter, [1, 0], `R2 external CJS namespace import does not invoke unimported getter minify=${minify}`);
+
+      // R3 review: split CJS `exports["__require_m1"]` & `exports[""]`, Proxy get trap, throwing getter re-throws, multiline arrow continuation, cyclic ns-only eager snapshot
+      const { value: vSplitSpecial } = await runBundled({
+        'x.cjs': 'exports["__require_m1"] = 11; exports[""] = 22;\n',
+        'entry.mjs': 'export async function run() { const m = await import("./x.cjs"); return [m["__require_m1"], m[""]]; }\n',
+      }, { format: 'esm', splitting: true, minify });
+      assert.deepEqual(vSplitSpecial, [11, 22], `R3 split CJS __require_m1 and empty-string export minify=${minify}`);
+
+      const { value: vProxyGet } = await runBundled({
+        'node_modules/pkg-r3-prx/package.json': '{"name":"pkg-r3-prx","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-prx/i.cjs': 'module.exports = new Proxy({ x: 1 }, { get(t, k) { return k === "x" ? 7 : t[k]; } });\n',
+        'entry.mjs': 'import * as ns from "pkg-r3-prx";\nexport function run() { return ns.x; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-prx'] });
+      assert.equal(vProxyGet, 7, `R3 external CJS Proxy get trap honored minify=${minify}`);
+
+      const { value: vThrowGet } = await runBundled({
+        'node_modules/pkg-r3-thg/package.json': '{"name":"pkg-r3-thg","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-thg/i.cjs': 'Object.defineProperty(exports, "bad", { enumerable: true, get() { throw new Error("boom"); } });\n',
+        'entry.mjs': 'import * as ns from "pkg-r3-thg";\nexport function run() { let n = 0; for (let i = 0; i < 2; i++) { try { void ns.bad; } catch (_) { n++; } } return n; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-thg'] });
+      assert.equal(vThrowGet, 2, `R3 external CJS throwing getter re-throws on second read minify=${minify}`);
+
+      const { value: vArrowCont } = await runBundled({
+        'node_modules/pkg-r3-ac/package.json': '{"name":"pkg-r3-ac","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-ac/i.cjs': 'const o = {}; exports.f = () => o\n.x = exports.x = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r3Ac = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r3-ac";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3Ac; return ["x" in ns, Object.keys(ns).includes("x")]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-ac'] });
+      assert.deepEqual(vArrowCont, [false, false], `R3 multiline arrow continuation stays dynamic minify=${minify}`);
+
+      const { value: vCycNsEager } = await runBundled({
+        'node_modules/pkg-r3-ce/package.json': '{"name":"pkg-r3-ce","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-ce/i.cjs': 'exports.n = 1; globalThis.__r3CeMut = () => { exports.n = 3; };\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r3CeObs = get;\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r3-ce";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3CeObs; globalThis.__r3CeMut(); delete globalThis.__r3CeMut; return [ns.n, ns.default.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-ce'] });
+      assert.deepEqual(vCycNsEager, [1, 3], `R3 cyclic ns-only external CJS snapshots eagerly at require time minify=${minify}`);
     }
   }
 });

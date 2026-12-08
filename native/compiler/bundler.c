@@ -4327,7 +4327,13 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
     if (c == '\r' || c == '\n') {
       if (brace_depth == 0U && paren_depth == 0U &&
           (prev_sig == 'I' || prev_sig == ')' || prev_sig == ']' || prev_sig == '}' || prev_sig == '0' || prev_sig == '"')) {
-        in_concise_arrow = false;
+        size_t p = i + 1U;
+        while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+        uint8_t nc = p < jl ? js[p] : 0U;
+        if (nc != '.' && nc != '[' && nc != '(' && nc != '?' && nc != ':' && nc != '&' && nc != '|' &&
+            nc != '+' && nc != '-' && nc != '*' && nc != '/' && nc != '=' && nc != ',') {
+          in_concise_arrow = false;
+        }
       }
       i++;
       continue;
@@ -4797,12 +4803,11 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
     if (!cjs_ext_imp_binding_used(m, mid, r, ii, entry_mod)) continue;
     const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
     if (pre_ext_cjs && use_lazy_ext_ns) {
-      /* Materialize pre-declared lazy `__esmNS.l` wrapper before `__extSnap` overwrites `hnm` when both ns and named imports exist */
-      if (any_non_ns_imp) {
-        buf_cstr(buf, "; void ");
-        buf_cstr(buf, bname);
-        buf_cstr(buf, "[Symbol.toStringTag]");
-      }
+      /* Materialize pre-declared lazy `__esmNS.l` wrapper immediately after `require()` so initial data
+       * properties snapshot before subsequent mutations and before `__extSnap` overwrites `hnm`. */
+      buf_cstr(buf, "; void ");
+      buf_cstr(buf, bname);
+      buf_cstr(buf, "[Symbol.toStringTag]");
       continue;
     }
     /* Wrap external namespace in shared frozen `__esmNS.x` Proxy so multiple imports share identity */
@@ -9810,7 +9815,7 @@ static const char *ESM_NS_HELPER =
   "    c = __esmNS.c || (__esmNS.c = new globalThis.WeakMap()); h = c.get(m); if (h) return h;\n"
   "  }\n"
   "  var g = Object.create(null);\n"
-  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = Object.getOwnPropertyDescriptor(m, k); g[k] = (_d && !_d.get && !_d.set) ? ((v) => () => v)(_d.value) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_s = 1, _v = m[k]); })(k); }\n"
+  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = Object.getOwnPropertyDescriptor(m, k); g[k] = (_d && !_d.get && !_d.set) ? ((v) => () => v)(m[k]) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_v = m[k], _s = 1, _v); })(k); }\n"
   "  g.default = () => (m != null && m.__esModule ? m.default : m);\n"
   "  var n = __esmNS(g);\n"
   "  if (c) c.set(m, n);\n"
@@ -11558,6 +11563,20 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   source_helpers = (bnd_u64_set_t){0};
   g.hn.src_names = &g.src_names;
   for (uint32_t mid = 0; mid < g.mod_count; mid++) g.mods[mid].hn = &g.hn;
+  /* Reserve string-literal CJS export names (e.g. `exports["__require_m1"] = 1`) so split chunk helper
+   * exports never collide with user CJS named exports. */
+  for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
+    if (!g.mods[mid].any_live || !g.mods[mid].is_cjs) continue;
+    bnd_cjs_names_t rcn;
+    memset(&rcn, 0, sizeof(rcn));
+    bnd_scan_cjs_export_names(&g.mods[mid], &rcn);
+    for (uint32_t ci2 = 0; ci2 < rcn.count && !reserve_oom; ci2++) {
+      if (rcn.names[ci2] && rcn.names[ci2][0]) {
+        if (!bnd_u64_set_add(&reserved, bnd_fnv1a_cstr(rcn.names[ci2]))) reserve_oom = true;
+      }
+    }
+    bnd_cjs_names_free(&rcn);
+  }
   uint64_t next_helper_id = g.mod_count;
   for (uint32_t mid = 0; mid < g.mod_count && !reserve_oom; mid++) {
     /* Every helper that user code may sit between: CommonJS code is emitted as written, with `require()`
@@ -15122,7 +15141,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             bool any_named = false;
             for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
               const char *nm = entry_cnames.names[ci2];
-              if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
+              if (!nm || strcmp(nm, "default") == 0) continue;
               if (!any_named) {
                 any_named = true;
                 int sl = snprintf(line, sizeof(line), "const __cjs_s_m%u = __require_m%u(2);\n", erid, erid);
@@ -15138,12 +15157,12 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               bool first_en = true;
               for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
                 const char *nm = entry_cnames.names[ci2];
-                if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
+                if (!nm || strcmp(nm, "default") == 0) continue;
                 if (!first_en) buf_cstr(&buf, ", ");
                 first_en = false;
                 int vl = snprintf(line, sizeof(line), "__cjs_e_m%u_%u as ", erid, ci2);
                 tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
-                if (bnd_is_simple_ident(nm)) buf_cstr(&buf, nm);
+                if (nm[0] && bnd_is_simple_ident(nm)) buf_cstr(&buf, nm);
                 else bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
               }
               buf_cstr(&buf, " };\n");
