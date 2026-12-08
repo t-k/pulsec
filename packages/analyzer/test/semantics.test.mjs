@@ -514,4 +514,18 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
     assert.equal(b.used, true, f);
     assert.equal(b.references.length, 1, f);
   }
+
+  // R4 review: multiline conditional type ending line with string/number literal followed by `: dep;` stays in typeStmtTypeParams
+  const r4CondGraph = buildDependencyGraph({
+    entry: 'src/cond-str.ts',
+    entries: ['src/cond-str.ts', 'src/cond-num.ts'],
+    files: {
+      'src/dep.ts': 'export const dep = 1;\n',
+      'src/cond-str.ts': 'import { dep } from "./dep";\nexport type A<dep> = 0 extends 0 ? "ok"\n  : dep;\n',
+      'src/cond-num.ts': 'import { dep } from "./dep";\nexport type A<dep> = 0 extends 0 ? 1\n  : dep;\n',
+    },
+  });
+  for (const f of ['src/cond-str.ts', 'src/cond-num.ts']) {
+    assert.equal(r4CondGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep').used, false, f);
+  }
 });

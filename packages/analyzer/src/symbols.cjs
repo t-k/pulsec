@@ -684,7 +684,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
             const nid = scanJsIdent(code, nextNt, len);
             if (nid && !nid.escaped) nextNtWord = nid.word;
           }
-          if (nextNtCh !== '|' && nextNtCh !== '&' && nextNtCh !== '?' && nextNtCh !== '.' && nextNtWord !== 'extends') {
+          if (nextNtCh !== '|' && nextNtCh !== '&' && nextNtCh !== '?' && nextNtCh !== ':' && nextNtCh !== '.' && nextNtWord !== 'extends') {
             inTypeStmt = false;
             typeStmtTypeParams = null;
           }

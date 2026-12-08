@@ -1775,6 +1775,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     }
     const nsCtx = {
       filePath: virtualPath,
+      ownLocalNames: new Set(localDeclsByName.keys()),
       localAllNames: new Set([...(parentCtx ? parentCtx.localAllNames : []), ...localDeclsByName.keys()]),
       localTypeDecls: new Map([...(parentCtx ? parentCtx.localTypeDecls : [])]),
       localExtImports: new Map([...(parentCtx ? parentCtx.localExtImports : [])]),
@@ -2984,9 +2985,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
   const materializeExtRefId = (id, ctx, pkgSpec, pkgExportedMap, attrs, visiting = new Set()) => {
     if (!ctx || !ctx.localAllNames.has(id)) return null; // global / ambient type
-    if (pkgExportedMap) {
+    const shadowedInNs = !!(ctx.ownLocalNames && ctx.ownLocalNames.has(id));
+    if (pkgExportedMap && !shadowedInNs) {
       for (const [expK, expInfo] of pkgExportedMap.entries()) {
-        if (expInfo.kind === 'type' && expInfo.ctx === ctx && (expK === id || expInfo.declName === id)) {
+        if (expInfo.kind === 'type' && ((expK === id && expInfo.ctx === ctx) || expInfo.declName === id)) {
           const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);
           refreshExtByGlobal();
           return hRec.globalLocal;

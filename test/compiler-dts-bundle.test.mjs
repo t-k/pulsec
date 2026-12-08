@@ -2214,6 +2214,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         const extDts = [
           'import type { Constraint } from "ext-eb-r7-dep";',
           'export interface TopConstraint { topOnly: true; }',
+          'export interface OuterTop { c: Constraint; }',
           'declare class Hidden<T = string> { id: T; c: Constraint; }',
           'export declare function F(): 1;',
           'export declare namespace F {',
@@ -2225,6 +2226,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           '  export interface TopConstraint { nsOnly: true; }',
           '  export interface LocalBox<T extends Constraint = Constraint> { item: T; }',
           '  export interface NsBox<T extends TopConstraint = TopConstraint> { item: T; }',
+          '  export interface OuterBox<T extends OuterTop = OuterTop> { item: T; }',
           '}',
         ].join('\n') + '\n';
         const out = bundle({
@@ -2241,7 +2243,7 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         });
         assert.deepEqual(out.diagnostics, [], `${api} Reg #7 merged namespace generic helper`);
         const diags = typecheckSingleDts(out.code, {
-          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1, c: { tag: "c" } } }; const lb: ns.G.LocalBox = { item: { localOnly: true } }; const nb: ns.G.NsBox = { item: { nsOnly: true } }; const r: 1 = ns.F(); export { b, lb, nb, r };\n',
+          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1, c: { tag: "c" } } }; const lb: ns.G.LocalBox = { item: { localOnly: true } }; const nb: ns.G.NsBox = { item: { nsOnly: true } }; const ob: ns.G.OuterBox = { item: { c: { tag: "c" } } }; const r: 1 = ns.F(); export { b, lb, nb, ob, r };\n',
           'ambient.d.ts': `declare module "ext-eb-r7-dep" { export interface Constraint { tag: "c"; } }\ndeclare module "ext-eb-r7" {\n${extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '')}}\n`,
         });
         assert.deepEqual(

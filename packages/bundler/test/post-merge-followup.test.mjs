@@ -1858,6 +1858,22 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3Def; return ["extra" in ns, Object.keys(ns).includes("extra"), ns.n]; }\n',
       }, { format: 'esm', splitting: false, minify });
       assert.deepEqual(vDefParam, [false, false, 1], `R3 deferred default param stays dynamic minify=${minify}`);
+
+      // R4 review: parenthesized arrow default param `((a = exports.extra = 1) => {})` & `exports.x()` method call mutating `this`
+      const { value: vParArrow } = await runBundled({
+        'd.cjs': 'const f = ((a = exports.extra = 1) => {}); exports.n = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r4Pa = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r4Pa; return ["extra" in ns, Object.keys(ns).includes("extra"), ns.n]; }\n',
+      }, { format: 'esm', splitting: false, minify });
+      assert.deepEqual(vParArrow, [false, false, 1], `R4 parenthesized arrow default param stays dynamic minify=${minify}`);
+
+      const { value: vMethMut } = await runBundled({
+        'mut.cjs': 'module.exports = function () { this.extra = 2; };\n',
+        'd.cjs': 'exports.x = require("./mut.cjs"); exports.x();\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r4Mm = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r4Mm; return [ns.extra, "extra" in ns, Object.keys(ns).includes("extra")]; }\n',
+      }, { format: 'esm', splitting: false, minify });
+      assert.deepEqual(vMethMut, [2, true, true], `R4 exports.x() method call stays dynamic minify=${minify}`);
     }
   }
 });
