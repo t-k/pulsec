@@ -1331,5 +1331,31 @@ test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI r
     }, { format: 'esm', splitting: false, minify: false }, { external: ['pkg-r2-ms-a', 'pkg-r2-ms-b'] });
     assert.deepEqual(value, [false, undefined], 'R2 Node 24 module-sync condition divergence conflicts');
   }
+
+  // R3 review fixes:
+  // a) Internal CJS `exports [k] = 2` (spaced bracket) and `const e = exports; e.z = 2` (aliased exports) expose `ns.z`
+  for (const [label, src] of [
+    ['spaced-bracket', 'exports.n = 1; const k = "z"; exports [k] = 2;\n'],
+    ['aliased-exports', 'exports.n = 1; const e = exports; e.z = 2;\n'],
+  ]) {
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled({
+        'm.cjs': src,
+        'entry.mjs': 'import * as ns from "./m.cjs";\nexport function run() { return [ns.n, ns.z, Object.keys(ns).includes("z")]; }\n',
+      }, cfg);
+      assert.deepEqual(value, [1, 2, true], `R3 internal CJS ${label} ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // b) External CJS re-export of missing property must NOT invoke Proxy `has` trap on load
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r3-has/package.json': '{"name":"pkg-r3-has","main":"./i.cjs"}\n',
+      'node_modules/pkg-r3-has/i.cjs': 'module.exports = new Proxy({ ok: 1 }, { has() { throw new Error("unexpected has trap"); } });\n',
+      'bridge.mjs': 'export { x, ok } from "pkg-r3-has";\n',
+      'entry.mjs': 'import { x, ok } from "./bridge.mjs";\nexport function run() { return [ok, x]; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-has'] });
+    assert.deepEqual(value, [1, undefined], `R3 external CJS re-export avoids Proxy has trap minify=${minify}`);
+  }
 });
 

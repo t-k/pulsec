@@ -1181,7 +1181,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isExportAlias = inExportNamed && prevWord === 'as';
         if (!isObjPropKey && !isExportAlias) {
           const binding = bindingsByLocal.get(word);
-          const isTypePos = !!(binding && (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
+          const isTypePos = !!(binding && prevWord !== 'typeof' && (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
           if (binding && !isShadowed(word, isTypePos)) {
             let refKind = binding.isType ? 'type' : 'value';
             if (inExportNamed) {

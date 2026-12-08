@@ -1865,6 +1865,45 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
       });
       assert.deepEqual(r2Diamond.diagnostics, [], `${api} r2Diamond`);
       assert.match(r2Diamond.code, /export import x =/, `${api} r2Diamond must preserve shared star export x`);
+
+      // R3 review: conflicting internal stars inside external package omit ambiguous `x`, and `export type { C }` avoids TS1379
+      const r3ExtAmb = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/ext-amb/package.json': '{"name":"ext-amb","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-amb/a.d.ts': 'export declare const x: 1;\nexport declare const onlyA: 1;\n',
+          '/v/node_modules/ext-amb/b.d.ts': 'export declare const x: 2;\nexport declare const onlyB: 2;\n',
+          '/v/node_modules/ext-amb/index.d.ts': 'export * from "./a.js";\nexport * from "./b.js";\n',
+          '/v/barrel.d.ts': 'export * from "ext-amb";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r3ExtAmb.diagnostics, [], `${api} r3ExtAmb`);
+      assert.match(r3ExtAmb.code, /onlyA/);
+      assert.match(r3ExtAmb.code, /onlyB/);
+      assert.doesNotMatch(r3ExtAmb.code, /export import x =/, `${api} r3ExtAmb must omit ambiguous x`);
+
+      const r3ExportTypeClass = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/dep-cls/package.json': '{"name":"dep-cls","types":"./index.d.ts"}\n',
+          '/v/node_modules/dep-cls/index.d.ts': 'export declare class C { id: number; }\n',
+          '/v/node_modules/ext-tc/package.json': '{"name":"ext-tc","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-tc/index.d.ts': 'export type { C } from "dep-cls";\nexport declare const v: 1;\n',
+          '/v/barrel.d.ts': 'export * from "ext-tc";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r3ExportTypeClass.diagnostics, [], `${api} r3ExportTypeClass`);
+      const tcDiags = typecheckSingleDts(r3ExportTypeClass.code, {
+        'use.ts': 'import { ns } from "./bundle"; declare const c: ns.C; const n: number = c.id; const v: 1 = ns.v; export { n, v };\n',
+        'ambient-ext.d.ts': 'declare module "dep-cls" { export class C { id: number; } }\ndeclare module "ext-tc" { export type { C } from "dep-cls"; export const v: 1; }\n',
+      });
+      assert.deepEqual(
+        tcDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} r3ExportTypeClass\n${r3ExportTypeClass.code}`,
+      );
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

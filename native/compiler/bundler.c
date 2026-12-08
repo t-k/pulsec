@@ -4335,11 +4335,11 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
       const char *js_s = (const char *)em->js;
       size_t jl = em->js_len;
       if (bnd_contains_bytes(js_s, jl, "module", 6U) ||
-          bnd_contains_bytes(js_s, jl, "exports[", 8U) ||
-          bnd_contains_bytes(js_s, jl, "Object.assign", 13U) ||
-          bnd_contains_bytes(js_s, jl, "Object.definePropert", 20U) ||
-          bnd_contains_bytes(js_s, jl, "Reflect.defineProperty", 22U) ||
+          bnd_contains_bytes(js_s, jl, "Object", 6U) ||
+          bnd_contains_bytes(js_s, jl, "Reflect", 7U) ||
           bnd_contains_bytes(js_s, jl, "Proxy", 5U) ||
+          bnd_contains_bytes(js_s, jl, "eval", 4U) ||
+          bnd_contains_bytes(js_s, jl, "with", 4U) ||
           bnd_contains_bytes(js_s, jl, "if", 2U) ||
           bnd_contains_bytes(js_s, jl, "?", 1U) ||
           bnd_contains_bytes(js_s, jl, "&&", 2U) ||
@@ -4351,6 +4351,22 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
           bnd_contains_bytes(js_s, jl, "function", 8U) ||
           bnd_contains_bytes(js_s, jl, "=>", 2U)) {
         static_only_cjs = false;
+      } else {
+        /* Whitelist check: every `exports` occurrence must be a direct `exports.<ident>` property access
+         * (rejects `exports [k] = ...`, `const e = exports; e.z = ...`, etc.). */
+        for (size_t i = 0; i + 7U <= jl; i++) {
+          if (js_s[i] == 'e' && memcmp(js_s + i, "exports", 7U) == 0) {
+            unsigned char pc = i > 0U ? (unsigned char)js_s[i - 1U] : 0U;
+            unsigned char nc = i + 7U < jl ? (unsigned char)js_s[i + 7U] : 0U;
+            bool prev_id = i > 0U && ((pc >= 'a' && pc <= 'z') || (pc >= 'A' && pc <= 'Z') || (pc >= '0' && pc <= '9') || pc == '_' || pc == '$' || pc == '.');
+            bool next_id = i + 7U < jl && ((nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || (nc >= '0' && nc <= '9') || nc == '_' || nc == '$');
+            if (!prev_id && !next_id) {
+              size_t p = i + 7U;
+              while (p < jl && (js_s[p] == ' ' || js_s[p] == '\t' || js_s[p] == '\r' || js_s[p] == '\n')) p++;
+              if (p >= jl || js_s[p] != '.') { static_only_cjs = false; break; }
+            }
+          }
+        }
       }
     }
     char part1[1536];
@@ -13115,9 +13131,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
                " for (var i = 0; i < ks.length; i++) { var k = ks[i];"
-               " if (lz) { var d; try { d = _g(m, k); } catch (_) { d = 0; }"
-               " if (d && _h.call(d, \"value\")) { var v = _c && _h.call(_c, k) ? _c[k] : ((v = d.value), (_c && (_c[k] = v)), v); Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
-               " else if (!d && !(k in m)) { if (_c && !_h.call(_c, k)) _c[k] = void 0; Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: _c && _h.call(_c, k) ? _c[k] : void 0 }); }"
+               " if (lz) { var d, dg = 1; try { d = _g(m, k); } catch (_) { dg = 0; }"
+               " if (dg && d && _h.call(d, \"value\")) { var v = _c && _h.call(_c, k) ? _c[k] : ((v = d.value), (_c && (_c[k] = v)), v); Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
+               " else if (dg && !d) { if (_c && !_h.call(_c, k)) _c[k] = void 0; Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: _c && _h.call(_c, k) ? _c[k] : void 0 }); }"
                " else Object.defineProperty(o, k, { __proto__: null, enumerable: true, get: ((kk) => () => { if (_c && _h.call(_c, kk)) return _c[kk]; var vv = m[kk]; if (_c) _c[kk] = vv; return vv; })(k) }); }"
                " else { var v, ok = 1; if (_c && _h.call(_c, k)) v = _c[k]; else { try { v = m[k]; if (_c) _c[k] = v; } catch (_) { ok = 0; } }"
                " if (ok) Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v });"
