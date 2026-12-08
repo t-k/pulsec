@@ -26,9 +26,9 @@ if [ ! -x "$cbmc_bin" ]; then
 fi
 cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
-# Auto-detect modern external CDCL SAT solver (`cadical` / `kissat`) when available.
-# `PULSEC_CBMC_SOLVER` accepts: `auto` (default), `cadical`, `kissat`, or `builtin` (MiniSAT 2.2.1).
-solver_pref=${PULSEC_CBMC_SOLVER:-auto}
+# Optional external CDCL SAT solver (`cadical` / `kissat`).
+# `PULSEC_CBMC_SOLVER` accepts: `builtin` (default, in-memory MiniSAT2), `cadical`, `kissat`, or `auto`.
+solver_pref=${PULSEC_CBMC_SOLVER:-builtin}
 ext_solver_bin=""
 solver_id="builtin-minisat2"
 find_solver() {
@@ -129,7 +129,7 @@ run_one_proof() {
   rcf="${SCRATCH}/${idx}_${key}.rc"
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[cbmc %02d/15] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
+    printf '[cbmc %02d/15] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" | tee "$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -141,7 +141,7 @@ run_one_proof() {
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${key}_"*.ok
     printf 'ok\n' >"$stamp"
-    printf '[cbmc %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$eff_solver" >"$logf"
+    printf '[cbmc %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$eff_solver" | tee "$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
@@ -149,7 +149,7 @@ run_one_proof() {
     {
       printf '[cbmc %02d/15] %-68s FAILED (exit=%d)\n' "$idx" "$label" "$rc"
       tail -n 30 "${logf}.raw"
-    } >"$logf"
+    } | tee "$logf" >&2
     rm -f "${logf}.raw"
     echo "$rc" >"$rcf"
   fi
@@ -187,35 +187,36 @@ schedule_proof() {
 INC_STD="-Inative/compiler -Inative/runtime"
 INC_LOW="-Inative/compiler -Inative/compiler/generated -Inative/runtime"
 
+# Schedule heaviest proofs first (LPT order) to minimize parallel makespan.
+schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
+  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
+
+schedule_proof "dts_utf8_equiv" "dts.c (tmt_dts_valid_utf8 == RFC 3629 spec)" \
+  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_utf8_equivalence --unwind 14 --object-bits 12"
+
+schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
+  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_verify_lexer_bounds --unwind 7 --object-bits 12"
+
+schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_buf_push --unwind 8 --object-bits 12"
+
 schedule_proof "source_map" "source-map.h (VLQ roundtrip, UTF-16 units, terminators, reserve)" \
   "verification/cbmc/verify_source_map.c" "$INC_STD" "--unwind 16"
 
 schedule_proof "fast_strip_buf" "fast-strip.c (buf_grow & buf_append overflow/OOM)" \
   "verification/cbmc/verify_fast_strip_buf.c" "$INC_STD" "--unwind 16 --object-bits 12"
 
-schedule_proof "dts_utf8_equiv" "dts.c (tmt_dts_valid_utf8 == RFC 3629 spec)" \
-  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_utf8_equivalence --unwind 14 --object-bits 12"
-
 schedule_proof "dts_buf_lifecycle" "dts.c (dts_buf_t stack->heap lifecycle & overflow)" \
   "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_buf_lifecycle --unwind 16 --object-bits 12"
 
-schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
-  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_verify_lexer_bounds --unwind 7 --object-bits 12"
-
 schedule_proof "lowering_write_bytes" "lowering.c (write_bytes limit & overflow)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_write_bytes --unwind 16 --object-bits 12"
-
-schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
-  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
 
 schedule_proof "lowering_enum_bit" "lowering.c (enum_apply bitwise/shift/add/sub no-UB)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_enum_apply_no_ub --unwind 4 --object-bits 12"
 
 schedule_proof "lowering_enum_mul" "lowering.c (enum_apply mul/div/mod no-UB)" \
   "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_enum_apply_mul_div_no_ub --unwind 4 --object-bits 12"
-
-schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
-  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_buf_push --unwind 8 --object-bits 12"
 
 schedule_proof "minifier_buf" "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
   "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_buf_lifecycle --unwind 8 --object-bits 12"
@@ -239,9 +240,6 @@ done
 failed=0
 i=1
 while [ "$i" -le "$PROOF_COUNT" ]; do
-  for lf in "${SCRATCH}/${i}_"*.log; do
-    cat "$lf"
-  done
   for rf in "${SCRATCH}/${i}_"*.rc; do
     if [ "$(cat "$rf")" != "0" ]; then
       failed=1

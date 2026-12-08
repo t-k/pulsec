@@ -120,11 +120,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install CBMC, CaDiCaL, and Z3
+      - name: Install CBMC and Z3
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3 cadical || \
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
       - name: Cache CBMC / Z3 / TLA+ proof results
         uses: actions/cache@v5.0.3
         with:
