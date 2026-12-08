@@ -343,4 +343,25 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(ovlBind.used, true);
   assert.equal(ovlBind.references.length, 1);
   assert.equal(ovlBind.references[0].kind, 'type');
+
+  // R4 review: `{ type: Dep }`, `type A = { type: Dep }`, `<Dep extends () => number>`, semicolonless local `type X<Dep> = Dep`, and `function f(Dep = class {})`
+  const r4ReviewGraph = buildDependencyGraph({
+    entry: 'src/obj-type.ts',
+    entries: ['src/obj-type.ts', 'src/type-lit.ts', 'src/fn-arrow-tp.ts', 'src/semi-alias.ts', 'src/param-cls.ts'],
+    files: {
+      'src/dep.ts': 'export const Dep = 1;\nexport type DepT = number;\n',
+      'src/obj-type.ts': 'import { Dep } from "./dep";\nexport const a = { type: Dep };\n',
+      'src/type-lit.ts': 'import type { DepT as Dep } from "./dep";\nexport type A = { type: Dep };\n',
+      'src/fn-arrow-tp.ts': 'import type { DepT as Dep } from "./dep";\nexport function f<Dep extends () => number>(x: Dep): Dep { return x; }\n',
+      'src/semi-alias.ts': 'import type { DepT as Dep } from "./dep";\nexport function f() {\n  type X<Dep> = Dep\n  return 0 as Dep;\n}\n',
+      'src/param-cls.ts': 'import { Dep } from "./dep";\nexport function f(Dep = class {}) { return Dep; }\n',
+    },
+  });
+  assert.equal(r4ReviewGraph.getModuleSymbolUsage('src/obj-type.ts').bindings.find(b => b.local === 'Dep').used, true);
+  assert.equal(r4ReviewGraph.getModuleSymbolUsage('src/type-lit.ts').bindings.find(b => b.local === 'Dep').used, true);
+  assert.equal(r4ReviewGraph.getModuleSymbolUsage('src/fn-arrow-tp.ts').bindings.find(b => b.local === 'Dep').used, false);
+  const semiBind = r4ReviewGraph.getModuleSymbolUsage('src/semi-alias.ts').bindings.find(b => b.local === 'Dep');
+  assert.equal(semiBind.used, true);
+  assert.equal(semiBind.references.length, 1);
+  assert.equal(r4ReviewGraph.getModuleSymbolUsage('src/param-cls.ts').bindings.find(b => b.local === 'Dep').used, false);
 });

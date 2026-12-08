@@ -4740,15 +4740,7 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
     if (cjs_ext_imp_binding_used(m, mid, r, ii, entry_mod)) { any_ns_imp = true; break; }
   }
   bool has_prior_cycle = g ? bnd_cjs_req_has_prior_cycle(g, m, mid, r) : false;
-  bool has_prior_same_ext = false;
-  for (uint32_t pr = 0; pr < r; pr++) {
-    if (m->reqs[pr].is_external && m->reqs[pr].kind == BND_REQ_IMPORT && m->reqs[pr].specifier && rq->specifier &&
-        strcmp(m->reqs[pr].specifier, rq->specifier) == 0) {
-      has_prior_same_ext = true;
-      break;
-    }
-  }
-  bool use_lazy_ext_ns = (any_ns_imp && has_prior_cycle && !has_prior_same_ext);
+  bool use_lazy_ext_ns = (any_ns_imp && has_prior_cycle);
   bool pre_ext_cjs = (!rq->ext_is_esm && rq->ext_reexp_holder && (any_non_ns_imp || use_lazy_ext_ns));
   if (any_non_ns_imp && !any_ns_imp) {
     m->uses_ext_snap = true;
@@ -9734,7 +9726,7 @@ static const char *ESM_NS_HELPER =
   "    isExtensible(o) { res(); return Reflect.isExtensible(o); },\n"
   "    set() { return false; },\n"
   "    defineProperty(o, k, d) { var x = res(); return x ? Reflect.defineProperty(x, k, d) : false; },\n"
-  "    deleteProperty(o, k) { var x = res(); return x ? Reflect.deleteProperty(x, k) : !(k in o); },\n"
+  "    deleteProperty(o, k) { var x = res(); if (!x) return !(k in o); return (!Object.isExtensible(o) && (k in o)) ? false : Reflect.deleteProperty(x, k); },\n"
   "    setPrototypeOf(_, v) { return v === null; }\n"
   "  });\n"
   "  if (spec) __esmNS.m[spec] = { __proto__: null, p, g: gs, s: (m) => { sync(m); return p; } };\n"
@@ -13945,16 +13937,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           if (!hrq->is_external || hrq->ext_is_esm || hrq->kind != BND_REQ_IMPORT || !hrq->ext_reexp_holder) continue;
           bool needs_snap = cjs_ext_import_needs_snap(hm, hmid, ri, chunk_entry_pre);
           bool has_prior_cycle = bnd_cjs_req_has_prior_cycle(&g, hm, hmid, ri);
-          bool has_prior_same_ext = false;
-          for (uint32_t pr = 0; pr < ri; pr++) {
-            if (hm->reqs[pr].is_external && hm->reqs[pr].kind == BND_REQ_IMPORT && hm->reqs[pr].specifier && hrq->specifier &&
-                strcmp(hm->reqs[pr].specifier, hrq->specifier) == 0) {
-              has_prior_same_ext = true;
-              break;
-            }
-          }
           bool has_ns = false;
-          if (has_prior_cycle && !has_prior_same_ext) {
+          if (has_prior_cycle) {
             for (uint32_t ii = 0; ii < hm->import_count; ii++) {
               const bnd_import_binding_t *ib = &hm->imports[ii];
               if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;

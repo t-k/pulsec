@@ -1555,6 +1555,25 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
       'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r3-dyn";\nexport function get() { return ns; }\nexport function run() { return [ns.dyn, "dyn" in ns, ns.default?.dyn]; }\n',
     }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r3-dyn'] });
     assert.deepEqual(vDynPe, [99, true, 99], 'R3 dynamic external CJS key readable after cyclic Object.preventExtensions');
+
+    // R4: Reflect.deleteProperty on cyclic preventExtensions external CJS with deleted export + side-effect import before cyclic ns import
+    for (const minify of [false, true]) {
+      const { value: vDelPe } = await runBundled({
+        'node_modules/pkg-r4-del/package.json': '{"name":"pkg-r4-del","main":"./i.cjs"}\n',
+        'node_modules/pkg-r4-del/i.cjs': 'exports.n = 1; delete exports.n;\n',
+        'b.mjs': 'import { get } from "./entry.mjs"; Object.preventExtensions(get());\n',
+        'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r4-del";\nexport function get() { return ns; }\nexport function run() { return [Reflect.deleteProperty(ns, "n"), Reflect.deleteProperty(ns, "missing"), ns.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r4-del'] });
+      assert.deepEqual(vDelPe, [false, true, undefined], `R4 cyclic preventExtensions deleteProperty invariant minify=${minify}`);
+
+      const { value: vSideNs } = await runBundled({
+        'node_modules/pkg-r4-side/package.json': '{"name":"pkg-r4-side","main":"./i.cjs"}\n',
+        'node_modules/pkg-r4-side/i.cjs': 'exports.v = 42;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r4Side = get();\n',
+        'entry.mjs': 'import "pkg-r4-side";\nimport "./peer.mjs";\nimport * as ns from "pkg-r4-side";\nexport function get() { return ns; }\nexport function run() { const p = globalThis.__r4Side; delete globalThis.__r4Side; return [p === ns, ns.v]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r4-side'] });
+      assert.deepEqual(vSideNs, [true, 42], `R4 side-effect import before cyclic ns import minify=${minify}`);
+    }
   }
 });
 

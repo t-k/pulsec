@@ -3307,6 +3307,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     const importLines = [];
     const extraTypeItems = [];
+    const pendingTypeOnlyVals = [];
     const emitted = new Set();
     for (const { sb, discovered } of starMaps) {
       for (const k of discovered.allNames) {
@@ -3324,6 +3325,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             const tRec = extStarTypes.get(k);
             const tSpec = k === tRec.globalName ? k : `${tRec.globalName} as ${renderModuleName(k)}`;
             extraTypeItems.push(tSpec);
+          } else if (isTypeOnlyExp && renderModuleName(k) === k && !RESERVED_WORDS.has(k)) {
+            pendingTypeOnlyVals.push({ sb, k });
           }
           const isPureType = isTypeOnlyExp || (info && (info.declKind === 'type' || info.declKind === 'interface'));
           if (!isPureType) {
@@ -3331,6 +3334,14 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           }
         }
       }
+    }
+    if (!ns.typeOnly && importLines.length === 0 && !Array.from(subExports.values()).some(r => !r.typeOnly)) {
+      return null;
+    }
+    for (const { sb, k } of pendingTypeOnlyVals) {
+      const tRec = ensureExtBinding(sb.spec, 'named', k, `_${namespaceLocalName(k)}_t`, true, sb.attrs);
+      const tSpec = k === tRec.globalLocal ? k : `${tRec.globalLocal} as ${renderModuleName(k)}`;
+      extraTypeItems.push(tSpec);
     }
     if (extStarTypes) {
       for (const [expName, rec] of extStarTypes.entries()) {

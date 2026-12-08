@@ -2081,6 +2081,30 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         });
         assert.ok(badDiags.some(d => d.code === 2339), `${api} R3 type-only star value ns must reject ns._ns_inst with TS2339\n${out.code}`);
       }
+
+      // R4 review: external barrel with mixed `declare const X: 1; export type { X }; export declare const v: 2;` preserves `typeof ns.X` and `ns.v`
+      {
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-to-mix/package.json': '{"name":"ext-to-mix","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-to-mix/index.d.ts': 'declare const X: 1;\nexport type { X };\nexport declare const v: 2;\n',
+            '/v/barrel.d.ts': 'export * from "ext-to-mix";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} R4 mixed export type value + const`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export type Q = typeof ns.X; export const q: Q = 1; export const v: 2 = ns.v;\n',
+          'ambient.d.ts': 'declare module "ext-to-mix" { const X: 1; export type { X }; export const v: 2; }\n',
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} R4 mixed export type value + const\n${out.code}`,
+        );
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

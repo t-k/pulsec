@@ -175,6 +175,7 @@ function collectTypeParamNames(code, openAnglePos, len, outNames) {
     i = skipTrivia(code, i, len);
     if (i >= len) break;
     const cc = code.charCodeAt(i);
+    if (cc === 61 && i + 1 < len && code.charCodeAt(i + 1) === 62) { i += 2; continue; }
     if (cc === 60) { angle++; i++; continue; }
     if (cc === 62) { angle--; i++; continue; }
     if (cc === 40) { paren++; i++; continue; }
@@ -668,6 +669,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029) {
         if (inTypeStmt && !inInterfaceStmt && braceDepth === typeStmtBraceDepth && prevNonWs === 'id') {
           inTypeStmt = false;
+          typeStmtTypeParams = null;
         }
         maybePopAsiScope(i + 1);
       }
@@ -807,7 +809,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (names.length > 0 || pendingBlockTypeNames.length > 0) {
           pushScope({ names: new Set(names), typeNames: new Set(pendingBlockTypeNames), kind: 'param', braceDepth, parenDepth, bracketDepth });
         }
-      } else if (expectingFnParams) {
+      } else if (expectingFnParams && activeTypeParamAngleDepth === 0) {
         expectingFnParams = false;
         pendingFnBodyScope = true;
         inFnParamList = true;
@@ -824,7 +826,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         }
       } else if (inFnParamList) {
         fnParamDepth++;
-      } else if (isArrowAfterParen(code, i, len) > 0) {
+      } else if (activeTypeParamAngleDepth === 0 && isArrowAfterParen(code, i, len) > 0) {
         inFnParamList = true;
         fnParamDepth = 1;
         fnParamBraceDepth = 0;
@@ -1135,7 +1137,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (cc === 61 && i + 1 < len && code.charCodeAt(i + 1) === 62) {
       const nextTok = skipTrivia(code, i + 2, len);
       const isBlockBody = nextTok < len && code.charCodeAt(nextTok) === 123;
-      if ((pendingArrowNames || pendingBlockTypeNames.length > 0) && !isBlockBody) {
+      if (activeTypeParamAngleDepth === 0 && (pendingArrowNames || pendingBlockTypeNames.length > 0) && !isBlockBody) {
         const names = new Set(pendingArrowNames || []);
         const typeNames = new Set(pendingBlockTypeNames);
         pendingArrowNames = null;
@@ -1236,7 +1238,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       if (kw === 'function' || kw === 'class') {
-        if (prevNonWs !== '.') {
+        if (prevNonWs !== '.' && !inFnParamList) {
           pendingBlockNames = [];
           pendingBlockTypeNames = [];
           pendingFnBodyScope = false;
@@ -1255,16 +1257,20 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       if (stmtStart && (kw === 'type' || kw === 'interface')) {
-        inTypeStmt = true;
-        typeStmtBraceDepth = braceDepth;
-        inInterfaceStmt = (kw === 'interface');
-        typeStmtTypeParams = null;
-        expectingDeclKind = 'type';
-        prevNonWs = 'kw';
-        prevWord = kw;
-        canStartRegex = false;
-        stmtStart = false;
-        continue;
+        const afterKw = skipTrivia(code, i, len);
+        const afterCc = afterKw < len ? code.charCodeAt(afterKw) : 0;
+        if (isIdentStart(afterCc) || afterCc === 92) {
+          inTypeStmt = true;
+          typeStmtBraceDepth = braceDepth;
+          inInterfaceStmt = (kw === 'interface');
+          typeStmtTypeParams = null;
+          expectingDeclKind = 'type';
+          prevNonWs = 'kw';
+          prevWord = kw;
+          canStartRegex = false;
+          stmtStart = false;
+          continue;
+        }
       }
 
       expectingDeclKind = '';
