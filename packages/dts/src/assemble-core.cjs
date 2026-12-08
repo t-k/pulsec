@@ -3289,13 +3289,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       if (!discovered || discovered.hasOpaqueStar || !discovered.allNames || discovered.allNames.size === 0) return null;
       for (const k of discovered.allNames) {
         if (k === 'default' || subExports.has(k)) continue;
-        if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k) || ownGlobalNames.has(k)) return null;
-        if (sb.isType) {
-          const info = discovered.get(k);
-          if (info && (info.declKind === 'class' || info.declKind === 'enum' || info.kind === 'namespace')) {
-            return null;
-          }
-        }
+        const isStringName = renderModuleName(k) !== k;
+        if (RESERVED_WORDS.has(k) || starGlobals.has(k) || ownGlobalNames.has(k)) return null;
+        if (isStringName && sb.isType && !(discovered.typeOnlyExports && discovered.typeOnlyExports.has(k))) return null;
         const origin = (discovered.allNameOrigins && discovered.allNameOrigins.get(k)) || `star:${sb.spec}\0${k}`;
         if (!nameOriginByKey.has(k)) {
           nameOriginByKey.set(k, origin);
@@ -3306,8 +3302,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       starMaps.push({ sb, discovered });
     }
     const importLines = [];
+    const extraValueItems = [];
     const extraTypeItems = [];
     const pendingTypeOnlyVals = [];
+    const pendingStringVals = [];
     const emitted = new Set();
     for (const { sb, discovered } of starMaps) {
       for (const k of discovered.allNames) {
@@ -3315,32 +3313,60 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (nameOriginByKey.get(k) === null) continue;
         emitted.add(k);
         const isTypeOnlyExp = !!(discovered.typeOnlyExports && discovered.typeOnlyExports.has(k));
+        const isStringName = renderModuleName(k) !== k;
+        if (isStringName) {
+          if (isTypeOnlyExp) pendingTypeOnlyVals.push({ sb, k });
+          else pendingStringVals.push({ sb, k });
+          continue;
+        }
         if (!sb.isType && !isTypeOnlyExp) {
           importLines.push(`    export import ${k} = ${sb.globalLocal}.${k};`);
         } else {
-          // Type-only star (`resolution-mode`) or `export type { k }` member: preserve exact nominal type identity via `export type { _k_t as k }`
-          // and value binding (when not type-only) via `export const k: typeof _star.k;`
+          // Type-only star (`resolution-mode`) or `export type { k }` member: preserve exact nominal type identity
+          // and value binding (when not type-only) without aborting the plan for sibling private-brand types.
           const info = discovered.get(k);
-          if (info && extStarTypes && extStarTypes.has(k)) {
+          const isMergedValueType = !isTypeOnlyExp && info && (info.declKind === 'class' || info.declKind === 'enum');
+          if (isMergedValueType && extStarTypes && extStarTypes.has(k)) {
             const tRec = extStarTypes.get(k);
-            const tSpec = k === tRec.globalName ? k : `${tRec.globalName} as ${renderModuleName(k)}`;
-            extraTypeItems.push(tSpec);
-          } else if (isTypeOnlyExp && renderModuleName(k) === k && !RESERVED_WORDS.has(k)) {
-            pendingTypeOnlyVals.push({ sb, k });
-          }
-          const isPureType = isTypeOnlyExp || (info && (info.declKind === 'type' || info.declKind === 'interface'));
-          if (!isPureType) {
+            let tpDecl = '';
+            let tpArgs = '';
+            if (info.tp) {
+              const safeTp = resolveSafeExternalTp(info.tp, info, sb.spec, discovered, sb.attrs);
+              if (!safeTp.ok) return null;
+              if (safeTp.tp) {
+                tpDecl = safeTp.tp.decl;
+                tpArgs = safeTp.tp.args;
+              }
+            }
+            importLines.push(`    export type ${k}${tpDecl} = ${tRec.globalName}${tpArgs};`);
             importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
+          } else {
+            if (info && extStarTypes && extStarTypes.has(k)) {
+              const tRec = extStarTypes.get(k);
+              const tSpec = k === tRec.globalName ? k : `${tRec.globalName} as ${renderModuleName(k)}`;
+              extraTypeItems.push(tSpec);
+            } else if (isTypeOnlyExp && !RESERVED_WORDS.has(k)) {
+              pendingTypeOnlyVals.push({ sb, k });
+            }
+            const isPureType = isTypeOnlyExp || (info && (info.declKind === 'type' || info.declKind === 'interface' || info.kind === 'namespace'));
+            if (!isPureType) {
+              importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
+            }
           }
         }
       }
     }
-    if (!ns.typeOnly && importLines.length === 0 && !Array.from(subExports.values()).some(r => !r.typeOnly)) {
+    const hasRuntimeMember = importLines.length > 0 || pendingStringVals.length > 0 || Array.from(subExports.values()).some(r => !r.typeOnly);
+    if (!ns.typeOnly && !hasRuntimeMember && pendingTypeOnlyVals.length === 0) {
       return null;
+    }
+    for (const { sb, k } of pendingStringVals) {
+      const vRec = ensureExtBinding(sb.spec, 'named', k, `_${namespaceLocalName(k)}_v`, false, sb.attrs);
+      extraValueItems.push(`${vRec.globalLocal} as ${renderModuleName(k)}`);
     }
     for (const { sb, k } of pendingTypeOnlyVals) {
       const tRec = ensureExtBinding(sb.spec, 'named', k, `_${namespaceLocalName(k)}_t`, true, sb.attrs);
-      const tSpec = k === tRec.globalLocal ? k : `${tRec.globalLocal} as ${renderModuleName(k)}`;
+      const tSpec = k === tRec.globalLocal && renderModuleName(k) === k ? k : `${tRec.globalLocal} as ${renderModuleName(k)}`;
       extraTypeItems.push(tSpec);
     }
     if (extStarTypes) {
@@ -3352,7 +3378,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         extraTypeItems.push(tSpec);
       }
     }
-    return { importLines, extraTypeItems };
+    return { importLines, extraValueItems, extraTypeItems, hasTypeOnlyVal: pendingTypeOnlyVals.length > 0 };
   };
 
   const exportImportStarPlanByNs = new Map();
@@ -3641,6 +3667,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const hasExportImportValue = exportImportPlan && (
         ns.typeOnly ||
         exportImportPlan.importLines.length > 0 ||
+        (exportImportPlan.extraValueItems && exportImportPlan.extraValueItems.length > 0) ||
+        exportImportPlan.hasTypeOnlyVal ||
         Array.from(subExports.values()).some(r => !r.typeOnly)
       );
       if (hasExportImportValue) {
@@ -3651,9 +3679,13 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
           if (rec.typeOnly) typeItems.push(spec);
           else valueItems.push(spec);
         }
+        if (exportImportPlan.extraValueItems) {
+          for (const vSpec of exportImportPlan.extraValueItems) valueItems.push(vSpec);
+        }
         for (const tSpec of exportImportPlan.extraTypeItems) typeItems.push(tSpec);
         const bodyLines = [];
         if (valueItems.length > 0) bodyLines.push(`    export { ${valueItems.join(', ')} };`);
+        else if (exportImportPlan.importLines.length === 0 && !ns.typeOnly) bodyLines.push('    export {};');
         if (typeItems.length > 0) bodyLines.push(`    export type { ${typeItems.join(', ')} };`);
         for (const line of exportImportPlan.importLines) bodyLines.push(line);
         const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;

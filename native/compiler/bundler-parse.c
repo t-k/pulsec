@@ -26,6 +26,7 @@ void bnd_mod_free(bnd_mod_t *m) {
     free(m->reqs[i].ns_alias);
     free(m->reqs[i].resolved_path);
     free(m->reqs[i].ext_reexp_holder);
+    free(m->reqs[i].ext_ns_canon_spec);
   }
   free(m->reqs);
   for (uint32_t i = 0; i < m->import_count; i++) {

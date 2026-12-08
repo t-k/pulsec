@@ -181,6 +181,7 @@ typedef struct {
   bool ext_star_ns;        /* external `export *` whose namespace `__ext_star_m<mod>_<req>` is needed at runtime */
   bool ext_is_esm;         /* true when external specifier resolves to an ES module (needs TDZ `let` in CJS output) */
   char *ext_reexp_holder;  /* unique holder name for CJS output external named re-export (avoids inner shadowing) */
+  char *ext_ns_canon_spec; /* canonical external specifier key for shared `__esmNS.l`/`__esmNS.x` identity across subpath aliases */
 } bnd_req_t;
 
 typedef struct {

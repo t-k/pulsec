@@ -2105,6 +2105,72 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           `${api} R4 mixed export type value + const\n${out.code}`,
         );
       }
+
+      // f29ad65 follow-up (D1): external module with ONLY `declare const X: 1; export type { X };` preserves `typeof ns.X`, `Object.keys(ns)`, and rejects `ns._ns_inst`
+      {
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-d1-only/package.json': '{"name":"ext-d1-only","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-d1-only/index.d.ts': 'declare const X: 1;\nexport type { X };\n',
+            '/v/dep.d.ts': 'export * from "ext-d1-only";\n',
+            '/v/index.d.ts': 'export * as ns from "./dep.js";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} D1 type-only value star`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export type Q = typeof ns.X; export const q: Q = 1; export const ks = Object.keys(ns);\n',
+          'ambient.d.ts': 'declare module "ext-d1-only" { const X: 1; export type { X }; }\n',
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} D1 type-only value star\n${out.code}`,
+        );
+      }
+
+      // f29ad65 follow-up (F9): `.d.cts` barrel with coexisting class / enum / namespace and `.d.ts` barrel with string export name preserve private brand `Box`
+      for (const [label, barrelName, barrelEntry, extraDecl] of [
+        ['cts+class', '/v/barrel.d.cts', './barrel.cjs', 'export declare class ExtraCls { id: number; constructor(id: number); }\n'],
+        ['cts+enum', '/v/barrel.d.cts', './barrel.cjs', 'export declare enum ExtraEnum { A = 1, B = 2 }\n'],
+        ['cts+ns', '/v/barrel.d.cts', './barrel.cjs', 'export declare namespace ExtraNs { export interface Item { ok: true } }\n'],
+        ['dts+string-exp', '/v/barrel.d.ts', './barrel.js', 'declare const _str: string;\nexport { _str as "str-key" };\n'],
+      ]) {
+        const extDts = [
+          'declare class Hidden { private __brand: 1; id: number; }',
+          'export type Box<T extends Hidden = Hidden> = { value: T };',
+          'export declare function make(): Box;',
+          'export declare function take(b: Box): void;',
+          extraDecl,
+        ].join('\n');
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-f9-sib/package.json': '{"name":"ext-f9-sib","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-f9-sib/index.d.ts': extDts,
+            [barrelName]: 'export * from "ext-f9-sib";\n',
+            '/v/index.d.ts': `export * as ns from "${barrelEntry}";\n`,
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} F9 sibling ${label}`);
+        const ambientBody = extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '');
+        const okDiags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; const b: ns.Box = ns.make(); ns.take(b);\n',
+          'ambient.d.ts': `declare module "ext-f9-sib" {\n${ambientBody}\n}\n`,
+        });
+        assert.deepEqual(
+          okDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} F9 sibling ${label} ok\n${out.code}`,
+        );
+        const badDiags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export type Bad = ns.Box<{ id: number }>;\n',
+          'ambient.d.ts': `declare module "ext-f9-sib" {\n${ambientBody}\n}\n`,
+        });
+        assert.ok(badDiags.some(d => d.code === 2344), `${api} F9 sibling ${label} must reject unbranded with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${out.code}`);
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

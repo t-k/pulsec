@@ -364,4 +364,39 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(semiBind.used, true);
   assert.equal(semiBind.references.length, 1);
   assert.equal(r4ReviewGraph.getModuleSymbolUsage('src/param-cls.ts').bindings.find(b => b.local === 'Dep').used, false);
+
+  // f29ad65 follow-up (F8): semicolonless type aliases (`{}`, `[]`, `[dep]`), semicolonless `declare function`,
+  // generic class field, object-type constraint/return/interface, class/object generic methods, default-param function expression
+  const f8Graph = buildDependencyGraph({
+    entry: 'src/t-obj.ts',
+    entries: [
+      'src/t-obj.ts', 'src/t-arr.ts', 'src/t-tup.ts', 'src/decl-fn.ts',
+      'src/cls-field.ts', 'src/obj-constr.ts', 'src/obj-ret.ts', 'src/cls-meth.ts',
+      'src/obj-meth.ts', 'src/iface-constr.ts', 'src/def-fn-expr.ts',
+    ],
+    files: {
+      'src/dep.ts': 'export type dep = number;\nexport const depVal = 1;\n',
+      'src/t-obj.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  type A<dep> = { value: dep }\n  let y: dep | undefined;\n  return [0, y];\n}\n',
+      'src/t-arr.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  type A<dep> = dep[]\n  let y: dep | undefined;\n  return [0, y];\n}\n',
+      'src/t-tup.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  type A<dep> = [dep]\n  let y: dep | undefined;\n  return [0, y];\n}\n',
+      'src/decl-fn.ts': 'import type { dep } from "./dep";\ndeclare function f<dep>(): dep\nexport const y: dep | null = null;\n',
+      'src/cls-field.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  class C<dep> { value!: dep }\n  return C;\n}\n',
+      'src/obj-constr.ts': 'import type { dep } from "./dep";\nexport function f<dep extends { a: number }>(x: dep): dep { return x; }\n',
+      'src/obj-ret.ts': 'import type { dep } from "./dep";\nexport function f<dep>(x: dep): { v: dep } { const y: dep = x; return { v: y }; }\n',
+      'src/cls-meth.ts': 'import type { dep } from "./dep";\nexport class C { m<dep>(x: dep): dep { const y: dep = x; return y; } }\n',
+      'src/obj-meth.ts': 'import type { dep } from "./dep";\nexport const o = { m<dep>(x: dep): dep { const y: dep = x; return y; } };\n',
+      'src/iface-constr.ts': 'import type { dep } from "./dep";\nexport interface I<dep extends { a: number }> { v: dep }\n',
+      'src/def-fn-expr.ts': 'import { depVal as a } from "./dep";\nexport function f(a = function(b: number) { return b; }, c = a) { return [a, c]; }\n',
+    },
+  });
+  for (const usedFile of ['src/t-obj.ts', 'src/t-arr.ts', 'src/t-tup.ts', 'src/decl-fn.ts']) {
+    const b = f8Graph.getModuleSymbolUsage(usedFile).bindings.find(x => x.local === 'dep');
+    assert.equal(b.used, true, `${usedFile} must keep dep used`);
+    assert.equal(b.references.length, 1, `${usedFile} must have 1 ref`);
+  }
+  for (const shadowedFile of ['src/cls-field.ts', 'src/obj-constr.ts', 'src/obj-ret.ts', 'src/cls-meth.ts', 'src/obj-meth.ts', 'src/iface-constr.ts']) {
+    const b = f8Graph.getModuleSymbolUsage(shadowedFile).bindings.find(x => x.local === 'dep');
+    assert.equal(b.used, false, `${shadowedFile} must shadow dep`);
+  }
+  assert.equal(f8Graph.getModuleSymbolUsage('src/def-fn-expr.ts').bindings.find(x => x.local === 'a').used, false, 'def-fn-expr must shadow outer param a');
 });

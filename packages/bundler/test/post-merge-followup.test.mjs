@@ -965,7 +965,7 @@ test('Round 2 review fixes: statement label after case/ternary-case and external
       `,
       'reexp.mjs': 'export * as nsRef from "fake-tag-cjs";\n',
     }, { format: 'cjs', splitting: false, minify }, { external: ['fake-tag-cjs'] });
-    assert.deepEqual(value, [1, 1, 2, 'Module', true, true, 2], `minify=${minify}`);
+    assert.deepEqual(value, [1, 1, 2, 'Module', true, true, 1], `minify=${minify}`);
 
     // Throwing `process.getBuiltinModule` fallback safety for both tagged CJS and genuine external ESM (no default, live mutable named, shared MNO identity)
     const origGetBuiltin = process.getBuiltinModule;
@@ -1573,6 +1573,76 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import "pkg-r4-side";\nimport "./peer.mjs";\nimport * as ns from "pkg-r4-side";\nexport function get() { return ns; }\nexport function run() { const p = globalThis.__r4Side; delete globalThis.__r4Side; return [p === ns, ns.v]; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r4-side'] });
       assert.deepEqual(vSideNs, [true, 42], `R4 side-effect import before cyclic ns import minify=${minify}`);
+    }
+
+    // f29ad65 follow-up:
+    // 1) F1 regression: two external subpath aliases resolving to the same CJS file share namespace identity (`a === b`)
+    for (const minify of [false, true]) {
+      const { value: vAliasId } = await runBundled({
+        'node_modules/pkg-f1-alias/package.json': '{"name":"pkg-f1-alias","type":"commonjs","exports":{".":"./i.cjs","./alias":"./i.cjs"}}\n',
+        'node_modules/pkg-f1-alias/i.cjs': 'exports.n = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__f1Obs = get;\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as a from "pkg-f1-alias";\nimport * as b from "pkg-f1-alias/alias";\nexport function get() { return a; }\nexport function run() { delete globalThis.__f1Obs; return [a === b, a.n, b.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f1-alias', 'pkg-f1-alias/alias'] });
+      assert.deepEqual(vAliasId, [true, 1, 1], `F1 external subpath alias namespace identity minify=${minify}`);
+    }
+
+    // 2) F1 remaining: static external CJS cyclic reflection (`isExtensible`, `configurable`, `Object.seal`)
+    {
+      const { value: vExtRefl } = await runBundled({
+        'node_modules/pkg-f1-refl/package.json': '{"name":"pkg-f1-refl","main":"./i.cjs"}\n',
+        'node_modules/pkg-f1-refl/i.cjs': 'exports.n = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; const x = get(); let sealOk = false; try { Object.seal(x); sealOk = true; } catch (_) {} globalThis.__f1Refl = [Object.isExtensible(x), Object.getOwnPropertyDescriptor(x, "n")?.configurable, sealOk];\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-f1-refl";\nexport function get() { return ns; }\nexport function run() { const pre = globalThis.__f1Refl; delete globalThis.__f1Refl; return [...pre, Object.isExtensible(ns), Object.getOwnPropertyDescriptor(ns, "n")?.configurable, ns.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-f1-refl'] });
+      assert.deepEqual(vExtRefl, [false, false, true, false, false, 1], 'F1 static external CJS cyclic reflection matches Node');
+    }
+
+    // 3) F4 remaining: `exports.read = () => 1; exports.n = 1;` and unexecuted `if` inside function stay static-only CJS
+    for (const cjsBody of [
+      'exports.read = () => 1;\nexports.n = 1;\n',
+      'exports.read = function(x) { if (x) return 2; return 1; };\nexports.n = 1;\n',
+    ]) {
+      const { value: vStatOrd } = await runBundled({
+        'x.cjs': cjsBody,
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__f4PreExt = Object.isExtensible(get());\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./x.cjs";\nexport function get() { return ns; }\nexport function run() { const pre = globalThis.__f4PreExt; delete globalThis.__f4PreExt; return [pre, Object.isExtensible(ns), ns.n, ns.read()]; }\n',
+      }, { format: 'esm', splitting: false, minify: false });
+      assert.deepEqual(vStatOrd, [false, false, 1, 1], `F4 static CJS order invariance: ${cjsBody.trim()}`);
+    }
+
+    // 4) F4 remaining: dynamic split `await import('./x.cjs')` exposes named exports & `export * as ns` barrel snapshots before post-load mutation
+    for (const minify of [false, true]) {
+      const { value: vDynDirect } = await runBundled({
+        'x.cjs': 'exports.n = 1;\n',
+        'entry.mjs': 'export async function run() { const m = await import("./x.cjs"); return [m.n, m.default.n]; }\n',
+      }, { format: 'esm', splitting: true, minify });
+      assert.deepEqual(vDynDirect, [1, 1], `F4 dynamic split direct CJS import exposes named export minify=${minify}`);
+
+      const { value: vDynBarrel } = await runBundled({
+        'x.cjs': 'exports.n = 1; globalThis.__f4Mut = () => { exports.n = 2; };\n',
+        'barrel.mjs': 'export * as ns from "./x.cjs";\n',
+        'entry.mjs': 'export async function run() { const b = await import("./barrel.mjs"); globalThis.__f4Mut(); delete globalThis.__f4Mut; return [b.ns.n, b.ns.default.n]; }\n',
+      }, { format: 'esm', splitting: true, minify });
+      assert.deepEqual(vDynBarrel, [1, 2], `F4 dynamic split barrel export * as ns snapshots before mutation minify=${minify}`);
+    }
+
+    // 5) F5 remaining: early snapshot across separate imports + external CJS namespace data property snapshot
+    for (const minify of [false, true]) {
+      const { value: vMultiSnap } = await runBundled({
+        'node_modules/pkg-f5-ms/package.json': '{"name":"pkg-f5-ms","main":"./i.cjs"}\n',
+        'node_modules/pkg-f5-ms/i.cjs': 'exports.v = 1; exports.bump = () => { exports.v = 3; };\n',
+        'peer.mjs': 'import { bump } from "pkg-f5-ms"; bump();\n',
+        'entry.mjs': 'import { bump } from "pkg-f5-ms";\nimport "./peer.mjs";\nimport { v } from "pkg-f5-ms";\nexport function run() { return [v, typeof bump]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-ms'] });
+      assert.deepEqual(vMultiSnap, [1, 'function'], `F5 multi-import eager snapshot minify=${minify}`);
+
+      const { value: vNsSnap } = await runBundled({
+        'node_modules/pkg-f5-ns/package.json': '{"name":"pkg-f5-ns","main":"./i.cjs"}\n',
+        'node_modules/pkg-f5-ns/i.cjs': 'exports.n = 1; exports.bump = () => { exports.n = 3; };\n',
+        'entry.mjs': 'import * as ns from "pkg-f5-ns";\nexport function run() { ns.bump(); return [ns.n, ns.default.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-ns'] });
+      assert.deepEqual(vNsSnap, [1, 3], `F5 external CJS namespace data property snapshot minify=${minify}`);
     }
   }
 });
