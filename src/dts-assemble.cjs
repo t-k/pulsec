@@ -3304,6 +3304,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const importLines = [];
     const extraValueItems = [];
     const extraTypeItems = [];
+    const mergedNsList = [];
     const pendingTypeOnlyVals = [];
     const pendingStringVals = [];
     const emitted = new Set();
@@ -3340,6 +3341,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
             }
             importLines.push(`    export type ${k}${tpDecl} = ${tRec.globalName}${tpArgs};`);
             importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
+            if (info.nsMembers && info.nsMembers.size > 0) {
+              mergedNsList.push({ k, nsMembers: info.nsMembers, globalName: tRec.globalName, spec: sb.spec, discovered, attrs: sb.attrs });
+            }
           } else {
             if (info && extStarTypes && extStarTypes.has(k)) {
               const tRec = extStarTypes.get(k);
@@ -3378,7 +3382,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         extraTypeItems.push(tSpec);
       }
     }
-    return { importLines, extraValueItems, extraTypeItems, hasTypeOnlyVal: pendingTypeOnlyVals.length > 0 };
+    return { importLines, extraValueItems, extraTypeItems, mergedNsList, hasTypeOnlyVal: pendingTypeOnlyVals.length > 0 };
   };
 
   const exportImportStarPlanByNs = new Map();
@@ -3688,6 +3692,15 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         else if (exportImportPlan.importLines.length === 0 && !ns.typeOnly) bodyLines.push('    export {};');
         if (typeItems.length > 0) bodyLines.push(`    export type { ${typeItems.join(', ')} };`);
         for (const line of exportImportPlan.importLines) bodyLines.push(line);
+        if (exportImportPlan.mergedNsList) {
+          for (const mn of exportImportPlan.mergedNsList) {
+            const subLines = [];
+            emitExternalNsTypeTree(mn.nsMembers, mn.globalName, mn.spec, mn.discovered, mn.attrs, subLines, '        ');
+            if (subLines.length > 0) {
+              bodyLines.push(`    export namespace ${mn.k} {\n${subLines.join('\n')}\n    }`);
+            }
+          }
+        }
         const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;
         if (inlineExport) {
           chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);

@@ -4384,7 +4384,8 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
             (len == 5U && memcmp(js + s, "Proxy", 5U) == 0) ||
             (len == 4U && memcmp(js + s, "eval", 4U) == 0) ||
             (len == 4U && memcmp(js + s, "with", 4U) == 0) ||
-            (len == 6U && memcmp(js + s, "delete", 6U) == 0)) {
+            (len == 6U && memcmp(js + s, "delete", 6U) == 0) ||
+            (len == 9U && memcmp(js + s, "arguments", 9U) == 0)) {
           return false;
         }
         if (brace_depth == 0U &&
@@ -4868,6 +4869,73 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
       if (!first_prop) buf_cstr(buf, ", ");
       bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
       first_prop = false;
+    }
+    /* Also snapshot named imports/re-exports of the same external module from sibling requests/modules
+     * so an early `import { bump } from "pkg"` snapshots `v` before side effects, without touching unimported getters. */
+    if (g && rq->specifier) {
+      const char *my_key = rq->ext_ns_canon_spec ? rq->ext_ns_canon_spec : rq->specifier;
+      const char *emitted_extra[64];
+      uint32_t emitted_extra_cnt = 0U;
+      for (uint32_t om = 0; om < g->mod_count; om++) {
+        const bnd_mod_t *omm = &g->mods[om];
+        if (!omm->any_live) continue;
+        for (uint32_t or2 = 0; or2 < omm->req_count; or2++) {
+          if (om == mid && or2 == r) continue;
+          const bnd_req_t *orq = &omm->reqs[or2];
+          if (!orq->is_external || !orq->specifier) continue;
+          const char *okey = orq->ext_ns_canon_spec ? orq->ext_ns_canon_spec : orq->specifier;
+          if (strcmp(okey, my_key) != 0) continue;
+          for (uint32_t ii = 0; ii < omm->import_count; ii++) {
+            const bnd_import_binding_t *ib = &omm->imports[ii];
+            if (ib->req_idx != or2 || !ib->local_name || ib->is_namespace || ib->is_default || !ib->imported_name) continue;
+            if (!cjs_ext_imp_binding_used(omm, om, or2, ii, entry_mod)) continue;
+            const char *ip = ib->imported_name;
+            if (strcmp(ip, "default") == 0) continue;
+            bool dup = false;
+            for (uint32_t pi = 0; !dup && pi < m->import_count; pi++) {
+              const bnd_import_binding_t *pib = &m->imports[pi];
+              if (pib->req_idx != r || !pib->local_name || pib->is_namespace || pib->is_default || !pib->imported_name) continue;
+              if (strcmp(pib->imported_name, ip) == 0) dup = true;
+            }
+            for (uint32_t pe = 0; !dup && pe < m->export_count; pe++) {
+              const bnd_export_t *pex = &m->exports[pe];
+              if (pex->reexport_req == (int32_t)r && pex->reexport_imported && strcmp(pex->reexport_imported, ip) == 0) dup = true;
+            }
+            for (uint32_t ei = 0; !dup && ei < emitted_extra_cnt; ei++) {
+              if (strcmp(emitted_extra[ei], ip) == 0) dup = true;
+            }
+            if (dup) continue;
+            if (emitted_extra_cnt < 64U) emitted_extra[emitted_extra_cnt++] = ip;
+            if (!first_prop) buf_cstr(buf, ", ");
+            bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
+            first_prop = false;
+          }
+          for (uint32_t oe = 0; oe < omm->export_count; oe++) {
+            const bnd_export_t *ex = &omm->exports[oe];
+            if (ex->reexport_req != (int32_t)or2 || ex->decl_idx < 0 || ex->is_ns_reexport || !ex->reexport_imported) continue;
+            const char *ip = ex->reexport_imported;
+            if (strcmp(ip, "default") == 0) continue;
+            bool dup = false;
+            for (uint32_t pi = 0; !dup && pi < m->import_count; pi++) {
+              const bnd_import_binding_t *pib = &m->imports[pi];
+              if (pib->req_idx != r || !pib->local_name || pib->is_namespace || pib->is_default || !pib->imported_name) continue;
+              if (strcmp(pib->imported_name, ip) == 0) dup = true;
+            }
+            for (uint32_t pe = 0; !dup && pe < m->export_count; pe++) {
+              const bnd_export_t *pex = &m->exports[pe];
+              if (pex->reexport_req == (int32_t)r && pex->reexport_imported && strcmp(pex->reexport_imported, ip) == 0) dup = true;
+            }
+            for (uint32_t ei = 0; !dup && ei < emitted_extra_cnt; ei++) {
+              if (strcmp(emitted_extra[ei], ip) == 0) dup = true;
+            }
+            if (dup) continue;
+            if (emitted_extra_cnt < 64U) emitted_extra[emitted_extra_cnt++] = ip;
+            if (!first_prop) buf_cstr(buf, ", ");
+            bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
+            first_prop = false;
+          }
+        }
+      }
     }
     buf_cstr(buf, "])");
   }
@@ -12173,10 +12241,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
   /* Precompute canonical external namespace keys for CJS output so subpath aliases resolving to the same
    * file (e.g. `pkg-a` and `pkg-a/alias` -> `i.cjs`) share one `__esmNS.l`/`__esmNS.x` identity without leaking paths. */
   if (opts->format == TMT_BND_FMT_CJS) {
-    char **canon_paths = NULL;
-    char **canon_specs = NULL;
+    typedef struct { char *path; char *spec; } bnd_ext_canon_t;
+    bnd_ext_canon_t *canon = NULL;
     uint32_t canon_cnt = 0U, canon_cap = 0U;
-    for (uint32_t mid = 0; mid < g.mod_count; mid++) {
+    bool canon_oom = false;
+    for (uint32_t mid = 0; mid < g.mod_count && !canon_oom; mid++) {
       bnd_mod_t *mm = &g.mods[mid];
       if (!mm->any_live) continue;
       for (uint32_t ri = 0; ri < mm->req_count; ri++) {
@@ -12187,7 +12256,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         if (!rp) continue;
         const char *found = NULL;
         for (uint32_t ci2 = 0; ci2 < canon_cnt; ci2++) {
-          if (strcmp(canon_paths[ci2], rp) == 0) { found = canon_specs[ci2]; break; }
+          if (strcmp(canon[ci2].path, rp) == 0) { found = canon[ci2].spec; break; }
         }
         if (found) {
           rq->ext_ns_canon_spec = strdup(found);
@@ -12195,23 +12264,22 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         } else {
           if (canon_cnt == canon_cap) {
             uint32_t ncap = canon_cap ? canon_cap * 2U : 16U;
-            char **np = (char **)realloc(canon_paths, (size_t)ncap * sizeof(char *));
-            char **ns = (char **)realloc(canon_specs, (size_t)ncap * sizeof(char *));
-            if (!np || !ns) { free(rp); break; }
-            canon_paths = np;
-            canon_specs = ns;
+            bnd_ext_canon_t *nc = (bnd_ext_canon_t *)realloc(canon, (size_t)ncap * sizeof(bnd_ext_canon_t));
+            if (!nc) { free(rp); canon_oom = true; break; }
+            canon = nc;
             canon_cap = ncap;
           }
-          canon_paths[canon_cnt] = rp;
-          canon_specs[canon_cnt] = strdup(rq->specifier);
+          char *sp_copy = strdup(rq->specifier);
+          if (!sp_copy) { free(rp); canon_oom = true; break; }
+          canon[canon_cnt].path = rp;
+          canon[canon_cnt].spec = sp_copy;
           rq->ext_ns_canon_spec = strdup(rq->specifier);
           canon_cnt++;
         }
       }
     }
-    for (uint32_t ci2 = 0; ci2 < canon_cnt; ci2++) { free(canon_paths[ci2]); free(canon_specs[ci2]); }
-    free(canon_paths);
-    free(canon_specs);
+    for (uint32_t ci2 = 0; ci2 < canon_cnt; ci2++) { free(canon[ci2].path); free(canon[ci2].spec); }
+    free(canon);
   }
   run_parallel_range(0, g.mod_count, conc, emit_module_worker, &ectx);
   free(chunk_names);
@@ -13346,7 +13414,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " try { if (_u && _u.types && typeof _u.types.isModuleNamespaceObject === \"function\") isM = _u.types.isModuleNamespaceObject(m);"
                " else if (typeof m === \"object\") { var td = _g(m, Symbol.toStringTag); isM = !!(Object.getPrototypeOf(m) === null && !Object.isExtensible(m) && td && td.value === \"Module\" && !td.writable && !td.enumerable && !td.configurable); } } catch (_) { isM = 0; }"
                " if (isM) return m;"
-               " var _c = _wm ? _wm.get(m) : 0; if (_wm && !_c) { _c = Object.create(null); _wm.set(m, _c); for (var _ak of Object.keys(m)) { var _av; try { _av = m[_ak]; } catch (_) { _av = void 0; } _c[_ak] = _av; } }"
+               " var _c = _wm ? _wm.get(m) : 0; if (_wm && !_c) { _c = Object.create(null); _wm.set(m, _c); }"
                " var o = { __proto__: null }, dSet = 0, dVal;"
                " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"

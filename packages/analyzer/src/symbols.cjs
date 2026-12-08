@@ -686,11 +686,13 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         }
         const topNl = scopeStack[scopeStack.length - 1];
         if (topNl && topNl.isClassBody && braceDepth === topNl.braceDepth && parenDepth === topNl.parenDepth && bracketDepth === topNl.bracketDepth) {
-          inClassFieldInit = false;
-          if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && prevNonWs !== ':') {
-            const nextNt = skipTrivia(code, i + 1, len);
-            const nextNtCh = nextNt < len ? code[nextNt] : '';
-            if (nextNtCh !== '|' && nextNtCh !== '&') inVarTypeAnnot = false;
+          const nextNt = skipTrivia(code, i + 1, len);
+          const nextNtCh = nextNt < len ? code[nextNt] : '';
+          if (nextNtCh !== ':' && nextNtCh !== '?' && nextNtCh !== '&' && nextNtCh !== '|' && nextNtCh !== '.') {
+            inClassFieldInit = false;
+            if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && prevNonWs !== ':') {
+              inVarTypeAnnot = false;
+            }
           }
         }
         maybePopAsiScope(i + 1);
@@ -1467,7 +1469,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
             const afterP = skipTrivia(code, closeP, len);
             const afterPCh = afterP < len ? code[afterP] : '';
             const topM = scopeStack[scopeStack.length - 1];
-            if (afterPCh === '{' || (afterPCh === ':' && (prevWasStmtStartIdent || (topM && (topM.isClassBody || topM.isExprBrace))))) {
+            if (topM && (topM.isClassBody || topM.isExprBrace) &&
+                braceDepth === topM.braceDepth && parenDepth === topM.parenDepth && bracketDepth === topM.bracketDepth &&
+                (afterPCh === '{' || afterPCh === ':')) {
               isMethodTp = true;
             }
           }

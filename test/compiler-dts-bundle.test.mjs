@@ -2128,6 +2128,11 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           [],
           `${api} D1 type-only value star\n${out.code}`,
         );
+        const d1Bad = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export const bad = ns._ns_inst;\n',
+          'ambient.d.ts': 'declare module "ext-d1-only" { const X: 1; export type { X }; }\n',
+        });
+        assert.ok(d1Bad.some(d => d.code === 2339), `${api} D1 must reject ns._ns_inst with TS2339\n${out.code}`);
       }
 
       // f29ad65 follow-up (F9): `.d.cts` barrel with coexisting class / enum / namespace and `.d.ts` barrel with string export name preserve private brand `Box`
@@ -2170,6 +2175,31 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           'ambient.d.ts': `declare module "ext-f9-sib" {\n${ambientBody}\n}\n`,
         });
         assert.ok(badDiags.some(d => d.code === 2344), `${api} F9 sibling ${label} must reject unbranded with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${out.code}`);
+      }
+
+      // R1 review: `.d.cts` barrel with merged `class N` + `namespace N { export interface Item }` preserves both `new ns.N()` and `ns.N.Item`
+      {
+        const extDts = 'export declare class N { id: number; constructor(); }\nexport declare namespace N { export interface Item { ok: true } }\n';
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-r1-merge/package.json': '{"name":"ext-r1-merge","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-r1-merge/index.d.ts': extDts,
+            '/v/barrel.d.cts': 'export * from "ext-r1-merge";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} R1 cts merged class+namespace`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; const n: ns.N = new ns.N(); const it: ns.N.Item = { ok: true }; export { n, it };\n',
+          'ambient.d.ts': `declare module "ext-r1-merge" {\n${extDts.replace(/^export declare /gm, 'export ')}}\n`,
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} R1 cts merged class+namespace\n${out.code}`,
+        );
       }
     }
 

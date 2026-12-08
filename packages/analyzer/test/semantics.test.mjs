@@ -399,4 +399,23 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
     assert.equal(b.used, false, `${shadowedFile} must shadow dep`);
   }
   assert.equal(f8Graph.getModuleSymbolUsage('src/def-fn-expr.ts').bindings.find(x => x.local === 'a').used, false, 'def-fn-expr must shadow outer param a');
+
+  // R1 review: generic call followed by standalone block keeps value ref; multiline ternary in class field init keeps value ref
+  const r1Graph = buildDependencyGraph({
+    entry: 'src/call-blk.ts',
+    entries: ['src/call-blk.ts', 'src/cls-tern.ts'],
+    files: {
+      'src/dep.ts': 'export const dep = 1;\n',
+      'src/call-blk.ts': 'import { dep } from "./dep";\nexport function run(fn: any, use: any) {\n  fn<number>(dep)\n  { use(); }\n}\n',
+      'src/cls-tern.ts': 'import { dep } from "./dep";\nexport class C {\n  field = true ? 1\n    : dep;\n}\n',
+    },
+  });
+  const cb = r1Graph.getModuleSymbolUsage('src/call-blk.ts').bindings.find(x => x.local === 'dep');
+  assert.equal(cb.used, true);
+  assert.equal(cb.references.length, 1);
+  assert.equal(cb.references[0].kind, 'value');
+  const ct = r1Graph.getModuleSymbolUsage('src/cls-tern.ts').bindings.find(x => x.local === 'dep');
+  assert.equal(ct.used, true);
+  assert.equal(ct.references.length, 1);
+  assert.equal(ct.references[0].kind, 'value');
 });

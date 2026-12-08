@@ -1643,6 +1643,22 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import * as ns from "pkg-f5-ns";\nexport function run() { ns.bump(); return [ns.n, ns.default.n]; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-ns'] });
       assert.deepEqual(vNsSnap, [1, 3], `F5 external CJS namespace data property snapshot minify=${minify}`);
+
+      // R1 review: unimported enumerable getter on external CJS is NOT invoked; `arguments[0]` in external CJS stays dynamic
+      const { value: vUnusedGetter } = await runBundled({
+        'node_modules/pkg-r1-ug/package.json': '{"name":"pkg-r1-ug","main":"./i.cjs"}\n',
+        'node_modules/pkg-r1-ug/i.cjs': 'globalThis.__ugCalls = 0; exports.n = 1; Object.defineProperty(exports, "unused", { enumerable: true, get() { globalThis.__ugCalls++; return 9; } });\n',
+        'entry.mjs': 'import { n } from "pkg-r1-ug";\nexport function run() { const c = globalThis.__ugCalls; delete globalThis.__ugCalls; return [n, c]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r1-ug'] });
+      assert.deepEqual(vUnusedGetter, [1, 0], `R1 unimported getter not invoked minify=${minify}`);
+
+      const { value: vArgCjs } = await runBundled({
+        'node_modules/pkg-r1-arg/package.json': '{"name":"pkg-r1-arg","main":"./i.cjs"}\n',
+        'node_modules/pkg-r1-arg/i.cjs': 'exports.n = 1; arguments[0].extra = 2;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r1Arg = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r1-arg";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r1Arg; return [ns.extra, "extra" in ns, Object.hasOwn(ns, "extra"), Object.keys(ns).includes("extra")]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r1-arg'] });
+      assert.deepEqual(vArgCjs, [2, true, true, true], `R1 arguments[0] external CJS stays dynamic minify=${minify}`);
     }
   }
 });
