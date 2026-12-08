@@ -4406,7 +4406,7 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           cond_seen = true;
         }
         if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
-          if (brace_depth > 0U || paren_depth > 0U || cond_seen || in_concise_arrow) return false;
+          if (brace_depth > 0U || cond_seen || in_concise_arrow) return false;
           size_t p = i;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
           if (p >= jl || js[p] != '.') return false;
@@ -4416,7 +4416,25 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           while (p < jl && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
                             (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
-          if (p >= jl || js[p] != '=' || (p + 1U < jl && js[p + 1U] == '=')) return false;
+          if (p < jl) {
+            uint8_t ac = js[p];
+            if (ac == '=') {
+              /* Plain assignment `exports.n = ...` is static; `==` / `===` is a harmless read. */
+            } else if ((ac == '+' && p + 1U < jl && (js[p + 1U] == '+' || js[p + 1U] == '=')) ||
+                       (ac == '-' && p + 1U < jl && (js[p + 1U] == '-' || js[p + 1U] == '=')) ||
+                       ((ac == '*' || ac == '/' || ac == '%' || ac == '^' || ac == '&' || ac == '|') && p + 1U < jl && js[p + 1U] == '=') ||
+                       ((ac == '&' || ac == '|' || ac == '?') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
+                       ((ac == '<' || ac == '>') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
+                       (ac == '>' && p + 3U < jl && js[p + 1U] == '>' && js[p + 2U] == '>' && js[p + 3U] == '=')) {
+              /* Compound/logical assignment (`||=`, `+=`, `++`, etc.) is not scanned as a static export. */
+              return false;
+            } else if (ac == ')') {
+              /* Reject `(exports.extra) = 2` (parenthesized LHS assignment), while allowing `(exports.n)` reads. */
+              size_t q = p + 1U;
+              while (q < jl && (js[q] == ' ' || js[q] == '\t' || js[q] == '\r' || js[q] == '\n' || js[q] == ')')) q++;
+              if (q < jl && js[q] == '=' && (q + 1U >= jl || js[q + 1U] != '=')) return false;
+            }
+          }
         }
       }
       prev_sig = 'I';
@@ -5611,7 +5629,7 @@ static bool bnd_precompute_aux_ns_names(bnd_graph_t *g, ext_exp_cache_t *ext_cac
     g->mods[mid].aux_ns_exp_name = bnd_pick_aux_export_name_set(ce, eset, cset, "__ns_exp_m", g->mods[mid].runtime_name_id);
     g->mods[mid].aux_ns_get_name = bnd_pick_aux_export_name_set(ce, eset, cset, "__get_ns_m", g->mods[mid].runtime_name_id);
     if (!g->mods[mid].aux_ns_exp_name || !g->mods[mid].aux_ns_get_name) { ok = false; break; }
-    bool is_dyn_target = (!g->mods[mid].is_cjs && g->mods[mid].has_int_cjs_star && dyn_target_flags[mid] != 0U);
+    bool is_dyn_target = ((g->mods[mid].is_cjs || g->mods[mid].has_int_cjs_star) && dyn_target_flags[mid] != 0U);
     if (is_dyn_target) {
       char dname[96];
       uint64_t dh = 0ULL;
@@ -8400,7 +8418,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
           if (ectx->facade_of_mod && ectx->facade_of_mod[rq->target_mod] >= 0) cid = ectx->facade_of_mod[rq->target_mod];
           if (cid < 0 || !ectx->chunk_file_names[cid]) continue;
           if (rq->spec_start < rq->start || rq->spec_end < rq->spec_start || rq->spec_end > rq->end) continue;
-          if (!g->mods[rq->target_mod].is_cjs && g->mods[rq->target_mod].has_int_cjs_star &&
+          if ((g->mods[rq->target_mod].is_cjs || g->mods[rq->target_mod].has_int_cjs_star) &&
               g->mods[rq->target_mod].dyn_ns_chunk_name) {
             const char *wname = g->mods[rq->target_mod].dyn_ns_chunk_name;
             if (rq->spec_start > cursor) tmt_min_buf_append(&m->emitted, m->js + cursor, rq->spec_start - cursor);
@@ -8999,7 +9017,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       if (ectx->facade_of_mod && ectx->facade_of_mod[rq->target_mod] >= 0) cid = ectx->facade_of_mod[rq->target_mod];
       if (cid >= 0 && ectx->chunk_file_names[cid]) {
         size_t fl = strlen(ectx->chunk_file_names[cid]);
-        if (!g->mods[rq->target_mod].is_cjs && g->mods[rq->target_mod].has_int_cjs_star &&
+        if ((g->mods[rq->target_mod].is_cjs || g->mods[rq->target_mod].has_int_cjs_star) &&
             g->mods[rq->target_mod].dyn_ns_chunk_name) {
           const char *wname = g->mods[rq->target_mod].dyn_ns_chunk_name;
           size_t wlen = strlen(wname);
@@ -9821,9 +9839,10 @@ static const char *ESM_NS_HELPER =
   "    if (isM) return m;\n"
   "    c = __esmNS.c || (__esmNS.c = new globalThis.WeakMap()); h = c.get(m); if (h) return h;\n"
   "  }\n"
-  "  var g = Object.create(null), isP = 0;\n"
+  "  var g = Object.create(null), isP = 0, sw = 0;\n"
   "  try { isP = !!(_u && _u.types && typeof _u.types.isProxy === 'function' && _u.types.isProxy(m)); } catch (_) { isP = 0; }\n"
-  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = isP ? 0 : Object.getOwnPropertyDescriptor(m, k); g[k] = (!isP && _d && !_d.get && !_d.set) ? ((v) => () => v)(_d.value) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_v = m[k], _s = 1, _v); })(k); }\n"
+  "  if (!isP && m && (typeof m === 'object' || typeof m === 'function')) { sw = __esmNS.w.get(m); if (!sw) { sw = Object.create(null); __esmNS.w.set(m, sw); } }\n"
+  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = isP ? 0 : Object.getOwnPropertyDescriptor(m, k); if (!isP && _d && !_d.get && !_d.set) { var _dv = _d.value; if (sw && !(k in sw)) sw[k] = _dv; g[k] = ((v) => () => v)(_dv); } else g[k] = ((k) => () => m[k])(k); }\n"
   "  g.default = () => (m != null && m.__esModule ? m.default : m);\n"
   "  var n = __esmNS(g);\n"
   "  if (c) c.set(m, n);\n"
@@ -9831,6 +9850,7 @@ static const char *ESM_NS_HELPER =
   "};\n"
   "Object.defineProperty(__esmNS, 'u', { __proto__: null, value: globalThis.Symbol() });\n"
   "Object.defineProperty(__esmNS, 'm', { __proto__: null, value: Object.create(null) });\n"
+  "Object.defineProperty(__esmNS, 'w', { __proto__: null, value: new globalThis.WeakMap() });\n"
   "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (spec, get, ks, st) => {\n"
   "  var e = spec ? __esmNS.m[spec] : 0;\n"
   "  if (e) { e.g.push(get); return e.p; }\n"
@@ -12293,8 +12313,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         bnd_req_t *rq = &mm->reqs[ri];
         if (!rq->is_external || !rq->specifier) continue;
         if (rq->kind != BND_REQ_IMPORT && rq->kind != BND_REQ_REEXPORT) continue;
-        char *rp = resolver_resolve_path(&g.resolver, mm->path, rq->specifier, true, NULL, NULL);
-        if (!rp) continue;
+        bool env_cond = false;
+        char *rp = resolver_resolve_path(&g.resolver, mm->path, rq->specifier, true, NULL, &env_cond);
+        if (!rp || env_cond) { free(rp); continue; }
         const char *found = NULL;
         for (uint32_t ci2 = 0; ci2 < canon_cnt; ci2++) {
           if (strcmp(canon[ci2].path, rp) == 0) { found = canon[ci2].spec; break; }
@@ -12405,8 +12426,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         }
         for (uint32_t ri = 0; ri < m->req_count; ri++) {
           if (m->reqs[ri].kind == BND_REQ_DYNAMIC_IMPORT && m->reqs[ri].target_mod >= 0 &&
-              !g.mods[m->reqs[ri].target_mod].is_cjs &&
-              g.mods[m->reqs[ri].target_mod].has_int_cjs_star) {
+              (g.mods[m->reqs[ri].target_mod].is_cjs || g.mods[m->reqs[ri].target_mod].has_int_cjs_star)) {
             MARK_SPLIT_NS(m->reqs[ri].target_mod, -1, 0);
           } else if (m->is_cjs && m->reqs[ri].kind == BND_REQ_REQUIRE && m->reqs[ri].target_mod >= 0 &&
                      !g.mods[m->reqs[ri].target_mod].is_cjs) {
@@ -13447,22 +13467,23 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     if (need_ext_snap) {
       buf_cstr(&buf, "var ");
       buf_cstr(&buf, ext_snap_name);
-      buf_cstr(&buf,
-               " = (() => { var _wm = typeof WeakMap === \"function\" ? new WeakMap() : 0; return (m, ks) => { if (m == null || (typeof m !== \"object\" && typeof m !== \"function\")) return m;"
-               " var _g = typeof Reflect === \"object\" && Reflect && typeof Reflect.getOwnPropertyDescriptor === \"function\" ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor,"
-               " _h = Object.prototype.hasOwnProperty, isM = 0, _u = 0;"
-               " try { _u = typeof process === \"object\" && process && typeof process.getBuiltinModule === \"function\" ? process.getBuiltinModule(\"node:util\") : 0; } catch (_) { _u = 0; }"
-               " try { if (_u && _u.types && typeof _u.types.isModuleNamespaceObject === \"function\") isM = _u.types.isModuleNamespaceObject(m);"
-               " else if (typeof m === \"object\") { var td = _g(m, Symbol.toStringTag); isM = !!(Object.getPrototypeOf(m) === null && !Object.isExtensible(m) && td && td.value === \"Module\" && !td.writable && !td.enumerable && !td.configurable); } } catch (_) { isM = 0; }"
-               " if (isM) return m;"
-               " var _c = _wm ? _wm.get(m) : 0; if (_wm && !_c) { _c = Object.create(null); _wm.set(m, _c); }"
-               " var o = { __proto__: null }, dSet = 0, dVal;"
-               " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
-               " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
-               " for (var i = 0; i < ks.length; i++) { var k = ks[i], v;"
-               " if (_c && _h.call(_c, k)) v = _c[k]; else { try { v = m[k]; } catch (_) { v = void 0; } if (_c) _c[k] = v; }"
-               " Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
-               " return o; }; })();\n");
+      bnd_rt(&buf, &g.hn,
+             " = (() => { var _wm = typeof WeakMap === \"function\" ? new WeakMap() : 0; return (m, ks) => { if (m == null || (typeof m !== \"object\" && typeof m !== \"function\")) return m;"
+             " var _g = typeof Reflect === \"object\" && Reflect && typeof Reflect.getOwnPropertyDescriptor === \"function\" ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor,"
+             " _h = Object.prototype.hasOwnProperty, isM = 0, _u = 0;"
+             " try { _u = typeof process === \"object\" && process && typeof process.getBuiltinModule === \"function\" ? process.getBuiltinModule(\"node:util\") : 0; } catch (_) { _u = 0; }"
+             " try { if (_u && _u.types && typeof _u.types.isModuleNamespaceObject === \"function\") isM = _u.types.isModuleNamespaceObject(m);"
+             " else if (typeof m === \"object\") { var td = _g(m, Symbol.toStringTag); isM = !!(Object.getPrototypeOf(m) === null && !Object.isExtensible(m) && td && td.value === \"Module\" && !td.writable && !td.enumerable && !td.configurable); } } catch (_) { isM = 0; }"
+             " if (isM) return m;"
+             " var _c = _wm ? _wm.get(m) : 0; if (_wm && !_c) { _c = Object.create(null); _wm.set(m, _c); }"
+             " var _nw = typeof __esmNS === \"function\" && __esmNS.w ? __esmNS.w.get(m) : 0;"
+             " var o = { __proto__: null }, dSet = 0, dVal;"
+             " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
+             " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
+             " for (var i = 0; i < ks.length; i++) { var k = ks[i], v;"
+             " if (_c && _h.call(_c, k)) v = _c[k]; else if (_nw && _h.call(_nw, k)) { v = _nw[k]; if (_c) _c[k] = v; } else { try { v = m[k]; } catch (_) { v = void 0; } if (_c) _c[k] = v; }"
+             " Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
+             " return o; }; })();\n");
     }
     if (!need_esm_ns_helper && opts->format == TMT_BND_FMT_CJS) {
       for (uint32_t i = 0; i < cp->mod_count && !need_esm_ns_helper; i++) {
@@ -14140,7 +14161,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             memset(&ext_cnames, 0, sizeof(ext_cnames));
             bool ext_static_only = false;
             if (hrq->specifier) {
-              char *rp = resolver_resolve_path(&g.resolver, hm->path, hrq->specifier, true, NULL, NULL);
+              bool env_cond = false;
+              char *rp = resolver_resolve_path(&g.resolver, hm->path, hrq->specifier, true, NULL, &env_cond);
               if (rp) {
                 uint32_t rlen = 0U;
                 uint8_t *rdata = resolver_read_file_m(&g.resolver, rp, &rlen);
@@ -14151,7 +14173,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                   tmp_m.js_len = rlen;
                   tmp_m.is_cjs = true;
                   bnd_scan_cjs_export_names(&tmp_m, &ext_cnames);
-                  ext_static_only = bnd_is_static_only_cjs(rdata, rlen);
+                  ext_static_only = !env_cond && bnd_is_static_only_cjs(rdata, rlen);
                 }
                 free(rdata);
                 free(rp);
@@ -15139,44 +15161,8 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           buf_cstr(&buf, "';\n");
         }
         if (eager_cjs) {
-          uint32_t erid = g.mods[cp->entry_mod].runtime_name_id;
-          bnd_cjs_names_t entry_cnames;
-          memset(&entry_cnames, 0, sizeof(entry_cnames));
-          if (splitting) bnd_scan_cjs_export_names(&g.mods[cp->entry_mod], &entry_cnames);
-          int ll = snprintf(line, sizeof(line), "export default __require_m%u(4);\n", erid);
+          int ll = snprintf(line, sizeof(line), "export default __require_m%u(4);\n", g.mods[cp->entry_mod].runtime_name_id);
           tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
-          if (splitting && entry_cnames.count > 0U) {
-            bool any_named = false;
-            for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
-              const char *nm = entry_cnames.names[ci2];
-              if (!nm || strcmp(nm, "default") == 0) continue;
-              if (!any_named) {
-                any_named = true;
-                int sl = snprintf(line, sizeof(line), "const __cjs_s_m%u = __require_m%u(2);\n", erid, erid);
-                tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)sl);
-              }
-              int vl = snprintf(line, sizeof(line), "const __cjs_e_m%u_%u = __cjs_s_m%u[", erid, ci2, erid);
-              tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
-              bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
-              buf_cstr(&buf, "];\n");
-            }
-            if (any_named) {
-              buf_cstr(&buf, "export { ");
-              bool first_en = true;
-              for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
-                const char *nm = entry_cnames.names[ci2];
-                if (!nm || strcmp(nm, "default") == 0) continue;
-                if (!first_en) buf_cstr(&buf, ", ");
-                first_en = false;
-                int vl = snprintf(line, sizeof(line), "__cjs_e_m%u_%u as ", erid, ci2);
-                tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
-                if (nm[0] && bnd_is_simple_ident(nm)) buf_cstr(&buf, nm);
-                else bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
-              }
-              buf_cstr(&buf, " };\n");
-            }
-          }
-          bnd_cjs_names_free(&entry_cnames);
         }
         if (splitting && cplan_count > 1U) {
           int rl = snprintf(line, sizeof(line), "export { __require_m%u };\n", g.mods[cp->entry_mod].runtime_name_id);
@@ -15349,11 +15335,21 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       if (!gn) { snprintf(fallback_gn, sizeof(fallback_gn), "__get_ns_m%u", g.mods[dmid].runtime_name_id); gn = fallback_gn; }
       tmt_min_buf_t wbuf;
       tmt_min_buf_init(&wbuf);
-      buf_cstr(&wbuf, "import { ");
-      buf_cstr(&wbuf, gn);
-      buf_cstr(&wbuf, " as __g } from './");
-      buf_cstr(&wbuf, cplans[tci].file_name);
-      buf_cstr(&wbuf, "';\nexport default __g;\n");
+      if (g.mods[dmid].is_cjs) {
+        char req_imp[96];
+        int rl = snprintf(req_imp, sizeof(req_imp), "import { __require_m%u as __r, ", g.mods[dmid].runtime_name_id);
+        tmt_min_buf_append(&wbuf, (const uint8_t *)req_imp, (size_t)rl);
+        buf_cstr(&wbuf, gn);
+        buf_cstr(&wbuf, " as __g } from './");
+        buf_cstr(&wbuf, cplans[tci].file_name);
+        buf_cstr(&wbuf, "';\n__r(4);\nconst __ns = __g();\nvoid __ns[Symbol.toStringTag];\nexport default () => __ns;\n");
+      } else {
+        buf_cstr(&wbuf, "import { ");
+        buf_cstr(&wbuf, gn);
+        buf_cstr(&wbuf, " as __g } from './");
+        buf_cstr(&wbuf, cplans[tci].file_name);
+        buf_cstr(&wbuf, "';\nexport default __g;\n");
+      }
       tmt_min_map_t wmin_map;
       tmt_min_map_init(&wmin_map);
       bool w_did_min = false;

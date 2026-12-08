@@ -1728,6 +1728,91 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r3-ce";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3CeObs; globalThis.__r3CeMut(); delete globalThis.__r3CeMut; return [ns.n, ns.default.n]; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-ce'] });
       assert.deepEqual(vCycNsEager, [1, 3], `R3 cyclic ns-only external CJS snapshots eagerly at require time minify=${minify}`);
+
+      // eb1c1e8 follow-up regressions:
+      // Reg #1: unused CJS named import with ownKeys-throwing Proxy + TLA dynamic import target does NOT fire ownKeys on entry load
+      const { value: vNoOwnKeys } = await runBundled({
+        'p.cjs': 'exports.x = 1; module.exports = new Proxy({ x: 2 }, { ownKeys() { throw new Error("ownKeys"); } });\n',
+        'u.mjs': 'import { x } from "./p.cjs";\nexport const ok = 42;\n',
+        'tla.mjs': 'await Promise.resolve();\nexport const t = 1;\n',
+        'entry.mjs': 'import { ok } from "./u.mjs";\nexport const load = () => import("./tla.mjs");\nexport function run() { return ok; }\n',
+      }, { format: 'esm', splitting: true, minify });
+      assert.equal(vNoOwnKeys, 42, `Reg #1 unused CJS Proxy does not throw ownKeys in split TLA graph minify=${minify}`);
+
+      // Reg #4: external CJS namespace getter is invoked on every read (README contract)
+      const { value: vNsGetterLive } = await runBundled({
+        'node_modules/pkg-eb-gl/package.json': '{"name":"pkg-eb-gl","main":"./i.cjs"}\n',
+        'node_modules/pkg-eb-gl/i.cjs': 'let cur = 1; Object.defineProperty(exports, "v", { enumerable: true, get() { return cur; } }); exports.set = (x) => { cur = x; };\n',
+        'entry.mjs': 'import * as ns from "pkg-eb-gl";\nexport function run() { const a = ns.v; ns.set(3); const b = ns.v; return [a, b]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-eb-gl'] });
+      assert.deepEqual(vNsGetterLive, [1, 3], `Reg #4 external CJS namespace getter called on every read minify=${minify}`);
+
+      // Reg #5: `(exports.n = 1);` and `exports.n = 1; void exports.n;` stay static-only CJS
+      for (const body of ['(exports.n = 1);\n', 'exports.n = 1;\nvoid exports.n;\n']) {
+        const { value: vStat5 } = await runBundled({
+          'x.cjs': body,
+          'peer.mjs': 'import { get } from "./entry.mjs"; const o = get(); let sealOk = false; try { Object.seal(o); sealOk = true; } catch (_) {} globalThis.__eb5 = [Object.isExtensible(o), Object.getOwnPropertyDescriptor(o, "n")?.configurable, sealOk];\n',
+          'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./x.cjs";\nexport function get() { return ns; }\nexport function run() { const pre = globalThis.__eb5; delete globalThis.__eb5; return [...pre, Object.isExtensible(ns), Object.getOwnPropertyDescriptor(ns, "n")?.configurable, ns.n]; }\n',
+        }, { format: 'esm', splitting: false, minify });
+        assert.deepEqual(vStat5, [false, false, true, false, false, 1], `Reg #5 static CJS reflection (${body.trim()}) minify=${minify}`);
+      }
+
+      // Reg #8 + F4 dynamic split: deleted / non-enumerable CJS keys hidden; getters per-read; computed keys & forwarded module.exports exposed
+      const { value: vDynDel } = await runBundled({
+        'del.cjs': 'exports.n = 1; delete exports.n;\n',
+        'nonenum.cjs': 'exports.n = 1; Object.defineProperty(exports, "n", { enumerable: false });\n',
+        'dynkey.cjs': 'const k = "d" + "yn"; exports[k] = 99; let v = 1; Object.defineProperty(exports, "g", { enumerable: true, get() { return v++; } });\n',
+        'y.cjs': 'exports.fwd = 77;\n',
+        'fwd.cjs': 'module.exports = require("./y.cjs");\n',
+        'entry.mjs': 'export async function run() { const a = await import("./del.cjs"); const b = await import("./nonenum.cjs"); const c = await import("./dynkey.cjs"); const d = await import("./fwd.cjs"); return [Object.hasOwn(a, "n"), Object.keys(a).includes("n"), Object.hasOwn(b, "n"), Object.keys(b).includes("n"), c.dyn, c.g, c.g, d.fwd]; }\n',
+      }, { format: 'esm', splitting: true, minify });
+      assert.deepEqual(vDynDel, [false, false, false, false, 99, 1, 2, 77], `Reg #8 & F4 dynamic split CJS namespace semantics minify=${minify}`);
+
+      // F5 remaining: namespace-only import -> sibling mutation -> named import shares initial data snapshot `[1, 1]`
+      const { value: vNsThenNamed } = await runBundled({
+        'node_modules/pkg-eb-ntn/package.json': '{"name":"pkg-eb-ntn","main":"./i.cjs"}\n',
+        'node_modules/pkg-eb-ntn/i.cjs': 'exports.n = 1; exports.bump = () => { exports.n = 3; };\n',
+        'peer.mjs': 'import { bump } from "pkg-eb-ntn"; bump();\n',
+        'entry.mjs': 'import * as ns from "pkg-eb-ntn";\nimport "./peer.mjs";\nimport { n } from "pkg-eb-ntn";\nexport function run() { return [n, ns.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-eb-ntn'] });
+      assert.deepEqual(vNsThenNamed, [1, 1], `F5 ns-only import then sibling mutation then named import minify=${minify}`);
+    }
+
+    // Reg #2 & Reg #3: conditional exports under runtime `node --conditions=browser` preserve distinct alias modules and extra keys
+    {
+      const { execFileSync } = await import('node:child_process');
+      const runWithBrowserCond = (files, external) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-eb-r23-'));
+        try {
+          for (const [rel, content] of Object.entries(files)) {
+            const fp = path.join(dir, rel);
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, content);
+          }
+          const res = bundle({ entry: path.join(dir, 'entry.mjs'), format: 'cjs', external });
+          const outFile = path.join(dir, 'out.cjs');
+          fs.writeFileSync(outFile, res.chunks[0].code);
+          const out = execFileSync(process.execPath, ['--conditions=browser', '-e', `const m = require(${JSON.stringify(outFile)}); console.log(JSON.stringify(m.run()));`], { encoding: 'utf8' }).trim();
+          return JSON.parse(out);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      };
+      assert.deepEqual(runWithBrowserCond({
+        'node_modules/pkg-eb-r2/package.json': '{"name":"pkg-eb-r2","type":"commonjs","exports":{".":"./i.cjs","./alias":{"browser":"./b.cjs","default":"./i.cjs"}}}\n',
+        'node_modules/pkg-eb-r2/i.cjs': 'exports.n = 1;\n',
+        'node_modules/pkg-eb-r2/b.cjs': 'exports.n = 2;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__ebR2 = get;\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as a from "pkg-eb-r2";\nimport * as b from "pkg-eb-r2/alias";\nexport function get() { return a; }\nexport function run() { delete globalThis.__ebR2; return [a === b, a.n, b.n]; }\n',
+      }, ['pkg-eb-r2', 'pkg-eb-r2/alias']), [false, 1, 2], 'Reg #2 conditional alias under --conditions=browser');
+
+      assert.deepEqual(runWithBrowserCond({
+        'node_modules/pkg-eb-r3/package.json': '{"name":"pkg-eb-r3","type":"commonjs","exports":{".":{"browser":"./b.cjs","default":"./i.cjs"}}}\n',
+        'node_modules/pkg-eb-r3/i.cjs': 'exports.n = 1;\n',
+        'node_modules/pkg-eb-r3/b.cjs': 'exports.n = 2; exports.extra = 3;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__ebR3 = get;\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-eb-r3";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__ebR3; return [ns.n, ns.extra, Object.hasOwn(ns, "extra"), Object.keys(ns).includes("extra")]; }\n',
+      }, ['pkg-eb-r3']), [2, 3, true, true], 'Reg #3 conditional exports extra key under --conditions=browser');
     }
   }
 });

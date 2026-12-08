@@ -3443,8 +3443,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       chunks.push(`import ${allType ? 'type ' : ''}{ ${rendered.join(', ')} } from ${JSON.stringify(b.spec)}${attrSuffix};`);
     }
   }
-  for (const hChunk of extHelperChunks) {
-    chunks.push(hChunk);
+  const extHelperChunkEndIdx = chunks.length + extHelperChunks.length;
+  let extHelperFlushed = 0;
+  for (; extHelperFlushed < extHelperChunks.length; extHelperFlushed++) {
+    chunks.push(extHelperChunks[extHelperFlushed]);
   }
 
   // 7b. All module declarations in dependency order.
@@ -3811,6 +3813,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         hasAnyExport = true;
       }
     }
+  }
+
+  if (extHelperFlushed < extHelperChunks.length) {
+    chunks.splice(extHelperChunkEndIdx, 0, ...extHelperChunks.slice(extHelperFlushed));
   }
 
   // 7d. Conditional Value Bridges for external stars + type/aliased paths.

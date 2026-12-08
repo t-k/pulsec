@@ -2208,6 +2208,37 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           `${api} R1/R2 cts generic merged class+namespace & value namespace\n${out.code}`,
         );
       }
+
+      // eb1c1e8 follow-up (Reg #7): merged namespace generic constraint helper (`_Hidden`) must be emitted in chunks
+      {
+        const extDts = [
+          'declare class Hidden<T = string> { id: T; }',
+          'export declare function F(): 1;',
+          'export declare namespace F {',
+          '  export interface Box<T extends Hidden<number> = Hidden<number>> { item: T; }',
+          '}',
+        ].join('\n') + '\n';
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-eb-r7/package.json': '{"name":"ext-eb-r7","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-eb-r7/index.d.ts': extDts,
+            '/v/barrel.d.cts': 'export * from "ext-eb-r7";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} Reg #7 merged namespace generic helper`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1 } }; const r: 1 = ns.F(); export { b, r };\n',
+          'ambient.d.ts': `declare module "ext-eb-r7" {\n${extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '')}}\n`,
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} Reg #7 merged namespace generic helper\n${out.code}`,
+        );
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

@@ -465,4 +465,22 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
     assert.equal(b.references.length, 1, f);
     assert.equal(b.references[0].kind, 'value', f);
   }
+
+  // eb1c1e8 follow-up (Reg #6 + F8 remaining): named class expression self type, string-literal ASI alias,
+  // generic class normal method param type, intersection object return type
+  const ebF8Graph = buildDependencyGraph({
+    entry: 'src/cls-expr.ts',
+    entries: ['src/cls-expr.ts', 'src/str-asi.ts', 'src/cls-norm-meth.ts', 'src/isect-ret.ts'],
+    files: {
+      'src/dep.ts': 'export type dep = number;\n',
+      'src/cls-expr.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  const C = class dep { value!: dep; };\n  return C;\n}\n',
+      'src/str-asi.ts': 'import type { dep } from "./dep";\nexport async function run() {\n  type A<dep> = "ok"\n  let y: dep | undefined;\n  return y;\n}\n',
+      'src/cls-norm-meth.ts': 'import type { dep } from "./dep";\nexport class C<dep> { m(x: dep) { return x; } }\n',
+      'src/isect-ret.ts': 'import type { dep } from "./dep";\nexport function f<dep>(x: dep): { a: 1 } & { v: dep } { const y: dep = x; return { a: 1, v: y }; }\n',
+    },
+  });
+  assert.equal(ebF8Graph.getModuleSymbolUsage('src/cls-expr.ts').bindings.find(x => x.local === 'dep').used, false, 'Reg #6 named class expression self type');
+  assert.equal(ebF8Graph.getModuleSymbolUsage('src/str-asi.ts').bindings.find(x => x.local === 'dep').used, true, 'F8 string-literal ASI type alias');
+  assert.equal(ebF8Graph.getModuleSymbolUsage('src/cls-norm-meth.ts').bindings.find(x => x.local === 'dep').used, false, 'F8 generic class normal method param');
+  assert.equal(ebF8Graph.getModuleSymbolUsage('src/isect-ret.ts').bindings.find(x => x.local === 'dep').used, false, 'F8 intersection object return type');
 });
