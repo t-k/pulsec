@@ -2,6 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+no_cache=${PULSEC_VERIFY_NOCACHE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) no_cache=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 tla=${TLA2TOOLS_EXE:-$(command -v tla2tools 2>/dev/null || echo "$HOME/.local/bin/tla2tools")}
 tla_jar=${TLA2TOOLS_JAR:-}
 
@@ -10,48 +21,157 @@ if [ -z "$tla_jar" ] && [ ! -x "$tla" ]; then
   exit 1
 fi
 
-tmp=$(mktemp -d)
+sha256_stdin() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
+
+detect_jobs() {
+  if [ -n "${PULSEC_VERIFY_JOBS:-}" ]; then
+    echo "$PULSEC_VERIFY_JOBS"
+    return
+  fi
+  n=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+  if [ "$n" -gt 4 ] 2>/dev/null; then
+    n=4
+  elif [ "$n" -lt 1 ] 2>/dev/null; then
+    n=1
+  fi
+  echo "$n"
+}
+
+JOBS=$(detect_jobs)
+CACHE_DIR="build/tla-cache"
+mkdir -p "$CACHE_DIR"
+tmp=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-run_tlc() {
+run_one_tlc() {
+  idx=$1
+  name=$2
+  cfg=$3
+  spec=$4
+  check_deadlock=$5
+
+  digest=$(
+    {
+      printf 'name=%s\ncfg=%s\nspec=%s\ndeadlock=%s\n' "$name" "$cfg" "$spec" "$check_deadlock"
+      cat "verification/tla/$cfg" "verification/tla/$spec"
+    } | sha256_stdin
+  )
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="${CACHE_DIR}/${name}_${digest}.ok"
+  logf="${tmp}/${idx}_${name}.log"
+  rcf="${tmp}/${idx}_${name}.rc"
+  dl_tag=""
+  if [ "$check_deadlock" = "1" ]; then
+    dl_tag=", deadlock-checked"
+  fi
+
+  if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
+    printf '[tlc %02d/10] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
+    echo 0 >"$rcf"
+    return 0
+  fi
+
+  t0=$(date +%s)
+  dl_flag="-deadlock"
+  if [ "$check_deadlock" = "1" ]; then
+    dl_flag=""
+  fi
+
+  # shellcheck disable=SC2086
+  if [ -n "$tla_jar" ]; then
+    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >"${logf}.raw" 2>&1 && status=0 || status=$?
+  else
+    "$tla" -workers 2 $dl_flag -metadir "$tmp/meta_$name" \
+      -config "verification/tla/$cfg" "verification/tla/$spec" >"${logf}.raw" 2>&1 && status=0 || status=$?
+  fi
+
+  if [ "$status" -eq 0 ]; then
+    t1=$(date +%s)
+    dt=$((t1 - t0))
+    rm -f "${CACHE_DIR}/${name}_"*.ok
+    printf 'ok\n' >"$stamp"
+    printf '[tlc %02d/10] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
+    rm -f "${logf}.raw"
+    echo 0 >"$rcf"
+  else
+    {
+      printf '[tlc %02d/10] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
+      tail -n 40 "${logf}.raw"
+    } >"$logf"
+    rm -f "${logf}.raw"
+    echo "$status" >"$rcf"
+  fi
+}
+
+MODEL_COUNT=0
+PIDS=""
+ACTIVE=0
+
+wait_oldest_pid() {
+  first_pid=$(printf '%s\n' "$PIDS" | awk '{print $1}')
+  rest_pids=$(printf '%s\n' "$PIDS" | awk '{$1=""; sub(/^ /,""); print}')
+  if [ -n "$first_pid" ]; then
+    wait "$first_pid" || true
+    PIDS="$rest_pids"
+    ACTIVE=$((ACTIVE - 1))
+  fi
+}
+
+schedule_tlc() {
   name=$1
   cfg=$2
   spec=$3
-  printf '[tlc] %s (%s) ... ' "$name" "$cfg"
-  if [ -n "$tla_jar" ]; then
-    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers auto -deadlock -metadir "$tmp/$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
-  else
-    "$tla" -workers auto -deadlock -metadir "$tmp/$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
-  fi
-  echo "OK"
+  check_deadlock=$4
+  MODEL_COUNT=$((MODEL_COUNT + 1))
+  while [ "$ACTIVE" -ge "$JOBS" ]; do
+    wait_oldest_pid
+  done
+  run_one_tlc "$MODEL_COUNT" "$name" "$cfg" "$spec" "$check_deadlock" &
+  PIDS="${PIDS:+$PIDS }$!"
+  ACTIVE=$((ACTIVE + 1))
 }
 
-run_tlc_deadlock_checked() {
-  name=$1
-  cfg=$2
-  spec=$3
-  printf '[tlc] %s (%s, deadlock-checked) ... ' "$name" "$cfg"
-  if [ -n "$tla_jar" ]; then
-    java -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers auto -metadir "$tmp/$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
-  else
-    "$tla" -workers auto -metadir "$tmp/$name" \
-      -config "verification/tla/$cfg" "verification/tla/$spec" >/dev/null
-  fi
-  echo "OK"
-}
+schedule_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla" 0
+schedule_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla" 0
+schedule_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla" 0
+schedule_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla" 0
+schedule_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla" 0
+schedule_tlc "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla" 1
+schedule_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla" 0
+schedule_tlc "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla" 1
+schedule_tlc "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla" 1
+schedule_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "BundlerLazyDynamicImportNs.tla" 0
 
-run_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla"
-run_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla"
-run_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla"
-run_tlc "AnalyzerIncrementalCache" "AnalyzerIncrementalCache.cfg" "AnalyzerIncrementalCache.tla"
-run_tlc "BundlerHmrProtocol" "BundlerHmrProtocol.cfg" "BundlerHmrProtocol.tla"
-run_tlc_deadlock_checked "BundlerWorkerPool" "BundlerWorkerPool.cfg" "BundlerWorkerPool.tla"
-run_tlc "BundlerTreeShaking" "BundlerTreeShaking.cfg" "BundlerTreeShaking.tla"
-run_tlc_deadlock_checked "BundlerModuleEval" "BundlerModuleEval.cfg" "BundlerModuleEval.tla"
-run_tlc_deadlock_checked "BundlerAsyncSccEval" "BundlerAsyncSccEval.cfg" "BundlerAsyncSccEval.tla"
-run_tlc "BundlerLazyDynamicImportNs" "BundlerLazyDynamicImportNs.cfg" "BundlerLazyDynamicImportNs.tla"
+while [ "$ACTIVE" -gt 0 ]; do
+  wait_oldest_pid
+done
 
-echo "All TLA+ models verified successfully."
+failed=0
+i=1
+while [ "$i" -le "$MODEL_COUNT" ]; do
+  for lf in "${tmp}/${i}_"*.log; do
+    cat "$lf"
+  done
+  for rf in "${tmp}/${i}_"*.rc; do
+    if [ "$(cat "$rf")" != "0" ]; then
+      failed=1
+    fi
+  done
+  i=$((i + 1))
+done
+
+if [ "$failed" != "0" ]; then
+  echo "TLA+ verification FAILED." >&2
+  exit 1
+fi
+
+echo "All TLA+ models verified successfully (jobs=${JOBS})."

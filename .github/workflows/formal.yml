@@ -40,6 +40,13 @@ jobs:
           curl -fsSL "https://github.com/FStarLang/FStar/releases/download/${FSTAR_VERSION}/fstar-${FSTAR_VERSION}-Linux-x86_64.tar.gz" \
             | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
+      - name: Cache F* / Pulse checked modules
+        uses: actions/cache@v5.0.3
+        with:
+          path: build/compiler-proof
+          key: fstar-checked-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ hashFiles('proof/fstar/**/*.fst', 'scripts/verify-compiler.sh') }}
+          restore-keys: |
+            fstar-checked-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-
       - name: Verify F* / Pulse proofs and KaRaMeL C extraction match
         run: |
           export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:$PATH"
@@ -91,6 +98,13 @@ jobs:
           export PATH="/usr/lib/llvm-20/bin:$PATH"
           (cd "$pal_dir" && cargo build --release)
           rm -rf "$pal_dir/.git" "$pal_dir/target/release/deps" "$pal_dir/target/release/build" "$pal_dir/target/release/incremental"
+      - name: Cache PAL proof artifacts
+        uses: actions/cache@v5.0.3
+        with:
+          path: build/pal-proof
+          key: pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/source-map.h', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/fast-strip.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'scripts/verify-pal.sh') }}
+          restore-keys: |
+            pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-
       - name: Verify C kernels with PAL (source-map.h, dts.c, dts-verify.h, fast-strip.c)
         run: |
           export PATH="$HOME/.local/share/fstar-${FSTAR_VERSION}/bin:/usr/lib/llvm-20/bin:$PATH"
@@ -106,10 +120,21 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install CBMC and Z3
+      - name: Install CBMC, CaDiCaL, and Z3
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3 cadical || \
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
+      - name: Cache CBMC / Z3 / TLA+ proof results
+        uses: actions/cache@v5.0.3
+        with:
+          path: |
+            build/cbmc-cache
+            build/smt-cache
+            build/tla-cache
+          key: formal-results-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/**', 'scripts/verify-cbmc.sh', 'scripts/verify-smt.sh', 'scripts/verify-tla.sh', 'native/compiler/source-map.h', 'native/compiler/fast-strip.c', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/lowering.c', 'native/compiler/analyzer.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h') }}
+          restore-keys: |
+            formal-results-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned TLA+ tools (v1.8.0)
         id: cache-tla
         uses: actions/cache@v5.0.3

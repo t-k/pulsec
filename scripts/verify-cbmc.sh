@@ -8,114 +8,251 @@ if [ -x /usr/bin/clang ]; then
   export PATH
 fi
 
-cbmc=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || true)}
-if [ -z "$cbmc" ]; then
+no_cache=${PULSEC_VERIFY_NOCACHE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) no_cache=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbmc)}
+if [ ! -x "$cbmc_bin" ]; then
   echo "cbmc not found in PATH (install via 'brew install cbmc' or 'apt-get install cbmc')" >&2
   exit 1
 fi
+cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
-run_proof() {
-  label=$1
-  shift
-  printf '[cbmc] %s ... ' "$label"
-  out=$("$cbmc" "$@" 2>&1) || {
-    echo "FAILED"
-    printf '%s\n' "$out" | tail -n 30 >&2
-    exit 1
-  }
-  echo "OK"
+# Auto-detect modern external CDCL SAT solver (`cadical` / `kissat`) when available.
+# `PULSEC_CBMC_SOLVER` accepts: `auto` (default), `cadical`, `kissat`, or `builtin` (MiniSAT 2.2.1).
+solver_pref=${PULSEC_CBMC_SOLVER:-auto}
+ext_solver_bin=""
+solver_id="builtin-minisat2"
+find_solver() {
+  for cand in "$(command -v "$1" 2>/dev/null || true)" "/opt/homebrew/bin/$1" "/usr/local/bin/$1" "/usr/bin/$1"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
 }
 
-COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
+case "$solver_pref" in
+  builtin)
+    ext_solver_bin=""
+    solver_id="builtin-minisat2"
+    ;;
+  cadical)
+    ext_solver_bin=$(find_solver cadical) || { echo "cadical not found" >&2; exit 1; }
+    solver_id="cadical:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    ;;
+  kissat)
+    ext_solver_bin=$(find_solver kissat) || { echo "kissat not found" >&2; exit 1; }
+    solver_id="kissat:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    ;;
+  auto)
+    if ext_solver_bin=$(find_solver cadical); then
+      solver_id="auto-cadical:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    elif ext_solver_bin=$(find_solver kissat); then
+      solver_id="auto-kissat:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    fi
+    ;;
+  *)
+    echo "Unsupported PULSEC_CBMC_SOLVER=$solver_pref (expected auto|cadical|kissat|builtin)" >&2
+    exit 1
+    ;;
+esac
 
-run_proof "source-map.h (VLQ roundtrip, UTF-16 units, terminators, reserve)" \
-  verification/cbmc/verify_source_map.c \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 16
+sha256_stdin() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
 
-run_proof "fast-strip.c (buf_grow & buf_append overflow/OOM)" \
-  verification/cbmc/verify_fast_strip_buf.c \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 16 --object-bits 12
+detect_jobs() {
+  if [ -n "${PULSEC_VERIFY_JOBS:-}" ]; then
+    echo "$PULSEC_VERIFY_JOBS"
+    return
+  fi
+  n=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+  if [ "$n" -gt 8 ] 2>/dev/null; then
+    n=8
+  elif [ "$n" -lt 1 ] 2>/dev/null; then
+    n=1
+  fi
+  echo "$n"
+}
 
-run_proof "dts.c (tmt_dts_valid_utf8 == RFC 3629 spec)" \
-  verification/cbmc/verify_dts_utf8_buf.c \
-  --function proof_utf8_equivalence \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 14 --object-bits 12
+JOBS=$(detect_jobs)
+CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
+CACHE_DIR="build/cbmc-cache"
+mkdir -p "$CACHE_DIR"
+SCRATCH=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
 
-run_proof "dts.c (dts_buf_t stack->heap lifecycle & overflow)" \
-  verification/cbmc/verify_dts_utf8_buf.c \
-  --function proof_dts_buf_lifecycle \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 16 --object-bits 12
+COMMON_FLAGS="--slice-formula --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 
-run_proof "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
-  verification/cbmc/verify_dts_utf8_buf.c \
-  --function proof_dts_verify_lexer_bounds \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 7 --object-bits 12
+run_one_proof() {
+  idx=$1
+  key=$2
+  label=$3
+  src=$4
+  cpp_flags=$5
+  cbmc_args=$6
 
-run_proof "lowering.c (write_bytes limit & overflow)" \
-  verification/cbmc/verify_lowering_helpers.c \
-  --function proof_write_bytes \
-  -I native/compiler -I native/compiler/generated -I native/runtime \
-  $COMMON_FLAGS --unwind 16 --object-bits 12
+  solver_flags=""
+  eff_solver="builtin-minisat2"
+  if [ -n "$ext_solver_bin" ]; then
+    solver_flags="--external-sat-solver $ext_solver_bin"
+    eff_solver="$solver_id"
+  fi
 
-run_proof "lowering.c (log_run merge & bounds)" \
-  verification/cbmc/verify_lowering_helpers.c \
-  --function proof_log_run \
-  -I native/compiler -I native/compiler/generated -I native/runtime \
-  $COMMON_FLAGS --unwind 4 --object-bits 12
+  digest=$(
+    {
+      printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nkey=%s\n' \
+        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$cpp_flags" "$cbmc_args" "$key"
+      # shellcheck disable=SC2086
+      "$cc_pre" -E -P $cpp_flags "$src"
+    } | sha256_stdin
+  )
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="${CACHE_DIR}/${key}_${digest}.ok"
+  logf="${SCRATCH}/${idx}_${key}.log"
+  rcf="${SCRATCH}/${idx}_${key}.rc"
 
-run_proof "lowering.c (enum_apply bitwise/shift/add/sub no-UB)" \
-  verification/cbmc/verify_lowering_helpers.c \
-  --function proof_enum_apply_no_ub \
-  -I native/compiler -I native/compiler/generated -I native/runtime \
-  $COMMON_FLAGS --unwind 4 --object-bits 12
+  if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
+    printf '[cbmc %02d/15] %-68s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
+    echo 0 >"$rcf"
+    return 0
+  fi
 
-run_proof "lowering.c (enum_apply mul/div/mod no-UB)" \
-  verification/cbmc/verify_lowering_helpers.c \
-  --function proof_enum_apply_mul_div_no_ub \
-  -I native/compiler -I native/compiler/generated -I native/runtime \
-  $COMMON_FLAGS --unwind 4 --object-bits 12
+  t0=$(date +%s)
+  # shellcheck disable=SC2086
+  if "$cbmc_bin" $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+    t1=$(date +%s)
+    dt=$((t1 - t0))
+    rm -f "${CACHE_DIR}/${key}_"*.ok
+    printf 'ok\n' >"$stamp"
+    printf '[cbmc %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$eff_solver" >"$logf"
+    rm -f "${logf}.raw"
+    echo 0 >"$rcf"
+  else
+    rc=$?
+    {
+      printf '[cbmc %02d/15] %-68s FAILED (exit=%d)\n' "$idx" "$label" "$rc"
+      tail -n 30 "${logf}.raw"
+    } >"$logf"
+    rm -f "${logf}.raw"
+    echo "$rc" >"$rcf"
+  fi
+}
 
-run_proof "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
-  verification/cbmc/verify_analyzer.c \
-  --function proof_an_buf_push \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 8 --object-bits 12
+PROOF_COUNT=0
+PIDS=""
+ACTIVE=0
 
-run_proof "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
-  verification/cbmc/verify_minifier.c \
-  --function proof_min_buf_lifecycle \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 8 --object-bits 12
+wait_oldest_pid() {
+  first_pid=$(printf '%s\n' "$PIDS" | awk '{print $1}')
+  rest_pids=$(printf '%s\n' "$PIDS" | awk '{$1=""; sub(/^ /,""); print}')
+  if [ -n "$first_pid" ]; then
+    wait "$first_pid" || true
+    PIDS="$rest_pids"
+    ACTIVE=$((ACTIVE - 1))
+  fi
+}
 
-run_proof "bundler-internal.h (bnd_u64_set_t init/add/OOM)" \
-  verification/cbmc/verify_bundler.c \
-  --function proof_bnd_u64_set_init_add \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 3 --object-bits 12
+schedule_proof() {
+  key=$1
+  label=$2
+  src=$3
+  cpp_flags=$4
+  cbmc_args=$5
+  PROOF_COUNT=$((PROOF_COUNT + 1))
+  while [ "$ACTIVE" -ge "$JOBS" ]; do
+    wait_oldest_pid
+  done
+  run_one_proof "$PROOF_COUNT" "$key" "$label" "$src" "$cpp_flags" "$cbmc_args" &
+  PIDS="${PIDS:+$PIDS }$!"
+  ACTIVE=$((ACTIVE + 1))
+}
 
-run_proof "bundler-internal.h (bnd_u64_set_t grow/rehash/collisions/OOM)" \
-  verification/cbmc/verify_bundler.c \
-  --function proof_bnd_u64_set_grow_rehash \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unwind 5 --object-bits 12
+INC_STD="-Inative/compiler -Inative/runtime"
+INC_LOW="-Inative/compiler -Inative/compiler/generated -Inative/runtime"
 
-run_proof "bundler-internal.h (bnd_next_ht_cap production cap & overflow)" \
-  verification/cbmc/verify_bundler.c \
-  -DBND_TEST_PROD_CAP \
-  --function proof_bnd_next_ht_cap \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unsigned-overflow-check --unwind 2 --object-bits 12
+schedule_proof "source_map" "source-map.h (VLQ roundtrip, UTF-16 units, terminators, reserve)" \
+  "verification/cbmc/verify_source_map.c" "$INC_STD" "--unwind 16"
 
-run_proof "bundler-internal.h (bnd_bitset_words contract)" \
-  verification/cbmc/verify_bundler.c \
-  -DBND_TEST_PROD_CAP \
-  --function proof_bnd_bitset_words \
-  -I native/compiler -I native/runtime \
-  $COMMON_FLAGS --unsigned-overflow-check --unwind 2 --object-bits 12
+schedule_proof "fast_strip_buf" "fast-strip.c (buf_grow & buf_append overflow/OOM)" \
+  "verification/cbmc/verify_fast_strip_buf.c" "$INC_STD" "--unwind 16 --object-bits 12"
 
-echo "All 15 CBMC proofs verified successfully."
+schedule_proof "dts_utf8_equiv" "dts.c (tmt_dts_valid_utf8 == RFC 3629 spec)" \
+  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_utf8_equivalence --unwind 14 --object-bits 12"
+
+schedule_proof "dts_buf_lifecycle" "dts.c (dts_buf_t stack->heap lifecycle & overflow)" \
+  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_buf_lifecycle --unwind 16 --object-bits 12"
+
+schedule_proof "dts_verify_lexer" "dts-verify.h (dv_next lexer bounds & monotonic progress)" \
+  "verification/cbmc/verify_dts_utf8_buf.c" "$INC_STD" "--function proof_dts_verify_lexer_bounds --unwind 7 --object-bits 12"
+
+schedule_proof "lowering_write_bytes" "lowering.c (write_bytes limit & overflow)" \
+  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_write_bytes --unwind 16 --object-bits 12"
+
+schedule_proof "lowering_log_run" "lowering.c (log_run merge & bounds)" \
+  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_log_run --unwind 4 --object-bits 12"
+
+schedule_proof "lowering_enum_bit" "lowering.c (enum_apply bitwise/shift/add/sub no-UB)" \
+  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_enum_apply_no_ub --unwind 4 --object-bits 12"
+
+schedule_proof "lowering_enum_mul" "lowering.c (enum_apply mul/div/mod no-UB)" \
+  "verification/cbmc/verify_lowering_helpers.c" "$INC_LOW" "--function proof_enum_apply_mul_div_no_ub --unwind 4 --object-bits 12"
+
+schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & overflow/OOM)" \
+  "verification/cbmc/verify_analyzer.c" "$INC_STD" "--function proof_an_buf_push --unwind 8 --object-bits 12"
+
+schedule_proof "minifier_buf" "minifier.c (tmt_min_buf_t reserve/append overflow & OOM)" \
+  "verification/cbmc/verify_minifier.c" "$INC_STD" "--function proof_min_buf_lifecycle --unwind 8 --object-bits 12"
+
+schedule_proof "bundler_ht_init" "bundler-internal.h (bnd_u64_set_t init/add/OOM)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_u64_set_init_add --unwind 3 --object-bits 12"
+
+schedule_proof "bundler_ht_grow" "bundler-internal.h (bnd_u64_set_t grow/rehash/collisions/OOM)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD" "--function proof_bnd_u64_set_grow_rehash --unwind 5 --object-bits 12"
+
+schedule_proof "bundler_ht_cap" "bundler-internal.h (bnd_next_ht_cap production cap & overflow)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_TEST_PROD_CAP" "--function proof_bnd_next_ht_cap --unsigned-overflow-check --unwind 2 --object-bits 12"
+
+schedule_proof "bundler_bitset" "bundler-internal.h (bnd_bitset_words contract)" \
+  "verification/cbmc/verify_bundler.c" "$INC_STD -DBND_TEST_PROD_CAP" "--function proof_bnd_bitset_words --unsigned-overflow-check --unwind 2 --object-bits 12"
+
+while [ "$ACTIVE" -gt 0 ]; do
+  wait_oldest_pid
+done
+
+failed=0
+i=1
+while [ "$i" -le "$PROOF_COUNT" ]; do
+  for lf in "${SCRATCH}/${i}_"*.log; do
+    cat "$lf"
+  done
+  for rf in "${SCRATCH}/${i}_"*.rc; do
+    if [ "$(cat "$rf")" != "0" ]; then
+      failed=1
+    fi
+  done
+  i=$((i + 1))
+done
+
+if [ "$failed" != "0" ]; then
+  echo "CBMC verification FAILED." >&2
+  exit 1
+fi
+
+echo "All ${PROOF_COUNT} CBMC proofs verified successfully (jobs=${JOBS}, solver=${solver_id})."

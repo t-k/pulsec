@@ -2,34 +2,111 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+no_cache=${PULSEC_VERIFY_NOCACHE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) no_cache=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 z3=${Z3_EXE:-$(command -v z3 2>/dev/null || true)}
 if [ -z "$z3" ]; then
   echo "z3 not found in PATH (install via 'brew install z3' or 'apt-get install z3')" >&2
   exit 1
 fi
 
-printf '[z3] tmt_simd_scan.h NEON & SSE2 == scalar equivalence ... '
-out=$("$z3" verification/smt/verify_simd_equiv.smt2 2>&1)
-unsat_count=$(printf '%s\n' "$out" | grep -c '^unsat$' || true)
-other_count=$(printf '%s\n' "$out" | grep -cv '^unsat$' || true)
+sha256_stdin() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
 
-if [ "$unsat_count" -ne 5 ] || [ "$other_count" -ne 0 ]; then
-  echo "FAILED"
-  printf '%s\n' "$out" >&2
+Z3_VER=$("$z3" --version 2>/dev/null | head -n 1 || echo unknown)
+CACHE_DIR="build/smt-cache"
+mkdir -p "$CACHE_DIR"
+tmp=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+run_smt_bg() {
+  idx=$1
+  key=$2
+  label=$3
+  file=$4
+  expected=$5
+
+  digest=$(
+    {
+      printf 'z3=%s\nkey=%s\nexpected=%s\n' "$Z3_VER" "$key" "$expected"
+      cat "$file"
+    } | sha256_stdin
+  )
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="${CACHE_DIR}/${key}_${digest}.ok"
+  logf="${tmp}/${idx}_${key}.log"
+  rcf="${tmp}/${idx}_${key}.rc"
+
+  if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
+    printf '[z3 %d/2] %-56s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
+    echo 0 >"$rcf"
+    return 0
+  fi
+
+  t0=$(date +%s)
+  out=$("$z3" "$file" 2>&1) || {
+    {
+      printf '[z3 %d/2] %-56s FAILED\n' "$idx" "$label"
+      printf '%s\n' "$out"
+    } >"$logf"
+    echo 1 >"$rcf"
+    return 0
+  }
+  unsat_count=$(printf '%s\n' "$out" | grep -c '^unsat$' || true)
+  other_count=$(printf '%s\n' "$out" | grep -cv '^unsat$' || true)
+  if [ "$unsat_count" -ne "$expected" ] || [ "$other_count" -ne 0 ]; then
+    {
+      printf '[z3 %d/2] %-56s FAILED (got %s unsat, %s other)\n' "$idx" "$label" "$unsat_count" "$other_count"
+      printf '%s\n' "$out"
+    } >"$logf"
+    echo 1 >"$rcf"
+    return 0
+  fi
+  t1=$(date +%s)
+  dt=$((t1 - t0))
+  rm -f "${CACHE_DIR}/${key}_"*.ok
+  printf 'ok\n' >"$stamp"
+  printf '[z3 %d/2] %-56s OK (%s/%s theorems unsat, %ss)\n' "$idx" "$label" "$expected" "$expected" "$dt" >"$logf"
+  echo 0 >"$rcf"
+}
+
+run_smt_bg 1 "simd_scan" "tmt_simd_scan.h NEON & SSE2 == scalar equivalence" "verification/smt/verify_simd_equiv.smt2" 5 &
+p1=$!
+run_smt_bg 2 "analyzer_simd" "analyzer.c NEON nibble-table + bigram == scalar equivalence" "verification/smt/verify_analyzer_simd.smt2" 4 &
+p2=$!
+
+wait "$p1" || true
+wait "$p2" || true
+
+failed=0
+for idx in 1 2; do
+  for lf in "${tmp}/${idx}_"*.log; do
+    cat "$lf"
+  done
+  for rf in "${tmp}/${idx}_"*.rc; do
+    if [ "$(cat "$rf")" != "0" ]; then
+      failed=1
+    fi
+  done
+done
+
+if [ "$failed" != "0" ]; then
+  echo "Z3 SMT verification FAILED." >&2
   exit 1
 fi
-
-echo "OK (5/5 theorems unsat)"
-
-printf '[z3] analyzer.c NEON nibble-table + bigram == scalar equivalence ... '
-out2=$("$z3" verification/smt/verify_analyzer_simd.smt2 2>&1)
-unsat_count2=$(printf '%s\n' "$out2" | grep -c '^unsat$' || true)
-other_count2=$(printf '%s\n' "$out2" | grep -cv '^unsat$' || true)
-
-if [ "$unsat_count2" -ne 4 ] || [ "$other_count2" -ne 0 ]; then
-  echo "FAILED"
-  printf '%s\n' "$out2" >&2
-  exit 1
-fi
-
-echo "OK (4/4 theorems unsat)"
