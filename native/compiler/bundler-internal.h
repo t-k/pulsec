@@ -179,6 +179,7 @@ typedef struct {
   char *ns_alias;          /* export * as ns from '...' (or NULL) */
   char *resolved_path;     /* pre-resolved in parallel Stage 1 worker (disk mode) */
   bool ext_star_ns;        /* external `export *` whose namespace `__ext_star_m<mod>_<req>` is needed at runtime */
+  bool ext_is_esm;         /* true when external specifier resolves to an ES module (needs TDZ `let` in CJS output) */
   char *ext_reexp_holder;  /* unique holder name for CJS output external named re-export (avoids inner shadowing) */
 } bnd_req_t;
 
@@ -191,6 +192,7 @@ typedef struct {
   bool is_namespace;
   bool is_default;
   bool ns_direct_only;     /* true when every ref is a direct non-mutating `ns.prop` read to an existing ESM decl */
+  bool ns_hoisted;         /* true when CJS namespace binding was hoisted before module bodies in chunk */
   /* Linked target (resolved during Stage 2): */
   int32_t origin_mod;      /* defining module index, or -1 if external/CJS */
   int32_t origin_decl_sym; /* index into origin_mod->decls[], or -1 */

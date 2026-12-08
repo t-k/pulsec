@@ -5442,7 +5442,8 @@ test('ESM semantics regressions (8c2d6b4 follow-up)', async () => {
     fs.writeFileSync(path.join(rCondR6, 'entry.mjs'), "import * as ns from './bridge.mjs'; export const hasV = 'v' in ns;\n");
     for (const cfg of esmConfigs83689) {
       const res = bundle({ entries: ['entry.mjs'], cwd: rCondR6, format: 'esm', splitting: cfg.splitting, treeshake: true, minify: cfg.minify, external: ['uni-a', 'uni-b'] });
-      assert.ok(!res.chunks.some((c) => c.code.includes('["v"]:')), `R6 JSON \\u0061 vs u0061 must not emit same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      assert.ok(!res.chunks.some((c) => /,\s*\{\s*\["v"\]:/.test(c.code)), `R6 JSON \\u0061 vs u0061 must not emit unconditional same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      assert.ok(res.chunks.some((c) => c.code.includes('--conditions=') && c.code.includes('"a"') && c.code.includes('"u0061"')), `R6 JSON \\u0061 vs u0061 must distinguish escaped "a" from literal "u0061" at runtime (splitting=${cfg.splitting} minify=${cfg.minify})`);
     }
 
     const rCondR5 = path.join(dir, 'cond-r5');
@@ -5471,9 +5472,10 @@ test('ESM semantics regressions (8c2d6b4 follow-up)', async () => {
       fs.mkdirSync(outDir, { recursive: true });
       for (const ch of res.chunks) fs.writeFileSync(path.join(outDir, ch.fileName), ch.code);
       const mod = await import(pathToFileURL(path.join(outDir, 'entry.js')).href);
-      /* In Node (neither custom.x nor custom active), both resolve to two.mjs; ensure bundle didn't falsely put 'v' in same_keys */
-      assert.equal(typeof mod.hasV, 'boolean', `R5 dotted vs nested condition path builds cleanly (splitting=${cfg.splitting} minify=${cfg.minify})`);
-      assert.ok(!res.chunks.some((c) => c.code.includes('["v"]:')), `R5 dotted vs nested condition path must not emit same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      /* In Node (neither custom.x nor custom active), both resolve to two.mjs; ensure bundle didn't emit unconditional same_keys for v */
+      assert.equal(mod.hasV, true, `R5 dotted vs nested condition path converges in default Node (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      assert.ok(!res.chunks.some((c) => /,\s*\{\s*\["v"\]:/.test(c.code)), `R5 dotted vs nested condition path must not emit unconditional same_keys for v (splitting=${cfg.splitting} minify=${cfg.minify})`);
+      assert.ok(res.chunks.some((c) => c.code.includes('--conditions=') && c.code.includes('"custom.x"') && c.code.includes('"custom"')), `R5 dotted vs nested condition path must distinguish "custom.x" from nested "custom"+"x" at runtime (splitting=${cfg.splitting} minify=${cfg.minify})`);
     }
 
     /* R7 regressions: CJS-only require() never triggers __esModule/ownKeys, non-enumerable __esModule default,

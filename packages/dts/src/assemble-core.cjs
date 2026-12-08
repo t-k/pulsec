@@ -1551,11 +1551,38 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     return null;
   };
 
+  const inferDefaultResolutionMode = referrer => {
+    const p = toPosix(referrer || '');
+    if (/\.(?:d\.cts|cts|cjs)$/i.test(p)) return 'require';
+    if (/\.(?:d\.mts|mts|mjs)$/i.test(p)) return 'import';
+    let dir = path.posix.dirname(p);
+    for (let guard = 0; guard < 32; guard++) {
+      const pj = readFileText(normalizeVirtualPath(path.posix.join(dir, 'package.json')));
+      if (pj !== null) {
+        try {
+          const parsed = JSON.parse(pj);
+          if (parsed && parsed.type === 'module') return 'import';
+          if (parsed && parsed.type === 'commonjs') return 'require';
+        } catch {
+          // ignore invalid package.json
+        }
+        return null;
+      }
+      const parent = path.posix.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return null;
+  };
+
+  const effectiveMode = resolutionMode || inferDefaultResolutionMode(fromFile);
+
   const resolveExtDtsEntry = (pkgSpec, referrer) => {
     if (isRelativeSpec(pkgSpec)) {
       const entry = resolveRelativeDts(referrer, pkgSpec, null);
       return entry ? { entryPath: entry, pkgDir: null } : null;
     }
+    const modeForRef = resolutionMode || inferDefaultResolutionMode(referrer);
     const parts = pkgSpec.startsWith('@') ? pkgSpec.split('/').slice(0, 2) : [pkgSpec.split('/')[0]];
     const pkgName = parts.join('/');
     const subpath = pkgSpec.slice(pkgName.length);
@@ -1563,13 +1590,13 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     for (let guard = 0; guard < 32; guard++) {
       const pkgDir = normalizeVirtualPath(path.posix.join(curDir, 'node_modules', pkgName));
       const pkgJsonText = readFileText(normalizeVirtualPath(path.posix.join(pkgDir, 'package.json')));
-      const activeConds = resolutionMode === 'require'
-        ? new Set(['types', 'require', 'default'])
-        : resolutionMode === 'import'
-          ? new Set(['types', 'import', 'default'])
-          : new Set(['types', 'import', 'default', 'require']);
+      const condSets = modeForRef === 'require'
+        ? [new Set(['types', 'require', 'default'])]
+        : modeForRef === 'import'
+          ? [new Set(['types', 'import', 'default'])]
+          : [new Set(['types', 'import', 'default']), new Set(['types', 'require', 'default'])];
       const EXPORT_BLOCKED = Symbol('blocked');
-      const resolveExportTarget = (exp, wildcardVal) => {
+      const resolveExportTargetWithConds = (exp, wildcardVal, activeConds) => {
         if (exp === null) return EXPORT_BLOCKED;
         if (!exp) return null;
         if (typeof exp === 'string') {
@@ -1578,7 +1605,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         }
         if (Array.isArray(exp)) {
           for (const item of exp) {
-            const hit = resolveExportTarget(item, wildcardVal);
+            const hit = resolveExportTargetWithConds(item, wildcardVal, activeConds);
             if (hit === EXPORT_BLOCKED) return EXPORT_BLOCKED;
             if (hit) return hit;
           }
@@ -1587,10 +1614,18 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         if (typeof exp === 'object') {
           for (const key of Object.keys(exp)) {
             if (!activeConds.has(key)) continue;
-            const hit = resolveExportTarget(exp[key], wildcardVal);
+            const hit = resolveExportTargetWithConds(exp[key], wildcardVal, activeConds);
             if (hit === EXPORT_BLOCKED) return EXPORT_BLOCKED;
             if (hit) return hit;
           }
+        }
+        return null;
+      };
+      const resolveExportTarget = (exp, wildcardVal) => {
+        for (const activeConds of condSets) {
+          const hit = resolveExportTargetWithConds(exp, wildcardVal, activeConds);
+          if (hit === EXPORT_BLOCKED) return EXPORT_BLOCKED;
+          if (hit) return hit;
         }
         return null;
       };
@@ -1699,17 +1734,21 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     return null;
   };
 
-  const missKey = `miss:${resolutionMode || ''}\0${spec}\0${path.posix.dirname(toPosix(fromFile))}`;
+  const missKey = `miss:${effectiveMode || 'auto'}\0${spec}\0${path.posix.dirname(toPosix(fromFile))}`;
   if (cache.has(missKey)) return cache.get(missKey);
   const resolvedEntry = resolveExtDtsEntry(spec, fromFile);
   if (!resolvedEntry) {
     const empty = new Map();
+    empty.allNames = new Set();
+    empty.hasOpaqueStar = true;
     cache.set(missKey, empty);
     return empty;
   }
   const entryKey = `entry:${resolvedEntry.entryPath}\0${resolvedEntry.pkgDir || ''}`;
   if (cache.has(entryKey)) return cache.get(entryKey);
   const out = new Map(); // exportedName -> { kind: 'type'|'namespace', tp, nsMembers, ctx }
+  out.allNames = new Set();
+  out.hasOpaqueStar = false;
   cache.set(entryKey, out);
 
   if (!cache._fileExportsCache) cache._fileExportsCache = new Map();
@@ -1879,6 +1918,10 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
       return null;
     };
     for (const e of parsed.explicitExports) {
+      if (e.exported && e.exported !== 'default') {
+        if (!modOut.allNames) modOut.allNames = new Set();
+        modOut.allNames.add(e.exported);
+      }
       if (e.kind === 'decl' && e.name) {
         const ent = makeLocalEntry(e.name);
         if (ent && !modOut.has(e.exported)) modOut.set(e.exported, ent);
@@ -1921,12 +1964,24 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
           for (const [k, v] of subMap.entries()) {
             if (k !== 'default' && !modOut.has(k)) modOut.set(k, v);
           }
+          if (subMap.allNames) {
+            if (!modOut.allNames) modOut.allNames = new Set();
+            for (const k of subMap.allNames) if (k !== 'default') modOut.allNames.add(k);
+          }
+          if (subMap.hasOpaqueStar) modOut.hasOpaqueStar = true;
+        } else {
+          modOut.hasOpaqueStar = true;
         }
       } else if (st.isExternal && st.spec) {
         const sub = discoverExternalTypeNames(st.spec, dtsPath, fileMap, cache);
         for (const [k, v] of sub.entries()) {
           if (k !== 'default' && !modOut.has(k)) modOut.set(k, v);
         }
+        if (sub.allNames) {
+          if (!modOut.allNames) modOut.allNames = new Set();
+          for (const k of sub.allNames) if (k !== 'default') modOut.allNames.add(k);
+        }
+        if (sub.hasOpaqueStar) modOut.hasOpaqueStar = true;
       }
     }
     return modOut;
@@ -1936,6 +1991,10 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
   for (const [k, info] of rawExports.entries()) {
     if (k !== 'default') out.set(k, info);
   }
+  if (rawExports.allNames) {
+    for (const k of rawExports.allNames) if (k !== 'default') out.allNames.add(k);
+  }
+  out.hasOpaqueStar = !!rawExports.hasOpaqueStar;
   return out;
 }
 
@@ -2143,7 +2202,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   };
 
   const collectUnshadowedExtStarsForName = (startFile, name, inheritedTypeOnly = false, seen = new Set()) => {
-    const out = []; // { spec, isType }
+    const out = []; // { spec, isType, attrs, sourceFile }
     const walk = (f, typeFlag) => {
       if (seen.has(f)) return;
       seen.add(f);
@@ -2151,7 +2210,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       if (!m || namesExplicitly(m, name)) return;
       for (const st of m.allStars) {
         if (st.isExternal) {
-          out.push({ spec: st.spec, isType: !!(typeFlag || st.isType), attrs: st.attrs || null });
+          out.push({ spec: st.spec, isType: !!(typeFlag || st.isType), attrs: st.attrs || null, sourceFile: f });
         } else {
           walk(st.target, !!(typeFlag || st.isType));
         }
@@ -2702,23 +2761,40 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
     }
     const allExtStars = collectUnshadowedExtStarsForName(targetFile, '__pulsec_probe_unshadowed__', false);
-    const extValStars = uniqueStrings(
-      allExtStars
-        .filter(s => !s.isType)
-        .map(s => s.spec),
-    );
+    const entryIsCjsDts = /\.(?:d\.cts|cts|cjs)$/i.test(toPosix(entry || ''));
+    const entryIsEsmDts = /\.(?:d\.mts|mts|mjs)$/i.test(toPosix(entry || ''));
+    const effectiveStarAttrs = st => {
+      if (st.attrs) return st.attrs;
+      const sf = toPosix(st.sourceFile || targetFile || '');
+      if (/\.(?:d\.cts|cts|cjs)$/i.test(sf) && !entryIsCjsDts) return ' with { "resolution-mode": "require" }';
+      if (/\.(?:d\.mts|mts|mjs)$/i.test(sf) && !entryIsEsmDts) return ' with { "resolution-mode": "import" }';
+      return null;
+    };
+    const seenValStarKeys = new Set();
+    const extValStars = [];
+    let hasTypeOnlyExtStar = false;
+    for (const s of allExtStars) {
+      if (s.isType) { hasTypeOnlyExtStar = true; continue; }
+      const effAttrs = effectiveStarAttrs(s);
+      const key = `${s.spec}\0${effAttrs || ''}`;
+      if (!seenValStarKeys.has(key)) {
+        seenValStarKeys.add(key);
+        extValStars.push({ spec: s.spec, attrs: effAttrs, sourceFile: s.sourceFile || targetFile });
+      }
+    }
     const extStarTypes = new Map();
     for (const st of allExtStars) {
-      const discovered = discoverExternalTypeNames(st.spec, targetFile, fileMap, extTypeCache, extractResolutionMode(st.attrs));
+      const effAttrs = effectiveStarAttrs(st);
+      const discovered = discoverExternalTypeNames(st.spec, st.sourceFile || targetFile, fileMap, extTypeCache, extractResolutionMode(effAttrs));
       for (const [expName, info] of discovered.entries()) {
         if (out.has(expName) || extStarTypes.has(expName) || expName === 'default') continue;
         if (renderModuleName(expName) !== expName || RESERVED_WORDS.has(expName)) continue;
-        const rec = ensureExtBinding(st.spec, 'named', expName, `_${namespaceLocalName(expName)}_t`, true, st.attrs);
-        extStarTypes.set(expName, { globalName: rec.globalLocal, info, spec: st.spec, attrs: st.attrs });
+        const rec = ensureExtBinding(st.spec, 'named', expName, `_${namespaceLocalName(expName)}_t`, true, effAttrs);
+        extStarTypes.set(expName, { globalName: rec.globalLocal, info, spec: st.spec, attrs: effAttrs, sourceFile: st.sourceFile || targetFile });
       }
     }
-    const starBindings = extValStars.map(spec => ensureExtBinding(spec, 'ns', '*', '_star', false));
-    return { members: out, starBindings, extStarTypes };
+    const starBindings = extValStars.map(s => ({ ...ensureExtBinding(s.spec, 'ns', '*', '_star', false, s.attrs), sourceFile: s.sourceFile }));
+    return { members: out, starBindings, extStarTypes, hasTypeOnlyExtStar };
   };
 
   for (let i = 0; i < internalNamespaces.length; i++) {
@@ -2726,6 +2802,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     internalNamespaces[i].members = info.members;
     internalNamespaces[i].starBindings = info.starBindings;
     internalNamespaces[i].extStarTypes = info.extStarTypes;
+    internalNamespaces[i].hasTypeOnlyExtStar = info.hasTypeOnlyExtStar;
   }
 
   // Pre-7a preparation for synthesized namespaces with unresolved external value stars (`starBindings.length > 0`):
@@ -3063,8 +3140,47 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
     }
   };
+  const buildExportImportStarPlan = ns => {
+    const starBindings = ns.starBindings || [];
+    if (starBindings.length === 0 || ns.hasTypeOnlyExtStar) return null;
+    const subExports = ns.members;
+    const starMaps = [];
+    const nameCounts = new Map();
+    const starGlobals = new Set(starBindings.map(sb => sb.globalLocal));
+    for (const sb of starBindings) {
+      if (sb.isType) return null;
+      const discovered = discoverExternalTypeNames(sb.spec, sb.sourceFile || ns.targetFile, fileMap, extTypeCache, extractResolutionMode(sb.attrs));
+      if (!discovered || discovered.hasOpaqueStar || !discovered.allNames || discovered.allNames.size === 0) return null;
+      for (const k of discovered.allNames) {
+        if (k === 'default' || subExports.has(k)) continue;
+        if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k)) return null;
+        nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+      }
+      starMaps.push({ sb, discovered });
+    }
+    const importLines = [];
+    const emitted = new Set();
+    for (const { sb, discovered } of starMaps) {
+      for (const k of discovered.allNames) {
+        if (k === 'default' || subExports.has(k) || emitted.has(k)) continue;
+        if (nameCounts.get(k) !== 1) continue;
+        emitted.add(k);
+        importLines.push(`    export import ${k} = ${sb.globalLocal}.${k};`);
+      }
+    }
+    return importLines;
+  };
+
+  const exportImportStarPlanByNs = new Map();
   for (const ns of internalNamespaces) {
-    if (ns.starBindings && ns.starBindings.length > 0) prewarmNonInstantiatedNs(ns);
+    if (ns.starBindings && ns.starBindings.length > 0) {
+      const plan = buildExportImportStarPlan(ns);
+      if (plan) {
+        exportImportStarPlanByNs.set(ns.globalName, plan);
+      } else {
+        prewarmNonInstantiatedNs(ns);
+      }
+    }
   }
 
   // 7. Emit final bundled `.d.ts`.
@@ -3337,6 +3453,33 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const extStarTypes = ns.extStarTypes || null;
 
     if (starBindings.length > 0) {
+      const exportImportPlan = exportImportStarPlanByNs.get(ns.globalName);
+      if (exportImportPlan) {
+        const valueItems = [];
+        const typeItems = [];
+        for (const [expName, rec] of subExports.entries()) {
+          const spec = expName === rec.globalName ? expName : `${rec.globalName} as ${renderModuleName(expName)}`;
+          if (rec.typeOnly) typeItems.push(spec);
+          else valueItems.push(spec);
+        }
+        const bodyLines = [];
+        if (valueItems.length > 0) bodyLines.push(`    export { ${valueItems.join(', ')} };`);
+        if (typeItems.length > 0) bodyLines.push(`    export type { ${typeItems.join(', ')} };`);
+        for (const line of exportImportPlan) bodyLines.push(line);
+        const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;
+        if (inlineExport) {
+          chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
+          hasAnyExport = true;
+        } else {
+          chunks.push(`declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);
+          if (ns.exported) {
+            const spec = ns.exportAlias === ns.globalName ? ns.globalName : `${ns.globalName} as ${renderModuleName(ns.exportAlias)}`;
+            chunks.push(ns.typeOnly ? `export type { ${spec} };` : `export { ${spec} };`);
+            hasAnyExport = true;
+          }
+        }
+        continue;
+      }
       // Target module has unresolved external value stars (`export * from "lib"`):
       // Emit `declare var NS: [typeof NS$own & ] Omit<typeof _star, "default" | ...>` merged with non-instantiated `declare namespace NS`!
       const valueItems = [];

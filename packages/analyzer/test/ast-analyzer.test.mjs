@@ -424,3 +424,22 @@ test('Round 5 review fixes: static block var require isolation, for-loop lexical
   }
 });
 
+test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-line do-while ASI, and hoisted var/function shadowing', () => {
+  for (const [src, expectedUsed] of [
+    // #7: for-await, labeled block body, same-line do-while ASI
+    ['import { dep } from "./dep.mjs";\nexport async function run() { for await (const dep of []) {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) label: {} return dep; }\n', true],
+    ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) do {} while (false) return dep; }\n', true],
+    // #8: hoisted var / function declarations after earlier references in the same function
+    ['import { dep } from "./dep.mjs";\nexport function run() { return dep; var dep = 1; }\n', false],
+    ['import { dep } from "./dep.mjs";\nexport function run() { const r = dep(); function dep() { return 1; } return r; }\n', false],
+    ['import { dep } from "./dep.mjs";\nexport function run() { { return dep; } var dep = 1; }\n', false],
+    ['import { dep } from "./dep.mjs";\nexport function run() { return dep; if (false) { var dep = 1; } }\n', false],
+    // Negative check: top-level usage is NOT shadowed by inner function var
+    ['import { dep } from "./dep.mjs";\nexport const x = dep;\nexport function run() { var dep = 1; return dep; }\n', true],
+  ]) {
+    const usage = analyzeModuleSymbolUsage('followup-7-8.mjs', src, analyzeModule(src, { file: 'followup-7-8.mjs' }));
+    assert.equal(usage.bindings.find(b => b.local === 'dep')?.used, expectedUsed, src);
+  }
+});
+

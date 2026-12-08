@@ -1153,3 +1153,93 @@ test('Round 5 review fixes: external CJS getter/missing snapshot, cycle init cas
   }
 });
 
+test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI readonly import, internal CJS namespace reflection, eager __extSnap, and conditional exports convergence', async () => {
+  // #1 [Regression]: external CJS imported after circular dependency must return [undefined, 1] in CJS output (not TDZ ReferenceError)
+  for (const cfg of [
+    { format: 'cjs', splitting: false, minify: false },
+    { format: 'cjs', splitting: false, minify: true },
+    { format: 'esm', splitting: true, minify: false },
+    { format: 'esm', splitting: true, minify: true },
+  ]) {
+    const { value } = await runBundled({
+      'node_modules/pkg-f1/package.json': '{"name":"pkg-f1","main":"./i.cjs"}\n',
+      'node_modules/pkg-f1/i.cjs': 'exports.n = 1;\n',
+      'b.mjs': 'import { get } from "./entry.mjs";\nglobalThis.__f1Obs = get();\n',
+      'entry.mjs': 'import "./b.mjs";\nimport { n as value } from "pkg-f1";\nexport function get() { return value; }\nexport function run() { const r = [globalThis.__f1Obs, get()]; delete globalThis.__f1Obs; return r; }\n',
+    }, cfg, { external: ['pkg-f1'] });
+    assert.deepEqual(value, [undefined, 1], `#1 external CJS after cycle ${JSON.stringify(cfg)}`);
+  }
+
+  // #3: ASI statement starts (`0\nfunction`, `0\nclass`, `0\nlbl:`) and nested class heritage in destructuring default must still block readonly import writes
+  for (const [label, inner] of [
+    ['asi-function', '0\nfunction f() {} /}/.test("x");'],
+    ['asi-class', '0\nclass C {} /}/.test("x");'],
+    ['asi-label', '0\nlbl: {} /}/.test("x");'],
+    ['block-comment-nl', '0 /*\n*/ function f() {} /}/.test("x");'],
+    ['nested-class-extends', 'class A extends class B {} {} /}/.test("x");'],
+  ]) {
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled({
+        'dep.mjs': 'export let count = 7;\nexport const read = () => count;\n',
+        'entry.mjs': `import { count, read } from "./dep.mjs";\nexport function run() { let tail, error = null; try { [count, tail = () => { ${inner} }] = [99]; } catch (e) { error = e.name; } return [error, count, read()]; }\n`,
+      }, cfg);
+      assert.deepEqual(value, ['TypeError', 7, 7], `#3 ${label} ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // #4: internal CJS namespace imported after cycle must be initialized across all formats and match Node pre-eval reflection
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'x.cjs': 'exports.n = 1;\n',
+      'b.mjs': [
+        'import { get } from "./entry.mjs";',
+        'const n = get();',
+        'const sealOk = (() => { try { Object.seal(n); return true; } catch { return false; } })();',
+        'globalThis.__f4 = { ref: n, hasN: "n" in n, val: n.n, ext: Object.isExtensible(n), cfg: Object.getOwnPropertyDescriptor(n, "n")?.configurable, del: Reflect.deleteProperty(n, "n"), sealOk };',
+      ].join('\n') + '\n',
+      'entry.mjs': [
+        'import "./b.mjs";',
+        'import * as n from "./x.cjs";',
+        'export function get() { return n; }',
+        'export function run() { const f = globalThis.__f4; delete globalThis.__f4; return [f.ref === n, f.hasN, f.val, n.n, f.ext, f.cfg, f.del, f.sealOk]; }',
+      ].join('\n') + '\n',
+    }, cfg);
+    assert.deepEqual(value, [true, true, undefined, 1, false, false, false, true], `#4 internal CJS namespace cycle reflection ${JSON.stringify(cfg)}`);
+  }
+
+  // #5: external CJS named import must snapshot getter before later mutation and memoize mutating Proxy get trap
+  for (const cfg of SIX_CONFIGS) {
+    const { value: v1 } = await runBundled({
+      'node_modules/pkg-f5-get/package.json': '{"name":"pkg-f5-get","main":"./i.cjs"}\n',
+      'node_modules/pkg-f5-get/i.cjs': 'let n = 1;\nexports.v = 0;\nObject.defineProperty(exports, "v", { enumerable: true, get() { return n; } });\nexports.bump = () => { n = 3; };\n',
+      'entry.mjs': 'import { v, bump } from "pkg-f5-get";\nexport function run() { bump(); return v; }\n',
+    }, cfg, { external: ['pkg-f5-get'] });
+    assert.equal(v1, 1, `#5 eager getter snapshot before bump ${JSON.stringify(cfg)}`);
+
+    const { value: v2 } = await runBundled({
+      'node_modules/pkg-f5-proxy/package.json': '{"name":"pkg-f5-proxy","main":"./i.cjs"}\n',
+      'node_modules/pkg-f5-proxy/i.cjs': 'let n = 0;\nexports.v = 0;\nmodule.exports = new Proxy({ v: 1 }, { get(t, k, r) { return k === "v" ? ++n : Reflect.get(t, k, r); } });\n',
+      'entry.mjs': 'import { v } from "pkg-f5-proxy";\nexport function run() { return [v, v, v]; }\n',
+    }, cfg, { external: ['pkg-f5-proxy'] });
+    assert.deepEqual(v2, [1, 1, 1], `#5 mutating Proxy get trap memoization ${JSON.stringify(cfg)}`);
+  }
+
+  // #6: conditional exports converging in normal Node (`node`/`default` same origin, only `browser` differs)
+  for (const cfg of SIX_CONFIGS) {
+    const files = {
+      'node_modules/base-f6/package.json': '{"name":"base-f6","type":"module","exports":{"./node":"./node.mjs","./browser":"./browser.mjs"}}\n',
+      'node_modules/base-f6/node.mjs': 'export const x = 22;\n',
+      'node_modules/base-f6/browser.mjs': 'export const x = 11;\n',
+      'node_modules/pkg-f6-a/package.json': '{"name":"pkg-f6-a","type":"module","exports":{".":{"node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-f6-a/node.mjs': 'export * from "base-f6/node";\n',
+      'node_modules/pkg-f6-b/package.json': '{"name":"pkg-f6-b","type":"module","exports":{".":{"browser":"./browser.mjs","node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-f6-b/node.mjs': 'export * from "base-f6/node";\n',
+      'node_modules/pkg-f6-b/browser.mjs': 'export * from "base-f6/browser";\n',
+      'bridge.mjs': 'export * from "pkg-f6-a";\nexport * from "pkg-f6-b";\n',
+      'entry.mjs': 'import * as ns from "./bridge.mjs";\nexport function run() { return ["x" in ns, ns.x]; }\n',
+    };
+    const { value } = await runBundled(files, cfg, { external: ['pkg-f6-a', 'pkg-f6-b'] });
+    assert.deepEqual(value, [true, 22], `#6 conditional exports converge in normal Node ${JSON.stringify(cfg)}`);
+  }
+});
+

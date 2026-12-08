@@ -1766,6 +1766,92 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
       [],
       `${api} r5InferEdge\n${r5InferEdge.code}`,
     );
+
+    // Follow-up #2: ESM project (`"type": "module"`) selects `import` even when `require` appears first; `.d.cts` barrel selects `require` even when `import` appears first
+    {
+      const f2Esm = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/package.json': '{"name":"app","type":"module"}\n',
+          '/v/node_modules/dual-rev/package.json': JSON.stringify({
+            name: 'dual-rev',
+            exports: {
+              require: { types: './types/cjs.d.ts' },
+              import: { types: './types/esm.d.ts' },
+            },
+          }) + '\n',
+          '/v/node_modules/dual-rev/types/cjs.d.ts': 'export interface CjsOnly { c: 1 }\n',
+          '/v/node_modules/dual-rev/types/esm.d.ts': 'export interface EsmOnly { e: 1 }\n',
+          '/v/barrel.d.ts': 'export * from "dual-rev";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(f2Esm.diagnostics, [], `${api} f2Esm`);
+      assert.match(f2Esm.code, /EsmOnly/, `${api} f2Esm must pick import condition`);
+      assert.doesNotMatch(f2Esm.code, /CjsOnly/, `${api} f2Esm must not pick require condition`);
+
+      const f2Cts = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/package.json': '{"name":"app","type":"module"}\n',
+          '/v/node_modules/dual-fwd/package.json': JSON.stringify({
+            name: 'dual-fwd',
+            exports: {
+              import: { types: './types/esm.d.ts' },
+              require: { types: './types/cjs.d.ts' },
+            },
+          }) + '\n',
+          '/v/node_modules/dual-fwd/types/esm.d.ts': 'export interface EsmOnly { e: 1 }\n',
+          '/v/node_modules/dual-fwd/types/cjs.d.ts': 'export interface CjsOnly { c: 1 }\n',
+          '/v/barrel.d.cts': 'export * from "dual-fwd";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
+        },
+      });
+      assert.deepEqual(f2Cts.diagnostics, [], `${api} f2Cts`);
+      assert.match(f2Cts.code, /CjsOnly/, `${api} f2Cts must pick require condition for .d.cts barrel`);
+      assert.doesNotMatch(f2Cts.code, /EsmOnly/, `${api} f2Cts must not pick import condition for .d.cts barrel`);
+    }
+
+    // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`
+    {
+      const extDts = [
+        'declare class Hidden<T = string> { private brand: T; id: T; }',
+        'export type Box<T extends Hidden = Hidden> = { value: T };',
+        'export type ReqBox<T extends Hidden> = { value: T };',
+        'export declare function make(): Box;',
+        'export declare function take(b: Box): void;',
+      ].join('\n') + '\n';
+      const f9Out = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/ext-nom/package.json': '{"name":"ext-nom","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-nom/index.d.ts': extDts,
+          '/v/barrel.d.ts': 'export * from "ext-nom";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(f9Out.diagnostics, [], `${api} f9Out`);
+      const ambientExt = `declare module "ext-nom" {\n${extDts.replace(/^declare /gm, '').replace(/^export declare /gm, 'export ')}}\n`;
+      const okDiags = typecheckSingleDts(f9Out.code, {
+        'use.ts': 'import { ns } from "./bundle"; const b: ns.Box = ns.make(); ns.take(b); type R = ns.ReqBox<ReturnType<typeof ns.make>["value"]>; export type { R };\n',
+        'ambient-ext.d.ts': ambientExt,
+      });
+      assert.deepEqual(
+        okDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} f9 ok\n${f9Out.code}`,
+      );
+      for (const badUse of [
+        'import { ns } from "./bundle"; type Bad = ns.Box<{ id: string }>;\n',
+        'import { ns } from "./bundle"; type Bad = ns.ReqBox<{ id: string }>;\n',
+      ]) {
+        const badDiags = typecheckSingleDts(f9Out.code, {
+          'use.ts': badUse,
+          'ambient-ext.d.ts': ambientExt,
+        });
+        assert.ok(badDiags.some(d => d.code === 2344), `${api} f9 must reject ${badUse} with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${f9Out.code}`);
+      }
+    }
   }
 
   // 2. Byte-for-byte sync guarantee between `src/dts-assemble.cjs` and `packages/dts/src/assemble-core.cjs`
