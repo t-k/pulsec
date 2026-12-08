@@ -155,7 +155,7 @@ function rewriteImportMeta(text, file) {
   let pendingExprBodyParenDepth = 0;
   let rootTernaryDepth = 0;
   let bracketDepth = 0;
-  const parenStack = []; // { kw, forStart, inForLhs, braceDepth, bracketDepth }
+  const parenStack = []; // { kw, forStart, awaitUsingStart, inForLhs, braceDepth, bracketDepth }
   const braceStack = []; // { kind: 'template' | 'expr' | 'block', ternaryDepth: number }
 
   function scanTemplateChunk() {
@@ -288,11 +288,13 @@ function rewriteImportMeta(text, file) {
     }
     // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
     if (ch === '(') {
-      const ctrlKw = (lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with') ? lastKeyword : '';
+      const ctrlKw = lastKeyword;
+      const isFor = ctrlKw === 'for' || ctrlKw === 'for await';
       parenStack.push({
         kw: ctrlKw,
-        forStart: ctrlKw === 'for' ? skipHmrTrivia(text, i + 1) : -1,
-        inForLhs: ctrlKw === 'for',
+        forStart: isFor ? skipHmrTrivia(text, i + 1) : -1,
+        awaitUsingStart: -1,
+        inForLhs: isFor,
         braceDepth: braceStack.length,
         bracketDepth,
       });
@@ -360,21 +362,24 @@ function rewriteImportMeta(text, file) {
       const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
       const inForLhs = !prevWasDot && topParen?.inForLhs &&
         topParen.braceDepth === braceStack.length && topParen.bracketDepth === bracketDepth;
-      const isForDeclaration = inForLhs && start === topParen.forStart &&
-        (word === 'const' || word === 'let' || word === 'var');
+      const atForStart = inForLhs && start === topParen.forStart;
+      if (atForStart && word === 'await') topParen.awaitUsingStart = skipHmrTrivia(text, i);
+      const isForDeclaration = (atForStart && (word === 'const' || word === 'let' || word === 'var')) ||
+        (inForLhs && start === topParen.awaitUsingStart && word === 'using');
+      const isAsyncForBinding = atForStart && topParen.kw === 'for await';
       const isForOf = inForLhs && word === 'of' && !wasExprOp;
       if (isForOf || (inForLhs && word === 'in' && !wasExprOp)) topParen.inForLhs = false;
       allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
-      // Preserve `lastKeyword = 'for'` across `for await (...)`
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
-        lastKeyword = 'for';
+        lastKeyword = 'for await';
       } else if (!prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with')) {
         lastKeyword = word;
       } else {
         lastKeyword = '';
       }
       // Preserve `prevWasExprOp` across `async` in expression position (`= async function() {} / x`)
-      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForDeclaration || isForOf || (word === 'async' && wasExprOp));
+      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForDeclaration || isForOf ||
+        (word === 'async' && wasExprOp && !isAsyncForBinding));
       prevWasDot = false;
       continue;
     }

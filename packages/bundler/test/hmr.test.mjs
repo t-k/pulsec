@@ -456,3 +456,44 @@ test('public HMR patches preserve regex literals after contextual and computed f
     });
   }
 });
+
+test('HMR preserves regex after await-using and for-await bindings', async (t) => {
+  const cases = [
+    ['await using', 'for (await using /* resource */ of of', ''],
+    ['for await', 'for await (async of', 'let async;'],
+  ];
+  for (const [name, header, declarations] of cases) {
+    await t.test(name, async (t) => {
+      if (name === 'await using') {
+        try {
+          new Function('return async function () { for (await using resource of []) {} }');
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          t.skip('await using is unavailable in this Node version');
+          return;
+        }
+      }
+      const initial = 'export async function run() { return false; }\nif (import.meta.hot) import.meta.hot.accept();';
+      const b = createBundler({ entry: 'entry.js', files: { 'entry.js': initial } });
+      const rt = createHmrRuntime(0);
+      rt.register('entry.js', (exports, _req, hot) => {
+        exports.run = async () => false;
+        hot.accept();
+      });
+      rt.require('entry.js');
+      const next = [
+        'export async function run() {',
+        declarations,
+        header + ' /import.meta.hot/.test("import.meta.hot") ? [null] : []) return true;',
+        'return false;',
+        '}',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n');
+      const patch = b.update(['entry.js'], { files: { 'entry.js': next } });
+      assert.equal(patch.type, 'update', JSON.stringify(patch));
+      const applied = rt.applyPatch(patch);
+      assert.equal(applied.action, 'updated', JSON.stringify(applied));
+      assert.equal(await rt.require('entry.js').run(), true);
+    });
+  }
+});
