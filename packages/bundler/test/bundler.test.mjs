@@ -562,3 +562,20 @@ test('P1#3 tree-shaking preserves PURE arg compound-assign/spread, BigInt divisi
   assert.doesNotMatch(r5.code, /dead_arg_marker/);
   assert.equal((await evalEsm(r5.code)).live, 7);
 });
+
+
+test('Terra R1: PURE member callee getter side effects inside arrays/objects are preserved', async () => {
+  const res = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'let getterCalls = 0;',
+        'const obj = { get method() { getterCalls += 1; return () => 1; } };',
+        'const unused = [/*#__PURE__*/ obj.method()];',
+        'export { getterCalls };',
+      ].join('\n') + '\n',
+    },
+  });
+  const mod = await evalEsm(res.code);
+  assert.equal(mod.getterCalls, 1, `PURE obj.method() getter must not be dropped:\n${res.code}`);
+});

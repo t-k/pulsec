@@ -179,3 +179,47 @@ test('P2#8 HMR import.meta rewrite preserves regexes, resolves URLs, handles tem
   assert.equal(patch2.type, 'full-reload');
   assert.ok(Array.isArray(patch2.diagnostics) && patch2.diagnostics.length > 0);
 });
+
+
+test('Terra R1: HMR import.meta rewrite handles regex after if/while/for and division after object/function/class expressions', () => {
+  const b = createBundler({
+    entry: 'entry.js',
+    files: {
+      'entry.js': 'export const ok = 0;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('entry.js', (exports, _req, hot) => {
+    exports.ok = 0;
+    hot.accept();
+  });
+  rt.require('entry.js');
+
+  const patch = b.update(['entry.js'], {
+    files: {
+      'entry.js': [
+        'let ifHit = false;',
+        'if (true) ifHit = /import.meta.url/.test("import.meta.url");',
+        'let whileHit = false;',
+        'while (!whileHit) { if (true) /import.meta.hot/.test("import.meta.hot"); whileHit = true; }',
+        'let forHit = false;',
+        'for (let i = 0; i < 1; i++) /import.meta.url/.test("import.meta.url") && (forHit = true);',
+        'const objDiv = { valueOf() { return 30; } } / import.meta.url.length;',
+        'const fnDiv = function() {} / import.meta.url.length;',
+        'const clsDiv = class {} / import.meta.url.length;',
+        'export { ifHit, whileHit, forHit, objDiv, fnDiv, clsDiv };',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch.type, 'update');
+  const applied = rt.applyPatch(patch);
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  const mod = rt.require('entry.js');
+  assert.equal(mod.ifHit, true);
+  assert.equal(mod.whileHit, true);
+  assert.equal(mod.forHit, true);
+  assert.equal(mod.objDiv, 30 / 'file:///entry.js'.length);
+  assert.ok(Number.isNaN(mod.fnDiv));
+  assert.ok(Number.isNaN(mod.clsDiv));
+});

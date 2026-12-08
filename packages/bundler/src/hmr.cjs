@@ -64,6 +64,11 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'new', 'of', 'await', 'yield', 'do', 'else',
 ]);
 
+const EXPR_OP_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
+  'new', 'of', 'await', 'yield',
+]);
+
 function toModuleUrl(file) {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(file)) return file;
   if (path.isAbsolute(file)) return pathToFileURL(file).href;
@@ -91,7 +96,12 @@ function rewriteImportMeta(text, file) {
   const urlLiteral = JSON.stringify(toModuleUrl(file));
   let allowRegex = true;
   let prevWasDot = false;
-  const templateBraceStack = [];
+  let prevWasExprOp = false;
+  let lastKeyword = '';
+  let pendingExprBody = false;
+  let pendingExprBodyParenDepth = 0;
+  const parenStack = []; // true = control header paren (if/while/for/with), false = expression paren
+  const braceStack = []; // 'template' | 'expr' | 'block'
 
   function scanTemplateChunk() {
     while (i < n) {
@@ -99,15 +109,19 @@ function rewriteImportMeta(text, file) {
       if (tc === '\\' && i + 1 < n) { i += 2; continue; }
       if (tc === '$' && i + 1 < n && text[i + 1] === '{') {
         i += 2;
-        templateBraceStack.push(0);
+        braceStack.push('template');
         allowRegex = true;
         prevWasDot = false;
+        prevWasExprOp = true;
+        lastKeyword = '';
         return;
       }
       if (tc === '`') {
         i++;
         allowRegex = false;
         prevWasDot = false;
+        prevWasExprOp = false;
+        lastKeyword = '';
         return;
       }
       i++;
@@ -154,11 +168,15 @@ function rewriteImportMeta(text, file) {
         }
         allowRegex = false;
         prevWasDot = false;
+        prevWasExprOp = false;
+        lastKeyword = '';
         continue;
       }
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = true;
+      lastKeyword = '';
       continue;
     }
     // Single/double quoted string
@@ -172,6 +190,8 @@ function rewriteImportMeta(text, file) {
       if (i < n) i++;
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       continue;
     }
     // Template literal: skip literal text, but scan expressions inside `${...}`
@@ -180,30 +200,57 @@ function rewriteImportMeta(text, file) {
       scanTemplateChunk();
       continue;
     }
-    // Braces inside template substitutions
+    // Braces: distinguish template substitution end, expression object/fn/class body, and statement blocks
     if (ch === '{') {
-      if (templateBraceStack.length > 0) {
-        templateBraceStack[templateBraceStack.length - 1]++;
+      if (pendingExprBody && pendingExprBodyParenDepth === 0) {
+        braceStack.push('expr');
+        pendingExprBody = false;
+      } else if (prevWasExprOp) {
+        braceStack.push('expr');
+      } else {
+        braceStack.push('block');
       }
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       continue;
     }
     if (ch === '}') {
-      if (templateBraceStack.length > 0) {
-        const top = templateBraceStack[templateBraceStack.length - 1];
-        if (top === 0) {
-          templateBraceStack.pop();
-          i++;
-          scanTemplateChunk();
-          continue;
-        }
-        templateBraceStack[templateBraceStack.length - 1] = top - 1;
+      const top = braceStack.length > 0 ? braceStack.pop() : 'block';
+      if (top === 'template') {
+        i++;
+        scanTemplateChunk();
+        continue;
       }
+      i++;
+      allowRegex = top !== 'expr';
+      prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
+      continue;
+    }
+    // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
+    if (ch === '(') {
+      const isCtrl = lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with';
+      parenStack.push(isCtrl);
+      if (pendingExprBody) pendingExprBodyParenDepth++;
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = true;
+      lastKeyword = '';
+      continue;
+    }
+    if (ch === ')') {
+      const isCtrl = parenStack.length > 0 ? parenStack.pop() : false;
+      if (pendingExprBody && pendingExprBodyParenDepth > 0) pendingExprBodyParenDepth--;
+      i++;
+      allowRegex = isCtrl;
+      prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       continue;
     }
     // Identifier (including `import.meta.hot` / `import.meta.url`)
@@ -216,6 +263,8 @@ function rewriteImportMeta(text, file) {
           segStart = i;
           allowRegex = false;
           prevWasDot = false;
+          prevWasExprOp = false;
+          lastKeyword = '';
           continue;
         }
         if (text.startsWith('url', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
@@ -224,6 +273,8 @@ function rewriteImportMeta(text, file) {
           segStart = i;
           allowRegex = false;
           prevWasDot = false;
+          prevWasExprOp = false;
+          lastKeyword = '';
           continue;
         }
       }
@@ -231,7 +282,20 @@ function rewriteImportMeta(text, file) {
       i++;
       while (i < n && isIdentChar(text[i])) i++;
       const word = text.slice(start, i);
+      if (!prevWasDot && (word === 'function' || word === 'class') && prevWasExprOp) {
+        pendingExprBody = true;
+        pendingExprBodyParenDepth = 0;
+      }
       allowRegex = !prevWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      // Preserve `lastKeyword = 'for'` across `for await (...)`
+      if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
+        lastKeyword = 'for';
+      } else if (!prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with')) {
+        lastKeyword = word;
+      } else {
+        lastKeyword = '';
+      }
+      prevWasExprOp = !prevWasDot && EXPR_OP_KEYWORDS.has(word);
       prevWasDot = false;
       continue;
     }
@@ -241,23 +305,49 @@ function rewriteImportMeta(text, file) {
       while (i < n && (isIdentChar(text[i]) || text[i] === '.')) i++;
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
+      continue;
+    }
+    // Arrow `=>` (following `{` is a block body, not an object literal)
+    if (ch === '=' && i + 1 < n && text[i + 1] === '>') {
+      i += 2;
+      allowRegex = true;
+      prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       continue;
     }
     // Punctuation
-    if (ch === ')' || ch === ']') {
+    if (ch === ']') {
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       i++;
       continue;
     }
     if ((ch === '+' && i + 1 < n && text[i + 1] === '+') || (ch === '-' && i + 1 < n && text[i + 1] === '-')) {
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
+      lastKeyword = '';
       i += 2;
+      continue;
+    }
+    if (ch === ';') {
+      allowRegex = true;
+      prevWasDot = false;
+      prevWasExprOp = false;
+      pendingExprBody = false;
+      lastKeyword = '';
+      i++;
       continue;
     }
     prevWasDot = ch === '.';
     allowRegex = !prevWasDot;
+    prevWasExprOp = !prevWasDot;
+    lastKeyword = '';
     i++;
   }
   const code = segStart === 0 ? text : (out + text.slice(segStart));

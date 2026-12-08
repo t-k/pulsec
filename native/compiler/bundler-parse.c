@@ -1514,11 +1514,8 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
         k = e;
       }
     } else if (k < e && toks[k].kind == BT_IDENT && !(toks[k].flags & BTF_PROP_ACCESS)) {
-      /* Callee must be a simple identifier or dotted member chain `Ident(.Ident)*` before `(` */
+      /* Callee must be a simple identifier before `(` (property access `obj.method()` may invoke a getter). */
       k++;
-      while (k + 1U < e && b_is_p(src, &toks[k], '.') && toks[k + 1U].kind == BT_IDENT) {
-        k += 2U;
-      }
     } else {
       k = e;
     }
