@@ -1,6 +1,6 @@
 {
   "name": "@pulsec/dts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Ultra-fast TypeScript .d.ts generator, multi-entry bundler, and Vite/Rollup plugin powered by pulsec.",
   "keywords": [
     "typescript",
@@ -64,7 +64,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "pulsec": "^0.4.6"
+    "pulsec": "^0.4.7"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"

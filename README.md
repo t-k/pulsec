@@ -106,6 +106,7 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `sourceMap` | `boolean` | `false` | Emit a V3 source map object when `true`. |
 | `experimentalDecorators` | `boolean` | `false` | Enable legacy TypeScript experimental decorators. |
 | `emitDecoratorMetadata` | `boolean` | `false` | Emit design-time decorator metadata. |
+| `useDefineForClassFields` | `boolean` | Target-dependent | Override TypeScript class field semantics in transform mode. Class transforms that differ from native ES2022 field semantics require the optional `typescript` peer. |
 
 ### `emitDeclaration(input, options?)`
 
@@ -179,7 +180,7 @@ npm run build       # or: npm run build:pgo
 npm test
 ```
 
-`npm run build:prebuilt` builds the platform package for the machine it runs on into `build/prebuilt/`. A release publishes every platform package and then the main package (`scripts/publish-prebuilt.mjs`); the version in `package.json`, `src/compiler.cjs` and `src/compiler-addon.cjs` must agree.
+`npm run build:prebuilt` builds the platform package for the machine it runs on into `build/prebuilt/`. A release publishes every platform package and then the main package (`scripts/publish-prebuilt.mjs`); the version in `package.json`, `src/compiler.cjs` and `src/compiler-addon.cjs` must agree. The root development dependency `pulsec: file:.` lets workspace dependencies use the checkout during `npm ci` before the release reaches npm.
 
 - `native/compiler/` — Native C/C++ implementation (`fast-strip.c`, `lowering.c`, `addon.c`, `validate-js.cc`, `source-map.h`) and KaRaMeL-extracted parser (`generated/`).
 - `native/runtime/` — Runtime headers and SIMD scan helpers (`tmt_simd_scan.h`, `tmt_krml_runtime.h`).
