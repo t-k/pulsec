@@ -4334,7 +4334,7 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
     if (em->js && em->js_len > 0U) {
       const char *js_s = (const char *)em->js;
       size_t jl = em->js_len;
-      if (bnd_contains_bytes(js_s, jl, "module.exports", 14U) ||
+      if (bnd_contains_bytes(js_s, jl, "module", 6U) ||
           bnd_contains_bytes(js_s, jl, "exports[", 8U) ||
           bnd_contains_bytes(js_s, jl, "Object.assign", 13U) ||
           bnd_contains_bytes(js_s, jl, "Object.definePropert", 20U) ||
@@ -4780,6 +4780,10 @@ static void emit_runtime_cond_atom(tmt_min_buf_t *buf, const char *atom, size_t 
     buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node))");
   } else if (alen == 11U && memcmp(atom, "node-addons", 11U) == 0) {
     buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-addons\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-addons[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))");
+  } else if (alen == 11U && memcmp(atom, "module-sync", 11U) == 0) {
+    buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&(() => { var _v = String(process.versions.node).split(\".\").map(Number); return (_v[0] > 22 || (_v[0] === 22 && _v[1] >= 12)); })()&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-experimental-require-module\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-experimental-require-module[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))||");
+    emit_runtime_cond_flag_check(buf, atom, alen);
+    buf_cstr(buf, ")");
   } else if (alen == 7U && memcmp(atom, "browser", 7U) == 0) {
     buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node))?");
     emit_runtime_cond_flag_check(buf, atom, alen);
@@ -13113,6 +13117,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " for (var i = 0; i < ks.length; i++) { var k = ks[i];"
                " if (lz) { var d; try { d = _g(m, k); } catch (_) { d = 0; }"
                " if (d && _h.call(d, \"value\")) { var v = _c && _h.call(_c, k) ? _c[k] : ((v = d.value), (_c && (_c[k] = v)), v); Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
+               " else if (!d && !(k in m)) { if (_c && !_h.call(_c, k)) _c[k] = void 0; Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: _c && _h.call(_c, k) ? _c[k] : void 0 }); }"
                " else Object.defineProperty(o, k, { __proto__: null, enumerable: true, get: ((kk) => () => { if (_c && _h.call(_c, kk)) return _c[kk]; var vv = m[kk]; if (_c) _c[kk] = vv; return vv; })(k) }); }"
                " else { var v, ok = 1; if (_c && _h.call(_c, k)) v = _c[k]; else { try { v = m[k]; if (_c) _c[k] = v; } catch (_) { ok = 0; } }"
                " if (ok) Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v });"

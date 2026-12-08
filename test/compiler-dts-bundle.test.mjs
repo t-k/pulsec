@@ -1832,6 +1832,39 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         [],
         `${api} r1Shadow\n${r1Shadow.code}`,
       );
+
+      // R2 review: untyped package.json defaults to CommonJS (`require` condition), and diamond external stars keep shared binding
+      const r2Untyped = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/package.json': '{"name":"app-untyped"}\n',
+          '/v/node_modules/dual-untyped/package.json': JSON.stringify({
+            name: 'dual-untyped',
+            exports: { '.': { import: { types: './esm.d.ts' }, require: { types: './cjs.d.ts' } } },
+          }) + '\n',
+          '/v/node_modules/dual-untyped/esm.d.ts': 'export interface EsmOnly { e: 1 }\n',
+          '/v/node_modules/dual-untyped/cjs.d.ts': 'export interface CjsOnly { c: 1 }\n',
+          '/v/barrel.d.ts': 'export * from "dual-untyped";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r2Untyped.diagnostics, [], `${api} r2Untyped`);
+      assert.match(r2Untyped.code, /CjsOnly/, `${api} r2Untyped must pick require condition`);
+      assert.doesNotMatch(r2Untyped.code, /EsmOnly/, `${api} r2Untyped must not pick import condition`);
+
+      const r2Diamond = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/ext-a/package.json': '{"name":"ext-a","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-a/index.d.ts': 'export declare const x: 1;\n',
+          '/v/node_modules/ext-b/package.json': '{"name":"ext-b","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-b/index.d.ts': 'export { x } from "ext-a";\n',
+          '/v/barrel.d.ts': 'export * from "ext-a";\nexport * from "ext-b";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r2Diamond.diagnostics, [], `${api} r2Diamond`);
+      assert.match(r2Diamond.code, /export import x =/, `${api} r2Diamond must preserve shared star export x`);
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

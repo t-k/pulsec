@@ -1562,11 +1562,11 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         try {
           const parsed = JSON.parse(pj);
           if (parsed && parsed.type === 'module') return 'import';
-          if (parsed && parsed.type === 'commonjs') return 'require';
+          return 'require';
         } catch {
           // ignore invalid package.json
         }
-        return null;
+        return 'require';
       }
       const parent = path.posix.dirname(dir);
       if (parent === dir) break;
@@ -1594,7 +1594,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         ? [new Set(['types', 'require', 'default'])]
         : modeForRef === 'import'
           ? [new Set(['types', 'import', 'default'])]
-          : [new Set(['types', 'import', 'default']), new Set(['types', 'require', 'default'])];
+          : [new Set(['types', 'require', 'default']), new Set(['types', 'import', 'default'])];
       const EXPORT_BLOCKED = Symbol('blocked');
       const resolveExportTargetWithConds = (exp, wildcardVal, activeConds) => {
         if (exp === null) return EXPORT_BLOCKED;
@@ -1740,6 +1740,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
   if (!resolvedEntry) {
     const empty = new Map();
     empty.allNames = new Set();
+    empty.allNameOrigins = new Map();
     empty.hasOpaqueStar = true;
     cache.set(missKey, empty);
     return empty;
@@ -1748,6 +1749,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
   if (cache.has(entryKey)) return cache.get(entryKey);
   const out = new Map(); // exportedName -> { kind: 'type'|'namespace', tp, nsMembers, ctx }
   out.allNames = new Set();
+  out.allNameOrigins = new Map();
   out.hasOpaqueStar = false;
   cache.set(entryKey, out);
 
@@ -1917,21 +1919,52 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
       }
       return null;
     };
+    const localImportOrigin = new Map();
+    const setOrigin = (expName, origin) => {
+      if (!modOut.allNameOrigins) modOut.allNameOrigins = new Map();
+      if (!modOut.allNameOrigins.has(expName)) modOut.allNameOrigins.set(expName, origin);
+    };
+    for (const imp of parsed.externalImports) {
+      const extMap = discoverExternalTypeNames(imp.spec, dtsPath, fileMap, cache);
+      if (imp.kind === 'named') {
+        for (const it of imp.items) {
+          if (extMap.allNameOrigins && extMap.allNameOrigins.has(it.imported)) {
+            localImportOrigin.set(it.local, extMap.allNameOrigins.get(it.imported));
+          }
+        }
+      }
+    }
+    for (const imp of parsed.internalImports) {
+      const targetDts = checkBoundedTarget(imp.target, rootPkgDir);
+      const subMap = targetDts ? scanFile(targetDts, rootPkgDir) : null;
+      if (imp.kind === 'named' && subMap && subMap.allNameOrigins) {
+        for (const it of imp.items) {
+          if (subMap.allNameOrigins.has(it.imported)) {
+            localImportOrigin.set(it.local, subMap.allNameOrigins.get(it.imported));
+          }
+        }
+      }
+    }
     for (const e of parsed.explicitExports) {
       if (e.exported && e.exported !== 'default') {
         if (!modOut.allNames) modOut.allNames = new Set();
         modOut.allNames.add(e.exported);
       }
       if (e.kind === 'decl' && e.name) {
+        if (e.exported && e.exported !== 'default') setOrigin(e.exported, `${dtsPath}\0${e.name}`);
         const ent = makeLocalEntry(e.name);
         if (ent && !modOut.has(e.exported)) modOut.set(e.exported, ent);
       } else if (e.kind === 'local' && e.local) {
+        if (e.exported && e.exported !== 'default') setOrigin(e.exported, localImportOrigin.get(e.local) || `${dtsPath}\0${e.local}`);
         const ent = makeLocalEntry(e.local) || localImportedEntry.get(e.local);
         if (ent && !modOut.has(e.exported)) modOut.set(e.exported, ent);
       } else if (e.kind === 'intNamed') {
         const targetDts = checkBoundedTarget(e.target, rootPkgDir);
         if (targetDts) {
           const subMap = scanFile(targetDts, rootPkgDir);
+          if (e.exported && e.exported !== 'default') {
+            setOrigin(e.exported, (subMap.allNameOrigins && subMap.allNameOrigins.get(e.imported)) || `${targetDts}\0${e.imported}`);
+          }
           if (subMap.has(e.imported) && !modOut.has(e.exported)) {
             modOut.set(e.exported, subMap.get(e.imported));
           }
@@ -1940,17 +1973,22 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         const targetDts = checkBoundedTarget(e.target, rootPkgDir);
         if (targetDts) {
           const subMap = scanFile(targetDts, rootPkgDir);
+          if (e.exported && e.exported !== 'default') setOrigin(e.exported, `${targetDts}\0*`);
           if (subMap.size > 0 && !modOut.has(e.exported)) {
             modOut.set(e.exported, { kind: 'namespace', tp: null, nsMembers: subMap, ctx: fileCtx });
           }
         }
       } else if (e.kind === 'extNamed' && e.spec) {
         const extMap = discoverExternalTypeNames(e.spec, dtsPath, fileMap, cache);
+        if (e.exported && e.exported !== 'default') {
+          setOrigin(e.exported, (extMap.allNameOrigins && extMap.allNameOrigins.get(e.imported)) || `ext:${e.spec}\0${e.imported}`);
+        }
         if (extMap.has(e.imported) && !modOut.has(e.exported)) {
           modOut.set(e.exported, extMap.get(e.imported));
         }
       } else if (e.kind === 'extNs' && e.spec) {
         const extMap = discoverExternalTypeNames(e.spec, dtsPath, fileMap, cache);
+        if (e.exported && e.exported !== 'default') setOrigin(e.exported, `ext:${e.spec}\0*`);
         if (extMap.size > 0 && !modOut.has(e.exported)) {
           modOut.set(e.exported, { kind: 'namespace', tp: null, nsMembers: extMap, ctx: fileCtx });
         }
@@ -1966,7 +2004,12 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
           }
           if (subMap.allNames) {
             if (!modOut.allNames) modOut.allNames = new Set();
-            for (const k of subMap.allNames) if (k !== 'default') modOut.allNames.add(k);
+            for (const k of subMap.allNames) {
+              if (k !== 'default') {
+                modOut.allNames.add(k);
+                setOrigin(k, (subMap.allNameOrigins && subMap.allNameOrigins.get(k)) || `${targetDts}\0${k}`);
+              }
+            }
           }
           if (subMap.hasOpaqueStar) modOut.hasOpaqueStar = true;
         } else {
@@ -1979,7 +2022,12 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         }
         if (sub.allNames) {
           if (!modOut.allNames) modOut.allNames = new Set();
-          for (const k of sub.allNames) if (k !== 'default') modOut.allNames.add(k);
+          for (const k of sub.allNames) {
+            if (k !== 'default') {
+              modOut.allNames.add(k);
+              setOrigin(k, (sub.allNameOrigins && sub.allNameOrigins.get(k)) || `ext:${st.spec}\0${k}`);
+            }
+          }
         }
         if (sub.hasOpaqueStar) modOut.hasOpaqueStar = true;
       }
@@ -1992,7 +2040,14 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     if (k !== 'default') out.set(k, info);
   }
   if (rawExports.allNames) {
-    for (const k of rawExports.allNames) if (k !== 'default') out.allNames.add(k);
+    for (const k of rawExports.allNames) {
+      if (k !== 'default') {
+        out.allNames.add(k);
+        if (rawExports.allNameOrigins && rawExports.allNameOrigins.has(k)) {
+          out.allNameOrigins.set(k, rawExports.allNameOrigins.get(k));
+        }
+      }
+    }
   }
   out.hasOpaqueStar = !!rawExports.hasOpaqueStar;
   return out;
@@ -3148,7 +3203,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (starBindings.length === 0 || ns.hasTypeOnlyExtStar) return null;
     const subExports = ns.members;
     const starMaps = [];
-    const nameCounts = new Map();
+    const nameOriginByKey = new Map(); // k -> origin string | null (ambiguous)
     const starGlobals = new Set(starBindings.map(sb => sb.globalLocal));
     const ownGlobalNames = new Set();
     for (const rec of subExports.values()) {
@@ -3161,7 +3216,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const k of discovered.allNames) {
         if (k === 'default' || subExports.has(k)) continue;
         if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k) || ownGlobalNames.has(k)) return null;
-        nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+        const origin = (discovered.allNameOrigins && discovered.allNameOrigins.get(k)) || `star:${sb.spec}\0${k}`;
+        if (!nameOriginByKey.has(k)) {
+          nameOriginByKey.set(k, origin);
+        } else if (nameOriginByKey.get(k) !== origin) {
+          nameOriginByKey.set(k, null);
+        }
       }
       starMaps.push({ sb, discovered });
     }
@@ -3170,7 +3230,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     for (const { sb, discovered } of starMaps) {
       for (const k of discovered.allNames) {
         if (k === 'default' || subExports.has(k) || emitted.has(k)) continue;
-        if (nameCounts.get(k) !== 1) continue;
+        if (nameOriginByKey.get(k) === null) continue;
         emitted.add(k);
         importLines.push(`    export import ${k} = ${sb.globalLocal}.${k};`);
       }

@@ -1293,5 +1293,43 @@ test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI r
     }, { format: 'esm', splitting: false, minify: false }, { external: ['pkg-r1-dom-a', 'pkg-r1-dom-b'] });
     assert.deepEqual(value, [true, 22], 'R1 Node with window/document does not falsely activate browser condition');
   }
+
+  // R2 review fixes:
+  // a) External CJS re-export of initially-missing property stays undefined even after bump() adds it
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r2-miss/package.json': '{"name":"pkg-r2-miss","main":"./i.cjs"}\n',
+      'node_modules/pkg-r2-miss/i.cjs': 'if (false) exports.x = 1;\nexports.bump = () => { exports.x = 2; };\n',
+      'bridge.mjs': 'export { x, bump } from "pkg-r2-miss";\n',
+      'entry.mjs': 'import { x, bump } from "./bridge.mjs";\nexport function run() { bump(); return x; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r2-miss'] });
+    assert.equal(value, undefined, `R2 external CJS re-export missing prop stays undefined minify=${minify}`);
+  }
+
+  // b) Internal CJS `module['exports'] = { z: 1 }` exposes `ns.z` and includes 'z' in `Object.keys(ns)`
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'm.cjs': 'module["exports"] = { z: 1 };\n',
+      'entry.mjs': 'import * as ns from "./m.cjs";\nexport function run() { return [ns.z, Object.keys(ns).includes("z")]; }\n',
+    }, cfg);
+    assert.deepEqual(value, [1, true], `R2 internal CJS bracket module["exports"] ${JSON.stringify(cfg)}`);
+  }
+
+  // c) Node 24 `module-sync` condition is active by default, so diverging `module-sync` vs `default` conflicts
+  {
+    const { value } = await runBundled({
+      'node_modules/base-r2-ms/package.json': '{"name":"base-r2-ms","type":"module","exports":{"./def":"./def.mjs","./sync":"./sync.mjs"}}\n',
+      'node_modules/base-r2-ms/def.mjs': 'export const x = 1;\n',
+      'node_modules/base-r2-ms/sync.mjs': 'export const x = 2;\n',
+      'node_modules/pkg-r2-ms-a/package.json': '{"name":"pkg-r2-ms-a","type":"module","exports":{".":{"default":"./def.mjs"}}}\n',
+      'node_modules/pkg-r2-ms-a/def.mjs': 'export * from "base-r2-ms/def";\n',
+      'node_modules/pkg-r2-ms-b/package.json': '{"name":"pkg-r2-ms-b","type":"module","exports":{".":{"module-sync":"./sync.mjs","default":"./def.mjs"}}}\n',
+      'node_modules/pkg-r2-ms-b/def.mjs': 'export * from "base-r2-ms/def";\n',
+      'node_modules/pkg-r2-ms-b/sync.mjs': 'export * from "base-r2-ms/sync";\n',
+      'bridge.mjs': 'export * from "pkg-r2-ms-a";\nexport * from "pkg-r2-ms-b";\n',
+      'entry.mjs': 'import * as ns from "./bridge.mjs";\nexport function run() { return ["x" in ns, ns.x]; }\n',
+    }, { format: 'esm', splitting: false, minify: false }, { external: ['pkg-r2-ms-a', 'pkg-r2-ms-b'] });
+    assert.deepEqual(value, [false, undefined], 'R2 Node 24 module-sync condition divergence conflicts');
+  }
 });
 

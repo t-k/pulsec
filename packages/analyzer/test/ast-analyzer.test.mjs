@@ -437,8 +437,11 @@ test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-lin
     ['import { dep } from "./dep.mjs";\nexport function run() { return dep; if (false) { var dep = 1; } }\n', false],
     // Negative check: top-level usage is NOT shadowed by inner function var
     ['import { dep } from "./dep.mjs";\nexport const x = dep;\nexport function run() { var dep = 1; return dep; }\n', true],
-    // R1 review fixes: value `var` must not erase type-space reference, and `do {} while (false); else dep();` keeps `for` scope
+    // R1/R2 review fixes: value `var` vs type-space symmetry (before & after), class type shadowing, and `do {} while (false); else dep();`
     ['import type { dep } from "./dep.ts";\nexport function run() { const a: dep = 1 as any; var dep = 1; return [a, dep]; }\n', true],
+    ['import type { dep } from "./dep.ts";\nexport function run() { var dep = 1; const a: dep = 1 as any; return [a, dep]; }\n', true],
+    ['import type { dep } from "./dep.ts";\nexport function run() { const a: dep = 1 as any; class dep {} return [a, dep]; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport function run() { class dep {} const a: dep = 1 as any; return [a, dep]; }\n', false],
     ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) if (true) do {} while (false); else dep(); }\n', false],
   ]) {
     const fname = src.includes('import type') ? 'followup-7-8.ts' : 'followup-7-8.mjs';

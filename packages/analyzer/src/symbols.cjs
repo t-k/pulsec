@@ -426,9 +426,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
   // Block/arrow shadowing stack: each entry is { id, names: Set<string>, kind: 'block' | 'arrowExpr', braceDepth, parenDepth, bracketDepth }
   let nextScopeId = 0;
-  const scopeStack = [{ id: 0, names: new Set(), kind: 'root', braceDepth: 0, parenDepth: 0, bracketDepth: 0 }];
+  const scopeStack = [{ id: 0, names: new Set(), typeNames: new Set(), kind: 'root', braceDepth: 0, parenDepth: 0, bracketDepth: 0 }];
   const pushScope = (entry) => {
     entry.id = ++nextScopeId;
+    if (!entry.typeNames) entry.typeNames = new Set();
     scopeStack.push(entry);
   };
   const bindingRefScopes = new Map();
@@ -466,16 +467,16 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let prevWasFor = false;
   let prevWasStmtStartIdent = false;
 
-  const retroShadowBinding = (name, targetScopeId, declKind) => {
+  const retroShadowBinding = (name, targetScopeId, shadowValue, shadowType) => {
     const binding = bindingsByLocal.get(name);
     if (!binding || binding.references.length === 0) return;
-    const valueOnlyDecl = declKind === 'var' || declKind === 'fn' || declKind === 'lex';
     const refScopes = bindingRefScopes.get(binding);
     if (!refScopes || refScopes.length !== binding.references.length) return;
     let writeIdx = 0;
     for (let r = 0; r < binding.references.length; r++) {
       const ref = binding.references[r];
-      const shadowedByDecl = refScopes[r].includes(targetScopeId) && !(valueOnlyDecl && ref.kind === 'type');
+      const isTypeRef = ref.kind === 'type';
+      const shadowedByDecl = refScopes[r].includes(targetScopeId) && (isTypeRef ? shadowType : shadowValue);
       if (shadowedByDecl) continue;
       if (writeIdx !== r) {
         binding.references[writeIdx] = ref;
@@ -492,22 +493,24 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
   const addDeclaredName = (name, declKind) => {
     if (scopeStack.length <= 1) return;
+    const isClass = declKind === 'class';
     if (declKind === 'var') {
       for (let s = scopeStack.length - 1; s >= 1; s--) {
         if (scopeStack[s].isFn) {
           scopeStack[s].names.add(name);
-          retroShadowBinding(name, scopeStack[s].id, declKind);
+          retroShadowBinding(name, scopeStack[s].id, true, false);
           return;
         }
       }
       const top = scopeStack[scopeStack.length - 1];
       top.names.add(name);
-      retroShadowBinding(name, top.id, declKind);
+      retroShadowBinding(name, top.id, true, false);
       return;
     }
     const top = scopeStack[scopeStack.length - 1];
     top.names.add(name);
-    retroShadowBinding(name, top.id, declKind);
+    if (isClass) top.typeNames.add(name);
+    retroShadowBinding(name, top.id, true, isClass);
   };
 
   const popExpiredForScopes = (onStmtEnd) => {
@@ -585,9 +588,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     else popExpiredForScopes(true);
   };
 
-  const isShadowed = name => {
+  const isShadowed = (name, isTypeRef) => {
     for (let s = scopeStack.length - 1; s >= 1; s--) {
-      if (scopeStack[s].names.has(name)) return true;
+      if (isTypeRef ? scopeStack[s].typeNames.has(name) : scopeStack[s].names.has(name)) return true;
     }
     return false;
   };
@@ -1115,7 +1118,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         continue;
       }
 
-      if (expectingDeclKind === 'var' || expectingDeclKind === 'lex' || expectingDeclKind === 'fn') {
+      if (expectingDeclKind === 'var' || expectingDeclKind === 'lex' || expectingDeclKind === 'fn' || expectingDeclKind === 'class') {
         addDeclaredName(word, expectingDeclKind);
         expectingDeclKind = '';
         justDeclaredVar = true;
@@ -1146,7 +1149,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       if (kw === 'function' || kw === 'class') {
-        expectingDeclKind = stmtStart ? 'fn' : 'expr';
+        expectingDeclKind = stmtStart ? (kw === 'class' ? 'class' : 'fn') : 'expr';
         pendingExprFnOrClass = !stmtStart;
         if (kw === 'function') expectingFnParams = true;
         if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
@@ -1178,11 +1181,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isExportAlias = inExportNamed && prevWord === 'as';
         if (!isObjPropKey && !isExportAlias) {
           const binding = bindingsByLocal.get(word);
-          if (binding && !isShadowed(word)) {
+          const isTypePos = !!(binding && (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
+          if (binding && !isShadowed(word, isTypePos)) {
             let refKind = binding.isType ? 'type' : 'value';
             if (inExportNamed) {
               refKind = 'reexport';
-            } else if (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements') {
+            } else if (isTypePos) {
               refKind = 'type';
             } else if (nextCh === '(') {
               refKind = 'call';
