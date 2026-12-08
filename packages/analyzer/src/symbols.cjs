@@ -647,7 +647,11 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   };
 
   const isShadowed = (name, isTypeRef) => {
-    if (isTypeRef && ((typeStmtTypeParams && typeStmtTypeParams.has(name)) || (activeTypeParamList && activeTypeParamList.has(name)))) return true;
+    if (isTypeRef && ((typeStmtTypeParams && typeStmtTypeParams.has(name)) ||
+                      (activeTypeParamList && activeTypeParamList.has(name)) ||
+                      (pendingBlockTypeNames.length > 0 && pendingBlockTypeNames.includes(name)))) {
+      return true;
+    }
     for (let s = scopeStack.length - 1; s >= 1; s--) {
       if (isTypeRef ? scopeStack[s].typeNames.has(name) : scopeStack[s].names.has(name)) return true;
     }
@@ -757,7 +761,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (c === 36 && i + 1 < len && code.charCodeAt(i + 1) === 123) {
           i += 2;
           tmplBraceStack.push(braceDepth);
-          braceDepth++;
+          if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && !inFnParamList && prevClosedNonCtrlParen) {
+        inVarTypeAnnot = false;
+      }
+      braceDepth++;
           pushScope({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth });
           canStartRegex = true;
           break;
@@ -826,8 +833,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const names = [];
         collectPatternBindingsFromParen(code, i, len, names);
         pendingArrowNames = names;
-        if (names.length > 0) {
-          pushScope({ names: new Set(names), kind: 'param', braceDepth, parenDepth, bracketDepth });
+        if (names.length > 0 || pendingBlockTypeNames.length > 0) {
+          pushScope({ names: new Set(names), typeNames: new Set(pendingBlockTypeNames), kind: 'param', braceDepth, parenDepth, bracketDepth });
         }
       }
       prevNonWs = '(';
@@ -910,6 +917,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         collectPatternNamesInSpan(code, i + 1, close - 1, names, true);
         for (let p = 0; p < names.length; p++) addDeclaredName(names[p], declK);
         expectingDeclKind = '';
+      }
+      if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && !inFnParamList && prevClosedNonCtrlParen) {
+        inVarTypeAnnot = false;
       }
       braceDepth++;
       if (inFnParamList) {
@@ -1001,7 +1011,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           if (c === 36 && i + 1 < len && code.charCodeAt(i + 1) === 123) {
             i += 2;
             tmplBraceStack.push(braceDepth);
-            braceDepth++;
+            if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && !inFnParamList && prevClosedNonCtrlParen) {
+        inVarTypeAnnot = false;
+      }
+      braceDepth++;
             pushScope({ names: new Set(), kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: false });
             canStartRegex = true;
             break;
@@ -1117,10 +1130,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (cc === 61 && i + 1 < len && code.charCodeAt(i + 1) === 62) {
       const nextTok = skipTrivia(code, i + 2, len);
       const isBlockBody = nextTok < len && code.charCodeAt(nextTok) === 123;
-      if (pendingArrowNames && !isBlockBody) {
-        const names = new Set(pendingArrowNames);
+      if ((pendingArrowNames || pendingBlockTypeNames.length > 0) && !isBlockBody) {
+        const names = new Set(pendingArrowNames || []);
+        const typeNames = new Set(pendingBlockTypeNames);
         pendingArrowNames = null;
-        pushScope({ names, kind: 'arrowExpr', braceDepth, parenDepth, bracketDepth });
+        pendingBlockTypeNames = [];
+        pushScope({ names, typeNames, kind: 'arrowExpr', braceDepth, parenDepth, bracketDepth });
       }
       prevNonWs = '=>';
       prevWord = '';
@@ -1198,7 +1213,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
       if (kw === 'const' || kw === 'let' || kw === 'var') {
         expectingDeclKind = kw === 'var' ? 'var' : 'lex';
-        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
+        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; typeStmtTypeParams = null; }
         prevNonWs = 'kw';
         prevWord = kw;
         canStartRegex = false;
@@ -1219,7 +1234,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         expectingDeclKind = stmtStart ? (kw === 'class' ? 'class' : 'fn') : 'expr';
         pendingExprFnOrClass = !stmtStart;
         if (kw === 'function') expectingFnParams = true;
-        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; }
+        if (braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; typeStmtTypeParams = null; }
         prevNonWs = 'kw';
         prevWord = kw;
         canStartRegex = false;
@@ -1278,6 +1293,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
       prevWasStmtStartIdent = stmtStart && prevNonWs !== '.' && !inTypeStmt && !inVarTypeAnnot;
       if (stmtStart && (kw === 'export' || kw === 'default' || kw === 'async' || kw === 'declare' || kw === 'abstract')) {
+        if (kw === 'export' && braceDepth === 0) { inTypeStmt = false; inInterfaceStmt = false; typeStmtTypeParams = null; }
         // Keep stmtStart true so `export async function f()` / `export default class C` remain declarations.
       } else {
         stmtStart = false;
@@ -1330,7 +1346,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       pendingBlockTypeNames = [];
     } else if (ch === ':') {
       const isLabelColon = !justDeclaredVar && prevNonWs === 'id' && prevWasStmtStartIdent;
-      if (justDeclaredVar) {
+      if (justDeclaredVar || (prevNonWs === ')' && prevClosedNonCtrlParen)) {
         inVarTypeAnnot = true;
         varTypeAnnotBraceDepth = braceDepth;
         justDeclaredVar = false;
@@ -1357,7 +1373,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (endTp > i && tpNames.length > 0) {
           const afterTp = skipTrivia(code, endTp, len);
           const afterCh = afterTp < len ? code[afterTp] : '';
-          const isValidTp = expectingTypeParams || afterCh === '(';
+          const isValidTp = expectingTypeParams || (afterCh === '(' && isArrowAfterParen(code, afterTp, len) > 0);
           if (isValidTp) {
             expectingTypeParams = false;
             if (inTypeStmt) {

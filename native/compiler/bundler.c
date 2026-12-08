@@ -4333,6 +4333,25 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
       i = (i + 1U < jl) ? i + 2U : jl;
       continue;
     }
+    if (c == '/' && (prev_sig == ';' || prev_sig == '{' || prev_sig == '(' || prev_sig == '[' ||
+                     prev_sig == ',' || prev_sig == '=' || prev_sig == ':' || prev_sig == '?' ||
+                     prev_sig == '!' || prev_sig == '&' || prev_sig == '|' || prev_sig == '+' ||
+                     prev_sig == '-' || prev_sig == '*' || prev_sig == '%' || prev_sig == '^' ||
+                     prev_sig == '~' || prev_sig == '<' || prev_sig == '>')) {
+      i++;
+      bool in_cls = false;
+      while (i < jl) {
+        if (js[i] == '\\' && i + 1U < jl) { i += 2U; continue; }
+        if (js[i] == '[') in_cls = true;
+        else if (js[i] == ']') in_cls = false;
+        else if (js[i] == '/' && !in_cls) { i++; break; }
+        else if (js[i] == '\n' || js[i] == '\r') break;
+        i++;
+      }
+      while (i < jl && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z'))) i++;
+      prev_sig = 'R';
+      continue;
+    }
     if (c == '\'' || c == '"' || c == '`') {
       uint8_t q = c;
       i++;
@@ -4675,7 +4694,9 @@ static bool cjs_ext_reexport_needs_snap(const bnd_mod_t *em, uint32_t req_idx) {
   return false;
 }
 
-static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t mid, uint32_t r,
+static bool bnd_cjs_req_has_prior_cycle(const bnd_graph_t *g, const bnd_mod_t *m, uint32_t mid, uint32_t r);
+
+static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, bnd_mod_t *m, uint32_t mid, uint32_t r,
                                      const char *req_fn, const char *ext_snap_fn, const bnd_mod_t *entry_mod) {
   const bnd_req_t *rq = &m->reqs[r];
   if (!rq->specifier) return;
@@ -4718,16 +4739,16 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
     if (ib->req_idx != r || !ib->local_name || !ib->is_namespace) continue;
     if (cjs_ext_imp_binding_used(m, mid, r, ii, entry_mod)) { any_ns_imp = true; break; }
   }
-  bool has_prior_local_req = false;
+  bool has_prior_cycle = g ? bnd_cjs_req_has_prior_cycle(g, m, mid, r) : false;
   bool has_prior_same_ext = false;
   for (uint32_t pr = 0; pr < r; pr++) {
-    if (!m->reqs[pr].is_external) has_prior_local_req = true;
-    else if (m->reqs[pr].kind == BND_REQ_IMPORT && m->reqs[pr].specifier && rq->specifier &&
-             strcmp(m->reqs[pr].specifier, rq->specifier) == 0) {
+    if (m->reqs[pr].is_external && m->reqs[pr].kind == BND_REQ_IMPORT && m->reqs[pr].specifier && rq->specifier &&
+        strcmp(m->reqs[pr].specifier, rq->specifier) == 0) {
       has_prior_same_ext = true;
+      break;
     }
   }
-  bool use_lazy_ext_ns = (any_ns_imp && has_prior_local_req && !has_prior_same_ext);
+  bool use_lazy_ext_ns = (any_ns_imp && has_prior_cycle && !has_prior_same_ext);
   bool pre_ext_cjs = (!rq->ext_is_esm && rq->ext_reexp_holder && (any_non_ns_imp || use_lazy_ext_ns));
   if (any_non_ns_imp && !any_ns_imp) {
     m->uses_ext_snap = true;
@@ -6308,6 +6329,15 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
     bool first = true;
     for (uint32_t r = 0; r < em->req_count; r++) {
       if (!em->reqs[r].ext_star_ns) continue;
+      bool dup_spec = false;
+      for (uint32_t pr = 0; pr < r; pr++) {
+        if (em->reqs[pr].ext_star_ns && em->reqs[pr].specifier && em->reqs[r].specifier &&
+            strcmp(em->reqs[pr].specifier, em->reqs[r].specifier) == 0) {
+          dup_spec = true;
+          break;
+        }
+      }
+      if (dup_spec) continue;
       if (!first) buf_cstr(buf, ", ");
       first = false;
       emit_ext_star_ns_name(buf, em, r);
@@ -8381,7 +8411,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
             break;
           }
         }
-        if (live_ext) emit_cjs_ext_import_stmt(&m->emitted, m, mid, r, "require", ectx->ext_snap_name, my_entry);
+        if (live_ext) emit_cjs_ext_import_stmt(&m->emitted, g, m, mid, r, "require", ectx->ext_snap_name, my_entry);
         continue;
       }
       if (!mod_imp_live_ready && m->import_count > 0U && m->reqs[r].kind == BND_REQ_IMPORT &&
@@ -9681,14 +9711,15 @@ static const char *ESM_NS_HELPER =
   "  return n;\n"
   "};\n"
   "Object.defineProperty(__esmNS, 'u', { __proto__: null, value: globalThis.Symbol() });\n"
-  "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (get) => {\n"
+  "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (get, ks) => {\n"
   "  var r, t = Object.create(null);\n"
   "  Object.defineProperty(t, Symbol.toStringTag, { __proto__: null, value: 'Module' });\n"
-  "  var res = () => { if (r) return r; var m = get(); if (m === __esmNS.u) return 0; r = __esmNS.x(m); if (Object.isExtensible(t)) { for (var k of Reflect.ownKeys(r)) if (k !== Symbol.toStringTag) Object.defineProperty(t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(t); } return r; };\n"
+  "  if (ks) for (var _k of ks) if (_k !== Symbol.toStringTag) Object.defineProperty(t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: true });\n"
+  "  var res = () => { if (r) return r; var m = get(); if (m === __esmNS.u) return 0; r = __esmNS.x(m); if (Object.isExtensible(t)) { for (var k of Reflect.ownKeys(t)) if (k !== Symbol.toStringTag && !(k in r)) delete t[k]; for (var k of Reflect.ownKeys(r)) if (k !== Symbol.toStringTag) Object.defineProperty(t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(t); } return r; };\n"
   "  return new Proxy(t, {\n"
   "    __proto__: null,\n"
   "    get(o, p) { var x = res(); if (!x) return p === Symbol.toStringTag ? 'Module' : void 0; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? void 0 : Reflect.get(x, p, x); },\n"
-  "    getOwnPropertyDescriptor(o, p) { var x = res(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; var d = Reflect.getOwnPropertyDescriptor(x, p); return d || od; } return Reflect.getOwnPropertyDescriptor(x, p); },\n"
+  "    getOwnPropertyDescriptor(o, p) { var x = res(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; var d = Reflect.getOwnPropertyDescriptor(x, p); if (!d) return od; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return Reflect.getOwnPropertyDescriptor(x, p); },\n"
   "    has(o, p) { var x = res(); if (!x) return p in o; return !Object.isExtensible(o) ? (p in o) : (p in x); },\n"
   "    ownKeys(o) { var x = res(); if (!x) return Reflect.ownKeys(o); return Object.isExtensible(o) ? Reflect.ownKeys(x) : Reflect.ownKeys(o); },\n"
   "    isExtensible(o) { res(); return Reflect.isExtensible(o); },\n"
@@ -13902,17 +13933,17 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           const bnd_req_t *hrq = &hm->reqs[ri];
           if (!hrq->is_external || hrq->ext_is_esm || hrq->kind != BND_REQ_IMPORT || !hrq->ext_reexp_holder) continue;
           bool needs_snap = cjs_ext_import_needs_snap(hm, hmid, ri, chunk_entry_pre);
-          bool has_prior_local = false;
+          bool has_prior_cycle = bnd_cjs_req_has_prior_cycle(&g, hm, hmid, ri);
           bool has_prior_same_ext = false;
           for (uint32_t pr = 0; pr < ri; pr++) {
-            if (!hm->reqs[pr].is_external) has_prior_local = true;
-            else if (hm->reqs[pr].kind == BND_REQ_IMPORT && hm->reqs[pr].specifier && hrq->specifier &&
-                     strcmp(hm->reqs[pr].specifier, hrq->specifier) == 0) {
+            if (hm->reqs[pr].is_external && hm->reqs[pr].kind == BND_REQ_IMPORT && hm->reqs[pr].specifier && hrq->specifier &&
+                strcmp(hm->reqs[pr].specifier, hrq->specifier) == 0) {
               has_prior_same_ext = true;
+              break;
             }
           }
           bool has_ns = false;
-          if (has_prior_local && !has_prior_same_ext) {
+          if (has_prior_cycle && !has_prior_same_ext) {
             for (uint32_t ii = 0; ii < hm->import_count; ii++) {
               const bnd_import_binding_t *ib = &hm->imports[ii];
               if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;
@@ -13927,16 +13958,47 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           } else {
             buf_cstr(&buf, " = Object.create(null);\n");
           }
-          for (uint32_t ii = 0; has_ns && ii < hm->import_count; ii++) {
-            const bnd_import_binding_t *ib = &hm->imports[ii];
-            if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;
-            if (!cjs_ext_imp_binding_used(hm, hmid, ri, ii, chunk_entry_pre)) continue;
-            const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
-            buf_cstr(&buf, "const ");
-            buf_cstr(&buf, bname);
-            bnd_rt(&buf, &g.hn, " = __esmNS.l(() => ");
-            buf_cstr(&buf, hrq->ext_reexp_holder);
-            buf_cstr(&buf, ");\n");
+          if (has_ns) {
+            /* Pre-scan static CJS export names when the external file is readable on disk so even
+             * `Object.preventExtensions(ns)` during a cycle keeps `default` and static keys visible after eval. */
+            bnd_cjs_names_t ext_cnames;
+            memset(&ext_cnames, 0, sizeof(ext_cnames));
+            if (hrq->specifier) {
+              char *rp = resolver_resolve_path(&g.resolver, hm->path, hrq->specifier, true, NULL, NULL);
+              if (rp) {
+                uint32_t rlen = 0U;
+                uint8_t *rdata = resolver_read_file_m(&g.resolver, rp, &rlen);
+                if (rdata && rlen > 0U) {
+                  bnd_mod_t tmp_m;
+                  memset(&tmp_m, 0, sizeof(tmp_m));
+                  tmp_m.js = rdata;
+                  tmp_m.js_len = rlen;
+                  tmp_m.is_cjs = true;
+                  bnd_scan_cjs_export_names(&tmp_m, &ext_cnames);
+                }
+                free(rdata);
+                free(rp);
+              }
+            }
+            for (uint32_t ii = 0; ii < hm->import_count; ii++) {
+              const bnd_import_binding_t *ib = &hm->imports[ii];
+              if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;
+              if (!cjs_ext_imp_binding_used(hm, hmid, ri, ii, chunk_entry_pre)) continue;
+              const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
+              buf_cstr(&buf, "const ");
+              buf_cstr(&buf, bname);
+              bnd_rt(&buf, &g.hn, " = __esmNS.l(() => ");
+              buf_cstr(&buf, hrq->ext_reexp_holder);
+              buf_cstr(&buf, ", [\"default\"");
+              for (uint32_t ci2 = 0; ci2 < ext_cnames.count; ci2++) {
+                const char *nm = ext_cnames.names[ci2];
+                if (!nm || !nm[0] || strcmp(nm, "default") == 0) continue;
+                buf_cstr(&buf, ", ");
+                bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
+              }
+              buf_cstr(&buf, "]);\n");
+            }
+            bnd_cjs_names_free(&ext_cnames);
           }
           emitted_ext_cjs_pre = true;
         }
@@ -14027,7 +14089,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           continue;
         }
         if (cjs_acts[li_act].kind == 1U) {
-          emit_cjs_ext_import_stmt(&buf, (bnd_mod_t *)em, emid, er, cjs_req_name, ext_snap_name, cp->entry_mod >= 0 ? &g.mods[cp->entry_mod] : NULL);
+          emit_cjs_ext_import_stmt(&buf, &g, (bnd_mod_t *)em, emid, er, cjs_req_name, ext_snap_name, cp->entry_mod >= 0 ? &g.mods[cp->entry_mod] : NULL);
         } else {
           emit_external_reexport_cjs(&buf, em, emid, er, cjs_req_name, ext_snap_name);
           emit_ext_multi_star_decls(&buf, em, emid, em->reqs[er].start);

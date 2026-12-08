@@ -2052,6 +2052,30 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           `${api} R1 cts class & type-ns\n${out.code}`,
         );
       }
+
+      // R2 review: barrel re-exporting external module with only `export type { X }` must remain an instantiated value namespace (`Object.keys(ns)`)
+      {
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-to-val/package.json': '{"name":"ext-to-val","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-to-val/index.d.ts': 'declare const X: 1;\nexport type { X };\n',
+            '/v/barrel.d.ts': 'export * from "ext-to-val";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} R2 type-only star value ns`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export const keys = Object.keys(ns);\n',
+          'ambient.d.ts': 'declare module "ext-to-val" { const X: 1; export type { X }; }\n',
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} R2 type-only star value ns\n${out.code}`,
+        );
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

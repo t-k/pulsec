@@ -456,6 +456,11 @@ test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-lin
     ['import type { dep } from "./dep.ts";\nexport type Box<T extends dep = dep> = T;\n', true],
     ['import type { dep } from "./dep.ts";\nexport interface IBox<T extends dep> { v: T }\n', true],
     ['import type { dep } from "./dep.ts";\nexport function run<T extends dep>(x: T) { return x; }\n', true],
+    // Round 2 review: angle-bracket type assertion, semicolon-less type alias, generic return type & generic arrow
+    ['import type { dep } from "./dep.ts";\nexport const x = <dep>(1 as unknown);\n', true],
+    ['import type { dep } from "./dep.ts";\nexport type A<dep> = dep\nexport const x: dep = 1 as any;\n', true],
+    ['import type { dep } from "./dep.ts";\nexport function f<dep>(): dep { return 1 as any; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport const f = <dep,>(x: dep) => x;\n', false],
   ]) {
     const fname = (src.includes('import type') || src.includes('./dep.ts')) ? 'followup-7-8.ts' : 'followup-7-8.mjs';
     const usage = analyzeModuleSymbolUsage(fname, src, analyzeModule(src, { file: fname }));

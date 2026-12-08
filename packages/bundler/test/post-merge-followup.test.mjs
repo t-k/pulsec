@@ -1490,9 +1490,35 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
       'node_modules/pkg-r1-pe/package.json': '{"name":"pkg-r1-pe","main":"./i.cjs"}\n',
       'node_modules/pkg-r1-pe/i.cjs': 'exports.n = 7;\n',
       'b.mjs': 'import { get } from "./entry.mjs"; Object.preventExtensions(get());\n',
-      'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r1-pe";\nexport function get() { return ns; }\nexport function run() { return Array.isArray(Reflect.ownKeys(ns)); }\n',
+      'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r1-pe";\nexport function get() { return ns; }\nexport function run() { return [ns.n, ns.default?.n, Reflect.ownKeys(ns).includes("n")]; }\n',
     }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r1-pe'] });
-    assert.equal(vPrevExt, true, 'R1 external CJS cycle Object.preventExtensions does not throw on Reflect.ownKeys');
+    assert.deepEqual(vPrevExt, [7, 7, true], 'R2 external CJS cycle Object.preventExtensions keeps static keys & default');
+
+    // R2: duplicate external `export *` (`a, a, b`) keeps `same_keys` indices aligned
+    const { value: vDupStar } = await runBundled({
+      'node_modules/base-r2d/package.json': '{"name":"base-r2d","type":"module","exports":{"./node":"./node.mjs","./browser":"./browser.mjs"}}\n',
+      'node_modules/base-r2d/node.mjs': 'export const x = 22;\n',
+      'node_modules/base-r2d/browser.mjs': 'export const x = 11;\n',
+      'node_modules/pkg-r2d-a/package.json': '{"name":"pkg-r2d-a","type":"module","exports":{".":{"node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-r2d-a/node.mjs': 'export * from "base-r2d/node";\n',
+      'node_modules/pkg-r2d-b/package.json': '{"name":"pkg-r2d-b","type":"module","exports":{".":{"browser":"./browser.mjs","node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-r2d-b/node.mjs': 'export * from "base-r2d/node";\n',
+      'node_modules/pkg-r2d-b/browser.mjs': 'export * from "base-r2d/browser";\n',
+      'bridge.mjs': 'export * from "pkg-r2d-a";\nexport * from "pkg-r2d-a";\nexport * from "pkg-r2d-b";\n',
+      'entry.mjs': 'import { x } from "./bridge.mjs";\nexport function run() { return x; }\n',
+    }, { format: 'esm', splitting: false, minify: false }, { external: ['pkg-r2d-a', 'pkg-r2d-b'] });
+    assert.equal(vDupStar, 22, 'R2 duplicate external export * (a, a, b) keeps same_keys aligned');
+
+    // R2: cross-module external CJS namespace identity (one after local import, one direct)
+    const { value: vCrossId } = await runBundled({
+      'node_modules/pkg-r2-cid/package.json': '{"name":"pkg-r2-cid","main":"./i.cjs"}\n',
+      'node_modules/pkg-r2-cid/i.cjs': 'exports.n = 7;\n',
+      'side.mjs': 'export const s = 1;\n',
+      'a.mjs': 'import "./side.mjs";\nimport * as ns from "pkg-r2-cid";\nexport const a = ns;\n',
+      'b.mjs': 'import * as ns from "pkg-r2-cid";\nexport const b = ns;\n',
+      'entry.mjs': 'import { a } from "./a.mjs";\nimport { b } from "./b.mjs";\nexport function run() { return [a === b, a.n, b.n]; }\n',
+    }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r2-cid'] });
+    assert.deepEqual(vCrossId, [true, 7, 7], 'R2 cross-module external CJS namespace identity');
 
     const { value: vDelArrow } = await runBundled({
       'm.cjs': 'exports.n = 1; const drop = () => delete exports.n; drop();\n',
