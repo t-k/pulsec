@@ -467,3 +467,51 @@ test('Sol R1 P3: @pulsec/vite strip mode ignores "class" inside strings/comments
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('Sol R2 #4 & P3: @pulsec/vite detects classes inside template expressions and after regexes, and ignores /class/ regex in strip mode', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-class-scan-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ESNext', useDefineForClassFields: false } }),
+    );
+    const plugin = pulsec();
+    plugin.config({ root: tmp });
+
+    // 1. Class after regex containing a quote `/'/`
+    const reSrc = [
+      "const q = /'/;",
+      'class Base { value: number = 1; }',
+      'class Derived extends Base { value!: number; }',
+      'export const result = q.test("\'") ? new Derived().value : -1;',
+    ].join('\n') + '\n';
+    assert.equal(plugin.transform(reSrc, path.join(tmp, 'after-re.ts')), null, '.ts with class after /\'/ must delegate');
+    const reCts = plugin.transform(reSrc, path.join(tmp, 'after-re.cts'));
+    assert.ok(reCts && typeof reCts.code === 'string');
+    const m1 = { exports: {} };
+    new Function('exports', 'module', reCts.code)(m1.exports, m1);
+    assert.equal(m1.exports.result, 1);
+
+    // 2. Class inside template literal expression `${...}`
+    const tplSrc = [
+      'class Base { value: number = 1; }',
+      'export const result = `${new (class Derived extends Base { value!: number; })().value}`;',
+    ].join('\n') + '\n';
+    assert.equal(plugin.transform(tplSrc, path.join(tmp, 'in-tpl.ts')), null, '.ts with class inside ${...} must delegate');
+    const tplCts = plugin.transform(tplSrc, path.join(tmp, 'in-tpl.cts'));
+    assert.ok(tplCts && typeof tplCts.code === 'string');
+    const m2 = { exports: {} };
+    new Function('exports', 'module', tplCts.code)(m2.exports, m2);
+    assert.equal(m2.exports.result, '1');
+
+    // 3. Strip mode on .cts with `/class/` regex only must NOT error
+    const stripPlugin = pulsec({ mode: 'strip' });
+    stripPlugin.config({ root: tmp });
+    const stripOut = stripPlugin.transform('export const tag: RegExp = /class/;\n', path.join(tmp, 're-only.cts'));
+    assert.ok(stripOut && typeof stripOut.code === 'string');
+    assert.match(stripOut.code, /\/class\//);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

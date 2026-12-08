@@ -312,3 +312,41 @@ test('Sol R1 #6 & #7: HMR handles division after `of` and `async function`, and 
   assert.ok(Number.isNaN(mod.y));
   assert.equal(mod.z, 7);
 });
+
+
+test('Sol R2 #3 & P3: HMR handles division after `of` inside if(), Unicode ident division, and spaced/commented import.meta.url', () => {
+  const b = createBundler({
+    entry: 'entry.js',
+    files: {
+      'entry.js': 'export const ok = 0;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('entry.js', (exports, _req, hot) => {
+    exports.ok = 0;
+    hot.accept();
+  });
+  rt.require('entry.js');
+
+  const patch = b.update(['entry.js'], {
+    files: {
+      'entry.js': [
+        'const of = 28;',
+        'let ifOk = false;',
+        'if (of / import.meta.url.length > 1) ifOk = true;',
+        'const 数 = 28;',
+        'export const unicodeDiv = 数 / import.meta.url.length;',
+        'export const spacedUrl = import /* hi */ . meta . url;',
+        'export { ifOk };',
+        'if (import /* c */ . meta . hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch.type, 'update', JSON.stringify(patch));
+  const applied = rt.applyPatch(patch);
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  const mod = rt.require('entry.js');
+  assert.equal(mod.ifOk, true);
+  assert.equal(mod.unicodeDiv, 28 / 'file:///entry.js'.length);
+  assert.equal(mod.spacedUrl, 'file:///entry.js');
+});

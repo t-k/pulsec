@@ -2420,3 +2420,33 @@ test('Sol R1 #4 & #5: anonymous default class extends (with comments) and overlo
     );
   }
 });
+
+
+test('Sol R2 #5: mixed anonymous and named export default function overloads share one name', () => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  for (const [api, bundle] of [
+    ['pulsec/dts', bundleDeclarationsSync],
+    ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
+  ]) {
+    const res = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/a.ts': [
+          'export default function (x: string): string;',
+          'export default function f(x: number): number;',
+          'export default function f(x: any): any { return x; }',
+        ].join('\n') + '\n',
+        '/v/entry.ts': 'export { default as F } from "./a";\n',
+      },
+    });
+    assert.deepEqual(res.diagnostics, [], `${api} mixed default overloads diagnostics`);
+    const diags = typecheckSingleDts(res.code, {
+      'use.ts': 'import { F } from "./bundle"; const s: string = F("a"); const n: number = F(1); export { s, n };\n',
+    });
+    assert.deepEqual(
+      diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} mixed default overloads typecheck failed:\n${res.code}`,
+    );
+  }
+});

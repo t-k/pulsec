@@ -598,3 +598,14 @@ test('Sol R1 #2: tree-shaking preserves RegExp coercion in void 0 + /probe/', as
   const mod = await evalEsm(res.code);
   assert.equal(mod.hits, 1, `void 0 + /probe/ coercion must not be dropped:\n${res.code}`);
 });
+
+
+test('Sol R2 #2: tree-shaking preserves TypeError in void (1()) and void ("x"())', async () => {
+  for (const expr of ['void (1())', 'void ("x"())']) {
+    const res = bundle({
+      entry: '/app/entry.js',
+      files: { '/app/entry.js': `const unused = ${expr};\nexport const live = 7;\n` },
+    });
+    await assert.rejects(() => evalEsm(res.code), TypeError, `${expr} TypeError must not be dropped:\n${res.code}`);
+  }
+});

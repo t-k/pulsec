@@ -531,3 +531,13 @@ test('Sol R1 #3: minifier preserves catch destructuring default-value TDZ and ne
   );
   assert.equal((await load(m2.code)).f(), 5, `catch ({ a: [undefined] }) corrupted: ${m2.code}`);
 });
+
+
+test('Sol R2 #1: minifier separates catch parameter scope from catch body block scope', async () => {
+  const load = async (code) => import(`data:text/javascript,${encodeURIComponent(code)}`);
+  const m = minify(
+    'export function run() { let outer = 7; try { throw []; } catch ([value = outer]) { let outer = 99; return [value, outer]; } }\n',
+    { module: true }
+  );
+  assert.deepEqual((await load(m.code)).run(), [7, 99], `catch param default must resolve outer, not body let: ${m.code}`);
+});

@@ -1621,7 +1621,11 @@ static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32
     if (toks[k].kind == BT_PUNCT && toks[k].len == 1U) {
       uint8_t c = src[toks[k].start];
       if (c == '(') {
-        if (k > s && (toks[k - 1U].kind == BT_IDENT || b_is_p(src, &toks[k - 1U], ')'))) return false;
+        if (k > s && (toks[k - 1U].kind == BT_IDENT || toks[k - 1U].kind == BT_NUMBER ||
+                      toks[k - 1U].kind == BT_STRING || toks[k - 1U].kind == BT_REGEX ||
+                      b_is_p(src, &toks[k - 1U], ')') || b_is_p(src, &toks[k - 1U], ']'))) {
+          return false;
+        }
         pdep++;
         continue;
       }

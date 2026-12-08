@@ -3845,7 +3845,8 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
               }
               scope_declare_destruct_pinned(sc, src, toks, n, p1 + 1U, p2, cs, false);
             }
-            fn_body_scope[lb] = cs;
+            int32_t cbs = scope_push(sc, cs, false);
+            fn_body_scope[lb] = (cbs >= 0) ? cbs : cs;
           }
         }
       }

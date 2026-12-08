@@ -2213,6 +2213,26 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (isGlobalScript(file)) continue;
     const mod = modules.get(file);
     const rmap = moduleRenameMap.get(file);
+    const namedDefaultDecl = mod.decls.find(d => d.isDefault && d.name);
+    let namedDefaultGlobal = null;
+    if (namedDefaultDecl) {
+      const originKey = `${file}#${namedDefaultDecl.name}`;
+      let group = declsByOrigin.get(originKey);
+      if (!group) {
+        group = [];
+        declsByOrigin.set(originKey, group);
+      }
+      let gname = symbolGlobalName.get(originKey);
+      if (gname === undefined) {
+        gname = allocateName(namedDefaultDecl.name);
+        symbolGlobalName.set(originKey, gname);
+        declByGlobal.set(gname, group);
+        if (namedDefaultDecl.exported) declOriginByGlobal.set(gname, { file, name: 'default' });
+        if (gname !== namedDefaultDecl.name) rmap.set(namedDefaultDecl.name, gname);
+      }
+      defaultGlobalName.set(file, gname);
+      namedDefaultGlobal = gname;
+    }
     for (const d of mod.decls) {
       if (d.name) {
         const originKey = `${file}#${d.name}`;
@@ -2240,9 +2260,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (gname !== d.name) rmap.set(d.name, gname);
         if (d.isDefault) defaultGlobalName.set(file, gname);
       } else if (d.isDefault) {
-        const existing = defaultGlobalName.get(file);
+        const existing = namedDefaultGlobal || defaultGlobalName.get(file);
         const gname = existing || allocateName('_default');
         d.syntheticName = gname;
+        if (namedDefaultDecl) d.syntheticOriginName = namedDefaultDecl.name;
         if (existing) {
           const prev = declByGlobal.get(gname);
           if (prev) prev.push(d);
@@ -3528,7 +3549,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         : rewritten;
 
       const pub = gname ? entryPublicExports.get(gname) : null;
-      const mergeKey = d.name ? `${file}#${d.name}` : (d.syntheticName ? `${file}#default` : null);
+      const mergeKey = d.name
+        ? `${file}#${d.name}`
+        : (d.syntheticName ? `${file}#${d.syntheticOriginName || 'default'}` : null);
       const isMergePartner = !!(mergeKey && inlineExportedMerge.get(gname) === mergeKey);
       const hasMergedVal = !!(mergeKey && mergedWithValue.has(mergeKey));
       const canInlineExport = !!(pub && pub.globalName === gname && (!emittedDirectExports.has(gname) || isMergePartner) &&

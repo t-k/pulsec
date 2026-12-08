@@ -54,9 +54,53 @@ function normalizeAcceptDepKey(ownerId, depSpec) {
   return depSpec;
 }
 
-function isIdentChar(ch) {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-         (ch >= '0' && ch <= '9') || ch === '_' || ch === '$';
+function isIdentStart(ch) {
+  const cp = ch.charCodeAt(0);
+  if ((cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) || cp === 95 || cp === 36 || cp === 92) return true;
+  if (cp >= 0x80) {
+    // Exclude Unicode whitespace / line terminators
+    return !(cp === 0x00A0 || cp === 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+             cp === 0x2028 || cp === 0x2029 || cp === 0x202F || cp === 0x205F || cp === 0x3000 || cp === 0xFEFF);
+  }
+  return false;
+}
+
+function isIdentPart(ch) {
+  const cp = ch.charCodeAt(0);
+  if (cp >= 48 && cp <= 57) return true;
+  return isIdentStart(ch);
+}
+
+function isWsChar(ch) {
+  const cp = ch.charCodeAt(0);
+  if (cp === 32 || cp === 9 || cp === 10 || cp === 13 || cp === 12 || cp === 11) return true;
+  if (cp >= 0x80) {
+    return cp === 0x00A0 || cp === 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+           cp === 0x2028 || cp === 0x2029 || cp === 0x202F || cp === 0x205F || cp === 0x3000 || cp === 0xFEFF;
+  }
+  return false;
+}
+
+function skipHmrTrivia(text, pos) {
+  const n = text.length;
+  let i = pos;
+  while (i < n) {
+    const ch = text[i];
+    if (isWsChar(ch)) { i++; continue; }
+    if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n' && text[i] !== '\r' && text[i] !== '\u2028' && text[i] !== '\u2029') i++;
+      continue;
+    }
+    if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
 }
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -109,7 +153,7 @@ function rewriteImportMeta(text, file) {
   let lastKeyword = '';
   let pendingExprBody = false;
   let pendingExprBodyParenDepth = 0;
-  const parenStack = []; // true = control header paren (if/while/for/with), false = expression paren
+  const parenStack = []; // 'if' | 'while' | 'for' | 'with' | ''
   const braceStack = []; // 'template' | 'expr' | 'block'
 
   function scanTemplateChunk() {
@@ -140,7 +184,7 @@ function rewriteImportMeta(text, file) {
   while (i < n) {
     const ch = text[i];
     // Whitespace
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+    if (isWsChar(ch)) {
       i++;
       continue;
     }
@@ -170,7 +214,7 @@ function rewriteImportMeta(text, file) {
           if (rc === ']') { inClass = false; i++; continue; }
           if (rc === '/' && !inClass) {
             i++;
-            while (i < n && isIdentChar(text[i])) i++;
+            while (i < n && isIdentPart(text[i])) i++;
             break;
           }
           i++;
@@ -242,8 +286,8 @@ function rewriteImportMeta(text, file) {
     }
     // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
     if (ch === '(') {
-      const isCtrl = lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with';
-      parenStack.push(isCtrl);
+      const ctrlKw = (lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with') ? lastKeyword : '';
+      parenStack.push(ctrlKw);
       if (pendingExprBody) pendingExprBodyParenDepth++;
       i++;
       allowRegex = true;
@@ -253,50 +297,59 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === ')') {
-      const isCtrl = parenStack.length > 0 ? parenStack.pop() : false;
+      const ctrlKw = parenStack.length > 0 ? parenStack.pop() : '';
       if (pendingExprBody && pendingExprBodyParenDepth > 0) pendingExprBodyParenDepth--;
       i++;
-      allowRegex = isCtrl;
+      allowRegex = ctrlKw !== '';
       prevWasDot = false;
       prevWasExprOp = false;
       lastKeyword = '';
       continue;
     }
-    // Identifier (including `import.meta.hot` / `import.meta.url`)
-    if (isIdentChar(ch) && !(ch >= '0' && ch <= '9')) {
-      if (!prevWasDot && ch === 'i' && text.startsWith('import.meta.', i)) {
-        const rest = i + 12;
-        if (text.startsWith('hot', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
-          out += text.slice(segStart, i) + hotParam;
-          i = rest + 3;
-          segStart = i;
-          allowRegex = false;
-          prevWasDot = false;
-          prevWasExprOp = false;
-          lastKeyword = '';
-          continue;
-        }
-        if (text.startsWith('url', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
-          out += text.slice(segStart, i) + urlLiteral;
-          i = rest + 3;
-          segStart = i;
-          allowRegex = false;
-          prevWasDot = false;
-          prevWasExprOp = false;
-          lastKeyword = '';
-          continue;
-        }
-      }
+    // Identifier (including Unicode identifiers and `import /*...*/ . meta . hot|url`)
+    if (isIdentStart(ch)) {
       const start = i;
       i++;
-      while (i < n && isIdentChar(text[i])) i++;
+      while (i < n && isIdentPart(text[i])) i++;
       const word = text.slice(start, i);
+      if (!prevWasDot && word === 'import') {
+        const dot1 = skipHmrTrivia(text, i);
+        if (dot1 < n && text[dot1] === '.') {
+          const metaStart = skipHmrTrivia(text, dot1 + 1);
+          if (text.startsWith('meta', metaStart) && (metaStart + 4 >= n || !isIdentPart(text[metaStart + 4]))) {
+            const dot2 = skipHmrTrivia(text, metaStart + 4);
+            if (dot2 < n && text[dot2] === '.') {
+              const propStart = skipHmrTrivia(text, dot2 + 1);
+              if (text.startsWith('hot', propStart) && (propStart + 3 >= n || !isIdentPart(text[propStart + 3]))) {
+                out += text.slice(segStart, start) + hotParam;
+                i = propStart + 3;
+                segStart = i;
+                allowRegex = false;
+                prevWasDot = false;
+                prevWasExprOp = false;
+                lastKeyword = '';
+                continue;
+              }
+              if (text.startsWith('url', propStart) && (propStart + 3 >= n || !isIdentPart(text[propStart + 3]))) {
+                out += text.slice(segStart, start) + urlLiteral;
+                i = propStart + 3;
+                segStart = i;
+                allowRegex = false;
+                prevWasDot = false;
+                prevWasExprOp = false;
+                lastKeyword = '';
+                continue;
+              }
+            }
+          }
+        }
+      }
       const wasExprOp = prevWasExprOp;
       if (!prevWasDot && (word === 'function' || word === 'class') && wasExprOp) {
         pendingExprBody = true;
         pendingExprBodyParenDepth = 0;
       }
-      const isForOf = !prevWasDot && word === 'of' && parenStack.length > 0 && parenStack[parenStack.length - 1] === true;
+      const isForOf = !prevWasDot && word === 'of' && parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
       allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
       // Preserve `lastKeyword = 'for'` across `for await (...)`
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
@@ -314,7 +367,7 @@ function rewriteImportMeta(text, file) {
     // Number literal
     if (ch >= '0' && ch <= '9') {
       i++;
-      while (i < n && (isIdentChar(text[i]) || text[i] === '.')) i++;
+      while (i < n && (isIdentPart(text[i]) || text[i] === '.')) i++;
       allowRegex = false;
       prevWasDot = false;
       prevWasExprOp = false;

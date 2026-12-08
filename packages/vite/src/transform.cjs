@@ -96,41 +96,172 @@ const PRE_ES2022_TARGETS = new Set([
   'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021',
 ]);
 
+const CLASS_SCAN_REGEX_KWS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
+  'new', 'await', 'yield', 'do', 'else',
+]);
+
 function hasClassKeywordOutsideTrivia(code) {
   if (!code.includes('class')) return false;
   const n = code.length;
   let i = 0;
+  let allowRegex = true;
+  let prevWasDot = false;
+  let lastKw = '';
+  const parenStack = [];
+  const tplStack = [];
+
+  function scanTpl() {
+    while (i < n) {
+      const tc = code.charCodeAt(i);
+      if (tc === 92 && i + 1 < n) { i += 2; continue; }
+      if (tc === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) {
+        i += 2;
+        tplStack.push(0);
+        allowRegex = true;
+        prevWasDot = false;
+        lastKw = '';
+        return;
+      }
+      if (tc === 96) {
+        i++;
+        allowRegex = false;
+        prevWasDot = false;
+        lastKw = '';
+        return;
+      }
+      i++;
+    }
+  }
+
   while (i < n) {
     const ch = code.charCodeAt(i);
-    if (ch === 47 && i + 1 < n) { // '/'
-      const nx = code.charCodeAt(i + 1);
-      if (nx === 47) { i += 2; while (i < n && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++; continue; }
-      if (nx === 42) { i += 2; while (i + 1 < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++; i = Math.min(n, i + 2); continue; }
+    if (ch <= 32) { i++; continue; }
+    if (ch === 47) { // '/'
+      if (i + 1 < n && code.charCodeAt(i + 1) === 47) {
+        i += 2;
+        while (i < n && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
+        continue;
+      }
+      if (i + 1 < n && code.charCodeAt(i + 1) === 42) {
+        i += 2;
+        while (i + 1 < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+        i = Math.min(n, i + 2);
+        continue;
+      }
+      if (allowRegex) {
+        i++;
+        let inClass = false;
+        while (i < n) {
+          const rc = code.charCodeAt(i);
+          if (rc === 92 && i + 1 < n) { i += 2; continue; }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91) { inClass = true; i++; continue; }
+          if (rc === 93) { inClass = false; i++; continue; }
+          if (rc === 47 && !inClass) {
+            i++;
+            while (i < n && /[A-Za-z0-9_$]/.test(code[i])) i++;
+            break;
+          }
+          i++;
+        }
+        allowRegex = false;
+        prevWasDot = false;
+        lastKw = '';
+        continue;
+      }
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
     }
     if (ch === 39 || ch === 34) { // ' or "
       i++;
       while (i < n && code.charCodeAt(i) !== ch) { if (code.charCodeAt(i) === 92 && i + 1 < n) i += 2; else i++; }
       if (i < n) i++;
+      allowRegex = false;
+      prevWasDot = false;
+      lastKw = '';
       continue;
     }
     if (ch === 96) { // `
       i++;
-      let depth = 0;
-      while (i < n) {
-        const tc = code.charCodeAt(i);
-        if (tc === 92 && i + 1 < n) { i += 2; continue; }
-        if (tc === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) { depth++; i += 2; continue; }
-        if (tc === 125 && depth > 0) { depth--; i++; continue; }
-        if (tc === 96 && depth === 0) { i++; break; }
-        i++;
-      }
+      scanTpl();
       continue;
     }
-    if (ch === 99 && code.startsWith('class', i)) { // 'c'
-      const prev = i > 0 ? code[i - 1] : '';
-      const next = i + 5 < n ? code[i + 5] : '';
-      if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next)) return true;
+    if (ch === 123) { // '{'
+      if (tplStack.length > 0) tplStack[tplStack.length - 1]++;
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
     }
+    if (ch === 125) { // '}'
+      if (tplStack.length > 0) {
+        if (tplStack[tplStack.length - 1] === 0) {
+          tplStack.pop();
+          i++;
+          scanTpl();
+          continue;
+        }
+        tplStack[tplStack.length - 1]--;
+      }
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
+    }
+    if (ch === 40) { // '('
+      parenStack.push(lastKw === 'if' || lastKw === 'while' || lastKw === 'for' || lastKw === 'with');
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
+    }
+    if (ch === 41) { // ')'
+      allowRegex = parenStack.length > 0 ? parenStack.pop() : false;
+      i++;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
+    }
+    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36 || ch >= 0x80) {
+      const start = i;
+      i++;
+      while (i < n) {
+        const c = code.charCodeAt(i);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c >= 0x80) i++;
+        else break;
+      }
+      const word = code.slice(start, i);
+      if (!prevWasDot && word === 'class') return true;
+      allowRegex = !prevWasDot && CLASS_SCAN_REGEX_KWS.has(word);
+      lastKw = !prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with') ? word : '';
+      prevWasDot = false;
+      continue;
+    }
+    if (ch >= 48 && ch <= 57) {
+      i++;
+      while (i < n && /[A-Za-z0-9_$.]/.test(code[i])) i++;
+      allowRegex = false;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
+    }
+    if (ch === 93) { // ']'
+      allowRegex = false;
+      prevWasDot = false;
+      lastKw = '';
+      i++;
+      continue;
+    }
+    prevWasDot = ch === 46; // '.'
+    allowRegex = !prevWasDot;
+    lastKw = '';
     i++;
   }
   return false;
