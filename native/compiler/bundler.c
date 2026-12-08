@@ -4325,7 +4325,10 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
     uint8_t c = js[i];
     if (c == ' ' || c == '\t') { i++; continue; }
     if (c == '\r' || c == '\n') {
-      if (brace_depth == 0U && paren_depth == 0U) in_concise_arrow = false;
+      if (brace_depth == 0U && paren_depth == 0U &&
+          (prev_sig == 'I' || prev_sig == ')' || prev_sig == ']' || prev_sig == '}' || prev_sig == '0' || prev_sig == '"')) {
+        in_concise_arrow = false;
+      }
       i++;
       continue;
     }
@@ -4397,7 +4400,7 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           cond_seen = true;
         }
         if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
-          if (brace_depth > 0U || cond_seen || in_concise_arrow) return false;
+          if (brace_depth > 0U || paren_depth > 0U || cond_seen || in_concise_arrow) return false;
           size_t p = i;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
           if (p >= jl || js[p] != '.') return false;
@@ -4874,8 +4877,8 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
      * so an early `import { bump } from "pkg"` snapshots `v` before side effects, without touching unimported getters. */
     if (g && rq->specifier) {
       const char *my_key = rq->ext_ns_canon_spec ? rq->ext_ns_canon_spec : rq->specifier;
-      const char *emitted_extra[64];
-      uint32_t emitted_extra_cnt = 0U;
+      const char **emitted_extra = NULL;
+      uint32_t emitted_extra_cnt = 0U, emitted_extra_cap = 0U;
       for (uint32_t om = 0; om < g->mod_count; om++) {
         const bnd_mod_t *omm = &g->mods[om];
         if (!omm->any_live) continue;
@@ -4905,7 +4908,12 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
               if (strcmp(emitted_extra[ei], ip) == 0) dup = true;
             }
             if (dup) continue;
-            if (emitted_extra_cnt < 64U) emitted_extra[emitted_extra_cnt++] = ip;
+            if (emitted_extra_cnt == emitted_extra_cap) {
+              uint32_t ncap = emitted_extra_cap ? emitted_extra_cap * 2U : 16U;
+              const char **ne = (const char **)realloc(emitted_extra, (size_t)ncap * sizeof(const char *));
+              if (ne) { emitted_extra = ne; emitted_extra_cap = ncap; }
+            }
+            if (emitted_extra_cnt < emitted_extra_cap) emitted_extra[emitted_extra_cnt++] = ip;
             if (!first_prop) buf_cstr(buf, ", ");
             bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
             first_prop = false;
@@ -4929,13 +4937,19 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
               if (strcmp(emitted_extra[ei], ip) == 0) dup = true;
             }
             if (dup) continue;
-            if (emitted_extra_cnt < 64U) emitted_extra[emitted_extra_cnt++] = ip;
+            if (emitted_extra_cnt == emitted_extra_cap) {
+              uint32_t ncap = emitted_extra_cap ? emitted_extra_cap * 2U : 16U;
+              const char **ne = (const char **)realloc(emitted_extra, (size_t)ncap * sizeof(const char *));
+              if (ne) { emitted_extra = ne; emitted_extra_cap = ncap; }
+            }
+            if (emitted_extra_cnt < emitted_extra_cap) emitted_extra[emitted_extra_cnt++] = ip;
             if (!first_prop) buf_cstr(buf, ", ");
             bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
             first_prop = false;
           }
         }
       }
+      free(emitted_extra);
     }
     buf_cstr(buf, "])");
   }
@@ -9796,7 +9810,7 @@ static const char *ESM_NS_HELPER =
   "    c = __esmNS.c || (__esmNS.c = new globalThis.WeakMap()); h = c.get(m); if (h) return h;\n"
   "  }\n"
   "  var g = Object.create(null);\n"
-  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _v; try { _v = m[k]; } catch (_) { _v = void 0; } g[k] = ((v) => () => v)(_v); }\n"
+  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = Object.getOwnPropertyDescriptor(m, k); g[k] = (_d && !_d.get && !_d.set) ? ((v) => () => v)(_d.value) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_s = 1, _v = m[k]); })(k); }\n"
   "  g.default = () => (m != null && m.__esModule ? m.default : m);\n"
   "  var n = __esmNS(g);\n"
   "  if (c) c.set(m, n);\n"

@@ -1659,6 +1659,30 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r1-arg";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r1Arg; return [ns.extra, "extra" in ns, Object.hasOwn(ns, "extra"), Object.keys(ns).includes("extra")]; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r1-arg'] });
       assert.deepEqual(vArgCjs, [2, true, true, true], `R1 arguments[0] external CJS stays dynamic minify=${minify}`);
+
+      // R2 review: `(exports.extra) = 2`, newline after `=>` in concise arrow, and unimported getter on namespace import
+      const { value: vParenExp } = await runBundled({
+        'node_modules/pkg-r2-par/package.json': '{"name":"pkg-r2-par","main":"./i.cjs"}\n',
+        'node_modules/pkg-r2-par/i.cjs': 'exports.n = 1; (exports.extra) = 2;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r2Par = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r2-par";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r2Par; return [ns.extra, "extra" in ns, Object.hasOwn(ns, "extra"), Object.keys(ns).includes("extra")]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r2-par'] });
+      assert.deepEqual(vParenExp, [2, true, true, true], `R2 (exports.extra) = 2 stays dynamic minify=${minify}`);
+
+      const { value: vArrowNl } = await runBundled({
+        'node_modules/pkg-r2-anl/package.json': '{"name":"pkg-r2-anl","main":"./i.cjs"}\n',
+        'node_modules/pkg-r2-anl/i.cjs': 'exports.f = () =>\n  exports.x = 1;\nexports.n = 2;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r2Anl = Object.isExtensible(get());\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r2-anl";\nexport function get() { return ns; }\nexport function run() { const pre = globalThis.__r2Anl; delete globalThis.__r2Anl; return [pre, ns.n, "x" in ns]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r2-anl'] });
+      assert.deepEqual(vArrowNl, [true, 2, false], `R2 newline after => concise arrow stays dynamic minify=${minify}`);
+
+      const { value: vNsGetter } = await runBundled({
+        'node_modules/pkg-r2-nsg/package.json': '{"name":"pkg-r2-nsg","main":"./i.cjs"}\n',
+        'node_modules/pkg-r2-nsg/i.cjs': 'globalThis.__nsgCalls = 0; exports.n = 1; Object.defineProperty(exports, "unused", { enumerable: true, get() { globalThis.__nsgCalls++; return 9; } });\n',
+        'entry.mjs': 'import * as ns from "pkg-r2-nsg";\nexport function run() { const c = globalThis.__nsgCalls; delete globalThis.__nsgCalls; return [ns.n, c]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r2-nsg'] });
+      assert.deepEqual(vNsGetter, [1, 0], `R2 external CJS namespace import does not invoke unimported getter minify=${minify}`);
     }
   }
 });

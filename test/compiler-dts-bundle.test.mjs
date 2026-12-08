@@ -2177,9 +2177,14 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         assert.ok(badDiags.some(d => d.code === 2344), `${api} F9 sibling ${label} must reject unbranded with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${out.code}`);
       }
 
-      // R1 review: `.d.cts` barrel with merged `class N` + `namespace N { export interface Item }` preserves both `new ns.N()` and `ns.N.Item`
+      // R1/R2 review: `.d.cts` barrel with generic merged `class N<T>` + `namespace N` and value-bearing `namespace V { export const n: 1; }`
       {
-        const extDts = 'export declare class N { id: number; constructor(); }\nexport declare namespace N { export interface Item { ok: true } }\n';
+        const extDts = [
+          'export declare class N<T extends string = string> { id: T; constructor(id: T); }',
+          'export declare namespace N { export interface Item { ok: true } }',
+          'export declare namespace V { export const n: 1; export interface Sub { v: 1 } }',
+          'export declare function make(): number;',
+        ].join('\n') + '\n';
         const out = bundle({
           entry: '/v/index.d.ts',
           files: {
@@ -2190,15 +2195,15 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
             '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
           },
         });
-        assert.deepEqual(out.diagnostics, [], `${api} R1 cts merged class+namespace`);
+        assert.deepEqual(out.diagnostics, [], `${api} R1/R2 cts generic merged class+namespace & value namespace`);
         const diags = typecheckSingleDts(out.code, {
-          'use.ts': 'import { ns } from "./bundle"; const n: ns.N = new ns.N(); const it: ns.N.Item = { ok: true }; export { n, it };\n',
+          'use.ts': 'import { ns } from "./bundle"; const n: ns.N<"a"> = new ns.N("a"); const it: ns.N.Item = { ok: true }; const v: 1 = ns.V.n; const s: ns.V.Sub = { v: 1 }; export { n, it, v, s };\n',
           'ambient.d.ts': `declare module "ext-r1-merge" {\n${extDts.replace(/^export declare /gm, 'export ')}}\n`,
         });
         assert.deepEqual(
           diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
           [],
-          `${api} R1 cts merged class+namespace\n${out.code}`,
+          `${api} R1/R2 cts generic merged class+namespace & value namespace\n${out.code}`,
         );
       }
     }

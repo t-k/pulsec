@@ -418,4 +418,21 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(ct.used, true);
   assert.equal(ct.references.length, 1);
   assert.equal(ct.references[0].kind, 'value');
+
+  // R2 review: class field initializer newlines after `=` and `?` keep ternary branch as value reference
+  const r2ClsGraph = buildDependencyGraph({
+    entry: 'src/cls-tern-q.ts',
+    entries: ['src/cls-tern-q.ts', 'src/cls-tern-eq.ts'],
+    files: {
+      'src/dep.ts': 'export const dep = 1;\n',
+      'src/cls-tern-q.ts': 'import { dep } from "./dep";\nexport class C {\n  field = false ?\n    1 : dep;\n}\n',
+      'src/cls-tern-eq.ts': 'import { dep } from "./dep";\nexport class C {\n  field =\n    false ? 1 : dep;\n}\n',
+    },
+  });
+  for (const f of ['src/cls-tern-q.ts', 'src/cls-tern-eq.ts']) {
+    const b = r2ClsGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep');
+    assert.equal(b.used, true, f);
+    assert.equal(b.references.length, 1, f);
+    assert.equal(b.references[0].kind, 'value', f);
+  }
 });

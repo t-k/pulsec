@@ -688,7 +688,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (topNl && topNl.isClassBody && braceDepth === topNl.braceDepth && parenDepth === topNl.parenDepth && bracketDepth === topNl.bracketDepth) {
           const nextNt = skipTrivia(code, i + 1, len);
           const nextNtCh = nextNt < len ? code[nextNt] : '';
-          if (nextNtCh !== ':' && nextNtCh !== '?' && nextNtCh !== '&' && nextNtCh !== '|' && nextNtCh !== '.') {
+          const prevContinuesExpr = prevNonWs === '=' || prevNonWs === '?' || prevNonWs === ':' || prevNonWs === ',' || prevNonWs === '(' || prevNonWs === '[' || prevNonWs === '=>';
+          if (!prevContinuesExpr && nextNtCh !== ':' && nextNtCh !== '?' && nextNtCh !== '&' && nextNtCh !== '|' && nextNtCh !== '.') {
             inClassFieldInit = false;
             if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && prevNonWs !== ':') {
               inVarTypeAnnot = false;

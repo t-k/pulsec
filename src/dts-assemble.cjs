@@ -1763,6 +1763,9 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     if (!bodyText || !bodyText.trim()) return nsMap;
     const diags = [];
     const parsed = parseDtsModule(virtualPath, bodyText, fileMap, diags, null, null);
+    nsMap.hasValueMember = parsed.decls.some(d =>
+      d.kind === 'var' || d.kind === 'const' || d.kind === 'let' || d.kind === 'function' || d.kind === 'class' || d.kind === 'enum'
+    );
     const hasExplicitExport = parsed.explicitExports.length > 0 || parsed.decls.some(d => /^export\b/.test(d.raw));
     const localDeclsByName = new Map();
     for (const d of parsed.decls) {
@@ -1790,10 +1793,11 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
       let nsMembers = null;
       if (nd) {
         nsMembers = parseNamespaceBodyMembers(extractNamespaceBodyText(nd.raw), `${virtualPath}#${localName}`, nsCtx);
+        if (nsMembers && nsMembers.hasValueMember) nsMap.hasValueMember = true;
       }
       if (td) {
         nsMap.set(expName, { kind: 'type', tp: extractDeclTypeParameters(td.raw), nsMembers: nsMembers && nsMembers.size > 0 ? nsMembers : null, ctx: nsCtx, declName: localName, rawDecl: td.raw, declKind: td.kind });
-      } else if (nsMembers && nsMembers.size > 0) {
+      } else if (nsMembers && (nsMembers.size > 0 || nsMembers.hasValueMember)) {
         nsMap.set(expName, { kind: 'namespace', tp: null, nsMembers, ctx: nsCtx });
       }
     };
@@ -1855,9 +1859,10 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
     for (const d of parsed.decls) {
       if (d.name && d.kind === 'namespace') {
         const members = parseNamespaceBodyMembers(extractNamespaceBodyText(d.raw), `${dtsPath}#${d.name}`, fileCtx);
-        if (members.size > 0) {
+        if (members.size > 0 || members.hasValueMember) {
           const prev = localNsMembers.get(d.name);
           if (prev) {
+            if (members.hasValueMember) prev.hasValueMember = true;
             for (const [mk, mv] of members.entries()) if (!prev.has(mk)) prev.set(mk, mv);
           } else {
             localNsMembers.set(d.name, members);
@@ -3335,13 +3340,19 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
               const safeTp = resolveSafeExternalTp(info.tp, info, sb.spec, discovered, sb.attrs);
               if (!safeTp.ok) return null;
               if (safeTp.tp) {
-                tpDecl = safeTp.tp.decl;
+                tpDecl = safeTp.tp.header;
                 tpArgs = safeTp.tp.args;
               }
             }
             importLines.push(`    export type ${k}${tpDecl} = ${tRec.globalName}${tpArgs};`);
             importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
             if (info.nsMembers && info.nsMembers.size > 0) {
+              mergedNsList.push({ k, nsMembers: info.nsMembers, globalName: tRec.globalName, spec: sb.spec, discovered, attrs: sb.attrs });
+            }
+          } else if (!isTypeOnlyExp && info && info.kind === 'namespace' && info.nsMembers && info.nsMembers.hasValueMember) {
+            importLines.push(`    export const ${k}: typeof ${sb.globalLocal}.${k};`);
+            if (info.nsMembers.size > 0 && extStarTypes && extStarTypes.has(k)) {
+              const tRec = extStarTypes.get(k);
               mergedNsList.push({ k, nsMembers: info.nsMembers, globalName: tRec.globalName, spec: sb.spec, discovered, attrs: sb.attrs });
             }
           } else {
