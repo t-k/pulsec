@@ -1466,5 +1466,39 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
     }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-thr'] });
     assert.equal(vThrowOnce, undefined, `F5 first-throw getter snapshots undefined minify=${minify}`);
   }
+
+  // Round 1 review fixes:
+  // a) External CJS namespace identity across local side-effect import, `module.exports = null`, and cycle `Object.preventExtensions(ns)`
+  {
+    const { value: vId } = await runBundled({
+      'node_modules/pkg-r1-id/package.json': '{"name":"pkg-r1-id","main":"./i.cjs"}\n',
+      'node_modules/pkg-r1-id/i.cjs': 'exports.v = 1;\n',
+      'side.mjs': 'export const s = 1;\n',
+      'entry.mjs': 'import * as a from "pkg-r1-id";\nimport "./side.mjs";\nimport * as b from "pkg-r1-id";\nexport function run() { return [a === b, a.v, b.v]; }\n',
+    }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r1-id'] });
+    assert.deepEqual(vId, [true, 1, 1], 'R1 external CJS namespace identity across local import');
+
+    const { value: vNull } = await runBundled({
+      'node_modules/pkg-r1-null/package.json': '{"name":"pkg-r1-null","main":"./i.cjs"}\n',
+      'node_modules/pkg-r1-null/i.cjs': 'module.exports = null;\n',
+      'side.mjs': 'export const s = 1;\n',
+      'entry.mjs': 'import "./side.mjs";\nimport * as ns from "pkg-r1-null";\nexport function run() { return ["default" in ns, ns.default]; }\n',
+    }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r1-null'] });
+    assert.deepEqual(vNull, [true, null], 'R1 external CJS module.exports = null');
+
+    const { value: vPrevExt } = await runBundled({
+      'node_modules/pkg-r1-pe/package.json': '{"name":"pkg-r1-pe","main":"./i.cjs"}\n',
+      'node_modules/pkg-r1-pe/i.cjs': 'exports.n = 7;\n',
+      'b.mjs': 'import { get } from "./entry.mjs"; Object.preventExtensions(get());\n',
+      'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r1-pe";\nexport function get() { return ns; }\nexport function run() { return Array.isArray(Reflect.ownKeys(ns)); }\n',
+    }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r1-pe'] });
+    assert.equal(vPrevExt, true, 'R1 external CJS cycle Object.preventExtensions does not throw on Reflect.ownKeys');
+
+    const { value: vDelArrow } = await runBundled({
+      'm.cjs': 'exports.n = 1; const drop = () => delete exports.n; drop();\n',
+      'entry.mjs': 'import * as ns from "./m.cjs";\nexport function run() { return ["n" in ns, Object.keys(ns).includes("n")]; }\n',
+    }, { format: 'esm', splitting: false, minify: false });
+    assert.deepEqual(vDelArrow, [false, false], 'R1 concise arrow `delete exports.n` stays dynamic');
+  }
 });
 

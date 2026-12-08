@@ -2027,6 +2027,31 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           assert.ok(badDiags.some(d => d.code === 2344), `${api} F9 ${label} must reject with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${out.code}`);
         }
       }
+
+      // R1 review: `.d.cts` barrel exporting public class `Klass` and type-only namespace `N` must not emit TS2484/TS2339
+      {
+        const clsDts = 'export declare class Klass { id: number; constructor(id: number); }\nexport declare namespace N { export interface Item { ok: true } }\n';
+        const out = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-cls-cts/package.json': '{"name":"ext-cls-cts","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-cls-cts/index.d.ts': clsDts,
+            '/v/barrel.d.cts': 'export * from "ext-cls-cts";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
+          },
+        });
+        assert.deepEqual(out.diagnostics, [], `${api} R1 cts class & type-ns`);
+        const diags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; const k: ns.Klass = new ns.Klass(1); const it: ns.N.Item = { ok: true }; export { k, it };\n',
+          'ambient.d.ts': `declare module "ext-cls-cts" {\n${clsDts.replace(/^export declare /gm, 'export ')}}\n`,
+        });
+        assert.deepEqual(
+          diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+          [],
+          `${api} R1 cts class & type-ns\n${out.code}`,
+        );
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

@@ -340,6 +340,7 @@ typedef struct {
   bool is_cjs;             /* uses free `require`, `module.exports`, or `exports.*` */
   bool has_int_cjs_star;   /* ESM module transitively `export *`s an internal CJS module */
   bool has_ext_star;       /* ESM module transitively `export *`s an external module */
+  char *ext_star_same_keys_js; /* precomputed runtime same_keys entries for direct multi-external `export *` */
   char *aux_ns_exp_name;   /* collision-free auxiliary export name for `__ns_exp_m<id>` */
   uint32_t runtime_name_id; /* suffix shared by the collision-free module helpers (`__require_m<id>`,
                              * `__get_ns_m<id>`, `__lazy_ns_m<id>`, `__ns_ext_m<id>`, `__import_m<id>`, ...) */

@@ -20,6 +20,7 @@ void bnd_mod_free(bnd_mod_t *m) {
   free(m->aux_ns_exp_name);
   free(m->aux_ns_get_name);
   free(m->dyn_ns_chunk_name);
+  free(m->ext_star_same_keys_js);
   for (uint32_t i = 0; i < m->req_count; i++) {
     free(m->reqs[i].specifier);
     free(m->reqs[i].ns_alias);

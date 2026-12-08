@@ -3290,6 +3290,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       for (const k of discovered.allNames) {
         if (k === 'default' || subExports.has(k)) continue;
         if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k) || ownGlobalNames.has(k)) return null;
+        if (sb.isType) {
+          const info = discovered.get(k);
+          if (info && (info.declKind === 'class' || info.declKind === 'enum' || info.kind === 'namespace')) {
+            return null;
+          }
+        }
         const origin = (discovered.allNameOrigins && discovered.allNameOrigins.get(k)) || `star:${sb.spec}\0${k}`;
         if (!nameOriginByKey.has(k)) {
           nameOriginByKey.set(k, origin);

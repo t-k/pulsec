@@ -483,6 +483,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let pendingBlockNames = [];
   let pendingBlockTypeNames = [];
   let typeStmtTypeParams = null;
+  let activeTypeParamList = null;
+  let activeTypeParamAngleDepth = 0;
   let expectingTypeParams = false;
   const tmplBraceStack = [];
   const ctrlParenStack = [];
@@ -645,7 +647,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   };
 
   const isShadowed = (name, isTypeRef) => {
-    if (isTypeRef && typeStmtTypeParams && typeStmtTypeParams.has(name)) return true;
+    if (isTypeRef && ((typeStmtTypeParams && typeStmtTypeParams.has(name)) || (activeTypeParamList && activeTypeParamList.has(name)))) return true;
     for (let s = scopeStack.length - 1; s >= 1; s--) {
       if (isTypeRef ? scopeStack[s].typeNames.has(name) : scopeStack[s].names.has(name)) return true;
     }
@@ -833,6 +835,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       canStartRegex = true;
       stmtStart = false;
       expectingDeclKind = '';
+      expectingTypeParams = false;
       i++;
       continue;
     }
@@ -892,6 +895,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       canStartRegex = closedCtrl;
       stmtStart = closedCtrl;
       expectingDeclKind = '';
+      expectingTypeParams = false;
       i++;
       continue;
     }
@@ -1246,7 +1250,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isExportAlias = inExportNamed && prevWord === 'as';
         if (!isObjPropKey && !isExportAlias) {
           const binding = bindingsByLocal.get(word);
-          const isTypePos = !!(prevWord !== 'typeof' && (inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
+          const isTypePos = !!(prevWord !== 'typeof' && (inTypeStmt || inVarTypeAnnot || activeTypeParamAngleDepth > 0 || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
           if (binding && !isShadowed(word, isTypePos)) {
             let refKind = binding.isType ? 'type' : 'value';
             if (inExportNamed) {
@@ -1345,7 +1349,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       justDeclaredVar = false;
       stmtStart = false;
     } else if (ch === '<') {
-      if (expectingTypeParams || (prevNonWs === '(' || prevNonWs === '=' || prevNonWs === ',' || prevNonWs === ':' || prevNonWs === 'return' || prevWord === 'return' || prevWord === 'async')) {
+      if (activeTypeParamAngleDepth > 0) {
+        activeTypeParamAngleDepth++;
+      } else if (expectingTypeParams || (!inVarTypeAnnot && !inTypeStmt && (prevNonWs === '(' || prevNonWs === '=' || prevNonWs === ',' || prevNonWs === ':' || prevWord === 'return' || prevWord === 'async'))) {
         const tpNames = [];
         const endTp = collectTypeParamNames(code, i, len, tpNames);
         if (endTp > i && tpNames.length > 0) {
@@ -1359,19 +1365,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
             } else {
               for (let p = 0; p < tpNames.length; p++) pendingBlockTypeNames.push(tpNames[p]);
             }
-            if (inTypeStmt && !inInterfaceStmt) {
-              // Skip past type parameter list so parameter names themselves aren't counted as references
-              prevNonWs = '>';
-              prevWord = '';
-              i = endTp;
-              continue;
-            }
-            if (afterCh === '(' || afterCh === '{' || inInterfaceStmt) {
-              prevNonWs = '>';
-              prevWord = '';
-              i = endTp;
-              continue;
-            }
+            activeTypeParamList = new Set(tpNames);
+            activeTypeParamAngleDepth = 1;
           }
         }
       }
@@ -1383,6 +1378,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       justDeclaredVar = false;
       stmtStart = false;
     } else if (ch === '>') {
+      if (activeTypeParamAngleDepth > 0) {
+        activeTypeParamAngleDepth--;
+        if (activeTypeParamAngleDepth === 0) activeTypeParamList = null;
+      }
       if (inFnParamList && fnParamAngleDepth > 0) {
         fnParamAngleDepth--;
       }

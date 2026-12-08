@@ -452,6 +452,10 @@ test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-lin
     ['import type { dep } from "./dep.ts";\nexport function run() { interface dep { x: number } const a: dep = { x: 1 }; return a; }\n', false],
     ['import type { dep } from "./dep.ts";\nexport function run<dep>(x: dep) { return x; }\n', false],
     ['import type { dep } from "./dep.ts";\nexport type Box<dep> = { v: dep };\n', false],
+    // Round 1 review: type parameter constraints (`extends dep`) and defaults (`= dep`) MUST keep `dep` used
+    ['import type { dep } from "./dep.ts";\nexport type Box<T extends dep = dep> = T;\n', true],
+    ['import type { dep } from "./dep.ts";\nexport interface IBox<T extends dep> { v: T }\n', true],
+    ['import type { dep } from "./dep.ts";\nexport function run<T extends dep>(x: T) { return x; }\n', true],
   ]) {
     const fname = (src.includes('import type') || src.includes('./dep.ts')) ? 'followup-7-8.ts' : 'followup-7-8.mjs';
     const usage = analyzeModuleSymbolUsage(fname, src, analyzeModule(src, { file: fname }));
