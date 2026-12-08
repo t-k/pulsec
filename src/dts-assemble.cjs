@@ -3559,7 +3559,9 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
       if (canInlineExport) {
         let line = namedRewritten;
-        if (!/^export\s+/.test(line)) line = `export ${stripExportPrefix(line, true, hasMergedVal)}`;
+        if (!/^export\s+/.test(line) || /^export\s+default\s+/.test(line)) {
+          line = `export ${stripExportPrefix(line, true, hasMergedVal)}`;
+        }
         chunks.push(line);
         emittedDirectExports.add(gname);
         if (mergeKey) inlineExportedMerge.set(gname, mergeKey);

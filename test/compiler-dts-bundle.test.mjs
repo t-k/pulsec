@@ -2450,3 +2450,34 @@ test('Sol R2 #5: mixed anonymous and named export default function overloads sha
     );
   }
 });
+
+
+test('Sol R3 #1: re-exporting mixed anonymous+named default function overloads under the same name emits no stray export default', () => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  for (const [api, bundle] of [
+    ['pulsec/dts', bundleDeclarationsSync],
+    ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
+  ]) {
+    const res = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/a.ts': [
+          'export default function (x: string): string;',
+          'export default function f(x: number): number;',
+          'export default function f(x: any): any { return x; }',
+        ].join('\n') + '\n',
+        '/v/entry.ts': 'export { default as f } from "./a";\n',
+      },
+    });
+    assert.deepEqual(res.diagnostics, [], `${api} same-name mixed overloads diagnostics`);
+    assert.doesNotMatch(res.code, /\bexport\s+default\b/, `${api} must not emit stray export default:\n${res.code}`);
+    const diags = typecheckSingleDts(res.code, {
+      'use.ts': 'import { f } from "./bundle"; const s: string = f("a"); const n: number = f(1); export { s, n };\n',
+    });
+    assert.deepEqual(
+      diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} same-name mixed overloads typecheck failed:\n${res.code}`,
+    );
+  }
+});

@@ -493,10 +493,10 @@ test('Sol R2 #4 & P3: @pulsec/vite detects classes inside template expressions a
     new Function('exports', 'module', reCts.code)(m1.exports, m1);
     assert.equal(m1.exports.result, 1);
 
-    // 2. Class inside template literal expression `${...}`
+    // 2. Class ONLY inside template literal expression `${...}` (no outer `class` keyword)
     const tplSrc = [
-      'class Base { value: number = 1; }',
-      'export const result = `${new (class Derived extends Base { value!: number; })().value}`;',
+      'function Base(this: any) { this.value = 1; }',
+      'export const result = `${new (class Derived extends (Base as any) { value!: number; })().value}`;',
     ].join('\n') + '\n';
     assert.equal(plugin.transform(tplSrc, path.join(tmp, 'in-tpl.ts')), null, '.ts with class inside ${...} must delegate');
     const tplCts = plugin.transform(tplSrc, path.join(tmp, 'in-tpl.cts'));
@@ -505,12 +505,25 @@ test('Sol R2 #4 & P3: @pulsec/vite detects classes inside template expressions a
     new Function('exports', 'module', tplCts.code)(m2.exports, m2);
     assert.equal(m2.exports.result, '1');
 
-    // 3. Strip mode on .cts with `/class/` regex only must NOT error
+    // 3. Unicode NBSP adjacent to `class` (`class\u00A0Base`)
+    const nbspSrc = [
+      'class\u00A0Base { value: number = 1; }',
+      'class\u00A0Derived extends Base { value!: number; }',
+      'export const result = new Derived().value;',
+    ].join('\n') + '\n';
+    const nbspCts = plugin.transform(nbspSrc, path.join(tmp, 'nbsp.cts'));
+    assert.ok(nbspCts && typeof nbspCts.code === 'string');
+    const m3 = { exports: {} };
+    new Function('exports', 'module', nbspCts.code)(m3.exports, m3);
+    assert.equal(m3.exports.result, 1);
+
+    // 4. Strip mode on .cts with `/class/` regex or `{ class: "foo" }` property key must NOT error
     const stripPlugin = pulsec({ mode: 'strip' });
     stripPlugin.config({ root: tmp });
-    const stripOut = stripPlugin.transform('export const tag: RegExp = /class/;\n', path.join(tmp, 're-only.cts'));
+    const stripOut = stripPlugin.transform('export const tag: RegExp = /class/;\nexport const options = { class: "foo" };\n', path.join(tmp, 're-only.cts'));
     assert.ok(stripOut && typeof stripOut.code === 'string');
     assert.match(stripOut.code, /\/class\//);
+    assert.match(stripOut.code, /class:\s*"foo"/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

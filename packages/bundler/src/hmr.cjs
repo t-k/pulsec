@@ -153,7 +153,8 @@ function rewriteImportMeta(text, file) {
   let lastKeyword = '';
   let pendingExprBody = false;
   let pendingExprBodyParenDepth = 0;
-  const parenStack = []; // 'if' | 'while' | 'for' | 'with' | ''
+  let ternaryDepth = 0;
+  const parenStack = []; // { kw: 'if' | 'while' | 'for' | 'with' | '', hasSemi: boolean }
   const braceStack = []; // 'template' | 'expr' | 'block'
 
   function scanTemplateChunk() {
@@ -287,7 +288,7 @@ function rewriteImportMeta(text, file) {
     // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
     if (ch === '(') {
       const ctrlKw = (lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with') ? lastKeyword : '';
-      parenStack.push(ctrlKw);
+      parenStack.push({ kw: ctrlKw, hasSemi: false });
       if (pendingExprBody) pendingExprBodyParenDepth++;
       i++;
       allowRegex = true;
@@ -297,10 +298,10 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === ')') {
-      const ctrlKw = parenStack.length > 0 ? parenStack.pop() : '';
+      const topParen = parenStack.length > 0 ? parenStack.pop() : null;
       if (pendingExprBody && pendingExprBodyParenDepth > 0) pendingExprBodyParenDepth--;
       i++;
-      allowRegex = ctrlKw !== '';
+      allowRegex = !!(topParen && topParen.kw !== '');
       prevWasDot = false;
       prevWasExprOp = false;
       lastKeyword = '';
@@ -349,7 +350,8 @@ function rewriteImportMeta(text, file) {
         pendingExprBody = true;
         pendingExprBodyParenDepth = 0;
       }
-      const isForOf = !prevWasDot && word === 'of' && parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
+      const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      const isForOf = !prevWasDot && word === 'of' && !!(topParen && topParen.kw === 'for' && !topParen.hasSemi) && !wasExprOp;
       allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
       // Preserve `lastKeyword = 'for'` across `for await (...)`
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
@@ -401,10 +403,43 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === ';') {
+      if (parenStack.length > 0) parenStack[parenStack.length - 1].hasSemi = true;
       allowRegex = true;
       prevWasDot = false;
       prevWasExprOp = false;
       pendingExprBody = false;
+      lastKeyword = '';
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      // Optional chaining `?.` or nullish coalescing `??` is not a ternary `?`
+      if (i + 1 < n && (text[i + 1] === '.' || text[i + 1] === '?')) {
+        i += 2;
+        prevWasDot = text[i - 1] === '.';
+        allowRegex = !prevWasDot;
+        prevWasExprOp = !prevWasDot;
+        lastKeyword = '';
+        continue;
+      }
+      ternaryDepth++;
+      allowRegex = true;
+      prevWasDot = false;
+      prevWasExprOp = true;
+      lastKeyword = '';
+      i++;
+      continue;
+    }
+    if (ch === ':') {
+      const inObjExpr = braceStack.length > 0 && braceStack[braceStack.length - 1] === 'expr';
+      if (ternaryDepth > 0) {
+        ternaryDepth--;
+        prevWasExprOp = true;
+      } else {
+        prevWasExprOp = inObjExpr;
+      }
+      allowRegex = true;
+      prevWasDot = false;
       lastKeyword = '';
       i++;
       continue;

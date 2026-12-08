@@ -101,6 +101,17 @@ const CLASS_SCAN_REGEX_KWS = new Set([
   'new', 'await', 'yield', 'do', 'else',
 ]);
 
+function isUnicodeWsCode(cp) {
+  return cp <= 32 || cp === 0x00A0 || cp === 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+         cp === 0x2028 || cp === 0x2029 || cp === 0x202F || cp === 0x205F || cp === 0x3000 || cp === 0xFEFF;
+}
+
+function isIdentCode(cp, allowDigit) {
+  if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95 || cp === 36) return true;
+  if (allowDigit && cp >= 48 && cp <= 57) return true;
+  return cp >= 0x80 && !isUnicodeWsCode(cp);
+}
+
 function hasClassKeywordOutsideTrivia(code) {
   if (!code.includes('class')) return false;
   const n = code.length;
@@ -136,7 +147,7 @@ function hasClassKeywordOutsideTrivia(code) {
 
   while (i < n) {
     const ch = code.charCodeAt(i);
-    if (ch <= 32) { i++; continue; }
+    if (isUnicodeWsCode(ch)) { i++; continue; }
     if (ch === 47) { // '/'
       if (i + 1 < n && code.charCodeAt(i + 1) === 47) {
         i += 2;
@@ -229,16 +240,27 @@ function hasClassKeywordOutsideTrivia(code) {
       lastKw = '';
       continue;
     }
-    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36 || ch >= 0x80) {
+    if (isIdentCode(ch, false)) {
       const start = i;
       i++;
-      while (i < n) {
-        const c = code.charCodeAt(i);
-        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c >= 0x80) i++;
-        else break;
-      }
+      while (i < n && isIdentCode(code.charCodeAt(i), true)) i++;
       const word = code.slice(start, i);
-      if (!prevWasDot && word === 'class') return true;
+      if (!prevWasDot && word === 'class') {
+        // Ignore object property keys like `{ class: "foo" }` (followed by `:`)
+        let look = i;
+        while (look < n) {
+          const lc = code.charCodeAt(look);
+          if (isUnicodeWsCode(lc)) { look++; continue; }
+          if (lc === 47 && look + 1 < n && code.charCodeAt(look + 1) === 47) {
+            look += 2; while (look < n && code.charCodeAt(look) !== 10 && code.charCodeAt(look) !== 13) look++; continue;
+          }
+          if (lc === 47 && look + 1 < n && code.charCodeAt(look + 1) === 42) {
+            look += 2; while (look + 1 < n && !(code.charCodeAt(look) === 42 && code.charCodeAt(look + 1) === 47)) look++; look = Math.min(n, look + 2); continue;
+          }
+          break;
+        }
+        if (look >= n || code.charCodeAt(look) !== 58) return true; // 58 === ':'
+      }
       allowRegex = !prevWasDot && CLASS_SCAN_REGEX_KWS.has(word);
       lastKw = !prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with') ? word : '';
       prevWasDot = false;
