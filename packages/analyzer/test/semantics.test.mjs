@@ -483,4 +483,19 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(ebF8Graph.getModuleSymbolUsage('src/str-asi.ts').bindings.find(x => x.local === 'dep').used, true, 'F8 string-literal ASI type alias');
   assert.equal(ebF8Graph.getModuleSymbolUsage('src/cls-norm-meth.ts').bindings.find(x => x.local === 'dep').used, false, 'F8 generic class normal method param');
   assert.equal(ebF8Graph.getModuleSymbolUsage('src/isect-ret.ts').bindings.find(x => x.local === 'dep').used, false, 'F8 intersection object return type');
+
+  // R1 review (against eb1c1e8): multiline tuple type with string/number/template literal stays inside typeStmtTypeParams
+  const r1TupGraph = buildDependencyGraph({
+    entry: 'src/tup-str.ts',
+    entries: ['src/tup-str.ts', 'src/tup-num.ts', 'src/tup-tpl.ts'],
+    files: {
+      'src/dep.ts': 'export const dep = 1;\n',
+      'src/tup-str.ts': 'import { dep } from "./dep";\nexport type A<dep> = ["x"\n, dep];\n',
+      'src/tup-num.ts': 'import { dep } from "./dep";\nexport type A<dep> = [1\n, dep];\n',
+      'src/tup-tpl.ts': 'import { dep } from "./dep";\nexport type A<dep> = [`x`\n, dep];\n',
+    },
+  });
+  for (const f of ['src/tup-str.ts', 'src/tup-num.ts', 'src/tup-tpl.ts']) {
+    assert.equal(r1TupGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep').used, false, f);
+  }
 });

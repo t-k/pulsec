@@ -4407,6 +4407,10 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
         }
         if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
           if (brace_depth > 0U || cond_seen || in_concise_arrow) return false;
+          /* Reject prefix update operators (`++exports.x`, `--exports.x`, `++(exports.x)`). */
+          size_t b = s;
+          while (b > 0U && (js[b - 1U] == ' ' || js[b - 1U] == '\t' || js[b - 1U] == '\r' || js[b - 1U] == '\n' || js[b - 1U] == '(')) b--;
+          if (b >= 2U && ((js[b - 1U] == '+' && js[b - 2U] == '+') || (js[b - 1U] == '-' && js[b - 2U] == '-'))) return false;
           size_t p = i;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
           if (p >= jl || js[p] != '.') return false;
@@ -4416,23 +4420,25 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           while (p < jl && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
                             (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          bool wrapped_paren = false;
+          while (p < jl && js[p] == ')') {
+            wrapped_paren = true;
+            p++;
+            while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          }
           if (p < jl) {
             uint8_t ac = js[p];
             if (ac == '=') {
-              /* Plain assignment `exports.n = ...` is static; `==` / `===` is a harmless read. */
+              /* Reject `(exports.extra) = 2` (parenthesized LHS assignment), while allowing plain `exports.n = 1` and `==` / `===` reads. */
+              if (wrapped_paren && (p + 1U >= jl || js[p + 1U] != '=')) return false;
             } else if ((ac == '+' && p + 1U < jl && (js[p + 1U] == '+' || js[p + 1U] == '=')) ||
                        (ac == '-' && p + 1U < jl && (js[p + 1U] == '-' || js[p + 1U] == '=')) ||
                        ((ac == '*' || ac == '/' || ac == '%' || ac == '^' || ac == '&' || ac == '|') && p + 1U < jl && js[p + 1U] == '=') ||
                        ((ac == '&' || ac == '|' || ac == '?') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
                        ((ac == '<' || ac == '>') && p + 2U < jl && js[p + 1U] == ac && js[p + 2U] == '=') ||
                        (ac == '>' && p + 3U < jl && js[p + 1U] == '>' && js[p + 2U] == '>' && js[p + 3U] == '=')) {
-              /* Compound/logical assignment (`||=`, `+=`, `++`, etc.) is not scanned as a static export. */
+              /* Compound/logical/update assignment (`||=`, `+=`, `++`, `(exports.x)++`, `(exports.x) ||= 2`, etc.) is dynamic. */
               return false;
-            } else if (ac == ')') {
-              /* Reject `(exports.extra) = 2` (parenthesized LHS assignment), while allowing `(exports.n)` reads. */
-              size_t q = p + 1U;
-              while (q < jl && (js[q] == ' ' || js[q] == '\t' || js[q] == '\r' || js[q] == '\n' || js[q] == ')')) q++;
-              if (q < jl && js[q] == '=' && (q + 1U >= jl || js[q + 1U] != '=')) return false;
             }
           }
         }
@@ -15161,10 +15167,54 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           buf_cstr(&buf, "';\n");
         }
         if (eager_cjs) {
-          int ll = snprintf(line, sizeof(line), "export default __require_m%u(4);\n", g.mods[cp->entry_mod].runtime_name_id);
-          tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
+          uint32_t erid = g.mods[cp->entry_mod].runtime_name_id;
+          bool is_explicit_entry = false;
+          for (uint32_t ei = 0; ei < opts->entry_count; ei++) {
+            if (entry_mods[ei] == (uint32_t)cp->entry_mod) { is_explicit_entry = true; break; }
+          }
+          if (splitting && is_explicit_entry && bnd_is_static_only_cjs(g.mods[cp->entry_mod].js, g.mods[cp->entry_mod].js_len)) {
+            bnd_cjs_names_t entry_cnames;
+            memset(&entry_cnames, 0, sizeof(entry_cnames));
+            bnd_scan_cjs_export_names(&g.mods[cp->entry_mod], &entry_cnames);
+            if (entry_cnames.count > 0U) {
+              int dl = snprintf(line, sizeof(line), "const __cjs_d_m%u = __require_m%u(4);\nexport default __cjs_d_m%u;\n", erid, erid, erid);
+              tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)dl);
+              bool any_named = false;
+              for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
+                const char *nm = entry_cnames.names[ci2];
+                if (!nm || strcmp(nm, "default") == 0) continue;
+                any_named = true;
+                int vl = snprintf(line, sizeof(line), "const __cjs_e_m%u_%u = __cjs_d_m%u[", erid, ci2, erid);
+                tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
+                bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
+                buf_cstr(&buf, "];\n");
+              }
+              if (any_named) {
+                buf_cstr(&buf, "export { ");
+                bool first_en = true;
+                for (uint32_t ci2 = 0; ci2 < entry_cnames.count; ci2++) {
+                  const char *nm = entry_cnames.names[ci2];
+                  if (!nm || strcmp(nm, "default") == 0) continue;
+                  if (!first_en) buf_cstr(&buf, ", ");
+                  first_en = false;
+                  int vl = snprintf(line, sizeof(line), "__cjs_e_m%u_%u as ", erid, ci2);
+                  tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)vl);
+                  if (nm[0] && bnd_is_simple_ident(nm)) buf_cstr(&buf, nm);
+                  else bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
+                }
+                buf_cstr(&buf, " };\n");
+              }
+            } else {
+              int ll = snprintf(line, sizeof(line), "export default __require_m%u(4);\n", erid);
+              tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
+            }
+            bnd_cjs_names_free(&entry_cnames);
+          } else {
+            int ll = snprintf(line, sizeof(line), "export default __require_m%u(4);\n", erid);
+            tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)ll);
+          }
         }
-        if (splitting && cplan_count > 1U) {
+        if (splitting && (cplan_count > 1U || g.mods[cp->entry_mod].dyn_ns_chunk_name)) {
           int rl = snprintf(line, sizeof(line), "export { __require_m%u };\n", g.mods[cp->entry_mod].runtime_name_id);
           tmt_min_buf_append(&buf, (const uint8_t *)line, (size_t)rl);
         }

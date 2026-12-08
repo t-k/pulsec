@@ -672,6 +672,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (isWs(cc, code[i])) {
       if (cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029) {
         if (inTypeStmt && !inInterfaceStmt && braceDepth === typeStmtBraceDepth &&
+            bracketDepth === 0 && parenDepth === 0 &&
             (prevNonWs === 'id' || prevNonWs === '}' || prevNonWs === ']' || prevNonWs === ')' ||
              prevNonWs === 'str' || prevNonWs === '`' || prevNonWs === 'num')) {
           const nextNt = skipTrivia(code, i + 1, len);

@@ -1814,6 +1814,23 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-eb-r3";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__ebR3; return [ns.n, ns.extra, Object.hasOwn(ns, "extra"), Object.keys(ns).includes("extra")]; }\n',
       }, ['pkg-eb-r3']), [2, 3, true, true], 'Reg #3 conditional exports extra key under --conditions=browser');
     }
+
+    // R1 review (against eb1c1e8): CJS entry self-dynamic-import, explicit CJS entry named export, prefix `++exports.extra` & `(exports.extra) ||= 2`
+    for (const minify of [false, true]) {
+      const { value: vSelfDyn } = await runBundled({
+        'entry.cjs': 'exports.n = 1; exports.run = async () => (await import("./entry.cjs")).n;\n',
+      }, { format: 'esm', splitting: true, minify }, { entry: 'entry.cjs' });
+      assert.equal(vSelfDyn, 1, `R1 CJS entry self-dynamic-import minify=${minify}`);
+
+      for (const body of ['++exports.extra; exports.n = 1;\n', '(exports.extra) ||= 2; exports.n = 1;\n', '(exports.extra)++; exports.n = 1;\n']) {
+        const { value: vUpd } = await runBundled({
+          'd.cjs': body,
+          'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r1Upd = get();\n',
+          'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r1Upd; return ["extra" in ns, Object.keys(ns).includes("extra"), ns.n]; }\n',
+        }, { format: 'esm', splitting: false, minify });
+        assert.deepEqual(vUpd, [true, true, 1], `R1 update/compound exports (${body.trim()}) stays dynamic minify=${minify}`);
+      }
+    }
   }
 });
 

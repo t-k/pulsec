@@ -2209,10 +2209,11 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         );
       }
 
-      // eb1c1e8 follow-up (Reg #7): merged namespace generic constraint helper (`_Hidden`) must be emitted in chunks
+      // eb1c1e8 follow-up (Reg #7 + R1): merged namespace generic constraint helper (`_Hidden`) referencing external imported `Constraint`
       {
         const extDts = [
-          'declare class Hidden<T = string> { id: T; }',
+          'import type { Constraint } from "ext-eb-r7-dep";',
+          'declare class Hidden<T = string> { id: T; c: Constraint; }',
           'export declare function F(): 1;',
           'export declare namespace F {',
           '  export interface Box<T extends Hidden<number> = Hidden<number>> { item: T; }',
@@ -2222,6 +2223,8 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           entry: '/v/index.d.ts',
           files: {
             '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/ext-eb-r7-dep/package.json': '{"name":"ext-eb-r7-dep","types":"./index.d.ts"}\n',
+            '/v/node_modules/ext-eb-r7-dep/index.d.ts': 'export interface Constraint { tag: "c"; }\n',
             '/v/node_modules/ext-eb-r7/package.json': '{"name":"ext-eb-r7","types":"./index.d.ts"}\n',
             '/v/node_modules/ext-eb-r7/index.d.ts': extDts,
             '/v/barrel.d.cts': 'export * from "ext-eb-r7";\n',
@@ -2230,8 +2233,8 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         });
         assert.deepEqual(out.diagnostics, [], `${api} Reg #7 merged namespace generic helper`);
         const diags = typecheckSingleDts(out.code, {
-          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1 } }; const r: 1 = ns.F(); export { b, r };\n',
-          'ambient.d.ts': `declare module "ext-eb-r7" {\n${extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '')}}\n`,
+          'use.ts': 'import { ns } from "./bundle"; const b: ns.F.Box = { item: { id: 1, c: { tag: "c" } } }; const r: 1 = ns.F(); export { b, r };\n',
+          'ambient.d.ts': `declare module "ext-eb-r7-dep" { export interface Constraint { tag: "c"; } }\ndeclare module "ext-eb-r7" {\n${extDts.replace(/^export declare /gm, 'export ').replace(/^declare /gm, '')}}\n`,
         });
         assert.deepEqual(
           diags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),

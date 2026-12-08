@@ -1860,21 +1860,6 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
       localIntImports,
     };
 
-    for (const d of parsed.decls) {
-      if (d.name && d.kind === 'namespace') {
-        const members = parseNamespaceBodyMembers(extractNamespaceBodyText(d.raw), `${dtsPath}#${d.name}`, fileCtx);
-        if (members.size > 0 || members.hasValueMember) {
-          const prev = localNsMembers.get(d.name);
-          if (prev) {
-            if (members.hasValueMember) prev.hasValueMember = true;
-            for (const [mk, mv] of members.entries()) if (!prev.has(mk)) prev.set(mk, mv);
-          } else {
-            localNsMembers.set(d.name, members);
-          }
-        }
-      }
-    }
-
     const localImportedEntry = new Map();
     for (const imp of parsed.externalImports) {
       const extMap = discoverExternalTypeNames(imp.spec, dtsPath, fileMap, cache, extractResolutionMode(imp.attrs));
@@ -1914,6 +1899,20 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
           localIntImports.set(imp.local, subMap.get('default'));
         } else if (imp.kind === 'ns' && subMap && subMap.size > 0) {
           localImportedEntry.set(imp.local, { kind: 'namespace', tp: null, nsMembers: subMap, ctx: fileCtx });
+        }
+      }
+    }
+    for (const d of parsed.decls) {
+      if (d.name && d.kind === 'namespace') {
+        const members = parseNamespaceBodyMembers(extractNamespaceBodyText(d.raw), `${dtsPath}#${d.name}`, fileCtx);
+        if (members.size > 0 || members.hasValueMember) {
+          const prev = localNsMembers.get(d.name);
+          if (prev) {
+            if (members.hasValueMember) prev.hasValueMember = true;
+            for (const [mk, mv] of members.entries()) if (!prev.has(mk)) prev.set(mk, mv);
+          } else {
+            localNsMembers.set(d.name, members);
+          }
         }
       }
     }
@@ -3406,6 +3405,11 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       const plan = buildExportImportStarPlan(ns);
       if (plan) {
         exportImportStarPlanByNs.set(ns.globalName, plan);
+        if (plan.mergedNsList) {
+          for (const mn of plan.mergedNsList) {
+            prewarmExtNsTree(mn.nsMembers, mn.spec, mn.discovered, mn.attrs);
+          }
+        }
       } else {
         prewarmNonInstantiatedNs(ns);
       }
