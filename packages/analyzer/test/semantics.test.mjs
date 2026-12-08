@@ -498,4 +498,20 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   for (const f of ['src/tup-str.ts', 'src/tup-num.ts', 'src/tup-tpl.ts']) {
     assert.equal(r1TupGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep').used, false, f);
   }
+
+  // R3 review: semicolonless type alias inside callback argument or array element ends on newline
+  const r3CbGraph = buildDependencyGraph({
+    entry: 'src/cb-call.ts',
+    entries: ['src/cb-call.ts', 'src/cb-arr.ts'],
+    files: {
+      'src/dep.ts': 'export type dep = number;\n',
+      'src/cb-call.ts': 'import type { dep } from "./dep";\nexport const x = sink(() => {\n  type A<dep> = number\n  return 1 as dep;\n});\n',
+      'src/cb-arr.ts': 'import type { dep } from "./dep";\nexport const x = [() => {\n  type A<dep> = number\n  return 1 as dep;\n}];\n',
+    },
+  });
+  for (const f of ['src/cb-call.ts', 'src/cb-arr.ts']) {
+    const b = r3CbGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep');
+    assert.equal(b.used, true, f);
+    assert.equal(b.references.length, 1, f);
+  }
 });

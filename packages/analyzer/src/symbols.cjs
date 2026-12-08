@@ -507,6 +507,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let expectParamName = false;
   let inTypeStmt = false;
   let typeStmtBraceDepth = 0;
+  let typeStmtBracketDepth = 0;
+  let typeStmtParenDepth = 0;
   let inInterfaceStmt = false;
   let justDeclaredVar = false;
   let inVarTypeAnnot = false;
@@ -672,7 +674,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     if (isWs(cc, code[i])) {
       if (cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029) {
         if (inTypeStmt && !inInterfaceStmt && braceDepth === typeStmtBraceDepth &&
-            bracketDepth === 0 && parenDepth === 0 &&
+            bracketDepth === typeStmtBracketDepth && parenDepth === typeStmtParenDepth &&
             (prevNonWs === 'id' || prevNonWs === '}' || prevNonWs === ']' || prevNonWs === ')' ||
              prevNonWs === 'str' || prevNonWs === '`' || prevNonWs === 'num')) {
           const nextNt = skipTrivia(code, i + 1, len);
@@ -1330,6 +1332,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (isIdentStart(afterCc) || afterCc === 92) {
           inTypeStmt = true;
           typeStmtBraceDepth = braceDepth;
+          typeStmtBracketDepth = bracketDepth;
+          typeStmtParenDepth = parenDepth;
           inInterfaceStmt = (kw === 'interface');
           typeStmtTypeParams = null;
           expectingDeclKind = 'type';

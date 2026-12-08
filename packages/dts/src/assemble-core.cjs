@@ -2986,7 +2986,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (!ctx || !ctx.localAllNames.has(id)) return null; // global / ambient type
     if (pkgExportedMap) {
       for (const [expK, expInfo] of pkgExportedMap.entries()) {
-        if (expInfo.kind === 'type' && ((expK === id && expInfo.ctx === ctx) || expInfo.declName === id)) {
+        if (expInfo.kind === 'type' && expInfo.ctx === ctx && (expK === id || expInfo.declName === id)) {
           const hRec = ensureExtBinding(pkgSpec, 'named', expK, `_${namespaceLocalName(expK)}_c`, true, attrs);
           refreshExtByGlobal();
           return hRec.globalLocal;

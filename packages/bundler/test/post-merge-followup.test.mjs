@@ -1838,11 +1838,26 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
         assert.deepEqual(vUpd, [true, true, 1], `R1/R2 update/compound exports (${body.trim()}) stays dynamic minify=${minify}`);
       }
 
-      // R2 review: explicit CJS entry with conditional export & `__cjs_d_m0` free variable
+      // R2/R3 review: explicit CJS entry with conditional export, `__cjs_d_m0` free variable, and throwing getter
       const { value: vCjsD } = await runBundled({
-        'entry.cjs': 'if (true) exports.n = typeof __cjs_d_m0; exports.run = () => exports.n;\n',
+        'entry.cjs': 'if (true) exports.n = typeof __cjs_d_m0; exports.bad = 1; Object.defineProperty(exports, "bad", { enumerable: true, get() { throw new Error("boom"); } }); exports.run = () => exports.n;\n',
       }, { format: 'esm', splitting: true, minify }, { entry: 'entry.cjs' });
-      assert.equal(vCjsD, 'undefined', `R2 explicit CJS entry conditional export + __cjs_d_m0 collision avoidance minify=${minify}`);
+      assert.equal(vCjsD, 'undefined', `R2/R3 explicit CJS entry conditional export + __cjs_d_m0 + throwing getter minify=${minify}`);
+
+      // R3 review: array destructuring `[exports.extra] = [2]` & deferred default param `function f(a = exports.extra = 1) {}`
+      const { value: vArrDestr } = await runBundled({
+        'd.cjs': '[exports.extra] = [2]; exports.n = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r3Arr = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3Arr; return [ns.extra, "extra" in ns, Object.keys(ns).includes("extra")]; }\n',
+      }, { format: 'esm', splitting: false, minify });
+      assert.deepEqual(vArrDestr, [2, true, true], `R3 array destructuring [exports.extra] = [2] stays dynamic minify=${minify}`);
+
+      const { value: vDefParam } = await runBundled({
+        'd.cjs': 'function f(a = exports.extra = 1) {} exports.n = 1;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r3Def = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "./d.cjs";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r3Def; return ["extra" in ns, Object.keys(ns).includes("extra"), ns.n]; }\n',
+      }, { format: 'esm', splitting: false, minify });
+      assert.deepEqual(vDefParam, [false, false, 1], `R3 deferred default param stays dynamic minify=${minify}`);
     }
   }
 });

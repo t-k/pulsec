@@ -1347,7 +1347,9 @@ static char *resolver_resolve_path(bnd_resolver_t *r, const char *from_file, con
               if (joined) { found = resolver_probe(r, joined); free(joined); }
               else r->oom = true;
             } else if (target[0] != '#') {
-              found = resolver_resolve_path(r, from_file, target, is_require, out_blocked, out_env_cond);
+              bool rec_env = false;
+              found = resolver_resolve_path(r, from_file, target, is_require, out_blocked, &rec_env);
+              if (out_env_cond && (imp_env || rec_env)) *out_env_cond = true;
             }
             free(target);
             free(cur);
@@ -4345,6 +4347,9 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
   if (!js || jl == 0U) return true;
   uint32_t brace_depth = 0U;
   uint32_t paren_depth = 0U;
+  uint32_t bracket_depth = 0U;
+  uint32_t fn_paren_depth = 0U;
+  bool expect_fn_paren = false;
   bool cond_seen = false;
   bool in_concise_arrow = false;
   bool prev_was_incdec = false;
@@ -4434,8 +4439,29 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
              (len == 6U && memcmp(js + s, "switch", 6U) == 0))) {
           cond_seen = true;
         }
+        if (brace_depth == 0U && len == 8U && memcmp(js + s, "function", 8U) == 0) {
+          expect_fn_paren = true;
+        }
         if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
-          if (brace_depth > 0U || cond_seen || in_concise_arrow || prev_was_incdec) return false;
+          if (brace_depth > 0U || bracket_depth > 0U || fn_paren_depth > 0U || cond_seen || in_concise_arrow || prev_was_incdec) return false;
+          if (paren_depth > 0U) {
+            /* Reject arrow default parameters like `(a = exports.extra = 1) => {}`. */
+            uint32_t pd = paren_depth;
+            size_t scan = i;
+            while (scan < jl && pd > 0U) {
+              scan = bnd_cjs_skip_trivia(js, jl, scan);
+              if (scan >= jl) break;
+              if (js[scan] == '(') pd++;
+              else if (js[scan] == ')') pd--;
+              else if (js[scan] == '\'' || js[scan] == '"' || js[scan] == '`') {
+                uint8_t q = js[scan++];
+                while (scan < jl && js[scan] != q) { if (js[scan] == '\\') scan++; if (scan < jl) scan++; }
+              }
+              if (scan < jl) scan++;
+            }
+            scan = bnd_cjs_skip_trivia(js, jl, scan);
+            if (scan + 1U < jl && js[scan] == '=' && js[scan + 1U] == '>') return false;
+          }
           size_t p = bnd_cjs_skip_trivia(js, jl, i);
           if (p >= jl || js[p] != '.') return false;
           p = bnd_cjs_skip_trivia(js, jl, p + 1U);
@@ -4468,10 +4494,25 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
       prev_sig = 'I';
       continue;
     }
-    if (c == '{') { brace_depth++; prev_was_incdec = false; prev_sig = '{'; i++; continue; }
+    if (c == '{') { brace_depth++; expect_fn_paren = false; prev_was_incdec = false; prev_sig = '{'; i++; continue; }
     if (c == '}') { if (brace_depth > 0U) brace_depth--; prev_was_incdec = false; prev_sig = '}'; i++; continue; }
-    if (c == '(') { paren_depth++; prev_sig = '('; i++; continue; }
-    if (c == ')') { if (paren_depth > 0U) paren_depth--; prev_was_incdec = false; prev_sig = ')'; i++; continue; }
+    if (c == '[') { bracket_depth++; prev_was_incdec = false; prev_sig = '['; i++; continue; }
+    if (c == ']') { if (bracket_depth > 0U) bracket_depth--; prev_was_incdec = false; prev_sig = ']'; i++; continue; }
+    if (c == '(') {
+      paren_depth++;
+      if (expect_fn_paren && fn_paren_depth == 0U) { fn_paren_depth = paren_depth; expect_fn_paren = false; }
+      prev_sig = '(';
+      i++;
+      continue;
+    }
+    if (c == ')') {
+      if (fn_paren_depth > 0U && paren_depth == fn_paren_depth) fn_paren_depth = 0U;
+      if (paren_depth > 0U) paren_depth--;
+      prev_was_incdec = false;
+      prev_sig = ')';
+      i++;
+      continue;
+    }
     if ((c == '+' && i + 1U < jl && js[i + 1U] == '+') || (c == '-' && i + 1U < jl && js[i + 1U] == '-')) {
       prev_was_incdec = true;
       prev_sig = c;
@@ -15215,10 +15256,10 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                 if (!nm || strcmp(nm, "default") == 0) continue;
                 any_named = true;
                 char eline[256];
-                int vl = snprintf(eline, sizeof(eline), "const __cjs_e_m%u_%u = __cjs_d_m%u != null && (typeof __cjs_d_m%u === \"object\" || typeof __cjs_d_m%u === \"function\") ? __cjs_d_m%u[", erid, ci2, erid, erid, erid, erid);
+                int vl = snprintf(eline, sizeof(eline), "const __cjs_e_m%u_%u = (() => { try { return __cjs_d_m%u != null && (typeof __cjs_d_m%u === \"object\" || typeof __cjs_d_m%u === \"function\") ? __cjs_d_m%u[", erid, ci2, erid, erid, erid, erid);
                 tmt_min_buf_append(&buf, (const uint8_t *)eline, (size_t)vl);
                 bnd_json_append_escaped(&buf, (const uint8_t *)nm, strlen(nm));
-                buf_cstr(&buf, "] : void 0;\n");
+                buf_cstr(&buf, "] : void 0; } catch (_) { return void 0; } })();\n");
               }
               if (any_named) {
                 buf_cstr(&buf, "export { ");
