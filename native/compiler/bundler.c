@@ -12300,7 +12300,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           if (strcmp(canon[ci2].path, rp) == 0) { found = canon[ci2].spec; break; }
         }
         if (found) {
-          rq->ext_ns_canon_spec = strdup(found);
+          rq->ext_ns_canon_spec = bnd_strdup(found);
           free(rp);
         } else {
           if (canon_cnt == canon_cap) {
@@ -12310,11 +12310,11 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             canon = nc;
             canon_cap = ncap;
           }
-          char *sp_copy = strdup(rq->specifier);
+          char *sp_copy = bnd_strdup(rq->specifier);
           if (!sp_copy) { free(rp); canon_oom = true; break; }
           canon[canon_cnt].path = rp;
           canon[canon_cnt].spec = sp_copy;
-          rq->ext_ns_canon_spec = strdup(rq->specifier);
+          rq->ext_ns_canon_spec = bnd_strdup(rq->specifier);
           canon_cnt++;
         }
       }
