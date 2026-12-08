@@ -528,3 +528,33 @@ test('Sol R2 #4 & P3: @pulsec/vite detects classes inside template expressions a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('Sol R4 #3 & P3: @pulsec/vite detects class after object-literal division on .cts and allows `{ class() {} }` in strip mode', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-obj-div-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ESNext', useDefineForClassFields: false } }),
+    );
+    const plugin = pulsec();
+    plugin.config({ root: tmp });
+    const src = [
+      'function Base(this: any) { this.value = 2; }',
+      'export const result = { valueOf() { return 8; } } / new (class extends (Base as any) { value!: number; })().value;',
+    ].join('\n') + '\n';
+    const out = plugin.transform(src, path.join(tmp, 'obj-div.cts'));
+    assert.ok(out && typeof out.code === 'string');
+    const mod = { exports: {} };
+    new Function('exports', 'module', out.code)(mod.exports, mod);
+    assert.equal(mod.exports.result, 4);
+
+    const stripPlugin = pulsec({ mode: 'strip' });
+    stripPlugin.config({ root: tmp });
+    const stripOut = stripPlugin.transform('export const x = { class() { return 1; } };\n', path.join(tmp, 'method-class.cts'));
+    assert.ok(stripOut && typeof stripOut.code === 'string');
+    assert.match(stripOut.code, /class\(\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

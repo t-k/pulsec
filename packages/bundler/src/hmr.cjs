@@ -153,9 +153,9 @@ function rewriteImportMeta(text, file) {
   let lastKeyword = '';
   let pendingExprBody = false;
   let pendingExprBodyParenDepth = 0;
-  let ternaryDepth = 0;
-  const parenStack = []; // { kw: 'if' | 'while' | 'for' | 'with' | '', hasSemi: boolean }
-  const braceStack = []; // 'template' | 'expr' | 'block'
+  let rootTernaryDepth = 0;
+  const parenStack = []; // { kw: 'if' | 'while' | 'for' | 'with' | '', hasSemi: boolean, braceDepth: number }
+  const braceStack = []; // { kind: 'template' | 'expr' | 'block', ternaryDepth: number }
 
   function scanTemplateChunk() {
     while (i < n) {
@@ -163,7 +163,7 @@ function rewriteImportMeta(text, file) {
       if (tc === '\\' && i + 1 < n) { i += 2; continue; }
       if (tc === '$' && i + 1 < n && text[i + 1] === '{') {
         i += 2;
-        braceStack.push('template');
+        braceStack.push({ kind: 'template', ternaryDepth: 0 });
         allowRegex = true;
         prevWasDot = false;
         prevWasExprOp = true;
@@ -192,7 +192,7 @@ function rewriteImportMeta(text, file) {
     // Single-line comment
     if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
       i += 2;
-      while (i < n && text[i] !== '\n' && text[i] !== '\r') i++;
+      while (i < n && text[i] !== '\n' && text[i] !== '\r' && text[i] !== '\u2028' && text[i] !== '\u2029') i++;
       continue;
     }
     // Block comment
@@ -257,12 +257,12 @@ function rewriteImportMeta(text, file) {
     // Braces: distinguish template substitution end, expression object/fn/class body, and statement blocks
     if (ch === '{') {
       if (pendingExprBody && pendingExprBodyParenDepth === 0) {
-        braceStack.push('expr');
+        braceStack.push({ kind: 'expr', ternaryDepth: 0 });
         pendingExprBody = false;
       } else if (prevWasExprOp) {
-        braceStack.push('expr');
+        braceStack.push({ kind: 'expr', ternaryDepth: 0 });
       } else {
-        braceStack.push('block');
+        braceStack.push({ kind: 'block', ternaryDepth: 0 });
       }
       i++;
       allowRegex = true;
@@ -272,14 +272,14 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === '}') {
-      const top = braceStack.length > 0 ? braceStack.pop() : 'block';
-      if (top === 'template') {
+      const top = braceStack.length > 0 ? braceStack.pop() : { kind: 'block', ternaryDepth: 0 };
+      if (top.kind === 'template') {
         i++;
         scanTemplateChunk();
         continue;
       }
       i++;
-      allowRegex = top !== 'expr';
+      allowRegex = top.kind !== 'expr';
       prevWasDot = false;
       prevWasExprOp = false;
       lastKeyword = '';
@@ -288,7 +288,7 @@ function rewriteImportMeta(text, file) {
     // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
     if (ch === '(') {
       const ctrlKw = (lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with') ? lastKeyword : '';
-      parenStack.push({ kw: ctrlKw, hasSemi: false });
+      parenStack.push({ kw: ctrlKw, hasSemi: false, braceDepth: braceStack.length });
       if (pendingExprBody) pendingExprBodyParenDepth++;
       i++;
       allowRegex = true;
@@ -403,7 +403,9 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === ';') {
-      if (parenStack.length > 0) parenStack[parenStack.length - 1].hasSemi = true;
+      if (parenStack.length > 0 && braceStack.length === parenStack[parenStack.length - 1].braceDepth) {
+        parenStack[parenStack.length - 1].hasSemi = true;
+      }
       allowRegex = true;
       prevWasDot = false;
       prevWasExprOp = false;
@@ -422,7 +424,8 @@ function rewriteImportMeta(text, file) {
         lastKeyword = '';
         continue;
       }
-      ternaryDepth++;
+      if (braceStack.length > 0) braceStack[braceStack.length - 1].ternaryDepth++;
+      else rootTernaryDepth++;
       allowRegex = true;
       prevWasDot = false;
       prevWasExprOp = true;
@@ -431,12 +434,19 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     if (ch === ':') {
-      const inObjExpr = braceStack.length > 0 && braceStack[braceStack.length - 1] === 'expr';
-      if (ternaryDepth > 0) {
-        ternaryDepth--;
+      const curFrame = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+      if (curFrame) {
+        if (curFrame.ternaryDepth > 0) {
+          curFrame.ternaryDepth--;
+          prevWasExprOp = true;
+        } else {
+          prevWasExprOp = curFrame.kind === 'expr';
+        }
+      } else if (rootTernaryDepth > 0) {
+        rootTernaryDepth--;
         prevWasExprOp = true;
       } else {
-        prevWasExprOp = inObjExpr;
+        prevWasExprOp = false;
       }
       allowRegex = true;
       prevWasDot = false;

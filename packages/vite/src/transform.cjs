@@ -118,9 +118,10 @@ function hasClassKeywordOutsideTrivia(code) {
   let i = 0;
   let allowRegex = true;
   let prevWasDot = false;
+  let prevWasExprOp = false;
   let lastKw = '';
   const parenStack = [];
-  const tplStack = [];
+  const braceStack = []; // 'template' | 'expr' | 'block'
 
   function scanTpl() {
     while (i < n) {
@@ -128,9 +129,10 @@ function hasClassKeywordOutsideTrivia(code) {
       if (tc === 92 && i + 1 < n) { i += 2; continue; }
       if (tc === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) {
         i += 2;
-        tplStack.push(0);
+        braceStack.push('template');
         allowRegex = true;
         prevWasDot = false;
+        prevWasExprOp = true;
         lastKw = '';
         return;
       }
@@ -138,6 +140,7 @@ function hasClassKeywordOutsideTrivia(code) {
         i++;
         allowRegex = false;
         prevWasDot = false;
+        prevWasExprOp = false;
         lastKw = '';
         return;
       }
@@ -184,6 +187,7 @@ function hasClassKeywordOutsideTrivia(code) {
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = true;
       lastKw = '';
       continue;
     }
@@ -193,6 +197,7 @@ function hasClassKeywordOutsideTrivia(code) {
       if (i < n) i++;
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       continue;
     }
@@ -202,26 +207,25 @@ function hasClassKeywordOutsideTrivia(code) {
       continue;
     }
     if (ch === 123) { // '{'
-      if (tplStack.length > 0) tplStack[tplStack.length - 1]++;
+      braceStack.push(prevWasExprOp ? 'expr' : 'block');
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       continue;
     }
     if (ch === 125) { // '}'
-      if (tplStack.length > 0) {
-        if (tplStack[tplStack.length - 1] === 0) {
-          tplStack.pop();
-          i++;
-          scanTpl();
-          continue;
-        }
-        tplStack[tplStack.length - 1]--;
+      const top = braceStack.length > 0 ? braceStack.pop() : 'block';
+      if (top === 'template') {
+        i++;
+        scanTpl();
+        continue;
       }
       i++;
-      allowRegex = true;
+      allowRegex = top !== 'expr';
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       continue;
     }
@@ -230,6 +234,7 @@ function hasClassKeywordOutsideTrivia(code) {
       i++;
       allowRegex = true;
       prevWasDot = false;
+      prevWasExprOp = true;
       lastKw = '';
       continue;
     }
@@ -237,6 +242,7 @@ function hasClassKeywordOutsideTrivia(code) {
       allowRegex = parenStack.length > 0 ? parenStack.pop() : false;
       i++;
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       continue;
     }
@@ -246,7 +252,7 @@ function hasClassKeywordOutsideTrivia(code) {
       while (i < n && isIdentCode(code.charCodeAt(i), true)) i++;
       const word = code.slice(start, i);
       if (!prevWasDot && word === 'class') {
-        // Ignore object property keys like `{ class: "foo" }` (followed by `:`)
+        // Ignore object property keys `{ class: "foo" }` (`:`) and method names `{ class() {} }` (`(`)
         let look = i;
         while (look < n) {
           const lc = code.charCodeAt(look);
@@ -259,9 +265,11 @@ function hasClassKeywordOutsideTrivia(code) {
           }
           break;
         }
-        if (look >= n || code.charCodeAt(look) !== 58) return true; // 58 === ':'
+        const nc = look < n ? code.charCodeAt(look) : 0;
+        if (nc !== 58 && nc !== 40) return true; // 58 === ':', 40 === '('
       }
       allowRegex = !prevWasDot && CLASS_SCAN_REGEX_KWS.has(word);
+      prevWasExprOp = allowRegex && word !== 'do' && word !== 'else';
       lastKw = !prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with') ? word : '';
       prevWasDot = false;
       continue;
@@ -271,18 +279,37 @@ function hasClassKeywordOutsideTrivia(code) {
       while (i < n && /[A-Za-z0-9_$.]/.test(code[i])) i++;
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       continue;
     }
     if (ch === 93) { // ']'
       allowRegex = false;
       prevWasDot = false;
+      prevWasExprOp = false;
       lastKw = '';
       i++;
       continue;
     }
+    if (ch === 61 && i + 1 < n && code.charCodeAt(i + 1) === 62) { // '=>'
+      i += 2;
+      allowRegex = true;
+      prevWasDot = false;
+      prevWasExprOp = false;
+      lastKw = '';
+      continue;
+    }
+    if (ch === 59) { // ';'
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      prevWasExprOp = false;
+      lastKw = '';
+      continue;
+    }
     prevWasDot = ch === 46; // '.'
     allowRegex = !prevWasDot;
+    prevWasExprOp = !prevWasDot;
     lastKw = '';
     i++;
   }

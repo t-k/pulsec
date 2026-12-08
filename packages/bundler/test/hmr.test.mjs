@@ -386,3 +386,42 @@ test('Sol R3 #2 & #3: HMR handles `for (; of / import.meta.url.length ...)` and 
   assert.equal(mod.count, 2);
   assert.equal(mod.caseRe, 'import.meta.url');
 });
+
+
+test('Sol R4 #1, #2 & P3: HMR handles ternary object branches + division, arrow-semicolon inside for-of destructuring, case block regex, and U+2028 line comment', () => {
+  const b = createBundler({
+    entry: 'entry.js',
+    files: {
+      'entry.js': 'export const ok = 0;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('entry.js', (exports, _req, hot) => {
+    exports.ok = 0;
+    hot.accept();
+  });
+  rt.require('entry.js');
+
+  const patch = b.update(['entry.js'], {
+    files: {
+      'entry.js': [
+        '// comment\u2028export const afterU2028 = import.meta.url;',
+        'export const ternDiv = false ? { a: 1 } : { valueOf() { return 30; } } / import.meta.url.length;',
+        'let forOfChars = "";',
+        'for (const [x = () => { return 1; }] of /import.meta.url/.source) { forOfChars += x; }',
+        'let caseDirect = false;',
+        'switch (1) { case 1: {} /import.meta.url/.test("import.meta.url") && (caseDirect = true); break; }',
+        'export { forOfChars, caseDirect };',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch.type, 'update', JSON.stringify(patch));
+  const applied = rt.applyPatch(patch);
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  const mod = rt.require('entry.js');
+  assert.equal(mod.afterU2028, 'file:///entry.js');
+  assert.equal(mod.ternDiv, 30 / 'file:///entry.js'.length);
+  assert.equal(mod.forOfChars, 'import.meta.url');
+  assert.equal(mod.caseDirect, true);
+});
