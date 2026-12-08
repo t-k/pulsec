@@ -2075,6 +2075,11 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
           [],
           `${api} R2 type-only star value ns\n${out.code}`,
         );
+        const badDiags = typecheckSingleDts(out.code, {
+          'use.ts': 'import { ns } from "./bundle"; export const bad = ns._ns_inst;\n',
+          'ambient.d.ts': 'declare module "ext-to-val" { const X: 1; export type { X }; }\n',
+        });
+        assert.ok(badDiags.some(d => d.code === 2339), `${api} R3 type-only star value ns must reject ns._ns_inst with TS2339\n${out.code}`);
       }
     }
 

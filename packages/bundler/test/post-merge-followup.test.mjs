@@ -1525,6 +1525,36 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
       'entry.mjs': 'import * as ns from "./m.cjs";\nexport function run() { return ["n" in ns, Object.keys(ns).includes("n")]; }\n',
     }, { format: 'esm', splitting: false, minify: false });
     assert.deepEqual(vDelArrow, [false, false], 'R1 concise arrow `delete exports.n` stays dynamic');
+
+    // R3: cyclic external CJS namespace identity (`a === b`) across two cyclic modules and across pre-cycle + post-cycle modules
+    for (const minify of [false, true]) {
+      const { value: vCycId } = await runBundled({
+        'node_modules/pkg-r3-id/package.json': '{"name":"pkg-r3-id","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-id/i.cjs': 'exports.n = 7;\n',
+        'a.mjs': 'import { bNs } from "./b.mjs";\nimport * as ns from "pkg-r3-id";\nexport const aNs = () => ns;\nexport function getBoth() { return [ns === bNs(), ns.n, bNs().n]; }\n',
+        'b.mjs': 'import { aNs } from "./a.mjs";\nimport * as ns from "pkg-r3-id";\nexport const bNs = () => ns;\nexport const preSame = () => aNs() === ns;\n',
+        'entry.mjs': 'import { getBoth } from "./a.mjs";\nimport { preSame } from "./b.mjs";\nexport function run() { return [preSame(), ...getBoth()]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-id'] });
+      assert.deepEqual(vCycId, [true, true, 7, 7], `R3 cyclic external CJS namespace identity (2 cyclic modules) minify=${minify}`);
+
+      const { value: vMixId } = await runBundled({
+        'node_modules/pkg-r3-mix/package.json': '{"name":"pkg-r3-mix","main":"./i.cjs"}\n',
+        'node_modules/pkg-r3-mix/i.cjs': 'exports.n = 9;\n',
+        'pre.mjs': 'import * as ns from "pkg-r3-mix";\nexport const preNs = ns;\n',
+        'peer.mjs': 'import { getPost } from "./entry.mjs";\nglobalThis.__r3Pre = getPost();\n',
+        'entry.mjs': 'import { preNs } from "./pre.mjs";\nimport "./peer.mjs";\nimport * as ns from "pkg-r3-mix";\nexport function getPost() { return ns; }\nexport function run() { const p = globalThis.__r3Pre; delete globalThis.__r3Pre; return [p === ns, preNs === ns, preNs.n, ns.n]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-mix'] });
+      assert.deepEqual(vMixId, [true, true, 9, 9], `R3 cyclic external CJS namespace identity (pre-cycle + post-cycle) minify=${minify}`);
+    }
+
+    // R3: dynamic runtime export in external CJS remains readable via `ns.dyn` and `'dyn' in ns` even after cyclic `Object.preventExtensions(ns)`
+    const { value: vDynPe } = await runBundled({
+      'node_modules/pkg-r3-dyn/package.json': '{"name":"pkg-r3-dyn","main":"./i.cjs"}\n',
+      'node_modules/pkg-r3-dyn/i.cjs': 'const k = "d" + "yn"; exports[k] = 99;\n',
+      'b.mjs': 'import { get } from "./entry.mjs"; Object.preventExtensions(get());\n',
+      'entry.mjs': 'import "./b.mjs";\nimport * as ns from "pkg-r3-dyn";\nexport function get() { return ns; }\nexport function run() { return [ns.dyn, "dyn" in ns, ns.default?.dyn]; }\n',
+    }, { format: 'cjs', splitting: false, minify: false }, { external: ['pkg-r3-dyn'] });
+    assert.deepEqual(vDynPe, [99, true, 99], 'R3 dynamic external CJS key readable after cyclic Object.preventExtensions');
   }
 });
 

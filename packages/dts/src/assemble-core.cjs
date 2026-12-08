@@ -3627,7 +3627,12 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
 
     if (starBindings.length > 0) {
       const exportImportPlan = exportImportStarPlanByNs.get(ns.globalName);
-      if (exportImportPlan) {
+      const hasExportImportValue = exportImportPlan && (
+        ns.typeOnly ||
+        exportImportPlan.importLines.length > 0 ||
+        Array.from(subExports.values()).some(r => !r.typeOnly)
+      );
+      if (hasExportImportValue) {
         const valueItems = [];
         const typeItems = [];
         for (const [expName, rec] of subExports.entries()) {
@@ -3640,10 +3645,6 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (valueItems.length > 0) bodyLines.push(`    export { ${valueItems.join(', ')} };`);
         if (typeItems.length > 0) bodyLines.push(`    export type { ${typeItems.join(', ')} };`);
         for (const line of exportImportPlan.importLines) bodyLines.push(line);
-        if (valueItems.length === 0 && exportImportPlan.importLines.length === 0) {
-          const privInst = allocateName('_ns_inst');
-          bodyLines.push(`    namespace ${privInst} { const _: never; }`);
-        }
         const inlineExport = ns.exported && !ns.typeOnly && ns.exportAlias === ns.globalName;
         if (inlineExport) {
           chunks.push(`export declare namespace ${ns.globalName} {\n${bodyLines.join('\n')}\n}`);

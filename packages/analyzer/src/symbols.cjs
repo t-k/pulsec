@@ -513,6 +513,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let pendingExprFnOrClass = false;
   let pendingFnBodyScope = false;
   let prevClosedNonCtrlParen = false;
+  let prevClosedFnParamParen = false;
   let prevClosedCtrlParen = false;
   let prevClosedDoWhileParen = false;
   let pendingDoWhileParen = false;
@@ -863,12 +864,14 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         }
       }
       popExpiredArrowScopes(false);
+      let closedFnParamParen = false;
       if (inFnParamList) {
         fnParamDepth--;
         if (fnParamDepth <= 0) {
           inFnParamList = false;
           fnParamDepth = 0;
           expectParamName = false;
+          closedFnParamParen = true;
         }
       }
       if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth) {
@@ -876,6 +879,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
       justDeclaredVar = false;
       prevClosedNonCtrlParen = !closedCtrl;
+      prevClosedFnParamParen = closedFnParamParen || (pendingBlockTypeNames.length > 0 && !closedCtrl);
       prevClosedCtrlParen = closedCtrl;
       prevClosedDoWhileParen = closedDoWhile;
       if (closedDoWhile) {
@@ -934,6 +938,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isFnBlk = pendingFnBodyScope || isArrowBlk || isStaticBlk || isMethodBlk;
         pendingFnBodyScope = false;
         prevClosedNonCtrlParen = false;
+        prevClosedFnParamParen = false;
         prevClosedCtrlParen = false;
         if (scopeStack.length > 1) {
           const top = scopeStack[scopeStack.length - 1];
@@ -1231,6 +1236,13 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       if (kw === 'function' || kw === 'class') {
+        if (prevNonWs !== '.') {
+          pendingBlockNames = [];
+          pendingBlockTypeNames = [];
+          pendingFnBodyScope = false;
+          inVarTypeAnnot = false;
+          prevClosedFnParamParen = false;
+        }
         expectingDeclKind = stmtStart ? (kw === 'class' ? 'class' : 'fn') : 'expr';
         pendingExprFnOrClass = !stmtStart;
         if (kw === 'function') expectingFnParams = true;
@@ -1344,9 +1356,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       expectingTypeParams = false;
       pendingBlockNames = [];
       pendingBlockTypeNames = [];
+      prevClosedFnParamParen = false;
     } else if (ch === ':') {
       const isLabelColon = !justDeclaredVar && prevNonWs === 'id' && prevWasStmtStartIdent;
-      if (justDeclaredVar || (prevNonWs === ')' && prevClosedNonCtrlParen)) {
+      if (justDeclaredVar || (prevNonWs === ')' && prevClosedFnParamParen)) {
         inVarTypeAnnot = true;
         varTypeAnnotBraceDepth = braceDepth;
         justDeclaredVar = false;

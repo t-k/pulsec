@@ -4789,6 +4789,8 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, const bnd_graph_t *g, b
     buf_cstr(buf, bname);
     bnd_rt(buf, m->hn, " = __esmNS.x(");
     buf_cstr(buf, hnm);
+    buf_cstr(buf, ", ");
+    bnd_json_append_escaped(buf, (const uint8_t *)rq->specifier, strlen(rq->specifier));
     buf_cstr(buf, ")");
   }
   if (any_non_ns_imp) {
@@ -6638,7 +6640,9 @@ static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, 
       buf_cstr(buf, req_fn);
       buf_cstr(buf, "(");
       bnd_json_append_escaped(buf, (const uint8_t *)erq->specifier, strlen(erq->specifier));
-      buf_cstr(buf, "));\n");
+      buf_cstr(buf, "), ");
+      bnd_json_append_escaped(buf, (const uint8_t *)erq->specifier, strlen(erq->specifier));
+      buf_cstr(buf, ");\n");
       return;
     }
   }
@@ -9695,7 +9699,8 @@ static const char *ESM_NS_HELPER =
   "    setPrototypeOf(_, v) { return v === null; }\n"
   "  });\n"
   "};\n"
-  "__esmNS.x = (m) => {\n"
+  "__esmNS.x = (m, spec) => {\n"
+  "  if (spec && __esmNS.m && __esmNS.m[spec]) return __esmNS.m[spec].s(m);\n"
   "  var c, h, isM = 0, _u = 0;\n"
   "  if (m && (typeof m === 'object' || typeof m === 'function')) {\n"
   "    try { _u = typeof process === 'object' && process && typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:util') : 0; } catch (_) { _u = 0; }\n"
@@ -9711,23 +9716,29 @@ static const char *ESM_NS_HELPER =
   "  return n;\n"
   "};\n"
   "Object.defineProperty(__esmNS, 'u', { __proto__: null, value: globalThis.Symbol() });\n"
-  "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (get, ks) => {\n"
-  "  var r, t = Object.create(null);\n"
+  "Object.defineProperty(__esmNS, 'm', { __proto__: null, value: Object.create(null) });\n"
+  "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (spec, get, ks) => {\n"
+  "  var e = spec ? __esmNS.m[spec] : 0;\n"
+  "  if (e) { e.g.push(get); return e.p; }\n"
+  "  var r, gs = [get], t = Object.create(null);\n"
   "  Object.defineProperty(t, Symbol.toStringTag, { __proto__: null, value: 'Module' });\n"
   "  if (ks) for (var _k of ks) if (_k !== Symbol.toStringTag) Object.defineProperty(t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: true });\n"
-  "  var res = () => { if (r) return r; var m = get(); if (m === __esmNS.u) return 0; r = __esmNS.x(m); if (Object.isExtensible(t)) { for (var k of Reflect.ownKeys(t)) if (k !== Symbol.toStringTag && !(k in r)) delete t[k]; for (var k of Reflect.ownKeys(r)) if (k !== Symbol.toStringTag) Object.defineProperty(t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(t); } return r; };\n"
-  "  return new Proxy(t, {\n"
+  "  var sync = (m) => { if (r) return r; r = __esmNS.x(m); if (Object.isExtensible(t)) { for (var k of Reflect.ownKeys(t)) if (k !== Symbol.toStringTag && !(k in r)) delete t[k]; for (var k of Reflect.ownKeys(r)) if (k !== Symbol.toStringTag) Object.defineProperty(t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(t); } return r; };\n"
+  "  var res = () => { if (r) return r; for (var i = 0; i < gs.length; i++) { var m = gs[i](); if (m !== __esmNS.u) return sync(m); } return 0; };\n"
+  "  var p = new Proxy(t, {\n"
   "    __proto__: null,\n"
-  "    get(o, p) { var x = res(); if (!x) return p === Symbol.toStringTag ? 'Module' : void 0; return (!Object.isExtensible(o) && !Reflect.getOwnPropertyDescriptor(o, p)) ? void 0 : Reflect.get(x, p, x); },\n"
-  "    getOwnPropertyDescriptor(o, p) { var x = res(); if (!x) return Reflect.getOwnPropertyDescriptor(o, p); if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, p); if (!od) return void 0; var d = Reflect.getOwnPropertyDescriptor(x, p); if (!d) return od; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return Reflect.getOwnPropertyDescriptor(x, p); },\n"
-  "    has(o, p) { var x = res(); if (!x) return p in o; return !Object.isExtensible(o) ? (p in o) : (p in x); },\n"
+  "    get(o, k) { var x = res(); return x ? Reflect.get(x, k, x) : (k === Symbol.toStringTag ? 'Module' : void 0); },\n"
+  "    getOwnPropertyDescriptor(o, k) { var x = res(); if (!x) return Reflect.getOwnPropertyDescriptor(o, k); if (!Object.isExtensible(o)) { var od = Reflect.getOwnPropertyDescriptor(o, k); if (!od) return void 0; var d = Reflect.getOwnPropertyDescriptor(x, k); if (!d) return od; return od.configurable ? { __proto__: null, value: d.value, writable: d.writable, enumerable: d.enumerable, configurable: true } : d; } return Reflect.getOwnPropertyDescriptor(x, k); },\n"
+  "    has(o, k) { var x = res(); if (!x) return k in o; return !Object.isExtensible(o) ? ((k in o) || (k in x)) : (k in x); },\n"
   "    ownKeys(o) { var x = res(); if (!x) return Reflect.ownKeys(o); return Object.isExtensible(o) ? Reflect.ownKeys(x) : Reflect.ownKeys(o); },\n"
   "    isExtensible(o) { res(); return Reflect.isExtensible(o); },\n"
   "    set() { return false; },\n"
-  "    defineProperty(o, p, d) { var x = res(); return x ? Reflect.defineProperty(x, p, d) : false; },\n"
-  "    deleteProperty(o, p) { var x = res(); return x ? Reflect.deleteProperty(x, p) : !(p in o); },\n"
+  "    defineProperty(o, k, d) { var x = res(); return x ? Reflect.defineProperty(x, k, d) : false; },\n"
+  "    deleteProperty(o, k) { var x = res(); return x ? Reflect.deleteProperty(x, k) : !(k in o); },\n"
   "    setPrototypeOf(_, v) { return v === null; }\n"
   "  });\n"
+  "  if (spec) __esmNS.m[spec] = { __proto__: null, p, g: gs, s: (m) => { sync(m); return p; } };\n"
+  "  return p;\n"
   "} });\n";
 
 /* True when the module is certainly an ES module: it has module syntax, a module file extension, or its
@@ -13987,7 +13998,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
               const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
               buf_cstr(&buf, "const ");
               buf_cstr(&buf, bname);
-              bnd_rt(&buf, &g.hn, " = __esmNS.l(() => ");
+              bnd_rt(&buf, &g.hn, " = __esmNS.l(");
+              bnd_json_append_escaped(&buf, (const uint8_t *)hrq->specifier, strlen(hrq->specifier));
+              buf_cstr(&buf, ", () => ");
               buf_cstr(&buf, hrq->ext_reexp_holder);
               buf_cstr(&buf, ", [\"default\"");
               for (uint32_t ci2 = 0; ci2 < ext_cnames.count; ci2++) {

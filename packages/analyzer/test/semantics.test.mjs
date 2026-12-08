@@ -316,4 +316,31 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(r3Sym.nodes.some(n => n.id === 'src/diamond.ts#shared'), true);
   // External explicit `export { x } from "external-pkg"` shadows `export * from "./local-a"`
   assert.equal(r3Sym.edges.some(e => e.fromFile === 'src/ext-barrel.ts' && e.fromLocal === 'x' && e.toFile === 'src/local-a.ts'), false);
+
+  // R3 review: ternary false branch keeps value ref & semicolonless overload does not leak type params into implementation
+  const r3ReviewGraph = buildDependencyGraph({
+    entry: 'src/tern.ts',
+    entries: ['src/tern.ts', 'src/ovl.ts'],
+    files: {
+      'src/dep.ts': 'export const Dep = 1;\nexport type DepType = number;\n',
+      'src/tern.ts': [
+        'import { Dep } from "./dep";',
+        'export function f() { type Dep = number; return true ? (1) : Dep; }',
+      ].join('\n') + '\n',
+      'src/ovl.ts': [
+        'import type { DepType as Dep } from "./dep";',
+        'export function f<Dep>(x: Dep): Dep',
+        'export function f(x: unknown) { const y: Dep = null as any; return [x, y]; }',
+      ].join('\n') + '\n',
+    },
+  });
+  const ternBind = r3ReviewGraph.getModuleSymbolUsage('src/tern.ts').bindings.find(b => b.local === 'Dep');
+  assert.equal(ternBind.used, true);
+  assert.equal(ternBind.references.length, 1);
+  assert.equal(ternBind.references[0].kind, 'value');
+
+  const ovlBind = r3ReviewGraph.getModuleSymbolUsage('src/ovl.ts').bindings.find(b => b.local === 'Dep');
+  assert.equal(ovlBind.used, true);
+  assert.equal(ovlBind.references.length, 1);
+  assert.equal(ovlBind.references[0].kind, 'type');
 });
