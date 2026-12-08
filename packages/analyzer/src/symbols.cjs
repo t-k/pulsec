@@ -523,6 +523,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let pendingDoWhileParen = false;
   let prevWasFor = false;
   let prevWasStmtStartIdent = false;
+  let prevWasMemberName = false;
 
   const retroShadowBinding = (name, targetScopeId, shadowValue, shadowType) => {
     const binding = bindingsByLocal.get(name);
@@ -688,7 +689,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         if (topNl && topNl.isClassBody && braceDepth === topNl.braceDepth && parenDepth === topNl.parenDepth && bracketDepth === topNl.bracketDepth) {
           const nextNt = skipTrivia(code, i + 1, len);
           const nextNtCh = nextNt < len ? code[nextNt] : '';
-          const prevContinuesExpr = prevNonWs === '=' || prevNonWs === '?' || prevNonWs === ':' || prevNonWs === ',' || prevNonWs === '(' || prevNonWs === '[' || prevNonWs === '<' || prevNonWs === '|' || prevNonWs === '&' || prevNonWs === '=>';
+          const prevContinuesExpr = prevNonWs === '=' || prevNonWs === '?' || prevNonWs === ':' || prevNonWs === ',' || prevNonWs === '(' || prevNonWs === '[' || prevNonWs === '<' || prevNonWs === '|' || prevNonWs === '&' || prevNonWs === '+' || prevNonWs === '-' || prevNonWs === '*' || prevNonWs === '/' || prevNonWs === '%' || prevNonWs === '^' || prevNonWs === '!' || prevNonWs === '~' || prevNonWs === '=>';
           if (!prevContinuesExpr && nextNtCh !== ':' && nextNtCh !== '?' && nextNtCh !== '&' && nextNtCh !== '|' && nextNtCh !== '.') {
             inClassFieldInit = false;
             if (inVarTypeAnnot && braceDepth === varTypeAnnotBraceDepth && prevNonWs !== ':') {
@@ -1370,6 +1371,10 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       }
 
       prevWasStmtStartIdent = stmtStart && prevNonWs !== '.' && !inTypeStmt && !inVarTypeAnnot;
+      prevWasMemberName = prevNonWs !== '.' && !inTypeStmt && !inVarTypeAnnot &&
+        (stmtStart || prevNonWs === ',' || prevWord === 'async' || prevWord === 'static' ||
+         prevWord === 'public' || prevWord === 'private' || prevWord === 'protected' ||
+         prevWord === 'override' || prevWord === 'get' || prevWord === 'set');
       if (kw === 'export' && prevNonWs !== '.' && braceDepth === 0) {
         inTypeStmt = false; inInterfaceStmt = false; typeStmtTypeParams = null;
         pendingBlockNames = []; pendingBlockTypeNames = []; pendingFnBodyScope = false; inVarTypeAnnot = false;
@@ -1465,7 +1470,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
           const afterTp = skipTrivia(code, endTp, len);
           const afterCh = afterTp < len ? code[afterTp] : '';
           let isMethodTp = false;
-          if (!expectingTypeParams && prevNonWs === 'id' && afterCh === '(') {
+          if (!expectingTypeParams && prevNonWs === 'id' && prevWasMemberName && afterCh === '(') {
             const closeP = skipBalancedSimple(code, afterTp, len, 40, 41);
             const afterP = skipTrivia(code, closeP, len);
             const afterPCh = afterP < len ? code[afterP] : '';

@@ -1693,10 +1693,18 @@ test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
 
       const { value: vProxyGet } = await runBundled({
         'node_modules/pkg-r3-prx/package.json': '{"name":"pkg-r3-prx","main":"./i.cjs"}\n',
-        'node_modules/pkg-r3-prx/i.cjs': 'module.exports = new Proxy({ x: 1 }, { get(t, k) { return k === "x" ? 7 : t[k]; } });\n',
+        'node_modules/pkg-r3-prx/i.cjs': 'module.exports = new Proxy({ x: 1, bad: 2 }, { get(t, k) { if (k === "bad") throw new Error("unexpected"); return k === "x" ? 7 : t[k]; } });\n',
         'entry.mjs': 'import * as ns from "pkg-r3-prx";\nexport function run() { return ns.x; }\n',
       }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-prx'] });
-      assert.equal(vProxyGet, 7, `R3 external CJS Proxy get trap honored minify=${minify}`);
+      assert.equal(vProxyGet, 7, `R3/R4 external CJS Proxy get trap honored & unused key not read minify=${minify}`);
+
+      const { value: vOrAssign } = await runBundled({
+        'node_modules/pkg-r4-ora/package.json': '{"name":"pkg-r4-ora","main":"./i.cjs"}\n',
+        'node_modules/pkg-r4-ora/i.cjs': 'exports.n = 1; exports.x ||= 2;\n',
+        'peer.mjs': 'import { get } from "./entry.mjs"; globalThis.__r4Ora = get();\n',
+        'entry.mjs': 'import "./peer.mjs";\nimport * as ns from "pkg-r4-ora";\nexport function get() { return ns; }\nexport function run() { delete globalThis.__r4Ora; return [ns.x, "x" in ns, Object.hasOwn(ns, "x"), Object.keys(ns).includes("x")]; }\n',
+      }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r4-ora'] });
+      assert.deepEqual(vOrAssign, [2, true, true, true], `R4 exports.x ||= 2 stays dynamic minify=${minify}`);
 
       const { value: vThrowGet } = await runBundled({
         'node_modules/pkg-r3-thg/package.json': '{"name":"pkg-r3-thg","main":"./i.cjs"}\n',

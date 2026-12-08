@@ -448,4 +448,21 @@ test('P1: symbol-level dependency analysis detects unused imports, shadowing, re
   assert.equal(gn.used, true);
   assert.equal(gn.references.length, 1);
   assert.equal(gn.references[0].kind, 'type');
+
+  // R4 review: generic call inside object literal ternary + class field binary op newline keep value ref
+  const r4FinalGraph = buildDependencyGraph({
+    entry: 'src/obj-tern-call.ts',
+    entries: ['src/obj-tern-call.ts', 'src/cls-bin-nl.ts'],
+    files: {
+      'src/dep.ts': 'export const dep = 1;\n',
+      'src/obj-tern-call.ts': 'import { dep } from "./dep";\nexport const o = { value: true ? fn<number>(dep) : 0 };\n',
+      'src/cls-bin-nl.ts': 'import { dep } from "./dep";\nexport class C {\n  field = false ? 1 +\n    2 : dep;\n}\n',
+    },
+  });
+  for (const f of ['src/obj-tern-call.ts', 'src/cls-bin-nl.ts']) {
+    const b = r4FinalGraph.getModuleSymbolUsage(f).bindings.find(x => x.local === 'dep');
+    assert.equal(b.used, true, f);
+    assert.equal(b.references.length, 1, f);
+    assert.equal(b.references[0].kind, 'value', f);
+  }
 });

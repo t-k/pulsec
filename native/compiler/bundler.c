@@ -4410,6 +4410,13 @@ static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
           size_t p = i;
           while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
           if (p >= jl || js[p] != '.') return false;
+          p++;
+          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          if (p >= jl || !((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') || js[p] == '_' || js[p] == '$')) return false;
+          while (p < jl && ((js[p] >= 'a' && js[p] <= 'z') || (js[p] >= 'A' && js[p] <= 'Z') ||
+                            (js[p] >= '0' && js[p] <= '9') || js[p] == '_' || js[p] == '$')) p++;
+          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          if (p >= jl || js[p] != '=' || (p + 1U < jl && js[p + 1U] == '=')) return false;
         }
       }
       prev_sig = 'I';
@@ -9814,8 +9821,9 @@ static const char *ESM_NS_HELPER =
   "    if (isM) return m;\n"
   "    c = __esmNS.c || (__esmNS.c = new globalThis.WeakMap()); h = c.get(m); if (h) return h;\n"
   "  }\n"
-  "  var g = Object.create(null);\n"
-  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = Object.getOwnPropertyDescriptor(m, k); g[k] = (_d && !_d.get && !_d.set) ? ((v) => () => v)(m[k]) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_v = m[k], _s = 1, _v); })(k); }\n"
+  "  var g = Object.create(null), isP = 0;\n"
+  "  try { isP = !!(_u && _u.types && typeof _u.types.isProxy === 'function' && _u.types.isProxy(m)); } catch (_) { isP = 0; }\n"
+  "  if (m && (typeof m === 'object' || typeof m === 'function')) for (var k of Object.keys(m)) if (k !== 'default') { var _d = isP ? 0 : Object.getOwnPropertyDescriptor(m, k); g[k] = (!isP && _d && !_d.get && !_d.set) ? ((v) => () => v)(_d.value) : ((k) => { var _s = 0, _v; return () => _s ? _v : (_v = m[k], _s = 1, _v); })(k); }\n"
   "  g.default = () => (m != null && m.__esModule ? m.default : m);\n"
   "  var n = __esmNS(g);\n"
   "  if (c) c.set(m, n);\n"
@@ -11571,7 +11579,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     memset(&rcn, 0, sizeof(rcn));
     bnd_scan_cjs_export_names(&g.mods[mid], &rcn);
     for (uint32_t ci2 = 0; ci2 < rcn.count && !reserve_oom; ci2++) {
-      if (rcn.names[ci2] && rcn.names[ci2][0]) {
+      if (rcn.names[ci2] && rcn.names[ci2][0] == '_' && rcn.names[ci2][1] == '_') {
         if (!bnd_u64_set_add(&reserved, bnd_fnv1a_cstr(rcn.names[ci2]))) reserve_oom = true;
       }
     }
