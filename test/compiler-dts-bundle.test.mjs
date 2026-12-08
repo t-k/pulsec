@@ -1904,6 +1904,48 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
         [],
         `${api} r3ExportTypeClass\n${r3ExportTypeClass.code}`,
       );
+
+      // R4 review: `import type { C }; export { C };` inside external package avoids TS1380, and cross-package.json `.d.ts` adds resolution-mode
+      const r4ImpTypeLocal = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/dep-cls2/package.json': '{"name":"dep-cls2","types":"./index.d.ts"}\n',
+          '/v/node_modules/dep-cls2/index.d.ts': 'export declare class C { id: number; }\n',
+          '/v/node_modules/ext-it/package.json': '{"name":"ext-it","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-it/index.d.ts': 'import type { C } from "dep-cls2";\nexport { C };\nexport declare const v: 1;\n',
+          '/v/barrel.d.ts': 'export * from "ext-it";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r4ImpTypeLocal.diagnostics, [], `${api} r4ImpTypeLocal`);
+      const itDiags = typecheckSingleDts(r4ImpTypeLocal.code, {
+        'use.ts': 'import { ns } from "./bundle"; declare const c: ns.C; const n: number = c.id; const v: 1 = ns.v; export { n, v };\n',
+        'ambient-ext.d.ts': 'declare module "dep-cls2" { export class C { id: number; } }\ndeclare module "ext-it" { import type { C } from "dep-cls2"; export { C }; export const v: 1; }\n',
+      });
+      assert.deepEqual(
+        itDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} r4ImpTypeLocal\n${r4ImpTypeLocal.code}`,
+      );
+
+      const r4CrossPkg = bundle({
+        entry: '/v/esm/index.d.ts',
+        files: {
+          '/v/esm/package.json': '{"name":"esm-app","type":"module"}\n',
+          '/v/cjs/package.json': '{"name":"cjs-sub"}\n',
+          '/v/node_modules/dual-cross/package.json': JSON.stringify({
+            name: 'dual-cross',
+            exports: { '.': { import: { types: './esm.d.ts' }, require: { types: './cjs.d.ts' } } },
+          }) + '\n',
+          '/v/node_modules/dual-cross/esm.d.ts': 'export interface EsmOnly { e: 1 }\n',
+          '/v/node_modules/dual-cross/cjs.d.ts': 'export interface CjsOnly { c: 1 }\n',
+          '/v/cjs/barrel.d.ts': 'export * from "dual-cross";\n',
+          '/v/esm/index.d.ts': 'export * as ns from "../cjs/barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r4CrossPkg.diagnostics, [], `${api} r4CrossPkg`);
+      assert.match(r4CrossPkg.code, /CjsOnly/);
+      assert.match(r4CrossPkg.code, /import type \* as .*resolution-mode.*require/);
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

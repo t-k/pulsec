@@ -1357,5 +1357,21 @@ test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI r
     }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r3-has'] });
     assert.deepEqual(value, [1, undefined], `R3 external CJS re-export avoids Proxy has trap minify=${minify}`);
   }
+
+  // R4 review fixes: top-level `this.z = 2` in CJS and sorted key order for static CJS namespace
+  for (const cfg of SIX_CONFIGS) {
+    const { value: vThis } = await runBundled({
+      'm.cjs': 'exports.n = 1; this.z = 2;\n',
+      'entry.mjs': 'import * as ns from "./m.cjs";\nexport function run() { return [ns.n, ns.z, Object.keys(ns).includes("z")]; }\n',
+    }, cfg);
+    assert.deepEqual(vThis, [1, 2, true], `R4 internal CJS top-level this.z ${JSON.stringify(cfg)}`);
+
+    const { value: vOrder } = await runBundled({
+      'm.cjs': 'exports.z = 1; exports.a = 2;\n',
+      'b.mjs': 'import { get } from "./entry.mjs";\nglobalThis.__r4PreKeys = Object.keys(get());\n',
+      'entry.mjs': 'import "./b.mjs";\nimport * as ns from "./m.cjs";\nexport function get() { return ns; }\nexport function run() { const pre = globalThis.__r4PreKeys; delete globalThis.__r4PreKeys; return [pre, Object.keys(ns)]; }\n',
+    }, cfg);
+    assert.deepEqual(vOrder, [['a', 'default', 'z'], ['a', 'default', 'z']], `R4 static CJS namespace sorted keys ${JSON.stringify(cfg)}`);
+  }
 });
 

@@ -1181,12 +1181,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const isExportAlias = inExportNamed && prevWord === 'as';
         if (!isObjPropKey && !isExportAlias) {
           const binding = bindingsByLocal.get(word);
-          const isTypePos = !!(binding && prevWord !== 'typeof' && (binding.isType || inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
+          const isTypePos = !!(prevWord !== 'typeof' && (inTypeStmt || inVarTypeAnnot || prevWord === 'as' || prevWord === 'satisfies' || prevWord === 'implements'));
           if (binding && !isShadowed(word, isTypePos)) {
             let refKind = binding.isType ? 'type' : 'value';
             if (inExportNamed) {
               refKind = 'reexport';
-            } else if (isTypePos) {
+            } else if (binding.isType || isTypePos) {
               refKind = 'type';
             } else if (nextCh === '(') {
               refKind = 'call';

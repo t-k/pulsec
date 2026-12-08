@@ -1922,6 +1922,7 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
       return null;
     };
     const localImportOrigin = new Map();
+    const localTypeOnlyImport = new Set();
     const setOrigin = (expName, origin) => {
       if (!modOut.allNameOrigins) modOut.allNameOrigins = new Map();
       if (!modOut.allNameOrigins.has(expName)) modOut.allNameOrigins.set(expName, origin);
@@ -1933,18 +1934,28 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
           if (extMap.allNameOrigins && extMap.allNameOrigins.has(it.imported)) {
             localImportOrigin.set(it.local, extMap.allNameOrigins.get(it.imported));
           }
+          if (imp.isType || it.isType || (extMap.typeOnlyExports && extMap.typeOnlyExports.has(it.imported))) {
+            localTypeOnlyImport.add(it.local);
+          }
         }
+      } else if (imp.local && imp.isType) {
+        localTypeOnlyImport.add(imp.local);
       }
     }
     for (const imp of parsed.internalImports) {
       const targetDts = checkBoundedTarget(imp.target, rootPkgDir);
       const subMap = targetDts ? scanFile(targetDts, rootPkgDir) : null;
-      if (imp.kind === 'named' && subMap && subMap.allNameOrigins) {
+      if (imp.kind === 'named') {
         for (const it of imp.items) {
-          if (subMap.allNameOrigins.has(it.imported)) {
+          if (subMap && subMap.allNameOrigins && subMap.allNameOrigins.has(it.imported)) {
             localImportOrigin.set(it.local, subMap.allNameOrigins.get(it.imported));
           }
+          if (imp.isType || it.isType || (subMap && subMap.typeOnlyExports && subMap.typeOnlyExports.has(it.imported))) {
+            localTypeOnlyImport.add(it.local);
+          }
         }
+      } else if (imp.local && imp.isType) {
+        localTypeOnlyImport.add(imp.local);
       }
     }
     const explicitNames = new Set();
@@ -1963,7 +1974,13 @@ function discoverExternalTypeNames(spec, fromFile, fileMap, cache, resolutionMod
         const ent = makeLocalEntry(e.name);
         if (ent && !modOut.has(e.exported)) modOut.set(e.exported, ent);
       } else if (e.kind === 'local' && e.local) {
-        if (e.exported && e.exported !== 'default') setOrigin(e.exported, localImportOrigin.get(e.local) || `${dtsPath}\0${e.local}`);
+        if (e.exported && e.exported !== 'default') {
+          setOrigin(e.exported, localImportOrigin.get(e.local) || `${dtsPath}\0${e.local}`);
+          if (localTypeOnlyImport.has(e.local)) {
+            if (!modOut.typeOnlyExports) modOut.typeOnlyExports = new Set();
+            modOut.typeOnlyExports.add(e.exported);
+          }
+        }
         const ent = makeLocalEntry(e.local) || localImportedEntry.get(e.local);
         if (ent && !modOut.has(e.exported)) modOut.set(e.exported, ent);
       } else if (e.kind === 'intNamed') {
@@ -2840,13 +2857,46 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
       }
     }
     const allExtStars = collectUnshadowedExtStarsForName(targetFile, '__pulsec_probe_unshadowed__', false);
-    const entryIsCjsDts = /\.(?:d\.cts|cts|cjs)$/i.test(toPosix(entry || ''));
-    const entryIsEsmDts = /\.(?:d\.mts|mts|mjs)$/i.test(toPosix(entry || ''));
+    const readPkgTextForMode = p => {
+      if (fileMap) {
+        if (!Object.prototype.hasOwnProperty.call(fileMap, p)) return null;
+        const v = fileMap[p];
+        return typeof v === 'string' ? v : Buffer.from(v).toString('utf8');
+      }
+      try {
+        if (fs.existsSync(p) && fs.statSync(p).isFile()) return fs.readFileSync(p, 'utf8');
+      } catch {
+        // ignore fs errors
+      }
+      return null;
+    };
+    const inferFileResMode = fp => {
+      const p = toPosix(fp || '');
+      if (/\.(?:d\.cts|cts|cjs)$/i.test(p)) return 'require';
+      if (/\.(?:d\.mts|mts|mjs)$/i.test(p)) return 'import';
+      let dir = path.posix.dirname(p);
+      for (let guard = 0; guard < 32; guard++) {
+        const pj = readPkgTextForMode(normalizeVirtualPath(path.posix.join(dir, 'package.json')));
+        if (pj !== null) {
+          try {
+            const parsed = JSON.parse(pj);
+            if (parsed && parsed.type === 'module') return 'import';
+          } catch {
+            // ignore invalid package.json
+          }
+          return 'require';
+        }
+        const parent = path.posix.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+      return null;
+    };
+    const entryMode = inferFileResMode(entry);
     const effectiveStarAttrs = st => {
       if (st.attrs) return st.attrs;
-      const sf = toPosix(st.sourceFile || targetFile || '');
-      if (/\.(?:d\.cts|cts|cjs)$/i.test(sf) && !entryIsCjsDts) return ' with { "resolution-mode": "require" }';
-      if (/\.(?:d\.mts|mts|mjs)$/i.test(sf) && !entryIsEsmDts) return ' with { "resolution-mode": "import" }';
+      const sfMode = inferFileResMode(st.sourceFile || targetFile);
+      if (sfMode && sfMode !== entryMode) return ` with { "resolution-mode": "${sfMode}" }`;
       return null;
     };
     const seenValStarKeys = new Set();

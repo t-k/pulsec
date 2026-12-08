@@ -443,8 +443,9 @@ test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-lin
     ['import type { dep } from "./dep.ts";\nexport function run() { const a: dep = 1 as any; class dep {} return [a, dep]; }\n', false],
     ['import type { dep } from "./dep.ts";\nexport function run() { class dep {} const a: dep = 1 as any; return [a, dep]; }\n', false],
     ['import { dep } from "./dep.mjs";\nexport function run() { for (const dep of []) if (true) do {} while (false); else dep(); }\n', false],
-    // R3 review fix: `typeof dep` in type annotation resolves in value space (shadowed by local `const dep = 1`)
+    // R3/R4 review fixes: `typeof dep` and value-position call `dep()` resolve in value space even for `import type { dep }`
     ['import { dep } from "./dep.ts";\nexport function run() { const dep = 1; const x: typeof dep = 1; return [dep, x]; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport function run() { const dep = () => 1; return dep(); }\n', false],
   ]) {
     const fname = (src.includes('import type') || src.includes('./dep.ts')) ? 'followup-7-8.ts' : 'followup-7-8.mjs';
     const usage = analyzeModuleSymbolUsage(fname, src, analyzeModule(src, { file: fname }));

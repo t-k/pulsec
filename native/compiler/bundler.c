@@ -4335,6 +4335,7 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
       const char *js_s = (const char *)em->js;
       size_t jl = em->js_len;
       if (bnd_contains_bytes(js_s, jl, "module", 6U) ||
+          bnd_contains_bytes(js_s, jl, "this", 4U) ||
           bnd_contains_bytes(js_s, jl, "Object", 6U) ||
           bnd_contains_bytes(js_s, jl, "Reflect", 7U) ||
           bnd_contains_bytes(js_s, jl, "Proxy", 5U) ||
@@ -4399,7 +4400,7 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
     bnd_cjs_names_free(&cnames);
     if (static_only_cjs) {
       static const char part2_frozen[] =
-        "]) Object.defineProperty(_t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); "
+        "].sort()) Object.defineProperty(_t, _k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); "
         "Object.preventExtensions(_t); "
         "return new Proxy(_t, { __proto__: null, "
         "get(o, p, r) { var x = _m(); if (!x) return p === Symbol.toStringTag ? \"Module\" : void 0; return !Reflect.getOwnPropertyDescriptor(o, p) ? void 0 : Reflect.get(x, p, x); }, "
@@ -4797,7 +4798,7 @@ static void emit_runtime_cond_atom(tmt_min_buf_t *buf, const char *atom, size_t 
   } else if (alen == 11U && memcmp(atom, "node-addons", 11U) == 0) {
     buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-addons\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-addons[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))");
   } else if (alen == 11U && memcmp(atom, "module-sync", 11U) == 0) {
-    buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&(() => { var _v = String(process.versions.node).split(\".\").map(Number); return (_v[0] > 22 || (_v[0] === 22 && _v[1] >= 12)); })()&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-experimental-require-module\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-experimental-require-module[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))||");
+    buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&(() => { var _v = String(process.versions.node).split(\".\").map(Number); return (_v[0] > 22 || (_v[0] === 22 && _v[1] >= 12) || (_v[0] === 20 && _v[1] >= 19)); })()&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-experimental-require-module\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-experimental-require-module[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))||");
     emit_runtime_cond_flag_check(buf, atom, alen);
     buf_cstr(buf, ")");
   } else if (alen == 7U && memcmp(atom, "browser", 7U) == 0) {
