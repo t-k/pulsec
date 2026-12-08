@@ -249,3 +249,31 @@ test('Astra R2 regressions: scope-aware ESM/CJS detection (import.meta, TLA, asy
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('P2#9 LoaderFsCache does not return deleted file even when directory mtime is identical across replace', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-loader-same-mtime-'));
+  try {
+    const cache = new LoaderFsCache();
+    const itemTs = path.join(tmp, 'item.ts');
+    const itemJs = path.join(tmp, 'item.js');
+
+    fs.writeFileSync(itemTs, 'export const v = 1;\n');
+    const dirStatBefore = fs.statSync(tmp);
+    assert.equal(cache.resolveCandidate(itemJs), itemTs);
+
+    // Replace item.ts with item.js and force directory mtime back to the exact same timestamp
+    fs.unlinkSync(itemTs);
+    fs.writeFileSync(itemJs, 'export const v = 2;\n');
+    fs.utimesSync(tmp, dirStatBefore.atime, dirStatBefore.mtime);
+
+    // Must NOT return deleted item.ts; must resolve item.js
+    assert.equal(cache.resolveCandidate(itemJs), itemJs);
+
+    // Explicit getDir(tmp, true) must refresh even when mtime matches
+    const refreshed = cache.getDir(tmp, true);
+    assert.ok(refreshed && !refreshed.files.has('item.ts') && refreshed.files.has('item.js'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

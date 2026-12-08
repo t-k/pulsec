@@ -183,7 +183,6 @@ class LoaderFsCache {
     if (entry !== undefined && !forceRefresh) return entry;
     try {
       const st = fs.statSync(dirPath);
-      if (entry && entry.mtimeMs === st.mtimeMs && process.platform !== 'win32') return entry;
       const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
       const files = new Set();
       const dirs = new Set();
@@ -209,34 +208,19 @@ class LoaderFsCache {
     const base = path.basename(candidatePath);
     let entry = this.getDir(dir, false);
     if (entry && entry.files.has(base)) {
-      // Verify file still exists on disk if directory mtime changed since caching.
-      if (allowRefresh) {
-        try {
-          const st = fs.statSync(dir);
-          if (st.mtimeMs !== entry.mtimeMs) {
-            entry = this.getDir(dir, true);
-            if (!entry || !entry.files.has(base)) return false;
-          } else if (process.platform === 'win32' && !hasFileDirect(candidatePath)) {
-            this.dirCache.delete(dir);
-            entry = this.getDir(dir, true);
-            if (!entry || !entry.files.has(base)) return false;
-          }
-        } catch {
-          this.dirCache.set(dir, null);
-          return false;
-        }
+      if (!allowRefresh) {
+        if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
+        return true;
       }
-      if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
-      return true;
+      // Verify file still exists on disk directly (coarse directory mtime ticks can match across delete+create).
+      if (hasFileDirect(candidatePath)) return true;
+      this.getDir(dir, true);
+      return false;
     }
     if (!allowRefresh) return false;
-    entry = this.getDir(dir, true);
-    if ((!entry || !entry.files.has(base)) && process.platform === 'win32' && hasFileDirect(candidatePath)) {
-      this.dirCache.delete(dir);
-      entry = this.getDir(dir, true);
-    }
-    if (!entry || !entry.files.has(base)) return false;
-    if (entry.dirs.has(base)) return hasFileDirect(candidatePath);
+    // Fast-path negative check without readdirSync unless the file now exists on disk.
+    if (!hasFileDirect(candidatePath)) return false;
+    this.getDir(dir, true);
     return true;
   }
 

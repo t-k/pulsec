@@ -206,7 +206,8 @@ function compile(input, options) {
       lowerFile.endsWith('.cjs') ||
       (options.module !== undefined && options.module !== 'preserve' && options.module !== 'esm') ||
       (options.target !== undefined && options.target !== 'esnext') ||
-      options.experimentalDecorators === true
+      options.experimentalDecorators === true ||
+      options.useDefineForClassFields !== undefined
     ) {
       result.certification = 'unsupported';
     } else {
@@ -250,7 +251,8 @@ function compileCore(input, options, meta) {
         (options.target === undefined || options.target === 'esnext') &&
         (options.module === undefined || options.module === 'preserve') &&
         (options.sourceMap === undefined || options.sourceMap === false) &&
-        options.experimentalDecorators === undefined && options.emitDecoratorMetadata === undefined) {
+        options.experimentalDecorators === undefined && options.emitDecoratorMetadata === undefined &&
+        options.useDefineForClassFields === undefined) {
       const name = options.file;
       const jsx = options.jsx;
       if ((name === undefined || typeof name === 'string') && (jsx === undefined || jsx === 'automatic' || jsx === 'classic')) {

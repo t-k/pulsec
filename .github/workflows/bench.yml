@@ -72,6 +72,40 @@ jobs:
             npm init -y >/dev/null
             npm install --no-audit --no-fund oxc-transform @swc-next/core esbuild tsx es-module-lexer rs-module-lexer oxc-parser oxc-resolver oxc-minify rolldown @rspack/core >/dev/null
           )
+          BENCH_TMP="$bench_tmp" node <<'EOF'
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const os = require("node:os");
+            const dir = process.env.BENCH_TMP;
+            const pkgs = [
+              "oxc-transform", "@swc-next/core", "esbuild", "tsx",
+              "es-module-lexer", "rs-module-lexer", "oxc-parser", "oxc-resolver",
+              "oxc-minify", "rolldown", "@rspack/core"
+            ];
+            const versions = {};
+            for (const p of pkgs) {
+              try {
+                versions[p] = JSON.parse(fs.readFileSync(path.join(dir, "node_modules", p, "package.json"), "utf8")).version;
+              } catch { versions[p] = "unknown"; }
+            }
+            const meta = {
+              commit: process.env.GITHUB_SHA || "unknown",
+              node: process.version,
+              platform: `${process.platform}-${process.arch}`,
+              cpus: os.cpus().length,
+              competitors: versions,
+            };
+            fs.writeFileSync(path.join(dir, "bench-metadata.json"), JSON.stringify(meta, null, 2) + "\n");
+            const lines = [
+              "## Benchmark Metadata",
+              "",
+              `- pulsec commit: \`${meta.commit}\``,
+              `- Node: \`${meta.node}\` (${meta.platform}, ${meta.cpus} CPUs)`,
+              "- Competitors: " + Object.entries(versions).map(([k, v]) => `\`${k}@${v}\``).join(", "),
+              "",
+            ];
+            fs.appendFileSync(path.join(dir, "bench-summary.md"), lines.join("\n"));
+          EOF
       - name: Run interleaved performance benchmarks vs oxc-transform and @swc-next/core
         shell: bash
         run: |
@@ -130,6 +164,7 @@ jobs:
           name: bench-results-${{ matrix.os }}-node${{ matrix.node }}-attempt${{ github.run_attempt }}
           path: |
             ${{ env.BENCH_TMP }}/bench-summary.md
+            ${{ env.BENCH_TMP }}/bench-metadata.json
             ${{ env.BENCH_TMP }}/realworld-results.json
           if-no-files-found: ignore
           retention-days: 3

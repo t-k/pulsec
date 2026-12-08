@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 
 function loadAnalyzer() {
   if (!__dirname.includes(`${path.sep}node_modules${path.sep}`)) {
@@ -58,16 +59,68 @@ function isIdentChar(ch) {
          (ch >= '0' && ch <= '9') || ch === '_' || ch === '$';
 }
 
-/* Lexer-aware rewrite of `import.meta.hot` / `import.meta.url` outside strings, templates, and comments. */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof',
+  'new', 'of', 'await', 'yield', 'do', 'else',
+]);
+
+function toModuleUrl(file) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(file)) return file;
+  if (path.isAbsolute(file)) return pathToFileURL(file).href;
+  const norm = file.replace(/\\/g, '/').replace(/^\/+/, '');
+  const encoded = norm.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  return new URL(encoded, 'file:///').href;
+}
+
+function chooseHotParam(text) {
+  let name = '__pulsec_hot__';
+  let idx = 1;
+  while (text.includes(name)) {
+    name = `__pulsec_hot_${idx++}__`;
+  }
+  return name;
+}
+
+/* Lexer-aware rewrite of `import.meta.hot` / `import.meta.url` outside strings, regexes, template text, and comments. */
 function rewriteImportMeta(text, file) {
   const n = text.length;
   let out = '';
   let i = 0;
   let segStart = 0;
-  const urlLiteral = JSON.stringify(file);
+  const hotParam = chooseHotParam(text);
+  const urlLiteral = JSON.stringify(toModuleUrl(file));
+  let allowRegex = true;
+  let prevWasDot = false;
+  const templateBraceStack = [];
+
+  function scanTemplateChunk() {
+    while (i < n) {
+      const tc = text[i];
+      if (tc === '\\' && i + 1 < n) { i += 2; continue; }
+      if (tc === '$' && i + 1 < n && text[i + 1] === '{') {
+        i += 2;
+        templateBraceStack.push(0);
+        allowRegex = true;
+        prevWasDot = false;
+        return;
+      }
+      if (tc === '`') {
+        i++;
+        allowRegex = false;
+        prevWasDot = false;
+        return;
+      }
+      i++;
+    }
+  }
 
   while (i < n) {
     const ch = text[i];
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
     // Single-line comment
     if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
       i += 2;
@@ -81,6 +134,33 @@ function rewriteImportMeta(text, file) {
       i = Math.min(n, i + 2);
       continue;
     }
+    // Regex literal vs division operator
+    if (ch === '/') {
+      if (allowRegex) {
+        i++;
+        let inClass = false;
+        while (i < n) {
+          const rc = text[i];
+          if (rc === '\\' && i + 1 < n) { i += 2; continue; }
+          if (rc === '\n' || rc === '\r') break;
+          if (rc === '[') { inClass = true; i++; continue; }
+          if (rc === ']') { inClass = false; i++; continue; }
+          if (rc === '/' && !inClass) {
+            i++;
+            while (i < n && isIdentChar(text[i])) i++;
+            break;
+          }
+          i++;
+        }
+        allowRegex = false;
+        prevWasDot = false;
+        continue;
+      }
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      continue;
+    }
     // Single/double quoted string
     if (ch === '\'' || ch === '"') {
       const q = ch;
@@ -90,55 +170,114 @@ function rewriteImportMeta(text, file) {
         else i++;
       }
       if (i < n) i++;
+      allowRegex = false;
+      prevWasDot = false;
       continue;
     }
-    // Template literal (preserve literal text; expressions inside ${...} are left untouched unless top-level)
+    // Template literal: skip literal text, but scan expressions inside `${...}`
     if (ch === '`') {
       i++;
-      let depth = 0;
-      while (i < n) {
-        if (text[i] === '\\' && i + 1 < n) { i += 2; continue; }
-        if (text[i] === '$' && i + 1 < n && text[i + 1] === '{') { depth++; i += 2; continue; }
-        if (text[i] === '}' && depth > 0) { depth--; i++; continue; }
-        if (text[i] === '`' && depth === 0) { i++; break; }
-        i++;
-      }
+      scanTemplateChunk();
       continue;
     }
-    // Identifier `import.meta.hot` or `import.meta.url` (not preceded by `.` or ident char)
-    if (ch === 'i' && text.startsWith('import.meta.', i) &&
-        (i === 0 || (!isIdentChar(text[i - 1]) && text[i - 1] !== '.'))) {
-      const rest = i + 12;
-      if (text.startsWith('hot', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
-        out += text.slice(segStart, i) + 'hot';
-        i = rest + 3;
-        segStart = i;
-        continue;
+    // Braces inside template substitutions
+    if (ch === '{') {
+      if (templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1]++;
       }
-      if (text.startsWith('url', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
-        out += text.slice(segStart, i) + urlLiteral;
-        i = rest + 3;
-        segStart = i;
-        continue;
-      }
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      continue;
     }
+    if (ch === '}') {
+      if (templateBraceStack.length > 0) {
+        const top = templateBraceStack[templateBraceStack.length - 1];
+        if (top === 0) {
+          templateBraceStack.pop();
+          i++;
+          scanTemplateChunk();
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = top - 1;
+      }
+      i++;
+      allowRegex = true;
+      prevWasDot = false;
+      continue;
+    }
+    // Identifier (including `import.meta.hot` / `import.meta.url`)
+    if (isIdentChar(ch) && !(ch >= '0' && ch <= '9')) {
+      if (!prevWasDot && ch === 'i' && text.startsWith('import.meta.', i)) {
+        const rest = i + 12;
+        if (text.startsWith('hot', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
+          out += text.slice(segStart, i) + hotParam;
+          i = rest + 3;
+          segStart = i;
+          allowRegex = false;
+          prevWasDot = false;
+          continue;
+        }
+        if (text.startsWith('url', rest) && (rest + 3 >= n || !isIdentChar(text[rest + 3]))) {
+          out += text.slice(segStart, i) + urlLiteral;
+          i = rest + 3;
+          segStart = i;
+          allowRegex = false;
+          prevWasDot = false;
+          continue;
+        }
+      }
+      const start = i;
+      i++;
+      while (i < n && isIdentChar(text[i])) i++;
+      const word = text.slice(start, i);
+      allowRegex = !prevWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      prevWasDot = false;
+      continue;
+    }
+    // Number literal
+    if (ch >= '0' && ch <= '9') {
+      i++;
+      while (i < n && (isIdentChar(text[i]) || text[i] === '.')) i++;
+      allowRegex = false;
+      prevWasDot = false;
+      continue;
+    }
+    // Punctuation
+    if (ch === ')' || ch === ']') {
+      allowRegex = false;
+      prevWasDot = false;
+      i++;
+      continue;
+    }
+    if ((ch === '+' && i + 1 < n && text[i + 1] === '+') || (ch === '-' && i + 1 < n && text[i + 1] === '-')) {
+      allowRegex = false;
+      prevWasDot = false;
+      i += 2;
+      continue;
+    }
+    prevWasDot = ch === '.';
+    allowRegex = !prevWasDot;
     i++;
   }
-  if (segStart === 0) return text;
-  return out + text.slice(segStart);
+  const code = segStart === 0 ? text : (out + text.slice(segStart));
+  return { code, hotParam };
 }
 
 function compileModuleForHmr(file, source) {
   const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
   if (file.endsWith('.json')) {
-    return `module.exports = ${text};`;
+    return { ok: true, code: `module.exports = ${text};`, hotParam: '__pulsec_hot__', diagnostics: [] };
   }
-  // Rewrite `import.meta.hot` -> `hot` and `import.meta.url` -> JSON string (lexer-aware, never inside strings/comments).
-  const rewritten = rewriteImportMeta(text, file);
-  // Compile both TS and ESM JS to CommonJS so `new Function('exports', 'require', 'hot', 'module', code)` executes real ESM modules.
+  // Rewrite `import.meta.hot` -> collision-free helper and `import.meta.url` -> valid file:// URL.
+  const { code: rewritten, hotParam } = rewriteImportMeta(text, file);
+  // Compile both TS and ESM JS to CommonJS so `new Function('exports', 'require', hotParam, 'module', code)` executes real ESM modules.
   const compileFile = /\.[cm]?tsx?$/i.test(file) ? file : `${file}.ts`;
   const res = pulsec.compile(rewritten, { file: compileFile, module: 'cjs' });
-  return res && typeof res.code === 'string' ? res.code : rewritten;
+  if (!res || typeof res.code !== 'string') {
+    return { ok: false, code: null, hotParam, diagnostics: (res && res.diagnostics) || [] };
+  }
+  return { ok: true, code: res.code, hotParam, diagnostics: res.diagnostics || [] };
 }
 
 /**
@@ -252,7 +391,7 @@ function createHmrRuntime(initialEpoch = 1) {
         if (typeof upd.factory === 'function') {
           factories.set(upd.id, upd.factory);
         } else if (typeof upd.code === 'string') {
-          factories.set(upd.id, new Function('exports', 'require', 'hot', 'module', upd.code));
+          factories.set(upd.id, new Function('exports', 'require', upd.hotParam || '__pulsec_hot__', 'module', upd.code));
         }
       }
 
@@ -421,17 +560,37 @@ function createBundler(options = {}, bundleFn) {
 
     /* Compile ONLY changed modules that belong to the reachable dependency graph (Astra P1 security) */
     const updates = [];
+    const compileDiagnostics = [];
     for (const id of normChanged) {
       if (!graph.nodes.has(id)) continue;
       const src = isVirtual
         ? fileMap[id]
         : (fs.existsSync(id) ? fs.readFileSync(id, 'utf8') : null);
       if (src !== null && src !== undefined) {
+        const compiled = compileModuleForHmr(id, src);
+        if (!compiled.ok) {
+          compileDiagnostics.push(...compiled.diagnostics);
+          continue;
+        }
         updates.push({
           id,
-          code: compileModuleForHmr(id, src),
+          code: compiled.code,
+          hotParam: compiled.hotParam,
         });
       }
+    }
+
+    if (compileDiagnostics.length > 0) {
+      return {
+        type: 'full-reload',
+        baseEpoch,
+        epoch: nextEpoch,
+        boundaries: [],
+        affectedModules: plan.affectedModules,
+        unacceptedPaths: [],
+        updates: [],
+        diagnostics: compileDiagnostics,
+      };
     }
 
     return {

@@ -129,3 +129,53 @@ test('HMR devServer serves bundle over HTTP and notifies changes cleanly', async
     await srv.close();
   }
 });
+
+
+test('P2#8 HMR import.meta rewrite preserves regexes, resolves URLs, handles template expressions, avoids hot collision, and reports compile errors as full-reload', () => {
+  const b = createBundler({
+    entry: 'entry.js',
+    files: {
+      'entry.js': [
+        'export const v = 0;',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('entry.js', (exports, _req, hot) => {
+    exports.v = 0;
+    hot.accept();
+  });
+  rt.require('entry.js');
+
+  // 1. Regex literal + new URL(..., import.meta.url) + `${import.meta.url}` + `const hot = 123`
+  const patch1 = b.update(['entry.js'], {
+    files: {
+      'entry.js': [
+        'const hot = 123;',
+        'export const reSource = /import.meta.hot/.source;',
+        'export const assetUrl = new URL("./asset.png", import.meta.url).href;',
+        'export const tplUrl = `url=${import.meta.url}`;',
+        'export const localHot = hot;',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch1.type, 'update');
+  const apply1 = rt.applyPatch(patch1);
+  assert.equal(apply1.applied, true, `HMR applyPatch failed: ${JSON.stringify(apply1)}`);
+  const mod = rt.require('entry.js');
+  assert.equal(mod.reSource, 'import.meta.hot');
+  assert.equal(mod.assetUrl, 'file:///asset.png');
+  assert.equal(mod.tplUrl, 'url=file:///entry.js');
+  assert.equal(mod.localHot, 123);
+
+  // 2. Compile error during HMR patch generation returns full-reload with diagnostics
+  const patch2 = b.update(['entry.js'], {
+    files: {
+      'entry.js': 'export const broken = {{{;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  assert.equal(patch2.type, 'full-reload');
+  assert.ok(Array.isArray(patch2.diagnostics) && patch2.diagnostics.length > 0);
+});

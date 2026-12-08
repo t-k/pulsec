@@ -478,3 +478,36 @@ test('direct eval in default parameter initializers and for-await regex literals
   const topForAwait = minify("for /*! Keep */ await (const s of ['a  b']) /a  b/.test(s);\n", { module: true, keepLegalComments: true }).code;
   assert.ok(topForAwait.includes('/a  b/'), `top-level for-await regex preserved: ${topForAwait}`);
 });
+
+
+test('P2#5 minifier registers destructured catch bindings so undefined/define replacements do not corrupt them', async () => {
+  const load = async (code) => import(`data:text/javascript,${encodeURIComponent(code)}`);
+
+  // 1. catch ({ undefined }) must NOT rewrite `return undefined` to `return void 0`
+  const m1 = minify(
+    'export function f() { try { throw { undefined: 42 }; } catch ({ undefined }) { return undefined; } }\n',
+    { module: true }
+  );
+  assert.equal((await load(m1.code)).f(), 42, `catch ({ undefined }) corrupted: ${m1.code}`);
+
+  // 2. catch ({ DEBUG }) with define: { DEBUG: "false" } must NOT replace local binding
+  const m2 = minify(
+    'export function f() { try { throw { DEBUG: 99 }; } catch ({ DEBUG }) { return DEBUG; } }\n',
+    { module: true, define: { DEBUG: 'false' } }
+  );
+  assert.equal((await load(m2.code)).f(), 99, `catch ({ DEBUG }) corrupted by define: ${m2.code}`);
+
+  // 3. catch ([undefined]) array destructuring
+  const m3 = minify(
+    'export function f() { try { throw [77]; } catch ([undefined]) { return undefined; } }\n',
+    { module: true }
+  );
+  assert.equal((await load(m3.code)).f(), 77, `catch ([undefined]) corrupted: ${m3.code}`);
+
+  // 4. catch ({ a: undefined }) renamed object destructuring
+  const m4 = minify(
+    'export function f() { try { throw { a: 55 }; } catch ({ a: undefined }) { return undefined; } }\n',
+    { module: true }
+  );
+  assert.equal((await load(m4.code)).f(), 55, `catch ({ a: undefined }) corrupted: ${m4.code}`);
+});

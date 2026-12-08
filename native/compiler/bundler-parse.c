@@ -1410,11 +1410,12 @@ static uint32_t find_close(const uint8_t *src, const bnd_tok_t *toks, uint32_t n
 }
 
 /*
- * Determine if a `const/let/var` initializer token slice `[init_s, init_e)` is provably side-effect-free.
- * Conservatively returns false on function calls unless marked #__PURE__ AND all arguments are pure
- * (Astra Must Fix #4: #__PURE__ make(effect()) is NOT pure!).
+ * Determine if a `const/let/var` initializer token slice `[s, e)` is provably side-effect-free.
+ * Uses a strict allowlist: unknown expressions, BigInt arithmetic, `undefined` (which can be shadowed),
+ * spreads, compound assignments, getters, and unannotated calls return false.
  */
-static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, uint32_t e) {
+static bool expr_is_pure_depth(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, uint32_t e, uint32_t rec_depth) {
+  if (rec_depth > 8U) return false;
   if (s >= e) return true;
   /* Strip at most 4 outer grouping paren pairs iteratively (O(N), no quadratic recursion) */
   for (uint32_t pd = 0; pd < 4U && s + 1U < e && b_is_p(src, &toks[s], '(') && b_is_p(src, &toks[e - 1U], ')') &&
@@ -1424,6 +1425,11 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
     else break;
   }
   if (s >= e) return true;
+  /* `void <pure_expr>` is pure iff its operand is pure (e.g. `void 0`) */
+  if (toks[s].kind == BT_IDENT && !(toks[s].flags & BTF_PROP_ACCESS) &&
+      b_tok_eq(src, &toks[s], "void", 4U) && s + 1U < e) {
+    return expr_is_pure_depth(src, toks, s + 1U, e, rec_depth + 1U);
+  }
   /* Function or class expression is pure ONLY when it spans the entire `[s, e)` slice (not `(fn(){}, sideEffect())`) */
   if (toks[s].kind == BT_IDENT && (b_tok_eq(src, &toks[s], "function", 8U) ||
       b_tok_eq(src, &toks[s], "class", 5U) ||
@@ -1502,58 +1508,140 @@ static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, 
       /* PURE IIFE: `#__PURE__ (fn)(args...)` — callee `(fn)` itself must be pure (no comma-expr side effects!) */
       uint32_t fn_cp = find_close(src, toks, e, k, '(', ')');
       if (fn_cp + 1U < e && b_is_p(src, &toks[fn_cp + 1U], '(') &&
-          k + 1U < fn_cp && expr_is_pure(src, toks, k + 1U, fn_cp)) {
+          k + 1U < fn_cp && expr_is_pure_depth(src, toks, k + 1U, fn_cp, rec_depth + 1U)) {
         k = fn_cp + 1U;
       } else {
         k = e;
       }
+    } else if (k < e && toks[k].kind == BT_IDENT && !(toks[k].flags & BTF_PROP_ACCESS)) {
+      /* Callee must be a simple identifier or dotted member chain `Ident(.Ident)*` before `(` */
+      k++;
+      while (k + 1U < e && b_is_p(src, &toks[k], '.') && toks[k + 1U].kind == BT_IDENT) {
+        k += 2U;
+      }
     } else {
-      while (k < e && !b_is_p(src, &toks[k], '(')) k++;
+      k = e;
     }
     if (k < e && b_is_p(src, &toks[k], '(')) {
       uint32_t cp = find_close(src, toks, e, k, '(', ')');
       if (cp == e - 1U) {
-        /* Every argument inside `(...)` must also be pure (no nested calls, property getters, assignments, updates)! */
-        for (uint32_t a = k + 1U; a < cp; a++) {
-          if (b_is_p(src, &toks[a], '(') && a > k + 1U && toks[a - 1U].kind == BT_IDENT) return false;
-          if (toks[a].kind == BT_IDENT && (toks[a].flags & BTF_PROP_ACCESS)) return false;
-          if (b_is_p(src, &toks[a], '.') || (b_is_p(src, &toks[a], '[') && a > k + 1U &&
-              (toks[a - 1U].kind == BT_IDENT || b_is_p(src, &toks[a - 1U], ')') || b_is_p(src, &toks[a - 1U], ']')))) return false;
-          if (toks[a].kind == BT_PUNCT && toks[a].len == 1U && src[toks[a].start] == '=') return false;
-          if (toks[a].kind == BT_PUNCT && toks[a].len == 2U &&
-              ((src[toks[a].start] == '+' && src[toks[a].start + 1U] == '+') ||
-               (src[toks[a].start] == '-' && src[toks[a].start + 1U] == '-'))) return false;
+        /* Split argument list on top-level commas and verify every argument is provably pure. */
+        uint32_t arg_s = k + 1U;
+        uint32_t pd = 0, bd = 0, cd = 0;
+        for (uint32_t a = k + 1U; a <= cp; a++) {
+          if (a == cp || (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[a], ','))) {
+            if (a > arg_s) {
+              if (!expr_is_pure_depth(src, toks, arg_s, a, rec_depth + 1U)) return false;
+            } else if (a < cp) {
+              /* Empty argument before comma is invalid syntax */
+              return false;
+            }
+            arg_s = a + 1U;
+            continue;
+          }
+          if (b_is_p(src, &toks[a], '(')) pd++;
+          else if (b_is_p(src, &toks[a], ')')) { if (pd == 0) return false; pd--; }
+          else if (b_is_p(src, &toks[a], '[')) bd++;
+          else if (b_is_p(src, &toks[a], ']')) { if (bd == 0) return false; bd--; }
+          else if (b_is_p(src, &toks[a], '{')) cd++;
+          else if (b_is_p(src, &toks[a], '}')) { if (cd == 0) return false; cd--; }
         }
+        if (pd != 0 || bd != 0 || cd != 0) return false;
         return true;
       }
     }
   }
-  /* Simple literals, arrays/objects of literals only (no property access / ident reads that may trigger getter or TDZ) */
-  uint32_t depth = 0;
+  /* Array literal `[elem, ...]` — every element must be pure (no spread `...`) */
+  if (b_is_p(src, &toks[s], '[') && find_close(src, toks, e, s, '[', ']') == e - 1U) {
+    uint32_t elem_s = s + 1U;
+    uint32_t pd = 0, bd = 0, cd = 0;
+    for (uint32_t k = s + 1U; k < e; k++) {
+      if (k == e - 1U || (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[k], ','))) {
+        if (k > elem_s && !expr_is_pure_depth(src, toks, elem_s, k, rec_depth + 1U)) return false;
+        elem_s = k + 1U;
+        continue;
+      }
+      if (b_is_p(src, &toks[k], '(')) pd++;
+      else if (b_is_p(src, &toks[k], ')')) { if (pd == 0) return false; pd--; }
+      else if (b_is_p(src, &toks[k], '[')) bd++;
+      else if (b_is_p(src, &toks[k], ']')) { if (bd == 0) return false; bd--; }
+      else if (b_is_p(src, &toks[k], '{')) cd++;
+      else if (b_is_p(src, &toks[k], '}')) { if (cd == 0) return false; cd--; }
+    }
+    return pd == 0 && bd == 0 && cd == 0;
+  }
+  /* Object literal `{ key: val, ... }` — only static non-computed key:pureVal entries (no spread, getters, shorthand) */
+  if (b_is_p(src, &toks[s], '{') && find_close(src, toks, e, s, '{', '}') == e - 1U) {
+    uint32_t prop_s = s + 1U;
+    uint32_t pd = 0, bd = 0, cd = 0;
+    for (uint32_t k = s + 1U; k < e; k++) {
+      if (k == e - 1U || (pd == 0 && bd == 0 && cd == 0 && b_is_p(src, &toks[k], ','))) {
+        if (k > prop_s) {
+          /* Require `key : value` where key is a single IDENT/STRING/NUMBER token */
+          if (prop_s + 2U >= k) return false;
+          if (toks[prop_s].kind != BT_IDENT && toks[prop_s].kind != BT_STRING && toks[prop_s].kind != BT_NUMBER) return false;
+          if (!b_is_p(src, &toks[prop_s + 1U], ':')) return false;
+          if (!expr_is_pure_depth(src, toks, prop_s + 2U, k, rec_depth + 1U)) return false;
+        }
+        prop_s = k + 1U;
+        continue;
+      }
+      if (b_is_p(src, &toks[k], '(')) pd++;
+      else if (b_is_p(src, &toks[k], ')')) { if (pd == 0) return false; pd--; }
+      else if (b_is_p(src, &toks[k], '[')) bd++;
+      else if (b_is_p(src, &toks[k], ']')) { if (bd == 0) return false; bd--; }
+      else if (b_is_p(src, &toks[k], '{')) cd++;
+      else if (b_is_p(src, &toks[k], '}')) { if (cd == 0) return false; cd--; }
+    }
+    return pd == 0 && bd == 0 && cd == 0;
+  }
+  /* Standalone BigInt literal (no operators; BigInt arithmetic can throw RangeError/TypeError) */
+  if (e == s + 1U && toks[s].kind == BT_NUMBER) return true;
+  if (e == s + 1U && (toks[s].kind == BT_STRING || toks[s].kind == BT_REGEX)) return true;
+  /* Pure primitive literal expressions: non-BigInt numbers, strings, regexes, true/false/null with safe operators */
+  bool has_bigint = false;
+  bool has_op = false;
+  uint32_t pdep = 0;
   for (uint32_t k = s; k < e; k++) {
-    if (b_is_p(src, &toks[k], '{') || b_is_p(src, &toks[k], '[')) { depth++; continue; }
-    if (b_is_p(src, &toks[k], '}') || b_is_p(src, &toks[k], ']')) { if (depth > 0) depth--; continue; }
-    if (toks[k].kind == BT_NUMBER || toks[k].kind == BT_STRING || toks[k].kind == BT_REGEX) continue;
+    if (toks[k].kind == BT_NUMBER) {
+      if (toks[k].len > 0U && src[toks[k].start + toks[k].len - 1U] == 'n') has_bigint = true;
+      continue;
+    }
+    if (toks[k].kind == BT_STRING || toks[k].kind == BT_REGEX) continue;
     if (toks[k].kind == BT_IDENT) {
       if (toks[k].flags & BTF_PROP_ACCESS) return false;
-      /* Allow boolean/null/undefined literals or object literal keys `{ k: 1 }` only */
+      /* Only keyword literals (`true`, `false`, `null`); NEVER `undefined` (can be shadowed by a local binding) */
       if (b_tok_eq(src, &toks[k], "true", 4U) || b_tok_eq(src, &toks[k], "false", 5U) ||
-          b_tok_eq(src, &toks[k], "null", 4U) || b_tok_eq(src, &toks[k], "undefined", 9U)) continue;
-      if (depth > 0 && k + 1U < e && b_is_p(src, &toks[k + 1U], ':')) continue;
+          b_tok_eq(src, &toks[k], "null", 4U)) continue;
       return false;
     }
-    if (toks[k].kind == BT_PUNCT) {
+    if (toks[k].kind == BT_PUNCT && toks[k].len == 1U) {
       uint8_t c = src[toks[k].start];
-      if (toks[k].len == 1U && (c == ',' || c == ':' || c == '+' || c == '-' || c == '*' || c == '/' ||
-                                c == '%' || c == '!' || c == '~' || c == '(' || c == ')')) {
-        if (c == '(' && k > s && (toks[k - 1U].kind == BT_IDENT || b_is_p(src, &toks[k - 1U], ')'))) return false;
+      if (c == '(') {
+        if (k > s && (toks[k - 1U].kind == BT_IDENT || b_is_p(src, &toks[k - 1U], ')'))) return false;
+        pdep++;
+        continue;
+      }
+      if (c == ')') {
+        if (pdep == 0) return false;
+        pdep--;
+        continue;
+      }
+      if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '!' || c == '~') {
+        has_op = true;
         continue;
       }
       return false;
     }
     return false;
   }
+  if (pdep != 0) return false;
+  if (has_bigint && has_op) return false;
   return true;
+}
+
+static bool expr_is_pure(const uint8_t *src, const bnd_tok_t *toks, uint32_t s, uint32_t e) {
+  return expr_is_pure_depth(src, toks, s, e, 0U);
 }
 
 /* Find top-level statement end token index (inclusive). */

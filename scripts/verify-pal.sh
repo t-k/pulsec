@@ -52,7 +52,7 @@ sha256_file() {
   fi
 }
 
-cache=build/pal-proof
+cache=${PAL_CACHE_DIR:-build/pal-proof}
 mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -75,7 +75,7 @@ verify_kernel_bg() {
 
   digest=$(
     {
-      printf 'pal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
+      printf 'v=2\npal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
       # shellcheck disable=SC2086
       "$cc_pre" -E -P $INC -DC2PULSE -DTMT_SCALAR_SCANS "$src"
     } | sha256_stdin
@@ -97,26 +97,27 @@ verify_kernel_bg() {
   done
 
   t0=$(date +%s)
-  {
+  status=0
+  (
     # shellcheck disable=SC2086
-    "$pal" -q --portable $INC -DC2PULSE -DTMT_SCALAR_SCANS $only_args "$src" -o "$out"
+    "$pal" -q --portable $INC -DC2PULSE -DTMT_SCALAR_SCANS $only_args "$src" -o "$out" || exit $?
     for fn in "$@"; do
       verified=0
       for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
         if [ -f "$fst" ]; then
           "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
             --include "$pal_root/pulse" --include "$out" \
-            --cache_checked_modules --cache_dir "$mod_cache" "$fst"
+            --cache_checked_modules --cache_dir "$mod_cache" "$fst" || exit $?
           verified=1
         fi
       done
       if [ "$verified" -eq 0 ]; then
         echo "[pal] ERROR: no generated .fst found for function '$fn' in $out" >&2
-        ls -la "$out" >&2
+        /bin/ls -la "$out" >&2
         exit 1
       fi
     done
-  } >"${logf}.raw" 2>&1 && status=0 || status=$?
+  ) >"${logf}.raw" 2>&1 || status=$?
 
   if [ "$status" -eq 0 ]; then
     t1=$(date +%s)
@@ -170,7 +171,7 @@ for idx in 1 2 3 4 5 6; do
     cat "$lf"
   done
   for rf in "$scratch/${idx}_"*.rc; do
-    if [ "$(cat "$rf")" != "0" ]; then
+    if [ ! -f "$rf" ] || [ "$(cat "$rf")" != "0" ]; then
       failed=1
     fi
   done

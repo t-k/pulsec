@@ -487,3 +487,78 @@ test('Bundle size optimizations: pure async arrow, Symbol/PURE IIFE, and direct 
   assert.equal(mod.result, 42);
   assert.equal(mod.symType, 'symbol');
 });
+
+
+test('P1#3 tree-shaking preserves PURE arg compound-assign/spread, BigInt division RangeError, and shadowed undefined valueOf()', async () => {
+  // 1. /*#__PURE__*/ f(n += 1) must preserve argument side effect
+  const r1 = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'let n = 0;',
+        'function f(v) { return v; }',
+        'const dead = /*#__PURE__*/ f(n += 1);',
+        'export { n };',
+      ].join('\n') + '\n',
+    },
+  });
+  const m1 = await evalEsm(r1.code);
+  assert.equal(m1.n, 1, `PURE arg compound assignment must not be dropped:\n${r1.code}`);
+
+  // 2. const dead = 1n / 0n must preserve RangeError
+  const r2 = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': 'const dead = 1n / 0n;\nexport const ok = true;\n',
+    },
+  });
+  await assert.rejects(() => evalEsm(r2.code), RangeError, `1n / 0n RangeError must not be dropped:\n${r2.code}`);
+
+  // 3. Shadowed local `undefined` with `const dead = +undefined` must preserve valueOf() side effect
+  const r3 = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'let called = 0;',
+        'const undefined = { valueOf() { called += 1; return 1; } };',
+        'const dead = +undefined;',
+        'export { called };',
+      ].join('\n') + '\n',
+    },
+  });
+  const m3 = await evalEsm(r3.code);
+  assert.equal(m3.called, 1, `shadowed +undefined valueOf() must not be dropped:\n${r3.code}`);
+
+  // 4. /*#__PURE__*/ f(...iter) must preserve iterator side effect
+  const r4 = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'let ran = 0;',
+        'const iter = { *[Symbol.iterator]() { ran += 1; yield 1; } };',
+        'function f(x) { return x; }',
+        'const dead = /*#__PURE__*/ f(...iter);',
+        'export { ran };',
+      ].join('\n') + '\n',
+    },
+  });
+  const m4 = await evalEsm(r4.code);
+  assert.equal(m4.ran, 1, `PURE spread arg iterator must not be dropped:\n${r4.code}`);
+
+  // 5. Truly pure `1n`, `void 0`, and `/*#__PURE__*/ f(1, "x", [true, null])` are still eliminated
+  const r5 = bundle({
+    entry: '/app/entry.js',
+    files: {
+      '/app/entry.js': [
+        'function f(a, b, c) { return "dead_pure_marker"; }',
+        'const deadBig = 123456789n;',
+        'const deadVoid = void 0;',
+        'const deadCall = /*#__PURE__*/ f(1, "dead_arg_marker", [true, null]);',
+        'export const live = 7;',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.doesNotMatch(r5.code, /123456789n/);
+  assert.doesNotMatch(r5.code, /dead_arg_marker/);
+  assert.equal((await evalEsm(r5.code)).live, 7);
+});

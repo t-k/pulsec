@@ -612,6 +612,16 @@ static bool next_tok(fs_t *p) {
 #endif
     }
     if (i < size && (src[i] == '\\' || src[i] >= 0x80U)) { p->failed = true; return false; }
+    /* In JSX mode, decline if any identifier (including params, destructuring, imports) collides with injected helpers. */
+    if (p->jsx && c == '_') {
+      const uint32_t idl = i - start;
+      if ((idl == 4U && memcmp(src + start, "_jsx", 4U) == 0) ||
+          (idl == 5U && memcmp(src + start, "_jsxs", 5U) == 0) ||
+          (idl == 9U && memcmp(src + start, "_Fragment", 9U) == 0)) {
+        p->failed = true;
+        return false;
+      }
+    }
     const uint8_t kw = classify_kw(src + start, i - start);
     p->pos = i;
     p->tok = (tok_t){ .kind = TOK_ID, .ch = c, .kw = kw, .had_nl = nl, .start = start, .end = i };
@@ -2019,6 +2029,20 @@ static bool parse_int_literal(const uint8_t *s, uint32_t len, int64_t *out) {
   return true;
 }
 
+static bool fs_enum_is_reserved(const uint8_t *word, uint32_t len) {
+  static const char *const words[] = {
+    "true", "false", "null", "this", "undefined", "NaN", "Infinity", "void", "typeof",
+    "new", "delete", "await", "yield", "super", "in", "instanceof", "function", "class", "async", "import",
+    "break", "case", "catch", "const", "continue", "debugger", "default", "do", "else", "enum", "export", "extends",
+    "finally", "for", "if", "return", "switch", "throw", "try", "var", "while", "with", "let", "static", "implements",
+    "interface", "package", "private", "protected", "public"
+  };
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+    if (strlen(words[i]) == len && memcmp(word, words[i], len) == 0) return true;
+  }
+  return false;
+}
+
 static bool eval_enum_bitor(fs_t *p, const fs_enum_member_t *ms, uint32_t count, int64_t *out, uint32_t depth);
 
 static bool eval_enum_unary(fs_t *p, const fs_enum_member_t *ms, uint32_t count, int64_t *out, uint32_t depth) {
@@ -2049,6 +2073,7 @@ static bool eval_enum_unary(fs_t *p, const fs_enum_member_t *ms, uint32_t count,
   }
   if (p->tok.kind == TOK_ID) {
     const uint32_t len = p->tok.end - p->tok.start;
+    if (fs_enum_is_reserved(p->src + p->tok.start, len)) return false;
     for (uint32_t i = 0; i < count; i++) {
       if (!ms[i].is_str && !ms[i].is_expr && ms[i].name_len == len &&
           memcmp(p->src + ms[i].name_start, p->src + p->tok.start, len) == 0) {
@@ -2152,6 +2177,13 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
   while (!tok_is_punc(p, '}')) {
     if (count >= 256 || p->tok.kind != TOK_ID) return false;
     fs_enum_member_t m = { .name_start = p->tok.start, .name_len = p->tok.end - p->tok.start };
+    if (m.name_len == 9U && memcmp(p->src + m.name_start, "__proto__", 9U) == 0) return false;
+    for (uint32_t mi = 0; mi < count; mi++) {
+      if (members[mi].name_len == m.name_len &&
+          memcmp(p->src + members[mi].name_start, p->src + m.name_start, m.name_len) == 0) {
+        return false;
+      }
+    }
     if (!next_tok(p)) return false;
     if (tok_is_punc(p, '=')) {
       if (!next_tok(p)) return false;
@@ -2174,26 +2206,48 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
             has_next = false;
           }
         } else {
-          /* Computed numeric enum initializer (e.g., `AsciiCode.a << 8 | AsciiCode.f`): emit raw expression verbatim */
+          /* Only accept computed enum initializers whose top-level operator is provably numeric
+           * (bitwise/shift or arithmetic -, *, /, %, ~; never bare `F.A` or string-returning `+`). */
           restore_mark(p, em);
           const uint32_t expr_s = p->tok.start;
           uint32_t epd = 0, ebd = 0;
           bool prev_dot = false;
+          bool has_top_numeric_op = false;
           while (p->tok.kind != TOK_EOF) {
             if (epd == 0 && ebd == 0 && (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) break;
-            if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || p->tok.kind == TOK_ARROW ||
-                p->tok.kind == TOK_STR || p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD ||
+            if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || tok_is_punc(p, '?') || tok_is_punc(p, ':') ||
+                p->tok.kind == TOK_ARROW || p->tok.kind == TOK_STR ||
+                p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD ||
                 p->tok.kw == KW_FUNCTION || p->tok.kw == KW_CLASS ||
                 p->tok.kw == KW_AS || p->tok.kw == KW_SATISFIES) {
               return false;
             }
+            if (p->tok.kind == TOK_OP2) {
+              const uint32_t olen = p->tok.end - p->tok.start;
+              const uint8_t oc = p->tok.ch;
+              const bool is_shift =
+                (oc == '<' && olen == 2U && p->src[p->tok.start + 1U] == '<') ||
+                (oc == '>' && olen == 2U && p->src[p->tok.start + 1U] == '>') ||
+                (oc == '>' && olen == 3U && p->src[p->tok.start + 1U] == '>' && p->src[p->tok.start + 2U] == '>');
+              if (!is_shift) return false;
+              if (epd == 0 && ebd == 0) has_top_numeric_op = true;
+            } else if (epd == 0 && ebd == 0 && p->tok.kind == TOK_PUNC) {
+              const uint8_t pc = p->tok.ch;
+              if (pc == '|' || pc == '^' || pc == '&' || pc == '-' || pc == '*' || pc == '/' || pc == '%' || pc == '~') {
+                has_top_numeric_op = true;
+              } else if (pc == '=') {
+                return false;
+              }
+            }
             if (p->tok.kind == TOK_ID && !prev_dot) {
               const uint32_t tlen = p->tok.end - p->tok.start;
-              for (uint32_t mi = 0; mi < count; mi++) {
-                if (members[mi].name_len == tlen &&
-                    memcmp(p->src + members[mi].name_start, p->src + p->tok.start, tlen) == 0) {
-                  /* Self-member reference in computed initializer requires `E.Member` qualification -> decline fast-strip */
-                  return false;
+              if (!fs_enum_is_reserved(p->src + p->tok.start, tlen)) {
+                for (uint32_t mi = 0; mi < count; mi++) {
+                  if (members[mi].name_len == tlen &&
+                      memcmp(p->src + members[mi].name_start, p->src + p->tok.start, tlen) == 0) {
+                    /* Self-member reference in computed initializer requires `E.Member` qualification -> decline fast-strip */
+                    return false;
+                  }
                 }
               }
             }
@@ -2204,7 +2258,7 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
             else if (tok_is_punc(p, ']')) { if (ebd == 0) return false; ebd--; }
             if (!next_tok(p)) return false;
           }
-          if (epd != 0 || ebd != 0 || p->prev_end <= expr_s) return false;
+          if (!has_top_numeric_op || epd != 0 || ebd != 0 || p->prev_end <= expr_s) return false;
           m.is_expr = true;
           m.str_start = expr_s;
           m.str_len = p->prev_end - expr_s;
@@ -2770,15 +2824,6 @@ static bool fast_strip_body(fs_t *p, bool esm, bool stop_on_close_brace, uint32_
     if (stop_on_close_brace && tok_is_punc(p, '}') && p->depth == entry_depth &&
         paren_depth == 0 && bracket_depth == 0 && ternary_depth == 0 && p->tpl_depth == entry_tpl_depth) {
       return lb_flush_to(p, p->tok.start);
-    }
-    /* In JSX mode, decline if any identifier collides with our injected helper names */
-    if (p->jsx && p->tok.kind == TOK_ID && source[p->tok.start] == '_') {
-      const uint32_t idl = p->tok.end - p->tok.start;
-      if ((idl == 4 && memcmp(source + p->tok.start, "_jsx", 4) == 0) ||
-          (idl == 5 && memcmp(source + p->tok.start, "_jsxs", 5) == 0) ||
-          (idl == 9 && memcmp(source + p->tok.start, "_Fragment", 9) == 0)) {
-        return false;
-      }
     }
     /* Reject multi-declarator `export const/let/var a = 1, b = 2` inside a lowered namespace */
     if (ns_var_decl_depth >= 0) {

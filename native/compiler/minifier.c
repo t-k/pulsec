@@ -3821,19 +3821,25 @@ static void analyze_scopes_and_defines(const uint8_t *src, min_tok_vec_t *tv,
       continue;
     }
 
-    /* `catch (e)` */
-    if (tok_eq(src, &toks[i], "catch", 5U)) {
+    /* `catch (e)` or `catch ({ ... })` / `catch ([ ... ])` */
+    if (tok_eq(src, &toks[i], "catch", 5U) && !(toks[i].flags & (MTF_PROP_ACCESS | MTF_OBJ_KEY))) {
       uint32_t p1 = next_code_idx(toks, n, i);
-      uint32_t id = (p1 < n && is_punct_ch(src, &toks[p1], '(')) ? next_code_idx(toks, n, p1) : n;
-      uint32_t p2 = (id < n && toks[id].kind == MT_IDENT) ? next_code_idx(toks, n, id) : n;
-      uint32_t lb = (p2 < n && is_punct_ch(src, &toks[p2], ')')) ? next_code_idx(toks, n, p2) : n;
-      if (lb < n && is_punct_ch(src, &toks[lb], '{')) {
-        int32_t cs = scope_push(sc, cur_scope, false);
-        if (cs >= 0) {
-          int32_t esid = scope_declare_tok(sc, src, cs, &toks[id], false, false);
-          toks[id].sym_id = esid;
-          tok_scope[id] = cs;
-          fn_body_scope[lb] = cs;
+      if (p1 < n && is_punct_ch(src, &toks[p1], '(')) {
+        uint32_t p2 = find_matching_delim(src, toks, n, p1, '(', ')');
+        uint32_t lb = (p2 < n) ? next_code_idx(toks, n, p2) : n;
+        if (lb < n && is_punct_ch(src, &toks[lb], '{')) {
+          uint32_t id = next_code_idx(toks, n, p1);
+          int32_t cs = scope_push(sc, cur_scope, false);
+          if (cs >= 0) {
+            if (id < p2 && toks[id].kind == MT_IDENT && next_code_idx(toks, n, id) == p2) {
+              int32_t esid = scope_declare_tok(sc, src, cs, &toks[id], false, false);
+              toks[id].sym_id = esid;
+              tok_scope[id] = cs;
+            } else if (id < p2 && (is_punct_ch(src, &toks[id], '{') || is_punct_ch(src, &toks[id], '['))) {
+              scope_declare_destruct_pinned(sc, src, toks, n, p1 + 1U, p2, cs, false);
+            }
+            fn_body_scope[lb] = cs;
+          }
         }
       }
       continue;

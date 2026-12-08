@@ -65,6 +65,8 @@ export interface CompileOptions {
   experimentalDecorators?: boolean;
   /** Emit decorator design-time metadata (requires `experimentalDecorators`). */
   emitDecoratorMetadata?: boolean;
+  /** Control ECMAScript class field semantics (`[[Define]]` vs `[[Set]]`). */
+  useDefineForClassFields?: boolean;
   /** Run the unpatched F* / Pulse translation validator on the final emitted code when `true`. Defaults to `false`. */
   certify?: boolean;
   /** Control fallback to non-native backends (`'auto'` allows fallback, `'none'` rejects non-native fallback). Defaults to `'auto'`. */

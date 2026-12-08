@@ -2324,3 +2324,49 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
   }
 });
 
+
+
+test('P2#6 anonymous export default function and class declarations emit valid named ambient declarations', () => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  for (const [api, bundle] of [
+    ['pulsec/dts', bundleDeclarationsSync],
+    ['@pulsec/dts', pkgDts.bundleDeclarationsSync],
+  ]) {
+    // 1. Anonymous default function
+    const fnRes = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/a.ts': 'export default function (x: number): number { return x; }\n',
+        '/v/entry.ts': 'export { default as A } from "./a";\n',
+      },
+    });
+    assert.deepEqual(fnRes.diagnostics, [], `${api} anon fn diagnostics`);
+    const fnDiags = typecheckSingleDts(fnRes.code, {
+      'use.ts': 'import { A } from "./bundle"; const n: number = A(1); export { n };\n',
+    });
+    assert.deepEqual(
+      fnDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} anon fn typecheck failed:\n${fnRes.code}`,
+    );
+
+    // 2. Anonymous default class (including generic and abstract)
+    const clsRes = bundle({
+      entry: '/v/entry.ts',
+      files: {
+        '/v/c.ts': 'export default class { x: number = 1; }\n',
+        '/v/g.ts': 'export default abstract class<T> { abstract value: T; }\n',
+        '/v/entry.ts': 'export { default as C } from "./c";\nexport { default as G } from "./g";\n',
+      },
+    });
+    assert.deepEqual(clsRes.diagnostics, [], `${api} anon class diagnostics`);
+    const clsDiags = typecheckSingleDts(clsRes.code, {
+      'use.ts': 'import { C, G } from "./bundle"; const c = new C(); const n: number = c.x; declare const g: G<string>; const s: string = g.value; export { n, s };\n',
+    });
+    assert.deepEqual(
+      clsDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+      [],
+      `${api} anon class typecheck failed:\n${clsRes.code}`,
+    );
+  }
+});

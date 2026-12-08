@@ -424,3 +424,28 @@ test('@pulsec/vite scans nested tsconfigs under .claude and .claude/worktrees an
     fs.rmSync(big, { recursive: true, force: true });
   }
 });
+
+
+test('P2#7 @pulsec/vite preserves useDefineForClassFields: false semantics on .cts files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-cts-fields-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ESNext', useDefineForClassFields: false } }),
+    );
+    const plugin = pulsec();
+    plugin.config({ root: tmp });
+    const src = [
+      'class Base { value: number = 1; }',
+      'class Derived extends Base { value!: number; }',
+      'export const result = new Derived().value;',
+    ].join('\n') + '\n';
+    const out = plugin.transform(src, path.join(tmp, 'mod.cts'));
+    assert.ok(out && typeof out.code === 'string', '.cts must be transformed, not delegated to null');
+    const mod = { exports: {} };
+    new Function('exports', 'module', out.code)(mod.exports, mod);
+    assert.equal(mod.exports.result, 1, `useDefineForClassFields: false must preserve Base.value=1 on .cts:\n${out.code}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

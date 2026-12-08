@@ -1543,7 +1543,8 @@ function writtenAsNewest(input, jsxFile, year, allowStage3 = false) {
 
 function compile(input, options = {}, declinedNative = false) {
   const { file = 'input.ts', mode = 'transform', target = 'esnext', module = 'preserve', jsx = 'automatic',
-    sourceMap = false, experimentalDecorators = false, emitDecoratorMetadata = false } = options;
+    sourceMap = false, experimentalDecorators = false, emitDecoratorMetadata = false,
+    useDefineForClassFields = undefined } = options;
   if (typeof file !== 'string' || !extensions.test(file)) throw new TypeError('Expected a JS, TS, JSX or TSX filename');
   // Bytes in a plain Uint8Array are read in place like those of a Buffer, so both take the same routes.
   if (input instanceof Uint8Array && !Buffer.isBuffer(input) && !(types ??= require('node:util').types).isSharedArrayBuffer(input.buffer)) {
@@ -1553,11 +1554,14 @@ function compile(input, options = {}, declinedNative = false) {
       (emitDecoratorMetadata && !experimentalDecorators)) {
     throw new TypeError('Expected boolean decorator options, and emitDecoratorMetadata only with experimentalDecorators');
   }
+  if (useDefineForClassFields !== undefined && typeof useDefineForClassFields !== 'boolean') {
+    throw new TypeError('Expected boolean useDefineForClassFields option');
+  }
   if (!targets.has(target) || !modules.has(module) || !jsxModes.has(jsx) || typeof sourceMap !== 'boolean') {
     throw new TypeError('Invalid compiler target, module, JSX or source-map option');
   }
   if (mode !== 'transform' && mode !== 'strip') throw new TypeError('Expected transform or strip compilation mode');
-  if (mode === 'strip' && (target !== 'esnext' || module !== 'preserve' || sourceMap || options.jsx !== undefined || experimentalDecorators)) {
+  if (mode === 'strip' && (target !== 'esnext' || module !== 'preserve' || sourceMap || options.jsx !== undefined || experimentalDecorators || useDefineForClassFields !== undefined)) {
     throw new TypeError('strip mode only supports position-preserving type erasure');
   }
   if (declarations.test(file)) return inputError(file, 'DECLARATION_INPUT', 'A declaration file cannot emit JavaScript');
@@ -1572,6 +1576,19 @@ function compile(input, options = {}, declinedNative = false) {
   const format = outputFormat(file, module);
   const typed = /\.(?:m?ts|tsx)$/i.test(file);
   const jsxFile = /\.[jt]sx$/i.test(file);
+  // Honor explicit `useDefineForClassFields` when it differs from ES2022+ native class-field semantics.
+  if (useDefineForClassFields !== undefined && mode === 'transform') {
+    const preEs2022 = target === 'es5' || target === 'es6' || target === 'es2015' || target === 'es2016' ||
+      target === 'es2017' || target === 'es2018' || target === 'es2019' || target === 'es2020' || target === 'es2021';
+    if (useDefineForClassFields === false || preEs2022) {
+      const text = compilerSource(input);
+      if (text !== null && /\bclass\b/.test(text)) {
+        return transformCompatibility(text, {
+          file, target, outputModule: format, jsx, sourceMap, experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields,
+        });
+      }
+    }
+  }
   // TypeScript reports an `await` that it reads as the operator and that has no operand, and some of
   // what follows an `await` that it reads as a name. The routes below do not all see that, so
   // TypeScript decides such a source. The check errs towards TypeScript, so where TypeScript is not

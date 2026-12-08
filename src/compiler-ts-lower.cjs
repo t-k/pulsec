@@ -623,6 +623,14 @@ function decodeSimpleStringToken(tok) {
   return null;
 }
 
+const ENUM_RESERVED_WORDS = new Set([
+  'true', 'false', 'null', 'this', 'undefined', 'NaN', 'Infinity', 'void', 'typeof',
+  'new', 'delete', 'await', 'yield', 'super', 'in', 'instanceof', 'function', 'class', 'async', 'import',
+  'break', 'case', 'catch', 'const', 'continue', 'debugger', 'default', 'do', 'else', 'enum', 'export', 'extends',
+  'finally', 'for', 'if', 'return', 'switch', 'throw', 'try', 'var', 'while', 'with', 'let', 'static', 'implements',
+  'interface', 'package', 'private', 'protected', 'public',
+]);
+
 function evalEnumExpr(expr, env, allowComputed = false, enumName = '', allEnums = null, allMemberNames = null, constNames = null, isMergedEnum = false, enumDeclCounts = null, currentMemberName = null) {
   const s = expr.trim();
   if (!s) return null;
@@ -662,8 +670,8 @@ function evalEnumExpr(expr, env, allowComputed = false, enumName = '', allEnums 
     if (ok) return { kind: 'str', value: acc, raw: JSON.stringify(acc) };
   }
   // Exact constant string concatenation (`"a" + "b"`, `` `a` + "b" ``, `prevStr + "b"`, `1 + "a"`).
-  if (toks.some(t => t.type === 'str' || t.type === 'tpl' || (t.type === 'id' && env.get(t.text)?.kind === 'str')) &&
-      toks.every((t, idx) => idx % 2 === 1 ? t.text === '+' : (t.type === 'str' || t.type === 'tpl' || t.type === 'num' || (t.type === 'id' && env.has(t.text))))) {
+  if (toks.some(t => t.type === 'str' || t.type === 'tpl' || (t.type === 'id' && !ENUM_RESERVED_WORDS.has(t.text) && env.get(t.text)?.kind === 'str')) &&
+      toks.every((t, idx) => idx % 2 === 1 ? t.text === '+' : (t.type === 'str' || t.type === 'tpl' || t.type === 'num' || (t.type === 'id' && !ENUM_RESERVED_WORDS.has(t.text) && env.has(t.text))))) {
     let acc = null;
     let ok = true;
     for (let idx = 0; idx < toks.length; idx += 2) {
@@ -792,7 +800,7 @@ function evalEnumExpr(expr, env, allowComputed = false, enumName = '', allEnums 
       }
       return null;
     }
-    if (toks[pos].type === 'id' && env.has(toks[pos].text)) {
+    if (toks[pos].type === 'id' && !ENUM_RESERVED_WORDS.has(toks[pos].text) && env.has(toks[pos].text)) {
       const prev = env.get(toks[pos++].text);
       return prev.kind === 'num' ? prev.value : null;
     }
@@ -818,6 +826,7 @@ function evalEnumExpr(expr, env, allowComputed = false, enumName = '', allEnums 
         if (tk.type !== 'id') continue;
         const prev = ti > 0 ? toks[ti - 1] : null;
         if (prev && prev.text === '.') continue;
+        if (ENUM_RESERVED_WORDS.has(tk.text)) continue;
         // Bail on bare reference to a `const` variable (TS constant-folds `const d = 'd'` / `const X = 1000000`)
         if (constNames && constNames.has(tk.text)) return null;
         if (enumName && tk.text === enumName) {

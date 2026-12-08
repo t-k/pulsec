@@ -264,11 +264,15 @@ function createPulsecTransform(options = {}) {
 
     // Delegate class declarations when tsconfig class-field semantics differ from ES2022+ native fields
     // (`useDefineForClassFields: false`, or `useDefineForClassFields: true` on pre-ES2022 targets).
-    // Skip delegation for `.cts` because Vite 8's default OXC filter excludes `.cts`.
-    if (needsClassFieldDelegation(sem, effTarget) && !cleanId.toLowerCase().endsWith('.cts') && /\bclass\b/.test(code)) {
+    // For `.cts` (excluded by Vite 8's default OXC filter), preserve semantics directly via pulsec's
+    // `useDefineForClassFields` option instead of silently dropping the setting.
+    const needsClassFields = needsClassFieldDelegation(sem, effTarget) && /\bclass\b/.test(code);
+    const isCts = cleanId.toLowerCase().endsWith('.cts');
+    if (needsClassFields && !isCts) {
       stats.skipped++;
       return null;
     }
+    const effUseDefineForClassFields = needsClassFields && isCts ? sem.useDefineForClassFields : undefined;
 
     const effJsx = explicitJsx ? compileBase.jsx : (sem && sem.jsx !== undefined ? sem.jsx : compileBase.jsx);
     const effExpDec = explicitExpDec ? Boolean(compileBase.experimentalDecorators) : Boolean((sem && sem.experimentalDecorators) || compileBase.experimentalDecorators);
@@ -279,12 +283,13 @@ function createPulsecTransform(options = {}) {
       effTarget === 'esnext' &&
       effJsx === undefined &&
       !effExpDec &&
-      !effEmitMeta;
+      !effEmitMeta &&
+      effUseDefineForClassFields === undefined;
 
     const useMap = Boolean(sourceMapEnabled);
     const optsSig = isFastDefault
       ? ''
-      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}`;
+      : `\0${effTarget}\0${effJsx || ''}\0${effExpDec ? 1 : 0}${effEmitMeta ? 1 : 0}\0${effUseDefineForClassFields === undefined ? '' : (effUseDefineForClassFields ? '1' : '0')}`;
     const cacheKey = cache ? `${virtualId}\0${useMap ? 1 : 0}${optsSig}` : null;
     if (cache && cacheKey) {
       const entry = cache.get(cacheKey);
@@ -304,6 +309,13 @@ function createPulsecTransform(options = {}) {
       compileOpts = useMap ? reusableMappedOpts : reusablePlainOpts;
       compileOpts.file = virtualId;
     } else if (compileBase.mode === 'strip') {
+      if (effUseDefineForClassFields !== undefined) {
+        const err = new Error(
+          `[pulsec] UNSUPPORTED_CLASS_FIELDS: Cannot apply useDefineForClassFields=${effUseDefineForClassFields} in strip mode (${virtualId})`
+        );
+        err.id = cleanId;
+        throw err;
+      }
       compileOpts = { file: virtualId, mode: 'strip', target: 'esnext', module: 'preserve' };
     } else {
       compileOpts = {
@@ -316,6 +328,7 @@ function createPulsecTransform(options = {}) {
       if (useMap) compileOpts.sourceMap = true;
       if (effExpDec || effEmitMeta) compileOpts.experimentalDecorators = true;
       if (effEmitMeta) compileOpts.emitDecoratorMetadata = true;
+      if (effUseDefineForClassFields !== undefined) compileOpts.useDefineForClassFields = effUseDefineForClassFields;
     }
     const res = compile(code, compileOpts);
 

@@ -32,7 +32,7 @@ function commonJsError(code, file) {
   }
 }
 
-function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false, verifyExports = true }, verifyRuntimeExports, fail) {
+function transform(source, { file, target, outputModule, jsx, sourceMap, experimentalDecorators = false, emitDecoratorMetadata = false, useDefineForClassFields = undefined, verifyExports = true }, verifyRuntimeExports, fail) {
   let ts;
   try {
     ts = require('typescript');
@@ -70,6 +70,7 @@ function transform(source, { file, target, outputModule, jsx, sourceMap, experim
       // without imports or exports is still a module and receives no "use strict".
       ...(/\.m[jt]s$/i.test(file) ? { moduleDetection: ts.ModuleDetectionKind.Force } : {}),
       ...(experimentalDecorators ? { experimentalDecorators: true, emitDecoratorMetadata } : {}),
+      ...(useDefineForClassFields !== undefined ? { useDefineForClassFields } : {}),
       sourceMap,
       inlineSources: sourceMap,
     },

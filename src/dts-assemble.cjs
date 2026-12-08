@@ -1104,6 +1104,20 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
   return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
+function injectSyntheticDefaultName(stmt, syntheticName) {
+  const body = stmt.replace(/^export\s+default\s+/, '');
+  if (/^(?:declare\s+)?function\s*(?:<|\()/.test(body)) {
+    return body.replace(/^((?:declare\s+)?)function(\s*(?:<|\())/, (_, p1, p2) => `${p1}function ${syntheticName}${p2}`);
+  }
+  if (/^(?:declare\s+)?(?:abstract\s+)?class(?:\s*(?:<|\{)|\s+(?:extends|implements)\b)/.test(body)) {
+    return body.replace(
+      /^((?:declare\s+)?(?:abstract\s+)?)class(\s*(?:<|\{)|\s+(?:extends|implements)\b)/,
+      (_, p1, p2) => `${p1}class ${syntheticName}${p2}`,
+    );
+  }
+  return stmt;
+}
+
 function stripExportPrefix(stmt, keepDeclare, forceAmbientInterface = false) {
   let s = stmt.replace(/^export\s+(?:default\s+)?/, '');
   if (keepDeclare && /^(?:const|let|var|function|class|abstract\s+class|enum|const\s+enum|namespace)\b/.test(s)) {
@@ -2223,11 +2237,18 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         if (gname !== d.name) rmap.set(d.name, gname);
         if (d.isDefault) defaultGlobalName.set(file, gname);
       } else if (d.isDefault) {
-        const gname = allocateName('_default');
+        const existing = defaultGlobalName.get(file);
+        const gname = existing || allocateName('_default');
         d.syntheticName = gname;
-        declByGlobal.set(gname, [d]);
-        if (d.exported) declOriginByGlobal.set(gname, { file, name: 'default' });
-        defaultGlobalName.set(file, gname);
+        if (existing) {
+          const prev = declByGlobal.get(gname);
+          if (prev) prev.push(d);
+          else declByGlobal.set(gname, [d]);
+        } else {
+          declByGlobal.set(gname, [d]);
+          if (d.exported) declOriginByGlobal.set(gname, { file, name: 'default' });
+          defaultGlobalName.set(file, gname);
+        }
       }
     }
   }
@@ -3499,6 +3520,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         continue;
       }
 
+      const namedRewritten = (!d.name && d.isDefault && d.syntheticName)
+        ? injectSyntheticDefaultName(rewritten, d.syntheticName)
+        : rewritten;
+
       const pub = gname ? entryPublicExports.get(gname) : null;
       const mergeKey = d.name ? `${file}#${d.name}` : null;
       const isMergePartner = !!(mergeKey && inlineExportedMerge.get(gname) === mergeKey);
@@ -3507,14 +3532,14 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         (!pub.typeOnly || ((d.kind === 'type' || d.kind === 'interface') && !hasMergedVal)));
 
       if (canInlineExport) {
-        let line = rewritten;
-        if (!/^export\s+/.test(line)) line = `export ${line}`;
+        let line = namedRewritten;
+        if (!/^export\s+/.test(line)) line = `export ${stripExportPrefix(line, true, hasMergedVal)}`;
         chunks.push(line);
         emittedDirectExports.add(gname);
         if (mergeKey) inlineExportedMerge.set(gname, mergeKey);
         hasAnyExport = true;
       } else {
-        chunks.push(stripExportPrefix(rewritten, true, hasMergedVal));
+        chunks.push(stripExportPrefix(namedRewritten, true, hasMergedVal));
       }
     }
   }
