@@ -164,6 +164,53 @@ function skipBalancedSimple(code, pos, len, openCc, closeCc) {
 
 // Collect bound identifier names from a parameter list or binding pattern without advancing the main scanner,
 // so default value expressions inside the pattern are still scanned for outer symbol references!
+function collectTypeParamNames(code, openAnglePos, len, outNames) {
+  let i = openAnglePos + 1;
+  let angle = 1;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let expectName = true;
+  while (i < len && angle > 0) {
+    i = skipTrivia(code, i, len);
+    if (i >= len) break;
+    const cc = code.charCodeAt(i);
+    if (cc === 60) { angle++; i++; continue; }
+    if (cc === 62) { angle--; i++; continue; }
+    if (cc === 40) { paren++; i++; continue; }
+    if (cc === 41) { if (paren > 0) paren--; i++; continue; }
+    if (cc === 123) { brace++; i++; continue; }
+    if (cc === 125) { if (brace > 0) brace--; i++; continue; }
+    if (cc === 91) { bracket++; i++; continue; }
+    if (cc === 93) { if (bracket > 0) bracket--; i++; continue; }
+    if (cc === 39 || cc === 34 || cc === 96) {
+      const q = cc;
+      i++;
+      while (i < len && code.charCodeAt(i) !== q) {
+        if (code.charCodeAt(i) === 92) i += 2;
+        else i++;
+      }
+      if (i < len) i++;
+      continue;
+    }
+    if (angle === 1 && paren === 0 && brace === 0 && bracket === 0) {
+      if (cc === 44) { expectName = true; i++; continue; }
+      if (expectName && isIdentStart(cc)) {
+        const id = scanJsIdent(code, i, len);
+        if (id) {
+          i = id.end;
+          if (id.word === 'const' || id.word === 'in' || id.word === 'out') continue;
+          outNames.push(id.word);
+          expectName = false;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  return angle === 0 ? i : -1;
+}
+
 function collectPatternBindingsFromParen(code, openParenPos, len, outNames) {
   const closePos = skipBalancedSimple(code, openParenPos, len, 40, 41);
   collectPatternNamesInSpan(code, openParenPos + 1, closePos - 1, outNames, false);
@@ -434,6 +481,9 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   };
   const bindingRefScopes = new Map();
   let pendingBlockNames = [];
+  let pendingBlockTypeNames = [];
+  let typeStmtTypeParams = null;
+  let expectingTypeParams = false;
   const tmplBraceStack = [];
   const ctrlParenStack = [];
   let braceDepth = 0;
@@ -475,12 +525,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
     let writeIdx = 0;
     for (let r = 0; r < binding.references.length; r++) {
       const ref = binding.references[r];
-      const isTypeRef = ref.kind === 'type';
-      const shadowedByDecl = refScopes[r].includes(targetScopeId) && (isTypeRef ? shadowType : shadowValue);
+      const rs = refScopes[r];
+      const shadowedByDecl = rs.ids.includes(targetScopeId) && (rs.isTypePos ? shadowType : shadowValue);
       if (shadowedByDecl) continue;
       if (writeIdx !== r) {
         binding.references[writeIdx] = ref;
-        refScopes[writeIdx] = refScopes[r];
+        refScopes[writeIdx] = rs;
       }
       writeIdx++;
     }
@@ -493,6 +543,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
 
   const addDeclaredName = (name, declKind) => {
     if (scopeStack.length <= 1) return;
+    if (declKind === 'type') {
+      const top = scopeStack[scopeStack.length - 1];
+      top.typeNames.add(name);
+      retroShadowBinding(name, top.id, false, true);
+      return;
+    }
     const isClass = declKind === 'class';
     if (declKind === 'var') {
       for (let s = scopeStack.length - 1; s >= 1; s--) {
@@ -589,6 +645,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   };
 
   const isShadowed = (name, isTypeRef) => {
+    if (isTypeRef && typeStmtTypeParams && typeStmtTypeParams.has(name)) return true;
     for (let s = scopeStack.length - 1; s >= 1; s--) {
       if (isTypeRef ? scopeStack[s].typeNames.has(name) : scopeStack[s].names.has(name)) return true;
     }
@@ -737,8 +794,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const names = [];
         collectPatternBindingsFromParen(code, i, len, names);
         for (let p = 0; p < names.length; p++) pendingBlockNames.push(names[p]);
-        if (names.length > 0) {
-          pushScope({ names: new Set(names), kind: 'param', braceDepth, parenDepth, bracketDepth });
+        if (names.length > 0 || pendingBlockTypeNames.length > 0) {
+          pushScope({ names: new Set(names), typeNames: new Set(pendingBlockTypeNames), kind: 'param', braceDepth, parenDepth, bracketDepth });
         }
       } else if (expectingFnParams) {
         expectingFnParams = false;
@@ -752,8 +809,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const names = [];
         collectPatternBindingsFromParen(code, i, len, names);
         for (let p = 0; p < names.length; p++) pendingBlockNames.push(names[p]);
-        if (names.length > 0) {
-          pushScope({ names: new Set(names), kind: 'param', braceDepth, parenDepth, bracketDepth });
+        if (names.length > 0 || pendingBlockTypeNames.length > 0) {
+          pushScope({ names: new Set(names), typeNames: new Set(pendingBlockTypeNames), kind: 'param', braceDepth, parenDepth, bracketDepth });
         }
       } else if (inFnParamList) {
         fnParamDepth++;
@@ -873,11 +930,14 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         const names = new Set();
         for (let p = 0; p < pendingBlockNames.length; p++) names.add(pendingBlockNames[p]);
         pendingBlockNames = [];
+        const typeNames = new Set();
+        for (let p = 0; p < pendingBlockTypeNames.length; p++) typeNames.add(pendingBlockTypeNames[p]);
+        pendingBlockTypeNames = [];
         if (pendingArrowNames) {
           for (let p = 0; p < pendingArrowNames.length; p++) names.add(pendingArrowNames[p]);
           pendingArrowNames = null;
         }
-        pushScope({ names, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace && !isCtrlBlk, isFn: isFnBlk });
+        pushScope({ names, typeNames, kind: 'block', braceDepth, parenDepth, bracketDepth, isExprBrace: isObjOrExprBrace && !isCtrlBlk, isFn: isFnBlk });
       }
       prevNonWs = '{';
       prevWord = '';
@@ -923,6 +983,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (inInterfaceStmt && braceDepth === typeStmtBraceDepth) {
         inTypeStmt = false;
         inInterfaceStmt = false;
+        typeStmtTypeParams = null;
       }
       i++;
       canStartRegex = !closedExprBrace;
@@ -1118,10 +1179,12 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         continue;
       }
 
-      if (expectingDeclKind === 'var' || expectingDeclKind === 'lex' || expectingDeclKind === 'fn' || expectingDeclKind === 'class') {
-        addDeclaredName(word, expectingDeclKind);
+      if (expectingDeclKind === 'var' || expectingDeclKind === 'lex' || expectingDeclKind === 'fn' || expectingDeclKind === 'class' || expectingDeclKind === 'type') {
+        const dk = expectingDeclKind;
+        addDeclaredName(word, dk);
         expectingDeclKind = '';
-        justDeclaredVar = true;
+        justDeclaredVar = dk !== 'type';
+        expectingTypeParams = (dk === 'fn' || dk === 'class' || dk === 'type');
         prevNonWs = 'id';
         prevWord = kw;
         canStartRegex = false;
@@ -1164,6 +1227,8 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
         inTypeStmt = true;
         typeStmtBraceDepth = braceDepth;
         inInterfaceStmt = (kw === 'interface');
+        typeStmtTypeParams = null;
+        expectingDeclKind = 'type';
         prevNonWs = 'kw';
         prevWord = kw;
         canStartRegex = false;
@@ -1202,7 +1267,7 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
             }
             const activeIds = [];
             for (let s = 1; s < scopeStack.length; s++) activeIds.push(scopeStack[s].id);
-            refScopes.push(activeIds);
+            refScopes.push({ ids: activeIds, isTypePos });
           }
         }
       }
@@ -1250,12 +1315,15 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       if (inTypeStmt && braceDepth === typeStmtBraceDepth) {
         inTypeStmt = false;
         inInterfaceStmt = false;
+        typeStmtTypeParams = null;
       }
       inVarTypeAnnot = false;
       justDeclaredVar = false;
       expectingDeclKind = '';
       expectingFnParams = false;
+      expectingTypeParams = false;
       pendingBlockNames = [];
+      pendingBlockTypeNames = [];
     } else if (ch === ':') {
       const isLabelColon = !justDeclaredVar && prevNonWs === 'id' && prevWasStmtStartIdent;
       if (justDeclaredVar) {
@@ -1277,6 +1345,37 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       justDeclaredVar = false;
       stmtStart = false;
     } else if (ch === '<') {
+      if (expectingTypeParams || (prevNonWs === '(' || prevNonWs === '=' || prevNonWs === ',' || prevNonWs === ':' || prevNonWs === 'return' || prevWord === 'return' || prevWord === 'async')) {
+        const tpNames = [];
+        const endTp = collectTypeParamNames(code, i, len, tpNames);
+        if (endTp > i && tpNames.length > 0) {
+          const afterTp = skipTrivia(code, endTp, len);
+          const afterCh = afterTp < len ? code[afterTp] : '';
+          const isValidTp = expectingTypeParams || afterCh === '(';
+          if (isValidTp) {
+            expectingTypeParams = false;
+            if (inTypeStmt) {
+              typeStmtTypeParams = new Set(tpNames);
+            } else {
+              for (let p = 0; p < tpNames.length; p++) pendingBlockTypeNames.push(tpNames[p]);
+            }
+            if (inTypeStmt && !inInterfaceStmt) {
+              // Skip past type parameter list so parameter names themselves aren't counted as references
+              prevNonWs = '>';
+              prevWord = '';
+              i = endTp;
+              continue;
+            }
+            if (afterCh === '(' || afterCh === '{' || inInterfaceStmt) {
+              prevNonWs = '>';
+              prevWord = '';
+              i = endTp;
+              continue;
+            }
+          }
+        }
+      }
+      expectingTypeParams = false;
       if (inFnParamList && (inVarTypeAnnot || fnParamAngleDepth > 0)) {
         fnParamAngleDepth++;
       }

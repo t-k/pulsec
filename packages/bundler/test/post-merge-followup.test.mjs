@@ -1375,3 +1375,96 @@ test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI r
   }
 });
 
+test('Follow-up 3e2bfe1 8-category fixes (F1, F3, F4, F5, F6)', async () => {
+  // F4-a: replaced `module.exports` (plain object & Proxy) must snapshot value at evaluation time, not pick up later mutations
+  for (const [label, cjsSrc] of [
+    ['plain-replace', 'exports.n = 0; module.exports = { n: 1 }; globalThis.__f4Mut = () => { module.exports.n = 2; };\n'],
+    ['proxy-replace', 'exports.n = 0; const o = { n: 1 }; module.exports = new Proxy(o, {}); globalThis.__f4Mut = () => { o.n = 2; };\n'],
+  ]) {
+    for (const cfg of [...SIX_CONFIGS, { format: 'iife', splitting: false, minify: false }, { format: 'iife', splitting: false, minify: true }]) {
+      const { value } = await runBundled({
+        'x.cjs': cjsSrc,
+        'entry.mjs': 'import * as ns from "./x.cjs";\nglobalThis.__f4Mut();\ndelete globalThis.__f4Mut;\nexport function run() { return [ns.n, Object.hasOwn(ns, "n")]; }\n',
+      }, cfg);
+      assert.deepEqual(value, [1, true], `F4 ${label} ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // F4-b: inert comment/string `"this"` and function export in static CJS keep static frozen pre-eval reflection
+  for (const [label, cjsSrc] of [
+    ['comment-this', 'exports.n = 1; // this comment is inert\n'],
+    ['string-and-fn', 'exports.n = 1; exports.s = "this"; exports.fn = function() { return 1; };\n'],
+  ]) {
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled({
+        'x.cjs': cjsSrc,
+        'b.mjs': 'import { get } from "./entry.mjs"; const n = get(); globalThis.__f4Ext = [Object.isExtensible(n), (() => { try { Object.seal(n); return true; } catch { return false; } })()];\n',
+        'entry.mjs': 'import "./b.mjs";\nimport * as n from "./x.cjs";\nexport function get() { return n; }\nexport function run() { const r = globalThis.__f4Ext; delete globalThis.__f4Ext; return [...r, Object.isExtensible(n), n.n]; }\n',
+      }, cfg);
+      assert.deepEqual(value, [false, true, false, 1], `F4 static reflection ${label} ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // F6: named import form of conditional exports convergence + quoted NODE_OPTIONS / --no-addons --conditions=node-addons
+  for (const cfg of SIX_CONFIGS) {
+    const { value } = await runBundled({
+      'node_modules/base-f6n/package.json': '{"name":"base-f6n","type":"module","exports":{"./node":"./node.mjs","./browser":"./browser.mjs"}}\n',
+      'node_modules/base-f6n/node.mjs': 'export const x = 22;\n',
+      'node_modules/base-f6n/browser.mjs': 'export const x = 11;\n',
+      'node_modules/pkg-f6n-a/package.json': '{"name":"pkg-f6n-a","type":"module","exports":{".":{"node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-f6n-a/node.mjs': 'export * from "base-f6n/node";\n',
+      'node_modules/pkg-f6n-b/package.json': '{"name":"pkg-f6n-b","type":"module","exports":{".":{"browser":"./browser.mjs","node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-f6n-b/node.mjs': 'export * from "base-f6n/node";\n',
+      'node_modules/pkg-f6n-b/browser.mjs': 'export * from "base-f6n/browser";\n',
+      'bridge.mjs': 'export * from "pkg-f6n-a";\nexport * from "pkg-f6n-b";\n',
+      'entry.mjs': 'import { x } from "./bridge.mjs";\nexport function run() { return x; }\n',
+    }, cfg, { external: ['pkg-f6n-a', 'pkg-f6n-b'] });
+    assert.equal(value, 22, `F6 named import conditional convergence ${JSON.stringify(cfg)}`);
+  }
+
+  // F3: nested class heritage IIFE and ASI after `return\n` before function/class/label
+  for (const [label, inner] of [
+    ['nested-iife-class', 'class C extends (()=>{class D {} return D})() {} /}/.test("x");'],
+    ['return-nl-fn', 'return\nfunction f() {} /}/.test("x");'],
+    ['return-nl-class', 'return\nclass C {} /}/.test("x");'],
+    ['return-nl-label', 'return\nlbl: {} /}/.test("x");'],
+  ]) {
+    for (const cfg of SIX_CONFIGS) {
+      const { value } = await runBundled({
+        'dep.mjs': 'export let count = 7;\nexport const read = () => count;\n',
+        'entry.mjs': `import { count, read } from "./dep.mjs";\nexport function run() { let tail, error = null; try { [count, tail = () => { ${inner} }] = [99]; } catch (e) { error = e.name; } return [error, count, read()]; }\n`,
+      }, cfg);
+      assert.deepEqual(value, ['TypeError', 7, 7], `F3 ${label} ${JSON.stringify(cfg)}`);
+    }
+  }
+
+  // F1: external CJS namespace imported after cycle in CJS output must exist during cycle (`undefined -> 1`)
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'node_modules/pkg-f1-ns/package.json': '{"name":"pkg-f1-ns","main":"./i.cjs"}\n',
+      'node_modules/pkg-f1-ns/i.cjs': 'exports.n = 1;\n',
+      'b.mjs': 'import { get } from "./entry.mjs"; const n = get(); globalThis.__f1Ns = [typeof n === "object" && n !== null, n?.n];\n',
+      'entry.mjs': 'import "./b.mjs";\nimport * as n from "pkg-f1-ns";\nexport function get() { return n; }\nexport function run() { const r = globalThis.__f1Ns; delete globalThis.__f1Ns; return [...r, n.n]; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f1-ns'] });
+    assert.deepEqual(value, [true, undefined, 1], `F1 external CJS namespace after cycle minify=${minify}`);
+  }
+
+  // F5: external CJS public re-export snapshots getter at load time (`1`), and first-throw getter snapshots `undefined`
+  for (const minify of [false, true]) {
+    const { value: vReexp } = await runBundled({
+      'node_modules/pkg-f5-pub/package.json': '{"name":"pkg-f5-pub","main":"./i.cjs"}\n',
+      'node_modules/pkg-f5-pub/i.cjs': 'let n = 1; exports.v = 0; const def = Object.defineProperty; def(exports, "v", { enumerable: true, get() { return n; } }); exports.bump = () => { n = 3; };\n',
+      'bridge.mjs': 'export { v, bump } from "pkg-f5-pub";\n',
+      'entry.mjs': 'import * as m from "./bridge.mjs";\nexport function run() { m.bump(); return m.v; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-pub'] });
+    assert.equal(vReexp, 1, `F5 public re-export eager getter snapshot minify=${minify}`);
+
+    const { value: vThrowOnce } = await runBundled({
+      'node_modules/pkg-f5-thr/package.json': '{"name":"pkg-f5-thr","main":"./i.cjs"}\n',
+      'node_modules/pkg-f5-thr/i.cjs': 'let c = 0; exports.v = 0; const def = Object.defineProperty; def(exports, "v", { enumerable: true, get() { if (++c === 1) throw new Error("boom"); return 7; } });\n',
+      'entry.mjs': 'import { v } from "pkg-f5-thr";\nexport function run() { return v; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-f5-thr'] });
+    assert.equal(vThrowOnce, undefined, `F5 first-throw getter snapshots undefined minify=${minify}`);
+  }
+});
+

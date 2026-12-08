@@ -1946,6 +1946,87 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
       assert.deepEqual(r4CrossPkg.diagnostics, [], `${api} r4CrossPkg`);
       assert.match(r4CrossPkg.code, /CjsOnly/);
       assert.match(r4CrossPkg.code, /import type \* as .*resolution-mode.*require/);
+
+      // F2 follow-up: recursive external type re-export preserves explicit `resolution-mode` attribute (`.d.cts` -> `import` and `.d.ts` -> `require`)
+      {
+        const f2Rec = bundle({
+          entry: '/v/index.d.ts',
+          files: {
+            '/v/package.json': '{"name":"app","type":"module"}\n',
+            '/v/node_modules/dual-f2/package.json': JSON.stringify({
+              name: 'dual-f2',
+              exports: { '.': { import: { types: './esm.d.ts' }, require: { types: './cjs.d.ts' } } },
+            }) + '\n',
+            '/v/node_modules/dual-f2/esm.d.ts': 'export interface EsmOnly { e: 1 }\n',
+            '/v/node_modules/dual-f2/cjs.d.ts': 'export interface CjsOnly { c: 1 }\n',
+            '/v/node_modules/ext-cts/package.json': '{"name":"ext-cts","types":"./index.d.cts"}\n',
+            '/v/node_modules/ext-cts/index.d.cts': 'export type { EsmOnly } from "dual-f2" with { "resolution-mode": "import" };\nexport declare const v: 1;\n',
+            '/v/barrel.d.ts': 'export * from "ext-cts";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+          },
+        });
+        assert.deepEqual(f2Rec.diagnostics, [], `${api} f2Rec`);
+        assert.match(f2Rec.code, /EsmOnly/, `${api} f2Rec must preserve explicit resolution-mode: import inside .d.cts`);
+      }
+
+      // F9 follow-up: private nominal `Hidden<number>` preserved across mixed `export *` + `export type *`, `.d.cts` resolution-mode, and `export type { Other }`
+      {
+        const extNom = [
+          'declare class Hidden<T = number> { private brand: T; id: T; }',
+          'export type Box<T extends Hidden<number> = Hidden<number>> = { value: T };',
+          'export declare function make(): Box;',
+          'export declare function take(b: Box): void;',
+        ].join('\n') + '\n';
+        const extWithOther = extNom + 'export type { Other } from "ext-other";\n';
+        const ambientAll = [
+          'declare module "ext-other" { export interface Other { ok: true } }',
+          `declare module "ext-f9" {\n${extWithOther.replace(/^declare /gm, '').replace(/^export declare /gm, 'export ')}}`,
+          'declare module "ext-f9-t" { export interface ExtraT { z: 1 } }',
+        ].join('\n') + '\n';
+        for (const [label, extraFiles] of [
+          ['mixed-export-type-star', {
+            '/v/barrel.d.ts': 'export * from "ext-f9";\nexport type * from "ext-f9-t";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+          }],
+          ['cts-res-mode', {
+            '/v/barrel.d.cts': 'export * from "ext-f9";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.cjs";\n',
+          }],
+          ['ext-type-reexport', {
+            '/v/barrel.d.ts': 'export * from "ext-f9";\n',
+            '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+          }],
+        ]) {
+          const out = bundle({
+            entry: '/v/index.d.ts',
+            files: {
+              '/v/package.json': '{"name":"app","type":"module"}\n',
+              '/v/node_modules/ext-other/package.json': '{"name":"ext-other","types":"./index.d.ts"}\n',
+              '/v/node_modules/ext-other/index.d.ts': 'export interface Other { ok: true }\n',
+              '/v/node_modules/ext-f9-t/package.json': '{"name":"ext-f9-t","types":"./index.d.ts"}\n',
+              '/v/node_modules/ext-f9-t/index.d.ts': 'export interface ExtraT { z: 1 }\n',
+              '/v/node_modules/ext-f9/package.json': '{"name":"ext-f9","types":"./index.d.ts"}\n',
+              '/v/node_modules/ext-f9/index.d.ts': extWithOther,
+              ...extraFiles,
+            },
+          });
+          assert.deepEqual(out.diagnostics, [], `${api} F9 ${label}`);
+          const okDiags = typecheckSingleDts(out.code, {
+            'use.ts': 'import { ns } from "./bundle"; const b: ns.Box = ns.make(); ns.take(b); export { b };\n',
+            'ambient.d.ts': ambientAll,
+          });
+          assert.deepEqual(
+            okDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+            [],
+            `${api} F9 ${label} ok\n${out.code}`,
+          );
+          const badDiags = typecheckSingleDts(out.code, {
+            'use.ts': 'import { ns } from "./bundle"; type Bad = ns.Box<{ id: number }>;\n',
+            'ambient.d.ts': ambientAll,
+          });
+          assert.ok(badDiags.some(d => d.code === 2344), `${api} F9 ${label} must reject with TS2344, got: ${badDiags.map(d => d.code).join(',')}\n${out.code}`);
+        }
+      }
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

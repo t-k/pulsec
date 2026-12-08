@@ -4313,13 +4313,79 @@ static void emit_esm_ns_getters(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32
   free(tmp_entries);
 }
 
-static bool bnd_contains_bytes(const char *hay, size_t hlen, const char *needle, size_t nlen) {
-  if (nlen == 0U) return true;
-  if (!hay || hlen < nlen) return false;
-  for (size_t i = 0; i + nlen <= hlen; i++) {
-    if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) return true;
+static bool bnd_is_static_only_cjs(const uint8_t *js, size_t jl) {
+  if (!js || jl == 0U) return true;
+  uint32_t brace_depth = 0U;
+  bool cond_seen = false;
+  uint8_t prev_sig = ';';
+  size_t i = 0U;
+  while (i < jl) {
+    uint8_t c = js[i];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+    if (c == '/' && i + 1U < jl && js[i + 1U] == '/') {
+      i += 2U;
+      while (i < jl && js[i] != '\n' && js[i] != '\r') i++;
+      continue;
+    }
+    if (c == '/' && i + 1U < jl && js[i + 1U] == '*') {
+      i += 2U;
+      while (i + 1U < jl && !(js[i] == '*' && js[i + 1U] == '/')) i++;
+      i = (i + 1U < jl) ? i + 2U : jl;
+      continue;
+    }
+    if (c == '\'' || c == '"' || c == '`') {
+      uint8_t q = c;
+      i++;
+      while (i < jl && js[i] != q) {
+        if (js[i] == '\\' && i + 1U < jl) { i += 2U; continue; }
+        if (q == '`' && js[i] == '$' && i + 1U < jl && js[i + 1U] == '{') return false;
+        i++;
+      }
+      if (i < jl) i++;
+      prev_sig = '"';
+      continue;
+    }
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+      size_t s = i++;
+      while (i < jl && ((js[i] >= 'a' && js[i] <= 'z') || (js[i] >= 'A' && js[i] <= 'Z') ||
+                        (js[i] >= '0' && js[i] <= '9') || js[i] == '_' || js[i] == '$')) i++;
+      size_t len = i - s;
+      if (prev_sig != '.') {
+        if ((len == 6U && memcmp(js + s, "module", 6U) == 0) ||
+            (len == 4U && memcmp(js + s, "this", 4U) == 0) ||
+            (len == 6U && memcmp(js + s, "Object", 6U) == 0) ||
+            (len == 7U && memcmp(js + s, "Reflect", 7U) == 0) ||
+            (len == 5U && memcmp(js + s, "Proxy", 5U) == 0) ||
+            (len == 4U && memcmp(js + s, "eval", 4U) == 0) ||
+            (len == 4U && memcmp(js + s, "with", 4U) == 0)) {
+          return false;
+        }
+        if ((len == 2U && memcmp(js + s, "if", 2U) == 0) ||
+            (len == 3U && memcmp(js + s, "try", 3U) == 0) ||
+            (len == 3U && memcmp(js + s, "for", 3U) == 0) ||
+            (len == 5U && memcmp(js + s, "while", 5U) == 0) ||
+            (len == 6U && memcmp(js + s, "switch", 6U) == 0)) {
+          cond_seen = true;
+        }
+        if (len == 7U && memcmp(js + s, "exports", 7U) == 0) {
+          if (brace_depth > 0U || cond_seen) return false;
+          size_t p = i;
+          while (p < jl && (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n')) p++;
+          if (p >= jl || js[p] != '.') return false;
+        }
+      }
+      prev_sig = 'I';
+      continue;
+    }
+    if (c == '{') { brace_depth++; prev_sig = '{'; i++; continue; }
+    if (c == '}') { if (brace_depth > 0U) brace_depth--; prev_sig = '}'; i++; continue; }
+    if (c == '?' || (c == '&' && i + 1U < jl && js[i + 1U] == '&') || (c == '|' && i + 1U < jl && js[i + 1U] == '|')) {
+      if (brace_depth == 0U) cond_seen = true;
+    }
+    prev_sig = c;
+    i++;
   }
-  return false;
+  return true;
 }
 
 static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_t mid, const uint8_t *lazy_mods,
@@ -4327,49 +4393,10 @@ static void emit_esm_ns_object(tmt_min_buf_t *buf, const bnd_graph_t *g, uint32_
                                const bnd_chunk_plan_t *cplans, int32_t cur_chunk) {
   const bnd_mod_t *em = &g->mods[mid];
   if (em->is_cjs) {
-    /* Determine if this CJS module has only static `exports.<id>` assignments (no `module.exports` replacement
-     * or dynamic bracket/Object.assign exports). Static-only CJS namespaces can be frozen (`configurable: false`,
-     * `Object.preventExtensions`) from link time so pre-eval cycle reflection matches Node exactly. */
-    bool static_only_cjs = true;
-    if (em->js && em->js_len > 0U) {
-      const char *js_s = (const char *)em->js;
-      size_t jl = em->js_len;
-      if (bnd_contains_bytes(js_s, jl, "module", 6U) ||
-          bnd_contains_bytes(js_s, jl, "this", 4U) ||
-          bnd_contains_bytes(js_s, jl, "Object", 6U) ||
-          bnd_contains_bytes(js_s, jl, "Reflect", 7U) ||
-          bnd_contains_bytes(js_s, jl, "Proxy", 5U) ||
-          bnd_contains_bytes(js_s, jl, "eval", 4U) ||
-          bnd_contains_bytes(js_s, jl, "with", 4U) ||
-          bnd_contains_bytes(js_s, jl, "if", 2U) ||
-          bnd_contains_bytes(js_s, jl, "?", 1U) ||
-          bnd_contains_bytes(js_s, jl, "&&", 2U) ||
-          bnd_contains_bytes(js_s, jl, "||", 2U) ||
-          bnd_contains_bytes(js_s, jl, "try", 3U) ||
-          bnd_contains_bytes(js_s, jl, "for", 3U) ||
-          bnd_contains_bytes(js_s, jl, "while", 5U) ||
-          bnd_contains_bytes(js_s, jl, "switch", 6U) ||
-          bnd_contains_bytes(js_s, jl, "function", 8U) ||
-          bnd_contains_bytes(js_s, jl, "=>", 2U)) {
-        static_only_cjs = false;
-      } else {
-        /* Whitelist check: every `exports` occurrence must be a direct `exports.<ident>` property access
-         * (rejects `exports [k] = ...`, `const e = exports; e.z = ...`, etc.). */
-        for (size_t i = 0; i + 7U <= jl; i++) {
-          if (js_s[i] == 'e' && memcmp(js_s + i, "exports", 7U) == 0) {
-            unsigned char pc = i > 0U ? (unsigned char)js_s[i - 1U] : 0U;
-            unsigned char nc = i + 7U < jl ? (unsigned char)js_s[i + 7U] : 0U;
-            bool prev_id = i > 0U && ((pc >= 'a' && pc <= 'z') || (pc >= 'A' && pc <= 'Z') || (pc >= '0' && pc <= '9') || pc == '_' || pc == '$' || pc == '.');
-            bool next_id = i + 7U < jl && ((nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || (nc >= '0' && nc <= '9') || nc == '_' || nc == '$');
-            if (!prev_id && !next_id) {
-              size_t p = i + 7U;
-              while (p < jl && (js_s[p] == ' ' || js_s[p] == '\t' || js_s[p] == '\r' || js_s[p] == '\n')) p++;
-              if (p >= jl || js_s[p] != '.') { static_only_cjs = false; break; }
-            }
-          }
-        }
-      }
-    }
+    /* Determine if this CJS module has only top-level unconditional `exports.<id>` assignments.
+     * Static-only CJS namespaces can be frozen (`configurable: false`, `Object.preventExtensions`)
+     * from link time so pre-eval cycle reflection matches Node exactly. */
+    bool static_only_cjs = bnd_is_static_only_cjs(em->js, em->js_len);
     char part1[1536];
     uint32_t rid = em->runtime_name_id;
     int l1 = snprintf(part1, sizeof(part1),
@@ -4689,9 +4716,14 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
     if (ib->req_idx != r || !ib->local_name || !ib->is_namespace) continue;
     if (cjs_ext_imp_binding_used(m, mid, r, ii, entry_mod)) { any_ns_imp = true; break; }
   }
+  bool has_prior_local_req = false;
+  for (uint32_t pr = 0; pr < r; pr++) {
+    if (!m->reqs[pr].is_external) { has_prior_local_req = true; break; }
+  }
+  bool pre_ext_cjs = (!rq->ext_is_esm && rq->ext_reexp_holder && (any_non_ns_imp || (any_ns_imp && has_prior_local_req)));
   if (any_non_ns_imp && !any_ns_imp) {
     m->uses_ext_snap = true;
-    if (rq->ext_is_esm || !rq->ext_reexp_holder) buf_cstr(buf, "let ");
+    if (!pre_ext_cjs) buf_cstr(buf, "let ");
     buf_cstr(buf, hnm);
     buf_cstr(buf, " = ");
     buf_cstr(buf, ext_snap_fn ? ext_snap_fn : "__extSnap");
@@ -4701,7 +4733,7 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
     bnd_json_append_escaped(buf, (const uint8_t *)rq->specifier, strlen(rq->specifier));
     buf_cstr(buf, "), [");
   } else {
-    if (rq->ext_is_esm || !any_non_ns_imp || !rq->ext_reexp_holder) buf_cstr(buf, "let ");
+    if (!pre_ext_cjs) buf_cstr(buf, "let ");
     buf_cstr(buf, hnm);
     buf_cstr(buf, " = ");
     buf_cstr(buf, req_fn);
@@ -4714,6 +4746,15 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
     if (ib->req_idx != r || !ib->local_name || !ib->is_namespace) continue;
     if (!cjs_ext_imp_binding_used(m, mid, r, ii, entry_mod)) continue;
     const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
+    if (pre_ext_cjs && has_prior_local_req) {
+      /* Materialize pre-declared lazy `__esmNS.l` wrapper before `__extSnap` overwrites `hnm` when both ns and named imports exist */
+      if (any_non_ns_imp) {
+        buf_cstr(buf, "; void ");
+        buf_cstr(buf, bname);
+        buf_cstr(buf, "[Symbol.toStringTag]");
+      }
+      continue;
+    }
     /* Wrap external namespace in shared frozen `__esmNS.x` Proxy so multiple imports share identity */
     buf_cstr(buf, "; const ");
     buf_cstr(buf, bname);
@@ -4787,7 +4828,7 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
 /* O(V + E) reverse BFS precomputation of `has_int_cjs_star` and `has_ext_star`, plus O(total_exports)
  * indexing of `ext_reexport_idx_plus1` for O(1) `bnd_same_ext_reexport` comparisons. */
 static void emit_runtime_cond_flag_check(tmt_min_buf_t *buf, const char *atom, size_t alen) {
-  buf_cstr(buf, "((() => { if (typeof process!==\"object\"||!process) return false; var _a = Array.isArray(process.execArgv) ? process.execArgv.slice() : []; var _no = process.env && typeof process.env.NODE_OPTIONS === \"string\" ? process.env.NODE_OPTIONS.match(/(?:[^\\s\"']+|\"[^\"]*\"|'[^']*')+/g) : null; if (_no) for (var _j = 0; _j < _no.length; _j++) _a.push(_no[_j].replace(/^[\"']|[\"']$/g, \"\")); var _c = ");
+  buf_cstr(buf, "((() => { if (typeof process!==\"object\"||!process) return false; var _a = Array.isArray(process.execArgv) ? process.execArgv.slice() : []; var _no = process.env && typeof process.env.NODE_OPTIONS === \"string\" ? process.env.NODE_OPTIONS.match(/(?:[^\\s\"']+|\"[^\"]*\"|'[^']*')+/g) : null; if (_no) for (var _j = 0; _j < _no.length; _j++) _a.push(_no[_j].replace(/[\"']/g, \"\")); var _c = ");
   bnd_json_append_escaped(buf, (const uint8_t *)atom, alen);
   buf_cstr(buf, "; for (var _i = 0; _i < _a.length; _i++) { var _x = _a[_i]; if (_x === \"--conditions=\" + _c || _x === \"-C=\" + _c || ((_x === \"--conditions\" || _x === \"-C\") && _a[_i + 1] === _c)) return true; } return false; })())");
 }
@@ -4796,7 +4837,9 @@ static void emit_runtime_cond_atom(tmt_min_buf_t *buf, const char *atom, size_t 
   if (alen == 4U && memcmp(atom, "node", 4U) == 0) {
     buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node))");
   } else if (alen == 11U && memcmp(atom, "node-addons", 11U) == 0) {
-    buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-addons\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-addons[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))");
+    buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-addons\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-addons[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))||");
+    emit_runtime_cond_flag_check(buf, atom, alen);
+    buf_cstr(buf, ")");
   } else if (alen == 11U && memcmp(atom, "module-sync", 11U) == 0) {
     buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&(() => { var _v = String(process.versions.node).split(\".\").map(Number); return (_v[0] > 22 || (_v[0] === 22 && _v[1] >= 12) || (_v[0] === 20 && _v[1] >= 19)); })()&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-experimental-require-module\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-experimental-require-module[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))||");
     emit_runtime_cond_flag_check(buf, atom, alen);
@@ -6232,11 +6275,16 @@ static void emit_ext_star_ns_bindings(tmt_min_buf_t *buf, const bnd_mod_t *em, u
 /* Pick each name imported through several external `export *` of module `em` from the namespace that provides
  * it (only known at runtime). Emitted with the last of those statements (the one starting at `stmt_start`), once
  * every namespace is bound. */
-static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, uint32_t mid, uint32_t stmt_start) {
-  (void)mid; /* the names take `em->runtime_name_id` */
+static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, bnd_graph_t *g, const bnd_mod_t *em, uint32_t mid, uint32_t stmt_start) {
   uint32_t last = UINT32_MAX;
   for (uint32_t r = 0; r < em->req_count; r++) if (em->reqs[r].ext_star_ns) last = r;
   if (last == UINT32_MAX || em->reqs[last].start != stmt_start) return;
+  tmt_min_buf_t same_keys;
+  tmt_min_buf_init(&same_keys);
+  if (g && g->ext_cache) {
+    emit_ext_star_same_keys(&same_keys, g, mid, g->ext_cache);
+    if (same_keys.oom) buf->oom = true;
+  }
   for (uint32_t d = 0; d < em->decl_count; d++) {
     const bnd_decl_t *dc = &em->decls[d];
     if (!dc->ext_multi_star || !dc->canonical_name) continue;
@@ -6249,8 +6297,8 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
      * Store the providing namespace object so every consumer reads `f[n]` live rather than a stale snapshot. */
     buf_cstr(buf, "const ");
     buf_cstr(buf, dc->canonical_name);
-    buf_cstr(buf, " = ((x, n) => { var f, c = 0; for (var s of x) if (s && (typeof s === \"object\" || typeof s === \"function\") && n in s) { if (!c++) f = s; "
-                  "else if (f !== s) throw new SyntaxError(\"The requested module contains conflicting star exports for name '\" + n + \"'\"); } "
+    buf_cstr(buf, " = ((x, n, k) => { var f, c = 0, si = -1, sk = k && k[n]; for (var i = 0; i < x.length; i++) { var s = x[i]; if (s && (typeof s === \"object\" || typeof s === \"function\") && n in s) { if (!c++) { f = s; si = i; } "
+                  "else if (f !== s && !(sk && sk.includes(si) && sk.includes(i))) throw new SyntaxError(\"The requested module contains conflicting star exports for name '\" + n + \"'\"); } } "
                   "if (!c) throw new SyntaxError(\"The requested module does not provide an export named '\" + n + \"'\"); "
                   "return f; })([");
     bool first = true;
@@ -6262,8 +6310,14 @@ static void emit_ext_multi_star_decls(tmt_min_buf_t *buf, const bnd_mod_t *em, u
     }
     buf_cstr(buf, "], ");
     bnd_json_append_escaped(buf, (const uint8_t *)ename, strlen(ename));
+    if (same_keys.len > 0U) {
+      buf_cstr(buf, ", {");
+      tmt_min_buf_append(buf, same_keys.data, same_keys.len);
+      buf_cstr(buf, "}");
+    }
     buf_cstr(buf, ");\n");
   }
+  tmt_min_buf_free(&same_keys);
 }
 
 /* Globals and helpers that generated code reads by name at the top level: no top-level binding of the bundle may
@@ -6586,7 +6640,7 @@ static void emit_external_reexport_cjs(tmt_min_buf_t *buf, const bnd_mod_t *em, 
       bnd_json_append_escaped(buf, (const uint8_t *)ip, strlen(ip));
       first_prop = false;
     }
-    buf_cstr(buf, "], 1);\n");
+    buf_cstr(buf, "]);\n");
     return;
   }
   buf_cstr(buf, req_fn);
@@ -7230,9 +7284,10 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
   uint32_t tmpl_sp = 0U;
   uint8_t brk_kind[128]; /* 0 = normal/expr, 1 = control-header paren, 2 = statement/arrow block, 3 = fn-decl param paren */
   uint8_t prev_sig = js[q];
-  uint8_t decl_state = 0U; /* 0 = none, 1 = async at stmt start, 2 = fn decl waiting for '(', 3 = class decl waiting for '{' */
-  uint32_t decl_dep = 0U;
-  uint32_t cls_heritage_nest = 0U;
+  uint8_t decl_at[128]; /* per-depth: 0 = none, 1 = async at stmt start, 2 = fn decl waiting for '(', 3 = class decl waiting for '{' */
+  uint16_t cls_hnest[128];
+  memset(decl_at, 0, sizeof(decl_at));
+  memset(cls_hnest, 0, sizeof(cls_hnest));
   bool seen_nl_since_tok = false;
   bool stmt_start_id = false;
   while (s < js_len) {
@@ -7258,7 +7313,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       if (s < js_len) s++;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      if (decl_state == 1U) decl_state = 0U;
+      if (dep < 128U && decl_at[dep] == 1U) decl_at[dep] = 0U;
       prev_sig = '"';
       continue;
     }
@@ -7271,6 +7326,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
           if (tmpl_sp >= 64U || dep >= 128U) return true;
           tmpl_stack[tmpl_sp++] = dep;
           brk_kind[dep++] = 0U;
+          if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
           seen_nl_since_tok = false;
           stmt_start_id = false;
           prev_sig = '{';
@@ -7281,7 +7337,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       if (s < js_len) s++;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      if (decl_state == 1U) decl_state = 0U;
+      if (dep < 128U && decl_at[dep] == 1U) decl_at[dep] = 0U;
       prev_sig = '`';
       continue;
     }
@@ -7298,7 +7354,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       }
       continue;
     }
-    if (sc == '/' && (prev_sig == '=' || prev_sig == ',' || prev_sig == '(' || prev_sig == '[' ||
+    if (sc == '/' && (prev_sig == '=' || prev_sig == 'K' || prev_sig == ',' || prev_sig == '(' || prev_sig == '[' ||
                       prev_sig == '{' || prev_sig == ':' || prev_sig == '?' || prev_sig == '!' ||
                       prev_sig == '+' || prev_sig == '-' || prev_sig == '*' || prev_sig == '/' ||
                       prev_sig == '%' || prev_sig == '&' || prev_sig == '|' || prev_sig == '^' ||
@@ -7317,7 +7373,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       while (s < js_len && ((js[s] >= 'a' && js[s] <= 'z') || (js[s] >= 'A' && js[s] <= 'Z'))) s++;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      if (decl_state == 1U) decl_state = 0U;
+      if (dep < 128U && decl_at[dep] == 1U) decl_at[dep] = 0U;
       prev_sig = 'R';
       continue;
     }
@@ -7326,7 +7382,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
                             (js[s] >= 'A' && js[s] <= 'Z') || js[s] == '_' || js[s] == '.')) s++;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      if (decl_state == 1U) decl_state = 0U;
+      if (dep < 128U && decl_at[dep] == 1U) decl_at[dep] = 0U;
       prev_sig = 'I';
       continue;
     }
@@ -7367,7 +7423,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
                            (prev_sig == '{' || prev_sig == ';' || prev_sig == 'B' || prev_sig == 'S' ||
                             prev_sig == 'W' || prev_sig == 'L' ||
                             (seen_nl_since_tok && (prev_sig == 'I' || prev_sig == '"' || prev_sig == '`' ||
-                                                   prev_sig == 'R' || prev_sig == ')' || prev_sig == ']')));
+                                                   prev_sig == 'R' || prev_sig == 'K' || prev_sig == ')' || prev_sig == ']')));
       bool kw_ctrl = non_prop && (
         (id_len == 2U && memcmp(js + id_s, "if", 2U) == 0) ||
         (id_len == 3U && memcmp(js + id_s, "for", 3U) == 0) ||
@@ -7381,41 +7437,44 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
         (id_len == 4U && memcmp(js + id_s, "else", 4U) == 0) ||
         (id_len == 7U && memcmp(js + id_s, "finally", 7U) == 0));
       bool kw_debugger = non_prop && id_len == 8U && memcmp(js + id_s, "debugger", 8U) == 0;
-      bool kw_regex = non_prop && !kw_ctrl && !kw_stmt && !kw_debugger && (
+      bool kw_asi_ret = non_prop && !kw_ctrl && !kw_stmt && !kw_debugger && (
+        (id_len == 5U && (memcmp(js + id_s, "yield", 5U) == 0 || memcmp(js + id_s, "break", 5U) == 0)) ||
+        (id_len == 6U && memcmp(js + id_s, "return", 6U) == 0) ||
+        (id_len == 8U && memcmp(js + id_s, "continue", 8U) == 0));
+      bool kw_regex = non_prop && !kw_ctrl && !kw_stmt && !kw_debugger && !kw_asi_ret && (
         (id_len == 2U && memcmp(js + id_s, "in", 2U) == 0) ||
         (id_len == 3U && memcmp(js + id_s, "new", 3U) == 0) ||
         (id_len == 4U && (memcmp(js + id_s, "case", 4U) == 0 || memcmp(js + id_s, "void", 4U) == 0)) ||
-        (id_len == 5U && (memcmp(js + id_s, "throw", 5U) == 0 || memcmp(js + id_s, "yield", 5U) == 0 || memcmp(js + id_s, "await", 5U) == 0)) ||
-        (id_len == 6U && (memcmp(js + id_s, "return", 6U) == 0 || memcmp(js + id_s, "typeof", 6U) == 0 || memcmp(js + id_s, "delete", 6U) == 0)) ||
+        (id_len == 5U && (memcmp(js + id_s, "throw", 5U) == 0 || memcmp(js + id_s, "await", 5U) == 0)) ||
+        (id_len == 6U && (memcmp(js + id_s, "typeof", 6U) == 0 || memcmp(js + id_s, "delete", 6U) == 0)) ||
         (id_len == 10U && memcmp(js + id_s, "instanceof", 10U) == 0));
       bool is_fn_kw = non_prop && id_len == 8U && memcmp(js + id_s, "function", 8U) == 0;
       bool is_cls_kw = non_prop && id_len == 5U && memcmp(js + id_s, "class", 5U) == 0;
       bool is_async_kw = non_prop && id_len == 5U && memcmp(js + id_s, "async", 5U) == 0;
-      if (is_fn_kw && (at_stmt_start || (decl_state == 1U && decl_dep == dep && !seen_nl_since_tok))) {
-        decl_state = 2U;
-        decl_dep = dep;
-      } else if (is_cls_kw && at_stmt_start) {
-        decl_state = 3U;
-        decl_dep = dep;
-        cls_heritage_nest = 0U;
-      } else if (is_cls_kw && decl_state == 3U && decl_dep == dep) {
-        cls_heritage_nest++;
-      } else if (is_async_kw && at_stmt_start) {
-        decl_state = 1U;
-        decl_dep = dep;
-      } else if (decl_state == 1U) {
-        decl_state = 0U;
+      if (dep < 128U) {
+        if (is_fn_kw && (at_stmt_start || (decl_at[dep] == 1U && !seen_nl_since_tok))) {
+          decl_at[dep] = 2U;
+        } else if (is_cls_kw && at_stmt_start) {
+          decl_at[dep] = 3U;
+          cls_hnest[dep] = 0U;
+        } else if (is_cls_kw && decl_at[dep] == 3U) {
+          cls_hnest[dep]++;
+        } else if (is_async_kw && at_stmt_start) {
+          decl_at[dep] = 1U;
+        } else if (decl_at[dep] == 1U) {
+          decl_at[dep] = 0U;
+        }
       }
       stmt_start_id = at_stmt_start && !kw_ctrl && !kw_stmt && !kw_debugger && !is_fn_kw && !is_cls_kw;
       seen_nl_since_tok = false;
-      prev_sig = kw_debugger ? ';' : (kw_ctrl ? 'C' : (kw_stmt ? 'S' : (kw_regex ? '=' : 'I')));
+      prev_sig = kw_debugger ? ';' : (kw_ctrl ? 'C' : (kw_stmt ? 'S' : (kw_asi_ret ? 'K' : (kw_regex ? '=' : 'I'))));
       continue;
     }
     if ((sc == '+' || sc == '-') && s + 1U < js_len && js[s + 1U] == sc) {
       s += 2U;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      if (decl_state == 1U) decl_state = 0U;
+      if (dep < 128U && decl_at[dep] == 1U) decl_at[dep] = 0U;
       prev_sig = 'I';
       continue;
     }
@@ -7423,7 +7482,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       s++;
       seen_nl_since_tok = false;
       stmt_start_id = false;
-      decl_state = 0U;
+      if (dep < 128U) decl_at[dep] = 0U;
       prev_sig = 'L';
       continue;
     }
@@ -7433,30 +7492,33 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
       if (dep >= 128U) return true;
       uint8_t pk = 0U;
       if (prev_sig == 'C') pk = 1U;
-      else if (decl_state == 2U && decl_dep == dep) { pk = 3U; decl_state = 0U; }
-      else if (decl_state == 1U) decl_state = 0U;
+      else if (decl_at[dep] == 2U) { pk = 3U; decl_at[dep] = 0U; }
+      else if (decl_at[dep] == 1U) decl_at[dep] = 0U;
       brk_kind[dep++] = pk;
+      if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == '{') {
       if (dep >= 128U) return true;
       bool is_cls_decl_body = false;
-      if (decl_state == 3U && decl_dep == dep) {
-        if (cls_heritage_nest > 0U) {
-          cls_heritage_nest--;
+      if (decl_at[dep] == 3U) {
+        if (cls_hnest[dep] > 0U) {
+          cls_hnest[dep]--;
         } else {
           is_cls_decl_body = true;
-          decl_state = 0U;
+          decl_at[dep] = 0U;
         }
-      } else if (decl_state == 1U || (decl_state == 2U && decl_dep == dep)) {
-        decl_state = 0U;
+      } else if (decl_at[dep] == 1U || decl_at[dep] == 2U) {
+        decl_at[dep] = 0U;
       }
       bool is_stmt_blk = is_cls_decl_body || (prev_sig == '{' || prev_sig == ';' || prev_sig == 'A' ||
                           prev_sig == 'W' || prev_sig == 'B' || prev_sig == 'S' || prev_sig == 'C' ||
                           prev_sig == 'L' || prev_sig == 'F');
       brk_kind[dep++] = is_stmt_blk ? 2U : 0U;
+      if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == '[') {
       if (dep >= 128U) return true;
-      if (decl_state == 1U) decl_state = 0U;
+      if (decl_at[dep] == 1U) decl_at[dep] = 0U;
       brk_kind[dep++] = 0U;
+      if (dep < 128U) { decl_at[dep] = 0U; cls_hnest[dep] = 0U; }
     } else if (sc == ']' || sc == '}') {
       if (dep == 0U) {
         if (tmpl_rel > 0U && closed_outward + 1U == tmpl_rel) return false;
@@ -7496,7 +7558,7 @@ static bool bnd_is_destructuring_target_from(const uint8_t *js, uint32_t js_len,
         continue;
       }
     } else if (dep == 0U && (sc == ';' || sc == ')')) break;
-    if (decl_state == 1U || (decl_state == 2U && decl_dep == dep && sc != '*')) decl_state = 0U;
+    if (dep < 128U && (decl_at[dep] == 1U || (decl_at[dep] == 2U && sc != '*'))) decl_at[dep] = 0U;
     prev_sig = sc;
     s++;
   next_destr_char:;
@@ -7911,12 +7973,21 @@ static void emit_esm_cjs_req_bindings(tmt_min_buf_t *dst, const bnd_graph_t *g, 
       int ll = snprintf(line, sizeof(line), "__require_m%u(4);\n", g->mods[rq->target_mod].runtime_name_id);
       if (ll > 0 && (size_t)ll < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)ll);
     }
-    if (emit_cjs_ns) {
+    if (emit_cjs_ns || splitting) {
+      bool materialized_ns = false;
       for (uint32_t ii = 0; ii < m->import_count; ii++) {
         const bnd_import_binding_t *ib = &m->imports[ii];
-        if (ib->req_idx != r || !ib->is_namespace || ib->ns_direct_only || ib->ns_hoisted) continue;
+        if (ib->req_idx != r || !ib->is_namespace || ib->ns_direct_only) continue;
         if (ib->origin_mod >= 0 && ib->origin_mod != rq->target_mod) continue;
         if (!bnd_ns_import_read(m, imp_live, ii)) continue;
+        if (ib->ns_hoisted || !emit_cjs_ns) {
+          if (!materialized_ns) {
+            materialized_ns = true;
+            int nl = snprintf(line, sizeof(line), "void %s[Symbol.toStringTag];\n", ib->ns_local_name);
+            if (nl > 0 && (size_t)nl < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)nl);
+          }
+          continue;
+        }
         int nl = snprintf(line, sizeof(line), "%s%s = __get_ns_m%u();\n", bkw, ib->ns_local_name, g->mods[rq->target_mod].runtime_name_id);
         if (nl > 0 && (size_t)nl < sizeof(line)) tmt_min_buf_append(dst, (const uint8_t *)line, (size_t)nl);
       }
@@ -8861,7 +8932,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
       }
       if (st->is_external_import && !is_lazy_mod && g->opts->format == TMT_BND_FMT_ESM) {
-        emit_ext_multi_star_decls(&m->emitted, m, mid, st->start);
+        emit_ext_multi_star_decls(&m->emitted, ectx->g, m, mid, st->start);
       }
       continue;
     }
@@ -9605,7 +9676,24 @@ static const char *ESM_NS_HELPER =
   "  var n = __esmNS(g);\n"
   "  if (c) c.set(m, n);\n"
   "  return n;\n"
-  "};\n";
+  "};\n"
+  "Object.defineProperty(__esmNS, 'l', { __proto__: null, value: (get) => {\n"
+  "  var r, t = Object.create(null);\n"
+  "  Object.defineProperty(t, Symbol.toStringTag, { __proto__: null, value: 'Module' });\n"
+  "  var res = () => { if (r) return r; var m = get(); if (m == null) return 0; r = __esmNS.x(m); if (Object.isExtensible(t)) { for (var k of Reflect.ownKeys(r)) if (k !== Symbol.toStringTag) Object.defineProperty(t, k, { __proto__: null, value: void 0, writable: true, enumerable: true, configurable: false }); Object.preventExtensions(t); } return r; };\n"
+  "  return new Proxy(t, {\n"
+  "    __proto__: null,\n"
+  "    get(o, p) { var x = res(); if (!x) return p === Symbol.toStringTag ? 'Module' : void 0; return Reflect.get(x, p, x); },\n"
+  "    getOwnPropertyDescriptor(o, p) { var x = res(); return x ? Reflect.getOwnPropertyDescriptor(x, p) : Reflect.getOwnPropertyDescriptor(o, p); },\n"
+  "    has(o, p) { var x = res(); return x ? (p in x) : (p in o); },\n"
+  "    ownKeys(o) { var x = res(); return x ? Reflect.ownKeys(x) : Reflect.ownKeys(o); },\n"
+  "    isExtensible(o) { res(); return Reflect.isExtensible(o); },\n"
+  "    set() { return false; },\n"
+  "    defineProperty(o, p, d) { var x = res(); return x ? Reflect.defineProperty(x, p, d) : false; },\n"
+  "    deleteProperty(o, p) { var x = res(); return x ? Reflect.deleteProperty(x, p) : !(p in o); },\n"
+  "    setPrototypeOf(_, v) { return v === null; }\n"
+  "  });\n"
+  "} });\n";
 
 /* True when the module is certainly an ES module: it has module syntax, a module file extension, or its
  * package says so. A file without any of these that is not CommonJS either is merely treated as one. */
@@ -13120,7 +13208,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
       buf_cstr(&buf, "var ");
       buf_cstr(&buf, ext_snap_name);
       buf_cstr(&buf,
-               " = (() => { var _wm = typeof WeakMap === \"function\" ? new WeakMap() : 0; return (m, ks, lz) => { if (m == null || (typeof m !== \"object\" && typeof m !== \"function\")) return m;"
+               " = (() => { var _wm = typeof WeakMap === \"function\" ? new WeakMap() : 0; return (m, ks) => { if (m == null || (typeof m !== \"object\" && typeof m !== \"function\")) return m;"
                " var _g = typeof Reflect === \"object\" && Reflect && typeof Reflect.getOwnPropertyDescriptor === \"function\" ? Reflect.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor,"
                " _h = Object.prototype.hasOwnProperty, isM = 0, _u = 0;"
                " try { _u = typeof process === \"object\" && process && typeof process.getBuiltinModule === \"function\" ? process.getBuiltinModule(\"node:util\") : 0; } catch (_) { _u = 0; }"
@@ -13131,14 +13219,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
                " var o = { __proto__: null }, dSet = 0, dVal;"
                " Object.defineProperty(o, Symbol.toStringTag, { __proto__: null, value: \"Module\" });"
                " Object.defineProperty(o, \"default\", { __proto__: null, enumerable: true, get: () => dSet ? dVal : (dVal = (m.__esModule ? m.default : m), dSet = 1, dVal) });"
-               " for (var i = 0; i < ks.length; i++) { var k = ks[i];"
-               " if (lz) { var d, dg = 1; try { d = _g(m, k); } catch (_) { dg = 0; }"
-               " if (dg && d && _h.call(d, \"value\")) { var v = _c && _h.call(_c, k) ? _c[k] : ((v = d.value), (_c && (_c[k] = v)), v); Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
-               " else if (dg && !d) { if (_c && !_h.call(_c, k)) _c[k] = void 0; Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: _c && _h.call(_c, k) ? _c[k] : void 0 }); }"
-               " else Object.defineProperty(o, k, { __proto__: null, enumerable: true, get: ((kk) => () => { if (_c && _h.call(_c, kk)) return _c[kk]; var vv = m[kk]; if (_c) _c[kk] = vv; return vv; })(k) }); }"
-               " else { var v, ok = 1; if (_c && _h.call(_c, k)) v = _c[k]; else { try { v = m[k]; if (_c) _c[k] = v; } catch (_) { ok = 0; } }"
-               " if (ok) Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v });"
-               " else Object.defineProperty(o, k, { __proto__: null, enumerable: true, get: ((kk) => () => m[kk])(k) }); } }"
+               " for (var i = 0; i < ks.length; i++) { var k = ks[i], v;"
+               " if (_c && _h.call(_c, k)) v = _c[k]; else { try { v = m[k]; } catch (_) { v = void 0; } if (_c) _c[k] = v; }"
+               " Object.defineProperty(o, k, { __proto__: null, enumerable: true, value: v }); }"
                " return o; }; })();\n");
     }
     if (!need_esm_ns_helper && opts->format == TMT_BND_FMT_CJS) {
@@ -13227,7 +13310,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
             for (uint32_t s = 0; s < em->stmt_count; s++) {
               const bnd_stmt_t *st = &em->stmts[s];
               if (st->is_live && st->kind == BND_STMT_REEXPORT && st->is_external_import) {
-                emit_ext_multi_star_decls(&buf, em, lm, st->start);
+                emit_ext_multi_star_decls(&buf, &g, em, lm, st->start);
                 SM_SYNC_LINES(-1, 0);
               }
             }
@@ -13792,10 +13875,34 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         for (uint32_t ri = 0; ri < hm->req_count; ri++) {
           const bnd_req_t *hrq = &hm->reqs[ri];
           if (!hrq->is_external || hrq->ext_is_esm || hrq->kind != BND_REQ_IMPORT || !hrq->ext_reexp_holder) continue;
-          if (!cjs_ext_import_needs_snap(hm, hmid, ri, chunk_entry_pre)) continue;
+          bool needs_snap = cjs_ext_import_needs_snap(hm, hmid, ri, chunk_entry_pre);
+          bool has_prior_local = false;
+          for (uint32_t pr = 0; pr < ri; pr++) {
+            if (!hm->reqs[pr].is_external) { has_prior_local = true; break; }
+          }
+          bool has_ns = false;
+          if (has_prior_local) {
+            for (uint32_t ii = 0; ii < hm->import_count; ii++) {
+              const bnd_import_binding_t *ib = &hm->imports[ii];
+              if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;
+              if (cjs_ext_imp_binding_used(hm, hmid, ri, ii, chunk_entry_pre)) { has_ns = true; break; }
+            }
+          }
+          if (!needs_snap && !has_ns) continue;
           buf_cstr(&buf, "var ");
           buf_cstr(&buf, hrq->ext_reexp_holder);
-          buf_cstr(&buf, " = Object.create(null);\n");
+          buf_cstr(&buf, has_ns ? " = null;\n" : " = Object.create(null);\n");
+          for (uint32_t ii = 0; has_ns && ii < hm->import_count; ii++) {
+            const bnd_import_binding_t *ib = &hm->imports[ii];
+            if (ib->req_idx != ri || !ib->local_name || !ib->is_namespace) continue;
+            if (!cjs_ext_imp_binding_used(hm, hmid, ri, ii, chunk_entry_pre)) continue;
+            const char *bname = ib->cjs_imp_name ? ib->cjs_imp_name : ib->local_name;
+            buf_cstr(&buf, "const ");
+            buf_cstr(&buf, bname);
+            bnd_rt(&buf, &g.hn, " = __esmNS.l(() => ");
+            buf_cstr(&buf, hrq->ext_reexp_holder);
+            buf_cstr(&buf, ");\n");
+          }
           emitted_ext_cjs_pre = true;
         }
       }
@@ -13888,7 +13995,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
           emit_cjs_ext_import_stmt(&buf, (bnd_mod_t *)em, emid, er, cjs_req_name, ext_snap_name, cp->entry_mod >= 0 ? &g.mods[cp->entry_mod] : NULL);
         } else {
           emit_external_reexport_cjs(&buf, em, emid, er, cjs_req_name, ext_snap_name);
-          emit_ext_multi_star_decls(&buf, em, emid, em->reqs[er].start);
+          emit_ext_multi_star_decls(&buf, &g, em, emid, em->reqs[er].start);
         }
         uint32_t sm_before = sm_line_count;
         SM_SYNC_LINES(src_ci, sl_tmp);

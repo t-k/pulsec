@@ -446,6 +446,12 @@ test('Follow-up 9-category fixes (#7, #8): for-await, labeled for body, same-lin
     // R3/R4 review fixes: `typeof dep` and value-position call `dep()` resolve in value space even for `import type { dep }`
     ['import { dep } from "./dep.ts";\nexport function run() { const dep = 1; const x: typeof dep = 1; return [dep, x]; }\n', false],
     ['import type { dep } from "./dep.ts";\nexport function run() { const dep = () => 1; return dep(); }\n', false],
+    // F8 follow-up: hoisted function/var after value-position call of `import type`, plus local type/interface/type-param shadowing
+    ['import type { dep } from "./dep.ts";\nexport async function run() { return dep(); function dep() { return 7; } }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport function run() { type dep = number; const a: dep = 1; return a; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport function run() { interface dep { x: number } const a: dep = { x: 1 }; return a; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport function run<dep>(x: dep) { return x; }\n', false],
+    ['import type { dep } from "./dep.ts";\nexport type Box<dep> = { v: dep };\n', false],
   ]) {
     const fname = (src.includes('import type') || src.includes('./dep.ts')) ? 'followup-7-8.ts' : 'followup-7-8.mjs';
     const usage = analyzeModuleSymbolUsage(fname, src, analyzeModule(src, { file: fname }));

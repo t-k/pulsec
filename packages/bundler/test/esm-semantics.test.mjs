@@ -4379,7 +4379,7 @@ test('ESM semantics regressions (fdfb50c follow-up): live bindings and same-valu
           "export function asiCheck(__esmV = () => () => 99) { inc()\nwho(); inc()\nns.val; inc()\ndef; const inst = new tag`x`; return [hits, who() === undefined, who?.() === undefined, inst.self === undefined, typeof __esmV]; }\n" +
           "export function shadowed(__ext_reexp_m1_0 = { val: 99 }, __ext_reexp_m0_0 = { val: 88 }) { return [val, ns.val, ns.who() === ns, ns.who \uFEFF () === ns, (ns.who // c\u2028()) === ns, __ext_reexp_m1_0.val + __ext_reexp_m0_0.val]; }\n",
       }, { format: 'cjs', splitting: false, minify, external: ['./gpack.cjs'] });
-      assert.equal(cjsEdge.beforeReads, 0, `CJS external re-export does not eagerly read getter (minify=${minify})`);
+      assert.equal(cjsEdge.beforeReads, 1, `CJS external re-export snapshots getter once on load (minify=${minify})`);
       assert.deepEqual(cjsEdge.asiCheck(), [3, true, true, true, 'function'], `CJS ASI boundary, __esmV shadow & detached/tagged call this (minify=${minify})`);
       assert.deepEqual(cjsEdge.shadowed(), [42, 42, true, true, true, 187], `CJS holder collision & ns.who() this (minify=${minify})`);
     }
