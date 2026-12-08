@@ -12,8 +12,15 @@ const require = createRequire(import.meta.url);
 const ts = require('typescript');
 
 function runVerifyPal(env) {
-  // GitHub's Windows runner exposes Git Bash under this alias, separate from WSL.
-  const shell = process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true' ? 'gitbash.exe' : 'sh';
+  let shell = 'sh';
+  if (process.platform === 'win32') {
+    // Resolve Git for Windows' own Bash, even when only git.exe is on PATH.
+    const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+    assert.ifError(git.error);
+    assert.equal(git.status, 0, git.stderr);
+    shell = path.resolve(git.stdout.trim(), '..', '..', '..', 'bin', 'bash.exe');
+    env = Object.fromEntries(Object.entries(env).map(([key, value]) => [key, value.replaceAll('\\', '/')]));
+  }
   const proc = spawnSync(shell, ['scripts/verify-pal.sh', '--no-cache'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: { ...process.env, ...env },
