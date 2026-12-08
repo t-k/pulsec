@@ -114,7 +114,15 @@ function wrapIfTopLevelComma(expr) {
 
 function lowerJsxToAutomatic(source) {
   if (!source.includes('<') || source.includes('\u2028') || source.includes('\u2029')) return null;
-  if (/\b(?:_jsx|_jsxs|_Fragment)\b/.test(source)) return null;
+  const helperName = /\b(?:_jsx|_jsxs|_Fragment)\b/;
+  if (helperName.test(source)) return null;
+  if (source.includes('\\u')) {
+    const decoded = source.replace(/\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))/g, (escape, braced, four) => {
+      const cp = parseInt(braced ?? four, 16);
+      return cp < 128 ? String.fromCharCode(cp) : escape;
+    });
+    if (helperName.test(decoded)) return null;
+  }
 
   const n = source.length;
   let usedJsx = false;

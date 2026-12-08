@@ -425,3 +425,34 @@ test('Sol R4 #1, #2 & P3: HMR handles ternary object branches + division, arrow-
   assert.equal(mod.forOfChars, 'import.meta.url');
   assert.equal(mod.caseDirect, true);
 });
+
+test('public HMR patches preserve regex literals after contextual and computed for-of bindings', async (t) => {
+  const initial = 'export const value = "";\nif (import.meta.hot) import.meta.hot.accept();';
+  for (const binding of ['const of', '/* declaration */ let of', 'var of', 'of', 'last["x" in {}]']) {
+    await t.test(binding, () => {
+      const b = createBundler({ entry: 'entry.js', files: { 'entry.js': initial } });
+      const rt = createHmrRuntime(0);
+      rt.register('entry.js', (exports, _req, hot) => {
+        exports.value = '';
+        hot.accept();
+      });
+      rt.require('entry.js');
+      const computed = binding.startsWith('last');
+      const next = [
+        'let value = "";',
+        ...(binding === 'of' ? ['let of;'] : []),
+        ...(computed ? ['const last = {};'] : []),
+        'for (' + binding + ' of /import.meta.hot/.source) { ' + (computed ? '' : 'value += of; ') + '}',
+        ...(computed ? ['value = last.false;'] : []),
+        'export { value };',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n');
+      const patch = b.update(['entry.js'], { files: { 'entry.js': next } });
+      assert.equal(patch.type, 'update', JSON.stringify(patch));
+      const applied = rt.applyPatch(patch);
+      assert.equal(applied.applied, true, JSON.stringify(applied));
+      assert.equal(applied.action, 'updated');
+      assert.equal(rt.require('entry.js').value, computed ? 't' : 'import.meta.hot');
+    });
+  }
+});

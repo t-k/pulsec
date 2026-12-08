@@ -2481,3 +2481,39 @@ test('Sol R3 #1: re-exporting mixed anonymous+named default function overloads u
     );
   }
 });
+
+const DEFAULT_TRIVIA_ROWS = [
+  ['core', 'function', 'LF'],
+  ['core', 'function', 'CR'],
+  ['package', 'class', 'PS'],
+  ['core', 'class', 'LS'],
+  ['package', 'function', 'LS'],
+  ['package', 'class', 'LF'],
+  ['package', 'class', 'CRLF'],
+  ['core', 'function', 'PS'],
+  ['core', 'function', 'CRLF'],
+  ['package', 'class', 'CR'],
+];
+
+test('PICT: anonymous default declarations after line comments bundle with valid names', async (t) => {
+  const pkgDts = require('../packages/dts/src/index.cjs');
+  const lines = { LF: '\n', CRLF: '\r\n', CR: '\r', LS: '\u2028', PS: '\u2029' };
+  for (const [api, kind, lineEnd] of DEFAULT_TRIVIA_ROWS) {
+    await t.test([api, kind, lineEnd].join(' '), () => {
+      const bundle = api === 'core' ? bundleDeclarationsSync : pkgDts.bundleDeclarationsSync;
+      const isFunction = kind === 'function';
+      const signature = isFunction ? '(x: number): number;' : '{ value: number; }';
+      const out = bundle({
+        entry: 'entry.d.ts',
+        files: {
+          'entry.d.ts': 'export { default as A } from "./a";',
+          'a.d.ts': `export default ${kind} // comment${lines[lineEnd]}${signature}`,
+        },
+      });
+      assert.deepEqual(out.diagnostics, []);
+      const use = isFunction ? 'export const n: number = A(1);' : 'export const n: number = new A().value;';
+      const diagnostics = typecheckSingleDts(out.code, { 'use.ts': `import { A } from "./bundle"; ${use}` });
+      assert.deepEqual(diagnostics.map(d => d.code), [], out.code);
+    });
+  }
+});

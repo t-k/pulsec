@@ -549,11 +549,101 @@ test('Sol R4 #3 & P3: @pulsec/vite detects class after object-literal division o
     new Function('exports', 'module', out.code)(mod.exports, mod);
     assert.equal(mod.exports.result, 4);
 
+    const nonNullUpdate = [
+      'function Base(this: any) { this.value = 2; }',
+      'let n: number | undefined = 8;',
+      'export const result = n!++ / new (class extends (Base as any) { value!: number; })().value;',
+    ].join('\n');
+    assert.equal(plugin.transform(nonNullUpdate, path.join(tmp, 'non-null-update.ts')), null);
+    const updateOut = plugin.transform(nonNullUpdate, path.join(tmp, 'non-null-update.cts'));
+    new Function('exports', 'module', updateOut.code)(mod.exports, mod);
+    assert.equal(mod.exports.result, 4);
+
     const stripPlugin = pulsec({ mode: 'strip' });
     stripPlugin.config({ root: tmp });
     const stripOut = stripPlugin.transform('export const x = { class() { return 1; } };\n', path.join(tmp, 'method-class.cts'));
     assert.ok(stripOut && typeof stripOut.code === 'string');
     assert.match(stripOut.code, /class\(\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+const CLASS_SCANNER_ROWS = [
+  ['ts', false, 'postfix', 'inc', 'none'],
+  ['cts', false, 'postfix', 'dec', 'none'],
+  ['cts', false, 'before_class', 'none', 'LS'],
+  ['ts', false, 'before_class', 'none', 'PS'],
+  ['cts', false, 'after_class_key', 'none', 'LS'],
+  ['cts', false, 'after_class_key', 'none', 'PS'],
+  ['ts', true, 'after_class_key', 'none', 'LS'],
+  ['cts', true, 'before_class', 'none', 'CRLF'],
+  ['ts', true, 'before_class', 'none', 'PS'],
+  ['ts', false, 'after_class_key', 'none', 'CRLF'],
+  ['cts', false, 'after_class_key', 'none', 'LF'],
+  ['ts', true, 'after_class_key', 'none', 'CR'],
+  ['cts', false, 'before_class', 'none', 'CR'],
+  ['ts', true, 'postfix', 'dec', 'none'],
+  ['ts', true, 'before_class', 'none', 'LF'],
+  ['cts', true, 'postfix', 'inc', 'none'],
+];
+
+test('PICT: Vite class detection handles postfix division and all comment terminators', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-class-trivia-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'ESNext', useDefineForClassFields: false },
+    }));
+    const lineEnds = { LF: '\n', CRLF: '\r\n', CR: '\r', LS: '\u2028', PS: '\u2029' };
+    for (const [ext, sourceMap, placement, operator, lineEnd] of CLASS_SCANNER_ROWS) {
+      await t.test([ext, sourceMap, placement, operator, lineEnd].join(' '), () => {
+        const isMethod = placement === 'after_class_key';
+        const plugin = pulsec({ sourceMap, ...(isMethod ? { mode: 'strip' } : {}) });
+        plugin.config({ root: tmp });
+        const eol = lineEnds[lineEnd];
+        const classExpr = 'new (class extends (Base as any) { value!: number; })().value';
+        const base = 'function Base(this: any) { this.value = 2; }\n';
+        const src = isMethod
+          ? `export const x = { class // method${eol}() { return 1; } };`
+          : placement === 'postfix'
+            ? `${base}let n = 8;\nexport const result = n${operator === 'inc' ? '++' : '--'} / ${classExpr};`
+            : `${base}// before class${eol}export const result = 8 / ${classExpr};`;
+        const out = plugin.transform(src, path.join(tmp, `mod.${ext}`));
+        if (isMethod) {
+          assert.ok(out && typeof out.code === 'string');
+        } else if (ext === 'ts') {
+          assert.equal(out, null);
+        } else {
+          assert.ok(out && typeof out.code === 'string');
+          const mod = { exports: {} };
+          new Function('exports', 'module', out.code)(mod.exports, mod);
+          assert.equal(mod.exports.result, 4);
+        }
+      });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Vite keeps regex after a prefix update beginning on a new line in strip mode', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulsec-vite-prefix-update-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { target: 'ESNext', useDefineForClassFields: false },
+    }));
+    const plugin = pulsec({ mode: 'strip', sourceMap: false });
+    plugin.config({ root: tmp });
+    const sources = ['\n', ' // comment\u2028', ' /* comment\n*/ ']
+      .map(trivia => 'let n = 8; n' + trivia + '++ /class/.lastIndex;');
+    sources.push(
+      'export async function run() { for await (const x of []) ++/class/.lastIndex; }',
+      'export const n: number = 8; // class at end of file',
+    );
+    for (const source of sources) {
+      const out = plugin.transform(source, path.join(tmp, 'mod.cts'));
+      assert.ok(out && typeof out.code === 'string', source);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

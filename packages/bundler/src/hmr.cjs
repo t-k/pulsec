@@ -154,7 +154,8 @@ function rewriteImportMeta(text, file) {
   let pendingExprBody = false;
   let pendingExprBodyParenDepth = 0;
   let rootTernaryDepth = 0;
-  const parenStack = []; // { kw: 'if' | 'while' | 'for' | 'with' | '', hasSemi: boolean, braceDepth: number }
+  let bracketDepth = 0;
+  const parenStack = []; // { kw, forStart, inForLhs, braceDepth, bracketDepth }
   const braceStack = []; // { kind: 'template' | 'expr' | 'block', ternaryDepth: number }
 
   function scanTemplateChunk() {
@@ -288,7 +289,13 @@ function rewriteImportMeta(text, file) {
     // Parentheses: track control-header parens (`if (...)`, `while (...)`, `for (...)`, `with (...)`)
     if (ch === '(') {
       const ctrlKw = (lastKeyword === 'if' || lastKeyword === 'while' || lastKeyword === 'for' || lastKeyword === 'with') ? lastKeyword : '';
-      parenStack.push({ kw: ctrlKw, hasSemi: false, braceDepth: braceStack.length });
+      parenStack.push({
+        kw: ctrlKw,
+        forStart: ctrlKw === 'for' ? skipHmrTrivia(text, i + 1) : -1,
+        inForLhs: ctrlKw === 'for',
+        braceDepth: braceStack.length,
+        bracketDepth,
+      });
       if (pendingExprBody) pendingExprBodyParenDepth++;
       i++;
       allowRegex = true;
@@ -351,7 +358,12 @@ function rewriteImportMeta(text, file) {
         pendingExprBodyParenDepth = 0;
       }
       const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
-      const isForOf = !prevWasDot && word === 'of' && !!(topParen && topParen.kw === 'for' && !topParen.hasSemi) && !wasExprOp;
+      const inForLhs = !prevWasDot && topParen?.inForLhs &&
+        topParen.braceDepth === braceStack.length && topParen.bracketDepth === bracketDepth;
+      const isForDeclaration = inForLhs && start === topParen.forStart &&
+        (word === 'const' || word === 'let' || word === 'var');
+      const isForOf = inForLhs && word === 'of' && !wasExprOp;
+      if (isForOf || (inForLhs && word === 'in' && !wasExprOp)) topParen.inForLhs = false;
       allowRegex = !prevWasDot && (REGEX_PRECEDING_KEYWORDS.has(word) || isForOf);
       // Preserve `lastKeyword = 'for'` across `for await (...)`
       if (!prevWasDot && word === 'await' && lastKeyword === 'for') {
@@ -362,7 +374,7 @@ function rewriteImportMeta(text, file) {
         lastKeyword = '';
       }
       // Preserve `prevWasExprOp` across `async` in expression position (`= async function() {} / x`)
-      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForOf || (word === 'async' && wasExprOp));
+      prevWasExprOp = !prevWasDot && (EXPR_OP_KEYWORDS.has(word) || isForDeclaration || isForOf || (word === 'async' && wasExprOp));
       prevWasDot = false;
       continue;
     }
@@ -386,7 +398,9 @@ function rewriteImportMeta(text, file) {
       continue;
     }
     // Punctuation
+    if (ch === '[') bracketDepth++;
     if (ch === ']') {
+      bracketDepth--;
       allowRegex = false;
       prevWasDot = false;
       prevWasExprOp = false;
@@ -404,7 +418,7 @@ function rewriteImportMeta(text, file) {
     }
     if (ch === ';') {
       if (parenStack.length > 0 && braceStack.length === parenStack[parenStack.length - 1].braceDepth) {
-        parenStack[parenStack.length - 1].hasSemi = true;
+        parenStack[parenStack.length - 1].inForLhs = false;
       }
       allowRegex = true;
       prevWasDot = false;

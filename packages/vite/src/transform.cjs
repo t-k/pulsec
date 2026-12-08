@@ -112,6 +112,15 @@ function isIdentCode(cp, allowDigit) {
   return cp >= 0x80 && !isUnicodeWsCode(cp);
 }
 
+function isLineTerminatorCode(cp) {
+  return cp === 10 || cp === 13 || cp === 0x2028 || cp === 0x2029;
+}
+
+function skipLineComment(code, i) {
+  while (i < code.length && !isLineTerminatorCode(code.charCodeAt(i))) i++;
+  return i;
+}
+
 function hasClassKeywordOutsideTrivia(code) {
   if (!code.includes('class')) return false;
   const n = code.length;
@@ -119,6 +128,7 @@ function hasClassKeywordOutsideTrivia(code) {
   let allowRegex = true;
   let prevWasDot = false;
   let prevWasExprOp = false;
+  let lineBreak = false;
   let lastKw = '';
   const parenStack = [];
   const braceStack = []; // 'template' | 'expr' | 'block'
@@ -150,26 +160,33 @@ function hasClassKeywordOutsideTrivia(code) {
 
   while (i < n) {
     const ch = code.charCodeAt(i);
-    if (isUnicodeWsCode(ch)) { i++; continue; }
+    if (isUnicodeWsCode(ch)) {
+      lineBreak ||= isLineTerminatorCode(ch);
+      i++;
+      continue;
+    }
     if (ch === 47) { // '/'
       if (i + 1 < n && code.charCodeAt(i + 1) === 47) {
-        i += 2;
-        while (i < n && code.charCodeAt(i) !== 10 && code.charCodeAt(i) !== 13) i++;
+        i = skipLineComment(code, i + 2);
         continue;
       }
       if (i + 1 < n && code.charCodeAt(i + 1) === 42) {
         i += 2;
-        while (i + 1 < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+        while (i + 1 < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) {
+          lineBreak ||= isLineTerminatorCode(code.charCodeAt(i));
+          i++;
+        }
         i = Math.min(n, i + 2);
         continue;
       }
+      lineBreak = false;
       if (allowRegex) {
         i++;
         let inClass = false;
         while (i < n) {
           const rc = code.charCodeAt(i);
           if (rc === 92 && i + 1 < n) { i += 2; continue; }
-          if (rc === 10 || rc === 13) break;
+          if (isLineTerminatorCode(rc)) break;
           if (rc === 91) { inClass = true; i++; continue; }
           if (rc === 93) { inClass = false; i++; continue; }
           if (rc === 47 && !inClass) {
@@ -191,6 +208,8 @@ function hasClassKeywordOutsideTrivia(code) {
       lastKw = '';
       continue;
     }
+    const afterLineBreak = lineBreak;
+    lineBreak = false;
     if (ch === 39 || ch === 34) { // ' or "
       i++;
       while (i < n && code.charCodeAt(i) !== ch) { if (code.charCodeAt(i) === 92 && i + 1 < n) i += 2; else i++; }
@@ -258,7 +277,8 @@ function hasClassKeywordOutsideTrivia(code) {
           const lc = code.charCodeAt(look);
           if (isUnicodeWsCode(lc)) { look++; continue; }
           if (lc === 47 && look + 1 < n && code.charCodeAt(look + 1) === 47) {
-            look += 2; while (look < n && code.charCodeAt(look) !== 10 && code.charCodeAt(look) !== 13) look++; continue;
+            look = skipLineComment(code, look + 2);
+            continue;
           }
           if (lc === 47 && look + 1 < n && code.charCodeAt(look + 1) === 42) {
             look += 2; while (look + 1 < n && !(code.charCodeAt(look) === 42 && code.charCodeAt(look + 1) === 47)) look++; look = Math.min(n, look + 2); continue;
@@ -270,7 +290,11 @@ function hasClassKeywordOutsideTrivia(code) {
       }
       allowRegex = !prevWasDot && CLASS_SCAN_REGEX_KWS.has(word);
       prevWasExprOp = allowRegex && word !== 'do' && word !== 'else';
-      lastKw = !prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with') ? word : '';
+      if (!prevWasDot && word === 'await' && lastKw === 'for') {
+        lastKw = 'for';
+      } else {
+        lastKw = !prevWasDot && (word === 'if' || word === 'while' || word === 'for' || word === 'with') ? word : '';
+      }
       prevWasDot = false;
       continue;
     }
@@ -288,6 +312,18 @@ function hasClassKeywordOutsideTrivia(code) {
       prevWasDot = false;
       prevWasExprOp = false;
       lastKw = '';
+      i++;
+      continue;
+    }
+    if ((ch === 43 || ch === 45) && code.charCodeAt(i + 1) === ch) { // '++' or '--'
+      // An update after a line break cannot attach to the preceding operand.
+      allowRegex ||= afterLineBreak;
+      i += 2;
+      prevWasDot = false;
+      lastKw = '';
+      continue;
+    }
+    if (ch === 33 && !allowRegex && !afterLineBreak && code.charCodeAt(i + 1) !== 61) { // Postfix '!'
       i++;
       continue;
     }

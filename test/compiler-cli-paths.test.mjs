@@ -50,3 +50,27 @@ test('a diagnostic names the file as it was given', t => {
   assert.equal(result.status, 1);
   assert.ok(result.stderr.startsWith(path + ' ['), result.stderr);
 });
+
+test('enum runtime properties and unrelated JSX escapes compile without the TypeScript peer', t => {
+  const base = mkdtempSync(join(tmpdir(), 'pulsec-cli-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const pad = '/*' + 'x'.repeat(9000) + '*/\n';
+  writeFileSync(join(base, 'property.ts'), pad + [
+    '// enum initialization',
+    'enum Other { A = 4 }',
+    'enum configs { A = 4 }',
+    'enum safety { A = 4 }',
+    'const config = { Other: { module: 2 } };',
+    'export enum E { Y = config.Other.module - 1 }',
+  ].join('\n'));
+  writeFileSync(join(base, 'escape.tsx'), String.raw`export const x = <svg:path>{'\u0061'}</svg:path>;`);
+  const property = run(base, ['property.ts']);
+  assert.ifError(property.error);
+  assert.equal(property.status, 0, property.stderr);
+  const code = property.stdout.replace('export var E', 'var E');
+  assert.equal(new Function(code + '\nreturn E.Y;')(), 1);
+  const escape = run(base, ['escape.tsx']);
+  assert.ifError(escape.error);
+  assert.equal(escape.status, 0, escape.stderr);
+  assert.match(escape.stdout, /_jsx\("svg:path",/);
+});

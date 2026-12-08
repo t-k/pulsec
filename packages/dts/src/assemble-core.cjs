@@ -1106,7 +1106,7 @@ function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diag
   return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
-const DTS_TRIVIA = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`;
+const DTS_TRIVIA = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*[\r\n\u2028\u2029])*`;
 const ANON_DEFAULT_FN_RE = new RegExp(`^((?:declare\\s+)?)function(${DTS_TRIVIA}(?:<|\\())`);
 const ANON_DEFAULT_CLS_RE = new RegExp(`^((?:declare\\s+)?(?:abstract\\s+)?)class(${DTS_TRIVIA}(?:<|\\{|(?:extends|implements)\\b))`);
 

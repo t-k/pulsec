@@ -5,10 +5,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { compile } from '../src/compiler.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
+
+function runVerifyPal(env) {
+  // GitHub's Windows runner exposes Git Bash under this alias, separate from WSL.
+  const shell = process.platform === 'win32' && process.env.GITHUB_ACTIONS === 'true' ? 'gitbash.exe' : 'sh';
+  const proc = spawnSync(shell, ['scripts/verify-pal.sh', '--no-cache'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  });
+  assert.ifError(proc.error);
+  const output = proc.stdout + proc.stderr;
+  assert.equal(proc.status, 1, output);
+  return output;
+}
 
 // Execute compiled ESM code in-process by rewriting the react/jsx-runtime import (if any) and export declarations.
 function evalModule(code) {
@@ -171,21 +186,19 @@ exit 42
       { mode: 0o755 }
     );
 
-    const proc = spawnSync('sh', ['scripts/verify-pal.sh', '--no-cache'], {
-      cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
-      env: {
-        ...process.env,
-        PAL_EXE: fakePal,
-        PAL_ROOT: palRoot,
-        FSTAR_EXE: fakeFstar,
-        PAL_CACHE_DIR: cacheDir,
-      },
-      encoding: 'utf8',
+    const fakeCc = path.join(tmp, 'fake-cc.sh');
+    fs.writeFileSync(fakeCc, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const output = runVerifyPal({
+      PAL_EXE: fakePal,
+      PAL_ROOT: palRoot,
+      FSTAR_EXE: fakeFstar,
+      CC_PRE: fakeCc,
+      PAL_CACHE_DIR: cacheDir,
     });
 
-    assert.notEqual(proc.status, 0, `verify-pal.sh must fail when F* exits 42; stdout=${proc.stdout}`);
-    assert.match(proc.stdout + proc.stderr, /FAILED \(exit=42\)/);
-    assert.match(proc.stdout + proc.stderr, /FAKE_FSTAR_PROOF_FAILURE/);
+    assert.match(output, /FAILED \(exit=42\)/);
+    assert.match(output, /FAKE_FSTAR_PROOF_FAILURE/);
     const okFiles = fs.existsSync(cacheDir)
       ? fs.readdirSync(cacheDir).filter((f) => f.endsWith('.ok'))
       : [];
@@ -292,22 +305,16 @@ test('Sol R1 #8: verify-pal.sh fails non-zero and creates no .ok cache when CC_P
     const fakeCc = path.join(tmp, 'fake-cc.sh');
     fs.writeFileSync(fakeCc, '#!/bin/sh\necho "FAKE_PREPROCESS_ERROR" >&2\nexit 17\n', { mode: 0o755 });
 
-    const proc = spawnSync('sh', ['scripts/verify-pal.sh', '--no-cache'], {
-      cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
-      env: {
-        ...process.env,
-        PAL_EXE: fakePal,
-        PAL_ROOT: palRoot,
-        FSTAR_EXE: fakeFstar,
-        CC_PRE: fakeCc,
-        PAL_CACHE_DIR: cacheDir,
-      },
-      encoding: 'utf8',
+    const output = runVerifyPal({
+      PAL_EXE: fakePal,
+      PAL_ROOT: palRoot,
+      FSTAR_EXE: fakeFstar,
+      CC_PRE: fakeCc,
+      PAL_CACHE_DIR: cacheDir,
     });
 
-    assert.notEqual(proc.status, 0, `verify-pal.sh must fail when CC_PRE fails; stdout=${proc.stdout}`);
-    assert.match(proc.stdout + proc.stderr, /FAILED \(preprocess exit=17\)/);
-    assert.match(proc.stdout + proc.stderr, /FAKE_PREPROCESS_ERROR/);
+    assert.match(output, /FAILED \(preprocess exit=17\)/);
+    assert.match(output, /FAKE_PREPROCESS_ERROR/);
     const okFiles = fs.existsSync(cacheDir)
       ? fs.readdirSync(cacheDir).filter((f) => f.endsWith('.ok'))
       : [];
@@ -315,4 +322,67 @@ test('Sol R1 #8: verify-pal.sh fails non-zero and creates no .ok cache when CC_P
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+const FOLLOWUP_ROWS = [
+  ['mts', 'short', false, 'string', 'enum_foreign_numeric'],
+  ['ts', 'over_8k', false, 'buffer', 'enum_foreign_numeric'],
+  ['tsx', 'over_8k', false, 'string', 'enum_foreign_numeric'],
+  ['mts', 'short', false, 'string', 'enum_foreign_index'],
+  ['tsx', 'short', false, 'string', 'jsx_escaped_jsx'],
+  ['tsx', 'short', false, 'string', 'jsx_escaped_jsxs'],
+  ['tsx', 'short', false, 'string', 'jsx_escaped_fragment'],
+  ['mts', 'short', false, 'string', 'namespace_constant'],
+  ['tsx', 'over_2k', true, 'buffer', 'enum_foreign_index'],
+  ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_jsx'],
+  ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_jsxs'],
+  ['tsx', 'over_2k', true, 'string', 'jsx_escaped_fragment'],
+  ['tsx', 'over_8k', true, 'buffer', 'jsx_escaped_fragment'],
+  ['mts', 'over_2k', true, 'buffer', 'enum_foreign_numeric'],
+  ['ts', 'over_8k', true, 'string', 'enum_foreign_index'],
+  ['tsx', 'over_2k', false, 'string', 'jsx_escaped_jsx'],
+  ['ts', 'over_2k', true, 'buffer', 'namespace_constant'],
+  ['mts', 'over_8k', true, 'buffer', 'namespace_constant'],
+  ['tsx', 'short', true, 'buffer', 'namespace_constant'],
+  ['ts', 'short', false, 'buffer', 'enum_foreign_index'],
+  ['tsx', 'over_2k', false, 'buffer', 'jsx_escaped_jsxs'],
+];
+
+test('PICT: qualified enum constants and escaped JSX helper names agree across compiler routes', async (t) => {
+  const jsxCases = {
+    jsx_escaped_jsx: [String.raw`_j\u0073x`, String.raw`<div>{_j\u0073x}</div>`, 'jsx'],
+    jsx_escaped_jsxs: [String.raw`_js\u0078s`, String.raw`<div>{_js\u0078s}<span/></div>`, 'jsxs'],
+    jsx_escaped_fragment: [String.raw`_Fr\u{61}gment`, String.raw`<>{_Fr\u{61}gment}</>`, 'jsx'],
+  };
+  for (const [ext, inputSize, sourceMap, inputFormat, construct] of FOLLOWUP_ROWS) {
+    await t.test([ext, inputSize, sourceMap, inputFormat, construct].join(' '), () => {
+      const jsx = jsxCases[construct];
+      const reference = construct === 'enum_foreign_index' ? 'F["A"]' : 'F.A';
+      const declaration = construct === 'namespace_constant' ? 'namespace F { export const A = 2; }' : 'enum F { A = 2 }';
+      const body = jsx
+        ? `export function view(${jsx[0]}: unknown) { return ${jsx[1]}; }\n`
+        : `${declaration}\nfunction mutate(o: { A: number }) { o.A = 9; return 0; }\nexport enum E { X = mutate(F) - 0, Y = ${reference} - 1 }\n`;
+      const raw = padSource(inputSize, body);
+      const input = inputFormat === 'buffer' ? Buffer.from(raw) : raw;
+      const res = compile(input, { file: `case.${ext}`, sourceMap, details: true });
+      assert.deepEqual(res.diagnostics, []);
+      const actual = evalModule(res.code);
+      if (jsx) {
+        const out = actual.view(123);
+        assert.equal(out.kind, jsx[2]);
+        assert.equal(out.type, construct === 'jsx_escaped_fragment' ? Symbol.for('pulsec.Fragment') : 'div');
+        assert.equal(jsx[2] === 'jsxs' ? out.props.children[0] : out.props.children, 123);
+      } else {
+        assert.equal(actual.E.Y, 1, res.details.engine);
+        assert.equal(actual.E[1], 'Y');
+        assert.equal(actual.E[8], undefined);
+      }
+    });
+  }
+});
+
+test('JSX fallback declines braced escapes that spell a runtime helper', () => {
+  const { lowerJsxToAutomatic } = require('../src/compiler-jsx-lower.cjs');
+  const source = String.raw`export function view(_j\u{73}x: unknown) { return <svg:path/>; }`;
+  assert.equal(lowerJsxToAutomatic(source), null);
 });

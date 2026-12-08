@@ -2160,6 +2160,32 @@ static bool eval_enum_bitor(fs_t *p, const fs_enum_member_t *ms, uint32_t count,
   return true;
 }
 
+/* Look for possible declarations on either side of the enum, including forward references.
+ * This is a conservative scan, so declaration-shaped text in trivia can also be recorded. */
+static bool collect_enum_qualifiers(const fs_t *p, tok_t *names, uint32_t *count, uint32_t capacity) {
+  uint32_t i = 0;
+  while (i < p->size) {
+    if (!is_id_cont(p->src[i])) { i++; continue; }
+    const uint32_t start = i++;
+    while (i < p->size && is_id_cont(p->src[i])) i++;
+    const uint32_t len = i - start;
+    const uint8_t *word = p->src + start;
+    const uint8_t kw = classify_kw(word, len);
+    if (kw != KW_ENUM && kw != KW_NAMESPACE && kw != KW_MODULE && kw != KW_IMPORT) continue;
+    fs_t probe = {.src = p->src, .size = p->size, .pos = i};
+    if (!next_tok(&probe) || probe.tok.kind != TOK_ID) continue;
+    const tok_t name = probe.tok;
+    if (!next_tok(&probe)) continue;
+    const bool declares_name = kw == KW_IMPORT ? tok_is_punc(&probe, '=') :
+      tok_is_punc(&probe, '{') || (kw != KW_ENUM && tok_is_punc(&probe, '.'));
+    if (declares_name) {
+      if (*count >= capacity) return false;
+      names[(*count)++] = name;
+    }
+  }
+  return true;
+}
+
 static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
                                  const uint8_t *ns_name, uint32_t ns_len) {
   /* Current token is `enum`. Requires p->lb != NULL. Block-scoped enums need `let E;` -> decline fast-strip. */
@@ -2174,6 +2200,9 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
   uint32_t count = 0;
   int64_t next_val = 0;
   bool has_next = true;
+  bool checked_qualified = false;
+  tok_t qualifiers[64];
+  uint32_t qualifier_count = 0;
   while (!tok_is_punc(p, '}')) {
     if (count >= 256 || p->tok.kind != TOK_ID) return false;
     fs_enum_member_t m = { .name_start = p->tok.start, .name_len = p->tok.end - p->tok.start };
@@ -2212,9 +2241,25 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
           const uint32_t expr_s = p->tok.start;
           uint32_t epd = 0, ebd = 0;
           bool prev_dot = false;
+          bool prev_was_property = false;
+          tok_t prev = {0};
           bool has_top_numeric_op = false;
           while (p->tok.kind != TOK_EOF) {
             if (epd == 0 && ebd == 0 && (tok_is_punc(p, ',') || tok_is_punc(p, '}'))) break;
+            const bool dot = tok_is_punc(p, '.');
+            if (dot && prev.kind == TOK_ID && !prev_was_property) {
+              if (!checked_qualified) {
+                if (!collect_enum_qualifiers(p, qualifiers, &qualifier_count, 64)) return false;
+                checked_qualified = true;
+              }
+              const uint32_t len = prev.end - prev.start;
+              if (len == 10U && memcmp(p->src + prev.start, "globalThis", 10U) == 0) return false;
+              for (uint32_t qi = 0; qi < qualifier_count; qi++) {
+                const tok_t qualifier = qualifiers[qi];
+                if (qualifier.end - qualifier.start == len &&
+                    memcmp(p->src + qualifier.start, p->src + prev.start, len) == 0) return false;
+              }
+            }
             if (tok_is_punc(p, '{') || tok_is_punc(p, ';') || tok_is_punc(p, '?') || tok_is_punc(p, ':') ||
                 p->tok.kind == TOK_ARROW || p->tok.kind == TOK_STR ||
                 p->tok.kind == TOK_TPL_FULL || p->tok.kind == TOK_TPL_HEAD ||
@@ -2255,7 +2300,9 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
                 }
               }
             }
-            prev_dot = tok_is_punc(p, '.');
+            prev_was_property = prev_dot;
+            prev_dot = dot;
+            prev = p->tok;
             if (tok_is_punc(p, '(')) epd++;
             else if (tok_is_punc(p, ')')) { if (epd == 0) return false; epd--; }
             else if (tok_is_punc(p, '[')) ebd++;

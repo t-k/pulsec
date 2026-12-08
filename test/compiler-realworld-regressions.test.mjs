@@ -141,10 +141,16 @@ test('Real-world fast-strip regressions across date-fns, RxJS, Effect, Hono, Fir
     const srcDeclCls = pad + 'export declare class Impl { m({ a, b }: { a: number; b: string }): void; }\nexport const ok: number = 1;\n';
     assert.ok(typeof js.emitFastTs(Buffer.from(srcDeclCls)) === 'string', 'declare class with destructured param must hit fast-strip');
 
-    const srcEnum = pad + 'const enum Base { a = 1, b = 2 }\nconst enum Combo { ab = Base.a << 8 | Base.b }\nexport const v = Combo.ab;\n';
+    const srcEnum = pad + 'const enum Combo { a = 1, b = 2, ab = a << 8 | b }\nexport const v = Combo.ab;\n';
     const outEnum = js.emitFastTs(Buffer.from(srcEnum));
-    assert.ok(typeof outEnum === 'string', 'computed numeric const enum must hit fast-strip');
+    assert.ok(typeof outEnum === 'string', 'same-enum numeric const expression must hit fast-strip');
     assert.equal(new Function(outEnum.replace(/\bexport\s+/g, '') + '\nreturn v;')(), (1 << 8) | 2);
+
+    const srcQualifiedEnum = pad + 'const enum Base { a = 1, b = 2 }\nconst enum Combo { ab = Base.a << 8 | Base.b }\nexport const v = Combo.ab;\n';
+    assert.equal(js.emitFastTs(Buffer.from(srcQualifiedEnum)), undefined);
+    const qualifiedEnum = compile(Buffer.from(srcQualifiedEnum), { file: 'mod.ts', sourceMap: false });
+    assert.deepEqual(qualifiedEnum.diagnostics, []);
+    assert.equal(new Function(qualifiedEnum.code.replace(/\bexport\s+/g, '') + '\nreturn v;')(), (1 << 8) | 2);
 
     const srcNs = pad + 'export namespace NS { export const A = 41; export function get() { return A + 1; } }\nexport const v = [NS.A, NS.get()];\n';
     const outNs = js.emitFastTs(Buffer.from(srcNs));
