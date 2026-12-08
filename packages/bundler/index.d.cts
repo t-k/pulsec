@@ -45,6 +45,7 @@ export interface BundleResult {
 export interface HmrModuleUpdate {
   id: string;
   code: string;
+  hotParam?: string;
   factory?: (exports: Record<string, unknown>, require: (id: string) => unknown, hot: unknown) => void;
 }
 
@@ -57,6 +58,7 @@ export interface HmrPatch {
   unacceptedPaths: string[][];
   updates: HmrModuleUpdate[];
   reason?: string;
+  diagnostics?: unknown[];
 }
 
 export interface BundlerContext {

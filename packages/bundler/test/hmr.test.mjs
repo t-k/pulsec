@@ -223,3 +223,55 @@ test('Terra R1: HMR import.meta rewrite handles regex after if/while/for and div
   assert.ok(Number.isNaN(mod.fnDiv));
   assert.ok(Number.isNaN(mod.clsDiv));
 });
+
+
+test('Terra R4: createHmrRuntime preserves legacy code-only updates using hot without hotParam and handles __pulsec_hot__ collision', () => {
+  const rt = createHmrRuntime(1);
+  rt.register('legacy.js', (exports, _req, hot) => {
+    exports.v = 1;
+    hot.accept();
+  });
+  assert.equal(rt.require('legacy.js').v, 1);
+
+  // Legacy update payload without hotParam must still bind `hot`
+  const legacyApply = rt.applyPatch({
+    type: 'update',
+    baseEpoch: 1,
+    epoch: 2,
+    boundaries: [{ file: 'legacy.js', acceptedTargets: ['legacy.js'] }],
+    affectedModules: ['legacy.js'],
+    unacceptedPaths: [],
+    updates: [{ id: 'legacy.js', code: 'exports.v = 2; hot.accept();' }],
+  });
+  assert.equal(legacyApply.applied, true, JSON.stringify(legacyApply));
+  assert.equal(rt.require('legacy.js').v, 2);
+
+  // Source that defines both `hot` and `__pulsec_hot__` still compiles and applies via fresh hotParam
+  const b = createBundler({
+    entry: 'collide.js',
+    files: {
+      'collide.js': 'export const ok = 0;\nif (import.meta.hot) import.meta.hot.accept();\n',
+    },
+  });
+  const rt2 = createHmrRuntime(0);
+  rt2.register('collide.js', (exports, _req, hot) => {
+    exports.ok = 0;
+    hot.accept();
+  });
+  rt2.require('collide.js');
+  const patch = b.update(['collide.js'], {
+    files: {
+      'collide.js': [
+        'const hot = 10;',
+        'const __pulsec_hot__ = 20;',
+        'export const sum = hot + __pulsec_hot__;',
+        'if (import.meta.hot) import.meta.hot.accept();',
+      ].join('\n') + '\n',
+    },
+  });
+  assert.equal(patch.type, 'update');
+  assert.equal(patch.updates[0].hotParam, '__pulsec_hot_1__');
+  const res = rt2.applyPatch(patch);
+  assert.equal(res.applied, true, JSON.stringify(res));
+  assert.equal(rt2.require('collide.js').sum, 30);
+});

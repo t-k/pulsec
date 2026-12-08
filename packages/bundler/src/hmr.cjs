@@ -481,7 +481,7 @@ function createHmrRuntime(initialEpoch = 1) {
         if (typeof upd.factory === 'function') {
           factories.set(upd.id, upd.factory);
         } else if (typeof upd.code === 'string') {
-          factories.set(upd.id, new Function('exports', 'require', upd.hotParam || '__pulsec_hot__', 'module', upd.code));
+          factories.set(upd.id, new Function('exports', 'require', upd.hotParam || 'hot', 'module', upd.code));
         }
       }
 
