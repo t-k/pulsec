@@ -228,3 +228,31 @@ test('Terra R2: enum members named NaN, Infinity, undefined resolve to prior mem
     assert.equal(actual.E.D2, 7, `D2=undefined+4 (${file}, ${sizeKind}, engine=${res.details.engine})`);
   }
 });
+
+
+test('Terra R3: mixed numeric and + string enum expressions match TypeScript across all compile paths', () => {
+  const body = [
+    'enum F { A = 2, B = "x", C = "3" }',
+    'export enum E {',
+    '  X = F.A - 1 + F.B,',
+    '  Y = F.A + F.C - 1,',
+    '}',
+  ].join('\n') + '\n';
+  for (const [file, sizeKind, sourceMap] of [
+    ['e.ts', 'short', false],
+    ['e.mts', 'short', false],
+    ['e.ts', 'over_8k', false],
+    ['e.ts', 'over_8k', true],
+  ]) {
+    const src = padSource(sizeKind, body);
+    const res = compile(src, { file, sourceMap, details: true });
+    assert.equal(res.diagnostics.length, 0);
+    const actual = evalModule(res.code);
+    const tsOut = ts.transpileModule(src, {
+      fileName: file,
+      compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+    }).outputText;
+    const expected = evalModule(tsOut);
+    assert.deepEqual(actual.E, expected.E, `Mismatch on (${file}, ${sizeKind}, map=${sourceMap}, engine=${res.details.engine})`);
+  }
+});

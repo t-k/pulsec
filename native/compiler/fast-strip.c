@@ -2235,7 +2235,7 @@ static bool parse_and_lower_enum(fs_t *p, uint32_t decl_start, bool is_export,
               const uint8_t pc = p->tok.ch;
               if (pc == '|' || pc == '^' || pc == '&' || pc == '-' || pc == '*' || pc == '/' || pc == '%' || pc == '~') {
                 has_top_numeric_op = true;
-              } else if (pc == '=') {
+              } else if (pc == '=' || pc == '+') {
                 return false;
               }
             }
