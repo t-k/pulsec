@@ -1810,6 +1810,28 @@ test('Round 1 review fixes: import attributes (resolution-mode), synthesized nam
       assert.deepEqual(f2Cts.diagnostics, [], `${api} f2Cts`);
       assert.match(f2Cts.code, /CjsOnly/, `${api} f2Cts must pick require condition for .d.cts barrel`);
       assert.doesNotMatch(f2Cts.code, /EsmOnly/, `${api} f2Cts must not pick import condition for .d.cts barrel`);
+      assert.match(f2Cts.code, /import type \* as /, `${api} f2Cts must use import type for resolution-mode star`);
+
+      // R1 review: external star member `t: 2` must not shadow internal declaration `t: 1` aliased as `alias`
+      const r1Shadow = bundle({
+        entry: '/v/index.d.ts',
+        files: {
+          '/v/node_modules/ext-sh/package.json': '{"name":"ext-sh","types":"./index.d.ts"}\n',
+          '/v/node_modules/ext-sh/index.d.ts': 'export declare const t: 2;\n',
+          '/v/barrel.d.ts': 'declare const t: 1;\nexport { t as alias };\nexport * from "ext-sh";\n',
+          '/v/index.d.ts': 'export * as ns from "./barrel.js";\n',
+        },
+      });
+      assert.deepEqual(r1Shadow.diagnostics, [], `${api} r1Shadow`);
+      const shDiags = typecheckSingleDts(r1Shadow.code, {
+        'use.ts': 'import { ns } from "./bundle"; const a: 1 = ns.alias; const b: 2 = ns.t; export { a, b };\n',
+        'ambient-ext.d.ts': 'declare module "ext-sh" { export const t: 2; }\n',
+      });
+      assert.deepEqual(
+        shDiags.map(d => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`),
+        [],
+        `${api} r1Shadow\n${r1Shadow.code}`,
+      );
     }
 
     // Follow-up #9: generic private nominal class (`Hidden<T = string>`) and non-defaulted constraint (`ReqBox<T extends Hidden>`) preserve both valid identity and `TS2344`

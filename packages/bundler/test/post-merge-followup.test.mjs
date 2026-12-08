@@ -1241,5 +1241,57 @@ test('Follow-up 9-category fixes (#1, #3, #4, #5, #6): external CJS cycle, ASI r
     const { value } = await runBundled(files, cfg, { external: ['pkg-f6-a', 'pkg-f6-b'] });
     assert.deepEqual(value, [true, 22], `#6 conditional exports converge in normal Node ${JSON.stringify(cfg)}`);
   }
+
+  // R1 review fixes:
+  // a) CJS entry requiring an ESM module that namespace-imports internal CJS must not duplicate `const __ns_...`
+  for (const cfg of [
+    { format: 'esm', splitting: false, minify: false },
+    { format: 'esm', splitting: false, minify: true },
+    { format: 'cjs', splitting: false, minify: false },
+    { format: 'cjs', splitting: false, minify: true },
+    { format: 'iife', splitting: false, minify: false },
+    { format: 'iife', splitting: false, minify: true },
+  ]) {
+    const { value } = await runBundled({
+      'leaf.cjs': 'exports.v = 123;\n',
+      'mid.mjs': 'import * as ns from "./leaf.cjs";\nexport function read() { return ns.v; }\n',
+      'entry.cjs': 'const m = require("./mid.mjs");\nexports.run = () => m.read();\n',
+      'entry.mjs': 'import e from "./entry.cjs";\nexport function run() { return e.run(); }\n',
+    }, cfg);
+    assert.equal(value, 123, `R1 CJS->ESM->CJS namespace no duplicate const ${JSON.stringify(cfg)}`);
+  }
+
+  // b) Dual package (`import` -> `.mjs`, `require` -> `.cjs`) imported after cycle in CJS output must resolve via `require` (`[undefined, 1]`)
+  for (const minify of [false, true]) {
+    const { value } = await runBundled({
+      'node_modules/pkg-r1-dual/package.json': JSON.stringify({
+        name: 'pkg-r1-dual',
+        exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+      }) + '\n',
+      'node_modules/pkg-r1-dual/esm.mjs': 'export const n = 2;\n',
+      'node_modules/pkg-r1-dual/cjs.cjs': 'exports.n = 1;\n',
+      'b.mjs': 'import { get } from "./entry.mjs";\nglobalThis.__r1Dual = get();\n',
+      'entry.mjs': 'import "./b.mjs";\nimport { n as value } from "pkg-r1-dual";\nexport function get() { return value; }\nexport function run() { const r = [globalThis.__r1Dual, get()]; delete globalThis.__r1Dual; return r; }\n',
+    }, { format: 'cjs', splitting: false, minify }, { external: ['pkg-r1-dual'] });
+    assert.deepEqual(value, [undefined, 1], `R1 dual pkg CJS output uses require condition minify=${minify}`);
+  }
+
+  // c) Node with synthetic `window`/`document` globals must NOT falsely trigger `browser` condition
+  {
+    const { value } = await runBundled({
+      'node_modules/base-r1-dom/package.json': '{"name":"base-r1-dom","type":"module","exports":{"./node":"./node.mjs","./browser":"./browser.mjs"}}\n',
+      'node_modules/base-r1-dom/node.mjs': 'export const x = 22;\n',
+      'node_modules/base-r1-dom/browser.mjs': 'export const x = 11;\n',
+      'node_modules/pkg-r1-dom-a/package.json': '{"name":"pkg-r1-dom-a","type":"module","exports":{".":{"node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-r1-dom-a/node.mjs': 'export * from "base-r1-dom/node";\n',
+      'node_modules/pkg-r1-dom-b/package.json': '{"name":"pkg-r1-dom-b","type":"module","exports":{".":{"browser":"./browser.mjs","node":"./node.mjs","default":"./node.mjs"}}}\n',
+      'node_modules/pkg-r1-dom-b/node.mjs': 'export * from "base-r1-dom/node";\n',
+      'node_modules/pkg-r1-dom-b/browser.mjs': 'export * from "base-r1-dom/browser";\n',
+      'setup-dom.mjs': 'globalThis.window = {}; globalThis.document = {};\n',
+      'bridge.mjs': 'export * from "pkg-r1-dom-a";\nexport * from "pkg-r1-dom-b";\n',
+      'entry.mjs': 'import "./setup-dom.mjs";\nimport * as ns from "./bridge.mjs";\nexport function run() { const r = ["x" in ns, ns.x]; delete globalThis.window; delete globalThis.document; return r; }\n',
+    }, { format: 'esm', splitting: false, minify: false }, { external: ['pkg-r1-dom-a', 'pkg-r1-dom-b'] });
+    assert.deepEqual(value, [true, 22], 'R1 Node with window/document does not falsely activate browser condition');
+  }
 });
 

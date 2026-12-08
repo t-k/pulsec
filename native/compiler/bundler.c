@@ -4769,19 +4769,23 @@ static void emit_cjs_ext_import_stmt(tmt_min_buf_t *buf, bnd_mod_t *m, uint32_t 
 
 /* O(V + E) reverse BFS precomputation of `has_int_cjs_star` and `has_ext_star`, plus O(total_exports)
  * indexing of `ext_reexport_idx_plus1` for O(1) `bnd_same_ext_reexport` comparisons. */
+static void emit_runtime_cond_flag_check(tmt_min_buf_t *buf, const char *atom, size_t alen) {
+  buf_cstr(buf, "((() => { if (typeof process!==\"object\"||!process) return false; var _a = Array.isArray(process.execArgv) ? process.execArgv.slice() : []; var _no = process.env && typeof process.env.NODE_OPTIONS === \"string\" ? process.env.NODE_OPTIONS.match(/(?:[^\\s\"']+|\"[^\"]*\"|'[^']*')+/g) : null; if (_no) for (var _j = 0; _j < _no.length; _j++) _a.push(_no[_j].replace(/^[\"']|[\"']$/g, \"\")); var _c = ");
+  bnd_json_append_escaped(buf, (const uint8_t *)atom, alen);
+  buf_cstr(buf, "; for (var _i = 0; _i < _a.length; _i++) { var _x = _a[_i]; if (_x === \"--conditions=\" + _c || _x === \"-C=\" + _c || ((_x === \"--conditions\" || _x === \"-C\") && _a[_i + 1] === _c)) return true; } return false; })())");
+}
+
 static void emit_runtime_cond_atom(tmt_min_buf_t *buf, const char *atom, size_t alen) {
   if (alen == 4U && memcmp(atom, "node", 4U) == 0) {
     buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node))");
+  } else if (alen == 11U && memcmp(atom, "node-addons", 11U) == 0) {
+    buf_cstr(buf, "(typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node)&&!(Array.isArray(process.execArgv)&&process.execArgv.includes(\"--no-addons\"))&&!(process.env&&typeof process.env.NODE_OPTIONS===\"string\"&&/(?:^|\\s)[\"']?--no-addons[\"']?(?:\\s|$)/.test(process.env.NODE_OPTIONS)))");
   } else if (alen == 7U && memcmp(atom, "browser", 7U) == 0) {
-    buf_cstr(buf, "((typeof window!==\"undefined\"&&typeof document!==\"undefined\")||(typeof process===\"object\"&&!!process&&Array.isArray(process.execArgv)&&process.execArgv.some((a,i,r)=>a===\"--conditions=browser\"||a===\"-C=browser\"||((a===\"--conditions\"||a===\"-C\")&&r[i+1]===\"browser\"))))");
+    buf_cstr(buf, "((typeof process===\"object\"&&!!(process&&process.versions&&process.versions.node))?");
+    emit_runtime_cond_flag_check(buf, atom, alen);
+    buf_cstr(buf, ":(typeof window!==\"undefined\"&&typeof document!==\"undefined\"))");
   } else {
-    buf_cstr(buf, "(typeof process===\"object\"&&!!process&&Array.isArray(process.execArgv)&&process.execArgv.some((a,i,r)=>a===\"--conditions=\"+");
-    bnd_json_append_escaped(buf, (const uint8_t *)atom, alen);
-    buf_cstr(buf, "||a===\"-C=\"+");
-    bnd_json_append_escaped(buf, (const uint8_t *)atom, alen);
-    buf_cstr(buf, "||((a===\"--conditions\"||a===\"-C\")&&r[i+1]===");
-    bnd_json_append_escaped(buf, (const uint8_t *)atom, alen);
-    buf_cstr(buf, ")))");
+    emit_runtime_cond_flag_check(buf, atom, alen);
   }
 }
 
@@ -8309,9 +8313,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
       int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
       if (tm < 0) continue;
       if (!ectx->splitting && ectx->lazy_mods && ectx->lazy_mods[tm]) continue; /* uses __lazy_ns_mK directly */
-      if (defer_cjs_dep && (ib->origin_mod < 0 || ib->origin_mod == tm) && ib->req_idx < m->req_count &&
-          m->reqs[ib->req_idx].target_mod == tm && g->mods[tm].is_cjs) continue;
-      if (ectx->splitting && (ib->origin_mod < 0 || ib->origin_mod == tm) && ib->req_idx < m->req_count &&
+      if ((ib->origin_mod < 0 || ib->origin_mod == tm) && ib->req_idx < m->req_count &&
           m->reqs[ib->req_idx].target_mod == tm && g->mods[tm].is_cjs) continue;
       char ns_hdr[128];
       int nl = snprintf(ns_hdr, sizeof(ns_hdr), "const %s = __get_ns_m%u();\n", ib->ns_local_name, g->mods[tm].runtime_name_id);
@@ -11437,7 +11439,7 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         /* Detect whether this external package resolves to ESM so CJS output uses `let` (TDZ) for external ESM
          * and pre-declared `var` (`undefined` during cycles) for external CJS. */
         if (rq->kind == BND_REQ_IMPORT && rq->specifier) {
-          char *rp = resolver_resolve_path(&g.resolver, m->path, rq->specifier, false, NULL, NULL);
+          char *rp = resolver_resolve_path(&g.resolver, m->path, rq->specifier, opts->format == TMT_BND_FMT_CJS, NULL, NULL);
           if (rp) {
             size_t rpl = strlen(rp);
             if (rpl >= 4U && strcmp(rp + rpl - 4U, ".mjs") == 0) {

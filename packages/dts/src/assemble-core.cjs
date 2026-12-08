@@ -2793,7 +2793,10 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
         extStarTypes.set(expName, { globalName: rec.globalLocal, info, spec: st.spec, attrs: effAttrs, sourceFile: st.sourceFile || targetFile });
       }
     }
-    const starBindings = extValStars.map(s => ({ ...ensureExtBinding(s.spec, 'ns', '*', '_star', false, s.attrs), sourceFile: s.sourceFile }));
+    const starBindings = extValStars.map(s => {
+      const hasResMode = !!extractResolutionMode(s.attrs);
+      return { ...ensureExtBinding(s.spec, 'ns', '*', '_star', hasResMode, s.attrs), sourceFile: s.sourceFile };
+    });
     return { members: out, starBindings, extStarTypes, hasTypeOnlyExtStar };
   };
 
@@ -3147,13 +3150,17 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     const starMaps = [];
     const nameCounts = new Map();
     const starGlobals = new Set(starBindings.map(sb => sb.globalLocal));
+    const ownGlobalNames = new Set();
+    for (const rec of subExports.values()) {
+      if (rec && rec.globalName) ownGlobalNames.add(rec.globalName);
+    }
     for (const sb of starBindings) {
       if (sb.isType) return null;
       const discovered = discoverExternalTypeNames(sb.spec, sb.sourceFile || ns.targetFile, fileMap, extTypeCache, extractResolutionMode(sb.attrs));
       if (!discovered || discovered.hasOpaqueStar || !discovered.allNames || discovered.allNames.size === 0) return null;
       for (const k of discovered.allNames) {
         if (k === 'default' || subExports.has(k)) continue;
-        if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k)) return null;
+        if (renderModuleName(k) !== k || RESERVED_WORDS.has(k) || starGlobals.has(k) || ownGlobalNames.has(k)) return null;
         nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
       }
       starMaps.push({ sb, discovered });

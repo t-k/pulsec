@@ -466,16 +466,19 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
   let prevWasFor = false;
   let prevWasStmtStartIdent = false;
 
-  const retroShadowBinding = (name, targetScopeId) => {
+  const retroShadowBinding = (name, targetScopeId, declKind) => {
     const binding = bindingsByLocal.get(name);
     if (!binding || binding.references.length === 0) return;
+    const valueOnlyDecl = declKind === 'var' || declKind === 'fn' || declKind === 'lex';
     const refScopes = bindingRefScopes.get(binding);
     if (!refScopes || refScopes.length !== binding.references.length) return;
     let writeIdx = 0;
     for (let r = 0; r < binding.references.length; r++) {
-      if (refScopes[r].includes(targetScopeId)) continue;
+      const ref = binding.references[r];
+      const shadowedByDecl = refScopes[r].includes(targetScopeId) && !(valueOnlyDecl && ref.kind === 'type');
+      if (shadowedByDecl) continue;
       if (writeIdx !== r) {
-        binding.references[writeIdx] = binding.references[r];
+        binding.references[writeIdx] = ref;
         refScopes[writeIdx] = refScopes[r];
       }
       writeIdx++;
@@ -493,18 +496,18 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       for (let s = scopeStack.length - 1; s >= 1; s--) {
         if (scopeStack[s].isFn) {
           scopeStack[s].names.add(name);
-          retroShadowBinding(name, scopeStack[s].id);
+          retroShadowBinding(name, scopeStack[s].id, declKind);
           return;
         }
       }
       const top = scopeStack[scopeStack.length - 1];
       top.names.add(name);
-      retroShadowBinding(name, top.id);
+      retroShadowBinding(name, top.id, declKind);
       return;
     }
     const top = scopeStack[scopeStack.length - 1];
     top.names.add(name);
-    retroShadowBinding(name, top.id);
+    retroShadowBinding(name, top.id, declKind);
   };
 
   const popExpiredForScopes = (onStmtEnd) => {
@@ -806,7 +809,23 @@ function analyzeModuleSymbolUsage(file, source, analysis) {
       prevClosedCtrlParen = closedCtrl;
       prevClosedDoWhileParen = closedDoWhile;
       if (closedDoWhile) {
-        popExpiredForScopes(true);
+        const nextAfterDw = skipTrivia(code, i + 1, len);
+        let dwContinues = false;
+        if (nextAfterDw < len) {
+          const ncc = code.charCodeAt(nextAfterDw);
+          if (ncc === 59) { // ';' -> let ';' handler check else/catch/finally
+            dwContinues = true;
+          } else if (isIdentStart(ncc)) {
+            const nextId = scanJsIdent(code, nextAfterDw, len);
+            if (nextId && !nextId.escaped &&
+                (nextId.word === 'else' || nextId.word === 'catch' || nextId.word === 'finally')) {
+              dwContinues = true;
+            }
+          }
+        }
+        if (!dwContinues) {
+          popExpiredForScopes(true);
+        }
       }
       prevNonWs = ')';
       prevWord = '';
