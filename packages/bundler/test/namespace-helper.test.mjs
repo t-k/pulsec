@@ -67,3 +67,24 @@ test('namespace property reads can be shortened while calls keep the receiver', 
   assert.equal(module.receiver().count, 2);
   assert.throws(module.update, TypeError);
 });
+
+test('namespace reads resolve through the re-export rather than the intermediary module', async () => {
+  const { chunks: [chunk] } = bundle({
+    entry: 'entry.mjs',
+    files: {
+      'entry.mjs': [
+        "import { ns } from './barrel.mjs';",
+        "import * as barrel from './barrel.mjs';",
+        'export const keys = Object.keys(ns);',
+        'export const barrelKeys = Object.keys(barrel);',
+        'export const result = ns.value;',
+      ].join('\n'),
+      'barrel.mjs': "export * as ns from './dep.mjs'; export const value = 'barrel';",
+      'dep.mjs': "export const value = 'origin';",
+    },
+  });
+  const module = await import('data:text/javascript;base64,' + Buffer.from(chunk.code).toString('base64'));
+  assert.deepEqual(module.keys, ['value']);
+  assert.deepEqual(module.barrelKeys, ['ns', 'value']);
+  assert.equal(module.result, 'origin');
+});

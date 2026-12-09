@@ -8879,7 +8879,7 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
          * still use the same live binding directly in an unsplit, synchronous ESM chunk. */
         const bnd_mod_t *target = &g->mods[tm];
         if (!ectx->splitting && g->opts->format == TMT_BND_FMT_ESM && !m->has_direct_eval &&
-            !m->has_tla && !ectx->lazy_mods[mid] && !target->is_cjs && !target->has_tla &&
+            (ib->origin_mod < 0 || ib->origin_mod == tm) && !m->has_tla && !ectx->lazy_mods[mid] && !target->is_cjs && !target->has_tla &&
             !target->has_int_cjs_star && !target->has_ext_star && !(rf->flags & (BND_REF_SHORTHAND | BND_REF_PREV_NEW))) {
           uint32_t start = 0, end = 0;
           bool is_call = false;
