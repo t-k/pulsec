@@ -8875,6 +8875,27 @@ static void emit_module_worker(void *vctx, uint32_t mid) {
         }
       } else if (ib->is_namespace && tm >= 0) {
         rep = ib->ns_local_name;
+        /* A receiver-sensitive use can keep the namespace object alive, while ordinary property reads can
+         * still use the same live binding directly in an unsplit, synchronous ESM chunk. */
+        const bnd_mod_t *target = &g->mods[tm];
+        if (!ectx->splitting && g->opts->format == TMT_BND_FMT_ESM && !m->has_direct_eval &&
+            !m->has_tla && !ectx->lazy_mods[mid] && !target->is_cjs && !target->has_tla &&
+            !target->has_int_cjs_star && !target->has_ext_star && !(rf->flags & (BND_REF_SHORTHAND | BND_REF_PREV_NEW))) {
+          uint32_t start = 0, end = 0;
+          bool is_call = false;
+          if (bnd_parse_ns_prop_access(m->js, m->js_len, rf->start, rf->start + rf->len, rf->flags, &start, &end, &is_call) && !is_call) {
+            const bnd_ns_export_t *re = bnd_find_resolved_export(target, m->js + start, end - start);
+            if (re && re->decl_idx >= 0 && re->mod_id >= 0 && !ectx->lazy_mods[re->mod_id]) {
+              const bnd_mod_t *origin = &g->mods[re->mod_id];
+              const bnd_decl_t *decl = &origin->decls[re->decl_idx];
+              if (!origin->is_cjs && !origin->has_tla && !decl->ext_multi_star && !decl->from_ns_prop &&
+                  decl->ext_reexport_idx_plus1 == 0U && decl->canonical_name) {
+                patches[pcount++] = (patch_t){ rf->start, end, decl->canonical_name, false, 0 };
+                continue;
+              }
+            }
+          }
+        }
       } else if (ib->origin_mod >= 0 && ib->origin_decl_sym >= 0) {
         const bnd_mod_t *om = &g->mods[ib->origin_mod];
         const bnd_decl_t *od = &om->decls[ib->origin_decl_sym];

@@ -44,3 +44,26 @@ test('an unused namespace does not emit runtime code for a removed function', as
   const module = await import('data:text/javascript;base64,' + Buffer.from(chunk.code).toString('base64'));
   assert.equal(module.value, 42);
 });
+
+test('namespace property reads can be shortened while calls keep the receiver', async () => {
+  const { chunks: [chunk] } = bundle({
+    entry: 'entry.mjs',
+    files: {
+      'entry.mjs': [
+        "import * as dep from './dep.mjs';",
+        'export const read = () => dep.count;',
+        'export const receiver = () => (dep.receiver)();',
+        'export const update = () => dep.count++;',
+        'export const increment = dep.increment;',
+      ].join('\n'),
+      'dep.mjs': 'export let count = 1; export const increment = () => count++; export function receiver() { return this; }',
+    },
+  });
+  assert.match(chunk.code, /const read = \(\) => count;/);
+  const module = await import('data:text/javascript;base64,' + Buffer.from(chunk.code).toString('base64'));
+  assert.equal(module.read(), 1);
+  module.increment();
+  assert.equal(module.read(), 2);
+  assert.equal(module.receiver().count, 2);
+  assert.throws(module.update, TypeError);
+});
