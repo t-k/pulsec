@@ -9915,7 +9915,9 @@ static const char *ESM_NS_HELPER =
   "    deleteProperty(o, p) { return !_hop.call(g, p) && p !== Symbol.toStringTag; },\n"
   "    setPrototypeOf(_, v) { return v === null; }\n"
   "  });\n"
-  "};\n"
+  "};\n";
+
+static const char *ESM_NS_EXTERNAL_CJS_HELPER =
   "__esmNS.x = (m, spec) => {\n"
   "  if (spec && __esmNS.m && __esmNS.m[spec]) return __esmNS.m[spec].s(m);\n"
   "  var c, h, isM = 0, _u = 0;\n"
@@ -13590,6 +13592,9 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
     }
     if (need_esm_ns_helper) {
       bnd_rt(&buf, &g.hn, ESM_NS_HELPER);
+      if (opts->format == TMT_BND_FMT_CJS) {
+        bnd_rt(&buf, &g.hn, ESM_NS_EXTERNAL_CJS_HELPER);
+      }
     }
     SM_SYNC_LINES(-1, 0);
 
