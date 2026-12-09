@@ -30,3 +30,17 @@ test('CommonJS output still adapts external namespace re-exports', () => {
   new Function('module', 'exports', 'require', chunk.code)(module, module.exports, createRequire(import.meta.url));
   assert.equal(module.exports.path.join('a', 'b'), createRequire(import.meta.url)('node:path').join('a', 'b'));
 });
+
+test('an unused namespace does not emit runtime code for a removed function', async () => {
+  const { chunks: [chunk] } = bundle({
+    entry: 'entry.mjs',
+    files: {
+      'entry.mjs': "import * as dep from './dep.mjs'; function unused() { return dep; } export const value = 42;",
+      'dep.mjs': 'export const value = 41;',
+    },
+    treeshake: true,
+  });
+  assert.doesNotMatch(chunk.code, /__get_ns_m|new Proxy/);
+  const module = await import('data:text/javascript;base64,' + Buffer.from(chunk.code).toString('base64'));
+  assert.equal(module.value, 42);
+});

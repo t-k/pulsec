@@ -13457,16 +13457,26 @@ bool tmt_bundle_run(const tmt_bnd_options_t *opts, tmt_bnd_result_t *out) {
         need_esm_ns_helper = true;
         if (dyn_targets[mid] && !lazy_mods[mid]) ENQUEUE_STATIC_NS(mid);
       }
+      uint8_t *ns_import_live = NULL;
+      bool ns_import_live_ready = splitting || opts->format != TMT_BND_FMT_ESM;
       for (uint32_t ii = 0; ii < m->import_count; ii++) {
-        if (m->imports[ii].is_namespace && !m->imports[ii].ns_direct_only) {
-          int32_t tm = (m->imports[ii].origin_mod >= 0) ? m->imports[ii].origin_mod : m->reqs[m->imports[ii].req_idx].target_mod;
-          if (tm >= 0) ENQUEUE_STATIC_NS(tm);
+        const bnd_import_binding_t *ib = &m->imports[ii];
+        if (ib->is_namespace && !ib->ns_direct_only) {
+          int32_t tm = (ib->origin_mod >= 0) ? ib->origin_mod : m->reqs[ib->req_idx].target_mod;
+          if (tm >= 0) {
+            if (!ns_import_live_ready) {
+              ns_import_live = bnd_build_mod_imp_live(m);
+              ns_import_live_ready = true;
+            }
+            if (bnd_ns_import_read(m, ns_import_live, ii)) ENQUEUE_STATIC_NS(tm);
+          }
         }
-        if (m->imports[ii].needs_ns_check) {
-          int32_t tm = m->reqs[m->imports[ii].req_idx].target_mod;
+        if (ib->needs_ns_check) {
+          int32_t tm = m->reqs[ib->req_idx].target_mod;
           if (tm >= 0) ENQUEUE_STATIC_NS(tm);
         }
       }
+      free(ns_import_live);
       for (uint32_t ei = 0; ei < m->export_count; ei++) {
         if (m->exports[ei].needs_ns_check && m->exports[ei].reexport_req >= 0) {
           int32_t tm = m->reqs[m->exports[ei].reexport_req].target_mod;
