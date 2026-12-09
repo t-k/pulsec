@@ -541,3 +541,14 @@ test('Sol R2 #1: minifier separates catch parameter scope from catch body block 
   );
   assert.deepEqual((await load(m.code)).run(), [7, 99], `catch param default must resolve outer, not body let: ${m.code}`);
 });
+
+test('large strings and UTF-8 buffers minify identically at the encoding threshold', () => {
+  for (const literal of ['plain', 'éλ🙂', '\ud800', '\0']) {
+    const declaration = `const value = "${literal}";`;
+    for (const size of [16383, 16384, 16385]) {
+      const source = declaration + ' '.repeat(size - declaration.length);
+      const options = { define: { extra: '42' }, module: true };
+      assert.equal(minifyCode(source, options), minifyCode(Buffer.from(source), options));
+    }
+  }
+});
