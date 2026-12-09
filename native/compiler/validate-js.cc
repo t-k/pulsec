@@ -593,7 +593,9 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
                                   size_t min_size, size_t max_size)
 {
   if (args.Length() < 1 || args.Length() > 2) return;
-  if (args.Length() == 2 && args[1]->IsTrue()) min_size = 1024;
+  const bool retry_small = args.Length() == 2 && args[1]->IsTrue();
+  const size_t initial_min = min_size;
+  if (retry_small) min_size = 1024;
   v8::Isolate *isolate = args.GetIsolate();
   static thread_local std::vector<uint8_t> in_buf;
   static thread_local std::vector<char> out_buf;
@@ -609,7 +611,7 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
   if (args[0]->IsString()) {
     input_str = args[0].As<v8::String>();
     const size_t chars = static_cast<size_t>(input_str->Length());
-    if (chars < min_size || chars > max_size) return;
+    if (chars < min_size || chars > max_size || (retry_small && chars >= initial_min)) return;
     if (input_str->IsOneByte()) {
       size = chars;
       if (in_buf.size() < size) in_buf.resize(size < 65536 ? 65536 : size);
@@ -665,7 +667,7 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
   } else if (args[0]->IsUint8Array()) {
     const auto view = args[0].As<v8::Uint8Array>();
     size = view->ByteLength();
-    if (size < min_size || size > max_size) return;
+    if (size < min_size || size > max_size || (retry_small && size >= initial_min)) return;
     const auto buffer = view->Buffer();
     if (buffer->IsSharedArrayBuffer()) return;
     text = static_cast<const uint8_t *>(buffer->Data()) + view->ByteOffset();

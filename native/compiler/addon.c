@@ -799,6 +799,27 @@ static char *emit_multifile_mts(void *ws, uint8_t *source, uint32_t width, size_
 }
 #endif
 
+/* Recognize an ASCII barrel consisting only of explicit star re-exports.
+ * The entire input is checked before reusing it as JavaScript. */
+static bool ascii_star_barrel(const uint8_t *source, size_t size) {
+  static const char prefix[] = "export * from ";
+  size_t pos = 0;
+  do {
+    if (size - pos < sizeof(prefix) || memcmp(source + pos, prefix, sizeof(prefix) - 1U) != 0) return false;
+    pos += sizeof(prefix) - 1U;
+    const uint8_t quote = source[pos++];
+    if (quote != '\'' && quote != '"') return false;
+    while (pos < size && source[pos] != quote) {
+      const uint8_t byte = source[pos++];
+      if (byte < 32 || byte >= 127 || byte == '\\') return false;
+    }
+    if (size - pos < 2U || source[pos + 1U] != ';') return false;
+    pos += 2U;
+    while (pos < size && (source[pos] == '\n' || source[pos] == '\r')) pos++;
+  } while (pos < size);
+  return true;
+}
+
 /*
  * The default-option TypeScript route in one call. The steps and their order mirror compile() in
  * src/compiler-routes.cjs, which also decides every input this entry returns undefined for.
@@ -884,6 +905,12 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   const tmt_triple_slash_kind directive = maybe_trivia && tmt_leading_triple_slash_at(source, width, &known_first) ?
     tmt_triple_slash(source, width) : TMT_TRIPLE_SLASH_ABSENT;
   if (directive == TMT_TRIPLE_SLASH_OTHER) goto decline;
+  if (b0 == 'e' && !jsx && !(flags & emit_mapped) && input_ascii && ascii_star_barrel(source, size)) {
+    output = (char *)source;
+    length = size;
+    output_owned = false;
+    goto publish;
+  }
   const bool restricted = source[0] == 'e' && directive == TMT_TRIPLE_SLASH_ABSENT &&
     !(size >= 16 && !memcmp(source, "export interface", 16)) &&
     !(size >= 12 && !memcmp(source, "export class", 12));

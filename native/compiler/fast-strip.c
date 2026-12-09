@@ -566,6 +566,13 @@ static bool next_tok(fs_t *p) {
     if (src[i] == '/' && i + 1 < size) {
       if (src[i + 1] == '/') {
         uint32_t cend = i + 2;
+#if defined(TMT_HAS_NEON_SCAN) || defined(TMT_HAS_SSE2_SCAN)
+        while (size - cend >= 16U) {
+          const unsigned run = tmt_ascii_line_count(src + cend);
+          cend += run;
+          if (run < 16U) break;
+        }
+#endif
         while (cend < size && src[cend] != '\n' && src[cend] != '\r') cend++;
         if (p->jsx && memchr(src + i + 2, '@', cend - (i + 2))) {
           for (uint32_t k = i + 2; k + 4 <= cend; k++) {
