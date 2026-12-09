@@ -147,6 +147,17 @@ node scripts/bench-ci.mjs --competitors-dir "$tmp" --rounds 7
 rm -rf "$tmp"
 ```
 
+For real-world comparisons, prepare the SHA-256-pinned corpus once, then pass the same cache and competitor installation to each build. This keeps corpus downloads out of the comparison and lets the benchmark run in a sandbox without access to the source archives.
+
+```bash
+competitors_dir=$(mktemp -d)
+(cd "$competitors_dir" && npm init -y && npm install oxc-transform @swc-next/core oxc-minify esbuild rolldown)
+node scripts/fetch-realworld-benchmarks.mjs --cache-dir build/benchmarks/realworld
+node scripts/bench-realworld.mjs --cache-dir build/benchmarks/realworld --competitors-dir "$competitors_dir" --rounds 7
+```
+
+Pass `--suite <id>` more than once to investigate individual workloads. Omit it for the full real-world comparison.
+
 ## Companion Packages
 
 | Package | Description |
