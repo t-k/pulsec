@@ -47,6 +47,7 @@ const tsx = 1;
 const esm = 2;
 const classic = 4;
 const script = 8;
+const explainEngine = 32;
 
 // Returns the native flags for .ts, .mts, .tsx, .js and .mjs names, and -1 for declarations and
 // other dialects. JavaScript names carry the script bit, and .mjs also the module bit.
@@ -333,7 +334,7 @@ function compileCore(input, options, meta) {
       const source = Buffer.isBuffer(input) || typeof input === 'string' ? input : null;
       const emit = source === null ? undefined : (pulse ??= nativeAddon('compiler-module.node')).emitTypeScript;
       if (emit !== undefined) {
-        const code = emit(source, kind | flags);
+        const code = emit(source, kind | flags | (meta === null ? 0 : explainEngine));
         if (typeof code === 'string') {
           const result = { backend: 'pulse', code, sourceMap: null, diagnostics: [] };
           // An interpreter line is rare; its line break is normalized where the other routes live.

@@ -637,7 +637,7 @@ static bool contains(const uint8_t *text, size_t size, const char *needle, bool 
   return false;
 }
 
-enum { emit_tsx = 1, emit_esm = 2, emit_classic = 4, emit_mapped = 16 };
+enum { emit_tsx = 1, emit_esm = 2, emit_classic = 4, emit_mapped = 16, emit_explain_engine = 32 };
 
 /* A source without @jsx text, or with one import-source pragma under the automatic runtime. */
 static bool jsx_pragma_supported(const uint8_t *source, uint32_t size, bool classic) {
@@ -905,7 +905,8 @@ static napi_value emit_typescript(napi_env env, napi_callback_info info) {
   const tmt_triple_slash_kind directive = maybe_trivia && tmt_leading_triple_slash_at(source, width, &known_first) ?
     tmt_triple_slash(source, width) : TMT_TRIPLE_SLASH_ABSENT;
   if (directive == TMT_TRIPLE_SLASH_OTHER) goto decline;
-  if (b0 == 'e' && !jsx && !(flags & emit_mapped) && input_ascii && ascii_star_barrel(source, size)) {
+  /* Engine details describe the extracted parser; keep that route when they are requested. */
+  if (b0 == 'e' && !jsx && !(flags & (emit_mapped | emit_explain_engine)) && input_ascii && ascii_star_barrel(source, size)) {
     output = (char *)source;
     length = size;
     output_owned = false;

@@ -26,8 +26,11 @@ function minifyJs(source, flags = FLAG.WHITESPACE | FLAG.SYNTAX | FLAG.IDENTIFIE
   if (!addon) {
     throw new Error('pulsec native minifier addon is unavailable; rebuild pulsec with `npm run build`');
   }
-  // Node's Buffer encoder is faster than writing UTF-8 through Node-API for large strings.
-  const input = typeof source === 'string' && source.length >= 16384 ? Buffer.from(source) : source;
+  // Use Node's faster Buffer encoder when the UTF-8 result is guaranteed to fit the native size limit.
+  // Each UTF-16 code unit contributes at most three bytes, including unpaired surrogates.
+  const input = typeof source === 'string' && source.length >= 16384 && source.length <= (0x3fffffff / 3)
+    ? Buffer.from(source)
+    : source;
   if (defineKeys && defineVals && defineKeys.length > 0) {
     return addon.minifyJs(input, flags, defineKeys, defineVals);
   }
