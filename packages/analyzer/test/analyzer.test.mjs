@@ -99,6 +99,9 @@ export { localX as exportedX, type User as UserAlias };
 
   const byName = new Map(res.exports.map(e => [e.name, e]));
   assert.equal(byName.get('a')?.declaration, 'const');
+  assert.equal(byName.get('a')?.kind, 'value');
+  assert.equal(byName.get('User')?.kind, 'type');
+  assert.equal(byName.get('default')?.kind, 'default');
   assert.equal(byName.get('b')?.declaration, 'let');
   assert.equal(byName.get('renamedC')?.declaration, 'let');
   assert.equal(byName.get('restObj')?.declaration, 'let');
