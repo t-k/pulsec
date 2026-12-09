@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-09
+
+### Changed
+
+- The compiler speeds up plain star re-export modules, long line comments, and string input containing literal U+FFFD. It also avoids retrying the same fast-strip route when its size check would give the same result.
+- The analyzer reuses the decoded name when two fields refer to the same byte range. The minifier uses Node.js Buffer encoding for long string inputs.
+- Unsplit ESM bundles omit unused namespace helpers and shorten safe namespace property reads while preserving live bindings and method receivers.
+- Released `@pulsec/analyzer@0.2.4`, `@pulsec/bundler@0.1.3`, and `@pulsec/minifier@0.1.3`. These versions require `pulsec ^0.4.8`.
+
 ## [0.4.7] - 2026-12-08
 
 ### Added
