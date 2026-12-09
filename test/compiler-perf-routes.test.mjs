@@ -45,3 +45,16 @@ test('default compilation preserves line-comment boundaries in the fast-strip si
     }
   }
 });
+
+test('fast-strip preserves literal replacement characters and declines isolated surrogates', () => {
+  const file = 'unicode.ts';
+  const program = value => '/* ' + 'x'.repeat(8192) + ' */\nexport const value: string = "' + value + '";';
+  const replacement = program('\uFFFD');
+  const result = compile(replacement, { file, details: true });
+  assert.equal(result.details.engine, 'native-fast-strip');
+  assert.equal(result.code, compile(Buffer.from(replacement), { file }).code);
+  for (const value of ['\uD800', '\uDC00']) {
+    const withSurrogate = compile(program(value), { file, details: true });
+    assert.notEqual(withSurrogate.details.engine, 'native-fast-strip');
+  }
+});

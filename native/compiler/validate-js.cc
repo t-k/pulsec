@@ -129,25 +129,6 @@ static bool valid_utf8(const uint8_t *text, size_t size, bool *ascii, bool *has_
   return true;
 }
 
-// Single-pass scan for UTF-8 replacement char (U+FFFD) and JS Unicode line terminators (U+2028/U+2029),
-// skipping 32-byte ASCII runs at a time.
-static bool has_disallowed_utf8_markers(const uint8_t *text, size_t size)
-{
-  size_t at = ascii_prefix(text, size);
-  while (at < size) {
-    const uint8_t b = text[at];
-    if (b < 0x80) {
-      at += ascii_prefix(text + at, size - at);
-      continue;
-    }
-    if (b == 0xef && size - at >= 3 && text[at + 1] == 0xbf && text[at + 2] == 0xbd) return true;
-    if (b == 0xe2 && size - at >= 3 && text[at + 1] == 0x80 &&
-        (text[at + 2] == 0xa8 || text[at + 2] == 0xa9)) return true;
-    at++;
-  }
-  return false;
-}
-
 static bool contains(const uint8_t *text, size_t size, const char *needle)
 {
   const size_t width = std::strlen(needle);
@@ -647,14 +628,15 @@ static void emit_fast_module_impl(const v8::FunctionCallbackInfo<v8::Value>& arg
       if (utf8_len < min_size || utf8_len > max_size) return;
       if (in_buf.size() < utf8_len) in_buf.resize(utf8_len < 65536 ? 65536 : utf8_len);
 #if V8_MAJOR_VERSION >= 13
-      input_str->WriteUtf8V2(isolate, reinterpret_cast<char *>(in_buf.data()), utf8_len,
-                             v8::String::WriteFlags::kReplaceInvalidUtf8);
+      input_str->WriteUtf8V2(isolate, reinterpret_cast<char *>(in_buf.data()), utf8_len, 0);
 #else
       input_str->WriteUtf8(isolate, reinterpret_cast<char *>(in_buf.data()), static_cast<int>(utf8_len), nullptr,
-                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+                           v8::String::NO_NULL_TERMINATION);
 #endif
-      /* Decline lone surrogates (replaced with U+FFFD) and JS Unicode line terminators U+2028/U+2029 */
-      if (has_disallowed_utf8_markers(in_buf.data(), utf8_len)) return;
+      /* V8 writes lone surrogates as invalid UTF-8 without the replacement flag.
+       * Validate the bytes to reject those and line separators while retaining literal U+FFFD. */
+      bool has_line_sep = false;
+      if (!valid_utf8(in_buf.data(), utf8_len, &ascii, &has_line_sep) || has_line_sep) return;
       /* Allow UTF-8 BOM on `.mts` even in mapped mode if the rest of the file is ASCII */
       const bool has_bom = esm && utf8_len >= 3 && in_buf[0] == 0xef && in_buf[1] == 0xbb && in_buf[2] == 0xbf;
       const bool ascii_after_bom = has_bom && ascii_prefix(in_buf.data() + 3, utf8_len - 3) == utf8_len - 3;
