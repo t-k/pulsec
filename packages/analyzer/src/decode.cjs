@@ -277,10 +277,11 @@ function decodeRawAnalysis(raw, source) {
           : (bf & REC_FLAG.NAMESPACE)
             ? 'namespace'
             : 'named';
+        const imported = impS !== NONE ? moduleName(impS, impE) : (bKind === 'default' ? 'default' : '*');
         bindings[b] = {
           kind: bKind,
-          imported: impS !== NONE ? moduleName(impS, impE) : (bKind === 'default' ? 'default' : '*'),
-          local: locS !== NONE ? moduleName(locS, locE) : '',
+          imported,
+          local: locS === NONE ? '' : (locS === impS && locE === impE ? imported : moduleName(locS, locE)),
           isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
         };
       }
@@ -309,9 +310,10 @@ function decodeRawAnalysis(raw, source) {
       const declId = raw[base + 7];
       const isDefault = (flags & REC_FLAG.DEFAULT) !== 0;
       const isType = (flags & REC_FLAG.TYPE_ONLY) !== 0;
+      const name = nameS !== NONE ? moduleName(nameS, nameE) : (isDefault ? 'default' : '');
       exportsList.push({
-        name: nameS !== NONE ? moduleName(nameS, nameE) : (isDefault ? 'default' : ''),
-        local: locS !== NONE ? moduleName(locS, locE) : null,
+        name,
+        local: locS === NONE ? null : (locS === nameS && locE === nameE ? name : moduleName(locS, locE)),
         kind: isDefault ? 'default' : (isType ? 'type' : 'value'),
         isType,
         declaration: DECL_KIND[declId] || 'none',
@@ -344,7 +346,7 @@ function decodeRawAnalysis(raw, source) {
           namespaceAlias = exported;
         }
         bindings[b] = {
-          imported: impS !== NONE ? moduleName(impS, impE) : '*',
+          imported: impS === NONE ? '*' : (impS === expS && impE === expE ? exported : moduleName(impS, impE)),
           exported,
           isType: (bf & REC_FLAG.TYPE_ONLY) !== 0,
         };
