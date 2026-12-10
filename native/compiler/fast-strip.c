@@ -1003,6 +1003,9 @@ static bool parse_type_param_list_in_parens(fs_t *p, uint32_t depth) {
 static bool consume_gt(fs_t *p) {
   if (tok_is_punc(p, '>')) return next_tok(p);
   if (p->tok.kind == TOK_OP2 && p->tok.ch == '>') {
+    /* Only the first `>` belongs to the type: shrink the token before next_tok records prev_end, so
+     * an erased span ending here keeps the `=` of `>=` / `=>` (TypeScript's reScanGreaterToken). */
+    p->tok.end = p->tok.start + 1;
     p->pos = p->tok.start + 1;
     p->allow_regex = false;
     return next_tok(p);

@@ -1,0 +1,6 @@
+Context	Closer	Spacing	Mode
+Var	GE	Tight	Module
+ArrowReturnParam	GE	Tight	Module
+ArrowReturnParam	USHR	Tight	TSXMap
+Field	SHR	Tight	TSX
+Var	GE	Spaced	Module

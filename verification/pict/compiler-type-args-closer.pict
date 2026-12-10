@@ -1,0 +1,4 @@
+Context: Var, Let, Param, Field, ArrowReturn, ArrowReturnParam
+Closer: GE, SHR, USHR
+Spacing: Tight, Spaced
+Mode: Module, TSX, TSXMap
