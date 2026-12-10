@@ -1,0 +1,7 @@
+Width: 2, 3, 4
+Bytes: Valid, BadSecond, BadThird, BadFourth
+Line: LF, CR, CRLF
+Offset: 3, 15, 16, 17, 31, 32
+
+IF [Width] = 2 THEN [Bytes] <> "BadThird" AND [Bytes] <> "BadFourth";
+IF [Width] = 3 THEN [Bytes] <> "BadFourth";

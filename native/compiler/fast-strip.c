@@ -1,6 +1,7 @@
 #include "fast-strip.h"
 #include "pal.h"
 #include "tmt_simd_scan.h"
+#include "utf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,6 +295,7 @@ typedef struct {
   unsigned jsx_helpers;
   bool edited;
   bool failed;
+  bool erasure_failed; /* Speculative parser restores cannot undo output edits. */
   bool allow_regex;
   bool has_runtime_mod;
   bool erased_any_stmt;
@@ -458,33 +460,28 @@ static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   while (i < last) {
     i = fs_blank_ascii_range(p->src, (uint8_t *)p->out, p->size, i, last);
     if (i >= last) break;
-    const uint8_t c = p->src[i];
-    if (record_runs) { p->failed = true; return; }
+    const size_t width = record_runs ? 0 : tmt_utf8_step(p->src, last, i);
+    if (width == 0) { p->erasure_failed = true; return; }
     /* Match Pulse's UTF-16 column-preserving whitespace blanking so unmapped and mapped
      * outputs stay byte-for-byte identical: 2B -> U+00A0, 3B -> U+2002, 4B -> ' ' + U+FEFF. */
-    if (c >= 0xc2U && c <= 0xdfU && i + 2U <= last) {
+    if (width == 2) {
       p->out[i] = (char)0xc2;
       p->out[i + 1U] = (char)0xa0;
       i += 2U;
       continue;
     }
-    if ((c & 0xf0U) == 0xe0U && i + 3U <= last) {
+    if (width == 3) {
       p->out[i] = (char)0xe2;
       p->out[i + 1U] = (char)0x80;
       p->out[i + 2U] = (char)0x82;
       i += 3U;
       continue;
     }
-    if (c >= 0xf0U && c <= 0xf4U && i + 4U <= last) {
-      p->out[i] = ' ';
-      p->out[i + 1U] = (char)0xef;
-      p->out[i + 2U] = (char)0xbb;
-      p->out[i + 3U] = (char)0xbf;
-      i += 4U;
-      continue;
-    }
-    p->failed = true;
-    return;
+    p->out[i] = ' ';
+    p->out[i + 1U] = (char)0xef;
+    p->out[i + 2U] = (char)0xbb;
+    p->out[i + 3U] = (char)0xbf;
+    i += 4U;
   }
   if (sep) p->out[first] = ';';
 }
@@ -4810,7 +4807,7 @@ static char *fast_strip_entry(const uint8_t *source, uint32_t size, uint32_t fir
   const bool parsed = fast_strip_body(&p, esm, false, 0, 0, 0) && !matches_declared_enum_qualifier(&p);
   free_enum_qualifiers(&scopes.enum_qualifier_refs);
   free_enum_qualifiers(&scopes.nested_enum_bindings);
-  if (!parsed) return NULL;
+  if (!parsed || p.erasure_failed) return NULL;
   if (!esm && !p.has_runtime_mod) return NULL;
   if (!p.has_runtime_stmt) {
     /* Type-only `.mts` module: emit `export {};\n` directly when comment-free;

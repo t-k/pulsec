@@ -161,7 +161,7 @@ PIDS=""
 verify_kernel_bg 1 "source-map.h" "$scratch/source_map_pal.c" tmt_map_units tmt_map_terminator &
 PIDS="$!"
 
-verify_kernel_bg 2 "dts.c" "native/compiler/dts.c" tmt_dts_utf8_step tmt_dts_valid_utf8 &
+verify_kernel_bg 2 "dts.c" "native/compiler/dts.c" tmt_utf8_step tmt_dts_valid_utf8 &
 PIDS="$PIDS $!"
 
 verify_kernel_bg 3 "dts-verify.h" "$scratch/dts_verify_pal.c" dv_step_budget dv_skip_ws &

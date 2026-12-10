@@ -1,0 +1,5 @@
+Width	Bytes	Line	Offset
+3	BadSecond	LF	3
+4	BadFourth	CRLF	15
+2	BadSecond	CR	16
+4	Valid	LF	31

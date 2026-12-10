@@ -39,7 +39,9 @@ try {
   const seeds = join(scratch, 'seeds');
   mkdirSync(seeds);
   const limit = Number(values['max-bytes']);
-  let count = 0;
+  // Regression for a truncated UTF-8 scalar followed by a newline in an erased type.
+  writeFileSync(join(seeds, 'fast-strip-truncated-utf8'), Buffer.from('290a6578706f727420636f6e737420613a2f2fe30a78', 'hex'));
+  let count = 1;
   for (const path of positionals) {
     const input = JSON.parse(readFileSync(path));
     for (const test of input.rows ?? input) {

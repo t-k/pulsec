@@ -203,7 +203,7 @@ schedule_proof "analyzer_push" "analyzer.c (an_push_rec stack->heap lifecycle & 
 schedule_proof "source_map" "source-map.h (VLQ roundtrip, UTF-16 units, terminators, reserve)" \
   "verification/cbmc/verify_source_map.c" "$INC_STD" "--unwind 16"
 
-schedule_proof "fast_strip_buf" "fast-strip.c (buf_grow & buf_append overflow/OOM)" \
+schedule_proof "fast_strip_buf" "fast-strip.c (buf_grow/buf_append overflow/OOM, blank_span UTF-8)" \
   "verification/cbmc/verify_fast_strip_buf.c" "$INC_STD" "--unwind 16 --object-bits 12"
 
 schedule_proof "dts_buf_lifecycle" "dts.c (dts_buf_t stack->heap lifecycle & overflow)" \

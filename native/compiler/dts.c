@@ -9,43 +9,13 @@
 #include <string.h>
 
 #include "dts-verify.h"
+#include "utf8.h"
 
 enum { tmt_dts_size_limit = 1048576U };
 
 /* ============================================================================
  * Utilities: UTF-8 validation, growable buffer, and zero-copy span hash set
  * ============================================================================ */
-
-static inline size_t tmt_dts_utf8_step(_array const uint8_t *text, size_t size, size_t at)
-  _requires(text._length == size && at < size)
-  _ensures(return <= 4 && return <= size - at)
-{
-  const uint8_t lead = text[at];
-  if (lead < 0x80) return 1;
-  if (lead >= 0xc2 && lead <= 0xdf) {
-    if (size - at < 2) return 0;
-    const uint8_t s = text[at + 1];
-    return (s >= 0x80 && s <= 0xbf) ? 2 : 0;
-  }
-  if ((lead & 0xf0) == 0xe0) {
-    if (size - at < 3) return 0;
-    const uint8_t s = text[at + 1];
-    const uint8_t low = lead == 0xe0 ? 0xa0 : 0x80;
-    const uint8_t high = lead == 0xed ? 0x9f : 0xbf;
-    if (s < low || s > high) return 0;
-    return ((text[at + 2] & 0xc0) == 0x80) ? 3 : 0;
-  }
-  if (lead >= 0xf0 && lead <= 0xf4) {
-    if (size - at < 4) return 0;
-    const uint8_t s = text[at + 1];
-    const uint8_t low = lead == 0xf0 ? 0x90 : 0x80;
-    const uint8_t high = lead == 0xf4 ? 0x8f : 0xbf;
-    if (s < low || s > high) return 0;
-    if ((text[at + 2] & 0xc0) != 0x80) return 0;
-    return ((text[at + 3] & 0xc0) == 0x80) ? 4 : 0;
-  }
-  return 0;
-}
 
 bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)
 {
@@ -65,7 +35,7 @@ bool tmt_dts_valid_utf8(_array const uint8_t *text, size_t size)
     while (at < size && text[at] < 0x80) at++;
     if (at >= size) break;
 #endif
-    const size_t step = tmt_dts_utf8_step(text, size, at);
+    const size_t step = tmt_utf8_step(text, size, at);
     if (step == 0) return false;
     at += step;
   }
