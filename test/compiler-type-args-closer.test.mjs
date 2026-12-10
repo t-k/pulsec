@@ -41,6 +41,30 @@ test('fast-strip keeps the token after a split type-argument closer', t => {
     assert.notEqual(run.stdout.trim(), 'declined', label);
     assert.equal(Buffer.from(run.stdout.trim(), 'hex').toString(), source.replace(annotation, ' '.repeat(annotation.length)), label);
   }
+
+  // With a JSX element, small unmapped TSX drops the erased span instead of blanking it; the `=`
+  // must survive there too (and in the mapped mode).
+  const withJsx = 'export const a: X<number>=1;\nexport const el = <div/>;\n';
+  for (const mode of [['tsx'], ['tsx-map']]) {
+    const run = spawnSync(probe, [...mode, Buffer.from(withJsx).toString('hex')], { encoding: 'utf8' });
+    const out = Buffer.from(run.stdout.trim(), 'hex').toString();
+    assert.match(out, /export const a\s*=1;/, `${mode} ${out}`);
+  }
+
+  // Comparisons that look like type arguments stay untouched; a type parameter default that
+  // ends in `>=` is erased with the whole parameter list.
+  const head = 'const a = 1, b = 2, c = 0;\n';
+  for (const [source, expected] of [
+    [head + 'export const r = a<b>=c;\n', head + 'export const r = a<b>=c;\n'],
+    [head + 'export const r = a < b >= c;\n', head + 'export const r = a < b >= c;\n'],
+    ['export function f<T extends Array<number>= number[]>(x: T) { return x; }\n',
+      'export function f' + ' '.repeat(35) + '(x   ) { return x; }\n'],
+  ]) {
+    for (const mode of Object.values(modes)) {
+      const run = spawnSync(probe, [...mode, Buffer.from(source).toString('hex')], { encoding: 'utf8' });
+      assert.equal(Buffer.from(run.stdout.trim(), 'hex').toString(), expected, `${mode} ${source}`);
+    }
+  }
 });
 
 test('bundleNative keeps `=` and `=>` after a type-argument closer', async () => {
