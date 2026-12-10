@@ -431,6 +431,18 @@ static inline void ensure_out(fs_t *p) {
   }
 }
 
+/* True when [first, last) is a sequence of well-formed UTF-8 scalars (ASCII fast-pathed). */
+static bool fs_span_valid_utf8(const uint8_t *src, uint32_t first, uint32_t last) {
+  uint32_t i = first;
+  while (i < last) {
+    if (src[i] < 0x80U) { i++; continue; }
+    const size_t width = tmt_utf8_step(src, last, i);
+    if (width == 0) return false;
+    i += (uint32_t)width;
+  }
+  return true;
+}
+
 static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   if (first >= last || last > p->size) return;
   if (p->lowering && first < p->flushed) { p->failed = true; return; }
@@ -438,6 +450,9 @@ static void blank_span(fs_t *p, uint32_t first, uint32_t last, bool sep) {
   /* In unmapped small/medium TSX files containing JSX tags, skip erased spans directly
    * in the output stream instead of copying the file into `p->out` and writing spaces. */
   if (p->has_jsx_tag && p->lb && !record_runs && !p->edited && p->size <= 65536 && first >= p->flushed) {
+    /* The span is dropped rather than blanked, but malformed UTF-8 still declines the module so
+     * every fast-strip mode accepts the same inputs. */
+    if (!fs_span_valid_utf8(p->src, first, last)) { p->erasure_failed = true; return; }
     if (!lb_flush_to(p, first)) { p->failed = true; return; }
     if (sep) {
       if (!BUF_LIT(p->lb, p->size, ";")) { p->failed = true; return; }

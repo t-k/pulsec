@@ -53,6 +53,23 @@ for (const scalar of [true, false]) {
       assert.equal(strip(source), 'declined', malformed);
     }
 
+    // TSX with a lowering buffer: unmapped small files drop erased spans instead of blanking them,
+    // and mapped files record runs. Both decline malformed UTF-8 and keep valid scalars working.
+    function stripTsx(mode, source) {
+      const run = spawnSync(probe, [mode, source.toString('hex')], { encoding: 'utf8' });
+      assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+      return run.stdout.trim();
+    }
+    const jsx = Buffer.from('xxx = 1;\nexport const el = <div/>;\n');
+    for (const [label, bytes] of [['truncated', 'e3'], ['bad continuation', 'e341'], ['lone continuation', '80']]) {
+      const source = Buffer.concat([Buffer.from('export const a://'), Buffer.from(bytes, 'hex'), Buffer.from('\n'), jsx]);
+      assert.equal(stripTsx('tsx', source), 'declined', `tsx ${label}`);
+      assert.equal(stripTsx('tsx-map', source), 'declined', `tsx-map ${label}`);
+    }
+    const validTsx = Buffer.concat([Buffer.from('export const a://'), Buffer.from('e38080', 'hex'), Buffer.from('\n'), jsx]);
+    assert.equal(Buffer.from(stripTsx('tsx', validTsx), 'hex').toString(),
+      'import { jsx as _jsx } from "react/jsx-runtime";\nexport const a\n = 1;\nexport const el =  _jsx("div", {});\n');
+
     // A string literal type leaves exactly one ASCII byte between the scalar and the span end.
     for (const width of [2, 3, 4]) {
       const source = Buffer.concat([prefix, Buffer.from(': "'), Buffer.from(encoding[width], 'hex'), Buffer.from('" = 1;\n')]);
