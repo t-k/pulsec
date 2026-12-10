@@ -100,6 +100,12 @@ for (const scalar of [true, false]) {
       const source = Buffer.from('export const v = 1;'.padEnd(length - 1, ' ') + '\n');
       for (const mode of modes) assert.equal(Buffer.from(run(mode, source), 'hex').toString().trimEnd().endsWith('export const v = 1;'), true, `${mode} ascii ${length}`);
     }
+    // Past the entry check: source-map recording still declines a non-ASCII scalar inside an erased
+    // annotation (blank_span's record_runs branch), while the ASCII twin succeeds.
+    const mapped = text => Buffer.from(`export const a: "${text}" = 1;\nexport const el = <div/>;\n`);
+    assert.equal(stripTsx('tsx-map', mapped('\u3042')), 'declined', 'tsx-map non-ASCII annotation');
+    assert.notEqual(stripTsx('tsx-map', mapped('a')), 'declined', 'tsx-map ASCII annotation');
+
     const arrow = Buffer.from('export const f = (): /*\u3000\n*/ number => 1;\n');
     assert.equal(Buffer.from(stripTsx('tsx', arrow), 'hex').toString(), 'export const f = ()  => 1;\n');
     const runtimeString = Buffer.from('export const v = "\u3000\u{10000}\u00e9";\n');
