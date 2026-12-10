@@ -70,6 +70,45 @@ for (const scalar of [true, false]) {
     assert.equal(Buffer.from(stripTsx('tsx', validTsx), 'hex').toString(),
       'import { jsx as _jsx } from "react/jsx-runtime";\nexport const a\n = 1;\nexport const el =  _jsx("div", {});\n');
 
+    // Lowering paths drop or rewrite source ranges without blank_span (multiline arrow return
+    // types, JSX type arguments, already emitted import specifiers, plain runtime strings), so the
+    // entry rejects malformed UTF-8 anywhere in the input, in every mode.
+    const modes = ['module', 'tsx', 'tsx-map'];
+    const run = (mode, source) => mode === 'module' ? strip(source) : stripTsx(mode, source);
+    for (const template of [
+      'export const f = (): /*S\n*/ number => 1;\n',
+      'export const el = <Comp</*S*/ number> />;\n',
+      'import { x /*S*/, y } from "m"; enum E { A }; const x = 1;\n',
+      'export const v = "S";\n',
+    ]) {
+      for (const bad of ['e3', '80', 'c0af', 'eda080']) {
+        const source = Buffer.from(template.replace('S', Buffer.from(bad, 'hex').toString('latin1')), 'latin1');
+        for (const mode of modes) assert.equal(run(mode, source), 'declined', `${mode} ${bad} ${JSON.stringify(template)}`);
+      }
+    }
+    // Malformed bytes as the last bytes of the input (no trailing newline), after 0-9 ASCII bytes
+    // so the 8-byte ASCII skip ends at every offset before them.
+    for (const bad of ['e3', 'e380', 'c2', 'f09080', '80']) {
+      for (let pad = 0; pad < 10; pad++) {
+        const source = Buffer.concat([Buffer.from('export const v = 1; //' + 'a'.repeat(pad)), Buffer.from(bad, 'hex')]);
+        for (const mode of modes) assert.equal(run(mode, source), 'declined', `${mode} trailing ${bad} pad ${pad}`);
+      }
+    }
+    // Pure-ASCII inputs whose length is and is not a multiple of 8, so the 8-byte skip ends exactly
+    // at the input end (a check that reads one byte past it shows up under AddressSanitizer).
+    for (let length = 23; length <= 33; length++) {
+      const source = Buffer.from('export const v = 1;'.padEnd(length - 1, ' ') + '\n');
+      for (const mode of modes) assert.equal(Buffer.from(run(mode, source), 'hex').toString().trimEnd().endsWith('export const v = 1;'), true, `${mode} ascii ${length}`);
+    }
+    const arrow = Buffer.from('export const f = (): /*\u3000\n*/ number => 1;\n');
+    assert.equal(Buffer.from(stripTsx('tsx', arrow), 'hex').toString(), 'export const f = ()  => 1;\n');
+    const runtimeString = Buffer.from('export const v = "\u3000\u{10000}\u00e9";\n');
+    for (const mode of modes) {
+      const out = run(mode, runtimeString);
+      assert.notEqual(out, 'declined', mode);
+      assert.ok(Buffer.from(out, 'hex').toString().endsWith('export const v = "\u3000\u{10000}\u00e9";\n'), mode);
+    }
+
     // A string literal type leaves exactly one ASCII byte between the scalar and the span end.
     for (const width of [2, 3, 4]) {
       const source = Buffer.concat([prefix, Buffer.from(': "'), Buffer.from(encoding[width], 'hex'), Buffer.from('" = 1;\n')]);
