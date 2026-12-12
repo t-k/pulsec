@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 92, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 91, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/trailing-slash/index.ts', 'c.redirect(url.toString(), 301)', 'c.redirect(url.toString(), 201)'],
+    ['middleware/trailing-slash/index.ts', 'new URL(c.req.url)', 'new URL(c.req.missing)'],
+    ['middleware/trailing-slash/index.ts', 'c.req.path.at(-1)', "c.req.path.at('x')"],
+    ['middleware/trailing-slash/index.ts', 'options.skip?.(c.req.path)', 'options.skip?.(1)'],
+    ['middleware/trailing-slash/index.ts', 'c.res.status === 404', "c.res.status === '404'"],
+    ['middleware/trailing-slash/index.ts', 'url.pathname.substring(0', 'url.pathname.substring(true'],
+    ['middleware/trailing-slash/index.ts', 'url.pathname +=', 'url.unknown +='],
+    ['middleware/trailing-slash/index.ts', 'c.res = c.redirect', 'c.req = c.redirect'],
     ['middleware/timeout/index.ts', 'new HTTPException(504', 'new HTTPException(204'],
     ['middleware/timeout/index.ts', "message: 'Gateway Timeout'", 'message: 504'],
     ['middleware/timeout/index.ts', 'exception(context)', 'exception(1)'],

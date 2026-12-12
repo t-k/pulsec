@@ -45,7 +45,7 @@ func (l classLinks) callbackContext(ref *ast.Node) *ast.Node {
 		return nil
 	}
 	fn := cont.Type()
-	if !ast.IsFunctionTypeNode(fn) || fn.TypeParameterList() != nil || len(fn.Parameters()) != 0 || !promiseAllowsVoid(fn.Type()) {
+	if !ast.IsFunctionTypeNode(fn) || fn.TypeParameterList() != nil || len(fn.Parameters()) != 0 || !promiseAllowsVoid(fn.Type()) || fn.Type().TypeArguments()[0].Kind != ast.KindVoidKeyword {
 		return nil
 	}
 	ctx := l.named(args[0].Type())
