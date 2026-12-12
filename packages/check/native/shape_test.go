@@ -81,3 +81,46 @@ func TestShapeBoundaries(t *testing.T) {
 		inferFixture(t, src, "", false)
 	}
 }
+
+func TestShapeMasks(t *testing.T) {
+	for i := 1; i <= 7; i++ {
+		for j := 1; j <= 7; j++ {
+			scope := shapeScope{budget: 1}
+			want := true
+			for bit := 1; bit <= 4; bit *= 2 {
+				if i&bit != 0 && j&bit == 0 {
+					want = false
+				}
+			}
+			if scope.fits(shapeMasks[i], shapeMasks[j]) != want {
+				t.Fatalf("assignment %d to %d", i, j)
+			}
+			if scope.fits(shapeMasks[i], shapeMasks[i]) {
+				t.Fatal("comparison exceeded its budget")
+			}
+		}
+	}
+}
+func TestShapeMixedProject(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.ts", "export const o = {value: 1};")
+	write("b.ts", "export const xs: number[] = [1, 2];")
+	write("c.ts", "export const invalid: {n: number} = {n: true}; debugger; Promise.resolve();")
+	for _, files := range []string{`["c.ts","a.ts","b.ts"]`, `["a.ts","b.ts","c.ts"]`} {
+		write("tsconfig.json", `{"compilerOptions":{"strict":true,"types":[],"skipLibCheck":true,"module":"esnext","moduleResolution":"bundler","target":"es2022"},"files":`+files+"}")
+		for _, mode := range []string{"check", "lint"} {
+			args := []string{mode, "--json"}
+			want, status := run(append(args, "--reference"))
+			got, code := run(args)
+			if code != 1 || code != status || string(got) != string(want) {
+				t.Fatalf("%s %s vs %s", mode, got, want)
+			}
+		}
+	}
+}

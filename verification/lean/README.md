@@ -15,3 +15,9 @@ The hit theorem additionally requires equality of every input captured by the ke
 The companion TLC model explores changes to the key, source, existence probe and directory listing. Its preferred dependency may be absent, making the listing observable only on the fallback path. Run it with `tla2tools -workers 1 CheckSnapshot` from a scratch directory containing both `verification/tla/CheckSnapshot.*` files.
 
 Both models assume a stable snapshot during a single validation and execution. They assume that the implementation captures all external observations and that equal fingerprints represent equal answers. Neither model verifies the JavaScript host, the hash function, nor the TypeScript compiler itself.
+
+## Structural checker
+
+Run `lean +leanprover/lean4:v4.36.0 verification/lean/Shape.lean` to check the primitive fragment. The three bits denote number, string and boolean. The theorems characterize assignment by membership inclusion, narrowing by disjoint partitions, and conditional types by distribution over their input constituents. The final theorem relates the two bit tests in the checker to that distribution when each branch has a constant result type. Zero represents the empty set in the model. Pulsec delegates uncertain or empty results to the compiler.
+
+The proof concerns mask semantics. It does not establish parser correctness, structural object compatibility, the correspondence of Go code to Lean, or equivalence with all TypeScript semantics. The Go tests independently enumerate nonempty assignment masks and compare accepted declarations with the compiler.

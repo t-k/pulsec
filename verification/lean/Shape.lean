@@ -81,4 +81,48 @@ theorem distributive_conditional (src test : Mask) (yes no : Atom → Mask) (b :
     · exact .inr (.inl h)
     · exact .inr (.inr h)
 
+/-- The two mask tests used by the Go implementation for constant branches. -/
+def selectMasks (src test yes no : Mask) : Mask :=
+  union (if intersection src test != 0 then yes else 0)
+        (if exclude src test != 0 then no else 0)
+
+private theorem nonemptyMask : ∀ m : Mask, m ≠ 0 ↔ ∃ a, contains m a := by
+  decide
+
+theorem selectMasks_spec (src test yes no : Mask) :
+    selectMasks src test yes no = distribute src test (fun _ => yes) (fun _ => no) := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  let b : Atom := ⟨i, hi⟩
+  change contains _ b = contains _ b
+  apply Bool.eq_iff_iff.mpr
+  rw [distributive_conditional, selectMasks, union_spec]
+  have pos : intersection src test ≠ 0 ↔ ∃ a, contains src a ∧ contains test a := by
+    simp only [nonemptyMask, intersection_spec]
+  have neg : exclude src test ≠ 0 ↔ ∃ a, contains src a ∧ ¬ contains test a := by
+    simp only [nonemptyMask, exclude_spec]
+  have zero : ¬ contains 0 b := by simp [contains]
+  constructor
+  · rintro (h | h)
+    · split at h
+      · rename_i present
+        obtain ⟨a, ha, ht⟩ := pos.mp (by simpa using present)
+        exact ⟨a, ha, by simpa [ht] using h⟩
+      · exact (zero h).elim
+    · split at h
+      · rename_i present
+        obtain ⟨a, ha, ht⟩ := neg.mp (by simpa using present)
+        exact ⟨a, ha, by simpa [ht] using h⟩
+      · exact (zero h).elim
+  · rintro ⟨a, ha, h⟩
+    by_cases ht : contains test a
+    · left
+      have hn := pos.mpr ⟨a, ha, ht⟩
+      rw [ite_eq_left (bne_iff_ne.mpr hn)]
+      simpa [ht] using h
+    · right
+      have hn := neg.mpr ⟨a, ha, ht⟩
+      rw [ite_eq_left (bne_iff_ne.mpr hn)]
+      simpa [ht] using h
+
 end Shape
