@@ -1,1 +1,1 @@
-export { compile, compileBatch, disposeCompilePool, emitDeclaration, verifyErasure } from './compiler.cjs';
+export { compile, compileBatch, createProject, disposeCompilePool, emitDeclaration, verifyErasure } from './compiler.cjs';

@@ -86,6 +86,7 @@ function detectCustomJsxSource(config, tsconfigOption) {
 function pulsecVitest(options = {}) {
   const tsconfigOption = options.tsconfig !== undefined ? options.tsconfig : true;
   const resolvedOptions = {
+    cacheDir: options.cacheDir,
     mode: options.mode || 'transform',
     target: options.target,
     module: options.module || 'preserve',

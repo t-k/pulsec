@@ -7,6 +7,21 @@ import { compile, emitDeclaration } from '../src/compiler.mjs';
 if (process.argv[2] === 'dts') {
   process.argv.splice(2, 1);
   await import('./pulsec-dts.mjs');
+} else if (process.argv[2] === 'doctor') {
+  try {
+    const { positionals, values } = parseArgs({ args: process.argv.slice(3), allowPositionals: true,
+      options: { json: { type: 'boolean' }, tsconfig: { type: 'string' } } });
+    const { default: project } = await import('../src/compiler-project.cjs');
+    const report = await project.doctor({
+      tsconfig: values.tsconfig ?? (positionals.length ? undefined : 'tsconfig.json'),
+      files: positionals.length ? positionals : undefined,
+    });
+    console.log(values.json ? JSON.stringify(report) : JSON.stringify(report, null, 2));
+    if (report.diagnostics.some(d => d.severity === 'error')) process.exitCode = 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 } else {
 try {
   const { positionals, values } = parseArgs({
@@ -18,6 +33,9 @@ try {
       jsx: { type: 'string' },
       'source-map': { type: 'boolean' },
       strip: { type: 'boolean' },
+      explain: { type: 'boolean' },
+      validation: { type: 'string' },
+      'cache-dir': { type: 'string' },
       dts: { type: 'boolean' },
       'experimental-decorators': { type: 'boolean' },
       'emit-decorator-metadata': { type: 'boolean' },
@@ -27,7 +45,7 @@ try {
   if (values.help) {
     console.log(
       'Usage:\n' +
-      '  pulsec [--dts] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
+      '  pulsec doctor [--json] [--tsconfig FILE] [files...]\n  pulsec [--dts] [--explain] [--validation strict] [--cache-dir DIR] [--target esnext|es2018|...] [--module preserve|esm|cjs] [--jsx automatic|classic|preserve] [--source-map] [--strip] [--experimental-decorators [--emit-decorator-metadata]] [--file NAME] <file|->\n' +
       '  pulsec dts --bundle [--out FILE] [--concurrency N] <entry.ts>\n' +
       '  pulsec dts --out-dir DIR [--root-dir DIR] [--concurrency N] <files-or-dirs...>',
     );
@@ -38,13 +56,25 @@ try {
     // The compiler reads a name with slashes. A backslash is a separator on Windows alone.
     const file = process.platform === 'win32' ? given.replaceAll('\\', '/') : given;
     const rawBytes = readFileSync(input === '-' ? 0 : input);
+    if (values.dts && (values.explain || values.validation !== undefined || values['cache-dir'] !== undefined)) {
+      throw new Error('--explain, --validation and --cache-dir require JavaScript emission');
+    }
+    const start = values.explain ? performance.now() : 0;
     const result = values.dts
       ? emitDeclaration(rawBytes, { file })
       : compile(rawBytes, {
+          details: values.explain, validation: values.validation, cacheDir: values['cache-dir'],
           file, target: values.target, module: values.module, jsx: values.jsx,
           mode: values.strip ? 'strip' : 'transform', sourceMap: values['source-map'],
           experimentalDecorators: values['experimental-decorators'], emitDecoratorMetadata: values['emit-decorator-metadata'],
         });
+    if (values.explain) {
+      console.error(JSON.stringify({
+        ...result.details, backend: result.backend, certification: result.certification,
+        inputBytes: rawBytes.length, elapsedMs: performance.now() - start,
+        sourceMap: !!result.sourceMap, diagnostics: result.diagnostics.map(d => d.code),
+      }));
+    }
     if (result.code === null) {
       for (const diagnostic of result.diagnostics) {
         // The name is shown as it was given.

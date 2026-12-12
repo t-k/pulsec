@@ -74,7 +74,7 @@ run_one_tlc() {
   fi
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[tlc %02d/10] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
+    printf '[tlc %02d/11] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -99,12 +99,12 @@ run_one_tlc() {
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${name}_"*.ok
     printf 'ok\n' >"$stamp"
-    printf '[tlc %02d/10] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
+    printf '[tlc %02d/11] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
     {
-      printf '[tlc %02d/10] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
+      printf '[tlc %02d/11] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
       tail -n 40 "${logf}.raw"
     } >"$logf"
     rm -f "${logf}.raw"
@@ -140,6 +140,7 @@ schedule_tlc() {
   ACTIVE=$((ACTIVE + 1))
 }
 
+schedule_tlc "ProjectCache" "ProjectCache.cfg" "ProjectCache.tla" 0
 schedule_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla" 0
 schedule_tlc "PublishPrebuilt" "PublishPrebuilt.cfg" "PublishPrebuilt.tla" 0
 schedule_tlc "PublishPrebuiltRerun" "PublishPrebuiltRerun.cfg" "PublishPrebuilt.tla" 0

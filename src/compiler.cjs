@@ -111,6 +111,20 @@ function defaultEngineForBackend(backend) {
 function compile(input, options) {
   if (options === undefined) return compileCore(input, undefined, null);
   const hasOpts = options !== null && typeof options === 'object';
+  if (hasOpts && options.validation !== undefined) {
+    if (options.validation !== 'strict' || (options.certification !== undefined && options.certification !== 'required')) {
+      const file = typeof options.file === 'string' ? options.file : 'input.ts';
+      return { backend: 'input', code: null, sourceMap: null, diagnostics: [{
+        file, code: 'INVALID_OPTION', severity: 'error', start: 0, end: 0,
+        message: "Expected validation: 'strict' with certification omitted or 'required'",
+      }] };
+    }
+    options = { ...options, certification: 'required' };
+  }
+  if (hasOpts && options.cacheDir !== undefined && !options.certify &&
+      (options.certification === undefined || options.certification === 'none')) {
+    return require('./compiler-cache.cjs').cachedCompile(input, options, compile);
+  }
   if (hasOpts &&
       options.fallback === undefined &&
       options.certification === undefined &&
@@ -378,3 +392,7 @@ exports.compileBatch = compileBatch;
 exports.disposeCompilePool = disposeCompilePool;
 exports.emitDeclaration = emitDeclaration;
 exports.verifyErasure = verifyErasure;
+
+exports.createProject = async function createProject(options) {
+  return require('./compiler-project.cjs').createProject(options);
+};

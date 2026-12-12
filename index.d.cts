@@ -46,9 +46,15 @@ export interface CompileDetails {
   engine: CompileEngine;
   validator: 'fstar-pulse' | 'none';
   fallback: boolean;
+  /** Present only when a disk cache lookup was attempted. */
+  cache?: 'hit' | 'miss';
 }
 
 export interface CompileOptions {
+  /** Enable a trusted local cache. Certified requests always bypass it. */
+  cacheDir?: string;
+  /** Require F* / Pulse certification of the emitted code. */
+  validation?: 'strict';
   /** Virtual file path used for dialect detection (.ts, .mts, .cts, .tsx, .js, .mjs, .cjs, .jsx) and source maps. Defaults to `'input.ts'`. */
   file?: string;
   /** Compilation mode. Defaults to `'transform'`. */
@@ -170,3 +176,22 @@ export function verifyErasure(
   source: string | Uint8Array,
   output: string | Uint8Array,
 ): ErasureCertification;
+
+export interface ProjectOptions {
+  cwd?: string;
+  tsconfig?: string;
+  files?: readonly string[];
+  compilerOptions?: Omit<CompileOptions, 'file'>;
+  cacheDir?: string;
+}
+
+export interface CompileProject {
+  readonly unsupportedOptions: string[];
+  readonly stats: { compiled: number; reused: number };
+  build(): Promise<Array<CompileResult & { file: string }>>;
+  update(file: string, source: string | Uint8Array): Promise<CompileResult & { file: string }>;
+  remove(file: string): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export function createProject(options?: ProjectOptions): Promise<CompileProject>;

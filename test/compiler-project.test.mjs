@@ -98,3 +98,18 @@ test('CLI diagnostics, explanation and strict validation', t => {
   writeFileSync(join(cwd,'b.ts'), 'export function f() {}');
   assert.equal(run('--validation','strict','b.ts').status, 1);
 });
+
+test('Vite and Vitest share persistent results across plugin instances', async t => {
+  const cacheDir = dir(t);
+  const { default: vite } = await import('../packages/vite/src/index.cjs');
+  const { default: vitest } = await import('../packages/vitest/src/index.cjs');
+  const id = join(cacheDir, 'test.ts');
+  function run(code, plugin = vite) {
+    return plugin({ cacheDir, tsconfig: false }).transform(code, id);
+  }
+  assert.match(run(src).code, /1/);
+  assert.equal(readdirSync(cacheDir).length, 1);
+  assert.deepEqual(run(src), run(src, vitest));
+  assert.match(run(src.replace('1','2'), vitest).code, /2/);
+  assert.equal(readdirSync(cacheDir).length, 2);
+});

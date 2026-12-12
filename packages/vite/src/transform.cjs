@@ -586,6 +586,7 @@ function createPulsecTransform(options = {}) {
       if (effEmitMeta) compileOpts.emitDecoratorMetadata = true;
       if (effUseDefineForClassFields !== undefined) compileOpts.useDefineForClassFields = effUseDefineForClassFields;
     }
+    if (options.cacheDir !== undefined) compileOpts.cacheDir = options.cacheDir;
     const res = compile(code, compileOpts);
 
     if (res.code === null) {

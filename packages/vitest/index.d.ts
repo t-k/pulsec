@@ -5,6 +5,8 @@ export type FilterPattern = string | RegExp | Array<string | RegExp> | ((id: str
 export interface PulsecVitestOptions {
   /** Compilation mode (default: `'transform'`). */
   mode?: CompileOptions['mode'];
+  /** Enable the compiler's persistent local cache. */
+  cacheDir?: string;
   /** ECMAScript target (default: `'esnext'`, skipping browser downleveling). */
   target?: CompileOptions['target'];
   /** Output module format (default: `'preserve'`). */

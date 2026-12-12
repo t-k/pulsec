@@ -7,6 +7,8 @@ declare namespace pulsecVitest {
 
   export interface PulsecVitestOptions {
     mode?: CompileOptions['mode'];
+  /** Enable the compiler's persistent local cache. */
+  cacheDir?: string;
     target?: CompileOptions['target'];
     module?: CompileOptions['module'];
     jsx?: CompileOptions['jsx'];
