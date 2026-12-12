@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 90, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 89, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/concurrent.ts', 'concurrency ||= DEFAULT_CONCURRENCY', "concurrency ||= 'no'"],
+    ['utils/concurrent.ts', 'pool.size', 'pool.length'],
+    ['utils/concurrent.ts', 'resolve(result)', 'resolve(42)'],
+    ['utils/concurrent.ts', 'run(fn, promise, resolve)', 'run(promise, fn, resolve)'],
+    ['utils/concurrent.ts', 'new Promise<T>', 'new Promise<number>'],
+    ['utils/concurrent.ts', 'await fn()', 'await fn(1)'],
+    ['utils/concurrent.ts', 'return promise as Promise<T>', 'return promise'],
+    ['utils/concurrent.ts', 'pool.add(marker)', 'pool.add(null)'],
     ['middleware/request-id/request-id.ts', 'limitLength = 255', "limitLength = '255'"],
     ['middleware/request-id/request-id.ts', 'generator(c)', 'generator(1)'],
     ['middleware/request-id/request-id.ts', 'c.req.header(headerName)', 'c.req.header(limitLength)'],

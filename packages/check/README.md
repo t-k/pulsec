@@ -145,7 +145,7 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 53 | 14 | 90 | 0 | 90 | 62 |
+| Hono | 54 | 14 | 89 | 0 | 89 | 61 |
 | ts-pattern | 17 | 2 | 1 | 0 | 1 | 0 |
 | jose | 79 | 0 | 26 | 0 | 26 | 14 |
 
