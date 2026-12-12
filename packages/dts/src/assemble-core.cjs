@@ -94,7 +94,6 @@ function decodeIdentifierEscapes(text) {
 // `D\u0061te` and `Date` are the same binding.
 const IDENTIFIER_SOURCE = String.raw`(?:[\p{ID_Start}$_]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})(?:[\p{ID_Continue}$\u200C\u200D]|\\u[\da-fA-F]{4}|\\u\{[\da-fA-F]+\})*`;
 const identifierPattern = (template, flags) => new RegExp(template.replaceAll('@ID', IDENTIFIER_SOURCE), flags);
-const IMPORT_TYPE_QUERY = identifierPattern(String.raw`^import\(\s*(["'])([^"']+)\1\s*\)(?:\.(@ID))?`, 'u');
 
 function isIdStartChar(c) {
   if (c < 128) return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
@@ -173,11 +172,62 @@ function identifierEscapeLength(text, i) {
   return m[1] !== undefined && parseInt(m[1], 16) > 0x10ffff ? 0 : m[0].length;
 }
 
+// Import options contain nested attribute objects. Quoted strings and comments may
+// contain braces or parentheses that do not terminate the query.
+function readImportType(text, start) {
+  const open = skipWsAndComments(text, start + 6);
+  if (text[open] !== '(') return null;
+  const specStart = skipWsAndComments(text, open + 1);
+  const literal = readQuotedString(text, specStart);
+  if (!literal) return null;
+  let pos = skipWsAndComments(text, literal.end);
+  if (text[pos] === ',') {
+    pos = skipWsAndComments(text, pos + 1);
+    if (text[pos] === '{') {
+      let depth = 1;
+      pos++;
+      while (pos < text.length && depth) {
+        pos = skipWsAndComments(text, pos);
+        const c = text[pos];
+        if (c === '"' || c === "'") {
+          const str = readQuotedString(text, pos);
+          if (!str) return null;
+          pos = str.end;
+          continue;
+        }
+        if (c === '{') depth++;
+        if (c === '}') depth--;
+        pos++;
+      }
+      pos = skipWsAndComments(text, pos);
+      if (text[pos] === ',') pos = skipWsAndComments(text, pos + 1);
+    }
+  }
+  if (text[pos] !== ')') return null;
+  let end = pos + 1;
+  let member = null;
+  const dot = skipWsAndComments(text, end);
+  if (text[dot] === '.') {
+    DTS_IDENTIFIER_AT.lastIndex = skipWsAndComments(text, dot + 1);
+    const name = DTS_IDENTIFIER_AT.exec(text);
+    if (name) {
+      member = decodeIdentifierEscapes(name[0]);
+      end = DTS_IDENTIFIER_AT.lastIndex;
+    }
+  }
+  return { spec: unescapeQuotedString(literal.raw), specStart, specEnd: literal.end, member, start, end };
+}
+
 // Syntactically extracts relative module specifiers from:
 // - `import ... from "./spec"` / `import "./spec"`
 // - `export ... from "./spec"` (including multiline `export *\n from "./spec"`)
 // - `import("./spec")` type queries
 function extractRelativeSpecifiers(sourceText) {
+  return scanModuleSpecifiers(sourceText, null);
+}
+
+// During rewriting only inline queries are relevant, including nested template types.
+function scanModuleSpecifiers(sourceText, visitInline) {
   const specs = [];
   const len = sourceText.length;
   let i = 0;
@@ -255,24 +305,17 @@ function extractRelativeSpecifiers(sourceText) {
     if (sourceText.startsWith('import', i) &&
         (i === 0 || !isIdPartChar(sourceText.charCodeAt(i - 1))) &&
         !isIdPartChar(sourceText.charCodeAt(i + 6) || 0)) {
-      const afterImp = skipWsAndComments(sourceText, i + 6);
-      if (sourceText[afterImp] === '(') {
-        const argPos = skipWsAndComments(sourceText, afterImp + 1);
-        const q = readQuotedString(sourceText, argPos);
-        if (q) {
-          const val = unescapeQuotedString(q.raw);
-          const closePos = skipWsAndComments(sourceText, q.end);
-          if (sourceText[closePos] === ')' && isRelativeSpec(val)) {
-            specs.push(val);
-          }
-          i = closePos + 1;
-          continue;
-        }
+      const query = readImportType(sourceText, i);
+      if (query) {
+        if (visitInline) visitInline(query);
+        else if (isRelativeSpec(query.spec)) specs.push(query.spec);
+        i = query.end;
+        continue;
       }
     }
 
     // Top-level `import ...` or `export ... from "..."`
-    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 &&
+    if (!visitInline && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 &&
         (sourceText.startsWith('import', i) || sourceText.startsWith('export', i)) &&
         (i === 0 || !isIdPartChar(sourceText.charCodeAt(i - 1))) &&
         !isIdPartChar(sourceText.charCodeAt(i + 6) || 0)) {
@@ -307,7 +350,14 @@ function extractRelativeSpecifiers(sourceText) {
         const ch = sourceText[j];
         if (ch === '\\') { j = skipIdentifierEscape(sourceText, j); continue; }
         if (ch === '{') { dBrace++; j++; continue; }
-        if (ch === '}') { if (dBrace > 0) dBrace--; j++; continue; }
+        if (ch === '}') {
+          if (dBrace > 0) dBrace--;
+          j = skipWsAndComments(sourceText, j + 1);
+          // A local export list can end without a semicolon. Leave the next
+          // statement to the outer scanner unless this is a re-export.
+          if (!dtsKeywordAt(sourceText, j, 'from')) break;
+          continue;
+        }
         if (ch === ';' && dBrace === 0) { j++; break; }
         if (dBrace === 0 && sourceText.startsWith('from', j) &&
             !isIdPartChar(sourceText.charCodeAt(j + 4) || 0)) {
@@ -1031,132 +1081,39 @@ function rebaseExternalSpec(entryFile, fromFile, spec) {
   return rel.startsWith('.') ? rel : `./${rel}`;
 }
 
-function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics, resolveSpec, entryFile) {
-  if (!stmt.includes('import(')) return stmt;
-  const len = stmt.length;
+function rewriteInlineImportTypes(stmt, filePath, fileMap, resolveExportFn, diagnostics, resolveSpec, entryFile, externalQueries) {
+  if (!stmt.includes('import')) return stmt;
   let out = '';
   let lastCopy = 0;
-  let i = 0;
-  let braceDepth = 0;
-  const templateBraceStack = [];
-  while (i < len) {
-    const ch = stmt[i];
-    if (ch === '/' && stmt[i + 1] === '/') {
-      i += 2;
-      while (i < len && stmt[i] !== '\n' && stmt[i] !== '\r' && stmt[i] !== '\u2028' && stmt[i] !== '\u2029') i++;
-      continue;
-    }
-    if (ch === '/' && stmt[i + 1] === '*') {
-      const end = stmt.indexOf('*/', i + 2);
-      i = end < 0 ? len : end + 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      const s = readQuotedString(stmt, i);
-      i = s ? s.end : i + 1;
-      continue;
-    }
-    if (ch === '`') {
-      i++;
-      let hitExpr = false;
-      while (i < len && stmt[i] !== '`') {
-        if (stmt[i] === '\\') { i += 2; continue; }
-        if (stmt[i] === '$' && stmt[i + 1] === '{') {
-          i += 2;
-          braceDepth++;
-          templateBraceStack.push(braceDepth);
-          hitExpr = true;
-          break;
-        }
-        i++;
+  scanModuleSpecifiers(stmt, ({ spec, member, start, end, specStart, specEnd }) => {
+    const res = resolveSpec
+      ? resolveSpec(filePath, spec)
+      : { path: resolveModuleSpec(filePath, spec, fileMap), external: !isRelativeSpec(spec) };
+    if (res.external) {
+      const rebased = entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec;
+      if (isRelativeSpec(rebased)) externalQueries.add(rebased);
+      if (rebased !== spec) {
+        out += stmt.slice(lastCopy, specStart) + JSON.stringify(rebased);
+        lastCopy = specEnd;
       }
-      if (!hitExpr && i < len && stmt[i] === '`') i++;
-      continue;
+      return;
     }
-    if (ch === '\\') { i = skipIdentifierEscape(stmt, i); continue; }
-    if (ch === '{') { braceDepth++; i++; continue; }
-    if (ch === '}') {
-      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
-        templateBraceStack.pop();
-        if (braceDepth > 0) braceDepth--;
-        i++;
-        let hitExpr = false;
-        while (i < len && stmt[i] !== '`') {
-          if (stmt[i] === '\\') { i += 2; continue; }
-          if (stmt[i] === '$' && stmt[i + 1] === '{') {
-            i += 2;
-            braceDepth++;
-            templateBraceStack.push(braceDepth);
-            hitExpr = true;
-            break;
-          }
-          i++;
-        }
-        if (!hitExpr && i < len && stmt[i] === '`') i++;
-        continue;
-      }
-      if (braceDepth > 0) braceDepth--;
-      i++;
-      continue;
+    if (!res.path) {
+      diagnostics.push({ file: filePath, code: 'UNRESOLVED_MODULE', severity: 'error', message: `Cannot resolve module "${spec}"`, start: 0, end: 0 });
+      return;
     }
-    if (ch === 'i' && stmt.startsWith('import', i)) {
-      const prevOk = i === 0 || !isIdPartChar(stmt.charCodeAt(i - 1));
-      if (prevOk) {
-        const tail = stmt.slice(i);
-        const m = IMPORT_TYPE_QUERY.exec(tail);
-        if (m) {
-          const full = m[0];
-          const spec = m[2];
-          const member = m[3] ? decodeIdentifierEscapes(m[3]) : null;
-          const res = resolveSpec
-            ? resolveSpec(filePath, spec)
-            : (isRelativeSpec(spec) ? { path: resolveModuleSpec(filePath, spec, fileMap), external: false } : { path: null, external: true });
-          let replacement = full;
-          if (res.external) {
-            const rebased = entryFile ? rebaseExternalSpec(entryFile, filePath, spec) : spec;
-            if (rebased !== spec) {
-              replacement = member ? `import(${m[1]}${rebased}${m[1]}).${member}` : `import(${m[1]}${rebased}${m[1]})`;
-            }
-          } else if (member) {
-            const target = res.path;
-            if (!target) {
-              diagnostics.push({
-                file: filePath,
-                code: 'UNRESOLVED_MODULE',
-                severity: 'error',
-                message: `Cannot resolve module "${spec}"`,
-                start: 0,
-                end: 0,
-              });
-            } else {
-              const resolved = resolveExportFn(target, member);
-              if (!resolved) {
-                diagnostics.push({
-                  file: filePath,
-                  code: 'UNRESOLVED_EXPORT',
-                  severity: 'error',
-                  message: `Module "${target}" does not export "${member}"`,
-                  start: 0,
-                  end: 0,
-                });
-              } else {
-                replacement = resolved.globalName;
-              }
-            }
-          }
-          if (replacement !== full) {
-            out += stmt.slice(lastCopy, i) + replacement;
-            i += full.length;
-            lastCopy = i;
-            continue;
-          }
-          i += full.length;
-          continue;
-        }
-      }
+    if (!member) {
+      diagnostics.push({ file: filePath, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Cannot inline the entire module "${spec}" without a named member`, start: 0, end: 0 });
+      return;
     }
-    i++;
-  }
+    const resolved = resolveExportFn(res.path, member);
+    if (!resolved) {
+      diagnostics.push({ file: filePath, code: 'UNRESOLVED_EXPORT', severity: 'error', message: `Module "${res.path}" does not export "${member}"`, start: 0, end: 0 });
+      return;
+    }
+    out += stmt.slice(lastCopy, start) + resolved.globalName;
+    lastCopy = end;
+  });
   return lastCopy === 0 ? stmt : out + stmt.slice(lastCopy);
 }
 
@@ -3556,6 +3513,8 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
   const globalScriptChunks = [];
   const inlineExportedMerge = new Map();
 
+  // The resolver matches the original path, which may differ after rebasing.
+  const externalQueries = new Set();
   const resolveInlineExportForQuery = (targetFile, memberName) => {
     const r = resolveSymbol(targetFile, memberName, new Set(), true);
     if (!r) return null;
@@ -3573,7 +3532,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     }
     if (isGlobalScript(file)) {
       for (const d of mod.decls) {
-        const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec, entry);
+        const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec, entry, externalQueries);
         globalScriptChunks.push(rewritten.replace(/^declare\s+/, ''));
       }
       continue;
@@ -3582,7 +3541,7 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     if (diagnostics.length) return { code: null, diagnostics };
     for (const d of mod.decls) {
       const gname = d.name ? symbolGlobalName.get(`${file}#${d.name}`) : (d.syntheticName || null);
-      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec, entry);
+      const rewritten = rewriteInlineImportTypes(d.raw, file, fileMap, resolveInlineExportForQuery, diagnostics, resolveSpec, entry, externalQueries);
 
       if (file === entry && d.isDefault && namesExplicitly(entryMod, 'default')) {
         chunks.push(rewritten);
@@ -3988,7 +3947,16 @@ function assembleBundle(entry, order, dtsByFile, fileMap, resolveSpec) {
     chunks.push('export {};');
   }
 
-  return { code: chunks.join('\n') + '\n', diagnostics: [] };
+  const code = chunks.join('\n') + '\n';
+  // Synthetic namespace members can be emitted outside the declaration pass.
+  if (code.includes('import') && code.includes('(')) {
+    scanModuleSpecifiers(code, ({ spec }) => {
+      if (!isRelativeSpec(spec)) return;
+      if (externalQueries.has(spec)) return;
+      diagnostics.push({ file: entry, code: 'UNSUPPORTED_IMPORT_TYPE', severity: 'error', message: `Bundled declaration still references internal module "${spec}"`, start: 0, end: 0 });
+    });
+  }
+  return { code: diagnostics.length ? null : code, diagnostics };
 }
 
 function normalizeFileMap(rawFiles) {

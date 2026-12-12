@@ -52,7 +52,11 @@ test('local export boundary respects multiline from clauses and ignores literal 
 });
 
 test('a local module type without a representable binding must not escape the bundle', () => {
-  const result = bundleDeclarationsSync(options('export type Whole = typeof import( /* v */ "./dep.js");'));
-  assert.equal(result.code, null);
-  assert.equal(result.diagnostics[0].code, 'UNSUPPORTED_IMPORT_TYPE');
+  for (const suffix of ['', '[Key]']) {
+    const input = options(`type Key = "X"; export type Whole = typeof import( /* v */ "./dep.js")${suffix};`);
+    input.files['dep.d.ts'] = 'export declare const X: 1;';
+    const result = bundleDeclarationsSync(input);
+    assert.equal(result.code, null);
+    assert.equal(result.diagnostics[0].code, 'UNSUPPORTED_IMPORT_TYPE');
+  }
 });
