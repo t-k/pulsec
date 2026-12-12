@@ -21,7 +21,7 @@ packages/check/build/pulsec-native lint -p . --rule no-debugger
 packages/check/build/pulsec-native lint -p . --rule no-floating-promises --cache-dir ../pulsec-cache
 ```
 
-The native runner reports findings in tsconfig root-file order. When every input passes the independent closed-module checker, its grammar excludes debugger and standalone expression statements, so the two built-in rules can return immediately. Use `--reference` to force the regular visitors. Selecting only `no-debugger` skips type checking. The typed rule uses the pinned TypeScript Go checker, which may differ from your installed TypeScript. Use the Node.js CLI for custom rules, configuration modules, fixes, watch mode and editor integrations.
+The native runner reports findings in tsconfig root-file order. When every input passes the independent closed-module checker, its grammar excludes debugger and standalone expression statements, so the two built-in rules can return immediately. Use `--reference` to force the regular visitors. For mixed projects, the floating-promise visitor only acquires a checker when a rule actually requests a type. For example, explicit void discards and assignments can be classified syntactically. Set `PULSEC_NATIVE_STATS=1` to inspect the file count in `TypedLint`. Selecting only `no-debugger` skips type checking. The typed rule uses the pinned TypeScript Go checker, which may differ from your installed TypeScript. Use the Node.js CLI for custom rules, configuration modules, fixes, watch mode and editor integrations.
 
 ## Custom rules
 

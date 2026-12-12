@@ -64,6 +64,7 @@ func TestModuleMatrix(t *testing.T) {
 }
 func TestModuleConstants(t *testing.T) {
 	for _, src := range []string{
+		`export const data = {hello:"world"} as const;`,
 		"// generated\nexport const config = { abortEarly: true } as const;",
 		"export const version = {major: 4,minor: 6,patch: 7 as number,} as const;",
 		"/** @public */ export const Kind = {A:'a', B:'b'} as const; export type Kind = (typeof Kind)[keyof typeof Kind];",
@@ -79,6 +80,7 @@ func TestModuleConstants(t *testing.T) {
 		"/// <reference path='missing.ts'/>\nexport const x=1;",
 		"export const o={x: 1,x: 2} as const;",
 		"export const x = 1 as string;",
+		"export const x = {key:missing} as const;",
 		"export const x = 1 as const; export type T = (typeof x)[keyof typeof missing];",
 		"export const x = 1; export const x = 2;",
 		"export const bad = {x:1} /*",
