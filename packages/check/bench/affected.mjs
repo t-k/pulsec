@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 89, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 88, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,12 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/context-storage/index.ts', 'new AsyncLocalStorage<Context>', 'new AsyncLocalStorage<number>'],
+    ['middleware/context-storage/index.ts', 'asyncLocalStorage.run(c, next)', 'asyncLocalStorage.run(c, 42)'],
+    ['middleware/context-storage/index.ts', 'asyncLocalStorage.getStore()', 'asyncLocalStorage.getStore(1)'],
+    ['middleware/context-storage/index.ts', 'const context = tryGetContext<E>()', 'const context = tryGetContext<number>()'],
+    ['middleware/context-storage/index.ts', 'if (!context)', 'if (context)'],
+    ['middleware/context-storage/index.ts', 'return context\n', 'return 42\n'],
     ['utils/concurrent.ts', 'concurrency ||= DEFAULT_CONCURRENCY', "concurrency ||= 'no'"],
     ['utils/concurrent.ts', 'pool.size', 'pool.length'],
     ['utils/concurrent.ts', 'resolve(result)', 'resolve(42)'],
