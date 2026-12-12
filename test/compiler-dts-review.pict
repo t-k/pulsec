@@ -1,0 +1,4 @@
+Prefix: none, semi, asi
+Trivia: plain, block, line, spaced
+Mode: none, require, import
+API: sync, async
