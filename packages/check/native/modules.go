@@ -312,9 +312,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 	return standardNames{symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
 }
 
-// Accept only exported constants with closed initializers and type queries
-// that refer to an earlier constant in this module.
-func symbolConstants(f *ast.SourceFile) (ok bool) {
+// Symbol initializers require an unshadowed standard constructor.
+func symbolConstants(f *ast.SourceFile) bool {
 	text := f.Text()
 	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
 		return false
@@ -484,14 +483,17 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			continue
 		}
 		if enabled && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
-			if (!augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]) && len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && (ast.IsExportDeclaration(f.Statements.Nodes[0]) || ast.IsImportDeclaration(f.Statements.Nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
+			// A group is verified atomically, so one contributor witnesses the group.
+			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
+			nodes := f.Statements.Nodes
+			if canForward && len(f.Imports()) > 0 && len(nodes) > 0 && (ast.IsExportDeclaration(nodes[0]) || ast.IsImportDeclaration(nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
 				continue
 			}
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = linkedExport(p, f, augmented, names.exclude) || interfaceAlias(p, f, augmented) || importedSignature(p, f, augmented)
+					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented)
 				} else {
 					local = literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}

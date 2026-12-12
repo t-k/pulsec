@@ -16,7 +16,7 @@ type signatures struct {
 
 func importedSignature(program *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool) bool {
 	stmts := f.Statements.Nodes
-	if len(stmts) < 2 || len(f.Imports()) != 1 || !ast.IsImportDeclaration(stmts[0]) || !ast.IsTypeAliasDeclaration(stmts[1]) || !safeModuleText(f.Text()) {
+	if len(stmts) < 2 || len(stmts) > 32 || len(f.Diagnostics()) != 0 || len(f.Imports()) != 1 || !ast.IsImportDeclaration(stmts[0]) || !ast.IsTypeAliasDeclaration(stmts[1]) || !safeModuleText(f.Text()) {
 		return false
 	}
 	imp := stmts[0].AsImportDeclaration()
@@ -37,12 +37,16 @@ func importedSignature(program *compiler.Program, f *ast.SourceFile, augmented m
 	if !validBinding(name) || decl == nil || !ast.IsClassDeclaration(decl) && !ast.IsInterfaceDeclaration(decl) {
 		return false
 	}
+	body := f.Text()[stmts[0].End():]
+	if ast.IsInterfaceDeclaration(decl) && len(decl.TypeParameters()) != 0 && interfaceAlias(program, target, decl, name, body, augmented) {
+		return true
+	}
 	for _, param := range decl.TypeParameters() {
 		if param.AsTypeParameterDeclaration().DefaultType == nil {
 			return false
 		}
 	}
-	return closedSignatures(f.Text()[stmts[0].End():], name)
+	return closedSignatures(body, name)
 }
 
 func (s signatures) record(optional bool) {

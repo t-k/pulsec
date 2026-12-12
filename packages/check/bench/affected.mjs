@@ -12,11 +12,26 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 137, 'ts-pattern': 16, jose: 97 }
+const semanticBudget = { hono: 128, 'ts-pattern': 15, jose: 64 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
   jose: ['util/errors.ts', 'export class JOSEError extends', 'class JOSEError extends'],
+}
+// Change a premise of each independent check. Each edit must produce an
+// error, including when the conflicting declaration is in the standard library.
+const diagnostics = {
+  hono: [
+    ['middleware/request-id/index.ts', 'extends RequestIdVariables', 'extends MissingVariables'],
+    ['jsx/constants.ts', 's?: (onChange', 's: (onChange'],
+    ['helper/conninfo/types.ts', '=> ConnInfo', '=> MissingInfo'],
+  ],
+  'ts-pattern': [
+    ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
+  ],
+  jose: [
+    ['index.ts', 'export const cryptoRuntime', 'declare global { interface String { at: number } }\nexport const cryptoRuntime'],
+  ],
 }
 const work = mkdtempSync(join(tmpdir(), 'pulsec-affected-'))
 try {
@@ -32,10 +47,10 @@ try {
     const publicSource = readFileSync(common, 'utf8')
     assert.ok(publicSource.includes(before))
     for (const mode of ['check', 'lint']) {
-      function run(binary, reference) {
+      function run(binary, reference, cache = true) {
         const args = [mode, '--json', '-p', config]
         if (reference) args.push('--reference')
-        else args.push('--cache-dir', join(work, project + '-' + mode + '-' + binary))
+        else if (cache) args.push('--cache-dir', join(work, project + '-' + mode + '-' + binary))
         const start = performance.now()
         const { stdout, stderr, status } = spawnSync(resolve(binary), args, {
           cwd, encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '1' },
@@ -75,6 +90,23 @@ try {
       }
       writeFileSync(path, original)
       writeFileSync(common, publicSource)
+      if (mode === 'check') {
+        for (const [relative, match, replacement] of diagnostics[project]) {
+          const target = join(cwd, 'src', relative)
+          const text = readFileSync(target, 'utf8')
+          assert.ok(text.includes(match), relative)
+          writeFileSync(target, text.replace(match, replacement))
+          const ref = run('pulsec-native', true)
+          const result = run('pulsec-native', false, false)
+          assert.equal(ref.status, 1, relative)
+          assert.equal(result.status, ref.status, relative)
+          assert.deepEqual(result.reports, ref.reports, relative)
+          assert.equal(result.stats.Reused, 0)
+          if (project === 'jose') assert.equal(result.stats.Ambient, 0)
+          console.log(project, 'diagnostics', relative, result.reports.length)
+          writeFileSync(target, text)
+        }
+      }
     }
   }
 } finally {

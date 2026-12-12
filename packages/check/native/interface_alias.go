@@ -8,29 +8,7 @@ import (
 // Type-only imports can participate in cycles through interface members. The
 // signature is sufficient for checking a reference to an interface
 // without expanding any members or following their references back to us.
-func interfaceAlias(program *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool) (ok bool) {
-	stmts := f.Statements.Nodes
-	if len(stmts) < 2 || len(stmts) > 32 || len(f.Imports()) != 1 || !ast.IsImportDeclaration(stmts[0]) || !ast.IsTypeAliasDeclaration(stmts[1]) || !safeModuleText(f.Text()) || len(f.Diagnostics()) != 0 {
-		return false
-	}
-	imp := stmts[0].AsImportDeclaration()
-	if stmts[0].Modifiers() != nil || imp.Attributes != nil || imp.ImportClause == nil {
-		return false
-	}
-	clause := imp.ImportClause.AsImportClause()
-	if clause.PhaseModifier != ast.KindTypeKeyword || clause.Name() != nil || clause.NamedBindings == nil || !ast.IsNamedImports(clause.NamedBindings) {
-		return false
-	}
-	items := clause.NamedBindings.AsNamedImports().Elements.Nodes
-	if len(items) != 1 || items[0].AsImportSpecifier().IsTypeOnly {
-		return false
-	}
-	local := items[0].Name().Text()
-	target := localTarget(program, f, imp.ModuleSpecifier, augmented)
-	decl := uniqueExport(target, originalName(items[0]))
-	if !validBinding(local) || decl == nil || !ast.IsInterfaceDeclaration(decl) || len(decl.TypeParameters()) == 0 {
-		return false
-	}
+func interfaceAlias(program *compiler.Program, target *ast.SourceFile, decl *ast.Node, local, body string, augmented map[*ast.SourceFile]bool) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			if _, bad := r.(shapeUnsupported); !bad {
@@ -39,7 +17,7 @@ func interfaceAlias(program *compiler.Program, f *ast.SourceFile, augmented map[
 			ok = false
 		}
 	}()
-	p := shapeParser{rest: f.Text()[stmts[0].End():], comments: true}
+	p := shapeParser{rest: body, comments: true}
 	p.next()
 	aliases := map[string]bool{}
 	imported := false
