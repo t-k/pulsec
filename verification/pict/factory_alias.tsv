@@ -1,0 +1,6 @@
+Arity	Symbol	Infer
+exact	same	local
+short	same	local
+exact	other	local
+exact	same	escaped
+short	other	escaped

@@ -86,9 +86,14 @@ func checkWalkFlow(t *testing.T, lib, src string, valid bool) {
 
 func compareWalk(t *testing.T, lib, src string, valid, local bool) {
 	t.Helper()
+	compareWalkKeys(t, walkKeyLib, lib, src, valid, local)
+}
+
+func compareWalkKeys(t *testing.T, keys, lib, src string, valid, local bool) {
+	t.Helper()
 	t.Chdir(t.TempDir())
 	writeAffected(t, "tsconfig.json", `{"compilerOptions":{"module":"ESNext","moduleResolution":"bundler","strict":true,"skipLibCheck":true,"target":"ESNext","declaration":true,"types":[]}}`)
-	writeAffected(t, "keys.ts", walkKeyLib)
+	writeAffected(t, "keys.ts", keys)
 	writeAffected(t, "lib.ts", lib)
 	writeAffected(t, "main.ts", src)
 	var got, ref moduleStats

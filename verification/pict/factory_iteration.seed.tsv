@@ -1,0 +1,6 @@
+Collection	Argument	Source
+set	valid	local
+map	valid	local
+record	valid	local
+map	bad	local
+record	valid	missing

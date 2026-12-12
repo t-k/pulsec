@@ -13,13 +13,15 @@ type factoryScope struct {
 	builder        string
 	guard, exclude *ast.Node
 	scalars        map[string]ast.Kind
+	operators      map[string]factoryOperator
+	iterations     map[string]string
 }
 
 func factoryGuard(l classLinks, names standardNames) bool {
 	f := l.home
 	nodes := f.Statements.Nodes
 	o := l.program.Options()
-	if len(nodes) < 5 || len(nodes) > 128 || !ast.IsImportDeclaration(nodes[0]) || !strings.Contains(f.Text(), " is infer ") || !names.symbol || names.globals == nil || !names.globals.iterable || !names.globals.emptyErrorBase() || o.GetEmitScriptTarget() < core.ScriptTargetES2020 || o.NoUnusedLocals.IsTrue() || o.NoUnusedParameters.IsTrue() || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || !safeModuleText(f.Text()) {
+	if len(nodes) < 5 || len(nodes) > 128 || !ast.IsImportDeclaration(nodes[0]) || !strings.Contains(f.Text(), " is infer ") || !names.symbol || names.globals == nil || !names.globals.iterable || !names.globals.emptyErrorBase() || o.GetEmitScriptTarget() < core.ScriptTargetES2020 || o.NoUnusedLocals.IsTrue() || o.NoUnusedParameters.IsTrue() || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || !symbolicText(f) {
 		return false
 	}
 	for _, k := range []string{"Boolean", "BooleanConstructor", "String", "Number", "NumberConstructor", "RegExp", "Symbol", "undefined"} {
@@ -29,9 +31,11 @@ func factoryGuard(l classLinks, names standardNames) bool {
 	}
 	l.used = map[string]bool{}
 	s := factoryScope{
-		walkScope: walkScope{guardScope: guardScope{links: l}, symbols: symbolicScope{names: names}},
-		bindings:  exportScope{program: l.program, file: f, augmented: l.augmented, locals: map[string]publicBinding{}, exports: map[string]bool{}},
-		scalars:   map[string]ast.Kind{},
+		walkScope:  walkScope{guardScope: guardScope{links: l, namespaces: map[string]*ast.SourceFile{}, aliases: map[string]*ast.Node{}}, symbols: symbolicScope{names: names}},
+		bindings:   exportScope{program: l.program, file: f, augmented: l.augmented, locals: map[string]publicBinding{}, exports: map[string]bool{}},
+		scalars:    map[string]ast.Kind{},
+		operators:  map[string]factoryOperator{},
+		iterations: map[string]string{},
 	}
 	for i := 0; i < len(nodes); i++ {
 		n := nodes[i]
@@ -47,6 +51,12 @@ func factoryGuard(l classLinks, names standardNames) bool {
 			if n.Modifiers() != nil || !s.bindings.addExport(n.AsExportDeclaration()) {
 				return false
 			}
+		case ast.KindTypeAliasDeclaration:
+			key := n.Name().Text()
+			if !localIdentifier(n.Name()) || f.Locals[key] == nil || len(f.Locals[key].Declarations) != 1 || s.aliases[key] != nil {
+				return false
+			}
+			s.aliases[key] = n
 		case ast.KindFunctionDeclaration:
 			if n.Name() == nil || !s.bindings.bind(n.Name(), true) {
 				return false
@@ -61,14 +71,29 @@ func factoryGuard(l classLinks, names standardNames) bool {
 			}
 		case ast.KindVariableStatement:
 			d := dictionaryConst(n.AsVariableStatement().DeclarationList)
-			if d == nil || d.Type() != nil || d.Initializer() == nil || !s.bindings.bind(d.Name(), true) || !s.scalar(d.Initializer()) {
+			if d == nil || d.Type() != nil || d.Initializer() == nil || !s.bindings.bind(d.Name(), true) {
+				return false
+			}
+			if !s.scalar(d.Initializer()) && !s.iteration(d) {
 				return false
 			}
 		default:
 			return false
 		}
 	}
-	return s.builder != ""
+	if s.builder == "" {
+		return false
+	}
+	// Alias bodies can precede the signature that establishes the protocol.
+	seen := map[*ast.Node]bool{}
+	for key, d := range s.aliases {
+		op := s.aliasOperator(d, seen)
+		if op == factoryInvalid {
+			return false
+		}
+		s.operators[key] = op
+	}
+	return true
 }
 
 func (s *factoryScope) importNames(d *ast.ImportDeclaration) bool {
@@ -77,11 +102,22 @@ func (s *factoryScope) importNames(d *ast.ImportDeclaration) bool {
 	}
 	c := d.ImportClause.AsImportClause()
 	typeOnly := c.PhaseModifier == ast.KindTypeKeyword
-	if c.NamedBindings == nil || !ast.IsNamedImports(c.NamedBindings) || !typeOnly && c.PhaseModifier != ast.KindUnknown {
+	if c.NamedBindings == nil || !typeOnly && c.PhaseModifier != ast.KindUnknown {
 		return false
 	}
 	target := s.bindings.target(d.ModuleSpecifier, typeOnly)
 	if target == nil {
+		return false
+	}
+	if ast.IsNamespaceImport(c.NamedBindings) {
+		id := c.NamedBindings.Name()
+		if typeOnly || !s.bindings.bind(id, true) {
+			return false
+		}
+		s.namespaces[id.Text()] = target
+		return true
+	}
+	if !ast.IsNamedImports(c.NamedBindings) {
 		return false
 	}
 	for _, item := range c.NamedBindings.AsNamedImports().Elements.Nodes {
