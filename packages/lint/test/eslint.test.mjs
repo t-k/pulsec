@@ -139,3 +139,10 @@ run('returns no messages when the configured rule passes', async () => {
   const { lintESLint } = await import('../src/eslint.mjs')
   assert.deepEqual(await lintESLint('let n = 1;', { config: { rules: { 'no-debugger': 'error' } } }), [])
 })
+
+run('an embedded BOM does not shift offsets', async () => {
+  const { lintESLint } = await import('../src/eslint.mjs')
+  const [diagnostic] = await lintESLint('/*\uFEFF*/debugger;', { config: { rules: { 'no-debugger': 'error' } } })
+  assert.equal(diagnostic.start, 5)
+  assert.equal(diagnostic.column, 6)
+})
