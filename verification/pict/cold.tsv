@@ -1,0 +1,17 @@
+Feature	Valid	Directive
+generic	yes	plain
+flow	no	plain
+ambient	yes	plain
+alias	no	expect
+unused	no	plain
+class	yes	expect
+class	no	plain
+variable	yes	plain
+flow	yes	expect
+mapped	yes	expect
+ambient	no	expect
+unused	yes	expect
+variable	no	expect
+mapped	no	plain
+alias	yes	plain
+generic	no	expect

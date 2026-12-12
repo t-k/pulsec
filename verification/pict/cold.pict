@@ -1,0 +1,3 @@
+Feature: generic, alias, variable, flow, class, ambient, unused, mapped
+Valid: yes, no
+Directive: plain, expect
