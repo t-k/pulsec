@@ -1,0 +1,3 @@
+Value: constructor, regexp, array
+Types: alone, mixed
+Outcome: valid, error

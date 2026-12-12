@@ -1,0 +1,6 @@
+Value	Types	Outcome
+constructor	alone	valid
+regexp	alone	valid
+array	mixed	valid
+constructor	mixed	error
+regexp	alone	error
