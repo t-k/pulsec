@@ -1,0 +1,84 @@
+/- Primitive fragment only. The model represents never by zero and excludes any, unknown and object types. -/
+namespace Shape
+
+abbrev Mask := BitVec 3
+abbrev Atom := Fin 3
+
+def number : Atom := 0
+def string : Atom := 1
+def boolean : Atom := 2
+
+def contains (m : Mask) (a : Atom) : Bool := m[a.val]
+def assignable (src dst : Mask) : Bool := (src &&& dst) == src
+def union (x y : Mask) : Mask := x ||| y
+def intersection (x y : Mask) : Mask := x &&& y
+def exclude (src test : Mask) : Mask := src &&& (~~~test)
+
+theorem layout : ∀ a : Atom,
+    (contains 1 a ↔ a = number) ∧ (contains 2 a ↔ a = string) ∧ (contains 4 a ↔ a = boolean) := by
+  decide
+
+theorem assignment (src dst : Mask) :
+    assignable src dst ↔ ∀ a, contains src a → contains dst a := by
+  simp only [assignable, beq_iff_eq]
+  constructor
+  · intro eq a
+    have h := congrArg (fun m : Mask => contains m a) eq
+    simpa only [contains, BitVec.getElem_and, Bool.and_eq_left_iff_imp] using h
+  · intro sub
+    apply BitVec.eq_of_getElem_eq
+    intro i hi
+    rw [BitVec.getElem_and, Bool.and_eq_left_iff_imp]
+    exact sub ⟨i, hi⟩
+
+theorem union_spec (x y : Mask) (a : Atom) :
+    contains (union x y) a ↔ contains x a ∨ contains y a := by
+  simp [contains, union]
+
+theorem intersection_spec (x y : Mask) (a : Atom) :
+    contains (intersection x y) a ↔ contains x a ∧ contains y a := by
+  simp [contains, intersection]
+
+theorem exclude_spec (src test : Mask) (a : Atom) :
+    contains (exclude src test) a ↔ contains src a ∧ ¬contains test a := by
+  simp [contains, exclude]
+
+/-- The two typeof branches partition the incoming type, including empty branches. -/
+theorem narrowing (src test : Mask) :
+    union (intersection src test) (exclude src test) = src ∧
+    intersection (intersection src test) (exclude src test) = 0 := by
+  constructor <;> apply BitVec.eq_of_getElem_eq <;> intro i hi <;>
+    cases hx : src[i] <;> cases hy : test[i] <;> simp [union, intersection, exclude, hx, hy]
+
+/-- Branches can mention the instantiated type parameter. -/
+def branch (src test : Mask) (yes no : Atom → Mask) (a : Atom) : Mask :=
+  if contains src a then (if contains test a then yes a else no a) else 0
+
+def distribute (src test : Mask) (yes no : Atom → Mask) : Mask :=
+  let atAtom := branch src test yes no
+  union (atAtom number) (union (atAtom string) (atAtom boolean))
+
+theorem branch_spec (src test : Mask) (yes no : Atom → Mask) (a b : Atom) :
+    contains (branch src test yes no a) b ↔
+    contains src a ∧ contains (if contains test a then yes a else no a) b := by
+  cases h : contains src a <;> simp [branch, h]
+  simp [contains]
+
+/-- A result atom occurs exactly when some input constituent produces it. -/
+theorem distributive_conditional (src test : Mask) (yes no : Atom → Mask) (b : Atom) :
+    contains (distribute src test yes no) b ↔
+    ∃ a, contains src a ∧ contains (if contains test a then yes a else no a) b := by
+  simp only [distribute, union_spec, branch_spec]
+  constructor
+  · rintro (h | h | h)
+    · exact ⟨number, h⟩
+    · exact ⟨string, h⟩
+    · exact ⟨boolean, h⟩
+  · rintro ⟨a, h⟩
+    have cases3 : ∀ i : Atom, i = number ∨ i = string ∨ i = boolean := by decide
+    rcases cases3 a with rfl | rfl | rfl
+    · exact .inl h
+    · exact .inr (.inl h)
+    · exact .inr (.inr h)
+
+end Shape
