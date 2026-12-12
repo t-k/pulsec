@@ -27,8 +27,14 @@ type moduleStats struct {
 func independentModule(text string) bool {
 	return safeModuleText(text) && (!strings.ContainsAny(text, "@/") && checkShapes(text) || constantModule(text))
 }
+
+// Fixed substring searches avoid decoding every rune in a module.
+func hasEscapeOrSeparator(text string) bool {
+	return strings.Contains(text, "\\") || strings.Contains(text, "\u2028") || strings.Contains(text, "\u2029")
+}
+
 func safeModuleText(text string) bool {
-	if len(text) > 1<<16 || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
+	if len(text) > 1<<16 || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
 		return false
 	}
 	return true
@@ -331,7 +337,7 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 // Symbol initializers require an unshadowed standard constructor.
 func symbolConstants(f *ast.SourceFile) bool {
 	text := f.Text()
-	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
+	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
 		return false
 	}
 	return closedSignatures(text, "")
@@ -550,7 +556,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 // Public unions can use earlier exports and private literal sets. Private
 // sets have no references, so forward references cannot form cycles.
 func literalSets(text string, exclude bool) (ok bool) {
-	if len(text) > 1<<16 || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
+	if !safeModuleText(text) {
 		return false
 	}
 	defer func() {

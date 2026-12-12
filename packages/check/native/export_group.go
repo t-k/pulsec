@@ -27,7 +27,7 @@ type exportScope struct {
 // metadata or a default object. Only direct, unambiguous bindings qualify.
 func exportGroup(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, node bool) bool {
 	nodes := f.Statements.Nodes
-	if len(nodes) < 2 || len(nodes) > 128 || len(f.Diagnostics()) != 0 || len(f.ModuleAugmentations) != 0 || !safeModuleText(f.Text()) || node && p.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
+	if len(nodes) < 2 || len(nodes) > 128 || len(f.Diagnostics()) != 0 || len(f.ModuleAugmentations) != 0 {
 		return false
 	}
 	if !ast.IsImportDeclaration(nodes[0]) && !ast.IsExportDeclaration(nodes[0]) {
@@ -43,7 +43,7 @@ func exportGroup(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.Sour
 			return false
 		}
 	}
-	if !hasValue {
+	if !hasValue || !safeModuleText(f.Text()) || node && p.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
 		return false
 	}
 	s := exportScope{program: p, file: f, augmented: augmented, node: node, locals: map[string]publicBinding{}, exports: map[string]bool{}}

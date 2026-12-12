@@ -116,6 +116,8 @@ For typed lint, Pulsec can parse up to four external TypeScript root modules of 
 
 The standalone CLI uses a 768 MiB soft Go memory limit by default. It delays early garbage collection with a GC percentage of 10000 for this short-lived workload. The measured peak RSS for Hono check increased from 311 to 326 MiB on Linux arm64. Set `GOGC` to choose the growth target or `GOMEMLIMIT` to supply a custom memory budget. A custom budget without an explicit growth target retains the previous GC percentage of 500.
 
+To isolate the text scan used by the independent checker, run `go test -run TestModuleText -bench BenchmarkModuleText -count 3` from `packages/check/native`. This compares fixed substring searches with the previous rune scan on the same multilingual input. Use the project benchmarks below to measure the effect on total runtime.
+
 ### Checking edits
 
 Pass the same `--cache-dir` and command arguments on successive native runs. Use a directory outside the source tree. After a change, Pulsec rebuilds the program and compares file contents, resolved dependencies and filesystem observations with the last clean check. It rechecks changed modules and their transitive importers. Changes to global declarations, affected augmentations, the file set or resolution can require a full check. Project references disable selective reuse. TypeScript Go still loads and binds the program, and a checked importer can request types from a reused file.

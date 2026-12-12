@@ -16,7 +16,7 @@ type shapeModules map[*ast.SourceFile]*shapeScope
 
 func (checked shapeModules) verify(p *compiler.Program, f *ast.SourceFile) bool {
 	text := f.Text()
-	if len(text) > 1<<16 || strings.ContainsAny(text, "@\\\u2028\u2029") || strings.Contains(text, "///") || len(f.Diagnostics()) != 0 || len(f.ModuleAugmentations) != 0 {
+	if len(text) > 1<<16 || strings.Contains(text, "@") || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || len(f.Diagnostics()) != 0 || len(f.ModuleAugmentations) != 0 {
 		return false
 	}
 	s := newShapeScope()
