@@ -23,6 +23,7 @@ const tools = { native: resolve(values.native), tsc7: resolve(values.tsc7),
   tsgo: resolve(values.tsgo), oxlint: resolve(values.oxlint) }
 
 function prepare(corpus, cwd) {
+  const project = corpus.startsWith("project:") ? resolve(corpus.slice(8)) : null
   const files = []
   const hash = createHash('sha256')
   function add(name, data) {
@@ -42,15 +43,24 @@ function prepare(corpus, cwd) {
       add('case-' + i + '.ts', 'export const value' + i + ': ' + result + ' = ' + i + ';\n')
     }
   } else {
-    const root = resolve(corpus)
+    const root = project ?? resolve(corpus)
     const names = readdirSync(root, { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile() && /\.[cm]?tsx?$/.test(entry.name))
       .map(entry => relative(root, join(entry.parentPath, entry.name)))
+      .filter(name => !project || name.split(/[\\/]/)[0] === 'src')
       .filter(name => !name.split(/[\\/]/).includes('node_modules'))
       .sort()
     for (const name of names) add(name, readFileSync(join(root, name)))
   }
   assert(files.length, 'Empty corpus: ' + corpus)
+  if (project) {
+    for (const name of ['tsconfig.json', 'package.json']) {
+      const data = readFileSync(join(project, name))
+      writeFileSync(join(cwd, name), data)
+      hash.update(name).update(data)
+    }
+    return { files: files.length, sha256: hash.digest('hex') }
+  }
   const compilerOptions = {
     strict: true, noEmit: true, skipLibCheck: true, types: [], jsx: 'preserve',
     module: 'esnext', moduleResolution: 'bundler', target: 'es2022',
@@ -64,7 +74,7 @@ function diagnostics(cwd, tool, stdout, mode, size) {
   function key(file, line, column, code) {
     return JSON.stringify([file ? relative(cwd, resolve(cwd, file)) : '', line, column, code])
   }
-  if (tool === 'native') {
+  if (tool === 'native' || tool === 'reference') {
     return JSON.parse(stdout).map(d => key(d.fileName, d.line, d.column, mode === 'check' ? d.code : d.ruleId)).sort()
   }
   if (tool === 'oxlint') {
@@ -72,7 +82,7 @@ function diagnostics(cwd, tool, stdout, mode, size) {
     assert.equal(result.number_of_files, size)
     assert.equal(result.number_of_rules, 1)
     return result.diagnostics.map(d => {
-      assert.equal(d.code, mode === 'no-debugger' ? 'eslint(no-debugger)' : 'typescript(no-floating-promises)')
+      assert.equal(d.code, mode === 'no-debugger' ? 'eslint(no-debugger)' : 'typescript(no-floating-promises)', d.message)
       const bytes = readFileSync(resolve(cwd, d.filename))
       const lines = bytes.subarray(0, d.labels[0].span.offset).toString().split(/\r\n?|\n|\u2028|\u2029/)
       return key(d.filename, lines.length, lines.at(-1).length + 1, mode)
@@ -90,8 +100,9 @@ function diagnostics(cwd, tool, stdout, mode, size) {
 
 function measure(cwd, tool, mode, cached, size) {
   const args = []
-  if (tool === 'native') {
+  if (tool === 'native' || tool === 'reference') {
     args.push(mode === 'check' ? 'check' : 'lint', '--project', 'tsconfig.json', '--json')
+    if (tool === 'reference') args.push('--reference')
     if (mode !== 'check') args.push('--rule', mode)
     if (cached) args.push('--cache-dir', '../cache')
   } else if (tool === 'oxlint') {
@@ -103,15 +114,19 @@ function measure(cwd, tool, mode, cached, size) {
     args.push('--project', 'tsconfig.json', '--noEmit', '--pretty', 'false')
     if (cached) args.push('--incremental', '--tsBuildInfoFile', '../' + tool + '.tsbuildinfo')
   }
-  const command = tools[tool]
+  const command = tool === 'reference' ? tools.native : tools[tool]
   const start = performance.now()
-  const child = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 128 << 20 })
+  const env = { ...process.env, PULSEC_NATIVE_TRACE: '1' }
+  const child = spawnSync(command, args, { cwd, env, encoding: 'utf8', maxBuffer: 128 << 20 })
   const ms = performance.now() - start
   if (child.error) throw child.error
-  assert(!child.signal && !child.stderr, tool + ': ' + (child.signal || child.stderr))
+  const route = child.stderr.trim()
+  if (tool === 'native' || tool === 'reference') {
+    assert(!child.signal && (cached && route === 'replay' ? true : mode === 'check' ? ['infer', 'compiler'].includes(route) : route === 'lint'), tool + ': ' + route)
+  } else assert(!child.signal && !child.stderr, tool + ': ' + (child.signal || child.stderr))
   const keys = diagnostics(cwd, tool, child.stdout, mode, size)
   assert.equal(child.status, keys.length ? 1 : 0, tool + ' exit status')
-  return { ms, keys }
+  return { ms, keys, route }
 }
 
 function summary(samples) {
@@ -122,7 +137,7 @@ function summary(samples) {
 
 function compare(corpus, cwd, mode) {
   const fixture = prepare(corpus, cwd)
-  const engines = mode === 'check' ? ['tsc7', 'tsgo', 'native'] : ['oxlint', 'native']
+  const engines = mode === 'check' ? ['tsc7', 'tsgo', 'native', 'reference'] : ['oxlint', 'native']
   const run = (tool, restart) => measure(cwd, tool, mode, restart, fixture.files)
   const baseline = run(engines[0], false).keys
   if (corpus === 'synthetic' && mode !== 'check') {
@@ -137,8 +152,9 @@ function compare(corpus, cwd, mode) {
   }
   const profiles = {}
   const jobs = []
+  const routes = {}
   for (const tool of engines) {
-    if (tool === 'oxlint') {
+    if (tool === 'oxlint' || tool === 'reference') {
       profiles[tool] = { cold: [] }
       jobs.push([tool, 'cold'])
       continue
@@ -152,15 +168,23 @@ function compare(corpus, cwd, mode) {
   for (let i = 0; i < rounds; i++) {
     for (let j = 0; j < jobs.length; j++) {
       const [tool, mode] = jobs[(i + j) % jobs.length]
-      const { keys, ms } = run(tool, mode === 'unchanged')
+      const { keys, ms, route } = run(tool, mode === 'unchanged')
       assert.deepEqual(keys, baseline, [corpus, tool, mode, i].join(' '))
+      if (route) {
+        if (mode === 'unchanged') assert.equal(route, 'replay')
+        const name = tool + '.' + mode
+        routes[name] ??= route
+        assert.equal(route, routes[name])
+        if (mode === 'cold' && tool === 'reference') assert.equal(route, 'compiler')
+        if (mode === 'cold' && tool === 'native' && engines.includes('reference') && ['clean', 'errors'].includes(corpus)) assert.equal(route, 'infer')
+      }
       profiles[tool][mode].push(ms)
     }
   }
   for (const profile of Object.values(profiles)) {
     for (const mode of Object.keys(profile)) profile[mode] = summary(profile[mode])
   }
-  return { corpus, mode, ...fixture, diagnostics: baseline.length, rounds, profiles }
+  return { corpus, mode, ...fixture, diagnostics: baseline.length, rounds, routes, profiles }
 }
 
 const versions = { node: process.version, nativeSha256: createHash('sha256').update(readFileSync(tools.native)).digest('hex') }
