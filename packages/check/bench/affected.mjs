@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 44 }
+const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 40 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -75,6 +75,14 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['jwe/compact/encrypt.ts', 'this.#input[5] = cek', 'this.#input[55] = cek'],
+    ['jwe/compact/encrypt.ts', 'compactJWE(await createJWE', 'compactJWE(createJWE'],
+    ['jwe/flattened/encrypt.ts', 'this.#input = [plaintext]', 'this.#input = []'],
+    ['jwe/flattened/encrypt.ts', 'return createJWE(', 'return missing('],
+    ['jws/compact/sign.ts', '#protectedHeader!:', '#protectedHeader:'],
+    ['jws/flattened/sign.ts', 'options?.crit', 'options?.missing'],
+    ['lib/jwe_encrypt.ts', 'cek?: Uint8Array,', 'cek?: string,'],
+    ['lib/jws_sign.ts', 'payload: Uint8Array,', 'payload: number,'],
     ['lib/key_algorithm.ts', 'JWS[alg]', 'JWS[source]'],
     ['lib/key_algorithm.ts', 'unsupportedAlg(source)', 'unsupportedAlg(42)'],
     ['lib/key_algorithm.ts', 'import { JWE }', 'import type { JWE }'],

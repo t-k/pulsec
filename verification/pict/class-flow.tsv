@@ -1,0 +1,11 @@
+Result	Slot	Init
+promise	match	set
+await	match	set
+destructure	match	set
+promise	wrong	set
+await	missing	set
+destructure	match	absent
+destructure	missing	absent
+destructure	wrong	absent
+promise	missing	absent
+await	wrong	absent

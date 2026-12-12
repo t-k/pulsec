@@ -136,9 +136,9 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Hono | 30 | 14 | 113 | 0 | 113 | 62 |
 | ts-pattern | 15 | 2 | 3 | 0 | 3 | 0 |
-| jose | 61 | 0 | 44 | 0 | 44 | 18 |
+| jose | 65 | 0 | 40 | 0 | 40 | 18 |
 
-The benchmark also runs sixty-one error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
+The benchmark also runs sixty-nine error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 
