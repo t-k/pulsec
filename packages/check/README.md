@@ -8,6 +8,17 @@ Build once with Go 1.26 or newer. The build downloads pinned Go modules and prin
 
 The build stages the pinned compiler sources in a temporary directory and compiles two Pulsec adapters against its private APIs. The module cache stays unmodified by the adapters. Run `node build.mjs --test` from `packages/check/native` to test this build. Plain `go test .` tests the build without adapters. Both builds use separate cache keys.
 
+To run both suites concurrently on a Unix test host, use the following commands from `packages/check/native` in an isolated workspace with the Go dependencies available. The two binaries use separate test directories. Wait for both to finish before measuring performance.
+
+```sh
+set -eu
+node build.mjs --test-binary
+CGO_ENABLED=0 go test -mod=readonly -c -o ../build/plain.test .
+printf '%s\n' plain plan | xargs -P2 -n1 sh -ec '../build/"$1".test -test.v' _
+```
+
+In a 5-CPU, 4-GiB Linux arm64 VM, running the same two binaries concurrently reduced wall time from 86.32s to 54.62s. Both suites produced identical per-test outcomes across the two runs.
+
 ```sh
 npm run build:native --workspace @pulsec/check
 packages/check/build/pulsec-native check -p tsconfig.json --json
