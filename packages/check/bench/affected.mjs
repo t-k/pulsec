@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 85, 'ts-pattern': 1, jose: 25 }
+const semanticBudget = { hono: 84, 'ts-pattern': 1, jose: 25 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/dom/context.ts', 'values.push(value)', 'values.push(1)'],
+    ['jsx/dom/context.ts', 'values.pop()', 'values.pop(1)'],
+    ['jsx/dom/context.ts', 'children.flat()', 'children.missing()'],
+    ['jsx/dom/context.ts', '[DOM_ERROR_HANDLER]', '[absent]'],
+    ['jsx/dom/context.ts', 'context.Provider = context', 'context.absent = context'],
+    ['jsx/dom/context.ts', 'context.values = values', 'context.values = defaultValue'],
+    ['jsx/dom/context.ts', 'throw err', 'throw missing'],
+    ['jsx/dom/context.ts', 'createContextProviderFunction(values)', 'createContextProviderFunction(42)'],
     ['middleware/logger/index.ts', 'LogPrefix.Incoming', 'LogPrefix.Unknown'],
     ['middleware/logger/index.ts', 'v.replace(', 'v.missing('],
     ['middleware/logger/index.ts', 'Math.round(', 'Math.absent('],

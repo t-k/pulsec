@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/vfs/osvfs"
 )
 
-func moduleFixture(t *testing.T, mode, allow string, files map[string]string) (moduleStats, []report) {
+func moduleFixture(t *testing.T, mode, allow string, files map[string]string, options ...string) (moduleStats, []report) {
 	t.Helper()
 	dir := filepath.ToSlash(t.TempDir())
 	for name, src := range files {
@@ -21,6 +21,9 @@ func moduleFixture(t *testing.T, mode, allow string, files map[string]string) (m
 	}
 	path := dir + "/tsconfig.json"
 	cfg := fmt.Sprintf(`{"compilerOptions":{"strict":true,"skipLibCheck":true,"types":[],"module":"esnext","moduleResolution":"bundler","target":"es2022","allowImportingTsExtensions":%t}}`, allow == "yes")
+	if len(options) > 0 {
+		cfg = strings.TrimSuffix(cfg, "}}") + "," + strings.Join(options, ",") + "}}"
+	}
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
