@@ -1,0 +1,6 @@
+Default	Message	Headers
+member	string	headers
+excluded	string	headers
+absent	string	headers
+member	number	headers
+member	string	status
