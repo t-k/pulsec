@@ -1,0 +1,3 @@
+Roots: 1, 4, 5
+Rule: both, floating
+Body: exports, nested, debugger, syntax

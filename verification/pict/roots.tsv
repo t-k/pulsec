@@ -1,0 +1,13 @@
+Roots	Rule	Body
+1	both	exports
+4	both	nested
+5	floating	exports
+1	both	syntax
+4	floating	debugger
+4	both	exports
+4	floating	syntax
+5	floating	nested
+1	floating	debugger
+5	both	debugger
+1	floating	nested
+5	floating	syntax

@@ -72,6 +72,34 @@ func translate(ds []*ast.Diagnostic) []report {
 	return out
 }
 
+// Both native lint rules report only on specific statement kinds. For small
+// root lists, parse those files first and avoid constructing the transitive
+// program when there is no candidate, even inside a nested function.
+func lintRootsClear(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, debugger bool) bool {
+	files := config.FileNames()
+	if len(files) == 0 || len(files) > 4 || len(config.ProjectReferences()) != 0 {
+		return false
+	}
+	var candidate ast.Visitor
+	candidate = func(node *ast.Node) bool {
+		return node.Kind == ast.KindExpressionStatement || debugger && node.Kind == ast.KindDebuggerStatement || node.ForEachChild(candidate)
+	}
+	for _, name := range files {
+		if !strings.HasSuffix(name, ".ts") || tspath.IsDeclarationFileName(name) {
+			return false
+		}
+		text, ok := host.FS().ReadFile(name)
+		if !ok || len(text) > 128<<10 {
+			return false
+		}
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.ScriptKindTS)
+		if len(file.Diagnostics()) != 0 || !ast.IsExternalModule(file) || file.ForEachChild(candidate) {
+			return false
+		}
+	}
+	return true
+}
+
 func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, rule string, r request) []report {
 	if len(config.Errors) > 0 {
 		return translate(config.Errors)
@@ -81,6 +109,12 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	typed := rule != "no-debugger"
 	var program *compiler.Program
 	if typed {
+		if !r.reference && lintRootsClear(config, host, rule != "no-floating-promises") {
+			if r.stats != nil {
+				r.stats.SyntaxOnly = len(files)
+			}
+			return nil
+		}
 		program = compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
 		program.BindSourceFiles()
 		r.changes.prepare(program, config)
@@ -343,7 +377,13 @@ func main() {
 		debug.SetMemoryLimit(768 << 20)
 	}
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(500)
+		// With our default memory budget, delay early mark cycles during
+		// parsing. Keep the previous growth policy for custom memory limits.
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetGCPercent(10000)
+		} else {
+			debug.SetGCPercent(500)
+		}
 	}
 	output, code := run(os.Args[1:])
 	if code == 2 {

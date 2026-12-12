@@ -57,7 +57,7 @@ try {
         })
         const ms = Math.round(performance.now() - start)
         assert.ok(status === 0 || status === 1, stderr)
-        return { status, reports: JSON.parse(stdout), stats: JSON.parse(stderr), ms }
+        return { status, reports: JSON.parse(stdout), stats: stderr === '' && mode === 'lint' && cache && !reference ? { replay: true } : JSON.parse(stderr), ms }
       }
       for (const [step, source] of [
         ['cold', original],

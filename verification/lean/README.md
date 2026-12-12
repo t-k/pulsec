@@ -21,3 +21,7 @@ Both models assume a stable snapshot during a single validation and execution. T
 Run `lean +leanprover/lean4:v4.36.0 verification/lean/Shape.lean` to check the primitive fragment. The three bits denote number, string and boolean. The theorems characterize assignment by membership inclusion, narrowing by disjoint partitions, and conditional types by distribution over their input constituents. The final theorem relates the two bit tests in the checker to that distribution when each branch has a constant result type. Zero represents the empty set in the model. Pulsec delegates uncertain or empty results to the compiler.
 
 The proof concerns mask semantics. It does not establish parser correctness, structural object compatibility, the correspondence of Go code to Lean, or equivalence with all TypeScript semantics. The Go tests independently enumerate nonempty assignment masks and compare accepted declarations with the compiler.
+
+## Lint root filtering
+
+Run `lean +leanprover/lean4:v4.36.0 verification/lean/LintRoots.lean`. The model represents each parsed root as the sequence of statements visited by the two native lint rules. It proves that the absence of candidate nodes implies empty diagnostics for every assignment of the floating-promise predicate. Parsing, visitor completeness, filesystem observation and the implementation of the predicate are outside this theorem.

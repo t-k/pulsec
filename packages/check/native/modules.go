@@ -21,6 +21,7 @@ type moduleStats struct {
 	FullFallback      int
 	LocalInitializers int
 	TypedLint         int
+	SyntaxOnly        int
 }
 
 func independentModule(text string) bool {

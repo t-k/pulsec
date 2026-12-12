@@ -100,7 +100,13 @@ Set `PULSEC_NATIVE_STATS=1` to print JSON counters on stderr during analysis. `I
 
 `LocalInitializers` counts individual string, number and boolean initializers checked directly in shared files. A later use can still request the inferred type from the compiler. This count measures declarations and is separate from all file counts. Pulsec also verifies selected shorthand object exports and conditional aliases using direct local imports, declining cycles through the importing file, unresolved dependencies and constrained generic signatures.
 
-Pulsec checks documentation links on supported functions and applies `@ts-ignore` and `@ts-expect-error` to combined binding and semantic diagnostics. Unused expectations produce TS2578. Set `PULSEC_NATIVE_FALLBACK=1` to trace whole-file delegation on stderr in the adapter build. Use `--reference` to run the original compiler diagnostics. Counts describe actual work, so a syntax error can prevent a semantic pass entirely. Cache hits return saved output without running analysis or printing these counters.
+Pulsec checks documentation links on supported functions and applies `@ts-ignore` and `@ts-expect-error` to combined binding and semantic diagnostics. Unused expectations produce TS2578. Set `PULSEC_NATIVE_SHARED=1` to list files using the shared checker. Set `PULSEC_NATIVE_FALLBACK=1` to trace whole-file delegation on stderr in the adapter build. Use `--reference` to run the original compiler diagnostics. Counts describe actual work, so a syntax error can prevent a semantic pass entirely. Cache hits return saved output without running analysis or printing these counters.
+
+`Ambient` and `Augmentations` are subsets of `Independent`. The former counts embedded declaration files whose signatures can be resolved within a closed global scope. A project script or global augmentation disables this path. The latter counts modules that extend the same empty interface with disjoint property sets or identical bases. The imported declarations themselves are checked separately. An unresolved signature or conflict falls back to the shared checker.
+
+For typed lint, Pulsec can parse up to four external TypeScript root modules of at most 128 KiB each before loading dependencies. If there are no expression statements or enabled debugger statements anywhere in the roots, `SyntaxOnly` records the number of roots checked this way. This follows the existing lint scope of tsconfig root files. A parse error or a potential rule match requires the normal program.
+
+The standalone CLI uses a 768 MiB soft Go memory limit by default. It delays early garbage collection with a GC percentage of 10000 for this short-lived workload. The measured peak RSS for Hono check increased from 311 to 326 MiB on Linux arm64. Set `GOGC` to choose the growth target or `GOMEMLIMIT` to supply a custom memory budget. A custom budget without an explicit growth target retains the previous GC percentage of 500.
 
 ### Checking edits
 
@@ -110,9 +116,11 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 7 | 13 | 137 | 0 | 137 | 64 |
-| ts-pattern | 2 | 2 | 16 | 0 | 16 | 0 |
-| jose | 8 | 0 | 97 | 0 | 97 | 20 |
+| Hono | 15 | 14 | 128 | 0 | 128 | 64 |
+| ts-pattern | 3 | 2 | 15 | 0 | 15 | 0 |
+| jose | 41 | 0 | 64 | 0 | 64 | 20 |
+
+The benchmark also injects errors into five real files and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 
