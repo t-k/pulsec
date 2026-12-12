@@ -12,3 +12,16 @@ Use trusted native executables for the optional TypeScript 7 stable and preview 
 The reference is an independent execution of the installed TypeScript CLI. Every measured command runs in a fresh process. Cold runs have no compiler result cache. Unchanged runs use an independently primed `--cache-dir` or `--incremental --tsBuildInfoFile` for each engine. Priming time is excluded. The harness rotates command order across rounds and records wall-clock milliseconds including startup and output serialization. OS file caches may be warm. Each JSON line includes raw samples and nearest-rank median and p95. Use many rounds before interpreting a tail percentile.
 
 The harness requires identical multisets of relative source path, one-based line and column, and diagnostic code on every run. It checks successful and failing exit statuses and that cache artifacts exist. Message wording, related information and spans beyond the start position are outside this comparison. A mismatch aborts that corpus before printing timings. To investigate a version difference, rerun it with only one optional CLI at a time.
+
+## Reference measurements
+
+The table gives median wall times in milliseconds over five rounds on a Linux ARM64 VM with four CPUs and 4 GiB of memory, Node 24.23.0 and TypeScript 6.0.3 as the check peer. Each cell lists a cold process followed by an unchanged restart with a primed cache. TypeScript CLIs use incremental build info for restarts.
+
+| Snapshot | Files | Diagnostics | Pulsec | tsc 6.0.3 | tsc 7.0.2 | tsgo 7.0.0-dev.20260707.2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hono | 189 | 17 | 1422.8 / 36.6 | 1299.4 / 331.8 | 296.0 / 53.0 | 308.3 / 57.4 |
+| noble-curves | 23 | 99 | 990.4 / 30.5 | 896.0 / 238.5 | 142.0 / 37.3 | 139.1 / 39.6 |
+| Synthetic clean | 32 | 0 | 288.7 / 34.1 | 170.1 / 175.1 | 31.4 / 31.7 | 33.0 / 31.8 |
+| Synthetic errors | 32 | 32 | 300.7 / 32.6 | 174.0 / 181.2 | 33.6 / 34.2 | 34.9 / 33.8 |
+
+The native TypeScript CLIs led cold checks. Pulsec led unchanged restarts on the two real source snapshots. No timings are reported for VS Code because the TypeScript versions produced different diagnostic codes for missing names. These are isolated snapshots, so missing project dependencies can cause errors. Timings do not measure full upstream builds or single-file edits.

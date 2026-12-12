@@ -67,3 +67,17 @@ new RuleTester().run(noDebugger, {
 - The separate [ESLint adapter](ESLINT.md) executes flat configurations through the optional ESLint peer. Run `pulsec-lsp --stdio` for editor diagnostics and versioned quick fixes. Open documents are checked individually against on-disk dependencies.
 
 See the repository for the [VS Code extension](../../editors/vscode/README.md) and [benchmark protocol](bench/README.md).
+
+## Sharing a type check
+
+```ts
+import { createProject } from '@pulsec/lint'
+
+const project = createProject({ tsconfig: 'tsconfig.json', cacheDir: '.lint-cache' })
+const inputs = ['src/main.ts']
+const types = project.check(inputs)
+const lint = project.lint(inputs)
+console.log(project.stats)
+```
+
+The project uses @pulsec/check for both operations. Type diagnostics and lint reports use separate cache keys. On the same inputs they can share an in-memory Program. A persistent hit validates recorded inputs before the compiler is loaded. Type diagnostics follow TypeScript's BOM-free offsets. Lint reports and edits use offsets in the original UTF-8 source.

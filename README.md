@@ -8,7 +8,7 @@
 
 Fast native TypeScript, TSX, and JavaScript compiler for Node.js, with a handwritten C11/SIMD fast path checked by V8 and a fallback parser written in F\*/Pulse (proved memory-safe and terminating, extracted to C11 via KaRaMeL).
 
-The experimental [typed linter](packages/lint/README.md) supports custom TypeScript rules, a CLI and an editor integration.
+The [type checker](packages/check/README.md) and [typed linter](packages/lint/README.md) share TypeScript programs and validated project snapshots. Both are experimental workspace packages.
 
 ## Install
 
