@@ -525,7 +525,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] && len(f.Imports()) > 0 {
-				local = exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports)
+				local = exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports) || asyncOverloads(p, f, augmented, names, nodeExports)
 			}
 			if !local && !augmented[f] && len(f.Imports()) == 0 {
 				local = dictionaryModule(p, f, names, nodeExports)

@@ -31,22 +31,8 @@ func classFlowModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.
 		return false
 	}
 	scope := exportScope{program: p, file: f, augmented: augmented, node: node, locals: map[string]publicBinding{}}
-	for _, n := range nodes[:len(nodes)-1] {
-		if !ast.IsImportDeclaration(n) || n.Modifiers() != nil {
-			return false
-		}
-		imp := n.AsImportDeclaration()
-		if imp.ImportClause == nil {
-			return false
-		}
-		clause := imp.ImportClause.AsImportClause()
-		if clause.NamedBindings != nil && ast.IsNamespaceImport(clause.NamedBindings) {
-			if clause.PhaseModifier != ast.KindTypeKeyword || imp.Attributes != nil || clause.Name() != nil || scope.target(imp.ModuleSpecifier, true) == nil || !scope.bind(clause.NamedBindings.Name(), false) {
-				return false
-			}
-		} else if !scope.addImport(imp) {
-			return false
-		}
+	if !scope.importGroup(nodes[:len(nodes)-1]) {
+		return false
 	}
 	s := classModel{classLinks{p, f, augmented, map[string]bool{}}, node, map[string]*classBinding{}}
 	seen := map[string]bool{}
@@ -191,5 +177,27 @@ func (b classBody) bind(id *ast.Node, t classType) bool {
 		return false
 	}
 	b.vars[id.Text()] = &classBinding{typ: t, ready: true}
+	return true
+}
+
+// Bind type-only namespaces separately from runtime imports.
+func (scope *exportScope) importGroup(nodes []*ast.Node) bool {
+	for _, n := range nodes {
+		if !ast.IsImportDeclaration(n) || n.Modifiers() != nil {
+			return false
+		}
+		imp := n.AsImportDeclaration()
+		if imp.ImportClause == nil {
+			return false
+		}
+		clause := imp.ImportClause.AsImportClause()
+		if clause.NamedBindings != nil && ast.IsNamespaceImport(clause.NamedBindings) {
+			if clause.PhaseModifier != ast.KindTypeKeyword || imp.Attributes != nil || clause.Name() != nil || scope.target(imp.ModuleSpecifier, true) == nil || !scope.bind(clause.NamedBindings.Name(), false) {
+				return false
+			}
+		} else if !scope.addImport(imp) {
+			return false
+		}
+	}
 	return true
 }

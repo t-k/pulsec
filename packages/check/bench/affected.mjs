@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 40 }
+const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 36 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -75,6 +75,14 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['jwe/compact/decrypt.ts', 'prepareDecrypt(options)', 'prepareDecrypt(1)'],
+    ['jwe/compact/decrypt.ts', 'types.ResolvedKey<KeyType>', 'types.ResolvedKey<number>'],
+    ['jws/compact/verify.ts', 'const [result]', 'const [,,result]'],
+    ['jws/compact/verify.ts', 'key as types.KeyInput | VerifyGetKey', 'key as number'],
+    ['jwe/flattened/decrypt.ts', '{ ...shared, ...recipient }', '{ ...recipient }'],
+    ['jwe/flattened/decrypt.ts', 'checkRecipient(snapshot)', 'checkRecipient(false)'],
+    ['jws/flattened/verify.ts', 'snapshotJws(jws)', 'snapshotJws(0)'],
+    ['jws/flattened/verify.ts', '    encodeJsonUnencodedPayload,', '    42,'],
     ['jwe/compact/encrypt.ts', 'this.#input[5] = cek', 'this.#input[55] = cek'],
     ['jwe/compact/encrypt.ts', 'compactJWE(await createJWE', 'compactJWE(createJWE'],
     ['jwe/flattened/encrypt.ts', 'this.#input = [plaintext]', 'this.#input = []'],

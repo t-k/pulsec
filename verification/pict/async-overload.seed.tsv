@@ -1,0 +1,6 @@
+Return	Constraint	Argument
+direct	match	match
+tuple	match	match
+direct	invalid	match
+tuple	match	wrong
+direct	match	missing
