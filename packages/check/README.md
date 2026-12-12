@@ -30,7 +30,37 @@ export function id<T>(x: T): T { return x; }
 export const n: Kind<string> = id(value(pair.left));
 ```
 
-This path accepts a bounded grammar of semicolon-terminated declarations in .ts modules. It supports primitive unions, intersections of disjoint record fields, exact record keys, homogeneous primitive arrays with index zero, single-argument functions with a return expression, generic identity functions and one-parameter aliases instantiated with primitive masks. Narrowing handles a typeof equality test in a conditional expression. Conditional aliases can distribute over unions with constant primitive branches. A separate literal-data grammar accepts comments, omitted final semicolons, nested literal records and arrays, matching primitive assertions on nested values, and top-level `as const`. Generated dictionaries can export a value union such as `export type Mode = (typeof Mode)[keyof typeof Mode]`. Directives and unsupported syntax fall back to the compiler. The parser limits input to 64 KiB per file and nesting to 64 levels.
+This path accepts a bounded grammar of semicolon-terminated declarations in .ts modules. It supports primitive unions, intersections of disjoint record fields, exact record keys and homogeneous arrays with index zero. Function declarations use a single return expression. Arrow functions use expression bodies. Both support multiple typed parameters and inferred return types. Narrowing handles a `typeof` equality test in a conditional expression.
+
+Generic aliases and functions support multiple parameters, nested records and arrays, and primitive union constraints. Calls can supply explicit type arguments or infer them from argument shapes. Inference falls back when multiple candidates compete for one variable. Conditional aliases can distribute over primitive unions, nest tests, keep the input constituent or discard it with `never`. Array element extraction supports the form `T extends (infer U)[] ? U : T`.
+
+For local named imports, the native checker uses the compiler's resolved file and the signature of a previously verified module. For example, these three files can be checked without requesting per-file semantic diagnostics.
+
+`types.ts`
+
+```ts
+export type Box<T> = { value: T };
+export type ElementOf<T> = T extends (infer U)[] ? U : T;
+```
+
+`lib.ts`
+
+```ts
+import type { Box } from './types.js';
+export function pack<T>(value: T): Box<T>[] { return [{ value: value }]; }
+```
+
+`app.ts`
+
+```ts
+import type { Box, ElementOf } from './types';
+import { pack as make } from './lib';
+export const item: ElementOf<Box<number>[]> = make<number>(1)[0];
+```
+
+Cycles, unsupported declarations and unresolved names go through the compiler. An explicit re-export can follow one intermediate named alias. Star exports require direct declarations.
+
+A separate literal-data grammar accepts comments, omitted final semicolons, nested literal records and arrays, matching primitive assertions on nested values, and top-level `as const`. Generated dictionaries can export a value union such as `export type Mode = (typeof Mode)[keyof typeof Mode]`. Directives and unsupported syntax fall back to the compiler. The parser limits input to 64 KiB per file and nesting to 64 levels.
 
 Use strict, noEmit, skipLibCheck, types set to an empty list, ESNext modules, bundler resolution and a target of ES2020 or newer. Additional options can trigger fallback. A second path can report primitive assignment errors using the TypeScript Go parser. If a file is unsupported, Pulsec loads the project through the pinned compiler. An unsupported file encountered late can cost an extra pass over earlier files.
 

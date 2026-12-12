@@ -95,3 +95,79 @@ func TestLinkVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkComposition(t *testing.T) {
+	files := map[string]string{
+		"types.ts": "export type ElementOf<T> = T extends (infer U)[] ? U : T; export type Box<T>={value:T};",
+		"lib.ts":   "import type {Box} from './types.js'; export function pack<T>(v:T):Box<T>[] {return [{value:v}];}",
+		"app.ts":   "import {pack} from './lib'; import type {ElementOf, Box} from './types'; export const n:ElementOf<Box<number>[]> = pack<number>(1)[0];",
+	}
+	stats, ds := moduleFixture(t, "check", "yes", files)
+	if stats.Independent != 3 || len(ds) != 0 {
+		t.Fatal(stats, ds)
+	}
+	for _, bad := range []string{"pack<string>(1)", "pack<number,string>(1)", "pack<string>('a')"} {
+		orig := files["app.ts"]
+		files["app.ts"] = strings.Replace(orig, "pack<number>(1)", bad, 1)
+		stats, ds = moduleFixture(t, "check", "yes", files)
+		if stats.Semantic == 0 || len(ds) == 0 {
+			t.Fatal(stats, ds)
+		}
+		files["app.ts"] = orig
+	}
+	stats, _ = moduleFixture(t, "check", "yes", map[string]string{"a.ts": "import {b} from './b'; export const a=b;", "b.ts": "import {a} from './a'; export const b=a;"})
+	if stats.Semantic != 2 {
+		t.Fatal(stats)
+	}
+}
+
+func TestLinkDistribution(t *testing.T) {
+	s := newShapeScope()
+	if !s.check("export type MapType<T>=T extends number ? boolean : T extends string ? T : never;", true) {
+		t.Fatal("declined")
+	}
+	if !s.check("export type Keep<T> = T extends boolean ? T : T;", true) {
+		t.Fatal("declined identity")
+	}
+	for mask := 1; mask <= 7; mask++ {
+		if s.generic["Keep"].conditional[mask] != shapeMasks[mask] {
+			t.Fatal("identity", mask)
+		}
+		want := mask & 2
+		if mask&1 != 0 {
+			want |= 4
+		}
+		if s.generic["MapType"].conditional[mask] != shapeMasks[want] {
+			t.Fatal(mask)
+		}
+	}
+}
+
+func TestLinkForward(t *testing.T) {
+	for _, tc := range []struct {
+		middle, app string
+		count       int
+	}{
+		{"import {C as Inner} from './lib'; export {Inner as Public}; export const n=1;", "export {Public} from './middle';", 1},
+		{"export type {NS as Public} from './lib';", "export type {Public} from './middle';", 2},
+		{"export type {C as Public} from './lib';", "export {Public} from './middle';", 1},
+		{"export {Missing as Public} from './lib';", "export {Public} from './middle';", 0},
+		{"import {C} from './lib'; export {C};", "export {C} from './middle';", 2},
+		{"export {Public} from './app';", "export {Public} from './middle';", 0},
+	} {
+		stats, _ := moduleFixture(t, "check", "yes", map[string]string{"lib.ts": "export class C {} export namespace NS { export type X=number; }", "middle.ts": tc.middle, "app.ts": tc.app})
+		if stats.Forwarded != tc.count {
+			t.Error(tc, stats)
+		}
+	}
+}
+
+func TestLinkRepeatedCandidate(t *testing.T) {
+	src := `export function wrap<T extends string>(x:T):{value:T} {return {value:x};}
+export function same<T>(x:T,y:T):T {return x;}
+export const v=same(wrap('a'),wrap('b'));`
+	stats, ds := moduleFixture(t, "check", "yes", map[string]string{"app.ts": src})
+	if stats.Semantic != 1 || len(ds) != 1 || ds[0].Code != 2345 || checkShapes(src) {
+		t.Fatal(stats, ds)
+	}
+}

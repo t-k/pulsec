@@ -191,16 +191,16 @@ func (s *shapeScope) substitute(t *shapeType, bindings substitutions) *shapeType
 	return &shapeType{fields: fields}
 }
 
-// Repeated occurrences must agree. Leave competing inference candidates,
-// excess properties and contextual typing to the reference checker.
+// Widened masks cannot distinguish two literal candidates nested in records.
+// Never merge repeated candidates without their original literal types.
 func (s *shapeScope) match(pattern, arg *shapeType, b substitutions) bool {
 	s.budget--
 	if s.budget < 0 || arg == nil {
 		return false
 	}
 	if pattern.variable {
-		if prev := b[pattern]; prev != nil {
-			return s.fits(prev, arg) && s.fits(arg, prev)
+		if b[pattern] != nil {
+			return false
 		}
 		b[pattern] = arg
 		return true

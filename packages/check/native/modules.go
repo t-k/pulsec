@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"path"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -147,14 +146,14 @@ func (p *shapeParser) dataValue() string {
 	return kind
 }
 
-// Validate exports against the binder's direct declarations. Never follow
-// alias chains or infer the contents of a transitive star export.
+// Verify explicit names through at most one alias. Star exports must be direct.
 func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool) bool {
 	if len(f.Statements.Nodes) == 0 || len(f.Statements.Nodes) > 128 || strings.Contains(f.Text(), "\\") {
 		return false
 	}
 	names := map[string]bool{}
-	namespace := ""
+	local := ""
+	imported := ""
 	used := false
 	for i, n := range f.Statements.Nodes {
 		if n.Modifiers() != nil {
@@ -169,10 +168,28 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 				return false
 			}
 			clause := imp.ImportClause.AsImportClause()
-			if clause.PhaseModifier != ast.KindUnknown || clause.NamedBindings == nil || !ast.IsNamespaceImport(clause.NamedBindings) {
+			if clause.PhaseModifier != ast.KindUnknown || clause.NamedBindings == nil {
 				return false
 			}
-			namespace = clause.NamedBindings.Name().Text()
+			switch binding := clause.NamedBindings; {
+			case ast.IsNamespaceImport(binding):
+				local = binding.Name().Text()
+			case ast.IsNamedImports(binding) && len(binding.AsNamedImports().Elements.Nodes) == 1:
+				item := binding.AsNamedImports().Elements.Nodes[0]
+				if item.AsImportSpecifier().IsTypeOnly {
+					return false
+				}
+				local = item.Name().Text()
+				imported = originalName(item)
+				if imported == "" {
+					return false
+				}
+			default:
+				return false
+			}
+			if !validBinding(local) {
+				return false
+			}
 			specifier = imp.ModuleSpecifier
 		case ast.IsExportDeclaration(n):
 			d = n.AsExportDeclaration()
@@ -181,7 +198,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 			}
 			specifier = d.ModuleSpecifier
 			if specifier == nil {
-				if namespace == "" || d.IsTypeOnly || d.ExportClause == nil || !ast.IsNamedExports(d.ExportClause) {
+				if local == "" || d.IsTypeOnly || d.ExportClause == nil || !ast.IsNamedExports(d.ExportClause) {
 					return false
 				}
 				for _, spec := range d.ExportClause.AsNamedExports().Elements.Nodes {
@@ -194,7 +211,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 					if e.PropertyName != nil {
 						id = e.PropertyName
 					}
-					if !ast.IsIdentifier(id) || id.Text() != namespace {
+					if !ast.IsIdentifier(id) || id.Text() != local {
 						return false
 					}
 					used = true
@@ -204,39 +221,15 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 		default:
 			return false
 		}
-		if !ast.IsStringLiteral(specifier) {
-			return false
-		}
-		name := specifier.Text()
-		if !strings.HasPrefix(name, "./") || strings.ContainsAny(name[2:], "/\\:") {
-			return false
-		}
-		resolved := p.GetResolvedModuleFromModuleSpecifier(f, specifier)
-		if resolved == nil || len(resolved.ResolutionDiagnostics) > 0 || resolved.IsExternalLibraryImport || resolved.OriginalPath != "" {
-			return false
-		}
-		want := path.Join(path.Dir(f.FileName()), name)
-		if strings.HasSuffix(name, ".ts") {
-			if !p.Options().GetAllowImportingTsExtensions() {
-				return false
-			}
-		} else {
-			want += ".ts"
-		}
-		if want != resolved.ResolvedFileName || want == f.FileName() || tspath.IsDeclarationFileName(want) {
-			return false
-		}
-		target := p.GetSourceFile(want)
-		if target == nil || augmented[target] || target.Symbol == nil || !ast.IsExternalModule(target) || len(target.Diagnostics()) != 0 || len(target.BindDiagnostics()) != 0 {
+		target := localTarget(p, f, specifier, augmented)
+		if target == nil {
 			return false
 		}
 		exports := target.Symbol.Exports
-		for _, stmt := range target.Statements.Nodes {
-			if ast.IsExportAssignment(stmt) && stmt.AsExportAssignment().IsExportEquals {
+		if d == nil {
+			if imported != "" && !directExport(target, imported, false) {
 				return false
 			}
-		}
-		if d == nil {
 			continue
 		}
 		if d.ExportClause == nil {
@@ -269,20 +262,12 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 			if !ast.IsIdentifier(id) || strings.HasPrefix(id.Text(), "__") {
 				return false
 			}
-			sym := exports[id.Text()]
-			if sym == nil || sym.Flags&ast.SymbolFlagsAlias != 0 {
-				return false
-			}
-			if e.IsTypeOnly || d.IsTypeOnly {
-				if sym.Flags&ast.SymbolFlagsType == 0 {
-					return false
-				}
-			} else if sym.Flags&ast.SymbolFlagsValue == 0 {
+			if !namedExport(p, f, target, id.Text(), e.IsTypeOnly || d.IsTypeOnly, augmented) {
 				return false
 			}
 		}
 	}
-	return namespace == "" || used
+	return local == "" || used
 }
 
 func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected) []*ast.Diagnostic {
