@@ -1,0 +1,5 @@
+Heritage	Event	Template
+separate	known	string
+conflict	known	string
+separate	missing	string
+separate	known	number
