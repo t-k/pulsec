@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createBundler, createHmrRuntime } from '../src/index.mjs';
+
+const cases = readFileSync(new URL('./hmr-cases/hmr.tsv', import.meta.url), 'utf8').trim().split(/\r?\n/);
+for (const row of cases.slice(1)) {
+  test('HMR ' + row.replaceAll('\t', ' '), () => {
+    const [topology, accept, path, action] = row.split('\t');
+    const self = accept === 'self';
+    const direct = topology === 'direct';
+    const cycle = topology === 'cycle';
+    const target = direct ? 'leaf' : 'middle';
+    const spec = './' + target + (path === 'short' ? '' : '.ts');
+    const leaf = (value) => (cycle ? 'import "./middle.ts";\n' : '') + 'export const value = ' + value + ';';
+    const ctx = createBundler({
+      entry: 'app.ts',
+      files: {
+        'app.ts': 'import {value} from "' + spec + '"; export const result = value;\n' +
+          'if (import.meta.hot) import.meta.hot.accept(' + (self ? '' : '"' + spec + '", () => {}') + ');',
+        'middle.ts': 'import {value as v} from "./leaf.ts"; export const value = v;',
+        'leaf.ts': leaf(1),
+      },
+    });
+    const rt = createHmrRuntime(0);
+    let fail = action === 'rollback';
+    let observed;
+    const onAccept = next => {
+      if (fail) throw new Error('retry');
+      observed = self ? next.result : next.value;
+    };
+    rt.register('app.ts', (e, req, hot) => {
+      e.result = req(spec).value;
+      if (self) hot.accept(onAccept);
+      else hot.accept(spec, onAccept);
+    });
+    rt.register('middle.ts', (e, req, hot) => {
+      e.value = req('./leaf.ts').value;
+      e.before = hot.data.value;
+      hot.dispose(data => { data.value = e.value; });
+    });
+    rt.register('leaf.ts', (e, req) => {
+      if (cycle) req('./middle.ts');
+      e.value = 1;
+    });
+    const app = rt.require('app.ts');
+    const oldLeaf = rt.require('leaf.ts');
+    const patch = ctx.update('leaf.ts', { files: { 'leaf.ts': leaf(2) } });
+    assert.equal(patch.type, 'update');
+    if (fail) {
+      const result = rt.applyPatch(patch);
+      assert.equal(result.reason, 'retry');
+      assert.equal(rt.epoch, 0);
+      assert.equal(rt.require('leaf.ts'), oldLeaf);
+      assert.equal(rt.require('app.ts'), app);
+      fail = false;
+    }
+    const result = rt.applyPatch(patch);
+    assert.equal(result.applied, true, result.reason);
+    assert.equal(rt.epoch, 1);
+    assert.equal(observed, 2);
+    assert.equal(rt.require('leaf.ts').value, 2);
+    if (!direct) assert.equal(rt.require('middle.ts').before, 1);
+    if (self) assert.equal(rt.require('app.ts').result, 2);
+    else assert.equal(rt.require('app.ts'), app);
+    ctx.dispose();
+  });
+}
+
+test('rollback removes first loads and restores registrations from nested require', () => {
+  const rt = createHmrRuntime(0);
+  rt.register('unused', e => { e.value = 1; });
+  rt.register('app', e => { e.value = 1; });
+  const before = rt.require('app');
+  const failed = rt.applyPatch({
+    type: 'update', baseEpoch: 0, epoch: 1, boundaries: [{ file: 'app' }],
+    updates: [{ id: 'app', factory(_e, req) {
+      rt.register('unused', e => { e.value = 2; });
+      req('unused');
+      rt.register('late', () => {});
+      throw new Error('rollback');
+    } }],
+  });
+  assert.equal(failed.reason, 'rollback');
+  assert.equal(rt.require('app'), before);
+  assert.equal(rt.getExports('unused'), undefined);
+  assert.equal(rt.require('unused').value, 1);
+  assert.throws(() => rt.require('late'), /not registered/);
+});
+
+test('multiple boundaries observe a shared target once, even with late registration', () => {
+  const rt = createHmrRuntime(0);
+  const values = [];
+  for (const id of ['a', 'b']) {
+    rt.register(id, (_e, _r, hot) => hot.accept(['./leaf'], e => values.push(e.value)));
+    rt.require(id);
+  }
+  let calls = 0;
+  const result = rt.applyPatch({
+    type: 'update', baseEpoch: 0, epoch: 1,
+    boundaries: ['a', 'b'].map(file => ({ file, acceptedTargets: ['leaf.ts'] })),
+    updates: [{ id: 'leaf.ts', factory(e) { e.value = ++calls; } }],
+  });
+  assert.equal(result.applied, true);
+  assert.deepEqual(values, [1, 1]);
+});

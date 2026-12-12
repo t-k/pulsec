@@ -527,6 +527,20 @@ function createHmrRuntime(initialEpoch = 1) {
   const factories = new Map();     // stableId -> (exports, require, hot) => void
   const instances = new Map();     // stableId -> { exports, hot, disposeCbs, acceptSelfCb, acceptDepCbs, data }
 
+  // Track first writes, including registrations and first loads from user callbacks.
+  let active = null;
+
+  function remember(log, table, id) {
+    if (!log.has(id)) log.set(id, table.get(id));
+  }
+
+  function restore(log, table) {
+    for (const [id, previous] of log) {
+      if (previous === undefined) table.delete(id);
+      else table.set(id, previous);
+    }
+  }
+
   function createHotContext(id, prevData) {
     const inst = {
       exports: {},
@@ -544,12 +558,10 @@ function createHmrRuntime(initialEpoch = 1) {
         } else if (typeof depOrCb === 'string') {
           const cb = maybeCb || (() => {});
           inst.acceptDepCbs.set(depOrCb, cb);
-          inst.acceptDepCbs.set(normalizeAcceptDepKey(id, depOrCb), cb);
         } else if (Array.isArray(depOrCb)) {
           const cb = maybeCb || (() => {});
           for (const d of depOrCb) {
             inst.acceptDepCbs.set(d, cb);
-            inst.acceptDepCbs.set(normalizeAcceptDepKey(id, d), cb);
           }
         }
       },
@@ -564,6 +576,7 @@ function createHmrRuntime(initialEpoch = 1) {
   }
 
   function register(id, factory) {
+    if (active) remember(active.factories, factories, id);
     factories.set(id, factory);
   }
 
@@ -592,13 +605,20 @@ function createHmrRuntime(initialEpoch = 1) {
     if (instances.has(id)) return instances.get(id).exports;
     const factory = factories.get(id);
     if (!factory) throw new Error(`HMR module not registered: ${id}`);
-    const inst = createHotContext(id, {});
+    if (active) remember(active.instances, instances, id);
+    const inst = createHotContext(id, active?.data.get(id));
     instances.set(id, inst);
     const modObj = {
       get exports() { return inst.exports; },
       set exports(v) { inst.exports = v; },
     };
-    factory(inst.exports, makeLocalRequire(id), inst.hot, modObj);
+    try {
+      factory(inst.exports, makeLocalRequire(id), inst.hot, modObj);
+    } catch (error) {
+      instances.delete(id);
+      throw error;
+    }
+    if (active) active.evaluated.push(id);
     return inst.exports;
   }
 
@@ -619,71 +639,82 @@ function createHmrRuntime(initialEpoch = 1) {
       };
     }
 
-    /* Snapshot previous factories & instances for atomic rollback on runtime error */
-    const prevFactories = new Map(factories);
-    const prevInstances = new Map(instances);
-
+    if (active) {
+      return { applied: false, action: 'full-reload', reason: 'patch-in-progress', epoch: clientEpoch };
+    }
+    active = { factories: new Map(), instances: new Map(), data: new Map(), evaluated: [] };
     try {
-      for (const upd of patch.updates || []) {
+      const boundaries = patch.boundaries || [];
+      const updates = patch.updates || [];
+      for (const upd of updates) {
         if (typeof upd.factory === 'function') {
-          factories.set(upd.id, upd.factory);
+          register(upd.id, upd.factory);
         } else if (typeof upd.code === 'string') {
-          factories.set(upd.id, new Function('exports', 'require', upd.hotParam || 'hot', 'module', upd.code));
+          register(upd.id, new Function('exports', 'require', upd.hotParam || 'hot', 'module', upd.code));
         }
       }
 
-      const reEvaluated = [];
-      const evaluatedSet = new Set();
-      for (const b of patch.boundaries || []) {
-        const boundaryId = b.file;
-        const targets = b.acceptedTargets || [boundaryId];
-        for (const tid of targets) {
-          if (!evaluatedSet.has(tid)) {
-            evaluatedSet.add(tid);
-            const oldInst = instances.get(tid);
-            const nextData = {};
-            if (oldInst) {
-              for (const cb of oldInst.disposeCbs) cb(nextData);
-            }
-            const factory = factories.get(tid);
-            if (!factory) throw new Error(`Missing updated factory for ${tid}`);
-            const nextInst = createHotContext(tid, nextData);
-            instances.set(tid, nextInst);
-            const modObj = {
-              get exports() { return nextInst.exports; },
-              set exports(v) { nextInst.exports = v; },
-            };
-            factory(nextInst.exports, makeLocalRequire(tid), nextInst.hot, modObj);
-            reEvaluated.push(tid);
+      const invalidated = new Set(patch.invalidatedModules);
+      if (!patch.invalidatedModules) {
+        // Older producers only expose the union of recipients and propagation paths.
+        const owners = new Set(boundaries.map(b => b.file));
+        for (const id of patch.affectedModules || []) {
+          if (!owners.has(id)) invalidated.add(id);
+        }
+      }
+      for (const upd of updates) invalidated.add(upd.id);
+      const targets = new Set();
+      for (const b of boundaries) {
+        for (const id of b.acceptedTargets || [b.file]) {
+          invalidated.add(id);
+          targets.add(id);
+        }
+      }
 
-            if (boundaryId === tid && oldInst && oldInst.acceptSelfCb) {
-              oldInst.acceptSelfCb(nextInst.exports);
-            }
-          }
-          if (boundaryId !== tid) {
-            const bInst = instances.get(boundaryId);
-            const updatedExports = instances.get(tid)?.exports;
-            if (bInst && bInst.acceptDepCbs.has(tid)) {
-              bInst.acceptDepCbs.get(tid)(updatedExports);
+      // Dispose against the old graph, then evict the entire path at once.
+      // execModule installs provisional instances to break cycles and deduplicate diamonds.
+      for (const id of invalidated) {
+        const old = instances.get(id);
+        if (!old) continue;
+        const data = {};
+        active.data.set(id, data);
+        for (const dispose of old.disposeCbs) dispose(data);
+      }
+      for (const id of invalidated) {
+        remember(active.instances, instances, id);
+        instances.delete(id);
+      }
+      for (const id of targets) execModule(id);
+
+      // Resolve specifiers after registration, including for lazily loaded dependencies.
+      for (const b of boundaries) {
+        for (const id of b.acceptedTargets || [b.file]) {
+          const value = instances.get(id).exports;
+          if (b.file === id) {
+            active.instances.get(id)?.acceptSelfCb?.(value);
+          } else {
+            const owner = instances.get(b.file);
+            if (!owner) continue;
+            for (const [spec, cb] of owner.acceptDepCbs) {
+              if (resolveRuntimeId(b.file, spec) === id) cb(value);
             }
           }
         }
       }
 
       clientEpoch = patch.epoch;
-      return { applied: true, action: 'updated', epoch: clientEpoch, reEvaluated };
+      return { applied: true, action: 'updated', epoch: clientEpoch, reEvaluated: active.evaluated };
     } catch (err) {
-      /* Atomic rollback on error or hot.invalidate() */
-      factories.clear();
-      for (const [k, v] of prevFactories) factories.set(k, v);
-      instances.clear();
-      for (const [k, v] of prevInstances) instances.set(k, v);
+      restore(active.factories, factories);
+      restore(active.instances, instances);
       return {
         applied: false,
         action: 'full-reload',
         reason: err instanceof Error ? err.message : String(err),
         epoch: clientEpoch,
       };
+    } finally {
+      active = null;
     }
   }
 
@@ -835,6 +866,7 @@ function createBundler(options = {}, bundleFn) {
       baseEpoch,
       epoch: nextEpoch,
       boundaries: plan.boundaries,
+      invalidatedModules: plan.invalidatedModules,
       affectedModules: plan.affectedModules,
       unacceptedPaths: [],
       updates,

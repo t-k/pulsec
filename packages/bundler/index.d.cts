@@ -55,6 +55,8 @@ export interface HmrPatch {
   epoch: number;
   boundaries: Array<{ file: string; acceptedTargets: string[] }>;
   affectedModules: string[];
+  /** Instances to evict before evaluating the acceptance boundaries. */
+  invalidatedModules?: string[];
   unacceptedPaths: string[][];
   updates: HmrModuleUpdate[];
   reason?: string;

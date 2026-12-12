@@ -1466,6 +1466,9 @@ class DependencyGraph {
 
     return {
       type: 'update',
+      // Only modules reached by propagation need eviction. An importer that
+      // accepts a dependency is affected but may keep its own instance.
+      invalidatedModules: queue,
       boundaries: Array.from(boundaries.entries()).map(([file, targets]) => ({
         file,
         acceptedTargets: Array.from(targets),
