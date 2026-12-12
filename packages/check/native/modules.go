@@ -430,7 +430,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				stats.Forwarded++
 				continue
 			}
-			if independent && checked.verify(p, f) || len(f.Imports()) == 0 && (literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())) {
+			if independent && checked.verify(p, f) || len(f.Imports()) > 0 && linkedExport(p, f, augmented, names.exclude) || len(f.Imports()) == 0 && (literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())) {
 				stats.Independent++
 				continue
 			}

@@ -220,3 +220,35 @@ func TestColdBuiltins(t *testing.T) {
 		})
 	}
 }
+
+func TestColdLinkedExports(t *testing.T) {
+	const imports = "import {Pair,Atom} from './dep';"
+	const alias = "export type PickOne<A,B>=[B] extends [Atom] ? Exclude<A,B> : Exclude<Pair<A,B>,B>;"
+	const types = "export type Atom=number|string;export type Pair<X,Y>={x:X,y:Y};"
+	const values = "export const fn=()=>1; export function other(){return 2}"
+	const object = "import {fn,other} from './dep'; export const api={other,fn}"
+	for _, tc := range []struct {
+		name, dep, app string
+		accept         bool
+	}{
+		{"conditional", types, imports + alias, true},
+		{"constraint", strings.Replace(types, "X,Y", "X extends number,Y", 1), imports + alias, false},
+		{"unused-generic", types, imports + strings.Replace(alias, "<A,B>", "<A,B,C>", 1), false},
+		{"arity", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A>", 1), false},
+		{"unknown", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A,X>", 1), false},
+		{"recursive", "import {PickOne} from './app';" + strings.Replace(types, "{x:X,y:Y}", "PickOne<X,Y>", 1), imports + alias, false},
+		{"values", values, object, true},
+		{"type-only", values, strings.Replace(object, "import", "import type", 1), false},
+		{"duplicate", values, strings.Replace(object, "other,fn", "other,fn,fn", 1), false},
+		{"unused", values, strings.Replace(object, "other,fn", "other", 1), false},
+		{"missing", values, strings.ReplaceAll(object, "other", "bad"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats, ds := moduleFixture(t, "check", "no", map[string]string{"app.ts": tc.app, "dep.ts": tc.dep})
+			dep, _ := moduleFixture(t, "check", "no", map[string]string{"dep.ts": tc.dep})
+			if tc.accept && len(ds) != 0 || (stats.Independent > dep.Independent) != tc.accept {
+				t.Fatal(stats, dep, ds)
+			}
+		})
+	}
+}
