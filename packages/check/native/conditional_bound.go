@@ -2,6 +2,7 @@ package main
 
 import (
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/scanner"
 	"maps"
 )
 
@@ -9,6 +10,10 @@ import (
 // branch and must not resolve references in the negative branch.
 func (s ambientSignature) conditional(n *ast.Node) bool {
 	c := n.AsConditionalTypeNode()
+	if c.CheckType.Kind == ast.KindTypeQuery {
+		q := c.CheckType.AsTypeQueryNode()
+		return hasName(q.ExprName, "globalThis") && c.CheckType.TypeArgumentList() == nil && s.valid(c.ExtendsType) && s.valid(c.TrueType) && s.valid(c.FalseType)
+	}
 	if !s.valid(c.CheckType) || !s.valid(c.FalseType) {
 		return false
 	}
@@ -101,4 +106,24 @@ func (s ambientSignature) recordLookup(a *ast.IndexedAccessTypeNode) bool {
 		}
 	}
 	return true
+}
+
+// Both signatures have already been resolved in the same parameter scope.
+func sameCallable(arg, bound *ast.Node) bool {
+	return arg.Kind == bound.Kind && (arg.Kind == ast.KindConstructorType || arg.Kind == ast.KindFunctionType) && scanner.GetTextOfNode(arg) == scanner.GetTextOfNode(bound)
+}
+
+func (s ambientSignature) keyUnion(arg *ast.Node) bool {
+	key := simpleTypeName(arg)
+	if _, shadow := s.params[key]; key == "" || shadow || s.namespace != "" {
+		return false
+	}
+	decls := s.index[key]
+	if len(decls) != 1 || !ast.IsTypeAliasDeclaration(decls[0]) || len(decls[0].TypeParameters()) != 0 {
+		return false
+	}
+	t := decls[0].Type()
+	return t.Kind == ast.KindUnionType && !t.ForEachChild(func(part *ast.Node) bool {
+		return part.Kind != ast.KindStringKeyword && part.Kind != ast.KindNumberKeyword && part.Kind != ast.KindSymbolKeyword
+	})
 }

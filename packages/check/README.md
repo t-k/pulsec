@@ -104,6 +104,8 @@ Pulsec checks documentation links on supported functions and applies `@ts-ignore
 
 `Ambient` and `Augmentations` are subsets of `Independent`. The former counts embedded declaration files whose signatures can be resolved within a closed global scope. A project script or global augmentation disables this path. The latter counts modules that extend the same empty interface with disjoint property sets or identical bases. The imported declarations themselves are checked separately. An unresolved signature or conflict falls back to the shared checker.
 
+In embedded library declarations, Pulsec follows single interface inheritance chains, checks selected type predicates and literal keys, and narrows generic constraints inside conditional types. In project sources it can also verify selected arrow functions that access dynamic properties through imported string or symbol keys, and derived error constructors that convert an input to a string on every branch. The table below counts 48 embedded declarations among the 56 independent files in jose.
+
 For typed lint, Pulsec can parse up to four external TypeScript root modules of at most 128 KiB each before loading dependencies. If there are no expression statements or enabled debugger statements anywhere in the roots, `SyntaxOnly` records the number of roots checked this way. This follows the existing lint scope of tsconfig root files. A parse error or a potential rule match requires the normal program.
 
 The standalone CLI uses a 768 MiB soft Go memory limit by default. It delays early garbage collection with a GC percentage of 10000 for this short-lived workload. The measured peak RSS for Hono check increased from 311 to 326 MiB on Linux arm64. Set `GOGC` to choose the growth target or `GOMEMLIMIT` to supply a custom memory budget. A custom budget without an explicit growth target retains the previous GC percentage of 500.
@@ -116,9 +118,9 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 15 | 14 | 128 | 0 | 128 | 64 |
-| ts-pattern | 3 | 2 | 15 | 0 | 15 | 0 |
-| jose | 41 | 0 | 64 | 0 | 64 | 20 |
+| Hono | 17 | 14 | 126 | 0 | 126 | 64 |
+| ts-pattern | 4 | 2 | 14 | 0 | 14 | 0 |
+| jose | 56 | 0 | 49 | 0 | 49 | 20 |
 
 The benchmark also injects errors into five real files and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 

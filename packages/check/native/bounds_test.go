@@ -92,3 +92,42 @@ func TestBoundsRecursive(t *testing.T) {
 		}
 	}
 }
+func TestBoundsDefault(t *testing.T) {
+	data, err := os.ReadFile("../../../verification/pict/ambient-default.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
+		f := strings.Fields(row)
+		arg := "A"
+		if f[2] == "unknown" {
+			arg = "Missing"
+		}
+		head := "(x:" + arg + ")=>"
+		if f[0] == "constructor" {
+			head = "abstract new " + head
+		}
+		ret := "string"
+		if f[1] == "different" {
+			ret = "number"
+		}
+		src := "interface Box<A,T extends " + head + "string=" + head + ret + ">{value:T}"
+		if checkLastDeclaration(t, src) != (f[1] == "same" && f[2] == "known") {
+			t.Error(src)
+		}
+	}
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"type R<K extends keyof any> = K; type Key=string|symbol|number;type X=R<Key>", true},
+		{"type R<K extends keyof any> = K; type Key=string|object;type X=R<Key>", false},
+		{"type X=typeof globalThis extends {v:string}?string:never", true},
+		{"type X=typeof missing extends {v:string}?string:never", false},
+		{"type X=typeof globalThis extends {v:Missing}?string:never", false},
+	} {
+		if checkLastDeclaration(t, tc.src) != tc.ok {
+			t.Error(tc.src)
+		}
+	}
+}

@@ -199,7 +199,7 @@ func (s *ambientSignature) bind(params []*ast.Node) bool {
 		if t.Constraint != nil && !s.valid(t.Constraint) {
 			return false
 		}
-		if t.DefaultType != nil && (!s.valid(t.DefaultType) || t.Constraint != nil && !s.satisfies(t.DefaultType, t.Constraint)) {
+		if t.DefaultType != nil && (!s.valid(t.DefaultType) || t.Constraint != nil && !sameCallable(t.DefaultType, t.Constraint) && !s.satisfies(t.DefaultType, t.Constraint)) {
 			return false
 		}
 		s.params[param.Name().Text()] = t.Constraint
@@ -228,6 +228,9 @@ func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
 		return true
 	}
 	switch bound.Kind {
+	case ast.KindTypeOperator:
+		op := bound.AsTypeOperatorNode()
+		return op.Operator == ast.KindKeyOfKeyword && op.Type.Kind == ast.KindAnyKeyword && s.keyUnion(arg)
 	case ast.KindObjectKeyword, ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindBooleanKeyword:
 		return arg.Kind == bound.Kind
 	case ast.KindTypeReference:

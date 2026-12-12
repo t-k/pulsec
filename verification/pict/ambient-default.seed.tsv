@@ -1,0 +1,5 @@
+Form	Result	Reference
+constructor	same	known
+function	same	known
+function	different	known
+constructor	same	unknown
