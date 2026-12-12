@@ -126,3 +126,43 @@ for (const [mode, concurrency, input, sourceMap] of [
     }
   });
 }
+
+test('measured weights affect dispatch, while an options change or disposal starts cold', async t => {
+  const { Worker } = await import('node:worker_threads');
+  const { compileBatch, disposeCompilePool } = await import('../src/compiler.mjs');
+  const jobs = new Map();
+  const dispatch = [];
+  const post = Worker.prototype.postMessage;
+  const emit = Worker.prototype.emit;
+  t.mock.method(Worker.prototype, 'postMessage', function (job, ...args) {
+    if (job?.profile) {
+      const files = job.items.map(item => item.file);
+      jobs.set(job.id, files);
+      dispatch.push(files);
+    }
+    return post.call(this, job, ...args);
+  });
+  t.mock.method(Worker.prototype, 'emit', function (event, job, ...args) {
+    if (event === 'message' && job?.durations && jobs.has(job.id)) {
+      job.durations.set(jobs.get(job.id).map(file => file === 'small.ts' ? 100 : 1));
+    }
+    return emit.call(this, event, job, ...args);
+  });
+  const entries = ['large.ts', 'medium.ts', 'small.ts'].map((file, i) => ({
+    file, source: 'export const x = 3;' + ' '.repeat(24000 - i * 1000),
+  }));
+  async function first(sourceMap = false) {
+    dispatch.length = 0;
+    await compileBatch(entries, { concurrency: 2, scheduling: 'history', sourceMap });
+    return dispatch[0][0];
+  }
+  try {
+    assert.equal(await first(), 'large.ts');
+    assert.equal(await first(), 'small.ts');
+    assert.equal(await first(true), 'large.ts');
+    await disposeCompilePool();
+    assert.equal(await first(), 'large.ts');
+  } finally {
+    await disposeCompilePool();
+  }
+});

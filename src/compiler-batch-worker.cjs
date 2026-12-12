@@ -6,6 +6,7 @@ const { compile } = require('./compiler.cjs');
 parentPort.on('message', msg => {
   const { id, items, packedBytes, sharedOptions } = msg;
   const results = new Array(items.length);
+  const durations = msg.profile ? new Float64Array(items.length) : undefined;
   const baseBuf = packedBytes ? Buffer.from(packedBytes.buffer, packedBytes.byteOffset, packedBytes.byteLength) : null;
   try {
     for (let i = 0; i < items.length; i++) {
@@ -16,9 +17,12 @@ parentPort.on('message', msg => {
       const opts = item.options !== undefined
         ? (sharedOptions !== undefined ? { ...sharedOptions, ...item.options, file: item.file } : { ...item.options, file: item.file })
         : (sharedOptions !== undefined ? { ...sharedOptions, file: item.file } : { file: item.file });
+      const start = durations ? performance.now() : 0;
       results[i] = compile(input, opts);
+      if (durations) durations[i] = performance.now() - start;
     }
-    parentPort.postMessage({ id, results });
+    if (durations) parentPort.postMessage({ id, results, durations }, [durations.buffer]);
+    else parentPort.postMessage({ id, results });
   } catch (error) {
     parentPort.postMessage({
       id,

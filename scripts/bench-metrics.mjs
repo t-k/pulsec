@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { firstProcessEnvironment } from './bench-compiler.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
@@ -45,10 +46,11 @@ export async function measureInterleaved(engines, rounds) {
 const cli = fileURLToPath(new URL('../bin/pulsec.mjs', import.meta.url));
 export function coldCompile(file, input, expected, rounds) {
   const times = [];
+  const env = firstProcessEnvironment(process.env);
   for (let i = 0; i < rounds; i++) {
     const start = performance.now();
     const child = spawnSync(process.execPath, [cli, '--file', file, '-'], {
-      input, maxBuffer: Buffer.byteLength(expected) + 1024 * 1024,
+      input, env, maxBuffer: Buffer.byteLength(expected) + 1024 * 1024,
     });
     times.push(performance.now() - start);
     if (child.error) throw child.error;
