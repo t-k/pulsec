@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 118, 'ts-pattern': 7, jose: 46 }
+const semanticBudget = { hono: 117, 'ts-pattern': 7, jose: 46 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,8 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/intrinsic-element/common.ts', "script: ['src']", 'script: [123]'],
+    ['jsx/intrinsic-element/common.ts', "tagName === 'link'", "tagName === 'link' && tagName === 'meta'"],
     ['helper/handler/define-middleware.ts', 'P extends string = string', 'P extends string = number'],
     ['jsx/index.ts', 'StrictMode: Fragment,', 'StrictMode: MissingFragment,'],
     ['router.ts', 'Result<T> = [[T, ParamIndexMap]', 'Result<T> = [[T, MissingMap]'],

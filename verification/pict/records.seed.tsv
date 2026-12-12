@@ -1,0 +1,5 @@
+Alias	Entry	Return
+record	string	boolean
+scalar	string	boolean
+record	number	boolean
+record	string	array

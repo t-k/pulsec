@@ -1,0 +1,3 @@
+Alias: record, scalar
+Entry: string, number
+Return: boolean, array

@@ -116,7 +116,7 @@ For a generic subclass that forwards an options object, Pulsec can resolve the b
 
 For entry points that combine direct imports and re-exports with constant metadata or a default object, Pulsec checks the exported names and verifies each object value against its imported binding. This also covers selected NodeNext ESM modules with explicit .js paths and type-only exports from .d.ts files. Ambiguous imports, const enums and unsupported module formats stay on the semantic path.
 
-In embedded library declarations, Pulsec resolves mapped key constraints, infers callback and constructor parameters, and compares inherited overloads across merged interfaces. It compares members inherited from multiple bases, resolves indexed event types and template literal aliases, checks selected type predicates and literal keys, and narrows generic constraints inside conditional types. In project sources it can also verify selected arrow functions that access dynamic properties through imported string or symbol keys, and derived error constructors that convert an input to a string on every branch. The table below counts 50 embedded declarations among the 59 independent files in jose.
+In embedded library declarations, Pulsec resolves mapped key constraints, infers callback and constructor parameters, and compares inherited overloads across merged interfaces. It compares members inherited from multiple bases, resolves indexed event types and template literal aliases, checks selected type predicates and literal keys, and narrows generic constraints inside conditional types. In project sources it checks string-array dictionaries and boolean callbacks with early returns. It can also verify selected arrow functions that access dynamic properties through imported string or symbol keys, and derived error constructors that convert an input to a string on every branch. The table below counts 50 embedded declarations among the 59 independent files in jose.
 
 For typed lint, Pulsec can parse up to four external TypeScript root modules of at most 128 KiB each before loading dependencies. If there are no expression statements or enabled debugger statements anywhere in the roots, `SyntaxOnly` records the number of roots checked this way. This follows the existing lint scope of tsconfig root files. A parse error or a potential rule match requires the normal program.
 
@@ -132,11 +132,11 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 25 | 14 | 118 | 0 | 118 | 63 |
+| Hono | 26 | 14 | 117 | 0 | 117 | 62 |
 | ts-pattern | 11 | 2 | 7 | 0 | 7 | 0 |
 | jose | 59 | 0 | 46 | 0 | 46 | 19 |
 
-The benchmark also runs twenty-five error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
+The benchmark also runs twenty-seven error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 
