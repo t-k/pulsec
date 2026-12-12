@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 117, 'ts-pattern': 4, jose: 46 }
+const semanticBudget = { hono: 117, 'ts-pattern': 3, jose: 46 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -38,6 +38,10 @@ const diagnostics = {
     ['helper/conninfo/types.ts', '=> ConnInfo', '=> MissingInfo'],
   ],
   'ts-pattern': [
+    ['is-matching.ts', 'P.narrow<T, P>', 'P.narrow<T>'],
+    ['is-matching.ts', 'matchPattern(pattern, value, () => {})', 'matchPattern(pattern, value)'],
+    ['is-matching.ts', 'const [pattern, value] = args', 'const [pattern, value, more] = args'],
+    ['is-matching.ts', 'args.length === 2', 'args.length === 3'],
     ['types/Pattern.ts', "matcherType extends MatcherType = 'default'", "matcherType extends MatcherType = 'missing'"],
     ['types/Pattern.ts', 'selections extends SelectionType = None', 'selections extends SelectionType = string'],
     ['types/Pattern.ts', '[symbols.override]: a', '[symbols.absent]: a'],
