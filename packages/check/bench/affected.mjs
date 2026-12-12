@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 86, 'ts-pattern': 1, jose: 25 }
+const semanticBudget = { hono: 85, 'ts-pattern': 1, jose: 25 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/logger/index.ts', 'LogPrefix.Incoming', 'LogPrefix.Unknown'],
+    ['middleware/logger/index.ts', 'v.replace(', 'v.missing('],
+    ['middleware/logger/index.ts', 'Math.round(', 'Math.absent('],
+    ['middleware/logger/index.ts', 'time(start)', 'time(path)'],
+    ['middleware/logger/index.ts', 'colorStatus(c.res.status,', 'colorStatus(path,'],
+    ['middleware/logger/index.ts', 'getColorEnabled(c.env)', 'getColorEnabled(1)'],
+    ['middleware/logger/index.ts', 'await next()', 'await next(true)'],
+    ['middleware/logger/index.ts', 'PrintFunc = console.log', 'PrintFunc = console.unknown'],
     ['middleware/body-limit/index.ts', 'if (done)', 'if (!done)'],
     ['middleware/body-limit/index.ts', 'buffer.set(value, offset)', 'buffer.set(done, offset)'],
     ['middleware/body-limit/index.ts', 'buffer = grown', 'buffer = 42'],
@@ -415,7 +423,7 @@ try {
           writeFileSync(target, text.replace(match, replacement))
           const ref = run('pulsec-native', true)
           const result = run('pulsec-native', false, false)
-          assert.equal(ref.status, 1, relative)
+          assert.equal(ref.status, 1, [relative, match, replacement].join(' → '))
           assert.equal(result.status, ref.status, relative)
           assert.deepEqual(result.reports, ref.reports, relative)
           assert.equal(result.stats.Reused, 0)
