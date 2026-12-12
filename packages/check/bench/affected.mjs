@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 126, 'ts-pattern': 9, jose: 49 }
+const semanticBudget = { hono: 120, 'ts-pattern': 9, jose: 49 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,13 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['router.ts', 'Result<T> = [[T, ParamIndexMap]', 'Result<T> = [[T, MissingMap]'],
+    ['utils/jwt/utf8.ts', 'new TextEncoder()', 'new TextDecoder()'],
+    ['utils/compress.ts', '$)/i', '$)/ii'],
+    ['hono.ts', 'options.router ??', 'options.missing ??'],
+    ['preset/tiny.ts', 'new PatternRouter()', 'new PatternRouter(42)'],
+    ['preset/quick.ts', 'routers: [', 'invalid: ['],
+    ['router/trie-router/router.ts', 'match(method: string, path: string): Result<T>', 'match(method: string, path: string): boolean'],
     ['middleware/request-id/index.ts', 'extends RequestIdVariables', 'extends MissingVariables'],
     ['jsx/constants.ts', 's?: (onChange', 's: (onChange'],
     ['helper/conninfo/types.ts', '=> ConnInfo', '=> MissingInfo'],
