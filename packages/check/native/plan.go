@@ -7,4 +7,4 @@ import (
 )
 
 // Plain go builds retain the reference compiler as a compatibility path.
-var coldBatch func(*compiler.Program, context.Context, []*ast.SourceFile) (map[*ast.SourceFile][]*ast.Diagnostic, int)
+var coldBatch func(*compiler.Program, context.Context, []*ast.SourceFile) (map[*ast.SourceFile][]*ast.Diagnostic, int, int)

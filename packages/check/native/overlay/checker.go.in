@@ -76,15 +76,21 @@ func pulsecNamedExport(n *ast.Node) bool {
 	return n.Modifiers() == nil && d.Attributes == nil && d.ExportClause != nil && ast.IsNamedExports(d.ExportClause)
 }
 
+type pulsecWalker struct {
+	*Checker
+	localInitializers int
+}
+
 // PulsecCheck reuses the owning checker's symbol graph, inference, relation
 // caches and diagnostic sink. Never move its work to another pool member.
-func (c *Checker) PulsecCheck(ctx context.Context, f *ast.SourceFile) ([]*ast.Diagnostic, bool) {
+func (checker *Checker) PulsecCheck(ctx context.Context, f *ast.SourceFile) ([]*ast.Diagnostic, int, bool) {
+	c := pulsecWalker{Checker: checker}
 	if !c.pulsecEligible(f) || c.tracer != nil || c.wasCanceled {
-		return nil, false
+		return nil, 0, false
 	}
 	links := c.sourceFileLinks.Get(f)
 	if links.typeChecked {
-		return nil, false
+		return nil, 0, false
 	}
 	c.ctx = ctx
 	defer func() { c.ctx = nil }()
@@ -112,12 +118,12 @@ func (c *Checker) PulsecCheck(ctx context.Context, f *ast.SourceFile) ([]*ast.Di
 	}
 	if c.isCanceled() {
 		c.wasCanceled = true
-		return nil, true
+		return nil, 0, true
 	}
-	return c.diagnostics.GetDiagnosticsForFile(f), true
+	return c.diagnostics.GetDiagnosticsForFile(f), c.localInitializers, true
 }
 
-func (c *Checker) pulsecList(nodes []*ast.Node) {
+func (c *pulsecWalker) pulsecList(nodes []*ast.Node) {
 	for _, n := range nodes {
 		if c.isCanceled() {
 			return
@@ -126,7 +132,7 @@ func (c *Checker) pulsecList(nodes []*ast.Node) {
 	}
 }
 
-func (c *Checker) pulsecNode(n *ast.Node) bool {
+func (c *pulsecWalker) pulsecNode(n *ast.Node) bool {
 	if n == nil {
 		return false
 	}
@@ -139,7 +145,7 @@ func (c *Checker) pulsecNode(n *ast.Node) bool {
 	return false
 }
 
-func (c *Checker) pulsecRule(n *ast.Node) {
+func (c *pulsecWalker) pulsecRule(n *ast.Node) {
 	// Keep unreachable-code grouping on the general worker.
 	if !c.withinUnreachableCode && c.compilerOptions.AllowUnreachableCode != core.TSTrue && ast.IsPotentiallyExecutableNode(n) && c.isSourceElementUnreachable(n) {
 		c.checkSourceElementWorker(n)
@@ -298,7 +304,7 @@ func (c *Checker) pulsecRule(n *ast.Node) {
 
 // A single ordinary binding needs only its contextual initializer relation.
 // Keep merged declarations, binding patterns and alias flags on the full rule.
-func (c *Checker) pulsecVariable(n *ast.Node) {
+func (c *pulsecWalker) pulsecVariable(n *ast.Node) {
 	c.checkGrammarVariableDeclaration(n.AsVariableDeclaration())
 	if !ast.IsIdentifier(n.Name()) || !ast.IsVariableStatement(n.Parent.Parent) || n.Modifiers() != nil {
 		c.checkVariableLikeDeclaration(n)
@@ -309,12 +315,19 @@ func (c *Checker) pulsecVariable(n *ast.Node) {
 		c.checkVariableLikeDeclaration(n)
 		return
 	}
-	c.pulsecNode(n.Type())
-	target := c.convertAutoToAny(c.getTypeOfSymbol(sym))
-	if init := n.Initializer(); init != nil {
-		actual := c.checkExpressionCached(init)
-		if actual != target {
-			c.checkTypeAssignableToAndOptionallyElaborate(actual, target, n, init, nil, nil)
+	if pulsecLiteralInitializer(n) {
+		if init := n.Initializer(); init.Kind == ast.KindNumericLiteral {
+			c.checkGrammarNumericLiteral(init.AsNumericLiteral())
+		}
+		c.localInitializers++
+	} else {
+		c.pulsecNode(n.Type())
+		target := c.convertAutoToAny(c.getTypeOfSymbol(sym))
+		if init := n.Initializer(); init != nil {
+			actual := c.checkExpressionCached(init)
+			if actual != target {
+				c.checkTypeAssignableToAndOptionallyElaborate(actual, target, n, init, nil, nil)
+			}
 		}
 	}
 	c.checkExportsOnMergedDeclarations(n)
@@ -322,11 +335,32 @@ func (c *Checker) pulsecVariable(n *ast.Node) {
 	c.checkCollisionsForDeclarationName(n, n.Name())
 }
 
+// A plain literal always inhabits its primitive type. Leave the symbol lazy
+// so consumers still obtain the compiler's precise literal and flow types.
+func pulsecLiteralInitializer(n *ast.Node) bool {
+	init := n.Initializer()
+	if init == nil || n.Flags&ast.NodeFlagsAmbient != 0 || n.Parent.Flags&(ast.NodeFlagsLet|ast.NodeFlagsConst) == 0 {
+		return false
+	}
+	var primitive ast.Kind
+	switch init.Kind {
+	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+		primitive = ast.KindBooleanKeyword
+	case ast.KindStringLiteral:
+		primitive = ast.KindStringKeyword
+	case ast.KindNumericLiteral:
+		primitive = ast.KindNumberKeyword
+	default:
+		return false
+	}
+	return n.Type() == nil || n.Type().Kind == primitive
+}
+
 func pulsecFunctionBody(n *ast.Node) bool {
 	return n.Name() != nil && ast.IsIdentifier(n.Name()) && !ast.NodeIsMissing(n.Body()) && n.FunctionLikeData().FullSignature == nil && ast.GetFunctionFlags(n)&ast.FunctionFlagsGenerator == 0
 }
 
-func (c *Checker) pulsecFunction(n *ast.Node) {
+func (c *pulsecWalker) pulsecFunction(n *ast.Node) {
 	if !pulsecFunctionBody(n) {
 		c.checkFunctionDeclaration(n)
 		return
@@ -345,7 +379,7 @@ func (c *Checker) pulsecFunction(n *ast.Node) {
 	c.checkCollisionsForDeclarationName(n, n.Name())
 }
 
-func (c *Checker) pulsecInterface(n *ast.Node) {
+func (c *pulsecWalker) pulsecInterface(n *ast.Node) {
 	if !ast.IsSourceFile(n.Parent) && !ast.IsModuleBlock(n.Parent) {
 		c.checkInterfaceDeclaration(n)
 		return

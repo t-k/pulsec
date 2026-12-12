@@ -11,13 +11,14 @@ import (
 )
 
 type moduleStats struct {
-	Reused       int
-	Independent  int
-	Forwarded    int
-	Semantic     int
-	Shared       int
-	FullFallback int
-	TypedLint    int
+	Reused            int
+	Independent       int
+	Forwarded         int
+	Semantic          int
+	Shared            int
+	FullFallback      int
+	LocalInitializers int
+	TypedLint         int
 }
 
 func independentModule(text string) bool {
@@ -441,7 +442,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	stats.FullFallback = len(remaining)
 	var byFile map[*ast.SourceFile][]*ast.Diagnostic
 	if optimized && coldBatch != nil {
-		byFile, stats.Shared = coldBatch(p, ctx, remaining)
+		byFile, stats.Shared, stats.LocalInitializers = coldBatch(p, ctx, remaining)
 		stats.FullFallback -= stats.Shared
 	} else {
 		if stats.Independent+stats.Forwarded+stats.Reused == 0 {

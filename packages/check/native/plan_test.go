@@ -115,3 +115,23 @@ func TestColdDirectiveScope(t *testing.T) {
 		}
 	}
 }
+
+func TestColdLiteralInitializers(t *testing.T) {
+	for _, tc := range []struct {
+		src           string
+		count, errors int
+	}{
+		{"export function f(){let a=1; const b:string='a'; const c=true;return [a,b,c]}", 3, 0},
+		{"export function f(){let a=1; a='bad';return a}", 1, 1},
+		{"export function f(){const a:boolean=1;return a}", 0, 1},
+		{"export function f(){const a:'x'='y';return a}", 0, 1},
+		{"export function f(){\n// @ts-expect-error\nconst a:number=1;return a}", 1, 1},
+		{"export function f(){const a=Math.random();return a}", 0, 0},
+		{"export const tag='tag'; export function f(){return tag}", 1, 0},
+	} {
+		stats, ds := moduleFixture(t, "check", "no", map[string]string{"app.ts": tc.src, "use.ts": "import {f} from './app'; export const r=f()"})
+		if len(ds) != tc.errors || coldBatch != nil && stats.LocalInitializers != tc.count {
+			t.Errorf("%s: %+v %+v", tc.src, stats, ds)
+		}
+	}
+}
