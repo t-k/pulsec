@@ -12,14 +12,14 @@ import (
 	"github.com/microsoft/typescript-go/internal/diagnostics"
 )
 
-// A file must have at least one declaration we can lower. Whole-file
-// directives need the compiler's suppression and unused-directive pass.
+// A file must have at least one declaration we can lower. Mapped
+// sources still require the original compiler diagnostic pipeline.
 func (c *Checker) pulsecEligible(f *ast.SourceFile) bool {
-	if f.ScriptKind != core.ScriptKindTS || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.SpanMap() != nil {
+	if f.ScriptKind != core.ScriptKindTS || len(f.DiagnosticDirectives()) != 0 || f.SpanMap() != nil {
 		return false
 	}
 	for _, n := range f.Statements.Nodes {
-		if len(n.EagerJSDoc(nil)) != 0 || n.Flags&ast.NodeFlagsUnreachable != 0 {
+		if n.Flags&ast.NodeFlagsUnreachable != 0 || len(n.EagerJSDoc(nil)) != 0 && !ast.IsFunctionDeclaration(n) {
 			continue
 		}
 		switch n.Kind {
@@ -140,10 +140,25 @@ func (c *Checker) pulsecNode(n *ast.Node) bool {
 }
 
 func (c *Checker) pulsecRule(n *ast.Node) {
-	// The general worker owns JSDoc evaluation and unreachable-code grouping.
-	if len(n.EagerJSDoc(nil)) != 0 || !c.withinUnreachableCode && c.compilerOptions.AllowUnreachableCode != core.TSTrue && ast.IsPotentiallyExecutableNode(n) && c.isSourceElementUnreachable(n) {
+	// Keep unreachable-code grouping on the general worker.
+	if !c.withinUnreachableCode && c.compilerOptions.AllowUnreachableCode != core.TSTrue && ast.IsPotentiallyExecutableNode(n) && c.isSourceElementUnreachable(n) {
 		c.checkSourceElementWorker(n)
 		return
+	}
+	if docs := n.EagerJSDoc(nil); len(docs) != 0 {
+		if !ast.IsFunctionDeclaration(n) || !pulsecFunctionBody(n) {
+			c.checkSourceElementWorker(n)
+			return
+		}
+		// Record links before checking the signature, including links inside tags.
+		for _, doc := range docs {
+			c.checkJSDocComments(doc)
+			if tags := doc.AsJSDoc().Tags; tags != nil {
+				for _, tag := range tags.Nodes {
+					c.checkJSDocComments(tag)
+				}
+			}
+		}
 	}
 	switch n.Kind {
 	case ast.KindTypeAliasDeclaration:

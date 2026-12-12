@@ -10,6 +10,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/diagnostics"
 )
 
 // Preserve checker affinity and diagnostic ordering across both paths.
@@ -22,7 +23,16 @@ func (p *Program) PulsecDiagnostics(ctx context.Context, files []*ast.SourceFile
 		}
 		if ds, ok := c.PulsecCheck(ctx, f); ok {
 			shared.Add(1)
-			return append(slices.Clip(f.BindDiagnostics()), ds...)
+			// Apply directives once to both binding and checking errors. Each
+			// consumed expectation is marked as an ignore by the line matcher.
+			all := append(slices.Clip(f.BindDiagnostics()), ds...)
+			filtered, directives := p.getDiagnosticsWithPrecedingDirectives(f, all)
+			for _, d := range directives {
+				if d.Kind == ast.CommentDirectiveKindExpectError {
+					filtered = append(filtered, ast.NewDiagnostic(f, d.Loc, diagnostics.Unused_ts_expect_error_directive))
+				}
+			}
+			return filtered
 		}
 		if verbose {
 			fmt.Fprintln(os.Stderr, "full", f.FileName())
