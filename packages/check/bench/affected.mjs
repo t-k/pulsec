@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 30 }
+const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 29 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -174,6 +174,15 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['lib/jws_algorithms.ts', "['verify']", "['unsupported']"],
+    ['lib/jws_algorithms.ts', 'mldsa(44)', 'mldsa(45)'],
+    ['lib/jws_algorithms.ts', 'rsa(256, 32)', 'rsa(256, 33)'],
+    ['lib/jws_algorithms.ts', 'signing: subtle, usages: sig', 'usages: sig'],
+    ['lib/jws_algorithms.ts', 'saltLength?: number', 'saltLength?: string'],
+    ['lib/jws_algorithms.ts', "['raw-public', 'raw-seed']", "['raw-public', 'raw']"],
+    ['lib/jws_algorithms.ts', 'if (!entry)', 'if (entry)'],
+    ['lib/jws_algorithms.ts', 'return entry', 'return alg'],
+    ['lib/key_descriptor.ts', 'minRsaBits?: number', 'minRsaBits?: string'],
     ['util/errors.ts', 'this.name = this.constructor.name', 'this.name = 1'],
     ['util/errors.ts', 'this.payload = payload', 'this.payload = 42'],
     ['util/errors.ts', 'static override code', 'static code'],
