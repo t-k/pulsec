@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { compileMatcher, nativeAvailable } from '../src/native.mjs'
 
-// PICT covering rows grouped by rule count. Columns are rules, candidates, kind width and high-bit predicates.
+// PICT covering rows. Columns are rules, candidates, kind width and high-bit predicates.
 const cases = [
   [1, 4, 1, 1],
   [1, 65, 1, 0],
@@ -93,5 +93,40 @@ test('batch specialization preserves the scalar oracle for thresholds, masks and
     }
     assert.deepEqual(compileMatcher(patterns)(batch), compileMatcher(patterns, { native: false })(batch),
       JSON.stringify([rules, count, width, high]))
+  }
+})
+
+test('last candidate, overlapping masks and unused buffer tail', { skip: !nativeAvailable }, () => {
+  for (let count = 0; count <= 68; ++count) {
+    const buffer = new Uint32Array((count + 1) * 2).fill(1)
+    const batch = buffer.subarray(0, 2 * count)
+    for (const patterns of [
+      [{ kind: 1, required: 1 }],
+      [{ kind: 1, required: 1, forbidden: 1 }],
+      [{ kind: 1, required: 1 }, { kind: 0 }],
+    ]) {
+      assert.deepEqual(compileMatcher(patterns)(batch), compileMatcher(patterns, { native: false })(batch))
+    }
+  }
+})
+
+test('maximum table occupancy, last key, flag value four, and sparse fallback', { skip: !nativeAvailable }, () => {
+  const batch = Uint32Array.from({length: 2048}, (_, i) => i % 2 ? (i >> 1) % 8 : [0,1,63,64,65][(i >> 1) % 5])
+  for (const patterns of [
+    Array.from({length: 256}, () => ({kind: 1})),
+    Array.from({length: 257}, () => ({kind: 1})),
+    [{kind: 0}, {kind: 63, required: 3}],
+    [{kind: 0}, {kind: 64, forbidden: 2}],
+    [{kind: 1}, {kind: 1, required: 4}],
+    [{kind: 1}, {kind: 1, forbidden: 4}],
+  ]) {
+    const actual = compileMatcher(patterns)(batch)
+    const expected = compileMatcher(patterns, {native: false})(batch)
+    // Keep mismatch reporting bounded even when a mutant changes hundreds of thousands of words.
+    assert.equal(actual.length, expected.length)
+    assert.equal(Buffer.compare(
+      Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength),
+      Buffer.from(expected.buffer, expected.byteOffset, expected.byteLength),
+    ), 0)
   }
 })
