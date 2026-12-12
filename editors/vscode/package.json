@@ -1,0 +1,42 @@
+{
+  "name": "pulsec-lint",
+  "displayName": "Pulsec Lint",
+  "description": "Type-aware Pulsec diagnostics and quick fixes for JavaScript and TypeScript.",
+  "version": "0.1.0",
+  "publisher": "pulsec",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.96.0" },
+  "categories": ["Linters"],
+  "main": "./extension.cjs",
+  "activationEvents": [
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact"
+  ],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "contributes": {
+    "configuration": {
+      "title": "Pulsec Lint",
+      "properties": {
+        "pulsec.config": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Absolute path to a trusted executable rule configuration. Leave empty to use the built-in rules. Reload the window after changing."
+        },
+        "pulsec.tsconfig": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Absolute path to the tsconfig file. Reload the window after changing."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@pulsec/lint": "file:../../packages/lint",
+    "typescript": "^6.0.3",
+    "vscode-languageclient": "^9.0.1"
+  }
+}
