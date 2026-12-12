@@ -349,8 +349,37 @@ func literalSets(text string) (ok bool) {
 	}
 	public := map[string]bool{}
 	used := map[string]bool{}
+	enums := map[string]bool{}
 	for p.tok != "" {
 		exported := p.take("export")
+		if exported && p.take("enum") {
+			name := p.ident()
+			if _, dup := public[name]; dup || name[0] < 'A' || name[0] > 'Z' {
+				return false
+			}
+			public[name] = true
+			enums[name] = true
+			p.need("{")
+			members := map[string]bool{}
+			for !p.take("}") {
+				key := p.ident()
+				if members[key] || key == "constructor" || key == "prototype" {
+					return false
+				}
+				members[key] = true
+				p.need("=")
+				if len(p.tok) < 2 || p.tok[0] != '\'' && p.tok[0] != '"' {
+					return false
+				}
+				p.next()
+				if !p.take(",") {
+					p.need("}")
+					break
+				}
+			}
+			p.take(";")
+			continue
+		}
 		p.need("type")
 		if p.newline {
 			return false
@@ -364,7 +393,12 @@ func literalSets(text string) (ok bool) {
 			return false
 		}
 		p.need("=")
-		if exported && p.take("string") {
+		if exported && p.take("keyof") {
+			p.need("typeof")
+			if !enums[p.ident()] {
+				return false
+			}
+		} else if exported && p.take("string") {
 			p.need("&")
 			p.need("{")
 			p.need("}")

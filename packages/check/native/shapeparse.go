@@ -7,6 +7,7 @@ type shapeNode struct {
 	tag, text string
 	kids      []*shapeNode
 	exported  bool
+	raw       string
 }
 
 type shapeParser struct {
@@ -199,7 +200,9 @@ func (p *shapeParser) declaration() *shapeNode {
 		typ := p.annotation()
 		p.need("=")
 		if typ == nil && (p.tok == "(" || p.tok == "<") {
-			return p.function(name, true)
+			n := p.function(name, true)
+			n.tag = "arrow"
+			return n
 		}
 		expr := p.expr()
 		p.need(";")
@@ -229,6 +232,9 @@ func (p *shapeParser) function(name string, arrow bool) *shapeNode {
 		arg = shapeTree("args", "", args...)
 	}
 	result := p.annotation()
+	if !arrow && result != nil && p.take(";") {
+		return shapeTree("overload", name, param, arg, result)
+	}
 	if arrow {
 		if p.newline || p.tok != "=" || !strings.HasPrefix(p.rest, ">") {
 			panic(shapeUnsupported{})
@@ -298,7 +304,44 @@ func (p *shapeParser) typ(min int) *shapeNode {
 	var n *shapeNode
 	switch {
 	case p.take("{"):
-		n = p.fields(true)
+		readonly := p.take("readonly")
+		if readonly && p.newline {
+			panic(shapeUnsupported{})
+		}
+		if p.take("[") {
+			key := p.ident()
+			p.need("in")
+			source := p.typ(0)
+			p.need("]")
+			p.need(":")
+			n = shapeTree("mapped", key, source, p.typ(0))
+			p.take(";")
+			p.need("}")
+		} else {
+			if readonly {
+				panic(shapeUnsupported{})
+			}
+			n = p.fields(true)
+		}
+	case p.take("typeof"):
+		n = shapeTree("query", p.ident())
+	case p.take("keyof"):
+		n = shapeTree("keyof", "", p.typ(3))
+	case p.take("["):
+		n = shapeTree("tuple", "")
+		for !p.take("]") {
+			n.kids = append(n.kids, p.typ(0))
+			if !p.take(",") {
+				p.need("]")
+				break
+			}
+		}
+	case len(p.tok) >= 2 && (p.tok[0] == '\'' || p.tok[0] == '"'):
+		n = shapeTree("key", p.tok[1:len(p.tok)-1])
+		p.next()
+	case p.tok != "" && shapeDigit(p.tok[0]):
+		n = shapeTree("position", p.tok)
+		p.next()
 	case p.take("("):
 		if p.take("infer") {
 			n = shapeTree("infer", p.ident())
@@ -323,8 +366,12 @@ func (p *shapeParser) typ(min int) *shapeNode {
 	}
 	for !p.newline && p.take("[") {
 		p.enter()
-		p.need("]")
-		n = shapeTree("arrayType", "", n)
+		if p.take("]") {
+			n = shapeTree("arrayType", "", n)
+		} else {
+			n = shapeTree("lookup", "", n, p.typ(0))
+			p.need("]")
+		}
 	}
 	for {
 		switch {
@@ -392,6 +439,7 @@ func (p *shapeParser) expr() *shapeNode {
 		}
 	case s[0] == '"' || s[0] == '\'':
 		n = shapeTree("literal", "string")
+		n.raw = s[1 : len(s)-1]
 		p.next()
 	case p.take("true") || p.take("false"):
 		n = shapeTree("literal", "boolean")
@@ -428,9 +476,14 @@ func (p *shapeParser) expr() *shapeNode {
 			n = shapeTree("get", p.ident(), n)
 		case p.take("["):
 			p.enter()
-			p.need("0")
+			if p.tok == "" || !shapeDigit(p.tok[0]) {
+				panic(shapeUnsupported{})
+			}
+			pos := p.tok
+			p.next()
 			p.need("]")
 			n = shapeTree("index", "", n)
+			n.raw = pos
 		default:
 			p.depth = depth
 			return n

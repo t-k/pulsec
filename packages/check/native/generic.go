@@ -3,15 +3,17 @@ package main
 // Type variables have declaration-local pointer identity. A template stores
 // resolved types, so importing it cannot capture names in the caller's scope.
 type shapeTemplate struct {
-	vars        []*shapeType
-	result      *shapeType
-	conditional [8]*shapeType
-	element     bool
+	vars               []*shapeType
+	result             *shapeType
+	conditional        [8]*shapeType
+	element, recursive bool
+	op                 string
 }
 
 type shapeSignature struct {
 	shapeTemplate
-	inputs []*shapeType
+	inputs    []*shapeType
+	overloads []shapeSignature
 }
 
 type substitutions map[*shapeType]*shapeType
@@ -92,12 +94,24 @@ func conditionalAtom(n *shapeNode, param string, atom uint8) (uint8, bool) {
 	return 0, false
 }
 
-func (s *shapeScope) template(param, body *shapeNode) (shapeTemplate, bool) {
+func (s *shapeScope) template(name string, param, body *shapeNode) (shapeTemplate, bool) {
+	if param.tag == "params" && len(param.kids) == 2 && body.tag == "lookup" {
+		a, b := param.kids[0], param.kids[1]
+		if a.text != b.text && len(a.kids) == 0 && len(b.kids) == 1 && keysOf(b.kids[0], a.text) && named(body.kids[0], a.text) && named(body.kids[1], b.text) {
+			return shapeTemplate{op: "pick", vars: []*shapeType{{variable: true}, {variable: true}}}, true
+		}
+	}
 	vars, ok := s.parameters(param)
 	defer func() { s.params = nil }()
 	t := shapeTemplate{vars: vars}
 	if !ok {
 		return t, false
+	}
+	if len(vars) == 1 {
+		t.op, t.result = projection(body, param.text)
+		if t.op != "" {
+			return t, true
+		}
 	}
 	if body.tag != "conditional" {
 		t.result = s.resolve(body)
@@ -107,10 +121,14 @@ func (s *shapeScope) template(param, body *shapeNode) (shapeTemplate, bool) {
 		return t, false
 	}
 	k := body.kids
-	if k[0].tag == "name" && k[0].text == param.text && k[1].tag == "arrayType" && k[1].kids[0].tag == "infer" &&
-		k[2].tag == "name" && k[2].text == k[1].kids[0].text && k[2].text != param.text && k[3].tag == "name" && k[3].text == param.text {
-		t.element = true
-		return t, true
+	if named(k[0], param.text) && k[1].tag == "arrayType" && k[1].kids[0].tag == "infer" && named(k[3], param.text) {
+		u := k[1].kids[0].text
+		if u == param.text || u == name {
+			return t, false
+		}
+		t.recursive = k[2].tag == "apply" && k[2].text == name && name != param.text && len(k[2].kids) == 1 && named(k[2].kids[0], u) && vars[0].bound == 0
+		t.element = named(k[2], u) || t.recursive
+		return t, t.element
 	}
 	var out [8]uint8
 	for bit := uint8(1); bit <= 4; bit <<= 1 {
@@ -137,14 +155,31 @@ func (s *shapeScope) instantiate(t shapeTemplate, bindings substitutions) *shape
 			return nil
 		}
 	}
+	if t.op != "" {
+		value := t.result
+		if t.op == "pick" {
+			value = bindings[t.vars[1]]
+		}
+		return s.project(t.op, bindings[t.vars[0]], value)
+	}
 	if t.result == nil {
 		if len(t.vars) != 1 {
 			return nil
 		}
 		arg := bindings[t.vars[0]]
 		if t.element {
-			if arg.elem != nil {
-				return arg.elem
+			for depth := 0; arg.elem != nil; depth++ {
+				s.budget--
+				if depth >= 64 || s.budget < 0 {
+					return nil
+				}
+				arg = arg.elem
+				if !t.recursive {
+					return arg
+				}
+			}
+			if arg.tuple != nil {
+				return s.lookup(arg, shapeMasks[1])
 			}
 			if arg.mask != 0 {
 				return arg
@@ -167,8 +202,21 @@ func (s *shapeScope) substitute(t *shapeType, bindings substitutions) *shapeType
 	if t.variable {
 		return bindings[t]
 	}
-	if t.mask != 0 {
+	if t.mask != 0 || t.keys != nil {
 		return t
+	}
+	if t.tuple != nil {
+		if len(t.tuple) > s.budget {
+			return nil
+		}
+		elems := make([]*shapeType, len(t.tuple))
+		for i, v := range t.tuple {
+			elems[i] = s.substitute(v, bindings)
+			if elems[i] == nil {
+				return nil
+			}
+		}
+		return &shapeType{tuple: elems}
 	}
 	if t.elem != nil {
 		e := s.substitute(t.elem, bindings)
@@ -205,7 +253,18 @@ func (s *shapeScope) match(pattern, arg *shapeType, b substitutions) bool {
 		b[pattern] = arg
 		return true
 	}
-	if pattern.mask != 0 {
+	if pattern.tuple != nil {
+		if arg.tuple == nil || len(pattern.tuple) != len(arg.tuple) {
+			return false
+		}
+		for i, x := range pattern.tuple {
+			if !s.match(x, arg.tuple[i], b) {
+				return false
+			}
+		}
+		return true
+	}
+	if pattern.mask != 0 || pattern.keys != nil {
 		return s.fits(arg, pattern)
 	}
 	if pattern.elem != nil {
@@ -243,16 +302,16 @@ func (s *shapeScope) function(n *shapeNode) bool {
 		s.locals[a.text] = input
 		fn.inputs = append(fn.inputs, input)
 	}
-	fn.result = s.resolve(body)
-	if fn.result == nil {
-		return false
-	}
 	if result != nil {
-		declared := s.resolve(result)
-		if !s.fits(fn.result, declared) {
+		fn.result = s.resolve(result)
+		if !s.accepts(body, fn.result) {
 			return false
 		}
-		fn.result = declared
+	} else {
+		fn.result = s.resolve(body)
+		if fn.result == nil {
+			return false
+		}
 	}
 	s.funcs[n.text] = fn
 	return true

@@ -125,4 +125,26 @@ theorem selectMasks_spec (src test yes no : Mask) :
       rw [ite_eq_left (bne_iff_ne.mpr hn)]
       simpa [ht] using h
 
+/-- One recursive step removes exactly one array layer and consumes one unit
+of fuel. The model's leaf is a primitive mask. -/
+def peel : Nat → Nat → Mask → Option Mask
+  | _, 0, m => some m
+  | 0, _ + 1, _ => none
+  | fuel + 1, depth + 1, m => peel fuel depth m
+
+theorem peel_spec (fuel depth : Nat) (m : Mask) :
+    peel fuel depth m = if depth ≤ fuel then some m else none := by
+  induction depth generalizing fuel with
+  | zero => simp [peel]
+  | succ d ih =>
+    cases fuel with
+    | zero => simp [peel]
+    | succ f => simpa [peel] using ih f
+
+/-- Mapping the value of every present key preserves the key set. -/
+theorem mapped_domain {Key Value Result : Type} (lookup : Key → Option Value)
+    (transform : Key → Value → Result) (key : Key) :
+    ((lookup key).map (transform key)).isSome = (lookup key).isSome := by
+  cases lookup key <;> rfl
+
 end Shape

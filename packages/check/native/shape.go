@@ -8,6 +8,8 @@ type shapeType struct {
 	bound    uint8
 	fields   map[string]*shapeType
 	elem     *shapeType
+	tuple    []*shapeType
+	keys     map[string]bool
 }
 
 var shapeMasks = [8]*shapeType{nil, {mask: 1}, {mask: 2}, {mask: 3}, {mask: 4}, {mask: 5}, {mask: 6}, {mask: 7}}
@@ -43,6 +45,28 @@ func (s *shapeScope) fits(x, y *shapeType) bool {
 		return false
 	}
 	if x == y {
+		return true
+	}
+	if x.keys != nil {
+		if y.mask&2 != 0 {
+			return true
+		}
+		for name := range x.keys {
+			if !y.keys[name] {
+				return false
+			}
+		}
+		return true
+	}
+	if x.tuple != nil || y.tuple != nil {
+		if x.tuple == nil || y.tuple == nil || len(x.tuple) != len(y.tuple) {
+			return false
+		}
+		for i, t := range x.tuple {
+			if !s.fits(t, y.tuple[i]) {
+				return false
+			}
+		}
 		return true
 	}
 	if x.mask != 0 {
@@ -87,6 +111,34 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 			b[v] = s.resolve(k[i])
 		}
 		return s.instantiate(t, b)
+	case "tuple":
+		elems := make([]*shapeType, len(k))
+		for i, x := range k {
+			elems[i] = s.resolve(x)
+			if elems[i] == nil {
+				return nil
+			}
+		}
+		return &shapeType{tuple: elems}
+	case "key":
+		return &shapeType{keys: map[string]bool{n.text: true}}
+	case "keyof":
+		// A standalone typeof query can observe a literal lost to widening.
+		if k[0].tag == "query" && s.locals == nil {
+			return s.keySet(s.values[k[0].text])
+		}
+		return s.keySet(s.resolve(k[0]))
+	case "mapped":
+		return s.mapped(n)
+	case "lookup":
+		base := s.resolve(k[0])
+		if base == nil {
+			return nil
+		}
+		if k[1].tag == "position" {
+			return base.at(k[1].text)
+		}
+		return s.lookup(base, s.resolve(k[1]))
 	case "arrayType":
 		if e := s.resolve(k[0]); e != nil {
 			return &shapeType{elem: e}
@@ -108,6 +160,16 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		a, b := s.resolve(k[0]), s.resolve(k[1])
 		if a == nil || b == nil {
 			return nil
+		}
+		if n.tag == "union" && a.keys != nil && b.keys != nil {
+			keys := map[string]bool{}
+			for key := range a.keys {
+				keys[key] = true
+			}
+			for key := range b.keys {
+				keys[key] = true
+			}
+			return &shapeType{keys: keys}
 		}
 		if a.mask != 0 && b.mask != 0 {
 			if n.tag == "union" {
@@ -159,7 +221,7 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 	case "index":
 		if base := s.resolve(k[0]); base != nil {
-			return base.elem
+			return base.at(n.raw)
 		}
 	case "guard":
 		old := s.locals[n.text]
@@ -184,6 +246,9 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		fn, ok := s.funcs[n.text]
 		if !ok || s.locals[n.text] != nil {
 			return nil
+		}
+		if len(fn.overloads) > 0 {
+			return s.overloadedCall(fn.overloads, k)
 		}
 		if k[0].tag == "typeArgs" {
 			return s.explicitCall(fn, k[0].kids, k[1:])
@@ -212,10 +277,20 @@ func (s *shapeScope) check(text string, allowTypes bool) bool {
 		return false
 	}
 	closed := false
+	allPublic := true
+	var pending []*shapeNode
 	for _, n := range nodes {
+		if len(pending) > 0 && (n.text != pending[0].text || n.tag != "overload" && n.tag != "func") {
+			return false
+		}
+		if n.tag == "overload" {
+			pending = append(pending, n)
+			continue
+		}
 		if _, dup := s.exports[n.text]; dup {
 			return false
 		}
+		allPublic = allPublic && n.exported
 		s.exports[n.text] = n.exported
 		k := n.kids
 		switch n.tag {
@@ -227,28 +302,30 @@ func (s *shapeScope) check(text string, allowTypes bool) bool {
 				}
 				s.aliases[n.text] = t
 			} else {
-				t, valid := s.template(k[0], k[1])
+				t, valid := s.template(n.text, k[0], k[1])
 				if !valid {
 					return false
 				}
 				s.generic[n.text] = t
 			}
-		case "func":
-			if !s.function(n) {
+		case "func", "arrow":
+			if !s.function(n) || len(pending) > 0 && !s.attachOverloads(n, pending) {
 				return false
 			}
+			pending = nil
 			closed = true
 		case "const":
-			actual := s.resolve(k[1])
-			if actual == nil {
-				return false
-			}
+			var actual *shapeType
 			if k[0] != nil {
-				target := s.resolve(k[0])
-				if !s.fits(actual, target) {
+				actual = s.resolve(k[0])
+				if !s.accepts(k[1], actual) {
 					return false
 				}
-				actual = target
+			} else {
+				actual = s.resolve(k[1])
+			}
+			if actual == nil {
+				return false
 			}
 			s.values[n.text] = actual
 			closed = true
@@ -256,5 +333,5 @@ func (s *shapeScope) check(text string, allowTypes bool) bool {
 			return false
 		}
 	}
-	return closed || allowTypes
+	return len(pending) == 0 && (closed || allowTypes && allPublic)
 }

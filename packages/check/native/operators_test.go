@@ -84,3 +84,71 @@ func TestOperatorComposition(t *testing.T) {
 		inferFixture(t, src, "", false)
 	}
 }
+
+func TestOperatorBoundaries(t *testing.T) {
+	for _, src := range []string{
+		"export const item={a:1,b:'ok'}; export const key:keyof typeof item='b';",
+		"type View<T>={readonly [P in keyof T]:T[P]}; export const v:View<{a:string}>={a:'a'};",
+		"export const values=[1,2]; export const second:number=values[1];",
+	} {
+		if !checkShapes(src) {
+			t.Error(src)
+		}
+		inferFixture(t, src, "", true)
+	}
+	for _, src := range []string{
+		"export function f(x:number):number; export const f=(x:number)=>x;",
+		"export const item={a:1}; export const k:keyof typeof item='missing';",
+		"type A={a:number}; export const v:A['a'|'missing']=1;",
+		"export const item=[1,2]; export const tuple:[number,number]=item;",
+		"type Flat<T>=T extends (infer X)[] ? Flat<X> : T; type A=string" + strings.Repeat("[]", 40) + "; export const v:Flat<A" + strings.Repeat("[]", 30) + ">='a';",
+	} {
+		if checkShapes(src) {
+			t.Error(src)
+		}
+		inferFixture(t, src, "", false)
+	}
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"export enum Status { Open='open', Closed='closed', }\nexport type Name=keyof typeof Status\nexport type Mode='a'|'b'", true},
+		{"export enum Status { Open='open' } export type Name=keyof typeof Missing;", false},
+		{"export enum Status { Open='open',Open='again' } export type Name=keyof typeof Status;", false},
+		{"export enum Status { Open=missing } export type Name=keyof typeof Status;", false},
+	} {
+		stats, _ := moduleFixture(t, "check", "yes", map[string]string{"api.ts": tc.src, "other.ts": "export const x=Math.random();"})
+		if (stats.Independent == 1) != tc.ok {
+			t.Error(tc, stats)
+		}
+	}
+}
+
+func TestOperatorLiteralKeys(t *testing.T) {
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"export const x=1; export const y:typeof x=2;", false},
+		{"export const x='a'; export const y:typeof x='b';", false},
+		{"type Keys='a'|'b'; type Row={[K in Keys]:number}; export const x:Row={a:1,b:2};", true},
+		{"type Row={[K in 'a'|'b']:number}; export const x:Row={a:1};", false},
+		{"type Row={[K in 'a'|'b']:K}; export const x:Row={a:'a',b:'b'};", true},
+		{"type Row={[K in 'a'|'b']:K}; export const x:Row={a:'b',b:'a'};", false},
+	} {
+		stats, ds := moduleFixture(t, "check", "yes", map[string]string{"app.ts": tc.src, "other.ts": "export const x=Math.random();"})
+		if checkShapes(tc.src) != tc.ok || (len(ds) == 0) != tc.ok || (stats.Independent == 1) != tc.ok {
+			t.Error(tc, stats, ds)
+		}
+	}
+}
+
+func TestOperatorRecursionLimit(t *testing.T) {
+	for _, depth := range []int{63, 64, 65} {
+		src := "type Flat<T>=T extends (infer X)[] ? Flat<X> : T; type A=string" + strings.Repeat("[]", 40) + "; export const v:Flat<A" + strings.Repeat("[]", depth-40) + ">='a';"
+		if checkShapes(src) != (depth <= 64) {
+			t.Fatal(depth)
+		}
+		inferFixture(t, src, "", depth <= 64)
+	}
+}

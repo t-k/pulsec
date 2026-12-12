@@ -72,7 +72,7 @@ func TestShapeParseReject(t *testing.T) {
 		"", "   ", "const x=1;", "export const if=1;", "export const await=1;", "export const eval=1;", "export const arguments=1;",
 		"export function f(x:number){return\nx;}", "export function f(x:number){return\rx;}",
 		"export const x=01;", "export const x=1.2;", "export const x=1.foo;", "export const x='abc;", "export const x='a\nb';",
-		"export const x='a\\n';", "export const x=[1,,2];", "export const x=arr[1];", "export const x={a:1,a:2};",
+		"export const x='a\\n';", "export const x=[1,,2];", "export const x=arr[-1];", "export const x={a:1,a:2};",
 		"type\nT = number;", "type A = B\n[];", "type A = string |;", "type A = T extends string ? string;", "export const x = a==b;",
 		"export const x = typeof y == 'string' ? 1 : 0;", "export const x=1;/*", "export const x = 1;\x00",
 		"type T=" + strings.Repeat("A<", 10000) + "number" + strings.Repeat(">", 10000) + ";",
