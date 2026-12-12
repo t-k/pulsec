@@ -163,3 +163,18 @@ func supportsForward(config *tsoptions.ParsedCommandLine) bool {
 	}
 	return reflect.DeepEqual(o, &allowed)
 }
+
+// NodeNext has different rules for relative extensions and type-only exports.
+// Opt into the ESM export checker separately from the bundler-based paths.
+func supportsNodeExports(config *tsoptions.ParsedCommandLine) bool {
+	o := config.CompilerOptions()
+	if len(config.Errors) != 0 || len(config.ProjectReferences()) != 0 || !o.Strict.IsTrue() || !o.NoEmit.IsTrue() || o.Module != core.ModuleKindNodeNext || o.ModuleResolution != core.ModuleResolutionKindNodeNext || !o.VerbatimModuleSyntax.IsTrue() {
+		return false
+	}
+	allowed := core.CompilerOptions{
+		Types: o.Types, Lib: o.Lib, NoEmit: o.NoEmit, SkipLibCheck: o.SkipLibCheck, Module: o.Module, ModuleResolution: o.ModuleResolution, Target: o.Target, Strict: o.Strict, ConfigFilePath: o.ConfigFilePath,
+		ForceConsistentCasingInFileNames: o.ForceConsistentCasingInFileNames, NoUnusedLocals: o.NoUnusedLocals, NoUnusedParameters: o.NoUnusedParameters, RootDir: o.RootDir, OutDir: o.OutDir,
+		NoImplicitOverride: o.NoImplicitOverride, NoImplicitReturns: o.NoImplicitReturns, AllowUnreachableCode: o.AllowUnreachableCode, AllowUnusedLabels: o.AllowUnusedLabels, SourceMap: o.SourceMap, RemoveComments: o.RemoveComments, VerbatimModuleSyntax: o.VerbatimModuleSyntax, ErasableSyntaxOnly: o.ErasableSyntaxOnly,
+	}
+	return reflect.DeepEqual(o, &allowed)
+}

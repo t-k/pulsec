@@ -108,6 +108,8 @@ For modules consisting of named imports and generic type aliases, Pulsec can res
 
 For a generic subclass that forwards an options object, Pulsec can resolve the base through named re-exports, validate defaults and compare the public signatures of constructed objects against the target interface. This covers selected nested constructors and nullish coalescing. Implementation bodies are still checked in their own modules. Declaration modules can pair interfaces and tuple aliases with literal constants, regular expressions checked by the scanner for the configured target, and zero-argument DOM constructors. Conflicting ambient declarations disable the relevant constructor check.
 
+For entry points that combine direct imports and re-exports with constant metadata or a default object, Pulsec checks the exported names and verifies each object value against its imported binding. This also covers selected NodeNext ESM modules with explicit .js paths and type-only exports from .d.ts files. Ambiguous imports, const enums and unsupported module formats stay on the semantic path.
+
 In embedded library declarations, Pulsec follows single interface inheritance chains, checks selected type predicates and literal keys, and narrows generic constraints inside conditional types. In project sources it can also verify selected arrow functions that access dynamic properties through imported string or symbol keys, and derived error constructors that convert an input to a string on every branch. The table below counts 48 embedded declarations among the 56 independent files in jose.
 
 For typed lint, Pulsec can parse up to four external TypeScript root modules of at most 128 KiB each before loading dependencies. If there are no expression statements or enabled debugger statements anywhere in the roots, `SyntaxOnly` records the number of roots checked this way. This follows the existing lint scope of tsconfig root files. A parse error or a potential rule match requires the normal program.
@@ -122,11 +124,11 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 23 | 14 | 120 | 0 | 120 | 63 |
+| Hono | 24 | 14 | 119 | 0 | 119 | 63 |
 | ts-pattern | 9 | 2 | 9 | 0 | 9 | 0 |
-| jose | 56 | 0 | 49 | 0 | 49 | 20 |
+| jose | 57 | 0 | 48 | 0 | 48 | 19 |
 
-The benchmark also injects errors into seventeen real files and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
+The benchmark also runs nineteen error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 

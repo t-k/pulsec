@@ -96,6 +96,10 @@ func (s *shapeScope) importName(src *shapeScope, orig, local string, typeOnly bo
 }
 
 func localTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.Node, augmented map[*ast.SourceFile]bool) *ast.SourceFile {
+	return resolvedLocalTarget(p, f, specifier, augmented, false)
+}
+
+func resolvedLocalTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.Node, augmented map[*ast.SourceFile]bool, declarations bool) *ast.SourceFile {
 	if specifier == nil || !ast.IsStringLiteral(specifier) {
 		return nil
 	}
@@ -110,7 +114,7 @@ func localTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.Node, au
 	want := path.Join(path.Dir(f.FileName()), spec)
 	switch path.Ext(want) {
 	case ".ts":
-		if !p.Options().GetAllowImportingTsExtensions() {
+		if !(declarations && tspath.IsDeclarationFileName(want)) && !p.Options().GetAllowImportingTsExtensions() {
 			return nil
 		}
 	case ".js":
@@ -124,7 +128,7 @@ func localTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.Node, au
 	default:
 		return nil
 	}
-	if mod.ResolvedFileName != want || want == f.FileName() || tspath.IsDeclarationFileName(want) {
+	if mod.ResolvedFileName != want || want == f.FileName() || !declarations && tspath.IsDeclarationFileName(want) {
 		return nil
 	}
 	target := p.GetSourceFile(want)

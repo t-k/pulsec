@@ -1,0 +1,6 @@
+Resolution	Export	Source
+node	namespace	valid
+node	type	valid
+bundler	object	valid
+node	object	wrong
+bundler	namespace	missing

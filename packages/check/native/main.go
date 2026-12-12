@@ -288,7 +288,7 @@ func (r request) analyze(fs vfs.FS) []report {
 				stats = &moduleStats{}
 			}
 			r.changes.prepare(program, config)
-			return moduleDiagnostics(ctx, program, stats, enabled, forward, r.changes, !r.reference)
+			return moduleDiagnostics(ctx, program, stats, enabled, forward, !r.reference && supportsNodeExports(config), r.changes, !r.reference)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)

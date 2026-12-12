@@ -443,13 +443,15 @@ func (p *shapeParser) stringLiteral() bool {
 	return true
 }
 
-func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected, optimized bool) []*ast.Diagnostic {
+func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled, nodeExports bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
 	groups := map[*ast.SourceFile][]*ast.SourceFile{}
 	var names standardNames
-	if enabled {
-		names = standardBindings(files)
+	if enabled || nodeExports {
+		if enabled {
+			names = standardBindings(files)
+		}
 		for _, f := range files {
 			for _, m := range f.ModuleAugmentations {
 				if !ast.IsStringLiteral(m) {
@@ -461,6 +463,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 						continue
 					}
 					enabled = false
+					nodeExports = false
 					break
 				}
 				target := p.GetSourceFile(mod.ResolvedFileName)
@@ -498,16 +501,19 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			stats.Augmentations++
 			continue
 		}
-		if enabled && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+		if (enabled || nodeExports) && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
 			// A group is verified atomically, so one contributor witnesses the group.
 			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
 			nodes := f.Statements.Nodes
-			if canForward && len(f.Imports()) > 0 && len(nodes) > 0 && (ast.IsExportDeclaration(nodes[0]) || ast.IsImportDeclaration(nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
+			if enabled && canForward && len(f.Imports()) > 0 && len(nodes) > 0 && (ast.IsExportDeclaration(nodes[0]) || ast.IsImportDeclaration(nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
 				continue
 			}
 			local := !augmented[f] && independent && checked.verify(p, f)
-			if !local && !augmented[f] {
+			if !local && !augmented[f] && len(f.Imports()) > 0 {
+				local = exportGroup(p, f, augmented, nodeExports)
+			}
+			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
 					local = constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
