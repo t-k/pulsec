@@ -296,6 +296,8 @@ export interface HmrUpdatePlan {
   type: 'update' | 'full-reload';
   boundaries: HmrBoundaryInfo[];
   affectedModules: string[];
+  /** Instances to evict before evaluating the acceptance boundaries. */
+  invalidatedModules?: string[];
   unacceptedPaths: string[][];
 }
 
