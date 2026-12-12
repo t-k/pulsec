@@ -19,13 +19,13 @@ type moduleStats struct {
 }
 
 func independentModule(text string) bool {
+	return safeModuleText(text) && (!strings.ContainsAny(text, "@/") && checkShapes(text) || constantModule(text))
+}
+func safeModuleText(text string) bool {
 	if len(text) > 1<<16 || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
 		return false
 	}
-	if !strings.ContainsAny(text, "@/") && checkShapes(text) {
-		return true
-	}
-	return constantModule(text)
+	return true
 }
 
 // Generated dictionaries often pair a const assertion with an indexed
@@ -306,6 +306,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 		}
 	}
+	checked := shapeModules{}
 	var remaining []*ast.SourceFile
 	for _, f := range files {
 		if p.SkipTypeChecking(f, false) {
@@ -320,7 +321,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				stats.Forwarded++
 				continue
 			}
-			if len(f.Imports()) == 0 && (literalSets(f.Text()) || independent && independentModule(f.Text())) {
+			if independent && checked.verify(p, f) || len(f.Imports()) == 0 && (literalSets(f.Text()) || independent && safeModuleText(f.Text()) && constantModule(f.Text())) {
 				stats.Independent++
 				continue
 			}
