@@ -11,6 +11,7 @@ import (
 )
 
 type moduleStats struct {
+	Reused      int
 	Independent int
 	Forwarded   int
 	Semantic    int
@@ -236,7 +237,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 	return true
 }
 
-func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool) []*ast.Diagnostic {
+func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
 	if enabled {
@@ -262,6 +263,10 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		if p.SkipTypeChecking(f, false) {
 			continue
 		}
+		if changes != nil && changes.reuse[f.FileName()] != nil {
+			stats.Reused++
+			continue
+		}
 		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
 			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && ast.IsExportDeclaration(f.Statements.Nodes[0]) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
@@ -275,7 +280,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		remaining = append(remaining, f)
 	}
 	stats.Semantic = len(remaining)
-	if stats.Independent+stats.Forwarded == 0 {
+	if stats.Independent+stats.Forwarded+stats.Reused == 0 {
 		return p.GetSemanticDiagnostics(ctx, nil)
 	}
 	// Use the grouped checker pool for the remaining files, retaining both

@@ -34,6 +34,8 @@ type fingerprint = [sha256.Size]byte
 // Record the actual return values observed during compilation, including misses.
 // Inconsistent observations veto the snapshot instead of picking a winner.
 type snapshotFS struct {
+	modulePath string
+	moduleKey  fingerprint
 	vfs.FS
 	invalid atomic.Bool
 	mu      sync.Mutex
@@ -253,7 +255,7 @@ func cached(fs vfs.FS, dir, key string, run func(vfs.FS) ([]byte, int)) ([]byte,
 	if data, code, ok := readSnapshot(fs, path, id); ok {
 		return data, code
 	}
-	tracked := &snapshotFS{FS: fs, seen: make(map[probe]fingerprint)}
+	tracked := &snapshotFS{modulePath: path + ".modules", moduleKey: sha256.Sum256(id[:]), FS: fs, seen: make(map[probe]fingerprint)}
 	result, code := run(tracked)
 	if (code == 0 || code == 1) && !tracked.invalid.Load() {
 		storeSnapshot(path, id, result, code, tracked.seen)

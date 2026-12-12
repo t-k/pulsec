@@ -83,9 +83,10 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	if typed {
 		program = compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
 		program.BindSourceFiles()
+		r.changes.prepare(program, config)
 	}
 	buckets := make([][]report, len(files))
-	var leases atomic.Int64
+	var leases, reused atomic.Int64
 	var group sync.WaitGroup
 	lintOne := func(i int) {
 		name := files[i]
@@ -104,6 +105,11 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 			for n := range buckets[i] {
 				buckets[i][n].RuleID = "parse-error"
 			}
+			return
+		}
+		if r.changes != nil && r.changes.reuse[file.FileName()] != nil {
+			buckets[i] = r.changes.reuse[file.FileName()].Reports
+			reused.Add(1)
 			return
 		}
 		var c *checker.Checker
@@ -146,6 +152,7 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	}
 	group.Wait()
 	if r.stats != nil {
+		r.stats.Reused = int(reused.Load())
 		r.stats.TypedLint = int(leases.Load())
 	}
 	result := []report{}
@@ -187,6 +194,7 @@ func trace(route string) {
 type request struct {
 	cwd, mode, project, rule string
 	json, reference          bool
+	changes                  *affected
 	stats                    *moduleStats
 }
 
@@ -227,7 +235,7 @@ func (r request) analyze(fs vfs.FS) []report {
 	semantic := program.GetSemanticDiagnostics
 	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
 	forward := !r.reference && (enabled || supportsForward(config))
-	if forward || r.stats != nil {
+	if forward || r.stats != nil || r.changes != nil {
 		semantic = func(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 			if file != nil {
 				return program.GetSemanticDiagnostics(ctx, file)
@@ -236,7 +244,8 @@ func (r request) analyze(fs vfs.FS) []report {
 			if stats == nil {
 				stats = &moduleStats{}
 			}
-			return moduleDiagnostics(ctx, program, stats, enabled, forward)
+			r.changes.prepare(program, config)
+			return moduleDiagnostics(ctx, program, stats, enabled, forward, r.changes)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)
@@ -245,7 +254,8 @@ func (r request) analyze(fs vfs.FS) []report {
 
 const usage = "pulsec-native check|lint [-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir path] [--reference]\n"
 
-func run(args []string) ([]byte, int) {
+func run(args []string) ([]byte, int) { return runStats(args, nil) }
+func runStats(args []string, stats *moduleStats) ([]byte, int) {
 	if len(args) == 0 || args[0] != "lint" && args[0] != "check" {
 		if len(args) == 1 && args[0] == "--help" {
 			return []byte(usage), 0
@@ -275,11 +285,16 @@ func run(args []string) ([]byte, int) {
 	replay := true
 	output, code := cached(osvfs.FS(), *dir, key, func(fs vfs.FS) ([]byte, int) {
 		replay = false
-		if os.Getenv("PULSEC_NATIVE_STATS") == "1" {
+		r.stats = stats
+		if tracked, ok := fs.(*snapshotFS); ok && !r.reference && r.rule != "no-debugger" {
+			r.changes = &affected{fs: tracked}
+		}
+		if r.stats == nil && os.Getenv("PULSEC_NATIVE_STATS") == "1" {
 			r.stats = &moduleStats{}
 		}
 		reports := r.analyze(fs)
-		if r.stats != nil {
+		r.changes.save(reports, r.mode)
+		if os.Getenv("PULSEC_NATIVE_STATS") == "1" {
 			_ = json.NewEncoder(os.Stderr).Encode(r.stats)
 		}
 		if reports == nil {
