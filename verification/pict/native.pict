@@ -1,0 +1,4 @@
+Mode: check, lint
+Format: ts, tsx
+Cache: off, on
+Input: clean, issue, broken

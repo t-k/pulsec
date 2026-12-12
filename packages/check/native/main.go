@@ -1,0 +1,226 @@
+// Pulsec native project runner. Both modes operate on one resolved tsconfig.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/bundled"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/compiler"
+	"github.com/microsoft/typescript-go/internal/core"
+	"github.com/microsoft/typescript-go/internal/locale"
+	"github.com/microsoft/typescript-go/internal/parser"
+	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/typescript-go/internal/tsoptions"
+	"github.com/microsoft/typescript-go/internal/tspath"
+	"github.com/microsoft/typescript-go/internal/vfs"
+	"github.com/microsoft/typescript-go/internal/vfs/osvfs"
+)
+
+type report struct {
+	FileName string   `json:"fileName,omitempty"`
+	Line     int      `json:"line,omitempty"`
+	Column   int      `json:"column,omitempty"`
+	RuleID   string   `json:"ruleId,omitempty"`
+	Code     int32    `json:"code,omitempty"`
+	Category string   `json:"category,omitempty"`
+	Message  string   `json:"message"`
+	Related  []report `json:"related,omitempty"`
+}
+
+func at(file *ast.SourceFile, pos int) report {
+	if file == nil || pos < 0 {
+		return report{}
+	}
+	line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
+	return report{FileName: file.FileName(), Line: line + 1, Column: int(col) + 1}
+}
+
+func describe(d *ast.Diagnostic, indent string) string {
+	text := d.Localize(locale.Default)
+	for _, child := range d.MessageChain() {
+		text += "\n" + indent + describe(child, indent+"  ")
+	}
+	return text
+}
+func translate(ds []*ast.Diagnostic) []report {
+	out := make([]report, 0, len(ds))
+	for _, d := range ds {
+		item := at(d.File(), d.Pos())
+		item.Code = d.Code()
+		item.Category = d.Category().Name()
+		item.Message = describe(d, "  ")
+		if len(d.RelatedInformation()) > 0 {
+			item.Related = translate(d.RelatedInformation())
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, rule string) []report {
+	if len(config.Errors) > 0 {
+		return translate(config.Errors)
+	}
+	files := config.FileNames()
+	ctx := context.Background()
+	typed := rule != "no-debugger"
+	var program *compiler.Program
+	if typed {
+		program = compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+		program.BindSourceFiles()
+	}
+	buckets := make([][]report, len(files))
+	var group sync.WaitGroup
+	for i, name := range files {
+		group.Go(func() {
+			var file *ast.SourceFile
+			if typed {
+				file = program.GetSourceFile(name)
+			} else if text, ok := host.FS().ReadFile(name); ok {
+				file = parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.EnsureScriptKindFromFileName(name))
+			}
+			if file == nil {
+				buckets[i] = []report{{FileName: name, RuleID: "input-error", Message: "Cannot read project input"}}
+				return
+			}
+			if len(file.Diagnostics()) > 0 {
+				buckets[i] = translate(file.Diagnostics())
+				for n := range buckets[i] {
+					buckets[i][n].RuleID = "parse-error"
+				}
+				return
+			}
+			var c *checker.Checker
+			if typed {
+				var release func()
+				c, release = program.GetTypeCheckerForFileExclusive(ctx, file)
+				defer release()
+			}
+			lintFile(c, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
+				item := at(file, scanner.GetTokenPosOfNode(node, file, false))
+				item.RuleID = id
+				item.Message = message
+				buckets[i] = append(buckets[i], item)
+			})
+		})
+	}
+	group.Wait()
+	result := []report{}
+	for _, bucket := range buckets {
+		result = append(result, bucket...)
+	}
+	return result
+}
+
+type request struct {
+	cwd, mode, project, rule string
+	json, reference          bool
+}
+
+func (r request) analyze(fs vfs.FS) []report {
+	fs = bundled.WrapFS(fs)
+	path := tspath.GetNormalizedAbsolutePath(filepath.ToSlash(r.project), r.cwd)
+	if fs.DirectoryExists(path) {
+		path = filepath.Join(path, "tsconfig.json")
+	}
+	host := compiler.NewCachedFSCompilerHost(r.cwd, fs, bundled.LibPath(), nil, nil, nil)
+	config, errors := tsoptions.GetParsedCommandLineOfConfigFile(filepath.ToSlash(path), &core.CompilerOptions{NoEmit: core.TSTrue}, nil, host, nil)
+	if len(errors) > 0 {
+		return translate(errors)
+	}
+	if r.mode == "lint" {
+		return lintProject(config, host, r.rule)
+	}
+	if !r.reference && len(config.Errors) == 0 {
+		if result, ok := inferProject(config, host.FS()); ok {
+			return result
+		}
+	}
+	program := compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, program.GetSemanticDiagnostics)
+	return translate(compiler.SortAndDeduplicateDiagnostics(ds))
+}
+
+const usage = "pulsec-native check|lint [-p tsconfig.json] [--rule no-debugger|no-floating-promises] [--json] [--cache-dir path] [--reference]\n"
+
+func run(args []string) ([]byte, int) {
+	if len(args) == 0 || args[0] != "lint" && args[0] != "check" {
+		if len(args) == 1 && args[0] == "--help" {
+			return []byte(usage), 0
+		}
+		return []byte(usage), 2
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return []byte(err.Error()), 2
+	}
+	r := request{cwd: filepath.ToSlash(cwd), mode: args[0]}
+	flags := flag.NewFlagSet("pulsec-native", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&r.project, "project", "tsconfig.json", "")
+	flags.StringVar(&r.project, "p", "tsconfig.json", "")
+	flags.StringVar(&r.rule, "rule", "", "")
+	flags.BoolVar(&r.json, "json", false, "")
+	flags.BoolVar(&r.reference, "reference", false, "")
+	dir := flags.String("cache-dir", "", "")
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || r.rule != "" && (r.mode != "lint" || r.rule != "no-debugger" && r.rule != "no-floating-promises") {
+		return []byte(usage), 2
+	}
+	key := "89d5d5b/pulsec-1/" + runtime.GOOS + "\x00" + cwd + "\x00" + strings.Join(args, "\x00")
+	return cached(osvfs.FS(), *dir, key, func(fs vfs.FS) ([]byte, int) {
+		reports := r.analyze(fs)
+		if reports == nil {
+			reports = []report{}
+		}
+		status := 0
+		var buf strings.Builder
+		for _, item := range reports {
+			if item.Category == "error" || item.RuleID != "" {
+				status = 1
+			}
+			if !r.json {
+				if item.FileName != "" {
+					fmt.Fprintf(&buf, "%s:%d:%d ", item.FileName, item.Line, item.Column)
+				}
+				if item.Code != 0 {
+					fmt.Fprintf(&buf, "TS%d ", item.Code)
+				}
+				fmt.Fprintln(&buf, item.RuleID, item.Message)
+			}
+		}
+		if r.json {
+			data, _ := json.Marshal(reports)
+			return append(data, '\n'), status
+		}
+		return []byte(buf.String()), status
+	})
+}
+func main() {
+	// A short-lived analysis allocates many transient AST objects. Bound the
+	// heap while avoiding eager collection on small and medium projects.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(768 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(500)
+	}
+	output, code := run(os.Args[1:])
+	if code == 2 {
+		os.Stderr.Write(output)
+	} else {
+		os.Stdout.Write(output)
+	}
+	os.Exit(code)
+}

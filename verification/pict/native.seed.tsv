@@ -1,0 +1,5 @@
+Mode	Format	Cache	Input
+check	ts	off	clean
+check	ts	on	issue
+lint	tsx	on	broken
+lint	ts	off	issue
