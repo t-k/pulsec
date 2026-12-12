@@ -1,0 +1,4 @@
+Target	Base	Merge
+barrel	generic	same
+direct	plain	separate
+barrel	plain	conflict

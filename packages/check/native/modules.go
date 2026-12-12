@@ -14,6 +14,7 @@ type moduleStats struct {
 	Reused            int
 	Independent       int
 	Ambient           int
+	Augmentations     int
 	Forwarded         int
 	Semantic          int
 	Shared            int
@@ -393,6 +394,7 @@ func (p *shapeParser) stringLiteral() bool {
 func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
+	groups := map[*ast.SourceFile][]*ast.SourceFile{}
 	var names standardNames
 	if enabled {
 		names = standardBindings(files)
@@ -409,10 +411,13 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 					enabled = false
 					break
 				}
-				augmented[p.GetSourceFile(mod.ResolvedFileName)] = true
+				target := p.GetSourceFile(mod.ResolvedFileName)
+				augmented[target] = true
+				groups[target] = append(groups[target], f)
 			}
 		}
 	}
+	verified := verifiedAugmentations(p, groups, augmented)
 	var ambient ambientIndex
 	if optimized {
 		ambient = ambientScope(p, files)
@@ -434,6 +439,11 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		if ambient.verify(f) {
 			stats.Ambient++
 			stats.Independent++
+			continue
+		}
+		if enabled && verified[f] {
+			stats.Independent++
+			stats.Augmentations++
 			continue
 		}
 		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
