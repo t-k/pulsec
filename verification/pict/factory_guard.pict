@@ -1,0 +1,3 @@
+Guard: number, text
+Bound: number, text
+Result: bool, bad

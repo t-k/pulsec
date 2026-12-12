@@ -1,0 +1,7 @@
+Guard	Bound	Result
+number	number	bool
+text	text	bool
+number	text	bool
+number	number	bad
+text	number	bad
+text	text	bad
