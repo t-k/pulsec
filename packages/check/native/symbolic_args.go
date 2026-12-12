@@ -44,6 +44,10 @@ func (s symbolicScope) builtin(n *ast.Node) int {
 		switch id.Text() {
 		case "Record", "Pick":
 			return 2
+		case "Iterable":
+			if s.names.globals.iterable {
+				return 1
+			}
 		case "ReadonlyArray":
 			return 1
 		}
@@ -76,6 +80,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 	id := n.AsTypeReferenceNode().TypeName
 	if !ast.IsIdentifier(id) {
 		if s.namespaceKey(n) {
+			if s.namespaceString(n) {
+				return factValid | factKey | factString
+			}
 			return factValid | factKey
 		}
 		return 0
@@ -104,9 +111,7 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		if name == "Pick" && !s.vars[simpleTypeName(args[1])].indexes(simpleTypeName(args[0])) {
 			return 0
 		}
-		if name == "Omit" && !s.keySet(args[1]) {
-			return 0
-		}
+
 		var first, last typeFact
 		for i, arg := range args {
 			last = s.typ(arg)
@@ -116,6 +121,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 			if last == 0 {
 				return 0
 			}
+		}
+		if name == "Omit" && !s.keySet(args[1]) && !(s.closed && last&factKey != 0) {
+			return 0
 		}
 		if name == "Record" && first&factKey == 0 {
 			return 0
@@ -129,7 +137,7 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		return factValid
 	}
 	d := s.decls[name]
-	if d == nil || s.closed && d == s.current && (!s.delayed || len(d.TypeParameters()) == 0) || !s.closed && !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
+	if d == nil || ast.IsVariableDeclaration(d) || s.closed && d == s.current && (!s.delayed || len(d.TypeParameters()) == 0) || !s.closed && !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
 		return 0
 	}
 	// Record only resolved references: an infer binding in a true branch
@@ -138,7 +146,7 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 	if s.closed && d != s.current && !(s.delayed && len(s.current.TypeParameters()) > 0 && dependent) {
 		s.edges[s.current] = append(s.edges[s.current], d)
 	}
-	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !dependent && !(s.closed && d.Parent == s.current.Parent && d != s.current && plainAlias(d)) {
+	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !dependent && !s.concreteAlias(d, 0) {
 		return 0
 	}
 	params := d.TypeParameters()
@@ -158,8 +166,16 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		if f == 0 {
 			return 0
 		}
-		if s.closed && t.Constraint != nil && t.Constraint.Kind == ast.KindStringKeyword && arg.Kind == ast.KindStringKeyword {
+		if s.closed && t.Constraint != nil && t.Constraint.Kind == ast.KindStringKeyword && (f&factString != 0 || arg.Kind == ast.KindNeverKeyword) {
 			continue
+		}
+		if s.closed && d.Parent == s.current.Parent {
+			if union := s.unionBound(t.Constraint); union != nil && s.unionMember(union, arg) {
+				continue
+			}
+			if protocol := s.protocolBound(t.Constraint); protocol != nil && s.constructs(arg, protocol, 0) {
+				continue
+			}
 		}
 		if s.closed && d.Parent == s.current.Parent && s.extractedRecord(t.Constraint, arg) {
 			continue

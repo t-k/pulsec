@@ -57,6 +57,9 @@ func (s symbolicScope) method(n *ast.Node) bool {
 			if s.typ(t.Constraint) == 0 {
 				return false
 			}
+			if t.Constraint.Kind == ast.KindStringKeyword {
+				facts |= factString | factKey
+			}
 			if arrayBound(t.Constraint) {
 				facts |= factArray
 			}

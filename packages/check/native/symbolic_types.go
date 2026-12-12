@@ -97,7 +97,7 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 			return len(a) == 2 && (a[0].Kind == ast.KindInferType || a[0].Kind == ast.KindAnyKeyword) && s.pattern(a[0], false, inferred) && s.pattern(a[1], false, inferred)
 		}
 		if ast.IsIdentifier(id) {
-			if d := s.decls[id.Text()]; d != nil && s.vars[id.Text()].facts == 0 && (ast.IsInterfaceDeclaration(d) || s.closed && ast.IsTypeAliasDeclaration(d) && d.Type().Kind == ast.KindTypeLiteral) && len(n.TypeArguments()) > 0 {
+			if d := s.decls[id.Text()]; d != nil && s.vars[id.Text()].facts == 0 && (ast.IsInterfaceDeclaration(d) || s.closed && ast.IsTypeAliasDeclaration(d) && (d.Type().Kind == ast.KindTypeLiteral || s.interfaceWrapper(d))) && len(n.TypeArguments()) > 0 {
 				return s.inferConstructor(d, n, inferred)
 			}
 			if d := s.decls[id.Text()]; d != nil && ast.IsInterfaceDeclaration(d) && len(n.TypeArguments()) == len(d.TypeParameters()) {
@@ -142,7 +142,19 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		if s.closed && s.signature(n, nil) {
 			return factValid | factObject
 		}
-	case ast.KindStringKeyword, ast.KindSymbolKeyword:
+	case ast.KindTemplateLiteralType:
+		if !s.closed {
+			return 0
+		}
+		for _, span := range n.AsTemplateLiteralTypeNode().TemplateSpans.Nodes {
+			if s.typ(span.Type())&factString == 0 {
+				return 0
+			}
+		}
+		return factValid | factKey | factString
+	case ast.KindStringKeyword:
+		return factValid | factKey | factString
+	case ast.KindSymbolKeyword:
 		return factValid | factKey
 	case ast.KindBigIntKeyword, ast.KindObjectKeyword, ast.KindAnyKeyword, ast.KindVoidKeyword, ast.KindUndefinedKeyword, ast.KindUnknownKeyword, ast.KindNeverKeyword:
 		return factValid
@@ -157,7 +169,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		case ast.KindNumericLiteral:
 			return factValid | factNumber | factKey
 		case ast.KindStringLiteral:
-			return factValid | factKey
+			return factValid | factKey | factString
 		case ast.KindNullKeyword:
 			return factValid
 		}
@@ -350,12 +362,34 @@ func (s symbolicScope) fields(n *ast.Node, inferred map[string]typeVariable) boo
 	}
 	seen := map[string]bool{}
 	methods := map[string]bool{}
+	var computed map[*ast.Node]bool
+	if s.closed && inferred == nil && len(n.Members()) == 1 && s.dictionary(n.Members()[0]) {
+		return true
+	}
 	// The outer object is constructed before its members are resolved.
 	// A nested literal in a constraint or indexed access provides no such guard.
 	if s.closed && inferred == nil && ast.IsTypeAliasDeclaration(s.current) && n == s.current.Type() {
 		s.delayed = true
 	}
 	for _, m := range n.Members() {
+		if s.closed && inferred == nil && (m.Kind == ast.KindMethodSignature || m.Kind == ast.KindPropertySignature) && ast.IsComputedPropertyName(m.Name()) {
+			key := s.computedKey(m.Name())
+			if key == nil || computed[key] {
+				return false
+			}
+			if computed == nil {
+				computed = map[*ast.Node]bool{}
+			}
+			computed[key] = true
+			if m.Kind == ast.KindMethodSignature {
+				if !s.method(m) {
+					return false
+				}
+			} else if m.Modifiers() != nil || m.Initializer() != nil || s.typ(m.Type()) == 0 {
+				return false
+			}
+			continue
+		}
 		if s.closed && inferred == nil && (m.Kind == ast.KindMethodSignature || m.Kind == ast.KindCallSignature) {
 			if m.Kind == ast.KindMethodSignature {
 				if !ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] {

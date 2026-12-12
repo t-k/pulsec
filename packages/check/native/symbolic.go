@@ -22,35 +22,51 @@ const (
 	factKey
 	factKeyArray
 	factObject
+	factString
 )
 
 type typeVariable struct {
-	literals []string
-	record   *ast.Node
-	facts    typeFact
-	keys     []*ast.Node
+	boundDecl *ast.Node
+	literals  []string
+	record    *ast.Node
+	facts     typeFact
+	keys      []*ast.Node
 }
 type symbolicScope struct {
-	nonBottom  func(*ast.Node) bool
-	results    map[*ast.Node]typeFact
-	names      standardNames
-	decls      map[string]*ast.Node
-	vars       map[string]typeVariable
-	current    *ast.Node
-	delayed    bool
-	symbols    map[string]bool
-	namespaces map[string]*ast.SourceFile
-	closed     bool
-	edges      map[*ast.Node][]*ast.Node
-	depth      int
+	externalInterface func(*ast.SourceFile, string) bool
+	nonBottom         func(*ast.Node) bool
+	results           map[*ast.Node]typeFact
+	names             standardNames
+	decls             map[string]*ast.Node
+	vars              map[string]typeVariable
+	current           *ast.Node
+	delayed           bool
+	computed          map[string]*ast.Node
+	symbols           map[string]bool
+	namespaces        map[string]*ast.SourceFile
+	closed            bool
+	edges             map[*ast.Node][]*ast.Node
+	depth             int
 }
 
 func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
 	nodes := f.Statements.Nodes
-	if len(nodes) == 0 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !safeModuleText(f.Text()) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
+	if len(nodes) == 0 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !symbolicText(f) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
 		return false
 	}
 	s := symbolicScope{results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
+	s.externalInterface = func(file *ast.SourceFile, name string) bool {
+		sym := file.Locals[name]
+		if sym == nil || len(sym.Declarations) != 1 {
+			return false
+		}
+		decl := sym.Declarations[0]
+		if ast.IsImportSpecifier(decl) {
+			src := localTarget(p, file, decl.Parent.Parent.Parent.AsImportDeclaration().ModuleSpecifier, augmented)
+			decl = uniqueExport(src, originalName(decl))
+		}
+		return decl != nil && ast.IsInterfaceDeclaration(decl)
+	}
 	s.nonBottom = func(bound *ast.Node) bool {
 		return nonBottomConstraint(p, ast.GetSourceFileOfNode(bound), bound, augmented, map[*ast.Node]bool{})
 	}
@@ -118,6 +134,17 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 				return false
 			}
 			decl := uniqueExport(target, originalName(item))
+			if (decl == nil || ast.IsExportSpecifier(decl) || ast.IsVariableDeclaration(decl)) && c.PhaseModifier == ast.KindUnknown && !item.AsImportSpecifier().IsTypeOnly {
+				key := s.importedSymbol(p, target, originalName(item), augmented)
+				if key == nil || !s.add(item.Name(), key) {
+					return false
+				}
+				if s.computed == nil {
+					s.computed = map[string]*ast.Node{}
+				}
+				s.computed[item.Name().Text()] = key
+				continue
+			}
 			if decl == nil || ast.IsTypeAliasDeclaration(decl) && !separateAlias(p, f, target, decl.Type(), augmented, seen, 0) || !ast.IsInterfaceDeclaration(decl) && !ast.IsTypeAliasDeclaration(decl) || !s.add(item.Name(), decl) {
 				return false
 			}

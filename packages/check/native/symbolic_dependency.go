@@ -39,10 +39,13 @@ func separateAlias(p *compiler.Program, home, file *ast.SourceFile, n *ast.Node,
 		d := sym.Declarations[0]
 		if ast.IsImportSpecifier(d) {
 			file = localTarget(p, file, d.Parent.Parent.Parent.AsImportDeclaration().ModuleSpecifier, augmented)
-			if file == home || file == nil {
+			if file == nil {
 				return false
 			}
 			d = uniqueExport(file, originalName(d))
+			if file == home {
+				return d != nil && ast.IsInterfaceDeclaration(d)
+			}
 		}
 		if d == nil {
 			return false

@@ -1,0 +1,5 @@
+Key	Argument	Comment
+namespace	valid	plain
+named	valid	escape
+namespace	wrong	escape
+named	wrong	plain

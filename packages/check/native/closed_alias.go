@@ -59,7 +59,11 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 				c := t.Constraint
 				switch {
 				case c.Kind == ast.KindStringKeyword:
-					need = factValid | factKey
+					need = factValid | factKey | factString
+				case s.unionBound(c) != nil || s.protocolBound(c) != nil:
+					if s.typ(c) == 0 {
+						return false
+					}
 				case s.tupleRecord(c) != nil:
 					s.edges[n] = append(s.edges[n], s.decls[simpleTypeName(c)])
 				case isKeyOf(c) && s.keySet(c):
@@ -76,13 +80,7 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 			}
 			if def := t.DefaultType; def != nil {
 				optional = true
-				if t.Constraint == nil && (def.Kind == ast.KindUnknownKeyword || def.Kind == ast.KindNeverKeyword || def.Kind == ast.KindLiteralType && ast.IsStringLiteral(def.AsLiteralTypeNode().Literal)) {
-					// Closed defaults need no further resolution.
-				} else if t.Constraint == nil {
-					if def.Kind != ast.KindTypeReference || s.decls[simpleTypeName(def)] == nil || s.decls[simpleTypeName(def)].Pos() >= n.Pos() || s.typ(def) == 0 {
-						return false
-					}
-				} else if need&factArray == 0 || def.Kind != ast.KindTupleType || len(def.AsTupleTypeNode().Elements.Nodes) != 0 {
+				if !s.defaultFits(n, t.Constraint, def, need) {
 					return false
 				}
 			} else if optional {
@@ -91,7 +89,12 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 			if !s.bind(param.Name(), need) {
 				return false
 			}
-			s.vars[param.Name().Text()] = typeVariable{facts: need, keys: keys, record: s.decls[simpleTypeName(t.Constraint)]}
+			v := typeVariable{facts: need, keys: keys, record: s.decls[simpleTypeName(t.Constraint)]}
+			if d := s.unionBound(t.Constraint); d != nil {
+				v.record = nil
+				v.boundDecl = d
+			}
+			s.vars[param.Name().Text()] = v
 		}
 		if ast.IsInterfaceDeclaration(n) {
 			if !s.fields(n, nil) {

@@ -307,6 +307,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 	for _, f := range files {
 		if bundled.IsBundled(f.FileName()) {
 			switch f.FileName() {
+			case bundled.LibPath() + "/lib.es2015.iterable.d.ts":
+				globals.iterable = true
 			case bundled.LibPath() + "/lib.es2015.generator.d.ts":
 				globals.generator = true
 			case bundled.LibPath() + "/lib.es2015.symbol.wellknown.d.ts":
