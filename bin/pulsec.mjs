@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { compile, emitDeclaration } from '../src/compiler.mjs';
 
@@ -13,7 +13,7 @@ if (process.argv[2] === 'dts') {
       options: { json: { type: 'boolean' }, tsconfig: { type: 'string' } } });
     const { default: project } = await import('../src/compiler-project.cjs');
     const report = await project.doctor({
-      tsconfig: values.tsconfig ?? (positionals.length ? undefined : 'tsconfig.json'),
+      tsconfig: values.tsconfig ?? (positionals.length || !existsSync('tsconfig.json') ? undefined : 'tsconfig.json'),
       files: positionals.length ? positionals : undefined,
     });
     console.log(values.json ? JSON.stringify(report) : JSON.stringify(report, null, 2));

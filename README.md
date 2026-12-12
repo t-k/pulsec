@@ -92,6 +92,39 @@ console.log(bundled.code);
 
 ## API
 
+### Incremental compilation
+
+`createProject()` keeps a per-file cache in memory. Pass a fixed list of `files` or use the optional TypeScript peer to read a tsconfig, including its `extends` and file selection. File names in results are absolute. The project reads disk files on each build and recompiles changed contents. An update supplies an in-memory override until removal or disposal. Removing a file changes project membership without modifying the file on disk.
+
+```js
+import { createProject } from 'pulsec';
+
+const project = await createProject({ tsconfig: 'tsconfig.json', cacheDir: '.cache/pulsec' });
+try {
+  const initial = await project.build();
+  const changed = await project.update('src/index.ts', 'export const n: number = 2;');
+  console.log(changed.code, project.stats);
+  await project.remove('src/index.ts');
+} finally {
+  await project.dispose();
+}
+```
+
+The asynchronous API runs synchronous per-file transforms. It does not type-check dependencies, write output files, or watch for changes to project membership. Recreate the project when the tsconfig changes. Explicit `compilerOptions` override mapped target, module, JSX, source map, decorator and class field settings. Check `project.unsupportedOptions` for ignored settings. Use `compileBatch(entries, { scheduling: 'history' })` for parallel builds with varied per-file costs. It retains up to 4,096 timing hints until pool disposal. The default byte-based scheduler has lower overhead on small inputs.
+
+### Diagnostics and caching
+
+```bash
+npx pulsec doctor --json --tsconfig tsconfig.json
+npx pulsec doctor src/a.ts src/b.ts
+npx pulsec --explain --cache-dir .cache/pulsec src/a.ts
+npx pulsec --validation strict src/a.ts
+```
+
+The doctor reports the native module status, selected engines, fallback rate and files, ignored compiler settings, diagnostics and a concurrency estimate. It compiles inputs without executing their output. With no arguments it uses a local tsconfig when available. The CLI writes explanations to stderr and emitted JavaScript to stdout. Elapsed time includes source map generation when enabled.
+
+Use `cacheDir` with `compile`, `compileBatch`, `createProject`, Vite or Vitest to persist successful outputs across processes. The cache key includes the input, file name, options, pulsec and Node.js versions, TypeScript peer version, platform and architecture. Use a trusted local directory. Entries can include original source text in maps. Delete the directory to reclaim space or after rebuilding a compiler from source without changing its version. Small files may compile faster with caching disabled. Requests for erasure certification bypass the disk cache.
+
 ### `compile(input, options?)`
 
 Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, code, sourceMap, diagnostics }`.
@@ -106,6 +139,11 @@ Accepts a `string` or `Uint8Array` (including `Buffer`) and returns `{ backend, 
 | `sourceMap` | `boolean` | `false` | Emit a V3 source map object when `true`. |
 | `experimentalDecorators` | `boolean` | `false` | Enable legacy TypeScript experimental decorators. |
 | `emitDecoratorMetadata` | `boolean` | `false` | Emit design-time decorator metadata. |
+| `cacheDir` | `string` | Disabled | Persist clean outputs to a trusted local directory. |
+| `details` | `boolean` | `false` | Report the engine, fallback and validator, plus disk cache hits or misses when enabled. |
+| `fallback` | `'auto'\| 'none'` | `'auto'` | Allow or reject non-native backends. |
+| `certification` | `'none'\| 'optional'\| 'required'` | `'none'` | Check final output against the erasure validator. The shorthand `certify: true` selects optional checks. |
+| `validation` | `'strict'` | Disabled | Equivalent to `certification: 'required'`. Returns no code if the validator cannot certify the result. |
 | `useDefineForClassFields` | `boolean` | Target-dependent | Override TypeScript class field semantics in transform mode. Class transforms that differ from native ES2022 field semantics require the optional `typescript` peer. |
 
 ### `emitDeclaration(input, options?)`
@@ -147,6 +185,8 @@ node scripts/bench-ci.mjs --competitors-dir "$tmp" --rounds 7
 rm -rf "$tmp"
 ```
 
+The real-world report includes fresh-process CLI timings, incremental rebuilds, accepted inputs, gzip and Brotli sizes, CPU time and nearest-rank p95/p99. RSS is the shared process high-water mark and CPU excludes subprocesses. Use at least 100 rounds for tail analysis. The minifier checks module syntax and compares string and byte outputs. Runtime compatibility checks are separate.
+
 For real-world comparisons, prepare the SHA-256-pinned corpus once, then pass the same cache and competitor installation to each build. This keeps corpus downloads out of the comparison and lets the benchmark run in a sandbox without access to the source archives.
 
 ```bash
@@ -154,6 +194,8 @@ competitors_dir=$(mktemp -d)
 (cd "$competitors_dir" && npm init -y && npm install oxc-transform @swc-next/core oxc-minify esbuild rolldown)
 node scripts/fetch-realworld-benchmarks.mjs --cache-dir build/benchmarks/realworld
 node scripts/bench-realworld.mjs --cache-dir build/benchmarks/realworld --competitors-dir "$competitors_dir" --rounds 7
+node scripts/bench-batch-schedule.mjs --cache-dir build/benchmarks/realworld --rounds 45
+node scripts/bench-project.mjs build/benchmarks/realworld/vscode-base/files
 ```
 
 Pass `--suite <id>` more than once to investigate individual workloads. Omit it for the full real-world comparison.
@@ -175,7 +217,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes across all packages.
 ## Highlights
 
 - **Single-pass native C/C++ architecture**: Direct type stripping, JSX lowering, enum/namespace/parameter-property lowering, and V3 source map emission as Node-API native addons.
-- **Layered formal verification & explicit TCB**: Fallback parser memory safety, bounds-safe scanning, and termination (not functional parsing correctness) are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; production builds patch 13 functions of the extracted parser with handwritten SIMD/memcmp fast paths outside the proof. An unpatched F\*/Pulse **Translation Validator** (`verifyErasure` / `compile(..., { certify: true })`) can certify, on request, emitted outputs for a small subset (ASCII `export const` declarations with primitive type annotations); everything else reports `unsupported`. A few buffer-growth, UTF-8, VLQ, and enum-arithmetic helper functions inside `fast-strip.c`, `lowering.c`, `dts.c`, and `source-map.h` are bounded-model-checked with CBMC on 4–64 byte inputs (the transformation logic itself is not); five of the SIMD kernels in `tmt_simd_scan.h` are equivalence-proved against scalar specs on a hand-transcribed bit-vector model in Z3; batch concurrency and release ordering protocols are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
+- **Layered formal verification & explicit TCB**: Fallback parser memory safety, bounds-safe scanning, and termination (not functional parsing correctness) are proved in F\*/Pulse (`proof/fstar/`) and extracted to C via KaRaMeL; production builds patch 13 functions of the extracted parser with handwritten SIMD/memcmp fast paths outside the proof. An unpatched F\*/Pulse **Translation Validator** (`verifyErasure` / `compile(..., { certify: true })`) can certify, on request, emitted outputs for a small subset (ASCII `export const` declarations with primitive or boolean literal type annotations); everything else reports `unsupported`. A few buffer-growth, UTF-8, VLQ, and enum-arithmetic helper functions inside `fast-strip.c`, `lowering.c`, `dts.c`, and `source-map.h` are bounded-model-checked with CBMC on 4–64 byte inputs (the transformation logic itself is not); seven of the SIMD kernels in `tmt_simd_scan.h` are equivalence-proved against scalar specs on a hand-transcribed bit-vector model in Z3; batch concurrency and release ordering protocols are model-checked in TLA+. See [VERIFICATION.md](VERIFICATION.md) for exact guarantees and trust boundaries.
 - **Broad dialect and target coverage**: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.jsx`, CommonJS/ESM emit, ES2015–ESNext downleveling, legacy & Stage 3 decorators, and `isolatedDeclarations` `.d.ts` emission.
 
 ## Requirements

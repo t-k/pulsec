@@ -142,6 +142,8 @@ export interface CompileBatchEntry {
 }
 
 export interface CompileBatchOptions extends CompileOptions {
+  /** Use recent worker timings to balance repeated batches. Defaults to 'bytes'. */
+  scheduling?: 'bytes' | 'history';
   /** Maximum number of worker threads (1..32). Defaults to available CPU parallelism. */
   concurrency?: number;
   /** Optional idle timeout in milliseconds after which unused worker threads are terminated (`0` disables auto-termination). */

@@ -167,3 +167,29 @@ test('strict and disk cache honor inherited and non-enumerable options', t => {
   config.validation = 'strict';
   assert.deepEqual(api.compile(src, config), api.compile(src, { file:'mod.ts', module:'cjs', certification:'required' }));
 });
+
+test('doctor without a config checks the installation and explicit missing configs fail', t => {
+  const cwd = dir(t);
+  const run = (...args) => spawnSync(process.execPath, [resolve('bin/pulsec.mjs'), 'doctor', '--json', ...args], { cwd, encoding:'utf8' });
+  const probe = run();
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.equal(JSON.parse(probe.stdout).files, 0);
+  assert.equal(run('--tsconfig','absent.json').status, 1);
+});
+
+test('cache stores only clean successful results, even if a backend emits with diagnostics', async t => {
+  const { cachedCompile } = await import('../src/compiler-cache.cjs');
+  const cacheDir = dir(t);
+  for (const result of [
+    { code: null, diagnostics: [] },
+    { code: 'ok', diagnostics: [{ severity: 'warning' }] },
+  ]) {
+    const stub = () => result;
+    assert.equal(cachedCompile(src, { cacheDir }, stub), result);
+    assert.deepEqual(readdirSync(cacheDir), []);
+  }
+  let calls = 0;
+  const stub = () => ({ code: 'ok', diagnostics: [], calls: ++calls });
+  assert.equal(cachedCompile(src, { cacheDir }, stub).calls, 1);
+  assert.equal(cachedCompile(src, { cacheDir }, stub).calls, 1);
+});
