@@ -3,14 +3,15 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { measureInterleaved, inspectMinifiers, coldCompile } from './bench-metrics.mjs';
+import { openModuleAddon } from '../src/compiler-addon.cjs';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { compile, compileBatch } from '../src/compiler.mjs';
 import { emitDeclaration, emitDeclarations, emitDeclarationsSync } from '../src/dts.mjs';
 import { minify as pulsecMinify } from '../packages/minifier/src/index.mjs';
-import { bundle as pulsecBundle } from '../packages/bundler/src/index.mjs';
+import { bundle as pulsecBundle, createBundler } from '../packages/bundler/src/index.mjs';
 import { ensureRealworldCorpus } from './fetch-realworld-benchmarks.mjs';
 
 const { values } = parseArgs({
@@ -52,25 +53,17 @@ const oxcMinify = await tryLoad('oxc-minify');
 const esbuild = await tryLoad('esbuild');
 const rolldown = await tryLoad('rolldown');
 
-function median(arr) {
-  const s = [...arr].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
-}
+const profiles = [];
+const coldStarts = [];
+const minifierChecks = [];
+const coverage = [];
 
-async function measureInterleaved(engines) {
-  const names = Object.keys(engines);
-  const samples = Object.fromEntries(names.map(n => [n, []]));
-  // Warmup
-  for (const name of names) await engines[name]();
-  for (let r = 0; r < rounds; r++) {
-    for (let k = 0; k < names.length; k++) {
-      const name = names[(r + k) % names.length];
-      const t0 = performance.now();
-      await engines[name]();
-      samples[name].push(performance.now() - t0);
-    }
+async function measure(category, suite, engines) {
+  const { timings, profiles: byEngine } = await measureInterleaved(engines, rounds);
+  for (const [engine, profile] of Object.entries(byEngine)) {
+    profiles.push({ category, suite, engine, ...profile });
   }
-  return Object.fromEntries(names.map(n => [n, median(samples[n])]));
+  return timings;
 }
 
 function formatPct(num, den) {
@@ -221,13 +214,19 @@ for (const { suite, entries } of corpus.values()) {
         }
       };
     }
-    m = await measureInterleaved(engines);
+    m = await measure('compile', suite.id, engines);
+    const x = common[0];
+    const expected = compile(x.buf, { file: x.file }).code;
+    coldStarts.push({ suite: suite.id, file: x.file, wallMs: coldCompile(x.file, x.buf, expected, rounds) });
   }
 
   const compBest = m ? Math.min(...[m.oxc, m.swcNext].filter(v => v !== undefined)) : Infinity;
   const ratio = m && Number.isFinite(compBest) ? compBest / m.pulsec : null;
   const batchRatio = m && m.pulsecBatch !== undefined && Number.isFinite(compBest) ? compBest / m.pulsecBatch : null;
 
+  for (const [engine, available] of Object.entries({ pulsec: true, oxc, swcNext })) {
+    if (available) coverage.push({ category: 'compile', suite: suite.id, engine, accepted: items.length - rejected[engine].length, total: items.length });
+  }
   compileResults.push({
     suite: `${suite.name} (${suite.tag})`,
     id: suite.id,
@@ -329,7 +328,7 @@ for (const { suite, entries } of corpus.values()) {
       };
       engines.oxcAsync = () => Promise.all(common.map(x => oxc.isolatedDeclaration(x.file, x.str)));
     }
-    m = await measureInterleaved(engines);
+    m = await measure('dts', suite.id, engines);
   }
 
   const pulsecBest = m ? Math.min(m.pulsecSync, m.pulsecAsync) : null;
@@ -337,6 +336,9 @@ for (const { suite, entries } of corpus.values()) {
   const ratio = pulsecBest !== null && oxcBest !== null ? oxcBest / pulsecBest : null;
   const asyncRatio = m && oxc ? m.oxcAsync / m.pulsecAsync : null;
 
+  for (const [engine, available] of Object.entries({ pulsec: true, oxc })) {
+    if (available) coverage.push({ category: 'dts', suite: suite.id, engine, accepted: items.length - rejected[engine].length, total: items.length });
+  }
   dtsResults.push({
     suite: `${suite.name} (${suite.tag})`,
     id: suite.id,
@@ -359,6 +361,7 @@ for (const { suite, entries } of corpus.values()) {
 for (const { suite, entries } of corpus.values()) {
   if (!suite.benchmarks.includes('minify')) continue;
   const jsItems = [];
+  const preparationErrors = [];
   for (const e of entries) {
     if (e.path.endsWith('.json')) continue;
     if (e.path.endsWith('.js')) {
@@ -367,31 +370,45 @@ for (const { suite, entries } of corpus.values()) {
     }
     try {
       const r = compile(e.bytes, { file: e.path });
-      if (r.code && r.diagnostics.length === 0) {
-        jsItems.push({ file: e.path.replace(/\.tsx?$/, '.js'), str: r.code, buf: Buffer.from(r.code, 'utf8') });
-      }
-    } catch {
-      // skip
+      if (r.code === null || r.diagnostics.length) throw new Error(r.diagnostics[0]?.message ?? 'null code');
+      jsItems.push({ file: e.path.replace(/\.tsx?$/, '.js'), str: r.code, buf: Buffer.from(r.code, 'utf8') });
+    } catch (err) {
+      preparationErrors.push({ file: e.path, reason: err.message });
     }
   }
-  if (jsItems.length === 0) continue;
-  const totalBytes = jsItems.reduce((s, x) => s + x.buf.length, 0);
-  const engines = {
-    pulsecBuf: () => { for (const x of jsItems) pulsecMinify(x.buf, { module: true }); },
-    pulsecStr: () => { for (const x of jsItems) pulsecMinify(x.str, { module: true }); },
+  const minifiers = {
+    pulsecBuf: x => pulsecMinify(x.buf, { module: true }).code,
+    pulsecStr: x => pulsecMinify(x.str, { module: true }).code,
   };
   if (oxcMinify) {
-    engines.oxcMinify = () => { for (const x of jsItems) oxcMinify.minifySync(x.file, x.str); };
+    minifiers.oxcMinify = x => {
+      const out = oxcMinify.minifySync(x.file, x.str);
+      if (out.errors?.length) throw new Error(out.errors[0].message);
+      return out.code;
+    };
   }
-  if (esbuild) {
-    engines.esbuild = () => { for (const x of jsItems) esbuild.transformSync(x.str, { minify: true, loader: 'js' }); };
+  if (esbuild) minifiers.esbuild = x => esbuild.transformSync(x.str, { minify: true, loader: 'js' }).code;
+  const addon = openModuleAddon();
+  const { common, ...checks } = inspectMinifiers(jsItems, minifiers, code => addon.validModule(Buffer.from(code)));
+  const total = jsItems.length + preparationErrors.length;
+  minifierChecks.push({ suite: suite.id, total, common: common.length, preparationErrors, ...checks });
+  for (const [engine, accepted] of Object.entries(checks.accepted)) {
+    coverage.push({ category: 'minify', suite: suite.id, engine, accepted, total });
   }
-  const m = await measureInterleaved(engines);
+  for (const failure of checks.rejected) failedBenchmarks.push({ category: 'minify-check', suite: suite.id, ...failure });
+  if (!common.length) {
+    failedBenchmarks.push({ category: 'minify', suite: suite.id, error: 'No common valid outputs' });
+    continue;
+  }
+  const totalBytes = common.reduce((s, x) => s + x.buf.length, 0);
+  const engines = Object.fromEntries(Object.entries(minifiers).map(([name, minify]) =>
+    [name, () => { for (const x of common) minify(x); }]));
+  const m = await measure('minify', suite.id, engines);
   const comps = [m.oxcMinify, m.esbuild].filter(v => v !== undefined);
   const bestComp = comps.length > 0 ? Math.min(...comps) : null;
   minifyResults.push({
     suite: `${suite.name} (${suite.tag})`,
-    files: jsItems.length,
+    files: common.length,
     sizeKB: +(totalBytes / 1024).toFixed(1),
     pulsecBufMs: +m.pulsecBuf.toFixed(2),
     pulsecStrMs: +m.pulsecStr.toFixed(2),
@@ -484,6 +501,28 @@ for (const target of bundleTargets) {
     if (entryRel) {
       const entryAbs = join(tmpRoot, entryRel);
       const totalBytes = bSuite.entries.reduce((s, e) => s + e.bytes.length, 0);
+      // Measure a one-file edit through the public persistent bundler. File I/O
+      // is outside the timed loop. Check against clean builds before timing.
+      const files = Object.fromEntries(bSuite.entries.map(e => [e.path, e.bytes.toString('utf8')]));
+      if (target.virtualEntry) files[entryRel] = target.virtualEntry.code;
+      const options = { entry: entryRel, files, format: 'esm', treeshake: true };
+      let context;
+      try {
+        context = createBundler(options);
+        context.build();
+        const revisions = [0, 1].map(i => `${files[entryRel]}\nexport const __pulsecBenchRevision = ${i};\n`);
+        let cursor = 0;
+        const rebuild = () => context.rebuild([entryRel], { files: { [entryRel]: revisions[cursor++ % 2] } });
+        for (const revision of revisions) {
+          const clean = pulsecBundle({ ...options, files: { ...files, [entryRel]: revision } });
+          assert.deepEqual(rebuild().chunks.map(c => c.code), clean.chunks.map(c => c.code));
+        }
+        await measure('incremental-rebuild', target.id, { pulsec: rebuild });
+      } catch (err) {
+        failedBenchmarks.push({ category: 'incremental-rebuild', suite: target.id, error: err.message });
+      } finally {
+        context?.dispose();
+      }
       for (const isMin of [false, true]) {
         const engines = {
           pulsec: () => pulsecBundle({ entry: entryAbs, format: 'esm', treeshake: true, minify: isMin }),
@@ -596,7 +635,7 @@ for (const target of bundleTargets) {
           }
         }
         try {
-          const m = await measureInterleaved(engines);
+          const m = await measure(isMin ? 'bundle+minify' : 'bundle', target.id, engines);
           const comps = [m.rolldown, m.esbuild].filter(v => v !== undefined);
           const bestComp = comps.length > 0 ? Math.min(...comps) : null;
           const suiteTitle = `${target.label} ${bSuite.suite.tag} (${isMin ? 'Bundle + Minify' : 'Bundle Only'})`;
@@ -753,6 +792,28 @@ if (bundleSizeResults.length > 0) {
   );
 }
 
+const profileRows = profiles.map(({ category, suite, engine, wallMs, processCpuMs, processPeakRssKiB }) => ({
+  category, suite, engine, p95Ms: wallMs.p95.toFixed(3), p99Ms: wallMs.p99.toFixed(3),
+  medianMs: wallMs.median.toFixed(3), cpuMs: processCpuMs.median.toFixed(3), processPeakRssKiB,
+}));
+const sizeRows = minifierChecks.flatMap(({ suite, common, sizes }) =>
+  Object.entries(sizes).map(([engine, bytes]) => ({ suite, engine, common, ...bytes })));
+
+function report(title, rows) {
+  if (!rows.length) return;
+  console.log('\n' + title);
+  console.table(rows);
+  const keys = Object.keys(rows[0]);
+  mdLines.push('### ' + title, '| ' + keys.join(' | ') + ' |', '| ' + keys.map(() => '---').join(' | ') + ' |',
+    ...rows.map(row => '| ' + keys.map(k => row[k]).join(' | ') + ' |'), '');
+}
+
+report('Timing profiles (CPU excludes children, peak RSS is cumulative across engines, nearest-rank tails)', profileRows);
+report('Cold CLI (fresh Node process per round, first common input)', coldStarts.map(({ suite, file, wallMs }) =>
+  ({ suite, file, medianMs: wallMs.median.toFixed(3), p95Ms: wallMs.p95.toFixed(3), p99Ms: wallMs.p99.toFixed(3) })));
+report('Accepted inputs (minifier checks module syntax, not behavior)', coverage);
+report('Minifier sizes in bytes (common inputs compressed individually)', sizeRows);
+
 if (values.summary) {
   appendFileSync(values.summary, mdLines.join('\n') + '\n', 'utf8');
 }
@@ -762,6 +823,7 @@ if (values.json) {
     arch: process.arch,
     node: process.versions.node,
     rounds,
+    profiles, coldStarts, coverage, minifierChecks,
     compile: compileResults,
     dts: dtsResults,
     minify: minifyResults,
