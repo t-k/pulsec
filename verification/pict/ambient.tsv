@@ -1,0 +1,7 @@
+Lib	Scope	Use
+es2022	closed	valid
+es2017	closed	invalid
+es2022	global	invalid
+es2017	script	valid
+es2022	script	invalid
+es2017	global	valid

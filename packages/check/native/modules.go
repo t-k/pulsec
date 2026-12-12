@@ -13,6 +13,7 @@ import (
 type moduleStats struct {
 	Reused            int
 	Independent       int
+	Ambient           int
 	Forwarded         int
 	Semantic          int
 	Shared            int
