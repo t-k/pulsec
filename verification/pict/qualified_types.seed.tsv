@@ -1,0 +1,5 @@
+Member	Global	Default
+exposed	valid	yes
+private	valid	yes
+exposed	missing	yes
+exposed	valid	no

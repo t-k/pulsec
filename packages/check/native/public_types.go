@@ -8,6 +8,7 @@ import (
 )
 
 type publicGraph struct {
+	external     *qualifiedScope
 	lib          ambientIndex
 	declarations map[string]*ast.Node
 	pending      map[string]bool
@@ -77,8 +78,8 @@ func (g *publicGraph) resolve(name string) bool {
 	} else if !s.valid(n.Type(), 0) {
 		return false
 	}
-	for _, used := range s.params {
-		if !used {
+	for key, used := range s.params {
+		if !used && (g.external == nil || !strings.HasPrefix(key, "_")) {
 			return false
 		}
 	}
@@ -105,7 +106,7 @@ func (s publicScope) bind(n *ast.Node) bool {
 	for _, p := range n.TypeParameters() {
 		name := p.Name().Text()
 		t := p.AsTypeParameterDeclaration()
-		if _, exists := s.params[name]; exists || !publicName(name) || s.declarations[name] != nil || p.Modifiers() != nil {
+		if _, exists := s.params[name]; exists || !publicName(name) || s.declarations[name] != nil || s.external != nil && (s.external.imports[name] != nil || name == "Function") || p.Modifiers() != nil {
 			return false
 		}
 		if t.Constraint != nil && !s.valid(t.Constraint, 0) {
@@ -134,7 +135,7 @@ func (s publicScope) valid(t *ast.Node, depth int) bool {
 	case ast.KindStringKeyword, ast.KindNumberKeyword, ast.KindBooleanKeyword, ast.KindUnknownKeyword, ast.KindNeverKeyword, ast.KindObjectKeyword, ast.KindAnyKeyword, ast.KindUndefinedKeyword:
 		return true
 	case ast.KindLiteralType:
-		return ast.IsStringLiteral(t.AsLiteralTypeNode().Literal)
+		return ast.IsStringLiteral(t.AsLiteralTypeNode().Literal) || t.AsLiteralTypeNode().Literal.Kind == ast.KindNullKeyword
 	case ast.KindArrayType:
 		return sub(t.AsArrayTypeNode().ElementType)
 	case ast.KindParenthesizedType:
@@ -153,6 +154,9 @@ func (s publicScope) valid(t *ast.Node, depth int) bool {
 
 func (s publicScope) reference(t *ast.Node, depth int) bool {
 	id := t.AsTypeReferenceNode().TypeName
+	if s.external != nil && id.Kind == ast.KindQualifiedName {
+		return t.TypeArgumentList() == nil && s.external.qualified(id.AsQualifiedName())
+	}
 	if !ast.IsIdentifier(id) || t.TypeArgumentList() != nil && (len(t.TypeArguments()) == 0 || t.TypeArgumentList().HasTrailingComma()) {
 		return false
 	}
@@ -162,7 +166,10 @@ func (s publicScope) reference(t *ast.Node, depth int) bool {
 		return t.TypeArgumentList() == nil
 	}
 	if n := s.declarations[name]; n != nil {
-		return n.TypeParameterList() == nil && t.TypeArgumentList() == nil && s.resolve(name)
+		return (n.TypeParameterList() == nil || s.external != nil && defaultedType(n)) && t.TypeArgumentList() == nil && s.resolve(name)
+	}
+	if s.external != nil {
+		return t.TypeArgumentList() == nil && s.external.simple(name)
 	}
 	if len(s.lib[name]) == 0 {
 		return false

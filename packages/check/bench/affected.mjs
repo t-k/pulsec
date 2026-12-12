@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 105, 'ts-pattern': 1, jose: 31 }
+const semanticBudget = { hono: 104, 'ts-pattern': 1, jose: 31 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,11 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/types.ts', 'JSX.CSSProperties', 'JSX.MissingProperties'],
+    ['jsx/types.ts', 'globalThis.MouseEvent', 'globalThis.MissingEvent'],
+    ['jsx/types.ts', 'ReactElement<P = any', 'ReactElement<P'],
+    ['jsx/types.ts', 'export type { RefObject }', 'export type { MissingRef }'],
+    ['jsx/types.ts', 'props: P', 'props: MissingProps'],
     ['utils/color.ts', "env && 'NO_COLOR' in env", "'NO_COLOR' in env"],
     ['utils/color.ts', 'process?.env', 'unavailableProcess?.env'],
     ['utils/color.ts', 'globalThis as any', 'globalThis as unknown'],
