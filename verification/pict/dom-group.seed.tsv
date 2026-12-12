@@ -1,0 +1,5 @@
+Parents	Member	Type
+diamond	method	equal
+independent	property	equal
+diamond	property	conflict
+independent	method	conflict

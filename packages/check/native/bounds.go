@@ -16,6 +16,9 @@ func intrinsicAlias(n *ast.Node) bool {
 func (s ambientSignature) predicate(fn *ast.Node) bool {
 	pred := fn.Type().AsTypePredicateNode()
 	if pred.AssertsModifier == nil && pred.ParameterName.Kind == ast.KindThisType {
+		if pred.Type != nil && pred.Type.Kind == ast.KindIndexedAccessType && ast.IsInterfaceDeclaration(fn.Parent) {
+			return s.valid(pred.Type) && s.indexedBound(pred.Type.AsIndexedAccessTypeNode(), fn.Parent.Name().Text())
+		}
 		return s.arrayPredicate(fn)
 	}
 	if pred.AssertsModifier != nil || !ast.IsIdentifier(pred.ParameterName) || !s.valid(pred.Type) {

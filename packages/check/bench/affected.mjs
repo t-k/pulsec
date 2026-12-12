@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 118, 'ts-pattern': 7, jose: 47 }
+const semanticBudget = { hono: 118, 'ts-pattern': 7, jose: 46 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -48,6 +48,7 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['index.ts', 'export const cryptoRuntime', "document.createElement('button').addEventListener('click', event => event.missing)\nexport const cryptoRuntime"],
     ['index.ts', 'export { errors }', 'export { missing }'],
     ['index.ts', 'export const cryptoRuntime', 'declare global { interface String { at: number } }\nexport const cryptoRuntime'],
   ],
@@ -121,7 +122,7 @@ try {
           assert.equal(result.status, ref.status, relative)
           assert.deepEqual(result.reports, ref.reports, relative)
           assert.equal(result.stats.Reused, 0)
-          if (project === 'jose') assert.equal(result.stats.Ambient, replacement.includes('declare global') ? 0 : 49)
+          if (project === 'jose') assert.equal(result.stats.Ambient, replacement.includes('declare global') ? 0 : 50)
           console.log(project, 'diagnostics', relative, result.reports.length)
           writeFileSync(target, text)
         }

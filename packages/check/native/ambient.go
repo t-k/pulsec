@@ -67,14 +67,15 @@ func (idx ambientIndex) verify(f *ast.SourceFile) bool {
 	if idx == nil || !f.IsDeclarationFile || !bundled.IsBundled(f.FileName()) || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 {
 		return false
 	}
+	parents := map[string]memberGroup{}
 	for _, n := range f.Statements.Nodes {
 		if ast.IsModuleDeclaration(n) && ast.IsIdentifier(n.Name()) && n.Body() != nil && ast.IsModuleBlock(n.Body()) {
 			for _, item := range n.Body().AsModuleBlock().Statements.Nodes {
-				if !idx.declaration(n.Name().Text()+".", item) {
+				if !idx.checkDeclaration(n.Name().Text()+".", item, parents) {
 					return false
 				}
 			}
-		} else if !idx.declaration("", n) {
+		} else if !idx.checkDeclaration("", n, parents) {
 			return false
 		}
 	}
@@ -88,6 +89,10 @@ type ambientSignature struct {
 }
 
 func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
+	return idx.checkDeclaration(prefix, n, map[string]memberGroup{})
+}
+
+func (idx ambientIndex) checkDeclaration(prefix string, n *ast.Node, parents map[string]memberGroup) bool {
 	sig := ambientSignature{idx, prefix, map[string]*ast.Node{}}
 	switch n.Kind {
 	case ast.KindVariableStatement:
@@ -124,7 +129,7 @@ func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
 			}
 		}
 	}
-	if !sig.bind(params) || !sig.heritage(n) {
+	if !sig.bind(params) || !sig.heritage(n) && !sig.groupHeritage(n, parents) {
 		return false
 	}
 	for _, m := range n.Members() {
@@ -247,19 +252,27 @@ func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
 	switch bound.Kind {
 	case ast.KindTypeOperator:
 		op := bound.AsTypeOperatorNode()
-		return op.Operator == ast.KindKeyOfKeyword && op.Type.Kind == ast.KindAnyKeyword && s.keyUnion(arg)
-	case ast.KindObjectKeyword, ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindBooleanKeyword:
+		return op.Operator == ast.KindKeyOfKeyword && op.Type.Kind == ast.KindAnyKeyword && (s.keyUnion(arg) || arg.Kind == ast.KindStringKeyword || arg.Kind == ast.KindNumberKeyword || arg.Kind == ast.KindSymbolKeyword)
+	case ast.KindStringKeyword:
+		return s.stringType(arg, 0)
+	case ast.KindObjectKeyword, ast.KindNumberKeyword, ast.KindBooleanKeyword:
 		return arg.Kind == bound.Kind
 	case ast.KindTypeReference:
 		key := simpleTypeName(bound)
 		if key != "" && arg.Kind == ast.KindAnyKeyword {
 			return s.index.containsValue(key, "")
 		}
+		if arg.Kind == ast.KindUnionType {
+			return !arg.ForEachChild(func(part *ast.Node) bool { return !s.satisfies(part, bound) })
+		}
+		if arg.Kind == ast.KindIndexedAccessType && key != "" {
+			return s.indexedBound(arg.AsIndexedAccessTypeNode(), key)
+		}
 		value := simpleTypeName(arg)
 		if key == "" || value == "" {
 			return false
 		}
-		return value == key || s.index.containsValue(key, value)
+		return value == key || s.index.containsValue(key, value) || s.namespace == "" && s.index.derives(value, key, 0)
 	}
 	return false
 }
@@ -287,6 +300,20 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 	switch n.Kind {
 	case ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindBooleanKeyword, ast.KindBigIntKeyword, ast.KindSymbolKeyword, ast.KindObjectKeyword, ast.KindAnyKeyword, ast.KindVoidKeyword, ast.KindUndefinedKeyword, ast.KindUnknownKeyword, ast.KindNeverKeyword, ast.KindLiteralType, ast.KindThisType:
 		return true
+	case ast.KindGetAccessor:
+		return n.Body() == nil && len(n.Parameters()) == 0 && s.index.propertyKey(n.Name()) && s.valid(n.Type())
+	case ast.KindSetAccessor:
+		return n.Body() == nil && n.Type() == nil && len(n.Parameters()) == 1 && plainParameter(n.Parameters()[0]) && s.index.propertyKey(n.Name()) && s.valid(n.Parameters()[0].Type())
+	case ast.KindTemplateLiteralType:
+		for _, span := range n.AsTemplateLiteralTypeNode().TemplateSpans.Nodes {
+			if !s.valid(span.Type()) || !s.stringType(span.Type(), 0) {
+				return false
+			}
+		}
+		return true
+	case ast.KindTypeQuery:
+		q := n.AsTypeQueryNode()
+		return n.TypeArgumentList() == nil && ast.IsIdentifier(q.ExprName) && (q.ExprName.Text() == "globalThis" || len(s.index["@"+q.ExprName.Text()]) == 1)
 	case ast.KindTypeReference:
 		return s.reference(n)
 	case ast.KindUnionType, ast.KindIntersectionType, ast.KindTupleType, ast.KindTypeLiteral:
@@ -322,7 +349,13 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 		}
 		constraint, ok := s.params[key]
 		if !ok {
-			return false
+			c := s.params[simpleTypeName(access.IndexType)]
+			if name := simpleTypeName(c); name != "" {
+				if ds := s.index[s.namespace+name]; len(ds) == 1 && ast.IsTypeAliasDeclaration(ds[0]) && ds[0].TypeParameterList() == nil {
+					c = ds[0].Type()
+				}
+			}
+			return key != "" && keysFor(c, key) && s.valid(access.ObjectType)
 		}
 		if access.IndexType.Kind == ast.KindNumberKeyword {
 			return arrayBound(constraint)
