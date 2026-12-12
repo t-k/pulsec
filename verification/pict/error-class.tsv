@@ -1,0 +1,7 @@
+Depth	Value	Base
+nested	string	valid
+one	json	valid
+nested	missing	valid
+one	string	invalid
+one	missing	invalid
+nested	json	invalid

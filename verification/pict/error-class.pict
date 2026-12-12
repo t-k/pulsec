@@ -1,0 +1,3 @@
+Depth: one, nested
+Value: string, json, missing
+Base: valid, invalid

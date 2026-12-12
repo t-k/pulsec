@@ -279,12 +279,15 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 
 // Only trust built-ins supplied by the embedded libraries. Global declarations
 // in skipped .d.ts files still participate in name resolution.
-type standardNames struct{ symbol, exclude, function bool }
+type standardNames struct{ symbol, exclude, function, errorClass bool }
 
 func standardBindings(files []*ast.SourceFile) standardNames {
 	var names, shadow standardNames
 	inspect := func(table ast.SymbolTable) {
 		shadow.symbol = shadow.symbol || table["Symbol"] != nil || table["SymbolConstructor"] != nil
+		for _, name := range []string{"Error", "ErrorConstructor", "String", "StringConstructor", "JSON"} {
+			shadow.errorClass = shadow.errorClass || table[name] != nil
+		}
 		shadow.function = shadow.function || table["Function"] != nil
 		shadow.exclude = shadow.exclude || table["Exclude"] != nil
 	}
@@ -311,7 +314,7 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 			}
 		}
 	}
-	return standardNames{function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
+	return standardNames{errorClass: names.exclude && !shadow.errorClass, function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
 }
 
 // Symbol initializers require an unshadowed standard constructor.
@@ -497,7 +500,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				if len(f.Imports()) > 0 {
 					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names)
 				} else {
-					local = literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
+					local = errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
 			}
 			if local {
