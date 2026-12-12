@@ -514,6 +514,10 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			stats.Independent++
 			continue
 		}
+		if f.IsDeclarationFile && ambient != nil && !augmented[f] && ast.IsExternalModule(f) && !bundled.IsBundled(f.FileName()) && publicTypes(f, ambient) {
+			stats.Independent++
+			continue
+		}
 		if ambient.verify(f) {
 			stats.Ambient++
 			stats.Independent++

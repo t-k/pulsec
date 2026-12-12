@@ -1,0 +1,4 @@
+Heritage: plain, partial, omit
+Property: text, number
+Reference: known, missing
+Default: valid, invalid

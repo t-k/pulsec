@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 105, 'ts-pattern': 1, jose: 32 }
+const semanticBudget = { hono: 105, 'ts-pattern': 1, jose: 31 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -121,6 +121,12 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['types.d.ts', '  alg: string', '  alg: number'],
+    ['types.d.ts', 'protectedHeader: IProtectedHeader, token: IToken', 'protectedHeader?: IProtectedHeader, token: IToken'],
+    ['types.d.ts', "Pick<FlattenedJWE, 'encrypted_key'", "Pick<FlattenedJWE, 'missing'"],
+    ['types.d.ts', 'KeyType extends CryptoKey | Uint8Array = CryptoKey | Uint8Array', 'KeyType extends CryptoKey | Uint8Array = number'],
+    ['types.d.ts', 'Extract<R, { type: string }>', 'Extract<Missing, { type: string }>'],
+    ['types.d.ts', 'setAudience(audience: string | string[]): this', 'setAudience(audience: string | string[]): Missing'],
     ['util/decode_jwt.ts', 'unknown extends PayloadType', 'unknown extends MissingType'],
     ['util/decode_jwt.ts', 'b64u(encodedPayload)', 'b64u(length)'],
     ['util/decode_jwt.ts', "throw new JWTInvalid('Failed to base64url", "new JWTInvalid('Failed to base64url"],
