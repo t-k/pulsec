@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 91, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 90, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/request-id/request-id.ts', 'limitLength = 255', "limitLength = '255'"],
+    ['middleware/request-id/request-id.ts', 'generator(c)', 'generator(1)'],
+    ['middleware/request-id/request-id.ts', 'c.req.header(headerName)', 'c.req.header(limitLength)'],
+    ['middleware/request-id/request-id.ts', 'reqId.length > limitLength', 'reqId.unknown > limitLength'],
+    ['middleware/request-id/request-id.ts', 'c.header(headerName, reqId)', 'c.header(headerName, limitLength)'],
+    ['middleware/request-id/request-id.ts', 'crypto.randomUUID(),', 'crypto.missing(),'],
+    ['middleware/request-id/request-id.ts', 'await next()', 'await next(true)'],
+    ['middleware/request-id/request-id.ts', 'let reqId =', 'const reqId ='],
     ['middleware/trailing-slash/index.ts', 'c.redirect(url.toString(), 301)', 'c.redirect(url.toString(), 201)'],
     ['middleware/trailing-slash/index.ts', 'new URL(c.req.url)', 'new URL(c.req.missing)'],
     ['middleware/trailing-slash/index.ts', 'c.req.path.at(-1)', "c.req.path.at('x')"],

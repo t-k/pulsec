@@ -9,22 +9,45 @@ import (
 
 // Check each merge as a unit. All contributors must extend the same empty
 // interface with disjoint property sets, or repeat the identical base.
-func verifiedAugmentations(p *compiler.Program, groups map[*ast.SourceFile][]*ast.SourceFile, augmented map[*ast.SourceFile]bool) map[*ast.SourceFile]bool {
+func verifiedAugmentations(p *compiler.Program, groups map[*ast.SourceFile][]*ast.SourceFile, augmented map[*ast.SourceFile]bool) (map[*ast.SourceFile]bool, map[*ast.Node]*ast.Node) {
+	origins := map[*ast.Node]*ast.Node{}
 	verified := map[*ast.SourceFile]bool{}
+	// Two different barrels can re-export the same interface. Resolve all
+	// contributors first so a conflict cannot depend on map iteration order.
+	type contribution struct {
+		file, target *ast.SourceFile
+		base         *ast.Node
+	}
+	byRoot := map[*ast.Node][]contribution{}
+	invalid := map[*ast.SourceFile]bool{}
 	for target, files := range groups {
 		if target == nil || len(files) > 64 {
+			invalid[target] = true
 			continue
 		}
 		var root *ast.Node
-		owners := map[string]*ast.Node{}
-		ok := true
 		for _, f := range files {
 			origin, base := augmentationBase(p, f, target, augmented)
 			if origin == nil || root != nil && root != origin {
+				invalid[target] = true
+				continue
+			}
+			root = origin
+			byRoot[root] = append(byRoot[root], contribution{f, target, base})
+		}
+	}
+	for root, contributors := range byRoot {
+		if len(contributors) > 64 {
+			continue
+		}
+		owners := map[string]*ast.Node{}
+		ok := true
+		for _, item := range contributors {
+			if invalid[item.target] {
 				ok = false
 				break
 			}
-			root = origin
+			base := item.base
 			shape := base
 			if ast.IsTypeAliasDeclaration(base) {
 				shape = base.Type()
@@ -50,12 +73,26 @@ func verifiedAugmentations(p *compiler.Program, groups map[*ast.SourceFile][]*as
 			}
 		}
 		if ok {
-			for _, f := range files {
-				verified[f] = true
+			// Preserve declaration identity for indexed accesses. One shape may
+			// contribute to several interfaces, in which case no unique owner exists.
+			for _, base := range owners {
+				if prior, known := origins[base]; known && prior != root {
+					origins[base] = nil
+				} else {
+					origins[base] = root
+				}
+			}
+			for _, item := range contributors {
+				verified[item.file] = true
 			}
 		}
 	}
-	return verified
+	// Unsupported augmentations can also reach the same declaration via
+	// re-exports. Do not use a partial field index to certify a call site.
+	if len(invalid) != 0 {
+		return verified, nil
+	}
+	return verified, origins
 }
 
 func uniqueExport(target *ast.SourceFile, name string) *ast.Node {
