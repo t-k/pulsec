@@ -1,0 +1,4 @@
+Param: maybe, required
+Guard: and, direct
+Binding: bound, missing
+Result: boolean, number

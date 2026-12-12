@@ -18,6 +18,7 @@ type localBlock struct {
 	vars    map[string]*localBinding
 	result  localType
 	loop    bool
+	probe   bool
 	depth   int
 }
 
@@ -26,7 +27,7 @@ func localIdentifier(id *ast.Node) bool {
 }
 
 func (b localBlock) bind(id *ast.Node, v *localBinding) bool {
-	if !localIdentifier(id) || b.vars[id.Text()] != nil || b.program.functions[id.Text()].node != nil {
+	if !localIdentifier(id) || b.probe && id.Text() == "globalThis" || b.vars[id.Text()] != nil || b.program.functions[id.Text()].node != nil {
 		return false
 	}
 	if _, imported := b.program.links.used[id.Text()]; imported {
@@ -50,6 +51,12 @@ func (b localBlock) declaration(n *ast.Node) bool {
 	v := d.Initializer()
 	if v == nil || d.AsVariableDeclaration().ExclamationToken != nil {
 		return false
+	}
+	if b.probe && (flags != ast.NodeFlagsConst || d.Type() != nil) {
+		return false
+	}
+	if b.probe && ast.IsObjectBindingPattern(d.Name()) {
+		return b.runtimeBindings(d.Name(), v)
 	}
 	binding := &localBinding{mutable: flags == ast.NodeFlagsLet}
 	if ast.IsArrayLiteralExpression(v) && len(v.AsArrayLiteralExpression().Elements.Nodes) == 0 {
@@ -82,6 +89,9 @@ func (b localBlock) block(n *ast.Node, outer bool) bool {
 	}
 	var parent map[string]*localBinding
 	for i, stmt := range nodes {
+		if b.probe && !ast.IsVariableStatement(stmt) && !ast.IsReturnStatement(stmt) && !ast.IsIfStatement(stmt) {
+			return false
+		}
 		switch stmt.Kind {
 		case ast.KindVariableStatement:
 			if !outer && parent == nil {

@@ -28,6 +28,8 @@ const (
 	localList
 	localMapper
 	localVisitor
+	localOpaque
+	localRuntime
 )
 
 func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
@@ -188,6 +190,9 @@ func (p localProgram) signature(n *ast.Node) bool {
 func localFlowModule(links classLinks, names standardNames) bool {
 	f, target := links.home, links.program.Options().GetEmitScriptTarget()
 	nodes := f.Statements.Nodes
+	if len(nodes) == 1 && ast.IsFunctionDeclaration(nodes[0]) {
+		return localProbe(links, names, nodes[0])
+	}
 	if len(nodes) == 0 || len(nodes) > 64 || len(f.Imports()) > 1 || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !names.exclude || names.globals == nil || target < core.ScriptTargetES2015 || len(f.Text()) > 1<<16 || !strings.Contains(f.Text(), "=>") || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") {
 		return false
 	}

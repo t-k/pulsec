@@ -6,6 +6,9 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 	if n == nil || depth > 48 {
 		return 0
 	}
+	if b.probe {
+		return b.probeExpr(n, depth)
+	}
 	sub := func(x *ast.Node) localType { return b.expr(x, depth+1) }
 	switch n.Kind {
 	case ast.KindIdentifier:

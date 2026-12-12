@@ -1,0 +1,6 @@
+Param	Guard	Binding	Result
+maybe	and	bound	boolean
+required	direct	bound	boolean
+maybe	direct	bound	boolean
+maybe	and	missing	boolean
+maybe	and	bound	number
