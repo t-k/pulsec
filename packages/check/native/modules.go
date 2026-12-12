@@ -551,7 +551,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				local = byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
 			}
 			if enabled && !local && !augmented[f] {
-				local = errorFamily(classLinks{p, f, augmented, nil}, names)
+				local = genericDelegate(classLinks{p, f, augmented, nil}, names) || errorFamily(classLinks{p, f, augmented, nil}, names)
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {

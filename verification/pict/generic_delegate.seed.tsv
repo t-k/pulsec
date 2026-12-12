@@ -1,0 +1,5 @@
+Element	Argument	Constructor
+generic	same	empty
+number	same	empty
+generic	wrong	empty
+generic	same	required
