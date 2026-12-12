@@ -14,6 +14,7 @@ const (
 	factoryMapValue
 	factoryRecordKey
 	factoryRecordValue
+	factoryConstructor
 )
 
 func (s *factoryScope) builtinType(key string) bool {
@@ -32,6 +33,9 @@ func (s *factoryScope) builtinType(key string) bool {
 
 func (s *factoryScope) aliasOperator(d *ast.Node, seen map[*ast.Node]bool) factoryOperator {
 	ps := d.TypeParameters()
+	if len(ps) == 0 && factoryConstructorType(d) {
+		return factoryConstructor
+	}
 	if len(ps) == 0 || len(ps) > 4 {
 		return factoryInvalid
 	}

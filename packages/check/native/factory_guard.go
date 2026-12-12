@@ -66,7 +66,7 @@ func factoryGuard(l classLinks, names standardNames) bool {
 					return false
 				}
 				i += 2
-			} else if !s.primitive(n) {
+			} else if !s.primitive(n) && !s.instancePredicate(n) {
 				return false
 			}
 		case ast.KindVariableStatement:
