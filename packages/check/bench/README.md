@@ -25,3 +25,7 @@ The table gives median wall times in milliseconds over five rounds on a Linux AR
 | Synthetic errors | 32 | 32 | 300.7 / 32.6 | 174.0 / 181.2 | 33.6 / 34.2 | 34.9 / 33.8 |
 
 The native TypeScript CLIs led cold checks. Pulsec led unchanged restarts on the two real source snapshots. No timings are reported for VS Code because the TypeScript versions produced different diagnostic codes for missing names. These are isolated snapshots, so missing project dependencies can cause errors. Timings do not measure full upstream builds or single-file edits.
+
+### Comparing native test runs
+
+For the plain and adapter test binaries built from the same revision, run both in parallel with `GOMAXPROCS=4` per process. Keep the working directory at `packages/check/native` so the tests can read the PICT fixtures. Compare the sorted test names and outcomes after removing elapsed times. In one Linux arm64 VM comparison on an 18-core host, the pair took 72.98 s with a four-CPU limit and 61.03 s with an eight-CPU limit. All 2,125 test and subtest outcomes matched. The VM runs overlapped, so the timings include host contention. Run the cold CLI benchmark separately with its original CPU limit.

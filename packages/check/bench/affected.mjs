@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 94, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 93, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/dom/jsx-dev-runtime.ts', 'typeof tag', 'typeof missingTag'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'tag = intrinsicElementTags', 'key = intrinsicElementTags'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'ref: props.ref', 'ref: missingProps.ref'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'as JSXNode', 'as MissingNode'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'props, undefined)', 'props, true)'],
+    ['jsx/dom/jsx-dev-runtime.ts', "jsxDEV('', props", 'jsxDEV(42, props'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'type: tag', 'type: missingTag'],
+    ['jsx/dom/jsx-dev-runtime.ts', 'key?: string', 'key: number'],
     ['jsx/jsx-dev-runtime.ts', 'node.key = key', 'node.key = 1'],
     ['jsx/jsx-dev-runtime.ts', 'node = jsxFn(tag, props, [])', 'jsxFn(tag, props, [])'],
     ['jsx/jsx-dev-runtime.ts', 'Array.isArray', 'Array.missing'],
