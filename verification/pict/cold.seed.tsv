@@ -4,3 +4,6 @@ flow	no	plain
 ambient	yes	plain
 alias	no	expect
 unused	no	plain
+documented	yes	plain
+documented	no	ignore
+flow	yes	expect
