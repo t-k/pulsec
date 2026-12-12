@@ -1,0 +1,125 @@
+package main
+
+import (
+	"reflect"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/compiler"
+	"github.com/microsoft/typescript-go/internal/core"
+	"github.com/microsoft/typescript-go/internal/diagnostics"
+	"github.com/microsoft/typescript-go/internal/parser"
+	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/typescript-go/internal/tsoptions"
+	"github.com/microsoft/typescript-go/internal/tspath"
+	"github.com/microsoft/typescript-go/internal/vfs"
+)
+
+// Only accept closed ES modules. An unsupported file invalidates the entire
+// result since it might introduce declarations visible in another file.
+func inferProject(config *tsoptions.ParsedCommandLine, fs vfs.FS) ([]report, bool) {
+	opts := config.CompilerOptions()
+	if len(config.Errors) > 0 || len(config.ProjectReferences()) > 0 || len(config.FileNames()) == 0 {
+		return nil, false
+	}
+	if opts.Types == nil || len(opts.Types) != 0 || opts.NoEmit != core.TSTrue || opts.SkipLibCheck != core.TSTrue {
+		return nil, false
+	}
+	if opts.Module != core.ModuleKindESNext || opts.ModuleResolution != core.ModuleResolutionKindBundler {
+		return nil, false
+	}
+	if opts.Target < core.ScriptTargetES2020 || opts.Target > core.ScriptTargetESNext || opts.Jsx > core.JsxEmitPreserve {
+		return nil, false
+	}
+	// New compiler options must be reviewed before opting them in.
+	allowed := core.CompilerOptions{Types: opts.Types, NoEmit: opts.NoEmit, SkipLibCheck: opts.SkipLibCheck, Module: opts.Module, ModuleResolution: opts.ModuleResolution, Target: opts.Target, Jsx: opts.Jsx, Strict: opts.Strict, ConfigFilePath: opts.ConfigFilePath}
+	if !reflect.DeepEqual(*opts, allowed) {
+		return nil, false
+	}
+	var ds []*ast.Diagnostic
+	seen := make(map[string]bool)
+	for _, name := range config.FileNames() {
+		key := strings.ToLower(name)
+		if !strings.HasSuffix(name, ".ts") || tspath.IsDeclarationFileName(key) || seen[key] {
+			return nil, false
+		}
+		seen[key] = true
+		text, ok := fs.ReadFile(name)
+		if !ok || strings.ContainsAny(text, "@\\/") {
+			return nil, false
+		}
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, config.GetCurrentDirectory(), fs.UseCaseSensitiveFileNames())}, text, core.ScriptKindTS)
+		if len(file.Diagnostics()) > 0 || len(file.Statements.Nodes) == 0 {
+			return nil, false
+		}
+		if !inferModule(file, text, &ds) {
+			return nil, false
+		}
+	}
+	return translate(compiler.SortAndDeduplicateDiagnostics(ds)), true
+}
+
+func inferModule(file *ast.SourceFile, text string, ds *[]*ast.Diagnostic) bool {
+	types := make(map[string]string)
+	for _, stmt := range file.Statements.Nodes {
+		if !ast.IsVariableStatement(stmt) || stmt.Modifiers() == nil || len(stmt.Modifiers().Nodes) != 1 || stmt.Modifiers().Nodes[0].Kind != ast.KindExportKeyword {
+			return false
+		}
+		list := stmt.AsVariableStatement().DeclarationList
+		if list.Flags&ast.NodeFlagsBlockScoped != ast.NodeFlagsConst {
+			return false
+		}
+		decls := list.AsVariableDeclarationList().Declarations
+		if decls.HasTrailingComma() {
+			return false
+		}
+		for _, node := range decls.Nodes {
+			decl := node.AsVariableDeclaration()
+			id := node.Name()
+			if !ast.IsIdentifier(id) || decl.ExclamationToken != nil || decl.Initializer == nil {
+				return false
+			}
+			sym := id.Text()
+			if types[sym] != "" || scanner.StringToToken(sym) != ast.KindUnknown || sym == "arguments" || sym == "eval" {
+				return false
+			}
+			actual := inferScalar(decl.Initializer, types, text)
+			if actual == "" {
+				return false
+			}
+			target := actual
+			if decl.Type != nil {
+				target = inferScalar(decl.Type, types, text)
+				if target == "" {
+					return false
+				}
+			}
+			if target != actual {
+				loc := core.NewTextRange(scanner.GetTokenPosOfNode(id, file, false), id.End())
+				*ds = append(*ds, ast.NewDiagnostic(file, loc, diagnostics.Type_0_is_not_assignable_to_type_1, actual, target))
+			}
+			types[sym] = target
+		}
+	}
+	return true
+}
+
+func inferScalar(node *ast.Node, types map[string]string, text string) string {
+	switch node.Kind {
+	case ast.KindNumberKeyword:
+		return "number"
+	case ast.KindStringKeyword, ast.KindStringLiteral:
+		return "string"
+	case ast.KindBooleanKeyword, ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return "boolean"
+	case ast.KindNumericLiteral:
+		raw := strings.TrimSpace(text[node.Pos():node.End()])
+		if len(raw) > 1 && raw[0] == '0' {
+			return ""
+		}
+		return "number"
+	case ast.KindIdentifier:
+		return types[node.Text()]
+	}
+	return ""
+}
