@@ -320,6 +320,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 				globals.errorOptions = true
 			case bundled.LibPath() + "/lib.es2022.array.d.ts":
 				globals.array2022 = true
+			case bundled.LibPath() + "/lib.es2015.promise.d.ts":
+				globals.promiseConstructor = true
 			case bundled.LibPath() + "/lib.es2015.iterable.d.ts":
 				globals.iterable = true
 			case bundled.LibPath() + "/lib.es2018.asynciterable.d.ts":
@@ -555,7 +557,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = namespaceFactory(classLinks{p, f, augmented, nil}, names) || arrayFactory(classLinks{p, f, augmented, nil}, names) || typeNamespace(classLinks{p, f, augmented, nil}, names) || qualifiedTypes(classLinks{p, f, augmented, nil}, names) || factoryGuard(classLinks{p, f, augmented, nil}, names) || walkModule(classLinks{p, f, augmented, nil}, names) || variantModule(classLinks{p, f, augmented, nil}, names) || callForward(classLinks{p, f, augmented, nil}, names) || middlewareModule(classLinks{p, f, augmented, nil}, names) || localFlowModule(classLinks{p, f, augmented, nil}, names) || guardModule(p, f, augmented, names) || recordModule(p, f, augmented, names) || constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || identityModule(p, f, augmented, names) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
+					local = promiseRaceModule(classLinks{p, f, augmented, nil}, names) || namespaceFactory(classLinks{p, f, augmented, nil}, names) || arrayFactory(classLinks{p, f, augmented, nil}, names) || typeNamespace(classLinks{p, f, augmented, nil}, names) || qualifiedTypes(classLinks{p, f, augmented, nil}, names) || factoryGuard(classLinks{p, f, augmented, nil}, names) || walkModule(classLinks{p, f, augmented, nil}, names) || variantModule(classLinks{p, f, augmented, nil}, names) || callForward(classLinks{p, f, augmented, nil}, names) || middlewareModule(classLinks{p, f, augmented, nil}, names) || localFlowModule(classLinks{p, f, augmented, nil}, names) || guardModule(p, f, augmented, names) || recordModule(p, f, augmented, names) || constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || identityModule(p, f, augmented, names) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
 					local = localFlowModule(classLinks{p, f, augmented, nil}, names) || recordModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names) || contractModule(f, names, p.Options().GetEmitScriptTarget()) || errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}

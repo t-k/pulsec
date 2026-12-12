@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 93, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 92, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/timeout/index.ts', 'new HTTPException(504', 'new HTTPException(204'],
+    ['middleware/timeout/index.ts', "message: 'Gateway Timeout'", 'message: 504'],
+    ['middleware/timeout/index.ts', 'exception(context)', 'exception(1)'],
+    ['middleware/timeout/index.ts', 'Promise.race([next()', 'Promise.race([next(1)'],
+    ['middleware/timeout/index.ts', 'timer: number', 'timer: string'],
+    ['middleware/timeout/index.ts', 'clearTimeout(timer)', 'clearTimeout(false)'],
+    ['middleware/timeout/index.ts', '(_, reject)', '(_, duration)'],
+    ['middleware/timeout/index.ts', 'timer !== undefined', 'timer !== missing'],
     ['jsx/dom/jsx-dev-runtime.ts', 'typeof tag', 'typeof missingTag'],
     ['jsx/dom/jsx-dev-runtime.ts', 'tag = intrinsicElementTags', 'key = intrinsicElementTags'],
     ['jsx/dom/jsx-dev-runtime.ts', 'ref: props.ref', 'ref: missingProps.ref'],
