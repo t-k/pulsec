@@ -27,3 +27,14 @@ test('check and lint share program and persist separate results', (t) => {
   assert.deepEqual(fresh.check([file]), [])
   assert.equal(fresh.stats.programs, 1)
 })
+test('lint preserves original offsets for BOM before shebang', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'shared-bom-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'a.ts')
+  const text = '\ufeff#!/usr/bin/env node\ndebugger;'
+  writeFileSync(file, text)
+  const [d] = createProject().lint([file])
+  assert.equal(d.ruleId, 'no-debugger')
+  assert.equal(d.fix.start, text.indexOf('debugger'))
+  assert.equal(d.column, 1)
+})

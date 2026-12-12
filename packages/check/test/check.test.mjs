@@ -70,7 +70,12 @@ test('text overlays, invalid config and CLI JSON', (t) => {
   assert.equal(cli.status, 1, cli.stderr)
   assert.equal(JSON.parse(cli.stdout)[0].code, 2322)
   write('tsconfig.json', '{"compilerOptions":{"unknownFlag":true}}')
-  assert.equal(checkFiles([], options)[0].code, 5023)
+  assert.deepEqual(
+    checkFiles([], options)
+      .map((d) => d.code)
+      .sort(),
+    [2322, 5023],
+  )
 })
 test('failed lookups, config inheritance and cached diagnostic isolation', (t) => {
   const { dir, write, options, config } = fixture(t)
@@ -112,4 +117,23 @@ test('one-shot and persisted diagnostics agree on BOM positions and invalidated 
   assert.equal(project.stats.programs, 1)
   write('main.ts', 'const bad: number=1')
   assert.deepEqual(project.check(), [])
+})
+test('parses BOM before shebang and preserves config locations alongside type errors', (t) => {
+  const { options, write, config } = fixture(t)
+  write('main.ts', '\ufeff#!/usr/bin/env node\nconst x:number=1')
+  assert.deepEqual(createProject(options).check(), [])
+  write('main.ts', 'const x:number="wrong"')
+  config.compilerOptions.unknownFlag = true
+  write('tsconfig.json', JSON.stringify(config))
+  const errors = checkFiles([], options)
+  assert.deepEqual(errors.map((d) => d.code).sort(), [2322, 5023])
+  assert.equal(errors.find((d) => d.code === 5023).fileName, options.tsconfig)
+})
+test('unsaved files participate in module resolution', (t) => {
+  const { options, write, dir } = fixture(t)
+  write('main.ts', 'import {x} from "./new/module"; const n:number=x')
+  const opts = { ...options, fileName: join(dir, 'new', 'module.ts') }
+  assert.deepEqual(checkText('export const x=1', opts), [])
+  assert.equal(checkText('export const x="x"', opts)[0].code, 2322)
+  assert.equal(checkFiles([], options)[0].code, 2307)
 })

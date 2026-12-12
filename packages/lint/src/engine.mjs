@@ -1,4 +1,4 @@
-import { ts, compiler, compilerHost, parseProject } from '@pulsec/check/runtime'
+import { ts, compiler, compilerHost, parseProject, sourceOffset, stripBom } from '@pulsec/check/runtime'
 import { resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -51,14 +51,16 @@ function programFor(files, options, text) {
   if (options.program) return options.program
   if (!(options.rules ?? recommended).some((r) => r.typed !== false)) return
   const config = parseProject(files, options)
-  if (text === undefined) return ts.createProgram({ ...config, host: compilerHost(config.options) })
+  if (text === undefined) return ts.createProgram({ ...config, host: stripBom(compilerHost(config.options)) })
   const host = compilerHost(config.options)
   const read = host.readFile
   host.readFile = (path) => (resolve(path) === files[0] ? text : read(path))
-  return ts.createProgram({ ...config, host })
+  return ts.createProgram({ ...config, host: stripBom(host) })
 }
 
 function runner(program, rules = recommended, readFile = (path) => readFileSync(path, 'utf8')) {
+  const errors = program?.getConfigFileParsingDiagnostics() ?? []
+  if (errors.length) throw new Error(errors.map(flatten).join('\n'))
   compiler()
   const patterns = rules.filter((r) => r.match).map(defineRule)
   const byKind = new Map()
@@ -74,13 +76,25 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
   const checker = program?.getTypeChecker()
   const query = checker && typeQueries(checker)
   return (fileName, text) => {
-    const source =
-      program?.getSourceFile(fileName) ??
-      ts.createSourceFile(fileName, text ?? readFile(fileName), ts.ScriptTarget.Latest, true)
-    if (program && program.getSourceFile(fileName) !== source)
-      throw new Error('Missing file in program: ' + fileName)
-    if (text !== undefined && source.text !== text) throw new Error('Program text mismatch: ' + fileName)
+    const raw = program ? text : (text ?? readFile(fileName))
+    const source = program
+      ? program.getSourceFile(fileName)
+      : ts.createSourceFile(fileName, raw.replace(/^\uFEFF/, ''), ts.ScriptTarget.Latest, true)
+    if (!source) throw new Error('Missing file in program: ' + fileName)
+    const offset = raw !== undefined ? Number(raw.charCodeAt(0) === 0xfeff) : sourceOffset(source)
+    if (text !== undefined && source.text !== text.slice(offset))
+      throw new Error('Program text mismatch: ' + fileName)
     const diagnostics = []
+    function finish() {
+      if (offset)
+        for (const d of diagnostics) {
+          d.start++
+          d.end++
+          if (d.line === 1) d.column++
+          if (d.fix) d.fix = { ...d.fix, start: d.fix.start + 1, end: d.fix.end + 1 }
+        }
+      return diagnostics.sort((a, b) => a.start - b.start || a.end - b.end)
+    }
     function report(ruleId, { node, message, fix }) {
       const start = node.getStart(source),
         end = node.end
@@ -108,7 +122,7 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
         column: character + 1,
       })
     }
-    if (diagnostics.length) return diagnostics
+    if (diagnostics.length) return finish()
     const visitors = new Map()
     for (const rule of rules) {
       if (rule.match) continue
@@ -149,7 +163,7 @@ function runner(program, rules = recommended, readFile = (path) => readFileSync(
         report(rule.name, { node, message: rule.message, fix: rule.fix?.(node) })
       }
     }
-    return diagnostics.sort((a, b) => a.start - b.start || a.end - b.end)
+    return finish()
   }
 }
 export function lintText(text, options = {}) {

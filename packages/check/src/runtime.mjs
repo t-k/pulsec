@@ -1,4 +1,4 @@
-import { ts, compiler, compilerHost } from './compiler.mjs'
+import { ts, compiler, compilerHost, stripBom, sourceOffset } from './compiler.mjs'
 import { dirname, resolve, join } from 'node:path'
 import { hash, randomUUID } from 'node:crypto'
 import {
@@ -12,7 +12,7 @@ import {
   rmSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
-export { ts, compiler, compilerHost }
+export { ts, compiler, compilerHost, stripBom, sourceOffset }
 const require = createRequire(import.meta.url)
 const digest = (data) => hash('sha256', data, 'hex')
 const keyOf = (value) => digest(JSON.stringify(value))
@@ -79,6 +79,17 @@ function observe(overlay) {
   const probes = [],
     memo = new Map()
   function get(kind, path) {
+    if (overlay) {
+      const full = resolve(path)
+      if (kind === 'fileExists' && overlay.has(full)) return true
+      if (kind === 'directoryExists') {
+        for (const file of overlay.keys()) {
+          for (let parent = dirname(file); parent !== dirname(parent); parent = dirname(parent)) {
+            if (parent === full) return true
+          }
+        }
+      }
+    }
     const key = kind + '\0' + path
     if (!memo.has(key)) {
       const value = query(kind, path)
@@ -137,19 +148,23 @@ export function parseProject(files, options = {}, system = compiler().sys) {
     }
   let path = resolve(options.tsconfig)
   if (system.directoryExists(path)) path = join(path, 'tsconfig.json')
-  const raw = ts.readConfigFile(path, system.readFile)
-  const parsed = raw.error
-    ? { errors: [raw.error], options: {}, fileNames: [] }
-    : ts.parseJsonConfigFileContent(raw.config, system, dirname(path), { noEmit: true }, path)
+  const parsed = ts.getParsedCommandLineOfConfigFile(
+    path,
+    { noEmit: true },
+    {
+      ...system,
+      onUnRecoverableConfigFileDiagnostic(d) {
+        throw Object.assign(new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')), {
+          diagnostics: [d],
+        })
+      },
+    },
+  )
   const errors = parsed.errors.filter((d) => !(rootNames.length && d.code === 18003))
-  if (errors.length)
-    throw Object.assign(
-      new Error(errors.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('\n')),
-      { diagnostics: errors },
-    )
   return {
     rootNames: [...new Set([...parsed.fileNames, ...rootNames])],
     options: parsed.options,
+    configFileParsingDiagnostics: errors,
     projectReferences: parsed.projectReferences,
   }
 }
@@ -183,7 +198,7 @@ export function createSession(options = {}) {
     if (overlay) cacheable = false
     const files = [...new Set(input.map((f) => resolve(f)))]
     const base = keyOf([
-      'check-1',
+      'check-2',
       version,
       compilerPath,
       process.platform,
@@ -216,15 +231,22 @@ export function createSession(options = {}) {
     if (!current || !state.program) {
       const { track, probes } = observe(overlay)
       const config = parseProject(files, options, track({ ...compiler().sys }))
-      const host = track(compilerHost(config.options))
+      const host = stripBom(track(compilerHost(config.options)))
+      const configKey = keyOf([config.rootNames, config.options, config.projectReferences])
       const sources = new Map(),
-        prior = state?.base === base && state.config === keyOf(config) ? state.sources : null
+        prior = state?.base === base && state.config === configKey ? state.sources : null
       const parse = host.getSourceFile
       host.getSourceFile = (path, version, error, force) => {
         const before = prior?.get(path)
         const format = JSON.stringify(version)
         let source
-        if (before && !force && before.format === format && host.readFile(path) === before.source.text) {
+        if (
+          before &&
+          !force &&
+          before.format === format &&
+          host.readFile(path) === before.source.text &&
+          Number(host.hasBom(path)) === sourceOffset(before.source)
+        ) {
           source = before.source
           stats.reusedFiles++
         } else source = parse(path, version, error, force)
@@ -233,7 +255,7 @@ export function createSession(options = {}) {
       }
       const program = ts.createProgram({ ...config, host })
       stats.programs++
-      state = { base, config: keyOf(config), sources, program, probes, memory: new Map() }
+      state = { base, config: configKey, sources, program, probes, memory: new Map() }
     }
     const results = evaluate(state.program)
     if (overlay) state = undefined
@@ -260,14 +282,12 @@ function diagnostic(d) {
   }
   if (d.file && d.start != null) {
     const pos = d.file.getLineAndCharacterOfPosition(d.start)
-    // Shared lint programs retain the UTF-8 BOM for edit offsets. Match tsc's stripped view here.
-    const bom = Number(d.start > 0 && d.file.text.charCodeAt(0) === 0xfeff)
     Object.assign(info, {
       fileName: resolve(d.file.fileName),
-      start: d.start - bom,
+      start: d.start,
       length: d.length,
       line: pos.line + 1,
-      column: pos.character + 1 - (pos.line === 0 ? bom : 0),
+      column: pos.character + 1,
     })
   }
   if (d.relatedInformation) info.related = d.relatedInformation.map(diagnostic)
