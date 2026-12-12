@@ -413,6 +413,10 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 		}
 	}
+	var ambient ambientIndex
+	if optimized {
+		ambient = ambientScope(p, files)
+	}
 	checked := shapeModules{}
 	var remaining []*ast.SourceFile
 	for _, f := range files {
@@ -424,6 +428,11 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			continue
 		}
 		if optimized && f.IsDeclarationFile && len(f.Statements.Nodes) == 0 && len(f.CommentDirectives) == 0 && len(f.DiagnosticDirectives()) == 0 && len(f.BindDiagnostics()) == 0 {
+			stats.Independent++
+			continue
+		}
+		if ambient.verify(f) {
+			stats.Ambient++
 			stats.Independent++
 			continue
 		}
