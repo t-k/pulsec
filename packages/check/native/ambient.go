@@ -100,7 +100,13 @@ func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
 	case ast.KindFunctionDeclaration:
 		return n.Body() == nil && sig.valid(n)
 	case ast.KindTypeAliasDeclaration:
-		return sig.bind(n.TypeParameters()) && sig.valid(n.Type())
+		if !sig.bind(n.TypeParameters()) {
+			return false
+		}
+		if n.Type().Kind == ast.KindIntrinsicKeyword {
+			return intrinsicAlias(n)
+		}
+		return sig.valid(n.Type())
 	}
 	if !ast.IsInterfaceDeclaration(n) {
 		return false
@@ -170,7 +176,7 @@ func (s ambientSignature) reference(n *ast.Node) bool {
 			}
 			param := params[i].AsTypeParameterDeclaration()
 			optional = optional || param.DefaultType != nil
-			if c := param.Constraint; c != nil && i < len(args) && !s.satisfies(args[i], c) {
+			if c := param.Constraint; c != nil && i < len(args) && !s.satisfies(args[i], c) && !s.literalKey(args[i], c, params, args) {
 				return false
 			}
 		}
@@ -223,6 +229,9 @@ func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
 		return arg.Kind == bound.Kind
 	case ast.KindTypeReference:
 		key := simpleTypeName(bound)
+		if key != "" && arg.Kind == ast.KindAnyKeyword {
+			return s.index.containsValue(key, "")
+		}
 		value := simpleTypeName(arg)
 		if key == "" || value == "" {
 			return false
@@ -292,7 +301,7 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 		}
 		op := bound.AsTypeOperatorNode()
 		return op.Operator == ast.KindKeyOfKeyword && simpleTypeName(op.Type) == key
-	case ast.KindFunctionDeclaration, ast.KindCallSignature, ast.KindConstructSignature, ast.KindMethodSignature, ast.KindFunctionType, ast.KindIndexSignature:
+	case ast.KindConstructorType, ast.KindFunctionDeclaration, ast.KindCallSignature, ast.KindConstructSignature, ast.KindMethodSignature, ast.KindFunctionType, ast.KindIndexSignature:
 		if n.Kind == ast.KindMethodSignature && !s.index.propertyKey(n.Name()) {
 			return false
 		}
@@ -303,6 +312,9 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 			if !s.valid(p.Type()) {
 				return false
 			}
+		}
+		if n.Type() != nil && n.Type().Kind == ast.KindTypePredicate {
+			return s.predicate(n)
 		}
 		return s.valid(n.Type())
 	}
@@ -330,7 +342,7 @@ func (idx ambientIndex) containsValue(alias, value string) bool {
 			continue
 		}
 		for _, field := range decl.Members() {
-			if ast.IsPropertySignatureDeclaration(field) && ast.IsIdentifier(field.Name()) && simpleTypeName(field.Type()) == value {
+			if ast.IsPropertySignatureDeclaration(field) && ast.IsIdentifier(field.Name()) && (value != "" && simpleTypeName(field.Type()) == value || value == "" && field.Type() != nil && field.Type().Kind == ast.KindObjectKeyword) {
 				return true
 			}
 		}

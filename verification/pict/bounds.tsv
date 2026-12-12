@@ -1,0 +1,11 @@
+Object	Property	Argument
+interface	present	literal
+interface	absent	literal
+missing	present	never
+generic	present	literal
+missing	absent	literal
+interface	absent	string
+generic	present	string
+interface	absent	never
+missing	absent	string
+generic	absent	never
