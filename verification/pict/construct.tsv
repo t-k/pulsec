@@ -1,0 +1,11 @@
+Import	Init	Member
+barrel	direct	valid
+barrel	nested	valid
+barrel	coalesce	valid
+direct	direct	result
+barrel	nested	private
+direct	direct	private
+direct	nested	result
+barrel	coalesce	result
+direct	coalesce	private
+direct	coalesce	valid

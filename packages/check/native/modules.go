@@ -502,7 +502,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
+					local = constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
 					local = errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
