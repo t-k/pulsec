@@ -53,11 +53,17 @@ test('define preserves statement boundaries when grouping introduces a leading p
   for (const value of ['(1)+(2)', '"a"+"b"', '1 + 2']) {
     const code = minifyCode('const n = 1\nFLAG\nreturn n', { define: { FLAG: value } });
     assert.equal(new Function(code)(), 1, code);
-    const guarded = minifyCode('let n = 0; if (false)\nFLAG; return n', {
-      define: { FLAG: '(n = 1)+(2)' }, identifiers: false, syntax: false,
-    });
-    assert.equal(new Function(guarded)(), 0, guarded);
   }
+  const guarded = minifyCode('let n = 0; if (false)\nFLAG; return n', {
+    define: { FLAG: '(n = 1)+(2)' }, identifiers: false, syntax: false,
+  });
+  assert.equal(new Function(guarded)(), 0, guarded);
+  const template = minifyCode('return `value=${\nFLAG}`;', { define: { FLAG: '(1)+(2)' } });
+  assert.equal(new Function(template)(), 'value=3', template);
+});
+
+test('define checks the entire value before omitting parentheses', () => {
+  assert.equal(minifyCode('f(FLAG);', { define: { FLAG: '42 ' } }), 'f((42 ));');
 });
 
 test('define keeps single string tokens, numbers and names compact', () => {
