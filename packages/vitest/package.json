@@ -53,7 +53,7 @@
   },
   "dependencies": {
     "@pulsec/vite": "^0.3.0",
-    "pulsec": "^0.5.0"
+    "pulsec": "^0.5.1"
   },
   "peerDependencies": {
     "vitest": ">=2.0.0"

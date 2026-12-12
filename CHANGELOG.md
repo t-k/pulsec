@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+### Fixed
+
+- The release workflow verifies registry signatures without looking up the unpublished local workspace root. Version 0.5.0 was tagged on GitHub but did not reach npm. Use 0.5.1 for the features and companion packages listed below.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
@@ -16,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Upgrade the companion packages together with pulsec 0.5.0. This release includes @pulsec/analyzer 0.3.0, @pulsec/bundler 0.2.0, @pulsec/dts 0.2.0, @pulsec/minifier 0.1.4, @pulsec/node 0.1.3, @pulsec/vite 0.3.0 and @pulsec/vitest 0.3.0.
+- Upgrade the companion packages together with pulsec 0.5.1. This release includes @pulsec/analyzer 0.3.0, @pulsec/bundler 0.2.0, @pulsec/dts 0.2.0, @pulsec/minifier 0.1.4, @pulsec/node 0.1.3, @pulsec/vite 0.3.0 and @pulsec/vitest 0.3.0.
 - Unsupported internal import queries in declaration bundles now produce diagnostics instead of silently emitting a broken relative reference.
 
 - The translation validator accepts boolean literal annotations and horizontal tabs. Strip mode preserves the tab positions used by Node.js.

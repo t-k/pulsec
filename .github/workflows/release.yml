@@ -47,7 +47,18 @@ jobs:
           fi
       - run: npm ci
       - name: Verify registry signatures and provenance of installed dependencies
-        run: npm audit signatures
+        run: |
+          # npm treats semver references to the unpublished root as registry
+          # dependencies. Describe the installed link only in the audit copy.
+          test "$(realpath node_modules/pulsec)" = "$PWD"
+          audit_dir=$(mktemp -d)
+          trap 'rm -rf "$audit_dir"' EXIT
+          cp -a package.json packages node_modules "$audit_dir/"
+          cd "$audit_dir"
+          test "$(realpath node_modules/pulsec)" = "$PWD"
+          rm -f node_modules/.package-lock.json
+          npm pkg set 'dependencies.pulsec=file:../..' --workspaces
+          npm audit signatures
       - name: Generate the build dependency inventory
         run: npm sbom --package-lock-only --sbom-format=cyclonedx > pulsec.cdx.json
       - uses: actions/upload-artifact@v7.0.2
