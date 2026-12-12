@@ -1,0 +1,4 @@
+Feature	Outcome	Form
+object	valid	direct
+conditional	invalid	reference
+guard	valid	reference

@@ -1,0 +1,3 @@
+Feature: object, array, function, union, intersection, guard, generic, conditional
+Outcome: valid, invalid
+Form: direct, reference
