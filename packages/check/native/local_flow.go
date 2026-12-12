@@ -190,6 +190,9 @@ func (p localProgram) signature(n *ast.Node) bool {
 func localFlowModule(links classLinks, names standardNames) bool {
 	f, target := links.home, links.program.Options().GetEmitScriptTarget()
 	nodes := f.Statements.Nodes
+	if len(nodes) == 1 && len(f.CommentDirectives) == 1 && ast.IsVariableStatement(nodes[0]) {
+		return lazyProbe(links, names, nodes[0])
+	}
 	if len(nodes) == 1 && ast.IsFunctionDeclaration(nodes[0]) {
 		return localProbe(links, names, nodes[0])
 	}

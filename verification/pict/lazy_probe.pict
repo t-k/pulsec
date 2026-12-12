@@ -1,0 +1,3 @@
+Global: missing, present
+Result: boolean, string
+Binding: let, const

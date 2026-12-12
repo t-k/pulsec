@@ -1,0 +1,5 @@
+Global	Result	Binding
+missing	boolean	let
+present	boolean	let
+missing	string	let
+missing	boolean	const
