@@ -25,6 +25,10 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 	}
 	s.depth++
 	switch n.Kind {
+	case ast.KindIntersectionType:
+		if s.closed {
+			return !n.ForEachChild(func(part *ast.Node) bool { return !s.pattern(part, false, inferred) })
+		}
 	case ast.KindFunctionType:
 		if s.closed {
 			return s.signature(n, inferred)
@@ -61,6 +65,12 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 				}
 				seen = true
 				el = el.Type()
+				if s.closed && el.Kind == ast.KindParenthesizedType && arrayBound(el.Type()) && el.Type().Kind == ast.KindTypeOperator {
+					if !s.pattern(el, false, inferred) {
+						return false
+					}
+					continue
+				}
 				if el.Kind != ast.KindInferType && el.Kind != ast.KindAnyKeyword && el.Kind != ast.KindArrayType {
 					return false
 				}
@@ -74,11 +84,14 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 		return true
 	case ast.KindTypeReference:
 		id := n.AsTypeReferenceNode().TypeName
-		if s.closed && hasName(id, "Record") && s.names.utilities && s.names.globals.unmodified("Record") && s.decls["Record"] == nil && s.vars["Record"].facts == 0 {
+		if s.closed && hasName(id, "Record") && s.names.utilities && s.names.globals.unmodified("Record") && s.decls["Record"] == nil && s.namespaces["Record"] == nil && s.vars["Record"].facts == 0 {
 			a := n.TypeArguments()
 			return len(a) == 2 && (a[0].Kind == ast.KindInferType || a[0].Kind == ast.KindAnyKeyword) && s.pattern(a[0], false, inferred) && s.pattern(a[1], false, inferred)
 		}
 		if ast.IsIdentifier(id) {
+			if d := s.decls[id.Text()]; d != nil && s.vars[id.Text()].facts == 0 && (ast.IsInterfaceDeclaration(d) || s.closed && ast.IsTypeAliasDeclaration(d) && d.Type().Kind == ast.KindTypeLiteral) && len(n.TypeArguments()) > 0 {
+				return s.inferConstructor(d, n, inferred)
+			}
 			if d := s.decls[id.Text()]; d != nil && ast.IsInterfaceDeclaration(d) && len(n.TypeArguments()) == len(d.TypeParameters()) {
 				if s.closed {
 					s.edges[s.current] = append(s.edges[s.current], d)
@@ -91,7 +104,7 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 				return true
 			}
 		}
-		if arity := s.builtin(n); arity > 0 && id.Text() != "Omit" && id.Text() != "Pick" {
+		if arity := s.builtin(n); arity > 0 && id.Text() != "Record" && id.Text() != "Omit" && id.Text() != "Pick" {
 			if len(n.TypeArguments()) != arity {
 				return false
 			}
@@ -230,8 +243,12 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		}
 	case ast.KindIndexedAccessType:
 		a := n.AsIndexedAccessTypeNode()
-		if s.typ(a.ObjectType) == 0 || s.typ(a.IndexType) == 0 {
+		objFacts := s.typ(a.ObjectType)
+		if objFacts == 0 || s.typ(a.IndexType) == 0 {
 			return 0
+		}
+		if s.dispatch(a.ObjectType, a.IndexType) || s.closed && s.tupleSlot(a.ObjectType, a.IndexType) {
+			return factValid
 		}
 		if a.ObjectType.Kind == ast.KindMappedType {
 			bound := a.ObjectType.AsMappedTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint
@@ -241,7 +258,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		}
 		if s.closed && a.IndexType.Kind == ast.KindLiteralType && ast.IsStringLiteral(a.IndexType.AsLiteralTypeNode().Literal) {
 			key := a.IndexType.AsLiteralTypeNode().Literal.Text()
-			if key == "length" && s.vars[simpleTypeName(a.ObjectType)].facts&factArray != 0 {
+			if key == "length" && objFacts&factArray != 0 {
 				return factValid | factNumber
 			}
 			if s.readable(a.ObjectType, key) {
@@ -254,6 +271,9 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 			return 0
 		}
 		key := s.vars[simpleTypeName(a.IndexType)]
+		if s.closed && v.record != nil && ast.IsTypeAliasDeclaration(v.record) && s.namespaceKey(a.IndexType) {
+			return factValid
+		}
 		if key.indexes(obj) || keysFor(a.IndexType, obj) || v.facts&factArray != 0 && (key.facts&factNumber != 0 || a.IndexType.Kind == ast.KindNumberKeyword) {
 			return factValid
 		}

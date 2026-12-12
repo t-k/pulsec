@@ -197,3 +197,24 @@ example : ¬ (∀ y : Bool, distribute (fun _ => True) (fun _ => True) (· = tru
   simp [distribute] at bad
 
 end Symbolic
+
+namespace Symbolic
+
+/-- A nonempty chain of alias references that must resolve before a branch can be deferred. -/
+inductive EagerPath {α : Type} (edge : α → α → Prop) : α → α → Prop where
+  | single {a b} : edge a b → EagerPath edge a b
+  | step {a b c} : edge a b → EagerPath edge b c → EagerPath edge a c
+
+/-- Given a descending rank on eager references, any recursive cycle must cross a deferred edge. -/
+theorem no_eager_cycle {α : Type} (edge : α → α → Prop) (rank : α → Nat)
+    (decreases : ∀ a b, edge a b → rank b < rank a) (root : α) :
+    ¬ EagerPath edge root root := by
+  have descend : ∀ {a b}, EagerPath edge a b → rank b < rank a := by
+    intro a b path
+    induction path with
+    | single h => exact decreases _ _ h
+    | step h _ ih => exact Nat.lt_trans ih (decreases _ _ h)
+  intro loop
+  exact Nat.lt_irrefl _ (descend loop)
+
+end Symbolic

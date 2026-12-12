@@ -48,6 +48,10 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 			if need == 0 && t.Constraint != nil {
 				c := t.Constraint
 				switch {
+				case c.Kind == ast.KindStringKeyword:
+					need = factValid | factKey
+				case s.tupleRecord(c) != nil:
+					s.edges[n] = append(s.edges[n], s.decls[simpleTypeName(c)])
 				case isKeyOf(c) && s.keySet(c):
 					keys = []*ast.Node{c}
 				case c.Kind == ast.KindLiteralType && c.AsLiteralTypeNode().Literal.Kind == ast.KindTrueKeyword:
@@ -56,11 +60,15 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 				default:
 					return false
 				}
-				need = factValid
+				if need == 0 {
+					need = factValid
+				}
 			}
 			if def := t.DefaultType; def != nil {
 				optional = true
-				if t.Constraint == nil {
+				if t.Constraint == nil && (def.Kind == ast.KindNeverKeyword || def.Kind == ast.KindLiteralType && ast.IsStringLiteral(def.AsLiteralTypeNode().Literal)) {
+					// Closed defaults need no further resolution.
+				} else if t.Constraint == nil {
 					if def.Kind != ast.KindTypeReference || s.decls[simpleTypeName(def)] == nil || s.decls[simpleTypeName(def)].Pos() >= n.Pos() || s.typ(def) == 0 {
 						return false
 					}

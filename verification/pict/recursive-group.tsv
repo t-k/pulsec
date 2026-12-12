@@ -1,0 +1,6 @@
+Cycle	Key	Index
+delayed	namespace	valid
+delayed	mapped	valid
+eager	namespace	valid
+delayed	namespace	invalid
+eager	mapped	invalid

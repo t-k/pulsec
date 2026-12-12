@@ -25,20 +25,22 @@ const (
 )
 
 type typeVariable struct {
-	record *ast.Node
-	facts  typeFact
-	keys   []*ast.Node
+	literals []string
+	record   *ast.Node
+	facts    typeFact
+	keys     []*ast.Node
 }
 type symbolicScope struct {
-	results map[*ast.Node]typeFact
-	names   standardNames
-	decls   map[string]*ast.Node
-	vars    map[string]typeVariable
-	current *ast.Node
-	delayed bool
-	closed  bool
-	edges   map[*ast.Node][]*ast.Node
-	depth   int
+	results    map[*ast.Node]typeFact
+	names      standardNames
+	decls      map[string]*ast.Node
+	vars       map[string]typeVariable
+	current    *ast.Node
+	delayed    bool
+	namespaces map[string]*ast.SourceFile
+	closed     bool
+	edges      map[*ast.Node][]*ast.Node
+	depth      int
 }
 
 func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
@@ -54,15 +56,18 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 	seen := map[*ast.Node]bool{}
 	exported := false
 	var local []*ast.Node
-	for _, n := range nodes {
+	for i, n := range nodes {
 		if ast.IsTypeAliasDeclaration(n) {
+			if len(local) == 0 && len(nodes)-i > 1 {
+				s.closed = true
+			}
 			if n.Modifiers() != nil {
 				if !onlyModifier(n, ast.KindExportKeyword) {
 					return false
 				}
 				exported = true
 			}
-			if !s.add(n.Name(), n) || len(n.TypeParameters()) == 0 {
+			if !s.closed && (!s.add(n.Name(), n) || len(n.TypeParameters()) == 0) {
 				return false
 			}
 			local = append(local, n)
@@ -76,12 +81,23 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 			return false
 		}
 		c := imp.ImportClause.AsImportClause()
-		if c.NamedBindings == nil || !ast.IsNamedImports(c.NamedBindings) || c.PhaseModifier != ast.KindUnknown && c.PhaseModifier != ast.KindTypeKeyword {
+		if c.NamedBindings == nil || !ast.IsNamedImports(c.NamedBindings) && !ast.IsNamespaceImport(c.NamedBindings) || c.PhaseModifier != ast.KindUnknown && c.PhaseModifier != ast.KindTypeKeyword {
 			return false
 		}
 		target := localTarget(p, f, imp.ModuleSpecifier, augmented)
 		if target == nil {
 			return false
+		}
+		if ast.IsNamespaceImport(c.NamedBindings) {
+			if c.PhaseModifier != ast.KindTypeKeyword || !ast.IsIdentifier(c.NamedBindings.Name()) || !validBinding(c.NamedBindings.Name().Text()) || s.decls[c.NamedBindings.Name().Text()] != nil || s.namespaces[c.NamedBindings.Name().Text()] != nil {
+				return false
+			}
+			if s.namespaces == nil {
+				s.namespaces = map[string]*ast.SourceFile{}
+			}
+			s.namespaces[c.NamedBindings.Name().Text()] = target
+			s.closed = true
+			continue
 		}
 		items := c.NamedBindings.AsNamedImports().Elements.Nodes
 		if len(items) == 0 {
@@ -99,6 +115,9 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 	}
 	if !exported {
 		return false
+	}
+	if s.closed {
+		return s.closedDeclarations(local)
 	}
 	for _, n := range local {
 		s.current = n
@@ -127,7 +146,7 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 }
 
 func (s symbolicScope) add(name, decl *ast.Node) bool {
-	if !ast.IsIdentifier(name) || !validBinding(name.Text()) || strings.HasPrefix(name.Text(), "__") || s.decls[name.Text()] != nil {
+	if !ast.IsIdentifier(name) || !validBinding(name.Text()) || strings.HasPrefix(name.Text(), "__") || s.decls[name.Text()] != nil || s.namespaces[name.Text()] != nil {
 		return false
 	}
 	s.decls[name.Text()] = decl
@@ -135,7 +154,7 @@ func (s symbolicScope) add(name, decl *ast.Node) bool {
 }
 
 func (s symbolicScope) bind(n *ast.Node, fact typeFact) bool {
-	if fact == 0 || !validBinding(n.Text()) || s.decls[n.Text()] != nil {
+	if fact == 0 || !validBinding(n.Text()) || s.decls[n.Text()] != nil || s.namespaces[n.Text()] != nil {
 		return false
 	}
 	if _, exists := s.vars[n.Text()]; exists {
@@ -183,7 +202,7 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 	maps.Copy(yes.vars, inferred)
 	// A conditional alias defers its branch references. Its test and
 	// extends clause must resolve before the alias can be used recursively.
-	s.delayed = s.delayed || !s.closed || s.deferredTest(c.CheckType)
+	s.delayed = s.delayed || !s.closed || s.deferredTest(c.CheckType) || s.deferredTuple(c)
 	yes.delayed = s.delayed
 	return yes.typ(c.TrueType) & s.typ(c.FalseType)
 }

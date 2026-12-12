@@ -34,7 +34,7 @@ func boundFact(n *ast.Node) typeFact {
 
 func (s symbolicScope) builtin(n *ast.Node) int {
 	id := n.AsTypeReferenceNode().TypeName
-	if !ast.IsIdentifier(id) || s.decls[id.Text()] != nil {
+	if !ast.IsIdentifier(id) || s.decls[id.Text()] != nil || s.namespaces[id.Text()] != nil {
 		return 0
 	}
 	if _, ok := s.vars[id.Text()]; ok {
@@ -42,7 +42,7 @@ func (s symbolicScope) builtin(n *ast.Node) int {
 	}
 	if s.closed && s.names.utilities && s.names.globals.unmodified(id.Text()) {
 		switch id.Text() {
-		case "Pick":
+		case "Record", "Pick":
 			return 2
 		case "ReadonlyArray":
 			return 1
@@ -75,6 +75,9 @@ func (s symbolicScope) builtin(n *ast.Node) int {
 func (s symbolicScope) reference(n *ast.Node) typeFact {
 	id := n.AsTypeReferenceNode().TypeName
 	if !ast.IsIdentifier(id) {
+		if s.namespaceKey(n) {
+			return factValid | factKey
+		}
 		return 0
 	}
 	name := id.Text()
@@ -95,6 +98,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		return 0
 	} else if arity > 0 {
 		if len(args) != arity {
+			return 0
+		}
+		if name == "Record" && args[0].Kind != ast.KindStringKeyword {
 			return 0
 		}
 		if name == "Pick" && !s.vars[simpleTypeName(args[1])].indexes(simpleTypeName(args[0])) {
@@ -121,10 +127,11 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 	}
 	// Record only resolved references: an infer binding in a true branch
 	// may have the same spelling as an unrelated module declaration.
-	if s.closed && d != s.current {
+	dependent := len(d.TypeParameters()) > 0 && s.dependent(n)
+	if s.closed && d != s.current && !(s.delayed && len(s.current.TypeParameters()) > 0 && dependent) {
 		s.edges[s.current] = append(s.edges[s.current], d)
 	}
-	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !s.dependent(n) {
+	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !dependent && !(s.closed && d.Parent == s.current.Parent && d != s.current && plainAlias(d)) {
 		return 0
 	}
 	params := d.TypeParameters()
@@ -143,6 +150,12 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		f := s.typ(arg)
 		if f == 0 {
 			return 0
+		}
+		if s.closed && t.Constraint != nil && t.Constraint.Kind == ast.KindStringKeyword && arg.Kind == ast.KindStringKeyword {
+			continue
+		}
+		if s.closed && d.Parent == s.current.Parent && s.extractedRecord(t.Constraint, arg) {
+			continue
 		}
 		if isKeyOf(t.Constraint) {
 			key := simpleTypeName(t.Constraint.AsTypeOperatorNode().Type)
