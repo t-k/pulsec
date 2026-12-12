@@ -142,7 +142,7 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 			return 0
 		}
 		if sig.param == localObject {
-			if !b.objectArgument(args[0], sig.fields, depth+1) {
+			if !objectFits(args[0], sig.fields, depth+1, b.expr) {
 				return 0
 			}
 		} else if !sub(args[0]).fits(sig.param) {
@@ -255,7 +255,7 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 	return 0
 }
 
-func (b localBlock) objectArgument(n *ast.Node, fields localFields, depth int) bool {
+func objectFits(n *ast.Node, fields localFields, depth int, expr func(*ast.Node, int) localType) bool {
 	if !ast.IsObjectLiteralExpression(n) {
 		return false
 	}
@@ -282,7 +282,7 @@ func (b localBlock) objectArgument(n *ast.Node, fields localFields, depth int) b
 			return false
 		}
 		k := m.Name().Text()
-		if seen[k] || !b.expr(value, depth+1).fits(fields[k]) {
+		if seen[k] || !expr(value, depth+1).fits(fields[k]) {
 			return false
 		}
 		seen[k] = true

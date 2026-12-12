@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 110, 'ts-pattern': 3, jose: 35 }
+const semanticBudget = { hono: 109, 'ts-pattern': 3, jose: 35 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,10 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/basic-auth.ts', 'if (!userPass)', 'if (userPass)'],
+    ['utils/basic-auth.ts', 'decodeBase64(match[1])', 'decodeBase64(123)'],
+    ['utils/basic-auth.ts', 'username: userPass[1]', 'username: userPass[false]'],
+    ['utils/basic-auth.ts', 'password: userPass[2]', 'other: userPass[2]'],
     ['utils/encode.ts', 'binary.charCodeAt(j)', 'binary.charCodeAt(binary)'],
     ['utils/encode.ts', 'fromCharCode(bytes[i])', 'fromCharCode(bytes)'],
     ['utils/encode.ts', 'new ArrayBuffer(binary.length)', 'new ArrayBuffer(binary)'],

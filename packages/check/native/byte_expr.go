@@ -9,7 +9,14 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 	sub := func(e *ast.Node) localType { return b.expr(e, depth+1) }
 	switch n.Kind {
 	case ast.KindIdentifier:
-		if v := b.vars[n.Text()]; v != nil {
+		if n.Text() == "undefined" && b.fields != nil {
+			return localUndefined
+		}
+		v := b.vars[n.Text()]
+		if v == nil {
+			v = b.scope.values[n.Text()]
+		}
+		if v != nil {
 			v.used = true
 			return v.kind
 		}
@@ -18,16 +25,28 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 	case ast.KindNumericLiteral:
 		return localNumber
 	case ast.KindPropertyAccessExpression:
+		if n.AsPropertyAccessExpression().QuestionDotToken == nil && hasName(n.Name(), "headers") && sub(n.Expression()) == byteRequest {
+			return byteHeaders
+		}
 		if n.AsPropertyAccessExpression().QuestionDotToken == nil && hasName(n.Name(), "length") && sub(n.Expression()).fits(localString|byteViews) {
 			return localNumber
 		}
 	case ast.KindElementAccessExpression:
 		e := n.AsElementAccessExpression()
-		if e.QuestionDotToken == nil && sub(e.Expression).fits(byteViews) && sub(e.ArgumentExpression) == localNumber {
-			return localNumber
+		if e.QuestionDotToken == nil && sub(e.ArgumentExpression) == localNumber {
+			t := sub(e.Expression)
+			if t.fits(byteViews) {
+				return localNumber
+			}
+			if t == localMatch {
+				return localString
+			}
 		}
 	case ast.KindBinaryExpression:
 		x := n.AsBinaryExpression()
+		if (x.OperatorToken.Kind == ast.KindBarBarToken || x.OperatorToken.Kind == ast.KindQuestionQuestionToken) && sub(x.Left) == localString|localNull && sub(x.Right) == localString {
+			return localString
+		}
 		if (x.OperatorToken.Kind == ast.KindMinusToken || x.OperatorToken.Kind == ast.KindSlashToken) && sub(x.Left) == localNumber && sub(x.Right) == localNumber {
 			return localNumber
 		}
@@ -116,6 +135,14 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		}
 		arg := sub(args[0])
 		switch key {
+		case "exec":
+			if arg == localString && sub(recv) == localRegex {
+				return localMatch | localNull
+			}
+		case "get":
+			if arg == localString && sub(recv) == byteHeaders {
+				return localString | localNull
+			}
 		case "charCodeAt":
 			if sub(recv) == localString && arg == localNumber {
 				return localNumber
@@ -127,6 +154,9 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		case "encode", "decode":
 			if !ast.IsIdentifier(recv) {
 				return 0
+			}
+			if key == "decode" && arg.fits(byteViews) && sub(recv) == byteDecoder {
+				return localString
 			}
 			d := b.scope.external(recv.Text())
 			if d == nil || !ast.IsVariableDeclaration(d) {

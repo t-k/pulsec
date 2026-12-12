@@ -10,6 +10,7 @@ type byteBlock struct {
 	scope  byteScope
 	vars   map[string]*localBinding
 	result localType
+	fields localFields
 }
 
 func (b byteBlock) bind(id *ast.Node, t localType, mutable bool) bool {
@@ -49,6 +50,14 @@ func (b byteBlock) body(n *ast.Node) bool {
 			if s.Modifiers() != nil || !b.declarations(s.AsVariableStatement().DeclarationList, false) {
 				return false
 			}
+		case ast.KindIfStatement:
+			if !b.earlyExit(s.AsIfStatement()) {
+				return false
+			}
+		case ast.KindTryStatement:
+			if !b.attemptMatch(s.AsTryStatement()) {
+				return false
+			}
 		case ast.KindForStatement:
 			if !b.loop(s.AsForStatement()) {
 				return false
@@ -58,7 +67,13 @@ func (b byteBlock) body(n *ast.Node) bool {
 		}
 	}
 	ret := stmts[len(stmts)-1]
-	return ast.IsReturnStatement(ret) && b.expr(ret.Expression(), 0).fits(b.result)
+	if !ast.IsReturnStatement(ret) || ret.Expression() == nil {
+		return false
+	}
+	if b.fields != nil {
+		return objectFits(ret.Expression(), b.fields, 0, b.expr)
+	}
+	return b.expr(ret.Expression(), 0).fits(b.result)
 }
 
 func (b byteBlock) failure(c *ast.CatchClause) bool {

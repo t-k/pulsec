@@ -1,0 +1,6 @@
+Guard	Decode	Field
+both	bytes	match
+first	bytes	match
+last	bytes	match
+both	text	match
+both	bytes	missing

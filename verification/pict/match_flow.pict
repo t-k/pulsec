@@ -1,0 +1,3 @@
+Guard: both, first, last
+Decode: bytes, text
+Field: match, missing
