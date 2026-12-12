@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, copyFileSync, cpSync, chmodSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, copyFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 
@@ -16,21 +16,33 @@ function go(args, capture = false) {
 // must be reviewed on each upstream revision.
 const info = JSON.parse(go(['list', '-mod=readonly', '-m', '-json', 'github.com/microsoft/typescript-go'], true))
 if (info.Replace || info.Version !== 'v0.0.0-20260820064610-89d5d5b2849a') throw new Error('Unreviewed TypeScript Go revision')
+const source = info.Dir ? info : JSON.parse(go(['mod', 'download', '-json', info.Path], true))
+if (source.Path !== info.Path || source.Version !== info.Version || source.Sum !== 'h1:RUixEavFxfzraKDEkoR9akAUCBrYipnGZt6VAae2mus=') throw new Error('Unexpected TypeScript Go module')
+
+function copyTree(from, to) {
+  mkdirSync(to)
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const src = resolve(from, entry.name)
+    const dst = resolve(to, entry.name)
+    if (entry.isDirectory()) copyTree(src, dst)
+    else if (entry.isFile()) copyFileSync(src, dst)
+    else throw new Error('Unexpected module entry ' + src)
+  }
+}
+
 const dir = resolve(cwd, '../build')
 mkdirSync(dir, { recursive: true })
 const scratch = mkdtempSync(resolve(tmpdir(), 'pulsec-go-'))
 try {
   const upstream = resolve(scratch, 'typescript-go')
   const modfile = resolve(scratch, 'native.mod')
-  if (!info.Dir) throw new Error('Run go mod download before building')
   mkdirSync(upstream)
   copyFileSync(resolve(cwd, 'go.mod'), modfile)
   copyFileSync(resolve(cwd, 'go.sum'), resolve(scratch, 'native.sum'))
-  copyFileSync(resolve(info.Dir, 'go.mod'), resolve(upstream, 'go.mod'))
-  cpSync(resolve(info.Dir, 'internal'), resolve(upstream, 'internal'), { recursive: true })
+  copyFileSync(resolve(source.Dir, 'go.mod'), resolve(upstream, 'go.mod'))
+  copyTree(resolve(source.Dir, 'internal'), resolve(upstream, 'internal'))
   for (const pkg of ['checker', 'compiler']) {
     const target = resolve(upstream, 'internal', pkg)
-    chmodSync(target, 0o755)
     copyFileSync(resolve(cwd, 'overlay', pkg + '.go.in'), resolve(target, 'pulsec_plan.go'))
   }
   go(['mod', 'edit', '-modfile', modfile, '-replace=' + info.Path + '=' + upstream])

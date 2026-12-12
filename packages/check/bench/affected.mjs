@@ -58,6 +58,13 @@ try {
           const result = run(binary, false)
           assert.equal(result.status, ref.status)
           assert.deepEqual(result.reports, ref.reports)
+          if (binary === 'pulsec-native' && mode === 'check' && step === 'cold') {
+            const { Reused, Independent, Forwarded, Semantic, Shared, FullFallback } = result.stats
+            assert.equal(Reused, 0)
+            assert.equal(Independent + Forwarded + Semantic, ref.stats.Semantic)
+            assert.equal(Shared + FullFallback, Semantic)
+            assert.ok(Number.isInteger(FullFallback) && FullFallback >= 0 && FullFallback <= 9, JSON.stringify(result.stats))
+          }
           console.log(project, mode, step, binary, result.reports.length, JSON.stringify(result.stats), result.ms)
         }
       }
