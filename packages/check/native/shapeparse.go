@@ -477,7 +477,14 @@ func (p *shapeParser) expr() *shapeNode {
 		case p.take("["):
 			p.enter()
 			if p.tok == "" || !shapeDigit(p.tok[0]) {
-				panic(shapeUnsupported{})
+				if p.tok != "" && (p.tok[0] == '\'' || p.tok[0] == '"') {
+					n = shapeTree("get", p.tok[1:len(p.tok)-1], n)
+					p.next()
+				} else {
+					n = shapeTree("access", p.ident(), n)
+				}
+				p.need("]")
+				continue
 			}
 			pos := p.tok
 			p.next()

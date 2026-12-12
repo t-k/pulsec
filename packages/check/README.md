@@ -50,9 +50,11 @@ export function value(x: number): number;
 export function value(x: string): string;
 export function value(x: number | string) { return x; }
 export const label: string = value(pair[1]);
+export function get<T, K extends keyof T>(obj: T, key: K): T[K] { return obj[key]; }
+export const visible: boolean = get(flags, 'label');
 ```
 
-Recursive array extraction peels up to 64 array layers. Mapped types can copy record fields or assign a fixed primitive type to each key. Finite string key sets can also map each key to itself. The checker handles `keyof typeof` on supported records, literal field access, `T[keyof T]` with primitive field types, and tuple access by position or `number`. Tuple literals require a tuple context. Optional and rest elements, arbitrary recursive aliases and key remapping use the compiler.
+Recursive array extraction peels up to 64 array layers. Mapped types can copy record fields or assign a fixed primitive type to each key. Finite string key sets can also map each key to itself. The checker handles `keyof typeof` on supported records, literal field access, `T[keyof T]` with primitive field types, and tuple access by position or `number`. The generic getter above accepts inferred or explicit keys and works across named imports. Tuple literals require a tuple context. Optional and rest elements, arbitrary recursive aliases and key remapping use the compiler.
 
 Overloads require adjacent exported declarations, equal arity and a compatible implementation. Supported signatures use primitive parameters and returns. Direct string literal parameters take priority over general signatures. Calls with ambiguous widened arguments or unsupported signatures use the compiler. The implementation signature stays private to the overload set.
 

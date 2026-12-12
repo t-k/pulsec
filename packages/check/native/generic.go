@@ -283,6 +283,20 @@ func (s *shapeScope) match(pattern, arg *shapeType, b substitutions) bool {
 
 func (s *shapeScope) function(n *shapeNode) bool {
 	param, arg, result, body := n.kids[0], n.kids[1], n.kids[2], n.kids[3]
+	if param != nil && param.tag == "params" && len(param.kids) == 2 && arg.tag == "args" && len(arg.kids) == 2 && body.tag == "access" {
+		a, b := arg.kids[0], arg.kids[1]
+		if a.text != b.text && named(a.kids[0], param.kids[0].text) && named(b.kids[0], param.kids[1].text) && body.kids[0].tag == "ref" && body.kids[0].text == a.text && body.text == b.text {
+			// The body projects exactly the field selected by the constrained key.
+			if result == nil {
+				result = shapeTree("lookup", "", a.kids[0], b.kids[0])
+			}
+			t, ok := s.template(n.text, param, result)
+			if ok && t.op == "pick" {
+				s.funcs[n.text] = shapeSignature{shapeTemplate: t, inputs: t.vars}
+				return true
+			}
+		}
+	}
 	vars, ok := s.parameters(param)
 	defer func() { s.params = nil; s.locals = nil }()
 	if !ok {
@@ -330,7 +344,7 @@ func (s *shapeScope) explicitCall(fn shapeSignature, types, args []*shapeNode) *
 		}
 	}
 	for i, input := range fn.inputs {
-		if !s.fits(s.resolve(args[i]), s.substitute(input, b)) {
+		if !s.accepts(args[i], s.substitute(input, b)) {
 			return nil
 		}
 	}

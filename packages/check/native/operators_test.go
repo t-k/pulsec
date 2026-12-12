@@ -185,3 +185,37 @@ func TestOperatorCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestOperatorGetter(t *testing.T) {
+	const get = "export function get<T,K extends keyof T>(obj:T,key:K):T[K]{return obj[key];}"
+	for _, tc := range []struct {
+		result string
+		ok     bool
+	}{
+		{"number=read({n:1,b:true},'n')", true},
+		{"boolean=read<{n:number,b:boolean},'b'>({n:1,b:true},'b')", true},
+		{"number=read({n:1},'missing')", false},
+		{"string=read({n:1},'n')", false},
+		{"number=read<{n:number},'n'>({n:1},'b')", false},
+	} {
+		stats, ds := moduleFixture(t, "check", "yes", map[string]string{"lib.ts": get, "app.ts": "import {get as read} from './lib'; export const result:" + tc.result + ";"})
+		if (stats.Independent == 2) != tc.ok || (len(ds) == 0) != tc.ok {
+			t.Error(tc, stats, ds)
+		}
+	}
+	for _, src := range []string{
+		get + " export const x:number=get({n:1},'n');",
+		"export const obj={n:1}; export const x:number=obj['n'];",
+	} {
+		if !checkShapes(src) {
+			t.Error(src)
+		}
+		inferFixture(t, src, "", true)
+	}
+	for _, src := range []string{strings.Replace(get, "obj[key]", "obj[other]", 1), strings.Replace(get, "obj[key]", "key[obj]", 1), strings.Replace(get, "T[K]", "K", 1)} {
+		if checkShapes(src) {
+			t.Error(src)
+		}
+		inferFixture(t, src, "", false)
+	}
+}

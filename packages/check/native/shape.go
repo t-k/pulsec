@@ -227,6 +227,8 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		if base := s.resolve(k[0]); base != nil {
 			return base.fields[n.text]
 		}
+	case "access":
+		return s.lookup(s.resolve(k[0]), s.resolve(shapeTree("ref", n.text)))
 	case "index":
 		if base := s.resolve(k[0]); base != nil {
 			return base.at(n.raw)
@@ -263,6 +265,13 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 		if len(k) != len(fn.inputs) {
 			return nil
+		}
+		if fn.op == "pick" {
+			key := s.resolve(k[1])
+			if k[1].tag == "literal" && k[1].text == "string" {
+				key = &shapeType{keys: map[string]bool{k[1].raw: true}}
+			}
+			return s.project("pick", s.resolve(k[0]), key)
 		}
 		if len(fn.vars) == 0 {
 			for i, input := range fn.inputs {
