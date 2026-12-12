@@ -139,7 +139,7 @@ func supportsClosed(config *tsoptions.ParsedCommandLine) bool {
 	}
 	// New compiler options must be reviewed before opting them in.
 	allowed := core.CompilerOptions{AllowImportingTsExtensions: opts.AllowImportingTsExtensions, Types: opts.Types, NoEmit: opts.NoEmit, SkipLibCheck: opts.SkipLibCheck, Module: opts.Module, ModuleResolution: opts.ModuleResolution, Target: opts.Target, Jsx: opts.Jsx, Strict: opts.Strict, ConfigFilePath: opts.ConfigFilePath}
-	if !reflect.DeepEqual(*opts, allowed) {
+	if !reflect.DeepEqual(opts, &allowed) {
 		return false
 	}
 	return true
@@ -161,5 +161,5 @@ func supportsForward(config *tsoptions.ParsedCommandLine) bool {
 		Types: o.Types, NoEmit: o.NoEmit, SkipLibCheck: o.SkipLibCheck, Module: o.Module, ModuleResolution: o.ModuleResolution, Target: o.Target, Jsx: o.Jsx, Strict: o.Strict, ConfigFilePath: o.ConfigFilePath, AllowImportingTsExtensions: o.AllowImportingTsExtensions,
 		Composite: o.Composite, Declaration: o.Declaration, ESModuleInterop: o.ESModuleInterop, ForceConsistentCasingInFileNames: o.ForceConsistentCasingInFileNames, NoUnusedLocals: o.NoUnusedLocals, NoUnusedParameters: o.NoUnusedParameters, RootDir: o.RootDir, OutDir: o.OutDir,
 	}
-	return reflect.DeepEqual(*o, allowed)
+	return reflect.DeepEqual(o, &allowed)
 }
