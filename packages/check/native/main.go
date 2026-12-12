@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"embed"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
@@ -83,37 +86,48 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	}
 	buckets := make([][]report, len(files))
 	var group sync.WaitGroup
-	for i, name := range files {
+	lintOne := func(i int) {
+		name := files[i]
+		var file *ast.SourceFile
+		if typed {
+			file = program.GetSourceFile(name)
+		} else if text, ok := host.FS().ReadFile(name); ok {
+			file = parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.EnsureScriptKindFromFileName(name))
+		}
+		if file == nil {
+			buckets[i] = []report{{FileName: name, RuleID: "input-error", Message: "Cannot read project input"}}
+			return
+		}
+		if len(file.Diagnostics()) > 0 {
+			buckets[i] = translate(file.Diagnostics())
+			for n := range buckets[i] {
+				buckets[i][n].RuleID = "parse-error"
+			}
+			return
+		}
+		var c *checker.Checker
+		if typed {
+			var release func()
+			c, release = program.GetTypeCheckerForFileExclusive(ctx, file)
+			defer release()
+		}
+		lintFile(c, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
+			item := at(file, scanner.GetTokenPosOfNode(node, file, false))
+			item.RuleID = id
+			item.Message = message
+			buckets[i] = append(buckets[i], item)
+		})
+	}
+	var next atomic.Uint64
+	for range min(len(files), runtime.GOMAXPROCS(0)) {
 		group.Go(func() {
-			var file *ast.SourceFile
-			if typed {
-				file = program.GetSourceFile(name)
-			} else if text, ok := host.FS().ReadFile(name); ok {
-				file = parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.EnsureScriptKindFromFileName(name))
-			}
-			if file == nil {
-				buckets[i] = []report{{FileName: name, RuleID: "input-error", Message: "Cannot read project input"}}
-				return
-			}
-			if len(file.Diagnostics()) > 0 {
-				buckets[i] = translate(file.Diagnostics())
-				for n := range buckets[i] {
-					buckets[i][n].RuleID = "parse-error"
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(files) {
+					return
 				}
-				return
+				lintOne(i)
 			}
-			var c *checker.Checker
-			if typed {
-				var release func()
-				c, release = program.GetTypeCheckerForFileExclusive(ctx, file)
-				defer release()
-			}
-			lintFile(c, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
-				item := at(file, scanner.GetTokenPosOfNode(node, file, false))
-				item.RuleID = id
-				item.Message = message
-				buckets[i] = append(buckets[i], item)
-			})
 		})
 	}
 	group.Wait()
@@ -122,6 +136,35 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 		result = append(result, bucket...)
 	}
 	return result
+}
+
+//go:embed *.go go.mod go.sum
+var sources embed.FS
+
+var buildKey = sync.OnceValue(func() string {
+	h := sha256.New()
+	entries, err := sources.ReadDir(".")
+	if err != nil {
+		panic(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		data, err := sources.ReadFile(e.Name())
+		if err != nil {
+			panic(err)
+		}
+		fmt.Fprintf(h, "%s:%d:", e.Name(), len(data))
+		h.Write(data)
+	}
+	return string(h.Sum(nil))
+})
+
+func trace(route string) {
+	if os.Getenv("PULSEC_NATIVE_TRACE") == "1" {
+		fmt.Fprintln(os.Stderr, route)
+	}
 }
 
 type request struct {
@@ -141,13 +184,16 @@ func (r request) analyze(fs vfs.FS) []report {
 		return translate(errors)
 	}
 	if r.mode == "lint" {
+		trace("lint")
 		return lintProject(config, host, r.rule)
 	}
 	if !r.reference && len(config.Errors) == 0 {
 		if result, ok := inferProject(config, host.FS()); ok {
+			trace("infer")
 			return result
 		}
 	}
+	trace("compiler")
 	program := compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, program.GetSemanticDiagnostics)
 	return translate(compiler.SortAndDeduplicateDiagnostics(ds))
@@ -178,8 +224,13 @@ func run(args []string) ([]byte, int) {
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || r.rule != "" && (r.mode != "lint" || r.rule != "no-debugger" && r.rule != "no-floating-promises") {
 		return []byte(usage), 2
 	}
-	key := "89d5d5b/pulsec-1/" + runtime.GOOS + "\x00" + cwd + "\x00" + strings.Join(args, "\x00")
-	return cached(osvfs.FS(), *dir, key, func(fs vfs.FS) ([]byte, int) {
+	key := runtime.GOOS + "\x00" + cwd + "\x00" + strings.Join(args, "\x00")
+	if *dir != "" {
+		key = buildKey() + key
+	}
+	replay := true
+	output, code := cached(osvfs.FS(), *dir, key, func(fs vfs.FS) ([]byte, int) {
+		replay = false
 		reports := r.analyze(fs)
 		if reports == nil {
 			reports = []report{}
@@ -206,6 +257,10 @@ func run(args []string) ([]byte, int) {
 		}
 		return []byte(buf.String()), status
 	})
+	if replay {
+		trace("replay")
+	}
+	return output, code
 }
 func main() {
 	// A short-lived analysis allocates many transient AST objects. Bound the

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +72,49 @@ func TestDefaultProject(t *testing.T) {
 		out, status := run([]string{"lint", "-p", project, "--json", "--rule", "no-debugger"})
 		if status != 1 || !strings.Contains(string(out), `"column":7`) {
 			t.Fatal(string(out))
+		}
+	}
+}
+
+func TestInputErrors(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, mode := range []string{"lint", "check"} {
+		out, code := run([]string{mode, "--json", "-p", "missing.json"})
+		if code != 1 || !strings.Contains(string(out), "5083") {
+			t.Fatal(string(out))
+		}
+	}
+	if err := os.WriteFile("tsconfig.json", []byte(`{"compilerOptions":{"unknownOption":true},"files":["a.ts"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, code := run([]string{"lint", "--json"})
+	if code != 1 || !strings.Contains(string(out), "5023") {
+		t.Fatal(string(out))
+	}
+}
+
+func TestOrderedReports(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var names []string
+	for i := 99; i >= 0; i-- {
+		name := fmt.Sprintf("case%d.ts", i)
+		names = append(names, name)
+		if err := os.WriteFile(name, []byte("debugger;"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, _ := json.Marshal(map[string]any{"files": names})
+	if err := os.WriteFile("tsconfig.json", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, code := run([]string{"lint", "--rule", "no-debugger", "--json"})
+	var ds []report
+	if code != 1 || json.Unmarshal(out, &ds) != nil || len(ds) != len(names) {
+		t.Fatal(string(out))
+	}
+	for i, d := range ds {
+		if filepath.Base(d.FileName) != names[i] || d.Column != 1 {
+			t.Fatal(d)
 		}
 	}
 }
