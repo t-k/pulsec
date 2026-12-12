@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 88, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 87, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/dom/components.ts', 'fallback?: Child', 'fallback?: Child<number>'],
+    ['jsx/dom/components.ts', 'Fragment({ children })', 'Fragment(false)'],
+    ['jsx/dom/components.ts', '[DOM_ERROR_HANDLER]', '[missingKey]'],
+    ['jsx/dom/components.ts', 'onError?.(err)', 'onError?.(missingError)'],
+    ['jsx/dom/components.ts', 'err.finally(retry)', 'err.finally(1)'],
+    ['jsx/dom/components.ts', 'retry: () => void', 'retry: number'],
+    ['jsx/dom/components.ts', 'jsx(Fragment,', 'jsx(1,'],
+    ['jsx/dom/components.ts', 'return res', 'return unknownResult'],
     ['middleware/context-storage/index.ts', 'new AsyncLocalStorage<Context>', 'new AsyncLocalStorage<number>'],
     ['middleware/context-storage/index.ts', 'asyncLocalStorage.run(c, next)', 'asyncLocalStorage.run(c, 42)'],
     ['middleware/context-storage/index.ts', 'asyncLocalStorage.getStore()', 'asyncLocalStorage.getStore(1)'],
