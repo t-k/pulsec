@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/microsoft/typescript-go/internal/ast"
 	"strconv"
+	"strings"
 )
 
 func (b classBody) field(n *ast.Node) *classBinding {
@@ -132,12 +133,16 @@ func (b classBody) expr(n *ast.Node, depth int) classType {
 		if n.Modifiers() != nil || n.TypeParameterList() != nil || len(n.Parameters()) != 0 || n.Type() != nil || !ast.IsBlock(n.Body()) {
 			break
 		}
+		arrow := n.AsArrowFunction().EqualsGreaterThanToken
+		if arrow == nil || strings.ContainsAny(b.links.home.Text()[arrow.Pos():arrow.End()], "\r\n\u2028\u2029") {
+			break
+		}
 		stmts := n.Body().AsBlock().Statements.Nodes
 		if len(stmts) != 1 || !ast.IsThrowStatement(stmts[0]) {
 			break
 		}
 		e := stmts[0].Expression()
-		if e != nil && ast.IsNewExpression(e) && hasName(e.Expression(), "TypeError") && e.TypeArgumentList() == nil && len(e.Arguments()) == 1 && ast.IsStringLiteral(e.Arguments()[0]) {
+		if e != nil && ast.IsNewExpression(e) && ast.IsIdentifier(e.Expression()) && (hasName(e.Expression(), "TypeError") || b.links.stringConstructor(b.links.resolve(b.links.home, e.Expression().Text(), true), b.classGlobals)) && e.TypeArgumentList() == nil && len(e.Arguments()) == 1 && ast.IsStringLiteral(e.Arguments()[0]) {
 			return classType{kind: classCallback}
 		}
 	}

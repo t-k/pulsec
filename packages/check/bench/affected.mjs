@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 28 }
+const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 27 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -174,6 +174,14 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['jwt/sign.ts', 'payload?: types.JWTPayload', 'payload?: number'],
+    ['jwt/sign.ts', 'types.ProduceJWT', 'types.MissingInterface'],
+    ['jwt/sign.ts', 'extends SignJWT_base', 'extends MissingBase'],
+    ['jwt/sign.ts', 'jwtClaimsSetBytes(this)', 'jwtClaimsSetBytes(1)'],
+    ['jwt/sign.ts', 'new JWTInvalid(', 'new JWTInvalid(1, '],
+    ['jwt/sign.ts', 'options?.crit', 'options?.missing'],
+    ['jwt/sign.ts', 'this.#protectedHeader = protectedHeader', 'this.#protectedHeader = 1'],
+    ['jwt/sign.ts', 'async sign(', 'async setIssuer('],
     ['lib/jwe_algorithms.ts', 'asymmetricKeyType }) =>', 'asymmetricKeyType })\n=>'],
     ['lib/jws_algorithms.ts', 'secret: true, subtle', 'readonly secret: true, subtle'],
     ['lib/jwe_algorithms.ts', "mode: 'key-wrapping',", "mode: 'absent',"],

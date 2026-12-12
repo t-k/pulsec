@@ -7,9 +7,10 @@ import (
 )
 
 type classModel struct {
-	links  classLinks
-	node   bool
-	fields map[string]*classBinding
+	classGlobals *globalValues
+	links        classLinks
+	node         bool
+	fields       map[string]*classBinding
 }
 type classBinding struct {
 	typ         classType
@@ -27,15 +28,23 @@ func classFlowModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.
 		}
 	}
 	cls := nodes[len(nodes)-1]
-	if !onlyModifier(cls, ast.KindExportKeyword) || cls.Name() == nil || !localIdentifier(cls.Name()) || cls.TypeParameterList() != nil || cls.AsClassDeclaration().HeritageClauses != nil {
+	if !onlyModifier(cls, ast.KindExportKeyword) || cls.Name() == nil || !localIdentifier(cls.Name()) || cls.TypeParameterList() != nil {
 		return false
 	}
 	scope := exportScope{program: p, file: f, augmented: augmented, node: node, locals: map[string]publicBinding{}}
-	if !scope.importGroup(nodes[:len(nodes)-1]) {
+	s := classModel{names.globals, classLinks{p, f, augmented, map[string]bool{}}, node, map[string]*classBinding{}}
+	seen := map[string]bool{}
+	imports := nodes[:len(nodes)-1]
+	derived := cls.AsClassDeclaration().HeritageClauses != nil
+	if derived {
+		imports = imports[:len(imports)-1]
+	}
+	if !scope.importGroup(imports) || derived && !s.inherited(nodes[len(nodes)-2], cls, seen, scope.locals) {
 		return false
 	}
-	s := classModel{classLinks{p, f, augmented, map[string]bool{}}, node, map[string]*classBinding{}}
-	seen := map[string]bool{}
+	if _, collision := scope.locals[cls.Name().Text()]; collision {
+		return false
+	}
 	var ctor *ast.Node
 	var methods []*ast.Node
 	for _, m := range cls.Members() {
@@ -64,7 +73,7 @@ func classFlowModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.
 			return false
 		}
 	}
-	if len(s.fields) == 0 || ctor == nil || !s.method(ctor, true) {
+	if len(s.fields) == 0 || derived && ctor != nil || !derived && (ctor == nil || !s.method(ctor, true)) {
 		return false
 	}
 	for _, v := range s.fields {

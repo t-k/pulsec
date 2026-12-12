@@ -6,6 +6,7 @@ type classKind uint8
 
 const (
 	classUnknown classKind = iota + 1
+	classObject
 	classBytes
 	classString
 	classFlags
@@ -56,6 +57,8 @@ func (s *classModel) annotation(n *ast.Node) classType {
 		return classType{}
 	}
 	switch n.Kind {
+	case ast.KindObjectKeyword:
+		return classType{kind: classObject}
 	case ast.KindUnknownKeyword:
 		return classType{kind: classUnknown}
 	case ast.KindStringKeyword:
@@ -154,6 +157,9 @@ func (s *classModel) accepts(want, got classType) bool {
 	if want.kind == 0 || got.kind == 0 {
 		return false
 	}
+	if want.kind == classObject && !want.promise && got.kind == classThis {
+		return true
+	}
 	if want.kind == classUnknown && !want.promise {
 		return true
 	}
@@ -165,27 +171,50 @@ func (s *classModel) accepts(want, got classType) bool {
 	}
 	// A child may make optional properties required, preserving their types.
 	child, base := got.decl, want.decl
-	if child == nil || base == nil || !ast.IsInterfaceDeclaration(child) || !ast.IsInterfaceDeclaration(base) || s.links.singleBase(child, false) != base || ast.GetSourceFileOfNode(child) != ast.GetSourceFileOfNode(base) {
+	if child == nil || base == nil || !ast.IsInterfaceDeclaration(child) || !ast.IsInterfaceDeclaration(base) || ast.GetSourceFileOfNode(child) != ast.GetSourceFileOfNode(base) {
 		return false
 	}
-	for _, m := range child.Members() {
-		if !ast.IsPropertySignatureDeclaration(m) || !ast.IsIdentifier(m.Name()) || m.QuestionToken() != nil || m.Type() == nil {
+	for range 8 {
+		parent := s.links.singleBase(child, false)
+		if parent == nil || !ast.IsInterfaceDeclaration(parent) || parent.TypeParameterList() != nil || ast.GetSourceFileOfNode(parent) != ast.GetSourceFileOfNode(base) {
 			return false
 		}
-		matched := false
-		for _, p := range base.Members() {
+		for _, m := range child.Members() {
+			if !ast.IsPropertySignatureDeclaration(m) || !ast.IsIdentifier(m.Name()) || m.Type() == nil || !s.sameInheritedProperty(parent, base, m) {
+				return false
+			}
+		}
+		if parent == base {
+			return true
+		}
+		child = parent
+	}
+	return false
+}
+
+// Check the nearest declaration, including intervening overrides.
+func (s *classModel) sameInheritedProperty(parent, base, m *ast.Node) bool {
+	for range 8 {
+		if parent == nil || !ast.IsInterfaceDeclaration(parent) || parent.TypeParameterList() != nil || ast.GetSourceFileOfNode(parent) != ast.GetSourceFileOfNode(base) {
+			return false
+		}
+		for _, p := range parent.Members() {
 			if !ast.IsPropertySignatureDeclaration(p) || !ast.IsIdentifier(p.Name()) {
 				return false
 			}
-			if p.Name().Text() == m.Name().Text() {
-				name := simpleTypeName(m.Type())
-				matched = name != "" && name == simpleTypeName(p.Type()) || m.Type().Kind == ast.KindStringKeyword && p.Type() != nil && p.Type().Kind == ast.KindStringKeyword
-				break
+			if p.Name().Text() != m.Name().Text() {
+				continue
 			}
+			if p.Type() == nil || m.QuestionToken() != nil && p.QuestionToken() == nil {
+				return false
+			}
+			name := simpleTypeName(m.Type())
+			return name != "" && name == simpleTypeName(p.Type()) || (m.Type().Kind == ast.KindStringKeyword || m.Type().Kind == ast.KindBooleanKeyword) && p.Type().Kind == m.Type().Kind
 		}
-		if !matched {
+		if parent == base {
 			return false
 		}
+		parent = s.links.singleBase(parent, false)
 	}
-	return true
+	return false
 }
