@@ -1,0 +1,9 @@
+Config	Change	Session
+explicit	none	fresh
+glob	add	fresh
+explicit	edit	same
+glob	none	same
+explicit	add	same
+glob	edit	fresh
+explicit	missing	same
+glob	missing	fresh

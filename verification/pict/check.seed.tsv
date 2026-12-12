@@ -1,0 +1,5 @@
+Config	Change	Session
+explicit	none	fresh
+glob	add	fresh
+explicit	edit	same
+glob	none	same
