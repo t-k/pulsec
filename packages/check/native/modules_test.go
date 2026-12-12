@@ -252,3 +252,31 @@ func TestColdLinkedExports(t *testing.T) {
 		})
 	}
 }
+
+func TestInterfaceAlias(t *testing.T) {
+	const decl = "import type {Choice} from './choice'; export interface Box<A,B,C extends Choice,D=B>{x:A,y:B,z:C,w:D}"
+	const use = "import type {Box} from './box'; export type Alias<T>=Box<T,unknown,any>; export type Item<T>=T|Alias<T>;"
+	for _, tc := range []struct {
+		name, choice, app string
+		accept            bool
+	}{
+		{"union", "type Unit={key:string};export type Choice=Unit|'other'", use, true},
+		{"object", "export type Choice={value:string}", use, true},
+		{"never", "export type Choice=never", use, false},
+		{"cyclic", "export type Choice=Choice", use, false},
+		{"unknown", "export type Choice=string", strings.Replace(use, ",any>", ",unknown>", 1), false},
+		{"missing", "export type Choice=string", strings.Replace(use, ",any>", ">", 1), false},
+		{"extra", "export type Choice=string", strings.Replace(use, ",any>", ",any,T,T>", 1), false},
+		{"self", "export type Choice=string", strings.Replace(use, "T|Alias<T>", "T|Item<T>", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"choice.ts": tc.choice, "box.ts": decl}
+			dep, _ := moduleFixture(t, "check", "no", files)
+			files["app.ts"] = tc.app
+			stats, ds := moduleFixture(t, "check", "no", files)
+			if (stats.Independent > dep.Independent) != tc.accept || tc.accept && len(ds) != 0 {
+				t.Fatal(stats, dep, ds)
+			}
+		})
+	}
+}
