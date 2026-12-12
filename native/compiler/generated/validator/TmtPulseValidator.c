@@ -612,7 +612,7 @@ uint32_t TmtPulseValidator_spaces(TmtPulseValidator_tape input, uint32_t start)
     if (at < input.size)
     {
       uint8_t byte = TmtPulseValidator_peek0(input, at);
-      ite = byte == 32U;
+      ite = byte == 32U || byte == 9U;
     }
     else
       ite = false;
@@ -635,7 +635,9 @@ bool TmtPulseValidator_primitive_type(uint64_t word)
     || word == 0x6f626a656374ULL
     || word == 0x73796d626f6cULL
     || word == 0x766f6964ULL
-    || word == 0x6e756c6cULL;
+    || word == 0x6e756c6cULL
+    || word == 0x74727565ULL
+    || word == 0x66616c7365ULL;
 }
 
 TmtPulseValidator_span TmtPulseValidator_range(uint32_t first, uint32_t last)
@@ -1081,6 +1083,11 @@ TmtPulseValidator_scan_ident_checked(
     return start;
 }
 
+bool TmtPulseValidator_horizontal_space0(uint8_t b)
+{
+  return b == 32U || b == 9U;
+}
+
 bool
 TmtPulseValidator_check_primitive_ts_type(
   uint8_t *source,
@@ -1105,7 +1112,8 @@ TmtPulseValidator_check_primitive_ts_type(
     uint8_t b3 = source[(size_t)(p + 3U)];
     return
       b0 == 118U && b1 == 111U && b2 == 105U && b3 == 100U ||
-        b0 == 110U && b1 == 117U && b2 == 108U && b3 == 108U;
+        b0 == 110U && b1 == 117U && b2 == 108U && b3 == 108U
+      || b0 == 116U && b1 == 114U && b2 == 117U && b3 == 101U;
   }
   else if (len == 5U)
   {
@@ -1114,7 +1122,9 @@ TmtPulseValidator_check_primitive_ts_type(
     uint8_t b2 = source[(size_t)(p + 2U)];
     uint8_t b3 = source[(size_t)(p + 3U)];
     uint8_t b4 = source[(size_t)(p + 4U)];
-    return b0 == 110U && b1 == 101U && b2 == 118U && b3 == 101U && b4 == 114U;
+    return
+      b0 == 110U && b1 == 101U && b2 == 118U && b3 == 101U && b4 == 114U ||
+        b0 == 102U && b1 == 97U && b2 == 108U && b3 == 115U && b4 == 101U;
   }
   else if (len == 6U)
   {
@@ -1180,7 +1190,7 @@ TmtPulseValidator_check_type_annotation(
           break;
         uint32_t at = cursor;
         uint8_t b = source[(size_t)at];
-        if (b == 32U)
+        if (TmtPulseValidator_horizontal_space0(b))
           cursor = at + 1U;
         else
           scanning = false;

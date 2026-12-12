@@ -34,7 +34,8 @@ let primitive_type (word:U64.t) : bool =
   word = 0x6e756d626572uL || word = 0x737472696e67uL || word = 0x626f6f6c65616euL ||
   word = 0x626967696e74uL || word = 0x756e6b6e6f776euL || word = 0x6e65766572uL ||
   word = 0x616e79uL || word = 0x6f626a656374uL || word = 0x73796d626f6cuL ||
-  word = 0x766f6964uL || word = 0x6e756c6cuL
+  word = 0x766f6964uL || word = 0x6e756c6cuL ||
+  word = 0x74727565uL || word = 0x66616c7365uL
 
 fn spaces (input:M.tape) (#frame:slprop) (start:U32.t)
   requires M.input_ready input ** frame
@@ -45,7 +46,7 @@ fn spaces (input:M.tape) (#frame:slprop) (start:U32.t)
   while (let at = !cursor;
     if (U32.lt at input.size) {
       let byte = M.peek input #frame at;
-      byte = 32uy
+      byte = 32uy || byte = 9uy
     } else { false })
   invariant exists* (at:U32.t). pts_to cursor at ** M.input_ready input ** frame
   decreases (U32.v input.size - U32.v !cursor)

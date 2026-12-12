@@ -347,3 +347,27 @@ test('F*/Pulse validator syntactic-context proof excludes non-annotation `: numb
   assert.equal(verifyErasure(commented, cRes.code), 'certified');
   assert.equal(verifyErasure(commented, commented), 'rejected');
 });
+
+test('certify boolean literal annotations at each supported position with horizontal whitespace', () => {
+  for (const type of ['boolean', 'true', 'false']) {
+    for (const ws of [' ', '', '\t']) {
+      const annotation = ':' + ws + type;
+      for (const src of [
+        `export const v${annotation} = ${type === 'false' ? 'false' : 'true'};\n`,
+        `export const f = (x${annotation}) => x;\n`,
+        `export const g = (x${annotation})${annotation} => x;\r\n`,
+      ]) {
+        const expected = src.replaceAll(annotation, ' '.repeat(annotation.length));
+        const res = compile(src, { file: 'check.mts', certification: 'required' });
+        assert.equal(res.certification, 'certified', src);
+        assert.equal(res.code, expected, src);
+        assert.equal(verifyErasure(src, src), 'rejected', src);
+        assert.equal(verifyErasure(src, expected.replace('const', 'CONST')), 'rejected', src);
+      }
+    }
+  }
+  for (const ty of ['tru', 'trux', 'trueX', 'falsey', 'falze', 'true | false']) {
+    const src = `export const a: ${ty} = true;\n`;
+    assert.equal(verifyErasure(src, src), 'unsupported', src);
+  }
+});
