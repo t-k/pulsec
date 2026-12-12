@@ -124,3 +124,24 @@ func TestShapeMixedProject(t *testing.T) {
 		}
 	}
 }
+
+func TestShapeComposition(t *testing.T) {
+	const example = `type Box<T> = { value: T };
+type Kind<T> = T extends string ? number : boolean;
+export const box: Box<number> = { value: 1 };
+export const items = [box.value, 2];
+export const pair: { left: number } & { right: boolean } = { left: items[0], right: true };
+export function value(x: string | number) { return typeof x === "string" ? 0 : x; }
+export function id<T>(x: T): T { return x; }
+export const n: Kind<string> = id(value(pair.left));
+`
+	if !checkShapes(example) {
+		t.Fatal("expected independent inference")
+	}
+	inferFixture(t, example, "", true)
+	bad := strings.Replace(example, "Kind<string>", "Kind<number>", 1)
+	if checkShapes(bad) {
+		t.Fatal("wrong conditional branch")
+	}
+	inferFixture(t, bad, "", false)
+}

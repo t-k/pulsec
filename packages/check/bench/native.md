@@ -50,3 +50,7 @@ Only clean and errors used scalar inference. The other checks used TypeScript Go
 | vscode-base | 51 | 127.4 | 173.0 | 0 | 17.7 | 48.5 |
 
 Each lint column measures a single rule. The typed Oxlint run on the original ts-pattern configuration reported a rootDir configuration error, so it has no comparable timing. JavaScript custom rules, editor workloads, incremental edits and peak memory are outside this comparison.
+
+## Structural inference comparison
+
+Add `--corpus shapes` to compare 32 modules with generic records and inferred array elements. The benchmark requires zero diagnostics, the infer route for cold checks, the compiler route with `--reference`, and actual replay hits on restarts. See [the extended comparison](extended.md) for results and limitations.

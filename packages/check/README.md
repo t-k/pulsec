@@ -13,9 +13,28 @@ packages/check/build/pulsec-native check -p . --cache-dir ../pulsec-cache
 packages/check/build/pulsec-native lint -p . --rule no-floating-promises
 ```
 
-The native command analyzes a single tsconfig with emit disabled. It uses the parser and compiler from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. It is maintained by Pulsec. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
+The native command analyzes a single tsconfig with emit disabled. Its fallback uses the parser and compiler from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. It is maintained by Pulsec. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
 
-Pulsec checks primitive assignments directly when every input is a closed ES module of exported constants with supported literals or earlier local references. A conservative compiler option allowlist applies. Any unsupported file or option sends the whole project to the pinned compiler. Use `--reference` with check to force that compiler. Set `PULSEC_NATIVE_TRACE=1` to print the execution path on stderr.
+### Independent type inference
+
+Under strict checking, Pulsec can parse and check a closed module directly. The following example exercises object and array inference, a generic alias, an intersection, a conditional type and narrowing.
+
+```ts
+type Box<T> = { value: T };
+type Kind<T> = T extends string ? number : boolean;
+export const box: Box<number> = { value: 1 };
+export const items = [box.value, 2];
+export const pair: { left: number } & { right: boolean } = { left: items[0], right: true };
+export function value(x: string | number) { return typeof x === "string" ? 0 : x; }
+export function id<T>(x: T): T { return x; }
+export const n: Kind<string> = id(value(pair.left));
+```
+
+This path accepts a bounded grammar of semicolon-terminated declarations in .ts modules. It supports primitive unions, intersections of disjoint record fields, exact record keys, homogeneous primitive arrays with index zero, single-argument functions with a return expression, generic identity functions and one-parameter aliases instantiated with primitive masks. Narrowing handles a typeof equality test in a conditional expression. Conditional aliases can distribute over unions with constant primitive branches. The parser limits input to 64 KiB per file and nesting to 64 levels.
+
+Use strict, noEmit, skipLibCheck, types set to an empty list, ESNext modules, bundler resolution and a target of ES2020 or newer. Additional options can trigger fallback. A second path can report primitive assignment errors using the TypeScript Go parser. If either eligibility or a type judgment remains uncertain, the pinned compiler checks the entire project. An unsupported file encountered late can cost an extra pass over earlier files.
+
+Use `--reference` to disable both optimizations and `PULSEC_NATIVE_TRACE=1` to see the route on stderr. The infer route includes both the independent parser and the scalar path.
 
 Use a trusted cache directory outside the source tree. Replays validate observed file contents, directory listings, path resolution and existence probes. Changes during a single invocation can yield inconsistent results. The native CLI returns 0 for success, 1 for errors or lint findings and 2 for invalid arguments. JSON locations use one-based lines and UTF-16 columns.
 

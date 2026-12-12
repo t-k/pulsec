@@ -37,6 +37,10 @@ function prepare(corpus, cwd) {
     for (let i = 0; i < 32; ++i) {
       add('case-' + i + '.ts', 'export function test() {\n  debugger;\n  Promise.resolve(1);\n  void Promise.resolve(1);\n}\n')
     }
+  } else if (corpus === 'shapes') {
+    for (let i = 0; i < 32; ++i) {
+      add('case-' + i + '.ts', 'export type Box<T> = { value: T };\nexport const a: Box<number> = { value: 1 };\nexport const b: number[] = [a.value];\n')
+    }
   } else if (corpus === 'clean' || corpus === 'errors') {
     for (let i = 0; i < 32; ++i) {
       const result = corpus === 'clean' ? 'number' : 'string'
@@ -145,7 +149,7 @@ function compare(corpus, cwd, mode) {
     assert.deepEqual(baseline, Array.from({ length: 32 }, (_, i) =>
       JSON.stringify(['case-' + i + '.ts', line, 3, mode])).sort())
   }
-  if (corpus === 'clean' || (corpus === 'synthetic' && mode === 'check')) assert.deepEqual(baseline, [])
+  if (corpus === 'shapes' || corpus === 'clean' || (corpus === 'synthetic' && mode === 'check')) assert.deepEqual(baseline, [])
   if (corpus === 'errors' && mode === 'check') {
     assert.deepEqual(baseline, Array.from({ length: 32 }, (_, i) =>
       JSON.stringify(['case-' + i + '.ts', 1, 14, 2322])).sort())
@@ -176,7 +180,7 @@ function compare(corpus, cwd, mode) {
         routes[name] ??= route
         assert.equal(route, routes[name])
         if (mode === 'cold' && tool === 'reference') assert.equal(route, 'compiler')
-        if (mode === 'cold' && tool === 'native' && engines.includes('reference') && ['clean', 'errors'].includes(corpus)) assert.equal(route, 'infer')
+        if (mode === 'cold' && tool === 'native' && engines.includes('reference') && ['clean', 'errors', 'shapes'].includes(corpus)) assert.equal(route, 'infer')
       }
       profiles[tool][mode].push(ms)
     }
