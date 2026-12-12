@@ -46,6 +46,15 @@ jobs:
             exit 1
           fi
       - run: npm ci
+      - name: Verify registry signatures and provenance of installed dependencies
+        run: npm audit signatures
+      - name: Generate the build dependency inventory
+        run: npm sbom --package-lock-only --sbom-format=cyclonedx > pulsec.cdx.json
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pulsec-build-sbom
+          path: pulsec.cdx.json
+          if-no-files-found: error
       - run: npm test
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler)
         run: |
