@@ -170,3 +170,13 @@ test('generated annotation layouts preserve the exact stripped source', () => {
     }
   }
 });
+
+test('strip retains tabs when the translation validator accepts boolean literal types', () => {
+  for (const file of ['a.ts', 'a.mts']) {
+    for (const text of ['export const x:\ttrue = true;', 'export const y = (x: \tfalse) => x;', '/* 日本語 */\texport const x:\tboolean = true;']) {
+      for (const input of [text, Buffer.from(text)]) {
+        assert.equal(compile(input, { file, mode: 'strip' }).code, stripTypeScriptTypes(text));
+      }
+    }
+  }
+});

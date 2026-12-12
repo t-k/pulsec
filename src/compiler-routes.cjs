@@ -1916,7 +1916,8 @@ function compile(input, options = {}, declinedNative = false) {
   const alreadyDeclined = declinedNative && typed && !jsxFile && mode === 'transform';
   let direct;
   if (!alreadyDeclined && typed && !jsxFile && target === 'esnext' && format !== 'cjs' && !sourceMap &&
-      Buffer.isBuffer(input) && input.length > 0 && input.length <= 512) {
+      Buffer.isBuffer(input) && input.length > 0 && input.length <= 512 &&
+      (mode !== 'strip' || !input.includes(9))) {
     direct = loadDirectAddon()?.compileAscii?.(input);
     if (typeof direct === 'string') return { backend: 'pulse', code: direct, sourceMap: null, diagnostics: [] };
   }
@@ -1941,7 +1942,16 @@ function compile(input, options = {}, declinedNative = false) {
       // TypeScript reports a malformed one, so that case skips the native routes.
       const directive = slashes === 1;
       const simple = !alreadyDeclined && native && !directive && typed && !jsxFile && direct !== null ? native.compile(source) : null;
-      if (simple !== null) return { backend: 'pulse', code: simple, sourceMap: null, diagnostics: [] };
+      if (simple !== null) {
+        // Pulse blanks the whole annotation. Node's positional erasure preserves tabs.
+        if (mode === 'strip' && source.includes(9)) {
+          const text = source.toString();
+          for (let pos = text.indexOf('\t'); pos !== -1; pos = text.indexOf('\t', pos + 1)) {
+            if (simple.charCodeAt(pos) !== 9) return strip(text, file);
+          }
+        }
+        return { backend: 'pulse', code: simple, sourceMap: null, diagnostics: [] };
+      }
       // Whole-source scans are deferred. The native emitters find enum declarations themselves.
       let scanned;
       const runtime = () => scanned ??= mode === 'transform' && (jsxFile ? jsx !== 'preserve' &&
