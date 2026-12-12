@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 32 }
+const semanticBudget = { hono: 106, 'ts-pattern': 2, jose: 32 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -78,6 +78,13 @@ const diagnostics = {
     ['helper/conninfo/types.ts', '=> ConnInfo', '=> MissingInfo'],
   ],
   'ts-pattern': [
+    ['match.ts', 'this.state.matched', 'this.state.unknown'],
+    ['match.ts', 'this.exhaustive()', 'this.otherwise()'],
+    ['match.ts', 'handler(selections, this.input)', 'handler(selections, selections)'],
+    ['match.ts', 'Match<input, output>', 'Match<input>'],
+    ['match.ts', 'selected[key] = value', 'selected[false] = value'],
+    ['match.ts', 'matched: true as const', 'matched: true'],
+    ['match.ts', 'new NonExhaustiveError(input)', 'new NonExhaustiveError()'],
     ['is-matching.ts', 'P.narrow<T, P>', 'P.narrow<T>'],
     ['is-matching.ts', 'matchPattern(pattern, value, () => {})', 'matchPattern(pattern, value)'],
     ['is-matching.ts', 'const [pattern, value] = args', 'const [pattern, value, more] = args'],

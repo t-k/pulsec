@@ -1,0 +1,5 @@
+Guard	Callback	Generic
+right	input	output
+missing	input	output
+right	state	output
+right	input	input
