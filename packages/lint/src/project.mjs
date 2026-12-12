@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import ts from 'typescript'
+import {ts,compiler,compilerHost} from './compiler.mjs'
 import { lintFiles, noDebugger, noFloatingPromises, parseProject, recommended } from './engine.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -46,7 +46,7 @@ function track(host) {
 }
 
 function build(config, previous, stats) {
-  const host = ts.createCompilerHost(config.options, true)
+  const host = compilerHost(config.options)
   if (previous && previous.current(host)) return previous
   const probes = track(host)
   const sources = new Map()
@@ -95,7 +95,7 @@ export function createProject(options = {}) {
     const files = [...new Set(input.map(file => resolve(file)))]
     if (!files.length) return []
     const config = typed ? parseProject(files, options) : undefined
-    const settings = digest(JSON.stringify([schema, ts.version, process.cwd(), config, options.tsconfig,
+    const settings = digest(JSON.stringify([schema, typed ? compiler().version : null, options.assumeValid, process.cwd(), config, options.tsconfig,
       options.cacheKey, rules.map(rule => rule.name), files]))
     let signature, readFile
     if (typed) {

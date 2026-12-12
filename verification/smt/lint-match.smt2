@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const flags (_ BitVec 32))
+(declare-const required (_ BitVec 32))
+(declare-const forbidden (_ BitVec 32))
+(define-fun match () Bool (and (= (bvand flags required) required) (= (bvand flags forbidden) #x00000000)))
+(define-fun spec () Bool (and (= (bvor flags required) flags) (= (bvand (bvnot flags) forbidden) forbidden)))
+(assert (xor match spec))
+(check-sat)

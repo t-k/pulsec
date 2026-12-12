@@ -40,12 +40,12 @@ if (engine === 'eslint') {
       const report = node => ctx.report({ node, message: 'Benchmark diagnostic' });
       return typed ? {
         ExpressionStatement(node) {
-          if (ctx.typeOf(node.expression).isPromiseLike()) report(node);
+          if (ctx.isFloatingPromise(node.expression)) report(node);
         },
       } : { DebuggerStatement: report };
     },
   });
-  const options = { rules: [engine === 'custom' ? custom : rule], ...(typed && { tsconfig }) };
+  const options = { assumeValid: engine === 'prevalidated', rules: [engine === 'custom' ? custom : rule], ...(typed && { tsconfig }) };
   const project = engine === 'reuse' && createProject(options);
   run = () => project ? project.lint(targets) : lintFiles(targets, options);
 }

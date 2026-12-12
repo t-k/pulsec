@@ -83,7 +83,7 @@ function measure(engine, mode, cwd, count, size) {
 }
 
 function compare(corpus, mode, cwd, size) {
-  const engines = ['pulsec', 'custom', 'reuse'];
+  const engines = ['pulsec', 'custom', 'reuse']; if (mode === 'syntax') engines.push('prevalidated');
   if (values['eslint-dir']) engines.push('eslint');
   if (values.oxlint && (mode === 'syntax' || values['oxlint-typed'])) engines.push('oxlint');
   const profiles = {};
