@@ -152,3 +152,36 @@ func TestOperatorRecursionLimit(t *testing.T) {
 		inferFixture(t, src, "", depth <= 64)
 	}
 }
+
+func TestOperatorKeyBudget(t *testing.T) {
+	s := newShapeScope()
+	s.budget = 4
+	if s.resolve(shapeTree("union", "", shapeTree("key", "a"), shapeTree("key", "b"))) != nil {
+		t.Fatal("union copied keys past budget")
+	}
+	a := &shapeType{keys: map[string]bool{"a": true, "b": true}}
+	b := &shapeType{keys: map[string]bool{"a": true, "b": true, "c": true}}
+	s.budget = 2
+	if s.fits(a, b) {
+		t.Fatal("subset test past budget")
+	}
+}
+
+func TestOperatorCalls(t *testing.T) {
+	const prefix = "export function parse(x:string):number; export function parse(x:'yes'):boolean; export function parse(x:string):number|boolean{return 1;} "
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{prefix + "export const b:boolean=parse('yes');", true},
+		{prefix + "export const n:number=parse('no');", true},
+		{prefix + "export const n:number=parse('yes');", false},
+		{"export function snd(x:[string,number]){return x[1];} export const n:number=snd(['a',1]);", true},
+		{"export function snd(x:[string,number]){return x[1];} export const n:number=snd(['a','bad']);", false},
+	} {
+		stats, ds := moduleFixture(t, "check", "yes", map[string]string{"app.ts": tc.src, "other.ts": "export const x=Math.random();"})
+		if checkShapes(tc.src) != tc.ok || (len(ds) == 0) != tc.ok || (stats.Independent == 1) != tc.ok {
+			t.Error(tc, stats, ds)
+		}
+	}
+}

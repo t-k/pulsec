@@ -51,6 +51,10 @@ func (s *shapeScope) fits(x, y *shapeType) bool {
 		if y.mask&2 != 0 {
 			return true
 		}
+		s.budget -= len(x.keys)
+		if s.budget < 0 {
+			return false
+		}
 		for name := range x.keys {
 			if !y.keys[name] {
 				return false
@@ -162,7 +166,11 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 			return nil
 		}
 		if n.tag == "union" && a.keys != nil && b.keys != nil {
-			keys := map[string]bool{}
+			s.budget -= len(a.keys) + len(b.keys)
+			if s.budget < 0 {
+				return nil
+			}
+			keys := make(map[string]bool, len(a.keys)+len(b.keys))
 			for key := range a.keys {
 				keys[key] = true
 			}
@@ -255,6 +263,14 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 		if len(k) != len(fn.inputs) {
 			return nil
+		}
+		if len(fn.vars) == 0 {
+			for i, input := range fn.inputs {
+				if !s.accepts(k[i], input) {
+					return nil
+				}
+			}
+			return fn.result
 		}
 		b := substitutions{}
 		for i, input := range fn.inputs {

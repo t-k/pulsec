@@ -30,9 +30,33 @@ export function id<T>(x: T): T { return x; }
 export const n: Kind<string> = id(value(pair.left));
 ```
 
-This path accepts a bounded grammar of semicolon-terminated declarations in .ts modules. It supports primitive unions, intersections of disjoint record fields, exact record keys and homogeneous arrays with index zero. Function declarations use a single return expression. Arrow functions use expression bodies. Both support multiple typed parameters and inferred return types. Narrowing handles a `typeof` equality test in a conditional expression.
+This path accepts a bounded grammar of semicolon-terminated declarations in .ts modules. It supports primitive unions, intersections of disjoint record fields, exact record keys and homogeneous arrays with nonnegative literal indices. Function declarations use a single return expression. Arrow functions use expression bodies. Both support multiple typed parameters and inferred return types. Narrowing handles a `typeof` equality test in a conditional expression.
 
 Generic aliases and functions support multiple parameters, nested records and arrays, and primitive union constraints. Calls can supply explicit type arguments or infer them from argument shapes. Inference falls back when multiple candidates compete for one variable. Conditional aliases can distribute over primitive unions, nest tests, keep the input constituent or discard it with `never`. Array element extraction supports the form `T extends (infer U)[] ? U : T`.
+
+### Type operators and overloads
+
+Pulsec can check the following declarations together in a strict module.
+
+```ts
+export type Flatten<T> = T extends (infer U)[] ? Flatten<U> : T;
+export type Fields<T> = { [K in keyof T]: boolean };
+export type Read<T, K extends keyof T> = T[K];
+export type Row = { id: number, label: string };
+export const flags: Fields<Row> = { id: true, label: false };
+export const column: keyof Row = 'label';
+export const pair: [Flatten<number[][]>, Read<Row, 'label'>] = [1, 'one'];
+export function value(x: number): number;
+export function value(x: string): string;
+export function value(x: number | string) { return x; }
+export const label: string = value(pair[1]);
+```
+
+Recursive array extraction peels up to 64 array layers. Mapped types can copy record fields or assign a fixed primitive type to each key. Finite string key sets can also map each key to itself. The checker handles `keyof typeof` on supported records, literal field access, `T[keyof T]` with primitive field types, and tuple access by position or `number`. Tuple literals require a tuple context. Optional and rest elements, arbitrary recursive aliases and key remapping use the compiler.
+
+Overloads require adjacent exported declarations, equal arity and a compatible implementation. Supported signatures use primitive parameters and returns. Direct string literal parameters take priority over general signatures. Calls with ambiguous widened arguments or unsupported signatures use the compiler. The implementation signature stays private to the overload set.
+
+### Local imports
 
 For local named imports, the native checker uses the compiler's resolved file and the signature of a previously verified module. For example, these three files can be checked without requesting per-file semantic diagnostics.
 

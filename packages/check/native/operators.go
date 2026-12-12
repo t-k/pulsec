@@ -197,6 +197,7 @@ func (s *shapeScope) attachOverloads(impl *shapeNode, decls []*shapeNode) bool {
 	if len(fn.vars) != 0 || fn.result.mask == 0 {
 		return false
 	}
+	var general []shapeSignature
 	for _, d := range decls {
 		if d.kids[0] != nil {
 			return false
@@ -209,10 +210,13 @@ func (s *shapeScope) attachOverloads(impl *shapeNode, decls []*shapeNode) bool {
 			return false
 		}
 		sig := shapeSignature{}
+		specialized := false
 		seen := map[string]bool{}
 		for i, a := range args {
 			input := s.resolve(a.kids[0])
-			if seen[a.text] || input == nil || input.mask == 0 || !s.fits(input, fn.inputs[i]) {
+			literal := a.kids[0].tag == "key"
+			specialized = specialized || literal
+			if seen[a.text] || input == nil || input.mask == 0 && !literal || fn.inputs[i].mask == 0 || !s.fits(input, fn.inputs[i]) {
 				return false
 			}
 			seen[a.text] = true
@@ -222,8 +226,14 @@ func (s *shapeScope) attachOverloads(impl *shapeNode, decls []*shapeNode) bool {
 		if sig.result == nil || sig.result.mask == 0 || !s.fits(sig.result, fn.result) {
 			return false
 		}
-		fn.overloads = append(fn.overloads, sig)
+		if specialized {
+			fn.overloads = append(fn.overloads, sig)
+		} else {
+			general = append(general, sig)
+		}
 	}
+	// TypeScript tries specialized literal signatures before ordinary ones.
+	fn.overloads = append(fn.overloads, general...)
 	s.funcs[impl.text] = fn
 	return true
 }
@@ -243,6 +253,18 @@ func (s *shapeScope) overloadedCall(sigs []shapeSignature, args []*shapeNode) *s
 next:
 	for _, sig := range sigs {
 		for i, t := range actual {
+			if keys := sig.inputs[i].keys; keys != nil {
+				if t.mask != 2 {
+					continue next
+				}
+				if args[i].tag != "literal" {
+					return nil
+				}
+				if !keys[args[i].raw] {
+					continue next
+				}
+				continue
+			}
 			if !s.fits(t, sig.inputs[i]) {
 				continue next
 			}
