@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 99, 'ts-pattern': 1, jose: 30 }
+const semanticBudget = { hono: 98, 'ts-pattern': 1, jose: 30 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,12 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/types.ts', 'Expect<T extends true> = T', 'Expect<T extends true> = true'],
+    ['utils/types.ts', 'JSONObject | JSONArray)[]', 'JSONObject | JSONArray)'],
+    ['utils/types.ts', 'toJSON(): infer J', 'toJSON(): infer Missing'],
+    ['utils/types.ts', 'InvalidToNull<T[number]>', "InvalidToNull<T['absent']>"],
+    ['utils/types.ts', 'TError = bigint | ReadonlyArray<bigint>', 'TError = bigint | ReadonlyArray<Missing>'],
+    ['utils/types.ts', 'Record<never, never>', 'Record<object, never>'],
     ['http-exception.ts', 'ContentfulStatusCode = 500', 'ContentfulStatusCode = 204'],
     ['http-exception.ts', 'options?.message', 'options.message'],
     ['http-exception.ts', 'headers: this.res.headers', 'headers: this.status'],

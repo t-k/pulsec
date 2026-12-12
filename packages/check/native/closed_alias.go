@@ -120,6 +120,9 @@ func (s symbolicScope) signature(n *ast.Node, inferred map[string]typeVariable) 
 		return false
 	}
 	if n.TypeParameterList() != nil {
+		if len(n.TypeParameters()) == 0 {
+			return false
+		}
 		s.vars = maps.Clone(s.vars)
 		for _, p := range n.TypeParameters() {
 			t := p.AsTypeParameterDeclaration()
@@ -140,6 +143,9 @@ func (s symbolicScope) signature(n *ast.Node, inferred map[string]typeVariable) 
 	var arg *ast.Node
 	if len(n.Parameters()) == 1 {
 		arg = n.Parameters()[0]
+		if s.strictAliases && arg.AsParameterDeclaration().DotDotDotToken != nil {
+			return inferred == nil && !n.ParameterList().HasTrailingComma() && arg.Modifiers() == nil && ast.IsIdentifier(arg.Name()) && validBinding(arg.Name().Text()) && arg.Initializer() == nil && arg.QuestionToken() == nil && arg.Type() != nil && arg.Type().Kind == ast.KindArrayType && check(arg.Type()) && n.Type().Kind != ast.KindTypePredicate && check(n.Type())
+		}
 		if !plainParameter(arg) || arg.Initializer() != nil || !validBinding(arg.Name().Text()) || !check(arg.Type()) {
 			return false
 		}

@@ -98,9 +98,9 @@ func (s symbolicScope) computedKey(n *ast.Node) *ast.Node {
 }
 
 func (s symbolicScope) dictionary(m *ast.Node) bool {
-	if m.Kind != ast.KindIndexSignature || m.Modifiers() != nil && !onlyModifier(m, ast.KindReadonlyKeyword) || len(m.Parameters()) != 1 || m.Type() == nil {
+	if m.Kind != ast.KindIndexSignature || m.Modifiers() != nil && !onlyModifier(m, ast.KindReadonlyKeyword) || len(m.Parameters()) != 1 || m.ParameterList().HasTrailingComma() || m.Type() == nil {
 		return false
 	}
 	p := m.Parameters()[0]
-	return plainParameter(p) && p.Initializer() == nil && simpleTypeName(p.Type()) == "PropertyKey" && s.builtin(p.Type()) == -1 && s.typ(m.Type()) != 0
+	return plainParameter(p) && p.Initializer() == nil && (simpleTypeName(p.Type()) == "PropertyKey" && s.builtin(p.Type()) == -1 || s.strictAliases && p.Type().Kind == ast.KindStringKeyword && validBinding(p.Name().Text())) && s.typ(m.Type()) != 0
 }

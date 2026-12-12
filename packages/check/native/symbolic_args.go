@@ -125,7 +125,7 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		if name == "Omit" && !s.keySet(args[1]) && !(s.closed && last&factKey != 0) {
 			return 0
 		}
-		if name == "Record" && first&factKey == 0 {
+		if name == "Record" && first&factKey == 0 && !(s.strictAliases && args[0].Kind == ast.KindNeverKeyword) {
 			return 0
 		}
 		if name == "Exclude" {
@@ -137,6 +137,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		return factValid
 	}
 	d := s.decls[name]
+	if s.strictAliases && d != nil && len(d.TypeParameters()) == 0 && n.TypeArgumentList() == nil && recursiveContainer(n, s.current) {
+		return factValid
+	}
 	if d == nil || ast.IsVariableDeclaration(d) || s.closed && d == s.current && (!s.delayed || len(d.TypeParameters()) == 0) || !s.closed && !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
 		return 0
 	}

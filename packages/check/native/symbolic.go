@@ -45,16 +45,21 @@ type symbolicScope struct {
 	symbols           map[string]bool
 	namespaces        map[string]*ast.SourceFile
 	closed            bool
+	strictAliases     bool
 	edges             map[*ast.Node][]*ast.Node
 	depth             int
 }
 
 func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
 	nodes := f.Statements.Nodes
-	if len(nodes) == 0 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !symbolicText(f) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
+	if len(nodes) == 0 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !symbolicText(f) {
 		return false
 	}
-	s := symbolicScope{results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
+	strict := p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue()
+	if strict && (len(f.Imports()) != 0 || !strictAliases(nodes)) {
+		return false
+	}
+	s := symbolicScope{strictAliases: strict, results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
 	s.externalInterface = func(file *ast.SourceFile, name string) bool {
 		sym := file.Locals[name]
 		if sym == nil || len(sym.Declarations) != 1 {
@@ -221,7 +226,7 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 				v.record = d
 			}
 			v.facts |= s.bound(c.ExtendsType)
-			if arrayBound(c.ExtendsType) {
+			if arrayBound(c.ExtendsType) || s.strictAliases && ast.IsTypeReferenceNode(c.ExtendsType) && hasName(c.ExtendsType.AsTypeReferenceNode().TypeName, "ReadonlyArray") && s.builtin(c.ExtendsType) == 1 {
 				v.facts |= factArray
 			}
 			yes.vars[key] = v

@@ -116,6 +116,24 @@ func (s symbolicScope) defaultFits(owner, bound, def *ast.Node, need typeFact) b
 		}
 		return need&factArray != 0 && def.Kind == ast.KindTupleType && len(def.AsTupleTypeNode().Elements.Nodes) == 0
 	}
+	if s.strictAliases && def.Kind == ast.KindUnionType {
+		for _, part := range alternatives(def) {
+			if ast.IsTypeReferenceNode(part) && hasName(part.AsTypeReferenceNode().TypeName, "ReadonlyArray") && s.builtin(part) == 1 && len(part.TypeArguments()) == 1 {
+				for _, p := range owner.TypeParameters() {
+					if p.Name().Text() == "ReadonlyArray" {
+						return false
+					}
+				}
+				part = part.TypeArguments()[0]
+			}
+			switch part.Kind {
+			case ast.KindStringKeyword, ast.KindNumberKeyword, ast.KindBigIntKeyword, ast.KindBooleanKeyword, ast.KindSymbolKeyword, ast.KindUndefinedKeyword:
+			default:
+				return false
+			}
+		}
+		return true
+	}
 	if def.Kind == ast.KindUnknownKeyword || def.Kind == ast.KindNeverKeyword || def.Kind == ast.KindLiteralType && ast.IsStringLiteral(def.AsLiteralTypeNode().Literal) {
 		return true
 	}

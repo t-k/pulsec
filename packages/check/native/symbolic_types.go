@@ -94,6 +94,9 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 		id := n.AsTypeReferenceNode().TypeName
 		if s.closed && hasName(id, "Record") && s.names.utilities && s.names.globals.unmodified("Record") && s.decls["Record"] == nil && s.namespaces["Record"] == nil && s.vars["Record"].facts == 0 {
 			a := n.TypeArguments()
+			if s.strictAliases && len(a) == 2 && a[0].Kind != ast.KindInferType && a[0].Kind != ast.KindAnyKeyword {
+				return s.typ(n) != 0
+			}
 			return len(a) == 2 && (a[0].Kind == ast.KindInferType || a[0].Kind == ast.KindAnyKeyword) && s.pattern(a[0], false, inferred) && s.pattern(a[1], false, inferred)
 		}
 		if ast.IsIdentifier(id) {
@@ -302,6 +305,13 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		if s.closed && v.record != nil && ast.IsTypeAliasDeclaration(v.record) && s.namespaceKey(a.IndexType) {
 			return factValid
 		}
+		if s.strictAliases {
+			for _, bound := range key.keys {
+				if simpleTypeName(s.filteredKeys(bound)) == obj {
+					return factValid
+				}
+			}
+		}
 		if key.indexes(obj) || keysFor(a.IndexType, obj) || v.facts&factArray != 0 && (key.facts&factNumber != 0 || a.IndexType.Kind == ast.KindNumberKeyword) {
 			return factValid
 		}
@@ -334,12 +344,21 @@ func (s symbolicScope) remap(n *ast.Node, param string) bool {
 		return false
 	}
 	c := n.AsConditionalTypeNode()
+	if s.strictAliases && c.TrueType.Kind == ast.KindNeverKeyword && simpleTypeName(c.FalseType) == param {
+		if filterSymbol(n, param) {
+			return true
+		}
+		if c.ExtendsType.Kind == ast.KindLiteralType && c.ExtendsType.AsLiteralTypeNode().Literal.Kind == ast.KindTrueKeyword {
+			return s.typ(c.CheckType) != 0
+		}
+	}
 	return simpleTypeName(c.CheckType) == param && s.keySet(c.ExtendsType) && c.TrueType.Kind == ast.KindNeverKeyword && simpleTypeName(c.FalseType) == param
 }
 
 func sameKeys(a, b *ast.Node) bool {
 	if isKeyOf(a) && isKeyOf(b) {
-		return simpleTypeName(a.AsTypeOperatorNode().Type) == simpleTypeName(b.AsTypeOperatorNode().Type)
+		key := simpleTypeName(a.AsTypeOperatorNode().Type)
+		return key != "" && key == simpleTypeName(b.AsTypeOperatorNode().Type)
 	}
 	if a.Kind != ast.KindIntersectionType || b.Kind != ast.KindIntersectionType {
 		return false
@@ -357,6 +376,10 @@ func sameKeys(a, b *ast.Node) bool {
 }
 
 func (s symbolicScope) fields(n *ast.Node, inferred map[string]typeVariable) bool {
+	if s.strictAliases && inferred != nil && len(n.Members()) == 1 && ast.IsMethodSignatureDeclaration(n.Members()[0]) {
+		m := n.Members()[0]
+		return ast.IsIdentifier(m.Name()) && m.Modifiers() == nil && m.QuestionToken() == nil && m.TypeParameterList() == nil && len(m.Parameters()) == 0 && s.signature(m, inferred)
+	}
 	if len(n.Members()) == 1 && s.tagField(n.Members()[0]) {
 		return true
 	}
