@@ -18,6 +18,12 @@ import (
 // Only accept closed ES modules. An unsupported file invalidates the entire
 // result since it might introduce declarations visible in another file.
 func inferProject(config *tsoptions.ParsedCommandLine, fs vfs.FS) ([]report, bool) {
+	return inferClosed(config, fs, false)
+}
+
+// The accepted grammar has no debugger or expression statements. Lint can
+// therefore skip both built-in visitors when every module passes this check.
+func inferClosed(config *tsoptions.ParsedCommandLine, fs vfs.FS, shapesOnly bool) ([]report, bool) {
 	opts := config.CompilerOptions()
 	if len(config.Errors) > 0 || len(config.ProjectReferences()) > 0 || len(config.FileNames()) == 0 {
 		return nil, false
@@ -46,6 +52,12 @@ func inferProject(config *tsoptions.ParsedCommandLine, fs vfs.FS) ([]report, boo
 		seen[key] = true
 		text, ok := fs.ReadFile(name)
 		if !ok || strings.ContainsAny(text, "@\\/") {
+			return nil, false
+		}
+		if opts.Strict == core.TSTrue && checkShapes(text) {
+			continue
+		}
+		if shapesOnly {
 			return nil, false
 		}
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, config.GetCurrentDirectory(), fs.UseCaseSensitiveFileNames())}, text, core.ScriptKindTS)

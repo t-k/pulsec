@@ -185,6 +185,11 @@ func (r request) analyze(fs vfs.FS) []report {
 	}
 	if r.mode == "lint" {
 		trace("lint")
+		if !r.reference {
+			if _, ok := inferClosed(config, host.FS(), true); ok {
+				return nil
+			}
+		}
 		return lintProject(config, host, r.rule)
 	}
 	if !r.reference && len(config.Errors) == 0 {
