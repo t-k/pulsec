@@ -1,0 +1,3 @@
+Target: module, missing, script, error
+Allow: yes, no
+Specifier: ts, bare

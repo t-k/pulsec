@@ -1,0 +1,11 @@
+Target	Allow	Specifier
+module	yes	ts
+module	no	ts
+module	no	bare
+missing	yes	ts
+error	yes	ts
+error	no	bare
+missing	no	bare
+script	no	bare
+script	yes	bare
+script	yes	ts
