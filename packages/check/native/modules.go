@@ -279,7 +279,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 
 // Only trust built-ins supplied by the embedded libraries. Global declarations
 // in skipped .d.ts files still participate in name resolution.
-type standardNames struct{ symbol, exclude, function, errorClass bool }
+type standardNames struct{ symbol, exclude, function, errorClass, collection, utilities bool }
 
 func standardBindings(files []*ast.SourceFile) standardNames {
 	var names, shadow standardNames
@@ -288,6 +288,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 		for _, name := range []string{"Error", "ErrorConstructor", "String", "StringConstructor", "JSON"} {
 			shadow.errorClass = shadow.errorClass || table[name] != nil
 		}
+		shadow.collection = shadow.collection || table["Map"] != nil || table["Set"] != nil
+		shadow.utilities = shadow.utilities || table["Extract"] != nil || table["Readonly"] != nil || table["Error"] != nil || table["PropertyKey"] != nil || table["Omit"] != nil || table["Exclude"] != nil
 		shadow.function = shadow.function || table["Function"] != nil
 		shadow.exclude = shadow.exclude || table["Exclude"] != nil
 	}
@@ -296,6 +298,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 			switch f.FileName() {
 			case bundled.LibPath() + "/lib.es2015.symbol.d.ts":
 				names.symbol = true
+			case bundled.LibPath() + "/lib.es2015.collection.d.ts":
+				names.collection = true
 			case bundled.LibPath() + "/lib.es5.d.ts":
 				names.exclude = true
 			}
@@ -314,7 +318,7 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 			}
 		}
 	}
-	return standardNames{errorClass: names.exclude && !shadow.errorClass, function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
+	return standardNames{collection: names.collection && !shadow.collection, utilities: names.exclude && !shadow.utilities, errorClass: names.exclude && !shadow.errorClass, function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
 }
 
 // Symbol initializers require an unshadowed standard constructor.
@@ -498,7 +502,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names)
+					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
 					local = errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}

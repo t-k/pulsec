@@ -225,6 +225,18 @@ func TestColdLinkedExports(t *testing.T) {
 	const imports = "import {Pair,Atom} from './dep';"
 	const alias = "export type PickOne<A,B>=[B] extends [Atom] ? Exclude<A,B> : Exclude<Pair<A,B>,B>;"
 	const types = "export type Atom=number|string;export type Pair<X,Y>={x:X,y:Y};"
+	t.Run("unused-type-diagnostic", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		writeAffected(t, "tsconfig.json", `{"compilerOptions":{"strict":true,"skipLibCheck":true,"types":[],"module":"esnext","moduleResolution":"bundler","target":"es2022","allowImportingTsExtensions":false,"noUnusedParameters":true}}`)
+		writeAffected(t, "dep.ts", types)
+		writeAffected(t, "app.ts", imports+strings.Replace(alias, "<A,B>", "<A,B,C>", 1))
+		var stats, ref moduleStats
+		out, status := runStats([]string{"check", "--json"}, &stats)
+		expected, code := runStats([]string{"check", "--reference", "--json"}, &ref)
+		if status != 1 || status != code || string(out) != string(expected) || !strings.Contains(string(out), "6196") || stats.Semantic == 0 {
+			t.Fatalf("%s %s %+v", out, expected, stats)
+		}
+	})
 	const values = "export const fn=()=>1; export function other(){return 2}"
 	const object = "import {fn,other} from './dep'; export const api={other,fn}"
 	for _, tc := range []struct {
@@ -233,7 +245,7 @@ func TestColdLinkedExports(t *testing.T) {
 	}{
 		{"conditional", types, imports + alias, true},
 		{"constraint", strings.Replace(types, "X,Y", "X extends number,Y", 1), imports + alias, false},
-		{"unused-generic", types, imports + strings.Replace(alias, "<A,B>", "<A,B,C>", 1), false},
+		{"unused-generic", types, imports + strings.Replace(alias, "<A,B>", "<A,B,C>", 1), true},
 		{"arity", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A>", 1), false},
 		{"unknown", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A,X>", 1), false},
 		{"recursive", "import {PickOne} from './app';" + strings.Replace(types, "{x:X,y:Y}", "PickOne<X,Y>", 1), imports + alias, false},

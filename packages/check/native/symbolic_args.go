@@ -1,0 +1,145 @@
+package main
+
+import "github.com/microsoft/typescript-go/internal/ast"
+
+// Only admit constraints whose full requirements can be represented.
+func boundFact(n *ast.Node) typeFact {
+	if n == nil {
+		return factValid
+	}
+	switch n.Kind {
+	case ast.KindAnyKeyword, ast.KindUnknownKeyword:
+		return factValid
+	case ast.KindObjectKeyword:
+		return factValid | factObject
+	case ast.KindBooleanKeyword:
+		return factValid | factBool
+	case ast.KindNumberKeyword:
+		return factValid | factNumber
+	case ast.KindTypeOperator:
+		op := n.AsTypeOperatorNode()
+		if op.Operator == ast.KindReadonlyKeyword && op.Type.Kind == ast.KindArrayType {
+			return boundFact(op.Type) &^ factMutable
+		}
+	case ast.KindArrayType:
+		switch n.AsArrayTypeNode().ElementType.Kind {
+		case ast.KindAnyKeyword, ast.KindUnknownKeyword:
+			return factValid | factArray | factMutable
+		case ast.KindBooleanKeyword:
+			return factValid | factArray | factMutable | factBoolArray
+		}
+	}
+	return 0
+}
+
+func (s symbolicScope) builtin(n *ast.Node) int {
+	id := n.AsTypeReferenceNode().TypeName
+	if !ast.IsIdentifier(id) || s.decls[id.Text()] != nil {
+		return 0
+	}
+	if _, ok := s.vars[id.Text()]; ok {
+		return 0
+	}
+	if s.names.utilities {
+		switch id.Text() {
+		case "Extract", "Exclude", "Omit":
+			return 2
+		case "Error", "PropertyKey":
+			return -1
+		case "Readonly":
+			return 1
+		}
+	}
+	if s.names.collection {
+		switch id.Text() {
+		case "Map":
+			return 2
+		case "Set":
+			return 1
+		}
+	}
+	return 0
+}
+
+func (s symbolicScope) reference(n *ast.Node) typeFact {
+	id := n.AsTypeReferenceNode().TypeName
+	if !ast.IsIdentifier(id) {
+		return 0
+	}
+	name := id.Text()
+	if v, ok := s.vars[name]; ok {
+		if n.TypeArgumentList() != nil {
+			return 0
+		}
+		return v.facts
+	}
+	args := n.TypeArguments()
+	if arity := s.builtin(n); arity == -1 {
+		if n.TypeArgumentList() == nil {
+			return factValid
+		}
+		return 0
+	} else if arity > 0 {
+		if len(args) != arity {
+			return 0
+		}
+		if name == "Omit" && !s.keySet(args[1]) {
+			return 0
+		}
+		var last typeFact
+		for _, arg := range args {
+			last = s.typ(arg)
+			if last == 0 {
+				return 0
+			}
+		}
+		if name == "Extract" {
+			return last
+		}
+		return factValid
+	}
+	d := s.decls[name]
+	if d == nil || !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
+		return 0
+	}
+	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !s.dependent(n) {
+		return 0
+	}
+	params := d.TypeParameters()
+	if len(args) > len(params) || len(args) == 0 && n.TypeArgumentList() != nil {
+		return 0
+	}
+	for i, p := range params {
+		t := p.AsTypeParameterDeclaration()
+		if i >= len(args) {
+			if t.DefaultType == nil {
+				return 0
+			}
+			continue
+		}
+		arg := args[i]
+		f := s.typ(arg)
+		if f == 0 {
+			return 0
+		}
+		if isKeyOf(t.Constraint) {
+			key := simpleTypeName(t.Constraint.AsTypeOperatorNode().Type)
+			found := false
+			for j := 0; j < i; j++ {
+				if params[j].Name().Text() == key && s.vars[simpleTypeName(arg)].indexes(simpleTypeName(args[j])) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return 0
+			}
+		} else if need := s.bound(t.Constraint); need == 0 || f&need != need {
+			return 0
+		}
+	}
+	if ast.IsInterfaceDeclaration(d) {
+		return factValid
+	}
+	return factValid | s.aliasFacts(d)
+}
