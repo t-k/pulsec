@@ -11,6 +11,34 @@ const MAX_IDLE_TIMEOUT_MS = 2147483647;
 // Below this total byte threshold, worker IPC outweighs parallel compile speedup.
 const PARALLEL_BYTE_THRESHOLD = 65536;
 
+// Wall times are scheduling hints only. Retain neither source nor outputs.
+const HISTORY_LIMIT = 4096;
+let history = new Map();
+
+function estimateFromHistory(prepared, shared, previous) {
+  let measured = 0;
+  let units = 0;
+  for (const item of prepared) {
+    // Snapshot option getters once before sending the same values to workers.
+    if (item.options !== undefined) item.options = { ...item.options };
+    const o = item.options ? { ...shared, ...item.options } : shared ?? {};
+    const key = JSON.stringify([item.file, item.byteLen, item.isStr,
+      o.mode, o.target, o.module, o.jsx, o.sourceMap, o.experimentalDecorators,
+      o.emitDecoratorMetadata, o.useDefineForClassFields, o.certification, o.certify, o.fallback]);
+    if (key.length > 4096) continue;
+    item.historyKey = key;
+    item.cost = previous.get(key);
+    if (item.cost !== undefined) {
+      measured += item.cost;
+      units += item.byteLen + 256;
+    }
+  }
+  // Estimate unknown files in the same units as the available observations.
+  if (!units) return false;
+  for (const item of prepared) item.cost ??= (item.byteLen + 256) * measured / units;
+  return true;
+}
+
 let pool = [];
 let nextJobId = 1;
 let idleTimer = null;
@@ -59,6 +87,8 @@ function scheduleIdleCleanup() {
 }
 
 async function disposeCompilePool() {
+  // Detach before draining so a late reply cannot repopulate the new pool.
+  history = new Map();
   clearIdleTimer();
   const idleSlots = [];
   for (let i = pool.length - 1; i >= 0; i--) {
@@ -126,7 +156,7 @@ function ensurePool(size) {
         else scheduleIdleCleanup();
       }
       if (msg.error !== undefined) job.reject(reviveWorkerError(msg.error));
-      else job.resolve(msg.results);
+      else job.resolve(msg.results, msg.durations);
     });
     worker.on('error', err => {
       slot.closed = true;
@@ -164,15 +194,21 @@ function extractSharedOptions(options) {
   if (options === undefined || options === null) return undefined;
   if (typeof options !== 'object') throw new TypeError('Expected options to be an object');
   const { concurrency: _c, idleTimeout: _t, ...rest } = options;
-  return Object.keys(rest).length > 0 ? rest : undefined;
+  return rest;
 }
 
-async function compileBatch(entries, options, compileSync) {
+async function compileBatch(entries, options, compileSync, estimateCost) {
   if (!Array.isArray(entries)) {
     throw new TypeError('Expected an array of { file, source } entries');
   }
   const n = entries.length;
-  const sharedOptions = extractSharedOptions(options);
+  const rawOptions = extractSharedOptions(options);
+  const scheduling = rawOptions?.scheduling;
+  if (scheduling !== undefined && scheduling !== 'bytes' && scheduling !== 'history') {
+    throw new TypeError("scheduling must be 'bytes' or 'history'");
+  }
+  if (rawOptions) delete rawOptions.scheduling;
+  const sharedOptions = rawOptions && Object.keys(rawOptions).length ? rawOptions : undefined;
   const rawConcurrency = options && typeof options === 'object' ? options.concurrency : undefined;
   const rawIdleTimeout = options && typeof options === 'object' ? options.idleTimeout : undefined;
   if (rawIdleTimeout !== undefined) {
@@ -235,18 +271,28 @@ async function compileBatch(entries, options, compileSync) {
   // When concurrency is not explicitly pinned, cap workers to ceil(totalLoad / 65536) (min 2,
   // where totalLoad counts UTF-16 code units for strings and bytes for Uint8Arrays) so many-core
   // hosts do not over-spawn workers and pay extra IPC wakeups on small/medium batches.
-  const order = prepared.slice().sort((a, b) => b.byteLen - a.byteLen);
+  // The internal benchmark may supply a static estimator for comparison.
+  // Costs never change packed buffer offsets or the automatic worker cap.
+  const profile = scheduling === 'history';
+  const previous = history;
+  const weighted = estimateCost || (profile && estimateFromHistory(prepared, sharedOptions, previous));
+  if (weighted) {
+    if (estimateCost) for (const item of prepared) item.cost = estimateCost(item);
+    prepared.sort((a, b) => b.cost - a.cost);
+  } else {
+    prepared.sort((a, b) => b.byteLen - a.byteLen);
+  }
   const autoCap = rawConcurrency === undefined ? Math.max(2, Math.ceil(totalBytes / 65536)) : concurrency;
   const workerCount = Math.min(concurrency, n, autoCap);
   const buckets = Array.from({ length: workerCount }, () => ({ items: [], load: 0, rawBytes: 0, hasBinary: false }));
 
-  for (const item of order) {
+  for (const item of prepared) {
     let best = buckets[0];
     for (let b = 1; b < workerCount; b++) {
       if (buckets[b].load < best.load) best = buckets[b];
     }
     best.items.push(item);
-    best.load += item.byteLen + 256;
+    best.load += weighted ? item.cost : item.byteLen + 256;
     if (!item.isStr) {
       best.rawBytes += item.byteLen;
       best.hasBinary = true;
@@ -303,9 +349,11 @@ async function compileBatch(entries, options, compileSync) {
 
       promises.push(new Promise((resolve, reject) => {
         slot.pending.set(id, {
-          resolve: chunkResults => {
+          resolve: (chunkResults, durations) => {
             for (let i = 0; i < bucket.items.length; i++) {
-              results[bucket.items[i].index] = chunkResults[i];
+              const item = bucket.items[i];
+              results[item.index] = chunkResults[i];
+              if (durations && item.historyKey !== undefined) item.duration = durations[i];
             }
             resolve();
           },
@@ -314,7 +362,7 @@ async function compileBatch(entries, options, compileSync) {
         slot.worker.ref();
         const transfer = packed ? [packed.buffer] : undefined;
         try {
-          slot.worker.postMessage({ id, items: wireItems, packedBytes: packed, sharedOptions }, transfer);
+          slot.worker.postMessage({ id, items: wireItems, packedBytes: packed, sharedOptions, profile }, transfer);
         } catch (err) {
           slot.pending.delete(id);
           reject(err);
@@ -336,6 +384,15 @@ async function compileBatch(entries, options, compileSync) {
   }
 
   await Promise.all(promises);
+  if (profile && previous === history) {
+    for (const item of prepared) {
+      if (!(item.duration > 0)) continue;
+      const key = item.historyKey;
+      history.delete(key);
+      if (history.size >= HISTORY_LIMIT) history.delete(history.keys().next().value);
+      history.set(key, item.duration);
+    }
+  }
   return results;
 }
 
