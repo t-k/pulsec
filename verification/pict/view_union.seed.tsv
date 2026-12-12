@@ -1,0 +1,5 @@
+Assign	Result	Field
+both	nullable	valid
+missing	nullable	valid
+both	required	valid
+both	nullable	wrong

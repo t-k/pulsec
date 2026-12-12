@@ -7,7 +7,9 @@ import (
 )
 
 func (b byteBlock) checkBuffer(sig byteSignature) bool {
-	b.owner = sig.fn.Name().Text()
+	if ast.IsFunctionDeclaration(sig.fn) {
+		b.owner = sig.fn.Name().Text()
+	}
 	b.async = sig.async
 	for i, p := range sig.fn.Parameters() {
 		if !b.bind(p.Name(), sig.params[i], true) {
@@ -27,12 +29,37 @@ func (b byteBlock) bufferStatement(n *ast.Node, depth int) bool {
 			return false
 		}
 		list := n.AsVariableStatement().DeclarationList
+		if b.scope.inputAlias != "" && len(list.AsVariableDeclarationList().Declarations.Nodes) == 1 && list.AsVariableDeclarationList().Declarations.Nodes[0].Type() != nil {
+			return b.viewDeclaration(list)
+		}
+		if list.Flags&ast.NodeFlagsBlockScoped == ast.NodeFlagsConst && len(list.AsVariableDeclarationList().Declarations.Nodes) == 1 && ast.IsArrayBindingPattern(list.AsVariableDeclarationList().Declarations.Nodes[0].Name()) {
+			return b.awaitAll(list)
+		}
 		if d := dictionaryConst(list); d != nil && d.Type() == nil && d.Initializer() != nil && ast.IsArrayLiteralExpression(d.Initializer()) && len(d.Initializer().Elements()) == 0 {
 			return b.bind(d.Name(), byteChunks, false)
 		}
 		return b.declarations(list, false)
+	case ast.KindWhileStatement:
+		if depth != 0 {
+			return false
+		}
+		w := n.AsWhileStatement()
+		if !ast.IsPostfixUnaryExpression(w.Expression) || !b.step(w.Expression, 0) || !ast.IsBlock(w.Statement) {
+			return false
+		}
+		stmts := w.Statement.AsBlock().Statements.Nodes
+		if len(stmts) != 1 || !ast.IsIfStatement(stmts[0]) || !ast.IsBinaryExpression(stmts[0].AsIfStatement().Expression) {
+			return false
+		}
+		return b.bufferStatement(stmts[0], depth+1)
 	case ast.KindIfStatement:
 		c := n.AsIfStatement()
+		if depth == 0 && b.scope.inputAlias != "" && b.viewBranch(c) {
+			return true
+		}
+		if depth == 0 && b.viewGuard(c) {
+			return true
+		}
 		if c.ElseStatement != nil {
 			return false
 		}
@@ -106,6 +133,8 @@ func (b byteBlock) bufferStatement(n *ast.Node, depth int) bool {
 			return false
 		}
 		switch op.OperatorToken.Kind {
+		case ast.KindBarEqualsToken:
+			return v.kind == localNumber && b.expr(op.Left, 0) == localNumber && b.expr(op.Right, 0) == localNumber
 		case ast.KindPlusEqualsToken:
 			return (v.kind == localNumber || v.kind == localString) && b.expr(op.Left, 0) == b.expr(op.Right, 0)
 		case ast.KindEqualsToken:
@@ -125,7 +154,9 @@ func (b byteBlock) test(n *ast.Node, depth int) bool {
 		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
 			return b.test(op.Left, depth+1) && b.test(op.Right, depth+1)
 		case ast.KindEqualsEqualsEqualsToken:
-			return ast.IsTypeOfExpression(op.Left) && b.expr(op.Left.Expression(), 0) == localString && ast.IsStringLiteral(op.Right) && op.Right.Text() == "string"
+			if ast.IsTypeOfExpression(op.Left) {
+				return b.expr(op.Left.Expression(), 0) == localString && ast.IsStringLiteral(op.Right) && op.Right.Text() == "string"
+			}
 		}
 	}
 	return b.expr(n, 0) == localBoolean

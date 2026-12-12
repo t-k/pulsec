@@ -1,0 +1,6 @@
+Fallback	Guard	Input
+set	both	text
+missing	both	text
+set	first	text
+set	reversed	text
+set	both	number

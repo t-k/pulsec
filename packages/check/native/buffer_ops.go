@@ -95,7 +95,7 @@ func byteOperator(op ast.Kind, a, c localType) localType {
 		return 0
 	}
 	switch op {
-	case ast.KindMinusToken, ast.KindPlusToken, ast.KindSlashToken, ast.KindPercentToken, ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindAmpersandToken, ast.KindAsteriskAsteriskToken:
+	case ast.KindCaretToken, ast.KindMinusToken, ast.KindPlusToken, ast.KindSlashToken, ast.KindPercentToken, ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindAmpersandToken, ast.KindAsteriskAsteriskToken:
 		return localNumber
 	case ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken, ast.KindLessThanToken, ast.KindLessThanEqualsToken:
 		return localBoolean
@@ -179,7 +179,12 @@ func (b byteBlock) invoke(sig byteSignature, args []*ast.Node, depth int) localT
 			return 0
 		}
 	}
-	if sig.result == localVoid {
+	if ast.IsArrowFunction(sig.fn) {
+		key := sig.fn.Parent.Name().Text()
+		if _, private := b.scope.constants[key]; private && key != b.owner {
+			b.scope.constants[key] = true
+		}
+	} else if sig.result == localVoid {
 		key := sig.fn.Name().Text()
 		if key != b.owner {
 			b.scope.constants[key] = true

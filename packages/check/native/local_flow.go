@@ -10,7 +10,7 @@ import (
 
 // Primitive unions are represented by bit sets. Zero means that we could
 // not prove a type, so it must never satisfy an assignment.
-type localType uint32
+type localType uint64
 
 const (
 	localString localType = 1 << iota

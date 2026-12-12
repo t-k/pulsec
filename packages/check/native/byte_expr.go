@@ -16,21 +16,34 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		if v == nil {
 			v = b.scope.values[n.Text()]
 		}
-		if v != nil {
+		if v != nil && !v.pending {
 			v.used = true
 			return v.kind
 		}
 	case ast.KindTrueKeyword, ast.KindFalseKeyword:
 		return localBoolean
 	case ast.KindAwaitExpression:
-		if b.async && sub(n.Expression()) == byteDigest {
-			return byteBuffer
+		if b.async {
+			switch sub(n.Expression()) {
+			case byteDigest:
+				return byteBuffer
+			case byteTextTask:
+				return localString | localNull
+			}
 		}
+	case ast.KindNullKeyword:
+		return localNull
 	case ast.KindStringLiteral:
 		return localString
 	case ast.KindNumericLiteral:
 		return localNumber
 	case ast.KindPropertyAccessExpression:
+		if b.scope.recordFields != nil && memberOf(n, ast.KindIdentifier) && sub(n.Expression()) == byteRecord {
+			return b.scope.recordFields[n.Name().Text()] &^ localOptional
+		}
+		if n.AsPropertyAccessExpression().QuestionDotToken == nil && hasName(n.Name(), "byteLength") && sub(n.Expression()).fits(byteBuffer|byteDataView) {
+			return localNumber
+		}
 		if n.AsPropertyAccessExpression().QuestionDotToken == nil && hasName(n.Name(), "headers") && sub(n.Expression()) == byteRequest {
 			return byteHeaders
 		}
@@ -50,11 +63,34 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindBinaryExpression:
 		x := n.AsBinaryExpression()
-		if (x.OperatorToken.Kind == ast.KindBarBarToken || x.OperatorToken.Kind == ast.KindQuestionQuestionToken) && sub(x.Left) == localString|localNull && sub(x.Right) == localString {
+		a, c := sub(x.Left), sub(x.Right)
+		if (x.OperatorToken.Kind == ast.KindBarBarToken || x.OperatorToken.Kind == ast.KindQuestionQuestionToken) && a == localString|localNull && c == localString {
 			return localString
 		}
-		return byteOperator(x.OperatorToken.Kind, sub(x.Left), sub(x.Right))
+		switch x.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+			if a == localBoolean && c == localBoolean {
+				return localBoolean
+			}
+		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
+			wide := ast.IsCallExpression(x.Left) || ast.IsPropertyAccessExpression(x.Left) || ast.IsIdentifier(x.Left) && b.vars[x.Left.Text()] != nil && b.vars[x.Left.Text()].mutable
+			if a == c && (a == byteBuffer || a == localNumber && wide) {
+				return localBoolean
+			}
+		}
+		return byteOperator(x.OperatorToken.Kind, a, c)
 	case ast.KindNewExpression:
+		if b.owner != "" && n.TypeArgumentList() == nil {
+			if hasName(n.Expression(), "DataView") && len(n.Arguments()) == 1 && sub(n.Arguments()[0]) == byteBuffer && b.scope.globals.unmodified("DataView") && b.scope.globals.unmodified("DataViewConstructor") {
+				return byteDataView
+			}
+			if hasName(n.Expression(), "TextDecoder") && len(n.Arguments()) == 1 && ast.IsStringLiteral(n.Arguments()[0]) && b.scope.globals.constructible("TextDecoder") && b.scope.globals.unmodified("AllowSharedBufferSource") {
+				return byteDecoder
+			}
+			if hasName(n.Expression(), "Response") && len(n.Arguments()) == 2 && sub(n.Arguments()[0]) == byteBuffer && b.responseOptions(n.Arguments()[1], depth+1) {
+				return flowResponse
+			}
+		}
 		if len(n.Arguments()) != 1 {
 			return 0
 		}
@@ -79,7 +115,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindConditionalExpression:
 		c := n.AsConditionalExpression()
-		if ast.IsIdentifier(c.Condition) && sub(c.Condition) == localBoolean {
+		if (ast.IsIdentifier(c.Condition) || ast.IsBinaryExpression(c.Condition)) && sub(c.Condition) == localBoolean {
 			left, right := sub(c.WhenTrue), sub(c.WhenFalse)
 			if left != 0 && right != 0 {
 				return left | right
@@ -116,6 +152,12 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			return left | right
 		}
 	case ast.KindCallExpression:
+		if b.scope.inputAlias != "" && plainViewCall(n, 1) && memberOf(n.Expression(), ast.KindCallExpression) && hasName(n.Expression().Name(), "join") && b.mappedString(n, depth) {
+			return localString
+		}
+		if len(n.Arguments()) == 0 && n.TypeArgumentList() == nil && n.AsCallExpression().QuestionDotToken == nil && memberOf(n.Expression(), ast.KindIdentifier) && hasName(n.Expression().Name(), "formData") && sub(n.Expression().Expression()) == flowResponse {
+			return byteFormPromise
+		}
 		if n.TypeArgumentList() != nil || n.AsCallExpression().QuestionDotToken != nil || len(n.Arguments()) < 1 || len(n.Arguments()) > 3 {
 			return 0
 		}
@@ -129,6 +171,14 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 				return 0
 			}
 			sig := b.scope.signature(key)
+			if sig.params != nil && sig.async && sig.result == localString|localNull && len(args) == len(sig.params) {
+				for i, a := range args {
+					if !sub(a).fits(sig.params[i]) {
+						return 0
+					}
+				}
+				return byteTextTask
+			}
 			if sig.params != nil {
 				return b.invoke(sig, args, depth)
 			}
@@ -141,6 +191,9 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			return 0
 		}
 		recv, key := fn.Expression(), fn.Name().Text()
+		if key == "digest" && len(args) == 2 && b.scope.inputAlias != "" && b.recordDigest(recv, args, depth) {
+			return byteDigest
+		}
 		if len(args) > 2 {
 			return 0
 		}
@@ -149,8 +202,11 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 				return v
 			}
 		}
+		if len(args) == 2 && key == "max" && hasName(recv, "Math") && b.scope.globals.unmodified("Math") && sub(args[0]) == localNumber && sub(args[1]) == localNumber {
+			return localNumber
+		}
 		if len(args) == 2 {
-			if key == "replace" && sub(recv) == localString && args[0].Kind == ast.KindRegularExpressionLiteral && b.scope.globals.unmodified("RegExp") && validRegexp(b.scope.links.home, args[0], b.scope.links.program.Options().GetEmitScriptTarget()) && (ast.IsStringLiteral(args[1]) || byteReplacement(args[1])) {
+			if key == "replace" && sub(recv) == localString && args[0].Kind == ast.KindRegularExpressionLiteral && b.scope.globals.unmodified("RegExp") && validRegexp(b.scope.links.home, args[0], b.scope.links.program.Options().GetEmitScriptTarget()) && (ast.IsStringLiteral(args[1]) || byteReplacement(args[1]) || byteCaseMap(args[1])) {
 				return localString
 			}
 			return 0
@@ -164,6 +220,10 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		case "get":
 			if arg == localString && sub(recv) == byteHeaders {
 				return localString | localNull
+			}
+		case "getUint8":
+			if arg == localNumber && sub(recv) == byteDataView {
+				return localNumber
 			}
 		case "charCodeAt":
 			if sub(recv) == localString && arg == localNumber {
@@ -180,7 +240,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			if key == "encode" && arg == localString && sub(recv) == byteEncoder {
 				return byteView
 			}
-			if key == "decode" && arg.fits(byteViews) && sub(recv) == byteDecoder {
+			if key == "decode" && arg.fits(byteViews|byteBuffer) && sub(recv) == byteDecoder {
 				return localString
 			}
 			d := b.scope.external(recv.Text())

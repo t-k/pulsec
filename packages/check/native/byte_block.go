@@ -88,7 +88,8 @@ func (b byteBlock) body(n *ast.Node) bool {
 	if b.fields != nil {
 		return objectFits(ret.Expression(), b.fields, 0, b.expr)
 	}
-	return b.expr(ret.Expression(), 0).fits(b.result)
+	t := b.expr(ret.Expression(), 0)
+	return t == byteNever || t.fits(b.result)
 }
 
 func (b byteBlock) failure(c *ast.CatchClause) bool {

@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 109, 'ts-pattern': 3, jose: 34 }
+const semanticBudget = { hono: 107, 'ts-pattern': 3, jose: 34 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/buffer.ts', 'va.getUint8(i)', 'va.getUint8(a)'],
+    ['utils/buffer.ts', 'hashFunction(a)', 'hashFunction(1)'],
+    ['utils/buffer.ts', 'const [sa, sb]', 'const [sa, sb, extra]'],
+    ['utils/buffer.ts', 'return response.formData()', 'return response.text()'],
+    ['utils/crypto.ts', 'createHash(data, algorithm)', 'createHash(data, 1)'],
+    ['utils/crypto.ts', 'name: algorithm.name', 'name: algorithm.missing'],
+    ['utils/crypto.ts', 'sourceBuffer = data', 'void data'],
+    ['utils/crypto.ts', '.slice(-2)', ".slice('x')"],
     ['utils/basic-auth.ts', 'if (!userPass)', 'if (userPass)'],
     ['utils/basic-auth.ts', 'decodeBase64(match[1])', 'decodeBase64(123)'],
     ['utils/basic-auth.ts', 'username: userPass[1]', 'username: userPass[false]'],
