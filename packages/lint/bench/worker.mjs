@@ -18,12 +18,13 @@ if (engine === 'eslint') {
   const ruleId = typed ? '@typescript-eslint/no-floating-promises' : 'no-debugger';
   const lint = new ESLint({
     overrideConfigFile: true,
+    allowInlineConfig: false,
     overrideConfig: [{
       files: ['**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'],
       languageOptions: { parser: ts.parser, parserOptions: typed ? { project: tsconfig } : {} },
       plugins: { '@typescript-eslint': ts.plugin },
       rules: { [ruleId]: 'error' },
-      linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'off' },
+      linterOptions: { reportUnusedDisableDirectives: 'off' },
     }],
   });
   run = async () => (await lint.lintFiles(targets)).flatMap(result => result.messages.map(message => {

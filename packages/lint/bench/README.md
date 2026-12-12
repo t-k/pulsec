@@ -19,3 +19,5 @@ The syntax case runs only `no-debugger`. The typed case checks floating promises
 Each JSON line covers one corpus and rule. Cold measurements rotate fresh processes, including startup, loading and output serialization. Oxlint is measured through its CLI. The JS engines run through a Node worker that calls their APIs. Warm measurements use separate processes per engine, exclude the first run, and report wall time, CPU time and the process peak RSS. Oxlint has no warm API result here. Quantiles use nearest ranks. Use many rounds for tail estimates.
 
 The runner checks the sorted multiset of file names and UTF-16 start positions on every pass. It rejects parser failures and mismatches before publishing timings for the case. A match only establishes agreement for these inputs and locations. For example, handling rejection callbacks may differ between implementations. Investigate any mismatch before comparing that case.
+
+The separate prevalidated syntax profile assumes syntactically valid inputs. It can avoid loading TypeScript when there are no keyword candidates. It omits parse diagnostics on skipped files, so compare the default profile for full syntax checks.

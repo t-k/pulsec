@@ -54,6 +54,9 @@ jobs:
       - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
+      - name: Build the optional lint matcher
+        if: runner.os != 'Windows'
+        run: node packages/lint/native/build.mjs
       - name: Test workspace packages (@pulsec/node, @pulsec/vite, @pulsec/vitest, @pulsec/dts, @pulsec/analyzer, @pulsec/minifier, @pulsec/bundler, @pulsec/lint)
         run: |
           node --test packages/node/test/*.test.mjs packages/vite/test/*.test.mjs packages/vitest/test/*.test.mjs packages/dts/test/*.test.mjs packages/analyzer/test/*.test.mjs packages/minifier/test/*.test.mjs packages/bundler/test/*.test.mjs packages/lint/test/*.test.mjs editors/vscode/extension.test.cjs
