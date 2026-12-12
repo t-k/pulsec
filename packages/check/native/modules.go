@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/bundled"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
@@ -272,10 +273,127 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 	return local == "" || used
 }
 
+// Only trust built-ins supplied by the embedded libraries. Global declarations
+// in skipped .d.ts files still participate in name resolution.
+type standardNames struct{ symbol, exclude bool }
+
+func standardBindings(files []*ast.SourceFile) standardNames {
+	var names, shadow standardNames
+	inspect := func(table ast.SymbolTable) {
+		shadow.symbol = shadow.symbol || table["Symbol"] != nil || table["SymbolConstructor"] != nil
+		shadow.exclude = shadow.exclude || table["Exclude"] != nil
+	}
+	for _, f := range files {
+		if bundled.IsBundled(f.FileName()) {
+			switch f.FileName() {
+			case bundled.LibPath() + "/lib.es2015.symbol.d.ts":
+				names.symbol = true
+			case bundled.LibPath() + "/lib.es5.d.ts":
+				names.exclude = true
+			}
+			continue
+		}
+		if !ast.IsExternalModule(f) {
+			inspect(f.Locals)
+		}
+		for _, m := range f.ModuleAugmentations {
+			if ast.IsGlobalScopeAugmentation(m.Parent) {
+				sym := m.Parent.Symbol()
+				if sym == nil {
+					return standardNames{}
+				}
+				inspect(sym.Exports)
+			}
+		}
+	}
+	return standardNames{symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
+}
+
+// Accept only exported constants with closed initializers and type queries
+// that refer to an earlier constant in this module.
+func symbolConstants(f *ast.SourceFile) (ok bool) {
+	text := f.Text()
+	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, bad := r.(shapeUnsupported); !bad {
+				panic(r)
+			}
+			ok = false
+		}
+	}()
+	p := shapeParser{rest: text, comments: true}
+	p.next()
+	values, types := map[string]bool{}, map[string]bool{}
+	sawSymbol := false
+	for p.take("export") {
+		if p.take("const") {
+			name := p.ident()
+			if values[name] {
+				return false
+			}
+			unique := p.take(":")
+			if unique {
+				p.need("unique")
+				p.need("symbol")
+			}
+			p.need("=")
+			if p.take("Symbol") {
+				sawSymbol = true
+				registry := p.take(".")
+				if registry {
+					p.need("for")
+				}
+				p.need("(")
+				if registry || p.tok != ")" {
+					if !p.stringLiteral() {
+						return false
+					}
+				}
+				p.need(")")
+			} else if unique || !p.stringLiteral() {
+				return false
+			}
+			values[name] = true
+		} else {
+			p.need("type")
+			if p.newline {
+				return false
+			}
+			name := p.ident()
+			if types[name] {
+				return false
+			}
+			p.need("=")
+			p.need("typeof")
+			if !values[p.ident()] {
+				return false
+			}
+			types[name] = true
+		}
+		if !p.take(";") && p.tok != "" && !p.newline {
+			return false
+		}
+	}
+	return sawSymbol && p.tok == ""
+}
+
+func (p *shapeParser) stringLiteral() bool {
+	if len(p.tok) < 2 || p.tok[0] != '\'' && p.tok[0] != '"' {
+		return false
+	}
+	p.next()
+	return true
+}
+
 func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
+	var names standardNames
 	if enabled {
+		names = standardBindings(files)
 		for _, f := range files {
 			for _, m := range f.ModuleAugmentations {
 				if !ast.IsStringLiteral(m) {
@@ -312,7 +430,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				stats.Forwarded++
 				continue
 			}
-			if independent && checked.verify(p, f) || len(f.Imports()) == 0 && (literalSets(f.Text()) || independent && safeModuleText(f.Text()) && constantModule(f.Text())) {
+			if independent && checked.verify(p, f) || len(f.Imports()) == 0 && (literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())) {
 				stats.Independent++
 				continue
 			}
@@ -339,9 +457,9 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	return ds
 }
 
-// A public string union may refer to private literal sets. Restricting
-// references to this one direction rules out cycles and unused locals.
-func literalSets(text string) (ok bool) {
+// Public unions can use earlier exports and private literal sets. Private
+// sets have no references, so forward references cannot form cycles.
+func literalSets(text string, exclude bool) (ok bool) {
 	if len(text) > 1<<16 || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
 		return false
 	}
@@ -361,6 +479,7 @@ func literalSets(text string) (ok bool) {
 	public := map[string]bool{}
 	used := map[string]bool{}
 	enums := map[string]bool{}
+	usesExclude := false
 	for p.tok != "" {
 		exported := p.take("export")
 		if exported && p.take("enum") {
@@ -404,7 +523,17 @@ func literalSets(text string) (ok bool) {
 			return false
 		}
 		p.need("=")
-		if exported && p.take("keyof") {
+		if exported && exclude && p.take("Exclude") {
+			p.need("<")
+			left := p.ident()
+			p.need(",")
+			right := p.ident()
+			p.need(">")
+			if !public[left] || !public[right] || left == name || right == name || public["Exclude"] {
+				return false
+			}
+			usesExclude = true
+		} else if exported && p.take("keyof") {
 			p.need("typeof")
 			if !enums[p.ident()] {
 				return false
@@ -416,12 +545,21 @@ func literalSets(text string) (ok bool) {
 		} else {
 			p.take("|")
 			for {
-				if len(p.tok) >= 2 && (p.tok[0] == '\'' || p.tok[0] == '"') {
-					p.next()
-				} else if exported {
-					used[p.ident()] = true
-				} else {
-					return false
+				if !p.stringLiteral() {
+					negative := p.take("-")
+					if len(p.tok) > 0 && shapeDigit(p.tok[0]) {
+						p.next()
+					} else if exported && !negative {
+						ref := p.ident()
+						if ref == name {
+							return false
+						}
+						if !public[ref] {
+							used[ref] = true
+						}
+					} else {
+						return false
+					}
 				}
 				if !p.take("|") {
 					break
@@ -429,6 +567,11 @@ func literalSets(text string) (ok bool) {
 			}
 		}
 		if !p.take(";") && p.tok != "" && !p.newline {
+			return false
+		}
+	}
+	if usesExclude {
+		if _, shadow := public["Exclude"]; shadow || len(public) > 128 {
 			return false
 		}
 	}

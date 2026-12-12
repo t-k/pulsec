@@ -187,3 +187,36 @@ func TestModuleCommonJSVerbatim(t *testing.T) {
 	}
 	t.Fatal("missing CommonJS export diagnostic", got)
 }
+
+func TestColdBuiltins(t *testing.T) {
+	for _, c := range []struct {
+		src, global string
+		independent bool
+	}{
+		{"export type A=1|-2; export type B=A|3; export type C=Exclude<B,A>", "", true},
+		{"export type A=1|A", "", false},
+		{"export type A=Exclude<A,A>", "", false},
+		{"export type A=1; export type B=Exclude<A,Missing>", "", false},
+		{"export const tag=Symbol.for('@ts-tag');export type tag=typeof tag;", "", true},
+		{"export const tag: unique symbol=Symbol('a')", "", true},
+		{"export const override=Symbol.for('x');export type override=typeof override;", "", true},
+		{"export type A=1; export type B=Exclude<A,A>; export type Exclude=2", "", false},
+		{"export const tag=Symbol.for()", "", false},
+		{"export const tag=Symbol(42)", "", false},
+		{"export const tag=Symbol()", "export {}; declare global {interface SymbolConstructor {foo(): number}}", false},
+		{"export const tag=Symbol()", "declare const Symbol: unknown", false},
+		{"export const tag=Symbol();export const Symbol='x'", "", false},
+		{"export const tag=Symbol();export type X=typeof missing", "", false},
+	} {
+		t.Run(c.src+c.global, func(t *testing.T) {
+			files := map[string]string{"a.ts": c.src}
+			if c.global != "" {
+				files["extra.d.ts"] = c.global
+			}
+			stats, _ := moduleFixture(t, "check", "no", files)
+			if (stats.Independent == 1) != c.independent {
+				t.Fatal(stats)
+			}
+		})
+	}
+}
