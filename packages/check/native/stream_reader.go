@@ -125,7 +125,11 @@ func (s streamScope) read(stmt, guard *ast.Node, reader string) string {
 		fields[key.Text()] = e.Name().Text()
 	}
 	c := guard.AsIfStatement()
-	if c.ElseStatement != nil || !hasName(c.Expression, fields["done"]) || !ast.IsBreakStatement(c.ThenStatement) || c.ThenStatement.AsBreakStatement().Label != nil {
+	exit := c.ThenStatement
+	if ast.IsBlock(exit) && len(exit.Statements()) == 1 {
+		exit = exit.Statements()[0]
+	}
+	if c.ElseStatement != nil || !hasName(c.Expression, fields["done"]) || !ast.IsBreakStatement(exit) || exit.AsBreakStatement().Label != nil {
 		return ""
 	}
 	return fields["value"]

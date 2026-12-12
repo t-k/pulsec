@@ -85,7 +85,7 @@ func (g globalValues) domInterface(name string) bool {
 			if g.preservesValue(d, name) {
 				continue
 			}
-			if !ast.IsInterfaceDeclaration(d) || len(d.Members()) != 0 || (len(d.TypeParameters()) != 0 && (name != "ReadableStream" || len(d.TypeParameters()) != 1)) {
+			if !ast.IsInterfaceDeclaration(d) || len(d.Members()) != 0 || (len(d.TypeParameters()) != 0 && ((name != "ReadableStream" && name != "ReadableStreamDefaultReader") || len(d.TypeParameters()) != 1)) {
 				return false
 			}
 			for _, base := range ast.GetExtendsHeritageClauseElements(d) {

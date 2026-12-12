@@ -145,13 +145,13 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 56 | 14 | 87 | 0 | 87 | 61 |
+| Hono | 57 | 14 | 86 | 0 | 86 | 60 |
 | ts-pattern | 17 | 2 | 1 | 0 | 1 | 0 |
 | jose | 80 | 0 | 25 | 0 | 25 | 13 |
 
 For a correctness run on an 8-CPU, 6-GiB Linux arm64 VM, set `GOMAXPROCS=4` and run the two test binaries and `affected.mjs` concurrently in separate temporary directories. This reduced verification time from about 120 seconds to 72 seconds. Run timing comparisons separately.
 
-The benchmark also runs 314 error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
+The benchmark also runs 322 error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 

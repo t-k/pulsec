@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 87, 'ts-pattern': 1, jose: 25 }
+const semanticBudget = { hono: 86, 'ts-pattern': 1, jose: 25 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/body-limit/index.ts', 'if (done)', 'if (!done)'],
+    ['middleware/body-limit/index.ts', 'buffer.set(value, offset)', 'buffer.set(done, offset)'],
+    ['middleware/body-limit/index.ts', 'buffer = grown', 'buffer = 42'],
+    ['middleware/body-limit/index.ts', 'body: buffer.subarray(0, size)', 'body: 42'],
+    ['middleware/body-limit/index.ts', 'new HTTPException(413', 'new HTTPException(1234'],
+    ['middleware/body-limit/index.ts', 'onError(c)', 'onError(0)'],
+    ['middleware/body-limit/index.ts', 'return next()', 'return next(false)'],
+    ['middleware/body-limit/index.ts', 'value.length', 'value.size'],
     ['jsx/dom/components.ts', 'fallback?: Child', 'fallback?: Child<number>'],
     ['jsx/dom/components.ts', 'Fragment({ children })', 'Fragment(false)'],
     ['jsx/dom/components.ts', '[DOM_ERROR_HANDLER]', '[missingKey]'],
