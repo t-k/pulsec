@@ -14,7 +14,8 @@ function entries(path){
  const files=[],directories=[]
  for(const entry of readdirSync(path||'.',{withFileTypes:true})){
    const info=entry.isSymbolicLink()?statSync(join(path,entry.name),{throwIfNoEntry:false}):entry
-   if(info?.isFile())files.push(entry.name)
+   // Snapshot files cannot be project roots. Counting them would invalidate the cache on every first write.
+   if(info?.isFile()&&!/^\.pulsec-[0-9a-f]{64}\.snapshot$/.test(entry.name))files.push(entry.name)
    if(info?.isDirectory())directories.push(entry.name)
  }
  return {files:files.sort(),directories:directories.sort()}
@@ -110,19 +111,20 @@ export function createSession(options={}){
  let state
  const stats={hits:0,misses:0,programs:0,reusedFiles:0}
  function run(input,mode,evaluate,cacheable=true,overlay){
+   if(overlay)cacheable=false
    const files=[...new Set(input.map(f=>resolve(f)))]
    const base=keyOf(['check-1',version,compilerPath,process.platform,process.cwd(),options.tsconfig,files])
    const key=keyOf([base,mode])
    let path
    if(cacheable&&options.cacheDir){
-     try{mkdirSync(options.cacheDir,{recursive:true});path=join(options.cacheDir,key+'.json')}catch{}
+     try{mkdirSync(options.cacheDir,{recursive:true});path=join(options.cacheDir,'.pulsec-'+key+'.snapshot')}catch{}
    }
    const current=!overlay&&state?.base===base&&valid(state.probes)
    if(current&&cacheable&&state.memory.has(key)){
      stats.hits++
      return structuredClone(state.memory.get(key))
    }
-   if(!current&&path){
+   if(path&&(!current||!state.program)){
      const record=load(path,key)
      if(record){
        stats.hits++
@@ -153,6 +155,7 @@ export function createSession(options={}){
      state={base,config:keyOf(config),sources,program,probes,memory:new Map()}
    }
    const results=evaluate(state.program)
+   if(overlay)state=undefined
    if(cacheable){
      state.memory.set(key,structuredClone(results))
      if(path)save(path,key,{probes:state.probes,results})
@@ -160,4 +163,27 @@ export function createSession(options={}){
    return results
  }
  return {run,get stats(){return {...stats}}}
+}
+
+function diagnostic(d){
+ const ts=compiler()
+ const info={code:d.code,category:ts.DiagnosticCategory[d.category].toLowerCase(),message:ts.flattenDiagnosticMessageText(d.messageText,'\n')}
+ if(d.file&&d.start!=null){
+ const pos=d.file.getLineAndCharacterOfPosition(d.start)
+ Object.assign(info,{fileName:resolve(d.file.fileName),start:d.start,length:d.length,line:pos.line+1,column:pos.character+1})
+ }
+ if(d.relatedInformation)info.related=d.relatedInformation.map(diagnostic)
+ return info
+}
+function evaluate(program){return compiler().getPreEmitDiagnostics(program).map(diagnostic)}
+function diagnostics(fn){
+ try{return fn()}catch(e){if(e.diagnostics)return e.diagnostics.map(diagnostic);throw e}
+}
+
+export function checkSession(session,files,options){
+ if(!files.length&&!options.tsconfig)throw new Error('Specify input files or a tsconfig')
+ return diagnostics(()=>session.run(files,'check',evaluate))
+}
+export function checkOverlay(options,path,text){
+ return diagnostics(()=>createSession(options).run([path],'text',evaluate,false,new Map([[path,text]])))
 }

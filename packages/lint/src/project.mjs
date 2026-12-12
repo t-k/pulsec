@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { ts, compiler, compilerHost } from './compiler.mjs'
-import { lintFiles, noDebugger, noFloatingPromises, parseProject, recommended } from './engine.mjs'
+import { createSession, checkSession } from '@pulsec/check/runtime'
+import { lintFiles, noDebugger, noFloatingPromises, recommended } from './engine.mjs'
 
 const digest = (value) => createHash('sha256').update(value).digest('hex')
 const builtins = new Set([noDebugger, noFloatingPromises])
@@ -33,71 +33,6 @@ function save(dir, path, key, results) {
   }
 }
 
-// Track negative resolution probes as well as source files. A newly installed
-// package or a new higher-priority declaration can change types without edits.
-function track(host) {
-  const probes = new Map()
-  for (const name of [
-    'readFile',
-    'fileExists',
-    'directoryExists',
-    'realpath',
-    'getDirectories',
-    'readDirectory',
-    'getEnvironmentVariable',
-  ]) {
-    const query = host[name]
-    if (!query) continue
-    host[name] = (...args) => {
-      const key = JSON.stringify([name, ...args])
-      if (!probes.has(key)) probes.set(key, query(...args))
-      return probes.get(key)
-    }
-  }
-  return probes
-}
-
-function build(config, previous, stats) {
-  const host = compilerHost(config.options)
-  if (previous && previous.current(host)) return previous
-  const probes = track(host)
-  const sources = new Map()
-  const parse = host.getSourceFile
-  host.getSourceFile = (path, version, error, force) => {
-    const prior = previous?.sources.get(path)
-    let source
-    const format = JSON.stringify(version)
-    if (prior && !force && prior.format === format && prior.source.text === host.readFile(path)) {
-      source = prior.source
-      stats.reusedFiles++
-    } else {
-      source = parse(path, version, error, force)
-    }
-    if (source) sources.set(path, { source, format })
-    return source
-  }
-  const program = ts.createProgram({ ...config, host })
-  stats.programs++
-  const hash = createHash('sha256')
-  for (const [query, result] of probes) {
-    hash.update(query).update(JSON.stringify([result]))
-  }
-  return {
-    program,
-    sources,
-    signature: hash.digest('hex'),
-    current(nextHost) {
-      for (const [query, result] of probes) {
-        const [name, ...args] = JSON.parse(query)
-        const now = nextHost[name](...args)
-        if (result !== now && !(Array.isArray(result) && JSON.stringify(result) === JSON.stringify(now)))
-          return false
-      }
-      return true
-    },
-  }
-}
-
 export function createProject(options = {}) {
   const rules = [...(options.rules ?? recommended)]
   const typed = rules.some((rule) => rule.typed !== false)
@@ -105,41 +40,22 @@ export function createProject(options = {}) {
     rules.every((rule) => builtins.has(rule)) ||
     (typeof options.cacheKey === 'string' && options.cacheKey.length > 0)
   const stats = { hits: 0, misses: 0, programs: 0, reusedFiles: 0 }
-  let snapshot, previousConfig, memory
+  const session = createSession(options)
+  let memory
 
   function lint(input) {
     const files = [...new Set(input.map((file) => resolve(file)))]
     if (!files.length) return []
-    const config = typed ? parseProject(files, options) : undefined
-    const settings = digest(
-      JSON.stringify([
-        schema,
-        typed ? compiler().version : null,
-        options.assumeValid,
-        process.cwd(),
-        config,
-        options.tsconfig,
-        options.cacheKey,
-        rules.map((rule) => rule.name),
-        files,
-      ]),
-    )
-    let signature, readFile
-    if (typed) {
-      snapshot = build(config, settings === previousConfig ? snapshot : undefined, stats)
-      previousConfig = settings
-      signature = snapshot.signature
-    } else {
-      const sources = new Map()
-      signature = files
-        .map((file) => {
-          const bytes = readFileSync(file)
-          sources.set(file, bytes)
-          return digest(bytes)
-        })
-        .join('')
-      readFile = (file) => sources.get(file).toString('utf8')
-    }
+    const mode = [schema, options.assumeValid,options.cacheKey, rules.map(rule=>rule.name)]
+    if(typed)return session.run(files,mode,program=>lintFiles(files,{...options,rules,program}),cacheable)
+    const settings=digest(JSON.stringify([mode,process.cwd(),files]))
+    const sources = new Map()
+    const signature = files.map(file=>{
+      const bytes=readFileSync(file)
+      sources.set(file,bytes)
+      return digest(bytes)
+    }).join('')
+    const readFile=file=>sources.get(file).toString('utf8')
     const key = digest(settings + signature)
     const path = cacheable && options.cacheDir && join(options.cacheDir, key + '.json')
     if (cacheable) {
@@ -151,7 +67,7 @@ export function createProject(options = {}) {
       }
     }
     stats.misses++
-    const results = lintFiles(files, { ...options, rules, readFile, program: snapshot?.program })
+    const results = lintFiles(files, { ...options, rules, readFile })
     if (cacheable) {
       memory = { key, results: structuredClone(results) }
       if (path) save(options.cacheDir, path, key, results)
@@ -181,9 +97,10 @@ export function createProject(options = {}) {
 
   return {
     lint,
+    check(files=[]){return checkSession(session,files,options)},
     watch,
     get stats() {
-      return { ...stats }
+      return {...session.stats,hits:stats.hits+session.stats.hits,misses:stats.misses+session.stats.misses}
     },
   }
 }

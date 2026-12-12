@@ -1,5 +1,5 @@
-import { ts, compiler, compilerHost } from './compiler.mjs'
-import { resolve, dirname } from 'node:path'
+import { ts, compiler, compilerHost, parseProject } from '@pulsec/check/runtime'
+import { resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { strict as assert } from 'node:assert'
@@ -47,35 +47,6 @@ export async function loadConfig(path) {
   return (await import(pathToFileURL(resolve(path)).href)).default
 }
 const flatten = (d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')
-export function parseProject(files, options = {}) {
-  compiler()
-  const rootNames = files.map((f) => resolve(f))
-  if (!options.tsconfig)
-    return {
-      rootNames,
-      options: {
-        target: ts.ScriptTarget.ESNext,
-        module: ts.ModuleKind.NodeNext,
-        allowJs: true,
-        jsx: ts.JsxEmit.Preserve,
-        strict: true,
-        noEmit: true,
-        types: [],
-      },
-    }
-  const path = resolve(options.tsconfig)
-  const raw = ts.readConfigFile(path, ts.sys.readFile)
-  if (raw.error) throw new Error(flatten(raw.error))
-  const parsed = ts.parseJsonConfigFileContent(raw.config, ts.sys, dirname(path), { noEmit: true }, path)
-  const errors = parsed.errors.filter((d) => d.code !== 18003)
-  if (errors.length) throw new Error(errors.map(flatten).join('\n'))
-  return {
-    rootNames: [...new Set([...parsed.fileNames, ...rootNames])],
-    options: parsed.options,
-    projectReferences: parsed.projectReferences,
-  }
-}
-
 function programFor(files, options, text) {
   if (options.program) return options.program
   if (!(options.rules ?? recommended).some((r) => r.typed !== false)) return

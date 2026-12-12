@@ -47,5 +47,8 @@
     "eslint": {
       "optional": true
     }
+  },
+  "dependencies": {
+    "@pulsec/check": "^0.1.0"
   }
 }

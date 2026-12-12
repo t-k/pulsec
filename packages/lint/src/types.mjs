@@ -1,4 +1,4 @@
-import { ts } from './compiler.mjs'
+import { ts } from '@pulsec/check/runtime'
 
 // Only classify expressions whose result cannot acquire a thenable type through contextual typing.
 export function definitelyPrimitive(node) {
