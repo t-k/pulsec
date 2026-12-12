@@ -92,17 +92,24 @@ export function createProject(options = {}) {
   let snapshot, previousConfig, memory
 
   function lint(input) {
-    const files = input.map(file => resolve(file))
+    const files = [...new Set(input.map(file => resolve(file)))]
+    if (!files.length) return []
     const config = typed ? parseProject(files, options) : undefined
     const settings = digest(JSON.stringify([schema, ts.version, process.cwd(), config, options.tsconfig,
       options.cacheKey, rules.map(rule => rule.name), files]))
-    let signature
+    let signature, readFile
     if (typed) {
       snapshot = build(config, settings === previousConfig ? snapshot : undefined, stats)
       previousConfig = settings
       signature = snapshot.signature
     } else {
-      signature = files.map(file => digest(readFileSync(file))).join('')
+      const sources = new Map()
+      signature = files.map(file => {
+        const bytes = readFileSync(file)
+        sources.set(file, bytes)
+        return digest(bytes)
+      }).join('')
+      readFile = file => sources.get(file).toString('utf8')
     }
     const key = digest(settings + signature)
     const path = cacheable && options.cacheDir && join(options.cacheDir, key + '.json')
@@ -115,7 +122,7 @@ export function createProject(options = {}) {
       }
     }
     stats.misses++
-    const results = lintFiles(files, { ...options, rules, program: snapshot?.program })
+    const results = lintFiles(files, { ...options, rules, readFile, program: snapshot?.program })
     if (cacheable) {
       memory = { key, results: structuredClone(results) }
       if (path) save(options.cacheDir, path, key, results)

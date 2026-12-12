@@ -114,3 +114,19 @@ test('newly resolved dependency and configuration changes invalidate typed resul
   assert.deepEqual(project.lint([file]), lintFiles([file], options))
   assert.equal(project.stats.programs, 3)
 })
+
+test('syntax hashing and analysis use the same snapshot across files', t => {
+  const { file, dep, options } = fixture(t)
+  writeFileSync(dep, 'debugger;')
+  options.rules = [{
+    name: 'snapshot',
+    typed: false,
+    create(ctx) {
+      if (ctx.fileName === file) writeFileSync(dep, 'void 0;')
+      return { DebuggerStatement(node) { ctx.report({ node, message: 'found' }) } }
+    },
+  }]
+  const project = createProject(options)
+  assert.equal(project.lint([file, dep]).length, 2)
+  assert.equal(project.lint([file, dep]).length, 1)
+})
