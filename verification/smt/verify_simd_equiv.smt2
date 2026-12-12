@@ -213,6 +213,61 @@
 (define-fun nl_lane ((x (_ BitVec 8))) (_ BitVec 8) (bvor (u8_eq x #x0a) (u8_eq x #x0d)))
 (define-fun non_ws_lane ((x (_ BitVec 8))) (_ BitVec 8) (bvnot (bvor (sp_lane x) (nl_lane x))))
 
+; tmt_hspace_run over the same 16 independent bytes. Scope the query so no
+; assertion from another kernel can rule out a counterexample.
+(push 1)
+(define-fun ref_run () (_ BitVec 8)
+  (scalar_first_hit
+    (not (is_sp b0)) (not (is_sp b1)) (not (is_sp b2)) (not (is_sp b3))
+    (not (is_sp b4)) (not (is_sp b5)) (not (is_sp b6)) (not (is_sp b7))
+    (not (is_sp b8)) (not (is_sp b9)) (not (is_sp b10)) (not (is_sp b11))
+    (not (is_sp b12)) (not (is_sp b13)) (not (is_sp b14)) (not (is_sp b15))))
+(define-fun ne_run () (_ BitVec 8)
+  (neon_first_hit (neon_mask16
+    (bvnot (sp_lane b0)) (bvnot (sp_lane b1)) (bvnot (sp_lane b2)) (bvnot (sp_lane b3))
+    (bvnot (sp_lane b4)) (bvnot (sp_lane b5)) (bvnot (sp_lane b6)) (bvnot (sp_lane b7))
+    (bvnot (sp_lane b8)) (bvnot (sp_lane b9)) (bvnot (sp_lane b10)) (bvnot (sp_lane b11))
+    (bvnot (sp_lane b12)) (bvnot (sp_lane b13)) (bvnot (sp_lane b14)) (bvnot (sp_lane b15)))))
+(define-fun ss_run () (_ BitVec 8)
+  (sse_first_hit (bvnot (sse_mask16
+    (sp_lane b0) (sp_lane b1) (sp_lane b2) (sp_lane b3)
+    (sp_lane b4) (sp_lane b5) (sp_lane b6) (sp_lane b7)
+    (sp_lane b8) (sp_lane b9) (sp_lane b10) (sp_lane b11)
+    (sp_lane b12) (sp_lane b13) (sp_lane b14) (sp_lane b15)))))
+(assert (or (not (= ne_run ref_run)) (not (= ss_run ref_run))))
+(check-sat)
+(pop 1)
+
+(define-fun template_stop ((x (_ BitVec 8))) Bool
+  (or (= x #x60) (= x #x24) (= x #x5c)))
+(define-fun template_lane ((x (_ BitVec 8))) (_ BitVec 8)
+  (bvor (bvor (u8_eq x #x60) (u8_eq x #x24)) (u8_eq x #x5c)))
+
+; tmt_template_run over the same 16 independent bytes. Scope the query so no
+; assertion from another kernel can rule out a counterexample.
+(push 1)
+(define-fun ref_run () (_ BitVec 8)
+  (scalar_first_hit
+    (template_stop b0) (template_stop b1) (template_stop b2) (template_stop b3)
+    (template_stop b4) (template_stop b5) (template_stop b6) (template_stop b7)
+    (template_stop b8) (template_stop b9) (template_stop b10) (template_stop b11)
+    (template_stop b12) (template_stop b13) (template_stop b14) (template_stop b15)))
+(define-fun ne_run () (_ BitVec 8)
+  (neon_first_hit (neon_mask16
+    (template_lane b0) (template_lane b1) (template_lane b2) (template_lane b3)
+    (template_lane b4) (template_lane b5) (template_lane b6) (template_lane b7)
+    (template_lane b8) (template_lane b9) (template_lane b10) (template_lane b11)
+    (template_lane b12) (template_lane b13) (template_lane b14) (template_lane b15))))
+(define-fun ss_run () (_ BitVec 8)
+  (sse_first_hit (sse_mask16
+    (template_lane b0) (template_lane b1) (template_lane b2) (template_lane b3)
+    (template_lane b4) (template_lane b5) (template_lane b6) (template_lane b7)
+    (template_lane b8) (template_lane b9) (template_lane b10) (template_lane b11)
+    (template_lane b12) (template_lane b13) (template_lane b14) (template_lane b15))))
+(assert (or (not (= ne_run ref_run)) (not (= ss_run ref_run))))
+(check-sat)
+(pop 1)
+
 (define-fun sc_cnt () (_ BitVec 8)
   (scalar_first_hit
     (not (is_ws b0)) (not (is_ws b1)) (not (is_ws b2)) (not (is_ws b3))
