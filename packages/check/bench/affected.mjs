@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 87, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 87, 'ts-pattern': 1, jose: 25 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -236,6 +236,14 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['lib/deflate.ts', 'if (done) break', 'if (!done) break'],
+    ['lib/deflate.ts', 'chunks.push(value)', 'chunks.push(done)'],
+    ['lib/deflate.ts', 'value.byteLength', 'value.size'],
+    ['lib/deflate.ts', 'writer.close()', 'writer.close(1)'],
+    ['lib/deflate.ts', 'reader.cancel()', 'reader.releaseLock()'],
+    ['lib/deflate.ts', 'concat(...chunks)', 'concat(chunks)'],
+    ['lib/deflate.ts', "new CompressionStream('deflate-raw')", "new CompressionStream('bad')"],
+    ['lib/deflate.ts', 'protectedHeader?.zip', 'protectedHeader.zip'],
     ['jwt/encrypt.ts', '[undefined!]', '[undefined]'],
     ['jwt/encrypt.ts', 'this.#replicateIssuerAsHeader = true', 'this.#replicateIssuerAsHeader = 1'],
     ['jwt/encrypt.ts', 'header.iss =', 'header.alg ='],
