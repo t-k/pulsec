@@ -43,3 +43,46 @@ test('content replay, rule identity and damaged snapshots', (t) => {
 test('reject absent input', () => {
   assert.throws(() => checkFiles([]), /Specify input/)
 })
+test('uncacheable calls, overlays and updated flags never reuse stale results', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'snapshot-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const options = { cacheDir: join(root, 'cache'), tsconfig: join(root, 'tsconfig.json') }
+  const file = join(root, 'x.ts'),
+    other = join(root, 'y.ts')
+  writeFileSync(file, 'export const x=0')
+  writeFileSync(other, 'export const y=1')
+  const config = (strict) =>
+    writeFileSync(
+      options.tsconfig,
+      JSON.stringify({ compilerOptions: { noLib: true, types: [], strict }, files: ['x.ts', 'y.ts'] }),
+    )
+  config(true)
+  const session = createSession(options)
+  const read = (p) => [p.getSourceFile(file).text]
+  session.run([], 'one', read)
+  session.run([], 'two', read)
+  assert.deepEqual(
+    session.run([], 'one', () => ['fresh'], false),
+    ['fresh'],
+  )
+  const disk = createSession(options)
+  assert.deepEqual(disk.run([], 'one', read), ['export const x=0'])
+  assert.deepEqual(disk.run([], 'two', read), ['export const x=0'])
+  assert.equal(disk.stats.programs, 0)
+  assert.deepEqual(
+    createSession(options).run([], 'one', () => ['fresh'], false),
+    ['fresh'],
+  )
+  assert.deepEqual(disk.run([], 'three', read), ['export const x=0'])
+  writeFileSync(other, 'export const y=2')
+  session.run([], 'one', read)
+  assert.equal(session.stats.reusedFiles, 1)
+  config(false)
+  session.run([], 'one', read)
+  assert.equal(session.stats.reusedFiles, 1)
+  writeFileSync(file, '\ufeffexport const x=0')
+  session.run([], 'one', read)
+  assert.equal(session.stats.reusedFiles, 2)
+  assert.deepEqual(session.run([], 'one', read, true, new Map([[file, 'let x=2']])), ['let x=2'])
+  assert.deepEqual(session.run([], 'one', read), ['export const x=0'])
+})
