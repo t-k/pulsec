@@ -54,7 +54,7 @@ run_smt_bg() {
   rcf="${tmp}/${idx}_${key}.rc"
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[z3 %d/3] %-56s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
+    printf '[z3 %d/4] %-56s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -62,7 +62,7 @@ run_smt_bg() {
   t0=$(date +%s)
   out=$("$z3" "$file" 2>&1) || {
     {
-      printf '[z3 %d/3] %-56s FAILED\n' "$idx" "$label"
+      printf '[z3 %d/4] %-56s FAILED\n' "$idx" "$label"
       printf '%s\n' "$out"
     } >"$logf"
     echo 1 >"$rcf"
@@ -72,7 +72,7 @@ run_smt_bg() {
   other_count=$(printf '%s\n' "$out" | grep -cv '^unsat$' || true)
   if [ "$unsat_count" -ne "$expected" ] || [ "$other_count" -ne 0 ]; then
     {
-      printf '[z3 %d/3] %-56s FAILED (got %s unsat, %s other)\n' "$idx" "$label" "$unsat_count" "$other_count"
+      printf '[z3 %d/4] %-56s FAILED (got %s unsat, %s other)\n' "$idx" "$label" "$unsat_count" "$other_count"
       printf '%s\n' "$out"
     } >"$logf"
     echo 1 >"$rcf"
@@ -82,7 +82,7 @@ run_smt_bg() {
   dt=$((t1 - t0))
   rm -f "${CACHE_DIR}/${key}_"*.ok
   printf 'ok\n' >"$stamp"
-  printf '[z3 %d/3] %-56s OK (%s/%s theorems unsat, %ss)\n' "$idx" "$label" "$expected" "$expected" "$dt" >"$logf"
+  printf '[z3 %d/4] %-56s OK (%s/%s theorems unsat, %ss)\n' "$idx" "$label" "$expected" "$expected" "$dt" >"$logf"
   echo 0 >"$rcf"
 }
 
@@ -92,13 +92,16 @@ run_smt_bg 2 "analyzer_simd" "analyzer.c NEON nibble-table + bigram == scalar eq
 p2=$!
 run_smt_bg 3 "define_precedence" "minifier define replacement operator precedence" "verification/smt/DefinePrecedence.smt2" 2 &
 p3=$!
+run_smt_bg 4 "lint_match" "lint pattern masks" "verification/smt/lint-match.smt2" 1 &
+p4=$!
 
 wait "$p1" || true
 wait "$p2" || true
 wait "$p3" || true
+wait "$p4" || true
 
 failed=0
-for idx in 1 2 3; do
+for idx in 1 2 3 4; do
   for lf in "${tmp}/${idx}_"*.log; do
     cat "$lf"
   done

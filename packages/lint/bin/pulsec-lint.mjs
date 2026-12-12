@@ -40,20 +40,24 @@ async function main() {
   if (v.syntax) options.rules = [noDebugger]
   if (v['cache-dir']) options.cacheDir = v['cache-dir']
   const project = createProject(options)
-  let files = [...new Set((positionals.length ? positionals : ['.']).flatMap(list))]
-  if (v.changed && !v.affected) {
-    const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-    const changes = new Set(
-      [
-        git('diff', '--name-only', '--relative', '-z', '--end-of-options', v.changed, '--', '.'),
-        git('ls-files', '--others', '--exclude-standard', '-z', '--', '.'),
-      ]
-        .join('')
-        .split('\0')
-        .filter(Boolean)
-        .map((f) => resolve(f)),
-    )
-    files = files.filter((f) => changes.has(f))
+  function targets() {
+    let files = [...new Set((positionals.length ? positionals : ['.']).flatMap(list))]
+    if (v.changed || v.affected) {
+      const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+      const changes = new Set(
+        [
+          git('diff', '--name-only', '--relative', '-z', '--end-of-options', v.changed ?? 'HEAD', '--', '.'),
+          git('ls-files', '--others', '--exclude-standard', '-z', '--', '.'),
+        ]
+          .join('')
+          .split('\0')
+          .filter(Boolean)
+          .map((f) => resolve(f)),
+      )
+      // Any project file may affect typing through global declarations or module resolution.
+      if (!v.affected || v.syntax || changes.size === 0) files = files.filter((f) => changes.has(f))
+    }
+    return files
   }
   function print(results, error) {
     if (error) {
@@ -77,7 +81,8 @@ async function main() {
         )
     process.exitCode = results.length ? 1 : 0
   }
-  if (v.watch) return project.watch(files, print)
+  if (v.watch) return project.watch(targets, print)
+  const files = targets()
   if (v.fix) {
     const originals = new Map(files.map((file) => [file, readFileSync(file, 'utf8')]))
     const results = project.lint(files)

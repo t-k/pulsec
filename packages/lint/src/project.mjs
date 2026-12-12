@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import {ts,compiler,compilerHost} from './compiler.mjs'
+import { ts, compiler, compilerHost } from './compiler.mjs'
 import { lintFiles, noDebugger, noFloatingPromises, parseProject, recommended } from './engine.mjs'
 
-const digest = value => createHash('sha256').update(value).digest('hex')
+const digest = (value) => createHash('sha256').update(value).digest('hex')
 const builtins = new Set([noDebugger, noFloatingPromises])
 const schema = 'pulsec-lint-1'
 
@@ -25,7 +25,11 @@ function save(dir, path, key, results) {
     writeFileSync(tmp, JSON.stringify({ results, checksum }), { flag: 'wx', mode: 0o600 })
     renameSync(tmp, path)
   } catch {
-    try { rmSync(tmp, { force: true }) } catch { /* Best effort. */ }
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      /* Best effort. */
+    }
   }
 }
 
@@ -33,7 +37,15 @@ function save(dir, path, key, results) {
 // package or a new higher-priority declaration can change types without edits.
 function track(host) {
   const probes = new Map()
-  for (const name of ['readFile', 'fileExists', 'directoryExists', 'realpath', 'getDirectories', 'readDirectory', 'getEnvironmentVariable']) {
+  for (const name of [
+    'readFile',
+    'fileExists',
+    'directoryExists',
+    'realpath',
+    'getDirectories',
+    'readDirectory',
+    'getEnvironmentVariable',
+  ]) {
     const query = host[name]
     if (!query) continue
     host[name] = (...args) => {
@@ -71,12 +83,15 @@ function build(config, previous, stats) {
     hash.update(query).update(JSON.stringify([result]))
   }
   return {
-    program, sources, signature: hash.digest('hex'),
+    program,
+    sources,
+    signature: hash.digest('hex'),
     current(nextHost) {
       for (const [query, result] of probes) {
         const [name, ...args] = JSON.parse(query)
         const now = nextHost[name](...args)
-        if (result !== now && !(Array.isArray(result) && JSON.stringify(result) === JSON.stringify(now))) return false
+        if (result !== now && !(Array.isArray(result) && JSON.stringify(result) === JSON.stringify(now)))
+          return false
       }
       return true
     },
@@ -85,18 +100,30 @@ function build(config, previous, stats) {
 
 export function createProject(options = {}) {
   const rules = [...(options.rules ?? recommended)]
-  const typed = rules.some(rule => rule.typed !== false)
-  const cacheable = rules.every(rule => builtins.has(rule)) ||
+  const typed = rules.some((rule) => rule.typed !== false)
+  const cacheable =
+    rules.every((rule) => builtins.has(rule)) ||
     (typeof options.cacheKey === 'string' && options.cacheKey.length > 0)
   const stats = { hits: 0, misses: 0, programs: 0, reusedFiles: 0 }
   let snapshot, previousConfig, memory
 
   function lint(input) {
-    const files = [...new Set(input.map(file => resolve(file)))]
+    const files = [...new Set(input.map((file) => resolve(file)))]
     if (!files.length) return []
     const config = typed ? parseProject(files, options) : undefined
-    const settings = digest(JSON.stringify([schema, typed ? compiler().version : null, options.assumeValid, process.cwd(), config, options.tsconfig,
-      options.cacheKey, rules.map(rule => rule.name), files]))
+    const settings = digest(
+      JSON.stringify([
+        schema,
+        typed ? compiler().version : null,
+        options.assumeValid,
+        process.cwd(),
+        config,
+        options.tsconfig,
+        options.cacheKey,
+        rules.map((rule) => rule.name),
+        files,
+      ]),
+    )
     let signature, readFile
     if (typed) {
       snapshot = build(config, settings === previousConfig ? snapshot : undefined, stats)
@@ -104,12 +131,14 @@ export function createProject(options = {}) {
       signature = snapshot.signature
     } else {
       const sources = new Map()
-      signature = files.map(file => {
-        const bytes = readFileSync(file)
-        sources.set(file, bytes)
-        return digest(bytes)
-      }).join('')
-      readFile = file => sources.get(file).toString('utf8')
+      signature = files
+        .map((file) => {
+          const bytes = readFileSync(file)
+          sources.set(file, bytes)
+          return digest(bytes)
+        })
+        .join('')
+      readFile = (file) => sources.get(file).toString('utf8')
     }
     const key = digest(settings + signature)
     const path = cacheable && options.cacheDir && join(options.cacheDir, key + '.json')
@@ -134,7 +163,11 @@ export function createProject(options = {}) {
     let last
     function check() {
       let results, error
-      try { results = lint(files) } catch (cause) { error = cause }
+      try {
+        results = lint(typeof files === 'function' ? files() : files)
+      } catch (cause) {
+        error = cause
+      }
       const next = error ? String(error) : JSON.stringify(results)
       if (last !== next) {
         last = next
@@ -146,5 +179,11 @@ export function createProject(options = {}) {
     return { close: () => clearInterval(timer) }
   }
 
-  return { lint, watch, get stats() { return { ...stats } } }
+  return {
+    lint,
+    watch,
+    get stats() {
+      return { ...stats }
+    },
+  }
 }

@@ -94,6 +94,7 @@ export function isFloatingPromise(node, query) {
   if (info.containsPromise()) return true
   if (!info.isPromiseLike()) return false
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    if (!query(node.expression.expression).isPromiseLike()) return true
     const name = node.expression.name.text
     if (name === 'finally') return isFloatingPromise(node.expression.expression, query)
     const handler = name === 'then' ? node.arguments[1] : name === 'catch' ? node.arguments[0] : undefined

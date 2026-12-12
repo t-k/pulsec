@@ -89,7 +89,7 @@ function programFor(files, options, text) {
 
 function runner(program, rules = recommended, readFile = (path) => readFileSync(path, 'utf8')) {
   compiler()
-  const patterns = rules.filter((r) => r.match)
+  const patterns = rules.filter((r) => r.match).map(defineRule)
   const byKind = new Map()
   const match = compileMatcher(
     patterns.map((r) => {

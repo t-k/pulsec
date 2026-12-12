@@ -118,3 +118,17 @@ test('prevalidated debugger scans only bypass absent keyword on verified files',
     lintFiles(files, { rules: [noDebugger] }),
   )
 })
+test('plain pattern polarity and unrelated finally/catch methods', () => {
+  const rules = [true, false].map((promiseLike) => ({
+    name: String(promiseLike),
+    match: { node: 'ExpressionStatement', expression: { type: { promiseLike } } },
+    message: 'match',
+  }))
+  const text =
+    'const obj={finally:()=>Promise.reject(),catch:(f:()=>void)=>Promise.reject()};42;obj.finally();obj.catch(()=>{});'
+  const ds = lintText(text, { rules: [...rules, noFloatingPromises] })
+  assert.deepEqual(
+    ds.map((d) => d.ruleId),
+    ['false', 'true', 'no-floating-promises', 'true', 'no-floating-promises'],
+  )
+})

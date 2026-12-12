@@ -7,7 +7,7 @@ cache=build/compiler-proof
 mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-for module in TmtGrammar TmtPulseScan TmtPulseMemory TmtPulseParser TmtPulseCompiler TmtEraseSpec TmtPulseValidate; do
+for module in TmtGrammar TmtPulseScan TmtPulseMemory TmtPulseParser TmtPulseCompiler TmtEraseSpec TmtPulseValidate TmtLint; do
   "$fstar" --report_assumes error --warn_error -288 --include proof/fstar --cache_checked_modules --cache_dir "$cache" "proof/fstar/$module.fst"
 done
 
