@@ -1,0 +1,6 @@
+Guard	Member	Key
+valid	valid	valid
+wrong	valid	valid
+valid	missing	valid
+valid	valid	wrong
+wrong	missing	wrong

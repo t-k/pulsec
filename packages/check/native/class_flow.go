@@ -50,14 +50,21 @@ func classFlowModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.
 	for _, m := range cls.Members() {
 		switch m.Kind {
 		case ast.KindPropertyDeclaration:
-			if !ast.IsPrivateIdentifier(m.Name()) || m.Modifiers() != nil || m.Initializer() != nil || m.QuestionToken() != nil || m.Name().Text() == "#constructor" {
+			if !ast.IsPrivateIdentifier(m.Name()) || m.Modifiers() != nil || m.QuestionToken() != nil || m.Name().Text() == "#constructor" {
 				return false
 			}
 			t := s.annotation(m.Type())
 			if t.kind == 0 || t.optional || t.promise || t.kind == classVoid || s.fields[m.Name().Text()] != nil {
 				return false
 			}
-			s.fields[m.Name().Text()] = &classBinding{typ: t, ready: m.PostfixToken() != nil}
+			ready := m.PostfixToken() != nil
+			if m.Initializer() != nil {
+				if ready || !s.tupleInitializer(t, m.Initializer()) {
+					return false
+				}
+				ready = true
+			}
+			s.fields[m.Name().Text()] = &classBinding{typ: t, ready: ready}
 		case ast.KindConstructor:
 			if ctor != nil || !plainConstructor(m) {
 				return false
@@ -145,6 +152,10 @@ func (s *classModel) method(fn *ast.Node, ctor bool) bool {
 	}
 	for i, n := range stmts {
 		switch n.Kind {
+		case ast.KindIfStatement:
+			if ctor || !b.patch(n.AsIfStatement()) {
+				return false
+			}
 		case ast.KindExpressionStatement:
 			e := n.Expression()
 			if ast.IsCallExpression(e) {

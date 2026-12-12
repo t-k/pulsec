@@ -99,6 +99,8 @@ func (b classBody) expr(n *ast.Node, depth int) classType {
 			v.read = true
 			return v.typ
 		}
+	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return classType{kind: classBool}
 	case ast.KindStringLiteral:
 		return classType{kind: classString}
 	case ast.KindThisKeyword:
@@ -165,6 +167,9 @@ func (b classBody) call(n *ast.Node, depth int) classType {
 			if p.QuestionToken() == nil && p.Initializer() == nil {
 				return classType{}
 			}
+			continue
+		}
+		if classLiteralArgument(p.Type(), n.Arguments()[i]) {
 			continue
 		}
 		t := b.annotation(p.Type())

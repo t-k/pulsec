@@ -7,6 +7,7 @@ type classKind uint8
 const (
 	classUnknown classKind = iota + 1
 	classObject
+	classBool
 	classBytes
 	classString
 	classFlags
@@ -61,6 +62,8 @@ func (s *classModel) annotation(n *ast.Node) classType {
 		return classType{kind: classObject}
 	case ast.KindUnknownKeyword:
 		return classType{kind: classUnknown}
+	case ast.KindBooleanKeyword:
+		return classType{kind: classBool}
 	case ast.KindStringKeyword:
 		return classType{kind: classString}
 	case ast.KindVoidKeyword:
