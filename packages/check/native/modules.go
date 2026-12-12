@@ -154,19 +154,64 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 		return false
 	}
 	names := map[string]bool{}
-	for _, n := range f.Statements.Nodes {
-		if !ast.IsExportDeclaration(n) || n.Modifiers() != nil {
+	namespace := ""
+	used := false
+	for i, n := range f.Statements.Nodes {
+		if n.Modifiers() != nil {
 			return false
 		}
-		d := n.AsExportDeclaration()
-		if d.Attributes != nil || d.ModuleSpecifier == nil || !ast.IsStringLiteral(d.ModuleSpecifier) {
+		var specifier *ast.Node
+		var d *ast.ExportDeclaration
+		switch {
+		case i == 0 && ast.IsImportDeclaration(n):
+			imp := n.AsImportDeclaration()
+			if imp.Attributes != nil || imp.ImportClause == nil || imp.ImportClause.Name() != nil {
+				return false
+			}
+			clause := imp.ImportClause.AsImportClause()
+			if clause.PhaseModifier != ast.KindUnknown || clause.NamedBindings == nil || !ast.IsNamespaceImport(clause.NamedBindings) {
+				return false
+			}
+			namespace = clause.NamedBindings.Name().Text()
+			specifier = imp.ModuleSpecifier
+		case ast.IsExportDeclaration(n):
+			d = n.AsExportDeclaration()
+			if d.Attributes != nil {
+				return false
+			}
+			specifier = d.ModuleSpecifier
+			if specifier == nil {
+				if namespace == "" || d.IsTypeOnly || d.ExportClause == nil || !ast.IsNamedExports(d.ExportClause) {
+					return false
+				}
+				for _, spec := range d.ExportClause.AsNamedExports().Elements.Nodes {
+					e := spec.AsExportSpecifier()
+					id := spec.Name()
+					if !ast.IsIdentifier(id) || names[id.Text()] || e.IsTypeOnly {
+						return false
+					}
+					names[id.Text()] = true
+					if e.PropertyName != nil {
+						id = e.PropertyName
+					}
+					if !ast.IsIdentifier(id) || id.Text() != namespace {
+						return false
+					}
+					used = true
+				}
+				continue
+			}
+		default:
 			return false
 		}
-		name := d.ModuleSpecifier.Text()
+		if !ast.IsStringLiteral(specifier) {
+			return false
+		}
+		name := specifier.Text()
 		if !strings.HasPrefix(name, "./") || strings.ContainsAny(name[2:], "/\\:") {
 			return false
 		}
-		resolved := p.GetResolvedModuleFromModuleSpecifier(f, d.ModuleSpecifier)
+		resolved := p.GetResolvedModuleFromModuleSpecifier(f, specifier)
 		if resolved == nil || len(resolved.ResolutionDiagnostics) > 0 || resolved.IsExternalLibraryImport || resolved.OriginalPath != "" {
 			return false
 		}
@@ -190,6 +235,9 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 			if ast.IsExportAssignment(stmt) && stmt.AsExportAssignment().IsExportEquals {
 				return false
 			}
+		}
+		if d == nil {
+			continue
 		}
 		if d.ExportClause == nil {
 			if d.IsTypeOnly {
@@ -234,7 +282,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 			}
 		}
 	}
-	return true
+	return namespace == "" || used
 }
 
 func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected) []*ast.Diagnostic {
@@ -268,7 +316,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			continue
 		}
 		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
-			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && ast.IsExportDeclaration(f.Statements.Nodes[0]) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
+			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && (ast.IsExportDeclaration(f.Statements.Nodes[0]) || ast.IsImportDeclaration(f.Statements.Nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
 				continue
 			}

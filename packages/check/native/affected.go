@@ -37,9 +37,15 @@ func (a *affected) prepare(p *compiler.Program, config *tsoptions.ParsedCommandL
 		if len(f.Diagnostics()) != 0 {
 			return
 		}
-		m := &moduleRecord{Hash: sha256.Sum256([]byte(f.Text())), Global: !ast.IsExternalModule(f) || !strings.HasSuffix(name, ".ts") || tspath.IsDeclarationFileName(name) || len(f.ModuleAugmentations) != 0 || len(f.AmbientModuleNames) != 0 || len(f.ReferencedFiles) != 0 || len(f.TypeReferenceDirectives) != 0 || len(f.LibReferenceDirectives) != 0}
-		for _, imp := range f.Imports() {
-			mod := p.GetResolvedModuleFromModuleSpecifier(f, imp)
+		m := &moduleRecord{
+			Hash: sha256.Sum256([]byte(f.Text())),
+			Global: !ast.IsExternalModule(f) || !strings.HasSuffix(name, ".ts") || tspath.IsDeclarationFileName(name) ||
+				len(f.ModuleAugmentations) != 0 || len(f.AmbientModuleNames) != 0 || len(f.ReferencedFiles) != 0 ||
+				len(f.TypeReferenceDirectives) != 0 || len(f.LibReferenceDirectives) != 0,
+		}
+		// Resolution includes augmentations, JSX runtimes and compiler helpers
+		// that have no corresponding import in the source text.
+		for _, mod := range p.GetResolvedModules()[f.Path()] {
 			if mod == nil || mod.ResolvedFileName == "" {
 				m.Imports = append(m.Imports, "")
 				continue
@@ -50,6 +56,7 @@ func (a *affected) prepare(p *compiler.Program, config *tsoptions.ParsedCommandL
 			}
 			m.Imports = append(m.Imports, target.FileName())
 		}
+		slices.Sort(m.Imports)
 		graph[name] = m
 	}
 	a.current = graph

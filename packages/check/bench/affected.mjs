@@ -11,6 +11,11 @@ const projects = [
   ['ts-pattern', 'tsconfig.json', 'errors.ts', '<unserializable>', '<unknown>'],
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
+const shared = {
+  hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
+  'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
+  jose: ['util/errors.ts', 'export class JOSEError extends', 'class JOSEError extends'],
+}
 const work = mkdtempSync(join(tmpdir(), 'pulsec-affected-'))
 try {
   for (const [project, config, file, from, to] of projects) {
@@ -20,6 +25,10 @@ try {
     const original = readFileSync(path, 'utf8')
     assert.ok(original.includes(from))
     const edited = original.replace(from, to)
+    const [sharedFile, before, after] = shared[project]
+    const common = join(cwd, 'src', sharedFile)
+    const publicSource = readFileSync(common, 'utf8')
+    assert.ok(publicSource.includes(before))
     for (const mode of ['check', 'lint']) {
       function run(binary, reference) {
         const args = [mode, '--json', '-p', config]
@@ -38,10 +47,12 @@ try {
         ['body', edited],
         ['error', edited + "\nexport const pulsecInvalid: number = 'bad';\nPromise.resolve();\n"],
         ['fixed', edited],
+        ['shared', edited],
       ]) {
         writeFileSync(path, source)
+        if (step === 'shared') writeFileSync(common, publicSource.replace(before, after))
         const ref = run('pulsec-native', true)
-        if (mode === 'check') assert.equal(ref.status, Number(step === 'error'), JSON.stringify(ref.reports).slice(0, 500))
+        if (mode === 'check') assert.equal(ref.status, Number(step === 'error' || step === 'shared'), JSON.stringify(ref.reports).slice(0, 500))
         for (const binary of ['baseline', 'pulsec-native']) {
           if (!existsSync(binary)) continue
           const result = run(binary, false)
@@ -51,6 +62,7 @@ try {
         }
       }
       writeFileSync(path, original)
+      writeFileSync(common, publicSource)
     }
   }
 } finally {

@@ -84,3 +84,43 @@ func TestAffectedInvalidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAffectedImplicitEdges(t *testing.T) {
+	for _, tc := range []struct{ name, config, dep, before, after, user, src string }{
+		{"augmentation", `{"files":["base.ts","user.ts"],"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","types":[],"skipLibCheck":true}}`, "base.ts", "export interface X { p:string }", "export interface X { p:number }", "user.ts", "export {}; declare module './base' { interface X { p:string } }"},
+		{"jsx", strings.Replace(affectedConfig, `"strict"`, `"jsx":"react-jsx","jsxImportSource":"custom","paths":{"custom/jsx-runtime":["./runtime.ts"]},"strict"`, 1), "runtime.ts", "export namespace JSX { export interface IntrinsicElements { thing: {} } }", "export namespace JSX { export interface IntrinsicElements { other: {} } }", "view.tsx", "export const view=<thing />;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeAffected(t, "tsconfig.json", tc.config)
+			writeAffected(t, tc.dep, tc.before)
+			writeAffected(t, tc.user, tc.src)
+			args := []string{"check", "--json", "--cache-dir", t.TempDir()}
+			if got, code := run(args); code != 0 {
+				t.Fatal(string(got))
+			}
+			writeAffected(t, tc.dep, tc.after)
+			got, code := run(args)
+			want, status := run([]string{"check", "--json", "--reference"})
+			if status != 1 || status != code || string(got) != string(want) {
+				t.Fatalf("got %s want %s", got, want)
+			}
+		})
+	}
+}
+func TestAffectedNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		stmt string
+		ok   bool
+	}{
+		{"export {Pattern,Pattern as P};", true},
+		{"export {Missing};", false},
+		{"export {Pattern,Pattern};", false},
+		{"export {x} from './target';", false},
+	} {
+		stats, _ := moduleFixture(t, "check", "yes", map[string]string{"target.ts": "export const x=1;", "index.ts": "import * as Pattern from './target'; " + tc.stmt})
+		if (stats.Forwarded == 1) != tc.ok {
+			t.Fatal(tc.stmt, stats)
+		}
+	}
+}
