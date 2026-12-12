@@ -100,3 +100,59 @@ func TestModuleMixed(t *testing.T) {
 		t.Fatal(s, d)
 	}
 }
+
+func TestModuleExports(t *testing.T) {
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"export {x as renamed} from './a'; export type {T} from './b';", true},
+		{"export * from './a'; export * from './b';", true},
+		{"export * from './a'; export * from './dup';", false},
+		{"export {missing} from './a';", false},
+		{"export {x} from './a'; export {x} from './dup';", false},
+		{"export type {type T} from './b';", false},
+		{"export * from './legacy';", false},
+		{"export * from './a' with { type: 'json' };", false},
+	} {
+		files := map[string]string{"index.ts": tc.src, "a.ts": "export const x=1;", "b.ts": "export type T = number;", "dup.ts": "export const x=2;", "legacy.ts": "export = 1;"}
+		stats, _ := moduleFixture(t, "check", "yes", files)
+		if (stats.Forwarded == 1) != tc.ok {
+			t.Errorf("%s %+v", tc.src, stats)
+		}
+	}
+	stats, _ := moduleFixture(t, "check", "yes", map[string]string{"a.ts": "export const x = 1;", "b.ts": "export const y = 2;", "index.ts": "export {x} from './a';", "augment.ts": "import './b'; declare module './b' {interface B {n:number}}"})
+	if stats.Forwarded != 1 {
+		t.Fatal(stats)
+	}
+	stats, ds := moduleFixture(t, "check", "yes", map[string]string{"a.ts": "export const A={private:'private'} as const; export type A = (typeof A)[keyof typeof A];"})
+	if stats.Independent != 1 || len(ds) > 0 {
+		t.Fatal(stats, ds)
+	}
+}
+
+func TestModuleBuildConfig(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	cfg := `{"compilerOptions":{"strict":true,"module":"es2020","moduleResolution":"bundler","target":"es2022","skipLibCheck":true,"declaration":true,"composite":true,"noUnusedLocals":true,"noUnusedParameters":true,"rootDir":".","outDir":"./out"}}`
+	for name, src := range map[string]string{"tsconfig.json": cfg, "index.ts": "export {f} from './impl';", "impl.ts": "export function f(unused:string){return 1;}"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stats moduleStats
+	r := request{cwd: dir, project: dir, mode: "check", stats: &stats}
+	got := r.analyze(osvfs.FS())
+	r.reference = true
+	r.stats = nil
+	want := r.analyze(osvfs.FS())
+	if stats.Forwarded != 1 || !reflect.DeepEqual(got, want) || len(got) != 1 || got[0].Code != 6133 {
+		t.Fatal(stats, got, want)
+	}
+}
+
+func TestModuleSyntacticDiscards(t *testing.T) {
+	stats, ds := moduleFixture(t, "lint", "yes", map[string]string{"ignored.ts": "export let x = 0; x = 1; void Promise.resolve(); true ? 1 : 2; debugger;", "checked.ts": "export const y=1; true ? 1 : Promise.resolve(); Promise.resolve();"})
+	if stats.TypedLint != 1 || len(ds) != 3 {
+		t.Fatal(stats, ds)
+	}
+}

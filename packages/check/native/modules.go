@@ -99,7 +99,11 @@ func (p *shapeParser) dataValue() string {
 	if p.take("{") {
 		keys := map[string]bool{}
 		for !p.take("}") {
-			name := p.ident()
+			name := p.tok
+			if name == "" || !shapeLetter(name[0]) || name == "__proto__" {
+				panic(shapeUnsupported{})
+			}
+			p.next()
 			if keys[name] {
 				panic(shapeUnsupported{})
 			}
@@ -142,57 +146,115 @@ func (p *shapeParser) dataValue() string {
 	return kind
 }
 
-// Keep the compiler's program, binder and resolver intact. A forwarding
-// module with one star cannot introduce a collision between star exports.
-func simpleForward(p *compiler.Program, f *ast.SourceFile) bool {
-	if len(f.Statements.Nodes) != 1 {
+// Validate exports against the binder's direct declarations. Never follow
+// alias chains or infer the contents of a transitive star export.
+func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool) bool {
+	if len(f.Statements.Nodes) == 0 || len(f.Statements.Nodes) > 128 || strings.Contains(f.Text(), "\\") {
 		return false
 	}
-	n := f.Statements.Nodes[0]
-	if !ast.IsExportDeclaration(n) || n.Modifiers() != nil {
-		return false
-	}
-	d := n.AsExportDeclaration()
-	if d.IsTypeOnly || d.ExportClause != nil || d.Attributes != nil || d.ModuleSpecifier == nil || !ast.IsStringLiteral(d.ModuleSpecifier) {
-		return false
-	}
-	name := d.ModuleSpecifier.Text()
-	if !strings.HasPrefix(name, "./") || strings.ContainsAny(name[2:], "/\\:") || strings.Contains(f.Text(), "\\") {
-		return false
-	}
-	resolved := p.GetResolvedModuleFromModuleSpecifier(f, d.ModuleSpecifier)
-	if resolved == nil || len(resolved.ResolutionDiagnostics) > 0 || resolved.IsExternalLibraryImport || resolved.OriginalPath != "" {
-		return false
-	}
-	want := path.Join(path.Dir(f.FileName()), name)
-	if strings.HasSuffix(name, ".ts") {
-		if !p.Options().GetAllowImportingTsExtensions() {
+	names := map[string]bool{}
+	for _, n := range f.Statements.Nodes {
+		if !ast.IsExportDeclaration(n) || n.Modifiers() != nil {
 			return false
 		}
-	} else {
-		want += ".ts"
-	}
-	if want != resolved.ResolvedFileName || want == f.FileName() || tspath.IsDeclarationFileName(want) {
-		return false
-	}
-	target := p.GetSourceFile(want)
-	if target == nil || !ast.IsExternalModule(target) || len(target.Diagnostics()) != 0 {
-		return false
-	}
-	for _, stmt := range target.Statements.Nodes {
-		if ast.IsExportAssignment(stmt) && stmt.AsExportAssignment().IsExportEquals {
+		d := n.AsExportDeclaration()
+		if d.Attributes != nil || d.ModuleSpecifier == nil || !ast.IsStringLiteral(d.ModuleSpecifier) {
 			return false
+		}
+		name := d.ModuleSpecifier.Text()
+		if !strings.HasPrefix(name, "./") || strings.ContainsAny(name[2:], "/\\:") {
+			return false
+		}
+		resolved := p.GetResolvedModuleFromModuleSpecifier(f, d.ModuleSpecifier)
+		if resolved == nil || len(resolved.ResolutionDiagnostics) > 0 || resolved.IsExternalLibraryImport || resolved.OriginalPath != "" {
+			return false
+		}
+		want := path.Join(path.Dir(f.FileName()), name)
+		if strings.HasSuffix(name, ".ts") {
+			if !p.Options().GetAllowImportingTsExtensions() {
+				return false
+			}
+		} else {
+			want += ".ts"
+		}
+		if want != resolved.ResolvedFileName || want == f.FileName() || tspath.IsDeclarationFileName(want) {
+			return false
+		}
+		target := p.GetSourceFile(want)
+		if target == nil || augmented[target] || target.Symbol == nil || !ast.IsExternalModule(target) || len(target.Diagnostics()) != 0 || len(target.BindDiagnostics()) != 0 {
+			return false
+		}
+		exports := target.Symbol.Exports
+		for _, stmt := range target.Statements.Nodes {
+			if ast.IsExportAssignment(stmt) && stmt.AsExportAssignment().IsExportEquals {
+				return false
+			}
+		}
+		if d.ExportClause == nil {
+			if d.IsTypeOnly {
+				return false
+			}
+			for key, sym := range exports {
+				if sym.Flags&(ast.SymbolFlagsAlias|ast.SymbolFlagsExportStar) != 0 || names[key] {
+					return false
+				}
+				if key != "default" {
+					names[key] = true
+				}
+			}
+			continue
+		}
+		if !ast.IsNamedExports(d.ExportClause) {
+			return false
+		}
+		for _, spec := range d.ExportClause.AsNamedExports().Elements.Nodes {
+			e := spec.AsExportSpecifier()
+			id := spec.Name()
+			if !ast.IsIdentifier(id) || names[id.Text()] || e.IsTypeOnly && d.IsTypeOnly {
+				return false
+			}
+			names[id.Text()] = true
+			if e.PropertyName != nil {
+				id = e.PropertyName
+			}
+			if !ast.IsIdentifier(id) || strings.HasPrefix(id.Text(), "__") {
+				return false
+			}
+			sym := exports[id.Text()]
+			if sym == nil || sym.Flags&ast.SymbolFlagsAlias != 0 {
+				return false
+			}
+			if e.IsTypeOnly || d.IsTypeOnly {
+				if sym.Flags&ast.SymbolFlagsType == 0 {
+					return false
+				}
+			} else if sym.Flags&ast.SymbolFlagsValue == 0 {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, enabled bool) []*ast.Diagnostic {
+func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
-	for _, f := range files {
-		if len(f.ModuleAugmentations) > 0 {
-			enabled = false
-			break
+	augmented := map[*ast.SourceFile]bool{}
+	if enabled {
+		for _, f := range files {
+			for _, m := range f.ModuleAugmentations {
+				if !ast.IsStringLiteral(m) {
+					continue
+				}
+				mod := p.GetResolvedModuleFromModuleSpecifier(f, m)
+				if mod == nil || mod.ResolvedFileName == "" {
+					if !strings.HasPrefix(m.Text(), ".") {
+						continue
+					}
+					enabled = false
+					break
+				}
+				augmented[p.GetSourceFile(mod.ResolvedFileName)] = true
+			}
 		}
 	}
 	var remaining []*ast.SourceFile
@@ -200,12 +262,12 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		if p.SkipTypeChecking(f, false) {
 			continue
 		}
-		if enabled && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 && !strings.Contains(f.Text(), "@ts-") {
-			if simpleForward(p, f) {
+		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && ast.IsExportDeclaration(f.Statements.Nodes[0]) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
 				continue
 			}
-			if independentModule(f.Text()) {
+			if independent && len(f.Imports()) == 0 && independentModule(f.Text()) {
 				stats.Independent++
 				continue
 			}

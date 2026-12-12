@@ -144,3 +144,22 @@ func supportsClosed(config *tsoptions.ParsedCommandLine) bool {
 	}
 	return true
 }
+
+// Forwarding uses the bound program and its actual resolution results. Build
+// options that can affect declarations still run through the compiler.
+func supportsForward(config *tsoptions.ParsedCommandLine) bool {
+	o := config.CompilerOptions()
+	if len(config.Errors) != 0 || len(config.ProjectReferences()) != 0 || !o.Strict.IsTrue() || !o.NoEmit.IsTrue() || !o.SkipLibCheck.IsTrue() || o.ModuleResolution != core.ModuleResolutionKindBundler {
+		return false
+	}
+	switch o.Module {
+	case core.ModuleKindES2020, core.ModuleKindES2022, core.ModuleKindESNext:
+	default:
+		return false
+	}
+	allowed := core.CompilerOptions{
+		Types: o.Types, NoEmit: o.NoEmit, SkipLibCheck: o.SkipLibCheck, Module: o.Module, ModuleResolution: o.ModuleResolution, Target: o.Target, Jsx: o.Jsx, Strict: o.Strict, ConfigFilePath: o.ConfigFilePath, AllowImportingTsExtensions: o.AllowImportingTsExtensions,
+		Composite: o.Composite, Declaration: o.Declaration, ESModuleInterop: o.ESModuleInterop, ForceConsistentCasingInFileNames: o.ForceConsistentCasingInFileNames, NoUnusedLocals: o.NoUnusedLocals, NoUnusedParameters: o.NoUnusedParameters, RootDir: o.RootDir, OutDir: o.OutDir,
+	}
+	return reflect.DeepEqual(*o, allowed)
+}

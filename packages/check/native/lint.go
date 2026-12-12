@@ -24,7 +24,7 @@ func walkRules(acquire func() *checker.Checker, file *ast.SourceFile, debugger, 
 				report(node, "no-debugger", "Unexpected debugger statement.")
 			}
 		case ast.KindExpressionStatement:
-			if floating && floatingPromise(acquire(), node.AsExpressionStatement().Expression) {
+			if floating && floatingPromise(acquire, node.AsExpressionStatement().Expression) {
 				report(node, "no-floating-promises", "Handle this promise or explicitly discard it with void.")
 			}
 		}
@@ -82,7 +82,7 @@ func lintPromiseCollection(c *checker.Checker, node *ast.Node, t *checker.Type) 
 	return false
 }
 
-func floatingPromise(c *checker.Checker, node *ast.Node) bool {
+func floatingPromise(acquire func() *checker.Checker, node *ast.Node) bool {
 	node = ast.SkipParentheses(node)
 	switch node.Kind {
 	case ast.KindVoidExpression, ast.KindTypeOfExpression, ast.KindDeleteExpression,
@@ -97,12 +97,13 @@ func floatingPromise(c *checker.Checker, node *ast.Node) bool {
 		}
 		switch op {
 		case ast.KindCommaToken, ast.KindBarBarToken, ast.KindAmpersandAmpersandToken, ast.KindQuestionQuestionToken:
-			return floatingPromise(c, expr.Left) || floatingPromise(c, expr.Right)
+			return floatingPromise(acquire, expr.Left) || floatingPromise(acquire, expr.Right)
 		}
 	case ast.KindConditionalExpression:
 		expr := node.AsConditionalExpression()
-		return floatingPromise(c, expr.WhenTrue) || floatingPromise(c, expr.WhenFalse)
+		return floatingPromise(acquire, expr.WhenTrue) || floatingPromise(acquire, expr.WhenFalse)
 	}
+	c := acquire()
 	t := c.GetTypeAtLocation(node)
 	if lintPromiseCollection(c, node, t) {
 		return true
@@ -132,7 +133,7 @@ func floatingPromise(c *checker.Checker, node *ast.Node) bool {
 		return true
 	}
 	if name == "finally" {
-		return floatingPromise(c, receiver)
+		return floatingPromise(acquire, receiver)
 	}
 	args := node.Arguments()
 	return len(args) <= handler || len(c.GetCallSignatures(c.GetTypeAtLocation(args[handler]))) == 0

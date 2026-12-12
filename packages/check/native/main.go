@@ -226,7 +226,8 @@ func (r request) analyze(fs vfs.FS) []report {
 	program := compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
 	semantic := program.GetSemanticDiagnostics
 	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
-	if enabled || r.stats != nil {
+	forward := !r.reference && (enabled || supportsForward(config))
+	if forward || r.stats != nil {
 		semantic = func(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 			if file != nil {
 				return program.GetSemanticDiagnostics(ctx, file)
@@ -235,7 +236,7 @@ func (r request) analyze(fs vfs.FS) []report {
 			if stats == nil {
 				stats = &moduleStats{}
 			}
-			return moduleDiagnostics(ctx, program, stats, enabled)
+			return moduleDiagnostics(ctx, program, stats, enabled, forward)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)
