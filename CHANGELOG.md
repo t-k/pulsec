@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Use `createProject()` for incremental JavaScript emission and `cacheDir` for optional persistent compilation results in the compiler, Vite and Vitest.
+- Inspect project compatibility with `pulsec doctor`, explain individual compilation routes with `--explain`, and require certified erasure with `--validation strict`.
+- Opt into recent per-file timings with `compileBatch(entries, { scheduling: 'history' })`. Real-world reports now include latency tails, process metrics, cold CLI timings, incremental rebuilds and compressed output sizes.
+
+### Changed
+
+- The translation validator accepts boolean literal annotations and horizontal tabs. Strip mode preserves the tab positions used by Node.js.
+- HMR journals changed factory and instance entries for rollback. Release verification checks dependency signatures and retains a CycloneDX build inventory.
+
+### Fixed
+
+- The minifier preserves operator precedence and statement boundaries for compound define replacements.
+- Declaration rollups handle comments in import types and semicolon-free export lists. Unsupported internal import queries now produce diagnostics.
+- HMR invalidates intermediate dependencies before re-evaluation and resolves extensionless accept targets in the same order as runtime imports.
+
 ## [0.4.8] - 2026-12-09
 
 ### Changed

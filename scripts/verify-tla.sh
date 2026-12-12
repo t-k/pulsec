@@ -74,11 +74,15 @@ run_one_tlc() {
   fi
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[tlc %02d/12] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
+    printf '[tlc %02d/14] %-44s CACHED (%s)\n' "$idx" "${name} (${cfg}${dl_tag})" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0
   fi
 
+  # TLC extracts standard modules into java.io.tmpdir before parsing them.
+  # Parallel JVMs need distinct copies even with separate -metadir paths.
+  mkdir -p "$tmp/java_$idx"
+  export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp/java_$idx"
   t0=$(date +%s)
   dl_flag="-deadlock"
   if [ "$check_deadlock" = "1" ]; then
@@ -99,12 +103,12 @@ run_one_tlc() {
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${name}_"*.ok
     printf 'ok\n' >"$stamp"
-    printf '[tlc %02d/12] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
+    printf '[tlc %02d/14] %-44s OK (%ss)\n' "$idx" "${name} (${cfg}${dl_tag})" "$dt" >"$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
     {
-      printf '[tlc %02d/12] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
+      printf '[tlc %02d/14] %-44s FAILED (exit=%d)\n' "$idx" "${name} (${cfg}${dl_tag})" "$status"
       tail -n 40 "${logf}.raw"
     } >"$logf"
     rm -f "${logf}.raw"
@@ -140,6 +144,8 @@ schedule_tlc() {
   ACTIVE=$((ACTIVE + 1))
 }
 
+schedule_tlc "BatchHistory" "BatchHistory.cfg" "BatchHistory.tla" 0
+schedule_tlc "BenchmarkRounds" "BenchmarkRounds.cfg" "BenchmarkRounds.tla" 0
 schedule_tlc "HmrReview" "HmrReview.cfg" "HmrReview.tla" 0
 schedule_tlc "ProjectCache" "ProjectCache.cfg" "ProjectCache.tla" 0
 schedule_tlc "DtsBatchPool" "DtsBatchPool.cfg" "DtsBatchPool.tla" 0

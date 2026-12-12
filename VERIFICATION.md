@@ -25,6 +25,7 @@ To avoid overclaiming, the following boundaries and assumptions are stated expli
 2. **SIMD SMT model correspondence**:
    - `verification/smt/verify_simd_equiv.smt2` is a hand-transcribed bit-vector model of the NEON/SSE2 kernels in `native/runtime/tmt_simd_scan.h`. Correspondence between the C intrinsics and the SMT-LIB2 expressions is part of the TCB and must be kept in sync when editing `tmt_simd_scan.h`.
 3. **TLA+ abstraction boundary**:
+   - `BatchHistory.tla` checks disposal and late worker replies against a bounded history. `BenchmarkRounds.tla` checks that the warmup is excluded and each engine runs once per measured round.
    - `ProjectCache.tla` checks output freshness for a finite source and options space across edits, disk hits, strict validation and disposal. It assumes unique keys and atomic cache publication.
    - `HmrReview.tla` checks propagation and rollback on a bounded dependency chain with an untouched observer. The runtime restores factory and instance entries and the epoch. User callbacks can have external effects outside that transaction.
    - `DtsBatchPool.tla` checks protocol-level safety and liveness for the native batch pipeline (`dts-batch.c`) under a finite instance (`NumJobs=4, NumLarge=2, NumWorkers=2`) and weak fairness. Low-level C11 memory ordering (`memory_order_release` / `memory_order_acquire`) is abstracted as atomic state publication; post-pipeline V8 validation of small files in `addon.c` (`finalize_batch_results`) is outside the pipeline model.
