@@ -6,8 +6,34 @@ import { measureInterleaved, summarize, inspectMinifiers, coldCompile } from '..
 test('percentiles use nearest ranks, keeping the historic upper median', () => {
   const samples = Array.from({ length: 100 }, (_, i) => 100 - i);
   assert.deepEqual(summarize(samples), { median: 51, p95: 95, p99: 99 });
+  assert.equal(samples[0], 100);
+  assert.deepEqual(summarize(samples.slice(45)), { median: 28, p95: 53, p99: 55 });
   assert.deepEqual(summarize([10, 2]), { median: 10, p95: 10, p99: 10 });
   assert.deepEqual(summarize([2]), { median: 2, p95: 2, p99: 2 });
+});
+
+test('await each invocation and convert CPU deltas from microseconds to milliseconds', async t => {
+  let clock = 100;
+  let pending = 0;
+  let completed = 0;
+  let maxPending = 0;
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.method(process, 'cpuUsage', previous => previous
+    ? { user: 1400, system: 800 }
+    : { user: 8000, system: 3000 });
+  const { profiles } = await measureInterleaved({
+    async deferred() {
+      maxPending = Math.max(maxPending, ++pending);
+      await new Promise(resolve => setImmediate(resolve));
+      clock += 7;
+      completed++;
+      pending--;
+    },
+  }, 2);
+  assert.equal(completed, 3);
+  assert.equal(maxPending, 1);
+  assert.equal(profiles.deferred.wallMs.median, 7);
+  assert.equal(profiles.deferred.processCpuMs.median, 2.2);
 });
 
 // Pairwise rows from metrics.pict (rounds, engine count, asynchronous).
