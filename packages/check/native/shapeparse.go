@@ -11,6 +11,7 @@ type shapeNode struct {
 type shapeParser struct {
 	rest, tok string
 	newline   bool
+	comments  bool
 	depth     int
 }
 
@@ -53,6 +54,24 @@ func (p *shapeParser) next() {
 	s := p.rest
 	p.newline = false
 	for len(s) > 0 {
+		if p.comments && strings.HasPrefix(s, "//") {
+			end := strings.IndexAny(s, "\r\n")
+			if end < 0 {
+				s = ""
+				break
+			}
+			s = s[end:]
+			continue
+		}
+		if p.comments && strings.HasPrefix(s, "/*") {
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				panic(shapeUnsupported{})
+			}
+			p.newline = p.newline || strings.ContainsAny(s[:end+4], "\r\n")
+			s = s[end+4:]
+			continue
+		}
 		if s[0] == '\n' || s[0] == '\r' {
 			p.newline = true
 		} else if s[0] != ' ' && s[0] != '\t' {

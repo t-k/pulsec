@@ -24,24 +24,11 @@ func inferProject(config *tsoptions.ParsedCommandLine, fs vfs.FS) ([]report, boo
 // The accepted grammar has no debugger or expression statements. Lint can
 // therefore skip both built-in visitors when every module passes this check.
 func inferClosed(config *tsoptions.ParsedCommandLine, fs vfs.FS, shapesOnly bool) ([]report, bool) {
+	if !supportsClosed(config) {
+		return nil, false
+	}
 	opts := config.CompilerOptions()
-	if len(config.Errors) > 0 || len(config.ProjectReferences()) > 0 || len(config.FileNames()) == 0 {
-		return nil, false
-	}
-	if opts.Types == nil || len(opts.Types) != 0 || opts.NoEmit != core.TSTrue || opts.SkipLibCheck != core.TSTrue {
-		return nil, false
-	}
-	if opts.Module != core.ModuleKindESNext || opts.ModuleResolution != core.ModuleResolutionKindBundler {
-		return nil, false
-	}
-	if opts.Target < core.ScriptTargetES2020 || opts.Target > core.ScriptTargetESNext || opts.Jsx > core.JsxEmitPreserve {
-		return nil, false
-	}
-	// New compiler options must be reviewed before opting them in.
-	allowed := core.CompilerOptions{Types: opts.Types, NoEmit: opts.NoEmit, SkipLibCheck: opts.SkipLibCheck, Module: opts.Module, ModuleResolution: opts.ModuleResolution, Target: opts.Target, Jsx: opts.Jsx, Strict: opts.Strict, ConfigFilePath: opts.ConfigFilePath}
-	if !reflect.DeepEqual(*opts, allowed) {
-		return nil, false
-	}
+
 	var ds []*ast.Diagnostic
 	seen := make(map[string]bool)
 	for _, name := range config.FileNames() {
@@ -51,13 +38,13 @@ func inferClosed(config *tsoptions.ParsedCommandLine, fs vfs.FS, shapesOnly bool
 		}
 		seen[key] = true
 		text, ok := fs.ReadFile(name)
-		if !ok || strings.ContainsAny(text, "@\\/") {
+		if !ok {
 			return nil, false
 		}
-		if opts.Strict == core.TSTrue && checkShapes(text) {
+		if opts.Strict == core.TSTrue && independentModule(text) {
 			continue
 		}
-		if shapesOnly {
+		if shapesOnly || strings.ContainsAny(text, "@\\/") {
 			return nil, false
 		}
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, config.GetCurrentDirectory(), fs.UseCaseSensitiveFileNames())}, text, core.ScriptKindTS)
@@ -134,4 +121,26 @@ func inferScalar(node *ast.Node, types map[string]string, text string) string {
 		return types[node.Text()]
 	}
 	return ""
+}
+
+func supportsClosed(config *tsoptions.ParsedCommandLine) bool {
+	opts := config.CompilerOptions()
+	if len(config.Errors) > 0 || len(config.ProjectReferences()) > 0 || len(config.FileNames()) == 0 {
+		return false
+	}
+	if opts.Types == nil || len(opts.Types) != 0 || opts.NoEmit != core.TSTrue || opts.SkipLibCheck != core.TSTrue {
+		return false
+	}
+	if opts.Module != core.ModuleKindESNext || opts.ModuleResolution != core.ModuleResolutionKindBundler {
+		return false
+	}
+	if opts.Target < core.ScriptTargetES2020 || opts.Target > core.ScriptTargetESNext || opts.Jsx > core.JsxEmitPreserve {
+		return false
+	}
+	// New compiler options must be reviewed before opting them in.
+	allowed := core.CompilerOptions{AllowImportingTsExtensions: opts.AllowImportingTsExtensions, Types: opts.Types, NoEmit: opts.NoEmit, SkipLibCheck: opts.SkipLibCheck, Module: opts.Module, ModuleResolution: opts.ModuleResolution, Target: opts.Target, Jsx: opts.Jsx, Strict: opts.Strict, ConfigFilePath: opts.ConfigFilePath}
+	if !reflect.DeepEqual(*opts, allowed) {
+		return false
+	}
+	return true
 }

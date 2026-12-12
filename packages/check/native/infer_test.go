@@ -66,6 +66,7 @@ func TestInferProject(t *testing.T) {
 }
 
 func TestInferFallback(t *testing.T) {
+	inferFixture(t, "export const x=0 as const", "", true)
 	for _, text := range []string{
 		"",
 		"const x=1",
@@ -82,7 +83,7 @@ func TestInferFallback(t *testing.T) {
 		"export let x=1",
 		"export const x=01",
 		"export const x=;",
-		"export const x=0 as const",
+		"export const x=0 as string",
 		"// @ts-ignore\nexport const x:number='a'",
 		"/// <reference path='other.ts'/>\nexport const x=1",
 	} {

@@ -9,6 +9,10 @@ import (
 
 // lintFile is read-only. Its caller owns the file-specific checker for this traversal.
 func lintFile(c *checker.Checker, file *ast.SourceFile, debugger, floating bool, report func(node *ast.Node, rule, message string)) {
+	walkRules(func() *checker.Checker { return c }, file, debugger, floating, report)
+}
+
+func walkRules(acquire func() *checker.Checker, file *ast.SourceFile, debugger, floating bool, report func(node *ast.Node, rule, message string)) {
 	if !floating && (!debugger || !strings.Contains(file.Text(), "debugger")) {
 		return
 	}
@@ -20,7 +24,7 @@ func lintFile(c *checker.Checker, file *ast.SourceFile, debugger, floating bool,
 				report(node, "no-debugger", "Unexpected debugger statement.")
 			}
 		case ast.KindExpressionStatement:
-			if floating && floatingPromise(c, node.AsExpressionStatement().Expression) {
+			if floating && floatingPromise(acquire(), node.AsExpressionStatement().Expression) {
 				report(node, "no-floating-promises", "Handle this promise or explicitly discard it with void.")
 			}
 		}

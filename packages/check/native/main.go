@@ -72,7 +72,7 @@ func translate(ds []*ast.Diagnostic) []report {
 	return out
 }
 
-func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, rule string) []report {
+func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, rule string, r request) []report {
 	if len(config.Errors) > 0 {
 		return translate(config.Errors)
 	}
@@ -85,6 +85,7 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 		program.BindSourceFiles()
 	}
 	buckets := make([][]report, len(files))
+	var leases atomic.Int64
 	var group sync.WaitGroup
 	lintOne := func(i int) {
 		name := files[i]
@@ -106,12 +107,25 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 			return
 		}
 		var c *checker.Checker
-		if typed {
-			var release func()
-			c, release = program.GetTypeCheckerForFileExclusive(ctx, file)
-			defer release()
+		var release func()
+		acquire := func() *checker.Checker {
+			if c == nil {
+				c, release = program.GetTypeCheckerForFileExclusive(ctx, file)
+				if r.stats != nil {
+					leases.Add(1)
+				}
+			}
+			return c
 		}
-		lintFile(c, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+		if typed && r.reference {
+			acquire()
+		}
+		walkRules(acquire, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
 			item := at(file, scanner.GetTokenPosOfNode(node, file, false))
 			item.RuleID = id
 			item.Message = message
@@ -131,6 +145,9 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 		})
 	}
 	group.Wait()
+	if r.stats != nil {
+		r.stats.TypedLint = int(leases.Load())
+	}
 	result := []report{}
 	for _, bucket := range buckets {
 		result = append(result, bucket...)
@@ -170,6 +187,7 @@ func trace(route string) {
 type request struct {
 	cwd, mode, project, rule string
 	json, reference          bool
+	stats                    *moduleStats
 }
 
 func (r request) analyze(fs vfs.FS) []report {
@@ -187,20 +205,40 @@ func (r request) analyze(fs vfs.FS) []report {
 		trace("lint")
 		if !r.reference {
 			if _, ok := inferClosed(config, host.FS(), true); ok {
+				if r.stats != nil {
+					r.stats.Independent = len(config.FileNames())
+				}
 				return nil
 			}
 		}
-		return lintProject(config, host, r.rule)
+		return lintProject(config, host, r.rule, r)
 	}
 	if !r.reference && len(config.Errors) == 0 {
 		if result, ok := inferProject(config, host.FS()); ok {
 			trace("infer")
+			if r.stats != nil {
+				r.stats.Independent = len(config.FileNames())
+			}
 			return result
 		}
 	}
 	trace("compiler")
 	program := compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
-	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, program.GetSemanticDiagnostics)
+	semantic := program.GetSemanticDiagnostics
+	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
+	if enabled || r.stats != nil {
+		semantic = func(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
+			if file != nil {
+				return program.GetSemanticDiagnostics(ctx, file)
+			}
+			stats := r.stats
+			if stats == nil {
+				stats = &moduleStats{}
+			}
+			return moduleDiagnostics(ctx, program, stats, enabled)
+		}
+	}
+	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)
 	return translate(compiler.SortAndDeduplicateDiagnostics(ds))
 }
 
@@ -236,7 +274,13 @@ func run(args []string) ([]byte, int) {
 	replay := true
 	output, code := cached(osvfs.FS(), *dir, key, func(fs vfs.FS) ([]byte, int) {
 		replay = false
+		if os.Getenv("PULSEC_NATIVE_STATS") == "1" {
+			r.stats = &moduleStats{}
+		}
 		reports := r.analyze(fs)
+		if r.stats != nil {
+			_ = json.NewEncoder(os.Stderr).Encode(r.stats)
+		}
 		if reports == nil {
 			reports = []report{}
 		}
