@@ -16,6 +16,9 @@ func (b localBlock) exception(n *ast.Node) bool {
 	if b.vars[name] != nil || !b.program.globals.emptyErrorBase() {
 		return false
 	}
+	if name == "Error" && b.program.file.Locals[name] == nil {
+		return b.errorArgs(n)
+	}
 	d := b.program.links.resolve(b.program.file, name, true)
 	if d == nil || !ast.IsClassDeclaration(d) || !onlyModifier(d, ast.KindExportKeyword) || d.TypeParameterList() != nil || len(d.Members()) != 0 || ast.GetSourceFileOfNode(d).Locals["Error"] != nil {
 		return false
@@ -24,6 +27,9 @@ func (b localBlock) exception(n *ast.Node) bool {
 	if len(bases) != 1 || !ast.IsExpressionWithTypeArguments(bases[0]) || !hasName(bases[0].Expression(), "Error") || bases[0].TypeArgumentList() != nil {
 		return false
 	}
+	return b.errorArgs(n)
+}
+func (b localBlock) errorArgs(n *ast.Node) bool {
 	args := n.Arguments()
 	return len(args) == 0 || len(args) == 1 && b.expr(args[0], 0).fits(localString|localUndefined)
 }

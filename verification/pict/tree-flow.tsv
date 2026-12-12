@@ -1,0 +1,7 @@
+Union	Operation	Index
+recursive	map	number
+recursive	forEach	number
+flat	map	number
+recursive	map	string
+recursive	forEach	string
+flat	forEach	string

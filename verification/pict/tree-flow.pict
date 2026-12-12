@@ -1,0 +1,3 @@
+Union: recursive, flat
+Operation: map, forEach
+Index: number, string

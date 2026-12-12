@@ -24,6 +24,10 @@ const (
 	localOptional
 	localNull
 	localVoid
+	localLeaf
+	localList
+	localMapper
+	localVisitor
 )
 
 func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
@@ -36,6 +40,7 @@ type localFunction struct {
 	rest          bool
 }
 type localProgram struct {
+	tree      string
 	links     classLinks
 	file      *ast.SourceFile
 	globals   *globalValues
@@ -138,7 +143,13 @@ func (p localProgram) signature(n *ast.Node) bool {
 	}
 	key := d.Name().Text()
 	fn := d.Initializer()
-	if p.functions[key].node != nil || p.aliases[key] != nil || fn == nil || !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) > 1 {
+	if p.functions[key].node != nil || p.aliases[key] != nil || fn == nil {
+		return false
+	}
+	if p.tree != "" && ast.IsObjectLiteralExpression(fn) {
+		return p.functionRecord(fn)
+	}
+	if !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) > 1 {
 		return false
 	}
 	if len(fn.Parameters()) == 0 {
@@ -149,7 +160,7 @@ func (p localProgram) signature(n *ast.Node) bool {
 	if !ast.IsIdentifier(arg.Name()) || arg.Modifiers() != nil || arg.QuestionToken() != nil || arg.Initializer() != nil || arg.Type() == nil {
 		return false
 	}
-	sig := localFunction{node: fn, param: localAnnotation(arg.Type()), result: localAnnotation(fn.Type()), rest: arg.AsParameterDeclaration().DotDotDotToken != nil}
+	sig := localFunction{node: fn, param: p.annotation(arg.Type()), result: p.annotation(fn.Type()), rest: arg.AsParameterDeclaration().DotDotDotToken != nil}
 	if sig.result == 0 || sig.rest && (sig.param != localStrings || fn.ParameterList().HasTrailingComma()) {
 		return false
 	}
@@ -169,7 +180,7 @@ func (p localProgram) signature(n *ast.Node) bool {
 func localFlowModule(links classLinks, names standardNames) bool {
 	f, target := links.home, links.program.Options().GetEmitScriptTarget()
 	nodes := f.Statements.Nodes
-	if len(nodes) == 0 || len(nodes) > 64 || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !names.exclude || names.globals == nil || target < core.ScriptTargetES2015 || len(f.Text()) > 1<<16 || !strings.Contains(f.Text(), "=>") || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") {
+	if len(nodes) == 0 || len(nodes) > 64 || len(f.Imports()) > 1 || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !names.exclude || names.globals == nil || target < core.ScriptTargetES2015 || len(f.Text()) > 1<<16 || !strings.Contains(f.Text(), "=>") || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") {
 		return false
 	}
 	for _, key := range []string{"Array", "String", "RegExp", "RegExpMatchArray"} {
@@ -184,7 +195,16 @@ func localFlowModule(links classLinks, names standardNames) bool {
 		}
 		nodes = nodes[1:]
 	}
-	p := localProgram{links, f, names.globals, target, map[string]localFields{}, map[string]localFunction{}}
+	p := localProgram{"", links, f, names.globals, target, map[string]localFields{}, map[string]localFunction{}}
+	if len(links.used) == 1 && f.Statements.Nodes[0].AsImportDeclaration().ImportClause.AsImportClause().PhaseModifier == ast.KindTypeKeyword {
+		for key := range links.used {
+			if !p.recursiveArray(key) {
+				return false
+			}
+			p.tree = key
+			links.used[key] = false
+		}
+	}
 	for _, n := range nodes {
 		if ast.IsTypeAliasDeclaration(n) {
 			if !p.alias(n) {

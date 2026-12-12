@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 114, 'ts-pattern': 3, jose: 46 }
+const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 46 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,10 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/children.ts', 'child: Child, index: number', 'child: Child, index: string'],
+    ['jsx/children.ts', 'return children[0]', "return children['x']"],
+    ['jsx/children.ts', '.forEach(fn)', '.forEach(42)'],
+    ['jsx/base.ts', '  | Child[]\n', '  | bigint\n'],
     ['router/utils.ts', 'segment.slice(0, -1)', "segment.slice(0, 'x')"],
     ['router/utils.ts', 'a.indexOf(v)', 'a.indexOf(i)'],
     ['router/utils.ts', 'new UnsupportedPathError(path)', 'new UnsupportedPathError(1)'],

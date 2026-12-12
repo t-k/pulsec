@@ -26,6 +26,9 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 			return localRegex
 		}
 	case ast.KindPropertyAccessExpression:
+		if memberOf(n, ast.KindCallExpression) && hasName(n.Name(), "length") && sub(n.Expression()) == localList {
+			return localNumber
+		}
 		if !memberOf(n, ast.KindIdentifier) {
 			return 0
 		}
@@ -37,13 +40,15 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 		if v.kind == localObject {
 			return v.fields[n.Name().Text()] &^ localOptional
 		}
-		if hasName(n.Name(), "length") && (v.kind == localString || v.kind == localStrings) {
+		if hasName(n.Name(), "length") && (v.kind == localString || v.kind == localStrings || v.kind == localList) {
 			return localNumber
 		}
 	case ast.KindElementAccessExpression:
 		a := n.AsElementAccessExpression()
 		if a.QuestionDotToken == nil && sub(a.ArgumentExpression) == localNumber {
 			switch sub(a.Expression) {
+			case localList:
+				return localTree
 			case localString, localStrings:
 				return localString
 			}
@@ -109,6 +114,9 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindConditionalExpression:
 		c := n.AsConditionalExpression()
+		if b.program.tree != "" && b.normalize(c) {
+			return localList
+		}
 		if !ast.IsIdentifier(c.Condition) || !sub(c.Condition).fits(localString|localBoolean) {
 			return 0
 		}
@@ -198,6 +206,15 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 	case localRegex:
 		if key == "test" && len(args) == 1 && sub(args[0]) == localString {
 			return localBoolean
+		}
+	case localList:
+		if len(args) == 1 {
+			if key == "map" && sub(args[0]) == localMapper {
+				return localList
+			}
+			if key == "forEach" && sub(args[0]).fits(localMapper|localVisitor) {
+				return localVoid
+			}
 		}
 	case localStrings:
 		switch key {
