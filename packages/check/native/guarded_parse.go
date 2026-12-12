@@ -117,7 +117,14 @@ func parseErrorConstructor(n *ast.Node) bool {
 		return false
 	}
 	msg, opt := n.Parameters()[0], n.Parameters()[1]
-	if !plainParameter(msg) || msg.Type().Kind != ast.KindStringKeyword || opt.QuestionToken() == nil || opt.Type() == nil || !ast.IsTypeLiteralNode(opt.Type()) || len(opt.Type().Members()) != 1 || opt.AsParameterDeclaration().DotDotDotToken != nil {
+	if !plainParameter(msg) || msg.Type().Kind != ast.KindStringKeyword {
+		return false
+	}
+	return causeOptions(opt)
+}
+
+func causeOptions(opt *ast.Node) bool {
+	if opt.QuestionToken() == nil || opt.Type() == nil || !ast.IsTypeLiteralNode(opt.Type()) || len(opt.Type().Members()) != 1 || opt.AsParameterDeclaration().DotDotDotToken != nil {
 		return false
 	}
 	m := opt.Type().Members()[0]

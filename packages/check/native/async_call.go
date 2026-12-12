@@ -185,7 +185,14 @@ func (b asyncBody) predicate(n *ast.Node) bool {
 	}
 	fn := b.function(n.Expression())
 	v := b.use(n.Arguments()[0])
-	if v == nil || !b.same(v.typ, b.input) || b.annotation(v.typ).kind != classNamed || fn == nil || len(fn.TypeParameters()) != 1 || len(fn.Parameters()) != 1 || !ast.IsTypePredicateNode(fn.Type()) {
+	if v == nil || !b.same(v.typ, b.input) || b.annotation(v.typ).kind != classNamed {
+		return false
+	}
+	return objectPredicate(fn)
+}
+
+func objectPredicate(fn *ast.Node) bool {
+	if fn == nil || len(fn.TypeParameters()) != 1 || len(fn.Parameters()) != 1 || !ast.IsTypePredicateNode(fn.Type()) {
 		return false
 	}
 	tp, p := fn.TypeParameters()[0], fn.Parameters()[0]

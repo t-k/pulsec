@@ -1,0 +1,6 @@
+Type	Decode	Catch
+bound	text	throw
+missing	text	throw
+bound	count	throw
+bound	text	resume
+missing	count	resume

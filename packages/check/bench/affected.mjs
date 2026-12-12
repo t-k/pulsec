@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 33 }
+const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 32 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -103,6 +103,11 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['util/decode_jwt.ts', 'unknown extends PayloadType', 'unknown extends MissingType'],
+    ['util/decode_jwt.ts', 'b64u(encodedPayload)', 'b64u(length)'],
+    ['util/decode_jwt.ts', "throw new JWTInvalid('Failed to base64url", "new JWTInvalid('Failed to base64url"],
+    ['util/decode_jwt.ts', 'isObject<types.JWTPayload>', 'isObject<types.Missing>'],
+    ['util/decode_jwt.ts', 'strictDecoder.decode(claimsSetBytes)', 'strictDecoder.decode(jwt)'],
     ['util/decode_protected_header.ts', 'token.protected', 'token.missing'],
     ['util/decode_protected_header.ts', "typeof encodedProtectedHeader !== 'string'", "typeof encodedProtectedHeader === 'string'"],
     ['util/decode_protected_header.ts', 'parseJoseHeader<ProtectedHeaderParameters>', 'parseJoseHeader<unknown>'],
