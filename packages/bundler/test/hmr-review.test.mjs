@@ -176,3 +176,26 @@ test('an empty hot parameter falls back to hot and an ID-only update reuses the 
   assert.equal(next.applied, true);
   assert.equal(rt.require('app').v, 2);
 });
+
+test('extensionless .cts acceptance follows the analyzer through patch generation', () => {
+  const ctx = createBundler({
+    entry: 'dir/app.ts',
+    files: {
+      'dir/app.ts': 'import { value } from "./leaf"; export const initial = value;\nif (import.meta.hot) import.meta.hot.accept("./leaf", () => {});',
+      'dir/leaf.cts': 'export const value = 1;',
+    },
+  });
+  const rt = createHmrRuntime(0);
+  rt.register('dir/leaf.cts', e => { e.value = 1; });
+  rt.register('dir/app.ts', (e, req, hot) => {
+    e.value = req('./leaf').value;
+    hot.accept('./leaf', next => { e.value = next.value; });
+  });
+  const app = rt.require('dir/app.ts');
+  assert.equal(app.value, 1);
+  const patch = ctx.update('dir/leaf.cts', { files: { 'dir/leaf.cts': 'export const value = 2;' } });
+  assert.deepEqual(patch.boundaries, [{ file: 'dir/app.ts', acceptedTargets: ['dir/leaf.cts'] }]);
+  assert.equal(rt.applyPatch(patch).applied, true);
+  assert.equal(app.value, 2);
+  ctx.dispose();
+});
