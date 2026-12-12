@@ -580,17 +580,33 @@ function createHmrRuntime(initialEpoch = 1) {
     factories.set(id, factory);
   }
 
+  // Match the analyzer's runtime extension order. Keep this runtime self-contained
+  // so browser clients can inline it without pulling in the file-system resolver.
+  const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
+  const remaps = new Map([
+    ['.js', ['.ts', '.tsx']],
+    ['.jsx', ['.tsx', '.ts', '.jsx', '.js']],
+    ['.mjs', ['.mts']],
+    ['.cjs', ['.cts']],
+  ]);
+  const hasModule = id => factories.has(id) || instances.has(id);
+
   function resolveRuntimeId(fromId, spec) {
-    if (factories.has(spec) || instances.has(spec)) return spec;
     const base = normalizeAcceptDepKey(fromId, spec);
-    if (factories.has(base) || instances.has(base)) return base;
-    const exts = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '/index.ts', '/index.js'];
-    for (const ext of exts) {
-      if (factories.has(base + ext) || instances.has(base + ext)) return base + ext;
+    const dot = base.lastIndexOf('.');
+    const candidates = dot < 0 ? undefined : remaps.get(base.slice(dot).toLowerCase());
+    if (candidates) {
+      const stem = base.slice(0, dot);
+      for (const ext of candidates) {
+        if (hasModule(stem + ext)) return stem + ext;
+      }
     }
-    if (/\.[cm]?jsx?$/i.test(base)) {
-      const tsCand = base.replace(/\.js$/i, '.ts').replace(/\.jsx$/i, '.tsx').replace(/\.mjs$/i, '.mts');
-      if (factories.has(tsCand) || instances.has(tsCand)) return tsCand;
+    if (hasModule(base)) return base;
+    if (base !== spec && hasModule(spec)) return spec;
+    for (const prefix of [base, base + '/index']) {
+      for (const ext of extensions) {
+        if (hasModule(prefix + ext)) return prefix + ext;
+      }
     }
     return base;
   }
@@ -686,18 +702,22 @@ function createHmrRuntime(initialEpoch = 1) {
       }
       for (const id of targets) execModule(id);
 
-      // Resolve specifiers after registration, including for lazily loaded dependencies.
+      // Resolve each specifier once, after registration, even for lazy dependencies.
       for (const b of boundaries) {
+        const owner = instances.get(b.file);
+        let callbacks;
         for (const id of b.acceptedTargets || [b.file]) {
           const value = instances.get(id).exports;
           if (b.file === id) {
             active.instances.get(id)?.acceptSelfCb?.(value);
-          } else {
-            const owner = instances.get(b.file);
-            if (!owner) continue;
-            for (const [spec, cb] of owner.acceptDepCbs) {
-              if (resolveRuntimeId(b.file, spec) === id) cb(value);
+          } else if (owner) {
+            if (!callbacks) {
+              callbacks = new Map();
+              for (const [spec, cb] of owner.acceptDepCbs) {
+                callbacks.set(resolveRuntimeId(b.file, spec), cb);
+              }
             }
+            callbacks.get(id)?.(value);
           }
         }
       }
