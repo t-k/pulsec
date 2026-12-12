@@ -1,0 +1,5 @@
+Predicate	Symbol	Result
+same	method	bool
+wrong	method	bool
+same	flag	bool
+same	method	number

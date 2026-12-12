@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 106, 'ts-pattern': 2, jose: 32 }
+const semanticBudget = { hono: 106, 'ts-pattern': 1, jose: 32 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -78,6 +78,13 @@ const diagnostics = {
     ['helper/conninfo/types.ts', '=> ConnInfo', '=> MissingInfo'],
   ],
   'ts-pattern': [
+    ['internals/helpers.ts', 'value is Object', 'missing is Object'],
+    ['internals/helpers.ts', 'const matcher = pattern[symbols.matcher]()', 'const matcher = pattern[symbols.isVariadic]()'],
+    ['internals/helpers.ts', 'if (matched && selections)', 'if (matched)'],
+    ['internals/helpers.ts', 'matchPattern(subPattern, startValues[i], select)', 'matchPattern(subPattern, startValues[i])'],
+    ['internals/helpers.ts', 'value.slice(0, startPatterns.length)', "value.slice('bad', startPatterns.length)"],
+    ['internals/helpers.ts', 'getSelectionKeys?.()', 'getSelectionKeys()'],
+    ['internals/helpers.ts', 'acc.concat(f(x))', 'acc.concat(x)'],
     ['match.ts', 'this.state.matched', 'this.state.unknown'],
     ['match.ts', 'this.exhaustive()', 'this.otherwise()'],
     ['match.ts', 'handler(selections, this.input)', 'handler(selections, selections)'],
