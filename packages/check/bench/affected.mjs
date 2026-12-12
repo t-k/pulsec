@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 109, 'ts-pattern': 3, jose: 35 }
+const semanticBudget = { hono: 109, 'ts-pattern': 3, jose: 34 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -90,6 +90,12 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['lib/buffer_utils.ts', 'acc + length', 'acc + missing'],
+    ['lib/buffer_utils.ts', 'buf.set(buffer, i)', 'buf.set(buffers, i)'],
+    ['lib/buffer_utils.ts', 'writeUInt32BE(buf, high, 0)', 'writeUInt32BE(buf, high, buf)'],
+    ['lib/buffer_utils.ts', 'subtle.digest(algorithm,', 'subtle.digest(42,'],
+    ['lib/buffer_utils.ts', '// @ts-ignore', '// directive removed'],
+    ['lib/buffer_utils.ts', 'binary.charCodeAt(i)', 'binary.charCodeAt(binary)'],
     ['util/base64url.ts', 'decoder.decode(input)', 'decoder.decode(1)'],
     ['util/base64url.ts', 'encoder.encode(input)', 'encoder.encode(false)'],
     ['util/base64url.ts', 'input, true)', 'input, 0)'],

@@ -11,6 +11,8 @@ type byteBlock struct {
 	vars   map[string]*localBinding
 	result localType
 	fields localFields
+	async  bool
+	owner  string
 }
 
 func (b byteBlock) bind(id *ast.Node, t localType, mutable bool) bool {
@@ -44,7 +46,17 @@ func (b byteBlock) body(n *ast.Node) bool {
 	if len(stmts) == 0 {
 		return false
 	}
-	for _, s := range stmts[:len(stmts)-1] {
+	end := len(stmts)
+	if b.result != localVoid {
+		end--
+	}
+	for _, s := range stmts[:end] {
+		if b.owner != "" {
+			if !b.bufferStatement(s, 0) {
+				return false
+			}
+			continue
+		}
 		switch s.Kind {
 		case ast.KindVariableStatement:
 			if s.Modifiers() != nil || !b.declarations(s.AsVariableStatement().DeclarationList, false) {
@@ -65,6 +77,9 @@ func (b byteBlock) body(n *ast.Node) bool {
 		default:
 			return false
 		}
+	}
+	if b.result == localVoid {
+		return true
 	}
 	ret := stmts[len(stmts)-1]
 	if !ast.IsReturnStatement(ret) || ret.Expression() == nil {
@@ -94,7 +109,7 @@ func (b byteBlock) failure(c *ast.CatchClause) bool {
 	if !ast.IsIdentifier(msg) || !ast.IsObjectLiteralExpression(opts) || len(opts.Properties()) != 1 {
 		return false
 	}
-	if _, ok := b.scope.constants[msg.Text()]; !ok {
+	if _, ok := b.scope.constants[msg.Text()]; !ok || b.scope.functions[msg.Text()].fn != nil {
 		return false
 	}
 	b.scope.constants[msg.Text()] = true
@@ -134,13 +149,19 @@ func (b byteBlock) loop(f *ast.ForStatement) bool {
 		return false
 	}
 	for _, s := range f.Statement.AsBlock().Statements.Nodes {
+		if b.owner != "" {
+			if !b.bufferStatement(s, 1) {
+				return false
+			}
+			continue
+		}
 		if !ast.IsExpressionStatement(s) || !ast.IsBinaryExpression(s.Expression()) {
 			return false
 		}
 		op := s.Expression().AsBinaryExpression()
 		switch op.OperatorToken.Kind {
 		case ast.KindPlusEqualsToken:
-			if !ast.IsIdentifier(op.Left) || b.expr(op.Left, 0) != localString || !b.vars[op.Left.Text()].mutable || b.expr(op.Right, 0) != localString {
+			if !ast.IsIdentifier(op.Left) || b.vars[op.Left.Text()] == nil || b.expr(op.Left, 0) != localString || !b.vars[op.Left.Text()].mutable || b.expr(op.Right, 0) != localString {
 				return false
 			}
 		case ast.KindEqualsToken:
@@ -165,11 +186,19 @@ func (b byteBlock) step(n *ast.Node, depth int) bool {
 	}
 	if ast.IsBinaryExpression(n) {
 		op := n.AsBinaryExpression()
+		if op.OperatorToken.Kind == ast.KindPlusEqualsToken && ast.IsIdentifier(op.Left) {
+			v := b.vars[op.Left.Text()]
+			return v != nil && v.mutable && b.expr(op.Left, 0) == localNumber && b.expr(op.Right, 0) == localNumber
+		}
 		return op.OperatorToken.Kind == ast.KindCommaToken && b.step(op.Left, depth+1) && b.step(op.Right, depth+1)
 	}
 	if !ast.IsPostfixUnaryExpression(n) {
 		return false
 	}
 	x := n.AsPostfixUnaryExpression()
-	return ast.IsIdentifier(x.Operand) && b.expr(x.Operand, 0) == localNumber && b.vars[x.Operand.Text()].mutable
+	if !ast.IsIdentifier(x.Operand) {
+		return false
+	}
+	v := b.vars[x.Operand.Text()]
+	return v != nil && v.mutable && b.expr(x.Operand, 0) == localNumber
 }

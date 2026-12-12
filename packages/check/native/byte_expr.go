@@ -20,6 +20,12 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			v.used = true
 			return v.kind
 		}
+	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return localBoolean
+	case ast.KindAwaitExpression:
+		if b.async && sub(n.Expression()) == byteDigest {
+			return byteBuffer
+		}
 	case ast.KindStringLiteral:
 		return localString
 	case ast.KindNumericLiteral:
@@ -47,9 +53,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		if (x.OperatorToken.Kind == ast.KindBarBarToken || x.OperatorToken.Kind == ast.KindQuestionQuestionToken) && sub(x.Left) == localString|localNull && sub(x.Right) == localString {
 			return localString
 		}
-		if (x.OperatorToken.Kind == ast.KindMinusToken || x.OperatorToken.Kind == ast.KindSlashToken) && sub(x.Left) == localNumber && sub(x.Right) == localNumber {
-			return localNumber
-		}
+		return byteOperator(x.OperatorToken.Kind, sub(x.Left), sub(x.Right))
 	case ast.KindNewExpression:
 		if len(n.Arguments()) != 1 {
 			return 0
@@ -75,6 +79,13 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindConditionalExpression:
 		c := n.AsConditionalExpression()
+		if ast.IsIdentifier(c.Condition) && sub(c.Condition) == localBoolean {
+			left, right := sub(c.WhenTrue), sub(c.WhenFalse)
+			if left != 0 && right != 0 {
+				return left | right
+			}
+			return 0
+		}
 		if !ast.IsBinaryExpression(c.Condition) {
 			return 0
 		}
@@ -105,7 +116,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			return left | right
 		}
 	case ast.KindCallExpression:
-		if n.TypeArgumentList() != nil || n.AsCallExpression().QuestionDotToken != nil || len(n.Arguments()) < 1 || len(n.Arguments()) > 2 {
+		if n.TypeArgumentList() != nil || n.AsCallExpression().QuestionDotToken != nil || len(n.Arguments()) < 1 || len(n.Arguments()) > 3 {
 			return 0
 		}
 		fn, args := n.Expression(), n.Arguments()
@@ -118,6 +129,9 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 				return 0
 			}
 			sig := b.scope.signature(key)
+			if sig.params != nil {
+				return b.invoke(sig, args, depth)
+			}
 			if sig.fn != nil && sub(args[0]).fits(sig.input) && (len(args) == 1 || sig.flag && (args[1].Kind == ast.KindTrueKeyword || args[1].Kind == ast.KindFalseKeyword)) {
 				return sig.result
 			}
@@ -127,8 +141,16 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 			return 0
 		}
 		recv, key := fn.Expression(), fn.Name().Text()
+		if len(args) > 2 {
+			return 0
+		}
+		if b.owner != "" {
+			if v := b.bufferMethod(recv, key, args, depth); v != 0 {
+				return v
+			}
+		}
 		if len(args) == 2 {
-			if key == "replace" && sub(recv) == localString && args[0].Kind == ast.KindRegularExpressionLiteral && b.scope.globals.unmodified("RegExp") && validRegexp(b.scope.links.home, args[0], b.scope.links.program.Options().GetEmitScriptTarget()) && byteReplacement(args[1]) {
+			if key == "replace" && sub(recv) == localString && args[0].Kind == ast.KindRegularExpressionLiteral && b.scope.globals.unmodified("RegExp") && validRegexp(b.scope.links.home, args[0], b.scope.links.program.Options().GetEmitScriptTarget()) && (ast.IsStringLiteral(args[1]) || byteReplacement(args[1])) {
 				return localString
 			}
 			return 0
@@ -154,6 +176,9 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		case "encode", "decode":
 			if !ast.IsIdentifier(recv) {
 				return 0
+			}
+			if key == "encode" && arg == localString && sub(recv) == byteEncoder {
+				return byteView
 			}
 			if key == "decode" && arg.fits(byteViews) && sub(recv) == byteDecoder {
 				return localString

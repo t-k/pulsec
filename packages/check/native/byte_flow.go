@@ -17,6 +17,10 @@ const (
 	byteRequest
 	byteDecoder
 	byteHeaders
+	byteEncoder
+	byteBatch
+	byteDigest
+	byteChunks
 	byteBufferLike = byteBuffer | byteShared
 	byteViews      = byteView | byteSharedView
 )
@@ -58,6 +62,9 @@ type byteSignature struct {
 	input, result localType
 	flag          bool
 	fields        localFields
+	params        []localType
+	required      int
+	async         bool
 }
 type byteScope struct {
 	links     classLinks
@@ -71,7 +78,7 @@ type byteScope struct {
 
 func byteBuiltin(key string) bool {
 	switch key {
-	case "Request", "ArrayBuffer", "ArrayBufferLike", "Uint8Array", "String", "TextDecoder", "TextEncoder", "atob", "btoa", "TypeError", "undefined":
+	case "RangeError", "Math", "crypto", "Promise", "Request", "ArrayBuffer", "ArrayBufferLike", "Uint8Array", "String", "TextDecoder", "TextEncoder", "atob", "btoa", "TypeError", "undefined":
 		return true
 	}
 	return false
@@ -80,7 +87,7 @@ func byteBuiltin(key string) bool {
 func byteModule(l classLinks, names standardNames, node bool) bool {
 	f := l.home
 	nodes := f.Statements.Nodes
-	if len(nodes) == 0 || len(nodes) > 48 || len(f.Text()) > 1<<16 || (!strings.Contains(f.Text(), "Uint8Array") && !strings.Contains(f.Text(), "TextDecoder")) || !names.exclude || names.globals == nil || !names.globals.iterable || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") || strings.Contains(f.Text(), "@ts-") || node && l.program.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
+	if len(nodes) == 0 || len(nodes) > 48 || len(f.Text()) > 1<<16 || (!strings.Contains(f.Text(), "Uint8Array") && !strings.Contains(f.Text(), "TextDecoder")) || !names.exclude || names.globals == nil || !names.globals.iterable || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") || !byteDirectives(f) || node && l.program.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
 		return false
 	}
 	for _, key := range []string{"Uint8Array", "Uint8ArrayConstructor", "ArrayBuffer", "ArrayBufferConstructor", "ArrayBufferLike", "ArrayBufferTypes", "String", "StringConstructor"} {
@@ -120,7 +127,7 @@ func byteModule(l classLinks, names standardNames, node bool) bool {
 			}
 			id, fn = d.Name(), d.Initializer()
 			if d.Type() != nil {
-				if !s.addParser(stmt, d) {
+				if !s.addCodec(stmt, d) && !s.addParser(stmt, d) {
 					return false
 				}
 				continue
@@ -130,7 +137,7 @@ func byteModule(l classLinks, names standardNames, node bool) bool {
 					return false
 				}
 				if !ast.IsStringLiteral(fn) {
-					if s.addValue(id.Text(), fn) {
+					if s.addValue(id.Text(), fn) || s.addNumber(id.Text(), fn) {
 						continue
 					}
 					return false
@@ -146,6 +153,9 @@ func byteModule(l classLinks, names standardNames, node bool) bool {
 				return false
 			}
 			fn, id = stmt, stmt.Name()
+			if s.available(id.Text()) && s.bufferFunction(fn) {
+				continue
+			}
 		default:
 			return false
 		}
@@ -160,6 +170,12 @@ func byteModule(l classLinks, names standardNames, node bool) bool {
 	}
 	for _, sig := range s.functions {
 		b := byteBlock{scope: s, vars: map[string]*localBinding{}, result: sig.result, fields: sig.fields}
+		if sig.params != nil {
+			if !b.checkBuffer(sig) {
+				return false
+			}
+			continue
+		}
 		p := sig.fn.Parameters()[0]
 		if !b.bind(p.Name(), sig.input, false) || !b.body(sig.fn.Body()) || !b.allUsed() {
 			return false

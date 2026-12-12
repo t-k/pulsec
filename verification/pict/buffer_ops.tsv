@@ -1,0 +1,8 @@
+Reduce	Source	Offset
+length	part	valid
+length	part	omit
+wrong	part	valid
+length	list	valid
+length	part	wrong
+wrong	list	omit
+wrong	list	wrong
