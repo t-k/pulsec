@@ -1,0 +1,5 @@
+Static	Instance	Fields
+override	override	assigned
+missing	override	assigned
+override	wrong	assigned
+override	override	absent

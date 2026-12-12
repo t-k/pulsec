@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 102, 'ts-pattern': 1, jose: 31 }
+const semanticBudget = { hono: 102, 'ts-pattern': 1, jose: 30 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -137,6 +137,12 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['util/errors.ts', 'this.name = this.constructor.name', 'this.name = 1'],
+    ['util/errors.ts', 'this.payload = payload', 'this.payload = 42'],
+    ['util/errors.ts', 'static override code', 'static code'],
+    ['util/errors.ts', 'AsyncIterableIterator<types.CryptoKey>', 'AsyncIterableIterator<types.Missing>'],
+    ['util/errors.ts', 'captureStackTrace?.', 'missing?.'],
+    ['util/errors.ts', 'this.claim = claim', 'this.claim = payload'],
     ['types.d.ts', '  alg: string', '  alg: number'],
     ['types.d.ts', 'protectedHeader: IProtectedHeader, token: IToken', 'protectedHeader?: IProtectedHeader, token: IToken'],
     ['types.d.ts', "Pick<FlattenedJWE, 'encrypted_key'", "Pick<FlattenedJWE, 'missing'"],

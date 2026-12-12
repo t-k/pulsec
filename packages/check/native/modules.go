@@ -322,6 +322,10 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 				globals.array2022 = true
 			case bundled.LibPath() + "/lib.es2015.iterable.d.ts":
 				globals.iterable = true
+			case bundled.LibPath() + "/lib.es2018.asynciterable.d.ts":
+				globals.asyncIterable = true
+			case bundled.LibPath() + "/lib.es2018.asyncgenerator.d.ts":
+				globals.asyncGenerator = true
 			case bundled.LibPath() + "/lib.es2015.generator.d.ts":
 				globals.generator = true
 			case bundled.LibPath() + "/lib.es2015.symbol.wellknown.d.ts":
@@ -538,7 +542,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] && len(f.Imports()) > 0 {
-				local = exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports) || asyncOverloads(p, f, augmented, names, nodeExports) || guardedParse(classLinks{p, f, augmented, nil}, names, nodeExports) || parseOverloads(classLinks{p, f, augmented, nil}, names, nodeExports)
+				local = nodeExports && errorHierarchy(classLinks{p, f, augmented, nil}, names) || exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports) || asyncOverloads(p, f, augmented, names, nodeExports) || guardedParse(classLinks{p, f, augmented, nil}, names, nodeExports) || parseOverloads(classLinks{p, f, augmented, nil}, names, nodeExports)
 			}
 			if !local && !augmented[f] && len(f.Imports()) == 0 {
 				local = dictionaryModule(p, f, names, nodeExports)
