@@ -133,6 +133,11 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 	}
 	s.depth++
 	switch n.Kind {
+	case ast.KindTypeQuery:
+		q := n.AsTypeQueryNode()
+		if s.closed && n.Parent == s.current && ast.IsTypeAliasDeclaration(s.current) && n.TypeArgumentList() == nil && ast.IsIdentifier(q.ExprName) && s.symbols[q.ExprName.Text()] {
+			return factValid | factKey
+		}
 	case ast.KindFunctionType:
 		if s.closed && s.signature(n, nil) {
 			return factValid | factObject
@@ -255,6 +260,9 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		if objFacts == 0 || s.typ(a.IndexType) == 0 {
 			return 0
 		}
+		if s.closed && objFacts&factArray != 0 && a.IndexType.Kind == ast.KindNumberKeyword {
+			return factValid
+		}
 		if s.dispatch(a.ObjectType, a.IndexType) || s.closed && s.tupleSlot(a.ObjectType, a.IndexType) {
 			return factValid
 		}
@@ -341,8 +349,26 @@ func (s symbolicScope) fields(n *ast.Node, inferred map[string]typeVariable) boo
 		return true
 	}
 	seen := map[string]bool{}
+	methods := map[string]bool{}
+	// The outer object is constructed before its members are resolved.
+	// A nested literal in a constraint or indexed access provides no such guard.
+	if s.closed && inferred == nil && ast.IsTypeAliasDeclaration(s.current) && n == s.current.Type() {
+		s.delayed = true
+	}
 	for _, m := range n.Members() {
-		if !ast.IsPropertySignatureDeclaration(m) || !ast.IsIdentifier(m.Name()) || m.Type() == nil || m.Modifiers() != nil || m.Initializer() != nil || seen[m.Name().Text()] {
+		if s.closed && inferred == nil && (m.Kind == ast.KindMethodSignature || m.Kind == ast.KindCallSignature) {
+			if m.Kind == ast.KindMethodSignature {
+				if !ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] {
+					return false
+				}
+				methods[m.Name().Text()] = true
+			}
+			if !s.method(m) {
+				return false
+			}
+			continue
+		}
+		if !ast.IsPropertySignatureDeclaration(m) || !ast.IsIdentifier(m.Name()) || m.Type() == nil || m.Modifiers() != nil || m.Initializer() != nil || methods[m.Name().Text()] || seen[m.Name().Text()] {
 			return false
 		}
 		seen[m.Name().Text()] = true

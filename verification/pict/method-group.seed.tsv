@@ -1,0 +1,5 @@
+Signature	Args	Result
+method	tuple	valid
+call	fixed	valid
+method	fixed	invalid
+call	tuple	invalid

@@ -38,6 +38,7 @@ type symbolicScope struct {
 	vars       map[string]typeVariable
 	current    *ast.Node
 	delayed    bool
+	symbols    map[string]bool
 	namespaces map[string]*ast.SourceFile
 	closed     bool
 	edges      map[*ast.Node][]*ast.Node
@@ -46,7 +47,7 @@ type symbolicScope struct {
 
 func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
 	nodes := f.Statements.Nodes
-	if len(nodes) < 2 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !safeModuleText(f.Text()) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
+	if len(nodes) == 0 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !safeModuleText(f.Text()) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
 		return false
 	}
 	s := symbolicScope{results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
@@ -61,7 +62,12 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 	exported := false
 	var local []*ast.Node
 	for i, n := range nodes {
-		if ast.IsTypeAliasDeclaration(n) {
+		if ast.IsTypeAliasDeclaration(n) || ast.IsInterfaceDeclaration(n) || ast.IsVariableStatement(n) {
+			if ast.IsVariableStatement(n) {
+				s.closed = true
+				local = append(local, n)
+				continue
+			}
 			if len(local) == 0 && len(nodes)-i > 1 {
 				s.closed = true
 			}
@@ -150,7 +156,7 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 }
 
 func (s symbolicScope) add(name, decl *ast.Node) bool {
-	if !ast.IsIdentifier(name) || !validBinding(name.Text()) || strings.HasPrefix(name.Text(), "__") || s.decls[name.Text()] != nil || s.namespaces[name.Text()] != nil {
+	if !ast.IsIdentifier(name) || !validBinding(name.Text()) || strings.HasPrefix(name.Text(), "__") || s.symbols[name.Text()] || s.decls[name.Text()] != nil || s.namespaces[name.Text()] != nil {
 		return false
 	}
 	s.decls[name.Text()] = decl

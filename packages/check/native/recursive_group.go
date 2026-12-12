@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/ast"
 )
 
-// Resolve a public type that is the type of a same-named string constant.
+// Resolve a public type that is the type of a same-named string or symbol constant.
 func (s symbolicScope) namespaceKey(n *ast.Node) bool {
 	if !ast.IsTypeReferenceNode(n) || n.TypeArgumentList() != nil {
 		return false
@@ -32,7 +32,7 @@ func (s symbolicScope) namespaceKey(n *ast.Node) bool {
 	if ast.IsTypeAliasDeclaration(value) {
 		value, alias = alias, value
 	}
-	return ast.IsVariableDeclaration(value) && value.Parent.Flags&ast.NodeFlagsBlockScoped == ast.NodeFlagsConst && value.Type() == nil && value.Initializer() != nil && ast.IsStringLiteral(value.Initializer()) && ast.IsTypeAliasDeclaration(alias) && alias.TypeParameterList() == nil && alias.Type().Kind == ast.KindTypeQuery && alias.Type().TypeArgumentList() == nil && hasName(alias.Type().AsTypeQueryNode().ExprName, name)
+	return ast.IsVariableDeclaration(value) && value.Parent.Flags&ast.NodeFlagsBlockScoped == ast.NodeFlagsConst && value.Type() == nil && value.Initializer() != nil && (ast.IsStringLiteral(value.Initializer()) || s.registrySymbol(target, value.Initializer())) && ast.IsTypeAliasDeclaration(alias) && alias.TypeParameterList() == nil && alias.Type().Kind == ast.KindTypeQuery && alias.Type().TypeArgumentList() == nil && hasName(alias.Type().AsTypeQueryNode().ExprName, name)
 }
 
 func (s symbolicScope) tupleRecord(n *ast.Node) *ast.Node {

@@ -8,8 +8,15 @@ import (
 // Collect the whole declaration group before resolving forward references.
 // Eager alias edges are checked separately from deferred conditional branches.
 func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
+	s.symbols = map[string]bool{}
 	exported, generic := false, false
 	for _, n := range nodes {
+		if ast.IsVariableStatement(n) {
+			if !s.declareSymbol(n) {
+				return false
+			}
+			continue
+		}
 		if !ast.IsTypeAliasDeclaration(n) && !ast.IsInterfaceDeclaration(n) {
 			return false
 		}
@@ -29,13 +36,16 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 	}
 	s.edges = map[*ast.Node][]*ast.Node{}
 	for _, n := range nodes {
+		if ast.IsVariableStatement(n) {
+			continue
+		}
 		s.current = n
 		s.vars = map[string]typeVariable{}
-		if ast.IsInterfaceDeclaration(n) {
-			if n.AsInterfaceDeclaration().HeritageClauses != nil || n.TypeParameterList() != nil || !s.fields(n, nil) {
-				return false
-			}
-			continue
+		if ast.IsInterfaceDeclaration(n) && n.AsInterfaceDeclaration().HeritageClauses != nil {
+			return false
+		}
+		if ast.IsInterfaceDeclaration(n) && n.TypeParameterList() != nil && len(n.TypeParameters()) == 0 {
+			return false
 		}
 		optional := false
 		for _, param := range n.TypeParameters() {
@@ -83,6 +93,12 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 			}
 			s.vars[param.Name().Text()] = typeVariable{facts: need, keys: keys, record: s.decls[simpleTypeName(t.Constraint)]}
 		}
+		if ast.IsInterfaceDeclaration(n) {
+			if !s.fields(n, nil) {
+				return false
+			}
+			continue
+		}
 		if s.typ(n.Type()) == 0 {
 			return false
 		}
@@ -97,7 +113,7 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 }
 
 func (s symbolicScope) signature(n *ast.Node, inferred map[string]typeVariable) bool {
-	if len(n.Parameters()) > 1 || n.Type() == nil {
+	if n.Type() == nil {
 		return false
 	}
 	if n.TypeParameterList() != nil {
@@ -114,6 +130,9 @@ func (s symbolicScope) signature(n *ast.Node, inferred map[string]typeVariable) 
 			return s.pattern(x, false, inferred)
 		}
 		return s.typ(x) != 0
+	}
+	if len(n.Parameters()) > 1 {
+		return inferred == nil && n.Type().Kind != ast.KindTypePredicate && s.argumentsValid(n) && check(n.Type())
 	}
 	var arg *ast.Node
 	if len(n.Parameters()) == 1 {
