@@ -1,0 +1,5 @@
+Key	Body	Result
+symbol	set	valid
+string	get	valid
+invalid	get	valid
+symbol	set	wrong

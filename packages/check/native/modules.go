@@ -279,12 +279,13 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 
 // Only trust built-ins supplied by the embedded libraries. Global declarations
 // in skipped .d.ts files still participate in name resolution.
-type standardNames struct{ symbol, exclude bool }
+type standardNames struct{ symbol, exclude, function bool }
 
 func standardBindings(files []*ast.SourceFile) standardNames {
 	var names, shadow standardNames
 	inspect := func(table ast.SymbolTable) {
 		shadow.symbol = shadow.symbol || table["Symbol"] != nil || table["SymbolConstructor"] != nil
+		shadow.function = shadow.function || table["Function"] != nil
 		shadow.exclude = shadow.exclude || table["Exclude"] != nil
 	}
 	for _, f := range files {
@@ -310,7 +311,7 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 			}
 		}
 	}
-	return standardNames{symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
+	return standardNames{function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
 }
 
 // Symbol initializers require an unshadowed standard constructor.
@@ -494,7 +495,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented)
+					local = linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names)
 				} else {
 					local = literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
