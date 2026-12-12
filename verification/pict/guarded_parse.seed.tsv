@@ -1,0 +1,6 @@
+Guard	Key	Parameter
+string	right	string
+inverse	right	string
+short	right	string
+string	wrong	string
+string	right	number

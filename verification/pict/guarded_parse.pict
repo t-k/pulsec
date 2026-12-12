@@ -1,0 +1,3 @@
+Guard: string, inverse, short
+Key: right, wrong
+Parameter: string, number

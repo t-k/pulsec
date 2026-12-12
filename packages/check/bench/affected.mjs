@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 34 }
+const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 33 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -103,6 +103,11 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['util/decode_protected_header.ts', 'token.protected', 'token.missing'],
+    ['util/decode_protected_header.ts', "typeof encodedProtectedHeader !== 'string'", "typeof encodedProtectedHeader === 'string'"],
+    ['util/decode_protected_header.ts', 'parseJoseHeader<ProtectedHeaderParameters>', 'parseJoseHeader<unknown>'],
+    ['util/decode_protected_header.ts', 'encodedProtectedHeader, TypeError, invalid', 'encodedProtectedHeader, invalid, TypeError'],
+    ['util/decode_protected_header.ts', "token.split('.')", 'token.split(0)'],
     ['lib/buffer_utils.ts', 'acc + length', 'acc + missing'],
     ['lib/buffer_utils.ts', 'buf.set(buffer, i)', 'buf.set(buffers, i)'],
     ['lib/buffer_utils.ts', 'writeUInt32BE(buf, high, 0)', 'writeUInt32BE(buf, high, buf)'],
