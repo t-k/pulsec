@@ -15,7 +15,7 @@ function cacheKey(input, options) {
   const hash = createHash('sha256');
   // Keep the original code units, including unpaired surrogates.
   const kind = typeof input === 'string' ? 'string' : Buffer.isBuffer(input) ? 'buffer' : 'bytes';
-  hash.update(serialize([environment, kind, Object.entries(options).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]));
+  hash.update(serialize([environment, kind, options]));
   return hash.update(input, 'utf16le').digest('hex');
 }
 
@@ -24,7 +24,14 @@ function checksum(key, data) {
 }
 
 exports.cachedCompile = function (input, options, compile) {
-  const { cacheDir, ...opts } = options;
+  const { cacheDir } = options;
+  // Read public compile settings in a fixed order, including class accessors.
+  const opts = {};
+  for (const key of ['file', 'mode', 'target', 'module', 'jsx', 'sourceMap', 'experimentalDecorators',
+    'emitDecoratorMetadata', 'useDefineForClassFields', 'certify', 'certification', 'fallback', 'details']) {
+    const value = options[key];
+    if (value !== undefined) opts[key] = value;
+  }
   if (typeof cacheDir !== 'string' || !cacheDir) throw new TypeError('cacheDir must be a non-empty string');
   if (typeof input !== 'string' && !(input instanceof Uint8Array)) return compile(input, opts);
   if (typeof input !== 'string') input = Buffer.isBuffer(input) ? Buffer.from(input) : new Uint8Array(input);

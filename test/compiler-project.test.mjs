@@ -156,3 +156,14 @@ test('explain reports the fallback route without changing output', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(JSON.parse(result.stderr).fallbackReason, /es2015/);
 });
+
+test('strict and disk cache honor inherited and non-enumerable options', t => {
+  class Config { get module() { return 'cjs'; } }
+  const config = new Config();
+  Object.defineProperty(config, 'file', { value: 'mod.ts' });
+  const expected = api.compile(src, config);
+  config.cacheDir = dir(t);
+  assert.deepEqual(api.compile(src, config), expected);
+  config.validation = 'strict';
+  assert.deepEqual(api.compile(src, config), api.compile(src, { file:'mod.ts', module:'cjs', certification:'required' }));
+});

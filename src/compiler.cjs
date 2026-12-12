@@ -111,7 +111,8 @@ function defaultEngineForBackend(backend) {
 function compile(input, options) {
   if (options === undefined) return compileCore(input, undefined, null);
   const hasOpts = options !== null && typeof options === 'object';
-  if (hasOpts && options.validation !== undefined) {
+  const strict = hasOpts && options.validation !== undefined;
+  if (strict) {
     if (options.validation !== 'strict' || (options.certification !== undefined && options.certification !== 'required')) {
       const file = typeof options.file === 'string' ? options.file : 'input.ts';
       return { backend: 'input', code: null, sourceMap: null, diagnostics: [{
@@ -119,13 +120,11 @@ function compile(input, options) {
         message: "Expected validation: 'strict' with certification omitted or 'required'",
       }] };
     }
-    options = { ...options, certification: 'required' };
-  }
-  if (hasOpts && options.cacheDir !== undefined && !options.certify &&
+  } else if (hasOpts && options.cacheDir !== undefined && !options.certify &&
       (options.certification === undefined || options.certification === 'none')) {
     return require('./compiler-cache.cjs').cachedCompile(input, options, compile);
   }
-  if (hasOpts &&
+  if (hasOpts && !strict &&
       options.fallback === undefined &&
       options.certification === undefined &&
       options.certify === undefined &&
@@ -148,7 +147,9 @@ function compile(input, options) {
       }
       fallbackMode = options.fallback;
     }
-    if (options.certification !== undefined) {
+    if (strict) {
+      certMode = 'required';
+    } else if (options.certification !== undefined) {
       if (options.certification !== 'none' && options.certification !== 'optional' && options.certification !== 'required') {
         const file = typeof options.file === 'string' ? options.file : 'input.ts';
         return {
