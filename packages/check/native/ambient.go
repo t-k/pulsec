@@ -102,7 +102,7 @@ func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
 	case ast.KindTypeAliasDeclaration:
 		return sig.bind(n.TypeParameters()) && sig.valid(n.Type())
 	}
-	if !ast.IsInterfaceDeclaration(n) || n.AsInterfaceDeclaration().HeritageClauses != nil {
+	if !ast.IsInterfaceDeclaration(n) {
 		return false
 	}
 
@@ -118,7 +118,7 @@ func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
 			}
 		}
 	}
-	if !sig.bind(params) {
+	if !sig.bind(params) || !sig.heritage(n) {
 		return false
 	}
 	for _, m := range n.Members() {

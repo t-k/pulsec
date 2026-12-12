@@ -1,0 +1,5 @@
+Depth	Form	Member
+direct	generic	self
+indirect	plain	conflict
+direct	plain	identical
+indirect	generic	missing
