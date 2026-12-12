@@ -320,7 +320,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				stats.Forwarded++
 				continue
 			}
-			if independent && len(f.Imports()) == 0 && independentModule(f.Text()) {
+			if len(f.Imports()) == 0 && (literalSets(f.Text()) || independent && independentModule(f.Text())) {
 				stats.Independent++
 				continue
 			}
@@ -340,4 +340,76 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		ds = append(ds, p.GetIncludeProcessorDiagnostics(f)...)
 	}
 	return ds
+}
+
+// A public string union may refer to private literal sets. Restricting
+// references to this one direction rules out cycles and unused locals.
+func literalSets(text string) (ok bool) {
+	if len(text) > 1<<16 || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, bad := r.(shapeUnsupported); !bad {
+				panic(r)
+			}
+			ok = false
+		}
+	}()
+	p := shapeParser{rest: text, comments: true}
+	p.next()
+	if p.tok != "export" {
+		return false
+	}
+	public := map[string]bool{}
+	used := map[string]bool{}
+	for p.tok != "" {
+		exported := p.take("export")
+		p.need("type")
+		if p.newline {
+			return false
+		}
+		name := p.ident()
+		if _, dup := public[name]; dup || name[0] < 'A' || name[0] > 'Z' {
+			return false
+		}
+		public[name] = exported
+		if exported && p.newline {
+			return false
+		}
+		p.need("=")
+		if exported && p.take("string") {
+			p.need("&")
+			p.need("{")
+			p.need("}")
+		} else {
+			p.take("|")
+			for {
+				if len(p.tok) >= 2 && (p.tok[0] == '\'' || p.tok[0] == '"') {
+					p.next()
+				} else if exported {
+					used[p.ident()] = true
+				} else {
+					return false
+				}
+				if !p.take("|") {
+					break
+				}
+			}
+		}
+		if !p.take(";") && p.tok != "" && !p.newline {
+			return false
+		}
+	}
+	for ref := range used {
+		if exported, found := public[ref]; !found || exported {
+			return false
+		}
+	}
+	for name, exported := range public {
+		if !exported && !used[name] {
+			return false
+		}
+	}
+	return true
 }
