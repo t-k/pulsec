@@ -1,6 +1,9 @@
 package main
 
 import (
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/core"
+	"github.com/microsoft/typescript-go/internal/parser"
 	"os"
 	"strings"
 	"testing"
@@ -36,6 +39,39 @@ func TestAmbientSignatures(t *testing.T) {
 			}
 			if (stats.Ambient > 0) != (fields[1] == "closed") || stats.Ambient > stats.Independent || stats.Independent+stats.Semantic != ref.Semantic || ref.Ambient != 0 {
 				t.Fatal(stats, ref)
+			}
+		})
+	}
+}
+
+func TestAmbientTypes(t *testing.T) {
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"declare var factory: Box<string>", true},
+		{"declare var factory: Box", false},
+		{"declare function create<T>(x:T):Box<T>", true},
+		{"declare function create<T>(x:T):Box<U>", false},
+		{"type Choice<T> = Box<T>|null", true},
+		{"interface Factory{wrap<T extends object>(x:T):Bound<T>}", true},
+		{"interface Factory{wrap<T>(x:T):Bound<T>}", false},
+		{"interface Factory{wrap<T extends object>(x:T):Bound<string>}", false},
+		{"interface Factory{copy<T>(x:T):{[K in keyof T]:Box<T[K]>}}", true},
+		{"interface Factory{copy<T,U>(x:T,y:U):{[K in keyof U]:Box<T[K]>}}", false},
+		{"interface Factory{value<T extends readonly unknown[]|[]>(x:T):T[number]}", true},
+		{"interface Factory{value<T extends unknown[]|string>(x:T):T[number]}", false},
+		{"interface Factory{value<T=Missing>(x:T):T}", false},
+	} {
+		t.Run(tc.src, func(t *testing.T) {
+			f := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.d.ts", Path: "/test.d.ts"}, "interface Box<T>{value:T} interface Bound<T extends object>{x:T} "+tc.src, core.ScriptKindTS)
+			if len(f.Diagnostics()) != 0 {
+				t.Fatal(f.Diagnostics())
+			}
+			idx := ambientIndex{}
+			idx.add("", f.Statements.Nodes)
+			if idx.declaration("", f.Statements.Nodes[2]) != tc.ok {
+				t.Fatal(tc.src)
 			}
 		})
 	}

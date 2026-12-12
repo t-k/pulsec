@@ -1,6 +1,8 @@
 package main
 
 import (
+	"maps"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
 	"github.com/microsoft/typescript-go/internal/compiler"
@@ -75,14 +77,28 @@ func (idx ambientIndex) verify(f *ast.SourceFile) bool {
 type ambientSignature struct {
 	index     ambientIndex
 	namespace string
-	params    map[string]bool
+	params    map[string]*ast.Node
 }
 
 func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
+	sig := ambientSignature{idx, prefix, map[string]*ast.Node{}}
+	switch n.Kind {
+	case ast.KindVariableStatement:
+		for _, v := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if !ast.IsIdentifier(v.Name()) || v.Initializer() != nil || !sig.valid(v.Type()) {
+				return false
+			}
+		}
+		return true
+	case ast.KindFunctionDeclaration:
+		return n.Body() == nil && sig.valid(n)
+	case ast.KindTypeAliasDeclaration:
+		return sig.bind(n.TypeParameters()) && sig.valid(n.Type())
+	}
 	if !ast.IsInterfaceDeclaration(n) || n.AsInterfaceDeclaration().HeritageClauses != nil {
 		return false
 	}
-	sig := ambientSignature{idx, prefix, map[string]bool{}}
+
 	params := n.TypeParameters()
 	for _, decl := range idx[prefix+n.Name().Text()] {
 		other := decl.TypeParameters()
@@ -95,12 +111,8 @@ func (idx ambientIndex) declaration(prefix string, n *ast.Node) bool {
 			}
 		}
 	}
-	for _, param := range params {
-		t := param.AsTypeParameterDeclaration()
-		if t.DefaultType != nil || t.Constraint != nil && !sig.valid(t.Constraint) {
-			return false
-		}
-		sig.params[param.Name().Text()] = true
+	if !sig.bind(params) {
+		return false
 	}
 	for _, m := range n.Members() {
 		if !sig.valid(m) {
@@ -116,7 +128,7 @@ func (s ambientSignature) reference(n *ast.Node) bool {
 	switch name := ref.TypeName; name.Kind {
 	case ast.KindIdentifier:
 		key = name.Text()
-		if s.params[key] {
+		if _, ok := s.params[key]; ok {
 			return len(n.TypeArguments()) == 0
 		}
 		if s.namespace != "" && s.index[s.namespace+key] != nil {
@@ -151,14 +163,8 @@ func (s ambientSignature) reference(n *ast.Node) bool {
 			}
 			param := params[i].AsTypeParameterDeclaration()
 			optional = optional || param.DefaultType != nil
-			if c := param.Constraint; c != nil && i < len(args) {
-				if !ast.IsTypeReferenceNode(c) || !ast.IsTypeReferenceNode(args[i]) {
-					return false
-				}
-				a, b := c.AsTypeReferenceNode().TypeName, args[i].AsTypeReferenceNode().TypeName
-				if !ast.IsIdentifier(a) || !ast.IsIdentifier(b) || a.Text() != b.Text() || s.params[b.Text()] || len(args[i].TypeArguments()) != 0 || len(c.TypeArguments()) != 0 {
-					return false
-				}
+			if c := param.Constraint; c != nil && i < len(args) && !s.satisfies(args[i], c) {
+				return false
 			}
 		}
 		if i >= len(args) && !optional {
@@ -166,6 +172,69 @@ func (s ambientSignature) reference(n *ast.Node) bool {
 		}
 	}
 	return len(args) <= len(decls[0].TypeParameters())
+}
+
+// Each nested signature owns its type parameters. Preserve the bounds
+// themselves so indexed accesses can use them without a compiler type.
+func (s *ambientSignature) bind(params []*ast.Node) bool {
+	if len(params) == 0 {
+		return true
+	}
+	s.params = maps.Clone(s.params)
+	for _, param := range params {
+		t := param.AsTypeParameterDeclaration()
+		if t.Constraint != nil && !s.valid(t.Constraint) {
+			return false
+		}
+		if t.DefaultType != nil && (!s.valid(t.DefaultType) || t.Constraint != nil && !s.satisfies(t.DefaultType, t.Constraint)) {
+			return false
+		}
+		s.params[param.Name().Text()] = t.Constraint
+	}
+	return true
+}
+
+func simpleTypeName(n *ast.Node) string {
+	if n != nil && ast.IsTypeReferenceNode(n) && n.TypeArgumentList() == nil && ast.IsIdentifier(n.AsTypeReferenceNode().TypeName) {
+		return n.AsTypeReferenceNode().TypeName.Text()
+	}
+	return ""
+}
+
+func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
+	if arg.Kind == ast.KindNeverKeyword {
+		return true
+	}
+	if c, ok := s.params[simpleTypeName(arg)]; ok {
+		if c == nil {
+			return false
+		}
+		arg = c
+	}
+	switch bound.Kind {
+	case ast.KindObjectKeyword, ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindBooleanKeyword:
+		return arg.Kind == bound.Kind
+	case ast.KindTypeReference:
+		key := simpleTypeName(bound)
+		return key != "" && simpleTypeName(arg) == key
+	}
+	return false
+}
+
+func arrayBound(n *ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindArrayType, ast.KindTupleType:
+		return true
+	case ast.KindUnionType:
+		return !n.ForEachChild(func(child *ast.Node) bool { return !arrayBound(child) })
+	case ast.KindTypeOperator:
+		op := n.AsTypeOperatorNode()
+		return op.Operator == ast.KindReadonlyKeyword && arrayBound(op.Type)
+	}
+	return false
 }
 
 func (s ambientSignature) valid(n *ast.Node) bool {
@@ -188,12 +257,32 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 		return s.valid(n.Type())
 	case ast.KindTypeOperator:
 		op := n.AsTypeOperatorNode()
-		return op.Operator == ast.KindReadonlyKeyword && s.valid(op.Type)
-	case ast.KindCallSignature, ast.KindConstructSignature, ast.KindMethodSignature, ast.KindFunctionType, ast.KindIndexSignature:
+		return (op.Operator == ast.KindReadonlyKeyword || op.Operator == ast.KindKeyOfKeyword) && s.valid(op.Type)
+	case ast.KindMappedType:
+		mapped := n.AsMappedTypeNode()
+		c := mapped.TypeParameter.AsTypeParameterDeclaration().Constraint
+		return mapped.NameType == nil && (mapped.Members == nil || len(mapped.Members.Nodes) == 0) && c != nil && c.Kind == ast.KindTypeOperator && c.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword && s.bind([]*ast.Node{mapped.TypeParameter}) && s.valid(mapped.Type)
+	case ast.KindIndexedAccessType:
+		access := n.AsIndexedAccessTypeNode()
+		key := simpleTypeName(access.ObjectType)
+		constraint, ok := s.params[key]
+		if !ok {
+			return false
+		}
+		if access.IndexType.Kind == ast.KindNumberKeyword {
+			return arrayBound(constraint)
+		}
+		bound := s.params[simpleTypeName(access.IndexType)]
+		if bound == nil || bound.Kind != ast.KindTypeOperator {
+			return false
+		}
+		op := bound.AsTypeOperatorNode()
+		return op.Operator == ast.KindKeyOfKeyword && simpleTypeName(op.Type) == key
+	case ast.KindFunctionDeclaration, ast.KindCallSignature, ast.KindConstructSignature, ast.KindMethodSignature, ast.KindFunctionType, ast.KindIndexSignature:
 		if n.Kind == ast.KindMethodSignature && ast.IsComputedPropertyName(n.Name()) {
 			return false
 		}
-		if len(n.TypeParameters()) != 0 {
+		if !s.bind(n.TypeParameters()) {
 			return false
 		}
 		for _, p := range n.Parameters() {
