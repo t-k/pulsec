@@ -10,6 +10,13 @@ import { ambiguityCases, certificationCases } from '../scripts/generate-compiler
 import { compile } from '../src/compiler.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+// Each test launches its own audit process against the same immutable addon.
+let auditBuild;
+function ensureAuditBuild() {
+  auditBuild ??= spawnSync(process.execPath, ['scripts/build-compiler.mjs', '--audit-v8'], { cwd: root, encoding: 'utf8' });
+  assert.equal(auditBuild.status, 0, auditBuild.stderr);
+}
+
 const rows = readFileSync(new URL('../verification/pict/compiler-certified-emission.tsv', import.meta.url), 'utf8')
   .trimEnd().split(/\r?\n/).slice(1);
 const fixtures = certificationCases();
@@ -67,8 +74,7 @@ test('every certification fixture keeps the backend, code and diagnostics of the
 });
 
 test('the audit build certifies exactly the expected shapes and V8 accepts every certified projection', { timeout: 120_000 }, () => {
-  const built = spawnSync(process.execPath, ['scripts/build-compiler.mjs', '--audit-v8'], { cwd: root, encoding: 'utf8' });
-  assert.equal(built.status, 0, built.stderr);
+  ensureAuditBuild();
   const selected = rows.map(row => {
     const [shape, dialect, newline, position] = row.split('\t');
     return { shape, row, ...byName.get(`certification/${shape}/${newline}/${position}.${dialect}`) };
@@ -91,8 +97,7 @@ test('the audit build certifies exactly the expected shapes and V8 accepts every
 });
 
 test('published projections the retired guard objects to have the syntax TypeScript emits', { timeout: 180_000 }, async () => {
-  const built = spawnSync(process.execPath, ['scripts/build-compiler.mjs', '--audit-v8'], { cwd: root, encoding: 'utf8' });
-  assert.equal(built.status, 0, built.stderr);
+  ensureAuditBuild();
   const cases = ambiguityCases();
   assert.deepEqual(cases, ambiguityCases());
   const report = auditCases(cases);
@@ -105,8 +110,7 @@ test('published projections the retired guard objects to have the syntax TypeScr
 });
 
 test('a JavaScript module is published from the certified parse and other JavaScript still asks V8', { timeout: 120_000 }, () => {
-  const built = spawnSync(process.execPath, ['scripts/build-compiler.mjs', '--audit-v8'], { cwd: root, encoding: 'utf8' });
-  assert.equal(built.status, 0, built.stderr);
+  ensureAuditBuild();
   const source = text => Buffer.from(text).toString('base64');
   const module = 'import { x } from "./x.js";\n/** doc */\nexport const n = x < 1 ? [x] : `${x}`;\n';
   const cases = [
