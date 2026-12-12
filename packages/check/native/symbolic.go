@@ -25,8 +25,9 @@ const (
 )
 
 type typeVariable struct {
-	facts typeFact
-	keys  []*ast.Node
+	record *ast.Node
+	facts  typeFact
+	keys   []*ast.Node
 }
 type symbolicScope struct {
 	results map[*ast.Node]typeFact
@@ -35,15 +36,21 @@ type symbolicScope struct {
 	vars    map[string]typeVariable
 	current *ast.Node
 	delayed bool
+	closed  bool
+	edges   map[*ast.Node][]*ast.Node
 	depth   int
 }
 
 func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
 	nodes := f.Statements.Nodes
-	if len(nodes) < 2 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Imports()) == 0 || len(f.Diagnostics()) != 0 || !safeModuleText(f.Text()) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
+	if len(nodes) < 2 || len(nodes) > 128 || !ast.IsTypeAliasDeclaration(nodes[len(nodes)-1]) || len(f.Diagnostics()) != 0 || !safeModuleText(f.Text()) || p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue() {
 		return false
 	}
 	s := symbolicScope{results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
+	if len(f.Imports()) == 0 {
+		s.closed = true
+		return s.closedDeclarations(nodes)
+	}
 	seen := map[*ast.Node]bool{}
 	exported := false
 	var local []*ast.Node
@@ -148,7 +155,7 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 	if !s.pattern(c.ExtendsType, false, inferred) {
 		return 0
 	}
-	maps.Copy(yes.vars, inferred)
+
 	if key := simpleTypeName(c.CheckType); key != "" {
 		if v, ok := yes.vars[key]; ok {
 			if s.keySet(c.ExtendsType) {
@@ -161,9 +168,22 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 			yes.vars[key] = v
 		}
 	}
+	// Inferred names enter scope only after narrowing the original operand.
+	// Key constraints on a hidden variable do not apply to the new binding.
+	for name := range inferred {
+		if _, hidden := s.vars[name]; hidden {
+			for k, v := range yes.vars {
+				if v.indexes(name) {
+					v.keys = nil
+					yes.vars[k] = v
+				}
+			}
+		}
+	}
+	maps.Copy(yes.vars, inferred)
 	// A conditional alias defers its branch references. Its test and
 	// extends clause must resolve before the alias can be used recursively.
-	yes.delayed = true
-	s.delayed = true
+	s.delayed = s.delayed || !s.closed || s.deferredTest(c.CheckType)
+	yes.delayed = s.delayed
 	return yes.typ(c.TrueType) & s.typ(c.FalseType)
 }

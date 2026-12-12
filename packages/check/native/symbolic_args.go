@@ -40,6 +40,17 @@ func (s symbolicScope) builtin(n *ast.Node) int {
 	if _, ok := s.vars[id.Text()]; ok {
 		return 0
 	}
+	if s.closed && s.names.utilities && s.names.globals.unmodified(id.Text()) {
+		switch id.Text() {
+		case "Pick":
+			return 2
+		case "ReadonlyArray":
+			return 1
+		}
+		if s.builtinAlias(id.Text()) {
+			return -1
+		}
+	}
 	if s.names.utilities {
 		switch id.Text() {
 		case "Extract", "Exclude", "Omit":
@@ -76,11 +87,17 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 	args := n.TypeArguments()
 	if arity := s.builtin(n); arity == -1 {
 		if n.TypeArgumentList() == nil {
+			if s.closed && name == "PropertyKey" {
+				return factValid | factKey
+			}
 			return factValid
 		}
 		return 0
 	} else if arity > 0 {
 		if len(args) != arity {
+			return 0
+		}
+		if name == "Pick" && !s.vars[simpleTypeName(args[1])].indexes(simpleTypeName(args[0])) {
 			return 0
 		}
 		if name == "Omit" && !s.keySet(args[1]) {
@@ -99,8 +116,13 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		return factValid
 	}
 	d := s.decls[name]
-	if d == nil || !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
+	if d == nil || s.closed && d == s.current && (!s.delayed || len(d.TypeParameters()) == 0) || !s.closed && !s.delayed && d.Parent == s.current.Parent && d.Pos() >= s.current.Pos() {
 		return 0
+	}
+	// Record only resolved references: an infer binding in a true branch
+	// may have the same spelling as an unrelated module declaration.
+	if s.closed && d != s.current {
+		s.edges[s.current] = append(s.edges[s.current], d)
 	}
 	if ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) != 0 && !s.dependent(n) {
 		return 0

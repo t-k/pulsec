@@ -1,0 +1,3 @@
+Order: forward, backward
+Operation: tuple, function, mapped
+Input: valid, invalid

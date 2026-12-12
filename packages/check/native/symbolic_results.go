@@ -58,6 +58,10 @@ func (s symbolicScope) resultFacts(d, n *ast.Node, depth int) typeFact {
 	case ast.KindConditionalType:
 		c := n.AsConditionalTypeNode()
 		return s.resultFacts(d, c.TrueType, depth+1) & s.resultFacts(d, c.FalseType, depth+1)
+	case ast.KindTypeOperator:
+		if s.closed && isKeyOf(n) {
+			return factKey
+		}
 	case ast.KindNeverKeyword:
 		return noExit
 	case ast.KindTupleType, ast.KindArrayType:
@@ -71,8 +75,12 @@ func (s symbolicScope) resultFacts(d, n *ast.Node, depth int) typeFact {
 		if !ast.IsIdentifier(id) {
 			return 0
 		}
-		for parent := n.Parent; parent != nil && parent != d; parent = parent.Parent {
+		for child, parent := n, n.Parent; parent != nil && parent != d; child, parent = parent, parent.Parent {
 			if parent.Kind == ast.KindConditionalType && shadows(parent.AsConditionalTypeNode().ExtendsType, id.Text()) {
+				c := parent.AsConditionalTypeNode()
+				if s.closed && child == c.TrueType && tupleCapture(c.ExtendsType, id.Text()) {
+					return factArray | factMutable
+				}
 				return 0
 			}
 		}

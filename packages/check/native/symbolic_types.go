@@ -25,6 +25,10 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 	}
 	s.depth++
 	switch n.Kind {
+	case ast.KindFunctionType:
+		if s.closed {
+			return s.signature(n, inferred)
+		}
 	case ast.KindTypeLiteral:
 		return s.fields(n, inferred)
 	case ast.KindInferType:
@@ -34,7 +38,7 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 			f |= factArray | factMutable
 		}
 		name := t.Name().Text()
-		if _, exists := s.vars[name]; exists || inferred[name].facts != 0 || !validBinding(name) || t.AsTypeParameterDeclaration().Constraint != nil {
+		if _, exists := s.vars[name]; exists && !s.closed || inferred[name].facts != 0 || !validBinding(name) || t.AsTypeParameterDeclaration().Constraint != nil {
 			return false
 		}
 		inferred[name] = typeVariable{facts: f}
@@ -70,8 +74,15 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 		return true
 	case ast.KindTypeReference:
 		id := n.AsTypeReferenceNode().TypeName
+		if s.closed && hasName(id, "Record") && s.names.utilities && s.names.globals.unmodified("Record") && s.decls["Record"] == nil && s.vars["Record"].facts == 0 {
+			a := n.TypeArguments()
+			return len(a) == 2 && (a[0].Kind == ast.KindInferType || a[0].Kind == ast.KindAnyKeyword) && s.pattern(a[0], false, inferred) && s.pattern(a[1], false, inferred)
+		}
 		if ast.IsIdentifier(id) {
 			if d := s.decls[id.Text()]; d != nil && ast.IsInterfaceDeclaration(d) && len(n.TypeArguments()) == len(d.TypeParameters()) {
+				if s.closed {
+					s.edges[s.current] = append(s.edges[s.current], d)
+				}
 				for i, arg := range n.TypeArguments() {
 					if d.TypeParameters()[i].AsTypeParameterDeclaration().Constraint != nil || !s.pattern(arg, false, inferred) {
 						return false
@@ -80,7 +91,7 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 				return true
 			}
 		}
-		if arity := s.builtin(n); arity > 0 && id.Text() != "Omit" {
+		if arity := s.builtin(n); arity > 0 && id.Text() != "Omit" && id.Text() != "Pick" {
 			if len(n.TypeArguments()) != arity {
 				return false
 			}
@@ -101,6 +112,10 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 	}
 	s.depth++
 	switch n.Kind {
+	case ast.KindFunctionType:
+		if s.closed && s.signature(n, nil) {
+			return factValid | factObject
+		}
 	case ast.KindStringKeyword, ast.KindSymbolKeyword:
 		return factValid | factKey
 	case ast.KindBigIntKeyword, ast.KindObjectKeyword, ast.KindAnyKeyword, ast.KindVoidKeyword, ast.KindUndefinedKeyword, ast.KindUnknownKeyword, ast.KindNeverKeyword:
@@ -199,7 +214,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 	case ast.KindMappedType:
 		m := n.AsMappedTypeNode()
 		c := m.TypeParameter.AsTypeParameterDeclaration().Constraint
-		if c == nil || m.Members != nil && len(m.Members.Nodes) != 0 || !s.keySet(c) {
+		if c == nil || m.Members != nil && len(m.Members.Nodes) != 0 || !s.keySet(c) && !(s.closed && s.typ(c)&factKey != 0) {
 			return 0
 		}
 		s.vars = maps.Clone(s.vars)
@@ -221,6 +236,15 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		if a.ObjectType.Kind == ast.KindMappedType {
 			bound := a.ObjectType.AsMappedTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint
 			if a.ObjectType.AsMappedTypeNode().NameType == nil && sameKeys(bound, a.IndexType) {
+				return factValid
+			}
+		}
+		if s.closed && a.IndexType.Kind == ast.KindLiteralType && ast.IsStringLiteral(a.IndexType.AsLiteralTypeNode().Literal) {
+			key := a.IndexType.AsLiteralTypeNode().Literal.Text()
+			if key == "length" && s.vars[simpleTypeName(a.ObjectType)].facts&factArray != 0 {
+				return factValid | factNumber
+			}
+			if s.readable(a.ObjectType, key) {
 				return factValid
 			}
 		}
@@ -285,6 +309,9 @@ func sameKeys(a, b *ast.Node) bool {
 }
 
 func (s symbolicScope) fields(n *ast.Node, inferred map[string]typeVariable) bool {
+	if len(n.Members()) == 1 && s.tagField(n.Members()[0]) {
+		return true
+	}
 	seen := map[string]bool{}
 	for _, m := range n.Members() {
 		if !ast.IsPropertySignatureDeclaration(m) || !ast.IsIdentifier(m.Name()) || m.Type() == nil || m.Modifiers() != nil || m.Initializer() != nil || seen[m.Name().Text()] {

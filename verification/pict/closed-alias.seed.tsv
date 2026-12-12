@@ -1,0 +1,6 @@
+Order	Operation	Input
+forward	tuple	valid
+forward	function	valid
+backward	mapped	valid
+backward	tuple	invalid
+forward	mapped	invalid

@@ -106,6 +106,8 @@ Pulsec checks documentation links on supported functions and applies `@ts-ignore
 
 For modules consisting of named imports and generic type aliases, Pulsec can resolve direct dependencies and check type arguments against array, key, boolean, number and object constraints. Conditional branches keep separate scopes for inferred variables and narrowed keys. The checker tracks common facts across returning branches, including selected recursive tuple operations. Unresolved signatures, eager dependency cycles and unsupported constraints go through the compiler. These checks apply to the declarations themselves. Consumers can still instantiate a type through TypeScript Go.
 
+Within a self-contained group of type declarations, Pulsec checks forward references and tracks array constraints across recursive tuple operations. It can also check selected function predicates, key sets derived from conditional types, and property access through constrained intersections.
+
 For generic identity functions, Pulsec resolves the imported type alias, compares each argument against its declared constraint and checks defaults. It can infer the return type from a directly returned parameter and check conditional arguments that replace a void branch with a member of the required union.
 
 For a generic subclass that forwards an options object, Pulsec can resolve the base through named re-exports, validate defaults and compare the public signatures of constructed objects against the target interface. This covers selected nested constructors and nullish coalescing. Implementation bodies are still checked in their own modules. Declaration modules can pair interfaces and tuple aliases with literal constants, regular expressions checked by the scanner for the configured target, and zero-argument DOM constructors. Conflicting ambient declarations disable the relevant constructor check.
@@ -129,10 +131,10 @@ To reproduce the edit benchmark, put the Linux arm64 native executable named `pu
 | Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Hono | 25 | 14 | 118 | 0 | 118 | 63 |
-| ts-pattern | 9 | 2 | 9 | 0 | 9 | 0 |
+| ts-pattern | 10 | 2 | 8 | 0 | 8 | 0 |
 | jose | 57 | 0 | 48 | 0 | 48 | 19 |
 
-The benchmark also runs twenty error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
+The benchmark also runs twenty-two error injections in real projects and compares them with fresh reference diagnostics. For alternating uncached timings, run `node /path/to/packages/check/bench/modules.mjs baseline pulsec-native 9 hono/tsconfig.build.json ts-pattern/tsconfig.json jose/tsconfig.json` with both binaries present. Each sample runs in a new process.
 
 The shared edit removes an export. The fix restores previously checked content.
 
