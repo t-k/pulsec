@@ -1,0 +1,8 @@
+Guard	Indent	Stream
+present	number	optional
+missing	number	optional
+reversed	number	optional
+present	boolean	optional
+present	number	direct
+reversed	boolean	direct
+missing	boolean	direct

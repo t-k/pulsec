@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
+	"strings"
 )
 
 // Resolve the contextual signature before checking a returned async closure.
@@ -84,20 +85,28 @@ func (g globalValues) domInterface(name string) bool {
 			if g.preservesValue(d, name) {
 				continue
 			}
-			if !ast.IsInterfaceDeclaration(d) || len(d.Members()) != 0 || len(d.TypeParameters()) != 0 {
+			if !ast.IsInterfaceDeclaration(d) || len(d.Members()) != 0 || (len(d.TypeParameters()) != 0 && (name != "ReadableStream" || len(d.TypeParameters()) != 1)) {
 				return false
 			}
 			for _, base := range ast.GetExtendsHeritageClauseElements(d) {
 				f := ast.GetSourceFileOfNode(d)
-				local := f.Locals[simpleTypeName(base)]
+				if !ast.IsTypeReferenceNode(base) || !ast.IsIdentifier(base.AsTypeReferenceNode().TypeName) || len(base.TypeArguments()) != len(d.TypeParameters()) {
+					return false
+				}
+				local := f.Locals[base.AsTypeReferenceNode().TypeName.Text()]
 				if local == nil || len(local.Declarations) != 1 || f.Locals["globalThis"] != nil {
 					return false
 				}
 				a := local.Declarations[0]
-				if !ast.IsTypeAliasDeclaration(a) || a.TypeParameterList() != nil || a.Type().Kind != ast.KindConditionalType {
+				if !ast.IsTypeAliasDeclaration(a) || len(a.TypeParameters()) != len(base.TypeArguments()) || a.Type().Kind != ast.KindConditionalType {
 					return false
 				}
 				c := a.Type().AsConditionalTypeNode()
+				for _, param := range a.TypeParameters() {
+					if hasName(param.Name(), "globalThis") {
+						return false
+					}
+				}
 				if c.CheckType.Kind != ast.KindTypeQuery || !hasName(c.CheckType.AsTypeQueryNode().ExprName, "globalThis") || c.ExtendsType.Kind != ast.KindTypeLiteral || c.TrueType.Kind != ast.KindTypeLiteral || len(c.TrueType.Members()) != 0 {
 					return false
 				}
@@ -135,7 +144,7 @@ func responseGetter(ctx *ast.Node, key string) bool {
 func middlewareModule(l classLinks, names standardNames) bool {
 	f := l.home
 	nodes := f.Statements.Nodes
-	if len(nodes) != 3 || !ast.IsImportDeclaration(nodes[0]) || !ast.IsVariableStatement(nodes[2]) || !onlyModifier(nodes[2], ast.KindExportKeyword) || !names.exclude || names.globals == nil || l.program.Options().GetEmitScriptTarget() < core.ScriptTargetES2017 || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || !safeModuleText(f.Text()) {
+	if len(nodes) < 3 || len(nodes) > 16 || !ast.IsImportDeclaration(nodes[0]) || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !onlyModifier(nodes[len(nodes)-1], ast.KindExportKeyword) || !names.exclude || names.globals == nil || l.program.Options().GetEmitScriptTarget() < core.ScriptTargetES2017 || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.Text()) > 1<<16 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") || strings.Contains(f.Text(), "@ts-") {
 		return false
 	}
 	l.used = map[string]bool{}
@@ -162,12 +171,12 @@ func middlewareModule(l classLinks, names standardNames) bool {
 		return false
 	}
 	fields := primitiveFields(shape)
-	d := dictionaryConst(nodes[2].AsVariableStatement().DeclarationList)
+	d := dictionaryConst(nodes[len(nodes)-1].AsVariableStatement().DeclarationList)
 	if len(fields) == 0 || d == nil || d.Type() != nil || d.Initializer() == nil || !ast.IsArrowFunction(d.Initializer()) {
 		return false
 	}
 	fn := d.Initializer()
-	if fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) != 1 || !ast.IsBlock(fn.Body()) || len(fn.Body().AsBlock().Statements.Nodes) != 1 {
+	if fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) != 1 || !ast.IsBlock(fn.Body()) || len(fn.Body().AsBlock().Statements.Nodes) == 0 {
 		return false
 	}
 	param := fn.Parameters()[0]
@@ -179,7 +188,8 @@ func middlewareModule(l classLinks, names standardNames) bool {
 	if !localIdentifier(param.Name()) || param.Modifiers() != nil || param.QuestionToken() == nil || param.Initializer() != nil || param.AsParameterDeclaration().DotDotDotToken != nil || simpleTypeName(param.Type()) != opt.Name().Text() {
 		return false
 	}
-	ret := fn.Body().AsBlock().Statements.Nodes[0]
+	factory := fn.Body().AsBlock().Statements.Nodes
+	ret := factory[len(factory)-1]
 	if !ast.IsReturnStatement(ret) || ret.Expression() == nil || !ast.IsFunctionExpression(ret.Expression()) {
 		return false
 	}
@@ -204,73 +214,48 @@ func middlewareModule(l classLinks, names standardNames) bool {
 	if ctx == nil || !names.globals.unmodified("Promise") || !names.globals.domInterface("Response") || !names.globals.domInterface("Headers") {
 		return false
 	}
-	b := headerBlock{ctx: ctx, fields: fields, options: captured, receiver: args[0].Name().Text(), next: args[1].Name().Text()}
-	for _, s := range cb.Body().AsBlock().Statements.Nodes {
-		if !ast.IsExpressionStatement(s) || !b.check(s.Expression()) {
+	b := responseFlow{links: l, ctx: ctx, globals: names.globals, fields: fields, options: captured, receiver: args[0].Name().Text(), next: args[1].Name().Text(), vars: map[string]localType{}, used: map[string]bool{}}
+	for _, key := range []string{b.options, b.receiver, b.next, d.Name().Text(), simpleTypeName(fn.Type()), opt.Name().Text()} {
+		if key == "Response" || key == "JSON" || key == "Promise" {
 			return false
 		}
+		b.vars[key] = 0
 	}
-	return b.called && b.read
-}
-
-type headerBlock struct {
-	ctx                     *ast.Node
-	fields                  localFields
-	options, receiver, next string
-	called, read            bool
-}
-
-func (b *headerBlock) check(n *ast.Node) bool {
-	if ast.IsAwaitExpression(n) {
-		n = n.Expression()
+	if cb.Name() != nil {
+		key := cb.Name().Text()
+		if key == "Response" || key == "JSON" || key == "Promise" {
+			return false
+		}
+		b.vars[key] = 0
 	}
-	if !ast.IsCallExpression(n) || n.TypeArgumentList() != nil || n.AsCallExpression().QuestionDotToken != nil {
+	text := f.Text()
+	start := 0
+	for _, n := range nodes[2 : len(nodes)-1] {
+		if !b.declare(n, true) {
+			return false
+		}
+		literal := dictionaryConst(n.AsVariableStatement().DeclarationList).Initializer()
+		if hasEscapeOrSeparator(text[start:literal.Pos()]) {
+			return false
+		}
+		start = literal.End()
+	}
+	if hasEscapeOrSeparator(text[start:]) {
 		return false
 	}
-	fn := n.Expression()
-	if hasName(fn, b.next) {
-		b.called = true
-		return len(n.Arguments()) == 0
+	for _, n := range factory[:len(factory)-1] {
+		if !b.declare(n, false) {
+			return false
+		}
 	}
-	if !memberOf(fn, ast.KindPropertyAccessExpression) {
+	b.inside = true
+	if !b.block(cb.Body(), 0) || !b.called || !b.read || !b.accessed {
 		return false
 	}
-	headers := fn.Expression()
-	if !memberOf(headers, ast.KindPropertyAccessExpression) || !hasName(headers.Name(), "headers") {
-		return false
-	}
-	res := headers.Expression()
-	if !memberOf(res, ast.KindIdentifier) || !hasName(res.Expression(), b.receiver) || !responseGetter(b.ctx, res.Name().Text()) {
-		return false
-	}
-	switch fn.Name().Text() {
-	case "set", "append":
-		if len(n.Arguments()) != 2 {
+	for _, used := range b.used {
+		if !used {
 			return false
 		}
-	case "delete", "get", "has":
-		if len(n.Arguments()) != 1 {
-			return false
-		}
-	default:
-		return false
-	}
-	for _, arg := range n.Arguments() {
-		if ast.IsStringLiteral(arg) {
-			continue
-		}
-		if !ast.IsBinaryExpression(arg) {
-			return false
-		}
-		x := arg.AsBinaryExpression()
-		if x.OperatorToken.Kind != ast.KindQuestionQuestionToken || !ast.IsStringLiteral(x.Right) || !ast.IsPropertyAccessExpression(x.Left) || x.Left.AsPropertyAccessExpression().QuestionDotToken == nil || !hasName(x.Left.Expression(), b.options) || !ast.IsIdentifier(x.Left.Name()) {
-			return false
-		}
-		kind := b.fields[x.Left.Name().Text()]
-		if kind&localString == 0 || !kind.fits(localOptional|localUndefined|localString|localNull) {
-			return false
-		}
-		b.read = true
 	}
 	return true
 }

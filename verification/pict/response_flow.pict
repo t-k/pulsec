@@ -1,0 +1,3 @@
+Guard: present, missing, reversed
+Indent: number, boolean
+Stream: optional, direct
