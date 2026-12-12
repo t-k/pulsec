@@ -1,0 +1,5 @@
+Branch	Key	Index
+guard	extract	valid
+infer	exclude	valid
+guard	exclude	invalid
+infer	extract	invalid

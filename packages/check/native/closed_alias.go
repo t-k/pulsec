@@ -66,7 +66,7 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 			}
 			if def := t.DefaultType; def != nil {
 				optional = true
-				if t.Constraint == nil && (def.Kind == ast.KindNeverKeyword || def.Kind == ast.KindLiteralType && ast.IsStringLiteral(def.AsLiteralTypeNode().Literal)) {
+				if t.Constraint == nil && (def.Kind == ast.KindUnknownKeyword || def.Kind == ast.KindNeverKeyword || def.Kind == ast.KindLiteralType && ast.IsStringLiteral(def.AsLiteralTypeNode().Literal)) {
 					// Closed defaults need no further resolution.
 				} else if t.Constraint == nil {
 					if def.Kind != ast.KindTypeReference || s.decls[simpleTypeName(def)] == nil || s.decls[simpleTypeName(def)].Pos() >= n.Pos() || s.typ(def) == 0 {

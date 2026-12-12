@@ -99,7 +99,12 @@ func (s symbolicScope) inferConstructor(d, n *ast.Node, inferred map[string]type
 			}
 			continue
 		}
-		if arg.Kind != ast.KindInferType || !s.pattern(arg, false, inferred) {
+		if arg.Kind == ast.KindAnyKeyword && s.closed && ast.IsInterfaceDeclaration(d) && s.nonBottom != nil && s.nonBottom(t.Constraint) {
+			continue
+		}
+		// An explicit infer bound must itself satisfy the constructor bound.
+		// Leave this relation to the general checker until both can be compared.
+		if arg.Kind != ast.KindInferType || arg.AsInferTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint != nil || !s.pattern(arg, false, inferred) {
 			return false
 		}
 		id := arg.AsInferTypeNode().TypeParameter.Name().Text()

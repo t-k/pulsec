@@ -31,6 +31,7 @@ type typeVariable struct {
 	keys     []*ast.Node
 }
 type symbolicScope struct {
+	nonBottom  func(*ast.Node) bool
 	results    map[*ast.Node]typeFact
 	names      standardNames
 	decls      map[string]*ast.Node
@@ -49,6 +50,9 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 		return false
 	}
 	s := symbolicScope{results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
+	s.nonBottom = func(bound *ast.Node) bool {
+		return nonBottomConstraint(p, ast.GetSourceFileOfNode(bound), bound, augmented, map[*ast.Node]bool{})
+	}
 	if len(f.Imports()) == 0 {
 		s.closed = true
 		return s.closedDeclarations(nodes)
@@ -179,6 +183,9 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 		if v, ok := yes.vars[key]; ok {
 			if s.keySet(c.ExtendsType) {
 				v.keys = append(v.keys[:len(v.keys):len(v.keys)], c.ExtendsType)
+			}
+			if d := s.interfaceBound(c.ExtendsType); d != nil {
+				v.record = d
 			}
 			v.facts |= s.bound(c.ExtendsType)
 			if arrayBound(c.ExtendsType) {

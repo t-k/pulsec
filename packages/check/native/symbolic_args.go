@@ -100,24 +100,31 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 		if len(args) != arity {
 			return 0
 		}
-		if name == "Record" && args[0].Kind != ast.KindStringKeyword {
-			return 0
-		}
+
 		if name == "Pick" && !s.vars[simpleTypeName(args[1])].indexes(simpleTypeName(args[0])) {
 			return 0
 		}
 		if name == "Omit" && !s.keySet(args[1]) {
 			return 0
 		}
-		var last typeFact
-		for _, arg := range args {
+		var first, last typeFact
+		for i, arg := range args {
 			last = s.typ(arg)
+			if i == 0 {
+				first = last
+			}
 			if last == 0 {
 				return 0
 			}
 		}
+		if name == "Record" && first&factKey == 0 {
+			return 0
+		}
+		if name == "Exclude" {
+			return factValid | first&factKey
+		}
 		if name == "Extract" {
-			return last
+			return last | first&factKey
 		}
 		return factValid
 	}
@@ -155,6 +162,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 			continue
 		}
 		if s.closed && d.Parent == s.current.Parent && s.extractedRecord(t.Constraint, arg) {
+			continue
+		}
+		if s.satisfiesInterface(d, t.Constraint, arg) {
 			continue
 		}
 		if isKeyOf(t.Constraint) {

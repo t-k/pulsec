@@ -42,10 +42,18 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 			f |= factArray | factMutable
 		}
 		name := t.Name().Text()
-		if _, exists := s.vars[name]; exists && !s.closed || inferred[name].facts != 0 || !validBinding(name) || t.AsTypeParameterDeclaration().Constraint != nil {
+		if _, exists := s.vars[name]; exists && !s.closed || inferred[name].facts != 0 || !validBinding(name) {
 			return false
 		}
-		inferred[name] = typeVariable{facts: f}
+		var record *ast.Node
+		if c := t.AsTypeParameterDeclaration().Constraint; c != nil {
+			record = s.interfaceBound(c)
+			if rest || record == nil || name == simpleTypeName(c) {
+				return false
+			}
+			s.edges[s.current] = append(s.edges[s.current], record)
+		}
+		inferred[name] = typeVariable{facts: f, record: record}
 		return true
 	case ast.KindTypeOperator:
 		op := n.AsTypeOperatorNode()
@@ -234,7 +242,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		if !s.bind(m.TypeParameter.Name(), factValid) {
 			return 0
 		}
-		s.vars[m.TypeParameter.Name().Text()] = typeVariable{facts: factValid | factKey, keys: []*ast.Node{c}}
+		s.vars[m.TypeParameter.Name().Text()] = typeVariable{facts: factValid | factKey, keys: s.mappedKeys(c)}
 		if m.NameType != nil && !s.remap(m.NameType, m.TypeParameter.Name().Text()) {
 			return 0
 		}
