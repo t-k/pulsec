@@ -10,6 +10,19 @@ node packages/lint/bin/pulsec-lint.mjs --watch --cache-dir .lint-cache src
 
 The default rules are `no-debugger` and `no-floating-promises`. The latter inspects expression statements, including thenables and arrays or tuples containing promises. It recognizes explicit void discards, assignments and callable rejection handlers. This rule approximates handling, and cannot establish that a rejection will ultimately be observed. Syntax errors suppress rule execution for that file. Semantic compiler errors are not reported.
 
+## Native project lint
+
+For the two built-in rules, build the optional standalone project runner with Go 1.26 or newer.
+
+```sh
+npm run build:native --workspace @pulsec/check
+packages/check/build/pulsec-native lint -p tsconfig.json --json
+packages/check/build/pulsec-native lint -p . --rule no-debugger
+packages/check/build/pulsec-native lint -p . --rule no-floating-promises --cache-dir ../pulsec-cache
+```
+
+The native runner visits the root files in tsconfig order. Selecting only `no-debugger` skips type checking. The typed rule uses the pinned TypeScript Go checker, which may differ from your installed TypeScript. Use the Node.js CLI for custom rules, configuration modules, fixes, watch mode and editor integrations.
+
 ## Custom rules
 
 Save the following as `lint.config.ts` in a workspace with the package linked and pass `--config lint.config.ts`. The config is an executable module. Load trusted configs only. Use erasable TypeScript syntax for Node's built-in loader. Node paths are relative to the working directory.

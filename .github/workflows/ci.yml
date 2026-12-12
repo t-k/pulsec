@@ -54,6 +54,13 @@ jobs:
       - run: npm ci --prefer-offline
       - run: npm run build
       - run: npm test
+      - name: Test native project diagnostics and lint rules
+        if: matrix.os == 'ubuntu-24.04' && matrix.node == '24'
+        working-directory: packages/check/native
+        run: |
+          go test -mod=readonly ./...
+          node build.mjs
+          ../build/pulsec-native --help
       - name: Build the optional lint matcher
         if: runner.os != 'Windows'
         run: node packages/lint/native/build.mjs

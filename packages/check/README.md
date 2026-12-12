@@ -1,6 +1,23 @@
 # @pulsec/check
 
-TypeScript diagnostics for Node.js with project reuse and optional persistent caching. This experimental workspace package uses the TypeScript 5.9.3 or 6.x compiler API. It does not provide an independent implementation of the TypeScript type system.
+TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and pulsec-check CLI use the TypeScript 5.9.3 or 6.x compiler API.
+
+## Experimental native CLI
+
+Build once with Go 1.26 or newer. The build downloads pinned Go modules and prints the executable path. Run the executable directly to avoid Node startup.
+
+```sh
+npm run build:native --workspace @pulsec/check
+packages/check/build/pulsec-native check -p tsconfig.json --json
+packages/check/build/pulsec-native check -p . --cache-dir ../pulsec-cache
+packages/check/build/pulsec-native lint -p . --rule no-floating-promises
+```
+
+The native command analyzes a single tsconfig with emit disabled. It uses the parser and compiler from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. It is maintained by Pulsec. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
+
+Pulsec checks primitive assignments directly when every input is a closed ES module of exported constants with supported literals or earlier local references. A conservative compiler option allowlist applies. Any unsupported file or option sends the whole project to the pinned compiler. Use `--reference` with check to force that compiler. Set `PULSEC_NATIVE_TRACE=1` to print the execution path on stderr.
+
+Use a trusted cache directory outside the source tree. Replays validate observed file contents, directory listings, path resolution and existence probes. Changes during a single invocation can yield inconsistent results. The native CLI returns 0 for success, 1 for errors or lint findings and 2 for invalid arguments. JSON locations use one-based lines and UTF-16 columns.
 
 ## CLI
 

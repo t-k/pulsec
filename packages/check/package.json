@@ -23,10 +23,16 @@
   "files": [
     "src/",
     "bin/",
-    "index.d.ts"
+    "index.d.ts",
+    "native/build.mjs",
+    "native/go.mod",
+    "native/go.sum",
+    "native/*.go",
+    "!native/*_test.go"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:native": "node native/build.mjs"
   },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"
