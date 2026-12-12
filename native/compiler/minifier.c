@@ -2559,15 +2559,16 @@ static bool is_assign_or_update_punct(const uint8_t *src, const min_tok_t *t) {
 
 static bool define_value_needs_parens(const char *val, uint32_t len) {
   if (len == 0) return false;
-  /* Simple string, number, boolean, null, or single identifier doesn't need parens */
-  if ((val[0] == '"' || val[0] == '\'') && len >= 2U && val[len - 1U] == val[0]) return false;
-  if (val[0] == '(' && val[len - 1U] == ')') return false;
-  bool all_id_or_num = true;
+  /* Matching endpoint characters do not imply one expression: (a)+(b) and "a"+"b"
+   * both need grouping. Only omit the wrapper for one string token or word/number paths. */
+  if (val[0] == '"' || val[0] == '\'') {
+    return scan_string_end((const uint8_t *)val, len, 1U, (uint8_t)val[0]) != len;
+  }
   for (uint32_t i = 0; i < len; i++) {
     uint8_t c = (uint8_t)val[i];
-    if (!is_ascii_ident_cont(c) && c != '.') { all_id_or_num = false; break; }
+    if (!is_ascii_ident_cont(c) && c != '.') return true;
   }
-  return !all_id_or_num;
+  return false;
 }
 
 static void record_define_value_idents(min_scope_ctx_t *sc, const tmt_minify_opts_t *opts) {
@@ -4806,7 +4807,12 @@ static bool emit_tokens(const uint8_t *src, min_tok_vec_t *tv, const tmt_minify_
       }
 
       if (must_nl) {
-        if (!min_buf_push_fast(out, '\n')) return false;
+        /* An identifier on a new line can start a statement where a parenthesis would
+         * continue a call. Exclude control heads and the opening of a template substitution. */
+        bool starts_call = wrap_parens && prev_tok_idx != UINT32_MAX &&
+                           (toks[prev_tok_idx].flags & MTF_EXPR_VALUE) &&
+                           !tmpl_opens_subst(src, &toks[prev_tok_idx]);
+        if (!min_buf_push_fast(out, starts_call ? ';' : '\n')) return false;
       } else if (needs_space_between(prev_last_ch, first_ch, prev_kind, prev_num_has_dot, cur_kind)) {
         if (!min_buf_push_fast(out, ' ')) return false;
       }

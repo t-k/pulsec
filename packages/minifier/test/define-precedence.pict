@@ -1,0 +1,4 @@
+Value: groups, doubleQuotes, singleQuotes, escaped, decimal, identifier, conditional, comma, negative, logical, power, shift
+Context: multiply, subtract, add, divide, powerBase, powerExponent, unary, compare, shift, nullish, branch, call, member
+Key: plain, dotted
+Mode: default, replaceOnly
