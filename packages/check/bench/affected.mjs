@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 45 }
+const semanticBudget = { hono: 113, 'ts-pattern': 3, jose: 44 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -75,6 +75,11 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['lib/key_algorithm.ts', 'JWS[alg]', 'JWS[source]'],
+    ['lib/key_algorithm.ts', 'unsupportedAlg(source)', 'unsupportedAlg(42)'],
+    ['lib/key_algorithm.ts', 'import { JWE }', 'import type { JWE }'],
+    ['lib/key_algorithm.ts', ' : undefined)', ' : false)'],
+    ['lib/jws_algorithms.ts', 'JWSAlgorithm extends KeyDescriptor', 'JWSAlgorithm'],
     ['lib/key_descriptor.ts', 'publicKey: KeyUsage[]', 'publicKey: Missing[]'],
     ['lib/key_descriptor.ts', 'entries[alg]', 'entries[missing]'],
     ['lib/key_descriptor.ts', 'return out', 'return entries'],

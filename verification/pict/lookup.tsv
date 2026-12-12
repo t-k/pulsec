@@ -1,0 +1,8 @@
+Value	Import	Guard
+direct	value	string
+union	value	string
+mixed	value	string
+union	type	string
+union	value	boolean
+mixed	type	boolean
+direct	type	boolean

@@ -1,0 +1,3 @@
+Value: direct, union, mixed
+Import: value, type
+Guard: string, boolean
