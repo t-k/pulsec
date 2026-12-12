@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Added
 
 - Use `createProject()` for incremental JavaScript emission and `cacheDir` for optional persistent compilation results in the compiler, Vite and Vitest.
@@ -14,13 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Upgrade the companion packages together with pulsec 0.5.0. This release includes @pulsec/analyzer 0.3.0, @pulsec/bundler 0.2.0, @pulsec/dts 0.2.0, @pulsec/minifier 0.1.4, @pulsec/node 0.1.3, @pulsec/vite 0.3.0 and @pulsec/vitest 0.3.0.
+- Unsupported internal import queries in declaration bundles now produce diagnostics instead of silently emitting a broken relative reference.
+
 - The translation validator accepts boolean literal annotations and horizontal tabs. Strip mode preserves the tab positions used by Node.js.
 - HMR journals changed factory and instance entries for rollback. Release verification checks dependency signatures and retains a CycloneDX build inventory.
 
 ### Fixed
 
+- The compiler preserves the equals sign following nested TypeScript type arguments and declines malformed UTF-8 during type erasure.
+
 - The minifier preserves operator precedence and statement boundaries for compound define replacements.
-- Declaration rollups handle comments in import types and semicolon-free export lists. Unsupported internal import queries now produce diagnostics.
+- Declaration rollups handle comments in import types and semicolon-free export lists.
 - HMR invalidates intermediate dependencies before re-evaluation and resolves extensionless accept targets in the same order as runtime imports.
 
 ## [0.4.8] - 2026-12-09

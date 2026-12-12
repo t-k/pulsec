@@ -5,7 +5,7 @@
 // complete router, which decides each case again from the start.
 const unavailable = {};
 // The release of this file. A platform package keeps its binaries under this name (src/compiler-addon.cjs).
-const version = '0.4.8';
+const version = '0.5.0';
 // The prebuilt platform package beside this package. Its addons that call V8 are per Node.js ABI.
 const prebuilt = __dirname + '/../../@pulsec/' + process.platform + '-' + process.arch +
   (process.platform === 'linux' ? '-gnu/' : process.platform === 'win32' ? '-msvc/' : '/') + version + '/';
