@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - name: Cache F* / Pulse / KaRaMeL (${{ env.FSTAR_VERSION }})
         id: cache-fstar
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
           key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
@@ -41,7 +41,7 @@ jobs:
             | tar -xz -C "$HOME/.local/share/fstar-${FSTAR_VERSION}" --strip-components=2
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Cache F* / Pulse checked modules
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: build/compiler-proof
           key: fstar-checked-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ hashFiles('proof/fstar/**/*.fst', 'scripts/verify-compiler.sh') }}
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - name: Cache F* / Pulse (${{ env.FSTAR_VERSION }})
         id: cache-fstar
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.local/share/fstar-${{ env.FSTAR_VERSION }}
           key: fstar-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}
@@ -76,7 +76,7 @@ jobs:
           test -x "$HOME/.local/share/fstar-${FSTAR_VERSION}/bin/fstar.exe"
       - name: Cache PAL binary & Pulse library (${{ env.PAL_COMMIT }})
         id: cache-pal
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.local/share/pal-${{ env.PAL_COMMIT }}
           key: pal-${{ runner.os }}-${{ runner.arch }}-llvm20-${{ env.PAL_COMMIT }}
@@ -99,7 +99,7 @@ jobs:
           (cd "$pal_dir" && cargo build --release)
           rm -rf "$pal_dir/.git" "$pal_dir/target/release/deps" "$pal_dir/target/release/build" "$pal_dir/target/release/incremental"
       - name: Cache PAL proof artifacts
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: build/pal-proof
           key: pal-proof-${{ runner.os }}-${{ runner.arch }}-${{ env.FSTAR_VERSION }}-${{ env.PAL_COMMIT }}-${{ hashFiles('native/compiler/source-map.h', 'native/compiler/dts.c', 'native/compiler/dts-verify.h', 'native/compiler/fast-strip.c', 'native/compiler/minifier.c', 'native/compiler/bundler-internal.h', 'scripts/verify-pal.sh') }}
@@ -125,7 +125,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cbmc z3
       - name: Cache CBMC / Z3 / TLA+ proof results
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: |
             build/cbmc-cache
@@ -136,7 +136,7 @@ jobs:
             formal-results-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned TLA+ tools (v1.8.0)
         id: cache-tla
-        uses: actions/cache@v5.0.3
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.local/share/tla-1.8.0
           key: tla2tools-v1.8.0
