@@ -13,9 +13,11 @@ type inferredField struct {
 	fields   map[string]inferredField
 	tuple    *ast.Node
 	optional bool
+	source   *ast.Node
 }
 
 type recordEnv struct {
+	group   *recordGroup
 	globals *globalValues
 	vars    map[string]inferredField
 	used    map[string]bool
@@ -226,6 +228,10 @@ func (e recordEnv) fits(t, n *ast.Node, depth int) bool {
 	if depth > 12 || n == nil || t == nil {
 		return false
 	}
+	if ast.IsNonNullExpression(n) {
+		v := e.read(n.Expression())
+		return v.kind == ast.KindStringKeyword && t.Kind == ast.KindStringKeyword
+	}
 	if ast.IsConditionalExpression(n) {
 		c := n.AsConditionalExpression()
 		yes, ok := e.narrow(c.Condition)
@@ -233,6 +239,36 @@ func (e recordEnv) fits(t, n *ast.Node, depth int) bool {
 	}
 	if t.Kind == ast.KindTypeOperator && t.AsTypeOperatorNode().Operator == ast.KindReadonlyKeyword {
 		t = t.AsTypeOperatorNode().Type
+	}
+	if g := e.group; g != nil {
+		if fields := g.refinements[t]; fields != nil {
+			return ast.IsObjectLiteralExpression(n) && e.object(fields, n, depth+1)
+		}
+		if ast.IsFunctionTypeNode(t) {
+			return g.callback(t, n)
+		}
+		if allowed := g.tags[simpleTypeName(t)]; allowed != nil && ast.GetSourceFileOfNode(t) == g.home {
+			if ast.IsStringLiteral(n) {
+				return allowed[n.Text()]
+			}
+			v := e.read(n)
+			if v.source == nil || v.optional {
+				return false
+			}
+			values := g.values(v.source)
+			for k := range values {
+				if !allowed[k] {
+					return false
+				}
+			}
+			return values != nil
+		}
+		if stringOrUndefined(t) {
+			if hasName(n, "undefined") && e.vars["undefined"].kind == 0 {
+				return true
+			}
+			t = alternatives(t)[0]
+		}
 	}
 	switch t.Kind {
 	case ast.KindTypeLiteral:
@@ -318,6 +354,9 @@ func (e recordEnv) sameRecordTuple(want, got *ast.Node) bool {
 			}
 			x = x.Type()
 		}
+		if b[i].Kind == ast.KindStringKeyword && (x.Kind == ast.KindStringKeyword || stringOrUndefined(x)) {
+			continue
+		}
 		if x.Kind != ast.KindArrayType || b[i].Kind != ast.KindArrayType {
 			return false
 		}
@@ -335,4 +374,9 @@ func (e recordEnv) sameRecordTuple(want, got *ast.Node) bool {
 		}
 	}
 	return true
+}
+
+func stringOrUndefined(t *ast.Node) bool {
+	parts := alternatives(t)
+	return len(parts) == 2 && parts[0].Kind == ast.KindStringKeyword && parts[1].Kind == ast.KindUndefinedKeyword
 }

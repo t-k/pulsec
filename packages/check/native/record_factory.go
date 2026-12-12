@@ -2,6 +2,7 @@ package main
 
 import (
 	"maps"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
@@ -20,7 +21,7 @@ type recordFactory struct {
 func recordFactoryModule(l classLinks, names standardNames, node bool) bool {
 	f := l.home
 	ns := f.Statements.Nodes
-	if len(ns) < 6 || len(ns) > 80 || !ast.IsFunctionDeclaration(ns[len(ns)-1]) || !ast.IsVariableStatement(ns[len(ns)-2]) || !ast.IsImportDeclaration(ns[0]) || !names.utilities || names.globals == nil || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.CommentDirectives) != 0 || !safeModuleText(f.Text()) || node && l.program.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
+	if len(ns) < 6 || len(ns) > 80 || !ast.IsFunctionDeclaration(ns[len(ns)-1]) || (!ast.IsVariableStatement(ns[len(ns)-2]) && !ast.IsFunctionDeclaration(ns[len(ns)-2])) || !ast.IsImportDeclaration(ns[0]) || !names.utilities || names.globals == nil || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.CommentDirectives) != 0 || !strings.Contains(f.Text(), "Omit") || !safeModuleText(f.Text()) || node && l.program.GetEmitModuleFormatOfFile(f) != core.ModuleKindESNext {
 		return false
 	}
 	for _, k := range []string{"Record", "Omit", "Pick", "Exclude", "PropertyKey", "Array", "undefined"} {
@@ -29,6 +30,9 @@ func recordFactoryModule(l classLinks, names standardNames, node bool) bool {
 		}
 	}
 	l.used = map[string]bool{}
+	if ast.IsFunctionDeclaration(ns[len(ns)-2]) {
+		return groupedRecords(l, names.globals, node)
+	}
 	imports := exportScope{program: l.program, file: f, augmented: l.augmented, node: node, locals: map[string]publicBinding{}}
 	for len(ns) > 0 && ast.IsImportDeclaration(ns[0]) {
 		if ns[0].Modifiers() != nil || !imports.addImport(ns[0].AsImportDeclaration()) {
@@ -44,7 +48,7 @@ func recordFactoryModule(l classLinks, names standardNames, node bool) bool {
 			return false
 		}
 	}
-	r := recordFactory{classLinks: l, recordEnv: recordEnv{names.globals, map[string]inferredField{}, map[string]bool{}}, makers: map[string]*ast.Node{}, called: map[string]bool{}}
+	r := recordFactory{classLinks: l, recordEnv: recordEnv{nil, names.globals, map[string]inferredField{}, map[string]bool{}}, makers: map[string]*ast.Node{}, called: map[string]bool{}}
 	if !r.schema(ns[0], ns[1], imports.locals) {
 		return false
 	}
@@ -138,19 +142,26 @@ func (r *recordFactory) maker(fn *ast.Node) bool {
 	if fn.Name() == nil || !localIdentifier(fn.Name()) || fn.AsFunctionDeclaration().AsteriskToken != nil || fn.TypeParameterList() != nil || simpleTypeName(fn.Type()) != r.input || fn.Body() == nil {
 		return false
 	}
-	e := recordEnv{r.globals, maps.Clone(r.vars), map[string]bool{}}
-	optional := false
+	e := recordEnv{r.group, r.globals, maps.Clone(r.vars), map[string]bool{}}
+	seenOptional := false
 	for _, p := range fn.Parameters() {
-		if !localIdentifier(p.Name()) || p.Modifiers() != nil || p.AsParameterDeclaration().DotDotDotToken != nil || p.Initializer() != nil || optional && p.QuestionToken() == nil {
+		if !localIdentifier(p.Name()) || p.Modifiers() != nil || p.AsParameterDeclaration().DotDotDotToken != nil || seenOptional && p.QuestionToken() == nil && p.Initializer() == nil {
 			return false
 		}
-		optional = p.QuestionToken() != nil
+		optional := p.QuestionToken() != nil
+		seenOptional = seenOptional || optional
 		k := p.Name().Text()
 		value := recordScalar(p.Type())
+		if init := p.Initializer(); init != nil {
+			if r.group == nil || p.Type() != nil || optional || init.Kind != ast.KindFalseKeyword {
+				return false
+			}
+			value = ast.KindBooleanKeyword
+		}
 		if value == 0 || e.vars[k].kind != 0 || r.home.Locals[k] != nil {
 			return false
 		}
-		e.vars[k] = inferredField{kind: value, optional: optional}
+		e.vars[k] = inferredField{kind: value, optional: optional, source: p.Type()}
 	}
 	ns := fn.Body().AsBlock().Statements.Nodes
 	if len(ns) == 0 {

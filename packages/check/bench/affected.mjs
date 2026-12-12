@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 29 }
+const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 28 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -174,6 +174,18 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['lib/jwe_algorithms.ts', 'asymmetricKeyType }) =>', 'asymmetricKeyType })\n=>'],
+    ['lib/jws_algorithms.ts', 'secret: true, subtle', 'readonly secret: true, subtle'],
+    ['lib/jwe_algorithms.ts', "mode: 'key-wrapping',", "mode: 'absent',"],
+    ['lib/jwe_algorithms.ts', "KeyDescriptor['subtle']", "KeyDescriptor['missing']"],
+    ['lib/jwe_algorithms.ts', 'namedCurve: crv!', 'namedCurve: 42'],
+    ['lib/jwe_algorithms.ts', "crv === 'X25519'", 'crv === 1'],
+    ['lib/jwe_algorithms.ts', 'table<JWEConventionalAlgorithm>', 'table<JWEIntegratedEncryptionAlgorithm>'],
+    ['lib/jwe_algorithms.ts', 'aeskw(128, true)', 'aeskw(128, 1)'],
+    ['lib/jwe_algorithms.ts', 'types.CryptoKey', 'types.MissingInput'],
+    ['lib/jwe_algorithms.ts', "algorithm.mode === 'key-agreement-with-key-wrapping'", "algorithm.mode === 'absent'"],
+    ['lib/jwe_algorithms.ts', 'ENC[enc]', 'JWE[enc]'],
+    ['lib/jwe_algorithms.ts', 'ivBits: cbc ? 128 : 96', 'ivBits: cbc ? true : 96'],
     ['lib/jws_algorithms.ts', "['verify']", "['unsupported']"],
     ['lib/jws_algorithms.ts', 'mldsa(44)', 'mldsa(45)'],
     ['lib/jws_algorithms.ts', 'rsa(256, 32)', 'rsa(256, 33)'],

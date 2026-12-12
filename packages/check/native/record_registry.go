@@ -30,14 +30,28 @@ func (r *recordFactory) registry(d *ast.Node) bool {
 	if simpleTypeName(recordValue(d.Type())) != r.output || d.Type().TypeArgumentList().HasTrailingComma() || !plainViewCall(v, 1) || !r.builder(v.Expression()) || !ast.IsObjectLiteralExpression(v.Arguments()[0]) {
 		return false
 	}
+	return r.entries(v.Arguments()[0])
+}
+
+func (r *recordFactory) entries(obj *ast.Node) bool {
 	keys := map[string]bool{}
-	for _, p := range v.Arguments()[0].Properties() {
+	for _, p := range obj.Properties() {
 		if !ast.IsPropertyAssignment(p) || !ast.IsIdentifier(p.Name()) && !ast.IsStringLiteral(p.Name()) {
 			return false
 		}
 		k := p.Name().Text()
 		call := recordProperty(p)
-		if k == "__proto__" || keys[k] || call == nil || !ast.IsCallExpression(call) || !ast.IsIdentifier(call.Expression()) || call.TypeArgumentList() != nil || call.AsCallExpression().QuestionDotToken != nil {
+		if k == "__proto__" || keys[k] || call == nil {
+			return false
+		}
+		keys[k] = true
+		if r.group != nil && ast.IsObjectLiteralExpression(call) {
+			if !r.object(r.fields, call, 0) {
+				return false
+			}
+			continue
+		}
+		if !ast.IsCallExpression(call) || !ast.IsIdentifier(call.Expression()) || call.TypeArgumentList() != nil || call.AsCallExpression().QuestionDotToken != nil {
 			return false
 		}
 		fn := r.makers[call.Expression().Text()]
@@ -46,14 +60,17 @@ func (r *recordFactory) registry(d *ast.Node) bool {
 		}
 		for i, param := range fn.Parameters() {
 			if i >= len(call.Arguments()) {
-				if param.QuestionToken() == nil {
+				if param.QuestionToken() == nil && param.Initializer() == nil {
+					return false
+				}
+			} else if param.Initializer() != nil {
+				if literalKind(call.Arguments()[i]) != ast.KindBooleanKeyword {
 					return false
 				}
 			} else if !r.primitive(param.Type(), call.Arguments()[i]) {
 				return false
 			}
 		}
-		keys[k] = true
 		r.called[fn.Name().Text()] = true
 	}
 	return len(keys) > 0
