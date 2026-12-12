@@ -158,3 +158,32 @@ func TestModuleSyntacticDiscards(t *testing.T) {
 		t.Fatal(stats, ds)
 	}
 }
+
+func TestModuleCommonJSVerbatim(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	for name, src := range map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"strict":true,"module":"nodenext","moduleResolution":"nodenext","target":"es2022","skipLibCheck":true,"types":[],"verbatimModuleSyntax":true}}`,
+		"package.json":  `{"type":"commonjs"}`,
+		"index.ts":      "export {answer} from './target';",
+		"target.ts":     "export const answer=1;",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stats moduleStats
+	r := request{cwd: dir, project: dir, mode: "check", stats: &stats}
+	got := r.analyze(osvfs.FS())
+	r.reference = true
+	r.stats = nil
+	want := r.analyze(osvfs.FS())
+	if stats.Forwarded != 0 || stats.Independent != 0 || stats.Semantic != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatal(stats, got, want)
+	}
+	for _, d := range got {
+		if d.Code == 1287 {
+			return
+		}
+	}
+	t.Fatal("missing CommonJS export diagnostic", got)
+}
