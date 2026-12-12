@@ -1,0 +1,5 @@
+Prefix	Trivia	Mode	API
+none	plain	none	sync
+none	block	none	sync
+asi	plain	none	sync
+asi	spaced	require	async
