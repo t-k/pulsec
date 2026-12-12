@@ -6,6 +6,7 @@ type shapeTemplate struct {
 	vars        []*shapeType
 	result      *shapeType
 	conditional [8]*shapeType
+	element     bool
 }
 
 type shapeSignature struct {
@@ -105,6 +106,12 @@ func (s *shapeScope) template(param, body *shapeNode) (shapeTemplate, bool) {
 	if len(vars) != 1 {
 		return t, false
 	}
+	k := body.kids
+	if k[0].tag == "name" && k[0].text == param.text && k[1].tag == "arrayType" && k[1].kids[0].tag == "infer" &&
+		k[2].tag == "name" && k[2].text == k[1].kids[0].text && k[2].text != param.text && k[3].tag == "name" && k[3].text == param.text {
+		t.element = true
+		return t, true
+	}
 	var out [8]uint8
 	for bit := uint8(1); bit <= 4; bit <<= 1 {
 		result, valid := conditionalAtom(body, param.text, bit)
@@ -134,7 +141,17 @@ func (s *shapeScope) instantiate(t shapeTemplate, bindings substitutions) *shape
 		if len(t.vars) != 1 {
 			return nil
 		}
-		return t.conditional[bindings[t.vars[0]].mask]
+		arg := bindings[t.vars[0]]
+		if t.element {
+			if arg.elem != nil {
+				return arg.elem
+			}
+			if arg.mask != 0 {
+				return arg
+			}
+			return nil
+		}
+		return t.conditional[arg.mask]
 	}
 	if len(t.vars) == 0 {
 		return t.result
@@ -239,4 +256,24 @@ func (s *shapeScope) function(n *shapeNode) bool {
 	}
 	s.funcs[n.text] = fn
 	return true
+}
+
+// Explicit type arguments fix the signature before argument checking.
+func (s *shapeScope) explicitCall(fn shapeSignature, types, args []*shapeNode) *shapeType {
+	if len(types) != len(fn.vars) || len(args) != len(fn.inputs) {
+		return nil
+	}
+	b := substitutions{}
+	for i, v := range fn.vars {
+		b[v] = s.resolve(types[i])
+		if b[v] == nil {
+			return nil
+		}
+	}
+	for i, input := range fn.inputs {
+		if !s.fits(s.resolve(args[i]), s.substitute(input, b)) {
+			return nil
+		}
+	}
+	return s.instantiate(fn.shapeTemplate, b)
 }

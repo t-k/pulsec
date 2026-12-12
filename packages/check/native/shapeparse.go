@@ -300,7 +300,11 @@ func (p *shapeParser) typ(min int) *shapeNode {
 	case p.take("{"):
 		n = p.fields(true)
 	case p.take("("):
-		n = p.typ(0)
+		if p.take("infer") {
+			n = shapeTree("infer", p.ident())
+		} else {
+			n = p.typ(0)
+		}
 		p.need(")")
 	case shapePrimitive(p.tok) || p.tok == "never":
 		n = shapeTree("name", p.tok)
@@ -393,8 +397,22 @@ func (p *shapeParser) expr() *shapeNode {
 		n = shapeTree("literal", "boolean")
 	default:
 		name := p.ident()
+		var types *shapeNode
+		if !p.newline && p.take("<") {
+			types = shapeTree("typeArgs", "", p.typ(0))
+			for p.take(",") {
+				types.kids = append(types.kids, p.typ(0))
+			}
+			p.need(">")
+			if p.tok != "(" {
+				panic(shapeUnsupported{})
+			}
+		}
 		if p.take("(") {
 			n = shapeTree("call", name, p.expr())
+			if types != nil {
+				n.kids = append([]*shapeNode{types}, n.kids...)
+			}
 			for p.take(",") {
 				n.kids = append(n.kids, p.expr())
 			}

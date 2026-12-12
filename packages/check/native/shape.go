@@ -144,7 +144,7 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 			return nil
 		}
 		first := s.resolve(k[0])
-		if first == nil || first.mask == 0 {
+		if first == nil || len(k) > 1 && first.mask == 0 {
 			return nil
 		}
 		for _, v := range k[1:] {
@@ -182,7 +182,13 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 	case "call":
 		fn, ok := s.funcs[n.text]
-		if !ok || s.locals[n.text] != nil || len(k) != len(fn.inputs) {
+		if !ok || s.locals[n.text] != nil {
+			return nil
+		}
+		if k[0].tag == "typeArgs" {
+			return s.explicitCall(fn, k[0].kids, k[1:])
+		}
+		if len(k) != len(fn.inputs) {
 			return nil
 		}
 		b := substitutions{}
