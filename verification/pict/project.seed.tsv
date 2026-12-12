@@ -1,0 +1,4 @@
+Input	File	Map	Validation
+String	TS	Off	Default
+Bytes	TS	On	Strict
+String	JS	Off	Strict

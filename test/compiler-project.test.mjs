@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import * as api from '../src/compiler.mjs';
+
+const src = 'export const x: number = 1;\n';
+function dir(t) {
+  const root = mkdtempSync(join(tmpdir(), 'pulsec-project-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+const matrix = readFileSync(new URL('../verification/pict/project.tsv', import.meta.url), 'utf8');
+for (const row of matrix.trim().split(/\r?\n/).slice(1)) {
+  test('project cache ' + row, t => {
+    const [kind, ext, map, validation] = row.split('\t');
+    const text = ext === 'TS' ? src : 'export const x = 1;\n';
+    const input = kind === 'Bytes' ? Buffer.from(text) : text;
+    const options = { file: 'input.' + ext.toLowerCase(), sourceMap: map === 'On', details: true };
+    const strict = validation === 'Strict';
+    const expected = api.compile(input, strict ? { ...options, certification: 'required' } : options);
+    const cacheDir = dir(t);
+    if (strict) options.validation = 'strict';
+    for (let i = 0; i < 2; i++) {
+      const result = api.compile(input, { ...options, cacheDir });
+      if (!strict) assert.equal(result.details.cache, i ? 'hit' : 'miss');
+      delete result.details.cache;
+      assert.deepEqual(result, expected);
+    }
+    if (strict) assert.deepEqual(readdirSync(cacheDir), []);
+  });
+}
+
+test('cache distinguishes keys, repairs incomplete entries and survives process restart', t => {
+  const cacheDir = dir(t);
+  const opts = { details: true, cacheDir };
+  api.compile(src, opts);
+  const hit = spawnSync(process.execPath, ['-e', 'console.log(require("./src/compiler.cjs").compile(' +
+    JSON.stringify(src) + ',' + JSON.stringify(opts) + ').details.cache)'], { encoding: 'utf8' });
+  assert.equal(hit.stdout.trim(), 'hit', hit.stderr);
+  writeFileSync(join(cacheDir, readdirSync(cacheDir)[0]), 'partial');
+  assert.equal(api.compile(src, opts).details.cache, 'miss');
+  assert.equal(api.compile(src, opts).details.cache, 'hit');
+  assert.equal(api.compile(src.replace('1', '2'), opts).details.cache, 'miss');
+  assert.equal(api.compile(src, { ...opts, sourceMap: true }).details.cache, 'miss');
+  assert.equal(api.compile(src, { ...opts, file: 'other.ts' }).details.cache, 'miss');
+  assert.equal(api.compile(src, { validation: 'unknown' }).code, null);
+  assert.equal(api.compile(src, { validation: 'strict', certification: 'none' }).code, null);
+});
+
+test('incremental project supports overrides, removals, disk changes and disposal', async t => {
+  const cwd = dir(t);
+  writeFileSync(join(cwd, 'a.ts'), src);
+  writeFileSync(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"sourceMap":true},"include":["*.ts"]}');
+  const p = await api.createProject({ cwd, tsconfig: 'tsconfig.json', cacheDir: 'cache' });
+  const first = await p.build();
+  assert.equal(first.length, 1);
+  assert.ok(first[0].sourceMap);
+  first[0].code = 'mutated';
+  assert.match((await p.build())[0].code, /1/);
+  assert.equal(p.stats.reused, 1);
+  writeFileSync(join(cwd, 'a.ts'), src.replace('1','2'));
+  assert.match((await p.build())[0].code, /2/);
+  const bytes = Buffer.from(src.replace('1','3'));
+  assert.match((await p.update('a.ts', bytes)).code, /3/);
+  bytes.fill(0);
+  assert.match((await p.build())[0].code, /3/);
+  await p.update('b.ts', src);
+  assert.equal((await p.build()).length, 2);
+  await p.remove('b.ts');
+  await p.remove('a.ts');
+  assert.equal((await p.build()).length, 0);
+  await p.dispose();
+  await p.dispose();
+  await assert.rejects(p.build(), /disposed/);
+  await assert.rejects(p.update('a.ts', src), /disposed/);
+});
+
+test('CLI diagnostics, explanation and strict validation', t => {
+  const cwd = dir(t);
+  const run = (...args) => spawnSync(process.execPath, [resolve('bin/pulsec.mjs'), ...args], { cwd, encoding: 'utf8' });
+  writeFileSync(join(cwd,'a.ts'), src);
+  writeFileSync(join(cwd,'tsconfig.json'), '{"files":["a.ts"],"compilerOptions":{"target":"ESNext","paths":{"foo":["./a"]}}}');
+  const doctor = run('doctor','--json');
+  assert.equal(doctor.status, 0, doctor.stderr);
+  const report = JSON.parse(doctor.stdout);
+  assert.equal(report.files, 1);
+  assert.ok(report.native);
+  assert.equal(report.fallbackRate, 0);
+  assert.ok(report.unsupportedOptions.includes('paths'));
+  assert.ok(report.recommendedConcurrency >= 1);
+  const explained = run('--explain','--validation','strict','a.ts');
+  assert.equal(explained.status, 0, explained.stderr);
+  assert.match(explained.stderr, /native-.*certified/);
+  assert.equal(explained.stdout, api.compile(Buffer.from(src), { file:'a.ts' }).code);
+  writeFileSync(join(cwd,'b.ts'), 'export function f() {}');
+  assert.equal(run('--validation','strict','b.ts').status, 1);
+});
