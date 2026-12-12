@@ -104,3 +104,61 @@ test('multiple boundaries observe a shared target once, even with late registrat
   assert.equal(result.applied, true);
   assert.deepEqual(values, [1, 1]);
 });
+
+test('resolve extension remaps and index files consistently for accept and require', () => {
+  const rt = createHmrRuntime(0);
+  const seen = [];
+  for (const id of ['dir/leaf.cts', 'dir/folder/index.tsx', 'dir/alt.ts', 'dir/alt.js']) {
+    rt.register(id, e => { e.name = id; });
+  }
+  const ids = ['dir/leaf.cts', 'dir/folder/index.tsx', 'dir/alt.ts'];
+  rt.register('dir/app.ts', (e, req, hot) => {
+    const deps = ['./leaf.cjs', './folder', './alt.js'];
+    e.names = deps.map(spec => req(spec).name);
+    hot.accept(deps, dep => seen.push(dep.name));
+    hot.accept('./other', () => assert.fail('unexpected accept'));
+  });
+  assert.deepEqual(rt.require('dir/app.ts').names, ids);
+  const result = rt.applyPatch({
+    type: 'update', baseEpoch: 0, epoch: 1, updates: [],
+    boundaries: [{ file: 'dir/app.ts', acceptedTargets: ids }],
+  });
+  assert.equal(result.applied, true);
+  assert.deepEqual(seen, ids);
+});
+
+test('reentrant patch is rejected and legacy affectedModules still refreshes intermediates', () => {
+  const rt = createHmrRuntime(0);
+  let nested;
+  rt.register('leaf', e => { e.value = 1; });
+  rt.register('middle', (e, req) => { e.value = req('leaf').value; });
+  rt.register('app', (e, req, hot) => {
+    e.value = req('middle').value;
+    hot.accept(() => { nested = rt.applyPatch({ type: 'update', baseEpoch: 0, epoch: 5 }); });
+  });
+  rt.require('app');
+  const result = rt.applyPatch({
+    type: 'update', baseEpoch: 0, epoch: 1,
+    affectedModules: ['leaf', 'middle', 'app'], boundaries: [{ file: 'app' }],
+    updates: [{ id: 'leaf', factory(e) { e.value = 2; } }],
+  });
+  assert.equal(result.applied, true);
+  assert.equal(rt.require('app').value, 2);
+  assert.equal(nested.reason, 'patch-in-progress');
+  assert.equal(rt.epoch, 1);
+});
+
+test('a patch can register modules lazily and use default or generated hot parameters', () => {
+  const rt = createHmrRuntime(0);
+  assert.equal(rt.applyPatch({ type: 'update', baseEpoch: 0, epoch: 1 }).applied, true);
+  const added = rt.applyPatch({
+    type: 'update', baseEpoch: 1, epoch: 2, updates: [
+      { id: 'one', code: 'exports.v = hot.data.value ?? 1;' },
+      { id: 'two', code: 'exports.v = hotContext.data.value ?? 2;', hotParam: 'hotContext' },
+    ],
+  });
+  assert.equal(added.applied, true);
+  assert.equal(rt.getExports('one'), undefined);
+  assert.equal(rt.require('one').v, 1);
+  assert.equal(rt.require('two').v, 2);
+});

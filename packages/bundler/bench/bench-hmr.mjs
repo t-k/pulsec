@@ -1,37 +1,65 @@
 // Run from the repository root after fetching the optional real-world corpus.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
-import { createBundler, createHmrRuntime } from '../src/index.mjs';
+import * as current from '../src/index.mjs';
 
-function measure(label, step) {
-  const samples = [];
-  const start = process.cpuUsage();
+const engines = { current };
+if (process.env.PULSEC_HMR_BASELINE) {
+  engines.baseline = await import(pathToFileURL(resolve(process.env.PULSEC_HMR_BASELINE, 'packages/bundler/src/index.mjs')));
+}
+
+function measure(label, setup) {
+  const cases = Object.entries(engines).map(([name, api]) => ({ name, ...setup(api), samples: [], cpuUs: 0 }));
   for (let i = 0; i < 35; i++) {
-    const t = performance.now();
-    const result = step(i);
-    if (i >= 5) samples.push(performance.now() - t);
-    assert.equal(result.epoch, i + 1);
-    assert.equal(result.type ?? result.action, result.type ? 'update' : 'updated');
+    cases.reverse();
+    let expected;
+    for (const item of cases) {
+      const start = process.cpuUsage();
+      const t = performance.now();
+      const result = item.step(i);
+      const elapsed = performance.now() - t;
+      const cpu = process.cpuUsage(start);
+      if (i >= 5) {
+        item.samples.push(elapsed);
+        item.cpuUs += cpu.user + cpu.system;
+      }
+      assert.equal(result.epoch, i + 1);
+      if ('action' in result) assert.equal(result.action, 'updated');
+      else assert.equal(result.type, 'update');
+      const observed = item.verify(i, result);
+      if (expected) assert.deepEqual(observed, expected);
+      expected = observed;
+    }
   }
-  const cpu = process.cpuUsage(start);
-  samples.sort((a, b) => a - b);
-  console.log({ label, medianMs: samples[15], p95Ms: samples[28], cpuUs: cpu.user + cpu.system, rss: process.memoryUsage().rss });
+  for (const { name, samples, cpuUs, dispose } of cases) {
+    samples.sort((a, b) => a - b);
+    console.log({ label, name, medianMs: samples[15], p95Ms: samples[28], cpuUs, processRss: process.memoryUsage().rss });
+    dispose?.();
+  }
 }
 
 for (const count of [100, 1000, 10000, 50000]) {
-  const rt = createHmrRuntime(0);
-  const factory = (e, req, hot) => { e.value = 1; hot.accept(); };
-  for (let i = 0; i < count; i++) {
-    rt.register(String(i), factory);
-    rt.require(String(i));
-  }
-  measure('runtime ' + count, i => rt.applyPatch({
-    type: 'update', baseEpoch: i, epoch: i + 1,
-    boundaries: [{ file: '0', acceptedTargets: ['0'] }],
-    updates: [{ id: '0', factory }],
-  }));
-  assert.equal(rt.require('0').value, 1);
+  measure('runtime ' + count, ({ createHmrRuntime }) => {
+    const rt = createHmrRuntime(0);
+    const factory = (e, req, hot) => { e.value = 1; hot.accept(); };
+    for (let i = 0; i < count; i++) {
+      rt.register(String(i), factory);
+      rt.require(String(i));
+    }
+    return {
+      step: i => rt.applyPatch({
+        type: 'update', baseEpoch: i, epoch: i + 1,
+        boundaries: [{ file: '0', acceptedTargets: ['0'] }],
+        updates: [{ id: '0', factory(e) { e.value = i + 2; } }],
+      }),
+      verify(i, result) {
+        assert.equal(rt.require('0').value, i + 2);
+        return result;
+      },
+    };
+  });
 }
 
 // Analyze and compile real edits without executing any third-party code.
@@ -44,7 +72,15 @@ if (existsSync(root)) {
   const entry = 'src/index.ts';
   const src = files[entry] + '\nif (import.meta.hot) import.meta.hot.accept();\n';
   files[entry] = src;
-  const ctx = createBundler({ entry, files });
-  measure('Hono graph + compile', i => ctx.update(entry, { files: { [entry]: src + 'export const edit = ' + i + ';' } }));
-  ctx.dispose();
+  measure('Hono graph + compile', ({ createBundler }) => {
+    const ctx = createBundler({ entry, files });
+    return {
+      step: i => ctx.update(entry, { files: { [entry]: src + 'export const edit = ' + i + ';' } }),
+      verify(i, result) {
+        assert.equal(result.updates.length, 1);
+        return [result.updates, result.boundaries, result.affectedModules];
+      },
+      dispose: () => ctx.dispose(),
+    };
+  });
 }

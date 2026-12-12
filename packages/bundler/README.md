@@ -55,6 +55,12 @@ await server.listen();
 await server.close();
 ```
 
+An update evicts changed modules and intermediate importers before evaluating accepted targets. A module accepting a dependency keeps its instance unless another propagation path also invalidates it. The runtime resolves dependency callbacks with the same rules as local `require`, including extensionless paths. Failed updates restore the previous factories, cache entries and epoch. Application side effects such as writes through shared objects or DOM changes cannot be rolled back.
+
+From the repository root, run `node packages/bundler/bench/bench-hmr.mjs` to measure single-module updates at four cache sizes. If the Hono corpus is present under `build/benchmarks/realworld/hono/files`, the benchmark also measures graph updates and compilation on its entry point. Set `PULSEC_HMR_BASELINE` to a built checkout to interleave both versions and compare their results. The script reports medians and p95 over 30 samples after five warmups. RSS covers the entire process, including both versions when comparing.
+
+To mutate the update path after building locally, use `targeted-mutation analyze . packages/bundler/src/hmr.cjs --runner node --test packages/bundler/test/hmr-review.test.mjs --copy-exclude-gitignore --copy-include build/compiler-module.node --copy-include build/compiler.node --copy-include build/compiler-js.node --copy-include build/compiler-napi.node` and add `--lines` for the changed range. This keeps generated headers and benchmark corpora out of per-mutant copies.
+
 ## Semantics and known limitations
 
 The bundle is meant to behave like the unbundled program run by Node.js. The differences below are deliberate. When an output format cannot express what a source needs, the build fails with a diagnostic that names the file and position.
