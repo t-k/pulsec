@@ -1,0 +1,5 @@
+Topology	Accept	Path	Action
+direct	self	exact	commit
+direct	dependency	short	commit
+cycle	self	short	rollback
+chain	dependency	short	rollback

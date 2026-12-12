@@ -1,0 +1,4 @@
+Topology: direct, chain, cycle
+Accept: self, dependency
+Path: exact, short
+Action: commit, rollback
