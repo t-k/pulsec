@@ -162,3 +162,17 @@ test('a patch can register modules lazily and use default or generated hot param
   assert.equal(rt.require('one').v, 1);
   assert.equal(rt.require('two').v, 2);
 });
+
+test('an empty hot parameter falls back to hot and an ID-only update reuses the factory', () => {
+  const rt = createHmrRuntime(0);
+  const boundaries = [{ file: 'app', acceptedTargets: ['app'] }];
+  const installed = rt.applyPatch({
+    type: 'update', baseEpoch: 0, epoch: 1, boundaries,
+    updates: [{ id: 'app', hotParam: '', code: 'exports.v = hot.data.v ?? 1; hot.dispose(d => { d.v = exports.v + 1; });' }],
+  });
+  assert.equal(installed.applied, true);
+  assert.equal(rt.require('app').v, 1);
+  const next = rt.applyPatch({ type: 'update', baseEpoch: 1, epoch: 2, boundaries, updates: [{ id: 'app' }] });
+  assert.equal(next.applied, true);
+  assert.equal(rt.require('app').v, 2);
+});
