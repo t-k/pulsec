@@ -1,0 +1,8 @@
+Roots	CPU	Mode
+128	4	normal
+127	4	normal
+128	3	normal
+256	12	normal
+256	12	reference
+256	12	limited
+256	12	explicit

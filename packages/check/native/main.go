@@ -274,7 +274,7 @@ func (r request) analyze(fs vfs.FS) []report {
 		}
 	}
 	trace("compiler")
-	program := compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+	program := newCheckProgram(compiler.ProgramOptions{Host: host, Config: config}, runtime.GOMAXPROCS(0), r.reference, os.Getenv("GOMEMLIMIT") != "")
 	semantic := program.GetSemanticDiagnostics
 	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
 	forward := !r.reference && (enabled || supportsForward(config))
