@@ -1,0 +1,3 @@
+Codec: encode, decode
+Branch: valid, flipped
+Flag: bool, wrong, omit

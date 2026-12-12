@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 111, 'ts-pattern': 3, jose: 36 }
+const semanticBudget = { hono: 110, 'ts-pattern': 3, jose: 35 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,9 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/encode.ts', 'binary.charCodeAt(j)', 'binary.charCodeAt(binary)'],
+    ['utils/encode.ts', 'fromCharCode(bytes[i])', 'fromCharCode(bytes)'],
+    ['utils/encode.ts', 'new ArrayBuffer(binary.length)', 'new ArrayBuffer(binary)'],
     ['middleware/pretty-json/index.ts', 'query(targetQuery)', 'query(123)'],
     ['middleware/pretty-json/index.ts', 'contentType && jsonContentTypeRegex', 'jsonContentTypeRegex'],
     ['middleware/pretty-json/index.ts', 'body?.cancel()', 'body.cancel()'],
@@ -83,6 +86,9 @@ const diagnostics = {
     ['types/PrimitivePattern.ts', 'Matcher<input, unknown, any, any>', 'Matcher<input, unknown, unknown, any>'],
   ],
   jose: [
+    ['util/base64url.ts', 'decoder.decode(input)', 'decoder.decode(1)'],
+    ['util/base64url.ts', 'encoder.encode(input)', 'encoder.encode(false)'],
+    ['util/base64url.ts', 'input, true)', 'input, 0)'],
     ['jwe/compact/decrypt.ts', 'prepareDecrypt(options)', 'prepareDecrypt(1)'],
     ['jwe/compact/decrypt.ts', 'types.ResolvedKey<KeyType>', 'types.ResolvedKey<number>'],
     ['jws/compact/verify.ts', 'const [result]', 'const [,,result]'],

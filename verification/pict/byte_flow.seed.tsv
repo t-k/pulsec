@@ -1,0 +1,6 @@
+Codec	Branch	Flag
+encode	valid	bool
+decode	valid	bool
+decode	flipped	bool
+encode	valid	wrong
+encode	valid	omit

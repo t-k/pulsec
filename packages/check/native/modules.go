@@ -309,6 +309,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 			switch f.FileName() {
 			case bundled.LibPath() + "/lib.es2015.core.d.ts":
 				globals.string2015 = true
+			case bundled.LibPath() + "/lib.es2022.error.d.ts":
+				globals.errorOptions = true
 			case bundled.LibPath() + "/lib.es2022.array.d.ts":
 				globals.array2022 = true
 			case bundled.LibPath() + "/lib.es2015.iterable.d.ts":
@@ -529,6 +531,9 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			if !local && !augmented[f] && len(f.Imports()) == 0 {
 				local = dictionaryModule(p, f, names, nodeExports)
+			}
+			if !local && !augmented[f] {
+				local = byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
