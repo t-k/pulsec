@@ -1,0 +1,13 @@
+Mode	Graph	Edit
+check	separate	body
+check	chain	public
+lint	direct	public
+lint	cycle	syntax
+check	cycle	body
+check	direct	syntax
+lint	separate	syntax
+lint	chain	body
+check	separate	public
+lint	cycle	public
+lint	direct	body
+lint	chain	syntax

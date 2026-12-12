@@ -1,0 +1,3 @@
+Mode: check, lint
+Graph: separate, direct, chain, cycle
+Edit: body, public, syntax
