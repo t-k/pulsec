@@ -109,23 +109,31 @@ func (p localProgram) alias(n *ast.Node) bool {
 	if p.aliases[key] != nil {
 		return false
 	}
+	fields := primitiveFields(n.Type())
+	if len(fields) == 0 {
+		return false
+	}
+	p.aliases[key] = fields
+	return true
+}
+
+func primitiveFields(n *ast.Node) localFields {
 	fields := localFields{}
-	for _, m := range n.Type().Members() {
+	for _, m := range n.Members() {
 		if !ast.IsPropertySignatureDeclaration(m) || m.Modifiers() != nil || m.Initializer() != nil || !ast.IsIdentifier(m.Name()) {
-			return false
+			return nil
 		}
 		k := m.Name().Text()
 		kind := localAnnotation(m.Type())
 		if fields[k] != 0 || kind == 0 || strings.HasPrefix(k, "__") {
-			return false
+			return nil
 		}
 		if m.QuestionToken() != nil {
 			kind |= localUndefined | localOptional
 		}
 		fields[k] = kind
 	}
-	p.aliases[key] = fields
-	return len(fields) > 0
+	return fields
 }
 
 func (p localProgram) signature(n *ast.Node) bool {
