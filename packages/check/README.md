@@ -28,6 +28,10 @@ packages/check/build/pulsec-native lint -p . --rule no-floating-promises
 
 The native command analyzes a single tsconfig with emit disabled. It uses the parser, binder and compiler services from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. Pulsec maintains the adapters. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
 
+### Verified type operations
+
+The F* model in `proof/fstar/PulsecTypeSets.fst` defines 64-bit type sets and verifies subset, union, intersection, and exclusion. The Pulse implementation in `proof/fstar/PulsecTypeFlow.fst` computes the type mask after a conditional based on which branches reach the next statement. Run `scripts/verify-check-core.sh` at the repository root to verify both modules, reproduce the KaRaMeL-generated C, and run the CBMC harness. This kernel is available as C source. Integration with the native CLI is pending.
+
 ### Independent type inference
 
 Under strict checking, Pulsec can parse and check a closed module directly. The following example exercises object and array inference, a generic alias, an intersection, a conditional type and narrowing.
