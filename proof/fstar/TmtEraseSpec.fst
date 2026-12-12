@@ -64,21 +64,23 @@ let extend_ascii_slice (src:Seq.seq U8.t) (first at last:nat)
     (ensures ascii_slice src first (at + 1))
   = ()
 
+let horizontal_space (b:U8.t) : bool = b = 32uy || b = 9uy
+
 let all_spaces (src:Seq.seq U8.t) (first last:nat) : prop =
   first <= last /\
   last <= Seq.length src /\
-  (forall (i:nat). first <= i /\ i < last ==> Seq.index src i == 32uy)
+  (forall (i:nat). first <= i /\ i < last ==> horizontal_space (Seq.index src i))
 
 let extend_all_spaces (src:Seq.seq U8.t) (first at last:nat)
   : Lemma
     (requires
       first <= at /\ at < last /\ last <= Seq.length src /\
       all_spaces src first at /\
-      Seq.index src at == 32uy)
+      horizontal_space (Seq.index src at))
     (ensures all_spaces src first (at + 1))
   = ()
 
-(* Independent declarative specification of the 11 primitive TypeScript type keywords. *)
+(* Independent declarative specification of the primitive keywords and boolean literal types. *)
 let eq3 (src:Seq.seq U8.t) (p:nat) (a b c:U8.t) : prop =
   p + 3 <= Seq.length src /\
   Seq.index src p == a /\ Seq.index src (p + 1) == b /\ Seq.index src (p + 2) == c
@@ -109,6 +111,8 @@ let is_primitive_ts_type (src:Seq.seq U8.t) (p len:nat) : prop =
     (len == 3 /\ eq3 src p 97uy 110uy 121uy) \/                              (* any *)
     (len == 4 /\ eq4 src p 118uy 111uy 105uy 100uy) \/                       (* void *)
     (len == 4 /\ eq4 src p 110uy 117uy 108uy 108uy) \/                       (* null *)
+    (len == 4 /\ eq4 src p 116uy 114uy 117uy 101uy) \/                       (* true *)
+    (len == 5 /\ eq5 src p 102uy 97uy 108uy 115uy 101uy) \/                 (* false *)
     (len == 5 /\ eq5 src p 110uy 101uy 118uy 101uy 114uy) \/                 (* never *)
     (len == 6 /\ eq6 src p 110uy 117uy 109uy 98uy 101uy 114uy) \/            (* number *)
     (len == 6 /\ eq6 src p 115uy 116uy 114uy 105uy 110uy 103uy) \/           (* string *)
@@ -213,7 +217,7 @@ let extend_no_block_close (src:Seq.seq U8.t) (first at limit:nat)
 
 (*
  * Independent syntactic validity of an erased span [first, last) within declaration slice [s_first, s_last):
- * either empty (0, 0), or a TypeScript primitive type annotation `':' <spaces> <primitive-type>`.
+ * either empty (0, 0), or a TypeScript annotation `':' <horizontal-space>* <primitive-or-boolean-literal>`.
  * This mathematically excludes erasing arbitrary runtime expressions (e.g. `1 + 2` -> `    2`).
  *)
 let valid_ts_type_annotation (src:Seq.seq U8.t) (s_first s_last first last:nat) : prop =

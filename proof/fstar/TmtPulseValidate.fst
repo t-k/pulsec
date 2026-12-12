@@ -100,14 +100,16 @@ fn check_primitive_ts_type
     let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
     let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
     (b0 = 118uy && b1 = 111uy && b2 = 105uy && b3 = 100uy) ||
-    (b0 = 110uy && b1 = 117uy && b2 = 108uy && b3 = 108uy)
+    (b0 = 110uy && b1 = 117uy && b2 = 108uy && b3 = 108uy) ||
+    (b0 = 116uy && b1 = 114uy && b2 = 117uy && b3 = 101uy)
   } else if (len = 5ul) {
     let b0 = source.(Size.uint32_to_sizet p);
     let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
     let b2 = source.(Size.uint32_to_sizet (U32.add p 2ul));
     let b3 = source.(Size.uint32_to_sizet (U32.add p 3ul));
     let b4 = source.(Size.uint32_to_sizet (U32.add p 4ul));
-    b0 = 110uy && b1 = 101uy && b2 = 118uy && b3 = 101uy && b4 = 114uy
+    (b0 = 110uy && b1 = 101uy && b2 = 118uy && b3 = 101uy && b4 = 114uy) ||
+    (b0 = 102uy && b1 = 97uy && b2 = 108uy && b3 = 115uy && b4 = 101uy)
   } else if (len = 6ul) {
     let b0 = source.(Size.uint32_to_sizet p);
     let b1 = source.(Size.uint32_to_sizet (U32.add p 1ul));
@@ -167,7 +169,7 @@ fn check_type_annotation
       {
         let at = !cursor;
         let b = source.(Size.uint32_to_sizet at);
-        if (b = 32uy) {
+        if (E.horizontal_space b) {
           E.extend_all_spaces src_bytes (U32.v sp_start) (U32.v at) (U32.v last);
           cursor := U32.add at 1ul;
         } else {
@@ -572,6 +574,7 @@ fn check_no_line_break
   !ok
 }
 
+#push-options "--z3rlimit 30"
 fn check_decl_context
   (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (size:U32.t{U32.v size == Seq.length src_bytes})
@@ -702,6 +705,8 @@ fn check_decl_context
     }
   }
 }
+
+#pop-options
 
 fn check_plan_slice
   (source:array U8.t) (#ps:perm) (#src_bytes:FStar.Ghost.erased (Seq.seq U8.t))

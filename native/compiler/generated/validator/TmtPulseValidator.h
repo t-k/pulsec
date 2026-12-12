@@ -293,6 +293,8 @@ TmtPulseValidator_scan_ident_checked(
   uint32_t limit
 );
 
+bool TmtPulseValidator_horizontal_space0(uint8_t b);
+
 bool
 TmtPulseValidator_check_primitive_ts_type(
   uint8_t *source,

@@ -943,7 +943,7 @@ uint32_t TmtPulseCompiler_spaces(TmtPulseMemory_tape input, uint32_t start)
     if (at < input.size)
     {
       uint8_t byte = TmtPulseMemory_peek(input, at);
-      ite = byte == 32U;
+      ite = byte == 32U || byte == 9U;
     }
     else
       ite = false;
@@ -966,7 +966,9 @@ bool TmtPulseCompiler_primitive_type(uint64_t word)
     || word == 0x6f626a656374ULL
     || word == 0x73796d626f6cULL
     || word == 0x766f6964ULL
-    || word == 0x6e756c6cULL;
+    || word == 0x6e756c6cULL
+    || word == 0x74727565ULL
+    || word == 0x66616c7365ULL;
 }
 
 TmtGrammar_span TmtPulseCompiler_range(uint32_t first, uint32_t last)
