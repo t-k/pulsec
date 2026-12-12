@@ -60,3 +60,35 @@ func TestBoundsPredicate(t *testing.T) {
 		}
 	}
 }
+func TestBoundsConditional(t *testing.T) {
+	data, err := os.ReadFile("../../../verification/pict/conditional-bound.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
+		fields := strings.Fields(row)
+		yes, no := "T[P]", "T[P]"
+		if fields[2] == "yes" {
+			no = "never"
+		}
+		if fields[2] == "no" {
+			yes = "never"
+		}
+		src := "type Result<T,U,P,Q>=" + fields[0] + " extends keyof " + fields[1] + "?" + yes + ":" + no
+		if checkLastDeclaration(t, src) != (fields[0] == "P" && fields[1] == "T" && fields[2] == "yes") {
+			t.Error(src)
+		}
+	}
+}
+func TestBoundsRecursive(t *testing.T) {
+	valid := "interface List<T>{} type F<A,D extends number=1>={done:A;next:A extends List<infer I>?F<I,[-1,0,1][D]>:A}[D extends -1?'done':'next']"
+	if !checkLastDeclaration(t, valid) {
+		t.Error(valid)
+	}
+	for _, change := range [][2]string{{":A}", ":I}"}, {"'next'", "'absent'"}, {"[-1,0,1]", "[0,'x']"}, {"[D]", "[A]"}, {"List<infer I>", "Missing<infer I>"}, {"number=1", "number='a'"}, {"infer I", "infer A"}} {
+		src := strings.Replace(valid, change[0], change[1], 1)
+		if checkLastDeclaration(t, src) {
+			t.Error(src)
+		}
+	}
+}

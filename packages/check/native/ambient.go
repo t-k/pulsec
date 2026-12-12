@@ -224,6 +224,9 @@ func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
 		}
 		arg = c
 	}
+	if bound.Kind == ast.KindNumberKeyword && (numericLiteral(arg) || arg.Kind == ast.KindIndexedAccessType && s.numericLookup(arg.AsIndexedAccessTypeNode())) {
+		return true
+	}
 	switch bound.Kind {
 	case ast.KindObjectKeyword, ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindBooleanKeyword:
 		return arg.Kind == bound.Kind
@@ -285,8 +288,16 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 		mapped := n.AsMappedTypeNode()
 		c := mapped.TypeParameter.AsTypeParameterDeclaration().Constraint
 		return mapped.NameType == nil && (mapped.Members == nil || len(mapped.Members.Nodes) == 0) && c != nil && c.Kind == ast.KindTypeOperator && c.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword && s.bind([]*ast.Node{mapped.TypeParameter}) && s.valid(mapped.Type)
+	case ast.KindConditionalType:
+		return s.conditional(n)
 	case ast.KindIndexedAccessType:
 		access := n.AsIndexedAccessTypeNode()
+		if access.ObjectType.Kind == ast.KindTypeLiteral {
+			return s.recordLookup(access)
+		}
+		if access.ObjectType.Kind == ast.KindTupleType {
+			return s.numericLookup(access)
+		}
 		key := simpleTypeName(access.ObjectType)
 		constraint, ok := s.params[key]
 		if !ok {
