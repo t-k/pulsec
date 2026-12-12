@@ -22,6 +22,8 @@ const (
 	localMatch
 	localObject
 	localOptional
+	localNull
+	localVoid
 )
 
 func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
@@ -34,6 +36,7 @@ type localFunction struct {
 	rest          bool
 }
 type localProgram struct {
+	links     classLinks
 	file      *ast.SourceFile
 	globals   *globalValues
 	target    core.ScriptTarget
@@ -46,6 +49,10 @@ func localAnnotation(n *ast.Node) localType {
 		return 0
 	}
 	switch n.Kind {
+	case ast.KindLiteralType:
+		if n.AsLiteralTypeNode().Literal.Kind == ast.KindNullKeyword {
+			return localNull
+		}
 	case ast.KindStringKeyword:
 		return localString
 	case ast.KindBooleanKeyword:
@@ -131,8 +138,12 @@ func (p localProgram) signature(n *ast.Node) bool {
 	}
 	key := d.Name().Text()
 	fn := d.Initializer()
-	if p.functions[key].node != nil || p.aliases[key] != nil || fn == nil || !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) != 1 || !ast.IsBlock(fn.Body()) {
+	if p.functions[key].node != nil || p.aliases[key] != nil || fn == nil || !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) > 1 {
 		return false
+	}
+	if len(fn.Parameters()) == 0 {
+		p.functions[key] = localFunction{node: fn}
+		return true
 	}
 	arg := fn.Parameters()[0]
 	if !ast.IsIdentifier(arg.Name()) || arg.Modifiers() != nil || arg.QuestionToken() != nil || arg.Initializer() != nil || arg.Type() == nil {
@@ -155,7 +166,8 @@ func (p localProgram) signature(n *ast.Node) bool {
 
 // Collect explicit return types before checking bodies, so calls can refer
 // to a later declaration without executing or rechecking the callee.
-func localFlowModule(f *ast.SourceFile, names standardNames, target core.ScriptTarget) bool {
+func localFlowModule(links classLinks, names standardNames) bool {
+	f, target := links.home, links.program.Options().GetEmitScriptTarget()
 	nodes := f.Statements.Nodes
 	if len(nodes) == 0 || len(nodes) > 64 || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !names.exclude || names.globals == nil || target < core.ScriptTargetES2015 || len(f.Text()) > 1<<16 || !strings.Contains(f.Text(), "=>") || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") {
 		return false
@@ -165,7 +177,14 @@ func localFlowModule(f *ast.SourceFile, names standardNames, target core.ScriptT
 			return false
 		}
 	}
-	p := localProgram{f, names.globals, target, map[string]localFields{}, map[string]localFunction{}}
+	if ast.IsImportDeclaration(nodes[0]) {
+		links.used = map[string]bool{}
+		if !links.imports(nodes[:1]) {
+			return false
+		}
+		nodes = nodes[1:]
+	}
+	p := localProgram{links, f, names.globals, target, map[string]localFields{}, map[string]localFunction{}}
 	for _, n := range nodes {
 		if ast.IsTypeAliasDeclaration(n) {
 			if !p.alias(n) {
@@ -178,8 +197,21 @@ func localFlowModule(f *ast.SourceFile, names standardNames, target core.ScriptT
 	used := map[string]bool{}
 	for _, sig := range p.functions {
 		b := localBlock{program: p, vars: map[string]*localBinding{}, result: sig.result}
+		if sig.param == 0 {
+			if !b.nullObject(sig.node) {
+				return false
+			}
+			continue
+		}
 		param := sig.node.Parameters()[0]
-		if !b.bind(param.Name(), &localBinding{kind: sig.param, fields: sig.fields, wide: true}) || !b.block(sig.node.Body(), true) {
+		if !b.bind(param.Name(), &localBinding{kind: sig.param, fields: sig.fields, wide: true}) {
+			return false
+		}
+		if body := sig.node.Body(); ast.IsBlock(body) {
+			if !b.block(body, true) {
+				return false
+			}
+		} else if !b.expr(body, 0).fits(sig.result) {
 			return false
 		}
 		if sig.fields != nil {
@@ -189,10 +221,13 @@ func localFlowModule(f *ast.SourceFile, names standardNames, target core.ScriptT
 			}
 			used[name] = true
 		}
-		for _, v := range b.vars {
-			if !v.used || v.pending {
-				return false
-			}
+		if !b.usedSince(nil) {
+			return false
+		}
+	}
+	for _, ok := range links.used {
+		if !ok {
+			return false
 		}
 	}
 	return len(used) == len(p.aliases)

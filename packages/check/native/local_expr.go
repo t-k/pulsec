@@ -15,6 +15,8 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindStringLiteral:
 		return localString
+	case ast.KindNullKeyword:
+		return localNull
 	case ast.KindNumericLiteral:
 		return localNumber
 	case ast.KindTrueKeyword, ast.KindFalseKeyword:
@@ -62,6 +64,10 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 			return 0
 		}
 		switch op.OperatorToken.Kind {
+		case ast.KindMinusToken:
+			if x == localNumber && y == localNumber {
+				return localNumber
+			}
 		case ast.KindPlusToken:
 			if x == y && (x == localString || x == localNumber) {
 				return x
@@ -71,6 +77,9 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 				return localBoolean
 			}
 		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
+			if x == localNumber && y == localNumber && (ast.IsCallExpression(op.Left) || ast.IsPropertyAccessExpression(op.Left)) && (ast.IsNumericLiteral(op.Right) || ast.IsIdentifier(op.Right)) {
+				return localBoolean
+			}
 			if x&y == 0 || !ast.IsStringLiteral(op.Right) {
 				return 0
 			}
@@ -91,6 +100,9 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 				return localBoolean
 			}
 		case ast.KindBarBarToken:
+			if x == localBoolean && y == localBoolean {
+				return localBoolean
+			}
 			if x.fits(localString|localUndefined) && y == localString && !ast.IsStringLiteral(op.Left) {
 				return localString
 			}
@@ -118,7 +130,7 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 	sub := func(x *ast.Node) localType { return b.expr(x, depth+1) }
 	if ast.IsIdentifier(fn) {
 		sig := b.program.functions[fn.Text()]
-		if sig.node == nil || sig.rest || len(args) != 1 {
+		if sig.node == nil || sig.param == 0 || sig.rest || len(args) != 1 {
 			return 0
 		}
 		if sig.param == localObject {
@@ -151,6 +163,14 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 	switch kind {
 	case localString:
 		switch key {
+		case "charCodeAt":
+			if len(args) == 1 && sub(args[0]) == localNumber {
+				return localNumber
+			}
+		case "slice":
+			if len(args) == 2 && sub(args[0]) == localNumber && sub(args[1]) == localNumber {
+				return localString
+			}
 		case "replace":
 			if len(args) == 2 && sub(args[0]).fits(localString|localRegex) && sub(args[1]) == localString {
 				return localString
@@ -181,8 +201,16 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 		}
 	case localStrings:
 		switch key {
+		case "indexOf":
+			if len(args) == 1 && sub(args[0]) == localString {
+				return localNumber
+			}
+		case "forEach":
+			if len(args) == 1 && b.callback(args[0], depth+1, true) {
+				return localVoid
+			}
 		case "filter":
-			if len(args) == 1 && b.filter(args[0], depth+1) {
+			if len(args) == 1 && b.callback(args[0], depth+1, false) {
 				return localStrings
 			}
 		case "join":
@@ -208,20 +236,6 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 		}
 	}
 	return 0
-}
-
-func (b localBlock) filter(fn *ast.Node, depth int) bool {
-	if !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) != 1 || fn.Type() != nil {
-		return false
-	}
-	p := fn.Parameters()[0]
-	v := &localBinding{kind: localString, wide: true}
-	if p.Type() != nil || p.Modifiers() != nil || p.QuestionToken() != nil || p.AsParameterDeclaration().DotDotDotToken != nil || p.Initializer() != nil || !b.bind(p.Name(), v) {
-		return false
-	}
-	ok := b.expr(fn.Body(), depth+1) == localBoolean && v.used
-	delete(b.vars, p.Name().Text())
-	return ok
 }
 
 func (b localBlock) objectArgument(n *ast.Node, fields localFields, depth int) bool {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"maps"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/scanner"
 )
@@ -21,6 +23,9 @@ type localBlock struct {
 
 func (b localBlock) bind(id *ast.Node, v *localBinding) bool {
 	if !ast.IsIdentifier(id) || id.Text() == "await" || (!validBinding(id.Text()) && !ast.IsContextualKeyword(scanner.StringToToken(id.Text()))) || b.vars[id.Text()] != nil || b.program.functions[id.Text()].node != nil {
+		return false
+	}
+	if _, imported := b.program.links.used[id.Text()]; imported {
 		return false
 	}
 	b.vars[id.Text()] = v
@@ -58,6 +63,7 @@ func (b localBlock) declaration(n *ast.Node) bool {
 			return false
 		}
 	}
+	binding.wide = binding.mutable && ast.IsStringLiteral(v)
 	return b.bind(d.Name(), binding)
 }
 
@@ -70,10 +76,19 @@ func (b localBlock) block(n *ast.Node, outer bool) bool {
 	if outer && (len(nodes) == 0 || !ast.IsReturnStatement(nodes[len(nodes)-1])) {
 		return false
 	}
+	var parent map[string]*localBinding
 	for i, stmt := range nodes {
 		switch stmt.Kind {
 		case ast.KindVariableStatement:
-			if !outer || !b.declaration(stmt) {
+			if !outer && parent == nil {
+				parent = b.vars
+				b.vars = maps.Clone(parent)
+			}
+			if !b.declaration(stmt) {
+				return false
+			}
+		case ast.KindThrowStatement:
+			if i != len(nodes)-1 || !b.exception(stmt.Expression()) {
 				return false
 			}
 		case ast.KindReturnStatement:
@@ -99,11 +114,11 @@ func (b localBlock) block(n *ast.Node, outer bool) bool {
 			e := stmt.Expression()
 			if ast.IsBinaryExpression(e) {
 				op := e.AsBinaryExpression()
-				if op.OperatorToken.Kind != ast.KindEqualsToken || !ast.IsIdentifier(op.Left) {
+				if !ast.IsIdentifier(op.Left) {
 					return false
 				}
 				v := b.vars[op.Left.Text()]
-				if v == nil || !v.mutable || b.expr(op.Right, 0) != v.kind {
+				if v == nil || !v.mutable || (op.OperatorToken.Kind != ast.KindEqualsToken && !(op.OperatorToken.Kind == ast.KindPlusEqualsToken && v.kind == localString)) || b.expr(op.Right, 0) != v.kind {
 					return false
 				}
 			} else if !ast.IsCallExpression(e) || b.expr(e, 0) == 0 {
@@ -113,7 +128,7 @@ func (b localBlock) block(n *ast.Node, outer bool) bool {
 			return false
 		}
 	}
-	return true
+	return parent == nil || b.usedSince(parent)
 }
 
 func (b localBlock) branch(n *ast.Node) bool {
