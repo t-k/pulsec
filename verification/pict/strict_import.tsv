@@ -1,0 +1,6 @@
+Binding	Usage	Export
+direct	used	present
+renamed	used	present
+direct	unused	present
+direct	used	missing
+renamed	unused	missing

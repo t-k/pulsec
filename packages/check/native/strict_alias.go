@@ -8,6 +8,25 @@ func strictAliases(nodes []*ast.Node) bool {
 	private := map[string]bool{}
 	edges := map[string][]string{}
 	var queue []string
+	// Named type imports are leaves in the same reachability graph as
+	// private aliases. The module resolver verifies their declarations.
+	for len(nodes) > 0 && ast.IsImportDeclaration(nodes[0]) {
+		clause := nodes[0].AsImportDeclaration().ImportClause
+		if clause == nil {
+			return false
+		}
+		c := clause.AsImportClause()
+		if c.PhaseModifier != ast.KindTypeKeyword || c.NamedBindings == nil || !ast.IsNamedImports(c.NamedBindings) {
+			return false
+		}
+		for _, item := range c.NamedBindings.AsNamedImports().Elements.Nodes {
+			if !ast.IsIdentifier(item.Name()) || !publicName(item.Name().Text()) {
+				return false
+			}
+			private[item.Name().Text()] = false
+		}
+		nodes = nodes[1:]
+	}
 	for _, d := range nodes {
 		if !ast.IsTypeAliasDeclaration(d) || d.TypeParameterList() != nil && len(d.TypeParameters()) == 0 {
 			return false

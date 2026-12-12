@@ -66,7 +66,7 @@ func (s symbolicScope) closedDeclarations(nodes []*ast.Node) bool {
 					}
 				case s.tupleRecord(c) != nil:
 					s.edges[n] = append(s.edges[n], s.decls[simpleTypeName(c)])
-				case isKeyOf(c) && s.keySet(c):
+				case isKeyOf(c) && s.keySet(c) || s.importedKeys(c) != nil:
 					keys = []*ast.Node{c}
 				case c.Kind == ast.KindLiteralType && c.AsLiteralTypeNode().Literal.Kind == ast.KindTrueKeyword:
 				case simpleTypeName(c) != "" && s.decls[simpleTypeName(c)] != nil && ast.IsInterfaceDeclaration(s.decls[simpleTypeName(c)]):

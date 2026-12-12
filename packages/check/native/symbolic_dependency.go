@@ -69,3 +69,34 @@ func (s symbolicScope) dependent(n *ast.Node) bool {
 	}
 	return n.ForEachChild(s.dependent)
 }
+
+// A conditional alias can expose a back edge only after instantiation.
+// Inspect module reachability before accepting a strict alias group.
+func aliasDependenciesSeparate(p *compiler.Program, home *ast.SourceFile) bool {
+	seen := map[*ast.SourceFile]bool{}
+	work := []*ast.SourceFile{home}
+	budget := 1024
+	for len(work) > 0 {
+		f := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, spec := range f.Imports() {
+			budget--
+			if budget < 0 || !ast.IsStringLiteral(spec) {
+				return false
+			}
+			mod := p.GetResolvedModuleFromModuleSpecifier(f, spec)
+			if mod == nil || mod.ResolvedFileName == "" {
+				continue
+			}
+			next := p.GetSourceFile(mod.ResolvedFileName)
+			if next == home {
+				return false
+			}
+			if next != nil && !seen[next] {
+				seen[next] = true
+				work = append(work, next)
+			}
+		}
+	}
+	return true
+}

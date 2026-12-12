@@ -56,10 +56,10 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 		return false
 	}
 	strict := p.Options().NoUnusedLocals.IsTrue() || p.Options().NoUnusedParameters.IsTrue()
-	if strict && (len(f.Imports()) != 0 || !strictAliases(nodes)) {
+	if strict && !strictAliases(nodes) {
 		return false
 	}
-	s := symbolicScope{strictAliases: strict, results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
+	s := symbolicScope{closed: strict, strictAliases: strict, results: map[*ast.Node]typeFact{}, names: names, decls: map[string]*ast.Node{}}
 	s.externalInterface = func(file *ast.SourceFile, name string) bool {
 		sym := file.Locals[name]
 		if sym == nil || len(sym.Declarations) != 1 {
@@ -159,7 +159,7 @@ func symbolicModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.S
 		return false
 	}
 	if s.closed {
-		return s.closedDeclarations(local)
+		return s.closedDeclarations(local) && (!strict || aliasDependenciesSeparate(p, f))
 	}
 	for _, n := range local {
 		s.current = n

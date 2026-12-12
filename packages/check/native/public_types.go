@@ -169,7 +169,7 @@ func (s publicScope) reference(t *ast.Node, depth int) bool {
 		return (n.TypeParameterList() == nil || s.external != nil && defaultedType(n)) && t.TypeArgumentList() == nil && s.resolve(name)
 	}
 	if s.external != nil {
-		return t.TypeArgumentList() == nil && s.external.simple(name)
+		return t.TypeArgumentList() == nil && s.external.simple(name, t)
 	}
 	if len(s.lib[name]) == 0 {
 		return false

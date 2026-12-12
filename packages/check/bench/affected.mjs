@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 96, 'ts-pattern': 1, jose: 30 }
+const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 30 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,11 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['validator/utils.ts', 'import type { FormValue', 'import type { Env, FormValue'],
+    ['validator/utils.ts', 'Target extends keyof ValidationTargets,\n  T extends FormValue =', 'Target extends string,\n  T extends FormValue ='],
+    ['validator/utils.ts', 'T extends FormValue = ParsedFormValue', 'T extends ParsedFormValue = FormValue'],
+    ['validator/utils.ts', 'InferInputInner<Output, Target, T>', 'InferInputInner<Output, Target, number>'],
+    ['validator/utils.ts', 'UnionToIntersection<Exclude<T, undefined>>', 'UnionToIntersection<Exclude<T, undefined>, T>'],
     ['router/reg-exp-router/matcher.ts', 'matcher[2][path]', 'matcher[3][path]'],
     ['router/reg-exp-router/matcher.ts', "Router<T>['match']", "Router<T>['absent']"],
     ['router/reg-exp-router/matcher.ts', 'return match(method, path)', 'return match(method, 42)'],

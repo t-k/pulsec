@@ -112,7 +112,7 @@ func (s symbolicScope) defaultFits(owner, bound, def *ast.Node, need typeFact) b
 			return true
 		}
 		if d := s.unionBound(bound); d != nil {
-			return s.typ(def) != 0 && s.unionMember(d, def)
+			return s.typ(def) != 0 && (s.unionMember(d, def) || s.importedDefault(d, def))
 		}
 		return need&factArray != 0 && def.Kind == ast.KindTupleType && len(def.AsTupleTypeNode().Elements.Nodes) == 0
 	}

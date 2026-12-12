@@ -187,6 +187,9 @@ func (s symbolicScope) reference(n *ast.Node) typeFact {
 			continue
 		}
 		if isKeyOf(t.Constraint) {
+			if d.Parent == s.current.Parent && s.forwardsKeys(t.Constraint, arg) {
+				continue
+			}
 			key := simpleTypeName(t.Constraint.AsTypeOperatorNode().Type)
 			found := false
 			for j := 0; j < i; j++ {

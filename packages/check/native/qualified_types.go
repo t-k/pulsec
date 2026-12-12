@@ -4,8 +4,9 @@ import "github.com/microsoft/typescript-go/internal/ast"
 
 type qualifiedScope struct {
 	exportScope
-	names   standardNames
-	imports map[string]*ast.Node
+	names      standardNames
+	imports    map[string]*ast.Node
+	eagerAlias bool
 }
 
 func qualifiedTypes(l classLinks, names standardNames) bool {
@@ -65,7 +66,7 @@ func qualifiedTypes(l classLinks, names standardNames) bool {
 			return false
 		}
 	}
-	return true
+	return !q.eagerAlias || aliasDependenciesSeparate(l.program, f)
 }
 
 // Type-only imports need a declaration in the type namespace. An
@@ -82,8 +83,23 @@ func defaultedType(d *ast.Node) bool {
 	return true
 }
 
-func (q *qualifiedScope) simple(name string) bool {
+// A property type is deferred until the property is read. Only eager
+// alias references can close a cycle while the outer type is resolved.
+func (q *qualifiedScope) trackAlias(d, ref *ast.Node) {
+	if q.eagerAlias || !ast.IsTypeAliasDeclaration(d) {
+		return
+	}
+	for n := ref.Parent; n != nil && !ast.IsTypeAliasDeclaration(n); n = n.Parent {
+		if ast.IsPropertySignatureDeclaration(n) && n.Parent.Kind == ast.KindTypeLiteral {
+			return
+		}
+	}
+	q.eagerAlias = true
+}
+
+func (q *qualifiedScope) simple(name string, ref *ast.Node) bool {
 	if d := q.imports[name]; d != nil {
+		q.trackAlias(d, ref)
 		return defaultedType(d) && q.use(name, false)
 	}
 	return name == "Function" && q.names.function
@@ -115,5 +131,9 @@ func (q *qualifiedScope) qualified(n *ast.QualifiedName) bool {
 		return false
 	}
 	sym := namespace.Symbol().Exports[member]
-	return sym != nil && len(sym.Declarations) == 1 && defaultedType(sym.Declarations[0])
+	if sym == nil || len(sym.Declarations) != 1 {
+		return false
+	}
+	q.trackAlias(sym.Declarations[0], n.Left)
+	return defaultedType(sym.Declarations[0])
 }
