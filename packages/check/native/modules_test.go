@@ -280,3 +280,35 @@ func TestInterfaceAlias(t *testing.T) {
 		})
 	}
 }
+
+func TestClosedSignatures(t *testing.T) {
+	const prelude = "export const key=Symbol('test');"
+	const alias = "export type Task=<T>(fn?:()=>T)=>T;"
+	const object = "export const hooks:{run?:(f:()=>void)=>Task;next?:<T>(fn:()=>T)=>T}={};"
+	const imported = "import type {Input} from './input';export type Kind='a'|'b'|undefined;export type Addr={kind?:Kind}&({host:string}|{}); export interface Context{addr:Addr} export type Read=(arg:Input)=>Context"
+	for _, tc := range []struct {
+		name, app string
+		accept    bool
+	}{
+		{"generic", prelude + alias + object, true},
+		{"prototype", prelude + "export const hooks:{toString?:number}={};", false},
+		{"required", prelude + alias + strings.Replace(object, "run?", "run", 1), false},
+		{"leak", prelude + alias + "export type Broken=T;", false},
+		{"duplicate", prelude + "export interface X {a:string;a:number}", false},
+		{"unknown", prelude + "export type Broken=(x:Missing)=>void;", false},
+		{"records", imported, true},
+		{"forward", strings.Replace(imported, "kind?:Kind", "kind?:Missing", 1), false},
+		{"circular", strings.Replace(imported, "host:string", "host:Addr", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"app.ts": tc.app}
+			if strings.HasPrefix(tc.app, "import") {
+				files["input.ts"] = "export class Input<T=string>{value?:T}"
+			}
+			stats, ds := moduleFixture(t, "check", "no", files)
+			if (stats.Independent > 0) != tc.accept || tc.accept && len(ds) != 0 {
+				t.Fatal(stats, ds)
+			}
+		})
+	}
+}

@@ -38,7 +38,7 @@ func TestAugmentationMatrix(t *testing.T) {
 				if len(ds) == 0 || stats.Augmentations != 0 {
 					t.Fatal(stats, ds)
 				}
-			} else if len(ds) != 0 || stats.Augmentations != 2 {
+			} else if len(ds) != 0 || stats.Augmentations != 2 || fields[0] == "barrel" && stats.Forwarded != 1 {
 				t.Fatal(stats, ds)
 			}
 		})

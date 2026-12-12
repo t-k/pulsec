@@ -319,6 +319,10 @@ func symbolConstants(f *ast.SourceFile) (ok bool) {
 	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || strings.ContainsAny(text, "\\\u2028\u2029") || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
 		return false
 	}
+	return closedSignatures(text, "")
+}
+
+func closedSignatures(text, imported string) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			if _, bad := r.(shapeUnsupported); !bad {
@@ -330,14 +334,44 @@ func symbolConstants(f *ast.SourceFile) (ok bool) {
 	p := shapeParser{rest: text, comments: true}
 	p.next()
 	values, types := map[string]bool{}, map[string]bool{}
+	s := signatures{&p, types}
+	if imported != "" {
+		types[imported] = false
+	}
 	sawSymbol := false
 	for p.take("export") {
-		if p.take("const") {
+		if p.take("interface") {
+			if p.newline {
+				return false
+			}
+			name := p.ident()
+			if _, found := types[name]; found {
+				return false
+			}
+			s.record(false)
+			types[name] = false
+			p.take(";")
+			continue
+		} else if p.take("const") {
+			if imported != "" {
+				return false
+			}
 			name := p.ident()
 			if values[name] {
 				return false
 			}
 			unique := p.take(":")
+			if unique && p.tok == "{" {
+				s.record(true)
+				p.need("=")
+				p.need("{")
+				p.need("}")
+				values[name] = true
+				if !p.take(";") && p.tok != "" && !p.newline {
+					return false
+				}
+				continue
+			}
 			if unique {
 				p.need("unique")
 				p.need("symbol")
@@ -366,21 +400,24 @@ func symbolConstants(f *ast.SourceFile) (ok bool) {
 				return false
 			}
 			name := p.ident()
-			if types[name] {
+			if _, found := types[name]; found {
 				return false
 			}
 			p.need("=")
-			p.need("typeof")
-			if !values[p.ident()] {
-				return false
+			if p.take("typeof") {
+				if !values[p.ident()] {
+					return false
+				}
+			} else {
+				s.signature()
 			}
-			types[name] = true
+			types[name] = false
 		}
 		if !p.take(";") && p.tok != "" && !p.newline {
 			return false
 		}
 	}
-	return sawSymbol && p.tok == ""
+	return (sawSymbol || imported != "" && types[imported]) && p.tok == ""
 }
 
 func (p *shapeParser) stringLiteral() bool {
@@ -446,15 +483,15 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			stats.Augmentations++
 			continue
 		}
-		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
-			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && (ast.IsExportDeclaration(f.Statements.Nodes[0]) || ast.IsImportDeclaration(f.Statements.Nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
+		if enabled && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+			if (!augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]) && len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && (ast.IsExportDeclaration(f.Statements.Nodes[0]) || ast.IsImportDeclaration(f.Statements.Nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
 				continue
 			}
-			local := independent && checked.verify(p, f)
-			if !local {
+			local := !augmented[f] && independent && checked.verify(p, f)
+			if !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = linkedExport(p, f, augmented, names.exclude) || interfaceAlias(p, f, augmented)
+					local = linkedExport(p, f, augmented, names.exclude) || interfaceAlias(p, f, augmented) || importedSignature(p, f, augmented)
 				} else {
 					local = literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
