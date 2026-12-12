@@ -1,0 +1,6 @@
+Bound	Body	Default
+record	pass	valid
+primitive	pass	valid
+conditional	pass	valid
+conditional	pass	invalid
+conditional	missing	valid

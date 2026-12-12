@@ -173,3 +173,27 @@ theorem guaranteed_on_every_exit (xs : List (Option Bool)) :
     | some y => exact hall y h
 
 end Symbolic
+
+namespace Symbolic
+
+/-- Pointwise distribution over union members. A matching member contributes the replacement set. -/
+def distribute {α : Type} (input test replacement : α → Prop) (y : α) : Prop :=
+  (∃ x, input x ∧ test x ∧ replacement y) ∨ (input y ∧ ¬ test y)
+
+theorem distribution_bound {α : Type} (input test replacement bound : α → Prop)
+    (source : ∀ x, input x → bound x ∨ test x)
+    (branch : ∀ x, replacement x → bound x) :
+    ∀ y, distribute input test replacement y → bound y := by
+  intro y hy
+  rcases hy with ⟨_, _, _, member⟩ | ⟨member, miss⟩
+  · exact branch y member
+  · exact (source y member).resolve_right miss
+
+/-- A common upper bound alone does not justify returning the input under a different conditional type. -/
+example : ¬ (∀ y : Bool, distribute (fun _ => True) (fun _ => True) (· = true) y →
+    distribute (fun _ => True) (fun _ => True) (· = false) y) := by
+  intro h
+  have bad := h true (Or.inl ⟨true, trivial, trivial, rfl⟩)
+  simp [distribute] at bad
+
+end Symbolic

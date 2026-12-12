@@ -521,7 +521,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {
-					local = constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
+					local = constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || identityModule(p, f, augmented, names) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
 					local = contractModule(f, names, p.Options().GetEmitScriptTarget()) || errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
