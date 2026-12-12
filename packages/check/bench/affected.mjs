@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 107, 'ts-pattern': 3, jose: 34 }
+const semanticBudget = { hono: 106, 'ts-pattern': 3, jose: 34 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,11 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/jwt/types.ts', 'Array.isArray(expected)', 'Array.isArray(aud)'],
+    ['utils/jwt/types.ts', "allowedAlgorithms.join(', ')", 'allowedAlgorithms.join(1)'],
+    ['utils/jwt/types.ts', "this.name = 'JwtAlgorithmRequired'", 'this.name = 1'],
+    ['utils/jwt/types.ts', '[key: string]: unknown', '[key: boolean]: unknown'],
+    ['utils/jwt/types.ts', 'export type { HonoJsonWebKey }', 'export type { MissingKey }'],
     ['utils/buffer.ts', 'va.getUint8(i)', 'va.getUint8(a)'],
     ['utils/buffer.ts', 'hashFunction(a)', 'hashFunction(1)'],
     ['utils/buffer.ts', 'const [sa, sb]', 'const [sa, sb, extra]'],

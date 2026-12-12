@@ -259,28 +259,35 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 			}
 			continue
 		}
-		if !ast.IsNamedExports(d.ExportClause) {
+		if !forwardNamed(classLinks{p, f, augmented, nil}, target, d, names) {
 			return false
-		}
-		for _, spec := range d.ExportClause.AsNamedExports().Elements.Nodes {
-			e := spec.AsExportSpecifier()
-			id := spec.Name()
-			if !ast.IsIdentifier(id) || names[id.Text()] || e.IsTypeOnly && d.IsTypeOnly {
-				return false
-			}
-			names[id.Text()] = true
-			if e.PropertyName != nil {
-				id = e.PropertyName
-			}
-			if !ast.IsIdentifier(id) || strings.HasPrefix(id.Text(), "__") {
-				return false
-			}
-			if !namedExport(p, f, target, id.Text(), e.IsTypeOnly || d.IsTypeOnly, augmented) {
-				return false
-			}
 		}
 	}
 	return local == "" || used
+}
+
+func forwardNamed(l classLinks, target *ast.SourceFile, d *ast.ExportDeclaration, names map[string]bool) bool {
+	if !ast.IsNamedExports(d.ExportClause) {
+		return false
+	}
+	for _, spec := range d.ExportClause.AsNamedExports().Elements.Nodes {
+		e := spec.AsExportSpecifier()
+		id := spec.Name()
+		if !ast.IsIdentifier(id) || names[id.Text()] || e.IsTypeOnly && d.IsTypeOnly {
+			return false
+		}
+		names[id.Text()] = true
+		if e.PropertyName != nil {
+			id = e.PropertyName
+		}
+		if !ast.IsIdentifier(id) || strings.HasPrefix(id.Text(), "__") {
+			return false
+		}
+		if !namedExport(l.program, l.home, target, id.Text(), e.IsTypeOnly || d.IsTypeOnly, l.augmented) {
+			return false
+		}
+	}
+	return true
 }
 
 // Only trust built-ins supplied by the embedded libraries. Global declarations
@@ -534,6 +541,9 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 			if !local && !augmented[f] {
 				local = byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
+			}
+			if enabled && !local && !augmented[f] {
+				local = errorFamily(classLinks{p, f, augmented, nil}, names)
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {

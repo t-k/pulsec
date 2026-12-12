@@ -1,0 +1,11 @@
+Input	Access	Name
+mix	guard	valid
+mix	raw	valid
+list	raw	valid
+text	plain	valid
+mix	guard	invalid
+text	guard	invalid
+list	guard	invalid
+text	raw	invalid
+list	plain	invalid
+mix	plain	invalid
