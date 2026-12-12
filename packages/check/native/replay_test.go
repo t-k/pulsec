@@ -169,4 +169,41 @@ func TestCacheConcurrent(t *testing.T) {
 	if string(hit) != "done" || code != 1 {
 		t.Fatalf("invalid hit %q/%d", hit, code)
 	}
+	_, code = cached(replayTestFS{FS: osvfs.FS(), changed: true}, dir, "p", func(vfs.FS) ([]byte, int) { return nil, 2 })
+	if code != 2 {
+		t.Fatal("parallel validation missed a changed dependency")
+	}
+}
+
+type changingFS struct {
+	vfs.FS
+	reads int
+}
+
+func (f *changingFS) ReadFile(string) (string, bool) {
+	f.reads++
+	return string(rune(f.reads)), true
+}
+
+func TestReplayVeto(t *testing.T) {
+	for name, action := range map[string]func(vfs.FS){
+		"stat":         func(fs vfs.FS) { fs.Stat("/") },
+		"inconsistent": func(fs vfs.FS) { fs.ReadFile("a"); fs.ReadFile("a") },
+		"remove":       func(fs vfs.FS) { fs.Remove(filepath.Join(t.TempDir(), "absent")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			runs := 0
+			for range 2 {
+				cached(&changingFS{FS: osvfs.FS()}, dir, "key", func(fs vfs.FS) ([]byte, int) {
+					runs++
+					action(fs)
+					return nil, 0
+				})
+			}
+			if runs != 2 {
+				t.Fatal("unexpected hit after an uncacheable operation")
+			}
+		})
+	}
 }
