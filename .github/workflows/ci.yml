@@ -59,6 +59,7 @@ jobs:
         working-directory: packages/check/native
         run: |
           go test -mod=readonly ./...
+          node build.mjs --test
           node build.mjs
           ../build/pulsec-native --help
       - name: Build the optional lint matcher

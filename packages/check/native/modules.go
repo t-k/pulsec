@@ -10,11 +10,13 @@ import (
 )
 
 type moduleStats struct {
-	Reused      int
-	Independent int
-	Forwarded   int
-	Semantic    int
-	TypedLint   int
+	Reused       int
+	Independent  int
+	Forwarded    int
+	Semantic     int
+	Shared       int
+	FullFallback int
+	TypedLint    int
 }
 
 func independentModule(text string) bool {
@@ -270,7 +272,7 @@ func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.So
 	return local == "" || used
 }
 
-func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected) []*ast.Diagnostic {
+func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
 	if enabled {
@@ -301,6 +303,10 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			stats.Reused++
 			continue
 		}
+		if optimized && f.IsDeclarationFile && len(f.Statements.Nodes) == 0 && len(f.CommentDirectives) == 0 && len(f.DiagnosticDirectives()) == 0 && len(f.BindDiagnostics()) == 0 {
+			stats.Independent++
+			continue
+		}
 		if enabled && !augmented[f] && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
 			if len(f.Imports()) > 0 && len(f.Statements.Nodes) > 0 && (ast.IsExportDeclaration(f.Statements.Nodes[0]) || ast.IsImportDeclaration(f.Statements.Nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
@@ -314,12 +320,17 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		remaining = append(remaining, f)
 	}
 	stats.Semantic = len(remaining)
-	if stats.Independent+stats.Forwarded+stats.Reused == 0 {
-		return p.GetSemanticDiagnostics(ctx, nil)
+	stats.FullFallback = len(remaining)
+	var byFile map[*ast.SourceFile][]*ast.Diagnostic
+	if optimized && coldBatch != nil {
+		byFile, stats.Shared = coldBatch(p, ctx, remaining)
+		stats.FullFallback -= stats.Shared
+	} else {
+		if stats.Independent+stats.Forwarded+stats.Reused == 0 {
+			return p.GetSemanticDiagnostics(ctx, nil)
+		}
+		byFile = p.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, remaining)
 	}
-	// Use the grouped checker pool for the remaining files, retaining both
-	// noEmit filtering and include diagnostics even for independent modules.
-	byFile := p.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, remaining)
 	var ds []*ast.Diagnostic
 	for _, f := range files {
 		ds = append(ds, compiler.FilterNoEmitSemanticDiagnostics(byFile[f], p.Options())...)

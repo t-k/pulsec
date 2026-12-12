@@ -1,0 +1,34 @@
+// Compiled alongside the pinned TypeScript Go compiler by the native build.
+package compiler
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"sync/atomic"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+// Preserve checker affinity and diagnostic ordering across both paths.
+func (p *Program) PulsecDiagnostics(ctx context.Context, files []*ast.SourceFile) (map[*ast.SourceFile][]*ast.Diagnostic, int) {
+	verbose := os.Getenv("PULSEC_NATIVE_FALLBACK") == "1"
+	var shared atomic.Int64
+	groups := p.collectCheckerDiagnosticsFromFiles(ctx, files, func(ctx context.Context, c *checker.Checker, f *ast.SourceFile) []*ast.Diagnostic {
+		if ds, ok := c.PulsecCheck(ctx, f); ok {
+			shared.Add(1)
+			return append(slices.Clip(f.BindDiagnostics()), ds...)
+		}
+		if verbose {
+			fmt.Fprintln(os.Stderr, "full", f.FileName())
+		}
+		return p.getBindAndCheckDiagnosticsWithChecker(ctx, c, f)
+	})
+	result := make(map[*ast.SourceFile][]*ast.Diagnostic, len(files))
+	for i, file := range files {
+		result[file] = filterAndSortDiagnostics(groups[i])
+	}
+	return result, int(shared.Load())
+}

@@ -162,7 +162,7 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	return result
 }
 
-//go:embed *.go go.mod go.sum
+//go:embed *.go go.mod go.sum overlay/*.go.in
 var sources embed.FS
 
 var buildKey = sync.OnceValue(func() string {
@@ -172,7 +172,7 @@ var buildKey = sync.OnceValue(func() string {
 		panic(err)
 	}
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), "_test.go") {
+		if e.IsDir() || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
 		data, err := sources.ReadFile(e.Name())
@@ -181,6 +181,15 @@ var buildKey = sync.OnceValue(func() string {
 		}
 		fmt.Fprintf(h, "%s:%d:", e.Name(), len(data))
 		h.Write(data)
+	}
+	if coldBatch != nil {
+		for _, name := range []string{"overlay/checker.go.in", "overlay/compiler.go.in"} {
+			data, err := sources.ReadFile(name)
+			if err != nil {
+				panic(err)
+			}
+			h.Write(data)
+		}
 	}
 	return string(h.Sum(nil))
 })
@@ -235,7 +244,7 @@ func (r request) analyze(fs vfs.FS) []report {
 	semantic := program.GetSemanticDiagnostics
 	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
 	forward := !r.reference && (enabled || supportsForward(config))
-	if forward || r.stats != nil || r.changes != nil {
+	if forward || r.stats != nil || r.changes != nil || !r.reference && coldBatch != nil {
 		semantic = func(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 			if file != nil {
 				return program.GetSemanticDiagnostics(ctx, file)
@@ -245,7 +254,7 @@ func (r request) analyze(fs vfs.FS) []report {
 				stats = &moduleStats{}
 			}
 			r.changes.prepare(program, config)
-			return moduleDiagnostics(ctx, program, stats, enabled, forward, r.changes)
+			return moduleDiagnostics(ctx, program, stats, enabled, forward, r.changes, !r.reference)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)

@@ -25,6 +25,7 @@
     "bin/",
     "index.d.ts",
     "native/build.mjs",
+    "native/overlay/*.go.in",
     "native/go.mod",
     "native/go.sum",
     "native/*.go",
