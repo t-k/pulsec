@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 95, 'ts-pattern': 1, jose: 26 }
+const semanticBudget = { hono: 94, 'ts-pattern': 1, jose: 26 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,14 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['jsx/jsx-dev-runtime.ts', 'node.key = key', 'node.key = 1'],
+    ['jsx/jsx-dev-runtime.ts', 'node = jsxFn(tag, props, [])', 'jsxFn(tag, props, [])'],
+    ['jsx/jsx-dev-runtime.ts', 'Array.isArray', 'Array.missing'],
+    ['jsx/jsx-dev-runtime.ts', 'string | HtmlEscapedString', 'string | MissingBrand'],
+    ['jsx/jsx-dev-runtime.ts', 'return node', 'return 42'],
+    ['jsx/jsx-dev-runtime.ts', 'jsxFn(tag, props, children)', 'jsxFn(key, props, children)'],
+    ['jsx/jsx-dev-runtime.ts', 'let node: JSXNode', 'let node: number'],
+    ['jsx/jsx-dev-runtime.ts', 'props.children as', 'props.toString as'],
     ['validator/utils.ts', 'import type { FormValue', 'import type { Env, FormValue'],
     ['validator/utils.ts', 'Target extends keyof ValidationTargets,\n  T extends FormValue =', 'Target extends string,\n  T extends FormValue ='],
     ['validator/utils.ts', 'T extends FormValue = ParsedFormValue', 'T extends ParsedFormValue = FormValue'],

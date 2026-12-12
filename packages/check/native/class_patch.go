@@ -52,7 +52,7 @@ func (b classBody) patch(stmt *ast.IfStatement) bool {
 			return false
 		}
 		op := classWrite(guard.ThenStatement)
-		if op == nil || !ast.IsPropertyAccessExpression(op.Left) || op.Left.AsPropertyAccessExpression().QuestionDotToken != nil || !hasName(op.Left.Expression(), d.Name().Text()) || !ast.IsIdentifier(op.Left.Name()) || fields[op.Left.Name().Text()] || !ast.IsCallExpression(op.Right) || b.call(op.Right, 0) != (classType{kind: classUnknown}) {
+		if op == nil || !ast.IsPropertyAccessExpression(op.Left) || op.Left.AsPropertyAccessExpression().QuestionDotToken != nil || !hasName(op.Left.Expression(), d.Name().Text()) || !ast.IsIdentifier(op.Left.Name()) || objectMemberName(op.Left.Name().Text()) || fields[op.Left.Name().Text()] || !ast.IsCallExpression(op.Right) || b.call(op.Right, 0) != (classType{kind: classUnknown}) {
 			return false
 		}
 	}
@@ -85,10 +85,18 @@ func (b classBody) flagTest(n *ast.Node, depth int) bool {
 	return b.field(n) != nil && b.expr(n, 0) == (classType{kind: classBool})
 }
 
+func objectMemberName(key string) bool {
+	switch key {
+	case "constructor", "__proto__", "valueOf", "toString", "toLocaleString", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable":
+		return true
+	}
+	return false
+}
+
 // Only fresh keys of an unrestricted string index can receive unknown.
-// Include inherited declarations and Object members in the exclusion set.
+// Include all inherited declarations in the exclusion set.
 func (b classBody) openProperties(d *ast.Node) map[string]bool {
-	fields := map[string]bool{"constructor": true, "__proto__": true, "valueOf": true, "toString": true, "toLocaleString": true, "hasOwnProperty": true, "isPrototypeOf": true, "propertyIsEnumerable": true}
+	fields := map[string]bool{}
 	index := false
 	for range 8 {
 		if d == nil || !ast.IsInterfaceDeclaration(d) || d.TypeParameterList() != nil {
