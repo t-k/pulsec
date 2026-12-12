@@ -22,6 +22,7 @@ func validRegexp(f *ast.SourceFile, n *ast.Node, target core.ScriptTarget) bool 
 }
 
 type globalValues struct {
+	string2015, array2022    bool
 	generator, tag, iterable bool
 	dom                      ast.SymbolTable
 	extra                    []ast.SymbolTable

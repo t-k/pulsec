@@ -1,0 +1,5 @@
+Input	Filter	Push
+rest	yes	string
+split	no	string
+rest	no	number
+split	yes	number

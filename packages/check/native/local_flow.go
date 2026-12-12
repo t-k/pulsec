@@ -1,0 +1,199 @@
+package main
+
+import (
+	"maps"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/core"
+)
+
+// Primitive unions are represented by bit sets. Zero means that we could
+// not prove a type, so it must never satisfy an assignment.
+type localType uint16
+
+const (
+	localString localType = 1 << iota
+	localNumber
+	localBoolean
+	localUndefined
+	localStrings
+	localRegex
+	localMatch
+	localObject
+	localOptional
+)
+
+func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
+
+type localFields map[string]localType
+type localFunction struct {
+	node          *ast.Node
+	param, result localType
+	fields        localFields
+	rest          bool
+}
+type localProgram struct {
+	file      *ast.SourceFile
+	globals   *globalValues
+	target    core.ScriptTarget
+	aliases   map[string]localFields
+	functions map[string]localFunction
+}
+
+func localAnnotation(n *ast.Node) localType {
+	if n == nil {
+		return 0
+	}
+	switch n.Kind {
+	case ast.KindStringKeyword:
+		return localString
+	case ast.KindBooleanKeyword:
+		return localBoolean
+	case ast.KindNumberKeyword:
+		return localNumber
+	case ast.KindUndefinedKeyword:
+		return localUndefined
+	case ast.KindArrayType:
+		if n.AsArrayTypeNode().ElementType.Kind == ast.KindStringKeyword {
+			return localStrings
+		}
+	case ast.KindUnionType:
+		var result localType
+		for _, part := range n.AsUnionTypeNode().Types.Nodes {
+			kind := localAnnotation(part)
+			if kind == 0 {
+				return 0
+			}
+			result |= kind
+		}
+		return result
+	}
+	return 0
+}
+
+func (p localProgram) object(n *ast.Node) localFields {
+	if fields := p.aliases[simpleTypeName(n)]; fields != nil {
+		return fields
+	}
+	if !ast.IsTypeReferenceNode(n) || !hasName(n.AsTypeReferenceNode().TypeName, "Omit") || len(n.TypeArguments()) != 2 || p.file.Locals["Omit"] != nil || !p.globals.unmodified("Omit") || !p.globals.unmodified("Pick") || !p.globals.unmodified("Exclude") {
+		return nil
+	}
+	fields := p.aliases[simpleTypeName(n.TypeArguments()[0])]
+	key := n.TypeArguments()[1]
+	if key.Kind != ast.KindLiteralType || !ast.IsStringLiteral(key.AsLiteralTypeNode().Literal) {
+		return nil
+	}
+	fields = maps.Clone(fields)
+	delete(fields, key.AsLiteralTypeNode().Literal.Text())
+	return fields
+}
+
+func (p localProgram) alias(n *ast.Node) bool {
+	if n.Modifiers() != nil || n.TypeParameterList() != nil || n.Type().Kind != ast.KindTypeLiteral || !validBinding(n.Name().Text()) {
+		return false
+	}
+	key := n.Name().Text()
+	if p.aliases[key] != nil {
+		return false
+	}
+	fields := localFields{}
+	for _, m := range n.Type().Members() {
+		if !ast.IsPropertySignatureDeclaration(m) || m.Modifiers() != nil || m.Initializer() != nil || !ast.IsIdentifier(m.Name()) {
+			return false
+		}
+		k := m.Name().Text()
+		kind := localAnnotation(m.Type())
+		if fields[k] != 0 || kind == 0 || strings.HasPrefix(k, "__") {
+			return false
+		}
+		if m.QuestionToken() != nil {
+			kind |= localUndefined | localOptional
+		}
+		fields[k] = kind
+	}
+	p.aliases[key] = fields
+	return len(fields) > 0
+}
+
+func (p localProgram) signature(n *ast.Node) bool {
+	if !ast.IsVariableStatement(n) || !onlyModifier(n, ast.KindExportKeyword) {
+		return false
+	}
+	list := n.AsVariableStatement().DeclarationList
+	ds := list.AsVariableDeclarationList().Declarations.Nodes
+	if list.Flags&ast.NodeFlagsBlockScoped != ast.NodeFlagsConst || len(ds) != 1 {
+		return false
+	}
+	d := ds[0]
+	if !ast.IsIdentifier(d.Name()) || !validBinding(d.Name().Text()) || d.Type() != nil || d.AsVariableDeclaration().ExclamationToken != nil {
+		return false
+	}
+	key := d.Name().Text()
+	fn := d.Initializer()
+	if p.functions[key].node != nil || p.aliases[key] != nil || fn == nil || !ast.IsArrowFunction(fn) || fn.Modifiers() != nil || fn.TypeParameterList() != nil || len(fn.Parameters()) != 1 || !ast.IsBlock(fn.Body()) {
+		return false
+	}
+	arg := fn.Parameters()[0]
+	if !ast.IsIdentifier(arg.Name()) || arg.Modifiers() != nil || arg.QuestionToken() != nil || arg.Initializer() != nil || arg.Type() == nil {
+		return false
+	}
+	sig := localFunction{node: fn, param: localAnnotation(arg.Type()), result: localAnnotation(fn.Type()), rest: arg.AsParameterDeclaration().DotDotDotToken != nil}
+	if sig.result == 0 || sig.rest && (sig.param != localStrings || fn.ParameterList().HasTrailingComma()) {
+		return false
+	}
+	if sig.param == 0 {
+		sig.fields = p.object(arg.Type())
+		if len(sig.fields) == 0 {
+			return false
+		}
+		sig.param = localObject
+	}
+	p.functions[key] = sig
+	return true
+}
+
+// Collect explicit return types before checking bodies, so calls can refer
+// to a later declaration without executing or rechecking the callee.
+func localFlowModule(f *ast.SourceFile, names standardNames, target core.ScriptTarget) bool {
+	nodes := f.Statements.Nodes
+	if len(nodes) == 0 || len(nodes) > 64 || !ast.IsVariableStatement(nodes[len(nodes)-1]) || !names.exclude || names.globals == nil || target < core.ScriptTargetES2015 || len(f.Text()) > 1<<16 || !strings.Contains(f.Text(), "=>") || len(f.Diagnostics()) != 0 || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || strings.Contains(f.Text(), "///") || strings.Contains(f.Text(), "@jsx") {
+		return false
+	}
+	for _, key := range []string{"Array", "String", "RegExp", "RegExpMatchArray"} {
+		if !names.globals.unmodified(key) {
+			return false
+		}
+	}
+	p := localProgram{f, names.globals, target, map[string]localFields{}, map[string]localFunction{}}
+	for _, n := range nodes {
+		if ast.IsTypeAliasDeclaration(n) {
+			if !p.alias(n) {
+				return false
+			}
+		} else if !p.signature(n) {
+			return false
+		}
+	}
+	used := map[string]bool{}
+	for _, sig := range p.functions {
+		b := localBlock{program: p, vars: map[string]*localBinding{}, result: sig.result}
+		param := sig.node.Parameters()[0]
+		if !b.bind(param.Name(), &localBinding{kind: sig.param, fields: sig.fields, wide: true}) || !b.block(sig.node.Body(), true) {
+			return false
+		}
+		if sig.fields != nil {
+			name := simpleTypeName(param.Type())
+			if name == "" {
+				name = simpleTypeName(param.Type().TypeArguments()[0])
+			}
+			used[name] = true
+		}
+		for _, v := range b.vars {
+			if !v.used || v.pending {
+				return false
+			}
+		}
+	}
+	return len(used) == len(p.aliases)
+}

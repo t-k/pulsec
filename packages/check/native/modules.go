@@ -307,6 +307,10 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 	for _, f := range files {
 		if bundled.IsBundled(f.FileName()) {
 			switch f.FileName() {
+			case bundled.LibPath() + "/lib.es2015.core.d.ts":
+				globals.string2015 = true
+			case bundled.LibPath() + "/lib.es2022.array.d.ts":
+				globals.array2022 = true
 			case bundled.LibPath() + "/lib.es2015.iterable.d.ts":
 				globals.iterable = true
 			case bundled.LibPath() + "/lib.es2015.generator.d.ts":
@@ -529,7 +533,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				if len(f.Imports()) > 0 {
 					local = guardModule(p, f, augmented, names) || recordModule(p, f, augmented, names) || constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || identityModule(p, f, augmented, names) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
 				} else {
-					local = recordModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names) || contractModule(f, names, p.Options().GetEmitScriptTarget()) || errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
+					local = localFlowModule(f, names, p.Options().GetEmitScriptTarget()) || recordModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names) || contractModule(f, names, p.Options().GetEmitScriptTarget()) || errorClass(f, names, p.Options().Target) || literalSets(f.Text(), names.exclude) || names.symbol && symbolConstants(f) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
 				}
 			}
 			if local {
