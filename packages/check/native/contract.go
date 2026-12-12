@@ -8,6 +8,7 @@ import (
 )
 
 type contractScope struct {
+	globals      *globalValues
 	types        map[string]*ast.Node
 	owner        *ast.Node
 	param        string
@@ -73,7 +74,7 @@ func contractModule(f *ast.SourceFile, names standardNames, target core.ScriptTa
 			}
 		}
 		if ast.IsInterfaceDeclaration(d) {
-			if d.AsInterfaceDeclaration().HeritageClauses != nil || !s.members(d.Members()) {
+			if d.AsInterfaceDeclaration().HeritageClauses != nil || !s.members(d.Members(), 0) {
 				return false
 			}
 		} else if !s.valid(d.Type(), 0) {
@@ -86,10 +87,10 @@ func contractModule(f *ast.SourceFile, names standardNames, target core.ScriptTa
 	return true
 }
 
-func (s *contractScope) members(members []*ast.Node) bool {
+func (s *contractScope) members(members []*ast.Node, depth int) bool {
 	seen := map[string]bool{}
 	for _, m := range members {
-		if !ast.IsPropertySignatureDeclaration(m) && !ast.IsMethodSignatureDeclaration(m) || m.Modifiers() != nil || !ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] || !s.valid(m.Type(), 0) {
+		if !ast.IsPropertySignatureDeclaration(m) && !ast.IsMethodSignatureDeclaration(m) || m.Modifiers() != nil || !ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] || !s.valid(m.Type(), depth) {
 			return false
 		}
 		seen[m.Name().Text()] = true
@@ -104,7 +105,7 @@ func (s *contractScope) members(members []*ast.Node) bool {
 		}
 		params := map[string]bool{}
 		for _, p := range m.Parameters() {
-			if !plainParameter(p) || !validBinding(p.Name().Text()) || params[p.Name().Text()] || p.Initializer() != nil || !s.valid(p.Type(), 0) {
+			if !plainParameter(p) || !validBinding(p.Name().Text()) || params[p.Name().Text()] || p.Initializer() != nil || !s.valid(p.Type(), depth) {
 				return false
 			}
 			params[p.Name().Text()] = true
@@ -122,7 +123,40 @@ func (s *contractScope) valid(n *ast.Node, depth int) bool {
 		return true
 	case ast.KindArrayType:
 		return s.valid(n.AsArrayTypeNode().ElementType, depth+1)
-	case ast.KindTupleType, ast.KindUnionType:
+	case ast.KindUndefinedKeyword:
+		return true
+	case ast.KindLiteralType:
+		return ast.IsStringLiteral(n.AsLiteralTypeNode().Literal)
+	case ast.KindTypeOperator:
+		op := n.AsTypeOperatorNode()
+		return op.Operator == ast.KindReadonlyKeyword && (op.Type.Kind == ast.KindArrayType || op.Type.Kind == ast.KindTupleType) && s.valid(op.Type, depth+1)
+	case ast.KindTypeLiteral:
+		return s.globals != nil && s.members(n.Members(), depth+1)
+	case ast.KindFunctionType:
+		if s.globals == nil || n.TypeParameterList() != nil || len(n.Parameters()) != 1 {
+			return false
+		}
+		arg := n.Parameters()[0]
+		return plainParameter(arg) && validBinding(arg.Name().Text()) && arg.Initializer() == nil && s.valid(arg.Type(), depth+1) && s.valid(n.Type(), depth+1)
+	case ast.KindTupleType:
+		optional := false
+		for _, part := range n.AsTupleTypeNode().Elements.Nodes {
+			if part.Kind == ast.KindNamedTupleMember {
+				m := part.AsNamedTupleMember()
+				if m.DotDotDotToken != nil || optional && m.QuestionToken == nil {
+					return false
+				}
+				optional = m.QuestionToken != nil
+				part = m.Type
+			} else if optional {
+				return false
+			}
+			if !s.valid(part, depth+1) {
+				return false
+			}
+		}
+		return true
+	case ast.KindUnionType:
 		return !n.ForEachChild(func(item *ast.Node) bool { return !s.valid(item, depth+1) })
 	case ast.KindTypeReference:
 		id := n.AsTypeReferenceNode().TypeName
@@ -137,6 +171,12 @@ func (s *contractScope) valid(n *ast.Node, depth int) bool {
 		d := s.types[name]
 		args := n.TypeArguments()
 		if d == nil {
+			if s.globals != nil && n.TypeArgumentList() == nil && s.globals.unmodified(name) && ast.GetSourceFileOfNode(n).Locals[name] == nil {
+				sym := s.globals.dom[name]
+				if sym != nil && len(sym.Declarations) == 1 && ast.IsTypeAliasDeclaration(sym.Declarations[0]) && sym.Declarations[0].TypeParameterList() == nil {
+					return true
+				}
+			}
 			return name == "Record" && s.record && len(args) == 2 && args[0].Kind == ast.KindStringKeyword && s.valid(args[1], depth+1)
 		}
 		if !ast.IsTypeAliasDeclaration(d) || ast.IsTypeAliasDeclaration(s.owner) && d.Pos() >= s.owner.Pos() || len(args) != len(d.TypeParameters()) {

@@ -21,8 +21,12 @@ type localBlock struct {
 	depth   int
 }
 
+func localIdentifier(id *ast.Node) bool {
+	return ast.IsIdentifier(id) && id.Text() != "await" && (validBinding(id.Text()) || ast.IsContextualKeyword(scanner.StringToToken(id.Text())))
+}
+
 func (b localBlock) bind(id *ast.Node, v *localBinding) bool {
-	if !ast.IsIdentifier(id) || id.Text() == "await" || (!validBinding(id.Text()) && !ast.IsContextualKeyword(scanner.StringToToken(id.Text()))) || b.vars[id.Text()] != nil || b.program.functions[id.Text()].node != nil {
+	if !localIdentifier(id) || b.vars[id.Text()] != nil || b.program.functions[id.Text()].node != nil {
 		return false
 	}
 	if _, imported := b.program.links.used[id.Text()]; imported {

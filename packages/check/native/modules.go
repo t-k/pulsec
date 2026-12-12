@@ -465,9 +465,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	groups := map[*ast.SourceFile][]*ast.SourceFile{}
 	var names standardNames
 	if enabled || nodeExports {
-		if enabled {
-			names = standardBindings(files)
-		}
+		names = standardBindings(files)
 		for _, f := range files {
 			for _, m := range f.ModuleAugmentations {
 				if !ast.IsStringLiteral(m) {
@@ -528,6 +526,9 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			local := !augmented[f] && independent && checked.verify(p, f)
 			if !local && !augmented[f] && len(f.Imports()) > 0 {
 				local = exportGroup(p, f, augmented, nodeExports)
+			}
+			if !local && !augmented[f] && len(f.Imports()) == 0 {
+				local = dictionaryModule(p, f, names, nodeExports)
 			}
 			if enabled && !local && !augmented[f] {
 				if len(f.Imports()) > 0 {

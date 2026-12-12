@@ -1,0 +1,6 @@
+Mode	Tuple	Index
+esm	valid	key
+esm	inverted	key
+esm	valid	missing
+cjs	valid	key
+cjs	inverted	missing
