@@ -89,6 +89,7 @@ export class RuleTester {
 }
 export function createProject(options?: ProjectOptions): {
   lint(files: readonly string[]): Diagnostic[]
+  check(files?: readonly string[]): import('@pulsec/check').Diagnostic[]
   readonly stats: { hits: number; misses: number; programs: number; reusedFiles: number }
   watch(
     files: readonly string[],

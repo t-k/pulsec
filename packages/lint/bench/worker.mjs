@@ -47,7 +47,7 @@ if (engine === 'eslint') {
     },
   });
   const options = { assumeValid: engine === 'prevalidated', rules: [engine === 'custom' ? custom : rule], ...(typed && { tsconfig }) };
-  const project = engine === 'reuse' && createProject(options);
+  const project = engine === 'persisted' ? createProject({...options, cacheDir: resolve('.cache')}) : engine === 'reuse' && createProject(options);
   run = () => project ? project.lint(targets) : lintFiles(targets, options);
 }
 

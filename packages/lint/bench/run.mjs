@@ -88,6 +88,7 @@ function compare(corpus, mode, cwd, size) {
   if (values['eslint-dir']) engines.push('eslint');
   if (values.oxlint && (mode === 'syntax' || values['oxlint-typed'])) engines.push('oxlint');
   const profiles = {};
+  if(mode==='typed') engines.push('persisted');
   let baseline;
   for (const engine of engines) {
     const { positions, wall, cpu, peakKiB, version } = measure(engine, mode, cwd, rounds, size);
@@ -112,6 +113,7 @@ function compare(corpus, mode, cwd, size) {
   }
   for (const profile of Object.values(profiles)) {
     profile.coldMs = summarize(profile.cold);
+    if (profile===profiles.persisted) { profile.restartMs=profile.coldMs; delete profile.coldMs; }
     delete profile.cold;
   }
   console.log(JSON.stringify({ node: process.version, corpus, mode, files: size, rounds, diagnostics: baseline.length, profiles }));

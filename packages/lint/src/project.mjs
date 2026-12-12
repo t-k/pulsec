@@ -46,16 +46,24 @@ export function createProject(options = {}) {
   function lint(input) {
     const files = [...new Set(input.map((file) => resolve(file)))]
     if (!files.length) return []
-    const mode = [schema, options.assumeValid,options.cacheKey, rules.map(rule=>rule.name)]
-    if(typed)return session.run(files,mode,program=>lintFiles(files,{...options,rules,program}),cacheable)
-    const settings=digest(JSON.stringify([mode,process.cwd(),files]))
+    const mode = [schema, options.assumeValid, options.cacheKey, rules.map((rule) => rule.name)]
+    if (typed)
+      return session.run(
+        files,
+        mode,
+        (program) => lintFiles(files, { ...options, rules, program }),
+        cacheable,
+      )
+    const settings = digest(JSON.stringify([mode, process.cwd(), files]))
     const sources = new Map()
-    const signature = files.map(file=>{
-      const bytes=readFileSync(file)
-      sources.set(file,bytes)
-      return digest(bytes)
-    }).join('')
-    const readFile=file=>sources.get(file).toString('utf8')
+    const signature = files
+      .map((file) => {
+        const bytes = readFileSync(file)
+        sources.set(file, bytes)
+        return digest(bytes)
+      })
+      .join('')
+    const readFile = (file) => sources.get(file).toString('utf8')
     const key = digest(settings + signature)
     const path = cacheable && options.cacheDir && join(options.cacheDir, key + '.json')
     if (cacheable) {
@@ -97,10 +105,16 @@ export function createProject(options = {}) {
 
   return {
     lint,
-    check(files=[]){return checkSession(session,files,options)},
+    check(files = []) {
+      return checkSession(session, files, options)
+    },
     watch,
     get stats() {
-      return {...session.stats,hits:stats.hits+session.stats.hits,misses:stats.misses+session.stats.misses}
+      return {
+        ...session.stats,
+        hits: stats.hits + session.stats.hits,
+        misses: stats.misses + session.stats.misses,
+      }
     },
   }
 }

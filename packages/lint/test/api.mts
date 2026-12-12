@@ -26,3 +26,4 @@ lintText('1', {
     }),
   ],
 })
+createProject({ rules: [rule] }).check(['a.ts']).map(d => d.code)
