@@ -6,6 +6,8 @@ TypeScript diagnostics for Node.js with project reuse and optional persistent ca
 
 Build once with Go 1.26 or newer. The build downloads pinned Go modules and prints the executable path. Run the executable directly to avoid Node startup.
 
+The build stages the pinned compiler sources in a temporary directory and compiles two Pulsec adapters against its private APIs. The module cache stays unmodified by the adapters. Run `node build.mjs --test` from `packages/check/native` to test this build. Plain `go test .` tests the build without adapters. Both builds use separate cache keys.
+
 ```sh
 npm run build:native --workspace @pulsec/check
 packages/check/build/pulsec-native check -p tsconfig.json --json
@@ -13,7 +15,7 @@ packages/check/build/pulsec-native check -p . --cache-dir ../pulsec-cache
 packages/check/build/pulsec-native lint -p . --rule no-floating-promises
 ```
 
-The native command analyzes a single tsconfig with emit disabled. Its fallback uses the parser and compiler from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. It is maintained by Pulsec. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
+The native command analyzes a single tsconfig with emit disabled. It uses the parser, binder and compiler services from [TypeScript Go](https://github.com/microsoft/typescript-go/tree/89d5d5b2849a) under Apache-2.0. The local Go module path enables access to that revision's internal APIs. Pulsec maintains the adapters. Compiler behavior can differ from the installed TypeScript package. Use the JavaScript CLI for watch mode, explicit file lists and the JavaScript API output schema.
 
 ### Independent type inference
 
@@ -94,13 +96,21 @@ Use strict, noEmit, skipLibCheck, types set to an empty list, ESNext modules, bu
 
 The compiler retains project loading, binding, module resolution, global diagnostics and declaration diagnostics. Pulsec can handle eligible closed modules independently and verify direct local re-exports against bound symbols. This includes named exports, type re-exports, a leading namespace import re-exported by name, and star exports with disjoint names. Pulsec also recognizes string literal unions built from private literal sets and the open string pattern `string & {}`. Missing targets, ambiguous exports and affected module augmentations require compiler checking. The forwarding path also accepts selected ES2020 and ES2022 bundler build options. A compiler check of another file can still consult the exports of a skipped file.
 
-Set `PULSEC_NATIVE_STATS=1` to print JSON counters on stderr during analysis. `Independent` counts files handled without a compiler semantic pass by the closed-module paths. `Forwarded` counts verified re-export modules. `Semantic` counts files explicitly submitted to TypeScript Go for semantic diagnostics. `Reused` counts unchanged files whose prior results were retained after a project edit. `TypedLint` counts files for which the linter acquired a checker. Counts describe actual work, so a syntax error can prevent a semantic pass entirely. Cache hits return saved output without running analysis or printing these counters.
+Set `PULSEC_NATIVE_STATS=1` to print JSON counters on stderr during analysis. `Independent` counts files handled without a compiler semantic pass by the closed-module paths. `Forwarded` counts verified re-export modules. `Semantic` counts files explicitly submitted to TypeScript Go for semantic diagnostics. `Reused` counts unchanged files whose prior results were retained after a project edit. `TypedLint` counts files for which the linter acquired a checker. The native checker splits `Semantic` into two mutually exclusive counts. `Shared` counts files where Pulsec walks declarations and calls TypeScript Go for type operations and unsupported subtrees. `FullFallback` counts files submitted to the original whole-file diagnostic routine. Both routes depend on TypeScript Go. Set `PULSEC_NATIVE_FALLBACK=1` to trace whole-file delegation on stderr in the adapter build. Use `--reference` to run the original compiler diagnostics. Counts describe actual work, so a syntax error can prevent a semantic pass entirely. Cache hits return saved output without running analysis or printing these counters.
 
 ### Checking edits
 
 Pass the same `--cache-dir` and command arguments on successive native runs. Use a directory outside the source tree. After a change, Pulsec rebuilds the program and compares file contents, resolved dependencies and filesystem observations with the last clean check. It rechecks changed modules and their transitive importers. Changes to global declarations, affected augmentations, the file set or resolution can require a full check. Project references disable selective reuse. TypeScript Go still loads and binds the program, and a checked importer can request types from a reused file.
 
-To reproduce the edit benchmark, put the Linux arm64 native executable named `pulsec-native` alongside checkouts of [Hono](https://github.com/honojs/hono/tree/f6e5ce1473781ffa1fa245c78c4767a78988515c), [ts-pattern](https://github.com/gvergnaud/ts-pattern/tree/05e20b6698228090ed3d86039db75a81eca2a673) and [jose](https://github.com/panva/jose/tree/58bb92ae61193d83eb6cb7dc4a538b435d9eb822) in directories named `hono`, `ts-pattern` and `jose`. Provide `@types/node@24.13.6` and `undici-types@7.18.2` in Hono's node_modules. Optionally add the previous binary as `baseline`. Run `node /path/to/packages/check/bench/affected.mjs` from that directory. The script edits temporary copies, compares every diagnostic and exit status with a fresh reference run, and prints work counts and elapsed milliseconds. The shared edit removes an export. The fix restores previously checked content.
+To reproduce the edit benchmark, put the Linux arm64 native executable named `pulsec-native` alongside checkouts of [Hono](https://github.com/honojs/hono/tree/f6e5ce1473781ffa1fa245c78c4767a78988515c), [ts-pattern](https://github.com/gvergnaud/ts-pattern/tree/05e20b6698228090ed3d86039db75a81eca2a673) and [jose](https://github.com/panva/jose/tree/58bb92ae61193d83eb6cb7dc4a538b435d9eb822) in directories named `hono`, `ts-pattern` and `jose`. Provide `@types/node@24.13.6` and `undici-types@7.18.2` in Hono's node_modules. Optionally add the previous binary as `baseline`. Run `node /path/to/packages/check/bench/affected.mjs` from that directory. The first check asserts zero reuse, reconciles the file counts against the reference and limits whole-file delegation to nine files per project. The script edits temporary copies, compares every diagnostic and exit status with a fresh reference run, and prints work counts and elapsed milliseconds. The pinned projects currently have the following cold check counts. The benchmark also rejects increases in the aggregate `Semantic` column. The aggregate remains above the single-digit goal in all three projects.
+
+| Project | Independent | Forwarded | Shared | FullFallback | Semantic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hono | 6 | 13 | 132 | 6 | 138 |
+| ts-pattern | 1 | 2 | 17 | 0 | 17 |
+| jose | 8 | 0 | 94 | 3 | 97 |
+
+The shared edit removes an export. The fix restores previously checked content.
 
 Use `--reference` to disable the optimizations and `PULSEC_NATIVE_TRACE=1` to see the route on stderr. The infer route includes both the independent parser and the scalar path.
 

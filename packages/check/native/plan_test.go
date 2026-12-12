@@ -73,6 +73,8 @@ func TestColdDeclarationErrors(t *testing.T) {
 		{"deferred", "export const f=():number=>'bad';", 2322},
 		{"constraint", "export type B<T extends string>=T; export type X=B<false>;", 2344},
 		{"index", "export interface X { [k:string]: number; bad: string }", 2411},
+		{"incompatible", "interface A {x:number} export interface B extends A {x:string}", 2430},
+		{"async-using", "/// <reference lib='esnext.disposable' />\nexport async function f(){await using x=1;return x;}", 2851},
 		{"base", "export interface X extends Missing { bad:string }", 2304},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

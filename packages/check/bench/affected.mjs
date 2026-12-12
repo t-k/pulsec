@@ -11,6 +11,8 @@ const projects = [
   ['ts-pattern', 'tsconfig.json', 'errors.ts', '<unserializable>', '<unknown>'],
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
+// Include partial compiler use in the regression budget for the pinned fixtures.
+const semanticBudget = { hono: 138, 'ts-pattern': 17, jose: 97 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -63,6 +65,7 @@ try {
             assert.equal(Reused, 0)
             assert.equal(Independent + Forwarded + Semantic, ref.stats.Semantic)
             assert.equal(Shared + FullFallback, Semantic)
+            assert.ok(Semantic <= semanticBudget[project], JSON.stringify(result.stats))
             assert.ok(Number.isInteger(FullFallback) && FullFallback >= 0 && FullFallback <= 9, JSON.stringify(result.stats))
           }
           console.log(project, mode, step, binary, result.reports.length, JSON.stringify(result.stats), result.ms)
