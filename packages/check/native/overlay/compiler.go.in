@@ -17,6 +17,9 @@ func (p *Program) PulsecDiagnostics(ctx context.Context, files []*ast.SourceFile
 	verbose := os.Getenv("PULSEC_NATIVE_FALLBACK") == "1"
 	var shared atomic.Int64
 	groups := p.collectCheckerDiagnosticsFromFiles(ctx, files, func(ctx context.Context, c *checker.Checker, f *ast.SourceFile) []*ast.Diagnostic {
+		if p.SkipTypeChecking(f, false) {
+			return nil
+		}
 		if ds, ok := c.PulsecCheck(ctx, f); ok {
 			shared.Add(1)
 			return append(slices.Clip(f.BindDiagnostics()), ds...)

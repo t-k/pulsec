@@ -39,11 +39,11 @@ func TestColdMatrix(t *testing.T) {
 				file = "app.d.ts"
 			}
 			writeAffected(t, file, src)
-			writeAffected(t, "tsconfig.json", `{"compilerOptions":{"strict":true,"noUnusedParameters":true,"types":[],"module":"esnext","target":"es2022"}}`)
+			writeAffected(t, "tsconfig.json", `{"compilerOptions":{"strict":true,"skipDefaultLibCheck":true,"noUnusedParameters":true,"types":[],"module":"esnext","target":"es2022"}}`)
 			var stats, ref moduleStats
 			got, code := runStats([]string{"check", "--json"}, &stats)
 			want, rc := runStats([]string{"check", "--json", "--reference"}, &ref)
-			if code != rc || string(got) != string(want) {
+			if (rc == 1) != (bad != directive) || code != rc || string(got) != string(want) {
 				t.Fatalf("got %s want %s", got, want)
 			}
 			if stats.FullFallback+stats.Shared != stats.Semantic || ref.Shared != 0 || ref.FullFallback != ref.Semantic {
@@ -55,6 +55,41 @@ func TestColdMatrix(t *testing.T) {
 			if directive && stats.FullFallback != 1 {
 				t.Fatal(stats)
 			}
+		})
+	}
+}
+
+func TestColdDeclarationErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		code      int32
+	}{
+		{"class", "export class Base { get():string{return 1} }", 2322},
+		{"namespace", "declare namespace Public { interface Data {value:Missing} }", 2304},
+		{"merged", "export interface A { x:string } export interface A { x:number }", 2717},
+		{"import", "import {missing} from './dep'; export const x=missing;", 2305},
+		{"export", "export {missing} from './dep';", 2305},
+		{"using", "/// <reference lib='esnext.disposable' />\nexport function f(){using x=1;return x;}", 2850},
+		{"deferred", "export const f=():number=>'bad';", 2322},
+		{"constraint", "export type B<T extends string>=T; export type X=B<false>;", 2344},
+		{"index", "export interface X { [k:string]: number; bad: string }", 2411},
+		{"base", "export interface X extends Missing { bad:string }", 2304},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"app.ts": tc.src}
+			if strings.Contains(tc.src, "./dep") {
+				files["dep.ts"] = "export const found=1;"
+			}
+			stats, ds := moduleFixture(t, "check", "yes", files)
+			if coldBatch != nil && stats.Shared != 1 {
+				t.Error(stats)
+			}
+			for _, d := range ds {
+				if d.Code == tc.code {
+					return
+				}
+			}
+			t.Fatal(ds)
 		})
 	}
 }
