@@ -1,0 +1,5 @@
+Lib	Scope	Input
+es5	closed	good
+es2022	closed	good
+es2022	closed	wrong
+es5	global	wrong

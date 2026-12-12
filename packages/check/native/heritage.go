@@ -13,13 +13,25 @@ func (s ambientSignature) heritage(child *ast.Node) bool {
 		return true
 	}
 	members := map[string]*ast.Node{}
+	overloads := map[string][]*ast.Node{}
 	for _, m := range child.Members() {
+		if m.Kind == ast.KindCallSignature || m.Kind == ast.KindConstructSignature {
+			if members[m.Kind.String()] != nil {
+				return false
+			}
+			members[m.Kind.String()] = m
+			continue
+		}
 		if !ast.IsMethodSignatureDeclaration(m) && !ast.IsPropertySignatureDeclaration(m) {
 			return false
 		}
 		key := scanner.GetTextOfNode(m.Name())
 		if members[key] != nil {
-			return false
+			if !ast.IsMethodSignatureDeclaration(m) || !ast.IsMethodSignatureDeclaration(members[key]) {
+				return false
+			}
+			overloads[key] = append(overloads[key], m)
+			continue
 		}
 		members[key] = m
 	}
@@ -58,14 +70,28 @@ func (s ambientSignature) heritage(child *ast.Node) bool {
 						return false
 					}
 					for _, m := range members {
-						if !ast.IsIdentifier(m.Name()) {
+						if !numericProperty(m, parent, base, bases[0]) {
 							return false
 						}
 					}
-				case ast.KindPropertySignature, ast.KindMethodSignature:
-					override := members[scanner.GetTextOfNode(parent.Name())]
-					if override != nil && !compatibleMember(child, base, override, parent, identity) {
+				case ast.KindCallSignature, ast.KindConstructSignature:
+					if m := members[parent.Kind.String()]; m != nil && !s.coversCall(child, parent) {
 						return false
+					}
+				case ast.KindPropertySignature, ast.KindMethodSignature:
+					key := scanner.GetTextOfNode(parent.Name())
+					m := members[key]
+					if m == nil || compatibleMember(child, base, m, parent, identity) || s.covariant(m, parent) {
+						continue
+					}
+					if !broadMethod(m, parent) {
+						found := false
+						for _, other := range overloads[key] {
+							found = found || broadMethod(other, parent)
+						}
+						if !found {
+							return false
+						}
 					}
 				}
 			}

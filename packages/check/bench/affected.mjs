@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 118, 'ts-pattern': 7, jose: 48 }
+const semanticBudget = { hono: 118, 'ts-pattern': 7, jose: 47 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -121,7 +121,7 @@ try {
           assert.equal(result.status, ref.status, relative)
           assert.deepEqual(result.reports, ref.reports, relative)
           assert.equal(result.stats.Reused, 0)
-          if (project === 'jose') assert.equal(result.stats.Ambient, replacement.includes('declare global') ? 0 : 48)
+          if (project === 'jose') assert.equal(result.stats.Ambient, replacement.includes('declare global') ? 0 : 49)
           console.log(project, 'diagnostics', relative, result.reports.length)
           writeFileSync(target, text)
         }

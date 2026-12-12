@@ -17,11 +17,18 @@ func (s ambientSignature) conditional(n *ast.Node) bool {
 	if !s.valid(c.CheckType) || !s.valid(c.FalseType) {
 		return false
 	}
+	if (c.CheckType.Kind == ast.KindUnknownKeyword || c.CheckType.Kind == ast.KindTypeLiteral && len(c.CheckType.Members()) == 0) && ast.IsTypeReferenceNode(c.ExtendsType) {
+		return s.valid(c.ExtendsType) && s.valid(c.TrueType)
+	}
 	check := simpleTypeName(c.CheckType)
 	if _, ok := s.params[check]; !ok {
 		return false
 	}
 	b := c.ExtendsType
+	if b.Kind == ast.KindFunctionType || b.Kind == ast.KindConstructorType || b.Kind == ast.KindParenthesizedType || b.Kind == ast.KindIntersectionType {
+		s.params = maps.Clone(s.params)
+		return s.callablePattern(b, map[string]bool{}) && s.valid(c.TrueType)
+	}
 	if ast.IsTypeReferenceNode(b) && len(b.TypeArguments()) == 1 && b.TypeArguments()[0].Kind == ast.KindInferType {
 		ref := b.AsTypeReferenceNode().TypeName
 		if !ast.IsIdentifier(ref) {

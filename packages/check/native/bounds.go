@@ -15,6 +15,9 @@ func intrinsicAlias(n *ast.Node) bool {
 
 func (s ambientSignature) predicate(fn *ast.Node) bool {
 	pred := fn.Type().AsTypePredicateNode()
+	if pred.AssertsModifier == nil && pred.ParameterName.Kind == ast.KindThisType {
+		return s.arrayPredicate(fn)
+	}
 	if pred.AssertsModifier != nil || !ast.IsIdentifier(pred.ParameterName) || !s.valid(pred.Type) {
 		return false
 	}
