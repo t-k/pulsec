@@ -74,7 +74,7 @@ func factoryGuard(l classLinks, names standardNames) bool {
 			if d == nil || d.Type() != nil || d.Initializer() == nil || !s.bindings.bind(d.Name(), true) {
 				return false
 			}
-			if !s.scalar(d.Initializer()) && !s.iteration(d) {
+			if !s.scalar(d.Initializer()) && !s.iteration(d) && !s.iterable(d.Initializer()) {
 				return false
 			}
 		default:
