@@ -1,0 +1,8 @@
+Syntax	Type	Rule
+ts	promise	visitor
+tsx	number	pattern
+tsx	boolean	visitor
+ts	promise	pattern
+tsx	promise	visitor
+ts	boolean	pattern
+ts	number	visitor

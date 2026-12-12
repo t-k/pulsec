@@ -1,0 +1,20 @@
+{
+  "name": "@pulsec/lint",
+  "version": "0.1.0",
+  "description": "Type-aware TypeScript lint rules with shared traversal and batch matching",
+  "license": "Apache-2.0",
+  "repository": {"type":"git","url":"git+https://github.com/t-k/pulsec.git","directory":"packages/lint"},
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {"types":"./index.d.ts","default":"./src/index.mjs"},
+    "./eslint": {"types":"./eslint.d.ts","default":"./src/eslint.mjs"},
+    "./lsp": "./bin/pulsec-lsp.mjs"
+  },
+  "bin": {"pulsec-lint":"./bin/pulsec-lint.mjs","pulsec-lsp":"./bin/pulsec-lsp.mjs"},
+  "files": ["bin/", "src/", "native/", "*.d.ts", "ESLINT.md"],
+  "engines": {"node":"^22.18.0 || >=24.11.0"},
+  "scripts": {"test":"node --test test/*.test.mjs","build:native":"node native/build.mjs"},
+  "peerDependencies": {"typescript":">=5.9.3 <7","eslint":"^9 || ^10"},
+  "peerDependenciesMeta": {"eslint":{"optional":true}}
+}
