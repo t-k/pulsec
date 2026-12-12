@@ -1,0 +1,16 @@
+Feature	Scope	Result
+wrap	local	valid
+project	imported	valid
+conditional	renamed	valid
+pair	renamed	invalid
+arrow	local	invalid
+project	local	invalid
+arrow	imported	invalid
+pair	local	valid
+pair	imported	valid
+conditional	imported	invalid
+arrow	renamed	valid
+conditional	local	invalid
+wrap	imported	invalid
+project	renamed	invalid
+wrap	renamed	valid

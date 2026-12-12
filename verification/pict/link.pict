@@ -1,0 +1,3 @@
+Feature: wrap, project, conditional, pair, arrow
+Scope: local, imported, renamed
+Result: valid, invalid
