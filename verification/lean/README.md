@@ -25,3 +25,5 @@ The proof concerns mask semantics. It does not establish parser correctness, str
 ## Lint root filtering
 
 Run `lean +leanprover/lean4:v4.36.0 verification/lean/LintRoots.lean`. The model represents each parsed root as the sequence of statements visited by the two native lint rules. It proves that the absence of candidate nodes implies empty diagnostics for every assignment of the floating-promise predicate. Parsing, visitor completeness, filesystem observation and the implementation of the predicate are outside this theorem.
+
+The symbolic result theorem in `Shape.lean` models one fact at a time. A recursive edge or a branch returning `never` contributes no exit. A fact is guaranteed exactly when there is a returning branch and all returning branches satisfy it. The companion `SymbolicFacts` model checks the result for all visitation orders and keeps unfinished results unavailable for reuse. Neither model determines whether a particular TypeScript expression returns.

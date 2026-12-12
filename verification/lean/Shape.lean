@@ -148,3 +148,28 @@ theorem mapped_domain {Key Value Result : Type} (lookup : Key → Option Value)
   cases lookup key <;> rfl
 
 end Shape
+
+namespace Symbolic
+
+/-- A missing exit contributes no constraints. Results require a concrete exit. -/
+def guarantees (xs : List (Option Bool)) : Bool :=
+  (xs.any Option.isSome) && xs.all (fun x => x.getD true)
+
+theorem guaranteed_on_every_exit (xs : List (Option Bool)) :
+    guarantees xs = true ↔
+      (∃ b, some b ∈ xs) ∧ (∀ b, some b ∈ xs → b = true) := by
+  unfold guarantees
+  rw [Bool.and_eq_true, List.any_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨⟨x, hx, present⟩, hall⟩
+    cases x with
+    | none => contradiction
+    | some b => exact ⟨⟨b, hx⟩, fun y hy => hall (some y) hy⟩
+  · rintro ⟨⟨b, hb⟩, hall⟩
+    refine ⟨⟨some b, hb, rfl⟩, ?_⟩
+    intro x h
+    cases x with
+    | none => rfl
+    | some y => exact hall y h
+
+end Symbolic
