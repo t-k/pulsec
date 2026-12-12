@@ -61,3 +61,68 @@ test('cold CLI compile checks output and reports wall time', () => {
   assert.ok(coldCompile('source.ts', src, 'export const id = 3;', 1).median > 0);
   assert.throws(() => coldCompile('source.ts', src, 'wrong', 1), /mismatch/);
 });
+
+test('the benchmark cost model may reorder work without changing byte ranges or results', async () => {
+  const { compileBatch, disposeCompilePool } = await import('../src/compiler-batch.cjs');
+  const { compile } = await import('../src/compiler.mjs');
+  const entries = ['ts', 'tsx', 'js'].map((ext, i) => ({
+    source: Buffer.from(`export const label = "テスト${i}";` + ' '.repeat(23000)),
+    file: `id.${ext}`,
+  }));
+  let calls = 0;
+  try {
+    const actual = await compileBatch(entries, { concurrency: 2 }, compile, item => {
+      calls++;
+      return item.index + 1;
+    });
+    assert.equal(calls, entries.length);
+    assert.deepEqual(actual, entries.map(e => compile(e.source, { file: e.file })));
+  } finally {
+    await disposeCompilePool();
+  }
+});
+
+test('scheduling validates opt-in before selecting the inline path', async () => {
+  const { compileBatch } = await import('../src/compiler.mjs');
+  for (const scheduling of [false, 'auto', null]) {
+    await assert.rejects(compileBatch([], { scheduling }), /scheduling/);
+  }
+});
+
+// Pairwise rows from history.pict, plus mixed history during pool disposal.
+for (const [mode, concurrency, input, sourceMap] of [
+  ['default', 2, 'text', false], ['history', 2, 'bytes', true], ['bytes', 1, 'bytes', false],
+  ['bytes', 1, 'text', true], ['history', 1, 'text', false], ['default', 1, 'bytes', true],
+  ['bytes', 2, 'bytes', true], ['history', 2, 'text', false],
+]) {
+  test(`schedule ${mode} workers=${concurrency} input=${input} maps=${sourceMap}`, async t => {
+    const { Worker } = await import('node:worker_threads');
+    const { compile, compileBatch, disposeCompilePool } = await import('../src/compiler.mjs');
+    const options = { concurrency, sourceMap };
+    if (mode !== 'default') options.scheduling = mode;
+    const sent = t.mock.method(Worker.prototype, 'postMessage');
+    const entries = ['ts', 'tsx', 'js'].map((ext, i) => {
+      const text = `export const value = ${i};` + ' '.repeat(23000);
+      return { file: 'sample.' + ext, source: input === 'text' ? text : Buffer.from(text) };
+    });
+    const reference = () => entries.map(e => compile(e.source, { file: e.file, sourceMap }));
+    try {
+      assert.deepEqual(await compileBatch(entries, options), reference());
+      assert.deepEqual(await compileBatch(entries, options), reference());
+      entries.push({ file: 'extra.ts', source: 'export const x: number = 4;' });
+      const closing = compileBatch(entries, options);
+      const drained = disposeCompilePool();
+      assert.deepEqual(await closing, reference());
+      await drained;
+      assert.deepEqual(await compileBatch(entries, options), reference());
+      const jobs = sent.mock.calls.map(c => c.arguments[0]).filter(m => m?.items);
+      assert.equal(jobs.length, concurrency === 1 ? 0 : 8);
+      for (const job of jobs) {
+        assert.equal(Boolean(job.profile), mode === 'history');
+        assert.equal(job.sharedOptions?.scheduling, undefined);
+      }
+    } finally {
+      await disposeCompilePool();
+    }
+  });
+}
