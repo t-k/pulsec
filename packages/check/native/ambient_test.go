@@ -76,3 +76,36 @@ func TestAmbientTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestAmbientPropertyKeys(t *testing.T) {
+	const prelude = `interface Registry {key: Item} interface Item {p:number}
+ type Known=Registry[keyof Registry];interface Container<T extends Known>{v:T}
+ interface Keys {readonly tag:unique symbol; readonly invalid:symbol}
+ declare var keys:Keys;`
+	for _, tc := range []struct {
+		src string
+		ok  bool
+	}{
+		{"interface MapEntry {readonly [keys.tag]:string}", true},
+		{"interface MapEntry {[keys.tag]():string}", true},
+		{"interface MapEntry {readonly [keys.invalid]:string}", false},
+		{"interface MapEntry {[keys.missing]():string}", false},
+		{"interface MapEntry {readonly [other.tag]:string}", false},
+		{"interface MapEntry {readonly tag:unique symbol}", true},
+		{"interface MapEntry {tag:unique symbol}", false},
+		{"interface MapEntry {value:Container<Item>}", true},
+		{"interface MapEntry {value:Container<Keys>}", false},
+	} {
+		t.Run(tc.src, func(t *testing.T) {
+			f := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.d.ts", Path: "/test.d.ts"}, prelude+tc.src, core.ScriptKindTS)
+			if len(f.Diagnostics()) != 0 {
+				t.Fatal(f.Diagnostics())
+			}
+			idx := ambientIndex{}
+			idx.add("", f.Statements.Nodes)
+			if idx.declaration("", f.Statements.Nodes[len(f.Statements.Nodes)-1]) != tc.ok {
+				t.Fatal(tc.src)
+			}
+		})
+	}
+}

@@ -48,6 +48,13 @@ func (idx ambientIndex) add(prefix string, nodes []*ast.Node) {
 		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
 			key := prefix + n.Name().Text()
 			idx[key] = append(idx[key], n)
+		case ast.KindVariableStatement:
+			for _, v := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+				if ast.IsIdentifier(v.Name()) {
+					key := "@" + prefix + v.Name().Text()
+					idx[key] = append(idx[key], v)
+				}
+			}
 		case ast.KindModuleDeclaration:
 			if ast.IsIdentifier(n.Name()) && n.Body() != nil && ast.IsModuleBlock(n.Body()) {
 				idx.add(prefix+n.Name().Text()+".", n.Body().AsModuleBlock().Statements.Nodes)
@@ -216,7 +223,11 @@ func (s ambientSignature) satisfies(arg, bound *ast.Node) bool {
 		return arg.Kind == bound.Kind
 	case ast.KindTypeReference:
 		key := simpleTypeName(bound)
-		return key != "" && simpleTypeName(arg) == key
+		value := simpleTypeName(arg)
+		if key == "" || value == "" {
+			return false
+		}
+		return value == key || s.index.containsValue(key, value)
 	}
 	return false
 }
@@ -251,12 +262,15 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 	case ast.KindArrayType:
 		return s.valid(n.AsArrayTypeNode().ElementType)
 	case ast.KindParenthesizedType, ast.KindOptionalType, ast.KindRestType, ast.KindPropertySignature:
-		if n.Kind == ast.KindPropertySignature && ast.IsComputedPropertyName(n.Name()) {
+		if n.Kind == ast.KindPropertySignature && !s.index.propertyKey(n.Name()) {
 			return false
 		}
 		return s.valid(n.Type())
 	case ast.KindTypeOperator:
 		op := n.AsTypeOperatorNode()
+		if op.Operator == ast.KindUniqueKeyword {
+			return readonlySymbol(n.Parent)
+		}
 		return (op.Operator == ast.KindReadonlyKeyword || op.Operator == ast.KindKeyOfKeyword) && s.valid(op.Type)
 	case ast.KindMappedType:
 		mapped := n.AsMappedTypeNode()
@@ -279,7 +293,7 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 		op := bound.AsTypeOperatorNode()
 		return op.Operator == ast.KindKeyOfKeyword && simpleTypeName(op.Type) == key
 	case ast.KindFunctionDeclaration, ast.KindCallSignature, ast.KindConstructSignature, ast.KindMethodSignature, ast.KindFunctionType, ast.KindIndexSignature:
-		if n.Kind == ast.KindMethodSignature && ast.IsComputedPropertyName(n.Name()) {
+		if n.Kind == ast.KindMethodSignature && !s.index.propertyKey(n.Name()) {
 			return false
 		}
 		if !s.bind(n.TypeParameters()) {
@@ -291,6 +305,68 @@ func (s ambientSignature) valid(n *ast.Node) bool {
 			}
 		}
 		return s.valid(n.Type())
+	}
+	return false
+}
+
+// For a registry alias R[keyof R], each named property contributes its
+// declared type to the union, including members from merged declarations.
+func (idx ambientIndex) containsValue(alias, value string) bool {
+	decls := idx[alias]
+	if len(decls) != 1 || !ast.IsTypeAliasDeclaration(decls[0]) || decls[0].Type().Kind != ast.KindIndexedAccessType {
+		return false
+	}
+	a := decls[0].Type().AsIndexedAccessTypeNode()
+	name := simpleTypeName(a.ObjectType)
+	if name == "" || a.IndexType.Kind != ast.KindTypeOperator {
+		return false
+	}
+	op := a.IndexType.AsTypeOperatorNode()
+	if op.Operator != ast.KindKeyOfKeyword || simpleTypeName(op.Type) != name {
+		return false
+	}
+	for _, decl := range idx[name] {
+		if !ast.IsInterfaceDeclaration(decl) || len(decl.TypeParameters()) != 0 {
+			continue
+		}
+		for _, field := range decl.Members() {
+			if ast.IsPropertySignatureDeclaration(field) && ast.IsIdentifier(field.Name()) && simpleTypeName(field.Type()) == value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func readonlySymbol(n *ast.Node) bool {
+	if !ast.IsPropertySignatureDeclaration(n) || !ast.HasSyntacticModifier(n, ast.ModifierFlagsReadonly) || n.Type() == nil || n.Type().Kind != ast.KindTypeOperator {
+		return false
+	}
+	op := n.Type().AsTypeOperatorNode()
+	return op.Operator == ast.KindUniqueKeyword && op.Type.Kind == ast.KindSymbolKeyword
+}
+
+func (idx ambientIndex) propertyKey(name *ast.Node) bool {
+	if !ast.IsComputedPropertyName(name) {
+		return true
+	}
+	expr := name.AsComputedPropertyName().Expression
+	if !ast.IsPropertyAccessExpression(expr) || !ast.IsIdentifier(expr.Expression()) {
+		return false
+	}
+	vars := idx["@"+expr.Expression().Text()]
+	if len(vars) != 1 {
+		return false
+	}
+	for _, decl := range idx[simpleTypeName(vars[0].Type())] {
+		if !ast.IsInterfaceDeclaration(decl) {
+			continue
+		}
+		for _, field := range decl.Members() {
+			if readonlySymbol(field) && ast.IsIdentifier(field.Name()) && field.Name().Text() == expr.Name().Text() {
+				return true
+			}
+		}
 	}
 	return false
 }
