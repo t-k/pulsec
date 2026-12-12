@@ -1,0 +1,242 @@
+package main
+
+// Type variables have declaration-local pointer identity. A template stores
+// resolved types, so importing it cannot capture names in the caller's scope.
+type shapeTemplate struct {
+	vars        []*shapeType
+	result      *shapeType
+	conditional [8]*shapeType
+}
+
+type shapeSignature struct {
+	shapeTemplate
+	inputs []*shapeType
+}
+
+type substitutions map[*shapeType]*shapeType
+
+func (s *shapeScope) parameters(node *shapeNode) ([]*shapeType, bool) {
+	s.params = map[string]*shapeType{}
+	if node == nil {
+		return nil, true
+	}
+	nodes := []*shapeNode{node}
+	if node.tag == "params" {
+		nodes = node.kids
+	}
+	var vars []*shapeType
+	for _, n := range nodes {
+		if s.params[n.text] != nil {
+			return nil, false
+		}
+		v := &shapeType{variable: true}
+		if len(n.kids) > 0 {
+			v.bound = primitiveMask(n.kids[0])
+			if v.bound == 0 {
+				return nil, false
+			}
+		}
+		s.params[n.text] = v
+		vars = append(vars, v)
+	}
+	return vars, true
+}
+
+func primitiveMask(n *shapeNode) uint8 {
+	if n.tag == "name" {
+		if t := primitiveType(n.text); t != nil {
+			return t.mask
+		}
+	}
+	if n.tag == "union" {
+		a, b := primitiveMask(n.kids[0]), primitiveMask(n.kids[1])
+		if a != 0 && b != 0 {
+			return a | b
+		}
+	}
+	return 0
+}
+
+// Evaluate both branches to reject unknown names even in unreachable arms.
+// The outer distribution follows Shape.distributive_conditional in Lean.
+func conditionalAtom(n *shapeNode, param string, atom uint8) (uint8, bool) {
+	k := n.kids
+	switch n.tag {
+	case "name":
+		if n.text == param {
+			return atom, true
+		}
+		if n.text == "never" {
+			return 0, true
+		}
+		if t := primitiveType(n.text); t != nil {
+			return t.mask, true
+		}
+	case "union":
+		a, x := conditionalAtom(k[0], param, atom)
+		b, y := conditionalAtom(k[1], param, atom)
+		return a | b, x && y
+	case "conditional":
+		test := primitiveMask(k[1])
+		if k[0].tag != "name" || k[0].text != param || test == 0 {
+			return 0, false
+		}
+		a, x := conditionalAtom(k[2], param, atom)
+		b, y := conditionalAtom(k[3], param, atom)
+		if atom&test != 0 {
+			return a, x && y
+		}
+		return b, x && y
+	}
+	return 0, false
+}
+
+func (s *shapeScope) template(param, body *shapeNode) (shapeTemplate, bool) {
+	vars, ok := s.parameters(param)
+	defer func() { s.params = nil }()
+	t := shapeTemplate{vars: vars}
+	if !ok {
+		return t, false
+	}
+	if body.tag != "conditional" {
+		t.result = s.resolve(body)
+		return t, t.result != nil
+	}
+	if len(vars) != 1 {
+		return t, false
+	}
+	var out [8]uint8
+	for bit := uint8(1); bit <= 4; bit <<= 1 {
+		result, valid := conditionalAtom(body, param.text, bit)
+		if !valid {
+			return t, false
+		}
+		for src := 1; src <= 7; src++ {
+			if uint8(src)&bit != 0 {
+				out[src] |= result
+			}
+		}
+	}
+	for i, m := range out {
+		t.conditional[i] = shapeMasks[m]
+	}
+	return t, true
+}
+
+func (s *shapeScope) instantiate(t shapeTemplate, bindings substitutions) *shapeType {
+	for _, v := range t.vars {
+		arg := bindings[v]
+		if arg == nil || v.bound != 0 && (arg.mask == 0 || arg.mask&^v.bound != 0) {
+			return nil
+		}
+	}
+	if t.result == nil {
+		if len(t.vars) != 1 {
+			return nil
+		}
+		return t.conditional[bindings[t.vars[0]].mask]
+	}
+	if len(t.vars) == 0 {
+		return t.result
+	}
+	return s.substitute(t.result, bindings)
+}
+
+func (s *shapeScope) substitute(t *shapeType, bindings substitutions) *shapeType {
+	s.budget--
+	if s.budget < 0 {
+		return nil
+	}
+	if t.variable {
+		return bindings[t]
+	}
+	if t.mask != 0 {
+		return t
+	}
+	if t.elem != nil {
+		e := s.substitute(t.elem, bindings)
+		if e == nil {
+			return nil
+		}
+		return &shapeType{elem: e}
+	}
+	if len(t.fields) > s.budget {
+		return nil
+	}
+	fields := make(map[string]*shapeType, len(t.fields))
+	for name, x := range t.fields {
+		v := s.substitute(x, bindings)
+		if v == nil {
+			return nil
+		}
+		fields[name] = v
+	}
+	return &shapeType{fields: fields}
+}
+
+// Repeated occurrences must agree. Leave competing inference candidates,
+// excess properties and contextual typing to the reference checker.
+func (s *shapeScope) match(pattern, arg *shapeType, b substitutions) bool {
+	s.budget--
+	if s.budget < 0 || arg == nil {
+		return false
+	}
+	if pattern.variable {
+		if prev := b[pattern]; prev != nil {
+			return s.fits(prev, arg) && s.fits(arg, prev)
+		}
+		b[pattern] = arg
+		return true
+	}
+	if pattern.mask != 0 {
+		return s.fits(arg, pattern)
+	}
+	if pattern.elem != nil {
+		return s.match(pattern.elem, arg.elem, b)
+	}
+	if len(pattern.fields) != len(arg.fields) {
+		return false
+	}
+	for key, v := range pattern.fields {
+		if !s.match(v, arg.fields[key], b) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *shapeScope) function(n *shapeNode) bool {
+	param, arg, result, body := n.kids[0], n.kids[1], n.kids[2], n.kids[3]
+	vars, ok := s.parameters(param)
+	defer func() { s.params = nil; s.locals = nil }()
+	if !ok {
+		return false
+	}
+	args := []*shapeNode{arg}
+	if arg.tag == "args" {
+		args = arg.kids
+	}
+	fn := shapeSignature{shapeTemplate: shapeTemplate{vars: vars}}
+	s.locals = map[string]*shapeType{}
+	for _, a := range args {
+		input := s.resolve(a.kids[0])
+		if input == nil || s.locals[a.text] != nil {
+			return false
+		}
+		s.locals[a.text] = input
+		fn.inputs = append(fn.inputs, input)
+	}
+	fn.result = s.resolve(body)
+	if fn.result == nil {
+		return false
+	}
+	if result != nil {
+		declared := s.resolve(result)
+		if !s.fits(fn.result, declared) {
+			return false
+		}
+		fn.result = declared
+	}
+	s.funcs[n.text] = fn
+	return true
+}

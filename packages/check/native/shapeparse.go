@@ -6,6 +6,7 @@ import "strings"
 type shapeNode struct {
 	tag, text string
 	kids      []*shapeNode
+	exported  bool
 }
 
 type shapeParser struct {
@@ -36,8 +37,11 @@ func parseShapes(text string) (nodes []*shapeNode, ok bool) {
 	}
 	module := false
 	for p.tok != "" {
-		module = module || p.tok == "export"
-		nodes = append(nodes, p.declaration())
+		exported := p.tok == "export"
+		module = module || exported
+		n := p.declaration()
+		n.exported = exported
+		nodes = append(nodes, n)
 	}
 	if !module {
 		return nil, false
@@ -142,15 +146,30 @@ func (p *shapeParser) ident() string {
 	return s
 }
 
-func shapeTree(tag, text string, kids ...*shapeNode) *shapeNode { return &shapeNode{tag, text, kids} }
+func shapeTree(tag, text string, kids ...*shapeNode) *shapeNode {
+	return &shapeNode{tag: tag, text: text, kids: kids}
+}
 
 func (p *shapeParser) param() *shapeNode {
 	if !p.take("<") {
 		return nil
 	}
-	node := shapeTree("param", p.ident())
+	var params []*shapeNode
+	for {
+		param := shapeTree("param", p.ident())
+		if p.take("extends") {
+			param.kids = append(param.kids, p.typ(1))
+		}
+		params = append(params, param)
+		if !p.take(",") {
+			break
+		}
+	}
 	p.need(">")
-	return node
+	if len(params) == 1 {
+		return params[0]
+	}
+	return shapeTree("params", "", params...)
 }
 func (p *shapeParser) annotation() *shapeNode {
 	if p.take(":") {
@@ -179,31 +198,60 @@ func (p *shapeParser) declaration() *shapeNode {
 		name := p.ident()
 		typ := p.annotation()
 		p.need("=")
+		if typ == nil && (p.tok == "(" || p.tok == "<") {
+			return p.function(name, true)
+		}
 		expr := p.expr()
 		p.need(";")
 		return shapeTree("const", name, typ, expr)
 	case exported && p.take("function"):
-		name := p.ident()
-		param := p.param()
-		p.need("(")
-		arg := p.ident()
+		return p.function(p.ident(), false)
+	default:
+		panic(shapeUnsupported{})
+	}
+}
+
+func (p *shapeParser) function(name string, arrow bool) *shapeNode {
+	param := p.param()
+	p.need("(")
+	var args []*shapeNode
+	for {
+		id := p.ident()
 		p.need(":")
-		argType := p.typ(0)
-		p.need(")")
-		result := p.annotation()
+		args = append(args, shapeTree("arg", id, p.typ(0)))
+		if !p.take(",") {
+			break
+		}
+	}
+	p.need(")")
+	arg := args[0]
+	if len(args) > 1 {
+		arg = shapeTree("args", "", args...)
+	}
+	result := p.annotation()
+	if arrow {
+		if p.newline || p.tok != "=" || !strings.HasPrefix(p.rest, ">") {
+			panic(shapeUnsupported{})
+		}
+		p.next()
+		p.need(">")
+		if p.tok == "{" {
+			panic(shapeUnsupported{})
+		}
+	} else {
 		p.need("{")
 		p.need("return")
 		if p.newline {
 			panic(shapeUnsupported{})
 		}
-		body := p.expr()
-		p.need(";")
+	}
+	body := p.expr()
+	p.need(";")
+	if !arrow {
 		p.need("}")
 		p.take(";")
-		return shapeTree("func", name, param, shapeTree("arg", arg, argType), result, body)
-	default:
-		panic(shapeUnsupported{})
 	}
+	return shapeTree("func", name, param, arg, result, body)
 }
 
 // Charge postfix and binary chains as well as recursive calls.
@@ -254,13 +302,16 @@ func (p *shapeParser) typ(min int) *shapeNode {
 	case p.take("("):
 		n = p.typ(0)
 		p.need(")")
-	case shapePrimitive(p.tok):
+	case shapePrimitive(p.tok) || p.tok == "never":
 		n = shapeTree("name", p.tok)
 		p.next()
 	default:
 		name := p.ident()
 		if !p.newline && p.take("<") {
 			n = shapeTree("apply", name, p.typ(0))
+			for p.take(",") {
+				n.kids = append(n.kids, p.typ(0))
+			}
 			p.need(">")
 		} else {
 			n = shapeTree("name", name)
@@ -301,6 +352,9 @@ func (p *shapeParser) expr() *shapeNode {
 	switch {
 	case s == "":
 		panic(shapeUnsupported{})
+	case p.take("("):
+		n = p.expr()
+		p.need(")")
 	case p.take("typeof"):
 		name := p.ident()
 		p.need("===")
@@ -341,6 +395,9 @@ func (p *shapeParser) expr() *shapeNode {
 		name := p.ident()
 		if p.take("(") {
 			n = shapeTree("call", name, p.expr())
+			for p.take(",") {
+				n.kids = append(n.kids, p.expr())
+			}
 			p.need(")")
 		} else {
 			n = shapeTree("ref", name)
