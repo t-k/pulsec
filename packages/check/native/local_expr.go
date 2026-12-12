@@ -48,7 +48,14 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 		}
 	case ast.KindElementAccessExpression:
 		a := n.AsElementAccessExpression()
-		if a.QuestionDotToken == nil && sub(a.ArgumentExpression) == localNumber {
+		if a.QuestionDotToken != nil {
+			return 0
+		}
+		index := sub(a.ArgumentExpression)
+		if index == localString && sub(a.Expression) == localStringTable {
+			return localString
+		}
+		if index == localNumber {
 			switch sub(a.Expression) {
 			case localList:
 				return localTree
@@ -194,8 +201,12 @@ func (b localBlock) call(n *ast.Node, depth int) localType {
 			if len(args) == 1 && sub(args[0]) == localRegex {
 				return localMatch
 			}
+		case "toLowerCase", "trim":
+			if len(args) == 0 {
+				return localString
+			}
 		case "split":
-			if len(args) == 1 && sub(args[0]).fits(localRegex|localString) {
+			if (len(args) == 1 || len(args) == 2 && sub(args[1]) == localNumber) && sub(args[0]).fits(localRegex|localString) {
 				return localStrings
 			}
 		case "concat":

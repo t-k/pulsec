@@ -1,0 +1,3 @@
+Value: string, number
+Guard: narrowed, missing
+Result: key, number

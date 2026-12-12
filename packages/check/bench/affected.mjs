@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 98, 'ts-pattern': 1, jose: 30 }
+const semanticBudget = { hono: 97, 'ts-pattern': 1, jose: 30 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,12 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['utils/mime.ts', 'if (!match)', 'if (match)'],
+    ['utils/mime.ts', 'match[1].toLowerCase()', 'match[1].toLowerCase(1)'],
+    ['utils/mime.ts', "stored.split(';', 1)", "stored.split(';', '1')"],
+    ['utils/mime.ts', 'return ext', 'return 42'],
+    ['utils/mime.ts', 'keyof typeof _baseMimes', 'keyof typeof missing'],
+    ['utils/mime.ts', "aac: 'audio/aac'", 'aac: 123'],
     ['utils/types.ts', 'Expect<T extends true> = T', 'Expect<T extends true> = true'],
     ['utils/types.ts', 'JSONObject | JSONArray)[]', 'JSONObject | JSONArray)'],
     ['utils/types.ts', 'toJSON(): infer J', 'toJSON(): infer Missing'],

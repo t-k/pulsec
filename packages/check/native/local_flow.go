@@ -30,6 +30,7 @@ const (
 	localVisitor
 	localOpaque
 	localRuntime
+	localStringTable
 )
 
 func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
@@ -203,6 +204,9 @@ func localFlowModule(links classLinks, names standardNames) bool {
 		if !names.globals.unmodified(key) {
 			return false
 		}
+	}
+	if len(nodes) == 6 && ast.IsExportDeclaration(nodes[2]) && len(f.Imports()) == 0 {
+		return stringTable(localProgram{links: links, file: f, globals: names.globals, target: target}, nodes)
 	}
 	if ast.IsImportDeclaration(nodes[0]) {
 		links.used = map[string]bool{}

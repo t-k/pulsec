@@ -1,0 +1,5 @@
+Value	Guard	Result
+string	narrowed	key
+number	narrowed	key
+string	missing	key
+string	narrowed	number
