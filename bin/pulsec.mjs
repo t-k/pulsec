@@ -71,6 +71,9 @@ try {
     if (values.explain) {
       console.error(JSON.stringify({
         ...result.details, backend: result.backend, certification: result.certification,
+        fallbackReason: result.details?.fallback
+          ? `Native emission declined for target=${values.target ?? 'esnext'}, module=${values.module ?? 'preserve'} (${result.backend})`
+          : undefined,
         inputBytes: rawBytes.length, elapsedMs: performance.now() - start,
         sourceMap: !!result.sourceMap, diagnostics: result.diagnostics.map(d => d.code),
       }));

@@ -113,3 +113,46 @@ test('Vite and Vitest share persistent results across plugin instances', async t
   assert.match(run(src.replace('1','2'), vitest).code, /2/);
   assert.equal(readdirSync(cacheDir).length, 2);
 });
+
+test('disk cache verifies complete records and leaves failed compilations uncached', t => {
+  const cacheDir = dir(t);
+  const opts = { cacheDir };
+  const plain = api.compile(src, opts);
+  const [entry] = readdirSync(cacheDir);
+  assert.match(entry, /^[a-f0-9]{64}\.bin$/);
+  assert.deepEqual(api.compile(src, opts), plain);
+  const file = join(cacheDir, entry);
+  const original = readFileSync(file);
+  const corrupt = Buffer.from(original);
+  corrupt[0] ^= 1;
+  writeFileSync(file, corrupt);
+  assert.deepEqual(api.compile(src, opts), plain);
+  assert.deepEqual(readFileSync(file), original);
+  assert.equal(api.compile(src, { ...opts, file: 'a.d.ts' }).code, null);
+  assert.deepEqual(readdirSync(cacheDir), [entry]);
+  assert.deepEqual(api.compile(src, { ...opts, cacheDir: file }), plain);
+});
+
+test('incremental diagnostics invalidate old output and never become hits', async t => {
+  const cwd = dir(t);
+  const p = await api.createProject({ cwd, compilerOptions: { sourceMap: true } });
+  const result = await p.update('a.ts', src);
+  assert.equal(result.file, join(cwd, 'a.ts'));
+  assert.ok(result.sourceMap.sources[0].endsWith('a.ts'));
+  assert.deepEqual(p.stats, { compiled: 1, reused: 0 });
+  p.stats.compiled = 9;
+  assert.equal(p.stats.compiled, 1);
+  assert.equal((await p.update('a.ts', 'const = ;')).code, null);
+  assert.equal((await p.build())[0].code, null);
+  assert.equal(p.stats.reused, 0);
+  await p.update('a.ts', src);
+  assert.equal(p.stats.compiled, 1);
+  await p.dispose();
+});
+
+test('explain reports the fallback route without changing output', () => {
+  const result = spawnSync(process.execPath, ['bin/pulsec.mjs', '--explain', '--target', 'es2015', '-'],
+    { encoding: 'utf8', input: 'export async function f() { await 1; }\n' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(JSON.parse(result.stderr).fallbackReason, /es2015/);
+});
