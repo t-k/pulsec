@@ -1,0 +1,17 @@
+# Snapshot replay
+
+Run the proof from the repository root with Lean 4.36.0. It uses only the standard prelude.
+
+```sh
+lean verification/lean/CheckSnapshot.lean
+```
+
+With multiple Elan toolchains installed, select the version for this command with `lean +leanprover/lean4:v4.36.0 verification/lean/CheckSnapshot.lean`.
+
+A plan represents a terminating, deterministic analysis. It can select the next query based on the answer to the last one. Each query can have a different answer type, such as file bytes, an absent file, or a directory listing. The replay theorem proves that if a new snapshot gives the same answers to all previously recorded queries, the entire execution yields the same result and trace. Changes to unobserved inputs are allowed.
+
+The hit theorem additionally requires equality of every input captured by the key. These include compiler identity, project options, root paths, check or lint mode, and the version of custom rules. A custom rule that reads other state must include that state in its key or bypass result caching. An unsaved editor buffer must participate in validation or use a separate session.
+
+The companion TLC model explores changes to the key, source, existence probe and directory listing. Its preferred dependency may be absent, making the listing observable only on the fallback path. Run it with `tla2tools -workers 1 CheckSnapshot` from a scratch directory containing both `verification/tla/CheckSnapshot.*` files.
+
+Both models assume a stable snapshot during a single validation and execution. They assume that the implementation captures all external observations and that equal fingerprints represent equal answers. Neither model verifies the JavaScript host, the hash function, nor the TypeScript compiler itself.
