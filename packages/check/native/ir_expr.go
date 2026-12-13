@@ -1380,8 +1380,29 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				effR = f.c.arena.dataB[effR]
 			}
 			if !f.c.arena.checkBinaryOp(bopEq, effL, effR, 32) {
-				irTrace(f.c.file, "binary eq rejected: %d vs %d", lt, rt)
-				return 0, false
+				isCallableAny := func(tid uint32) bool {
+					t := f.c.stripNullish(tid, irMaskNullish)
+					if int(t) >= len(f.c.arena.kinds) {
+						return false
+					}
+					if f.c.arena.kinds[t] == tkFunction {
+						return true
+					}
+					if f.c.arena.kinds[t] == tkIntersection {
+						ist, icnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+						for ii := uint32(0); ii < icnt; ii++ {
+							m := f.c.arena.elems[ist+ii]
+							if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				if !(isCallableAny(effL) && isCallableAny(effR)) {
+					irTrace(f.c.file, "binary eq rejected: %d vs %d", lt, rt)
+					return 0, false
+				}
 			}
 		}
 		return f.c.tBoolean, true
@@ -3466,6 +3487,17 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 									if elN != nil && elN.Kind == ast.KindTypeReference && ast.IsIdentifier(elN.AsTypeReferenceNode().TypeName) && len(elN.TypeArguments()) == 0 {
 										if int(argRet) < len(f.c.arena.kinds) && f.c.arena.kinds[argRet] == tkArray {
 											inferred[elN.AsTypeReferenceNode().TypeName.Text()] = f.c.arena.dataA[argRet]
+										}
+									}
+								} else if retN != nil && retN.Kind == ast.KindTypeReference && ast.IsIdentifier(retN.AsTypeReferenceNode().TypeName) &&
+									retN.AsTypeReferenceNode().TypeArguments == nil && argRet != invalidIRID && argRet != f.c.tUnknown {
+									tpName := retN.AsTypeReferenceNode().TypeName.Text()
+									for _, tp := range tps {
+										if tp.Name().Text() == tpName {
+											if _, exists := inferred[tpName]; !exists {
+												inferred[tpName] = argRet
+											}
+											break
 										}
 									}
 								} else if retN != nil && retN.Kind == ast.KindTypeReference && ast.IsIdentifier(retN.AsTypeReferenceNode().TypeName) &&

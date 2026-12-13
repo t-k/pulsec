@@ -30,6 +30,7 @@ inline_for_extraction let flag_alias       : (v:U8.t{U8.v v == 8}) = 8uy
 inline_for_extraction let flag_rest        : (v:U8.t{U8.v v == 4})  = 4uy
 inline_for_extraction let flag_any_func    : (v:U8.t{U8.v v == 16}) = 16uy
 inline_for_extraction let flag_dollar_key  : (v:U8.t{U8.v v == 32}) = 32uy
+inline_for_extraction let flag_mapped_propkey_any : (v:U8.t{U8.v v == 64}) = 64uy
 inline_for_extraction let invalid_id       : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 inline_for_extraction let key_index_string : (v:U32.t{U32.v v == 0xfffffff0}) = 0xfffffff0ul
 inline_for_extraction let key_index_dollar : (v:U32.t{U32.v v == 0xfffffff2}) = 0xfffffff2ul
@@ -328,6 +329,11 @@ fn rec is_subtype_coind
         is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                          n_types n_elems n_props da2 dst co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel
       }
+    } else if (ka = tk_record && U8.logand fa flag_mapped_propkey_any <> 0uy && kb = tk_type_param && db2 <> invalid_id && valid_type_id db2 n_types) {
+      // TS mapped-type-to-type-param rule (relater.go:3455): Record<PropertyKey, any> <: S when S extends Record<PropertyKey, any>.
+      let dck = kinds.(Size.uint32_to_sizet db2);
+      let dcf = flags.(Size.uint32_to_sizet db2);
+      (dck = tk_record && U8.logand dcf flag_mapped_propkey_any <> 0uy)
     } else if (ka = tk_array && kb = tk_array) {
       if (not (readonly_compat fa fb)) {
         false
@@ -484,6 +490,17 @@ fn rec is_subtype_coind
       if (dkey = key_index_string && valid_type_id dtype n_types) {
         let dk = kinds.(Size.uint32_to_sizet dtype);
         (dk = tk_unknown || dk = tk_any)
+      } else {
+        false
+      }
+    } else if ((ka = tk_array || ka = tk_tuple) && kb = tk_record && db2 = 1ul && range_fits db1 1ul n_props) {
+      // TS indexSignaturesRelatedTo (relater.go:4610): non-primitive array/tuple <: { [x: string]: any }.
+      let didx = Size.uint32_to_sizet db1;
+      let dkey = prop_keys.(didx);
+      let dtype = prop_types.(didx);
+      if (dkey = key_index_string && valid_type_id dtype n_types) {
+        let dk = kinds.(Size.uint32_to_sizet dtype);
+        (dk = tk_any)
       } else {
         false
       }

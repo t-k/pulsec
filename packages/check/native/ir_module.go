@@ -85,6 +85,7 @@ type irModuleChecker struct {
 	typeCache        map[*ast.Node]uint32
 	genericCache     map[genericCacheKey]uint32
 	fnTypeParams     map[uint32][]uint32
+	iterYieldTypes   map[uint32]uint32
 	condCheckNarrows map[string]uint32
 	resolving        map[*ast.Node]uint32
 	resolvingGeneric map[genericCacheKey]uint32
@@ -2276,7 +2277,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint32{c.tBoolean, c.tBoolean, c.tAny, c.tBoolean, c.addFuncType(nil, 0, c.tAny, false), c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false)},
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
-		tid = c.addRecord(
+		objRec := c.addRecord(
 			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
@@ -2300,6 +2301,8 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			},
 			make([]uint8, 18),
 		)
+		objCtor := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, false)
+		tid = c.addIntersection(objCtor, objRec)
 	case "Iterator":
 		tid = c.addRecord(
 			[]string{"from", "prototype"},
@@ -2800,7 +2803,40 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	if inferRet && fn.Name() != nil {
 		retT := c.tVoid
 		if len(ctx.inferredRet) > 0 {
-			retT = c.addUnion(ctx.inferredRet...)
+			hasBareRet := false
+			var scanBare func(n *ast.Node)
+			scanBare = func(n *ast.Node) {
+				if n == nil || hasBareRet {
+					return
+				}
+				if n.Kind == ast.KindReturnStatement {
+					if n.AsReturnStatement().Expression == nil {
+						hasBareRet = true
+					}
+					return
+				}
+				if n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindArrowFunction {
+					return
+				}
+				n.ForEachChild(func(ch *ast.Node) bool {
+					scanBare(ch)
+					return hasBareRet
+				})
+			}
+			scanBare(fn.Body())
+			filtered := ctx.inferredRet
+			if !hasBareRet && len(ctx.inferredRet) > 1 {
+				var nonVoid []uint32
+				for _, rt := range ctx.inferredRet {
+					if rt != c.tVoid {
+						nonVoid = append(nonVoid, rt)
+					}
+				}
+				if len(nonVoid) > 0 {
+					filtered = nonVoid
+				}
+			}
+			retT = c.addUnion(filtered...)
 		}
 		if isAsync {
 			retT = c.internNominal("Promise", invalidIRID, c.unwrapAwaited(retT))

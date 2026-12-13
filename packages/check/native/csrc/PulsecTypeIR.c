@@ -446,6 +446,17 @@ PulsecTypeIR_is_subtype_coind(
             co_d4,
             next_fuel);
     }
+    else if
+    (
+      ka == 9U && ((uint32_t)fa & 64U & 0xFFU) != 0U && kb == 12U && db2 != 0xffffffffU &&
+        PulsecTypeIR_valid_type_id(db2,
+          n_types)
+    )
+    {
+      uint8_t dck = kinds[(size_t)db2];
+      uint8_t dcf = flags[(size_t)db2];
+      return dck == 9U && ((uint32_t)dcf & 64U & 0xFFU) != 0U;
+    }
     else if (ka == 5U && kb == 5U)
     {
       if (!PulsecTypeIR_readonly_compat(fa, fb))
@@ -735,6 +746,20 @@ PulsecTypeIR_is_subtype_coind(
       {
         uint8_t dk = kinds[(size_t)dtype];
         return dk == 2U || dk == 1U;
+      }
+      else
+        return false;
+    }
+    else if
+    ((ka == 5U || ka == 6U) && kb == 9U && db2 == 1U && PulsecTypeIR_range_fits(db1, 1U, n_props))
+    {
+      size_t didx = (size_t)db1;
+      uint32_t dkey = prop_keys[didx];
+      uint32_t dtype = prop_types[didx];
+      if (dkey == 0xfffffff0U && PulsecTypeIR_valid_type_id(dtype, n_types))
+      {
+        uint8_t dk = kinds[(size_t)dtype];
+        return dk == 1U;
       }
       else
         return false;

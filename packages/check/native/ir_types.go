@@ -771,9 +771,9 @@ func (c *irModuleChecker) initStdlibTypes() {
 	c.tArrayBuffer = c.internNominal("ArrayBuffer", abRec, invalidIRID)
 	// Self-referential Uint8Array
 	u8Base := c.addRecordKeys(
-		[]uint32{c.internKey("length"), c.internKey("byteLength"), c.internKey("byteOffset"), c.internKey("buffer"), c.internKey("set"), c.internKey("subarray"), c.internKey("slice"), c.internKey("fill"), c.internKey("at"), keyIndexNumber},
-		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.tNumber},
-		[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0},
+		[]uint32{c.internKey("length"), c.internKey("byteLength"), c.internKey("byteOffset"), c.internKey("buffer"), c.internKey("set"), c.internKey("subarray"), c.internKey("slice"), c.internKey("fill"), c.internKey("at"), c.internKey("join"), keyIndexNumber},
+		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined)}, 0, c.tString, false), c.tNumber},
+		[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0, 0},
 	)
 	c.tUint8Array = c.internNominal("Uint8Array", u8Base, c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", abRec, invalidIRID)))
 	// Patch set/subarray/slice types to use tUint8Array
@@ -1012,6 +1012,19 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					}
 					newEnv[tpName] = prevEnv[tpName]
 				}
+			}
+		}
+		// Handle `T extends Iterator<infer V> ? TrueType : FalseType` when `checkT` is a known `Iterator<X>`.
+		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeReference &&
+			ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) &&
+			ct.ExtendsType.AsTypeReferenceNode().TypeName.Text() == "Iterator" &&
+			ct.ExtendsType.AsTypeReferenceNode().TypeArguments != nil &&
+			len(ct.ExtendsType.AsTypeReferenceNode().TypeArguments.Nodes) >= 1 &&
+			ct.ExtendsType.AsTypeReferenceNode().TypeArguments.Nodes[0].Kind == ast.KindInferType {
+			if yieldT, okY := c.iterYieldTypes[checkT]; okY {
+				infName := ct.ExtendsType.AsTypeReferenceNode().TypeArguments.Nodes[0].AsInferTypeNode().TypeParameter.Name().Text()
+				newEnv[infName] = yieldT
+				return c.lowerTypeNode(f, ct.TrueType, depth+1)
 			}
 		}
 		// Handle `predicate extends (value: any) => value is infer narrowed ? narrowed : never`
@@ -1462,6 +1475,37 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			c.typeParamEnv = prevEnv
 		}()
+		// Homomorphic mapped type over a concrete tuple: `{ [K in keyof T]: Expr }` -> tuple of mapped elements!
+		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && int(targetT) < len(c.arena.kinds) && c.arena.kinds[targetT] == tkTuple {
+				tcnt := c.arena.dataB[targetT]
+				if tcnt <= 32 {
+					elemTIDs := make([]uint32, 0, tcnt)
+					allOK := true
+					for ti := uint32(0); ti < tcnt; ti++ {
+						newEnv[kName] = c.addNumberLiteral(strconv.Itoa(int(ti)))
+						vt, okV := c.lowerTypeNode(f, mt.Type, depth+1)
+						if !okV {
+							allOK = false
+							break
+						}
+						elemTIDs = append(elemTIDs, vt)
+					}
+					if allOK {
+						fl := c.arena.flags[targetT]
+						if mt.ReadonlyToken != nil && mt.ReadonlyToken.Kind == ast.KindReadonlyKeyword {
+							fl |= flagReadonly
+						}
+						if mt.QuestionToken != nil && mt.QuestionToken.Kind == ast.KindQuestionToken {
+							fl |= flagOptional
+						}
+						st := uint32(len(c.arena.elems))
+						c.arena.elems = append(c.arena.elems, elemTIDs...)
+						return c.arena.addNode(tkTuple, fl, c.arena.masks[targetT], st, tcnt), true
+					}
+				}
+			}
+		}
 		// If keyDomain is a finite union of string literals, materialize each concrete key!
 		if int(keyDomain) < len(c.arena.kinds) && c.arena.kinds[keyDomain] == tkUnion {
 			st, cnt := c.arena.dataA[keyDomain], c.arena.dataB[keyDomain]
@@ -2186,7 +2230,11 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			if keyT == c.tNumber {
 				return c.addRecordKeys([]uint32{keyIndexNumber}, []uint32{valT}, []uint8{0}), true
 			}
-			return c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0}), true
+			rec := c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0})
+			if valT == c.tAny && c.arena.isSubtype(propKeyT, keyT, 32) {
+				c.arena.flags[rec] |= flagMappedPropKeyAny
+			}
+			return rec, true
 		}
 	case "NonNullable":
 		if len(typeArgs) == 1 {
@@ -2984,7 +3032,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
 			)
-			return c.addRecord(
+			iterRec := c.addRecord(
 				[]string{"next", "return", "throw"},
 				[]uint32{
 					c.addFuncType([]uint32{c.tAny}, 0, resT, true),
@@ -2992,7 +3040,12 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					c.addFuncType([]uint32{c.tAny}, 0, resT, false),
 				},
 				[]uint8{0, flagOptional, flagOptional},
-			), true
+			)
+			if c.iterYieldTypes == nil {
+				c.iterYieldTypes = make(map[uint32]uint32)
+			}
+			c.iterYieldTypes[iterRec] = tArg
+			return iterRec, true
 		}
 	case "AsyncIterator":
 		if len(typeArgs) >= 1 {
@@ -3010,7 +3063,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
 			))
-			return c.addRecord(
+			iterRec := c.addRecord(
 				[]string{"next", "return", "throw"},
 				[]uint32{
 					c.addFuncType([]uint32{c.tAny}, 0, resT, true),
@@ -3018,7 +3071,12 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					c.addFuncType([]uint32{c.tAny}, 0, resT, false),
 				},
 				[]uint8{0, flagOptional, flagOptional},
-			), true
+			)
+			if c.iterYieldTypes == nil {
+				c.iterYieldTypes = make(map[uint32]uint32)
+			}
+			c.iterYieldTypes[iterRec] = tArg
+			return iterRec, true
 		}
 	case "RegExpMatchArray", "RegExpExecArray":
 		if len(typeArgs) == 0 {
@@ -4204,7 +4262,7 @@ func (c *irModuleChecker) makeIteratorObject(tArg uint32) uint32 {
 		},
 		[]uint8{0, flagOptional, flagOptional, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 	)
-	c.arena.dataB[iterNom] = iterRec
+	c.arena.dataB[iterNom] = c.addIntersection(iterRec, c.internNominal("Iterable", invalidIRID, tArg))
 	return iterNom
 }
 
@@ -5759,6 +5817,28 @@ func (c *irModuleChecker) collectIndexedValues(tid uint32, depth int) (uint32, b
 	case tkNominal:
 		if c.arena.dataB[tid] != invalidIRID {
 			return c.collectIndexedValues(c.arena.dataB[tid], depth+1)
+		}
+	case tkTypeParam:
+		if c.arena.dataB[tid] != invalidIRID {
+			return c.collectIndexedValues(c.arena.dataB[tid], depth+1)
+		}
+	case tkIntersection:
+		ist, icnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		var found []uint32
+		for ii := uint32(0); ii < icnt; ii++ {
+			m := c.arena.elems[ist+ii]
+			if m == c.tObject || m == c.tUnknown || m == c.tAny {
+				continue
+			}
+			if v, ok := c.collectIndexedValues(m, depth+1); ok {
+				found = append(found, v)
+			}
+		}
+		if len(found) == 1 {
+			return found[0], true
+		}
+		if len(found) > 1 {
+			return c.addIntersection(found...), true
 		}
 	case tkRecord:
 		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]

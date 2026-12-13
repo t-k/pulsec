@@ -2351,14 +2351,14 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 	mask := uint64(0)
 	if ast.IsIdentifier(other) && other.Text() == "undefined" {
-		mask = irMaskUndefined
+		mask = irMaskUndefined | irMaskVoid
 	} else if other.Kind == ast.KindNullKeyword {
 		mask = irMaskNull
 	} else {
 		return
 	}
 	if loose {
-		mask = irMaskNullish
+		mask = irMaskNullish | irMaskVoid
 	}
 	if ast.IsIdentifier(expr) {
 		if v := f.vars[expr.Text()]; v != nil {
