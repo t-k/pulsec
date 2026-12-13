@@ -38,9 +38,6 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	hasBase := false
 	baseClassName := ""
 	for _, ext := range ast.GetExtendsHeritageClauseElements(cls) {
-		if len(ext.TypeArguments()) > 0 {
-			return false
-		}
 		nameNode := ast.GetHeritageClauseElementName(ext)
 		if nameNode == nil || !ast.IsIdentifier(nameNode) {
 			return false
@@ -56,8 +53,16 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			baseCtor = bi.ctorTID
 		} else if decl := c.imported[bName]; decl != nil && ast.IsClassDeclaration(decl) {
 			c.importUsed[bName] = true
-			baseNom = c.internNominal(bName, c.tError, invalidIRID)
-			baseCtor = c.addFuncType([]uint32{c.tString, c.tObject}, 0, baseNom, false)
+			if resolved, okR := c.resolveDeclaredTypeIn(c.file, c.importFile[bName], bName, ext.TypeArguments(), 0); okR {
+				baseNom = resolved
+			} else {
+				baseNom = c.internNominal(bName, c.tError, invalidIRID)
+			}
+			if ctorT, okC := c.resolveDeclValueType(c.importFile[bName], decl); okC {
+				baseCtor = ctorT
+			} else {
+				baseCtor = c.addFuncType([]uint32{c.tString, c.tObject}, 0, baseNom, false)
+			}
 		} else if mv, ok := c.moduleVals[bName]; ok && int(mv) < len(c.arena.kinds) && c.arena.kinds[mv] == tkFunction {
 			baseCtor = mv
 			st, cnt := c.arena.dataA[mv], c.arena.dataB[mv]
@@ -67,9 +72,11 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		}
 	}
 
-	// Reserve nominal placeholder so self-referential methods (e.g. fluent `return this`) work.
+	// Reserve nominal placeholder so self-referential methods (e.g. fluent `return this`) and circular types work.
 	nomTID := c.internNominal(name, invalidIRID, invalidIRID)
 	c.typeCache[cls] = nomTID
+	c.resolving[cls] = nomTID
+	defer delete(c.resolving, cls)
 	prevThis := c.currentThisTID
 	c.currentThisTID = c.tThisParam
 	defer func() { c.currentThisTID = prevThis }()
@@ -188,7 +195,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			}
 		case ast.KindMethodDeclaration:
 			md := m.AsMethodDeclaration()
-			if md.Name() == nil || len(m.TypeParameters()) > 0 {
+			if md.Name() == nil {
 				return false
 			}
 			isPriv := md.Name().Kind == ast.KindPrivateIdentifier || hasModifier(m, ast.KindPrivateKeyword)
@@ -265,10 +272,28 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			if !ok {
 				return false
 			}
-			kid := c.internKey(ga.Name().Text())
+			kid, okK := c.memberKeyID(c.file, ga.Name())
+			if !okK {
+				return false
+			}
 			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, flagReadonly, false)
 			if !hasModifier(m, ast.KindPrivateKeyword) {
 				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, flagReadonly, false)
+			}
+		case ast.KindSetAccessor:
+			sa := m.AsSetAccessorDeclaration()
+			if sa.Name() == nil {
+				return false
+			}
+			kid, okK := c.memberKeyID(c.file, sa.Name())
+			if !okK {
+				return false
+			}
+			if idx, exists := privSeen[kid]; exists {
+				privFlags[idx] &^= flagReadonly
+			}
+			if idx, exists := pubSeen[kid]; exists {
+				pubFlags[idx] &^= flagReadonly
 			}
 		case ast.KindConstructor:
 			// Parameter properties (`constructor(private x: number)`)
@@ -493,6 +518,13 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 					pt, ok = c.lowerTypeNode(c.file, p.Type(), 0)
 					if !ok {
 						return false
+					}
+					if p.Initializer() != nil {
+						tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}
+						initT, okI := tmpCtx.lowerExprWithHint(p.Initializer(), pt, 0)
+						if !okI || !c.arena.isSubtype(initT, pt, 32) {
+							return false
+						}
 					}
 				} else if p.Initializer() != nil {
 					tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}

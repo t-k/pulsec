@@ -370,6 +370,8 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 				tid, ok = f.lowerCallExprWithHint(s.Expression().AsCallExpression(), f.expectedRet, 0)
 			} else if s.Expression().Kind == ast.KindObjectLiteralExpression {
 				tid, ok = f.lowerObjectLiteralWithHint(s.Expression(), f.expectedRet, 0)
+			} else if s.Expression().Kind == ast.KindArrowFunction || s.Expression().Kind == ast.KindFunctionExpression {
+				tid, ok = f.lowerExprWithHint(s.Expression(), f.expectedRet, 0)
 			} else if s.Expression().Kind == ast.KindConditionalExpression {
 				ce := s.Expression().AsConditionalExpression()
 				if _, okC := f.lowerExpr(ce.Condition, 0); okC {

@@ -249,6 +249,33 @@ fn rec is_subtype
         };
         !all_ok
       }
+    } else if (ka = tk_intersection) {
+      // A & B <: T if some member of A & B is <: T
+      if (not (range_fits da1 da2 n_elems)) {
+        false
+      } else {
+        let mut i = 0ul;
+        let mut any_ok = false;
+        while (U32.lt !i da2 && not !any_ok)
+        invariant exists* (vi:U32.t) (vok:bool).
+          pts_to i vi ** pts_to any_ok vok **
+          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+          pure (U32.v vi <= U32.v da2)
+        decreases (U32.v da2 - U32.v !i)
+        {
+          let cur = !i;
+          let member = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                              n_types n_elems n_props member dst next_fuel;
+          if (ok) {
+            any_ok := true;
+          };
+          i := U32.add cur 1ul;
+        };
+        !any_ok
+      }
     } else if (kb = tk_union) {
       // S <: A | B iff S <: some member of A | B
       if (not (range_fits db1 db2 n_elems)) {
@@ -282,33 +309,6 @@ fn rec is_subtype
         } else {
           false
         }
-      }
-    } else if (ka = tk_intersection) {
-      // A & B <: T if some member of A & B is <: T
-      if (not (range_fits da1 da2 n_elems)) {
-        false
-      } else {
-        let mut i = 0ul;
-        let mut any_ok = false;
-        while (U32.lt !i da2 && not !any_ok)
-        invariant exists* (vi:U32.t) (vok:bool).
-          pts_to i vi ** pts_to any_ok vok **
-          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
-          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
-          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
-          pure (U32.v vi <= U32.v da2)
-        decreases (U32.v da2 - U32.v !i)
-        {
-          let cur = !i;
-          let member = elems.(Size.uint32_to_sizet (U32.add da1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props member dst next_fuel;
-          if (ok) {
-            any_ok := true;
-          };
-          i := U32.add cur 1ul;
-        };
-        !any_ok
       }
     } else if (ka = tk_type_param) {
       // T <: U if T has a constraint C and C <: U

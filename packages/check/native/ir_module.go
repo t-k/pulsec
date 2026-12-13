@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -82,7 +83,8 @@ type irModuleChecker struct {
 	directAlias    map[*ast.Node]int
 	guardedDepth   int
 	valCache       map[*ast.Node]uint32
-	typeParamEnv map[string]uint32
+	typeParamEnv         map[string]uint32
+	typeParamConstraints map[string]uint32
 	namespaces   map[string]*ast.SourceFile
 	imported       map[string]*ast.Node
 	importFile     map[string]*ast.SourceFile
@@ -117,6 +119,7 @@ type irModuleChecker struct {
 	tThisParam   uint32
 	predTargets  map[uint32]uint32
 	keyofCache   map[uint32]uint32
+	currentNS    *ast.Node
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, g *globalValues) *irModuleChecker {
@@ -138,7 +141,8 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		resolving:    map[*ast.Node]uint32{},
 		directAlias:  map[*ast.Node]int{},
 		valCache:     map[*ast.Node]uint32{},
-		typeParamEnv: map[string]uint32{},
+		typeParamEnv:         map[string]uint32{},
+		typeParamConstraints: map[string]uint32{},
 		namespaces:   map[string]*ast.SourceFile{},
 		imported:       map[string]*ast.Node{},
 		importFile:     map[string]*ast.SourceFile{},
@@ -322,6 +326,18 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			c.arena.dataB[placeholder] = tid
+		case ast.KindEnumDeclaration:
+			valT, ok := c.lowerEnumValueType(stmt)
+			if !ok {
+				irTrace(f, "enum %v failed", stmt.Name())
+				return false
+			}
+			c.moduleVals[stmt.Name().Text()] = valT
+		case ast.KindModuleDeclaration:
+			if !c.checkNamespaceDecl(f, stmt, reqUse) {
+				irTrace(f, "namespace %v failed", stmt.Name())
+				return false
+			}
 		case ast.KindInterfaceDeclaration:
 			if reqUse != 0 && hasUnusedTypeParam(stmt) {
 				return false
@@ -396,7 +412,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	checkedDecls := 0
 	for _, stmt := range f.Statements.Nodes {
 		switch stmt.Kind {
-		case ast.KindImportDeclaration, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration, ast.KindEmptyStatement:
+		case ast.KindImportDeclaration, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration, ast.KindEnumDeclaration, ast.KindModuleDeclaration, ast.KindEmptyStatement:
 			checkedDecls++
 			continue
 		case ast.KindExportDeclaration:
@@ -694,7 +710,6 @@ func (c *irModuleChecker) loadImports() bool {
 			c.imported[localName] = decl
 			c.importFile[localName] = declFile
 			if is.IsTypeOnly || clause.IsTypeOnly() {
-				c.importUsed[localName] = true
 				c.importTypeOnly[localName] = true
 			}
 		}
@@ -797,7 +812,13 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				}
 			}
 			if init.Kind == ast.KindAsExpression {
-				if at, ok := c.lowerTypeNode(f, init.AsAsExpression().Type, 0); ok {
+				ae := init.AsAsExpression()
+				if ae.Type.Kind == ast.KindTypeReference && ast.IsIdentifier(ae.Type.AsTypeReferenceNode().TypeName) && ae.Type.AsTypeReferenceNode().TypeName.Text() == "const" {
+					if ct, ok := c.lowerConstValueExpr(f, ae.Expression, 0); ok {
+						c.valCache[decl] = ct
+						return ct, true
+					}
+				} else if at, ok := c.lowerTypeNode(f, ae.Type, 0); ok {
 					c.valCache[decl] = at
 					return at, true
 				}
@@ -917,6 +938,13 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		c.valCache[decl] = ctorTID
 		return ctorTID, true
+	case ast.KindEnumDeclaration:
+		t, ok := c.lowerEnumValueType(decl)
+		if !ok {
+			return 0, false
+		}
+		c.valCache[decl] = t
+		return t, true
 	case ast.KindTypeAliasDeclaration:
 		if decl.Name() != nil && f.Symbol != nil {
 			if sym := f.Symbol.Exports[decl.Name().Text()]; sym != nil {
@@ -929,6 +957,155 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 	}
 	return 0, false
+}
+
+func (c *irModuleChecker) lowerConstValueExpr(f *ast.SourceFile, e *ast.Node, depth int) (uint32, bool) {
+	if e == nil || depth > 12 {
+		return 0, false
+	}
+	for e.Kind == ast.KindParenthesizedExpression {
+		e = e.Expression()
+	}
+	switch e.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		return c.addStringLiteral(e.Text()), true
+	case ast.KindNumericLiteral:
+		return c.addNumberLiteral(e.Text()), true
+	case ast.KindTrueKeyword:
+		return c.addBoolLiteral(true), true
+	case ast.KindFalseKeyword:
+		return c.addBoolLiteral(false), true
+	case ast.KindNullKeyword:
+		return c.tNull, true
+	case ast.KindArrayLiteralExpression:
+		elems := e.AsArrayLiteralExpression().Elements.Nodes
+		members := make([]uint32, 0, len(elems))
+		for _, el := range elems {
+			et, ok := c.lowerConstValueExpr(f, el, depth+1)
+			if !ok {
+				return 0, false
+			}
+			members = append(members, et)
+		}
+		st := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, members...)
+		return c.arena.addNode(tkTuple, flagReadonly, 0, st, uint32(len(members))), true
+	case ast.KindObjectLiteralExpression:
+		props := e.Properties()
+		pKeys := make([]uint32, 0, len(props))
+		pTIDs := make([]uint32, 0, len(props))
+		pFlags := make([]uint8, 0, len(props))
+		for _, prop := range props {
+			if prop.Kind != ast.KindPropertyAssignment {
+				return 0, false
+			}
+			kid, okK := c.memberKeyID(f, prop.Name())
+			if !okK {
+				return 0, false
+			}
+			vt, okV := c.lowerConstValueExpr(f, prop.Initializer(), depth+1)
+			if !okV {
+				return 0, false
+			}
+			pKeys = append(pKeys, kid)
+			pTIDs = append(pTIDs, vt)
+			pFlags = append(pFlags, flagReadonly)
+		}
+		return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+	}
+	return 0, false
+}
+
+func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
+	if decl == nil || decl.Kind != ast.KindEnumDeclaration || decl.Name() == nil {
+		return 0, false
+	}
+	ed := decl.AsEnumDeclaration()
+	members := ed.Members.Nodes
+	pKeys := make([]uint32, 0, len(members))
+	pTIDs := make([]uint32, 0, len(members))
+	pFlags := make([]uint8, 0, len(members))
+	nextNum := 0
+	for _, m := range members {
+		em := m.AsEnumMember()
+		if !ast.IsIdentifier(em.Name()) && !ast.IsStringLiteral(em.Name()) {
+			return 0, false
+		}
+		kid := c.internKey(em.Name().Text())
+		var mt uint32
+		if em.Initializer == nil {
+			mt = c.addNumberLiteral(strconv.Itoa(nextNum))
+			nextNum++
+		} else if ast.IsStringLiteral(em.Initializer) || em.Initializer.Kind == ast.KindNoSubstitutionTemplateLiteral {
+			mt = c.addStringLiteral(em.Initializer.Text())
+		} else if ast.IsNumericLiteral(em.Initializer) {
+			mt = c.addNumberLiteral(em.Initializer.Text())
+			if n, err := strconv.Atoi(em.Initializer.Text()); err == nil {
+				nextNum = n + 1
+			}
+		} else {
+			return 0, false
+		}
+		pKeys = append(pKeys, kid)
+		pTIDs = append(pTIDs, mt)
+		pFlags = append(pFlags, flagReadonly)
+	}
+	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+}
+
+func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, reqUse uint32) bool {
+	if decl == nil || decl.Kind != ast.KindModuleDeclaration || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) ||
+		ast.IsGlobalScopeAugmentation(decl) || decl.Name().Text() == "global" || hasModifier(decl, ast.KindDeclareKeyword) {
+		return false
+	}
+	body := decl.AsModuleDeclaration().Body
+	if body == nil || body.Kind != ast.KindModuleBlock {
+		return false
+	}
+	prevNS := c.currentNS
+	c.currentNS = decl
+	defer func() { c.currentNS = prevNS }()
+	for _, stmt := range body.AsModuleBlock().Statements.Nodes {
+		switch stmt.Kind {
+		case ast.KindInterfaceDeclaration:
+			if reqUse != 0 && hasUnusedTypeParam(stmt) {
+				return false
+			}
+			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
+			if !ok {
+				return false
+			}
+			placeholder := c.internNominal(decl.Name().Text()+"."+stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.resolving[stmt] = placeholder
+			tid, ok := c.lowerInterface(f, stmt, 0)
+			delete(c.resolving, stmt)
+			c.typeParamEnv = prev
+			if !ok {
+				return false
+			}
+			c.arena.dataB[placeholder] = tid
+		case ast.KindTypeAliasDeclaration:
+			if reqUse != 0 && hasUnusedTypeParam(stmt) {
+				return false
+			}
+			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
+			if !ok {
+				return false
+			}
+			placeholder := c.internNominal("alias:"+decl.Name().Text()+"."+stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.resolving[stmt] = placeholder
+			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
+			delete(c.resolving, stmt)
+			c.typeParamEnv = prev
+			if !ok {
+				return false
+			}
+			c.arena.dataB[placeholder] = tid
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
@@ -1024,7 +1201,17 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "BigInt":
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tNumber, c.tBigInt, c.tBoolean)}, 1, c.tBigInt, false)
 	case "String":
-		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tString, false)
+		strFn := c.addFuncType([]uint32{c.tUnknown}, 0, c.tString, false)
+		strObj := c.addRecord(
+			[]string{"fromCharCode", "fromCodePoint", "raw"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tNumber}, 0, c.tString, true),
+				c.addFuncType([]uint32{c.tNumber}, 0, c.tString, true),
+				c.addFuncType([]uint32{c.tObject, c.tUnknown}, 1, c.tString, true),
+			},
+			[]uint8{0, 0, 0},
+		)
+		tid = c.addIntersection(strFn, strObj)
 	case "Boolean":
 		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tBoolean, false)
 	case "Symbol":
@@ -1042,7 +1229,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]string{"parse", "stringify"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tString, c.tUnknown}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tUnknown, c.tUnknown, c.tUnknown}, 1, c.tString, false),
+				c.addFuncType([]uint32{c.tUnknown, c.tUnknown, c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 1, c.tString, false),
 			},
 			[]uint8{0, 0},
 		)
@@ -1144,6 +1331,13 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 			if !ok {
 				irTrace(c.file, "param %s type failed", p.Name().Text())
 				return false
+			}
+			if p.Initializer() != nil {
+				tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot}
+				initT, okI := tmpCtx.lowerExprWithHint(p.Initializer(), pt, 0)
+				if !okI || !c.arena.isSubtype(initT, pt, 32) {
+					return false
+				}
 			}
 		} else if p.Initializer() != nil {
 			tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot}
