@@ -26,6 +26,8 @@ inline_for_extraction let tk_type_param   : (v:U8.t{U8.v v == 12}) = 12uy
 
 inline_for_extraction let flag_readonly    : (v:U8.t{U8.v v == 1}) = 1uy
 inline_for_extraction let flag_optional    : (v:U8.t{U8.v v == 2}) = 2uy
+inline_for_extraction let flag_alias       : (v:U8.t{U8.v v == 8}) = 8uy
+inline_for_extraction let flag_any_func    : (v:U8.t{U8.v v == 16}) = 16uy
 inline_for_extraction let invalid_id       : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 inline_for_extraction let key_index_string : (v:U32.t{U32.v v == 0xfffffff0}) = 0xfffffff0ul
 
@@ -195,6 +197,9 @@ fn rec is_subtype
       true
     } else if (ka = tk_any || ka = tk_unknown || kb = tk_never) {
       false
+    } else if (kb = tk_nominal && U8.logand fb flag_alias <> 0uy && db2 <> invalid_id) {
+      is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                 n_types n_elems n_props src db2 next_fuel
     } else if (ka = tk_union) {
       // A | B <: T iff every member of A | B is <: T
       if (not (range_fits da1 da2 n_elems) || da2 = 0ul) {
@@ -463,7 +468,9 @@ fn rec is_subtype
     } else if (ka = tk_function && kb = tk_function) {
       // elems[start..start+param_count-1] = params, elems[start+param_count] = return type
       // masks[id] = required_param_count (lower 32 bits)
-      if (U32.eq da2 0xfffffffful || U32.eq db2 0xfffffffful) {
+      if (U8.logand fb flag_any_func <> 0uy) {
+        true
+      } else if (U32.eq da2 0xfffffffful || U32.eq db2 0xfffffffful) {
         false
       } else {
         let sa_total = U32.add da2 1ul;

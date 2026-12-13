@@ -460,6 +460,14 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 		}
 	}
+	checkedFns := map[*ast.Node]bool{}
+	for _, stmt := range f.Statements.Nodes {
+		if stmt.Kind == ast.KindFunctionDeclaration && stmt.Body() != nil && stmt.Type() == nil {
+			if c.checkFunctionDecl(stmt) {
+				checkedFns[stmt] = true
+			}
+		}
+	}
 	for _, stmt := range f.Statements.Nodes {
 		if stmt.Kind == ast.KindVariableStatement && !checkedVars[stmt] {
 			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
@@ -494,7 +502,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			checkedDecls++
 			continue
 		case ast.KindFunctionDeclaration:
-			if stmt.Body() == nil {
+			if stmt.Body() == nil || checkedFns[stmt] {
 				checkedDecls++
 				continue
 			}
@@ -1001,14 +1009,38 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						c.valCache[decl] = ft
 						return ft, true
 					}
-				} else if init.Kind == ast.KindArrowFunction && init.Body() != nil && init.Body().Kind == ast.KindCallExpression {
-					ce := init.Body().AsCallExpression()
-					if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
-						ce.Expression.Expression().Text() == "Object" && ast.IsIdentifier(ce.Expression.Name()) && ce.Expression.Name().Text() == "create" {
+				} else if init.Kind == ast.KindArrowFunction && init.Body() != nil {
+					var inferredRet uint32 = invalidIRID
+					body := ast.SkipParentheses(init.Body())
+					switch body.Kind {
+					case ast.KindCallExpression:
+						ce := body.AsCallExpression()
+						if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
+							ce.Expression.Expression().Text() == "Object" && ast.IsIdentifier(ce.Expression.Name()) && ce.Expression.Name().Text() == "create" {
+							inferredRet = c.tAny
+						}
+					case ast.KindBinaryExpression:
+						switch body.AsBinaryExpression().OperatorToken.Kind {
+						case ast.KindLessThanToken, ast.KindGreaterThanToken, ast.KindLessThanEqualsToken, ast.KindGreaterThanEqualsToken,
+							ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+							ast.KindInstanceOfKeyword, ast.KindInKeyword:
+							inferredRet = c.tBoolean
+						}
+					case ast.KindPrefixUnaryExpression:
+						if body.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
+							inferredRet = c.tBoolean
+						}
+					case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
+						inferredRet = c.tString
+					case ast.KindNumericLiteral:
+						inferredRet = c.tNumber
+					case ast.KindTrueKeyword, ast.KindFalseKeyword:
+						inferredRet = c.tBoolean
+					}
+					if inferredRet != invalidIRID {
 						if ft, ok := c.lowerSignatureType(f, init, nil, 0); ok {
-							// Patch return type from void to any (Object.create returns any).
 							st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
-							c.arena.elems[st+cnt] = c.tAny
+							c.arena.elems[st+cnt] = inferredRet
 							c.valCache[decl] = ft
 							return ft, true
 						}

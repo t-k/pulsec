@@ -232,6 +232,9 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return pt, true
 			}
 		}
+		if k == tkNominal && c.arena.dataA[tid] == c.nominals["Uint8Array"] && (name == "subarray" || name == "slice") {
+			return c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, tid, false), true
+		}
 		if k == tkArray || k == tkTuple {
 			if pt, ok := c.lookupArrayProp(tid, name); ok {
 				return pt, true
@@ -1995,7 +1998,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		return c.internNominal("MessageEvent", rec, dataT), true
 	case "Function":
 		if len(typeArgs) == 0 {
-			return c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true
+			ft := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true)
+			c.arena.flags[ft] |= flagAnyFunc
+			return ft, true
 		}
 	case "PropertyKey":
 		if len(typeArgs) == 0 {
@@ -2314,7 +2319,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 					constraintTID = ct
 				}
 			}
-			if tpDecl.DefaultType != nil {
+			if tpDecl.DefaultType != nil && tpDecl.Constraint == nil {
 				if dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1); ok {
 					newEnv[tp.Name().Text()] = dt
 					continue
@@ -3028,6 +3033,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			declFile = f
 		}
 	}
+	if decl == nil && callerFile == c.file {
+		if imp := c.imported[name]; imp != nil {
+			decl = imp
+			declFile = c.importFile[name]
+		}
+	}
 	if decl == nil {
 		decl, declFile = c.resolveAmbientDecl(name)
 	}
@@ -3174,6 +3185,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			return prev, true
 		}
 		placeholder := c.internNominal("alias:"+name, invalidIRID, invalidIRID)
+		if len(tps) == 0 {
+			c.arena.flags[placeholder] |= flagAlias
+		}
 		if decl.Type() != nil && decl.Type().Kind == ast.KindConditionalType {
 			placeholder = c.tNever
 		}
@@ -3200,6 +3214,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 	case ast.KindInterfaceDeclaration:
 		if prev, active := c.resolving[decl]; active {
 			return prev, true
+		}
+		if len(c.resolving) > 0 && declFile != c.file && len(decl.Members()) >= 20 {
+			if cached, ok := c.classDefaultCache[decl]; ok {
+				return cached, true
+			}
 		}
 		// Reserve a nominal placeholder before recursing so self-referential interfaces (fluent builders) terminate.
 		placeholder := c.internNominal(name, invalidIRID, invalidIRID)
@@ -3236,6 +3255,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			c.typeCache[decl] = recTID
 		} else if useGenericCache {
 			c.genericCache[gKey] = recTID
+		}
+		if len(c.resolving) > 0 && declFile != c.file && len(decl.Members()) >= 20 {
+			c.classDefaultCache[decl] = recTID
 		}
 		return recTID, true
 	case ast.KindEnumDeclaration:

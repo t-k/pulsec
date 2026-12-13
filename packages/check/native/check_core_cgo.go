@@ -195,6 +195,8 @@ const (
 	flagReadonly uint8  = C.PULSEC_FLAG_READONLY
 	flagOptional uint8  = C.PULSEC_FLAG_OPTIONAL
 	flagRest     uint8  = C.PULSEC_FLAG_REST
+	flagAlias    uint8  = 8
+	flagAnyFunc  uint8  = 16
 	invalidIRID  uint32 = C.PULSEC_INVALID_ID
 
 	keyIndexString uint32 = C.PULSEC_KEY_INDEX_STRING

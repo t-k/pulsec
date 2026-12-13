@@ -186,6 +186,23 @@ PulsecTypeOps_is_subtype(
       return true;
     else if (ka == 1U || ka == 2U || kb == 0U)
       return false;
+    else if (kb == 11U && ((uint32_t)fb & 8U & 0xFFU) != 0U && db2 != 0xffffffffU)
+      return
+        PulsecTypeOps_is_subtype(kinds,
+          flags,
+          masks,
+          data_a,
+          data_b,
+          elems,
+          prop_keys,
+          prop_types,
+          prop_flags,
+          n_types,
+          n_elems,
+          n_props,
+          src,
+          db2,
+          next_fuel);
     else if (ka == 7U)
     {
       if (!PulsecTypeOps_range_fits(da1, da2, n_elems) || da2 == 0U)
@@ -619,7 +636,9 @@ PulsecTypeOps_is_subtype(
     }
     else if (ka == 10U && kb == 10U)
     {
-      if (da2 == 0xffffffffU || db2 == 0xffffffffU)
+      if (((uint32_t)fb & 16U & 0xFFU) != 0U)
+        return true;
+      else if (da2 == 0xffffffffU || db2 == 0xffffffffU)
         return false;
       else
       {

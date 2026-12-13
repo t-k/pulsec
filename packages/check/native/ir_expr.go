@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -384,8 +385,8 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				if !ok {
 					return 0, false
 				}
-				if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray {
-					memberTypes = append(memberTypes, f.c.arena.dataA[st])
+				if elT := f.c.iterableElemType(st, 0); elT != f.c.tUnknown {
+					memberTypes = append(memberTypes, elT)
 					continue
 				}
 				return 0, false
@@ -549,6 +550,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				return 0, false
 			}
 			f.prog.emit(opCheckSubtype, rhs, pt, 0)
+			if key := propAccessKey(be.Left); key != "" {
+				f.setPropNarrow(key, rhs)
+			}
 			return rhs, true
 		}
 		if ast.IsElementAccessExpression(be.Left) {
@@ -963,9 +967,11 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 		ne := e.AsNewExpression()
 		if ast.IsIdentifier(ne.Expression) && ne.TypeArguments == nil {
 			nm := ne.Expression.Text()
-			if (nm == "WeakMap" || nm == "Map" || nm == "Set" || nm == "WeakSet") &&
-				int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkNominal &&
-				f.c.arena.dataA[effHint] == f.c.nominals[nm] {
+			if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkNominal &&
+				f.c.nominals[nm] != 0 && f.c.arena.dataA[effHint] == f.c.nominals[nm] {
+				if f.c.imported[nm] != nil {
+					f.c.importUsed[nm] = true
+				}
 				if ne.Arguments != nil {
 					for _, arg := range ne.Arguments.Nodes {
 						if _, ok := f.lowerExpr(arg, depth+1); !ok {
@@ -1321,7 +1327,7 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		return retT, true
 	}
 	if len(typeArgs) > 0 && name != "Uint8Array" && name != "Promise" && name != "ReadableStream" && name != "TransformStream" &&
-		(f.c.imported[name] == nil || !ast.IsClassDeclaration(f.c.imported[name])) {
+		f.vars[name] == nil && (f.c.imported[name] == nil || !ast.IsClassDeclaration(f.c.imported[name])) {
 		return 0, false
 	}
 	if v := f.vars[name]; v != nil {
@@ -1377,6 +1383,11 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		retT, ok := f.c.arena.checkCall(ctorT, argTIDs, 32)
 		if !ok {
 			return 0, false
+		}
+		if len(typeArgs) > 0 {
+			if instT, okI := f.c.resolveDeclaredTypeIn(f.c.file, f.c.importFile[name], name, typeArgs, 0); okI {
+				return instT, true
+			}
 		}
 		return retT, true
 	}
@@ -2191,8 +2202,23 @@ fallbackCall:
 		}
 		rets := make([]uint32, 0, ucnt)
 		ok = true
+		anyAcceptedFull := false
 		for ui := uint32(0); ui < ucnt; ui++ {
-			rt, okU := f.c.arena.checkCall(f.c.arena.elems[ust+ui], argTIDs, 32)
+			m := f.c.arena.elems[ust+ui]
+			if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
+				(f.c.arena.flags[m]&flagRest != 0 || uint32(len(argTIDs)) <= f.c.arena.dataB[m]) {
+				anyAcceptedFull = true
+				break
+			}
+		}
+		for ui := uint32(0); ui < ucnt; ui++ {
+			m := f.c.arena.elems[ust+ui]
+			callArgs := argTIDs
+			if anyAcceptedFull && int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
+				f.c.arena.flags[m]&flagRest == 0 && uint32(len(argTIDs)) > f.c.arena.dataB[m] {
+				callArgs = argTIDs[:f.c.arena.dataB[m]]
+			}
+			rt, okU := f.c.arena.checkCall(m, callArgs, 32)
 			if !okU {
 				ok = false
 				break
@@ -2435,7 +2461,8 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	}
 	for i, p := range params {
 		isObjBind := p.Name() != nil && p.Name().Kind == ast.KindObjectBindingPattern
-		if !ast.IsIdentifier(p.Name()) && !isObjBind {
+		isArrBind := p.Name() != nil && p.Name().Kind == ast.KindArrayBindingPattern
+		if !ast.IsIdentifier(p.Name()) && !isObjBind && !isArrBind {
 			return 0, false
 		}
 		pd := p.AsParameterDeclaration()
@@ -2522,6 +2549,36 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 				subVars[be.Name().Text()] = &irVar{slot: slot, declTID: propT, flowTID: propT, mutable: true}
 				subProg.emit(opDecl, slot, propT, (propT<<8)|uint32(vfMutable))
 			}
+		} else if isArrBind {
+			for idxEl, elem := range p.Name().Elements() {
+				if elem.Kind == ast.KindOmittedExpression {
+					continue
+				}
+				be := elem.AsBindingElement()
+				if be.DotDotDotToken != nil || !ast.IsIdentifier(be.Name()) {
+					return 0, false
+				}
+				elT, _, okE := f.c.checkIndexDist(bodyPT, f.c.addNumberLiteral(strconv.Itoa(idxEl)), 0)
+				if !okE {
+					return 0, false
+				}
+				if be.Initializer != nil {
+					defT, okD := f.lowerExprWithHint(be.Initializer, elT, depth+1)
+					if !okD {
+						return 0, false
+					}
+					elT = f.c.addUnion(f.c.stripNullish(elT, irMaskUndefined), defT)
+				}
+				slot := nextSlot
+				nextSlot++
+				bName := be.Name().Text()
+				subVars[bName] = &irVar{slot: slot, declTID: elT, flowTID: elT, mutable: true}
+				pFlags := uint32(vfMutable)
+				if f.c.program.Options().NoUnusedParameters.IsTrue() && !strings.HasPrefix(bName, "_") {
+					pFlags |= uint32(vfRequireUsed)
+				}
+				subProg.emit(opDecl, slot, elT, (elT<<8)|pFlags)
+			}
 		} else {
 			slot := nextSlot
 			nextSlot++
@@ -2573,15 +2630,28 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	if fn.Kind == ast.KindArrowFunction {
 		subThis = f.thisTID
 	}
+	if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil && ast.IsIdentifier(fn.Name()) {
+		fnName := fn.Name().Text()
+		selfRet := expectedRet
+		if isAsync {
+			selfRet = f.c.internNominal("Promise", invalidIRID, selfRet)
+		}
+		selfFn := f.c.addFuncType(pTIDs, req, selfRet, hasRest)
+		slot := nextSlot
+		nextSlot++
+		subVars[fnName] = &irVar{slot: slot, declTID: selfFn, flowTID: selfFn, mutable: false}
+		subProg.emit(opDecl, slot, selfFn, (selfFn<<8)|0)
+	}
 	subCtx := &irFuncCtx{
-		c:           f.c,
-		prog:        &subProg,
-		vars:        subVars,
-		nextSlot:    &nextSlot,
-		expectedRet: expectedRet,
-		retHint:     retHint,
-		isAsync:     isAsync,
-		isGenerator: isGen,
+		c:              f.c,
+		prog:           &subProg,
+		vars:           subVars,
+		nextSlot:       &nextSlot,
+		expectedRet:    expectedRet,
+		retHint:        retHint,
+		isAsync:        isAsync,
+		isGenerator:    isGen,
+		constBoolConds: f.constBoolConds,
 		reqUse:      f.reqUse,
 		inferRet:    inferRet,
 		thisTID:     subThis,

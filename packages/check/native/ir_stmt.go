@@ -196,6 +196,26 @@ func (f *irFuncCtx) joinFlow(a, b map[string]irFlowState) {
 			f.prog.emit(opNarrow, v.slot, joined, 0)
 		}
 	}
+	f.propNarrows = nil
+	for k, sa := range a {
+		if len(k) > 1 && k[0] == '\x00' {
+			if sb, okB := b[k]; okB {
+				joined := sa.flowTID
+				if sa.flowTID != sb.flowTID {
+					if sa.flowTID == f.c.tAny || sb.flowTID == f.c.tAny {
+						joined = f.c.tAny
+					} else if f.c.arena.isSubtype(sa.flowTID, sb.flowTID, 32) {
+						joined = sb.flowTID
+					} else if f.c.arena.isSubtype(sb.flowTID, sa.flowTID, 32) {
+						joined = sa.flowTID
+					} else {
+						joined = f.c.addUnion(sa.flowTID, sb.flowTID)
+					}
+				}
+				f.setPropNarrow(k[1:], joined)
+			}
+		}
+	}
 }
 
 func (f *irFuncCtx) declareVar(name string, declTID, initTID uint32, mutable bool) bool {
@@ -1450,6 +1470,19 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken {
 			f.narrowNullishCmp(be.Left, be.Right, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
 			f.narrowNullishCmp(be.Right, be.Left, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
+			if key := propAccessKey(be.Left); key != "" && (be.Right.Kind == ast.KindNullKeyword || (ast.IsIdentifier(be.Right) && be.Right.Text() == "undefined")) {
+				if curT, ok := f.peekPropType(be.Left); ok {
+					mask := irMaskNullish
+					if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
+						if be.Right.Kind == ast.KindNullKeyword {
+							mask = irMaskNull
+						} else {
+							mask = irMaskUndefined
+						}
+					}
+					f.setPropNarrow(key, f.c.stripNullish(curT, mask))
+				}
+			}
 		}
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
