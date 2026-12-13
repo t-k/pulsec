@@ -3105,9 +3105,9 @@ func (c *irModuleChecker) makeMapType(kt, vt uint32) uint32 {
 			c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
 			c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
 			c.addFuncType(nil, 0, c.tVoid, false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, entryTuple), false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, kt), false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, vt), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(entryTuple), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(kt), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(vt), false),
 			c.addFuncType([]uint32{c.addFuncType([]uint32{vt, kt}, 1, c.tVoid, false)}, 1, c.tVoid, false),
 		},
 		[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -3127,9 +3127,9 @@ func (c *irModuleChecker) makeSetType(vt uint32) uint32 {
 			c.addFuncType([]uint32{vt}, 1, c.tBoolean, false),
 			c.addFuncType([]uint32{vt}, 1, c.tBoolean, false),
 			c.addFuncType(nil, 0, c.tVoid, false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, entryTuple), false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, vt), false),
-			c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, vt), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(entryTuple), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(vt), false),
+			c.addFuncType(nil, 0, c.makeIteratorObject(vt), false),
 			c.addFuncType([]uint32{c.addFuncType([]uint32{vt, vt}, 1, c.tVoid, false)}, 1, c.tVoid, false),
 		},
 		[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -3294,8 +3294,16 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 					return 0, false
 				}
 				var okP bool
-				pt, _, okP = c.arena.lookupProp(recvTID, c.internKey(propName), 32)
+				pt, okP = c.lookupProp(recvTID, propName)
 				if !okP {
+					return 0, false
+				}
+			case ast.KindBinaryExpression:
+				be := initNode.AsBinaryExpression()
+				switch be.OperatorToken.Kind {
+				case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken, ast.KindPercentToken:
+					pt = c.tNumber
+				default:
 					return 0, false
 				}
 			case ast.KindObjectLiteralExpression:
