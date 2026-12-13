@@ -626,6 +626,12 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					}
 				}
 			}
+			if init.Kind == ast.KindAsExpression {
+				if at, ok := c.lowerTypeNode(f, init.AsAsExpression().Type, 0); ok {
+					c.valCache[decl] = at
+					return at, true
+				}
+			}
 			if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.AsNewExpression().Expression) {
 				if bt, ok := c.lowerBuiltinTypeRef(f, init.AsNewExpression().Expression.Text(), nil, 0); ok {
 					c.valCache[decl] = bt
@@ -645,7 +651,15 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 		}
 	case ast.KindClassDeclaration:
-		instNom := c.internNominal(decl.Name().Text(), c.tError, invalidIRID)
+		instNom, ok := c.resolveDeclaredTypeIn(f, f, decl.Name().Text(), nil, 0)
+		if !ok {
+			instNom = c.internNominal(decl.Name().Text(), c.tError, invalidIRID)
+		} else if len(ast.GetExtendsHeritageClauseElements(decl)) > 0 {
+			// If class extends Error (directly or via JOSEError), keep Error base if no members overrode it.
+			if int(instNom) < len(c.arena.kinds) && c.arena.kinds[instNom] == tkNominal && c.arena.dataB[instNom] == c.tObject {
+				c.arena.dataB[instNom] = c.tError
+			}
+		}
 		// Check if class has an explicit constructor; otherwise default to Error-compatible constructor.
 		var ctorTID uint32
 		for _, m := range decl.Members() {
@@ -737,6 +751,8 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly},
 		)
 		tid = c.addIntersection(fnSym, symRec)
+	case "structuredClone":
+		tid = c.addFuncType([]uint32{c.tUnknown, c.tObject}, 1, c.tUnknown, false)
 	case "JSON":
 		tid = c.addRecord(
 			[]string{"parse", "stringify"},

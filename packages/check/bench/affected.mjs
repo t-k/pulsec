@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 15 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 13 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -386,6 +386,12 @@ const diagnostics = {
     ['jws/general/verify.ts', 'prepareVerify(options)', 'prepareVerify(42)'],
     ['jws/general/verify.ts', 'snapshotSignature(signature, payload)', 'snapshotSignature(42, payload)'],
     ['jws/general/verify.ts', 'payloadEncodings === 3', "payloadEncodings === '3'"],
+    ['lib/jws_sign.ts', 'validateCritDuplicates(JWSInvalid, protectedHeader)', 'validateCritDuplicates(42, protectedHeader)'],
+    ['lib/jws_sign.ts', 'isDisjoint(protectedHeader, unprotectedHeader)', 'isDisjoint(42, unprotectedHeader)'],
+    ['lib/jws_sign.ts', 'return [jws, b64]', 'return [jws, 42]'],
+    ['lib/jws_verify.ts', 'validateAlgorithms(\'algorithms\', options.algorithms)', 'validateAlgorithms(42, options.algorithms)'],
+    ['lib/jws_verify.ts', 'parseProtectedHeader(encodedProtectedHeader)', 'parseProtectedHeader(42)'],
+    ['lib/jws_verify.ts', 'checkModulusLength(entry.alg, cryptoKey)', 'checkModulusLength(42, cryptoKey)'],
     ['key/generate_secret.ts', 'keyLengthBits = +alg.slice(-3)', "keyLengthBits = 'bad'"],
     ['key/generate_secret.ts', 'options?.extractable', 'options?.missing'],
     ['key/generate_secret.ts', 'unsupportedAlg(algArgument)', 'unsupportedAlg(42)'],

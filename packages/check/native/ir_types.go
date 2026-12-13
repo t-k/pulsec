@@ -182,6 +182,24 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return pt, true
 			}
 		}
+		if k == tkNominal && c.arena.dataA[tid] == c.nominals["Promise"] {
+			arg := uint32(c.arena.masks[tid])
+			if arg == invalidIRID || int(arg) >= len(c.arena.kinds) {
+				arg = c.tUnknown
+			}
+			switch name {
+			case "then":
+				onFul := c.addUnion(c.addFuncType([]uint32{arg}, 1, c.tUnknown, false), c.tUndefined, c.tNull)
+				onRej := c.addUnion(c.addFuncType([]uint32{c.tAny}, 1, c.tUnknown, false), c.tUndefined, c.tNull)
+				return c.addFuncType([]uint32{onFul, onRej}, 0, c.internNominal("Promise", invalidIRID, arg), false), true
+			case "catch":
+				onRej := c.addUnion(c.addFuncType([]uint32{c.tAny}, 1, c.tUnknown, false), c.tUndefined, c.tNull)
+				return c.addFuncType([]uint32{onRej}, 0, c.internNominal("Promise", invalidIRID, arg), false), true
+			case "finally":
+				onFin := c.addUnion(c.addFuncType(nil, 0, c.tVoid, false), c.tUndefined, c.tNull)
+				return c.addFuncType([]uint32{onFin}, 0, tid, false), true
+			}
+		}
 	}
 	kid := c.internKey(name)
 	pt, pf, ok := c.arena.lookupProp(tid, kid, 32)
@@ -561,27 +579,41 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		tq := n.AsTypeQueryNode()
 		if ast.IsIdentifier(tq.ExprName) {
 			name := tq.ExprName.Text()
-			if tid, ok := c.moduleVals[name]; ok {
-				return tid, true
-			}
-			if decl := c.imported[name]; decl != nil {
-				c.importUsed[name] = true
-				if tid, ok := c.resolveDeclValueType(c.importFile[name], decl); ok {
+			if f == c.file {
+				if tid, ok := c.moduleVals[name]; ok {
 					return tid, true
 				}
+				if decl := c.imported[name]; decl != nil {
+					c.importUsed[name] = true
+					if tid, ok := c.resolveDeclValueType(c.importFile[name], decl); ok {
+						return tid, true
+					}
+				}
 			}
-			if tid, ok := c.lookupBuiltinGlobal(name); ok {
-				return tid, true
-			}
-			// Check local variable declaration in `f` (including merged `const x; type x = typeof x`).
+			// Check local variable/function/class or import declaration in `f`.
 			if f != nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) >= 1 {
 				for _, d := range f.Locals[name].Declarations {
 					if ast.IsVariableDeclaration(d) || ast.IsFunctionDeclaration(d) || ast.IsClassDeclaration(d) {
 						if tid, ok := c.resolveDeclValueType(f, d); ok {
 							return tid, true
 						}
+					} else if ast.IsImportSpecifier(d) {
+						impDecl := d.Parent.Parent.Parent
+						if ast.IsImportDeclaration(impDecl) {
+							target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
+							if target != nil {
+								if exp := uniqueExport(target, originalName(d)); exp != nil {
+									if tid, ok := c.resolveDeclValueType(target, exp); ok {
+										return tid, true
+									}
+								}
+							}
+						}
 					}
 				}
+			}
+			if tid, ok := c.lookupBuiltinGlobal(name); ok {
+				return tid, true
 			}
 		}
 		return 0, false
@@ -989,17 +1021,19 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 			kt, ok1 := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			vt, ok2 := c.lowerTypeNode(f, typeArgs[1], depth+1)
 			if ok1 && ok2 {
+				wmNom := c.internNominal("WeakMap", invalidIRID, vt)
 				wmRec := c.addRecord(
 					[]string{"get", "set", "has", "delete"},
 					[]uint32{
 						c.addFuncType([]uint32{kt}, 1, c.addUnion(vt, c.tUndefined), false),
-						c.addFuncType([]uint32{kt, vt}, 2, c.tObject, false),
+						c.addFuncType([]uint32{kt, vt}, 2, wmNom, false),
 						c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
 						c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
 					},
 					[]uint8{0, 0, 0, 0},
 				)
-				return c.internNominal("WeakMap", wmRec, vt), true
+				c.arena.dataB[wmNom] = wmRec
+				return wmNom, true
 			}
 		}
 	case "WeakSet":
@@ -1927,9 +1961,40 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		c.currentThisTID = prevThis
 		delete(c.resolving, decl)
+		var baseChain []uint32
 		if len(pKeys) > 0 {
-			recTID := c.addRecordKeys(pKeys, pTIDs, pFlags)
-			c.arena.dataB[placeholder] = recTID
+			baseChain = append(baseChain, c.addRecordKeys(pKeys, pTIDs, pFlags))
+		}
+		for _, ext := range ast.GetExtendsHeritageClauseElements(decl) {
+			en := ast.GetHeritageClauseElementName(ext)
+			if en != nil && ast.IsIdentifier(en) {
+				bName := en.Text()
+				if bName == "Error" || bName == "TypeError" || bName == "RangeError" || bName == "SyntaxError" {
+					baseChain = append(baseChain, c.tError)
+				} else if bt, ok := c.resolveDeclaredTypeIn(declFile, declFile, bName, ext.TypeArguments(), depth+1); ok {
+					baseChain = append(baseChain, bt)
+				}
+			}
+		}
+		for _, impl := range ast.GetImplementsHeritageClauseElements(decl) {
+			in := ast.GetHeritageClauseElementName(impl)
+			if in != nil && ast.IsIdentifier(in) {
+				if it, ok := c.resolveDeclaredTypeIn(declFile, declFile, in.Text(), impl.TypeArguments(), depth+1); ok {
+					baseChain = append(baseChain, it)
+				}
+			} else if in != nil && ast.IsPropertyAccessExpression(in) {
+				pa := in.AsPropertyAccessExpression()
+				if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+					if ns := c.resolveNamespace(declFile, pa.Expression.Text()); ns != nil {
+						if it, ok := c.resolveDeclaredTypeIn(declFile, ns, pa.Name().Text(), impl.TypeArguments(), depth+1); ok {
+							baseChain = append(baseChain, it)
+						}
+					}
+				}
+			}
+		}
+		if len(baseChain) > 0 {
+			c.arena.dataB[placeholder] = c.addIntersection(baseChain...)
 		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
