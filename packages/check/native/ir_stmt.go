@@ -3063,6 +3063,12 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
 	case "RegExp":
 		targetTID = f.c.tRegExp
+	case "Boolean":
+		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+	case "Number":
+		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+	case "String":
+		targetTID = f.c.tStringProto
 	case "Set":
 		targetTID = f.c.makeSetType(f.c.tAny)
 	case "Map":
@@ -3114,6 +3120,12 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
 	case "RegExp":
 		targetTID = f.c.tRegExp
+	case "Boolean":
+		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+	case "Number":
+		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+	case "String":
+		targetTID = f.c.tStringProto
 	case "Set":
 		targetTID = f.c.makeSetType(f.c.tAny)
 	case "Map":
@@ -3349,6 +3361,9 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 		return
 	}
 	narrowed := predTID
+	if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkTypeParam {
+		narrowed = f.c.addIntersection(curFlow, predTID)
+	}
 	if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkUnion {
 		st, cnt := f.c.arena.dataA[curFlow], f.c.arena.dataB[curFlow]
 		var kept []uint32

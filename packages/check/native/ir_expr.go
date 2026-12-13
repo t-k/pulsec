@@ -1965,8 +1965,9 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 }
 
 func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, depth int) (uint32, bool) {
-	if ast.IsPropertyAccessExpression(ne.Expression) {
-		pa := ne.Expression.AsPropertyAccessExpression()
+	ctorExpr := ast.SkipParentheses(ne.Expression)
+	if ast.IsPropertyAccessExpression(ctorExpr) {
+		pa := ctorExpr.AsPropertyAccessExpression()
 		if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "Intl" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "Segmenter" {
 			if ne.Arguments != nil {
 				for _, arg := range ne.Arguments.Nodes {
@@ -1977,15 +1978,53 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			}
 			return f.c.makeIntlSegmenter(), true
 		}
+	}
+	if !ast.IsIdentifier(ctorExpr) {
+		ctorT, ok := f.lowerExpr(ctorExpr, depth+1)
+		if !ok {
+			return 0, false
+		}
+		var argTIDs []uint32
+		if ne.Arguments != nil {
+			for _, arg := range ne.Arguments.Nodes {
+				at, okA := f.lowerExpr(arg, depth+1)
+				if !okA {
+					return 0, false
+				}
+				argTIDs = append(argTIDs, at)
+			}
+		}
+		if ctorT == f.c.tAny {
+			return f.c.tAny, true
+		}
+		if newFn, _, okN := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32); okN {
+			return f.c.arena.checkCall(newFn, argTIDs, 32)
+		}
+		if int(ctorT) < len(f.c.arena.kinds) && f.c.arena.kinds[ctorT] == tkFunction {
+			return f.c.arena.checkCall(ctorT, argTIDs, 32)
+		}
 		return 0, false
 	}
-	if !ast.IsIdentifier(ne.Expression) {
-		return 0, false
-	}
-	name := ne.Expression.Text()
+	name := ctorExpr.Text()
 	var typeArgs []*ast.Node
 	if ne.TypeArguments != nil {
 		typeArgs = ne.TypeArguments.Nodes
+	}
+	if name == "Boolean" || name == "Number" || name == "String" {
+		if ne.Arguments != nil {
+			for _, arg := range ne.Arguments.Nodes {
+				if _, ok := f.lowerExpr(arg, depth+1); !ok {
+					return 0, false
+				}
+			}
+		}
+		if name == "Boolean" {
+			return f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0}), true
+		}
+		if name == "Number" {
+			return f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0}), true
+		}
+		return f.c.tStringProto, true
 	}
 	if name == "Promise" {
 		resElem := f.c.tAny
@@ -3534,6 +3573,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								sigOK = false
 								break
 							}
+						} else if p.Initializer() != nil && p.Initializer().Kind == ast.KindAsExpression {
+							var okP bool
+							pt, okP = f.c.lowerTypeNode(fnFile, p.Initializer().AsAsExpression().Type, 0)
+							if !okP {
+								sigOK = false
+								break
+							}
 						} else {
 							sigOK = false
 							break
@@ -3577,6 +3623,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							if !okR {
 								sigOK = false
 							}
+						} else if inferred, okI := f.c.inferBlockReturnType(fnFile, fnDecl, 0); okI {
+							rt = inferred
 						} else if mv, okM := f.c.moduleVals[fnName]; okM && int(mv) < len(f.c.arena.kinds) && f.c.arena.kinds[mv] == tkFunction {
 							rt = f.c.arena.elems[f.c.arena.dataA[mv]+f.c.arena.dataB[mv]]
 						}

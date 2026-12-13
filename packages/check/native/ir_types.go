@@ -2453,9 +2453,15 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		return c.internNominal("Blob", blobRec, invalidIRID), true
 	case "File":
 		blobT, _ := c.lowerBuiltinTypeRef(f, "Blob", nil, depth+1)
-		return c.internNominal("File", blobT, invalidIRID), true
+		fileExtra := c.addRecord(
+			[]string{"name", "lastModified", "webkitRelativePath"},
+			[]uint32{c.tString, c.tNumber, c.tString},
+			[]uint8{flagReadonly, flagReadonly, flagReadonly},
+		)
+		return c.internNominal("File", c.addIntersection(blobT, fileExtra), invalidIRID), true
 	case "FormData":
-		fdVal := c.addUnion(c.tString, c.internNominal("File", c.internNominal("Blob", c.tObject, invalidIRID), invalidIRID))
+		fileT, _ := c.lowerBuiltinTypeRef(f, "File", nil, depth+1)
+		fdVal := c.addUnion(c.tString, fileT)
 		fdRec := c.addRecord(
 			[]string{"get", "getAll", "set", "has", "append", "delete", "forEach", "entries", "keys", "values"},
 			[]uint32{
@@ -2783,6 +2789,44 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				[]uint8{flagReadonly, flagReadonly, flagReadonly},
 			)
 			return c.addIntersection(roStrArr, rawRec), true
+		}
+	case "FlatArray":
+		if len(typeArgs) == 2 {
+			arrT, okA := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			depthT, okD := c.lowerTypeNode(f, typeArgs[1], depth+1)
+			if !okA || !okD {
+				return 0, false
+			}
+			// Extract literal depth if known; otherwise peel once or return arrT.
+			depthVal := -999
+			if int(depthT) < len(c.arena.kinds) && c.arena.kinds[depthT] == tkLiteral && c.arena.masks[depthT] == irMaskNumber {
+				da := c.arena.dataA[depthT]
+				if da <= 20 {
+					depthVal = int(da)
+				} else if int(da) < len(c.keyNames) && strings.HasPrefix(c.keyNames[da], "num:") {
+					if v, err := strconv.Atoi(strings.TrimPrefix(c.keyNames[da], "num:")); err == nil {
+						depthVal = v
+					}
+				}
+			}
+			if depthVal < 0 && depthVal != -999 {
+				return arrT, true
+			}
+			if depthVal >= 0 && depthVal <= 20 {
+				cur := arrT
+				for step := 0; step <= depthVal; step++ {
+					if int(cur) < len(c.arena.kinds) && c.arena.kinds[cur] == tkArray {
+						cur = c.arena.dataA[cur]
+					} else {
+						break
+					}
+				}
+				return cur, true
+			}
+			if int(arrT) < len(c.arena.kinds) && c.arena.kinds[arrT] == tkArray {
+				return c.arena.dataA[arrT], true
+			}
+			return arrT, true
 		}
 	case "PromiseLike":
 		if len(typeArgs) == 1 {
@@ -3449,14 +3493,8 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			return 0, false
 		}
 	} else if sigNode.Body() != nil && ast.IsBlock(sigNode.Body()) {
-		stmts := sigNode.Body().Statements()
-		if len(stmts) > 0 && stmts[len(stmts)-1].Kind == ast.KindReturnStatement {
-			retExpr := stmts[len(stmts)-1].Expression()
-			if retExpr != nil && retExpr.Kind == ast.KindAsExpression {
-				if inferred, ok := c.lowerTypeNode(f, retExpr.AsAsExpression().Type, depth+1); ok {
-					rt = inferred
-				}
-			}
+		if inferred, ok := c.inferBlockReturnType(f, sigNode, depth); ok {
+			rt = inferred
 		}
 	}
 	fnTID := c.addFuncType(pTIDs, req, rt, hasRest)
@@ -3474,6 +3512,99 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 	}
 	return fnTID, true
+}
+
+func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.Node, depth int) (uint32, bool) {
+	if sigNode == nil || sigNode.Body() == nil || !ast.IsBlock(sigNode.Body()) {
+		return 0, false
+	}
+	var inferRetExpr func(e *ast.Node) (uint32, bool)
+	inferRetExpr = func(e *ast.Node) (uint32, bool) {
+		if e == nil {
+			return 0, false
+		}
+		e = ast.SkipParentheses(e)
+		switch e.Kind {
+		case ast.KindAsExpression:
+			return c.lowerTypeNode(f, e.AsAsExpression().Type, depth+1)
+		case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindPrefixUnaryExpression:
+			if e.Kind == ast.KindPrefixUnaryExpression && e.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+				return 0, false
+			}
+			return c.tBoolean, true
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
+			return c.tString, true
+		case ast.KindNumericLiteral:
+			return c.tNumber, true
+		case ast.KindConditionalExpression:
+			ce := e.AsConditionalExpression()
+			t1, ok1 := inferRetExpr(ce.WhenTrue)
+			t2, ok2 := inferRetExpr(ce.WhenFalse)
+			if ok1 && ok2 {
+				return c.addUnion(t1, t2), true
+			}
+		case ast.KindBinaryExpression:
+			switch e.AsBinaryExpression().OperatorToken.Kind {
+			case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+				ast.KindLessThanToken, ast.KindGreaterThanToken, ast.KindLessThanEqualsToken, ast.KindGreaterThanEqualsToken,
+				ast.KindInstanceOfKeyword, ast.KindInKeyword:
+				return c.tBoolean, true
+			}
+		case ast.KindCallExpression:
+			ce := e.AsCallExpression()
+			if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
+				mName := ce.Expression.Name().Text()
+				if mName == "call" && ast.IsPropertyAccessExpression(ce.Expression.Expression()) {
+					innerPA := ce.Expression.Expression().AsPropertyAccessExpression()
+					if ast.IsIdentifier(innerPA.Name()) && innerPA.Name().Text() == "toString" {
+						return c.tString, true
+					}
+				}
+				if mName == "filter" && ast.IsCallExpression(ce.Expression.Expression()) {
+					if innerT, okI := inferRetExpr(ce.Expression.Expression()); okI {
+						return innerT, true
+					}
+				}
+				if mName == "getOwnPropertySymbols" && ast.IsIdentifier(ce.Expression.Expression()) && ce.Expression.Expression().Text() == "Object" {
+					return c.arena.addNode(tkArray, 0, 0, c.tSymbol, 0), true
+				}
+			}
+		}
+		return 0, false
+	}
+	var retParts []uint32
+	allInferred := true
+	var scanRets func(n *ast.Node)
+	scanRets = func(n *ast.Node) {
+		if n == nil || !allInferred {
+			return
+		}
+		if n.Kind == ast.KindReturnStatement {
+			re := n.AsReturnStatement().Expression
+			if re == nil {
+				retParts = append(retParts, c.tUndefined)
+				return
+			}
+			if t, ok := inferRetExpr(re); ok {
+				retParts = append(retParts, t)
+			} else {
+				allInferred = false
+			}
+			return
+		}
+		if n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindArrowFunction {
+			return
+		}
+		n.ForEachChild(func(ch *ast.Node) bool {
+			scanRets(ch)
+			return !allInferred
+		})
+	}
+	scanRets(sigNode.Body())
+	if allInferred && len(retParts) > 0 {
+		return c.addUnion(retParts...), true
+	}
+	return 0, false
 }
 
 func (c *irModuleChecker) omitRecordKeys(tid uint32, omitted []uint32) uint32 {
