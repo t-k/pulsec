@@ -440,7 +440,7 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 	uninitProps := map[string]bool{}
 	if strictPropInit {
 		for _, m := range cls.Members() {
-			if m.Kind != ast.KindPropertyDeclaration || hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindDeclareKeyword) {
+			if m.Kind != ast.KindPropertyDeclaration || hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindDeclareKeyword) || hasModifier(m, ast.KindAbstractKeyword) {
 				continue
 			}
 			pd := m.AsPropertyDeclaration()

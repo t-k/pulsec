@@ -215,11 +215,17 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			if !ast.IsIdentifier(pu.Operand) {
 				return 0, false
 			}
-			v := f.vars[pu.Operand.Text()]
-			if v == nil || !v.mutable {
+			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 				return 0, false
 			}
-			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
+			v := f.vars[pu.Operand.Text()]
+			if v == nil {
+				if modTID, okM := f.c.moduleVals[pu.Operand.Text()]; okM && f.c.moduleMutable[pu.Operand.Text()] && f.c.arena.isSubtype(f.c.tNumber, modTID, 32) {
+					return f.c.tNumber, true
+				}
+				return 0, false
+			}
+			if !v.mutable {
 				return 0, false
 			}
 			f.prog.emit(opAssign, v.slot, f.c.tNumber, 0)
@@ -234,19 +240,32 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 			return 0, false
 		}
-		if ast.IsIdentifier(pu.Operand) {
-			v := f.vars[pu.Operand.Text()]
-			if v == nil || !v.mutable {
+		operand := pu.Operand
+		for operand != nil && (operand.Kind == ast.KindNonNullExpression || operand.Kind == ast.KindParenthesizedExpression) {
+			operand = operand.Expression()
+		}
+		if ast.IsIdentifier(operand) {
+			v := f.vars[operand.Text()]
+			if v == nil {
+				if modTID, okM := f.c.moduleVals[operand.Text()]; okM && f.c.moduleMutable[operand.Text()] && f.c.arena.isSubtype(f.c.tNumber, modTID, 32) {
+					return f.c.tNumber, true
+				}
+				return 0, false
+			}
+			if !v.mutable {
 				return 0, false
 			}
 			f.prog.emit(opAssign, v.slot, f.c.tNumber, 0)
 			return f.c.tNumber, true
 		}
-		if ast.IsPropertyAccessExpression(pu.Operand) {
-			pa := pu.Operand.AsPropertyAccessExpression()
+		if ast.IsPropertyAccessExpression(operand) {
+			pa := operand.AsPropertyAccessExpression()
 			objT, okO := f.lowerExpr(pa.Expression, depth+1)
 			if !okO {
 				return 0, false
+			}
+			if pa.Name().Kind == ast.KindPrivateIdentifier {
+				objT = f.resolvePrivateRecv(objT)
 			}
 			_, fl, okP := f.c.arena.lookupProp(objT, f.c.internKey(pa.Name().Text()), 32)
 			if !okP || fl&flagReadonly != 0 {
@@ -328,8 +347,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				return nt, true
 			}
 		}
-		if pa.QuestionDotToken != nil {
-			stripped := f.c.stripNullish(recv, irMaskNullish)
+		if pa.QuestionDotToken != nil || ast.IsOptionalChain(e) {
+			mask := irMaskUndefined
+			if pa.QuestionDotToken != nil {
+				mask = irMaskNullish
+			}
+			stripped := f.c.stripNullish(recv, mask)
 			if stripped == f.c.tNever {
 				return f.c.tUndefined, true
 			}
@@ -353,8 +376,11 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if !ok1 || !ok2 {
 			return 0, false
 		}
+		isOptChain := ea.QuestionDotToken != nil || ast.IsOptionalChain(e)
 		if ea.QuestionDotToken != nil {
 			obj = f.c.stripNullish(obj, irMaskNullish)
+		} else if isOptChain {
+			obj = f.c.stripNullish(obj, irMaskUndefined)
 		}
 		el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
 		if !ok && idx == f.c.tSymbol {
@@ -388,7 +414,7 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				obj, f.c.arena.kinds[obj], idx, f.c.arena.kinds[idx], f.c.arena.masks[idx])
 			return 0, false
 		}
-		if pf&flagOptional != 0 || ea.QuestionDotToken != nil {
+		if pf&flagOptional != 0 || isOptChain {
 			el = f.c.addUnion(el, f.c.tUndefined)
 		}
 		return el, true
@@ -687,7 +713,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 	}
 	if op == ast.KindPlusEqualsToken || op == ast.KindMinusEqualsToken || op == ast.KindAsteriskEqualsToken ||
 		op == ast.KindSlashEqualsToken || op == ast.KindPercentEqualsToken || op == ast.KindBarEqualsToken ||
-		op == ast.KindAmpersandEqualsToken || op == ast.KindCaretEqualsToken {
+		op == ast.KindAmpersandEqualsToken || op == ast.KindCaretEqualsToken ||
+		op == ast.KindLessThanLessThanEqualsToken || op == ast.KindGreaterThanGreaterThanEqualsToken ||
+		op == ast.KindGreaterThanGreaterThanGreaterThanEqualsToken || op == ast.KindAsteriskAsteriskEqualsToken {
 		rhs, ok := f.lowerExpr(be.Right, depth+1)
 		if !ok {
 			return 0, false
@@ -723,6 +751,43 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			return res, true
 		}
+		if ast.IsElementAccessExpression(be.Left) {
+			ea := be.Left.AsElementAccessExpression()
+			obj, ok1 := f.lowerExpr(ea.Expression, depth+1)
+			idx, ok2 := f.lowerExpr(ea.ArgumentExpression, depth+1)
+			if !ok1 || !ok2 {
+				return 0, false
+			}
+			el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
+			if !ok || pf&flagReadonly != 0 {
+				return 0, false
+			}
+			res := rhs
+			if op == ast.KindPlusEqualsToken {
+				if !f.c.arena.checkBinaryOp(bopAdd, el, rhs, 32) {
+					return 0, false
+				}
+				if (int(el) < len(f.c.arena.masks) && f.c.arena.masks[el] == irMaskString) ||
+					(int(rhs) < len(f.c.arena.masks) && f.c.arena.masks[rhs] == irMaskString) {
+					res = f.c.tString
+				} else if f.c.arena.isSubtype(el, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
+					res = f.c.tBigInt
+				} else {
+					res = f.c.tNumber
+				}
+			} else {
+				if !f.c.arena.checkBinaryOp(bopArith, el, rhs, 32) {
+					return 0, false
+				}
+				if f.c.arena.isSubtype(el, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
+					res = f.c.tBigInt
+				} else {
+					res = f.c.tNumber
+				}
+			}
+			f.prog.emit(opCheckSubtype, res, el, 0)
+			return res, true
+		}
 		if !ast.IsIdentifier(be.Left) {
 			return 0, false
 		}
@@ -748,6 +813,8 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			if int(v.flowTID) < len(f.c.arena.masks) && f.c.arena.masks[v.flowTID] == irMaskString {
 				res = f.c.tString
+			} else if f.c.arena.isSubtype(v.flowTID, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
+				res = f.c.tBigInt
 			} else {
 				res = f.c.tNumber
 			}
@@ -759,13 +826,50 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !f.c.arena.checkBinaryOp(bopArith, v.flowTID, rhs, 32) {
 				return 0, false
 			}
-			res = f.c.tNumber
+			if f.c.arena.isSubtype(v.flowTID, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
+				res = f.c.tBigInt
+			} else {
+				res = f.c.tNumber
+			}
 		}
 		f.prog.emit(opAssign, v.slot, res, 0)
 		v.flowTID = res
 		return res, true
 	}
 	if op == ast.KindQuestionQuestionEqualsToken || op == ast.KindBarBarEqualsToken || op == ast.KindAmpersandAmpersandEqualsToken {
+		if ast.IsPropertyAccessExpression(be.Left) {
+			pa := be.Left.AsPropertyAccessExpression()
+			if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
+				return 0, false
+			}
+			recv, ok := f.lowerExpr(pa.Expression, depth+1)
+			if !ok {
+				return 0, false
+			}
+			if pa.Name().Kind == ast.KindPrivateIdentifier {
+				recv = f.resolvePrivateRecv(recv)
+			}
+			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
+				return 0, false
+			}
+			if pf&flagOptional != 0 {
+				pt = f.c.addUnion(pt, f.c.tUndefined)
+			}
+			rhs, ok := f.lowerExprWithHint(be.Right, f.c.stripNullish(pt, irMaskNullish), depth+1)
+			if !ok {
+				return 0, false
+			}
+			f.prog.emit(opCheckSubtype, rhs, pt, 0)
+			if op == ast.KindAmpersandAmpersandEqualsToken {
+				return f.c.addUnion(pt, rhs), true
+			}
+			res := f.c.addUnion(f.c.stripNullish(pt, irMaskNullish), rhs)
+			if key := propAccessKey(be.Left); key != "" {
+				f.setPropNarrow(key, res)
+			}
+			return res, true
+		}
 		if ast.IsElementAccessExpression(be.Left) {
 			ea := be.Left.AsElementAccessExpression()
 			obj, ok1 := f.lowerExpr(ea.Expression, depth+1)
@@ -813,7 +917,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		if op == ast.KindAmpersandAmpersandEqualsToken {
 			res = f.c.addUnion(v.flowTID, rhs)
 		} else {
-			res = f.c.addUnion(f.c.stripNullish(v.flowTID, irMaskNullish), rhs)
+			stripped := f.c.stripNullish(v.flowTID, irMaskNullish)
+			if stripped != f.c.tNever && f.c.arena.isSubtype(rhs, stripped, 16) {
+				res = stripped
+			} else {
+				res = f.c.addUnion(stripped, rhs)
+			}
 		}
 		f.prog.emit(opAssign, v.slot, rhs, 0)
 		f.prog.emit(opNarrow, v.slot, res, 0)
@@ -882,12 +991,18 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			(int(rt) < len(f.c.arena.masks) && f.c.arena.masks[rt] == irMaskString) {
 			return f.c.tString, true
 		}
+		if f.c.arena.isSubtype(lt, f.c.tBigInt, 16) && f.c.arena.isSubtype(rt, f.c.tBigInt, 16) {
+			return f.c.tBigInt, true
+		}
 		return f.c.tNumber, true
 	case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken, ast.KindPercentToken,
 		ast.KindAsteriskAsteriskToken, ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
 		ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken:
 		if !f.c.arena.checkBinaryOp(bopArith, lt, rt, 32) {
 			return 0, false
+		}
+		if f.c.arena.isSubtype(lt, f.c.tBigInt, 16) && f.c.arena.isSubtype(rt, f.c.tBigInt, 16) {
+			return f.c.tBigInt, true
 		}
 		return f.c.tNumber, true
 	case ast.KindInKeyword:
@@ -967,8 +1082,21 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 				return f.c.arena.addNode(tkTuple, 0, 0, st, uint32(len(members))), true
 			}
 		}
-		if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkArray && len(elems) > 0 {
-			elHint := f.c.arena.dataA[effHint]
+		var arrHint uint32 = invalidIRID
+		if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkArray {
+			arrHint = effHint
+		} else if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkUnion {
+			ust, ucnt := f.c.arena.dataA[effHint], f.c.arena.dataB[effHint]
+			for ui := uint32(0); ui < ucnt; ui++ {
+				um := f.c.arena.elems[ust+ui]
+				if int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkArray {
+					arrHint = um
+					break
+				}
+			}
+		}
+		if arrHint != invalidIRID && len(elems) > 0 {
+			elHint := f.c.arena.dataA[arrHint]
 			var memberTypes []uint32
 			allOK := true
 			for _, el := range elems {
@@ -1206,7 +1334,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 						for i := uint32(0); i < fcnt; i++ {
 							ep[i] = f.c.arena.elems[fst+i]
 						}
-						vt, okM = f.lowerFuncExprContextualWithRet(prop, ep, f.c.arena.elems[fst+fcnt], false, depth+1)
+						vt, okM = f.lowerFuncExprContextualWithRet(prop, ep, f.c.arena.elems[fst+fcnt], hasModifier(prop, ast.KindAsyncKeyword), depth+1)
 					}
 				}
 			}
@@ -1306,6 +1434,58 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 			return 0, false
 		}
 		return f.c.internNominal("Promise", invalidIRID, resElem), true
+	}
+	if name == "ReadableStream" {
+		elemT := f.c.tAny
+		if len(typeArgs) == 1 {
+			var ok bool
+			elemT, ok = f.c.lowerTypeNode(f.c.file, typeArgs[0], 0)
+			if !ok {
+				return 0, false
+			}
+		}
+		ctrlRec := f.c.addRecord(
+			[]string{"enqueue", "close", "error", "desiredSize"},
+			[]uint32{
+				f.c.addFuncType([]uint32{elemT}, 0, f.c.tVoid, false),
+				f.c.addFuncType(nil, 0, f.c.tVoid, false),
+				f.c.addFuncType([]uint32{f.c.tAny}, 0, f.c.tVoid, false),
+				f.c.addUnion(f.c.tNumber, f.c.tNull),
+			},
+			[]uint8{0, 0, 0, flagReadonly},
+		)
+		voidOrProm := f.c.addUnion(f.c.tVoid, f.c.internNominal("Promise", invalidIRID, f.c.tAny))
+		srcRec := f.c.addRecord(
+			[]string{"start", "pull", "cancel", "type", "autoAllocateChunkSize"},
+			[]uint32{
+				f.c.addFuncType([]uint32{ctrlRec}, 1, voidOrProm, false),
+				f.c.addFuncType([]uint32{ctrlRec}, 1, voidOrProm, false),
+				f.c.addFuncType([]uint32{f.c.tAny}, 0, voidOrProm, false),
+				f.c.tString,
+				f.c.tNumber,
+			},
+			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+		)
+		if ne.Arguments != nil {
+			if len(ne.Arguments.Nodes) > 2 {
+				return 0, false
+			}
+			if len(ne.Arguments.Nodes) >= 1 {
+				at, ok := f.lowerExprWithHint(ne.Arguments.Nodes[0], srcRec, depth+1)
+				if !ok || !f.c.arena.isSubtype(at, f.c.addUnion(srcRec, f.c.tUndefined), 32) {
+					return 0, false
+				}
+			}
+			if len(ne.Arguments.Nodes) >= 2 {
+				if _, ok := f.lowerExpr(ne.Arguments.Nodes[1], depth+1); !ok {
+					return 0, false
+				}
+			}
+		}
+		if len(typeArgs) > 0 {
+			return f.c.lowerBuiltinTypeRef(f.c.file, "ReadableStream", typeArgs, 0)
+		}
+		return f.c.lowerBuiltinTypeRef(f.c.file, "ReadableStream", nil, 0)
 	}
 	if name == "Set" || name == "Map" || name == "WeakMap" || name == "WeakSet" {
 		var argTIDs []uint32
@@ -1499,10 +1679,25 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		if len(typeArgs) == 1 {
 			return f.c.lowerBuiltinTypeRef(f.c.file, "Uint8Array", typeArgs, 0)
 		}
-		if len(argTIDs) == 0 || (len(argTIDs) >= 1 && (f.c.arena.isSubtype(argTIDs[0], f.c.tNumber, 32) || argTIDs[0] == f.c.tArrayBuffer)) {
+		if len(argTIDs) == 0 || (len(argTIDs) >= 1 && (f.c.arena.isSubtype(argTIDs[0], f.c.tNumber, 32) || argTIDs[0] == f.c.tArrayBuffer ||
+			(int(argTIDs[0]) < len(f.c.arena.kinds) && (f.c.arena.kinds[argTIDs[0]] == tkArray || f.c.arena.kinds[argTIDs[0]] == tkTuple)))) {
 			return f.c.internNominal("Uint8Array", f.c.arena.dataB[f.c.tUint8Array], f.c.tArrayBuffer), true
 		}
 		return f.c.tUint8Array, true
+	case "String":
+		return f.c.internNominal("String", f.c.tStringProto, invalidIRID), true
+	case "Array":
+		elemT := f.c.tAny
+		if len(typeArgs) == 1 {
+			var ok bool
+			elemT, ok = f.c.lowerTypeNode(f.c.file, typeArgs[0], 0)
+			if !ok {
+				return 0, false
+			}
+		} else if len(argTIDs) > 1 {
+			elemT = f.c.addUnion(argTIDs...)
+		}
+		return f.c.arena.addNode(tkArray, 0, 0, elemT, 0), true
 	case "ArrayBuffer":
 		if len(argTIDs) > 2 || (len(argTIDs) >= 1 && !f.c.arena.isSubtype(argTIDs[0], f.c.tNumber, 32)) {
 			return 0, false
@@ -2191,9 +2386,13 @@ fallbackCall:
 	if !ok {
 		return 0, false
 	}
-	isOptChain := ce.QuestionDotToken != nil || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil)
+	isOptChain := ce.QuestionDotToken != nil || ast.IsOptionalChain(ce.AsNode()) || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil)
 	if isOptChain {
-		calleeT = f.c.stripNullish(calleeT, irMaskNullish)
+		mask := irMaskUndefined
+		if ce.QuestionDotToken != nil || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil) {
+			mask = irMaskNullish
+		}
+		calleeT = f.c.stripNullish(calleeT, mask)
 		if calleeT == f.c.tNever {
 			return f.c.tUndefined, true
 		}
@@ -2222,11 +2421,16 @@ fallbackCall:
 				argTIDs = append(argTIDs, f.c.tAny)
 				continue
 			}
-			if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray &&
-				int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
+			if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
 				f.c.arena.flags[calleeT]&flagRest != 0 && i == len(args)-1 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
-				argTIDs = append(argTIDs, f.c.arena.dataA[st])
-				continue
+				if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray {
+					argTIDs = append(argTIDs, f.c.arena.dataA[st])
+					continue
+				}
+				if elT := f.c.iterableElemType(st, 0); elT != f.c.tUnknown {
+					argTIDs = append(argTIDs, elT)
+					continue
+				}
 			}
 			return 0, false
 		}
@@ -2833,7 +3037,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		selfFn := f.c.addFuncType(pTIDs, req, selfRet, hasRest)
 		slot := nextSlot
 		nextSlot++
-		subVars[fnName] = &irVar{slot: slot, declTID: selfFn, flowTID: selfFn, mutable: false}
+		subVars[fnName] = &irVar{slot: slot, declTID: selfFn, flowTID: selfFn, mutable: false, scopeDepth: -1}
 		subProg.emit(opDecl, slot, selfFn, (selfFn<<8)|0)
 	}
 	subCtx := &irFuncCtx{
@@ -2864,7 +3068,11 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			}
 		}
 	} else {
-		bt, ok := subCtx.lowerExprWithHint(body, retHint, 0)
+		bodyHint := retHint
+		if bodyHint == invalidIRID && !inferRet {
+			bodyHint = expectedRet
+		}
+		bt, ok := subCtx.lowerExprWithHint(body, bodyHint, 0)
 		if !ok {
 			if f.c.suppressesLine(body) {
 				for _, sv := range subVars {

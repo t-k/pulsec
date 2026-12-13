@@ -228,6 +228,26 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return pt, true
 			}
 		}
+		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskNumber {
+			switch name {
+			case "toFixed", "toPrecision", "toExponential", "toString":
+				return c.addFuncType([]uint32{c.addUnion(c.tNumber, c.tUndefined)}, 0, c.tString, false), true
+			case "toLocaleString":
+				return c.addFuncType([]uint32{c.tAny, c.tAny}, 0, c.tString, false), true
+			case "valueOf":
+				return c.addFuncType(nil, 0, c.tNumber, false), true
+			}
+		}
+		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskBigInt {
+			switch name {
+			case "toString":
+				return c.addFuncType([]uint32{c.addUnion(c.tNumber, c.tUndefined)}, 0, c.tString, false), true
+			case "toLocaleString":
+				return c.addFuncType([]uint32{c.tAny, c.tAny}, 0, c.tString, false), true
+			case "valueOf":
+				return c.addFuncType(nil, 0, c.tBigInt, false), true
+			}
+		}
 		if k == tkUnion && c.arena.isSubtype(tid, c.tString, 32) {
 			if pt, ok := c.lookupProp(c.tStringProto, name); ok {
 				return pt, true
@@ -895,6 +915,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
 				}
 			}
+			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeOperator && ct.ExtendsType.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+				kt := ct.ExtendsType.AsTypeOperatorNode().Type
+				if kt != nil && kt.Kind == ast.KindTypeReference && ast.IsIdentifier(kt.AsTypeReferenceNode().TypeName) {
+					tpName := kt.AsTypeReferenceNode().TypeName.Text()
+					if oldTP, isTP := newEnv[tpName]; isTP {
+						var keyRec uint32 = invalidIRID
+						if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkLiteral && c.arena.masks[checkT] == irMaskString {
+							keyRec = c.addRecordKeys([]uint32{c.arena.dataA[checkT]}, []uint32{c.tUnknown}, []uint8{0})
+						} else if c.arena.isSubtype(checkT, c.tString, 32) {
+							keyRec = c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tUnknown}, []uint8{0})
+						}
+						if keyRec != invalidIRID {
+							newCon := keyRec
+							if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && oldCon != c.tUnknown && oldCon != c.tAny {
+								newCon = c.addIntersection(oldCon, keyRec)
+							}
+							newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
+						}
+					}
+				}
+			}
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
 			// Restore pre-narrowed env for FalseType, excluding `extT` from union constraints on CheckType.
 			for k, v := range prevEnv {
@@ -1016,6 +1057,14 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		}
 	case ast.KindTypeQuery:
 		tq := n.AsTypeQueryNode()
+		if tq.TypeArguments == nil && tq.ExprName != nil && tq.ExprName.Kind == ast.KindQualifiedName {
+			qn := tq.ExprName.AsQualifiedName()
+			if ast.IsIdentifier(qn.Right) && qn.Right.Text() == "prototype" && ast.IsIdentifier(qn.Left) {
+				if instT, ok := c.resolveDeclaredType(f, qn.Left.Text(), nil, depth+1); ok {
+					return instT, true
+				}
+			}
+		}
 		if tq.TypeArguments != nil && len(tq.TypeArguments.Nodes) > 0 && ast.IsIdentifier(tq.ExprName) {
 			name := tq.ExprName.Text()
 			var fnDecl *ast.Node
@@ -1158,7 +1207,20 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					pTIDs = append(pTIDs, vt)
 					pFlags = append(pFlags, fl)
 				}
-				return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+				if len(pKeys) > 0 {
+		callKey := c.internKey("__call")
+		allCall := true
+		for _, k := range pKeys {
+			if k != callKey {
+				allCall = false
+				break
+			}
+		}
+		if allCall {
+			return c.addIntersection(pTIDs...), true
+		}
+	}
+	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 			}
 		}
 		// Mapped type key domain MUST be assignable to PropertyKey (string | number | symbol).
@@ -1221,13 +1283,20 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				return c.tNumber, true
 			}
 		}
-		// Tuple[number] -> union of tuple elements
-		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkTuple && idxT == c.tNumber {
+		// Tuple[number] -> union of tuple elements; Tuple[N] -> Nth tuple element
+		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkTuple {
 			st, cnt := c.arena.dataA[baseObj], c.arena.dataB[baseObj]
-			if cnt == 0 {
-				return c.tNever, true
+			if idxT == c.tNumber {
+				if cnt == 0 {
+					return c.tNever, true
+				}
+				return c.addUnion(c.arena.elems[st : st+cnt]...), true
 			}
-			return c.addUnion(c.arena.elems[st : st+cnt]...), true
+			if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskNumber {
+				if idx := c.arena.dataA[idxT]; idx < cnt {
+					return c.arena.elems[st+idx], true
+				}
+			}
 		}
 		// Unwrap symbolic `keyof T` nominal when indexing a concrete record/array/tuple
 		effIdx := idxT
@@ -1613,7 +1682,20 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					pTIDs = append(pTIDs, valT)
 					pFlags = append(pFlags, 0)
 				}
-				return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+				if len(pKeys) > 0 {
+		callKey := c.internKey("__call")
+		allCall := true
+		for _, k := range pKeys {
+			if k != callKey {
+				allCall = false
+				break
+			}
+		}
+		if allCall {
+			return c.addIntersection(pTIDs...), true
+		}
+	}
+	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 			}
 			return c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0}), true
 		}
@@ -1755,16 +1837,49 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			[]uint8{0, 0, 0},
 		)
+		pipeOpts := c.addRecord(
+			[]string{"preventClose", "preventAbort", "preventCancel", "signal"},
+			[]uint32{c.addUnion(c.tBoolean, c.tUndefined), c.addUnion(c.tBoolean, c.tUndefined), c.addUnion(c.tBoolean, c.tUndefined), c.tAny},
+			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional},
+		)
+		rsNom := c.internNominal("ReadableStream", invalidIRID, elemT)
 		rsRec := c.addRecord(
-			[]string{"getReader", "cancel", "locked"},
+			[]string{"getReader", "cancel", "locked", "pipeTo", "pipeThrough", "tee"},
 			[]uint32{
 				c.addFuncType(nil, 0, readerRec, false),
 				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
 				c.tBoolean,
+				c.addFuncType([]uint32{c.tObject, c.addUnion(pipeOpts, c.tUndefined)}, 1, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{c.tObject, c.addUnion(pipeOpts, c.tUndefined)}, 1, rsNom, false),
+				c.addFuncType(nil, 0, c.tObject, false),
 			},
-			[]uint8{0, 0, flagReadonly},
+			[]uint8{0, 0, flagReadonly, 0, 0, 0},
 		)
-		return c.internNominal("ReadableStream", rsRec, elemT), true
+		c.arena.dataB[rsNom] = rsRec
+		return rsNom, true
+	case "WritableStreamDefaultWriter":
+		elemT := c.tAny
+		if len(typeArgs) == 1 {
+			var ok bool
+			elemT, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		writerRec := c.addRecord(
+			[]string{"write", "close", "abort", "releaseLock", "closed", "ready", "desiredSize"},
+			[]uint32{
+				c.addFuncType([]uint32{elemT}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+				c.internNominal("Promise", invalidIRID, c.tUndefined),
+				c.internNominal("Promise", invalidIRID, c.tUndefined),
+				c.addUnion(c.tNumber, c.tNull),
+			},
+			[]uint8{0, 0, 0, 0, flagReadonly, flagReadonly, flagReadonly},
+		)
+		return c.internNominal("WritableStreamDefaultWriter", writerRec, elemT), true
 	case "WritableStream":
 		elemT := c.tUint8Array
 		if len(typeArgs) == 1 {
@@ -2011,8 +2126,28 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			make([]uint8, 19),
 		)
 		return c.internNominal("DataView", dvRec, invalidIRID), true
-	case "TransformStream",
-		"Event", "EventTarget", "CloseEvent", "WebSocket",
+	case "TransformStream":
+		var inArgs, outArgs []*ast.Node
+		if len(typeArgs) >= 1 {
+			inArgs = typeArgs[0:1]
+		}
+		if len(typeArgs) >= 2 {
+			outArgs = typeArgs[1:2]
+		} else if len(typeArgs) == 1 {
+			outArgs = typeArgs[0:1]
+		}
+		rsT, okR := c.lowerBuiltinTypeRef(f, "ReadableStream", outArgs, depth+1)
+		wsT, okW := c.lowerBuiltinTypeRef(f, "WritableStream", inArgs, depth+1)
+		if !okR || !okW {
+			return 0, false
+		}
+		tsRec := c.addRecord(
+			[]string{"readable", "writable"},
+			[]uint32{rsT, wsT},
+			[]uint8{flagReadonly, flagReadonly},
+		)
+		return c.internNominal("TransformStream", tsRec, invalidIRID), true
+	case "Event", "EventTarget", "CloseEvent", "WebSocket",
 		"Node", "Element", "HTMLElement", "Document", "Window", "CSSStyleDeclaration",
 		"ReadonlyMap", "ReadonlySet",
 		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
@@ -2098,6 +2233,24 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			)
 			return c.addRecord([]string{"next"}, []uint32{c.addFuncType([]uint32{c.tAny}, 0, resT, true)}, []uint8{0}), true
 		}
+	case "RegExpMatchArray", "RegExpExecArray":
+		if len(typeArgs) == 0 {
+			optIdx := c.tNumber
+			if name == "RegExpMatchArray" {
+				optIdx = c.addUnion(c.tNumber, c.tUndefined)
+			}
+			extra := c.addRecord(
+				[]string{"index", "input", "groups", "indices"},
+				[]uint32{
+					optIdx,
+					c.addUnion(c.tString, c.tUndefined),
+					c.addUnion(c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tString}, []uint8{0}), c.tUndefined),
+					c.tAny,
+				},
+				[]uint8{flagOptional, flagOptional, flagOptional, flagOptional},
+			)
+			return c.addIntersection(c.arena.addNode(tkArray, 0, 0, c.tString, 0), extra), true
+		}
 	case "Iterable", "AsyncIterable":
 		if len(typeArgs) >= 1 {
 			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
@@ -2127,7 +2280,14 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		}
 	case "JsonWebKey":
 		if len(typeArgs) == 0 {
-			return c.tObject, true
+			optStr := c.addUnion(c.tString, c.tUndefined)
+			optBool := c.addUnion(c.tBoolean, c.tUndefined)
+			optStrArr := c.addUnion(c.arena.addNode(tkArray, 0, 0, c.tString, 0), c.tUndefined)
+			return c.addRecord(
+				[]string{"alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "q", "qi", "use", "x", "y"},
+				[]uint32{optStr, optStr, optStr, optStr, optStr, optStr, optBool, optStr, optStrArr, optStr, optStr, c.tAny, optStr, optStr, optStr, optStr, optStr, optStr},
+				[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+			), true
 		}
 	case "Object":
 		if len(typeArgs) == 0 {
@@ -2220,9 +2380,25 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		if len(typeArgs) == 0 {
 			anyPromise := c.internNominal("Promise", invalidIRID, c.tAny)
 			fnAny := c.addFuncType([]uint32{c.tUnknown}, 0, anyPromise, true)
+			ckT, okCK := c.resolveDeclaredType(f, "CryptoKey", nil, depth+1)
+			if !okCK {
+				ckT = c.internNominal("CryptoKey", c.tObject, invalidIRID)
+			}
+			importKeyFn := c.addFuncType(
+				[]uint32{
+					c.tString,
+					c.tAny,
+					c.addUnion(c.tString, c.tObject),
+					c.tBoolean,
+					c.arena.addNode(tkArray, flagReadonly, 0, c.tString, 0),
+				},
+				5,
+				c.internNominal("Promise", invalidIRID, ckT),
+				false,
+			)
 			rec := c.addRecord(
 				[]string{"encrypt", "decrypt", "sign", "verify", "digest", "generateKey", "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"},
-				[]uint32{fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny},
+				[]uint32{fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, importKeyFn, fnAny, fnAny, fnAny},
 				make([]uint8, 12),
 			)
 			return c.internNominal("SubtleCrypto", rec, invalidIRID), true
@@ -2274,6 +2450,8 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					fnTID = ct
 				} else if newSig, okN := c.lookupProp(ct, "__new"); okN && int(newSig) < len(c.arena.kinds) && c.arena.kinds[newSig] == tkFunction {
 					fnTID = newSig
+				} else if c.arena.kinds[ct] == tkNominal && c.arena.dataB[ct] == c.tObject {
+					return c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true
 				}
 				if fnTID != invalidIRID {
 					fst, fcnt := c.arena.dataA[fnTID], c.arena.dataB[fnTID]
@@ -2683,29 +2861,53 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			}
 		}
 	}
+	if len(pKeys) > 0 {
+		callKey := c.internKey("__call")
+		allCall := true
+		for _, k := range pKeys {
+			if k != callKey {
+				allCall = false
+				break
+			}
+		}
+		if allCall {
+			return c.addIntersection(pTIDs...), true
+		}
+	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 }
 
 func (c *irModuleChecker) containsTypeParam(tid uint32) bool {
-	if int(tid) >= len(c.arena.kinds) {
+	return c.containsTypeParamDepth(tid, 0)
+}
+
+func (c *irModuleChecker) containsTypeParamDepth(tid uint32, depth int) bool {
+	if depth > 16 || int(tid) >= len(c.arena.kinds) {
 		return false
 	}
 	switch c.arena.kinds[tid] {
 	case tkTypeParam:
 		return true
 	case tkArray:
-		return c.containsTypeParam(c.arena.dataA[tid])
+		return c.containsTypeParamDepth(c.arena.dataA[tid], depth+1)
+	case tkNominal:
+		if arg := uint32(c.arena.masks[tid]); arg != invalidIRID && c.containsTypeParamDepth(arg, depth+1) {
+			return true
+		}
+		if base := c.arena.dataB[tid]; base != invalidIRID && c.containsTypeParamDepth(base, depth+1) {
+			return true
+		}
 	case tkTuple, tkUnion, tkIntersection:
 		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
 		for i := uint32(0); i < cnt; i++ {
-			if c.containsTypeParam(c.arena.elems[st+i]) {
+			if c.containsTypeParamDepth(c.arena.elems[st+i], depth+1) {
 				return true
 			}
 		}
 	case tkFunction:
 		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
 		for i := uint32(0); i <= cnt; i++ {
-			if c.containsTypeParam(c.arena.elems[st+i]) {
+			if c.containsTypeParamDepth(c.arena.elems[st+i], depth+1) {
 				return true
 			}
 		}
@@ -2756,18 +2958,53 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	if (c.arena.kinds[rec] == tkNominal || c.arena.kinds[rec] == tkTypeParam) && c.arena.dataB[rec] != invalidIRID {
 		rec = c.arena.dataB[rec]
 	}
+	if c.arena.kinds[rec] == tkIntersection {
+		st, cnt := c.arena.dataA[rec], c.arena.dataB[rec]
+		parts := make([]uint32, 0, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			parts = append(parts, c.evalKeyOf(c.arena.elems[st+i]))
+		}
+		return c.addUnion(parts...)
+	}
 	if c.arena.kinds[rec] == tkUnion {
 		st, cnt := c.arena.dataA[rec], c.arena.dataB[rec]
 		allArr := cnt > 0
+		allRec := cnt > 0
 		for i := uint32(0); i < cnt; i++ {
 			mk := c.arena.kinds[c.arena.elems[st+i]]
 			if mk != tkArray && mk != tkTuple {
 				allArr = false
-				break
+			}
+			if mk != tkRecord {
+				allRec = false
 			}
 		}
 		if allArr {
 			return c.tNumber
+		}
+		if allRec && cnt > 0 {
+			m0 := c.arena.elems[st]
+			st0, cnt0 := c.arena.dataA[m0], c.arena.dataB[m0]
+			var common []uint32
+			for pi := uint32(0); pi < cnt0; pi++ {
+				pk := c.arena.propKeys[st0+pi]
+				if pk == keyIndexString || pk == keyIndexNumber {
+					continue
+				}
+				inAll := true
+				for mi := uint32(1); mi < cnt; mi++ {
+					if _, _, hasP := c.arena.lookupProp(c.arena.elems[st+mi], pk, 8); !hasP {
+						inAll = false
+						break
+					}
+				}
+				if inAll {
+					if kn, okN := c.keyNames[pk]; okN {
+						common = append(common, c.addStringLiteral(kn))
+					}
+				}
+			}
+			return c.addUnion(common...)
 		}
 	}
 	if c.arena.kinds[rec] == tkArray || c.arena.kinds[rec] == tkTuple {
@@ -3342,18 +3579,22 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			return prev, true
 		}
 		allGenericArgs := len(tps) > 0 && len(resolvedArgs) == len(tps)
+		hasAnyArg := false
 		for _, a := range resolvedArgs {
 			if int(a) >= len(c.arena.kinds) {
 				allGenericArgs = false
 				break
 			}
 			ak := c.arena.kinds[a]
-			if ak != tkTypeParam && ak != tkAny && ak != tkPrim && !(ak == tkRecord && c.arena.dataB[a] == 0) {
+			if ak == tkAny {
+				hasAnyArg = true
+			}
+			if ak != tkTypeParam && ak != tkPrim && !(ak == tkRecord && c.arena.dataB[a] == 0) {
 				allGenericArgs = false
 				break
 			}
 		}
-		if allGenericArgs || (len(c.resolving) > 0 && declFile != c.file) {
+		if (allGenericArgs && !hasAnyArg) || (len(c.resolving) > 0 && !hasAnyArg && declFile != c.file) {
 			if cached, ok := c.classDefaultCache[decl]; ok {
 				return cached, true
 			}
@@ -3445,6 +3686,8 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 						pt, ok = c.tNumber, true
 					} else if pd.Initializer.Kind == ast.KindTrueKeyword || pd.Initializer.Kind == ast.KindFalseKeyword {
 						pt, ok = c.tBoolean, true
+					} else if (pd.Initializer.Kind == ast.KindArrowFunction || pd.Initializer.Kind == ast.KindFunctionExpression) && pd.Initializer.Type() != nil {
+						pt, ok = c.lowerSignatureType(declFile, pd.Initializer, pd.Initializer.Type(), depth+1)
 					}
 				}
 				if ok {
@@ -3933,6 +4176,19 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					return 0, false
 				}
 			}
+		}
+	}
+	if len(pKeys) > 0 {
+		callKey := c.internKey("__call")
+		allCall := true
+		for _, k := range pKeys {
+			if k != callKey {
+				allCall = false
+				break
+			}
+		}
+		if allCall {
+			return c.addIntersection(pTIDs...), true
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true

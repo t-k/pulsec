@@ -469,9 +469,23 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 								c.moduleVals[d.Name().Text()] = c.tRegExp
 							}
 						case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
-							c.moduleVals[d.Name().Text()] = c.addStringLiteral(d.Initializer().Text())
+							if isLet {
+								c.moduleVals[d.Name().Text()] = c.tString
+							} else {
+								c.moduleVals[d.Name().Text()] = c.addStringLiteral(d.Initializer().Text())
+							}
 						case ast.KindNumericLiteral:
-							c.moduleVals[d.Name().Text()] = c.addNumberLiteral(d.Initializer().Text())
+							if isLet {
+								c.moduleVals[d.Name().Text()] = c.tNumber
+							} else {
+								c.moduleVals[d.Name().Text()] = c.addNumberLiteral(d.Initializer().Text())
+							}
+						case ast.KindTrueKeyword, ast.KindFalseKeyword:
+							if isLet {
+								c.moduleVals[d.Name().Text()] = c.tBoolean
+							} else {
+								c.moduleVals[d.Name().Text()] = c.addBoolLiteral(d.Initializer().Kind == ast.KindTrueKeyword)
+							}
 						case ast.KindArrowFunction, ast.KindFunctionExpression:
 							if d.Initializer().Type() != nil {
 								if ft, ok := c.lowerSignatureType(c.file, d.Initializer(), d.Initializer().Type(), 0); ok {
@@ -782,8 +796,11 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 			}
 		}
 		if d.Initializer() != nil {
-			// Pre-register recursive top-level arrow/function consts with explicit signature (e.g. `const matchPattern = (...): boolean => ...`)
-			if !isLet && d.Type() == nil && (d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) && d.Initializer().Type() != nil {
+			if isLet {
+				c.moduleMutable[name] = true
+			}
+			// Pre-register recursive top-level arrow/function consts/lets with explicit signature (e.g. `const matchPattern = (...): boolean => ...`)
+			if d.Type() == nil && (d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) && d.Initializer().Type() != nil {
 				if sigT, okS := c.lowerSignatureType(c.file, d.Initializer(), d.Initializer().Type(), 0); okS {
 					c.moduleVals[name] = sigT
 				}
@@ -799,6 +816,16 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 			}
 			if d.Type() == nil {
 				declTID = initTID
+				if isLet && int(declTID) < len(c.arena.kinds) && c.arena.kinds[declTID] == tkLiteral {
+					switch c.arena.masks[declTID] {
+					case irMaskString:
+						declTID = c.tString
+					case irMaskNumber:
+						declTID = c.tNumber
+					case irMaskBoolean:
+						declTID = c.tBoolean
+					}
+				}
 			}
 		} else {
 			if d.Type() == nil || (!isLet && !hasModifier(stmt, ast.KindDeclareKeyword)) {
@@ -1227,6 +1254,14 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					}
 				}
 			}
+			if init.Kind == ast.KindRegularExpressionLiteral {
+				c.valCache[decl] = c.tRegExp
+				return c.tRegExp, true
+			}
+			if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.AsNewExpression().Expression) && init.AsNewExpression().Expression.Text() == "RegExp" {
+				c.valCache[decl] = c.tRegExp
+				return c.tRegExp, true
+			}
 			if init.Kind == ast.KindObjectLiteralExpression {
 				var pKeys []uint32
 				var pTIDs []uint32
@@ -1444,8 +1479,10 @@ func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
 		} else {
 			return 0, false
 		}
+		enumTag := c.internNominal("enum:"+decl.Name().Text()+"."+em.Name().Text(), mt, invalidIRID)
+		c.arena.flags[enumTag] |= flagAlias
 		pKeys = append(pKeys, kid)
-		pTIDs = append(pTIDs, mt)
+		pTIDs = append(pTIDs, enumTag)
 		pFlags = append(pFlags, flagReadonly)
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -1730,8 +1767,37 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.tString, c.tNumber}, 1, c.tNumber, false)
 	case "parseFloat":
 		tid = c.addFuncType([]uint32{c.tString}, 1, c.tNumber, false)
-	case "encodeURIComponent", "decodeURIComponent", "atob", "btoa":
+	case "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "atob", "btoa":
 		tid = c.addFuncType([]uint32{c.tString}, 1, c.tString, false)
+	case "caches":
+		reqT, _ := c.lowerBuiltinTypeRef(c.file, "Request", nil, 0)
+		resT, _ := c.lowerBuiltinTypeRef(c.file, "Response", nil, 0)
+		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
+		reqInfo := c.addUnion(c.tString, urlT, reqT)
+		cacheRec := c.addRecord(
+			[]string{"match", "put", "delete", "add", "addAll", "keys"},
+			[]uint32{
+				c.addFuncType([]uint32{reqInfo, c.tAny}, 1, c.internNominal("Promise", invalidIRID, c.addUnion(resT, c.tUndefined)), false),
+				c.addFuncType([]uint32{reqInfo, resT}, 2, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{reqInfo, c.tAny}, 1, c.internNominal("Promise", invalidIRID, c.tBoolean), false),
+				c.addFuncType([]uint32{reqInfo}, 1, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{c.arena.addNode(tkArray, flagReadonly, 0, reqInfo, 0)}, 1, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{reqInfo, c.tAny}, 0, c.internNominal("Promise", invalidIRID, c.arena.addNode(tkArray, flagReadonly, 0, reqT, 0)), false),
+			},
+			make([]uint8, 6),
+		)
+		tid = c.addRecord(
+			[]string{"open", "default", "match", "delete", "has", "keys"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Promise", invalidIRID, cacheRec), false),
+				cacheRec,
+				c.addFuncType([]uint32{reqInfo, c.tAny}, 1, c.internNominal("Promise", invalidIRID, c.addUnion(resT, c.tUndefined)), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Promise", invalidIRID, c.tBoolean), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Promise", invalidIRID, c.tBoolean), false),
+				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.arena.addNode(tkArray, 0, 0, c.tString, 0)), false),
+			},
+			[]uint8{0, flagReadonly, 0, 0, 0, 0},
+		)
 	case "setTimeout", "setInterval":
 		tid = c.addFuncType([]uint32{c.addUnion(c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), c.tString), c.tNumber, c.tAny}, 1, c.tNumber, true)
 	case "clearTimeout", "clearInterval":
