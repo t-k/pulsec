@@ -1493,6 +1493,9 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkTypeParam && c.arena.dataB[baseObj] != invalidIRID {
 			baseObj = c.arena.dataB[baseObj]
 		}
+		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkNominal && c.arena.dataB[baseObj] == invalidIRID && len(c.resolving) > 0 && idxT == c.tNumber {
+			return c.tAny, true
+		}
 		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskString && c.arena.dataA[idxT] == c.internKey("length") {
 			if int(baseObj) < len(c.arena.kinds) && (c.arena.kinds[baseObj] == tkArray || c.arena.kinds[baseObj] == tkTuple) {
 				return c.tNumber, true
@@ -1517,6 +1520,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		effIdx := idxT
 		if int(effIdx) < len(c.arena.kinds) && c.arena.kinds[effIdx] == tkNominal && c.arena.dataA[effIdx] == c.nominals["keyof"] {
 			if c.hasKeyOf(effIdx, objT) {
+				if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam && c.arena.dataB[objT] != invalidIRID {
+					if v, okV := c.collectIndexedValues(c.arena.dataB[objT], 0); okV {
+						return v, true
+					}
+				}
 				return c.tUnknown, true
 			}
 			effIdx = c.arena.dataB[effIdx]
@@ -1581,18 +1589,40 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				strings.HasPrefix(c.keyNames[c.arena.dataA[idxT]], "mp:") {
 				objCon := c.arena.dataB[objT]
 				if c.hasKeyOf(idxCon, objT) && objCon != invalidIRID && int(objCon) < len(c.arena.kinds) {
-					if c.arena.kinds[objCon] == tkArray {
-						return c.arena.dataA[objCon], true
-					}
-					if c.arena.kinds[objCon] == tkTuple {
-						tst, tcnt := c.arena.dataA[objCon], c.arena.dataB[objCon]
-						if tcnt > 0 {
-							els := make([]uint32, tcnt)
-							for ti := uint32(0); ti < tcnt; ti++ {
-								els[ti] = c.arena.elems[tst+ti]
-							}
-							return c.addUnion(els...), true
+					var elemTypes []uint32
+					var collectElems func(tid uint32, d int) bool
+					collectElems = func(tid uint32, d int) bool {
+						if d > 4 || int(tid) >= len(c.arena.kinds) {
+							return false
 						}
+						switch c.arena.kinds[tid] {
+						case tkArray:
+							elemTypes = append(elemTypes, c.arena.dataA[tid])
+							return true
+						case tkTuple:
+							tst, tcnt := c.arena.dataA[tid], c.arena.dataB[tid]
+							if tcnt > 0 {
+								for ti := uint32(0); ti < tcnt; ti++ {
+									elemTypes = append(elemTypes, c.arena.elems[tst+ti])
+								}
+								return true
+							}
+						case tkUnion:
+							ust, ucnt := c.arena.dataA[tid], c.arena.dataB[tid]
+							if ucnt == 0 {
+								return false
+							}
+							for ui := uint32(0); ui < ucnt; ui++ {
+								if !collectElems(c.arena.elems[ust+ui], d+1) {
+									return false
+								}
+							}
+							return true
+						}
+						return false
+					}
+					if collectElems(objCon, 0) && len(elemTypes) > 0 {
+						return c.addUnion(elemTypes...), true
 					}
 				}
 				if !c.hasKeyOf(idxCon, objT) {
@@ -1607,6 +1637,49 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if ia.IndexType != nil && ia.IndexType.Kind == ast.KindTypeOperator &&
 			ia.IndexType.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
 			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam {
+				if con := c.arena.dataB[objT]; con != invalidIRID && int(con) < len(c.arena.kinds) {
+					var vals []uint32
+					var collectVals func(tid uint32, d int) bool
+					collectVals = func(tid uint32, d int) bool {
+						if d > 4 || int(tid) >= len(c.arena.kinds) {
+							return false
+						}
+						switch c.arena.kinds[tid] {
+						case tkNominal:
+							if c.arena.dataB[tid] != invalidIRID {
+								return collectVals(c.arena.dataB[tid], d+1)
+							}
+						case tkRecord:
+							st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+							if cnt == 0 {
+								return false
+							}
+							for pi := uint32(0); pi < cnt; pi++ {
+								pt := c.arena.propTypes[st+pi]
+								if c.arena.propFlags[st+pi]&flagOptional != 0 {
+									pt = c.addUnion(pt, c.tUndefined)
+								}
+								vals = append(vals, pt)
+							}
+							return true
+						case tkUnion:
+							ust, ucnt := c.arena.dataA[tid], c.arena.dataB[tid]
+							if ucnt == 0 {
+								return false
+							}
+							for ui := uint32(0); ui < ucnt; ui++ {
+								if !collectVals(c.arena.elems[ust+ui], d+1) {
+									return false
+								}
+							}
+							return true
+						}
+						return false
+					}
+					if collectVals(con, 0) && len(vals) > 0 {
+						return c.addUnion(vals...), true
+					}
+				}
 				return c.tUnknown, true
 			}
 			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkRecord {
@@ -3918,6 +3991,25 @@ func (c *irModuleChecker) makeRecordFlag(tid uint32, flag uint8, set bool) uint3
 	if (c.arena.kinds[rec] == tkNominal || c.arena.kinds[rec] == tkTypeParam) && c.arena.dataB[rec] != invalidIRID {
 		rec = c.arena.dataB[rec]
 	}
+	if flag == flagReadonly && (c.arena.kinds[rec] == tkArray || c.arena.kinds[rec] == tkTuple) {
+		fl := c.arena.flags[rec]
+		if set {
+			fl |= flagReadonly
+		} else {
+			fl &^= flagReadonly
+		}
+		return c.arena.addNode(c.arena.kinds[rec], fl, c.arena.masks[rec], c.arena.dataA[rec], c.arena.dataB[rec])
+	}
+	if c.arena.kinds[rec] == tkUnion {
+		st, cnt := c.arena.dataA[rec], c.arena.dataB[rec]
+		if cnt > 0 {
+			ms := make([]uint32, cnt)
+			for i := uint32(0); i < cnt; i++ {
+				ms[i] = c.makeRecordFlag(c.arena.elems[st+i], flag, set)
+			}
+			return c.addUnion(ms...)
+		}
+	}
 	if c.arena.kinds[rec] != tkRecord {
 		return tid
 	}
@@ -5205,7 +5297,86 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	return recTID, true
 }
 
+func (c *irModuleChecker) collectIndexedValues(tid uint32, depth int) (uint32, bool) {
+	if depth > 4 || int(tid) >= len(c.arena.kinds) {
+		return 0, false
+	}
+	switch c.arena.kinds[tid] {
+	case tkNominal:
+		if c.arena.dataB[tid] != invalidIRID {
+			return c.collectIndexedValues(c.arena.dataB[tid], depth+1)
+		}
+	case tkRecord:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		if cnt == 0 {
+			return 0, false
+		}
+		vals := make([]uint32, 0, cnt)
+		for pi := uint32(0); pi < cnt; pi++ {
+			pt := c.arena.propTypes[st+pi]
+			if c.arena.propFlags[st+pi]&flagOptional != 0 {
+				pt = c.addUnion(pt, c.tUndefined)
+			}
+			vals = append(vals, pt)
+		}
+		return c.addUnion(vals...), true
+	case tkArray:
+		return c.arena.dataA[tid], true
+	case tkTuple:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		if cnt > 0 {
+			return c.addUnion(c.arena.elems[st : st+cnt]...), true
+		}
+	case tkUnion:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		if cnt == 0 {
+			return 0, false
+		}
+		vals := make([]uint32, 0, cnt)
+		for ui := uint32(0); ui < cnt; ui++ {
+			v, ok := c.collectIndexedValues(c.arena.elems[st+ui], depth+1)
+			if !ok {
+				return 0, false
+			}
+			vals = append(vals, v)
+		}
+		return c.addUnion(vals...), true
+	}
+	return 0, false
+}
+
 func (c *irModuleChecker) recordsHaveDisjointProp(a, b uint32) bool {
+	return c.recordsHaveDisjointPropDepth(a, b, 0)
+}
+
+func (c *irModuleChecker) recordsHaveDisjointPropDepth(a, b uint32, depth int) bool {
+	if depth > 4 || int(a) >= len(c.arena.kinds) || int(b) >= len(c.arena.kinds) {
+		return false
+	}
+	if c.arena.kinds[b] == tkUnion {
+		st, cnt := c.arena.dataA[b], c.arena.dataB[b]
+		if cnt == 0 {
+			return false
+		}
+		for i := uint32(0); i < cnt; i++ {
+			if !c.recordsHaveDisjointPropDepth(a, c.arena.elems[st+i], depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	if c.arena.kinds[a] == tkUnion {
+		st, cnt := c.arena.dataA[a], c.arena.dataB[a]
+		if cnt == 0 {
+			return false
+		}
+		for i := uint32(0); i < cnt; i++ {
+			if !c.recordsHaveDisjointPropDepth(c.arena.elems[st+i], b, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
 	unwrapRec := func(t uint32) uint32 {
 		for d := 0; d < 4 && int(t) < len(c.arena.kinds) && c.arena.kinds[t] == tkNominal && c.arena.dataB[t] != invalidIRID; d++ {
 			t = c.arena.dataB[t]

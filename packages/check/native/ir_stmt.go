@@ -1675,8 +1675,12 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				}
 			}
 		}
-		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Left) && ast.IsIdentifier(be.Right) {
-			f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), false)
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Right) {
+			if ast.IsIdentifier(be.Left) {
+				f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), false)
+			} else if ast.IsPropertyAccessExpression(be.Left) {
+				f.narrowPropInstanceOf(be.Left, be.Right.Text(), false)
+			}
 		}
 	}
 	if ast.IsCallExpression(cond) {
@@ -2166,8 +2170,12 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 				}
 			}
 		}
-		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Left) && ast.IsIdentifier(be.Right) {
-			f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), true)
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Right) {
+			if ast.IsIdentifier(be.Left) {
+				f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), true)
+			} else if ast.IsPropertyAccessExpression(be.Left) {
+				f.narrowPropInstanceOf(be.Left, be.Right.Text(), true)
+			}
 		}
 	}
 }
@@ -2872,6 +2880,56 @@ func (f *irFuncCtx) narrowTupleLength(expr, val *ast.Node, negated bool) {
 	narrowed := f.c.arena.addNode(tkTuple, f.c.arena.flags[v.flowTID], uint64(n), newSt, cnt)
 	v.flowTID = narrowed
 	f.prog.emit(opNarrow, v.slot, narrowed, 0)
+}
+
+func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, negated bool) {
+	key := propAccessKey(paNode)
+	if key == "" {
+		return
+	}
+	curT, okP := f.peekPropType(paNode)
+	if !okP {
+		return
+	}
+	if negated {
+		narrowed := f.c.stripNominal(curT, className)
+		if narrowed != curT && narrowed != f.c.tNever {
+			f.setPropNarrow(key, narrowed)
+		}
+		return
+	}
+	var targetTID uint32
+	switch className {
+	case "Uint8Array":
+		targetTID = f.c.tUint8Array
+	case "ArrayBuffer":
+		targetTID = f.c.tArrayBuffer
+	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
+		targetTID = f.c.tError
+	case "Date":
+		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
+	case "RegExp":
+		targetTID = f.c.tRegExp
+	case "Set":
+		targetTID = f.c.makeSetType(f.c.tAny)
+	case "Map":
+		targetTID = f.c.makeMapType(f.c.tAny, f.c.tAny)
+	case "Promise":
+		targetTID = f.c.internNominal("Promise", invalidIRID, f.c.tAny)
+	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData", "ReadableStream":
+		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0)
+	default:
+		if resolved, okR := f.c.resolveDeclaredTypeIn(f.c.file, f.c.file, className, nil, 0); okR {
+			targetTID = resolved
+		} else if bt, okB := f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0); okB {
+			targetTID = bt
+		} else {
+			return
+		}
+	}
+	if targetTID != 0 {
+		f.setPropNarrow(key, targetTID)
+	}
 }
 
 func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
