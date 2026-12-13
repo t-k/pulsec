@@ -486,8 +486,11 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		}
 		implIfaces = append(implIfaces, ifaceTID)
 	}
-	if len(implIfaces) > 0 {
+	if len(implIfaces) > 0 || (hasBase && baseNom != invalidIRID) {
 		baseWithImpls := instRec
+		if hasBase && baseNom != invalidIRID {
+			baseWithImpls = c.addIntersection(baseWithImpls, baseNom)
+		}
 		for _, ifaceTID := range implIfaces {
 			baseWithImpls = c.addIntersection(baseWithImpls, ifaceTID)
 		}

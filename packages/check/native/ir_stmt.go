@@ -3167,6 +3167,8 @@ func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, dep
 	switch c.arena.kinds[tid] {
 	case tkAny:
 		return c.tAny, true
+	case tkTypeParam:
+		return tid, true
 	case tkNominal:
 		if c.arena.dataB[tid] != invalidIRID {
 			return c.omitKeysFromType(c.arena.dataB[tid], omit, depth+1)
@@ -3195,6 +3197,7 @@ func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, dep
 		seen := map[uint32]int{}
 		var keys, tids []uint32
 		var flags []uint8
+		var extra []uint32
 		for i := uint32(0); i < cnt; i++ {
 			m, ok := c.omitKeysFromType(c.arena.elems[st+i], omit, depth+1)
 			if !ok {
@@ -3214,13 +3217,23 @@ func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, dep
 						flags = append(flags, c.arena.propFlags[mst+j])
 					}
 				}
+			} else {
+				extra = append(extra, m)
 			}
+		}
+		if len(keys) == 0 && len(extra) > 0 {
+			return c.addIntersection(extra...), true
 		}
 		newStart := uint32(len(c.arena.propKeys))
 		c.arena.propKeys = append(c.arena.propKeys, keys...)
 		c.arena.propTypes = append(c.arena.propTypes, tids...)
 		c.arena.propFlags = append(c.arena.propFlags, flags...)
-		return c.arena.addNode(tkRecord, 0, 0, newStart, uint32(len(keys))), true
+		rec := c.arena.addNode(tkRecord, 0, 0, newStart, uint32(len(keys)))
+		if len(extra) > 0 {
+			extra = append(extra, rec)
+			return c.addIntersection(extra...), true
+		}
+		return rec, true
 	case tkUnion:
 		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
 		members := make([]uint32, 0, cnt)

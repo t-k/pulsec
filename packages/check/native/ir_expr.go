@@ -1901,6 +1901,18 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		}
 		retT, ok := f.c.arena.checkCall(ctorToCheck, argTIDs, 32)
 		if !ok {
+			if irTraceEnabled && int(ctorToCheck) < len(f.c.arena.kinds) && f.c.arena.kinds[ctorToCheck] == tkFunction {
+				cst, ccnt := f.c.arena.dataA[ctorToCheck], f.c.arena.dataB[ctorToCheck]
+				for ai, at := range argTIDs {
+					if uint32(ai) < ccnt {
+						pt := f.c.arena.elems[cst+uint32(ai)]
+						if !f.c.arena.isSubtype(at, pt, 32) {
+							irTrace(f.c.file, "new %s arg[%d] failed: %d(k=%d) not <: %d(k=%d)", name, ai, at, f.c.arena.kinds[at], pt, f.c.arena.kinds[pt])
+						}
+					}
+				}
+			}
+			irTrace(f.c.file, "new %s checkCall failed: ctor=%d nArgs=%d", name, ctorToCheck, len(argTIDs))
 			return 0, false
 		}
 		if isGenericClass {
@@ -2463,11 +2475,45 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			}
 		}
 	}
-	// Generic function call instantiation (both explicit `fn<T>(...)` and inferred `fn(arg)`).
-	if ast.IsIdentifier(ce.Expression) {
-		fnName := ce.Expression.Text()
-		var fnDecl *ast.Node
-		var fnFile *ast.SourceFile
+	// Generic function/method call instantiation (both explicit `fn<T>(...)` and inferred `fn(arg)`).
+	var genFnDecl *ast.Node
+	var genFnFile *ast.SourceFile
+	var genFnName string
+	if ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.Expression().Kind == ast.KindThisKeyword && ce.Expression.Name() != nil {
+		mName := ce.Expression.Name().Text()
+		for _, ci := range f.c.classInfos {
+			if ci.clsNode != nil && (ci.nomTID == f.thisTID || (f.thisTID != invalidIRID && int(ci.nomTID) < len(f.c.arena.kinds) && int(f.thisTID) < len(f.c.arena.kinds) && f.c.arena.kinds[ci.nomTID] == tkNominal && f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.dataA[ci.nomTID] == f.c.arena.dataA[f.thisTID])) {
+				for _, cm := range ci.clsNode.Members() {
+					if cm.Name() == nil || (!ast.IsIdentifier(cm.Name()) && cm.Name().Kind != ast.KindPrivateIdentifier) || cm.Name().Text() != mName {
+						continue
+					}
+					if cm.Kind == ast.KindPropertyDeclaration && cm.AsPropertyDeclaration().Type == nil && cm.Initializer() != nil &&
+						(cm.Initializer().Kind == ast.KindArrowFunction || cm.Initializer().Kind == ast.KindFunctionExpression) &&
+						len(cm.Initializer().TypeParameters()) > 0 {
+						genFnDecl = cm.Initializer()
+						genFnFile = f.c.file
+						genFnName = mName
+						break
+					}
+					if cm.Kind == ast.KindMethodDeclaration && len(cm.TypeParameters()) > 0 {
+						genFnDecl = cm
+						genFnFile = f.c.file
+						genFnName = mName
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	if ast.IsIdentifier(ce.Expression) || genFnDecl != nil {
+		fnName := genFnName
+		fnDecl := genFnDecl
+		fnFile := genFnFile
+		if ast.IsIdentifier(ce.Expression) {
+			fnName = ce.Expression.Text()
+		}
+		if fnDecl == nil {
 		if d := f.c.imported[fnName]; d != nil {
 			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
 				fnDecl = d
@@ -2502,6 +2548,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				fnDecl = fnDecls[len(fnDecls)-1]
 				fnFile = f.c.file
 			}
+		}
 		}
 		if fnDecl != nil && fnFile != nil && !(fnDecl.Kind == ast.KindFunctionDeclaration && f.vars[fnName] != nil) {
 			if fnFile != f.c.file {
@@ -2989,6 +3036,9 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						}
 						irTrace(f.c.file, "generic checkCall rejected: callee=%d arg0=%d(k=%d m=%x) p0=%d(k=%d)",
 							instCallee, argTIDs[0], f.c.arena.kinds[argTIDs[0]], f.c.arena.masks[argTIDs[0]], pTIDs[0], f.c.arena.kinds[pTIDs[0]])
+						if len(explicitArgs) > 0 {
+							return 0, false
+						}
 						goto fallbackCall
 					}
 				} else {
