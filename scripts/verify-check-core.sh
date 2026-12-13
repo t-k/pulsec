@@ -165,7 +165,7 @@ p4=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_ops \
   --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 2 --unwinding-assertions \
+  --unwind 3 --unwinding-assertions \
   "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c >"$work/cbmc5.log" 2>&1 &
 p5=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \

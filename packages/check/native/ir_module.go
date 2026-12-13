@@ -153,6 +153,38 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		len(f.ReferencedFiles) != 0 || len(f.TypeReferenceDirectives) != 0 || len(f.LibReferenceDirectives) != 0 {
 		return false
 	}
+	// Validate merged-declaration consistency (TS2395 mixed export/local, TS2300 duplicate type alias/class).
+	for _, sym := range f.Locals {
+		if len(sym.Declarations) <= 1 {
+			continue
+		}
+		var nExp, nLoc, nAlias, nClass, nIface int
+		for _, d := range sym.Declarations {
+			if ast.IsImportSpecifier(d) || ast.IsImportClause(d) || ast.IsNamespaceImport(d) {
+				continue
+			}
+			declNode := d
+			if ast.IsVariableDeclaration(d) && d.Parent != nil && d.Parent.Parent != nil && ast.IsVariableStatement(d.Parent.Parent) {
+				declNode = d.Parent.Parent
+			}
+			if hasModifier(declNode, ast.KindExportKeyword) {
+				nExp++
+			} else {
+				nLoc++
+			}
+			switch d.Kind {
+			case ast.KindTypeAliasDeclaration:
+				nAlias++
+			case ast.KindClassDeclaration:
+				nClass++
+			case ast.KindInterfaceDeclaration:
+				nIface++
+			}
+		}
+		if (nExp > 0 && nLoc > 0) || nAlias > 1 || nClass > 1 || (nAlias > 0 && (nIface > 0 || nClass > 0)) {
+			return false
+		}
+	}
 	c := newIRModuleChecker(p, f, augmented, names.globals)
 	if !c.loadImports() {
 		irTrace(f, "loadImports failed")
@@ -193,8 +225,12 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
 			c.resolving[stmt] = placeholder
+			if stmt.Type() != nil && (stmt.Type().Kind == ast.KindTypeReference || stmt.Type().Kind == ast.KindUnionType || stmt.Type().Kind == ast.KindIntersectionType || stmt.Type().Kind == ast.KindParenthesizedType) {
+				c.directAlias[stmt] = true
+			}
 			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
 			delete(c.resolving, stmt)
+			delete(c.directAlias, stmt)
 			c.typeParamEnv = prev
 			if !ok {
 				irTrace(f, "top-level type alias %s failed", stmt.Name().Text())

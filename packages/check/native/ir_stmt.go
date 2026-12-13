@@ -91,6 +91,26 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 				return false
 			}
 			pt, ok := f.c.lookupProp(rhsTID, propName)
+			if !ok && int(rhsTID) < len(f.c.arena.kinds) && f.c.arena.kinds[rhsTID] == tkUnion {
+				// `const { x } = opts ?? {}`: strip empty-object `{}` fallback and make property optional.
+				st, cnt := f.c.arena.dataA[rhsTID], f.c.arena.dataB[rhsTID]
+				var nonEmpty []uint32
+				hadEmpty := false
+				for i := uint32(0); i < cnt; i++ {
+					m := f.c.arena.elems[st+i]
+					if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkRecord && f.c.arena.dataB[m] == 0 {
+						hadEmpty = true
+						continue
+					}
+					nonEmpty = append(nonEmpty, m)
+				}
+				if hadEmpty && len(nonEmpty) > 0 {
+					if pt2, ok2 := f.c.lookupProp(f.c.addUnion(nonEmpty...), propName); ok2 {
+						pt = f.c.addUnion(pt2, f.c.tUndefined)
+						ok = true
+					}
+				}
+			}
 			if !ok {
 				return false
 			}
@@ -195,7 +215,33 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 			}
 			return false, false
 		}
-		tid, ok := f.lowerExpr(s.Expression(), 0)
+		var tid uint32
+		var ok bool
+		if !f.inferRet && s.Expression().Kind == ast.KindArrayLiteralExpression &&
+			int(f.expectedRet) < len(f.c.arena.kinds) && f.c.arena.kinds[f.expectedRet] == tkTuple {
+			elems := s.Expression().AsArrayLiteralExpression().Elements.Nodes
+			if uint32(len(elems)) == f.c.arena.dataB[f.expectedRet] {
+				members := make([]uint32, 0, len(elems))
+				allOK := true
+				for _, el := range elems {
+					et, eOK := f.lowerExpr(el, 0)
+					if !eOK {
+						allOK = false
+						break
+					}
+					members = append(members, et)
+				}
+				if allOK {
+					st := uint32(len(f.c.arena.elems))
+					f.c.arena.elems = append(f.c.arena.elems, members...)
+					tid = f.c.arena.addNode(tkTuple, 0, 0, st, uint32(len(members)))
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			tid, ok = f.lowerExpr(s.Expression(), 0)
+		}
 		if !ok {
 			return false, false
 		}
@@ -631,6 +677,11 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 	}
 	if ast.IsBinaryExpression(cond) {
 		be := cond.AsBinaryExpression()
+		if be.OperatorToken.Kind == ast.KindBarBarToken {
+			f.applyNegatedNarrow(be.Left)
+			f.applyNegatedNarrow(be.Right)
+			return
+		}
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken {
 			f.narrowNullishCmp(be.Left, be.Right, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
 			f.narrowNullishCmp(be.Right, be.Left, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
@@ -669,13 +720,17 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
 			}
 		}
-	} else if ast.IsPropertyAccessExpression(expr) && expr.AsPropertyAccessExpression().QuestionDotToken != nil && ast.IsIdentifier(expr.Expression()) {
-		if v := f.vars[expr.Expression().Text()]; v != nil {
-			narrowed := f.c.stripNullish(v.flowTID, irMaskNullish)
-			if narrowed != v.flowTID && narrowed != f.c.tNever {
-				v.flowTID = narrowed
-				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+	} else if ast.IsPropertyAccessExpression(expr) && ast.IsIdentifier(expr.Expression()) && ast.IsIdentifier(expr.Name()) {
+		if expr.AsPropertyAccessExpression().QuestionDotToken != nil {
+			if v := f.vars[expr.Expression().Text()]; v != nil {
+				narrowed := f.c.stripNullish(v.flowTID, irMaskNullish)
+				if narrowed != v.flowTID && narrowed != f.c.tNever {
+					v.flowTID = narrowed
+					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				}
 			}
+		} else {
+			f.narrowRecordPropNonNullish(expr.Expression().Text(), expr.Name().Text())
 		}
 	}
 }
@@ -753,10 +808,30 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 }
 
 func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, negated bool) {
-	if negated || !ast.IsIdentifier(ce.Expression) || len(ce.Arguments.Nodes) == 0 {
+	if negated || len(ce.Arguments.Nodes) == 0 {
 		return
 	}
-	if !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
+	// Handle `Array.isArray(x)` narrowing
+	if ast.IsPropertyAccessExpression(ce.Expression) {
+		pa := ce.Expression.AsPropertyAccessExpression()
+		if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "Array" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "isArray" {
+			arg := ce.Arguments.Nodes[0]
+			if ast.IsIdentifier(arg) {
+				if v := f.vars[arg.Text()]; v != nil {
+					narrowed := f.c.keepArrayMembers(v.flowTID)
+					if narrowed != v.flowTID && narrowed != f.c.tNever {
+						v.flowTID = narrowed
+						f.prog.emit(opNarrow, v.slot, narrowed, 0)
+					}
+				}
+			} else if ast.IsPropertyAccessExpression(arg) && ast.IsIdentifier(arg.Expression()) && ast.IsIdentifier(arg.Name()) {
+				f.narrowRecordPropNonNullish(arg.Expression().Text(), arg.Name().Text())
+			}
+			return
+		}
+		return
+	}
+	if !ast.IsIdentifier(ce.Expression) || !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
 		return
 	}
 	v := f.vars[ce.Arguments.Nodes[0].Text()]

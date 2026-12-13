@@ -530,7 +530,8 @@ fn rec types_overlap
 }
 
 // Verified binary operator type check (including TS2367 overlap check for ===/!==).
-fn check_binary_op
+// Distributes over tk_union and unwraps constrained tk_type_param.
+fn rec check_binary_op
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -556,6 +557,7 @@ fn check_binary_op
     pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
     pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
     pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf
+  decreases (U32.v fuel)
 {
   pts_to_len kinds #p_k #s_k;
   pts_to_len flags #p_f #s_f;
@@ -566,16 +568,81 @@ fn check_binary_op
   pts_to_len prop_keys #p_pk #s_pk;
   pts_to_len prop_types #p_pt #s_pt;
   pts_to_len prop_flags #p_pf #s_pf;
-  if (not (IR.valid_type_id lhs n_types) || not (IR.valid_type_id rhs n_types)) {
+  if (fuel = 0ul || not (IR.valid_type_id lhs n_types) || not (IR.valid_type_id rhs n_types)) {
     false
+  } else if (op = bop_eq) {
+    types_overlap kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                  n_types n_elems n_props lhs rhs fuel
   } else {
-    let ka = kinds.(Size.uint32_to_sizet lhs);
-    let kb = kinds.(Size.uint32_to_sizet rhs);
-    let ma = masks.(Size.uint32_to_sizet lhs);
-    let mb = masks.(Size.uint32_to_sizet rhs);
-    if (op = bop_eq) {
-      types_overlap kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                    n_types n_elems n_props lhs rhs fuel
+    let lidx = Size.uint32_to_sizet lhs;
+    let ridx = Size.uint32_to_sizet rhs;
+    let ka = kinds.(lidx);
+    let kb = kinds.(ridx);
+    let ma = masks.(lidx);
+    let mb = masks.(ridx);
+    let da1 = data_a.(lidx);
+    let da2 = data_b.(lidx);
+    let db1 = data_a.(ridx);
+    let db2 = data_b.(ridx);
+    let next_fuel = U32.sub fuel 1ul;
+    if (ka = IR.tk_union) {
+      if (not (IR.range_fits da1 da2 n_elems) || da2 = 0ul) {
+        false
+      } else {
+        let mut i = 0ul;
+        let mut all_ok = true;
+        while (U32.lt !i da2 && !all_ok)
+        invariant exists* (vi:U32.t) (vo:bool).
+          pts_to i vi ** pts_to all_ok vo **
+          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+          pure (U32.v vi <= U32.v da2)
+        decreases (U32.v da2 - U32.v !i)
+        {
+          let cur = !i;
+          let m = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+          let ok = check_binary_op kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                   n_types n_elems n_props op m rhs next_fuel;
+          if (not ok) {
+            all_ok := false;
+          };
+          i := U32.add cur 1ul;
+        };
+        !all_ok
+      }
+    } else if (kb = IR.tk_union) {
+      if (not (IR.range_fits db1 db2 n_elems) || db2 = 0ul) {
+        false
+      } else {
+        let mut i = 0ul;
+        let mut all_ok = true;
+        while (U32.lt !i db2 && !all_ok)
+        invariant exists* (vi:U32.t) (vo:bool).
+          pts_to i vi ** pts_to all_ok vo **
+          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+          pure (U32.v vi <= U32.v db2)
+        decreases (U32.v db2 - U32.v !i)
+        {
+          let cur = !i;
+          let m = elems.(Size.uint32_to_sizet (U32.add db1 cur));
+          let ok = check_binary_op kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                   n_types n_elems n_props op lhs m next_fuel;
+          if (not ok) {
+            all_ok := false;
+          };
+          i := U32.add cur 1ul;
+        };
+        !all_ok
+      }
+    } else if (ka = IR.tk_type_param && da2 <> IR.invalid_id) {
+      check_binary_op kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                      n_types n_elems n_props op da2 rhs next_fuel
+    } else if (kb = IR.tk_type_param && db2 <> IR.invalid_id) {
+      check_binary_op kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                      n_types n_elems n_props op lhs db2 next_fuel
     } else {
       check_leaf_binary op ka kb ma mb
     }

@@ -122,9 +122,10 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		// TypeScript requires `as` target to overlap with source (unless unknown/any, or both are structural object types).
+		// TypeScript requires `as` target to overlap with source (unless unknown/any, unconstrained type param, or both object types).
 		if dstT != f.c.tUnknown && dstT != f.c.tAny && srcT != f.c.tUnknown && srcT != f.c.tAny {
-			if !f.c.arena.checkBinaryOp(bopEq, srcT, dstT, 32) {
+			dstIsFreeTP := int(dstT) < len(f.c.arena.kinds) && f.c.arena.kinds[dstT] == tkTypeParam && f.c.arena.dataB[dstT] == invalidIRID
+			if !dstIsFreeTP && !f.c.arena.checkBinaryOp(bopEq, srcT, dstT, 32) {
 				bothObj := f.c.arena.isSubtype(srcT, f.c.tObject, 32) && f.c.arena.isSubtype(dstT, f.c.tObject, 32)
 				if !bothObj {
 					return 0, false
@@ -263,27 +264,7 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if ea.QuestionDotToken != nil {
 			obj = f.c.stripNullish(obj, irMaskNullish)
 		}
-		// Union index (e.g. `obj[k]` where `k: keyof T`): check every member via verified checkIndex!
-		if int(idx) < len(f.c.arena.kinds) && f.c.arena.kinds[idx] == tkUnion {
-			st, cnt := f.c.arena.dataA[idx], f.c.arena.dataB[idx]
-			if cnt == 0 {
-				return 0, false
-			}
-			res := make([]uint32, 0, cnt)
-			for i := uint32(0); i < cnt; i++ {
-				el, pf, ok := f.c.arena.checkIndex(obj, f.c.arena.elems[st+i], 32)
-				if !ok {
-					irTrace(f.c.file, "union index access rejected")
-					return 0, false
-				}
-				if pf&flagOptional != 0 || ea.QuestionDotToken != nil {
-					el = f.c.addUnion(el, f.c.tUndefined)
-				}
-				res = append(res, el)
-			}
-			return f.c.addUnion(res...), true
-		}
-		el, pf, ok := f.c.arena.checkIndex(obj, idx, 32)
+		el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
 		if !ok {
 			irTrace(f.c.file, "index access rejected")
 			return 0, false
@@ -526,6 +507,8 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		return f.c.tNumber, true
 	case ast.KindInKeyword:
 		if !f.c.arena.checkBinaryOp(bopIn, lt, rt, 32) {
+			irTrace(f.c.file, "binary in rejected: lt=%d (k=%d m=%x) rt=%d (k=%d m=%x)",
+				lt, f.c.arena.kinds[lt], f.c.arena.masks[lt], rt, f.c.arena.kinds[rt], f.c.arena.masks[rt])
 			return 0, false
 		}
 		return f.c.tBoolean, true
@@ -627,15 +610,33 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		typeArgs = ne.TypeArguments.Nodes
 	}
 	if name == "Set" || name == "Map" || name == "WeakMap" || name == "WeakSet" {
+		var argTIDs []uint32
 		if ne.Arguments != nil {
 			for _, arg := range ne.Arguments.Nodes {
-				if _, ok := f.lowerExpr(arg, depth+1); !ok {
+				at, ok := f.lowerExpr(arg, depth+1)
+				if !ok {
 					return 0, false
 				}
+				argTIDs = append(argTIDs, at)
 			}
 		}
 		if len(typeArgs) > 0 {
 			return f.c.lowerBuiltinTypeRef(f.c.file, name, typeArgs, 0)
+		}
+		if name == "Set" && len(argTIDs) == 1 && int(argTIDs[0]) < len(f.c.arena.kinds) && f.c.arena.kinds[argTIDs[0]] == tkArray {
+			elT := f.c.arena.dataA[argTIDs[0]]
+			setRec := f.c.addRecord(
+				[]string{"size", "add", "has", "delete", "clear"},
+				[]uint32{
+					f.c.tNumber,
+					f.c.addFuncType([]uint32{elT}, 1, f.c.tObject, false),
+					f.c.addFuncType([]uint32{elT}, 1, f.c.tBoolean, false),
+					f.c.addFuncType([]uint32{elT}, 1, f.c.tBoolean, false),
+					f.c.addFuncType(nil, 0, f.c.tVoid, false),
+				},
+				[]uint8{flagReadonly, 0, 0, 0, 0},
+			)
+			return f.c.internNominal("Set", setRec, elT), true
 		}
 		return f.c.internNominal(name, f.c.tObject, invalidIRID), true
 	}
@@ -654,6 +655,40 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 			}
 		}
 		retT, ok := f.c.arena.checkCall(info.ctorTID, argTIDs, 32)
+		if !ok {
+			return 0, false
+		}
+		return retT, true
+	}
+	if v := f.vars[name]; v != nil {
+		f.prog.emit(opMarkUsed, v.slot, 0, 0)
+		argTIDs := make([]uint32, 0)
+		if ne.Arguments != nil {
+			for _, arg := range ne.Arguments.Nodes {
+				at, ok := f.lowerExpr(arg, depth+1)
+				if !ok {
+					return 0, false
+				}
+				argTIDs = append(argTIDs, at)
+			}
+		}
+		// Handle union of constructors (e.g. `typeof JWEInvalid | typeof JWSInvalid`).
+		if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+			st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+			if cnt == 0 {
+				return 0, false
+			}
+			rets := make([]uint32, 0, cnt)
+			for i := uint32(0); i < cnt; i++ {
+				rt, ok := f.c.arena.checkCall(f.c.arena.elems[st+i], argTIDs, 32)
+				if !ok {
+					return 0, false
+				}
+				rets = append(rets, rt)
+			}
+			return f.c.addUnion(rets...), true
+		}
+		retT, ok := f.c.arena.checkCall(v.flowTID, argTIDs, 32)
 		if !ok {
 			return 0, false
 		}
@@ -707,11 +742,29 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 	}
 	args := ce.Arguments.Nodes
 	argTIDs := make([]uint32, 0, len(args))
-	for _, a := range args {
+	for i, a := range args {
 		if a.Kind == ast.KindSpreadElement {
 			return 0, false
 		}
-		at, ok := f.lowerExpr(a, depth+1)
+		var at uint32
+		if (a.Kind == ast.KindArrowFunction || a.Kind == ast.KindFunctionExpression) &&
+			int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+			if uint32(i) < cnt {
+				expectedFn := f.c.arena.elems[st+uint32(i)]
+				if int(expectedFn) < len(f.c.arena.kinds) && f.c.arena.kinds[expectedFn] == tkFunction {
+					fst, fcnt := f.c.arena.dataA[expectedFn], f.c.arena.dataB[expectedFn]
+					expectedParams := f.c.arena.elems[fst : fst+fcnt]
+					at, ok = f.lowerFuncExprContextual(a, expectedParams, depth+1)
+					if !ok {
+						return 0, false
+					}
+					argTIDs = append(argTIDs, at)
+					continue
+				}
+			}
+		}
+		at, ok = f.lowerExpr(a, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -727,6 +780,10 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 }
 
 func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
+	return f.lowerFuncExprContextual(fn, nil, depth)
+}
+
+func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint32, depth int) (uint32, bool) {
 	prevEnv, ok := f.c.bindDeclTypeParams(f.c.file, fn.TypeParameters())
 	if !ok {
 		return 0, false
@@ -750,7 +807,7 @@ func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
 		}
 		subProg.emit(opDecl, slot, v.declTID, (v.declTID<<8)|vf)
 	}
-	for _, p := range params {
+	for i, p := range params {
 		if !ast.IsIdentifier(p.Name()) {
 			return 0, false
 		}
@@ -768,6 +825,8 @@ func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
 			if !ok {
 				return 0, false
 			}
+		} else if i < len(expectedParams) {
+			pt = expectedParams[i]
 		} else {
 			return 0, false
 		}
@@ -843,4 +902,45 @@ func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
 		retT = f.c.internNominal("Promise", invalidIRID, retT)
 	}
 	return f.c.addFuncType(pTIDs, req, retT, hasRest), true
+}
+
+func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, uint8, bool) {
+	if depth > 8 {
+		return 0, 0, false
+	}
+	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkUnion {
+		st, cnt := c.arena.dataA[obj], c.arena.dataB[obj]
+		if cnt == 0 {
+			return 0, 0, false
+		}
+		res := make([]uint32, 0, cnt)
+		var flags uint8
+		for i := uint32(0); i < cnt; i++ {
+			el, pf, ok := c.checkIndexDist(c.arena.elems[st+i], idx, depth+1)
+			if !ok {
+				return 0, 0, false
+			}
+			res = append(res, el)
+			flags |= pf
+		}
+		return c.addUnion(res...), flags, true
+	}
+	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkUnion {
+		st, cnt := c.arena.dataA[idx], c.arena.dataB[idx]
+		if cnt == 0 {
+			return 0, 0, false
+		}
+		res := make([]uint32, 0, cnt)
+		var flags uint8
+		for i := uint32(0); i < cnt; i++ {
+			el, pf, ok := c.checkIndexDist(obj, c.arena.elems[st+i], depth+1)
+			if !ok {
+				return 0, 0, false
+			}
+			res = append(res, el)
+			flags |= pf
+		}
+		return c.addUnion(res...), flags, true
+	}
+	return c.arena.checkIndex(obj, idx, 32)
 }

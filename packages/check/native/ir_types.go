@@ -272,6 +272,31 @@ func (c *irModuleChecker) stripNullish(tid uint32, maskToStrip uint64) uint32 {
 	return c.stripPrimMask(tid, maskToStrip)
 }
 
+func (c *irModuleChecker) keepArrayMembers(tid uint32) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return tid
+	}
+	switch c.arena.kinds[tid] {
+	case tkArray, tkTuple:
+		return tid
+	case tkAny, tkUnknown:
+		return c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+	case tkUnion:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		var kept []uint32
+		for i := uint32(0); i < cnt; i++ {
+			m := c.arena.elems[st+i]
+			if int(m) < len(c.arena.kinds) && (c.arena.kinds[m] == tkArray || c.arena.kinds[m] == tkTuple) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 {
+			return c.addUnion(kept...)
+		}
+	}
+	return tid
+}
+
 func (c *irModuleChecker) stripNominal(tid uint32, symName string) uint32 {
 	symID, ok := c.nominals[symName]
 	if !ok || int(tid) >= len(c.arena.kinds) {
@@ -733,7 +758,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if f == c.file {
 				c.importUsed[qn.Left.Text()] = true
 			}
-			return c.resolveDeclaredType(nsFile, qn.Right.Text(), n.TypeArguments(), depth+1)
+			return c.resolveDeclaredTypeIn(f, nsFile, qn.Right.Text(), n.TypeArguments(), depth+1)
 		}
 		if ast.IsIdentifier(ref.TypeName) {
 			name := ref.TypeName.Text()
@@ -1631,6 +1656,10 @@ func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string,
 }
 
 func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
+	return c.resolveDeclaredTypeIn(f, f, name, typeArgs, depth)
+}
+
+func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
 	if f == nil || depth > 96 {
 		return 0, false
 	}
@@ -1685,11 +1714,11 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 		for k, v := range prevEnv {
 			newEnv[k] = v
 		}
-		// Lower caller's explicit type arguments under caller's typeParamEnv FIRST.
+		// Lower caller's explicit type arguments under caller's file and typeParamEnv FIRST.
 		loweredArgs := make([]uint32, len(typeArgs))
 		for i, ta := range typeArgs {
 			var ok bool
-			loweredArgs[i], ok = c.lowerTypeNode(f, ta, depth+1)
+			loweredArgs[i], ok = c.lowerTypeNode(callerFile, ta, depth+1)
 			if !ok {
 				return 0, false
 			}
@@ -1744,7 +1773,7 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 		}
 		placeholder := c.internNominal("alias:"+name, invalidIRID, invalidIRID)
 		c.resolving[decl] = placeholder
-		if decl.Type() != nil && (decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
+		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
 			c.directAlias[decl] = true
 		}
 		tid, ok := c.lowerTypeNode(declFile, decl.Type(), depth+1)
@@ -2002,9 +2031,25 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			return 0, false
 		}
 		if len(base.TypeArguments()) > 0 {
-			// Generic base interface: resolve and merge properties.
-			bt, ok := c.resolveDeclaredType(bFile, bName, base.TypeArguments(), depth+1)
-			if !ok || int(bt) >= len(c.arena.kinds) || c.arena.kinds[bt] != tkRecord {
+			// Generic base interface/type: resolve declaration in bFile, lower typeArgs in f!
+			bt, ok := c.resolveDeclaredTypeIn(f, bFile, bName, base.TypeArguments(), depth+1)
+			if !ok || int(bt) >= len(c.arena.kinds) {
+				return 0, false
+			}
+			if c.arena.kinds[bt] == tkFunction {
+				if len(pKeys) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 1 {
+					return bt, true
+				}
+				kid := c.internKey("__call")
+				if _, exists := seen[kid]; !exists {
+					seen[kid] = len(pKeys)
+					pKeys = append(pKeys, kid)
+					pTIDs = append(pTIDs, bt)
+					pFlags = append(pFlags, 0)
+				}
+				continue
+			}
+			if c.arena.kinds[bt] != tkRecord {
 				return 0, false
 			}
 			st, cnt := c.arena.dataA[bt], c.arena.dataB[bt]

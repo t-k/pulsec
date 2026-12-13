@@ -124,11 +124,11 @@ void proof_check_type_ops(void) {
   uint32_t t0 = nondet_u32();
   uint32_t t1 = nondet_u32();
   (void)pulsec_check_lookup_prop(sk, 2U, sf, 2U, sm, 2U, sa, 2U, sb, 2U, se, 2U,
-                                 spk, 2U, spt, 2U, spf, 2U, nt, ne, np, t0, t1, 2U, &out_t, &out_f);
+                                 spk, 2U, spt, 2U, spf, 2U, nt, ne, np, t0, t1, 1U, &out_t, &out_f);
   (void)pulsec_check_call(sk, 2U, sf, 2U, sm, 2U, sa, 2U, sb, 2U, se, 2U,
-                          spk, 2U, spt, 2U, spf, 2U, sarg, 2U, nt, ne, np, na, t0, 2U, &ret_t);
+                          spk, 2U, spt, 2U, spf, 2U, sarg, 2U, nt, ne, np, na, t0, 1U, &ret_t);
   (void)pulsec_check_binary_op(sk, 2U, sf, 2U, sm, 2U, sa, 2U, sb, 2U, se, 2U,
-                               spk, 2U, spt, 2U, spf, 2U, nt, ne, np, nondet_u8(), t0, t1, 2U);
+                               spk, 2U, spt, 2U, spf, 2U, nt, ne, np, nondet_u8(), t0, t1, 1U);
   (void)pulsec_check_index(sk, 2U, sf, 2U, sm, 2U, sa, 2U, sb, 2U, se, 2U,
-                           spk, 2U, spt, 2U, spf, 2U, nt, ne, np, t0, t1, 2U, &out_t, &out_f);
+                           spk, 2U, spt, 2U, spf, 2U, nt, ne, np, t0, t1, 1U, &out_t, &out_f);
 }

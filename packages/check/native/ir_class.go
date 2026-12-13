@@ -129,7 +129,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 				}
 			}
 			var fl uint8
-			if pd.QuestionToken != nil {
+			if pd.QuestionToken() != nil {
 				fl |= flagOptional
 			}
 			if hasModifier(m, ast.KindReadonlyKeyword) {

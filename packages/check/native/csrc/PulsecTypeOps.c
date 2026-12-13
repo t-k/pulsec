@@ -1367,17 +1367,128 @@ PulsecTypeOps_check_binary_op(
   uint32_t fuel
 )
 {
-  if (!PulsecTypeOps_valid_type_id(lhs, n_types) || !PulsecTypeOps_valid_type_id(rhs, n_types))
+  if
+  (
+    fuel == 0U || !PulsecTypeOps_valid_type_id(lhs, n_types) ||
+      !PulsecTypeOps_valid_type_id(rhs,
+        n_types)
+  )
     return false;
+  else if (op == 3U)
+    return
+      PulsecTypeOps_types_overlap(kinds,
+        flags,
+        masks,
+        data_a,
+        data_b,
+        elems,
+        prop_keys,
+        prop_types,
+        prop_flags,
+        n_types,
+        n_elems,
+        n_props,
+        lhs,
+        rhs,
+        fuel);
   else
   {
-    uint8_t ka = kinds[(size_t)lhs];
-    uint8_t kb = kinds[(size_t)rhs];
-    uint64_t ma = masks[(size_t)lhs];
-    uint64_t mb = masks[(size_t)rhs];
-    if (op == 3U)
+    size_t lidx = (size_t)lhs;
+    size_t ridx = (size_t)rhs;
+    uint8_t ka = kinds[lidx];
+    uint8_t kb = kinds[ridx];
+    uint64_t ma = masks[lidx];
+    uint64_t mb = masks[ridx];
+    uint32_t da1 = data_a[lidx];
+    uint32_t da2 = data_b[lidx];
+    uint32_t db1 = data_a[ridx];
+    uint32_t db2 = data_b[ridx];
+    uint32_t next_fuel = fuel - 1U;
+    if (ka == 7U)
+    {
+      if (!PulsecTypeOps_range_fits(da1, da2, n_elems) || da2 == 0U)
+        return false;
+      else
+      {
+        uint32_t i = 0U;
+        bool all_ok = true;
+        while (true)
+        {
+          uint32_t __anf1 = i;
+          bool __anf0 = all_ok;
+          if (!(__anf1 < da2 && __anf0))
+            break;
+          uint32_t cur = i;
+          uint32_t m = elems[(size_t)(da1 + cur)];
+          bool
+          ok =
+            PulsecTypeOps_check_binary_op(kinds,
+              flags,
+              masks,
+              data_a,
+              data_b,
+              elems,
+              prop_keys,
+              prop_types,
+              prop_flags,
+              n_types,
+              n_elems,
+              n_props,
+              op,
+              m,
+              rhs,
+              next_fuel);
+          if (!ok)
+            all_ok = false;
+          i = cur + 1U;
+        }
+        return all_ok;
+      }
+    }
+    else if (kb == 7U)
+    {
+      if (!PulsecTypeOps_range_fits(db1, db2, n_elems) || db2 == 0U)
+        return false;
+      else
+      {
+        uint32_t i = 0U;
+        bool all_ok = true;
+        while (true)
+        {
+          uint32_t __anf1 = i;
+          bool __anf0 = all_ok;
+          if (!(__anf1 < db2 && __anf0))
+            break;
+          uint32_t cur = i;
+          uint32_t m = elems[(size_t)(db1 + cur)];
+          bool
+          ok =
+            PulsecTypeOps_check_binary_op(kinds,
+              flags,
+              masks,
+              data_a,
+              data_b,
+              elems,
+              prop_keys,
+              prop_types,
+              prop_flags,
+              n_types,
+              n_elems,
+              n_props,
+              op,
+              lhs,
+              m,
+              next_fuel);
+          if (!ok)
+            all_ok = false;
+          i = cur + 1U;
+        }
+        return all_ok;
+      }
+    }
+    else if (ka == 12U && da2 != 0xffffffffU)
       return
-        PulsecTypeOps_types_overlap(kinds,
+        PulsecTypeOps_check_binary_op(kinds,
           flags,
           masks,
           data_a,
@@ -1389,9 +1500,28 @@ PulsecTypeOps_check_binary_op(
           n_types,
           n_elems,
           n_props,
-          lhs,
+          op,
+          da2,
           rhs,
-          fuel);
+          next_fuel);
+    else if (kb == 12U && db2 != 0xffffffffU)
+      return
+        PulsecTypeOps_check_binary_op(kinds,
+          flags,
+          masks,
+          data_a,
+          data_b,
+          elems,
+          prop_keys,
+          prop_types,
+          prop_flags,
+          n_types,
+          n_elems,
+          n_props,
+          op,
+          lhs,
+          db2,
+          next_fuel);
     else
       return PulsecTypeOps_check_leaf_binary(op, ka, kb, ma, mb);
   }
