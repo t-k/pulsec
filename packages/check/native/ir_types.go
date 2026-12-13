@@ -1017,7 +1017,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 							}
 						}
 						newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
-					} else if oldTP == c.tAny {
+					} else {
 						newEnv[tpName] = extT
 					}
 				}
@@ -5031,11 +5031,6 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	var pTIDs []uint32
 	var pFlags []uint8
 	seen := map[uint32]int{}
-	prevThis := c.currentThisTID
-	if ph, okPH := c.resolving[decl]; okPH {
-		c.currentThisTID = ph
-	}
-	defer func() { c.currentThisTID = prevThis }()
 	addProps := func(file *ast.SourceFile, members []*ast.Node) bool {
 		for _, m := range members {
 			switch m.Kind {
@@ -5053,7 +5048,14 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				pt := c.tAny
 				if ps.Type != nil {
+					prevPropThis := c.currentThisTID
+					if prevPropThis == 0 {
+						if ph, okPH := c.resolving[decl]; okPH {
+							c.currentThisTID = ph
+						}
+					}
 					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
+					c.currentThisTID = prevPropThis
 					if !ok {
 						irTrace(file, "interface %s prop %s failed", decl.Name().Text(), c.keyNames[kid])
 						return false
