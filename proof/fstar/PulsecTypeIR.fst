@@ -498,9 +498,9 @@ fn rec is_subtype
           }
         }
       }
-    } else if (ka = tk_nominal && kb = tk_nominal) {
-      // Nominal subtype: same symbol id with covariant type arg, or walk base_id
-      if (da1 = db1) {
+    } else if (ka = tk_nominal) {
+      // Nominal subtype: same symbol id with covariant type arg, or walk structural base_id
+      if (kb = tk_nominal && da1 = db1) {
         if (mb = 0xffffffffuL) {
           true
         } else if (ma = 0xffffffffuL) {

@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 13 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 11 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -392,6 +392,12 @@ const diagnostics = {
     ['lib/jws_verify.ts', 'validateAlgorithms(\'algorithms\', options.algorithms)', 'validateAlgorithms(42, options.algorithms)'],
     ['lib/jws_verify.ts', 'parseProtectedHeader(encodedProtectedHeader)', 'parseProtectedHeader(42)'],
     ['lib/jws_verify.ts', 'checkModulusLength(entry.alg, cryptoKey)', 'checkModulusLength(42, cryptoKey)'],
+    ['jwt/unsecured.ts', 'validateB64(header, extensions)', 'validateB64(header, 42)'],
+    ['jwt/unsecured.ts', 'jwtClaimsSetBytes(this)', 'jwtClaimsSetBytes(42)'],
+    ['jwt/unsecured.ts', 'b64u.encode(JSON.stringify({ alg: \'none\' }))', 'b64u.encode(42)'],
+    ['lib/jwe_encrypt.ts', 'validateCritDuplicates(JWEInvalid, protectedHeader)', 'validateCritDuplicates(42, protectedHeader)'],
+    ['lib/jwe_encrypt.ts', 'b64u(ciphertext)', 'b64u(42)'],
+    ['lib/jwe_encrypt.ts', 'algEntry.mode === \'integrated-encryption\'', 'algEntry.mode === 42'],
     ['key/generate_secret.ts', 'keyLengthBits = +alg.slice(-3)', "keyLengthBits = 'bad'"],
     ['key/generate_secret.ts', 'options?.extractable', 'options?.missing'],
     ['key/generate_secret.ts', 'unsupportedAlg(algArgument)', 'unsupportedAlg(42)'],

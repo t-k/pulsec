@@ -66,7 +66,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	nomTID := c.internNominal(name, invalidIRID, invalidIRID)
 	c.typeCache[cls] = nomTID
 	prevThis := c.currentThisTID
-	c.currentThisTID = nomTID
+	c.currentThisTID = c.tThisParam
 	defer func() { c.currentThisTID = prevThis }()
 
 	var pubKeys, privKeys []uint32
@@ -89,6 +89,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	}
 
 	// Inherit base public members if base has a record base.
+	baseMembers := map[uint32]uint32{}
 	if baseNom != invalidIRID && int(baseNom) < len(c.arena.kinds) {
 		bRec := baseNom
 		if c.arena.kinds[bRec] == tkNominal && c.arena.dataB[bRec] != invalidIRID {
@@ -97,8 +98,12 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		if int(bRec) < len(c.arena.kinds) && c.arena.kinds[bRec] == tkRecord {
 			st, cnt := c.arena.dataA[bRec], c.arena.dataB[bRec]
 			for i := uint32(0); i < cnt; i++ {
-				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, c.arena.propKeys[st+i], c.arena.propTypes[st+i], c.arena.propFlags[st+i], false)
-				addMember(&privKeys, &privTIDs, &privFlags, privSeen, c.arena.propKeys[st+i], c.arena.propTypes[st+i], c.arena.propFlags[st+i], false)
+				pk := c.arena.propKeys[st+i]
+				pt := c.arena.propTypes[st+i]
+				pf := c.arena.propFlags[st+i]
+				baseMembers[pk] = pt
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, pk, pt, pf, false)
+				addMember(&privKeys, &privTIDs, &privFlags, privSeen, pk, pt, pf, false)
 			}
 		}
 	}
@@ -160,10 +165,43 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 					return false
 				}
 			} else {
-				// Infer return type as nomTID if fluent or void; body will check!
-				ft, _ = c.lowerSignatureType(c.file, m, nil, 0)
+				var ok bool
+				ft, ok = c.lowerSignatureType(c.file, m, nil, 0)
+				if !ok {
+					return false
+				}
+				// Infer return type for simple delegating methods (`return this.#field` / `return this.#field.method(...)`).
+				if md.Body != nil && ast.IsBlock(md.Body) && len(md.Body.Statements()) == 1 &&
+					md.Body.Statements()[0].Kind == ast.KindReturnStatement && md.Body.Statements()[0].Expression() != nil {
+					re := md.Body.Statements()[0].Expression()
+					var infRet uint32
+					if ast.IsPropertyAccessExpression(re) && re.Expression().Kind == ast.KindThisKeyword && re.Name() != nil {
+						if idx, exists := privSeen[c.internKey(re.Name().Text())]; exists {
+							infRet = privTIDs[idx]
+						}
+					} else if ast.IsCallExpression(re) && ast.IsPropertyAccessExpression(re.Expression()) {
+						cpa := re.Expression().AsPropertyAccessExpression()
+						if ast.IsPropertyAccessExpression(cpa.Expression) && cpa.Expression.Expression().Kind == ast.KindThisKeyword && cpa.Expression.Name() != nil {
+							if idx, exists := privSeen[c.internKey(cpa.Expression.Name().Text())]; exists {
+								if mT, okM := c.lookupProp(privTIDs[idx], cpa.Name().Text()); okM && int(mT) < len(c.arena.kinds) && c.arena.kinds[mT] == tkFunction {
+									mst, mcnt := c.arena.dataA[mT], c.arena.dataB[mT]
+									infRet = c.arena.elems[mst+mcnt]
+								}
+							}
+						}
+					}
+					if infRet != 0 && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
+						fst, fcnt := c.arena.dataA[ft], c.arena.dataB[ft]
+						c.arena.elems[fst+fcnt] = infRet
+					}
+				}
 			}
 			kid := c.internKey(mName)
+			if baseMT, overrides := baseMembers[kid]; overrides {
+				if !c.arena.isSubtype(ft, baseMT, 32) {
+					return false
+				}
+			}
 			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, true)
 			if !isPriv {
 				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, true)
@@ -243,7 +281,23 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		if !ok {
 			return false
 		}
-		if !c.arena.isSubtype(instRec, ifaceTID, 32) {
+		prevConstraint := c.arena.dataB[c.tThisParam]
+		c.arena.dataB[c.tThisParam] = c.internNominal(nameNode.Text(), ifaceTID, invalidIRID)
+		okImpl := c.arena.isSubtype(instRec, ifaceTID, 32)
+		c.arena.dataB[c.tThisParam] = prevConstraint
+		if !okImpl {
+			if irTraceEnabled && int(ifaceTID) < len(c.arena.kinds) && c.arena.kinds[ifaceTID] == tkRecord {
+				ist, icnt := c.arena.dataA[ifaceTID], c.arena.dataB[ifaceTID]
+				for ii := uint32(0); ii < icnt; ii++ {
+					dk := c.arena.propKeys[ist+ii]
+					dt := c.arena.propTypes[ist+ii]
+					st2, _, ok2 := c.arena.lookupProp(instRec, dk, 32)
+					if !ok2 || !c.arena.isSubtype(st2, dt, 32) {
+						irTrace(c.file, "  implements prop %q failed: ok=%v st=%d (k=%d b=%d) dt=%d (k=%d b=%d)",
+							c.keyNames[dk], ok2, st2, c.arena.kinds[st2], c.arena.dataB[st2], dt, c.arena.kinds[dt], c.arena.dataB[dt])
+					}
+				}
+			}
 			irTrace(c.file, "class %s fails implements %s", name, nameNode.Text())
 			return false
 		}

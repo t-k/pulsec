@@ -182,6 +182,24 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return pt, true
 			}
 		}
+		if k == tkUnion {
+			st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+			if cnt > 0 {
+				res := make([]uint32, 0, cnt)
+				allOK := true
+				for i := uint32(0); i < cnt; i++ {
+					mt, okM := c.lookupProp(c.arena.elems[st+i], name)
+					if !okM {
+						allOK = false
+						break
+					}
+					res = append(res, mt)
+				}
+				if allOK {
+					return c.addUnion(res...), true
+				}
+			}
+		}
 		if k == tkNominal && c.arena.dataA[tid] == c.nominals["Promise"] {
 			arg := uint32(c.arena.masks[tid])
 			if arg == invalidIRID || int(arg) >= len(c.arena.kinds) {
@@ -208,6 +226,15 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 	}
 	if pf&flagOptional != 0 {
 		pt = c.addUnion(pt, c.tUndefined)
+	}
+	// Substitute polymorphic `this` return type (`c.tThisParam`) with the receiver type `tid`.
+	if c.tThisParam != 0 && int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkFunction {
+		st, cnt := c.arena.dataA[pt], c.arena.dataB[pt]
+		if c.arena.elems[st+cnt] == c.tThisParam {
+			params := make([]uint32, cnt)
+			copy(params, c.arena.elems[st:st+cnt])
+			pt = c.addFuncType(params, c.arena.masks[pt], tid, c.arena.flags[pt]&flagRest != 0)
+		}
 	}
 	return pt, true
 }
@@ -415,6 +442,7 @@ func (c *irModuleChecker) initStdlibTypes() {
 		[]uint8{0, 0, flagOptional, flagOptional},
 	)
 	c.tError = c.internNominal("Error", errRec, invalidIRID)
+	c.tThisParam = c.arena.addNode(tkTypeParam, 0, 0, c.internKey("__this"), c.tObject)
 }
 
 func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth int) (uint32, bool) {
@@ -449,6 +477,9 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 	case ast.KindThisType:
 		if c.currentThisTID != 0 {
 			return c.currentThisTID, true
+		}
+		if c.tThisParam != 0 {
+			return c.tThisParam, true
 		}
 		return c.tObject, true
 	case ast.KindRestType:
@@ -1318,6 +1349,20 @@ func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Nod
 			return 0, false
 		}
 		if pd.DotDotDotToken != nil {
+			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTuple {
+				// Unpack tuple rest parameter `...args: [A, B?]` into individual parameters!
+				tst, tcnt := c.arena.dataA[pt], c.arena.dataB[pt]
+				tHasOpt := c.arena.flags[pt]&flagOptional != 0
+				tMinReq := uint64(tcnt)
+				if tHasOpt {
+					tMinReq = c.arena.masks[pt]
+				}
+				for ti := uint32(0); ti < tcnt; ti++ {
+					pTIDs = append(pTIDs, c.arena.elems[tst+ti])
+				}
+				req += tMinReq
+				continue
+			}
 			hasRest = true
 			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkArray {
 				pt = c.arena.dataA[pt]
@@ -1920,7 +1965,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		placeholder := c.internNominal(name, c.tObject, invalidIRID)
 		c.resolving[decl] = placeholder
 		prevThis := c.currentThisTID
-		c.currentThisTID = placeholder
+		c.currentThisTID = c.tThisParam
 		var pKeys, pTIDs []uint32
 		var pFlags []uint8
 		for _, m := range decl.Members() {

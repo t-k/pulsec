@@ -698,9 +698,9 @@ PulsecStmtCheck_is_subtype(
         }
       }
     }
-    else if (ka == 11U && kb == 11U)
+    else if (ka == 11U)
     {
-      if (da1 == db1)
+      if (kb == 11U && da1 == db1)
       {
         if (mb == 0xffffffffULL)
           return true;

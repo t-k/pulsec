@@ -283,7 +283,8 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		}
 		el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
 		if !ok {
-			irTrace(f.c.file, "index access rejected")
+			irTrace(f.c.file, "index access rejected: obj=%d (k=%d) idx=%d (k=%d m=%x)",
+				obj, f.c.arena.kinds[obj], idx, f.c.arena.kinds[idx], f.c.arena.masks[idx])
 			return 0, false
 		}
 		if pf&flagOptional != 0 || ea.QuestionDotToken != nil {
@@ -466,6 +467,69 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				return 0, false
 			}
 			f.prog.emit(opCheckSubtype, rhs, el, 0)
+			return rhs, true
+		}
+		if be.Left.Kind == ast.KindArrayLiteralExpression {
+			rhs, ok := f.lowerExpr(be.Right, depth+1)
+			if !ok {
+				return 0, false
+			}
+			for i, el := range be.Left.AsArrayLiteralExpression().Elements.Nodes {
+				if el.Kind == ast.KindOmittedExpression {
+					continue
+				}
+				if !ast.IsIdentifier(el) {
+					return 0, false
+				}
+				v := f.vars[el.Text()]
+				if v == nil || !v.mutable {
+					return 0, false
+				}
+				idxTID := f.c.addNumberLiteral(string(rune('0' + i)))
+				if i >= 10 {
+					idxTID = f.c.tNumber
+				}
+				et, pf, okI := f.c.checkIndexDist(rhs, idxTID, 0)
+				if !okI {
+					return 0, false
+				}
+				if pf&flagOptional != 0 {
+					et = f.c.addUnion(et, f.c.tUndefined)
+				}
+				f.prog.emit(opAssign, v.slot, et, 0)
+				v.flowTID = et
+				v.uninit = false
+			}
+			return rhs, true
+		}
+		if be.Left.Kind == ast.KindObjectLiteralExpression {
+			rhs, ok := f.lowerExpr(be.Right, depth+1)
+			if !ok {
+				return 0, false
+			}
+			for _, prop := range be.Left.Properties() {
+				var propName, targetName string
+				if prop.Kind == ast.KindShorthandPropertyAssignment && ast.IsIdentifier(prop.Name()) {
+					propName = prop.Name().Text()
+					targetName = propName
+				} else if prop.Kind == ast.KindPropertyAssignment && ast.IsIdentifier(prop.Name()) && ast.IsIdentifier(prop.Initializer()) {
+					propName = prop.Name().Text()
+					targetName = prop.Initializer().Text()
+				} else {
+					return 0, false
+				}
+				v := f.vars[targetName]
+				if v == nil || !v.mutable {
+					return 0, false
+				}
+				pt, okP := f.c.lookupProp(rhs, propName)
+				if !okP {
+					return 0, false
+				}
+				f.prog.emit(opAssign, v.slot, pt, 0)
+				v.flowTID = pt
+				v.uninit = false
+			}
 			return rhs, true
 		}
 		return 0, false
@@ -1052,6 +1116,17 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 	argTIDs := make([]uint32, 0, len(args))
 	for i, a := range args {
 		if a.Kind == ast.KindSpreadElement {
+			st, okS := f.lowerExpr(a.Expression(), depth+1)
+			if !okS {
+				return 0, false
+			}
+			if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkTuple {
+				tst, tcnt := f.c.arena.dataA[st], f.c.arena.dataB[st]
+				for ti := uint32(0); ti < tcnt; ti++ {
+					argTIDs = append(argTIDs, f.c.arena.elems[tst+ti])
+				}
+				continue
+			}
 			return 0, false
 		}
 		var at uint32
@@ -1218,6 +1293,12 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		}
 		subProg.emit(opDecl, slot, v.declTID, (capFlow<<8)|vf)
 	}
+	if f.pendingConst != "" && subVars[f.pendingConst] == nil {
+		slot := nextSlot
+		nextSlot++
+		subVars[f.pendingConst] = &irVar{slot: slot, declTID: f.c.tUnknown, flowTID: f.c.tUnknown, mutable: false}
+		subProg.emit(opDecl, slot, f.c.tUnknown, (f.c.tUnknown<<8)|0)
+	}
 	for i, p := range params {
 		if !ast.IsIdentifier(p.Name()) {
 			return 0, false
@@ -1370,6 +1451,14 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 			flags |= pf
 		}
 		return c.addUnion(res...), flags, true
+	}
+	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkIntersection {
+		if c.arena.isSubtype(idx, c.tString, 32) {
+			return c.arena.checkIndex(obj, c.tString, 32)
+		}
+		if c.arena.isSubtype(idx, c.tNumber, 32) {
+			return c.arena.checkIndex(obj, c.tNumber, 32)
+		}
 	}
 	return c.arena.checkIndex(obj, idx, 32)
 }

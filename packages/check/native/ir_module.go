@@ -90,6 +90,7 @@ type irModuleChecker struct {
 	tUint8Array  uint32
 	tRegExp      uint32
 	tError       uint32
+	tThisParam   uint32
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, g *globalValues) *irModuleChecker {
@@ -337,6 +338,38 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	}
 	if len(modProg.opKinds) > 0 {
 		if !modProg.run(&c.arena, nextModSlot, 32) {
+			if irTraceEnabled {
+				for i, k := range modProg.opKinds {
+					if k == opDecl {
+						initT := modProg.opC[i] >> 8
+						if !c.arena.isSubtype(initT, modProg.opB[i], 32) {
+							irTrace(f, "modProg op[%d] DECL slot=%d failed: %d (k=%d a=%d b=%d m=%d) not <: %d (k=%d a=%d b=%d m=%d)",
+								i, modProg.opA[i],
+								initT, c.arena.kinds[initT], c.arena.dataA[initT], c.arena.dataB[initT], c.arena.masks[initT],
+								modProg.opB[i], c.arena.kinds[modProg.opB[i]], c.arena.dataA[modProg.opB[i]], c.arena.dataB[modProg.opB[i]], c.arena.masks[modProg.opB[i]])
+							if c.arena.kinds[initT] == tkFunction && c.arena.kinds[modProg.opB[i]] == tkFunction {
+								sr := c.arena.elems[c.arena.dataA[initT]+c.arena.dataB[initT]]
+								dr := c.arena.elems[c.arena.dataA[modProg.opB[i]]+c.arena.dataB[modProg.opB[i]]]
+								irTrace(f, "  fn ret: %d (k=%d b=%d) <: %d (k=%d b=%d) = %v",
+									sr, c.arena.kinds[sr], c.arena.dataB[sr], dr, c.arena.kinds[dr], c.arena.dataB[dr], c.arena.isSubtype(sr, dr, 32))
+								if c.arena.kinds[sr] == tkNominal && c.arena.kinds[dr] == tkRecord {
+									srec := c.arena.dataB[sr]
+									irTrace(f, "  srec=%d (k=%d count=%d) drec=%d (count=%d)", srec, c.arena.kinds[srec], c.arena.dataB[srec], dr, c.arena.dataB[dr])
+									dstSt, dstCnt := c.arena.dataA[dr], c.arena.dataB[dr]
+									for pi := uint32(0); pi < dstCnt; pi++ {
+										dk := c.arena.propKeys[dstSt+pi]
+										dt := c.arena.propTypes[dstSt+pi]
+										st2, _, ok2 := c.arena.lookupProp(srec, dk, 32)
+										if !ok2 || !c.arena.isSubtype(st2, dt, 32) {
+											irTrace(f, "    prop %q: ok=%v st=%d dt=%d", c.keyNames[dk], ok2, st2, dt)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			irTrace(f, "module stmtProgram.run failed")
 			return false
 		}
@@ -630,6 +663,64 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				if at, ok := c.lowerTypeNode(f, init.AsAsExpression().Type, 0); ok {
 					c.valCache[decl] = at
 					return at, true
+				}
+			}
+			if init.Kind == ast.KindCallExpression {
+				ce := init.AsCallExpression()
+				if ast.IsIdentifier(ce.Expression) {
+					calleeName := ce.Expression.Text()
+					var calleeDecl *ast.Node
+					var calleeFile *ast.SourceFile
+					if f.Locals[calleeName] != nil && len(f.Locals[calleeName].Declarations) >= 1 {
+						d := f.Locals[calleeName].Declarations[0]
+						if ast.IsImportSpecifier(d) {
+							impDecl := d.Parent.Parent.Parent
+							if ast.IsImportDeclaration(impDecl) {
+								if target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true); target != nil {
+									calleeDecl = uniqueExport(target, originalName(d))
+									calleeFile = target
+								}
+							}
+						} else {
+							calleeDecl = d
+							calleeFile = f
+						}
+					}
+					if calleeDecl != nil && ast.IsFunctionDeclaration(calleeDecl) && calleeDecl.Type() != nil {
+						tps := calleeDecl.TypeParameters()
+						if len(tps) > 0 && ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) <= len(tps) {
+							prevEnv := c.typeParamEnv
+							newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+							for k, v := range prevEnv {
+								newEnv[k] = v
+							}
+							argsOK := true
+							for i, tp := range tps {
+								if i < len(ce.TypeArguments.Nodes) {
+									if at, okA := c.lowerTypeNode(f, ce.TypeArguments.Nodes[i], 0); okA {
+										newEnv[tp.Name().Text()] = at
+										continue
+									}
+								}
+								argsOK = false
+								break
+							}
+							if argsOK {
+								c.typeParamEnv = newEnv
+								rt, okR := c.lowerTypeNode(calleeFile, calleeDecl.Type(), 0)
+								c.typeParamEnv = prevEnv
+								if okR {
+									c.valCache[decl] = rt
+									return rt, true
+								}
+							}
+						} else if len(tps) == 0 {
+							if rt, okR := c.lowerTypeNode(calleeFile, calleeDecl.Type(), 0); okR {
+								c.valCache[decl] = rt
+								return rt, true
+							}
+						}
+					}
 				}
 			}
 			if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.AsNewExpression().Expression) {

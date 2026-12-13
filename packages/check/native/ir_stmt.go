@@ -14,9 +14,10 @@ type irFuncCtx struct {
 	reqUse      uint32
 	inferredRet []uint32
 	inferRet    bool
-	thisTID     uint32
-	superCtor   uint32
-	inCtor      bool
+	thisTID      uint32
+	superCtor    uint32
+	inCtor       bool
+	pendingConst string
 }
 
 type irFlowState struct {
@@ -762,8 +763,13 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			}
 		}
 		if d.Initializer() != nil {
+			prevPending := f.pendingConst
+			if !isLet && d.Type() == nil {
+				f.pendingConst = name
+			}
 			var ok bool
 			initTID, ok = f.lowerExpr(d.Initializer(), 0)
+			f.pendingConst = prevPending
 			if !ok {
 				return false
 			}
@@ -825,6 +831,12 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			f.narrowTypeofCmp(be.Right, be.Left, false)
 			f.narrowLiteralCmp(be.Left, be.Right)
 			f.narrowLiteralCmp(be.Right, be.Left)
+			f.narrowDiscriminatedProp(be.Left, be.Right, false)
+			f.narrowDiscriminatedProp(be.Right, be.Left, false)
+		}
+		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
+			f.narrowDiscriminatedProp(be.Left, be.Right, true)
+			f.narrowDiscriminatedProp(be.Right, be.Left, true)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
@@ -847,7 +859,17 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 		}
 	}
 	if ast.IsPropertyAccessExpression(cond) && ast.IsIdentifier(cond.Expression()) && ast.IsIdentifier(cond.Name()) {
-		f.narrowRecordPropNonNullish(cond.Expression().Text(), cond.Name().Text())
+		if cond.AsPropertyAccessExpression().QuestionDotToken != nil {
+			if v := f.vars[cond.Expression().Text()]; v != nil {
+				narrowed := f.c.stripNullish(v.flowTID, irMaskNullish)
+				if narrowed != v.flowTID && narrowed != f.c.tNever {
+					v.flowTID = narrowed
+					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				}
+			}
+		} else {
+			f.narrowRecordPropNonNullish(cond.Expression().Text(), cond.Name().Text())
+		}
 	}
 	if ast.IsElementAccessExpression(cond) {
 		ea := cond.AsElementAccessExpression()
@@ -898,10 +920,14 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
 			f.narrowTypeofCmp(be.Right, be.Left, true)
+			f.narrowDiscriminatedProp(be.Left, be.Right, true)
+			f.narrowDiscriminatedProp(be.Right, be.Left, true)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, false)
 			f.narrowTypeofCmp(be.Right, be.Left, false)
+			f.narrowDiscriminatedProp(be.Left, be.Right, false)
+			f.narrowDiscriminatedProp(be.Right, be.Left, false)
 		}
 		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Left) && ast.IsIdentifier(be.Right) {
 			f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), true)
@@ -940,6 +966,59 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 			}
 		} else {
 			f.narrowRecordPropNonNullish(expr.Expression().Text(), expr.Name().Text())
+		}
+	}
+}
+
+func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool) {
+	if !ast.IsPropertyAccessExpression(paNode) || !ast.IsIdentifier(paNode.Expression()) || !ast.IsIdentifier(paNode.Name()) {
+		return
+	}
+	v := f.vars[paNode.Expression().Text()]
+	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[v.flowTID] != tkUnion {
+		return
+	}
+	var litTID uint32
+	switch lit.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		litTID = f.c.addStringLiteral(lit.Text())
+	case ast.KindNumericLiteral:
+		litTID = f.c.addNumberLiteral(lit.Text())
+	case ast.KindTrueKeyword:
+		litTID = f.c.addBoolLiteral(true)
+	case ast.KindFalseKeyword:
+		litTID = f.c.addBoolLiteral(false)
+	default:
+		return
+	}
+	propName := paNode.Name().Text()
+	st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	var kept []uint32
+	for i := uint32(0); i < cnt; i++ {
+		m := f.c.arena.elems[st+i]
+		pt, ok := f.c.lookupProp(m, propName)
+		if !ok {
+			if negated {
+				kept = append(kept, m)
+			}
+			continue
+		}
+		overlaps := f.c.arena.checkBinaryOp(bopEq, pt, litTID, 32)
+		if negated {
+			// Exclude member only if its property type is strictly equal to litTID.
+			exactMatch := f.c.arena.isSubtype(pt, litTID, 32) && f.c.arena.isSubtype(litTID, pt, 32)
+			if !exactMatch {
+				kept = append(kept, m)
+			}
+		} else if overlaps {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) > 0 {
+		narrowed := f.c.addUnion(kept...)
+		if narrowed != v.flowTID {
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
 		}
 	}
 }
