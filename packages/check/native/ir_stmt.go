@@ -1385,7 +1385,56 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			if !ok {
 				return false
 			}
-			f.prog.emit(opCheckSubtype, initTID, prev.declTID, 0)
+			expandoOK := false
+			if !isLet && int(initTID) < len(f.c.arena.kinds) && f.c.arena.kinds[initTID] == tkFunction &&
+				int(prev.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[prev.declTID] == tkIntersection {
+				// TS expando function init: `const fn: ((...) => ...) & { p: T } = (...) => ...; fn.p = ...;`
+				ist, icnt := f.c.arena.dataA[prev.declTID], f.c.arena.dataB[prev.declTID]
+				fnPartOK := false
+				reqProps := map[uint32]bool{}
+				allRecOrFn := true
+				for ii := uint32(0); ii < icnt; ii++ {
+					m := f.c.arena.elems[ist+ii]
+					if int(m) >= len(f.c.arena.kinds) {
+						allRecOrFn = false
+						break
+					}
+					switch f.c.arena.kinds[m] {
+					case tkFunction:
+						if f.c.arena.isSubtype(initTID, m, 32) {
+							fnPartOK = true
+						}
+					case tkRecord:
+						rst, rcnt := f.c.arena.dataA[m], f.c.arena.dataB[m]
+						for ri := uint32(0); ri < rcnt; ri++ {
+							if f.c.arena.propFlags[rst+ri]&flagOptional == 0 {
+								reqProps[f.c.arena.propKeys[rst+ri]] = true
+							}
+						}
+					default:
+						allRecOrFn = false
+					}
+				}
+				if fnPartOK && allRecOrFn && len(reqProps) > 0 {
+					for _, ts := range f.tailStmts {
+						if ts.Kind == ast.KindExpressionStatement && ts.Expression().Kind == ast.KindBinaryExpression {
+							be := ts.Expression().AsBinaryExpression()
+							if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
+								pa := be.Left.AsPropertyAccessExpression()
+								if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == name && ast.IsIdentifier(pa.Name()) {
+									delete(reqProps, f.c.internKey(pa.Name().Text()))
+								}
+							}
+						}
+					}
+					if len(reqProps) == 0 {
+						expandoOK = true
+					}
+				}
+			}
+			if !expandoOK {
+				f.prog.emit(opCheckSubtype, initTID, prev.declTID, 0)
+			}
 			prev.flowTID = prev.declTID
 			continue
 		}
@@ -3064,11 +3113,20 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 	case "RegExp":
 		targetTID = f.c.tRegExp
 	case "Boolean":
-		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		if curT == f.c.tAny || curT == f.c.tUnknown || curT == f.c.tObject ||
+			(int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkTypeParam) {
+			targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		}
 	case "Number":
-		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		if curT == f.c.tAny || curT == f.c.tUnknown || curT == f.c.tObject ||
+			(int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkTypeParam) {
+			targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		}
 	case "String":
-		targetTID = f.c.tStringProto
+		if curT == f.c.tAny || curT == f.c.tUnknown || curT == f.c.tObject ||
+			(int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkTypeParam) {
+			targetTID = f.c.tStringProto
+		}
 	case "Set":
 		targetTID = f.c.makeSetType(f.c.tAny)
 	case "Map":
@@ -3121,11 +3179,20 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 	case "RegExp":
 		targetTID = f.c.tRegExp
 	case "Boolean":
-		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		if v.flowTID == f.c.tAny || v.flowTID == f.c.tUnknown || v.flowTID == f.c.tObject ||
+			(int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam) {
+			targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tBoolean, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		}
 	case "Number":
-		targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		if v.flowTID == f.c.tAny || v.flowTID == f.c.tUnknown || v.flowTID == f.c.tObject ||
+			(int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam) {
+			targetTID = f.c.addRecord([]string{"valueOf", "toString"}, []uint32{f.c.addFuncType(nil, 0, f.c.tNumber, false), f.c.addFuncType(nil, 0, f.c.tString, false)}, []uint8{0, 0})
+		}
 	case "String":
-		targetTID = f.c.tStringProto
+		if v.flowTID == f.c.tAny || v.flowTID == f.c.tUnknown || v.flowTID == f.c.tObject ||
+			(int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam) {
+			targetTID = f.c.tStringProto
+		}
 	case "Set":
 		targetTID = f.c.makeSetType(f.c.tAny)
 	case "Map":

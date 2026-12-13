@@ -1425,7 +1425,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				return tid
 			}
 			cl, cr := coerceRel(lt, 0), coerceRel(rt, 0)
-			if (cl == lt && cr == rt) || !f.c.arena.checkBinaryOp(bopRel, cl, cr, 32) {
+			relComparable := f.c.addUnion(f.c.tString, f.c.tNumber, f.c.tBigInt, f.c.tBoolean)
+			if !f.c.arena.checkBinaryOp(bopRel, cl, cr, 32) &&
+				!(f.c.arena.isSubtype(cl, relComparable, 32) && f.c.arena.isSubtype(cr, relComparable, 32)) {
 				return 0, false
 			}
 		}

@@ -984,6 +984,36 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if !ok1 {
 			return 0, false
 		}
+		// Distributive `T extends any ? TrueType : never` over union-bound naked type parameter `T`
+		// (e.g. Zod's `$ZodInternalIssue<T> = T extends any ? RawIssue<T> : never`).
+		if ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeReference &&
+			ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) &&
+			ct.CheckType.AsTypeReferenceNode().TypeArguments == nil &&
+			ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindAnyKeyword &&
+			ct.FalseType != nil && ct.FalseType.Kind == ast.KindNeverKeyword &&
+			int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkUnion {
+			tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+			if _, isTP := prevEnv[tpName]; isTP {
+				ust, ucnt := c.arena.dataA[checkT], c.arena.dataB[checkT]
+				if ucnt >= 2 && ucnt <= 32 {
+					distParts := make([]uint32, 0, ucnt)
+					distOK := true
+					for ui := uint32(0); ui < ucnt; ui++ {
+						newEnv[tpName] = c.arena.elems[ust+ui]
+						dt, okD := c.lowerTypeNode(f, ct.TrueType, depth+1)
+						if !okD {
+							distOK = false
+							break
+						}
+						distParts = append(distParts, dt)
+					}
+					if distOK {
+						return c.addUnion(distParts...), true
+					}
+					newEnv[tpName] = prevEnv[tpName]
+				}
+			}
+		}
 		// Handle `predicate extends (value: any) => value is infer narrowed ? narrowed : never`
 		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindFunctionType {
 			ft := ct.ExtendsType.AsFunctionTypeNode()
@@ -1349,6 +1379,77 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		}
 		kName := mt.TypeParameter.Name().Text()
 		c.typeParamEnv = newEnv
+		// Fast-path identity homomorphic mapped type `{ [k in keyof T]: T[k] }` (e.g. `Flatten<T>`, `Prettify<T>`):
+		// when T is a record or intersection of records (possibly including `Record<string, unknown>`),
+		// flatten all concrete properties + index signatures into a single tkRecord so concrete keys are not lost.
+		if mt.NameType == nil && mt.QuestionToken == nil && mt.ReadonlyToken == nil &&
+			tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword &&
+			mt.Type.Kind == ast.KindIndexedAccessType {
+			iat := mt.Type.AsIndexedAccessTypeNode()
+			srcTypeNode := tp.Constraint.AsTypeOperatorNode().Type
+			if iat.IndexType != nil && iat.IndexType.Kind == ast.KindTypeReference &&
+				ast.IsIdentifier(iat.IndexType.AsTypeReferenceNode().TypeName) &&
+				iat.IndexType.AsTypeReferenceNode().TypeName.Text() == kName &&
+				srcTypeNode != nil && iat.ObjectType != nil &&
+				srcTypeNode.Kind == ast.KindTypeReference && iat.ObjectType.Kind == ast.KindTypeReference &&
+				ast.IsIdentifier(srcTypeNode.AsTypeReferenceNode().TypeName) &&
+				ast.IsIdentifier(iat.ObjectType.AsTypeReferenceNode().TypeName) &&
+				srcTypeNode.AsTypeReferenceNode().TypeName.Text() == iat.ObjectType.AsTypeReferenceNode().TypeName.Text() &&
+				srcTypeNode.AsTypeReferenceNode().TypeArguments == nil &&
+				iat.ObjectType.AsTypeReferenceNode().TypeArguments == nil {
+				if homSrcT, okH := c.lowerTypeNode(f, srcTypeNode, depth+1); okH {
+					var pKeys, pTIDs []uint32
+					var pFlags []uint8
+					seenK := map[uint32]int{}
+					allRec := true
+					var collectFlat func(t uint32, d int)
+					collectFlat = func(t uint32, d int) {
+						if !allRec || d > 8 || int(t) >= len(c.arena.kinds) {
+							allRec = false
+							return
+						}
+						switch c.arena.kinds[t] {
+						case tkNominal:
+							if c.arena.dataB[t] != invalidIRID {
+								collectFlat(c.arena.dataB[t], d+1)
+							} else {
+								allRec = false
+							}
+						case tkIntersection:
+							ist, icnt := c.arena.dataA[t], c.arena.dataB[t]
+							for ii := uint32(0); ii < icnt && allRec; ii++ {
+								collectFlat(c.arena.elems[ist+ii], d+1)
+							}
+						case tkRecord:
+							rst, rcnt := c.arena.dataA[t], c.arena.dataB[t]
+							for ri := uint32(0); ri < rcnt; ri++ {
+								pk := c.arena.propKeys[rst+ri]
+								pt := c.arena.propTypes[rst+ri]
+								pf := c.arena.propFlags[rst+ri]
+								if idx, exists := seenK[pk]; exists {
+									if pTIDs[idx] == c.tUnknown || pTIDs[idx] == c.tAny {
+										pTIDs[idx] = pt
+										pFlags[idx] = pf
+									}
+								} else {
+									seenK[pk] = len(pKeys)
+									pKeys = append(pKeys, pk)
+									pTIDs = append(pTIDs, pt)
+									pFlags = append(pFlags, pf)
+								}
+							}
+						default:
+							allRec = false
+						}
+					}
+					collectFlat(homSrcT, 0)
+					if allRec && len(pKeys) > 0 {
+						c.typeParamEnv = prevEnv
+						return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+					}
+				}
+			}
+		}
 		defer func() {
 			if prevEnv != nil {
 				for k, v := range newEnv {
