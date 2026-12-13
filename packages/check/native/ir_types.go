@@ -1240,7 +1240,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		tq := n.AsTypeQueryNode()
 		if tq.TypeArguments == nil && tq.ExprName != nil && tq.ExprName.Kind == ast.KindQualifiedName {
 			qn := tq.ExprName.AsQualifiedName()
-			if ast.IsIdentifier(qn.Right) && qn.Right.Text() == "prototype" && ast.IsIdentifier(qn.Left) {
+			if ast.IsIdentifier(qn.Right) && qn.Right.Text() == "prototype" && ast.IsIdentifier(qn.Left) && qn.Left.Text() != "Object" {
 				if instT, ok := c.resolveDeclaredType(f, qn.Left.Text(), nil, depth+1); ok {
 					return instT, true
 				}

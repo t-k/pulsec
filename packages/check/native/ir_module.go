@@ -783,8 +783,30 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			checkedDecls++
 		case ast.KindIfStatement, ast.KindExpressionStatement:
 			if ok, _ := modCtx.lowerStmt(stmt, 0); !ok {
-				irTrace(f, "top-level stmt kind %v failed", stmt.Kind)
-				return false
+				handledExpando := false
+				if stmt.Kind == ast.KindExpressionStatement {
+					es := stmt.AsExpressionStatement()
+					if es.Expression != nil && es.Expression.Kind == ast.KindBinaryExpression {
+						be := es.Expression.AsBinaryExpression()
+						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
+							pa := be.Left.AsPropertyAccessExpression()
+							if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+								if fnT, okF := c.moduleVals[pa.Expression.Text()]; okF && int(fnT) < len(c.arena.kinds) &&
+									(c.arena.kinds[fnT] == tkFunction || c.arena.kinds[fnT] == tkIntersection) {
+									if rhsT, okR := modCtx.lowerExpr(be.Right, 0); okR {
+										expando := c.addRecord([]string{pa.Name().Text()}, []uint32{rhsT}, []uint8{0})
+										c.moduleVals[pa.Expression.Text()] = c.addIntersection(fnT, expando)
+										handledExpando = true
+									}
+								}
+							}
+						}
+					}
+				}
+				if !handledExpando {
+					irTrace(f, "top-level stmt kind %v failed", stmt.Kind)
+					return false
+				}
 			}
 			checkedDecls++
 		default:
@@ -2322,7 +2344,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addIntersection(errCtor, errObj)
 	case "Infinity", "NaN":
 		tid = c.tNumber
-	case "globalThis":
+	case "globalThis", "self":
 		tid = c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tAny}, []uint8{0})
 	case "Number":
 		numFn := c.addFuncType([]uint32{c.tUnknown}, 0, c.tNumber, false)

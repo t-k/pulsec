@@ -5072,6 +5072,18 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 		}
 		return c.tUnknown, 0, true
 	}
+	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkIntersection {
+		ist, icnt := c.arena.dataA[obj], c.arena.dataB[obj]
+		for ii := uint32(0); ii < icnt; ii++ {
+			em := c.arena.elems[ist+ii]
+			if int(idx) < len(c.arena.kinds) && c.hasKeyOf(idx, em) {
+				if v, okV := c.collectIndexedValues(em, 0); okV {
+					return v, 0, true
+				}
+				return c.tUnknown, 0, true
+			}
+		}
+	}
 	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkAny && int(obj) < len(c.arena.kinds) {
 		ok := c.arena.kinds[obj]
 		if ok == tkRecord || ok == tkArray || ok == tkTuple || ok == tkNominal || ok == tkIntersection {
