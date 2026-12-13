@@ -1024,7 +1024,9 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			savedTry[k] = v
 		}
 		f.prog.emit(opScopePush, 0, 0, 0)
+		f.scopeDepth++
 		ok, tryStop := f.lowerBlock(tr.TryBlock.Statements(), depth+1)
+		f.scopeDepth--
 		f.prog.emit(opScopePop, 0, 0, 0)
 		for k := range f.vars {
 			if _, existed := savedTry[k]; !existed {
@@ -1051,6 +1053,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				savedCatch[k] = v
 			}
 			f.prog.emit(opScopePush, 0, 0, 0)
+			f.scopeDepth++
 			var catchName string
 			var prevCatch *irVar
 			if cc.VariableDeclaration != nil {
@@ -1066,6 +1069,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				}
 			}
 			ok, catchStop = f.lowerBlock(cc.Block.Statements(), depth+1)
+			f.scopeDepth--
 			if catchName != "" {
 				if prevCatch != nil {
 					f.vars[catchName] = prevCatch
@@ -1534,6 +1538,11 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
 			}
+		} else if modT, okM := f.c.moduleVals[cond.Text()]; okM {
+			narrowed := f.c.stripNullish(modT, irMaskNullish|irMaskVoid)
+			if narrowed != modT && narrowed != f.c.tNever {
+				f.setPropNarrow(cond.Text(), narrowed)
+			}
 		}
 	}
 	if ast.IsPropertyAccessExpression(cond) && ast.IsIdentifier(cond.Name()) {
@@ -1899,6 +1908,11 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 			if narrowed != v.flowTID && narrowed != f.c.tNever {
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+		} else if modT, okM := f.c.moduleVals[expr.Text()]; okM {
+			narrowed := f.c.stripNullish(modT, mask)
+			if narrowed != modT && narrowed != f.c.tNever {
+				f.setPropNarrow(expr.Text(), narrowed)
 			}
 		}
 	} else if ast.IsPropertyAccessExpression(expr) && ast.IsIdentifier(expr.Expression()) && ast.IsIdentifier(expr.Name()) {

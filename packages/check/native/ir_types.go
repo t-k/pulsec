@@ -265,6 +265,14 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return c.addFuncType(nil, 0, c.tBigInt, false), true
 			}
 		}
+		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskBoolean {
+			switch name {
+			case "toString":
+				return c.addFuncType(nil, 0, c.tString, false), true
+			case "valueOf":
+				return c.addFuncType(nil, 0, c.tBoolean, false), true
+			}
+		}
 		if k == tkUnion && c.arena.isSubtype(tid, c.tString, 32) {
 			if pt, ok := c.lookupProp(c.tStringProto, name); ok {
 				return pt, true
@@ -2342,7 +2350,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		)
 		return c.internNominal("HTMLStyleElement", styleRec, invalidIRID), true
 	case "Document":
-		elT := c.internNominal("HTMLElement", c.tObject, invalidIRID)
+		elT, okEl := c.lowerBuiltinTypeRef(f, "HTMLElement", nil, depth+1)
+		if !okEl {
+			elT = c.internNominal("HTMLElement", c.tObject, invalidIRID)
+		}
 		docRec := c.addRecord(
 			[]string{"head", "body", "documentElement", "createElement", "createElementNS", "createTextNode", "createDocumentFragment", "querySelector", "querySelectorAll", "getElementById", "startViewTransition"},
 			[]uint32{
@@ -2792,9 +2803,13 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 		c.typeParamEnv = newEnv
 		defer func() { c.typeParamEnv = prevEnv }()
+		sigPrefix := "sig:"
+		if sigNode.Kind == ast.KindConstructorType {
+			sigPrefix = "ctor:"
+		}
 		// Pass 1: bind placeholder type params so forward-referenced constraints like `<R extends Router<T>, T>` resolve.
 		for idxTP, tp := range tps {
-			newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey("sig:"+strconv.Itoa(idxTP)), invalidIRID)
+			newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), invalidIRID)
 		}
 		for idxTP, tp := range tps {
 			tpDecl := tp.AsTypeParameterDeclaration()
@@ -2814,10 +2829,6 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 					c.typeParamEnv = prevEnv
 					return 0, false
 				}
-				if tpDecl.Constraint == nil {
-					newEnv[tp.Name().Text()] = dt
-					continue
-				}
 			}
 			if retNode != nil && retNode.Kind == ast.KindTypePredicate {
 				if constraintTID != invalidIRID {
@@ -2827,7 +2838,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 				continue
 			}
-			tpID := c.internTypeParam(c.internKey("sig:"+strconv.Itoa(idxTP)), constraintTID)
+			tpID := c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), constraintTID)
 			newEnv[tp.Name().Text()] = tpID
 			ownTPs = append(ownTPs, tpID)
 		}
@@ -3066,6 +3077,28 @@ func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) ui
 			nst := uint32(len(c.arena.elems))
 			c.arena.elems = append(c.arena.elems, ms...)
 			return c.arena.addNode(tkTuple, c.arena.flags[t], c.arena.masks[t], nst, cnt)
+		}
+	case tkFunction:
+		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+		changed := false
+		nps := make([]uint32, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			nps[i] = nt
+			if nt != c.arena.elems[st+i] {
+				changed = true
+			}
+		}
+		nret := c.substType(c.arena.elems[st+cnt], subst, d+1)
+		if nret != c.arena.elems[st+cnt] {
+			changed = true
+		}
+		if changed {
+			nf := c.addFuncType(nps, c.arena.masks[t], nret, c.arena.flags[t]&flagRest != 0)
+			if tps := c.fnTypeParams[t]; len(tps) > 0 {
+				c.fnTypeParams[nf] = tps
+			}
+			return nf
 		}
 	}
 	return t

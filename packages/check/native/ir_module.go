@@ -1859,9 +1859,11 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			make([]uint8, 7),
 		)
 		tid = c.internNominal("PromiseCtor", pStatic, invalidIRID)
+	case "RegExp":
+		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.addUnion(c.tString, c.tUndefined)}, 1, c.tRegExp, false)
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
-		"RegExp", "DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket":
+		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "fetch":
 		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
@@ -1877,6 +1879,10 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.internNominal("ArrayBufferCtor", abStatic, invalidIRID)
 	case "isNaN", "isFinite":
 		tid = c.addFuncType([]uint32{c.tNumber}, 1, c.tBoolean, false)
+	case "requestAnimationFrame":
+		tid = c.addFuncType([]uint32{c.addFuncType([]uint32{c.tNumber}, 0, c.tVoid, false)}, 1, c.tNumber, false)
+	case "cancelAnimationFrame":
+		tid = c.addFuncType([]uint32{c.tNumber}, 1, c.tVoid, false)
 	case "parseInt":
 		tid = c.addFuncType([]uint32{c.tString, c.tNumber}, 1, c.tNumber, false)
 	case "parseFloat":
