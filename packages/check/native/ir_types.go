@@ -561,7 +561,7 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 		return c.addFuncType([]uint32{cbFn, c.tAny}, 1, c.tAny, false), true
 	case "sort":
 		cmpFn := c.addFuncType([]uint32{elTID, elTID}, 2, c.tNumber, false)
-		return c.addFuncType([]uint32{cmpFn}, 0, arrTID, false), true
+		return c.addFuncType([]uint32{c.addUnion(cmpFn, c.tUndefined)}, 0, arrTID, false), true
 	}
 	return 0, false
 }

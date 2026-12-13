@@ -2248,8 +2248,13 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		entryPairStart := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, c.tString, c.tAny)
 		entryPair := c.arena.addNode(tkTuple, 0, 0, entryPairStart, 2)
+		propDesc := c.addRecord(
+			[]string{"configurable", "enumerable", "value", "writable", "get", "set"},
+			[]uint32{c.tBoolean, c.tBoolean, c.tAny, c.tBoolean, c.addFuncType(nil, 0, c.tAny, false), c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false)},
+			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+		)
 		tid = c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
@@ -2268,8 +2273,9 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tUnknown, c.tUnknown}, 2, c.tBoolean, false),
 				objProto,
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tSymbol, 0), false),
+				c.addFuncType([]uint32{c.tAny, propKey}, 2, c.addUnion(propDesc, c.tUndefined), false),
 			},
-			make([]uint8, 17),
+			make([]uint8, 18),
 		)
 	case "Iterator":
 		tid = c.addRecord(
@@ -2435,7 +2441,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.addUnion(c.tString, c.tUndefined)}, 1, c.tRegExp, false)
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
-		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent",
+		"DataView", "SharedArrayBuffer", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent",
 		"Node", "Element", "HTMLElement", "SVGElement", "MathMLElement", "DocumentFragment":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "fetch":

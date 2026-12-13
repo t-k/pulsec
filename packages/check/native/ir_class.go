@@ -713,7 +713,8 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				inCtor:      m.Kind == ast.KindConstructor,
 			}
 			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
-			if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
+			isGenMethod := m.Kind == ast.KindMethodDeclaration && m.AsMethodDeclaration().AsteriskToken != nil
+			if !ok || (!inferRet && !stopped && !isGenMethod && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 				irTrace(c.file, "class %s method failed (ok=%v stopped=%v)", info.name, ok, stopped)
 				return false
 			}

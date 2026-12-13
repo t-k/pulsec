@@ -842,6 +842,34 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		f.prog.emit(opScopePop, 0, 0, 0)
 		f.restoreFlow(before)
 		f.prog.emit(opSetReachable, 1, 0, 0)
+		isInfTrue := ws.Expression != nil && ws.Expression.Kind == ast.KindTrueKeyword
+		if isInfTrue {
+			var hasBreak func(n *ast.Node) bool
+			hasBreak = func(n *ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				switch n.Kind {
+				case ast.KindBreakStatement:
+					return true
+				case ast.KindWhileStatement, ast.KindDoStatement, ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement,
+					ast.KindSwitchStatement, ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction:
+					return false
+				}
+				found := false
+				n.ForEachChild(func(ch *ast.Node) bool {
+					if hasBreak(ch) {
+						found = true
+						return true
+					}
+					return false
+				})
+				return found
+			}
+			if !hasBreak(ws.Statement) {
+				return ok, true
+			}
+		}
 		return ok, false
 	case ast.KindForStatement:
 		fs := s.AsForStatement()
@@ -1048,12 +1076,20 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if cl.Kind == ast.KindDefaultClause {
 				hasDefault = true
 			} else if cl.Kind == ast.KindCaseClause {
-				ct, ok := f.lowerExpr(cl.AsCaseOrDefaultClause().Expression, 0)
+				clExpr := cl.AsCaseOrDefaultClause().Expression
+				ct, ok := f.lowerExpr(clExpr, 0)
 				if !ok {
 					return false, false
 				}
 				if !f.c.arena.checkBinaryOp(bopEq, discT, ct, 32) {
 					return false, false
+				}
+				if sw.Expression.Kind == ast.KindTypeOfExpression {
+					f.narrowTypeofCmp(sw.Expression, clExpr, false)
+				} else if ast.IsPropertyAccessExpression(sw.Expression) {
+					f.narrowDiscriminatedProp(sw.Expression, clExpr, false)
+				} else if ast.IsIdentifier(sw.Expression) {
+					f.narrowLiteralCmp(sw.Expression, clExpr)
 				}
 			}
 			saved := make(map[string]*irVar, len(f.vars))
@@ -2928,6 +2964,8 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 		targetTID = f.c.tUint8Array
 	case "ArrayBuffer":
 		targetTID = f.c.tArrayBuffer
+	case "SharedArrayBuffer":
+		targetTID = f.c.internNominal("SharedArrayBuffer", f.c.arena.dataB[f.c.tArrayBuffer], invalidIRID)
 	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		targetTID = f.c.tError
 	case "Date":
@@ -2975,6 +3013,8 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID = f.c.tUint8Array
 	case "ArrayBuffer":
 		targetTID = f.c.tArrayBuffer
+	case "SharedArrayBuffer":
+		targetTID = f.c.internNominal("SharedArrayBuffer", f.c.arena.dataB[f.c.tArrayBuffer], invalidIRID)
 	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		targetTID = f.c.tError
 	case "Date":

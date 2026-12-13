@@ -818,13 +818,6 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if el.Kind == ast.KindOmittedExpression {
 					continue
 				}
-				if !ast.IsIdentifier(el) {
-					return 0, false
-				}
-				v := f.vars[el.Text()]
-				if v == nil || !v.mutable {
-					return 0, false
-				}
 				idxTID := f.c.addNumberLiteral(string(rune('0' + i)))
 				if i >= 10 {
 					idxTID = f.c.tNumber
@@ -836,9 +829,32 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if pf&flagOptional != 0 {
 					et = f.c.addUnion(et, f.c.tUndefined)
 				}
-				f.prog.emit(opAssign, v.slot, et, 0)
-				v.flowTID = et
-				v.uninit = false
+				if ast.IsIdentifier(el) {
+					v := f.vars[el.Text()]
+					if v == nil || !v.mutable {
+						return 0, false
+					}
+					f.prog.emit(opAssign, v.slot, et, 0)
+					v.flowTID = et
+					v.uninit = false
+				} else if ast.IsElementAccessExpression(el) {
+					ea := el.AsElementAccessExpression()
+					obj, ok1 := f.lowerExpr(ea.Expression, depth+1)
+					idx, ok2 := f.lowerExpr(ea.ArgumentExpression, depth+1)
+					if !ok1 || !ok2 {
+						return 0, false
+					}
+					targetEl, targetPF, okT := f.c.checkIndexDist(obj, idx, 0)
+					if !okT || targetPF&flagReadonly != 0 {
+						return 0, false
+					}
+					if targetPF&flagOptional != 0 {
+						targetEl = f.c.addUnion(targetEl, f.c.tUndefined)
+					}
+					f.prog.emit(opCheckSubtype, et, targetEl, 0)
+				} else {
+					return 0, false
+				}
 			}
 			return rhs, true
 		}
