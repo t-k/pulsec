@@ -196,6 +196,24 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 		return c.addFuncType(nil, 0, arrTID, false), true
 	case "at":
 		return c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(elTID, c.tUndefined), false), true
+	case "every", "some":
+		predFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tUnknown, false)
+		return c.addFuncType([]uint32{predFn}, 1, c.tBoolean, false), true
+	case "forEach":
+		cbFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tUnknown, false)
+		return c.addFuncType([]uint32{cbFn}, 1, c.tVoid, false), true
+	case "filter":
+		predFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tUnknown, false)
+		return c.addFuncType([]uint32{predFn}, 1, c.arena.addNode(tkArray, 0, 0, elTID, 0), false), true
+	case "find":
+		predFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tUnknown, false)
+		return c.addFuncType([]uint32{predFn}, 1, c.addUnion(elTID, c.tUndefined), false), true
+	case "map":
+		cbFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tAny, false)
+		return c.addFuncType([]uint32{cbFn}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false), true
+	case "sort":
+		cmpFn := c.addFuncType([]uint32{elTID, elTID}, 2, c.tNumber, false)
+		return c.addFuncType([]uint32{cmpFn}, 0, arrTID, false), true
 	}
 	return 0, false
 }
@@ -1515,6 +1533,28 @@ func collectStringLiteralKeys(n *ast.Node) (map[string]bool, bool) {
 	return nil, false
 }
 
+func (c *irModuleChecker) resolveAmbientDecl(name string) (*ast.Node, *ast.SourceFile) {
+	if c.ambientDecls == nil {
+		c.ambientDecls = map[string]*ast.Node{}
+		c.ambientFiles = map[string]*ast.SourceFile{}
+		for _, sf := range c.program.GetSourceFiles() {
+			if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
+				continue
+			}
+			for _, stmt := range sf.Statements.Nodes {
+				if (stmt.Kind == ast.KindInterfaceDeclaration || stmt.Kind == ast.KindTypeAliasDeclaration) && stmt.Name() != nil {
+					n := stmt.Name().Text()
+					if c.ambientDecls[n] == nil {
+						c.ambientDecls[n] = stmt
+						c.ambientFiles[n] = sf
+					}
+				}
+			}
+		}
+	}
+	return c.ambientDecls[name], c.ambientFiles[name]
+}
+
 func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string, depth int) (*ast.Node, *ast.SourceFile) {
 	if target == nil || depth > 8 {
 		return nil, nil
@@ -1597,6 +1637,9 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 			decl = chosen
 			declFile = f
 		}
+	}
+	if decl == nil {
+		decl, declFile = c.resolveAmbientDecl(name)
 	}
 	if decl == nil {
 		irTrace(f, "resolveDeclaredType: %s not found", name)

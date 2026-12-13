@@ -67,6 +67,8 @@ type irModuleChecker struct {
 	moduleVals     map[string]uint32
 	builtins       map[string]uint32
 	classInfos     map[string]*irClassInfo
+	ambientDecls   map[string]*ast.Node
+	ambientFiles   map[string]*ast.SourceFile
 	currentThisTID uint32
 
 	// Pre-interned primitive & stdlib type IDs
@@ -147,7 +149,8 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	if f == nil || f.IsDeclarationFile || augmented[f] || names.globals == nil {
 		return false
 	}
-	if !safeModuleText(f.Text()) || len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.CommentDirectives) != 0 {
+	if len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.CommentDirectives) != 0 ||
+		len(f.ReferencedFiles) != 0 || len(f.TypeReferenceDirectives) != 0 || len(f.LibReferenceDirectives) != 0 {
 		return false
 	}
 	c := newIRModuleChecker(p, f, augmented, names.globals)
@@ -628,8 +631,13 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0},
 		)
 	case "Object":
+		toStrFn := c.addIntersection(
+			c.addFuncType(nil, 0, c.tString, false),
+			c.addRecord([]string{"call"}, []uint32{c.addFuncType([]uint32{c.tUnknown}, 1, c.tString, false)}, []uint8{0}),
+		)
+		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
 		tid = c.addRecord(
-			[]string{"keys", "values", "entries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty"},
+			[]string{"keys", "values", "entries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
@@ -640,8 +648,9 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol)}, 2, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol), c.tObject}, 3, c.tAny, false),
+				objProto,
 			},
-			make([]uint8, 9),
+			make([]uint8, 10),
 		)
 	case "Math":
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)

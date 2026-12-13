@@ -199,6 +199,11 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
+		if f.isAsync {
+			if u, ok := f.c.unwrapPromise(tid); ok {
+				tid = u
+			}
+		}
 		if f.inferRet {
 			f.inferredRet = append(f.inferredRet, tid)
 		} else {

@@ -26,6 +26,49 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 	case ast.KindBigIntLiteral:
 		return f.c.tBigInt, true
 	case ast.KindRegularExpressionLiteral:
+		// Validate regex flags (reject duplicate/unknown flags like `/ii`, TS1500/TS1499).
+		txt := e.Text()
+		slash := -1
+		for i := len(txt) - 1; i >= 0; i-- {
+			if txt[i] == '/' {
+				slash = i
+				break
+			}
+		}
+		if slash < 1 {
+			return 0, false
+		}
+		var seen uint32
+		for _, ch := range txt[slash+1:] {
+			var bit uint32
+			switch ch {
+			case 'd':
+				bit = 1 << 0
+			case 'g':
+				bit = 1 << 1
+			case 'i':
+				bit = 1 << 2
+			case 'm':
+				bit = 1 << 3
+			case 's':
+				bit = 1 << 4
+			case 'u':
+				bit = 1 << 5
+			case 'v':
+				bit = 1 << 6
+			case 'y':
+				bit = 1 << 7
+			default:
+				return 0, false
+			}
+			if seen&bit != 0 {
+				return 0, false
+			}
+			seen |= bit
+		}
+		if seen&(1<<5) != 0 && seen&(1<<6) != 0 {
+			return 0, false
+		}
 		return f.c.tRegExp, true
 	case ast.KindTrueKeyword:
 		return f.c.addBoolLiteral(true), true
@@ -107,7 +150,13 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		switch pu.Operator {
 		case ast.KindExclamationToken:
 			return f.c.tBoolean, true
-		case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+		case ast.KindPlusToken:
+			// Unary `+x` converts string/number/boolean/any to number in TypeScript.
+			if !f.c.arena.isSubtype(ot, f.c.addUnion(f.c.tNumber, f.c.tString, f.c.tBoolean), 32) {
+				return 0, false
+			}
+			return f.c.tNumber, true
+		case ast.KindMinusToken, ast.KindTildeToken:
 			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 				return 0, false
 			}
@@ -550,10 +599,30 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 }
 
 func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool) {
-	if !ast.IsIdentifier(ne.Expression) || ne.TypeArguments != nil {
+	if !ast.IsIdentifier(ne.Expression) {
 		return 0, false
 	}
 	name := ne.Expression.Text()
+	var typeArgs []*ast.Node
+	if ne.TypeArguments != nil {
+		typeArgs = ne.TypeArguments.Nodes
+	}
+	if name == "Set" || name == "Map" || name == "WeakMap" || name == "WeakSet" {
+		if ne.Arguments != nil {
+			for _, arg := range ne.Arguments.Nodes {
+				if _, ok := f.lowerExpr(arg, depth+1); !ok {
+					return 0, false
+				}
+			}
+		}
+		if len(typeArgs) > 0 {
+			return f.c.lowerBuiltinTypeRef(f.c.file, name, typeArgs, 0)
+		}
+		return f.c.internNominal(name, f.c.tObject, invalidIRID), true
+	}
+	if len(typeArgs) > 0 && name != "Uint8Array" {
+		return 0, false
+	}
 	if info := f.c.classInfos[name]; info != nil {
 		argTIDs := make([]uint32, 0)
 		if ne.Arguments != nil {
