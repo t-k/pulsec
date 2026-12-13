@@ -3296,6 +3296,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				return c.makeSetType(vt), true
 			}
 		}
+	case "ObjectConstructor":
+		if len(typeArgs) == 0 {
+			return c.lookupBuiltinGlobal("Object")
+		}
 	case "ThisType":
 		if len(typeArgs) == 1 {
 			tt, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
@@ -4314,6 +4318,12 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 		return c.tNever
 	}
 	if c.arena.kinds[tid] == tkTypeParam || (c.arena.kinds[tid] == tkUnion && c.containsTypeParam(tid)) {
+		if c.arena.kinds[tid] == tkTypeParam {
+			if con := c.arena.dataB[tid]; con != invalidIRID && int(con) < len(c.arena.kinds) &&
+				c.arena.kinds[con] == tkRecord && c.arena.flags[con]&flagMappedPropKeyAny != 0 {
+				return c.addUnion(c.tString, c.tNumber, c.tSymbol)
+			}
+		}
 		if cached, ok := c.keyofCache[tid]; ok {
 			return cached
 		}

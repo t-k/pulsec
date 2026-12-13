@@ -2334,7 +2334,7 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		strSym := f.c.addUnion(f.c.tString, f.c.tSymbol)
 		anyArr := f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)
 		handlerHint := f.c.addRecord(
-			[]string{"get", "set", "apply", "has", "construct", "deleteProperty", "ownKeys"},
+			[]string{"get", "set", "apply", "has", "construct", "deleteProperty", "ownKeys", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "defineProperty", "isExtensible", "preventExtensions"},
 			[]uint32{
 				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tAny, false),
 				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny, f.c.tAny}, 0, f.c.tBoolean, false),
@@ -2343,8 +2343,14 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 				f.c.addFuncType([]uint32{targetT, anyArr, f.c.tAny}, 0, f.c.tObject, false),
 				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tBoolean, false),
 				f.c.addFuncType([]uint32{targetT}, 0, f.c.arena.addNode(tkArray, 0, 0, strSym, 0), false),
+				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tAny, false),
+				f.c.addFuncType([]uint32{targetT}, 0, f.c.addUnion(f.c.tObject, f.c.tNull), false),
+				f.c.addFuncType([]uint32{targetT, f.c.addUnion(f.c.tObject, f.c.tNull)}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT}, 0, f.c.tBoolean, false),
 			},
-			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		handlerT, ok1 := f.lowerExprWithHint(ne.Arguments.Nodes[1], handlerHint, depth+1)
 		if !ok1 || !f.c.arena.isSubtype(handlerT, handlerHint, 32) {

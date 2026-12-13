@@ -2336,7 +2336,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		objRec := c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
@@ -2347,17 +2347,18 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
-				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull)}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull), c.tAny}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, propKey}, 2, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tObject, propKey, c.tObject}, 3, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny, propKey, propDesc}, 3, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown, c.tUnknown}, 2, c.tBoolean, false),
 				objProto,
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tSymbol, 0), false),
 				c.addFuncType([]uint32{c.tAny, propKey}, 2, c.addUnion(propDesc, c.tUndefined), false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.addRecordKeys([]uint32{keyIndexString}, []uint32{propDesc}, []uint8{0}), false),
 			},
-			make([]uint8, 18),
+			make([]uint8, 19),
 		)
 		objCtor := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, false)
 		tid = c.addIntersection(objCtor, objRec)
@@ -2371,15 +2372,23 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, flagReadonly},
 		)
 	case "Reflect":
+		pk := c.addUnion(c.tString, c.tNumber, c.tSymbol)
 		tid = c.addRecord(
-			[]string{"ownKeys", "get", "set", "has"},
+			[]string{"ownKeys", "get", "set", "has", "deleteProperty", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "defineProperty", "apply", "construct"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tSymbol), 0), false),
-				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol)}, 2, c.tAny, false),
-				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol), c.tUnknown}, 3, c.tBoolean, false),
-				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol)}, 2, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, pk, c.tAny}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tObject, pk, c.tUnknown, c.tAny}, 3, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, pk}, 2, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, pk}, 2, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, pk}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tObject}, 1, c.addUnion(c.tObject, c.tNull), false),
+				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tObject, c.tNull)}, 2, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, pk, c.tObject}, 3, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny, c.tAny}, 3, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny, c.tAny}, 2, c.tAny, false),
 			},
-			make([]uint8, 4),
+			make([]uint8, 11),
 		)
 	case "Math":
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
@@ -2401,7 +2410,11 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException", "AggregateError":
 		optCause := c.addUnion(c.addRecord([]string{"cause"}, []uint32{c.tUnknown}, []uint8{flagOptional}), c.tUndefined)
 		errCtor := c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), optCause}, 0, c.tError, false)
-		errObj := c.addRecord([]string{"prototype", "name"}, []uint32{c.tError, c.tString}, []uint8{flagReadonly, flagReadonly})
+		errObj := c.addRecord(
+			[]string{"prototype", "name", "captureStackTrace"},
+			[]uint32{c.tError, c.tString, c.addFuncType([]uint32{c.tObject, c.tAny}, 1, c.tVoid, false)},
+			[]uint8{flagReadonly, flagReadonly, flagOptional},
+		)
 		tid = c.addIntersection(errCtor, errObj)
 	case "Function":
 		fnCtor := c.addFuncType([]uint32{c.tString}, 0, c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true)
@@ -2425,15 +2438,15 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "Number":
 		numFn := c.addFuncType([]uint32{c.tUnknown}, 0, c.tNumber, false)
 		numObj := c.addRecord(
-			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "NaN"},
+			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "NaN", "MAX_VALUE", "MIN_VALUE", "EPSILON"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
-				c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber,
+				c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber,
 			},
-			make([]uint8, 9),
+			make([]uint8, 12),
 		)
 		tid = c.addIntersection(numFn, numObj)
 	case "BigInt":
@@ -2484,6 +2497,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0},
 		)
 	case "Uint8Array":
+		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
 		u8Static := c.addRecord(
 			[]string{"of", "from", "BYTES_PER_ELEMENT"},
 			[]uint32{
@@ -2493,7 +2507,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			},
 			[]uint8{0, 0, flagReadonly},
 		)
-		tid = c.internNominal("Uint8ArrayCtor", u8Static, invalidIRID)
+		tid = c.addIntersection(u8Ctor, u8Static)
 	case "Set":
 		tid = c.internNominal("SetCtor", c.tObject, invalidIRID)
 	case "Map":
