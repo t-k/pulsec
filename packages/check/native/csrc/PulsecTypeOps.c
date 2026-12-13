@@ -1401,7 +1401,7 @@ PulsecTypeOps_check_leaf_binary(uint8_t op, uint8_t ka, uint8_t kb, uint64_t ma,
     return key_ok && rhs_ok;
   }
   else
-    return op == 5U && (kb == 10U || kb == 11U || kb == 1U);
+    return op == 5U && (kb == 10U || kb == 11U || kb == 8U || kb == 1U);
 }
 
 bool

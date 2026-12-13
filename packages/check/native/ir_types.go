@@ -149,6 +149,35 @@ func (c *irModuleChecker) addFuncType(paramTIDs []uint32, reqCount uint64, retTI
 	return c.arena.addNode(tkFunction, fl, reqCount, start, uint32(len(paramTIDs)))
 }
 
+func (c *irModuleChecker) unwrapAwaited(tid uint32) uint32 {
+	for layer := 0; layer < 4; layer++ {
+		if u, ok := c.unwrapPromise(tid); ok && u != tid {
+			tid = u
+			continue
+		}
+		if int(tid) < len(c.arena.kinds) && c.arena.kinds[tid] == tkUnion {
+			st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+			members := make([]uint32, 0, cnt)
+			changed := false
+			for i := uint32(0); i < cnt; i++ {
+				m := c.arena.elems[st+i]
+				if u, ok := c.unwrapPromise(m); ok {
+					members = append(members, u)
+					changed = true
+				} else {
+					members = append(members, m)
+				}
+			}
+			if changed {
+				tid = c.addUnion(members...)
+				continue
+			}
+		}
+		break
+	}
+	return tid
+}
+
 func (c *irModuleChecker) unwrapPromise(tid uint32) (uint32, bool) {
 	if int(tid) >= len(c.arena.kinds) {
 		return 0, false
@@ -392,6 +421,14 @@ func (c *irModuleChecker) stripUndefined(tid uint32) uint32 {
 }
 
 func (c *irModuleChecker) initStdlibTypes() {
+	// RegExp (must be initialized before String.prototype methods that accept string | RegExp)
+	rxRec := c.addRecord(
+		[]string{"test", "exec", "source", "flags", "lastIndex"},
+		[]uint32{c.addFuncType([]uint32{c.tString}, 1, c.tBoolean, false), c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.arena.addNode(tkArray, 0, 0, c.tString, 0), c.tNull), false), c.tString, c.tString, c.tNumber},
+		[]uint8{0, 0, flagReadonly, flagReadonly, 0},
+	)
+	c.tRegExp = c.internNominal("RegExp", rxRec, invalidIRID)
+
 	// String.prototype minimal verified shape
 	strToStr := c.addFuncType(nil, 0, c.tString, false)
 	strOptNum := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tString, false)
@@ -401,10 +438,11 @@ func (c *irModuleChecker) initStdlibTypes() {
 	strReplace := c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.tString}, 2, c.tString, false)
 	strNum := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
 	strCharAt := c.addFuncType([]uint32{c.tNumber}, 1, c.tString, false)
+	strMatch := c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp)}, 1, c.addUnion(c.arena.addNode(tkArray, 0, 0, c.tString, 0), c.tNull), false)
 	c.tStringProto = c.addRecord(
-		[]string{"length", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "slice", "substring", "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "charCodeAt", "codePointAt", "charAt", "at", "padStart", "padEnd", "repeat", "toString"},
-		[]uint32{c.tNumber, strToStr, strToStr, strToStr, strToStr, strToStr, strOptNum, strOptNum, strPred, strPred, strPred, strIdx, strIdx, strSplit, strReplace, strReplace, strNum, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), strCharAt, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tString, c.tUndefined), false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber}, 1, c.tString, false), strToStr},
-		make([]uint8, 24),
+		[]string{"length", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "slice", "substring", "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "match", "charCodeAt", "codePointAt", "charAt", "at", "padStart", "padEnd", "repeat", "toString"},
+		[]uint32{c.tNumber, strToStr, strToStr, strToStr, strToStr, strToStr, strOptNum, strOptNum, strPred, strPred, strPred, strIdx, strIdx, strSplit, strReplace, strReplace, strMatch, strNum, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), strCharAt, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tString, c.tUndefined), false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber}, 1, c.tString, false), strToStr},
+		make([]uint8, 25),
 	)
 
 	// ArrayBuffer & Uint8Array minimal verified shapes
@@ -427,19 +465,15 @@ func (c *irModuleChecker) initStdlibTypes() {
 	c.arena.propTypes[st+5] = u8SliceFn
 	c.arena.propTypes[st+6] = u8SliceFn
 
-	// RegExp
-	rxRec := c.addRecord(
-		[]string{"test", "exec", "source", "flags", "lastIndex"},
-		[]uint32{c.addFuncType([]uint32{c.tString}, 1, c.tBoolean, false), c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.arena.addNode(tkArray, 0, 0, c.tString, 0), c.tNull), false), c.tString, c.tString, c.tNumber},
-		[]uint8{0, 0, flagReadonly, flagReadonly, 0},
-	)
-	c.tRegExp = c.internNominal("RegExp", rxRec, invalidIRID)
-
 	// Error
+	ctorProp := c.addIntersection(
+		c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true),
+		c.addRecord([]string{"name"}, []uint32{c.tString}, []uint8{flagReadonly}),
+	)
 	errRec := c.addRecord(
-		[]string{"name", "message", "stack", "cause"},
-		[]uint32{c.tString, c.tString, c.tString, c.tUnknown},
-		[]uint8{0, 0, flagOptional, flagOptional},
+		[]string{"name", "message", "stack", "cause", "constructor"},
+		[]uint32{c.tString, c.tString, c.tString, c.tUnknown, ctorProp},
+		[]uint8{0, 0, flagOptional, flagOptional, 0},
 	)
 	c.tError = c.internNominal("Error", errRec, invalidIRID)
 	c.tThisParam = c.arena.addNode(tkTypeParam, 0, 0, c.internKey("__this"), c.tObject)
@@ -538,9 +572,6 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		return c.addIntersection(members...), true
 	case ast.KindConditionalType:
 		ct := n.AsConditionalTypeNode()
-		if ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeQuery && ct.FalseType != nil {
-			return c.lowerTypeNode(f, ct.FalseType, depth+1)
-		}
 		prevEnv := c.typeParamEnv
 		newEnv := make(map[string]uint32, len(prevEnv)+2)
 		for k, v := range prevEnv {
@@ -548,6 +579,16 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		}
 		c.typeParamEnv = newEnv
 		defer func() { c.typeParamEnv = prevEnv }()
+		if ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeQuery && ct.FalseType != nil {
+			// Still validate ExtendsType (binding `infer R`) and TrueType so missing symbols in the true branch are caught!
+			if _, okE := c.lowerTypeNode(f, ct.ExtendsType, depth+1); !okE {
+				return 0, false
+			}
+			if _, okT := c.lowerTypeNode(f, ct.TrueType, depth+1); !okT {
+				return 0, false
+			}
+			return c.lowerTypeNode(f, ct.FalseType, depth+1)
+		}
 
 		checkT, ok1 := c.lowerTypeNode(f, ct.CheckType, depth+1)
 		extT, ok2 := c.lowerTypeNode(f, ct.ExtendsType, depth+1)
@@ -1083,11 +1124,111 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 				return c.internNominal("WeakSet", wsRec, vt), true
 			}
 		}
-	case "ReadableStream", "WritableStream", "TransformStream", "CompressionStream", "DecompressionStream",
+	case "ReadableStream":
+		elemT := c.tUint8Array
+		if len(typeArgs) == 1 {
+			var ok bool
+			elemT, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		readRes := c.addUnion(
+			c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), elemT}, []uint8{0, 0}),
+			c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), c.tUndefined}, []uint8{0, flagOptional}),
+		)
+		readerRec := c.addRecord(
+			[]string{"read", "cancel", "releaseLock"},
+			[]uint32{
+				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, readRes), false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+			},
+			[]uint8{0, 0, 0},
+		)
+		rsRec := c.addRecord(
+			[]string{"getReader", "cancel", "locked"},
+			[]uint32{
+				c.addFuncType(nil, 0, readerRec, false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.tBoolean,
+			},
+			[]uint8{0, 0, flagReadonly},
+		)
+		return c.internNominal("ReadableStream", rsRec, elemT), true
+	case "WritableStream":
+		elemT := c.tUint8Array
+		if len(typeArgs) == 1 {
+			var ok bool
+			elemT, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		writerRec := c.addRecord(
+			[]string{"write", "close", "abort", "releaseLock"},
+			[]uint32{
+				c.addFuncType([]uint32{elemT}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+			},
+			[]uint8{0, 0, 0, 0},
+		)
+		wsRec := c.addRecord(
+			[]string{"getWriter", "close", "abort", "locked"},
+			[]uint32{
+				c.addFuncType(nil, 0, writerRec, false),
+				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
+				c.tBoolean,
+			},
+			[]uint8{0, 0, 0, flagReadonly},
+		)
+		return c.internNominal("WritableStream", wsRec, elemT), true
+	case "CompressionStream", "DecompressionStream":
+		if len(typeArgs) == 0 {
+			rs, _ := c.lowerBuiltinTypeRef(f, "ReadableStream", nil, depth+1)
+			ws, _ := c.lowerBuiltinTypeRef(f, "WritableStream", nil, depth+1)
+			rec := c.addRecord([]string{"readable", "writable"}, []uint32{rs, ws}, []uint8{flagReadonly, flagReadonly})
+			return c.internNominal(name, rec, invalidIRID), true
+		}
+	case "AsyncIterableIterator", "AsyncGenerator":
+		var argTID uint32 = invalidIRID
+		if len(typeArgs) > 0 {
+			var ok bool
+			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		return c.internNominal("AsyncGenerator", c.tObject, argTID), true
+	case "IterableIterator", "Generator":
+		var argTID uint32 = invalidIRID
+		if len(typeArgs) > 0 {
+			var ok bool
+			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		return c.internNominal("Generator", c.tObject, argTID), true
+	case "Date":
+		if len(typeArgs) == 0 {
+			numFn := c.addFuncType(nil, 0, c.tNumber, false)
+			strFn := c.addFuncType(nil, 0, c.tString, false)
+			dateRec := c.addRecord(
+				[]string{"getTime", "valueOf", "toISOString", "toUTCString", "toString", "getFullYear", "getMonth", "getDate", "getHours", "getMinutes", "getSeconds", "getMilliseconds"},
+				[]uint32{numFn, numFn, strFn, strFn, strFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn},
+				make([]uint8, 12),
+			)
+			return c.internNominal("Date", dateRec, invalidIRID), true
+		}
+	case "TransformStream",
 		"Headers", "Request", "Response", "URL", "URLSearchParams", "AbortSignal", "AbortController",
-		"Blob", "FormData", "Date", "Event", "EventTarget", "CloseEvent", "WebSocket",
+		"Blob", "FormData", "Event", "EventTarget", "CloseEvent", "WebSocket",
 		"Node", "Element", "HTMLElement", "Document", "Window", "CSSStyleDeclaration",
-		"Generator", "AsyncGenerator", "ReadonlyMap", "ReadonlySet",
+		"ReadonlyMap", "ReadonlySet",
 		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "SharedArrayBuffer":
 		var argTID uint32 = invalidIRID
@@ -1130,7 +1271,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 			}
 			return c.internNominal("Promise", invalidIRID, arg), true
 		}
-	case "Iterable", "AsyncIterable", "Iterator", "IterableIterator", "AsyncIterableIterator":
+	case "Iterable", "AsyncIterable", "Iterator":
 		if len(typeArgs) >= 1 {
 			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			if !ok {
@@ -1250,7 +1391,16 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 		}
 	case "KeyUsage":
 		if len(typeArgs) == 0 {
-			return c.tString, true
+			return c.addUnion(
+				c.addStringLiteral("decrypt"),
+				c.addStringLiteral("deriveBits"),
+				c.addStringLiteral("deriveKey"),
+				c.addStringLiteral("encrypt"),
+				c.addStringLiteral("sign"),
+				c.addStringLiteral("unwrapKey"),
+				c.addStringLiteral("verify"),
+				c.addStringLiteral("wrapKey"),
+			), true
 		}
 	case "Map":
 		if len(typeArgs) == 2 {
@@ -1342,6 +1492,12 @@ func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Nod
 				pt = c.tString
 			case ast.KindNumericLiteral:
 				pt = c.tNumber
+			case ast.KindIdentifier:
+				if p.Initializer().Text() == "Infinity" || p.Initializer().Text() == "NaN" {
+					pt = c.tNumber
+				} else {
+					return 0, false
+				}
 			default:
 				return 0, false
 			}
@@ -1985,7 +2141,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				}
 			case ast.KindPropertyDeclaration:
 				pd := m.AsPropertyDeclaration()
-				if pd.Name() == nil || pd.Name().Kind == ast.KindPrivateIdentifier || !ast.IsIdentifier(pd.Name()) {
+				if pd.Name() == nil || pd.Name().Kind == ast.KindPrivateIdentifier {
+					continue
+				}
+				kid, okK := c.memberKeyID(declFile, pd.Name())
+				if !okK {
 					continue
 				}
 				if pd.Type != nil {
@@ -1997,7 +2157,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 								pt = c.addUnion(pt, c.tUndefined)
 							}
 						}
-						pKeys = append(pKeys, c.internKey(pd.Name().Text()))
+						pKeys = append(pKeys, kid)
 						pTIDs = append(pTIDs, pt)
 						pFlags = append(pFlags, fl)
 					}

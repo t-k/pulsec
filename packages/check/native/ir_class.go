@@ -7,14 +7,15 @@ import (
 )
 
 type irClassInfo struct {
-	name      string
-	nomTID    uint32
-	instRec   uint32
-	privRec   uint32
-	ctorTID   uint32
-	baseCtor  uint32
-	baseNom   uint32
-	hasBase   bool
+	name          string
+	nomTID        uint32
+	instRec       uint32
+	privRec       uint32
+	ctorTID       uint32
+	baseCtor      uint32
+	baseNom       uint32
+	hasBase       bool
+	staticMembers map[string]bool
 }
 
 func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
@@ -33,6 +34,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	var baseNom uint32 = invalidIRID
 	var baseCtor uint32 = invalidIRID
 	hasBase := false
+	baseClassName := ""
 	for _, ext := range ast.GetExtendsHeritageClauseElements(cls) {
 		if len(ext.TypeArguments()) > 0 {
 			return false
@@ -42,6 +44,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			return false
 		}
 		bName := nameNode.Text()
+		baseClassName = bName
 		hasBase = true
 		if bName == "Error" || bName == "TypeError" || bName == "RangeError" || bName == "SyntaxError" {
 			baseNom = c.tError
@@ -79,6 +82,9 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		if idx, exists := seen[kid]; exists {
 			if mergeOverload {
 				(*tids)[idx] = c.addIntersection((*tids)[idx], tid)
+			} else {
+				(*tids)[idx] = tid
+				(*flags)[idx] = fl
 			}
 			return
 		}
@@ -108,9 +114,30 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		}
 	}
 
+	baseStatics := map[string]bool{}
+	if hasBase && baseClassName != "" {
+		if bInfo := c.classInfos[baseClassName]; bInfo != nil {
+			for k := range bInfo.staticMembers {
+				baseStatics[k] = true
+			}
+		}
+	}
+	staticMembers := map[string]bool{}
+	for k := range baseStatics {
+		staticMembers[k] = true
+	}
+	noImplicitOverride := c.program.Options().NoImplicitOverride.IsTrue()
+
 	var ctorTID uint32 = c.addFuncType(nil, 0, nomTID, false)
 	for _, m := range cls.Members() {
 		if hasModifier(m, ast.KindStaticKeyword) {
+			if m.Name() != nil && ast.IsIdentifier(m.Name()) {
+				sn := m.Name().Text()
+				if noImplicitOverride && baseStatics[sn] && !hasModifier(m, ast.KindOverrideKeyword) {
+					return false
+				}
+				staticMembers[sn] = true
+			}
 			continue
 		}
 		switch m.Kind {
@@ -120,7 +147,16 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 				return false
 			}
 			isPriv := pd.Name().Kind == ast.KindPrivateIdentifier || hasModifier(m, ast.KindPrivateKeyword)
-			mName := pd.Name().Text()
+			var kid uint32
+			if pd.Name().Kind == ast.KindPrivateIdentifier {
+				kid = c.internKey(pd.Name().Text())
+			} else {
+				var okK bool
+				kid, okK = c.memberKeyID(c.file, pd.Name())
+				if !okK {
+					return false
+				}
+			}
 			pt := c.tUnknown
 			if pd.Type != nil {
 				var ok bool
@@ -144,7 +180,6 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			if hasModifier(m, ast.KindReadonlyKeyword) {
 				fl |= flagReadonly
 			}
-			kid := c.internKey(mName)
 			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, fl, false)
 			if !isPriv {
 				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, fl, false)
@@ -155,7 +190,16 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 				return false
 			}
 			isPriv := md.Name().Kind == ast.KindPrivateIdentifier || hasModifier(m, ast.KindPrivateKeyword)
-			mName := md.Name().Text()
+			var kid uint32
+			if md.Name().Kind == ast.KindPrivateIdentifier {
+				kid = c.internKey(md.Name().Text())
+			} else {
+				var okK bool
+				kid, okK = c.memberKeyID(c.file, md.Name())
+				if !okK {
+					return false
+				}
+			}
 			retNode := md.Type
 			var ft uint32
 			if retNode != nil {
@@ -170,22 +214,27 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 				if !ok {
 					return false
 				}
-				// Infer return type for simple delegating methods (`return this.#field` / `return this.#field.method(...)`).
-				if md.Body != nil && ast.IsBlock(md.Body) && len(md.Body.Statements()) == 1 &&
-					md.Body.Statements()[0].Kind == ast.KindReturnStatement && md.Body.Statements()[0].Expression() != nil {
-					re := md.Body.Statements()[0].Expression()
+				// Infer return type for simple delegating methods (`return this`, `return this.#field`, `return this.#field.method(...)`).
+				if md.Body != nil && ast.IsBlock(md.Body) && len(md.Body.Statements()) >= 1 {
+					stmts := md.Body.Statements()
+					last := stmts[len(stmts)-1]
 					var infRet uint32
-					if ast.IsPropertyAccessExpression(re) && re.Expression().Kind == ast.KindThisKeyword && re.Name() != nil {
-						if idx, exists := privSeen[c.internKey(re.Name().Text())]; exists {
-							infRet = privTIDs[idx]
-						}
-					} else if ast.IsCallExpression(re) && ast.IsPropertyAccessExpression(re.Expression()) {
-						cpa := re.Expression().AsPropertyAccessExpression()
-						if ast.IsPropertyAccessExpression(cpa.Expression) && cpa.Expression.Expression().Kind == ast.KindThisKeyword && cpa.Expression.Name() != nil {
-							if idx, exists := privSeen[c.internKey(cpa.Expression.Name().Text())]; exists {
-								if mT, okM := c.lookupProp(privTIDs[idx], cpa.Name().Text()); okM && int(mT) < len(c.arena.kinds) && c.arena.kinds[mT] == tkFunction {
-									mst, mcnt := c.arena.dataA[mT], c.arena.dataB[mT]
-									infRet = c.arena.elems[mst+mcnt]
+					if last.Kind == ast.KindReturnStatement && last.Expression() != nil {
+						re := last.Expression()
+						if re.Kind == ast.KindThisKeyword {
+							infRet = c.tThisParam
+						} else if len(stmts) == 1 && ast.IsPropertyAccessExpression(re) && re.Expression().Kind == ast.KindThisKeyword && re.Name() != nil {
+							if idx, exists := privSeen[c.internKey(re.Name().Text())]; exists {
+								infRet = privTIDs[idx]
+							}
+						} else if len(stmts) == 1 && ast.IsCallExpression(re) && ast.IsPropertyAccessExpression(re.Expression()) {
+							cpa := re.Expression().AsPropertyAccessExpression()
+							if ast.IsPropertyAccessExpression(cpa.Expression) && cpa.Expression.Expression().Kind == ast.KindThisKeyword && cpa.Expression.Name() != nil {
+								if idx, exists := privSeen[c.internKey(cpa.Expression.Name().Text())]; exists {
+									if mT, okM := c.lookupProp(privTIDs[idx], cpa.Name().Text()); okM && int(mT) < len(c.arena.kinds) && c.arena.kinds[mT] == tkFunction {
+										mst, mcnt := c.arena.dataA[mT], c.arena.dataB[mT]
+										infRet = c.arena.elems[mst+mcnt]
+									}
 								}
 							}
 						}
@@ -196,7 +245,6 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 					}
 				}
 			}
-			kid := c.internKey(mName)
 			if baseMT, overrides := baseMembers[kid]; overrides {
 				if !c.arena.isSubtype(ft, baseMT, 32) {
 					return false
@@ -251,6 +299,17 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 					if !ok {
 						return false
 					}
+				} else if p.Initializer() != nil {
+					switch p.Initializer().Kind {
+					case ast.KindTrueKeyword, ast.KindFalseKeyword:
+						pt = c.tBoolean
+					case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+						pt = c.tString
+					case ast.KindNumericLiteral:
+						pt = c.tNumber
+					default:
+						return false
+					}
 				} else {
 					return false
 				}
@@ -272,6 +331,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	c.arena.dataB[nomTID] = instRec
 
 	// Verify `implements` clauses via verified PulsecTypeIR.isSubtype!
+	var implIfaces []uint32
 	for _, impl := range ast.GetImplementsHeritageClauseElements(cls) {
 		nameNode := ast.GetHeritageClauseElementName(impl)
 		if nameNode == nil || !ast.IsIdentifier(nameNode) {
@@ -301,17 +361,26 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			irTrace(c.file, "class %s fails implements %s", name, nameNode.Text())
 			return false
 		}
+		implIfaces = append(implIfaces, ifaceTID)
+	}
+	if len(implIfaces) > 0 {
+		baseWithImpls := instRec
+		for _, ifaceTID := range implIfaces {
+			baseWithImpls = c.addIntersection(baseWithImpls, ifaceTID)
+		}
+		c.arena.dataB[nomTID] = baseWithImpls
 	}
 
 	c.classInfos[name] = &irClassInfo{
-		name:     name,
-		nomTID:   nomTID,
-		instRec:  instRec,
-		privRec:  privRec,
-		ctorTID:  ctorTID,
-		baseCtor: baseCtor,
-		baseNom:  baseNom,
-		hasBase:  hasBase,
+		name:          name,
+		nomTID:        nomTID,
+		instRec:       instRec,
+		privRec:       privRec,
+		ctorTID:       ctorTID,
+		baseCtor:      baseCtor,
+		baseNom:       baseNom,
+		hasBase:       hasBase,
+		staticMembers: staticMembers,
 	}
 	c.moduleVals[name] = ctorTID
 	return true
@@ -346,7 +415,7 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 				continue
 			}
 			pd := m.AsPropertyDeclaration()
-			if pd.Initializer != nil || pd.PostfixToken != nil || pd.Type == nil || pd.Name() == nil {
+			if pd.Initializer != nil || pd.PostfixToken != nil || pd.Type == nil || pd.Name() == nil || pd.Name().Kind == ast.KindComputedPropertyName {
 				continue
 			}
 			if pt, ok := c.lowerTypeNode(c.file, pd.Type, 0); ok && !c.arena.isSubtype(c.tUndefined, pt, 32) {
@@ -364,15 +433,19 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 				vars := map[string]*irVar{"this": {slot: 0, declTID: thisNom, flowTID: thisNom}}
 				prog.emit(opDecl, 0, thisNom, (thisNom<<8)|0)
 				ctx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom, superCtor: info.baseCtor}
-				initT, ok := ctx.lowerExpr(pd.Initializer, 0)
-				if !ok {
-					return false
-				}
+				var declT uint32 = invalidIRID
 				if pd.Type != nil {
-					declT, ok := c.lowerTypeNode(c.file, pd.Type, 0)
+					var ok bool
+					declT, ok = c.lowerTypeNode(c.file, pd.Type, 0)
 					if !ok {
 						return false
 					}
+				}
+				initT, ok := ctx.lowerExprWithHint(pd.Initializer, declT, 0)
+				if !ok {
+					return false
+				}
+				if declT != invalidIRID {
 					prog.emit(opCheckSubtype, initT, declT, 0)
 				}
 				if !prog.run(&c.arena, nextSlot, 32) {
@@ -454,9 +527,19 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 			}
 			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
 			if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
+				irTrace(c.file, "class %s method failed (ok=%v stopped=%v)", info.name, ok, stopped)
 				return false
 			}
 			if !prog.run(&c.arena, nextSlot, 32) {
+				if irTraceEnabled {
+					for oi, k := range prog.opKinds {
+						if k == opCheckSubtype && !c.arena.isSubtype(prog.opA[oi], prog.opB[oi], 32) {
+							irTrace(c.file, "class %s op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
+								info.name, oi, prog.opA[oi], c.arena.kinds[prog.opA[oi]], prog.opB[oi], c.arena.kinds[prog.opB[oi]])
+						}
+					}
+				}
+				irTrace(c.file, "class %s method prog.run failed", info.name)
 				return false
 			}
 			if m.Kind == ast.KindConstructor && len(uninitProps) > 0 {

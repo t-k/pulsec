@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 )
 
@@ -185,18 +187,30 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		if !ast.IsIdentifier(pu.Operand) {
-			return 0, false
-		}
-		v := f.vars[pu.Operand.Text()]
-		if v == nil || !v.mutable {
-			return 0, false
-		}
 		if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 			return 0, false
 		}
-		f.prog.emit(opAssign, v.slot, f.c.tNumber, 0)
-		return f.c.tNumber, true
+		if ast.IsIdentifier(pu.Operand) {
+			v := f.vars[pu.Operand.Text()]
+			if v == nil || !v.mutable {
+				return 0, false
+			}
+			f.prog.emit(opAssign, v.slot, f.c.tNumber, 0)
+			return f.c.tNumber, true
+		}
+		if ast.IsPropertyAccessExpression(pu.Operand) {
+			pa := pu.Operand.AsPropertyAccessExpression()
+			objT, okO := f.lowerExpr(pa.Expression, depth+1)
+			if !okO {
+				return 0, false
+			}
+			_, fl, okP := f.c.arena.lookupProp(objT, f.c.internKey(pa.Name().Text()), 32)
+			if !okP || fl&flagReadonly != 0 {
+				return 0, false
+			}
+			return f.c.tNumber, true
+		}
+		return 0, false
 	case ast.KindConditionalExpression:
 		ce := e.AsConditionalExpression()
 		if _, ok := f.lowerExpr(ce.Condition, depth+1); !ok {
@@ -223,25 +237,30 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		if unwrapped, ok := f.c.unwrapPromise(inner); ok {
-			return unwrapped, true
-		}
-		if int(inner) < len(f.c.arena.kinds) && f.c.arena.kinds[inner] == tkUnion {
-			st, cnt := f.c.arena.dataA[inner], f.c.arena.dataB[inner]
-			members := make([]uint32, 0, cnt)
-			changed := false
-			for i := uint32(0); i < cnt; i++ {
-				m := f.c.arena.elems[st+i]
-				if u, okU := f.c.unwrapPromise(m); okU {
-					members = append(members, u)
-					changed = true
-				} else {
-					members = append(members, m)
+		for layer := 0; layer < 4; layer++ {
+			if unwrapped, ok := f.c.unwrapPromise(inner); ok && unwrapped != inner {
+				inner = unwrapped
+				continue
+			}
+			if int(inner) < len(f.c.arena.kinds) && f.c.arena.kinds[inner] == tkUnion {
+				st, cnt := f.c.arena.dataA[inner], f.c.arena.dataB[inner]
+				members := make([]uint32, 0, cnt)
+				changed := false
+				for i := uint32(0); i < cnt; i++ {
+					m := f.c.arena.elems[st+i]
+					if u, okU := f.c.unwrapPromise(m); okU {
+						members = append(members, u)
+						changed = true
+					} else {
+						members = append(members, m)
+					}
+				}
+				if changed {
+					inner = f.c.addUnion(members...)
+					continue
 				}
 			}
-			if changed {
-				return f.c.addUnion(members...), true
-			}
+			break
 		}
 		return inner, true
 	case ast.KindPropertyAccessExpression:
@@ -270,6 +289,7 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if pt, ok := f.c.lookupProp(recv, pa.Name().Text()); ok {
 			return pt, true
 		}
+		irTrace(f.c.file, "prop %q not found on recv=%d (k=%d)", pa.Name().Text(), recv, f.c.arena.kinds[recv])
 		return 0, false
 	case ast.KindElementAccessExpression:
 		ea := e.AsElementAccessExpression()
@@ -338,6 +358,18 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		return f.lowerNewExpr(e.AsNewExpression(), depth+1)
 	case ast.KindCallExpression:
 		return f.lowerCallExpr(e.AsCallExpression(), depth+1)
+	case ast.KindYieldExpression:
+		ye := e.AsYieldExpression()
+		if ye.Expression != nil {
+			yt, ok := f.lowerExpr(ye.Expression, depth+1)
+			if !ok {
+				return 0, false
+			}
+			f.inferredYield = append(f.inferredYield, yt)
+		} else {
+			f.inferredYield = append(f.inferredYield, f.c.tUndefined)
+		}
+		return f.c.tAny, true
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		return f.lowerFuncExpr(e, depth+1)
 	}
@@ -392,7 +424,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				return 0, false
 			}
 			f.prog.emit(opAssign, v.slot, rhs, 0)
-			v.flowTID = rhs
+			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && f.c.arena.kinds[v.declTID] != tkAny {
+				v.flowTID = v.declTID
+			} else {
+				v.flowTID = rhs
+			}
 			v.uninit = false
 			return rhs, true
 		}
@@ -408,7 +444,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
 			if !ok && ast.IsIdentifier(pa.Expression) {
 				if v := f.vars[pa.Expression.Text()]; v != nil && v.declTID != recv {
-					pt, pf, ok = f.c.arena.lookupProp(v.declTID, f.c.internKey(pa.Name().Text()), 32)
+					declBase := v.declTID
+					if f.c.stripNullish(recv, irMaskNullish) == recv {
+						declBase = f.c.stripNullish(declBase, irMaskNullish)
+					}
+					pt, pf, ok = f.c.arena.lookupProp(declBase, f.c.internKey(pa.Name().Text()), 32)
 				}
 			}
 			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
@@ -459,6 +499,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				return 0, false
 			}
 			el, pf, ok := f.c.arena.checkIndex(obj, idx, 32)
+			if !ok && ast.IsPropertyAccessExpression(ea.ArgumentExpression) {
+				spa := ea.ArgumentExpression.AsPropertyAccessExpression()
+				if ast.IsIdentifier(spa.Expression) && ast.IsIdentifier(spa.Name()) {
+					el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+spa.Expression.Text()+"."+spa.Name().Text()), 32)
+				}
+			}
 			if !ok || pf&flagReadonly != 0 {
 				return 0, false
 			}
@@ -537,15 +583,57 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 	if op == ast.KindPlusEqualsToken || op == ast.KindMinusEqualsToken || op == ast.KindAsteriskEqualsToken ||
 		op == ast.KindSlashEqualsToken || op == ast.KindPercentEqualsToken || op == ast.KindBarEqualsToken ||
 		op == ast.KindAmpersandEqualsToken || op == ast.KindCaretEqualsToken {
+		rhs, ok := f.lowerExpr(be.Right, depth+1)
+		if !ok {
+			return 0, false
+		}
+		if ast.IsPropertyAccessExpression(be.Left) {
+			pa := be.Left.AsPropertyAccessExpression()
+			objT, okO := f.lowerExpr(pa.Expression, depth+1)
+			if !okO {
+				return 0, false
+			}
+			pt, fl, okP := f.c.arena.lookupProp(objT, f.c.internKey(pa.Name().Text()), 32)
+			if !okP || fl&flagReadonly != 0 {
+				return 0, false
+			}
+			res := rhs
+			if op == ast.KindPlusEqualsToken {
+				if !f.c.arena.checkBinaryOp(bopAdd, pt, rhs, 32) {
+					return 0, false
+				}
+				if int(pt) < len(f.c.arena.masks) && f.c.arena.masks[pt] == irMaskString {
+					res = f.c.tString
+				} else {
+					res = f.c.tNumber
+				}
+			} else {
+				if !f.c.arena.checkBinaryOp(bopArith, pt, rhs, 32) {
+					return 0, false
+				}
+				res = f.c.tNumber
+			}
+			if !f.c.arena.isSubtype(res, pt, 32) {
+				return 0, false
+			}
+			return res, true
+		}
 		if !ast.IsIdentifier(be.Left) {
 			return 0, false
 		}
 		v := f.vars[be.Left.Text()]
-		if v == nil || !v.mutable {
+		if v == nil {
+			if modTID, okM := f.c.moduleVals[be.Left.Text()]; okM && f.c.moduleMutable[be.Left.Text()] {
+				rhs, ok := f.lowerExprWithHint(be.Right, modTID, depth+1)
+				if !ok {
+					return 0, false
+				}
+				f.prog.emit(opCheckSubtype, rhs, modTID, 0)
+				return modTID, true
+			}
 			return 0, false
 		}
-		rhs, ok := f.lowerExpr(be.Right, depth+1)
-		if !ok {
+		if !v.mutable {
 			return 0, false
 		}
 		res := rhs
@@ -598,7 +686,18 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			return 0, false
 		}
 		v := f.vars[be.Left.Text()]
-		if v == nil || !v.mutable {
+		if v == nil {
+			if modTID, okM := f.c.moduleVals[be.Left.Text()]; okM && f.c.moduleMutable[be.Left.Text()] {
+				rhs, ok := f.lowerExprWithHint(be.Right, modTID, depth+1)
+				if !ok {
+					return 0, false
+				}
+				f.prog.emit(opCheckSubtype, rhs, modTID, 0)
+				return modTID, true
+			}
+			return 0, false
+		}
+		if !v.mutable {
 			return 0, false
 		}
 		rhs, ok := f.lowerExpr(be.Right, depth+1)
@@ -695,6 +794,108 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 }
 
 func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
+	return f.lowerObjectLiteralWithHint(e, invalidIRID, depth)
+}
+
+func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (uint32, bool) {
+	if e == nil || depth > 24 {
+		return 0, false
+	}
+	if hintTID == invalidIRID || int(hintTID) >= len(f.c.arena.kinds) {
+		return f.lowerExpr(e, depth)
+	}
+	for e.Kind == ast.KindParenthesizedExpression {
+		e = e.Expression()
+	}
+	effHint := f.c.stripNullish(hintTID, irMaskNullish)
+	switch e.Kind {
+	case ast.KindObjectLiteralExpression:
+		return f.lowerObjectLiteralWithHint(e, effHint, depth+1)
+	case ast.KindArrayLiteralExpression:
+		elems := e.AsArrayLiteralExpression().Elements.Nodes
+		var tupleHint uint32 = invalidIRID
+		if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkTuple && uint32(len(elems)) <= f.c.arena.dataB[effHint] {
+			tupleHint = effHint
+		} else if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkUnion {
+			ust, ucnt := f.c.arena.dataA[effHint], f.c.arena.dataB[effHint]
+			for ui := uint32(0); ui < ucnt; ui++ {
+				um := f.c.arena.elems[ust+ui]
+				if int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkTuple && uint32(len(elems)) <= f.c.arena.dataB[um] {
+					tupleHint = um
+					break
+				}
+			}
+		}
+		if tupleHint != invalidIRID {
+			tst := f.c.arena.dataA[tupleHint]
+			members := make([]uint32, 0, len(elems))
+			allOK := true
+			for idx, el := range elems {
+				if el.Kind == ast.KindSpreadElement {
+					allOK = false
+					break
+				}
+				elHint := f.c.arena.elems[tst+uint32(idx)]
+				et, eOK := f.lowerExprWithHint(el, elHint, depth+1)
+				if !eOK {
+					allOK = false
+					break
+				}
+				members = append(members, et)
+			}
+			if allOK {
+				st := uint32(len(f.c.arena.elems))
+				f.c.arena.elems = append(f.c.arena.elems, members...)
+				return f.c.arena.addNode(tkTuple, 0, 0, st, uint32(len(members))), true
+			}
+		}
+		return f.lowerExpr(e, depth)
+	case ast.KindConditionalExpression:
+		ce := e.AsConditionalExpression()
+		if _, ok := f.lowerExpr(ce.Condition, depth+1); !ok {
+			return 0, false
+		}
+		t1, ok1 := f.lowerExprWithHint(ce.WhenTrue, hintTID, depth+1)
+		t2, ok2 := f.lowerExprWithHint(ce.WhenFalse, hintTID, depth+1)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		return f.c.addUnion(t1, t2), true
+	case ast.KindNewExpression:
+		ne := e.AsNewExpression()
+		if ast.IsIdentifier(ne.Expression) && ne.TypeArguments == nil {
+			nm := ne.Expression.Text()
+			if (nm == "WeakMap" || nm == "Map" || nm == "Set" || nm == "WeakSet") &&
+				int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkNominal &&
+				f.c.arena.dataA[effHint] == f.c.nominals[nm] {
+				if ne.Arguments != nil {
+					for _, arg := range ne.Arguments.Nodes {
+						if _, ok := f.lowerExpr(arg, depth+1); !ok {
+							return 0, false
+						}
+					}
+				}
+				return effHint, true
+			}
+		}
+		return f.lowerNewExpr(ne, depth+1)
+	case ast.KindCallExpression:
+		return f.lowerCallExprWithHint(e.AsCallExpression(), hintTID, depth+1)
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkFunction {
+			fst, fcnt := f.c.arena.dataA[effHint], f.c.arena.dataB[effHint]
+			ep := make([]uint32, fcnt)
+			for i := uint32(0); i < fcnt; i++ {
+				ep[i] = f.c.arena.elems[fst+i]
+			}
+			return f.lowerFuncExprContextual(e, ep, depth+1)
+		}
+		return f.lowerFuncExpr(e, depth+1)
+	}
+	return f.lowerExpr(e, depth)
+}
+
+func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, depth int) (uint32, bool) {
 	var pKeys []uint32
 	var pTIDs []uint32
 	var pFlags []uint8
@@ -711,6 +912,9 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 		}
 	}
 	for _, prop := range e.Properties() {
+		if prop.Modifiers() != nil && len(prop.Modifiers().Nodes) > 0 {
+			return 0, false
+		}
 		switch prop.Kind {
 		case ast.KindSpreadAssignment:
 			st, ok := f.lowerExpr(prop.Expression(), depth+1)
@@ -763,6 +967,7 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 			if spreadProps(st, extraFlag, 0) {
 				continue
 			}
+			irTrace(f.c.file, "spreadProps failed: st=%d (k=%d)", st, f.c.arena.kinds[st])
 			return 0, false
 		case ast.KindShorthandPropertyAssignment:
 			k := prop.Name().Text()
@@ -787,7 +992,13 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 			} else {
 				return 0, false
 			}
-			vt, ok := f.lowerExpr(prop.Initializer(), depth+1)
+			var propHint uint32 = invalidIRID
+			if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) {
+				if pt, _, okH := f.c.arena.lookupProp(hintTID, kid, 32); okH {
+					propHint = pt
+				}
+			}
+			vt, ok := f.lowerExprWithHint(prop.Initializer(), propHint, depth+1)
 			if !ok {
 				return 0, false
 			}
@@ -924,8 +1135,18 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		return f.c.tError, true
 	case "RegExp":
 		return f.c.tRegExp, true
+	case "Date":
+		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
+		return t, true
 	case "TextEncoder":
 		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "TextEncoder", nil, 0)
+		return t, true
+	case "CompressionStream", "DecompressionStream":
+		fmtT := f.c.addUnion(f.c.addStringLiteral("deflate"), f.c.addStringLiteral("deflate-raw"), f.c.addStringLiteral("gzip"))
+		if len(argTIDs) != 1 || !f.c.arena.isSubtype(argTIDs[0], fmtT, 32) {
+			return 0, false
+		}
+		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, name, nil, 0)
 		return t, true
 	case "TextDecoder":
 		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "TextDecoder", nil, 0)
@@ -957,43 +1178,72 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				f.c.importUsed[fnName] = true
 			}
 			args := ce.Arguments.Nodes
-			argTIDs := make([]uint32, 0, len(args))
-			allArgsOK := true
-			for _, a := range args {
-				if a.Kind == ast.KindSpreadElement {
-					allArgsOK = false
-					break
-				}
-				at, okA := f.lowerExpr(a, depth+1)
-				if !okA {
-					allArgsOK = false
-					break
-				}
-				argTIDs = append(argTIDs, at)
+			tps := fnDecl.TypeParameters()
+			prevEnv := f.c.typeParamEnv
+			newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+			for k, v := range prevEnv {
+				newEnv[k] = v
 			}
-			if allArgsOK {
-				tps := fnDecl.TypeParameters()
-				prevEnv := f.c.typeParamEnv
-				newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
-				for k, v := range prevEnv {
-					newEnv[k] = v
+			// Explicit type args first
+			var explicitArgs []uint32
+			explicitOK := true
+			if ce.TypeArguments != nil {
+				for _, ta := range ce.TypeArguments.Nodes {
+					tArg, okT := f.c.lowerTypeNode(f.c.file, ta, 0)
+					if !okT {
+						explicitOK = false
+						break
+					}
+					explicitArgs = append(explicitArgs, tArg)
 				}
-				// Explicit type args first
-				var explicitArgs []uint32
-				explicitOK := true
-				if ce.TypeArguments != nil {
-					for _, ta := range ce.TypeArguments.Nodes {
-						tArg, okT := f.c.lowerTypeNode(f.c.file, ta, 0)
-						if !okT {
-							explicitOK = false
-							break
+			}
+			// Infer omitted type args from retHint when return type is `T` or `Record<string, T>`
+			retInferred := map[string]uint32{}
+			if retHint != invalidIRID && fnDecl.Type() != nil && fnDecl.Type().Kind == ast.KindTypeReference {
+				rtr := fnDecl.Type().AsTypeReferenceNode()
+				if ast.IsIdentifier(rtr.TypeName) {
+					if len(fnDecl.Type().TypeArguments()) == 0 {
+						retInferred[rtr.TypeName.Text()] = retHint
+					} else if rtr.TypeName.Text() == "Record" && len(fnDecl.Type().TypeArguments()) == 2 {
+						valArg := fnDecl.Type().TypeArguments()[1]
+						if valArg.Kind == ast.KindTypeReference && ast.IsIdentifier(valArg.AsTypeReferenceNode().TypeName) {
+							if valT, _, okV := f.c.arena.lookupProp(retHint, keyIndexString, 32); okV {
+								retInferred[valArg.AsTypeReferenceNode().TypeName.Text()] = valT
+							}
 						}
-						explicitArgs = append(explicitArgs, tArg)
 					}
 				}
-				if explicitOK && len(explicitArgs) <= len(tps) {
-					// Infer omitted type args from direct `param: T` matches.
-					inferred := map[string]uint32{}
+			}
+			allKnownUpfront := explicitOK && len(explicitArgs) <= len(tps)
+			if allKnownUpfront {
+				for i, tp := range tps {
+					tpDecl := tp.AsTypeParameterDeclaration()
+					if i >= len(explicitArgs) && retInferred[tp.Name().Text()] == 0 && tpDecl.DefaultType == nil {
+						allKnownUpfront = false
+						break
+					}
+				}
+			}
+			var argTIDs []uint32
+			allArgsOK := true
+			if !allKnownUpfront {
+				argTIDs = make([]uint32, 0, len(args))
+				for _, a := range args {
+					if a.Kind == ast.KindSpreadElement {
+						allArgsOK = false
+						break
+					}
+					at, okA := f.lowerExpr(a, depth+1)
+					if !okA {
+						allArgsOK = false
+						break
+					}
+					argTIDs = append(argTIDs, at)
+				}
+			}
+			if allArgsOK && explicitOK && len(explicitArgs) <= len(tps) {
+				inferred := map[string]uint32{}
+				if !allKnownUpfront {
 					for pi, p := range fnDecl.Parameters() {
 						if pi < len(argTIDs) && p.Type() != nil && p.Type().Kind == ast.KindTypeReference {
 							tr := p.Type().AsTypeReferenceNode()
@@ -1002,94 +1252,111 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							}
 						}
 					}
-					f.c.typeParamEnv = newEnv
-					bindOK := true
-					for i, tp := range tps {
-						tpDecl := tp.AsTypeParameterDeclaration()
-						tpName := tp.Name().Text()
-						var bound uint32
-						if i < len(explicitArgs) {
-							bound = explicitArgs[i]
-						} else if inf, has := inferred[tpName]; has {
-							bound = inf
-						} else if tpDecl.DefaultType != nil {
-							var okD bool
-							bound, okD = f.c.lowerTypeNode(fnFile, tpDecl.DefaultType, 0)
-							if !okD {
-								bindOK = false
-								break
-							}
-						} else if retHint != invalidIRID && fnDecl.Type() != nil && fnDecl.Type().Kind == ast.KindTypeReference &&
-							ast.IsIdentifier(fnDecl.Type().AsTypeReferenceNode().TypeName) && fnDecl.Type().AsTypeReferenceNode().TypeName.Text() == tpName {
-							bound = retHint
-						} else {
-							bound = f.c.tUnknown
-						}
-						if tpDecl.Constraint != nil {
-							ct, okC := f.c.lowerTypeNode(fnFile, tpDecl.Constraint, 0)
-							if !okC || !f.c.arena.isSubtype(bound, ct, 32) {
-								bindOK = false
-								break
-							}
-						}
-						newEnv[tpName] = bound
-					}
-					if bindOK {
-						// Lower instantiated signature with bound typeParamEnv (bypassing lowerSignatureType's own tp loop).
-						pTIDs := make([]uint32, 0, len(fnDecl.Parameters()))
-						req := uint64(0)
-						hasRest := false
-						sigOK := true
-						for _, p := range fnDecl.Parameters() {
-							pd := p.AsParameterDeclaration()
-							var pt uint32
-							if p.Type() != nil {
-								var okP bool
-								pt, okP = f.c.lowerTypeNode(fnFile, p.Type(), 0)
-								if !okP {
-									sigOK = false
-									break
-								}
-							} else {
-								sigOK = false
-								break
-							}
-							if pd.DotDotDotToken != nil {
-								hasRest = true
-								if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkArray {
-									pt = f.c.arena.dataA[pt]
-								}
-							} else if p.QuestionToken() != nil || p.Initializer() != nil {
-								pt = f.c.addUnion(pt, f.c.tUndefined)
-							} else {
-								req++
-							}
-							pTIDs = append(pTIDs, pt)
-						}
-						var rt uint32 = f.c.tVoid
-						if sigOK && fnDecl.Type() != nil {
-							var okR bool
-							rt, okR = f.c.lowerTypeNode(fnFile, fnDecl.Type(), 0)
-							if !okR {
-								sigOK = false
-							}
-						}
-						f.c.typeParamEnv = prevEnv
-						if sigOK {
-							instCallee := f.c.addFuncType(pTIDs, req, rt, hasRest)
-							retT, okCall := f.c.arena.checkCall(instCallee, argTIDs, 32)
-							if okCall {
-								if ce.QuestionDotToken != nil {
-		return f.c.addUnion(retT, f.c.tUndefined), true
-	}
-	return retT, true
-							}
-							return 0, false
+				}
+				f.c.typeParamEnv = newEnv
+				bindOK := true
+				for i, tp := range tps {
+					tpDecl := tp.AsTypeParameterDeclaration()
+					tpName := tp.Name().Text()
+					var bound uint32
+					if i < len(explicitArgs) {
+						bound = explicitArgs[i]
+					} else if inf, has := inferred[tpName]; has {
+						bound = inf
+					} else if rinf, has := retInferred[tpName]; has {
+						bound = rinf
+					} else if tpDecl.DefaultType != nil {
+						var okD bool
+						bound, okD = f.c.lowerTypeNode(fnFile, tpDecl.DefaultType, 0)
+						if !okD {
+							bindOK = false
+							break
 						}
 					} else {
-						f.c.typeParamEnv = prevEnv
+						bound = f.c.tUnknown
+					}
+					if tpDecl.Constraint != nil {
+						ct, okC := f.c.lowerTypeNode(fnFile, tpDecl.Constraint, 0)
+						if !okC || !f.c.arena.isSubtype(bound, ct, 32) {
+							bindOK = false
+							break
+						}
+					}
+					newEnv[tpName] = bound
+				}
+				if bindOK {
+					pTIDs := make([]uint32, 0, len(fnDecl.Parameters()))
+					req := uint64(0)
+					hasRest := false
+					sigOK := true
+					for _, p := range fnDecl.Parameters() {
+						pd := p.AsParameterDeclaration()
+						var pt uint32
+						if p.Type() != nil {
+							var okP bool
+							pt, okP = f.c.lowerTypeNode(fnFile, p.Type(), 0)
+							if !okP {
+								sigOK = false
+								break
+							}
+						} else {
+							sigOK = false
+							break
+						}
+						if pd.DotDotDotToken != nil {
+							hasRest = true
+							if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkArray {
+								pt = f.c.arena.dataA[pt]
+							}
+						} else if p.QuestionToken() != nil || p.Initializer() != nil {
+							pt = f.c.addUnion(pt, f.c.tUndefined)
+						} else {
+							req++
+						}
+						pTIDs = append(pTIDs, pt)
+					}
+					var rt uint32 = f.c.tVoid
+					if sigOK && fnDecl.Type() != nil {
+						var okR bool
+						rt, okR = f.c.lowerTypeNode(fnFile, fnDecl.Type(), 0)
+						if !okR {
+							sigOK = false
+						}
+					}
+					f.c.typeParamEnv = prevEnv
+					if sigOK && allKnownUpfront {
+						argTIDs = make([]uint32, 0, len(args))
+						for ai, a := range args {
+							if a.Kind == ast.KindSpreadElement {
+								sigOK = false
+								break
+							}
+							var hint uint32 = invalidIRID
+							if ai < len(pTIDs) {
+								hint = pTIDs[ai]
+							}
+							at, okA := f.lowerExprWithHint(a, hint, depth+1)
+							if !okA {
+								sigOK = false
+								break
+							}
+							argTIDs = append(argTIDs, at)
+						}
+					}
+					if sigOK {
+						instCallee := f.c.addFuncType(pTIDs, req, rt, hasRest)
+						retT, okCall := f.c.arena.checkCall(instCallee, argTIDs, 32)
+						if okCall {
+							if ce.QuestionDotToken != nil {
+								return f.c.addUnion(retT, f.c.tUndefined), true
+							}
+							return retT, true
+						}
 						return 0, false
 					}
+				} else {
+					f.c.typeParamEnv = prevEnv
+					return 0, false
 				}
 			}
 		}
@@ -1109,7 +1376,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 	if !ok {
 		return 0, false
 	}
-	if ce.QuestionDotToken != nil {
+	isOptChain := ce.QuestionDotToken != nil || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil)
+	if isOptChain {
 		calleeT = f.c.stripNullish(calleeT, irMaskNullish)
 	}
 	args := ce.Arguments.Nodes
@@ -1125,6 +1393,12 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				for ti := uint32(0); ti < tcnt; ti++ {
 					argTIDs = append(argTIDs, f.c.arena.elems[tst+ti])
 				}
+				continue
+			}
+			if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray &&
+				int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
+				f.c.arena.flags[calleeT]&flagRest != 0 && i == len(args)-1 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
+				argTIDs = append(argTIDs, f.c.arena.dataA[st])
 				continue
 			}
 			return 0, false
@@ -1148,8 +1422,16 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				if int(expectedFn) < len(f.c.arena.kinds) && f.c.arena.kinds[expectedFn] == tkFunction {
 					fst, fcnt := f.c.arena.dataA[expectedFn], f.c.arena.dataB[expectedFn]
 					expectedParams := f.c.arena.elems[fst : fst+fcnt]
-					at, ok = f.lowerFuncExprContextual(a, expectedParams, depth+1)
+					syncCB := false
+					if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
+						switch ce.Expression.Name().Text() {
+						case "map", "filter", "some", "every", "forEach", "find", "findIndex", "reduce", "flatMap":
+							syncCB = true
+						}
+					}
+					at, ok = f.lowerFuncExprContextualSync(a, expectedParams, syncCB, depth+1)
 					if !ok {
+						irTrace(f.c.file, "lowerFuncExprContextualSync failed for arg[%d]", i)
 						return 0, false
 					}
 					argTIDs = append(argTIDs, at)
@@ -1211,7 +1493,28 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 		argTIDs = append(argTIDs, at)
 	}
 	// Verify call arity and argument subtyping inside verified PulsecTypeOps!
-	retT, ok := f.c.arena.checkCall(calleeT, argTIDs, 32)
+	var retT uint32
+	if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkUnion {
+		ust, ucnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+		if ucnt == 0 {
+			return 0, false
+		}
+		rets := make([]uint32, 0, ucnt)
+		ok = true
+		for ui := uint32(0); ui < ucnt; ui++ {
+			rt, okU := f.c.arena.checkCall(f.c.arena.elems[ust+ui], argTIDs, 32)
+			if !okU {
+				ok = false
+				break
+			}
+			rets = append(rets, rt)
+		}
+		if ok {
+			retT = f.c.addUnion(rets...)
+		}
+	} else {
+		retT, ok = f.c.arena.checkCall(calleeT, argTIDs, 32)
+	}
 	if !ok {
 		if irTraceEnabled && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
 			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
@@ -1255,7 +1558,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			}
 		}
 	}
-	if ce.QuestionDotToken != nil {
+	if isOptChain {
 		return f.c.addUnion(retT, f.c.tUndefined), true
 	}
 	return retT, true
@@ -1266,6 +1569,24 @@ func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
 }
 
 func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint32, depth int) (uint32, bool) {
+	return f.lowerFuncExprContextualSync(fn, expectedParams, false, depth)
+}
+
+func (f *irFuncCtx) lowerFuncExprContextualSync(fn *ast.Node, expectedParams []uint32, syncCB bool, depth int) (uint32, bool) {
+	if fn.Kind == ast.KindArrowFunction {
+		af := fn.AsArrowFunction()
+		if af.EqualsGreaterThanToken != nil {
+			txt := f.c.file.Text()
+			pos := af.EqualsGreaterThanToken.Pos()
+			end := af.EqualsGreaterThanToken.End()
+			if pos >= 0 && end <= len(txt) {
+				leading := txt[pos:end]
+				if strings.ContainsAny(leading, "\r\n") {
+					return 0, false
+				}
+			}
+		}
+	}
 	prevEnv, ok := f.c.bindDeclTypeParams(f.c.file, fn.TypeParameters())
 	if !ok {
 		return 0, false
@@ -1278,12 +1599,13 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 	subProg := stmtProgram{}
 	subVars := make(map[string]*irVar, len(f.vars)+len(params))
 	nextSlot := uint32(0)
-	// Capture outer variables: preserve narrowing (`flowTID`) for immutable `const` bindings.
+	// Capture outer variables: preserve narrowing (`flowTID`) for immutable `const` bindings,
+	// synchronous array callbacks, or `let` variables never reassigned in the closure or remaining statements (TS 5.4).
 	for name, v := range f.vars {
 		slot := nextSlot
 		nextSlot++
 		capFlow := v.declTID
-		if !v.mutable {
+		if !v.mutable || syncCB || (v.flowTID != v.declTID && !nodeAssignsIdent(fn.Body(), name) && !stmtsAssignIdent(f.tailStmts, name)) {
 			capFlow = v.flowTID
 		}
 		subVars[name] = &irVar{slot: slot, declTID: v.declTID, flowTID: capFlow, mutable: v.mutable}
@@ -1300,7 +1622,8 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		subProg.emit(opDecl, slot, f.c.tUnknown, (f.c.tUnknown<<8)|0)
 	}
 	for i, p := range params {
-		if !ast.IsIdentifier(p.Name()) {
+		isObjBind := p.Name() != nil && p.Name().Kind == ast.KindObjectBindingPattern
+		if !ast.IsIdentifier(p.Name()) && !isObjBind {
 			return 0, false
 		}
 		pd := p.AsParameterDeclaration()
@@ -1322,20 +1645,50 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		} else {
 			return 0, false
 		}
+		bodyPT := pt
 		if pd.DotDotDotToken != nil {
 			hasRest = true
 		} else if p.QuestionToken() != nil || p.Initializer() != nil {
 			pt = f.c.addUnion(pt, f.c.tUndefined)
+			if p.QuestionToken() != nil && p.Initializer() == nil {
+				bodyPT = pt
+			}
 		} else {
 			req++
 		}
-		slot := nextSlot
-		nextSlot++
-		subVars[p.Name().Text()] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: true}
-		subProg.emit(opDecl, slot, pt, (pt<<8)|uint32(vfMutable))
+		if isObjBind {
+			for _, elem := range p.Name().Elements() {
+				be := elem.AsBindingElement()
+				if be.DotDotDotToken != nil || !ast.IsIdentifier(be.Name()) {
+					return 0, false
+				}
+				propName := be.Name().Text()
+				if be.PropertyName != nil {
+					if ast.IsIdentifier(be.PropertyName) || ast.IsStringLiteral(be.PropertyName) {
+						propName = be.PropertyName.Text()
+					} else {
+						return 0, false
+					}
+				}
+				propT, okP := f.c.lookupProp(bodyPT, propName)
+				if !okP {
+					return 0, false
+				}
+				slot := nextSlot
+				nextSlot++
+				subVars[be.Name().Text()] = &irVar{slot: slot, declTID: propT, flowTID: propT, mutable: true}
+				subProg.emit(opDecl, slot, propT, (propT<<8)|uint32(vfMutable))
+			}
+		} else {
+			slot := nextSlot
+			nextSlot++
+			subVars[p.Name().Text()] = &irVar{slot: slot, declTID: bodyPT, flowTID: bodyPT, mutable: true}
+			subProg.emit(opDecl, slot, bodyPT, (bodyPT<<8)|uint32(vfMutable))
+		}
 		pTIDs = append(pTIDs, pt)
 	}
 	isAsync := hasModifier(fn, ast.KindAsyncKeyword)
+	isGen := fn.Kind == ast.KindFunctionExpression && fn.AsFunctionExpression().AsteriskToken != nil
 	var expectedRet uint32
 	inferRet := fn.Type() == nil
 	if !inferRet {
@@ -1344,7 +1697,7 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		if !ok {
 			return 0, false
 		}
-		if isAsync {
+		if isAsync && !isGen {
 			if u, ok := f.c.unwrapPromise(expectedRet); ok {
 				expectedRet = u
 			} else {
@@ -1359,6 +1712,7 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		nextSlot:    &nextSlot,
 		expectedRet: expectedRet,
 		isAsync:     isAsync,
+		isGenerator: isGen,
 		reqUse:      f.reqUse,
 		inferRet:    inferRet,
 	}
@@ -1382,6 +1736,7 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		}
 	}
 	if !subProg.run(&f.c.arena, nextSlot, 32) {
+		irTrace(f.c.file, "lowerFuncExpr subProg.run failed")
 		return 0, false
 	}
 	// Propagate captured outer variable uses from subProg to outer f.prog (for noUnusedLocals/Parameters).
@@ -1408,7 +1763,17 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 			retT = f.c.addUnion(subCtx.inferredRet...)
 		}
 	}
-	if isAsync {
+	if isGen {
+		yieldT := f.c.tNever
+		if len(subCtx.inferredYield) > 0 {
+			yieldT = f.c.addUnion(subCtx.inferredYield...)
+		}
+		if isAsync {
+			retT = f.c.internNominal("AsyncGenerator", f.c.tObject, yieldT)
+		} else {
+			retT = f.c.internNominal("Generator", f.c.tObject, yieldT)
+		}
+	} else if isAsync {
 		retT = f.c.internNominal("Promise", invalidIRID, retT)
 	}
 	return f.c.addFuncType(pTIDs, req, retT, hasRest), true
@@ -1417,6 +1782,10 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, uint8, bool) {
 	if depth > 8 {
 		return 0, 0, false
+	}
+	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkPrim && c.arena.masks[obj] == irMaskString &&
+		c.arena.isSubtype(idx, c.tNumber, 32) {
+		return c.tString, flagReadonly, true
 	}
 	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkUnion {
 		st, cnt := c.arena.dataA[obj], c.arena.dataB[obj]

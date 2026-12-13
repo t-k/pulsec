@@ -77,7 +77,7 @@ let check_leaf_binary (op:U8.t) (ka kb:U8.t) (ma mb:S.mask) : Tot bool =
     let rhs_ok = is_object_like_kind kb || rhs_prim in
     key_ok && rhs_ok
   else if op = bop_instanceof then
-    kb = IR.tk_function || kb = IR.tk_nominal || kb = IR.tk_any
+    kb = IR.tk_function || kb = IR.tk_nominal || kb = IR.tk_intersection || kb = IR.tk_any
   else
     false
 

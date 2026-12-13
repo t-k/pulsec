@@ -36,13 +36,20 @@ const (
 	irMaskNullish   uint64 = irMaskNull | irMaskUndefined
 )
 
+type irDestructuredUnion struct {
+	unionTID uint32
+	bindings map[string]string // varName -> propName
+}
+
 type irVar struct {
-	slot    uint32
-	declTID uint32
-	flowTID uint32
-	mutable bool
-	used    bool
-	uninit  bool
+	slot              uint32
+	declTID           uint32
+	flowTID           uint32
+	mutable           bool
+	used              bool
+	uninit            bool
+	scopeDepth        int
+	destructuredUnion *irDestructuredUnion
 }
 
 type irModuleChecker struct {
@@ -66,6 +73,7 @@ type irModuleChecker struct {
 	importUsed     map[string]bool
 	importTypeOnly map[string]bool
 	moduleVals     map[string]uint32
+	moduleMutable  map[string]bool
 	builtins       map[string]uint32
 	classInfos     map[string]*irClassInfo
 	ambientDecls   map[string]*ast.Node
@@ -112,8 +120,9 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		importFile:     map[string]*ast.SourceFile{},
 		importUsed:     map[string]bool{},
 		importTypeOnly: map[string]bool{},
-		moduleVals:   map[string]uint32{},
-		builtins:     map[string]uint32{},
+		moduleVals:    map[string]uint32{},
+		moduleMutable: map[string]bool{},
+		builtins:      map[string]uint32{},
 		classInfos:   map[string]*irClassInfo{},
 	}
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
@@ -472,7 +481,11 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 		}
 		if d.Initializer() != nil {
 			var ok bool
-			initTID, ok = modCtx.lowerExpr(d.Initializer(), 0)
+			if d.Type() != nil {
+				initTID, ok = modCtx.lowerExprWithHint(d.Initializer(), declTID, 0)
+			} else {
+				initTID, ok = modCtx.lowerExpr(d.Initializer(), 0)
+			}
 			if !ok {
 				return false
 			}
@@ -498,6 +511,9 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 		modCtx.vars[name] = &irVar{slot: slot, declTID: declTID, flowTID: initTID, mutable: isLet}
 		modCtx.prog.emit(opDecl, slot, declTID, (initTID<<8)|vf)
 		c.moduleVals[name] = declTID
+		if isLet {
+			c.moduleMutable[name] = true
+		}
 	}
 	return true
 }
@@ -795,11 +811,12 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
 		tid = c.addRecord(
-			[]string{"keys", "values", "entries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "prototype"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tUnknown}, 1, c.tAny, true),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull)}, 1, c.tAny, false),
@@ -808,16 +825,34 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol), c.tObject}, 3, c.tAny, false),
 				objProto,
 			},
-			make([]uint8, 10),
+			make([]uint8, 11),
 		)
 	case "Math":
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
 		numN := c.addFuncType([]uint32{c.tNumber}, 0, c.tNumber, true)
 		tid = c.addRecord(
-			[]string{"floor", "ceil", "round", "trunc", "abs", "min", "max", "pow", "random", "PI"},
-			[]uint32{num1, num1, num1, num1, num1, numN, numN, c.addFuncType([]uint32{c.tNumber, c.tNumber}, 2, c.tNumber, false), c.addFuncType(nil, 0, c.tNumber, false), c.tNumber},
-			make([]uint8, 10),
+			[]string{"floor", "ceil", "round", "trunc", "abs", "sign", "min", "max", "pow", "random", "PI"},
+			[]uint32{num1, num1, num1, num1, num1, num1, numN, numN, c.addFuncType([]uint32{c.tNumber, c.tNumber}, 2, c.tNumber, false), c.addFuncType(nil, 0, c.tNumber, false), c.tNumber},
+			make([]uint8, 11),
 		)
+	case "Date":
+		dateT, _ := c.lowerBuiltinTypeRef(c.file, "Date", nil, 0)
+		dateCtor := c.addFuncType([]uint32{c.tUnknown}, 0, dateT, true)
+		dateObj := c.addRecord(
+			[]string{"now", "parse", "UTC"},
+			[]uint32{c.addFuncType(nil, 0, c.tNumber, false), c.addFuncType([]uint32{c.tString}, 1, c.tNumber, false), c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, true)},
+			[]uint8{0, 0, 0},
+		)
+		tid = c.addIntersection(dateCtor, dateObj)
+	case "Error", "TypeError", "RangeError", "SyntaxError":
+		optCause := c.addUnion(c.addRecord([]string{"cause"}, []uint32{c.tUnknown}, []uint8{flagOptional}), c.tUndefined)
+		errCtor := c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), optCause}, 0, c.tError, false)
+		errObj := c.addRecord([]string{"prototype", "name"}, []uint32{c.tError, c.tString}, []uint8{flagReadonly, flagReadonly})
+		tid = c.addIntersection(errCtor, errObj)
+	case "Infinity", "NaN":
+		tid = c.tNumber
+	case "globalThis":
+		tid = c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tAny}, []uint8{0})
 	case "Number":
 		tid = c.addRecord(
 			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER"},
@@ -987,8 +1022,19 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 				k := prog.opKinds[i]
 				if k == opCheckSubtype {
 					if !c.arena.isSubtype(prog.opA[i], prog.opB[i], 32) {
+						a, b := prog.opA[i], prog.opB[i]
 						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
-							i, prog.opA[i], c.arena.kinds[prog.opA[i]], prog.opB[i], c.arena.kinds[prog.opB[i]])
+							i, a, c.arena.kinds[a], b, c.arena.kinds[b])
+						if c.arena.kinds[a] == tkTuple && c.arena.kinds[b] == tkTuple {
+							astA, acnt := c.arena.dataA[a], c.arena.dataB[a]
+							bstB, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+							for ti := uint32(0); ti < acnt && ti < bcnt; ti++ {
+								ea, eb := c.arena.elems[astA+ti], c.arena.elems[bstB+ti]
+								if !c.arena.isSubtype(ea, eb, 32) {
+									irTrace(c.file, "  tuple[%d] failed: %d (k=%d) not <: %d (k=%d)", ti, ea, c.arena.kinds[ea], eb, c.arena.kinds[eb])
+								}
+							}
+						}
 					}
 				} else if k == opAssign {
 					// find decl type of slot prog.opA[i]
@@ -1019,7 +1065,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 			retT = c.addUnion(ctx.inferredRet...)
 		}
 		if isAsync {
-			retT = c.internNominal("Promise", invalidIRID, retT)
+			retT = c.internNominal("Promise", invalidIRID, c.unwrapAwaited(retT))
 		}
 		if ft, ok := c.moduleVals[fn.Name().Text()]; ok && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
 			st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
