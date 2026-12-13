@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/compiler"
+	"github.com/microsoft/typescript-go/internal/scanner"
 )
 
 var irTraceEnabled = os.Getenv("PULSEC_IR_TRACE") == "1"
@@ -118,8 +119,10 @@ type irModuleChecker struct {
 	tError       uint32
 	tThisParam   uint32
 	predTargets  map[uint32]uint32
-	keyofCache   map[uint32]uint32
-	currentNS    *ast.Node
+	keyofCache       map[uint32]uint32
+	currentNS        *ast.Node
+	ignoredLines     map[int]bool
+	expectErrorLines map[int]bool
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, g *globalValues) *irModuleChecker {
@@ -151,7 +154,9 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		moduleVals:    map[string]uint32{},
 		moduleMutable: map[string]bool{},
 		builtins:      map[string]uint32{},
-		classInfos:   map[string]*irClassInfo{},
+		classInfos:       map[string]*irClassInfo{},
+		ignoredLines:     map[int]bool{},
+		expectErrorLines: map[int]bool{},
 	}
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
 	c.tAny = c.arena.addNode(tkAny, 0, 0, 0, 0)
@@ -228,6 +233,22 @@ func hasModifier(n *ast.Node, kind ast.Kind) bool {
 	return false
 }
 
+func (c *irModuleChecker) suppressesLine(node *ast.Node) bool {
+	if node == nil || (len(c.ignoredLines) == 0 && len(c.expectErrorLines) == 0) {
+		return false
+	}
+	pos := scanner.SkipTrivia(c.file.Text(), node.Pos())
+	line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(c.file, pos)
+	if c.ignoredLines[line] {
+		return true
+	}
+	if _, isExp := c.expectErrorLines[line]; isExp {
+		c.expectErrorLines[line] = true
+		return true
+	}
+	return false
+}
+
 // irVerifiedModule is the unified verified-IR checker entry point backed by
 // PulsecTypeSets + PulsecTypeFlow + PulsecTypeIR + PulsecTypeOps + PulsecStmtCheck
 // (F*/Pulse/KaRaMeL/C-with-PAL/CBMC).
@@ -235,7 +256,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	if f == nil || f.IsDeclarationFile || augmented[f] || names.globals == nil {
 		return false
 	}
-	if len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 || len(f.CommentDirectives) != 0 ||
+	if len(f.Diagnostics()) != 0 || len(f.DiagnosticDirectives()) != 0 ||
 		len(f.ReferencedFiles) != 0 || len(f.TypeReferenceDirectives) != 0 || len(f.LibReferenceDirectives) != 0 {
 		return false
 	}
@@ -272,6 +293,17 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		}
 	}
 	c := newIRModuleChecker(p, f, augmented, names.globals)
+	for _, d := range f.CommentDirectives {
+		line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(f, d.Loc.End())
+		switch d.Kind {
+		case ast.CommentDirectiveKindIgnore:
+			c.ignoredLines[line+1] = true
+		case ast.CommentDirectiveKindExpectError:
+			c.expectErrorLines[line+1] = false
+		default:
+			return false
+		}
+	}
 	if !c.loadImports() {
 		irTrace(f, "loadImports failed")
 		return false
@@ -459,6 +491,12 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			checkedDecls++
+		case ast.KindIfStatement, ast.KindExpressionStatement:
+			if ok, _ := modCtx.lowerStmt(stmt, 0); !ok {
+				irTrace(f, "top-level stmt kind %v failed", stmt.Kind)
+				return false
+			}
+			checkedDecls++
 		default:
 			irTrace(f, "unsupported top-level stmt kind %v", stmt.Kind)
 			return false
@@ -512,6 +550,13 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				irTrace(f, "unused import %s", name)
 				return false
 			}
+		}
+	}
+	// Verify every @ts-expect-error actually suppressed an error (else TS2578).
+	for line, triggered := range c.expectErrorLines {
+		if !triggered {
+			irTrace(f, "unused @ts-expect-error on line %d", line)
+			return false
 		}
 	}
 	return true
@@ -1130,7 +1175,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
 		tid = c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "is", "prototype"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
@@ -1138,14 +1183,18 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tUnknown}, 1, c.tAny, true),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull)}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol)}, 2, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol), c.tObject}, 3, c.tAny, false),
+				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown, c.tUnknown}, 2, c.tBoolean, false),
 				objProto,
 			},
-			make([]uint8, 12),
+			make([]uint8, 16),
 		)
 	case "Reflect":
 		tid = c.addRecord(
@@ -1252,6 +1301,29 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.internNominal("WeakSetCtor", c.tObject, invalidIRID)
 	case "WeakMap":
 		tid = c.internNominal("WeakMapCtor", c.tObject, invalidIRID)
+	case "CryptoKey":
+		tid = c.internNominal("CryptoKeyCtor", c.tObject, invalidIRID)
+	case "AbortSignal":
+		sigT, _ := c.lowerBuiltinTypeRef(c.file, "AbortSignal", nil, 0)
+		sigStatic := c.addRecord(
+			[]string{"timeout", "abort", "any"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tNumber}, 1, sigT, false),
+				c.addFuncType([]uint32{c.tAny}, 0, sigT, false),
+				c.addFuncType([]uint32{c.arena.addNode(tkArray, 0, 0, sigT, 0)}, 1, sigT, false),
+			},
+			[]uint8{0, 0, 0},
+		)
+		tid = c.internNominal("AbortSignalCtor", sigStatic, invalidIRID)
+	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
+		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
+		"RegExp", "DataView", "TextEncoder", "TextDecoder", "Promise", "EventTarget", "WebSocket":
+		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
+	case "fetch":
+		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
+		reqT, _ := c.lowerBuiltinTypeRef(c.file, "Request", nil, 0)
+		resT, _ := c.lowerBuiltinTypeRef(c.file, "Response", nil, 0)
+		tid = c.addFuncType([]uint32{c.addUnion(c.tString, urlT, reqT), c.addUnion(c.tObject, c.tUndefined)}, 1, c.internNominal("Promise", invalidIRID, resT), false)
 	case "ArrayBuffer":
 		tid = c.addRecord(
 			[]string{"isView"},
@@ -1345,6 +1417,16 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 			pt, ok = tmpCtx.lowerExpr(p.Initializer(), 0)
 			if !ok {
 				return false
+			}
+			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkLiteral {
+				switch c.arena.masks[pt] {
+				case irMaskString:
+					pt = c.tString
+				case irMaskNumber:
+					pt = c.tNumber
+				case irMaskBoolean:
+					pt = c.tBoolean
+				}
 			}
 		} else {
 			return false

@@ -7,6 +7,14 @@ import (
 )
 
 func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
+	tid, ok := f.lowerExprInner(e, depth)
+	if !ok && f.c.suppressesLine(e) {
+		return f.c.tAny, true
+	}
+	return tid, ok
+}
+
+func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 	if e == nil || depth > 24 {
 		return 0, false
 	}
@@ -279,8 +287,8 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 			return 0, false
 		}
-		// Namespace property access: `ns.foo`
-		if ast.IsIdentifier(pa.Expression) {
+		// Namespace property access: `ns.foo` (only if not shadowed by a local variable/param)
+		if ast.IsIdentifier(pa.Expression) && f.vars[pa.Expression.Text()] == nil {
 			if nsFile := f.c.namespaces[pa.Expression.Text()]; nsFile != nil {
 				f.c.importUsed[pa.Expression.Text()] = true
 				return f.c.resolveExportValueType(nsFile, pa.Name().Text())
@@ -289,6 +297,11 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		recv, ok := f.lowerExpr(pa.Expression, depth+1)
 		if !ok {
 			return 0, false
+		}
+		if key := propAccessKey(e); key != "" {
+			if nt, okN := f.propNarrows[key]; okN {
+				return nt, true
+			}
 		}
 		if pa.QuestionDotToken != nil {
 			stripped := f.c.stripNullish(recv, irMaskNullish)
@@ -436,6 +449,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 	// Assignment operators
 	if op == ast.KindEqualsToken {
 		if ast.IsIdentifier(be.Left) {
+			f.clearPropNarrowsPrefix(be.Left.Text())
 			v := f.vars[be.Left.Text()]
 			if v == nil || !v.mutable {
 				return 0, false
@@ -443,6 +457,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			rhs, ok := f.lowerExprWithHint(be.Right, v.declTID, depth+1)
 			if !ok {
 				return 0, false
+			}
+			if be.Right.Kind == ast.KindObjectLiteralExpression && len(be.Right.Properties()) == 0 {
+				nonNullDecl := f.c.stripNullish(v.declTID, irMaskNullish)
+				if nonNullDecl != f.c.tNever && f.c.arena.isSubtype(rhs, nonNullDecl, 32) {
+					rhs = nonNullDecl
+				}
 			}
 			f.prog.emit(opAssign, v.slot, rhs, 0)
 			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && f.c.arena.kinds[v.declTID] != tkAny {
@@ -1086,8 +1106,16 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			}
 			vt, ok := f.lowerExprWithHint(prop.Initializer(), propHint, depth+1)
 			if !ok {
+				if f.c.suppressesLine(prop) {
+					continue
+				}
 				irTrace(f.c.file, "obj lit prop %q failed", f.c.keyNames[kid])
 				return 0, false
+			}
+			if hintTID != invalidIRID && propHint != invalidIRID && !f.c.arena.isSubtype(vt, propHint, 32) {
+				if f.c.suppressesLine(prop) {
+					continue
+				}
 			}
 			if hintTID == invalidIRID && prop.Name().Kind != ast.KindComputedPropertyName && (prop.Initializer().Kind == ast.KindTrueKeyword || prop.Initializer().Kind == ast.KindFalseKeyword) {
 				vt = f.c.tBoolean
@@ -1327,7 +1355,44 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 	case "TextDecoder":
 		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "TextDecoder", nil, 0)
 		return t, true
-	case "Response", "Request", "Headers", "URL", "URLSearchParams", "AbortController", "Blob", "File", "FormData", "DataView":
+	case "Response":
+		resT, ok := f.c.lowerBuiltinTypeRef(f.c.file, "Response", nil, 0)
+		if !ok {
+			return 0, false
+		}
+		if len(argTIDs) > 2 {
+			return 0, false
+		}
+		if len(argTIDs) >= 1 {
+			blobT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "Blob", nil, 0)
+			fdT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "FormData", nil, 0)
+			uspT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "URLSearchParams", nil, 0)
+			rsT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "ReadableStream", nil, 0)
+			dvT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "DataView", nil, 0)
+			bodyInitT := f.c.addUnion(f.c.tString, blobT, f.c.tArrayBuffer, f.c.tUint8Array, dvT, fdT, uspT, rsT, f.c.tNull, f.c.tUndefined)
+			if !f.c.arena.isSubtype(argTIDs[0], bodyInitT, 32) {
+				return 0, false
+			}
+		}
+		if len(argTIDs) >= 2 {
+			hdrT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "Headers", nil, 0)
+			pairStart := uint32(len(f.c.arena.elems))
+			f.c.arena.elems = append(f.c.arena.elems, f.c.tString, f.c.tString)
+			hdrPairs := f.c.arena.addNode(tkArray, 0, 0, f.c.arena.addNode(tkTuple, 0, 0, pairStart, 2), 0)
+			hdrRec := f.c.addRecordKeys([]uint32{keyIndexString}, []uint32{f.c.tString}, []uint8{0})
+			hdrInitT := f.c.addUnion(hdrT, hdrPairs, hdrRec, f.c.tUndefined)
+			initRec := f.c.addRecord(
+				[]string{"status", "statusText", "headers"},
+				[]uint32{f.c.addUnion(f.c.tNumber, f.c.tUndefined), f.c.addUnion(f.c.tString, f.c.tUndefined), hdrInitT},
+				[]uint8{flagOptional, flagOptional, flagOptional},
+			)
+			initT := f.c.addUnion(initRec, f.c.tUndefined)
+			if !f.c.arena.isSubtype(argTIDs[1], initT, 32) {
+				return 0, false
+			}
+		}
+		return resT, true
+	case "Request", "Headers", "URL", "URLSearchParams", "AbortController", "Blob", "File", "FormData", "DataView":
 		t, ok := f.c.lowerBuiltinTypeRef(f.c.file, name, nil, 0)
 		if !ok {
 			return 0, false
@@ -1822,6 +1887,11 @@ fallbackCall:
 			return f.c.tUndefined, true
 		}
 	}
+	if int(calleeT) < len(f.c.arena.kinds) && (f.c.arena.kinds[calleeT] == tkRecord || f.c.arena.kinds[calleeT] == tkNominal) {
+		if callSig, okC := f.c.lookupProp(calleeT, "__call"); okC {
+			calleeT = callSig
+		}
+	}
 	args := ce.Arguments.Nodes
 	argTIDs := make([]uint32, 0, len(args))
 	for i, a := range args {
@@ -2226,6 +2296,16 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			if !ok {
 				return 0, false
 			}
+			if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkLiteral {
+				switch f.c.arena.masks[pt] {
+				case irMaskString:
+					pt = f.c.tString
+				case irMaskNumber:
+					pt = f.c.tNumber
+				case irMaskBoolean:
+					pt = f.c.tBoolean
+				}
+			}
 		} else if i < len(expectedParams) {
 			pt = expectedParams[i]
 		} else {
@@ -2368,6 +2448,11 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	for name, outerV := range f.vars {
 		if sv := subVars[name]; sv != nil && usedSubSlots[sv.slot] {
 			f.prog.emit(opMarkUsed, outerV.slot, 0, 0)
+		}
+	}
+	if f.pendingConst != "" {
+		if sv := subVars[f.pendingConst]; sv != nil && usedSubSlots[sv.slot] {
+			f.pendingConstUsed = true
 		}
 	}
 	retT := expectedRet

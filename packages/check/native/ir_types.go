@@ -298,7 +298,7 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 					return c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.tAny, false), true
 				}
 			}
-			if name == "toString" || name == "valueOf" {
+			if name == "toString" || name == "valueOf" || name == "constructor" {
 				hasObjProto := false
 				switch k {
 				case tkPrim, tkLiteral:
@@ -313,6 +313,9 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 					if name == "toString" {
 						return c.addFuncType(nil, 0, c.tString, false), true
 					}
+					if name == "constructor" {
+						return c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true
+					}
 					return c.addFuncType(nil, 0, c.tObject, false), true
 				}
 			}
@@ -321,6 +324,12 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 	}
 	if pf&flagOptional != 0 {
 		pt = c.addUnion(pt, c.tUndefined)
+	}
+	if pt == c.tUnknown && (name == "toString" || name == "valueOf") {
+		if name == "toString" {
+			return c.addFuncType(nil, 0, c.tString, false), true
+		}
+		return c.addFuncType(nil, 0, c.tObject, false), true
 	}
 	// Substitute polymorphic `this` return type (`c.tThisParam`) with the receiver type `tid`.
 	if c.tThisParam != 0 && int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkFunction {
@@ -483,6 +492,29 @@ func (c *irModuleChecker) stripNullish(tid uint32, maskToStrip uint64) uint32 {
 	return c.stripPrimMask(tid, maskToStrip)
 }
 
+func (c *irModuleChecker) keepKindMembers(tid uint32, wantKind uint8) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return c.tNever
+	}
+	if c.arena.kinds[tid] == wantKind {
+		return tid
+	}
+	if c.arena.kinds[tid] == tkUnion {
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		var kept []uint32
+		for i := uint32(0); i < cnt; i++ {
+			m := c.arena.elems[st+i]
+			if int(m) < len(c.arena.kinds) && c.arena.kinds[m] == wantKind {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 {
+			return c.addUnion(kept...)
+		}
+	}
+	return c.tNever
+}
+
 func (c *irModuleChecker) keepArrayMembers(tid uint32) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return tid
@@ -570,13 +602,15 @@ func (c *irModuleChecker) initStdlibTypes() {
 	// Self-referential Uint8Array
 	u8Base := c.addRecordKeys(
 		[]uint32{c.internKey("length"), c.internKey("byteLength"), c.internKey("byteOffset"), c.internKey("buffer"), c.internKey("set"), c.internKey("subarray"), c.internKey("slice"), c.internKey("fill"), c.internKey("at"), keyIndexNumber},
-		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.tNumber}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.tNumber},
+		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.tNumber},
 		[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0},
 	)
 	c.tUint8Array = c.internNominal("Uint8Array", u8Base, invalidIRID)
-	// Patch subarray/slice return types to tUint8Array
+	// Patch set/subarray/slice types to use tUint8Array
+	u8SetArg := c.addUnion(c.tUint8Array, c.arena.addNode(tkArray, flagReadonly, 0, c.tNumber, 0))
 	u8SliceFn := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
 	st := c.arena.dataA[u8Base]
+	c.arena.propTypes[st+4] = c.addFuncType([]uint32{u8SetArg, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false)
 	c.arena.propTypes[st+5] = u8SliceFn
 	c.arena.propTypes[st+6] = u8SliceFn
 
@@ -1101,9 +1135,21 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		// Symbolic generic index access `T[K]` when K is a type param, or `T[keyof T]` when T is a type param
 		// (never for concrete invalid keys like T['absent']!)
 		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkTypeParam {
+			idxCon := c.arena.dataB[idxT]
+			if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkRecord &&
+				idxCon != invalidIRID && int(idxCon) < len(c.arena.kinds) &&
+				(c.arena.kinds[idxCon] == tkUnion || c.arena.kinds[idxCon] == tkLiteral) {
+				el2, pf2, ok2 := c.checkIndexDist(baseObj, idxCon, 0)
+				if !ok2 {
+					return 0, false
+				}
+				if pf2&flagOptional != 0 {
+					el2 = c.addUnion(el2, c.tUndefined)
+				}
+				return el2, true
+			}
 			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam &&
 				strings.HasPrefix(c.keyNames[c.arena.dataA[idxT]], "mp:") {
-				idxCon := c.arena.dataB[idxT]
 				if !c.hasKeyOf(idxCon, objT) {
 					objCon := c.arena.dataB[objT]
 					if objCon == invalidIRID || int(objCon) >= len(c.arena.kinds) ||
@@ -1972,14 +2018,14 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 			rec := c.addRecord(
 				[]string{"type", "extractable", "algorithm", "usages"},
 				[]uint32{
-					c.addUnion(c.addStringLiteral("public"), c.addStringLiteral("private"), c.addStringLiteral("secret")),
+					c.tString,
 					c.tBoolean,
 					c.addRecord([]string{"name"}, []uint32{c.tString}, []uint8{0}),
 					c.arena.addNode(tkArray, 0, 0, c.tString, 0),
 				},
 				[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly},
 			)
-			return c.internNominal("CryptoKey", rec, invalidIRID), true
+			return rec, true
 		}
 	case "SubtleCrypto":
 		if len(typeArgs) == 0 {
@@ -2359,20 +2405,17 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if len(params) != 1 || params[0].Type() == nil || isig.Type == nil {
 				return 0, false
 			}
-			var idxKey uint32
-			switch params[0].Type().Kind {
-			case ast.KindStringKeyword:
-				idxKey = keyIndexString
-			case ast.KindNumberKeyword:
-				idxKey = keyIndexNumber
-			case ast.KindSymbolKeyword:
-				// valid symbol index signature
-			case ast.KindTemplateLiteralType:
-				if _, ok := c.lowerTypeNode(f, params[0].Type(), depth+1); !ok {
-					return 0, false
-				}
-			default:
+			keyT, okK := c.lowerTypeNode(f, params[0].Type(), depth+1)
+			if !okK || !c.arena.isSubtype(keyT, c.addUnion(c.tString, c.tNumber, c.tSymbol), 32) {
 				return 0, false
+			}
+			var idxKey uint32
+			if params[0].Type().Kind == ast.KindStringKeyword {
+				idxKey = keyIndexString
+			} else if params[0].Type().Kind == ast.KindNumberKeyword {
+				idxKey = keyIndexNumber
+			} else if c.arena.isSubtype(c.tString, keyT, 32) {
+				idxKey = keyIndexString
 			}
 			vt, ok := c.lowerTypeNode(f, isig.Type, depth+1)
 			if !ok {
@@ -2762,6 +2805,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 	if decl == nil {
 		irTrace(f, "resolveDeclaredType: %s not found", name)
 		return 0, false
+	}
+	if callerFile == c.file && c.imported[name] != nil {
+		c.importUsed[name] = true
 	}
 	if len(typeArgs) == 0 {
 		if cached, ok := c.typeCache[decl]; ok {
@@ -3307,20 +3353,17 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if len(params) != 1 || params[0].Type() == nil || isig.Type == nil {
 					return false
 				}
-				var idxKey uint32
-				switch params[0].Type().Kind {
-				case ast.KindStringKeyword:
-					idxKey = keyIndexString
-				case ast.KindNumberKeyword:
-					idxKey = keyIndexNumber
-				case ast.KindSymbolKeyword:
-					// valid symbol index signature
-				case ast.KindTemplateLiteralType:
-					if _, ok := c.lowerTypeNode(file, params[0].Type(), depth+1); !ok {
-						return false
-					}
-				default:
+				keyT, okK := c.lowerTypeNode(file, params[0].Type(), depth+1)
+				if !okK || !c.arena.isSubtype(keyT, c.addUnion(c.tString, c.tNumber, c.tSymbol), 32) {
 					return false
+				}
+				var idxKey uint32
+				if params[0].Type().Kind == ast.KindStringKeyword {
+					idxKey = keyIndexString
+				} else if params[0].Type().Kind == ast.KindNumberKeyword {
+					idxKey = keyIndexNumber
+				} else if c.arena.isSubtype(c.tString, keyT, 32) {
+					idxKey = keyIndexString
 				}
 				vt, ok := c.lowerTypeNode(file, isig.Type, depth+1)
 				if !ok {
@@ -3444,6 +3487,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		if bDecl == nil && bFile.Locals[bName] != nil && len(bFile.Locals[bName].Declarations) == 1 {
 			d := bFile.Locals[bName].Declarations[0]
 			if ast.IsImportSpecifier(d) {
+				if bFile == c.file {
+					c.importUsed[bName] = true
+				}
 				impDecl := d.Parent.Parent.Parent
 				if ast.IsImportDeclaration(impDecl) {
 					target := resolvedLocalTarget(c.program, bFile, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)

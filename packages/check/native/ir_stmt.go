@@ -22,9 +22,11 @@ type irFuncCtx struct {
 	thisTID      uint32
 	superCtor    uint32
 	inCtor       bool
-	pendingConst string
+	pendingConst     string
+	pendingConstUsed bool
 	scopeDepth   int
 	tailStmts    []*ast.Node
+	propNarrows  map[string]uint32
 }
 
 func stmtsAssignIdent(stmts []*ast.Node, name string) bool {
@@ -84,20 +86,88 @@ type irFlowState struct {
 	uninit  bool
 }
 
+func propAccessKey(e *ast.Node) string {
+	for e != nil && e.Kind == ast.KindParenthesizedExpression {
+		e = e.Expression()
+	}
+	if e == nil || !ast.IsPropertyAccessExpression(e) {
+		return ""
+	}
+	pa := e.AsPropertyAccessExpression()
+	if pa.QuestionDotToken != nil || (!ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier) {
+		return ""
+	}
+	base := pa.Expression
+	for base != nil && base.Kind == ast.KindParenthesizedExpression {
+		base = base.Expression()
+	}
+	if base == nil {
+		return ""
+	}
+	if ast.IsIdentifier(base) {
+		return base.Text() + "." + pa.Name().Text()
+	}
+	if base.Kind == ast.KindThisKeyword {
+		return "this." + pa.Name().Text()
+	}
+	if pk := propAccessKey(base); pk != "" {
+		return pk + "." + pa.Name().Text()
+	}
+	return ""
+}
+
+func (f *irFuncCtx) setPropNarrow(key string, tid uint32) {
+	if key == "" {
+		return
+	}
+	if f.propNarrows == nil {
+		f.propNarrows = map[string]uint32{}
+	}
+	f.propNarrows[key] = tid
+}
+
+func (f *irFuncCtx) clearPropNarrowsPrefix(prefix string) {
+	if len(f.propNarrows) == 0 {
+		return
+	}
+	dotPrefix := prefix + "."
+	for k := range f.propNarrows {
+		if k == prefix || len(k) > len(dotPrefix) && k[:len(dotPrefix)] == dotPrefix {
+			delete(f.propNarrows, k)
+		}
+	}
+}
+
 func (f *irFuncCtx) cloneFlow() map[string]irFlowState {
-	snap := make(map[string]irFlowState, len(f.vars))
+	snap := make(map[string]irFlowState, len(f.vars)+len(f.propNarrows))
 	for k, v := range f.vars {
 		snap[k] = irFlowState{flowTID: v.flowTID, uninit: v.uninit}
+	}
+	for k, t := range f.propNarrows {
+		snap["\x00"+k] = irFlowState{flowTID: t}
 	}
 	return snap
 }
 
 func (f *irFuncCtx) restoreFlow(snap map[string]irFlowState) {
 	for k, st := range snap {
+		if len(k) > 0 && k[0] == '\x00' {
+			continue
+		}
 		if v := f.vars[k]; v != nil {
-			v.flowTID = st.flowTID
+			if v.flowTID != st.flowTID {
+				v.flowTID = st.flowTID
+				f.prog.emit(opNarrow, v.slot, st.flowTID, 0)
+			}
 			v.uninit = st.uninit
-			f.prog.emit(opNarrow, v.slot, st.flowTID, 0)
+		}
+	}
+	if f.propNarrows != nil {
+		clear(f.propNarrows)
+	}
+	for k, st := range snap {
+		if len(k) > 1 && k[0] == '\x00' {
+			f.setPropNarrow(k[1:], st.flowTID)
 		}
 	}
 }
@@ -287,6 +357,14 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 }
 
 func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
+	ok, term := f.lowerStmtInner(s, depth)
+	if !ok && f.c.suppressesLine(s) {
+		return true, false
+	}
+	return ok, term
+}
+
+func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 	switch s.Kind {
 	case ast.KindEmptyStatement:
 		return true, false
@@ -452,7 +530,7 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 	case ast.KindIfStatement:
 		ifStmt := s.AsIfStatement()
 		if _, ok := f.lowerExpr(ifStmt.Expression, 0); !ok {
-			irTrace(f.c.file, "if cond failed")
+			irTrace(f.c.file, "if cond failed: %q", f.c.file.Text()[ifStmt.Expression.Pos():ifStmt.Expression.End()])
 			return false, false
 		}
 		before := f.cloneFlow()
@@ -513,7 +591,9 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 		if thenStop {
 			f.applyNegatedNarrow(ifStmt.Expression)
 		} else {
-			f.joinFlow(afterThen, before)
+			f.applyNegatedNarrow(ifStmt.Expression)
+			afterImplicitElse := f.cloneFlow()
+			f.joinFlow(afterThen, afterImplicitElse)
 		}
 		return true, false
 	case ast.KindWhileStatement:
@@ -891,10 +971,13 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 				return false
 			}
 		}
+		usedSelf := false
 		if d.Initializer() != nil {
 			prevPending := f.pendingConst
+			prevUsed := f.pendingConstUsed
 			if !isLet && d.Type() == nil {
 				f.pendingConst = name
+				f.pendingConstUsed = false
 			}
 			var ok bool
 			if d.Type() != nil {
@@ -902,7 +985,9 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			} else {
 				initTID, ok = f.lowerExpr(d.Initializer(), 0)
 			}
+			usedSelf = f.pendingConstUsed
 			f.pendingConst = prevPending
+			f.pendingConstUsed = prevUsed
 			if !ok {
 				return false
 			}
@@ -938,6 +1023,9 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 		if !f.declareVar(name, declTID, initTID, isLet) {
 			return false
 		}
+		if usedSelf {
+			f.prog.emit(opMarkUsed, f.vars[name].slot, 0, 0)
+		}
 		if d.Type() != nil && int(declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[declTID] != tkUnion {
 			f.vars[name].flowTID = declTID
 		}
@@ -960,8 +1048,56 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 		f.applyNegatedNarrow(cond.AsPrefixUnaryExpression().Operand)
 		return
 	}
+	if ast.IsElementAccessExpression(cond) && cond.AsElementAccessExpression().QuestionDotToken != nil {
+		f.applyPositiveNarrow(cond.AsElementAccessExpression().Expression)
+		return
+	}
+	if ast.IsPropertyAccessExpression(cond) && cond.AsPropertyAccessExpression().QuestionDotToken != nil {
+		f.applyPositiveNarrow(cond.AsPropertyAccessExpression().Expression)
+		return
+	}
 	if ast.IsBinaryExpression(cond) {
 		be := cond.AsBinaryExpression()
+		if (be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken) &&
+			be.Left.Kind == ast.KindTypeOfExpression && ast.IsStringLiteral(be.Right) {
+			if key := propAccessKey(be.Left.AsTypeOfExpression().Expression); key != "" {
+				if curT, ok := f.peekPropType(be.Left.AsTypeOfExpression().Expression); ok {
+					switch be.Right.Text() {
+					case "string":
+						f.setPropNarrow(key, f.c.tString)
+					case "number":
+						f.setPropNarrow(key, f.c.tNumber)
+					case "boolean":
+						f.setPropNarrow(key, f.c.tBoolean)
+					case "function":
+						if fnT := f.c.keepKindMembers(curT, tkFunction); fnT != f.c.tNever {
+							f.setPropNarrow(key, fnT)
+						} else {
+							f.setPropNarrow(key, f.c.addFuncType([]uint32{f.c.tAny}, 0, f.c.tAny, true))
+						}
+					case "object":
+						f.setPropNarrow(key, f.c.stripNullish(curT, irMaskNullish))
+					}
+					return
+				}
+			}
+		}
+		if (be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken || be.OperatorToken.Kind == ast.KindExclamationEqualsToken) {
+			if key := propAccessKey(be.Left); key != "" && (be.Right.Kind == ast.KindNullKeyword || (ast.IsIdentifier(be.Right) && be.Right.Text() == "undefined")) {
+				if curT, ok := f.peekPropType(be.Left); ok {
+					mask := irMaskNullish
+					if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
+						if be.Right.Kind == ast.KindNullKeyword {
+							mask = irMaskNull
+						} else {
+							mask = irMaskUndefined
+						}
+					}
+					f.setPropNarrow(key, f.c.stripNullish(curT, mask))
+					return
+				}
+			}
+		}
 		if be.OperatorToken.Kind == ast.KindAmpersandAmpersandToken {
 			f.applyPositiveNarrow(be.Left)
 			f.applyPositiveNarrow(be.Right)
@@ -1065,6 +1201,51 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			f.narrowTupleElemNonNullish(ea.Expression.Text(), ea.ArgumentExpression.Text())
 		}
 	}
+	if key := propAccessKey(cond); key != "" {
+		if curT, ok := f.peekPropType(cond); ok {
+			if narrowed := f.c.stripNullish(curT, irMaskNullish); narrowed != curT && narrowed != f.c.tNever {
+				f.setPropNarrow(key, narrowed)
+			}
+		}
+	}
+}
+
+func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
+	for e != nil && e.Kind == ast.KindParenthesizedExpression {
+		e = e.Expression()
+	}
+	if e == nil {
+		return 0, false
+	}
+	if ast.IsIdentifier(e) {
+		if v := f.vars[e.Text()]; v != nil {
+			return v.flowTID, true
+		}
+		if t, ok := f.c.moduleVals[e.Text()]; ok {
+			return t, true
+		}
+		return 0, false
+	}
+	if e.Kind == ast.KindThisKeyword && f.thisTID != 0 && f.thisTID != invalidIRID {
+		return f.thisTID, true
+	}
+	if ast.IsPropertyAccessExpression(e) {
+		pa := e.AsPropertyAccessExpression()
+		if pa.QuestionDotToken != nil || (!ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier) {
+			return 0, false
+		}
+		if key := propAccessKey(e); key != "" {
+			if nt, ok := f.propNarrows[key]; ok {
+				return nt, true
+			}
+		}
+		recv, ok := f.peekPropType(pa.Expression)
+		if !ok {
+			return 0, false
+		}
+		return f.c.lookupProp(recv, pa.Name().Text())
+	}
+	return 0, false
 }
 
 func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
@@ -1174,6 +1355,8 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, false)
 			f.narrowTypeofCmp(be.Right, be.Left, false)
+			f.narrowLiteralCmp(be.Left, be.Right)
+			f.narrowLiteralCmp(be.Right, be.Left)
 			f.narrowDiscriminatedProp(be.Left, be.Right, false)
 			f.narrowDiscriminatedProp(be.Right, be.Left, false)
 		}
@@ -1236,6 +1419,14 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		litTID = f.c.addBoolLiteral(true)
 	case ast.KindFalseKeyword:
 		litTID = f.c.addBoolLiteral(false)
+	case ast.KindNullKeyword:
+		litTID = f.c.tNull
+	case ast.KindIdentifier:
+		if lit.Text() == "undefined" {
+			litTID = f.c.tUndefined
+		} else {
+			return
+		}
 	default:
 		return
 	}
@@ -1289,6 +1480,14 @@ func (f *irFuncCtx) narrowLiteralCmp(ident, lit *ast.Node) {
 		litTID = f.c.addBoolLiteral(true)
 	case ast.KindFalseKeyword:
 		litTID = f.c.addBoolLiteral(false)
+	case ast.KindNullKeyword:
+		litTID = f.c.tNull
+	case ast.KindIdentifier:
+		if lit.Text() == "undefined" {
+			litTID = f.c.tUndefined
+		} else {
+			return
+		}
 	default:
 		return
 	}
@@ -1440,6 +1639,10 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 					f.prog.emit(opNarrow, v.slot, narrowed, 0)
 				}
 			}
+		} else if !negated && (v.flowTID == f.c.tUnknown || v.flowTID == f.c.tAny || (int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkRecord && f.c.arena.dataB[v.flowTID] == 0)) {
+			narrowed := f.c.addFuncType([]uint32{f.c.tAny}, 0, f.c.tAny, true)
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
 		}
 		return
 	case "object":
@@ -1448,6 +1651,11 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 				narrowed := f.c.addUnion(f.c.tObject, f.c.tNull)
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				return
+			}
+			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkRecord && f.c.arena.dataB[v.flowTID] == 0 {
+				v.flowTID = f.c.tObject
+				f.prog.emit(opNarrow, v.slot, f.c.tObject, 0)
 				return
 			}
 			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
@@ -1483,7 +1691,7 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		}
 		return
 	}
-	if f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
+	if v.flowTID != f.c.tAny && f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
 		return
 	}
 	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
@@ -1572,10 +1780,14 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID = f.c.makeSetType(f.c.tAny)
 	case "Map":
 		targetTID = f.c.makeMapType(f.c.tAny, f.c.tAny)
+	case "Promise":
+		targetTID = f.c.internNominal("Promise", invalidIRID, f.c.tAny)
+	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData", "ReadableStream":
+		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0)
 	default:
 		return
 	}
-	if f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
+	if v.flowTID != f.c.tAny && f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
 		return
 	}
 	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
