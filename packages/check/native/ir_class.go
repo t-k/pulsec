@@ -8,6 +8,7 @@ import (
 
 type irClassInfo struct {
 	name          string
+	clsNode       *ast.Node
 	nomTID        uint32
 	instRec       uint32
 	privRec       uint32
@@ -16,6 +17,7 @@ type irClassInfo struct {
 	baseNom       uint32
 	hasBase       bool
 	staticMembers map[string]bool
+	typeParamEnv  map[string]uint32
 }
 
 func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
@@ -373,6 +375,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 
 	c.classInfos[name] = &irClassInfo{
 		name:          name,
+		clsNode:       cls,
 		nomTID:        nomTID,
 		instRec:       instRec,
 		privRec:       privRec,
@@ -381,6 +384,7 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		baseNom:       baseNom,
 		hasBase:       hasBase,
 		staticMembers: staticMembers,
+		typeParamEnv:  c.typeParamEnv,
 	}
 	c.moduleVals[name] = ctorTID
 	return true
@@ -394,9 +398,9 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 	if info == nil {
 		return false
 	}
-	prevEnv, ok := c.bindDeclTypeParams(c.file, cls.TypeParameters())
-	if !ok {
-		return false
+	prevEnv := c.typeParamEnv
+	if info.typeParamEnv != nil {
+		c.typeParamEnv = info.typeParamEnv
 	}
 	defer func() { c.typeParamEnv = prevEnv }()
 	prevThis := c.currentThisTID
@@ -507,7 +511,8 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 				nextSlot++
 				vars[p.Name().Text()] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: true}
 				pFlags := uint32(vfMutable)
-				if c.program.Options().NoUnusedParameters.IsTrue() && !strings.HasPrefix(p.Name().Text(), "_") {
+				isParamProp := m.Kind == ast.KindConstructor && (hasModifier(p, ast.KindPrivateKeyword) || hasModifier(p, ast.KindPublicKeyword) || hasModifier(p, ast.KindProtectedKeyword) || hasModifier(p, ast.KindReadonlyKeyword))
+				if !isParamProp && c.program.Options().NoUnusedParameters.IsTrue() && !strings.HasPrefix(p.Name().Text(), "_") {
 					pFlags |= uint32(vfRequireUsed)
 				}
 				prog.emit(opDecl, slot, pt, (pt<<8)|pFlags)
@@ -532,14 +537,16 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 			}
 			if !prog.run(&c.arena, nextSlot, 32) {
 				if irTraceEnabled {
-					for oi, k := range prog.opKinds {
-						if k == opCheckSubtype && !c.arena.isSubtype(prog.opA[oi], prog.opB[oi], 32) {
-							irTrace(c.file, "class %s op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
-								info.name, oi, prog.opA[oi], c.arena.kinds[prog.opA[oi]], prog.opB[oi], c.arena.kinds[prog.opB[oi]])
-						}
+					mName := "<ctor>"
+					if m.Name() != nil {
+						mName = m.Name().Text()
 					}
+					for oi, k := range prog.opKinds {
+						irTrace(c.file, "class %s.%s op[%d] k=%d a=%d b=%d c=%d",
+							info.name, mName, oi, k, prog.opA[oi], prog.opB[oi], prog.opC[oi])
+					}
+					irTrace(c.file, "class %s.%s prog.run failed (nOps=%d nSlots=%d)", info.name, mName, len(prog.opKinds), nextSlot)
 				}
-				irTrace(c.file, "class %s method prog.run failed", info.name)
 				return false
 			}
 			if m.Kind == ast.KindConstructor && len(uninitProps) > 0 {

@@ -598,6 +598,25 @@ PulsecTypeOps_is_subtype(
         return all_ok;
       }
     }
+    else if
+    (
+      ka == 3U && ma == 256ULL && kb == 9U && db2 == 1U &&
+        PulsecTypeOps_range_fits(db1,
+          1U,
+          n_props)
+    )
+    {
+      size_t didx = (size_t)db1;
+      uint32_t dkey = prop_keys[didx];
+      uint32_t dtype = prop_types[didx];
+      if (dkey == 0xfffffff0U && PulsecTypeOps_valid_type_id(dtype, n_types))
+      {
+        uint8_t dk = kinds[(size_t)dtype];
+        return dk == 2U || dk == 1U;
+      }
+      else
+        return false;
+    }
     else if (ka == 10U && kb == 10U)
     {
       if (da2 == 0xffffffffU || db2 == 0xffffffffU)
@@ -1381,8 +1400,10 @@ PulsecTypeOps_check_leaf_binary(uint8_t op, uint8_t ka, uint8_t kb, uint64_t ma,
     uint64_t lma = PulsecTypeOps_leaf_mask(ka, ma);
     uint64_t lmb = PulsecTypeOps_leaf_mask(kb, mb);
     return
-      PulsecTypeOps_both_prim_sub(lma, lmb, 16ULL) || PulsecTypeOps_both_prim_sub(lma, lmb, 32ULL)
-      || PulsecTypeOps_both_prim_sub(lma, lmb, 128ULL)
+      PulsecTypeOps_both_prim_sub(lma, lmb, PulsecTypeOps_join(16ULL, 128ULL)) ||
+        PulsecTypeOps_both_prim_sub(lma,
+          lmb,
+          32ULL)
       || PulsecTypeOps_both_prim_sub(lma, lmb, 8ULL);
   }
   else if (op == 4U)

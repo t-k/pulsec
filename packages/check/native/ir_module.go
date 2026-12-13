@@ -52,6 +52,16 @@ type irVar struct {
 	destructuredUnion *irDestructuredUnion
 }
 
+type tpCacheKey struct {
+	sym, constraint uint32
+}
+
+type genericCacheKey struct {
+	decl               *ast.Node
+	n                  int
+	a0, a1, a2, a3, a4 uint32
+}
+
 type irModuleChecker struct {
 	program   *compiler.Program
 	file      *ast.SourceFile
@@ -61,10 +71,16 @@ type irModuleChecker struct {
 	arena        typeArena
 	keys         map[string]uint32
 	keyNames     map[uint32]string
-	nominals     map[string]uint32
+	nominals       map[string]uint32
+	litStrCache    map[uint32]uint32
+	litNumCache    map[uint32]uint32
+	litBoolCache   [2]uint32
+	tpCache        map[tpCacheKey]uint32
 	typeCache      map[*ast.Node]uint32
+	genericCache   map[genericCacheKey]uint32
 	resolving      map[*ast.Node]uint32
-	directAlias    map[*ast.Node]bool
+	directAlias    map[*ast.Node]int
+	guardedDepth   int
 	valCache       map[*ast.Node]uint32
 	typeParamEnv map[string]uint32
 	namespaces   map[string]*ast.SourceFile
@@ -99,6 +115,8 @@ type irModuleChecker struct {
 	tRegExp      uint32
 	tError       uint32
 	tThisParam   uint32
+	predTargets  map[uint32]uint32
+	keyofCache   map[uint32]uint32
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, g *globalValues) *irModuleChecker {
@@ -110,9 +128,15 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		keys:         map[string]uint32{},
 		keyNames:     map[uint32]string{},
 		nominals:     map[string]uint32{},
+		litStrCache:  map[uint32]uint32{},
+		litNumCache:  map[uint32]uint32{},
+		tpCache:      map[tpCacheKey]uint32{},
 		typeCache:    map[*ast.Node]uint32{},
+		genericCache: map[genericCacheKey]uint32{},
+		predTargets:  map[uint32]uint32{},
+		keyofCache:   map[uint32]uint32{},
 		resolving:    map[*ast.Node]uint32{},
-		directAlias:  map[*ast.Node]bool{},
+		directAlias:  map[*ast.Node]int{},
 		valCache:     map[*ast.Node]uint32{},
 		typeParamEnv: map[string]uint32{},
 		namespaces:   map[string]*ast.SourceFile{},
@@ -128,7 +152,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
 	c.tAny = c.arena.addNode(tkAny, 0, 0, 0, 0)
 	c.tUnknown = c.arena.addNode(tkUnknown, 0, 0, 0, 0)
-	c.tVoid = c.arena.addNode(tkPrim, 0, irMaskVoid, 0, 0)
+	c.tVoid = c.arena.addNode(tkPrim, 0, irMaskVoid|irMaskUndefined, 0, 0)
 	c.tUndefined = c.arena.addNode(tkPrim, 0, irMaskUndefined, 0, 0)
 	c.tNull = c.arena.addNode(tkPrim, 0, irMaskNull, 0, 0)
 	c.tBoolean = c.arena.addNode(tkPrim, 0, irMaskBoolean, 0, 0)
@@ -139,6 +163,53 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 	c.tObject = c.arena.addNode(tkPrim, 0, irMaskObject, 0, 0)
 	c.initStdlibTypes()
 	return c
+}
+
+func hasUnusedTypeParam(decl *ast.Node) bool {
+	tps := decl.TypeParameters()
+	if len(tps) == 0 {
+		return false
+	}
+	tpNames := make(map[string]bool, len(tps))
+	for _, tp := range tps {
+		if tp.Name() != nil {
+			name := tp.Name().Text()
+			if len(name) > 0 && name[0] != '_' {
+				tpNames[name] = false
+			}
+		}
+	}
+	if len(tpNames) == 0 {
+		return false
+	}
+	var walk func(n *ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == ast.KindTypeReference {
+			tn := n.AsTypeReferenceNode().TypeName
+			for tn != nil && tn.Kind == ast.KindQualifiedName {
+				tn = tn.AsQualifiedName().Left
+			}
+			if ast.IsIdentifier(tn) {
+				if _, ok := tpNames[tn.Text()]; ok {
+					tpNames[tn.Text()] = true
+				}
+			}
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(decl)
+	for _, used := range tpNames {
+		if !used {
+			return true
+		}
+	}
+	return false
 }
 
 func hasModifier(n *ast.Node, kind ast.Kind) bool {
@@ -229,6 +300,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				checkedVars[stmt] = true
 			}
 		case ast.KindTypeAliasDeclaration:
+			if reqUse != 0 && hasUnusedTypeParam(stmt) {
+				return false
+			}
 			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
 			if !ok {
 				irTrace(f, "generic top-level type alias %s params failed", stmt.Name().Text())
@@ -237,7 +311,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
 			c.resolving[stmt] = placeholder
 			if stmt.Type() != nil && (stmt.Type().Kind == ast.KindTypeReference || stmt.Type().Kind == ast.KindUnionType || stmt.Type().Kind == ast.KindIntersectionType || stmt.Type().Kind == ast.KindParenthesizedType) {
-				c.directAlias[stmt] = true
+				c.directAlias[stmt] = c.guardedDepth
 			}
 			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
 			delete(c.resolving, stmt)
@@ -249,6 +323,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			c.arena.dataB[placeholder] = tid
 		case ast.KindInterfaceDeclaration:
+			if reqUse != 0 && hasUnusedTypeParam(stmt) {
+				return false
+			}
 			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
 			if !ok {
 				irTrace(f, "generic top-level interface %s params failed", stmt.Name().Text())
@@ -288,6 +365,31 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	}
 	for name, sigs := range overloads {
 		c.moduleVals[name] = c.addIntersection(sigs...)
+	}
+
+	// Pass 1b: now that all top-level types, classes, and function signatures are registered,
+	// pre-register explicitly typed top-level consts/lets and try checking remaining top-level vars
+	// so functions can reference consts declared later in the module.
+	for _, stmt := range f.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement || checkedVars[stmt] {
+			continue
+		}
+		for _, d := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if ast.IsIdentifier(d.Name()) && d.Type() != nil {
+				if _, exists := c.moduleVals[d.Name().Text()]; !exists {
+					if dt, ok := c.lowerTypeNode(c.file, d.Type(), 0); ok {
+						c.moduleVals[d.Name().Text()] = dt
+					}
+				}
+			}
+		}
+	}
+	for _, stmt := range f.Statements.Nodes {
+		if stmt.Kind == ast.KindVariableStatement && !checkedVars[stmt] {
+			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+				checkedVars[stmt] = true
+			}
+		}
 	}
 
 	// Pass 2: check every top-level statement in the module.
@@ -333,7 +435,11 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			checkedDecls++
 		case ast.KindVariableStatement:
 			if !checkedVars[stmt] && !c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
-				irTrace(f, "checkTopLevelVarStmt failed")
+				vName := ""
+				if ds := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes; len(ds) > 0 && ast.IsIdentifier(ds[0].Name()) {
+					vName = ds[0].Name().Text()
+				}
+				irTrace(f, "checkTopLevelVarStmt failed: %s", vName)
 				return false
 			}
 			checkedDecls++
@@ -480,6 +586,12 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 			}
 		}
 		if d.Initializer() != nil {
+			// Pre-register recursive top-level arrow/function consts with explicit signature (e.g. `const matchPattern = (...): boolean => ...`)
+			if !isLet && d.Type() == nil && (d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) && d.Initializer().Type() != nil {
+				if sigT, okS := c.lowerSignatureType(c.file, d.Initializer(), d.Initializer().Type(), 0); okS {
+					c.moduleVals[name] = sigT
+				}
+			}
 			var ok bool
 			if d.Type() != nil {
 				initTID, ok = modCtx.lowerExprWithHint(d.Initializer(), declTID, 0)
@@ -508,7 +620,11 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 			// Module-local vars may be referenced by functions below; don't mark unused prematurely here.
 			_ = reqUse
 		}
-		modCtx.vars[name] = &irVar{slot: slot, declTID: declTID, flowTID: initTID, mutable: isLet}
+		flowTID := initTID
+		if d.Type() != nil && int(declTID) < len(c.arena.kinds) && c.arena.kinds[declTID] != tkUnion {
+			flowTID = declTID
+		}
+		modCtx.vars[name] = &irVar{slot: slot, declTID: declTID, flowTID: flowTID, mutable: isLet}
 		modCtx.prog.emit(opDecl, slot, declTID, (initTID<<8)|vf)
 		c.moduleVals[name] = declTID
 		if isLet {
@@ -608,6 +724,11 @@ func (c *irModuleChecker) resolveExportValueType(target *ast.SourceFile, name st
 			return c.addIntersection(sigs...), true
 		}
 	}
+	for _, d := range sym.Declarations {
+		if d.Kind != ast.KindTypeAliasDeclaration && d.Kind != ast.KindInterfaceDeclaration {
+			return c.resolveDeclValueType(target, d)
+		}
+	}
 	return c.resolveDeclValueType(target, sym.Declarations[0])
 }
 
@@ -683,6 +804,17 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 			if init.Kind == ast.KindCallExpression {
 				ce := init.AsCallExpression()
+				if ast.IsIdentifier(ce.Expression) && ce.Expression.Text() == "Symbol" {
+					c.valCache[decl] = c.tSymbol
+					return c.tSymbol, true
+				}
+				if ast.IsPropertyAccessExpression(ce.Expression) {
+					pa := ce.Expression.AsPropertyAccessExpression()
+					if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "Symbol" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "for" {
+						c.valCache[decl] = c.tSymbol
+						return c.tSymbol, true
+					}
+				}
 				if ast.IsIdentifier(ce.Expression) {
 					calleeName := ce.Expression.Text()
 					var calleeDecl *ast.Node
@@ -785,6 +917,16 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		c.valCache[decl] = ctorTID
 		return ctorTID, true
+	case ast.KindTypeAliasDeclaration:
+		if decl.Name() != nil && f.Symbol != nil {
+			if sym := f.Symbol.Exports[decl.Name().Text()]; sym != nil {
+				for _, d := range sym.Declarations {
+					if d.Kind != ast.KindTypeAliasDeclaration && d.Kind != ast.KindInterfaceDeclaration {
+						return c.resolveDeclValueType(f, d)
+					}
+				}
+			}
+		}
 	}
 	return 0, false
 }
@@ -811,7 +953,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
 		tid = c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "prototype"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "create", "hasOwn", "getPrototypeOf", "defineProperty", "is", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
@@ -823,9 +965,21 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol)}, 2, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol), c.tObject}, 3, c.tAny, false),
+				c.addFuncType([]uint32{c.tUnknown, c.tUnknown}, 2, c.tBoolean, false),
 				objProto,
 			},
-			make([]uint8, 11),
+			make([]uint8, 12),
+		)
+	case "Reflect":
+		tid = c.addRecord(
+			[]string{"ownKeys", "get", "set", "has"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tSymbol), 0), false),
+				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol)}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol), c.tUnknown}, 3, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tNumber, c.tSymbol)}, 2, c.tBoolean, false),
+			},
+			make([]uint8, 4),
 		)
 	case "Math":
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
@@ -854,17 +1008,21 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "globalThis":
 		tid = c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tAny}, []uint8{0})
 	case "Number":
-		tid = c.addRecord(
-			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER"},
+		numFn := c.addFuncType([]uint32{c.tUnknown}, 0, c.tNumber, false)
+		numObj := c.addRecord(
+			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "NaN"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
-				c.tNumber, c.tNumber,
+				c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber,
 			},
-			make([]uint8, 6),
+			make([]uint8, 9),
 		)
+		tid = c.addIntersection(numFn, numObj)
+	case "BigInt":
+		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tNumber, c.tBigInt, c.tBoolean)}, 1, c.tBigInt, false)
 	case "String":
 		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tString, false)
 	case "Boolean":
@@ -899,6 +1057,14 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0, flagReadonly},
 		)
 		tid = c.internNominal("Uint8ArrayCtor", u8Static, invalidIRID)
+	case "Set":
+		tid = c.internNominal("SetCtor", c.tObject, invalidIRID)
+	case "Map":
+		tid = c.internNominal("MapCtor", c.tObject, invalidIRID)
+	case "WeakSet":
+		tid = c.internNominal("WeakSetCtor", c.tObject, invalidIRID)
+	case "WeakMap":
+		tid = c.internNominal("WeakMapCtor", c.tObject, invalidIRID)
 	case "ArrayBuffer":
 		tid = c.addRecord(
 			[]string{"isView"},
@@ -1025,6 +1191,38 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 						a, b := prog.opA[i], prog.opB[i]
 						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
 							i, a, c.arena.kinds[a], b, c.arena.kinds[b])
+						if c.arena.kinds[a] == tkIntersection && c.arena.kinds[b] == tkIntersection {
+							bst, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+							for bi := uint32(0); bi < bcnt; bi++ {
+								bm := c.arena.elems[bst+bi]
+								if !c.arena.isSubtype(a, bm, 32) {
+									irTrace(c.file, "  inter rhs[%d] %d (k=%d) failed", bi, bm, c.arena.kinds[bm])
+									if c.arena.kinds[bm] == tkRecord {
+										rst, rcnt := c.arena.dataA[bm], c.arena.dataB[bm]
+										for ri := uint32(0); ri < rcnt; ri++ {
+											rk := c.arena.propKeys[rst+ri]
+											rt := c.arena.propTypes[rst+ri]
+											st, _, okS := c.arena.lookupProp(a, rk, 32)
+											if !okS || !c.arena.isSubtype(st, rt, 32) {
+												irTrace(c.file, "    prop %q: ok=%v st=%d (k=%d a=%d b=%d m=%d) rt=%d (k=%d a=%d b=%d m=%d)",
+													c.keyNames[rk], okS,
+													st, c.arena.kinds[st], c.arena.dataA[st], c.arena.dataB[st], c.arena.masks[st],
+													rt, c.arena.kinds[rt], c.arena.dataA[rt], c.arena.dataB[rt], c.arena.masks[rt])
+												if c.arena.kinds[st] == tkFunction && c.arena.kinds[rt] == tkFunction {
+													sc, rc := c.arena.dataB[st], c.arena.dataB[rt]
+													sret, rret := c.arena.elems[c.arena.dataA[st]+sc], c.arena.elems[c.arena.dataA[rt]+rc]
+													irTrace(c.file, "      ret: %d (k=%d) <: %d (k=%d) => %v", sret, c.arena.kinds[sret], rret, c.arena.kinds[rret], c.arena.isSubtype(sret, rret, 32))
+													for pi := uint32(0); pi < sc && pi < rc; pi++ {
+														sp, rp := c.arena.elems[c.arena.dataA[st]+pi], c.arena.elems[c.arena.dataA[rt]+pi]
+														irTrace(c.file, "      param[%d]: %d (k=%d) <: %d (k=%d) => %v", pi, rp, c.arena.kinds[rp], sp, c.arena.kinds[sp], c.arena.isSubtype(rp, sp, 32))
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
 						if c.arena.kinds[a] == tkTuple && c.arena.kinds[b] == tkTuple {
 							astA, acnt := c.arena.dataA[a], c.arena.dataB[a]
 							bstB, bcnt := c.arena.dataA[b], c.arena.dataB[b]

@@ -66,9 +66,8 @@ let check_leaf_binary (op:U8.t) (ka kb:U8.t) (ma mb:S.mask) : Tot bool =
   else if op = bop_rel then
     let lma = leaf_mask ka ma in
     let lmb = leaf_mask kb mb in
-    both_prim_sub lma lmb mask_number ||
+    both_prim_sub lma lmb (S.join mask_number mask_bigint) ||
     both_prim_sub lma lmb mask_string ||
-    both_prim_sub lma lmb mask_bigint ||
     both_prim_sub lma lmb mask_boolean
   else if op = bop_in then
     let lma = leaf_mask ka ma in

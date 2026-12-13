@@ -450,6 +450,16 @@ fn rec is_subtype
         };
         !all_ok
       }
+    } else if (ka = tk_prim && ma = 256uL && kb = tk_record && db2 = 1ul && range_fits db1 1ul n_props) {
+      let didx = Size.uint32_to_sizet db1;
+      let dkey = prop_keys.(didx);
+      let dtype = prop_types.(didx);
+      if (dkey = key_index_string && valid_type_id dtype n_types) {
+        let dk = kinds.(Size.uint32_to_sizet dtype);
+        (dk = tk_unknown || dk = tk_any)
+      } else {
+        false
+      }
     } else if (ka = tk_function && kb = tk_function) {
       // elems[start..start+param_count-1] = params, elems[start+param_count] = return type
       // masks[id] = required_param_count (lower 32 bits)
