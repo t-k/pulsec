@@ -706,6 +706,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					pt, pf, ok = f.c.arena.lookupProp(declBase, f.c.internKey(pa.Name().Text()), 32)
 				}
 			}
+			if !ok && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkFunction && pa.Name().Text() == "prototype" {
+				pt, pf, ok = f.c.tAny, 0, true
+			}
 			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
 				return 0, false
 			}
@@ -1083,6 +1086,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if rk == tkRecord || rk == tkNominal || rk == tkIntersection || rk == tkArray || rk == tkTuple {
 					pt, pf, ok = f.c.addFuncType(nil, 0, f.c.tString, false), 0, true
 				}
+			}
+			if !ok && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkFunction && pa.Name().Text() == "prototype" {
+				pt, pf, ok = f.c.tAny, 0, true
 			}
 			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
 				return 0, false
@@ -5072,6 +5078,18 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 			return c.tAny, 0, true
 		}
 		if ok == tkPrim && c.arena.masks[obj]&(irMaskNull|irMaskUndefined) == 0 {
+			return c.tAny, 0, true
+		}
+	}
+	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkNominal && c.nominals["keyof"] != 0 && c.arena.dataA[idx] == c.nominals["keyof"] && c.arena.dataB[idx] != invalidIRID {
+		return c.checkIndexDist(obj, c.arena.dataB[idx], depth+1)
+	}
+	if idx == c.tSymbol && int(obj) < len(c.arena.kinds) {
+		if c.arena.kinds[obj] == tkRecord {
+			if el, pf, ok := c.arena.lookupProp(obj, keyIndexString, 32); ok {
+				return el, pf, true
+			}
+		} else if c.arena.kinds[obj] == tkAny {
 			return c.tAny, 0, true
 		}
 	}

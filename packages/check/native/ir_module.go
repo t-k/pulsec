@@ -136,6 +136,7 @@ type irModuleChecker struct {
 	keyofCache       map[uint32]uint32
 	currentNS        *ast.Node
 	currentFuncVars  map[string]*irVar
+	localTypeAliases map[string]uint32
 	starExports      map[string]bool
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
@@ -2661,8 +2662,13 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		prog.emit(opDecl, argSlot, argT, (argT<<8)|0)
 	}
 	prevFuncVars := c.currentFuncVars
+	prevLocalAliases := c.localTypeAliases
 	c.currentFuncVars = vars
-	defer func() { c.currentFuncVars = prevFuncVars }()
+	c.localTypeAliases = nil
+	defer func() {
+		c.currentFuncVars = prevFuncVars
+		c.localTypeAliases = prevLocalAliases
+	}()
 	ctx := &irFuncCtx{
 		c:           c,
 		prog:        &prog,

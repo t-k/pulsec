@@ -1060,6 +1060,22 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
 		}
 		return true, false
+	case ast.KindTypeAliasDeclaration:
+		if s.Name() == nil || !ast.IsIdentifier(s.Name()) || s.Type() == nil {
+			return false, false
+		}
+		if len(s.TypeParameters()) > 0 {
+			return false, false
+		}
+		tid, ok := f.c.lowerTypeNode(f.c.file, s.Type(), 0)
+		if !ok {
+			return false, false
+		}
+		if f.c.localTypeAliases == nil {
+			f.c.localTypeAliases = map[string]uint32{}
+		}
+		f.c.localTypeAliases[s.Name().Text()] = tid
+		return true, false
 	case ast.KindSwitchStatement:
 		sw := s.AsSwitchStatement()
 		discT, ok := f.lowerExpr(sw.Expression, 0)
@@ -2799,6 +2815,12 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkRecord && f.c.arena.dataB[v.flowTID] == 0 {
 				v.flowTID = f.c.tObject
 				f.prog.emit(opNarrow, v.slot, f.c.tObject, 0)
+				return
+			}
+			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam {
+				narrowed := f.c.addIntersection(v.flowTID, f.c.tObject)
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
 				return
 			}
 			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {

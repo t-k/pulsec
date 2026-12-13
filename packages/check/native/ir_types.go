@@ -1898,6 +1898,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if tpTID, ok := c.typeParamEnv[name]; ok {
 				return tpTID, true
 			}
+			if f == c.file && len(n.TypeArguments()) == 0 && c.localTypeAliases != nil {
+				if ltTID, ok := c.localTypeAliases[name]; ok {
+					return ltTID, true
+				}
+			}
 			// Local declarations in `f` (e.g. `export type CryptoKey = ...` in `jose/src/types.d.ts`)
 			// shadow ambient/builtin type names of the same identifier.
 			if f != nil && !f.IsDeclarationFile || (f != nil && uniqueExport(f, name) != nil) {
