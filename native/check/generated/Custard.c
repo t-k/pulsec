@@ -81,6 +81,80 @@ uint64_t PulsecTypeSets_intersect(uint64_t a, uint64_t b)
   return a & b;
 }
 
+bool PulsecTypeSets_subset(uint64_t a, uint64_t b)
+{
+  uint64_t overlap = PulsecTypeSets_intersect(a, b);
+  return overlap == a;
+}
+
+bool PulsecTypeSets_fits(uint64_t a, uint64_t b)
+{
+  if (a == 0ULL)
+    return false;
+  else
+    return PulsecTypeSets_subset(a, b);
+}
+
+bool PulsecTypeFlow_arg_assignable(uint64_t actual, uint64_t expected, bool allow_never)
+{
+  if (allow_never)
+    return PulsecTypeSets_subset(actual, expected);
+  else
+    return PulsecTypeSets_fits(actual, expected);
+}
+
+bool PulsecTypeFlow_check_arg_assignable(uint64_t actual, uint64_t expected, bool allow_never)
+{
+  return PulsecTypeFlow_arg_assignable(actual, expected, allow_never);
+}
+
+bool PulsecTypeFlow_member_access_ok(uint64_t receiver, uint64_t b)
+{
+  return PulsecTypeSets_fits(receiver, b);
+}
+
+bool PulsecTypeFlow_check_member_access(uint64_t receiver, uint64_t b)
+{
+  return PulsecTypeFlow_member_access_ok(receiver, b);
+}
+
+bool PulsecTypeFlow_assign_slot_valid(uint64_t declared, uint64_t rhs, bool is_mutable)
+{
+  return is_mutable && PulsecTypeSets_fits(rhs, declared);
+}
+
+bool PulsecTypeFlow_check_assign_valid(uint64_t declared, uint64_t rhs, bool is_mutable)
+{
+  return PulsecTypeFlow_assign_slot_valid(declared, rhs, is_mutable);
+}
+
+uint64_t
+PulsecTypeFlow_assign_flow_mask(
+  uint64_t declared,
+  uint64_t current,
+  uint64_t rhs,
+  bool is_mutable,
+  bool is_closure_write
+)
+{
+  if (is_mutable && PulsecTypeSets_fits(rhs, declared))
+    return is_closure_write ? current : rhs;
+  else
+    return 0ULL;
+}
+
+uint64_t
+PulsecTypeFlow_check_assign_flow(
+  uint64_t declared,
+  uint64_t current,
+  uint64_t rhs,
+  bool is_mutable,
+  bool is_closure_write
+)
+{
+  return PulsecTypeFlow_assign_flow_mask(declared, current, rhs, is_mutable, is_closure_write);
+}
+
 bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b)
 {
   uint64_t r = PulsecTypeSets_intersect(a, b);
@@ -199,18 +273,4 @@ bool PulsecTypeSets_is_singleton(uint64_t a)
     uint64_t prev = a - 1ULL;
     return (a & prev) == 0ULL;
   }
-}
-
-bool PulsecTypeSets_subset(uint64_t a, uint64_t b)
-{
-  uint64_t overlap = PulsecTypeSets_intersect(a, b);
-  return overlap == a;
-}
-
-bool PulsecTypeSets_fits(uint64_t a, uint64_t b)
-{
-  if (a == 0ULL)
-    return false;
-  else
-    return PulsecTypeSets_subset(a, b);
 }

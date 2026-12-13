@@ -83,7 +83,7 @@ func (s byteScope) addNumber(key string, n *ast.Node) bool {
 		return false
 	}
 	x := n.AsBinaryExpression()
-	if !ast.IsNumericLiteral(x.Left) || !ast.IsNumericLiteral(x.Right) || byteOperator(x.OperatorToken.Kind, localNumber, localNumber) != localNumber {
+	if !ast.IsNumericLiteral(x.Left) || !ast.IsNumericLiteral(x.Right) || x.OperatorToken.Kind != ast.KindAsteriskToken && byteOperator(x.OperatorToken.Kind, localNumber, localNumber) != localNumber {
 		return false
 	}
 	s.values[key] = &localBinding{kind: localNumber}

@@ -318,6 +318,8 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 				globals.string2015 = true
 			case bundled.LibPath() + "/lib.es2022.error.d.ts":
 				globals.errorOptions = true
+			case bundled.LibPath() + "/lib.es2017.string.d.ts":
+				globals.stringPadding = true
 			case bundled.LibPath() + "/lib.es2022.string.d.ts":
 				globals.string2022 = true
 			case bundled.LibPath() + "/lib.es2019.array.d.ts":
@@ -553,7 +555,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				local = nodeExports && errorHierarchy(classLinks{p, f, augmented, nil}, names) || exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || recordFactoryModule(classLinks{p, f, augmented, nil}, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports) || asyncOverloads(p, f, augmented, names, nodeExports) || streamModule(classLinks{p, f, augmented, nil}, names, nodeExports) || guardedParse(classLinks{p, f, augmented, nil}, names, nodeExports) || parseOverloads(classLinks{p, f, augmented, nil}, names, nodeExports)
 			}
 			if !local && !augmented[f] && len(f.Imports()) == 0 {
-				local = dictionaryModule(p, f, names, nodeExports)
+				local = dictionaryModule(p, f, names, nodeExports) || enabled && chunkModule(classLinks{p, f, augmented, nil}, names)
 			}
 			if !local && !augmented[f] {
 				local = byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)

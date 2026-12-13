@@ -23,7 +23,7 @@ func validRegexp(f *ast.SourceFile, n *ast.Node, target core.ScriptTarget) bool 
 
 type globalValues struct {
 	arrayFlat                           bool
-	string2022                          bool
+	string2022, stringPadding           bool
 	promiseConstructor, promiseFinally  bool
 	asyncIterable, asyncGenerator       bool
 	errorOptions, string2015, array2022 bool

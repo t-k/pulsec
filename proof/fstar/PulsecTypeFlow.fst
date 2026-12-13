@@ -257,3 +257,57 @@ fn distribute_cond3 (src r0 r1 r2:S.mask)
 {
   distribute_cond3_spec src r0 r1 r2
 }
+
+// TypeScript CFA assignment check: target must be mutable and rhs must fit declared upper bound.
+// A direct assignment narrows current flow to rhs; a closure write leaves outer flow unchanged.
+let assign_flow_mask (declared current rhs:S.mask) (is_mutable is_closure_write:bool)
+  : r:S.mask{r == (if is_mutable && S.fits rhs declared then (if is_closure_write then current else rhs) else 0uL)} =
+  if is_mutable && S.fits rhs declared then
+    if is_closure_write then current else rhs
+  else 0uL
+
+let assign_slot_valid (declared rhs:S.mask) (is_mutable:bool)
+  : r:bool{r <==> (is_mutable && S.fits rhs declared)} =
+  is_mutable && S.fits rhs declared
+
+// Property access requires a non-empty (non-never) receiver subset of required_mask.
+let member_access_ok (receiver required:S.mask)
+  : r:bool{r <==> S.fits receiver required} =
+  S.fits receiver required
+
+// Argument/return assignability: when allow_never is true, never (0) is assignable to any target.
+let arg_assignable (actual expected:S.mask) (allow_never:bool)
+  : r:bool{r <==> (if allow_never then S.subset actual expected else S.fits actual expected)} =
+  if allow_never then S.subset actual expected else S.fits actual expected
+
+fn check_assign_flow (declared current rhs:S.mask) (is_mutable is_closure_write:bool)
+  requires emp
+  returns r:S.mask
+  ensures pure (r == assign_flow_mask declared current rhs is_mutable is_closure_write)
+{
+  assign_flow_mask declared current rhs is_mutable is_closure_write
+}
+
+fn check_assign_valid (declared rhs:S.mask) (is_mutable:bool)
+  requires emp
+  returns r:bool
+  ensures pure (r == assign_slot_valid declared rhs is_mutable)
+{
+  assign_slot_valid declared rhs is_mutable
+}
+
+fn check_member_access (receiver required:S.mask)
+  requires emp
+  returns r:bool
+  ensures pure (r == member_access_ok receiver required)
+{
+  member_access_ok receiver required
+}
+
+fn check_arg_assignable (actual expected:S.mask) (allow_never:bool)
+  requires emp
+  returns r:bool
+  ensures pure (r == arg_assignable actual expected allow_never)
+{
+  arg_assignable actual expected allow_never
+}

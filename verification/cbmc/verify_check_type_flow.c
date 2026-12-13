@@ -28,6 +28,13 @@ void proof_check_type_flow(uint64_t input, uint64_t test, bool yes, bool no, uns
     uint64_t d_a = PulsecTypeFlow_distribute_cond3(input, input, test, output);
     uint64_t d_b = PulsecTypeFlow_distribute_cond3(test, input, test, output);
     assert(d_ab == (d_a | d_b));
+    assert(PulsecTypeFlow_check_member_access(0, test) == false);
+    assert(PulsecTypeFlow_check_member_access(input, test) == fits);
+    assert(PulsecTypeFlow_check_arg_assignable(0, test, true) == true);
+    assert(PulsecTypeFlow_check_arg_assignable(0, test, false) == false);
+    assert(PulsecTypeFlow_check_assign_valid(test, input, yes) == (yes && fits));
+    uint64_t af = PulsecTypeFlow_check_assign_flow(test, output, input, yes, no);
+    assert(af == ((yes && fits) ? (no ? output : input) : 0));
 }
 
 #include "type-flow.h"

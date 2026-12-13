@@ -37,6 +37,40 @@ PulsecTypeFlow_join_env_batch(
 
 uint64_t PulsecTypeSets_intersect(uint64_t a, uint64_t b);
 
+bool PulsecTypeSets_subset(uint64_t a, uint64_t b);
+
+bool PulsecTypeSets_fits(uint64_t a, uint64_t b);
+
+bool PulsecTypeFlow_arg_assignable(uint64_t actual, uint64_t expected, bool allow_never);
+
+bool PulsecTypeFlow_check_arg_assignable(uint64_t actual, uint64_t expected, bool allow_never);
+
+bool PulsecTypeFlow_member_access_ok(uint64_t receiver, uint64_t b);
+
+bool PulsecTypeFlow_check_member_access(uint64_t receiver, uint64_t b);
+
+bool PulsecTypeFlow_assign_slot_valid(uint64_t declared, uint64_t rhs, bool is_mutable);
+
+bool PulsecTypeFlow_check_assign_valid(uint64_t declared, uint64_t rhs, bool is_mutable);
+
+uint64_t
+PulsecTypeFlow_assign_flow_mask(
+  uint64_t declared,
+  uint64_t current,
+  uint64_t rhs,
+  bool is_mutable,
+  bool is_closure_write
+);
+
+uint64_t
+PulsecTypeFlow_check_assign_flow(
+  uint64_t declared,
+  uint64_t current,
+  uint64_t rhs,
+  bool is_mutable,
+  bool is_closure_write
+);
+
 bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b);
 
 uint64_t
@@ -77,10 +111,6 @@ PulsecTypeFlow_join_batch(
 );
 
 bool PulsecTypeSets_is_singleton(uint64_t a);
-
-bool PulsecTypeSets_subset(uint64_t a, uint64_t b);
-
-bool PulsecTypeSets_fits(uint64_t a, uint64_t b);
 
 
 #define Custard_H_DEFINED

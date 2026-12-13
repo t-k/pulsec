@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 84, 'ts-pattern': 1, jose: 25 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 25 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -22,6 +22,10 @@ const shared = {
 // error, including when the conflicting declaration is in the standard library.
 const diagnostics = {
   hono: [
+    ['middleware/etag/digest.ts', 'buffer1.byteLength', 'buffer1.missing'],
+    ['middleware/etag/digest.ts', 'chunk = value.slice(offset)', "chunk = value.slice('bad')"],
+    ['middleware/etag/digest.ts', 'await digest(chunk)', 'await digest(chunkLength)'],
+    ['middleware/etag/digest.ts', 'const merged = new Uint8Array<ArrayBuffer>(', 'const merged: Uint8Array = new Uint8Array<ArrayBuffer>('],
     ['jsx/dom/context.ts', 'values.push(value)', 'values.push(1)'],
     ['jsx/dom/context.ts', 'values.pop()', 'values.pop(1)'],
     ['jsx/dom/context.ts', 'children.flat()', 'children.missing()'],

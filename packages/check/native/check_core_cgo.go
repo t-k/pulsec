@@ -53,6 +53,39 @@ func verifiedDistributeCond3(src, r0, r1, r2 uint64) uint64 {
 	))
 }
 
+func verifiedAssignValid(declared, rhs uint64, mutable bool) bool {
+	return bool(C.PulsecTypeFlow_check_assign_valid(
+		C.uint64_t(declared),
+		C.uint64_t(rhs),
+		C.bool(mutable),
+	))
+}
+
+func verifiedAssignFlow(declared, current, rhs uint64, mutable, closureWrite bool) uint64 {
+	return uint64(C.PulsecTypeFlow_check_assign_flow(
+		C.uint64_t(declared),
+		C.uint64_t(current),
+		C.uint64_t(rhs),
+		C.bool(mutable),
+		C.bool(closureWrite),
+	))
+}
+
+func verifiedMemberAccess(receiver, required uint64) bool {
+	return bool(C.PulsecTypeFlow_check_member_access(
+		C.uint64_t(receiver),
+		C.uint64_t(required),
+	))
+}
+
+func verifiedArgAssignable(actual, expected uint64, allowNever bool) bool {
+	return bool(C.PulsecTypeFlow_check_arg_assignable(
+		C.uint64_t(actual),
+		C.uint64_t(expected),
+		C.bool(allowNever),
+	))
+}
+
 func verifiedJoinReachable(incoming, test uint64, yesContinues, noContinues bool) uint64 {
 	return uint64(C.PulsecTypeFlow_join_reachable(
 		C.uint64_t(incoming),
