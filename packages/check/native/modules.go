@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
@@ -279,31 +282,43 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	if optimized {
 		ambient = ambientScope(p, files)
 	}
-	var remaining []*ast.SourceFile
-	for _, f := range files {
+	type irCandidate struct {
+		fileIdx int
+		file    *ast.SourceFile
+		ok      bool
+	}
+	var irCands []irCandidate
+	handled := make([]bool, len(files))
+	for fi, f := range files {
 		if p.SkipTypeChecking(f, false) {
+			handled[fi] = true
 			continue
 		}
 		if changes != nil && changes.reuse[f.FileName()] != nil {
 			stats.Reused++
+			handled[fi] = true
 			continue
 		}
 		if optimized && f.IsDeclarationFile && len(f.Statements.Nodes) == 0 && len(f.CommentDirectives) == 0 && len(f.DiagnosticDirectives()) == 0 && len(f.BindDiagnostics()) == 0 {
 			stats.Independent++
+			handled[fi] = true
 			continue
 		}
 		if f.IsDeclarationFile && ambient != nil && !augmented[f] && ast.IsExternalModule(f) && !bundled.IsBundled(f.FileName()) && publicTypes(f, ambient) {
 			stats.Independent++
+			handled[fi] = true
 			continue
 		}
 		if ambient.verify(f) {
 			stats.Ambient++
 			stats.Independent++
+			handled[fi] = true
 			continue
 		}
 		if enabled && verified[f] {
 			stats.Independent++
 			stats.Augmentations++
+			handled[fi] = true
 			continue
 		}
 		if (enabled || nodeExports) && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
@@ -312,14 +327,57 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			nodes := f.Statements.Nodes
 			if enabled && canForward && len(f.Imports()) > 0 && len(nodes) > 0 && (ast.IsExportDeclaration(nodes[0]) || ast.IsImportDeclaration(nodes[0])) && !strings.Contains(f.Text(), "@ts-") && simpleForward(p, f, augmented) {
 				stats.Forwarded++
+				handled[fi] = true
 				continue
 			}
-			if !augmented[f] && irVerifiedModule(p, f, augmented, names) {
-				stats.Independent++
+			if !augmented[f] {
+				irCands = append(irCands, irCandidate{fileIdx: fi, file: f})
 				continue
 			}
 		}
-		remaining = append(remaining, f)
+	}
+	if len(irCands) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(irCands) {
+			workers = len(irCands)
+		}
+		if workers == 1 {
+			for i := range irCands {
+				irCands[i].ok = irVerifiedModule(p, irCands[i].file, augmented, names)
+			}
+		} else {
+			var next atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(next.Add(1) - 1)
+						if idx >= len(irCands) {
+							return
+						}
+						irCands[idx].ok = irVerifiedModule(p, irCands[idx].file, augmented, names)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		for i := range irCands {
+			if irCands[i].ok {
+				stats.Independent++
+				handled[irCands[i].fileIdx] = true
+			}
+		}
+	}
+	var remaining []*ast.SourceFile
+	for fi, f := range files {
+		if !handled[fi] {
+			remaining = append(remaining, f)
+		}
 	}
 	stats.Semantic = len(remaining)
 	stats.FullFallback = len(remaining)
