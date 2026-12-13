@@ -558,7 +558,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				local = dictionaryModule(p, f, names, nodeExports) || enabled && chunkModule(classLinks{p, f, augmented, nil}, names)
 			}
 			if !local && !augmented[f] {
-				local = byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
+				local = irVerifiedModule(p, f, augmented, names) || byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
 			}
 			if enabled && !local && !augmented[f] {
 				local = responseError(classLinks{p, f, augmented, nil}, names) || genericDelegate(classLinks{p, f, augmented, nil}, names) || indexedMethod(classLinks{p, f, augmented, nil}, names) || errorFamily(classLinks{p, f, augmented, nil}, names)
