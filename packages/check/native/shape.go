@@ -38,7 +38,96 @@ func newShapeScope() *shapeScope {
 	return &shapeScope{values: map[string]*shapeType{}, funcs: map[string]shapeSignature{}, aliases: map[string]*shapeType{}, generic: map[string]shapeTemplate{}, exports: map[string]bool{}, budget: 32768}
 }
 
+func internKeyID(keys map[string]uint32, name string) uint32 {
+	if id, ok := keys[name]; ok {
+		return id
+	}
+	id := uint32(len(keys) + 1)
+	keys[name] = id
+	return id
+}
+
+func lowerShapeType(a *typeArena, keys map[string]uint32, vars map[*shapeType]uint32, t *shapeType, limit *int) (uint32, bool) {
+	*limit--
+	if *limit < 0 || t == nil {
+		return 0, false
+	}
+	if t.variable {
+		if id, ok := vars[t]; ok {
+			return id, true
+		}
+		var boundID uint32 = invalidIRID
+		if t.bound != 0 {
+			boundID = a.addNode(tkPrim, 0, uint64(t.bound), 0, 0)
+		}
+		id := a.addNode(tkTypeParam, 0, 0, uint32(len(vars)+1), boundID)
+		vars[t] = id
+		return id, true
+	}
+	if t.keys != nil {
+		if len(t.keys) == 0 {
+			return a.addNode(tkNever, 0, 0, 0, 0), true
+		}
+		*limit -= len(t.keys)
+		if *limit < 0 {
+			return 0, false
+		}
+		members := make([]uint32, 0, len(t.keys))
+		for name := range t.keys {
+			kid := internKeyID(keys, name)
+			members = append(members, a.addNode(tkLiteral, 0, 2, kid, 0))
+		}
+		start := uint32(len(a.elems))
+		a.elems = append(a.elems, members...)
+		return a.addNode(tkUnion, 0, 0, start, uint32(len(members))), true
+	}
+	if t.tuple != nil {
+		members := make([]uint32, len(t.tuple))
+		for i, el := range t.tuple {
+			id, ok := lowerShapeType(a, keys, vars, el, limit)
+			if !ok {
+				return 0, false
+			}
+			members[i] = id
+		}
+		start := uint32(len(a.elems))
+		a.elems = append(a.elems, members...)
+		return a.addNode(tkTuple, 0, 0, start, uint32(len(members))), true
+	}
+	if t.mask != 0 {
+		return a.addNode(tkPrim, 0, uint64(t.mask), 0, 0), true
+	}
+	if t.elem != nil {
+		el, ok := lowerShapeType(a, keys, vars, t.elem, limit)
+		if !ok {
+			return 0, false
+		}
+		return a.addNode(tkArray, 0, 0, el, 0), true
+	}
+	if t.fields != nil {
+		pKeys := make([]uint32, 0, len(t.fields))
+		pTypes := make([]uint32, 0, len(t.fields))
+		pFlags := make([]uint8, 0, len(t.fields))
+		for name, ft := range t.fields {
+			fid, ok := lowerShapeType(a, keys, vars, ft, limit)
+			if !ok {
+				return 0, false
+			}
+			pKeys = append(pKeys, internKeyID(keys, name))
+			pTypes = append(pTypes, fid)
+			pFlags = append(pFlags, 0)
+		}
+		start := uint32(len(a.propKeys))
+		a.propKeys = append(a.propKeys, pKeys...)
+		a.propTypes = append(a.propTypes, pTypes...)
+		a.propFlags = append(a.propFlags, pFlags...)
+		return a.addNode(tkRecord, 0, 0, start, uint32(len(pKeys))), true
+	}
+	return 0, false
+}
+
 // Bound work on repeated structural comparisons of shared subtrees.
+// Delegates structural subtyping to the verified F*/Pulse/PAL PulsecTypeIR core.
 func (s *shapeScope) fits(x, y *shapeType) bool {
 	s.budget--
 	if s.budget < 0 || x == nil || y == nil {
@@ -47,47 +136,25 @@ func (s *shapeScope) fits(x, y *shapeType) bool {
 	if x == y {
 		return true
 	}
-	if x.keys != nil {
-		if y.mask&2 != 0 {
-			return true
-		}
-		s.budget -= len(x.keys)
-		if s.budget < 0 {
-			return false
-		}
-		for name := range x.keys {
-			if !y.keys[name] {
-				return false
-			}
-		}
-		return true
-	}
-	if x.tuple != nil || y.tuple != nil {
-		if x.tuple == nil || y.tuple == nil || len(x.tuple) != len(y.tuple) {
-			return false
-		}
-		for i, t := range x.tuple {
-			if !s.fits(t, y.tuple[i]) {
-				return false
-			}
-		}
-		return true
-	}
-	if x.mask != 0 {
-		return verifiedSubset(uint64(x.mask), uint64(y.mask))
-	}
-	if x.elem != nil {
-		return s.fits(x.elem, y.elem)
-	}
-	if y.fields == nil || len(x.fields) != len(y.fields) {
+	if (x.tuple != nil) != (y.tuple != nil) {
 		return false
 	}
-	for name, t := range x.fields {
-		if !s.fits(t, y.fields[name]) {
-			return false
-		}
+	if x.fields != nil && (y.fields == nil || len(x.fields) != len(y.fields)) {
+		return false
 	}
-	return true
+	var arena typeArena
+	keys := map[string]uint32{}
+	vars := map[*shapeType]uint32{}
+	limit := 1024
+	sx, ok := lowerShapeType(&arena, keys, vars, x, &limit)
+	if !ok {
+		return false
+	}
+	sy, ok := lowerShapeType(&arena, keys, vars, y, &limit)
+	if !ok {
+		return false
+	}
+	return arena.isSubtype(sx, sy, 64)
 }
 
 func (s *shapeScope) resolve(n *shapeNode) *shapeType {
