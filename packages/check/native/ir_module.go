@@ -608,9 +608,25 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 		}
 	case ast.KindClassDeclaration:
-		t := c.internNominal(decl.Name().Text(), c.tObject, invalidIRID)
-		c.valCache[decl] = t
-		return t, true
+		instNom := c.internNominal(decl.Name().Text(), c.tError, invalidIRID)
+		// Check if class has an explicit constructor; otherwise default to Error-compatible constructor.
+		var ctorTID uint32
+		for _, m := range decl.Members() {
+			if m.Kind == ast.KindConstructor {
+				if ft, ok := c.lowerSignatureType(f, m, nil, 0); ok {
+					// Patch return type of constructor to instNom
+					st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
+					c.arena.elems[st+cnt] = instNom
+					ctorTID = ft
+				}
+				break
+			}
+		}
+		if ctorTID == 0 {
+			ctorTID = c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), c.addUnion(c.tObject, c.tUndefined)}, 0, instNom, false)
+		}
+		c.valCache[decl] = ctorTID
+		return ctorTID, true
 	}
 	return 0, false
 }
@@ -694,7 +710,16 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0},
 		)
 	case "Uint8Array":
-		tid = c.tUint8Array
+		u8Static := c.addRecord(
+			[]string{"of", "from", "BYTES_PER_ELEMENT"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tNumber}, 0, c.tUint8Array, true),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tUint8Array, false),
+				c.tNumber,
+			},
+			[]uint8{0, 0, flagReadonly},
+		)
+		tid = c.internNominal("Uint8ArrayCtor", u8Static, invalidIRID)
 	case "ArrayBuffer":
 		tid = c.addRecord(
 			[]string{"isView"},
@@ -813,7 +838,35 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	}
 	okRun := prog.run(&c.arena, nextSlot, 32)
 	if !okRun {
+		if irTraceEnabled {
+			for i := range prog.opKinds {
+				sub := stmtProgram{
+					opKinds: prog.opKinds[:i+1],
+					opA:     prog.opA[:i+1],
+					opB:     prog.opB[:i+1],
+					opC:     prog.opC[:i+1],
+				}
+				if !sub.run(&c.arena, nextSlot, 32) {
+					irTrace(c.file, "stmtProgram.run failed at op[%d] kind=%d a=%d b=%d c=%d", i, prog.opKinds[i], prog.opA[i], prog.opB[i], prog.opC[i])
+					break
+				}
+			}
+		}
 		irTrace(c.file, "stmtProgram.run returned false")
+		return false
 	}
-	return okRun
+	if inferRet && fn.Name() != nil {
+		retT := c.tVoid
+		if len(ctx.inferredRet) > 0 {
+			retT = c.addUnion(ctx.inferredRet...)
+		}
+		if isAsync {
+			retT = c.internNominal("Promise", invalidIRID, retT)
+		}
+		if ft, ok := c.moduleVals[fn.Name().Text()]; ok && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
+			st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
+			c.arena.elems[st+cnt] = retT
+		}
+	}
+	return true
 }

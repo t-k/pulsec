@@ -53,6 +53,24 @@ func (c *irModuleChecker) addUnion(members ...uint32) uint32 {
 	for _, m := range members {
 		add(m)
 	}
+	// Absorb literals into their widening primitive if that primitive is already present in the union
+	// (e.g. `number | 2048` -> `number`, `string | "a"` -> `string`, `boolean | false` -> `boolean`).
+	hasPrimMask := uint64(0)
+	for _, m := range flat {
+		if int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkPrim {
+			hasPrimMask = verifiedJoin(hasPrimMask, c.arena.masks[m])
+		}
+	}
+	if hasPrimMask != 0 {
+		pruned := flat[:0]
+		for _, m := range flat {
+			if int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkLiteral && verifiedFits(c.arena.masks[m], hasPrimMask) {
+				continue
+			}
+			pruned = append(pruned, m)
+		}
+		flat = pruned
+	}
 	if len(flat) == 0 {
 		return c.tNever
 	}
@@ -177,6 +195,9 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 	}
 	switch name {
 	case "length":
+		if c.arena.kinds[arrTID] == tkTuple {
+			return c.addNumberLiteral(strconv.Itoa(int(c.arena.dataB[arrTID]))), true
+		}
 		return c.tNumber, true
 	case "includes":
 		return c.addFuncType([]uint32{elTID, c.tNumber}, 1, c.tBoolean, false), true
@@ -2014,12 +2035,26 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				bDecl = d
 			}
 		}
+		if bDecl == nil {
+			bDecl, bFile = c.resolveAmbientDecl(bName)
+		}
 		if bDecl == nil || !ast.IsInterfaceDeclaration(bDecl) {
 			irTrace(f, "lowerInterface: base %s not interface", bName)
 			return 0, false
 		}
-		if !addProps(bFile, bDecl.Members()) {
+		bt, ok := c.lowerInterface(bFile, bDecl, depth+1)
+		if !ok || int(bt) >= len(c.arena.kinds) || c.arena.kinds[bt] != tkRecord {
 			return 0, false
+		}
+		st, cnt := c.arena.dataA[bt], c.arena.dataB[bt]
+		for i := uint32(0); i < cnt; i++ {
+			kid := c.arena.propKeys[st+i]
+			if _, exists := seen[kid]; !exists {
+				seen[kid] = len(pKeys)
+				pKeys = append(pKeys, kid)
+				pTIDs = append(pTIDs, c.arena.propTypes[st+i])
+				pFlags = append(pFlags, c.arena.propFlags[st+i])
+			}
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true

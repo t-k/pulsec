@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 22 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 21 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -365,6 +365,9 @@ const diagnostics = {
     ['lib/key_descriptor.ts', 'entries[alg]', 'entries[missing]'],
     ['lib/key_descriptor.ts', 'return out', 'return entries'],
     ['lib/key_descriptor.ts', 'asymmetricKeyType?: string', 'asymmetricKeyType?: Missing'],
+    ['key/generate_key_pair.ts', 'getModulusLengthOption(options)', 'getModulusLengthOption(42)'],
+    ['key/generate_key_pair.ts', 'entry.resolve({ crv })', 'entry.resolve(42)'],
+    ['key/generate_key_pair.ts', 'options?.modulusLength', 'options?.missing'],
     ['key/generate_secret.ts', 'keyLengthBits = +alg.slice(-3)', "keyLengthBits = 'bad'"],
     ['key/generate_secret.ts', 'options?.extractable', 'options?.missing'],
     ['key/generate_secret.ts', 'unsupportedAlg(algArgument)', 'unsupportedAlg(42)'],

@@ -122,10 +122,13 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		// TypeScript requires `as` target to overlap with source (unless unknown/any).
+		// TypeScript requires `as` target to overlap with source (unless unknown/any, or both are structural object types).
 		if dstT != f.c.tUnknown && dstT != f.c.tAny && srcT != f.c.tUnknown && srcT != f.c.tAny {
 			if !f.c.arena.checkBinaryOp(bopEq, srcT, dstT, 32) {
-				return 0, false
+				bothObj := f.c.arena.isSubtype(srcT, f.c.tObject, 32) && f.c.arena.isSubtype(dstT, f.c.tObject, 32)
+				if !bothObj {
+					return 0, false
+				}
 			}
 		}
 		return dstT, true
@@ -310,6 +313,17 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 			et, ok := f.lowerExpr(el, depth+1)
 			if !ok {
 				return 0, false
+			}
+			// Widen literal elements in mutable array literals (`['a', 'b']` -> `string[]`), matching TypeScript.
+			if int(et) < len(f.c.arena.kinds) && f.c.arena.kinds[et] == tkLiteral {
+				switch f.c.arena.masks[et] {
+				case irMaskString:
+					et = f.c.tString
+				case irMaskNumber:
+					et = f.c.tNumber
+				case irMaskBoolean:
+					et = f.c.tBoolean
+				}
 			}
 			memberTypes = append(memberTypes, et)
 		}
@@ -547,7 +561,12 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 			if !ok {
 				return 0, false
 			}
+			origSt := st
 			st = f.c.stripNullish(st, irMaskNullish)
+			extraFlag := uint8(0)
+			if st != origSt {
+				extraFlag = flagOptional
+			}
 			if int(st) < len(f.c.arena.kinds) {
 				rec := st
 				if f.c.arena.kinds[rec] == tkNominal && f.c.arena.dataB[rec] != invalidIRID {
@@ -557,7 +576,7 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 					start, count := f.c.arena.dataA[rec], f.c.arena.dataB[rec]
 					for i := uint32(0); i < count; i++ {
 						idx := start + i
-						setProp(f.c.arena.propKeys[idx], f.c.arena.propTypes[idx], f.c.arena.propFlags[idx]|flagOptional)
+						setProp(f.c.arena.propKeys[idx], f.c.arena.propTypes[idx], f.c.arena.propFlags[idx]|extraFlag)
 					}
 					continue
 				}
