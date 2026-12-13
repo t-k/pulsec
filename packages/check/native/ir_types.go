@@ -1005,7 +1005,10 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			return c.addUnion(t1, t2), true
 		}
-		if c.arena.isSubtype(checkT, extT, 32) {
+		isTemplatePrefixMismatch := ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTemplateLiteralType &&
+			ct.ExtendsType.AsTemplateLiteralTypeNode().Head != nil && ct.ExtendsType.AsTemplateLiteralTypeNode().Head.Text() != "" &&
+			checkT == c.tString
+		if !isTemplatePrefixMismatch && c.arena.isSubtype(checkT, extT, 32) {
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
 			if !okT {
 				return 0, false
@@ -1703,6 +1706,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			if !ok {
 				return 0, false
 			}
+			if int(arg) < len(c.arena.kinds) && c.arena.kinds[arg] == tkTypeParam && c.arena.dataB[arg] == invalidIRID {
+				return c.addIntersection(arg, c.tObject), true
+			}
 			return c.makeRecordFlag(arg, flagReadonly, true), true
 		}
 	case "Omit", "Pick":
@@ -2288,19 +2294,20 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			[]uint8{flagReadonly, 0, flagReadonly, 0, 0, 0, 0, 0, 0, 0, flagOptional},
 		)
 		return c.internNominal("Document", docRec, invalidIRID), true
-	case "Node", "Element", "HTMLElement", "SVGElement",
+	case "Node", "Element", "HTMLElement", "SVGElement", "DocumentFragment",
 		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
 		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement":
 		elRec := c.addRecord(
 			[]string{
 				"getAttribute", "setAttribute", "removeAttribute", "hasAttribute",
 				"tagName", "nodeName", "nodeType", "parentNode", "parentElement",
-				"appendChild", "removeChild", "insertBefore", "replaceChild", "cloneNode", "contains", "remove",
+				"appendChild", "removeChild", "insertBefore", "replaceChild", "replaceChildren", "cloneNode", "contains", "remove",
 				"addEventListener", "removeEventListener", "dispatchEvent",
 				"children", "childNodes", "firstChild", "lastChild", "nextSibling", "previousSibling",
 				"textContent", "innerHTML", "outerHTML", "id", "className", "dataset", "style",
 				"querySelector", "querySelectorAll", "getElementsByTagName",
 				"rel", "href", "src", "as", "media", "type", "name", "value", "checked", "disabled", "selected", "options", "multiple", "form", "action", "method", "nonce",
+				"selectedIndex", "defaultValue", "defaultChecked", "indeterminate", "files", "elements", "sheet", "namespaceURI", "attributes", "classList", "ownerDocument", "isConnected", "focus", "blur", "click",
 			},
 			[]uint32{
 				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.tString, c.tNull), false),
@@ -2312,6 +2319,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType([]uint32{c.tAny}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tAny, c.tAny}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tAny, c.tAny}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny}, 0, c.tVoid, true),
 				c.addFuncType([]uint32{c.tBoolean}, 0, c.tAny, false),
 				c.addFuncType([]uint32{c.tAny}, 1, c.tBoolean, false),
 				c.addFuncType(nil, 0, c.tVoid, false),
@@ -2324,13 +2332,17 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
 				c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tBoolean, c.tBoolean, c.tBoolean, c.tAny, c.tBoolean, c.tAny, c.tString, c.tString, c.addUnion(c.tString, c.tUndefined),
+				c.tNumber, c.tString, c.tBoolean, c.tBoolean, c.tAny, c.tAny, c.tAny, c.addUnion(c.tString, c.tNull), c.tAny, c.tAny, c.tAny, c.tBoolean,
+				c.addFuncType(nil, 0, c.tVoid, false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+				c.addFuncType(nil, 0, c.tVoid, false),
 			},
-			make([]uint8, 52),
+			make([]uint8, 68),
 		)
 		return c.internNominal(name, elRec, invalidIRID), true
 	case "Event", "EventTarget", "CloseEvent", "WebSocket",
 		"Window", "CSSStyleDeclaration",
-		"StyleSheetList", "CSSRuleList", "ShadowRoot", "DocumentFragment", "Text", "Comment",
+		"StyleSheetList", "CSSRuleList", "ShadowRoot", "Text", "Comment",
 		"ReadonlyMap", "ReadonlySet",
 		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer":

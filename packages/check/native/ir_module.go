@@ -1637,7 +1637,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint32{arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod},
 			make([]uint8, 6),
 		)
-		tid = c.addRecord(
+		arrRec := c.addRecord(
 			[]string{"isArray", "from", "of", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
@@ -1647,6 +1647,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			},
 			[]uint8{0, 0, 0, flagReadonly},
 		)
+		tid = c.addIntersection(c.addFuncType([]uint32{c.tAny}, 0, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true), arrRec)
 	case "Object":
 		toStrFn := c.addIntersection(
 			c.addFuncType(nil, 0, c.tString, false),

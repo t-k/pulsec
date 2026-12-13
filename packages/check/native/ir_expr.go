@@ -616,6 +616,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok && pa.Name().Text() == "toString" && int(recv) < len(f.c.arena.kinds) {
+				rk := f.c.arena.kinds[recv]
+				if rk == tkRecord || rk == tkNominal || rk == tkIntersection || rk == tkArray || rk == tkTuple {
+					pt, pf, ok = f.c.addFuncType(nil, 0, f.c.tString, false), 0, true
+				}
+			}
 			if !ok && ast.IsIdentifier(pa.Expression) {
 				if v := f.vars[pa.Expression.Text()]; v != nil && v.declTID != recv {
 					declBase := v.declTID
@@ -935,6 +941,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok && pa.Name().Text() == "toString" && int(recv) < len(f.c.arena.kinds) {
+				rk := f.c.arena.kinds[recv]
+				if rk == tkRecord || rk == tkNominal || rk == tkIntersection || rk == tkArray || rk == tkTuple {
+					pt, pf, ok = f.c.addFuncType(nil, 0, f.c.tString, false), 0, true
+				}
+			}
 			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
 				return 0, false
 			}
@@ -2062,6 +2074,72 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			}
 		}
 	}
+	// Promise.prototype.then(onFulfilled, onRejected?) precise return type: Promise<Awaited<R1> | Awaited<R2>>
+	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) &&
+		ce.Expression.Name().Text() == "then" && ce.Arguments != nil && len(ce.Arguments.Nodes) >= 1 && len(ce.Arguments.Nodes) <= 2 &&
+		ce.Expression.AsPropertyAccessExpression().QuestionDotToken == nil {
+		if recvT, okR := f.lowerExpr(ce.Expression.Expression(), depth+1); okR &&
+			int(recvT) < len(f.c.arena.kinds) && f.c.arena.kinds[recvT] == tkNominal &&
+			f.c.arena.dataA[recvT] == f.c.nominals["Promise"] {
+			valT := uint32(f.c.arena.masks[recvT])
+			if valT == invalidIRID || int(valT) >= len(f.c.arena.kinds) {
+				valT = f.c.tUnknown
+			}
+			var cbRetHint uint32 = invalidIRID
+			if retHint != invalidIRID {
+				if u, okU := f.c.unwrapPromise(retHint); okU {
+					cbRetHint = u
+				}
+			}
+			arg0 := ce.Arguments.Nodes[0]
+			var fulRet uint32 = invalidIRID
+			ok0 := false
+			if arg0.Kind == ast.KindNullKeyword || (ast.IsIdentifier(arg0) && arg0.Text() == "undefined") {
+				fulRet = valT
+				ok0 = true
+			} else if arg0.Kind == ast.KindArrowFunction || arg0.Kind == ast.KindFunctionExpression {
+				if cbT, okCB := f.lowerFuncExprContextualWithRet(arg0, []uint32{valT}, cbRetHint, false, depth+1); okCB &&
+					int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+					fulRet = f.c.unwrapAwaited(f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]])
+					ok0 = true
+				}
+			} else if cbT, okCB := f.lowerExpr(arg0, depth+1); okCB {
+				if rt, okC := f.c.arena.checkCall(cbT, []uint32{valT}, 32); okC {
+					fulRet = f.c.unwrapAwaited(rt)
+					ok0 = true
+				}
+			}
+			if ok0 {
+				resVal := fulRet
+				ok1 := true
+				if len(ce.Arguments.Nodes) == 2 {
+					arg1 := ce.Arguments.Nodes[1]
+					if arg1.Kind == ast.KindNullKeyword || (ast.IsIdentifier(arg1) && arg1.Text() == "undefined") {
+						// no-op
+					} else if arg1.Kind == ast.KindArrowFunction || arg1.Kind == ast.KindFunctionExpression {
+						if cbT, okCB := f.lowerFuncExprContextualWithRet(arg1, []uint32{f.c.tAny}, cbRetHint, false, depth+1); okCB &&
+							int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+							rejRet := f.c.unwrapAwaited(f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]])
+							resVal = f.c.addUnion(resVal, rejRet)
+						} else {
+							ok1 = false
+						}
+					} else if cbT, okCB := f.lowerExpr(arg1, depth+1); okCB {
+						if rt, okC := f.c.arena.checkCall(cbT, []uint32{f.c.tAny}, 32); okC {
+							resVal = f.c.addUnion(resVal, f.c.unwrapAwaited(rt))
+						} else {
+							ok1 = false
+						}
+					} else {
+						ok1 = false
+					}
+				}
+				if ok1 {
+					return f.c.internNominal("Promise", invalidIRID, resVal), true
+				}
+			}
+		}
+	}
 	// Generic function call instantiation (both explicit `fn<T>(...)` and inferred `fn(arg)`).
 	if ast.IsIdentifier(ce.Expression) {
 		fnName := ce.Expression.Text()
@@ -2578,6 +2656,27 @@ fallbackCall:
 					cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
 					if f.c.arena.isSubtype(cbRet, accT, 32) {
 						return accT, true
+					}
+				}
+			}
+		}
+		// Support `arr.filter<T>(pred)`
+		if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) &&
+			ce.Expression.Name().Text() == "filter" && len(ce.TypeArguments.Nodes) == 1 && len(ce.Arguments.Nodes) == 1 {
+			recvT, okR := f.lowerExpr(ce.Expression.Expression(), depth+1)
+			guardT, okG := f.c.lowerTypeNode(f.c.file, ce.TypeArguments.Nodes[0], 0)
+			if okR && okG && int(recvT) < len(f.c.arena.kinds) && f.c.arena.kinds[recvT] == tkArray {
+				elT := f.c.arena.dataA[recvT]
+				if f.c.arena.isSubtype(guardT, elT, 32) {
+					cbArg := ce.Arguments.Nodes[0]
+					var okCB bool
+					if cbArg.Kind == ast.KindArrowFunction || cbArg.Kind == ast.KindFunctionExpression {
+						_, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{elT, f.c.tNumber, recvT}, true, depth+1)
+					} else {
+						_, okCB = f.lowerExpr(cbArg, depth+1)
+					}
+					if okCB {
+						return f.c.arena.addNode(tkArray, 0, 0, guardT, 0), true
 					}
 				}
 			}
@@ -3400,6 +3499,15 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 				if be.PropertyName != nil {
 					if ast.IsIdentifier(be.PropertyName) || ast.IsStringLiteral(be.PropertyName) {
 						propName = be.PropertyName.Text()
+					} else if be.PropertyName.Kind == ast.KindComputedPropertyName {
+						ce := be.PropertyName.Expression()
+						if ast.IsIdentifier(ce) {
+							propName = "sym:" + ce.Text()
+						} else if ast.IsStringLiteral(ce) {
+							propName = ce.Text()
+						} else {
+							return 0, false
+						}
 					} else {
 						return 0, false
 					}
@@ -3592,6 +3700,13 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 							irTrace(f.c.file, "      p[%d]: %d(k=%d) <: %d(k=%d) = %v", pi, pb, f.c.arena.kinds[pb], pa, f.c.arena.kinds[pa], f.c.arena.isSubtype(pb, pa, 32))
 						}
 					}
+				} else if k == opDecl {
+					initT := subProg.opC[oi] >> 8
+					declT := subProg.opB[oi]
+					if !f.c.arena.isSubtype(initT, declT, 32) {
+						irTrace(f.c.file, "    FAIL decl[%d]: init=%d(k=%d f=%d) not <: decl=%d(k=%d f=%d)",
+							oi, initT, f.c.arena.kinds[initT], f.c.arena.flags[initT], declT, f.c.arena.kinds[declT], f.c.arena.flags[declT])
+					}
 				}
 			}
 		}
@@ -3620,6 +3735,8 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if len(subCtx.inferredRet) == 0 {
 			if bodyStopped {
 				retT = f.c.tNever
+			} else if retHint != invalidIRID && retHint != f.c.tAny && retHint != f.c.tUnknown && f.c.arena.isSubtype(f.c.tUndefined, retHint, 32) {
+				retT = f.c.tUndefined
 			} else {
 				retT = f.c.tVoid
 			}

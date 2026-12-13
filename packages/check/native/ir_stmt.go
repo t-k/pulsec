@@ -298,10 +298,20 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			}
 			propName := ""
 			if be.PropertyName != nil {
-				if !ast.IsIdentifier(be.PropertyName) && !ast.IsStringLiteral(be.PropertyName) && !ast.IsNumericLiteral(be.PropertyName) {
+				if ast.IsIdentifier(be.PropertyName) || ast.IsStringLiteral(be.PropertyName) || ast.IsNumericLiteral(be.PropertyName) {
+					propName = be.PropertyName.Text()
+				} else if be.PropertyName.Kind == ast.KindComputedPropertyName {
+					ce := be.PropertyName.Expression()
+					if ast.IsIdentifier(ce) {
+						propName = "sym:" + ce.Text()
+					} else if ast.IsStringLiteral(ce) {
+						propName = ce.Text()
+					} else {
+						return false
+					}
+				} else {
 					return false
 				}
-				propName = be.PropertyName.Text()
 			} else if ast.IsIdentifier(be.Name()) {
 				propName = be.Name().Text()
 			} else {
@@ -2050,6 +2060,70 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		return
 	}
 	target := lhs.AsTypeOfExpression().Expression
+	if ast.IsElementAccessExpression(target) {
+		ea := target.AsElementAccessExpression()
+		if ast.IsIdentifier(ea.Expression) && ea.ArgumentExpression != nil && ea.ArgumentExpression.Kind == ast.KindNumericLiteral {
+			if idx, err := strconv.Atoi(ea.ArgumentExpression.Text()); err == nil && idx >= 0 {
+				if v := f.vars[ea.Expression.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+					st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+					tag := rhs.Text()
+					matchesTag := func(et uint32) bool {
+						for d := 0; d < 6 && int(et) < len(f.c.arena.kinds) && f.c.arena.kinds[et] == tkNominal && f.c.arena.flags[et]&flagAlias != 0 && f.c.arena.dataB[et] != invalidIRID; d++ {
+							et = f.c.arena.dataB[et]
+						}
+						if int(et) >= len(f.c.arena.kinds) {
+							return false
+						}
+						switch tag {
+						case "function":
+							if f.c.arena.kinds[et] == tkFunction {
+								return true
+							}
+							if f.c.arena.kinds[et] == tkIntersection {
+								ist, icnt := f.c.arena.dataA[et], f.c.arena.dataB[et]
+								for ii := uint32(0); ii < icnt; ii++ {
+									if int(f.c.arena.elems[ist+ii]) < len(f.c.arena.kinds) && f.c.arena.kinds[f.c.arena.elems[ist+ii]] == tkFunction {
+										return true
+									}
+								}
+							}
+							return false
+						case "string":
+							return f.c.arena.isSubtype(et, f.c.tString, 16)
+						case "number":
+							return f.c.arena.isSubtype(et, f.c.tNumber, 16)
+						case "boolean":
+							return f.c.arena.isSubtype(et, f.c.tBoolean, 16)
+						case "undefined":
+							return f.c.arena.isSubtype(et, f.c.tUndefined, 16)
+						case "object":
+							return f.c.arena.isSubtype(et, f.c.tObject, 16) || et == f.c.tNull
+						}
+						return false
+					}
+					var kept []uint32
+					for i := uint32(0); i < cnt; i++ {
+						m := f.c.arena.elems[st+i]
+						if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkTuple && uint32(idx) < f.c.arena.dataB[m] {
+							elT := f.c.arena.elems[f.c.arena.dataA[m]+uint32(idx)]
+							hit := matchesTag(elT)
+							if (!negated && hit) || (negated && !hit) {
+								kept = append(kept, m)
+							}
+						} else if negated {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) > 0 && len(kept) < int(cnt) {
+						narrowed := f.c.addUnion(kept...)
+						v.flowTID = narrowed
+						f.prog.emit(opNarrow, v.slot, narrowed, 0)
+					}
+				}
+			}
+		}
+		return
+	}
 	if ast.IsPropertyAccessExpression(target) && ast.IsIdentifier(target.Name()) {
 		recvExpr := target.Expression()
 		for recvExpr != nil && (recvExpr.Kind == ast.KindNonNullExpression || recvExpr.Kind == ast.KindParenthesizedExpression) {
