@@ -273,6 +273,16 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return c.addFuncType(nil, 0, c.tBigInt, false), true
 			}
 		}
+		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskSymbol {
+			switch name {
+			case "description":
+				return c.addUnion(c.tString, c.tUndefined), true
+			case "toString":
+				return c.addFuncType(nil, 0, c.tString, false), true
+			case "valueOf":
+				return c.addFuncType(nil, 0, c.tSymbol, false), true
+			}
+		}
 		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskBoolean {
 			switch name {
 			case "toString":
@@ -765,7 +775,7 @@ func (c *irModuleChecker) initStdlibTypes() {
 		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.tNumber},
 		[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0},
 	)
-	c.tUint8Array = c.internNominal("Uint8Array", u8Base, c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.tObject, invalidIRID)))
+	c.tUint8Array = c.internNominal("Uint8Array", u8Base, c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", abRec, invalidIRID)))
 	// Patch set/subarray/slice types to use tUint8Array
 	u8SetArg := c.addUnion(c.tUint8Array, c.arena.addNode(tkArray, flagReadonly, 0, c.tNumber, 0))
 	u8SliceFn := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
@@ -2526,7 +2536,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		return resNom, true
 	case "ArrayBufferView":
 		if len(typeArgs) <= 1 {
-			bufLike := c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.tObject, invalidIRID))
+			bufLike := c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.arena.dataB[c.tArrayBuffer], invalidIRID))
 			return c.addRecord(
 				[]string{"buffer", "byteLength", "byteOffset"},
 				[]uint32{bufLike, c.tNumber, c.tNumber},
@@ -2717,12 +2727,23 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			make([]uint8, 12),
 		)
 		return c.internNominal(name, txtRec, invalidIRID), true
+	case "SharedArrayBuffer":
+		return c.internNominal("SharedArrayBuffer", c.arena.dataB[c.tArrayBuffer], invalidIRID), true
+	case "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array":
+		var argTID uint32 = invalidIRID
+		if len(typeArgs) > 0 {
+			var ok bool
+			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		return c.internNominal(name, c.arena.dataB[c.tUint8Array], argTID), true
 	case "EventTarget", "CloseEvent", "WebSocket",
 		"Window", "CSSStyleDeclaration",
 		"StyleSheetList", "CSSRuleList", "ShadowRoot",
-		"ReadonlyMap", "ReadonlySet",
-		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer":
+		"ReadonlyMap", "ReadonlySet":
 		var argTID uint32 = invalidIRID
 		if len(typeArgs) > 0 {
 			var ok bool
@@ -2755,7 +2776,13 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		}
 	case "TemplateStringsArray":
 		if len(typeArgs) == 0 {
-			return c.arena.addNode(tkArray, flagReadonly, 0, c.tString, 0), true
+			roStrArr := c.arena.addNode(tkArray, flagReadonly, 0, c.tString, 0)
+			rawRec := c.addRecordKeys(
+				[]uint32{c.internKey("raw"), c.internKey("length"), keyIndexNumber},
+				[]uint32{roStrArr, c.tNumber, c.tString},
+				[]uint8{flagReadonly, flagReadonly, flagReadonly},
+			)
+			return c.addIntersection(roStrArr, rawRec), true
 		}
 	case "PromiseLike":
 		if len(typeArgs) == 1 {
@@ -2951,7 +2978,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		}
 	case "ArrayBufferLike":
 		if len(typeArgs) == 0 {
-			return c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.tObject, invalidIRID)), true
+			return c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.arena.dataB[c.tArrayBuffer], invalidIRID)), true
 		}
 	case "RegExp":
 		if len(typeArgs) == 0 {
@@ -5184,6 +5211,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		return 0, false
 	}
 	var deferredSubs []deferredIfaceSub
+	var extraBases []uint32
 	phSelf, hasPHSelf := c.resolving[decl]
 	for _, base := range ast.GetExtendsHeritageClauseElements(decl) {
 		var bDecl *ast.Node
@@ -5236,6 +5264,18 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			return 0, false
 		}
 		if len(base.TypeArguments()) > 0 {
+			if (bName == "Array" || bName == "ReadonlyArray") && len(base.TypeArguments()) == 1 {
+				elemT, okE := c.lowerTypeNode(f, base.TypeArguments()[0], depth+1)
+				if !okE {
+					return 0, false
+				}
+				var arrFl uint8
+				if bName == "ReadonlyArray" {
+					arrFl = flagReadonly
+				}
+				extraBases = append(extraBases, c.arena.addNode(tkArray, arrFl, 0, elemT, 0))
+				continue
+			}
 			// Generic base interface/type: resolve declaration in bFile, lower typeArgs in f!
 			var bt uint32
 			var ok bool
@@ -5471,7 +5511,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			}
 		}
 	}
-	return recTID, true
+	resTID := recTID
+	if len(extraBases) > 0 {
+		parts := append(extraBases, recTID)
+		resTID = c.addIntersection(parts...)
+	}
+	return resTID, true
 }
 
 func (c *irModuleChecker) collectIndexedValues(tid uint32, depth int) (uint32, bool) {

@@ -482,6 +482,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 					if !ok {
 						el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+spa.Name().Text()), 32)
 					}
+					if !ok && spa.Expression.Text() == "Symbol" && spa.Name().Text() == "iterator" {
+						if elemT := f.c.iterableElemType(obj, 0); elemT != invalidIRID {
+							iterT := f.c.makeIteratorObject(elemT)
+							el, pf, ok = f.c.addFuncType(nil, 0, iterT, false), 0, true
+						}
+					}
 				}
 			} else if ast.IsIdentifier(ea.ArgumentExpression) {
 				el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+ea.ArgumentExpression.Text()), 32)
@@ -649,6 +655,38 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				nonNullDecl := f.c.stripNullish(v.declTID, irMaskNullish)
 				if nonNullDecl != f.c.tNever && f.c.arena.isSubtype(rhs, nonNullDecl, 32) {
 					rhs = nonNullDecl
+				} else if be.Right.Kind == ast.KindArrayLiteralExpression && int(nonNullDecl) < len(f.c.arena.kinds) && f.c.arena.kinds[nonNullDecl] == tkIntersection {
+					// Empty array `[]` is assignable to `Array<T> & { opt?: ... }` when every record member has only optional properties.
+					ist, icnt := f.c.arena.dataA[nonNullDecl], f.c.arena.dataB[nonNullDecl]
+					hasArr, allOptOK := false, true
+					for ii := uint32(0); ii < icnt; ii++ {
+						m := f.c.arena.elems[ist+ii]
+						if int(m) >= len(f.c.arena.kinds) {
+							allOptOK = false
+							break
+						}
+						switch f.c.arena.kinds[m] {
+						case tkArray:
+							if f.c.arena.isSubtype(rhs, m, 32) {
+								hasArr = true
+							} else {
+								allOptOK = false
+							}
+						case tkRecord:
+							rst, rcnt := f.c.arena.dataA[m], f.c.arena.dataB[m]
+							for ri := uint32(0); ri < rcnt; ri++ {
+								if f.c.arena.propFlags[rst+ri]&flagOptional == 0 {
+									allOptOK = false
+									break
+								}
+							}
+						default:
+							allOptOK = false
+						}
+					}
+					if hasArr && allOptOK {
+						rhs = nonNullDecl
+					}
 				}
 			}
 			if !f.c.arena.isSubtype(rhs, v.declTID, 32) && f.c.suppressesLine(be.Left) {
@@ -708,6 +746,64 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			if !ok && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkFunction && pa.Name().Text() == "prototype" {
 				pt, pf, ok = f.c.tAny, 0, true
+			}
+			if !ok && ast.IsIdentifier(pa.Expression) {
+				if v := f.vars[pa.Expression.Text()]; v != nil && !v.mutable && int(recv) < len(f.c.arena.kinds) {
+					isFn := f.c.arena.kinds[recv] == tkFunction
+					if !isFn && f.c.arena.kinds[recv] == tkIntersection {
+						ist, icnt := f.c.arena.dataA[recv], f.c.arena.dataB[recv]
+						for ii := uint32(0); ii < icnt; ii++ {
+							m := f.c.arena.elems[ist+ii]
+							if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction {
+								isFn = true
+								break
+							}
+						}
+					}
+					if isFn {
+						rhs, okR := f.lowerExpr(be.Right, depth+1)
+						if !okR {
+							return 0, false
+						}
+						propKey := f.c.internKey(pa.Name().Text())
+						// Merge expando properties into a single tkRecord alongside tkFunction so
+						// multi-property expandos (e.g. `fn.cancel = ...; fn.flush = ...`) satisfy `Fn & { cancel; flush }`.
+						var fnParts []uint32
+						var pKeys, pTIDs []uint32
+						var pFlags []uint8
+						var collectFnExpando func(t uint32)
+						collectFnExpando = func(t uint32) {
+							if int(t) >= len(f.c.arena.kinds) {
+								return
+							}
+							switch f.c.arena.kinds[t] {
+							case tkIntersection:
+								ist, icnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+								for ii := uint32(0); ii < icnt; ii++ {
+									collectFnExpando(f.c.arena.elems[ist+ii])
+								}
+							case tkRecord:
+								rst, rcnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+								for ri := uint32(0); ri < rcnt; ri++ {
+									pKeys = append(pKeys, f.c.arena.propKeys[rst+ri])
+									pTIDs = append(pTIDs, f.c.arena.propTypes[rst+ri])
+									pFlags = append(pFlags, f.c.arena.propFlags[rst+ri])
+								}
+							default:
+								fnParts = append(fnParts, t)
+							}
+						}
+						collectFnExpando(v.declTID)
+						pKeys = append(pKeys, propKey)
+						pTIDs = append(pTIDs, rhs)
+						pFlags = append(pFlags, 0)
+						expRec := f.c.addRecordKeys(pKeys, pTIDs, pFlags)
+						merged := f.c.addIntersection(append(fnParts, expRec)...)
+						v.declTID = merged
+						v.flowTID = merged
+						return rhs, true
+					}
+				}
 			}
 			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
 				return 0, false

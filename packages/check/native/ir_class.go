@@ -54,9 +54,12 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		bName := nameNode.Text()
 		baseClassName = bName
 		hasBase = true
-		if bName == "Error" || bName == "TypeError" || bName == "RangeError" || bName == "SyntaxError" {
+		if bName == "Error" || bName == "TypeError" || bName == "RangeError" || bName == "SyntaxError" || bName == "DOMException" {
 			baseNom = c.tError
 			baseCtor = c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), c.addUnion(c.tObject, c.tUndefined)}, 0, c.tError, false)
+			if c.imported[bName] != nil {
+				c.importUsed[bName] = true
+			}
 		} else if bi := c.classInfos[bName]; bi != nil {
 			baseNom = bi.nomTID
 			baseCtor = bi.ctorTID

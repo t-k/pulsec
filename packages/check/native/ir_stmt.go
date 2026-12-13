@@ -509,14 +509,57 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 			if dlFlags == ast.NodeFlagsConst || dlFlags == ast.NodeFlagsLet {
 				isLet := dlFlags == ast.NodeFlagsLet
 				for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
-					if !ast.IsIdentifier(d.Name()) || d.Type() == nil || d.Initializer() == nil {
+					if !ast.IsIdentifier(d.Name()) || d.Initializer() == nil {
 						continue
 					}
 					vn := d.Name().Text()
 					if f.vars[vn] != nil {
 						continue
 					}
-					if dt, okT := f.c.lowerTypeNode(f.c.file, d.Type(), 0); okT {
+					var dt uint32
+					var okT bool
+					if d.Type() != nil {
+						dt, okT = f.c.lowerTypeNode(f.c.file, d.Type(), 0)
+					} else if !isLet {
+						init := d.Initializer()
+						if init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression {
+							params := init.Parameters()
+							if len(params) == 0 && init.Type() == nil && init.Body() != nil && ast.IsBlock(init.Body()) {
+								hasValRet := false
+								var scanRet func(n *ast.Node)
+								scanRet = func(n *ast.Node) {
+									if n == nil || hasValRet {
+										return
+									}
+									if n.Kind == ast.KindReturnStatement {
+										if n.AsReturnStatement().Expression != nil {
+											hasValRet = true
+										}
+										return
+									}
+									if n.Kind == ast.KindArrowFunction || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindFunctionDeclaration {
+										return
+									}
+									n.ForEachChild(func(ch *ast.Node) bool {
+										scanRet(ch)
+										return hasValRet
+									})
+								}
+								scanRet(init.Body())
+								if !hasValRet {
+									dt = f.c.addFuncType(nil, 0, f.c.tVoid, false)
+									okT = true
+								}
+							}
+						} else if init.Kind == ast.KindCallExpression {
+							ce := init.AsCallExpression()
+							if ast.IsIdentifier(ce.Expression) && (ce.Expression.Text() == "setTimeout" || ce.Expression.Text() == "setInterval") {
+								dt = f.c.tNumber
+								okT = true
+							}
+						}
+					}
+					if okT {
 						slot := *f.nextSlot
 						*f.nextSlot++
 						vf := uint32(0)
@@ -1087,12 +1130,23 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		hasDefault := false
 		allStop := true
 		var merged map[string]irFlowState
+		var caseExprs []*ast.Node
+		var seenTypeof map[string]bool
+		if sw.Expression.Kind == ast.KindTypeOfExpression {
+			seenTypeof = map[string]bool{}
+		}
 		for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
 			f.restoreFlow(before)
 			if cl.Kind == ast.KindDefaultClause {
 				hasDefault = true
+				if sw.Expression.Kind == ast.KindTypeOfExpression {
+					for _, ce := range caseExprs {
+						f.narrowTypeofCmp(sw.Expression, ce, true)
+					}
+				}
 			} else if cl.Kind == ast.KindCaseClause {
 				clExpr := cl.AsCaseOrDefaultClause().Expression
+				caseExprs = append(caseExprs, clExpr)
 				ct, ok := f.lowerExpr(clExpr, 0)
 				if !ok {
 					return false, false
@@ -1102,6 +1156,12 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				}
 				if sw.Expression.Kind == ast.KindTypeOfExpression {
 					f.narrowTypeofCmp(sw.Expression, clExpr, false)
+					if clExpr.Kind == ast.KindStringLiteral {
+						switch clExpr.Text() {
+						case "string", "number", "bigint", "boolean", "symbol", "undefined", "object", "function":
+							seenTypeof[clExpr.Text()] = true
+						}
+					}
 				} else if ast.IsPropertyAccessExpression(sw.Expression) {
 					f.narrowDiscriminatedProp(sw.Expression, clExpr, false)
 				} else if ast.IsIdentifier(sw.Expression) {
@@ -1142,11 +1202,12 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				f.prog.emit(opSetReachable, 1, 0, 0)
 			}
 		}
-		if hasDefault && allStop {
+		isExhaustive := hasDefault || len(seenTypeof) == 8
+		if isExhaustive && allStop {
 			return true, true
 		}
 		if merged != nil {
-			if !hasDefault {
+			if !isExhaustive {
 				f.joinFlow(merged, before)
 			} else {
 				f.restoreFlow(merged)
@@ -1312,9 +1373,15 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			continue
 		}
 		name := d.Name().Text()
-		if prev := f.vars[name]; prev != nil && prev.preReg && prev.scopeDepth == f.scopeDepth && d.Type() != nil && d.Initializer() != nil {
+		if prev := f.vars[name]; prev != nil && prev.preReg && prev.scopeDepth == f.scopeDepth && d.Initializer() != nil {
 			prev.preReg = false
-			initTID, ok := f.lowerExprWithHint(d.Initializer(), prev.declTID, 0)
+			var initTID uint32
+			var ok bool
+			if d.Type() != nil {
+				initTID, ok = f.lowerExprWithHint(d.Initializer(), prev.declTID, 0)
+			} else {
+				initTID, ok = f.lowerExpr(d.Initializer(), 0)
+			}
 			if !ok {
 				return false
 			}
@@ -2990,6 +3057,8 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 		targetTID = f.c.internNominal("SharedArrayBuffer", f.c.arena.dataB[f.c.tArrayBuffer], invalidIRID)
 	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		targetTID = f.c.tError
+	case "AggregateError":
+		targetTID = f.c.addIntersection(f.c.tError, f.c.addRecord([]string{"errors"}, []uint32{f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)}, []uint8{0}))
 	case "Date":
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
 	case "RegExp":
@@ -3039,6 +3108,8 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID = f.c.internNominal("SharedArrayBuffer", f.c.arena.dataB[f.c.tArrayBuffer], invalidIRID)
 	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		targetTID = f.c.tError
+	case "AggregateError":
+		targetTID = f.c.addIntersection(f.c.tError, f.c.addRecord([]string{"errors"}, []uint32{f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)}, []uint8{0}))
 	case "Date":
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
 	case "RegExp":

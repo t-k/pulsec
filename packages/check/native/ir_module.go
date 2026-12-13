@@ -2337,11 +2337,26 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0, 0},
 		)
 		tid = c.addIntersection(dateCtor, dateObj)
-	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
+	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException", "AggregateError":
 		optCause := c.addUnion(c.addRecord([]string{"cause"}, []uint32{c.tUnknown}, []uint8{flagOptional}), c.tUndefined)
 		errCtor := c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), optCause}, 0, c.tError, false)
 		errObj := c.addRecord([]string{"prototype", "name"}, []uint32{c.tError, c.tString}, []uint8{flagReadonly, flagReadonly})
 		tid = c.addIntersection(errCtor, errObj)
+	case "Function":
+		fnCtor := c.addFuncType([]uint32{c.tString}, 0, c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true)
+		fnProto := c.addRecord(
+			[]string{"toString", "call", "apply", "bind", "name", "length"},
+			[]uint32{
+				c.addFuncType(nil, 0, c.tString, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.tAny, true),
+				c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true),
+				c.tString, c.tNumber,
+			},
+			[]uint8{0, 0, 0, 0, flagReadonly, flagReadonly},
+		)
+		fnObj := c.addRecord([]string{"prototype", "name", "length"}, []uint32{fnProto, c.tString, c.tNumber}, []uint8{flagReadonly, flagReadonly, flagReadonly})
+		tid = c.addIntersection(fnCtor, fnObj)
 	case "Infinity", "NaN":
 		tid = c.tNumber
 	case "globalThis", "self":
