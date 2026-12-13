@@ -1,0 +1,7 @@
+Count	Input	Guard	Output
+zero	enough	enough	enough
+one	enough	enough	enough
+many	enough	enough	enough
+many	short	enough	enough
+many	enough	short	enough
+many	enough	enough	short

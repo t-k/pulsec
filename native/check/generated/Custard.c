@@ -23,7 +23,7 @@ uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b)
 }
 
 uint64_t
-PulsecTypeFlow_join_reachable(
+PulsecTypeFlow_reachable_mask(
   uint64_t incoming,
   uint64_t test,
   bool yes_continues,
@@ -41,4 +41,41 @@ PulsecTypeFlow_join_reachable(
   else
     no = 0ULL;
   return PulsecTypeSets_join(yes, no);
+}
+
+uint64_t
+PulsecTypeFlow_join_reachable(
+  uint64_t incoming,
+  uint64_t test,
+  bool yes_continues,
+  bool no_continues
+)
+{
+  return PulsecTypeFlow_reachable_mask(incoming, test, yes_continues, no_continues);
+}
+
+void
+PulsecTypeFlow_join_batch(
+  uint64_t *input,
+  uint64_t *guard,
+  uint64_t *out,
+  uint32_t count,
+  bool yes,
+  bool no
+)
+{
+  uint32_t index = 0U;
+  while (true)
+  {
+    uint32_t __anf0 = index;
+    if (!(__anf0 < count))
+      break;
+    uint32_t at = index;
+    size_t k = (size_t)at;
+    uint64_t src = input[k];
+    uint64_t test = guard[k];
+    uint64_t value = PulsecTypeFlow_join_reachable(src, test, yes, no);
+    out[k] = value;
+    index = at + 1U;
+  }
 }

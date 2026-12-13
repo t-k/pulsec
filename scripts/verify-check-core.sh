@@ -5,31 +5,74 @@ cd "$(dirname "$0")/.."
 fstar=${FSTAR_EXE:-fstar.exe}
 krml=${KARAMEL_EXE:-krml}
 cbmc=${CBMC_EXE:-cbmc}
+pal=${PAL_EXE:-$(command -v pal 2>/dev/null || echo "$HOME/.local/share/toolchains/pal/target/release/pal")}
+pal_root=${PAL_ROOT:-"$HOME/.local/share/toolchains/pal"}
+pict_check=${PICT_CHECK_EXE:-pict-check}
 out=native/check/generated
 work=$(mktemp -d "${TMPDIR:-/tmp}/pulsec-type-flow.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/cache"
+mkdir -p "$work/cache" "$work/pal_out" "$work/pal_cache"
 
 for module in PulsecTypeSets PulsecTypeFlow; do
   "$fstar" --report_assumes error --include proof/fstar --cache_checked_modules \
     --cache_dir "$work/cache" "proof/fstar/$module.fst"
 done
 "$fstar" --report_assumes error --include proof/fstar --cache_dir "$work/cache" \
-  --codegen KrmlC --custard_entry PulsecTypeFlow.join_reachable \
+  --codegen KrmlC \
+  --custard_entry PulsecTypeFlow.join_reachable \
+  --custard_entry PulsecTypeFlow.join_batch \
   -o "$work/type-flow.krml" proof/fstar/PulsecTypeFlow.fst
 "$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
   -skip-compilation -tmpdir "$work" "$work/type-flow.krml"
 
-"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -I"$work" \
+if grep -q 'init_globals' "$work/Custard.c" "$work/Custard.h"; then
+  echo "Unexpected init_globals in KaRaMeL output" >&2
+  exit 1
+fi
+if grep -q 'krml_checked_int_t' "$work/Custard.c" "$work/Custard.h"; then
+  echo "Unexpected krml_checked_int_t in KaRaMeL output" >&2
+  exit 1
+fi
+
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
   -c "$work/Custard.c" -o "$work/core.o"
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  -c native/check/type-flow.c -o "$work/type-flow.o"
+
+# C-with-PAL verification of the C boundary contract.
+"$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
+  --only-function pulsec_check_join_batch native/check/type-flow.c -o "$work/pal_out"
+"$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+  --include "$pal_root/pulse" --include "$work/pal_out" \
+  --cache_checked_modules --cache_dir "$work/pal_cache" \
+  "$work/pal_out/FuncImpl_pulsec_check_join_batch.fst"
+
 # CBMC invokes gcc by name. Use the system compiler on macOS.
 cbmc_path=$PATH
 if [ "$(uname -s)" = Darwin ]; then
   cbmc_path=/usr/bin:$cbmc_path
 fi
-PATH=$cbmc_path "$cbmc" -I native/runtime -I "$work" --function proof_check_type_flow \
+PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+  --function proof_check_type_flow \
   --bounds-check --pointer-check --undefined-shift-check \
-  "$work/Custard.c" verification/cbmc/verify_check_type_flow.c
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+  --function proof_check_type_batch \
+  --bounds-check --pointer-check --undefined-shift-check \
+  --unwind 4 --unwinding-assertions \
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+
+# PICT table validation and ASan+UBSan execution against the generated table.
+"$pict_check" verification/pict/type_batch.pict verification/pict/type_batch.seed.tsv verification/pict/type_batch.tsv
+san_cc=${CC:-cc}
+if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/clang ]; then
+  san_cc=/usr/bin/clang
+fi
+"$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/test_type_batch_pict.c \
+  -o "$work/test_type_batch_pict"
+"$work/test_type_batch_pict" verification/pict/type_batch.tsv
 
 case "${1:-}" in
   --update) mkdir -p "$out" ;;

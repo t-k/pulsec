@@ -16,11 +16,29 @@ uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b);
 uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b);
 
 uint64_t
+PulsecTypeFlow_reachable_mask(
+  uint64_t incoming,
+  uint64_t test,
+  bool yes_continues,
+  bool no_continues
+);
+
+uint64_t
 PulsecTypeFlow_join_reachable(
   uint64_t incoming,
   uint64_t test,
   bool yes_continues,
   bool no_continues
+);
+
+void
+PulsecTypeFlow_join_batch(
+  uint64_t *input,
+  uint64_t *guard,
+  uint64_t *out,
+  uint32_t count,
+  bool yes,
+  bool no
 );
 
 

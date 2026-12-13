@@ -30,7 +30,7 @@ The native command analyzes a single tsconfig with emit disabled. It uses the pa
 
 ### Verified type operations
 
-The F* model in `proof/fstar/PulsecTypeSets.fst` defines 64-bit type sets and verifies subset, union, intersection, and exclusion. The Pulse implementation in `proof/fstar/PulsecTypeFlow.fst` computes the type mask after a conditional based on which branches reach the next statement. Run `scripts/verify-check-core.sh` at the repository root to verify both modules, reproduce the KaRaMeL-generated C, and run the CBMC harness. This kernel is available as C source. Integration with the native CLI is pending.
+The F* model in `proof/fstar/PulsecTypeSets.fst` defines 64-bit type sets and verifies subset, union, intersection, and exclusion. The Pulse implementation in `proof/fstar/PulsecTypeFlow.fst` computes scalar and batched type masks (`join_reachable`, `join_batch`) after a conditional based on which branches reach the next statement. The C-with-PAL boundary in `native/check/type-flow.{c,h}` verifies buffer capacity guards and non-aliasing before invoking the extracted Pulse loop. Run `scripts/verify-check-core.sh` at the repository root to verify the F*/Pulse modules, reproduce the KaRaMeL-generated C, check the C-with-PAL contract, run the CBMC harnesses, and execute the PICT test table under ASan+UBSan. Integration with the native CLI is in progress.
 
 ### Independent type inference
 

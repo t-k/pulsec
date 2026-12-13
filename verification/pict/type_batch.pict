@@ -1,0 +1,5 @@
+Count: zero, one, many
+Input: short, enough
+Guard: short, enough
+Output: short, enough
+IF [Count] = "zero" THEN ([Input] = "enough" and [Guard] = "enough" and [Output] = "enough");
