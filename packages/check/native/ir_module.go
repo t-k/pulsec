@@ -379,7 +379,24 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 						}
 					} else if vd.Initializer != nil && (vd.Initializer.Kind == ast.KindArrowFunction || vd.Initializer.Kind == ast.KindFunctionExpression) {
 						fn := vd.Initializer
-						if fn.Type() != nil {
+						retNode := fn.Type()
+						if retNode == nil && fn.Body() != nil && ast.IsBlock(fn.Body()) {
+							stmts := fn.Body().Statements()
+							if len(stmts) > 0 && stmts[len(stmts)-1].Kind == ast.KindReturnStatement && ast.IsIdentifier(stmts[len(stmts)-1].Expression()) {
+								retName := stmts[len(stmts)-1].Expression().Text()
+								for _, bs := range stmts {
+									if bs.Kind == ast.KindVariableStatement {
+										for _, bvd := range bs.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+											if ast.IsIdentifier(bvd.Name()) && bvd.Name().Text() == retName && bvd.Type() != nil {
+												retNode = bvd.Type()
+												break
+											}
+										}
+									}
+								}
+							}
+						}
+						if retNode != nil {
 							allTyped := true
 							for _, p := range fn.Parameters() {
 								if p.Type() == nil && p.Initializer() == nil {
@@ -388,7 +405,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 								}
 							}
 							if allTyped {
-								if sigT, okS := c.lowerSignatureType(f, fn, fn.Type(), 0); okS {
+								if sigT, okS := c.lowerSignatureType(f, fn, retNode, 0); okS {
 									c.moduleVals[nm] = sigT
 								}
 							}

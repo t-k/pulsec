@@ -336,7 +336,7 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 	if !ok {
 		if int(tid) < len(c.arena.kinds) {
 			k := c.arena.kinds[tid]
-			if k == tkTypeParam {
+			if k == tkTypeParam || k == tkNominal {
 				if con := c.arena.dataB[tid]; con != invalidIRID && con != c.tUnknown {
 					if pt, okP := c.lookupProp(con, name); okP {
 						return pt, true
@@ -2299,6 +2299,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			make([]uint8, 16),
 		)
 		c.arena.dataB[resNom] = resRec
+		c.arena.flags[resNom] |= flagAlias
 		return resNom, true
 	case "ArrayBufferView":
 		if len(typeArgs) <= 1 {
@@ -2402,7 +2403,24 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			[]uint8{flagReadonly, 0, flagReadonly, 0, 0, 0, 0, 0, 0, 0, flagOptional},
 		)
 		return c.internNominal("Document", docRec, invalidIRID), true
-	case "Node", "Element", "HTMLElement", "SVGElement", "DocumentFragment",
+	case "Node", "ChildNode":
+		nodeRec := c.addRecord(
+			[]string{
+				"nodeType", "nodeName", "nodeValue", "textContent",
+				"parentNode", "parentElement", "nextSibling", "previousSibling",
+				"remove", "isConnected",
+			},
+			[]uint32{
+				c.tNumber, c.tString, c.addUnion(c.tString, c.tNull), c.addUnion(c.tString, c.tNull),
+				c.tAny, c.tAny, c.tAny, c.tAny,
+				c.addFuncType(nil, 0, c.tVoid, false), c.tBoolean,
+			},
+			make([]uint8, 10),
+		)
+		nom := c.internNominal(name, nodeRec, invalidIRID)
+		c.arena.flags[nom] |= flagAlias
+		return nom, true
+	case "Element", "HTMLElement", "SVGElement", "DocumentFragment",
 		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
 		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement", "MathMLElement":
 		elRec := c.addRecord(
@@ -2412,7 +2430,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				"appendChild", "removeChild", "insertBefore", "replaceChild", "replaceChildren", "cloneNode", "contains", "remove",
 				"addEventListener", "removeEventListener", "dispatchEvent",
 				"children", "childNodes", "firstChild", "lastChild", "nextSibling", "previousSibling",
-				"textContent", "innerHTML", "outerHTML", "id", "className", "dataset", "style",
+				"textContent", "innerHTML", "outerHTML", "id", "className", "dataset", "style", "nodeValue",
 				"querySelector", "querySelectorAll", "getElementsByTagName",
 				"rel", "href", "src", "as", "media", "type", "name", "value", "checked", "disabled", "selected", "options", "multiple", "form", "action", "method", "nonce",
 				"selectedIndex", "defaultValue", "defaultChecked", "indeterminate", "files", "elements", "sheet", "namespaceURI", "attributes", "classList", "ownerDocument", "isConnected", "focus", "blur", "click",
@@ -2435,7 +2453,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType([]uint32{c.tString, c.tAny, c.tAny}, 2, c.tVoid, false),
 				c.addFuncType([]uint32{c.tAny}, 1, c.tBoolean, false),
 				c.tAny, c.tAny, c.tAny, c.tAny, c.tAny, c.tAny,
-				c.addUnion(c.tString, c.tNull), c.tString, c.tString, c.tString, c.tString, c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.addUnion(c.tString, c.tUndefined)}, []uint8{0}), c.tAny,
+				c.addUnion(c.tString, c.tNull), c.tString, c.tString, c.tString, c.tString, c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.addUnion(c.tString, c.tUndefined)}, []uint8{0}), c.tAny, c.addUnion(c.tString, c.tNull),
 				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
@@ -2445,7 +2463,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType(nil, 0, c.tVoid, false),
 				c.addFuncType(nil, 0, c.tVoid, false),
 			},
-			make([]uint8, 68),
+			make([]uint8, 69),
 		)
 		nom := c.internNominal(name, elRec, invalidIRID)
 		if name == "Element" || name == "Node" {
@@ -2469,9 +2487,16 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0},
 		)
 		return c.internNominal(name, evRec, argTID), true
+	case "Text", "Comment":
+		txtRec := c.addRecord(
+			[]string{"data", "nodeValue", "textContent", "nodeType", "nodeName", "parentNode", "parentElement", "nextSibling", "previousSibling", "remove", "replaceWith", "isConnected"},
+			[]uint32{c.tString, c.addUnion(c.tString, c.tNull), c.addUnion(c.tString, c.tNull), c.tNumber, c.tString, c.tAny, c.tAny, c.tAny, c.tAny, c.addFuncType(nil, 0, c.tVoid, false), c.addFuncType([]uint32{c.tAny}, 0, c.tVoid, true), c.tBoolean},
+			make([]uint8, 12),
+		)
+		return c.internNominal(name, txtRec, invalidIRID), true
 	case "EventTarget", "CloseEvent", "WebSocket",
 		"Window", "CSSStyleDeclaration",
-		"StyleSheetList", "CSSRuleList", "ShadowRoot", "Text", "Comment",
+		"StyleSheetList", "CSSRuleList", "ShadowRoot",
 		"ReadonlyMap", "ReadonlySet",
 		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer":
@@ -4981,6 +5006,46 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 					pTIDs = append(pTIDs, ft)
 					pFlags = append(pFlags, 0)
 				}
+			}
+		case ast.KindGetAccessor:
+			ga := m.AsGetAccessorDeclaration()
+			kid, ok := c.memberKeyID(declFile, ga.Name())
+			if !ok {
+				continue
+			}
+			gt := c.tAny
+			if ga.Type != nil {
+				if t, okT := c.lowerTypeNode(declFile, ga.Type, 1); okT {
+					gt = t
+				}
+			}
+			if idx, exists := seen[kid]; exists {
+				pTIDs[idx] = gt
+			} else {
+				seen[kid] = len(pKeys)
+				pKeys = append(pKeys, kid)
+				pTIDs = append(pTIDs, gt)
+				pFlags = append(pFlags, flagReadonly)
+			}
+		case ast.KindSetAccessor:
+			sa := m.AsSetAccessorDeclaration()
+			kid, ok := c.memberKeyID(declFile, sa.Name())
+			if !ok {
+				continue
+			}
+			if idx, exists := seen[kid]; exists {
+				pFlags[idx] &^= flagReadonly
+			} else {
+				st := c.tAny
+				if len(m.Parameters()) > 0 && m.Parameters()[0].Type() != nil {
+					if t, okT := c.lowerTypeNode(declFile, m.Parameters()[0].Type(), 1); okT {
+						st = t
+					}
+				}
+				seen[kid] = len(pKeys)
+				pKeys = append(pKeys, kid)
+				pTIDs = append(pTIDs, st)
+				pFlags = append(pFlags, 0)
 			}
 		}
 	}

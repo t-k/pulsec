@@ -107,6 +107,8 @@ func propAccessKey(e *ast.Node) string {
 			idxStr = ea.ArgumentExpression.Text()
 		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 			idxStr = "'" + ea.ArgumentExpression.Text() + "'"
+		case ast.KindIdentifier:
+			idxStr = "$" + ea.ArgumentExpression.Text()
 		default:
 			return ""
 		}
@@ -385,6 +387,10 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 		}
 		return true
 	case ast.KindArrayBindingPattern:
+		var dg *irDestructuredUnion
+		if !mutable && int(rhsTID) < len(f.c.arena.kinds) && f.c.arena.kinds[rhsTID] == tkUnion {
+			dg = &irDestructuredUnion{unionTID: rhsTID, bindings: map[string]string{}}
+		}
 		for i, el := range pat.AsBindingPattern().Elements.Nodes {
 			if el.Kind == ast.KindOmittedExpression {
 				continue
@@ -417,6 +423,13 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			}
 			if !f.bindPattern(be.Name(), et, mutable, depth+1) {
 				return false
+			}
+			if dg != nil && ast.IsIdentifier(be.Name()) && i < 10 {
+				vName := be.Name().Text()
+				dg.bindings[vName] = "#" + string(rune('0'+i))
+				if v := f.vars[vName]; v != nil {
+					v.destructuredUnion = dg
+				}
 			}
 		}
 		return true
@@ -777,9 +790,12 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if _, ok := f.lowerExpr(ws.Expression, 0); !ok {
 			return false, false
 		}
+		before := f.cloneFlow()
+		f.applyPositiveNarrow(ws.Expression)
 		f.prog.emit(opScopePush, 0, 0, 0)
 		ok, _ := f.lowerBranchStmt(ws.Statement, depth+1)
 		f.prog.emit(opScopePop, 0, 0, 0)
+		f.restoreFlow(before)
 		f.prog.emit(opSetReachable, 1, 0, 0)
 		return ok, false
 	case ast.KindForStatement:
@@ -1359,6 +1375,60 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			if ast.IsElementAccessExpression(be.Left.AsTypeOfExpression().Expression) {
 				f.narrowTypeofCmp(be.Left, be.Right, false)
 			}
+			// Discriminated union narrowing: `typeof obj.prop === 'function'` narrows `obj` to members whose `.prop` can match the typeof tag!
+			if ast.IsPropertyAccessExpression(be.Left.AsTypeOfExpression().Expression) {
+				tpa := be.Left.AsTypeOfExpression().Expression.AsPropertyAccessExpression()
+				if tpa.QuestionDotToken != nil && ast.IsIdentifier(tpa.Expression) && ast.IsIdentifier(tpa.Name()) {
+					f.applyPositiveNarrow(tpa.Expression)
+					if v := f.vars[tpa.Expression.Text()]; v != nil {
+						if curT, okP := f.c.lookupProp(v.flowTID, tpa.Name().Text()); okP {
+							k := tpa.Expression.Text() + "." + tpa.Name().Text()
+							switch be.Right.Text() {
+							case "function":
+								if fnT := f.c.keepKindMembers(curT, tkFunction); fnT != f.c.tNever {
+									f.setPropNarrow(k, fnT)
+								}
+							case "string":
+								f.setPropNarrow(k, f.c.tString)
+							case "number":
+								f.setPropNarrow(k, f.c.tNumber)
+							case "boolean":
+								f.setPropNarrow(k, f.c.tBoolean)
+							}
+							return
+						}
+					}
+				}
+				if ast.IsIdentifier(tpa.Expression) && ast.IsIdentifier(tpa.Name()) {
+					if v := f.vars[tpa.Expression.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+						tag := be.Right.Text()
+						ust, ucnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+						var kept []uint32
+						for ui := uint32(0); ui < ucnt; ui++ {
+							m := f.c.arena.elems[ust+ui]
+							pt, okP := f.c.lookupProp(m, tpa.Name().Text())
+							if !okP {
+								continue
+							}
+							if tag == "function" {
+								if pt == f.c.tUndefined || pt == f.c.tNull || pt == f.c.tString || pt == f.c.tNumber || pt == f.c.tBoolean {
+									continue
+								}
+							} else if tag == "string" {
+								if pt == f.c.tUndefined || pt == f.c.tNull || pt == f.c.tNumber || pt == f.c.tBoolean {
+									continue
+								}
+							}
+							kept = append(kept, m)
+						}
+						if len(kept) > 0 && uint32(len(kept)) < ucnt {
+							narrowed := f.c.addUnion(kept...)
+							v.flowTID = narrowed
+							f.prog.emit(opNarrow, v.slot, narrowed, 0)
+						}
+					}
+				}
+			}
 			if key := propAccessKey(be.Left.AsTypeOfExpression().Expression); key != "" {
 				if curT, ok := f.peekPropType(be.Left.AsTypeOfExpression().Expression); ok {
 					switch be.Right.Text() {
@@ -1583,6 +1653,55 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			if narrowed != v.flowTID && narrowed != f.c.tNever {
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			if v.destructuredUnion != nil {
+				dg := v.destructuredUnion
+				if discKey := dg.bindings[cond.Text()]; len(discKey) == 2 && discKey[0] == '#' &&
+					int(dg.unionTID) < len(f.c.arena.kinds) && f.c.arena.kinds[dg.unionTID] == tkUnion {
+					discIdx := uint32(discKey[1] - '0')
+					ust, ucnt := f.c.arena.dataA[dg.unionTID], f.c.arena.dataB[dg.unionTID]
+					var kept []uint32
+					for ui := uint32(0); ui < ucnt; ui++ {
+						m := f.c.arena.elems[ust+ui]
+						if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkTuple {
+							if discIdx < f.c.arena.dataB[m] {
+								el := f.c.arena.elems[f.c.arena.dataA[m]+discIdx]
+								if el != f.c.tUndefined && el != f.c.tNull && el != f.c.tNever {
+									kept = append(kept, m)
+								}
+							}
+						} else {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) > 0 && uint32(len(kept)) < ucnt {
+						for sibName, sibKey := range dg.bindings {
+							if sibName == cond.Text() || len(sibKey) != 2 || sibKey[0] != '#' {
+								continue
+							}
+							sibIdx := uint32(sibKey[1] - '0')
+							if sv := f.vars[sibName]; sv != nil {
+								var sibTypes []uint32
+								for _, km := range kept {
+									if int(km) < len(f.c.arena.kinds) && f.c.arena.kinds[km] == tkTuple {
+										if sibIdx < f.c.arena.dataB[km] {
+											sibTypes = append(sibTypes, f.c.arena.elems[f.c.arena.dataA[km]+sibIdx])
+										} else {
+											sibTypes = append(sibTypes, f.c.tUndefined)
+										}
+									}
+								}
+								if len(sibTypes) > 0 {
+									sn := f.c.addUnion(sibTypes...)
+									if sn != sv.flowTID {
+										sv.flowTID = sn
+										f.prog.emit(opNarrow, sv.slot, sn, 0)
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 		} else if modT, okM := f.c.moduleVals[cond.Text()]; okM {
 			narrowed := f.c.stripNullish(modT, irMaskNullish|irMaskVoid)
@@ -1969,6 +2088,55 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 			if narrowed != v.flowTID && narrowed != f.c.tNever {
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			if v.destructuredUnion != nil {
+				dg := v.destructuredUnion
+				if discKey := dg.bindings[expr.Text()]; len(discKey) == 2 && discKey[0] == '#' &&
+					int(dg.unionTID) < len(f.c.arena.kinds) && f.c.arena.kinds[dg.unionTID] == tkUnion {
+					discIdx := uint32(discKey[1] - '0')
+					ust, ucnt := f.c.arena.dataA[dg.unionTID], f.c.arena.dataB[dg.unionTID]
+					var kept []uint32
+					for ui := uint32(0); ui < ucnt; ui++ {
+						m := f.c.arena.elems[ust+ui]
+						if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkTuple {
+							if discIdx < f.c.arena.dataB[m] {
+								el := f.c.arena.elems[f.c.arena.dataA[m]+discIdx]
+								if el != f.c.tUndefined && el != f.c.tNull && el != f.c.tNever {
+									kept = append(kept, m)
+								}
+							}
+						} else {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) > 0 && uint32(len(kept)) < ucnt {
+						for sibName, sibKey := range dg.bindings {
+							if sibName == expr.Text() || len(sibKey) != 2 || sibKey[0] != '#' {
+								continue
+							}
+							sibIdx := uint32(sibKey[1] - '0')
+							if sv := f.vars[sibName]; sv != nil {
+								var sibTypes []uint32
+								for _, km := range kept {
+									if int(km) < len(f.c.arena.kinds) && f.c.arena.kinds[km] == tkTuple {
+										if sibIdx < f.c.arena.dataB[km] {
+											sibTypes = append(sibTypes, f.c.arena.elems[f.c.arena.dataA[km]+sibIdx])
+										} else {
+											sibTypes = append(sibTypes, f.c.tUndefined)
+										}
+									}
+								}
+								if len(sibTypes) > 0 {
+									sn := f.c.addUnion(sibTypes...)
+									if sn != sv.flowTID {
+										sv.flowTID = sn
+										f.prog.emit(opNarrow, sv.slot, sn, 0)
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 		} else if modT, okM := f.c.moduleVals[expr.Text()]; okM {
 			narrowed := f.c.stripNullish(modT, mask)

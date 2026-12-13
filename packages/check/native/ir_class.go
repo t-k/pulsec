@@ -602,6 +602,10 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			if body == nil || !ast.IsBlock(body) {
 				continue
 			}
+			mPrevEnv, okMTP := c.bindDeclTypeParams(c.file, m.TypeParameters())
+			if !okMTP {
+				return false
+			}
 			isAsync := hasModifier(m, ast.KindAsyncKeyword)
 			inferRet := m.Kind == ast.KindConstructor || m.Type() == nil
 			var expectedRet uint32 = c.tVoid
@@ -609,11 +613,13 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				var ok bool
 				expectedRet, ok = c.lowerTypeNode(c.file, m.Type(), 0)
 				if !ok {
+					c.typeParamEnv = mPrevEnv
 					return false
 				}
 				if isAsync {
 					u, ok := c.unwrapPromise(expectedRet)
 					if !ok {
+						c.typeParamEnv = mPrevEnv
 						return false
 					}
 					expectedRet = u
@@ -758,6 +764,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 					}
 				}
 			}
+			c.typeParamEnv = mPrevEnv
 		}
 	}
 	if len(uninitProps) > 0 {
