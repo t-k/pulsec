@@ -1065,9 +1065,20 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			return c.addUnion(t1, t2), true
 		}
-		isTemplatePrefixMismatch := ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTemplateLiteralType &&
-			ct.ExtendsType.AsTemplateLiteralTypeNode().Head != nil && ct.ExtendsType.AsTemplateLiteralTypeNode().Head.Text() != "" &&
-			checkT == c.tString
+		isTemplatePrefixMismatch := false
+		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTemplateLiteralType && checkT == c.tString {
+			tlt := ct.ExtendsType.AsTemplateLiteralTypeNode()
+			if tlt.Head != nil && tlt.Head.Text() != "" {
+				isTemplatePrefixMismatch = true
+			} else if tlt.TemplateSpans != nil {
+				for _, sp := range tlt.TemplateSpans.Nodes {
+					if lit := sp.AsTemplateLiteralTypeSpan().Literal; lit != nil && lit.Text() != "" {
+						isTemplatePrefixMismatch = true
+						break
+					}
+				}
+			}
+		}
 		if !isTemplatePrefixMismatch && c.arena.isSubtype(checkT, extT, 32) {
 			var condNarrowKey string
 			var prevCondNarrow uint32

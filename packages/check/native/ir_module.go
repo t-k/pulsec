@@ -926,6 +926,142 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 		if d.Type() != nil && int(declTID) < len(c.arena.kinds) && c.arena.kinds[declTID] != tkUnion {
 			flowTID = declTID
 		}
+		// Polymorphic function assignability against overloaded generic call signatures
+		// (e.g. `export const useState: UseStateType = <T>(initialState?: T | (() => T)): [T, UpdateStateFunction<T>] => ...`):
+		// verify that for every overload member m in declTID, there exists a type-arg instantiation of the generic RHS such that instRHS <: m.
+		if d.Type() != nil && d.Initializer() != nil && !c.arena.isSubtype(initTID, declTID, 32) &&
+			(d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) &&
+			len(d.Initializer().TypeParameters()) > 0 && d.Initializer().Type() != nil &&
+			int(declTID) < len(c.arena.kinds) && c.arena.kinds[declTID] == tkIntersection {
+			fn := d.Initializer()
+			tps := fn.TypeParameters()
+			ist, icnt := c.arena.dataA[declTID], c.arena.dataB[declTID]
+			allOverloadsOK := icnt > 0
+			for mi := uint32(0); mi < icnt && allOverloadsOK; mi++ {
+				m := c.arena.elems[ist+mi]
+				if int(m) >= len(c.arena.kinds) || c.arena.kinds[m] != tkFunction {
+					allOverloadsOK = false
+					break
+				}
+				if c.arena.isSubtype(initTID, m, 32) {
+					continue
+				}
+				// Instantiate fn's type parameters by matching fn's return/param types against overload m.
+				prevEnv := c.typeParamEnv
+				markerEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+				for k, v := range prevEnv {
+					markerEnv[k] = v
+				}
+				markerToName := make(map[uint32]string, len(tps))
+				for _, tp := range tps {
+					tpN := tp.Name().Text()
+					mk := c.arena.addNode(tkTypeParam, 0, 0, c.internKey("__ovl:"+tpN), invalidIRID)
+					markerEnv[tpN] = mk
+					markerToName[mk] = tpN
+				}
+				lowerWithCurEnv := func() (uint32, bool) {
+					var pTIDs []uint32
+					var req uint64
+					hasRest := false
+					for _, p := range fn.Parameters() {
+						if p.Type() == nil {
+							return 0, false
+						}
+						pt, okP := c.lowerTypeNode(c.file, p.Type(), 0)
+						if !okP {
+							return 0, false
+						}
+						if p.AsParameterDeclaration().DotDotDotToken != nil {
+							hasRest = true
+							if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkArray {
+								pt = c.arena.dataA[pt]
+							}
+						} else if p.QuestionToken() != nil || p.Initializer() != nil {
+							pt = c.addUnion(pt, c.tUndefined)
+						} else {
+							req++
+						}
+						pTIDs = append(pTIDs, pt)
+					}
+					rt, okR := c.lowerTypeNode(c.file, fn.Type(), 0)
+					if !okR {
+						return 0, false
+					}
+					return c.addFuncType(pTIDs, req, rt, hasRest), true
+				}
+				c.typeParamEnv = markerEnv
+				patSig, okPat := lowerWithCurEnv()
+				c.typeParamEnv = prevEnv
+				if !okPat || int(patSig) >= len(c.arena.kinds) || c.arena.kinds[patSig] != tkFunction {
+					allOverloadsOK = false
+					break
+				}
+				inferred := make(map[string]uint32, len(tps))
+				var matchOvl func(pat, target uint32, d int)
+				matchOvl = func(pat, target uint32, d int) {
+					if d > 8 || int(pat) >= len(c.arena.kinds) || int(target) >= len(c.arena.kinds) {
+						return
+					}
+					if name, isMk := markerToName[pat]; isMk {
+						if _, exists := inferred[name]; !exists {
+							inferred[name] = target
+						}
+						return
+					}
+					pk, tk := c.arena.kinds[pat], c.arena.kinds[target]
+					switch pk {
+					case tkTuple:
+						if tk == tkTuple {
+							pst, pcnt := c.arena.dataA[pat], c.arena.dataB[pat]
+							tst, tcnt := c.arena.dataA[target], c.arena.dataB[target]
+							for i := uint32(0); i < pcnt && i < tcnt; i++ {
+								matchOvl(c.arena.elems[pst+i], c.arena.elems[tst+i], d+1)
+							}
+						}
+					case tkArray:
+						if tk == tkArray {
+							matchOvl(c.arena.dataA[pat], c.arena.dataA[target], d+1)
+						}
+					case tkFunction:
+						if tk == tkFunction {
+							pst, pcnt := c.arena.dataA[pat], c.arena.dataB[pat]
+							tst, tcnt := c.arena.dataA[target], c.arena.dataB[target]
+							for i := uint32(0); i < pcnt && i < tcnt; i++ {
+								matchOvl(c.arena.elems[pst+i], c.arena.elems[tst+i], d+1)
+							}
+							matchOvl(c.arena.elems[pst+pcnt], c.arena.elems[tst+tcnt], d+1)
+						}
+					case tkNominal:
+						if tk == tkNominal && c.arena.dataA[pat] == c.arena.dataA[target] && c.arena.masks[pat] != uint64(invalidIRID) && c.arena.masks[target] != uint64(invalidIRID) {
+							matchOvl(uint32(c.arena.masks[pat]), uint32(c.arena.masks[target]), d+1)
+						}
+					}
+				}
+				matchOvl(patSig, m, 0)
+				instEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+				for k, v := range prevEnv {
+					instEnv[k] = v
+				}
+				for _, tp := range tps {
+					tpN := tp.Name().Text()
+					if inf, ok := inferred[tpN]; ok {
+						instEnv[tpN] = inf
+					} else {
+						instEnv[tpN] = c.tUnknown
+					}
+				}
+				c.typeParamEnv = instEnv
+				instSig, okInst := lowerWithCurEnv()
+				c.typeParamEnv = prevEnv
+				if !okInst || !c.arena.isSubtype(instSig, m, 32) {
+					allOverloadsOK = false
+					break
+				}
+			}
+			if allOverloadsOK {
+				initTID = declTID
+			}
+		}
 		modCtx.vars[name] = &irVar{slot: slot, declTID: declTID, flowTID: flowTID, mutable: isLet}
 		modCtx.prog.emit(opDecl, slot, declTID, (initTID<<8)|vf)
 		c.moduleVals[name] = declTID

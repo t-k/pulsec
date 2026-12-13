@@ -2602,6 +2602,15 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				if ast.IsIdentifier(rtr.TypeName) {
 					if len(fnDecl.Type().TypeArguments()) == 0 {
 						retInferred[rtr.TypeName.Text()] = retHint
+					} else if rtr.TypeName.Text() == "Promise" && len(fnDecl.Type().TypeArguments()) == 1 {
+						valArg := fnDecl.Type().TypeArguments()[0]
+						if valArg.Kind == ast.KindTypeReference && ast.IsIdentifier(valArg.AsTypeReferenceNode().TypeName) && len(valArg.TypeArguments()) == 0 {
+							if u, okP := f.c.unwrapPromise(retHint); okP {
+								retInferred[valArg.AsTypeReferenceNode().TypeName.Text()] = u
+							} else if retHint == f.c.tAny {
+								retInferred[valArg.AsTypeReferenceNode().TypeName.Text()] = f.c.tAny
+							}
+						}
 					} else if rtr.TypeName.Text() == "Record" && len(fnDecl.Type().TypeArguments()) == 2 {
 						valArg := fnDecl.Type().TypeArguments()[1]
 						if valArg.Kind == ast.KindTypeReference && ast.IsIdentifier(valArg.AsTypeReferenceNode().TypeName) {
@@ -4428,13 +4437,43 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	if !inferRet && fn.Type() == nil && expectedRet == f.c.tVoid {
 		bodyExpectedRet = f.c.tAny
 	}
+	effRetHint := retHint
+	if inferRet && len(fn.TypeParameters()) == 0 && effRetHint != invalidIRID && int(effRetHint) < len(f.c.arena.kinds) {
+		isContextualTP := func(tid uint32) bool {
+			if u, okP := f.c.unwrapPromise(tid); okP {
+				tid = u
+			}
+			return int(tid) < len(f.c.arena.kinds) && f.c.arena.kinds[tid] == tkTypeParam
+		}
+		eraseHint := false
+		if isContextualTP(effRetHint) {
+			eraseHint = true
+		} else if f.c.arena.kinds[effRetHint] == tkUnion {
+			ust, ucnt := f.c.arena.dataA[effRetHint], f.c.arena.dataB[effRetHint]
+			allTP := ucnt > 0
+			for ui := uint32(0); ui < ucnt; ui++ {
+				if !isContextualTP(f.c.arena.elems[ust+ui]) {
+					allTP = false
+					break
+				}
+			}
+			eraseHint = allTP
+		}
+		if eraseHint {
+			if isAsync {
+				effRetHint = f.c.internNominal("Promise", invalidIRID, f.c.tAny)
+			} else {
+				effRetHint = f.c.tAny
+			}
+		}
+	}
 	subCtx := &irFuncCtx{
 		c:              f.c,
 		prog:           &subProg,
 		vars:           subVars,
 		nextSlot:       &nextSlot,
 		expectedRet:    bodyExpectedRet,
-		retHint:        retHint,
+		retHint:        effRetHint,
 		isAsync:        isAsync,
 		isGenerator:    isGen,
 		constBoolConds: f.constBoolConds,
