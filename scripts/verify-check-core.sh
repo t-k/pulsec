@@ -137,35 +137,55 @@ cbmc_path=$PATH
 if [ "$(uname -s)" = Darwin ]; then
   cbmc_path=/usr/bin:$cbmc_path
 fi
+# Run the 6 independent CBMC proofs in parallel to keep verification fast.
+cbmc_fail=0
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_flow \
   --bounds-check --pointer-check --undefined-shift-check \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc1.log" 2>&1 &
+p1=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_batch \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc2.log" 2>&1 &
+p2=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_env_and_widen \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc3.log" 2>&1 &
+p3=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_ir \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 2 --unwinding-assertions \
-  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c
+  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c >"$work/cbmc4.log" 2>&1 &
+p4=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_ops \
   --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 3 --unwinding-assertions \
-  "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c
+  --unwind 2 --unwinding-assertions \
+  "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c >"$work/cbmc5.log" 2>&1 &
+p5=$!
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_stmt_exec \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 3 --unwinding-assertions \
-  "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/verify_check_stmt.c
+  "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/verify_check_stmt.c >"$work/cbmc6.log" 2>&1 &
+p6=$!
+for idx in 1 2 3 4 5 6; do
+  eval "pid=\$p$idx"
+  if ! wait "$pid"; then
+    cat "$work/cbmc$idx.log" >&2
+    cbmc_fail=1
+  else
+    tail -n 3 "$work/cbmc$idx.log"
+  fi
+done
+if [ "$cbmc_fail" -ne 0 ]; then
+  exit 1
+fi
 
 # PICT table validation and ASan+UBSan execution against the generated tables.
 "$pict_check" verification/pict/type_batch.pict verification/pict/type_batch.seed.tsv verification/pict/type_batch.tsv

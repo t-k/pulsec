@@ -28,9 +28,12 @@ inline_for_extraction let flag_readonly : (v:U8.t{U8.v v == 1}) = 1uy
 inline_for_extraction let flag_optional : (v:U8.t{U8.v v == 2}) = 2uy
 inline_for_extraction let invalid_id    : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 
+let is_object_kind (ka:U8.t) : Tot bool =
+  ka = tk_array || ka = tk_tuple || ka = tk_record || ka = tk_function || ka = tk_nominal
+
 let non_nullish_for_empty_obj (ka:U8.t) (ma:S.mask) : Tot bool =
   if ka = tk_prim || ka = tk_literal then S.disjoint ma 7uL
-  else ka = tk_array || ka = tk_tuple || ka = tk_record || ka = tk_function || ka = tk_nominal
+  else is_object_kind ka
 
 // Pure specification of atomic/leaf subtype relations (no recursion needed).
 let leaf_subtype
@@ -41,6 +44,7 @@ let leaf_subtype
   else if ka = tk_any then not (kb = tk_never)
   else if ka = tk_unknown then false
   else if kb = tk_record && db2 = 0ul then non_nullish_for_empty_obj ka ma
+  else if kb = tk_prim && S.subset 256uL mb && is_object_kind ka then true
   else if ka = tk_prim && kb = tk_prim then S.subset ma mb
   else if ka = tk_literal && kb = tk_literal then (ma = mb && da1 = db1 && da2 = db2)
   else if ka = tk_literal && kb = tk_prim then S.subset ma mb
@@ -115,6 +119,7 @@ fn find_prop
 
 // Fuel-bounded structural subtype checker over flat arena arrays.
 // Guaranteed memory-safe and terminating for all inputs.
+#push-options "--z3rlimit 20"
 fn rec is_subtype
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
@@ -484,3 +489,4 @@ fn rec is_subtype
     }
   }
 }
+#pop-options

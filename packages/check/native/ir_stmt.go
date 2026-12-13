@@ -1,0 +1,795 @@
+package main
+
+import (
+	"github.com/microsoft/typescript-go/internal/ast"
+)
+
+type irFuncCtx struct {
+	c           *irModuleChecker
+	prog        *stmtProgram
+	vars        map[string]*irVar
+	nextSlot    *uint32
+	expectedRet uint32
+	isAsync     bool
+	reqUse      uint32
+	inferredRet []uint32
+	inferRet    bool
+}
+
+func (f *irFuncCtx) cloneFlow() map[string]uint32 {
+	snap := make(map[string]uint32, len(f.vars))
+	for k, v := range f.vars {
+		snap[k] = v.flowTID
+	}
+	return snap
+}
+
+func (f *irFuncCtx) restoreFlow(snap map[string]uint32) {
+	for k, tid := range snap {
+		if v := f.vars[k]; v != nil {
+			v.flowTID = tid
+			f.prog.emit(opNarrow, v.slot, tid, 0)
+		}
+	}
+}
+
+func (f *irFuncCtx) joinFlow(a, b map[string]uint32) {
+	for k, v := range f.vars {
+		ta, okA := a[k]
+		tb, okB := b[k]
+		if okA && okB {
+			joined := ta
+			if ta != tb {
+				joined = f.c.addUnion(ta, tb)
+			}
+			v.flowTID = joined
+			f.prog.emit(opNarrow, v.slot, joined, 0)
+		}
+	}
+}
+
+func (f *irFuncCtx) declareVar(name string, declTID, initTID uint32, mutable bool) bool {
+	if f.vars[name] != nil {
+		return false
+	}
+	slot := *f.nextSlot
+	*f.nextSlot++
+	vf := f.reqUse
+	if mutable {
+		vf |= uint32(vfMutable)
+	}
+	f.vars[name] = &irVar{slot: slot, declTID: declTID, flowTID: initTID, mutable: mutable}
+	f.prog.emit(opDecl, slot, declTID, (initTID<<8)|vf)
+	return true
+}
+
+func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, depth int) bool {
+	if pat == nil || depth > 8 {
+		return false
+	}
+	switch pat.Kind {
+	case ast.KindIdentifier:
+		return f.declareVar(pat.Text(), rhsTID, rhsTID, mutable)
+	case ast.KindObjectBindingPattern:
+		for _, el := range pat.AsBindingPattern().Elements.Nodes {
+			be := el.AsBindingElement()
+			if be.DotDotDotToken != nil {
+				return false
+			}
+			propName := ""
+			if be.PropertyName != nil {
+				if !ast.IsIdentifier(be.PropertyName) && !ast.IsStringLiteral(be.PropertyName) {
+					return false
+				}
+				propName = be.PropertyName.Text()
+			} else if ast.IsIdentifier(be.Name()) {
+				propName = be.Name().Text()
+			} else {
+				return false
+			}
+			pt, ok := f.c.lookupProp(rhsTID, propName)
+			if !ok {
+				return false
+			}
+			if be.Initializer != nil {
+				defT, ok := f.lowerExpr(be.Initializer, depth+1)
+				if !ok {
+					return false
+				}
+				pt = f.c.addUnion(f.c.stripUndefined(pt), defT)
+			}
+			if !f.bindPattern(be.Name(), pt, mutable, depth+1) {
+				return false
+			}
+		}
+		return true
+	case ast.KindArrayBindingPattern:
+		for i, el := range pat.AsBindingPattern().Elements.Nodes {
+			if el.Kind == ast.KindOmittedExpression {
+				continue
+			}
+			be := el.AsBindingElement()
+			if be.DotDotDotToken != nil {
+				return false
+			}
+			idxTID := f.c.addNumberLiteral(string(rune('0' + i)))
+			if i >= 10 {
+				idxTID = f.c.tNumber
+			}
+			et, pf, ok := f.c.arena.checkIndex(rhsTID, idxTID, 32)
+			if !ok {
+				return false
+			}
+			if pf&flagOptional != 0 {
+				et = f.c.addUnion(et, f.c.tUndefined)
+			}
+			if be.Initializer != nil {
+				defT, ok := f.lowerExpr(be.Initializer, depth+1)
+				if !ok {
+					return false
+				}
+				et = f.c.addUnion(f.c.stripUndefined(et), defT)
+			}
+			if !f.bindPattern(be.Name(), et, mutable, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
+	if depth > 16 || len(stmts) > 256 {
+		return false, false
+	}
+	for i, s := range stmts {
+		ok, stop := f.lowerStmt(s, depth)
+		if !ok {
+			irTrace(f.c.file, "stmt[%d] kind=%v failed", i, s.Kind)
+			return false, false
+		}
+		if stop {
+			return i == len(stmts)-1, true
+		}
+	}
+	return true, false
+}
+
+func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
+	switch s.Kind {
+	case ast.KindEmptyStatement:
+		return true, false
+	case ast.KindBlock:
+		f.prog.emit(opScopePush, 0, 0, 0)
+		saved := make(map[string]*irVar, len(f.vars))
+		for k, v := range f.vars {
+			saved[k] = v
+		}
+		ok, stop := f.lowerBlock(s.Statements(), depth+1)
+		for k := range f.vars {
+			if _, existed := saved[k]; !existed {
+				delete(f.vars, k)
+			}
+		}
+		f.prog.emit(opScopePop, 0, 0, 0)
+		return ok, stop
+	case ast.KindVariableStatement:
+		if s.Modifiers() != nil {
+			return false, false
+		}
+		return f.lowerVarDeclList(s.AsVariableStatement().DeclarationList, depth), false
+	case ast.KindReturnStatement:
+		if s.Expression() == nil {
+			if f.inferRet {
+				f.inferredRet = append(f.inferredRet, f.c.tVoid)
+				f.prog.emit(opExit, 0, 0, 0)
+				return true, true
+			}
+			if f.expectedRet == f.c.tVoid || f.c.arena.isSubtype(f.c.tUndefined, f.expectedRet, 32) {
+				f.prog.emit(opExit, 0, 0, 0)
+				return true, true
+			}
+			return false, false
+		}
+		tid, ok := f.lowerExpr(s.Expression(), 0)
+		if !ok {
+			return false, false
+		}
+		if f.inferRet {
+			f.inferredRet = append(f.inferredRet, tid)
+		} else {
+			f.prog.emit(opCheckSubtype, tid, f.expectedRet, 0)
+		}
+		f.prog.emit(opExit, 0, 0, 0)
+		return true, true
+	case ast.KindThrowStatement:
+		if s.Expression() == nil {
+			return false, false
+		}
+		if _, ok := f.lowerExpr(s.Expression(), 0); !ok {
+			return false, false
+		}
+		f.prog.emit(opExit, 0, 0, 0)
+		return true, true
+	case ast.KindBreakStatement, ast.KindContinueStatement:
+		return true, true
+	case ast.KindExpressionStatement:
+		if _, ok := f.lowerExpr(s.Expression(), 0); !ok {
+			return false, false
+		}
+		return true, false
+	case ast.KindIfStatement:
+		ifStmt := s.AsIfStatement()
+		if _, ok := f.lowerExpr(ifStmt.Expression, 0); !ok {
+			return false, false
+		}
+		before := f.cloneFlow()
+
+		// Then branch with positive narrowing
+		f.applyPositiveNarrow(ifStmt.Expression)
+		f.prog.emit(opScopePush, 0, 0, 0)
+		thenOK, thenStop := f.lowerBranchStmt(ifStmt.ThenStatement, depth+1)
+		f.prog.emit(opScopePop, 0, 0, 0)
+		if !thenOK {
+			return false, false
+		}
+		afterThen := f.cloneFlow()
+
+		// Restore pre-if state for else/fallthrough with negated narrowing
+		f.restoreFlow(before)
+		if thenStop {
+			f.prog.emit(opSetReachable, 1, 0, 0)
+		}
+		if ifStmt.ElseStatement != nil {
+			f.applyNegatedNarrow(ifStmt.Expression)
+			f.prog.emit(opScopePush, 0, 0, 0)
+			elseOK, elseStop := f.lowerBranchStmt(ifStmt.ElseStatement, depth+1)
+			f.prog.emit(opScopePop, 0, 0, 0)
+			if !elseOK {
+				return false, false
+			}
+			afterElse := f.cloneFlow()
+			if thenStop && elseStop {
+				return true, true
+			}
+			if elseStop {
+				f.prog.emit(opSetReachable, 1, 0, 0)
+				f.restoreFlow(afterThen)
+			} else if !thenStop {
+				f.joinFlow(afterThen, afterElse)
+			}
+			return true, false
+		}
+		if thenStop {
+			f.applyNegatedNarrow(ifStmt.Expression)
+		} else {
+			f.joinFlow(afterThen, before)
+		}
+		return true, false
+	case ast.KindWhileStatement:
+		ws := s.AsWhileStatement()
+		if _, ok := f.lowerExpr(ws.Expression, 0); !ok {
+			return false, false
+		}
+		f.prog.emit(opScopePush, 0, 0, 0)
+		ok, _ := f.lowerBranchStmt(ws.Statement, depth+1)
+		f.prog.emit(opScopePop, 0, 0, 0)
+		f.prog.emit(opSetReachable, 1, 0, 0)
+		return ok, false
+	case ast.KindForStatement:
+		fs := s.AsForStatement()
+		f.prog.emit(opScopePush, 0, 0, 0)
+		saved := make(map[string]*irVar, len(f.vars))
+		for k, v := range f.vars {
+			saved[k] = v
+		}
+		if fs.Initializer != nil {
+			if fs.Initializer.Kind == ast.KindVariableDeclarationList {
+				if !f.lowerVarDeclList(fs.Initializer, depth+1) {
+					return false, false
+				}
+			} else if _, ok := f.lowerExpr(fs.Initializer, 0); !ok {
+				return false, false
+			}
+		}
+		if fs.Condition != nil {
+			if _, ok := f.lowerExpr(fs.Condition, 0); !ok {
+				return false, false
+			}
+		}
+		if fs.Incrementor != nil {
+			if _, ok := f.lowerExpr(fs.Incrementor, 0); !ok {
+				return false, false
+			}
+		}
+		ok, _ := f.lowerBranchStmt(fs.Statement, depth+1)
+		for k := range f.vars {
+			if _, existed := saved[k]; !existed {
+				delete(f.vars, k)
+			}
+		}
+		f.prog.emit(opScopePop, 0, 0, 0)
+		f.prog.emit(opSetReachable, 1, 0, 0)
+		return ok, false
+	case ast.KindForOfStatement:
+		fos := s.AsForInOrOfStatement()
+		iterT, ok := f.lowerExpr(fos.Expression, 0)
+		if !ok {
+			return false, false
+		}
+		elT := f.c.tUnknown
+		if int(iterT) < len(f.c.arena.kinds) {
+			switch f.c.arena.kinds[iterT] {
+			case tkArray:
+				elT = f.c.arena.dataA[iterT]
+			case tkTuple:
+				st, cnt := f.c.arena.dataA[iterT], f.c.arena.dataB[iterT]
+				if cnt > 0 {
+					elT = f.c.addUnion(f.c.arena.elems[st : st+cnt]...)
+				}
+			case tkPrim:
+				if f.c.arena.masks[iterT] == irMaskString {
+					elT = f.c.tString
+				}
+			case tkNominal:
+				if f.c.arena.dataA[iterT] == f.c.nominals["Uint8Array"] {
+					elT = f.c.tNumber
+				} else if arg := uint32(f.c.arena.masks[iterT]); arg != invalidIRID && int(arg) < len(f.c.arena.kinds) {
+					elT = arg
+				}
+			}
+		}
+		f.prog.emit(opScopePush, 0, 0, 0)
+		saved := make(map[string]*irVar, len(f.vars))
+		for k, v := range f.vars {
+			saved[k] = v
+		}
+		if fos.Initializer.Kind == ast.KindVariableDeclarationList {
+			ds := fos.Initializer.AsVariableDeclarationList().Declarations.Nodes
+			if len(ds) != 1 {
+				return false, false
+			}
+			isLet := (fos.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
+			if !f.bindPattern(ds[0].Name(), elT, isLet, depth+1) {
+				return false, false
+			}
+		} else {
+			return false, false
+		}
+		ok, _ = f.lowerBranchStmt(fos.Statement, depth+1)
+		for k := range f.vars {
+			if _, existed := saved[k]; !existed {
+				delete(f.vars, k)
+			}
+		}
+		f.prog.emit(opScopePop, 0, 0, 0)
+		f.prog.emit(opSetReachable, 1, 0, 0)
+		return ok, false
+	case ast.KindSwitchStatement:
+		sw := s.AsSwitchStatement()
+		discT, ok := f.lowerExpr(sw.Expression, 0)
+		if !ok {
+			return false, false
+		}
+		_ = discT
+		hasDefault := false
+		allStop := true
+		for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
+			if cl.Kind == ast.KindDefaultClause {
+				hasDefault = true
+			} else if cl.Kind == ast.KindCaseClause {
+				ct, ok := f.lowerExpr(cl.AsCaseOrDefaultClause().Expression, 0)
+				if !ok {
+					return false, false
+				}
+				if !f.c.arena.checkBinaryOp(bopEq, discT, ct, 32) {
+					return false, false
+				}
+			}
+			f.prog.emit(opScopePush, 0, 0, 0)
+			cOK, cStop := f.lowerBlock(cl.Statements(), depth+1)
+			f.prog.emit(opScopePop, 0, 0, 0)
+			if !cOK {
+				return false, false
+			}
+			if !cStop {
+				allStop = false
+			} else {
+				f.prog.emit(opSetReachable, 1, 0, 0)
+			}
+		}
+		return true, hasDefault && allStop
+	case ast.KindTryStatement:
+		tr := s.AsTryStatement()
+		if !ast.IsBlock(tr.TryBlock) {
+			return false, false
+		}
+		f.prog.emit(opScopePush, 0, 0, 0)
+		ok, tryStop := f.lowerBlock(tr.TryBlock.Statements(), depth+1)
+		f.prog.emit(opScopePop, 0, 0, 0)
+		if !ok {
+			return false, false
+		}
+		catchStop := false
+		if tr.CatchClause != nil {
+			cc := tr.CatchClause.AsCatchClause()
+			if !ast.IsBlock(cc.Block) {
+				return false, false
+			}
+			if tryStop {
+				f.prog.emit(opSetReachable, 1, 0, 0)
+			}
+			f.prog.emit(opScopePush, 0, 0, 0)
+			var catchName string
+			if cc.VariableDeclaration != nil {
+				vd := cc.VariableDeclaration.AsVariableDeclaration()
+				if !ast.IsIdentifier(vd.Name()) || vd.Type != nil {
+					return false, false
+				}
+				catchName = vd.Name().Text()
+				if !f.declareVar(catchName, f.c.tUnknown, f.c.tUnknown, false) {
+					return false, false
+				}
+			}
+			ok, catchStop = f.lowerBlock(cc.Block.Statements(), depth+1)
+			if catchName != "" {
+				delete(f.vars, catchName)
+			}
+			f.prog.emit(opScopePop, 0, 0, 0)
+			if !ok {
+				return false, false
+			}
+		}
+		if tr.FinallyBlock != nil {
+			if !ast.IsBlock(tr.FinallyBlock) {
+				return false, false
+			}
+			f.prog.emit(opSetReachable, 1, 0, 0)
+			f.prog.emit(opScopePush, 0, 0, 0)
+			fOK, _ := f.lowerBlock(tr.FinallyBlock.Statements(), depth+1)
+			f.prog.emit(opScopePop, 0, 0, 0)
+			if !fOK {
+				return false, false
+			}
+		}
+		if tryStop && catchStop {
+			return true, true
+		}
+		f.prog.emit(opSetReachable, 1, 0, 0)
+		return true, false
+	}
+	return false, false
+}
+
+func (f *irFuncCtx) lowerBranchStmt(stmt *ast.Node, depth int) (bool, bool) {
+	if ast.IsBlock(stmt) {
+		return f.lowerBlock(stmt.Statements(), depth)
+	}
+	return f.lowerStmt(stmt, depth)
+}
+
+func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
+	ds := list.AsVariableDeclarationList().Declarations.Nodes
+	flags := list.Flags & ast.NodeFlagsBlockScoped
+	if flags != ast.NodeFlagsConst && flags != ast.NodeFlagsLet {
+		return false
+	}
+	isLet := flags == ast.NodeFlagsLet
+	for _, d := range ds {
+		if d.AsVariableDeclaration().ExclamationToken != nil {
+			return false
+		}
+		if !ast.IsIdentifier(d.Name()) {
+			if d.Initializer() == nil || d.Type() != nil {
+				return false
+			}
+			rhs, ok := f.lowerExpr(d.Initializer(), 0)
+			if !ok {
+				return false
+			}
+			if !f.bindPattern(d.Name(), rhs, isLet, depth) {
+				return false
+			}
+			continue
+		}
+		name := d.Name().Text()
+		var declTID, initTID uint32
+		if d.Type() != nil {
+			var ok bool
+			declTID, ok = f.c.lowerTypeNode(f.c.file, d.Type(), 0)
+			if !ok {
+				return false
+			}
+		}
+		if d.Initializer() != nil {
+			var ok bool
+			initTID, ok = f.lowerExpr(d.Initializer(), 0)
+			if !ok {
+				return false
+			}
+			if d.Type() == nil {
+				declTID = initTID
+			}
+		} else {
+			if !isLet || d.Type() == nil {
+				return false
+			}
+			initTID = declTID
+		}
+		if !f.declareVar(name, declTID, initTID, isLet) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
+	if cond == nil {
+		return
+	}
+	if ast.IsBinaryExpression(cond) {
+		be := cond.AsBinaryExpression()
+		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken || be.OperatorToken.Kind == ast.KindExclamationEqualsToken {
+			f.narrowNullishCmp(be.Left, be.Right, be.OperatorToken.Kind == ast.KindExclamationEqualsToken)
+			f.narrowNullishCmp(be.Right, be.Left, be.OperatorToken.Kind == ast.KindExclamationEqualsToken)
+		}
+		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
+			f.narrowTypeofCmp(be.Left, be.Right, false)
+			f.narrowTypeofCmp(be.Right, be.Left, false)
+		}
+		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
+			f.narrowTypeofCmp(be.Left, be.Right, true)
+			f.narrowTypeofCmp(be.Right, be.Left, true)
+		}
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Left) && ast.IsIdentifier(be.Right) {
+			f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), false)
+		}
+	}
+	if ast.IsCallExpression(cond) {
+		f.narrowTypePredicateCall(cond.AsCallExpression(), false)
+	}
+	if ast.IsIdentifier(cond) {
+		if v := f.vars[cond.Text()]; v != nil {
+			narrowed := f.c.stripNullish(v.flowTID, irMaskNullish)
+			if narrowed != v.flowTID && narrowed != f.c.tNever {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+		}
+	}
+}
+
+func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
+	if cond == nil {
+		return
+	}
+	if ast.IsPrefixUnaryExpression(cond) && cond.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
+		inner := cond.AsPrefixUnaryExpression().Operand
+		if ast.IsIdentifier(inner) {
+			if v := f.vars[inner.Text()]; v != nil {
+				narrowed := f.c.stripNullish(v.flowTID, irMaskNullish)
+				if narrowed != v.flowTID && narrowed != f.c.tNever {
+					v.flowTID = narrowed
+					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				}
+			}
+			return
+		}
+		if ast.IsCallExpression(inner) {
+			f.narrowTypePredicateCall(inner.AsCallExpression(), false)
+			if len(inner.Arguments()) == 1 {
+				arg := inner.Arguments()[0]
+				if ast.IsPropertyAccessExpression(arg) && ast.IsIdentifier(arg.Expression()) && ast.IsIdentifier(arg.Name()) {
+					f.narrowRecordPropNonNullish(arg.Expression().Text(), arg.Name().Text())
+				}
+			}
+		}
+		return
+	}
+	if ast.IsBinaryExpression(cond) {
+		be := cond.AsBinaryExpression()
+		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken {
+			f.narrowNullishCmp(be.Left, be.Right, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
+			f.narrowNullishCmp(be.Right, be.Left, be.OperatorToken.Kind == ast.KindEqualsEqualsToken)
+		}
+		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
+			f.narrowTypeofCmp(be.Left, be.Right, true)
+			f.narrowTypeofCmp(be.Right, be.Left, true)
+		}
+		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
+			f.narrowTypeofCmp(be.Left, be.Right, false)
+			f.narrowTypeofCmp(be.Right, be.Left, false)
+		}
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Left) && ast.IsIdentifier(be.Right) {
+			f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), true)
+		}
+	}
+}
+
+func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
+	mask := uint64(0)
+	if ast.IsIdentifier(other) && other.Text() == "undefined" {
+		mask = irMaskUndefined
+	} else if other.Kind == ast.KindNullKeyword {
+		mask = irMaskNull
+	} else {
+		return
+	}
+	if loose {
+		mask = irMaskNullish
+	}
+	if ast.IsIdentifier(expr) {
+		if v := f.vars[expr.Text()]; v != nil {
+			narrowed := f.c.stripNullish(v.flowTID, mask)
+			if narrowed != v.flowTID && narrowed != f.c.tNever {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+		}
+	}
+}
+
+func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
+	if lhs.Kind != ast.KindTypeOfExpression || !ast.IsStringLiteral(rhs) {
+		return
+	}
+	target := lhs.AsTypeOfExpression().Expression
+	if !ast.IsIdentifier(target) {
+		return
+	}
+	v := f.vars[target.Text()]
+	if v == nil {
+		return
+	}
+	var targetTID uint32
+	var mask uint64
+	switch rhs.Text() {
+	case "string":
+		targetTID, mask = f.c.tString, irMaskString
+	case "number":
+		targetTID, mask = f.c.tNumber, irMaskNumber
+	case "boolean":
+		targetTID, mask = f.c.tBoolean, irMaskBoolean
+	case "undefined":
+		targetTID, mask = f.c.tUndefined, irMaskUndefined
+	case "symbol":
+		targetTID, mask = f.c.tSymbol, irMaskSymbol
+	case "bigint":
+		targetTID, mask = f.c.tBigInt, irMaskBigInt
+	default:
+		return
+	}
+	if negated {
+		narrowed := f.c.stripPrimMask(v.flowTID, mask)
+		if narrowed != v.flowTID && narrowed != f.c.tNever {
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
+		}
+		return
+	}
+	v.flowTID = targetTID
+	f.prog.emit(opNarrow, v.slot, targetTID, 0)
+}
+
+func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
+	v := f.vars[varName]
+	if v == nil {
+		return
+	}
+	if negated {
+		narrowed := f.c.stripNominal(v.flowTID, className)
+		if narrowed != v.flowTID && narrowed != f.c.tNever {
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
+		}
+		return
+	}
+	var targetTID uint32
+	switch className {
+	case "Uint8Array":
+		targetTID = f.c.tUint8Array
+	case "ArrayBuffer":
+		targetTID = f.c.tArrayBuffer
+	case "Error", "TypeError", "RangeError", "SyntaxError":
+		targetTID = f.c.tError
+	case "RegExp":
+		targetTID = f.c.tRegExp
+	default:
+		return
+	}
+	v.flowTID = targetTID
+	f.prog.emit(opNarrow, v.slot, targetTID, 0)
+}
+
+func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, negated bool) {
+	if negated || !ast.IsIdentifier(ce.Expression) || len(ce.Arguments.Nodes) == 0 {
+		return
+	}
+	if !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
+		return
+	}
+	v := f.vars[ce.Arguments.Nodes[0].Text()]
+	if v == nil {
+		return
+	}
+	name := ce.Expression.Text()
+	decl := f.c.imported[name]
+	declFile := f.c.importFile[name]
+	if decl == nil || declFile == nil {
+		return
+	}
+	fnNode := decl
+	if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
+		(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
+		fnNode = decl.Initializer()
+	}
+	if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
+		return
+	}
+	tp := fnNode.Type().AsTypePredicateNode()
+	if tp.Type == nil {
+		return
+	}
+	// Bind explicit type arguments if present (e.g. isKeyObject<ExtractableKeyObject>(key))
+	tps := fnNode.TypeParameters()
+	prevEnv := f.c.typeParamEnv
+	if len(tps) > 0 {
+		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+		for k, val := range prevEnv {
+			newEnv[k] = val
+		}
+		var typeArgs []*ast.Node
+		if ce.TypeArguments != nil {
+			typeArgs = ce.TypeArguments.Nodes
+		}
+		for i, param := range tps {
+			tpDecl := param.AsTypeParameterDeclaration()
+			var bound uint32 = f.c.tUnknown
+			if i < len(typeArgs) {
+				if at, ok := f.c.lowerTypeNode(f.c.file, typeArgs[i], 0); ok {
+					bound = at
+				}
+			} else if tpDecl.DefaultType != nil {
+				if dt, ok := f.c.lowerTypeNode(declFile, tpDecl.DefaultType, 0); ok {
+					bound = dt
+				}
+			}
+			newEnv[param.Name().Text()] = bound
+		}
+		f.c.typeParamEnv = newEnv
+		defer func() { f.c.typeParamEnv = prevEnv }()
+	}
+	predTID, ok := f.c.lowerTypeNode(declFile, tp.Type, 0)
+	if !ok {
+		return
+	}
+	v.flowTID = predTID
+	f.prog.emit(opNarrow, v.slot, predTID, 0)
+}
+
+func (f *irFuncCtx) narrowRecordPropNonNullish(varName, propName string) {
+	v := f.vars[varName]
+	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[v.flowTID] != tkRecord {
+		return
+	}
+	kid := f.c.internKey(propName)
+	start, count := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	newStart := uint32(len(f.c.arena.propKeys))
+	for i := uint32(0); i < count; i++ {
+		idx := start + i
+		pk := f.c.arena.propKeys[idx]
+		pt := f.c.arena.propTypes[idx]
+		pf := f.c.arena.propFlags[idx]
+		if pk == kid {
+			pt = f.c.stripNullish(pt, irMaskNullish)
+			pf &^= flagOptional
+		}
+		f.c.arena.propKeys = append(f.c.arena.propKeys, pk)
+		f.c.arena.propTypes = append(f.c.arena.propTypes, pt)
+		f.c.arena.propFlags = append(f.c.arena.propFlags, pf)
+	}
+	narrowed := f.c.arena.addNode(tkRecord, 0, 0, newStart, count)
+	v.flowTID = narrowed
+	f.prog.emit(opNarrow, v.slot, narrowed, 0)
+}

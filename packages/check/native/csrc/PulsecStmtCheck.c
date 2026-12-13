@@ -55,12 +55,17 @@ bool PulsecStmtCheck_disjoint(uint64_t a, uint64_t b)
   return r == 0ULL;
 }
 
+bool PulsecStmtCheck_is_object_kind(uint8_t ka)
+{
+  return ka == 5U || ka == 6U || ka == 9U || ka == 10U || ka == 11U;
+}
+
 bool PulsecStmtCheck_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma)
 {
   if (ka == 3U || ka == 4U)
     return PulsecStmtCheck_disjoint(ma, 7ULL);
   else
-    return ka == 5U || ka == 6U || ka == 9U || ka == 10U || ka == 11U;
+    return PulsecStmtCheck_is_object_kind(ka);
 }
 
 bool PulsecStmtCheck_subset(uint64_t a, uint64_t b)
@@ -93,6 +98,8 @@ PulsecStmtCheck_leaf_subtype(
     return false;
   else if (kb == 9U && db2 == 0U)
     return PulsecStmtCheck_non_nullish_for_empty_obj(ka, ma);
+  else if (kb == 3U && PulsecStmtCheck_subset(256ULL, mb) && PulsecStmtCheck_is_object_kind(ka))
+    return true;
   else if (ka == 3U && kb == 3U)
     return PulsecStmtCheck_subset(ma, mb);
   else if (ka == 4U && kb == 4U)

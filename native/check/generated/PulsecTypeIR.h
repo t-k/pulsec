@@ -26,6 +26,8 @@ uint64_t PulsecTypeIR_intersect(uint64_t a, uint64_t b);
 
 bool PulsecTypeIR_disjoint(uint64_t a, uint64_t b);
 
+bool PulsecTypeIR_is_object_kind(uint8_t ka);
+
 bool PulsecTypeIR_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma);
 
 bool PulsecTypeIR_subset(uint64_t a, uint64_t b);

@@ -86,12 +86,17 @@ bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b)
   return r == 0ULL;
 }
 
+bool PulsecTypeOps_is_object_kind(uint8_t ka)
+{
+  return ka == 5U || ka == 6U || ka == 9U || ka == 10U || ka == 11U;
+}
+
 bool PulsecTypeOps_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma)
 {
   if (ka == 3U || ka == 4U)
     return PulsecTypeOps_disjoint(ma, 7ULL);
   else
-    return ka == 5U || ka == 6U || ka == 9U || ka == 10U || ka == 11U;
+    return PulsecTypeOps_is_object_kind(ka);
 }
 
 bool
@@ -118,6 +123,8 @@ PulsecTypeOps_leaf_subtype(
     return false;
   else if (kb == 9U && db2 == 0U)
     return PulsecTypeOps_non_nullish_for_empty_obj(ka, ma);
+  else if (kb == 3U && PulsecTypeOps_subset(256ULL, mb) && PulsecTypeOps_is_object_kind(ka))
+    return true;
   else if (ka == 3U && kb == 3U)
     return PulsecTypeOps_subset(ma, mb);
   else if (ka == 4U && kb == 4U)

@@ -23,6 +23,8 @@ uint64_t PulsecStmtCheck_intersect(uint64_t a, uint64_t b);
 
 bool PulsecStmtCheck_disjoint(uint64_t a, uint64_t b);
 
+bool PulsecStmtCheck_is_object_kind(uint8_t ka);
+
 bool PulsecStmtCheck_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma);
 
 bool PulsecStmtCheck_subset(uint64_t a, uint64_t b);

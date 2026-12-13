@@ -34,6 +34,8 @@ PulsecTypeOps_find_prop(
 
 bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b);
 
+bool PulsecTypeOps_is_object_kind(uint8_t ka);
+
 bool PulsecTypeOps_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma);
 
 bool

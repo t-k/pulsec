@@ -1,0 +1,1278 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+)
+
+func (c *irModuleChecker) internKey(name string) uint32 {
+	if id, ok := c.keys[name]; ok {
+		return id
+	}
+	id := uint32(len(c.keys) + 1)
+	c.keys[name] = id
+	c.keyNames[id] = name
+	return id
+}
+
+func (c *irModuleChecker) internNominal(name string, baseTID, argTID uint32) uint32 {
+	symID, ok := c.nominals[name]
+	if !ok {
+		symID = uint32(len(c.nominals) + 1)
+		c.nominals[name] = symID
+	}
+	return c.arena.addNode(tkNominal, 0, uint64(argTID), symID, baseTID)
+}
+
+func (c *irModuleChecker) addUnion(members ...uint32) uint32 {
+	if len(members) == 0 {
+		return c.tNever
+	}
+	// Deduplicate and flatten immediate unions.
+	flat := make([]uint32, 0, len(members))
+	seen := make(map[uint32]bool, len(members))
+	var add func(uint32)
+	add = func(tid uint32) {
+		if tid == c.tNever {
+			return
+		}
+		if int(tid) < len(c.arena.kinds) && c.arena.kinds[tid] == tkUnion {
+			st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+			for i := uint32(0); i < cnt; i++ {
+				add(c.arena.elems[st+i])
+			}
+			return
+		}
+		if !seen[tid] {
+			seen[tid] = true
+			flat = append(flat, tid)
+		}
+	}
+	for _, m := range members {
+		add(m)
+	}
+	if len(flat) == 0 {
+		return c.tNever
+	}
+	if len(flat) == 1 {
+		return flat[0]
+	}
+	start := uint32(len(c.arena.elems))
+	c.arena.elems = append(c.arena.elems, flat...)
+	return c.arena.addNode(tkUnion, 0, 0, start, uint32(len(flat)))
+}
+
+func (c *irModuleChecker) addIntersection(members ...uint32) uint32 {
+	if len(members) == 0 {
+		return c.tNever
+	}
+	if len(members) == 1 {
+		return members[0]
+	}
+	start := uint32(len(c.arena.elems))
+	c.arena.elems = append(c.arena.elems, members...)
+	return c.arena.addNode(tkIntersection, 0, 0, start, uint32(len(members)))
+}
+
+func (c *irModuleChecker) addStringLiteral(val string) uint32 {
+	return c.arena.addNode(tkLiteral, 0, irMaskString, c.internKey(val), 0)
+}
+
+func (c *irModuleChecker) addNumberLiteral(text string) uint32 {
+	var id uint32
+	if n, err := strconv.ParseUint(text, 10, 32); err == nil {
+		id = uint32(n)
+	} else {
+		id = c.internKey("num:" + text)
+	}
+	return c.arena.addNode(tkLiteral, 0, irMaskNumber, id, 0)
+}
+
+func (c *irModuleChecker) addBoolLiteral(val bool) uint32 {
+	id := uint32(0)
+	if val {
+		id = 1
+	}
+	return c.arena.addNode(tkLiteral, 0, irMaskBoolean, id, 0)
+}
+
+func (c *irModuleChecker) addRecordKeys(propKeys []uint32, propTIDs []uint32, propFlags []uint8) uint32 {
+	start := uint32(len(c.arena.propKeys))
+	c.arena.propKeys = append(c.arena.propKeys, propKeys...)
+	c.arena.propTypes = append(c.arena.propTypes, propTIDs...)
+	c.arena.propFlags = append(c.arena.propFlags, propFlags...)
+	return c.arena.addNode(tkRecord, 0, 0, start, uint32(len(propKeys)))
+}
+
+func (c *irModuleChecker) addRecord(propNames []string, propTIDs []uint32, propFlags []uint8) uint32 {
+	pKeys := make([]uint32, len(propNames))
+	for i, name := range propNames {
+		pKeys[i] = c.internKey(name)
+	}
+	return c.addRecordKeys(pKeys, propTIDs, propFlags)
+}
+
+func (c *irModuleChecker) addFuncType(paramTIDs []uint32, reqCount uint64, retTID uint32, hasRest bool) uint32 {
+	start := uint32(len(c.arena.elems))
+	c.arena.elems = append(c.arena.elems, paramTIDs...)
+	c.arena.elems = append(c.arena.elems, retTID)
+	var fl uint8
+	if hasRest {
+		fl |= flagRest
+	}
+	return c.arena.addNode(tkFunction, fl, reqCount, start, uint32(len(paramTIDs)))
+}
+
+func (c *irModuleChecker) unwrapPromise(tid uint32) (uint32, bool) {
+	if int(tid) >= len(c.arena.kinds) {
+		return 0, false
+	}
+	if c.arena.kinds[tid] == tkNominal && c.arena.dataA[tid] == c.nominals["Promise"] {
+		arg := uint32(c.arena.masks[tid])
+		if arg != invalidIRID && int(arg) < len(c.arena.kinds) {
+			return arg, true
+		}
+	}
+	return 0, false
+}
+
+// lookupProp delegates property resolution to the verified PulsecTypeOps C core.
+func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
+	// Primitive built-in property shapes (string.length, etc.)
+	if int(tid) < len(c.arena.kinds) {
+		k := c.arena.kinds[tid]
+		if (k == tkPrim || k == tkLiteral) && c.arena.masks[tid] == irMaskString {
+			if pt, ok := c.lookupProp(c.tStringProto, name); ok {
+				return pt, true
+			}
+		}
+		if k == tkArray || k == tkTuple {
+			if pt, ok := c.lookupArrayProp(tid, name); ok {
+				return pt, true
+			}
+		}
+	}
+	kid := c.internKey(name)
+	pt, pf, ok := c.arena.lookupProp(tid, kid, 32)
+	if !ok {
+		return 0, false
+	}
+	if pf&flagOptional != 0 {
+		pt = c.addUnion(pt, c.tUndefined)
+	}
+	return pt, true
+}
+
+func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, bool) {
+	elTID := c.tUnknown
+	if c.arena.kinds[arrTID] == tkArray {
+		elTID = c.arena.dataA[arrTID]
+	} else if c.arena.kinds[arrTID] == tkTuple {
+		st, cnt := c.arena.dataA[arrTID], c.arena.dataB[arrTID]
+		if cnt > 0 {
+			elTID = c.addUnion(c.arena.elems[st : st+cnt]...)
+		}
+	}
+	switch name {
+	case "length":
+		return c.tNumber, true
+	case "includes":
+		return c.addFuncType([]uint32{elTID, c.tNumber}, 1, c.tBoolean, false), true
+	case "indexOf", "lastIndexOf":
+		return c.addFuncType([]uint32{elTID, c.tNumber}, 1, c.tNumber, false), true
+	case "push", "unshift":
+		return c.addFuncType([]uint32{elTID}, 0, c.tNumber, true), true
+	case "pop", "shift":
+		return c.addFuncType(nil, 0, c.addUnion(elTID, c.tUndefined), false), true
+	case "join":
+		return c.addFuncType([]uint32{c.tString}, 0, c.tString, false), true
+	case "slice":
+		return c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.arena.addNode(tkArray, 0, 0, elTID, 0), false), true
+	case "concat":
+		return c.addFuncType([]uint32{c.addUnion(elTID, c.arena.addNode(tkArray, 0, 0, elTID, 0))}, 0, c.arena.addNode(tkArray, 0, 0, elTID, 0), true), true
+	case "reverse":
+		return c.addFuncType(nil, 0, arrTID, false), true
+	case "at":
+		return c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(elTID, c.tUndefined), false), true
+	}
+	return 0, false
+}
+
+func (c *irModuleChecker) stripPrimMask(tid uint32, maskToStrip uint64) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return tid
+	}
+	k := c.arena.kinds[tid]
+	if k == tkPrim || k == tkLiteral {
+		m := verifiedExclude(c.arena.masks[tid], maskToStrip)
+		if m == 0 {
+			return c.tNever
+		}
+		if m == c.arena.masks[tid] {
+			return tid
+		}
+		return c.arena.addNode(tkPrim, 0, m, 0, 0)
+	}
+	if k == tkUnion {
+		start, count := c.arena.dataA[tid], c.arena.dataB[tid]
+		var kept []uint32
+		for i := uint32(0); i < count; i++ {
+			m := c.stripPrimMask(c.arena.elems[start+i], maskToStrip)
+			if m != c.tNever {
+				kept = append(kept, m)
+			}
+		}
+		return c.addUnion(kept...)
+	}
+	return tid
+}
+
+func (c *irModuleChecker) stripNullish(tid uint32, maskToStrip uint64) uint32 {
+	return c.stripPrimMask(tid, maskToStrip)
+}
+
+func (c *irModuleChecker) stripNominal(tid uint32, symName string) uint32 {
+	symID, ok := c.nominals[symName]
+	if !ok || int(tid) >= len(c.arena.kinds) {
+		return tid
+	}
+	if c.arena.kinds[tid] == tkNominal && c.arena.dataA[tid] == symID {
+		return c.tNever
+	}
+	if c.arena.kinds[tid] == tkUnion {
+		start, count := c.arena.dataA[tid], c.arena.dataB[tid]
+		var kept []uint32
+		for i := uint32(0); i < count; i++ {
+			m := c.stripNominal(c.arena.elems[start+i], symName)
+			if m != c.tNever {
+				kept = append(kept, m)
+			}
+		}
+		return c.addUnion(kept...)
+	}
+	return tid
+}
+
+func (c *irModuleChecker) stripUndefined(tid uint32) uint32 {
+	return c.stripNullish(tid, irMaskUndefined)
+}
+
+func (c *irModuleChecker) initStdlibTypes() {
+	// String.prototype minimal verified shape
+	strToStr := c.addFuncType(nil, 0, c.tString, false)
+	strOptNum := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tString, false)
+	strPred := c.addFuncType([]uint32{c.tString, c.tNumber}, 1, c.tBoolean, false)
+	strIdx := c.addFuncType([]uint32{c.tString, c.tNumber}, 1, c.tNumber, false)
+	strSplit := c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.tNumber}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false)
+	strReplace := c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.tString}, 2, c.tString, false)
+	strNum := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
+	strCharAt := c.addFuncType([]uint32{c.tNumber}, 1, c.tString, false)
+	c.tStringProto = c.addRecord(
+		[]string{"length", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "slice", "substring", "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "charCodeAt", "codePointAt", "charAt", "at", "padStart", "padEnd", "repeat", "toString"},
+		[]uint32{c.tNumber, strToStr, strToStr, strToStr, strToStr, strToStr, strOptNum, strOptNum, strPred, strPred, strPred, strIdx, strIdx, strSplit, strReplace, strReplace, strNum, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), strCharAt, c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tString, c.tUndefined), false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber, c.tString}, 1, c.tString, false), c.addFuncType([]uint32{c.tNumber}, 1, c.tString, false), strToStr},
+		make([]uint8, 24),
+	)
+
+	// ArrayBuffer & Uint8Array minimal verified shapes
+	abRec := c.addRecord(
+		[]string{"byteLength", "slice"},
+		[]uint32{c.tNumber, c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tUnknown, false)},
+		[]uint8{flagReadonly, 0},
+	)
+	c.tArrayBuffer = c.internNominal("ArrayBuffer", abRec, invalidIRID)
+	// Self-referential Uint8Array
+	u8Base := c.addRecordKeys(
+		[]uint32{c.internKey("length"), c.internKey("byteLength"), c.internKey("byteOffset"), c.internKey("buffer"), c.internKey("set"), c.internKey("subarray"), c.internKey("slice"), c.internKey("fill"), c.internKey("at"), keyIndexNumber},
+		[]uint32{c.tNumber, c.tNumber, c.tNumber, c.tArrayBuffer, c.addFuncType([]uint32{c.tObject, c.tNumber}, 1, c.tVoid, false), c.tAny, c.tAny, c.addFuncType([]uint32{c.tNumber, c.tNumber, c.tNumber}, 1, c.tAny, false), c.addFuncType([]uint32{c.tNumber}, 1, c.addUnion(c.tNumber, c.tUndefined), false), c.tNumber},
+		[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0, 0, 0, 0},
+	)
+	c.tUint8Array = c.internNominal("Uint8Array", u8Base, invalidIRID)
+	// Patch subarray/slice return types to tUint8Array
+	u8SliceFn := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
+	st := c.arena.dataA[u8Base]
+	c.arena.propTypes[st+5] = u8SliceFn
+	c.arena.propTypes[st+6] = u8SliceFn
+
+	// RegExp
+	rxRec := c.addRecord(
+		[]string{"test", "exec", "source", "flags", "lastIndex"},
+		[]uint32{c.addFuncType([]uint32{c.tString}, 1, c.tBoolean, false), c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.arena.addNode(tkArray, 0, 0, c.tString, 0), c.tNull), false), c.tString, c.tString, c.tNumber},
+		[]uint8{0, 0, flagReadonly, flagReadonly, 0},
+	)
+	c.tRegExp = c.internNominal("RegExp", rxRec, invalidIRID)
+
+	// Error
+	errRec := c.addRecord(
+		[]string{"name", "message", "stack", "cause"},
+		[]uint32{c.tString, c.tString, c.tString, c.tUnknown},
+		[]uint8{0, 0, flagOptional, flagOptional},
+	)
+	c.tError = c.internNominal("Error", errRec, invalidIRID)
+}
+
+func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth int) (uint32, bool) {
+	if n == nil || depth > 24 {
+		return 0, false
+	}
+	switch n.Kind {
+	case ast.KindNeverKeyword:
+		return c.tNever, true
+	case ast.KindAnyKeyword:
+		return c.tAny, true
+	case ast.KindUnknownKeyword:
+		return c.tUnknown, true
+	case ast.KindVoidKeyword:
+		return c.tVoid, true
+	case ast.KindUndefinedKeyword:
+		return c.tUndefined, true
+	case ast.KindNullKeyword:
+		return c.tNull, true
+	case ast.KindBooleanKeyword:
+		return c.tBoolean, true
+	case ast.KindNumberKeyword:
+		return c.tNumber, true
+	case ast.KindStringKeyword:
+		return c.tString, true
+	case ast.KindSymbolKeyword:
+		return c.tSymbol, true
+	case ast.KindBigIntKeyword:
+		return c.tBigInt, true
+	case ast.KindObjectKeyword:
+		return c.tObject, true
+	case ast.KindTypePredicate:
+		tp := n.AsTypePredicateNode()
+		if tp.Type != nil {
+			if _, ok := c.lowerTypeNode(f, tp.Type, depth+1); !ok {
+				return 0, false
+			}
+		}
+		if tp.AssertsModifier != nil {
+			return c.tVoid, true
+		}
+		return c.tBoolean, true
+	case ast.KindLiteralType:
+		lit := n.AsLiteralTypeNode().Literal
+		switch lit.Kind {
+		case ast.KindNullKeyword:
+			return c.tNull, true
+		case ast.KindTrueKeyword:
+			return c.addBoolLiteral(true), true
+		case ast.KindFalseKeyword:
+			return c.addBoolLiteral(false), true
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+			return c.addStringLiteral(lit.Text()), true
+		case ast.KindNumericLiteral:
+			return c.addNumberLiteral(lit.Text()), true
+		case ast.KindPrefixUnaryExpression:
+			pu := lit.AsPrefixUnaryExpression()
+			if pu.Operator == ast.KindMinusToken && ast.IsNumericLiteral(pu.Operand) {
+				return c.addNumberLiteral("-" + pu.Operand.Text()), true
+			}
+		}
+	case ast.KindParenthesizedType:
+		return c.lowerTypeNode(f, n.Type(), depth+1)
+	case ast.KindUnionType:
+		var members []uint32
+		for _, part := range n.AsUnionTypeNode().Types.Nodes {
+			tid, ok := c.lowerTypeNode(f, part, depth+1)
+			if !ok {
+				return 0, false
+			}
+			members = append(members, tid)
+		}
+		return c.addUnion(members...), true
+	case ast.KindIntersectionType:
+		var members []uint32
+		for _, part := range n.AsIntersectionTypeNode().Types.Nodes {
+			tid, ok := c.lowerTypeNode(f, part, depth+1)
+			if !ok {
+				return 0, false
+			}
+			members = append(members, tid)
+		}
+		return c.addIntersection(members...), true
+	case ast.KindConditionalType:
+		ct := n.AsConditionalTypeNode()
+		if ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeQuery && ct.FalseType != nil {
+			return c.lowerTypeNode(f, ct.FalseType, depth+1)
+		}
+		checkT, ok1 := c.lowerTypeNode(f, ct.CheckType, depth+1)
+		extT, ok2 := c.lowerTypeNode(f, ct.ExtendsType, depth+1)
+		if ok1 && ok2 {
+			if c.arena.isSubtype(checkT, extT, 32) {
+				return c.lowerTypeNode(f, ct.TrueType, depth+1)
+			}
+			return c.lowerTypeNode(f, ct.FalseType, depth+1)
+		}
+		return 0, false
+	case ast.KindArrayType:
+		el, ok := c.lowerTypeNode(f, n.AsArrayTypeNode().ElementType, depth+1)
+		if !ok {
+			return 0, false
+		}
+		return c.arena.addNode(tkArray, 0, 0, el, 0), true
+	case ast.KindTypeOperator:
+		op := n.AsTypeOperatorNode()
+		if op.Operator == ast.KindReadonlyKeyword {
+			inner, ok := c.lowerTypeNode(f, op.Type, depth+1)
+			if !ok {
+				return 0, false
+			}
+			if int(inner) < len(c.arena.flags) && (c.arena.kinds[inner] == tkArray || c.arena.kinds[inner] == tkTuple) {
+				c.arena.flags[inner] |= flagReadonly
+			}
+			return inner, true
+		}
+		if op.Operator == ast.KindKeyOfKeyword {
+			inner, ok := c.lowerTypeNode(f, op.Type, depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.evalKeyOf(inner), true
+		}
+	case ast.KindIndexedAccessType:
+		ia := n.AsIndexedAccessTypeNode()
+		objT, ok1 := c.lowerTypeNode(f, ia.ObjectType, depth+1)
+		idxT, ok2 := c.lowerTypeNode(f, ia.IndexType, depth+1)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		el, pf, ok := c.arena.checkIndex(objT, idxT, 32)
+		if !ok {
+			return 0, false
+		}
+		if pf&flagOptional != 0 {
+			el = c.addUnion(el, c.tUndefined)
+		}
+		return el, true
+	case ast.KindTupleType:
+		elems := n.AsTupleTypeNode().Elements.Nodes
+		members := make([]uint32, 0, len(elems))
+		for _, el := range elems {
+			et := el
+			opt := false
+			if el.Kind == ast.KindNamedTupleMember {
+				ntm := el.AsNamedTupleMember()
+				et = ntm.Type
+				opt = ntm.QuestionToken != nil
+			} else if el.Kind == ast.KindOptionalType {
+				et = el.Type()
+				opt = true
+			}
+			tid, ok := c.lowerTypeNode(f, et, depth+1)
+			if !ok {
+				return 0, false
+			}
+			if opt {
+				tid = c.addUnion(tid, c.tUndefined)
+			}
+			members = append(members, tid)
+		}
+		start := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, members...)
+		return c.arena.addNode(tkTuple, 0, 0, start, uint32(len(members))), true
+	case ast.KindFunctionType:
+		return c.lowerSignatureType(f, n, n.AsFunctionTypeNode().Type, depth+1)
+	case ast.KindConstructorType:
+		return c.lowerSignatureType(f, n, n.AsConstructorTypeNode().Type, depth+1)
+	case ast.KindTypeLiteral:
+		return c.lowerMembers(f, n.Members(), depth+1)
+	case ast.KindTypeReference:
+		ref := n.AsTypeReferenceNode()
+		if ast.IsQualifiedName(ref.TypeName) {
+			qn := ref.TypeName.AsQualifiedName()
+			if !ast.IsIdentifier(qn.Left) || !ast.IsIdentifier(qn.Right) {
+				return 0, false
+			}
+			nsFile := c.resolveNamespace(f, qn.Left.Text())
+			if nsFile == nil {
+				return 0, false
+			}
+			if f == c.file {
+				c.importUsed[qn.Left.Text()] = true
+			}
+			return c.resolveDeclaredType(nsFile, qn.Right.Text(), n.TypeArguments(), depth+1)
+		}
+		if ast.IsIdentifier(ref.TypeName) {
+			name := ref.TypeName.Text()
+			if tpTID, ok := c.typeParamEnv[name]; ok {
+				return tpTID, true
+			}
+			if tid, ok := c.lowerBuiltinTypeRef(f, name, n.TypeArguments(), depth+1); ok {
+				return tid, true
+			}
+			if tid, ok := c.resolveDeclaredType(f, name, n.TypeArguments(), depth+1); ok {
+				return tid, true
+			}
+		}
+	}
+	irTrace(f, "lowerTypeNode failed kind=%v text=%q", n.Kind, strings.TrimSpace(f.Text()[n.Pos():n.End()]))
+	return 0, false
+}
+
+func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
+	switch name {
+	case "Promise":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.internNominal("Promise", invalidIRID, arg), true
+		}
+	case "Array", "ReadonlyArray":
+		if len(typeArgs) == 1 {
+			el, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			var fl uint8
+			if name == "ReadonlyArray" {
+				fl = flagReadonly
+			}
+			return c.arena.addNode(tkArray, fl, 0, el, 0), true
+		}
+	case "Partial":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.makeRecordFlag(arg, flagOptional, true), true
+		}
+	case "Required":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.makeRecordFlag(arg, flagOptional, false), true
+		}
+	case "Readonly":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.makeRecordFlag(arg, flagReadonly, true), true
+		}
+	case "Omit", "Pick":
+		if len(typeArgs) == 2 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			keySet, ok := collectStringLiteralKeys(typeArgs[1])
+			if !ok {
+				return 0, false
+			}
+			return c.filterRecord(arg, keySet, name == "Pick"), true
+		}
+	case "Record":
+		if len(typeArgs) == 2 {
+			valT, ok := c.lowerTypeNode(f, typeArgs[1], depth+1)
+			if !ok {
+				return 0, false
+			}
+			if keySet, ok := collectStringLiteralKeys(typeArgs[0]); ok {
+				pKeys := make([]uint32, 0, len(keySet))
+				pTIDs := make([]uint32, 0, len(keySet))
+				pFlags := make([]uint8, 0, len(keySet))
+				for k := range keySet {
+					pKeys = append(pKeys, c.internKey(k))
+					pTIDs = append(pTIDs, valT)
+					pFlags = append(pFlags, 0)
+				}
+				return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+			}
+			return c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0}), true
+		}
+	case "NonNullable":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			return c.stripNullish(arg, irMaskNullish), true
+		}
+	case "Uint8Array":
+		if len(typeArgs) <= 1 {
+			return c.tUint8Array, true
+		}
+	case "ArrayBuffer", "ArrayBufferLike":
+		if len(typeArgs) == 0 {
+			return c.tArrayBuffer, true
+		}
+	case "RegExp":
+		if len(typeArgs) == 0 {
+			return c.tRegExp, true
+		}
+	case "Error", "TypeError", "RangeError", "SyntaxError":
+		if len(typeArgs) == 0 {
+			return c.tError, true
+		}
+	case "TextDecoder":
+		if len(typeArgs) == 0 {
+			rec := c.addRecord(
+				[]string{"decode", "encoding", "fatal", "ignoreBOM"},
+				[]uint32{c.addFuncType([]uint32{c.addUnion(c.tUint8Array, c.tArrayBuffer), c.tObject}, 0, c.tString, false), c.tString, c.tBoolean, c.tBoolean},
+				[]uint8{0, flagReadonly, flagReadonly, flagReadonly},
+			)
+			return c.internNominal("TextDecoder", rec, invalidIRID), true
+		}
+	case "TextEncoder":
+		if len(typeArgs) == 0 {
+			rec := c.addRecord(
+				[]string{"encode", "encodeInto", "encoding"},
+				[]uint32{
+					c.addFuncType([]uint32{c.tString}, 0, c.tUint8Array, false),
+					c.addFuncType([]uint32{c.tString, c.tUint8Array}, 2, c.addRecord([]string{"read", "written"}, []uint32{c.tNumber, c.tNumber}, []uint8{0, 0}), false),
+					c.tString,
+				},
+				[]uint8{0, 0, flagReadonly},
+			)
+			return c.internNominal("TextEncoder", rec, invalidIRID), true
+		}
+	case "CryptoKey":
+		if len(typeArgs) == 0 {
+			rec := c.addRecord(
+				[]string{"type", "extractable", "algorithm", "usages"},
+				[]uint32{
+					c.addUnion(c.addStringLiteral("public"), c.addStringLiteral("private"), c.addStringLiteral("secret")),
+					c.tBoolean,
+					c.addRecord([]string{"name"}, []uint32{c.tString}, []uint8{0}),
+					c.arena.addNode(tkArray, 0, 0, c.tString, 0),
+				},
+				[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly},
+			)
+			return c.internNominal("CryptoKey", rec, invalidIRID), true
+		}
+	case "SubtleCrypto":
+		if len(typeArgs) == 0 {
+			anyPromise := c.internNominal("Promise", invalidIRID, c.tAny)
+			fnAny := c.addFuncType([]uint32{c.tUnknown}, 0, anyPromise, true)
+			rec := c.addRecord(
+				[]string{"encrypt", "decrypt", "sign", "verify", "digest", "generateKey", "deriveKey", "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"},
+				[]uint32{fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny, fnAny},
+				make([]uint8, 12),
+			)
+			return c.internNominal("SubtleCrypto", rec, invalidIRID), true
+		}
+	case "KeyUsage":
+		if len(typeArgs) == 0 {
+			return c.tString, true
+		}
+	case "Map":
+		if len(typeArgs) == 2 {
+			kt, ok1 := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			vt, ok2 := c.lowerTypeNode(f, typeArgs[1], depth+1)
+			if ok1 && ok2 {
+				mapRec := c.addRecord(
+					[]string{"size", "get", "set", "has", "delete", "clear"},
+					[]uint32{
+						c.tNumber,
+						c.addFuncType([]uint32{kt}, 1, c.addUnion(vt, c.tUndefined), false),
+						c.addFuncType([]uint32{kt, vt}, 2, c.tObject, false),
+						c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
+						c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
+						c.addFuncType(nil, 0, c.tVoid, false),
+					},
+					[]uint8{flagReadonly, 0, 0, 0, 0, 0},
+				)
+				return c.internNominal("Map", mapRec, vt), true
+			}
+		}
+	case "Set":
+		if len(typeArgs) == 1 {
+			vt, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if ok {
+				setRec := c.addRecord(
+					[]string{"size", "add", "has", "delete", "clear"},
+					[]uint32{
+						c.tNumber,
+						c.addFuncType([]uint32{vt}, 1, c.tObject, false),
+						c.addFuncType([]uint32{vt}, 1, c.tBoolean, false),
+						c.addFuncType([]uint32{vt}, 1, c.tBoolean, false),
+						c.addFuncType(nil, 0, c.tVoid, false),
+					},
+					[]uint8{flagReadonly, 0, 0, 0, 0},
+				)
+				return c.internNominal("Set", setRec, vt), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Node, retNode *ast.Node, depth int) (uint32, bool) {
+	tps := sigNode.TypeParameters()
+	if len(tps) > 0 {
+		prevEnv := c.typeParamEnv
+		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+		for k, v := range prevEnv {
+			newEnv[k] = v
+		}
+		for _, tp := range tps {
+			tpDecl := tp.AsTypeParameterDeclaration()
+			var bound uint32 = c.tUnknown
+			if tpDecl.DefaultType != nil {
+				if dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1); ok {
+					bound = dt
+				}
+			} else if tpDecl.Constraint != nil {
+				if ct, ok := c.lowerTypeNode(f, tpDecl.Constraint, depth+1); ok {
+					bound = ct
+				}
+			}
+			newEnv[tp.Name().Text()] = bound
+		}
+		c.typeParamEnv = newEnv
+		defer func() { c.typeParamEnv = prevEnv }()
+	}
+	params := sigNode.Parameters()
+	pTIDs := make([]uint32, 0, len(params))
+	req := uint64(0)
+	hasRest := false
+	for _, p := range params {
+		pd := p.AsParameterDeclaration()
+		var pt uint32
+		if p.Type() != nil {
+			var ok bool
+			pt, ok = c.lowerTypeNode(f, p.Type(), depth+1)
+			if !ok {
+				return 0, false
+			}
+		} else if p.Initializer() != nil {
+			switch p.Initializer().Kind {
+			case ast.KindTrueKeyword, ast.KindFalseKeyword:
+				pt = c.tBoolean
+			case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+				pt = c.tString
+			case ast.KindNumericLiteral:
+				pt = c.tNumber
+			default:
+				return 0, false
+			}
+		} else {
+			return 0, false
+		}
+		if pd.DotDotDotToken != nil {
+			hasRest = true
+			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkArray {
+				pt = c.arena.dataA[pt]
+			}
+		} else if p.QuestionToken() != nil || p.Initializer() != nil {
+			pt = c.addUnion(pt, c.tUndefined)
+		} else {
+			req++
+		}
+		pTIDs = append(pTIDs, pt)
+	}
+	rt := c.tVoid
+	if retNode != nil {
+		var ok bool
+		rt, ok = c.lowerTypeNode(f, retNode, depth+1)
+		if !ok {
+			return 0, false
+		}
+	}
+	return c.addFuncType(pTIDs, req, rt, hasRest), true
+}
+
+func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, depth int) (uint32, bool) {
+	var pKeys []uint32
+	var pTIDs []uint32
+	var pFlags []uint8
+	for _, m := range members {
+		switch m.Kind {
+		case ast.KindPropertySignature:
+			ps := m.AsPropertySignatureDeclaration()
+			if !ast.IsIdentifier(ps.Name()) && !ast.IsStringLiteral(ps.Name()) {
+				return 0, false
+			}
+			pt := c.tAny
+			if ps.Type != nil {
+				var ok bool
+				pt, ok = c.lowerTypeNode(f, ps.Type, depth+1)
+				if !ok {
+					return 0, false
+				}
+			}
+			var fl uint8
+			if ps.QuestionToken() != nil {
+				fl |= flagOptional
+			}
+			if hasModifier(m, ast.KindReadonlyKeyword) {
+				fl |= flagReadonly
+			}
+			pKeys = append(pKeys, c.internKey(ps.Name().Text()))
+			pTIDs = append(pTIDs, pt)
+			pFlags = append(pFlags, fl)
+		case ast.KindMethodSignature:
+			ms := m.AsMethodSignatureDeclaration()
+			if !ast.IsIdentifier(ms.Name()) && !ast.IsStringLiteral(ms.Name()) {
+				return 0, false
+			}
+			ft, ok := c.lowerSignatureType(f, m, ms.Type, depth+1)
+			if !ok {
+				return 0, false
+			}
+			var fl uint8
+			if ms.QuestionToken() != nil {
+				fl |= flagOptional
+			}
+			pKeys = append(pKeys, c.internKey(ms.Name().Text()))
+			pTIDs = append(pTIDs, ft)
+			pFlags = append(pFlags, fl)
+		case ast.KindIndexSignature:
+			isig := m.AsIndexSignatureDeclaration()
+			params := m.Parameters()
+			if len(params) == 1 && params[0].Type() != nil && isig.Type != nil {
+				var idxKey uint32
+				switch params[0].Type().Kind {
+				case ast.KindStringKeyword:
+					idxKey = keyIndexString
+				case ast.KindNumberKeyword:
+					idxKey = keyIndexNumber
+				}
+				if idxKey != 0 {
+					vt, ok := c.lowerTypeNode(f, isig.Type, depth+1)
+					if !ok {
+						return 0, false
+					}
+					pKeys = append(pKeys, idxKey)
+					pTIDs = append(pTIDs, vt)
+					pFlags = append(pFlags, 0)
+				}
+			}
+		default:
+			return 0, false
+		}
+	}
+	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+}
+
+func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return c.tNever
+	}
+	rec := tid
+	if c.arena.kinds[rec] == tkNominal && c.arena.dataB[rec] != invalidIRID {
+		rec = c.arena.dataB[rec]
+	}
+	if c.arena.kinds[rec] != tkRecord {
+		return c.tString
+	}
+	st, cnt := c.arena.dataA[rec], c.arena.dataB[rec]
+	members := make([]uint32, 0, cnt)
+	for i := uint32(0); i < cnt; i++ {
+		k := c.arena.propKeys[st+i]
+		if k == keyIndexString {
+			members = append(members, c.tString)
+		} else if k == keyIndexNumber {
+			members = append(members, c.tNumber)
+		} else {
+			members = append(members, c.arena.addNode(tkLiteral, 0, irMaskString, k, 0))
+		}
+	}
+	return c.addUnion(members...)
+}
+
+func (c *irModuleChecker) makeRecordFlag(tid uint32, flag uint8, set bool) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return tid
+	}
+	rec := tid
+	if c.arena.kinds[rec] == tkNominal && c.arena.dataB[rec] != invalidIRID {
+		rec = c.arena.dataB[rec]
+	}
+	if c.arena.kinds[rec] != tkRecord {
+		return tid
+	}
+	start, count := c.arena.dataA[rec], c.arena.dataB[rec]
+	newStart := uint32(len(c.arena.propKeys))
+	for i := uint32(0); i < count; i++ {
+		idx := start + i
+		fl := c.arena.propFlags[idx]
+		if set {
+			fl |= flag
+		} else {
+			fl &^= flag
+		}
+		c.arena.propKeys = append(c.arena.propKeys, c.arena.propKeys[idx])
+		c.arena.propTypes = append(c.arena.propTypes, c.arena.propTypes[idx])
+		c.arena.propFlags = append(c.arena.propFlags, fl)
+	}
+	return c.arena.addNode(tkRecord, 0, 0, newStart, count)
+}
+
+func (c *irModuleChecker) filterRecord(tid uint32, keySet map[string]bool, keep bool) uint32 {
+	if int(tid) >= len(c.arena.kinds) {
+		return tid
+	}
+	rec := tid
+	if c.arena.kinds[rec] == tkNominal && c.arena.dataB[rec] != invalidIRID {
+		rec = c.arena.dataB[rec]
+	}
+	if c.arena.kinds[rec] != tkRecord {
+		return tid
+	}
+	wantedIDs := map[uint32]bool{}
+	for k := range keySet {
+		if id, ok := c.keys[k]; ok {
+			wantedIDs[id] = true
+		}
+	}
+	start, count := c.arena.dataA[rec], c.arena.dataB[rec]
+	newStart := uint32(len(c.arena.propKeys))
+	newCount := uint32(0)
+	for i := uint32(0); i < count; i++ {
+		idx := start + i
+		inSet := wantedIDs[c.arena.propKeys[idx]]
+		if inSet == keep {
+			c.arena.propKeys = append(c.arena.propKeys, c.arena.propKeys[idx])
+			c.arena.propTypes = append(c.arena.propTypes, c.arena.propTypes[idx])
+			c.arena.propFlags = append(c.arena.propFlags, c.arena.propFlags[idx])
+			newCount++
+		}
+	}
+	return c.arena.addNode(tkRecord, 0, 0, newStart, newCount)
+}
+
+func collectStringLiteralKeys(n *ast.Node) (map[string]bool, bool) {
+	if n == nil {
+		return nil, false
+	}
+	if n.Kind == ast.KindParenthesizedType {
+		return collectStringLiteralKeys(n.Type())
+	}
+	if n.Kind == ast.KindLiteralType && n.AsLiteralTypeNode().Literal.Kind == ast.KindStringLiteral {
+		return map[string]bool{n.AsLiteralTypeNode().Literal.Text(): true}, true
+	}
+	if n.Kind == ast.KindUnionType {
+		out := map[string]bool{}
+		for _, part := range n.AsUnionTypeNode().Types.Nodes {
+			sub, ok := collectStringLiteralKeys(part)
+			if !ok {
+				return nil, false
+			}
+			for k := range sub {
+				out[k] = true
+			}
+		}
+		return out, len(out) > 0
+	}
+	return nil, false
+}
+
+func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
+	if f == nil || depth > 24 {
+		return 0, false
+	}
+	decl := uniqueExport(f, name)
+	declFile := f
+	if decl == nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) == 1 {
+		d := f.Locals[name].Declarations[0]
+		if ast.IsImportSpecifier(d) {
+			impDecl := d.Parent.Parent.Parent
+			if ast.IsImportDeclaration(impDecl) {
+				target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
+				if target != nil {
+					decl = uniqueExport(target, originalName(d))
+					declFile = target
+				}
+			}
+		} else {
+			decl = d
+		}
+	}
+	if decl == nil {
+		irTrace(f, "resolveDeclaredType: %s not found", name)
+		return 0, false
+	}
+	if len(typeArgs) == 0 {
+		if cached, ok := c.typeCache[decl]; ok {
+			return cached, true
+		}
+	}
+	// Generic type parameter binding if typeArgs are provided.
+	tps := decl.TypeParameters()
+	if len(tps) > 0 {
+		if len(typeArgs) > len(tps) {
+			return 0, false
+		}
+		prevEnv := c.typeParamEnv
+		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+		for k, v := range prevEnv {
+			newEnv[k] = v
+		}
+		for i, tp := range tps {
+			tpDecl := tp.AsTypeParameterDeclaration()
+			var argTID uint32
+			if i < len(typeArgs) {
+				var ok bool
+				argTID, ok = c.lowerTypeNode(f, typeArgs[i], depth+1)
+				if !ok {
+					return 0, false
+				}
+			} else if tpDecl.DefaultType != nil {
+				var ok bool
+				argTID, ok = c.lowerTypeNode(declFile, tpDecl.DefaultType, depth+1)
+				if !ok {
+					return 0, false
+				}
+			} else {
+				return 0, false
+			}
+			// Verify generic constraint via PulsecTypeIR.isSubtype!
+			if tpDecl.Constraint != nil {
+				constraintTID, ok := c.lowerTypeNode(declFile, tpDecl.Constraint, depth+1)
+				if !ok || !c.arena.isSubtype(argTID, constraintTID, 32) {
+					return 0, false
+				}
+			}
+			newEnv[tp.Name().Text()] = argTID
+		}
+		c.typeParamEnv = newEnv
+		defer func() { c.typeParamEnv = prevEnv }()
+	} else if len(typeArgs) > 0 {
+		return 0, false
+	}
+
+	switch decl.Kind {
+	case ast.KindTypeAliasDeclaration:
+		tid, ok := c.lowerTypeNode(declFile, decl.Type(), depth+1)
+		if !ok {
+			return 0, false
+		}
+		if len(typeArgs) == 0 && len(tps) == 0 {
+			c.typeCache[decl] = tid
+		}
+		return tid, true
+	case ast.KindInterfaceDeclaration:
+		// Reserve a nominal placeholder before recursing so self-referential interfaces (fluent builders) terminate.
+		placeholder := c.internNominal(name, invalidIRID, invalidIRID)
+		if len(typeArgs) == 0 && len(tps) == 0 {
+			c.typeCache[decl] = placeholder
+		}
+		recTID, ok := c.lowerInterface(declFile, decl, depth+1)
+		if !ok {
+			if len(typeArgs) == 0 && len(tps) == 0 {
+				delete(c.typeCache, decl)
+			}
+			return 0, false
+		}
+		// Patch placeholder's base to recTID so recursive references resolve structurally too.
+		c.arena.dataB[placeholder] = recTID
+		if len(typeArgs) == 0 && len(tps) == 0 {
+			c.typeCache[decl] = recTID
+		}
+		return recTID, true
+	case ast.KindClassDeclaration:
+		clsTID := c.internNominal(name, c.tObject, invalidIRID)
+		if len(typeArgs) == 0 && len(tps) == 0 {
+			c.typeCache[decl] = clsTID
+		}
+		return clsTID, true
+	}
+	return 0, false
+}
+
+func (c *irModuleChecker) resolveNamespace(f *ast.SourceFile, nsName string) *ast.SourceFile {
+	if f == c.file {
+		return c.namespaces[nsName]
+	}
+	if f == nil || f.Locals[nsName] == nil || len(f.Locals[nsName].Declarations) != 1 {
+		return nil
+	}
+	d := f.Locals[nsName].Declarations[0]
+	if !ast.IsNamespaceImport(d) {
+		return nil
+	}
+	impDecl := d.Parent.Parent
+	if !ast.IsImportDeclaration(impDecl) {
+		return nil
+	}
+	return resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
+}
+
+func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, depth int) (uint32, bool) {
+	if depth > 24 {
+		return 0, false
+	}
+	var pKeys []uint32
+	var pTIDs []uint32
+	var pFlags []uint8
+	seen := map[uint32]int{}
+	addProps := func(file *ast.SourceFile, members []*ast.Node) bool {
+		for _, m := range members {
+			switch m.Kind {
+			case ast.KindPropertySignature:
+				ps := m.AsPropertySignatureDeclaration()
+				if !ast.IsIdentifier(ps.Name()) && !ast.IsStringLiteral(ps.Name()) {
+					return false
+				}
+				kid := c.internKey(ps.Name().Text())
+				if _, exists := seen[kid]; exists {
+					continue
+				}
+				pt := c.tAny
+				if ps.Type != nil {
+					var ok bool
+					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
+					if !ok {
+						irTrace(file, "interface prop %s failed", ps.Name().Text())
+						return false
+					}
+				}
+				var fl uint8
+				if ps.QuestionToken() != nil {
+					fl |= flagOptional
+				}
+				if hasModifier(m, ast.KindReadonlyKeyword) {
+					fl |= flagReadonly
+				}
+				seen[kid] = len(pKeys)
+				pKeys = append(pKeys, kid)
+				pTIDs = append(pTIDs, pt)
+				pFlags = append(pFlags, fl)
+			case ast.KindMethodSignature:
+				ms := m.AsMethodSignatureDeclaration()
+				if !ast.IsIdentifier(ms.Name()) && !ast.IsStringLiteral(ms.Name()) {
+					return false
+				}
+				kid := c.internKey(ms.Name().Text())
+				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
+				if !ok {
+					return false
+				}
+				if idx, exists := seen[kid]; exists {
+					// Merge overloaded method signatures into an intersection!
+					pTIDs[idx] = c.addIntersection(pTIDs[idx], ft)
+					continue
+				}
+				var fl uint8
+				if ms.QuestionToken() != nil {
+					fl |= flagOptional
+				}
+				seen[kid] = len(pKeys)
+				pKeys = append(pKeys, kid)
+				pTIDs = append(pTIDs, ft)
+				pFlags = append(pFlags, fl)
+			case ast.KindIndexSignature:
+				isig := m.AsIndexSignatureDeclaration()
+				params := m.Parameters()
+				if len(params) == 1 && params[0].Type() != nil && isig.Type != nil {
+					var idxKey uint32
+					switch params[0].Type().Kind {
+					case ast.KindStringKeyword:
+						idxKey = keyIndexString
+					case ast.KindNumberKeyword:
+						idxKey = keyIndexNumber
+					}
+					if idxKey != 0 {
+						if _, exists := seen[idxKey]; !exists {
+							vt, ok := c.lowerTypeNode(file, isig.Type, depth+1)
+							if !ok {
+								return false
+							}
+							seen[idxKey] = len(pKeys)
+							pKeys = append(pKeys, idxKey)
+							pTIDs = append(pTIDs, vt)
+							pFlags = append(pFlags, 0)
+						}
+					}
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !addProps(f, decl.Members()) {
+		return 0, false
+	}
+	for _, base := range ast.GetExtendsHeritageClauseElements(decl) {
+		var bDecl *ast.Node
+		bFile := f
+		bName := ""
+		nameNode := ast.GetHeritageClauseElementName(base)
+		if nameNode != nil && ast.IsIdentifier(nameNode) {
+			bName = nameNode.Text()
+		} else if nameNode != nil && ast.IsPropertyAccessExpression(nameNode) {
+			pa := nameNode.AsPropertyAccessExpression()
+			if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+				ns := c.resolveNamespace(f, pa.Expression.Text())
+				if ns == nil {
+					return 0, false
+				}
+				if f == c.file {
+					c.importUsed[pa.Expression.Text()] = true
+				}
+				bFile = ns
+				bName = pa.Name().Text()
+			}
+		} else if nameNode != nil && ast.IsQualifiedName(nameNode) {
+			qn := nameNode.AsQualifiedName()
+			if ast.IsIdentifier(qn.Left) && ast.IsIdentifier(qn.Right) {
+				ns := c.resolveNamespace(f, qn.Left.Text())
+				if ns == nil {
+					return 0, false
+				}
+				if f == c.file {
+					c.importUsed[qn.Left.Text()] = true
+				}
+				bFile = ns
+				bName = qn.Right.Text()
+			}
+		}
+		if bName == "" {
+			irTrace(f, "lowerInterface: non-ident base kind=%v", base.Kind)
+			return 0, false
+		}
+		if len(base.TypeArguments()) > 0 {
+			// Generic base interface: resolve and merge properties.
+			bt, ok := c.resolveDeclaredType(bFile, bName, base.TypeArguments(), depth+1)
+			if !ok || int(bt) >= len(c.arena.kinds) || c.arena.kinds[bt] != tkRecord {
+				return 0, false
+			}
+			st, cnt := c.arena.dataA[bt], c.arena.dataB[bt]
+			for i := uint32(0); i < cnt; i++ {
+				kid := c.arena.propKeys[st+i]
+				if _, exists := seen[kid]; !exists {
+					seen[kid] = len(pKeys)
+					pKeys = append(pKeys, kid)
+					pTIDs = append(pTIDs, c.arena.propTypes[st+i])
+					pFlags = append(pFlags, c.arena.propFlags[st+i])
+				}
+			}
+			continue
+		}
+		bDecl = uniqueExport(bFile, bName)
+		if bDecl == nil && bFile.Locals[bName] != nil && len(bFile.Locals[bName].Declarations) == 1 {
+			d := bFile.Locals[bName].Declarations[0]
+			if ast.IsImportSpecifier(d) {
+				impDecl := d.Parent.Parent.Parent
+				if ast.IsImportDeclaration(impDecl) {
+					target := resolvedLocalTarget(c.program, bFile, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
+					if target != nil {
+						bDecl = uniqueExport(target, originalName(d))
+						bFile = target
+					}
+				}
+			} else {
+				bDecl = d
+			}
+		}
+		if bDecl == nil || !ast.IsInterfaceDeclaration(bDecl) {
+			irTrace(f, "lowerInterface: base %s not interface", bName)
+			return 0, false
+		}
+		if !addProps(bFile, bDecl.Members()) {
+			return 0, false
+		}
+	}
+	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+}
