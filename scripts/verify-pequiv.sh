@@ -20,6 +20,7 @@ run_pair() {
     --bytes "$bytes"
 }
 
+run_pair pequiv_tmt_simd_scan        16 64
 run_pair pequiv_tmt_ascii_line_run   16 64
 run_pair pequiv_tmt_ascii_line_count 16 256
 run_pair pequiv_tmt_comment_run      17 256

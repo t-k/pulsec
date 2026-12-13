@@ -1058,7 +1058,9 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		f.scopeDepth--
 		f.prog.emit(opScopePop, 0, 0, 0)
 		for k := range f.vars {
-			if _, existed := savedTry[k]; !existed {
+			if orig, existed := savedTry[k]; existed {
+				f.vars[k] = orig
+			} else {
 				delete(f.vars, k)
 			}
 		}
@@ -1107,7 +1109,9 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				}
 			}
 			for k := range f.vars {
-				if _, existed := savedCatch[k]; !existed {
+				if orig, existed := savedCatch[k]; existed {
+					f.vars[k] = orig
+				} else {
 					delete(f.vars, k)
 				}
 			}
@@ -1352,6 +1356,9 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 		be := cond.AsBinaryExpression()
 		if (be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken) &&
 			be.Left.Kind == ast.KindTypeOfExpression && ast.IsStringLiteral(be.Right) {
+			if ast.IsElementAccessExpression(be.Left.AsTypeOfExpression().Expression) {
+				f.narrowTypeofCmp(be.Left, be.Right, false)
+			}
 			if key := propAccessKey(be.Left.AsTypeOfExpression().Expression); key != "" {
 				if curT, ok := f.peekPropType(be.Left.AsTypeOfExpression().Expression); ok {
 					switch be.Right.Text() {
@@ -1621,6 +1628,16 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				}
 			} else {
 				f.narrowRecordPropNonNullish(cond.Expression().Text(), cond.Name().Text())
+				if f.vars[cond.Expression().Text()] == nil {
+					if key := propAccessKey(cond); key != "" {
+						if curT, okP := f.peekPropType(cond); okP {
+							pn := f.c.stripNullish(curT, irMaskNullish|irMaskVoid)
+							if pn != curT && pn != f.c.tNever {
+								f.setPropNarrow(key, pn)
+							}
+						}
+					}
+				}
 			}
 		} else if ast.IsPropertyAccessExpression(cond.Expression()) && cond.Expression().Expression().Kind == ast.KindThisKeyword && ast.IsIdentifier(cond.Expression().Name()) {
 			// `if (this.state.matched)` -> narrow discriminated union property `this.state` on `this` where `.matched` is truthy (not literal `false`).
@@ -1678,6 +1695,11 @@ func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
 		}
 		if t, ok := f.c.moduleVals[e.Text()]; ok {
 			return t, true
+		}
+		if decl := f.c.imported[e.Text()]; decl != nil {
+			if t, ok := f.c.resolveDeclValueType(f.c.importFile[e.Text()], decl); ok {
+				return t, true
+			}
 		}
 		return 0, false
 	}
@@ -2601,7 +2623,7 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID = f.c.tUint8Array
 	case "ArrayBuffer":
 		targetTID = f.c.tArrayBuffer
-	case "Error", "TypeError", "RangeError", "SyntaxError":
+	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		targetTID = f.c.tError
 	case "Date":
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, "Date", nil, 0)
@@ -2616,7 +2638,16 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData", "ReadableStream":
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0)
 	default:
-		return
+		if className == "String" || className == "Number" || className == "Boolean" || className == "Object" || className == "Function" || className == "Array" {
+			return
+		}
+		if resolved, okR := f.c.resolveDeclaredTypeIn(f.c.file, f.c.file, className, nil, 0); okR {
+			targetTID = resolved
+		} else if bt, okB := f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0); okB {
+			targetTID = bt
+		} else {
+			return
+		}
 	}
 	if v.flowTID != f.c.tAny && f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
 		return
@@ -2739,11 +2770,27 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 		}
 		return
 	}
-	if !ast.IsIdentifier(ce.Expression) || !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
+	if !ast.IsIdentifier(ce.Expression) {
 		return
 	}
-	v := f.vars[ce.Arguments.Nodes[0].Text()]
-	if v == nil {
+	arg0 := ce.Arguments.Nodes[0]
+	var v *irVar
+	var propKey string
+	var curFlow uint32
+	if ast.IsIdentifier(arg0) {
+		v = f.vars[arg0.Text()]
+		if v == nil {
+			return
+		}
+		curFlow = v.flowTID
+	} else if key := propAccessKey(arg0); key != "" {
+		var okP bool
+		curFlow, okP = f.peekPropType(arg0)
+		if !okP {
+			return
+		}
+		propKey = key
+	} else {
 		return
 	}
 	name := ce.Expression.Text()
@@ -2804,16 +2851,17 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	if !ok {
 		return
 	}
-	if v.flowTID == f.c.tAny {
+	if curFlow == f.c.tAny {
 		if predTID == f.c.tUnknown || predTID == f.c.tObject ||
 			(int(predTID) < len(f.c.arena.kinds) && f.c.arena.kinds[predTID] == tkRecord && f.c.arena.dataB[predTID] == 0) {
 			return
 		}
-	} else if f.c.arena.isSubtype(v.flowTID, predTID, 32) {
+	} else if f.c.arena.isSubtype(curFlow, predTID, 32) {
 		return
 	}
-	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
-		st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	narrowed := predTID
+	if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkUnion {
+		st, cnt := f.c.arena.dataA[curFlow], f.c.arena.dataB[curFlow]
 		var kept []uint32
 		for i := uint32(0); i < cnt; i++ {
 			m := f.c.arena.elems[st+i]
@@ -2822,16 +2870,17 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 			}
 		}
 		if len(kept) > 0 {
-			narrowed := f.c.addUnion(kept...)
-			if narrowed != v.flowTID {
-				v.flowTID = narrowed
-				f.prog.emit(opNarrow, v.slot, narrowed, 0)
-			}
-			return
+			narrowed = f.c.addUnion(kept...)
 		}
 	}
-	v.flowTID = predTID
-	f.prog.emit(opNarrow, v.slot, predTID, 0)
+	if narrowed != curFlow {
+		if v != nil {
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
+		} else {
+			f.setPropNarrow(propKey, narrowed)
+		}
+	}
 }
 
 func (c *irModuleChecker) narrowPropNonNullishType(tid, kid uint32) uint32 {

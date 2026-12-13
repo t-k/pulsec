@@ -3210,7 +3210,7 @@ fallbackCall:
 				}
 			}
 		}
-		if (a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+		if (a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression || a.Kind == ast.KindConditionalExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
 			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 			if uint32(i) < cnt {
 				at, ok = f.lowerExprWithHint(a, f.c.arena.elems[st+uint32(i)], depth+1)
@@ -3781,6 +3781,14 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 					return 0, false
 				}
 			}
+		} else if p.Initializer() != nil && i < len(expectedParams) {
+			pt = expectedParams[i]
+			target := f.c.stripUndefined(pt)
+			initT, okI := f.lowerExprWithHint(p.Initializer(), target, depth+1)
+			if !okI || !f.c.arena.isSubtype(initT, target, 32) {
+				return 0, false
+			}
+			pt = target
 		} else if p.Initializer() != nil {
 			var ok bool
 			pt, ok = f.lowerExpr(p.Initializer(), depth+1)

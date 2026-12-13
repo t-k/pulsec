@@ -138,6 +138,14 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	noImplicitOverride := c.program.Options().NoImplicitOverride.IsTrue()
 
 	var ctorTID uint32 = c.addFuncType(nil, 0, nomTID, false)
+	if hasBase && baseCtor != 0 && int(baseCtor) < len(c.arena.kinds) && c.arena.kinds[baseCtor] == tkFunction {
+		bst, bcnt := c.arena.dataA[baseCtor], c.arena.dataB[baseCtor]
+		bParams := make([]uint32, bcnt)
+		for bi := uint32(0); bi < bcnt; bi++ {
+			bParams[bi] = c.arena.elems[bst+bi]
+		}
+		ctorTID = c.addFuncType(bParams, c.arena.masks[baseCtor], nomTID, c.arena.flags[baseCtor]&flagRest != 0)
+	}
 	for _, m := range cls.Members() {
 		if hasModifier(m, ast.KindStaticKeyword) {
 			if m.Name() != nil && ast.IsIdentifier(m.Name()) {
@@ -180,6 +188,10 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 					pt = c.tNumber
 				} else if pd.Initializer.Kind == ast.KindTrueKeyword || pd.Initializer.Kind == ast.KindFalseKeyword {
 					pt = c.tBoolean
+				} else if (pd.Initializer.Kind == ast.KindArrowFunction || pd.Initializer.Kind == ast.KindFunctionExpression) && pd.Initializer.Type() != nil {
+					if sig, okS := c.lowerSignatureType(c.file, pd.Initializer, pd.Initializer.Type(), 0); okS {
+						pt = sig
+					}
 				}
 			}
 			var fl uint8

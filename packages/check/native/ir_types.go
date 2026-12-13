@@ -948,7 +948,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			unwrappedCheck = unwrappedCheck.AsParenthesizedTypeNode().Type
 		}
 		isGenericFnCond := len(c.typeParamEnv) > 0 && unwrappedCheck != nil && unwrappedCheck.Kind == ast.KindFunctionType && len(unwrappedCheck.TypeParameters()) > 0
-		if c.containsTypeParam(checkT) || c.containsTypeParam(extT) || isGenericFnCond {
+		if c.containsTypeParam(checkT) || c.containsTypeParam(extT) || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
 			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
 				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
 				if oldTP, isTP := newEnv[tpName]; isTP {
@@ -956,7 +956,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && int(oldCon) < len(c.arena.kinds) {
 						if oldCon != c.tAny && c.arena.isSubtype(oldCon, extT, 32) && !c.arena.isSubtype(extT, oldCon, 32) {
 							newCon = oldCon
-						} else if c.arena.kinds[oldCon] == tkNominal && c.arena.dataA[oldCon] == c.nominals["keyof"] {
+						} else if (c.arena.kinds[oldCon] == tkRecord || c.arena.kinds[oldCon] == tkNominal) && !c.arena.isSubtype(extT, oldCon, 32) {
 							newCon = c.addIntersection(oldCon, extT)
 						}
 					}
@@ -2372,7 +2372,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		return c.internNominal("Document", docRec, invalidIRID), true
 	case "Node", "Element", "HTMLElement", "SVGElement", "DocumentFragment",
 		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
-		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement":
+		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement", "MathMLElement":
 		elRec := c.addRecord(
 			[]string{
 				"getAttribute", "setAttribute", "removeAttribute", "hasAttribute",
@@ -4425,6 +4425,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
 				if !ok {
+					irTrace(file, "interface method %s failed", c.keyNames[kid])
 					return false
 				}
 				if idx, exists := seen[kid]; exists {
@@ -4568,6 +4569,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			}
 			if c.arena.kinds[bt] == tkNominal && c.arena.dataB[bt] != invalidIRID && int(c.arena.dataB[bt]) < len(c.arena.kinds) {
 				bt = c.arena.dataB[bt]
+			}
+			if c.arena.kinds[bt] == tkNominal && c.arena.dataB[bt] == invalidIRID {
+				if len(pKeys) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 1 {
+					return bt, true
+				}
+				continue
 			}
 			if c.arena.kinds[bt] == tkFunction {
 				if len(pKeys) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 1 {

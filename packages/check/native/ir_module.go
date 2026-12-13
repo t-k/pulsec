@@ -1507,6 +1507,24 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 		}
 		if ctorTID == 0 {
+			if exts := ast.GetExtendsHeritageClauseElements(decl); len(exts) > 0 {
+				baseExpr := exts[0].Expression()
+				if ast.IsIdentifier(baseExpr) {
+					if sym := f.Locals[baseExpr.Text()]; sym != nil && len(sym.Declarations) > 0 {
+						if baseVal, okB := c.resolveDeclValueType(f, sym.Declarations[0]); okB &&
+							int(baseVal) < len(c.arena.kinds) && c.arena.kinds[baseVal] == tkFunction {
+							bst, bcnt := c.arena.dataA[baseVal], c.arena.dataB[baseVal]
+							bParams := make([]uint32, bcnt)
+							for bi := uint32(0); bi < bcnt; bi++ {
+								bParams[bi] = c.arena.elems[bst+bi]
+							}
+							ctorTID = c.addFuncType(bParams, c.arena.masks[baseVal], instNom, c.arena.flags[baseVal]&flagRest != 0)
+						}
+					}
+				}
+			}
+		}
+		if ctorTID == 0 {
 			ctorTID = c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), c.addUnion(c.tObject, c.tUndefined)}, 0, instNom, false)
 		}
 		c.valCache[decl] = ctorTID
@@ -1787,7 +1805,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0, 0},
 		)
 		tid = c.addIntersection(dateCtor, dateObj)
-	case "Error", "TypeError", "RangeError", "SyntaxError":
+	case "Error", "TypeError", "RangeError", "SyntaxError", "DOMException":
 		optCause := c.addUnion(c.addRecord([]string{"cause"}, []uint32{c.tUnknown}, []uint8{flagOptional}), c.tUndefined)
 		errCtor := c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), optCause}, 0, c.tError, false)
 		errObj := c.addRecord([]string{"prototype", "name"}, []uint32{c.tError, c.tString}, []uint8{flagReadonly, flagReadonly})
@@ -1840,11 +1858,13 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "structuredClone":
 		tid = c.addFuncType([]uint32{c.tUnknown, c.tObject}, 1, c.tUnknown, false)
 	case "JSON":
+		replacerFn := c.addFuncType([]uint32{c.tString, c.tAny}, 0, c.tAny, false)
+		replacerT := c.addUnion(replacerFn, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tNumber), 0), c.tNull, c.tUndefined)
 		tid = c.addRecord(
 			[]string{"parse", "stringify"},
 			[]uint32{
-				c.addFuncType([]uint32{c.tString, c.tUnknown}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tUnknown, c.tUnknown, c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 1, c.tString, false),
+				c.addFuncType([]uint32{c.tString, replacerFn}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tUnknown, replacerT, c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 1, c.tString, false),
 			},
 			[]uint8{0, 0},
 		)
@@ -1906,7 +1926,8 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.addUnion(c.tString, c.tUndefined)}, 1, c.tRegExp, false)
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
-		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent":
+		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent",
+		"Node", "Element", "HTMLElement", "SVGElement", "MathMLElement", "DocumentFragment":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "fetch":
 		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
