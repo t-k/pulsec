@@ -444,6 +444,24 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 		return c.addFuncType([]uint32{c.tNumber, c.addUnion(c.tNumber, c.tUndefined), elTID}, 1, c.arena.addNode(tkArray, 0, 0, elTID, 0), true), true
 	case "concat":
 		return c.addFuncType([]uint32{c.addUnion(elTID, c.arena.addNode(tkArray, flagReadonly, 0, elTID, 0))}, 0, c.arena.addNode(tkArray, 0, 0, elTID, 0), true), true
+	case "flat":
+		flatEl := elTID
+		if int(elTID) < len(c.arena.kinds) && c.arena.kinds[elTID] == tkArray {
+			flatEl = c.arena.dataA[elTID]
+		} else if int(elTID) < len(c.arena.kinds) && c.arena.kinds[elTID] == tkUnion {
+			ust, ucnt := c.arena.dataA[elTID], c.arena.dataB[elTID]
+			parts := make([]uint32, 0, ucnt)
+			for ui := uint32(0); ui < ucnt; ui++ {
+				m := c.arena.elems[ust+ui]
+				if int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkArray {
+					parts = append(parts, c.arena.dataA[m])
+				} else {
+					parts = append(parts, m)
+				}
+			}
+			flatEl = c.addUnion(parts...)
+		}
+		return c.addFuncType([]uint32{c.tNumber}, 0, c.arena.addNode(tkArray, 0, 0, flatEl, 0), false), true
 	case "reverse":
 		return c.addFuncType(nil, 0, arrTID, false), true
 	case "at":
@@ -470,14 +488,6 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 	case "map":
 		cbFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tAny, false)
 		return c.addFuncType([]uint32{cbFn}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false), true
-	case "flat":
-		flatEl := elTID
-		if int(elTID) < len(c.arena.kinds) && c.arena.kinds[elTID] == tkArray {
-			flatEl = c.arena.dataA[elTID]
-		} else {
-			flatEl = c.tAny
-		}
-		return c.addFuncType([]uint32{c.tNumber}, 0, c.arena.addNode(tkArray, 0, 0, flatEl, 0), false), true
 	case "flatMap":
 		cbFn := c.addFuncType([]uint32{elTID, c.tNumber, arrTID}, 1, c.tAny, false)
 		return c.addFuncType([]uint32{cbFn}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false), true
@@ -650,9 +660,13 @@ func (c *irModuleChecker) stripUndefined(tid uint32) uint32 {
 func (c *irModuleChecker) initStdlibTypes() {
 	// RegExp (must be initialized before String.prototype methods that accept string | RegExp)
 	rxGroups := c.addUnion(c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tString}, []uint8{0}), c.tUndefined)
+	numPairSt := uint32(len(c.arena.elems))
+	c.arena.elems = append(c.arena.elems, c.tNumber, c.tNumber)
+	numPair := c.arena.addNode(tkTuple, 0, 0, numPairSt, 2)
+	rxIndices := c.arena.addNode(tkArray, 0, 0, numPair, 0)
 	rxExecArr := c.addIntersection(
 		c.arena.addNode(tkArray, 0, 0, c.tString, 0),
-		c.addRecord([]string{"index", "input", "groups"}, []uint32{c.tNumber, c.tString, rxGroups}, []uint8{0, 0, flagOptional}),
+		c.addRecord([]string{"index", "input", "groups", "indices"}, []uint32{c.tNumber, c.tString, rxGroups, rxIndices}, []uint8{0, 0, flagOptional, flagOptional}),
 	)
 	rxRec := c.addRecord(
 		[]string{"test", "exec", "source", "flags", "lastIndex"},
@@ -1732,6 +1746,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 			}
+			if keyT == c.tNumber {
+				return c.addRecordKeys([]uint32{keyIndexNumber}, []uint32{valT}, []uint8{0}), true
+			}
 			return c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0}), true
 		}
 	case "NonNullable":
@@ -1777,6 +1794,13 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			fnT, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			if !ok || int(fnT) >= len(c.arena.kinds) {
 				return 0, false
+			}
+			if c.arena.kinds[fnT] == tkIntersection && c.arena.dataB[fnT] > 0 {
+				ist, icnt := c.arena.dataA[fnT], c.arena.dataB[fnT]
+				last := c.arena.elems[ist+icnt-1]
+				if int(last) < len(c.arena.kinds) && c.arena.kinds[last] == tkFunction {
+					fnT = last
+				}
 			}
 			if c.arena.kinds[fnT] == tkFunction {
 				st, cnt := c.arena.dataA[fnT], c.arena.dataB[fnT]
@@ -1937,7 +1961,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		wsRec := c.addRecord(
 			[]string{"getWriter", "close", "abort", "locked"},
 			[]uint32{
-				c.addFuncType(nil, 0, writerRec, false),
+				c.addFuncType(nil, 0, c.internNominal("WritableStreamDefaultWriter", writerRec, elemT), false),
 				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
 				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tVoid), false),
 				c.tBoolean,
@@ -2274,16 +2298,22 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			if name == "RegExpMatchArray" {
 				optIdx = c.addUnion(c.tNumber, c.tUndefined)
 			}
-			extra := c.addRecord(
-				[]string{"index", "input", "groups", "indices"},
-				[]uint32{
-					optIdx,
-					c.addUnion(c.tString, c.tUndefined),
-					c.addUnion(c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tString}, []uint8{0}), c.tUndefined),
-					c.tAny,
-				},
-				[]uint8{flagOptional, flagOptional, flagOptional, flagOptional},
-			)
+			keys := []string{"index", "input", "groups"}
+			types := []uint32{
+				optIdx,
+				c.addUnion(c.tString, c.tUndefined),
+				c.addUnion(c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tString}, []uint8{0}), c.tUndefined),
+			}
+			flags := []uint8{flagOptional, flagOptional, flagOptional}
+			if name == "RegExpExecArray" {
+				numPairSt := uint32(len(c.arena.elems))
+				c.arena.elems = append(c.arena.elems, c.tNumber, c.tNumber)
+				numPair := c.arena.addNode(tkTuple, 0, 0, numPairSt, 2)
+				keys = append(keys, "indices")
+				types = append(types, c.arena.addNode(tkArray, 0, 0, numPair, 0))
+				flags = append(flags, flagOptional)
+			}
+			extra := c.addRecord(keys, types, flags)
 			return c.addIntersection(c.arena.addNode(tkArray, 0, 0, c.tString, 0), extra), true
 		}
 	case "Iterable", "AsyncIterable":
@@ -2660,6 +2690,8 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				pk := c.arena.kinds[pt]
 				if pk == tkArray {
 					pt = c.arena.dataA[pt]
+				} else if pk == tkTypeParam && c.arena.dataB[pt] != invalidIRID && int(c.arena.dataB[pt]) < len(c.arena.kinds) && c.arena.kinds[c.arena.dataB[pt]] == tkArray {
+					pt = c.arena.dataA[c.arena.dataB[pt]]
 				} else if pk != tkAny && pk != tkTypeParam && pk != tkUnion && pk != tkIntersection {
 					return 0, false
 				}

@@ -1097,6 +1097,52 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		return cached, true
 	}
 	switch decl.Kind {
+	case ast.KindExportAssignment:
+		ea := decl.AsExportAssignment()
+		if ea.Expression != nil {
+			if ea.Expression.Kind == ast.KindObjectLiteralExpression {
+				var pKeys, pTIDs []uint32
+				var pFlags []uint8
+				allOK := true
+				for _, prop := range ea.Expression.Properties() {
+					switch prop.Kind {
+					case ast.KindShorthandPropertyAssignment:
+						nm := prop.Name().Text()
+						pKeys = append(pKeys, c.internKey(nm))
+						pTIDs = append(pTIDs, c.tAny)
+						pFlags = append(pFlags, 0)
+					case ast.KindPropertyAssignment:
+						kid, okK := c.memberKeyID(f, prop.Name())
+						if !okK {
+							allOK = false
+							break
+						}
+						pKeys = append(pKeys, kid)
+						pTIDs = append(pTIDs, c.tAny)
+						pFlags = append(pFlags, 0)
+					default:
+						allOK = false
+					}
+					if !allOK {
+						break
+					}
+				}
+				if allOK {
+					t := c.addRecordKeys(pKeys, pTIDs, pFlags)
+					c.valCache[decl] = t
+					return t, true
+				}
+			}
+			if ast.IsIdentifier(ea.Expression) {
+				if sym := f.Locals[ea.Expression.Text()]; sym != nil && len(sym.Declarations) == 1 {
+					if t, ok := c.resolveDeclValueType(f, sym.Declarations[0]); ok {
+						c.valCache[decl] = t
+						return t, true
+					}
+				}
+			}
+		}
+		return 0, false
 	case ast.KindFunctionDeclaration:
 		// Check if overloaded in target file
 		if decl.Name() != nil && f.Symbol != nil {

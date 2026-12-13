@@ -93,7 +93,42 @@ func propAccessKey(e *ast.Node) string {
 	for e != nil && e.Kind == ast.KindParenthesizedExpression {
 		e = e.Expression()
 	}
-	if e == nil || !ast.IsPropertyAccessExpression(e) {
+	if e == nil {
+		return ""
+	}
+	if ast.IsElementAccessExpression(e) {
+		ea := e.AsElementAccessExpression()
+		if ea.QuestionDotToken != nil || ea.ArgumentExpression == nil {
+			return ""
+		}
+		var idxStr string
+		switch ea.ArgumentExpression.Kind {
+		case ast.KindNumericLiteral:
+			idxStr = ea.ArgumentExpression.Text()
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+			idxStr = "'" + ea.ArgumentExpression.Text() + "'"
+		default:
+			return ""
+		}
+		base := ea.Expression
+		for base != nil && base.Kind == ast.KindParenthesizedExpression {
+			base = base.Expression()
+		}
+		if base == nil {
+			return ""
+		}
+		if ast.IsIdentifier(base) {
+			return base.Text() + "[" + idxStr + "]"
+		}
+		if base.Kind == ast.KindThisKeyword {
+			return "this[" + idxStr + "]"
+		}
+		if pk := propAccessKey(base); pk != "" {
+			return pk + "[" + idxStr + "]"
+		}
+		return ""
+	}
+	if !ast.IsPropertyAccessExpression(e) {
 		return ""
 	}
 	pa := e.AsPropertyAccessExpression()
@@ -273,23 +308,41 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			picked[f.c.internKey(propName)] = true
 			pt, ok := f.c.lookupProp(rhsTID, propName)
 			if !ok && int(rhsTID) < len(f.c.arena.kinds) && f.c.arena.kinds[rhsTID] == tkUnion {
-				// `const { x } = opts ?? {}`: strip empty-object `{}` fallback and make property optional.
+				// `const { x } = opts ?? {}` or `const { a, b } = typeof x === 'string' ? { a: x } : x`:
+				// allow destructuring properties that are optional on at least one member (or absent on `{}` / non-nullish object literals).
 				st, cnt := f.c.arena.dataA[rhsTID], f.c.arena.dataB[rhsTID]
-				var nonEmpty []uint32
+				var found []uint32
 				hadEmpty := false
+				hadOptional := false
+				allObj := true
 				for i := uint32(0); i < cnt; i++ {
 					m := f.c.arena.elems[st+i]
-					if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkRecord && f.c.arena.dataB[m] == 0 {
+					if int(m) >= len(f.c.arena.kinds) {
+						allObj = false
+						break
+					}
+					mk := f.c.arena.kinds[m]
+					if mk == tkRecord && f.c.arena.dataB[m] == 0 {
 						hadEmpty = true
 						continue
 					}
-					nonEmpty = append(nonEmpty, m)
-				}
-				if hadEmpty && len(nonEmpty) > 0 {
-					if pt2, ok2 := f.c.lookupProp(f.c.addUnion(nonEmpty...), propName); ok2 {
-						pt = f.c.addUnion(pt2, f.c.tUndefined)
-						ok = true
+					if mpt, mpf, okM := f.c.arena.lookupProp(m, f.c.internKey(propName), 32); okM {
+						if mpf&flagOptional != 0 {
+							hadOptional = true
+							mpt = f.c.addUnion(mpt, f.c.tUndefined)
+						}
+						found = append(found, mpt)
+						continue
 					}
+					if mk != tkRecord && mk != tkNominal && mk != tkIntersection && mk != tkAny {
+						allObj = false
+						break
+					}
+				}
+				if allObj && len(found) > 0 && (hadEmpty || hadOptional) {
+					found = append(found, f.c.tUndefined)
+					pt = f.c.addUnion(found...)
+					ok = true
 				}
 			}
 			if !ok {
@@ -808,6 +861,11 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			isLet := (fis.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
 			if !f.bindPattern(ds[0].Name(), f.c.tString, isLet, depth+1) {
 				return false, false
+			}
+			if ast.IsIdentifier(ds[0].Name()) && strings.HasPrefix(ds[0].Name().Text(), "_") {
+				if v := f.vars[ds[0].Name().Text()]; v != nil {
+					f.prog.emit(opMarkUsed, v.slot, 0, 0)
+				}
 			}
 		} else if ast.IsIdentifier(fis.Initializer) {
 			v := f.vars[fis.Initializer.Text()]
@@ -1491,7 +1549,42 @@ func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
+		if pa.Name().Kind == ast.KindPrivateIdentifier {
+			recv = f.resolvePrivateRecv(recv)
+		}
 		return f.c.lookupProp(recv, pa.Name().Text())
+	}
+	if ast.IsElementAccessExpression(e) {
+		ea := e.AsElementAccessExpression()
+		if ea.QuestionDotToken != nil || ea.ArgumentExpression == nil {
+			return 0, false
+		}
+		if key := propAccessKey(e); key != "" {
+			if nt, ok := f.propNarrows[key]; ok {
+				return nt, true
+			}
+		}
+		obj, ok := f.peekPropType(ea.Expression)
+		if !ok {
+			return 0, false
+		}
+		var idx uint32
+		switch ea.ArgumentExpression.Kind {
+		case ast.KindNumericLiteral:
+			idx = f.c.addNumberLiteral(ea.ArgumentExpression.Text())
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+			idx = f.c.addStringLiteral(ea.ArgumentExpression.Text())
+		default:
+			return 0, false
+		}
+		el, pf, okI := f.c.checkIndexDist(obj, idx, 0)
+		if !okI {
+			return 0, false
+		}
+		if pf&flagOptional != 0 {
+			el = f.c.addUnion(el, f.c.tUndefined)
+		}
+		return el, true
 	}
 	return 0, false
 }
@@ -2711,6 +2804,11 @@ func (c *irModuleChecker) iterableElemType(iterT uint32, depth int) uint32 {
 	case tkNominal:
 		if c.arena.dataA[iterT] == c.nominals["Uint8Array"] {
 			return c.tNumber
+		}
+		if c.arena.dataA[iterT] == c.nominals["Headers"] || c.arena.dataA[iterT] == c.nominals["URLSearchParams"] {
+			st := uint32(len(c.arena.elems))
+			c.arena.elems = append(c.arena.elems, c.tString, c.tString)
+			return c.arena.addNode(tkTuple, 0, 0, st, 2)
 		}
 		if arg := uint32(c.arena.masks[iterT]); arg != invalidIRID && int(arg) < len(c.arena.kinds) {
 			return arg

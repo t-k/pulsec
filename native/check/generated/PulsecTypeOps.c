@@ -283,46 +283,6 @@ PulsecTypeOps_is_subtype(
         return all_ok;
       }
     }
-    else if (ka == 8U)
-    {
-      if (!PulsecTypeOps_range_fits(da1, da2, n_elems))
-        return false;
-      else
-      {
-        uint32_t i = 0U;
-        bool any_ok = false;
-        while (true)
-        {
-          uint32_t __anf1 = i;
-          bool __anf0 = any_ok;
-          if (!(__anf1 < da2 && !__anf0))
-            break;
-          uint32_t cur = i;
-          uint32_t member = elems[(size_t)(da1 + cur)];
-          bool
-          ok =
-            PulsecTypeOps_is_subtype(kinds,
-              flags,
-              masks,
-              data_a,
-              data_b,
-              elems,
-              prop_keys,
-              prop_types,
-              prop_flags,
-              n_types,
-              n_elems,
-              n_props,
-              member,
-              dst,
-              next_fuel);
-          if (ok)
-            any_ok = true;
-          i = cur + 1U;
-        }
-        return any_ok;
-      }
-    }
     else if (kb == 7U)
     {
       if (!PulsecTypeOps_range_fits(db1, db2, n_elems))
@@ -382,6 +342,46 @@ PulsecTypeOps_is_subtype(
               next_fuel);
         else
           return false;
+      }
+    }
+    else if (ka == 8U)
+    {
+      if (!PulsecTypeOps_range_fits(da1, da2, n_elems))
+        return false;
+      else
+      {
+        uint32_t i = 0U;
+        bool any_ok = false;
+        while (true)
+        {
+          uint32_t __anf1 = i;
+          bool __anf0 = any_ok;
+          if (!(__anf1 < da2 && !__anf0))
+            break;
+          uint32_t cur = i;
+          uint32_t member = elems[(size_t)(da1 + cur)];
+          bool
+          ok =
+            PulsecTypeOps_is_subtype(kinds,
+              flags,
+              masks,
+              data_a,
+              data_b,
+              elems,
+              prop_keys,
+              prop_types,
+              prop_flags,
+              n_types,
+              n_elems,
+              n_props,
+              member,
+              dst,
+              next_fuel);
+          if (ok)
+            any_ok = true;
+          i = cur + 1U;
+        }
+        return any_ok;
       }
     }
     else if (ka == 12U && kb == 12U && da1 == db1)
@@ -654,7 +654,7 @@ PulsecTypeOps_is_subtype(
               n_elems)
         )
           return false;
-        else if (ma > (uint64_t)db2)
+        else if (((uint32_t)fb & 4U & 0xFFU) == 0U && ma > (uint64_t)db2)
           return false;
         else
         {
@@ -681,7 +681,8 @@ PulsecTypeOps_is_subtype(
             return false;
           else
           {
-            uint32_t n_check = da2 < db2 ? da2 : db2;
+            uint32_t
+            n_check = ((uint32_t)fb & 4U & 0xFFU) != 0U && db2 > 0U ? da2 : da2 < db2 ? da2 : db2;
             uint32_t i = 0U;
             bool all_ok = true;
             while (true)
@@ -692,7 +693,8 @@ PulsecTypeOps_is_subtype(
                 break;
               uint32_t cur = i;
               uint32_t sp = elems[(size_t)(da1 + cur)];
-              uint32_t dp = elems[(size_t)(db1 + cur)];
+              uint32_t dp_idx = cur < db2 ? cur : db2 - 1U;
+              uint32_t dp = elems[(size_t)(db1 + dp_idx)];
               bool
               ok =
                 PulsecTypeOps_is_subtype(kinds,
