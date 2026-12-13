@@ -271,7 +271,8 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 	subs := c.pendingConstraintSubs
 	c.pendingConstraintSubs = nil
 	for _, ds := range subs {
-		if !c.arena.isSubtype(ds.derived, ds.base, 32) {
+		if !c.arena.isSubtype(ds.derived, ds.base, 64) {
+			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
 			return false
 		}
 	}
@@ -285,7 +286,8 @@ func (c *irModuleChecker) drainPendingFnSubs() bool {
 	subs := c.pendingFnSubs
 	c.pendingFnSubs = nil
 	for _, ds := range subs {
-		if !c.arena.isSubtype(ds.derived, ds.base, 32) {
+		if !c.arena.isSubtype(ds.derived, ds.base, 64) {
+			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
 			return false
 		}
 	}
@@ -526,6 +528,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 					c.typeCache[stmt] = tid
 				}
 			}
+			if !c.drainPendingConstraintSubs() {
+				return false
+			}
 		case ast.KindEnumDeclaration:
 			valT, ok := c.lowerEnumValueType(stmt)
 			if !ok {
@@ -560,6 +565,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			if placeholder != c.tNever {
 				c.arena.dataB[placeholder] = tid
+			}
+			if !c.drainPendingConstraintSubs() {
+				return false
 			}
 		case ast.KindClassDeclaration:
 			if !c.registerClassDecl(stmt) {
@@ -926,7 +934,10 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 		}
 	}
-	// Verify every @ts-expect-error actually suppressed an error (else TS2578).
+	// Verify every deferred constraint check and @ts-expect-error directive.
+	if !c.drainPendingConstraintSubs() {
+		return false
+	}
 	for line, triggered := range c.expectErrorLines {
 		if !triggered {
 			irTrace(f, "unused @ts-expect-error on line %d", line)

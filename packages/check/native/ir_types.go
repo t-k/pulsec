@@ -4824,8 +4824,8 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				if int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
 					c.arena.flags[argTID]&flagOptional != 0 && c.arena.dataB[argTID] == invalidIRID {
 					c.arena.dataB[argTID] = constraintTID
-				} else if !c.arena.isSubtype(argTID, constraintTID, 32) {
-					if int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkNominal && c.arena.dataB[argTID] == invalidIRID && len(c.resolving) > 0 {
+				} else if !c.arena.isSubtype(argTID, constraintTID, 64) {
+					if len(c.resolving) > 0 {
 						c.pendingConstraintSubs = append(c.pendingConstraintSubs, deferredIfaceSub{derived: argTID, base: constraintTID})
 					} else {
 						irTrace(callerFile, "resolveDeclaredTypeIn: %s param %s constraint failed (%d[k=%d,a=%d,b=%d] not <: %d[k=%d,a=%d,b=%d])",
@@ -5650,7 +5650,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				for i := uint32(0); i < cnt; i++ {
 					kid := c.arena.propKeys[st+i]
 					if idx, exists := seen[kid]; exists {
-						if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
+						if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 64) {
 							if (hasPHSelf && c.arena.dataB[phSelf] == invalidIRID) || len(c.fnValResolving) > 0 {
 								deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
 							} else {
@@ -5755,7 +5755,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		for i := uint32(0); i < cnt; i++ {
 			kid := c.arena.propKeys[st+i]
 			if idx, exists := seen[kid]; exists {
-				if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
+				if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 64) {
 					if (hasPHSelf && c.arena.dataB[phSelf] == invalidIRID) || len(c.fnValResolving) > 0 {
 						deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
 					} else {
@@ -5814,9 +5814,13 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			c.arena.dataB[phSelf] = recTID
 		}
 		for _, ds := range deferredSubs {
-			if !c.arena.isSubtype(ds.derived, ds.base, 32) {
+			if !c.arena.isSubtype(ds.derived, ds.base, 64) {
 				if len(c.fnValResolving) > 0 {
 					c.pendingFnSubs = append(c.pendingFnSubs, ds)
+					continue
+				}
+				if len(c.resolving) > 1 {
+					c.pendingConstraintSubs = append(c.pendingConstraintSubs, ds)
 					continue
 				}
 				if hasPHSelf {
