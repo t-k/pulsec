@@ -47,7 +47,7 @@ func byteAnnotation(n *ast.Node) localType {
 			if v == 0 {
 				return 0
 			}
-			set |= v
+			set = set.join(v)
 		}
 		return set
 	}

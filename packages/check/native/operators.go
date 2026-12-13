@@ -246,7 +246,7 @@ func (s *shapeScope) overloadedCall(sigs []shapeSignature, args []*shapeNode) *s
 	for i, n := range args {
 		actual[i] = s.resolve(n)
 		// A widened union may have narrowed to an earlier overload at this call.
-		if t := actual[i]; t == nil || t.mask == 0 || t.mask&(t.mask-1) != 0 {
+		if t := actual[i]; t == nil || !verifiedIsSingleton(uint64(t.mask)) {
 			return nil
 		}
 	}

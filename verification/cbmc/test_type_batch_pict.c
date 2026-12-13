@@ -124,6 +124,40 @@ int main(int argc, char **argv)
   /* Also verify exact-capacity boundary (count == size). */
   assert(pulsec_check_join_batch(inputs, 1U, guards, 1U, scratch, 1U, 1U, true, false));
   assert(scratch[0] == expected_join(inputs[0], guards[0], true, false));
-  printf("type_batch PICT test: %u rows x 4 branches + NULL boundaries OK\n", rows);
+
+  /* Verify pulsec_check_join_env_batch capacities, NULLs, and branch joins. */
+  uint64_t env_out[3] = { sentinel[0], sentinel[1], sentinel[2] };
+  assert(pulsec_check_join_env_batch(NULL, 0U, NULL, 0U, NULL, 0U, 0U, true, true));
+  assert(!pulsec_check_join_env_batch(NULL, 1U, guards, 1U, env_out, 1U, 1U, true, true));
+  assert(!pulsec_check_join_env_batch(inputs, 1U, NULL, 1U, env_out, 1U, 1U, true, true));
+  assert(!pulsec_check_join_env_batch(inputs, 1U, guards, 1U, NULL, 1U, 1U, true, true));
+  assert(!pulsec_check_join_env_batch(inputs, 1U, guards, 2U, env_out, 2U, 2U, true, true));
+  assert(!pulsec_check_join_env_batch(inputs, 2U, guards, 1U, env_out, 2U, 2U, true, true));
+  assert(!pulsec_check_join_env_batch(inputs, 2U, guards, 2U, env_out, 1U, 2U, true, true));
+  assert(env_out[0] == sentinel[0] && env_out[1] == sentinel[1] && env_out[2] == sentinel[2]);
+  assert(pulsec_check_join_env_batch(inputs, 2U, guards, 2U, env_out, 2U, 2U, true, true));
+  assert(env_out[0] == (inputs[0] | guards[0]) && env_out[1] == (inputs[1] | guards[1]) && env_out[2] == sentinel[2]);
+  assert(pulsec_check_join_env_batch(inputs, 2U, guards, 2U, env_out, 2U, 2U, true, false));
+  assert(env_out[0] == inputs[0] && env_out[1] == inputs[1] && env_out[2] == sentinel[2]);
+  assert(pulsec_check_join_env_batch(inputs, 2U, guards, 2U, env_out, 2U, 2U, false, false));
+  assert(env_out[0] == 0U && env_out[1] == 0U && env_out[2] == sentinel[2]);
+
+  /* Verify pulsec_check_widen_captured_batch capacities, NULLs, and widening. */
+  const uint8_t flags[3] = { 1U, 0U, 1U };
+  uint64_t widen_out[3] = { sentinel[0], sentinel[1], sentinel[2] };
+  assert(pulsec_check_widen_captured_batch(NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U, 0U));
+  assert(!pulsec_check_widen_captured_batch(NULL, 1U, guards, 1U, flags, 1U, widen_out, 1U, 1U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 1U, NULL, 1U, flags, 1U, widen_out, 1U, 1U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 1U, guards, 1U, NULL, 1U, widen_out, 1U, 1U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 1U, guards, 1U, flags, 1U, NULL, 1U, 1U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 1U, guards, 2U, flags, 2U, widen_out, 2U, 2U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 2U, guards, 1U, flags, 2U, widen_out, 2U, 2U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 2U, guards, 2U, flags, 1U, widen_out, 2U, 2U));
+  assert(!pulsec_check_widen_captured_batch(inputs, 2U, guards, 2U, flags, 2U, widen_out, 1U, 2U));
+  assert(widen_out[0] == sentinel[0] && widen_out[1] == sentinel[1] && widen_out[2] == sentinel[2]);
+  assert(pulsec_check_widen_captured_batch(inputs, 2U, guards, 2U, flags, 2U, widen_out, 2U, 2U));
+  assert(widen_out[0] == inputs[0] && widen_out[1] == guards[1] && widen_out[2] == sentinel[2]);
+
+  printf("type_batch PICT test: %u rows x 4 branches + NULL/env/widen boundaries OK\n", rows);
   return 0;
 }

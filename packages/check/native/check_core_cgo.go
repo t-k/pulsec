@@ -32,6 +32,18 @@ func verifiedDisjoint(a, b uint64) bool {
 	return bool(C.PulsecTypeSets_disjoint(C.uint64_t(a), C.uint64_t(b)))
 }
 
+func verifiedIsSingleton(a uint64) bool {
+	return bool(C.PulsecTypeSets_is_singleton(C.uint64_t(a)))
+}
+
+func verifiedCoalesceNullish(lhs, nullish, fallback uint64) uint64 {
+	return uint64(C.PulsecTypeFlow_coalesce_nullish(
+		C.uint64_t(lhs),
+		C.uint64_t(nullish),
+		C.uint64_t(fallback),
+	))
+}
+
 func verifiedJoinReachable(incoming, test uint64, yesContinues, noContinues bool) uint64 {
 	return uint64(C.PulsecTypeFlow_join_reachable(
 		C.uint64_t(incoming),
@@ -62,5 +74,57 @@ func verifiedJoinBatch(input, guard, out []uint64, count uint32, yesContinues, n
 		C.uint32_t(count),
 		C.bool(yesContinues),
 		C.bool(noContinues),
+	))
+}
+
+func verifiedJoinEnvBatch(thenEnv, elseEnv, out []uint64, count uint32, thenContinues, elseContinues bool) bool {
+	var tPtr, ePtr, outPtr *C.uint64_t
+	if len(thenEnv) > 0 {
+		tPtr = (*C.uint64_t)(unsafe.Pointer(&thenEnv[0]))
+	}
+	if len(elseEnv) > 0 {
+		ePtr = (*C.uint64_t)(unsafe.Pointer(&elseEnv[0]))
+	}
+	if len(out) > 0 {
+		outPtr = (*C.uint64_t)(unsafe.Pointer(&out[0]))
+	}
+	return bool(C.pulsec_check_join_env_batch(
+		tPtr,
+		C.uint32_t(len(thenEnv)),
+		ePtr,
+		C.uint32_t(len(elseEnv)),
+		outPtr,
+		C.uint32_t(len(out)),
+		C.uint32_t(count),
+		C.bool(thenContinues),
+		C.bool(elseContinues),
+	))
+}
+
+func verifiedWidenCapturedBatch(declared, current []uint64, captured []uint8, out []uint64, count uint32) bool {
+	var dPtr, cPtr, outPtr *C.uint64_t
+	var fPtr *C.uint8_t
+	if len(declared) > 0 {
+		dPtr = (*C.uint64_t)(unsafe.Pointer(&declared[0]))
+	}
+	if len(current) > 0 {
+		cPtr = (*C.uint64_t)(unsafe.Pointer(&current[0]))
+	}
+	if len(captured) > 0 {
+		fPtr = (*C.uint8_t)(unsafe.Pointer(&captured[0]))
+	}
+	if len(out) > 0 {
+		outPtr = (*C.uint64_t)(unsafe.Pointer(&out[0]))
+	}
+	return bool(C.pulsec_check_widen_captured_batch(
+		dPtr,
+		C.uint32_t(len(declared)),
+		cPtr,
+		C.uint32_t(len(current)),
+		fPtr,
+		C.uint32_t(len(captured)),
+		outPtr,
+		C.uint32_t(len(out)),
+		C.uint32_t(count),
 	))
 }

@@ -57,7 +57,7 @@ func (s symbolicScope) resultFacts(d, n *ast.Node, depth int) typeFact {
 	switch n.Kind {
 	case ast.KindConditionalType:
 		c := n.AsConditionalTypeNode()
-		return s.resultFacts(d, c.TrueType, depth+1) & s.resultFacts(d, c.FalseType, depth+1)
+		return s.resultFacts(d, c.TrueType, depth+1).intersect(s.resultFacts(d, c.FalseType, depth+1))
 	case ast.KindTypeOperator:
 		if s.closed && isKeyOf(n) {
 			return factKey
@@ -86,7 +86,7 @@ func (s symbolicScope) resultFacts(d, n *ast.Node, depth int) typeFact {
 		}
 		for _, p := range d.TypeParameters() {
 			if id.Text() == p.Name().Text() {
-				return boundFact(p.AsTypeParameterDeclaration().Constraint) & (factArray | factMutable | factBool)
+				return boundFact(p.AsTypeParameterDeclaration().Constraint).intersect(factArray | factMutable | factBool)
 			}
 		}
 		if d.Name().Text() == id.Text() {

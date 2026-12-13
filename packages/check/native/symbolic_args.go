@@ -19,7 +19,7 @@ func boundFact(n *ast.Node) typeFact {
 	case ast.KindTypeOperator:
 		op := n.AsTypeOperatorNode()
 		if op.Operator == ast.KindReadonlyKeyword && op.Type.Kind == ast.KindArrayType {
-			return boundFact(op.Type) &^ factMutable
+			return boundFact(op.Type).exclude(factMutable)
 		}
 	case ast.KindArrayType:
 		switch n.AsArrayTypeNode().ElementType.Kind {

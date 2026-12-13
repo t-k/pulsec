@@ -150,7 +150,7 @@ func (b *responseFlow) guard(n *ast.Node, depth int) bool {
 		return false
 	}
 	if ast.IsIdentifier(n) {
-		b.vars[n.Text()] = kind &^ (localNull | localUndefined)
+		b.vars[n.Text()] = kind.exclude(localNull | localUndefined)
 	}
 	return true
 }
@@ -181,7 +181,7 @@ func (b *responseFlow) expr(n *ast.Node, depth int) localType {
 				kind := b.fields[key]
 				if kind != 0 {
 					b.read = true
-					return (kind &^ localOptional) | localUndefined
+					return kind.exclude(localOptional).join(localUndefined)
 				}
 			}
 			return 0
@@ -208,12 +208,12 @@ func (b *responseFlow) expr(n *ast.Node, depth int) localType {
 		}
 		switch x.OperatorToken.Kind {
 		case ast.KindQuestionQuestionToken:
-			if a&(localNull|localUndefined) != 0 && a.fits(localString|localNumber|localBoolean|localNull|localUndefined) {
-				return a&^(localNull|localUndefined) | c
+			if !a.disjoint(localNull|localUndefined) && a.fits(localString|localNumber|localBoolean|localNull|localUndefined) {
+				return a.coalesce(localNull|localUndefined, c)
 			}
 		case ast.KindBarBarToken:
 			if !ast.IsStringLiteral(x.Left) && a.fits(localString|localBoolean|localUndefined|localNull) && c.fits(localString|localBoolean|localUndefined|localNull) {
-				return a&^(localNull|localUndefined) | c
+				return a.exclude(localNull | localUndefined).join(c)
 			}
 		case ast.KindEqualsEqualsEqualsToken:
 			if ast.IsCallExpression(x.Left) && a&localString != 0 && ast.IsStringLiteral(x.Right) {

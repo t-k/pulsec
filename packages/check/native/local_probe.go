@@ -16,7 +16,7 @@ func localProbe(links classLinks, names standardNames, fn *ast.Node) bool {
 	}
 	kind := localOpaque
 	if p.QuestionToken() != nil {
-		kind |= localUndefined
+		kind = kind.join(localUndefined)
 	}
 	b := localBlock{probe: true, program: localProgram{file: f, links: links}, vars: map[string]*localBinding{}, result: localBoolean}
 	return b.bind(p.Name(), &localBinding{kind: kind}) && b.block(fn.Body(), true) && b.usedSince(nil)

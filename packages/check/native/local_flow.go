@@ -47,6 +47,9 @@ func (v localType) disjoint(w localType) bool { return verifiedDisjoint(uint64(v
 func (v localType) branchJoin(test localType, yes, no bool) localType {
 	return localType(verifiedJoinReachable(uint64(v), uint64(test), yes, no))
 }
+func (v localType) coalesce(nullish, fallback localType) localType {
+	return localType(verifiedCoalesceNullish(uint64(v), uint64(nullish), uint64(fallback)))
+}
 
 type localFields map[string]localType
 type localFunction struct {

@@ -39,7 +39,7 @@ func (s symbolicScope) pattern(n *ast.Node, rest bool, inferred map[string]typeV
 		t := n.AsInferTypeNode().TypeParameter
 		f := factValid
 		if rest {
-			f |= factArray | factMutable
+			f = f.join(factArray | factMutable)
 		}
 		name := t.Name().Text()
 		if _, exists := s.vars[name]; exists && !s.closed || inferred[name].facts != 0 || !validBinding(name) {
@@ -190,7 +190,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		return s.typ(n.Type())
 	case ast.KindUnionType, ast.KindIntersectionType:
 		result := ^typeFact(0)
-		n.ForEachChild(func(item *ast.Node) bool { result &= s.typ(item); return result == 0 })
+		n.ForEachChild(func(item *ast.Node) bool { result = result.intersect(s.typ(item)); return result == 0 })
 		return result
 	case ast.KindArrayType:
 		element := s.typ(n.AsArrayTypeNode().ElementType)
@@ -199,10 +199,10 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 		}
 		f := factValid | factArray | factMutable
 		if element&factKey != 0 {
-			f |= factKeyArray
+			f = f.join(factKeyArray)
 		}
 		if element&factBool != 0 {
-			f |= factBoolArray
+			f = f.join(factBoolArray)
 		}
 		return f
 	case ast.KindTupleType:
@@ -221,10 +221,10 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 					return 0
 				}
 				if f&factKeyArray == 0 {
-					result &^= factKeyArray
+					result = result.exclude(factKeyArray)
 				}
 				if f&factBoolArray == 0 {
-					result &^= factBoolArray
+					result = result.exclude(factBoolArray)
 				}
 			} else {
 				f := s.typ(el)
@@ -232,10 +232,10 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 					return 0
 				}
 				if f&factKey == 0 {
-					result &^= factKeyArray
+					result = result.exclude(factKeyArray)
 				}
 				if f&factBool == 0 {
-					result &^= factBoolArray
+					result = result.exclude(factBoolArray)
 				}
 			}
 		}
@@ -246,7 +246,7 @@ func (s symbolicScope) typ(n *ast.Node) typeFact {
 			return factValid | factKey
 		}
 		if op.Operator == ast.KindReadonlyKeyword && (op.Type.Kind == ast.KindTupleType || op.Type.Kind == ast.KindArrayType) {
-			return s.typ(op.Type) &^ factMutable
+			return s.typ(op.Type).exclude(factMutable)
 		}
 	case ast.KindTypeReference:
 		return s.reference(n)

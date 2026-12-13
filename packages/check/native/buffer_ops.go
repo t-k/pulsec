@@ -155,7 +155,7 @@ func (s byteScope) bufferFunction(fn *ast.Node) bool {
 			if i != len(fn.Parameters())-1 || kind != localNumber {
 				return false
 			}
-			kind |= localUndefined
+			kind = kind.join(localUndefined)
 			sig.required = i
 		}
 		if kind == 0 {

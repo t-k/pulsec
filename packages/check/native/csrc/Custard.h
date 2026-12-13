@@ -9,11 +9,41 @@
 
 #include "tmt_krml_runtime.h"
 
+uint64_t PulsecTypeFlow_widen_slot(uint64_t declared, uint64_t current, bool captured_mutable);
+
+void
+PulsecTypeFlow_widen_captured_batch(
+  uint64_t *declared,
+  uint64_t *current,
+  uint8_t *captured,
+  uint64_t *out,
+  uint32_t count
+);
+
+uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b);
+
+uint64_t
+PulsecTypeFlow_env_join_slot(uint64_t then_m, uint64_t else_m, bool then_ok, bool else_ok);
+
+void
+PulsecTypeFlow_join_env_batch(
+  uint64_t *then_env,
+  uint64_t *else_env,
+  uint64_t *out,
+  uint32_t count,
+  bool then_ok,
+  bool else_ok
+);
+
 uint64_t PulsecTypeSets_intersect(uint64_t a, uint64_t b);
+
+bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b);
 
 uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b);
 
-uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b);
+uint64_t PulsecTypeFlow_coalesce_mask(uint64_t lhs, uint64_t nullish, uint64_t fallback);
+
+uint64_t PulsecTypeFlow_coalesce_nullish(uint64_t lhs, uint64_t nullish, uint64_t fallback);
 
 uint64_t
 PulsecTypeFlow_reachable_mask(
@@ -41,7 +71,7 @@ PulsecTypeFlow_join_batch(
   bool no
 );
 
-bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b);
+bool PulsecTypeSets_is_singleton(uint64_t a);
 
 bool PulsecTypeSets_subset(uint64_t a, uint64_t b);
 

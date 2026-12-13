@@ -185,7 +185,7 @@ func (b parseFlow) branch(c *ast.IfStatement, depth int) (bool, bool) {
 			hit, miss := v, v
 			hit.kind = match
 			if test == op && v.kind != parseUnknown {
-				miss.kind &^= match
+				miss.kind = miss.kind.exclude(match)
 			}
 			if !positive {
 				hit, miss = miss, hit

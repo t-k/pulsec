@@ -21,9 +21,13 @@ done
   --codegen KrmlC \
   --custard_entry PulsecTypeSets.subset \
   --custard_entry PulsecTypeSets.fits \
+  --custard_entry PulsecTypeSets.is_singleton \
   --custard_entry PulsecTypeSets.disjoint \
   --custard_entry PulsecTypeFlow.join_reachable \
   --custard_entry PulsecTypeFlow.join_batch \
+  --custard_entry PulsecTypeFlow.coalesce_nullish \
+  --custard_entry PulsecTypeFlow.join_env_batch \
+  --custard_entry PulsecTypeFlow.widen_captured_batch \
   -o "$work/type-flow.krml" proof/fstar/PulsecTypeFlow.fst
 "$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
   -skip-compilation -tmpdir "$work" "$work/type-flow.krml"
@@ -42,13 +46,18 @@ fi
 "${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
   -c native/check/type-flow.c -o "$work/type-flow.o"
 
-# C-with-PAL verification of the C boundary contract.
+# C-with-PAL verification of the C boundary contracts.
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
-  --only-function pulsec_check_join_batch native/check/type-flow.c -o "$work/pal_out"
-"$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
-  --include "$pal_root/pulse" --include "$work/pal_out" \
-  --cache_checked_modules --cache_dir "$work/pal_cache" \
-  "$work/pal_out/FuncImpl_pulsec_check_join_batch.fst"
+  --only-function pulsec_check_join_batch \
+  --only-function pulsec_check_join_env_batch \
+  --only-function pulsec_check_widen_captured_batch \
+  native/check/type-flow.c -o "$work/pal_out"
+for pal_fn in pulsec_check_join_batch pulsec_check_join_env_batch pulsec_check_widen_captured_batch; do
+  "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+    --include "$pal_root/pulse" --include "$work/pal_out" \
+    --cache_checked_modules --cache_dir "$work/pal_cache" \
+    "$work/pal_out/FuncImpl_${pal_fn}.fst"
+done
 
 # CBMC invokes gcc by name. Use the system compiler on macOS.
 cbmc_path=$PATH
@@ -61,6 +70,11 @@ PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I 
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
 PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_batch \
+  --bounds-check --pointer-check --undefined-shift-check \
+  --unwind 4 --unwinding-assertions \
+  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+  --function proof_check_env_and_widen \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c

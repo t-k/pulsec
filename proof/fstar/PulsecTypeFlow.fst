@@ -82,3 +82,147 @@ fn join_batch
   };
   ()
 }
+
+// Nullish coalescing (lhs ?? fallback): strip nullish bits and union with
+// fallback whenever lhs may be nullish; otherwise preserve lhs unchanged.
+let coalesce_mask (lhs nullish fallback:S.mask)
+  : r:S.mask{
+      (S.disjoint lhs nullish ==> r == lhs) /\
+      (not (S.disjoint lhs nullish) ==>
+        (forall (i:S.atom). S.member r i ==
+          ((S.member lhs i && not (S.member nullish i)) || S.member fallback i)))} =
+  if S.disjoint lhs nullish then lhs
+  else S.join (S.exclude lhs nullish) fallback
+
+fn coalesce_nullish (lhs nullish fallback:S.mask)
+  requires emp
+  returns r:S.mask
+  ensures pure (r == coalesce_mask lhs nullish fallback)
+{
+  coalesce_mask lhs nullish fallback
+}
+
+// Post-branch environment join for two independently narrowed environments.
+let env_join_slot (then_m else_m:S.mask) (then_ok else_ok:bool)
+  : r:S.mask{forall (i:S.atom). S.member r i ==
+      ((then_ok && S.member then_m i) || (else_ok && S.member else_m i))} =
+  let t = if then_ok then then_m else 0uL in
+  let e = if else_ok then else_m else 0uL in
+  let r = S.join t e in
+  C.forall_intro (fun (i:S.atom) -> U.zero_nth_lemma #64 i);
+  r
+
+let env_joined_prefix (thens elses before after:Seq.seq S.mask) (t e:bool) (count:nat) : prop =
+  Seq.length after == Seq.length before /\
+  count <= Seq.length thens /\ count <= Seq.length elses /\ count <= Seq.length before /\
+  (forall (i:nat). i < Seq.length before ==>
+    Seq.index after i ==
+      (if i < count then env_join_slot (Seq.index thens i) (Seq.index elses i) t e
+       else Seq.index before i))
+
+let extend_env_join (thens elses before current:Seq.seq S.mask) (t e:bool)
+  (i:nat{i < Seq.length thens /\ i < Seq.length elses /\ i < Seq.length before})
+  : Lemma
+    (requires env_joined_prefix thens elses before current t e i)
+    (ensures env_joined_prefix thens elses before
+      (Seq.upd current i (env_join_slot (Seq.index thens i) (Seq.index elses i) t e)) t e (i + 1)) =
+  let out = env_join_slot (Seq.index thens i) (Seq.index elses i) t e in
+  Seq.lemma_len_upd i out current;
+  C.forall_intro (fun (k:nat) ->
+    if k < Seq.length before then
+      if k = i then Seq.lemma_index_upd1 current i out
+      else Seq.lemma_index_upd2 current i out k)
+
+fn join_env_batch
+  (then_env:array S.mask) (#pt:perm) (#thens:FStar.Ghost.erased (Seq.seq S.mask))
+  (else_env:array S.mask) (#pe:perm) (#elses:FStar.Ghost.erased (Seq.seq S.mask))
+  (out:array S.mask) (#before:FStar.Ghost.erased (Seq.seq S.mask))
+  (count:U32.t{U32.v count <= Seq.length thens /\ U32.v count <= Seq.length elses /\ U32.v count <= Seq.length before})
+  (then_ok else_ok:bool)
+  requires pts_to then_env #pt thens ** pts_to else_env #pe elses ** pts_to out before
+  ensures exists* after. pts_to then_env #pt thens ** pts_to else_env #pe elses ** pts_to out after **
+    pure (env_joined_prefix thens elses before after then_ok else_ok (U32.v count))
+{
+  pts_to_len then_env #pt #thens;
+  pts_to_len else_env #pe #elses;
+  pts_to_len out;
+  let mut index = 0ul;
+  while (U32.lt !index count)
+  invariant exists* (at:U32.t) current.
+    pts_to index at ** pts_to then_env #pt thens ** pts_to else_env #pe elses ** pts_to out current **
+    pure (U32.v at <= U32.v count /\ env_joined_prefix thens elses before current then_ok else_ok (U32.v at))
+  decreases (U32.v count - U32.v !index)
+  {
+    let at = !index;
+    let k = Size.uint32_to_sizet at;
+    let tm = then_env.(k);
+    let em = else_env.(k);
+    let value = env_join_slot tm em then_ok else_ok;
+    with current. assert (pts_to out current);
+    extend_env_join thens elses before current then_ok else_ok (U32.v at);
+    out.(k) <- value;
+    index := U32.add at 1ul;
+  };
+  ()
+}
+
+// Widen mutable variables captured by closures back to their declared upper bound.
+let widen_slot (declared current:S.mask) (captured_mutable:bool)
+  : r:S.mask{r == (if captured_mutable then declared else current)} =
+  if captured_mutable then declared else current
+
+let widened_prefix (decls currs:Seq.seq S.mask) (flags:Seq.seq FStar.UInt8.t) (before after:Seq.seq S.mask) (count:nat) : prop =
+  Seq.length after == Seq.length before /\
+  count <= Seq.length decls /\ count <= Seq.length currs /\ count <= Seq.length flags /\ count <= Seq.length before /\
+  (forall (i:nat). i < Seq.length before ==>
+    Seq.index after i ==
+      (if i < count then widen_slot (Seq.index decls i) (Seq.index currs i) (Seq.index flags i <> 0uy)
+       else Seq.index before i))
+
+let extend_widen (decls currs:Seq.seq S.mask) (flags:Seq.seq FStar.UInt8.t) (before current:Seq.seq S.mask)
+  (i:nat{i < Seq.length decls /\ i < Seq.length currs /\ i < Seq.length flags /\ i < Seq.length before})
+  : Lemma
+    (requires widened_prefix decls currs flags before current i)
+    (ensures widened_prefix decls currs flags before
+      (Seq.upd current i (widen_slot (Seq.index decls i) (Seq.index currs i) (Seq.index flags i <> 0uy))) (i + 1)) =
+  let out = widen_slot (Seq.index decls i) (Seq.index currs i) (Seq.index flags i <> 0uy) in
+  Seq.lemma_len_upd i out current;
+  C.forall_intro (fun (k:nat) ->
+    if k < Seq.length before then
+      if k = i then Seq.lemma_index_upd1 current i out
+      else Seq.lemma_index_upd2 current i out k)
+
+fn widen_captured_batch
+  (declared:array S.mask) (#pd:perm) (#decls:FStar.Ghost.erased (Seq.seq S.mask))
+  (current:array S.mask) (#pc:perm) (#currs:FStar.Ghost.erased (Seq.seq S.mask))
+  (captured:array FStar.UInt8.t) (#pf:perm) (#flags:FStar.Ghost.erased (Seq.seq FStar.UInt8.t))
+  (out:array S.mask) (#before:FStar.Ghost.erased (Seq.seq S.mask))
+  (count:U32.t{U32.v count <= Seq.length decls /\ U32.v count <= Seq.length currs /\ U32.v count <= Seq.length flags /\ U32.v count <= Seq.length before})
+  requires pts_to declared #pd decls ** pts_to current #pc currs ** pts_to captured #pf flags ** pts_to out before
+  ensures exists* after. pts_to declared #pd decls ** pts_to current #pc currs ** pts_to captured #pf flags ** pts_to out after **
+    pure (widened_prefix decls currs flags before after (U32.v count))
+{
+  pts_to_len declared #pd #decls;
+  pts_to_len current #pc #currs;
+  pts_to_len captured #pf #flags;
+  pts_to_len out;
+  let mut index = 0ul;
+  while (U32.lt !index count)
+  invariant exists* (at:U32.t) cur.
+    pts_to index at ** pts_to declared #pd decls ** pts_to current #pc currs ** pts_to captured #pf flags ** pts_to out cur **
+    pure (U32.v at <= U32.v count /\ widened_prefix decls currs flags before cur (U32.v at))
+  decreases (U32.v count - U32.v !index)
+  {
+    let at = !index;
+    let k = Size.uint32_to_sizet at;
+    let d = declared.(k);
+    let c = current.(k);
+    let f = captured.(k);
+    let value = widen_slot d c (f <> 0uy);
+    with cur. assert (pts_to out cur);
+    extend_widen decls currs flags before cur (U32.v at);
+    out.(k) <- value;
+    index := U32.add at 1ul;
+  };
+  ()
+}

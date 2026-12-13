@@ -45,6 +45,12 @@ let subset (a b:mask) : r:bool{r <==> (forall (i:atom). member a i ==> member b 
 let fits (a b:mask) : r:bool{r <==> (a =!= 0uL /\ (forall (i:atom). member a i ==> member b i))} =
   if a = 0uL then false else subset a b
 
+let is_singleton (a:mask) : r:bool{r <==> (a =!= 0uL /\ W.logand a (W.sub a 1uL) == 0uL)} =
+  if a = 0uL then false
+  else
+    let prev = W.sub a 1uL in
+    W.logand a prev = 0uL
+
 let disjoint (a b:mask) : r:bool{r <==> (forall (i:atom). not (member a i && member b i))} =
   let r = intersect a b in
   if r = 0uL then (

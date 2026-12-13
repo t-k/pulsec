@@ -39,7 +39,7 @@ func (s *byteScope) callbackType(n *ast.Node) bool {
 			if v == 0 {
 				return false
 			}
-			direct |= v
+			direct = direct.join(v)
 		}
 	}
 	if async == 0 || direct != async {

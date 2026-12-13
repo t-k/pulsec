@@ -41,7 +41,7 @@ func (b localBlock) expr(n *ast.Node, depth int) localType {
 		}
 		v.used = true
 		if v.kind == localObject {
-			return v.fields[n.Name().Text()] &^ localOptional
+			return v.fields[n.Name().Text()].exclude(localOptional)
 		}
 		if hasName(n.Name(), "length") && (v.kind == localString || v.kind == localStrings || v.kind == localList) {
 			return localNumber

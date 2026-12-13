@@ -127,6 +127,6 @@ func (b byteBlock) attemptMatch(tr *ast.TryStatement) bool {
 	if assigned != localMatch|localNull {
 		return false
 	}
-	v.kind |= assigned
+	v.kind = v.kind.join(assigned)
 	return true
 }

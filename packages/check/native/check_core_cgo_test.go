@@ -14,6 +14,37 @@ func TestVerifiedTypeSetsAndFlowBridge(t *testing.T) {
 	if !verifiedDisjoint(0x5, 0xa) || verifiedDisjoint(0x5, 0x4) {
 		t.Fatalf("unexpected verifiedDisjoint results")
 	}
+	if verifiedIsSingleton(0) || !verifiedIsSingleton(1<<17) || verifiedIsSingleton(0x3) {
+		t.Fatalf("unexpected verifiedIsSingleton results")
+	}
+	if got := verifiedCoalesceNullish(0x05, 0x04, 0x10); got != 0x11 {
+		t.Fatalf("coalesce(nullable) = %#x, want 0x11", got)
+	}
+	if got := verifiedCoalesceNullish(0x01, 0x04, 0x10); got != 0x01 {
+		t.Fatalf("coalesce(non-null) = %#x, want 0x01", got)
+	}
+	thenEnv := []uint64{0x01, 0x02, 0x04}
+	elseEnv := []uint64{0x10, 0x20, 0x40}
+	outEnv := []uint64{0xdead, 0xbeef, 0xcafe}
+	if !verifiedJoinEnvBatch(thenEnv, elseEnv, outEnv, 2, true, true) {
+		t.Fatalf("joinEnvBatch failed")
+	}
+	if outEnv[0] != 0x11 || outEnv[1] != 0x22 || outEnv[2] != 0xcafe {
+		t.Fatalf("joinEnvBatch output = %#x", outEnv)
+	}
+	if !verifiedJoinEnvBatch(thenEnv, elseEnv, outEnv, 2, false, false) || outEnv[0] != 0 || outEnv[1] != 0 || outEnv[2] != 0xcafe {
+		t.Fatalf("joinEnvBatch unreachable = %#x", outEnv)
+	}
+	decls := []uint64{0xff, 0xf0, 0x0f}
+	currs := []uint64{0x01, 0x10, 0x05}
+	caps := []uint8{1, 0, 1}
+	outWiden := []uint64{0xaa, 0xbb, 0xcc}
+	if !verifiedWidenCapturedBatch(decls, currs, caps, outWiden, 2) {
+		t.Fatalf("widenCapturedBatch failed")
+	}
+	if outWiden[0] != 0xff || outWiden[1] != 0x10 || outWiden[2] != 0xcc {
+		t.Fatalf("widenCapturedBatch output = %#x", outWiden)
+	}
 	if got := verifiedIntersect(0x0f, 0x33); got != 0x03 {
 		t.Fatalf("intersect = %#x, want 0x3", got)
 	}

@@ -48,9 +48,9 @@ func guardedParse(l classLinks, names standardNames, node bool) bool {
 	for _, t := range alternatives(p.Type()) {
 		switch t.Kind {
 		case ast.KindStringKeyword:
-			input |= localString
+			input = input.join(localString)
 		case ast.KindObjectKeyword:
-			input |= localObject
+			input = input.join(localObject)
 		default:
 			return false
 		}

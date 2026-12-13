@@ -39,7 +39,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		return localNumber
 	case ast.KindPropertyAccessExpression:
 		if b.scope.recordFields != nil && memberOf(n, ast.KindIdentifier) && sub(n.Expression()) == byteRecord {
-			return b.scope.recordFields[n.Name().Text()] &^ localOptional
+			return b.scope.recordFields[n.Name().Text()].exclude(localOptional)
 		}
 		if n.AsPropertyAccessExpression().QuestionDotToken == nil && hasName(n.Name(), "byteLength") && sub(n.Expression()).fits(byteBuffer|byteDataView) {
 			return localNumber
@@ -134,7 +134,7 @@ func (b byteBlock) expr(n *ast.Node, depth int) localType {
 		if !full.fits(localString|byteViews) || full&localString == 0 || full&byteViews == 0 {
 			return 0
 		}
-		yes, no := localString, full&^localString
+		yes, no := localString, full.exclude(localString)
 		switch op.OperatorToken.Kind {
 		case ast.KindExclamationEqualsEqualsToken:
 			yes, no = no, yes

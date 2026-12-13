@@ -6,9 +6,85 @@
 
 #include "Custard.h"
 
+uint64_t PulsecTypeFlow_widen_slot(uint64_t declared, uint64_t current, bool captured_mutable)
+{
+  return captured_mutable ? declared : current;
+}
+
+void
+PulsecTypeFlow_widen_captured_batch(
+  uint64_t *declared,
+  uint64_t *current,
+  uint8_t *captured,
+  uint64_t *out,
+  uint32_t count
+)
+{
+  uint32_t index = 0U;
+  while (true)
+  {
+    uint32_t __anf0 = index;
+    if (!(__anf0 < count))
+      break;
+    uint32_t at = index;
+    size_t k = (size_t)at;
+    uint64_t d = declared[k];
+    uint64_t c = current[k];
+    uint8_t f = captured[k];
+    uint64_t value = PulsecTypeFlow_widen_slot(d, c, f != 0U);
+    out[k] = value;
+    index = at + 1U;
+  }
+}
+
+uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b)
+{
+  return a | b;
+}
+
+uint64_t
+PulsecTypeFlow_env_join_slot(uint64_t then_m, uint64_t else_m, bool then_ok, bool else_ok)
+{
+  uint64_t t = then_ok ? then_m : 0ULL;
+  uint64_t e = else_ok ? else_m : 0ULL;
+  return PulsecTypeSets_join(t, e);
+}
+
+void
+PulsecTypeFlow_join_env_batch(
+  uint64_t *then_env,
+  uint64_t *else_env,
+  uint64_t *out,
+  uint32_t count,
+  bool then_ok,
+  bool else_ok
+)
+{
+  uint32_t index = 0U;
+  while (true)
+  {
+    uint32_t __anf0 = index;
+    if (!(__anf0 < count))
+      break;
+    uint32_t at = index;
+    size_t k = (size_t)at;
+    uint64_t tm = then_env[k];
+    uint64_t em = else_env[k];
+    uint64_t value = PulsecTypeFlow_env_join_slot(tm, em, then_ok, else_ok);
+    out[k] = value;
+    index = at + 1U;
+  }
+}
+
 uint64_t PulsecTypeSets_intersect(uint64_t a, uint64_t b)
 {
   return a & b;
+}
+
+bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b)
+{
+  uint64_t r = PulsecTypeSets_intersect(a, b);
+  return r == 0ULL;
 }
 
 uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b)
@@ -17,9 +93,17 @@ uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b)
   return a & not_b;
 }
 
-uint64_t PulsecTypeSets_join(uint64_t a, uint64_t b)
+uint64_t PulsecTypeFlow_coalesce_mask(uint64_t lhs, uint64_t nullish, uint64_t fallback)
 {
-  return a | b;
+  if (PulsecTypeSets_disjoint(lhs, nullish))
+    return lhs;
+  else
+    return PulsecTypeSets_join(PulsecTypeSets_exclude(lhs, nullish), fallback);
+}
+
+uint64_t PulsecTypeFlow_coalesce_nullish(uint64_t lhs, uint64_t nullish, uint64_t fallback)
+{
+  return PulsecTypeFlow_coalesce_mask(lhs, nullish, fallback);
 }
 
 uint64_t
@@ -80,10 +164,15 @@ PulsecTypeFlow_join_batch(
   }
 }
 
-bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b)
+bool PulsecTypeSets_is_singleton(uint64_t a)
 {
-  uint64_t r = PulsecTypeSets_intersect(a, b);
-  return r == 0ULL;
+  if (a == 0ULL)
+    return false;
+  else
+  {
+    uint64_t prev = a - 1ULL;
+    return (a & prev) == 0ULL;
+  }
 }
 
 bool PulsecTypeSets_subset(uint64_t a, uint64_t b)

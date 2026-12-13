@@ -12,6 +12,16 @@ import (
 // A valid expression with no useful upper bound still carries factValid.
 type typeFact uint16
 
+func (f typeFact) join(g typeFact) typeFact {
+	return typeFact(verifiedJoin(uint64(f), uint64(g)))
+}
+func (f typeFact) intersect(g typeFact) typeFact {
+	return typeFact(verifiedIntersect(uint64(f), uint64(g)))
+}
+func (f typeFact) exclude(g typeFact) typeFact {
+	return typeFact(verifiedExclude(uint64(f), uint64(g)))
+}
+
 const (
 	factValid typeFact = 1 << iota
 	factArray
@@ -225,9 +235,9 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 			if d := s.interfaceBound(c.ExtendsType); d != nil {
 				v.record = d
 			}
-			v.facts |= s.bound(c.ExtendsType)
+			v.facts = v.facts.join(s.bound(c.ExtendsType))
 			if arrayBound(c.ExtendsType) || s.strictAliases && ast.IsTypeReferenceNode(c.ExtendsType) && hasName(c.ExtendsType.AsTypeReferenceNode().TypeName, "ReadonlyArray") && s.builtin(c.ExtendsType) == 1 {
-				v.facts |= factArray
+				v.facts = v.facts.join(factArray)
 			}
 			yes.vars[key] = v
 		}
@@ -249,5 +259,5 @@ func (s symbolicScope) branch(c *ast.ConditionalTypeNode) typeFact {
 	// extends clause must resolve before the alias can be used recursively.
 	s.delayed = s.delayed || !s.closed || s.deferredTest(c.CheckType) || s.deferredTuple(c)
 	yes.delayed = s.delayed
-	return yes.typ(c.TrueType) & s.typ(c.FalseType)
+	return yes.typ(c.TrueType).intersect(s.typ(c.FalseType))
 }
