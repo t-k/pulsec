@@ -2353,6 +2353,12 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addIntersection(fnSym, symRec)
 	case "structuredClone":
 		tid = c.addFuncType([]uint32{c.tUnknown, c.tObject}, 1, c.tUnknown, false)
+	case "Intl":
+		tid = c.addRecord(
+			[]string{"Segmenter"},
+			[]uint32{c.addFuncType([]uint32{c.tUnknown, c.tObject}, 0, c.makeIntlSegmenter(), false)},
+			[]uint8{0},
+		)
 	case "JSON":
 		replacerFn := c.addFuncType([]uint32{c.tString, c.tAny}, 0, c.tAny, false)
 		replacerT := c.addUnion(replacerFn, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tNumber), 0), c.tNull, c.tUndefined)

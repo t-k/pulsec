@@ -1585,10 +1585,12 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 				return el2, true
 			}
-			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam &&
-				strings.HasPrefix(c.keyNames[c.arena.dataA[idxT]], "mp:") {
-				objCon := c.arena.dataB[objT]
-				if c.hasKeyOf(idxCon, objT) && objCon != invalidIRID && int(objCon) < len(c.arena.kinds) {
+			if strings.HasPrefix(c.keyNames[c.arena.dataA[idxT]], "mp:") {
+				objCon := baseObj
+				if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam {
+					objCon = c.arena.dataB[objT]
+				}
+				if (c.hasKeyOf(idxCon, objT) || (baseObj != objT && c.hasKeyOf(idxCon, baseObj)) || idxCon == c.tNumber || idxCon == c.tString || idxCon == c.tUnknown || idxCon == invalidIRID) && objCon != invalidIRID && int(objCon) < len(c.arena.kinds) {
 					var elemTypes []uint32
 					var collectElems func(tid uint32, d int) bool
 					collectElems = func(tid uint32, d int) bool {
@@ -1625,7 +1627,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						return c.addUnion(elemTypes...), true
 					}
 				}
-				if !c.hasKeyOf(idxCon, objT) {
+				if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam && !c.hasKeyOf(idxCon, objT) {
 					if objCon == invalidIRID || int(objCon) >= len(c.arena.kinds) ||
 						(c.arena.kinds[objCon] != tkRecord && c.arena.kinds[objCon] != tkArray && c.arena.kinds[objCon] != tkTuple && c.arena.kinds[objCon] != tkAny && objCon != c.tObject) {
 						return 0, false
@@ -1816,6 +1818,21 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			qn := ref.TypeName.AsQualifiedName()
 			if !ast.IsIdentifier(qn.Left) || !ast.IsIdentifier(qn.Right) {
 				return 0, false
+			}
+			if qn.Left.Text() == "Intl" {
+				switch qn.Right.Text() {
+				case "LocalesArgument":
+					locItem := c.addUnion(c.tString, c.tObject)
+					return c.addUnion(locItem, c.arena.addNode(tkArray, flagReadonly, 0, locItem, 0), c.tUndefined), true
+				case "Locale":
+					return c.tObject, true
+				case "SegmentData":
+					return c.makeIntlSegmentData(), true
+				case "Segments":
+					return c.makeIntlSegments(), true
+				case "Segmenter":
+					return c.makeIntlSegmenter(), true
+				}
 			}
 			if qn.Left.Text() == "globalThis" {
 				if tid, ok := c.lowerBuiltinTypeRef(f, qn.Right.Text(), n.TypeArguments(), depth+1); ok {
@@ -3808,6 +3825,41 @@ func (c *irModuleChecker) hasKeyOf(tid, objT uint32) bool {
 		return c.hasKeyOf(c.arena.dataB[tid], objT)
 	}
 	return false
+}
+
+func (c *irModuleChecker) makeIntlSegmentData() uint32 {
+	return c.addRecord(
+		[]string{"segment", "index", "input", "isWordLike"},
+		[]uint32{c.tString, c.tNumber, c.tString, c.tBoolean},
+		[]uint8{0, 0, 0, flagOptional},
+	)
+}
+
+func (c *irModuleChecker) makeIntlSegments() uint32 {
+	segData := c.makeIntlSegmentData()
+	iterNom := c.makeIteratorObject(segData)
+	segRec := c.addRecord(
+		[]string{"containing", "sym:Symbol.iterator"},
+		[]uint32{
+			c.addFuncType([]uint32{c.tNumber}, 0, c.addUnion(segData, c.tUndefined), false),
+			c.addFuncType(nil, 0, iterNom, false),
+		},
+		[]uint8{0, 0},
+	)
+	return c.internNominal("Intl.Segments", segRec, segData)
+}
+
+func (c *irModuleChecker) makeIntlSegmenter() uint32 {
+	segs := c.makeIntlSegments()
+	rec := c.addRecord(
+		[]string{"segment", "resolvedOptions"},
+		[]uint32{
+			c.addFuncType([]uint32{c.tString}, 1, segs, false),
+			c.addFuncType(nil, 0, c.tObject, false),
+		},
+		[]uint8{0, 0},
+	)
+	return c.internNominal("Intl.Segmenter", rec, invalidIRID)
 }
 
 func (c *irModuleChecker) makeAsyncGenerator(tArg, retArg, argTID uint32) uint32 {

@@ -651,6 +651,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					rhs = nonNullDecl
 				}
 			}
+			if !f.c.arena.isSubtype(rhs, v.declTID, 32) && f.c.suppressesLine(be.Left) {
+				v.flowTID = rhs
+				v.uninit = false
+				return rhs, true
+			}
 			f.prog.emit(opAssign, v.slot, rhs, 0)
 			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && f.c.arena.kinds[v.declTID] != tkAny {
 				v.flowTID = v.declTID
@@ -1265,7 +1270,46 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 	case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
 		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken:
 		if !f.c.arena.checkBinaryOp(bopRel, lt, rt, 32) {
-			return 0, false
+			// In TypeScript, relational operators (<, <=, >, >=) allow Date (via valueOf(): number) and
+			// unions/type params of comparable types (string | number | bigint | boolean | Date).
+			var coerceRel func(tid uint32, d int) uint32
+			coerceRel = func(tid uint32, d int) uint32 {
+				if d > 4 || int(tid) >= len(f.c.arena.kinds) {
+					return tid
+				}
+				switch f.c.arena.kinds[tid] {
+				case tkTypeParam:
+					if con := f.c.arena.dataB[tid]; con != invalidIRID && con != f.c.tUnknown {
+						return coerceRel(con, d+1)
+					}
+				case tkNominal:
+					if f.c.nominals["Date"] != 0 && f.c.arena.dataA[tid] == f.c.nominals["Date"] {
+						return f.c.tNumber
+					}
+				case tkUnion:
+					st, cnt := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
+					if cnt > 0 {
+						ms := make([]uint32, cnt)
+						changed := false
+						for i := uint32(0); i < cnt; i++ {
+							m := f.c.arena.elems[st+i]
+							cm := coerceRel(m, d+1)
+							if cm != m {
+								changed = true
+							}
+							ms[i] = cm
+						}
+						if changed {
+							return f.c.addUnion(ms...)
+						}
+					}
+				}
+				return tid
+			}
+			cl, cr := coerceRel(lt, 0), coerceRel(rt, 0)
+			if (cl == lt && cr == rt) || !f.c.arena.checkBinaryOp(bopRel, cl, cr, 32) {
+				return 0, false
+			}
 		}
 		return f.c.tBoolean, true
 	case ast.KindPlusToken:
@@ -1803,6 +1847,20 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 }
 
 func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, depth int) (uint32, bool) {
+	if ast.IsPropertyAccessExpression(ne.Expression) {
+		pa := ne.Expression.AsPropertyAccessExpression()
+		if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "Intl" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "Segmenter" {
+			if ne.Arguments != nil {
+				for _, arg := range ne.Arguments.Nodes {
+					if _, ok := f.lowerExpr(arg, depth+1); !ok {
+						return 0, false
+					}
+				}
+			}
+			return f.c.makeIntlSegmenter(), true
+		}
+		return 0, false
+	}
 	if !ast.IsIdentifier(ne.Expression) {
 		return 0, false
 	}
