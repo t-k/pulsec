@@ -3065,9 +3065,18 @@ func (f *irFuncCtx) narrowTupleLength(expr, val *ast.Node, negated bool) {
 	if uint32(n) > cnt {
 		return
 	}
+	minReq := uint64(cnt)
+	if f.c.arena.flags[v.flowTID]&flagOptional != 0 {
+		minReq = f.c.arena.masks[v.flowTID]
+	}
+	if uint64(n) < minReq {
+		v.flowTID = f.c.tNever
+		f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
+		return
+	}
 	newElems := make([]uint32, cnt)
 	for i := uint32(0); i < cnt; i++ {
-		if i < uint32(n) {
+		if i < uint32(n) || f.c.arena.elems[st+i] == f.c.tAny {
 			newElems[i] = f.c.arena.elems[st+i]
 		} else {
 			newElems[i] = f.c.tUndefined

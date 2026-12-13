@@ -264,10 +264,28 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			}
 			return f.c.tNumber, true
 		case ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			if !ast.IsIdentifier(pu.Operand) {
+			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 				return 0, false
 			}
-			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
+			if ast.IsPropertyAccessExpression(pu.Operand) {
+				pa := pu.Operand.AsPropertyAccessExpression()
+				if pa.QuestionDotToken != nil || (!ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier) {
+					return 0, false
+				}
+				recv, okR := f.lowerExpr(pa.Expression, depth+1)
+				if !okR {
+					return 0, false
+				}
+				if pa.Name().Kind == ast.KindPrivateIdentifier {
+					recv = f.resolvePrivateRecv(recv)
+				}
+				pt, pf, okP := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+				if !okP || (pf&flagReadonly != 0 && !f.inCtor) || !f.c.arena.isSubtype(f.c.tNumber, pt, 32) {
+					return 0, false
+				}
+				return f.c.tNumber, true
+			}
+			if !ast.IsIdentifier(pu.Operand) {
 				return 0, false
 			}
 			v := f.vars[pu.Operand.Text()]
@@ -425,7 +443,10 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			}
 			stripped := f.c.stripNullish(recv, mask)
 			if stripped == f.c.tNever {
-				return f.c.tUndefined, true
+				if recv == f.c.tNever || f.c.suppressesLine(e) || pa.Name().Text() == "toString" {
+					return f.c.tUndefined, true
+				}
+				return 0, false
 			}
 			if pt, ok := f.c.lookupProp(stripped, pa.Name().Text()); ok {
 				return f.c.addUnion(pt, f.c.tUndefined), true
@@ -690,7 +711,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				}
 			}
 			if !f.c.arena.isSubtype(rhs, v.declTID, 32) && f.c.suppressesLine(be.Left) {
-				v.flowTID = rhs
+				v.flowTID = v.declTID
 				v.uninit = false
 				return rhs, true
 			}
@@ -5238,6 +5259,9 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, uint8, bool) {
 	if depth > 8 {
 		return 0, 0, false
+	}
+	if obj == c.tNever {
+		return c.tNever, 0, true
 	}
 	if int(idx) < len(c.arena.kinds) && c.hasKeyOf(idx, obj) {
 		if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkRecord {

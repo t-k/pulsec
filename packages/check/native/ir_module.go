@@ -2176,7 +2176,7 @@ func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
 
 func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, reqUse uint32) bool {
 	if decl == nil || decl.Kind != ast.KindModuleDeclaration || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) ||
-		ast.IsGlobalScopeAugmentation(decl) || decl.Name().Text() == "global" || hasModifier(decl, ast.KindDeclareKeyword) {
+		ast.IsGlobalScopeAugmentation(decl) || decl.Name().Text() == "global" {
 		return false
 	}
 	body := decl.AsModuleDeclaration().Body
@@ -2415,11 +2415,12 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 	case "JSON":
 		replacerFn := c.addFuncType([]uint32{c.tString, c.tAny}, 0, c.tAny, false)
+		reviverT := c.addUnion(replacerFn, c.tUndefined)
 		replacerT := c.addUnion(replacerFn, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tNumber), 0), c.tNull, c.tUndefined)
 		tid = c.addRecord(
 			[]string{"parse", "stringify"},
 			[]uint32{
-				c.addFuncType([]uint32{c.tString, replacerFn}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tString, reviverT}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown, replacerT, c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 1, c.tString, false),
 			},
 			[]uint8{0, 0},
@@ -2480,7 +2481,21 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.internNominal("PromiseCtor", pStatic, invalidIRID)
 	case "RegExp":
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.addUnion(c.tString, c.tUndefined)}, 1, c.tRegExp, false)
-	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
+	case "URL":
+		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
+		urlArg := c.addUnion(c.tString, urlT)
+		urlStatic := c.addRecord(
+			[]string{"canParse", "parse", "createObjectURL", "revokeObjectURL"},
+			[]uint32{
+				c.addFuncType([]uint32{urlArg, c.addUnion(urlArg, c.tUndefined)}, 1, c.tBoolean, false),
+				c.addFuncType([]uint32{urlArg, c.addUnion(urlArg, c.tUndefined)}, 1, c.addUnion(urlT, c.tNull), false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.tString, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tVoid, false),
+			},
+			[]uint8{0, 0, 0, 0},
+		)
+		tid = c.internNominal("URLCtor", urlStatic, invalidIRID)
+	case "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
 		"DataView", "SharedArrayBuffer", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent",
 		"Node", "Element", "HTMLElement", "SVGElement", "MathMLElement", "DocumentFragment":

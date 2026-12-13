@@ -5710,7 +5710,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		}
 		var bt uint32
 		var ok bool
-		if ast.IsTypeAliasDeclaration(bDecl) {
+		if len(bDecl.TypeParameters()) > 0 {
+			bt, ok = c.lowerNamespaceMemberType(f, bFile, bDecl, nil, depth+1)
+		} else if ast.IsTypeAliasDeclaration(bDecl) {
 			bt, ok = c.lowerTypeNode(bFile, bDecl.Type(), depth+1)
 		} else {
 			bt, ok = c.lowerInterface(bFile, bDecl, depth+1)
