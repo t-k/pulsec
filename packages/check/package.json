@@ -26,8 +26,10 @@
     "index.d.ts",
     "native/build.mjs",
     "native/overlay/*.go.in",
+    "native/csrc/*",
     "native/go.mod",
     "native/go.sum",
+    "native/*.c",
     "native/*.go",
     "!native/*_test.go"
   ],

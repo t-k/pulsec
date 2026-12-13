@@ -1,10 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, copyFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, copyFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 
 const cwd = import.meta.dirname
-const env = { ...process.env, CGO_ENABLED: '0', GOWORK: 'off' }
+const env = { ...process.env, CGO_ENABLED: '1', GOWORK: 'off' }
+if (process.platform === 'darwin' && !env.CC && existsSync('/usr/bin/clang')) {
+  env.CC = '/usr/bin/clang'
+}
 function go(args, capture = false) {
   const result = spawnSync('go', args, { cwd, env, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit' })
   if (result.error) throw result.error

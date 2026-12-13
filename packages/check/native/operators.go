@@ -80,7 +80,7 @@ func (s *shapeScope) lookup(base, index *shapeType) *shapeType {
 			if t.mask == 0 || s.budget < 0 {
 				return nil
 			}
-			mask |= t.mask
+			mask = uint8(verifiedJoin(uint64(mask), uint64(t.mask)))
 		}
 	} else if index.keys != nil {
 		for key := range index.keys {
@@ -95,7 +95,7 @@ func (s *shapeScope) lookup(base, index *shapeType) *shapeType {
 			if t.mask == 0 {
 				return nil
 			}
-			mask |= t.mask
+			mask = uint8(verifiedJoin(uint64(mask), uint64(t.mask)))
 		}
 	}
 	return shapeMasks[mask]

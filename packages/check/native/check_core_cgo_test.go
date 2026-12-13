@@ -1,0 +1,89 @@
+package main
+
+import (
+	"testing"
+)
+
+func TestVerifiedTypeSetsAndFlowBridge(t *testing.T) {
+	if !verifiedFits(0x3, 0x7) || verifiedFits(0, 0x7) || verifiedFits(0x8, 0x7) {
+		t.Fatalf("unexpected verifiedFits results")
+	}
+	if !verifiedSubset(0, 0) || !verifiedSubset(0x5, 0x7) || verifiedSubset(0x7, 0x5) {
+		t.Fatalf("unexpected verifiedSubset results")
+	}
+	if !verifiedDisjoint(0x5, 0xa) || verifiedDisjoint(0x5, 0x4) {
+		t.Fatalf("unexpected verifiedDisjoint results")
+	}
+	if got := verifiedIntersect(0x0f, 0x33); got != 0x03 {
+		t.Fatalf("intersect = %#x, want 0x3", got)
+	}
+	if got := verifiedExclude(0x0f, 0x03); got != 0x0c {
+		t.Fatalf("exclude = %#x, want 0xc", got)
+	}
+	if got := verifiedJoin(0x05, 0x0a); got != 0x0f {
+		t.Fatalf("join = %#x, want 0xf", got)
+	}
+
+	in := []uint64{0x0f, 0xf0, 0xff}
+	gd := []uint64{0x03, 0x30, 0x55}
+	out := []uint64{0xdead, 0xbeef, 0xcafe}
+	if !verifiedJoinBatch(in, gd, out, 2, true, false) {
+		t.Fatalf("expected valid batch join to succeed")
+	}
+	if out[0] != 0x03 || out[1] != 0x30 || out[2] != 0xcafe {
+		t.Fatalf("unexpected batch output: %#x", out)
+	}
+	// Short output capacity must fail without touching out.
+	saved := append([]uint64(nil), out...)
+	if verifiedJoinBatch(in, gd, out[:1], 2, false, true) {
+		t.Fatalf("expected short output batch to fail")
+	}
+	for i := range saved {
+		if out[i] != saved[i] {
+			t.Fatalf("out[%d] mutated on failed batch: got %#x want %#x", i, out[i], saved[i])
+		}
+	}
+	// Scalar and batch must agree across all branch combinations.
+	for _, tc := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+		got := make([]uint64, len(in))
+		if !verifiedJoinBatch(in, gd, got, uint32(len(in)), tc[0], tc[1]) {
+			t.Fatalf("batch failed for %v", tc)
+		}
+		for i := range in {
+			want := verifiedJoinReachable(in[i], gd[i], tc[0], tc[1])
+			if got[i] != want {
+				t.Fatalf("branch %v slot %d: batch %#x != scalar %#x", tc, i, got[i], want)
+			}
+		}
+	}
+}
+
+func BenchmarkVerifiedJoinScalar16(b *testing.B) {
+	in := make([]uint64, 16)
+	gd := make([]uint64, 16)
+	out := make([]uint64, 16)
+	for i := range in {
+		in[i] = uint64(i*7 + 1)
+		gd[i] = uint64(i*3 + 5)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		for i := range in {
+			out[i] = verifiedJoinReachable(in[i], gd[i], true, false)
+		}
+	}
+}
+
+func BenchmarkVerifiedJoinBatch16(b *testing.B) {
+	in := make([]uint64, 16)
+	gd := make([]uint64, 16)
+	out := make([]uint64, 16)
+	for i := range in {
+		in[i] = uint64(i*7 + 1)
+		gd[i] = uint64(i*3 + 5)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		verifiedJoinBatch(in, gd, out, 16, true, false)
+	}
+}

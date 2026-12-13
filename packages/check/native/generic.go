@@ -54,7 +54,7 @@ func primitiveMask(n *shapeNode) uint8 {
 	if n.tag == "union" {
 		a, b := primitiveMask(n.kids[0]), primitiveMask(n.kids[1])
 		if a != 0 && b != 0 {
-			return a | b
+			return uint8(verifiedJoin(uint64(a), uint64(b)))
 		}
 	}
 	return 0
@@ -78,7 +78,7 @@ func conditionalAtom(n *shapeNode, param string, atom uint8) (uint8, bool) {
 	case "union":
 		a, x := conditionalAtom(k[0], param, atom)
 		b, y := conditionalAtom(k[1], param, atom)
-		return a | b, x && y
+		return uint8(verifiedJoin(uint64(a), uint64(b))), x && y
 	case "conditional":
 		test := primitiveMask(k[1])
 		if k[0].tag != "name" || k[0].text != param || test == 0 {
@@ -86,7 +86,7 @@ func conditionalAtom(n *shapeNode, param string, atom uint8) (uint8, bool) {
 		}
 		a, x := conditionalAtom(k[2], param, atom)
 		b, y := conditionalAtom(k[3], param, atom)
-		if atom&test != 0 {
+		if !verifiedDisjoint(uint64(atom), uint64(test)) {
 			return a, x && y
 		}
 		return b, x && y
@@ -151,7 +151,7 @@ func (s *shapeScope) template(name string, param, body *shapeNode) (shapeTemplat
 func (s *shapeScope) instantiate(t shapeTemplate, bindings substitutions) *shapeType {
 	for _, v := range t.vars {
 		arg := bindings[v]
-		if arg == nil || v.bound != 0 && (arg.mask == 0 || arg.mask&^v.bound != 0) {
+		if arg == nil || v.bound != 0 && !verifiedFits(uint64(arg.mask), uint64(v.bound)) {
 			return nil
 		}
 	}

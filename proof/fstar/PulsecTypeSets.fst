@@ -42,6 +42,27 @@ let subset (a b:mask) : r:bool{r <==> (forall (i:atom). member a i ==> member b 
     false
   )
 
+let fits (a b:mask) : r:bool{r <==> (a =!= 0uL /\ (forall (i:atom). member a i ==> member b i))} =
+  if a = 0uL then false else subset a b
+
+let disjoint (a b:mask) : r:bool{r <==> (forall (i:atom). not (member a i && member b i))} =
+  let r = intersect a b in
+  if r = 0uL then (
+    C.forall_intro (fun (i:atom) -> U.zero_nth_lemma #64 i);
+    true
+  ) else (
+    let zero_if_disjoint () : Lemma
+      (requires forall (i:atom). not (member a i && member b i))
+      (ensures r == 0uL) =
+        C.forall_intro (fun (i:atom) ->
+          U.zero_nth_lemma #64 i;
+          assert (member r i = member 0uL i));
+        U.nth_lemma (W.v r) (W.v 0uL)
+    in
+    C.move_requires zero_if_disjoint ();
+    false
+  )
+
 let partition (src test:mask) : Lemma
   (ensures join (intersect src test) (exclude src test) == src /\
            intersect (intersect src test) (exclude src test) == 0uL) =

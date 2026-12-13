@@ -79,3 +79,23 @@ PulsecTypeFlow_join_batch(
     index = at + 1U;
   }
 }
+
+bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b)
+{
+  uint64_t r = PulsecTypeSets_intersect(a, b);
+  return r == 0ULL;
+}
+
+bool PulsecTypeSets_subset(uint64_t a, uint64_t b)
+{
+  uint64_t overlap = PulsecTypeSets_intersect(a, b);
+  return overlap == a;
+}
+
+bool PulsecTypeSets_fits(uint64_t a, uint64_t b)
+{
+  if (a == 0ULL)
+    return false;
+  else
+    return PulsecTypeSets_subset(a, b);
+}

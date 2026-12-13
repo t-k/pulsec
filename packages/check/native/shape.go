@@ -74,7 +74,7 @@ func (s *shapeScope) fits(x, y *shapeType) bool {
 		return true
 	}
 	if x.mask != 0 {
-		return x.mask&y.mask == x.mask
+		return verifiedSubset(uint64(x.mask), uint64(y.mask))
 	}
 	if x.elem != nil {
 		return s.fits(x.elem, y.elem)
@@ -181,9 +181,9 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 		if a.mask != 0 && b.mask != 0 {
 			if n.tag == "union" {
-				return shapeMasks[a.mask|b.mask]
+				return shapeMasks[verifiedJoin(uint64(a.mask), uint64(b.mask))]
 			}
-			return shapeMasks[a.mask&b.mask]
+			return shapeMasks[verifiedIntersect(uint64(a.mask), uint64(b.mask))]
 		}
 		if n.tag == "intersection" && a.fields != nil && b.fields != nil {
 			s.budget -= len(a.fields) + len(b.fields)
@@ -240,7 +240,8 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		}
 
 		test := primitiveType(k[0].text).mask
-		yes, no := shapeMasks[old.mask&test], shapeMasks[old.mask&^test]
+		yes := shapeMasks[verifiedIntersect(uint64(old.mask), uint64(test))]
+		no := shapeMasks[verifiedExclude(uint64(old.mask), uint64(test))]
 		if yes == nil || no == nil {
 			return nil
 		}
@@ -250,7 +251,7 @@ func (s *shapeScope) resolve(n *shapeNode) *shapeType {
 		b := s.resolve(k[2])
 		s.locals[n.text] = old
 		if a != nil && b != nil && a.mask != 0 && b.mask != 0 {
-			return shapeMasks[a.mask|b.mask]
+			return shapeMasks[verifiedJoin(uint64(a.mask), uint64(b.mask))]
 		}
 	case "call":
 		fn, ok := s.funcs[n.text]

@@ -41,6 +41,12 @@ PulsecTypeFlow_join_batch(
   bool no
 );
 
+bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b);
+
+bool PulsecTypeSets_subset(uint64_t a, uint64_t b);
+
+bool PulsecTypeSets_fits(uint64_t a, uint64_t b);
+
 
 #define Custard_H_DEFINED
 #endif /* Custard_H */

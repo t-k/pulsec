@@ -33,7 +33,20 @@ const (
 	localStringTable
 )
 
-func (v localType) fits(w localType) bool { return v != 0 && v&^w == 0 }
+func (v localType) fits(w localType) bool { return verifiedFits(uint64(v), uint64(w)) }
+func (v localType) join(w localType) localType {
+	return localType(verifiedJoin(uint64(v), uint64(w)))
+}
+func (v localType) intersect(w localType) localType {
+	return localType(verifiedIntersect(uint64(v), uint64(w)))
+}
+func (v localType) exclude(w localType) localType {
+	return localType(verifiedExclude(uint64(v), uint64(w)))
+}
+func (v localType) disjoint(w localType) bool { return verifiedDisjoint(uint64(v), uint64(w)) }
+func (v localType) branchJoin(test localType, yes, no bool) localType {
+	return localType(verifiedJoinReachable(uint64(v), uint64(test), yes, no))
+}
 
 type localFields map[string]localType
 type localFunction struct {

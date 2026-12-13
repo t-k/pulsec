@@ -19,6 +19,9 @@ for module in PulsecTypeSets PulsecTypeFlow; do
 done
 "$fstar" --report_assumes error --include proof/fstar --cache_dir "$work/cache" \
   --codegen KrmlC \
+  --custard_entry PulsecTypeSets.subset \
+  --custard_entry PulsecTypeSets.fits \
+  --custard_entry PulsecTypeSets.disjoint \
   --custard_entry PulsecTypeFlow.join_reachable \
   --custard_entry PulsecTypeFlow.join_batch \
   -o "$work/type-flow.krml" proof/fstar/PulsecTypeFlow.fst
@@ -74,8 +77,9 @@ fi
   -o "$work/test_type_batch_pict"
 "$work/test_type_batch_pict" verification/pict/type_batch.tsv
 
+csrc=packages/check/native/csrc
 case "${1:-}" in
-  --update) mkdir -p "$out" ;;
+  --update) mkdir -p "$out" "$csrc" ;;
   '') ;;
   *) echo 'Usage: scripts/verify-check-core.sh [--update]' >&2; exit 2 ;;
 esac
@@ -83,7 +87,23 @@ for file in Custard.c Custard.h; do
   sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$work/$file" >"$work/stable"
   if [ "${1:-}" = '--update' ]; then
     cp "$work/stable" "$out/$file"
+    cp "$work/stable" "$csrc/$file"
   else
     diff -u "$out/$file" "$work/stable"
+    diff -u "$csrc/$file" "$work/stable"
+  fi
+done
+for pair in \
+  "native/check/type-flow.c:type-flow.c" \
+  "native/check/type-flow.h:type-flow.h" \
+  "native/runtime/tmt_krml_runtime.h:tmt_krml_runtime.h" \
+  "native/compiler/pal.h:pal.h"
+do
+  src=${pair%%:*}
+  dst="$csrc/${pair#*:}"
+  if [ "${1:-}" = '--update' ]; then
+    cp "$src" "$dst"
+  else
+    diff -u "$src" "$dst"
   fi
 done

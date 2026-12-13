@@ -13,6 +13,12 @@ void proof_check_type_flow(uint64_t input, uint64_t test, bool yes, bool no, uns
     assert(output_member == (input_member && (guard_accepts ? yes : no)));
     assert(!yes || !no || output == input);
     assert(yes || no || output == 0);
+    bool sub = PulsecTypeSets_subset(input, test);
+    assert(sub == ((input & ~test) == 0));
+    bool fits = PulsecTypeSets_fits(input, test);
+    assert(fits == (input != 0 && sub));
+    bool disj = PulsecTypeSets_disjoint(input, test);
+    assert(disj == ((input & test) == 0));
 }
 
 #include "type-flow.h"
