@@ -224,6 +224,8 @@ func (c *irModuleChecker) unwrapPromise(tid uint32) (uint32, bool) {
 			if u, ok := c.unwrapPromise(m); ok {
 				unwrapped = append(unwrapped, u)
 				foundProm = true
+			} else {
+				unwrapped = append(unwrapped, m)
 			}
 		}
 		if foundProm {
@@ -316,7 +318,7 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				onRej := c.addUnion(c.addFuncType([]uint32{c.tAny}, 1, c.tUnknown, false), c.tUndefined, c.tNull)
 				return c.addFuncType([]uint32{onRej}, 0, c.internNominal("Promise", invalidIRID, arg), false), true
 			case "finally":
-				onFin := c.addUnion(c.addFuncType(nil, 0, c.tVoid, false), c.tUndefined, c.tNull)
+				onFin := c.addUnion(c.addFuncType(nil, 0, c.tUnknown, false), c.tUndefined, c.tNull)
 				return c.addFuncType([]uint32{onFin}, 0, tid, false), true
 			}
 		}
@@ -1222,6 +1224,12 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				pKeys := make([]uint32, 0, cnt)
 				pTIDs := make([]uint32, 0, cnt)
 				pFlags := make([]uint8, 0, cnt)
+				var homSrcT uint32 = invalidIRID
+				if tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+					if ht, okH := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okH {
+						homSrcT = ht
+					}
+				}
 				var fl uint8
 				if mt.QuestionToken != nil && mt.QuestionToken.Kind == ast.KindQuestionToken {
 					fl |= flagOptional
@@ -1241,21 +1249,42 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					if !ok {
 						return 0, false
 					}
-					pKeys = append(pKeys, c.arena.dataA[litID])
+					kid := c.arena.dataA[litID]
+					kfl := fl
+					if homSrcT != invalidIRID {
+						if _, origFl, okOrig := c.arena.lookupProp(homSrcT, kid, 16); okOrig {
+							if mt.QuestionToken == nil {
+								kfl |= origFl & flagOptional
+							}
+							if mt.ReadonlyToken == nil {
+								kfl |= origFl & flagReadonly
+							}
+						}
+					}
+					pKeys = append(pKeys, kid)
 					pTIDs = append(pTIDs, vt)
-					pFlags = append(pFlags, fl)
+					pFlags = append(pFlags, kfl)
 				}
 				if len(pKeys) > 0 {
 		callKey := c.internKey("__call")
-		allCall := true
-		for _, k := range pKeys {
-			if k != callKey {
-				allCall = false
-				break
+		var callTIDs []uint32
+		var restKeys, restTIDs []uint32
+		var restFlags []uint8
+		for i, k := range pKeys {
+			if k == callKey {
+				callTIDs = append(callTIDs, pTIDs[i])
+			} else {
+				restKeys = append(restKeys, k)
+				restTIDs = append(restTIDs, pTIDs[i])
+				restFlags = append(restFlags, pFlags[i])
 			}
 		}
-		if allCall {
-			return c.addIntersection(pTIDs...), true
+		if len(callTIDs) > 0 {
+			callT := c.addIntersection(callTIDs...)
+			if len(restKeys) == 0 {
+				return callT, true
+			}
+			return c.addIntersection(callT, c.addRecordKeys(restKeys, restTIDs, restFlags)), true
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -1733,15 +1762,24 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				}
 				if len(pKeys) > 0 {
 		callKey := c.internKey("__call")
-		allCall := true
-		for _, k := range pKeys {
-			if k != callKey {
-				allCall = false
-				break
+		var callTIDs []uint32
+		var restKeys, restTIDs []uint32
+		var restFlags []uint8
+		for i, k := range pKeys {
+			if k == callKey {
+				callTIDs = append(callTIDs, pTIDs[i])
+			} else {
+				restKeys = append(restKeys, k)
+				restTIDs = append(restTIDs, pTIDs[i])
+				restFlags = append(restFlags, pFlags[i])
 			}
 		}
-		if allCall {
-			return c.addIntersection(pTIDs...), true
+		if len(callTIDs) > 0 {
+			callT := c.addIntersection(callTIDs...)
+			if len(restKeys) == 0 {
+				return callT, true
+			}
+			return c.addIntersection(callT, c.addRecordKeys(restKeys, restTIDs, restFlags)), true
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -2206,8 +2244,93 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			[]uint8{flagReadonly, flagReadonly},
 		)
 		return c.internNominal("TransformStream", tsRec, invalidIRID), true
+	case "CSSStyleSheet":
+		cssRec := c.addRecord(
+			[]string{"insertRule", "deleteRule", "cssRules", "replace", "replaceSync"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tString, c.tNumber}, 1, c.tNumber, false),
+				c.addFuncType([]uint32{c.tNumber}, 1, c.tVoid, false),
+				c.tAny,
+				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Promise", invalidIRID, c.tAny), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tVoid, false),
+			},
+			[]uint8{0, 0, flagReadonly, 0, 0},
+		)
+		return c.internNominal("CSSStyleSheet", cssRec, invalidIRID), true
+	case "HTMLStyleElement":
+		sheetT, _ := c.lowerBuiltinTypeRef(f, "CSSStyleSheet", nil, depth+1)
+		styleRec := c.addRecord(
+			[]string{"sheet", "id", "textContent", "innerHTML", "media", "nonce", "disabled", "setAttribute", "getAttribute", "remove"},
+			[]uint32{
+				c.addUnion(sheetT, c.tNull), c.tString, c.addUnion(c.tString, c.tNull), c.tString, c.tString, c.addUnion(c.tString, c.tUndefined), c.tBoolean,
+				c.addFuncType([]uint32{c.tString, c.tString}, 2, c.tVoid, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.tString, c.tNull), false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+			},
+			[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		)
+		return c.internNominal("HTMLStyleElement", styleRec, invalidIRID), true
+	case "Document":
+		elT := c.internNominal("HTMLElement", c.tObject, invalidIRID)
+		docRec := c.addRecord(
+			[]string{"head", "body", "documentElement", "createElement", "createElementNS", "createTextNode", "createDocumentFragment", "querySelector", "querySelectorAll", "getElementById", "startViewTransition"},
+			[]uint32{
+				elT, elT, elT,
+				c.addFuncType([]uint32{c.tString, c.tAny}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.addUnion(c.tString, c.tNull), c.tString}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Text", c.tObject, invalidIRID), false),
+				c.addFuncType(nil, 0, c.internNominal("DocumentFragment", c.tObject, invalidIRID), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(elT, c.tNull), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.arena.addNode(tkArray, 0, 0, elT, 0), false),
+				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(elT, c.tNull), false),
+				c.addFuncType([]uint32{c.addFuncType(nil, 0, c.tAny, false)}, 0, c.tAny, false),
+			},
+			[]uint8{flagReadonly, 0, flagReadonly, 0, 0, 0, 0, 0, 0, 0, flagOptional},
+		)
+		return c.internNominal("Document", docRec, invalidIRID), true
+	case "Node", "Element", "HTMLElement", "SVGElement",
+		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
+		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement":
+		elRec := c.addRecord(
+			[]string{
+				"getAttribute", "setAttribute", "removeAttribute", "hasAttribute",
+				"tagName", "nodeName", "nodeType", "parentNode", "parentElement",
+				"appendChild", "removeChild", "insertBefore", "replaceChild", "cloneNode", "contains", "remove",
+				"addEventListener", "removeEventListener", "dispatchEvent",
+				"children", "childNodes", "firstChild", "lastChild", "nextSibling", "previousSibling",
+				"textContent", "innerHTML", "outerHTML", "id", "className", "dataset", "style",
+				"querySelector", "querySelectorAll", "getElementsByTagName",
+				"rel", "href", "src", "as", "media", "type", "name", "value", "checked", "disabled", "selected", "options", "multiple", "form", "action", "method", "nonce",
+			},
+			[]uint32{
+				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(c.tString, c.tNull), false),
+				c.addFuncType([]uint32{c.tString, c.tString}, 2, c.tVoid, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tVoid, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tBoolean, false),
+				c.tString, c.tString, c.tNumber, c.tAny, c.tAny,
+				c.addFuncType([]uint32{c.tAny}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny, c.tAny}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tBoolean}, 0, c.tAny, false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.tBoolean, false),
+				c.addFuncType(nil, 0, c.tVoid, false),
+				c.addFuncType([]uint32{c.tString, c.tAny, c.tAny}, 2, c.tVoid, false),
+				c.addFuncType([]uint32{c.tString, c.tAny, c.tAny}, 2, c.tVoid, false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.tBoolean, false),
+				c.tAny, c.tAny, c.tAny, c.tAny, c.tAny, c.tAny,
+				c.addUnion(c.tString, c.tNull), c.tString, c.tString, c.tString, c.tString, c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.addUnion(c.tString, c.tUndefined)}, []uint8{0}), c.tAny,
+				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tAny, false),
+				c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tString, c.tBoolean, c.tBoolean, c.tBoolean, c.tAny, c.tBoolean, c.tAny, c.tString, c.tString, c.addUnion(c.tString, c.tUndefined),
+			},
+			make([]uint8, 52),
+		)
+		return c.internNominal(name, elRec, invalidIRID), true
 	case "Event", "EventTarget", "CloseEvent", "WebSocket",
-		"Node", "Element", "HTMLElement", "Document", "Window", "CSSStyleDeclaration",
+		"Window", "CSSStyleDeclaration",
+		"StyleSheetList", "CSSRuleList", "ShadowRoot", "DocumentFragment", "Text", "Comment",
 		"ReadonlyMap", "ReadonlySet",
 		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer":
@@ -2930,15 +3053,24 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 	}
 	if len(pKeys) > 0 {
 		callKey := c.internKey("__call")
-		allCall := true
-		for _, k := range pKeys {
-			if k != callKey {
-				allCall = false
-				break
+		var callTIDs []uint32
+		var restKeys, restTIDs []uint32
+		var restFlags []uint8
+		for i, k := range pKeys {
+			if k == callKey {
+				callTIDs = append(callTIDs, pTIDs[i])
+			} else {
+				restKeys = append(restKeys, k)
+				restTIDs = append(restTIDs, pTIDs[i])
+				restFlags = append(restFlags, pFlags[i])
 			}
 		}
-		if allCall {
-			return c.addIntersection(pTIDs...), true
+		if len(callTIDs) > 0 {
+			callT := c.addIntersection(callTIDs...)
+			if len(restKeys) == 0 {
+				return callT, true
+			}
+			return c.addIntersection(callT, c.addRecordKeys(restKeys, restTIDs, restFlags)), true
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -4138,25 +4270,58 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				continue
 			}
-			if c.arena.kinds[bt] != tkRecord {
-				return 0, false
-			}
-			st, cnt := c.arena.dataA[bt], c.arena.dataB[bt]
-			for i := uint32(0); i < cnt; i++ {
-				kid := c.arena.propKeys[st+i]
-				if idx, exists := seen[kid]; exists {
-					if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
-						return 0, false
-					}
-					if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
-						return 0, false
-					}
-				} else {
-					seen[kid] = len(pKeys)
-					pKeys = append(pKeys, kid)
-					pTIDs = append(pTIDs, c.arena.propTypes[st+i])
-					pFlags = append(pFlags, c.arena.propFlags[st+i])
+			mergeBase := func(m uint32) bool {
+				if int(m) >= len(c.arena.kinds) {
+					return false
 				}
+				if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] != invalidIRID && int(c.arena.dataB[m]) < len(c.arena.kinds) {
+					m = c.arena.dataB[m]
+				}
+				if c.arena.kinds[m] == tkFunction {
+					kid := c.internKey("__call")
+					if idx, exists := seen[kid]; exists {
+						pTIDs[idx] = c.addIntersection(pTIDs[idx], m)
+					} else {
+						seen[kid] = len(pKeys)
+						pKeys = append(pKeys, kid)
+						pTIDs = append(pTIDs, m)
+						pFlags = append(pFlags, 0)
+					}
+					return true
+				}
+				if c.arena.kinds[m] != tkRecord {
+					return false
+				}
+				st, cnt := c.arena.dataA[m], c.arena.dataB[m]
+				for i := uint32(0); i < cnt; i++ {
+					kid := c.arena.propKeys[st+i]
+					if idx, exists := seen[kid]; exists {
+						if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
+							return false
+						}
+						if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
+							return false
+						}
+					} else {
+						seen[kid] = len(pKeys)
+						pKeys = append(pKeys, kid)
+						pTIDs = append(pTIDs, c.arena.propTypes[st+i])
+						pFlags = append(pFlags, c.arena.propFlags[st+i])
+					}
+				}
+				return true
+			}
+			if c.arena.kinds[bt] == tkIntersection {
+				ist, icnt := c.arena.dataA[bt], c.arena.dataB[bt]
+				for ii := uint32(0); ii < icnt; ii++ {
+					if !mergeBase(c.arena.elems[ist+ii]) {
+						return 0, false
+					}
+				}
+				continue
+			}
+			if !mergeBase(bt) {
+				return 0, false
 			}
 			continue
 		}
@@ -4247,15 +4412,24 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	}
 	if len(pKeys) > 0 {
 		callKey := c.internKey("__call")
-		allCall := true
-		for _, k := range pKeys {
-			if k != callKey {
-				allCall = false
-				break
+		var callTIDs []uint32
+		var restKeys, restTIDs []uint32
+		var restFlags []uint8
+		for i, k := range pKeys {
+			if k == callKey {
+				callTIDs = append(callTIDs, pTIDs[i])
+			} else {
+				restKeys = append(restKeys, k)
+				restTIDs = append(restTIDs, pTIDs[i])
+				restFlags = append(restFlags, pFlags[i])
 			}
 		}
-		if allCall {
-			return c.addIntersection(pTIDs...), true
+		if len(callTIDs) > 0 {
+			callT := c.addIntersection(callTIDs...)
+			if len(restKeys) == 0 {
+				return callT, true
+			}
+			return c.addIntersection(callT, c.addRecordKeys(restKeys, restTIDs, restFlags)), true
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true

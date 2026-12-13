@@ -2222,7 +2222,15 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								markerToName := make(map[uint32]string, len(tps))
 								for _, tp := range tps {
 									tpN := tp.Name().Text()
-									mk := f.c.arena.addNode(tkTypeParam, 0, 0, f.c.internKey("__inf:"+tpN), invalidIRID)
+									var con uint32 = invalidIRID
+									if tp.AsTypeParameterDeclaration().Constraint != nil {
+										f.c.typeParamEnv = markerEnv
+										if ct, okC := f.c.lowerTypeNode(fnFile, tp.AsTypeParameterDeclaration().Constraint, 0); okC {
+											con = ct
+										}
+										f.c.typeParamEnv = prevEnv
+									}
+									mk := f.c.arena.addNode(tkTypeParam, 0, 0, f.c.internKey("__inf:"+tpN), con)
 									markerEnv[tpN] = mk
 									markerToName[mk] = tpN
 								}
@@ -2264,6 +2272,19 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 												pkID := f.c.arena.propKeys[pst+i]
 												if apt, _, okA := f.c.arena.lookupProp(arg, pkID, 16); okA {
 													matchPat(f.c.arena.propTypes[pst+i], apt, d+1)
+												}
+											}
+										case tkIntersection:
+											pst, pcnt := f.c.arena.dataA[pat], f.c.arena.dataB[pat]
+											for i := uint32(0); i < pcnt; i++ {
+												pm := f.c.arena.elems[pst+i]
+												if ak == tkIntersection {
+													ast2, acnt := f.c.arena.dataA[arg], f.c.arena.dataB[arg]
+													for j := uint32(0); j < acnt; j++ {
+														matchPat(pm, f.c.arena.elems[ast2+j], d+1)
+													}
+												} else {
+													matchPat(pm, arg, d+1)
 												}
 											}
 										case tkTuple:
@@ -2561,6 +2582,23 @@ fallbackCall:
 				}
 			}
 		}
+		// Support `document.querySelector<T>(sel)` / `el.querySelectorAll<T>(sel)`
+		if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) &&
+			len(ce.TypeArguments.Nodes) == 1 && len(ce.Arguments.Nodes) == 1 {
+			mName := ce.Expression.Name().Text()
+			if mName == "querySelector" || mName == "querySelectorAll" {
+				if _, okR := f.lowerExpr(ce.Expression.Expression(), depth+1); okR {
+					if selT, okS := f.lowerExpr(ce.Arguments.Nodes[0], depth+1); okS && f.c.arena.isSubtype(selT, f.c.tString, 32) {
+						if elT, okT := f.c.lowerTypeNode(f.c.file, ce.TypeArguments.Nodes[0], 0); okT {
+							if mName == "querySelector" {
+								return f.c.addUnion(elT, f.c.tNull), true
+							}
+							return f.c.arena.addNode(tkArray, 0, 0, elT, 0), true
+						}
+					}
+				}
+			}
+		}
 		// Generic call with explicit type arguments (e.g. isKeyObject<ExtractableKeyObject>(key), parseBody<Record<string, string>>(req))
 		if !ast.IsIdentifier(ce.Expression) {
 			return 0, false
@@ -2582,7 +2620,7 @@ fallbackCall:
 	if isOptChain {
 		mask := irMaskUndefined
 		if ce.QuestionDotToken != nil || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil) {
-			mask = irMaskNullish
+			mask = irMaskNullish | irMaskVoid
 		}
 		calleeT = f.c.stripNullish(calleeT, mask)
 		if calleeT == f.c.tNever {
@@ -2614,7 +2652,7 @@ fallbackCall:
 				continue
 			}
 			if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
-				f.c.arena.flags[calleeT]&flagRest != 0 && i == len(args)-1 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
+				f.c.arena.flags[calleeT]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
 				if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray {
 					argTIDs = append(argTIDs, f.c.arena.dataA[st])
 					continue
@@ -2679,9 +2717,14 @@ fallbackCall:
 				if expectedParams, cbRetHint, okH := f.c.extractContextualFnHint(expectedParamType, len(a.Parameters())); okH {
 					syncCB := false
 					if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
-						switch ce.Expression.Name().Text() {
+						mName := ce.Expression.Name().Text()
+						switch mName {
 						case "map", "filter", "some", "every", "forEach", "find", "findIndex", "reduce", "flatMap":
 							syncCB = true
+						}
+						if mName == "map" && (cbRetHint == invalidIRID || cbRetHint == f.c.tAny || cbRetHint == f.c.tUnknown) &&
+							retHint != invalidIRID && int(retHint) < len(f.c.arena.kinds) && f.c.arena.kinds[retHint] == tkArray {
+							cbRetHint = f.c.arena.dataA[retHint]
 						}
 					}
 					at, ok = f.lowerFuncExprContextualWithRet(a, expectedParams, cbRetHint, syncCB, depth+1)
@@ -2824,9 +2867,15 @@ fallbackCall:
 		}
 		rets := make([]uint32, 0, ucnt)
 		ok = true
+		unwrapAliasFn := func(t uint32) uint32 {
+			for d := 0; d < 6 && int(t) < len(f.c.arena.kinds) && f.c.arena.kinds[t] == tkNominal && f.c.arena.flags[t]&flagAlias != 0 && f.c.arena.dataB[t] != invalidIRID; d++ {
+				t = f.c.arena.dataB[t]
+			}
+			return t
+		}
 		anyAcceptedFull := false
 		for ui := uint32(0); ui < ucnt; ui++ {
-			m := f.c.arena.elems[ust+ui]
+			m := unwrapAliasFn(f.c.arena.elems[ust+ui])
 			if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
 				(f.c.arena.flags[m]&flagRest != 0 || uint32(len(argTIDs)) <= f.c.arena.dataB[m]) {
 				anyAcceptedFull = true
@@ -2834,7 +2883,7 @@ fallbackCall:
 			}
 		}
 		for ui := uint32(0); ui < ucnt; ui++ {
-			m := f.c.arena.elems[ust+ui]
+			m := unwrapAliasFn(f.c.arena.elems[ust+ui])
 			callArgs := argTIDs
 			if anyAcceptedFull && int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
 				f.c.arena.flags[m]&flagRest == 0 && uint32(len(argTIDs)) > f.c.arena.dataB[m] {
@@ -2879,7 +2928,7 @@ fallbackCall:
 				}
 			}
 		}
-		irTrace(f.c.file, "checkCall rejected callee=%d nArgs=%d", calleeT, len(argTIDs))
+		irTrace(f.c.file, "checkCall rejected callee=%d(k=%d) nArgs=%d", calleeT, f.c.arena.kinds[calleeT], len(argTIDs))
 		return 0, false
 	}
 	// Refine return type for `structuredClone(x)` -> `T`, `Array.from(x)`, `.map(cb)`, `.filter((x): x is S => ...)`!

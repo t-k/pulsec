@@ -1982,6 +1982,9 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 				if !okI || !c.arena.isSubtype(initT, pt, 32) {
 					return false
 				}
+				if stripped := c.stripUndefined(pt); stripped != c.tNever {
+					pt = stripped
+				}
 			}
 		} else if p.Initializer() != nil {
 			tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot}
