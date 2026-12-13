@@ -2726,8 +2726,17 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 					constraintTID = ct
 				}
 			}
-			if tpDecl.DefaultType != nil && tpDecl.Constraint == nil {
-				if dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1); ok {
+			if tpDecl.DefaultType != nil {
+				dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1)
+				if !ok {
+					c.typeParamEnv = prevEnv
+					return 0, false
+				}
+				if constraintTID != invalidIRID && !c.arena.isSubtype(dt, constraintTID, 32) {
+					c.typeParamEnv = prevEnv
+					return 0, false
+				}
+				if tpDecl.Constraint == nil {
 					newEnv[tp.Name().Text()] = dt
 					continue
 				}
@@ -2813,7 +2822,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				pk := c.arena.kinds[pt]
 				if pk == tkArray {
 					pt = c.arena.dataA[pt]
-				} else if pk == tkTypeParam && c.arena.dataB[pt] != invalidIRID && int(c.arena.dataB[pt]) < len(c.arena.kinds) && c.arena.kinds[c.arena.dataB[pt]] == tkArray {
+				} else if pk == tkTypeParam && c.arena.dataB[pt] != invalidIRID && int(c.arena.dataB[pt]) < len(c.arena.kinds) && c.arena.kinds[c.arena.dataB[pt]] == tkArray && c.arena.dataA[c.arena.dataB[pt]] != c.tAny {
 					pt = c.arena.dataA[c.arena.dataB[pt]]
 				} else if pk != tkAny && pk != tkTypeParam && pk != tkUnion && pk != tkIntersection {
 					return 0, false

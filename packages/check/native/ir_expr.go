@@ -3274,6 +3274,17 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 					return 0, false
 				}
 			}
+			if tpDecl.DefaultType != nil {
+				defTID, okD := f.c.lowerTypeNode(f.c.file, tpDecl.DefaultType, 0)
+				if !okD {
+					f.c.typeParamEnv = prevEnv
+					return 0, false
+				}
+				if constraintTID != invalidIRID && !f.c.arena.isSubtype(defTID, constraintTID, 32) {
+					f.c.typeParamEnv = prevEnv
+					return 0, false
+				}
+			}
 			env[tp.Name().Text()] = f.c.internTypeParam(f.c.internKey("sig:"+string(rune('0'+idxTP))), constraintTID)
 		}
 	}
