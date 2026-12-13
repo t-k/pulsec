@@ -19,33 +19,40 @@ type irFuncCtx struct {
 	inCtor      bool
 }
 
-func (f *irFuncCtx) cloneFlow() map[string]uint32 {
-	snap := make(map[string]uint32, len(f.vars))
+type irFlowState struct {
+	flowTID uint32
+	uninit  bool
+}
+
+func (f *irFuncCtx) cloneFlow() map[string]irFlowState {
+	snap := make(map[string]irFlowState, len(f.vars))
 	for k, v := range f.vars {
-		snap[k] = v.flowTID
+		snap[k] = irFlowState{flowTID: v.flowTID, uninit: v.uninit}
 	}
 	return snap
 }
 
-func (f *irFuncCtx) restoreFlow(snap map[string]uint32) {
-	for k, tid := range snap {
+func (f *irFuncCtx) restoreFlow(snap map[string]irFlowState) {
+	for k, st := range snap {
 		if v := f.vars[k]; v != nil {
-			v.flowTID = tid
-			f.prog.emit(opNarrow, v.slot, tid, 0)
+			v.flowTID = st.flowTID
+			v.uninit = st.uninit
+			f.prog.emit(opNarrow, v.slot, st.flowTID, 0)
 		}
 	}
 }
 
-func (f *irFuncCtx) joinFlow(a, b map[string]uint32) {
+func (f *irFuncCtx) joinFlow(a, b map[string]irFlowState) {
 	for k, v := range f.vars {
-		ta, okA := a[k]
-		tb, okB := b[k]
+		sa, okA := a[k]
+		sb, okB := b[k]
 		if okA && okB {
-			joined := ta
-			if ta != tb {
-				joined = f.c.addUnion(ta, tb)
+			joined := sa.flowTID
+			if sa.flowTID != sb.flowTID {
+				joined = f.c.addUnion(sa.flowTID, sb.flowTID)
 			}
 			v.flowTID = joined
+			v.uninit = sa.uninit || sb.uninit
 			f.prog.emit(opNarrow, v.slot, joined, 0)
 		}
 	}
@@ -89,7 +96,7 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			}
 			propName := ""
 			if be.PropertyName != nil {
-				if !ast.IsIdentifier(be.PropertyName) && !ast.IsStringLiteral(be.PropertyName) {
+				if !ast.IsIdentifier(be.PropertyName) && !ast.IsStringLiteral(be.PropertyName) && !ast.IsNumericLiteral(be.PropertyName) {
 					return false
 				}
 				propName = be.PropertyName.Text()
@@ -141,6 +148,9 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 				continue
 			}
 			be := el.AsBindingElement()
+			if be.Name() == nil {
+				continue
+			}
 			if be.DotDotDotToken != nil {
 				return false
 			}
@@ -148,8 +158,9 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			if i >= 10 {
 				idxTID = f.c.tNumber
 			}
-			et, pf, ok := f.c.arena.checkIndex(rhsTID, idxTID, 32)
+			et, pf, ok := f.c.checkIndexDist(rhsTID, idxTID, 0)
 			if !ok {
+				irTrace(f.c.file, "array binding checkIndexDist failed: rhs=%d (k=%d) idx=%d", rhsTID, f.c.arena.kinds[rhsTID], i)
 				return false
 			}
 			if pf&flagOptional != 0 {
@@ -293,8 +304,13 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 	case ast.KindBreakStatement, ast.KindContinueStatement:
 		return true, true
 	case ast.KindExpressionStatement:
-		if _, ok := f.lowerExpr(s.Expression(), 0); !ok {
+		et, ok := f.lowerExpr(s.Expression(), 0)
+		if !ok {
 			return false, false
+		}
+		if et == f.c.tNever {
+			f.prog.emit(opExit, 0, 0, 0)
+			return true, true
 		}
 		return true, false
 	case ast.KindIfStatement:
@@ -506,9 +522,12 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 			return false, false
 		}
 		_ = discT
+		before := f.cloneFlow()
 		hasDefault := false
 		allStop := true
+		var merged map[string]irFlowState
 		for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
+			f.restoreFlow(before)
 			if cl.Kind == ast.KindDefaultClause {
 				hasDefault = true
 			} else if cl.Kind == ast.KindCaseClause {
@@ -536,27 +555,61 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 				return false, false
 			}
 			stmts := cl.Statements()
-			endsBreak := len(stmts) > 0 && stmts[len(stmts)-1].Kind == ast.KindBreakStatement
+			if len(stmts) == 0 {
+				continue
+			}
+			endsBreak := stmts[len(stmts)-1].Kind == ast.KindBreakStatement
 			if !cStop || endsBreak {
 				allStop = false
+				afterCase := f.cloneFlow()
+				if merged == nil {
+					merged = afterCase
+				} else {
+					f.joinFlow(merged, afterCase)
+					merged = f.cloneFlow()
+				}
 			}
 			if cStop {
 				f.prog.emit(opSetReachable, 1, 0, 0)
 			}
 		}
-		return true, hasDefault && allStop
+		if hasDefault && allStop {
+			return true, true
+		}
+		if merged != nil {
+			if !hasDefault {
+				f.joinFlow(merged, before)
+			} else {
+				f.restoreFlow(merged)
+			}
+		} else {
+			f.restoreFlow(before)
+		}
+		return true, false
 	case ast.KindTryStatement:
 		tr := s.AsTryStatement()
 		if !ast.IsBlock(tr.TryBlock) {
 			return false, false
 		}
+		before := f.cloneFlow()
+		savedTry := make(map[string]*irVar, len(f.vars))
+		for k, v := range f.vars {
+			savedTry[k] = v
+		}
 		f.prog.emit(opScopePush, 0, 0, 0)
 		ok, tryStop := f.lowerBlock(tr.TryBlock.Statements(), depth+1)
 		f.prog.emit(opScopePop, 0, 0, 0)
+		for k := range f.vars {
+			if _, existed := savedTry[k]; !existed {
+				delete(f.vars, k)
+			}
+		}
 		if !ok {
 			return false, false
 		}
+		afterTry := f.cloneFlow()
 		catchStop := false
+		var afterCatch map[string]irFlowState
 		if tr.CatchClause != nil {
 			cc := tr.CatchClause.AsCatchClause()
 			if !ast.IsBlock(cc.Block) {
@@ -564,6 +617,11 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 			}
 			if tryStop {
 				f.prog.emit(opSetReachable, 1, 0, 0)
+			}
+			f.restoreFlow(before)
+			savedCatch := make(map[string]*irVar, len(f.vars))
+			for k, v := range f.vars {
+				savedCatch[k] = v
 			}
 			f.prog.emit(opScopePush, 0, 0, 0)
 			var catchName string
@@ -588,10 +646,27 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 					delete(f.vars, catchName)
 				}
 			}
+			for k := range f.vars {
+				if _, existed := savedCatch[k]; !existed {
+					delete(f.vars, k)
+				}
+			}
 			f.prog.emit(opScopePop, 0, 0, 0)
 			if !ok {
 				return false, false
 			}
+			afterCatch = f.cloneFlow()
+		}
+		if tr.CatchClause != nil {
+			if tryStop && !catchStop {
+				f.restoreFlow(afterCatch)
+			} else if catchStop && !tryStop {
+				f.restoreFlow(afterTry)
+			} else if !tryStop && !catchStop {
+				f.joinFlow(afterTry, afterCatch)
+			}
+		} else {
+			f.restoreFlow(afterTry)
 		}
 		if tr.FinallyBlock != nil {
 			if !ast.IsBlock(tr.FinallyBlock) {
@@ -662,6 +737,16 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			}
 			if d.Type() == nil {
 				declTID = initTID
+				if isLet && int(declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[declTID] == tkLiteral {
+					switch f.c.arena.masks[declTID] {
+					case irMaskString:
+						declTID = f.c.tString
+					case irMaskNumber:
+						declTID = f.c.tNumber
+					case irMaskBoolean:
+						declTID = f.c.tBoolean
+					}
+				}
 			}
 		} else {
 			if !isLet {
@@ -676,6 +761,10 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 		}
 		if !f.declareVar(name, declTID, initTID, isLet) {
 			return false
+		}
+		if d.Initializer() == nil && d.AsVariableDeclaration().ExclamationToken == nil &&
+			d.Type() != nil && !f.c.arena.isSubtype(f.c.tUndefined, declTID, 32) {
+			f.vars[name].uninit = true
 		}
 	}
 	return true
@@ -699,6 +788,8 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, false)
 			f.narrowTypeofCmp(be.Right, be.Left, false)
+			f.narrowLiteralCmp(be.Left, be.Right)
+			f.narrowLiteralCmp(be.Right, be.Left)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
@@ -809,6 +900,33 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 		} else {
 			f.narrowRecordPropNonNullish(expr.Expression().Text(), expr.Name().Text())
 		}
+	}
+}
+
+func (f *irFuncCtx) narrowLiteralCmp(ident, lit *ast.Node) {
+	if !ast.IsIdentifier(ident) {
+		return
+	}
+	v := f.vars[ident.Text()]
+	if v == nil {
+		return
+	}
+	var litTID uint32
+	switch lit.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		litTID = f.c.addStringLiteral(lit.Text())
+	case ast.KindNumericLiteral:
+		litTID = f.c.addNumberLiteral(lit.Text())
+	case ast.KindTrueKeyword:
+		litTID = f.c.addBoolLiteral(true)
+	case ast.KindFalseKeyword:
+		litTID = f.c.addBoolLiteral(false)
+	default:
+		return
+	}
+	if f.c.arena.isSubtype(litTID, v.flowTID, 32) {
+		v.flowTID = litTID
+		f.prog.emit(opNarrow, v.slot, litTID, 0)
 	}
 }
 

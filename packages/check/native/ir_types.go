@@ -204,6 +204,18 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 			elTID = c.addUnion(c.arena.elems[st : st+cnt]...)
 		}
 	}
+	if n, err := strconv.ParseUint(name, 10, 32); err == nil {
+		if c.arena.kinds[arrTID] == tkArray {
+			return elTID, true
+		}
+		if c.arena.kinds[arrTID] == tkTuple {
+			st, cnt := c.arena.dataA[arrTID], c.arena.dataB[arrTID]
+			if uint32(n) < cnt {
+				return c.arena.elems[st+uint32(n)], true
+			}
+			return 0, false
+		}
+	}
 	switch name {
 	case "length":
 		if c.arena.kinds[arrTID] == tkTuple {
@@ -709,6 +721,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 	case ast.KindTupleType:
 		elems := n.AsTupleTypeNode().Elements.Nodes
 		members := make([]uint32, 0, len(elems))
+		minReq := uint64(0)
+		hasOpt := false
 		for _, el := range elems {
 			et := el
 			opt := false
@@ -735,6 +749,9 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					c.typeParamEnv[it.TypeParameter.Name().Text()] = tid
 				}
 				members = append(members, tid)
+				if !hasOpt {
+					minReq++
+				}
 				continue
 			}
 			tid, ok := c.lowerTypeNode(f, et, depth+1)
@@ -743,12 +760,21 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			if opt {
 				tid = c.addUnion(tid, c.tUndefined)
+				hasOpt = true
+			} else if !hasOpt {
+				minReq++
 			}
 			members = append(members, tid)
 		}
 		start := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, members...)
-		return c.arena.addNode(tkTuple, 0, 0, start, uint32(len(members))), true
+		var tFlag uint8
+		var tMask uint64
+		if hasOpt {
+			tFlag = flagOptional
+			tMask = minReq
+		}
+		return c.arena.addNode(tkTuple, tFlag, tMask, start, uint32(len(members))), true
 	case ast.KindFunctionType:
 		return c.lowerSignatureType(f, n, n.AsFunctionTypeNode().Type, depth+1)
 	case ast.KindConstructorType:
@@ -1849,11 +1875,66 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		return recTID, true
 	case ast.KindClassDeclaration:
-		clsTID := c.internNominal(name, c.tObject, invalidIRID)
-		if len(typeArgs) == 0 && len(tps) == 0 {
-			c.typeCache[decl] = clsTID
+		if declFile == c.file {
+			if info := c.classInfos[name]; info != nil {
+				return info.nomTID, true
+			}
 		}
-		return clsTID, true
+		if prev, active := c.resolving[decl]; active {
+			return prev, true
+		}
+		placeholder := c.internNominal(name, c.tObject, invalidIRID)
+		c.resolving[decl] = placeholder
+		prevThis := c.currentThisTID
+		c.currentThisTID = placeholder
+		var pKeys, pTIDs []uint32
+		var pFlags []uint8
+		for _, m := range decl.Members() {
+			if hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindPrivateKeyword) {
+				continue
+			}
+			switch m.Kind {
+			case ast.KindMethodDeclaration:
+				md := m.AsMethodDeclaration()
+				if md.Name() == nil || md.Name().Kind == ast.KindPrivateIdentifier || !ast.IsIdentifier(md.Name()) {
+					continue
+				}
+				if ft, ok := c.lowerSignatureType(declFile, m, md.Type, depth+1); ok {
+					pKeys = append(pKeys, c.internKey(md.Name().Text()))
+					pTIDs = append(pTIDs, ft)
+					pFlags = append(pFlags, 0)
+				}
+			case ast.KindPropertyDeclaration:
+				pd := m.AsPropertyDeclaration()
+				if pd.Name() == nil || pd.Name().Kind == ast.KindPrivateIdentifier || !ast.IsIdentifier(pd.Name()) {
+					continue
+				}
+				if pd.Type != nil {
+					if pt, ok := c.lowerTypeNode(declFile, pd.Type, depth+1); ok {
+						var fl uint8
+						if pd.QuestionToken() != nil {
+							fl |= flagOptional
+							if !c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
+								pt = c.addUnion(pt, c.tUndefined)
+							}
+						}
+						pKeys = append(pKeys, c.internKey(pd.Name().Text()))
+						pTIDs = append(pTIDs, pt)
+						pFlags = append(pFlags, fl)
+					}
+				}
+			}
+		}
+		c.currentThisTID = prevThis
+		delete(c.resolving, decl)
+		if len(pKeys) > 0 {
+			recTID := c.addRecordKeys(pKeys, pTIDs, pFlags)
+			c.arena.dataB[placeholder] = recTID
+		}
+		if len(typeArgs) == 0 && len(tps) == 0 {
+			c.typeCache[decl] = placeholder
+		}
+		return placeholder, true
 	}
 	return 0, false
 }

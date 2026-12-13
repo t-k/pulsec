@@ -24,9 +24,10 @@ inline_for_extraction let tk_function     : (v:U8.t{U8.v v == 10}) = 10uy
 inline_for_extraction let tk_nominal      : (v:U8.t{U8.v v == 11}) = 11uy
 inline_for_extraction let tk_type_param   : (v:U8.t{U8.v v == 12}) = 12uy
 
-inline_for_extraction let flag_readonly : (v:U8.t{U8.v v == 1}) = 1uy
-inline_for_extraction let flag_optional : (v:U8.t{U8.v v == 2}) = 2uy
-inline_for_extraction let invalid_id    : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
+inline_for_extraction let flag_readonly    : (v:U8.t{U8.v v == 1}) = 1uy
+inline_for_extraction let flag_optional    : (v:U8.t{U8.v v == 2}) = 2uy
+inline_for_extraction let invalid_id       : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
+inline_for_extraction let key_index_string : (v:U32.t{U32.v v == 0xfffffff0}) = 0xfffffff0ul
 
 let is_object_kind (ka:U8.t) : Tot bool =
   ka = tk_array || ka = tk_tuple || ka = tk_record || ka = tk_function || ka = tk_nominal
@@ -351,7 +352,13 @@ fn rec is_subtype
         !all_ok
       }
     } else if (ka = tk_tuple && kb = tk_tuple) {
-      if (not (readonly_compat fa fb) || da2 <> db2 || not (range_fits da1 da2 n_elems) || not (range_fits db1 db2 n_elems)) {
+      let dst_has_opt = U8.logand fb flag_optional <> 0uy;
+      let len_ok =
+        if dst_has_opt then
+          U64.lte mb (FStar.Int.Cast.uint32_to_uint64 da2) && U32.lte da2 db2
+        else
+          da2 = db2;
+      if (not (readonly_compat fa fb) || not len_ok || not (range_fits da1 da2 n_elems) || not (range_fits db1 db2 n_elems)) {
         false
       } else {
         let mut i = 0ul;
@@ -382,10 +389,11 @@ fn rec is_subtype
         false
       } else {
         let mut i = 0ul;
+        let mut j = 0ul;
         let mut all_ok = true;
         while (U32.lt !i db2 && !all_ok)
-        invariant exists* (vi:U32.t) (vok:bool).
-          pts_to i vi ** pts_to all_ok vok **
+        invariant exists* (vi:U32.t) (vj0:U32.t) (vok:bool).
+          pts_to i vi ** pts_to j vj0 ** pts_to all_ok vok **
           pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
           pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
           pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
@@ -400,7 +408,27 @@ fn rec is_subtype
           let d_opt = U8.logand dflg flag_optional <> 0uy;
           let found = find_prop prop_keys n_props da1 da2 dkey;
           if (found = invalid_id) {
-            if (not d_opt) {
+            if (dkey = key_index_string) {
+              j := 0ul;
+              while (U32.lt !j da2 && !all_ok)
+              invariant exists* (vj:U32.t) (vok2:bool).
+                pts_to j vj ** pts_to all_ok vok2 **
+                pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+                pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+                pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+                pure (U32.v vj <= U32.v da2)
+              decreases (U32.v da2 - U32.v !j)
+              {
+                let curj = !j;
+                let stype = prop_types.(Size.uint32_to_sizet (U32.add da1 curj));
+                let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props stype dtype next_fuel;
+                if (not ok) {
+                  all_ok := false;
+                };
+                j := U32.add curj 1ul;
+              };
+            } else if (not d_opt) {
               all_ok := false;
             };
           } else {

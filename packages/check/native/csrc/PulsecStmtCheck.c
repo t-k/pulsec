@@ -467,9 +467,11 @@ PulsecStmtCheck_is_subtype(
     }
     else if (ka == 6U && kb == 6U)
     {
+      bool dst_has_opt = ((uint32_t)fb & 2U & 0xFFU) != 0U;
+      bool len_ok = dst_has_opt ? mb <= (uint64_t)da2 && da2 <= db2 : da2 == db2;
       if
       (
-        !PulsecStmtCheck_readonly_compat(fa, fb) || da2 != db2 ||
+        !PulsecStmtCheck_readonly_compat(fa, fb) || !len_ok ||
           !PulsecStmtCheck_range_fits(da1,
             da2,
             n_elems)
@@ -526,12 +528,13 @@ PulsecStmtCheck_is_subtype(
       else
       {
         uint32_t i = 0U;
+        uint32_t j = 0U;
         bool all_ok = true;
         while (true)
         {
           uint32_t __anf1 = i;
-          bool __anf0 = all_ok;
-          if (!(__anf1 < db2 && __anf0))
+          bool __anf00 = all_ok;
+          if (!(__anf1 < db2 && __anf00))
             break;
           uint32_t cur = i;
           size_t didx = (size_t)(db1 + cur);
@@ -542,7 +545,40 @@ PulsecStmtCheck_is_subtype(
           uint32_t found = PulsecStmtCheck_find_prop(prop_keys, n_props, da1, da2, dkey);
           if (found == 0xffffffffU)
           {
-            if (!d_opt)
+            if (dkey == 0xfffffff0U)
+            {
+              j = 0U;
+              while (true)
+              {
+                uint32_t __anf1 = j;
+                bool __anf0 = all_ok;
+                if (!(__anf1 < da2 && __anf0))
+                  break;
+                uint32_t curj = j;
+                uint32_t stype = prop_types[(size_t)(da1 + curj)];
+                bool
+                ok =
+                  PulsecStmtCheck_is_subtype(kinds,
+                    flags,
+                    masks,
+                    data_a,
+                    data_b,
+                    elems,
+                    prop_keys,
+                    prop_types,
+                    prop_flags,
+                    n_types,
+                    n_elems,
+                    n_props,
+                    stype,
+                    dtype,
+                    next_fuel);
+                if (!ok)
+                  all_ok = false;
+                j = curj + 1U;
+              }
+            }
+            else if (!d_opt)
               all_ok = false;
           }
           else

@@ -53,6 +53,10 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			c.importUsed[bName] = true
 			baseNom = c.internNominal(bName, c.tError, invalidIRID)
 			baseCtor = c.addFuncType([]uint32{c.tString, c.tObject}, 0, baseNom, false)
+		} else if mv, ok := c.moduleVals[bName]; ok && int(mv) < len(c.arena.kinds) && c.arena.kinds[mv] == tkFunction {
+			baseCtor = mv
+			st, cnt := c.arena.dataA[mv], c.arena.dataB[mv]
+			baseNom = c.arena.elems[st+cnt]
 		} else {
 			return false
 		}
@@ -279,6 +283,23 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 	if c.program.Options().NoUnusedLocals.IsTrue() {
 		reqUse = uint32(vfRequireUsed)
 	}
+	thisNom := c.internNominal(info.name, info.privRec, invalidIRID)
+	strictPropInit := c.program.Options().GetStrictOptionValue(c.program.Options().StrictPropertyInitialization)
+	uninitProps := map[string]bool{}
+	if strictPropInit {
+		for _, m := range cls.Members() {
+			if m.Kind != ast.KindPropertyDeclaration || hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindDeclareKeyword) {
+				continue
+			}
+			pd := m.AsPropertyDeclaration()
+			if pd.Initializer != nil || pd.PostfixToken != nil || pd.Type == nil || pd.Name() == nil {
+				continue
+			}
+			if pt, ok := c.lowerTypeNode(c.file, pd.Type, 0); ok && !c.arena.isSubtype(c.tUndefined, pt, 32) {
+				uninitProps[pd.Name().Text()] = true
+			}
+		}
+	}
 	for _, m := range cls.Members() {
 		switch m.Kind {
 		case ast.KindPropertyDeclaration:
@@ -286,9 +307,9 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 			if pd.Initializer != nil {
 				var prog stmtProgram
 				nextSlot := uint32(1)
-				vars := map[string]*irVar{"this": {slot: 0, declTID: info.privRec, flowTID: info.privRec}}
-				prog.emit(opDecl, 0, info.privRec, (info.privRec<<8)|0)
-				ctx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: info.privRec, superCtor: info.baseCtor}
+				vars := map[string]*irVar{"this": {slot: 0, declTID: thisNom, flowTID: thisNom}}
+				prog.emit(opDecl, 0, thisNom, (thisNom<<8)|0)
+				ctx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom, superCtor: info.baseCtor}
 				initT, ok := ctx.lowerExpr(pd.Initializer, 0)
 				if !ok {
 					return false
@@ -327,8 +348,8 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 				}
 			}
 			var prog stmtProgram
-			vars := map[string]*irVar{"this": {slot: 0, declTID: info.privRec, flowTID: info.privRec}}
-			prog.emit(opDecl, 0, info.privRec, (info.privRec<<8)|0)
+			vars := map[string]*irVar{"this": {slot: 0, declTID: thisNom, flowTID: thisNom}}
+			prog.emit(opDecl, 0, thisNom, (thisNom<<8)|0)
 			nextSlot := uint32(1)
 			for _, p := range m.Parameters() {
 				if !ast.IsIdentifier(p.Name()) {
@@ -343,7 +364,7 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 						return false
 					}
 				} else if p.Initializer() != nil {
-					tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: info.privRec}
+					tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}
 					var ok bool
 					pt, ok = tmpCtx.lowerExpr(p.Initializer(), 0)
 					if !ok {
@@ -373,7 +394,7 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 				isAsync:     isAsync,
 				reqUse:      reqUse,
 				inferRet:    inferRet,
-				thisTID:     info.privRec,
+				thisTID:     thisNom,
 				superCtor:   info.baseCtor,
 				inCtor:      m.Kind == ast.KindConstructor,
 			}
@@ -384,7 +405,23 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 			if !prog.run(&c.arena, nextSlot, 32) {
 				return false
 			}
+			if m.Kind == ast.KindConstructor && len(uninitProps) > 0 {
+				for _, st := range body.Statements() {
+					if st.Kind == ast.KindExpressionStatement && ast.IsBinaryExpression(st.Expression()) {
+						be := st.Expression().AsBinaryExpression()
+						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
+							pa := be.Left.AsPropertyAccessExpression()
+							if pa.Expression.Kind == ast.KindThisKeyword && pa.Name() != nil {
+								delete(uninitProps, pa.Name().Text())
+							}
+						}
+					}
+				}
+			}
 		}
+	}
+	if len(uninitProps) > 0 {
+		return false
 	}
 	return true
 }

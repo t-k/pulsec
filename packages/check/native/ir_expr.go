@@ -278,6 +278,11 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		if len(elems) == 0 {
 			return f.c.arena.addNode(tkArray, 0, 0, f.c.tNever, 0), true
 		}
+		if len(elems) == 1 && elems[0].Kind == ast.KindSpreadElement {
+			if st, ok := f.lowerExpr(elems[0].Expression(), depth+1); ok && int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkTuple {
+				return f.c.arena.addNode(tkTuple, f.c.arena.flags[st]&^flagReadonly, f.c.arena.masks[st], f.c.arena.dataA[st], f.c.arena.dataB[st]), true
+			}
+		}
 		var memberTypes []uint32
 		for _, el := range elems {
 			if el.Kind == ast.KindSpreadElement {
@@ -326,6 +331,9 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 		return f.c.tUndefined, true
 	}
 	if v := f.vars[name]; v != nil {
+		if v.uninit {
+			return 0, false
+		}
 		f.prog.emit(opMarkUsed, v.slot, 0, 0)
 		return v.flowTID, true
 	}
@@ -361,6 +369,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			f.prog.emit(opAssign, v.slot, rhs, 0)
 			v.flowTID = rhs
+			v.uninit = false
 			return rhs, true
 		}
 		if ast.IsPropertyAccessExpression(be.Left) {
@@ -379,8 +388,35 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if pf&flagOptional != 0 {
 				pt = f.c.addUnion(pt, f.c.tUndefined)
 			}
-			rhs, ok := f.lowerExpr(be.Right, depth+1)
-			if !ok {
+			var rhs uint32
+			rhsOK := false
+			if be.Right.Kind == ast.KindArrayLiteralExpression && int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkTuple {
+				elems := be.Right.AsArrayLiteralExpression().Elements.Nodes
+				tupTIDs := make([]uint32, 0, len(elems))
+				allOK := true
+				for _, el := range elems {
+					if el.Kind == ast.KindSpreadElement {
+						allOK = false
+						break
+					}
+					et, okE := f.lowerExpr(el, depth+1)
+					if !okE {
+						allOK = false
+						break
+					}
+					tupTIDs = append(tupTIDs, et)
+				}
+				if allOK {
+					tStart := uint32(len(f.c.arena.elems))
+					f.c.arena.elems = append(f.c.arena.elems, tupTIDs...)
+					rhs = f.c.arena.addNode(tkTuple, 0, 0, tStart, uint32(len(tupTIDs)))
+					rhsOK = true
+				}
+			}
+			if !rhsOK {
+				rhs, rhsOK = f.lowerExpr(be.Right, depth+1)
+			}
+			if !rhsOK {
 				return 0, false
 			}
 			f.prog.emit(opCheckSubtype, rhs, pt, 0)
@@ -838,6 +874,12 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 				}
 				if wantTuple {
 					elems := a.AsArrayLiteralExpression().Elements.Nodes
+					if len(elems) == 1 && elems[0].Kind == ast.KindSpreadElement {
+						if st, okS := f.lowerExpr(elems[0].Expression(), depth+1); okS && int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkTuple {
+							argTIDs = append(argTIDs, f.c.arena.addNode(tkTuple, f.c.arena.flags[st]&^flagReadonly, f.c.arena.masks[st], f.c.arena.dataA[st], f.c.arena.dataB[st]))
+							continue
+						}
+					}
 					tupTIDs := make([]uint32, 0, len(elems))
 					allOK := true
 					for _, el := range elems {
@@ -992,8 +1034,10 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 		inferRet:    inferRet,
 	}
 	body := fn.Body()
+	bodyStopped := false
 	if ast.IsBlock(body) {
 		ok, stopped := subCtx.lowerBlock(body.Statements(), 0)
+		bodyStopped = stopped
 		if !ok || (!inferRet && !stopped && expectedRet != f.c.tVoid) {
 			return 0, false
 		}
@@ -1011,10 +1055,26 @@ func (f *irFuncCtx) lowerFuncExprContextual(fn *ast.Node, expectedParams []uint3
 	if !subProg.run(&f.c.arena, nextSlot, 32) {
 		return 0, false
 	}
+	// Propagate captured outer variable uses from subProg to outer f.prog (for noUnusedLocals/Parameters).
+	usedSubSlots := make(map[uint32]bool)
+	for i, k := range subProg.opKinds {
+		if k == opMarkUsed {
+			usedSubSlots[subProg.opA[i]] = true
+		}
+	}
+	for name, outerV := range f.vars {
+		if sv := subVars[name]; sv != nil && usedSubSlots[sv.slot] {
+			f.prog.emit(opMarkUsed, outerV.slot, 0, 0)
+		}
+	}
 	retT := expectedRet
 	if inferRet {
 		if len(subCtx.inferredRet) == 0 {
-			retT = f.c.tVoid
+			if bodyStopped {
+				retT = f.c.tNever
+			} else {
+				retT = f.c.tVoid
+			}
 		} else {
 			retT = f.c.addUnion(subCtx.inferredRet...)
 		}

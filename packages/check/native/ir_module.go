@@ -42,6 +42,7 @@ type irVar struct {
 	flowTID uint32
 	mutable bool
 	used    bool
+	uninit  bool
 }
 
 type irModuleChecker struct {

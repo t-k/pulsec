@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 17 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 15 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -380,6 +380,12 @@ const diagnostics = {
     ['jwt/verify.ts', 'validateClaimsSet(verified.protectedHeader!, verified.payload, options)', 'validateClaimsSet(verified.protectedHeader!, 42, options)'],
     ['jwt/verify.ts', 'prepareVerify(options)', 'prepareVerify(42)'],
     ['jwt/verify.ts', "'JWTs MUST NOT use unencoded payload'", '42'],
+    ['jwe/general/decrypt.ts', 'prepareDecrypt(options)', 'prepareDecrypt(42)'],
+    ['jwe/general/decrypt.ts', 'snapshotSharedJWE(jwe)', 'snapshotSharedJWE(42)'],
+    ['jwe/general/decrypt.ts', 'isJWECEKTransport(algEntry)', 'isJWECEKTransport(42)'],
+    ['jws/general/verify.ts', 'prepareVerify(options)', 'prepareVerify(42)'],
+    ['jws/general/verify.ts', 'snapshotSignature(signature, payload)', 'snapshotSignature(42, payload)'],
+    ['jws/general/verify.ts', 'payloadEncodings === 3', "payloadEncodings === '3'"],
     ['key/generate_secret.ts', 'keyLengthBits = +alg.slice(-3)', "keyLengthBits = 'bad'"],
     ['key/generate_secret.ts', 'options?.extractable', 'options?.missing'],
     ['key/generate_secret.ts', 'unsupportedAlg(algArgument)', 'unsupportedAlg(42)'],
