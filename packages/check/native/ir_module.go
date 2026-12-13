@@ -1480,6 +1480,9 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 								case ast.KindConditionalExpression:
 									ce := e.AsConditionalExpression()
 									return isStrExpr(ce.WhenTrue) && isStrExpr(ce.WhenFalse)
+								case ast.KindBinaryExpression:
+									be := e.AsBinaryExpression()
+									return be.OperatorToken.Kind == ast.KindPlusToken && (isStrExpr(be.Left) || isStrExpr(be.Right))
 								case ast.KindCallExpression:
 									ce := e.AsCallExpression()
 									if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
@@ -1503,6 +1506,28 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 									inferredRet = c.internNominal("Promise", invalidIRID, c.tString)
 								} else {
 									inferredRet = c.tString
+								}
+							} else if len(retExprs) == 1 && ast.IsIdentifier(ast.SkipParentheses(retExprs[0])) {
+								retName := ast.SkipParentheses(retExprs[0]).Text()
+								for _, bs := range body.Statements() {
+									if bs.Kind == ast.KindVariableStatement {
+										for _, bvd := range bs.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+											if ast.IsIdentifier(bvd.Name()) && bvd.Name().Text() == retName {
+												if bvd.Type() != nil {
+													if rt, okR := c.lowerTypeNode(f, bvd.Type(), 0); okR {
+														inferredRet = rt
+													}
+												} else if bvd.Initializer() != nil && bvd.Initializer().Kind == ast.KindNewExpression && ast.IsIdentifier(bvd.Initializer().Expression()) {
+													ctorName := bvd.Initializer().Expression().Text()
+													if rt, okR := c.lowerBuiltinTypeRef(f, ctorName, nil, 0); okR {
+														inferredRet = rt
+													} else if rt, okR := c.resolveDeclaredType(f, ctorName, nil, 0); okR {
+														inferredRet = rt
+													}
+												}
+											}
+										}
+									}
 								}
 							}
 						}

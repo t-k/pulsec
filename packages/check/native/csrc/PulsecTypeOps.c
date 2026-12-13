@@ -143,7 +143,7 @@ bool PulsecTypeOps_readonly_compat(uint8_t src_flags, uint8_t dst_flags)
 }
 
 bool
-PulsecTypeOps_is_subtype(
+PulsecTypeOps_is_subtype_coind(
   uint8_t *kinds,
   uint8_t *flags,
   uint64_t *masks,
@@ -158,12 +158,18 @@ PulsecTypeOps_is_subtype(
   uint32_t n_props,
   uint32_t src,
   uint32_t dst,
+  uint32_t co_s1,
+  uint32_t co_d1,
+  uint32_t co_s2,
+  uint32_t co_d2,
   uint32_t fuel
 )
 {
+  bool hit1 = co_s1 != 0xffffffffU && src == co_s1 && dst == co_d1;
+  bool hit2 = co_s2 != 0xffffffffU && src == co_s2 && dst == co_d2;
   if (!PulsecTypeOps_valid_type_id(src, n_types) || !PulsecTypeOps_valid_type_id(dst, n_types))
     return false;
-  else if (src == dst)
+  else if (src == dst || hit1 || hit2)
     return true;
   else if (fuel == 0U)
     return false;
@@ -188,7 +194,7 @@ PulsecTypeOps_is_subtype(
       return false;
     else if (kb == 11U && ((uint32_t)fb & 8U & 0xFFU) != 0U && db2 != 0xffffffffU)
       return
-        PulsecTypeOps_is_subtype(kinds,
+        PulsecTypeOps_is_subtype_coind(kinds,
           flags,
           masks,
           data_a,
@@ -202,6 +208,10 @@ PulsecTypeOps_is_subtype(
           n_props,
           src,
           db2,
+          co_s1,
+          co_d1,
+          co_s2,
+          co_d2,
           next_fuel);
     else if (ka == 7U)
     {
@@ -221,7 +231,7 @@ PulsecTypeOps_is_subtype(
           uint32_t member = elems[(size_t)(da1 + cur)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -235,6 +245,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               member,
               dst,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -261,7 +275,7 @@ PulsecTypeOps_is_subtype(
           uint32_t member = elems[(size_t)(db1 + cur)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -275,6 +289,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               src,
               member,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -299,7 +317,7 @@ PulsecTypeOps_is_subtype(
           uint32_t member = elems[(size_t)(db1 + cur)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -313,6 +331,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               src,
               member,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (ok)
             any_ok = true;
@@ -330,7 +352,7 @@ PulsecTypeOps_is_subtype(
           uint32_t member = elems[(size_t)(da1 + curj)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -344,6 +366,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               member,
               dst,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (ok)
             any_ok = true;
@@ -354,7 +380,7 @@ PulsecTypeOps_is_subtype(
         return true;
       else if (kb == 7U && (ka == 12U || ka == 11U) && da2 != 0xffffffffU)
         return
-          PulsecTypeOps_is_subtype(kinds,
+          PulsecTypeOps_is_subtype_coind(kinds,
             flags,
             masks,
             data_a,
@@ -368,6 +394,10 @@ PulsecTypeOps_is_subtype(
             n_props,
             da2,
             dst,
+            co_s1,
+            co_d1,
+            co_s2,
+            co_d2,
             next_fuel);
       else
         return false;
@@ -380,7 +410,7 @@ PulsecTypeOps_is_subtype(
         return false;
       else
         return
-          PulsecTypeOps_is_subtype(kinds,
+          PulsecTypeOps_is_subtype_coind(kinds,
             flags,
             masks,
             data_a,
@@ -394,6 +424,10 @@ PulsecTypeOps_is_subtype(
             n_props,
             da2,
             dst,
+            co_s1,
+            co_d1,
+            co_s2,
+            co_d2,
             next_fuel);
     }
     else if (ka == 5U && kb == 5U)
@@ -402,7 +436,7 @@ PulsecTypeOps_is_subtype(
         return false;
       else
         return
-          PulsecTypeOps_is_subtype(kinds,
+          PulsecTypeOps_is_subtype_coind(kinds,
             flags,
             masks,
             data_a,
@@ -416,6 +450,10 @@ PulsecTypeOps_is_subtype(
             n_props,
             da1,
             db1,
+            co_s1,
+            co_d1,
+            co_s2,
+            co_d2,
             next_fuel);
     }
     else if (ka == 6U && kb == 5U)
@@ -436,7 +474,7 @@ PulsecTypeOps_is_subtype(
           uint32_t elem = elems[(size_t)(da1 + cur)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -450,6 +488,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               elem,
               db1,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -486,7 +528,7 @@ PulsecTypeOps_is_subtype(
           uint32_t de = elems[(size_t)(db1 + cur)];
           bool
           ok =
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -500,6 +542,10 @@ PulsecTypeOps_is_subtype(
               n_props,
               se,
               de,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -515,6 +561,10 @@ PulsecTypeOps_is_subtype(
         return false;
       else
       {
+        uint32_t n_s1 = co_s1 == 0xffffffffU ? src : co_s1;
+        uint32_t n_d1 = co_s1 == 0xffffffffU ? dst : co_d1;
+        uint32_t n_s2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU ? src : co_s2;
+        uint32_t n_d2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU ? dst : co_d2;
         uint32_t i = 0U;
         uint32_t j = 0U;
         bool all_ok = true;
@@ -533,7 +583,7 @@ PulsecTypeOps_is_subtype(
           uint32_t found = PulsecTypeOps_find_prop(prop_keys, n_props, da1, da2, dkey);
           if (found == 0xffffffffU)
           {
-            if (dkey == 0xfffffff0U)
+            if (dkey == 0xfffffff0U || dkey == 0xfffffff2U)
             {
               j = 0U;
               while (true)
@@ -543,26 +593,40 @@ PulsecTypeOps_is_subtype(
                 if (!(__anf1 < da2 && __anf0))
                   break;
                 uint32_t curj = j;
-                uint32_t stype = prop_types[(size_t)(da1 + curj)];
-                bool
-                ok =
-                  PulsecTypeOps_is_subtype(kinds,
-                    flags,
-                    masks,
-                    data_a,
-                    data_b,
-                    elems,
-                    prop_keys,
-                    prop_types,
-                    prop_flags,
-                    n_types,
-                    n_elems,
-                    n_props,
-                    stype,
-                    dtype,
-                    next_fuel);
-                if (!ok)
-                  all_ok = false;
+                size_t sidxj = (size_t)(da1 + curj);
+                uint32_t skeyj = prop_keys[sidxj];
+                uint8_t sflgj = prop_flags[sidxj];
+                if
+                (
+                  dkey == 0xfffffff0U || skeyj == 0xfffffff0U ||
+                    ((uint32_t)sflgj & 32U & 0xFFU) != 0U
+                )
+                {
+                  uint32_t stype = prop_types[sidxj];
+                  bool
+                  ok =
+                    PulsecTypeOps_is_subtype_coind(kinds,
+                      flags,
+                      masks,
+                      data_a,
+                      data_b,
+                      elems,
+                      prop_keys,
+                      prop_types,
+                      prop_flags,
+                      n_types,
+                      n_elems,
+                      n_props,
+                      stype,
+                      dtype,
+                      n_s1,
+                      n_d1,
+                      n_s2,
+                      n_d2,
+                      next_fuel);
+                  if (!ok)
+                    all_ok = false;
+                }
                 j = curj + 1U;
               }
             }
@@ -581,7 +645,7 @@ PulsecTypeOps_is_subtype(
             {
               bool
               ok =
-                PulsecTypeOps_is_subtype(kinds,
+                PulsecTypeOps_is_subtype_coind(kinds,
                   flags,
                   masks,
                   data_a,
@@ -595,6 +659,10 @@ PulsecTypeOps_is_subtype(
                   n_props,
                   stype,
                   dtype,
+                  n_s1,
+                  n_d1,
+                  n_s2,
+                  n_d2,
                   next_fuel);
               if (!ok)
                 all_ok = false;
@@ -679,7 +747,7 @@ PulsecTypeOps_is_subtype(
           {
             bool
             rok =
-              PulsecTypeOps_is_subtype(kinds,
+              PulsecTypeOps_is_subtype_coind(kinds,
                 flags,
                 masks,
                 data_a,
@@ -693,6 +761,10 @@ PulsecTypeOps_is_subtype(
                 n_props,
                 s_ret,
                 d_ret,
+                co_s1,
+                co_d1,
+                co_s2,
+                co_d2,
                 next_fuel);
             ret_ok = rok;
           }
@@ -726,7 +798,7 @@ PulsecTypeOps_is_subtype(
               uint32_t dp = elems[(size_t)(db1 + dp_idx)];
               bool
               ok =
-                PulsecTypeOps_is_subtype(kinds,
+                PulsecTypeOps_is_subtype_coind(kinds,
                   flags,
                   masks,
                   data_a,
@@ -740,6 +812,10 @@ PulsecTypeOps_is_subtype(
                   n_props,
                   dp,
                   sp,
+                  co_s1,
+                  co_d1,
+                  co_s2,
+                  co_d2,
                   next_fuel);
               if (!ok)
                 all_ok = false;
@@ -765,7 +841,7 @@ PulsecTypeOps_is_subtype(
           uint32_t sa_arg = (uint32_t)ma;
           uint32_t sb_arg = (uint32_t)mb;
           return
-            PulsecTypeOps_is_subtype(kinds,
+            PulsecTypeOps_is_subtype_coind(kinds,
               flags,
               masks,
               data_a,
@@ -779,12 +855,16 @@ PulsecTypeOps_is_subtype(
               n_props,
               sa_arg,
               sb_arg,
+              co_s1,
+              co_d1,
+              co_s2,
+              co_d2,
               next_fuel);
         }
       }
       else if (da2 != 0xffffffffU)
         return
-          PulsecTypeOps_is_subtype(kinds,
+          PulsecTypeOps_is_subtype_coind(kinds,
             flags,
             masks,
             data_a,
@@ -798,6 +878,10 @@ PulsecTypeOps_is_subtype(
             n_props,
             da2,
             dst,
+            co_s1,
+            co_d1,
+            co_s2,
+            co_d2,
             next_fuel);
       else
         return false;
@@ -805,6 +889,47 @@ PulsecTypeOps_is_subtype(
     else
       return false;
   }
+}
+
+bool
+PulsecTypeOps_is_subtype(
+  uint8_t *kinds,
+  uint8_t *flags,
+  uint64_t *masks,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t *prop_types,
+  uint8_t *prop_flags,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t src,
+  uint32_t dst,
+  uint32_t fuel
+)
+{
+  return
+    PulsecTypeOps_is_subtype_coind(kinds,
+      flags,
+      masks,
+      data_a,
+      data_b,
+      elems,
+      prop_keys,
+      prop_types,
+      prop_flags,
+      n_types,
+      n_elems,
+      n_props,
+      src,
+      dst,
+      0xffffffffU,
+      0xffffffffU,
+      0xffffffffU,
+      0xffffffffU,
+      fuel);
 }
 
 bool

@@ -55,6 +55,29 @@ PulsecStmtCheck_find_prop(
 );
 
 bool
+PulsecStmtCheck_is_subtype_coind(
+  uint8_t *kinds,
+  uint8_t *flags,
+  uint64_t *masks,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t *prop_types,
+  uint8_t *prop_flags,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t src,
+  uint32_t dst,
+  uint32_t co_s1,
+  uint32_t co_d1,
+  uint32_t co_s2,
+  uint32_t co_d2,
+  uint32_t fuel
+);
+
+bool
 PulsecStmtCheck_is_subtype(
   uint8_t *kinds,
   uint8_t *flags,

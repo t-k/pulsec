@@ -726,7 +726,17 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !rhsOK {
 				return 0, false
 			}
-			f.prog.emit(opCheckSubtype, rhs, pt, 0)
+			allowNever := uint32(0)
+			if rhs == f.c.tNever {
+				rn := be.Right
+				for rn != nil && rn.Kind == ast.KindParenthesizedExpression {
+					rn = rn.Expression()
+				}
+				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
+					allowNever = 1
+				}
+			}
+			f.prog.emit(opCheckSubtype, rhs, pt, allowNever)
 			if key := propAccessKey(be.Left); key != "" {
 				f.setPropNarrow(key, rhs)
 			}
@@ -760,7 +770,17 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !ok {
 				return 0, false
 			}
-			f.prog.emit(opCheckSubtype, rhs, el, 0)
+			allowNever := uint32(0)
+			if rhs == f.c.tNever {
+				rn := be.Right
+				for rn != nil && rn.Kind == ast.KindParenthesizedExpression {
+					rn = rn.Expression()
+				}
+				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
+					allowNever = 1
+				}
+			}
+			f.prog.emit(opCheckSubtype, rhs, el, allowNever)
 			if key := propAccessKey(be.Left); key != "" {
 				f.setPropNarrow(key, rhs)
 			}
@@ -1035,7 +1055,17 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !ok {
 				return 0, false
 			}
-			f.prog.emit(opCheckSubtype, rhs, pt, 0)
+			allowNever := uint32(0)
+			if rhs == f.c.tNever {
+				rn := be.Right
+				for rn != nil && rn.Kind == ast.KindParenthesizedExpression {
+					rn = rn.Expression()
+				}
+				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
+					allowNever = 1
+				}
+			}
+			f.prog.emit(opCheckSubtype, rhs, pt, allowNever)
 			if op == ast.KindAmpersandAmpersandEqualsToken {
 				return f.c.addUnion(pt, rhs), true
 			}
@@ -1069,7 +1099,17 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !ok {
 				return 0, false
 			}
-			f.prog.emit(opCheckSubtype, rhs, el, 0)
+			allowNever := uint32(0)
+			if rhs == f.c.tNever {
+				rn := be.Right
+				for rn != nil && rn.Kind == ast.KindParenthesizedExpression {
+					rn = rn.Expression()
+				}
+				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
+					allowNever = 1
+				}
+			}
+			f.prog.emit(opCheckSubtype, rhs, el, allowNever)
 			if op == ast.KindAmpersandAmpersandEqualsToken {
 				return f.c.addUnion(el, rhs), true
 			}
@@ -2036,6 +2076,24 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 	argTIDs := make([]uint32, 0)
 	if ne.Arguments != nil {
 		for _, arg := range ne.Arguments.Nodes {
+			if arg.Kind == ast.KindSpreadElement {
+				st, ok := f.lowerExpr(arg.Expression(), depth+1)
+				if !ok || int(st) >= len(f.c.arena.kinds) {
+					return 0, false
+				}
+				if f.c.arena.kinds[st] == tkTuple {
+					tst, tcnt := f.c.arena.dataA[st], f.c.arena.dataB[st]
+					for ti := uint32(0); ti < tcnt; ti++ {
+						argTIDs = append(argTIDs, f.c.arena.elems[tst+ti])
+					}
+					continue
+				}
+				if f.c.arena.kinds[st] == tkArray && f.c.arena.dataA[st] == f.c.tAny {
+					argTIDs = append(argTIDs, f.c.tAny)
+					continue
+				}
+				return 0, false
+			}
 			at, ok := f.lowerExpr(arg, depth+1)
 			if !ok {
 				return 0, false
@@ -2205,6 +2263,24 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			}
 		}
 		return reqT, true
+	case "WebSocket":
+		if len(argTIDs) < 1 || len(argTIDs) > 2 {
+			return 0, false
+		}
+		urlT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "URL", nil, 0)
+		if !f.c.arena.isSubtype(argTIDs[0], f.c.addUnion(f.c.tString, urlT), 32) {
+			return 0, false
+		}
+		if len(argTIDs) == 2 {
+			protoT := f.c.addUnion(f.c.tString, f.c.arena.addNode(tkArray, 0, 0, f.c.tString, 0), f.c.tUndefined)
+			if !f.c.arena.isSubtype(argTIDs[1], protoT, 32) {
+				return 0, false
+			}
+		}
+		if wsT, ok := f.c.resolveDeclaredType(f.c.file, "WebSocket", nil, 0); ok {
+			return wsT, true
+		}
+		return f.c.internNominal("WebSocket", f.c.tObject, invalidIRID), true
 	case "Headers", "URL", "URLSearchParams", "AbortController", "Blob", "File", "FormData", "DataView", "MessageEvent", "Event", "CustomEvent":
 		t, ok := f.c.lowerBuiltinTypeRef(f.c.file, name, nil, 0)
 		if !ok {
@@ -2587,7 +2663,16 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			explicitOK := true
 			if ce.TypeArguments != nil {
 				for _, ta := range ce.TypeArguments.Nodes {
-					tArg, okT := f.c.lowerTypeNode(f.c.file, ta, 0)
+					var tArg uint32
+					var okT bool
+					if ta.Kind == ast.KindTypeQuery && ta.AsTypeQueryNode().TypeArguments == nil && ast.IsIdentifier(ta.AsTypeQueryNode().ExprName) {
+						if v := f.vars[ta.AsTypeQueryNode().ExprName.Text()]; v != nil {
+							tArg, okT = v.flowTID, true
+						}
+					}
+					if !okT {
+						tArg, okT = f.c.lowerTypeNode(f.c.file, ta, 0)
+					}
 					if !okT {
 						explicitOK = false
 						break
@@ -3030,7 +3115,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							sigOK = false
 						}
 					} else if sigOK && fnDecl.Type() == nil {
-						if mv, okM := f.c.moduleVals[fnName]; okM && int(mv) < len(f.c.arena.kinds) && f.c.arena.kinds[mv] == tkFunction {
+						if fnDecl.Body() != nil && fnDecl.Body().Kind == ast.KindAsExpression && fnDecl.Body().Type() != nil {
+							var okR bool
+							rt, okR = f.c.lowerTypeNode(fnFile, fnDecl.Body().Type(), 0)
+							if !okR {
+								sigOK = false
+							}
+						} else if mv, okM := f.c.moduleVals[fnName]; okM && int(mv) < len(f.c.arena.kinds) && f.c.arena.kinds[mv] == tkFunction {
 							rt = f.c.arena.elems[f.c.arena.dataA[mv]+f.c.arena.dataB[mv]]
 						}
 					}
@@ -4723,13 +4814,27 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 		if el, pf, ok := c.arena.lookupProp(obj, keyIndexString, 32); ok {
 			return el, pf, true
 		}
+		if el, pf, ok := c.arena.lookupProp(obj, keyIndexDollar, 32); ok {
+			return el, pf, true
+		}
 	}
 	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkLiteral && c.arena.masks[idx] == irMaskString {
 		if el, pf, ok := c.arena.lookupProp(obj, c.arena.dataA[idx], 32); ok {
 			return el, pf, true
 		}
+		if name, okN := c.keyNames[c.arena.dataA[idx]]; okN && strings.HasPrefix(name, "$") {
+			if el, pf, ok := c.arena.lookupProp(obj, keyIndexDollar, 32); ok {
+				return el, pf, true
+			}
+		}
 	}
-	return c.arena.checkIndex(obj, idx, 32)
+	el, pf, ok := c.arena.checkIndex(obj, idx, 32)
+	if !ok && idx == c.tString {
+		if el2, pf2, ok2 := c.arena.lookupProp(obj, keyIndexDollar, 32); ok2 {
+			return el2, pf2, true
+		}
+	}
+	return el, pf, ok
 }
 
 func (f *irFuncCtx) resolvePrivateRecv(recv uint32) uint32 {

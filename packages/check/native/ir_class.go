@@ -599,6 +599,17 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 						info.name, pd.Name().Text(), initT, c.arena.kinds[initT], declT, c.arena.kinds[declT])
 					return false
 				}
+				if declT == invalidIRID && initT != invalidIRID && !hasModifier(m, ast.KindStaticKeyword) {
+					if kid, okK := c.memberKeyID(c.file, m.Name()); okK && int(info.instRec) < len(c.arena.kinds) && c.arena.kinds[info.instRec] == tkRecord {
+						pst, pcnt := c.arena.dataA[info.instRec], c.arena.dataB[info.instRec]
+						for pi := uint32(0); pi < pcnt; pi++ {
+							if c.arena.propKeys[pst+pi] == kid {
+								c.arena.propTypes[pst+pi] = initT
+								break
+							}
+						}
+					}
+				}
 			}
 		case ast.KindConstructor, ast.KindMethodDeclaration, ast.KindGetAccessor:
 			body := m.Body()

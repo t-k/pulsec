@@ -18,6 +18,6 @@ unsigned pequiv_tmt_ascii_line_count(const uint8_t *source) {
   return tmt_ascii_line_count(source);
 }
 
-unsigned pequiv_tmt_map_blank_count(const uint8_t *from, const uint8_t *to) {
-  return tmt_map_blank_count(from, to);
+unsigned pequiv_tmt_map_blank_count(const uint8_t *buf) {
+  return tmt_map_blank_count(buf, buf + 16);
 }

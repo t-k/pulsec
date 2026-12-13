@@ -29,8 +29,10 @@ inline_for_extraction let flag_optional    : (v:U8.t{U8.v v == 2}) = 2uy
 inline_for_extraction let flag_alias       : (v:U8.t{U8.v v == 8}) = 8uy
 inline_for_extraction let flag_rest        : (v:U8.t{U8.v v == 4})  = 4uy
 inline_for_extraction let flag_any_func    : (v:U8.t{U8.v v == 16}) = 16uy
+inline_for_extraction let flag_dollar_key  : (v:U8.t{U8.v v == 32}) = 32uy
 inline_for_extraction let invalid_id       : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 inline_for_extraction let key_index_string : (v:U32.t{U32.v v == 0xfffffff0}) = 0xfffffff0ul
+inline_for_extraction let key_index_dollar : (v:U32.t{U32.v v == 0xfffffff2}) = 0xfffffff2ul
 
 let is_object_kind (ka:U8.t) : Tot bool =
   ka = tk_array || ka = tk_tuple || ka = tk_record || ka = tk_function || ka = tk_nominal
@@ -124,7 +126,7 @@ fn find_prop
 // Fuel-bounded structural subtype checker over flat arena arrays.
 // Guaranteed memory-safe and terminating for all inputs.
 #push-options "--z3rlimit 40"
-fn rec is_subtype
+fn rec is_subtype_coind
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
   (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
   (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
@@ -140,7 +142,7 @@ fn rec is_subtype
   (n_elems:U32.t{U32.v n_elems <= Seq.length s_e})
   (n_props:U32.t{U32.v n_props <= Seq.length s_pk /\ U32.v n_props <= Seq.length s_pt /\
                  U32.v n_props <= Seq.length s_pf})
-  (src dst fuel:U32.t)
+  (src dst co_s1 co_d1 co_s2 co_d2 fuel:U32.t)
   requires
     pts_to kinds #p_k s_k **
     pts_to flags #p_f s_f **
@@ -173,9 +175,11 @@ fn rec is_subtype
   pts_to_len prop_keys #p_pk #s_pk;
   pts_to_len prop_types #p_pt #s_pt;
   pts_to_len prop_flags #p_pf #s_pf;
+  let hit1 = (co_s1 <> invalid_id && src = co_s1 && dst = co_d1);
+  let hit2 = (co_s2 <> invalid_id && src = co_s2 && dst = co_d2);
   if (not (valid_type_id src n_types) || not (valid_type_id dst n_types)) {
     false
-  } else if (src = dst) {
+  } else if (src = dst || hit1 || hit2) {
     true
   } else if (fuel = 0ul) {
     false
@@ -199,8 +203,8 @@ fn rec is_subtype
     } else if (ka = tk_any || ka = tk_unknown || kb = tk_never) {
       false
     } else if (kb = tk_nominal && U8.logand fb flag_alias <> 0uy && db2 <> invalid_id) {
-      is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                 n_types n_elems n_props src db2 next_fuel
+      is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                       n_types n_elems n_props src db2 co_s1 co_d1 co_s2 co_d2 next_fuel
     } else if (ka = tk_union) {
       // A | B <: T iff every member of A | B is <: T
       if (not (range_fits da1 da2 n_elems) || da2 = 0ul) {
@@ -219,8 +223,8 @@ fn rec is_subtype
         {
           let cur = !i;
           let member = elems.(Size.uint32_to_sizet (U32.add da1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props member dst next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props member dst co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (not ok) {
             all_ok := false;
           };
@@ -246,8 +250,8 @@ fn rec is_subtype
         {
           let cur = !i;
           let member = elems.(Size.uint32_to_sizet (U32.add db1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props src member next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props src member co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (not ok) {
             all_ok := false;
           };
@@ -273,8 +277,8 @@ fn rec is_subtype
         {
           let cur = !i;
           let member = elems.(Size.uint32_to_sizet (U32.add db1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props src member next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props src member co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (ok) {
             any_ok := true;
           };
@@ -293,8 +297,8 @@ fn rec is_subtype
         {
           let curj = !j;
           let member = elems.(Size.uint32_to_sizet (U32.add da1 curj));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props member dst next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props member dst co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (ok) {
             any_ok := true;
           };
@@ -304,8 +308,8 @@ fn rec is_subtype
       if (!any_ok) {
         true
       } else if (kb = tk_union && (ka = tk_type_param || ka = tk_nominal) && da2 <> invalid_id) {
-        is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                   n_types n_elems n_props da2 dst next_fuel
+        is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                         n_types n_elems n_props da2 dst co_s1 co_d1 co_s2 co_d2 next_fuel
       } else {
         false
       }
@@ -316,15 +320,15 @@ fn rec is_subtype
       if (da2 = invalid_id) {
         false
       } else {
-        is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                   n_types n_elems n_props da2 dst next_fuel
+        is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                         n_types n_elems n_props da2 dst co_s1 co_d1 co_s2 co_d2 next_fuel
       }
     } else if (ka = tk_array && kb = tk_array) {
       if (not (readonly_compat fa fb)) {
         false
       } else {
-        is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                   n_types n_elems n_props da1 db1 next_fuel
+        is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                         n_types n_elems n_props da1 db1 co_s1 co_d1 co_s2 co_d2 next_fuel
       }
     } else if (ka = tk_tuple && kb = tk_array) {
       if (not (readonly_compat fa fb) || not (range_fits da1 da2 n_elems)) {
@@ -343,8 +347,8 @@ fn rec is_subtype
         {
           let cur = !i;
           let elem = elems.(Size.uint32_to_sizet (U32.add da1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props elem db1 next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props elem db1 co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (not ok) {
             all_ok := false;
           };
@@ -376,8 +380,8 @@ fn rec is_subtype
           let cur = !i;
           let se = elems.(Size.uint32_to_sizet (U32.add da1 cur));
           let de = elems.(Size.uint32_to_sizet (U32.add db1 cur));
-          let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                              n_types n_elems n_props se de next_fuel;
+          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                    n_types n_elems n_props se de co_s1 co_d1 co_s2 co_d2 next_fuel;
           if (not ok) {
             all_ok := false;
           };
@@ -389,6 +393,10 @@ fn rec is_subtype
       if (not (range_fits da1 da2 n_props) || not (range_fits db1 db2 n_props)) {
         false
       } else {
+        let n_s1 = if co_s1 = invalid_id then src else co_s1;
+        let n_d1 = if co_s1 = invalid_id then dst else co_d1;
+        let n_s2 = if co_s1 <> invalid_id && co_s2 = invalid_id then src else co_s2;
+        let n_d2 = if co_s1 <> invalid_id && co_s2 = invalid_id then dst else co_d2;
         let mut i = 0ul;
         let mut j = 0ul;
         let mut all_ok = true;
@@ -409,7 +417,7 @@ fn rec is_subtype
           let d_opt = U8.logand dflg flag_optional <> 0uy;
           let found = find_prop prop_keys n_props da1 da2 dkey;
           if (found = invalid_id) {
-            if (dkey = key_index_string) {
+            if (dkey = key_index_string || dkey = key_index_dollar) {
               j := 0ul;
               while (U32.lt !j da2 && !all_ok)
               invariant exists* (vj:U32.t) (vok2:bool).
@@ -421,11 +429,16 @@ fn rec is_subtype
               decreases (U32.v da2 - U32.v !j)
               {
                 let curj = !j;
-                let stype = prop_types.(Size.uint32_to_sizet (U32.add da1 curj));
-                let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                    n_types n_elems n_props stype dtype next_fuel;
-                if (not ok) {
-                  all_ok := false;
+                let sidxj = Size.uint32_to_sizet (U32.add da1 curj);
+                let skeyj = prop_keys.(sidxj);
+                let sflgj = prop_flags.(sidxj);
+                if (dkey = key_index_string || skeyj = key_index_string || U8.logand sflgj flag_dollar_key <> 0uy) {
+                  let stype = prop_types.(sidxj);
+                  let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                            n_types n_elems n_props stype dtype n_s1 n_d1 n_s2 n_d2 next_fuel;
+                  if (not ok) {
+                    all_ok := false;
+                  };
                 };
                 j := U32.add curj 1ul;
               };
@@ -440,8 +453,8 @@ fn rec is_subtype
             if (s_opt && not d_opt) {
               all_ok := false;
             } else {
-              let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                  n_types n_elems n_props stype dtype next_fuel;
+              let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                        n_types n_elems n_props stype dtype n_s1 n_d1 n_s2 n_d2 next_fuel;
               if (not ok) {
                 all_ok := false;
               };
@@ -509,8 +522,8 @@ fn rec is_subtype
             };
           };
           if (not !ret_ok) {
-            let rok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                 n_types n_elems n_props s_ret d_ret next_fuel;
+            let rok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                       n_types n_elems n_props s_ret d_ret co_s1 co_d1 co_s2 co_d2 next_fuel;
             ret_ok := rok;
           };
           if (not !ret_ok) {
@@ -536,8 +549,8 @@ fn rec is_subtype
               let dp_idx = if U32.lt cur db2 then cur else U32.sub db2 1ul;
               let dp = elems.(Size.uint32_to_sizet (U32.add db1 dp_idx));
               // Contravariant parameter check: dp <: sp
-              let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                  n_types n_elems n_props dp sp next_fuel;
+              let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                        n_types n_elems n_props dp sp co_s1 co_d1 co_s2 co_d2 next_fuel;
               if (not ok) {
                 all_ok := false;
               };
@@ -559,12 +572,12 @@ fn rec is_subtype
         } else {
           let sa_arg = FStar.Int.Cast.uint64_to_uint32 ma;
           let sb_arg = FStar.Int.Cast.uint64_to_uint32 mb;
-          is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                     n_types n_elems n_props sa_arg sb_arg next_fuel
+          is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                           n_types n_elems n_props sa_arg sb_arg co_s1 co_d1 co_s2 co_d2 next_fuel
         }
       } else if (da2 <> invalid_id) {
-        is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                   n_types n_elems n_props da2 dst next_fuel
+        is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                         n_types n_elems n_props da2 dst co_s1 co_d1 co_s2 co_d2 next_fuel
       } else {
         false
       }
@@ -572,5 +585,48 @@ fn rec is_subtype
       false
     }
   }
+}
+
+fn is_subtype
+  (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
+  (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
+  (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
+  (data_a:array U32.t) (#p_a:perm) (#s_a:FStar.Ghost.erased (Seq.seq U32.t))
+  (data_b:array U32.t) (#p_b:perm) (#s_b:FStar.Ghost.erased (Seq.seq U32.t))
+  (elems:array U32.t) (#p_e:perm) (#s_e:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_keys:array U32.t) (#p_pk:perm) (#s_pk:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_types:array U32.t) (#p_pt:perm) (#s_pt:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_flags:array U8.t) (#p_pf:perm) (#s_pf:FStar.Ghost.erased (Seq.seq U8.t))
+  (n_types:U32.t{U32.v n_types <= Seq.length s_k /\ U32.v n_types <= Seq.length s_f /\
+                 U32.v n_types <= Seq.length s_m /\ U32.v n_types <= Seq.length s_a /\
+                 U32.v n_types <= Seq.length s_b})
+  (n_elems:U32.t{U32.v n_elems <= Seq.length s_e})
+  (n_props:U32.t{U32.v n_props <= Seq.length s_pk /\ U32.v n_props <= Seq.length s_pt /\
+                 U32.v n_props <= Seq.length s_pf})
+  (src dst fuel:U32.t)
+  requires
+    pts_to kinds #p_k s_k **
+    pts_to flags #p_f s_f **
+    pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pts_to prop_types #p_pt s_pt **
+    pts_to prop_flags #p_pf s_pf
+  returns res:bool
+  ensures
+    pts_to kinds #p_k s_k **
+    pts_to flags #p_f s_f **
+    pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pts_to prop_types #p_pt s_pt **
+    pts_to prop_flags #p_pf s_pf
+{
+  is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                   n_types n_elems n_props src dst invalid_id invalid_id invalid_id invalid_id fuel
 }
 #pop-options

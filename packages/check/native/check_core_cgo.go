@@ -195,12 +195,14 @@ const (
 	flagReadonly uint8  = C.PULSEC_FLAG_READONLY
 	flagOptional uint8  = C.PULSEC_FLAG_OPTIONAL
 	flagRest     uint8  = C.PULSEC_FLAG_REST
-	flagAlias    uint8  = 8
-	flagAnyFunc  uint8  = 16
-	invalidIRID  uint32 = C.PULSEC_INVALID_ID
+	flagAlias     uint8  = 8
+	flagAnyFunc   uint8  = 16
+	flagDollarKey uint8  = 32
+	invalidIRID   uint32 = C.PULSEC_INVALID_ID
 
 	keyIndexString uint32 = C.PULSEC_KEY_INDEX_STRING
 	keyIndexNumber uint32 = C.PULSEC_KEY_INDEX_NUMBER
+	keyIndexDollar uint32 = 0xfffffff2
 
 	bopArith      uint8 = C.PULSEC_BOP_ARITH
 	bopAdd        uint8 = C.PULSEC_BOP_ADD

@@ -153,7 +153,15 @@ func (c *irModuleChecker) addRecordKeys(propKeys []uint32, propTIDs []uint32, pr
 	start := uint32(len(c.arena.propKeys))
 	c.arena.propKeys = append(c.arena.propKeys, propKeys...)
 	c.arena.propTypes = append(c.arena.propTypes, propTIDs...)
-	c.arena.propFlags = append(c.arena.propFlags, propFlags...)
+	for i, k := range propKeys {
+		fl := propFlags[i]
+		if k != keyIndexString && k != keyIndexNumber && k != keyIndexDollar {
+			if name, ok := c.keyNames[k]; ok && strings.HasPrefix(name, "$") {
+				fl |= flagDollarKey
+			}
+		}
+		c.arena.propFlags = append(c.arena.propFlags, fl)
+	}
 	return c.arena.addNode(tkRecord, 0, 0, start, uint32(len(propKeys)))
 }
 
@@ -2272,12 +2280,23 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		blobT, _ := c.lowerBuiltinTypeRef(f, "Blob", nil, depth+1)
 		fdT, _ := c.lowerBuiltinTypeRef(f, "FormData", nil, depth+1)
 		rsT, _ := c.lowerBuiltinTypeRef(f, "ReadableStream", nil, depth+1)
+		domOrStr := func(name string) uint32 {
+			if t, ok := c.resolveDeclaredType(f, name, nil, depth+1); ok {
+				return t
+			}
+			return c.tString
+		}
+		cacheT := domOrStr("RequestCache")
+		credT := domOrStr("RequestCredentials")
+		modeT := domOrStr("RequestMode")
+		redirT := domOrStr("RequestRedirect")
+		refPolT := domOrStr("ReferrerPolicy")
 		reqNom := c.internNominal("Request", invalidIRID, invalidIRID)
 		reqRec := c.addRecord(
 			[]string{"url", "method", "headers", "body", "bodyUsed", "cache", "credentials", "destination", "integrity", "keepalive", "mode", "redirect", "referrer", "referrerPolicy", "signal", "clone", "arrayBuffer", "blob", "formData", "json", "text", "bytes"},
 			[]uint32{
 				c.tString, c.tString, hdrT, c.addUnion(rsT, c.tNull), c.tBoolean,
-				c.tString, c.tString, c.tString, c.tString, c.tBoolean, c.tString, c.tString, c.tString, c.tString, sigT,
+				cacheT, credT, c.tString, c.tString, c.tBoolean, modeT, redirT, c.tString, refPolT, sigT,
 				c.addFuncType(nil, 0, reqNom, false),
 				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tArrayBuffer), false),
 				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, blobT), false),
@@ -3389,6 +3408,10 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 				idxKey = keyIndexString
 			} else if params[0].Type().Kind == ast.KindNumberKeyword {
 				idxKey = keyIndexNumber
+			} else if params[0].Type().Kind == ast.KindTemplateLiteralType &&
+				params[0].Type().AsTemplateLiteralTypeNode().Head != nil &&
+				strings.HasPrefix(params[0].Type().AsTemplateLiteralTypeNode().Head.Text(), "$") {
+				idxKey = keyIndexDollar
 			} else if c.arena.isSubtype(c.tString, keyT, 32) {
 				idxKey = keyIndexString
 			}
@@ -3585,7 +3608,7 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	members := make([]uint32, 0, cnt)
 	for i := uint32(0); i < cnt; i++ {
 		k := c.arena.propKeys[st+i]
-		if k == keyIndexString {
+		if k == keyIndexString || k == keyIndexDollar {
 			members = append(members, c.tString)
 		} else if k == keyIndexNumber {
 			members = append(members, c.tNumber)
@@ -4565,6 +4588,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					idxKey = keyIndexString
 				} else if params[0].Type().Kind == ast.KindNumberKeyword {
 					idxKey = keyIndexNumber
+				} else if params[0].Type().Kind == ast.KindTemplateLiteralType &&
+					params[0].Type().AsTemplateLiteralTypeNode().Head != nil &&
+					strings.HasPrefix(params[0].Type().AsTemplateLiteralTypeNode().Head.Text(), "$") {
+					idxKey = keyIndexDollar
 				} else if c.arena.isSubtype(c.tString, keyT, 32) {
 					idxKey = keyIndexString
 				}
