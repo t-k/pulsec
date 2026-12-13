@@ -1556,7 +1556,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			idxCon := c.arena.dataB[idxT]
 			if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkRecord &&
 				idxCon != invalidIRID && int(idxCon) < len(c.arena.kinds) &&
-				(c.arena.kinds[idxCon] == tkUnion || c.arena.kinds[idxCon] == tkLiteral) {
+				(c.arena.kinds[idxCon] == tkUnion || c.arena.kinds[idxCon] == tkLiteral ||
+					(c.arena.kinds[idxCon] == tkNominal && c.nominals["keyof:$"] != 0 && c.arena.dataA[idxCon] == c.nominals["keyof:$"])) {
 				el2, pf2, ok2 := c.checkIndexDist(baseObj, idxCon, 0)
 				if !ok2 {
 					return 0, false
@@ -1578,10 +1579,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			return c.tUnknown, true
 		}
-		if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam &&
-			ia.IndexType != nil && ia.IndexType.Kind == ast.KindTypeOperator &&
+		if ia.IndexType != nil && ia.IndexType.Kind == ast.KindTypeOperator &&
 			ia.IndexType.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
-			return c.tUnknown, true
+			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam {
+				return c.tUnknown, true
+			}
+			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkRecord {
+				st, cnt := c.arena.dataA[objT], c.arena.dataB[objT]
+				if cnt > 0 {
+					vals := make([]uint32, 0, cnt)
+					for pi := uint32(0); pi < cnt; pi++ {
+						pt := c.arena.propTypes[st+pi]
+						if c.arena.propFlags[st+pi]&flagOptional != 0 {
+							pt = c.addUnion(pt, c.tUndefined)
+						}
+						vals = append(vals, pt)
+					}
+					return c.addUnion(vals...), true
+				}
+			}
 		}
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], idxT, c.arena.kinds[idxT])
 		return 0, false
@@ -3408,9 +3424,7 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 				idxKey = keyIndexString
 			} else if params[0].Type().Kind == ast.KindNumberKeyword {
 				idxKey = keyIndexNumber
-			} else if params[0].Type().Kind == ast.KindTemplateLiteralType &&
-				params[0].Type().AsTemplateLiteralTypeNode().Head != nil &&
-				strings.HasPrefix(params[0].Type().AsTemplateLiteralTypeNode().Head.Text(), "$") {
+			} else if isExactDollarTemplateIndex(params[0].Type()) {
 				idxKey = keyIndexDollar
 			} else if c.arena.isSubtype(c.tString, keyT, 32) {
 				idxKey = keyIndexString
@@ -3530,6 +3544,35 @@ func (c *irModuleChecker) hasKeyOf(tid, objT uint32) bool {
 	return false
 }
 
+// isExactDollarTemplateIndex reports whether n is `$${string}` or `$${(Lowercase|Uppercase|Capitalize|Uncapitalize)<string>}`.
+func isExactDollarTemplateIndex(n *ast.Node) bool {
+	if n == nil || n.Kind != ast.KindTemplateLiteralType {
+		return false
+	}
+	tlt := n.AsTemplateLiteralTypeNode()
+	if tlt.Head == nil || tlt.Head.Text() != "$" || tlt.TemplateSpans == nil || len(tlt.TemplateSpans.Nodes) != 1 {
+		return false
+	}
+	sp := tlt.TemplateSpans.Nodes[0].AsTemplateLiteralTypeSpan()
+	if sp.Literal != nil && sp.Literal.Text() != "" {
+		return false
+	}
+	st := sp.Type
+	if st == nil {
+		return false
+	}
+	if st.Kind == ast.KindStringKeyword {
+		return true
+	}
+	if st.Kind == ast.KindTypeReference && ast.IsIdentifier(st.AsTypeReferenceNode().TypeName) && len(st.TypeArguments()) == 1 {
+		switch st.AsTypeReferenceNode().TypeName.Text() {
+		case "Lowercase", "Uppercase", "Capitalize", "Uncapitalize":
+			return st.TypeArguments()[0].Kind == ast.KindStringKeyword
+		}
+	}
+	return false
+}
+
 func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return c.tNever
@@ -3608,8 +3651,10 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	members := make([]uint32, 0, cnt)
 	for i := uint32(0); i < cnt; i++ {
 		k := c.arena.propKeys[st+i]
-		if k == keyIndexString || k == keyIndexDollar {
+		if k == keyIndexString {
 			members = append(members, c.tString)
+		} else if k == keyIndexDollar {
+			members = append(members, c.internNominal("keyof:$", c.tString, invalidIRID))
 		} else if k == keyIndexNumber {
 			members = append(members, c.tNumber)
 		} else {
@@ -4588,9 +4633,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					idxKey = keyIndexString
 				} else if params[0].Type().Kind == ast.KindNumberKeyword {
 					idxKey = keyIndexNumber
-				} else if params[0].Type().Kind == ast.KindTemplateLiteralType &&
-					params[0].Type().AsTemplateLiteralTypeNode().Head != nil &&
-					strings.HasPrefix(params[0].Type().AsTemplateLiteralTypeNode().Head.Text(), "$") {
+				} else if isExactDollarTemplateIndex(params[0].Type()) {
 					idxKey = keyIndexDollar
 				} else if c.arena.isSubtype(c.tString, keyT, 32) {
 					idxKey = keyIndexString

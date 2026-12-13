@@ -1051,9 +1051,23 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 					}
 				}
 				c.typeParamEnv = instEnv
-				instSig, okInst := lowerWithCurEnv()
+				constraintsOK := true
+				for _, tp := range tps {
+					if conN := tp.AsTypeParameterDeclaration().Constraint; conN != nil {
+						conT, okC := c.lowerTypeNode(c.file, conN, 0)
+						if !okC || !c.arena.isSubtype(instEnv[tp.Name().Text()], conT, 32) {
+							constraintsOK = false
+							break
+						}
+					}
+				}
+				var instSig uint32
+				var okInst bool
+				if constraintsOK {
+					instSig, okInst = lowerWithCurEnv()
+				}
 				c.typeParamEnv = prevEnv
-				if !okInst || !c.arena.isSubtype(instSig, m, 32) {
+				if !constraintsOK || !okInst || !c.arena.isSubtype(instSig, m, 32) {
 					allOverloadsOK = false
 					break
 				}
@@ -1431,6 +1445,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						}
 					case ast.KindBlock:
 						var retExprs []*ast.Node
+						hasBareRet := false
 						var scanRet func(n *ast.Node)
 						scanRet = func(n *ast.Node) {
 							if n == nil {
@@ -1439,8 +1454,12 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 							if n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindArrowFunction || n.Kind == ast.KindMethodDeclaration {
 								return
 							}
-							if n.Kind == ast.KindReturnStatement && n.Expression() != nil {
-								retExprs = append(retExprs, n.Expression())
+							if n.Kind == ast.KindReturnStatement {
+								if n.Expression() == nil {
+									hasBareRet = true
+								} else {
+									retExprs = append(retExprs, n.Expression())
+								}
 								return
 							}
 							n.ForEachChild(func(ch *ast.Node) bool {
@@ -1451,13 +1470,50 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						for _, st := range body.Statements() {
 							scanRet(st)
 						}
-						if len(retExprs) == 0 {
+						var blockAlwaysReturns func(stmts []*ast.Node) bool
+						blockAlwaysReturns = func(stmts []*ast.Node) bool {
+							for _, st := range stmts {
+								switch st.Kind {
+								case ast.KindReturnStatement, ast.KindThrowStatement:
+									return true
+								case ast.KindBlock:
+									if blockAlwaysReturns(st.Statements()) {
+										return true
+									}
+								case ast.KindIfStatement:
+									ifs := st.AsIfStatement()
+									if ifs.ElseStatement != nil {
+										tRet := blockAlwaysReturns([]*ast.Node{ifs.ThenStatement})
+										eRet := blockAlwaysReturns([]*ast.Node{ifs.ElseStatement})
+										if tRet && eRet {
+											return true
+										}
+									}
+								case ast.KindSwitchStatement:
+									sw := st.AsSwitchStatement()
+									if sw.CaseBlock != nil && len(sw.CaseBlock.AsCaseBlock().Clauses.Nodes) > 0 {
+										allClauseRet := true
+										for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
+											if !blockAlwaysReturns(cl.Statements()) {
+												allClauseRet = false
+												break
+											}
+										}
+										if allClauseRet {
+											return true
+										}
+									}
+								}
+							}
+							return false
+						}
+						if len(retExprs) == 0 && !hasBareRet {
 							if hasModifier(init, ast.KindAsyncKeyword) {
 								inferredRet = c.internNominal("Promise", invalidIRID, c.tVoid)
 							} else {
 								inferredRet = c.tVoid
 							}
-						} else {
+						} else if !hasBareRet && blockAlwaysReturns(body.Statements()) {
 							paramTypes := map[string]uint32{}
 							for _, p := range init.Parameters() {
 								if p.Name() != nil && ast.IsIdentifier(p.Name()) && p.Type() != nil {
@@ -1487,8 +1543,8 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 									ce := e.AsCallExpression()
 									if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
 										switch ce.Expression.Name().Text() {
-										case "replace", "replaceAll", "slice", "substring", "trim", "toLowerCase", "toUpperCase", "join", "toString":
-											return true
+										case "replace", "replaceAll", "slice", "substring", "trim", "toLowerCase", "toUpperCase":
+											return isStrExpr(ce.Expression.Expression())
 										}
 									}
 								}

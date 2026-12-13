@@ -212,7 +212,8 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 						litOverlap = true
 					}
 				}
-				if !bothObj && !overlapConstraint && !litOverlap {
+				unconstrainedTP := int(srcT) < len(f.c.arena.kinds) && f.c.arena.kinds[srcT] == tkTypeParam && f.c.arena.dataB[srcT] == invalidIRID
+				if !bothObj && !overlapConstraint && !litOverlap && !unconstrainedTP {
 					return 0, false
 				}
 			}
@@ -559,9 +560,6 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return f.lowerFuncExpr(e, depth+1)
 	case ast.KindClassExpression:
 		name := "__cls_" + strconv.Itoa(e.Pos())
-		if e.Name() != nil && ast.IsIdentifier(e.Name()) {
-			name = e.Name().Text()
-		}
 		if !f.c.registerClassDeclNamed(e, name, false) || !f.c.checkClassDeclNamed(e, name) {
 			return 0, false
 		}
@@ -1500,10 +1498,6 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 					if f.c.arena.dataB[tid] != invalidIRID {
 						return spreadProps(f.c.arena.dataB[tid], fl, d+1)
 					}
-					if f.c.arena.kinds[tid] == tkTypeParam {
-						setProp(keyIndexString, f.c.tUnknown, 0)
-						return true
-					}
 					return false
 				case tkRecord:
 					start, count := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
@@ -1558,6 +1552,10 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			}
 			if spreadProps(st, extraFlag, 0) {
 				continue
+			}
+			// Sole `{ ...x }` where `x: T` (unconstrained type parameter) preserves type `T` (TS 3.2+ object spread of generic).
+			if len(e.Properties()) == 1 && int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkTypeParam && f.c.arena.dataB[st] == invalidIRID {
+				return st, true
 			}
 			irTrace(f.c.file, "spreadProps failed: st=%d (k=%d)", st, f.c.arena.kinds[st])
 			return 0, false
@@ -2599,8 +2597,18 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
 					fnFile = f.c.importFile[fnName]
 					if fnFile != nil && fnFile.Locals[fnName] != nil && len(fnFile.Locals[fnName].Declarations) > 1 {
+						hasOverloadSig := false
+						for _, od := range fnFile.Locals[fnName].Declarations {
+							if ast.IsFunctionDeclaration(od) && od.Body() == nil {
+								hasOverloadSig = true
+								break
+							}
+						}
 						for _, od := range fnFile.Locals[fnName].Declarations {
 							if ast.IsFunctionDeclaration(od) && len(od.TypeParameters()) > 0 {
+								if hasOverloadSig && od.Body() != nil {
+									continue
+								}
 								candDecls = append(candDecls, od)
 							}
 						}
@@ -2615,9 +2623,19 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					fnFile = f.c.importFile[fnName]
 				}
 			} else if sym := f.c.file.Locals[fnName]; sym != nil && len(sym.Declarations) >= 1 {
+				hasOverloadSig := false
+				for _, d := range sym.Declarations {
+					if ast.IsFunctionDeclaration(d) && d.Body() == nil {
+						hasOverloadSig = true
+						break
+					}
+				}
 				var fnDecls []*ast.Node
 				for _, d := range sym.Declarations {
 					if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
+						if hasOverloadSig && d.Body() != nil {
+							continue
+						}
 						fnDecls = append(fnDecls, d)
 					} else if ast.IsVariableDeclaration(d) && d.Type() == nil && d.Initializer() != nil &&
 						(d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) &&
@@ -2625,18 +2643,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						fnDecls = append(fnDecls, d.Initializer())
 					}
 				}
-				// Order overload candidates: exact parameter-count matches first, then remaining overloads.
-				nArgs := len(ce.Arguments.Nodes)
-				for _, cand := range fnDecls {
-					if len(cand.Parameters()) == nArgs {
-						candDecls = append(candDecls, cand)
-					}
-				}
-				for _, cand := range fnDecls {
-					if len(cand.Parameters()) != nArgs {
-						candDecls = append(candDecls, cand)
-					}
-				}
+				// Keep overloads strictly in declaration order (matching TypeScript overload resolution).
+				candDecls = append(candDecls, fnDecls...)
 				if len(candDecls) > 0 {
 					fnFile = f.c.file
 				}
@@ -2690,10 +2698,41 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					} else if rtr.TypeName.Text() == "Promise" && len(fnDecl.Type().TypeArguments()) == 1 {
 						valArg := fnDecl.Type().TypeArguments()[0]
 						if valArg.Kind == ast.KindTypeReference && ast.IsIdentifier(valArg.AsTypeReferenceNode().TypeName) && len(valArg.TypeArguments()) == 0 {
+							tpName := valArg.AsTypeReferenceNode().TypeName.Text()
 							if u, okP := f.c.unwrapPromise(retHint); okP {
-								retInferred[valArg.AsTypeReferenceNode().TypeName.Text()] = u
-							} else if retHint == f.c.tAny {
-								retInferred[valArg.AsTypeReferenceNode().TypeName.Text()] = f.c.tAny
+								if int(u) < len(f.c.arena.kinds) && f.c.arena.kinds[u] == tkUnion {
+									// Contextual union of overloaded generic Promise<T_i> returns (e.g. ParseBody):
+									// only erase to `any` if every T_i satisfies the callee type parameter's constraint.
+									var conT uint32 = invalidIRID
+									for _, tp := range tps {
+										if tp.Name().Text() == tpName && tp.AsTypeParameterDeclaration().Constraint != nil {
+											if ct, okC := f.c.lowerTypeNode(fnFile, tp.AsTypeParameterDeclaration().Constraint, 0); okC {
+												conT = ct
+											}
+											break
+										}
+									}
+									ust, ucnt := f.c.arena.dataA[u], f.c.arena.dataB[u]
+									allCompat := ucnt > 0
+									for ui := uint32(0); ui < ucnt; ui++ {
+										m := f.c.arena.elems[ust+ui]
+										if int(m) >= len(f.c.arena.kinds) || f.c.arena.kinds[m] != tkTypeParam {
+											allCompat = false
+											break
+										}
+										if conT != invalidIRID && !f.c.arena.isSubtype(m, conT, 32) {
+											allCompat = false
+											break
+										}
+									}
+									if allCompat {
+										retInferred[tpName] = f.c.tAny
+									} else {
+										retInferred[tpName] = u
+									}
+								} else {
+									retInferred[tpName] = u
+								}
 							}
 						}
 					} else if rtr.TypeName.Text() == "Record" && len(fnDecl.Type().TypeArguments()) == 2 {
@@ -3155,8 +3194,10 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							}
 							return retT, true
 						}
-						irTrace(f.c.file, "generic checkCall rejected: callee=%d arg0=%d(k=%d m=%x) p0=%d(k=%d)",
-							instCallee, argTIDs[0], f.c.arena.kinds[argTIDs[0]], f.c.arena.masks[argTIDs[0]], pTIDs[0], f.c.arena.kinds[pTIDs[0]])
+						if irTraceEnabled && len(argTIDs) > 0 && len(pTIDs) > 0 {
+							irTrace(f.c.file, "generic checkCall rejected: callee=%d arg0=%d(k=%d m=%x) p0=%d(k=%d)",
+								instCallee, argTIDs[0], f.c.arena.kinds[argTIDs[0]], f.c.arena.masks[argTIDs[0]], pTIDs[0], f.c.arena.kinds[pTIDs[0]])
+						}
 						if !isLastCand {
 							continue
 						}
@@ -4221,7 +4262,8 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 				scratchNext := *f.nextSlot
 				scratchVars := make(map[string]*irVar, len(f.vars))
 				for k, v := range f.vars {
-					scratchVars[k] = v
+					vv := *v
+					scratchVars[k] = &vv
 				}
 				scratchCtx := &irFuncCtx{
 					c:              f.c,
@@ -4528,43 +4570,13 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	if !inferRet && fn.Type() == nil && expectedRet == f.c.tVoid {
 		bodyExpectedRet = f.c.tAny
 	}
-	effRetHint := retHint
-	if inferRet && len(fn.TypeParameters()) == 0 && effRetHint != invalidIRID && int(effRetHint) < len(f.c.arena.kinds) {
-		isContextualTP := func(tid uint32) bool {
-			if u, okP := f.c.unwrapPromise(tid); okP {
-				tid = u
-			}
-			return int(tid) < len(f.c.arena.kinds) && f.c.arena.kinds[tid] == tkTypeParam
-		}
-		eraseHint := false
-		if isContextualTP(effRetHint) {
-			eraseHint = true
-		} else if f.c.arena.kinds[effRetHint] == tkUnion {
-			ust, ucnt := f.c.arena.dataA[effRetHint], f.c.arena.dataB[effRetHint]
-			allTP := ucnt > 0
-			for ui := uint32(0); ui < ucnt; ui++ {
-				if !isContextualTP(f.c.arena.elems[ust+ui]) {
-					allTP = false
-					break
-				}
-			}
-			eraseHint = allTP
-		}
-		if eraseHint {
-			if isAsync {
-				effRetHint = f.c.internNominal("Promise", invalidIRID, f.c.tAny)
-			} else {
-				effRetHint = f.c.tAny
-			}
-		}
-	}
 	subCtx := &irFuncCtx{
 		c:              f.c,
 		prog:           &subProg,
 		vars:           subVars,
 		nextSlot:       &nextSlot,
 		expectedRet:    bodyExpectedRet,
-		retHint:        effRetHint,
+		retHint:        retHint,
 		isAsync:        isAsync,
 		isGenerator:    isGen,
 		constBoolConds: f.constBoolConds,
@@ -4814,8 +4826,13 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 		if el, pf, ok := c.arena.lookupProp(obj, keyIndexString, 32); ok {
 			return el, pf, true
 		}
-		if el, pf, ok := c.arena.lookupProp(obj, keyIndexDollar, 32); ok {
-			return el, pf, true
+		if con := c.arena.dataB[idx]; con != invalidIRID && int(con) < len(c.arena.kinds) {
+			if (c.arena.kinds[con] == tkNominal && c.nominals["keyof:$"] != 0 && c.arena.dataA[con] == c.nominals["keyof:$"]) ||
+				(c.arena.kinds[con] == tkNominal && c.nominals["keyof"] != 0 && c.arena.dataA[con] == c.nominals["keyof"] && c.arena.masks[con] != uint64(invalidIRID)) {
+				if el, pf, ok := c.arena.lookupProp(obj, keyIndexDollar, 32); ok {
+					return el, pf, true
+				}
+			}
 		}
 	}
 	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkLiteral && c.arena.masks[idx] == irMaskString {
@@ -4828,13 +4845,17 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 			}
 		}
 	}
-	el, pf, ok := c.arena.checkIndex(obj, idx, 32)
-	if !ok && idx == c.tString {
-		if el2, pf2, ok2 := c.arena.lookupProp(obj, keyIndexDollar, 32); ok2 {
-			return el2, pf2, true
+	effObj := obj
+	for d := 0; d < 4 && int(effObj) < len(c.arena.kinds) && (c.arena.kinds[effObj] == tkNominal || c.arena.kinds[effObj] == tkTypeParam) && c.arena.dataB[effObj] != invalidIRID; d++ {
+		effObj = c.arena.dataB[effObj]
+	}
+	if int(effObj) < len(c.arena.kinds) && c.arena.kinds[effObj] == tkRecord &&
+		int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkNominal && c.nominals["keyof:$"] != 0 && c.arena.dataA[idx] == c.nominals["keyof:$"] {
+		if el, pf, ok := c.arena.lookupProp(effObj, keyIndexDollar, 32); ok {
+			return el, pf, true
 		}
 	}
-	return el, pf, ok
+	return c.arena.checkIndex(obj, idx, 32)
 }
 
 func (f *irFuncCtx) resolvePrivateRecv(recv uint32) uint32 {

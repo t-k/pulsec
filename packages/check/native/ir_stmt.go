@@ -171,8 +171,10 @@ func (f *irFuncCtx) clearPropNarrowsPrefix(prefix string) {
 		return
 	}
 	dotPrefix := prefix + "."
+	brkPrefix := prefix + "["
+	idxNeedle := "[$" + prefix + "]"
 	for k := range f.propNarrows {
-		if k == prefix || len(k) > len(dotPrefix) && k[:len(dotPrefix)] == dotPrefix {
+		if k == prefix || strings.HasPrefix(k, dotPrefix) || strings.HasPrefix(k, brkPrefix) || strings.Contains(k, idxNeedle) {
 			delete(f.propNarrows, k)
 		}
 	}
@@ -1951,7 +1953,7 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 				m := f.c.arena.elems[ust+ui]
 				if pt, pf, okP := f.c.arena.lookupProp(m, kid, 8); okP && pf&flagOptional == 0 && int(pt) < len(f.c.arena.kinds) {
 					pk := f.c.arena.kinds[pt]
-					if pk == tkArray || pk == tkTuple || pk == tkRecord || pk == tkFunction || pk == tkNominal || pt == f.c.tObject ||
+					if pk == tkArray || pk == tkTuple || (pk == tkRecord && f.c.arena.dataB[pt] > 0) || pk == tkFunction || pk == tkNominal || pt == f.c.tObject ||
 						(pk == tkLiteral && f.c.arena.masks[pt] == irMaskBoolean && f.c.arena.dataA[pt] == 1) {
 						continue
 					}
