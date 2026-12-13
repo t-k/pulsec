@@ -589,20 +589,24 @@ PulsecTypeIR_is_subtype_coind(
         return false;
       else
       {
-        uint32_t n_s1 = co_s1 == 0xffffffffU ? src : co_s1;
-        uint32_t n_d1 = co_s1 == 0xffffffffU ? dst : co_d1;
+        bool
+        all_full =
+          co_s1 != 0xffffffffU && co_s2 != 0xffffffffU && co_s3 != 0xffffffffU &&
+            co_s4 != 0xffffffffU;
         bool fill2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU;
-        uint32_t n_s2 = fill2 ? src : co_s2;
-        uint32_t n_d2 = fill2 ? dst : co_d2;
         bool fill3 = co_s1 != 0xffffffffU && co_s2 != 0xffffffffU && co_s3 == 0xffffffffU;
-        uint32_t n_s3 = fill3 ? src : co_s3;
-        uint32_t n_d3 = fill3 ? dst : co_d3;
         bool
         fill4 =
           co_s1 != 0xffffffffU && co_s2 != 0xffffffffU && co_s3 != 0xffffffffU &&
             co_s4 == 0xffffffffU;
-        uint32_t n_s4 = fill4 ? src : co_s4;
-        uint32_t n_d4 = fill4 ? dst : co_d4;
+        uint32_t n_s1 = all_full ? co_s2 : co_s1 == 0xffffffffU ? src : co_s1;
+        uint32_t n_d1 = all_full ? co_d2 : co_s1 == 0xffffffffU ? dst : co_d1;
+        uint32_t n_s2 = all_full ? co_s3 : fill2 ? src : co_s2;
+        uint32_t n_d2 = all_full ? co_d3 : fill2 ? dst : co_d2;
+        uint32_t n_s3 = all_full ? co_s4 : fill3 ? src : co_s3;
+        uint32_t n_d3 = all_full ? co_d4 : fill3 ? dst : co_d3;
+        uint32_t n_s4 = all_full || fill4 ? src : co_s4;
+        uint32_t n_d4 = all_full || fill4 ? dst : co_d4;
         uint32_t i = 0U;
         uint32_t j = 0U;
         bool all_ok = true;

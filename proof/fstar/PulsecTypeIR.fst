@@ -398,17 +398,18 @@ fn rec is_subtype_coind
       if (not (range_fits da1 da2 n_props) || not (range_fits db1 db2 n_props)) {
         false
       } else {
-        let n_s1 = if co_s1 = invalid_id then src else co_s1;
-        let n_d1 = if co_s1 = invalid_id then dst else co_d1;
+        let all_full = (co_s1 <> invalid_id && co_s2 <> invalid_id && co_s3 <> invalid_id && co_s4 <> invalid_id);
         let fill2 = (co_s1 <> invalid_id && co_s2 = invalid_id);
-        let n_s2 = if fill2 then src else co_s2;
-        let n_d2 = if fill2 then dst else co_d2;
         let fill3 = (co_s1 <> invalid_id && co_s2 <> invalid_id && co_s3 = invalid_id);
-        let n_s3 = if fill3 then src else co_s3;
-        let n_d3 = if fill3 then dst else co_d3;
         let fill4 = (co_s1 <> invalid_id && co_s2 <> invalid_id && co_s3 <> invalid_id && co_s4 = invalid_id);
-        let n_s4 = if fill4 then src else co_s4;
-        let n_d4 = if fill4 then dst else co_d4;
+        let n_s1 = if all_full then co_s2 else if co_s1 = invalid_id then src else co_s1;
+        let n_d1 = if all_full then co_d2 else if co_s1 = invalid_id then dst else co_d1;
+        let n_s2 = if all_full then co_s3 else if fill2 then src else co_s2;
+        let n_d2 = if all_full then co_d3 else if fill2 then dst else co_d2;
+        let n_s3 = if all_full then co_s4 else if fill3 then src else co_s3;
+        let n_d3 = if all_full then co_d4 else if fill3 then dst else co_d3;
+        let n_s4 = if all_full || fill4 then src else co_s4;
+        let n_d4 = if all_full || fill4 then dst else co_d4;
         let mut i = 0ul;
         let mut j = 0ul;
         let mut all_ok = true;

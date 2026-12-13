@@ -501,6 +501,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
+			if stmt.Type() != nil && stmt.Type().Kind == ast.KindConditionalType {
+				placeholder = c.tNever
+			}
 			c.resolving[stmt] = placeholder
 			if stmt.Type() != nil && (stmt.Type().Kind == ast.KindTypeReference || stmt.Type().Kind == ast.KindUnionType || stmt.Type().Kind == ast.KindIntersectionType || stmt.Type().Kind == ast.KindParenthesizedType) {
 				c.directAlias[stmt] = c.guardedDepth

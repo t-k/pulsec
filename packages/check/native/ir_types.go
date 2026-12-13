@@ -2243,9 +2243,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			numFn := c.addFuncType(nil, 0, c.tNumber, false)
 			strFn := c.addFuncType(nil, 0, c.tString, false)
 			dateRec := c.addRecord(
-				[]string{"getTime", "valueOf", "toISOString", "toUTCString", "toString", "getFullYear", "getMonth", "getDate", "getHours", "getMinutes", "getSeconds", "getMilliseconds"},
-				[]uint32{numFn, numFn, strFn, strFn, strFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn},
-				make([]uint8, 12),
+				[]string{"getTime", "valueOf", "toISOString", "toUTCString", "toString", "toJSON", "getFullYear", "getMonth", "getDate", "getHours", "getMinutes", "getSeconds", "getMilliseconds"},
+				[]uint32{numFn, numFn, strFn, strFn, strFn, strFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn},
+				make([]uint8, 13),
 			)
 			return c.internNominal("Date", dateRec, invalidIRID), true
 		}
