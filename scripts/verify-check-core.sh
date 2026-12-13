@@ -137,38 +137,43 @@ cbmc_path=$PATH
 if [ "$(uname -s)" = Darwin ]; then
   cbmc_path=/usr/bin:$cbmc_path
 fi
+cbmc_sat_flags="--slice-formula --drop-unused-functions"
+cadical_exe=${CADICAL_EXE:-$(command -v cadical 2>/dev/null || true)}
+if [ -n "$cadical_exe" ]; then
+  cbmc_sat_flags="$cbmc_sat_flags --external-sat-solver $cadical_exe"
+fi
 # Run the 6 independent CBMC proofs in parallel to keep verification fast.
 cbmc_fail=0
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_flow \
   --bounds-check --pointer-check --undefined-shift-check \
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc1.log" 2>&1 &
 p1=$!
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_batch \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc2.log" 2>&1 &
 p2=$!
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_env_and_widen \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc3.log" 2>&1 &
 p3=$!
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_ir \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 2 --unwinding-assertions \
   "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c >"$work/cbmc4.log" 2>&1 &
 p4=$!
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_type_ops \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 3 --unwinding-assertions \
   "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c >"$work/cbmc5.log" 2>&1 &
 p5=$!
-PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
   --function proof_check_stmt_exec \
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 3 --unwinding-assertions \
@@ -195,21 +200,48 @@ san_cc=${CC:-cc}
 if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/clang ]; then
   san_cc=/usr/bin/clang
 fi
-"$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/test_type_batch_pict.c \
-  -o "$work/test_type_batch_pict"
-"$work/test_type_batch_pict" verification/pict/type_batch.tsv
-"$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
-  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/test_type_ir_pict.c \
-  -o "$work/test_type_ir_pict"
-"$work/test_type_ir_pict" verification/pict/type_ir.tsv
-"$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
-  "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/test_stmt_check_pict.c \
-  -o "$work/test_stmt_check_pict"
-"$work/test_stmt_check_pict" verification/pict/stmt_check.tsv
+pgs_root=${PGS_ROOT:-$HOME/work/proof-guided-sanitizer}
+pgs_cc_bin="$pgs_root/bin/pgs-cc"
+pgs_verify_bin="$pgs_root/bin/pgs-verify"
+if [ -x "$pgs_cc_bin" ] && [ -x "$pgs_verify_bin" ] && [ "${PULSEC_DISABLE_PGS:-0}" != "1" ]; then
+  "$pgs_verify_bin" --cache-dir "$work/pgs-cache" -I native/runtime -I native/compiler -I native/check -I "$work" \
+    native/check/type-flow.c native/check/type-ir.c native/check/stmt-check.c \
+    -o "$work/pgs.cert.json"
+  "$pgs_cc_bin" --pgs-cert="$work/pgs.cert.json" -std=c11 -Werror -Wall -Wextra \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/Custard.c" native/check/type-flow.c verification/cbmc/test_type_batch_pict.c \
+    -o "$work/test_type_batch_pict"
+  "$work/test_type_batch_pict" verification/pict/type_batch.tsv
+  "$pgs_cc_bin" --pgs-cert="$work/pgs.cert.json" -std=c11 -Werror -Wall -Wextra \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/test_type_ir_pict.c \
+    -o "$work/test_type_ir_pict"
+  "$work/test_type_ir_pict" verification/pict/type_ir.tsv
+  "$pgs_cc_bin" --pgs-cert="$work/pgs.cert.json" -std=c11 -Werror -Wall -Wextra \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/test_stmt_check_pict.c \
+    -o "$work/test_stmt_check_pict"
+  "$work/test_stmt_check_pict" verification/pict/stmt_check.tsv
+else
+  "$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/Custard.c" native/check/type-flow.c verification/cbmc/test_type_batch_pict.c \
+    -o "$work/test_type_batch_pict"
+  "$work/test_type_batch_pict" verification/pict/type_batch.tsv
+  "$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/test_type_ir_pict.c \
+    -o "$work/test_type_ir_pict"
+  "$work/test_type_ir_pict" verification/pict/type_ir.tsv
+  "$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/test_stmt_check_pict.c \
+    -o "$work/test_stmt_check_pict"
+  "$work/test_stmt_check_pict" verification/pict/stmt_check.tsv
+fi
 
 csrc=packages/check/native/csrc
 case "${1:-}" in

@@ -1407,17 +1407,24 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 					}
 				}
 			} else if key := propAccessKey(be.Right); key != "" {
-				if curT, ok := f.peekPropType(be.Right); ok && int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkUnion {
-					st, cnt := f.c.arena.dataA[curT], f.c.arena.dataB[curT]
-					var kept []uint32
-					for i := uint32(0); i < cnt; i++ {
-						m := f.c.arena.elems[st+i]
-						if _, _, hasP := f.c.arena.lookupProp(m, pk, 32); hasP {
-							kept = append(kept, m)
+				if curT, ok := f.peekPropType(be.Right); ok {
+					if int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkUnion {
+						st, cnt := f.c.arena.dataA[curT], f.c.arena.dataB[curT]
+						var kept []uint32
+						for i := uint32(0); i < cnt; i++ {
+							m := f.c.arena.elems[st+i]
+							if _, _, hasP := f.c.arena.lookupProp(m, pk, 32); hasP {
+								kept = append(kept, m)
+							}
+						}
+						if len(kept) > 0 && uint32(len(kept)) < cnt {
+							f.setPropNarrow(key, f.c.addUnion(kept...))
+							return
 						}
 					}
-					if len(kept) > 0 && uint32(len(kept)) < cnt {
-						f.setPropNarrow(key, f.c.addUnion(kept...))
+					if _, _, hasProp := f.c.arena.lookupProp(curT, pk, 32); !hasProp {
+						propRec := f.c.addRecordKeys([]uint32{pk}, []uint32{f.c.tUnknown}, []uint8{0})
+						f.setPropNarrow(key, f.c.addIntersection(curT, propRec))
 					}
 				}
 			}
@@ -1497,6 +1504,9 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 	if ast.IsIdentifier(cond) {
 		if v := f.vars[cond.Text()]; v != nil {
 			narrowed := f.c.stripNullish(v.flowTID, irMaskNullish|irMaskVoid)
+			if v.flowTID == f.c.tUnknown {
+				narrowed = f.c.addRecordKeys(nil, nil, nil)
+			}
 			if int(narrowed) < len(f.c.arena.kinds) && f.c.arena.kinds[narrowed] == tkUnion {
 				falseLit := f.c.addBoolLiteral(false)
 				trueLit := f.c.addBoolLiteral(true)

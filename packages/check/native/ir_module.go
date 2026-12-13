@@ -81,9 +81,10 @@ type irModuleChecker struct {
 	litNumCache    map[uint32]uint32
 	litBoolCache   [2]uint32
 	tpCache        map[tpCacheKey]uint32
-	typeCache      map[*ast.Node]uint32
-	genericCache   map[genericCacheKey]uint32
-	fnTypeParams   map[uint32][]uint32
+	typeCache        map[*ast.Node]uint32
+	genericCache     map[genericCacheKey]uint32
+	fnTypeParams     map[uint32][]uint32
+	condCheckNarrows map[string]uint32
 	resolving      map[*ast.Node]uint32
 	directAlias    map[*ast.Node]int
 	guardedDepth   int
@@ -358,6 +359,41 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		case ast.KindVariableStatement:
 			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
 				checkedVars[stmt] = true
+			} else {
+				// Pre-register explicitly annotated top-level `const fn = (a: T): R => ...` signatures
+				// so mutually recursive or forward-referenced module-level arrow functions resolve in Pass 2.
+				declList := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList()
+				for _, d := range declList.Declarations.Nodes {
+					vd := d.AsVariableDeclaration()
+					if !ast.IsIdentifier(vd.Name()) {
+						continue
+					}
+					nm := vd.Name().Text()
+					if _, exists := c.moduleVals[nm]; exists {
+						continue
+					}
+					if vd.Type != nil {
+						if tid, okT := c.lowerTypeNode(f, vd.Type, 0); okT {
+							c.moduleVals[nm] = tid
+						}
+					} else if vd.Initializer != nil && (vd.Initializer.Kind == ast.KindArrowFunction || vd.Initializer.Kind == ast.KindFunctionExpression) {
+						fn := vd.Initializer
+						if fn.Type() != nil {
+							allTyped := true
+							for _, p := range fn.Parameters() {
+								if p.Type() == nil && p.Initializer() == nil {
+									allTyped = false
+									break
+								}
+							}
+							if allTyped {
+								if sigT, okS := c.lowerSignatureType(f, fn, fn.Type(), 0); okS {
+									c.moduleVals[nm] = sigT
+								}
+							}
+						}
+					}
+				}
 			}
 		case ast.KindTypeAliasDeclaration:
 			if (reqUse != 0 || c.program.Options().NoUnusedParameters.IsTrue()) && hasUnusedTypeParam(stmt) {

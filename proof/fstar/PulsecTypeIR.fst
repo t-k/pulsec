@@ -255,13 +255,13 @@ fn rec is_subtype
         };
         !all_ok
       }
-    } else if (kb = tk_union) {
-      // S <: A | B iff S <: some member of A | B
-      if (not (range_fits db1 db2 n_elems)) {
-        false
-      } else {
-        let mut i = 0ul;
-        let mut any_ok = false;
+    } else if (kb = tk_union || ka = tk_intersection) {
+      // S <: A | B iff S <: some member of A | B;
+      // A & B <: T if some member of A & B is <: T (also tried when kb = tk_union).
+      let mut any_ok = false;
+      let mut i = 0ul;
+      let mut j = 0ul;
+      if (kb = tk_union && range_fits db1 db2 n_elems) {
         while (U32.lt !i db2 && not !any_ok)
         invariant exists* (vi:U32.t) (vok:bool).
           pts_to i vi ** pts_to any_ok vok **
@@ -280,41 +280,34 @@ fn rec is_subtype
           };
           i := U32.add cur 1ul;
         };
-        if (!any_ok) {
-          true
-        } else if ((ka = tk_type_param || ka = tk_nominal) && da2 <> invalid_id) {
-          is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                     n_types n_elems n_props da2 dst next_fuel
-        } else {
-          false
-        }
-      }
-    } else if (ka = tk_intersection) {
-      // A & B <: T if some member of A & B is <: T
-      if (not (range_fits da1 da2 n_elems)) {
-        false
-      } else {
-        let mut i = 0ul;
-        let mut any_ok = false;
-        while (U32.lt !i da2 && not !any_ok)
-        invariant exists* (vi:U32.t) (vok:bool).
-          pts_to i vi ** pts_to any_ok vok **
+      };
+      if (not !any_ok && ka = tk_intersection && range_fits da1 da2 n_elems) {
+        while (U32.lt !j da2 && not !any_ok)
+        invariant exists* (vj:U32.t) (vok:bool).
+          pts_to j vj ** pts_to any_ok vok **
           pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
           pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
           pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
-          pure (U32.v vi <= U32.v da2)
-        decreases (U32.v da2 - U32.v !i)
+          pure (U32.v vj <= U32.v da2)
+        decreases (U32.v da2 - U32.v !j)
         {
-          let cur = !i;
-          let member = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+          let curj = !j;
+          let member = elems.(Size.uint32_to_sizet (U32.add da1 curj));
           let ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                               n_types n_elems n_props member dst next_fuel;
           if (ok) {
             any_ok := true;
           };
-          i := U32.add cur 1ul;
+          j := U32.add curj 1ul;
         };
-        !any_ok
+      };
+      if (!any_ok) {
+        true
+      } else if (kb = tk_union && (ka = tk_type_param || ka = tk_nominal) && da2 <> invalid_id) {
+        is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                   n_types n_elems n_props da2 dst next_fuel
+      } else {
+        false
       }
     } else if (ka = tk_type_param && kb = tk_type_param && da1 = db1) {
       true
@@ -468,6 +461,26 @@ fn rec is_subtype
       } else {
         false
       }
+    } else if (ka = tk_function && kb = tk_record && range_fits db1 db2 n_props) {
+      let mut i = 0ul;
+      let mut all_opt = true;
+      while (U32.lt !i db2 && !all_opt)
+      invariant exists* (vi:U32.t) (vok:bool).
+        pts_to i vi ** pts_to all_opt vok **
+        pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+        pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+        pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+        pure (U32.v vi <= U32.v db2)
+      decreases (U32.v db2 - U32.v !i)
+      {
+        let cur = !i;
+        let dflg = prop_flags.(Size.uint32_to_sizet (U32.add db1 cur));
+        if (U8.logand dflg flag_optional = 0uy) {
+          all_opt := false;
+        };
+        i := U32.add cur 1ul;
+      };
+      !all_opt
     } else if (ka = tk_function && kb = tk_function) {
       // elems[start..start+param_count-1] = params, elems[start+param_count] = return type
       // masks[id] = required_param_count (lower 32 bits)

@@ -19,8 +19,14 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   'scalar-scans': { type: 'boolean' },
 } });
 assert.ok(positionals.length, 'Pass one or more JSON corpora');
-const clang = [process.env.TMT_FUZZ_CLANG, '/opt/homebrew/opt/llvm/bin/clang', '/opt/homebrew/opt/llvm@22/bin/clang', 'clang']
-  .find(path => path && (path === 'clang' || existsSync(path)));
+const home = process.env.HOME || '';
+const clang = [
+  process.env.TMT_FUZZ_CLANG,
+  home ? join(home, 'work/targeted-fuzzing/bin/tf-cc') : '',
+  '/opt/homebrew/opt/llvm/bin/clang',
+  '/opt/homebrew/opt/llvm@22/bin/clang',
+  'clang',
+].find(path => path && (path === 'clang' || existsSync(path)));
 const artifacts = resolve(root, values.artifacts);
 mkdirSync(artifacts, { recursive: true });
 const scratch = mkdtempSync(join(artifacts, '.run-'));

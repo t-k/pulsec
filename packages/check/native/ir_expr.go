@@ -153,6 +153,28 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			if ct, okC := f.c.lowerConstValueExpr(f.c.file, ae.Expression, 0); okC {
 				return ct, true
 			}
+			if ae.Expression.Kind == ast.KindArrayLiteralExpression {
+				elems := ae.Expression.AsArrayLiteralExpression().Elements.Nodes
+				tupTIDs := make([]uint32, 0, len(elems))
+				allOK := true
+				for _, el := range elems {
+					if el.Kind == ast.KindSpreadElement {
+						allOK = false
+						break
+					}
+					et, okE := f.lowerExpr(el, depth+1)
+					if !okE {
+						allOK = false
+						break
+					}
+					tupTIDs = append(tupTIDs, et)
+				}
+				if allOK {
+					st := uint32(len(f.c.arena.elems))
+					f.c.arena.elems = append(f.c.arena.elems, tupTIDs...)
+					return f.c.arena.addNode(tkTuple, flagReadonly, 0, st, uint32(len(tupTIDs))), true
+				}
+			}
 			return f.lowerExpr(ae.Expression, depth+1)
 		}
 		dstT, ok := f.c.lowerTypeNode(f.c.file, ae.Type, 0)
@@ -914,9 +936,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			} else {
 				res = f.c.tNumber
 			}
-		} else if op == ast.KindQuestionQuestionEqualsToken {
+		} else if op == ast.KindQuestionQuestionEqualsToken || op == ast.KindBarBarEqualsToken {
 			res = f.c.addUnion(f.c.stripNullish(v.flowTID, irMaskNullish), rhs)
-		} else if op == ast.KindBarBarEqualsToken || op == ast.KindAmpersandAmpersandEqualsToken {
+		} else if op == ast.KindAmpersandAmpersandEqualsToken {
 			res = f.c.addUnion(v.flowTID, rhs)
 		} else {
 			if !f.c.arena.checkBinaryOp(bopArith, v.flowTID, rhs, 32) {
@@ -1024,7 +1046,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		if !v.mutable {
 			return 0, false
 		}
-		rhs, ok := f.lowerExpr(be.Right, depth+1)
+		rhsHint := v.flowTID
+		if op != ast.KindAmpersandAmpersandEqualsToken {
+			rhsHint = f.c.stripNullish(v.flowTID, irMaskNullish)
+		}
+		rhs, ok := f.lowerExprWithHint(be.Right, rhsHint, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -1228,6 +1254,15 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 			allOK := true
 			for _, el := range elems {
 				if el.Kind == ast.KindSpreadElement {
+					st, sOK := f.lowerExpr(el.Expression(), depth+1)
+					if !sOK {
+						allOK = false
+						break
+					}
+					if spEl := f.c.iterableElemType(st, 0); spEl != invalidIRID {
+						memberTypes = append(memberTypes, spEl)
+						continue
+					}
 					allOK = false
 					break
 				}
@@ -1259,9 +1294,26 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 			return 0, false
 		}
 		return f.c.addUnion(t1, t2), true
+	case ast.KindBinaryExpression:
+		be := e.AsBinaryExpression()
+		if be.OperatorToken.Kind == ast.KindQuestionQuestionToken || be.OperatorToken.Kind == ast.KindBarBarToken {
+			lt, ok1 := f.lowerExpr(be.Left, depth+1)
+			if !ok1 {
+				return 0, false
+			}
+			rt, ok2 := f.lowerExprWithHint(be.Right, hintTID, depth+1)
+			if !ok2 {
+				return 0, false
+			}
+			if be.OperatorToken.Kind == ast.KindQuestionQuestionToken {
+				return f.c.addUnion(f.c.stripNullish(lt, irMaskNullish), rt), true
+			}
+			return f.c.addUnion(f.c.stripNullish(lt, irMaskNullish), rt), true
+		}
+		return f.lowerExpr(e, depth)
 	case ast.KindNewExpression:
 		ne := e.AsNewExpression()
-		retT, ok := f.lowerNewExpr(ne, depth+1)
+		retT, ok := f.lowerNewExprWithHint(ne, effHint, depth+1)
 		if !ok {
 			return 0, false
 		}
@@ -1533,6 +1585,10 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 }
 
 func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool) {
+	return f.lowerNewExprWithHint(ne, invalidIRID, depth)
+}
+
+func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, depth int) (uint32, bool) {
 	if !ast.IsIdentifier(ne.Expression) {
 		return 0, false
 	}
@@ -1740,8 +1796,27 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		f.prog.emit(opMarkUsed, v.slot, 0, 0)
 		argTIDs := make([]uint32, 0)
 		if ne.Arguments != nil {
-			for _, arg := range ne.Arguments.Nodes {
-				at, ok := f.lowerExpr(arg, depth+1)
+			var pStart, pCnt uint32
+			var ctorSubst map[uint32]uint32
+			if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkFunction {
+				pStart, pCnt = f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+				if len(typeArgs) == 0 && hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) && f.c.arena.kinds[hintTID] == tkNominal {
+					if hta := uint32(f.c.arena.masks[hintTID]); hta != invalidIRID {
+						if tps := f.c.fnTypeParams[v.flowTID]; len(tps) == 1 {
+							ctorSubst = map[uint32]uint32{tps[0]: hta}
+						}
+					}
+				}
+			}
+			for ai, arg := range ne.Arguments.Nodes {
+				var argHint uint32 = invalidIRID
+				if uint32(ai) < pCnt {
+					argHint = f.c.arena.elems[pStart+uint32(ai)]
+					if ctorSubst != nil {
+						argHint = f.c.substType(argHint, ctorSubst, 0)
+					}
+				}
+				at, ok := f.lowerExprWithHint(arg, argHint, depth+1)
 				if !ok {
 					return 0, false
 				}
@@ -1764,8 +1839,9 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 			}
 			return f.c.addUnion(rets...), true
 		}
-		retT, ok := f.c.arena.checkCall(v.flowTID, argTIDs, 32)
-		if !ok {
+		var retT uint32
+		var ok bool
+		if len(typeArgs) > 0 {
 			var expTA []uint32
 			for _, ta := range typeArgs {
 				if tid, okT := f.c.lowerTypeNode(f.c.file, ta, 0); okT {
@@ -1774,7 +1850,23 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 					return 0, false
 				}
 			}
-			retT, ok = f.checkCallWithCalleeTypeParamsExplicit(v.flowTID, argTIDs, expTA)
+			if rtG, okG := f.checkCallWithCalleeTypeParamsExplicit(v.flowTID, argTIDs, expTA); okG {
+				retT, ok = rtG, true
+			}
+		}
+		if !ok {
+			retT, ok = f.c.arena.checkCall(v.flowTID, argTIDs, 32)
+		}
+		if !ok || (len(typeArgs) == 0 && hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) && f.c.arena.kinds[hintTID] == tkNominal && uint32(f.c.arena.masks[hintTID]) != invalidIRID && !f.c.arena.isSubtype(retT, hintTID, 32)) {
+			var expTA []uint32
+			if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) && f.c.arena.kinds[hintTID] == tkNominal {
+				if hta := uint32(f.c.arena.masks[hintTID]); hta != invalidIRID {
+					expTA = []uint32{hta}
+				}
+			}
+			if rtG, okG := f.checkCallWithCalleeTypeParamsExplicit(v.flowTID, argTIDs, expTA); okG {
+				retT, ok = rtG, true
+			}
 		}
 		if !ok {
 			return 0, false
@@ -2927,6 +3019,9 @@ fallbackCall:
 						argTIDs = append(argTIDs, f.c.arena.addNode(tkTuple, 0, 0, tStart, uint32(len(tupTIDs))))
 						continue
 					}
+				} else if atH, okH := f.lowerExprWithHint(a, expectedArg, depth+1); okH {
+					argTIDs = append(argTIDs, atH)
+					continue
 				}
 			}
 		}
@@ -3535,6 +3630,14 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			irTrace(f.c.file, "lowerFuncExpr unannotated param i=%d len(ep)=%d", i, len(expectedParams))
 			return 0, false
 		}
+		if p.Name() != nil && ast.IsIdentifier(p.Name()) && p.Name().Text() == "this" {
+			slot := nextSlot
+			nextSlot++
+			subProg.emit(opDecl, slot, pt, 0)
+			subProg.emit(opMarkUsed, slot, 0, 0)
+			subVars["this"] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: false, scopeDepth: 0}
+			continue
+		}
 		bodyPT := pt
 		expandedRestTuple := false
 		if pd.DotDotDotToken != nil {
@@ -3810,7 +3913,21 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 				retT = f.c.tVoid
 			}
 		} else {
-			retT = f.c.addUnion(subCtx.inferredRet...)
+			if isAsync && !isGen {
+				unwrapped := make([]uint32, 0, len(subCtx.inferredRet))
+				for _, rtItem := range subCtx.inferredRet {
+					if rtItem == f.c.tVoid && len(subCtx.inferredRet) > 1 {
+						rtItem = f.c.tUndefined
+					}
+					if uw, okU := f.c.unwrapPromise(rtItem); okU && uw != rtItem {
+						rtItem = uw
+					}
+					unwrapped = append(unwrapped, rtItem)
+				}
+				retT = f.c.addUnion(unwrapped...)
+			} else {
+				retT = f.c.addUnion(subCtx.inferredRet...)
+			}
 		}
 	}
 	if isGen {

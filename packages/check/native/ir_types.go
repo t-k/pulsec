@@ -976,7 +976,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					}
 				}
 			}
+			var condNarrowKey string
+			var prevCondNarrow uint32
+			var hadPrevCondNarrow bool
+			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
+				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
+				if condNarrowKey != "" {
+					if c.condCheckNarrows == nil {
+						c.condCheckNarrows = make(map[string]uint32)
+					}
+					prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
+					c.condCheckNarrows[condNarrowKey] = extT
+				}
+			}
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
+			if condNarrowKey != "" {
+				if hadPrevCondNarrow {
+					c.condCheckNarrows[condNarrowKey] = prevCondNarrow
+				} else {
+					delete(c.condCheckNarrows, condNarrowKey)
+				}
+			}
 			// Restore pre-narrowed env for FalseType, excluding `extT` from union constraints on CheckType.
 			for k, v := range prevEnv {
 				newEnv[k] = v
@@ -1009,7 +1029,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			ct.ExtendsType.AsTemplateLiteralTypeNode().Head != nil && ct.ExtendsType.AsTemplateLiteralTypeNode().Head.Text() != "" &&
 			checkT == c.tString
 		if !isTemplatePrefixMismatch && c.arena.isSubtype(checkT, extT, 32) {
+			var condNarrowKey string
+			var prevCondNarrow uint32
+			var hadPrevCondNarrow bool
+			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
+				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
+				if condNarrowKey != "" {
+					if c.condCheckNarrows == nil {
+						c.condCheckNarrows = make(map[string]uint32)
+					}
+					prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
+					c.condCheckNarrows[condNarrowKey] = extT
+				}
+			}
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
+			if condNarrowKey != "" {
+				if hadPrevCondNarrow {
+					c.condCheckNarrows[condNarrowKey] = prevCondNarrow
+				} else {
+					delete(c.condCheckNarrows, condNarrowKey)
+				}
+			}
 			if !okT {
 				return 0, false
 			}
@@ -1045,7 +1085,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if distName != "" {
 					newEnv[distName] = c.addUnion(trueMembers...)
 				}
-				t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
+				var condNarrowKey string
+			var prevCondNarrow uint32
+			var hadPrevCondNarrow bool
+			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
+				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
+				if condNarrowKey != "" {
+					if c.condCheckNarrows == nil {
+						c.condCheckNarrows = make(map[string]uint32)
+					}
+					prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
+					c.condCheckNarrows[condNarrowKey] = extT
+				}
+			}
+			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
+			if condNarrowKey != "" {
+				if hadPrevCondNarrow {
+					c.condCheckNarrows[condNarrowKey] = prevCondNarrow
+				} else {
+					delete(c.condCheckNarrows, condNarrowKey)
+				}
+			}
 				for k, v := range prevEnv {
 					newEnv[k] = v
 				}
@@ -1345,6 +1405,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		}
 		return c.tString, true
 	case ast.KindIndexedAccessType:
+		if len(c.condCheckNarrows) > 0 && f != nil {
+			if nt, okN := c.condCheckNarrows[strings.TrimSpace(f.Text()[n.Pos():n.End()])]; okN {
+				return nt, true
+			}
+		}
 		ia := n.AsIndexedAccessTypeNode()
 		objT, ok1 := c.lowerTypeNode(f, ia.ObjectType, depth+1)
 		idxT, ok2 := c.lowerTypeNode(f, ia.IndexType, depth+1)
@@ -2819,8 +2884,30 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 		if pd.DotDotDotToken != nil {
 			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTuple {
-				// Unpack tuple rest parameter `...args: [A, B?]` into individual parameters!
+				// Unpack tuple rest parameter `...args: [A, B?]` or variadic `[...M, H]` into parameters.
 				tst, tcnt := c.arena.dataA[pt], c.arena.dataB[pt]
+				if c.arena.flags[pt]&flagRest != 0 {
+					hasRest = true
+					var restParts []uint32
+					for ti := uint32(0); ti < tcnt; ti++ {
+						el := c.arena.elems[tst+ti]
+						if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkArray {
+							restParts = append(restParts, c.arena.dataA[el])
+						} else if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkTypeParam &&
+							c.arena.dataB[el] != invalidIRID && int(c.arena.dataB[el]) < len(c.arena.kinds) &&
+							c.arena.kinds[c.arena.dataB[el]] == tkArray {
+							restParts = append(restParts, c.arena.dataA[c.arena.dataB[el]])
+						} else {
+							restParts = append(restParts, el)
+						}
+					}
+					if len(restParts) > 0 {
+						pTIDs = append(pTIDs, c.addUnion(restParts...))
+					} else {
+						pTIDs = append(pTIDs, c.tAny)
+					}
+					continue
+				}
 				tHasOpt := c.arena.flags[pt]&flagOptional != 0
 				tMinReq := uint64(tcnt)
 				if tHasOpt {
@@ -2904,6 +2991,84 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 	}
 	return fnTID, true
+}
+
+func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) uint32 {
+	if d > 12 || int(t) >= len(c.arena.kinds) {
+		return t
+	}
+	if rep, ok := subst[t]; ok {
+		return rep
+	}
+	switch c.arena.kinds[t] {
+	case tkArray:
+		ne := c.substType(c.arena.dataA[t], subst, d+1)
+		if ne != c.arena.dataA[t] {
+			return c.arena.addNode(tkArray, c.arena.flags[t], 0, ne, 0)
+		}
+	case tkNominal:
+		ta := uint32(c.arena.masks[t])
+		db := c.arena.dataB[t]
+		nta, ndb := ta, db
+		if ta != invalidIRID {
+			nta = c.substType(ta, subst, d+1)
+		}
+		if db != invalidIRID && c.arena.flags[t]&flagAlias != 0 {
+			ndb = c.substType(db, subst, d+1)
+		}
+		if nta != ta || ndb != db {
+			return c.arena.addNode(tkNominal, c.arena.flags[t], uint64(nta), c.arena.dataA[t], ndb)
+		}
+	case tkRecord:
+		rst, rcnt := c.arena.dataA[t], c.arena.dataB[t]
+		changed := false
+		pKeys := make([]uint32, rcnt)
+		pTypes := make([]uint32, rcnt)
+		pFlags := make([]uint8, rcnt)
+		for i := uint32(0); i < rcnt; i++ {
+			pKeys[i] = c.arena.propKeys[rst+i]
+			pFlags[i] = c.arena.propFlags[rst+i]
+			nt := c.substType(c.arena.propTypes[rst+i], subst, d+1)
+			pTypes[i] = nt
+			if nt != c.arena.propTypes[rst+i] {
+				changed = true
+			}
+		}
+		if changed {
+			return c.addRecordKeys(pKeys, pTypes, pFlags)
+		}
+	case tkUnion:
+		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+		changed := false
+		ms := make([]uint32, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			ms[i] = nt
+			if nt != c.arena.elems[st+i] {
+				changed = true
+			}
+		}
+		if changed {
+			return c.addUnion(ms...)
+		}
+	case tkTuple:
+		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+		changed := false
+		ms := make([]uint32, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			ms[i] = nt
+			if nt != c.arena.elems[st+i] {
+				changed = true
+			}
+		}
+		if changed {
+			nst := uint32(len(c.arena.elems))
+			c.arena.elems = append(c.arena.elems, ms...)
+			return c.arena.addNode(tkTuple, c.arena.flags[t], c.arena.masks[t], nst, cnt)
+		}
+	}
+	return t
 }
 
 func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32, bool) {
