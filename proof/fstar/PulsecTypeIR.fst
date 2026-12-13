@@ -273,7 +273,14 @@ fn rec is_subtype
           };
           i := U32.add cur 1ul;
         };
-        !any_ok
+        if (!any_ok) {
+          true
+        } else if ((ka = tk_type_param || ka = tk_nominal) && da2 <> invalid_id) {
+          is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                     n_types n_elems n_props da2 dst next_fuel
+        } else {
+          false
+        }
       }
     } else if (ka = tk_intersection) {
       // A & B <: T if some member of A & B is <: T

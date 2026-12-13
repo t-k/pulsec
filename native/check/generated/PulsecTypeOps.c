@@ -303,7 +303,28 @@ PulsecTypeOps_is_subtype(
             any_ok = true;
           i = cur + 1U;
         }
-        return any_ok;
+        bool __anf0 = any_ok;
+        if (__anf0)
+          return true;
+        else if ((ka == 12U || ka == 11U) && da2 != 0xffffffffU)
+          return
+            PulsecTypeOps_is_subtype(kinds,
+              flags,
+              masks,
+              data_a,
+              data_b,
+              elems,
+              prop_keys,
+              prop_types,
+              prop_flags,
+              n_types,
+              n_elems,
+              n_props,
+              da2,
+              dst,
+              next_fuel);
+        else
+          return false;
       }
     }
     else if (ka == 8U)

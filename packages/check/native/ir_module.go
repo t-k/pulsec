@@ -588,7 +588,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				}
 			}
 		}
-		if decl.Type() == nil {
+		if decl.Type() == nil && decl.Body() == nil {
 			return 0, false
 		}
 		ft, ok := c.lowerSignatureType(f, decl, decl.Type(), 0)
@@ -876,15 +876,29 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	if !okRun {
 		if irTraceEnabled {
 			for i := range prog.opKinds {
-				sub := stmtProgram{
-					opKinds: prog.opKinds[:i+1],
-					opA:     prog.opA[:i+1],
-					opB:     prog.opB[:i+1],
-					opC:     prog.opC[:i+1],
-				}
-				if !sub.run(&c.arena, nextSlot, 32) {
-					irTrace(c.file, "stmtProgram.run failed at op[%d] kind=%d a=%d b=%d c=%d", i, prog.opKinds[i], prog.opA[i], prog.opB[i], prog.opC[i])
-					break
+				k := prog.opKinds[i]
+				if k == opCheckSubtype {
+					if !c.arena.isSubtype(prog.opA[i], prog.opB[i], 32) {
+						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
+							i, prog.opA[i], c.arena.kinds[prog.opA[i]], prog.opB[i], c.arena.kinds[prog.opB[i]])
+					}
+				} else if k == opAssign {
+					// find decl type of slot prog.opA[i]
+					for j := i - 1; j >= 0; j-- {
+						if prog.opKinds[j] == opDecl && prog.opA[j] == prog.opA[i] {
+							if !c.arena.isSubtype(prog.opB[i], prog.opB[j], 32) {
+								irTrace(c.file, "stmtProgram op[%d] ASSIGN slot=%d failed: %d (k=%d) not <: %d (k=%d)",
+									i, prog.opA[i], prog.opB[i], c.arena.kinds[prog.opB[i]], prog.opB[j], c.arena.kinds[prog.opB[j]])
+							}
+							break
+						}
+					}
+				} else if k == opDecl {
+					initT := prog.opC[i] >> 8
+					if !c.arena.isSubtype(initT, prog.opB[i], 32) {
+						irTrace(c.file, "stmtProgram op[%d] DECL slot=%d failed: %d (k=%d) not <: %d (k=%d)",
+							i, prog.opA[i], initT, c.arena.kinds[initT], prog.opB[i], c.arena.kinds[prog.opB[i]])
+					}
 				}
 			}
 		}

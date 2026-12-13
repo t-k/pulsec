@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 20 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 17 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -371,6 +371,15 @@ const diagnostics = {
     ['lib/validate.ts', '!(parameter in recognized)', '!(true in recognized)'],
     ['lib/validate.ts', 'protectedHeader.crit.length === 0', "protectedHeader.crit.length === '0'"],
     ['lib/validate.ts', 'algorithms.some((s) => typeof s !== \'string\')', 'algorithms.some(42)'],
+    ['jwk/thumbprint.ts', "digestAlgorithm ??= 'sha256'", "digestAlgorithm ??= 'md5'"],
+    ['jwk/thumbprint.ts', 'digestNames[digestAlgorithm]', 'digestNames[42]'],
+    ['jwk/thumbprint.ts', 'calculateJwkThumbprint(key, digestAlgorithm)', 'calculateJwkThumbprint(42, digestAlgorithm)'],
+    ['jwt/decrypt.ts', 'validateClaimsSet(protectedHeader, plaintext, options)', 'validateClaimsSet(protectedHeader, 42, options)'],
+    ['jwt/decrypt.ts', 'prepareDecrypt(options)', 'prepareDecrypt(42)'],
+    ['jwt/decrypt.ts', "`replicated \"${claim}\" claim header parameter mismatch`", '42'],
+    ['jwt/verify.ts', 'validateClaimsSet(verified.protectedHeader!, verified.payload, options)', 'validateClaimsSet(verified.protectedHeader!, 42, options)'],
+    ['jwt/verify.ts', 'prepareVerify(options)', 'prepareVerify(42)'],
+    ['jwt/verify.ts', "'JWTs MUST NOT use unencoded payload'", '42'],
     ['key/generate_secret.ts', 'keyLengthBits = +alg.slice(-3)', "keyLengthBits = 'bad'"],
     ['key/generate_secret.ts', 'options?.extractable', 'options?.missing'],
     ['key/generate_secret.ts', 'unsupportedAlg(algArgument)', 'unsupportedAlg(42)'],

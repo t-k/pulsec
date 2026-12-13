@@ -74,10 +74,18 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 	case ast.KindIdentifier:
 		return f.declareVar(pat.Text(), rhsTID, rhsTID, mutable)
 	case ast.KindObjectBindingPattern:
+		picked := map[uint32]bool{}
 		for _, el := range pat.AsBindingPattern().Elements.Nodes {
 			be := el.AsBindingElement()
 			if be.DotDotDotToken != nil {
-				return false
+				restTID, ok := f.c.omitKeysFromType(rhsTID, picked, 0)
+				if !ok {
+					return false
+				}
+				if !f.bindPattern(be.Name(), restTID, mutable, depth+1) {
+					return false
+				}
+				continue
 			}
 			propName := ""
 			if be.PropertyName != nil {
@@ -90,6 +98,7 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 			} else {
 				return false
 			}
+			picked[f.c.internKey(propName)] = true
 			pt, ok := f.c.lookupProp(rhsTID, propName)
 			if !ok && int(rhsTID) < len(f.c.arena.kinds) && f.c.arena.kinds[rhsTID] == tkUnion {
 				// `const { x } = opts ?? {}`: strip empty-object `{}` fallback and make property optional.
@@ -218,12 +227,27 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 		var tid uint32
 		var ok bool
 		if !f.inferRet && s.Expression().Kind == ast.KindArrayLiteralExpression &&
-			int(f.expectedRet) < len(f.c.arena.kinds) && f.c.arena.kinds[f.expectedRet] == tkTuple {
+			int(f.expectedRet) < len(f.c.arena.kinds) {
 			elems := s.Expression().AsArrayLiteralExpression().Elements.Nodes
-			if uint32(len(elems)) == f.c.arena.dataB[f.expectedRet] {
+			wantTuple := f.c.arena.kinds[f.expectedRet] == tkTuple && uint32(len(elems)) == f.c.arena.dataB[f.expectedRet]
+			if !wantTuple && f.c.arena.kinds[f.expectedRet] == tkUnion {
+				ust, ucnt := f.c.arena.dataA[f.expectedRet], f.c.arena.dataB[f.expectedRet]
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := f.c.arena.elems[ust+ui]
+					if int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkTuple && uint32(len(elems)) == f.c.arena.dataB[um] {
+						wantTuple = true
+						break
+					}
+				}
+			}
+			if wantTuple {
 				members := make([]uint32, 0, len(elems))
 				allOK := true
 				for _, el := range elems {
+					if el.Kind == ast.KindSpreadElement {
+						allOK = false
+						break
+					}
 					et, eOK := f.lowerExpr(el, 0)
 					if !eOK {
 						allOK = false
@@ -434,6 +458,47 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 		f.prog.emit(opScopePop, 0, 0, 0)
 		f.prog.emit(opSetReachable, 1, 0, 0)
 		return ok, false
+	case ast.KindForInStatement:
+		fis := s.AsForInOrOfStatement()
+		objT, ok := f.lowerExpr(fis.Expression, 0)
+		if !ok {
+			return false, false
+		}
+		if !f.c.arena.checkBinaryOp(bopIn, f.c.tString, objT, 32) {
+			return false, false
+		}
+		f.prog.emit(opScopePush, 0, 0, 0)
+		saved := make(map[string]*irVar, len(f.vars))
+		for k, v := range f.vars {
+			saved[k] = v
+		}
+		if fis.Initializer.Kind == ast.KindVariableDeclarationList {
+			ds := fis.Initializer.AsVariableDeclarationList().Declarations.Nodes
+			if len(ds) != 1 {
+				return false, false
+			}
+			isLet := (fis.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
+			if !f.bindPattern(ds[0].Name(), f.c.tString, isLet, depth+1) {
+				return false, false
+			}
+		} else if ast.IsIdentifier(fis.Initializer) {
+			v := f.vars[fis.Initializer.Text()]
+			if v == nil || !v.mutable {
+				return false, false
+			}
+			f.prog.emit(opAssign, v.slot, f.c.tString, 0)
+		} else {
+			return false, false
+		}
+		ok, _ = f.lowerBranchStmt(fis.Statement, depth+1)
+		for k := range f.vars {
+			if _, existed := saved[k]; !existed {
+				delete(f.vars, k)
+			}
+		}
+		f.prog.emit(opScopePop, 0, 0, 0)
+		f.prog.emit(opSetReachable, 1, 0, 0)
+		return ok, false
 	case ast.KindSwitchStatement:
 		sw := s.AsSwitchStatement()
 		discT, ok := f.lowerExpr(sw.Expression, 0)
@@ -455,15 +520,27 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 					return false, false
 				}
 			}
+			saved := make(map[string]*irVar, len(f.vars))
+			for k, v := range f.vars {
+				saved[k] = v
+			}
 			f.prog.emit(opScopePush, 0, 0, 0)
 			cOK, cStop := f.lowerBlock(cl.Statements(), depth+1)
 			f.prog.emit(opScopePop, 0, 0, 0)
+			for k := range f.vars {
+				if _, existed := saved[k]; !existed {
+					delete(f.vars, k)
+				}
+			}
 			if !cOK {
 				return false, false
 			}
-			if !cStop {
+			stmts := cl.Statements()
+			endsBreak := len(stmts) > 0 && stmts[len(stmts)-1].Kind == ast.KindBreakStatement
+			if !cStop || endsBreak {
 				allStop = false
-			} else {
+			}
+			if cStop {
 				f.prog.emit(opSetReachable, 1, 0, 0)
 			}
 		}
@@ -552,7 +629,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 	}
 	isLet := flags == ast.NodeFlagsLet
 	for _, d := range ds {
-		if d.AsVariableDeclaration().ExclamationToken != nil {
+		if d.AsVariableDeclaration().ExclamationToken != nil && (d.Type() == nil || d.Initializer() != nil) {
 			return false
 		}
 		if !ast.IsIdentifier(d.Name()) {
@@ -773,6 +850,27 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		}
 		return
 	}
+	if f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
+		return
+	}
+	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+		st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+		var kept []uint32
+		for i := uint32(0); i < cnt; i++ {
+			m := f.c.arena.elems[st+i]
+			if f.c.arena.isSubtype(m, targetTID, 32) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 {
+			narrowed := f.c.addUnion(kept...)
+			if narrowed != v.flowTID {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			return
+		}
+	}
 	v.flowTID = targetTID
 	f.prog.emit(opNarrow, v.slot, targetTID, 0)
 }
@@ -802,6 +900,27 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID = f.c.tRegExp
 	default:
 		return
+	}
+	if f.c.arena.isSubtype(v.flowTID, targetTID, 32) {
+		return
+	}
+	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+		st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+		var kept []uint32
+		for i := uint32(0); i < cnt; i++ {
+			m := f.c.arena.elems[st+i]
+			if f.c.arena.isSubtype(m, targetTID, 32) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 {
+			narrowed := f.c.addUnion(kept...)
+			if narrowed != v.flowTID {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			return
+		}
 	}
 	v.flowTID = targetTID
 	f.prog.emit(opNarrow, v.slot, targetTID, 0)
@@ -893,6 +1012,27 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, negated bool
 	if !ok {
 		return
 	}
+	if f.c.arena.isSubtype(v.flowTID, predTID, 32) {
+		return
+	}
+	if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+		st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+		var kept []uint32
+		for i := uint32(0); i < cnt; i++ {
+			m := f.c.arena.elems[st+i]
+			if f.c.arena.isSubtype(m, predTID, 32) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 {
+			narrowed := f.c.addUnion(kept...)
+			if narrowed != v.flowTID {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			return
+		}
+	}
 	v.flowTID = predTID
 	f.prog.emit(opNarrow, v.slot, predTID, 0)
 }
@@ -945,4 +1085,80 @@ func (f *irFuncCtx) narrowRecordPropNonNullish(varName, propName string) {
 		v.flowTID = narrowed
 		f.prog.emit(opNarrow, v.slot, narrowed, 0)
 	}
+}
+
+func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, depth int) (uint32, bool) {
+	if depth > 8 || int(tid) >= len(c.arena.kinds) {
+		return 0, false
+	}
+	switch c.arena.kinds[tid] {
+	case tkAny:
+		return c.tAny, true
+	case tkNominal:
+		if c.arena.dataB[tid] != invalidIRID {
+			return c.omitKeysFromType(c.arena.dataB[tid], omit, depth+1)
+		}
+		return 0, false
+	case tkRecord:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		var keys, tids []uint32
+		var flags []uint8
+		for i := uint32(0); i < cnt; i++ {
+			pk := c.arena.propKeys[st+i]
+			if omit[pk] {
+				continue
+			}
+			keys = append(keys, pk)
+			tids = append(tids, c.arena.propTypes[st+i])
+			flags = append(flags, c.arena.propFlags[st+i])
+		}
+		newStart := uint32(len(c.arena.propKeys))
+		c.arena.propKeys = append(c.arena.propKeys, keys...)
+		c.arena.propTypes = append(c.arena.propTypes, tids...)
+		c.arena.propFlags = append(c.arena.propFlags, flags...)
+		return c.arena.addNode(tkRecord, 0, 0, newStart, uint32(len(keys))), true
+	case tkIntersection:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		seen := map[uint32]int{}
+		var keys, tids []uint32
+		var flags []uint8
+		for i := uint32(0); i < cnt; i++ {
+			m, ok := c.omitKeysFromType(c.arena.elems[st+i], omit, depth+1)
+			if !ok {
+				return 0, false
+			}
+			if int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkRecord {
+				mst, mcnt := c.arena.dataA[m], c.arena.dataB[m]
+				for j := uint32(0); j < mcnt; j++ {
+					pk := c.arena.propKeys[mst+j]
+					if idx, exists := seen[pk]; exists {
+						tids[idx] = c.arena.propTypes[mst+j]
+						flags[idx] &= c.arena.propFlags[mst+j]
+					} else {
+						seen[pk] = len(keys)
+						keys = append(keys, pk)
+						tids = append(tids, c.arena.propTypes[mst+j])
+						flags = append(flags, c.arena.propFlags[mst+j])
+					}
+				}
+			}
+		}
+		newStart := uint32(len(c.arena.propKeys))
+		c.arena.propKeys = append(c.arena.propKeys, keys...)
+		c.arena.propTypes = append(c.arena.propTypes, tids...)
+		c.arena.propFlags = append(c.arena.propFlags, flags...)
+		return c.arena.addNode(tkRecord, 0, 0, newStart, uint32(len(keys))), true
+	case tkUnion:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		members := make([]uint32, 0, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			m, ok := c.omitKeysFromType(c.arena.elems[st+i], omit, depth+1)
+			if !ok {
+				return 0, false
+			}
+			members = append(members, m)
+		}
+		return c.addUnion(members...), true
+	}
+	return 0, false
 }
