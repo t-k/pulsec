@@ -806,6 +806,11 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 	if ast.IsIdentifier(expr) {
 		name := expr.Text()
 		if f == c.file {
+			if c.currentFuncVars != nil {
+				if v := c.currentFuncVars[name]; v != nil {
+					return v.flowTID, true
+				}
+			}
 			if tid, ok := c.moduleVals[name]; ok {
 				return tid, true
 			}
@@ -1002,15 +1007,19 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
 				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
 				if oldTP, isTP := newEnv[tpName]; isTP {
-					newCon := extT
-					if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && int(oldCon) < len(c.arena.kinds) {
-						if oldCon != c.tAny && c.arena.isSubtype(oldCon, extT, 32) && !c.arena.isSubtype(extT, oldCon, 32) {
-							newCon = oldCon
-						} else if (c.arena.kinds[oldCon] == tkRecord || c.arena.kinds[oldCon] == tkNominal) && !c.arena.isSubtype(extT, oldCon, 32) {
-							newCon = c.addIntersection(oldCon, extT)
+					if int(oldTP) < len(c.arena.kinds) && c.arena.kinds[oldTP] == tkTypeParam {
+						newCon := extT
+						if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && int(oldCon) < len(c.arena.kinds) {
+							if oldCon != c.tAny && oldCon != c.tNever && c.arena.isSubtype(oldCon, extT, 32) && !c.arena.isSubtype(extT, oldCon, 32) {
+								newCon = oldCon
+							} else if (c.arena.kinds[oldCon] == tkRecord || c.arena.kinds[oldCon] == tkNominal) && !c.arena.isSubtype(extT, oldCon, 32) {
+								newCon = c.addIntersection(oldCon, extT)
+							}
 						}
+						newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
+					} else if oldTP == c.tAny {
+						newEnv[tpName] = extT
 					}
-					newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
 				}
 			}
 			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeOperator && ct.ExtendsType.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
@@ -1699,7 +1708,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 			}
 		}
-		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], idxT, c.arena.kinds[idxT])
+		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])
 		return 0, false
 	case ast.KindTupleType:
 		c.guardedDepth++
@@ -3948,7 +3957,7 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return c.tNever
 	}
-	if c.arena.kinds[tid] == tkTypeParam {
+	if c.arena.kinds[tid] == tkTypeParam || (c.arena.kinds[tid] == tkUnion && c.containsTypeParam(tid)) {
 		if cached, ok := c.keyofCache[tid]; ok {
 			return cached
 		}

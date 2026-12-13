@@ -3271,6 +3271,38 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 											inferred[elN.AsTypeReferenceNode().TypeName.Text()] = f.c.arena.dataA[argRet]
 										}
 									}
+								} else if retN != nil && retN.Kind == ast.KindTypeReference && ast.IsIdentifier(retN.AsTypeReferenceNode().TypeName) &&
+									retN.AsTypeReferenceNode().TypeName.Text() == "IteratorResult" && len(retN.TypeArguments()) >= 1 {
+									elN := retN.TypeArguments()[0]
+									if elN.Kind == ast.KindTypeReference && ast.IsIdentifier(elN.AsTypeReferenceNode().TypeName) && len(elN.TypeArguments()) == 0 {
+										tpName := elN.AsTypeReferenceNode().TypeName.Text()
+										var vals []uint32
+										var collectYield func(tid uint32, d int)
+										collectYield = func(tid uint32, d int) {
+											if d > 4 || int(tid) >= len(f.c.arena.kinds) {
+												return
+											}
+											if f.c.arena.kinds[tid] == tkUnion {
+												ust, ucnt := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
+												for ui := uint32(0); ui < ucnt; ui++ {
+													collectYield(f.c.arena.elems[ust+ui], d+1)
+												}
+												return
+											}
+											if dt, _, okD := f.c.arena.lookupProp(tid, f.c.internKey("done"), 8); okD {
+												if int(dt) < len(f.c.arena.kinds) && f.c.arena.kinds[dt] == tkLiteral && f.c.arena.masks[dt] == irMaskBoolean && f.c.arena.dataA[dt] == 1 {
+													return
+												}
+											}
+											if vt, _, okV := f.c.arena.lookupProp(tid, f.c.internKey("value"), 8); okV {
+												vals = append(vals, vt)
+											}
+										}
+										collectYield(argRet, 0)
+										if len(vals) > 0 {
+											inferred[tpName] = f.c.addUnion(vals...)
+										}
+									}
 								}
 							}
 						}
@@ -4968,6 +5000,17 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, uint8, bool) {
 	if depth > 8 {
 		return 0, 0, false
+	}
+	if int(idx) < len(c.arena.kinds) && c.hasKeyOf(idx, obj) {
+		if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkRecord {
+			if el, pf, ok := c.arena.lookupProp(obj, keyIndexString, 32); ok {
+				return el, pf, true
+			}
+		}
+		if v, okV := c.collectIndexedValues(obj, 0); okV {
+			return v, 0, true
+		}
+		return c.tUnknown, 0, true
 	}
 	if int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkAny && int(obj) < len(c.arena.kinds) {
 		ok := c.arena.kinds[obj]

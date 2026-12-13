@@ -3487,6 +3487,11 @@ func (c *irModuleChecker) iterableElemType(iterT uint32, depth int) uint32 {
 	switch c.arena.kinds[iterT] {
 	case tkAny:
 		return c.tAny
+	case tkTypeParam:
+		if con := c.arena.dataB[iterT]; con != invalidIRID && con != c.tUnknown {
+			return c.iterableElemType(con, depth+1)
+		}
+		return c.tUnknown
 	case tkArray:
 		return c.arena.dataA[iterT]
 	case tkTuple:

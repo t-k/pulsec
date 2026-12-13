@@ -276,6 +276,20 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					if sig, okS := c.lowerSignatureType(c.file, pd.Initializer, pd.Initializer.Type(), 0); okS {
 						pt = sig
 					}
+				} else if pd.Initializer.Kind == ast.KindNewExpression {
+					ne := pd.Initializer.AsNewExpression()
+					if ast.IsIdentifier(ne.Expression) {
+						nm := ne.Expression.Text()
+						var ta []*ast.Node
+						if ne.TypeArguments != nil {
+							ta = ne.TypeArguments.Nodes
+						}
+						if resolved, okR := c.resolveDeclaredType(c.file, nm, ta, 0); okR {
+							pt = resolved
+						} else if bt, okB := c.lowerBuiltinTypeRef(c.file, nm, ta, 0); okB {
+							pt = bt
+						}
+					}
 				}
 			}
 			var fl uint8

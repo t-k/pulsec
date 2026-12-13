@@ -135,6 +135,7 @@ type irModuleChecker struct {
 	predTargets  map[uint32]uint32
 	keyofCache       map[uint32]uint32
 	currentNS        *ast.Node
+	currentFuncVars  map[string]*irVar
 	starExports      map[string]bool
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
@@ -2647,6 +2648,9 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		vars["arguments"] = &irVar{slot: argSlot, declTID: argT, flowTID: argT, mutable: false}
 		prog.emit(opDecl, argSlot, argT, (argT<<8)|0)
 	}
+	prevFuncVars := c.currentFuncVars
+	c.currentFuncVars = vars
+	defer func() { c.currentFuncVars = prevFuncVars }()
 	ctx := &irFuncCtx{
 		c:           c,
 		prog:        &prog,
