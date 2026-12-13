@@ -31,12 +31,23 @@ func (c *irModuleChecker) addUnion(members ...uint32) uint32 {
 	if len(members) == 0 {
 		return c.tNever
 	}
-	// Deduplicate and flatten immediate unions.
-	flat := make([]uint32, 0, len(members))
-	seen := make(map[uint32]bool, len(members))
+	// Deduplicate and flatten immediate unions without heap map allocation for small unions.
+	var flatBuf [16]uint32
+	flat := flatBuf[:0]
+	var seen map[uint32]bool
+	hasAny := false
+	hasUnknown := false
 	var add func(uint32)
 	add = func(tid uint32) {
-		if tid == c.tNever {
+		if tid == c.tNever || hasAny {
+			return
+		}
+		if tid == c.tAny {
+			hasAny = true
+			return
+		}
+		if tid == c.tUnknown {
+			hasUnknown = true
 			return
 		}
 		if int(tid) < len(c.arena.kinds) && c.arena.kinds[tid] == tkUnion {
@@ -46,18 +57,33 @@ func (c *irModuleChecker) addUnion(members ...uint32) uint32 {
 			}
 			return
 		}
-		if !seen[tid] {
-			seen[tid] = true
-			flat = append(flat, tid)
+		if seen != nil {
+			if !seen[tid] {
+				seen[tid] = true
+				flat = append(flat, tid)
+			}
+			return
+		}
+		for _, x := range flat {
+			if x == tid {
+				return
+			}
+		}
+		flat = append(flat, tid)
+		if len(flat) == 16 {
+			seen = make(map[uint32]bool, 32)
+			for _, x := range flat {
+				seen[x] = true
+			}
 		}
 	}
 	for _, m := range members {
 		add(m)
+		if hasAny {
+			return c.tAny
+		}
 	}
-	if seen[c.tAny] {
-		return c.tAny
-	}
-	if seen[c.tUnknown] {
+	if hasUnknown {
 		return c.tUnknown
 	}
 	// Absorb literals into their widening primitive if that primitive is already present in the union
@@ -3398,13 +3424,31 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 	tps := sigNode.TypeParameters()
 	var ownTPs []uint32
 	if bindOwnTPs && len(tps) > 0 {
-		prevEnv := c.typeParamEnv
-		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
-		for k, v := range prevEnv {
-			newEnv[k] = v
+		if c.typeParamEnv == nil {
+			c.typeParamEnv = make(map[string]uint32, len(tps)+4)
 		}
-		c.typeParamEnv = newEnv
-		defer func() { c.typeParamEnv = prevEnv }()
+		type tpSave struct {
+			name    string
+			val     uint32
+			existed bool
+		}
+		var saveBuf [8]tpSave
+		saved := saveBuf[:0]
+		for _, tp := range tps {
+			nm := tp.Name().Text()
+			oldV, ex := c.typeParamEnv[nm]
+			saved = append(saved, tpSave{name: nm, val: oldV, existed: ex})
+		}
+		newEnv := c.typeParamEnv
+		defer func() {
+			for i := len(saved) - 1; i >= 0; i-- {
+				if saved[i].existed {
+					c.typeParamEnv[saved[i].name] = saved[i].val
+				} else {
+					delete(c.typeParamEnv, saved[i].name)
+				}
+			}
+		}()
 		sigPrefix := "sig:"
 		if sigNode.Kind == ast.KindConstructorType {
 			sigPrefix = "ctor:"
@@ -3424,11 +3468,9 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			if tpDecl.DefaultType != nil {
 				dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1)
 				if !ok {
-					c.typeParamEnv = prevEnv
 					return 0, false
 				}
 				if constraintTID != invalidIRID && !c.arena.isSubtype(dt, constraintTID, 32) {
-					c.typeParamEnv = prevEnv
 					return 0, false
 				}
 			}
@@ -4773,18 +4815,14 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if len(typeArgs) > len(tps) {
 			return 0, false
 		}
-		prevEnv := c.typeParamEnv
-		prevCon := c.typeParamConstraints
-		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
-		for k, v := range prevEnv {
-			newEnv[k] = v
-		}
-		newCon := make(map[string]uint32, len(prevCon)+len(tps))
-		for k, v := range prevCon {
-			newCon[k] = v
-		}
 		// Lower caller's explicit type arguments under caller's file and typeParamEnv FIRST.
-		loweredArgs := make([]uint32, len(typeArgs))
+		var loweredBuf [8]uint32
+		var loweredArgs []uint32
+		if len(typeArgs) <= len(loweredBuf) {
+			loweredArgs = loweredBuf[:len(typeArgs)]
+		} else {
+			loweredArgs = make([]uint32, len(typeArgs))
+		}
 		for i, ta := range typeArgs {
 			var ok bool
 			loweredArgs[i], ok = c.lowerTypeNode(callerFile, ta, depth+1)
@@ -4792,13 +4830,50 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				return 0, false
 			}
 		}
-		c.typeParamEnv = newEnv
-		c.typeParamConstraints = newCon
+		if c.typeParamEnv == nil {
+			c.typeParamEnv = make(map[string]uint32, len(tps)+4)
+		}
+		if c.typeParamConstraints == nil {
+			c.typeParamConstraints = make(map[string]uint32, len(tps)+4)
+		}
+		type tpSaveEntry struct {
+			name  string
+			envV  uint32
+			envEx bool
+			conV  uint32
+			conEx bool
+		}
+		var saveBuf [8]tpSaveEntry
+		saved := saveBuf[:0]
+		for _, tp := range tps {
+			nm := tp.Name().Text()
+			ev, eex := c.typeParamEnv[nm]
+			cv, cex := c.typeParamConstraints[nm]
+			saved = append(saved, tpSaveEntry{name: nm, envV: ev, envEx: eex, conV: cv, conEx: cex})
+		}
+		newEnv := c.typeParamEnv
+		newCon := c.typeParamConstraints
 		defer func() {
-			c.typeParamEnv = prevEnv
-			c.typeParamConstraints = prevCon
+			for i := len(saved) - 1; i >= 0; i-- {
+				s := saved[i]
+				if s.envEx {
+					c.typeParamEnv[s.name] = s.envV
+				} else {
+					delete(c.typeParamEnv, s.name)
+				}
+				if s.conEx {
+					c.typeParamConstraints[s.name] = s.conV
+				} else {
+					delete(c.typeParamConstraints, s.name)
+				}
+			}
 		}()
-		resolvedArgs = make([]uint32, len(tps))
+		var resolvedBuf [8]uint32
+		if len(tps) <= len(resolvedBuf) {
+			resolvedArgs = resolvedBuf[:len(tps)]
+		} else {
+			resolvedArgs = make([]uint32, len(tps))
+		}
 		for i, tp := range tps {
 			tpDecl := tp.AsTypeParameterDeclaration()
 			var argTID uint32
@@ -4942,6 +5017,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			c.nominals[name] = nomID
 		}
 		placeholder := c.arena.addNode(tkNominal, 0, uint64(invalidIRID), nomID, invalidIRID)
+		prevPending := len(c.pendingConstraintSubs)
 		prevResolving, hadPrevResolving := c.resolving[decl]
 		c.resolving[decl] = placeholder
 		if useGenericCache {
@@ -4962,6 +5038,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			c.resolvingDeclCnt[decl]--
 		}
 		if !ok {
+			c.pendingConstraintSubs = c.pendingConstraintSubs[:prevPending]
 			if declFile != nil && strings.HasSuffix(declFile.FileName(), "lib.dom.d.ts") {
 				var arg0 uint32 = invalidIRID
 				if len(tps) > 0 {

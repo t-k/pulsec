@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -385,7 +386,18 @@ func main() {
 			debug.SetGCPercent(500)
 		}
 	}
+	var profFile *os.File
+	if profPath := os.Getenv("PULSEC_CPUPROF"); profPath != "" {
+		if pf, err := os.Create(profPath); err == nil {
+			profFile = pf
+			_ = pprof.StartCPUProfile(pf)
+		}
+	}
 	output, code := run(os.Args[1:])
+	if profFile != nil {
+		pprof.StopCPUProfile()
+		_ = profFile.Close()
+	}
 	if code == 2 {
 		os.Stderr.Write(output)
 	} else {

@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
@@ -336,7 +340,20 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 		}
 	}
+	profileEnabled := os.Getenv("PULSEC_PROFILE") == "1"
+	var irWall time.Duration
+	var irTimes []time.Duration
 	if len(irCands) > 0 {
+		// Schedule largest source files first (LPT) to minimize parallel tail latency.
+		if len(irCands) > 1 {
+			sort.Slice(irCands, func(i, j int) bool {
+				return len(irCands[i].file.Text()) > len(irCands[j].file.Text())
+			})
+		}
+		tIR := time.Now()
+		if profileEnabled {
+			irTimes = make([]time.Duration, len(irCands))
+		}
 		workers := runtime.GOMAXPROCS(0)
 		if workers < 1 {
 			workers = 1
@@ -346,7 +363,14 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		}
 		if workers == 1 {
 			for i := range irCands {
+				var t0 time.Time
+				if profileEnabled {
+					t0 = time.Now()
+				}
 				irCands[i].ok = irVerifiedModule(p, irCands[i].file, augmented, names)
+				if profileEnabled {
+					irTimes[i] = time.Since(t0)
+				}
 			}
 		} else {
 			var next atomic.Int64
@@ -360,11 +384,37 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 						if idx >= len(irCands) {
 							return
 						}
+						var t0 time.Time
+						if profileEnabled {
+							t0 = time.Now()
+						}
 						irCands[idx].ok = irVerifiedModule(p, irCands[idx].file, augmented, names)
+						if profileEnabled {
+							irTimes[idx] = time.Since(t0)
+						}
 					}
 				}()
 			}
 			wg.Wait()
+		}
+		irWall = time.Since(tIR)
+		if profileEnabled {
+			type profEntry struct {
+				name string
+				ok   bool
+				dur  time.Duration
+			}
+			entries := make([]profEntry, len(irCands))
+			var totalCPU time.Duration
+			for i := range irCands {
+				entries[i] = profEntry{name: irCands[i].file.FileName(), ok: irCands[i].ok, dur: irTimes[i]}
+				totalCPU += irTimes[i]
+			}
+			sort.Slice(entries, func(i, j int) bool { return entries[i].dur > entries[j].dur })
+			fmt.Fprintf(os.Stderr, "[profile] irCands=%d wall=%.1fms sum=%.1fms\n", len(irCands), float64(irWall)/1e6, float64(totalCPU)/1e6)
+			for i := 0; i < len(entries) && i < 10; i++ {
+				fmt.Fprintf(os.Stderr, "[profile]   #%d %.1fms ok=%v %s\n", i+1, float64(entries[i].dur)/1e6, entries[i].ok, entries[i].name)
+			}
 		}
 		for i := range irCands {
 			if irCands[i].ok {
@@ -382,6 +432,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	stats.Semantic = len(remaining)
 	stats.FullFallback = len(remaining)
 	var byFile map[*ast.SourceFile][]*ast.Diagnostic
+	tBatch := time.Now()
 	if optimized && coldBatch != nil {
 		byFile, stats.Shared, stats.LocalInitializers = coldBatch(p, ctx, remaining)
 		stats.FullFallback -= stats.Shared
@@ -390,6 +441,9 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			return p.GetSemanticDiagnostics(ctx, nil)
 		}
 		byFile = p.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, remaining)
+	}
+	if profileEnabled {
+		fmt.Fprintf(os.Stderr, "[profile] remaining=%d batch=%.1fms\n", len(remaining), float64(time.Since(tBatch))/1e6)
 	}
 	var ds []*ast.Diagnostic
 	for _, f := range files {
