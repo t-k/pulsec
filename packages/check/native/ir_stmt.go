@@ -1304,7 +1304,6 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 	}
 	if ast.IsPropertyAccessExpression(cond) && cond.AsPropertyAccessExpression().QuestionDotToken != nil {
 		f.applyPositiveNarrow(cond.AsPropertyAccessExpression().Expression)
-		return
 	}
 	if ast.IsBinaryExpression(cond) {
 		be := cond.AsBinaryExpression()
@@ -1500,18 +1499,24 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			narrowed := f.c.stripNullish(v.flowTID, irMaskNullish|irMaskVoid)
 			if int(narrowed) < len(f.c.arena.kinds) && f.c.arena.kinds[narrowed] == tkUnion {
 				falseLit := f.c.addBoolLiteral(false)
+				trueLit := f.c.addBoolLiteral(true)
 				st, cnt := f.c.arena.dataA[narrowed], f.c.arena.dataB[narrowed]
 				var kept []uint32
-				removed := false
+				changed := false
 				for i := uint32(0); i < cnt; i++ {
 					m := f.c.arena.elems[st+i]
-					if m == falseLit {
-						removed = true
+					if m == falseLit || (int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkLiteral && f.c.arena.masks[m] == irMaskBoolean && f.c.arena.dataA[m] == 0) {
+						changed = true
+						continue
+					}
+					if m == f.c.tBoolean || (int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkPrim && f.c.arena.masks[m] == irMaskBoolean) {
+						kept = append(kept, trueLit)
+						changed = true
 						continue
 					}
 					kept = append(kept, m)
 				}
-				if removed && len(kept) > 0 {
+				if changed && len(kept) > 0 {
 					narrowed = f.c.addUnion(kept...)
 				}
 			}
@@ -2033,6 +2038,12 @@ func (f *irFuncCtx) narrowLiteralNeq(ident, lit *ast.Node) {
 				for i := uint32(0); i < cnt; i++ {
 					m := f.c.arena.elems[st+i]
 					if sameLit(m, litTID) {
+						removed = true
+						continue
+					}
+					if (m == f.c.tBoolean || (int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkPrim && f.c.arena.masks[m] == irMaskBoolean)) &&
+						(lit.Kind == ast.KindTrueKeyword || lit.Kind == ast.KindFalseKeyword) {
+						kept = append(kept, f.c.addBoolLiteral(lit.Kind == ast.KindFalseKeyword))
 						removed = true
 						continue
 					}

@@ -2718,6 +2718,7 @@ func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Nod
 
 func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *ast.Node, retNode *ast.Node, depth int, bindOwnTPs bool) (uint32, bool) {
 	tps := sigNode.TypeParameters()
+	var ownTPs []uint32
 	if bindOwnTPs && len(tps) > 0 {
 		prevEnv := c.typeParamEnv
 		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
@@ -2761,7 +2762,9 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 				continue
 			}
-			newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey("sig:"+strconv.Itoa(idxTP)), constraintTID)
+			tpID := c.internTypeParam(c.internKey("sig:"+strconv.Itoa(idxTP)), constraintTID)
+			newEnv[tp.Name().Text()] = tpID
+			ownTPs = append(ownTPs, tpID)
 		}
 	}
 	params := sigNode.Parameters()
@@ -2887,6 +2890,12 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 	}
 	fnTID := c.addFuncType(pTIDs, req, rt, hasRest)
+	if len(ownTPs) > 0 {
+		if c.fnTypeParams == nil {
+			c.fnTypeParams = make(map[uint32][]uint32)
+		}
+		c.fnTypeParams[fnTID] = ownTPs
+	}
 	if retNode != nil && retNode.Kind == ast.KindTypePredicate {
 		if tpn := retNode.AsTypePredicateNode(); tpn.Type != nil {
 			if pt, okP := c.lowerTypeNode(f, tpn.Type, depth+1); okP {

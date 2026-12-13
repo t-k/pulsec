@@ -83,6 +83,7 @@ type irModuleChecker struct {
 	tpCache        map[tpCacheKey]uint32
 	typeCache      map[*ast.Node]uint32
 	genericCache   map[genericCacheKey]uint32
+	fnTypeParams   map[uint32][]uint32
 	resolving      map[*ast.Node]uint32
 	directAlias    map[*ast.Node]int
 	guardedDepth   int

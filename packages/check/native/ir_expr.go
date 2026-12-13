@@ -422,6 +422,9 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		} else if isOptChain {
 			obj = f.c.stripNullish(obj, irMaskUndefined)
 		}
+		if isOptChain && obj == f.c.tNever {
+			return f.c.tUndefined, true
+		}
 		el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
 		if !ok && int(idx) < len(f.c.arena.kinds) && f.c.arena.kinds[idx] == tkTypeParam {
 			if con := f.c.arena.dataB[idx]; con != invalidIRID && con != f.c.tUnknown {
@@ -2835,8 +2838,22 @@ fallbackCall:
 							syncCB = true
 						}
 						if mName == "map" && (cbRetHint == invalidIRID || cbRetHint == f.c.tAny || cbRetHint == f.c.tUnknown) &&
-							retHint != invalidIRID && int(retHint) < len(f.c.arena.kinds) && f.c.arena.kinds[retHint] == tkArray {
-							cbRetHint = f.c.arena.dataA[retHint]
+							retHint != invalidIRID && int(retHint) < len(f.c.arena.kinds) {
+							if f.c.arena.kinds[retHint] == tkArray {
+								cbRetHint = f.c.arena.dataA[retHint]
+							} else if f.c.arena.kinds[retHint] == tkUnion {
+								ust, ucnt := f.c.arena.dataA[retHint], f.c.arena.dataB[retHint]
+								var elHints []uint32
+								for ui := uint32(0); ui < ucnt; ui++ {
+									um := f.c.arena.elems[ust+ui]
+									if int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkArray {
+										elHints = append(elHints, f.c.arena.dataA[um])
+									}
+								}
+								if len(elHints) > 0 {
+									cbRetHint = f.c.addUnion(elHints...)
+								}
+							}
 						}
 					}
 					at, ok = f.lowerFuncExprContextualWithRet(a, expectedParams, cbRetHint, syncCB, depth+1)
@@ -2964,6 +2981,17 @@ fallbackCall:
 				}
 			}
 		}
+		if a.Kind == ast.KindCallExpression && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+			if uint32(i) < cnt {
+				at, ok = f.lowerExprWithHint(a, f.c.arena.elems[st+uint32(i)], depth+1)
+				if !ok {
+					return 0, false
+				}
+				argTIDs = append(argTIDs, at)
+				continue
+			}
+		}
 		at, ok = f.lowerExpr(a, depth+1)
 		if !ok {
 			return 0, false
@@ -3036,6 +3064,13 @@ fallbackCall:
 					if !f.c.arena.isSubtype(at, pt, 32) {
 						irTrace(f.c.file, "checkCall arg[%d] failed: %d (k=%d) not <: %d (k=%d)",
 							ai, at, f.c.arena.kinds[at], pt, f.c.arena.kinds[pt])
+						if f.c.arena.kinds[at] == tkUnion {
+							ust, ucnt := f.c.arena.dataA[at], f.c.arena.dataB[at]
+							for ui := uint32(0); ui < ucnt; ui++ {
+								um := f.c.arena.elems[ust+ui]
+								irTrace(f.c.file, "  arg[%d] union[%d]: %d(k=%d f=%d m=%x a=%d b=%d)", ai, ui, um, f.c.arena.kinds[um], f.c.arena.flags[um], f.c.arena.masks[um], f.c.arena.dataA[um], f.c.arena.dataB[um])
+							}
+						}
 					}
 				}
 			}
@@ -3081,6 +3116,9 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParams(calleeT uint32, argTIDs []uint
 }
 
 func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTIDs []uint32, explicitTypeArgs []uint32) (uint32, bool) {
+	for d := 0; d < 6 && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkNominal && f.c.arena.dataB[calleeT] != invalidIRID; d++ {
+		calleeT = f.c.arena.dataB[calleeT]
+	}
 	if int(calleeT) >= len(f.c.arena.kinds) {
 		return 0, false
 	}
@@ -3108,6 +3146,9 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 	// Collect free type params in order if explicit type arguments are provided.
 	if len(explicitTypeArgs) > 0 {
 		var freeTPs []uint32
+		if declaredTPs := f.c.fnTypeParams[calleeT]; len(declaredTPs) > 0 {
+			freeTPs = declaredTPs
+		} else {
 		seenTP := map[uint32]bool{}
 		var collectTPs func(t uint32, d int)
 		collectTPs = func(t uint32, d int) {
@@ -3126,7 +3167,7 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 				if ta := uint32(f.c.arena.masks[t]); ta != invalidIRID {
 					collectTPs(ta, d+1)
 				}
-				if f.c.arena.dataB[t] != invalidIRID {
+				if f.c.arena.flags[t]&flagAlias != 0 && f.c.arena.dataB[t] != invalidIRID {
 					collectTPs(f.c.arena.dataB[t], d+1)
 				}
 			case tkUnion, tkIntersection, tkTuple:
@@ -3149,8 +3190,10 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 		for i := uint32(0); i <= cnt; i++ {
 			collectTPs(f.c.arena.elems[st+i], 0)
 		}
+		}
 		if len(explicitTypeArgs) > len(freeTPs) || (len(freeTPs) > 0 && len(explicitTypeArgs) < len(freeTPs)) {
 			// When explicit type arguments don't match this overload's type param count, try other overloads.
+			irTrace(f.c.file, "explicitCall skip: len(exp)=%d len(free)=%d callee=%d", len(explicitTypeArgs), len(freeTPs), calleeT)
 			return 0, false
 		}
 		for i, ta := range explicitTypeArgs {
@@ -3158,6 +3201,7 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 				tp := freeTPs[i]
 				con := f.c.arena.dataB[tp]
 				if con != invalidIRID && con != f.c.tUnknown && con != f.c.tAny && !f.c.arena.isSubtype(ta, con, 32) {
+					irTrace(f.c.file, "explicitCall con fail: ta=%d(k=%d) not <: con=%d(k=%d)", ta, f.c.arena.kinds[ta], con, f.c.arena.kinds[con])
 					return 0, false
 				}
 				inferred[tp] = ta
