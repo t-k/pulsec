@@ -1571,8 +1571,23 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam &&
 				strings.HasPrefix(c.keyNames[c.arena.dataA[idxT]], "mp:") {
+				objCon := c.arena.dataB[objT]
+				if c.hasKeyOf(idxCon, objT) && objCon != invalidIRID && int(objCon) < len(c.arena.kinds) {
+					if c.arena.kinds[objCon] == tkArray {
+						return c.arena.dataA[objCon], true
+					}
+					if c.arena.kinds[objCon] == tkTuple {
+						tst, tcnt := c.arena.dataA[objCon], c.arena.dataB[objCon]
+						if tcnt > 0 {
+							els := make([]uint32, tcnt)
+							for ti := uint32(0); ti < tcnt; ti++ {
+								els[ti] = c.arena.elems[tst+ti]
+							}
+							return c.addUnion(els...), true
+						}
+					}
+				}
 				if !c.hasKeyOf(idxCon, objT) {
-					objCon := c.arena.dataB[objT]
 					if objCon == invalidIRID || int(objCon) >= len(c.arena.kinds) ||
 						(c.arena.kinds[objCon] != tkRecord && c.arena.kinds[objCon] != tkArray && c.arena.kinds[objCon] != tkTuple && c.arena.kinds[objCon] != tkAny && objCon != c.tObject) {
 						return 0, false
@@ -2903,6 +2918,15 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			vt, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			if ok {
 				return c.makeSetType(vt), true
+			}
+		}
+	case "ThisType":
+		if len(typeArgs) == 1 {
+			tt, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if ok {
+				nom := c.internNominal("ThisType", c.addRecordKeys(nil, nil, nil), tt)
+				c.arena.flags[nom] |= flagAlias
+				return nom, true
 			}
 		}
 	case "NodeListOf":
@@ -4259,8 +4283,13 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				return cached, true
 			}
 		}
-		// Reserve a nominal placeholder before recursing so self-referential interfaces (fluent builders) terminate.
-		placeholder := c.internNominal(name, invalidIRID, invalidIRID)
+		// Reserve a fresh nominal placeholder per instantiation before recursing so self-referential interfaces terminate cleanly.
+		nomID, okN := c.nominals[name]
+		if !okN {
+			nomID = uint32(len(c.nominals) + 1)
+			c.nominals[name] = nomID
+		}
+		placeholder := c.arena.addNode(tkNominal, 0, uint64(invalidIRID), nomID, invalidIRID)
 		c.resolving[decl] = placeholder
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
@@ -4291,20 +4320,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		// Patch placeholder's base to recTID so recursive references resolve structurally too.
 		if placeholder != c.tNever {
 			c.arena.dataB[placeholder] = recTID
-			if len(tps) == 0 && declFile != nil && !declFile.IsDeclarationFile &&
+			if declFile != nil && !declFile.IsDeclarationFile &&
 				int(recTID) < len(c.arena.kinds) && c.arena.kinds[recTID] == tkRecord {
-				hasMethod := false
-				st, cnt := c.arena.dataA[recTID], c.arena.dataB[recTID]
-				for pi := uint32(0); pi < cnt; pi++ {
-					pt := c.arena.propTypes[st+pi]
-					if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkFunction {
-						hasMethod = true
-						break
-					}
-				}
-				if !hasMethod {
-					c.arena.flags[placeholder] |= flagAlias
-				}
+				c.arena.flags[placeholder] |= flagAlias
 			}
 		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
@@ -4761,6 +4779,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	if !addProps(f, decl.Members()) {
 		return 0, false
 	}
+	type deferredIfaceSub struct {
+		derived uint32
+		base    uint32
+	}
+	var deferredSubs []deferredIfaceSub
+	phSelf, hasPHSelf := c.resolving[decl]
 	for _, base := range ast.GetExtendsHeritageClauseElements(decl) {
 		var bDecl *ast.Node
 		bFile := f
@@ -4867,7 +4891,11 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					kid := c.arena.propKeys[st+i]
 					if idx, exists := seen[kid]; exists {
 						if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
-							return false
+							if hasPHSelf && c.arena.dataB[phSelf] == invalidIRID {
+								deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
+							} else {
+								return false
+							}
 						}
 						if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
 							return false
@@ -4957,7 +4985,11 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			kid := c.arena.propKeys[st+i]
 			if idx, exists := seen[kid]; exists {
 				if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 32) {
-					return 0, false
+					if hasPHSelf && c.arena.dataB[phSelf] == invalidIRID {
+						deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
+					} else {
+						return 0, false
+					}
 				}
 				if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
 					return 0, false
@@ -5002,7 +5034,18 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			return c.addIntersection(callT, c.addRecordKeys(restKeys, restTIDs, restFlags)), true
 		}
 	}
-	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+	recTID := c.addRecordKeys(pKeys, pTIDs, pFlags)
+	if len(deferredSubs) > 0 {
+		prevB := c.arena.dataB[phSelf]
+		c.arena.dataB[phSelf] = recTID
+		for _, ds := range deferredSubs {
+			if !c.arena.isSubtype(ds.derived, ds.base, 32) {
+				c.arena.dataB[phSelf] = prevB
+				return 0, false
+			}
+		}
+	}
+	return recTID, true
 }
 
 func (c *irModuleChecker) extractContextualFnHint(hintTID uint32, numParams int) ([]uint32, uint32, bool) {

@@ -431,7 +431,9 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				return pt, true
 			}
 		}
-		irTrace(f.c.file, "prop %q not found on recv=%d (k=%d)", pa.Name().Text(), recv, f.c.arena.kinds[recv])
+		if irTraceEnabled && int(recv) < len(f.c.arena.kinds) {
+			irTrace(f.c.file, "prop %q not found on recv=%d (k=%d)", pa.Name().Text(), recv, f.c.arena.kinds[recv])
+		}
 		return 0, false
 	case ast.KindElementAccessExpression:
 		if key := propAccessKey(e); key != "" {
@@ -1630,7 +1632,35 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			}
 			var vt uint32
 			var okM bool
+			prevThis := f.thisTID
 			if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) {
+				if ttID := f.c.nominals["ThisType"]; ttID != 0 {
+					var findThisType func(tid uint32, d int) uint32
+					findThisType = func(tid uint32, d int) uint32 {
+						if d > 4 || int(tid) >= len(f.c.arena.kinds) {
+							return invalidIRID
+						}
+						if f.c.arena.kinds[tid] == tkNominal && f.c.arena.dataA[tid] == ttID && f.c.arena.masks[tid] != uint64(invalidIRID) {
+							return uint32(f.c.arena.masks[tid])
+						}
+						if f.c.arena.kinds[tid] == tkIntersection {
+							ist, icnt := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
+							for ii := uint32(0); ii < icnt; ii++ {
+								if r := findThisType(f.c.arena.elems[ist+ii], d+1); r != invalidIRID {
+									return r
+								}
+							}
+						}
+						return invalidIRID
+					}
+					if ctxThis := findThisType(hintTID, 0); ctxThis != invalidIRID {
+						f.thisTID = ctxThis
+					} else if hintTID != invalidIRID {
+						f.thisTID = hintTID
+					}
+				} else if hintTID != invalidIRID {
+					f.thisTID = hintTID
+				}
 				if pt, _, okH := f.c.arena.lookupProp(hintTID, kid, 32); okH {
 					eff := f.c.stripNullish(pt, irMaskNullish)
 					if int(eff) < len(f.c.arena.kinds) && f.c.arena.kinds[eff] == tkFunction {
@@ -1646,6 +1676,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			if !okM {
 				vt, okM = f.lowerFuncExpr(prop, depth+1)
 			}
+			f.thisTID = prevThis
 			if !okM {
 				return 0, false
 			}
@@ -4656,7 +4687,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		}
 	}
 	subThis := uint32(0)
-	if fn.Kind == ast.KindArrowFunction {
+	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration {
 		subThis = f.thisTID
 	}
 	if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil && ast.IsIdentifier(fn.Name()) {

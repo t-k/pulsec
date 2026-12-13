@@ -467,6 +467,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			placeholder := c.internNominal(stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.arena.flags[placeholder] |= flagAlias
 			c.resolving[stmt] = placeholder
 			tid, ok := c.lowerInterface(f, stmt, 0)
 			delete(c.resolving, stmt)
@@ -487,7 +488,24 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			if stmt.Name() == nil {
 				return false
 			}
-			ft, ok := c.lowerSignatureType(f, stmt, stmt.Type(), 0)
+			var ft uint32
+			var ok bool
+			if cached, okC := c.valCache[stmt]; okC {
+				ft, ok = cached, true
+			} else {
+				if c.fnValResolving == nil {
+					c.fnValResolving = map[*ast.Node]uint32{}
+				}
+				fnPh := c.internNominal("fn:"+f.FileName()+":"+stmt.Name().Text(), invalidIRID, invalidIRID)
+				c.arena.flags[fnPh] |= flagAlias
+				c.fnValResolving[stmt] = fnPh
+				ft, ok = c.lowerSignatureType(f, stmt, stmt.Type(), 0)
+				delete(c.fnValResolving, stmt)
+				if ok {
+					c.arena.dataB[fnPh] = ft
+					c.valCache[stmt] = ft
+				}
+			}
 			if !ok {
 				irTrace(f, "fn sig %s failed", stmt.Name().Text())
 				return false
@@ -1377,8 +1395,9 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			if sym := f.Symbol.Exports[decl.Name().Text()]; sym != nil && len(sym.Declarations) > 1 {
 				var sigs []uint32
 				for _, d := range sym.Declarations {
-					if ast.IsFunctionDeclaration(d) && d.Body() == nil && d.Type() != nil && len(d.TypeParameters()) == 0 {
+					if ast.IsFunctionDeclaration(d) && d.Body() == nil && d.Type() != nil {
 						if ft, ok := c.lowerSignatureType(f, d, d.Type(), 0); ok {
+							c.valCache[d] = ft
 							sigs = append(sigs, ft)
 						}
 					}
