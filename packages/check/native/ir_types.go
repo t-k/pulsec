@@ -343,7 +343,13 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 					}
 				}
 			}
-			if k == tkFunction {
+			isCallable := k == tkFunction
+			if !isCallable && k == tkRecord {
+				if _, _, okCall := c.arena.lookupProp(tid, c.internKey("__call"), 8); okCall {
+					isCallable = true
+				}
+			}
+			if isCallable {
 				switch name {
 				case "name":
 					return c.tString, true
@@ -353,6 +359,32 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 					return c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), true
 				case "apply":
 					return c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.tAny, false), true
+				}
+			}
+			if k == tkIntersection {
+				ist, icnt := c.arena.dataA[tid], c.arena.dataB[tid]
+				for ii := uint32(0); ii < icnt; ii++ {
+					if pt, okP := c.lookupProp(c.arena.elems[ist+ii], name); okP {
+						return pt, true
+					}
+				}
+			}
+			if k == tkUnion {
+				ust, ucnt := c.arena.dataA[tid], c.arena.dataB[tid]
+				if ucnt > 0 {
+					parts := make([]uint32, 0, ucnt)
+					allOK := true
+					for ui := uint32(0); ui < ucnt; ui++ {
+						if pt, okP := c.lookupProp(c.arena.elems[ust+ui], name); okP {
+							parts = append(parts, pt)
+						} else {
+							allOK = false
+							break
+						}
+					}
+					if allOK {
+						return c.addUnion(parts...), true
+					}
 				}
 			}
 			if name == "toString" || name == "valueOf" || name == "constructor" {
@@ -948,7 +980,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			unwrappedCheck = unwrappedCheck.AsParenthesizedTypeNode().Type
 		}
 		isGenericFnCond := len(c.typeParamEnv) > 0 && unwrappedCheck != nil && unwrappedCheck.Kind == ast.KindFunctionType && len(unwrappedCheck.TypeParameters()) > 0
-		if c.containsTypeParam(checkT) || c.containsTypeParam(extT) || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
+		if checkT == c.tAny || c.containsTypeParam(checkT) || c.containsTypeParam(extT) || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
 			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
 				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
 				if oldTP, isTP := newEnv[tpName]; isTP {
@@ -2415,7 +2447,11 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			make([]uint8, 68),
 		)
-		return c.internNominal(name, elRec, invalidIRID), true
+		nom := c.internNominal(name, elRec, invalidIRID)
+		if name == "Element" || name == "Node" {
+			c.arena.flags[nom] |= flagAlias
+		}
+		return nom, true
 	case "Event", "CustomEvent", "SubmitEvent", "MouseEvent", "KeyboardEvent", "InputEvent", "FocusEvent":
 		var argTID uint32 = invalidIRID
 		detailT := c.tAny

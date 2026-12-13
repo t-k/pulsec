@@ -187,7 +187,8 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		}
 		// TypeScript requires `as` target to overlap with source (unless unknown/any, unconstrained type param, or both object types).
 		if dstT != f.c.tUnknown && dstT != f.c.tAny && srcT != f.c.tUnknown && srcT != f.c.tAny {
-			dstIsFreeTP := int(dstT) < len(f.c.arena.kinds) && f.c.arena.kinds[dstT] == tkTypeParam && f.c.arena.dataB[dstT] == invalidIRID
+			dstIsFreeTP := (int(dstT) < len(f.c.arena.kinds) && f.c.arena.kinds[dstT] == tkTypeParam && f.c.arena.dataB[dstT] == invalidIRID) ||
+				(srcT == f.c.tVoid && f.c.containsTypeParam(dstT))
 			if !dstIsFreeTP && !f.c.arena.checkBinaryOp(bopEq, srcT, dstT, 32) {
 				effDst := dstT
 				if int(effDst) < len(f.c.arena.kinds) && f.c.arena.kinds[effDst] == tkTypeParam && f.c.arena.dataB[effDst] != invalidIRID {
@@ -515,8 +516,10 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			if !ok {
 				return 0, false
 			}
-			// Widen literal elements in mutable array literals (`['a', 'b']` -> `string[]`), matching TypeScript.
-			if int(et) < len(f.c.arena.kinds) && f.c.arena.kinds[et] == tkLiteral {
+			// Widen fresh literal elements in mutable array literals (`['a', 'b']` -> `string[]`),
+			// but preserve non-fresh literal types from identifiers/const-assertions (e.g. `[...METHODS, METHOD_NAME_ALL_LOWERCASE]`).
+			if (ast.IsStringLiteral(el) || ast.IsNumericLiteral(el) || el.Kind == ast.KindTrueKeyword || el.Kind == ast.KindFalseKeyword) &&
+				int(et) < len(f.c.arena.kinds) && f.c.arena.kinds[et] == tkLiteral {
 				switch f.c.arena.masks[et] {
 				case irMaskString:
 					et = f.c.tString
@@ -549,6 +552,15 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return f.c.tAny, true
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		return f.lowerFuncExpr(e, depth+1)
+	case ast.KindClassExpression:
+		name := "__cls_" + strconv.Itoa(e.Pos())
+		if e.Name() != nil && ast.IsIdentifier(e.Name()) {
+			name = e.Name().Text()
+		}
+		if !f.c.registerClassDeclNamed(e, name, false) || !f.c.checkClassDeclNamed(e, name) {
+			return 0, false
+		}
+		return f.c.classInfos[name].ctorTID, true
 	}
 	return 0, false
 }
@@ -644,6 +656,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok {
+				if privRecv := f.resolvePrivateRecv(recv); privRecv != recv {
+					pt, pf, ok = f.c.arena.lookupProp(privRecv, f.c.internKey(pa.Name().Text()), 32)
+				}
+			}
 			if !ok && pa.Name().Text() == "toString" && int(recv) < len(f.c.arena.kinds) {
 				rk := f.c.arena.kinds[recv]
 				if rk == tkRecord || rk == tkNominal || rk == tkIntersection || rk == tkArray || rk == tkTuple {
@@ -923,6 +940,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					return 0, false
 				}
 				f.prog.emit(opCheckSubtype, rhs, modTID, 0)
+				if op == ast.KindBarBarEqualsToken || op == ast.KindQuestionQuestionEqualsToken {
+					narrowed := f.c.addUnion(f.c.stripNullish(modTID, irMaskNullish), rhs)
+					f.setPropNarrow(be.Left.Text(), narrowed)
+					return narrowed, true
+				}
 				return modTID, true
 			}
 			return 0, false
@@ -974,6 +996,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok {
+				if privRecv := f.resolvePrivateRecv(recv); privRecv != recv {
+					pt, pf, ok = f.c.arena.lookupProp(privRecv, f.c.internKey(pa.Name().Text()), 32)
+				}
+			}
 			if !ok && pa.Name().Text() == "toString" && int(recv) < len(f.c.arena.kinds) {
 				rk := f.c.arena.kinds[recv]
 				if rk == tkRecord || rk == tkNominal || rk == tkIntersection || rk == tkArray || rk == tkTuple {
@@ -1045,6 +1072,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					return 0, false
 				}
 				f.prog.emit(opCheckSubtype, rhs, modTID, 0)
+				if op == ast.KindBarBarEqualsToken || op == ast.KindQuestionQuestionEqualsToken {
+					narrowed := f.c.addUnion(f.c.stripNullish(modTID, irMaskNullish), rhs)
+					f.setPropNarrow(be.Left.Text(), narrowed)
+					return narrowed, true
+				}
 				return modTID, true
 			}
 			return 0, false
@@ -1107,6 +1139,18 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		lhs := f.c.stripNullish(lt, irMaskNullish)
 		if lhs == f.c.tAny || rt == f.c.tAny {
 			return f.c.tAny, true
+		}
+		if lhs == lt {
+			u := lt
+			for d := 0; d < 6 && int(u) < len(f.c.arena.kinds) && f.c.arena.kinds[u] == tkNominal && f.c.arena.flags[u]&flagAlias != 0 && f.c.arena.dataB[u] != invalidIRID; d++ {
+				u = f.c.arena.dataB[u]
+			}
+			if int(u) < len(f.c.arena.kinds) {
+				switch f.c.arena.kinds[u] {
+				case tkFunction, tkRecord, tkArray, tkTuple, tkIntersection:
+					return lt, true
+				}
+			}
 		}
 		if f.c.arena.isSubtype(rt, lhs, 16) {
 			return lhs, true
@@ -1841,6 +1885,32 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			return info.nomTID, true
 		}
 		return retT, true
+	}
+	if name == "Proxy" && ne.Arguments != nil && len(ne.Arguments.Nodes) == 2 {
+		targetT, ok0 := f.lowerExpr(ne.Arguments.Nodes[0], depth+1)
+		if !ok0 {
+			return 0, false
+		}
+		strSym := f.c.addUnion(f.c.tString, f.c.tSymbol)
+		anyArr := f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)
+		handlerHint := f.c.addRecord(
+			[]string{"get", "set", "apply", "has", "construct", "deleteProperty", "ownKeys"},
+			[]uint32{
+				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tAny, false),
+				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny, f.c.tAny}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT, f.c.tAny, anyArr}, 0, f.c.tAny, false),
+				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT, anyArr, f.c.tAny}, 0, f.c.tObject, false),
+				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tBoolean, false),
+				f.c.addFuncType([]uint32{targetT}, 0, f.c.arena.addNode(tkArray, 0, 0, strSym, 0), false),
+			},
+			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+		)
+		handlerT, ok1 := f.lowerExprWithHint(ne.Arguments.Nodes[1], handlerHint, depth+1)
+		if !ok1 || !f.c.arena.isSubtype(handlerT, handlerHint, 32) {
+			return 0, false
+		}
+		return targetT, true
 	}
 	if len(typeArgs) > 0 && name != "Uint8Array" && name != "Promise" && name != "ReadableStream" && name != "TransformStream" &&
 		f.vars[name] == nil && (f.c.imported[name] == nil || !ast.IsClassDeclaration(f.c.imported[name])) {
@@ -3093,6 +3163,49 @@ fallbackCall:
 				if uint32(i) < cnt {
 					expectedArg = f.c.arena.elems[st+uint32(i)]
 				}
+			} else if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkUnion {
+				ust, ucnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+				var candTuples []uint32
+				allTuple := ucnt > 0
+				tupLen := uint32(0)
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := f.c.arena.elems[ust+ui]
+					if int(um) >= len(f.c.arena.kinds) || f.c.arena.kinds[um] != tkFunction {
+						allTuple = false
+						break
+					}
+					fst, fcnt := f.c.arena.dataA[um], f.c.arena.dataB[um]
+					var pArg uint32 = invalidIRID
+					if uint32(i) < fcnt {
+						pArg = f.c.arena.elems[fst+uint32(i)]
+					} else if f.c.arena.flags[um]&flagRest != 0 && fcnt > 0 {
+						pArg = f.c.arena.elems[fst+fcnt-1]
+					}
+					if pArg == invalidIRID || int(pArg) >= len(f.c.arena.kinds) || f.c.arena.kinds[pArg] != tkTuple {
+						allTuple = false
+						break
+					}
+					if ui == 0 {
+						tupLen = f.c.arena.dataB[pArg]
+					} else if f.c.arena.dataB[pArg] != tupLen {
+						allTuple = false
+						break
+					}
+					candTuples = append(candTuples, pArg)
+				}
+				if allTuple && tupLen > 0 {
+					merged := make([]uint32, tupLen)
+					for ti := uint32(0); ti < tupLen; ti++ {
+						parts := make([]uint32, len(candTuples))
+						for ci, ct := range candTuples {
+							parts[ci] = f.c.arena.elems[f.c.arena.dataA[ct]+ti]
+						}
+						merged[ti] = f.c.addIntersection(parts...)
+					}
+					tst := uint32(len(f.c.arena.elems))
+					f.c.arena.elems = append(f.c.arena.elems, merged...)
+					expectedArg = f.c.arena.addNode(tkTuple, 0, 0, tst, tupLen)
+				}
 			} else if len(explicitTypeArgs) == 1 && i == 0 && int(explicitTypeArgs[0]) < len(f.c.arena.kinds) && f.c.arena.kinds[explicitTypeArgs[0]] == tkTuple {
 				expectedArg = explicitTypeArgs[0]
 			}
@@ -4021,7 +4134,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if !ok {
 			return 0, false
 		}
-		if !inferRet && !stopped && expectedRet != f.c.tVoid {
+		if !inferRet && !stopped && !isGen && expectedRet != f.c.tVoid {
 			if f.c.program.Options().NoImplicitReturns.IsTrue() || !f.c.arena.isSubtype(f.c.tUndefined, expectedRet, 32) {
 				return 0, false
 			}

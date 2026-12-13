@@ -423,6 +423,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				c.arena.dataB[placeholder] = tid
 				if len(stmt.TypeParameters()) == 0 {
 					c.arena.flags[placeholder] |= flagAlias
+					c.typeCache[stmt] = tid
 				}
 			}
 		case ast.KindEnumDeclaration:
@@ -1276,32 +1277,80 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 							}
 						}
 					case ast.KindBlock:
-						hasRetVal := false
+						var retExprs []*ast.Node
 						var scanRet func(n *ast.Node)
 						scanRet = func(n *ast.Node) {
-							if n == nil || hasRetVal {
+							if n == nil {
 								return
 							}
 							if n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindArrowFunction || n.Kind == ast.KindMethodDeclaration {
 								return
 							}
 							if n.Kind == ast.KindReturnStatement && n.Expression() != nil {
-								hasRetVal = true
+								retExprs = append(retExprs, n.Expression())
 								return
 							}
 							n.ForEachChild(func(ch *ast.Node) bool {
 								scanRet(ch)
-								return hasRetVal
+								return false
 							})
 						}
 						for _, st := range body.Statements() {
 							scanRet(st)
 						}
-						if !hasRetVal {
+						if len(retExprs) == 0 {
 							if hasModifier(init, ast.KindAsyncKeyword) {
 								inferredRet = c.internNominal("Promise", invalidIRID, c.tVoid)
 							} else {
 								inferredRet = c.tVoid
+							}
+						} else {
+							paramTypes := map[string]uint32{}
+							for _, p := range init.Parameters() {
+								if p.Name() != nil && ast.IsIdentifier(p.Name()) && p.Type() != nil {
+									if pt, okP := c.lowerTypeNode(f, p.Type(), 0); okP {
+										paramTypes[p.Name().Text()] = pt
+									}
+								}
+							}
+							var isStrExpr func(e *ast.Node) bool
+							isStrExpr = func(e *ast.Node) bool {
+								e = ast.SkipParentheses(e)
+								if e == nil {
+									return false
+								}
+								switch e.Kind {
+								case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
+									return true
+								case ast.KindIdentifier:
+									return paramTypes[e.Text()] == c.tString
+								case ast.KindConditionalExpression:
+									ce := e.AsConditionalExpression()
+									return isStrExpr(ce.WhenTrue) && isStrExpr(ce.WhenFalse)
+								case ast.KindCallExpression:
+									ce := e.AsCallExpression()
+									if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
+										switch ce.Expression.Name().Text() {
+										case "replace", "replaceAll", "slice", "substring", "trim", "toLowerCase", "toUpperCase", "join", "toString":
+											return true
+										}
+									}
+								}
+								return false
+							}
+							allStr := true
+							for _, re := range retExprs {
+								if !isStrExpr(re) {
+									allStr = false
+									break
+								}
+							}
+							if allStr {
+								if hasModifier(init, ast.KindAsyncKeyword) {
+									inferredRet = c.internNominal("Promise", invalidIRID, c.tString)
+								} else {
+									inferredRet = c.tString
+								}
 							}
 						}
 					}

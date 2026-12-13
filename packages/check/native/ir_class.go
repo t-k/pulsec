@@ -24,7 +24,13 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	if cls == nil || cls.Name() == nil {
 		return false
 	}
-	name := cls.Name().Text()
+	return c.registerClassDeclNamed(cls, cls.Name().Text(), true)
+}
+
+func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exposeModuleVal bool) bool {
+	if cls == nil || name == "" {
+		return false
+	}
 	if c.classInfos[name] != nil {
 		return true
 	}
@@ -37,6 +43,9 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 	var baseCtor uint32 = invalidIRID
 	hasBase := false
 	baseClassName := ""
+	var baseClassDecl *ast.Node
+	var baseClassFile *ast.SourceFile
+	var baseExtTypeArgs []*ast.Node
 	for _, ext := range ast.GetExtendsHeritageClauseElements(cls) {
 		nameNode := ast.GetHeritageClauseElementName(ext)
 		if nameNode == nil || !ast.IsIdentifier(nameNode) {
@@ -53,6 +62,9 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 			baseCtor = bi.ctorTID
 		} else if decl := c.imported[bName]; decl != nil && ast.IsClassDeclaration(decl) {
 			c.importUsed[bName] = true
+			baseClassDecl = decl
+			baseClassFile = c.importFile[bName]
+			baseExtTypeArgs = ext.TypeArguments()
 			if resolved, okR := c.resolveDeclaredTypeIn(c.file, c.importFile[bName], bName, ext.TypeArguments(), 0); okR {
 				baseNom = resolved
 			} else {
@@ -103,24 +115,96 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		*flags = append(*flags, fl)
 	}
 
-	// Inherit base public members if base has a record base.
+	// Inherit base public members if base has a record base (or intersection of record + implemented interfaces).
 	baseMembers := map[uint32]uint32{}
-	if baseNom != invalidIRID && int(baseNom) < len(c.arena.kinds) {
-		bRec := baseNom
-		if c.arena.kinds[bRec] == tkNominal && c.arena.dataB[bRec] != invalidIRID {
-			bRec = c.arena.dataB[bRec]
+	var inheritBaseRec func(t uint32, d int)
+	inheritBaseRec = func(t uint32, d int) {
+		if d > 8 || t == invalidIRID || int(t) >= len(c.arena.kinds) {
+			return
 		}
-		if int(bRec) < len(c.arena.kinds) && c.arena.kinds[bRec] == tkRecord {
-			st, cnt := c.arena.dataA[bRec], c.arena.dataB[bRec]
+		switch c.arena.kinds[t] {
+		case tkNominal:
+			if c.arena.dataB[t] != invalidIRID {
+				inheritBaseRec(c.arena.dataB[t], d+1)
+			}
+		case tkIntersection:
+			ist, icnt := c.arena.dataA[t], c.arena.dataB[t]
+			for ii := uint32(0); ii < icnt; ii++ {
+				inheritBaseRec(c.arena.elems[ist+ii], d+1)
+			}
+		case tkRecord:
+			st, cnt := c.arena.dataA[t], c.arena.dataB[t]
 			for i := uint32(0); i < cnt; i++ {
 				pk := c.arena.propKeys[st+i]
 				pt := c.arena.propTypes[st+i]
 				pf := c.arena.propFlags[st+i]
+				if _, exists := baseMembers[pk]; exists {
+					continue
+				}
 				baseMembers[pk] = pt
 				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, pk, pt, pf, false)
 				addMember(&privKeys, &privTIDs, &privFlags, privSeen, pk, pt, pf, false)
 			}
 		}
+	}
+	inheritBaseRec(baseNom, 0)
+	// Also inherit `protected` members from an imported base class into `privRec` (accessible via `this` in subclasses).
+	if baseClassDecl != nil && baseClassFile != nil {
+		bPrevEnv := c.typeParamEnv
+		bEnv := make(map[string]uint32, len(bPrevEnv)+len(baseClassDecl.TypeParameters()))
+		for k, v := range bPrevEnv {
+			bEnv[k] = v
+		}
+		for i, tp := range baseClassDecl.TypeParameters() {
+			var bound uint32 = c.tAny
+			if i < len(baseExtTypeArgs) {
+				if at, okA := c.lowerTypeNode(c.file, baseExtTypeArgs[i], 0); okA {
+					bound = at
+				}
+			}
+			bEnv[tp.Name().Text()] = bound
+		}
+		c.typeParamEnv = bEnv
+		for _, bm := range baseClassDecl.Members() {
+			if hasModifier(bm, ast.KindStaticKeyword) || hasModifier(bm, ast.KindPrivateKeyword) {
+				continue
+			}
+			if bm.Name() == nil || bm.Name().Kind == ast.KindPrivateIdentifier {
+				continue
+			}
+			isProt := hasModifier(bm, ast.KindProtectedKeyword)
+			kid, okK := c.memberKeyID(baseClassFile, bm.Name())
+			if !okK {
+				continue
+			}
+			if !isProt {
+				if _, exists := pubSeen[kid]; exists {
+					continue
+				}
+			}
+			switch bm.Kind {
+			case ast.KindMethodDeclaration:
+				if ft, okF := c.lowerSignatureType(baseClassFile, bm, bm.Type(), 0); okF {
+					addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, true)
+					if !isProt {
+						addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, true)
+					}
+				}
+			case ast.KindPropertyDeclaration:
+				pd := bm.AsPropertyDeclaration()
+				pt := c.tAny
+				if pd.Type != nil {
+					if lt, okL := c.lowerTypeNode(baseClassFile, pd.Type, 0); okL {
+						pt = lt
+					}
+				}
+				addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, 0, false)
+				if !isProt {
+					addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, 0, false)
+				}
+			}
+		}
+		c.typeParamEnv = bPrevEnv
 	}
 
 	baseStatics := map[string]bool{}
@@ -423,7 +507,9 @@ func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
 		staticMembers: staticMembers,
 		typeParamEnv:  c.typeParamEnv,
 	}
-	c.moduleVals[name] = ctorTID
+	if exposeModuleVal {
+		c.moduleVals[name] = ctorTID
+	}
 	return true
 }
 
@@ -431,7 +517,14 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 	if cls == nil || cls.Name() == nil {
 		return false
 	}
-	info := c.classInfos[cls.Name().Text()]
+	return c.checkClassDeclNamed(cls, cls.Name().Text())
+}
+
+func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
+	if cls == nil || name == "" {
+		return false
+	}
+	info := c.classInfos[name]
 	if info == nil {
 		return false
 	}
@@ -638,6 +731,19 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 					irTrace(c.file, "class %s.%s prog.run failed (nOps=%d nSlots=%d)", info.name, mName, len(prog.opKinds), nextSlot)
 				}
 				return false
+			}
+			if m.Kind == ast.KindMethodDeclaration && inferRet && len(ctx.inferredRet) > 0 && m.Name() != nil {
+				infRet := c.addUnion(ctx.inferredRet...)
+				if isAsync {
+					infRet = c.internNominal("Promise", invalidIRID, infRet)
+				}
+				if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
+					for _, rec := range []uint32{info.instRec, info.privRec} {
+						if mt, _, okM := c.arena.lookupProp(rec, kid, 8); okM && int(mt) < len(c.arena.kinds) && c.arena.kinds[mt] == tkFunction {
+							c.arena.elems[c.arena.dataA[mt]+c.arena.dataB[mt]] = infRet
+						}
+					}
+				}
 			}
 			if m.Kind == ast.KindConstructor && len(uninitProps) > 0 {
 				for _, st := range body.Statements() {

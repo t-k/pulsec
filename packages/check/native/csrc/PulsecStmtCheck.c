@@ -685,39 +685,62 @@ PulsecStmtCheck_is_subtype(
         {
           uint32_t s_ret = elems[(size_t)(da1 + da2)];
           uint32_t d_ret = elems[(size_t)(db1 + db2)];
-          bool
-          ret_ok =
-            PulsecStmtCheck_is_subtype(kinds,
-              flags,
-              masks,
-              data_a,
-              data_b,
-              elems,
-              prop_keys,
-              prop_types,
-              prop_flags,
-              n_types,
-              n_elems,
-              n_props,
-              s_ret,
-              d_ret,
-              next_fuel);
-          if (!ret_ok)
+          bool ret_ok = false;
+          if (PulsecStmtCheck_valid_type_id(d_ret, n_types))
+          {
+            uint8_t dk = kinds[(size_t)d_ret];
+            uint64_t dm = masks[(size_t)d_ret];
+            if (dk == 3U && dm == 3ULL)
+              ret_ok = true;
+          }
+          bool __anf0 = ret_ok;
+          if (!__anf0)
+          {
+            bool
+            rok =
+              PulsecStmtCheck_is_subtype(kinds,
+                flags,
+                masks,
+                data_a,
+                data_b,
+                elems,
+                prop_keys,
+                prop_types,
+                prop_flags,
+                n_types,
+                n_elems,
+                n_props,
+                s_ret,
+                d_ret,
+                next_fuel);
+            ret_ok = rok;
+          }
+          bool __anf01 = ret_ok;
+          if (!__anf01)
             return false;
           else
           {
             uint32_t
-            n_check = ((uint32_t)fb & 4U & 0xFFU) != 0U && db2 > 0U ? da2 : da2 < db2 ? da2 : db2;
+            n_check =
+              ((uint32_t)fb & 4U & 0xFFU) != 0U && db2 > 0U && da2 > db2 ? da2
+                                                                         : ((uint32_t)fa & 4U &
+                                                                           0xFFU)
+                                                                         != 0U
+                                                                         && da2 > 0U
+                                                                         && db2 > da2 ? db2
+                                                                                      : da2 < db2 ? da2
+                                                                                                  : db2;
             uint32_t i = 0U;
             bool all_ok = true;
             while (true)
             {
               uint32_t __anf1 = i;
-              bool __anf0 = all_ok;
-              if (!(__anf1 < n_check && __anf0))
+              bool __anf02 = all_ok;
+              if (!(__anf1 < n_check && __anf02))
                 break;
               uint32_t cur = i;
-              uint32_t sp = elems[(size_t)(da1 + cur)];
+              uint32_t sp_idx = cur < da2 ? cur : da2 - 1U;
+              uint32_t sp = elems[(size_t)(da1 + sp_idx)];
               uint32_t dp_idx = cur < db2 ? cur : db2 - 1U;
               uint32_t dp = elems[(size_t)(db1 + dp_idx)];
               bool

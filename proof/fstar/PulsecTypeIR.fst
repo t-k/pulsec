@@ -500,12 +500,24 @@ fn rec is_subtype
           assert (pure (U32.v da1 + U32.v da2 < U32.v n_elems /\ U32.v db1 + U32.v db2 < U32.v n_elems));
           let s_ret = elems.(Size.uint32_to_sizet (U32.add da1 da2));
           let d_ret = elems.(Size.uint32_to_sizet (U32.add db1 db2));
-          let ret_ok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                  n_types n_elems n_props s_ret d_ret next_fuel;
-          if (not ret_ok) {
+          let mut ret_ok = false;
+          if (valid_type_id d_ret n_types) {
+            let dk = kinds.(Size.uint32_to_sizet d_ret);
+            let dm = masks.(Size.uint32_to_sizet d_ret);
+            if (dk = tk_prim && dm = 3uL) {
+              ret_ok := true;
+            };
+          };
+          if (not !ret_ok) {
+            let rok = is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                 n_types n_elems n_props s_ret d_ret next_fuel;
+            ret_ok := rok;
+          };
+          if (not !ret_ok) {
             false
           } else {
-            let n_check = if U8.logand fb flag_rest <> 0uy && U32.gt db2 0ul then da2
+            let n_check = if U8.logand fb flag_rest <> 0uy && U32.gt db2 0ul && U32.gt da2 db2 then da2
+                          else if U8.logand fa flag_rest <> 0uy && U32.gt da2 0ul && U32.gt db2 da2 then db2
                           else if U32.lt da2 db2 then da2 else db2;
             let mut i = 0ul;
             let mut all_ok = true;
@@ -519,7 +531,8 @@ fn rec is_subtype
             decreases (U32.v n_check - U32.v !i)
             {
               let cur = !i;
-              let sp = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+              let sp_idx = if U32.lt cur da2 then cur else U32.sub da2 1ul;
+              let sp = elems.(Size.uint32_to_sizet (U32.add da1 sp_idx));
               let dp_idx = if U32.lt cur db2 then cur else U32.sub db2 1ul;
               let dp = elems.(Size.uint32_to_sizet (U32.add db1 dp_idx));
               // Contravariant parameter check: dp <: sp

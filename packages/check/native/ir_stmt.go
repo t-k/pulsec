@@ -1296,7 +1296,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			}
 			if d.Type() == nil {
 				declTID = f.c.tAny
-				initTID = f.c.tUndefined
+				initTID = f.c.tAny
 			} else {
 				initTID = declTID
 			}
@@ -2639,6 +2639,10 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		targetTID, _ = f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0)
 	default:
 		if className == "String" || className == "Number" || className == "Boolean" || className == "Object" || className == "Function" || className == "Array" {
+			if v.flowTID == f.c.tUnknown {
+				targetTID = f.c.tObject
+				break
+			}
 			return
 		}
 		if resolved, okR := f.c.resolveDeclaredTypeIn(f.c.file, f.c.file, className, nil, 0); okR {
