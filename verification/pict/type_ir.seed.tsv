@@ -1,0 +1,10 @@
+SrcKind	DstKind	Capacity
+never	prim	exact
+any	never	exact
+prim	unknown	exact
+array	array	exact
+record	record	exact
+function	function	exact
+union	prim	exact
+nominal	nominal	exact
+prim	prim	short

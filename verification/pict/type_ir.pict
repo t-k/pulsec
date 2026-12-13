@@ -1,0 +1,3 @@
+SrcKind: never, any, unknown, prim, array, tuple, union, record, function, nominal
+DstKind: never, any, unknown, prim, array, tuple, union, record, function, nominal
+Capacity: exact, short

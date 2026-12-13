@@ -45,6 +45,21 @@ func TestVerifiedTypeSetsAndFlowBridge(t *testing.T) {
 	if outWiden[0] != 0xff || outWiden[1] != 0x10 || outWiden[2] != 0xcc {
 		t.Fatalf("widenCapturedBatch output = %#x", outWiden)
 	}
+	var arena typeArena
+	tNever := arena.addNode(tkNever, 0, 0, 0, 0)
+	tAny := arena.addNode(tkAny, 0, 0, 0, 0)
+	tUnknown := arena.addNode(tkUnknown, 0, 0, 0, 0)
+	tNum := arena.addNode(tkPrim, 0, 1, 0, 0)
+	tStr := arena.addNode(tkPrim, 0, 2, 0, 0)
+	tNumStr := arena.addNode(tkPrim, 0, 3, 0, 0)
+	tNumArr := arena.addNode(tkArray, 0, 0, tNum, 0)
+	tRoNumStrArr := arena.addNode(tkArray, flagReadonly, 0, tNumStr, 0)
+	if !arena.isSubtype(tNever, tNum, 8) || !arena.isSubtype(tNum, tUnknown, 8) || arena.isSubtype(tAny, tNever, 8) {
+		t.Fatalf("leaf subtype mismatch")
+	}
+	if !arena.isSubtype(tNumArr, tRoNumStrArr, 8) || arena.isSubtype(tRoNumStrArr, tNumArr, 8) || arena.isSubtype(tStr, tNum, 8) {
+		t.Fatalf("structural array subtype mismatch")
+	}
 	if got := verifiedIntersect(0x0f, 0x33); got != 0x03 {
 		t.Fatalf("intersect = %#x, want 0x3", got)
 	}

@@ -4,6 +4,8 @@ package main
 #cgo CFLAGS: -std=c11 -O3 -I${SRCDIR}/csrc
 #include "Custard.h"
 #include "type-flow.h"
+#include "PulsecTypeIR.h"
+#include "type-ir.h"
 */
 import "C"
 import "unsafe"
@@ -168,5 +170,81 @@ func verifiedWidenCapturedBatch(declared, current []uint64, captured []uint8, ou
 		outPtr,
 		C.uint32_t(len(out)),
 		C.uint32_t(count),
+	))
+}
+
+const (
+	tkNever        uint8  = C.PULSEC_TK_NEVER
+	tkAny          uint8  = C.PULSEC_TK_ANY
+	tkUnknown      uint8  = C.PULSEC_TK_UNKNOWN
+	tkPrim         uint8  = C.PULSEC_TK_PRIM
+	tkLiteral      uint8  = C.PULSEC_TK_LITERAL
+	tkArray        uint8  = C.PULSEC_TK_ARRAY
+	tkTuple        uint8  = C.PULSEC_TK_TUPLE
+	tkUnion        uint8  = C.PULSEC_TK_UNION
+	tkIntersection uint8  = C.PULSEC_TK_INTERSECTION
+	tkRecord       uint8  = C.PULSEC_TK_RECORD
+	tkFunction     uint8  = C.PULSEC_TK_FUNCTION
+	tkNominal      uint8  = C.PULSEC_TK_NOMINAL
+	tkTypeParam    uint8  = C.PULSEC_TK_TYPE_PARAM
+
+	flagReadonly uint8  = C.PULSEC_FLAG_READONLY
+	flagOptional uint8  = C.PULSEC_FLAG_OPTIONAL
+	invalidIRID  uint32 = C.PULSEC_INVALID_ID
+)
+
+// typeArena holds flat SoA type nodes for the verified F*/Pulse/PAL subtyping core.
+type typeArena struct {
+	kinds     []uint8
+	flags     []uint8
+	masks     []uint64
+	dataA     []uint32
+	dataB     []uint32
+	elems     []uint32
+	propKeys  []uint32
+	propTypes []uint32
+	propFlags []uint8
+}
+
+func (a *typeArena) addNode(kind, flags uint8, mask uint64, da, db uint32) uint32 {
+	id := uint32(len(a.kinds))
+	a.kinds = append(a.kinds, kind)
+	a.flags = append(a.flags, flags)
+	a.masks = append(a.masks, mask)
+	a.dataA = append(a.dataA, da)
+	a.dataB = append(a.dataB, db)
+	return id
+}
+
+func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
+	if len(a.kinds) == 0 {
+		return false
+	}
+	var ePtr, pkPtr, ptPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	return bool(C.pulsec_check_is_subtype(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		C.uint32_t(len(a.kinds)),
+		C.uint32_t(len(a.elems)),
+		C.uint32_t(len(a.propKeys)),
+		C.uint32_t(src),
+		C.uint32_t(dst),
+		C.uint32_t(fuel),
 	))
 }

@@ -11,9 +11,9 @@ pict_check=${PICT_CHECK_EXE:-pict-check}
 out=native/check/generated
 work=$(mktemp -d "${TMPDIR:-/tmp}/pulsec-type-flow.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/cache" "$work/pal_out" "$work/pal_cache"
+mkdir -p "$work/cache" "$work/pal_flow" "$work/pal_ir" "$work/pal_cache"
 
-for module in PulsecTypeSets PulsecTypeFlow; do
+for module in PulsecTypeSets PulsecTypeFlow PulsecTypeIR; do
   "$fstar" --report_assumes error --include proof/fstar --cache_checked_modules \
     --cache_dir "$work/cache" "proof/fstar/$module.fst"
 done
@@ -37,11 +37,20 @@ done
 "$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
   -skip-compilation -tmpdir "$work" "$work/type-flow.krml"
 
-if grep -q 'init_globals' "$work/Custard.c" "$work/Custard.h"; then
+"$fstar" --report_assumes error --include proof/fstar --cache_dir "$work/cache" \
+  --codegen KrmlC \
+  --custard_entry PulsecTypeIR.is_subtype \
+  --custard_entry PulsecTypeIR.find_prop \
+  -o "$work/type-ir.krml" proof/fstar/PulsecTypeIR.fst
+"$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
+  -bundle "Custard=*[rename=PulsecTypeIR,rename-prefix]" \
+  -skip-compilation -tmpdir "$work" "$work/type-ir.krml"
+
+if grep -q 'init_globals' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h"; then
   echo "Unexpected init_globals in KaRaMeL output" >&2
   exit 1
 fi
-if grep -q 'krml_checked_int_t' "$work/Custard.c" "$work/Custard.h"; then
+if grep -q 'krml_checked_int_t' "$work/Custard.c" "$work/Custard.h" "$work/PulsecTypeIR.c" "$work/PulsecTypeIR.h"; then
   echo "Unexpected krml_checked_int_t in KaRaMeL output" >&2
   exit 1
 fi
@@ -50,19 +59,30 @@ fi
   -c "$work/Custard.c" -o "$work/core.o"
 "${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
   -c native/check/type-flow.c -o "$work/type-flow.o"
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  -c "$work/PulsecTypeIR.c" -o "$work/type-ir-core.o"
+"${CC:-cc}" -std=c11 -Werror -Wall -Wextra -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  -c native/check/type-ir.c -o "$work/type-ir.o"
 
 # C-with-PAL verification of the C boundary contracts.
 "$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
   --only-function pulsec_check_join_batch \
   --only-function pulsec_check_join_env_batch \
   --only-function pulsec_check_widen_captured_batch \
-  native/check/type-flow.c -o "$work/pal_out"
+  native/check/type-flow.c -o "$work/pal_flow"
 for pal_fn in pulsec_check_join_batch pulsec_check_join_env_batch pulsec_check_widen_captured_batch; do
   "$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
-    --include "$pal_root/pulse" --include "$work/pal_out" \
+    --include "$pal_root/pulse" --include "$work/pal_flow" \
     --cache_checked_modules --cache_dir "$work/pal_cache" \
-    "$work/pal_out/FuncImpl_${pal_fn}.fst"
+    "$work/pal_flow/FuncImpl_${pal_fn}.fst"
 done
+"$pal" -q --portable -Inative/check -Inative/compiler -Inative/runtime -DC2PULSE \
+  --only-function pulsec_check_is_subtype \
+  native/check/type-ir.c -o "$work/pal_ir"
+"$fstar" --report_assumes error --z3rlimit 30 --warn_error -241-247-271-288 \
+  --include "$pal_root/pulse" --include "$work/pal_ir" \
+  --cache_checked_modules --cache_dir "$work/pal_cache" \
+  "$work/pal_ir/FuncImpl_pulsec_check_is_subtype.fst"
 
 # CBMC invokes gcc by name. Use the system compiler on macOS.
 cbmc_path=$PATH
@@ -83,9 +103,15 @@ PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I 
   --bounds-check --pointer-check --undefined-shift-check \
   --unwind 4 --unwinding-assertions \
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c
+PATH=$cbmc_path "$cbmc" -I native/runtime -I native/compiler -I native/check -I "$work" \
+  --function proof_check_type_ir \
+  --bounds-check --pointer-check --undefined-shift-check \
+  --unwind 2 --unwinding-assertions \
+  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c
 
-# PICT table validation and ASan+UBSan execution against the generated table.
+# PICT table validation and ASan+UBSan execution against the generated tables.
 "$pict_check" verification/pict/type_batch.pict verification/pict/type_batch.seed.tsv verification/pict/type_batch.tsv
+"$pict_check" verification/pict/type_ir.pict verification/pict/type_ir.seed.tsv verification/pict/type_ir.tsv
 san_cc=${CC:-cc}
 if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/clang ]; then
   san_cc=/usr/bin/clang
@@ -95,6 +121,11 @@ fi
   "$work/Custard.c" native/check/type-flow.c verification/cbmc/test_type_batch_pict.c \
   -o "$work/test_type_batch_pict"
 "$work/test_type_batch_pict" verification/pict/type_batch.tsv
+"$san_cc" -std=c11 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/test_type_ir_pict.c \
+  -o "$work/test_type_ir_pict"
+"$work/test_type_ir_pict" verification/pict/type_ir.tsv
 
 csrc=packages/check/native/csrc
 case "${1:-}" in
@@ -102,7 +133,7 @@ case "${1:-}" in
   '') ;;
   *) echo 'Usage: scripts/verify-check-core.sh [--update]' >&2; exit 2 ;;
 esac
-for file in Custard.c Custard.h; do
+for file in Custard.c Custard.h PulsecTypeIR.c PulsecTypeIR.h; do
   sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$work/$file" >"$work/stable"
   if [ "${1:-}" = '--update' ]; then
     cp "$work/stable" "$out/$file"
@@ -115,6 +146,8 @@ done
 for pair in \
   "native/check/type-flow.c:type-flow.c" \
   "native/check/type-flow.h:type-flow.h" \
+  "native/check/type-ir.c:type-ir.c" \
+  "native/check/type-ir.h:type-ir.h" \
   "native/runtime/tmt_krml_runtime.h:tmt_krml_runtime.h" \
   "native/compiler/pal.h:pal.h"
 do
