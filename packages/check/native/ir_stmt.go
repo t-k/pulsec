@@ -1567,6 +1567,22 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 					}
 					f.setPropNarrow(key, f.c.stripNullish(curT, mask))
 				}
+			} else if be.OperatorToken.Kind == ast.KindExclamationEqualsToken &&
+				(be.Right.Kind == ast.KindNullKeyword || (ast.IsIdentifier(be.Right) && be.Right.Text() == "undefined")) &&
+				ast.IsPropertyAccessExpression(be.Left) && be.Left.AsPropertyAccessExpression().QuestionDotToken != nil {
+				pa := be.Left.AsPropertyAccessExpression()
+				if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+					if v := f.vars[pa.Expression.Text()]; v != nil {
+						strippedObj := f.c.stripNullish(v.flowTID, irMaskNullish)
+						if strippedObj != v.flowTID && strippedObj != f.c.tNever {
+							v.flowTID = strippedObj
+							f.prog.emit(opNarrow, v.slot, strippedObj, 0)
+						}
+						if pt, okP := f.c.lookupProp(v.flowTID, pa.Name().Text()); okP {
+							f.setPropNarrow(pa.Expression.Text()+"."+pa.Name().Text(), f.c.stripNullish(pt, irMaskNullish))
+						}
+					}
+				}
 			}
 		}
 		if be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken {
@@ -2044,6 +2060,22 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 						}
 					}
 					f.setPropNarrow(key, f.c.stripNullish(curT, mask))
+				}
+			} else if be.OperatorToken.Kind == ast.KindEqualsEqualsToken &&
+				(be.Right.Kind == ast.KindNullKeyword || (ast.IsIdentifier(be.Right) && be.Right.Text() == "undefined")) &&
+				ast.IsPropertyAccessExpression(be.Left) && be.Left.AsPropertyAccessExpression().QuestionDotToken != nil {
+				pa := be.Left.AsPropertyAccessExpression()
+				if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+					if v := f.vars[pa.Expression.Text()]; v != nil {
+						strippedObj := f.c.stripNullish(v.flowTID, irMaskNullish)
+						if strippedObj != v.flowTID && strippedObj != f.c.tNever {
+							v.flowTID = strippedObj
+							f.prog.emit(opNarrow, v.slot, strippedObj, 0)
+						}
+						if pt, okP := f.c.lookupProp(v.flowTID, pa.Name().Text()); okP {
+							f.setPropNarrow(pa.Expression.Text()+"."+pa.Name().Text(), f.c.stripNullish(pt, irMaskNullish))
+						}
+					}
 				}
 			}
 		}

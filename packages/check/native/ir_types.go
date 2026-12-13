@@ -903,6 +903,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			return c.addBoolLiteral(false), true
 		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 			return c.addStringLiteral(lit.Text()), true
+		case ast.KindBigIntLiteral:
+			return c.arena.addNode(tkLiteral, 0, irMaskBigInt, c.internKey(lit.Text()), 0), true
 		case ast.KindNumericLiteral:
 			return c.addNumberLiteral(lit.Text()), true
 		case ast.KindPrefixUnaryExpression:
@@ -2173,14 +2175,38 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		return c.internNominal("AsyncGenerator", c.tObject, argTID), true
 	case "IterableIterator", "Generator":
 		var argTID uint32 = invalidIRID
+		tArg := c.tAny
 		if len(typeArgs) > 0 {
 			var ok bool
 			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
 			if !ok {
 				return 0, false
 			}
+			tArg = argTID
 		}
-		return c.internNominal("Generator", c.tObject, argTID), true
+		retArg := c.tAny
+		if len(typeArgs) >= 2 {
+			if r, ok2 := c.lowerTypeNode(f, typeArgs[1], depth+1); ok2 {
+				retArg = r
+			}
+		}
+		resT := c.addUnion(
+			c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
+			c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
+		)
+		genNom := c.internNominal("Generator", invalidIRID, argTID)
+		genRec := c.addRecord(
+			[]string{"next", "return", "throw", "sym:Symbol.iterator"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+				c.addFuncType([]uint32{retArg}, 0, resT, false),
+				c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+				c.addFuncType(nil, 0, genNom, false),
+			},
+			[]uint8{0, flagOptional, flagOptional, 0},
+		)
+		c.arena.dataB[genNom] = genRec
+		return genNom, true
 	case "Date":
 		if len(typeArgs) == 0 {
 			numFn := c.addFuncType(nil, 0, c.tNumber, false)
@@ -2611,6 +2637,16 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
 			), true
 		}
+	case "IteratorObject":
+		tArg := c.tAny
+		if len(typeArgs) >= 1 {
+			var ok1 bool
+			tArg, ok1 = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok1 {
+				return 0, false
+			}
+		}
+		return c.makeIteratorObject(tArg), true
 	case "Iterator":
 		if len(typeArgs) >= 1 {
 			tArg, ok1 := c.lowerTypeNode(f, typeArgs[0], depth+1)
@@ -2629,7 +2665,41 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
 				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
 			)
-			return c.addRecord([]string{"next"}, []uint32{c.addFuncType([]uint32{c.tAny}, 0, resT, true)}, []uint8{0}), true
+			return c.addRecord(
+				[]string{"next", "return", "throw"},
+				[]uint32{
+					c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+					c.addFuncType([]uint32{retArg}, 0, resT, false),
+					c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+				},
+				[]uint8{0, flagOptional, flagOptional},
+			), true
+		}
+	case "AsyncIterator":
+		if len(typeArgs) >= 1 {
+			tArg, ok1 := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok1 {
+				return 0, false
+			}
+			retArg := c.tAny
+			if len(typeArgs) >= 2 {
+				if r, ok2 := c.lowerTypeNode(f, typeArgs[1], depth+1); ok2 {
+					retArg = r
+				}
+			}
+			resT := c.internNominal("Promise", invalidIRID, c.addUnion(
+				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
+				c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
+			))
+			return c.addRecord(
+				[]string{"next", "return", "throw"},
+				[]uint32{
+					c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+					c.addFuncType([]uint32{retArg}, 0, resT, false),
+					c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+				},
+				[]uint8{0, flagOptional, flagOptional},
+			), true
 		}
 	case "RegExpMatchArray", "RegExpExecArray":
 		if len(typeArgs) == 0 {
@@ -3542,6 +3612,38 @@ func (c *irModuleChecker) hasKeyOf(tid, objT uint32) bool {
 		return c.hasKeyOf(c.arena.dataB[tid], objT)
 	}
 	return false
+}
+
+func (c *irModuleChecker) makeIteratorObject(tArg uint32) uint32 {
+	resT := c.addUnion(
+		c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
+		c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), c.tAny}, []uint8{0, 0}),
+	)
+	iterNom := c.internNominal("IteratorObject", invalidIRID, tArg)
+	predFn := c.addFuncType([]uint32{tArg, c.tNumber}, 1, c.tUnknown, false)
+	iterRec := c.addRecord(
+		[]string{"next", "return", "throw", "sym:Symbol.iterator", "toArray", "take", "drop", "forEach", "every", "some", "find", "filter", "map", "flatMap", "reduce"},
+		[]uint32{
+			c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+			c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+			c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+			c.addFuncType(nil, 0, iterNom, false),
+			c.addFuncType(nil, 0, c.arena.addNode(tkArray, 0, 0, tArg, 0), false),
+			c.addFuncType([]uint32{c.tNumber}, 1, iterNom, false),
+			c.addFuncType([]uint32{c.tNumber}, 1, iterNom, false),
+			c.addFuncType([]uint32{c.addFuncType([]uint32{tArg, c.tNumber}, 1, c.tVoid, false)}, 1, c.tVoid, false),
+			c.addFuncType([]uint32{predFn}, 1, c.tBoolean, false),
+			c.addFuncType([]uint32{predFn}, 1, c.tBoolean, false),
+			c.addFuncType([]uint32{predFn}, 1, c.addUnion(tArg, c.tUndefined), false),
+			c.addFuncType([]uint32{predFn}, 1, iterNom, false),
+			c.addFuncType([]uint32{c.addFuncType([]uint32{tArg, c.tNumber}, 1, c.tAny, false)}, 1, c.internNominal("IteratorObject", invalidIRID, c.tAny), false),
+			c.addFuncType([]uint32{c.addFuncType([]uint32{tArg, c.tNumber}, 1, c.tAny, false)}, 1, c.internNominal("IteratorObject", invalidIRID, c.tAny), false),
+			c.addFuncType([]uint32{c.addFuncType([]uint32{c.tAny, tArg, c.tNumber}, 2, c.tAny, false), c.tAny}, 1, c.tAny, false),
+		},
+		[]uint8{0, flagOptional, flagOptional, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+	)
+	c.arena.dataB[iterNom] = iterRec
+	return iterNom
 }
 
 // isExactDollarTemplateIndex reports whether n is `$${string}` or `$${(Lowercase|Uppercase|Capitalize|Uncapitalize)<string>}`.

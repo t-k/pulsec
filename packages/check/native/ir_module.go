@@ -90,6 +90,7 @@ type irModuleChecker struct {
 	directAlias    map[*ast.Node]int
 	guardedDepth   int
 	valCache       map[*ast.Node]uint32
+	fnValResolving map[*ast.Node]uint32
 	typeParamEnv         map[string]uint32
 	typeParamConstraints map[string]uint32
 	namespaces   map[string]*ast.SourceFile
@@ -1357,6 +1358,20 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		return 0, false
 	case ast.KindFunctionDeclaration:
+		if c.fnValResolving == nil {
+			c.fnValResolving = map[*ast.Node]uint32{}
+		}
+		if ph, active := c.fnValResolving[decl]; active {
+			return ph, true
+		}
+		fnKey := "fn:" + f.FileName()
+		if decl.Name() != nil && ast.IsIdentifier(decl.Name()) {
+			fnKey += ":" + decl.Name().Text()
+		}
+		ph := c.internNominal(fnKey, invalidIRID, invalidIRID)
+		c.arena.flags[ph] |= flagAlias
+		c.fnValResolving[decl] = ph
+		defer delete(c.fnValResolving, decl)
 		// Check if overloaded in target file
 		if decl.Name() != nil && f.Symbol != nil {
 			if sym := f.Symbol.Exports[decl.Name().Text()]; sym != nil && len(sym.Declarations) > 1 {
@@ -1370,6 +1385,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				}
 				if len(sigs) > 0 {
 					t := c.addIntersection(sigs...)
+					c.arena.dataB[ph] = t
 					c.valCache[decl] = t
 					return t, true
 				}
@@ -1382,6 +1398,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		if !ok {
 			return 0, false
 		}
+		c.arena.dataB[ph] = ft
 		c.valCache[decl] = ft
 		return ft, true
 	case ast.KindVariableDeclaration:
@@ -2034,7 +2051,8 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			c.addFuncType(nil, 0, c.tString, false),
 			c.addRecord([]string{"call"}, []uint32{c.addFuncType([]uint32{c.tUnknown}, 1, c.tString, false)}, []uint8{0}),
 		)
-		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
+		propKey := c.addUnion(c.tString, c.tNumber, c.tSymbol)
+		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{propKey}, 1, c.tBoolean, false)}, []uint8{0, 0})
 		entryPairStart := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, c.tString, c.tAny)
 		entryPair := c.arena.addNode(tkTuple, 0, 0, entryPairStart, 2)
@@ -2051,14 +2069,20 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull)}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol)}, 2, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tObject, propKey}, 2, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tObject, c.addUnion(c.tString, c.tSymbol), c.tObject}, 3, c.tAny, false),
+				c.addFuncType([]uint32{c.tObject, propKey, c.tObject}, 3, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown, c.tUnknown}, 2, c.tBoolean, false),
 				objProto,
 			},
 			make([]uint8, 16),
+		)
+	case "Iterator":
+		tid = c.addRecord(
+			[]string{"from"},
+			[]uint32{c.addFuncType([]uint32{c.tAny}, 1, c.makeIteratorObject(c.tAny), false)},
+			[]uint8{0},
 		)
 	case "Reflect":
 		tid = c.addRecord(
@@ -2408,6 +2432,13 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 			pFlags |= uint32(vfRequireUsed)
 		}
 		prog.emit(opDecl, slot, pt, (pt<<8)|pFlags)
+	}
+	if vars["arguments"] == nil {
+		argSlot := nextSlot
+		nextSlot++
+		argT := c.addRecordKeys([]uint32{c.internKey("length"), keyIndexNumber}, []uint32{c.tNumber, c.tAny}, []uint8{0, 0})
+		vars["arguments"] = &irVar{slot: argSlot, declTID: argT, flowTID: argT, mutable: false}
+		prog.emit(opDecl, argSlot, argT, (argT<<8)|0)
 	}
 	ctx := &irFuncCtx{
 		c:           c,

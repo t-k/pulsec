@@ -2303,6 +2303,100 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 }
 
 func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32, depth int) (uint32, bool) {
+	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
+		ce.Expression.Expression().Text() == "Iterator" && ast.IsIdentifier(ce.Expression.Name()) &&
+		ce.Expression.Name().Text() == "from" && len(ce.Arguments.Nodes) == 1 && f.vars["Iterator"] == nil {
+		argT, okA := f.lowerExpr(ce.Arguments.Nodes[0], depth+1)
+		if okA {
+			elT := f.c.iterableElemType(argT, 0)
+			if elT == f.c.tUnknown {
+				if nextFn, okN := f.c.lookupProp(argT, "next"); okN && int(nextFn) < len(f.c.arena.kinds) && f.c.arena.kinds[nextFn] == tkFunction {
+					resT := f.c.arena.elems[f.c.arena.dataA[nextFn]+f.c.arena.dataB[nextFn]]
+					if vt, okV := f.c.lookupProp(resT, "value"); okV {
+						elT = vt
+					}
+				}
+			}
+			if elT != f.c.tUnknown {
+				return f.c.makeIteratorObject(elT), true
+			}
+		}
+	}
+	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) && ce.TypeArguments == nil {
+		mName := ce.Expression.Name().Text()
+		if (mName == "map" || mName == "flatMap" || mName == "reduce") && len(ce.Arguments.Nodes) >= 1 {
+			if recvT, okR := f.lowerExpr(ce.Expression.Expression(), depth+1); okR &&
+				int(recvT) < len(f.c.arena.kinds) && f.c.arena.kinds[recvT] == tkNominal &&
+				f.c.nominals["IteratorObject"] != 0 && f.c.arena.dataA[recvT] == f.c.nominals["IteratorObject"] &&
+				f.c.arena.masks[recvT] != uint64(invalidIRID) {
+				elT := uint32(f.c.arena.masks[recvT])
+				cbArg := ce.Arguments.Nodes[0]
+				if mName == "map" && len(ce.Arguments.Nodes) == 1 {
+					var cbT uint32
+					var okCB bool
+					if cbArg.Kind == ast.KindArrowFunction || cbArg.Kind == ast.KindFunctionExpression {
+						cbT, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{elT, f.c.tNumber}, true, depth+1)
+					} else {
+						cbT, okCB = f.lowerExpr(cbArg, depth+1)
+					}
+					if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+						cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+						return f.c.makeIteratorObject(cbRet), true
+					}
+				} else if mName == "flatMap" && len(ce.Arguments.Nodes) == 1 {
+					var cbT uint32
+					var okCB bool
+					if cbArg.Kind == ast.KindArrowFunction || cbArg.Kind == ast.KindFunctionExpression {
+						cbT, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{elT, f.c.tNumber}, true, depth+1)
+					} else {
+						cbT, okCB = f.lowerExpr(cbArg, depth+1)
+					}
+					if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+						cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+						innerEl := f.c.iterableElemType(cbRet, 0)
+						if innerEl == f.c.tUnknown {
+							if nextFn, okN := f.c.lookupProp(cbRet, "next"); okN && int(nextFn) < len(f.c.arena.kinds) && f.c.arena.kinds[nextFn] == tkFunction {
+								resT := f.c.arena.elems[f.c.arena.dataA[nextFn]+f.c.arena.dataB[nextFn]]
+								if vt, okV := f.c.lookupProp(resT, "value"); okV {
+									innerEl = vt
+								}
+							}
+						}
+						if innerEl != f.c.tUnknown {
+							return f.c.makeIteratorObject(innerEl), true
+						}
+					}
+				} else if mName == "reduce" && len(ce.Arguments.Nodes) <= 2 {
+					accT := elT
+					if len(ce.Arguments.Nodes) == 2 {
+						var okI bool
+						accT, okI = f.lowerExpr(ce.Arguments.Nodes[1], depth+1)
+						if !okI {
+							accT = invalidIRID
+						}
+					}
+					if accT != invalidIRID {
+						var cbT uint32
+						var okCB bool
+						if cbArg.Kind == ast.KindArrowFunction || cbArg.Kind == ast.KindFunctionExpression {
+							cbT, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{accT, elT, f.c.tNumber}, true, depth+1)
+						} else {
+							cbT, okCB = f.lowerExpr(cbArg, depth+1)
+						}
+						if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+							cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+							if f.c.arena.isSubtype(cbRet, accT, 32) {
+								return accT, true
+							}
+							if len(ce.Arguments.Nodes) == 2 {
+								return cbRet, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	// Immediately Invoked Function Expression (IIFE): `((x) => ...)(arg)`
 	if calleeExpr := ast.SkipParentheses(ce.Expression); calleeExpr != nil &&
 		(calleeExpr.Kind == ast.KindArrowFunction || calleeExpr.Kind == ast.KindFunctionExpression) &&
@@ -2596,15 +2690,19 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			if d := f.c.imported[fnName]; d != nil {
 				if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
 					fnFile = f.c.importFile[fnName]
-					if fnFile != nil && fnFile.Locals[fnName] != nil && len(fnFile.Locals[fnName].Declarations) > 1 {
+					declName := fnName
+					if d.Name() != nil && ast.IsIdentifier(d.Name()) {
+						declName = d.Name().Text()
+					}
+					if fnFile != nil && fnFile.Locals[declName] != nil && len(fnFile.Locals[declName].Declarations) > 1 {
 						hasOverloadSig := false
-						for _, od := range fnFile.Locals[fnName].Declarations {
+						for _, od := range fnFile.Locals[declName].Declarations {
 							if ast.IsFunctionDeclaration(od) && od.Body() == nil {
 								hasOverloadSig = true
 								break
 							}
 						}
-						for _, od := range fnFile.Locals[fnName].Declarations {
+						for _, od := range fnFile.Locals[declName].Declarations {
 							if ast.IsFunctionDeclaration(od) && len(od.TypeParameters()) > 0 {
 								if hasOverloadSig && od.Body() != nil {
 									continue
@@ -4315,6 +4413,13 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			}
 		}
 	}
+	if fn.Kind == ast.KindFunctionExpression && subVars["arguments"] == nil {
+		argSlot := nextSlot
+		nextSlot++
+		argT := f.c.addRecordKeys([]uint32{f.c.internKey("length"), keyIndexNumber}, []uint32{f.c.tNumber, f.c.tAny}, []uint8{0, 0})
+		subVars["arguments"] = &irVar{slot: argSlot, declTID: argT, flowTID: argT, mutable: false, scopeDepth: -1}
+		subProg.emit(opDecl, argSlot, argT, (argT<<8)|0)
+	}
 	for i, p := range params {
 		isObjBind := p.Name() != nil && p.Name().Kind == ast.KindObjectBindingPattern
 		isArrBind := p.Name() != nil && p.Name().Kind == ast.KindArrayBindingPattern
@@ -4819,6 +4924,16 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 		}
 		if c.arena.isSubtype(idx, c.tNumber, 32) {
 			return c.arena.checkIndex(obj, c.tNumber, 32)
+		}
+	}
+	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkTypeParam {
+		if c.hasKeyOf(idx, obj) || (int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkTypeParam && c.arena.dataB[idx] != invalidIRID && c.hasKeyOf(c.arena.dataB[idx], obj)) {
+			if con := c.arena.dataB[obj]; con != invalidIRID && int(con) < len(c.arena.kinds) && c.arena.kinds[con] == tkRecord {
+				if el, pf, ok := c.arena.lookupProp(con, keyIndexString, 32); ok {
+					return el, pf, true
+				}
+			}
+			return c.tUnknown, 0, true
 		}
 	}
 	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkRecord &&
