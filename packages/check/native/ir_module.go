@@ -50,6 +50,7 @@ type irVar struct {
 	mutable           bool
 	used              bool
 	uninit            bool
+	preReg            bool
 	scopeDepth        int
 	isEvolving        bool
 	evolvingElem      uint32
@@ -418,7 +419,12 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				irTrace(f, "top-level type alias %s failed", stmt.Name().Text())
 				return false
 			}
-			c.arena.dataB[placeholder] = tid
+			if placeholder != c.tNever {
+				c.arena.dataB[placeholder] = tid
+				if len(stmt.TypeParameters()) == 0 {
+					c.arena.flags[placeholder] |= flagAlias
+				}
+			}
 		case ast.KindEnumDeclaration:
 			valT, ok := c.lowerEnumValueType(stmt)
 			if !ok {
@@ -450,7 +456,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				irTrace(f, "top-level interface %s failed", stmt.Name().Text())
 				return false
 			}
-			c.arena.dataB[placeholder] = tid
+			if placeholder != c.tNever {
+				c.arena.dataB[placeholder] = tid
+			}
 		case ast.KindClassDeclaration:
 			if !c.registerClassDecl(stmt) {
 				irTrace(f, "registerClassDecl failed: %v", stmt.Name())
@@ -1261,6 +1269,41 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						inferredRet = c.tNumber
 					case ast.KindTrueKeyword, ast.KindFalseKeyword:
 						inferredRet = c.tBoolean
+					case ast.KindIdentifier:
+						if sym := f.Locals[body.Text()]; sym != nil && len(sym.Declarations) == 1 {
+							if rt, okR := c.resolveDeclValueType(f, sym.Declarations[0]); okR {
+								inferredRet = rt
+							}
+						}
+					case ast.KindBlock:
+						hasRetVal := false
+						var scanRet func(n *ast.Node)
+						scanRet = func(n *ast.Node) {
+							if n == nil || hasRetVal {
+								return
+							}
+							if n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindArrowFunction || n.Kind == ast.KindMethodDeclaration {
+								return
+							}
+							if n.Kind == ast.KindReturnStatement && n.Expression() != nil {
+								hasRetVal = true
+								return
+							}
+							n.ForEachChild(func(ch *ast.Node) bool {
+								scanRet(ch)
+								return hasRetVal
+							})
+						}
+						for _, st := range body.Statements() {
+							scanRet(st)
+						}
+						if !hasRetVal {
+							if hasModifier(init, ast.KindAsyncKeyword) {
+								inferredRet = c.internNominal("Promise", invalidIRID, c.tVoid)
+							} else {
+								inferredRet = c.tVoid
+							}
+						}
 					}
 					if inferredRet != invalidIRID {
 						if ft, ok := c.lowerSignatureType(f, init, nil, 0); ok {
@@ -1863,7 +1906,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, c.tRegExp), c.addUnion(c.tString, c.tUndefined)}, 1, c.tRegExp, false)
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
-		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket":
+		"DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket", "Event", "CustomEvent":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "fetch":
 		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)

@@ -430,7 +430,8 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 	}
 	prevTail := f.tailStmts
 	defer func() { f.tailStmts = prevTail }()
-	// Pre-register hoisted function declarations in this block so calls before declaration (e.g. `return dispatch(0); async function dispatch(...)`) work.
+	// Pre-register hoisted function declarations and explicitly-typed local vars in this block
+	// so closures declared earlier in the block (e.g. `const run = () => isStale(reactive); const reactive: Reactive = ...`) work.
 	for _, s := range stmts {
 		if s.Kind == ast.KindFunctionDeclaration && s.Name() != nil && s.Body() != nil {
 			fnName := s.Name().Text()
@@ -444,6 +445,34 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 					}
 					f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth}
 					f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
+				}
+			}
+		} else if s.Kind == ast.KindVariableStatement && s.Modifiers() == nil {
+			dl := s.AsVariableStatement().DeclarationList
+			dlFlags := dl.Flags & ast.NodeFlagsBlockScoped
+			if dlFlags == ast.NodeFlagsConst || dlFlags == ast.NodeFlagsLet {
+				isLet := dlFlags == ast.NodeFlagsLet
+				for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+					if !ast.IsIdentifier(d.Name()) || d.Type() == nil || d.Initializer() == nil {
+						continue
+					}
+					vn := d.Name().Text()
+					if f.vars[vn] != nil {
+						continue
+					}
+					if dt, okT := f.c.lowerTypeNode(f.c.file, d.Type(), 0); okT {
+						slot := *f.nextSlot
+						*f.nextSlot++
+						vf := uint32(0)
+						if isLet {
+							vf |= uint32(vfMutable)
+						}
+						if f.reqUse != 0 && !strings.HasPrefix(vn, "_") {
+							vf |= f.reqUse
+						}
+						f.vars[vn] = &irVar{slot: slot, declTID: dt, flowTID: dt, mutable: isLet, preReg: true, scopeDepth: f.scopeDepth}
+						f.prog.emit(opDecl, slot, dt, (dt<<8)|vf)
+					}
 				}
 			}
 		}
@@ -1166,6 +1195,16 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			continue
 		}
 		name := d.Name().Text()
+		if prev := f.vars[name]; prev != nil && prev.preReg && prev.scopeDepth == f.scopeDepth && d.Type() != nil && d.Initializer() != nil {
+			prev.preReg = false
+			initTID, ok := f.lowerExprWithHint(d.Initializer(), prev.declTID, 0)
+			if !ok {
+				return false
+			}
+			f.prog.emit(opCheckSubtype, initTID, prev.declTID, 0)
+			prev.flowTID = prev.declTID
+			continue
+		}
 		var declTID, initTID uint32
 		if d.Type() != nil {
 			var ok bool

@@ -2416,7 +2416,24 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			make([]uint8, 68),
 		)
 		return c.internNominal(name, elRec, invalidIRID), true
-	case "Event", "EventTarget", "CloseEvent", "WebSocket",
+	case "Event", "CustomEvent", "SubmitEvent", "MouseEvent", "KeyboardEvent", "InputEvent", "FocusEvent":
+		var argTID uint32 = invalidIRID
+		detailT := c.tAny
+		if len(typeArgs) > 0 {
+			var ok bool
+			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			detailT = argTID
+		}
+		evRec := c.addRecord(
+			[]string{"type", "target", "currentTarget", "isTrusted", "defaultPrevented", "bubbles", "cancelable", "detail", "preventDefault", "stopPropagation", "stopImmediatePropagation"},
+			[]uint32{c.tString, c.tAny, c.tAny, c.tBoolean, c.tBoolean, c.tBoolean, c.tBoolean, detailT, c.addFuncType(nil, 0, c.tVoid, false), c.addFuncType(nil, 0, c.tVoid, false), c.addFuncType(nil, 0, c.tVoid, false)},
+			[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0},
+		)
+		return c.internNominal(name, evRec, argTID), true
+	case "EventTarget", "CloseEvent", "WebSocket",
 		"Window", "CSSStyleDeclaration",
 		"StyleSheetList", "CSSRuleList", "ShadowRoot", "Text", "Comment",
 		"ReadonlyMap", "ReadonlySet",
@@ -3002,6 +3019,51 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 	}
 	return fnTID, true
+}
+
+func (c *irModuleChecker) omitRecordKeys(tid uint32, omitted []uint32) uint32 {
+	omitSet := make(map[uint32]bool, len(omitted))
+	for _, k := range omitted {
+		omitSet[k] = true
+	}
+	var pKeys []uint32
+	var pTypes []uint32
+	var pFlags []uint8
+	seen := map[uint32]bool{}
+	var collect func(t uint32, d int)
+	collect = func(t uint32, d int) {
+		if d > 8 || int(t) >= len(c.arena.kinds) {
+			return
+		}
+		switch c.arena.kinds[t] {
+		case tkRecord:
+			st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+			for i := uint32(0); i < cnt; i++ {
+				k := c.arena.propKeys[st+i]
+				if omitSet[k] || seen[k] {
+					continue
+				}
+				seen[k] = true
+				pKeys = append(pKeys, k)
+				pTypes = append(pTypes, c.arena.propTypes[st+i])
+				pFlags = append(pFlags, c.arena.propFlags[st+i])
+			}
+		case tkIntersection:
+			st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+			for i := uint32(0); i < cnt; i++ {
+				collect(c.arena.elems[st+i], d+1)
+			}
+		case tkNominal:
+			if c.arena.dataB[t] != invalidIRID {
+				collect(c.arena.dataB[t], d+1)
+			}
+		}
+	}
+	collect(tid, 0)
+	if len(pKeys) == 0 {
+		return c.addRecordKeys([]uint32{keyIndexString}, []uint32{c.tAny}, []uint8{0})
+	}
+	return c.addRecordKeys(pKeys, pTypes, pFlags)
 }
 
 func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) uint32 {
@@ -3927,7 +3989,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			}
 			return 0, false
 		}
-		c.arena.dataB[placeholder] = tid
+		if placeholder != c.tNever {
+			c.arena.dataB[placeholder] = tid
+			if len(tps) == 0 {
+				c.arena.flags[placeholder] |= flagAlias
+			}
+		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = tid
 		} else if useGenericCache {
@@ -3973,7 +4040,24 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			return 0, false
 		}
 		// Patch placeholder's base to recTID so recursive references resolve structurally too.
-		c.arena.dataB[placeholder] = recTID
+		if placeholder != c.tNever {
+			c.arena.dataB[placeholder] = recTID
+			if len(tps) == 0 && declFile != nil && !declFile.IsDeclarationFile &&
+				int(recTID) < len(c.arena.kinds) && c.arena.kinds[recTID] == tkRecord {
+				hasMethod := false
+				st, cnt := c.arena.dataA[recTID], c.arena.dataB[recTID]
+				for pi := uint32(0); pi < cnt; pi++ {
+					pt := c.arena.propTypes[st+pi]
+					if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkFunction {
+						hasMethod = true
+						break
+					}
+				}
+				if !hasMethod {
+					c.arena.flags[placeholder] |= flagAlias
+				}
+			}
+		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = recTID
 		} else if useGenericCache {
