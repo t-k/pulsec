@@ -795,60 +795,85 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		return f.lowerStmt(ls.Statement, depth+1)
 	case ast.KindForOfStatement:
 		fos := s.AsForInOrOfStatement()
-		f.widenLoopMutatedVars(s)
+		preLoop := f.cloneFlow()
+		preLoopOps := len(f.prog.opKinds)
 		iterT, ok := f.lowerExpr(fos.Expression, 0)
 		if !ok {
 			return false, false
 		}
 		elT := f.c.iterableElemType(iterT, 0)
-		f.prog.emit(opScopePush, 0, 0, 0)
-		saved := make(map[string]*irVar, len(f.vars))
-		for k, v := range f.vars {
-			saved[k] = v
-		}
-		f.scopeDepth++
-		if fos.Initializer.Kind == ast.KindVariableDeclarationList {
-			ds := fos.Initializer.AsVariableDeclarationList().Declarations.Nodes
-			if len(ds) != 1 {
-				f.scopeDepth--
-				return false, false
+		runForOfBody := func() bool {
+			f.prog.emit(opScopePush, 0, 0, 0)
+			saved := make(map[string]*irVar, len(f.vars))
+			for k, v := range f.vars {
+				saved[k] = v
 			}
-			isLet := (fos.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
-			if !f.bindPattern(ds[0].Name(), elT, isLet, depth+1) {
+			f.scopeDepth++
+			if fos.Initializer.Kind == ast.KindVariableDeclarationList {
+				ds := fos.Initializer.AsVariableDeclarationList().Declarations.Nodes
+				if len(ds) != 1 {
+					f.scopeDepth--
+					return false
+				}
+				isLet := (fos.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
+				if !f.bindPattern(ds[0].Name(), elT, isLet, depth+1) {
+					f.scopeDepth--
+					return false
+				}
+			} else {
 				f.scopeDepth--
-				return false, false
+				return false
 			}
-		} else {
+			bodyOK, _ := f.lowerBranchStmt(fos.Statement, depth+1)
+			if bodyOK {
+				evolved := false
+				for _, v := range f.vars {
+					if v.isEvolving && v.evolvingElem != 0 && v.evolvingElem != f.c.tNever {
+						arrT := f.c.arena.addNode(tkArray, 0, 0, v.evolvingElem, 0)
+						if arrT != v.declTID {
+							v.declTID = arrT
+							v.flowTID = arrT
+							f.prog.emit(opNarrow, v.slot, arrT, 0)
+							evolved = true
+						}
+					}
+				}
+				if evolved {
+					bodyOK, _ = f.lowerBranchStmt(fos.Statement, depth+1)
+				}
+			}
 			f.scopeDepth--
-			return false, false
+			for k := range f.vars {
+				if prev, existed := saved[k]; !existed {
+					delete(f.vars, k)
+				} else if f.vars[k] != prev {
+					f.vars[k] = prev
+				}
+			}
+			f.prog.emit(opScopePop, 0, 0, 0)
+			return bodyOK
 		}
-		ok, _ = f.lowerBranchStmt(fos.Statement, depth+1)
-		if ok {
-			evolved := false
-			for _, v := range f.vars {
-				if v.isEvolving && v.evolvingElem != 0 && v.evolvingElem != f.c.tNever {
-					arrT := f.c.arena.addNode(tkArray, 0, 0, v.evolvingElem, 0)
-					if arrT != v.declTID {
-						v.declTID = arrT
-						v.flowTID = arrT
-						f.prog.emit(opNarrow, v.slot, arrT, 0)
-						evolved = true
+		ok = runForOfBody()
+		invariantHolds := ok
+		if invariantHolds {
+			for k, v := range f.vars {
+				if st, existed := preLoop[k]; existed && v.flowTID != st.flowTID {
+					if !f.c.arena.isSubtype(v.flowTID, st.flowTID, 32) {
+						invariantHolds = false
+						break
 					}
 				}
 			}
-			if evolved {
-				ok, _ = f.lowerBranchStmt(fos.Statement, depth+1)
-			}
 		}
-		f.scopeDepth--
-		for k := range f.vars {
-			if prev, existed := saved[k]; !existed {
-				delete(f.vars, k)
-			} else if f.vars[k] != prev {
-				f.vars[k] = prev
-			}
+		if !invariantHolds {
+			f.prog.opKinds = f.prog.opKinds[:preLoopOps]
+			f.prog.opA = f.prog.opA[:preLoopOps]
+			f.prog.opB = f.prog.opB[:preLoopOps]
+			f.prog.opC = f.prog.opC[:preLoopOps]
+			f.restoreFlow(preLoop)
+			f.widenLoopMutatedVars(s)
+			ok = runForOfBody()
 		}
-		f.prog.emit(opScopePop, 0, 0, 0)
 		f.prog.emit(opSetReachable, 1, 0, 0)
 		return ok, false
 	case ast.KindForInStatement:
@@ -1190,6 +1215,30 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 							declTID = f.c.tNumber
 						case irMaskBoolean:
 							declTID = f.c.tBoolean
+						}
+					} else if isLet && f.c.arena.kinds[declTID] == tkUnion {
+						st, cnt := f.c.arena.dataA[declTID], f.c.arena.dataB[declTID]
+						members := make([]uint32, 0, cnt)
+						widened := false
+						for ui := uint32(0); ui < cnt; ui++ {
+							m := f.c.arena.elems[st+ui]
+							if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkLiteral {
+								switch f.c.arena.masks[m] {
+								case irMaskString:
+									m = f.c.tString
+									widened = true
+								case irMaskNumber:
+									m = f.c.tNumber
+									widened = true
+								case irMaskBoolean:
+									m = f.c.tBoolean
+									widened = true
+								}
+							}
+							members = append(members, m)
+						}
+						if widened {
+							declTID = f.c.addUnion(members...)
 						}
 					}
 				}
@@ -2307,7 +2356,7 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		return
 	case "object":
 		if !negated {
-			if v.flowTID == f.c.tUnknown || v.flowTID == f.c.tAny {
+			if v.flowTID == f.c.tUnknown {
 				narrowed := f.c.addUnion(f.c.tObject, f.c.tNull)
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)

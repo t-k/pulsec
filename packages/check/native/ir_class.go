@@ -470,14 +470,25 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 						return false
 					}
 				}
-				initT, ok := ctx.lowerExprWithHint(pd.Initializer, declT, 0)
+				var initT uint32
+				var ok bool
+				if declT != invalidIRID && pd.Type != nil && pd.Type.Kind == ast.KindTypeQuery &&
+					ast.IsIdentifier(pd.Initializer) && ast.IsIdentifier(pd.Type.AsTypeQueryNode().ExprName) &&
+					pd.Initializer.Text() == pd.Type.AsTypeQueryNode().ExprName.Text() {
+					initT, ok = declT, true
+				} else {
+					initT, ok = ctx.lowerExprWithHint(pd.Initializer, declT, 0)
+				}
 				if !ok {
+					irTrace(c.file, "class %s prop %s init failed", info.name, pd.Name().Text())
 					return false
 				}
 				if declT != invalidIRID {
 					prog.emit(opCheckSubtype, initT, declT, 0)
 				}
 				if !prog.run(&c.arena, nextSlot, 32) {
+					irTrace(c.file, "class %s prop %s prog.run failed: init=%d(k=%d) decl=%d(k=%d)",
+						info.name, pd.Name().Text(), initT, c.arena.kinds[initT], declT, c.arena.kinds[declT])
 					return false
 				}
 			}
@@ -589,6 +600,25 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 									at, _, okA := c.arena.lookupProp(a, pk, 32)
 									irTrace(c.file, "    prop %q: ok=%v at=%d(k=%d) pt=%d(k=%d) sub=%v",
 										c.keyNames[pk], okA, at, c.arena.kinds[at], pt, c.arena.kinds[pt], okA && c.arena.isSubtype(at, pt, 32))
+								}
+							}
+						} else if k == opDecl {
+							initT := prog.opC[oi] >> 8
+							declT := prog.opB[oi]
+							if !c.arena.isSubtype(initT, declT, 32) {
+								irTrace(c.file, "  FAIL decl[%d]: slot=%d init=%d(k=%d) not <: decl=%d(k=%d)",
+									oi, prog.opA[oi], initT, c.arena.kinds[initT], declT, c.arena.kinds[declT])
+							}
+						} else if k == opAssign {
+							slot := prog.opA[oi]
+							rhs := prog.opB[oi]
+							for dj := oi - 1; dj >= 0; dj-- {
+								if prog.opKinds[dj] == opDecl && prog.opA[dj] == slot {
+									if !c.arena.isSubtype(rhs, prog.opB[dj], 32) {
+										irTrace(c.file, "  FAIL assign[%d]: slot=%d rhs=%d(k=%d) not <: decl=%d(k=%d)",
+											oi, slot, rhs, c.arena.kinds[rhs], prog.opB[dj], c.arena.kinds[prog.opB[dj]])
+									}
+									break
 								}
 							}
 						}

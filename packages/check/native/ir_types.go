@@ -500,7 +500,7 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 		return c.addFuncType(nil, 0, c.internNominal("Generator", c.tObject, pairT), false), true
 	case "fill":
 		return c.addFuncType([]uint32{elTID, c.tNumber, c.tNumber}, 1, arrTID, false), true
-	case "reduce":
+	case "reduce", "reduceRight":
 		cbFn := c.addFuncType([]uint32{c.tAny, elTID, c.tNumber, arrTID}, 2, c.tAny, false)
 		return c.addFuncType([]uint32{cbFn, c.tAny}, 1, c.tAny, false), true
 	case "sort":

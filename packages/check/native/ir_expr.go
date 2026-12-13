@@ -858,7 +858,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if !f.c.arena.checkBinaryOp(bopAdd, el, rhs, 32) {
 					return 0, false
 				}
-				if (int(el) < len(f.c.arena.masks) && f.c.arena.masks[el] == irMaskString) ||
+				if el == f.c.tAny || rhs == f.c.tAny {
+					res = f.c.tAny
+				} else if (int(el) < len(f.c.arena.masks) && f.c.arena.masks[el] == irMaskString) ||
 					(int(rhs) < len(f.c.arena.masks) && f.c.arena.masks[rhs] == irMaskString) {
 					res = f.c.tString
 				} else if f.c.arena.isSubtype(el, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
@@ -1760,6 +1762,17 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 			return f.c.addUnion(rets...), true
 		}
 		retT, ok := f.c.arena.checkCall(v.flowTID, argTIDs, 32)
+		if !ok {
+			var expTA []uint32
+			for _, ta := range typeArgs {
+				if tid, okT := f.c.lowerTypeNode(f.c.file, ta, 0); okT {
+					expTA = append(expTA, tid)
+				} else {
+					return 0, false
+				}
+			}
+			retT, ok = f.checkCallWithCalleeTypeParamsExplicit(v.flowTID, argTIDs, expTA)
+		}
 		if !ok {
 			return 0, false
 		}
@@ -3254,9 +3267,21 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 				return f.c.addIntersection(members...), true
 			}
 		case tkFunction:
-			if arg == invalidIRID || int(arg) >= len(f.c.arena.kinds) || f.c.arena.kinds[arg] != tkFunction {
+			effArg := arg
+			if effArg != invalidIRID && int(effArg) < len(f.c.arena.kinds) && f.c.arena.kinds[effArg] == tkUnion {
+				ust, ucnt := f.c.arena.dataA[effArg], f.c.arena.dataB[effArg]
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := f.c.arena.elems[ust+ui]
+					if int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkFunction {
+						effArg = um
+						break
+					}
+				}
+			}
+			if effArg == invalidIRID || int(effArg) >= len(f.c.arena.kinds) || f.c.arena.kinds[effArg] != tkFunction {
 				return t, false
 			}
+			arg = effArg
 			fst, fcnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
 			fReq := f.c.arena.masks[t]
 			fRest := f.c.arena.flags[t]&flagRest != 0
@@ -3537,7 +3562,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			}
 		} else if isArrBind {
 			for idxEl, elem := range p.Name().Elements() {
-				if elem.Kind == ast.KindOmittedExpression {
+				if elem.Kind == ast.KindOmittedExpression || elem.Name() == nil {
 					continue
 				}
 				be := elem.AsBindingElement()
