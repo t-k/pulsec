@@ -51,6 +51,8 @@ type irVar struct {
 	used              bool
 	uninit            bool
 	scopeDepth        int
+	isEvolving        bool
+	evolvingElem      uint32
 	destructuredUnion *irDestructuredUnion
 }
 
@@ -423,10 +425,27 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			continue
 		}
 		for _, d := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-			if ast.IsIdentifier(d.Name()) && d.Type() != nil {
+			if ast.IsIdentifier(d.Name()) {
 				if _, exists := c.moduleVals[d.Name().Text()]; !exists {
-					if dt, ok := c.lowerTypeNode(c.file, d.Type(), 0); ok {
-						c.moduleVals[d.Name().Text()] = dt
+					if d.Type() != nil {
+						if dt, ok := c.lowerTypeNode(c.file, d.Type(), 0); ok {
+							c.moduleVals[d.Name().Text()] = dt
+						}
+					} else if d.Initializer() != nil {
+						switch d.Initializer().Kind {
+						case ast.KindRegularExpressionLiteral:
+							c.moduleVals[d.Name().Text()] = c.tRegExp
+						case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+							c.moduleVals[d.Name().Text()] = c.addStringLiteral(d.Initializer().Text())
+						case ast.KindNumericLiteral:
+							c.moduleVals[d.Name().Text()] = c.addNumberLiteral(d.Initializer().Text())
+						case ast.KindArrowFunction, ast.KindFunctionExpression:
+							if d.Initializer().Type() != nil {
+								if ft, ok := c.lowerSignatureType(c.file, d.Initializer(), d.Initializer().Type(), 0); ok {
+									c.moduleVals[d.Name().Text()] = ft
+								}
+							}
+						}
 					}
 				}
 			}
@@ -754,7 +773,7 @@ func (c *irModuleChecker) loadImports() bool {
 			}
 			c.imported[localName] = decl
 			c.importFile[localName] = declFile
-			if is.IsTypeOnly || clause.IsTypeOnly() {
+			if is.IsTypeOnly || clause.IsTypeOnly() || c.isExportTypeOnly(target, origName, 0) {
 				c.importTypeOnly[localName] = true
 			}
 		}
@@ -1160,13 +1179,25 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	var tid uint32
 	switch name {
 	case "Array":
+		arrMapCall := c.addFuncType([]uint32{c.tAny, c.addFuncType([]uint32{c.tAny, c.tNumber, c.tAny}, 1, c.tAny, false)}, 2, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false)
+		arrProtoMethod := c.addIntersection(
+			c.addRecord([]string{"call", "apply"}, []uint32{arrMapCall, c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false)}, []uint8{0, 0}),
+			c.addFuncType([]uint32{c.tAny}, 0, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true),
+		)
+		arrProto := c.addRecord(
+			[]string{"map", "slice", "filter", "forEach", "push", "concat"},
+			[]uint32{arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod},
+			make([]uint8, 6),
+		)
 		tid = c.addRecord(
-			[]string{"isArray", "from"},
+			[]string{"isArray", "from", "of", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
-				c.addFuncType([]uint32{c.tUnknown}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
+				c.addFuncType([]uint32{c.tUnknown, c.addFuncType([]uint32{c.tAny, c.tNumber}, 1, c.tAny, false)}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
+				c.addFuncType([]uint32{c.tAny}, 0, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true),
+				arrProto,
 			},
-			[]uint8{0, 0},
+			[]uint8{0, 0, 0, flagReadonly},
 		)
 	case "Object":
 		toStrFn := c.addIntersection(
@@ -1174,12 +1205,15 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			c.addRecord([]string{"call"}, []uint32{c.addFuncType([]uint32{c.tUnknown}, 1, c.tString, false)}, []uint8{0}),
 		)
 		objProto := c.addRecord([]string{"toString", "hasOwnProperty"}, []uint32{toStrFn, c.addFuncType([]uint32{c.addUnion(c.tString, c.tSymbol)}, 1, c.tBoolean, false)}, []uint8{0, 0})
+		entryPairStart := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, c.tString, c.tAny)
+		entryPair := c.arena.addNode(tkTuple, 0, 0, entryPairStart, 2)
 		tid = c.addRecord(
 			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
-				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
-				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tUnknown, 0), false),
+				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
+				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, entryPair, 0), false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tUnknown}, 1, c.tAny, true),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
@@ -1315,9 +1349,30 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0, 0},
 		)
 		tid = c.internNominal("AbortSignalCtor", sigStatic, invalidIRID)
+	case "Promise":
+		pAny := c.internNominal("Promise", invalidIRID, c.tAny)
+		pAnyArr := c.internNominal("Promise", invalidIRID, c.arena.addNode(tkArray, 0, 0, c.tAny, 0))
+		pStatic := c.addRecord(
+			[]string{"resolve", "reject", "all", "race", "allSettled", "any", "withResolvers"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tUnknown}, 0, pAny, false),
+				c.addFuncType([]uint32{c.tUnknown}, 0, c.internNominal("Promise", invalidIRID, c.tNever), false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, pAnyArr, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, pAny, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, pAnyArr, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, pAny, false),
+				c.addFuncType(nil, 0, c.addRecord(
+					[]string{"promise", "resolve", "reject"},
+					[]uint32{pAny, c.addFuncType([]uint32{c.tAny}, 0, c.tVoid, false), c.addFuncType([]uint32{c.tAny}, 0, c.tVoid, false)},
+					[]uint8{0, 0, 0},
+				), false),
+			},
+			make([]uint8, 7),
+		)
+		tid = c.internNominal("PromiseCtor", pStatic, invalidIRID)
 	case "URL", "URLSearchParams", "Headers", "Request", "Response", "Blob", "File", "FormData",
 		"AbortController", "ReadableStream", "WritableStream", "TransformStream",
-		"RegExp", "DataView", "TextEncoder", "TextDecoder", "Promise", "EventTarget", "WebSocket":
+		"RegExp", "DataView", "TextEncoder", "TextDecoder", "EventTarget", "WebSocket":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "fetch":
 		urlT, _ := c.lowerBuiltinTypeRef(c.file, "URL", nil, 0)
@@ -1325,11 +1380,12 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		resT, _ := c.lowerBuiltinTypeRef(c.file, "Response", nil, 0)
 		tid = c.addFuncType([]uint32{c.addUnion(c.tString, urlT, reqT), c.addUnion(c.tObject, c.tUndefined)}, 1, c.internNominal("Promise", invalidIRID, resT), false)
 	case "ArrayBuffer":
-		tid = c.addRecord(
+		abStatic := c.addRecord(
 			[]string{"isView"},
 			[]uint32{c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false)},
 			[]uint8{0},
 		)
+		tid = c.internNominal("ArrayBufferCtor", abStatic, invalidIRID)
 	case "isNaN", "isFinite":
 		tid = c.addFuncType([]uint32{c.tNumber}, 1, c.tBoolean, false)
 	case "parseInt":
@@ -1338,6 +1394,24 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.tString}, 1, c.tNumber, false)
 	case "encodeURIComponent", "decodeURIComponent", "atob", "btoa":
 		tid = c.addFuncType([]uint32{c.tString}, 1, c.tString, false)
+	case "setTimeout", "setInterval":
+		tid = c.addFuncType([]uint32{c.addUnion(c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true), c.tString), c.tNumber, c.tAny}, 1, c.tNumber, true)
+	case "clearTimeout", "clearInterval":
+		tid = c.addFuncType([]uint32{c.addUnion(c.tNumber, c.tUndefined)}, 0, c.tVoid, false)
+	case "queueMicrotask":
+		tid = c.addFuncType([]uint32{c.addFuncType(nil, 0, c.tVoid, false)}, 1, c.tVoid, false)
+	case "performance":
+		tid = c.addRecord(
+			[]string{"now", "timeOrigin"},
+			[]uint32{c.addFuncType(nil, 0, c.tNumber, false), c.tNumber},
+			[]uint8{0, flagReadonly},
+		)
+	case "document":
+		tid, _ = c.lowerBuiltinTypeRef(c.file, "Document", nil, 0)
+	case "window":
+		tid, _ = c.lowerBuiltinTypeRef(c.file, "Window", nil, 0)
+	case "navigator":
+		tid = c.addRecord([]string{"userAgent"}, []uint32{c.tString}, []uint8{flagReadonly})
 	case "crypto":
 		subtleT, _ := c.lowerBuiltinTypeRef(c.file, "SubtleCrypto", nil, 0)
 		tid = c.addRecord(
