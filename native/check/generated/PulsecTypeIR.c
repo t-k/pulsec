@@ -141,14 +141,23 @@ PulsecTypeIR_is_subtype_coind(
   uint32_t co_d1,
   uint32_t co_s2,
   uint32_t co_d2,
+  uint32_t co_s3,
+  uint32_t co_d3,
+  uint32_t co_s4,
+  uint32_t co_d4,
   uint32_t fuel
 )
 {
   bool hit1 = co_s1 != 0xffffffffU && src == co_s1 && dst == co_d1;
   bool hit2 = co_s2 != 0xffffffffU && src == co_s2 && dst == co_d2;
+  bool hit3 = co_s3 != 0xffffffffU && src == co_s3 && dst == co_d3;
+  bool hit4 = co_s4 != 0xffffffffU && src == co_s4 && dst == co_d4;
+  bool hit12 = hit1 || hit2;
+  bool hit34 = hit3 || hit4;
+  bool co_hit = hit12 || hit34;
   if (!PulsecTypeIR_valid_type_id(src, n_types) || !PulsecTypeIR_valid_type_id(dst, n_types))
     return false;
-  else if (src == dst || hit1 || hit2)
+  else if (src == dst || co_hit)
     return true;
   else if (fuel == 0U)
     return false;
@@ -191,6 +200,10 @@ PulsecTypeIR_is_subtype_coind(
           co_d1,
           co_s2,
           co_d2,
+          co_s3,
+          co_d3,
+          co_s4,
+          co_d4,
           next_fuel);
     else if (ka == 7U)
     {
@@ -228,6 +241,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -272,6 +289,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -314,6 +335,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (ok)
             any_ok = true;
@@ -349,6 +374,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (ok)
             any_ok = true;
@@ -377,6 +406,10 @@ PulsecTypeIR_is_subtype_coind(
             co_d1,
             co_s2,
             co_d2,
+            co_s3,
+            co_d3,
+            co_s4,
+            co_d4,
             next_fuel);
       else
         return false;
@@ -407,6 +440,10 @@ PulsecTypeIR_is_subtype_coind(
             co_d1,
             co_s2,
             co_d2,
+            co_s3,
+            co_d3,
+            co_s4,
+            co_d4,
             next_fuel);
     }
     else if (ka == 5U && kb == 5U)
@@ -433,6 +470,10 @@ PulsecTypeIR_is_subtype_coind(
             co_d1,
             co_s2,
             co_d2,
+            co_s3,
+            co_d3,
+            co_s4,
+            co_d4,
             next_fuel);
     }
     else if (ka == 6U && kb == 5U)
@@ -471,6 +512,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -525,6 +570,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
           if (!ok)
             all_ok = false;
@@ -542,8 +591,18 @@ PulsecTypeIR_is_subtype_coind(
       {
         uint32_t n_s1 = co_s1 == 0xffffffffU ? src : co_s1;
         uint32_t n_d1 = co_s1 == 0xffffffffU ? dst : co_d1;
-        uint32_t n_s2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU ? src : co_s2;
-        uint32_t n_d2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU ? dst : co_d2;
+        bool fill2 = co_s1 != 0xffffffffU && co_s2 == 0xffffffffU;
+        uint32_t n_s2 = fill2 ? src : co_s2;
+        uint32_t n_d2 = fill2 ? dst : co_d2;
+        bool fill3 = co_s1 != 0xffffffffU && co_s2 != 0xffffffffU && co_s3 == 0xffffffffU;
+        uint32_t n_s3 = fill3 ? src : co_s3;
+        uint32_t n_d3 = fill3 ? dst : co_d3;
+        bool
+        fill4 =
+          co_s1 != 0xffffffffU && co_s2 != 0xffffffffU && co_s3 != 0xffffffffU &&
+            co_s4 == 0xffffffffU;
+        uint32_t n_s4 = fill4 ? src : co_s4;
+        uint32_t n_d4 = fill4 ? dst : co_d4;
         uint32_t i = 0U;
         uint32_t j = 0U;
         bool all_ok = true;
@@ -602,6 +661,10 @@ PulsecTypeIR_is_subtype_coind(
                       n_d1,
                       n_s2,
                       n_d2,
+                      n_s3,
+                      n_d3,
+                      n_s4,
+                      n_d4,
                       next_fuel);
                   if (!ok)
                     all_ok = false;
@@ -642,6 +705,10 @@ PulsecTypeIR_is_subtype_coind(
                   n_d1,
                   n_s2,
                   n_d2,
+                  n_s3,
+                  n_d3,
+                  n_s4,
+                  n_d4,
                   next_fuel);
               if (!ok)
                 all_ok = false;
@@ -741,6 +808,10 @@ PulsecTypeIR_is_subtype_coind(
                 co_d1,
                 co_s2,
                 co_d2,
+                co_s3,
+                co_d3,
+                co_s4,
+                co_d4,
                 next_fuel);
             ret_ok = rok;
           }
@@ -792,6 +863,10 @@ PulsecTypeIR_is_subtype_coind(
                   co_d1,
                   co_s2,
                   co_d2,
+                  co_s3,
+                  co_d3,
+                  co_s4,
+                  co_d4,
                   next_fuel);
               if (!ok)
                 all_ok = false;
@@ -835,6 +910,10 @@ PulsecTypeIR_is_subtype_coind(
               co_d1,
               co_s2,
               co_d2,
+              co_s3,
+              co_d3,
+              co_s4,
+              co_d4,
               next_fuel);
         }
       }
@@ -858,6 +937,10 @@ PulsecTypeIR_is_subtype_coind(
             co_d1,
             co_s2,
             co_d2,
+            co_s3,
+            co_d3,
+            co_s4,
+            co_d4,
             next_fuel);
       else
         return false;
@@ -901,6 +984,10 @@ PulsecTypeIR_is_subtype(
       n_props,
       src,
       dst,
+      0xffffffffU,
+      0xffffffffU,
+      0xffffffffU,
+      0xffffffffU,
       0xffffffffU,
       0xffffffffU,
       0xffffffffU,

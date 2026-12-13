@@ -239,6 +239,9 @@ func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 	if len(a.kinds) == 0 {
 		return false
 	}
+	if fuel > 0 && fuel < 64 {
+		fuel = 64
+	}
 	var ePtr, pkPtr, ptPtr *C.uint32_t
 	var pfPtr *C.uint8_t
 	if len(a.elems) > 0 {

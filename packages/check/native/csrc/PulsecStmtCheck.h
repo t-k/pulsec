@@ -74,6 +74,10 @@ PulsecStmtCheck_is_subtype_coind(
   uint32_t co_d1,
   uint32_t co_s2,
   uint32_t co_d2,
+  uint32_t co_s3,
+  uint32_t co_d3,
+  uint32_t co_s4,
+  uint32_t co_d4,
   uint32_t fuel
 );
 

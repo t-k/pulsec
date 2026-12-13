@@ -402,7 +402,48 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 				continue
 			}
 			if be.DotDotDotToken != nil {
-				return false
+				if i != len(pat.AsBindingPattern().Elements.Nodes)-1 || be.Initializer != nil {
+					return false
+				}
+				var restT uint32
+				unwrappedRhs := rhsTID
+				if int(unwrappedRhs) < len(f.c.arena.kinds) && unwrappedRhs != invalidIRID && f.c.arena.kinds[unwrappedRhs] == tkTypeParam && f.c.arena.dataB[unwrappedRhs] != invalidIRID {
+					unwrappedRhs = f.c.arena.dataB[unwrappedRhs]
+				}
+				if int(unwrappedRhs) < len(f.c.arena.kinds) && f.c.arena.kinds[unwrappedRhs] == tkArray {
+					restT = f.c.arena.addNode(tkArray, 0, 0, f.c.arena.dataA[unwrappedRhs], 0)
+				} else if int(unwrappedRhs) < len(f.c.arena.kinds) && f.c.arena.kinds[unwrappedRhs] == tkTuple {
+					st, cnt := f.c.arena.dataA[unwrappedRhs], f.c.arena.dataB[unwrappedRhs]
+					if f.c.arena.flags[unwrappedRhs]&flagRest != 0 {
+						var rem []uint32
+						for ti := uint32(i); ti < cnt; ti++ {
+							rem = append(rem, f.c.arena.elems[st+ti])
+						}
+						if len(rem) == 0 && cnt > 0 {
+							rem = append(rem, f.c.arena.elems[st+cnt-1])
+						}
+						if len(rem) == 0 {
+							restT = f.c.arena.addNode(tkArray, 0, 0, f.c.tNever, 0)
+						} else {
+							restT = f.c.arena.addNode(tkArray, 0, 0, f.c.addUnion(rem...), 0)
+						}
+					} else if uint32(i) >= cnt {
+						restT = f.c.arena.addNode(tkTuple, 0, 0, uint32(len(f.c.arena.elems)), 0)
+					} else {
+						rem := f.c.arena.elems[st+uint32(i) : st+cnt]
+						newSt := uint32(len(f.c.arena.elems))
+						f.c.arena.elems = append(f.c.arena.elems, rem...)
+						restT = f.c.arena.addNode(tkTuple, 0, 0, newSt, uint32(len(rem)))
+					}
+				} else if et, _, ok := f.c.checkIndexDist(rhsTID, f.c.tNumber, 0); ok {
+					restT = f.c.arena.addNode(tkArray, 0, 0, et, 0)
+				} else {
+					return false
+				}
+				if !f.bindPattern(be.Name(), restT, mutable, depth+1) {
+					return false
+				}
+				continue
 			}
 			idxTID := f.c.addNumberLiteral(string(rune('0' + i)))
 			if i >= 10 {
@@ -689,7 +730,9 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.isAsync {
 				tid = f.c.unwrapAwaited(tid)
 			}
-			f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
+			if f.c.arena.isSubtype(tid, f.expectedRet, 32) || !f.c.suppressesLine(s) {
+				f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
+			}
 		}
 		f.prog.emit(opExit, 0, 0, 0)
 		return true, true
@@ -1764,7 +1807,7 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 					}
 				}
 			} else {
-				f.narrowRecordPropNonNullish(cond.Expression().Text(), cond.Name().Text())
+				f.narrowRecordPropTruthy(cond.Expression().Text(), cond.Name().Text())
 				if f.vars[cond.Expression().Text()] == nil {
 					if key := propAccessKey(cond); key != "" {
 						if curT, okP := f.peekPropType(cond); okP {
@@ -3204,6 +3247,77 @@ func (f *irFuncCtx) narrowTupleElemNonNullish(varName, idxText string) {
 	narrowed := f.c.arena.addNode(tkTuple, f.c.arena.flags[v.flowTID], f.c.arena.masks[v.flowTID], newStart, cnt)
 	v.flowTID = narrowed
 	f.prog.emit(opNarrow, v.slot, narrowed, 0)
+}
+
+func (c *irModuleChecker) isDefinitelyFalsy(tid uint32, depth int) bool {
+	if depth > 6 || int(tid) >= len(c.arena.kinds) {
+		return false
+	}
+	switch c.arena.kinds[tid] {
+	case tkNever:
+		return true
+	case tkPrim:
+		return c.arena.masks[tid]&^(irMaskNull|irMaskUndefined|irMaskVoid) == 0
+	case tkLiteral:
+		if c.arena.masks[tid] == irMaskBoolean && c.arena.dataA[tid] == 0 {
+			return true
+		}
+		if c.arena.masks[tid] == irMaskString && c.keyNames[c.arena.dataA[tid]] == "" {
+			return true
+		}
+		if c.arena.masks[tid] == irMaskNumber && c.arena.dataA[tid] == 0 && c.arena.dataB[tid] == 0 {
+			return true
+		}
+		return false
+	case tkUnion:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		if cnt == 0 {
+			return false
+		}
+		for i := uint32(0); i < cnt; i++ {
+			if !c.isDefinitelyFalsy(c.arena.elems[st+i], depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (f *irFuncCtx) narrowRecordPropTruthy(varName, propName string) {
+	v := f.vars[varName]
+	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) {
+		return
+	}
+	kid := f.c.internKey(propName)
+	cur := v.flowTID
+	if f.c.arena.kinds[cur] == tkUnion {
+		st, cnt := f.c.arena.dataA[cur], f.c.arena.dataB[cur]
+		kept := make([]uint32, 0, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			m := f.c.arena.elems[st+i]
+			pt, _, ok := f.c.arena.lookupProp(m, kid, 32)
+			if !ok {
+				if int(m) < len(f.c.arena.kinds) && (f.c.arena.kinds[m] == tkAny || f.c.arena.kinds[m] == tkUnknown || f.c.arena.kinds[m] == tkTypeParam) {
+					kept = append(kept, m)
+				}
+				continue
+			}
+			if f.c.isDefinitelyFalsy(pt, 0) {
+				continue
+			}
+			kept = append(kept, f.c.narrowPropNonNullishType(m, kid))
+		}
+		if len(kept) > 0 {
+			narrowed := f.c.addUnion(kept...)
+			if narrowed != cur {
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+			return
+		}
+	}
+	f.narrowRecordPropNonNullish(varName, propName)
 }
 
 func (f *irFuncCtx) narrowRecordPropNonNullish(varName, propName string) {

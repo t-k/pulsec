@@ -212,8 +212,14 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 						litOverlap = true
 					}
 				}
+				if bothObj && f.c.recordsHaveDisjointProp(srcNonNull, effDst) {
+					bothObj = false
+				}
 				unconstrainedTP := int(srcT) < len(f.c.arena.kinds) && f.c.arena.kinds[srcT] == tkTypeParam && f.c.arena.dataB[srcT] == invalidIRID
 				if !bothObj && !overlapConstraint && !litOverlap && !unconstrainedTP {
+					if f.c.suppressesLine(e) {
+						return dstT, true
+					}
 					return 0, false
 				}
 			}
@@ -247,6 +253,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			}
 			return f.c.tNumber, true
 		case ast.KindMinusToken, ast.KindTildeToken:
+			if pu.Operator == ast.KindMinusToken && pu.Operand.Kind == ast.KindNumericLiteral {
+				return f.c.addNumberLiteral("-" + pu.Operand.Text()), true
+			}
+			if ot == f.c.tBigInt {
+				return f.c.tBigInt, true
+			}
 			if !f.c.arena.checkBinaryOp(bopArith, ot, f.c.tNumber, 32) {
 				return 0, false
 			}
@@ -736,6 +748,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					allowNever = 1
 				}
 			}
+			if !f.c.arena.isSubtype(rhs, pt, 32) && f.c.suppressesLine(be.Left) {
+				if key := propAccessKey(be.Left); key != "" {
+					f.setPropNarrow(key, rhs)
+				}
+				return rhs, true
+			}
 			f.prog.emit(opCheckSubtype, rhs, pt, allowNever)
 			if key := propAccessKey(be.Left); key != "" {
 				f.setPropNarrow(key, rhs)
@@ -1064,6 +1082,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
 					allowNever = 1
 				}
+			}
+			if !f.c.arena.isSubtype(rhs, pt, 32) && f.c.suppressesLine(be.Left) {
+				if key := propAccessKey(be.Left); key != "" {
+					f.setPropNarrow(key, rhs)
+				}
+				return rhs, true
 			}
 			f.prog.emit(opCheckSubtype, rhs, pt, allowNever)
 			if op == ast.KindAmpersandAmpersandEqualsToken {
@@ -1633,6 +1657,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			var vt uint32
 			var okM bool
 			prevThis := f.thisTID
+			triedCtx := false
 			if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) {
 				if ttID := f.c.nominals["ThisType"]; ttID != 0 {
 					var findThisType func(tid uint32, d int) uint32
@@ -1664,6 +1689,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				if pt, _, okH := f.c.arena.lookupProp(hintTID, kid, 32); okH {
 					eff := f.c.stripNullish(pt, irMaskNullish)
 					if int(eff) < len(f.c.arena.kinds) && f.c.arena.kinds[eff] == tkFunction {
+						triedCtx = true
 						fst, fcnt := f.c.arena.dataA[eff], f.c.arena.dataB[eff]
 						ep := make([]uint32, fcnt)
 						for i := uint32(0); i < fcnt; i++ {
@@ -1673,7 +1699,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 					}
 				}
 			}
-			if !okM {
+			if !okM && !triedCtx {
 				vt, okM = f.lowerFuncExpr(prop, depth+1)
 			}
 			f.thisTID = prevThis
@@ -2017,7 +2043,7 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		}
 		return targetT, true
 	}
-	if len(typeArgs) > 0 && name != "Uint8Array" && name != "Promise" && name != "ReadableStream" && name != "TransformStream" &&
+	if len(typeArgs) > 0 && name != "Uint8Array" && name != "Array" && name != "Promise" && name != "ReadableStream" && name != "TransformStream" &&
 		f.vars[name] == nil && (f.c.imported[name] == nil || !ast.IsClassDeclaration(f.c.imported[name])) {
 		return 0, false
 	}
@@ -2167,6 +2193,11 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		return f.c.tUint8Array, true
 	case "String":
 		return f.c.internNominal("String", f.c.tStringProto, invalidIRID), true
+	case "Int8Array", "Int16Array", "Int32Array", "Uint16Array", "Uint32Array", "Uint8ClampedArray", "Float32Array", "Float64Array":
+		if len(typeArgs) == 1 {
+			return f.c.lowerBuiltinTypeRef(f.c.file, name, typeArgs, 0)
+		}
+		return f.c.internNominal(name, f.c.arena.dataB[f.c.tUint8Array], f.c.tArrayBuffer), true
 	case "Array":
 		elemT := f.c.tAny
 		if len(typeArgs) == 1 {
@@ -2174,6 +2205,17 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			elemT, ok = f.c.lowerTypeNode(f.c.file, typeArgs[0], 0)
 			if !ok {
 				return 0, false
+			}
+			if len(argTIDs) == 1 {
+				if !f.c.arena.isSubtype(argTIDs[0], f.c.tNumber, 32) && !f.c.arena.isSubtype(argTIDs[0], elemT, 32) {
+					return 0, false
+				}
+			} else if len(argTIDs) > 1 {
+				for _, at := range argTIDs {
+					if !f.c.arena.isSubtype(at, elemT, 32) {
+						return 0, false
+					}
+				}
 			}
 		} else if len(argTIDs) > 1 {
 			elemT = f.c.addUnion(argTIDs...)
@@ -4855,7 +4897,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			yieldT = f.c.addUnion(subCtx.inferredYield...)
 		}
 		if isAsync {
-			retT = f.c.internNominal("AsyncGenerator", f.c.tObject, yieldT)
+			retT = f.c.makeAsyncGenerator(yieldT, f.c.tAny, yieldT)
 		} else {
 			retT = f.c.internNominal("Generator", f.c.tObject, yieldT)
 		}
