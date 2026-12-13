@@ -1888,11 +1888,17 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 		}
 		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskString {
-			if pt, pf, okP := c.arena.lookupProp(objT, c.arena.dataA[idxT], 32); okP {
+			kid := c.arena.dataA[idxT]
+			if pt, pf, okP := c.arena.lookupProp(objT, kid, 32); okP {
 				if pf&flagOptional != 0 {
 					pt = c.addUnion(pt, c.tUndefined)
 				}
 				return pt, true
+			}
+			if int(kid) < len(c.keyNames) {
+				if pt, okP := c.lookupProp(objT, c.keyNames[kid]); okP {
+					return pt, true
+				}
 			}
 		}
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])

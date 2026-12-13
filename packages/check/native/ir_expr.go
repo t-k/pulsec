@@ -5324,6 +5324,11 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 		}
 		return c.tUnknown, 0, true
 	}
+	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkTypeParam {
+		if con := c.arena.dataB[obj]; con != invalidIRID && con != c.tUnknown {
+			return c.checkIndexDist(con, idx, depth+1)
+		}
+	}
 	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkIntersection {
 		ist, icnt := c.arena.dataA[obj], c.arena.dataB[obj]
 		for ii := uint32(0); ii < icnt; ii++ {
