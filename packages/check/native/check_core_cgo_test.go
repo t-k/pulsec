@@ -60,6 +60,19 @@ func TestVerifiedTypeSetsAndFlowBridge(t *testing.T) {
 	if !arena.isSubtype(tNumArr, tRoNumStrArr, 8) || arena.isSubtype(tRoNumStrArr, tNumArr, 8) || arena.isSubtype(tStr, tNum, 8) {
 		t.Fatalf("structural array subtype mismatch")
 	}
+
+	var prog stmtProgram
+	prog.emit(opDecl, 0, tNumStr, (tNum<<8)|uint32(vfMutable|vfRequireUsed))
+	prog.emit(opAssign, 0, tStr, 0)
+	prog.emit(opCheckVar, 0, tStr, 0)
+	if !prog.run(&arena, 1, 8) {
+		t.Fatalf("expected valid stmtProgram to pass")
+	}
+	var badProg stmtProgram
+	badProg.emit(opDecl, 0, tNum, (tStr<<8)|uint32(vfRequireUsed))
+	if badProg.run(&arena, 1, 8) {
+		t.Fatalf("expected ill-typed decl stmtProgram to fail")
+	}
 	if got := verifiedIntersect(0x0f, 0x33); got != 0x03 {
 		t.Fatalf("intersect = %#x, want 0x3", got)
 	}

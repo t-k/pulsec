@@ -1,0 +1,4 @@
+Mutable: const, let
+InitKind: exact, narrow, wrong
+Unused: used, unused
+ClosureWrite: direct, closure

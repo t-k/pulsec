@@ -6,6 +6,8 @@ package main
 #include "type-flow.h"
 #include "PulsecTypeIR.h"
 #include "type-ir.h"
+#include "PulsecStmtCheck.h"
+#include "stmt-check.h"
 */
 import "C"
 import "unsafe"
@@ -245,6 +247,102 @@ func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 		C.uint32_t(len(a.propKeys)),
 		C.uint32_t(src),
 		C.uint32_t(dst),
+		C.uint32_t(fuel),
+	))
+}
+
+const (
+	opDecl         uint8 = C.PULSEC_OP_DECL
+	opAssign       uint8 = C.PULSEC_OP_ASSIGN
+	opCheckSubtype uint8 = C.PULSEC_OP_CHECK_SUBTYPE
+	opCheckVar     uint8 = C.PULSEC_OP_CHECK_VAR
+	opNarrow       uint8 = C.PULSEC_OP_NARROW
+	opWidenVar     uint8 = C.PULSEC_OP_WIDEN_VAR
+	opScopePush    uint8 = C.PULSEC_OP_SCOPE_PUSH
+	opScopePop     uint8 = C.PULSEC_OP_SCOPE_POP
+	opExit         uint8 = C.PULSEC_OP_EXIT
+	opSetReachable uint8 = C.PULSEC_OP_SET_REACHABLE
+	opMarkUsed     uint8 = C.PULSEC_OP_MARK_USED
+
+	vfMutable     uint8 = C.PULSEC_VF_MUTABLE
+	vfUsed        uint8 = C.PULSEC_VF_USED
+	vfActive      uint8 = C.PULSEC_VF_ACTIVE
+	vfKeepWide    uint8 = C.PULSEC_VF_KEEP_WIDE
+	vfRequireUsed uint8 = C.PULSEC_VF_REQUIRE_USED
+)
+
+// stmtProgram holds a flat instruction stream executed by the verified Pulse checker.
+type stmtProgram struct {
+	opKinds []uint8
+	opA     []uint32
+	opB     []uint32
+	opC     []uint32
+}
+
+func (p *stmtProgram) emit(op uint8, a, b, c uint32) {
+	p.opKinds = append(p.opKinds, op)
+	p.opA = append(p.opA, a)
+	p.opB = append(p.opB, b)
+	p.opC = append(p.opC, c)
+}
+
+func (p *stmtProgram) run(a *typeArena, nVars, fuel uint32) bool {
+	if a == nil || len(a.kinds) == 0 {
+		return false
+	}
+	var ePtr, pkPtr, ptPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	var okPtr *C.uint8_t
+	var oaPtr, obPtr, ocPtr *C.uint32_t
+	if len(p.opKinds) > 0 {
+		okPtr = (*C.uint8_t)(unsafe.Pointer(&p.opKinds[0]))
+		oaPtr = (*C.uint32_t)(unsafe.Pointer(&p.opA[0]))
+		obPtr = (*C.uint32_t)(unsafe.Pointer(&p.opB[0]))
+		ocPtr = (*C.uint32_t)(unsafe.Pointer(&p.opC[0]))
+	}
+	var dtPtr, ftPtr *C.uint32_t
+	var vfPtr, vdPtr *C.uint8_t
+	if nVars > 0 {
+		dt := make([]uint32, nVars)
+		ft := make([]uint32, nVars)
+		vf := make([]uint8, nVars)
+		vd := make([]uint8, nVars)
+		dtPtr = (*C.uint32_t)(unsafe.Pointer(&dt[0]))
+		ftPtr = (*C.uint32_t)(unsafe.Pointer(&ft[0]))
+		vfPtr = (*C.uint8_t)(unsafe.Pointer(&vf[0]))
+		vdPtr = (*C.uint8_t)(unsafe.Pointer(&vd[0]))
+	}
+	return bool(C.pulsec_check_stmts(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		okPtr, C.uint32_t(len(p.opKinds)),
+		oaPtr, C.uint32_t(len(p.opA)),
+		obPtr, C.uint32_t(len(p.opB)),
+		ocPtr, C.uint32_t(len(p.opC)),
+		dtPtr, C.uint32_t(nVars),
+		ftPtr, C.uint32_t(nVars),
+		vfPtr, C.uint32_t(nVars),
+		vdPtr, C.uint32_t(nVars),
+		C.uint32_t(len(a.kinds)),
+		C.uint32_t(len(a.elems)),
+		C.uint32_t(len(a.propKeys)),
+		C.uint32_t(len(p.opKinds)),
+		C.uint32_t(nVars),
 		C.uint32_t(fuel),
 	))
 }
