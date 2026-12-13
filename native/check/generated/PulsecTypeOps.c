@@ -384,6 +384,8 @@ PulsecTypeOps_is_subtype(
           return false;
       }
     }
+    else if (ka == 12U && kb == 12U && da1 == db1)
+      return true;
     else if (ka == 12U)
     {
       if (da2 == 0xffffffffU)

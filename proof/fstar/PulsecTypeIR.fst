@@ -315,6 +315,8 @@ fn rec is_subtype
           false
         }
       }
+    } else if (ka = tk_type_param && kb = tk_type_param && da1 = db1) {
+      true
     } else if (ka = tk_type_param) {
       // T <: U if T has a constraint C and C <: U
       if (da2 = invalid_id) {

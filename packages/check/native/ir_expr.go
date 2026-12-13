@@ -173,7 +173,22 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				}
 				bothObj := f.c.arena.isSubtype(srcT, f.c.tObject, 32) && f.c.arena.isSubtype(effDst, f.c.tObject, 32)
 				overlapConstraint := effDst != dstT && (f.c.arena.isSubtype(srcT, effDst, 32) || f.c.arena.isSubtype(effDst, srcT, 32))
-				if !bothObj && !overlapConstraint {
+				litOverlap := false
+				if int(srcT) < len(f.c.arena.kinds) && f.c.arena.kinds[srcT] == tkLiteral {
+					var wide uint32 = invalidIRID
+					switch f.c.arena.masks[srcT] {
+					case irMaskString:
+						wide = f.c.tString
+					case irMaskNumber:
+						wide = f.c.tNumber
+					case irMaskBoolean:
+						wide = f.c.tBoolean
+					}
+					if wide != invalidIRID && f.c.arena.isSubtype(effDst, wide, 32) {
+						litOverlap = true
+					}
+				}
+				if !bothObj && !overlapConstraint && !litOverlap {
 					return 0, false
 				}
 			}
@@ -635,6 +650,8 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if ast.IsIdentifier(spa.Expression) && ast.IsIdentifier(spa.Name()) {
 					el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+spa.Expression.Text()+"."+spa.Name().Text()), 32)
 				}
+			} else if !ok && idx == f.c.tSymbol && ast.IsIdentifier(ea.ArgumentExpression) {
+				el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+ea.ArgumentExpression.Text()), 32)
 			}
 			if !ok || pf&flagReadonly != 0 {
 				return 0, false
@@ -751,6 +768,33 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			return res, true
 		}
+		lhsExpr := ast.SkipParentheses(be.Left)
+		if lhsExpr.Kind == ast.KindAsExpression {
+			lhsT, okL := f.lowerExpr(lhsExpr, depth+1)
+			if !okL {
+				return 0, false
+			}
+			res := rhs
+			if op == ast.KindPlusEqualsToken {
+				if !f.c.arena.checkBinaryOp(bopAdd, lhsT, rhs, 32) {
+					return 0, false
+				}
+				if (int(lhsT) < len(f.c.arena.masks) && f.c.arena.masks[lhsT] == irMaskString) ||
+					(int(rhs) < len(f.c.arena.masks) && f.c.arena.masks[rhs] == irMaskString) {
+					res = f.c.tString
+				} else if f.c.arena.isSubtype(lhsT, f.c.tBigInt, 16) && f.c.arena.isSubtype(rhs, f.c.tBigInt, 16) {
+					res = f.c.tBigInt
+				} else {
+					res = f.c.tNumber
+				}
+			} else {
+				if !f.c.arena.checkBinaryOp(bopArith, lhsT, rhs, 32) {
+					return 0, false
+				}
+				res = f.c.tNumber
+			}
+			return res, true
+		}
 		if ast.IsElementAccessExpression(be.Left) {
 			ea := be.Left.AsElementAccessExpression()
 			obj, ok1 := f.lowerExpr(ea.Expression, depth+1)
@@ -864,7 +908,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if op == ast.KindAmpersandAmpersandEqualsToken {
 				return f.c.addUnion(pt, rhs), true
 			}
-			res := f.c.addUnion(f.c.stripNullish(pt, irMaskNullish), rhs)
+			stripped := f.c.stripNullish(pt, irMaskNullish)
+			res := f.c.addUnion(stripped, rhs)
+			if stripped != f.c.tNever && f.c.arena.isSubtype(rhs, stripped, 16) {
+				res = stripped
+			}
 			if key := propAccessKey(be.Left); key != "" {
 				f.setPropNarrow(key, res)
 			}
@@ -889,7 +937,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if op == ast.KindAmpersandAmpersandEqualsToken {
 				return f.c.addUnion(el, rhs), true
 			}
-			return f.c.addUnion(f.c.stripNullish(el, irMaskNullish), rhs), true
+			stripped := f.c.stripNullish(el, irMaskNullish)
+			if stripped != f.c.tNever && f.c.arena.isSubtype(rhs, stripped, 16) {
+				return stripped, true
+			}
+			return f.c.addUnion(stripped, rhs), true
 		}
 		if !ast.IsIdentifier(be.Left) {
 			return 0, false
@@ -962,6 +1014,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			return f.c.tAny, true
 		}
 		if f.c.arena.isSubtype(rt, lhs, 16) {
+			return lhs, true
+		}
+		if int(rt) < len(f.c.arena.kinds) && f.c.arena.kinds[rt] == tkArray && f.c.arena.dataA[rt] == f.c.tNever &&
+			int(lhs) < len(f.c.arena.kinds) && f.c.arena.kinds[lhs] == tkRecord && f.c.arena.dataB[lhs] == 1 &&
+			f.c.arena.propKeys[f.c.arena.dataA[lhs]] == keyIndexNumber {
 			return lhs, true
 		}
 		if f.c.arena.isSubtype(lhs, rt, 16) {
@@ -2902,6 +2959,9 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		bodyPT := pt
 		if pd.DotDotDotToken != nil {
 			hasRest = true
+			if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkArray {
+				pt = f.c.arena.dataA[pt]
+			}
 		} else if p.QuestionToken() != nil || p.Initializer() != nil {
 			pt = f.c.addUnion(pt, f.c.tUndefined)
 			if p.QuestionToken() != nil && p.Initializer() == nil {
@@ -2913,7 +2973,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if isObjBind {
 			for _, elem := range p.Name().Elements() {
 				be := elem.AsBindingElement()
-				if be.DotDotDotToken != nil || !ast.IsIdentifier(be.Name()) {
+				if be.DotDotDotToken != nil || be.Name() == nil || !ast.IsIdentifier(be.Name()) {
 					return 0, false
 				}
 				propName := be.Name().Text()
@@ -2953,7 +3013,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 					continue
 				}
 				be := elem.AsBindingElement()
-				if be.DotDotDotToken != nil || !ast.IsIdentifier(be.Name()) {
+				if be.DotDotDotToken != nil || be.Name() == nil || !ast.IsIdentifier(be.Name()) {
 					return 0, false
 				}
 				elT, _, okE := f.c.checkIndexDist(bodyPT, f.c.addNumberLiteral(strconv.Itoa(idxEl)), 0)
@@ -3098,6 +3158,16 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 					irTrace(f.c.file, "    FAIL sub: %d(k=%d a=%d b=%d m=%d) not <: %d(k=%d a=%d b=%d m=%d)",
 						a, f.c.arena.kinds[a], f.c.arena.dataA[a], f.c.arena.dataB[a], f.c.arena.masks[a],
 						b, f.c.arena.kinds[b], f.c.arena.dataA[b], f.c.arena.dataB[b], f.c.arena.masks[b])
+					if f.c.arena.kinds[a] == tkFunction && f.c.arena.kinds[b] == tkFunction {
+						sa, sb := f.c.arena.dataA[a], f.c.arena.dataA[b]
+						ca, cb := f.c.arena.dataB[a], f.c.arena.dataB[b]
+						ra, rb := f.c.arena.elems[sa+ca], f.c.arena.elems[sb+cb]
+						irTrace(f.c.file, "      ret: %d(k=%d) <: %d(k=%d) = %v", ra, f.c.arena.kinds[ra], rb, f.c.arena.kinds[rb], f.c.arena.isSubtype(ra, rb, 32))
+						for pi := uint32(0); pi < ca && pi < cb; pi++ {
+							pa, pb := f.c.arena.elems[sa+pi], f.c.arena.elems[sb+pi]
+							irTrace(f.c.file, "      p[%d]: %d(k=%d) <: %d(k=%d) = %v", pi, pb, f.c.arena.kinds[pb], pa, f.c.arena.kinds[pa], f.c.arena.isSubtype(pb, pa, 32))
+						}
+					}
 				}
 			}
 		}
@@ -3162,7 +3232,7 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 			return c.tAny, 0, true
 		}
 	}
-	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkPrim && c.arena.masks[obj] == irMaskString &&
+	if int(obj) < len(c.arena.kinds) && (c.arena.kinds[obj] == tkPrim || c.arena.kinds[obj] == tkLiteral) && c.arena.masks[obj] == irMaskString &&
 		c.arena.isSubtype(idx, c.tNumber, 32) {
 		return c.tString, flagReadonly, true
 	}

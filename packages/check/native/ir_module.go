@@ -499,18 +499,34 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		}
 	}
 	checkedFns := map[*ast.Node]bool{}
-	for _, stmt := range f.Statements.Nodes {
-		if stmt.Kind == ast.KindFunctionDeclaration && stmt.Body() != nil && stmt.Type() == nil {
-			if c.checkFunctionDecl(stmt) {
-				checkedFns[stmt] = true
+	for pass := 0; pass < 3; pass++ {
+		progress := false
+		for _, stmt := range f.Statements.Nodes {
+			if stmt.Kind == ast.KindFunctionDeclaration && stmt.Body() != nil && stmt.Type() == nil && !checkedFns[stmt] {
+				if c.checkFunctionDecl(stmt) {
+					checkedFns[stmt] = true
+					progress = true
+				}
 			}
 		}
-	}
-	for _, stmt := range f.Statements.Nodes {
-		if stmt.Kind == ast.KindVariableStatement && !checkedVars[stmt] {
-			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
-				checkedVars[stmt] = true
+		for _, stmt := range f.Statements.Nodes {
+			if stmt.Kind == ast.KindVariableStatement && !checkedVars[stmt] {
+				prevOps := len(modCtx.prog.opKinds)
+				prevSlot := *modCtx.nextSlot
+				if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+					checkedVars[stmt] = true
+					progress = true
+				} else {
+					modCtx.prog.opKinds = modCtx.prog.opKinds[:prevOps]
+					modCtx.prog.opA = modCtx.prog.opA[:prevOps]
+					modCtx.prog.opB = modCtx.prog.opB[:prevOps]
+					modCtx.prog.opC = modCtx.prog.opC[:prevOps]
+					*modCtx.nextSlot = prevSlot
+				}
 			}
+		}
+		if !progress {
+			break
 		}
 	}
 
@@ -1376,6 +1392,20 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		c.valCache[decl] = t
 		return t, true
+	case ast.KindImportSpecifier:
+		impDecl := decl.Parent
+		for impDecl != nil && !ast.IsImportDeclaration(impDecl) {
+			impDecl = impDecl.Parent
+		}
+		if impDecl != nil {
+			spec := impDecl.AsImportDeclaration().ModuleSpecifier
+			if target := resolvedLocalTarget(c.program, f, spec, c.augmented, false); target != nil {
+				orig := originalName(decl)
+				if orig != "" {
+					return c.resolveExportValueType(target, orig)
+				}
+			}
+		}
 	case ast.KindTypeAliasDeclaration:
 		if decl.Name() != nil && f.Symbol != nil {
 			if sym := f.Symbol.Exports[decl.Name().Text()]; sym != nil {

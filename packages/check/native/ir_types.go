@@ -215,6 +215,21 @@ func (c *irModuleChecker) unwrapPromise(tid uint32) (uint32, bool) {
 			return arg, true
 		}
 	}
+	if c.arena.kinds[tid] == tkUnion {
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		var unwrapped []uint32
+		foundProm := false
+		for i := uint32(0); i < cnt; i++ {
+			m := c.arena.elems[st+i]
+			if u, ok := c.unwrapPromise(m); ok {
+				unwrapped = append(unwrapped, u)
+				foundProm = true
+			}
+		}
+		if foundProm {
+			return c.addUnion(unwrapped...), true
+		}
+	}
 	return 0, false
 }
 
@@ -487,6 +502,9 @@ func (c *irModuleChecker) stripPrimMask(tid uint32, maskToStrip uint64) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return tid
 	}
+	if c.arena.kinds[tid] == tkNominal && c.arena.flags[tid]&flagAlias != 0 && c.arena.dataB[tid] != invalidIRID {
+		tid = c.arena.dataB[tid]
+	}
 	k := c.arena.kinds[tid]
 	if k == tkPrim || k == tkLiteral {
 		m := verifiedExclude(c.arena.masks[tid], maskToStrip)
@@ -552,6 +570,9 @@ func (c *irModuleChecker) stripArrayMembers(tid uint32) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return tid
 	}
+	if c.arena.kinds[tid] == tkNominal && c.arena.flags[tid]&flagAlias != 0 && c.arena.dataB[tid] != invalidIRID {
+		tid = c.arena.dataB[tid]
+	}
 	if c.arena.kinds[tid] == tkArray || c.arena.kinds[tid] == tkTuple {
 		return c.tNever
 	}
@@ -575,6 +596,9 @@ func (c *irModuleChecker) stripArrayMembers(tid uint32) uint32 {
 func (c *irModuleChecker) keepArrayMembers(tid uint32) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return tid
+	}
+	if c.arena.kinds[tid] == tkNominal && c.arena.flags[tid]&flagAlias != 0 && c.arena.dataB[tid] != invalidIRID {
+		tid = c.arena.dataB[tid]
 	}
 	switch c.arena.kinds[tid] {
 	case tkArray, tkTuple:
@@ -1238,6 +1262,17 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		vt, ok := c.lowerTypeNode(f, mt.Type, depth+1)
 		if !ok {
 			return 0, false
+		}
+		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && int(targetT) < len(c.arena.kinds) {
+				eff := targetT
+				if c.arena.kinds[eff] == tkTypeParam && c.arena.dataB[eff] != invalidIRID {
+					eff = c.arena.dataB[eff]
+				}
+				if int(eff) < len(c.arena.kinds) && (c.arena.kinds[eff] == tkArray || c.arena.kinds[eff] == tkTuple) {
+					return c.arena.addNode(tkArray, 0, 0, vt, 0), true
+				}
+			}
 		}
 		return c.addRecordKeys([]uint32{keyIndexString}, []uint32{vt}, []uint8{0}), true
 	case ast.KindTemplateLiteralType:
