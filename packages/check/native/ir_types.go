@@ -313,7 +313,7 @@ func (c *irModuleChecker) initStdlibTypes() {
 }
 
 func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth int) (uint32, bool) {
-	if n == nil || depth > 24 {
+	if n == nil || depth > 96 {
 		return 0, false
 	}
 	switch n.Kind {
@@ -418,9 +418,20 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if !ok1 || !ok2 {
 			return 0, false
 		}
-		// If either checkT or extT involves a type parameter, validate BOTH branches!
-		if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+		// If either checkT or extT involves a type parameter (or infer), validate BOTH branches,
+		// narrowing CheckType to ExtendsType inside TrueType when CheckType is a type param!
+		if c.containsTypeParam(checkT) || c.containsTypeParam(extT) {
+			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
+				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+				if oldTP, isTP := newEnv[tpName]; isTP {
+					newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], extT)
+				}
+			}
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
+			// Restore pre-narrowed env for FalseType
+			for k, v := range prevEnv {
+				newEnv[k] = v
+			}
 			t2, okF := c.lowerTypeNode(f, ct.FalseType, depth+1)
 			if !okT || !okF {
 				return 0, false
@@ -475,10 +486,14 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if tid, ok := c.lookupBuiltinGlobal(name); ok {
 				return tid, true
 			}
-			// Check local variable declaration in `f`
-			if f != nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) == 1 {
-				if tid, ok := c.resolveDeclValueType(f, f.Locals[name].Declarations[0]); ok {
-					return tid, true
+			// Check local variable declaration in `f` (including merged `const x; type x = typeof x`).
+			if f != nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) >= 1 {
+				for _, d := range f.Locals[name].Declarations {
+					if ast.IsVariableDeclaration(d) || ast.IsFunctionDeclaration(d) || ast.IsClassDeclaration(d) {
+						if tid, ok := c.resolveDeclValueType(f, d); ok {
+							return tid, true
+						}
+					}
 				}
 			}
 		}
@@ -495,7 +510,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 		}
 		symID := c.internKey("infer:" + it.TypeParameter.Name().Text())
-		tid := c.arena.addNode(tkTypeParam, 0, 0, symID, constraintTID)
+		tid := c.arena.addNode(tkTypeParam, flagOptional, 0, symID, constraintTID)
 		if c.typeParamEnv != nil {
 			c.typeParamEnv[it.TypeParameter.Name().Text()] = tid
 		}
@@ -586,14 +601,36 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if !ok1 || !ok2 {
 			return 0, false
 		}
+		// Array/Tuple['length'] -> number
+		baseObj := objT
+		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkTypeParam && c.arena.dataB[baseObj] != invalidIRID {
+			baseObj = c.arena.dataB[baseObj]
+		}
+		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskString && c.arena.dataA[idxT] == c.internKey("length") {
+			if int(baseObj) < len(c.arena.kinds) && (c.arena.kinds[baseObj] == tkArray || c.arena.kinds[baseObj] == tkTuple) {
+				return c.tNumber, true
+			}
+		}
+		// Tuple[number] -> union of tuple elements
+		if int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkTuple && idxT == c.tNumber {
+			st, cnt := c.arena.dataA[baseObj], c.arena.dataB[baseObj]
+			if cnt == 0 {
+				return c.tNever, true
+			}
+			return c.addUnion(c.arena.elems[st : st+cnt]...), true
+		}
 		el, pf, ok := c.arena.checkIndex(objT, idxT, 32)
-		if !ok {
-			return 0, false
+		if ok {
+			if pf&flagOptional != 0 {
+				el = c.addUnion(el, c.tUndefined)
+			}
+			return el, true
 		}
-		if pf&flagOptional != 0 {
-			el = c.addUnion(el, c.tUndefined)
+		// Symbolic generic index access `T[K]` only when K itself is a type parameter (never for concrete invalid keys like T['absent']!)
+		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkTypeParam {
+			return c.tUnknown, true
 		}
-		return el, true
+		return 0, false
 	case ast.KindTupleType:
 		elems := n.AsTupleTypeNode().Elements.Nodes
 		members := make([]uint32, 0, len(elems))
@@ -607,6 +644,23 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			} else if el.Kind == ast.KindOptionalType {
 				et = el.Type()
 				opt = true
+			} else if el.Kind == ast.KindRestType && el.Type() != nil && el.Type().Kind == ast.KindInferType {
+				// `...infer tail` inside a tuple has implicit constraint `any[]` (assignable to both mutable & readonly array params)
+				it := el.Type().AsInferTypeNode()
+				tp := it.TypeParameter.AsTypeParameterDeclaration()
+				constraintTID := c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+				if tp.Constraint != nil {
+					if ct, ok := c.lowerTypeNode(f, tp.Constraint, depth+1); ok {
+						constraintTID = ct
+					}
+				}
+				symID := c.internKey("infer:" + it.TypeParameter.Name().Text())
+				tid := c.arena.addNode(tkTypeParam, 0, 0, symID, constraintTID)
+				if c.typeParamEnv != nil {
+					c.typeParamEnv[it.TypeParameter.Name().Text()] = tid
+				}
+				members = append(members, tid)
+				continue
 			}
 			tid, ok := c.lowerTypeNode(f, et, depth+1)
 			if !ok {
@@ -726,6 +780,11 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 			keyT, ok1 := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			valT, ok2 := c.lowerTypeNode(f, typeArgs[1], depth+1)
 			if !ok1 || !ok2 {
+				return 0, false
+			}
+			// Verify K extends PropertyKey (string | number | symbol) via verified PulsecTypeIR.isSubtype!
+			propKeyT := c.addUnion(c.tString, c.tNumber, c.tSymbol)
+			if !c.arena.isSubtype(keyT, propKeyT, 32) {
 				return 0, false
 			}
 			if keyIDs, ok := c.extractStringLiteralKeyIDs(keyT); ok {
@@ -852,7 +911,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRef(f *ast.SourceFile, name string, ty
 	case "ReadableStream", "WritableStream", "TransformStream", "CompressionStream", "DecompressionStream",
 		"Headers", "Request", "Response", "URL", "URLSearchParams", "AbortSignal", "AbortController",
 		"Blob", "FormData", "Date", "Event", "EventTarget", "CloseEvent", "WebSocket",
-		"Node", "Element", "HTMLElement", "Document", "Window", "CSSStyleDeclaration":
+		"Node", "Element", "HTMLElement", "Document", "Window", "CSSStyleDeclaration",
+		"Generator", "AsyncGenerator", "ReadonlyMap", "ReadonlySet",
+		"Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "SharedArrayBuffer":
 		var argTID uint32 = invalidIRID
 		if len(typeArgs) > 0 {
 			var ok bool
@@ -1065,22 +1127,24 @@ func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Nod
 		for k, v := range prevEnv {
 			newEnv[k] = v
 		}
-		for _, tp := range tps {
-			tpDecl := tp.AsTypeParameterDeclaration()
-			var bound uint32 = c.tUnknown
-			if tpDecl.DefaultType != nil {
-				if dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1); ok {
-					bound = dt
-				}
-			} else if tpDecl.Constraint != nil {
-				if ct, ok := c.lowerTypeNode(f, tpDecl.Constraint, depth+1); ok {
-					bound = ct
-				}
-			}
-			newEnv[tp.Name().Text()] = bound
-		}
 		c.typeParamEnv = newEnv
 		defer func() { c.typeParamEnv = prevEnv }()
+		for _, tp := range tps {
+			tpDecl := tp.AsTypeParameterDeclaration()
+			var constraintTID uint32 = invalidIRID
+			if tpDecl.Constraint != nil {
+				if ct, ok := c.lowerTypeNode(f, tpDecl.Constraint, depth+1); ok {
+					constraintTID = ct
+				}
+			}
+			if tpDecl.DefaultType != nil {
+				if dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1); ok {
+					newEnv[tp.Name().Text()] = dt
+					continue
+				}
+			}
+			newEnv[tp.Name().Text()] = c.arena.addNode(tkTypeParam, 0, 0, c.internKey("sig:"+tp.Name().Text()), constraintTID)
+		}
 	}
 	params := sigNode.Parameters()
 	pTIDs := make([]uint32, 0, len(params))
@@ -1132,6 +1196,40 @@ func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Nod
 	return c.addFuncType(pTIDs, req, rt, hasRest), true
 }
 
+func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32, bool) {
+	if name == nil {
+		return 0, false
+	}
+	if ast.IsIdentifier(name) || ast.IsStringLiteral(name) || ast.IsNumericLiteral(name) {
+		return c.internKey(name.Text()), true
+	}
+	if name.Kind == ast.KindComputedPropertyName {
+		expr := name.AsComputedPropertyName().Expression
+		if expr == nil {
+			return 0, false
+		}
+		if ast.IsIdentifier(expr) {
+			if f == c.file {
+				c.importUsed[expr.Text()] = true
+			}
+			return c.internKey("sym:" + expr.Text()), true
+		}
+		if ast.IsPropertyAccessExpression(expr) {
+			pa := expr.AsPropertyAccessExpression()
+			if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+				if f == c.file {
+					c.importUsed[pa.Expression.Text()] = true
+				}
+				return c.internKey("sym:" + pa.Expression.Text() + "." + pa.Name().Text()), true
+			}
+		}
+		if ast.IsStringLiteral(expr) {
+			return c.internKey(expr.Text()), true
+		}
+	}
+	return 0, false
+}
+
 func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, depth int) (uint32, bool) {
 	var pKeys []uint32
 	var pTIDs []uint32
@@ -1140,12 +1238,12 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 		switch m.Kind {
 		case ast.KindPropertySignature:
 			ps := m.AsPropertySignatureDeclaration()
-			if !ast.IsIdentifier(ps.Name()) && !ast.IsStringLiteral(ps.Name()) {
+			kid, ok := c.memberKeyID(f, ps.Name())
+			if !ok {
 				return 0, false
 			}
 			pt := c.tAny
 			if ps.Type != nil {
-				var ok bool
 				pt, ok = c.lowerTypeNode(f, ps.Type, depth+1)
 				if !ok {
 					return 0, false
@@ -1158,12 +1256,13 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if hasModifier(m, ast.KindReadonlyKeyword) {
 				fl |= flagReadonly
 			}
-			pKeys = append(pKeys, c.internKey(ps.Name().Text()))
+			pKeys = append(pKeys, kid)
 			pTIDs = append(pTIDs, pt)
 			pFlags = append(pFlags, fl)
 		case ast.KindMethodSignature:
 			ms := m.AsMethodSignatureDeclaration()
-			if !ast.IsIdentifier(ms.Name()) && !ast.IsStringLiteral(ms.Name()) {
+			kid, ok := c.memberKeyID(f, ms.Name())
+			if !ok {
 				return 0, false
 			}
 			ft, ok := c.lowerSignatureType(f, m, ms.Type, depth+1)
@@ -1174,9 +1273,27 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if ms.QuestionToken() != nil {
 				fl |= flagOptional
 			}
-			pKeys = append(pKeys, c.internKey(ms.Name().Text()))
+			pKeys = append(pKeys, kid)
 			pTIDs = append(pTIDs, ft)
 			pFlags = append(pFlags, fl)
+		case ast.KindCallSignature:
+			cs := m.AsCallSignatureDeclaration()
+			ft, ok := c.lowerSignatureType(f, m, cs.Type, depth+1)
+			if !ok {
+				return 0, false
+			}
+			pKeys = append(pKeys, c.internKey("__call"))
+			pTIDs = append(pTIDs, ft)
+			pFlags = append(pFlags, 0)
+		case ast.KindConstructSignature:
+			cs := m.AsConstructSignatureDeclaration()
+			ft, ok := c.lowerSignatureType(f, m, cs.Type, depth+1)
+			if !ok {
+				return 0, false
+			}
+			pKeys = append(pKeys, c.internKey("__new"))
+			pTIDs = append(pTIDs, ft)
+			pFlags = append(pFlags, 0)
 		case ast.KindIndexSignature:
 			isig := m.AsIndexSignatureDeclaration()
 			params := m.Parameters()
@@ -1203,6 +1320,33 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
+}
+
+func (c *irModuleChecker) containsTypeParam(tid uint32) bool {
+	if int(tid) >= len(c.arena.kinds) {
+		return false
+	}
+	switch c.arena.kinds[tid] {
+	case tkTypeParam:
+		return true
+	case tkArray:
+		return c.containsTypeParam(c.arena.dataA[tid])
+	case tkTuple, tkUnion, tkIntersection:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		for i := uint32(0); i < cnt; i++ {
+			if c.containsTypeParam(c.arena.elems[st+i]) {
+				return true
+			}
+		}
+	case tkFunction:
+		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+		for i := uint32(0); i <= cnt; i++ {
+			if c.containsTypeParam(c.arena.elems[st+i]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
@@ -1398,9 +1542,14 @@ func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string,
 		}
 		return d, target
 	}
-	// Multi-declaration export (e.g. overloaded functions)
+	// Multi-declaration export (e.g. merged value+type `const foo; type foo` or overloaded functions).
 	if target.Symbol != nil {
 		if sym := target.Symbol.Exports[name]; sym != nil && len(sym.Declarations) > 0 {
+			for _, d := range sym.Declarations {
+				if d.Kind == ast.KindTypeAliasDeclaration || d.Kind == ast.KindInterfaceDeclaration || d.Kind == ast.KindClassDeclaration {
+					return d, target
+				}
+			}
 			return sym.Declarations[0], target
 		}
 	}
@@ -1421,22 +1570,31 @@ func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string,
 }
 
 func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
-	if f == nil || depth > 24 {
+	if f == nil || depth > 96 {
 		return 0, false
 	}
 	decl, declFile := c.resolveExportDecl(f, name, 0)
-	if decl == nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) == 1 {
-		d := f.Locals[name].Declarations[0]
-		if ast.IsImportSpecifier(d) {
-			impDecl := d.Parent.Parent.Parent
+	if decl == nil && f.Locals[name] != nil && len(f.Locals[name].Declarations) >= 1 {
+		var chosen *ast.Node
+		for _, d := range f.Locals[name].Declarations {
+			if d.Kind == ast.KindTypeAliasDeclaration || d.Kind == ast.KindInterfaceDeclaration || d.Kind == ast.KindClassDeclaration || ast.IsImportSpecifier(d) {
+				chosen = d
+				break
+			}
+		}
+		if chosen == nil {
+			chosen = f.Locals[name].Declarations[0]
+		}
+		if ast.IsImportSpecifier(chosen) {
+			impDecl := chosen.Parent.Parent.Parent
 			if ast.IsImportDeclaration(impDecl) {
 				target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
 				if target != nil {
-					decl, declFile = c.resolveExportDecl(target, originalName(d), 0)
+					decl, declFile = c.resolveExportDecl(target, originalName(chosen), 0)
 				}
 			}
 		} else {
-			decl = d
+			decl = chosen
 			declFile = f
 		}
 	}
@@ -1489,9 +1647,17 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 				return 0, false
 			}
 			// Verify generic constraint via PulsecTypeIR.isSubtype!
+			// For unconstrained `infer X` (marked with flagOptional on tkTypeParam), TypeScript
+			// infers X's implicit constraint from the target parameter's constraint.
 			if tpDecl.Constraint != nil {
 				constraintTID, ok := c.lowerTypeNode(declFile, tpDecl.Constraint, depth+1)
-				if !ok || !c.arena.isSubtype(argTID, constraintTID, 32) {
+				if !ok {
+					return 0, false
+				}
+				if int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
+					c.arena.flags[argTID]&flagOptional != 0 && c.arena.dataB[argTID] == invalidIRID {
+					c.arena.dataB[argTID] = constraintTID
+				} else if !c.arena.isSubtype(argTID, constraintTID, 32) {
 					return 0, false
 				}
 			}
@@ -1504,13 +1670,22 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 	switch decl.Kind {
 	case ast.KindTypeAliasDeclaration:
 		// Guard against direct or mutual recursion (e.g. JSONObject <-> JSONArray, Pattern <-> ObjectOrArrayPattern).
+		// Reject unguarded direct self-reference (e.g. `type A = string | A`, TS2456) by requiring depth > startDepth+1
+		// or only allowing cycle break when inside a structural container.
 		if prev, active := c.resolving[decl]; active {
+			if c.directAlias[decl] {
+				return 0, false
+			}
 			return prev, true
 		}
 		placeholder := c.internNominal("alias:"+name, invalidIRID, invalidIRID)
 		c.resolving[decl] = placeholder
+		if decl.Type() != nil && (decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
+			c.directAlias[decl] = true
+		}
 		tid, ok := c.lowerTypeNode(declFile, decl.Type(), depth+1)
 		delete(c.resolving, decl)
+		delete(c.directAlias, decl)
 		if !ok {
 			return 0, false
 		}
@@ -1520,12 +1695,17 @@ func (c *irModuleChecker) resolveDeclaredType(f *ast.SourceFile, name string, ty
 		}
 		return tid, true
 	case ast.KindInterfaceDeclaration:
+		if prev, active := c.resolving[decl]; active {
+			return prev, true
+		}
 		// Reserve a nominal placeholder before recursing so self-referential interfaces (fluent builders) terminate.
 		placeholder := c.internNominal(name, invalidIRID, invalidIRID)
+		c.resolving[decl] = placeholder
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
 		}
 		recTID, ok := c.lowerInterface(declFile, decl, depth+1)
+		delete(c.resolving, decl)
 		if !ok {
 			if len(typeArgs) == 0 && len(tps) == 0 {
 				delete(c.typeCache, decl)
@@ -1607,7 +1787,7 @@ func (c *irModuleChecker) resolveNamespace(f *ast.SourceFile, nsName string) *as
 }
 
 func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, depth int) (uint32, bool) {
-	if depth > 24 {
+	if depth > 96 {
 		return 0, false
 	}
 	var pKeys []uint32
@@ -1619,19 +1799,18 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			switch m.Kind {
 			case ast.KindPropertySignature:
 				ps := m.AsPropertySignatureDeclaration()
-				if !ast.IsIdentifier(ps.Name()) && !ast.IsStringLiteral(ps.Name()) {
+				kid, ok := c.memberKeyID(file, ps.Name())
+				if !ok {
 					return false
 				}
-				kid := c.internKey(ps.Name().Text())
 				if _, exists := seen[kid]; exists {
 					continue
 				}
 				pt := c.tAny
 				if ps.Type != nil {
-					var ok bool
 					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
 					if !ok {
-						irTrace(file, "interface prop %s failed", ps.Name().Text())
+						irTrace(file, "interface prop failed")
 						return false
 					}
 				}
@@ -1648,10 +1827,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				pFlags = append(pFlags, fl)
 			case ast.KindMethodSignature:
 				ms := m.AsMethodSignatureDeclaration()
-				if !ast.IsIdentifier(ms.Name()) && !ast.IsStringLiteral(ms.Name()) {
+				kid, ok := c.memberKeyID(file, ms.Name())
+				if !ok {
 					return false
 				}
-				kid := c.internKey(ms.Name().Text())
 				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
 				if !ok {
 					return false
@@ -1669,6 +1848,24 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				pKeys = append(pKeys, kid)
 				pTIDs = append(pTIDs, ft)
 				pFlags = append(pFlags, fl)
+				case ast.KindCallSignature:
+				cs := m.AsCallSignatureDeclaration()
+				ft, ok := c.lowerSignatureType(file, m, cs.Type, depth+1)
+				if !ok {
+					return false
+				}
+				pKeys = append(pKeys, c.internKey("__call"))
+				pTIDs = append(pTIDs, ft)
+				pFlags = append(pFlags, 0)
+			case ast.KindConstructSignature:
+				cs := m.AsConstructSignatureDeclaration()
+				ft, ok := c.lowerSignatureType(file, m, cs.Type, depth+1)
+				if !ok {
+					return false
+				}
+				pKeys = append(pKeys, c.internKey("__new"))
+				pTIDs = append(pTIDs, ft)
+				pFlags = append(pFlags, 0)
 			case ast.KindIndexSignature:
 				isig := m.AsIndexSignatureDeclaration()
 				params := m.Parameters()

@@ -289,6 +289,9 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 		return tid, true
 	}
 	if decl := f.c.imported[name]; decl != nil {
+		if f.c.importTypeOnly[name] {
+			return 0, false
+		}
 		f.c.importUsed[name] = true
 		return f.c.resolveDeclValueType(f.c.importFile[name], decl)
 	}
@@ -519,15 +522,26 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 			}
 			setProp(f.c.internKey(k), vt, 0)
 		case ast.KindPropertyAssignment:
-			if !ast.IsIdentifier(prop.Name()) && !ast.IsStringLiteral(prop.Name()) {
+			var kid uint32
+			if prop.Name().Kind == ast.KindComputedPropertyName {
+				if _, ok := f.lowerExpr(prop.Name().AsComputedPropertyName().Expression, depth+1); !ok {
+					return 0, false
+				}
+				var ok bool
+				kid, ok = f.c.memberKeyID(f.c.file, prop.Name())
+				if !ok {
+					return 0, false
+				}
+			} else if ast.IsIdentifier(prop.Name()) || ast.IsStringLiteral(prop.Name()) || ast.IsNumericLiteral(prop.Name()) {
+				kid = f.c.internKey(prop.Name().Text())
+			} else {
 				return 0, false
 			}
-			k := prop.Name().Text()
 			vt, ok := f.lowerExpr(prop.Initializer(), depth+1)
 			if !ok {
 				return 0, false
 			}
-			setProp(f.c.internKey(k), vt, 0)
+			setProp(kid, vt, 0)
 		default:
 			return 0, false
 		}

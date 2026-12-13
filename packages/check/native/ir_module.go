@@ -56,12 +56,14 @@ type irModuleChecker struct {
 	nominals     map[string]uint32
 	typeCache      map[*ast.Node]uint32
 	resolving      map[*ast.Node]uint32
+	directAlias    map[*ast.Node]bool
 	valCache       map[*ast.Node]uint32
 	typeParamEnv map[string]uint32
 	namespaces   map[string]*ast.SourceFile
-	imported     map[string]*ast.Node
-	importFile   map[string]*ast.SourceFile
-	importUsed   map[string]bool
+	imported       map[string]*ast.Node
+	importFile     map[string]*ast.SourceFile
+	importUsed     map[string]bool
+	importTypeOnly map[string]bool
 	moduleVals     map[string]uint32
 	builtins       map[string]uint32
 	classInfos     map[string]*irClassInfo
@@ -98,12 +100,14 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		nominals:     map[string]uint32{},
 		typeCache:    map[*ast.Node]uint32{},
 		resolving:    map[*ast.Node]uint32{},
+		directAlias:  map[*ast.Node]bool{},
 		valCache:     map[*ast.Node]uint32{},
 		typeParamEnv: map[string]uint32{},
 		namespaces:   map[string]*ast.SourceFile{},
-		imported:     map[string]*ast.Node{},
-		importFile:   map[string]*ast.SourceFile{},
-		importUsed:   map[string]bool{},
+		imported:       map[string]*ast.Node{},
+		importFile:     map[string]*ast.SourceFile{},
+		importUsed:     map[string]bool{},
+		importTypeOnly: map[string]bool{},
 		moduleVals:   map[string]uint32{},
 		builtins:     map[string]uint32{},
 		classInfos:   map[string]*irClassInfo{},
@@ -152,35 +156,64 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		return false
 	}
 
-	// Pass 1: register top-level type aliases, interfaces, and function signatures.
+	// Pass 0: register simple top-level consts so `type X = typeof X` works in Pass 1.
+	modProg := stmtProgram{}
+	modVars := map[string]*irVar{}
+	nextModSlot := uint32(0)
+	reqUse := uint32(0)
+	if p.Options().NoUnusedLocals.IsTrue() {
+		reqUse = uint32(vfRequireUsed)
+	}
+	modCtx := &irFuncCtx{
+		c:        c,
+		prog:     &modProg,
+		vars:     modVars,
+		nextSlot: &nextModSlot,
+		reqUse:   0,
+	}
+
+	// Pass 1: register top-level type aliases, interfaces, classes, and function signatures.
 	// Overloaded functions share a name and become an intersection of tkFunction nodes.
 	overloads := map[string][]uint32{}
+	checkedVars := map[*ast.Node]bool{}
 	for _, stmt := range f.Statements.Nodes {
 		switch stmt.Kind {
+		case ast.KindVariableStatement:
+			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+				checkedVars[stmt] = true
+			}
 		case ast.KindTypeAliasDeclaration:
 			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
 			if !ok {
 				irTrace(f, "generic top-level type alias %s params failed", stmt.Name().Text())
 				return false
 			}
-			_, ok = c.lowerTypeNode(f, stmt.Type(), 0)
+			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.resolving[stmt] = placeholder
+			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
+			delete(c.resolving, stmt)
 			c.typeParamEnv = prev
 			if !ok {
 				irTrace(f, "top-level type alias %s failed", stmt.Name().Text())
 				return false
 			}
+			c.arena.dataB[placeholder] = tid
 		case ast.KindInterfaceDeclaration:
 			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
 			if !ok {
 				irTrace(f, "generic top-level interface %s params failed", stmt.Name().Text())
 				return false
 			}
-			_, ok = c.lowerInterface(f, stmt, 0)
+			placeholder := c.internNominal(stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.resolving[stmt] = placeholder
+			tid, ok := c.lowerInterface(f, stmt, 0)
+			delete(c.resolving, stmt)
 			c.typeParamEnv = prev
 			if !ok {
 				irTrace(f, "top-level interface %s failed", stmt.Name().Text())
 				return false
 			}
+			c.arena.dataB[placeholder] = tid
 		case ast.KindClassDeclaration:
 			if !c.registerClassDecl(stmt) {
 				irTrace(f, "registerClassDecl failed: %v", stmt.Name())
@@ -208,21 +241,6 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	}
 
 	// Pass 2: check every top-level statement in the module.
-	modProg := stmtProgram{}
-	modVars := map[string]*irVar{}
-	nextModSlot := uint32(0)
-	reqUse := uint32(0)
-	if p.Options().NoUnusedLocals.IsTrue() {
-		reqUse = uint32(vfRequireUsed)
-	}
-	modCtx := &irFuncCtx{
-		c:        c,
-		prog:     &modProg,
-		vars:     modVars,
-		nextSlot: &nextModSlot,
-		reqUse:   0, // exported or referenced module vars checked separately
-	}
-
 	checkedDecls := 0
 	for _, stmt := range f.Statements.Nodes {
 		switch stmt.Kind {
@@ -264,7 +282,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			checkedDecls++
 		case ast.KindVariableStatement:
-			if !c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+			if !checkedVars[stmt] && !c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
 				irTrace(f, "checkTopLevelVarStmt failed")
 				return false
 			}
@@ -389,7 +407,7 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 				declTID = initTID
 			}
 		} else {
-			if !isLet || d.Type() == nil {
+			if d.Type() == nil || (!isLet && !hasModifier(stmt, ast.KindDeclareKeyword)) {
 				return false
 			}
 			initTID = declTID
@@ -439,6 +457,7 @@ func (c *irModuleChecker) loadImports() bool {
 			c.importFile[localName] = target
 			if clause.IsTypeOnly() {
 				c.importUsed[localName] = true
+				c.importTypeOnly[localName] = true
 			}
 		}
 		if clause.NamedBindings == nil {
@@ -471,6 +490,7 @@ func (c *irModuleChecker) loadImports() bool {
 			c.importFile[localName] = declFile
 			if is.IsTypeOnly || clause.IsTypeOnly() {
 				c.importUsed[localName] = true
+				c.importTypeOnly[localName] = true
 			}
 		}
 	}
@@ -570,6 +590,17 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				if bt, ok := c.lowerBuiltinTypeRef(f, init.AsNewExpression().Expression.Text(), nil, 0); ok {
 					c.valCache[decl] = bt
 					return bt, true
+				}
+			}
+			if init.Kind == ast.KindCallExpression {
+				ce := init.AsCallExpression()
+				if ast.IsIdentifier(ce.Expression) && ce.Expression.Text() == "Symbol" {
+					c.valCache[decl] = c.tSymbol
+					return c.tSymbol, true
+				}
+				if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) && ce.Expression.Expression().Text() == "Symbol" {
+					c.valCache[decl] = c.tSymbol
+					return c.tSymbol, true
 				}
 			}
 		}
