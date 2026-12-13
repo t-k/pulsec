@@ -2064,6 +2064,12 @@ func (c *irModuleChecker) lowerConstValueExpr(f *ast.SourceFile, e *ast.Node, de
 		return c.addBoolLiteral(false), true
 	case ast.KindNullKeyword:
 		return c.tNull, true
+	case ast.KindAsExpression:
+		ae := e.AsAsExpression()
+		if ae.Type.Kind == ast.KindTypeReference && ast.IsIdentifier(ae.Type.AsTypeReferenceNode().TypeName) && ae.Type.AsTypeReferenceNode().TypeName.Text() == "const" {
+			return c.lowerConstValueExpr(f, ae.Expression, depth+1)
+		}
+		return c.lowerTypeNode(f, ae.Type, 0)
 	case ast.KindArrayLiteralExpression:
 		elems := e.AsArrayLiteralExpression().Elements.Nodes
 		members := make([]uint32, 0, len(elems))

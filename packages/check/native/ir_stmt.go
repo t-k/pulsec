@@ -2274,7 +2274,27 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		return
 	}
 	v := f.vars[paNode.Expression().Text()]
-	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[v.flowTID] != tkUnion {
+	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) {
+		return
+	}
+	origFlow := v.flowTID
+	unionTID := origFlow
+	var interMembers []uint32
+	interIdx := -1
+	if f.c.arena.kinds[origFlow] == tkIntersection {
+		ist, icnt := f.c.arena.dataA[origFlow], f.c.arena.dataB[origFlow]
+		for ii := uint32(0); ii < icnt; ii++ {
+			em := f.c.arena.elems[ist+ii]
+			if int(em) < len(f.c.arena.kinds) && f.c.arena.kinds[em] == tkUnion {
+				unionTID = em
+				interIdx = int(ii)
+				interMembers = make([]uint32, icnt)
+				copy(interMembers, f.c.arena.elems[ist:ist+icnt])
+				break
+			}
+		}
+	}
+	if int(unionTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[unionTID] != tkUnion {
 		return
 	}
 	var litTID uint32
@@ -2299,7 +2319,7 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		return
 	}
 	propName := paNode.Name().Text()
-	st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	st, cnt := f.c.arena.dataA[unionTID], f.c.arena.dataB[unionTID]
 	var kept []uint32
 	for i := uint32(0); i < cnt; i++ {
 		m := f.c.arena.elems[st+i]
@@ -2323,6 +2343,10 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 	}
 	if len(kept) > 0 {
 		narrowed := f.c.addUnion(kept...)
+		if interIdx >= 0 {
+			interMembers[interIdx] = narrowed
+			narrowed = f.c.addIntersection(interMembers...)
+		}
 		if narrowed != v.flowTID {
 			v.flowTID = narrowed
 			f.prog.emit(opNarrow, v.slot, narrowed, 0)

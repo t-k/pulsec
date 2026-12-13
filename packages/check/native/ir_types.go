@@ -1541,6 +1541,30 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		el, pf, ok := c.checkIndexDist(baseObj, effIdx, 0)
 		if !ok && int(effIdx) < len(c.arena.kinds) && c.arena.kinds[effIdx] == tkLiteral && c.arena.masks[effIdx] == irMaskString {
 			el, pf, ok = c.arena.lookupProp(baseObj, c.arena.dataA[effIdx], 32)
+			if !ok && int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkNominal && c.arena.dataB[baseObj] == invalidIRID {
+				targetKey := c.keyNames[c.arena.dataA[effIdx]]
+				for rDecl, rPH := range c.resolving {
+					if rPH == baseObj && rDecl.Kind == ast.KindInterfaceDeclaration {
+						rFile := ast.GetSourceFileOfNode(rDecl)
+						for _, rm := range rDecl.Members() {
+							if rm.Kind == ast.KindPropertySignature {
+								rps := rm.AsPropertySignatureDeclaration()
+								if rps.Name() != nil && rps.Name().Text() == targetKey && rps.Type != nil {
+									if rpt, okR := c.lowerTypeNode(rFile, rps.Type, depth+1); okR {
+										el = rpt
+										if rps.QuestionToken() != nil {
+											pf = flagOptional
+										}
+										ok = true
+									}
+									break
+								}
+							}
+						}
+						break
+					}
+				}
+			}
 			if !ok && ia.ObjectType != nil && ia.ObjectType.Kind == ast.KindTypeReference &&
 				ast.IsIdentifier(ia.ObjectType.AsTypeReferenceNode().TypeName) {
 				if conTID, okCon := c.typeParamConstraints[ia.ObjectType.AsTypeReferenceNode().TypeName.Text()]; okCon {
@@ -1853,19 +1877,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				return 0, false
 			}
 			if mDecl, mFile := c.resolveLocalNamespaceMember(f, qn.Left.Text(), qn.Right.Text()); mDecl != nil {
-				prevNS := c.currentNS
-				if mDecl.Parent != nil && mDecl.Parent.Parent != nil && mDecl.Parent.Parent.Kind == ast.KindModuleDeclaration {
-					c.currentNS = mDecl.Parent.Parent
-				}
-				var res uint32
-				var ok bool
-				if mDecl.Kind == ast.KindInterfaceDeclaration {
-					res, ok = c.lowerInterface(mFile, mDecl, depth+1)
-				} else if mDecl.Kind == ast.KindTypeAliasDeclaration {
-					res, ok = c.lowerTypeNode(mFile, mDecl.Type(), depth+1)
-				}
-				c.currentNS = prevNS
-				if ok {
+				if res, ok := c.lowerNamespaceMemberType(f, mFile, mDecl, n.TypeArguments(), depth+1); ok {
 					if f == c.file {
 						c.importUsed[qn.Left.Text()] = true
 					}
@@ -4898,10 +4910,26 @@ func (c *irModuleChecker) resolveLocalNamespaceMember(f *ast.SourceFile, nsName,
 				impDecl := d.Parent.Parent.Parent
 				if ast.IsImportDeclaration(impDecl) {
 					if target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true); target != nil {
-						if exp, ef := c.resolveExportDecl(target, originalName(d), 0); exp != nil && exp.Kind == ast.KindModuleDeclaration {
-							nsDecl = exp
-							nsFile = ef
-							break
+						if exp, ef := c.resolveExportDecl(target, originalName(d), 0); exp != nil {
+							if exp.Kind == ast.KindModuleDeclaration {
+								nsDecl = exp
+								nsFile = ef
+								break
+							}
+							if ef != nil && ef.Symbol != nil {
+								if esym := ef.Symbol.Exports[originalName(d)]; esym != nil {
+									for _, ed := range esym.Declarations {
+										if ed.Kind == ast.KindModuleDeclaration {
+											nsDecl = ed
+											nsFile = ef
+											break
+										}
+									}
+									if nsDecl != nil {
+										break
+									}
+								}
+							}
 						}
 					}
 				}
@@ -4941,6 +4969,60 @@ func (c *irModuleChecker) resolveNamespace(f *ast.SourceFile, nsName string) *as
 	return resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
 }
 
+func (c *irModuleChecker) lowerNamespaceMemberType(callerFile, mFile *ast.SourceFile, mDecl *ast.Node, typeArgs []*ast.Node, depth int) (uint32, bool) {
+	prevNS := c.currentNS
+	if mDecl.Parent != nil && mDecl.Parent.Parent != nil && mDecl.Parent.Parent.Kind == ast.KindModuleDeclaration {
+		c.currentNS = mDecl.Parent.Parent
+	}
+	prevEnv := c.typeParamEnv
+	defer func() {
+		c.typeParamEnv = prevEnv
+		c.currentNS = prevNS
+	}()
+	tps := mDecl.TypeParameters()
+	if len(tps) > 0 {
+		if len(typeArgs) > len(tps) {
+			return 0, false
+		}
+		loweredArgs := make([]uint32, len(typeArgs))
+		for i, ta := range typeArgs {
+			var okA bool
+			loweredArgs[i], okA = c.lowerTypeNode(callerFile, ta, depth+1)
+			if !okA {
+				return 0, false
+			}
+		}
+		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+		for k, v := range prevEnv {
+			newEnv[k] = v
+		}
+		c.typeParamEnv = newEnv
+		for i, tp := range tps {
+			tpDecl := tp.AsTypeParameterDeclaration()
+			var argTID uint32
+			if i < len(loweredArgs) {
+				argTID = loweredArgs[i]
+			} else if tpDecl.DefaultType != nil {
+				var okD bool
+				argTID, okD = c.lowerTypeNode(mFile, tpDecl.DefaultType, depth+1)
+				if !okD {
+					return 0, false
+				}
+			} else {
+				return 0, false
+			}
+			newEnv[tp.Name().Text()] = argTID
+		}
+	}
+	if mDecl.Kind == ast.KindInterfaceDeclaration {
+		return c.lowerInterface(mFile, mDecl, depth+1)
+	}
+	if mDecl.Kind == ast.KindTypeAliasDeclaration {
+		return c.lowerTypeNode(mFile, mDecl.Type(), depth+1)
+	}
+	return 0, false
+}
+
 func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, depth int) (uint32, bool) {
 	if depth > 96 {
 		return 0, false
@@ -4949,6 +5031,11 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	var pTIDs []uint32
 	var pFlags []uint8
 	seen := map[uint32]int{}
+	prevThis := c.currentThisTID
+	if ph, okPH := c.resolving[decl]; okPH {
+		c.currentThisTID = ph
+	}
+	defer func() { c.currentThisTID = prevThis }()
 	addProps := func(file *ast.SourceFile, members []*ast.Node) bool {
 		for _, m := range members {
 			switch m.Kind {
@@ -4968,7 +5055,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if ps.Type != nil {
 					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
 					if !ok {
-						irTrace(file, "interface prop failed")
+						irTrace(file, "interface %s prop %s failed", decl.Name().Text(), c.keyNames[kid])
 						return false
 					}
 				}
@@ -5135,7 +5222,13 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		}
 		if len(base.TypeArguments()) > 0 {
 			// Generic base interface/type: resolve declaration in bFile, lower typeArgs in f!
-			bt, ok := c.resolveDeclaredTypeIn(f, bFile, bName, base.TypeArguments(), depth+1)
+			var bt uint32
+			var ok bool
+			if bDecl != nil {
+				bt, ok = c.lowerNamespaceMemberType(f, bFile, bDecl, base.TypeArguments(), depth+1)
+			} else {
+				bt, ok = c.resolveDeclaredTypeIn(f, bFile, bName, base.TypeArguments(), depth+1)
+			}
 			if !ok || int(bt) >= len(c.arena.kinds) {
 				irTrace(f, "lowerInterface: generic base %s failed (ok=%v)", bName, ok)
 				return 0, false
@@ -5224,6 +5317,14 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		}
 		if bDecl == nil {
 			bDecl = uniqueExport(bFile, bName)
+		}
+		if bDecl == nil && bFile.Locals[bName] != nil && len(bFile.Locals[bName].Declarations) > 1 {
+			for _, d := range bFile.Locals[bName].Declarations {
+				if ast.IsInterfaceDeclaration(d) || ast.IsTypeAliasDeclaration(d) {
+					bDecl = d
+					break
+				}
+			}
 		}
 		if bDecl == nil && bFile.Locals[bName] != nil && len(bFile.Locals[bName].Declarations) == 1 {
 			d := bFile.Locals[bName].Declarations[0]
