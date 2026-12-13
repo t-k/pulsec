@@ -404,6 +404,131 @@ fn rec check_call
   }
 }
 
+// Verified type overlap check (for ===/!== TS2367 checks).
+// Distributes over unions: (A | B) overlaps C iff A overlaps C or B overlaps C.
+fn rec types_overlap
+  (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
+  (flags:array U8.t) (#p_f:perm) (#s_f:FStar.Ghost.erased (Seq.seq U8.t))
+  (masks:array S.mask) (#p_m:perm) (#s_m:FStar.Ghost.erased (Seq.seq S.mask))
+  (data_a:array U32.t) (#p_a:perm) (#s_a:FStar.Ghost.erased (Seq.seq U32.t))
+  (data_b:array U32.t) (#p_b:perm) (#s_b:FStar.Ghost.erased (Seq.seq U32.t))
+  (elems:array U32.t) (#p_e:perm) (#s_e:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_keys:array U32.t) (#p_pk:perm) (#s_pk:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_types:array U32.t) (#p_pt:perm) (#s_pt:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_flags:array U8.t) (#p_pf:perm) (#s_pf:FStar.Ghost.erased (Seq.seq U8.t))
+  (n_types:U32.t{U32.v n_types <= Seq.length s_k /\ U32.v n_types <= Seq.length s_f /\
+                 U32.v n_types <= Seq.length s_m /\ U32.v n_types <= Seq.length s_a /\
+                 U32.v n_types <= Seq.length s_b})
+  (n_elems:U32.t{U32.v n_elems <= Seq.length s_e})
+  (n_props:U32.t{U32.v n_props <= Seq.length s_pk /\ U32.v n_props <= Seq.length s_pt /\
+                 U32.v n_props <= Seq.length s_pf})
+  (lhs rhs fuel:U32.t)
+  requires
+    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf
+  returns ok:bool
+  ensures
+    pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+    pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf
+  decreases (U32.v fuel)
+{
+  pts_to_len kinds #p_k #s_k;
+  pts_to_len flags #p_f #s_f;
+  pts_to_len masks #p_m #s_m;
+  pts_to_len data_a #p_a #s_a;
+  pts_to_len data_b #p_b #s_b;
+  pts_to_len elems #p_e #s_e;
+  pts_to_len prop_keys #p_pk #s_pk;
+  pts_to_len prop_types #p_pt #s_pt;
+  pts_to_len prop_flags #p_pf #s_pf;
+  if (fuel = 0ul || not (IR.valid_type_id lhs n_types) || not (IR.valid_type_id rhs n_types)) {
+    false
+  } else {
+    let ab = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                           n_types n_elems n_props lhs rhs fuel;
+    if (ab) {
+      true
+    } else {
+      let ba = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                             n_types n_elems n_props rhs lhs fuel;
+      if (ba) {
+        true
+      } else {
+        let lidx = Size.uint32_to_sizet lhs;
+        let ridx = Size.uint32_to_sizet rhs;
+        let ka = kinds.(lidx);
+        let kb = kinds.(ridx);
+        let ma = masks.(lidx);
+        let mb = masks.(ridx);
+        let da1 = data_a.(lidx);
+        let da2 = data_b.(lidx);
+        let db1 = data_a.(ridx);
+        let db2 = data_b.(ridx);
+        let next_fuel = U32.sub fuel 1ul;
+        if (ka = IR.tk_union) {
+          if (not (IR.range_fits da1 da2 n_elems)) {
+            false
+          } else {
+            let mut i = 0ul;
+            let mut hit = false;
+            while (U32.lt !i da2 && not !hit)
+            invariant exists* (vi:U32.t) (vh:bool).
+              pts_to i vi ** pts_to hit vh **
+              pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+              pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+              pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+              pure (U32.v vi <= U32.v da2)
+            decreases (U32.v da2 - U32.v !i)
+            {
+              let cur = !i;
+              let m = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+              let ok = types_overlap kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                     n_types n_elems n_props m rhs next_fuel;
+              if (ok) {
+                hit := true;
+              };
+              i := U32.add cur 1ul;
+            };
+            !hit
+          }
+        } else if (kb = IR.tk_union) {
+          if (not (IR.range_fits db1 db2 n_elems)) {
+            false
+          } else {
+            let mut i = 0ul;
+            let mut hit = false;
+            while (U32.lt !i db2 && not !hit)
+            invariant exists* (vi:U32.t) (vh:bool).
+              pts_to i vi ** pts_to hit vh **
+              pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+              pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+              pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+              pure (U32.v vi <= U32.v db2)
+            decreases (U32.v db2 - U32.v !i)
+            {
+              let cur = !i;
+              let m = elems.(Size.uint32_to_sizet (U32.add db1 cur));
+              let ok = types_overlap kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                     n_types n_elems n_props lhs m next_fuel;
+              if (ok) {
+                hit := true;
+              };
+              i := U32.add cur 1ul;
+            };
+            !hit
+          }
+        } else if (ka = IR.tk_prim && kb = IR.tk_prim) {
+          not (S.disjoint ma mb)
+        } else {
+          false
+        }
+      }
+    }
+  }
+}
+
 // Verified binary operator type check (including TS2367 overlap check for ===/!==).
 fn check_binary_op
   (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
@@ -449,21 +574,8 @@ fn check_binary_op
     let ma = masks.(Size.uint32_to_sizet lhs);
     let mb = masks.(Size.uint32_to_sizet rhs);
     if (op = bop_eq) {
-      let ab = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                             n_types n_elems n_props lhs rhs fuel;
-      if (ab) {
-        true
-      } else {
-        let ba = IR.is_subtype kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                               n_types n_elems n_props rhs lhs fuel;
-        if (ba) {
-          true
-        } else if (ka = IR.tk_prim && kb = IR.tk_prim) {
-          not (S.disjoint ma mb)
-        } else {
-          false
-        }
-      }
+      types_overlap kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                    n_types n_elems n_props lhs rhs fuel
     } else {
       check_leaf_binary op ka kb ma mb
     }

@@ -24,6 +24,10 @@ bool PulsecTypeIR_valid_type_id(uint32_t id, uint32_t n_types);
 
 uint64_t PulsecTypeIR_intersect(uint64_t a, uint64_t b);
 
+bool PulsecTypeIR_disjoint(uint64_t a, uint64_t b);
+
+bool PulsecTypeIR_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma);
+
 bool PulsecTypeIR_subset(uint64_t a, uint64_t b);
 
 bool

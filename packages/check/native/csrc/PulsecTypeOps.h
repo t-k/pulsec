@@ -32,6 +32,10 @@ PulsecTypeOps_find_prop(
   uint32_t target_key
 );
 
+bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b);
+
+bool PulsecTypeOps_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma);
+
 bool
 PulsecTypeOps_leaf_subtype(
   uint8_t ka,
@@ -107,7 +111,24 @@ PulsecTypeOps_check_index(
   uint8_t *out_flags0
 );
 
-bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b);
+bool
+PulsecTypeOps_types_overlap(
+  uint8_t *kinds,
+  uint8_t *flags,
+  uint64_t *masks,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t *prop_types,
+  uint8_t *prop_flags,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t lhs,
+  uint32_t rhs,
+  uint32_t fuel
+);
 
 bool PulsecTypeOps_both_prim_sub(uint64_t lma, uint64_t lmb, uint64_t target);
 

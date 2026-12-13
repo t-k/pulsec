@@ -80,6 +80,20 @@ PulsecTypeOps_find_prop(
   }
 }
 
+bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b)
+{
+  uint64_t r = PulsecTypeOps_intersect(a, b);
+  return r == 0ULL;
+}
+
+bool PulsecTypeOps_non_nullish_for_empty_obj(uint8_t ka, uint64_t ma)
+{
+  if (ka == 3U || ka == 4U)
+    return PulsecTypeOps_disjoint(ma, 7ULL);
+  else
+    return ka == 5U || ka == 6U || ka == 9U || ka == 10U || ka == 11U;
+}
+
 bool
 PulsecTypeOps_leaf_subtype(
   uint8_t ka,
@@ -102,6 +116,8 @@ PulsecTypeOps_leaf_subtype(
     return !(kb == 0U);
   else if (ka == 2U)
     return false;
+  else if (kb == 9U && db2 == 0U)
+    return PulsecTypeOps_non_nullish_for_empty_obj(ka, ma);
   else if (ka == 3U && kb == 3U)
     return PulsecTypeOps_subset(ma, mb);
   else if (ka == 4U && kb == 4U)
@@ -1079,10 +1095,174 @@ PulsecTypeOps_check_index(
   KRML_HOST_EXIT(255U);
 }
 
-bool PulsecTypeOps_disjoint(uint64_t a, uint64_t b)
+bool
+PulsecTypeOps_types_overlap(
+  uint8_t *kinds,
+  uint8_t *flags,
+  uint64_t *masks,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t *prop_types,
+  uint8_t *prop_flags,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t lhs,
+  uint32_t rhs,
+  uint32_t fuel
+)
 {
-  uint64_t r = PulsecTypeOps_intersect(a, b);
-  return r == 0ULL;
+  if
+  (
+    fuel == 0U || !PulsecTypeOps_valid_type_id(lhs, n_types) ||
+      !PulsecTypeOps_valid_type_id(rhs,
+        n_types)
+  )
+    return false;
+  else
+  {
+    bool
+    ab =
+      PulsecTypeOps_is_subtype(kinds,
+        flags,
+        masks,
+        data_a,
+        data_b,
+        elems,
+        prop_keys,
+        prop_types,
+        prop_flags,
+        n_types,
+        n_elems,
+        n_props,
+        lhs,
+        rhs,
+        fuel);
+    if (ab)
+      return true;
+    else
+    {
+      bool
+      ba =
+        PulsecTypeOps_is_subtype(kinds,
+          flags,
+          masks,
+          data_a,
+          data_b,
+          elems,
+          prop_keys,
+          prop_types,
+          prop_flags,
+          n_types,
+          n_elems,
+          n_props,
+          rhs,
+          lhs,
+          fuel);
+      if (ba)
+        return true;
+      else
+      {
+        size_t lidx = (size_t)lhs;
+        size_t ridx = (size_t)rhs;
+        uint8_t ka = kinds[lidx];
+        uint8_t kb = kinds[ridx];
+        uint64_t ma = masks[lidx];
+        uint64_t mb = masks[ridx];
+        uint32_t da1 = data_a[lidx];
+        uint32_t da2 = data_b[lidx];
+        uint32_t db1 = data_a[ridx];
+        uint32_t db2 = data_b[ridx];
+        uint32_t next_fuel = fuel - 1U;
+        if (ka == 7U)
+        {
+          if (!PulsecTypeOps_range_fits(da1, da2, n_elems))
+            return false;
+          else
+          {
+            uint32_t i = 0U;
+            bool hit = false;
+            while (true)
+            {
+              uint32_t __anf1 = i;
+              bool __anf0 = hit;
+              if (!(__anf1 < da2 && !__anf0))
+                break;
+              uint32_t cur = i;
+              uint32_t m = elems[(size_t)(da1 + cur)];
+              bool
+              ok =
+                PulsecTypeOps_types_overlap(kinds,
+                  flags,
+                  masks,
+                  data_a,
+                  data_b,
+                  elems,
+                  prop_keys,
+                  prop_types,
+                  prop_flags,
+                  n_types,
+                  n_elems,
+                  n_props,
+                  m,
+                  rhs,
+                  next_fuel);
+              if (ok)
+                hit = true;
+              i = cur + 1U;
+            }
+            return hit;
+          }
+        }
+        else if (kb == 7U)
+        {
+          if (!PulsecTypeOps_range_fits(db1, db2, n_elems))
+            return false;
+          else
+          {
+            uint32_t i = 0U;
+            bool hit = false;
+            while (true)
+            {
+              uint32_t __anf1 = i;
+              bool __anf0 = hit;
+              if (!(__anf1 < db2 && !__anf0))
+                break;
+              uint32_t cur = i;
+              uint32_t m = elems[(size_t)(db1 + cur)];
+              bool
+              ok =
+                PulsecTypeOps_types_overlap(kinds,
+                  flags,
+                  masks,
+                  data_a,
+                  data_b,
+                  elems,
+                  prop_keys,
+                  prop_types,
+                  prop_flags,
+                  n_types,
+                  n_elems,
+                  n_props,
+                  lhs,
+                  m,
+                  next_fuel);
+              if (ok)
+                hit = true;
+              i = cur + 1U;
+            }
+            return hit;
+          }
+        }
+        else if (ka == 3U && kb == 3U)
+          return !PulsecTypeOps_disjoint(ma, mb);
+        else
+          return false;
+      }
+    }
+  }
 }
 
 bool PulsecTypeOps_both_prim_sub(uint64_t lma, uint64_t lmb, uint64_t target)
@@ -1189,10 +1369,8 @@ PulsecTypeOps_check_binary_op(
     uint64_t ma = masks[(size_t)lhs];
     uint64_t mb = masks[(size_t)rhs];
     if (op == 3U)
-    {
-      bool
-      ab =
-        PulsecTypeOps_is_subtype(kinds,
+      return
+        PulsecTypeOps_types_overlap(kinds,
           flags,
           masks,
           data_a,
@@ -1207,35 +1385,6 @@ PulsecTypeOps_check_binary_op(
           lhs,
           rhs,
           fuel);
-      if (ab)
-        return true;
-      else
-      {
-        bool
-        ba =
-          PulsecTypeOps_is_subtype(kinds,
-            flags,
-            masks,
-            data_a,
-            data_b,
-            elems,
-            prop_keys,
-            prop_types,
-            prop_flags,
-            n_types,
-            n_elems,
-            n_props,
-            rhs,
-            lhs,
-            fuel);
-        if (ba)
-          return true;
-        else if (ka == 3U && kb == 3U)
-          return !PulsecTypeOps_disjoint(ma, mb);
-        else
-          return false;
-      }
-    }
     else
       return PulsecTypeOps_check_leaf_binary(op, ka, kb, ma, mb);
   }

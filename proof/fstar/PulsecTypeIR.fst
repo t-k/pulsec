@@ -28,6 +28,10 @@ inline_for_extraction let flag_readonly : (v:U8.t{U8.v v == 1}) = 1uy
 inline_for_extraction let flag_optional : (v:U8.t{U8.v v == 2}) = 2uy
 inline_for_extraction let invalid_id    : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 
+let non_nullish_for_empty_obj (ka:U8.t) (ma:S.mask) : Tot bool =
+  if ka = tk_prim || ka = tk_literal then S.disjoint ma 7uL
+  else ka = tk_array || ka = tk_tuple || ka = tk_record || ka = tk_function || ka = tk_nominal
+
 // Pure specification of atomic/leaf subtype relations (no recursion needed).
 let leaf_subtype
   (ka kb:U8.t) (ma mb:S.mask) (da1 da2 db1 db2:U32.t) : Tot bool =
@@ -36,6 +40,7 @@ let leaf_subtype
   else if kb = tk_unknown then true
   else if ka = tk_any then not (kb = tk_never)
   else if ka = tk_unknown then false
+  else if kb = tk_record && db2 = 0ul then non_nullish_for_empty_obj ka ma
   else if ka = tk_prim && kb = tk_prim then S.subset ma mb
   else if ka = tk_literal && kb = tk_literal then (ma = mb && da1 = db1 && da2 = db2)
   else if ka = tk_literal && kb = tk_prim then S.subset ma mb
@@ -167,6 +172,7 @@ fn rec is_subtype
     false
   } else {
     let next_fuel = U32.sub fuel 1ul;
+    assert (pure (U32.v next_fuel < U32.v fuel));
     let si = Size.uint32_to_sizet src;
     let di = Size.uint32_to_sizet dst;
     let ka = kinds.(si);

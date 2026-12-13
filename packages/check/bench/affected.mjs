@@ -12,7 +12,7 @@ const projects = [
   ['jose', 'tsconfig.json', 'jwks/remote.ts', 'Expected 200 OK', 'Expected HTTP 200 OK'],
 ]
 // Include partial compiler use in the regression budget for the pinned fixtures.
-const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 25 }
+const semanticBudget = { hono: 83, 'ts-pattern': 1, jose: 24 }
 const shared = {
   hono: ['utils/url.ts', 'export const splitPath =', 'const splitPath ='],
   'ts-pattern': ['types/helpers.ts', 'export type ValueOf<', 'type ValueOf<'],
@@ -365,6 +365,10 @@ const diagnostics = {
     ['lib/key_descriptor.ts', 'entries[alg]', 'entries[missing]'],
     ['lib/key_descriptor.ts', 'return out', 'return entries'],
     ['lib/key_descriptor.ts', 'asymmetricKeyType?: string', 'asymmetricKeyType?: Missing'],
+    ['jwk/embedded.ts', 'return key', 'return 42'],
+    ['jwk/embedded.ts', 'jwk.use !== undefined', 'jwk.missing !== undefined'],
+    ['jwk/embedded.ts', 'jwkToKey(entry, jwk, true)', 'jwkToKey(entry, 42, true)'],
+    ['jwk/embedded.ts', "key.type !== 'public'", 'key.type !== 42'],
     ['index.ts', 'export const cryptoRuntime', "document.createElement('button').addEventListener('click', event => event.missing)\nexport const cryptoRuntime"],
     ['index.ts', 'export { errors }', 'export { missing }'],
     ['index.ts', 'export const cryptoRuntime', 'declare global { interface String { at: number } }\nexport const cryptoRuntime'],
