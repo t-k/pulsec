@@ -1490,6 +1490,8 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				case tkAny:
 					setProp(keyIndexString, f.c.tAny, 0)
 					return true
+				case tkFunction:
+					return true
 				case tkIntersection:
 					start, count := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
 					anyOK := false
@@ -2508,49 +2510,68 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 	}
 	if ast.IsIdentifier(ce.Expression) || genFnDecl != nil {
 		fnName := genFnName
-		fnDecl := genFnDecl
+		var candDecls []*ast.Node
 		fnFile := genFnFile
+		if genFnDecl != nil {
+			candDecls = []*ast.Node{genFnDecl}
+		}
 		if ast.IsIdentifier(ce.Expression) {
 			fnName = ce.Expression.Text()
 		}
-		if fnDecl == nil {
-		if d := f.c.imported[fnName]; d != nil {
-			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
-				fnDecl = d
-				fnFile = f.c.importFile[fnName]
-			} else if ast.IsVariableDeclaration(d) && d.Type() == nil && d.Initializer() != nil &&
-				(d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) &&
-				len(d.Initializer().TypeParameters()) > 0 {
-				fnDecl = d.Initializer()
-				fnFile = f.c.importFile[fnName]
-			}
-		} else if sym := f.c.file.Locals[fnName]; sym != nil && len(sym.Declarations) >= 1 {
-			var fnDecls []*ast.Node
-			for _, d := range sym.Declarations {
+		if len(candDecls) == 0 {
+			if d := f.c.imported[fnName]; d != nil {
 				if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
-					fnDecls = append(fnDecls, d)
+					fnFile = f.c.importFile[fnName]
+					if fnFile != nil && fnFile.Locals[fnName] != nil && len(fnFile.Locals[fnName].Declarations) > 1 {
+						for _, od := range fnFile.Locals[fnName].Declarations {
+							if ast.IsFunctionDeclaration(od) && len(od.TypeParameters()) > 0 {
+								candDecls = append(candDecls, od)
+							}
+						}
+					}
+					if len(candDecls) == 0 {
+						candDecls = []*ast.Node{d}
+					}
 				} else if ast.IsVariableDeclaration(d) && d.Type() == nil && d.Initializer() != nil &&
 					(d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) &&
 					len(d.Initializer().TypeParameters()) > 0 {
-					fnDecls = append(fnDecls, d.Initializer())
+					candDecls = []*ast.Node{d.Initializer()}
+					fnFile = f.c.importFile[fnName]
 				}
-			}
-			// If overloaded, pick the overload whose parameter count best matches len(args) (or fall back to the implementation).
-			nArgs := len(ce.Arguments.Nodes)
-			for _, cand := range fnDecls {
-				if len(cand.Parameters()) == nArgs {
-					fnDecl = cand
+			} else if sym := f.c.file.Locals[fnName]; sym != nil && len(sym.Declarations) >= 1 {
+				var fnDecls []*ast.Node
+				for _, d := range sym.Declarations {
+					if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
+						fnDecls = append(fnDecls, d)
+					} else if ast.IsVariableDeclaration(d) && d.Type() == nil && d.Initializer() != nil &&
+						(d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) &&
+						len(d.Initializer().TypeParameters()) > 0 {
+						fnDecls = append(fnDecls, d.Initializer())
+					}
+				}
+				// Order overload candidates: exact parameter-count matches first, then remaining overloads.
+				nArgs := len(ce.Arguments.Nodes)
+				for _, cand := range fnDecls {
+					if len(cand.Parameters()) == nArgs {
+						candDecls = append(candDecls, cand)
+					}
+				}
+				for _, cand := range fnDecls {
+					if len(cand.Parameters()) != nArgs {
+						candDecls = append(candDecls, cand)
+					}
+				}
+				if len(candDecls) > 0 {
 					fnFile = f.c.file
-					break
 				}
 			}
-			if fnDecl == nil && len(fnDecls) > 0 {
-				fnDecl = fnDecls[len(fnDecls)-1]
-				fnFile = f.c.file
+		}
+		if len(candDecls) > 0 && fnFile != nil {
+			for candIdx, fnDecl := range candDecls {
+			if fnDecl.Kind == ast.KindFunctionDeclaration && f.vars[fnName] != nil {
+				break
 			}
-		}
-		}
-		if fnDecl != nil && fnFile != nil && !(fnDecl.Kind == ast.KindFunctionDeclaration && f.vars[fnName] != nil) {
+			isLastCand := candIdx == len(candDecls)-1
 			if fnFile != f.c.file {
 				f.c.importUsed[fnName] = true
 			}
@@ -2657,12 +2678,12 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								continue
 							}
 						}
-						if ptNode.Kind == ast.KindTypeReference {
-							tr := ptNode.AsTypeReferenceNode()
-							if ast.IsIdentifier(tr.TypeName) && len(ptNode.TypeArguments()) == 0 {
-								inferred[tr.TypeName.Text()] = argTIDs[pi]
-							} else if len(ptNode.TypeArguments()) > 0 {
-								// Structural/nominal type parameter inference for `param: Wrapper<T>` (e.g. `useContext(StreamingContext)`).
+						if ptNode.Kind == ast.KindTypeReference && ast.IsIdentifier(ptNode.AsTypeReferenceNode().TypeName) && len(ptNode.TypeArguments()) == 0 {
+							inferred[ptNode.AsTypeReferenceNode().TypeName.Text()] = argTIDs[pi]
+						} else if (ptNode.Kind == ast.KindTypeReference && len(ptNode.TypeArguments()) > 0) ||
+							ptNode.Kind == ast.KindUnionType || ptNode.Kind == ast.KindIntersectionType || ptNode.Kind == ast.KindFunctionType {
+							{
+								// Structural/nominal type parameter inference for `param: Wrapper<T>`, union, intersection, or function types.
 								markerEnv := make(map[string]uint32, len(prevEnv)+len(tps))
 								for k, v := range prevEnv {
 									markerEnv[k] = v
@@ -3036,6 +3057,9 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						}
 						irTrace(f.c.file, "generic checkCall rejected: callee=%d arg0=%d(k=%d m=%x) p0=%d(k=%d)",
 							instCallee, argTIDs[0], f.c.arena.kinds[argTIDs[0]], f.c.arena.masks[argTIDs[0]], pTIDs[0], f.c.arena.kinds[pTIDs[0]])
+						if !isLastCand {
+							continue
+						}
 						if len(explicitArgs) > 0 {
 							return 0, false
 						}
@@ -3043,9 +3067,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					}
 				} else {
 					f.c.typeParamEnv = prevEnv
+					if !isLastCand {
+						continue
+					}
 					irTrace(f.c.file, "generic call sigOK=false: %s", ce.Expression.Text())
 					return 0, false
 				}
+			}
 			}
 		}
 	}
@@ -3192,8 +3220,20 @@ fallbackCall:
 				argTIDs = append(argTIDs, f.c.tAny)
 				continue
 			}
-			if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
-				f.c.arena.flags[calleeT]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
+			calleeHasRest := int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
+				f.c.arena.flags[calleeT]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT]
+			if !calleeHasRest && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkIntersection {
+				ist, icnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+				for mi := uint32(0); mi < icnt; mi++ {
+					m := f.c.arena.elems[ist+mi]
+					if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
+						f.c.arena.flags[m]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[m] {
+						calleeHasRest = true
+						break
+					}
+				}
+			}
+			if calleeHasRest {
 				if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray {
 					argTIDs = append(argTIDs, f.c.arena.dataA[st])
 					continue
@@ -4009,9 +4049,129 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		pt := f.c.tUnknown
 		if f.pendingConstTID != 0 && f.pendingConstTID != invalidIRID {
 			pt = f.pendingConstTID
+		} else if mv, okM := f.c.moduleVals[f.pendingConst]; okM {
+			pt = mv
 		}
 		subVars[f.pendingConst] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: false, scopeDepth: -1}
 		subProg.emit(opDecl, slot, pt, (pt<<8)|0)
+	}
+	// Forward-declared block const/let bindings captured by a closure declared earlier in the same block
+	// (e.g. `const handler = useCallback(() => { setState(...) }, []); const [state, setState] = useState(...)`).
+	if len(f.tailStmts) > 0 && fn.Body() != nil {
+		var collectBindingNames func(n *ast.Node, out *[]string)
+		collectBindingNames = func(n *ast.Node, out *[]string) {
+			if n == nil {
+				return
+			}
+			if ast.IsIdentifier(n) {
+				*out = append(*out, n.Text())
+				return
+			}
+			switch n.Kind {
+			case ast.KindArrayBindingPattern, ast.KindObjectBindingPattern:
+				for _, el := range n.Elements() {
+					if el.Kind == ast.KindBindingElement {
+						collectBindingNames(el.Name(), out)
+					}
+				}
+			}
+		}
+		var bodyUsesAny func(n *ast.Node, want map[string]bool) bool
+		bodyUsesAny = func(n *ast.Node, want map[string]bool) bool {
+			if n == nil {
+				return false
+			}
+			if ast.IsIdentifier(n) && want[n.Text()] {
+				return true
+			}
+			found := false
+			n.ForEachChild(func(ch *ast.Node) bool {
+				if bodyUsesAny(ch, want) {
+					found = true
+					return true
+				}
+				return false
+			})
+			return found
+		}
+		for _, ts := range f.tailStmts {
+			if ts == nil || ts.Kind != ast.KindVariableStatement {
+				continue
+			}
+			dl := ts.AsVariableStatement().DeclarationList
+			if dl == nil {
+				continue
+			}
+			isLet := dl.Flags&ast.NodeFlagsConst == 0
+			for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+				if d.Name() == nil || d.Initializer() == nil {
+					continue
+				}
+				var bnames []string
+				collectBindingNames(d.Name(), &bnames)
+				want := map[string]bool{}
+				for _, bn := range bnames {
+					if subVars[bn] == nil {
+						want[bn] = true
+					}
+				}
+				if len(want) == 0 || !bodyUsesAny(fn.Body(), want) {
+					continue
+				}
+				scratchNext := *f.nextSlot
+				scratchVars := make(map[string]*irVar, len(f.vars))
+				for k, v := range f.vars {
+					scratchVars[k] = v
+				}
+				scratchCtx := &irFuncCtx{
+					c:              f.c,
+					prog:           &stmtProgram{},
+					vars:           scratchVars,
+					nextSlot:       &scratchNext,
+					expectedRet:    f.expectedRet,
+					thisTID:        f.thisTID,
+					scopeDepth:     f.scopeDepth,
+					propNarrows:    map[string]uint32{},
+					constBoolConds: map[string]*ast.Node{},
+				}
+				var rhs uint32
+				var okR bool
+				if d.Type() != nil {
+					rhs, okR = f.c.lowerTypeNode(f.c.file, d.Type(), 0)
+				} else {
+					rhs, okR = scratchCtx.lowerExpr(d.Initializer(), depth+1)
+				}
+				if !okR {
+					continue
+				}
+				if ast.IsIdentifier(d.Name()) {
+					bn := d.Name().Text()
+					if want[bn] {
+						slot := nextSlot
+						nextSlot++
+						vf := uint32(0)
+						if isLet {
+							vf |= uint32(vfMutable)
+						}
+						subVars[bn] = &irVar{slot: slot, declTID: rhs, flowTID: rhs, mutable: isLet, scopeDepth: -1}
+						subProg.emit(opDecl, slot, rhs, (rhs<<8)|vf)
+					}
+				} else if scratchCtx.bindPattern(d.Name(), rhs, isLet, depth+1) {
+					for bn := range want {
+						if sv := scratchCtx.vars[bn]; sv != nil {
+							slot := nextSlot
+							nextSlot++
+							vf := uint32(0)
+							if isLet {
+								vf |= uint32(vfMutable)
+							}
+							subVars[bn] = &irVar{slot: slot, declTID: sv.declTID, flowTID: sv.declTID, mutable: isLet, scopeDepth: -1}
+							subProg.emit(opDecl, slot, sv.declTID, (sv.declTID<<8)|vf)
+						}
+					}
+				}
+			}
+		}
 	}
 	for i, p := range params {
 		isObjBind := p.Name() != nil && p.Name().Kind == ast.KindObjectBindingPattern
@@ -4073,6 +4233,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		}
 		bodyPT := pt
 		expandedRestTuple := false
+		var expandedExplicitTuple []uint32
 		if pd.DotDotDotToken != nil {
 			if p.Type() == nil && i < len(expectedParams) {
 				restElems := expectedParams[i:]
@@ -4080,6 +4241,20 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 				f.c.arena.elems = append(f.c.arena.elems, restElems...)
 				bodyPT = f.c.arena.addNode(tkTuple, 0, 0, tStart, uint32(len(restElems)))
 				expandedRestTuple = true
+			} else if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkTuple && f.c.arena.flags[pt]&flagRest == 0 {
+				tst, tcnt := f.c.arena.dataA[pt], f.c.arena.dataB[pt]
+				for ti := uint32(0); ti < tcnt; ti++ {
+					expandedExplicitTuple = append(expandedExplicitTuple, f.c.arena.elems[tst+ti])
+				}
+				tMinReq := uint64(tcnt)
+				if f.c.arena.flags[pt]&flagOptional != 0 {
+					tMinReq = f.c.arena.masks[pt]
+				} else {
+					for tMinReq > 0 && f.c.arena.isSubtype(f.c.tUndefined, f.c.arena.elems[tst+uint32(tMinReq-1)], 8) {
+						tMinReq--
+					}
+				}
+				req += tMinReq
 			} else {
 				hasRest = true
 				if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkArray {
@@ -4186,7 +4361,9 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			subVars[p.Name().Text()] = &irVar{slot: slot, declTID: bodyPT, flowTID: bodyPT, mutable: true}
 			subProg.emit(opDecl, slot, bodyPT, (bodyPT<<8)|uint32(vfMutable))
 		}
-		if expandedRestTuple {
+		if len(expandedExplicitTuple) > 0 {
+			pTIDs = append(pTIDs, expandedExplicitTuple...)
+		} else if expandedRestTuple {
 			pTIDs = append(pTIDs, expectedParams[i:]...)
 		} else {
 			pTIDs = append(pTIDs, pt)

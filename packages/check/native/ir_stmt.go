@@ -1941,6 +1941,31 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 		}
 		return
 	}
+	if ast.IsPropertyAccessExpression(cond) && ast.IsIdentifier(cond.Expression()) && ast.IsIdentifier(cond.Name()) {
+		if v := f.vars[cond.Expression().Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+			propName := cond.Name().Text()
+			kid := f.c.internKey(propName)
+			ust, ucnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+			var kept []uint32
+			for ui := uint32(0); ui < ucnt; ui++ {
+				m := f.c.arena.elems[ust+ui]
+				if pt, pf, okP := f.c.arena.lookupProp(m, kid, 8); okP && pf&flagOptional == 0 && int(pt) < len(f.c.arena.kinds) {
+					pk := f.c.arena.kinds[pt]
+					if pk == tkArray || pk == tkTuple || pk == tkRecord || pk == tkFunction || pk == tkNominal || pt == f.c.tObject ||
+						(pk == tkLiteral && f.c.arena.masks[pt] == irMaskBoolean && f.c.arena.dataA[pt] == 1) {
+						continue
+					}
+				}
+				kept = append(kept, m)
+			}
+			if len(kept) > 0 && len(kept) < int(ucnt) {
+				narrowed := f.c.addUnion(kept...)
+				v.flowTID = narrowed
+				f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			}
+		}
+		return
+	}
 	if ast.IsCallExpression(cond) {
 		ce := cond.AsCallExpression()
 		if ast.IsPropertyAccessExpression(ce.Expression) && len(ce.Arguments.Nodes) >= 1 {

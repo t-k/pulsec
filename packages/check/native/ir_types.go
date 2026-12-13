@@ -1573,6 +1573,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		members := make([]uint32, 0, len(elems))
 		minReq := uint64(0)
 		hasOpt := false
+		hasRest := false
 		for _, el := range elems {
 			et := el
 			opt := false
@@ -1595,10 +1596,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 							return 0, false
 						}
 					}
+					hasRest = true
 					members = append(members, rt)
-					if !hasOpt {
-						minReq++
-					}
 					continue
 				}
 			} else if el.Kind == ast.KindOptionalType {
@@ -1619,10 +1618,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if c.typeParamEnv != nil {
 					c.typeParamEnv[it.TypeParameter.Name().Text()] = tid
 				}
+				hasRest = true
 				members = append(members, tid)
-				if !hasOpt {
-					minReq++
-				}
 				continue
 			} else if el.Kind == ast.KindRestType && el.Type() != nil {
 				rt, ok := c.lowerTypeNode(f, el.Type(), depth+1)
@@ -1633,6 +1630,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkTypeParam && c.arena.dataB[base] != invalidIRID {
 					base = c.arena.dataB[base]
 				}
+				hasRest = true
 				if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkArray {
 					members = append(members, c.arena.dataA[base])
 				} else if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkTuple {
@@ -1662,8 +1660,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		var tFlag uint8
 		var tMask uint64
 		if hasOpt {
-			tFlag = flagOptional
+			tFlag |= flagOptional
 			tMask = minReq
+		}
+		if hasRest {
+			tFlag |= flagRest
 		}
 		return c.arena.addNode(tkTuple, tFlag, tMask, start, uint32(len(members))), true
 	case ast.KindFunctionType:
@@ -2296,7 +2297,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tString), false),
 				c.addFuncType(nil, 0, c.internNominal("Promise", invalidIRID, c.tUint8Array), false),
 			},
-			make([]uint8, 16),
+			[]uint8{
+				flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly,
+				0, 0, 0, 0, 0, 0, 0,
+			},
 		)
 		c.arena.dataB[resNom] = resRec
 		c.arena.flags[resNom] |= flagAlias
@@ -3559,6 +3563,9 @@ func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {
 	}
 	if c.arena.kinds[rec] == tkArray || c.arena.kinds[rec] == tkTuple {
 		return c.tNumber
+	}
+	if c.arena.kinds[rec] == tkUnknown || rec == c.tObject {
+		return c.tNever
 	}
 	if c.arena.kinds[rec] != tkRecord {
 		return c.tString
