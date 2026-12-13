@@ -10,89 +10,8 @@ import (
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
 
-// Only publish a signature after validating the whole module. Source files
-// normally arrive dependency first. Cycles and out-of-order edges decline.
-type shapeModules map[*ast.SourceFile]*shapeScope
-
-func (checked shapeModules) verify(p *compiler.Program, f *ast.SourceFile) bool {
-	text := f.Text()
-	if len(text) > 1<<16 || strings.Contains(text, "@") || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || len(f.Diagnostics()) != 0 || len(f.ModuleAugmentations) != 0 {
-		return false
-	}
-	s := newShapeScope()
-	start := 0
-	for _, stmt := range f.Statements.Nodes {
-		if !ast.IsImportDeclaration(stmt) {
-			break
-		}
-		imp := stmt.AsImportDeclaration()
-		if stmt.Modifiers() != nil || imp.Attributes != nil || imp.ImportClause == nil || imp.ImportClause.Name() != nil || !ast.IsStringLiteral(imp.ModuleSpecifier) {
-			return false
-		}
-		clause := imp.ImportClause.AsImportClause()
-		if clause.NamedBindings == nil || !ast.IsNamedImports(clause.NamedBindings) || clause.PhaseModifier != ast.KindUnknown && clause.PhaseModifier != ast.KindTypeKeyword {
-			return false
-		}
-		src := checked[localTarget(p, f, imp.ModuleSpecifier, nil)]
-		if src == nil {
-			return false
-		}
-		for _, id := range clause.NamedBindings.AsNamedImports().Elements.Nodes {
-			item := id.AsImportSpecifier()
-			if !ast.IsIdentifier(id.Name()) || item.IsTypeOnly && clause.PhaseModifier == ast.KindTypeKeyword {
-				return false
-			}
-			local := id.Name().Text()
-			orig := local
-			if item.PropertyName != nil {
-				if !ast.IsIdentifier(item.PropertyName) {
-					return false
-				}
-				orig = item.PropertyName.Text()
-			}
-			if !s.importName(src, orig, local, item.IsTypeOnly || clause.PhaseModifier == ast.KindTypeKeyword) {
-				return false
-			}
-		}
-		start = stmt.End()
-	}
-	body := text[start:]
-	if strings.Contains(body, "/") || !s.check(body, true) {
-		return false
-	}
-	checked[f] = s
-	return true
-}
-
 func validBinding(name string) bool {
 	return name != "eval" && name != "arguments" && scanner.StringToToken(name) == ast.KindUnknown
-}
-
-func (s *shapeScope) importName(src *shapeScope, orig, local string, typeOnly bool) bool {
-	if _, exists := s.exports[local]; exists || !src.exports[orig] || strings.HasPrefix(local, "__") || !validBinding(local) {
-		return false
-	}
-	s.exports[local] = false
-	if typ := src.aliases[orig]; typ != nil {
-		s.aliases[local] = typ
-		return true
-	}
-	if t, ok := src.generic[orig]; ok {
-		s.generic[local] = t
-		return true
-	}
-	if typeOnly {
-		return false
-	}
-	if v := src.values[orig]; v != nil {
-		s.values[local] = v
-		return true
-	}
-	if fn, ok := src.funcs[orig]; ok {
-		s.funcs[local] = fn
-		return true
-	}
-	return false
 }
 
 func localTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.Node, augmented map[*ast.SourceFile]bool) *ast.SourceFile {

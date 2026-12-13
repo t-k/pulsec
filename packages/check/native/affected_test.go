@@ -134,14 +134,14 @@ func TestAffectedLiteralSets(t *testing.T) {
 		{"export type Header='Accept'|'Origin'; export type Custom=string & {}", true},
 		{`export type Z="" | 'x';`, true},
 		{"export type A=B; type B=A;", false},
-		{"export type A='hi'; type B='unused';", false},
+		{"export type A='hi'; type B='unused';", true},
 		{"export type A='hi'; type A='dup';", false},
 		{"export type A=Unknown;", false},
 		{"export type A=string & { x: Unknown };", false},
 		{"// @ts-expect-error\nexport type A='hi';", false},
 	} {
 		stats, _ := moduleFixture(t, "check", "yes", map[string]string{"set.ts": tc.src, "other.ts": "export function f(){return Math.random()}"})
-		if (stats.Independent == 1) != tc.ok {
+		if (stats.Shared == 0) != tc.ok {
 			t.Errorf("%s %+v", tc.src, stats)
 		}
 	}

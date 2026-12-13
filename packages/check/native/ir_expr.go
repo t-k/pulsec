@@ -32,6 +32,30 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			}
 		}
 		return f.c.tString, true
+	case ast.KindTaggedTemplateExpression:
+		tte := e.AsTaggedTemplateExpression()
+		tagT, ok := f.lowerExpr(tte.Tag, depth+1)
+		if !ok {
+			return 0, false
+		}
+		tsaT, okT := f.c.lowerBuiltinTypeRef(f.c.file, "TemplateStringsArray", nil, 0)
+		if !okT {
+			return 0, false
+		}
+		argTIDs := []uint32{tsaT}
+		if tte.Template.Kind == ast.KindTemplateExpression {
+			for _, span := range tte.Template.AsTemplateExpression().TemplateSpans.Nodes {
+				st, okS := f.lowerExpr(span.AsTemplateSpan().Expression, depth+1)
+				if !okS {
+					return 0, false
+				}
+				argTIDs = append(argTIDs, st)
+			}
+		}
+		if rt, okC := f.c.arena.checkCall(tagT, argTIDs, 32); okC {
+			return rt, true
+		}
+		return f.checkCallWithCalleeTypeParams(tagT, argTIDs)
 	case ast.KindNumericLiteral:
 		return f.c.addNumberLiteral(e.Text()), true
 	case ast.KindBigIntLiteral:
@@ -454,9 +478,15 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 		f.c.importUsed[name] = true
 		return f.c.resolveDeclValueType(f.c.importFile[name], decl)
 	}
-	// Built-in global value identifiers
-	if tid, ok := f.c.lookupBuiltinGlobal(name); ok {
-		return tid, true
+	if nsFile := f.c.namespaces[name]; nsFile != nil {
+		f.c.importUsed[name] = true
+		return f.c.resolveNamespaceRecord(nsFile)
+	}
+	// Built-in global value identifiers (unless shadowed by a local declaration in the same file)
+	if f.c.file.Locals[name] == nil {
+		if tid, ok := f.c.lookupBuiltinGlobal(name); ok {
+			return tid, true
+		}
 	}
 	return 0, false
 }
@@ -468,7 +498,18 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		if ast.IsIdentifier(be.Left) {
 			f.clearPropNarrowsPrefix(be.Left.Text())
 			v := f.vars[be.Left.Text()]
-			if v == nil || !v.mutable {
+			if v == nil {
+				if modTID, okM := f.c.moduleVals[be.Left.Text()]; okM && f.c.moduleMutable[be.Left.Text()] {
+					rhs, ok := f.lowerExprWithHint(be.Right, modTID, depth+1)
+					if !ok {
+						return 0, false
+					}
+					f.prog.emit(opCheckSubtype, rhs, modTID, 0)
+					return rhs, true
+				}
+				return 0, false
+			}
+			if !v.mutable {
 				return 0, false
 			}
 			rhs, ok := f.lowerExprWithHint(be.Right, v.declTID, depth+1)
@@ -965,24 +1006,18 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 		return f.c.addUnion(t1, t2), true
 	case ast.KindNewExpression:
 		ne := e.AsNewExpression()
-		if ast.IsIdentifier(ne.Expression) && ne.TypeArguments == nil {
+		retT, ok := f.lowerNewExpr(ne, depth+1)
+		if !ok {
+			return 0, false
+		}
+		if ast.IsIdentifier(ne.Expression) && ne.TypeArguments == nil && (ne.Arguments == nil || len(ne.Arguments.Nodes) == 0) {
 			nm := ne.Expression.Text()
 			if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkNominal &&
 				f.c.nominals[nm] != 0 && f.c.arena.dataA[effHint] == f.c.nominals[nm] {
-				if f.c.imported[nm] != nil {
-					f.c.importUsed[nm] = true
-				}
-				if ne.Arguments != nil {
-					for _, arg := range ne.Arguments.Nodes {
-						if _, ok := f.lowerExpr(arg, depth+1); !ok {
-							return 0, false
-						}
-					}
-				}
 				return effHint, true
 			}
 		}
-		return f.lowerNewExpr(ne, depth+1)
+		return retT, true
 	case ast.KindCallExpression:
 		return f.lowerCallExprWithHint(e.AsCallExpression(), hintTID, depth+1)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
@@ -999,6 +1034,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 	var pTIDs []uint32
 	var pFlags []uint8
 	seen := map[uint32]int{}
+	explicitSeen := map[uint32]bool{}
 	setProp := func(kid uint32, pt uint32, fl uint8) {
 		if idx, exists := seen[kid]; exists {
 			pTIDs[idx] = pt
@@ -1094,9 +1130,15 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			k := prop.Name().Text()
 			vt, ok := f.lowerExpr(prop.Name(), depth+1)
 			if !ok {
+				irTrace(f.c.file, "shorthand prop %q failed", k)
 				return 0, false
 			}
-			setProp(f.c.internKey(k), vt, 0)
+			kid := f.c.internKey(k)
+			if explicitSeen[kid] {
+				return 0, false
+			}
+			explicitSeen[kid] = true
+			setProp(kid, vt, 0)
 		case ast.KindPropertyAssignment:
 			var kid uint32
 			if prop.Name().Kind == ast.KindComputedPropertyName {
@@ -1143,6 +1185,10 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			if hintTID == invalidIRID && prop.Name().Kind != ast.KindComputedPropertyName && (prop.Initializer().Kind == ast.KindTrueKeyword || prop.Initializer().Kind == ast.KindFalseKeyword) {
 				vt = f.c.tBoolean
 			}
+			if explicitSeen[kid] {
+				return 0, false
+			}
+			explicitSeen[kid] = true
 			setProp(kid, vt, 0)
 		case ast.KindMethodDeclaration:
 			kid, okK := f.c.memberKeyID(f.c.file, prop.Name())
@@ -1173,6 +1219,55 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			setProp(kid, vt, 0)
 		default:
 			return 0, false
+		}
+	}
+	if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) {
+		var lookupExplicitProp func(tid, pk uint32, d int) (uint32, bool)
+		lookupExplicitProp = func(tid, pk uint32, d int) (uint32, bool) {
+			if d <= 0 || int(tid) >= len(f.c.arena.kinds) {
+				return 0, false
+			}
+			switch f.c.arena.kinds[tid] {
+			case tkRecord:
+				st := int(f.c.arena.dataA[tid])
+				cnt := int(f.c.arena.dataB[tid])
+				for i := 0; i < cnt; i++ {
+					if f.c.arena.propKeys[st+i] == pk {
+						return f.c.arena.propTypes[st+i], true
+					}
+				}
+			case tkNominal:
+				if f.c.arena.dataB[tid] != invalidIRID {
+					return lookupExplicitProp(f.c.arena.dataB[tid], pk, d-1)
+				}
+			case tkIntersection:
+				st := int(f.c.arena.dataA[tid])
+				cnt := int(f.c.arena.dataB[tid])
+				for i := 0; i < cnt; i++ {
+					if pt, ok := lookupExplicitProp(f.c.arena.elems[st+i], pk, d-1); ok {
+						return pt, true
+					}
+				}
+			}
+			return 0, false
+		}
+		protoChecks := []struct {
+			name string
+			tid  uint32
+		}{
+			{"toString", f.c.addFuncType(nil, 0, f.c.tString, false)},
+			{"valueOf", f.c.addFuncType(nil, 0, f.c.tObject, false)},
+			{"hasOwnProperty", f.c.addFuncType([]uint32{f.c.addUnion(f.c.tString, f.c.tNumber, f.c.tSymbol)}, 1, f.c.tBoolean, false)},
+		}
+		for _, pc := range protoChecks {
+			pk := f.c.internKey(pc.name)
+			if _, hasOwn := seen[pk]; !hasOwn {
+				if dstT, okH := lookupExplicitProp(hintTID, pk, 16); okH {
+					if !f.c.arena.isSubtype(pc.tid, dstT, 32) {
+						return 0, false
+					}
+				}
+			}
 		}
 	}
 	return f.c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -1382,10 +1477,18 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		}
 		retT, ok := f.c.arena.checkCall(ctorT, argTIDs, 32)
 		if !ok {
-			return 0, false
+			if rt, okG := f.checkCallWithCalleeTypeParams(ctorT, argTIDs); okG {
+				retT, ok = rt, true
+			} else {
+				return 0, false
+			}
 		}
 		if len(typeArgs) > 0 {
 			if instT, okI := f.c.resolveDeclaredTypeIn(f.c.file, f.c.importFile[name], name, typeArgs, 0); okI {
+				return instT, true
+			}
+		} else if len(decl.TypeParameters()) > 0 {
+			if instT, okI := f.c.instantiateClassWithAny(f.c.importFile[name], decl); okI {
 				return instT, true
 			}
 		}
@@ -1462,7 +1565,58 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 			}
 		}
 		return resT, true
-	case "Request", "Headers", "URL", "URLSearchParams", "AbortController", "Blob", "File", "FormData", "DataView":
+	case "Request":
+		reqT, ok := f.c.lowerBuiltinTypeRef(f.c.file, "Request", nil, 0)
+		if !ok {
+			return 0, false
+		}
+		if len(argTIDs) < 1 || len(argTIDs) > 2 {
+			return 0, false
+		}
+		urlT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "URL", nil, 0)
+		if !f.c.arena.isSubtype(argTIDs[0], f.c.addUnion(f.c.tString, urlT, reqT), 32) {
+			return 0, false
+		}
+		if len(argTIDs) >= 2 {
+			blobT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "Blob", nil, 0)
+			fdT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "FormData", nil, 0)
+			uspT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "URLSearchParams", nil, 0)
+			rsT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "ReadableStream", nil, 0)
+			dvT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "DataView", nil, 0)
+			bodyInitT := f.c.addUnion(f.c.tString, blobT, f.c.tArrayBuffer, f.c.tUint8Array, dvT, fdT, uspT, rsT, f.c.tNull, f.c.tUndefined)
+			hdrT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "Headers", nil, 0)
+			sigT, _ := f.c.lowerBuiltinTypeRef(f.c.file, "AbortSignal", nil, 0)
+			pairStart := uint32(len(f.c.arena.elems))
+			f.c.arena.elems = append(f.c.arena.elems, f.c.tString, f.c.tString)
+			hdrPairs := f.c.arena.addNode(tkArray, 0, 0, f.c.arena.addNode(tkTuple, 0, 0, pairStart, 2), 0)
+			hdrRec := f.c.addRecordKeys([]uint32{keyIndexString}, []uint32{f.c.tString}, []uint8{0})
+			hdrInitT := f.c.addUnion(hdrT, hdrPairs, hdrRec, f.c.tUndefined)
+			initRec := f.c.addRecord(
+				[]string{"body", "headers", "method", "signal", "cache", "credentials", "integrity", "keepalive", "mode", "redirect", "referrer", "referrerPolicy", "duplex"},
+				[]uint32{
+					bodyInitT,
+					hdrInitT,
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(sigT, f.c.tNull, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tBoolean, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+					f.c.addUnion(f.c.tString, f.c.tUndefined),
+				},
+				[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+			)
+			initT := f.c.addUnion(initRec, f.c.tUndefined)
+			if !f.c.arena.isSubtype(argTIDs[1], initT, 32) {
+				return 0, false
+			}
+		}
+		return reqT, true
+	case "Headers", "URL", "URLSearchParams", "AbortController", "Blob", "File", "FormData", "DataView", "MessageEvent":
 		t, ok := f.c.lowerBuiltinTypeRef(f.c.file, name, nil, 0)
 		if !ok {
 			return 0, false
@@ -1639,7 +1793,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				fnFile = f.c.file
 			}
 		}
-		if fnDecl != nil && fnFile != nil {
+		if fnDecl != nil && fnFile != nil && !(fnDecl.Kind == ast.KindFunctionDeclaration && f.vars[fnName] != nil) {
 			if fnFile != f.c.file {
 				f.c.importUsed[fnName] = true
 			}
@@ -2064,6 +2218,10 @@ fallbackCall:
 				}
 				continue
 			}
+			if calleeT == f.c.tAny {
+				argTIDs = append(argTIDs, f.c.tAny)
+				continue
+			}
 			if int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkArray &&
 				int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
 				f.c.arena.flags[calleeT]&flagRest != 0 && i == len(args)-1 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT] {
@@ -2335,6 +2493,37 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParams(calleeT uint32, argTIDs []uint
 				inferred[t] = arg
 			}
 			return con, true
+		case tkFunction:
+			if arg == invalidIRID || int(arg) >= len(f.c.arena.kinds) || f.c.arena.kinds[arg] != tkFunction {
+				return t, false
+			}
+			fst, fcnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+			fReq := f.c.arena.masks[t]
+			fRest := f.c.arena.flags[t]&flagRest != 0
+			fRet := f.c.arena.elems[fst+fcnt]
+			ast0, acnt := f.c.arena.dataA[arg], f.c.arena.dataB[arg]
+			argRet := f.c.arena.elems[ast0+acnt]
+			argParams := f.c.arena.elems[ast0 : ast0+acnt]
+			changed := false
+			nps := make([]uint32, fcnt)
+			for i := uint32(0); i < fcnt; i++ {
+				var ap uint32 = invalidIRID
+				if int(i) < len(argParams) {
+					ap = argParams[i]
+				}
+				np, ch := replaceCalleeTP(f.c.arena.elems[fst+i], ap, d+1)
+				nps[i] = np
+				if ch {
+					changed = true
+				}
+			}
+			nRet, chR := replaceCalleeTP(fRet, argRet, d+1)
+			if chR {
+				changed = true
+			}
+			if changed {
+				return f.c.addFuncType(nps, fReq, nRet, fRest), true
+			}
 		case tkUnion:
 			ust, ucnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
 			changed := false
@@ -2369,6 +2558,11 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParams(calleeT uint32, argTIDs []uint
 	}
 	if !changed {
 		return 0, false
+	}
+	if infRet, okInf := inferred[retT]; okInf {
+		retT = infRet
+	} else if nr, chR := replaceCalleeTP(retT, invalidIRID, 0); chR {
+		retT = nr
 	}
 	instFn := f.c.addFuncType(newParams, req, retT, hasRest)
 	return f.c.arena.checkCall(instFn, argTIDs, 32)
@@ -2439,7 +2633,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if !v.mutable || syncCB || (v.flowTID != v.declTID && !nodeAssignsIdent(fn.Body(), name) && !stmtsAssignIdent(f.tailStmts, name)) {
 			capFlow = v.flowTID
 		}
-		subVars[name] = &irVar{slot: slot, declTID: v.declTID, flowTID: capFlow, mutable: v.mutable}
+		subVars[name] = &irVar{slot: slot, declTID: v.declTID, flowTID: capFlow, mutable: v.mutable, scopeDepth: -1}
 		vf := uint32(0)
 		if v.mutable {
 			vf |= uint32(vfMutable)
@@ -2456,7 +2650,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if f.pendingConstTID != 0 && f.pendingConstTID != invalidIRID {
 			pt = f.pendingConstTID
 		}
-		subVars[f.pendingConst] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: false}
+		subVars[f.pendingConst] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: false, scopeDepth: -1}
 		subProg.emit(opDecl, slot, pt, (pt<<8)|0)
 	}
 	for i, p := range params {
@@ -2672,7 +2866,14 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	} else {
 		bt, ok := subCtx.lowerExprWithHint(body, retHint, 0)
 		if !ok {
-			return 0, false
+			if f.c.suppressesLine(body) {
+				for _, sv := range subVars {
+					subProg.emit(opMarkUsed, sv.slot, 0, 0)
+				}
+				bt = f.c.tAny
+			} else {
+				return 0, false
+			}
 		}
 		if inferRet {
 			subCtx.inferredRet = append(subCtx.inferredRet, bt)
@@ -2684,6 +2885,12 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 		if irTraceEnabled {
 			for oi, k := range subProg.opKinds {
 				irTrace(f.c.file, "  subProg op[%d] k=%d a=%d b=%d c=%d", oi, k, subProg.opA[oi], subProg.opB[oi], subProg.opC[oi])
+				if k == opCheckSubtype && !f.c.arena.isSubtype(subProg.opA[oi], subProg.opB[oi], 32) {
+					a, b := subProg.opA[oi], subProg.opB[oi]
+					irTrace(f.c.file, "    FAIL sub: %d(k=%d a=%d b=%d m=%d) not <: %d(k=%d a=%d b=%d m=%d)",
+						a, f.c.arena.kinds[a], f.c.arena.dataA[a], f.c.arena.dataB[a], f.c.arena.masks[a],
+						b, f.c.arena.kinds[b], f.c.arena.dataA[b], f.c.arena.dataB[b], f.c.arena.masks[b])
+				}
 			}
 		}
 		irTrace(f.c.file, "lowerFuncExpr subProg.run failed")
@@ -2729,7 +2936,7 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 			retT = f.c.internNominal("Generator", f.c.tObject, yieldT)
 		}
 	} else if isAsync {
-		retT = f.c.internNominal("Promise", invalidIRID, retT)
+		retT = f.c.internNominal("Promise", invalidIRID, f.c.unwrapAwaited(retT))
 	}
 	return f.c.addFuncType(pTIDs, req, retT, hasRest), true
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 
@@ -573,7 +574,7 @@ func (c *irModuleChecker) keepArrayMembers(tid uint32) uint32 {
 			return c.addUnion(kept...)
 		}
 	}
-	return tid
+	return c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
 }
 
 func (c *irModuleChecker) stripNominal(tid uint32, symName string) uint32 {
@@ -695,6 +696,12 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 			if decl := c.imported[name]; decl != nil {
 				c.importUsed[name] = true
 				if tid, ok := c.resolveDeclValueType(c.importFile[name], decl); ok {
+					return tid, true
+				}
+			}
+			if nsFile := c.namespaces[name]; nsFile != nil {
+				c.importUsed[name] = true
+				if tid, ok := c.resolveNamespaceRecord(nsFile); ok {
 					return tid, true
 				}
 			}
@@ -889,9 +896,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 			}
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
-			// Restore pre-narrowed env for FalseType
+			// Restore pre-narrowed env for FalseType, excluding `extT` from union constraints on CheckType.
 			for k, v := range prevEnv {
 				newEnv[k] = v
+			}
+			if extT == c.tVoid && ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
+				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+				if oldTP, isTP := newEnv[tpName]; isTP {
+					if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && int(oldCon) < len(c.arena.kinds) && c.arena.kinds[oldCon] == tkUnion {
+						ust, ucnt := c.arena.dataA[oldCon], c.arena.dataB[oldCon]
+						var kept []uint32
+						for ui := uint32(0); ui < ucnt; ui++ {
+							m := c.arena.elems[ust+ui]
+							if !c.arena.isSubtype(m, extT, 32) {
+								kept = append(kept, m)
+							}
+						}
+						if len(kept) > 0 && uint32(len(kept)) < ucnt {
+							newEnv[tpName] = c.internTypeParam(c.arena.dataA[oldTP], c.addUnion(kept...))
+						}
+					}
+				}
 			}
 			t2, okF := c.lowerTypeNode(f, ct.FalseType, depth+1)
 			if !okT || !okF {
@@ -1453,6 +1478,13 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					if tid, ok := c.resolveDeclaredType(f, name, n.TypeArguments(), depth+1); ok {
 						return tid, true
 					}
+					if f.Locals[name] != nil {
+						for _, d := range f.Locals[name].Declarations {
+							if d.Kind == ast.KindTypeAliasDeclaration || d.Kind == ast.KindInterfaceDeclaration || d.Kind == ast.KindClassDeclaration || d.Kind == ast.KindEnumDeclaration {
+								return 0, false
+							}
+						}
+					}
 				}
 			}
 			if tid, ok := c.lowerBuiltinTypeRef(f, name, n.TypeArguments(), depth+1); ok {
@@ -1945,6 +1977,15 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		)
 		c.arena.dataB[resNom] = resRec
 		return resNom, true
+	case "ArrayBufferView":
+		if len(typeArgs) <= 1 {
+			bufLike := c.addUnion(c.tArrayBuffer, c.internNominal("SharedArrayBuffer", c.tObject, invalidIRID))
+			return c.addRecord(
+				[]string{"buffer", "byteLength", "byteOffset"},
+				[]uint32{bufLike, c.tNumber, c.tNumber},
+				[]uint8{flagReadonly, flagReadonly, flagReadonly},
+			), true
+		}
 	case "DataView":
 		dvRec := c.addRecord(
 			[]string{"buffer", "byteLength", "byteOffset", "getInt8", "getUint8", "getInt16", "getUint16", "getInt32", "getUint32", "getFloat32", "getFloat64", "setInt8", "setUint8", "setInt16", "setUint16", "setInt32", "setUint32", "setFloat32", "setFloat64"},
@@ -2530,6 +2571,8 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 	var pKeys []uint32
 	var pTIDs []uint32
 	var pFlags []uint8
+	propSeen := map[uint32]bool{}
+	var strIdxVal uint32 = invalidIRID
 	for _, m := range members {
 		switch m.Kind {
 		case ast.KindPropertySignature:
@@ -2538,6 +2581,10 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if !ok {
 				return 0, false
 			}
+			if propSeen[kid] {
+				return 0, false
+			}
+			propSeen[kid] = true
 			pt := c.tAny
 			if ps.Type != nil {
 				pt, ok = c.lowerTypeNode(f, ps.Type, depth+1)
@@ -2616,12 +2663,24 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 				return 0, false
 			}
 			if idxKey != 0 {
+				if idxKey == keyIndexString {
+					strIdxVal = vt
+				}
 				pKeys = append(pKeys, idxKey)
 				pTIDs = append(pTIDs, vt)
 				pFlags = append(pFlags, 0)
 			}
 		default:
 			return 0, false
+		}
+	}
+	if strIdxVal != invalidIRID {
+		for i, k := range pKeys {
+			if k != keyIndexString && k != keyIndexNumber && k != c.internKey("__call") && k != c.internKey("__new") {
+				if !c.arena.isSubtype(pTIDs[i], strIdxVal, 32) {
+					return 0, false
+				}
+			}
 		}
 	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
@@ -3577,6 +3636,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					return false
 				}
 				if _, exists := seen[kid]; exists {
+					if file == c.file {
+						return false
+					}
 					continue
 				}
 				pt := c.tAny
@@ -3863,6 +3925,16 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			}
 		}
 	}
+	if idx, hasStrIdx := seen[keyIndexString]; hasStrIdx {
+		strIdxVal := pTIDs[idx]
+		for i, k := range pKeys {
+			if k != keyIndexString && k != keyIndexNumber && k != c.internKey("__call") && k != c.internKey("__new") {
+				if !c.arena.isSubtype(pTIDs[i], strIdxVal, 32) {
+					return 0, false
+				}
+			}
+		}
+	}
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 }
 
@@ -3959,4 +4031,109 @@ func (c *irModuleChecker) extractContextualFnHintDepth(hintTID uint32, numParams
 		}
 	}
 	return nil, invalidIRID, false
+}
+
+func (c *irModuleChecker) resolveNamespaceRecord(nsFile *ast.SourceFile) (uint32, bool) {
+	if nsFile == nil || nsFile.Symbol == nil {
+		return 0, false
+	}
+	if cached, ok := c.valCache[nsFile.AsNode()]; ok {
+		return cached, true
+	}
+	var names []string
+	for k := range nsFile.Symbol.Exports {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var keys []uint32
+	var tids []uint32
+	var flags []uint8
+	for _, k := range names {
+		if vt, ok := c.resolveExportValueType(nsFile, k); ok {
+			keys = append(keys, c.internKey(k))
+			tids = append(tids, vt)
+			flags = append(flags, flagReadonly)
+		}
+	}
+	if len(keys) == 0 {
+		return 0, false
+	}
+	rec := c.addRecordKeys(keys, tids, flags)
+	c.valCache[nsFile.AsNode()] = rec
+	return rec, true
+}
+
+func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl *ast.Node) (uint32, bool) {
+	if decl == nil || declFile == nil || decl.Name() == nil {
+		return 0, false
+	}
+	tps := decl.TypeParameters()
+	prevEnv := c.typeParamEnv
+	newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+	for k, v := range prevEnv {
+		newEnv[k] = v
+	}
+	for _, tp := range tps {
+		newEnv[tp.Name().Text()] = c.tAny
+	}
+	c.typeParamEnv = newEnv
+	defer func() { c.typeParamEnv = prevEnv }()
+	name := decl.Name().Text()
+	placeholder := c.internNominal(name, c.tObject, invalidIRID)
+	c.resolving[decl] = placeholder
+	defer delete(c.resolving, decl)
+	var pKeys []uint32
+	var pTIDs []uint32
+	var pFlags []uint8
+	seen := map[uint32]int{}
+	for _, m := range decl.Members() {
+		if hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindPrivateKeyword) || hasModifier(m, ast.KindProtectedKeyword) {
+			continue
+		}
+		if m.Name() != nil && m.Name().Kind == ast.KindPrivateIdentifier {
+			continue
+		}
+		switch m.Kind {
+		case ast.KindPropertyDeclaration:
+			pd := m.AsPropertyDeclaration()
+			kid, ok := c.memberKeyID(declFile, pd.Name())
+			if !ok {
+				continue
+			}
+			vt := c.tAny
+			if pd.Type != nil {
+				if t, okT := c.lowerTypeNode(declFile, pd.Type, 1); okT {
+					vt = t
+				}
+			}
+			var fl uint8
+			if pd.QuestionToken() != nil {
+				fl |= flagOptional
+			}
+			seen[kid] = len(pKeys)
+			pKeys = append(pKeys, kid)
+			pTIDs = append(pTIDs, vt)
+			pFlags = append(pFlags, fl)
+		case ast.KindMethodDeclaration:
+			md := m.AsMethodDeclaration()
+			kid, ok := c.memberKeyID(declFile, md.Name())
+			if !ok {
+				continue
+			}
+			if ft, okF := c.lowerSignatureType(declFile, m, md.Type, 1); okF {
+				if idx, exists := seen[kid]; exists {
+					pTIDs[idx] = c.addIntersection(pTIDs[idx], ft)
+				} else {
+					seen[kid] = len(pKeys)
+					pKeys = append(pKeys, kid)
+					pTIDs = append(pTIDs, ft)
+					pFlags = append(pFlags, 0)
+				}
+			}
+		}
+	}
+	if len(pKeys) > 0 {
+		c.arena.dataB[placeholder] = c.addRecordKeys(pKeys, pTIDs, pFlags)
+	}
+	return placeholder, true
 }

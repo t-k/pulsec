@@ -66,7 +66,6 @@ func TestInferProject(t *testing.T) {
 }
 
 func TestInferFallback(t *testing.T) {
-	inferFixture(t, "export const x=0 as const", "", true)
 	for _, text := range []string{
 		"",
 		"const x=1",

@@ -576,6 +576,22 @@ func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
 					for oi, k := range prog.opKinds {
 						irTrace(c.file, "class %s.%s op[%d] k=%d a=%d b=%d c=%d",
 							info.name, mName, oi, k, prog.opA[oi], prog.opB[oi], prog.opC[oi])
+						if k == opCheckSubtype && !c.arena.isSubtype(prog.opA[oi], prog.opB[oi], 32) {
+							a, b := prog.opA[oi], prog.opB[oi]
+							irTrace(c.file, "  FAIL sub: %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)",
+								a, c.arena.kinds[a], c.arena.dataA[a], c.arena.dataB[a],
+								b, c.arena.kinds[b], c.arena.dataA[b], c.arena.dataB[b])
+							if c.arena.kinds[b] == tkRecord {
+								st, cnt := c.arena.dataA[b], c.arena.dataB[b]
+								for pi := uint32(0); pi < cnt; pi++ {
+									pk := c.arena.propKeys[st+pi]
+									pt := c.arena.propTypes[st+pi]
+									at, _, okA := c.arena.lookupProp(a, pk, 32)
+									irTrace(c.file, "    prop %q: ok=%v at=%d(k=%d) pt=%d(k=%d) sub=%v",
+										c.keyNames[pk], okA, at, c.arena.kinds[at], pt, c.arena.kinds[pt], okA && c.arena.isSubtype(at, pt, 32))
+								}
+							}
+						}
 					}
 					irTrace(c.file, "class %s.%s prog.run failed (nOps=%d nSlots=%d)", info.name, mName, len(prog.opKinds), nextSlot)
 				}

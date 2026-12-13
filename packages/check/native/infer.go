@@ -27,7 +27,7 @@ func inferClosed(config *tsoptions.ParsedCommandLine, fs vfs.FS, shapesOnly bool
 	if !supportsClosed(config) {
 		return nil, false
 	}
-	opts := config.CompilerOptions()
+	_ = config.CompilerOptions()
 
 	var ds []*ast.Diagnostic
 	seen := make(map[string]bool)
@@ -40,9 +40,6 @@ func inferClosed(config *tsoptions.ParsedCommandLine, fs vfs.FS, shapesOnly bool
 		text, ok := fs.ReadFile(name)
 		if !ok {
 			return nil, false
-		}
-		if opts.Strict == core.TSTrue && independentModule(text) {
-			continue
 		}
 		if shapesOnly || strings.ContainsAny(text, "@\\/") {
 			return nil, false

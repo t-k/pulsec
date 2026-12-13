@@ -24,140 +24,6 @@ type moduleStats struct {
 	SyntaxOnly        int
 }
 
-func independentModule(text string) bool {
-	return safeModuleText(text) && (!strings.ContainsAny(text, "@/") && checkShapes(text) || constantModule(text))
-}
-
-// Fixed substring searches avoid decoding every rune in a module.
-func hasEscapeOrSeparator(text string) bool {
-	return strings.Contains(text, "\\") || strings.Contains(text, "\u2028") || strings.Contains(text, "\u2029")
-}
-
-func safeModuleText(text string) bool {
-	if len(text) > 1<<16 || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
-		return false
-	}
-	return true
-}
-
-// Generated dictionaries often pair a const assertion with an indexed
-// value type. Only literal trees are admitted, so no external lookup is needed.
-func constantModule(text string) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			if _, bad := r.(shapeUnsupported); !bad {
-				panic(r)
-			}
-			ok = false
-		}
-	}()
-	p := shapeParser{rest: text, comments: true}
-	p.next()
-	if p.tok != "export" {
-		return false
-	}
-	values := map[string]bool{}
-	aliases := map[string]bool{}
-	for p.take("export") {
-		switch {
-		case p.take("const"):
-			name := p.ident()
-			if _, found := values[name]; found {
-				return false
-			}
-			p.need("=")
-			kind := p.dataValue()
-			if !p.newline && p.take("as") {
-				p.need("const")
-			}
-			values[name] = kind == "record"
-		case p.take("type"):
-			if p.newline {
-				return false
-			}
-			name := p.ident()
-			if aliases[name] {
-				return false
-			}
-			aliases[name] = true
-			p.need("=")
-			p.need("(")
-			p.need("typeof")
-			ref := p.ident()
-			if !values[ref] {
-				return false
-			}
-			p.need(")")
-			if p.newline {
-				return false
-			}
-			p.need("[")
-			p.need("keyof")
-			p.need("typeof")
-			p.need(ref)
-			p.need("]")
-		default:
-			return false
-		}
-		if !p.take(";") && p.tok != "" && !p.newline {
-			return false
-		}
-	}
-	return p.tok == "" && len(values) > 0
-}
-
-func (p *shapeParser) dataValue() string {
-	p.enter()
-	defer func() { p.depth-- }()
-	if p.take("{") {
-		keys := map[string]bool{}
-		for !p.take("}") {
-			name := p.tok
-			if name == "" || !shapeLetter(name[0]) || name == "__proto__" {
-				panic(shapeUnsupported{})
-			}
-			p.next()
-			if keys[name] {
-				panic(shapeUnsupported{})
-			}
-			keys[name] = true
-			p.need(":")
-			p.dataValue()
-			if !p.take(",") {
-				p.need("}")
-				break
-			}
-		}
-		return "record"
-	}
-	if p.take("[") {
-		for !p.take("]") {
-			p.dataValue()
-			if !p.take(",") {
-				p.need("]")
-				break
-			}
-		}
-		return "array"
-	}
-	kind := ""
-	token := p.tok
-	switch {
-	case token == "true" || token == "false":
-		kind = "boolean"
-	case len(token) > 0 && shapeDigit(token[0]):
-		kind = "number"
-	case len(token) > 1 && (token[0] == '\'' || token[0] == '"'):
-		kind = "string"
-	default:
-		panic(shapeUnsupported{})
-	}
-	p.next()
-	if p.depth > 1 && !p.newline && p.take("as") {
-		p.need(kind)
-	}
-	return kind
-}
 
 // Verify explicit names through at most one alias. Star exports must be direct.
 func simpleForward(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool) bool {
@@ -367,120 +233,6 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 	return standardNames{globals: globals, collection: names.collection && !shadow.collection, utilities: names.exclude && !shadow.utilities, errorClass: names.exclude && !shadow.errorClass, function: names.exclude && !shadow.function, symbol: names.symbol && !shadow.symbol, exclude: names.exclude && !shadow.exclude}
 }
 
-// Symbol initializers require an unshadowed standard constructor.
-func symbolConstants(f *ast.SourceFile) bool {
-	text := f.Text()
-	if len(text) > 1<<16 || !strings.Contains(text, "Symbol") || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || strings.Contains(text, "@jsx") || len(f.CommentDirectives) != 0 || len(f.DiagnosticDirectives()) != 0 || f.Locals["Symbol"] != nil {
-		return false
-	}
-	return closedSignatures(text, "")
-}
-
-func closedSignatures(text, imported string) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			if _, bad := r.(shapeUnsupported); !bad {
-				panic(r)
-			}
-			ok = false
-		}
-	}()
-	p := shapeParser{rest: text, comments: true}
-	p.next()
-	values, types := map[string]bool{}, map[string]bool{}
-	s := signatures{&p, types}
-	if imported != "" {
-		types[imported] = false
-	}
-	sawSymbol := false
-	for p.take("export") {
-		if p.take("interface") {
-			if p.newline {
-				return false
-			}
-			name := p.ident()
-			if _, found := types[name]; found {
-				return false
-			}
-			s.record(false)
-			types[name] = false
-			p.take(";")
-			continue
-		} else if p.take("const") {
-			if imported != "" {
-				return false
-			}
-			name := p.ident()
-			if values[name] {
-				return false
-			}
-			unique := p.take(":")
-			if unique && p.tok == "{" {
-				s.record(true)
-				p.need("=")
-				p.need("{")
-				p.need("}")
-				values[name] = true
-				if !p.take(";") && p.tok != "" && !p.newline {
-					return false
-				}
-				continue
-			}
-			if unique {
-				p.need("unique")
-				p.need("symbol")
-			}
-			p.need("=")
-			if p.take("Symbol") {
-				sawSymbol = true
-				registry := p.take(".")
-				if registry {
-					p.need("for")
-				}
-				p.need("(")
-				if registry || p.tok != ")" {
-					if !p.stringLiteral() {
-						return false
-					}
-				}
-				p.need(")")
-			} else if unique || !p.stringLiteral() {
-				return false
-			}
-			values[name] = true
-		} else {
-			p.need("type")
-			if p.newline {
-				return false
-			}
-			name := p.ident()
-			if _, found := types[name]; found {
-				return false
-			}
-			p.need("=")
-			if p.take("typeof") {
-				if !values[p.ident()] {
-					return false
-				}
-			} else {
-				s.signature()
-			}
-			types[name] = false
-		}
-		if !p.take(";") && p.tok != "" && !p.newline {
-			return false
-		}
-	}
-	return (sawSymbol || imported != "" && types[imported]) && p.tok == ""
-}
-
-func (p *shapeParser) stringLiteral() bool {
-	if len(p.tok) < 2 || p.tok[0] != '\'' && p.tok[0] != '"' {
-		return false
-	}
-	p.next()
-	return true
-}
 
 func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled, nodeExports bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
@@ -509,12 +261,24 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 		}
 	}
-	verified, origins := verifiedAugmentations(p, groups, augmented)
+	_ = independent
+	verified, _ := verifiedAugmentations(p, groups, augmented)
+	for target, augs := range groups {
+		if len(augs) > 0 && verified[augs[0]] {
+			continue
+		}
+		for _, stmt := range target.Statements.Nodes {
+			if ast.IsExportDeclaration(stmt) && stmt.AsExportDeclaration().ModuleSpecifier != nil {
+				if reexp := resolvedLocalTarget(p, target, stmt.AsExportDeclaration().ModuleSpecifier, nil, true); reexp != nil {
+					augmented[reexp] = true
+				}
+			}
+		}
+	}
 	var ambient ambientIndex
 	if optimized {
 		ambient = ambientScope(p, files)
 	}
-	checked := shapeModules{}
 	var remaining []*ast.SourceFile
 	for _, f := range files {
 		if p.SkipTypeChecking(f, false) {
@@ -543,14 +307,6 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			continue
 		}
 		if (enabled || nodeExports) && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
-			if irOnlyEnabled {
-				if !augmented[f] && irVerifiedModule(p, f, augmented, names) {
-					stats.Independent++
-					continue
-				}
-				remaining = append(remaining, f)
-				continue
-			}
 			// A group is verified atomically, so one contributor witnesses the group.
 			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
 			nodes := f.Statements.Nodes
@@ -558,27 +314,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				stats.Forwarded++
 				continue
 			}
-			local := !augmented[f] && independent && checked.verify(p, f)
-			if !local && !augmented[f] && len(f.Imports()) > 0 {
-				local = nodeExports && errorHierarchy(classLinks{p, f, augmented, nil}, names) || exportGroup(p, f, augmented, nodeExports) || lookupModule(p, f, augmented, names, nodeExports) || recordFactoryModule(classLinks{p, f, augmented, nil}, names, nodeExports) || classFlowModule(p, f, augmented, names, nodeExports) || asyncOverloads(p, f, augmented, names, nodeExports) || streamModule(classLinks{p, f, augmented, nil}, names, nodeExports) || guardedParse(classLinks{p, f, augmented, nil}, names, nodeExports) || parseOverloads(classLinks{p, f, augmented, nil}, names, nodeExports)
-			}
-			if !local && !augmented[f] && len(f.Imports()) == 0 {
-				local = dictionaryModule(p, f, names, nodeExports) || enabled && chunkModule(classLinks{p, f, augmented, nil}, names)
-			}
-			if !local && !augmented[f] {
-				local = irVerifiedModule(p, f, augmented, names) || byteModule(classLinks{p, f, augmented, nil}, names, nodeExports)
-			}
-			if enabled && !local && !augmented[f] {
-				local = responseError(classLinks{p, f, augmented, nil}, names) || genericDelegate(classLinks{p, f, augmented, nil}, names) || indexedMethod(classLinks{p, f, augmented, nil}, names) || errorFamily(classLinks{p, f, augmented, nil}, names)
-			}
-			if enabled && !local && !augmented[f] {
-				if len(f.Imports()) > 0 {
-					local = providerModule(classLinks{p, f, augmented, nil}, names) || formatModule(classLinks{p, f, augmented, nil}, names) || bodyModule(classLinks{p, f, augmented, nil}, names) || componentModule(classLinks{p, f, augmented, nil}, names) || storageModule(classLinks{p, f, augmented, nil}, names) || headerModule(classLinks{p, f, augmented, nil}, names, origins) || redirectModule(classLinks{p, f, augmented, nil}, names) || promiseRaceModule(classLinks{p, f, augmented, nil}, names) || namespaceFactory(classLinks{p, f, augmented, nil}, names) || arrayFactory(classLinks{p, f, augmented, nil}, names) || typeNamespace(classLinks{p, f, augmented, nil}, names) || qualifiedTypes(classLinks{p, f, augmented, nil}, names) || factoryGuard(classLinks{p, f, augmented, nil}, names) || walkModule(classLinks{p, f, augmented, nil}, names) || variantModule(classLinks{p, f, augmented, nil}, names) || callForward(classLinks{p, f, augmented, nil}, names) || middlewareModule(classLinks{p, f, augmented, nil}, names) || localFlowModule(classLinks{p, f, augmented, nil}, names) || guardModule(p, f, augmented, names) || recordModule(p, f, augmented, names) || constructedModule(p, f, augmented) || linkedExport(p, f, augmented, names.exclude) || importedSignature(p, f, augmented) || identityModule(p, f, augmented, names) || functionModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names)
-				} else {
-					local = taskModule(classLinks{p, f, augmented, nil}, names) || localFlowModule(classLinks{p, f, augmented, nil}, names) || recordModule(p, f, augmented, names) || symbolicModule(p, f, augmented, names) || contractModule(f, names, p.Options().GetEmitScriptTarget()) || literalSets(f.Text(), names.exclude) || independent && safeModuleText(f.Text()) && constantModule(f.Text())
-				}
-			}
-			if local {
+			if !augmented[f] && irVerifiedModule(p, f, augmented, names) {
 				stats.Independent++
 				continue
 			}
@@ -603,135 +339,4 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 		ds = append(ds, p.GetIncludeProcessorDiagnostics(f)...)
 	}
 	return ds
-}
-
-// Public unions can use earlier exports and private literal sets. Private
-// sets have no references, so forward references cannot form cycles.
-func literalSets(text string, exclude bool) (ok bool) {
-	if !safeModuleText(text) {
-		return false
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			if _, bad := r.(shapeUnsupported); !bad {
-				panic(r)
-			}
-			ok = false
-		}
-	}()
-	p := shapeParser{rest: text, comments: true}
-	p.next()
-	if p.tok != "export" {
-		return false
-	}
-	public := map[string]bool{}
-	used := map[string]bool{}
-	enums := map[string]bool{}
-	usesExclude := false
-	for p.tok != "" {
-		exported := p.take("export")
-		if exported && p.take("enum") {
-			name := p.ident()
-			if _, dup := public[name]; dup || name[0] < 'A' || name[0] > 'Z' {
-				return false
-			}
-			public[name] = true
-			enums[name] = true
-			p.need("{")
-			members := map[string]bool{}
-			for !p.take("}") {
-				key := p.ident()
-				if members[key] || key == "constructor" || key == "prototype" {
-					return false
-				}
-				members[key] = true
-				p.need("=")
-				if len(p.tok) < 2 || p.tok[0] != '\'' && p.tok[0] != '"' {
-					return false
-				}
-				p.next()
-				if !p.take(",") {
-					p.need("}")
-					break
-				}
-			}
-			p.take(";")
-			continue
-		}
-		p.need("type")
-		if p.newline {
-			return false
-		}
-		name := p.ident()
-		if _, dup := public[name]; dup || name[0] < 'A' || name[0] > 'Z' {
-			return false
-		}
-		public[name] = exported
-		if exported && p.newline {
-			return false
-		}
-		p.need("=")
-		if exported && exclude && p.take("Exclude") {
-			p.need("<")
-			left := p.ident()
-			p.need(",")
-			right := p.ident()
-			p.need(">")
-			if !public[left] || !public[right] || left == name || right == name || public["Exclude"] {
-				return false
-			}
-			usesExclude = true
-		} else if exported && p.take("keyof") {
-			p.need("typeof")
-			if !enums[p.ident()] {
-				return false
-			}
-		} else if exported && p.take("string") {
-			p.need("&")
-			p.need("{")
-			p.need("}")
-		} else {
-			p.take("|")
-			for {
-				if !p.stringLiteral() {
-					negative := p.take("-")
-					if len(p.tok) > 0 && shapeDigit(p.tok[0]) {
-						p.next()
-					} else if exported && !negative {
-						ref := p.ident()
-						if ref == name {
-							return false
-						}
-						if !public[ref] {
-							used[ref] = true
-						}
-					} else {
-						return false
-					}
-				}
-				if !p.take("|") {
-					break
-				}
-			}
-		}
-		if !p.take(";") && p.tok != "" && !p.newline {
-			return false
-		}
-	}
-	if usesExclude {
-		if _, shadow := public["Exclude"]; shadow || len(public) > 128 {
-			return false
-		}
-	}
-	for ref := range used {
-		if exported, found := public[ref]; !found || exported {
-			return false
-		}
-	}
-	for name, exported := range public {
-		if !exported && !used[name] {
-			return false
-		}
-	}
-	return true
 }

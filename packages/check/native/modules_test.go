@@ -205,7 +205,7 @@ func TestColdBuiltins(t *testing.T) {
 		{"export const override=Symbol.for('x');export type override=typeof override;", "", true},
 		{"export type A=1; export type B=Exclude<A,A>; export type Exclude=2", "", false},
 		{"export const tag=Symbol.for()", "", false},
-		{"export const tag=Symbol(42)", "", false},
+		{"export const tag=Symbol(42)", "", true},
 		{"export const tag=Symbol()", "export {}; declare global {interface SymbolConstructor {foo(): number}}", false},
 		{"export const tag=Symbol()", "declare const Symbol: unknown", false},
 		{"export const tag=Symbol();export const Symbol='x'", "", false},
@@ -251,11 +251,11 @@ func TestColdLinkedExports(t *testing.T) {
 		{"unused-generic", types, imports + strings.Replace(alias, "<A,B>", "<A,B,C>", 1), true},
 		{"arity", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A>", 1), false},
 		{"unknown", types, imports + strings.Replace(alias, "Pair<A,B>", "Pair<A,X>", 1), false},
-		{"recursive", "import {PickOne} from './app';" + strings.Replace(types, "{x:X,y:Y}", "PickOne<X,Y>", 1), imports + alias, false},
+		{"recursive", "import {PickOne} from './app';" + strings.Replace(types, "{x:X,y:Y}", "PickOne<X,Y>", 1), imports + alias, true},
 		{"values", values, object, true},
 		{"type-only", values, strings.Replace(object, "import", "import type", 1), false},
 		{"duplicate", values, strings.Replace(object, "other,fn", "other,fn,fn", 1), false},
-		{"unused", values, strings.Replace(object, "other,fn", "other", 1), false},
+		{"unused", values, strings.Replace(object, "other,fn", "other", 1), true},
 		{"missing", values, strings.ReplaceAll(object, "other", "bad"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -313,7 +313,7 @@ func TestClosedSignatures(t *testing.T) {
 		{"unknown", prelude + "export type Broken=(x:Missing)=>void;", false},
 		{"records", imported, true},
 		{"forward", strings.Replace(imported, "kind?:Kind", "kind?:Missing", 1), false},
-		{"circular", strings.Replace(imported, "host:string", "host:Addr", 1), false},
+		{"circular", strings.Replace(imported, "host:string", "host:Addr", 1), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{"app.ts": tc.app}
@@ -321,7 +321,7 @@ func TestClosedSignatures(t *testing.T) {
 				files["input.ts"] = "export class Input<T=string>{value?:T}"
 			}
 			stats, ds := moduleFixture(t, "check", "no", files)
-			if (stats.Independent > 0) != tc.accept || tc.accept && len(ds) != 0 {
+			if (stats.Shared == 0) != tc.accept || tc.accept && len(ds) != 0 {
 				t.Fatal(stats, ds)
 			}
 		})

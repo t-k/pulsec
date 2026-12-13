@@ -1170,6 +1170,28 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			f.applyPositiveNarrow(be.Right)
 			return
 		}
+		if be.OperatorToken.Kind == ast.KindBarBarToken {
+			before := f.cloneFlow()
+			f.applyPositiveNarrow(be.Left)
+			leftFlow := f.cloneFlow()
+			f.restoreFlow(before)
+			f.applyPositiveNarrow(be.Right)
+			rightFlow := f.cloneFlow()
+			f.restoreFlow(before)
+			for name, v := range f.vars {
+				b, okB := before[name]
+				l, okL := leftFlow[name]
+				r, okR := rightFlow[name]
+				if okB && okL && okR && l.flowTID != b.flowTID && r.flowTID != b.flowTID {
+					joined := f.c.addUnion(l.flowTID, r.flowTID)
+					if joined != v.flowTID {
+						v.flowTID = joined
+						f.prog.emit(opNarrow, v.slot, joined, 0)
+					}
+				}
+			}
+			return
+		}
 		if be.OperatorToken.Kind == ast.KindInKeyword && ast.IsStringLiteral(be.Left) && ast.IsIdentifier(be.Right) {
 			if v := f.vars[be.Right.Text()]; v != nil {
 				propName := be.Left.Text()
@@ -2005,11 +2027,26 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	// Handle `Array.isArray(x)` narrowing
 	if !assertsOnly && ast.IsPropertyAccessExpression(ce.Expression) {
 		pa := ce.Expression.AsPropertyAccessExpression()
+		if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "ArrayBuffer" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "isView" {
+			arg := ce.Arguments.Nodes[0]
+			if ast.IsIdentifier(arg) {
+				if v := f.vars[arg.Text()]; v != nil {
+					if abvT, okA := f.c.lowerBuiltinTypeRef(f.c.file, "ArrayBufferView", nil, 0); okA {
+						v.flowTID = abvT
+						f.prog.emit(opNarrow, v.slot, abvT, 0)
+					}
+				}
+			}
+			return
+		}
 		if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "Array" && ast.IsIdentifier(pa.Name()) && pa.Name().Text() == "isArray" {
 			arg := ce.Arguments.Nodes[0]
 			if ast.IsIdentifier(arg) {
 				if v := f.vars[arg.Text()]; v != nil {
 					narrowed := f.c.keepArrayMembers(v.flowTID)
+					if narrowed == f.c.tNever && v.flowTID != f.c.tNever {
+						narrowed = f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)
+					}
 					if narrowed != v.flowTID && narrowed != f.c.tNever {
 						v.flowTID = narrowed
 						f.prog.emit(opNarrow, v.slot, narrowed, 0)

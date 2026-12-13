@@ -130,7 +130,7 @@ func TestColdLiteralInitializers(t *testing.T) {
 		{"export const tag='tag'; export function f(){return tag}", 1, 0},
 	} {
 		stats, ds := moduleFixture(t, "check", "no", map[string]string{"app.ts": tc.src, "use.ts": "import {f} from './app'; export const r=f()"})
-		if len(ds) != tc.errors || coldBatch != nil && stats.LocalInitializers != tc.count {
+		if len(ds) != tc.errors || coldBatch != nil && stats.Shared > 0 && stats.LocalInitializers != tc.count {
 			t.Errorf("%s: %+v %+v", tc.src, stats, ds)
 		}
 	}

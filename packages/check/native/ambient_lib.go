@@ -2,10 +2,66 @@ package main
 
 import (
 	"maps"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/scanner"
 )
+
+func hasName(n *ast.Node, name string) bool {
+	return ast.IsIdentifier(n) && n.Text() == name
+}
+
+func onlyModifier(n *ast.Node, k ast.Kind) bool {
+	return n.Modifiers() != nil && len(n.Modifiers().Nodes) == 1 && n.Modifiers().Nodes[0].Kind == k
+}
+
+func localIdentifier(id *ast.Node) bool {
+	return ast.IsIdentifier(id) && id.Text() != "await" && (validBinding(id.Text()) || ast.IsContextualKeyword(scanner.StringToToken(id.Text())))
+}
+
+func alternatives(n *ast.Node) []*ast.Node {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == ast.KindUnionType {
+		return n.AsUnionTypeNode().Types.Nodes
+	}
+	return []*ast.Node{n}
+}
+
+func plainParameter(n *ast.Node) bool {
+	return ast.IsIdentifier(n.Name()) && n.Modifiers() == nil && n.QuestionToken() == nil && n.AsParameterDeclaration().DotDotDotToken == nil && n.Type() != nil
+}
+
+func guardParam(p *ast.Node) bool {
+	return plainParameter(p) && p.Initializer() == nil && validBinding(p.Name().Text())
+}
+
+func hasEscapeOrSeparator(text string) bool {
+	return strings.Contains(text, "\\") || strings.Contains(text, "\u2028") || strings.Contains(text, "\u2029")
+}
+
+func safeModuleText(text string) bool {
+	if len(text) > 1<<16 || hasEscapeOrSeparator(text) || strings.Contains(text, "///") || strings.Contains(text, "@ts-") || strings.Contains(text, "@jsx") {
+		return false
+	}
+	return true
+}
+
+func isKeyOf(n *ast.Node) bool {
+	return n != nil && n.Kind == ast.KindTypeOperator && n.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword
+}
+
+func keysFor(n *ast.Node, name string) bool {
+	if n == nil || name == "" {
+		return false
+	}
+	if n.Kind == ast.KindIntersectionType {
+		return n.ForEachChild(func(item *ast.Node) bool { return keysFor(item, name) })
+	}
+	return isKeyOf(n) && simpleTypeName(n.AsTypeOperatorNode().Type) == name
+}
 
 // Resolve the key set before binding a mapped variable. Preserve its
 // original keyof operand so an index on a different object is rejected.
