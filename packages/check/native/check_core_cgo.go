@@ -6,6 +6,8 @@ package main
 #include "type-flow.h"
 #include "PulsecTypeIR.h"
 #include "type-ir.h"
+#include "PulsecTypeOps.h"
+#include "type-ops.h"
 #include "PulsecStmtCheck.h"
 #include "stmt-check.h"
 */
@@ -192,7 +194,18 @@ const (
 
 	flagReadonly uint8  = C.PULSEC_FLAG_READONLY
 	flagOptional uint8  = C.PULSEC_FLAG_OPTIONAL
+	flagRest     uint8  = C.PULSEC_FLAG_REST
 	invalidIRID  uint32 = C.PULSEC_INVALID_ID
+
+	keyIndexString uint32 = C.PULSEC_KEY_INDEX_STRING
+	keyIndexNumber uint32 = C.PULSEC_KEY_INDEX_NUMBER
+
+	bopArith      uint8 = C.PULSEC_BOP_ARITH
+	bopAdd        uint8 = C.PULSEC_BOP_ADD
+	bopRel        uint8 = C.PULSEC_BOP_REL
+	bopEq         uint8 = C.PULSEC_BOP_EQ
+	bopIn         uint8 = C.PULSEC_BOP_IN
+	bopInstanceof uint8 = C.PULSEC_BOP_INSTANCEOF
 )
 
 // typeArena holds flat SoA type nodes for the verified F*/Pulse/PAL subtyping core.
@@ -249,6 +262,137 @@ func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 		C.uint32_t(dst),
 		C.uint32_t(fuel),
 	))
+}
+
+func (a *typeArena) lookupProp(tid, keyID, fuel uint32) (uint32, uint8, bool) {
+	if len(a.kinds) == 0 {
+		return 0, 0, false
+	}
+	var ePtr, pkPtr, ptPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	var outT C.uint32_t
+	var outF C.uint8_t
+	ok := bool(C.pulsec_check_lookup_prop(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		C.uint32_t(len(a.kinds)), C.uint32_t(len(a.elems)), C.uint32_t(len(a.propKeys)),
+		C.uint32_t(tid), C.uint32_t(keyID), C.uint32_t(fuel),
+		&outT, &outF,
+	))
+	return uint32(outT), uint8(outF), ok
+}
+
+func (a *typeArena) checkCall(fnTID uint32, args []uint32, fuel uint32) (uint32, bool) {
+	if len(a.kinds) == 0 {
+		return 0, false
+	}
+	var ePtr, pkPtr, ptPtr, argPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	if len(args) > 0 {
+		argPtr = (*C.uint32_t)(unsafe.Pointer(&args[0]))
+	}
+	var outRet C.uint32_t
+	ok := bool(C.pulsec_check_call(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		argPtr, C.uint32_t(len(args)),
+		C.uint32_t(len(a.kinds)), C.uint32_t(len(a.elems)), C.uint32_t(len(a.propKeys)), C.uint32_t(len(args)),
+		C.uint32_t(fnTID), C.uint32_t(fuel),
+		&outRet,
+	))
+	return uint32(outRet), ok
+}
+
+func (a *typeArena) checkBinaryOp(op uint8, lhs, rhs, fuel uint32) bool {
+	if len(a.kinds) == 0 {
+		return false
+	}
+	var ePtr, pkPtr, ptPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	return bool(C.pulsec_check_binary_op(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		C.uint32_t(len(a.kinds)), C.uint32_t(len(a.elems)), C.uint32_t(len(a.propKeys)),
+		C.uint8_t(op), C.uint32_t(lhs), C.uint32_t(rhs), C.uint32_t(fuel),
+	))
+}
+
+func (a *typeArena) checkIndex(objTID, idxTID, fuel uint32) (uint32, uint8, bool) {
+	if len(a.kinds) == 0 {
+		return 0, 0, false
+	}
+	var ePtr, pkPtr, ptPtr *C.uint32_t
+	var pfPtr *C.uint8_t
+	if len(a.elems) > 0 {
+		ePtr = (*C.uint32_t)(unsafe.Pointer(&a.elems[0]))
+	}
+	if len(a.propKeys) > 0 {
+		pkPtr = (*C.uint32_t)(unsafe.Pointer(&a.propKeys[0]))
+		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
+		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
+	}
+	var outE C.uint32_t
+	var outF C.uint8_t
+	ok := bool(C.pulsec_check_index(
+		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
+		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
+		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataA[0])), C.uint32_t(len(a.dataA)),
+		(*C.uint32_t)(unsafe.Pointer(&a.dataB[0])), C.uint32_t(len(a.dataB)),
+		ePtr, C.uint32_t(len(a.elems)),
+		pkPtr, C.uint32_t(len(a.propKeys)),
+		ptPtr, C.uint32_t(len(a.propTypes)),
+		pfPtr, C.uint32_t(len(a.propFlags)),
+		C.uint32_t(len(a.kinds)), C.uint32_t(len(a.elems)), C.uint32_t(len(a.propKeys)),
+		C.uint32_t(objTID), C.uint32_t(idxTID), C.uint32_t(fuel),
+		&outE, &outF,
+	))
+	return uint32(outE), uint8(outF), ok
 }
 
 const (

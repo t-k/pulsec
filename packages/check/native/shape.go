@@ -142,6 +142,12 @@ func (s *shapeScope) fits(x, y *shapeType) bool {
 	if x.fields != nil && (y.fields == nil || len(x.fields) != len(y.fields)) {
 		return false
 	}
+	if x.keys != nil {
+		s.budget -= len(x.keys)
+		if s.budget < 0 {
+			return false
+		}
+	}
 	var arena typeArena
 	keys := map[string]uint32{}
 	vars := map[*shapeType]uint32{}
