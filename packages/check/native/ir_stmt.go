@@ -23,10 +23,12 @@ type irFuncCtx struct {
 	superCtor    uint32
 	inCtor       bool
 	pendingConst     string
+	pendingConstTID  uint32
 	pendingConstUsed bool
 	scopeDepth   int
 	tailStmts    []*ast.Node
 	propNarrows  map[string]uint32
+	constBoolConds map[string]*ast.Node
 }
 
 func stmtsAssignIdent(stmts []*ast.Node, name string) bool {
@@ -669,28 +671,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
-		elT := f.c.tUnknown
-		if int(iterT) < len(f.c.arena.kinds) {
-			switch f.c.arena.kinds[iterT] {
-			case tkArray:
-				elT = f.c.arena.dataA[iterT]
-			case tkTuple:
-				st, cnt := f.c.arena.dataA[iterT], f.c.arena.dataB[iterT]
-				if cnt > 0 {
-					elT = f.c.addUnion(f.c.arena.elems[st : st+cnt]...)
-				}
-			case tkPrim:
-				if f.c.arena.masks[iterT] == irMaskString {
-					elT = f.c.tString
-				}
-			case tkNominal:
-				if f.c.arena.dataA[iterT] == f.c.nominals["Uint8Array"] {
-					elT = f.c.tNumber
-				} else if arg := uint32(f.c.arena.masks[iterT]); arg != invalidIRID && int(arg) < len(f.c.arena.kinds) {
-					elT = arg
-				}
-			}
-		}
+		elT := f.c.iterableElemType(iterT, 0)
 		f.prog.emit(opScopePush, 0, 0, 0)
 		saved := make(map[string]*irVar, len(f.vars))
 		for k, v := range f.vars {
@@ -1014,10 +995,18 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 		isEvolvingArr := false
 		if d.Initializer() != nil {
 			prevPending := f.pendingConst
+			prevPendingTID := f.pendingConstTID
 			prevUsed := f.pendingConstUsed
 			if !isLet && d.Type() == nil {
 				f.pendingConst = name
+				f.pendingConstTID = invalidIRID
 				f.pendingConstUsed = false
+				init := d.Initializer()
+				if (init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression) && init.Type() != nil {
+					if ft, okF := f.c.lowerSignatureType(f.c.file, init, init.Type(), 0); okF {
+						f.pendingConstTID = ft
+					}
+				}
 			}
 			var ok bool
 			if d.Type() != nil {
@@ -1027,6 +1016,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			}
 			usedSelf = f.pendingConstUsed
 			f.pendingConst = prevPending
+			f.pendingConstTID = prevPendingTID
 			f.pendingConstUsed = prevUsed
 			if !ok {
 				return false
@@ -1068,6 +1058,12 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			f.vars[name].isEvolving = true
 			f.vars[name].evolvingElem = f.c.tNever
 		}
+		if !isLet && d.Initializer() != nil && d.Type() == nil && declTID == f.c.tBoolean {
+			if f.constBoolConds == nil {
+				f.constBoolConds = map[string]*ast.Node{}
+			}
+			f.constBoolConds[name] = d.Initializer()
+		}
 		if usedSelf {
 			f.prog.emit(opMarkUsed, f.vars[name].slot, 0, 0)
 		}
@@ -1088,6 +1084,12 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 	}
 	if cond == nil {
 		return
+	}
+	if ast.IsIdentifier(cond) {
+		if alias := f.constBoolConds[cond.Text()]; alias != nil {
+			f.applyPositiveNarrow(alias)
+			return
+		}
 	}
 	if ast.IsPrefixUnaryExpression(cond) && cond.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
 		f.applyNegatedNarrow(cond.AsPrefixUnaryExpression().Operand)
@@ -1188,12 +1190,14 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			f.narrowLiteralCmp(be.Right, be.Left)
 			f.narrowDiscriminatedProp(be.Left, be.Right, false)
 			f.narrowDiscriminatedProp(be.Right, be.Left, false)
-			f.narrowTupleLength(be.Left, be.Right)
-			f.narrowTupleLength(be.Right, be.Left)
+			f.narrowTupleLength(be.Left, be.Right, false)
+			f.narrowTupleLength(be.Right, be.Left, false)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowDiscriminatedProp(be.Left, be.Right, true)
 			f.narrowDiscriminatedProp(be.Right, be.Left, true)
+			f.narrowTupleLength(be.Left, be.Right, true)
+			f.narrowTupleLength(be.Right, be.Left, true)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
@@ -1356,6 +1360,10 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 		return
 	}
 	if ast.IsIdentifier(cond) {
+		if alias := f.constBoolConds[cond.Text()]; alias != nil {
+			f.applyNegatedNarrow(alias)
+			return
+		}
 		if v := f.vars[cond.Text()]; v != nil && v.destructuredUnion != nil {
 			dg := v.destructuredUnion
 			discProp := dg.bindings[cond.Text()]
@@ -1448,6 +1456,8 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 			f.narrowTypeofCmp(be.Right, be.Left, true)
 			f.narrowDiscriminatedProp(be.Left, be.Right, true)
 			f.narrowDiscriminatedProp(be.Right, be.Left, true)
+			f.narrowTupleLength(be.Left, be.Right, true)
+			f.narrowTupleLength(be.Right, be.Left, true)
 		}
 		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken {
 			if ast.IsPropertyAccessExpression(be.Left) && be.Left.AsPropertyAccessExpression().QuestionDotToken != nil &&
@@ -1835,7 +1845,7 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 	f.prog.emit(opNarrow, v.slot, targetTID, 0)
 }
 
-func (f *irFuncCtx) narrowTupleLength(expr, val *ast.Node) {
+func (f *irFuncCtx) narrowTupleLength(expr, val *ast.Node, negated bool) {
 	if !ast.IsPropertyAccessExpression(expr) || val.Kind != ast.KindNumericLiteral {
 		return
 	}
@@ -1844,11 +1854,35 @@ func (f *irFuncCtx) narrowTupleLength(expr, val *ast.Node) {
 		return
 	}
 	v := f.vars[pa.Expression.Text()]
-	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[v.flowTID] != tkTuple {
+	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) {
 		return
 	}
 	n, err := strconv.Atoi(val.Text())
 	if err != nil || n < 0 {
+		return
+	}
+	if f.c.arena.kinds[v.flowTID] == tkUnion {
+		ust, ucnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+		var kept []uint32
+		for ui := uint32(0); ui < ucnt; ui++ {
+			m := f.c.arena.elems[ust+ui]
+			if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkTuple {
+				cnt := f.c.arena.dataB[m]
+				if (!negated && cnt == uint32(n)) || (negated && cnt != uint32(n)) {
+					kept = append(kept, m)
+				}
+			} else {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) > 0 && uint32(len(kept)) < ucnt {
+			narrowed := f.c.addUnion(kept...)
+			v.flowTID = narrowed
+			f.prog.emit(opNarrow, v.slot, narrowed, 0)
+		}
+		return
+	}
+	if negated || f.c.arena.kinds[v.flowTID] != tkTuple {
 		return
 	}
 	st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
@@ -2229,4 +2263,54 @@ func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, dep
 		return c.addUnion(members...), true
 	}
 	return 0, false
+}
+
+func (c *irModuleChecker) iterableElemType(iterT uint32, depth int) uint32 {
+	if depth > 6 || int(iterT) >= len(c.arena.kinds) {
+		return c.tUnknown
+	}
+	switch c.arena.kinds[iterT] {
+	case tkAny:
+		return c.tAny
+	case tkArray:
+		return c.arena.dataA[iterT]
+	case tkTuple:
+		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
+		if cnt > 0 {
+			return c.addUnion(c.arena.elems[st : st+cnt]...)
+		}
+		return c.tNever
+	case tkPrim:
+		if c.arena.masks[iterT] == irMaskString {
+			return c.tString
+		}
+	case tkNominal:
+		if c.arena.dataA[iterT] == c.nominals["Uint8Array"] {
+			return c.tNumber
+		}
+		if arg := uint32(c.arena.masks[iterT]); arg != invalidIRID && int(arg) < len(c.arena.kinds) {
+			return arg
+		}
+		if base := c.arena.dataB[iterT]; base != invalidIRID && int(base) < len(c.arena.kinds) {
+			return c.iterableElemType(base, depth+1)
+		}
+	case tkUnion:
+		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
+		if cnt == 0 {
+			return c.tNever
+		}
+		parts := make([]uint32, 0, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			parts = append(parts, c.iterableElemType(c.arena.elems[st+i], depth+1))
+		}
+		return c.addUnion(parts...)
+	case tkIntersection:
+		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
+		for i := uint32(0); i < cnt; i++ {
+			if el := c.iterableElemType(c.arena.elems[st+i], depth+1); el != c.tUnknown {
+				return el
+			}
+		}
+	}
+	return c.tUnknown
 }

@@ -61,9 +61,9 @@ type tpCacheKey struct {
 }
 
 type genericCacheKey struct {
-	decl               *ast.Node
-	n                  int
-	a0, a1, a2, a3, a4 uint32
+	decl                   *ast.Node
+	n                      int
+	a0, a1, a2, a3, a4, a5 uint32
 }
 
 type irModuleChecker struct {
@@ -95,7 +95,9 @@ type irModuleChecker struct {
 	importTypeOnly map[string]bool
 	moduleVals     map[string]uint32
 	moduleMutable  map[string]bool
-	builtins       map[string]uint32
+	builtins             map[string]uint32
+	builtinTypeCache     map[string]uint32
+	classDefaultCache    map[*ast.Node]uint32
 	classInfos     map[string]*irClassInfo
 	ambientDecls   map[string]*ast.Node
 	ambientFiles   map[string]*ast.SourceFile
@@ -155,7 +157,9 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		importTypeOnly: map[string]bool{},
 		moduleVals:    map[string]uint32{},
 		moduleMutable: map[string]bool{},
-		builtins:      map[string]uint32{},
+		builtins:             map[string]uint32{},
+		builtinTypeCache:     map[string]uint32{},
+		classDefaultCache:    map[*ast.Node]uint32{},
 		classInfos:       map[string]*irClassInfo{},
 		ignoredLines:     map[int]bool{},
 		expectErrorLines: map[int]bool{},
@@ -435,6 +439,11 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 						switch d.Initializer().Kind {
 						case ast.KindRegularExpressionLiteral:
 							c.moduleVals[d.Name().Text()] = c.tRegExp
+						case ast.KindNewExpression:
+							ne := d.Initializer().AsNewExpression()
+							if ast.IsIdentifier(ne.Expression) && ne.Expression.Text() == "RegExp" {
+								c.moduleVals[d.Name().Text()] = c.tRegExp
+							}
 						case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 							c.moduleVals[d.Name().Text()] = c.addStringLiteral(d.Initializer().Text())
 						case ast.KindNumericLiteral:
@@ -724,7 +733,23 @@ func (c *irModuleChecker) loadImports() bool {
 			return false
 		}
 		target := resolvedLocalTarget(c.program, c.file, imp.ModuleSpecifier, c.augmented, true)
+		targetWasAugmented := false
 		if target == nil {
+			if cand := resolvedLocalTarget(c.program, c.file, imp.ModuleSpecifier, nil, true); cand != nil && c.augmented[cand] {
+				target = cand
+				targetWasAugmented = true
+			}
+		}
+		if target == nil {
+			if ast.IsStringLiteral(imp.ModuleSpecifier) && imp.ImportClause != nil {
+				clause := imp.ImportClause.AsImportClause()
+				if clause.Name() == nil && clause.NamedBindings != nil && ast.IsNamedImports(clause.NamedBindings) {
+					spec := imp.ModuleSpecifier.Text()
+					if c.loadAmbientModuleImports(spec, clause) {
+						continue
+					}
+				}
+			}
 			irTrace(c.file, "import target not resolved: %q", imp.ModuleSpecifier.Text())
 			return false
 		}
@@ -733,6 +758,9 @@ func (c *irModuleChecker) loadImports() bool {
 		}
 		clause := imp.ImportClause.AsImportClause()
 		if clause.Name() != nil {
+			if targetWasAugmented {
+				return false
+			}
 			defDecl := uniqueExport(target, "default")
 			if defDecl == nil {
 				return false
@@ -749,6 +777,9 @@ func (c *irModuleChecker) loadImports() bool {
 			continue
 		}
 		if ast.IsNamespaceImport(clause.NamedBindings) {
+			if targetWasAugmented {
+				return false
+			}
 			nsName := clause.NamedBindings.Name().Text()
 			c.namespaces[nsName] = target
 			if clause.IsTypeOnly() {
@@ -766,6 +797,9 @@ func (c *irModuleChecker) loadImports() bool {
 			if origName == "" {
 				return false
 			}
+			if targetWasAugmented && c.isSymbolAugmented(target, origName) {
+				return false
+			}
 			decl, declFile := c.resolveExportDecl(target, origName, 0)
 			if decl == nil {
 				irTrace(c.file, "import specifier %s not found in %s", origName, target.FileName())
@@ -776,6 +810,100 @@ func (c *irModuleChecker) loadImports() bool {
 			if is.IsTypeOnly || clause.IsTypeOnly() || c.isExportTypeOnly(target, origName, 0) {
 				c.importTypeOnly[localName] = true
 			}
+		}
+	}
+	return true
+}
+
+func (c *irModuleChecker) isSymbolAugmented(target *ast.SourceFile, name string) bool {
+	if target == nil {
+		return true
+	}
+	for _, sf := range c.program.GetSourceFiles() {
+		if sf == nil || sf.IsDeclarationFile {
+			continue
+		}
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt.Kind != ast.KindModuleDeclaration || !ast.IsStringLiteral(stmt.Name()) {
+				continue
+			}
+			modTarget := resolvedLocalTarget(c.program, sf, stmt.Name(), nil, true)
+			if modTarget != target {
+				continue
+			}
+			body := stmt.AsModuleDeclaration().Body
+			if body == nil || body.Kind != ast.KindModuleBlock {
+				return true
+			}
+			for _, ms := range body.Statements() {
+				if ms.Name() != nil && ms.Name().Text() == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (c *irModuleChecker) resolveAmbientModuleDecl(modName, symName string, depth int) (*ast.Node, *ast.SourceFile) {
+	if depth > 3 {
+		return nil, nil
+	}
+	for _, sf := range c.program.GetSourceFiles() {
+		if sf == nil || !sf.IsDeclarationFile {
+			continue
+		}
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt.Kind != ast.KindModuleDeclaration || !ast.IsStringLiteral(stmt.Name()) || stmt.Name().Text() != modName {
+				continue
+			}
+			body := stmt.AsModuleDeclaration().Body
+			if body == nil || body.Kind != ast.KindModuleBlock {
+				continue
+			}
+			for _, ms := range body.Statements() {
+				switch ms.Kind {
+				case ast.KindClassDeclaration, ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindFunctionDeclaration, ast.KindEnumDeclaration:
+					if ms.Name() != nil && ms.Name().Text() == symName {
+						return ms, sf
+					}
+				case ast.KindVariableStatement:
+					for _, d := range ms.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+						if ast.IsIdentifier(d.Name()) && d.Name().Text() == symName {
+							return d, sf
+						}
+					}
+				case ast.KindExportDeclaration:
+					ed := ms.AsExportDeclaration()
+					if ed.ModuleSpecifier != nil && ast.IsStringLiteral(ed.ModuleSpecifier) {
+						if d, f := c.resolveAmbientModuleDecl(ed.ModuleSpecifier.Text(), symName, depth+1); d != nil {
+							return d, f
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (c *irModuleChecker) loadAmbientModuleImports(spec string, clause *ast.ImportClause) bool {
+	elems := clause.NamedBindings.AsNamedImports().Elements.Nodes
+	for _, sp := range elems {
+		is := sp.AsImportSpecifier()
+		localName := sp.Name().Text()
+		origName := originalName(sp)
+		if origName == "" {
+			return false
+		}
+		decl, declFile := c.resolveAmbientModuleDecl(spec, origName, 0)
+		if decl == nil {
+			return false
+		}
+		c.imported[localName] = decl
+		c.importFile[localName] = declFile
+		if is.IsTypeOnly || clause.IsTypeOnly() {
+			c.importTypeOnly[localName] = true
 		}
 	}
 	return true
@@ -872,6 +1000,18 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					if ft, ok := c.lowerSignatureType(f, init, init.Type(), 0); ok {
 						c.valCache[decl] = ft
 						return ft, true
+					}
+				} else if init.Kind == ast.KindArrowFunction && init.Body() != nil && init.Body().Kind == ast.KindCallExpression {
+					ce := init.Body().AsCallExpression()
+					if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
+						ce.Expression.Expression().Text() == "Object" && ast.IsIdentifier(ce.Expression.Name()) && ce.Expression.Name().Text() == "create" {
+						if ft, ok := c.lowerSignatureType(f, init, nil, 0); ok {
+							// Patch return type from void to any (Object.create returns any).
+							st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
+							c.arena.elems[st+cnt] = c.tAny
+							c.valCache[decl] = ft
+							return ft, true
+						}
 					}
 				}
 			}
@@ -975,6 +1115,10 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 		}
 	case ast.KindClassDeclaration:
+		prevEnv, okTP := c.bindDeclTypeParams(f, decl.TypeParameters())
+		if okTP {
+			defer func() { c.typeParamEnv = prevEnv }()
+		}
 		instNom, ok := c.resolveDeclaredTypeIn(f, f, decl.Name().Text(), nil, 0)
 		if !ok {
 			instNom = c.internNominal(decl.Name().Text(), c.tError, invalidIRID)
@@ -1465,7 +1609,18 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	if c.program.Options().NoUnusedLocals.IsTrue() {
 		reqUse = uint32(vfRequireUsed)
 	}
+	var fnThisTID uint32 = invalidIRID
 	for _, p := range fn.Parameters() {
+		if p.Name() != nil && ast.IsIdentifier(p.Name()) && p.Name().Text() == "this" {
+			if p.Type() != nil {
+				tt, ok := c.lowerTypeNode(c.file, p.Type(), 0)
+				if !ok {
+					return false
+				}
+				fnThisTID = tt
+			}
+			continue
+		}
 		if !ast.IsIdentifier(p.Name()) {
 			return false
 		}
@@ -1526,6 +1681,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		isAsync:     isAsync,
 		reqUse:      reqUse,
 		inferRet:    inferRet,
+		thisTID:     fnThisTID,
 	}
 	ok, stopped := ctx.lowerBlock(fn.Body().Statements(), 0)
 	if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
