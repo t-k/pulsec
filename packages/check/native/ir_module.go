@@ -534,7 +534,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			c.moduleVals[stmt.Name().Text()] = valT
 		case ast.KindModuleDeclaration:
-			if !c.checkNamespaceDecl(f, stmt, reqUse) {
+			if !c.checkNamespaceDecl(f, stmt, modCtx, reqUse) {
 				irTrace(f, "namespace %v failed", stmt.Name())
 				return false
 			}
@@ -2174,7 +2174,7 @@ func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 }
 
-func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, reqUse uint32) bool {
+func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, modCtx *irFuncCtx, reqUse uint32) bool {
 	if decl == nil || decl.Kind != ast.KindModuleDeclaration || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) ||
 		ast.IsGlobalScopeAugmentation(decl) || decl.Name().Text() == "global" {
 		return false
@@ -2186,6 +2186,20 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 	prevNS := c.currentNS
 	c.currentNS = decl
 	defer func() { c.currentNS = prevNS }()
+	isAmbient := hasModifier(decl, ast.KindDeclareKeyword)
+	savedVals := make(map[string]uint32, len(c.moduleVals))
+	for k, v := range c.moduleVals {
+		savedVals[k] = v
+	}
+	savedMut := make(map[string]bool, len(c.moduleMutable))
+	for k, v := range c.moduleMutable {
+		savedMut[k] = v
+	}
+	defer func() {
+		c.moduleVals = savedVals
+		c.moduleMutable = savedMut
+	}()
+	var nsValStmts []*ast.Node
 	for _, stmt := range body.AsModuleBlock().Statements.Nodes {
 		switch stmt.Kind {
 		case ast.KindInterfaceDeclaration:
@@ -2223,8 +2237,52 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 				return false
 			}
 			c.arena.dataB[placeholder] = tid
+		case ast.KindFunctionDeclaration:
+			if isAmbient || stmt.Name() == nil || !ast.IsIdentifier(stmt.Name()) {
+				return false
+			}
+			ft, ok := c.lowerSignatureType(f, stmt, stmt.Type(), 0)
+			if !ok {
+				return false
+			}
+			c.moduleVals[stmt.Name().Text()] = ft
+			nsValStmts = append(nsValStmts, stmt)
+		case ast.KindVariableStatement:
+			if isAmbient {
+				return false
+			}
+			dl := stmt.AsVariableStatement().DeclarationList
+			for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+				if !ast.IsIdentifier(d.Name()) {
+					return false
+				}
+				if d.Type() != nil {
+					dt, ok := c.lowerTypeNode(f, d.Type(), 0)
+					if !ok {
+						return false
+					}
+					c.moduleVals[d.Name().Text()] = dt
+				} else if d.Initializer() != nil && (d.Initializer().Kind == ast.KindArrowFunction || d.Initializer().Kind == ast.KindFunctionExpression) {
+					if ft, ok := c.lowerSignatureType(f, d.Initializer(), d.Initializer().Type(), 0); ok {
+						c.moduleVals[d.Name().Text()] = ft
+					}
+				}
+			}
+			nsValStmts = append(nsValStmts, stmt)
 		default:
 			return false
+		}
+	}
+	for _, stmt := range nsValStmts {
+		switch stmt.Kind {
+		case ast.KindFunctionDeclaration:
+			if stmt.Body() != nil && !c.checkFunctionDecl(stmt) {
+				return false
+			}
+		case ast.KindVariableStatement:
+			if !c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+				return false
+			}
 		}
 	}
 	return true

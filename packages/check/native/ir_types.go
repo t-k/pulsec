@@ -1065,7 +1065,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && int(oldCon) < len(c.arena.kinds) {
 							if oldCon != c.tAny && oldCon != c.tNever && c.arena.isSubtype(oldCon, extT, 32) && !c.arena.isSubtype(extT, oldCon, 32) {
 								newCon = oldCon
-							} else if (c.arena.kinds[oldCon] == tkRecord || c.arena.kinds[oldCon] == tkNominal) && !c.arena.isSubtype(extT, oldCon, 32) {
+							} else if (c.arena.kinds[oldCon] == tkRecord || c.arena.kinds[oldCon] == tkNominal || c.arena.kinds[oldCon] == tkIntersection) && !c.arena.isSubtype(extT, oldCon, 32) {
 								newCon = c.addIntersection(oldCon, extT)
 							}
 						}
@@ -1885,6 +1885,14 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					}
 					return c.addUnion(vals...), true
 				}
+			}
+		}
+		if int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskString {
+			if pt, pf, okP := c.arena.lookupProp(objT, c.arena.dataA[idxT], 32); okP {
+				if pf&flagOptional != 0 {
+					pt = c.addUnion(pt, c.tUndefined)
+				}
+				return pt, true
 			}
 		}
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])

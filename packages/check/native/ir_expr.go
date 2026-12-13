@@ -528,6 +528,9 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			}
 		}
 		if !ok {
+			if f.c.suppressesLine(e) {
+				return f.c.tAny, true
+			}
 			irTrace(f.c.file, "index access rejected: obj=%d (k=%d) idx=%d (k=%d m=%x)",
 				obj, f.c.arena.kinds[obj], idx, f.c.arena.kinds[idx], f.c.arena.masks[idx])
 			return 0, false
@@ -1701,6 +1704,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			pFlags = append(pFlags, fl)
 		}
 	}
+	var spreadTPs []uint32
 	for _, prop := range e.Properties() {
 		if prop.Modifiers() != nil && len(prop.Modifiers().Nodes) > 0 {
 			onlyAsyncMethod := prop.Kind == ast.KindMethodDeclaration && len(prop.Modifiers().Nodes) == 1 && prop.Modifiers().Nodes[0].Kind == ast.KindAsyncKeyword
@@ -1719,6 +1723,9 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			extraFlag := uint8(0)
 			if st != origSt {
 				extraFlag = flagOptional
+			}
+			if extraFlag == 0 && int(st) < len(f.c.arena.kinds) && f.c.arena.kinds[st] == tkTypeParam {
+				spreadTPs = append(spreadTPs, st)
 			}
 			var spreadProps func(uint32, uint8, int) bool
 			spreadProps = func(tid uint32, fl uint8, d int) bool {
@@ -1892,7 +1899,11 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				} else if hintTID != invalidIRID {
 					f.thisTID = hintTID
 				}
-				if pt, _, okH := f.c.arena.lookupProp(hintTID, kid, 32); okH {
+				pt, _, okH := f.c.arena.lookupProp(hintTID, kid, 32)
+				if !okH && int(kid) < len(f.c.keyNames) {
+					pt, okH = f.c.lookupProp(hintTID, f.c.keyNames[kid])
+				}
+				if okH {
 					eff := f.c.stripNullish(pt, irMaskNullish)
 					if int(eff) < len(f.c.arena.kinds) && f.c.arena.kinds[eff] == tkFunction {
 						triedCtx = true
@@ -1902,6 +1913,41 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 							ep[i] = f.c.arena.elems[fst+i]
 						}
 						vt, okM = f.lowerFuncExprContextualWithRet(prop, ep, f.c.arena.elems[fst+fcnt], hasModifier(prop, ast.KindAsyncKeyword), depth+1)
+					} else if int(eff) < len(f.c.arena.kinds) && f.c.arena.kinds[eff] == tkUnion {
+						ust, ucnt := f.c.arena.dataA[eff], f.c.arena.dataB[eff]
+						allFn := ucnt > 0
+						maxP := uint32(0)
+						for ui := uint32(0); ui < ucnt; ui++ {
+							m := f.c.arena.elems[ust+ui]
+							if int(m) >= len(f.c.arena.kinds) || f.c.arena.kinds[m] != tkFunction {
+								allFn = false
+								break
+							}
+							if f.c.arena.dataB[m] > maxP {
+								maxP = f.c.arena.dataB[m]
+							}
+						}
+						if allFn {
+							triedCtx = true
+							ep := make([]uint32, maxP)
+							retParts := make([]uint32, 0, ucnt)
+							for pi := uint32(0); pi < maxP; pi++ {
+								var pParts []uint32
+								for ui := uint32(0); ui < ucnt; ui++ {
+									m := f.c.arena.elems[ust+ui]
+									fst, fcnt := f.c.arena.dataA[m], f.c.arena.dataB[m]
+									if pi < fcnt {
+										pParts = append(pParts, f.c.arena.elems[fst+pi])
+									}
+								}
+								ep[pi] = f.c.addUnion(pParts...)
+							}
+							for ui := uint32(0); ui < ucnt; ui++ {
+								m := f.c.arena.elems[ust+ui]
+								retParts = append(retParts, f.c.arena.elems[f.c.arena.dataA[m]+f.c.arena.dataB[m]])
+							}
+							vt, okM = f.lowerFuncExprContextualWithRet(prop, ep, f.c.addUnion(retParts...), hasModifier(prop, ast.KindAsyncKeyword), depth+1)
+						}
 					}
 				}
 			}
@@ -2001,7 +2047,11 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			}
 		}
 	}
-	return f.c.addRecordKeys(pKeys, pTIDs, pFlags), true
+	rec := f.c.addRecordKeys(pKeys, pTIDs, pFlags)
+	if len(spreadTPs) > 0 {
+		return f.c.addIntersection(append(spreadTPs, rec)...), true
+	}
+	return rec, true
 }
 
 func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool) {
