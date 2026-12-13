@@ -44,6 +44,15 @@ func verifiedCoalesceNullish(lhs, nullish, fallback uint64) uint64 {
 	))
 }
 
+func verifiedDistributeCond3(src, r0, r1, r2 uint64) uint64 {
+	return uint64(C.PulsecTypeFlow_distribute_cond3(
+		C.uint64_t(src),
+		C.uint64_t(r0),
+		C.uint64_t(r1),
+		C.uint64_t(r2),
+	))
+}
+
 func verifiedJoinReachable(incoming, test uint64, yesContinues, noContinues bool) uint64 {
 	return uint64(C.PulsecTypeFlow_join_reachable(
 		C.uint64_t(incoming),

@@ -24,6 +24,10 @@ void proof_check_type_flow(uint64_t input, uint64_t test, bool yes, bool no, uns
     uint64_t coal = PulsecTypeFlow_coalesce_nullish(input, test, output);
     uint64_t want_coal = ((input & test) == 0) ? input : ((input & ~test) | output);
     assert(coal == want_coal);
+    uint64_t d_ab = PulsecTypeFlow_distribute_cond3(input | test, input, test, output);
+    uint64_t d_a = PulsecTypeFlow_distribute_cond3(input, input, test, output);
+    uint64_t d_b = PulsecTypeFlow_distribute_cond3(test, input, test, output);
+    assert(d_ab == (d_a | d_b));
 }
 
 #include "type-flow.h"

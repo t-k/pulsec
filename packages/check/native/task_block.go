@@ -75,10 +75,10 @@ func (b taskBlock) statements(n *ast.Node, depth int) (bool, bool) {
 			if ast.IsBinaryExpression(x) {
 				op := x.AsBinaryExpression()
 				k := b.read(op.Left)
-				if op.OperatorToken.Kind != ast.KindBarBarEqualsToken || k&taskOptional == 0 || k&^taskOptional != b.value(op.Right, 0) {
+				if op.OperatorToken.Kind != ast.KindBarBarEqualsToken || verifiedDisjoint(uint64(k), uint64(taskOptional)) || taskType(verifiedExclude(uint64(k), uint64(taskOptional))) != b.value(op.Right, 0) {
 					return false, false
 				}
-				b.vars[op.Left.Text()] = k &^ taskOptional
+				b.vars[op.Left.Text()] = taskType(verifiedExclude(uint64(k), uint64(taskOptional)))
 			} else if !b.effect(x, true) {
 				return false, false
 			}
@@ -86,8 +86,8 @@ func (b taskBlock) statements(n *ast.Node, depth int) (bool, bool) {
 			c := s.AsIfStatement()
 			yes := b.child()
 			k := b.value(c.Expression, 0)
-			if k&taskOptional != 0 && ast.IsIdentifier(c.Expression) {
-				yes.vars[c.Expression.Text()] = k &^ taskOptional
+			if !verifiedDisjoint(uint64(k), uint64(taskOptional)) && ast.IsIdentifier(c.Expression) {
+				yes.vars[c.Expression.Text()] = taskType(verifiedExclude(uint64(k), uint64(taskOptional)))
 			} else if k != taskBool {
 				return false, false
 			}

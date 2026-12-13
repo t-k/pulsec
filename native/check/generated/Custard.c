@@ -87,6 +87,32 @@ bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b)
   return r == 0ULL;
 }
 
+uint64_t
+PulsecTypeFlow_distribute_cond3_spec(uint64_t src, uint64_t r0, uint64_t r1, uint64_t r2)
+{
+  uint64_t m0;
+  if (!PulsecTypeSets_disjoint(1ULL, src))
+    m0 = r0;
+  else
+    m0 = 0ULL;
+  uint64_t m1;
+  if (!PulsecTypeSets_disjoint(2ULL, src))
+    m1 = r1;
+  else
+    m1 = 0ULL;
+  uint64_t m2;
+  if (!PulsecTypeSets_disjoint(4ULL, src))
+    m2 = r2;
+  else
+    m2 = 0ULL;
+  return PulsecTypeSets_join(PulsecTypeSets_join(m0, m1), m2);
+}
+
+uint64_t PulsecTypeFlow_distribute_cond3(uint64_t src, uint64_t r0, uint64_t r1, uint64_t r2)
+{
+  return PulsecTypeFlow_distribute_cond3_spec(src, r0, r1, r2);
+}
+
 uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b)
 {
   uint64_t not_b = ~b;

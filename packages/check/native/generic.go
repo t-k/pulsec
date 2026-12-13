@@ -130,20 +130,16 @@ func (s *shapeScope) template(name string, param, body *shapeNode) (shapeTemplat
 		t.element = named(k[2], u) || t.recursive
 		return t, t.element
 	}
-	var out [8]uint8
-	for bit := uint8(1); bit <= 4; bit <<= 1 {
+	var atoms [3]uint64
+	for i, bit := range [3]uint8{1, 2, 4} {
 		result, valid := conditionalAtom(body, param.text, bit)
 		if !valid {
 			return t, false
 		}
-		for src := 1; src <= 7; src++ {
-			if uint8(src)&bit != 0 {
-				out[src] |= result
-			}
-		}
+		atoms[i] = uint64(result)
 	}
-	for i, m := range out {
-		t.conditional[i] = shapeMasks[m]
+	for src := 1; src <= 7; src++ {
+		t.conditional[src] = shapeMasks[verifiedDistributeCond3(uint64(src), atoms[0], atoms[1], atoms[2])]
 	}
 	return t, true
 }

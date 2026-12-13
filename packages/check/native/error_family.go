@@ -23,21 +23,21 @@ func messageAnnotation(n *ast.Node) messageType {
 	for _, part := range alternatives(n) {
 		switch part.Kind {
 		case ast.KindStringKeyword:
-			result |= msgString
+			result = messageType(verifiedJoin(uint64(result), uint64(msgString)))
 		case ast.KindNumberKeyword:
-			result |= msgNumber
+			result = messageType(verifiedJoin(uint64(result), uint64(msgNumber)))
 		case ast.KindObjectKeyword:
-			result |= msgObject
+			result = messageType(verifiedJoin(uint64(result), uint64(msgObject)))
 		case ast.KindLiteralType:
 			if part.AsLiteralTypeNode().Literal.Kind != ast.KindNullKeyword {
 				return 0
 			}
-			result |= msgNull
+			result = messageType(verifiedJoin(uint64(result), uint64(msgNull)))
 		case ast.KindTypeReference:
 			if simpleTypeName(part) != "RegExp" {
 				return 0
 			}
-			result |= msgRegexp
+			result = messageType(verifiedJoin(uint64(result), uint64(msgRegexp)))
 		default:
 			if part.Kind == ast.KindTypeOperator && part.AsTypeOperatorNode().Operator == ast.KindReadonlyKeyword {
 				part = part.AsTypeOperatorNode().Type
@@ -45,7 +45,7 @@ func messageAnnotation(n *ast.Node) messageType {
 			if !ast.IsArrayTypeNode(part) || part.AsArrayTypeNode().ElementType.Kind != ast.KindStringKeyword {
 				return 0
 			}
-			result |= msgList
+			result = messageType(verifiedJoin(uint64(result), uint64(msgList)))
 		}
 	}
 	return result

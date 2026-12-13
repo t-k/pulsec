@@ -226,3 +226,34 @@ fn widen_captured_batch
   };
   ()
 }
+
+// Distributive conditional evaluation over a 3-atom primitive union (bits 0, 1, 2).
+let distribute_cond3_spec (src r0 r1 r2:S.mask) : S.mask =
+  let m0 = if not (S.disjoint 1uL src) then r0 else 0uL in
+  let m1 = if not (S.disjoint 2uL src) then r1 else 0uL in
+  let m2 = if not (S.disjoint 4uL src) then r2 else 0uL in
+  S.join (S.join m0 m1) m2
+
+let disjoint_join (bit a b:S.mask)
+  : Lemma (ensures S.disjoint bit (S.join a b) == (S.disjoint bit a && S.disjoint bit b)) = ()
+
+let distribute_cond3_distributes (a b r0 r1 r2:S.mask)
+  : Lemma (ensures distribute_cond3_spec (S.join a b) r0 r1 r2 ==
+                   S.join (distribute_cond3_spec a r0 r1 r2) (distribute_cond3_spec b r0 r1 r2)) =
+  disjoint_join 1uL a b;
+  disjoint_join 2uL a b;
+  disjoint_join 4uL a b;
+  let lhs = distribute_cond3_spec (S.join a b) r0 r1 r2 in
+  let rhs = S.join (distribute_cond3_spec a r0 r1 r2) (distribute_cond3_spec b r0 r1 r2) in
+  C.forall_intro (fun (i:S.atom) ->
+    U.zero_nth_lemma #64 i;
+    assert (S.member lhs i = S.member rhs i));
+  U.nth_lemma (FStar.UInt64.v lhs) (FStar.UInt64.v rhs)
+
+fn distribute_cond3 (src r0 r1 r2:S.mask)
+  requires emp
+  returns r:S.mask
+  ensures pure (r == distribute_cond3_spec src r0 r1 r2)
+{
+  distribute_cond3_spec src r0 r1 r2
+}

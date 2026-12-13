@@ -26,6 +26,7 @@ done
   --custard_entry PulsecTypeFlow.join_reachable \
   --custard_entry PulsecTypeFlow.join_batch \
   --custard_entry PulsecTypeFlow.coalesce_nullish \
+  --custard_entry PulsecTypeFlow.distribute_cond3 \
   --custard_entry PulsecTypeFlow.join_env_batch \
   --custard_entry PulsecTypeFlow.widen_captured_batch \
   -o "$work/type-flow.krml" proof/fstar/PulsecTypeFlow.fst

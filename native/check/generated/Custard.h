@@ -39,6 +39,11 @@ uint64_t PulsecTypeSets_intersect(uint64_t a, uint64_t b);
 
 bool PulsecTypeSets_disjoint(uint64_t a, uint64_t b);
 
+uint64_t
+PulsecTypeFlow_distribute_cond3_spec(uint64_t src, uint64_t r0, uint64_t r1, uint64_t r2);
+
+uint64_t PulsecTypeFlow_distribute_cond3(uint64_t src, uint64_t r0, uint64_t r1, uint64_t r2);
+
 uint64_t PulsecTypeSets_exclude(uint64_t a, uint64_t b);
 
 uint64_t PulsecTypeFlow_coalesce_mask(uint64_t lhs, uint64_t nullish, uint64_t fallback);

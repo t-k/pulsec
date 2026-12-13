@@ -33,7 +33,7 @@ func (b taskBlock) value(n *ast.Node, depth int) taskType {
 			return taskPromise
 		}
 	case ast.KindAsExpression:
-		k := b.read(n.Expression()) &^ taskOptional
+		k := taskType(verifiedExclude(uint64(b.read(n.Expression())), uint64(taskOptional)))
 		if k == taskNumber && n.Type().Kind == ast.KindNumberKeyword || k == taskPromise && simpleTypeName(taskArg(n.Type(), "Promise")) == b.param {
 			return k
 		}
@@ -71,7 +71,7 @@ func (b taskBlock) effect(x *ast.Node, allowTimer bool) bool {
 	case taskResolve:
 		return allowTimer && len(args) == 1 && b.read(args[0]) == taskResult
 	case taskFunction:
-		return hasName(fn, b.self) && b.arity == 3 && len(args) == 3 && b.read(args[0]) == taskThunk && b.read(args[1])&^taskOptional == taskPromise && b.read(args[2])&^taskOptional == taskResolve
+		return hasName(fn, b.self) && b.arity == 3 && len(args) == 3 && b.read(args[0]) == taskThunk && taskType(verifiedExclude(uint64(b.read(args[1])), uint64(taskOptional))) == taskPromise && taskType(verifiedExclude(uint64(b.read(args[2])), uint64(taskOptional))) == taskResolve
 	}
 	return false
 }

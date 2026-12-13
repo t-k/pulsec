@@ -183,7 +183,7 @@ func (q *lookupExpr) infer(n *ast.Node, narrow bool, depth int) lookupType {
 		}
 		yes, no := q.infer(c.WhenTrue, true, depth+1), q.infer(c.WhenFalse, false, depth+1)
 		if yes != 0 && no != 0 {
-			return (yes | no) &^ lookupNever
+			return lookupType(verifiedExclude(verifiedJoin(uint64(yes), uint64(no)), uint64(lookupNever)))
 		}
 	case ast.KindBinaryExpression:
 		op := n.AsBinaryExpression()
@@ -192,7 +192,7 @@ func (q *lookupExpr) infer(n *ast.Node, narrow bool, depth int) lookupType {
 		}
 		a, b := q.infer(op.Left, narrow, depth+1), q.infer(op.Right, narrow, depth+1)
 		if a&lookupValue != 0 && b != 0 {
-			return (a &^ lookupMissing) | (b &^ lookupNever)
+			return lookupType(verifiedJoin(verifiedExclude(uint64(a), uint64(lookupMissing)), verifiedExclude(uint64(b), uint64(lookupNever))))
 		}
 	case ast.KindElementAccessExpression:
 		e := n.AsElementAccessExpression()
