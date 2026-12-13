@@ -14,6 +14,9 @@ type irFuncCtx struct {
 	reqUse      uint32
 	inferredRet []uint32
 	inferRet    bool
+	thisTID     uint32
+	superCtor   uint32
+	inCtor      bool
 }
 
 func (f *irFuncCtx) cloneFlow() map[string]uint32 {
@@ -422,19 +425,26 @@ func (f *irFuncCtx) lowerStmt(s *ast.Node, depth int) (bool, bool) {
 			}
 			f.prog.emit(opScopePush, 0, 0, 0)
 			var catchName string
+			var prevCatch *irVar
 			if cc.VariableDeclaration != nil {
 				vd := cc.VariableDeclaration.AsVariableDeclaration()
 				if !ast.IsIdentifier(vd.Name()) || vd.Type != nil {
 					return false, false
 				}
 				catchName = vd.Name().Text()
+				prevCatch = f.vars[catchName]
+				delete(f.vars, catchName)
 				if !f.declareVar(catchName, f.c.tUnknown, f.c.tUnknown, false) {
 					return false, false
 				}
 			}
 			ok, catchStop = f.lowerBlock(cc.Block.Statements(), depth+1)
 			if catchName != "" {
-				delete(f.vars, catchName)
+				if prevCatch != nil {
+					f.vars[catchName] = prevCatch
+				} else {
+					delete(f.vars, catchName)
+				}
 			}
 			f.prog.emit(opScopePop, 0, 0, 0)
 			if !ok {
@@ -512,10 +522,15 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 				declTID = initTID
 			}
 		} else {
-			if !isLet || d.Type() == nil {
+			if !isLet {
 				return false
 			}
-			initTID = declTID
+			if d.Type() == nil {
+				declTID = f.c.tAny
+				initTID = f.c.tUndefined
+			} else {
+				initTID = declTID
+			}
 		}
 		if !f.declareVar(name, declTID, initTID, isLet) {
 			return false

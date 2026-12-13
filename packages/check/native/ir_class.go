@@ -1,0 +1,390 @@
+package main
+
+import (
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+)
+
+type irClassInfo struct {
+	name      string
+	nomTID    uint32
+	instRec   uint32
+	privRec   uint32
+	ctorTID   uint32
+	baseCtor  uint32
+	baseNom   uint32
+	hasBase   bool
+}
+
+func (c *irModuleChecker) registerClassDecl(cls *ast.Node) bool {
+	if cls == nil || cls.Name() == nil {
+		return false
+	}
+	name := cls.Name().Text()
+	if c.classInfos[name] != nil {
+		return true
+	}
+	prevEnv, ok := c.bindDeclTypeParams(c.file, cls.TypeParameters())
+	if !ok {
+		return false
+	}
+	defer func() { c.typeParamEnv = prevEnv }()
+	var baseNom uint32 = invalidIRID
+	var baseCtor uint32 = invalidIRID
+	hasBase := false
+	for _, ext := range ast.GetExtendsHeritageClauseElements(cls) {
+		if len(ext.TypeArguments()) > 0 {
+			return false
+		}
+		nameNode := ast.GetHeritageClauseElementName(ext)
+		if nameNode == nil || !ast.IsIdentifier(nameNode) {
+			return false
+		}
+		bName := nameNode.Text()
+		hasBase = true
+		if bName == "Error" || bName == "TypeError" || bName == "RangeError" || bName == "SyntaxError" {
+			baseNom = c.tError
+			baseCtor = c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), c.addUnion(c.tObject, c.tUndefined)}, 0, c.tError, false)
+		} else if bi := c.classInfos[bName]; bi != nil {
+			baseNom = bi.nomTID
+			baseCtor = bi.ctorTID
+		} else if decl := c.imported[bName]; decl != nil && ast.IsClassDeclaration(decl) {
+			c.importUsed[bName] = true
+			baseNom = c.internNominal(bName, c.tError, invalidIRID)
+			baseCtor = c.addFuncType([]uint32{c.tString, c.tObject}, 0, baseNom, false)
+		} else {
+			return false
+		}
+	}
+
+	// Reserve nominal placeholder so self-referential methods (e.g. fluent `return this`) work.
+	nomTID := c.internNominal(name, invalidIRID, invalidIRID)
+	c.typeCache[cls] = nomTID
+	prevThis := c.currentThisTID
+	c.currentThisTID = nomTID
+	defer func() { c.currentThisTID = prevThis }()
+
+	var pubKeys, privKeys []uint32
+	var pubTIDs, privTIDs []uint32
+	var pubFlags, privFlags []uint8
+	pubSeen := map[uint32]int{}
+	privSeen := map[uint32]int{}
+
+	addMember := func(keys *[]uint32, tids *[]uint32, flags *[]uint8, seen map[uint32]int, kid uint32, tid uint32, fl uint8, mergeOverload bool) {
+		if idx, exists := seen[kid]; exists {
+			if mergeOverload {
+				(*tids)[idx] = c.addIntersection((*tids)[idx], tid)
+			}
+			return
+		}
+		seen[kid] = len(*keys)
+		*keys = append(*keys, kid)
+		*tids = append(*tids, tid)
+		*flags = append(*flags, fl)
+	}
+
+	// Inherit base public members if base has a record base.
+	if baseNom != invalidIRID && int(baseNom) < len(c.arena.kinds) {
+		bRec := baseNom
+		if c.arena.kinds[bRec] == tkNominal && c.arena.dataB[bRec] != invalidIRID {
+			bRec = c.arena.dataB[bRec]
+		}
+		if int(bRec) < len(c.arena.kinds) && c.arena.kinds[bRec] == tkRecord {
+			st, cnt := c.arena.dataA[bRec], c.arena.dataB[bRec]
+			for i := uint32(0); i < cnt; i++ {
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, c.arena.propKeys[st+i], c.arena.propTypes[st+i], c.arena.propFlags[st+i], false)
+				addMember(&privKeys, &privTIDs, &privFlags, privSeen, c.arena.propKeys[st+i], c.arena.propTypes[st+i], c.arena.propFlags[st+i], false)
+			}
+		}
+	}
+
+	var ctorTID uint32 = c.addFuncType(nil, 0, nomTID, false)
+	for _, m := range cls.Members() {
+		if hasModifier(m, ast.KindStaticKeyword) {
+			continue
+		}
+		switch m.Kind {
+		case ast.KindPropertyDeclaration:
+			pd := m.AsPropertyDeclaration()
+			if pd.Name() == nil {
+				return false
+			}
+			isPriv := pd.Name().Kind == ast.KindPrivateIdentifier || hasModifier(m, ast.KindPrivateKeyword)
+			mName := pd.Name().Text()
+			pt := c.tUnknown
+			if pd.Type != nil {
+				var ok bool
+				pt, ok = c.lowerTypeNode(c.file, pd.Type, 0)
+				if !ok {
+					return false
+				}
+			} else if pd.Initializer != nil {
+				if ast.IsStringLiteral(pd.Initializer) {
+					pt = c.tString
+				} else if ast.IsNumericLiteral(pd.Initializer) {
+					pt = c.tNumber
+				} else if pd.Initializer.Kind == ast.KindTrueKeyword || pd.Initializer.Kind == ast.KindFalseKeyword {
+					pt = c.tBoolean
+				}
+			}
+			var fl uint8
+			if pd.QuestionToken != nil {
+				fl |= flagOptional
+			}
+			if hasModifier(m, ast.KindReadonlyKeyword) {
+				fl |= flagReadonly
+			}
+			kid := c.internKey(mName)
+			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, fl, false)
+			if !isPriv {
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, fl, false)
+			}
+		case ast.KindMethodDeclaration:
+			md := m.AsMethodDeclaration()
+			if md.Name() == nil || len(m.TypeParameters()) > 0 {
+				return false
+			}
+			isPriv := md.Name().Kind == ast.KindPrivateIdentifier || hasModifier(m, ast.KindPrivateKeyword)
+			mName := md.Name().Text()
+			retNode := md.Type
+			var ft uint32
+			if retNode != nil {
+				var ok bool
+				ft, ok = c.lowerSignatureType(c.file, m, retNode, 0)
+				if !ok {
+					return false
+				}
+			} else {
+				// Infer return type as nomTID if fluent or void; body will check!
+				ft, _ = c.lowerSignatureType(c.file, m, nil, 0)
+			}
+			kid := c.internKey(mName)
+			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, true)
+			if !isPriv {
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, true)
+			}
+		case ast.KindGetAccessor:
+			ga := m.AsGetAccessorDeclaration()
+			if ga.Name() == nil || ga.Type == nil {
+				return false
+			}
+			pt, ok := c.lowerTypeNode(c.file, ga.Type, 0)
+			if !ok {
+				return false
+			}
+			kid := c.internKey(ga.Name().Text())
+			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, flagReadonly, false)
+			if !hasModifier(m, ast.KindPrivateKeyword) {
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, flagReadonly, false)
+			}
+		case ast.KindConstructor:
+			// Parameter properties (`constructor(private x: number)`)
+			for _, p := range m.Parameters() {
+				if hasModifier(p, ast.KindPrivateKeyword) || hasModifier(p, ast.KindPublicKeyword) || hasModifier(p, ast.KindProtectedKeyword) || hasModifier(p, ast.KindReadonlyKeyword) {
+					if !ast.IsIdentifier(p.Name()) || p.Type() == nil {
+						return false
+					}
+					pt, ok := c.lowerTypeNode(c.file, p.Type(), 0)
+					if !ok {
+						return false
+					}
+					kid := c.internKey(p.Name().Text())
+					addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, 0, false)
+					if !hasModifier(p, ast.KindPrivateKeyword) {
+						addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, 0, false)
+					}
+				}
+			}
+			params := m.Parameters()
+			pTIDs := make([]uint32, 0, len(params))
+			req := uint64(0)
+			hasRest := false
+			for _, p := range params {
+				pd := p.AsParameterDeclaration()
+				var pt uint32
+				if p.Type() != nil {
+					var ok bool
+					pt, ok = c.lowerTypeNode(c.file, p.Type(), 0)
+					if !ok {
+						return false
+					}
+				} else {
+					return false
+				}
+				if pd.DotDotDotToken != nil {
+					hasRest = true
+				} else if p.QuestionToken() != nil || p.Initializer() != nil {
+					pt = c.addUnion(pt, c.tUndefined)
+				} else {
+					req++
+				}
+				pTIDs = append(pTIDs, pt)
+			}
+			ctorTID = c.addFuncType(pTIDs, req, nomTID, hasRest)
+		}
+	}
+
+	instRec := c.addRecordKeys(pubKeys, pubTIDs, pubFlags)
+	privRec := c.addRecordKeys(privKeys, privTIDs, privFlags)
+	c.arena.dataB[nomTID] = instRec
+
+	// Verify `implements` clauses via verified PulsecTypeIR.isSubtype!
+	for _, impl := range ast.GetImplementsHeritageClauseElements(cls) {
+		nameNode := ast.GetHeritageClauseElementName(impl)
+		if nameNode == nil || !ast.IsIdentifier(nameNode) {
+			return false
+		}
+		ifaceTID, ok := c.resolveDeclaredType(c.file, nameNode.Text(), impl.TypeArguments(), 0)
+		if !ok {
+			return false
+		}
+		if !c.arena.isSubtype(instRec, ifaceTID, 32) {
+			irTrace(c.file, "class %s fails implements %s", name, nameNode.Text())
+			return false
+		}
+	}
+
+	c.classInfos[name] = &irClassInfo{
+		name:     name,
+		nomTID:   nomTID,
+		instRec:  instRec,
+		privRec:  privRec,
+		ctorTID:  ctorTID,
+		baseCtor: baseCtor,
+		baseNom:  baseNom,
+		hasBase:  hasBase,
+	}
+	c.moduleVals[name] = ctorTID
+	return true
+}
+
+func (c *irModuleChecker) checkClassDecl(cls *ast.Node) bool {
+	if cls == nil || cls.Name() == nil {
+		return false
+	}
+	info := c.classInfos[cls.Name().Text()]
+	if info == nil {
+		return false
+	}
+	prevEnv, ok := c.bindDeclTypeParams(c.file, cls.TypeParameters())
+	if !ok {
+		return false
+	}
+	defer func() { c.typeParamEnv = prevEnv }()
+	prevThis := c.currentThisTID
+	c.currentThisTID = info.nomTID
+	defer func() { c.currentThisTID = prevThis }()
+	reqUse := uint32(0)
+	if c.program.Options().NoUnusedLocals.IsTrue() {
+		reqUse = uint32(vfRequireUsed)
+	}
+	for _, m := range cls.Members() {
+		switch m.Kind {
+		case ast.KindPropertyDeclaration:
+			pd := m.AsPropertyDeclaration()
+			if pd.Initializer != nil {
+				var prog stmtProgram
+				nextSlot := uint32(1)
+				vars := map[string]*irVar{"this": {slot: 0, declTID: info.privRec, flowTID: info.privRec}}
+				prog.emit(opDecl, 0, info.privRec, (info.privRec<<8)|0)
+				ctx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: info.privRec, superCtor: info.baseCtor}
+				initT, ok := ctx.lowerExpr(pd.Initializer, 0)
+				if !ok {
+					return false
+				}
+				if pd.Type != nil {
+					declT, ok := c.lowerTypeNode(c.file, pd.Type, 0)
+					if !ok {
+						return false
+					}
+					prog.emit(opCheckSubtype, initT, declT, 0)
+				}
+				if !prog.run(&c.arena, nextSlot, 32) {
+					return false
+				}
+			}
+		case ast.KindConstructor, ast.KindMethodDeclaration, ast.KindGetAccessor:
+			body := m.Body()
+			if body == nil || !ast.IsBlock(body) {
+				continue
+			}
+			isAsync := hasModifier(m, ast.KindAsyncKeyword)
+			inferRet := m.Kind == ast.KindConstructor || m.Type() == nil
+			var expectedRet uint32 = c.tVoid
+			if !inferRet {
+				var ok bool
+				expectedRet, ok = c.lowerTypeNode(c.file, m.Type(), 0)
+				if !ok {
+					return false
+				}
+				if isAsync {
+					u, ok := c.unwrapPromise(expectedRet)
+					if !ok {
+						return false
+					}
+					expectedRet = u
+				}
+			}
+			var prog stmtProgram
+			vars := map[string]*irVar{"this": {slot: 0, declTID: info.privRec, flowTID: info.privRec}}
+			prog.emit(opDecl, 0, info.privRec, (info.privRec<<8)|0)
+			nextSlot := uint32(1)
+			for _, p := range m.Parameters() {
+				if !ast.IsIdentifier(p.Name()) {
+					return false
+				}
+				pd := p.AsParameterDeclaration()
+				var pt uint32
+				if p.Type() != nil {
+					var ok bool
+					pt, ok = c.lowerTypeNode(c.file, p.Type(), 0)
+					if !ok {
+						return false
+					}
+				} else if p.Initializer() != nil {
+					tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: info.privRec}
+					var ok bool
+					pt, ok = tmpCtx.lowerExpr(p.Initializer(), 0)
+					if !ok {
+						return false
+					}
+				} else {
+					return false
+				}
+				if p.QuestionToken() != nil && p.Initializer() == nil && pd.DotDotDotToken == nil {
+					pt = c.addUnion(pt, c.tUndefined)
+				}
+				slot := nextSlot
+				nextSlot++
+				vars[p.Name().Text()] = &irVar{slot: slot, declTID: pt, flowTID: pt, mutable: true}
+				pFlags := uint32(vfMutable)
+				if c.program.Options().NoUnusedParameters.IsTrue() && !strings.HasPrefix(p.Name().Text(), "_") {
+					pFlags |= uint32(vfRequireUsed)
+				}
+				prog.emit(opDecl, slot, pt, (pt<<8)|pFlags)
+			}
+			ctx := &irFuncCtx{
+				c:           c,
+				prog:        &prog,
+				vars:        vars,
+				nextSlot:    &nextSlot,
+				expectedRet: expectedRet,
+				isAsync:     isAsync,
+				reqUse:      reqUse,
+				inferRet:    inferRet,
+				thisTID:     info.privRec,
+				superCtor:   info.baseCtor,
+				inCtor:      m.Kind == ast.KindConstructor,
+			}
+			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
+			if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
+				return false
+			}
+			if !prog.run(&c.arena, nextSlot, 32) {
+				return false
+			}
+		}
+	}
+	return true
+}

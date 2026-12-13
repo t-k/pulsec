@@ -543,6 +543,14 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			continue
 		}
 		if (enabled || nodeExports) && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+			if irOnlyEnabled {
+				if !augmented[f] && irVerifiedModule(p, f, augmented, names) {
+					stats.Independent++
+					continue
+				}
+				remaining = append(remaining, f)
+				continue
+			}
 			// A group is verified atomically, so one contributor witnesses the group.
 			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
 			nodes := f.Statements.Nodes

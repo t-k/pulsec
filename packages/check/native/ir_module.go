@@ -10,6 +10,7 @@ import (
 )
 
 var irTraceEnabled = os.Getenv("PULSEC_IR_TRACE") == "1"
+var irOnlyEnabled = os.Getenv("PULSEC_IR_ONLY") == "1"
 
 func irTrace(f *ast.SourceFile, msg string, args ...any) {
 	if irTraceEnabled {
@@ -53,15 +54,18 @@ type irModuleChecker struct {
 	keys         map[string]uint32
 	keyNames     map[uint32]string
 	nominals     map[string]uint32
-	typeCache    map[*ast.Node]uint32
-	valCache     map[*ast.Node]uint32
+	typeCache      map[*ast.Node]uint32
+	resolving      map[*ast.Node]uint32
+	valCache       map[*ast.Node]uint32
 	typeParamEnv map[string]uint32
 	namespaces   map[string]*ast.SourceFile
 	imported     map[string]*ast.Node
 	importFile   map[string]*ast.SourceFile
 	importUsed   map[string]bool
-	moduleVals   map[string]uint32
-	builtins     map[string]uint32
+	moduleVals     map[string]uint32
+	builtins       map[string]uint32
+	classInfos     map[string]*irClassInfo
+	currentThisTID uint32
 
 	// Pre-interned primitive & stdlib type IDs
 	tNever       uint32
@@ -93,6 +97,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		keyNames:     map[uint32]string{},
 		nominals:     map[string]uint32{},
 		typeCache:    map[*ast.Node]uint32{},
+		resolving:    map[*ast.Node]uint32{},
 		valCache:     map[*ast.Node]uint32{},
 		typeParamEnv: map[string]uint32{},
 		namespaces:   map[string]*ast.SourceFile{},
@@ -101,6 +106,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		importUsed:   map[string]bool{},
 		moduleVals:   map[string]uint32{},
 		builtins:     map[string]uint32{},
+		classInfos:   map[string]*irClassInfo{},
 	}
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
 	c.tAny = c.arena.addNode(tkAny, 0, 0, 0, 0)
@@ -152,39 +158,48 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	for _, stmt := range f.Statements.Nodes {
 		switch stmt.Kind {
 		case ast.KindTypeAliasDeclaration:
-			if len(stmt.TypeParameters()) > 0 {
-				irTrace(f, "generic top-level type alias %s unsupported", stmt.Name().Text())
+			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
+			if !ok {
+				irTrace(f, "generic top-level type alias %s params failed", stmt.Name().Text())
 				return false
 			}
-			if _, ok := c.lowerTypeNode(f, stmt.Type(), 0); !ok {
+			_, ok = c.lowerTypeNode(f, stmt.Type(), 0)
+			c.typeParamEnv = prev
+			if !ok {
 				irTrace(f, "top-level type alias %s failed", stmt.Name().Text())
 				return false
 			}
 		case ast.KindInterfaceDeclaration:
-			if len(stmt.TypeParameters()) > 0 {
-				irTrace(f, "generic top-level interface %s unsupported", stmt.Name().Text())
+			prev, ok := c.bindDeclTypeParams(f, stmt.TypeParameters())
+			if !ok {
+				irTrace(f, "generic top-level interface %s params failed", stmt.Name().Text())
 				return false
 			}
-			if _, ok := c.lowerInterface(f, stmt, 0); !ok {
+			_, ok = c.lowerInterface(f, stmt, 0)
+			c.typeParamEnv = prev
+			if !ok {
 				irTrace(f, "top-level interface %s failed", stmt.Name().Text())
 				return false
 			}
-		case ast.KindFunctionDeclaration:
-			if stmt.Name() == nil || len(stmt.TypeParameters()) > 0 {
+		case ast.KindClassDeclaration:
+			if !c.registerClassDecl(stmt) {
+				irTrace(f, "registerClassDecl failed: %v", stmt.Name())
 				return false
 			}
-			if stmt.Type() != nil {
-				ft, ok := c.lowerSignatureType(f, stmt, stmt.Type(), 0)
-				if !ok {
-					irTrace(f, "fn sig %s failed", stmt.Name().Text())
-					return false
-				}
-				name := stmt.Name().Text()
-				if stmt.Body() == nil {
-					overloads[name] = append(overloads[name], ft)
-				} else if len(overloads[name]) == 0 {
-					c.moduleVals[name] = ft
-				}
+		case ast.KindFunctionDeclaration:
+			if stmt.Name() == nil {
+				return false
+			}
+			ft, ok := c.lowerSignatureType(f, stmt, stmt.Type(), 0)
+			if !ok {
+				irTrace(f, "fn sig %s failed", stmt.Name().Text())
+				return false
+			}
+			name := stmt.Name().Text()
+			if stmt.Body() == nil {
+				overloads[name] = append(overloads[name], ft)
+			} else if len(overloads[name]) == 0 {
+				c.moduleVals[name] = ft
 			}
 		}
 	}
@@ -215,11 +230,19 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			checkedDecls++
 			continue
 		case ast.KindExportDeclaration:
-			ed := stmt.AsExportDeclaration()
-			if ed.ModuleSpecifier == nil || ed.ExportClause != nil {
+			if !c.checkExportDecl(stmt) {
+				irTrace(f, "checkExportDecl failed")
 				return false
 			}
-			if resolvedLocalTarget(p, f, ed.ModuleSpecifier, augmented, true) == nil {
+			checkedDecls++
+			continue
+		case ast.KindExportAssignment:
+			ea := stmt.AsExportAssignment()
+			if ea.IsExportEquals || ea.Expression == nil {
+				return false
+			}
+			if _, ok := modCtx.lowerExpr(ea.Expression, 0); !ok {
+				irTrace(f, "checkExportAssignment failed")
 				return false
 			}
 			checkedDecls++
@@ -231,6 +254,12 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			if !c.checkFunctionDecl(stmt) {
 				irTrace(f, "checkFunctionDecl failed: %s", stmt.Name().Text())
+				return false
+			}
+			checkedDecls++
+		case ast.KindClassDeclaration:
+			if !c.checkClassDecl(stmt) {
+				irTrace(f, "checkClassDecl failed: %v", stmt.Name())
 				return false
 			}
 			checkedDecls++
@@ -262,6 +291,68 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 		}
+	}
+	return true
+}
+
+func (c *irModuleChecker) checkExportDecl(stmt *ast.Node) bool {
+	ed := stmt.AsExportDeclaration()
+	if ed.Attributes != nil {
+		return false
+	}
+	if ed.ModuleSpecifier != nil {
+		target := resolvedLocalTarget(c.program, c.file, ed.ModuleSpecifier, c.augmented, true)
+		if target == nil {
+			return false
+		}
+		if ed.ExportClause == nil {
+			// `export * from './x'`
+			return true
+		}
+		if ast.IsNamespaceExport(ed.ExportClause) {
+			// `export * as ns from './x'`
+			return true
+		}
+		if !ast.IsNamedExports(ed.ExportClause) {
+			return false
+		}
+		for _, spec := range ed.ExportClause.AsNamedExports().Elements.Nodes {
+			orig := originalName(spec)
+			if orig == "" {
+				return false
+			}
+			if d, _ := c.resolveExportDecl(target, orig, 0); d == nil {
+				irTrace(c.file, "re-export %s not found in %s", orig, target.FileName())
+				return false
+			}
+		}
+		return true
+	}
+	// Local `export { a, b as c }`
+	if ed.ExportClause == nil || !ast.IsNamedExports(ed.ExportClause) {
+		return false
+	}
+	for _, spec := range ed.ExportClause.AsNamedExports().Elements.Nodes {
+		orig := originalName(spec)
+		if orig == "" {
+			return false
+		}
+		if _, ok := c.moduleVals[orig]; ok {
+			continue
+		}
+		if _, ok := c.imported[orig]; ok {
+			c.importUsed[orig] = true
+			continue
+		}
+		if _, ok := c.namespaces[orig]; ok {
+			c.importUsed[orig] = true
+			continue
+		}
+		if c.file.Locals[orig] != nil && len(c.file.Locals[orig].Declarations) > 0 {
+			continue
+		}
+		irTrace(c.file, "local export %s not found", orig)
+		return false
 	}
 	return true
 }
@@ -371,21 +462,13 @@ func (c *irModuleChecker) loadImports() bool {
 			if origName == "" {
 				return false
 			}
-			decl := uniqueExport(target, origName)
-			if decl == nil {
-				// Overloaded exported function: pick first declaration
-				if target.Symbol != nil {
-					if sym := target.Symbol.Exports[origName]; sym != nil && len(sym.Declarations) > 0 {
-						decl = sym.Declarations[0]
-					}
-				}
-			}
+			decl, declFile := c.resolveExportDecl(target, origName, 0)
 			if decl == nil {
 				irTrace(c.file, "import specifier %s not found in %s", origName, target.FileName())
 				return false
 			}
 			c.imported[localName] = decl
-			c.importFile[localName] = target
+			c.importFile[localName] = declFile
 			if is.IsTypeOnly || clause.IsTypeOnly() {
 				c.importUsed[localName] = true
 			}
@@ -553,6 +636,14 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tString, false)
 	case "Boolean":
 		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tBoolean, false)
+	case "Symbol":
+		fnSym := c.addFuncType([]uint32{c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 0, c.tSymbol, false)
+		symRec := c.addRecord(
+			[]string{"for", "iterator", "asyncIterator", "toStringTag", "hasInstance", "species"},
+			[]uint32{c.addFuncType([]uint32{c.tString}, 1, c.tSymbol, false), c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol},
+			[]uint8{0, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly},
+		)
+		tid = c.addIntersection(fnSym, symRec)
 	case "JSON":
 		tid = c.addRecord(
 			[]string{"parse", "stringify"},
@@ -597,9 +688,14 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 }
 
 func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
-	if fn.Name() == nil || fn.Body() == nil || !ast.IsBlock(fn.Body()) || len(fn.TypeParameters()) > 0 {
+	if fn.Name() == nil || fn.Body() == nil || !ast.IsBlock(fn.Body()) {
 		return false
 	}
+	prevEnv, ok := c.bindDeclTypeParams(c.file, fn.TypeParameters())
+	if !ok {
+		return false
+	}
+	defer func() { c.typeParamEnv = prevEnv }()
 	isAsync := hasModifier(fn, ast.KindAsyncKeyword)
 	inferRet := fn.Type() == nil
 	var expectedRet uint32

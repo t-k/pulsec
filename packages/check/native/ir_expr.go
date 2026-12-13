@@ -33,6 +33,16 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		return f.c.addBoolLiteral(false), true
 	case ast.KindNullKeyword:
 		return f.c.tNull, true
+	case ast.KindThisKeyword:
+		if f.thisTID == 0 {
+			return 0, false
+		}
+		return f.thisTID, true
+	case ast.KindSuperKeyword:
+		if f.superCtor == 0 || f.superCtor == invalidIRID {
+			return 0, false
+		}
+		return f.superCtor, true
 	case ast.KindIdentifier:
 		return f.lowerIdentifier(e.Text())
 	case ast.KindTypeOfExpression:
@@ -166,7 +176,7 @@ func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
 		return inner, true
 	case ast.KindPropertyAccessExpression:
 		pa := e.AsPropertyAccessExpression()
-		if !ast.IsIdentifier(pa.Name()) {
+		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 			return 0, false
 		}
 		// Namespace property access: `ns.foo`
@@ -293,20 +303,61 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 	op := be.OperatorToken.Kind
 	// Assignment operators
 	if op == ast.KindEqualsToken {
-		if !ast.IsIdentifier(be.Left) {
-			return 0, false
+		if ast.IsIdentifier(be.Left) {
+			v := f.vars[be.Left.Text()]
+			if v == nil || !v.mutable {
+				return 0, false
+			}
+			rhs, ok := f.lowerExpr(be.Right, depth+1)
+			if !ok {
+				return 0, false
+			}
+			f.prog.emit(opAssign, v.slot, rhs, 0)
+			v.flowTID = rhs
+			return rhs, true
 		}
-		v := f.vars[be.Left.Text()]
-		if v == nil || !v.mutable {
-			return 0, false
+		if ast.IsPropertyAccessExpression(be.Left) {
+			pa := be.Left.AsPropertyAccessExpression()
+			if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
+				return 0, false
+			}
+			recv, ok := f.lowerExpr(pa.Expression, depth+1)
+			if !ok {
+				return 0, false
+			}
+			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
+				return 0, false
+			}
+			if pf&flagOptional != 0 {
+				pt = f.c.addUnion(pt, f.c.tUndefined)
+			}
+			rhs, ok := f.lowerExpr(be.Right, depth+1)
+			if !ok {
+				return 0, false
+			}
+			f.prog.emit(opCheckSubtype, rhs, pt, 0)
+			return rhs, true
 		}
-		rhs, ok := f.lowerExpr(be.Right, depth+1)
-		if !ok {
-			return 0, false
+		if ast.IsElementAccessExpression(be.Left) {
+			ea := be.Left.AsElementAccessExpression()
+			obj, ok1 := f.lowerExpr(ea.Expression, depth+1)
+			idx, ok2 := f.lowerExpr(ea.ArgumentExpression, depth+1)
+			if !ok1 || !ok2 {
+				return 0, false
+			}
+			el, pf, ok := f.c.arena.checkIndex(obj, idx, 32)
+			if !ok || pf&flagReadonly != 0 {
+				return 0, false
+			}
+			rhs, ok := f.lowerExpr(be.Right, depth+1)
+			if !ok {
+				return 0, false
+			}
+			f.prog.emit(opCheckSubtype, rhs, el, 0)
+			return rhs, true
 		}
-		f.prog.emit(opAssign, v.slot, rhs, 0)
-		v.flowTID = rhs
-		return rhs, true
+		return 0, false
 	}
 	if op == ast.KindPlusEqualsToken || op == ast.KindMinusEqualsToken || op == ast.KindAsteriskEqualsToken ||
 		op == ast.KindSlashEqualsToken || op == ast.KindPercentEqualsToken || op == ast.KindBarEqualsToken ||
@@ -489,6 +540,23 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		return 0, false
 	}
 	name := ne.Expression.Text()
+	if info := f.c.classInfos[name]; info != nil {
+		argTIDs := make([]uint32, 0)
+		if ne.Arguments != nil {
+			for _, arg := range ne.Arguments.Nodes {
+				at, ok := f.lowerExpr(arg, depth+1)
+				if !ok {
+					return 0, false
+				}
+				argTIDs = append(argTIDs, at)
+			}
+		}
+		retT, ok := f.c.arena.checkCall(info.ctorTID, argTIDs, 32)
+		if !ok {
+			return 0, false
+		}
+		return retT, true
+	}
 	if ne.Arguments != nil {
 		for _, arg := range ne.Arguments.Nodes {
 			if _, ok := f.lowerExpr(arg, depth+1); !ok {
@@ -509,6 +577,12 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 		return f.c.tError, true
 	case "RegExp":
 		return f.c.tRegExp, true
+	case "TextEncoder":
+		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "TextEncoder", nil, 0)
+		return t, true
+	case "TextDecoder":
+		t, _ := f.c.lowerBuiltinTypeRef(f.c.file, "TextDecoder", nil, 0)
+		return t, true
 	}
 	return 0, false
 }
@@ -551,9 +625,11 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 }
 
 func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
-	if len(fn.TypeParameters()) > 0 {
+	prevEnv, ok := f.c.bindDeclTypeParams(f.c.file, fn.TypeParameters())
+	if !ok {
 		return 0, false
 	}
+	defer func() { f.c.typeParamEnv = prevEnv }()
 	params := fn.Parameters()
 	pTIDs := make([]uint32, 0, len(params))
 	req := uint64(0)
