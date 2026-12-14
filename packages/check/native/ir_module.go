@@ -846,6 +846,11 @@ func (s *sharedAmbientIndex) lookup(p *compiler.Program, name string) (*ast.Node
 
 func (s *sharedAmbientIndex) indexGlobal(sf *ast.SourceFile, stmt *ast.Node) {
 	switch stmt.Kind {
+	case ast.KindClassDeclaration:
+		if stmt.Name() != nil && ast.IsIdentifier(stmt.Name()) {
+			key := "class:" + stmt.Name().Text()
+			s.decls[key], s.files[key] = stmt, sf
+		}
 	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
 		name := stmt.Name().Text()
 		if s.decls[name] == nil {

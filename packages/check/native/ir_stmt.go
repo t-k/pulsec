@@ -1086,6 +1086,15 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			return false, false
 		}
 		elT := f.c.iterableElemType(iterT, 0)
+		if fos.AwaitModifier != nil && elT == f.c.tUnknown {
+			if method, ok := f.c.lookupProp(iterT, "sym:Symbol.asyncIterator"); ok {
+				if iterator, valid := f.c.arena.checkCall(method, nil, 32); valid {
+					if element, known := f.c.tryIterableElemType(iterator, 0); known {
+						elT = element
+					}
+				}
+			}
+		}
 		runForOfBody := func() bool {
 			f.prog.emit(opScopePush, 0, 0, 0)
 			saved := make(map[string]*irVar, len(f.vars))

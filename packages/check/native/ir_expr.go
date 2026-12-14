@@ -117,6 +117,9 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 	case ast.KindIdentifier:
 		return f.lowerIdentifier(e.Text())
 	case ast.KindTypeOfExpression:
+		if d, _ := f.ambientClass(e.AsTypeOfExpression().Expression); d != nil {
+			return f.c.tString, true
+		}
 		if _, ok := f.lowerExpr(e.AsTypeOfExpression().Expression, depth+1); !ok {
 			return 0, false
 		}
@@ -407,6 +410,21 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return f.c.unwrapAwaited(inner), true
 	case ast.KindPropertyAccessExpression:
 		pa := e.AsPropertyAccessExpression()
+		if d, sf := f.ambientClass(pa.Expression); d != nil && ast.IsIdentifier(pa.Name()) {
+			var method *ast.Node
+			for _, m := range d.Members() {
+				if !hasModifier(m, ast.KindStaticKeyword) || m.Name() == nil || !ast.IsIdentifier(m.Name()) || m.Name().Text() != pa.Name().Text() {
+					continue
+				}
+				if method != nil || m.Kind != ast.KindMethodDeclaration || m.Type() == nil || hasModifier(m, ast.KindPrivateKeyword) || hasModifier(m, ast.KindProtectedKeyword) || m.QuestionToken() != nil {
+					return 0, false
+				}
+				method = m
+			}
+			if method != nil {
+				return f.c.lowerSignatureType(sf, method, method.Type(), depth+1)
+			}
+		}
 		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 			return 0, false
 		}
@@ -2810,6 +2828,20 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		if ctorT == f.c.tAny {
 			return f.c.tAny, true
 		}
+		if ne.TypeArguments != nil {
+			if newFn, _, found := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32); found {
+				ctorT = newFn
+			}
+			var explicit []uint32
+			for _, ta := range ne.TypeArguments.Nodes {
+				t, valid := f.c.lowerTypeNode(f.c.file, ta, 0)
+				if !valid {
+					return 0, false
+				}
+				explicit = append(explicit, t)
+			}
+			return f.checkExplicitSignature(ctorT, explicit, argTIDs)
+		}
 		if newFn, _, okN := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32); okN {
 			return f.c.arena.checkCall(newFn, argTIDs, 32)
 		}
@@ -5038,7 +5070,7 @@ fallbackCall:
 			}
 		}
 		// Generic call with explicit type arguments (e.g. isKeyObject<ExtractableKeyObject>(key), parseBody<Record<string, string>>(req))
-		if !ast.IsIdentifier(ce.Expression) {
+		if !ast.IsIdentifier(ce.Expression) && !ast.IsPropertyAccessExpression(ce.Expression) {
 			return 0, false
 		}
 		explicitTypeArgs = make([]uint32, 0, len(ce.TypeArguments.Nodes))
@@ -5053,6 +5085,20 @@ fallbackCall:
 	calleeT, ok := f.lowerExpr(ce.Expression, depth+1)
 	if !ok {
 		return 0, false
+	}
+	if len(explicitTypeArgs) > 0 && ast.IsPropertyAccessExpression(ce.Expression) {
+		if ast.IsOptionalChain(ce.AsNode()) {
+			return 0, false
+		}
+		var args []uint32
+		for _, arg := range ce.Arguments.Nodes {
+			at, ok := f.lowerExpr(arg, depth+1)
+			if !ok {
+				return 0, false
+			}
+			args = append(args, at)
+		}
+		return f.checkExplicitSignature(calleeT, explicitTypeArgs, args)
 	}
 	isOptChain := ce.QuestionDotToken != nil || ast.IsOptionalChain(ce.AsNode()) || (ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil)
 	if isOptChain {
@@ -7879,4 +7925,38 @@ func (c *irModuleChecker) jsxOverloads(name string, decl *ast.Node) bool {
 	}
 	sym := file.Locals[decl.Name().Text()]
 	return sym != nil && len(sym.Declarations) > 1
+}
+
+func (f *irFuncCtx) ambientClass(e *ast.Node) (*ast.Node, *ast.SourceFile) {
+	if !ast.IsIdentifier(e) || f.vars[e.Text()] != nil || f.c.file.Locals[e.Text()] != nil {
+		return nil, nil
+	}
+	return f.c.resolveAmbientDecl("class:" + e.Text())
+}
+
+// オーバーロードごとに型引数の個数と制約を確認し、具体化したシグネチャで検査する。
+func (f *irFuncCtx) checkExplicitSignature(calleeT uint32, explicitTypeArgs, args []uint32) (uint32, bool) {
+	if f.c.arena.kinds[calleeT] == tkIntersection {
+		start, count := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+		for _, m := range f.c.arena.elems[start : start+count] {
+			if ret, ok := f.checkExplicitSignature(m, explicitTypeArgs, args); ok {
+				return ret, true
+			}
+		}
+		return 0, false
+	}
+	tps := f.c.fnTypeParams[calleeT]
+	if len(tps) != len(explicitTypeArgs) || f.c.arena.kinds[calleeT] != tkFunction {
+		return 0, false
+	}
+	subst := map[uint32]uint32{}
+	for i, tp := range tps {
+		con := f.c.arena.dataB[tp]
+		if con != invalidIRID && !f.c.arena.isSubtype(explicitTypeArgs[i], f.c.substType(con, subst, 0), 32) {
+			return 0, false
+		}
+		subst[tp] = explicitTypeArgs[i]
+	}
+	fn := f.c.substType(calleeT, subst, 0)
+	return f.c.arena.checkCall(fn, args, 32)
 }

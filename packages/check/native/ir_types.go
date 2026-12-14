@@ -2555,10 +2555,15 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				}
 			}
 		}
-		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
-			if keyDomain == c.tNever {
-				return c.addRecordKeys(nil, nil, nil), true
+		if mt.NameType == nil && keyDomain == c.tNever {
+			// キーが存在しなくても値型内の参照は解決する。
+			newEnv[kName] = c.tNever
+			if _, valid := c.lowerTypeNode(f, mt.Type, depth+1); !valid {
+				return 0, false
 			}
+			return c.addRecordKeys(nil, nil, nil), true
+		}
+		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
 			if c.arena.kinds[keyDomain] == tkLiteral && c.arena.masks[keyDomain] == irMaskString {
 				newEnv[kName] = keyDomain
 				vt, ok := c.lowerTypeNode(f, mt.Type, depth+1)
@@ -4901,6 +4906,9 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		for idxTP, tp := range tps {
 			tpDecl := tp.AsTypeParameterDeclaration()
 			constraintTID := conTIDs[idxTP]
+			if !conDone[idxTP] {
+				return 0, false
+			}
 			if tpDecl.DefaultType != nil {
 				dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1)
 				if !ok {
@@ -5142,6 +5150,13 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			req++
 		}
 		pTIDs = append(pTIDs, pt)
+	}
+	// 末尾に明示的なvoidを含む引数は省略できる。
+	if req > 0 && req == uint64(len(pTIDs)) && !hasRest {
+		last := pTIDs[req-1]
+		if last == c.tVoid || c.arena.kinds[last] == tkUnion && slices.Contains(c.arena.elems[c.arena.dataA[last]:c.arena.dataA[last]+c.arena.dataB[last]], c.tVoid) {
+			req--
+		}
 	}
 	rt := c.tVoid
 	if retNode != nil {

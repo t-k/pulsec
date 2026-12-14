@@ -152,6 +152,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 
 	// Inherit base public members if base has a record base (or intersection of record + implemented interfaces).
 	baseMembers := map[uint32]uint32{}
+	var selfOverrides [][2]uint32
 	var inheritBaseRec func(t uint32, d int)
 	inheritBaseRec = func(t uint32, d int) {
 		if d > 8 || t == invalidIRID || int(t) >= len(c.arena.kinds) {
@@ -493,7 +494,9 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				}
 			}
 			if baseMT, overrides := baseMembers[kid]; overrides {
-				if !c.arena.isSubtype(ft, baseMT, 32) {
+				if c.arena.kinds[ft] == tkFunction && c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == nomTID {
+					selfOverrides = append(selfOverrides, [2]uint32{ft, baseMT})
+				} else if !c.arena.isSubtype(ft, baseMT, 32) {
 					return false
 				}
 			}
@@ -747,6 +750,12 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		c.arena.patchDataB(nomTID, baseWithImpls)
 	}
 
+	// 自クラスを返すメソッドは継承元が確定してから照合する。
+	for _, pair := range selfOverrides {
+		if !c.arena.isSubtype(pair[0], pair[1], 32) {
+			return false
+		}
+	}
 	c.classInfos[name] = &irClassInfo{
 		name:          name,
 		clsNode:       cls,
@@ -896,7 +905,8 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			if !inferRet {
 				if isGenMethod && m.Type().Kind == ast.KindTypeReference {
 					tr := m.Type().AsTypeReferenceNode()
-					if ast.IsIdentifier(tr.TypeName) && (tr.TypeName.Text() == "Generator" || tr.TypeName.Text() == "AsyncGenerator") {
+					iterator := isAsync && ast.IsIdentifier(tr.TypeName) && tr.TypeName.Text() == "AsyncIterableIterator" && c.file.Locals[tr.TypeName.Text()] == nil
+					if iterator || ast.IsIdentifier(tr.TypeName) && (tr.TypeName.Text() == "Generator" || tr.TypeName.Text() == "AsyncGenerator") {
 						if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) > 0 {
 							var okY bool
 							expectedYield, okY = c.lowerTypeNode(c.file, tr.TypeArguments.Nodes[0], 0)
@@ -912,6 +922,8 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 								return false
 							}
 							expectedRet = rt
+						} else if iterator {
+							expectedRet = c.tVoid
 						} else {
 							expectedRet = c.tAny
 						}
@@ -970,6 +982,13 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 					if p.Initializer() != nil {
 						tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}
 						initT, okI := tmpCtx.lowerExprWithHint(p.Initializer(), pt, 0)
+						// 単項コールバックの引数型で既定値の型変数を具体化する。
+						if okI && c.arena.kinds[pt] == tkFunction && c.arena.dataB[pt] == 1 && c.arena.kinds[initT] == tkFunction && len(c.fnTypeParams[initT]) == 1 {
+							tp := c.fnTypeParams[initT][0]
+							if c.arena.dataB[initT] == 1 && c.arena.elems[c.arena.dataA[initT]] == tp && (c.arena.dataB[tp] == invalidIRID || c.arena.dataB[tp] == c.tUnknown) {
+								initT = c.substType(initT, map[uint32]uint32{tp: c.arena.elems[c.arena.dataA[pt]]}, 0)
+							}
+						}
 						if !okI || !c.arena.isSubtype(initT, pt, 32) {
 							return false
 						}
@@ -1083,22 +1102,20 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				}
 			}
 			if m.Kind == ast.KindConstructor && len(uninitProps) > 0 {
+				straightLine := true
 				for _, st := range body.Statements() {
-					if st.Kind == ast.KindExpressionStatement && ast.IsBinaryExpression(st.Expression()) {
-						be := st.Expression().AsBinaryExpression()
-						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsElementAccessExpression(be.Left) {
-							ea := be.Left.AsElementAccessExpression()
-							if ea.Expression.Kind == ast.KindThisKeyword && ast.IsStringLiteral(ea.ArgumentExpression) {
-								delete(uninitProps, ea.ArgumentExpression.Text())
+					if st.Kind == ast.KindIfStatement && straightLine {
+						branch := st.AsIfStatement()
+						left, right := straightLineAssignments(branch.ThenStatement), straightLineAssignments(branch.ElseStatement)
+						for k := range left {
+							if right[k] {
+								delete(uninitProps, k)
 							}
 						}
-						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
-							pa := be.Left.AsPropertyAccessExpression()
-							if pa.Expression.Kind == ast.KindThisKeyword && pa.Name() != nil {
-								delete(uninitProps, pa.Name().Text())
-							}
-						}
+					} else if key, ok := thisAssignment(st); ok {
+						delete(uninitProps, key)
 					}
+					straightLine = straightLine && st.Kind == ast.KindExpressionStatement
 				}
 			}
 			c.typeParamEnv = mPrevEnv
@@ -1130,4 +1147,44 @@ func (c *irModuleChecker) importedBaseClass(name string) *ast.Node {
 		}
 	}
 	return nil
+}
+
+// 途中で制御が移る可能性がある文以降の代入は保証しない。
+func straightLineAssignments(st *ast.Node) map[string]bool {
+	if st == nil {
+		return nil
+	}
+	stmts := []*ast.Node{st}
+	if st.Kind == ast.KindBlock {
+		stmts = st.Statements()
+	}
+	keys := map[string]bool{}
+	for _, stmt := range stmts {
+		if stmt.Kind != ast.KindExpressionStatement {
+			break
+		}
+		if k, ok := thisAssignment(stmt); ok {
+			keys[k] = true
+		}
+	}
+	return keys
+}
+
+func thisAssignment(st *ast.Node) (string, bool) {
+	if st.Kind == ast.KindExpressionStatement && ast.IsBinaryExpression(st.Expression()) {
+		be := st.Expression().AsBinaryExpression()
+		if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsElementAccessExpression(be.Left) {
+			ea := be.Left.AsElementAccessExpression()
+			if ea.Expression.Kind == ast.KindThisKeyword && ast.IsStringLiteral(ea.ArgumentExpression) {
+				return ea.ArgumentExpression.Text(), true
+			}
+		}
+		if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
+			pa := be.Left.AsPropertyAccessExpression()
+			if pa.Expression.Kind == ast.KindThisKeyword && pa.Name() != nil {
+				return pa.Name().Text(), true
+			}
+		}
+	}
+	return "", false
 }
