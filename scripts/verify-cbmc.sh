@@ -19,9 +19,18 @@ for arg in "$@"; do
   esac
 done
 
+tmc_bin=${TMC_EXE:-$(command -v tmc 2>/dev/null || true)}
+if [ -z "$tmc_bin" ] && [ -x "$HOME/work/targeted-model-checking/tmc" ]; then
+  tmc_bin="$HOME/work/targeted-model-checking/tmc"
+fi
+use_tmc=0
+if [ "${PULSEC_USE_CBMC:-0}" != "1" ] && [ -n "$tmc_bin" ] && [ -x "$tmc_bin" ]; then
+  use_tmc=1
+fi
+
 cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbmc)}
-if [ ! -x "$cbmc_bin" ]; then
-  echo "cbmc not found in PATH (install via 'brew install cbmc' or 'apt-get install cbmc')" >&2
+if [ "$use_tmc" = "0" ] && [ ! -x "$cbmc_bin" ]; then
+  echo "neither tmc nor cbmc found in PATH" >&2
   exit 1
 fi
 cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
@@ -92,7 +101,12 @@ detect_jobs() {
 }
 
 JOBS=$(detect_jobs)
-CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
+if [ "$use_tmc" = "1" ]; then
+  CBMC_VER=$("$tmc_bin" --version 2>/dev/null | tr '\n' ' ')
+  solver_id="tmc-auto"
+else
+  CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
+fi
 CACHE_DIR="build/cbmc-cache"
 mkdir -p "$CACHE_DIR"
 SCRATCH=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
@@ -135,8 +149,65 @@ run_one_proof() {
   fi
 
   t0=$(date +%s)
+  if [ "$use_tmc" = "1" ]; then
+    tmc_fn="main"
+    tmc_unwind="8"
+    tmc_extra=""
+    set -- $cbmc_args
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --function) tmc_fn=$2; shift 2 ;;
+        --unwind) tmc_unwind=$2; shift 2 ;;
+        --unsigned-overflow-check) tmc_extra="$tmc_extra --unsigned-overflow-check"; shift ;;
+        --object-bits) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    # Try independent LLVM+Z3 engine first with a 20s budget; fall back to TMC's cached CBMC engine on UNKNOWN/timeout (124).
+    tmc_rc=0
+    tmc_used="tmc-independent"
+    # shellcheck disable=SC2086
+    if "$tmc_bin" --engine independent --timeout-ms 20000 --unwind "$tmc_unwind" $tmc_extra $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
+      tmc_rc=0
+    else
+      tmc_rc=$?
+      if [ "$tmc_rc" -eq 124 ]; then
+        tmc_used="tmc-cbmc"
+        # shellcheck disable=SC2086
+        if "$tmc_bin" --engine cbmc --unwind "$tmc_unwind" $tmc_extra $cpp_flags "$src" "$tmc_fn" >"${logf}.raw" 2>&1; then
+          tmc_rc=0
+        else
+          tmc_rc=$?
+          if [ "$tmc_rc" -eq 2 ] && grep -q 'object-bits' "${logf}.raw"; then
+            tmc_used="tmc-cbmc-passthrough"
+            # shellcheck disable=SC2086
+            if "$tmc_bin" --cbmc $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+              tmc_rc=0
+            else
+              tmc_rc=$?
+            fi
+          fi
+        fi
+      fi
+    fi
+    if [ "$tmc_rc" -eq 0 ]; then
+      t1=$(date +%s)
+      dt=$((t1 - t0))
+      rm -f "${CACHE_DIR}/${key}_"*.ok
+      printf 'ok\n' >"$stamp"
+      printf '[tmc  %02d/15] %-68s OK (%ss, %s)\n' "$idx" "$label" "$dt" "$tmc_used" | tee "$logf"
+      rm -f "${logf}.raw"
+      echo 0 >"$rcf"
+    else
+      {
+        printf '[tmc  %02d/15] %-68s FAILED (exit=%d, %s)\n' "$idx" "$label" "$tmc_rc" "$tmc_used"
+        tail -n 30 "${logf}.raw"
+      } | tee "$logf" >&2
+      rm -f "${logf}.raw"
+      echo "$tmc_rc" >"$rcf"
+    fi
   # shellcheck disable=SC2086
-  if "$cbmc_bin" $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
+  elif "$cbmc_bin" $solver_flags "$src" $cpp_flags $COMMON_FLAGS $cbmc_args >"${logf}.raw" 2>&1; then
     t1=$(date +%s)
     dt=$((t1 - t0))
     rm -f "${CACHE_DIR}/${key}_"*.ok
