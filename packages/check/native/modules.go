@@ -325,7 +325,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			handled[fi] = true
 			continue
 		}
-		if (enabled || nodeExports) && ast.IsExternalModule(f) && strings.HasSuffix(f.FileName(), ".ts") && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+		if (enabled || nodeExports) && ast.IsExternalModule(f) && (strings.HasSuffix(f.FileName(), ".ts") || strings.HasSuffix(f.FileName(), ".tsx")) && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
 			// A group is verified atomically, so one contributor witnesses the group.
 			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
 			nodes := f.Statements.Nodes

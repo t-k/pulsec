@@ -1274,6 +1274,9 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 	if n := len(c.arena.kinds); n >= 1024 && n < 524288 && cap(c.arena.masks)-n < 8 {
 		c.growTypeArena()
 	}
+	if c.indexLimitReached {
+		return 0, false
+	}
 	if len(c.arena.kinds) > 524288 {
 		irTrace(f, "lowerTypeNode: arena limit exceeded (%d > 524288)", len(c.arena.kinds))
 		return 0, false
@@ -1770,6 +1773,9 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 					delete(c.condCheckNarrows, condNarrowKey)
 				}
 			}
+			if !okT {
+				return 0, false
+			}
 			// Restore pre-narrowed env for FalseType, excluding `extT` from union constraints on CheckType.
 			for k, v := range prevEnv {
 				newEnv[k] = v
@@ -1797,7 +1803,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				falseDepth = depth
 			}
 			t2, okF := c.lowerTypeNode(f, ct.FalseType, falseDepth)
-			if !okT || !okF {
+			if !okF {
 				return 0, false
 			}
 			return c.addUnion(t1, t2), true
@@ -2784,6 +2790,15 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				c.cycleBreakGen++
 				return c.addRecordKeys(nil, nil, nil), true
 			}
+		}
+		// 同じ添字アクセスの解決に繰り返し失敗したら、モジュール全体を共有チェッカーに渡す。
+		if c.indexFailures == nil {
+			c.indexFailures = make(map[*ast.Node]int)
+		}
+		c.indexFailures[n]++
+		if c.indexFailures[n] >= 128 {
+			c.indexLimitReached = true
+			irTrace(c.file, "repeated indexed access failure: %q", strings.TrimSpace(f.Text()[n.Pos():n.End()]))
 		}
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])
 		return 0, false
@@ -7148,9 +7163,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				continue
 			}
 			switch m.Kind {
-			case ast.KindPropertySignature:
-				ps := m.AsPropertySignatureDeclaration()
-				kid, ok := c.memberKeyID(file, ps.Name())
+			case ast.KindPropertySignature, ast.KindGetAccessor:
+				getter := m.Kind == ast.KindGetAccessor
+				if getter && (m.Type() == nil || len(m.Parameters()) != 0 || m.Body() != nil || len(m.TypeParameters()) != 0) {
+					return false
+				}
+				kid, ok := c.memberKeyID(file, m.Name())
 				if !ok {
 					return false
 				}
@@ -7161,12 +7179,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					continue
 				}
 				pt := c.tAny
-				if ps.Type != nil {
+				if m.Type() != nil {
 					prevPropThis := c.currentThisTID
 					if hasPHSelf {
 						c.currentThisTID = phSelf
 					}
-					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
+					pt, ok = c.lowerTypeNode(file, m.Type(), depth+1)
 					c.currentThisTID = prevPropThis
 					if !ok {
 						irTrace(file, "interface %s prop %s failed", decl.Name().Text(), c.keyNames[kid])
@@ -7174,13 +7192,13 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					}
 				}
 				var fl uint8
-				if ps.QuestionToken() != nil {
+				if !getter && m.AsPropertySignatureDeclaration().QuestionToken() != nil {
 					fl |= flagOptional
 					if !c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
 						pt = c.addUnion(pt, c.tUndefined)
 					}
 				}
-				if hasModifier(m, ast.KindReadonlyKeyword) {
+				if getter || hasModifier(m, ast.KindReadonlyKeyword) {
 					fl |= flagReadonly
 				}
 				seen[kid] = len(pKeys)

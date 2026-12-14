@@ -100,6 +100,9 @@ func (c *irModuleChecker) interfaceInstanceAt(id uint32) interfaceInstance {
 }
 
 type irModuleChecker struct {
+	indexFailures     map[*ast.Node]int
+	indexLimitReached bool
+
 	interfaceBases     map[uint32][]uint32
 	interfaceInstances []*[256]*interfaceInstance
 	classDeclByType  map[uint32]*ast.Node
@@ -1351,7 +1354,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			return false
 		}
 	}
-	return true
+	return !c.indexLimitReached
 }
 
 func (c *irModuleChecker) checkExportDecl(stmt *ast.Node) bool {
@@ -2086,6 +2089,22 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		if decl.Initializer() != nil {
 			init := decl.Initializer()
+			// 通常の配列では文字列リテラルをstringに広げる。
+			if decl.Type() == nil && init.Kind == ast.KindArrayLiteralExpression && ast.IsIdentifier(decl.Name()) {
+				elems := init.AsArrayLiteralExpression().Elements.Nodes
+				allStrings := len(elems) > 0
+				for _, el := range elems {
+					if !ast.IsStringLiteral(el) {
+						allStrings = false
+						break
+					}
+				}
+				if allStrings {
+					t := c.arena.addNode(tkArray, 0, 0, c.tString, 0)
+					c.valCache[decl] = t
+					return t, true
+				}
+			}
 			if ast.IsIdentifier(init) && f.Locals != nil {
 				if sym := f.Locals[init.Text()]; sym != nil {
 					for _, d := range sym.Declarations {
