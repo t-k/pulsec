@@ -4385,30 +4385,46 @@ func (c *irModuleChecker) omitRecordKeys(tid uint32, omitted []uint32) uint32 {
 }
 
 func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) uint32 {
+	if len(subst) == 0 || d > 12 || int(t) >= len(c.arena.kinds) {
+		return t
+	}
+	if rep, ok := subst[t]; ok {
+		return rep
+	}
+	memo := make(map[uint32]uint32, 16)
+	return c.substTypeMemo(t, subst, memo, d)
+}
+
+func (c *irModuleChecker) substTypeMemo(t uint32, subst map[uint32]uint32, memo map[uint32]uint32, d int) uint32 {
 	if d > 12 || int(t) >= len(c.arena.kinds) {
 		return t
 	}
 	if rep, ok := subst[t]; ok {
 		return rep
 	}
+	if cached, ok := memo[t]; ok {
+		return cached
+	}
+	memo[t] = t
+	res := t
 	switch c.arena.kinds[t] {
 	case tkArray:
-		ne := c.substType(c.arena.dataA[t], subst, d+1)
+		ne := c.substTypeMemo(c.arena.dataA[t], subst, memo, d+1)
 		if ne != c.arena.dataA[t] {
-			return c.arena.addNode(tkArray, c.arena.flags[t], 0, ne, 0)
+			res = c.arena.addNode(tkArray, c.arena.flags[t], 0, ne, 0)
 		}
 	case tkNominal:
 		ta := uint32(c.arena.masks[t])
 		db := c.arena.dataB[t]
 		nta, ndb := ta, db
 		if ta != invalidIRID {
-			nta = c.substType(ta, subst, d+1)
+			nta = c.substTypeMemo(ta, subst, memo, d+1)
 		}
 		if db != invalidIRID && c.arena.flags[t]&flagAlias != 0 {
-			ndb = c.substType(db, subst, d+1)
+			ndb = c.substTypeMemo(db, subst, memo, d+1)
 		}
 		if nta != ta || ndb != db {
-			return c.arena.addNode(tkNominal, c.arena.flags[t], uint64(nta), c.arena.dataA[t], ndb)
+			res = c.arena.addNode(tkNominal, c.arena.flags[t], uint64(nta), c.arena.dataA[t], ndb)
 		}
 	case tkRecord:
 		rst, rcnt := c.arena.dataA[t], c.arena.dataB[t]
@@ -4419,35 +4435,49 @@ func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) ui
 		for i := uint32(0); i < rcnt; i++ {
 			pKeys[i] = c.arena.propKeys[rst+i]
 			pFlags[i] = c.arena.propFlags[rst+i]
-			nt := c.substType(c.arena.propTypes[rst+i], subst, d+1)
+			nt := c.substTypeMemo(c.arena.propTypes[rst+i], subst, memo, d+1)
 			pTypes[i] = nt
 			if nt != c.arena.propTypes[rst+i] {
 				changed = true
 			}
 		}
 		if changed {
-			return c.addRecordKeys(pKeys, pTypes, pFlags)
+			res = c.addRecordKeys(pKeys, pTypes, pFlags)
 		}
 	case tkUnion:
 		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
 		changed := false
 		ms := make([]uint32, cnt)
 		for i := uint32(0); i < cnt; i++ {
-			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			nt := c.substTypeMemo(c.arena.elems[st+i], subst, memo, d+1)
 			ms[i] = nt
 			if nt != c.arena.elems[st+i] {
 				changed = true
 			}
 		}
 		if changed {
-			return c.addUnion(ms...)
+			res = c.addUnion(ms...)
+		}
+	case tkIntersection:
+		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
+		changed := false
+		ms := make([]uint32, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			nt := c.substTypeMemo(c.arena.elems[st+i], subst, memo, d+1)
+			ms[i] = nt
+			if nt != c.arena.elems[st+i] {
+				changed = true
+			}
+		}
+		if changed {
+			res = c.addIntersection(ms...)
 		}
 	case tkTuple:
 		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
 		changed := false
 		ms := make([]uint32, cnt)
 		for i := uint32(0); i < cnt; i++ {
-			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			nt := c.substTypeMemo(c.arena.elems[st+i], subst, memo, d+1)
 			ms[i] = nt
 			if nt != c.arena.elems[st+i] {
 				changed = true
@@ -4456,20 +4486,20 @@ func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) ui
 		if changed {
 			nst := uint32(len(c.arena.elems))
 			c.arena.elems = append(c.arena.elems, ms...)
-			return c.arena.addNode(tkTuple, c.arena.flags[t], c.arena.masks[t], nst, cnt)
+			res = c.arena.addNode(tkTuple, c.arena.flags[t], c.arena.masks[t], nst, cnt)
 		}
 	case tkFunction:
 		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
 		changed := false
 		nps := make([]uint32, cnt)
 		for i := uint32(0); i < cnt; i++ {
-			nt := c.substType(c.arena.elems[st+i], subst, d+1)
+			nt := c.substTypeMemo(c.arena.elems[st+i], subst, memo, d+1)
 			nps[i] = nt
 			if nt != c.arena.elems[st+i] {
 				changed = true
 			}
 		}
-		nret := c.substType(c.arena.elems[st+cnt], subst, d+1)
+		nret := c.substTypeMemo(c.arena.elems[st+cnt], subst, memo, d+1)
 		if nret != c.arena.elems[st+cnt] {
 			changed = true
 		}
@@ -4478,10 +4508,11 @@ func (c *irModuleChecker) substType(t uint32, subst map[uint32]uint32, d int) ui
 			if tps := c.fnTypeParams[t]; len(tps) > 0 {
 				c.fnTypeParams[nf] = tps
 			}
-			return nf
+			res = nf
 		}
 	}
-	return t
+	memo[t] = res
+	return res
 }
 
 func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32, bool) {

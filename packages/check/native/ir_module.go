@@ -1707,6 +1707,15 @@ func (c *irModuleChecker) resolveExportValueType(target *ast.SourceFile, name st
 	sym := target.Symbol.Exports[name]
 	if sym == nil || len(sym.Declarations) == 0 {
 		if exp, ef := c.resolveExportDecl(target, name, 0); exp != nil {
+			if ef != nil && ef != target && ef.Symbol != nil {
+				if esym := ef.Symbol.Exports[name]; esym != nil && len(esym.Declarations) > 0 {
+					for _, d := range esym.Declarations {
+						if d.Kind != ast.KindTypeAliasDeclaration && d.Kind != ast.KindInterfaceDeclaration {
+							return c.resolveDeclValueType(ef, d)
+						}
+					}
+				}
+			}
 			return c.resolveDeclValueType(ef, exp)
 		}
 		return 0, false

@@ -1143,7 +1143,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
-		if !f.c.arena.checkBinaryOp(bopIn, f.c.tString, objT, 32) {
+		if objT != f.c.tNever && !f.c.arena.checkBinaryOp(bopIn, f.c.tString, objT, 32) {
 			return false, false
 		}
 		f.prog.emit(opScopePush, 0, 0, 0)

@@ -673,7 +673,18 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 			return 0, false
 		}
 		f.c.importUsed[name] = true
-		return f.c.resolveDeclValueType(f.c.importFile[name], decl)
+		impFile := f.c.importFile[name]
+		if (decl.Kind == ast.KindInterfaceDeclaration || decl.Kind == ast.KindTypeAliasDeclaration) &&
+			impFile != nil && impFile.Symbol != nil && decl.Name() != nil && ast.IsIdentifier(decl.Name()) {
+			if esym := impFile.Symbol.Exports[decl.Name().Text()]; esym != nil {
+				for _, d := range esym.Declarations {
+					if d.Kind != ast.KindTypeAliasDeclaration && d.Kind != ast.KindInterfaceDeclaration {
+						return f.c.resolveDeclValueType(impFile, d)
+					}
+				}
+			}
+		}
+		return f.c.resolveDeclValueType(impFile, decl)
 	}
 	if nsFile := f.c.namespaces[name]; nsFile != nil {
 		f.c.importUsed[name] = true
@@ -1626,7 +1637,9 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 		return f.lowerExpr(be.Right, depth+1)
 	case ast.KindInstanceOfKeyword:
 		if !f.c.arena.checkBinaryOp(bopInstanceof, lt, rt, 32) {
-			return 0, false
+			if newFn, _, okN := f.c.arena.lookupProp(rt, f.c.internKey("__new"), 32); !okN || !f.c.arena.checkBinaryOp(bopInstanceof, lt, newFn, 32) {
+				return 0, false
+			}
 		}
 		return f.c.tBoolean, true
 	}
@@ -2919,7 +2932,7 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 					expTA = []uint32{hta}
 				}
 			}
-			if rtG, okG := f.checkCallWithCalleeTypeParamsExplicit(v.flowTID, argTIDs, expTA); okG {
+			if rtG, okG := f.checkCallWithCalleeTypeParamsExplicit(callTarget, argTIDs, expTA); okG {
 				retT, ok = rtG, true
 			}
 		}
@@ -3605,6 +3618,16 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 			if d := uniqueExport(nsFile, mName); d != nil {
 				mDecl, mFile = d, nsFile
 			} else if d, mf := f.c.resolveExportDecl(nsFile, mName, 0); d != nil {
+				if (d.Kind == ast.KindInterfaceDeclaration || d.Kind == ast.KindTypeAliasDeclaration) && mf != nil && mf.Symbol != nil {
+					if esym := mf.Symbol.Exports[mName]; esym != nil {
+						for _, ed := range esym.Declarations {
+							if ast.IsFunctionDeclaration(ed) || ast.IsVariableStatement(ed) || ast.IsVariableDeclaration(ed) {
+								d = ed
+								break
+							}
+						}
+					}
+				}
 				mDecl, mFile = d, mf
 			} else if nsFile.Symbol != nil && nsFile.Symbol.Exports != nil {
 				if sym := nsFile.Symbol.Exports[mName]; sym != nil {
@@ -4399,8 +4422,12 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					req := uint64(0)
 					hasRest := false
 					sigOK := true
-					for _, p := range fnDecl.Parameters() {
+					for pi, p := range fnDecl.Parameters() {
 						pd := p.AsParameterDeclaration()
+						if pi >= len(argTIDs) && pd.DotDotDotToken == nil && (p.QuestionToken() != nil || p.Initializer() != nil) {
+							pTIDs = append(pTIDs, f.c.tUnknown)
+							continue
+						}
 						var pt uint32
 						if p.Type() != nil {
 							var okP bool
