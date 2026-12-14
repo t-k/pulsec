@@ -923,7 +923,11 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if ifStmt.ElseStatement != nil {
 			f.applyNegatedNarrow(ifStmt.Expression)
 			f.prog.emit(opScopePush, 0, 0, 0)
-			elseOK, elseStop := f.lowerBranchStmt(ifStmt.ElseStatement, depth+1)
+			elseDepth := depth + 1
+			if ifStmt.ElseStatement.Kind == ast.KindIfStatement {
+				elseDepth = depth
+			}
+			elseOK, elseStop := f.lowerBranchStmt(ifStmt.ElseStatement, elseDepth)
 			f.prog.emit(opScopePop, 0, 0, 0)
 			for k := range f.vars {
 				if _, existed := savedVars[k]; !existed {
@@ -1153,6 +1157,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
+		objT = f.c.stripNullish(objT, irMaskNullish)
 		if objT != f.c.tNever && !f.c.arena.checkBinaryOp(bopIn, f.c.tString, objT, 32) {
 			return false, false
 		}
@@ -1215,6 +1220,8 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			}
 			f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth}
 			f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
+		} else if s.Type() == nil && f.vars[fnName].scopeDepth == f.scopeDepth {
+			f.vars[fnName].flowTID = ft
 		}
 		return true, false
 	case ast.KindTypeAliasDeclaration:
@@ -1412,13 +1419,21 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			var prevCatch *irVar
 			if cc.VariableDeclaration != nil {
 				vd := cc.VariableDeclaration.AsVariableDeclaration()
-				if !ast.IsIdentifier(vd.Name()) || vd.Type != nil {
+				if !ast.IsIdentifier(vd.Name()) {
 					return false, false
+				}
+				catchT := f.c.tUnknown
+				if vd.Type != nil {
+					var ok bool
+					catchT, ok = f.c.lowerTypeNode(f.c.file, vd.Type, 0)
+					if !ok || (catchT != f.c.tAny && catchT != f.c.tUnknown) {
+						return false, false
+					}
 				}
 				catchName = vd.Name().Text()
 				prevCatch = f.vars[catchName]
 				delete(f.vars, catchName)
-				if !f.declareVar(catchName, f.c.tUnknown, f.c.tUnknown, false) {
+				if !f.declareVar(catchName, catchT, catchT, false) {
 					return false, false
 				}
 			}
@@ -1603,6 +1618,12 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 				f.prog.emit(opCheckSubtype, initTID, prev.declTID, allowNever)
 			}
 			prev.flowTID = prev.declTID
+			if !expandoOK && f.c.arena.kinds[prev.declTID] == tkUnion && initTID != f.c.tAny && initTID != f.c.tNever {
+				if nn := f.c.stripNullish(prev.declTID, irMaskNullish); nn != prev.declTID && f.c.arena.isSubtype(initTID, nn, 32) {
+					prev.flowTID = nn
+					f.prog.emit(opNarrow, prev.slot, nn, 0)
+				}
+			}
 			continue
 		}
 		var declTID, initTID uint32
@@ -2229,6 +2250,18 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 		}
 	}
 	if ast.IsPropertyAccessExpression(cond) && ast.IsIdentifier(cond.Name()) {
+		if ast.IsOptionalChain(cond) && ast.IsPropertyAccessExpression(cond.Expression()) {
+			f.applyPositiveNarrow(cond.Expression())
+			if key := propAccessKey(cond.Expression()); key != "" {
+				if recv, ok := f.peekPropType(cond.Expression()); ok {
+					if pt, ok := f.c.lookupProp(recv, cond.Name().Text()); ok {
+						if narrowed := f.c.stripNullish(pt, irMaskNullish); narrowed != pt && narrowed != f.c.tNever {
+							f.setPropNarrow(key+"."+cond.Name().Text(), narrowed)
+						}
+					}
+				}
+			}
+		}
 		if ast.IsIdentifier(cond.Expression()) {
 			if cond.AsPropertyAccessExpression().QuestionDotToken != nil {
 				if v := f.vars[cond.Expression().Text()]; v != nil {
@@ -3060,6 +3093,14 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		return
 	}
 	target := lhs.AsTypeOfExpression().Expression
+	if negated && rhs.Text() == "undefined" && ast.IsPropertyAccessExpression(target) && target.AsPropertyAccessExpression().QuestionDotToken != nil && ast.IsIdentifier(target.Expression()) {
+		f.applyPositiveNarrow(target.Expression())
+		if v := f.vars[target.Expression().Text()]; v != nil {
+			if pt, ok := f.c.lookupProp(v.flowTID, target.Name().Text()); ok {
+				f.setPropNarrow(target.Expression().Text()+"."+target.Name().Text(), f.c.stripNullish(pt, irMaskUndefined))
+			}
+		}
+	}
 	if ast.IsElementAccessExpression(target) {
 		ea := target.AsElementAccessExpression()
 		if ast.IsIdentifier(ea.Expression) && ea.ArgumentExpression != nil && ea.ArgumentExpression.Kind == ast.KindNumericLiteral {
@@ -3532,6 +3573,13 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 	default:
 		if resolved, okR := f.c.resolveDeclaredTypeIn(f.c.file, f.c.file, className, nil, 0); okR {
 			targetTID = resolved
+			if info := f.c.classInfos[className]; info != nil && len(info.clsNode.TypeParameters()) > 0 && targetTID == info.nomTID {
+				subst := map[uint32]uint32{}
+				for _, tp := range info.clsNode.TypeParameters() {
+					subst[info.typeParamEnv[tp.Name().Text()]] = f.c.tAny
+				}
+				targetTID = f.c.internNominal(className, f.c.substType(info.instRec, subst, 0), invalidIRID)
+			}
 		} else if bt, okB := f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0); okB {
 			targetTID = bt
 		} else {
@@ -3605,6 +3653,13 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 		}
 		if resolved, okR := f.c.resolveDeclaredTypeIn(f.c.file, f.c.file, className, nil, 0); okR {
 			targetTID = resolved
+			if info := f.c.classInfos[className]; info != nil && len(info.clsNode.TypeParameters()) > 0 && targetTID == info.nomTID {
+				subst := map[uint32]uint32{}
+				for _, tp := range info.clsNode.TypeParameters() {
+					subst[info.typeParamEnv[tp.Name().Text()]] = f.c.tAny
+				}
+				targetTID = f.c.internNominal(className, f.c.substType(info.instRec, subst, 0), invalidIRID)
+			}
 		} else if bt, okB := f.c.lowerBuiltinTypeRef(f.c.file, className, nil, 0); okB {
 			targetTID = bt
 		} else {
@@ -3634,6 +3689,39 @@ func (f *irFuncCtx) narrowInstanceOf(varName, className string, negated bool) {
 	}
 	v.flowTID = targetTID
 	f.prog.emit(opNarrow, v.slot, targetTID, 0)
+}
+
+func (f *irFuncCtx) lowerPredicateType(ce *ast.CallExpression, declFile *ast.SourceFile, fnNode, target *ast.Node) (uint32, bool) {
+	// Bind explicit type arguments if present (e.g. isKeyObject<ExtractableKeyObject>(key))
+	tps := fnNode.TypeParameters()
+	prevEnv := f.c.typeParamEnv
+	if len(tps) > 0 {
+		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
+		for k, val := range prevEnv {
+			newEnv[k] = val
+		}
+		var typeArgs []*ast.Node
+		if ce.TypeArguments != nil {
+			typeArgs = ce.TypeArguments.Nodes
+		}
+		for i, param := range tps {
+			tpDecl := param.AsTypeParameterDeclaration()
+			var bound uint32 = f.c.tUnknown
+			if i < len(typeArgs) {
+				if at, ok := f.c.lowerTypeNode(f.c.file, typeArgs[i], 0); ok {
+					bound = at
+				}
+			} else if tpDecl.DefaultType != nil {
+				if dt, ok := f.c.lowerTypeNode(declFile, tpDecl.DefaultType, 0); ok {
+					bound = dt
+				}
+			}
+			newEnv[param.Name().Text()] = bound
+		}
+		f.c.typeParamEnv = newEnv
+		defer func() { f.c.typeParamEnv = prevEnv }()
+	}
+	return f.c.lowerTypeNode(declFile, target, 0)
 }
 
 func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
@@ -3666,7 +3754,7 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 	if tp.Type == nil || tp.AssertsModifier != nil {
 		return
 	}
-	predTID, ok := f.c.lowerTypeNode(declFile, tp.Type, 0)
+	predTID, ok := f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
 	if !ok {
 		return
 	}
@@ -3780,36 +3868,7 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	if assertsOnly && tp.AssertsModifier == nil {
 		return
 	}
-	// Bind explicit type arguments if present (e.g. isKeyObject<ExtractableKeyObject>(key))
-	tps := fnNode.TypeParameters()
-	prevEnv := f.c.typeParamEnv
-	if len(tps) > 0 {
-		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
-		for k, val := range prevEnv {
-			newEnv[k] = val
-		}
-		var typeArgs []*ast.Node
-		if ce.TypeArguments != nil {
-			typeArgs = ce.TypeArguments.Nodes
-		}
-		for i, param := range tps {
-			tpDecl := param.AsTypeParameterDeclaration()
-			var bound uint32 = f.c.tUnknown
-			if i < len(typeArgs) {
-				if at, ok := f.c.lowerTypeNode(f.c.file, typeArgs[i], 0); ok {
-					bound = at
-				}
-			} else if tpDecl.DefaultType != nil {
-				if dt, ok := f.c.lowerTypeNode(declFile, tpDecl.DefaultType, 0); ok {
-					bound = dt
-				}
-			}
-			newEnv[param.Name().Text()] = bound
-		}
-		f.c.typeParamEnv = newEnv
-		defer func() { f.c.typeParamEnv = prevEnv }()
-	}
-	predTID, ok := f.c.lowerTypeNode(declFile, tp.Type, 0)
+	predTID, ok := f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
 	if !ok {
 		return
 	}

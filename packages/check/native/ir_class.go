@@ -62,7 +62,28 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			}
 		} else if bi := c.classInfos[bName]; bi != nil {
 			baseNom = bi.nomTID
+			if len(ext.TypeArguments()) > 0 {
+				var ok bool
+				baseNom, ok = c.resolveDeclaredType(c.file, bName, ext.TypeArguments(), 0)
+				if !ok {
+					return false
+				}
+			}
 			baseCtor = bi.ctorTID
+			if len(ext.TypeArguments()) > 0 {
+				subst := map[uint32]uint32{}
+				for i, arg := range ext.TypeArguments() {
+					if i >= len(bi.clsNode.TypeParameters()) {
+						return false
+					}
+					tid, ok := c.lowerTypeNode(c.file, arg, 0)
+					if !ok {
+						return false
+					}
+					subst[bi.typeParamEnv[bi.clsNode.TypeParameters()[i].Name().Text()]] = tid
+				}
+				baseCtor = c.substType(baseCtor, subst, 0)
+			}
 		} else if decl := c.imported[bName]; decl != nil && ast.IsClassDeclaration(decl) {
 			c.importUsed[bName] = true
 			baseClassDecl = decl
@@ -92,8 +113,12 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	c.typeCache[cls] = nomTID
 	c.resolving[cls] = nomTID
 	defer delete(c.resolving, cls)
+	prevPH := c.currentThisPH
+	c.currentThisPH = nomTID
+	defer func() { c.currentThisPH = prevPH }()
 	prevThis := c.currentThisTID
-	c.currentThisTID = c.tThisParam
+	classThis := c.arena.addNode(tkTypeParam, 0, 0, c.internKey("this"), nomTID)
+	c.currentThisTID = classThis
 	defer func() { c.currentThisTID = prevThis }()
 
 	var pubKeys, privKeys []uint32
@@ -244,7 +269,18 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	}
 	var statKeys, statTIDs []uint32
 	var statFlags []uint8
+	members := make([]*ast.Node, 0, len(cls.Members()))
 	for _, m := range cls.Members() {
+		if m.Kind == ast.KindPropertyDeclaration {
+			members = append(members, m)
+		}
+	}
+	for _, m := range cls.Members() {
+		if m.Kind != ast.KindPropertyDeclaration {
+			members = append(members, m)
+		}
+	}
+	for _, m := range members {
 		if hasModifier(m, ast.KindStaticKeyword) {
 			if m.Name() != nil && ast.IsIdentifier(m.Name()) {
 				sn := m.Name().Text()
@@ -261,16 +297,25 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					}
 				case ast.KindPropertyDeclaration:
 					pd := m.AsPropertyDeclaration()
-					if pd.Type != nil {
-						if pt, okP := c.lowerTypeNode(c.file, pd.Type, 0); okP {
-							fl := uint8(0)
-							if hasModifier(m, ast.KindReadonlyKeyword) {
-								fl |= flagReadonly
-							}
-							statKeys = append(statKeys, c.internKey(sn))
-							statTIDs = append(statTIDs, pt)
-							statFlags = append(statFlags, fl)
+					var pt uint32
+					var okP bool
+					switch init := pd.Initializer; {
+					case pd.Type != nil:
+						pt, okP = c.lowerTypeNode(c.file, pd.Type, 0)
+					case init != nil && ast.IsIdentifier(init):
+						pt, okP = c.moduleVals[init.Text()]
+					case init != nil && (init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression) && init.Type() != nil:
+						pt, okP = c.lowerSignatureType(c.file, init, init.Type(), 0)
+					}
+					if okP {
+						fl := uint8(0)
+						if hasModifier(m, ast.KindReadonlyKeyword) {
+							fl |= flagReadonly
 						}
+						statKeys = append(statKeys, c.internKey(sn))
+						statTIDs = append(statTIDs, pt)
+						statFlags = append(statFlags, fl)
+
 					}
 				}
 			}
@@ -358,22 +403,22 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				continue
 			}
 			retNode := md.Type
-			prevThisCon := c.arena.dataB[c.tThisParam]
+			prevThisCon := c.arena.dataB[classThis]
 			if len(privKeys) > 0 {
-				c.arena.dataB[c.tThisParam] = c.addRecordKeys(privKeys, privTIDs, privFlags)
+				c.arena.dataB[classThis] = c.addRecordKeys(privKeys, privTIDs, privFlags)
 			}
 			var ft uint32
 			if retNode != nil {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, retNode, 0)
-				c.arena.dataB[c.tThisParam] = prevThisCon
+				c.arena.dataB[classThis] = prevThisCon
 				if !ok {
 					return false
 				}
 			} else {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, nil, 0)
-				c.arena.dataB[c.tThisParam] = prevThisCon
+				c.arena.dataB[classThis] = prevThisCon
 				if !ok {
 					return false
 				}
@@ -385,10 +430,16 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					if last.Kind == ast.KindReturnStatement && last.Expression() != nil {
 						re := last.Expression()
 						if re.Kind == ast.KindThisKeyword {
-							infRet = c.tThisParam
+							infRet = classThis
 						} else if len(stmts) == 1 && ast.IsPropertyAccessExpression(re) && re.Expression().Kind == ast.KindThisKeyword && re.Name() != nil {
 							if idx, exists := privSeen[c.internKey(re.Name().Text())]; exists {
 								infRet = privTIDs[idx]
+							}
+						} else if len(stmts) == 1 && ast.IsPropertyAccessExpression(re) && ast.IsPropertyAccessExpression(re.Expression()) && re.Expression().Expression().Kind == ast.KindThisKeyword {
+							if idx, exists := privSeen[c.internKey(re.Expression().Name().Text())]; exists {
+								if t, ok := c.lookupProp(privTIDs[idx], re.Name().Text()); ok {
+									infRet = t
+								}
 							}
 						} else if len(stmts) == 1 && ast.IsCallExpression(re) && ast.IsPropertyAccessExpression(re.Expression()) {
 							cpa := re.Expression().AsPropertyAccessExpression()
@@ -429,13 +480,17 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				if !ok {
 					return false
 				}
-			} else if ga.Body != nil && ast.IsBlock(ga.Body) && len(ga.Body.Statements()) == 1 && ga.Body.Statements()[0].Kind == ast.KindReturnStatement {
-				retExpr := ga.Body.Statements()[0].AsReturnStatement().Expression
+			} else if ga.Body != nil && ast.IsBlock(ga.Body) && len(ga.Body.Statements()) > 0 && ga.Body.Statements()[len(ga.Body.Statements())-1].Kind == ast.KindReturnStatement {
+				retExpr := ga.Body.Statements()[len(ga.Body.Statements())-1].AsReturnStatement().Expression
 				if retExpr == nil {
 					return false
 				}
 				var chain []string
 				cur := ast.SkipParentheses(retExpr)
+				called := cur.Kind == ast.KindCallExpression && len(cur.AsCallExpression().Arguments.Nodes) == 0 && ast.IsPropertyAccessExpression(cur.Expression()) && ast.IsPropertyAccessExpression(cur.Expression().Expression())
+				if called {
+					cur = cur.Expression()
+				}
 				for ast.IsPropertyAccessExpression(cur) {
 					pa := cur.AsPropertyAccessExpression()
 					if !ast.IsIdentifier(pa.Name()) {
@@ -444,7 +499,26 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					chain = append(chain, pa.Name().Text())
 					cur = ast.SkipParentheses(pa.Expression)
 				}
-				if cur.Kind == ast.KindThisKeyword && len(chain) > 0 {
+				if inferred, ok := c.inferBlockReturnType(c.file, m, 0); ok {
+					pt = inferred
+				} else if ast.IsIdentifier(cur) {
+					for _, st := range ga.Body.Statements() {
+						if st.Kind == ast.KindVariableStatement {
+							for _, v := range st.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+								if ast.IsIdentifier(v.Name()) && v.Name().Text() == cur.Text() && v.Type() != nil {
+									var ok bool
+									pt, ok = c.lowerTypeNode(c.file, v.Type(), 0)
+									if !ok {
+										return false
+									}
+								}
+							}
+						}
+					}
+					if pt == 0 {
+						return false
+					}
+				} else if cur.Kind == ast.KindThisKeyword && len(chain) > 0 {
 					curT := c.addRecordKeys(privKeys, privTIDs, privFlags)
 					for i := len(chain) - 1; i >= 0; i-- {
 						nt, okP := c.lookupProp(curT, chain[i])
@@ -454,6 +528,13 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 						curT = nt
 					}
 					pt = curT
+					if called {
+						var ok bool
+						pt, ok = c.arena.checkCall(curT, nil, 32)
+						if !ok {
+							return false
+						}
+					}
 				} else if cur.Kind == ast.KindCallExpression && ast.IsPropertyAccessExpression(cur.AsCallExpression().Expression) &&
 					cur.AsCallExpression().Expression.Expression().Kind == ast.KindThisKeyword &&
 					ast.IsIdentifier(cur.AsCallExpression().Expression.Name()) {
@@ -564,6 +645,27 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		}
 	}
 
+	for _, m := range cls.Members() {
+		if m.Kind != ast.KindPropertyDeclaration || m.Type() != nil || hasModifier(m, ast.KindStaticKeyword) {
+			continue
+		}
+		init := m.Initializer()
+		if init == nil || !ast.IsPropertyAccessExpression(init) || init.Expression().Kind != ast.KindThisKeyword {
+			continue
+		}
+		kid, ok := c.memberKeyID(c.file, m.Name())
+		if !ok {
+			continue
+		}
+		if src, ok := privSeen[c.internKey(init.Name().Text())]; ok {
+			if i, ok := privSeen[kid]; ok {
+				privTIDs[i] = privTIDs[src]
+			}
+			if i, ok := pubSeen[kid]; ok {
+				pubTIDs[i] = privTIDs[src]
+			}
+		}
+	}
 	instRec := c.addRecordKeys(pubKeys, pubTIDs, pubFlags)
 	privRec := c.addRecordKeys(privKeys, privTIDs, privFlags)
 	c.arena.dataB[nomTID] = instRec
@@ -579,10 +681,10 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		if !ok {
 			return false
 		}
-		prevConstraint := c.arena.dataB[c.tThisParam]
-		c.arena.dataB[c.tThisParam] = c.internNominal(nameNode.Text(), ifaceTID, invalidIRID)
+		prevConstraint := c.arena.dataB[classThis]
+		c.arena.dataB[classThis] = c.internNominal(nameNode.Text(), ifaceTID, invalidIRID)
 		okImpl := c.arena.isSubtype(instRec, ifaceTID, 32)
-		c.arena.dataB[c.tThisParam] = prevConstraint
+		c.arena.dataB[classThis] = prevConstraint
 		if !okImpl {
 			if irTraceEnabled && int(ifaceTID) < len(c.arena.kinds) && c.arena.kinds[ifaceTID] == tkRecord {
 				ist, icnt := c.arena.dataA[ifaceTID], c.arena.dataB[ifaceTID]
@@ -663,6 +765,9 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 		reqUse = uint32(vfRequireUsed)
 	}
 	thisNom := c.internNominal(info.name, info.privRec, invalidIRID)
+	if c.classDeclByType != nil {
+		c.classDeclByType[thisNom] = info.clsNode
+	}
 	strictPropInit := c.program.Options().GetStrictOptionValue(c.program.Options().StrictPropertyInitialization)
 	uninitProps := map[string]bool{}
 	if strictPropInit {
@@ -889,6 +994,12 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				for _, st := range body.Statements() {
 					if st.Kind == ast.KindExpressionStatement && ast.IsBinaryExpression(st.Expression()) {
 						be := st.Expression().AsBinaryExpression()
+						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsElementAccessExpression(be.Left) {
+							ea := be.Left.AsElementAccessExpression()
+							if ea.Expression.Kind == ast.KindThisKeyword && ast.IsStringLiteral(ea.ArgumentExpression) {
+								delete(uninitProps, ea.ArgumentExpression.Text())
+							}
+						}
 						if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
 							pa := be.Left.AsPropertyAccessExpression()
 							if pa.Expression.Kind == ast.KindThisKeyword && pa.Name() != nil {

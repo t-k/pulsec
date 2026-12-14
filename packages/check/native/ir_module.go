@@ -69,11 +69,13 @@ type genericCacheKey struct {
 }
 
 type irModuleChecker struct {
-	program   *compiler.Program
-	file      *ast.SourceFile
-	augmented map[*ast.SourceFile]bool
-	globals   *globalValues
-	names     standardNames
+	classDeclByType  map[uint32]*ast.Node
+	anyClassInstance map[uint32]bool
+	program          *compiler.Program
+	file             *ast.SourceFile
+	augmented        map[*ast.SourceFile]bool
+	globals          *globalValues
+	names            standardNames
 
 	arena        typeArena
 	keys         map[string]uint32
@@ -391,8 +393,51 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 }
 
 func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uint32) bool {
+	if fuel == 0 || int(argTID) >= len(c.arena.kinds) || int(conTID) >= len(c.arena.kinds) {
+		return false
+	}
 	if c.arena.isSubtype(argTID, conTID, fuel) {
 		return true
+	}
+	if fuel > 0 && c.arena.kinds[argTID] == tkTypeParam && c.arena.dataB[argTID] != invalidIRID && c.arena.kinds[c.arena.dataB[argTID]] == tkTuple {
+		return c.checkConstraintSubtype(c.arena.dataB[argTID], conTID, fuel-1)
+	}
+	if fuel > 0 && c.arena.kinds[argTID] == tkUnion {
+		start, count := c.arena.dataA[argTID], c.arena.dataB[argTID]
+		for i := uint32(0); i < count; i++ {
+			if !c.checkConstraintSubtype(c.arena.elems[start+i], conTID, fuel-1) {
+				return false
+			}
+		}
+		return true
+	}
+	if fuel > 0 && c.anyClassInstance[conTID] {
+		if decl := c.classDeclByType[argTID]; decl != nil {
+			if decl == c.classDeclByType[conTID] {
+				return true
+			}
+			if info := c.classInfos[decl.Name().Text()]; info != nil && info.clsNode == decl && info.hasBase && info.baseNom != invalidIRID {
+				return c.checkConstraintSubtype(info.baseNom, conTID, fuel-1)
+			}
+		}
+	}
+	if c.arena.kinds[argTID] == tkTuple && c.arena.kinds[conTID] == tkTuple && c.arena.flags[conTID]&flagRest != 0 && c.arena.flags[argTID]&flagOptional == 0 && c.arena.flags[conTID]&flagOptional == 0 && c.arena.flags[argTID]&flagReadonly <= c.arena.flags[conTID]&flagReadonly {
+		start, count := c.arena.dataA[argTID], c.arena.dataB[argTID]
+		dst, n := c.arena.dataA[conTID], c.arena.dataB[conTID]
+		if n > 0 && count >= n {
+			elem := c.arena.elems[dst]
+			for i := uint32(1); i < n; i++ {
+				if c.arena.elems[dst+i] != elem {
+					return false
+				}
+			}
+			for i := uint32(0); i < count; i++ {
+				if !c.arena.isSubtype(c.arena.elems[start+i], elem, fuel) {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	// Variadic tuple with rest type-param elements (e.g. `readonly [...infer Prefix extends SomeType[], infer Tail extends SomeType]`):
 	// assignable to `readonly T[]` when every element is either `<: T` or a rest `tkTypeParam` whose constraint is `<: conTID`.
@@ -2378,6 +2423,20 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			ctorTID = c.addFuncType([]uint32{c.addUnion(c.tString, c.tUndefined), c.addUnion(c.tObject, c.tUndefined)}, 0, instNom, false)
 		}
 		c.valCache[decl] = ctorTID
+		var names []string
+		var types []uint32
+		for _, m := range decl.Members() {
+			if m.Kind == ast.KindMethodDeclaration && hasModifier(m, ast.KindStaticKeyword) && !hasModifier(m, ast.KindPrivateKeyword) && ast.IsIdentifier(m.Name()) && m.Type() != nil {
+				if ft, ok := c.lowerSignatureType(f, m, m.Type(), 0); ok {
+					names = append(names, m.Name().Text())
+					types = append(types, ft)
+				}
+			}
+		}
+		if len(names) > 0 {
+			ctorTID = c.addIntersection(ctorTID, c.addRecord(names, types, make([]uint8, len(names))))
+			c.valCache[decl] = ctorTID
+		}
 		return ctorTID, true
 	case ast.KindModuleDeclaration:
 		if hasModifier(decl, ast.KindDeclareKeyword) {
@@ -2387,6 +2446,9 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		if body == nil || body.Kind != ast.KindModuleBlock {
 			return 0, false
 		}
+		prevNS := c.currentNS
+		c.currentNS = decl
+		defer func() { c.currentNS = prevNS }()
 		var nsKeys, nsTIDs []uint32
 		var nsFlags []uint8
 		for _, stmt := range body.AsModuleBlock().Statements.Nodes {
@@ -2615,6 +2677,9 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			}
 			placeholder := c.internNominal("alias:"+decl.Name().Text()+"."+stmt.Name().Text(), invalidIRID, invalidIRID)
 			c.arena.flags[placeholder] |= flagAlias
+			if stmt.Type().Kind == ast.KindConditionalType {
+				placeholder = c.tNever
+			}
 			c.resolving[stmt] = placeholder
 			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
 			delete(c.resolving, stmt)
@@ -2622,7 +2687,9 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			if !ok {
 				return false
 			}
-			c.arena.dataB[placeholder] = tid
+			if placeholder != c.tNever {
+				c.arena.dataB[placeholder] = tid
+			}
 		case ast.KindExportDeclaration:
 			ed := stmt.AsExportDeclaration()
 			if ed.ModuleSpecifier == nil && ed.ExportClause != nil && ed.ExportClause.Kind == ast.KindNamedExports && len(ed.ExportClause.AsNamedExports().Elements.Nodes) == 0 {
@@ -2678,6 +2745,9 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 		}
 	}
 	if !isAmbient {
+		prevNS := c.currentNS
+		c.currentNS = decl
+		defer func() { c.currentNS = prevNS }()
 		var nsKeys, nsTIDs []uint32
 		var nsFlags []uint8
 		for _, stmt := range nsValStmts {
