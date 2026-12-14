@@ -829,6 +829,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 						for pi := uint32(0); pi < pcnt; pi++ {
 							if c.arena.propKeys[pst+pi] == kid {
 								c.arena.propTypes[pst+pi] = initT
+								clear(c.argMemo)
 								break
 							}
 						}

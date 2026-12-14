@@ -100,7 +100,12 @@ type irModuleChecker struct {
 	genericCache     map[genericCacheKey]uint32
 	fnTypeParams     map[uint32][]uint32
 	methodOrigin     map[uint32]irMethodOrigin
-	argParts         map[[4]uint32]uint32
+	argShapes        map[string]uint32
+	argMemo          []argMemoEntry
+	interfacePool    []*interfaceScratch
+	envPool          []map[string]uint32
+	substMemo        map[uint32]uint32
+	localTargets     map[localTargetKey]*ast.SourceFile
 	iterYieldTypes   map[uint32]uint32
 	condCheckNarrows map[string]uint32
 	resolving        map[*ast.Node]uint32
@@ -163,6 +168,24 @@ type irModuleChecker struct {
 	starExports      map[string]bool
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
+}
+
+type localTargetKey struct {
+	file *ast.SourceFile
+	spec *ast.Node
+}
+
+func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast.SourceFile {
+	key := localTargetKey{file, spec}
+	if target, ok := c.localTargets[key]; ok {
+		return target
+	}
+	if c.localTargets == nil {
+		c.localTargets = make(map[localTargetKey]*ast.SourceFile)
+	}
+	target := resolvedLocalTarget(c.program, file, spec, c.augmented, true)
+	c.localTargets[key] = target
+	return target
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) *irModuleChecker {
