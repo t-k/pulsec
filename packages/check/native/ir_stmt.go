@@ -2535,9 +2535,30 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 	}
 	propName := paNode.Name().Text()
 	st, cnt := f.c.arena.dataA[unionTID], f.c.arena.dataB[unionTID]
-	var kept []uint32
+	var flatMembers []uint32
+	var flattenU func(uint32, int)
+	flattenU = func(tid uint32, d int) {
+		if d > 6 || int(tid) >= len(f.c.arena.kinds) {
+			return
+		}
+		if f.c.arena.kinds[tid] == tkNominal && f.c.arena.flags[tid]&flagAlias != 0 && f.c.arena.dataB[tid] != invalidIRID {
+			flattenU(f.c.arena.dataB[tid], d+1)
+			return
+		}
+		if f.c.arena.kinds[tid] == tkUnion {
+			ust, ucnt := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
+			for ui := uint32(0); ui < ucnt; ui++ {
+				flattenU(f.c.arena.elems[ust+ui], d+1)
+			}
+			return
+		}
+		flatMembers = append(flatMembers, tid)
+	}
 	for i := uint32(0); i < cnt; i++ {
-		m := f.c.arena.elems[st+i]
+		flattenU(f.c.arena.elems[st+i], 0)
+	}
+	var kept []uint32
+	for _, m := range flatMembers {
 		pt, ok := f.c.lookupProp(m, propName)
 		if !ok {
 			if negated {

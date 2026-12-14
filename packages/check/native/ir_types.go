@@ -1978,6 +1978,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		minReq := uint64(0)
 		hasOpt := false
 		hasRest := false
+		allRestArrays := len(elems) > 0
 		for _, el := range elems {
 			et := el
 			opt := false
@@ -2001,6 +2002,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						}
 					}
 					hasRest = true
+					allRestArrays = false
 					members = append(members, rt)
 					continue
 				}
@@ -2038,15 +2040,18 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkArray {
 					members = append(members, c.arena.dataA[base])
 				} else if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkTuple {
+					allRestArrays = false
 					tst, tcnt := c.arena.dataA[base], c.arena.dataB[base]
 					for ti := uint32(0); ti < tcnt; ti++ {
 						members = append(members, c.arena.elems[tst+ti])
 					}
 				} else {
+					allRestArrays = false
 					members = append(members, rt)
 				}
 				continue
 			}
+			allRestArrays = false
 			tid, ok := c.lowerTypeNode(f, et, depth+1)
 			if !ok {
 				return 0, false
@@ -2058,6 +2063,9 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				minReq++
 			}
 			members = append(members, tid)
+		}
+		if allRestArrays && len(elems) >= 2 && len(members) > 0 {
+			return c.arena.addNode(tkArray, 0, 0, c.addUnion(members...), 0), true
 		}
 		start := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, members...)
@@ -3518,18 +3526,43 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		if sigNode.Kind == ast.KindConstructorType {
 			sigPrefix = "ctor:"
 		}
-		// Pass 1: bind placeholder type params so forward-referenced constraints like `<R extends Router<T>, T>` resolve.
+		// Pass 1: bind placeholder type params so forward-referenced constraints like `<K extends T['type'], T extends { type: string }>` resolve.
+		sigPHs := make([]uint32, len(tps))
 		for idxTP, tp := range tps {
-			newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), invalidIRID)
+			pid := c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), invalidIRID)
+			sigPHs[idxTP] = pid
+			newEnv[tp.Name().Text()] = pid
+		}
+		conDone := make([]bool, len(tps))
+		conTIDs := make([]uint32, len(tps))
+		for i := range conTIDs {
+			conTIDs[i] = invalidIRID
+			if tps[i].AsTypeParameterDeclaration().Constraint == nil {
+				conDone[i] = true
+			}
+		}
+		for round := 0; round < len(tps); round++ {
+			progress := false
+			allDone := true
+			for i, tp := range tps {
+				if conDone[i] {
+					continue
+				}
+				allDone = false
+				if ct, ok := c.lowerTypeNode(f, tp.AsTypeParameterDeclaration().Constraint, depth+1); ok {
+					conTIDs[i] = ct
+					newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(i)), ct)
+					conDone[i] = true
+					progress = true
+				}
+			}
+			if allDone || !progress {
+				break
+			}
 		}
 		for idxTP, tp := range tps {
 			tpDecl := tp.AsTypeParameterDeclaration()
-			var constraintTID uint32 = invalidIRID
-			if tpDecl.Constraint != nil {
-				if ct, ok := c.lowerTypeNode(f, tpDecl.Constraint, depth+1); ok {
-					constraintTID = ct
-				}
-			}
+			constraintTID := conTIDs[idxTP]
 			if tpDecl.DefaultType != nil {
 				dt, ok := c.lowerTypeNode(f, tpDecl.DefaultType, depth+1)
 				if !ok {
