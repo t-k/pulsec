@@ -1329,7 +1329,16 @@ func (c *classMethodProof) classOverloads(src, dst uint32, depth int) bool {
 	y, m := a.dataA[dst], a.dataB[dst]
 	method := c.methods[src]
 	st, dt := c.fnTypeParams[src], c.fnTypeParams[dst]
-	if len(st) > 0 {
+	// TypeScriptのsignaturesRelatedToと同じく、オーバーロードの候補比較時だけメソッド固有の型引数を消去する。
+	if depth > 0 && (len(st) != 0 || len(dt) != 0) {
+		src = c.eraseOverload(src, method != nil)
+		dst = c.eraseOverload(dst, method != nil)
+		if a.isSubtype(src, dst, 32) {
+			return true
+		}
+		x, n = a.dataA[src], a.dataB[src]
+		y, m = a.dataA[dst], a.dataB[dst]
+	} else if len(st) > 0 {
 		subst := map[uint32]uint32{}
 		for i, t := range st {
 			var arg uint32
@@ -1379,6 +1388,30 @@ func (c *classMethodProof) classOverloads(src, dst uint32, depth int) bool {
 		return false
 	}
 	return c.stableSelfMethods(method, want) && c.checkClassMethods(want)
+}
+
+func (c *classMethodProof) eraseOverload(fn uint32, recursive bool) uint32 {
+	tps := c.fnTypeParams[fn]
+	if len(tps) == 0 {
+		return fn
+	}
+	subst := make(map[uint32]uint32, len(tps))
+	for _, tp := range tps {
+		subst[tp] = c.tAny
+	}
+	if !recursive {
+		return c.substType(fn, subst, 0)
+	}
+	// 自己戻り値は元の型IDで再帰検証する。置換で別のレコードを作ると再入を検出できない。
+	a := &c.arena
+	start, count := a.dataA[fn], a.dataB[fn]
+	params := make([]uint32, count)
+	for i := range params {
+		params[i] = c.substType(a.elems[start+uint32(i)], subst, 0)
+	}
+	sig := c.addFuncType(params, a.masks[fn], a.elems[start+count], a.flags[fn]&flagRest != 0)
+	a.addFlags(sig, flagMethod)
+	return sig
 }
 
 // 自クラスの再帰参照は型引数を共有する。戻り値で変化する型引数に照合対象のメンバーが依存する場合は、この仮ノードを再利用できない。
