@@ -5296,6 +5296,100 @@ func irEndsInReturn(n *ast.Node) bool {
 	return false
 }
 
+func (c *irModuleChecker) exitsBeforeBind(f *ast.SourceFile, stmt *ast.Node) bool {
+	if ast.IsBlock(stmt) {
+		body := stmt.Statements()
+		if len(body) == 0 {
+			return false
+		}
+		stmt = body[len(body)-1]
+	}
+	if stmt.Kind == ast.KindThrowStatement || stmt.Kind == ast.KindReturnStatement {
+		return true
+	}
+	if !ast.IsExpressionStatement(stmt) || !ast.IsCallExpression(stmt.Expression()) || !ast.IsIdentifier(stmt.Expression().Expression()) {
+		return false
+	}
+	name := stmt.Expression().Expression().Text()
+	for n := stmt.Parent; n != nil && n.Kind != ast.KindSourceFile; n = n.Parent {
+		if n.Locals()[name] != nil {
+			return false
+		}
+	}
+	sym := f.Locals[name]
+	if sym == nil || len(sym.Declarations) != 1 {
+		return false
+	}
+	d := sym.Declarations[0]
+	return ast.IsFunctionDeclaration(d) && d.Type() != nil && d.Type().Kind == ast.KindNeverKeyword
+}
+
+func (c *irModuleChecker) inferBoundMethod(f *ast.SourceFile, sigNode, e *ast.Node, depth int) (uint32, bool) {
+	ce := e.AsCallExpression()
+	if f == nil || !ast.IsFunctionDeclaration(sigNode) || hasModifier(sigNode, ast.KindAsyncKeyword) || sigNode.AsFunctionDeclaration().AsteriskToken != nil {
+		return 0, false
+	}
+	if ce.TypeArguments != nil || len(ce.Arguments.Nodes) != 1 || !ast.IsIdentifier(ce.Arguments.Nodes[0]) || !ast.IsIdentifier(ce.Expression.Expression()) {
+		return 0, false
+	}
+	// 暗黙のundefinedを戻り値から落とさないよう、末尾の脱出を確認する。
+	if !irEndsInReturn(sigNode.Body()) && !c.exitsBeforeBind(f, sigNode.Body()) {
+		return 0, false
+	}
+	recv := ce.Arguments.Nodes[0].Text()
+	local := ce.Expression.Expression().Text()
+	if e.Parent == nil || e.Parent.Parent == nil {
+		return 0, false
+	}
+	block := e.Parent.Parent
+	if !ast.IsReturnStatement(e.Parent) || !ast.IsBlock(block) || len(block.Statements()) != 3 || block.Statements()[2] != e.Parent {
+		return 0, false
+	}
+	// 同じブロックで取得し、存在を確認したメソッドを元の引数に束縛する。
+	first, guard := block.Statements()[0], block.Statements()[1]
+	if !ast.IsVariableStatement(first) || !ast.IsIfStatement(guard) {
+		return 0, false
+	}
+	list := first.AsVariableStatement().DeclarationList
+	decls := list.AsVariableDeclarationList().Declarations.Nodes
+	if list.Flags&ast.NodeFlagsConst == 0 || len(decls) != 1 || !ast.IsIdentifier(decls[0].Name()) || decls[0].Name().Text() != local || decls[0].Type() != nil {
+		return 0, false
+	}
+	init := decls[0].Initializer()
+	if init == nil || !ast.IsPropertyAccessExpression(init) || !ast.IsIdentifier(init.Expression()) || init.Expression().Text() != recv || !ast.IsIdentifier(init.Name()) {
+		return 0, false
+	}
+	cond := guard.AsIfStatement().Expression
+	if cond.Kind != ast.KindPrefixUnaryExpression || cond.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken || !ast.IsIdentifier(cond.AsPrefixUnaryExpression().Operand) || cond.AsPrefixUnaryExpression().Operand.Text() != local {
+		return 0, false
+	}
+	if guard.AsIfStatement().ElseStatement != nil || !c.exitsBeforeBind(f, guard.AsIfStatement().ThenStatement) {
+		return 0, false
+	}
+	for ancestor := block; ancestor != nil && ancestor != sigNode; ancestor = ancestor.Parent {
+		if ancestor.Locals()[recv] != nil {
+			return 0, false
+		}
+	}
+	for _, param := range sigNode.Parameters() {
+		if ast.IsIdentifier(param.Name()) && param.Name().Text() == recv && param.Type() != nil {
+			obj, ok := c.lowerTypeNode(f, param.Type(), depth+1)
+			if !ok {
+				return 0, false
+			}
+			method, ok := c.lookupProp(obj, init.Name().Text())
+			if !ok {
+				return 0, false
+			}
+			method = c.stripNullish(method, irMaskNullish)
+			if c.arena.kinds[method] == tkFunction && c.arena.flags[method]&flagMethod != 0 {
+				return method, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.Node, depth int) (uint32, bool) {
 	if sigNode == nil || sigNode.Body() == nil || !ast.IsBlock(sigNode.Body()) {
 		return 0, false
@@ -5373,6 +5467,9 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 			ce := e.AsCallExpression()
 			if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
 				mName := ce.Expression.Name().Text()
+				if mName == "bind" {
+					return c.inferBoundMethod(f, sigNode, e, depth)
+				}
 				if mName == "now" && ast.IsIdentifier(ce.Expression.Expression()) && len(ce.Arguments.Nodes) == 0 &&
 					ce.TypeArguments == nil && c.names.globals != nil && ast.IsFunctionDeclaration(sigNode) &&
 					!hasModifier(sigNode, ast.KindAsyncKeyword) && sigNode.AsFunctionDeclaration().AsteriskToken == nil {

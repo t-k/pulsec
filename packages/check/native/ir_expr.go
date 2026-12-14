@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/bundled"
 	"github.com/microsoft/typescript-go/internal/core"
 )
 
@@ -3559,6 +3560,42 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 	return 0, false
 }
 
+// 引数から推論できないAsyncIterableIterator<I<T>>のTを代入先の同じインターフェースから求める。
+func (c *irModuleChecker) contextualIteratorSignature(fn, hint uint32) uint32 {
+	tps := c.fnTypeParams[fn]
+	a := &c.arena
+	if len(tps) != 1 || a.kinds[fn] != tkFunction || a.dataB[tps[0]] != invalidIRID {
+		return fn
+	}
+	start, count := a.dataA[fn], a.dataB[fn]
+	result := a.elems[start+count]
+	if a.kinds[result] != tkNominal || a.dataA[result] != c.nominals["AsyncGenerator"] || a.dataB[result] == invalidIRID {
+		return fn
+	}
+	target := c.stripNullish(hint, irMaskNullish)
+	if a.kinds[target] != tkNominal || a.dataA[target] != a.dataA[result] {
+		return fn
+	}
+	src := c.interfaceInstanceAt(uint32(a.masks[result]))
+	dst := c.interfaceInstanceAt(uint32(a.masks[target]))
+	if src.decl == nil || src.decl != dst.decl || len(src.args) != 1 || len(dst.args) != 1 || src.args[0] != tps[0] {
+		return fn
+	}
+	subst := map[uint32]uint32{tps[0]: dst.args[0]}
+	for _, param := range a.elems[start : start+count] {
+		if c.substType(param, subst, 0) != param {
+			return fn
+		}
+	}
+	// nextと非同期イテレータの自己参照にも同じ置換を適用する。
+	element := c.substType(uint32(a.masks[result]), subst, 0)
+	gen := a.addNode(tkNominal, a.flags[result], uint64(element), a.dataA[result], invalidIRID)
+	subst[result] = gen
+	rec := c.substType(a.dataB[result], subst, 0)
+	a.patchDataB(gen, rec)
+	return c.substType(fn, subst, 0)
+}
+
 func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bool) {
 	return f.lowerCallExprWithHint(ce, invalidIRID, depth)
 }
@@ -3778,8 +3815,19 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				}
 				return f.c.internNominal("Promise", invalidIRID, f.c.unwrapAwaited(at)), true
 			}
-		} else if mName == "all" && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 {
+		} else if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 && (mName == "all" || (mName == "allSettled" && ce.Arguments.Nodes[0].Kind == ast.KindArrayLiteralExpression)) {
 			arg0 := ce.Arguments.Nodes[0]
+			if mName == "allSettled" {
+				g := f.c.names.globals
+				if f.c.program == nil || !slices.ContainsFunc(f.c.program.GetSourceFiles(), func(sf *ast.SourceFile) bool {
+					return sf.FileName() == bundled.LibPath()+"/lib.es2020.promise.d.ts"
+				}) {
+					return 0, false
+				}
+				if g == nil || !g.promiseConstructor || !g.unmodified("Promise") || !g.unmodified("PromiseConstructor") || f.vars["Promise"] != nil || f.c.file.Locals["Promise"] != nil || ce.TypeArguments != nil {
+					return 0, false
+				}
+			}
 			if arg0.Kind == ast.KindArrayLiteralExpression {
 				elems := arg0.AsArrayLiteralExpression().Elements.Nodes
 				allSimple := true
@@ -3793,7 +3841,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					if !ok {
 						return 0, false
 					}
-					tup = append(tup, f.c.unwrapAwaited(et))
+					value := f.c.unwrapAwaited(et)
+					if mName == "allSettled" {
+						fulfilled := f.c.addRecord([]string{"status", "value"}, []uint32{f.c.addStringLiteral("fulfilled"), value}, []uint8{0, 0})
+						rejected := f.c.addRecord([]string{"status", "reason"}, []uint32{f.c.addStringLiteral("rejected"), f.c.tAny}, []uint8{0, 0})
+						value = f.c.addUnion(fulfilled, rejected)
+					}
+					tup = append(tup, value)
 				}
 				if allSimple {
 					st := uint32(len(f.c.arena.elems))
@@ -5208,6 +5262,9 @@ fallbackCall:
 		if callSig, okC := f.c.lookupProp(calleeT, "__call"); okC {
 			calleeT = callSig
 		}
+	}
+	if !isOptChain && ce.TypeArguments == nil && retHint != invalidIRID {
+		calleeT = f.c.contextualIteratorSignature(calleeT, retHint)
 	}
 	args := ce.Arguments.Nodes
 	argTIDs := make([]uint32, 0, len(args))
