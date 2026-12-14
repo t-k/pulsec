@@ -932,7 +932,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			if !prog.run(&c.arena, nextSlot, 32) {
 				if irTraceEnabled {
 					mName := "<ctor>"
-					if m.Name() != nil {
+					if m.Name() != nil && (ast.IsIdentifier(m.Name()) || m.Name().Kind == ast.KindPrivateIdentifier || m.Name().Kind == ast.KindStringLiteral) {
 						mName = m.Name().Text()
 					}
 					for oi, k := range prog.opKinds {

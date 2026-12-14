@@ -1436,6 +1436,9 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 					return false, false
 				}
 				catchT := f.c.tUnknown
+				if f.c.program.Options().UseUnknownInCatchVariables.IsFalse() {
+					catchT = f.c.tAny
+				}
 				if vd.Type != nil {
 					var ok bool
 					catchT, ok = f.c.lowerTypeNode(f.c.file, vd.Type, 0)
@@ -3824,7 +3827,61 @@ func (f *irFuncCtx) lowerPredicateType(ce *ast.CallExpression, declFile *ast.Sou
 	return f.c.lowerTypeNode(declFile, target, 0)
 }
 
+func (f *irFuncCtx) methodThisPredTarget(recvTID uint32, methodName string) (uint32, bool) {
+	if len(f.c.thisPredTargets) == 0 {
+		return 0, false
+	}
+	mT, ok := f.c.lookupProp(recvTID, methodName)
+	if !ok || int(mT) >= len(f.c.arena.kinds) {
+		return 0, false
+	}
+	if f.c.arena.kinds[mT] == tkFunction {
+		pt, okP := f.c.thisPredTargets[mT]
+		return pt, okP
+	}
+	if f.c.arena.kinds[mT] == tkUnion {
+		st, cnt := f.c.arena.dataA[mT], f.c.arena.dataB[mT]
+		if cnt == 0 {
+			return 0, false
+		}
+		parts := make([]uint32, 0, cnt)
+		for i := uint32(0); i < cnt; i++ {
+			pt, okP := f.c.thisPredTargets[f.c.arena.elems[st+i]]
+			if !okP {
+				return 0, false
+			}
+			parts = append(parts, pt)
+		}
+		return f.c.addUnion(parts...), true
+	}
+	return 0, false
+}
+
 func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
+	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) {
+		pa := ce.Expression.AsPropertyAccessExpression()
+		if v := f.vars[pa.Expression.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+			if predTID, ok := f.methodThisPredTarget(v.flowTID, pa.Name().Text()); ok {
+				st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+				var kept []uint32
+				for i := uint32(0); i < cnt; i++ {
+					m := f.c.arena.elems[st+i]
+					if !f.c.arena.isSubtype(m, predTID, 32) {
+						kept = append(kept, m)
+					}
+				}
+				if len(kept) < int(cnt) {
+					narrowed := f.c.tNever
+					if len(kept) > 0 {
+						narrowed = f.c.addUnion(kept...)
+					}
+					v.flowTID = narrowed
+					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				}
+				return
+			}
+		}
+	}
 	if len(ce.Arguments.Nodes) == 0 || !ast.IsIdentifier(ce.Expression) || !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
 		return
 	}
@@ -3874,6 +3931,32 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 }
 
 func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly bool) {
+	if !assertsOnly && ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) {
+		pa := ce.Expression.AsPropertyAccessExpression()
+		if v := f.vars[pa.Expression.Text()]; v != nil {
+			if predTID, ok := f.methodThisPredTarget(v.flowTID, pa.Name().Text()); ok {
+				narrowed := predTID
+				if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+					st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+					var kept []uint32
+					for i := uint32(0); i < cnt; i++ {
+						m := f.c.arena.elems[st+i]
+						if f.c.arena.isSubtype(m, predTID, 32) {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) > 0 {
+						narrowed = f.c.addUnion(kept...)
+					}
+				}
+				if narrowed != v.flowTID {
+					v.flowTID = narrowed
+					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+				}
+				return
+			}
+		}
+	}
 	if len(ce.Arguments.Nodes) == 0 {
 		return
 	}

@@ -4759,6 +4759,12 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		if tpn := retNode.AsTypePredicateNode(); tpn.Type != nil {
 			if pt, okP := c.lowerTypeNode(f, tpn.Type, depth+1); okP {
 				c.predTargets[fnTID] = pt
+				if tpn.ParameterName != nil && tpn.ParameterName.Kind == ast.KindThisType {
+					if c.thisPredTargets == nil {
+						c.thisPredTargets = map[uint32]uint32{}
+					}
+					c.thisPredTargets[fnTID] = pt
+				}
 			}
 		}
 	}

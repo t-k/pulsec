@@ -122,6 +122,7 @@ type irModuleChecker struct {
 	typeCache          map[*ast.Node]uint32
 	methodSigCache     map[*ast.Node]uint32
 	methodSigPureCache map[*ast.Node]int8
+	thisPredTargets    map[uint32]uint32
 	cycleBreakGen      int
 	genericCache     map[genericCacheKey]uint32
 	unaryInstances   map[*ast.Node]map[uint32]uint32
