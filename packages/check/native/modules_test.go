@@ -321,7 +321,7 @@ func TestClosedSignatures(t *testing.T) {
 				files["input.ts"] = "export class Input<T=string>{value?:T}"
 			}
 			stats, ds := moduleFixture(t, "check", "no", files)
-			if (stats.Shared == 0) != tc.accept || tc.accept && len(ds) != 0 {
+			if (stats.Semantic == 0) != tc.accept || tc.accept && len(ds) != 0 {
 				t.Fatal(stats, ds)
 			}
 		})

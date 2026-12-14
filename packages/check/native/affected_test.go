@@ -141,7 +141,7 @@ func TestAffectedLiteralSets(t *testing.T) {
 		{"// @ts-expect-error\nexport type A='hi';", false},
 	} {
 		stats, _ := moduleFixture(t, "check", "yes", map[string]string{"set.ts": tc.src, "other.ts": "export function f(){return Math.random()}"})
-		if (stats.Shared == 0) != tc.ok {
+		if (stats.Semantic == 0) != tc.ok {
 			t.Errorf("%s %+v", tc.src, stats)
 		}
 	}
