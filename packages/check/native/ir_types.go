@@ -1267,6 +1267,71 @@ func (c *irModuleChecker) cachedReference(f *ast.SourceFile, n *ast.Node, name s
 	return c.cachedInstantiation(f, ref.decl, n.TypeArguments(), args[:len(ref.decl.TypeParameters())], &key, &usable)
 }
 
+// マップ型のキー検証も含め、解決できない添字の反復は共有チェッカーに委ねる。
+func (c *irModuleChecker) noteIndexFailure(f *ast.SourceFile, n *ast.Node) {
+	if c.indexFailures == nil {
+		c.indexFailures = make(map[*ast.Node]int)
+	}
+	c.indexFailures[n]++
+	limit := 128
+	ia := n.AsIndexedAccessTypeNode()
+	// キーごとに型を展開する場合は、同じ構文での再失敗を打ち切る。
+	if ia.ObjectType.Kind == ast.KindMappedType || ia.IndexType.Kind == ast.KindTemplateLiteralType {
+		limit = 2
+	}
+	if c.indexFailures[n] >= limit {
+		c.indexLimitReached = true
+		irTrace(c.file, "repeated indexed access failure: %q", strings.TrimSpace(f.Text()[n.Pos():n.End()]))
+	}
+}
+
+// 同じファイル内で補間変数の束縛も一致するときだけ、真の枝のキー制約を再利用する。
+func (c *irModuleChecker) templateKey(f *ast.SourceFile, n *ast.Node, env map[string]uint32) string {
+	if f == nil || n.Kind != ast.KindTemplateLiteralType {
+		return ""
+	}
+	key := f.FileName() + "\x00" + strings.TrimSpace(f.Text()[n.Pos():n.End()])
+	for _, span := range n.AsTemplateLiteralTypeNode().TemplateSpans.Nodes {
+		t := span.AsTemplateLiteralTypeSpan().Type
+		if t == nil || t.Kind != ast.KindTypeReference || !ast.IsIdentifier(t.AsTypeReferenceNode().TypeName) || len(t.TypeArguments()) != 0 {
+			return ""
+		}
+		id, ok := env[t.AsTypeReferenceNode().TypeName.Text()]
+		if !ok {
+			return ""
+		}
+		key += ":" + strconv.Itoa(int(id))
+	}
+	return key
+}
+
+// 合併型の各キーを検証し、型引数はその制約の範囲で評価する。
+func (c *irModuleChecker) constrainedIndex(obj, key uint32, depth int) (uint32, bool) {
+	if depth > 8 || int(key) >= len(c.arena.kinds) || key == c.tAny {
+		return 0, false
+	}
+	switch c.arena.kinds[key] {
+	case tkUnion:
+		start, count := c.arena.dataA[key], c.arena.dataB[key]
+		values := make([]uint32, 0, count)
+		for _, member := range c.arena.elems[start : start+count] {
+			el, ok := c.constrainedIndex(obj, member, depth+1)
+			if !ok {
+				return 0, false
+			}
+			values = append(values, el)
+		}
+		return c.addUnion(values...), true
+	case tkTypeParam:
+		return c.constrainedIndex(obj, c.arena.dataB[key], depth+1)
+	}
+	el, flags, ok := c.checkIndexDist(obj, key, 0)
+	if ok && flags&flagOptional != 0 {
+		el = c.addUnion(el, c.tUndefined)
+	}
+	return el, ok
+}
+
 func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth int) (uint32, bool) {
 	if n == nil {
 		return 0, false
@@ -1639,7 +1704,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 								newCon = c.addIntersection(oldCon, extT)
 							}
 						}
-						newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
+						newEnv[tpName] = c.internTypeParam(c.arena.dataA[oldTP], newCon)
 					} else {
 						// Narrow concrete `oldTP` by filtering union members incompatible with `extT`
 						// (without discarding `oldTP`'s other properties).
@@ -1742,13 +1807,15 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			var hadPrevCondNarrow bool
 			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
 				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
-				if condNarrowKey != "" {
-					if c.condCheckNarrows == nil {
-						c.condCheckNarrows = make(map[string]uint32)
-					}
-					prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
-					c.condCheckNarrows[condNarrowKey] = extT
+			} else if ct.CheckType.Kind == ast.KindTemplateLiteralType {
+				condNarrowKey = c.templateKey(f, ct.CheckType, prevEnv)
+			}
+			if condNarrowKey != "" {
+				if c.condCheckNarrows == nil {
+					c.condCheckNarrows = make(map[string]uint32)
 				}
+				prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
+				c.condCheckNarrows[condNarrowKey] = extT
 			}
 			if c.arena.kinds[checkT] == tkTypeParam && ct.ExtendsType.Kind == ast.KindTupleType {
 				con := c.arena.dataB[checkT]
@@ -2402,7 +2469,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			return 0, false
 		}
 		// Generic / symbolic mapped type: validate value type under K <: keyDomain.
-		newEnv[kName] = c.arena.addNode(tkTypeParam, 0, 0, c.internKey("mp:"+kName), keyDomain)
+		newEnv[kName] = c.internTypeParam(c.internKey("mp:"+kName), keyDomain)
 		if mt.NameType != nil {
 			if _, ok := c.lowerTypeNode(f, mt.NameType, depth+1); !ok {
 				return 0, false
@@ -2504,7 +2571,17 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		objT, ok1 := c.lowerTypeNode(f, ia.ObjectType, depth+1)
 		idxT, ok2 := c.lowerTypeNode(f, ia.IndexType, depth+1)
 		if !ok1 || !ok2 {
+			if !ok1 && ia.ObjectType.Kind == ast.KindMappedType && !c.indexLimitReached {
+				c.noteIndexFailure(f, n)
+			}
 			return 0, false
+		}
+		if len(c.condCheckNarrows) != 0 && ia.IndexType.Kind == ast.KindTemplateLiteralType {
+			if bound, ok := c.condCheckNarrows[c.templateKey(f, ia.IndexType, c.typeParamEnv)]; ok {
+				if el, valid := c.constrainedIndex(objT, bound, 0); valid {
+					return el, true
+				}
+			}
 		}
 		if idxT == c.tNever || objT == c.tNever {
 			return c.tNever, true
@@ -2791,15 +2868,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				return c.addRecordKeys(nil, nil, nil), true
 			}
 		}
-		// 同じ添字アクセスの解決に繰り返し失敗したら、モジュール全体を共有チェッカーに渡す。
-		if c.indexFailures == nil {
-			c.indexFailures = make(map[*ast.Node]int)
-		}
-		c.indexFailures[n]++
-		if c.indexFailures[n] >= 128 {
-			c.indexLimitReached = true
-			irTrace(c.file, "repeated indexed access failure: %q", strings.TrimSpace(f.Text()[n.Pos():n.End()]))
-		}
+		c.noteIndexFailure(f, n)
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])
 		return 0, false
 	case ast.KindTupleType:
@@ -5363,6 +5432,13 @@ func (c *irModuleChecker) containsTypeParamDepth(tid uint32, depth int) bool {
 }
 
 func (c *irModuleChecker) hasKeyOf(tid, objT uint32) bool {
+	return c.hasKeyOfDepth(tid, objT, 0)
+}
+
+func (c *irModuleChecker) hasKeyOfDepth(tid, objT uint32, depth int) bool {
+	if depth > 32 {
+		return false
+	}
 	if tid == invalidIRID || int(tid) >= len(c.arena.kinds) {
 		return false
 	}
@@ -5375,16 +5451,26 @@ func (c *irModuleChecker) hasKeyOf(tid, objT uint32) bool {
 			return true
 		}
 	}
+	// 合併型は全要素が同じ対象のキーである場合に限って使える。
+	if k == tkUnion {
+		start, count := c.arena.dataA[tid], c.arena.dataB[tid]
+		for _, member := range c.arena.elems[start : start+count] {
+			if !c.hasKeyOfDepth(member, objT, depth+1) {
+				return false
+			}
+		}
+		return count > 0
+	}
 	if k == tkIntersection {
 		st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
 		for i := uint32(0); i < cnt; i++ {
-			if c.hasKeyOf(c.arena.elems[st+i], objT) {
+			if c.hasKeyOfDepth(c.arena.elems[st+i], objT, depth+1) {
 				return true
 			}
 		}
 	}
 	if k == tkTypeParam && c.arena.dataB[tid] != invalidIRID {
-		return c.hasKeyOf(c.arena.dataB[tid], objT)
+		return c.hasKeyOfDepth(c.arena.dataB[tid], objT, depth+1)
 	}
 	return false
 }
