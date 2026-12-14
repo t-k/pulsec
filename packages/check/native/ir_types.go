@@ -110,6 +110,42 @@ func (c *irModuleChecker) addUnion(members ...uint32) uint32 {
 	if len(flat) == 1 {
 		return flat[0]
 	}
+	if len(flat) == 2 {
+		a, b := flat[0], flat[1]
+		if a > b {
+			a, b = b, a
+		}
+		k := (uint64(a) << 32) | uint64(b)
+		if id, ok := c.union2Cache[k]; ok {
+			return id
+		}
+		start := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, flat...)
+		id := c.arena.addNode(tkUnion, 0, 0, start, 2)
+		c.union2Cache[k] = id
+		return id
+	}
+	if len(flat) == 3 {
+		a, b, d := flat[0], flat[1], flat[2]
+		if a > b {
+			a, b = b, a
+		}
+		if b > d {
+			b, d = d, b
+		}
+		if a > b {
+			a, b = b, a
+		}
+		k := [3]uint32{a, b, d}
+		if id, ok := c.union3Cache[k]; ok {
+			return id
+		}
+		start := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, flat...)
+		id := c.arena.addNode(tkUnion, 0, 0, start, 3)
+		c.union3Cache[k] = id
+		return id
+	}
 	start := uint32(len(c.arena.elems))
 	c.arena.elems = append(c.arena.elems, flat...)
 	return c.arena.addNode(tkUnion, 0, 0, start, uint32(len(flat)))
@@ -142,6 +178,18 @@ func (c *irModuleChecker) addIntersection(members ...uint32) uint32 {
 	}
 	if len(filtered) == 1 {
 		return filtered[0]
+	}
+	if len(filtered) == 2 {
+		a, b := filtered[0], filtered[1]
+		k := (uint64(a) << 32) | uint64(b)
+		if id, ok := c.inter2Cache[k]; ok {
+			return id
+		}
+		start := uint32(len(c.arena.elems))
+		c.arena.elems = append(c.arena.elems, filtered...)
+		id := c.arena.addNode(tkIntersection, 0, 0, start, 2)
+		c.inter2Cache[k] = id
+		return id
 	}
 	start := uint32(len(c.arena.elems))
 	c.arena.elems = append(c.arena.elems, filtered...)
@@ -1041,7 +1089,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if _, okT := c.lowerTypeNode(f, ct.TrueType, depth+1); !okT {
 				return 0, false
 			}
-			return c.lowerTypeNode(f, ct.FalseType, depth+1)
+			falseDepth := depth + 1
+		if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+			falseDepth = depth
+		}
+		return c.lowerTypeNode(f, ct.FalseType, falseDepth)
 		}
 
 		checkT, ok1 := c.lowerTypeNode(f, ct.CheckType, depth+1)
@@ -1117,7 +1169,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						return c.lowerTypeNode(f, ct.TrueType, depth+1)
 					}
 					if !c.containsTypeParam(checkT) {
-						return c.lowerTypeNode(f, ct.FalseType, depth+1)
+						falseDepth := depth + 1
+		if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+			falseDepth = depth
+		}
+		return c.lowerTypeNode(f, ct.FalseType, falseDepth)
 					}
 				}
 			}
@@ -1143,6 +1199,17 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						break
 					}
 				}
+			}
+		}
+		// When CheckType is concrete `undefined`/`null` and ExtendsType is a concrete/object type not accepting nullish
+		// (even if ExtendsType has nested generic method type params), the true branch is unreachable.
+		if (checkT == c.tUndefined || checkT == c.tNull) && !c.arena.isSubtype(checkT, extT, 32) {
+			if int(extT) < len(c.arena.kinds) && c.arena.kinds[extT] != tkTypeParam {
+				falseDepth := depth + 1
+				if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+					falseDepth = depth
+				}
+				return c.lowerTypeNode(f, ct.FalseType, falseDepth)
 			}
 		}
 		// When CheckType is a mapped-type key variable `mp:*` whose concrete key domain is already a subtype of concrete ExtendsType
@@ -1306,7 +1373,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					}
 				}
 			}
-			t2, okF := c.lowerTypeNode(f, ct.FalseType, depth+1)
+			falseDepth := depth + 1
+			if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+				falseDepth = depth
+			}
+			t2, okF := c.lowerTypeNode(f, ct.FalseType, falseDepth)
 			if !okT || !okF {
 				return 0, false
 			}
@@ -1466,7 +1537,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if distName != "" && len(falseMembers) > 0 {
 					newEnv[distName] = c.addUnion(falseMembers...)
 				}
-				t2, okF := c.lowerTypeNode(f, ct.FalseType, depth+1)
+				falseDepth := depth + 1
+			if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+				falseDepth = depth
+			}
+			t2, okF := c.lowerTypeNode(f, ct.FalseType, falseDepth)
 				if !okT || !okF {
 					return 0, false
 				}
@@ -1481,7 +1556,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				newEnv[k] = v
 			}
 		}
-		return c.lowerTypeNode(f, ct.FalseType, depth+1)
+		falseDepth := depth + 1
+		if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+			falseDepth = depth
+		}
+		return c.lowerTypeNode(f, ct.FalseType, falseDepth)
 	case ast.KindArrayType:
 		c.guardedDepth++
 		defer func() { c.guardedDepth-- }()

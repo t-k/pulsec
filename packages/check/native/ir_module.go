@@ -83,6 +83,9 @@ type irModuleChecker struct {
 	litNumCache    map[uint32]uint32
 	litBoolCache   [2]uint32
 	tpCache        map[tpCacheKey]uint32
+	union2Cache    map[uint64]uint32
+	union3Cache    map[[3]uint32]uint32
+	inter2Cache    map[uint64]uint32
 	typeCache        map[*ast.Node]uint32
 	genericCache     map[genericCacheKey]uint32
 	fnTypeParams     map[uint32][]uint32
@@ -162,6 +165,9 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		litStrCache:  map[uint32]uint32{},
 		litNumCache:  map[uint32]uint32{},
 		tpCache:      map[tpCacheKey]uint32{},
+		union2Cache:  map[uint64]uint32{},
+		union3Cache:  map[[3]uint32]uint32{},
+		inter2Cache:  map[uint64]uint32{},
 		typeCache:    map[*ast.Node]uint32{},
 		genericCache: map[genericCacheKey]uint32{},
 		predTargets:  map[uint32]uint32{},
@@ -342,9 +348,13 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 		for i := uint32(0); i < acnt; i++ {
 			ae := c.arena.elems[ast0+i]
 			if !c.arena.isSubtype(ae, bel, 32) {
-				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d f=%d a=%d b=%d) not <: arrEl %d(k=%d f=%d m=%d a=%d b=%d)",
+				argSym := ""
+				if mID := uint32(c.arena.masks[bel]); int(mID) < len(c.arena.kinds) && c.arena.kinds[mID] == tkTypeParam {
+					argSym = c.keyNames[c.arena.dataA[mID]]
+				}
+				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d f=%d a=%d b=%d) not <: arrEl %d(k=%d f=%d m=%d(%s) a=%d b=%d)",
 					d, i, ae, c.arena.kinds[ae], c.arena.flags[ae], c.arena.dataA[ae], c.arena.dataB[ae],
-					bel, c.arena.kinds[bel], c.arena.flags[bel], c.arena.masks[bel], c.arena.dataA[bel], c.arena.dataB[bel])
+					bel, c.arena.kinds[bel], c.arena.flags[bel], c.arena.masks[bel], argSym, c.arena.dataA[bel], c.arena.dataB[bel])
 				return
 			}
 		}
