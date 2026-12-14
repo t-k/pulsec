@@ -26,12 +26,17 @@ test('CLI, edits, BOM and typed config', (t) => {
 })
 test('watch rescans directory membership', { timeout: 10000 }, async (t) => {
   const { spawn } = await import('node:child_process')
+  const { once } = await import('node:events')
   const { createInterface } = await import('node:readline')
   const cwd = mkdtempSync(join(tmpdir(), 'pulsec-watch-'))
   const child = spawn(process.execPath, [cli, '--syntax', '--watch', '--json', '.'], { cwd })
-  t.after(() => {
-    child.kill()
-    rmSync(cwd, { recursive: true, force: true })
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit').catch(() => {})
+      child.kill()
+      await exited
+    }
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   assert.equal((await lines.next()).value, '[]')

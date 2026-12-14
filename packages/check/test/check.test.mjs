@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { checkFiles, createProject, checkText } from '../src/index.mjs'
 import ts from 'typescript'
@@ -46,8 +46,8 @@ for (const row of cases)
     const parsed = ts.parseJsonConfigFileContent(config, ts.sys, dir, { noEmit: true }, options.tsconfig)
     const oracle = ts.getPreEmitDiagnostics(ts.createProgram(parsed.fileNames, parsed.options))
     assert.deepEqual(
-      actual.map((d) => [d.fileName, d.start, d.code]),
-      oracle.map((d) => [d.file?.fileName, d.start, d.code]),
+      actual.map((d) => [d.fileName ? resolve(d.fileName) : d.fileName, d.start, d.code]),
+      oracle.map((d) => [d.file?.fileName ? resolve(d.file.fileName) : d.file?.fileName, d.start, d.code]),
     )
     if (change === 'none') {
       assert.equal(project.stats.hits, 1)
