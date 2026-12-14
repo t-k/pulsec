@@ -76,6 +76,101 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			if c.imported[bName] != nil {
 				c.importUsed[bName] = true
 			}
+		} else if bName == "Map" {
+			kt, vt := c.tAny, c.tAny
+			if len(ext.TypeArguments()) == 2 {
+				if k, ok1 := c.lowerTypeNode(c.file, ext.TypeArguments()[0], 0); ok1 {
+					if v, ok2 := c.lowerTypeNode(c.file, ext.TypeArguments()[1], 0); ok2 {
+						kt, vt = k, v
+					}
+				}
+			}
+			entryTupleSt := uint32(len(c.arena.elems))
+			c.arena.elems = append(c.arena.elems, kt, vt)
+			entryTuple := c.arena.addNode(tkTuple, 0, 0, entryTupleSt, 2)
+			mkIter := func(tArg uint32) uint32 {
+				resT := c.addUnion(
+					c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
+					c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), c.tAny}, []uint8{0, 0}),
+				)
+				itNom := c.internNominal("IterableIterator", invalidIRID, tArg)
+				c.arena.addFlags(itNom, flagAlias)
+				itRec := c.addRecord(
+					[]string{"next", "return", "throw", "sym:Symbol.iterator"},
+					[]uint32{
+						c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+						c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+						c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+						c.addFuncType(nil, 0, itNom, false),
+					},
+					[]uint8{0, flagOptional, flagOptional, 0},
+				)
+				c.arena.patchDataB(itNom, itRec)
+				return itNom
+			}
+			baseNom = c.internNominal("Map", c.addRecord(
+				[]string{"size", "get", "set", "has", "delete", "clear", "entries", "keys", "values", "forEach"},
+				[]uint32{
+					c.tNumber,
+					c.addFuncType([]uint32{kt}, 1, c.addUnion(vt, c.tUndefined), false),
+					c.addFuncType([]uint32{kt, vt}, 2, c.tObject, false),
+					c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
+					c.addFuncType([]uint32{kt}, 1, c.tBoolean, false),
+					c.addFuncType(nil, 0, c.tVoid, false),
+					c.addFuncType(nil, 0, mkIter(entryTuple), false),
+					c.addFuncType(nil, 0, mkIter(kt), false),
+					c.addFuncType(nil, 0, mkIter(vt), false),
+					c.addFuncType([]uint32{c.addFuncType([]uint32{vt, kt, c.tAny}, 0, c.tVoid, false), c.tAny}, 1, c.tVoid, false),
+				},
+				[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			), entryTuple)
+			baseCtor = c.addFuncType([]uint32{c.tAny}, 0, baseNom, false)
+		} else if bName == "Set" {
+			et := c.tAny
+			if len(ext.TypeArguments()) == 1 {
+				if e, ok1 := c.lowerTypeNode(c.file, ext.TypeArguments()[0], 0); ok1 {
+					et = e
+				}
+			}
+			entryTupleSt := uint32(len(c.arena.elems))
+			c.arena.elems = append(c.arena.elems, et, et)
+			entryTuple := c.arena.addNode(tkTuple, 0, 0, entryTupleSt, 2)
+			mkIter := func(tArg uint32) uint32 {
+				resT := c.addUnion(
+					c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(false), tArg}, []uint8{flagOptional, 0}),
+					c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), c.tAny}, []uint8{0, 0}),
+				)
+				itNom := c.internNominal("IterableIterator", invalidIRID, tArg)
+				c.arena.addFlags(itNom, flagAlias)
+				itRec := c.addRecord(
+					[]string{"next", "return", "throw", "sym:Symbol.iterator"},
+					[]uint32{
+						c.addFuncType([]uint32{c.tAny}, 0, resT, true),
+						c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+						c.addFuncType([]uint32{c.tAny}, 0, resT, false),
+						c.addFuncType(nil, 0, itNom, false),
+					},
+					[]uint8{0, flagOptional, flagOptional, 0},
+				)
+				c.arena.patchDataB(itNom, itRec)
+				return itNom
+			}
+			baseNom = c.internNominal("Set", c.addRecord(
+				[]string{"size", "add", "has", "delete", "clear", "entries", "keys", "values", "forEach"},
+				[]uint32{
+					c.tNumber,
+					c.addFuncType([]uint32{et}, 1, c.tObject, false),
+					c.addFuncType([]uint32{et}, 1, c.tBoolean, false),
+					c.addFuncType([]uint32{et}, 1, c.tBoolean, false),
+					c.addFuncType(nil, 0, c.tVoid, false),
+					c.addFuncType(nil, 0, mkIter(entryTuple), false),
+					c.addFuncType(nil, 0, mkIter(et), false),
+					c.addFuncType(nil, 0, mkIter(et), false),
+					c.addFuncType([]uint32{c.addFuncType([]uint32{et, et, c.tAny}, 0, c.tVoid, false), c.tAny}, 1, c.tVoid, false),
+				},
+				[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0},
+			), et)
+			baseCtor = c.addFuncType([]uint32{c.tAny}, 0, baseNom, false)
 		} else if bi := c.classInfos[bName]; bi != nil {
 			baseNom = bi.nomTID
 			if len(ext.TypeArguments()) > 0 {
@@ -510,7 +605,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					}
 				}
 			}
-			returnsSelf := c.arena.kinds[ft] == tkFunction && c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == nomTID
+			returnsSelf := c.arena.kinds[ft] == tkFunction && (c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == nomTID || c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == classThis)
 			if !isPriv && returnsSelf && retNode != nil && retNode.Kind == ast.KindTypeReference {
 				if selfMethods == nil {
 					selfMethods = make(map[uint32]*ast.Node)
@@ -521,6 +616,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				if returnsSelf {
 					selfOverrides = append(selfOverrides, [2]uint32{ft, baseMT})
 				} else if !c.arena.isSubtype(ft, baseMT, 32) {
+					irTrace(c.file, "class %s method %s override failed: %d(k=%d) not <: %d(k=%d)", name, c.keyNames[kid], ft, c.arena.kinds[ft], baseMT, c.arena.kinds[baseMT])
 					return false
 				}
 			}
@@ -785,6 +881,9 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		baseWithImpls := instRec
 		if hasBase && baseNom != invalidIRID {
 			baseWithImpls = c.addIntersection(baseWithImpls, baseNom)
+			if baseClassName == "Map" || baseClassName == "Set" {
+				privRec = c.addIntersection(privRec, baseNom)
+			}
 		}
 		for _, ifaceTID := range implIfaces {
 			baseWithImpls = c.addIntersection(baseWithImpls, ifaceTID)

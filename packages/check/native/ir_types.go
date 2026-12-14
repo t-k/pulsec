@@ -4214,6 +4214,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			c.addRecord([]string{"done", "value"}, []uint32{c.addBoolLiteral(true), retArg}, []uint8{0, 0}),
 		)
 		genNom := c.internNominal("Generator", invalidIRID, argTID)
+		if name == "IterableIterator" {
+			c.arena.addFlags(genNom, flagAlias)
+		}
 		genRec := c.addRecord(
 			[]string{"next", "return", "throw", "sym:Symbol.iterator"},
 			[]uint32{
@@ -5441,6 +5444,28 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				} else {
 					return 0, false
 				}
+			case ast.KindCallExpression:
+				ce := initNode.AsCallExpression()
+				if !ast.IsIdentifier(ce.Expression) {
+					return 0, false
+				}
+				calleeName := ce.Expression.Text()
+				var fnT uint32
+				var okFn bool
+				if f == c.file {
+					if mt, okM := c.moduleVals[calleeName]; okM {
+						fnT, okFn = mt, true
+					}
+				}
+				if !okFn && f.Locals != nil {
+					if sym := f.Locals[calleeName]; sym != nil && len(sym.Declarations) == 1 {
+						fnT, okFn = c.resolveDeclValueType(f, sym.Declarations[0])
+					}
+				}
+				if !okFn || int(fnT) >= len(c.arena.kinds) || c.arena.kinds[fnT] != tkFunction {
+					return 0, false
+				}
+				pt = c.arena.elems[c.arena.dataA[fnT]+c.arena.dataB[fnT]]
 			default:
 				return 0, false
 			}
@@ -5737,6 +5762,16 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 				return c.lowerBuiltinTypeRef(f, "Date", nil, depth+1)
 			}
 		case ast.KindIdentifier:
+			if e.Text() == "undefined" {
+				return c.tUndefined, true
+			}
+			for _, p := range sigNode.Parameters() {
+				if p.Name() != nil && ast.IsIdentifier(p.Name()) && p.Name().Text() == e.Text() && p.Type() != nil {
+					if pt, okP := c.lowerTypeNode(f, p.Type(), depth+1); okP {
+						return pt, true
+					}
+				}
+			}
 			if f != nil && f.Locals != nil {
 				if f == c.file && c.imported[e.Text()] != nil && !c.importTypeOnly[e.Text()] {
 					if vt, ok := c.resolveDeclValueType(c.importFile[e.Text()], c.imported[e.Text()]); ok {
@@ -7750,7 +7785,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				c.arena.addFlags(placeholder, flagAlias)
 			}
 		}
-		if !c.drainPendingConstraintSubs() {
+		if len(c.resolving) == 0 && !c.drainPendingConstraintSubs() {
 			return 0, false
 		}
 		if c.cycleBreakGen != prevCycleBreak {
@@ -8446,7 +8481,9 @@ func (c *irModuleChecker) lowerInterfaceMembers(f *ast.SourceFile, decl *ast.Nod
 					if hasPHSelf {
 						c.currentThisTID = phSelf
 					}
+					c.guardedDepth++
 					pt, ok = c.lowerTypeNode(file, m.Type(), depth+1)
+					c.guardedDepth--
 					c.currentThisTID = prevPropThis
 					if !ok {
 						irTrace(file, "interface %s prop %s failed", decl.Name().Text(), c.keyNames[kid])
@@ -8945,7 +8982,7 @@ func (c *irModuleChecker) lowerInterfaceMembers(f *ast.SourceFile, decl *ast.Nod
 					target := c.localTarget(bFile, impDecl.AsImportDeclaration().ModuleSpecifier)
 					if target != nil {
 						bDecl, bFile = uniqueExport(target, originalName(d)), target
-						if bDecl == nil && c.jsxAlias != nil {
+						if bDecl == nil {
 							bDecl, bFile = c.resolveExportDecl(target, originalName(d), 0)
 						}
 					}
@@ -8997,30 +9034,56 @@ func (c *irModuleChecker) lowerInterfaceMembers(f *ast.SourceFile, decl *ast.Nod
 			extraBases = append(extraBases, bt)
 			continue
 		}
-		if c.arena.kinds[bt] != tkRecord {
-			return 0, false
-		}
-		st, cnt := c.arena.dataA[bt], c.arena.dataB[bt]
-		for i := uint32(0); i < cnt; i++ {
-			kid := c.arena.propKeys[st+i]
-			if idx, exists := seen[kid]; exists {
-				if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 64) {
-					if (hasPHSelf && c.arena.dataB[phSelf] == invalidIRID) || len(c.fnValResolving) > 0 {
-						deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
-					} else {
-						irTrace(f, "lowerInterface %s base prop %q failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), c.keyNames[kid], pTIDs[idx], c.arena.kinds[pTIDs[idx]], c.arena.propTypes[st+i], c.arena.kinds[c.arena.propTypes[st+i]])
-						return 0, false
+		var mergeNonGenBase func(m uint32) bool
+		mergeNonGenBase = func(m uint32) bool {
+			for d := 0; d < 6 && int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkNominal && c.arena.dataB[m] != invalidIRID && int(c.arena.dataB[m]) < len(c.arena.kinds); d++ {
+				m = c.arena.dataB[m]
+			}
+			if int(m) >= len(c.arena.kinds) {
+				return false
+			}
+			if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] == invalidIRID {
+				extraBases = append(extraBases, m)
+				return true
+			}
+			if c.arena.kinds[m] == tkIntersection {
+				ist, icnt := c.arena.dataA[m], c.arena.dataB[m]
+				for ii := uint32(0); ii < icnt; ii++ {
+					if !mergeNonGenBase(c.arena.elems[ist+ii]) {
+						return false
 					}
 				}
-				if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
-					return 0, false
-				}
-			} else {
-				seen[kid] = len(pKeys)
-				pKeys = append(pKeys, kid)
-				pTIDs = append(pTIDs, c.arena.propTypes[st+i])
-				pFlags = append(pFlags, c.arena.propFlags[st+i])
+				return true
 			}
+			if c.arena.kinds[m] != tkRecord {
+				return false
+			}
+			st, cnt := c.arena.dataA[m], c.arena.dataB[m]
+			for i := uint32(0); i < cnt; i++ {
+				kid := c.arena.propKeys[st+i]
+				if idx, exists := seen[kid]; exists {
+					if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 64) {
+						if (hasPHSelf && c.arena.dataB[phSelf] == invalidIRID) || len(c.fnValResolving) > 0 {
+							deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
+						} else {
+							irTrace(f, "lowerInterface %s base prop %q failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), c.keyNames[kid], pTIDs[idx], c.arena.kinds[pTIDs[idx]], c.arena.propTypes[st+i], c.arena.kinds[c.arena.propTypes[st+i]])
+							return false
+						}
+					}
+					if c.arena.propFlags[st+i]&flagOptional == 0 && pFlags[idx]&flagOptional != 0 {
+						return false
+					}
+				} else {
+					seen[kid] = len(pKeys)
+					pKeys = append(pKeys, kid)
+					pTIDs = append(pTIDs, c.arena.propTypes[st+i])
+					pFlags = append(pFlags, c.arena.propFlags[st+i])
+				}
+			}
+			return true
+		}
+		if !mergeNonGenBase(bt) {
+			return 0, false
 		}
 	}
 	// 2) Now lower own method signatures (with inherited base properties like `_zod` already in `pKeys` for `this[...]`).

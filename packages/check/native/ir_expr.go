@@ -148,6 +148,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int, receiver *uint32) (ui
 		}
 		return f.c.tBoolean, true
 	case ast.KindNonNullExpression:
+		if ast.IsIdentifier(e.Expression()) {
+			if v := f.vars[e.Expression().Text()]; v != nil && v.uninit && v.assignedInClosure {
+				f.prog.emit(opMarkUsed, v.slot, 0, 0)
+				return f.c.stripNullish(v.declTID, irMaskNullish), true
+			}
+		}
 		inner, ok := f.lowerExpr(e.Expression(), depth+1)
 		if !ok {
 			return 0, false
@@ -557,7 +563,28 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int, receiver *uint32) (ui
 					}
 				}
 			} else if ast.IsIdentifier(ea.ArgumentExpression) {
-				el, pf, ok = f.c.arena.lookupProp(obj, f.c.internKey("sym:"+ea.ArgumentExpression.Text()), 32)
+				symKey := f.c.internKey("sym:" + ea.ArgumentExpression.Text())
+				el, pf, ok = f.c.arena.lookupProp(obj, symKey, 32)
+				if !ok && int(obj) < len(f.c.arena.kinds) && f.c.arena.kinds[obj] == tkUnion {
+					st, cnt := f.c.arena.dataA[obj], f.c.arena.dataB[obj]
+					if cnt > 0 {
+						parts := make([]uint32, 0, cnt)
+						allOK := true
+						var combinedFlags uint8
+						for ui := uint32(0); ui < cnt; ui++ {
+							uel, upf, uok := f.c.arena.lookupProp(f.c.arena.elems[st+ui], symKey, 32)
+							if !uok {
+								allOK = false
+								break
+							}
+							parts = append(parts, uel)
+							combinedFlags |= upf & flagOptional
+						}
+						if allOK {
+							el, pf, ok = f.c.addUnion(parts...), combinedFlags, true
+						}
+					}
+				}
 			}
 		}
 		if !ok && ast.SkipParentheses(ea.Expression).Kind == ast.KindObjectLiteralExpression &&
@@ -849,7 +876,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				assigned = v.declTID
 			}
 			f.prog.emit(opAssign, v.slot, assigned, 0)
-			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && f.c.arena.kinds[v.declTID] != tkAny {
+			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && !(f.c.arena.kinds[v.declTID] == tkAny && v.isEvolving) {
 				v.flowTID = v.declTID
 			} else {
 				v.flowTID = rhs
@@ -998,7 +1025,14 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				}
 			}
 			if !rhsOK {
-				rhs, rhsOK = f.lowerExprWithHint(be.Right, pt, depth+1)
+				if be.Right.Kind == ast.KindFunctionExpression && f.thisTID == 0 {
+					prevThis := f.thisTID
+					f.thisTID = recv
+					rhs, rhsOK = f.lowerExprWithHint(be.Right, pt, depth+1)
+					f.thisTID = prevThis
+				} else {
+					rhs, rhsOK = f.lowerExprWithHint(be.Right, pt, depth+1)
+				}
 			}
 			if !rhsOK {
 				return 0, false
@@ -1028,7 +1062,13 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if pt == f.c.tUnknown || pt == f.c.tAny || (be.Right.Kind == ast.KindObjectLiteralExpression && len(be.Right.Properties()) == 0 && f.c.arena.kinds[pt] == tkRecord) {
 					delete(f.propNarrows, key)
 				} else {
-					f.setPropNarrow(key, rhs)
+					narrowVal := rhs
+					if be.Right.Kind == ast.KindNewExpression {
+						if nonNullPT := f.c.stripNullish(pt, irMaskNullish); nonNullPT != pt && nonNullPT != f.c.tNever && f.c.arena.isSubtype(rhs, nonNullPT, 32) {
+							narrowVal = nonNullPT
+						}
+					}
+					f.setPropNarrow(key, narrowVal)
 				}
 			}
 			return rhs, true
@@ -3103,8 +3143,50 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		if name == "Map" {
 			return f.c.makeMapType(f.c.tAny, f.c.tAny), true
 		}
-		if name == "WeakMap" || name == "WeakSet" {
-			return f.c.internNominal(name, f.c.tObject, f.c.tAny), true
+		if name == "WeakMap" {
+			kT, vT := f.c.tAny, f.c.tAny
+			if len(typeArgs) == 2 {
+				if kt, ok1 := f.c.lowerTypeNode(f.c.file, typeArgs[0], depth+1); ok1 {
+					if vt, ok2 := f.c.lowerTypeNode(f.c.file, typeArgs[1], depth+1); ok2 {
+						kT, vT = kt, vt
+					}
+				}
+			}
+			wmNom := f.c.internNominal("WeakMap", invalidIRID, kT)
+			wmRec := f.c.addRecord(
+				[]string{"get", "set", "has", "delete", "sym:Symbol.toStringTag"},
+				[]uint32{
+					f.c.addFuncType([]uint32{kT}, 1, f.c.addUnion(vT, f.c.tUndefined), false),
+					f.c.addFuncType([]uint32{kT, vT}, 2, wmNom, false),
+					f.c.addFuncType([]uint32{kT}, 1, f.c.tBoolean, false),
+					f.c.addFuncType([]uint32{kT}, 1, f.c.tBoolean, false),
+					f.c.tString,
+				},
+				[]uint8{0, 0, 0, 0, flagReadonly},
+			)
+			f.c.arena.patchDataB(wmNom, wmRec)
+			return wmNom, true
+		}
+		if name == "WeakSet" {
+			elT := f.c.tAny
+			if len(typeArgs) == 1 {
+				if et, ok1 := f.c.lowerTypeNode(f.c.file, typeArgs[0], depth+1); ok1 {
+					elT = et
+				}
+			}
+			wsNom := f.c.internNominal("WeakSet", invalidIRID, elT)
+			wsRec := f.c.addRecord(
+				[]string{"add", "has", "delete", "sym:Symbol.toStringTag"},
+				[]uint32{
+					f.c.addFuncType([]uint32{elT}, 1, wsNom, false),
+					f.c.addFuncType([]uint32{elT}, 1, f.c.tBoolean, false),
+					f.c.addFuncType([]uint32{elT}, 1, f.c.tBoolean, false),
+					f.c.tString,
+				},
+				[]uint8{0, 0, 0, flagReadonly},
+			)
+			f.c.arena.patchDataB(wsNom, wsRec)
+			return wsNom, true
 		}
 		return f.c.internNominal(name, f.c.tObject, invalidIRID), true
 	}
@@ -4235,6 +4317,15 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 		}
 		if ast.IsIdentifier(ce.Expression) {
 			fnName = ce.Expression.Text()
+		}
+		if len(candDecls) == 0 {
+			if lv := f.vars[fnName]; lv != nil && lv.fnDecl != nil && len(lv.fnDecl.TypeParameters()) > 0 {
+				candDecls = []*ast.Node{lv.fnDecl}
+				fnFile = f.c.file
+			} else if ld := f.c.localFnDecls[fnName]; ld != nil && len(ld.TypeParameters()) > 0 {
+				candDecls = []*ast.Node{ld}
+				fnFile = f.c.file
+			}
 		}
 		if len(candDecls) == 0 {
 			if d := f.c.imported[fnName]; d != nil {
@@ -6643,7 +6734,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		if !v.mutable || syncCB || (v.flowTID != v.declTID && v.flowTID != f.c.tUndefined && v.flowTID != f.c.tNull && !nodeAssignsIdent(fn.Body(), name) && !stmtsAssignIdent(f.tailStmts, name)) {
 			capFlow = v.flowTID
 		}
-		subVars[name] = &irVar{slot: slot, declTID: v.declTID, flowTID: capFlow, mutable: v.mutable, scopeDepth: -1}
+		subVars[name] = &irVar{slot: slot, declTID: v.declTID, flowTID: capFlow, mutable: v.mutable, scopeDepth: -1, fnDecl: v.fnDecl}
 		vf := uint32(0)
 		if v.mutable {
 			vf |= uint32(vfMutable)
@@ -6818,14 +6909,22 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		} else if p.Initializer() != nil && i < len(expectedParams) {
 			pt = expectedParams[i]
 			target := f.c.stripUndefined(pt)
-			initT, okI := f.lowerExprWithHint(p.Initializer(), target, depth+1)
+			initCtx := *f
+			initCtx.vars = subVars
+			initCtx.prog = &subProg
+			initCtx.nextSlot = &nextSlot
+			initT, okI := initCtx.lowerExprWithHint(p.Initializer(), target, depth+1)
 			if !okI || !f.c.arena.isSubtype(initT, target, 32) {
 				return 0, false
 			}
 			pt = target
 		} else if p.Initializer() != nil {
+			initCtx := *f
+			initCtx.vars = subVars
+			initCtx.prog = &subProg
+			initCtx.nextSlot = &nextSlot
 			var ok bool
-			pt, ok = f.lowerExpr(p.Initializer(), depth+1)
+			pt, ok = initCtx.lowerExpr(p.Initializer(), depth+1)
 			if !ok {
 				return 0, false
 			}
@@ -7044,7 +7143,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		delete(subVars, "this")
 	}
 	subThis := uint32(0)
-	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && (fn.Parent.Kind == ast.KindPropertyAssignment || fn.Parent.Kind == ast.KindJsxExpression) && f.thisTID != invalidIRID) {
+	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && (fn.Parent.Kind == ast.KindPropertyAssignment || fn.Parent.Kind == ast.KindJsxExpression || fn.Parent.Kind == ast.KindBinaryExpression) && f.thisTID != invalidIRID) {
 		subThis = f.thisTID
 	}
 	if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil && ast.IsIdentifier(fn.Name()) {
@@ -7165,16 +7264,24 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		irTrace(f.c.file, "lowerFuncExpr subProg.run failed")
 		return 0, false
 	}
-	// Propagate captured outer variable uses from subProg to outer f.prog (for noUnusedLocals/Parameters).
+	// Propagate captured outer variable uses and closure assignments from subProg to outer f.prog.
 	usedSubSlots := make(map[uint32]bool)
+	assignedSubSlots := make(map[uint32]bool)
 	for i, k := range subProg.opKinds {
 		if k == opMarkUsed {
 			usedSubSlots[subProg.opA[i]] = true
+		} else if k == opAssign {
+			assignedSubSlots[subProg.opA[i]] = true
 		}
 	}
 	for name, outerV := range f.vars {
-		if sv := subVars[name]; sv != nil && usedSubSlots[sv.slot] {
-			f.prog.emit(opMarkUsed, outerV.slot, 0, 0)
+		if sv := subVars[name]; sv != nil {
+			if usedSubSlots[sv.slot] {
+				f.prog.emit(opMarkUsed, outerV.slot, 0, 0)
+			}
+			if assignedSubSlots[sv.slot] {
+				outerV.assignedInClosure = true
+			}
 		}
 		if outerV.mutable && nodeAssignsIdent(body, name) {
 			outerV.flowTID = outerV.declTID

@@ -59,6 +59,8 @@ type irVar struct {
 	scopeDepth        int
 	isEvolving        bool
 	expandoFn         bool
+	assignedInClosure bool
+	fnDecl            *ast.Node
 	evolvingElem      uint32
 	destructuredUnion *irDestructuredUnion
 }
@@ -223,6 +225,7 @@ type irModuleChecker struct {
 	currentNS        *ast.Node
 	currentFuncVars  map[string]*irVar
 	localTypeAliases map[string]uint32
+	localFnDecls     map[string]*ast.Node
 	starExports      map[string]*ast.SourceFile
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
@@ -870,7 +873,7 @@ func (s *sharedAmbientIndex) lookup(p *compiler.Program, name string) (*ast.Node
 							s.indexGlobal(sf, member)
 						}
 					}
-				} else if globalFile && stmt.Kind != ast.KindVariableStatement {
+				} else if globalFile && (stmt.Kind != ast.KindVariableStatement || !p.IsSourceFileDefaultLibrary(sf.Path())) {
 					s.indexGlobal(sf, stmt)
 				}
 			}
@@ -2419,16 +2422,58 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					return t, true
 				}
 			}
-			if ast.IsIdentifier(init) && f.Locals != nil {
-				if sym := f.Locals[init.Text()]; sym != nil {
-					for _, d := range sym.Declarations {
-						if d != decl {
-							if t, ok := c.resolveDeclValueType(f, d); ok {
-								c.valCache[decl] = t
-								return t, true
+			if ast.IsIdentifier(init) {
+				if f.Locals != nil {
+					if sym := f.Locals[init.Text()]; sym != nil {
+						for _, d := range sym.Declarations {
+							if d != decl {
+								if t, ok := c.resolveDeclValueType(f, d); ok {
+									c.valCache[decl] = t
+									return t, true
+								}
 							}
 						}
 					}
+				}
+				if gt, okG := c.lookupBuiltinGlobal(init.Text()); okG {
+					c.valCache[decl] = gt
+					return gt, true
+				}
+			}
+			if ast.IsPropertyAccessExpression(init) {
+				pa := init.AsPropertyAccessExpression()
+				if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+					var recvT uint32
+					var okR bool
+					if f.Locals != nil {
+						if sym := f.Locals[pa.Expression.Text()]; sym != nil {
+							for _, d := range sym.Declarations {
+								if d != decl {
+									if t, ok := c.resolveDeclValueType(f, d); ok {
+										recvT, okR = t, true
+										break
+									}
+								}
+							}
+						}
+					}
+					if !okR {
+						recvT, okR = c.lookupBuiltinGlobal(pa.Expression.Text())
+					}
+					if okR {
+						if pt, okP := c.lookupProp(recvT, pa.Name().Text()); okP {
+							c.valCache[decl] = pt
+							return pt, true
+						}
+					}
+				}
+			}
+			if init.Kind == ast.KindConditionalExpression && decl.Type() == nil {
+				ce := init.AsConditionalExpression()
+				if ce.WhenTrue.Kind == ast.KindArrayLiteralExpression && ce.WhenFalse.Kind == ast.KindArrayLiteralExpression {
+					t := c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+					c.valCache[decl] = t
+					return t, true
 				}
 			}
 			if ast.IsStringLiteral(init) {
@@ -2456,13 +2501,38 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
 							ce.Expression.Expression().Text() == "Object" && ast.IsIdentifier(ce.Expression.Name()) && ce.Expression.Name().Text() == "create" {
 							inferredRet = c.tAny
+						} else if ast.IsIdentifier(ce.Expression) && f.Locals != nil {
+							if sym := f.Locals[ce.Expression.Text()]; sym != nil && len(sym.Declarations) == 1 {
+								if ft, okF := c.resolveDeclValueType(f, sym.Declarations[0]); okF && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
+									inferredRet = c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]]
+								}
+							}
+						}
+					case ast.KindNonNullExpression:
+						inner := ast.SkipParentheses(body.Expression())
+						if ast.IsIdentifier(inner) && f.Locals != nil {
+							if sym := f.Locals[inner.Text()]; sym != nil && len(sym.Declarations) == 1 {
+								if rt, okR := c.resolveDeclValueType(f, sym.Declarations[0]); okR {
+									inferredRet = c.stripNullish(rt, irMaskNullish)
+								}
+							}
 						}
 					case ast.KindBinaryExpression:
-						switch body.AsBinaryExpression().OperatorToken.Kind {
+						be := body.AsBinaryExpression()
+						switch be.OperatorToken.Kind {
 						case ast.KindLessThanToken, ast.KindGreaterThanToken, ast.KindLessThanEqualsToken, ast.KindGreaterThanEqualsToken,
 							ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
 							ast.KindInstanceOfKeyword, ast.KindInKeyword:
 							inferredRet = c.tBoolean
+						case ast.KindEqualsToken:
+							rhs := ast.SkipParentheses(be.Right)
+							if rhs.Kind == ast.KindCallExpression && ast.IsIdentifier(rhs.AsCallExpression().Expression) && f.Locals != nil {
+								if sym := f.Locals[rhs.AsCallExpression().Expression.Text()]; sym != nil && len(sym.Declarations) == 1 {
+									if ft, okF := c.resolveDeclValueType(f, sym.Declarations[0]); okF && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
+										inferredRet = c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]]
+									}
+								}
+							}
 						}
 					case ast.KindPrefixUnaryExpression:
 						if body.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
@@ -3316,7 +3386,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	var tid uint32
 	switch name {
 	case "Array":
-		arrMapCall := c.addFuncType([]uint32{c.tAny, c.addFuncType([]uint32{c.tAny, c.tNumber, c.tAny}, 1, c.tAny, false)}, 2, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false)
+		arrMapCall := c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true)
 		arrProtoMethod := c.addIntersection(
 			c.addRecord([]string{"call", "apply"}, []uint32{arrMapCall, c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false)}, []uint8{0, 0}),
 			c.addFuncType([]uint32{c.tAny}, 0, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true),
@@ -3343,10 +3413,18 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			c.addRecord([]string{"call"}, []uint32{c.addFuncType([]uint32{c.tUnknown}, 1, c.tString, false)}, []uint8{0}),
 		)
 		propKey := c.addUnion(c.tString, c.tNumber, c.tSymbol)
+		hasOwnFn := c.addIntersection(
+			c.addFuncType([]uint32{propKey}, 1, c.tBoolean, false),
+			c.addRecord([]string{"call"}, []uint32{c.addFuncType([]uint32{c.tUnknown, propKey}, 2, c.tBoolean, false)}, []uint8{0}),
+		)
+		ctorFn := c.addIntersection(
+			c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true),
+			c.addRecord([]string{"toString"}, []uint32{c.addFuncType(nil, 0, c.tString, false)}, []uint8{0}),
+		)
 		objProto := c.addRecord(
-			[]string{"toString", "hasOwnProperty", "propertyIsEnumerable"},
-			[]uint32{toStrFn, c.addFuncType([]uint32{propKey}, 1, c.tBoolean, false), c.addFuncType([]uint32{propKey}, 1, c.tBoolean, false)},
-			[]uint8{0, 0, 0},
+			[]string{"toString", "hasOwnProperty", "propertyIsEnumerable", "constructor"},
+			[]uint32{toStrFn, hasOwnFn, c.addFuncType([]uint32{propKey}, 1, c.tBoolean, false), ctorFn},
+			[]uint8{0, 0, 0, 0},
 		)
 		entryPairStart := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, c.tString, c.tAny)
@@ -3354,11 +3432,11 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		boolUndef := c.addUnion(c.tBoolean, c.tUndefined)
 		propDesc := c.addRecord(
 			[]string{"configurable", "enumerable", "value", "writable", "get", "set"},
-			[]uint32{boolUndef, boolUndef, c.tAny, boolUndef, c.addUnion(c.addFuncType(nil, 0, c.tAny, false), c.tUndefined), c.addUnion(c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false), c.tUndefined)},
+			[]uint32{boolUndef, boolUndef, c.tAny, boolUndef, c.addFuncType(nil, 0, c.tAny, false), c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false)},
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		objRec := c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "setPrototypeOf", "isExtensible"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "hasOwnProperty", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "setPrototypeOf", "isExtensible"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
@@ -3371,6 +3449,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.addUnion(c.tObject, c.tNull), c.tAny}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, propKey}, 2, c.tBoolean, false),
+				hasOwnFn,
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.tAny, propKey, propDesc}, 3, c.tAny, false),
 				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, c.tAny, false),
@@ -3383,10 +3462,25 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tAny, c.addUnion(c.tObject, c.tNull)}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 			},
-			make([]uint8, 22),
+			make([]uint8, 23),
 		)
 		objCtor := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, false)
 		tid = c.addIntersection(objCtor, objRec)
+	case "Proxy":
+		revocableRet := c.addRecord(
+			[]string{"proxy", "revoke"},
+			[]uint32{c.tAny, c.addFuncType(nil, 0, c.tVoid, false)},
+			[]uint8{0, 0},
+		)
+		proxyRec := c.addRecord(
+			[]string{"revocable", "__new"},
+			[]uint32{
+				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, revocableRet, false),
+				c.addFuncType([]uint32{c.tObject, c.tObject}, 2, c.tAny, false),
+			},
+			[]uint8{0, 0},
+		)
+		tid = proxyRec
 	case "Iterator":
 		tid = c.addRecord(
 			[]string{"from", "prototype"},

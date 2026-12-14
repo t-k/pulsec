@@ -141,7 +141,7 @@ func propAccessKey(e *ast.Node) string {
 		return ""
 	}
 	base := pa.Expression
-	for base != nil && base.Kind == ast.KindParenthesizedExpression {
+	for base != nil && (base.Kind == ast.KindParenthesizedExpression || base.Kind == ast.KindNonNullExpression) {
 		base = base.Expression()
 	}
 	if base == nil {
@@ -526,7 +526,7 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 					if f.reqUse != 0 && !strings.HasPrefix(fnName, "_") {
 						vf |= f.reqUse
 					}
-					f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true}
+					f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true, fnDecl: s}
 					f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
 				}
 			}
@@ -1235,10 +1235,35 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		f.prog.emit(opSetReachable, 1, 0, 0)
 		return ok, false
 	case ast.KindFunctionDeclaration:
-		if s.Name() == nil || s.Body() == nil {
+		if s.Name() == nil {
 			return false, false
 		}
 		fnName := s.Name().Text()
+		if s.Body() == nil {
+			// Nested function overload signature: register signature type; implementation follows.
+			if s.Type() == nil {
+				return false, false
+			}
+			ft, ok := f.c.lowerSignatureType(f.c.file, s, s.Type(), 0)
+			if !ok {
+				return false, false
+			}
+			if f.vars[fnName] == nil {
+				slot := *f.nextSlot
+				*f.nextSlot++
+				vf := uint32(0)
+				if f.reqUse != 0 && !strings.HasPrefix(fnName, "_") {
+					vf |= f.reqUse
+				}
+				f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true, fnDecl: s}
+				f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
+			} else if f.vars[fnName].scopeDepth == f.scopeDepth {
+				merged := f.c.addIntersection(f.vars[fnName].declTID, ft)
+				f.vars[fnName].declTID = merged
+				f.vars[fnName].flowTID = merged
+			}
+			return true, false
+		}
 		ft, ok := f.lowerFuncExpr(s, 0)
 		if !ok {
 			return false, false
@@ -1250,11 +1275,55 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.reqUse != 0 && !strings.HasPrefix(fnName, "_") {
 				vf |= f.reqUse
 			}
-			f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true}
+			f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true, fnDecl: s}
 			f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
 		} else if s.Type() == nil && f.vars[fnName].scopeDepth == f.scopeDepth {
 			f.vars[fnName].flowTID = ft
 		}
+		return true, false
+	case ast.KindClassDeclaration:
+		if s.Name() == nil || !ast.IsIdentifier(s.Name()) {
+			return false, false
+		}
+		clsName := s.Name().Text()
+		if !f.c.registerClassDeclNamed(s, clsName, false) {
+			return false, false
+		}
+		savedMod := make(map[string]uint32, len(f.vars))
+		savedExisted := make(map[string]bool, len(f.vars))
+		prevLocalFns := f.c.localFnDecls
+		localFns := make(map[string]*ast.Node, len(f.vars))
+		for k, v := range prevLocalFns {
+			localFns[k] = v
+		}
+		for k, v := range f.vars {
+			if prev, ex := f.c.moduleVals[k]; ex {
+				savedMod[k] = prev
+				savedExisted[k] = true
+			}
+			f.c.moduleVals[k] = v.flowTID
+			if v.fnDecl != nil {
+				localFns[k] = v.fnDecl
+			}
+		}
+		f.c.localFnDecls = localFns
+		ok := f.c.checkClassDeclNamed(s, clsName)
+		f.c.localFnDecls = prevLocalFns
+		for k := range f.vars {
+			if savedExisted[k] {
+				f.c.moduleVals[k] = savedMod[k]
+			} else {
+				delete(f.c.moduleVals, k)
+			}
+		}
+		if !ok {
+			return false, false
+		}
+		info := f.c.classInfos[clsName]
+		slot := *f.nextSlot
+		*f.nextSlot++
+		f.vars[clsName] = &irVar{slot: slot, declTID: info.ctorTID, flowTID: info.ctorTID, mutable: false, scopeDepth: f.scopeDepth}
+		f.prog.emit(opDecl, slot, info.ctorTID, (info.ctorTID<<8)|0)
 		return true, false
 	case ast.KindTypeAliasDeclaration:
 		if s.Name() == nil || !ast.IsIdentifier(s.Name()) || s.Type() == nil {
@@ -2351,14 +2420,12 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 					}
 				}
 			} else {
+				origPropT, hadOrigProp := f.peekPropType(cond)
 				f.narrowRecordPropTruthy(cond.Expression().Text(), cond.Name().Text())
-				if f.vars[cond.Expression().Text()] == nil {
+				if hadOrigProp {
 					if key := propAccessKey(cond); key != "" {
-						if curT, okP := f.peekPropType(cond); okP {
-							pn := f.c.stripNullish(curT, irMaskNullish|irMaskVoid)
-							if pn != curT && pn != f.c.tNever {
-								f.setPropNarrow(key, pn)
-							}
+						if pn := f.c.stripNullish(origPropT, irMaskNullish|irMaskVoid); pn != origPropT && pn != f.c.tNever {
+							f.setPropNarrow(key, pn)
 						}
 					}
 				}
@@ -3943,6 +4010,10 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 		name := ce.Expression.Text()
 		decl := f.c.imported[name]
 		declFile := f.c.importFile[name]
+		if decl == nil && f.vars[name] != nil && f.vars[name].fnDecl != nil {
+			decl = f.vars[name].fnDecl
+			declFile = f.c.file
+		}
 		if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
 			decl = f.c.file.Locals[name].Declarations[0]
 			declFile = f.c.file
@@ -4074,6 +4145,7 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	var v *irVar
 	var propKey string
 	var curFlow uint32
+	var optChainBase string
 	if ast.IsIdentifier(arg0) {
 		v = f.vars[arg0.Text()]
 		if v == nil {
@@ -4087,6 +4159,22 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 			return
 		}
 		propKey = key
+	} else if ast.IsPropertyAccessExpression(arg0) && arg0.AsPropertyAccessExpression().QuestionDotToken != nil &&
+		ast.IsIdentifier(arg0.Expression()) && ast.IsIdentifier(arg0.Name()) {
+		baseName := arg0.Expression().Text()
+		propName := arg0.Name().Text()
+		if bv := f.vars[baseName]; bv != nil {
+			stripped := f.c.stripNullish(bv.flowTID, irMaskNullish)
+			if pt, okP := f.c.lookupProp(stripped, propName); okP {
+				curFlow = f.c.addUnion(pt, f.c.tUndefined)
+				propKey = baseName + "." + propName
+				optChainBase = baseName
+			} else {
+				return
+			}
+		} else {
+			return
+		}
 	} else {
 		return
 	}
@@ -4094,6 +4182,10 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 		name := ce.Expression.Text()
 		decl := f.c.imported[name]
 		declFile := f.c.importFile[name]
+		if decl == nil && f.vars[name] != nil && f.vars[name].fnDecl != nil {
+			decl = f.vars[name].fnDecl
+			declFile = f.c.file
+		}
 		if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
 			decl = f.c.file.Locals[name].Declarations[0]
 			declFile = f.c.file
@@ -4121,6 +4213,9 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 		if !ok {
 			return
 		}
+	}
+	if optChainBase != "" && f.c.arena.isSubtype(f.c.tUndefined, predTID, 16) {
+		return
 	}
 	if curFlow == f.c.tAny {
 		if predTID == f.c.tUnknown || predTID == f.c.tObject ||
