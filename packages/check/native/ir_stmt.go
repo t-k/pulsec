@@ -157,6 +157,13 @@ func propAccessKey(e *ast.Node) string {
 	return ""
 }
 
+func optionalPropKey(e *ast.Node) string {
+	if ast.IsPropertyAccessExpression(e) && e.AsPropertyAccessExpression().QuestionDotToken != nil && ast.IsIdentifier(e.Expression()) && ast.IsIdentifier(e.Name()) {
+		return e.Expression().Text() + "?." + e.Name().Text()
+	}
+	return propAccessKey(e)
+}
+
 func (f *irFuncCtx) setPropNarrow(key string, tid uint32) {
 	if key == "" {
 		return
@@ -2391,7 +2398,7 @@ func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
 	}
 	if ast.IsPropertyAccessExpression(e) {
 		pa := e.AsPropertyAccessExpression()
-		if pa.QuestionDotToken != nil || (!ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier) {
+		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 			return 0, false
 		}
 		if key := propAccessKey(e); key != "" {
@@ -2405,6 +2412,16 @@ func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
 		}
 		if pa.Name().Kind == ast.KindPrivateIdentifier {
 			recv = f.resolvePrivateRecv(recv)
+		}
+		if pa.QuestionDotToken != nil {
+			nonnull := f.c.stripNullish(recv, irMaskNullish)
+			if nonnull != recv {
+				pt, found := f.c.lookupProp(nonnull, pa.Name().Text())
+				if !found {
+					return 0, false
+				}
+				return f.c.addUnion(pt, f.c.tUndefined), true
+			}
 		}
 		return f.c.lookupProp(recv, pa.Name().Text())
 	}
@@ -2549,7 +2566,7 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 							f.prog.emit(opNarrow, v.slot, narrowed, 0)
 						}
 					}
-				} else if key := propAccessKey(arg); key != "" {
+				} else if key := optionalPropKey(arg); key != "" {
 					if curT, ok := f.peekPropType(arg); ok {
 						narrowed := f.c.stripArrayMembers(curT)
 						if narrowed != curT && narrowed != f.c.tNever {
@@ -3656,7 +3673,9 @@ func (f *irFuncCtx) narrowNamespaceInstance(name string, rhs *ast.Node, negative
 	start, count := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
 	var kept []uint32
 	for _, m := range f.c.arena.elems[start : start+count] {
-		if f.c.arena.isSubtype(m, instance, 32) != negative {
+		if !negative && f.c.arena.isSubtype(instance, m, 32) {
+			kept = append(kept, instance)
+		} else if f.c.arena.isSubtype(m, instance, 32) != negative {
 			kept = append(kept, m)
 		}
 	}

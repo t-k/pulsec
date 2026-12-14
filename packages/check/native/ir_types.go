@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -930,10 +931,8 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 				}
 			}
 			if nsFile != nil {
-				if exp, ef := c.resolveExportDecl(nsFile, qn.Right.Text(), 0); exp != nil {
-					if tid, ok := c.resolveDeclValueType(ef, exp); ok {
-						return tid, true
-					}
+				if tid, ok := c.resolveExportValueType(nsFile, qn.Right.Text()); ok {
+					return tid, true
 				}
 			}
 		}
@@ -1004,6 +1003,39 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 	return 0, false
 }
 
+func containsThisType(n *ast.Node) bool {
+	return n != nil && (n.Kind == ast.KindThisType || n.ForEachChild(containsThisType))
+}
+
+type irMethodOrigin struct {
+	env  map[string]uint32
+	file *ast.SourceFile
+	node *ast.Node
+}
+
+// 外側のthisだけを受け手に束縛する。戻り値の型が持つメソッドのthisは、その型に属する。
+func (c *irModuleChecker) bindIndexedMethod(origin irMethodOrigin, receiver uint32) (uint32, bool) {
+	oldThis, oldEnv := c.currentThisTID, c.typeParamEnv
+	defer func() { c.currentThisTID, c.typeParamEnv = oldThis, oldEnv }()
+	c.currentThisTID = receiver
+	c.typeParamEnv = make(map[string]uint32, len(origin.env)+len(origin.node.TypeParameters()))
+	for name, val := range origin.env {
+		c.typeParamEnv[name] = val
+	}
+	for _, tp := range origin.node.TypeParameters() {
+		bound := c.tUnknown
+		if con := tp.AsTypeParameterDeclaration().Constraint; con != nil {
+			var ok bool
+			bound, ok = c.lowerTypeNode(origin.file, con, 0)
+			if !ok {
+				return 0, false
+			}
+		}
+		c.typeParamEnv[tp.Name().Text()] = bound
+	}
+	return c.lowerSignatureTypeBound(origin.file, origin.node, origin.node.Type(), 0, false)
+}
+
 // T[K]の引数と戻り値をそのまま組み直す条件型だけを対象にする。
 func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, checked uint32) (uint32, bool) {
 	if ct.CheckType.Kind != ast.KindIndexedAccessType || ct.FalseType.Kind != ast.KindIndexedAccessType ||
@@ -1057,6 +1089,22 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 		}
 		start, count := c.arena.dataA[fn], c.arena.dataB[fn]
 		ret := c.arena.elems[start+count]
+		if ret == receiver {
+			continue
+		}
+		if origin, found := c.methodOrigin[fn]; found {
+			if len(origin.node.TypeParameters()) == 0 && !containsThisType(origin.node.Type()) {
+				continue
+			}
+			nf, ok := c.bindIndexedMethod(origin, receiver)
+			if ok {
+				if changed == nil {
+					changed = append([]uint32(nil), signatures...)
+				}
+				changed[i] = nf
+				continue
+			}
+		}
 		var thisSubst map[uint32]uint32
 		var collectThis func(t uint32, d int)
 		collectThis = func(t uint32, d int) {
@@ -2146,7 +2194,7 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		// If keyDomain is a finite union of string literals, materialize each concrete key!
 		if int(keyDomain) < len(c.arena.kinds) && c.arena.kinds[keyDomain] == tkUnion {
 			st, cnt := c.arena.dataA[keyDomain], c.arena.dataB[keyDomain]
-			allStrLit := cnt > 0 && cnt <= 64
+			allStrLit := cnt > 0 && cnt <= 128
 			for i := uint32(0); i < cnt && allStrLit; i++ {
 				m := c.arena.elems[st+i]
 				if int(m) >= len(c.arena.kinds) || c.arena.kinds[m] != tkLiteral || c.arena.masks[m] != irMaskString {
@@ -2242,6 +2290,31 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		var mappedKeyOfTarget uint32 = invalidIRID
 		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
 			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && int(targetT) < len(c.arena.kinds) {
+				// 文字列インデックスに吸収された明示プロパティは、個別のキーでも値型を評価する。
+				if c.arena.kinds[targetT] == tkRecord && mt.QuestionToken == nil && mt.ReadonlyToken == nil {
+					start, count := c.arena.dataA[targetT], c.arena.dataB[targetT]
+					keys := c.arena.propKeys[start : start+count]
+					if count > 1 && slices.Contains(keys, keyIndexString) {
+						values := make([]uint32, count)
+						for i, key := range keys {
+							if key == keyIndexString {
+								values[i] = vt
+								continue
+							}
+							name, found := c.keyNames[key]
+							if !found {
+								return 0, false
+							}
+							newEnv[kName] = c.addStringLiteral(name)
+							value, ok := c.lowerTypeNode(f, mt.Type, depth+1)
+							if !ok {
+								return 0, false
+							}
+							values[i] = value
+						}
+						return c.addRecordKeys(keys, values, c.arena.propFlags[start:start+count]), true
+					}
+				}
 				if c.arena.kinds[targetT] == tkTypeParam {
 					mappedKeyOfTarget = targetT
 				}
@@ -5707,7 +5780,7 @@ func (c *irModuleChecker) genericArgID(t uint32, depth int) uint32 {
 			return id
 		}
 		// genericCacheは追記専用。実ノードと衝突しないよう、構造キー用の番号は上端から割り振る。
-		id := invalidIRID - 1 - uint32(len(c.genericCache))
+		id := invalidIRID - 1 - uint32(len(c.genericCache)+len(c.argParts))
 		c.genericCache[k] = id
 		return id
 	}
@@ -5717,15 +5790,24 @@ func (c *irModuleChecker) genericArgID(t uint32, depth int) uint32 {
 	}
 	id := intern(key)
 	for i := uint32(0); i < b; i++ {
-		part := genericCacheKey{n: -100, a0: id}
+		// 頻出する構造キーの各要素は宣言ポインタを含まない小さなキーで保持する。
+		part := [4]uint32{id}
 		if kind == tkRecord {
-			part.a1 = c.arena.propKeys[a+i]
-			part.a2 = uint32(c.arena.propFlags[a+i])
-			part.a3 = c.genericArgID(c.arena.propTypes[a+i], depth-1)
+			part[1] = c.arena.propKeys[a+i]
+			part[2] = uint32(c.arena.propFlags[a+i])
+			part[3] = c.genericArgID(c.arena.propTypes[a+i], depth-1)
 		} else {
-			part.a3 = c.genericArgID(c.arena.elems[a+i], depth-1)
+			part[3] = c.genericArgID(c.arena.elems[a+i], depth-1)
 		}
-		id = intern(part)
+		if cached, ok := c.argParts[part]; ok {
+			id = cached
+		} else {
+			if c.argParts == nil {
+				c.argParts = make(map[[4]uint32]uint32)
+			}
+			id = invalidIRID - 1 - uint32(len(c.genericCache)+len(c.argParts))
+			c.argParts[part] = id
+		}
 	}
 	return id
 }
@@ -6717,6 +6799,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	seen := map[uint32]int{}
 	ownPropSeen := map[uint32]bool{}
 	ownMethodSeen := map[uint32]bool{}
+	var methodEnv map[string]uint32
 	addProps := func(file *ast.SourceFile, members []*ast.Node, methodsOnly bool, nonMethodsOnly bool) bool {
 		for _, m := range members {
 			isMethod := m.Kind == ast.KindMethodSignature
@@ -6781,6 +6864,20 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					setThisCon = true
 				}
 				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
+				if ok && ms.Type != nil && ms.Type.Kind == ast.KindTypeReference {
+					if c.methodOrigin == nil {
+						c.methodOrigin = make(map[uint32]irMethodOrigin)
+					}
+					if methodEnv == nil && len(decl.TypeParameters()) > 0 {
+						methodEnv = make(map[string]uint32)
+						for _, tp := range decl.TypeParameters() {
+							if val, found := c.typeParamEnv[tp.Name().Text()]; found {
+								methodEnv[tp.Name().Text()] = val
+							}
+						}
+					}
+					c.methodOrigin[ft] = irMethodOrigin{methodEnv, file, m}
+				}
 				if setThisCon {
 					c.arena.dataB[ifaceThisTP] = prevThisCon
 				}
@@ -7179,8 +7276,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			}
 		}
 	}
-	if len(pKeys) > 0 {
-		callKey := c.internKey("__call")
+	if callKey := c.internKey("__call"); slices.Contains(pKeys, callKey) {
 		var callTIDs []uint32
 		var restKeys, restTIDs []uint32
 		var restFlags []uint8
@@ -7725,8 +7821,20 @@ func (c *irModuleChecker) typeNodeRefsActiveTP(n *ast.Node, depth int) bool {
 
 // 明示的にoutと宣言された型引数だけを共変として比較する。
 func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
+	if depth > 12 {
+		return false
+	}
+	if depth == 0 && c.arena.kinds[b] == tkUnion {
+		st, n := c.arena.dataA[b], c.arena.dataB[b]
+		for _, m := range c.arena.elems[st : st+n] {
+			if c.covariantBase(a, m, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
 	dst := c.interfaceInstances[b]
-	if dst.decl == nil || depth > 12 {
+	if dst.decl == nil {
 		return false
 	}
 	if c.arena.kinds[a] == tkNominal && c.arena.dataB[a] != invalidIRID {
@@ -7744,6 +7852,16 @@ func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
 	src := c.interfaceInstances[a]
 	if src.decl == dst.decl && len(src.args) == len(dst.args) && len(src.args) == len(src.decl.TypeParameters()) {
 		for i, tp := range src.decl.TypeParameters() {
+			if hasModifier(tp, ast.KindInKeyword) && !hasModifier(tp, ast.KindOutKeyword) {
+				from, to := dst.args[i], src.args[i]
+				if c.arena.isSubtype(from, to, 32) {
+					continue
+				}
+				if c.arena.kinds[from] == tkArray && c.arena.kinds[to] == tkRecord && c.arena.dataB[to] == 1 && c.arena.propKeys[c.arena.dataA[to]] == c.internKey("length") && c.arena.isSubtype(c.tNumber, c.arena.propTypes[c.arena.dataA[to]], 32) {
+					continue
+				}
+				return false
+			}
 			if !hasModifier(tp, ast.KindOutKeyword) || hasModifier(tp, ast.KindInKeyword) || !c.arena.isSubtype(src.args[i], dst.args[i], 32) {
 				return false
 			}

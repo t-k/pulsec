@@ -98,6 +98,8 @@ type irModuleChecker struct {
 	cycleBreakGen    int
 	genericCache     map[genericCacheKey]uint32
 	fnTypeParams     map[uint32][]uint32
+	methodOrigin     map[uint32]irMethodOrigin
+	argParts         map[[4]uint32]uint32
 	iterYieldTypes   map[uint32]uint32
 	condCheckNarrows map[string]uint32
 	resolving        map[*ast.Node]uint32
