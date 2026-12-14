@@ -101,6 +101,82 @@ func lintRootsClear(config *tsoptions.ParsedCommandLine, host compiler.CompilerH
 	return true
 }
 
+// 同梱版のトップレベル宣言の終端で分割する。更新で内容が変わった場合は通常の解析に戻す。
+// 各断片の先頭に同じバイト長の文字列文を置き、子ノードとJSDocの位置を原文に合わせる。
+func parseDOM(opts ast.SourceFileParseOptions, text string) *ast.SourceFile {
+	if len(text) != 2349483 || runtime.GOMAXPROCS(0) < 4 {
+		return nil
+	}
+	cuts := [...]int{0, 436353, 615947, 884382, 1179892, 1468755, 1766982, 2058007, len(text)}
+	var parts [len(cuts) - 1]*ast.SourceFile
+	var wg sync.WaitGroup
+	for i := range parts {
+		wg.Go(func() {
+			start, end := cuts[i], cuts[i+1]
+			src := text[:end]
+			if start > 0 {
+				var b strings.Builder
+				b.Grow(end)
+				b.WriteByte('"')
+				b.WriteString(strings.Repeat(" ", start-3))
+				b.WriteString(`";`)
+				b.WriteString(text[start:end])
+				src = b.String()
+			}
+			parts[i] = parser.ParseSourceFile(opts, src, core.ScriptKindTS)
+		})
+	}
+	valid := fmt.Sprintf("%x", sha256.Sum256([]byte(text))) == "d6b1eba8496bdd0eed6fc8a685768fe01b2da4a0388b5fe7df558290bffcf32f"
+	wg.Wait()
+	if !valid {
+		return nil
+	}
+	first, last := parts[0], parts[len(parts)-1]
+	var factory ast.NodeFactory
+	list := first.Statements
+	list.Loc = last.Statements.Loc
+	file := factory.NewSourceFile(opts, text, list, last.EndOfFileToken).AsSourceFile()
+	file.Loc = last.Loc
+	file.IsDeclarationFile = true
+	file.ScriptKind = first.ScriptKind
+	file.SetHasLazyJSDoc(true)
+	file.Pragmas = first.Pragmas
+	file.LibReferenceDirectives = first.LibReferenceDirectives
+	file.EndOfFileToken.Parent = file.AsNode()
+	for i, part := range parts {
+		if len(part.Diagnostics()) != 0 {
+			return nil
+		}
+		file.Flags |= part.Flags
+		file.NodeCount += part.NodeCount
+		file.IdentifierCount += part.IdentifierCount
+		file.TextCount += part.TextCount
+		if i > 0 {
+			list.Nodes = append(list.Nodes, part.Statements.Nodes[1:]...)
+			// 余分なSourceFileとEOF、位置調整用の式文と文字列を除く。
+			file.NodeCount -= 4
+			file.TextCount--
+		}
+	}
+	for _, n := range list.Nodes {
+		n.Parent = file.AsNode()
+	}
+	return file
+}
+
+type parallelLibHost struct{ compiler.CompilerHost }
+
+func (h parallelLibHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if opts.FileName == bundled.LibPath()+"/lib.dom.d.ts" && bundled.IsBundled(opts.FileName) {
+		if text, ok := h.FS().ReadFile(opts.FileName); ok {
+			if file := parseDOM(opts, text); file != nil {
+				return file
+			}
+		}
+	}
+	return h.CompilerHost.GetSourceFile(opts)
+}
+
 func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, rule string, r request) []report {
 	if len(config.Errors) > 0 {
 		return translate(config.Errors)
@@ -109,6 +185,7 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 	ctx := context.Background()
 	typed := rule != "no-debugger"
 	var program *compiler.Program
+	fast := lintOptions{calls: !r.reference}
 	if typed {
 		if !r.reference && lintRootsClear(config, host, rule != "no-floating-promises") {
 			if r.stats != nil {
@@ -116,8 +193,20 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 			}
 			return nil
 		}
+		if !r.reference {
+			host = parallelLibHost{host}
+		}
+		opts := config.CompilerOptions()
+		previous := opts.Checkers
+		if !r.reference && previous == nil && len(files) >= 64 && runtime.GOMAXPROCS(0) >= 6 && os.Getenv("GOMEMLIMIT") == "" {
+			// 多数のルートで型問い合わせが競合する場合に限り、チェッカーを増やす。
+			count := min(12, runtime.GOMAXPROCS(0))
+			opts.Checkers = &count
+		}
 		program = compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+		opts.Checkers = previous
 		program.BindSourceFiles()
+		fast.syntax = !r.reference && standardLintGlobals(program.SourceFiles())
 		r.changes.prepare(program, config)
 	}
 	buckets := make([][]report, len(files))
@@ -166,7 +255,7 @@ func lintProject(config *tsoptions.ParsedCommandLine, host compiler.CompilerHost
 		if typed && r.reference {
 			acquire()
 		}
-		walkRules(acquire, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
+		walkRules(acquire, fast, file, rule != "no-floating-promises", typed, func(node *ast.Node, id, message string) {
 			item := at(file, scanner.GetTokenPosOfNode(node, file, false))
 			item.RuleID = id
 			item.Message = message
@@ -275,6 +364,9 @@ func (r request) analyze(fs vfs.FS) []report {
 		}
 	}
 	trace("compiler")
+	if !r.reference && config.CompilerOptions().SkipLibCheck.IsTrue() {
+		host = parallelLibHost{host}
+	}
 	program := newCheckProgram(compiler.ProgramOptions{Host: host, Config: config}, runtime.GOMAXPROCS(0), r.reference, os.Getenv("GOMEMLIMIT") != "")
 	semantic := program.GetSemanticDiagnostics
 	enabled := !r.reference && config.CompilerOptions().Strict == core.TSTrue && supportsClosed(config)
