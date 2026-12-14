@@ -605,6 +605,17 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 	case ast.KindClassExpression:
 		name := "__cls_" + strconv.Itoa(e.Pos())
 		if !f.c.registerClassDeclNamed(e, name, false) || !f.c.checkClassDeclNamed(e, name) {
+			ce := e.AsClassExpression()
+			if ce.Members == nil || len(ce.Members.Nodes) == 0 {
+				if ce.HeritageClauses != nil && len(ce.HeritageClauses.Nodes) == 1 {
+					hc := ce.HeritageClauses.Nodes[0].AsHeritageClause()
+					if hc.Token == ast.KindExtendsKeyword && hc.Types != nil && len(hc.Types.Nodes) == 1 {
+						if baseT, okB := f.lowerExpr(hc.Types.Nodes[0].AsExpressionWithTypeArguments().Expression, depth+1); okB {
+							return baseT, true
+						}
+					}
+				}
+			}
 			return 0, false
 		}
 		return f.c.classInfos[name].ctorTID, true
@@ -4113,6 +4124,22 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					if sigOK {
 						instCallee := f.c.addFuncType(pTIDs, req, rt, hasRest)
 						retT, okCall := f.c.arena.checkCall(instCallee, argTIDs, 32)
+						if !okCall && !allKnownUpfront {
+							relowered := false
+							for ai, a := range args {
+								if ai < len(pTIDs) &&
+									(a.Kind == ast.KindObjectLiteralExpression || a.Kind == ast.KindArrayLiteralExpression || a.Kind == ast.KindConditionalExpression) &&
+									!f.c.arena.isSubtype(argTIDs[ai], pTIDs[ai], 32) {
+									if atH, okH := f.lowerExprWithHint(a, pTIDs[ai], depth+1); okH {
+										argTIDs[ai] = atH
+										relowered = true
+									}
+								}
+							}
+							if relowered {
+								retT, okCall = f.c.arena.checkCall(instCallee, argTIDs, 32)
+							}
+						}
 						if okCall {
 							if ce.QuestionDotToken != nil {
 								return f.c.addUnion(retT, f.c.tUndefined), true
@@ -4120,8 +4147,15 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							return retT, true
 						}
 						if irTraceEnabled && len(argTIDs) > 0 && len(pTIDs) > 0 {
-							irTrace(f.c.file, "generic checkCall rejected: callee=%d arg0=%d(k=%d m=%x) p0=%d(k=%d)",
-								instCallee, argTIDs[0], f.c.arena.kinds[argTIDs[0]], f.c.arena.masks[argTIDs[0]], pTIDs[0], f.c.arena.kinds[pTIDs[0]])
+							irTrace(f.c.file, "generic checkCall rejected: fn=%s callee=%d nArgs=%d nParams=%d",
+								fnName, instCallee, len(argTIDs), len(pTIDs))
+							for ai, at := range argTIDs {
+								if ai < len(pTIDs) && !f.c.arena.isSubtype(at, pTIDs[ai], 32) {
+									irTrace(f.c.file, "  gen arg[%d] %d(k=%d) not <: p[%d] %d(k=%d)",
+										ai, at, f.c.arena.kinds[at], ai, pTIDs[ai], f.c.arena.kinds[pTIDs[ai]])
+									f.c.traceRecDiff(at, pTIDs[ai], 0)
+								}
+							}
 						}
 						if !isLastCand {
 							continue
@@ -5731,9 +5765,51 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 	}
 	if int(obj) < len(c.arena.kinds) && c.arena.kinds[obj] == tkIntersection {
 		st, cnt := c.arena.dataA[obj], c.arena.dataB[obj]
-		for i := uint32(0); i < cnt; i++ {
-			if el, pf, ok := c.checkIndexDist(c.arena.elems[st+i], idx, depth+1); ok {
-				return el, pf, true
+		isStrLit := int(idx) < len(c.arena.kinds) && c.arena.kinds[idx] == tkLiteral && c.arena.masks[idx] == irMaskString
+		if isStrLit {
+			var found []uint32
+			allOpt := true
+			var firstPF uint8
+			for i := uint32(0); i < cnt; i++ {
+				if el, pf, ok := c.checkIndexDist(c.arena.elems[st+i], idx, depth+1); ok {
+					if len(found) == 0 {
+						firstPF = pf
+					}
+					if pf&flagOptional == 0 {
+						allOpt = false
+					}
+					found = append(found, el)
+				}
+			}
+			if len(found) == 1 {
+				return found[0], firstPF, true
+			}
+			if len(found) > 1 {
+				allRec := true
+				for _, fe := range found {
+					u := fe
+					if int(u) < len(c.arena.kinds) && c.arena.kinds[u] == tkNominal && c.arena.dataB[u] != invalidIRID {
+						u = c.arena.dataB[u]
+					}
+					if int(u) >= len(c.arena.kinds) || c.arena.kinds[u] != tkRecord {
+						allRec = false
+						break
+					}
+				}
+				if allRec {
+					pf := firstPF
+					if !allOpt {
+						pf &^= flagOptional
+					}
+					return c.addIntersection(found...), pf, true
+				}
+				return found[0], firstPF, true
+			}
+		} else {
+			for i := uint32(0); i < cnt; i++ {
+				if el, pf, ok := c.checkIndexDist(c.arena.elems[st+i], idx, depth+1); ok {
+					return el, pf, true
+				}
 			}
 		}
 	}

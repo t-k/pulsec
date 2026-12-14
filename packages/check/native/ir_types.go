@@ -623,11 +623,19 @@ func (c *irModuleChecker) stripPrimMask(tid uint32, maskToStrip uint64) uint32 {
 	if k == tkUnion {
 		start, count := c.arena.dataA[tid], c.arena.dataB[tid]
 		var kept []uint32
+		changed := false
 		for i := uint32(0); i < count; i++ {
-			m := c.stripPrimMask(c.arena.elems[start+i], maskToStrip)
+			orig := c.arena.elems[start+i]
+			m := c.stripPrimMask(orig, maskToStrip)
+			if m != orig {
+				changed = true
+			}
 			if m != c.tNever {
 				kept = append(kept, m)
 			}
+		}
+		if !changed {
+			return tid
 		}
 		return c.addUnion(kept...)
 	}
@@ -884,6 +892,15 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 				}
 			}
 		}
+		if f != nil && f.Symbol != nil && f.Symbol.Exports[name] != nil && len(f.Symbol.Exports[name].Declarations) > 1 {
+			for _, d := range f.Symbol.Exports[name].Declarations {
+				if ast.IsVariableDeclaration(d) || d.Kind == ast.KindEnumDeclaration {
+					if tid, ok := c.resolveDeclValueType(f, d); ok {
+						return tid, true
+					}
+				}
+			}
+		}
 		if tid, ok := c.lookupBuiltinGlobal(name); ok {
 			return tid, true
 		}
@@ -1009,6 +1026,16 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		checkT, ok1 := c.lowerTypeNode(f, ct.CheckType, depth+1)
 		if !ok1 {
 			return 0, false
+		}
+		// Distributive conditional type over naked type parameter `T`:
+		// if `T` is bound to `never`, distributing over the empty union yields `never`.
+		if checkT == c.tNever && ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeReference &&
+			ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) &&
+			ct.CheckType.AsTypeReferenceNode().TypeArguments == nil {
+			tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+			if bound, isTP := prevEnv[tpName]; isTP && bound == c.tNever {
+				return c.tNever, true
+			}
 		}
 		// Distributive `T extends any ? TrueType : never` over union-bound naked type parameter `T`
 		// (e.g. Zod's `$ZodInternalIssue<T> = T extends any ? RawIssue<T> : never`).
@@ -4740,6 +4767,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		return 0, false
 	}
 	decl, declFile := c.resolveExportDecl(f, name, 0)
+	if decl != nil && f == callerFile &&
+		decl.Kind != ast.KindInterfaceDeclaration && decl.Kind != ast.KindTypeAliasDeclaration &&
+		decl.Kind != ast.KindClassDeclaration && decl.Kind != ast.KindEnumDeclaration {
+		decl = nil
+	}
 	if decl == nil && c.currentNS != nil && c.currentNS.AsModuleDeclaration().Body != nil && c.currentNS.AsModuleDeclaration().Body.Kind == ast.KindModuleBlock {
 		for _, s := range c.currentNS.AsModuleDeclaration().Body.AsModuleBlock().Statements.Nodes {
 			if (s.Kind == ast.KindInterfaceDeclaration || s.Kind == ast.KindTypeAliasDeclaration || s.Kind == ast.KindClassDeclaration || s.Kind == ast.KindEnumDeclaration) && s.Name() != nil && s.Name().Text() == name {

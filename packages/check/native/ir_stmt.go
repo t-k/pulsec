@@ -491,8 +491,15 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 	for _, s := range stmts {
 		if s.Kind == ast.KindFunctionDeclaration && s.Name() != nil && s.Body() != nil {
 			fnName := s.Name().Text()
-			if f.vars[fnName] == nil && s.Type() != nil {
-				if ft, ok := f.c.lowerSignatureType(f.c.file, s, s.Type(), 0); ok {
+			if f.vars[fnName] == nil {
+				var ft uint32
+				var ok bool
+				if s.Type() != nil {
+					ft, ok = f.c.lowerSignatureType(f.c.file, s, s.Type(), 0)
+				} else {
+					ft, ok = f.c.lowerSignatureType(f.c.file, s, nil, 0)
+				}
+				if ok {
 					slot := *f.nextSlot
 					*f.nextSlot++
 					vf := uint32(0)
@@ -2487,6 +2494,19 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		litTID = f.c.addBoolLiteral(false)
 	case ast.KindNullKeyword:
 		litTID = f.c.tNull
+	case ast.KindPropertyAccessExpression:
+		if lt, okL := f.lowerExpr(lit, 0); okL && int(lt) < len(f.c.arena.kinds) {
+			if f.c.arena.kinds[lt] == tkLiteral {
+				litTID = lt
+			} else if f.c.arena.kinds[lt] == tkNominal && f.c.arena.flags[lt]&flagAlias != 0 && f.c.arena.dataB[lt] != invalidIRID &&
+				int(f.c.arena.dataB[lt]) < len(f.c.arena.kinds) && f.c.arena.kinds[f.c.arena.dataB[lt]] == tkLiteral {
+				litTID = f.c.arena.dataB[lt]
+			} else {
+				return
+			}
+		} else {
+			return
+		}
 	case ast.KindIdentifier:
 		if lit.Text() == "undefined" {
 			litTID = f.c.tUndefined
@@ -2665,6 +2685,19 @@ func (f *irFuncCtx) narrowLiteralCmp(ident, lit *ast.Node) {
 		litTID = f.c.addBoolLiteral(false)
 	case ast.KindNullKeyword:
 		litTID = f.c.tNull
+	case ast.KindPropertyAccessExpression:
+		if lt, okL := f.lowerExpr(lit, 0); okL && int(lt) < len(f.c.arena.kinds) {
+			if f.c.arena.kinds[lt] == tkLiteral {
+				litTID = lt
+			} else if f.c.arena.kinds[lt] == tkNominal && f.c.arena.flags[lt]&flagAlias != 0 && f.c.arena.dataB[lt] != invalidIRID &&
+				int(f.c.arena.dataB[lt]) < len(f.c.arena.kinds) && f.c.arena.kinds[f.c.arena.dataB[lt]] == tkLiteral {
+				litTID = f.c.arena.dataB[lt]
+			} else {
+				return
+			}
+		} else {
+			return
+		}
 	case ast.KindIdentifier:
 		if lit.Text() == "undefined" {
 			litTID = f.c.tUndefined

@@ -296,6 +296,17 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 			c.arena.dataA[b], c.arena.kinds[c.arena.dataA[b]], c.arena.flags[c.arena.dataA[b]], c.arena.dataA[c.arena.dataA[b]], c.arena.dataB[c.arena.dataA[b]])
 		return
 	}
+	if c.arena.kinds[b] == tkIntersection {
+		bst, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+		for i := uint32(0); i < bcnt; i++ {
+			bm := c.arena.elems[bst+i]
+			if !c.arena.isSubtype(a, bm, 32) {
+				irTrace(c.file, "  diff[%d]: inter rhs[%d] %d(k=%d f=%d a=%d b=%d) failed", d, i, bm, c.arena.kinds[bm], c.arena.flags[bm], c.arena.dataA[bm], c.arena.dataB[bm])
+				c.traceRecDiff(a, bm, d+1)
+			}
+		}
+		return
+	}
 	if c.arena.kinds[a] != tkRecord || c.arena.kinds[b] != tkRecord {
 		irTrace(c.file, "  diff[%d]: a=%d(k=%d f=%d a=%d b=%d) not <: b=%d(k=%d f=%d a=%d b=%d)",
 			d, a, c.arena.kinds[a], c.arena.flags[a], c.arena.dataA[a], c.arena.dataB[a],
@@ -1983,6 +1994,19 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						c.valCache[decl] = c.tSymbol
 						return c.tSymbol, true
 					}
+					if ast.IsIdentifier(pa.Expression) && ast.IsIdentifier(pa.Name()) {
+						if mDecl, _ := c.resolveLocalNamespaceValueMember(f, pa.Expression.Text(), pa.Name().Text()); mDecl != nil {
+							prevFile := c.file
+							c.file = f
+							tmpCtx := &irFuncCtx{c: c, prog: &stmtProgram{}, vars: map[string]*irVar{}, nextSlot: new(uint32)}
+							callT, okCall := tmpCtx.lowerCallExpr(ce, 0)
+							c.file = prevFile
+							if okCall {
+								c.valCache[decl] = callT
+								return callT, true
+							}
+						}
+					}
 				}
 				if ast.IsIdentifier(ce.Expression) {
 					calleeName := ce.Expression.Text()
@@ -2173,6 +2197,47 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		c.valCache[decl] = ctorTID
 		return ctorTID, true
+	case ast.KindModuleDeclaration:
+		if hasModifier(decl, ast.KindDeclareKeyword) {
+			return 0, false
+		}
+		body := decl.AsModuleDeclaration().Body
+		if body == nil || body.Kind != ast.KindModuleBlock {
+			return 0, false
+		}
+		var nsKeys, nsTIDs []uint32
+		var nsFlags []uint8
+		for _, stmt := range body.AsModuleBlock().Statements.Nodes {
+			if !hasModifier(stmt, ast.KindExportKeyword) {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindFunctionDeclaration:
+				if stmt.Name() != nil && ast.IsIdentifier(stmt.Name()) {
+					if mt, okM := c.resolveDeclValueType(f, stmt); okM {
+						nsKeys = append(nsKeys, c.internKey(stmt.Name().Text()))
+						nsTIDs = append(nsTIDs, mt)
+						nsFlags = append(nsFlags, 0)
+					}
+				}
+			case ast.KindVariableStatement:
+				for _, vd := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if ast.IsIdentifier(vd.Name()) {
+						if mt, okM := c.resolveDeclValueType(f, vd); okM {
+							nsKeys = append(nsKeys, c.internKey(vd.Name().Text()))
+							nsTIDs = append(nsTIDs, mt)
+							nsFlags = append(nsFlags, 0)
+						}
+					}
+				}
+			}
+		}
+		if len(nsKeys) > 0 {
+			rec := c.addRecordKeys(nsKeys, nsTIDs, nsFlags)
+			c.valCache[decl] = rec
+			return rec, true
+		}
+		return 0, false
 	case ast.KindEnumDeclaration:
 		t, ok := c.lowerEnumValueType(decl)
 		if !ok {
