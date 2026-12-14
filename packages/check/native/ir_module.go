@@ -101,6 +101,11 @@ type irModuleChecker struct {
 	fnTypeParams     map[uint32][]uint32
 	methodOrigin     map[uint32]irMethodOrigin
 	argShapes        map[string]uint32
+	fixedTuples      map[string]uint32
+	bindingDecls     map[*ast.Node]exportDeclVal
+	plainRefs        map[*ast.Node]*plainReference
+	signatureSymbols []uint32
+	constructorSymbols []uint32
 	argMemo          []argMemoEntry
 	interfacePool    []*interfaceScratch
 	envPool          []map[string]uint32
@@ -188,6 +193,22 @@ func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast
 	return target
 }
 
+// モジュールの検査終了後に数値配列だけを再利用する。巨大な型グラフは保持しない。
+var arenaPool sync.Pool
+
+func (c *irModuleChecker) releaseArena() {
+	a := &c.arena
+	if cap(a.kinds) > 131072 || cap(a.propKeys) > 262144 || cap(a.elems) > 262144 {
+		return
+	}
+	arenaPool.Put(&typeArena{
+		kinds: a.kinds[:0], flags: a.flags[:0], masks: a.masks[:0],
+		dataA: a.dataA[:0], dataB: a.dataB[:0], elems: a.elems[:0],
+		propKeys: a.propKeys[:0], propTypes: a.propTypes[:0], propFlags: a.propFlags[:0],
+		sub: a.sub, gen: a.gen + 1,
+	})
+}
+
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) *irModuleChecker {
 	c := &irModuleChecker{
 		program:      p,
@@ -237,6 +258,10 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		ignoredLines:     map[int]bool{},
 		expectErrorLines: map[int]bool{},
 	}
+	if a, ok := arenaPool.Get().(*typeArena); ok {
+		c.arena = *a
+	}
+
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
 	c.tAny = c.arena.addNode(tkAny, 0, 0, 0, 0)
 	c.tUnknown = c.arena.addNode(tkUnknown, 0, 0, 0, 0)
@@ -706,6 +731,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		}
 	}
 	c := newIRModuleChecker(p, f, augmented, names)
+	defer c.releaseArena()
 	c.sharedAmb = sharedAmb
 	fileText := f.Text()
 	fileLines := strings.Split(fileText, "\n")
@@ -843,7 +869,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
-			c.arena.flags[placeholder] |= flagAlias
+			c.arena.addFlags(placeholder, flagAlias)
 			if stmt.Type() != nil && stmt.Type().Kind == ast.KindConditionalType {
 				placeholder = c.tNever
 			}
@@ -860,9 +886,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			if placeholder != c.tNever {
-				c.arena.dataB[placeholder] = tid
+				c.arena.patchDataB(placeholder, tid)
 				if len(stmt.TypeParameters()) == 0 {
-					c.arena.flags[placeholder] |= flagAlias
+					c.arena.addFlags(placeholder, flagAlias)
 					c.typeCache[stmt] = tid
 				}
 			}
@@ -892,7 +918,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			placeholder := c.internNominal(stmt.Name().Text(), invalidIRID, invalidIRID)
-			c.arena.flags[placeholder] |= flagAlias
+			c.arena.addFlags(placeholder, flagAlias)
 			c.resolving[stmt] = placeholder
 			tid, ok := c.lowerInterface(f, stmt, 0)
 			delete(c.resolving, stmt)
@@ -902,7 +928,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			if placeholder != c.tNever {
-				c.arena.dataB[placeholder] = tid
+				c.arena.patchDataB(placeholder, tid)
 			}
 			if !c.drainPendingConstraintSubs() {
 				return false
@@ -937,7 +963,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				continue
 			}
 			fnPh := c.internNominal(fnKey, invalidIRID, invalidIRID)
-			c.arena.flags[fnPh] |= flagAlias
+			c.arena.addFlags(fnPh, flagAlias)
 			c.fnValResolving[fnKey] = fnPh
 			var sigs []uint32
 			var implFT uint32
@@ -973,7 +999,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			if len(sigs) > 0 {
 				finalT = c.addIntersection(sigs...)
 			}
-			c.arena.dataB[fnPh] = finalT
+			c.arena.patchDataB(fnPh, finalT)
 			c.fnSymCache[fnKey] = finalT
 			c.moduleVals[name] = finalT
 			if !c.drainPendingFnSubs() {
@@ -1908,7 +1934,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			}
 		}
 		ph := c.internNominal(fnKey, invalidIRID, invalidIRID)
-		c.arena.flags[ph] |= flagAlias
+		c.arena.addFlags(ph, flagAlias)
 		if fnName != "" {
 			c.fnValResolving[fnKey] = ph
 		}
@@ -1946,7 +1972,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						return 0, false
 					}
 					t := c.addIntersection(sigs...)
-					c.arena.dataB[ph] = t
+					c.arena.patchDataB(ph, t)
 					c.fnSymCache[fnKey] = t
 					if !c.drainPendingFnSubs() {
 						return 0, false
@@ -1969,7 +1995,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			c.pendingFnSubs = nil
 			return 0, false
 		}
-		c.arena.dataB[ph] = ft
+		c.arena.patchDataB(ph, ft)
 		c.valCache[decl] = ft
 		if fnName != "" {
 			c.fnSymCache[fnKey] = ft
@@ -2236,7 +2262,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					if inferredRet != invalidIRID {
 						if ft, ok := c.lowerSignatureType(f, init, nil, 0); ok {
 							st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
-							c.arena.elems[st+cnt] = inferredRet
+							c.arena.patchElem(st+cnt, inferredRet)
 							c.valCache[decl] = ft
 							return ft, true
 						}
@@ -2431,7 +2457,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		} else if len(ast.GetExtendsHeritageClauseElements(decl)) > 0 {
 			// If class extends Error (directly or via JOSEError), keep Error base if no members overrode it.
 			if int(instNom) < len(c.arena.kinds) && c.arena.kinds[instNom] == tkNominal && c.arena.dataB[instNom] == c.tObject {
-				c.arena.dataB[instNom] = c.tError
+				c.arena.patchDataB(instNom, c.tError)
 			}
 		}
 		// Check if class has an explicit constructor; otherwise default to Error-compatible constructor.
@@ -2441,7 +2467,7 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 				if ft, ok := c.lowerSignatureType(f, m, nil, 0); ok {
 					// Patch return type of constructor to instNom
 					st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
-					c.arena.elems[st+cnt] = instNom
+					c.arena.patchElem(st+cnt, instNom)
 					ctorTID = ft
 				}
 				break
@@ -2659,7 +2685,7 @@ func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
 			return 0, false
 		}
 		enumTag := c.internNominal("enum:"+decl.Name().Text()+"."+em.Name().Text(), mt, invalidIRID)
-		c.arena.flags[enumTag] |= flagAlias
+		c.arena.addFlags(enumTag, flagAlias)
 		pKeys = append(pKeys, kid)
 		pTIDs = append(pTIDs, enumTag)
 		pFlags = append(pFlags, flagReadonly)
@@ -2712,7 +2738,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			if !ok {
 				return false
 			}
-			c.arena.dataB[placeholder] = tid
+			c.arena.patchDataB(placeholder, tid)
 		case ast.KindTypeAliasDeclaration:
 			if reqUse != 0 && hasUnusedTypeParam(stmt) {
 				return false
@@ -2722,7 +2748,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 				return false
 			}
 			placeholder := c.internNominal("alias:"+decl.Name().Text()+"."+stmt.Name().Text(), invalidIRID, invalidIRID)
-			c.arena.flags[placeholder] |= flagAlias
+			c.arena.addFlags(placeholder, flagAlias)
 			if stmt.Type().Kind == ast.KindConditionalType {
 				placeholder = c.tNever
 			}
@@ -2734,7 +2760,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 				return false
 			}
 			if placeholder != c.tNever {
-				c.arena.dataB[placeholder] = tid
+				c.arena.patchDataB(placeholder, tid)
 			}
 		case ast.KindExportDeclaration:
 			ed := stmt.AsExportDeclaration()
@@ -3536,7 +3562,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		}
 		if ft, ok := c.moduleVals[fn.Name().Text()]; ok && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
 			st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
-			c.arena.elems[st+cnt] = retT
+			c.arena.patchElem(st+cnt, retT)
 		}
 	}
 	return true

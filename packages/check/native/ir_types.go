@@ -158,7 +158,8 @@ func (c *irModuleChecker) addIntersection(members ...uint32) uint32 {
 		return c.tNever
 	}
 	hasAny := false
-	filtered := make([]uint32, 0, len(members))
+	var buf [8]uint32
+	filtered := slices.Grow(buf[:0], len(members))
 	for _, m := range members {
 		if m == c.tNever {
 			return c.tNever
@@ -578,7 +579,7 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 			copy(params, c.arena.elems[st:st+cnt])
 			oldFl := c.arena.flags[pt]
 			pt = c.addFuncType(params, c.arena.masks[pt], tid, oldFl&flagRest != 0)
-			c.arena.flags[pt] |= oldFl & (flagMethod | flagAnyFunc)
+			c.arena.addFlags(pt, oldFl&(flagMethod|flagAnyFunc))
 		}
 	}
 	return pt, true
@@ -914,9 +915,9 @@ func (c *irModuleChecker) initStdlibTypes() {
 	u8SetArg := c.addUnion(c.tUint8Array, c.arena.addNode(tkArray, flagReadonly, 0, c.tNumber, 0))
 	u8SliceFn := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
 	st := c.arena.dataA[u8Base]
-	c.arena.propTypes[st+4] = c.addFuncType([]uint32{u8SetArg, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false)
-	c.arena.propTypes[st+5] = u8SliceFn
-	c.arena.propTypes[st+6] = u8SliceFn
+	c.arena.patchProp(st+4, c.addFuncType([]uint32{u8SetArg, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tVoid, false))
+	c.arena.patchProp(st+5, u8SliceFn)
+	c.arena.patchProp(st+6, u8SliceFn)
 
 	// Error
 	ctorProp := c.addIntersection(
@@ -1177,7 +1178,7 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 				changed = append([]uint32(nil), signatures...)
 			}
 			nf := c.addFuncType(c.arena.elems[start:start+count], c.arena.masks[fn], newRet, c.arena.flags[fn]&flagRest != 0)
-			c.arena.flags[nf] |= c.arena.flags[fn] & (flagMethod | flagAnyFunc)
+			c.arena.addFlags(nf, c.arena.flags[fn]&(flagMethod|flagAnyFunc))
 			if tps := c.fnTypeParams[fn]; len(tps) > 0 {
 				c.fnTypeParams[nf] = tps
 			}
@@ -1204,6 +1205,63 @@ func (c *irModuleChecker) copyTypeEnv() map[string]uint32 {
 		env[k] = v
 	}
 	return env
+}
+
+// 単純な型参照の構文だけを記録する。型変数、制約、具体化の結果は毎回引き直す。
+type plainReference struct {
+	file *ast.SourceFile
+	decl *ast.Node
+	args []string
+}
+
+func (c *irModuleChecker) cachedReference(f *ast.SourceFile, n *ast.Node, name string, depth int) (uint32, bool) {
+	if depth+4 > 160 || f == nil || f.IsDeclarationFile {
+		return 0, false
+	}
+	ref, known := c.plainRefs[n]
+	if !known {
+		if c.plainRefs == nil {
+			c.plainRefs = make(map[*ast.Node]*plainReference)
+		}
+		c.plainRefs[n] = nil
+		sym := f.Locals[name]
+		if sym == nil || len(sym.Declarations) != 1 {
+			return 0, false
+		}
+		decl := sym.Declarations[0]
+		if decl.Kind != ast.KindTypeAliasDeclaration || len(decl.TypeParameters()) > 6 || len(n.TypeArguments()) > len(decl.TypeParameters()) {
+			return 0, false
+		}
+		entry := c.exportDeclCache[exportDeclKey{file: f, name: name}]
+		if entry.decl != decl || entry.file != f {
+			return 0, false
+		}
+		ref = &plainReference{file: f, decl: decl}
+		for _, arg := range n.TypeArguments() {
+			if arg.Kind != ast.KindTypeReference || len(arg.TypeArguments()) != 0 || !ast.IsIdentifier(arg.AsTypeReferenceNode().TypeName) {
+				return 0, false
+			}
+			ref.args = append(ref.args, arg.AsTypeReferenceNode().TypeName.Text())
+		}
+		c.plainRefs[n] = ref
+	}
+	if ref == nil || ref.file != f || (f == c.file && c.imported[name] != nil) {
+		return 0, false
+	}
+	if _, active := c.resolving[ref.decl]; active {
+		return 0, false
+	}
+	var args [6]uint32
+	for i, arg := range ref.args {
+		id, ok := c.typeParamEnv[arg]
+		if !ok {
+			return 0, false
+		}
+		args[i] = id
+	}
+	var key genericCacheKey
+	var usable bool
+	return c.cachedInstantiation(f, ref.decl, n.TypeArguments(), args[:len(ref.decl.TypeParameters())], &key, &usable)
 }
 
 func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth int) (uint32, bool) {
@@ -1259,6 +1317,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if ast.IsIdentifier(ref.TypeName) {
 			if tid, ok := c.typeParamEnv[ref.TypeName.Text()]; ok {
 				return tid, true
+			}
+			if len(n.TypeArguments()) >= 3 {
+				if id, ok := c.cachedReference(f, n, ref.TypeName.Text(), depth); ok {
+					return id, true
+				}
 			}
 		}
 	}
@@ -2545,7 +2608,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 					copy(params, c.arena.elems[st:st+cnt])
 					oldFl := c.arena.flags[el]
 					el = c.addFuncType(params, c.arena.masks[el], objT, oldFl&flagRest != 0)
-					c.arena.flags[el] |= oldFl & (flagMethod | flagAnyFunc)
+					c.arena.addFlags(el, oldFl&(flagMethod|flagAnyFunc))
 				}
 			}
 			if pf&flagOptional != 0 {
@@ -2725,7 +2788,8 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		c.guardedDepth++
 		defer func() { c.guardedDepth-- }()
 		elems := n.AsTupleTypeNode().Elements.Nodes
-		members := make([]uint32, 0, len(elems))
+		var tupleBuf [24]uint32
+		members := slices.Grow(tupleBuf[:0], len(elems))
 		minReq := uint64(0)
 		hasOpt := false
 		hasRest := false
@@ -2848,11 +2912,26 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				return id, true
 			}
 		}
+		// 長い固定長タプルも要素IDの列が完全に一致する場合だけ共有する。
+		var tupleKey [24 * 4]byte
+		if tFlag == 0 && len(members) > 4 && len(members) <= 24 {
+			for i, t := range members {
+				binary.LittleEndian.PutUint32(tupleKey[i*4:], t)
+			}
+			if id, ok := c.fixedTuples[string(tupleKey[:len(members)*4])]; ok {
+				return id, true
+			}
+		}
 		start := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, members...)
 		id := c.arena.addNode(tkTuple, tFlag, tMask, start, uint32(len(members)))
 		if len(members) <= 4 {
 			c.genericCache[key] = id
+		} else if tFlag == 0 && len(members) <= 24 {
+			if c.fixedTuples == nil {
+				c.fixedTuples = make(map[string]uint32)
+			}
+			c.fixedTuples[string(tupleKey[:len(members)*4])] = id
 		}
 		return id, true
 	case ast.KindFunctionType:
@@ -2862,17 +2941,21 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 	case ast.KindConstructorType:
 		return c.lowerSignatureType(f, n, n.AsConstructorTypeNode().Type, depth+1)
 	case ast.KindTypeLiteral:
+		if id, ok := c.typeCache[n]; ok && (len(n.Members()) == 0 || depth <= 156) {
+			return id, true
+		}
 		if len(n.Members()) == 0 {
-			if id, ok := c.typeCache[n]; ok {
-				return id, true
-			}
 			id := c.addRecordKeys(nil, nil, nil)
 			c.typeCache[n] = id
 			return id, true
 		}
 		c.guardedDepth++
 		defer func() { c.guardedDepth-- }()
-		return c.lowerMembers(f, n.Members(), depth+1)
+		id, ok := c.lowerMembers(f, n.Members(), depth+1)
+		if ok && n.Parent != nil && n.Parent.Kind == ast.KindConditionalType && n.Parent.AsConditionalTypeNode().ExtendsType == n && closedRecordLiteral(n, 2) {
+			c.typeCache[n] = id
+		}
+		return id, ok
 	case ast.KindTypeReference:
 		ref := n.AsTypeReferenceNode()
 		if ast.IsQualifiedName(ref.TypeName) {
@@ -3146,7 +3229,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			}
 			rec := c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0})
 			if valT == c.tAny && c.arena.isSubtype(propKeyT, keyT, 32) {
-				c.arena.flags[rec] |= flagMappedPropKeyAny
+				c.arena.addFlags(rec, flagMappedPropKeyAny)
 			}
 			return rec, true
 		}
@@ -3272,7 +3355,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 					},
 					[]uint8{0, 0, 0, 0},
 				)
-				c.arena.dataB[wmNom] = wmRec
+				c.arena.patchDataB(wmNom, wmRec)
 				return wmNom, true
 			}
 		}
@@ -3332,7 +3415,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			[]uint8{0, 0, flagReadonly, 0, 0, 0},
 		)
-		c.arena.dataB[rsNom] = rsRec
+		c.arena.patchDataB(rsNom, rsRec)
 		return rsNom, true
 	case "WritableStreamDefaultWriter":
 		elemT := c.tAny
@@ -3444,7 +3527,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			[]uint8{0, flagOptional, flagOptional, 0},
 		)
-		c.arena.dataB[genNom] = genRec
+		c.arena.patchDataB(genNom, genRec)
 		return genNom, true
 	case "Date":
 		if len(typeArgs) == 0 {
@@ -3594,7 +3677,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			make([]uint8, 22),
 		)
-		c.arena.dataB[reqNom] = reqRec
+		c.arena.patchDataB(reqNom, reqRec)
 		return reqNom, true
 	case "Response":
 		hdrT, _ := c.lowerBuiltinTypeRef(f, "Headers", nil, depth+1)
@@ -3619,8 +3702,8 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				0, 0, 0, 0, 0, 0, 0,
 			},
 		)
-		c.arena.dataB[resNom] = resRec
-		c.arena.flags[resNom] |= flagAlias
+		c.arena.patchDataB(resNom, resRec)
+		c.arena.addFlags(resNom, flagAlias)
 		return resNom, true
 	case "ArrayBufferView":
 		if len(typeArgs) <= 1 {
@@ -3739,7 +3822,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			make([]uint8, 10),
 		)
 		nom := c.internNominal(name, nodeRec, invalidIRID)
-		c.arena.flags[nom] |= flagAlias
+		c.arena.addFlags(nom, flagAlias)
 		return nom, true
 	case "Element", "HTMLElement", "SVGElement", "DocumentFragment",
 		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
@@ -3788,7 +3871,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		)
 		nom := c.internNominal(name, elRec, invalidIRID)
 		if name == "Element" || name == "Node" {
-			c.arena.flags[nom] |= flagAlias
+			c.arena.addFlags(nom, flagAlias)
 		}
 		return nom, true
 	case "Event", "CustomEvent", "SubmitEvent", "MouseEvent", "KeyboardEvent", "InputEvent", "FocusEvent":
@@ -3855,7 +3938,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 	case "Function":
 		if len(typeArgs) == 0 {
 			ft := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true)
-			c.arena.flags[ft] |= flagAnyFunc
+			c.arena.addFlags(ft, flagAnyFunc)
 			return ft, true
 		}
 	case "PropertyKey":
@@ -4225,7 +4308,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			tt, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
 			if ok {
 				nom := c.internNominal("ThisType", c.addRecordKeys(nil, nil, nil), tt)
-				c.arena.flags[nom] |= flagAlias
+				c.arena.addFlags(nom, flagAlias)
 				return nom, true
 			}
 		}
@@ -4308,7 +4391,7 @@ func (c *irModuleChecker) makeSetType(vt uint32) uint32 {
 		},
 		[]uint8{flagReadonly, 0, 0, 0, 0, 0, 0, 0, 0},
 	)
-	c.arena.dataB[setNom] = setRec
+	c.arena.patchDataB(setNom, setRec)
 	return setNom
 }
 
@@ -4345,14 +4428,21 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 			}
 		}()
-		sigPrefix := "sig:"
+		// 同じ位置の型変数はシグネチャ間で同一の記号を使う。
+		syms := &c.signatureSymbols
+		prefix := "sig:"
 		if sigNode.Kind == ast.KindConstructorType {
-			sigPrefix = "ctor:"
+			syms = &c.constructorSymbols
+			prefix = "ctor:"
 		}
+		for len(*syms) < len(tps) {
+			*syms = append(*syms, c.internKey(prefix+strconv.Itoa(len(*syms))))
+		}
+		symbols := *syms
 		// Pass 1: bind placeholder type params so forward-referenced constraints like `<K extends T['type'], T extends { type: string }>` resolve.
 		ownTPs = make([]uint32, 0, len(tps))
 		for idxTP, tp := range tps {
-			pid := c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), invalidIRID)
+			pid := c.internTypeParam(symbols[idxTP], invalidIRID)
 			newEnv[tp.Name().Text()] = pid
 		}
 		var doneBuf [32]bool
@@ -4375,7 +4465,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				allDone = false
 				if ct, ok := c.lowerTypeNode(f, tp.AsTypeParameterDeclaration().Constraint, depth+1); ok {
 					conTIDs[i] = ct
-					newEnv[tp.Name().Text()] = c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(i)), ct)
+					newEnv[tp.Name().Text()] = c.internTypeParam(symbols[i], ct)
 					conDone[i] = true
 					progress = true
 				}
@@ -4404,7 +4494,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 				continue
 			}
-			tpID := c.internTypeParam(c.internKey(sigPrefix+strconv.Itoa(idxTP)), constraintTID)
+			tpID := c.internTypeParam(symbols[idxTP], constraintTID)
 			newEnv[tp.Name().Text()] = tpID
 			ownTPs = append(ownTPs, tpID)
 		}
@@ -4563,7 +4653,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 		if pd.DotDotDotToken != nil {
 			if p.Type() != nil && p.Type().Kind == ast.KindInferType && int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTypeParam && c.arena.dataB[pt] == invalidIRID {
-				c.arena.dataB[pt] = c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+				c.arena.patchDataB(pt, c.arena.addNode(tkArray, 0, 0, c.tAny, 0))
 			}
 			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTuple {
 				// Unpack tuple rest parameter `...args: [A, B?]` or variadic `[...M, H]` into parameters.
@@ -4654,7 +4744,7 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 	}
 	fnTID := c.addFuncType(pTIDs, req, rt, hasRest)
 	if sigNode.Kind == ast.KindMethodSignature || sigNode.Kind == ast.KindMethodDeclaration {
-		c.arena.flags[fnTID] |= flagMethod
+		c.arena.addFlags(fnTID, flagMethod)
 	}
 	if len(ownTPs) > 0 {
 		if c.fnTypeParams == nil {
@@ -4951,7 +5041,7 @@ func (c *irModuleChecker) substTypeMemo(t uint32, subst map[uint32]uint32, memo 
 				nps = params
 			}
 			nf := c.addFuncType(nps, c.arena.masks[t], nret, c.arena.flags[t]&flagRest != 0)
-			c.arena.flags[nf] |= c.arena.flags[t] & (flagMethod | flagAnyFunc)
+			c.arena.addFlags(nf, c.arena.flags[t]&(flagMethod|flagAnyFunc))
 			if tps := c.fnTypeParams[t]; len(tps) > 0 {
 				c.fnTypeParams[nf] = tps
 			}
@@ -5045,10 +5135,32 @@ func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32
 	return 0, false
 }
 
+// 型引数、this、計算されたキーに依存しないプロパティだけを共有する。
+func closedRecordLiteral(n *ast.Node, remaining int) bool {
+	if remaining == 0 {
+		return false
+	}
+	for _, m := range n.Members() {
+		if m.Kind != ast.KindPropertySignature || !ast.IsIdentifier(m.Name()) || m.Type() == nil {
+			return false
+		}
+		switch m.Type().Kind {
+		case ast.KindAnyKeyword, ast.KindUnknownKeyword, ast.KindStringKeyword, ast.KindNumberKeyword, ast.KindBooleanKeyword:
+		case ast.KindTypeLiteral:
+			if !closedRecordLiteral(m.Type(), remaining-1) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, depth int) (uint32, bool) {
-	var pKeys []uint32
-	var pTIDs []uint32
-	var pFlags []uint8
+	var keys, types [8]uint32
+	var flags [8]uint8
+	pKeys, pTIDs, pFlags := keys[:0], types[:0], flags[:0]
 	propSeen := map[uint32]bool{}
 	var strIdxVal uint32 = invalidIRID
 	for _, m := range members {
@@ -5163,7 +5275,7 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			}
 		}
 	}
-	if len(pKeys) > 0 {
+	if len(pKeys) > 0 && slices.Contains(pKeys, c.internKey("__call")) {
 		callKey := c.internKey("__call")
 		var callTIDs []uint32
 		var restKeys, restTIDs []uint32
@@ -5305,7 +5417,7 @@ func (c *irModuleChecker) makeAsyncGenerator(tArg, retArg, argTID uint32) uint32
 		},
 		[]uint8{0, flagOptional, flagOptional, 0},
 	)
-	c.arena.dataB[genNom] = genRec
+	c.arena.patchDataB(genNom, genRec)
 	return genNom
 }
 
@@ -5337,7 +5449,7 @@ func (c *irModuleChecker) makeIteratorObject(tArg uint32) uint32 {
 		},
 		[]uint8{0, flagOptional, flagOptional, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 	)
-	c.arena.dataB[iterNom] = c.addIntersection(iterRec, c.internNominal("Iterable", invalidIRID, tArg))
+	c.arena.patchDataB(iterNom, c.addIntersection(iterRec, c.internNominal("Iterable", invalidIRID, tArg)))
 	return iterNom
 }
 
@@ -5907,6 +6019,12 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 		return 0, false
 	}
 	switch n.Kind {
+	case ast.KindArrayType:
+		if n.AsArrayTypeNode().ElementType.Kind == ast.KindAnyKeyword {
+			id, ok := c.genericCache[genericCacheKey{n: -101, a0: c.tAny}]
+			return id, ok
+		}
+		return 0, false
 	case ast.KindAnyKeyword:
 		return c.tAny, true
 	case ast.KindUnknownKeyword:
@@ -5919,11 +6037,6 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 			return 0, false
 		}
 		name := ref.TypeName.Text()
-		for _, tp := range bound {
-			if tp.Name().Text() == name {
-				return 0, false
-			}
-		}
 		if _, ok := c.typeParamEnv[name]; ok {
 			return 0, false
 		}
@@ -5932,10 +6045,24 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 				return 0, false
 			}
 		}
-		decl := c.exportDeclCache[exportDeclKey{file: f, name: name}].decl
-		if decl == nil || f.Locals[name] == nil || len(f.Locals[name].Declarations) != 1 || f.Locals[name].Declarations[0] != decl ||
-			(decl.Kind != ast.KindTypeAliasDeclaration && decl.Kind != ast.KindInterfaceDeclaration) {
-			return 0, false
+		// 制約と既定型の構文ごとに、先行する型引数との名前衝突と宣言の一意性を確認する。
+		entry := c.bindingDecls[n]
+		decl := entry.decl
+		if entry.file != f {
+			for _, tp := range bound {
+				if tp.Name().Text() == name {
+					return 0, false
+				}
+			}
+			decl = c.exportDeclCache[exportDeclKey{file: f, name: name}].decl
+			if decl == nil || f.Locals[name] == nil || len(f.Locals[name].Declarations) != 1 || f.Locals[name].Declarations[0] != decl ||
+				(decl.Kind != ast.KindTypeAliasDeclaration && decl.Kind != ast.KindInterfaceDeclaration) {
+				return 0, false
+			}
+			if c.bindingDecls == nil {
+				c.bindingDecls = make(map[*ast.Node]exportDeclVal)
+			}
+			c.bindingDecls[n] = exportDeclVal{decl, f}
 		}
 		args := n.TypeArguments()
 		if len(args) == 0 {
@@ -5951,6 +6078,42 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 		}
 	}
 	return 0, false
+}
+
+// 既定値を補い、既存の具体化を使える場合も必ず現在の制約を検査する。
+func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.Node, typeArgs []*ast.Node, args []uint32, key *genericCacheKey, usable *bool) (uint32, bool) {
+	tps := decl.TypeParameters()
+	var constraints [6]uint32
+	for i, tp := range tps {
+		param := tp.AsTypeParameterDeclaration()
+		var ok bool
+		if i >= len(typeArgs) {
+			args[i], ok = c.simpleBinding(file, param.DefaultType, tps[:i])
+			if !ok {
+				return 0, false
+			}
+		}
+		if param.Constraint != nil {
+			constraints[i], ok = c.simpleBinding(file, param.Constraint, tps[:i])
+			if !ok || int(args[i]) >= len(c.arena.kinds) || (c.arena.kinds[args[i]] == tkTypeParam && c.arena.flags[args[i]]&flagOptional != 0 && c.arena.dataB[args[i]] == invalidIRID) {
+				return 0, false
+			}
+		}
+	}
+	*key, *usable = c.instantiationKey(decl, args, typeArgs)
+	if !*usable {
+		return 0, false
+	}
+	id, ok := c.genericCache[*key]
+	if !ok || id == invalidIRID {
+		return 0, false
+	}
+	for i, tp := range tps {
+		if tp.AsTypeParameterDeclaration().Constraint != nil && !c.arena.isSubtype(args[i], constraints[i], 64) {
+			return 0, false
+		}
+	}
+	return id, true
 }
 
 func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
@@ -6060,41 +6223,8 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		// 束縛の副作用がない場合も、キャッシュを返す前に各制約を検証する。
 		// 参照、宣言、明示引数の3段階が通常の深さ上限に収まる場合に限る。
 		if len(tps) <= 6 && depth+3 <= 160 && len(c.arena.kinds) <= 524288 {
-			var constraints [6]uint32
-			args := loweredBuf[:len(tps)]
-			plain := true
-			for i, tp := range tps {
-				param := tp.AsTypeParameterDeclaration()
-				if i >= len(loweredArgs) {
-					args[i], plain = c.simpleBinding(declFile, param.DefaultType, tps[:i])
-					if !plain {
-						break
-					}
-				}
-				if param.Constraint != nil {
-					constraints[i], plain = c.simpleBinding(declFile, param.Constraint, tps[:i])
-					if !plain || int(args[i]) >= len(c.arena.kinds) || (c.arena.kinds[args[i]] == tkTypeParam && c.arena.flags[args[i]]&flagOptional != 0 && c.arena.dataB[args[i]] == invalidIRID) {
-						plain = false
-						break
-					}
-				}
-			}
-			if plain {
-				gKey, useGenericCache = c.instantiationKey(decl, args, typeArgs)
-				if useGenericCache {
-					if cached, ok := c.genericCache[gKey]; ok && cached != invalidIRID {
-						valid := true
-						for i, tp := range tps {
-							if tp.AsTypeParameterDeclaration().Constraint != nil && !c.arena.isSubtype(args[i], constraints[i], 64) {
-								valid = false
-								break
-							}
-						}
-						if valid {
-							return cached, true
-						}
-					}
-				}
+			if cached, ok := c.cachedInstantiation(declFile, decl, typeArgs, loweredBuf[:len(tps)], &gKey, &useGenericCache); ok {
+				return cached, true
 			}
 		}
 		if c.typeParamEnv == nil {
@@ -6165,7 +6295,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				}
 				if int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
 					c.arena.flags[argTID]&flagOptional != 0 && c.arena.dataB[argTID] == invalidIRID {
-					c.arena.dataB[argTID] = constraintTID
+					c.arena.patchDataB(argTID, constraintTID)
 					if i < len(typeArgs) && typeArgs[i].Kind == ast.KindInferType {
 						key := genericCacheKey{decl: typeArgs[i], n: -300, a0: constraintTID}
 						if cached, ok := c.genericCache[key]; ok {
@@ -6248,7 +6378,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			placeholder = c.arena.addNode(tkNominal, flagAlias, uint64(invalidIRID), nomID, invalidIRID)
 		} else {
 			placeholder = c.internNominal("alias:"+name, invalidIRID, invalidIRID)
-			c.arena.flags[placeholder] |= flagAlias
+			c.arena.addFlags(placeholder, flagAlias)
 		}
 		prevResolving, hadPrevResolving := c.resolving[decl]
 		c.resolving[decl] = placeholder
@@ -6282,7 +6412,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			return 0, false
 		}
 		if placeholder != c.tNever {
-			c.arena.dataB[placeholder] = tid
+			c.arena.patchDataB(placeholder, tid)
 		}
 		if c.cycleBreakGen == prevCycleBreak || len(c.resolving) == 0 {
 			if len(typeArgs) == 0 && len(tps) == 0 {
@@ -6362,10 +6492,10 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		// Patch placeholder's base to recTID so recursive references resolve structurally too.
 		if placeholder != c.tNever {
-			c.arena.dataB[placeholder] = recTID
+			c.arena.patchDataB(placeholder, recTID)
 			if declFile != nil && !declFile.IsDeclarationFile &&
 				int(recTID) < len(c.arena.kinds) && c.arena.kinds[recTID] == tkRecord {
-				c.arena.flags[placeholder] |= flagAlias
+				c.arena.addFlags(placeholder, flagAlias)
 			}
 		}
 		if !c.drainPendingConstraintSubs() {
@@ -6609,8 +6739,8 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		if len(parts) > 0 {
 			con := c.addIntersection(parts...)
-			c.arena.dataB[classThisTP] = con
-			c.arena.dataB[placeholder] = con
+			c.arena.patchDataB(classThisTP, con)
+			c.arena.patchDataB(placeholder, con)
 		}
 		for _, m := range decl.Members() {
 			if m.Kind != ast.KindMethodDeclaration || hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindPrivateKeyword) {
@@ -6624,7 +6754,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				addClassProp(c.internKey(md.Name().Text()), ft, 0, true)
 			}
 		}
-		c.arena.dataB[classThisTP] = placeholder
+		c.arena.patchDataB(classThisTP, placeholder)
 		c.currentThisTID = prevThis
 		c.currentThisPH = prevThisPH
 		delete(c.resolving, decl)
@@ -6633,7 +6763,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		if len(baseChain) > 0 {
 			base := c.addIntersection(baseChain...)
-			c.arena.dataB[placeholder] = base
+			c.arena.patchDataB(placeholder, base)
 		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
@@ -6686,7 +6816,7 @@ func (c *irModuleChecker) bindDeclTypeParams(f *ast.SourceFile, tps []*ast.Node)
 			allDone = false
 			if ct, ok := c.lowerTypeNode(f, tp.AsTypeParameterDeclaration().Constraint, 0); ok {
 				conTIDs[i] = ct
-				c.arena.dataB[placeholders[i]] = ct
+				c.arena.patchDataB(placeholders[i], ct)
 				conDone[i] = true
 				progress = true
 			}
@@ -6714,7 +6844,7 @@ func (c *irModuleChecker) bindDeclTypeParams(f *ast.SourceFile, tps []*ast.Node)
 				return nil, false
 			}
 		}
-		c.arena.dataB[placeholders[i]] = constraintTID
+		c.arena.patchDataB(placeholders[i], constraintTID)
 	}
 	return prev, true
 }
@@ -6865,10 +6995,8 @@ func (c *irModuleChecker) lowerNamespaceMemberType(callerFile, mFile *ast.Source
 				return 0, false
 			}
 		}
-		newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
-		for k, v := range prevEnv {
-			newEnv[k] = v
-		}
+		newEnv := c.copyTypeEnv()
+		defer func() { c.envPool = append(c.envPool, newEnv) }()
 		c.typeParamEnv = newEnv
 		for i, tp := range tps {
 			tpDecl := tp.AsTypeParameterDeclaration()
@@ -7037,9 +7165,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if len(pKeys) > 0 {
 					prevThisCon = c.arena.dataB[ifaceThisTP]
 					if _, exists := seen[kid]; exists && prefixLen == 0 {
-						c.arena.dataB[ifaceThisTP] = c.addRecordKeys(pKeys, pTIDs, pFlags)
+						c.arena.patchDataB(ifaceThisTP, c.addRecordKeys(pKeys, pTIDs, pFlags))
 					} else {
-						c.arena.dataB[ifaceThisTP] = methodThis()
+						c.arena.patchDataB(ifaceThisTP, methodThis())
 					}
 					setThisCon = true
 				}
@@ -7059,7 +7187,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					c.methodOrigin[ft] = irMethodOrigin{methodEnv, file, m}
 				}
 				if setThisCon {
-					c.arena.dataB[ifaceThisTP] = prevThisCon
+					c.arena.patchDataB(ifaceThisTP, prevThisCon)
 				}
 				if !ok {
 					irTrace(file, "interface method %s failed", c.keyNames[kid])
@@ -7483,7 +7611,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		var prevB uint32
 		if hasPHSelf {
 			prevB = c.arena.dataB[phSelf]
-			c.arena.dataB[phSelf] = recTID
+			c.arena.patchDataB(phSelf, recTID)
 		}
 		for _, ds := range deferredSubs {
 			if !c.arena.isSubtype(ds.derived, ds.base, 64) {
@@ -7496,7 +7624,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					continue
 				}
 				if hasPHSelf {
-					c.arena.dataB[phSelf] = prevB
+					c.arena.patchDataB(phSelf, prevB)
 				}
 				irTrace(f, "lowerInterface %s deferred sub failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
 				c.traceRecDiff(ds.derived, ds.base, 0)
@@ -7513,7 +7641,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		resTID = c.addIntersection(parts...)
 	}
 	if !hasPHSelf {
-		c.arena.dataB[ifaceThisTP] = resTID
+		c.arena.patchDataB(ifaceThisTP, resTID)
 	}
 	return resTID, true
 }
@@ -7943,7 +8071,7 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 		}
 	}
 	if len(pKeys) > 0 {
-		c.arena.dataB[placeholder] = c.addRecordKeys(pKeys, pTIDs, pFlags)
+		c.arena.patchDataB(placeholder, c.addRecordKeys(pKeys, pTIDs, pFlags))
 	}
 	return placeholder, true
 }

@@ -2481,7 +2481,7 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				return 0, false
 			}
 			if int(vt) < len(f.c.arena.kinds) && f.c.arena.kinds[vt] == tkFunction {
-				f.c.arena.flags[vt] |= flagMethod
+				f.c.arena.addFlags(vt, flagMethod)
 			}
 			setProp(kid, vt, 0)
 		case ast.KindGetAccessor:

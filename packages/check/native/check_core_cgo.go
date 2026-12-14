@@ -2,6 +2,10 @@ package main
 
 /*
 #cgo CFLAGS: -std=c11 -O3 -I${SRCDIR}/csrc
+#cgo noescape pulsec_check_lookup_prop
+#cgo nocallback pulsec_check_lookup_prop
+#cgo noescape pulsec_check_is_subtype
+#cgo nocallback pulsec_check_is_subtype
 #include "Custard.h"
 #include "type-flow.h"
 #include "PulsecTypeIR.h"
@@ -214,8 +218,16 @@ const (
 	bopInstanceof uint8 = C.PULSEC_BOP_INSTANCEOF
 )
 
+type subtypeEntry struct {
+	src, dst uint32
+	gen      uint64
+	result   bool
+}
+
 // typeArena holds flat SoA type nodes for the verified F*/Pulse/PAL subtyping core.
 type typeArena struct {
+	gen       uint64
+	sub       []subtypeEntry
 	kinds     []uint8
 	flags     []uint8
 	masks     []uint64
@@ -237,12 +249,49 @@ func (a *typeArena) addNode(kind, flags uint8, mask uint64, da, db uint32) uint3
 	return id
 }
 
+// 公開された型の更新は必ずここを通し、更新前のCの判定を無効にする。
+func (a *typeArena) patchDataB(id, value uint32) {
+	if a.dataB[id] != value {
+		a.dataB[id] = value
+		a.gen++
+	}
+}
+
+func (a *typeArena) addFlags(id uint32, flags uint8) {
+	if a.flags[id]&flags != flags {
+		a.flags[id] |= flags
+		a.gen++
+	}
+}
+
+func (a *typeArena) patchElem(index, value uint32) {
+	a.elems[index] = value
+	a.gen++
+}
+
+func (a *typeArena) patchProp(index, value uint32) {
+	a.propTypes[index] = value
+	a.gen++
+}
+
 func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 	if len(a.kinds) == 0 {
 		return false
 	}
 	if fuel > 0 && fuel < 64 {
 		fuel = 64
+	}
+	// 新しい型の追加だけでは既存の型グラフは変わらない。標準の深さの判定だけを保存する。
+	var slot *subtypeEntry
+	if fuel == 64 && int(src) < len(a.kinds) && int(dst) < len(a.kinds) {
+		if a.sub == nil {
+			a.sub = make([]subtypeEntry, 1024)
+			a.gen++
+		}
+		slot = &a.sub[(src*31+dst)&1023]
+		if slot.gen == a.gen && slot.src == src && slot.dst == dst {
+			return slot.result
+		}
 	}
 	var ePtr, pkPtr, ptPtr *C.uint32_t
 	var pfPtr *C.uint8_t
@@ -254,7 +303,7 @@ func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 		ptPtr = (*C.uint32_t)(unsafe.Pointer(&a.propTypes[0]))
 		pfPtr = (*C.uint8_t)(unsafe.Pointer(&a.propFlags[0]))
 	}
-	return bool(C.pulsec_check_is_subtype(
+	result := bool(C.pulsec_check_is_subtype(
 		(*C.uint8_t)(unsafe.Pointer(&a.kinds[0])), C.uint32_t(len(a.kinds)),
 		(*C.uint8_t)(unsafe.Pointer(&a.flags[0])), C.uint32_t(len(a.flags)),
 		(*C.uint64_t)(unsafe.Pointer(&a.masks[0])), C.uint32_t(len(a.masks)),
@@ -271,6 +320,10 @@ func (a *typeArena) isSubtype(src, dst, fuel uint32) bool {
 		C.uint32_t(dst),
 		C.uint32_t(fuel),
 	))
+	if slot != nil {
+		*slot = subtypeEntry{src, dst, a.gen, result}
+	}
+	return result
 }
 
 func (a *typeArena) lookupProp(tid, keyID, fuel uint32) (uint32, uint8, bool) {

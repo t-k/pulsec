@@ -405,20 +405,20 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			retNode := md.Type
 			prevThisCon := c.arena.dataB[classThis]
 			if len(privKeys) > 0 {
-				c.arena.dataB[classThis] = c.addRecordKeys(privKeys, privTIDs, privFlags)
+				c.arena.patchDataB(classThis, c.addRecordKeys(privKeys, privTIDs, privFlags))
 			}
 			var ft uint32
 			if retNode != nil {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, retNode, 0)
-				c.arena.dataB[classThis] = prevThisCon
+				c.arena.patchDataB(classThis, prevThisCon)
 				if !ok {
 					return false
 				}
 			} else {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, nil, 0)
-				c.arena.dataB[classThis] = prevThisCon
+				c.arena.patchDataB(classThis, prevThisCon)
 				if !ok {
 					return false
 				}
@@ -455,7 +455,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					}
 					if infRet != 0 && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
 						fst, fcnt := c.arena.dataA[ft], c.arena.dataB[ft]
-						c.arena.elems[fst+fcnt] = infRet
+						c.arena.patchElem(fst+fcnt, infRet)
 					}
 				}
 			}
@@ -668,7 +668,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	}
 	instRec := c.addRecordKeys(pubKeys, pubTIDs, pubFlags)
 	privRec := c.addRecordKeys(privKeys, privTIDs, privFlags)
-	c.arena.dataB[nomTID] = instRec
+	c.arena.patchDataB(nomTID, instRec)
 
 	// Verify `implements` clauses via verified PulsecTypeIR.isSubtype!
 	var implIfaces []uint32
@@ -682,9 +682,9 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			return false
 		}
 		prevConstraint := c.arena.dataB[classThis]
-		c.arena.dataB[classThis] = c.internNominal(nameNode.Text(), ifaceTID, invalidIRID)
+		c.arena.patchDataB(classThis, c.internNominal(nameNode.Text(), ifaceTID, invalidIRID))
 		okImpl := c.arena.isSubtype(instRec, ifaceTID, 32)
-		c.arena.dataB[classThis] = prevConstraint
+		c.arena.patchDataB(classThis, prevConstraint)
 		if !okImpl {
 			if irTraceEnabled && int(ifaceTID) < len(c.arena.kinds) && c.arena.kinds[ifaceTID] == tkRecord {
 				ist, icnt := c.arena.dataA[ifaceTID], c.arena.dataB[ifaceTID]
@@ -711,7 +711,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		for _, ifaceTID := range implIfaces {
 			baseWithImpls = c.addIntersection(baseWithImpls, ifaceTID)
 		}
-		c.arena.dataB[nomTID] = baseWithImpls
+		c.arena.patchDataB(nomTID, baseWithImpls)
 	}
 
 	c.classInfos[name] = &irClassInfo{
@@ -828,7 +828,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 						pst, pcnt := c.arena.dataA[info.instRec], c.arena.dataB[info.instRec]
 						for pi := uint32(0); pi < pcnt; pi++ {
 							if c.arena.propKeys[pst+pi] == kid {
-								c.arena.propTypes[pst+pi] = initT
+								c.arena.patchProp(pst+pi, initT)
 								clear(c.argMemo)
 								break
 							}
@@ -986,7 +986,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
 					for _, rec := range []uint32{info.instRec, info.privRec} {
 						if mt, _, okM := c.arena.lookupProp(rec, kid, 8); okM && int(mt) < len(c.arena.kinds) && c.arena.kinds[mt] == tkFunction {
-							c.arena.elems[c.arena.dataA[mt]+c.arena.dataB[mt]] = infRet
+							c.arena.patchElem(c.arena.dataA[mt]+c.arena.dataB[mt], infRet)
 						}
 					}
 				}
