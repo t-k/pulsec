@@ -44,6 +44,21 @@ PulsecTypeIR_leaf_subtype(
   uint32_t db2
 );
 
+uint32_t
+PulsecTypeIR_find_inter_prop(
+  uint8_t *kinds,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t da1,
+  uint32_t da2,
+  uint32_t target_key
+);
+
 bool PulsecTypeIR_readonly_compat(uint8_t src_flags, uint8_t dst_flags);
 
 bool

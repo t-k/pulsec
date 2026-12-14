@@ -4363,6 +4363,34 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						if !isLastCand {
 							continue
 						}
+						if uint64(len(argTIDs)) >= req && (hasRest || len(argTIDs) <= len(pTIDs)) {
+							anyBad := false
+							allSup := true
+							for ai, at := range argTIDs {
+								var pt uint32
+								if ai < len(pTIDs) {
+									pt = pTIDs[ai]
+								} else if hasRest && len(pTIDs) > 0 {
+									pt = pTIDs[len(pTIDs)-1]
+								} else {
+									allSup = false
+									break
+								}
+								if !f.c.arena.isSubtype(at, pt, 32) {
+									anyBad = true
+									if ai >= len(args) || (!f.c.suppressesLine(args[ai]) && !f.c.suppressesLine(ce.AsNode())) {
+										allSup = false
+										break
+									}
+								}
+							}
+							if anyBad && allSup {
+								if ce.QuestionDotToken != nil {
+									return f.c.addUnion(rt, f.c.tUndefined), true
+								}
+								return rt, true
+							}
+						}
 						if len(explicitArgs) > 0 {
 							return 0, false
 						}

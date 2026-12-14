@@ -115,13 +115,6 @@ bool PulsecStmtCheck_range_fits(uint32_t start, uint32_t len, uint32_t limit)
   return !(start > limit) && len <= limit - start;
 }
 
-bool PulsecStmtCheck_readonly_compat(uint8_t src_flags, uint8_t dst_flags)
-{
-  bool dst_ro = ((uint32_t)dst_flags & 1U & 0xFFU) != 0U;
-  bool src_mut = ((uint32_t)src_flags & 1U & 0xFFU) == 0U;
-  return dst_ro || src_mut;
-}
-
 uint32_t
 PulsecStmtCheck_find_prop(
   uint32_t *prop_keys,
@@ -152,6 +145,75 @@ PulsecStmtCheck_find_prop(
     }
     return found;
   }
+}
+
+uint32_t
+PulsecStmtCheck_find_inter_prop(
+  uint8_t *kinds,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t da1,
+  uint32_t da2,
+  uint32_t target_key
+)
+{
+  if (!PulsecStmtCheck_range_fits(da1, da2, n_elems))
+    return 0xffffffffU;
+  else
+  {
+    uint32_t mj = 0U;
+    uint32_t found = 0xffffffffU;
+    while (true)
+    {
+      uint32_t __anf1 = mj;
+      uint32_t __anf0 = found;
+      if (!(__anf1 < da2 && __anf0 == 0xffffffffU))
+        break;
+      uint32_t curm = mj;
+      uint32_t mem0 = elems[(size_t)(da1 + curm)];
+      uint32_t fidx;
+      if (PulsecStmtCheck_valid_type_id(mem0, n_types))
+      {
+        uint8_t mk0 = kinds[(size_t)mem0];
+        uint32_t mb0 = data_b[(size_t)mem0];
+        uint32_t mem;
+        if
+        (
+          (mk0 == 11U || mk0 == 12U) && mb0 != 0xffffffffU &&
+            PulsecStmtCheck_valid_type_id(mb0,
+              n_types)
+        )
+          mem = mb0;
+        else
+          mem = mem0;
+        uint8_t mk = kinds[(size_t)mem];
+        uint32_t ma = data_a[(size_t)mem];
+        uint32_t mb = data_b[(size_t)mem];
+        if (mk == 9U)
+          fidx = PulsecStmtCheck_find_prop(prop_keys, n_props, ma, mb, target_key);
+        else
+          fidx = 0xffffffffU;
+      }
+      else
+        fidx = 0xffffffffU;
+      if (fidx != 0xffffffffU)
+        found = fidx;
+      mj = curm + 1U;
+    }
+    return found;
+  }
+}
+
+bool PulsecStmtCheck_readonly_compat(uint8_t src_flags, uint8_t dst_flags)
+{
+  bool dst_ro = ((uint32_t)dst_flags & 1U & 0xFFU) != 0U;
+  bool src_mut = ((uint32_t)src_flags & 1U & 0xFFU) == 0U;
+  return dst_ro || src_mut;
 }
 
 bool
@@ -445,6 +507,94 @@ PulsecStmtCheck_is_subtype_coind(
             co_s4,
             co_d4,
             next_fuel);
+      else if
+      (
+        ka == 8U && kb == 9U && PulsecStmtCheck_range_fits(da1, da2, n_elems) &&
+          PulsecStmtCheck_range_fits(db1,
+            db2,
+            n_props)
+      )
+      {
+        uint32_t pi = 0U;
+        bool all_ok = true;
+        while (true)
+        {
+          uint32_t __anf1 = pi;
+          bool __anf02 = all_ok;
+          if (!(__anf1 < db2 && __anf02))
+            break;
+          uint32_t curp = pi;
+          size_t didx = (size_t)(db1 + curp);
+          uint32_t dkey = prop_keys[didx];
+          uint32_t dtype = prop_types[didx];
+          uint8_t dflg = prop_flags[didx];
+          bool d_opt = ((uint32_t)dflg & 2U & 0xFFU) != 0U;
+          if (dkey == 0xfffffff0U || dkey == 0xfffffff2U)
+            all_ok = false;
+          else
+          {
+            uint32_t
+            fidx =
+              PulsecStmtCheck_find_inter_prop(kinds,
+                data_a,
+                data_b,
+                elems,
+                prop_keys,
+                n_types,
+                n_elems,
+                n_props,
+                da1,
+                da2,
+                dkey);
+            if (fidx == 0xffffffffU)
+            {
+              if (!d_opt)
+                all_ok = false;
+            }
+            else
+            {
+              size_t sidx = (size_t)fidx;
+              uint32_t stype = prop_types[sidx];
+              uint8_t sflg = prop_flags[sidx];
+              bool s_opt = ((uint32_t)sflg & 2U & 0xFFU) != 0U;
+              if (s_opt && !d_opt)
+                all_ok = false;
+              else
+              {
+                bool
+                pok =
+                  PulsecStmtCheck_is_subtype_coind(kinds,
+                    flags,
+                    masks,
+                    data_a,
+                    data_b,
+                    elems,
+                    prop_keys,
+                    prop_types,
+                    prop_flags,
+                    n_types,
+                    n_elems,
+                    n_props,
+                    stype,
+                    dtype,
+                    co_s1,
+                    co_d1,
+                    co_s2,
+                    co_d2,
+                    co_s3,
+                    co_d3,
+                    co_s4,
+                    co_d4,
+                    next_fuel);
+                if (!pok)
+                  all_ok = false;
+              }
+            }
+          }
+          pi = curp + 1U;
+        }
+        return all_ok;
+      }
       else
         return false;
     }

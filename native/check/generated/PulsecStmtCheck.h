@@ -43,8 +43,6 @@ PulsecStmtCheck_leaf_subtype(
 
 bool PulsecStmtCheck_range_fits(uint32_t start, uint32_t len, uint32_t limit);
 
-bool PulsecStmtCheck_readonly_compat(uint8_t src_flags, uint8_t dst_flags);
-
 uint32_t
 PulsecStmtCheck_find_prop(
   uint32_t *prop_keys,
@@ -53,6 +51,23 @@ PulsecStmtCheck_find_prop(
   uint32_t len,
   uint32_t target_key
 );
+
+uint32_t
+PulsecStmtCheck_find_inter_prop(
+  uint8_t *kinds,
+  uint32_t *data_a,
+  uint32_t *data_b,
+  uint32_t *elems,
+  uint32_t *prop_keys,
+  uint32_t n_types,
+  uint32_t n_elems,
+  uint32_t n_props,
+  uint32_t da1,
+  uint32_t da2,
+  uint32_t target_key
+);
+
+bool PulsecStmtCheck_readonly_compat(uint8_t src_flags, uint8_t dst_flags);
 
 bool
 PulsecStmtCheck_is_subtype_coind(

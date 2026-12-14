@@ -124,6 +124,81 @@ fn find_prop
   }
 }
 
+// Find a property key across members of a tk_intersection, returning its prop_keys index or invalid_id.
+fn find_inter_prop
+  (kinds:array U8.t) (#p_k:perm) (#s_k:FStar.Ghost.erased (Seq.seq U8.t))
+  (data_a:array U32.t) (#p_a:perm) (#s_a:FStar.Ghost.erased (Seq.seq U32.t))
+  (data_b:array U32.t) (#p_b:perm) (#s_b:FStar.Ghost.erased (Seq.seq U32.t))
+  (elems:array U32.t) (#p_e:perm) (#s_e:FStar.Ghost.erased (Seq.seq U32.t))
+  (prop_keys:array U32.t) (#p_pk:perm) (#s_pk:FStar.Ghost.erased (Seq.seq U32.t))
+  (n_types n_elems n_props da1 da2 target_key:U32.t)
+  requires
+    pts_to kinds #p_k s_k **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pure (
+      U32.v n_types <= Seq.length s_k /\
+      U32.v n_types <= Seq.length s_a /\
+      U32.v n_types <= Seq.length s_b /\
+      U32.v n_elems <= Seq.length s_e /\
+      U32.v n_props <= Seq.length s_pk
+    )
+  returns res:U32.t
+  ensures
+    pts_to kinds #p_k s_k **
+    pts_to data_a #p_a s_a **
+    pts_to data_b #p_b s_b **
+    pts_to elems #p_e s_e **
+    pts_to prop_keys #p_pk s_pk **
+    pure (res == invalid_id \/ U32.v res < U32.v n_props)
+{
+  pts_to_len kinds #p_k #s_k;
+  pts_to_len data_a #p_a #s_a;
+  pts_to_len data_b #p_b #s_b;
+  pts_to_len elems #p_e #s_e;
+  pts_to_len prop_keys #p_pk #s_pk;
+  if (not (range_fits da1 da2 n_elems)) {
+    invalid_id
+  } else {
+    let mut mj = 0ul;
+    let mut found = invalid_id;
+    while (U32.lt !mj da2 && !found = invalid_id)
+    invariant exists* (vmj vfound:U32.t).
+      pts_to mj vmj ** pts_to found vfound **
+      pts_to kinds #p_k s_k ** pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b **
+      pts_to elems #p_e s_e ** pts_to prop_keys #p_pk s_pk **
+      pure (U32.v vmj <= U32.v da2 /\ (vfound == invalid_id \/ U32.v vfound < U32.v n_props))
+    decreases (U32.v da2 - U32.v !mj)
+    {
+      let curm = !mj;
+      let mem0 = elems.(Size.uint32_to_sizet (U32.add da1 curm));
+      let fidx =
+        if (valid_type_id mem0 n_types) {
+          let mk0 = kinds.(Size.uint32_to_sizet mem0);
+          let mb0 = data_b.(Size.uint32_to_sizet mem0);
+          let mem = if ((mk0 = tk_nominal || mk0 = tk_type_param) && mb0 <> invalid_id && valid_type_id mb0 n_types) then mb0 else mem0;
+          let mk = kinds.(Size.uint32_to_sizet mem);
+          let ma = data_a.(Size.uint32_to_sizet mem);
+          let mb = data_b.(Size.uint32_to_sizet mem);
+          if (mk = tk_record) {
+            find_prop prop_keys n_props ma mb target_key
+          } else {
+            invalid_id
+          }
+        } else {
+          invalid_id
+        };
+      if (fidx <> invalid_id) {
+        found := fidx;
+      };
+      mj := U32.add curm 1ul;
+    };
+    !found
+  }
+}
+
 // Fuel-bounded structural subtype checker over flat arena arrays.
 // Guaranteed memory-safe and terminating for all inputs.
 #push-options "--z3rlimit 40"
@@ -316,6 +391,53 @@ fn rec is_subtype_coind
       } else if (kb = tk_union && (ka = tk_type_param || ka = tk_nominal) && da2 <> invalid_id) {
         is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
                          n_types n_elems n_props da2 dst co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel
+      } else if (ka = tk_intersection && kb = tk_record && range_fits da1 da2 n_elems && range_fits db1 db2 n_props) {
+        // Intersection-to-record structural subtyping: A & B <: { k_i: T_i } if every required property k_i
+        // is satisfied by a member of A & B (and optional properties are either absent or compatible).
+        let mut pi = 0ul;
+        let mut all_ok = true;
+        while (U32.lt !pi db2 && !all_ok)
+        invariant exists* (vpi:U32.t) (vok:bool).
+          pts_to pi vpi ** pts_to all_ok vok **
+          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+          pure (U32.v vpi <= U32.v db2)
+        decreases (U32.v db2 - U32.v !pi)
+        {
+          let curp = !pi;
+          let didx = Size.uint32_to_sizet (U32.add db1 curp);
+          let dkey = prop_keys.(didx);
+          let dtype = prop_types.(didx);
+          let dflg = prop_flags.(didx);
+          let d_opt = U8.logand dflg flag_optional <> 0uy;
+          if (dkey = key_index_string || dkey = key_index_dollar) {
+            all_ok := false;
+          } else {
+            let fidx = find_inter_prop kinds data_a data_b elems prop_keys n_types n_elems n_props da1 da2 dkey;
+            if (fidx = invalid_id) {
+              if (not d_opt) {
+                all_ok := false;
+              };
+            } else {
+              let sidx = Size.uint32_to_sizet fidx;
+              let stype = prop_types.(sidx);
+              let sflg = prop_flags.(sidx);
+              let s_opt = U8.logand sflg flag_optional <> 0uy;
+              if (s_opt && not d_opt) {
+                all_ok := false;
+              } else {
+                let pok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                           n_types n_elems n_props stype dtype co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
+                if (not pok) {
+                  all_ok := false;
+                };
+              };
+            };
+          };
+          pi := U32.add curp 1ul;
+        };
+        !all_ok
       } else {
         false
       }
