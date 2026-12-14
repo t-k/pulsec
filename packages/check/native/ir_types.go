@@ -1187,7 +1187,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 										con := c.arena.dataB[curInf]
 										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
 											newEnv[infName] = pt
+										} else {
+											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
 										}
+									} else {
+										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
@@ -1272,7 +1276,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 										con := c.arena.dataB[curInf]
 										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
 											newEnv[infName] = pt
+										} else {
+											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
 										}
+									} else {
+										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
@@ -1349,7 +1357,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 										con := c.arena.dataB[curInf]
 										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
 											newEnv[infName] = pt
+										} else {
+											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
 										}
+									} else {
+										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
@@ -2447,6 +2459,20 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.arena.flags[rec] |= flagMappedPropKeyAny
 			}
 			return rec, true
+		}
+	case "ArrayLike":
+		if len(typeArgs) == 1 {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
+				return 0, false
+			}
+			roArr := c.arena.addNode(tkArray, flagReadonly, 0, arg, 0)
+			objLike := c.addRecordKeys(
+				[]uint32{c.internKey("length"), keyIndexNumber},
+				[]uint32{c.tNumber, arg},
+				[]uint8{flagReadonly, flagReadonly},
+			)
+			return c.addUnion(roArr, objLike), true
 		}
 	case "NonNullable":
 		if len(typeArgs) == 1 {
@@ -5166,6 +5192,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 							name, tp.Name().Text(),
 							argTID, c.arena.kinds[argTID], c.arena.dataA[argTID], c.arena.dataB[argTID],
 							constraintTID, c.arena.kinds[constraintTID], c.arena.dataA[constraintTID], c.arena.dataB[constraintTID])
+						if c.arena.kinds[argTID] == tkTypeParam && c.arena.dataB[argTID] != invalidIRID {
+							c.traceRecDiff(c.arena.dataB[argTID], constraintTID, 0)
+						} else {
+							c.traceRecDiff(argTID, constraintTID, 0)
+						}
 						return 0, false
 					}
 				}

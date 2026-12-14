@@ -342,9 +342,9 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 		for i := uint32(0); i < acnt; i++ {
 			ae := c.arena.elems[ast0+i]
 			if !c.arena.isSubtype(ae, bel, 32) {
-				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d f=%d a=%d b=%d) not <: arrEl %d(k=%d f=%d a=%d b=%d)",
+				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d f=%d a=%d b=%d) not <: arrEl %d(k=%d f=%d m=%d a=%d b=%d)",
 					d, i, ae, c.arena.kinds[ae], c.arena.flags[ae], c.arena.dataA[ae], c.arena.dataB[ae],
-					bel, c.arena.kinds[bel], c.arena.flags[bel], c.arena.dataA[bel], c.arena.dataB[bel])
+					bel, c.arena.kinds[bel], c.arena.flags[bel], c.arena.masks[bel], c.arena.dataA[bel], c.arena.dataB[bel])
 				return
 			}
 		}
