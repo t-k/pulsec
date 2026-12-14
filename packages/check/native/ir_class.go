@@ -233,6 +233,15 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		}
 		ctorTID = c.addFuncType(bParams, c.arena.masks[baseCtor], nomTID, c.arena.flags[baseCtor]&flagRest != 0)
 	}
+	// Track class methods that have explicit overload signatures so the implementation signature isn't merged over them.
+	methodHasOverload := map[uint32]bool{}
+	for _, m := range cls.Members() {
+		if m.Kind == ast.KindMethodDeclaration && !hasModifier(m, ast.KindStaticKeyword) && m.Body() == nil && m.Name() != nil {
+			if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
+				methodHasOverload[kid] = true
+			}
+		}
+	}
 	var statKeys, statTIDs []uint32
 	var statFlags []uint8
 	for _, m := range cls.Members() {
@@ -345,6 +354,9 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					return false
 				}
 			}
+			if methodHasOverload[kid] && md.Body != nil {
+				continue
+			}
 			retNode := md.Type
 			prevThisCon := c.arena.dataB[c.tThisParam]
 			if len(privKeys) > 0 {
@@ -432,18 +444,42 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					chain = append(chain, pa.Name().Text())
 					cur = ast.SkipParentheses(pa.Expression)
 				}
-				if cur.Kind != ast.KindThisKeyword || len(chain) == 0 {
-					return false
-				}
-				curT := c.addRecordKeys(privKeys, privTIDs, privFlags)
-				for i := len(chain) - 1; i >= 0; i-- {
-					nt, okP := c.lookupProp(curT, chain[i])
-					if !okP {
+				if cur.Kind == ast.KindThisKeyword && len(chain) > 0 {
+					curT := c.addRecordKeys(privKeys, privTIDs, privFlags)
+					for i := len(chain) - 1; i >= 0; i-- {
+						nt, okP := c.lookupProp(curT, chain[i])
+						if !okP {
+							return false
+						}
+						curT = nt
+					}
+					pt = curT
+				} else if cur.Kind == ast.KindCallExpression && ast.IsPropertyAccessExpression(cur.AsCallExpression().Expression) &&
+					cur.AsCallExpression().Expression.Expression().Kind == ast.KindThisKeyword &&
+					ast.IsIdentifier(cur.AsCallExpression().Expression.Name()) {
+					mName := cur.AsCallExpression().Expression.Name().Text()
+					if idx, exists := privSeen[c.internKey(mName)]; exists {
+						mt := privTIDs[idx]
+						if int(mt) < len(c.arena.kinds) && c.arena.kinds[mt] == tkIntersection && c.arena.dataB[mt] > 0 {
+							mt = c.arena.elems[c.arena.dataA[mt]]
+						}
+						if int(mt) < len(c.arena.kinds) && c.arena.kinds[mt] == tkFunction {
+							pt = c.arena.elems[c.arena.dataA[mt]+c.arena.dataB[mt]]
+						} else {
+							return false
+						}
+					} else {
 						return false
 					}
-					curT = nt
+				} else if kid0, okK0 := c.memberKeyID(c.file, ga.Name()); okK0 {
+					if basePT, okB := baseMembers[kid0]; okB {
+						pt = basePT
+					} else {
+						return false
+					}
+				} else {
+					return false
 				}
-				pt = curT
 			} else {
 				return false
 			}

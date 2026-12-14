@@ -1706,6 +1706,9 @@ func (c *irModuleChecker) resolveExportValueType(target *ast.SourceFile, name st
 	}
 	sym := target.Symbol.Exports[name]
 	if sym == nil || len(sym.Declarations) == 0 {
+		if exp, ef := c.resolveExportDecl(target, name, 0); exp != nil {
+			return c.resolveDeclValueType(ef, exp)
+		}
 		return 0, false
 	}
 	if len(sym.Declarations) > 1 {
@@ -1875,6 +1878,34 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			return 0, false
 		}
 		return ft, true
+	case ast.KindExportSpecifier:
+		orig := originalName(decl)
+		if orig == "" {
+			return 0, false
+		}
+		if decl.Parent != nil && decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindExportDeclaration {
+			ed := decl.Parent.Parent.AsExportDeclaration()
+			if ed.ModuleSpecifier != nil {
+				if target := resolvedLocalTarget(c.program, f, ed.ModuleSpecifier, c.augmented, true); target != nil {
+					if t, ok := c.resolveExportValueType(target, orig); ok {
+						c.valCache[decl] = t
+						return t, true
+					}
+				}
+				return 0, false
+			}
+		}
+		if f.Locals != nil && f.Locals[orig] != nil {
+			for _, d := range f.Locals[orig].Declarations {
+				if d.Kind != ast.KindTypeAliasDeclaration && d.Kind != ast.KindInterfaceDeclaration {
+					if t, ok := c.resolveDeclValueType(f, d); ok {
+						c.valCache[decl] = t
+						return t, true
+					}
+				}
+			}
+		}
+		return 0, false
 	case ast.KindImportClause:
 		ic := decl.AsImportClause()
 		if ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
@@ -2723,7 +2754,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		objRec := c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "setPrototypeOf"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
@@ -2744,8 +2775,10 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tSymbol, 0), false),
 				c.addFuncType([]uint32{c.tAny, propKey}, 2, c.addUnion(propDesc, c.tUndefined), false),
 				c.addFuncType([]uint32{c.tAny}, 1, c.addRecordKeys([]uint32{keyIndexString}, []uint32{propDesc}, []uint8{0}), false),
+				c.addFuncType([]uint32{c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
+				c.addFuncType([]uint32{c.tAny, c.addUnion(c.tObject, c.tNull)}, 2, c.tAny, false),
 			},
-			make([]uint8, 19),
+			make([]uint8, 21),
 		)
 		objCtor := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, false)
 		tid = c.addIntersection(objCtor, objRec)

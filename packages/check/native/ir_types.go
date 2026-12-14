@@ -6178,6 +6178,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	var pTIDs []uint32
 	var pFlags []uint8
 	seen := map[uint32]int{}
+	ownPropSeen := map[uint32]bool{}
 	ownMethodSeen := map[uint32]bool{}
 	addProps := func(file *ast.SourceFile, members []*ast.Node, methodsOnly bool, nonMethodsOnly bool) bool {
 		for _, m := range members {
@@ -6225,6 +6226,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					fl |= flagReadonly
 				}
 				seen[kid] = len(pKeys)
+				ownPropSeen[kid] = true
 				pKeys = append(pKeys, kid)
 				pTIDs = append(pTIDs, pt)
 				pFlags = append(pFlags, fl)
@@ -6266,6 +6268,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					fl |= flagOptional
 				}
 				seen[kid] = len(pKeys)
+				ownPropSeen[kid] = true
 				pKeys = append(pKeys, kid)
 				pTIDs = append(pTIDs, ft)
 				pFlags = append(pFlags, fl)
@@ -6425,6 +6428,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if len(pKeys) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 1 {
 					return bt, true
 				}
+				extraBases = append(extraBases, bt)
 				continue
 			}
 			if c.arena.kinds[bt] == tkFunction {
@@ -6440,12 +6444,22 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				continue
 			}
-			mergeBase := func(m uint32) bool {
+			var mergeBase func(m uint32) bool
+			mergeBase = func(m uint32) bool {
 				if int(m) >= len(c.arena.kinds) {
 					return false
 				}
-				if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] != invalidIRID && int(c.arena.dataB[m]) < len(c.arena.kinds) {
+				for d := 0; d < 6 && int(m) < len(c.arena.kinds) && c.arena.kinds[m] == tkNominal && c.arena.dataB[m] != invalidIRID && int(c.arena.dataB[m]) < len(c.arena.kinds); d++ {
 					m = c.arena.dataB[m]
+				}
+				if c.arena.kinds[m] == tkIntersection {
+					ist, icnt := c.arena.dataA[m], c.arena.dataB[m]
+					for ii := uint32(0); ii < icnt; ii++ {
+						if !mergeBase(c.arena.elems[ist+ii]) {
+							return false
+						}
+					}
+					return true
 				}
 				if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] == invalidIRID {
 					extraBases = append(extraBases, m)
@@ -6470,11 +6484,17 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				for i := uint32(0); i < cnt; i++ {
 					kid := c.arena.propKeys[st+i]
 					if idx, exists := seen[kid]; exists {
-						if !c.arena.isSubtype(pTIDs[idx], c.arena.propTypes[st+i], 64) {
+						basePT := c.arena.propTypes[st+i]
+						if !ownPropSeen[kid] && c.arena.isSubtype(basePT, pTIDs[idx], 64) {
+							pTIDs[idx] = basePT
+							if c.arena.propFlags[st+i]&flagOptional == 0 {
+								pFlags[idx] &^= flagOptional
+							}
+						} else if !c.arena.isSubtype(pTIDs[idx], basePT, 64) {
 							if (hasPHSelf && c.arena.dataB[phSelf] == invalidIRID) || len(c.fnValResolving) > 0 {
-								deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: c.arena.propTypes[st+i]})
+								deferredSubs = append(deferredSubs, deferredIfaceSub{derived: pTIDs[idx], base: basePT})
 							} else {
-								irTrace(f, "lowerInterface %s override prop %q failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), c.keyNames[kid], pTIDs[idx], c.arena.kinds[pTIDs[idx]], c.arena.propTypes[st+i], c.arena.kinds[c.arena.propTypes[st+i]])
+								irTrace(f, "lowerInterface %s override prop %q failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), c.keyNames[kid], pTIDs[idx], c.arena.kinds[pTIDs[idx]], basePT, c.arena.kinds[basePT])
 								return false
 							}
 						}

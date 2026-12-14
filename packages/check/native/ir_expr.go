@@ -124,6 +124,16 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 			return 0, false
 		}
 		return f.superCtor, true
+	case ast.KindMetaProperty:
+		mp := e.AsMetaProperty()
+		if mp.KeywordToken == ast.KindNewKeyword && mp.Name() != nil && ast.IsIdentifier(mp.Name()) && mp.Name().Text() == "target" {
+			nt := f.c.addRecord([]string{"prototype", "name"}, []uint32{f.c.tAny, f.c.tString}, []uint8{0, flagReadonly})
+			if f.inCtor {
+				return nt, true
+			}
+			return f.c.addUnion(nt, f.c.tUndefined), true
+		}
+		return 0, false
 	case ast.KindIdentifier:
 		return f.lowerIdentifier(e.Text())
 	case ast.KindTypeOfExpression:
@@ -3594,6 +3604,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 		} else if nsFile := f.c.namespaces[nsName]; nsFile != nil {
 			if d := uniqueExport(nsFile, mName); d != nil {
 				mDecl, mFile = d, nsFile
+			} else if d, mf := f.c.resolveExportDecl(nsFile, mName, 0); d != nil {
+				mDecl, mFile = d, mf
 			} else if nsFile.Symbol != nil && nsFile.Symbol.Exports != nil {
 				if sym := nsFile.Symbol.Exports[mName]; sym != nil {
 					for _, d := range sym.Declarations {
@@ -3628,7 +3640,25 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 		var candDecls []*ast.Node
 		fnFile := genFnFile
 		if genFnDecl != nil {
-			candDecls = []*ast.Node{genFnDecl}
+			if genFnFile != nil && genFnFile.Symbol != nil && genFnFile.Symbol.Exports != nil {
+				if sym := genFnFile.Symbol.Exports[genFnName]; sym != nil && len(sym.Declarations) > 1 {
+					for _, d := range sym.Declarations {
+						if ast.IsFunctionDeclaration(d) && d.Body() == nil && len(d.TypeParameters()) > 0 {
+							candDecls = append(candDecls, d)
+						}
+					}
+					if len(candDecls) == 0 {
+						for _, d := range sym.Declarations {
+							if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
+								candDecls = append(candDecls, d)
+							}
+						}
+					}
+				}
+			}
+			if len(candDecls) == 0 {
+				candDecls = []*ast.Node{genFnDecl}
+			}
 		}
 		if ast.IsIdentifier(ce.Expression) {
 			fnName = ce.Expression.Text()
