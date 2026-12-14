@@ -7334,7 +7334,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if placeholder != c.tNever {
 			c.arena.patchDataB(placeholder, recTID)
 			if declFile != nil && !declFile.IsDeclarationFile &&
-				int(recTID) < len(c.arena.kinds) && c.arena.kinds[recTID] == tkRecord {
+				int(recTID) < len(c.arena.kinds) && (c.arena.kinds[recTID] == tkRecord || c.arena.kinds[recTID] == tkIntersection) {
 				c.arena.addFlags(placeholder, flagAlias)
 			}
 		}
