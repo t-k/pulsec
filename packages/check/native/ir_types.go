@@ -1239,14 +1239,17 @@ func (c *irModuleChecker) lowerMappedIndex(f *ast.SourceFile, obj, index *ast.No
 	if !ok {
 		return 0, false
 	}
-	if domain == c.tNever {
-		return c.tNever, true
-	}
-	if domain != c.tAny && !c.symbolicMappedDomain(domain) {
-		return 0, false
-	}
 	idx, ok := c.lowerTypeNode(f, index, depth+1)
 	if !ok {
+		return 0, false
+	}
+	if domain == c.tNever {
+		if idx == c.tNever {
+			return c.tNever, true
+		}
+		return 0, false
+	}
+	if domain != c.tAny && !c.symbolicMappedDomain(domain) {
 		return 0, false
 	}
 	if idx == c.tNever {
@@ -3685,11 +3688,27 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				var enumDecl *ast.Node
 				if ed, _ := c.resolveExportDecl(f, qn.Left.Text(), 0); ed != nil && ed.Kind == ast.KindEnumDeclaration {
 					enumDecl = ed
+				} else if f == c.file && c.imported[qn.Left.Text()] != nil && c.imported[qn.Left.Text()].Kind == ast.KindEnumDeclaration {
+					enumDecl = c.imported[qn.Left.Text()]
+					c.importUsed[qn.Left.Text()] = true
 				} else if f != nil && f.Locals[qn.Left.Text()] != nil {
 					for _, ld := range f.Locals[qn.Left.Text()].Declarations {
 						if ld.Kind == ast.KindEnumDeclaration {
 							enumDecl = ld
 							break
+						}
+					}
+					if enumDecl == nil {
+						for _, ld := range f.Locals[qn.Left.Text()].Declarations {
+							if ast.IsImportSpecifier(ld) && ld.Parent != nil && ld.Parent.Parent != nil && ld.Parent.Parent.Parent != nil && ast.IsImportDeclaration(ld.Parent.Parent.Parent) {
+								imp := ld.Parent.Parent.Parent.AsImportDeclaration()
+								if target := c.localTarget(f, imp.ModuleSpecifier); target != nil {
+									if ed, _ := c.resolveExportDecl(target, originalName(ld), 0); ed != nil && ed.Kind == ast.KindEnumDeclaration {
+										enumDecl = ed
+										break
+									}
+								}
+							}
 						}
 					}
 				}
@@ -4651,11 +4670,13 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 	case "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
 		"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array":
 		var argTID uint32 = invalidIRID
-		if len(typeArgs) > 0 {
-			var ok bool
-			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+		for i, ta := range typeArgs {
+			tArg, ok := c.lowerTypeNode(f, ta, depth+1)
 			if !ok {
 				return 0, false
+			}
+			if i == 0 {
+				argTID = tArg
 			}
 		}
 		return c.internNominal(name, c.arena.dataB[c.tUint8Array], argTID), true
@@ -4664,11 +4685,13 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		"StyleSheetList", "CSSRuleList", "ShadowRoot",
 		"ReadonlyMap", "ReadonlySet":
 		var argTID uint32 = invalidIRID
-		if len(typeArgs) > 0 {
-			var ok bool
-			argTID, ok = c.lowerTypeNode(f, typeArgs[0], depth+1)
+		for i, ta := range typeArgs {
+			tArg, ok := c.lowerTypeNode(f, ta, depth+1)
 			if !ok {
 				return 0, false
+			}
+			if i == 0 {
+				argTID = tArg
 			}
 		}
 		return c.internNominal(name, c.tObject, argTID), true
@@ -7553,6 +7576,13 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		return c.deferInstance(name, decl, slices.Clone(resolvedArgs)), true
 	}
 
+	// 別の宣言を展開する際に外側の条件型絞り込みが同名テキストへ漏れないように隔離する。
+	if len(c.condCheckNarrows) > 0 {
+		prevCondNarrows := c.condCheckNarrows
+		c.condCheckNarrows = nil
+		defer func() { c.condCheckNarrows = prevCondNarrows }()
+	}
+
 	switch decl.Kind {
 	case ast.KindTypeAliasDeclaration:
 		// Guard against direct or mutual recursion (e.g. JSONObject <-> JSONArray, Pattern <-> ObjectOrArrayPattern).
@@ -9892,6 +9922,9 @@ func (c *irModuleChecker) materializeDeferred(tid uint32) bool {
 		return false
 	}
 	// patchDataBが世代を更新して部分型判定のキャッシュを無効化する。
+	if c.arena.kinds[r] == tkNominal {
+		c.arena.dataA[tid] = c.arena.dataA[r]
+	}
 	c.arena.patchDataB(tid, base)
 	if info := c.interfaceInstanceAt(r); info.decl != nil {
 		c.setInterfaceInstance(tid, &info)
@@ -9942,11 +9975,44 @@ type moduleArena struct {
 	owner *irModuleChecker
 }
 
+// 第2型引数以降が異なる遅延型同士が名目比較で誤一致しないよう、比較前に具体化する。
+// 同一宣言かつ全型引数が完全一致する場合は具体化不要で true を返す。
+func (c *irModuleChecker) ensureDeferredPair(src, dst uint32) (identical bool, reject bool) {
+	if len(c.deferredInstances) == 0 || src == dst {
+		return false, false
+	}
+	instS, okS := c.deferredInstances[src]
+	instD, okD := c.deferredInstances[dst]
+	if okS && okD && instS.decl == instD.decl {
+		if slices.Equal(instS.args, instD.args) {
+			return true, false
+		}
+		mS := c.materializeDeferred(src)
+		mD := c.materializeDeferred(dst)
+		if !mS && !mD {
+			return false, true
+		}
+		return false, false
+	}
+	if okS && len(instS.args) > 1 {
+		c.materializeDeferred(src)
+	}
+	if okD && len(instD.args) > 1 {
+		c.materializeDeferred(dst)
+	}
+	return false, false
+}
+
 func (a *moduleArena) isSubtype(src, dst, fuel uint32) bool {
+	c := a.owner
+	if identical, reject := c.ensureDeferredPair(src, dst); identical {
+		return true
+	} else if reject {
+		return false
+	}
 	if a.typeArena.isSubtype(src, dst, fuel) {
 		return true
 	}
-	c := a.owner
 	if c.conservativeDeferral || len(c.deferredInstances) == 0 || len(c.resolving) != 0 {
 		return false
 	}
@@ -9955,8 +10021,17 @@ func (a *moduleArena) isSubtype(src, dst, fuel uint32) bool {
 }
 
 func (a *moduleArena) checkCall(fn uint32, args []uint32, fuel uint32) (uint32, bool) {
-	ret, ok := a.typeArena.checkCall(fn, args, fuel)
 	c := a.owner
+	if len(c.deferredInstances) > 0 && int(fn) < len(a.kinds) && a.kinds[fn] == tkFunction {
+		start, count := a.dataA[fn], a.dataB[fn]
+		n := min(int(count), len(args))
+		for i := 0; i < n; i++ {
+			if _, reject := c.ensureDeferredPair(args[i], a.elems[start+uint32(i)]); reject {
+				return 0, false
+			}
+		}
+	}
+	ret, ok := a.typeArena.checkCall(fn, args, fuel)
 	if ok || c.conservativeDeferral || len(c.deferredInstances) == 0 || len(c.resolving) != 0 {
 		return ret, ok
 	}
@@ -9979,6 +10054,20 @@ func (a *moduleArena) checkCall(fn uint32, args []uint32, fuel uint32) (uint32, 
 }
 
 func (c *irModuleChecker) runProgram(p *stmtProgram, slots, fuel uint32) bool {
+	if len(c.deferredInstances) > 0 {
+		for i, op := range p.opKinds {
+			switch op {
+			case opCheckSubtype:
+				if _, reject := c.ensureDeferredPair(p.opA[i], p.opB[i]); reject {
+					return false
+				}
+			case opDecl:
+				if _, reject := c.ensureDeferredPair(p.opC[i]>>8, p.opB[i]); reject {
+					return false
+				}
+			}
+		}
+	}
 	a := &c.arena.typeArena
 	if p.run(a, slots, fuel) {
 		return true

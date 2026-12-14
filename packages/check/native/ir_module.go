@@ -3091,10 +3091,21 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			if ast.IsGlobalScopeAugmentation(decl) && len(stmt.Members()) > 0 {
 				// 組み込み lib.*.d.ts の同名グローバルインターフェースとメンバー名が衝突する場合は共有チェッカーへ委譲する。
 				ifName := stmt.Name().Text()
+				normMemberName := func(n *ast.Node) (string, bool) {
+					if n == nil {
+						return "", false
+					}
+					if ast.IsIdentifier(n) || ast.IsStringLiteral(n) || ast.IsNumericLiteral(n) {
+						return n.Text(), true
+					}
+					return "", false
+				}
 				memberNames := make(map[string]bool, len(stmt.Members()))
 				for _, m := range stmt.Members() {
-					if m.Name() != nil && ast.IsIdentifier(m.Name()) {
-						memberNames[m.Name().Text()] = true
+					if mn, okN := normMemberName(m.Name()); okN {
+						memberNames[mn] = true
+					} else {
+						return false
 					}
 				}
 				if len(memberNames) > 0 {
@@ -3106,7 +3117,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 							for _, d := range sym.Declarations {
 								if ast.IsInterfaceDeclaration(d) {
 									for _, dm := range d.Members() {
-										if dm.Name() != nil && ast.IsIdentifier(dm.Name()) && memberNames[dm.Name().Text()] {
+										if mn, okN := normMemberName(dm.Name()); okN && memberNames[mn] {
 											return false
 										}
 									}

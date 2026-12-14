@@ -7916,7 +7916,11 @@ func (f *irFuncCtx) lowerAliasedJSX(e *ast.Node, file *ast.SourceFile, alias *as
 			continue
 		}
 		if ch.Kind == ast.KindJsxExpression {
-			ch = ch.AsJsxExpression().Expression
+			je := ch.AsJsxExpression()
+			if je.DotDotDotToken != nil {
+				return 0, false
+			}
+			ch = je.Expression
 			if ch == nil {
 				continue
 			}
