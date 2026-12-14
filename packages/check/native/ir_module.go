@@ -857,6 +857,15 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				irTrace(f, "fn sig %s deferred sub failed", name)
 				return false
 			}
+			if implFT != 0 && len(sigs) > 0 {
+				for _, d := range fnGroups[name] {
+					if d.Body() == nil {
+						if ovlFT, okO := c.valCache[d]; okO && !c.arena.isSubtype(implFT, ovlFT, 32) {
+							c.suppressesLine(d)
+						}
+					}
+				}
+			}
 		}
 	}
 
