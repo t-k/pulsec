@@ -46,6 +46,7 @@ const (
 type irDestructuredUnion struct {
 	unionTID uint32
 	bindings map[string]string // varName -> propName
+	srcVar   string            // optional source variable name (e.g. `const { status } = settlement`)
 }
 
 type irVar struct {
@@ -447,8 +448,15 @@ type deferredIfaceSub struct {
 }
 
 func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
-	if !irTraceEnabled || d > 4 || int(a) >= len(c.arena.kinds) || int(b) >= len(c.arena.kinds) {
+	if !irTraceEnabled || d > 6 || int(a) >= len(c.arena.kinds) || int(b) >= len(c.arena.kinds) {
 		return
+	}
+	if c.arena.kinds[a] == tkNominal && c.arena.kinds[b] == tkNominal && c.arena.dataA[a] == c.arena.dataA[b] && c.arena.dataB[a] == invalidIRID && c.arena.dataB[b] == invalidIRID {
+		ma, mb := uint32(c.arena.masks[a]), uint32(c.arena.masks[b])
+		if ma != invalidIRID && mb != invalidIRID {
+			c.traceRecDiff(ma, mb, d+1)
+			return
+		}
 	}
 	if c.arena.kinds[a] == tkNominal && c.arena.dataB[a] != invalidIRID {
 		a = c.arena.dataB[a]
@@ -506,6 +514,28 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 	}
 	if c.arena.kinds[b] == tkUnion && c.arena.dataB[b] > 0 {
 		c.traceRecDiff(a, c.arena.elems[c.arena.dataA[b]], d+1)
+		return
+	}
+	if c.arena.kinds[a] == tkTuple && c.arena.kinds[b] == tkTuple {
+		ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+		bst0, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+		for i := uint32(0); i < acnt && i < bcnt; i++ {
+			ae, be := c.arena.elems[ast0+i], c.arena.elems[bst0+i]
+			if !c.arena.isSubtype(ae, be, 32) {
+				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d) not <: %d(k=%d)", d, i, ae, c.arena.kinds[ae], be, c.arena.kinds[be])
+				c.traceRecDiff(ae, be, d+1)
+			}
+		}
+		return
+	}
+	if c.arena.kinds[a] == tkIntersection && c.arena.kinds[b] == tkFunction {
+		ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+		for i := uint32(0); i < acnt; i++ {
+			am := c.arena.elems[ast0+i]
+			if c.arena.kinds[am] == tkFunction {
+				c.traceRecDiff(am, b, d+1)
+			}
+		}
 		return
 	}
 	if c.arena.kinds[a] == tkTuple && c.arena.kinds[b] == tkArray {
@@ -3037,6 +3067,15 @@ func (c *irModuleChecker) lowerConstValueExpr(f *ast.SourceFile, e *ast.Node, de
 		return c.addStringLiteral(e.Text()), true
 	case ast.KindNumericLiteral:
 		return c.addNumberLiteral(e.Text()), true
+	case ast.KindPrefixUnaryExpression:
+		pu := e.AsPrefixUnaryExpression()
+		if pu.Operator == ast.KindMinusToken && pu.Operand != nil && pu.Operand.Kind == ast.KindNumericLiteral {
+			return c.addNumberLiteral("-" + pu.Operand.Text()), true
+		}
+		if pu.Operator == ast.KindPlusToken && pu.Operand != nil && pu.Operand.Kind == ast.KindNumericLiteral {
+			return c.addNumberLiteral(pu.Operand.Text()), true
+		}
+		return 0, false
 	case ast.KindTrueKeyword:
 		return c.addBoolLiteral(true), true
 	case ast.KindFalseKeyword:
@@ -3808,8 +3847,10 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	}
 	defer func() { c.typeParamEnv = prevEnv }()
 	isAsync := hasModifier(fn, ast.KindAsyncKeyword)
+	isGen := fn.AsFunctionDeclaration().AsteriskToken != nil
 	inferRet := fn.Type() == nil
 	var expectedRet uint32
+	expectedYield := invalidIRID
 	if !inferRet {
 		retTID, ok := c.lowerTypeNode(c.file, fn.Type(), 0)
 		if !ok {
@@ -3817,7 +3858,19 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 			return false
 		}
 		expectedRet = retTID
-		if isAsync {
+		if isGen {
+			if el, okE := c.tryIterableElemType(retTID, 0); okE {
+				expectedYield = el
+			} else {
+				expectedYield = c.tAny
+			}
+			expectedRet = c.tAny
+			if fn.Type().Kind == ast.KindTypeReference && len(fn.Type().TypeArguments()) >= 2 {
+				if rt2, ok2 := c.lowerTypeNode(c.file, fn.Type().TypeArguments()[1], 0); ok2 {
+					expectedRet = rt2
+				}
+			}
+		} else if isAsync {
 			unwrapped, ok := c.unwrapPromise(retTID)
 			if !ok {
 				irTrace(c.file, "unwrapPromise failed")
@@ -3976,13 +4029,15 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		nextSlot:             &nextSlot,
 		expectedRet:          expectedRet,
 		isAsync:              isAsync,
+		isGenerator:          isGen,
+		expectedYield:        expectedYield,
 		reqUse:               reqUse,
 		inferRet:             inferRet,
 		retIsDeferredGeneric: retIsDeferredGeneric,
 		thisTID:              fnThisTID,
 	}
 	ok, stopped := ctx.lowerBlock(fn.Body().Statements(), 0)
-	if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
+	if !ok || (!inferRet && !stopped && !isGen && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 		return false
 	}
 	okRun := c.runProgram(&prog, nextSlot, 32)

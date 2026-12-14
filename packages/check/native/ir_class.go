@@ -851,6 +851,27 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		prevConstraint := c.arena.dataB[classThis]
 		c.arena.patchDataB(classThis, c.internNominal(nameNode.Text(), ifaceTID, invalidIRID))
 		okImpl := c.arena.isSubtype(instRec, ifaceTID, 32)
+		if !okImpl && c.arena.kinds[ifaceTID] == tkIntersection {
+			ist, icnt := c.arena.dataA[ifaceTID], c.arena.dataB[ifaceTID]
+			allOK := icnt > 0
+			for ii := uint32(0); ii < icnt; ii++ {
+				em := c.arena.elems[ist+ii]
+				if c.arena.isSubtype(instRec, em, 32) {
+					continue
+				}
+				if int(em) < len(c.arena.kinds) && c.arena.kinds[em] == tkNominal && c.arena.dataB[em] == invalidIRID && c.nominals["Promise"] != 0 && c.arena.dataA[em] == c.nominals["Promise"] {
+					if _, _, okT := c.arena.lookupProp(instRec, c.internKey("then"), 16); okT {
+						instRec = c.addIntersection(instRec, em)
+						c.arena.patchDataB(nomTID, instRec)
+						c.arena.addFlags(nomTID, flagAlias)
+						continue
+					}
+				}
+				allOK = false
+				break
+			}
+			okImpl = allOK
+		}
 		if !okImpl && c.arena.kinds[ifaceTID] == tkRecord {
 			proof := classMethodProof{irModuleChecker: c, self: nomTID, methods: selfMethods, active: make(map[uint32]bool)}
 			okImpl = proof.checkClassMethods(ifaceTID)
@@ -1211,6 +1232,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 							irTrace(c.file, "  FAIL sub: %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)",
 								a, c.arena.kinds[a], c.arena.dataA[a], c.arena.dataB[a],
 								b, c.arena.kinds[b], c.arena.dataA[b], c.arena.dataB[b])
+							c.traceRecDiff(a, b, 0)
 							if c.arena.kinds[b] == tkRecord {
 								st, cnt := c.arena.dataA[b], c.arena.dataB[b]
 								for pi := uint32(0); pi < cnt; pi++ {

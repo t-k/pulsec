@@ -23,32 +23,50 @@ func resolvedLocalTarget(p *compiler.Program, f *ast.SourceFile, specifier *ast.
 		return nil
 	}
 	spec := specifier.Text()
-	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
+	isRel := strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")
+	if !isRel && p.Options().Paths == nil {
 		return nil
 	}
 	mod := p.GetResolvedModuleFromModuleSpecifier(f, specifier)
 	if mod == nil || mod.IsExternalLibraryImport || len(mod.ResolutionDiagnostics) != 0 || mod.OriginalPath != "" {
 		return nil
 	}
-	want := path.Join(path.Dir(f.FileName()), spec)
-	switch path.Ext(want) {
-	case ".ts":
-		if !(declarations && tspath.IsDeclarationFileName(want)) && !p.Options().GetAllowImportingTsExtensions() {
+	var want string
+	if !isRel {
+		want = mod.ResolvedFileName
+		if !strings.HasSuffix(want, ".ts") && !strings.HasSuffix(want, ".tsx") {
 			return nil
 		}
-	case ".js":
-		want = strings.TrimSuffix(want, ".js") + ".ts"
-	case "":
-		if mod.ResolvedFileName == want+"/index.ts" {
-			want += "/index.ts"
-		} else {
-			want += ".ts"
+		if want == f.FileName() || (!declarations && tspath.IsDeclarationFileName(want)) {
+			return nil
 		}
-	default:
-		return nil
-	}
-	if mod.ResolvedFileName != want || want == f.FileName() || !declarations && tspath.IsDeclarationFileName(want) {
-		return nil
+	} else {
+		want = path.Join(path.Dir(f.FileName()), spec)
+		switch path.Ext(want) {
+		case ".ts":
+			if !(declarations && tspath.IsDeclarationFileName(want)) && !p.Options().GetAllowImportingTsExtensions() {
+				return nil
+			}
+		case ".js":
+			want = strings.TrimSuffix(want, ".js") + ".ts"
+		case "":
+			if mod.ResolvedFileName == want+"/index.ts" {
+				want += "/index.ts"
+			} else {
+				want += ".ts"
+			}
+		default:
+			if mod.ResolvedFileName == want+".ts" {
+				want += ".ts"
+			} else if mod.ResolvedFileName == want+"/index.ts" {
+				want += "/index.ts"
+			} else {
+				return nil
+			}
+		}
+		if mod.ResolvedFileName != want || want == f.FileName() || !declarations && tspath.IsDeclarationFileName(want) {
+			return nil
+		}
 	}
 	target := p.GetSourceFile(want)
 	if target == nil || augmented[target] || target.Symbol == nil || !ast.IsExternalModule(target) || len(target.Diagnostics()) != 0 || len(target.BindDiagnostics()) != 0 {
