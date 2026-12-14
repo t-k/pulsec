@@ -4380,6 +4380,30 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				}
 			}
 		}
+		if mName == "call" && len(ce.Arguments.Nodes) == 2 && ast.IsPropertyAccessExpression(ce.Expression.Expression()) {
+			innerPA := ce.Expression.Expression().AsPropertyAccessExpression()
+			if ast.IsIdentifier(innerPA.Name()) && innerPA.Name().Text() == "map" && ast.IsPropertyAccessExpression(innerPA.Expression) {
+				protoPA := innerPA.Expression.AsPropertyAccessExpression()
+				if ast.IsIdentifier(protoPA.Expression) && protoPA.Expression.Text() == "Array" && ast.IsIdentifier(protoPA.Name()) && protoPA.Name().Text() == "prototype" {
+					if thisArgT, okT := f.lowerExpr(ce.Arguments.Nodes[0], depth+1); okT {
+						if elT := f.c.iterableElemType(thisArgT, 0); elT != invalidIRID {
+							cbArg := ce.Arguments.Nodes[1]
+							var cbT uint32
+							var okCB bool
+							if cbArg.Kind == ast.KindArrowFunction || cbArg.Kind == ast.KindFunctionExpression {
+								cbT, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{elT, f.c.tNumber, thisArgT}, true, depth+1)
+							} else {
+								cbT, okCB = f.lowerExpr(cbArg, depth+1)
+							}
+							if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+								cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+								return f.c.arena.addNode(tkArray, 0, 0, cbRet, 0), true
+							}
+						}
+					}
+				}
+			}
+		}
 		if (mName == "map" || mName == "flatMap" || mName == "reduce") && len(ce.Arguments.Nodes) >= 1 {
 			if recvT, okR := f.lowerExpr(ce.Expression.Expression(), depth+1); okR &&
 				int(recvT) < len(f.c.arena.kinds) && f.c.arena.kinds[recvT] == tkNominal &&
@@ -8173,7 +8197,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 				outerV.assignedInClosure = true
 			}
 		}
-		if (syncCB || outerV.flowTID == f.c.tNull || outerV.flowTID == f.c.tUndefined || outerV.flowTID == f.c.tSymbol) && outerV.mutable && nodeAssignsIdent(body, name) {
+		if (syncCB || outerV.flowTID == f.c.tNull || outerV.flowTID == f.c.tUndefined || outerV.flowTID == f.c.tSymbol || (int(outerV.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[outerV.flowTID] == tkLiteral)) && outerV.mutable && nodeAssignsIdent(body, name) {
 			outerV.flowTID = outerV.declTID
 		}
 	}

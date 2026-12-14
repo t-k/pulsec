@@ -1955,6 +1955,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			if d.Type() == nil {
 				declTID = f.c.tAny
 				initTID = f.c.tAny
+				isEvolvingArr = true
 			} else {
 				initTID = declTID
 			}
