@@ -744,7 +744,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok && !f.inferRet {
 			if s.Expression().Kind == ast.KindCallExpression {
 				tid, ok = f.lowerCallExprWithHint(s.Expression().AsCallExpression(), f.expectedRet, 0)
-			} else if s.Expression().Kind == ast.KindNewExpression && f.c.importedClassInstances[f.expectedRet].decl != nil {
+			} else if s.Expression().Kind == ast.KindNewExpression && (f.c.importedClassInstances[f.expectedRet].decl != nil || f.c.interfaceInstanceAt(f.expectedRet).decl != nil) {
 				tid, ok = f.lowerNewExprWithHint(s.Expression().AsNewExpression(), f.expectedRet, 1)
 				if !ok {
 					return false, false

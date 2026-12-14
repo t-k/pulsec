@@ -1003,7 +1003,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			}
 			f.prog.emit(opCheckSubtype, rhs, pt, allowNever)
 			if key := propAccessKey(be.Left); key != "" {
-				if pt == f.c.tUnknown || pt == f.c.tAny {
+				if pt == f.c.tUnknown || pt == f.c.tAny || (be.Right.Kind == ast.KindObjectLiteralExpression && len(be.Right.Properties()) == 0 && f.c.arena.kinds[pt] == tkRecord) {
 					delete(f.propNarrows, key)
 				} else {
 					f.setPropNarrow(key, rhs)
@@ -2832,6 +2832,32 @@ func (c *irModuleChecker) contextualConstructor(file *ast.SourceFile, inst inter
 	return c.lowerSignatureType(file, ctor, nil, 0)
 }
 
+// 検査済みのimplementsで型変数を同じ順に渡すときだけ、戻り値の型引数をコンストラクタに伝える。
+func (c *irModuleChecker) contextualClassArgs(info *irClassInfo, hint uint32) []uint32 {
+	inst := c.interfaceInstanceAt(hint)
+	tps := info.clsNode.TypeParameters()
+	if inst.decl == nil || len(inst.args) != len(tps) {
+		return nil
+	}
+	for _, impl := range ast.GetImplementsHeritageClauseElements(info.clsNode) {
+		n := ast.GetHeritageClauseElementName(impl)
+		if n == nil || !ast.IsIdentifier(n) || len(impl.TypeArguments()) != len(tps) {
+			continue
+		}
+		sym := c.file.Locals[n.Text()]
+		if sym == nil || len(sym.Declarations) != 1 || sym.Declarations[0] != inst.decl {
+			continue
+		}
+		for i, a := range impl.TypeArguments() {
+			if a.Kind != ast.KindTypeReference || !ast.IsIdentifier(a.AsTypeReferenceNode().TypeName) || a.AsTypeReferenceNode().TypeName.Text() != tps[i].Name().Text() || len(a.TypeArguments()) != 0 {
+				return nil
+			}
+		}
+		return inst.args
+	}
+	return nil
+}
+
 func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, depth int) (uint32, bool) {
 	ctorExpr := ast.SkipParentheses(ne.Expression)
 	if ast.IsPropertyAccessExpression(ctorExpr) {
@@ -2856,11 +2882,18 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		if !hasNew {
 			sig = ctorT
 		}
+		contextResult := uint32(invalidIRID)
+		if inst, found := f.c.importedClassInstances[hintTID]; found && ne.TypeArguments == nil && f.c.valCache[inst.decl] == sig {
+			if specialized, valid := f.c.contextualConstructor(ast.GetSourceFileOfNode(inst.decl), inst); valid {
+				sig = specialized
+				contextResult = hintTID
+			}
+		}
 		var argTIDs []uint32
 		if ne.Arguments != nil {
 			for i, arg := range ne.Arguments.Nodes {
 				hint := invalidIRID
-				if arg.Kind == ast.KindObjectLiteralExpression && ne.TypeArguments == nil &&
+				if (arg.Kind == ast.KindObjectLiteralExpression || arg.Kind == ast.KindArrowFunction || arg.Kind == ast.KindFunctionExpression) && ne.TypeArguments == nil &&
 					int(sig) < len(f.c.arena.kinds) && f.c.arena.kinds[sig] == tkFunction && uint32(i) < f.c.arena.dataB[sig] {
 					hint = f.c.arena.elems[f.c.arena.dataA[sig]+uint32(i)]
 				}
@@ -2886,7 +2919,11 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			return f.checkExplicitSignature(sig, explicit, argTIDs)
 		}
 		if hasNew || (int(sig) < len(f.c.arena.kinds) && f.c.arena.kinds[sig] == tkFunction) {
-			return f.c.arena.checkCall(sig, argTIDs, 32)
+			result, valid := f.c.arena.checkCall(sig, argTIDs, 32)
+			if valid && contextResult != invalidIRID {
+				return contextResult, true
+			}
+			return result, valid
 		}
 		return 0, false
 	}
@@ -3032,8 +3069,28 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 	}
 	if info := f.c.classInfos[name]; info != nil && f.vars[name] == nil {
 		ctorToCheck := info.ctorTID
+		contextual := false
 		isGenericClass := info.clsNode != nil && len(info.clsNode.TypeParameters()) > 0
-		if isGenericClass {
+		if isGenericClass && len(typeArgs) == 0 {
+			if inferred := f.c.contextualClassArgs(info, hintTID); inferred != nil {
+				subst := make(map[uint32]uint32, len(inferred))
+				for i, tp := range info.clsNode.TypeParameters() {
+					subst[info.typeParamEnv[tp.Name().Text()]] = inferred[i]
+				}
+				for tp, arg := range subst {
+					if con := f.c.arena.dataB[tp]; con != invalidIRID && !f.c.arena.isSubtype(arg, f.c.substType(con, subst, 0), 32) {
+						return 0, false
+					}
+				}
+				var valid bool
+				ctorToCheck, valid = f.c.contextualConstructor(f.c.file, interfaceInstance{info.clsNode, inferred})
+				if !valid {
+					return 0, false
+				}
+				contextual = true
+			}
+		}
+		if isGenericClass && !contextual {
 			tps := info.clsNode.TypeParameters()
 			if len(typeArgs) > len(tps) {
 				return 0, false
@@ -3099,6 +3156,13 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 				if !ok {
 					return 0, false
 				}
+				// thisの非公開メンバー用レコードにないimplementsの情報は公開型から検証する。
+				if contextual && arg.Kind == ast.KindThisKeyword && at == f.thisTID && argHint != invalidIRID && int(f.c.currentThisTID) < len(f.c.arena.kinds) && f.c.arena.kinds[at] == tkNominal {
+					pub := f.c.currentThisTID
+					if f.c.arena.kinds[pub] == tkNominal && f.c.arena.dataA[at] == f.c.arena.dataA[pub] && f.c.arena.isSubtype(pub, argHint, 32) {
+						at = pub
+					}
+				}
 				argTIDs = append(argTIDs, at)
 			}
 		}
@@ -3117,6 +3181,12 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			}
 			irTrace(f.c.file, "new %s checkCall failed: ctor=%d nArgs=%d", name, ctorToCheck, len(argTIDs))
 			return 0, false
+		}
+		if contextual {
+			return hintTID, true
+		}
+		if isGenericClass && len(typeArgs) == len(info.clsNode.TypeParameters()) {
+			return f.c.resolveDeclaredType(f.c.file, name, typeArgs, 0)
 		}
 		if isGenericClass {
 			return info.nomTID, true

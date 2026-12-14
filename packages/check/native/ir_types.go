@@ -1945,6 +1945,19 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 							}
 						}
 						newEnv[tpName] = c.internTypeParam(c.arena.dataA[oldTP], newCon)
+						// T extends A | B ? T : ...の真の枝では、具体化の際に置換する元のTも保持する。
+						if ct.TrueType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.TrueType.AsTypeReferenceNode().TypeName) && ct.TrueType.AsTypeReferenceNode().TypeName.Text() == tpName && len(ct.TrueType.TypeArguments()) == 0 && c.arena.kinds[extT] == tkUnion {
+							allNominal := true
+							for _, m := range c.arena.elems[c.arena.dataA[extT] : c.arena.dataA[extT]+c.arena.dataB[extT]] {
+								if c.arena.kinds[m] != tkNominal {
+									allNominal = false
+									break
+								}
+							}
+							if allNominal {
+								newEnv[tpName] = c.addIntersection(oldTP, extT)
+							}
+						}
 					} else {
 						// Narrow concrete `oldTP` by filtering union members incompatible with `extT`
 						// (without discarding `oldTP`'s other properties).
@@ -2484,6 +2497,11 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				srcTypeNode.AsTypeReferenceNode().TypeArguments == nil &&
 				iat.ObjectType.AsTypeReferenceNode().TypeArguments == nil {
 				if homSrcT, okH := c.lowerTypeNode(f, srcTypeNode, depth+1); okH {
+					// 修飾子やキーを変更しない恒等写像では型変数をそのまま残す。
+					if c.arena.kinds[homSrcT] == tkTypeParam && srcTypeNode.AsTypeReferenceNode().TypeName.Text() != kName {
+						c.typeParamEnv = prevEnv
+						return homSrcT, true
+					}
 					var pKeys, pTIDs []uint32
 					var pFlags []uint8
 					seenK := map[uint32]int{}
@@ -7566,11 +7584,15 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				continue
 			}
 			md := m.AsMethodDeclaration()
-			if md.Name() == nil || !ast.IsIdentifier(md.Name()) {
+			if md.Name() == nil || (!ast.IsIdentifier(md.Name()) && md.Name().Kind != ast.KindComputedPropertyName) {
+				continue
+			}
+			kid, valid := c.memberKeyID(declFile, md.Name())
+			if !valid {
 				continue
 			}
 			if ft, ok := c.lowerSignatureType(declFile, m, md.Type, depth+1); ok {
-				addClassProp(c.internKey(md.Name().Text()), ft, 0, true)
+				addClassProp(kid, ft, 0, true)
 			}
 		}
 		c.arena.patchDataB(classThisTP, placeholder)

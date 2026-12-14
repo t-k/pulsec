@@ -850,7 +850,16 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			}
 		}
 	}
+	// 呼び出し側の検査前に非公開メソッドの戻り値を確定する。
+	var methods, others []*ast.Node
 	for _, m := range cls.Members() {
+		if m.Kind == ast.KindMethodDeclaration && m.Type() == nil && m.Name() != nil && m.Name().Kind == ast.KindPrivateIdentifier && !hasModifier(m, ast.KindStaticKeyword) {
+			methods = append(methods, m)
+		} else {
+			others = append(others, m)
+		}
+	}
+	for _, m := range append(methods, others...) {
 		switch m.Kind {
 		case ast.KindPropertyDeclaration:
 			pd := m.AsPropertyDeclaration()
@@ -1057,7 +1066,10 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			if !hasModifier(m, ast.KindStaticKeyword) {
 				ctx.superMethods = info.superMethods
 			}
+			prevVars := c.currentFuncVars
+			c.currentFuncVars = vars
 			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
+			c.currentFuncVars = prevVars
 			if !ok || (!inferRet && !stopped && !isGenMethod && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 				irTrace(c.file, "class %s method failed (ok=%v stopped=%v)", info.name, ok, stopped)
 				return false
@@ -1116,7 +1128,11 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				if isAsync {
 					infRet = c.internNominal("Promise", invalidIRID, infRet)
 				}
-				if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
+				kid, okK := c.memberKeyID(c.file, m.Name())
+				if m.Name().Kind == ast.KindPrivateIdentifier {
+					kid, okK = c.internKey(m.Name().Text()), true
+				}
+				if okK {
 					for _, rec := range []uint32{info.instRec, info.privRec} {
 						if mt, _, okM := c.arena.lookupProp(rec, kid, 8); okM && int(mt) < len(c.arena.kinds) && c.arena.kinds[mt] == tkFunction {
 							c.arena.patchElem(c.arena.dataA[mt]+c.arena.dataB[mt], infRet)
