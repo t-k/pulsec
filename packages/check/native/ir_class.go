@@ -729,6 +729,9 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					dt := c.arena.propTypes[ist+ii]
 					st2, _, ok2 := c.arena.lookupProp(instRec, dk, 32)
 					if !ok2 || !c.arena.isSubtype(st2, dt, 32) {
+						if ok2 {
+							c.traceRecDiff(st2, dt, 0)
+						}
 						irTrace(c.file, "  implements prop %q failed: ok=%v st=%d (k=%d b=%d) dt=%d (k=%d b=%d)",
 							c.keyNames[dk], ok2, st2, c.arena.kinds[st2], c.arena.dataB[st2], dt, c.arena.kinds[dt], c.arena.dataB[dt])
 					}

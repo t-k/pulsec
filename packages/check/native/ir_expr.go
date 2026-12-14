@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/core"
 )
 
 func (f *irFuncCtx) lowerExpr(e *ast.Node, depth int) (uint32, bool) {
@@ -3518,6 +3519,21 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 
 func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32, depth int) (uint32, bool) {
 	delete(f.c.callPredicates, ce)
+	if ce.Expression.Kind == ast.KindImportKeyword {
+		// 非リテラルの文字列を使う動的importはモジュールを静的に特定できない。
+		// 固定パスやオプション付きの呼び出しは共有チェッカーで解決する。
+		if f.c.program == nil || f.c.program.Options().Module != core.ModuleKindESNext ||
+			f.c.names.globals == nil || !f.c.names.globals.promiseConstructor || !f.c.names.globals.unmodified("Promise") ||
+			!f.c.names.globals.unmodified("PromiseConstructor") || ce.Arguments == nil ||
+			len(ce.Arguments.Nodes) != 1 || ce.TypeArguments != nil || !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
+			return 0, false
+		}
+		path, ok := f.lowerExpr(ce.Arguments.Nodes[0], depth+1)
+		if !ok || path != f.c.tString {
+			return 0, false
+		}
+		return f.c.internNominal("Promise", invalidIRID, f.c.tAny), true
+	}
 	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
 		ce.Expression.Expression().Text() == "Iterator" && ast.IsIdentifier(ce.Expression.Name()) &&
 		ce.Expression.Name().Text() == "from" && len(ce.Arguments.Nodes) == 1 && f.vars["Iterator"] == nil {
@@ -3754,7 +3770,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 	// Promise.prototype.then(onFulfilled, onRejected?) precise return type: Promise<Awaited<R1> | Awaited<R2>>
 	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) &&
 		ce.Expression.Name().Text() == "then" && ce.Arguments != nil && len(ce.Arguments.Nodes) >= 1 && len(ce.Arguments.Nodes) <= 2 &&
-		ce.Expression.AsPropertyAccessExpression().QuestionDotToken == nil {
+		(ce.Expression.AsPropertyAccessExpression().QuestionDotToken == nil || ce.TypeArguments == nil) {
+		// ?.thenでも受信側がすべてPromiseなら短絡は発生しない。
 		if recvT, okR := f.lowerExpr(ce.Expression.Expression(), depth+1); okR && int(recvT) < len(f.c.arena.kinds) {
 			var valT uint32 = invalidIRID
 			if f.c.arena.kinds[recvT] == tkNominal && f.c.arena.dataA[recvT] == f.c.nominals["Promise"] {

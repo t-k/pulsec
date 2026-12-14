@@ -2563,7 +2563,8 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			}
 			return c.addRecordKeys(nil, nil, nil), true
 		}
-		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+		// 単一の文字列リテラルも有限キーとして展開する。
+		if mt.NameType == nil {
 			if c.arena.kinds[keyDomain] == tkLiteral && c.arena.masks[keyDomain] == irMaskString {
 				newEnv[kName] = keyDomain
 				vt, ok := c.lowerTypeNode(f, mt.Type, depth+1)
@@ -2572,8 +2573,10 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				}
 				key := c.arena.dataA[keyDomain]
 				var flags uint8
-				if src, ok := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); ok {
-					_, flags, _ = c.arena.lookupProp(src, key, 16)
+				if tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+					if src, ok := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); ok {
+						_, flags, _ = c.arena.lookupProp(src, key, 16)
+					}
 				}
 				if mt.QuestionToken != nil {
 					if mt.QuestionToken.Kind == ast.KindMinusToken {
@@ -5243,6 +5246,24 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 	return fnTID, true
 }
 
+// 戻り値の推論では、末尾の分岐から関数の終端に抜ける場合を除外する。
+func irEndsInReturn(n *ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindReturnStatement:
+		return true
+	case ast.KindBlock:
+		stmts := n.Statements()
+		return len(stmts) != 0 && irEndsInReturn(stmts[len(stmts)-1])
+	case ast.KindIfStatement:
+		stmt := n.AsIfStatement()
+		return irEndsInReturn(stmt.ThenStatement) && irEndsInReturn(stmt.ElseStatement)
+	}
+	return false
+}
+
 func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.Node, depth int) (uint32, bool) {
 	if sigNode == nil || sigNode.Body() == nil || !ast.IsBlock(sigNode.Body()) {
 		return 0, false
@@ -5320,6 +5341,22 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 			ce := e.AsCallExpression()
 			if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
 				mName := ce.Expression.Name().Text()
+				if mName == "now" && ast.IsIdentifier(ce.Expression.Expression()) && len(ce.Arguments.Nodes) == 0 &&
+					ce.TypeArguments == nil && c.names.globals != nil && ast.IsFunctionDeclaration(sigNode) &&
+					!hasModifier(sigNode, ast.KindAsyncKeyword) && sigNode.AsFunctionDeclaration().AsteriskToken == nil {
+					recv := ce.Expression.Expression().Text()
+					g := c.names.globals
+					if (recv == "Date" && g.unmodified("DateConstructor") ||
+						recv == "performance" && g.dom[recv] != nil && g.unmodified("Performance")) &&
+						g.unmodified(recv) && irEndsInReturn(sigNode.Body()) {
+						for p := e.Parent; p != nil; p = p.Parent {
+							if p.Locals()[recv] != nil {
+								return 0, false
+							}
+						}
+						return c.tNumber, true
+					}
+				}
 				if mName == "isFinite" && ast.IsIdentifier(ce.Expression.Expression()) && ce.Expression.Expression().Text() == "Number" {
 					return c.tBoolean, true
 				}
