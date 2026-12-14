@@ -2504,8 +2504,28 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			if init.Kind == ast.KindConditionalExpression && decl.Type() == nil {
 				ce := init.AsConditionalExpression()
 				if ce.WhenTrue.Kind == ast.KindArrayLiteralExpression && ce.WhenFalse.Kind == ast.KindArrayLiteralExpression {
-					if len(ce.WhenTrue.AsArrayLiteralExpression().Elements.Nodes) == 0 && len(ce.WhenFalse.AsArrayLiteralExpression().Elements.Nodes) == 0 {
-						t := c.arena.addNode(tkArray, 0, 0, c.tNever, 0)
+					var elemTypes []uint32
+					allOK := true
+					for _, arr := range []*ast.Node{ce.WhenTrue, ce.WhenFalse} {
+						for _, el := range arr.AsArrayLiteralExpression().Elements.Nodes {
+							if ast.IsStringLiteral(el) || el.Kind == ast.KindNoSubstitutionTemplateLiteral {
+								elemTypes = append(elemTypes, c.tString)
+							} else if ast.IsNumericLiteral(el) {
+								elemTypes = append(elemTypes, c.tNumber)
+							} else if el.Kind == ast.KindTrueKeyword || el.Kind == ast.KindFalseKeyword {
+								elemTypes = append(elemTypes, c.tBoolean)
+							} else {
+								allOK = false
+								break
+							}
+						}
+					}
+					if allOK {
+						elT := c.tNever
+						if len(elemTypes) > 0 {
+							elT = c.addUnion(elemTypes...)
+						}
+						t := c.arena.addNode(tkArray, 0, 0, elT, 0)
 						c.valCache[decl] = t
 						return t, true
 					}
