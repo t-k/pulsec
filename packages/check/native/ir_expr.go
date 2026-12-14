@@ -2396,6 +2396,60 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			}
 		}
 	}
+	// Fresh object literals have an implicit string index signature in TypeScript when assigned to a target
+	// requiring `[key: string]: V` (e.g. `Record<string, unknown>` / `RawIssue`), provided every property value is `<: V`.
+	if hintTID != invalidIRID && len(spreadTPs) == 0 && len(pKeys) > 0 {
+		if _, hasStrIdx := seen[keyIndexString]; !hasStrIdx {
+			var findStrIdx func(t uint32, d int) (uint32, bool)
+			findStrIdx = func(t uint32, d int) (uint32, bool) {
+				if d > 6 || int(t) >= len(f.c.arena.kinds) {
+					return 0, false
+				}
+				switch f.c.arena.kinds[t] {
+				case tkRecord:
+					st, cnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+					for i := uint32(0); i < cnt; i++ {
+						if f.c.arena.propKeys[st+i] == keyIndexString {
+							return f.c.arena.propTypes[st+i], true
+						}
+					}
+				case tkNominal:
+					if f.c.arena.dataB[t] != invalidIRID {
+						return findStrIdx(f.c.arena.dataB[t], d+1)
+					}
+				case tkIntersection:
+					st, cnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+					for i := uint32(0); i < cnt; i++ {
+						if v, ok := findStrIdx(f.c.arena.elems[st+i], d+1); ok {
+							return v, true
+						}
+					}
+				case tkUnion:
+					st, cnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+					for i := uint32(0); i < cnt; i++ {
+						if v, ok := findStrIdx(f.c.arena.elems[st+i], d+1); ok {
+							return v, true
+						}
+					}
+				}
+				return 0, false
+			}
+			if idxValT, okIdx := findStrIdx(hintTID, 0); okIdx {
+				allSub := true
+				for _, pt := range pTIDs {
+					if !f.c.arena.isSubtype(pt, idxValT, 32) {
+						allSub = false
+						break
+					}
+				}
+				if allSub {
+					pKeys = append(pKeys, keyIndexString)
+					pTIDs = append(pTIDs, idxValT)
+					pFlags = append(pFlags, 0)
+				}
+			}
+		}
+	}
 	rec := f.c.addRecordKeys(pKeys, pTIDs, pFlags)
 	if len(spreadTPs) > 0 {
 		return f.c.addIntersection(append(spreadTPs, rec)...), true
@@ -6156,6 +6210,8 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 							pa, pb := f.c.arena.elems[sa+pi], f.c.arena.elems[sb+pi]
 							irTrace(f.c.file, "      p[%d]: %d(k=%d) <: %d(k=%d) = %v", pi, pb, f.c.arena.kinds[pb], pa, f.c.arena.kinds[pa], f.c.arena.isSubtype(pb, pa, 32))
 						}
+					} else {
+						f.c.traceRecDiff(a, b, 0)
 					}
 				} else if k == opDecl {
 					initT := subProg.opC[oi] >> 8

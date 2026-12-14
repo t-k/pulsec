@@ -5744,9 +5744,10 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		placeholder := c.internNominal(name, c.tObject, invalidIRID)
 		c.resolving[decl] = placeholder
+		classThisTP := c.arena.addNode(tkTypeParam, 0, 0, c.internKey("this"), placeholder)
 		prevThis := c.currentThisTID
 		prevThisPH := c.currentThisPH
-		c.currentThisTID = c.tThisParam
+		c.currentThisTID = classThisTP
 		c.currentThisPH = placeholder
 		var pKeys, pTIDs []uint32
 		var pFlags []uint8
@@ -5776,12 +5777,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				if md.Name() == nil || md.Name().Kind == ast.KindPrivateIdentifier || !ast.IsIdentifier(md.Name()) {
 					continue
 				}
-				prevThisCon := c.arena.dataB[c.tThisParam]
+				prevThisCon := c.arena.dataB[classThisTP]
 				if len(pKeys) > 0 {
-					c.arena.dataB[c.tThisParam] = c.addRecordKeys(pKeys, pTIDs, pFlags)
+					c.arena.dataB[classThisTP] = c.addRecordKeys(pKeys, pTIDs, pFlags)
 				}
 				ft, ok := c.lowerSignatureType(declFile, m, md.Type, depth+1)
-				c.arena.dataB[c.tThisParam] = prevThisCon
+				c.arena.dataB[classThisTP] = prevThisCon
 				if ok {
 					addClassProp(c.internKey(md.Name().Text()), ft, 0, true)
 				}
@@ -6161,10 +6162,14 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	}
 	prevIfaceThis := c.currentThisTID
 	prevIfacePH := c.currentThisPH
-	c.currentThisTID = 0
-	if ph, okPH := c.resolving[decl]; okPH {
-		c.currentThisPH = ph
+	phSelf, hasPHSelf := c.resolving[decl]
+	ifaceThisCon := c.tObject
+	if hasPHSelf {
+		ifaceThisCon = phSelf
+		c.currentThisPH = phSelf
 	}
+	ifaceThisTP := c.arena.addNode(tkTypeParam, 0, 0, c.internKey("this"), ifaceThisCon)
+	c.currentThisTID = ifaceThisTP
 	defer func() {
 		c.currentThisTID = prevIfaceThis
 		c.currentThisPH = prevIfacePH
@@ -6173,8 +6178,16 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	var pTIDs []uint32
 	var pFlags []uint8
 	seen := map[uint32]int{}
-	addProps := func(file *ast.SourceFile, members []*ast.Node) bool {
+	ownMethodSeen := map[uint32]bool{}
+	addProps := func(file *ast.SourceFile, members []*ast.Node, methodsOnly bool, nonMethodsOnly bool) bool {
 		for _, m := range members {
+			isMethod := m.Kind == ast.KindMethodSignature
+			if methodsOnly && !isMethod {
+				continue
+			}
+			if nonMethodsOnly && isMethod {
+				continue
+			}
 			switch m.Kind {
 			case ast.KindPropertySignature:
 				ps := m.AsPropertySignatureDeclaration()
@@ -6191,10 +6204,8 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				pt := c.tAny
 				if ps.Type != nil {
 					prevPropThis := c.currentThisTID
-					if prevPropThis == 0 {
-						if ph, okPH := c.resolving[decl]; okPH {
-							c.currentThisTID = ph
-						}
+					if hasPHSelf {
+						c.currentThisTID = phSelf
 					}
 					pt, ok = c.lowerTypeNode(file, ps.Type, depth+1)
 					c.currentThisTID = prevPropThis
@@ -6225,24 +6236,31 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				var prevThisCon uint32
 				var setThisCon bool
-				if len(pKeys) > 0 && c.tThisParam != 0 && c.currentThisTID == 0 {
-					prevThisCon = c.arena.dataB[c.tThisParam]
-					c.arena.dataB[c.tThisParam] = c.addRecordKeys(pKeys, pTIDs, pFlags)
+				if len(pKeys) > 0 {
+					prevThisCon = c.arena.dataB[ifaceThisTP]
+					c.arena.dataB[ifaceThisTP] = c.addRecordKeys(pKeys, pTIDs, pFlags)
 					setThisCon = true
 				}
 				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
 				if setThisCon {
-					c.arena.dataB[c.tThisParam] = prevThisCon
+					c.arena.dataB[ifaceThisTP] = prevThisCon
 				}
 				if !ok {
 					irTrace(file, "interface method %s failed", c.keyNames[kid])
 					return false
 				}
 				if idx, exists := seen[kid]; exists {
-					// Merge overloaded method signatures into an intersection!
-					pTIDs[idx] = c.addIntersection(pTIDs[idx], ft)
+					if ownMethodSeen[kid] {
+						// Merge overloaded method signatures from this interface into an intersection!
+						pTIDs[idx] = c.addIntersection(pTIDs[idx], ft)
+					} else {
+						// Derived interface method overrides base method.
+						ownMethodSeen[kid] = true
+						pTIDs[idx] = ft
+					}
 					continue
 				}
+				ownMethodSeen[kid] = true
 				var fl uint8
 				if ms.QuestionToken() != nil {
 					fl |= flagOptional
@@ -6319,12 +6337,12 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		}
 		return true
 	}
-	if !addProps(f, decl.Members()) {
+	// 1) Lower own non-method properties first (so they override base properties and are visible to `this` in methods).
+	if !addProps(f, decl.Members(), false, true) {
 		return 0, false
 	}
 	var deferredSubs []deferredIfaceSub
 	var extraBases []uint32
-	phSelf, hasPHSelf := c.resolving[decl]
 	for _, base := range ast.GetExtendsHeritageClauseElements(decl) {
 		var bDecl *ast.Node
 		bFile := f
@@ -6428,6 +6446,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				}
 				if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] != invalidIRID && int(c.arena.dataB[m]) < len(c.arena.kinds) {
 					m = c.arena.dataB[m]
+				}
+				if c.arena.kinds[m] == tkNominal && c.arena.dataB[m] == invalidIRID {
+					extraBases = append(extraBases, m)
+					return true
 				}
 				if c.arena.kinds[m] == tkFunction {
 					kid := c.internKey("__call")
@@ -6546,6 +6568,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		if c.arena.kinds[bt] == tkNominal && c.arena.dataB[bt] != invalidIRID && int(c.arena.dataB[bt]) < len(c.arena.kinds) {
 			bt = c.arena.dataB[bt]
 		}
+		if c.arena.kinds[bt] == tkNominal && c.arena.dataB[bt] == invalidIRID {
+			extraBases = append(extraBases, bt)
+			continue
+		}
 		if c.arena.kinds[bt] != tkRecord {
 			return 0, false
 		}
@@ -6571,6 +6597,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				pFlags = append(pFlags, c.arena.propFlags[st+i])
 			}
 		}
+	}
+	// 2) Now lower own method signatures (with inherited base properties like `_zod` already in `pKeys` for `this[...]`).
+	if !addProps(f, decl.Members(), true, false) {
+		return 0, false
 	}
 	if idx, hasStrIdx := seen[keyIndexString]; hasStrIdx {
 		strIdxVal := pTIDs[idx]
@@ -6634,6 +6664,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	if len(extraBases) > 0 {
 		parts := append(extraBases, recTID)
 		resTID = c.addIntersection(parts...)
+	}
+	if !hasPHSelf {
+		c.arena.dataB[ifaceThisTP] = resTID
 	}
 	return resTID, true
 }

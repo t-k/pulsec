@@ -407,11 +407,44 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			}
 		case ast.KindGetAccessor:
 			ga := m.AsGetAccessorDeclaration()
-			if ga.Name() == nil || ga.Type == nil {
+			if ga.Name() == nil {
 				return false
 			}
-			pt, ok := c.lowerTypeNode(c.file, ga.Type, 0)
-			if !ok {
+			var pt uint32
+			if ga.Type != nil {
+				var ok bool
+				pt, ok = c.lowerTypeNode(c.file, ga.Type, 0)
+				if !ok {
+					return false
+				}
+			} else if ga.Body != nil && ast.IsBlock(ga.Body) && len(ga.Body.Statements()) == 1 && ga.Body.Statements()[0].Kind == ast.KindReturnStatement {
+				retExpr := ga.Body.Statements()[0].AsReturnStatement().Expression
+				if retExpr == nil {
+					return false
+				}
+				var chain []string
+				cur := ast.SkipParentheses(retExpr)
+				for ast.IsPropertyAccessExpression(cur) {
+					pa := cur.AsPropertyAccessExpression()
+					if !ast.IsIdentifier(pa.Name()) {
+						return false
+					}
+					chain = append(chain, pa.Name().Text())
+					cur = ast.SkipParentheses(pa.Expression)
+				}
+				if cur.Kind != ast.KindThisKeyword || len(chain) == 0 {
+					return false
+				}
+				curT := c.addRecordKeys(privKeys, privTIDs, privFlags)
+				for i := len(chain) - 1; i >= 0; i-- {
+					nt, okP := c.lookupProp(curT, chain[i])
+					if !okP {
+						return false
+					}
+					curT = nt
+				}
+				pt = curT
+			} else {
 				return false
 			}
 			kid, okK := c.memberKeyID(c.file, ga.Name())
