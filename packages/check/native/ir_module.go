@@ -230,6 +230,7 @@ type irModuleChecker struct {
 	starExports      map[string]*ast.SourceFile
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
+	protectedMembers map[uint32]map[string]bool
 }
 
 type localTargetKey struct {
@@ -2224,7 +2225,7 @@ func (c *irModuleChecker) resolveExportValueType(target *ast.SourceFile, name st
 		// Overloaded function export
 		var sigs []uint32
 		for _, d := range sym.Declarations {
-			if ast.IsFunctionDeclaration(d) && d.Type() != nil && len(d.TypeParameters()) == 0 {
+			if ast.IsFunctionDeclaration(d) && d.Body() == nil && d.Type() != nil {
 				if ft, ok := c.lowerSignatureType(target, d, d.Type(), 0); ok {
 					sigs = append(sigs, ft)
 				}
@@ -2342,7 +2343,6 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 					allOK := true
 					for _, d := range overloadDecls {
 						if ft, ok := c.lowerSignatureType(f, d, d.Type(), 0); ok {
-							c.valCache[d] = ft
 							sigs = append(sigs, ft)
 						} else {
 							allOK = false
@@ -2355,6 +2355,9 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 						return 0, false
 					}
 					t := c.addIntersection(sigs...)
+					for _, d := range overloadDecls {
+						c.valCache[d] = t
+					}
 					c.arena.patchDataB(ph, t)
 					c.fnSymCache[fnKey] = t
 					if !c.drainPendingFnSubs() {
@@ -3677,14 +3680,9 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0, flagReadonly, flagReadonly},
 		)
 		tid = c.addIntersection(u8Static, u8Ctor)
-	case "Set":
-		tid = c.internNominal("SetCtor", c.tObject, invalidIRID)
-	case "Map":
-		tid = c.internNominal("MapCtor", c.tObject, invalidIRID)
-	case "WeakSet":
-		tid = c.internNominal("WeakSetCtor", c.tObject, invalidIRID)
-	case "WeakMap":
-		tid = c.internNominal("WeakMapCtor", c.tObject, invalidIRID)
+	case "Set", "Map", "WeakSet", "WeakMap":
+		ctorRec := c.addRecord([]string{"__new"}, []uint32{c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true)}, []uint8{0})
+		tid = c.internNominal(name+"Ctor", ctorRec, invalidIRID)
 	case "CryptoKey":
 		tid = c.internNominal("CryptoKeyCtor", c.tObject, invalidIRID)
 	case "AbortSignal":
@@ -3915,6 +3913,8 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 				tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot}
 				initT, okI := tmpCtx.lowerExprWithHint(p.Initializer(), pt, 0)
 				if !okI || !c.arena.isSubtype(initT, pt, 32) {
+					irTrace(c.file, "param %v default failed: okI=%v initT=%d(k=%d) pt=%d(k=%d)", p.Name().Text(), okI, initT, c.arena.kinds[initT], pt, c.arena.kinds[pt])
+					c.traceRecDiff(initT, pt, 0)
 					return false
 				}
 				if stripped := c.stripUndefined(pt); stripped != c.tNever {

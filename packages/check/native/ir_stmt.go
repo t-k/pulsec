@@ -556,10 +556,22 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 					if d.Type() != nil {
 						dt, okT = f.c.lowerTypeNode(f.c.file, d.Type(), 0)
 					} else if !isLet {
-						init := d.Initializer()
+						init := ast.SkipParentheses(d.Initializer())
+						if init.Kind == ast.KindBinaryExpression && init.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+							init = ast.SkipParentheses(init.AsBinaryExpression().Right)
+						}
 						if init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression {
 							params := init.Parameters()
-							if len(params) == 0 && init.Type() == nil && init.Body() != nil && ast.IsBlock(init.Body()) {
+							allParamsTyped := true
+							for _, p := range params {
+								if p.Type() == nil && p.Initializer() == nil {
+									allParamsTyped = false
+									break
+								}
+							}
+							if allParamsTyped && init.Type() != nil {
+								dt, okT = f.c.lowerSignatureType(f.c.file, init, init.Type(), 0)
+							} else if allParamsTyped && init.Type() == nil && init.Body() != nil && ast.IsBlock(init.Body()) {
 								hasValRet := false
 								var scanRet func(n *ast.Node)
 								scanRet = func(n *ast.Node) {
@@ -582,8 +594,9 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 								}
 								scanRet(init.Body())
 								if !hasValRet {
-									dt = f.c.addFuncType(nil, 0, f.c.tVoid, false)
-									okT = true
+									if ft, okF := f.c.lowerSignatureType(f.c.file, init, nil, 0); okF {
+										dt, okT = ft, true
+									}
 								}
 							}
 						} else if init.Kind == ast.KindCallExpression {
@@ -604,7 +617,9 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 						if f.reqUse != 0 && !strings.HasPrefix(vn, "_") {
 							vf |= f.reqUse
 						}
-						f.vars[vn] = &irVar{slot: slot, declTID: dt, flowTID: dt, mutable: isLet, preReg: true, scopeDepth: f.scopeDepth}
+						initN := ast.SkipParentheses(d.Initializer())
+						isExpFn := !isLet && d.Type() == nil && (initN.Kind == ast.KindArrowFunction || initN.Kind == ast.KindFunctionExpression)
+						f.vars[vn] = &irVar{slot: slot, declTID: dt, flowTID: dt, mutable: isLet, preReg: true, expandoFn: isExpFn, scopeDepth: f.scopeDepth}
 						f.prog.emit(opDecl, slot, dt, (dt<<8)|vf)
 					}
 				}
@@ -740,7 +755,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok && !f.inferRet {
 			if s.Expression().Kind == ast.KindCallExpression {
 				tid, ok = f.lowerCallExprWithHint(s.Expression().AsCallExpression(), f.expectedRet, 0)
-			} else if s.Expression().Kind == ast.KindNewExpression && (f.c.importedClassInstances[f.expectedRet].decl != nil || f.c.interfaceInstanceAt(f.expectedRet).decl != nil || (int(f.expectedRet) < len(f.c.arena.kinds) && f.c.arena.kinds[f.expectedRet] == tkNominal && f.c.nominals["ReadableStream"] != 0 && f.c.arena.dataA[f.expectedRet] == f.c.nominals["ReadableStream"])) {
+			} else if s.Expression().Kind == ast.KindNewExpression && (f.c.importedClassInstances[f.expectedRet].decl != nil || f.c.interfaceInstanceAt(f.expectedRet).decl != nil || (int(f.expectedRet) < len(f.c.arena.kinds) && f.c.arena.kinds[f.expectedRet] == tkNominal && ((f.c.nominals["ReadableStream"] != 0 && f.c.arena.dataA[f.expectedRet] == f.c.nominals["ReadableStream"]) || (f.c.nominals["Promise"] != 0 && f.c.arena.dataA[f.expectedRet] == f.c.nominals["Promise"])))) {
 				tid, ok = f.lowerNewExprWithHint(s.Expression().AsNewExpression(), f.expectedRet, 1)
 				if !ok {
 					return false, false
@@ -1780,9 +1795,13 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 					}
 				}
 				if fnPartOK && allRecOrFn && len(reqProps) > 0 {
-					for _, ts := range f.tailStmts {
-						if ts.Kind == ast.KindExpressionStatement && ts.Expression().Kind == ast.KindBinaryExpression {
-							be := ts.Expression().AsBinaryExpression()
+					var scanAssigned func(n *ast.Node)
+					scanAssigned = func(n *ast.Node) {
+						if n == nil || len(reqProps) == 0 {
+							return
+						}
+						if n.Kind == ast.KindBinaryExpression {
+							be := n.AsBinaryExpression()
 							if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) {
 								pa := be.Left.AsPropertyAccessExpression()
 								if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == name && ast.IsIdentifier(pa.Name()) {
@@ -1790,6 +1809,16 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 								}
 							}
 						}
+						if n.Kind == ast.KindArrowFunction || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindFunctionDeclaration {
+							return
+						}
+						n.ForEachChild(func(ch *ast.Node) bool {
+							scanAssigned(ch)
+							return len(reqProps) == 0
+						})
+					}
+					for _, ts := range f.tailStmts {
+						scanAssigned(ts)
 					}
 					if len(reqProps) == 0 {
 						expandoOK = true
@@ -1831,10 +1860,22 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 				f.pendingConst = name
 				f.pendingConstTID = invalidIRID
 				f.pendingConstUsed = false
-				init := d.Initializer()
+				init := ast.SkipParentheses(d.Initializer())
 				if init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression {
 					if ft, okF := f.c.lowerSignatureType(f.c.file, init, init.Type(), 0); okF {
 						f.pendingConstTID = ft
+					}
+				} else if init.Kind == ast.KindAsExpression && init.AsAsExpression().Type != nil {
+					if at, okA := f.c.lowerTypeNode(f.c.file, init.AsAsExpression().Type, 0); okA {
+						f.pendingConstTID = at
+					}
+				} else if init.Kind == ast.KindBinaryExpression && init.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+					if lt, okL := f.lowerExpr(init.AsBinaryExpression().Left, 0); okL {
+						f.pendingConstTID = lt
+					}
+				} else if init.Kind == ast.KindNewExpression && ast.IsIdentifier(init.Expression()) && init.Expression().Text() == "Promise" && len(init.TypeArguments()) == 1 {
+					if elemT, okE := f.c.lowerTypeNode(f.c.file, init.TypeArguments()[0], 0); okE {
+						f.pendingConstTID = f.c.internNominal("Promise", invalidIRID, elemT)
 					}
 				}
 			}
@@ -3150,6 +3191,12 @@ func (f *irFuncCtx) narrowNullishCmp(expr, other *ast.Node, loose bool) {
 	if ast.IsIdentifier(expr) {
 		if v := f.vars[expr.Text()]; v != nil {
 			narrowed := f.c.stripNullish(v.flowTID, mask)
+			if narrowed == v.flowTID && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam {
+				if mask == (irMaskUndefined | irMaskVoid) {
+					emptyObj := f.c.addRecord(nil, nil, nil)
+					narrowed = f.c.addIntersection(v.flowTID, f.c.addUnion(emptyObj, f.c.tNull))
+				}
+			}
 			if narrowed != v.flowTID && narrowed != f.c.tNever {
 				v.flowTID = narrowed
 				f.prog.emit(opNarrow, v.slot, narrowed, 0)
@@ -3915,6 +3962,9 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 					v.flowTID = narrowed
 					f.prog.emit(opNarrow, v.slot, narrowed, 0)
 				}
+			} else if !negated {
+				v.flowTID = f.c.tNever
+				f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
 			}
 		} else if !negated && (v.flowTID == f.c.tUnknown || (int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkRecord && f.c.arena.dataB[v.flowTID] == 0)) {
 			narrowed := f.c.addFuncType([]uint32{f.c.tAny}, 0, f.c.tAny, true)
@@ -3984,6 +4034,9 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 					v.flowTID = narrowed
 					f.prog.emit(opNarrow, v.slot, narrowed, 0)
 				}
+			} else if !negated {
+				v.flowTID = f.c.tNever
+				f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
 			}
 		}
 		return
@@ -4430,9 +4483,17 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 			return
 		}
 		fnNode := decl
-		if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
-			(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
-			fnNode = decl.Initializer()
+		if ast.IsVariableDeclaration(decl) {
+			if decl.Initializer() != nil {
+				init := ast.SkipParentheses(decl.Initializer())
+				if init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression {
+					fnNode = init
+				} else if init.Kind == ast.KindAsExpression && init.AsAsExpression().Type != nil && init.AsAsExpression().Type.Kind == ast.KindFunctionType {
+					fnNode = init.AsAsExpression().Type
+				}
+			} else if decl.Type() != nil && decl.Type().Kind == ast.KindFunctionType {
+				fnNode = decl.Type()
+			}
 		}
 		if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
 			return
@@ -4609,9 +4670,17 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 			return
 		}
 		fnNode := decl
-		if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
-			(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
-			fnNode = decl.Initializer()
+		if ast.IsVariableDeclaration(decl) {
+			if decl.Initializer() != nil {
+				init := ast.SkipParentheses(decl.Initializer())
+				if init.Kind == ast.KindArrowFunction || init.Kind == ast.KindFunctionExpression {
+					fnNode = init
+				} else if init.Kind == ast.KindAsExpression && init.AsAsExpression().Type != nil && init.AsAsExpression().Type.Kind == ast.KindFunctionType {
+					fnNode = init.AsAsExpression().Type
+				}
+			} else if decl.Type() != nil && decl.Type().Kind == ast.KindFunctionType {
+				fnNode = decl.Type()
+			}
 		}
 		if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
 			return

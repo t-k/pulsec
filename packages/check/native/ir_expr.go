@@ -105,6 +105,9 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int, receiver *uint32) (ui
 			return v.flowTID, true
 		}
 		if f.thisTID == 0 {
+			if !f.c.program.Options().GetStrictOptionValue(f.c.program.Options().NoImplicitThis) {
+				return f.c.tAny, true
+			}
 			return 0, false
 		}
 		return f.thisTID, true
@@ -542,6 +545,14 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int, receiver *uint32) (ui
 			recv = f.resolvePrivateRecv(recv)
 		}
 		if pt, ok := f.c.lookupProp(recv, pa.Name().Text()); ok {
+			if pa.Expression.Kind != ast.KindThisKeyword && f.c.protectedMembers != nil && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkNominal {
+				if pm := f.c.protectedMembers[f.c.arena.dataA[recv]]; pm != nil && pm[pa.Name().Text()] {
+					sameClass := f.thisTID != 0 && f.thisTID != invalidIRID && int(f.thisTID) < len(f.c.arena.kinds) && f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.dataA[f.thisTID] == f.c.arena.dataA[recv]
+					if !sameClass && !f.c.suppressesLine(e) {
+						return 0, false
+					}
+				}
+			}
 			if receiver != nil {
 				*receiver = recv
 			}
@@ -952,6 +963,16 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if ok && pf&flagReadonly != 0 && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkIntersection {
+				ist, icnt := f.c.arena.dataA[recv], f.c.arena.dataB[recv]
+				kid := f.c.internKey(pa.Name().Text())
+				for ii := uint32(0); ii < icnt; ii++ {
+					if mt, mf, okM := f.c.arena.lookupProp(f.c.arena.elems[ist+ii], kid, 32); okM && mf&flagReadonly == 0 {
+						pt, pf = mt, mf
+						break
+					}
+				}
+			}
 			if !ok {
 				if privRecv := f.resolvePrivateRecv(recv); privRecv != recv {
 					pt, pf, ok = f.c.arena.lookupProp(privRecv, f.c.internKey(pa.Name().Text()), 32)
@@ -1485,6 +1506,16 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				recv = f.resolvePrivateRecv(recv)
 			}
 			pt, pf, ok := f.c.arena.lookupProp(recv, f.c.internKey(pa.Name().Text()), 32)
+			if ok && pf&flagReadonly != 0 && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkIntersection {
+				ist, icnt := f.c.arena.dataA[recv], f.c.arena.dataB[recv]
+				kid := f.c.internKey(pa.Name().Text())
+				for ii := uint32(0); ii < icnt; ii++ {
+					if mt, mf, okM := f.c.arena.lookupProp(f.c.arena.elems[ist+ii], kid, 32); okM && mf&flagReadonly == 0 {
+						pt, pf = mt, mf
+						break
+					}
+				}
+			}
 			if !ok {
 				if privRecv := f.resolvePrivateRecv(recv); privRecv != recv {
 					pt, pf, ok = f.c.arena.lookupProp(privRecv, f.c.internKey(pa.Name().Text()), 32)
@@ -1764,6 +1795,14 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					}
 					if f.c.arena.kinds[t] == tkFunction {
 						return true
+					}
+					if f.c.arena.kinds[t] == tkRecord || f.c.arena.kinds[t] == tkNominal {
+						if _, okN := f.c.lookupProp(t, "__new"); okN {
+							return true
+						}
+						if _, okC := f.c.lookupProp(t, "__call"); okC {
+							return true
+						}
 					}
 					if f.c.arena.kinds[t] == tkIntersection {
 						ist, icnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
@@ -2199,19 +2238,95 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 			}
 		}
 		return retT, true
+	case ast.KindIdentifier:
+		if int(effHint) < len(f.c.arena.kinds) && f.c.arena.kinds[effHint] == tkFunction {
+			idT, ok := f.lowerExpr(e, depth)
+			if !ok {
+				return 0, false
+			}
+			effID := idT
+			for d0 := 0; d0 < 6 && int(effID) < len(f.c.arena.kinds) && f.c.arena.kinds[effID] == tkNominal && f.c.arena.flags[effID]&flagAlias != 0 && f.c.arena.dataB[effID] != invalidIRID; d0++ {
+				effID = f.c.arena.dataB[effID]
+			}
+			if int(effID) < len(f.c.arena.kinds) {
+				tryInstFn := func(fnT uint32) (uint32, bool) {
+					if int(fnT) >= len(f.c.arena.kinds) || f.c.arena.kinds[fnT] != tkFunction || len(f.c.fnTypeParams[fnT]) == 0 {
+						return 0, false
+					}
+					tps := f.c.fnTypeParams[fnT]
+					tpSet := make(map[uint32]bool, len(tps))
+					for _, tp := range tps {
+						tpSet[tp] = true
+					}
+					subst := map[uint32]uint32{}
+					ist, icnt := f.c.arena.dataA[fnT], f.c.arena.dataB[fnT]
+					hst, hcnt := f.c.arena.dataA[effHint], f.c.arena.dataB[effHint]
+					for i := uint32(0); i < icnt && i < hcnt; i++ {
+						p := f.c.arena.elems[ist+i]
+						if tpSet[p] {
+							if _, exists := subst[p]; !exists {
+								subst[p] = f.c.arena.elems[hst+i]
+							}
+						}
+					}
+					if retP := f.c.arena.elems[ist+icnt]; tpSet[retP] {
+						if _, exists := subst[retP]; !exists {
+							subst[retP] = f.c.arena.elems[hst+hcnt]
+						}
+					}
+					if len(subst) > 0 {
+						return f.c.substType(fnT, subst, 0), true
+					}
+					return 0, false
+				}
+				if inst, okI := tryInstFn(effID); okI {
+					return inst, true
+				}
+				if f.c.arena.kinds[effID] == tkIntersection {
+					ist, icnt := f.c.arena.dataA[effID], f.c.arena.dataB[effID]
+					for ii := uint32(0); ii < icnt; ii++ {
+						if inst, okI := tryInstFn(f.c.arena.elems[ist+ii]); okI && f.c.arena.isSubtype(inst, effHint, 32) {
+							return inst, true
+						}
+					}
+				}
+			}
+			return idT, true
+		}
 	case ast.KindCallExpression:
 		return f.lowerCallExprWithHint(e.AsCallExpression(), hintTID, depth+1)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		if ep, retHint, okH := f.c.extractContextualFnHint(effHint, len(e.Parameters())); okH {
-			if e.Kind == ast.KindFunctionExpression && e.Parent != nil && e.Parent.Kind == ast.KindJsxExpression {
-				receiver, found := f.c.jsxThis[effHint]
-				if !found {
+			if e.Kind == ast.KindFunctionExpression {
+				findThis := func(t uint32) (uint32, bool) {
+					for d := 0; d < 6 && int(t) < len(f.c.arena.kinds) && f.c.arena.kinds[t] == tkNominal && f.c.arena.flags[t]&flagAlias != 0 && f.c.arena.dataB[t] != invalidIRID; d++ {
+						t = f.c.arena.dataB[t]
+					}
+					if r, ok := f.c.jsxThis[t]; ok {
+						return r, true
+					}
+					if int(t) < len(f.c.arena.kinds) && f.c.arena.kinds[t] == tkIntersection {
+						ist, icnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+						for ii := uint32(0); ii < icnt; ii++ {
+							m := f.c.arena.elems[ist+ii]
+							for d := 0; d < 6 && int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkNominal && f.c.arena.flags[m]&flagAlias != 0 && f.c.arena.dataB[m] != invalidIRID; d++ {
+								m = f.c.arena.dataB[m]
+							}
+							if r, ok := f.c.jsxThis[m]; ok {
+								return r, true
+							}
+						}
+					}
+					return 0, false
+				}
+				if receiver, found := findThis(effHint); found {
+					prev := f.thisTID
+					f.thisTID = receiver
+					defer func() { f.thisTID = prev }()
+				} else if e.Parent != nil && e.Parent.Kind == ast.KindJsxExpression {
 					irTrace(f.c.file, "JSX this missing hint=%d", effHint)
 					return 0, false
 				}
-				prev := f.thisTID
-				f.thisTID = receiver
-				defer func() { f.thisTID = prev }()
 			}
 			return f.lowerFuncExprContextualWithRet(e, ep, retHint, false, depth+1)
 		}
@@ -2246,6 +2361,22 @@ func (c *irModuleChecker) contextualThis(hintTID uint32) uint32 {
 }
 
 func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, depth int) (uint32, bool) {
+	if len(e.Properties()) == 0 && hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) && f.c.arena.kinds[hintTID] == tkRecord {
+		rst, rcnt := f.c.arena.dataA[hintTID], f.c.arena.dataB[hintTID]
+		if rcnt > 0 {
+			onlyIndex := true
+			for ri := uint32(0); ri < rcnt; ri++ {
+				pk := f.c.arena.propKeys[rst+ri]
+				if pk != keyIndexString && pk != keyIndexNumber {
+					onlyIndex = false
+					break
+				}
+			}
+			if onlyIndex {
+				return hintTID, true
+			}
+		}
+	}
 	// Distributive object spread over a non-nullish discriminated union:
 	// `{ ...u, k1: v1, ... }` where `u: A | B` distributes to `{ ...A, k1: v1 } | { ...B, k1: v1 }`.
 	if props := e.Properties(); len(props) >= 1 && props[0].Kind == ast.KindSpreadAssignment {
@@ -3271,6 +3402,10 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			if !ok {
 				return 0, false
 			}
+		} else if hintTID != invalidIRID {
+			if unwrapped, okP := f.c.unwrapPromise(f.c.stripNullish(hintTID, irMaskNullish)); okP {
+				resElem = unwrapped
+			}
 		}
 		resolveFn := f.c.addFuncType([]uint32{f.c.addUnion(resElem, f.c.internNominal("Promise", invalidIRID, resElem))}, 0, f.c.tVoid, false)
 		rejectFn := f.c.addFuncType([]uint32{f.c.tAny}, 0, f.c.tVoid, false)
@@ -3280,8 +3415,13 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 				if _, ok := f.lowerFuncExprContextualSync(execArg, []uint32{resolveFn, rejectFn}, true, depth+1); !ok {
 					return 0, false
 				}
-			} else if _, ok := f.lowerExpr(execArg, depth+1); !ok {
+			} else if execT, ok := f.lowerExpr(execArg, depth+1); !ok {
 				return 0, false
+			} else if len(typeArgs) == 0 && resElem == f.c.tAny && int(execT) < len(f.c.arena.kinds) && f.c.arena.kinds[execT] == tkFunction && f.c.arena.dataB[execT] >= 1 {
+				resParam := f.c.arena.elems[f.c.arena.dataA[execT]]
+				if int(resParam) < len(f.c.arena.kinds) && f.c.arena.kinds[resParam] == tkFunction && f.c.arena.dataB[resParam] >= 1 {
+					resElem = f.c.arena.elems[f.c.arena.dataA[resParam]]
+				}
 			}
 		} else {
 			return 0, false
@@ -3682,22 +3822,27 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		}
 		strSym := f.c.addUnion(f.c.tString, f.c.tSymbol)
 		anyArr := f.c.arena.addNode(tkArray, 0, 0, f.c.tAny, 0)
+		mkMethod := func(params []uint32, minArgs uint64, ret uint32) uint32 {
+			fn := f.c.addFuncType(params, minArgs, ret, false)
+			f.c.arena.addFlags(fn, flagMethod)
+			return fn
+		}
 		handlerHint := f.c.addRecord(
 			[]string{"get", "set", "apply", "has", "construct", "deleteProperty", "ownKeys", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "defineProperty", "isExtensible", "preventExtensions"},
 			[]uint32{
-				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tAny, false),
-				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny, f.c.tAny}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT, f.c.tAny, anyArr}, 0, f.c.tAny, false),
-				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT, anyArr, f.c.tAny}, 0, f.c.tObject, false),
-				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT}, 0, f.c.arena.addNode(tkArray, 0, 0, strSym, 0), false),
-				f.c.addFuncType([]uint32{targetT, strSym}, 0, f.c.tAny, false),
-				f.c.addFuncType([]uint32{targetT}, 0, f.c.addUnion(f.c.tObject, f.c.tNull), false),
-				f.c.addFuncType([]uint32{targetT, f.c.addUnion(f.c.tObject, f.c.tNull)}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT}, 0, f.c.tBoolean, false),
-				f.c.addFuncType([]uint32{targetT}, 0, f.c.tBoolean, false),
+				mkMethod([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tAny),
+				mkMethod([]uint32{targetT, strSym, f.c.tAny, f.c.tAny}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT, f.c.tAny, anyArr}, 0, f.c.tAny),
+				mkMethod([]uint32{targetT, strSym}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT, anyArr, f.c.tAny}, 0, f.c.tObject),
+				mkMethod([]uint32{targetT, strSym}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT}, 0, f.c.arena.addNode(tkArray, 0, 0, strSym, 0)),
+				mkMethod([]uint32{targetT, strSym}, 0, f.c.tAny),
+				mkMethod([]uint32{targetT}, 0, f.c.addUnion(f.c.tObject, f.c.tNull)),
+				mkMethod([]uint32{targetT, f.c.addUnion(f.c.tObject, f.c.tNull)}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT, strSym, f.c.tAny}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT}, 0, f.c.tBoolean),
+				mkMethod([]uint32{targetT}, 0, f.c.tBoolean),
 			},
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
@@ -4388,6 +4533,24 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					return 0, false
 				}
 				return f.c.internNominal("Promise", invalidIRID, f.c.unwrapAwaited(at)), true
+			}
+		} else if mName == "race" && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 && ce.Arguments.Nodes[0].Kind == ast.KindArrayLiteralExpression {
+			elems := ce.Arguments.Nodes[0].AsArrayLiteralExpression().Elements.Nodes
+			var parts []uint32
+			allOK := true
+			for _, el := range elems {
+				if el.Kind == ast.KindSpreadElement {
+					allOK = false
+					break
+				}
+				et, okE := f.lowerExpr(el, depth+1)
+				if !okE {
+					return 0, false
+				}
+				parts = append(parts, f.c.unwrapAwaited(et))
+			}
+			if allOK && len(parts) > 0 {
+				return f.c.internNominal("Promise", invalidIRID, f.c.addUnion(parts...)), true
 			}
 		} else if ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 && (mName == "all" || (mName == "allSettled" && ce.Arguments.Nodes[0].Kind == ast.KindArrayLiteralExpression)) {
 			arg0 := ce.Arguments.Nodes[0]
@@ -5291,10 +5454,35 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								continue
 							}
 						}
+						if ptNode.Kind == ast.KindTypeReference && ast.IsIdentifier(ptNode.AsTypeReferenceNode().TypeName) &&
+							ptNode.AsTypeReferenceNode().TypeName.Text() == "Record" && len(ptNode.TypeArguments()) == 2 {
+							kArgN, vArgN := ptNode.TypeArguments()[0], ptNode.TypeArguments()[1]
+							effRec := argTIDs[pi]
+							if int(effRec) < len(f.c.arena.kinds) && f.c.arena.kinds[effRec] == tkTypeParam && f.c.arena.dataB[effRec] != invalidIRID {
+								effRec = f.c.arena.dataB[effRec]
+							}
+							if kArgN.Kind == ast.KindTypeReference && ast.IsIdentifier(kArgN.AsTypeReferenceNode().TypeName) && len(kArgN.TypeArguments()) == 0 {
+								if int(effRec) < len(f.c.arena.kinds) && f.c.arena.kinds[effRec] == tkRecord {
+									if idxVal, _, hasStrIdx := f.c.arena.lookupProp(effRec, keyIndexString, 16); hasStrIdx {
+										kName := kArgN.AsTypeReferenceNode().TypeName.Text()
+										if _, exists := inferred[kName]; !exists {
+											inferred[kName] = f.c.tString
+										}
+										if vArgN.Kind == ast.KindTypeReference && ast.IsIdentifier(vArgN.AsTypeReferenceNode().TypeName) && len(vArgN.TypeArguments()) == 0 {
+											vName := vArgN.AsTypeReferenceNode().TypeName.Text()
+											if _, exists := inferred[vName]; !exists {
+												inferred[vName] = idxVal
+											}
+										}
+									}
+								}
+							}
+						}
 						if ptNode.Kind == ast.KindTypeReference && ast.IsIdentifier(ptNode.AsTypeReferenceNode().TypeName) && len(ptNode.TypeArguments()) == 0 {
 							inferred[ptNode.AsTypeReferenceNode().TypeName.Text()] = argTIDs[pi]
 						} else if (ptNode.Kind == ast.KindTypeReference && len(ptNode.TypeArguments()) > 0) ||
-							ptNode.Kind == ast.KindUnionType || ptNode.Kind == ast.KindIntersectionType || ptNode.Kind == ast.KindFunctionType {
+							ptNode.Kind == ast.KindUnionType || ptNode.Kind == ast.KindIntersectionType || ptNode.Kind == ast.KindFunctionType ||
+							ptNode.Kind == ast.KindArrayType || ptNode.Kind == ast.KindTypeOperator || ptNode.Kind == ast.KindTupleType {
 							{
 								// Structural/nominal type parameter inference for `param: Wrapper<T>`, union, intersection, or function types.
 								markerEnv := make(map[string]uint32, len(prevEnv)+len(tps))
@@ -5335,8 +5523,37 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 										ak := f.c.arena.kinds[arg]
 										switch pk {
 										case tkArray:
-											if ak == tkArray {
-												matchPat(f.c.arena.dataA[pat], f.c.arena.dataA[arg], d+1)
+											effA := arg
+											for d0 := 0; d0 < 4 && int(effA) < len(f.c.arena.kinds) && f.c.arena.kinds[effA] == tkNominal && f.c.arena.flags[effA]&flagAlias != 0 && f.c.arena.dataB[effA] != invalidIRID; d0++ {
+												effA = f.c.arena.dataB[effA]
+											}
+											if int(effA) < len(f.c.arena.kinds) {
+												switch f.c.arena.kinds[effA] {
+												case tkArray:
+													matchPat(f.c.arena.dataA[pat], f.c.arena.dataA[effA], d+1)
+												case tkTuple:
+													ast2, acnt := f.c.arena.dataA[effA], f.c.arena.dataB[effA]
+													if acnt > 0 {
+														matchPat(f.c.arena.dataA[pat], f.c.addUnion(f.c.arena.elems[ast2:ast2+acnt]...), d+1)
+													}
+												case tkUnion:
+													ust, ucnt := f.c.arena.dataA[effA], f.c.arena.dataB[effA]
+													var els []uint32
+													for ui := uint32(0); ui < ucnt; ui++ {
+														um := f.c.arena.elems[ust+ui]
+														if int(um) < len(f.c.arena.kinds) {
+															if f.c.arena.kinds[um] == tkArray {
+																els = append(els, f.c.arena.dataA[um])
+															} else if f.c.arena.kinds[um] == tkTuple && f.c.arena.dataB[um] > 0 {
+																tst, tcnt := f.c.arena.dataA[um], f.c.arena.dataB[um]
+																els = append(els, f.c.arena.elems[tst:tst+tcnt]...)
+															}
+														}
+													}
+													if len(els) > 0 {
+														matchPat(f.c.arena.dataA[pat], f.c.addUnion(els...), d+1)
+													}
+												}
 											}
 										case tkNominal:
 											if ak == tkNominal && f.c.arena.dataA[pat] == f.c.arena.dataA[arg] {
@@ -5420,8 +5637,31 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 											if ak == tkFunction {
 												pst, pcnt := f.c.arena.dataA[pat], f.c.arena.dataB[pat]
 												ast2, acnt := f.c.arena.dataA[arg], f.c.arena.dataB[arg]
-												for i := uint32(0); i < pcnt && i < acnt; i++ {
-													matchPat(f.c.arena.elems[pst+i], f.c.arena.elems[ast2+i], d+1)
+												patRest := f.c.arena.flags[pat]&flagRest != 0
+												argRest := f.c.arena.flags[arg]&flagRest != 0
+												if patRest && pcnt > 0 && int(f.c.arena.elems[pst+pcnt-1]) < len(f.c.arena.kinds) && f.c.arena.kinds[f.c.arena.elems[pst+pcnt-1]] == tkTypeParam {
+													fixed := pcnt - 1
+													for i := uint32(0); i < fixed && i < acnt; i++ {
+														matchPat(f.c.arena.elems[pst+i], f.c.arena.elems[ast2+i], d+1)
+													}
+													restPat := f.c.arena.elems[pst+fixed]
+													if argRest && acnt == pcnt {
+														matchPat(restPat, f.c.arena.elems[ast2+fixed], d+1)
+													} else if acnt >= fixed {
+														rem := make([]uint32, 0, acnt-fixed)
+														for i := fixed; i < acnt; i++ {
+															rem = append(rem, f.c.arena.elems[ast2+i])
+														}
+														tStart := uint32(len(f.c.arena.elems))
+														f.c.arena.elems = append(f.c.arena.elems, rem...)
+														matchPat(restPat, f.c.arena.addNode(tkTuple, 0, 0, tStart, uint32(len(rem))), d+1)
+													} else {
+														matchPat(restPat, f.c.arena.addNode(tkTuple, 0, 0, uint32(len(f.c.arena.elems)), 0), d+1)
+													}
+												} else {
+													for i := uint32(0); i < pcnt && i < acnt; i++ {
+														matchPat(f.c.arena.elems[pst+i], f.c.arena.elems[ast2+i], d+1)
+													}
 												}
 												matchPat(f.c.arena.elems[pst+pcnt], f.c.arena.elems[ast2+acnt], d+1)
 											}
@@ -6088,10 +6328,14 @@ fallbackCall:
 				argTIDs = append(argTIDs, f.c.tAny)
 				continue
 			}
-			calleeHasRest := int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction &&
-				f.c.arena.flags[calleeT]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[calleeT]
-			if !calleeHasRest && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkIntersection {
-				ist, icnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+			effCalleeT := calleeT
+			if int(effCalleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[effCalleeT] == tkTypeParam && f.c.arena.dataB[effCalleeT] != invalidIRID {
+				effCalleeT = f.c.arena.dataB[effCalleeT]
+			}
+			calleeHasRest := int(effCalleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[effCalleeT] == tkFunction &&
+				f.c.arena.flags[effCalleeT]&flagRest != 0 && uint64(len(argTIDs)) >= f.c.arena.masks[effCalleeT]
+			if !calleeHasRest && int(effCalleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[effCalleeT] == tkIntersection {
+				ist, icnt := f.c.arena.dataA[effCalleeT], f.c.arena.dataB[effCalleeT]
 				for mi := uint32(0); mi < icnt; mi++ {
 					m := f.c.arena.elems[ist+mi]
 					if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction &&
@@ -6099,6 +6343,22 @@ fallbackCall:
 						calleeHasRest = true
 						break
 					}
+				}
+			}
+			if calleeHasRest {
+				effSt := st
+				if int(effSt) < len(f.c.arena.kinds) && f.c.arena.kinds[effSt] == tkTypeParam && f.c.arena.dataB[effSt] != invalidIRID {
+					effSt = f.c.arena.dataB[effSt]
+				}
+				if !isOptChain && len(args) == 1 && len(f.c.fnTypeParams[effCalleeT]) == 0 && f.c.arena.kinds[effCalleeT] == tkFunction && f.c.arena.dataB[effCalleeT] == 1 {
+					p := f.c.arena.elems[f.c.arena.dataA[effCalleeT]]
+					if st == p || (int(effSt) < len(f.c.arena.kinds) && f.c.arena.kinds[effSt] == tkArray && f.c.arena.isSubtype(f.c.arena.dataA[effSt], p, 32)) {
+						return f.c.arena.elems[f.c.arena.dataA[effCalleeT]+1], true
+					}
+				}
+				if int(effSt) < len(f.c.arena.kinds) && f.c.arena.kinds[effSt] == tkArray {
+					argTIDs = append(argTIDs, f.c.arena.dataA[effSt])
+					continue
 				}
 			}
 			// タプルの共用体を展開する前に引数の個数と位置の相関を検査する。
@@ -6485,7 +6745,7 @@ fallbackCall:
 				}
 			}
 		}
-		if (a.Kind == ast.KindTaggedTemplateExpression || a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression || a.Kind == ast.KindConditionalExpression || a.Kind == ast.KindBinaryExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+		if (a.Kind == ast.KindIdentifier || a.Kind == ast.KindTaggedTemplateExpression || a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression || a.Kind == ast.KindConditionalExpression || a.Kind == ast.KindBinaryExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
 			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 			if uint32(i) < cnt {
 				at, ok = f.lowerExprWithHint(a, f.c.arena.elems[st+uint32(i)], depth+1)
@@ -6723,13 +6983,16 @@ fallbackCall:
 			cbRet := f.c.arena.elems[st+cnt]
 			return f.c.arena.addNode(tkArray, 0, 0, cbRet, 0), true
 		}
-		if (mName == "reduce" || mName == "reduceRight") && len(argTIDs) == 2 && retT == f.c.tAny {
+		if (mName == "reduce" || mName == "reduceRight") && (len(argTIDs) == 1 || len(argTIDs) == 2) && retT == f.c.tAny {
 			cbT := argTIDs[0]
 			for d := 0; d < 6 && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkNominal && f.c.arena.flags[cbT]&flagAlias != 0 && f.c.arena.dataB[cbT] != invalidIRID; d++ {
 				cbT = f.c.arena.dataB[cbT]
 			}
 			if int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
 				cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+				if len(argTIDs) == 1 {
+					return cbRet, true
+				}
 				if f.c.arena.isSubtype(cbRet, argTIDs[1], 32) {
 					retT = argTIDs[1]
 				}
@@ -7277,6 +7540,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		}
 	}
 	prevEnv := f.c.typeParamEnv
+	var fnTPs []uint32
 	if tps := fn.TypeParameters(); len(tps) > 0 {
 		env := make(map[string]uint32, len(prevEnv)+len(tps))
 		for k, v := range prevEnv {
@@ -7305,7 +7569,9 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 					return 0, false
 				}
 			}
-			env[tp.Name().Text()] = f.c.internTypeParam(f.c.internKey("sig:"+string(rune('0'+idxTP))), constraintTID)
+			tpNode := f.c.internTypeParam(f.c.internKey("sig:"+string(rune('0'+idxTP))), constraintTID)
+			env[tp.Name().Text()] = tpNode
+			fnTPs = append(fnTPs, tpNode)
 		}
 	}
 	defer func() { f.c.typeParamEnv = prevEnv }()
@@ -7760,7 +8026,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		delete(subVars, "this")
 	}
 	subThis := uint32(0)
-	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && (fn.Parent.Kind == ast.KindPropertyAssignment || fn.Parent.Kind == ast.KindJsxExpression || fn.Parent.Kind == ast.KindBinaryExpression) && f.thisTID != invalidIRID) {
+	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && (fn.Parent.Kind == ast.KindPropertyAssignment || fn.Parent.Kind == ast.KindJsxExpression || fn.Parent.Kind == ast.KindBinaryExpression || fn.Parent.Kind == ast.KindAsExpression) && f.thisTID != invalidIRID) {
 		subThis = f.thisTID
 	}
 	if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil && ast.IsIdentifier(fn.Name()) {
@@ -7958,7 +8224,14 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 	} else if isAsync {
 		retT = f.c.internNominal("Promise", invalidIRID, f.c.unwrapAwaited(retT))
 	}
-	return f.c.addFuncType(pTIDs, req, retT, hasRest), true
+	ft := f.c.addFuncType(pTIDs, req, retT, hasRest)
+	if len(fnTPs) > 0 {
+		if f.c.fnTypeParams == nil {
+			f.c.fnTypeParams = map[uint32][]uint32{}
+		}
+		f.c.fnTypeParams[ft] = fnTPs
+	}
+	return ft, true
 }
 
 func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, uint8, bool) {

@@ -461,7 +461,15 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 						statKeys = append(statKeys, c.internKey(sn))
 						statTIDs = append(statTIDs, pt)
 						statFlags = append(statFlags, fl)
-
+					}
+				case ast.KindGetAccessor:
+					ga := m.AsGetAccessorDeclaration()
+					if ga.Type != nil {
+						if pt, okP := c.lowerTypeNode(c.file, ga.Type, 0); okP {
+							statKeys = append(statKeys, c.internKey(sn))
+							statTIDs = append(statTIDs, pt)
+							statFlags = append(statFlags, flagReadonly)
+						}
 					}
 				}
 			}
@@ -980,7 +988,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 	}
 	strictPropInit := c.program.Options().GetStrictOptionValue(c.program.Options().StrictPropertyInitialization)
 	uninitProps := map[string]bool{}
-	if strictPropInit {
+	if strictPropInit && !hasModifier(cls, ast.KindDeclareKeyword) {
 		for _, m := range cls.Members() {
 			if m.Kind != ast.KindPropertyDeclaration || hasModifier(m, ast.KindStaticKeyword) || hasModifier(m, ast.KindDeclareKeyword) || hasModifier(m, ast.KindAbstractKeyword) {
 				continue
@@ -1133,13 +1141,25 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			prog.emit(opDecl, 0, thisNom, (thisNom<<8)|0)
 			nextSlot := uint32(1)
 			for _, p := range m.Parameters() {
-				if c.jsxAlias != nil && p.Name().Kind == ast.KindObjectBindingPattern && p.Initializer() == nil && p.QuestionToken() == nil {
+				if p.Name().Kind == ast.KindObjectBindingPattern && p.QuestionToken() == nil {
 					if p.Type() == nil && len(p.Name().AsBindingPattern().Elements.Nodes) == 0 {
 						continue
 					}
+					if p.Type() == nil {
+						return false
+					}
 					pt, ok := c.lowerTypeNode(c.file, p.Type(), 0)
 					tmp := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}
-					if !ok || !tmp.bindPattern(p.Name(), pt, true, 0) {
+					if !ok {
+						return false
+					}
+					if p.Initializer() != nil {
+						initT, okI := tmp.lowerExprWithHint(p.Initializer(), pt, 0)
+						if !okI || !c.arena.isSubtype(initT, pt, 32) {
+							return false
+						}
+					}
+					if !tmp.bindPattern(p.Name(), pt, true, 0) {
 						return false
 					}
 					continue
