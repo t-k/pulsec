@@ -954,6 +954,9 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			if placeholder != c.tNever {
 				c.arena.patchDataB(placeholder, tid)
+				if len(stmt.TypeParameters()) == 0 {
+					c.typeCache[stmt] = tid
+				}
 			}
 			if !c.drainPendingConstraintSubs() {
 				return false
@@ -2786,6 +2789,9 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			}
 			if placeholder != c.tNever {
 				c.arena.patchDataB(placeholder, tid)
+				if len(stmt.TypeParameters()) == 0 {
+					c.typeCache[stmt] = tid
+				}
 			}
 		case ast.KindExportDeclaration:
 			ed := stmt.AsExportDeclaration()
