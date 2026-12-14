@@ -185,8 +185,8 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		// TypeScript requires `as` target to overlap with source (unless unknown/any, unconstrained type param, or both object types).
-		if dstT != f.c.tUnknown && dstT != f.c.tAny && srcT != f.c.tUnknown && srcT != f.c.tAny {
+		// TypeScript requires `as` target to overlap with source (unless unknown/any/never, unconstrained type param, or both object types).
+		if dstT != f.c.tUnknown && dstT != f.c.tAny && dstT != f.c.tNever && srcT != f.c.tUnknown && srcT != f.c.tAny && srcT != f.c.tNever {
 			dstIsFreeTP := (int(dstT) < len(f.c.arena.kinds) && f.c.arena.kinds[dstT] == tkTypeParam && f.c.arena.dataB[dstT] == invalidIRID) ||
 				(srcT == f.c.tVoid && f.c.containsTypeParam(dstT))
 			if !dstIsFreeTP && !f.c.arena.checkBinaryOp(bopEq, srcT, dstT, 32) {
@@ -3110,6 +3110,9 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						} else {
 							cbT, okCB = f.lowerExpr(cbArg, depth+1)
 						}
+						for d := 0; okCB && d < 6 && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkNominal && f.c.arena.flags[cbT]&flagAlias != 0 && f.c.arena.dataB[cbT] != invalidIRID; d++ {
+							cbT = f.c.arena.dataB[cbT]
+						}
 						if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
 							cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
 							if f.c.arena.isSubtype(cbRet, accT, 32) {
@@ -4394,7 +4397,10 @@ fallbackCall:
 							} else {
 								cbT, okCB = f.lowerExpr(arg0, depth+1)
 							}
-							if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+							for d := 0; okCB && d < 6 && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkNominal && f.c.arena.flags[cbT]&flagAlias != 0 && f.c.arena.dataB[cbT] != invalidIRID; d++ {
+							cbT = f.c.arena.dataB[cbT]
+						}
+						if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
 								cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
 								if f.c.arena.isSubtype(cbRet, dstT, 32) {
 									return f.c.arena.addNode(tkArray, 0, 0, dstT, 0), true
@@ -4859,6 +4865,80 @@ fallbackCall:
 		}
 	}
 	if !ok {
+		// Check if the call only failed due to argument type mismatch(es) on argument(s) explicitly suppressed by `@ts-expect-error`.
+		checkSuppressedFn := func(fn uint32, cArgs []uint32) (uint32, bool) {
+			for d := 0; d < 6 && int(fn) < len(f.c.arena.kinds) && f.c.arena.kinds[fn] == tkNominal && f.c.arena.dataB[fn] != invalidIRID; d++ {
+				fn = f.c.arena.dataB[fn]
+			}
+			if int(fn) >= len(f.c.arena.kinds) || f.c.arena.kinds[fn] != tkFunction {
+				return 0, false
+			}
+			st, cnt := f.c.arena.dataA[fn], f.c.arena.dataB[fn]
+			req := f.c.arena.masks[fn]
+			hasRest := f.c.arena.flags[fn]&flagRest != 0
+			if uint64(len(cArgs)) < req || (!hasRest && uint32(len(cArgs)) > cnt) {
+				return 0, false
+			}
+			anyBad := false
+			for ai, at := range cArgs {
+				if ai >= len(args) {
+					return 0, false
+				}
+				var pt uint32
+				if uint32(ai) < cnt {
+					pt = f.c.arena.elems[st+uint32(ai)]
+				} else if hasRest && cnt > 0 {
+					pt = f.c.arena.elems[st+cnt-1]
+				} else {
+					return 0, false
+				}
+				if !f.c.arena.isSubtype(at, pt, 32) {
+					anyBad = true
+					if !f.c.suppressesLine(args[ai]) {
+						return 0, false
+					}
+				}
+			}
+			if !anyBad {
+				return 0, false
+			}
+			return f.c.arena.elems[st+cnt], true
+		}
+		if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+			if rt, okS := checkSuppressedFn(calleeT, argTIDs); okS {
+				retT, ok = rt, true
+			}
+		} else if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkIntersection {
+			ist, icnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+			for ii := uint32(0); ii < icnt; ii++ {
+				if rt, okS := checkSuppressedFn(f.c.arena.elems[ist+ii], argTIDs); okS {
+					retT, ok = rt, true
+					break
+				}
+			}
+		} else if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkUnion {
+			ust, ucnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
+			if ucnt > 0 {
+				var rets []uint32
+				allOK := true
+				for ui := uint32(0); ui < ucnt; ui++ {
+					m := f.c.arena.elems[ust+ui]
+					if rt, okU := f.c.arena.checkCall(m, argTIDs, 32); okU {
+						rets = append(rets, rt)
+					} else if rt, okS := checkSuppressedFn(m, argTIDs); okS {
+						rets = append(rets, rt)
+					} else {
+						allOK = false
+						break
+					}
+				}
+				if allOK {
+					retT, ok = f.c.addUnion(rets...), true
+				}
+			}
+		}
+	}
+	if !ok {
 		if irTraceEnabled && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
 			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 			for ai, at := range argTIDs {
@@ -4898,6 +4978,18 @@ fallbackCall:
 			st, cnt := f.c.arena.dataA[argTIDs[0]], f.c.arena.dataB[argTIDs[0]]
 			cbRet := f.c.arena.elems[st+cnt]
 			return f.c.arena.addNode(tkArray, 0, 0, cbRet, 0), true
+		}
+		if (mName == "reduce" || mName == "reduceRight") && len(argTIDs) == 2 && retT == f.c.tAny {
+			cbT := argTIDs[0]
+			for d := 0; d < 6 && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkNominal && f.c.arena.flags[cbT]&flagAlias != 0 && f.c.arena.dataB[cbT] != invalidIRID; d++ {
+				cbT = f.c.arena.dataB[cbT]
+			}
+			if int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
+				cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
+				if f.c.arena.isSubtype(cbRet, argTIDs[1], 32) {
+					retT = argTIDs[1]
+				}
+			}
 		}
 		if mName == "filter" && (args[0].Kind == ast.KindArrowFunction || args[0].Kind == ast.KindFunctionExpression) &&
 			args[0].Type() != nil && args[0].Type().Kind == ast.KindTypePredicate {
@@ -5952,7 +6044,7 @@ func (c *irModuleChecker) checkIndexDist(obj, idx uint32, depth int) (uint32, ui
 	if depth > 8 {
 		return 0, 0, false
 	}
-	if obj == c.tNever {
+	if obj == c.tNever || (idx == c.tNever && obj != c.tNull && obj != c.tUndefined) {
 		return c.tNever, 0, true
 	}
 	if int(idx) < len(c.arena.kinds) && c.hasKeyOf(idx, obj) {

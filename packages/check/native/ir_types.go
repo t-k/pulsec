@@ -6338,6 +6338,21 @@ func (c *irModuleChecker) recordsHaveDisjointPropDepth(a, b uint32, depth int) b
 		if pfb&flagOptional != 0 {
 			pb = c.addUnion(pb, c.tUndefined)
 		}
+		paIsTP := int(pa) < len(c.arena.kinds) && c.arena.kinds[pa] == tkTypeParam
+		pbIsTP := int(pb) < len(c.arena.kinds) && c.arena.kinds[pb] == tkTypeParam
+		if paIsTP && !pbIsTP {
+			if con := c.arena.dataB[pa]; con != invalidIRID {
+				pa = con
+			} else {
+				pa = c.tUnknown
+			}
+		} else if pbIsTP && !paIsTP {
+			if con := c.arena.dataB[pb]; con != invalidIRID {
+				pb = con
+			} else {
+				pb = c.tUnknown
+			}
+		}
 		if !c.arena.checkBinaryOp(bopEq, pa, pb, 32) {
 			return true
 		}

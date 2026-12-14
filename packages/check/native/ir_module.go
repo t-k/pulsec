@@ -2781,12 +2781,14 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "JSON":
 		replacerFn := c.addFuncType([]uint32{c.tString, c.tAny}, 0, c.tAny, false)
 		reviverT := c.addUnion(replacerFn, c.tUndefined)
-		replacerT := c.addUnion(replacerFn, c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tNumber), 0), c.tNull, c.tUndefined)
+		spaceT := c.addUnion(c.tString, c.tNumber, c.tUndefined)
+		stringifyOvl1 := c.addFuncType([]uint32{c.tUnknown, c.addUnion(replacerFn, c.tNull, c.tUndefined), spaceT}, 1, c.tString, false)
+		stringifyOvl2 := c.addFuncType([]uint32{c.tUnknown, c.addUnion(c.arena.addNode(tkArray, 0, 0, c.addUnion(c.tString, c.tNumber), 0), c.tNull, c.tUndefined), spaceT}, 1, c.tString, false)
 		tid = c.addRecord(
 			[]string{"parse", "stringify"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tString, reviverT}, 1, c.tAny, false),
-				c.addFuncType([]uint32{c.tUnknown, replacerT, c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 1, c.tString, false),
+				c.addIntersection(stringifyOvl1, stringifyOvl2),
 			},
 			[]uint8{0, 0},
 		)
