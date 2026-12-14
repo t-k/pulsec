@@ -138,6 +138,7 @@ type irModuleChecker struct {
 	callPredicates        map[*ast.CallExpression]uint32
 	thisPredTargets       map[uint32]uint32
 	cycleBreakGen         int
+	importedClassInstances map[uint32]interfaceInstance
 	genericCache          map[genericCacheKey]uint32
 	unaryInstances        map[*ast.Node]map[uint32]uint32
 	readonlyFirstArg      map[uint32]bool

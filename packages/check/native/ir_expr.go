@@ -2807,6 +2807,30 @@ func (f *irFuncCtx) lowerNewExpr(ne *ast.NewExpression, depth int) (uint32, bool
 	return f.lowerNewExprWithHint(ne, invalidIRID, depth)
 }
 
+// 同じクラスの具体化が文脈から分かる場合は、その型引数で公開コンストラクターを検査する。
+func (c *irModuleChecker) contextualConstructor(file *ast.SourceFile, inst interfaceInstance) (uint32, bool) {
+	var ctor *ast.Node
+	for _, m := range inst.decl.Members() {
+		if m.Kind == ast.KindConstructor {
+			if ctor != nil || hasModifier(m, ast.KindPrivateKeyword) || hasModifier(m, ast.KindProtectedKeyword) {
+				return 0, false
+			}
+			ctor = m
+		}
+	}
+	if ctor == nil || hasModifier(inst.decl, ast.KindAbstractKeyword) {
+		return 0, false
+	}
+	prev, constraints := c.typeParamEnv, c.typeParamConstraints
+	defer func() { c.typeParamEnv, c.typeParamConstraints = prev, constraints }()
+	c.typeParamEnv = make(map[string]uint32)
+	c.typeParamConstraints = make(map[string]uint32)
+	for i, tp := range inst.decl.TypeParameters() {
+		c.typeParamEnv[tp.Name().Text()] = inst.args[i]
+	}
+	return c.lowerSignatureType(file, ctor, nil, 0)
+}
+
 func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, depth int) (uint32, bool) {
 	ctorExpr := ast.SkipParentheses(ne.Expression)
 	if ast.IsPropertyAccessExpression(ctorExpr) {
@@ -3294,6 +3318,14 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 	}
 	if decl := f.c.imported[name]; decl != nil && ast.IsClassDeclaration(decl) {
 		f.c.importUsed[name] = true
+		if inst, found := f.c.importedClassInstances[hintTID]; found && inst.decl == decl && ne.TypeArguments == nil {
+			if ctor, ok := f.c.contextualConstructor(f.c.importFile[name], inst); ok {
+				if _, valid := f.c.arena.checkCall(ctor, argTIDs, 32); !valid {
+					return 0, false
+				}
+				return hintTID, true
+			}
+		}
 		ctorT, ok := f.c.resolveDeclValueType(f.c.importFile[name], decl)
 		if !ok {
 			return 0, false
@@ -4231,6 +4263,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					f.c.typeParamEnv = prevEnv
 					f.c.pendingConstraintSubs = savedPending
 					if okRP {
+						// 同じ型の組は、前回より深く探索できる場合だけ再訪する。
+						visited := make(map[[2]uint32]int)
 						var matchRet func(pat, act uint32, d int)
 						matchRet = func(pat, act uint32, d int) {
 							if d > 8 || int(pat) >= len(f.c.arena.kinds) || int(act) >= len(f.c.arena.kinds) {
@@ -4246,6 +4280,11 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								}
 								return
 							}
+							pair := [2]uint32{pat, act}
+							if prev, seen := visited[pair]; seen && prev <= d {
+								return
+							}
+							visited[pair] = d
 							// 同じインターフェースの具体化同士では再帰的なメンバーより先に型引数を照合する。
 							p, a := f.c.interfaceInstanceAt(pat), f.c.interfaceInstanceAt(act)
 							if p.decl != nil && p.decl == a.decl && len(p.args) == len(a.args) {

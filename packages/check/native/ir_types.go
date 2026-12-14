@@ -6895,9 +6895,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 	}
 	// 外部モジュール内の巨大インターフェース/クラスが深く連鎖展開されアリーナが肥大化した場合のみ名目型で打ち切る。
 	// 型引数に infer 型が含まれる場合も含めて先に型引数を評価し、推論変数の束縛と arg0 を保持する。
+	// 直接参照する型と、具体化ごとに増えない非ジェネリッククラスはアリーナのサイズだけで打ち切らない。
+	nested := len(c.resolving) != 0 || c.inForeignMethodSig != 0
 	if callerFile != c.file && declFile != c.file &&
 		(decl.Kind == ast.KindInterfaceDeclaration || decl.Kind == ast.KindClassDeclaration) &&
-		len(decl.Members()) >= 15 && (c.inForeignMethodSig >= 3 || len(c.arena.kinds) > 98304) {
+		len(decl.Members()) >= 15 && (c.inForeignMethodSig >= 3 ||
+		(len(c.arena.kinds) > 98304 && nested && (decl.Kind != ast.KindClassDeclaration || len(decl.TypeParameters()) != 0))) {
 		arg0 := uint32(invalidIRID)
 		for i, ta := range typeArgs {
 			tArg, okA := c.lowerTypeNode(callerFile, ta, depth+1)
@@ -7488,6 +7491,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			c.typeCache[decl] = placeholder
 		} else if useGenericCache {
 			c.storeInstantiation(gKey, placeholder)
+		}
+		if declFile != c.file && len(typeArgs) > 0 && len(resolvedArgs) == len(tps) {
+			if c.importedClassInstances == nil {
+				c.importedClassInstances = make(map[uint32]interfaceInstance)
+			}
+			c.importedClassInstances[placeholder] = interfaceInstance{decl, slices.Clone(resolvedArgs)}
 		}
 		if len(tps) == 0 && declFile != c.file && c.classDefaultCache[decl] == 0 {
 			c.classDefaultCache[decl] = placeholder
