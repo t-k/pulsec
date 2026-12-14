@@ -781,7 +781,65 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				tid = f.c.unwrapAwaited(tid)
 			}
 			if f.c.arena.isSubtype(tid, f.expectedRet, 32) || !f.c.suppressesLine(s) {
-				f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
+				suppressedObjProp := false
+				if !f.c.arena.isSubtype(tid, f.expectedRet, 32) &&
+					int(tid) < len(f.c.arena.kinds) && f.c.arena.kinds[tid] == tkRecord &&
+					int(f.expectedRet) < len(f.c.arena.kinds) && f.c.arena.kinds[f.expectedRet] == tkUnion {
+					retExpr := s.Expression()
+					for retExpr != nil && retExpr.Kind == ast.KindParenthesizedExpression {
+						retExpr = retExpr.Expression()
+					}
+					if retExpr != nil && retExpr.Kind == ast.KindObjectLiteralExpression {
+						ust, ucnt := f.c.arena.dataA[f.expectedRet], f.c.arena.dataB[f.expectedRet]
+						allOtherOK := true
+						anySuppressedBad := false
+						for _, prop := range retExpr.Properties() {
+							if prop.Kind != ast.KindPropertyAssignment && prop.Kind != ast.KindShorthandPropertyAssignment {
+								allOtherOK = false
+								break
+							}
+							pk, okK := f.c.memberKeyID(f.c.file, prop.Name())
+							if !okK {
+								allOtherOK = false
+								break
+							}
+							pt, _, okP := f.c.arena.lookupProp(tid, pk, 16)
+							if !okP {
+								allOtherOK = false
+								break
+							}
+							var expectedPropTypes []uint32
+							for ui := uint32(0); ui < ucnt; ui++ {
+								um := f.c.arena.elems[ust+ui]
+								if up, upf, okU := f.c.arena.lookupProp(um, pk, 16); okU {
+									if upf&flagOptional != 0 {
+										up = f.c.addUnion(up, f.c.tUndefined)
+									}
+									expectedPropTypes = append(expectedPropTypes, up)
+								}
+							}
+							if len(expectedPropTypes) == 0 {
+								allOtherOK = false
+								break
+							}
+							expUnion := f.c.addUnion(expectedPropTypes...)
+							if !f.c.arena.isSubtype(pt, expUnion, 32) {
+								if f.c.suppressesLine(prop) {
+									anySuppressedBad = true
+								} else {
+									allOtherOK = false
+									break
+								}
+							}
+						}
+						if allOtherOK && anySuppressedBad {
+							suppressedObjProp = true
+						}
+					}
+				}
+				if !suppressedObjProp {
+					f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
+				}
 			}
 		}
 		f.prog.emit(opExit, 0, 0, 0)
@@ -1454,7 +1512,12 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 				}
 			}
 			if !expandoOK {
-				f.prog.emit(opCheckSubtype, initTID, prev.declTID, 0)
+				allowNever := uint32(0)
+				if initTID == f.c.tNever && d.Initializer() != nil &&
+					(d.Initializer().Kind == ast.KindElementAccessExpression || d.Initializer().Kind == ast.KindAsExpression) {
+					allowNever = 1
+				}
+				f.prog.emit(opCheckSubtype, initTID, prev.declTID, allowNever)
 			}
 			prev.flowTID = prev.declTID
 			continue

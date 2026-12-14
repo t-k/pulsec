@@ -3117,6 +3117,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 						a, b := prog.opA[i], prog.opB[i]
 						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
 							i, a, c.arena.kinds[a], b, c.arena.kinds[b])
+						c.traceRecDiff(a, b, 0)
 						if c.arena.kinds[a] == tkUnion {
 							ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
 							for ai := uint32(0); ai < acnt; ai++ {

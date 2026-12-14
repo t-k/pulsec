@@ -5881,6 +5881,11 @@ func (f *irFuncCtx) lowerFuncExprContextualWithRet(fn *ast.Node, expectedParams 
 	if !inferRet && fn.Type() == nil && expectedRet == f.c.tVoid {
 		bodyExpectedRet = f.c.tAny
 	}
+	prevFuncVars := f.c.currentFuncVars
+	f.c.currentFuncVars = subVars
+	defer func() {
+		f.c.currentFuncVars = prevFuncVars
+	}()
 	subCtx := &irFuncCtx{
 		c:              f.c,
 		prog:           &subProg,

@@ -1086,7 +1086,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			if ft.Type != nil && ft.Type.Kind == ast.KindTypePredicate {
 				tpn := ft.Type.AsTypePredicateNode()
 				if tpn.Type != nil && tpn.Type.Kind == ast.KindInferType {
-					if predTarget, okP := c.predTargets[checkT]; okP {
+					uCheck := checkT
+					for d := 0; d < 6 && int(uCheck) < len(c.arena.kinds) && c.arena.kinds[uCheck] == tkNominal && c.arena.flags[uCheck]&flagAlias != 0 && c.arena.dataB[uCheck] != invalidIRID; d++ {
+						uCheck = c.arena.dataB[uCheck]
+					}
+					if predTarget, okP := c.predTargets[uCheck]; okP {
 						inferName := tpn.Type.AsInferTypeNode().TypeParameter.Name().Text()
 						newEnv[inferName] = predTarget
 						return c.lowerTypeNode(f, ct.TrueType, depth+1)
