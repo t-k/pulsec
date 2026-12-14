@@ -198,6 +198,8 @@ type irModuleChecker struct {
 	tThisParam   uint32
 	predTargets  map[uint32]uint32
 	keyofCache       map[uint32]uint32
+	keyOrigins       map[uint32]uint32
+	mappedDomains    map[uint32]uint32
 	mappedKeyOf      map[uint32]uint32
 	currentNS        *ast.Node
 	currentFuncVars  map[string]*irVar
@@ -507,9 +509,63 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 	}
 }
 
+// 共用体では全分岐、交差型では少なくとも一つの分岐でキーが保証される必要がある。
+func (c *irModuleChecker) guaranteesKey(target, key, fuel uint32) bool {
+	if fuel == 0 || int(target) >= len(c.arena.kinds) {
+		return false
+	}
+	switch c.arena.kinds[target] {
+	case tkUnion, tkIntersection:
+		all := c.arena.kinds[target] == tkUnion
+		start, count := c.arena.dataA[target], c.arena.dataB[target]
+		for _, part := range c.arena.elems[start:start+count] {
+			if c.guaranteesKey(part, key, fuel-1) != all {
+				return !all
+			}
+		}
+		return all && count > 0
+	case tkRecord:
+		if domain, ok := c.mappedDomains[target]; ok {
+			return c.inKeyDomain(key, domain, fuel-1)
+		}
+	case tkTypeParam:
+		return c.inKeyDomain(key, c.evalKeyOf(target), fuel-1)
+	}
+	return false
+}
+
+func (c *irModuleChecker) inKeyDomain(key, domain, fuel uint32) bool {
+	if fuel == 0 || int(key) >= len(c.arena.kinds) || int(domain) >= len(c.arena.kinds) {
+		return false
+	}
+	if c.arena.kinds[domain] == tkNominal && c.arena.dataA[domain] == c.nominals["keyof"] {
+		if origin, ok := c.keyOrigins[uint32(c.arena.masks[domain])]; ok && c.inKeyDomain(key, c.evalKeyOf(origin), fuel-1) {
+			return true
+		}
+	}
+	if key == domain {
+		return true
+	}
+	if c.arena.kinds[domain] == tkUnion {
+		start, count := c.arena.dataA[domain], c.arena.dataB[domain]
+		for _, part := range c.arena.elems[start:start+count] {
+			if c.inKeyDomain(key, part, fuel-1) {
+				return true
+			}
+		}
+	}
+	if c.arena.kinds[key] == tkTypeParam {
+		return c.inKeyDomain(c.arena.dataB[key], domain, fuel-1)
+	}
+	return false
+}
+
 func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uint32) bool {
 	if fuel == 0 || int(argTID) >= len(c.arena.kinds) || int(conTID) >= len(c.arena.kinds) {
 		return false
+	}
+	if conTID == c.tNever && c.arena.kinds[argTID] == tkTypeParam && c.arena.dataB[argTID] == c.tNever {
+		return true
 	}
 	if c.arena.isSubtype(argTID, conTID, fuel) {
 		return true
@@ -587,6 +643,9 @@ func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uin
 	if keyofSym := c.nominals["keyof"]; keyofSym != 0 && int(conTID) < len(c.arena.kinds) &&
 		c.arena.kinds[conTID] == tkNominal && c.arena.dataA[conTID] == keyofSym {
 		target := uint32(c.arena.masks[conTID])
+		if int(target) < len(c.arena.kinds) && c.arena.kinds[target] == tkUnion && c.guaranteesKey(target, argTID, fuel-1) {
+			return true
+		}
 		if int(target) < len(c.arena.kinds) && c.arena.kinds[target] == tkTypeParam {
 			if con := c.arena.dataB[target]; con != invalidIRID && con != c.tUnknown {
 				if c.arena.isSubtype(argTID, c.evalKeyOf(con), fuel) {

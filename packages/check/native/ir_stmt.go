@@ -24,6 +24,7 @@ type irFuncCtx struct {
 	retIsDeferredGeneric bool
 	thisTID      uint32
 	superCtor    uint32
+	superMethods map[uint32]uint32
 	inCtor       bool
 	pendingConst     string
 	pendingConstTID  uint32
@@ -745,7 +746,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				tid, ok = f.lowerCallExprWithHint(s.Expression().AsCallExpression(), f.expectedRet, 0)
 			} else if s.Expression().Kind == ast.KindObjectLiteralExpression {
 				tid, ok = f.lowerObjectLiteralWithHint(s.Expression(), f.expectedRet, 0)
-			} else if s.Expression().Kind == ast.KindArrowFunction || s.Expression().Kind == ast.KindFunctionExpression || s.Expression().Kind == ast.KindConditionalExpression {
+			} else if s.Expression().Kind == ast.KindTaggedTemplateExpression || s.Expression().Kind == ast.KindArrowFunction || s.Expression().Kind == ast.KindFunctionExpression || s.Expression().Kind == ast.KindConditionalExpression {
 				tid, ok = f.lowerExprWithHint(s.Expression(), f.expectedRet, 0)
 				if !ok {
 					return false, false

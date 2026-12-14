@@ -14,6 +14,7 @@ type irClassInfo struct {
 	privRec       uint32
 	ctorTID       uint32
 	baseCtor      uint32
+	superMethods  map[uint32]uint32
 	baseNom       uint32
 	hasBase       bool
 	staticMembers map[string]bool
@@ -176,6 +177,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		}
 	}
 	inheritBaseRec(baseNom, 0)
+	var superMethods map[uint32]uint32
 	// Also inherit `protected` members from an imported base class into `privRec` (accessible via `this` in subclasses).
 	if baseClassDecl != nil && baseClassFile != nil {
 		bPrevEnv := c.typeParamEnv
@@ -193,6 +195,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			bEnv[tp.Name().Text()] = bound
 		}
 		c.typeParamEnv = bEnv
+		overloaded := make(map[uint32]bool)
 		for _, bm := range baseClassDecl.Members() {
 			if hasModifier(bm, ast.KindStaticKeyword) || hasModifier(bm, ast.KindPrivateKeyword) {
 				continue
@@ -212,7 +215,16 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			}
 			switch bm.Kind {
 			case ast.KindMethodDeclaration:
+				if bm.Body() == nil {
+					overloaded[kid] = true
+				}
 				if ft, okF := c.lowerSignatureType(baseClassFile, bm, bm.Type(), 0); okF {
+					if isProt && !overloaded[kid] && bm.Body() != nil && bm.Type() != nil && !hasModifier(bm, ast.KindAbstractKeyword) && len(baseClassDecl.TypeParameters()) == 0 {
+						if superMethods == nil {
+							superMethods = make(map[uint32]uint32)
+						}
+						superMethods[kid] = ft
+					}
 					addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, true)
 					if !isProt {
 						addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, true)
@@ -722,6 +734,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		privRec:       privRec,
 		ctorTID:       ctorTID,
 		baseCtor:      baseCtor,
+		superMethods:  superMethods,
 		baseNom:       baseNom,
 		hasBase:       hasBase,
 		staticMembers: staticMembers,
@@ -957,6 +970,9 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				thisTID:     thisNom,
 				superCtor:   info.baseCtor,
 				inCtor:      m.Kind == ast.KindConstructor,
+			}
+			if !hasModifier(m, ast.KindStaticKeyword) {
+				ctx.superMethods = info.superMethods
 			}
 			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
 			if !ok || (!inferRet && !stopped && !isGenMethod && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {

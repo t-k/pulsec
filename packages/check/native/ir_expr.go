@@ -35,29 +35,7 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		}
 		return f.c.tString, true
 	case ast.KindTaggedTemplateExpression:
-		tte := e.AsTaggedTemplateExpression()
-		tagT, ok := f.lowerExpr(tte.Tag, depth+1)
-		if !ok {
-			return 0, false
-		}
-		tsaT, okT := f.c.lowerBuiltinTypeRef(f.c.file, "TemplateStringsArray", nil, 0)
-		if !okT {
-			return 0, false
-		}
-		argTIDs := []uint32{tsaT}
-		if tte.Template.Kind == ast.KindTemplateExpression {
-			for _, span := range tte.Template.AsTemplateExpression().TemplateSpans.Nodes {
-				st, okS := f.lowerExpr(span.AsTemplateSpan().Expression, depth+1)
-				if !okS {
-					return 0, false
-				}
-				argTIDs = append(argTIDs, st)
-			}
-		}
-		if rt, okC := f.c.arena.checkCall(tagT, argTIDs, 32); okC {
-			return rt, true
-		}
-		return f.checkCallWithCalleeTypeParams(tagT, argTIDs)
+		return f.lowerTaggedTemplate(e, invalidIRID, depth)
 	case ast.KindNumericLiteral:
 		return f.c.addNumberLiteral(e.Text()), true
 	case ast.KindBigIntLiteral:
@@ -431,6 +409,11 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		pa := e.AsPropertyAccessExpression()
 		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 			return 0, false
+		}
+		if pa.Expression.Kind == ast.KindSuperKeyword && ast.IsIdentifier(pa.Name()) {
+			if method, ok := f.superMethods[f.c.internKey(pa.Name().Text())]; ok {
+				return method, true
+			}
 		}
 		// Namespace property access: `ns.foo` (only if not shadowed by a local variable/param)
 		if ast.IsIdentifier(pa.Expression) && f.vars[pa.Expression.Text()] == nil {
@@ -1737,6 +1720,61 @@ func (f *irFuncCtx) lowerObjectLiteral(e *ast.Node, depth int) (uint32, bool) {
 	return f.lowerObjectLiteralWithHint(e, invalidIRID, depth)
 }
 
+func (f *irFuncCtx) lowerTaggedTemplate(e *ast.Node, hint uint32, depth int) (uint32, bool) {
+	tte := e.AsTaggedTemplateExpression()
+	tagT, ok := f.lowerExpr(tte.Tag, depth+1)
+	if !ok {
+		return 0, false
+	}
+	tsaT, okT := f.c.lowerBuiltinTypeRef(f.c.file, "TemplateStringsArray", nil, 0)
+	if !okT {
+		return 0, false
+	}
+	argTIDs := []uint32{tsaT}
+	if tte.Template.Kind == ast.KindTemplateExpression {
+		for _, span := range tte.Template.AsTemplateExpression().TemplateSpans.Nodes {
+			st, okS := f.lowerExpr(span.AsTemplateSpan().Expression, depth+1)
+			if !okS {
+				return 0, false
+			}
+			argTIDs = append(argTIDs, st)
+		}
+	}
+	if rt, okC := f.c.arena.checkCall(tagT, argTIDs, 32); okC {
+		if tte.TypeArguments == nil && f.c.contextualTagResult(tagT, tsaT, rt, hint) {
+			return hint, true
+		}
+		return rt, true
+	}
+	return f.checkCallWithCalleeTypeParams(tagT, argTIDs)
+}
+
+// 引数から推論する型変数を持たず、戻り値だけが型引数に依存するタグを扱う。
+func (c *irModuleChecker) contextualTagResult(fn, template, result, hint uint32) bool {
+	got, want := c.interfaceInstanceAt(result), c.interfaceInstanceAt(hint)
+	if got.decl == nil || got.decl != want.decl || len(got.args) != 1 || len(want.args) != 1 {
+		return false
+	}
+	if c.arena.kinds[fn] == tkIntersection {
+		start, count := c.arena.dataA[fn], c.arena.dataB[fn]
+		if count != 2 || c.arena.kinds[c.arena.elems[start+1]] != tkRecord {
+			return false
+		}
+		fn = c.arena.elems[start]
+	}
+	tps := c.fnTypeParams[fn]
+	if len(tps) != 1 || tps[0] != got.args[0] || c.arena.dataB[tps[0]] != invalidIRID {
+		return false
+	}
+	start, count := c.arena.dataA[fn], c.arena.dataB[fn]
+	for _, param := range c.arena.elems[start : start+count] {
+		if param != template && param != c.tUnknown {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (uint32, bool) {
 	if e == nil || depth > 24 {
 		return 0, false
@@ -1749,6 +1787,8 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 	}
 	effHint := f.c.stripNullish(hintTID, irMaskNullish)
 	switch e.Kind {
+	case ast.KindTaggedTemplateExpression:
+		return f.lowerTaggedTemplate(e, effHint, depth)
 	case ast.KindObjectLiteralExpression:
 		return f.lowerObjectLiteralWithHint(e, effHint, depth+1)
 	case ast.KindArrayLiteralExpression:

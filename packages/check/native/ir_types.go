@@ -1852,6 +1852,13 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 								newCon = c.addIntersection(oldCon, keyRec)
 							}
 							newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
+							// 条件の真側で制約を追加しても、元の型のキーは引き続き使える。
+							if c.arena.kinds[oldTP] == tkTypeParam {
+								if c.keyOrigins == nil {
+									c.keyOrigins = make(map[uint32]uint32)
+								}
+								c.keyOrigins[newEnv[tpName]] = oldTP
+							}
 						}
 					}
 				}
@@ -2616,6 +2623,12 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			}
 		}
 		recT := c.addRecordKeys([]uint32{keyIndexString}, []uint32{vt}, []uint8{0})
+		if mt.NameType == nil {
+			if c.mappedDomains == nil {
+				c.mappedDomains = make(map[uint32]uint32)
+			}
+			c.mappedDomains[recT] = keyDomain
+		}
 		if mappedKeyOfTarget != invalidIRID {
 			c.mappedKeyOf[recT] = mappedKeyOfTarget
 		}
@@ -4574,6 +4587,10 @@ func (c *irModuleChecker) makeSetType(vt uint32) uint32 {
 }
 
 func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Node, retNode *ast.Node, depth int) (uint32, bool) {
+	if f != c.file && sigNode.Kind == ast.KindMethodDeclaration {
+		c.inForeignMethodSig++
+		defer func() { c.inForeignMethodSig-- }()
+	}
 	return c.lowerSignatureTypeBound(f, sigNode, retNode, depth, true)
 }
 
@@ -6102,6 +6119,12 @@ func (c *irModuleChecker) genericArgID(t uint32, depth int) uint32 {
 	}
 	kind := c.arena.kinds[t]
 	a, b := c.arena.dataA[t], c.arena.dataB[t]
+	if kind == tkRecord {
+		// 同じインデックス型でも、元のマップ型のキー集合が異なる場合がある。
+		if _, ok := c.mappedDomains[t]; ok {
+			return t
+		}
+	}
 	if kind != tkRecord && kind != tkArray && kind != tkIntersection && kind != tkUnion && kind != tkTuple {
 		return t
 	}
@@ -7651,7 +7674,24 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			// Generic base interface/type: resolve declaration in bFile, lower typeArgs in f!
 			var bt uint32
 			var ok bool
-			if bDecl != nil {
+			if (bName == "Pick" || bName == "Omit") && ast.IsIdentifier(nameNode) && f.Locals[bName] == nil && c.currentNS == nil && len(base.TypeArguments()) == 2 {
+				args := base.TypeArguments()
+				src, valid := c.lowerTypeNode(f, args[0], depth+1)
+				if !valid || c.arena.kinds[src] == tkTypeParam {
+					return 0, false
+				}
+				keys, valid := c.lowerTypeNode(f, args[1], depth+1)
+				if !valid {
+					return 0, false
+				}
+				ids, valid := c.extractStringLiteralKeyIDs(keys)
+				if !valid {
+					return 0, false
+				}
+				// 未展開の循環参照や、指定されたキーが欠けたPickは継承元に使えない。
+				bt = c.filterRecordIDs(src, ids, bName == "Pick")
+				ok = bt != src && c.arena.kinds[bt] == tkRecord && (bName != "Pick" || int(c.arena.dataB[bt]) == len(ids))
+			} else if bDecl != nil {
 				bt, ok = c.lowerNamespaceMemberType(f, bFile, bDecl, base.TypeArguments(), depth+1)
 			} else {
 				bt, ok = c.resolveDeclaredTypeIn(f, bFile, bName, base.TypeArguments(), depth+1)
