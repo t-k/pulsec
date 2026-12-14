@@ -887,7 +887,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				pt, pf, ok = f.c.tAny, 0, true
 			}
 			if !ok && ast.IsIdentifier(pa.Expression) {
-				if v := f.vars[pa.Expression.Text()]; v != nil && !v.mutable && int(recv) < len(f.c.arena.kinds) {
+				if v := f.vars[pa.Expression.Text()]; v != nil && v.expandoFn && !v.mutable && int(recv) < len(f.c.arena.kinds) {
 					isFn := f.c.arena.kinds[recv] == tkFunction
 					if !isFn && f.c.arena.kinds[recv] == tkIntersection {
 						ist, icnt := f.c.arena.dataA[recv], f.c.arena.dataB[recv]
@@ -6445,6 +6445,8 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 						propT = defT
 					} else if f.c.arena.isSubtype(defT, stripped, 32) {
 						propT = stripped
+					} else if p.Type() != nil {
+						return 0, false
 					} else {
 						propT = f.c.addUnion(stripped, defT)
 					}

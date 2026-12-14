@@ -54,6 +54,7 @@ type irVar struct {
 	preReg            bool
 	scopeDepth        int
 	isEvolving        bool
+	expandoFn         bool
 	evolvingElem      uint32
 	destructuredUnion *irDestructuredUnion
 }
@@ -3024,15 +3025,16 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "Uint8Array":
 		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
 		u8Static := c.addRecord(
-			[]string{"of", "from", "BYTES_PER_ELEMENT"},
+			[]string{"of", "from", "BYTES_PER_ELEMENT", "prototype"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tNumber}, 0, c.tUint8Array, true),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tUint8Array, false),
 				c.tNumber,
+				c.tUint8Array,
 			},
-			[]uint8{0, 0, flagReadonly},
+			[]uint8{0, 0, flagReadonly, flagReadonly},
 		)
-		tid = c.addIntersection(u8Ctor, u8Static)
+		tid = c.addIntersection(u8Static, u8Ctor)
 	case "Set":
 		tid = c.internNominal("SetCtor", c.tObject, invalidIRID)
 	case "Map":

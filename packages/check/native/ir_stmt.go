@@ -460,7 +460,7 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 				idxTID = f.c.tNumber
 			}
 			et, pf, ok := f.c.checkIndexDist(rhsTID, idxTID, 0)
-			if !ok {
+			if !ok && (int(rhsTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[rhsTID] != tkTuple) {
 				if elT, okIter := f.c.tryIterableElemType(rhsTID, 0); okIter {
 					et, pf, ok = elT, 0, true
 					if f.c.program.Options().NoUncheckedIndexedAccess.IsTrue() {
@@ -524,7 +524,7 @@ func (f *irFuncCtx) lowerBlock(stmts []*ast.Node, depth int) (bool, bool) {
 					if f.reqUse != 0 && !strings.HasPrefix(fnName, "_") {
 						vf |= f.reqUse
 					}
-					f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth}
+					f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true}
 					f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
 				}
 			}
@@ -1225,7 +1225,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.reqUse != 0 && !strings.HasPrefix(fnName, "_") {
 				vf |= f.reqUse
 			}
-			f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth}
+			f.vars[fnName] = &irVar{slot: slot, declTID: ft, flowTID: ft, mutable: false, scopeDepth: f.scopeDepth, expandoFn: true}
 			f.prog.emit(opDecl, slot, ft, (ft<<8)|vf)
 		} else if s.Type() == nil && f.vars[fnName].scopeDepth == f.scopeDepth {
 			f.vars[fnName].flowTID = ft
@@ -1750,6 +1750,12 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 		if isEvolvingArr {
 			f.vars[name].isEvolving = true
 			f.vars[name].evolvingElem = f.c.tNever
+		}
+		if !isLet && d.Type() == nil && d.Initializer() != nil {
+			initExpr := ast.SkipParentheses(d.Initializer())
+			if initExpr.Kind == ast.KindArrowFunction || initExpr.Kind == ast.KindFunctionExpression {
+				f.vars[name].expandoFn = true
+			}
 		}
 		if !isLet && d.Initializer() != nil && d.Type() == nil && declTID == f.c.tBoolean {
 			if f.constBoolConds == nil {
