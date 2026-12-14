@@ -917,7 +917,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				if declT != invalidIRID {
 					prog.emit(opCheckSubtype, initT, declT, 0)
 				}
-				if !prog.run(&c.arena, nextSlot, 32) {
+				if !c.runProgram(&prog, nextSlot, 32) {
 					irTrace(c.file, "class %s prop %s prog.run failed: init=%d(k=%d) decl=%d(k=%d)",
 						info.name, pd.Name().Text(), initT, c.arena.kinds[initT], declT, c.arena.kinds[declT])
 					return false
@@ -1098,7 +1098,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				irTrace(c.file, "class %s method failed (ok=%v stopped=%v)", info.name, ok, stopped)
 				return false
 			}
-			if !prog.run(&c.arena, nextSlot, 32) {
+			if !c.runProgram(&prog, nextSlot, 32) {
 				if irTraceEnabled {
 					mName := "<ctor>"
 					if m.Name() != nil && (ast.IsIdentifier(m.Name()) || m.Name().Kind == ast.KindPrivateIdentifier || m.Name().Kind == ast.KindStringLiteral) {

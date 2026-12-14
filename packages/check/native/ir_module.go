@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,7 +122,7 @@ type irModuleChecker struct {
 	globals            *globalValues
 	names              standardNames
 
-	arena                 typeArena
+	arena                 moduleArena
 	keys                  map[string]uint32
 	keyNames              map[uint32]string
 	nominals              map[string]uint32
@@ -168,6 +169,7 @@ type irModuleChecker struct {
 	resolvingDeclCnt      map[*ast.Node]int
 	resolvingOuterIsTP    map[*ast.Node]bool
 	inForeignMethodSig    int
+	conservativeDeferral  bool
 	directAlias           map[*ast.Node]int
 	guardedDepth          int
 	valCache              map[*ast.Node]uint32
@@ -352,8 +354,9 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		ignoredLines:         map[int]bool{},
 		expectErrorLines:     map[int]bool{},
 	}
+	c.arena.owner = c
 	if b, ok := arenaPool.Get().(*irScratch); ok {
-		c.arena = b.arena
+		c.arena.typeArena = b.arena
 		c.genericCache, c.fnTypeParams, c.methodOrigin = b.generic, b.params, b.origins
 	}
 	if c.genericCache == nil {
@@ -986,8 +989,31 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		}
 	}
 	c := newIRModuleChecker(p, f, augmented, names)
+	c.sharedAmb = sharedAmb
+	// 大きな呼び出し可能インターフェースの実装では、オーバーロードの推論に外部の型が必要になる。
+	for _, stmt := range f.Statements.Nodes {
+		if stmt.Kind == ast.KindInterfaceDeclaration && len(stmt.Members()) >= 15 &&
+			slices.ContainsFunc(stmt.Members(), func(m *ast.Node) bool { return m.Kind == ast.KindCallSignature }) {
+			c.conservativeDeferral = true
+			break
+		}
+	}
+	verified = c.verifyBody()
+	retry := !verified && !c.conservativeDeferral && c.deferredInstances != nil
+	c.releaseArena()
+	if !retry {
+		return verified
+	}
+	// 再帰型の展開順に依存する場合は、独立した環境で従来の深さまで展開して再検証する。
+	c = newIRModuleChecker(p, f, augmented, names)
 	defer c.releaseArena()
 	c.sharedAmb = sharedAmb
+	c.conservativeDeferral = true
+	return c.verifyBody()
+}
+
+func (c *irModuleChecker) verifyBody() bool {
+	p, f := c.program, c.file
 	fileText := f.Text()
 	fileLines := strings.Split(fileText, "\n")
 	for _, d := range f.CommentDirectives {
@@ -1474,7 +1500,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		return false
 	}
 	if len(modProg.opKinds) > 0 {
-		if !modProg.run(&c.arena, nextModSlot, 32) {
+		if !c.runProgram(&modProg, nextModSlot, 32) {
 			if irTraceEnabled {
 				for i, k := range modProg.opKinds {
 					if k == opDecl {
@@ -3854,7 +3880,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 	if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 		return false
 	}
-	okRun := prog.run(&c.arena, nextSlot, 32)
+	okRun := c.runProgram(&prog, nextSlot, 32)
 	if !okRun {
 		if irTraceEnabled {
 			for i := range prog.opKinds {

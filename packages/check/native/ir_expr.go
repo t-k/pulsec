@@ -7118,7 +7118,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 			subProg.emit(opCheckSubtype, bt, bodyExpectedRet, 0)
 		}
 	}
-	if !subProg.run(&f.c.arena, nextSlot, 32) {
+	if !f.c.runProgram(&subProg, nextSlot, 32) {
 		if irTraceEnabled {
 			for oi, k := range subProg.opKinds {
 				irTrace(f.c.file, "  subProg op[%d] k=%d a=%d b=%d c=%d", oi, k, subProg.opA[oi], subProg.opB[oi], subProg.opC[oi])

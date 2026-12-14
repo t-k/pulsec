@@ -498,6 +498,9 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 	}
 	kid := c.internKey(name)
 	pt, pf, ok := c.arena.lookupProp(tid, kid, 32)
+	if !ok && !c.conservativeDeferral && len(c.resolving) == 0 && c.materializeDeferred(tid) {
+		return c.lookupProp(tid, name)
+	}
 	if !ok {
 		if int(tid) < len(c.arena.kinds) {
 			k := c.arena.kinds[tid]
@@ -7375,40 +7378,23 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) >= 20 && depth > 4)) {
 		return prev, true
 	}
-	// 外部モジュール内の巨大インターフェース/クラスが深く連鎖展開されアリーナが肥大化した場合のみ名目型で打ち切る。
-	// 型引数に infer 型が含まれる場合も含めて先に型引数を評価し、推論変数の束縛と arg0 を保持する。
-	// 直接参照する型と、具体化ごとに増えない非ジェネリッククラスはアリーナのサイズだけで打ち切らない。
-	// 直接参照した型別名の展開も、呼び出しの結果や引数の比較に必要。
+	// 明示引数は呼び出し側で評価する。省略された引数は通常の束縛処理で補う。
 	nested := len(c.resolving) > 1 || c.inForeignMethodSig != 0
-	if callerFile != c.file && declFile != c.file &&
+	deferMembers := callerFile != c.file && declFile != c.file &&
 		(decl.Kind == ast.KindInterfaceDeclaration || decl.Kind == ast.KindClassDeclaration) &&
 		len(decl.Members()) >= 15 && (c.inForeignMethodSig >= 3 ||
-		(len(c.arena.kinds) > 98304 && nested && (decl.Kind != ast.KindClassDeclaration || len(decl.TypeParameters()) != 0))) {
-		arg0 := uint32(invalidIRID)
-		var full []uint32
-		if len(typeArgs) == len(decl.TypeParameters()) && len(typeArgs) > 0 && (decl.Kind == ast.KindClassDeclaration || slices.ContainsFunc(decl.Members(), func(m *ast.Node) bool { return m.Kind == ast.KindCallSignature })) {
-			full = make([]uint32, len(typeArgs))
-		}
+		(!c.conservativeDeferral && c.inForeignMethodSig >= 1 && len(decl.TypeParameters()) != 0) ||
+		(len(c.arena.kinds) > 98304 && nested && (decl.Kind != ast.KindClassDeclaration || len(decl.TypeParameters()) != 0)))
+	if deferMembers && len(typeArgs) == len(decl.TypeParameters()) {
+		full := make([]uint32, len(typeArgs))
 		for i, ta := range typeArgs {
-			tArg, okA := c.lowerTypeNode(callerFile, ta, depth+1)
-			if !okA {
+			tArg, ok := c.lowerTypeNode(callerFile, ta, depth+1)
+			if !ok {
 				return 0, false
 			}
-			if i == 0 {
-				arg0 = tArg
-			}
-			if full != nil {
-				full[i] = tArg
-			}
+			full[i] = tArg
 		}
-		id := c.internNominal(name, c.tObject, arg0)
-		if full != nil {
-			if c.deferredInstances == nil {
-				c.deferredInstances = map[uint32]interfaceInstance{}
-			}
-			c.deferredInstances[id] = interfaceInstance{decl, full}
-		}
-		return id, true
+		return c.deferInstance(name, decl, full), true
 	}
 	// Generic type parameter binding if typeArgs are provided.
 	var tps []*ast.Node
@@ -7561,6 +7547,10 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 	} else if len(typeArgs) > 0 {
 		return 0, false
+	}
+
+	if deferMembers {
+		return c.deferInstance(name, decl, slices.Clone(resolvedArgs)), true
 	}
 
 	switch decl.Kind {
@@ -9829,25 +9819,183 @@ func (c *irModuleChecker) recursiveInterfaceSubtype(src, dst uint32) bool {
 	return a.isSubtype(c.addRecordKeys(a.propKeys[st:st+n], ts, a.propFlags[st:st+n]), dst, 32)
 }
 
-// 省略した外部の型を元の宣言と型引数で展開し、実際に要求されたメンバーを検索する。
+func (c *irModuleChecker) deferInstance(name string, decl *ast.Node, args []uint32) uint32 {
+	arg0 := uint32(invalidIRID)
+	if len(args) != 0 {
+		arg0 = args[0]
+	}
+	id := c.internNominal(name, c.tObject, arg0)
+	if c.deferredInstances == nil {
+		c.deferredInstances = map[uint32]interfaceInstance{}
+	}
+	c.deferredInstances[id] = interfaceInstance{decl, args}
+	return id
+}
+
+func (c *irModuleChecker) resolveDeferred(inst interfaceInstance) (uint32, bool) {
+	old, sig := c.typeParamEnv, c.inForeignMethodSig
+	defer func() { c.typeParamEnv, c.inForeignMethodSig = old, sig }()
+	c.inForeignMethodSig = 0
+	c.typeParamEnv = make(map[string]uint32, len(inst.args))
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	args := make([]*ast.Node, len(inst.args))
+	for i, v := range inst.args {
+		key := "#arg" + strconv.Itoa(i)
+		c.typeParamEnv[key] = v
+		args[i] = factory.NewTypeReferenceNode(factory.NewIdentifier(key), nil)
+	}
+	return c.resolveDeclaredTypeIn(c.file, ast.GetSourceFileOfNode(inst.decl), inst.decl.Name().Text(), args, 0)
+}
+
+// 再検証では既存の推論結果を保持し、展開先で直接メンバーを検索する。
 func (c *irModuleChecker) lookupDeferred(tid uint32, name string) (uint32, bool) {
-	if inst := c.deferredInstances[tid]; inst.decl != nil && inst.decl.Name() != nil && len(c.resolving) == 0 {
-		old := c.typeParamEnv
-		c.typeParamEnv = map[string]uint32{}
-		factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
-		var args []*ast.Node
-		for i, v := range inst.args {
-			key := "#arg" + strconv.Itoa(i)
-			c.typeParamEnv[key] = v
-			args = append(args, factory.NewTypeReferenceNode(factory.NewIdentifier(key), nil))
-		}
-		r, valid := c.resolveDeclaredTypeIn(c.file, ast.GetSourceFileOfNode(inst.decl), inst.decl.Name().Text(), args, 0)
-		c.typeParamEnv = old
-		if valid && (c.interfaceInstanceAt(r).decl == inst.decl || c.importedClassInstances[r].decl == inst.decl) && r != tid {
-			return c.lookupProp(r, name)
-		}
+	if !c.conservativeDeferral || len(c.resolving) != 0 {
+		return 0, false
+	}
+	inst, ok := c.deferredInstances[tid]
+	if !ok || inst.decl.Name() == nil {
+		return 0, false
+	}
+	delete(c.deferredInstances, tid)
+	r, valid := c.resolveDeferred(inst)
+	c.deferredInstances[tid] = inst
+	if valid && r != tid && (c.interfaceInstanceAt(r).decl == inst.decl || c.importedClassInstances[r].decl == inst.decl) {
+		return c.lookupProp(r, name)
 	}
 	return 0, false
+}
+
+// 同じ型への再入を防ぎ、元の宣言の環境でメンバーを復元する。
+func (c *irModuleChecker) materializeDeferred(tid uint32) bool {
+	inst, ok := c.deferredInstances[tid]
+	if !ok || inst.decl.Name() == nil {
+		return false
+	}
+	if _, active := c.resolving[inst.decl]; active {
+		return false
+	}
+	delete(c.deferredInstances, tid)
+	r, valid := c.resolveDeferred(inst)
+	if !valid || r == tid || int(r) >= len(c.arena.kinds) {
+		return false
+	}
+	base := r
+	switch c.arena.kinds[r] {
+	case tkNominal:
+		base = c.arena.dataB[r]
+	case tkRecord, tkIntersection, tkFunction:
+		// インターフェースは構造型を直接返すことがある。
+	default:
+		return false
+	}
+	if base == invalidIRID || base == c.tObject || base == tid {
+		return false
+	}
+	// patchDataBが世代を更新して部分型判定のキャッシュを無効化する。
+	c.arena.patchDataB(tid, base)
+	if info := c.interfaceInstanceAt(r); info.decl != nil {
+		c.setInterfaceInstance(tid, &info)
+	}
+	if info, ok := c.importedClassInstances[r]; ok {
+		c.importedClassInstances[tid] = info
+	}
+	return true
+}
+
+// 比較に関わる浅い範囲だけをたどり、再帰型でも探索を打ち切る。
+func (c *irModuleChecker) expandDeferred(id uint32, depth int) bool {
+	a := &c.arena
+	if int(id) >= len(a.kinds) || depth == 0 {
+		return false
+	}
+	start, count := a.dataA[id], a.dataB[id]
+	var children []uint32
+	switch a.kinds[id] {
+	case tkTypeParam:
+		return c.expandDeferred(count, depth-1)
+	case tkNominal:
+		if count == c.tObject {
+			return c.materializeDeferred(id)
+		}
+		return c.expandDeferred(count, depth-1)
+	case tkRecord:
+		children = a.propTypes[start : start+count]
+	case tkFunction:
+		children = a.elems[start : start+count+1]
+	case tkIntersection, tkUnion, tkTuple:
+		children = a.elems[start : start+count]
+	case tkArray:
+		return c.expandDeferred(start, depth-1)
+	default:
+		return false
+	}
+	changed := false
+	for _, child := range children {
+		changed = c.expandDeferred(child, depth-1) || changed
+	}
+	return changed
+}
+
+// Cの判定が失敗したときだけ、モジュール側で展開して一度再試行する。
+type moduleArena struct {
+	typeArena
+	owner *irModuleChecker
+}
+
+func (a *moduleArena) isSubtype(src, dst, fuel uint32) bool {
+	if a.typeArena.isSubtype(src, dst, fuel) {
+		return true
+	}
+	c := a.owner
+	if c.conservativeDeferral || len(c.deferredInstances) == 0 || len(c.resolving) != 0 {
+		return false
+	}
+	changed := c.expandDeferred(src, 3)
+	return (c.expandDeferred(dst, 3) || changed) && a.typeArena.isSubtype(src, dst, fuel)
+}
+
+func (a *moduleArena) checkCall(fn uint32, args []uint32, fuel uint32) (uint32, bool) {
+	ret, ok := a.typeArena.checkCall(fn, args, fuel)
+	c := a.owner
+	if ok || c.conservativeDeferral || len(c.deferredInstances) == 0 || len(c.resolving) != 0 {
+		return ret, ok
+	}
+	var changed bool
+	if int(fn) < len(a.kinds) && a.kinds[fn] == tkFunction {
+		start, count := a.dataA[fn], a.dataB[fn]
+		for _, param := range a.elems[start : start+count] {
+			changed = c.expandDeferred(param, 3) || changed
+		}
+	} else {
+		changed = c.expandDeferred(fn, 3)
+	}
+	for _, arg := range args {
+		changed = c.expandDeferred(arg, 3) || changed
+	}
+	if changed {
+		return a.typeArena.checkCall(fn, args, fuel)
+	}
+	return ret, ok
+}
+
+func (c *irModuleChecker) runProgram(p *stmtProgram, slots, fuel uint32) bool {
+	a := &c.arena.typeArena
+	if p.run(a, slots, fuel) {
+		return true
+	}
+	if len(c.deferredInstances) == 0 {
+		return false
+	}
+	gen := a.gen
+	for i, op := range p.opKinds {
+		switch op {
+		case opCheckSubtype:
+			c.arena.isSubtype(p.opA[i], p.opB[i], fuel)
+		case opDecl:
+			c.arena.isSubtype(p.opC[i]>>8, p.opB[i], fuel)
+		}
+	}
+	return gen != a.gen && p.run(a, slots, fuel)
 }
 
 // 直前の型ガードと代入の両経路で配列になる場合だけ、mapの要素型をインポートしたメソッドの宣言から得る。
