@@ -132,62 +132,99 @@ for fst in "$work/pal_ops/Func_pulsec_check_type_ops_caps.fst" "$work/pal_ops/Fu
   fi
 done
 
-# CBMC invokes gcc by name. Use the system compiler on macOS.
+# Model checking: prefer targeted-model-checking (tmc) when available, falling back to cbmc.
+tmc=${TMC_EXE:-$(command -v tmc 2>/dev/null || true)}
+if [ -z "$tmc" ] && [ -x "$HOME/work/targeted-model-checking/tmc" ]; then
+  tmc="$HOME/work/targeted-model-checking/tmc"
+fi
 cbmc_path=$PATH
 if [ "$(uname -s)" = Darwin ]; then
   cbmc_path=/usr/bin:$cbmc_path
 fi
-cbmc_sat_flags="--slice-formula --drop-unused-functions"
-cadical_exe=${CADICAL_EXE:-$(command -v cadical 2>/dev/null || true)}
-if [ -n "$cadical_exe" ]; then
-  cbmc_sat_flags="$cbmc_sat_flags --external-sat-solver $cadical_exe"
-fi
-# Run the 6 independent CBMC proofs in parallel to keep verification fast.
 cbmc_fail=0
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_type_flow \
-  --bounds-check --pointer-check --undefined-shift-check \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc1.log" 2>&1 &
-p1=$!
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_type_batch \
-  --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 4 --unwinding-assertions \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc2.log" 2>&1 &
-p2=$!
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_env_and_widen \
-  --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 4 --unwinding-assertions \
-  "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc3.log" 2>&1 &
-p3=$!
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_type_ir \
-  --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 2 --unwinding-assertions \
-  "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c >"$work/cbmc4.log" 2>&1 &
-p4=$!
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_type_ops \
-  --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 3 --unwinding-assertions \
-  "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c >"$work/cbmc5.log" 2>&1 &
-p5=$!
-PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
-  --function proof_check_stmt_exec \
-  --bounds-check --pointer-check --undefined-shift-check \
-  --unwind 3 --unwinding-assertions \
-  "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/verify_check_stmt.c >"$work/cbmc6.log" 2>&1 &
-p6=$!
-for idx in 1 2 3 4 5 6; do
-  eval "pid=\$p$idx"
-  if ! wait "$pid"; then
-    cat "$work/cbmc$idx.log" >&2
-    cbmc_fail=1
-  else
-    tail -n 3 "$work/cbmc$idx.log"
+if [ -n "$tmc" ] && [ -x "$tmc" ]; then
+  PATH=$cbmc_path "$tmc" --engine independent --unwind 4 \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    --unit "$work/Custard.c" --unit native/check/type-flow.c \
+    verification/cbmc/verify_check_type_flow.c \
+    proof_check_type_flow proof_check_type_batch proof_check_env_and_widen >"$work/cbmc1.log" 2>&1 &
+  p1=$!
+  PATH=$cbmc_path "$tmc" --engine cbmc --unwind 2 \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    --unit "$work/PulsecTypeIR.c" --unit native/check/type-ir.c \
+    verification/cbmc/verify_check_type_ir.c proof_check_type_ir >"$work/cbmc2.log" 2>&1 &
+  p2=$!
+  PATH=$cbmc_path "$tmc" --engine cbmc --unwind 3 \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    --unit "$work/PulsecTypeOps.c" --unit native/check/type-ops.c \
+    verification/cbmc/verify_check_type_ops.c proof_check_type_ops >"$work/cbmc3.log" 2>&1 &
+  p3=$!
+  PATH=$cbmc_path "$tmc" --engine cbmc --unwind 3 \
+    -Inative/runtime -Inative/compiler -Inative/check -I"$work" \
+    --unit "$work/PulsecStmtCheck.c" --unit native/check/stmt-check.c \
+    verification/cbmc/verify_check_stmt.c proof_check_stmt_exec >"$work/cbmc4.log" 2>&1 &
+  p4=$!
+  for idx in 1 2 3 4; do
+    eval "pid=\$p$idx"
+    if ! wait "$pid"; then
+      cat "$work/cbmc$idx.log" >&2
+      cbmc_fail=1
+    else
+      cat "$work/cbmc$idx.log"
+    fi
+  done
+else
+  cbmc_sat_flags="--slice-formula --drop-unused-functions"
+  cadical_exe=${CADICAL_EXE:-$(command -v cadical 2>/dev/null || true)}
+  if [ -n "$cadical_exe" ]; then
+    cbmc_sat_flags="$cbmc_sat_flags --external-sat-solver $cadical_exe"
   fi
-done
+  # Run the 6 independent CBMC proofs in parallel to keep verification fast.
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_type_flow \
+    --bounds-check --pointer-check --undefined-shift-check \
+    "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc1.log" 2>&1 &
+  p1=$!
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_type_batch \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 4 --unwinding-assertions \
+    "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc2.log" 2>&1 &
+  p2=$!
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_env_and_widen \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 4 --unwinding-assertions \
+    "$work/Custard.c" native/check/type-flow.c verification/cbmc/verify_check_type_flow.c >"$work/cbmc3.log" 2>&1 &
+  p3=$!
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_type_ir \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 2 --unwinding-assertions \
+    "$work/PulsecTypeIR.c" native/check/type-ir.c verification/cbmc/verify_check_type_ir.c >"$work/cbmc4.log" 2>&1 &
+  p4=$!
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_type_ops \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 3 --unwinding-assertions \
+    "$work/PulsecTypeOps.c" native/check/type-ops.c verification/cbmc/verify_check_type_ops.c >"$work/cbmc5.log" 2>&1 &
+  p5=$!
+  PATH=$cbmc_path "$cbmc" $cbmc_sat_flags -I native/runtime -I native/compiler -I native/check -I "$work" \
+    --function proof_check_stmt_exec \
+    --bounds-check --pointer-check --undefined-shift-check \
+    --unwind 3 --unwinding-assertions \
+    "$work/PulsecStmtCheck.c" native/check/stmt-check.c verification/cbmc/verify_check_stmt.c >"$work/cbmc6.log" 2>&1 &
+  p6=$!
+  for idx in 1 2 3 4 5 6; do
+    eval "pid=\$p$idx"
+    if ! wait "$pid"; then
+      cat "$work/cbmc$idx.log" >&2
+      cbmc_fail=1
+    else
+      tail -n 3 "$work/cbmc$idx.log"
+    fi
+  done
+fi
 if [ "$cbmc_fail" -ne 0 ]; then
   exit 1
 fi

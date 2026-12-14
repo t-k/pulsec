@@ -36,12 +36,15 @@ void proof_check_stmt_exec(
   uint8_t var_flags[2] = { 0, 0 };
   uint8_t var_depth[2] = { 0, 0 };
 
+  // kinds[] contains only NEVER and PRIM (non-recursive in is_subtype_coind),
+  // so fuel=1U is semantically identical to fuel=2U while avoiding exponential
+  // symbolic unwinding of recursive subtype branches (verified separately in verify_check_type_ir.c).
   bool ok = pulsec_check_stmts(
     kinds, 4, flags, 4, masks, 4, data_a, 4, data_b, 4,
     elems, 1, prop_keys, 1, prop_types, 1, prop_flags, 1,
     op_kinds, cap_ops, op_a, cap_ops, op_b, cap_ops, op_c, cap_ops,
     decl_types, cap_vars, flow_types, cap_vars, var_flags, cap_vars, var_depth, cap_vars,
-    4U, 1U, 1U, 2U, 2U, 2U
+    4U, 1U, 1U, 2U, 2U, 1U
   );
 
   if (cap_ops < 2U || cap_vars < 2U) {

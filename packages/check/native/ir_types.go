@@ -550,7 +550,9 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 		if ret := c.arena.elems[st+cnt]; ret == c.tThisParam || (c.arena.kinds[ret] == tkTypeParam && c.keyNames[c.arena.dataA[ret]] == "this") {
 			params := make([]uint32, cnt)
 			copy(params, c.arena.elems[st:st+cnt])
-			pt = c.addFuncType(params, c.arena.masks[pt], tid, c.arena.flags[pt]&flagRest != 0)
+			oldFl := c.arena.flags[pt]
+			pt = c.addFuncType(params, c.arena.masks[pt], tid, oldFl&flagRest != 0)
+			c.arena.flags[pt] |= oldFl & (flagMethod | flagAnyFunc)
 		}
 	}
 	return pt, true
@@ -1059,7 +1061,9 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 			if changed == nil {
 				changed = append([]uint32(nil), signatures...)
 			}
-			changed[i] = c.addFuncType(c.arena.elems[start:start+count], c.arena.masks[fn], receiver, c.arena.flags[fn]&flagRest != 0)
+			nf := c.addFuncType(c.arena.elems[start:start+count], c.arena.masks[fn], receiver, c.arena.flags[fn]&flagRest != 0)
+			c.arena.flags[nf] |= c.arena.flags[fn] & (flagMethod | flagAnyFunc)
+			changed[i] = nf
 		}
 	}
 	if changed != nil {
@@ -2631,6 +2635,23 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		ref := n.AsTypeReferenceNode()
 		if ast.IsQualifiedName(ref.TypeName) {
 			qn := ref.TypeName.AsQualifiedName()
+			if ast.IsQualifiedName(qn.Left) && ast.IsIdentifier(qn.Right) {
+				outer := qn.Left.AsQualifiedName()
+				if ast.IsIdentifier(outer.Left) && ast.IsIdentifier(outer.Right) {
+					root := outer.Left.Text()
+					if ns := c.resolveNamespace(f, root); ns != nil {
+						if exp := uniqueExport(ns, outer.Right.Text()); exp != nil && ast.IsNamespaceExport(exp) && ast.IsExportDeclaration(exp.Parent) {
+							target := resolvedLocalTarget(c.program, ns, exp.Parent.AsExportDeclaration().ModuleSpecifier, c.augmented, true)
+							if target != nil && uniqueExport(target, qn.Right.Text()) != nil {
+								if f == c.file {
+									c.importUsed[root] = true
+								}
+								return c.resolveDeclaredTypeIn(f, target, qn.Right.Text(), n.TypeArguments(), depth+1)
+							}
+						}
+					}
+				}
+			}
 			if !ast.IsIdentifier(qn.Left) || !ast.IsIdentifier(qn.Right) {
 				return 0, false
 			}
@@ -4385,6 +4406,9 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 		}
 	}
 	fnTID := c.addFuncType(pTIDs, req, rt, hasRest)
+	if sigNode.Kind == ast.KindMethodSignature || sigNode.Kind == ast.KindMethodDeclaration {
+		c.arena.flags[fnTID] |= flagMethod
+	}
 	if len(ownTPs) > 0 {
 		if c.fnTypeParams == nil {
 			c.fnTypeParams = make(map[uint32][]uint32)
@@ -4692,6 +4716,7 @@ func (c *irModuleChecker) substTypeMemo(t uint32, subst map[uint32]uint32, memo 
 		}
 		if changed {
 			nf := c.addFuncType(nps, c.arena.masks[t], nret, c.arena.flags[t]&flagRest != 0)
+			c.arena.flags[nf] |= c.arena.flags[t] & (flagMethod | flagAnyFunc)
 			if tps := c.fnTypeParams[t]; len(tps) > 0 {
 				c.fnTypeParams[nf] = tps
 			}
@@ -5559,11 +5584,18 @@ func (c *irModuleChecker) genericArgID(t uint32, depth int) uint32 {
 }
 
 func (c *irModuleChecker) canReenterConditional(decl *ast.Node, arg uint32) bool {
+	if arg == c.tNever && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindConditionalType) {
+		return true
+	}
 	if c.resolvingOuterIsTP[decl] && c.arena.kinds[arg] == tkUnion {
 		return true
 	}
 	if decl.Type().Kind != ast.KindConditionalType {
 		return false
+	}
+	ct := decl.Type().AsConditionalTypeNode()
+	if c.arena.kinds[arg] == tkRecord && ct.ExtendsType.Kind == ast.KindAnyKeyword && ct.FalseType.Kind == ast.KindNeverKeyword {
+		return true
 	}
 	return arg == c.tAny || c.arena.kinds[arg] == tkPrim || (c.arena.kinds[arg] == tkUnion && !c.containsTypeParam(arg))
 }

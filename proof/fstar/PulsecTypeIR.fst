@@ -31,6 +31,7 @@ inline_for_extraction let flag_rest        : (v:U8.t{U8.v v == 4})  = 4uy
 inline_for_extraction let flag_any_func    : (v:U8.t{U8.v v == 16}) = 16uy
 inline_for_extraction let flag_dollar_key  : (v:U8.t{U8.v v == 32}) = 32uy
 inline_for_extraction let flag_mapped_propkey_any : (v:U8.t{U8.v v == 64}) = 64uy
+inline_for_extraction let flag_method      : (v:U8.t{U8.v v == 128}) = 128uy
 inline_for_extraction let invalid_id       : (v:U32.t{U32.v v == 0xffffffff}) = 0xfffffffful
 inline_for_extraction let key_index_string : (v:U32.t{U32.v v == 0xfffffff0}) = 0xfffffff0ul
 inline_for_extraction let key_index_dollar : (v:U32.t{U32.v v == 0xfffffff2}) = 0xfffffff2ul
@@ -727,28 +728,38 @@ fn rec is_subtype_coind
                           else if U8.logand fa flag_rest <> 0uy && U32.gt da2 0ul && U32.gt db2 da2 then db2
                           else if U32.lt da2 db2 then da2 else db2;
             let mut i = 0ul;
+            let mut try_cov = false;
+            let is_bivariant = (U8.logand fa flag_method <> 0uy) || (U8.logand fb flag_method <> 0uy);
             let mut all_ok = true;
             while (U32.lt !i n_check && !all_ok)
-            invariant exists* (vi:U32.t) (vok:bool).
-              pts_to i vi ** pts_to all_ok vok **
+            invariant exists* (vi:U32.t) (vcov:bool) (vok:bool).
+              pts_to i vi ** pts_to try_cov vcov ** pts_to all_ok vok **
               pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
               pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
               pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
               pure (U32.v vi <= U32.v n_check)
-            decreases (U32.v n_check - U32.v !i)
+            decreases (2 * (U32.v n_check - U32.v !i) + (if !try_cov then 0 else 1))
             {
               let cur = !i;
+              let cov = !try_cov;
               let sp_idx = if U32.lt cur da2 then cur else U32.sub da2 1ul;
               let sp = elems.(Size.uint32_to_sizet (U32.add da1 sp_idx));
               let dp_idx = if U32.lt cur db2 then cur else U32.sub db2 1ul;
               let dp = elems.(Size.uint32_to_sizet (U32.add db1 dp_idx));
-              // Contravariant parameter check: dp <: sp
+              let lhs = if cov then sp else dp;
+              let rhs = if cov then dp else sp;
+              // Contravariant parameter check: dp <: sp (bivariant for method signatures, matching TS strictFunctionTypes)
               let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                        n_types n_elems n_props dp sp co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
-              if (not ok) {
+                                        n_types n_elems n_props lhs rhs co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
+              if (ok) {
+                try_cov := false;
+                i := U32.add cur 1ul;
+              } else if (not cov && is_bivariant) {
+                try_cov := true;
+              } else {
                 all_ok := false;
+                i := n_check;
               };
-              i := U32.add cur 1ul;
             };
             !all_ok
           }

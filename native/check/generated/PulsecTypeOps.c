@@ -1094,6 +1094,10 @@ PulsecTypeOps_is_subtype_coind(
                                                                                       : da2 < db2 ? da2
                                                                                                   : db2;
             uint32_t i = 0U;
+            bool try_cov = false;
+            bool
+            is_bivariant =
+              ((uint32_t)fa & 128U & 0xFFU) != 0U || ((uint32_t)fb & 128U & 0xFFU) != 0U;
             bool all_ok = true;
             while (true)
             {
@@ -1102,10 +1106,13 @@ PulsecTypeOps_is_subtype_coind(
               if (!(__anf1 < n_check && __anf02))
                 break;
               uint32_t cur = i;
+              bool cov = try_cov;
               uint32_t sp_idx = cur < da2 ? cur : da2 - 1U;
               uint32_t sp = elems[(size_t)(da1 + sp_idx)];
               uint32_t dp_idx = cur < db2 ? cur : db2 - 1U;
               uint32_t dp = elems[(size_t)(db1 + dp_idx)];
+              uint32_t lhs = cov ? sp : dp;
+              uint32_t rhs = cov ? dp : sp;
               bool
               ok =
                 PulsecTypeOps_is_subtype_coind(kinds,
@@ -1120,8 +1127,8 @@ PulsecTypeOps_is_subtype_coind(
                   n_types,
                   n_elems,
                   n_props,
-                  dp,
-                  sp,
+                  lhs,
+                  rhs,
                   co_s1,
                   co_d1,
                   co_s2,
@@ -1131,9 +1138,18 @@ PulsecTypeOps_is_subtype_coind(
                   co_s4,
                   co_d4,
                   next_fuel);
-              if (!ok)
+              if (ok)
+              {
+                try_cov = false;
+                i = cur + 1U;
+              }
+              else if (!cov && is_bivariant)
+                try_cov = true;
+              else
+              {
                 all_ok = false;
-              i = cur + 1U;
+                i = n_check;
+              }
             }
             return all_ok;
           }

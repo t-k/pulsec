@@ -199,6 +199,7 @@ const (
 	flagAnyFunc   uint8  = 16
 	flagDollarKey        uint8  = 32
 	flagMappedPropKeyAny uint8  = 64
+	flagMethod           uint8  = 128
 	invalidIRID   uint32 = C.PULSEC_INVALID_ID
 
 	keyIndexString uint32 = C.PULSEC_KEY_INDEX_STRING

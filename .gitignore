@@ -4,3 +4,4 @@ docs.local/
 *.profraw
 *.profdata
 .DS_Store
+.tmc/
