@@ -68,7 +68,12 @@ type genericCacheKey struct {
 	a0, a1, a2, a3, a4, a5 uint32
 }
 
+type interfaceInstance struct {
+	decl *ast.Node
+	args []uint32
+}
 type irModuleChecker struct {
+	interfaceInstances map[uint32]interfaceInstance
 	classDeclByType  map[uint32]*ast.Node
 	anyClassInstance map[uint32]bool
 	program          *compiler.Program
@@ -729,10 +734,13 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	}
 	processedFnGroup := map[string]bool{}
 	checkedVars := map[*ast.Node]bool{}
+	checkedFns := map[*ast.Node]bool{}
 	for _, stmt := range f.Statements.Nodes {
 		switch stmt.Kind {
 		case ast.KindVariableStatement:
-			if c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
+			decls := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes
+			deferCall := len(decls) == 1 && decls[0].Type() != nil && decls[0].Initializer() != nil && decls[0].Initializer().Kind == ast.KindCallExpression
+			if !deferCall && c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
 				checkedVars[stmt] = true
 			} else {
 				// Pre-register explicitly annotated top-level `const fn = (a: T): R => ...` signatures
@@ -788,6 +796,14 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				}
 			}
 		case ast.KindTypeAliasDeclaration:
+			if t := stmt.Type(); t != nil && t.Kind == ast.KindTypeReference && ast.IsIdentifier(t.AsTypeReferenceNode().TypeName) && t.AsTypeReferenceNode().TypeName.Text() == "ReturnType" && len(t.TypeArguments()) == 1 && t.TypeArguments()[0].Kind == ast.KindTypeQuery {
+				if id := t.TypeArguments()[0].AsTypeQueryNode().ExprName; ast.IsIdentifier(id) && processedFnGroup[id.Text()] && len(fnGroups[id.Text()]) == 1 {
+					fn := fnGroups[id.Text()][0]
+					if fn.Type() == nil && fn.Body() != nil && len(fn.TypeParameters()) == 0 && !checkedFns[fn] && c.checkFunctionDecl(fn) {
+						checkedFns[fn] = true
+					}
+				}
+			}
 			if (reqUse != 0 || c.program.Options().NoUnusedParameters.IsTrue()) && hasUnusedTypeParam(stmt) {
 				irTrace(f, "unused type param in alias %s", stmt.Name().Text())
 				return false
@@ -1005,10 +1021,11 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 		}
 	}
-	checkedFns := map[*ast.Node]bool{}
+
 	for pass := 0; pass < 3; pass++ {
 		progress := false
-		for _, stmt := range f.Statements.Nodes {
+		for i := len(f.Statements.Nodes) - 1; i >= 0; i-- {
+			stmt := f.Statements.Nodes[i]
 			if stmt.Kind == ast.KindFunctionDeclaration && stmt.Body() != nil && stmt.Type() == nil && !checkedFns[stmt] {
 				if c.checkFunctionDecl(stmt) {
 					checkedFns[stmt] = true

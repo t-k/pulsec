@@ -1842,6 +1842,10 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 									if (mk == tkPrim || mk == tkLiteral) && f.c.arena.masks[m]&irMaskString != 0 {
 										kept = append(kept, m)
 									}
+								case "bigint":
+									if (mk == tkPrim || mk == tkLiteral) && f.c.arena.masks[m]&irMaskBigInt != 0 {
+										kept = append(kept, m)
+									}
 								case "number":
 									if (mk == tkPrim || mk == tkLiteral) && f.c.arena.masks[m]&irMaskNumber != 0 {
 										kept = append(kept, m)
@@ -2148,6 +2152,9 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				}
 			}
 			return
+		}
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsPropertyAccessExpression(be.Right) && ast.IsIdentifier(be.Left) {
+			f.narrowNamespaceInstance(be.Left.Text(), be.Right, false)
 		}
 		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Right) {
 			if ast.IsIdentifier(be.Left) {
@@ -2687,6 +2694,9 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 				}
 			}
 		}
+		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsPropertyAccessExpression(be.Right) && ast.IsIdentifier(be.Left) {
+			f.narrowNamespaceInstance(be.Left.Text(), be.Right, true)
+		}
 		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Right) {
 			if ast.IsIdentifier(be.Left) {
 				f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), true)
@@ -3173,6 +3183,34 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 		if !ast.IsIdentifier(recvExpr) {
 			return
 		}
+		if rhs.Text() == "object" {
+			if t, ok := f.peekPropType(target); ok && int(t) < len(f.c.arena.kinds) && f.c.arena.kinds[t] == tkUnion {
+				start, count := f.c.arena.dataA[t], f.c.arena.dataB[t]
+				var kept []uint32
+				for _, m := range f.c.arena.elems[start : start+count] {
+					switch f.c.arena.kinds[m] {
+					case tkArray, tkTuple:
+						if !negated {
+							kept = append(kept, m)
+						}
+					case tkNominal:
+						if !negated || f.c.arena.flags[m]&flagAlias != 0 || f.c.arena.dataA[m] != f.c.nominals["Date"] {
+							kept = append(kept, m)
+						}
+					case tkPrim, tkLiteral:
+						if m == f.c.tObject || (m == f.c.tNull) != negated {
+							kept = append(kept, m)
+						}
+					default:
+						kept = append(kept, m)
+					}
+				}
+				if len(kept) > 0 && len(kept) < int(count) {
+					f.setPropNarrow(propAccessKey(target), f.c.addUnion(kept...))
+				}
+			}
+			return
+		}
 		if !negated {
 			var pTarget uint32
 			switch rhs.Text() {
@@ -3588,6 +3626,37 @@ func (f *irFuncCtx) narrowPropInstanceOf(paNode *ast.Node, className string, neg
 	}
 	if targetTID != 0 {
 		f.setPropNarrow(key, targetTID)
+	}
+}
+
+func (f *irFuncCtx) narrowNamespaceInstance(name string, rhs *ast.Node, negative bool) {
+	v := f.vars[name]
+	if v == nil || !ast.IsIdentifier(rhs.Expression()) || f.vars[rhs.Expression().Text()] != nil || f.c.arena.kinds[v.flowTID] != tkUnion {
+		return
+	}
+	ns := f.c.namespaces[rhs.Expression().Text()]
+	if ns == nil {
+		return
+	}
+	ctor, ok := f.c.resolveExportValueType(ns, rhs.Name().Text())
+	if !ok {
+		return
+	}
+	sig, _, ok := f.c.arena.lookupProp(ctor, f.c.internKey("__new"), 32)
+	if !ok || f.c.arena.kinds[sig] != tkFunction {
+		return
+	}
+	instance := f.c.arena.elems[f.c.arena.dataA[sig]+f.c.arena.dataB[sig]]
+	start, count := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	var kept []uint32
+	for _, m := range f.c.arena.elems[start : start+count] {
+		if f.c.arena.isSubtype(m, instance, 32) != negative {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) > 0 && len(kept) < int(count) {
+		v.flowTID = f.c.addUnion(kept...)
+		f.prog.emit(opNarrow, v.slot, v.flowTID, 0)
 	}
 }
 
