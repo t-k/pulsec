@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/scanner"
@@ -3597,6 +3599,185 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		if ft, ok := c.moduleVals[fn.Name().Text()]; ok && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
 			st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
 			c.arena.patchElem(st+cnt, retT)
+		}
+	}
+	return true
+}
+
+// Only accept complete modules of exported JSX constants. Keep the regular
+// diagnostic pipeline for directives, augmentations and mixed programs.
+func jsxModuleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats) ([]*ast.Diagnostic, bool) {
+	o := p.Options()
+	if o.JsxFactory == "" || strings.Contains(o.JsxFactory, ".") || o.GetEmitDeclarations() || o.NoUnusedLocals.IsTrue() || o.VerbatimModuleSyntax.IsTrue() {
+		return nil, false
+	}
+	var roots []*ast.SourceFile
+	for _, file := range p.SourceFiles() {
+		if p.SkipTypeChecking(file, false) {
+			continue
+		}
+		if file.ScriptKind != core.ScriptKindTSX || !ast.IsExternalModule(file) || len(file.BindDiagnostics()) != 0 ||
+			len(file.ModuleAugmentations) != 0 || len(file.DiagnosticDirectives()) != 0 ||
+			len(file.CommentDirectives) != 0 || strings.ContainsAny(file.Text(), "@\\") || file.SpanMap() != nil {
+			return nil, false
+		}
+		roots = append(roots, file)
+	}
+	if len(roots) == 0 {
+		return nil, false
+	}
+	names := standardBindings(p.SourceFiles())
+	for _, file := range roots {
+		if !verifyJSXConstants(ctx, p, file, names) {
+			return nil, false
+		}
+	}
+	stats.Independent = len(roots)
+	var ds []*ast.Diagnostic
+	for _, file := range p.SourceFiles() {
+		ds = append(ds, p.GetIncludeProcessorDiagnostics(file)...)
+	}
+	return ds, true
+}
+
+type jsxScope struct {
+	c         *irModuleChecker
+	value     func(string) *ast.Symbol
+	checker   *checker.Checker
+	intrinsic *ast.Node
+	element   *checker.Type
+	children  bool
+	fragment  bool
+}
+
+func jsxInterface(sym *ast.Symbol) *ast.Node {
+	if sym == nil || len(sym.Declarations) != 1 {
+		return nil
+	}
+	d := sym.Declarations[0]
+	if !ast.IsInterfaceDeclaration(d) || d.AsInterfaceDeclaration().HeritageClauses != nil || len(d.TypeParameters()) != 0 {
+		return nil
+	}
+	return d
+}
+
+// Use the bound resolution for path aliases and directory imports. Only
+// direct value exports from local declaration files are eligible.
+func jsxImports(p *compiler.Program, file *ast.SourceFile, check *checker.Checker) (map[string]*ast.Symbol, bool) {
+	values := map[string]*ast.Symbol{}
+	for _, stmt := range file.Statements.Nodes {
+		if !ast.IsImportDeclaration(stmt) {
+			continue
+		}
+		imp := stmt.AsImportDeclaration()
+		if imp.Attributes != nil || imp.ImportClause == nil || !ast.IsStringLiteral(imp.ModuleSpecifier) || stmt.Modifiers() != nil {
+			return nil, false
+		}
+		clause := imp.ImportClause.AsImportClause()
+		if clause.Name() != nil || clause.IsTypeOnly() || clause.NamedBindings == nil || !ast.IsNamedImports(clause.NamedBindings) {
+			return nil, false
+		}
+		specifier := imp.ModuleSpecifier.Text()
+		if strings.HasSuffix(specifier, ".ts") || strings.HasSuffix(specifier, ".tsx") || strings.HasSuffix(specifier, ".mts") || strings.HasSuffix(specifier, ".cts") {
+			return nil, false
+		}
+		mod := p.GetResolvedModuleFromModuleSpecifier(file, imp.ModuleSpecifier)
+		if mod == nil || mod.ResolvedFileName == "" || mod.IsExternalLibraryImport || mod.OriginalPath != "" || len(mod.ResolutionDiagnostics) != 0 {
+			return nil, false
+		}
+		target := p.GetSourceFile(mod.ResolvedFileName)
+		if target == nil || !target.IsDeclarationFile || !ast.IsExternalModule(target) || target.Symbol == nil || len(target.BindDiagnostics()) != 0 || check.ResolveExternalModuleName(imp.ModuleSpecifier) != target.Symbol {
+			return nil, false
+		}
+		for _, spec := range clause.NamedBindings.AsNamedImports().Elements.Nodes {
+			name := spec.Name().Text()
+			sym := target.Symbol.Exports[originalName(spec)]
+			if spec.AsImportSpecifier().IsTypeOnly || values[name] != nil || name == "eval" || name == "arguments" || scanner.StringToToken(name) != ast.KindUnknown || sym == nil || sym.Flags&(ast.SymbolFlagsFunction|ast.SymbolFlagsClass) == 0 || sym.Flags&ast.SymbolFlagsAlias != 0 {
+				return nil, false
+			}
+			values[name] = sym
+		}
+	}
+	return values, true
+}
+
+func verifyJSXConstants(ctx context.Context, p *compiler.Program, file *ast.SourceFile, names standardNames) bool {
+	check, release := p.GetTypeCheckerForFileExclusive(ctx, file)
+	defer release()
+	imports, ok := jsxImports(p, file, check)
+	if !ok {
+		return false
+	}
+	value := func(name string) *ast.Symbol {
+		if imports[name] != nil {
+			return imports[name]
+		}
+		if name == "" || file.Locals[name] != nil {
+			return nil
+		}
+		return check.GetGlobalSymbol(name, ast.SymbolFlagsValue, nil)
+	}
+	factory := value(p.Options().JsxFactory)
+	if factory == nil || factory.Flags&ast.SymbolFlagsFunction == 0 {
+		return false
+	}
+	ns := factory.Exports["JSX"]
+	if ns == nil {
+		ns = check.GetGlobalSymbol("JSX", ast.SymbolFlagsNamespace, nil)
+	}
+	if ns == nil || len(ns.Declarations) != 1 || ns.Flags&ast.SymbolFlagsModule == 0 {
+		return false
+	}
+	for key := range ns.Exports {
+		switch key {
+		case "Element", "IntrinsicElements", "ElementChildrenAttribute":
+		default:
+			return false
+		}
+	}
+	el := jsxInterface(ns.Exports["Element"])
+	if el == nil {
+		return false
+	}
+	scope := &jsxScope{
+		value:     value,
+		checker:   check,
+		intrinsic: jsxInterface(ns.Exports["IntrinsicElements"]),
+		element:   check.GetDeclaredTypeOfSymbol(ns.Exports["Element"]),
+		fragment:  value(p.Options().JsxFragmentFactory) != nil,
+	}
+	if sym := ns.Exports["ElementChildrenAttribute"]; sym != nil {
+		d := jsxInterface(sym)
+		if d == nil || len(d.Members()) != 1 || d.Members()[0].Kind != ast.KindPropertySignature || !ast.IsIdentifier(d.Members()[0].Name()) || d.Members()[0].Name().Text() != "children" {
+			return false
+		}
+		scope.children = true
+	}
+	c := newIRModuleChecker(p, file, nil, names)
+	defer c.releaseArena()
+	scope.c = c
+	for _, stmt := range file.Statements.Nodes {
+		if ast.IsImportDeclaration(stmt) {
+			continue
+		}
+		if !ast.IsVariableStatement(stmt) || len(stmt.ModifierNodes()) != 1 || !hasModifier(stmt, ast.KindExportKeyword) {
+			return false
+		}
+		list := stmt.AsVariableStatement().DeclarationList
+		if list.Flags&ast.NodeFlagsBlockScoped != ast.NodeFlagsConst || list.AsVariableDeclarationList().Declarations.HasTrailingComma() {
+			return false
+		}
+		for _, d := range list.AsVariableDeclarationList().Declarations.Nodes {
+			if !ast.IsIdentifier(d.Name()) || d.Type() != nil || d.AsVariableDeclaration().ExclamationToken != nil || d.Initializer() == nil {
+				return false
+			}
+			name := d.Name().Text()
+			if imports[name] != nil || scanner.StringToToken(name) != ast.KindUnknown || name == "eval" || name == "arguments" {
+				return false
+			}
+			if _, ok := scope.lowerJSX(d.Initializer(), 0); !ok {
+				return false
+			}
 		}
 	}
 	return true

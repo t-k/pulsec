@@ -846,22 +846,46 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				return false
 			}
 			isAsync := hasModifier(m, ast.KindAsyncKeyword)
+			isGenMethod := m.Kind == ast.KindMethodDeclaration && m.AsMethodDeclaration().AsteriskToken != nil
 			inferRet := m.Kind == ast.KindConstructor || m.Type() == nil
 			var expectedRet uint32 = c.tVoid
 			if !inferRet {
-				var ok bool
-				expectedRet, ok = c.lowerTypeNode(c.file, m.Type(), 0)
-				if !ok {
-					c.typeParamEnv = mPrevEnv
-					return false
-				}
-				if isAsync {
-					u, ok := c.unwrapPromise(expectedRet)
+				if isGenMethod && m.Type().Kind == ast.KindTypeReference {
+					tr := m.Type().AsTypeReferenceNode()
+					if ast.IsIdentifier(tr.TypeName) && (tr.TypeName.Text() == "Generator" || tr.TypeName.Text() == "AsyncGenerator") {
+						if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) >= 2 {
+							rt, okR := c.lowerTypeNode(c.file, tr.TypeArguments.Nodes[1], 0)
+							if !okR {
+								c.typeParamEnv = mPrevEnv
+								return false
+							}
+							expectedRet = rt
+						} else {
+							expectedRet = c.tAny
+						}
+					} else {
+						var ok bool
+						expectedRet, ok = c.lowerTypeNode(c.file, m.Type(), 0)
+						if !ok {
+							c.typeParamEnv = mPrevEnv
+							return false
+						}
+					}
+				} else {
+					var ok bool
+					expectedRet, ok = c.lowerTypeNode(c.file, m.Type(), 0)
 					if !ok {
 						c.typeParamEnv = mPrevEnv
 						return false
 					}
-					expectedRet = u
+					if isAsync {
+						u, ok := c.unwrapPromise(expectedRet)
+						if !ok {
+							c.typeParamEnv = mPrevEnv
+							return false
+						}
+						expectedRet = u
+					}
 				}
 			}
 			var prog stmtProgram
@@ -924,7 +948,6 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				inCtor:      m.Kind == ast.KindConstructor,
 			}
 			ok, stopped := ctx.lowerBlock(body.Statements(), 0)
-			isGenMethod := m.Kind == ast.KindMethodDeclaration && m.AsMethodDeclaration().AsteriskToken != nil
 			if !ok || (!inferRet && !stopped && !isGenMethod && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 				irTrace(c.file, "class %s method failed (ok=%v stopped=%v)", info.name, ok, stopped)
 				return false

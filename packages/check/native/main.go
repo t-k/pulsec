@@ -86,14 +86,14 @@ func lintRootsClear(config *tsoptions.ParsedCommandLine, host compiler.CompilerH
 		return node.Kind == ast.KindExpressionStatement || debugger && node.Kind == ast.KindDebuggerStatement || node.ForEachChild(candidate)
 	}
 	for _, name := range files {
-		if !strings.HasSuffix(name, ".ts") || tspath.IsDeclarationFileName(name) {
+		if (!strings.HasSuffix(name, ".ts") && !strings.HasSuffix(name, ".tsx")) || tspath.IsDeclarationFileName(name) {
 			return false
 		}
 		text, ok := host.FS().ReadFile(name)
 		if !ok || len(text) > 128<<10 {
 			return false
 		}
-		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.ScriptKindTS)
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: name, Path: tspath.ToPath(name, host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames())}, text, core.EnsureScriptKindFromFileName(name))
 		if len(file.Diagnostics()) != 0 || !ast.IsExternalModule(file) || file.ForEachChild(candidate) {
 			return false
 		}
@@ -289,7 +289,15 @@ func (r request) analyze(fs vfs.FS) []report {
 				stats = &moduleStats{}
 			}
 			r.changes.prepare(program, config)
-			return moduleDiagnostics(ctx, program, stats, enabled, forward, !r.reference && supportsNodeExports(config), r.changes, !r.reference)
+			if forward && r.changes == nil && program.Options().Jsx == core.JsxEmitReact {
+				if ds, ok := jsxModuleDiagnostics(ctx, program, stats); ok {
+					return ds
+				}
+			}
+			// The TS module verifier has stricter resolution assumptions.
+			o := program.Options()
+			tsForward := forward && o.Paths == nil && o.PathsBasePath == "" && o.JsxFactory == "" && o.JsxFragmentFactory == ""
+			return moduleDiagnostics(ctx, program, stats, enabled, tsForward, !r.reference && supportsNodeExports(config), r.changes, !r.reference)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)

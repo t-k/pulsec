@@ -155,6 +155,7 @@ func supportsForward(config *tsoptions.ParsedCommandLine) bool {
 		return false
 	}
 	allowed := core.CompilerOptions{
+		JsxFactory: o.JsxFactory, JsxFragmentFactory: o.JsxFragmentFactory, Paths: o.Paths, PathsBasePath: o.PathsBasePath,
 		Types: o.Types, Lib: o.Lib, NoEmit: o.NoEmit, SkipLibCheck: o.SkipLibCheck, Module: o.Module, ModuleResolution: o.ModuleResolution, Target: o.Target, Jsx: o.Jsx, Strict: o.Strict, ConfigFilePath: o.ConfigFilePath, AllowImportingTsExtensions: o.AllowImportingTsExtensions, VerbatimModuleSyntax: o.VerbatimModuleSyntax,
 		Composite: o.Composite, Declaration: o.Declaration, ESModuleInterop: o.ESModuleInterop, ForceConsistentCasingInFileNames: o.ForceConsistentCasingInFileNames, NoUnusedLocals: o.NoUnusedLocals, NoUnusedParameters: o.NoUnusedParameters, UseUnknownInCatchVariables: o.UseUnknownInCatchVariables, RootDir: o.RootDir, OutDir: o.OutDir,
 	}

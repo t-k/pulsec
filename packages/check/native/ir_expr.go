@@ -6962,3 +6962,218 @@ func (f *irFuncCtx) resolvePrivateRecv(recv uint32) uint32 {
 	}
 	return recv
 }
+
+// A closed props shape avoids approximating overload selection, managed
+// attributes or index signatures. Unknown shapes go to the compiler.
+func (f *jsxScope) jsxProps(tag *ast.Node) (*ast.Node, string) {
+	if !ast.IsIdentifier(tag) || tag.Text() == "" {
+		return nil, ""
+	}
+	name := tag.Text()
+	if name[0] >= 'a' && name[0] <= 'z' || strings.Contains(name, "-") {
+		if f.intrinsic != nil {
+			for _, m := range f.intrinsic.Members() {
+				if m.Kind != ast.KindPropertySignature || !(ast.IsIdentifier(m.Name()) || ast.IsStringLiteral(m.Name())) {
+					return nil, ""
+				}
+				if m.Name().Text() == name && m.QuestionToken() == nil {
+					return m.Type(), ""
+				}
+			}
+		}
+		return nil, ""
+	}
+	if name[0] < 'A' || name[0] > 'Z' {
+		return nil, ""
+	}
+	sym := f.value(name)
+	if sym == nil || len(sym.Declarations) != 1 {
+		return nil, ""
+	}
+	d := sym.Declarations[0]
+	param := ""
+	switch d.Kind {
+	case ast.KindFunctionDeclaration:
+		if d.Type() == nil || f.checker.GetTypeFromTypeNode(d.Type()) != f.element {
+			return nil, ""
+		}
+		if tps := d.TypeParameters(); len(tps) != 0 {
+			if len(tps) != 1 || tps[0].AsTypeParameterDeclaration().Constraint != nil || tps[0].AsTypeParameterDeclaration().DefaultType != nil {
+				return nil, ""
+			}
+			param = tps[0].Name().Text()
+		}
+	case ast.KindClassDeclaration:
+		if hasModifier(d, ast.KindAbstractKeyword) || len(d.TypeParameters()) != 0 || d.AsClassDeclaration().HeritageClauses != nil || len(d.Members()) != 1 || d.Members()[0].Kind != ast.KindConstructor || len(d.Members()[0].ModifierNodes()) != 0 {
+			return nil, ""
+		}
+		d = d.Members()[0]
+	default:
+		return nil, ""
+	}
+	if len(d.Parameters()) != 1 || d.Parameters()[0].AsParameterDeclaration().DotDotDotToken != nil || !ast.IsIdentifier(d.Parameters()[0].Name()) || d.Parameters()[0].Name().Text() == "this" {
+		return nil, ""
+	}
+	return d.Parameters()[0].Type(), param
+}
+
+func (f *jsxScope) lowerJSX(e *ast.Node, depth int) (uint32, bool) {
+	if e == nil || depth > 24 {
+		return 0, false
+	}
+	var tag, attrs *ast.Node
+	var children []*ast.Node
+	switch e.Kind {
+	case ast.KindParenthesizedExpression:
+		return f.lowerJSX(e.AsParenthesizedExpression().Expression, depth+1)
+	case ast.KindJsxElement:
+		x := e.AsJsxElement()
+		open := x.OpeningElement.AsJsxOpeningElement()
+		if open.TypeArguments != nil {
+			return 0, false
+		}
+		tag, attrs, children = open.TagName, open.Attributes, x.Children.Nodes
+	case ast.KindJsxSelfClosingElement:
+		x := e.AsJsxSelfClosingElement()
+		if x.TypeArguments != nil {
+			return 0, false
+		}
+		tag, attrs = x.TagName, x.Attributes
+	case ast.KindJsxFragment:
+		if !f.fragment {
+			return 0, false
+		}
+		for _, child := range e.AsJsxFragment().Children.Nodes {
+			if _, ok := f.jsxValue(child, depth+1); !ok {
+				return 0, false
+			}
+		}
+		return f.c.tObject, true
+	default:
+		return 0, false
+	}
+	props, generic := f.jsxProps(tag)
+	if props == nil || props.Kind != ast.KindTypeLiteral || attrs.Kind != ast.KindJsxAttributes {
+		return 0, false
+	}
+	values := map[string]uint32{}
+	put := func(name, init *ast.Node) bool {
+		if !ast.IsIdentifier(name) {
+			return false
+		}
+		key := name.Text()
+		if _, dup := values[key]; dup || key == "__proto__" {
+			return false
+		}
+		if init == nil {
+			values[key] = f.c.tBoolean
+			return true
+		}
+		t, ok := f.jsxValue(init, depth+1)
+		values[key] = t
+		return ok
+	}
+	for _, a := range attrs.AsJsxAttributes().Properties.Nodes {
+		switch a.Kind {
+		case ast.KindJsxAttribute:
+			if !put(a.Name(), a.AsJsxAttribute().Initializer) {
+				return 0, false
+			}
+		case ast.KindJsxSpreadAttribute:
+			obj := a.AsJsxSpreadAttribute().Expression
+			if !ast.IsObjectLiteralExpression(obj) {
+				return 0, false
+			}
+			for _, p := range obj.Properties() {
+				if !ast.IsPropertyAssignment(p) || !put(p.Name(), p.Initializer()) {
+					return 0, false
+				}
+			}
+		default:
+			return 0, false
+		}
+	}
+	for _, child := range children {
+		if child.Kind == ast.KindJsxText && child.AsJsxText().ContainsOnlyTriviaWhiteSpaces {
+			continue
+		}
+		if child.Kind == ast.KindJsxExpression && child.AsJsxExpression().Expression == nil {
+			continue
+		}
+		if _, dup := values["children"]; dup || !f.children {
+			return 0, false
+		}
+		t, ok := f.jsxValue(child, depth+1)
+		if !ok {
+			return 0, false
+		}
+		values["children"] = t
+	}
+	var inferred uint32
+	for _, m := range props.Members() {
+		if m.Kind != ast.KindPropertySignature || !ast.IsIdentifier(m.Name()) || m.Type() == nil {
+			return 0, false
+		}
+		key := m.Name().Text()
+		actual, present := values[key]
+		if !present {
+			if m.QuestionToken() == nil {
+				return 0, false
+			}
+			continue
+		}
+		delete(values, key)
+		var expected uint32
+		switch m.Type().Kind {
+		case ast.KindStringKeyword:
+			expected = f.c.tString
+		case ast.KindNumberKeyword:
+			expected = f.c.tNumber
+		case ast.KindBooleanKeyword:
+			expected = f.c.tBoolean
+		case ast.KindTypeReference:
+			ref := m.Type().AsTypeReferenceNode()
+			if generic != "" && ast.IsIdentifier(ref.TypeName) && ref.TypeName.Text() == generic && ref.TypeArguments == nil {
+				if inferred == 0 {
+					inferred = actual
+				}
+				expected = inferred
+			} else if f.checker.GetTypeFromTypeNode(m.Type()) == f.element {
+				expected = f.c.tObject
+			} else {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+		if actual != expected {
+			return 0, false
+		}
+	}
+	if len(values) != 0 {
+		return 0, false
+	}
+	return f.c.tObject, true
+}
+
+func (f *jsxScope) jsxValue(e *ast.Node, depth int) (uint32, bool) {
+	if e == nil || depth > 24 {
+		return 0, false
+	}
+	switch e.Kind {
+	case ast.KindJsxExpression:
+		x := e.AsJsxExpression()
+		if x.DotDotDotToken != nil {
+			return 0, false
+		}
+		return f.jsxValue(x.Expression, depth+1)
+	case ast.KindJsxText, ast.KindStringLiteral:
+		return f.c.tString, true
+	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return f.c.tBoolean, true
+	case ast.KindNumericLiteral:
+		return f.c.tNumber, true
+	default:
+		return f.lowerJSX(e, depth+1)
+	}
+}
