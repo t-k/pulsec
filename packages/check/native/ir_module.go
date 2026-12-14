@@ -2514,6 +2514,19 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 								elemTypes = append(elemTypes, c.tNumber)
 							} else if el.Kind == ast.KindTrueKeyword || el.Kind == ast.KindFalseKeyword {
 								elemTypes = append(elemTypes, c.tBoolean)
+							} else if el.Kind == ast.KindArrowFunction || el.Kind == ast.KindFunctionExpression {
+								if ft, okF := c.lowerSignatureType(f, el, el.Type(), 0); okF {
+									if el.Type() == nil && el.Body() != nil {
+										if retT, okR := c.inferBlockReturnType(f, el.Body(), 0); okR && int(ft) < len(c.arena.kinds) && c.arena.kinds[ft] == tkFunction {
+											st, cnt := c.arena.dataA[ft], c.arena.dataB[ft]
+											ft = c.addFuncType(c.arena.elems[st:st+cnt], c.arena.masks[ft], retT, c.arena.flags[ft]&flagRest != 0)
+										}
+									}
+									elemTypes = append(elemTypes, ft)
+								} else {
+									allOK = false
+									break
+								}
 							} else {
 								allOK = false
 								break
