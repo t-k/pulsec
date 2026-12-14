@@ -4903,7 +4903,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				if int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
 					c.arena.flags[argTID]&flagOptional != 0 && c.arena.dataB[argTID] == invalidIRID {
 					c.arena.dataB[argTID] = constraintTID
-				} else if !c.arena.isSubtype(argTID, constraintTID, 64) {
+				} else if !c.checkConstraintSubtype(argTID, constraintTID, 64) {
 					if len(c.resolving) > 0 {
 						c.pendingConstraintSubs = append(c.pendingConstraintSubs, deferredIfaceSub{derived: argTID, base: constraintTID})
 					} else {
@@ -4922,24 +4922,30 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			resolvedArgs[i] = argTID
 		}
 		if len(resolvedArgs) <= 6 && (c.resolving[decl] == 0 || (decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) < 20 && c.resolvingDeclCnt[decl] < 2)) {
+			unwrapAlias := func(t uint32) uint32 {
+				for d := 0; d < 6 && int(t) < len(c.arena.kinds) && c.arena.kinds[t] == tkNominal && c.arena.flags[t]&flagAlias != 0 && c.arena.dataB[t] != invalidIRID; d++ {
+					t = c.arena.dataB[t]
+				}
+				return t
+			}
 			gKey = genericCacheKey{decl: decl, n: len(resolvedArgs)}
 			if len(resolvedArgs) > 0 {
-				gKey.a0 = resolvedArgs[0]
+				gKey.a0 = unwrapAlias(resolvedArgs[0])
 			}
 			if len(resolvedArgs) > 1 {
-				gKey.a1 = resolvedArgs[1]
+				gKey.a1 = unwrapAlias(resolvedArgs[1])
 			}
 			if len(resolvedArgs) > 2 {
-				gKey.a2 = resolvedArgs[2]
+				gKey.a2 = unwrapAlias(resolvedArgs[2])
 			}
 			if len(resolvedArgs) > 3 {
-				gKey.a3 = resolvedArgs[3]
+				gKey.a3 = unwrapAlias(resolvedArgs[3])
 			}
 			if len(resolvedArgs) > 4 {
-				gKey.a4 = resolvedArgs[4]
+				gKey.a4 = unwrapAlias(resolvedArgs[4])
 			}
 			if len(resolvedArgs) > 5 {
-				gKey.a5 = resolvedArgs[5]
+				gKey.a5 = unwrapAlias(resolvedArgs[5])
 			}
 			if cached, ok := c.genericCache[gKey]; ok {
 				if cached == invalidIRID {
@@ -4964,8 +4970,17 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			}
 			return prev, true
 		}
-		placeholder := c.internNominal("alias:"+name, invalidIRID, invalidIRID)
-		if len(tps) == 0 {
+		var placeholder uint32
+		if len(tps) > 0 {
+			aliasName := "alias:" + name
+			nomID, okN := c.nominals[aliasName]
+			if !okN {
+				nomID = uint32(len(c.nominals) + 1)
+				c.nominals[aliasName] = nomID
+			}
+			placeholder = c.arena.addNode(tkNominal, flagAlias, uint64(invalidIRID), nomID, invalidIRID)
+		} else {
+			placeholder = c.internNominal("alias:"+name, invalidIRID, invalidIRID)
 			c.arena.flags[placeholder] |= flagAlias
 		}
 		if decl.Type() != nil && decl.Type().Kind == ast.KindConditionalType {
@@ -4986,9 +5001,6 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		if placeholder != c.tNever {
 			c.arena.dataB[placeholder] = tid
-			if len(tps) == 0 {
-				c.arena.flags[placeholder] |= flagAlias
-			}
 		}
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = tid
@@ -5956,6 +5968,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					c.arena.dataB[phSelf] = prevB
 				}
 				irTrace(f, "lowerInterface %s deferred sub failed: %d(k=%d) not <: %d(k=%d)", decl.Name().Text(), ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+				c.traceRecDiff(ds.derived, ds.base, 0)
 				return 0, false
 			}
 		}

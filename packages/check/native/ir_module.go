@@ -266,6 +266,81 @@ type deferredIfaceSub struct {
 	base    uint32
 }
 
+func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
+	if !irTraceEnabled || d > 4 || int(a) >= len(c.arena.kinds) || int(b) >= len(c.arena.kinds) {
+		return
+	}
+	if c.arena.kinds[a] == tkNominal && c.arena.dataB[a] != invalidIRID {
+		a = c.arena.dataB[a]
+	}
+	if c.arena.kinds[b] == tkNominal && c.arena.dataB[b] != invalidIRID {
+		b = c.arena.dataB[b]
+	}
+	if c.arena.kinds[a] == tkFunction && c.arena.kinds[b] == tkFunction {
+		ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+		bst0, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+		if !c.arena.isSubtype(c.arena.elems[ast0+acnt], c.arena.elems[bst0+bcnt], 32) {
+			irTrace(c.file, "  diff[%d]: fn ret %d(k=%d) not <: %d(k=%d)", d, c.arena.elems[ast0+acnt], c.arena.kinds[c.arena.elems[ast0+acnt]], c.arena.elems[bst0+bcnt], c.arena.kinds[c.arena.elems[bst0+bcnt]])
+		}
+		for i := uint32(0); i < acnt && i < bcnt; i++ {
+			if !c.arena.isSubtype(c.arena.elems[bst0+i], c.arena.elems[ast0+i], 32) {
+				irTrace(c.file, "  diff[%d]: fn param[%d] dst %d(k=%d) not <: src %d(k=%d)", d, i, c.arena.elems[bst0+i], c.arena.kinds[c.arena.elems[bst0+i]], c.arena.elems[ast0+i], c.arena.kinds[c.arena.elems[ast0+i]])
+				c.traceRecDiff(c.arena.elems[bst0+i], c.arena.elems[ast0+i], d+1)
+			}
+		}
+		return
+	}
+	if c.arena.kinds[a] == tkArray && c.arena.kinds[b] == tkArray {
+		irTrace(c.file, "  diff[%d]: arr elem %d(k=%d f=%d a=%d b=%d) not <: %d(k=%d f=%d a=%d b=%d)",
+			d, c.arena.dataA[a], c.arena.kinds[c.arena.dataA[a]], c.arena.flags[c.arena.dataA[a]], c.arena.dataA[c.arena.dataA[a]], c.arena.dataB[c.arena.dataA[a]],
+			c.arena.dataA[b], c.arena.kinds[c.arena.dataA[b]], c.arena.flags[c.arena.dataA[b]], c.arena.dataA[c.arena.dataA[b]], c.arena.dataB[c.arena.dataA[b]])
+		return
+	}
+	if c.arena.kinds[a] != tkRecord || c.arena.kinds[b] != tkRecord {
+		irTrace(c.file, "  diff[%d]: a=%d(k=%d f=%d a=%d b=%d) not <: b=%d(k=%d f=%d a=%d b=%d)",
+			d, a, c.arena.kinds[a], c.arena.flags[a], c.arena.dataA[a], c.arena.dataB[a],
+			b, c.arena.kinds[b], c.arena.flags[b], c.arena.dataA[b], c.arena.dataB[b])
+		return
+	}
+	bst, bcnt := c.arena.dataA[b], c.arena.dataB[b]
+	for i := uint32(0); i < bcnt; i++ {
+		bk := c.arena.propKeys[bst+i]
+		bt := c.arena.propTypes[bst+i]
+		bf := c.arena.propFlags[bst+i]
+		at, af, ok := c.arena.lookupProp(a, bk, 16)
+		if !ok {
+			if bf&flagOptional == 0 {
+				irTrace(c.file, "  diff[%d]: missing prop %q", d, c.keyNames[bk])
+			}
+			continue
+		}
+		if !c.arena.isSubtype(at, bt, 32) {
+			irTrace(c.file, "  diff[%d]: prop %q: %d(k=%d f=%d) not <: %d(k=%d f=%d)",
+				d, c.keyNames[bk], at, c.arena.kinds[at], af, bt, c.arena.kinds[bt], bf)
+			c.traceRecDiff(at, bt, d+1)
+		}
+	}
+}
+
+func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uint32) bool {
+	if c.arena.isSubtype(argTID, conTID, fuel) {
+		return true
+	}
+	// Contravariance of keyof: if T <: C then keyof C <: keyof T, so arg <: keyof C implies arg <: keyof T.
+	if keyofSym := c.nominals["keyof"]; keyofSym != 0 && int(conTID) < len(c.arena.kinds) &&
+		c.arena.kinds[conTID] == tkNominal && c.arena.dataA[conTID] == keyofSym {
+		target := uint32(c.arena.masks[conTID])
+		if int(target) < len(c.arena.kinds) && c.arena.kinds[target] == tkTypeParam {
+			if con := c.arena.dataB[target]; con != invalidIRID && con != c.tUnknown {
+				if c.arena.isSubtype(argTID, c.evalKeyOf(con), fuel) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 	if len(c.resolving) > 0 || len(c.pendingConstraintSubs) == 0 {
 		return true
@@ -273,8 +348,18 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 	subs := c.pendingConstraintSubs
 	c.pendingConstraintSubs = nil
 	for _, ds := range subs {
-		if !c.arena.isSubtype(ds.derived, ds.base, 64) {
+		if !c.checkConstraintSubtype(ds.derived, ds.base, 64) {
 			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+			if irTraceEnabled && c.arena.kinds[ds.derived] == tkUnion {
+				ust, ucnt := c.arena.dataA[ds.derived], c.arena.dataB[ds.derived]
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := c.arena.elems[ust+ui]
+					if !c.arena.isSubtype(um, ds.base, 64) {
+						irTrace(c.file, "  union lhs[%d] %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)", ui, um, c.arena.kinds[um], c.arena.dataA[um], c.arena.dataB[um], ds.base, c.arena.kinds[ds.base], c.arena.dataA[ds.base], c.arena.dataB[ds.base])
+						break
+					}
+				}
+			}
 			return false
 		}
 	}
@@ -290,6 +375,16 @@ func (c *irModuleChecker) drainPendingFnSubs() bool {
 	for _, ds := range subs {
 		if !c.arena.isSubtype(ds.derived, ds.base, 64) {
 			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+			if irTraceEnabled && c.arena.kinds[ds.derived] == tkUnion {
+				ust, ucnt := c.arena.dataA[ds.derived], c.arena.dataB[ds.derived]
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := c.arena.elems[ust+ui]
+					if !c.arena.isSubtype(um, ds.base, 64) {
+						irTrace(c.file, "  union lhs[%d] %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)", ui, um, c.arena.kinds[um], c.arena.dataA[um], c.arena.dataB[um], ds.base, c.arena.kinds[ds.base], c.arena.dataA[ds.base], c.arena.dataB[ds.base])
+						break
+					}
+				}
+			}
 			return false
 		}
 	}
@@ -537,6 +632,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 				return false
 			}
 			placeholder := c.internNominal("alias:"+stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.arena.flags[placeholder] |= flagAlias
 			if stmt.Type() != nil && stmt.Type().Kind == ast.KindConditionalType {
 				placeholder = c.tNever
 			}
@@ -2271,6 +2367,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 				return false
 			}
 			placeholder := c.internNominal("alias:"+decl.Name().Text()+"."+stmt.Name().Text(), invalidIRID, invalidIRID)
+			c.arena.flags[placeholder] |= flagAlias
 			c.resolving[stmt] = placeholder
 			tid, ok := c.lowerTypeNode(f, stmt.Type(), 0)
 			delete(c.resolving, stmt)
@@ -2279,6 +2376,12 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 				return false
 			}
 			c.arena.dataB[placeholder] = tid
+		case ast.KindExportDeclaration:
+			ed := stmt.AsExportDeclaration()
+			if ed.ModuleSpecifier == nil && ed.ExportClause != nil && ed.ExportClause.Kind == ast.KindNamedExports && len(ed.ExportClause.AsNamedExports().Elements.Nodes) == 0 {
+				continue
+			}
+			return false
 		case ast.KindFunctionDeclaration:
 			if isAmbient || stmt.Name() == nil || !ast.IsIdentifier(stmt.Name()) {
 				return false
@@ -2406,9 +2509,10 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		entryPairStart := uint32(len(c.arena.elems))
 		c.arena.elems = append(c.arena.elems, c.tString, c.tAny)
 		entryPair := c.arena.addNode(tkTuple, 0, 0, entryPairStart, 2)
+		boolUndef := c.addUnion(c.tBoolean, c.tUndefined)
 		propDesc := c.addRecord(
 			[]string{"configurable", "enumerable", "value", "writable", "get", "set"},
-			[]uint32{c.tBoolean, c.tBoolean, c.tAny, c.tBoolean, c.addFuncType(nil, 0, c.tAny, false), c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false)},
+			[]uint32{boolUndef, boolUndef, c.tAny, boolUndef, c.addUnion(c.addFuncType(nil, 0, c.tAny, false), c.tUndefined), c.addUnion(c.addFuncType([]uint32{c.tAny}, 1, c.tVoid, false), c.tUndefined)},
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		objRec := c.addRecord(
@@ -2897,6 +3001,16 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 						a, b := prog.opA[i], prog.opB[i]
 						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
 							i, a, c.arena.kinds[a], b, c.arena.kinds[b])
+						if c.arena.kinds[a] == tkUnion {
+							ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+							for ai := uint32(0); ai < acnt; ai++ {
+								am := c.arena.elems[ast0+ai]
+								if !c.arena.isSubtype(am, b, 32) {
+									irTrace(c.file, "  union lhs[%d] %d (k=%d a=%d b=%d) not <: %d", ai, am, c.arena.kinds[am], c.arena.dataA[am], c.arena.dataB[am], b)
+									break
+								}
+							}
+						}
 						if c.arena.kinds[a] == tkIntersection && c.arena.kinds[b] == tkIntersection {
 							bst, bcnt := c.arena.dataA[b], c.arena.dataB[b]
 							for bi := uint32(0); bi < bcnt; bi++ {

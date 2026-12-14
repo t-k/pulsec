@@ -1581,6 +1581,16 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 	if ast.IsPropertyAccessExpression(cond) && cond.AsPropertyAccessExpression().QuestionDotToken != nil {
 		f.applyPositiveNarrow(cond.AsPropertyAccessExpression().Expression)
 	}
+	if ast.IsCallExpression(cond) {
+		ce := cond.AsCallExpression()
+		if ce.QuestionDotToken != nil {
+			f.applyPositiveNarrow(ce.Expression)
+		} else if ast.IsPropertyAccessExpression(ce.Expression) && ce.Expression.AsPropertyAccessExpression().QuestionDotToken != nil {
+			f.applyPositiveNarrow(ce.Expression.AsPropertyAccessExpression().Expression)
+		} else if ast.IsElementAccessExpression(ce.Expression) && ce.Expression.AsElementAccessExpression().QuestionDotToken != nil {
+			f.applyPositiveNarrow(ce.Expression.AsElementAccessExpression().Expression)
+		}
+	}
 	if ast.IsBinaryExpression(cond) {
 		be := cond.AsBinaryExpression()
 		if (be.OperatorToken.Kind == ast.KindEqualsEqualsEqualsToken || be.OperatorToken.Kind == ast.KindEqualsEqualsToken) &&
@@ -2667,6 +2677,9 @@ func (f *irFuncCtx) narrowLiteralCmp(ident, lit *ast.Node) {
 	if f.c.arena.isSubtype(litTID, v.flowTID, 32) {
 		v.flowTID = litTID
 		f.prog.emit(opNarrow, v.slot, litTID, 0)
+	} else if litTID == f.c.tNull || litTID == f.c.tUndefined {
+		v.flowTID = f.c.tNever
+		f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
 	}
 }
 
