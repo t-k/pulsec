@@ -1215,6 +1215,17 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 	return checked, true
 }
 
+// anyに具体化された型引数について、宣言時のkeyof制約だけを取り出す。
+func (c *irModuleChecker) anyKeyConstraint(ref *ast.Node, env map[string]uint32) (uint32, bool) {
+	if ref.Kind != ast.KindTypeReference || len(ref.TypeArguments()) != 0 || !ast.IsIdentifier(ref.AsTypeReferenceNode().TypeName) {
+		return 0, false
+	}
+	name := ref.AsTypeReferenceNode().TypeName.Text()
+	bound, found := c.typeParamConstraints[name]
+	return bound, found && env[name] == c.tAny && int(bound) < len(c.arena.kinds) &&
+		c.arena.kinds[bound] == tkNominal && c.arena.dataA[bound] == c.nominals["keyof"]
+}
+
 func (c *irModuleChecker) lowerMappedIndex(f *ast.SourceFile, obj, index *ast.Node, depth int) (uint32, bool) {
 	mt := obj.AsMappedTypeNode()
 	tp := mt.TypeParameter.AsTypeParameterDeclaration()
@@ -1228,7 +1239,7 @@ func (c *irModuleChecker) lowerMappedIndex(f *ast.SourceFile, obj, index *ast.No
 	if domain == c.tNever {
 		return c.tNever, true
 	}
-	if !c.symbolicMappedDomain(domain) {
+	if domain != c.tAny && !c.symbolicMappedDomain(domain) {
 		return 0, false
 	}
 	idx, ok := c.lowerTypeNode(f, index, depth+1)
@@ -1238,7 +1249,21 @@ func (c *irModuleChecker) lowerMappedIndex(f *ast.SourceFile, obj, index *ast.No
 	if idx == c.tNever {
 		return c.tNever, true
 	}
-	if idx == c.tAny || (idx != domain && !c.arena.isSubtype(idx, domain, 32)) {
+	// 同じ型変数をマップと添字に使う場合は、具体化前のkeyof制約で値型を検査する。
+	if domain == c.tAny {
+		if idx != domain || tp.Constraint.Kind != ast.KindTypeReference || index.Kind != ast.KindTypeReference {
+			return 0, false
+		}
+		left, right := tp.Constraint.AsTypeReferenceNode().TypeName, index.AsTypeReferenceNode().TypeName
+		if !ast.IsIdentifier(left) || !ast.IsIdentifier(right) || left.Text() != right.Text() {
+			return 0, false
+		}
+		bound, found := c.anyKeyConstraint(index, c.typeParamEnv)
+		if !found {
+			return 0, false
+		}
+		idx = bound
+	} else if idx == c.tAny || (idx != domain && !c.arena.isSubtype(idx, domain, 32)) {
 		return 0, false
 	}
 	// キーが列挙できない場合は添字を束縛して値の型だけを評価する。
@@ -1881,6 +1906,31 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			!c.containsTypeParam(extT) && !extHasLitInfer && c.arena.isSubtype(checkT, extT, 32) {
 			return c.lowerTypeNode(f, ct.TrueType, depth+1)
 		}
+		// 真の枝でのみ、同一の添字式または同じ変数を補間したテンプレートの制約を使う。
+		narrowTrueBranch := func() (string, uint32, bool) {
+			var condNarrowKey string
+			var prevCondNarrow uint32
+			var hadPrevCondNarrow bool
+			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
+				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
+			} else if ct.CheckType.Kind == ast.KindTemplateLiteralType {
+				condNarrowKey = c.templateKey(f, ct.CheckType, prevEnv)
+			}
+			if condNarrowKey != "" {
+				if c.condCheckNarrows == nil {
+					c.condCheckNarrows = make(map[string]uint32)
+				}
+				prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
+				bound := extT
+				if ct.CheckType.Kind == ast.KindTemplateLiteralType && extT == c.tAny {
+					if con, found := c.anyKeyConstraint(ct.ExtendsType, prevEnv); found {
+						bound = con
+					}
+				}
+				c.condCheckNarrows[condNarrowKey] = bound
+			}
+			return condNarrowKey, prevCondNarrow, hadPrevCondNarrow
+		}
 		if checkT == c.tAny || c.containsTypeParam(checkT) || c.containsTypeParam(extT) || extHasLitInfer || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
 			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
 				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
@@ -2003,21 +2053,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 					}
 				}
 			}
-			var condNarrowKey string
-			var prevCondNarrow uint32
-			var hadPrevCondNarrow bool
-			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
-				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
-			} else if ct.CheckType.Kind == ast.KindTemplateLiteralType {
-				condNarrowKey = c.templateKey(f, ct.CheckType, prevEnv)
-			}
-			if condNarrowKey != "" {
-				if c.condCheckNarrows == nil {
-					c.condCheckNarrows = make(map[string]uint32)
-				}
-				prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
-				c.condCheckNarrows[condNarrowKey] = extT
-			}
+			condNarrowKey, prevCondNarrow, hadPrevCondNarrow := narrowTrueBranch()
 			if c.arena.kinds[checkT] == tkTypeParam && ct.ExtendsType.Kind == ast.KindTupleType {
 				con := c.arena.dataB[checkT]
 				if con != invalidIRID && c.arena.kinds[con] == tkTuple && c.arena.flags[con]&flagOptional == 0 {
@@ -2119,19 +2155,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 					}
 				}
 			}
-			var condNarrowKey string
-			var prevCondNarrow uint32
-			var hadPrevCondNarrow bool
-			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
-				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
-				if condNarrowKey != "" {
-					if c.condCheckNarrows == nil {
-						c.condCheckNarrows = make(map[string]uint32)
-					}
-					prevCondNarrow, hadPrevCondNarrow = c.condCheckNarrows[condNarrowKey]
-					c.condCheckNarrows[condNarrowKey] = extT
-				}
-			}
+			condNarrowKey, prevCondNarrow, hadPrevCondNarrow := narrowTrueBranch()
 			t1, okT := c.lowerTypeNode(f, ct.TrueType, depth+1)
 			if condNarrowKey != "" {
 				if hadPrevCondNarrow {
@@ -3108,6 +3132,14 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkNominal && c.arena.dataB[objT] == invalidIRID {
 				c.cycleBreakGen++
 				return c.addRecordKeys(nil, nil, nil), true
+			}
+		}
+		// 型引数がanyでも、同じ対象のkeyof制約があるときはそのキーで値型を求める。
+		if idxT == c.tAny {
+			if bound, found := c.anyKeyConstraint(ia.IndexType, c.typeParamEnv); found && uint32(c.arena.masks[bound]) == objT {
+				if el, valid := c.constrainedIndex(objT, bound, 0); valid {
+					return el, true
+				}
 			}
 		}
 		c.noteIndexFailure(f, n)
@@ -6246,6 +6278,72 @@ func (c *irModuleChecker) extractStringLiteralKeyIDs(tid uint32) (map[uint32]boo
 	return nil, false
 }
 
+// 外部クラスの展開上限に達した場合も、Pickが指定した公開メソッドだけは宣言から検査する。
+func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, ids map[uint32]bool, depth int) (uint32, bool) {
+	if ref.Kind != ast.KindTypeReference || !ast.IsIdentifier(ref.AsTypeReferenceNode().TypeName) || len(ref.TypeArguments()) != 1 {
+		return 0, false
+	}
+	sym := f.Locals[ref.AsTypeReferenceNode().TypeName.Text()]
+	if sym == nil || len(sym.Declarations) != 1 || !ast.IsImportSpecifier(sym.Declarations[0]) {
+		return 0, false
+	}
+	d := sym.Declarations[0]
+	target := c.localTarget(f, d.Parent.Parent.Parent.AsImportDeclaration().ModuleSpecifier)
+	if target == nil {
+		return 0, false
+	}
+	cls, file := c.resolveExportDecl(target, originalName(d), 0)
+	if cls == nil || cls.Kind != ast.KindClassDeclaration || len(cls.TypeParameters()) != 1 || cls.TypeParameters()[0].AsTypeParameterDeclaration().Constraint != nil {
+		return 0, false
+	}
+	arg, ok := c.lowerTypeNode(f, ref.TypeArguments()[0], depth+1)
+	if !ok {
+		return 0, false
+	}
+	prev, this, ph := c.typeParamEnv, c.currentThisTID, c.currentThisPH
+	constraints := c.typeParamConstraints
+	defer func() {
+		c.typeParamEnv, c.currentThisTID, c.currentThisPH = prev, this, ph
+		c.typeParamConstraints = constraints
+	}()
+	c.typeParamConstraints = make(map[string]uint32)
+	c.typeParamEnv = map[string]uint32{cls.TypeParameters()[0].Name().Text(): arg}
+	c.currentThisTID, c.currentThisPH = invalidIRID, invalidIRID
+	var keys, types []uint32
+	seen := map[uint32]int{}
+	for _, m := range cls.Members() {
+		if m.Kind != ast.KindMethodDeclaration || !ast.IsIdentifier(m.Name()) || hasModifier(m, ast.KindStaticKeyword) {
+			continue
+		}
+		key := c.internKey(m.Name().Text())
+		if !ids[key] {
+			continue
+		}
+		if hasModifier(m, ast.KindPrivateKeyword) || hasModifier(m, ast.KindProtectedKeyword) || m.QuestionToken() != nil || m.Type() == nil {
+			return 0, false
+		}
+		i, exists := seen[key]
+		if exists && m.Body() != nil {
+			continue
+		}
+		ft, ok := c.lowerSignatureType(file, m, m.Type(), depth+1)
+		if !ok {
+			return 0, false
+		}
+		if exists {
+			types[i] = c.addIntersection(types[i], ft)
+		} else {
+			seen[key] = len(keys)
+			keys = append(keys, key)
+			types = append(types, ft)
+		}
+	}
+	if len(keys) != len(ids) {
+		return 0, false
+	}
+	return c.addRecordKeys(keys, types, make([]uint8, len(keys))), true
+}
+
 func (c *irModuleChecker) filterRecordIDs(tid uint32, wantedIDs map[uint32]bool, keep bool) uint32 {
 	if int(tid) >= len(c.arena.kinds) {
 		return tid
@@ -7876,7 +7974,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					if file != c.file {
 						c.inForeignMethodSig++
 					}
+					// メソッドのシグネチャを経由する再帰は、別名の直接参照とは区別する。
+					c.guardedDepth++
 					ft, ok = c.lowerSignatureType(file, m, ms.Type, depth+1)
+					c.guardedDepth--
 					if file != c.file {
 						c.inForeignMethodSig--
 					}
@@ -8117,7 +8218,14 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 					}
 					src = c.arena.dataB[self]
 				}
-				bt = c.filterRecordIDs(src, ids, bName == "Pick")
+				if bName == "Pick" && c.arena.kinds[src] == tkNominal && c.arena.dataB[src] == c.tObject {
+					bt, ok = c.pickImportedMethods(f, args[0], ids, depth)
+					if !ok {
+						return 0, false
+					}
+				} else {
+					bt = c.filterRecordIDs(src, ids, bName == "Pick")
+				}
 				ok = bt != src && c.arena.kinds[bt] == tkRecord && (bName != "Pick" || int(c.arena.dataB[bt]) == len(ids))
 			} else if bDecl != nil {
 				bt, ok = c.lowerNamespaceMemberType(f, bFile, bDecl, base.TypeArguments(), depth+1)
