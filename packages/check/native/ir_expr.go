@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -2756,6 +2757,16 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 	return rec, true
 }
 
+// 制約が一致するだけでは不十分なので、交差型に同一の型パラメーターが含まれることを確認する。
+func (c *irModuleChecker) hasIntersectionParam(t, param uint32) bool {
+	if int(t) >= len(c.arena.kinds) || c.arena.kinds[t] != tkIntersection ||
+		int(param) >= len(c.arena.kinds) || c.arena.kinds[param] != tkTypeParam {
+		return false
+	}
+	start, count := c.arena.dataA[t], c.arena.dataB[t]
+	return slices.Contains(c.arena.elems[start:start+count], param)
+}
+
 func (c *irModuleChecker) mergeRecordIntersection(t uint32) uint32 {
 	if int(t) >= len(c.arena.kinds) || c.arena.kinds[t] != tkIntersection {
 		return t
@@ -2816,10 +2827,19 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		if !ok {
 			return 0, false
 		}
+		sig, _, hasNew := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32)
+		if !hasNew {
+			sig = ctorT
+		}
 		var argTIDs []uint32
 		if ne.Arguments != nil {
-			for _, arg := range ne.Arguments.Nodes {
-				at, okA := f.lowerExpr(arg, depth+1)
+			for i, arg := range ne.Arguments.Nodes {
+				hint := invalidIRID
+				if arg.Kind == ast.KindObjectLiteralExpression && ne.TypeArguments == nil &&
+					int(sig) < len(f.c.arena.kinds) && f.c.arena.kinds[sig] == tkFunction && uint32(i) < f.c.arena.dataB[sig] {
+					hint = f.c.arena.elems[f.c.arena.dataA[sig]+uint32(i)]
+				}
+				at, okA := f.lowerExprWithHint(arg, hint, depth+1)
 				if !okA {
 					return 0, false
 				}
@@ -2830,9 +2850,6 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			return f.c.tAny, true
 		}
 		if ne.TypeArguments != nil {
-			if newFn, _, found := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32); found {
-				ctorT = newFn
-			}
 			var explicit []uint32
 			for _, ta := range ne.TypeArguments.Nodes {
 				t, valid := f.c.lowerTypeNode(f.c.file, ta, 0)
@@ -2841,13 +2858,10 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 				}
 				explicit = append(explicit, t)
 			}
-			return f.checkExplicitSignature(ctorT, explicit, argTIDs)
+			return f.checkExplicitSignature(sig, explicit, argTIDs)
 		}
-		if newFn, _, okN := f.c.arena.lookupProp(ctorT, f.c.internKey("__new"), 32); okN {
-			return f.c.arena.checkCall(newFn, argTIDs, 32)
-		}
-		if int(ctorT) < len(f.c.arena.kinds) && f.c.arena.kinds[ctorT] == tkFunction {
-			return f.c.arena.checkCall(ctorT, argTIDs, 32)
+		if hasNew || (int(sig) < len(f.c.arena.kinds) && f.c.arena.kinds[sig] == tkFunction) {
+			return f.c.arena.checkCall(sig, argTIDs, 32)
 		}
 		return 0, false
 	}
@@ -4232,6 +4246,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								}
 								return
 							}
+							// 同じインターフェースの具体化同士では再帰的なメンバーより先に型引数を照合する。
+							p, a := f.c.interfaceInstanceAt(pat), f.c.interfaceInstanceAt(act)
+							if p.decl != nil && p.decl == a.decl && len(p.args) == len(a.args) {
+								for i, arg := range p.args {
+									matchRet(arg, a.args[i], d+1)
+								}
+							}
 							if f.c.arena.kinds[pat] == tkNominal && f.c.arena.dataB[pat] != invalidIRID {
 								pat = f.c.arena.dataB[pat]
 							}
@@ -4667,6 +4688,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								}
 								fst, fcnt := f.c.arena.dataA[at], f.c.arena.dataB[at]
 								argRet := f.c.arena.elems[fst+fcnt]
+								// コールバックがPromise<T>を返す場合は解決値からTを推論する。
+								if retN != nil && retN.Kind == ast.KindTypeReference && ast.IsIdentifier(retN.AsTypeReferenceNode().TypeName) &&
+									retN.AsTypeReferenceNode().TypeName.Text() == "Promise" && len(retN.TypeArguments()) == 1 {
+									if value, ok := f.c.unwrapPromise(argRet); ok {
+										retN, argRet = retN.TypeArguments()[0], value
+									}
+								}
 								if retN != nil && retN.Kind == ast.KindArrayType {
 									elN := retN.AsArrayTypeNode().ElementType
 									if elN != nil && elN.Kind == ast.KindTypeReference && ast.IsIdentifier(elN.AsTypeReferenceNode().TypeName) && len(elN.TypeArguments()) == 0 {
@@ -4931,6 +4959,12 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							}
 						}
 						if okCall {
+							// Readonlyの展開で交差型中の型パラメーターが制約に置き換わる前の同一性を保つ。
+							if ce.AsNode().Parent != nil && ce.AsNode().Parent.Kind == ast.KindReturnStatement &&
+								len(tps) == 1 && len(explicitArgs) == 0 && f.c.hasIntersectionParam(newEnv[tps[0].Name().Text()], retHint) &&
+								f.c.readonlyResult(fnFile, fnDecl.Type(), tps[0].Name().Text()) {
+								retT = f.c.addIntersection(retT, retHint)
+							}
 							if ce.QuestionDotToken != nil {
 								return f.c.addUnion(retT, f.c.tUndefined), true
 							}
@@ -5501,7 +5535,7 @@ fallbackCall:
 				}
 			}
 		}
-		if (a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression || a.Kind == ast.KindConditionalExpression || a.Kind == ast.KindBinaryExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
+		if (a.Kind == ast.KindTaggedTemplateExpression || a.Kind == ast.KindCallExpression || a.Kind == ast.KindNewExpression || a.Kind == ast.KindConditionalExpression || a.Kind == ast.KindBinaryExpression) && int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkFunction {
 			st, cnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 			if uint32(i) < cnt {
 				at, ok = f.lowerExprWithHint(a, f.c.arena.elems[st+uint32(i)], depth+1)

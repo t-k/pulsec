@@ -800,6 +800,10 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.isAsync {
 				tid = f.c.unwrapAwaited(tid)
 			}
+			// Tと追加プロパティの交差型から、同一の型パラメーターTを取り出す。
+			if f.c.hasIntersectionParam(tid, f.expectedRet) {
+				tid = f.expectedRet
+			}
 			if f.c.arena.isSubtype(tid, f.expectedRet, 32) {
 				if f.retIsDeferredGeneric && tid != f.c.tNever && (tid != f.expectedRet || f.expectedRet == f.c.tUnknown || f.expectedRet == f.c.tAny) {
 					f.c.suppressesLine(s)
