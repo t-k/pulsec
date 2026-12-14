@@ -3884,40 +3884,69 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 			}
 		}
 	}
-	if len(ce.Arguments.Nodes) == 0 || !ast.IsIdentifier(ce.Expression) || !ast.IsIdentifier(ce.Arguments.Nodes[0]) {
+	predTID, method := f.c.callPredicates[ce]
+	if len(ce.Arguments.Nodes) == 0 || (!method && (!ast.IsIdentifier(ce.Expression) || ce.QuestionDotToken != nil)) {
 		return
 	}
-	v := f.vars[ce.Arguments.Nodes[0].Text()]
-	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[v.flowTID] != tkUnion {
+	arg := ce.Arguments.Nodes[0]
+	var v *irVar
+	var flow uint32
+	key := propAccessKey(arg)
+	if ast.IsIdentifier(arg) {
+		v = f.vars[arg.Text()]
+		if v == nil {
+			return
+		}
+		flow = v.flowTID
+	} else if key != "" && ast.IsPropertyAccessExpression(arg) {
+		var ok bool
+		flow, ok = f.peekPropType(arg)
+		if !ok {
+			return
+		}
+	} else {
 		return
 	}
-	name := ce.Expression.Text()
-	decl := f.c.imported[name]
-	declFile := f.c.importFile[name]
-	if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
-		decl = f.c.file.Locals[name].Declarations[0]
-		declFile = f.c.file
-	}
-	if decl == nil || declFile == nil {
+	if int(flow) >= len(f.c.arena.kinds) || f.c.arena.kinds[flow] != tkUnion {
 		return
 	}
-	fnNode := decl
-	if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
-		(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
-		fnNode = decl.Initializer()
+	if !method {
+		name := ce.Expression.Text()
+		decl := f.c.imported[name]
+		declFile := f.c.importFile[name]
+		if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
+			decl = f.c.file.Locals[name].Declarations[0]
+			declFile = f.c.file
+		}
+		if decl == nil || declFile == nil {
+			return
+		}
+		fnNode := decl
+		if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
+			(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
+			fnNode = decl.Initializer()
+		}
+		if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
+			return
+		}
+		tp := fnNode.Type().AsTypePredicateNode()
+		if v == nil {
+			params := fnNode.Parameters()
+			if len(fnNode.TypeParameters()) != 0 || len(params) != 1 || !ast.IsIdentifier(params[0].Name()) ||
+				!ast.IsIdentifier(tp.ParameterName) || tp.ParameterName.Text() != params[0].Name().Text() {
+				return
+			}
+		}
+		if tp.Type == nil || tp.AssertsModifier != nil {
+			return
+		}
+		var ok bool
+		predTID, ok = f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
+		if !ok {
+			return
+		}
 	}
-	if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
-		return
-	}
-	tp := fnNode.Type().AsTypePredicateNode()
-	if tp.Type == nil || tp.AssertsModifier != nil {
-		return
-	}
-	predTID, ok := f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
-	if !ok {
-		return
-	}
-	st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+	st, cnt := f.c.arena.dataA[flow], f.c.arena.dataB[flow]
 	var kept []uint32
 	for i := uint32(0); i < cnt; i++ {
 		m := f.c.arena.elems[st+i]
@@ -3927,6 +3956,10 @@ func (f *irFuncCtx) narrowTypePredicateCallNegated(ce *ast.CallExpression) {
 	}
 	if len(kept) > 0 && uint32(len(kept)) < cnt {
 		narrowed := f.c.addUnion(kept...)
+		if v == nil {
+			f.setPropNarrow(key, narrowed)
+			return
+		}
 		v.flowTID = narrowed
 		f.prog.emit(opNarrow, v.slot, narrowed, 0)
 	}
@@ -4071,6 +4104,13 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	narrowed := predTID
 	if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkTypeParam {
 		narrowed = f.c.addIntersection(curFlow, predTID)
+	} else if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkRecord && f.c.arena.dataB[curFlow] == 1 &&
+		f.c.arena.kinds[predTID] == tkRecord && !f.c.program.Options().NoPropertyAccessFromIndexSignature.IsTrue() {
+		// 先行する型ガードで得た文字列インデックスを保持し、明示的なプロパティを優先する。
+		start := f.c.arena.dataA[curFlow]
+		if f.c.arena.propKeys[start] == keyIndexString && f.c.arena.propTypes[start] == f.c.tUnknown {
+			narrowed = f.c.addIntersection(predTID, curFlow)
+		}
 	}
 	if int(curFlow) < len(f.c.arena.kinds) && f.c.arena.kinds[curFlow] == tkUnion {
 		st, cnt := f.c.arena.dataA[curFlow], f.c.arena.dataB[curFlow]

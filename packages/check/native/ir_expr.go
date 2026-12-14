@@ -6434,6 +6434,9 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 			}
 		} else if i < len(expectedParams) {
 			pt = expectedParams[i]
+		} else if pd.DotDotDotToken != nil && !rest && expectedParams != nil && i == len(expectedParams) && i == len(params)-1 {
+			// 固定長の文脈シグネチャで残りの引数がない場合、残余引数は空タプルになる。
+			pt = f.c.arena.addNode(tkTuple, 0, 0, uint32(len(f.c.arena.elems)), 0)
 		} else {
 			irTrace(f.c.file, "lowerFuncExpr unannotated param i=%d len(ep)=%d", i, len(expectedParams))
 			return 0, false
@@ -6458,6 +6461,8 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 				tStart := uint32(len(f.c.arena.elems))
 				f.c.arena.elems = append(f.c.arena.elems, restElems...)
 				bodyPT = f.c.arena.addNode(tkTuple, 0, 0, tStart, uint32(len(restElems)))
+				expandedRestTuple = true
+			} else if p.Type() == nil && i == len(expectedParams) {
 				expandedRestTuple = true
 			} else if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkTuple && f.c.arena.flags[pt]&flagRest == 0 {
 				tst, tcnt := f.c.arena.dataA[pt], f.c.arena.dataB[pt]

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/bundled"
 	"github.com/microsoft/typescript-go/internal/core"
 )
 
@@ -434,7 +435,18 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 			}
 		}
 		if k == tkIntersection {
-			if pt, pf, okI := c.arena.lookupProp(tid, c.internKey(name), 32); okI {
+			kid := c.internKey(name)
+			if pt, pf, okI := c.arena.lookupProp(tid, kid, 32); okI {
+				// 必須プロパティが交差型の別の構成要素でさらに絞り込まれている場合を扱う。
+				if pf&flagOptional == 0 && c.arena.kinds[pt] == tkRecord {
+					start, count := c.arena.dataA[tid], c.arena.dataB[tid]
+					for _, part := range c.arena.elems[start : start+count] {
+						if other, flags, found := c.arena.lookupProp(part, kid, 32); found && flags&flagOptional == 0 &&
+							c.arena.kinds[other] == tkIntersection && c.arena.isSubtype(other, pt, 32) {
+							return other, true
+						}
+					}
+				}
 				if pf&flagOptional != 0 {
 					pt = c.addUnion(pt, c.tUndefined)
 				}
@@ -700,7 +712,15 @@ func (c *irModuleChecker) lookupArrayProp(arrTID uint32, name string) (uint32, b
 	case "reduce", "reduceRight":
 		cbFn := c.addFuncType([]uint32{c.tAny, elTID, c.tNumber, arrTID}, 2, c.tAny, false)
 		return c.addFuncType([]uint32{cbFn, c.tAny}, 1, c.tAny, false), true
-	case "sort":
+	case "sort", "toSorted":
+		if name == "toSorted" {
+			if c.program == nil || !slices.ContainsFunc(c.program.GetSourceFiles(), func(sf *ast.SourceFile) bool {
+				return sf.FileName() == bundled.LibPath()+"/lib.es2023.array.d.ts"
+			}) {
+				return 0, false
+			}
+			arrTID = c.arena.addNode(tkArray, 0, 0, elTID, 0)
+		}
 		cmpFn := c.addFuncType([]uint32{elTID, elTID}, 2, c.tNumber, false)
 		return c.addFuncType([]uint32{c.addUnion(cmpFn, c.tUndefined)}, 0, arrTID, false), true
 	}
@@ -2548,6 +2568,9 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				}
 				if mt.QuestionToken != nil {
 					if mt.QuestionToken.Kind == ast.KindMinusToken {
+						if flags&flagOptional != 0 && !c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
+							vt = c.stripNullish(vt, irMaskUndefined)
+						}
 						flags &^= flagOptional
 					} else {
 						flags |= flagOptional
@@ -2608,6 +2631,8 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 						if _, origFl, okOrig := c.arena.lookupProp(homSrcT, kid, 16); okOrig {
 							if mt.QuestionToken == nil {
 								kfl |= origFl & flagOptional
+							} else if mt.QuestionToken.Kind == ast.KindMinusToken && mt.NameType == nil && origFl&flagOptional != 0 && !c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
+								vt = c.stripNullish(vt, irMaskUndefined)
 							}
 							if mt.ReadonlyToken == nil {
 								kfl |= origFl & flagReadonly
@@ -5598,6 +5623,7 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 	var keys, types [8]uint32
 	var flags [8]uint8
 	pKeys, pTIDs, pFlags := keys[:0], types[:0], flags[:0]
+	methodIndex := map[uint32]int{}
 	propSeen := map[uint32]bool{}
 	var strIdxVal uint32 = invalidIRID
 	for _, m := range members {
@@ -5608,7 +5634,7 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if !ok {
 				return 0, false
 			}
-			if propSeen[kid] {
+			if _, method := methodIndex[kid]; method || propSeen[kid] {
 				return 0, false
 			}
 			propSeen[kid] = true
@@ -5646,6 +5672,17 @@ func (c *irModuleChecker) lowerMembers(f *ast.SourceFile, members []*ast.Node, d
 			if ms.QuestionToken() != nil {
 				fl |= flagOptional
 			}
+			if propSeen[kid] {
+				return 0, false
+			}
+			if idx, exists := methodIndex[kid]; exists {
+				if pFlags[idx] != fl {
+					return 0, false
+				}
+				pTIDs[idx] = c.addIntersection(pTIDs[idx], ft)
+				continue
+			}
+			methodIndex[kid] = len(pKeys)
 			pKeys = append(pKeys, kid)
 			pTIDs = append(pTIDs, ft)
 			pFlags = append(pFlags, fl)
@@ -7566,6 +7603,13 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		c.currentThisPH = phSelf
 	}
 	ifaceThisTP := c.arena.addNode(tkTypeParam, 0, 0, c.internKey("this"), ifaceThisCon)
+	if hasPHSelf && len(decl.TypeParameters()) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 0 {
+		if c.activeIfaceThis == nil {
+			c.activeIfaceThis = make(map[*ast.Node]uint32)
+		}
+		c.activeIfaceThis[decl] = ifaceThisTP
+		defer delete(c.activeIfaceThis, decl)
+	}
 	c.currentThisTID = ifaceThisTP
 	defer func() {
 		c.currentThisTID = prevIfaceThis
@@ -7946,7 +7990,38 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if !valid {
 					return 0, false
 				}
-				// 未展開の循環参照や、指定されたキーが欠けたPickは継承元に使えない。
+				// 循環するPickでは同一ファイルの単独宣言から、検査済みのメソッドだけを参照する。
+				if bName == "Pick" && c.arena.kinds[src] == tkNominal && c.arena.dataB[src] == invalidIRID &&
+					args[0].Kind == ast.KindTypeReference && ast.IsIdentifier(args[0].AsTypeReferenceNode().TypeName) {
+					sym := f.Locals[args[0].AsTypeReferenceNode().TypeName.Text()]
+					if sym == nil || len(sym.Declarations) != 1 {
+						return 0, false
+					}
+					owner := sym.Declarations[0]
+					self, active := c.activeIfaceThis[owner]
+					if !active || c.resolving[owner] != src || c.arena.kinds[c.arena.dataB[self]] != tkRecord {
+						return 0, false
+					}
+					// 未処理のオーバーロードを取り落とさないよう、宣言全体で一意性を確認する。
+					for id := range ids {
+						found := false
+						for _, member := range owner.Members() {
+							if member.Name() == nil || !ast.IsIdentifier(member.Name()) {
+								return 0, false
+							}
+							if member.Name().Text() == c.keyNames[id] {
+								if found || member.Kind != ast.KindMethodSignature {
+									return 0, false
+								}
+								found = true
+							}
+						}
+						if !found {
+							return 0, false
+						}
+					}
+					src = c.arena.dataB[self]
+				}
 				bt = c.filterRecordIDs(src, ids, bName == "Pick")
 				ok = bt != src && c.arena.kinds[bt] == tkRecord && (bName != "Pick" || int(c.arena.dataB[bt]) == len(ids))
 			} else if bDecl != nil {

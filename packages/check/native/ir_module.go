@@ -157,6 +157,7 @@ type irModuleChecker struct {
 	iterYieldTypes        map[uint32]uint32
 	condCheckNarrows      map[string]uint32
 	resolving             map[*ast.Node]uint32
+	activeIfaceThis       map[*ast.Node]uint32
 	exportDeclCache       map[exportDeclKey]exportDeclVal
 	exportStarTargets     map[*ast.SourceFile][]*ast.SourceFile
 	resolvingGeneric      map[genericCacheKey]uint32
@@ -216,7 +217,7 @@ type irModuleChecker struct {
 	currentNS        *ast.Node
 	currentFuncVars  map[string]*irVar
 	localTypeAliases map[string]uint32
-	starExports      map[string]bool
+	starExports      map[string]*ast.SourceFile
 	ignoredLines     map[int]bool
 	expectErrorLines map[int]bool
 }
@@ -329,7 +330,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		builtinTypeCache:     map[string]uint32{},
 		classDefaultCache:    map[*ast.Node]uint32{},
 		classInfos:           map[string]*irClassInfo{},
-		starExports:          map[string]bool{},
+		starExports:          map[string]*ast.SourceFile{},
 		ignoredLines:         map[int]bool{},
 		expectErrorLines:     map[int]bool{},
 	}
@@ -1548,10 +1549,10 @@ func (c *irModuleChecker) checkExportDecl(stmt *ast.Node) bool {
 					if expName == "default" {
 						continue
 					}
-					if c.starExports[expName] && (c.file.Symbol == nil || c.file.Symbol.Exports[expName] == nil) {
+					if prev := c.starExports[expName]; prev != nil && prev != target && (c.file.Symbol == nil || c.file.Symbol.Exports[expName] == nil) {
 						return false
 					}
-					c.starExports[expName] = true
+					c.starExports[expName] = target
 				}
 			}
 			return true
