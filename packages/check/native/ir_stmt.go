@@ -945,7 +945,13 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			}
 		}
 		if fs.Incrementor != nil {
-			if _, ok := f.lowerExpr(fs.Incrementor, 0); !ok {
+			beforeInc := f.cloneFlow()
+			if fs.Condition != nil {
+				f.applyPositiveNarrow(fs.Condition)
+			}
+			_, okInc := f.lowerExpr(fs.Incrementor, 0)
+			f.restoreFlow(beforeInc)
+			if !okInc {
 				return false, false
 			}
 		}
@@ -1064,7 +1070,11 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				return false, false
 			}
 			isLet := (fis.Initializer.Flags & ast.NodeFlagsBlockScoped) == ast.NodeFlagsLet
-			if !f.bindPattern(ds[0].Name(), f.c.tString, isLet, depth+1) {
+			keyT := f.c.tString
+			if kt, okK := f.c.mappedKeyOf[objT]; okK {
+				keyT = f.c.internNominal("keyof", f.c.tString, kt)
+			}
+			if !f.bindPattern(ds[0].Name(), keyT, isLet, depth+1) {
 				return false, false
 			}
 			if ast.IsIdentifier(ds[0].Name()) && strings.HasPrefix(ds[0].Name().Text(), "_") {
@@ -1149,6 +1159,10 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				if sw.Expression.Kind == ast.KindTypeOfExpression {
 					for _, ce := range caseExprs {
 						f.narrowTypeofCmp(sw.Expression, ce, true)
+					}
+				} else if ast.IsPropertyAccessExpression(sw.Expression) {
+					for _, ce := range caseExprs {
+						f.narrowDiscriminatedProp(sw.Expression, ce, true)
 					}
 				}
 			} else if cl.Kind == ast.KindCaseClause {
@@ -1630,6 +1644,40 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 					}
 				}
 				if ast.IsIdentifier(tpa.Expression) && ast.IsIdentifier(tpa.Name()) {
+					if v := f.vars[tpa.Expression.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] != tkUnion {
+						if curT, okP := f.c.lookupProp(v.flowTID, tpa.Name().Text()); okP && int(curT) < len(f.c.arena.kinds) && f.c.arena.kinds[curT] == tkUnion {
+							k := tpa.Expression.Text() + "." + tpa.Name().Text()
+							tag := be.Right.Text()
+							ust, ucnt := f.c.arena.dataA[curT], f.c.arena.dataB[curT]
+							var kept []uint32
+							for ui := uint32(0); ui < ucnt; ui++ {
+								m := f.c.arena.elems[ust+ui]
+								mk := f.c.arena.kinds[m]
+								switch tag {
+								case "object":
+									if mk == tkRecord || mk == tkArray || mk == tkTuple || mk == tkNominal || mk == tkIntersection || m == f.c.tNull || m == f.c.tObject {
+										kept = append(kept, m)
+									}
+								case "string":
+									if (mk == tkPrim || mk == tkLiteral) && f.c.arena.masks[m]&irMaskString != 0 {
+										kept = append(kept, m)
+									}
+								case "number":
+									if (mk == tkPrim || mk == tkLiteral) && f.c.arena.masks[m]&irMaskNumber != 0 {
+										kept = append(kept, m)
+									}
+								case "function":
+									if mk == tkFunction {
+										kept = append(kept, m)
+									}
+								}
+							}
+							if len(kept) > 0 && uint32(len(kept)) < ucnt {
+								f.setPropNarrow(k, f.c.addUnion(kept...))
+								return
+							}
+						}
+					}
 					if v := f.vars[tpa.Expression.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
 						tag := be.Right.Text()
 						ust, ucnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
@@ -1859,21 +1907,46 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 			f.narrowTypeofCmp(be.Left, be.Right, true)
 			f.narrowTypeofCmp(be.Right, be.Left, true)
 		}
-		if be.OperatorToken.Kind == ast.KindInKeyword && ast.IsStringLiteral(be.Left) && ast.IsIdentifier(be.Right) {
-			if v := f.vars[be.Right.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
-				pk := f.c.internKey(be.Left.Text())
-				st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
-				var kept []uint32
-				for i := uint32(0); i < cnt; i++ {
-					m := f.c.arena.elems[st+i]
-					if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
-						kept = append(kept, m)
+		if be.OperatorToken.Kind == ast.KindInKeyword && ast.IsStringLiteral(be.Left) {
+			pk := f.c.internKey(be.Left.Text())
+			if ast.IsIdentifier(be.Right) {
+				if v := f.vars[be.Right.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+					st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+					var kept []uint32
+					for i := uint32(0); i < cnt; i++ {
+						m := f.c.arena.elems[st+i]
+						if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) == 0 {
+						v.flowTID = f.c.tNever
+						f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
+					} else if uint32(len(kept)) < cnt {
+						narrowed := f.c.addUnion(kept...)
+						v.flowTID = narrowed
+						f.prog.emit(opNarrow, v.slot, narrowed, 0)
 					}
 				}
-				if len(kept) > 0 && uint32(len(kept)) < cnt {
-					narrowed := f.c.addUnion(kept...)
-					v.flowTID = narrowed
-					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			} else if key := propAccessKey(be.Right); key != "" {
+				if curT, ok := f.peekPropType(be.Right); ok && int(curT) < len(f.c.arena.kinds) {
+					if f.c.arena.kinds[curT] == tkUnion {
+						st, cnt := f.c.arena.dataA[curT], f.c.arena.dataB[curT]
+						var kept []uint32
+						for i := uint32(0); i < cnt; i++ {
+							m := f.c.arena.elems[st+i]
+							if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
+								kept = append(kept, m)
+							}
+						}
+						if len(kept) == 0 {
+							f.setPropNarrow(key, f.c.tNever)
+						} else if uint32(len(kept)) < cnt {
+							f.setPropNarrow(key, f.c.addUnion(kept...))
+						}
+					} else if _, pf, hasP := f.c.arena.lookupProp(curT, pk, 32); hasP && pf&flagOptional == 0 {
+						f.setPropNarrow(key, f.c.tNever)
+					}
 				}
 			}
 		}
@@ -2354,21 +2427,46 @@ func (f *irFuncCtx) applyNegatedNarrow(cond *ast.Node) {
 				f.narrowDiscriminatedProp(be.Right, be.Left, false)
 			}
 		}
-		if be.OperatorToken.Kind == ast.KindInKeyword && ast.IsStringLiteral(be.Left) && ast.IsIdentifier(be.Right) {
-			if v := f.vars[be.Right.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
-				pk := f.c.internKey(be.Left.Text())
-				st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
-				var kept []uint32
-				for i := uint32(0); i < cnt; i++ {
-					m := f.c.arena.elems[st+i]
-					if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
-						kept = append(kept, m)
+		if be.OperatorToken.Kind == ast.KindInKeyword && ast.IsStringLiteral(be.Left) {
+			pk := f.c.internKey(be.Left.Text())
+			if ast.IsIdentifier(be.Right) {
+				if v := f.vars[be.Right.Text()]; v != nil && int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkUnion {
+					st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
+					var kept []uint32
+					for i := uint32(0); i < cnt; i++ {
+						m := f.c.arena.elems[st+i]
+						if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
+							kept = append(kept, m)
+						}
+					}
+					if len(kept) == 0 {
+						v.flowTID = f.c.tNever
+						f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
+					} else if uint32(len(kept)) < cnt {
+						narrowed := f.c.addUnion(kept...)
+						v.flowTID = narrowed
+						f.prog.emit(opNarrow, v.slot, narrowed, 0)
 					}
 				}
-				if len(kept) > 0 && uint32(len(kept)) < cnt {
-					narrowed := f.c.addUnion(kept...)
-					v.flowTID = narrowed
-					f.prog.emit(opNarrow, v.slot, narrowed, 0)
+			} else if key := propAccessKey(be.Right); key != "" {
+				if curT, ok := f.peekPropType(be.Right); ok && int(curT) < len(f.c.arena.kinds) {
+					if f.c.arena.kinds[curT] == tkUnion {
+						st, cnt := f.c.arena.dataA[curT], f.c.arena.dataB[curT]
+						var kept []uint32
+						for i := uint32(0); i < cnt; i++ {
+							m := f.c.arena.elems[st+i]
+							if _, pf, hasP := f.c.arena.lookupProp(m, pk, 32); !hasP || pf&flagOptional != 0 {
+								kept = append(kept, m)
+							}
+						}
+						if len(kept) == 0 {
+							f.setPropNarrow(key, f.c.tNever)
+						} else if uint32(len(kept)) < cnt {
+							f.setPropNarrow(key, f.c.addUnion(kept...))
+						}
+					} else if _, pf, hasP := f.c.arena.lookupProp(curT, pk, 32); hasP && pf&flagOptional == 0 {
+						f.setPropNarrow(key, f.c.tNever)
+					}
 				}
 			}
 		}
@@ -2496,7 +2594,7 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 			}
 		}
 	}
-	if int(unionTID) >= len(f.c.arena.kinds) || f.c.arena.kinds[unionTID] != tkUnion {
+	if int(unionTID) >= len(f.c.arena.kinds) || (f.c.arena.kinds[unionTID] != tkUnion && !(negated && f.c.arena.kinds[unionTID] == tkRecord)) {
 		return
 	}
 	var litTID uint32
@@ -2534,7 +2632,6 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		return
 	}
 	propName := paNode.Name().Text()
-	st, cnt := f.c.arena.dataA[unionTID], f.c.arena.dataB[unionTID]
 	var flatMembers []uint32
 	var flattenU func(uint32, int)
 	flattenU = func(tid uint32, d int) {
@@ -2554,9 +2651,7 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		}
 		flatMembers = append(flatMembers, tid)
 	}
-	for i := uint32(0); i < cnt; i++ {
-		flattenU(f.c.arena.elems[st+i], 0)
-	}
+	flattenU(unionTID, 0)
 	var kept []uint32
 	for _, m := range flatMembers {
 		pt, ok := f.c.lookupProp(m, propName)
@@ -2576,6 +2671,11 @@ func (f *irFuncCtx) narrowDiscriminatedProp(paNode, lit *ast.Node, negated bool)
 		} else if overlaps {
 			kept = append(kept, m)
 		}
+	}
+	if len(kept) == 0 && negated {
+		v.flowTID = f.c.tNever
+		f.prog.emit(opNarrow, v.slot, f.c.tNever, 0)
+		return
 	}
 	if len(kept) > 0 {
 		narrowed := f.c.addUnion(kept...)

@@ -3679,6 +3679,13 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						allKnownUpfront = false
 						break
 					}
+					if i >= len(explicitArgs) && retInferred[tp.Name().Text()] != 0 && tpDecl.Constraint != nil {
+						if ct, okC := f.c.lowerTypeNode(fnFile, tpDecl.Constraint, 0); okC && !f.c.arena.isSubtype(retInferred[tp.Name().Text()], ct, 32) {
+							delete(retInferred, tp.Name().Text())
+							allKnownUpfront = false
+							break
+						}
+					}
 				}
 			}
 			var argTIDs []uint32

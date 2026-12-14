@@ -140,6 +140,7 @@ type irModuleChecker struct {
 	tThisParam   uint32
 	predTargets  map[uint32]uint32
 	keyofCache       map[uint32]uint32
+	mappedKeyOf      map[uint32]uint32
 	currentNS        *ast.Node
 	currentFuncVars  map[string]*irVar
 	localTypeAliases map[string]uint32
@@ -165,6 +166,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		genericCache: map[genericCacheKey]uint32{},
 		predTargets:  map[uint32]uint32{},
 		keyofCache:   map[uint32]uint32{},
+		mappedKeyOf:  map[uint32]uint32{},
 		resolving:        map[*ast.Node]uint32{},
 		exportDeclCache:    map[exportDeclKey]exportDeclVal{},
 		exportStarTargets:  map[*ast.SourceFile][]*ast.SourceFile{},
@@ -2728,15 +2730,17 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "Number":
 		numFn := c.addFuncType([]uint32{c.tUnknown}, 0, c.tNumber, false)
 		numObj := c.addRecord(
-			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "NaN", "MAX_VALUE", "MIN_VALUE", "EPSILON"},
+			[]string{"isInteger", "isFinite", "isNaN", "isSafeInteger", "parseInt", "parseFloat", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "NaN", "MAX_VALUE", "MIN_VALUE", "EPSILON"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
+				c.addFuncType([]uint32{c.tString, c.addUnion(c.tNumber, c.tUndefined)}, 1, c.tNumber, false),
+				c.addFuncType([]uint32{c.tString}, 1, c.tNumber, false),
 				c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber,
 			},
-			make([]uint8, 12),
+			make([]uint8, 14),
 		)
 		tid = c.addIntersection(numFn, numObj)
 	case "BigInt":

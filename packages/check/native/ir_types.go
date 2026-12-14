@@ -1655,8 +1655,12 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if !ok {
 			return 0, false
 		}
+		var mappedKeyOfTarget uint32 = invalidIRID
 		if mt.NameType == nil && tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
 			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && int(targetT) < len(c.arena.kinds) {
+				if c.arena.kinds[targetT] == tkTypeParam {
+					mappedKeyOfTarget = targetT
+				}
 				eff := targetT
 				if c.arena.kinds[eff] == tkTypeParam && c.arena.dataB[eff] != invalidIRID {
 					eff = c.arena.dataB[eff]
@@ -1680,7 +1684,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 			}
 		}
-		return c.addRecordKeys([]uint32{keyIndexString}, []uint32{vt}, []uint8{0}), true
+		recT := c.addRecordKeys([]uint32{keyIndexString}, []uint32{vt}, []uint8{0})
+		if mappedKeyOfTarget != invalidIRID {
+			c.mappedKeyOf[recT] = mappedKeyOfTarget
+		}
+		return recT, true
 	case ast.KindTemplateLiteralType:
 		tlt := n.AsTemplateLiteralTypeNode()
 		for _, span := range tlt.TemplateSpans.Nodes {
@@ -4090,6 +4098,20 @@ func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32
 			}
 			if f == c.file {
 				c.importUsed[idName] = true
+				if vt := c.moduleVals[idName]; vt != 0 && int(vt) < len(c.arena.kinds) && c.arena.kinds[vt] == tkLiteral &&
+					(c.arena.masks[vt] == irMaskString || c.arena.masks[vt] == irMaskNumber) {
+					return c.arena.dataA[vt], true
+				}
+			}
+			if sym := f.Locals[idName]; sym != nil {
+				for _, d := range sym.Declarations {
+					if ast.IsVariableDeclaration(d) && d.Parent != nil && d.Parent.Flags&ast.NodeFlagsConst != 0 {
+						init := d.AsVariableDeclaration().Initializer
+						if init != nil && (ast.IsStringLiteral(init) || ast.IsNumericLiteral(init)) {
+							return c.internKey(init.Text()), true
+						}
+					}
+				}
 			}
 			return c.internKey("sym:" + idName), true
 		}
@@ -4110,8 +4132,18 @@ func (c *irModuleChecker) memberKeyID(f *ast.SourceFile, name *ast.Node) (uint32
 						}
 					}
 					if nsFile != nil {
-						if d, _ := c.resolveExportDecl(nsFile, propName, 0); d == nil {
+						d, _ := c.resolveExportDecl(nsFile, propName, 0)
+						if d == nil {
 							return 0, false
+						}
+						if ast.IsVariableDeclaration(d) && d.Parent != nil && d.Parent.Flags&ast.NodeFlagsConst != 0 {
+							init := d.AsVariableDeclaration().Initializer
+							if init != nil && (ast.IsStringLiteral(init) || ast.IsNumericLiteral(init)) {
+								if f == c.file {
+									c.importUsed[nsName] = true
+								}
+								return c.internKey(init.Text()), true
+							}
 						}
 					}
 				}
