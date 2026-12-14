@@ -710,6 +710,9 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 		if tid, ok := f.c.lookupBuiltinGlobal(name); ok {
 			return tid, true
 		}
+		if d, sf := f.c.resolveAmbientDecl("var:" + name); d != nil {
+			return f.c.lowerTypeNode(sf, d.Type(), 0)
+		}
 	}
 	return 0, false
 }

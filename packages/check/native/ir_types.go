@@ -1194,6 +1194,88 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 	return checked, true
 }
 
+func (c *irModuleChecker) lowerMappedIndex(f *ast.SourceFile, obj, index *ast.Node, depth int) (uint32, bool) {
+	mt := obj.AsMappedTypeNode()
+	tp := mt.TypeParameter.AsTypeParameterDeclaration()
+	if mt.NameType != nil || mt.Type == nil || tp.Constraint == nil {
+		return 0, false
+	}
+	domain, ok := c.lowerTypeNode(f, tp.Constraint, depth+1)
+	if !ok {
+		return 0, false
+	}
+	if domain == c.tNever {
+		return c.tNever, true
+	}
+	if !c.symbolicMappedDomain(domain) {
+		return 0, false
+	}
+	idx, ok := c.lowerTypeNode(f, index, depth+1)
+	if !ok {
+		return 0, false
+	}
+	if idx == c.tNever {
+		return c.tNever, true
+	}
+	if idx == c.tAny || (idx != domain && !c.arena.isSubtype(idx, domain, 32)) {
+		return 0, false
+	}
+	// キーが列挙できない場合は添字を束縛して値の型だけを評価する。
+	prev, env := c.typeParamEnv, c.copyTypeEnv()
+	name := mt.TypeParameter.Name().Text()
+	keys := []uint32{idx}
+	if c.arena.kinds[idx] == tkUnion {
+		// string | number | symbol（keyof any 等）や巨大アリーナ時は分配せず一括評価して指数展開を防ぐ。
+		start, count := c.arena.dataA[idx], c.arena.dataB[idx]
+		allPrim := count > 0
+		for _, m := range c.arena.elems[start : start+count] {
+			if c.arena.kinds[m] != tkPrim {
+				allPrim = false
+				break
+			}
+		}
+		if !allPrim && count <= 16 {
+			keys = append([]uint32(nil), c.arena.elems[start:start+count]...)
+		}
+	}
+	c.typeParamEnv = env
+	values := make([]uint32, 0, len(keys))
+	for _, key := range keys {
+		env[name] = key
+		v, lowered := c.lowerTypeNode(f, mt.Type, depth+1)
+		if !lowered {
+			break
+		}
+		values = append(values, v)
+	}
+	c.typeParamEnv = prev
+	c.envPool = append(c.envPool, env)
+	if len(values) == len(keys) && len(values) != 0 {
+		value := c.addUnion(values...)
+		if mt.QuestionToken != nil && mt.QuestionToken.Kind != ast.KindMinusToken {
+			value = c.addUnion(value, c.tUndefined)
+		}
+		return value, true
+	}
+	return 0, false
+}
+
+func (c *irModuleChecker) symbolicMappedDomain(domain uint32) bool {
+	if domain == c.tAny || !c.arena.isSubtype(domain, c.addUnion(c.tString, c.tNumber, c.tSymbol), 32) {
+		return false
+	}
+	if c.arena.kinds[domain] == tkUnion {
+		start, count := c.arena.dataA[domain], c.arena.dataB[domain]
+		for _, key := range c.arena.elems[start : start+count] {
+			if c.arena.kinds[key] != tkLiteral {
+				return true
+			}
+		}
+		return false
+	}
+	return domain == c.tString || domain == c.tNumber || domain == c.tSymbol || c.containsTypeParam(domain)
+}
+
 // inferによる追加や上書きを外側の環境から隔離し、再帰から戻った辞書だけを再利用する。
 func (c *irModuleChecker) copyTypeEnv() map[string]uint32 {
 	var env map[string]uint32
@@ -2463,17 +2545,17 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 	return c.addRecordKeys(pKeys, pTIDs, pFlags), true
 			}
 		}
-		// Mapped type key domain MUST be assignable to PropertyKey (string | number | symbol).
-		propKeyT := c.addUnion(c.tString, c.tNumber, c.tSymbol)
-		if !c.arena.isSubtype(keyDomain, propKeyT, 32) {
-			return 0, false
-		}
-		// Generic / symbolic mapped type: validate value type under K <: keyDomain.
+		// as句の入力にはオブジェクトも使えるため、変換後のキーを検証する。
 		newEnv[kName] = c.internTypeParam(c.internKey("mp:"+kName), keyDomain)
+		outputDomain := keyDomain
 		if mt.NameType != nil {
-			if _, ok := c.lowerTypeNode(f, mt.NameType, depth+1); !ok {
+			outputDomain, ok = c.lowerTypeNode(f, mt.NameType, depth+1)
+			if !ok {
 				return 0, false
 			}
+		}
+		if !c.arena.isSubtype(outputDomain, c.addUnion(c.tString, c.tNumber, c.tSymbol), 32) {
+			return 0, false
 		}
 		vt, ok := c.lowerTypeNode(f, mt.Type, depth+1)
 		if !ok {
@@ -2568,6 +2650,15 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			}
 		}
 		ia := n.AsIndexedAccessTypeNode()
+		obj := ia.ObjectType
+		for obj.Kind == ast.KindParenthesizedType {
+			obj = obj.AsParenthesizedTypeNode().Type
+		}
+		if obj.Kind == ast.KindMappedType {
+			if value, ok := c.lowerMappedIndex(f, obj, ia.IndexType, depth); ok {
+				return value, true
+			}
+		}
 		objT, ok1 := c.lowerTypeNode(f, ia.ObjectType, depth+1)
 		idxT, ok2 := c.lowerTypeNode(f, ia.IndexType, depth+1)
 		if !ok1 || !ok2 {
@@ -5868,28 +5959,10 @@ func collectStringLiteralKeys(n *ast.Node) (map[string]bool, bool) {
 }
 
 func (c *irModuleChecker) resolveAmbientDecl(name string) (*ast.Node, *ast.SourceFile) {
-	if c.sharedAmb != nil {
-		return c.sharedAmb.lookup(c.program, name)
+	if c.sharedAmb == nil {
+		c.sharedAmb = &sharedAmbientIndex{}
 	}
-	if c.ambientDecls == nil {
-		c.ambientDecls = map[string]*ast.Node{}
-		c.ambientFiles = map[string]*ast.SourceFile{}
-		for _, sf := range c.program.GetSourceFiles() {
-			if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
-				continue
-			}
-			for _, stmt := range sf.Statements.Nodes {
-				if (stmt.Kind == ast.KindInterfaceDeclaration || stmt.Kind == ast.KindTypeAliasDeclaration) && stmt.Name() != nil {
-					n := stmt.Name().Text()
-					if c.ambientDecls[n] == nil {
-						c.ambientDecls[n] = stmt
-						c.ambientFiles[n] = sf
-					}
-				}
-			}
-		}
-	}
-	return c.ambientDecls[name], c.ambientFiles[name]
+	return c.sharedAmb.lookup(c.program, name)
 }
 
 func (c *irModuleChecker) isExportTypeOnly(target *ast.SourceFile, name string, depth int) bool {
@@ -6330,6 +6403,23 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		((callerFile != c.file && (decl.Kind == ast.KindClassDeclaration || (decl.Kind == ast.KindInterfaceDeclaration && (len(typeArgs) == 0 || len(decl.Members()) >= 20 || c.resolvingDeclCnt[decl] >= 2)))) ||
 			(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) >= 20 && depth > 4)) {
 		return prev, true
+	}
+	// 外部モジュール内の巨大インターフェース/クラスが深く連鎖展開されアリーナが肥大化した場合のみ名目型で打ち切る。
+	// 型引数に infer 型が含まれる場合も含めて先に型引数を評価し、推論変数の束縛と arg0 を保持する。
+	if callerFile != c.file && declFile != c.file &&
+		(decl.Kind == ast.KindInterfaceDeclaration || decl.Kind == ast.KindClassDeclaration) &&
+		len(decl.Members()) >= 15 && (c.inForeignMethodSig >= 3 || len(c.arena.kinds) > 98304) {
+		arg0 := uint32(invalidIRID)
+		for i, ta := range typeArgs {
+			tArg, okA := c.lowerTypeNode(callerFile, ta, depth+1)
+			if !okA {
+				return 0, false
+			}
+			if i == 0 {
+				arg0 = tArg
+			}
+		}
+		return c.internNominal(name, c.tObject, arg0), true
 	}
 	// Generic type parameter binding if typeArgs are provided.
 	var tps []*ast.Node
@@ -7363,7 +7453,13 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 						}
 						setThisCon = true
 					}
+					if file != c.file {
+						c.inForeignMethodSig++
+					}
 					ft, ok = c.lowerSignatureType(file, m, ms.Type, depth+1)
+					if file != c.file {
+						c.inForeignMethodSig--
+					}
 					if ok && pureMethod && c.cycleBreakGen == 0 {
 						if c.methodSigCache == nil {
 							c.methodSigCache = make(map[*ast.Node]uint32, 64)

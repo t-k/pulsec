@@ -152,6 +152,7 @@ type irModuleChecker struct {
 	resolvingGeneric   map[genericCacheKey]uint32
 	resolvingDeclCnt   map[*ast.Node]int
 	resolvingOuterIsTP map[*ast.Node]bool
+	inForeignMethodSig int
 	directAlias    map[*ast.Node]int
 	guardedDepth   int
 	valCache       map[*ast.Node]uint32
@@ -173,8 +174,6 @@ type irModuleChecker struct {
 	classDefaultCache    map[*ast.Node]uint32
 	classInfos     map[string]*irClassInfo
 	sharedAmb      *sharedAmbientIndex
-	ambientDecls   map[string]*ast.Node
-	ambientFiles   map[string]*ast.SourceFile
 	currentThisTID uint32
 	currentThisPH  uint32
 
@@ -694,21 +693,39 @@ func (s *sharedAmbientIndex) lookup(p *compiler.Program, name string) (*ast.Node
 		s.decls = make(map[string]*ast.Node, 2048)
 		s.files = make(map[string]*ast.SourceFile, 2048)
 		for _, sf := range p.GetSourceFiles() {
-			if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
-				continue
-			}
+			globalFile := sf.IsDeclarationFile && !ast.IsExternalModule(sf)
 			for _, stmt := range sf.Statements.Nodes {
-				if (stmt.Kind == ast.KindInterfaceDeclaration || stmt.Kind == ast.KindTypeAliasDeclaration) && stmt.Name() != nil {
-					n := stmt.Name().Text()
-					if s.decls[n] == nil {
-						s.decls[n] = stmt
-						s.files[n] = sf
+				if stmt.Kind == ast.KindModuleDeclaration && ast.IsGlobalScopeAugmentation(stmt) && ast.IsExternalModule(sf) {
+					body := stmt.AsModuleDeclaration().Body
+					if body != nil && body.Kind == ast.KindModuleBlock {
+						for _, member := range body.AsModuleBlock().Statements.Nodes {
+							s.indexGlobal(sf, member)
+						}
 					}
+				} else if globalFile && stmt.Kind != ast.KindVariableStatement {
+					s.indexGlobal(sf, stmt)
 				}
 			}
 		}
 	})
 	return s.decls[name], s.files[name]
+}
+
+func (s *sharedAmbientIndex) indexGlobal(sf *ast.SourceFile, stmt *ast.Node) {
+	switch stmt.Kind {
+	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
+		name := stmt.Name().Text()
+		if s.decls[name] == nil {
+			s.decls[name], s.files[name] = stmt, sf
+		}
+	case ast.KindVariableStatement:
+		for _, d := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if ast.IsIdentifier(d.Name()) && d.Type() != nil {
+				name := "var:" + d.Name().Text()
+				s.decls[name], s.files[name] = d, sf
+			}
+		}
+	}
 }
 
 func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames, sharedAmb *sharedAmbientIndex) bool {
@@ -2776,7 +2793,7 @@ func (c *irModuleChecker) lowerEnumValueType(decl *ast.Node) (uint32, bool) {
 
 func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, modCtx *irFuncCtx, reqUse uint32) bool {
 	if decl == nil || decl.Kind != ast.KindModuleDeclaration || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) ||
-		ast.IsGlobalScopeAugmentation(decl) || decl.Name().Text() == "global" {
+		(ast.IsGlobalScopeAugmentation(decl) && (!ast.IsExternalModule(f) || !hasModifier(decl, ast.KindDeclareKeyword))) {
 		return false
 	}
 	body := decl.AsModuleDeclaration().Body
@@ -2786,7 +2803,7 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 	prevNS := c.currentNS
 	c.currentNS = decl
 	defer func() { c.currentNS = prevNS }()
-	isAmbient := hasModifier(decl, ast.KindDeclareKeyword)
+	isAmbient := ast.IsGlobalScopeAugmentation(decl) || hasModifier(decl, ast.KindDeclareKeyword)
 	savedVals := make(map[string]uint32, len(c.moduleVals))
 	for k, v := range c.moduleVals {
 		savedVals[k] = v
@@ -2863,10 +2880,21 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			c.moduleVals[stmt.Name().Text()] = ft
 			nsValStmts = append(nsValStmts, stmt)
 		case ast.KindVariableStatement:
-			if isAmbient {
-				return false
-			}
 			dl := stmt.AsVariableStatement().DeclarationList
+			if isAmbient {
+				if !ast.IsGlobalScopeAugmentation(decl) {
+					return false
+				}
+				for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+					if !ast.IsIdentifier(d.Name()) || d.Type() == nil || d.Initializer() != nil {
+						return false
+					}
+					if _, ok := c.lowerTypeNode(f, d.Type(), 0); !ok {
+						return false
+					}
+				}
+				continue
+			}
 			for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
 				if !ast.IsIdentifier(d.Name()) {
 					return false
