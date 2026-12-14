@@ -67,6 +67,7 @@ type tpCacheKey struct {
 }
 
 type genericCacheKey struct {
+	direct                 bool
 	decl                   *ast.Node
 	n                      int
 	a0, a1, a2, a3, a4, a5 uint32
@@ -138,6 +139,7 @@ type irModuleChecker struct {
 	callPredicates        map[*ast.CallExpression]uint32
 	thisPredTargets       map[uint32]uint32
 	cycleBreakGen         int
+	deferredInstances     map[uint32]interfaceInstance
 	importedClassInstances map[uint32]interfaceInstance
 	genericCache          map[genericCacheKey]uint32
 	unaryInstances        map[*ast.Node]map[uint32]uint32

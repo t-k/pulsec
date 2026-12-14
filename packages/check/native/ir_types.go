@@ -1618,6 +1618,75 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		if !ok1 {
 			return 0, false
 		}
+		// 文字列リテラルと具体化されたオブジェクトの合併では、各要素ごとに条件型を評価する。
+		if c.arena.kinds[checkT] == tkUnion && c.arena.dataB[checkT] <= 16 && ct.CheckType.Kind == ast.KindTypeReference && len(ct.CheckType.TypeArguments()) == 0 && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) && (ct.ExtendsType.Kind == ast.KindStringKeyword || ct.ExtendsType.Kind == ast.KindTemplateLiteralType) {
+			name := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+			members := c.arena.elems[c.arena.dataA[checkT] : c.arena.dataA[checkT]+c.arena.dataB[checkT]]
+			if prevEnv[name] == checkT && slices.ContainsFunc(members, func(m uint32) bool { return c.arena.kinds[m] == tkLiteral && c.arena.masks[m] == irMaskString }) && slices.ContainsFunc(members, func(m uint32) bool { return c.interfaceInstanceAt(m).decl != nil }) {
+				var results []uint32
+				for _, m := range members {
+					newEnv[name] = m
+					r, valid := c.lowerTypeNode(f, n, depth+1)
+					if !valid {
+						return 0, false
+					}
+					results = append(results, r)
+				}
+				return c.addUnion(results...), true
+			}
+		}
+		// 単一要素のタプルでも、区切り文字が明確なら文字列からinferを束縛できる。
+		pattern, subject := ct.ExtendsType, checkT
+		if pattern.Kind == ast.KindTupleType && len(pattern.AsTupleTypeNode().Elements.Nodes) == 1 && c.arena.kinds[subject] == tkTuple && c.arena.dataB[subject] == 1 && c.arena.flags[subject] == 0 {
+			pattern = pattern.AsTupleTypeNode().Elements.Nodes[0]
+			subject = c.arena.elems[c.arena.dataA[subject]]
+		}
+		if pattern.Kind == ast.KindTemplateLiteralType && (c.arena.kinds[subject] == tkArray || c.interfaceInstanceAt(subject).decl != nil && !c.arena.isSubtype(subject, c.tString, 32)) {
+			return c.lowerTypeNode(f, ct.FalseType, depth+1)
+		}
+		if pattern.Kind == ast.KindTemplateLiteralType && c.arena.kinds[subject] == tkLiteral && c.arena.masks[subject] == irMaskString {
+			t := pattern.AsTemplateLiteralTypeNode()
+			spans := t.TemplateSpans.Nodes
+			supported := true
+			for i, node := range spans {
+				sp := node.AsTemplateLiteralTypeSpan()
+				if (sp.Type.Kind != ast.KindStringKeyword && (sp.Type.Kind != ast.KindInferType || sp.Type.AsInferTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint != nil)) || i+1 < len(spans) && sp.Literal.Text() == "" {
+					supported = false
+					break
+				}
+			}
+			if supported {
+				bindings := map[string]uint32{}
+				rest, match := strings.CutPrefix(c.keyNames[c.arena.dataA[subject]], t.Head.Text())
+				for i, node := range spans {
+					if !match {
+						break
+					}
+					sp := node.AsTemplateLiteralTypeSpan()
+					var part string
+					if i+1 == len(spans) {
+						part, match = strings.CutSuffix(rest, sp.Literal.Text())
+					} else {
+						part, rest, match = strings.Cut(rest, sp.Literal.Text())
+					}
+					if sp.Type.Kind == ast.KindInferType {
+						key := sp.Type.AsInferTypeNode().TypeParameter.Name().Text()
+						v := c.addStringLiteral(part)
+						if old, found := bindings[key]; found {
+							v = c.addUnion(old, v)
+						}
+						bindings[key] = v
+					}
+				}
+				if match {
+					for k, v := range bindings {
+						newEnv[k] = v
+					}
+					return c.lowerTypeNode(f, ct.TrueType, depth+1)
+				}
+				return c.lowerTypeNode(f, ct.FalseType, depth+1)
+			}
+		}
 		if reshaped, ok := c.reshapeIndexedFunction(ct, checkT); ok {
 			return reshaped, true
 		}
@@ -1734,7 +1803,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			}
 		}
 		// 配列と固定長タプルではReadonlyArray<infer I>の要素型を直接束縛できる。
-		if f != nil && ct.FalseType.Kind == ast.KindNeverKeyword && ct.ExtendsType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) &&
+		if f != nil && ct.ExtendsType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) &&
 			ct.ExtendsType.AsTypeReferenceNode().TypeName.Text() == "ReadonlyArray" && f.Locals["ReadonlyArray"] == nil &&
 			len(ct.ExtendsType.TypeArguments()) == 1 && ct.ExtendsType.TypeArguments()[0].Kind == ast.KindInferType &&
 			(c.arena.kinds[checkT] == tkArray || (c.arena.kinds[checkT] == tkTuple && c.arena.flags[checkT]&flagOptional == 0)) {
@@ -1789,6 +1858,108 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		extT, ok2 := c.lowerTypeNode(f, ct.ExtendsType, depth+1)
 		if !ok2 {
 			return 0, false
+		}
+		// コールバックの引数を反変方向で照合してから、戻り値の具体化に含まれるinferを束縛する。
+		if ct.ExtendsType.Kind == ast.KindFunctionType && len(ct.ExtendsType.TypeParameters()) == 0 && len(c.fnTypeParams[checkT]) == 0 && c.arena.kinds[checkT] == tkFunction && c.arena.kinds[extT] == tkFunction && ct.ExtendsType.Type() != nil && ct.ExtendsType.Type().Kind == ast.KindTypeReference && len(ct.ExtendsType.Type().TypeArguments()) == 2 {
+			r := c.arena.elems[c.arena.dataA[checkT]+c.arena.dataB[checkT]]
+			st, n := c.arena.dataA[extT], c.arena.dataB[extT]
+			inst := c.interfaceInstanceAt(r)
+			if inst.decl != nil && len(inst.args) == 2 && c.interfaceInstanceAt(c.arena.elems[st+n]).decl == inst.decl && c.arena.isSubtype(checkT, c.addFuncType(c.arena.elems[st:st+n], c.arena.masks[extT], r, c.arena.flags[extT]&flagRest != 0), 32) {
+				for i, arg := range ct.ExtendsType.Type().TypeArguments() {
+					if arg.Kind == ast.KindInferType && arg.AsInferTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint == nil && ct.ExtendsType.Type().TypeArguments()[1-i].Kind == ast.KindAnyKeyword {
+						newEnv[arg.AsInferTypeNode().TypeParameter.Name().Text()] = inst.args[i]
+						return c.lowerTypeNode(f, ct.TrueType, depth+1)
+					}
+				}
+			}
+		}
+		if ct.ExtendsType.Kind == ast.KindTypeReference && len(ct.ExtendsType.TypeArguments()) == 2 && c.interfaceInstanceAt(checkT).decl != nil && c.interfaceInstanceAt(extT).decl != nil {
+			for _, base := range c.interfaceBases[checkT] {
+				inst := c.interfaceInstanceAt(base)
+				if inst.decl != c.interfaceInstanceAt(extT).decl || len(inst.args) != 2 {
+					continue
+				}
+				valid := true
+				bindings := map[string]uint32{}
+				for i, arg := range ct.ExtendsType.TypeArguments() {
+					if arg.Kind == ast.KindAnyKeyword {
+						continue
+					}
+					if arg.Kind != ast.KindInferType {
+						valid = false
+						break
+					}
+					tp := arg.AsInferTypeNode().TypeParameter
+					if tp.AsTypeParameterDeclaration().Constraint != nil {
+						valid = false
+						break
+					}
+					if x, ok := bindings[tp.Name().Text()]; ok && x != inst.args[i] {
+						valid = false
+						break
+					}
+					bindings[tp.Name().Text()] = inst.args[i]
+				}
+				if valid && len(bindings) > 0 {
+					for k, v := range bindings {
+						newEnv[k] = v
+					}
+					return c.lowerTypeNode(f, ct.TrueType, depth+1)
+				}
+			}
+		}
+		if c.arena.kinds[checkT] == tkFunction && ct.ExtendsType.Kind == ast.KindFunctionType && ct.ExtendsType.Type() != nil && ct.ExtendsType.Type().Kind == ast.KindInferType && c.arena.kinds[extT] == tkFunction && len(c.fnTypeParams[checkT]) == 0 {
+			param := ct.ExtendsType.Type().AsInferTypeNode().TypeParameter
+			if param.AsTypeParameterDeclaration().Constraint == nil {
+				r := c.arena.elems[c.arena.dataA[checkT]+c.arena.dataB[checkT]]
+				st, n := c.arena.dataA[extT], c.arena.dataB[extT]
+				sig := c.addFuncType(c.arena.elems[st:st+n], c.arena.masks[extT], r, c.arena.flags[extT]&flagRest != 0)
+				if c.arena.isSubtype(checkT, sig, 32) {
+					newEnv[param.Name().Text()] = r
+					return c.lowerTypeNode(f, ct.TrueType, depth+1)
+				}
+			}
+		}
+		// 合併の各枝が同じ型変数を返す場合、継承元に記録された具体的な型引数を集める。
+		if ct.ExtendsType.Kind == ast.KindUnionType && ct.TrueType.Kind == ast.KindTypeReference && len(ct.TrueType.TypeArguments()) == 0 && ast.IsIdentifier(ct.TrueType.AsTypeReferenceNode().TypeName) && c.interfaceInstanceAt(checkT).decl != nil {
+			name := ct.TrueType.AsTypeReferenceNode().TypeName.Text()
+			var candidates []uint32
+			for _, node := range ct.ExtendsType.AsUnionTypeNode().Types.Nodes {
+				if node.Kind != ast.KindTypeReference || len(node.TypeArguments()) != 1 || node.TypeArguments()[0].Kind != ast.KindInferType {
+					candidates = nil
+					break
+				}
+				param := node.TypeArguments()[0].AsInferTypeNode().TypeParameter
+				if param.Name().Text() != name || param.AsTypeParameterDeclaration().Constraint != nil {
+					candidates = nil
+					break
+				}
+				pat, ok := c.lowerTypeNode(f, node, depth+1)
+				if !ok || c.interfaceInstanceAt(pat).decl == nil {
+					candidates = nil
+					break
+				}
+				seen := map[uint32]bool{}
+				var collect func(uint32)
+				collect = func(t uint32) {
+					if seen[t] {
+						return
+					}
+					seen[t] = true
+					inst := c.interfaceInstanceAt(t)
+					if inst.decl == c.interfaceInstanceAt(pat).decl && len(inst.args) == 1 {
+						candidates = append(candidates, inst.args[0])
+						return
+					}
+					for _, base := range c.interfaceBases[t] {
+						collect(base)
+					}
+				}
+				collect(checkT)
+			}
+			if len(candidates) > 0 && !slices.ContainsFunc(candidates, func(t uint32) bool { return t != candidates[0] }) {
+				return candidates[0], true
+			}
 		}
 		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTupleType {
 			con := checkT
@@ -1926,6 +2097,9 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				}
 				return c.lowerTypeNode(f, ct.FalseType, falseDepth)
 			}
+		}
+		if ct.ExtendsType.Kind == ast.KindTupleType && len(ct.ExtendsType.AsTupleTypeNode().Elements.Nodes) == 1 && ct.ExtendsType.AsTupleTypeNode().Elements.Nodes[0].Kind == ast.KindUnknownKeyword && c.arena.kinds[checkT] == tkTuple && c.arena.kinds[extT] == tkTuple && c.arena.dataB[extT] == 1 && c.arena.elems[c.arena.dataA[extT]] == c.tUnknown && c.arena.isSubtype(checkT, extT, 32) {
+			return c.lowerTypeNode(f, ct.TrueType, depth+1)
 		}
 		// When CheckType is a mapped-type key variable `mp:*` whose concrete key domain is already a subtype of concrete ExtendsType
 		// (e.g. `[TKey in keyof ObjectEntries]: TKey extends string ? OptionalSchema<...> : ...`), the false branch is unreachable.
@@ -2643,6 +2817,43 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			}
 			return c.addRecordKeys(nil, nil, nil), true
 		}
+		// as句が有限個の文字列に確定した場合は変換後のキーを使い、重複した値型を合併する。
+		if mt.NameType != nil && mt.QuestionToken == nil && mt.ReadonlyToken == nil && tp.Constraint.Kind != ast.KindTypeOperator {
+			keys := []uint32{keyDomain}
+			if c.arena.kinds[keyDomain] == tkUnion {
+				keys = c.arena.elems[c.arena.dataA[keyDomain] : c.arena.dataA[keyDomain]+c.arena.dataB[keyDomain]]
+			}
+			if len(keys) > 0 && len(keys) <= 128 && !slices.ContainsFunc(keys, func(v uint32) bool {
+				return c.arena.kinds[v] != tkFunction && (c.arena.kinds[v] != tkLiteral || c.arena.masks[v] != irMaskString)
+			}) {
+				var out, values []uint32
+				for _, k := range keys {
+					newEnv[kName] = k
+					name, ok := c.lowerTypeNode(f, mt.NameType, depth+1)
+					if !ok {
+						return 0, false
+					}
+					if c.arena.kinds[name] != tkLiteral || c.arena.masks[name] != irMaskString {
+						out = nil
+						break
+					}
+					v, ok := c.lowerTypeNode(f, mt.Type, depth+1)
+					if !ok {
+						return 0, false
+					}
+					id := c.arena.dataA[name]
+					if i := slices.Index(out, id); i >= 0 {
+						values[i] = c.addUnion(values[i], v)
+					} else {
+						out = append(out, id)
+						values = append(values, v)
+					}
+				}
+				if len(out) > 0 {
+					return c.addRecordKeys(out, values, make([]uint8, len(out))), true
+				}
+			}
+		}
 		// 単一の文字列リテラルも有限キーとして展開する。
 		if mt.NameType == nil {
 			if c.arena.kinds[keyDomain] == tkLiteral && c.arena.masks[keyDomain] == irMaskString {
@@ -2950,6 +3161,19 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			effIdx = c.arena.dataB[effIdx]
 		}
 		el, pf, ok := c.checkIndexDist(baseObj, effIdx, 0)
+		if !ok && c.arena.kinds[baseObj] == tkRecord && c.arena.kinds[effIdx] == tkUnion {
+			if t, valid := c.constrainedIndex(baseObj, effIdx, 0); valid {
+				return t, true
+			}
+		}
+		if !ok && c.arena.kinds[effIdx] == tkIntersection {
+			for _, m := range c.arena.elems[c.arena.dataA[effIdx] : c.arena.dataA[effIdx]+c.arena.dataB[effIdx]] {
+				if c.arena.kinds[m] == tkLiteral && c.arena.isSubtype(m, effIdx, 32) {
+					el, pf, ok = c.checkIndexDist(baseObj, m, 0)
+					break
+				}
+			}
+		}
 		if !ok && int(effIdx) < len(c.arena.kinds) && c.arena.kinds[effIdx] == tkLiteral && c.arena.masks[effIdx] == irMaskString {
 			el, pf, ok = c.arena.lookupProp(baseObj, c.arena.dataA[effIdx], 32)
 			if !ok && int(baseObj) < len(c.arena.kinds) && c.arena.kinds[baseObj] == tkNominal && c.arena.dataB[baseObj] == invalidIRID {
@@ -3040,7 +3264,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 					(c.arena.kinds[idxCon] == tkNominal && c.nominals["keyof:$"] != 0 && c.arena.dataA[idxCon] == c.nominals["keyof:$"])) {
 				el2, pf2, ok2 := c.checkIndexDist(baseObj, idxCon, 0)
 				if !ok2 {
-					return 0, false
+					return c.constrainedIndex(baseObj, idxCon, 0)
 				}
 				if pf2&flagOptional != 0 {
 					el2 = c.addUnion(el2, c.tUndefined)
@@ -5528,6 +5752,9 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 			ce := e.AsCallExpression()
 			if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Name()) {
 				mName := ce.Expression.Name().Text()
+				if mName == "map" {
+					return c.inferGuardedMap(f, sigNode, e)
+				}
 				if mName == "bind" {
 					return c.inferBoundMethod(f, sigNode, e, depth)
 				}
@@ -6926,6 +7153,11 @@ func (c *irModuleChecker) instantiationKey(decl *ast.Node, resolvedArgs []uint32
 			return c.genericArgID(t, 4)
 		}
 		gKey := genericCacheKey{decl: decl, n: len(resolvedArgs)}
+		// 外部メソッドの深い展開で省略したコールバック引数を直接参照に流用しない。
+		if len(resolvedArgs) > 1 {
+			gKey.direct = decl.Kind == ast.KindTypeAliasDeclaration && decl.Type() != nil && decl.Type().Kind == ast.KindUnionType && len(c.resolving) == 0 ||
+				decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) >= 15 && len(c.resolving) <= 1 && slices.ContainsFunc(decl.Members(), func(m *ast.Node) bool { return m.Kind == ast.KindCallSignature })
+		}
 		ids := [...]*uint32{&gKey.a0, &gKey.a1, &gKey.a2, &gKey.a3, &gKey.a4, &gKey.a5}
 		for i, arg := range resolvedArgs {
 			*ids[i] = unwrapAlias(arg)
@@ -7125,12 +7357,17 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 	// 外部モジュール内の巨大インターフェース/クラスが深く連鎖展開されアリーナが肥大化した場合のみ名目型で打ち切る。
 	// 型引数に infer 型が含まれる場合も含めて先に型引数を評価し、推論変数の束縛と arg0 を保持する。
 	// 直接参照する型と、具体化ごとに増えない非ジェネリッククラスはアリーナのサイズだけで打ち切らない。
-	nested := len(c.resolving) != 0 || c.inForeignMethodSig != 0
+	// 直接参照した型別名の展開も、呼び出しの結果や引数の比較に必要。
+	nested := len(c.resolving) > 1 || c.inForeignMethodSig != 0
 	if callerFile != c.file && declFile != c.file &&
 		(decl.Kind == ast.KindInterfaceDeclaration || decl.Kind == ast.KindClassDeclaration) &&
 		len(decl.Members()) >= 15 && (c.inForeignMethodSig >= 3 ||
 		(len(c.arena.kinds) > 98304 && nested && (decl.Kind != ast.KindClassDeclaration || len(decl.TypeParameters()) != 0))) {
 		arg0 := uint32(invalidIRID)
+		var full []uint32
+		if len(typeArgs) == len(decl.TypeParameters()) && len(typeArgs) > 0 && (decl.Kind == ast.KindClassDeclaration || slices.ContainsFunc(decl.Members(), func(m *ast.Node) bool { return m.Kind == ast.KindCallSignature })) {
+			full = make([]uint32, len(typeArgs))
+		}
 		for i, ta := range typeArgs {
 			tArg, okA := c.lowerTypeNode(callerFile, ta, depth+1)
 			if !okA {
@@ -7139,8 +7376,18 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			if i == 0 {
 				arg0 = tArg
 			}
+			if full != nil {
+				full[i] = tArg
+			}
 		}
-		return c.internNominal(name, c.tObject, arg0), true
+		id := c.internNominal(name, c.tObject, arg0)
+		if full != nil {
+			if c.deferredInstances == nil {
+				c.deferredInstances = map[uint32]interfaceInstance{}
+			}
+			c.deferredInstances[id] = interfaceInstance{decl, full}
+		}
+		return id, true
 	}
 	// Generic type parameter binding if typeArgs are provided.
 	var tps []*ast.Node
@@ -7367,6 +7614,17 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		if placeholder != c.tNever {
 			c.arena.patchDataB(placeholder, tid)
+		}
+		// 解決中の仮ノードを含む条件型は別の具体化に再利用できない。
+		if decl.Type() != nil && decl.Type().Kind == ast.KindConditionalType && c.arena.kinds[tid] == tkUnion {
+			for _, u := range c.arena.elems[c.arena.dataA[tid] : c.arena.dataA[tid]+c.arena.dataB[tid]] {
+				if c.arena.kinds[u] == tkNominal && c.arena.dataB[u] == invalidIRID {
+					return tid, true
+				}
+			}
+		}
+		if decl.Type() != nil && decl.Type().Kind == ast.KindConditionalType && c.arena.kinds[tid] == tkNominal && c.arena.dataB[tid] == invalidIRID {
+			return tid, true
 		}
 		if c.cycleBreakGen == prevCycleBreak || len(c.resolving) == 0 {
 			if len(typeArgs) == 0 && len(tps) == 0 {
@@ -7707,6 +7965,20 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				continue
 			}
 			if ft, ok := c.lowerSignatureType(declFile, m, md.Type, depth+1); ok {
+				// 再帰参照や条件型を含む場合は呼び出し時に型引数を再評価できるようにする。
+				if len(m.TypeParameters()) == len(m.Parameters()) && md.Type != nil && md.Type.Kind == ast.KindTypeReference && c.arena.kinds[ft] == tkFunction {
+					ret := c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]]
+					if len(m.Parameters()) == 1 && c.arena.kinds[ret] == tkUnion || len(m.Parameters()) == 2 && ret == placeholder {
+						if c.methodOrigin == nil {
+							c.methodOrigin = make(map[uint32]irMethodOrigin)
+						}
+						env := map[string]uint32{}
+						for i, tp := range tps {
+							env[tp.Name().Text()] = resolvedArgs[i]
+						}
+						c.methodOrigin[ft] = irMethodOrigin{env, declFile, m}
+					}
+				}
 				addClassProp(kid, ft, 0, true)
 			}
 		}
@@ -8947,6 +9219,8 @@ func (c *irModuleChecker) extractContextualFnHintDepth(hintTID uint32, numParams
 		return nil, invalidIRID, false
 	}
 	switch c.arena.kinds[hintTID] {
+	case tkTypeParam:
+		return c.extractContextualFnHintDepth(c.arena.dataB[hintTID], numParams, depth+1)
 	case tkFunction:
 		fst, fcnt := c.arena.dataA[hintTID], c.arena.dataB[hintTID]
 		ep := make([]uint32, fcnt)
@@ -9466,4 +9740,166 @@ func (c *irModuleChecker) domNodeAssignable(src, dst uint32) bool {
 func (c *irModuleChecker) reenterJSXIntersection(decl *ast.Node) bool {
 	d, ok := c.directAlias[decl]
 	return c.jsxAlias != nil && ok && c.guardedDepth > d && decl.Type() != nil && decl.Type().Kind == ast.KindIntersectionType && ast.GetSourceFileOfNode(decl).IsDeclarationFile
+}
+
+// 同じインターフェース同士の再帰比較では、メソッドが直接返す自己参照だけを帰納仮説として置き換える。
+// パラメーターと他の戻り値は維持し、最後に全プロパティを照合する。
+func (c *irModuleChecker) recursiveInterfaceSubtype(src, dst uint32) bool {
+	a := &c.arena
+	if int(src) >= len(a.kinds) || int(dst) >= len(a.kinds) || a.kinds[src] != tkRecord || a.kinds[dst] != tkRecord {
+		return false
+	}
+	s, d := c.interfaceInstanceAt(src), c.interfaceInstanceAt(dst)
+	if s.decl == nil || s.decl != d.decl || len(s.args) != len(d.args) {
+		return false
+	}
+	for i, x := range s.args {
+		if x != d.args[i] && (x != c.tAny || a.kinds[d.args[i]] != tkTypeParam || !a.isSubtype(x, d.args[i], 32) || !a.isSubtype(d.args[i], x, 32)) {
+			return false
+		}
+	}
+	var replace func(uint32) uint32
+	replace = func(t uint32) uint32 {
+		st, n := a.dataA[t], a.dataB[t]
+		if a.kinds[t] == tkIntersection {
+			var parts []uint32
+			for _, part := range a.elems[st : st+n] {
+				parts = append(parts, replace(part))
+			}
+			return c.addIntersection(parts...)
+		}
+		if a.kinds[t] == tkFunction && a.flags[t]&flagMethod != 0 {
+			r := a.elems[st+n]
+			members := []uint32{r}
+			if a.kinds[r] == tkUnion {
+				members = slices.Clone(a.elems[a.dataA[r] : a.dataA[r]+a.dataB[r]])
+			}
+			changed := false
+			for i, u := range members {
+				if a.kinds[u] == tkNominal && a.dataB[u] == src && a.flags[u]&flagAlias != 0 {
+					members[i] = dst
+					changed = true
+				}
+			}
+			if changed {
+				v := c.addFuncType(a.elems[st:st+n], a.masks[t], c.addUnion(members...), a.flags[t]&flagRest != 0)
+				a.addFlags(v, flagMethod)
+				return v
+			}
+		}
+		return t
+	}
+	st, n := a.dataA[src], a.dataB[src]
+	ts := slices.Clone(a.propTypes[st : st+n])
+	for i, t := range ts {
+		key := a.propKeys[st+uint32(i)]
+		if v, _, ok := a.lookupProp(dst, key, 32); ok && !a.isSubtype(t, v, 32) {
+			ts[i] = replace(t)
+		}
+	}
+	return a.isSubtype(c.addRecordKeys(a.propKeys[st:st+n], ts, a.propFlags[st:st+n]), dst, 32)
+}
+
+// 省略した外部の型を元の宣言と型引数で展開し、実際に要求されたメンバーを検索する。
+func (c *irModuleChecker) lookupDeferred(tid uint32, name string) (uint32, bool) {
+	if inst := c.deferredInstances[tid]; inst.decl != nil && inst.decl.Name() != nil && len(c.resolving) == 0 {
+		old := c.typeParamEnv
+		c.typeParamEnv = map[string]uint32{}
+		factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+		var args []*ast.Node
+		for i, v := range inst.args {
+			key := "#arg" + strconv.Itoa(i)
+			c.typeParamEnv[key] = v
+			args = append(args, factory.NewTypeReferenceNode(factory.NewIdentifier(key), nil))
+		}
+		r, valid := c.resolveDeclaredTypeIn(c.file, ast.GetSourceFileOfNode(inst.decl), inst.decl.Name().Text(), args, 0)
+		c.typeParamEnv = old
+		if valid && (c.interfaceInstanceAt(r).decl == inst.decl || c.importedClassInstances[r].decl == inst.decl) && r != tid {
+			return c.lookupProp(r, name)
+		}
+	}
+	return 0, false
+}
+
+// 直前の型ガードと代入の両経路で配列になる場合だけ、mapの要素型をインポートしたメソッドの宣言から得る。
+func (c *irModuleChecker) inferGuardedMap(f *ast.SourceFile, fn, e *ast.Node) (uint32, bool) {
+	call := e.AsCallExpression()
+	recv := call.Expression.Expression()
+	if f == nil || !ast.IsIdentifier(recv) || !ast.IsFunctionDeclaration(fn) || hasModifier(fn, ast.KindAsyncKeyword) || fn.AsFunctionDeclaration().AsteriskToken != nil || len(call.Arguments.Nodes) != 1 || call.TypeArguments != nil {
+		return 0, false
+	}
+	stmts := fn.Body().Statements()
+	if len(stmts) < 2 || stmts[len(stmts)-1] != e.Parent || !ast.IsIfStatement(stmts[len(stmts)-2]) {
+		return 0, false
+	}
+	guard := stmts[len(stmts)-2].AsIfStatement()
+	if guard.ElseStatement != nil || !ast.IsBlock(guard.ThenStatement) || len(guard.ThenStatement.Statements()) != 1 || guard.Expression.Kind != ast.KindPrefixUnaryExpression {
+		return 0, false
+	}
+	neg := guard.Expression.AsPrefixUnaryExpression()
+	if neg.Operator != ast.KindExclamationToken || !ast.IsCallExpression(neg.Operand) {
+		return 0, false
+	}
+	test := neg.Operand.AsCallExpression()
+	if len(test.Arguments.Nodes) != 1 || !ast.IsIdentifier(test.Arguments.Nodes[0]) || test.Arguments.Nodes[0].Text() != recv.Text() {
+		return 0, false
+	}
+	stmt := guard.ThenStatement.Statements()[0]
+	if !ast.IsExpressionStatement(stmt) || !ast.IsBinaryExpression(stmt.Expression()) {
+		return 0, false
+	}
+	assign := stmt.Expression().AsBinaryExpression()
+	if assign.OperatorToken.Kind != ast.KindEqualsToken || !ast.IsIdentifier(assign.Left) || assign.Left.Text() != recv.Text() || assign.Right.Kind != ast.KindArrayLiteralExpression {
+		return 0, false
+	}
+	imported := func(id *ast.Node) (*ast.SourceFile, string) {
+		if !ast.IsIdentifier(id) {
+			return nil, ""
+		}
+		for n := id.Parent; n != nil && n != f.AsNode(); n = n.Parent {
+			if n.Locals()[id.Text()] != nil {
+				return nil, ""
+			}
+		}
+		sym := f.Locals[id.Text()]
+		if sym == nil || len(sym.Declarations) != 1 || !ast.IsImportSpecifier(sym.Declarations[0]) {
+			return nil, ""
+		}
+		imp := sym.Declarations[0]
+		return c.localTarget(f, imp.Parent.Parent.Parent.AsImportDeclaration().ModuleSpecifier), originalName(imp)
+	}
+	target, name := imported(test.Expression)
+	if target == nil {
+		return 0, false
+	}
+	pred, sf := c.resolveExportDecl(target, name, 0)
+	if pred == nil || !ast.IsFunctionDeclaration(pred) || len(pred.Parameters()) != 1 || pred.Type() == nil || pred.Type().Kind != ast.KindTypePredicate {
+		return 0, false
+	}
+	pt := pred.Type().AsTypePredicateNode()
+	if pt.Type == nil || !ast.IsIdentifier(pt.ParameterName) || !ast.IsIdentifier(pred.Parameters()[0].Name()) || pt.ParameterName.Text() != pred.Parameters()[0].Name().Text() {
+		return 0, false
+	}
+	if t, ok := c.lowerTypeNode(sf, pt.Type, 0); !ok || c.arena.kinds[t] != tkArray {
+		return 0, false
+	}
+	cb := call.Arguments.Nodes[0]
+	if !ast.IsArrowFunction(cb) || cb.Type() != nil || hasModifier(cb, ast.KindAsyncKeyword) || !ast.IsCallExpression(cb.Body()) || !ast.IsPropertyAccessExpression(cb.Body().Expression()) {
+		return 0, false
+	}
+	pa := cb.Body().Expression()
+	target, name = imported(pa.Expression())
+	if target == nil {
+		return 0, false
+	}
+	obj, ok := c.resolveExportValueType(target, name)
+	if !ok {
+		return 0, false
+	}
+	method, ok := c.lookupProp(obj, pa.Name().Text())
+	if !ok || c.arena.kinds[method] != tkFunction || len(c.fnTypeParams[method]) != 0 {
+		return 0, false
+	}
+	rt := c.arena.elems[c.arena.dataA[method]+c.arena.dataB[method]]
+	return c.arena.addNode(tkArray, 0, 0, rt, 0), true
 }

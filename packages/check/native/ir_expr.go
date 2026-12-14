@@ -492,6 +492,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int, receiver *uint32) (ui
 			}
 			return pt, true
 		}
+		if pt, valid := f.c.lookupDeferred(recv, pa.Name().Text()); valid {
+			if receiver != nil {
+				*receiver = recv
+			}
+			return pt, true
+		}
 		if pa.Name().Text() == "toReversed" && f.c.arena.kinds[recv] == tkArray && f.c.program != nil && slices.ContainsFunc(f.c.program.GetSourceFiles(), func(sf *ast.SourceFile) bool { return sf.FileName() == bundled.LibPath()+"/lib.es2023.array.d.ts" }) {
 			arr := f.c.arena.addNode(tkArray, 0, 0, f.c.arena.dataA[recv], 0)
 			return f.c.addFuncType(nil, 0, arr, false), true
@@ -3192,7 +3198,7 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 					return 0, false
 				}
 				// thisの非公開メンバー用レコードにないimplementsの情報は公開型から検証する。
-				if contextual && arg.Kind == ast.KindThisKeyword && at == f.thisTID && argHint != invalidIRID && int(f.c.currentThisTID) < len(f.c.arena.kinds) && f.c.arena.kinds[at] == tkNominal {
+				if arg.Kind == ast.KindThisKeyword && at == f.thisTID && argHint != invalidIRID && int(f.c.currentThisTID) < len(f.c.arena.kinds) && f.c.arena.kinds[at] == tkNominal {
 					pub := f.c.currentThisTID
 					if f.c.arena.kinds[pub] == tkNominal && f.c.arena.dataA[at] == f.c.arena.dataA[pub] && f.c.arena.isSubtype(pub, argHint, 32) {
 						at = pub
@@ -3220,8 +3226,21 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 		if contextual {
 			return hintTID, true
 		}
+		// 明示引数が検査済みのimplementsと完全に一致する場合に限り、その具体化を返す。
 		if isGenericClass && len(typeArgs) == len(info.clsNode.TypeParameters()) {
-			return f.c.resolveDeclaredType(f.c.file, name, typeArgs, 0)
+			result, valid := f.c.resolveDeclaredType(f.c.file, name, typeArgs, 0)
+			if valid {
+				if want := f.c.contextualClassArgs(info, hintTID); want != nil {
+					for i, arg := range typeArgs {
+						t, ok := f.c.lowerTypeNode(f.c.file, arg, 0)
+						if !ok || f.c.genericArgID(t, 4) != f.c.genericArgID(want[i], 4) {
+							return result, true
+						}
+					}
+					return hintTID, true
+				}
+			}
+			return result, valid
 		}
 		if isGenericClass {
 			return info.nomTID, true
@@ -5357,8 +5376,11 @@ fallbackCall:
 			args = append(args, at)
 		}
 		ret, ok := f.checkExplicitSignature(calleeT, explicitTypeArgs, args)
-		if ok && len(args) == 0 && receiver != 0 && f.c.arena.kinds[receiver] == tkUnion {
-			if fresh, found := f.c.explicitMethodResult(receiver, ce.Expression.Name().Text(), explicitTypeArgs, false); found {
+		if ok && len(args) == 0 && receiver != 0 {
+			if fresh, found := f.c.classCallResult(receiver, ce.Expression.Name().Text(), explicitTypeArgs, false); found {
+				return fresh, true
+			}
+			if fresh, found := f.c.explicitMethodResult(receiver, ce.Expression.Name().Text(), explicitTypeArgs, ast.KindUnknown); found {
 				return fresh, true
 			}
 		}
@@ -5521,16 +5543,8 @@ fallbackCall:
 			}
 			if int(calleeT) < len(f.c.arena.kinds) {
 				switch f.c.arena.kinds[calleeT] {
-				case tkFunction, tkRecord, tkNominal:
+				case tkFunction, tkRecord, tkNominal, tkIntersection:
 					expectedParamType = findExpectedParam(calleeT)
-				case tkIntersection:
-					ist, icnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
-					for ii := uint32(0); ii < icnt; ii++ {
-						if ef := findExpectedParam(f.c.arena.elems[ist+ii]); ef != invalidIRID {
-							expectedParamType = ef
-							break
-						}
-					}
 				case tkUnion:
 					ust, ucnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 					var parts []uint32
@@ -5589,6 +5603,9 @@ fallbackCall:
 				if uint32(i) < cnt {
 					expectedArg = f.c.arena.elems[st+uint32(i)]
 				}
+			} else if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkIntersection && slices.ContainsFunc(a.AsArrayLiteralExpression().Elements.Nodes, ast.IsArrowFunction) {
+				// 配列を受け取るオーバーロードが一意なら、その要素型でコールバックを検査する。
+				expectedArg = f.c.arrayOverloadHint(calleeT, i, len(args))
 			} else if int(calleeT) < len(f.c.arena.kinds) && f.c.arena.kinds[calleeT] == tkUnion {
 				ust, ucnt := f.c.arena.dataA[calleeT], f.c.arena.dataB[calleeT]
 				var candTuples []uint32
@@ -5846,21 +5863,6 @@ fallbackCall:
 		}
 		if ok {
 			retT = f.c.addUnion(rets...)
-			if receiver != 0 && f.c.arena.kinds[receiver] == tkUnion && len(args) == 1 && args[0].Kind == ast.KindArrayLiteralExpression && ast.IsPropertyAccessExpression(ce.Expression) {
-				var ts []uint32
-				for _, el := range args[0].AsArrayLiteralExpression().Elements.Nodes {
-					if !ast.IsStringLiteral(el) {
-						ts = nil
-						break
-					}
-					ts = append(ts, f.c.addStringLiteral(el.Text()))
-				}
-				if len(ts) > 0 {
-					if r, found := f.c.explicitMethodResult(receiver, ce.Expression.Name().Text(), []uint32{f.c.addUnion(ts...)}, true); found {
-						retT = r
-					}
-				}
-			}
 		}
 	} else {
 		ok = false
@@ -5905,6 +5907,11 @@ fallbackCall:
 			if rt, okG := f.checkCallWithCalleeTypeParamsExplicit(calleeT, argTIDs, explicitTypeArgs); okG {
 				retT, ok = rt, true
 			}
+		}
+	}
+	if ok && receiver != 0 && !isOptChain && len(explicitTypeArgs) == 0 && len(args) > 0 && len(args) == len(argTIDs) && ast.IsPropertyAccessExpression(ce.Expression) {
+		if r, valid := f.c.inferredMethodResult(receiver, calleeT, ce.Expression.Name().Text(), args, argTIDs); valid {
+			retT = r
 		}
 	}
 	// 実際に選ばれた単一引数のメソッドが持つ型述語を、条件分岐で再利用する。
@@ -8331,12 +8338,13 @@ func (f *irFuncCtx) checkExplicitSignature(calleeT uint32, explicitTypeArgs, arg
 }
 
 // 再帰参照で省略された戻り値を、呼び出しの検査後に各インターフェースの型引数で具体化する。
-func (c *irModuleChecker) explicitMethodResult(receiver uint32, name string, args []uint32, array bool) (uint32, bool) {
+func (c *irModuleChecker) explicitMethodResult(receiver uint32, name string, args []uint32, argument ast.Kind) (uint32, bool) {
 	a := &c.arena
+	array := argument == ast.KindArrayLiteralExpression
 	if a.kinds[receiver] == tkUnion {
 		var results []uint32
 		for _, t := range a.elems[a.dataA[receiver] : a.dataA[receiver]+a.dataB[receiver]] {
-			r, ok := c.explicitMethodResult(t, name, args, array)
+			r, ok := c.explicitMethodResult(t, name, args, argument)
 			if !ok {
 				return 0, false
 			}
@@ -8355,6 +8363,40 @@ func (c *irModuleChecker) explicitMethodResult(receiver uint32, name string, arg
 	var method *ast.Node
 	for _, m := range inst.decl.Members() {
 		if m.Kind == ast.KindMethodSignature && ast.IsIdentifier(m.Name()) && m.Name().Text() == name {
+			if argument == ast.KindStringLiteral {
+				if len(m.Parameters()) > 1 && m.Parameters()[1].AsParameterDeclaration().QuestionToken == nil && m.Parameters()[1].AsParameterDeclaration().DotDotDotToken == nil {
+					continue
+				}
+				if len(m.Parameters()) == 0 || len(m.Parameters()) > 2 || len(m.TypeParameters()) != 1 {
+					return 0, false
+				}
+				p := m.Parameters()[0].Type()
+				if !isBareTypeParameter(p, m.TypeParameters()[0].Name().Text()) {
+					if p != nil && p.Kind == ast.KindTypeReference && ast.IsIdentifier(p.AsTypeReferenceNode().TypeName) && p.AsTypeReferenceNode().TypeName.Text() == "ReadonlyArray" && ast.GetSourceFileOfNode(m).Locals["ReadonlyArray"] == nil {
+						continue
+					}
+					return 0, false
+				}
+				con := m.TypeParameters()[0].AsTypeParameterDeclaration().Constraint
+				if con == nil {
+					return 0, false
+				}
+				prev := c.typeParamEnv
+				c.typeParamEnv = map[string]uint32{}
+				for i, tp := range inst.decl.TypeParameters() {
+					c.typeParamEnv[tp.Name().Text()] = inst.args[i]
+				}
+				bound, valid := c.lowerTypeNode(ast.GetSourceFileOfNode(m), con, 0)
+				c.typeParamEnv = prev
+				if !valid {
+					return 0, false
+				}
+				if !a.isSubtype(args[0], bound, 32) {
+					continue
+				}
+				method = m
+				break
+			}
 			if array {
 				if len(m.Parameters()) != 1 || len(m.TypeParameters()) != 1 || m.TypeParameters()[0].AsTypeParameterDeclaration().Constraint == nil {
 					return 0, false
@@ -8403,7 +8445,7 @@ func (c *irModuleChecker) explicitMethodResult(receiver uint32, name string, arg
 	}
 	file := ast.GetSourceFileOfNode(method)
 	result := method.Type()
-	if !array && len(result.TypeArguments()) > 0 && ast.IsIdentifier(result.AsTypeReferenceNode().TypeName) {
+	if argument == ast.KindUnknown && len(result.TypeArguments()) > 0 && ast.IsIdentifier(result.AsTypeReferenceNode().TypeName) {
 		params := slices.Clone(result.TypeArguments())
 		for i, p := range params {
 			if id, ok := c.finiteMappedArgument(file, p); ok {
@@ -8583,4 +8625,224 @@ func (f *irFuncCtx) inferGetterResult(ce *ast.CallExpression, fn *ast.Node, infe
 			inferred[name] = x
 		}
 	}
+}
+
+// 引数の個数だけで候補が一意になり、戻り値が先頭の型変数だけに依存する場合に再評価する。
+func (c *irModuleChecker) literalOverloadResult(fn uint32, args []uint32, lit uint32) (uint32, bool) {
+	a := &c.arena
+	var match uint32
+	for _, m := range a.elems[a.dataA[fn] : a.dataA[fn]+a.dataB[fn]] {
+		if a.kinds[m] != tkFunction || a.flags[m]&flagRest != 0 || a.masks[m] != uint64(a.dataB[m]) {
+			return 0, false
+		}
+		if int(a.dataB[m]) == len(args) {
+			if match != 0 {
+				return 0, false
+			}
+			match = m
+		}
+	}
+	origin, ok := c.methodOrigin[match]
+	if !ok || origin.node.Kind != ast.KindMethodSignature || len(origin.node.TypeParameters()) != len(args) || len(origin.node.Parameters()) != len(args) {
+		return 0, false
+	}
+	tp := origin.node.TypeParameters()[0]
+	t := origin.node.Parameters()[0].Type()
+	if !isBareTypeParameter(t, tp.Name().Text()) {
+		return 0, false
+	}
+	old := c.typeParamEnv
+	defer func() { c.typeParamEnv = old }()
+	c.typeParamEnv = map[string]uint32{}
+	for k, v := range origin.env {
+		c.typeParamEnv[k] = v
+	}
+	c.typeParamEnv[tp.Name().Text()] = lit
+	if con := tp.AsTypeParameterDeclaration().Constraint; con != nil {
+		b, ok := c.lowerTypeNode(origin.file, con, 0)
+		if !ok || !a.isSubtype(lit, b, 32) {
+			return 0, false
+		}
+	}
+	for _, other := range origin.node.TypeParameters()[1:] {
+		key := other.Name().Text()
+		var refers func(*ast.Node) bool
+		refers = func(n *ast.Node) bool { return ast.IsIdentifier(n) && n.Text() == key || n.ForEachChild(refers) }
+		if refers(origin.node.Type()) {
+			return 0, false
+		}
+	}
+	return c.lowerTypeNode(origin.file, origin.node.Type(), 0)
+}
+
+// クラスの再帰参照で省略された型引数を、明示引数または文字列リテラルから復元する。
+func (c *irModuleChecker) classCallResult(recv uint32, name string, args []uint32, literal bool) (uint32, bool) {
+	inst := c.importedClassInstances[recv]
+	if inst.decl == nil {
+		inst = c.deferredInstances[recv]
+	}
+	if inst.decl == nil || inst.decl.Kind != ast.KindClassDeclaration || len(inst.decl.TypeParameters()) != len(inst.args) {
+		return 0, false
+	}
+	old := c.typeParamEnv
+	defer func() { c.typeParamEnv = old }()
+	c.typeParamEnv = map[string]uint32{}
+	for i, tp := range inst.decl.TypeParameters() {
+		c.typeParamEnv[tp.Name().Text()] = inst.args[i]
+	}
+	sf := ast.GetSourceFileOfNode(inst.decl)
+	for _, m := range inst.decl.Members() {
+		if m.Kind != ast.KindMethodDeclaration || hasModifier(m, ast.KindStaticKeyword) || !ast.IsIdentifier(m.Name()) || m.Name().Text() != name {
+			continue
+		}
+		if len(m.TypeParameters()) != len(args) || m.Type() == nil || m.Type().Kind != ast.KindTypeReference {
+			return 0, false
+		}
+		if literal {
+			if len(m.Parameters()) != 1 {
+				return 0, false
+			}
+			p := m.Parameters()[0].Type()
+			if !isBareTypeParameter(p, m.TypeParameters()[0].Name().Text()) || m.TypeParameters()[0].AsTypeParameterDeclaration().Constraint == nil {
+				return 0, false
+			}
+		} else if len(m.Parameters()) != 0 {
+			return 0, false
+		}
+		for i, tp := range m.TypeParameters() {
+			if con := tp.AsTypeParameterDeclaration().Constraint; con != nil {
+				b, ok := c.lowerTypeNode(sf, con, 0)
+				if !ok || !c.arena.isSubtype(args[i], b, 32) {
+					return 0, false
+				}
+			}
+			c.typeParamEnv[tp.Name().Text()] = args[i]
+		}
+		return c.lowerTypeNode(sf, m.Type(), 0)
+	}
+	return 0, false
+}
+
+// 呼び出し自体の検査後、再帰展開で失われたリテラルやコールバックの型引数を宣言元で束縛し直す。
+func (c *irModuleChecker) inferredMethodResult(receiver, fn uint32, name string, args []*ast.Node, types []uint32) (uint32, bool) {
+	first := args[0]
+	if !ast.IsStringLiteral(first) && first.Kind != ast.KindArrayLiteralExpression {
+		return 0, false
+	}
+	if len(args) >= 2 && ast.IsStringLiteral(first) && c.arena.kinds[fn] == tkIntersection {
+		return c.literalOverloadResult(fn, types, c.addStringLiteral(first.Text()))
+	}
+	if origin, ok := c.methodOrigin[fn]; ok && origin.node.Kind == ast.KindMethodDeclaration && len(args) == len(origin.node.Parameters()) && len(args) == len(origin.node.TypeParameters()) {
+		if len(args) > 2 || len(args) == 2 && (!ast.IsStringLiteral(first) || !ast.IsArrowFunction(args[1])) {
+			return 0, false
+		}
+		for _, v := range origin.env {
+			if v == c.tAny {
+				return 0, false
+			}
+		}
+		prev := c.typeParamEnv
+		defer func() { c.typeParamEnv = prev }()
+		c.typeParamEnv = make(map[string]uint32)
+		for k, v := range origin.env {
+			c.typeParamEnv[k] = v
+		}
+		for i, tp := range origin.node.TypeParameters() {
+			p := origin.node.Parameters()[i].Type()
+			key := tp.Name().Text()
+			if len(args) == 2 && i == 0 && p != nil && p.Kind == ast.KindUnionType {
+				parts := p.AsUnionTypeNode().Types.Nodes
+				if len(parts) != 2 || parts[1].Kind != ast.KindTypeReference {
+					return 0, false
+				}
+				c.typeParamEnv[key] = c.addStringLiteral(args[i].Text())
+				other, valid := c.lowerTypeNode(origin.file, parts[1], 0)
+				if !valid || c.arena.kinds[other] != tkFunction {
+					return 0, false
+				}
+				p = parts[0]
+			}
+			if !isBareTypeParameter(p, key) {
+				return 0, false
+			}
+			v := types[i]
+			if ast.IsStringLiteral(args[i]) {
+				v = c.addStringLiteral(args[i].Text())
+			}
+			if con := tp.AsTypeParameterDeclaration().Constraint; con != nil {
+				bound, valid := c.lowerTypeNode(origin.file, con, 0)
+				if !valid || !c.arena.isSubtype(v, bound, 32) {
+					return 0, false
+				}
+			}
+			c.typeParamEnv[key] = v
+		}
+		return c.lowerTypeNode(origin.file, origin.node.Type(), 0)
+	}
+	if len(args) != 1 {
+		return 0, false
+	}
+	if ast.IsStringLiteral(first) {
+		lit := []uint32{c.addStringLiteral(first.Text())}
+		if r, ok := c.classCallResult(receiver, name, lit, true); ok {
+			return r, true
+		}
+		return c.explicitMethodResult(receiver, name, lit, ast.KindStringLiteral)
+	}
+	var elements []uint32
+	for _, el := range first.AsArrayLiteralExpression().Elements.Nodes {
+		if !ast.IsStringLiteral(el) {
+			if c.arena.kinds[types[0]] != tkArray {
+				return 0, false
+			}
+			elem := c.arena.dataA[types[0]]
+			if c.arena.kinds[elem] != tkUnion {
+				return 0, false
+			}
+			elements = []uint32{elem}
+			break
+		}
+		elements = append(elements, c.addStringLiteral(el.Text()))
+	}
+	if len(elements) == 0 {
+		return 0, false
+	}
+	return c.explicitMethodResult(receiver, name, []uint32{c.addUnion(elements...)}, ast.KindArrayLiteralExpression)
+}
+
+func isBareTypeParameter(n *ast.Node, name string) bool {
+	return n != nil && n.Kind == ast.KindTypeReference && len(n.TypeArguments()) == 0 && ast.IsIdentifier(n.AsTypeReferenceNode().TypeName) && n.AsTypeReferenceNode().TypeName.Text() == name
+}
+
+func (c *irModuleChecker) arrayOverloadHint(fn uint32, index, count int) uint32 {
+	a := &c.arena
+	hint := invalidIRID
+	var visit func(uint32, int) bool
+	visit = func(t uint32, d int) bool {
+		if d > 8 {
+			return false
+		}
+		st, n := a.dataA[t], a.dataB[t]
+		if a.kinds[t] == tkIntersection {
+			for _, part := range a.elems[st : st+n] {
+				if !visit(part, d+1) {
+					return false
+				}
+			}
+		}
+		if a.kinds[t] == tkFunction && uint32(index) < n && int(a.masks[t]) <= count && (count <= int(n) || a.flags[t]&flagRest != 0) {
+			p := a.elems[st+uint32(index)]
+			if a.kinds[p] == tkArray {
+				if hint != invalidIRID && hint != p {
+					return false
+				}
+				hint = p
+			}
+		}
+		return true
+	}
+	if !visit(fn, 0) {
+		return invalidIRID
+	}
+	return hint
 }

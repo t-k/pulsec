@@ -809,7 +809,12 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.c.hasIntersectionParam(tid, f.expectedRet) {
 				tid = f.expectedRet
 			}
-			if f.c.arena.isSubtype(tid, f.expectedRet, 32) {
+			assignable := f.c.arena.isSubtype(tid, f.expectedRet, 32)
+			if !assignable && f.c.recursiveInterfaceSubtype(tid, f.expectedRet) {
+				tid = f.expectedRet
+				assignable = true
+			}
+			if assignable {
 				if f.retIsDeferredGeneric && tid != f.c.tNever && (tid != f.expectedRet || f.expectedRet == f.c.tUnknown || f.expectedRet == f.c.tAny) {
 					f.c.suppressesLine(s)
 				}

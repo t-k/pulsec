@@ -1255,6 +1255,17 @@ func thisAssignment(st *ast.Node) (string, bool) {
 // 再帰展開で戻り値の型引数が仮ノードに集約された場合は、宣言元の環境で再評価する。
 func (c *irModuleChecker) classMethodTarget(iface, key, fn uint32) (uint32, bool) {
 	a := &c.arena
+	if a.kinds[fn] == tkIntersection {
+		var parts []uint32
+		for _, t := range a.elems[a.dataA[fn] : a.dataA[fn]+a.dataB[fn]] {
+			v, ok := c.classMethodTarget(iface, key, t)
+			if !ok {
+				return 0, false
+			}
+			parts = append(parts, v)
+		}
+		return c.addIntersection(parts...), true
+	}
 	inst := c.interfaceInstanceAt(iface)
 	if inst.decl == nil || len(inst.args) != len(inst.decl.TypeParameters()) || a.kinds[fn] != tkFunction || a.flags[fn]&flagMethod == 0 {
 		return 0, false
@@ -1266,6 +1277,9 @@ func (c *irModuleChecker) classMethodTarget(iface, key, fn uint32) (uint32, bool
 	var method *ast.Node
 	for _, m := range inst.decl.Members() {
 		if m.Kind == ast.KindMethodSignature && ast.IsIdentifier(m.Name()) && m.Name().Text() == c.keyNames[key] {
+			if origin, ok := c.methodOrigin[fn]; ok && origin.node != m {
+				continue
+			}
 			if method != nil {
 				return 0, false
 			}
@@ -1321,6 +1335,9 @@ func (c *classMethodProof) checkClassMethods(dst uint32) bool {
 		}
 		fresh, ok := c.classMethodTarget(dst, key, target)
 		if !ok || !a.isSubtype(actual, fresh, 32) {
+			if ok {
+				target = fresh
+			}
 			if !c.classOverloads(actual, target, 0) {
 				return false
 			}
