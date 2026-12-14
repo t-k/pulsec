@@ -19,7 +19,8 @@ type irFuncCtx struct {
 	reqUse        uint32
 	inferredRet   []uint32
 	inferredYield []uint32
-	inferRet      bool
+	inferRet             bool
+	retIsDeferredGeneric bool
 	thisTID      uint32
 	superCtor    uint32
 	inCtor       bool
@@ -780,7 +781,12 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if f.isAsync {
 				tid = f.c.unwrapAwaited(tid)
 			}
-			if f.c.arena.isSubtype(tid, f.expectedRet, 32) || !f.c.suppressesLine(s) {
+			if f.c.arena.isSubtype(tid, f.expectedRet, 32) {
+				if f.retIsDeferredGeneric && tid != f.c.tNever && (tid != f.expectedRet || f.expectedRet == f.c.tUnknown || f.expectedRet == f.c.tAny) {
+					f.c.suppressesLine(s)
+				}
+				f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
+			} else if !f.c.suppressesLine(s) {
 				suppressedObjProp := false
 				if !f.c.arena.isSubtype(tid, f.expectedRet, 32) &&
 					int(tid) < len(f.c.arena.kinds) && f.c.arena.kinds[tid] == tkRecord &&
@@ -1458,6 +1464,19 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			var ok bool
 			if d.Type() != nil {
 				initTID, ok = f.lowerExprWithHint(d.Initializer(), prev.declTID, 0)
+				if ok && d.Initializer().Kind == ast.KindObjectLiteralExpression && d.Type().Kind == ast.KindTypeReference &&
+					ast.IsIdentifier(d.Type().AsTypeReferenceNode().TypeName) && len(d.Type().TypeArguments()) == 2 {
+					tn := d.Type().AsTypeReferenceNode().TypeName.Text()
+					var keyArg *ast.Node
+					if tn == "Record" {
+						keyArg = d.Type().TypeArguments()[0]
+					} else if tn == "Pick" || tn == "Omit" {
+						keyArg = d.Type().TypeArguments()[1]
+					}
+					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) {
+						f.c.suppressesLine(d)
+					}
+				}
 			} else {
 				initTID, ok = f.lowerExpr(d.Initializer(), 0)
 			}
@@ -1550,6 +1569,19 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			var ok bool
 			if d.Type() != nil {
 				initTID, ok = f.lowerExprWithHint(d.Initializer(), declTID, 0)
+				if ok && d.Initializer().Kind == ast.KindObjectLiteralExpression && d.Type().Kind == ast.KindTypeReference &&
+					ast.IsIdentifier(d.Type().AsTypeReferenceNode().TypeName) && len(d.Type().TypeArguments()) == 2 {
+					tn := d.Type().AsTypeReferenceNode().TypeName.Text()
+					var keyArg *ast.Node
+					if tn == "Record" {
+						keyArg = d.Type().TypeArguments()[0]
+					} else if tn == "Pick" || tn == "Omit" {
+						keyArg = d.Type().TypeArguments()[1]
+					}
+					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) {
+						f.c.suppressesLine(d)
+					}
+				}
 			} else {
 				initTID, ok = f.lowerExpr(d.Initializer(), 0)
 			}

@@ -3131,16 +3131,54 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		c.currentFuncVars = prevFuncVars
 		c.localTypeAliases = prevLocalAliases
 	}()
+	retIsDeferredGeneric := false
+	if fn.Type() != nil && len(c.typeParamEnv) > 0 {
+		retNode := fn.Type()
+		if isAsync && retNode.Kind == ast.KindTypeReference && ast.IsIdentifier(retNode.AsTypeReferenceNode().TypeName) &&
+			retNode.AsTypeReferenceNode().TypeName.Text() == "Promise" && len(retNode.TypeArguments()) == 1 {
+			retNode = retNode.TypeArguments()[0]
+		}
+		if retNode.Kind == ast.KindTypeReference && ast.IsIdentifier(retNode.AsTypeReferenceNode().TypeName) && len(retNode.TypeArguments()) > 0 {
+			hasActiveTP := false
+			for _, ta := range retNode.TypeArguments() {
+				if c.typeNodeRefsActiveTP(ta, 0) {
+					hasActiveTP = true
+					break
+				}
+			}
+			if hasActiveTP {
+				retName := retNode.AsTypeReferenceNode().TypeName.Text()
+				var retDecl *ast.Node
+				if d := c.imported[retName]; d != nil {
+					retDecl = d
+				} else if sym := c.file.Locals[retName]; sym != nil {
+					for _, d := range sym.Declarations {
+						if d.Kind == ast.KindTypeAliasDeclaration {
+							retDecl = d
+							break
+						}
+					}
+				}
+				if retDecl != nil && retDecl.Kind == ast.KindTypeAliasDeclaration && retDecl.Type() != nil {
+					rk := retDecl.Type().Kind
+					if rk == ast.KindConditionalType || rk == ast.KindMappedType || rk == ast.KindTypeReference {
+						retIsDeferredGeneric = true
+					}
+				}
+			}
+		}
+	}
 	ctx := &irFuncCtx{
-		c:           c,
-		prog:        &prog,
-		vars:        vars,
-		nextSlot:    &nextSlot,
-		expectedRet: expectedRet,
-		isAsync:     isAsync,
-		reqUse:      reqUse,
-		inferRet:    inferRet,
-		thisTID:     fnThisTID,
+		c:                    c,
+		prog:                 &prog,
+		vars:                 vars,
+		nextSlot:             &nextSlot,
+		expectedRet:          expectedRet,
+		isAsync:              isAsync,
+		reqUse:               reqUse,
+		inferRet:             inferRet,
+		retIsDeferredGeneric: retIsDeferredGeneric,
+		thisTID:              fnThisTID,
 	}
 	ok, stopped := ctx.lowerBlock(fn.Body().Statements(), 0)
 	if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {

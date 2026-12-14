@@ -6873,3 +6873,47 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 	}
 	return placeholder, true
 }
+
+func (c *irModuleChecker) typeNodeRefsActiveTP(n *ast.Node, depth int) bool {
+	if n == nil || depth > 8 || len(c.typeParamEnv) == 0 {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindTypeReference:
+		tr := n.AsTypeReferenceNode()
+		if ast.IsIdentifier(tr.TypeName) && len(n.TypeArguments()) == 0 {
+			if tid, ok := c.typeParamEnv[tr.TypeName.Text()]; ok && int(tid) < len(c.arena.kinds) && c.arena.kinds[tid] == tkTypeParam {
+				return true
+			}
+		}
+		for _, ta := range n.TypeArguments() {
+			if c.typeNodeRefsActiveTP(ta, depth+1) {
+				return true
+			}
+		}
+	case ast.KindIndexedAccessType:
+		ia := n.AsIndexedAccessTypeNode()
+		return c.typeNodeRefsActiveTP(ia.ObjectType, depth+1) || c.typeNodeRefsActiveTP(ia.IndexType, depth+1)
+	case ast.KindParenthesizedType, ast.KindArrayType, ast.KindTypeOperator, ast.KindOptionalType, ast.KindRestType:
+		return c.typeNodeRefsActiveTP(n.Type(), depth+1)
+	case ast.KindUnionType:
+		for _, p := range n.AsUnionTypeNode().Types.Nodes {
+			if c.typeNodeRefsActiveTP(p, depth+1) {
+				return true
+			}
+		}
+	case ast.KindIntersectionType:
+		for _, p := range n.AsIntersectionTypeNode().Types.Nodes {
+			if c.typeNodeRefsActiveTP(p, depth+1) {
+				return true
+			}
+		}
+	case ast.KindTupleType:
+		for _, p := range n.AsTupleTypeNode().Elements.Nodes {
+			if c.typeNodeRefsActiveTP(p, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
