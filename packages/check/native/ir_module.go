@@ -529,7 +529,7 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 
 // 共用体では全分岐、交差型では少なくとも一つの分岐でキーが保証される必要がある。
 func (c *irModuleChecker) guaranteesKey(target, key, fuel uint32) bool {
-	if fuel == 0 || int(target) >= len(c.arena.kinds) {
+	if fuel == 0 || int(target) >= len(c.arena.kinds) || int(key) >= len(c.arena.kinds) {
 		return false
 	}
 	switch c.arena.kinds[target] {
@@ -546,6 +546,14 @@ func (c *irModuleChecker) guaranteesKey(target, key, fuel uint32) bool {
 		if domain, ok := c.mappedDomains[target]; ok {
 			return c.inKeyDomain(key, domain, fuel-1)
 		}
+		if c.arena.kinds[key] == tkLiteral && c.arena.masks[key] == irMaskString {
+			start, count := c.arena.dataA[target], c.arena.dataB[target]
+			for _, prop := range c.arena.propKeys[start:start+count] {
+				if prop == c.arena.dataA[key] {
+					return true
+				}
+			}
+		}
 	case tkTypeParam:
 		return c.inKeyDomain(key, c.evalKeyOf(target), fuel-1)
 	}
@@ -557,7 +565,7 @@ func (c *irModuleChecker) inKeyDomain(key, domain, fuel uint32) bool {
 		return false
 	}
 	if c.arena.kinds[domain] == tkNominal && c.arena.dataA[domain] == c.nominals["keyof"] {
-		if origin, ok := c.keyOrigins[uint32(c.arena.masks[domain])]; ok && c.inKeyDomain(key, c.evalKeyOf(origin), fuel-1) {
+		if origin, ok := c.keyOrigins[uint32(c.arena.masks[domain])]; ok && c.guaranteesKey(origin, key, fuel-1) {
 			return true
 		}
 	}
@@ -568,6 +576,15 @@ func (c *irModuleChecker) inKeyDomain(key, domain, fuel uint32) bool {
 		start, count := c.arena.dataA[domain], c.arena.dataB[domain]
 		for _, part := range c.arena.elems[start:start+count] {
 			if c.inKeyDomain(key, part, fuel-1) {
+				return true
+			}
+		}
+	}
+	// 交差型のキーは、いずれかの構成型が領域に含まれればよい。
+	if c.arena.kinds[key] == tkIntersection {
+		start, count := c.arena.dataA[key], c.arena.dataB[key]
+		for _, part := range c.arena.elems[start:start+count] {
+			if c.inKeyDomain(part, domain, fuel-1) {
 				return true
 			}
 		}
@@ -618,8 +635,13 @@ func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uin
 			}
 		}
 	}
-	if fuel > 0 && c.arena.kinds[argTID] == tkTypeParam && c.arena.dataB[argTID] != invalidIRID && c.arena.kinds[c.arena.dataB[argTID]] == tkTuple {
-		return c.checkConstraintSubtype(c.arena.dataB[argTID], conTID, fuel-1)
+	if c.arena.kinds[argTID] == tkTypeParam {
+		if bound := c.arena.dataB[argTID]; int(bound) < len(c.arena.kinds) {
+			switch c.arena.kinds[bound] {
+			case tkTuple, tkUnion:
+				return c.checkConstraintSubtype(bound, conTID, fuel-1)
+			}
+		}
 	}
 	if fuel > 0 && c.arena.kinds[argTID] == tkUnion {
 		start, count := c.arena.dataA[argTID], c.arena.dataB[argTID]
@@ -3646,6 +3668,12 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 				if stripped := c.stripUndefined(pt); stripped != c.tNever {
 					pt = stripped
 				}
+			}
+		} else if p.Name().Kind == ast.KindObjectBindingPattern && p.Initializer() != nil && p.Initializer().Kind == ast.KindObjectLiteralExpression && len(p.Initializer().Properties()) == 0 {
+			var ok bool
+			pt, ok = c.defaultBindingRecord(p.Name())
+			if !ok {
+				return false
 			}
 		} else if p.Initializer() != nil {
 			tmpCtx := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot}

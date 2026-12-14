@@ -1956,12 +1956,16 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 						}
 						if keyRec != invalidIRID {
 							newCon := keyRec
-							if oldCon := c.arena.dataB[oldTP]; oldCon != invalidIRID && oldCon != c.tUnknown && oldCon != c.tAny {
+							oldCon := oldTP
+							if c.arena.kinds[oldTP] == tkTypeParam {
+								oldCon = c.arena.dataB[oldTP]
+							}
+							if oldCon != invalidIRID && oldCon != c.tUnknown && oldCon != c.tAny {
 								newCon = c.addIntersection(oldCon, keyRec)
 							}
 							newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
 							// 条件の真側で制約を追加しても、元の型のキーは引き続き使える。
-							if c.arena.kinds[oldTP] == tkTypeParam {
+							if c.arena.kinds[oldTP] == tkTypeParam || c.arena.kinds[oldTP] == tkRecord || c.arena.kinds[oldTP] == tkUnion || c.arena.kinds[oldTP] == tkIntersection {
 								if c.keyOrigins == nil {
 									c.keyOrigins = make(map[uint32]uint32)
 								}
@@ -5036,7 +5040,15 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 			case ast.KindObjectLiteralExpression:
 				if len(initNode.Properties()) == 0 {
-					pt = c.addRecord(nil, nil, nil)
+					if p.Name().Kind == ast.KindObjectBindingPattern {
+						var ok bool
+						pt, ok = c.defaultBindingRecord(p.Name())
+						if !ok {
+							return 0, false
+						}
+					} else {
+						pt = c.addRecord(nil, nil, nil)
+					}
 				} else {
 					return 0, false
 				}
@@ -5971,6 +5983,37 @@ func isExactDollarTemplateIndex(n *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// 空オブジェクトを既定値とする分割代入では、各要素の既定値から省略可能なプロパティを推論する。
+func (c *irModuleChecker) defaultBindingRecord(pattern *ast.Node) (uint32, bool) {
+	var names []string
+	var types []uint32
+	var flags []uint8
+	for _, el := range pattern.AsBindingPattern().Elements.Nodes {
+		be := el.AsBindingElement()
+		if be.DotDotDotToken != nil || be.PropertyName != nil || !ast.IsIdentifier(be.Name()) || be.Initializer == nil {
+			return 0, false
+		}
+		var typ uint32
+		switch be.Initializer.Kind {
+		case ast.KindTrueKeyword, ast.KindFalseKeyword:
+			typ = c.tBoolean
+		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+			typ = c.tString
+		case ast.KindNumericLiteral:
+			typ = c.tNumber
+		default:
+			return 0, false
+		}
+		if !c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
+			typ = c.addUnion(typ, c.tUndefined)
+		}
+		names = append(names, be.Name().Text())
+		types = append(types, typ)
+		flags = append(flags, flagOptional)
+	}
+	return c.addRecord(names, types, flags), true
 }
 
 func (c *irModuleChecker) evalKeyOf(tid uint32) uint32 {

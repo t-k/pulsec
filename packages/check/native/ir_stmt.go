@@ -3061,6 +3061,12 @@ func (f *irFuncCtx) narrowLiteralNeq(ident, lit *ast.Node) {
 	if v == nil || int(v.flowTID) >= len(f.c.arena.kinds) {
 		return
 	}
+	// 最後の文字列リテラルも厳密比較で除外された経路では値が残らない。
+	if (lit.Kind == ast.KindStringLiteral || lit.Kind == ast.KindNoSubstitutionTemplateLiteral) && sameLit(v.flowTID, litTID) {
+		v.flowTID = f.c.tNever
+		f.prog.emit(opNarrow, v.slot, v.flowTID, 0)
+		return
+	}
 	if f.c.arena.kinds[v.flowTID] == tkUnion {
 		st, cnt := f.c.arena.dataA[v.flowTID], f.c.arena.dataB[v.flowTID]
 		var kept []uint32
