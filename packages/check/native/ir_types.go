@@ -910,6 +910,28 @@ func (c *irModuleChecker) lowerTypeQueryEntity(f *ast.SourceFile, expr *ast.Node
 		if !ast.IsIdentifier(qn.Right) {
 			return 0, false
 		}
+		if ast.IsIdentifier(qn.Left) {
+			nsName := qn.Left.Text()
+			var nsFile *ast.SourceFile
+			if f == c.file && c.namespaces[nsName] != nil {
+				c.importUsed[nsName] = true
+				nsFile = c.namespaces[nsName]
+			} else if f != nil && f.Locals != nil && f.Locals[nsName] != nil {
+				for _, d := range f.Locals[nsName].Declarations {
+					if d.Kind == ast.KindNamespaceImport && d.Parent != nil && d.Parent.Parent != nil && ast.IsImportDeclaration(d.Parent.Parent) {
+						nsFile = resolvedLocalTarget(c.program, f, d.Parent.Parent.AsImportDeclaration().ModuleSpecifier, c.augmented, true)
+						break
+					}
+				}
+			}
+			if nsFile != nil {
+				if exp, ef := c.resolveExportDecl(nsFile, qn.Right.Text(), 0); exp != nil {
+					if tid, ok := c.resolveDeclValueType(ef, exp); ok {
+						return tid, true
+					}
+				}
+			}
+		}
 		baseT, ok := c.lowerTypeQueryEntity(f, qn.Left)
 		if !ok {
 			return 0, false
@@ -1242,6 +1264,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		// (even if ExtendsType has nested generic method type params), the true branch is unreachable.
 		if (checkT == c.tUndefined || checkT == c.tNull) && !c.arena.isSubtype(checkT, extT, 32) {
 			if int(extT) < len(c.arena.kinds) && c.arena.kinds[extT] != tkTypeParam {
+				falseDepth := depth + 1
+				if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+					falseDepth = depth
+				}
+				return c.lowerTypeNode(f, ct.FalseType, falseDepth)
+			}
+		}
+		// When CheckType is a constrained type parameter `T extends C` and `C <: ExtendsType` (with concrete ExtendsType and no `infer`),
+		// every instantiation of T satisfies `T extends ExtendsType`, so FalseType is unreachable (e.g. `core.output<Args>`).
+		if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam &&
+			!c.containsTypeParam(extT) && !extHasLitInfer &&
+			c.arena.dataB[checkT] != invalidIRID && c.arena.dataB[checkT] != c.tUnknown && c.arena.dataB[checkT] != c.tAny {
+			con := c.arena.dataB[checkT]
+			if c.arena.isSubtype(con, extT, 32) {
+				return c.lowerTypeNode(f, ct.TrueType, depth+1)
+			}
+			// If ExtendsType is `symbol`/`unique symbol` and `symbol` is not a subtype of `C` (e.g. `Meta extends object | undefined` vs `$output`),
+			// then `T extends symbol` is impossible -> take FalseType directly.
+			if int(extT) < len(c.arena.kinds) && c.arena.kinds[extT] == tkPrim && c.arena.masks[extT] == irMaskSymbol && !c.arena.isSubtype(extT, con, 32) {
 				falseDepth := depth + 1
 				if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
 					falseDepth = depth
@@ -1720,10 +1761,34 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if tp.Constraint == nil || mt.Type == nil {
 			return 0, false
 		}
-		// Homomorphic mapped type `{ [K in keyof T]: ... }` distributes over `T = never` -> `never`.
+		// Homomorphic mapped type `{ [K in keyof T]: ... }` distributes over `T = never` -> `never`,
+		// and over an array/tuple type parameter `P extends any[]` produces an array/tuple type (e.g. `$replace`).
 		if tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
-			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && targetT == c.tNever {
-				return c.tNever, true
+			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT {
+				if targetT == c.tNever {
+					return c.tNever, true
+				}
+				if mt.NameType == nil && int(targetT) < len(c.arena.kinds) && c.arena.kinds[targetT] == tkTypeParam &&
+					c.arena.dataB[targetT] != invalidIRID && int(c.arena.dataB[targetT]) < len(c.arena.kinds) &&
+					(c.arena.kinds[c.arena.dataB[targetT]] == tkArray || c.arena.kinds[c.arena.dataB[targetT]] == tkTuple) {
+					prevEnv := c.typeParamEnv
+					newEnv := make(map[string]uint32, len(prevEnv)+1)
+					for k, v := range prevEnv {
+						newEnv[k] = v
+					}
+					kName := mt.TypeParameter.Name().Text()
+					newEnv[kName] = c.tNumber
+					c.typeParamEnv = newEnv
+					valT, okV := c.lowerTypeNode(f, mt.Type, depth+1)
+					c.typeParamEnv = prevEnv
+					if okV {
+						fl := uint8(0)
+						if mt.ReadonlyToken != nil && mt.ReadonlyToken.Kind != ast.KindMinusToken {
+							fl |= flagReadonly
+						}
+						return c.arena.addNode(tkArray, fl, 0, valT, 0), true
+					}
+				}
 			}
 		}
 		keyDomain, ok := c.lowerTypeNode(f, tp.Constraint, depth+1)
@@ -2308,8 +2373,18 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						}
 					}
 					hasRest = true
-					allRestArrays = false
-					members = append(members, rt)
+					if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkArray {
+						members = append(members, c.arena.dataA[base])
+					} else if int(base) < len(c.arena.kinds) && c.arena.kinds[base] == tkTuple {
+						allRestArrays = false
+						tst, tcnt := c.arena.dataA[base], c.arena.dataB[base]
+						for ti := uint32(0); ti < tcnt; ti++ {
+							members = append(members, c.arena.elems[tst+ti])
+						}
+					} else {
+						allRestArrays = false
+						members = append(members, rt)
+					}
 					continue
 				}
 			} else if el.Kind == ast.KindOptionalType {
@@ -4052,6 +4127,9 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			return 0, false
 		}
 		if pd.DotDotDotToken != nil {
+			if p.Type() != nil && p.Type().Kind == ast.KindInferType && int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTypeParam && c.arena.dataB[pt] == invalidIRID {
+				c.arena.dataB[pt] = c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+			}
 			if int(pt) < len(c.arena.kinds) && c.arena.kinds[pt] == tkTuple {
 				// Unpack tuple rest parameter `...args: [A, B?]` or variadic `[...M, H]` into parameters.
 				tst, tcnt := c.arena.dataA[pt], c.arena.dataB[pt]
@@ -5395,7 +5473,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 					c.arena.dataB[argTID] = constraintTID
 				} else if !c.checkConstraintSubtype(argTID, constraintTID, 64) {
 					if len(c.resolving) > 0 {
-						c.pendingConstraintSubs = append(c.pendingConstraintSubs, deferredIfaceSub{derived: argTID, base: constraintTID})
+						der := argTID
+						if der == c.tThisParam && c.currentThisPH != 0 {
+							der = c.currentThisPH
+						}
+						c.pendingConstraintSubs = append(c.pendingConstraintSubs, deferredIfaceSub{derived: der, base: constraintTID})
 					} else {
 						irTrace(callerFile, "resolveDeclaredTypeIn: %s param %s constraint failed (%d[k=%d,a=%d,b=%d] not <: %d[k=%d,a=%d,b=%d])",
 							name, tp.Name().Text(),
@@ -5663,7 +5745,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		placeholder := c.internNominal(name, c.tObject, invalidIRID)
 		c.resolving[decl] = placeholder
 		prevThis := c.currentThisTID
+		prevThisPH := c.currentThisPH
 		c.currentThisTID = c.tThisParam
+		c.currentThisPH = placeholder
 		var pKeys, pTIDs []uint32
 		var pFlags []uint8
 		seen := map[uint32]int{}
@@ -5773,6 +5857,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			}
 		}
 		c.currentThisTID = prevThis
+		c.currentThisPH = prevThisPH
 		delete(c.resolving, decl)
 		var baseChain []uint32
 		if len(pKeys) > 0 {
@@ -6074,6 +6159,16 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	if depth > 96 {
 		return 0, false
 	}
+	prevIfaceThis := c.currentThisTID
+	prevIfacePH := c.currentThisPH
+	c.currentThisTID = 0
+	if ph, okPH := c.resolving[decl]; okPH {
+		c.currentThisPH = ph
+	}
+	defer func() {
+		c.currentThisTID = prevIfaceThis
+		c.currentThisPH = prevIfacePH
+	}()
 	var pKeys []uint32
 	var pTIDs []uint32
 	var pFlags []uint8

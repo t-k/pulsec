@@ -121,6 +121,7 @@ type irModuleChecker struct {
 	ambientDecls   map[string]*ast.Node
 	ambientFiles   map[string]*ast.SourceFile
 	currentThisTID uint32
+	currentThisPH  uint32
 
 	// Pre-interned primitive & stdlib type IDs
 	tNever       uint32
@@ -392,6 +393,35 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uint32) bool {
 	if c.arena.isSubtype(argTID, conTID, fuel) {
 		return true
+	}
+	// Variadic tuple with rest type-param elements (e.g. `readonly [...infer Prefix extends SomeType[], infer Tail extends SomeType]`):
+	// assignable to `readonly T[]` when every element is either `<: T` or a rest `tkTypeParam` whose constraint is `<: conTID`.
+	effArg := argTID
+	if int(effArg) < len(c.arena.kinds) && c.arena.kinds[effArg] == tkTypeParam && c.arena.dataB[effArg] != invalidIRID {
+		effArg = c.arena.dataB[effArg]
+	}
+	if int(effArg) < len(c.arena.kinds) && c.arena.kinds[effArg] == tkTuple && c.arena.flags[effArg]&flagRest != 0 &&
+		int(conTID) < len(c.arena.kinds) && c.arena.kinds[conTID] == tkArray {
+		// Respect readonly direction: readonly tuple cannot assign to mutable array.
+		if c.arena.flags[effArg]&flagReadonly == 0 || c.arena.flags[conTID]&flagReadonly != 0 {
+			arrEl := c.arena.dataA[conTID]
+			tst, tcnt := c.arena.dataA[effArg], c.arena.dataB[effArg]
+			allOK := true
+			for ti := uint32(0); ti < tcnt; ti++ {
+				el := c.arena.elems[tst+ti]
+				if c.arena.isSubtype(el, arrEl, fuel) {
+					continue
+				}
+				if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkTypeParam && c.arena.isSubtype(el, conTID, fuel) {
+					continue
+				}
+				allOK = false
+				break
+			}
+			if allOK {
+				return true
+			}
+		}
 	}
 	// Contravariance of keyof: if T <: C then keyof C <: keyof T, so arg <: keyof C implies arg <: keyof T.
 	if keyofSym := c.nominals["keyof"]; keyofSym != 0 && int(conTID) < len(c.arena.kinds) &&

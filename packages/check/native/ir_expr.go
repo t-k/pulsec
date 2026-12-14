@@ -2050,8 +2050,10 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				case tkAny:
 					setProp(keyIndexString, f.c.tAny, 0)
 					return true
-				case tkFunction:
+				case tkFunction, tkArray:
 					return true
+				case tkPrim:
+					return tid == f.c.tObject
 				case tkIntersection:
 					start, count := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
 					anyOK := false
@@ -3752,7 +3754,8 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					}
 					symToTP := make(map[uint32]string, len(tps))
 					f.c.typeParamEnv = patEnv
-					prevPending := len(f.c.pendingConstraintSubs)
+					savedPending := f.c.pendingConstraintSubs
+					f.c.pendingConstraintSubs = nil
 					for _, tp := range tps {
 						nm := tp.Name().Text()
 						sid := f.c.internKey("retpat:" + nm)
@@ -3767,7 +3770,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					}
 					retPat, okRP := f.c.lowerTypeNode(fnFile, fnDecl.Type(), 0)
 					f.c.typeParamEnv = prevEnv
-					f.c.pendingConstraintSubs = f.c.pendingConstraintSubs[:prevPending]
+					f.c.pendingConstraintSubs = savedPending
 					if okRP {
 						var matchRet func(pat, act uint32, d int)
 						matchRet = func(pat, act uint32, d int) {
