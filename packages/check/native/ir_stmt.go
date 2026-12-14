@@ -4003,9 +4003,9 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 			}
 			return
 		}
-		return
 	}
-	if !ast.IsIdentifier(ce.Expression) {
+	predTID, method := f.c.callPredicates[ce]
+	if (method && assertsOnly) || (!method && !ast.IsIdentifier(ce.Expression)) {
 		return
 	}
 	arg0 := ce.Arguments.Nodes[0]
@@ -4028,34 +4028,37 @@ func (f *irFuncCtx) narrowTypePredicateCall(ce *ast.CallExpression, assertsOnly 
 	} else {
 		return
 	}
-	name := ce.Expression.Text()
-	decl := f.c.imported[name]
-	declFile := f.c.importFile[name]
-	if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
-		decl = f.c.file.Locals[name].Declarations[0]
-		declFile = f.c.file
-	}
-	if decl == nil || declFile == nil {
-		return
-	}
-	fnNode := decl
-	if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
-		(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
-		fnNode = decl.Initializer()
-	}
-	if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
-		return
-	}
-	tp := fnNode.Type().AsTypePredicateNode()
-	if tp.Type == nil {
-		return
-	}
-	if assertsOnly && tp.AssertsModifier == nil {
-		return
-	}
-	predTID, ok := f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
-	if !ok {
-		return
+	if !method {
+		name := ce.Expression.Text()
+		decl := f.c.imported[name]
+		declFile := f.c.importFile[name]
+		if decl == nil && f.c.file.Locals[name] != nil && len(f.c.file.Locals[name].Declarations) > 0 {
+			decl = f.c.file.Locals[name].Declarations[0]
+			declFile = f.c.file
+		}
+		if decl == nil || declFile == nil {
+			return
+		}
+		fnNode := decl
+		if ast.IsVariableDeclaration(decl) && decl.Initializer() != nil &&
+			(decl.Initializer().Kind == ast.KindArrowFunction || decl.Initializer().Kind == ast.KindFunctionExpression) {
+			fnNode = decl.Initializer()
+		}
+		if fnNode.Type() == nil || fnNode.Type().Kind != ast.KindTypePredicate {
+			return
+		}
+		tp := fnNode.Type().AsTypePredicateNode()
+		if tp.Type == nil {
+			return
+		}
+		if assertsOnly && tp.AssertsModifier == nil {
+			return
+		}
+		var ok bool
+		predTID, ok = f.lowerPredicateType(ce, declFile, fnNode, tp.Type)
+		if !ok {
+			return
+		}
 	}
 	if curFlow == f.c.tAny {
 		if predTID == f.c.tUnknown || predTID == f.c.tObject ||

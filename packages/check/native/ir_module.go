@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/bundled"
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/core"
@@ -127,10 +128,13 @@ type irModuleChecker struct {
 	typeCache          map[*ast.Node]uint32
 	methodSigCache     map[*ast.Node]uint32
 	methodSigPureCache map[*ast.Node]int8
+	firstArgPredicates map[uint32]uint32
+	callPredicates     map[*ast.CallExpression]uint32
 	thisPredTargets    map[uint32]uint32
 	cycleBreakGen      int
 	genericCache     map[genericCacheKey]uint32
 	unaryInstances   map[*ast.Node]map[uint32]uint32
+	readonlyFirstArg map[uint32]bool
 	fnTypeParams     map[uint32][]uint32
 	methodOrigin     map[uint32]irMethodOrigin
 	argShapes        map[string]uint32
@@ -787,7 +791,14 @@ func (s *sharedAmbientIndex) indexGlobal(sf *ast.SourceFile, stmt *ast.Node) {
 	}
 }
 
-func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames, sharedAmb *sharedAmbientIndex) bool {
+func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames, sharedAmb *sharedAmbientIndex) (verified bool) {
+	if irTraceEnabled {
+		defer func() {
+			if !verified {
+				irTrace(f, "not verified")
+			}
+		}()
+	}
 	if f == nil || f.IsDeclarationFile || augmented[f] || names.globals == nil {
 		return false
 	}
@@ -3027,6 +3038,40 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 	return true
 }
 
+// 標準のSymbolConstructorに破棄用の定数だけを補う宣言は、呼び出しシグネチャを変更しない。
+func (c *irModuleChecker) hasStandardSymbolCalls() bool {
+	if c.program == nil || c.names.globals == nil {
+		return false
+	}
+	for _, table := range c.names.globals.extra {
+		if table["Symbol"] != nil {
+			return false
+		}
+		if sym := table["SymbolConstructor"]; sym != nil {
+			for _, d := range sym.Declarations {
+				if !ast.IsInterfaceDeclaration(d) || len(d.TypeParameters()) != 0 || len(ast.GetExtendsHeritageClauseElements(d)) != 0 {
+					return false
+				}
+				for _, m := range d.Members() {
+					if m.Kind != ast.KindPropertySignature || !ast.IsIdentifier(m.Name()) || (m.Name().Text() != "dispose" && m.Name().Text() != "asyncDispose") || !hasModifier(m, ast.KindReadonlyKeyword) || m.QuestionToken() != nil || m.Type() == nil || m.Type().Kind != ast.KindTypeOperator {
+						return false
+					}
+					op := m.Type().AsTypeOperatorNode()
+					if op.Operator != ast.KindUniqueKeyword || op.Type.Kind != ast.KindSymbolKeyword {
+						return false
+					}
+				}
+			}
+		}
+	}
+	for _, sf := range c.program.GetSourceFiles() {
+		if sf.FileName() == bundled.LibPath()+"/lib.es2015.symbol.d.ts" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	if tid, ok := c.builtins[name]; ok {
 		return tid, true
@@ -3076,7 +3121,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		objRec := c.addRecord(
-			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "setPrototypeOf"},
+			[]string{"keys", "values", "entries", "fromEntries", "assign", "freeze", "isFrozen", "seal", "isSealed", "create", "hasOwn", "getPrototypeOf", "defineProperty", "defineProperties", "is", "prototype", "getOwnPropertySymbols", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "setPrototypeOf", "isExtensible"},
 			[]uint32{
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tObject}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false),
@@ -3099,8 +3144,9 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 				c.addFuncType([]uint32{c.tAny}, 1, c.addRecordKeys([]uint32{keyIndexString}, []uint32{propDesc}, []uint8{0}), false),
 				c.addFuncType([]uint32{c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tString, 0), false),
 				c.addFuncType([]uint32{c.tAny, c.addUnion(c.tObject, c.tNull)}, 2, c.tAny, false),
+				c.addFuncType([]uint32{c.tUnknown}, 1, c.tBoolean, false),
 			},
-			make([]uint8, 21),
+			make([]uint8, 22),
 		)
 		objCtor := c.addFuncType([]uint32{c.tAny}, 0, c.tAny, false)
 		tid = c.addIntersection(objCtor, objRec)
@@ -3210,10 +3256,16 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	case "Boolean":
 		tid = c.addFuncType([]uint32{c.tUnknown}, 0, c.tBoolean, false)
 	case "Symbol":
-		if !c.names.symbol {
+		if !c.names.symbol && !c.hasStandardSymbolCalls() {
 			return 0, false
 		}
 		fnSym := c.addFuncType([]uint32{c.addUnion(c.tString, c.tNumber, c.tUndefined)}, 0, c.tSymbol, false)
+		if !c.names.symbol {
+			// 拡張された環境では標準ライブラリで存在を確認した呼び出しだけを公開する。
+			registry := c.addRecord([]string{"for"}, []uint32{c.addFuncType([]uint32{c.tString}, 1, c.tSymbol, false)}, []uint8{0})
+			tid = c.addIntersection(fnSym, registry)
+			break
+		}
 		symRec := c.addRecord(
 			[]string{"for", "iterator", "asyncIterator", "toStringTag", "hasInstance", "species", "dispose", "asyncDispose"},
 			[]uint32{c.addFuncType([]uint32{c.tString}, 1, c.tSymbol, false), c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol, c.tSymbol},

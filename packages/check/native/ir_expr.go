@@ -3475,6 +3475,7 @@ func (f *irFuncCtx) lowerCallExpr(ce *ast.CallExpression, depth int) (uint32, bo
 }
 
 func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32, depth int) (uint32, bool) {
+	delete(f.c.callPredicates, ce)
 	if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) &&
 		ce.Expression.Expression().Text() == "Iterator" && ast.IsIdentifier(ce.Expression.Name()) &&
 		ce.Expression.Name().Text() == "from" && len(ce.Arguments.Nodes) == 1 && f.vars["Iterator"] == nil {
@@ -4271,6 +4272,10 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						ptN := fnDecl.Parameters()[ai].Type()
 						if ptN.Kind == ast.KindTypeReference && ast.IsIdentifier(ptN.AsTypeReferenceNode().TypeName) && len(ptN.TypeArguments()) == 0 {
 							tpName := ptN.AsTypeReferenceNode().TypeName.Text()
+							// Readonly<T>の戻り値に対する文脈型をオブジェクトリテラルの各プロパティに伝える。
+							if a.Kind == ast.KindObjectLiteralExpression && int(retHint) < len(f.c.arena.kinds) && f.c.arena.kinds[retHint] == tkRecord && len(tps) == 1 && tps[0].Name().Text() == tpName && f.c.readonlyResult(fnFile, fnDecl.Type(), tpName) {
+								argHint = retHint
+							}
 							for _, tp := range tps {
 								if tp.Name().Text() == tpName && tp.AsTypeParameterDeclaration().Constraint != nil {
 									conNode := tp.AsTypeParameterDeclaration().Constraint
@@ -5496,6 +5501,18 @@ fallbackCall:
 				retT, ok = rt, true
 			}
 		}
+	}
+	// 実際に選ばれた単一引数のメソッドが持つ型述語を、条件分岐で再利用する。
+	if ok && len(argTIDs) == 1 && ast.IsPropertyAccessExpression(ce.Expression) && ce.QuestionDotToken == nil && ce.Expression.AsPropertyAccessExpression().QuestionDotToken == nil {
+		if target, found := f.c.firstArgPredicates[calleeT]; found {
+			if f.c.callPredicates == nil {
+				f.c.callPredicates = make(map[*ast.CallExpression]uint32)
+			}
+			f.c.callPredicates[ce] = target
+		}
+	}
+	if ok && len(explicitTypeArgs) == 0 && len(argTIDs) > 0 && f.c.readonlyFirstArg[calleeT] && int(argTIDs[0]) < len(f.c.arena.kinds) && f.c.arena.kinds[argTIDs[0]] == tkRecord {
+		retT = f.c.makeRecordFlag(argTIDs[0], flagReadonly, true)
 	}
 	if !ok {
 		// Check if the call only failed due to argument type mismatch(es) on argument(s) explicitly suppressed by `@ts-expect-error`.

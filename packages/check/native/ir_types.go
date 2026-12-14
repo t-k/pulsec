@@ -1629,6 +1629,21 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				}
 			}
 		}
+		// 配列と固定長タプルではReadonlyArray<infer I>の要素型を直接束縛できる。
+		if f != nil && ct.FalseType.Kind == ast.KindNeverKeyword && ct.ExtendsType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) &&
+			ct.ExtendsType.AsTypeReferenceNode().TypeName.Text() == "ReadonlyArray" && f.Locals["ReadonlyArray"] == nil &&
+			len(ct.ExtendsType.TypeArguments()) == 1 && ct.ExtendsType.TypeArguments()[0].Kind == ast.KindInferType &&
+			(c.arena.kinds[checkT] == tkArray || (c.arena.kinds[checkT] == tkTuple && c.arena.flags[checkT]&flagOptional == 0)) {
+			param := ct.ExtendsType.TypeArguments()[0].AsInferTypeNode().TypeParameter
+			if param.AsTypeParameterDeclaration().Constraint == nil {
+				elem := c.arena.dataA[checkT]
+				if c.arena.kinds[checkT] == tkTuple {
+					elem = c.addUnion(c.arena.elems[elem : elem+c.arena.dataB[checkT]]...)
+				}
+				newEnv[param.Name().Text()] = elem
+				return c.lowerTypeNode(f, ct.TrueType, depth+1)
+			}
+		}
 		// Handle `T extends Iterator<infer V> ? TrueType : FalseType` when `checkT` is a known `Iterator<X>`.
 		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeReference &&
 			ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) &&
@@ -4586,6 +4601,16 @@ func (c *irModuleChecker) makeSetType(vt uint32) uint32 {
 	return setNom
 }
 
+// 戻り値が標準のReadonly<T>で、Tが単独の型引数であることを確認する。
+func (c *irModuleChecker) readonlyResult(f *ast.SourceFile, ret *ast.Node, name string) bool {
+	if ret == nil || ret.Kind != ast.KindTypeReference || len(ret.TypeArguments()) != 1 || !c.names.utilities || f == nil || f.Locals["Readonly"] != nil {
+		return false
+	}
+	ref := ret.AsTypeReferenceNode().TypeName
+	arg := ret.TypeArguments()[0]
+	return ast.IsIdentifier(ref) && ref.Text() == "Readonly" && arg.Kind == ast.KindTypeReference && len(arg.TypeArguments()) == 0 && ast.IsIdentifier(arg.AsTypeReferenceNode().TypeName) && arg.AsTypeReferenceNode().TypeName.Text() == name
+}
+
 func (c *irModuleChecker) lowerSignatureType(f *ast.SourceFile, sigNode *ast.Node, retNode *ast.Node, depth int) (uint32, bool) {
 	if f != c.file && sigNode.Kind == ast.KindMethodDeclaration {
 		c.inForeignMethodSig++
@@ -4946,11 +4971,37 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			c.fnTypeParams = make(map[uint32][]uint32)
 		}
 		c.fnTypeParams[fnTID] = ownTPs
+		// Tの推論元が第1引数だけなら、呼び出し後に制約より具体的なプロパティを復元できる。
+		if len(ownTPs) == 1 && req > 0 && !hasRest && len(pTIDs) > 0 && pTIDs[0] == ownTPs[0] && c.readonlyResult(f, retNode, tps[0].Name().Text()) {
+			unique := true
+			var usesParam func(*ast.Node) bool
+			usesParam = func(n *ast.Node) bool {
+				return (ast.IsIdentifier(n) && n.Text() == tps[0].Name().Text()) || n.ForEachChild(usesParam)
+			}
+			for _, p := range sigNode.Parameters()[1:] {
+				if usesParam(p) {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				if c.readonlyFirstArg == nil {
+					c.readonlyFirstArg = make(map[uint32]bool)
+				}
+				c.readonlyFirstArg[fnTID] = true
+			}
+		}
 	}
 	if retNode != nil && retNode.Kind == ast.KindTypePredicate {
 		if tpn := retNode.AsTypePredicateNode(); tpn.Type != nil {
 			if pt, okP := c.lowerTypeNode(f, tpn.Type, depth+1); okP {
 				c.predTargets[fnTID] = pt
+				if len(tps) == 0 && len(sigNode.Parameters()) == 1 && tpn.AssertsModifier == nil && tpn.ParameterName != nil && ast.IsIdentifier(tpn.ParameterName) && ast.IsIdentifier(sigNode.Parameters()[0].Name()) && tpn.ParameterName.Text() == sigNode.Parameters()[0].Name().Text() {
+					if c.firstArgPredicates == nil {
+						c.firstArgPredicates = make(map[uint32]uint32)
+					}
+					c.firstArgPredicates[fnTID] = pt
+				}
 				if tpn.ParameterName != nil && tpn.ParameterName.Kind == ast.KindThisType {
 					if c.thisPredTargets == nil {
 						c.thisPredTargets = map[uint32]uint32{}
