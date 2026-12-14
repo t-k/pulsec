@@ -3804,8 +3804,26 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				case "LocalesArgument":
 					locItem := c.addUnion(c.tString, c.tObject)
 					return c.addUnion(locItem, c.arena.addNode(tkArray, flagReadonly, 0, locItem, 0), c.tUndefined), true
-				case "Locale", "NumberFormatOptions", "DateTimeFormatOptions", "CollatorOptions":
+				case "Locale":
 					return c.tObject, true
+				case "NumberFormatOptions":
+					return c.addRecord(
+						[]string{"localeMatcher", "style", "numberingSystem", "unit", "unitDisplay", "currency", "currencyDisplay", "currencySign", "useGrouping", "minimumIntegerDigits", "minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits", "notation", "compactDisplay", "signDisplay", "roundingIncrement", "roundingMode", "roundingPriority", "trailingZeroDisplay"},
+						[]uint32{
+							c.addUnion(c.addStringLiteral("lookup"), c.addStringLiteral("best fit")),
+							c.addUnion(c.addStringLiteral("decimal"), c.addStringLiteral("currency"), c.addStringLiteral("percent"), c.addStringLiteral("unit")),
+							c.tString, c.tString,
+							c.addUnion(c.addStringLiteral("short"), c.addStringLiteral("long"), c.addStringLiteral("narrow")),
+							c.tString, c.tString, c.tString,
+							c.addUnion(c.tBoolean, c.tString),
+							c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber,
+							c.addUnion(c.addStringLiteral("standard"), c.addStringLiteral("scientific"), c.addStringLiteral("engineering"), c.addStringLiteral("compact")),
+							c.addUnion(c.addStringLiteral("short"), c.addStringLiteral("long")),
+							c.addUnion(c.addStringLiteral("auto"), c.addStringLiteral("never"), c.addStringLiteral("always"), c.addStringLiteral("exceptZero"), c.addStringLiteral("negative")),
+							c.tNumber, c.tString, c.tString, c.tString,
+						},
+						[]uint8{flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional, flagOptional},
+					), true
 				case "SegmentData":
 					return c.makeIntlSegmentData(), true
 				case "Segments":
@@ -8276,7 +8294,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 					if i < len(typeArgs) && typeArgs[i].Kind == ast.KindInferType {
 						argTID = c.bindInferArgument(typeArgs[i], argTID)
 					}
-				} else if !(constraintTID == c.tNever && int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam) && !c.checkConstraintSubtype(argTID, constraintTID, 64) {
+				} else if !(constraintTID == c.tNever && int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
+					(c.arena.dataB[argTID] == c.tNever || (c.arena.dataB[argTID] != invalidIRID && int(c.arena.dataB[argTID]) < len(c.arena.kinds) && c.arena.kinds[c.arena.dataB[argTID]] == tkTypeParam && c.arena.dataB[c.arena.dataB[argTID]] == c.tNever))) &&
+					!c.checkConstraintSubtype(argTID, constraintTID, 64) {
 					if len(c.resolving) > 0 {
 						der := argTID
 						if der == c.tThisParam && c.currentThisPH != 0 {

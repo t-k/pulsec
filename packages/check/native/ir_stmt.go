@@ -1809,7 +1809,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 								}
 							}
 						}
-						if n.Kind == ast.KindArrowFunction || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindFunctionDeclaration {
+						if n.Kind == ast.KindArrowFunction || n.Kind == ast.KindFunctionExpression || n.Kind == ast.KindFunctionDeclaration || n.Kind == ast.KindBlock {
 							return
 						}
 						n.ForEachChild(func(ch *ast.Node) bool {
@@ -3952,7 +3952,26 @@ func (f *irFuncCtx) narrowTypeofCmp(lhs, rhs *ast.Node, negated bool) {
 			var kept []uint32
 			for i := uint32(0); i < cnt; i++ {
 				m := f.c.arena.elems[st+i]
-				isFn := int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction
+				isFn := false
+				if int(m) < len(f.c.arena.kinds) {
+					switch f.c.arena.kinds[m] {
+					case tkFunction:
+						isFn = true
+					case tkIntersection:
+						ist, icnt := f.c.arena.dataA[m], f.c.arena.dataB[m]
+						for ii := uint32(0); ii < icnt; ii++ {
+							im := f.c.arena.elems[ist+ii]
+							if int(im) < len(f.c.arena.kinds) && f.c.arena.kinds[im] == tkFunction {
+								isFn = true
+								break
+							}
+						}
+					case tkRecord, tkNominal:
+						if _, okC := f.c.lookupProp(m, "__call"); okC {
+							isFn = true
+						}
+					}
+				}
 				if isFn != negated {
 					kept = append(kept, m)
 				}

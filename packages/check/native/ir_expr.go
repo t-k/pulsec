@@ -942,7 +942,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				assigned = v.declTID
 			}
 			f.prog.emit(opAssign, v.slot, assigned, 0)
-			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && !(f.c.arena.kinds[v.declTID] == tkAny && v.isEvolving) {
+			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && !(f.c.arena.kinds[v.declTID] == tkAny && v.isEvolving && rhs != f.c.tUnknown) {
 				v.flowTID = v.declTID
 			} else {
 				v.flowTID = rhs
@@ -968,7 +968,8 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				kid := f.c.internKey(pa.Name().Text())
 				for ii := uint32(0); ii < icnt; ii++ {
 					if mt, mf, okM := f.c.arena.lookupProp(f.c.arena.elems[ist+ii], kid, 32); okM && mf&flagReadonly == 0 {
-						pt, pf = mt, mf
+						pt = f.c.addIntersection(pt, mt)
+						pf &^= flagReadonly
 						break
 					}
 				}
@@ -1511,7 +1512,8 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				kid := f.c.internKey(pa.Name().Text())
 				for ii := uint32(0); ii < icnt; ii++ {
 					if mt, mf, okM := f.c.arena.lookupProp(f.c.arena.elems[ist+ii], kid, 32); okM && mf&flagReadonly == 0 {
-						pt, pf = mt, mf
+						pt = f.c.addIntersection(pt, mt)
+						pf &^= flagReadonly
 						break
 					}
 				}
@@ -1797,6 +1799,15 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 						return true
 					}
 					if f.c.arena.kinds[t] == tkRecord || f.c.arena.kinds[t] == tkNominal {
+						if f.c.arena.kinds[t] == tkNominal {
+							nomID := f.c.arena.dataA[t]
+							if (f.c.nominals["MapCtor"] != 0 && nomID == f.c.nominals["MapCtor"]) ||
+								(f.c.nominals["SetCtor"] != 0 && nomID == f.c.nominals["SetCtor"]) ||
+								(f.c.nominals["WeakMapCtor"] != 0 && nomID == f.c.nominals["WeakMapCtor"]) ||
+								(f.c.nominals["WeakSetCtor"] != 0 && nomID == f.c.nominals["WeakSetCtor"]) {
+								return true
+							}
+						}
 						if _, okN := f.c.lookupProp(t, "__new"); okN {
 							return true
 						}
@@ -2275,6 +2286,11 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 						}
 					}
 					if len(subst) > 0 {
+						for tp, arg := range subst {
+							if con := f.c.arena.dataB[tp]; con != invalidIRID && !f.c.arena.isSubtype(arg, con, 32) {
+								return 0, false
+							}
+						}
 						return f.c.substType(fnT, subst, 0), true
 					}
 					return 0, false
@@ -2326,6 +2342,10 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 				} else if e.Parent != nil && e.Parent.Kind == ast.KindJsxExpression {
 					irTrace(f.c.file, "JSX this missing hint=%d", effHint)
 					return 0, false
+				} else if e.Parent != nil && e.Parent.Kind == ast.KindAsExpression {
+					prev := f.thisTID
+					f.thisTID = 0
+					defer func() { f.thisTID = prev }()
 				}
 			}
 			return f.lowerFuncExprContextualWithRet(e, ep, retHint, false, depth+1)
@@ -4380,7 +4400,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				}
 			}
 		}
-		if mName == "call" && len(ce.Arguments.Nodes) == 2 && ast.IsPropertyAccessExpression(ce.Expression.Expression()) {
+		if mName == "call" && len(ce.Arguments.Nodes) == 2 && f.vars["Array"] == nil && f.c.file.Locals["Array"] == nil && ast.IsPropertyAccessExpression(ce.Expression.Expression()) {
 			innerPA := ce.Expression.Expression().AsPropertyAccessExpression()
 			if ast.IsIdentifier(innerPA.Name()) && innerPA.Name().Text() == "map" && ast.IsPropertyAccessExpression(innerPA.Expression) {
 				protoPA := innerPA.Expression.AsPropertyAccessExpression()
@@ -4558,7 +4578,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				}
 				return f.c.internNominal("Promise", invalidIRID, f.c.unwrapAwaited(at)), true
 			}
-		} else if mName == "race" && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 && ce.Arguments.Nodes[0].Kind == ast.KindArrayLiteralExpression {
+		} else if mName == "race" && ce.TypeArguments == nil && f.vars["Promise"] == nil && f.c.file.Locals["Promise"] == nil && ce.Arguments != nil && len(ce.Arguments.Nodes) == 1 && ce.Arguments.Nodes[0].Kind == ast.KindArrayLiteralExpression {
 			elems := ce.Arguments.Nodes[0].AsArrayLiteralExpression().Elements.Nodes
 			var parts []uint32
 			allOK := true

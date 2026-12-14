@@ -3681,8 +3681,7 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 		tid = c.addIntersection(u8Static, u8Ctor)
 	case "Set", "Map", "WeakSet", "WeakMap":
-		ctorRec := c.addRecord([]string{"__new"}, []uint32{c.addFuncType([]uint32{c.tAny}, 0, c.tAny, true)}, []uint8{0})
-		tid = c.internNominal(name+"Ctor", ctorRec, invalidIRID)
+		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "CryptoKey":
 		tid = c.internNominal("CryptoKeyCtor", c.tObject, invalidIRID)
 	case "AbortSignal":
