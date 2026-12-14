@@ -684,6 +684,13 @@ func (f *irFuncCtx) lowerIdentifier(name string) (uint32, bool) {
 				}
 			}
 		}
+		if ast.IsFunctionDeclaration(decl) && impFile != nil && impFile.Symbol != nil && decl.Name() != nil && ast.IsIdentifier(decl.Name()) {
+			if esym := impFile.Symbol.Exports[decl.Name().Text()]; esym != nil && len(esym.Declarations) > 1 {
+				if ft, okF := f.c.resolveExportValueType(impFile, decl.Name().Text()); okF {
+					return ft, true
+				}
+			}
+		}
 		return f.c.resolveDeclValueType(impFile, decl)
 	}
 	if nsFile := f.c.namespaces[name]; nsFile != nil {

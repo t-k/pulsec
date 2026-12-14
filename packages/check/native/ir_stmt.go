@@ -438,6 +438,8 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 					}
 				} else if et, _, ok := f.c.checkIndexDist(rhsTID, f.c.tNumber, 0); ok {
 					restT = f.c.arena.addNode(tkArray, 0, 0, et, 0)
+				} else if elT, okIter := f.c.tryIterableElemType(rhsTID, 0); okIter {
+					restT = f.c.arena.addNode(tkArray, 0, 0, elT, 0)
 				} else {
 					return false
 				}
@@ -451,6 +453,14 @@ func (f *irFuncCtx) bindPattern(pat *ast.Node, rhsTID uint32, mutable bool, dept
 				idxTID = f.c.tNumber
 			}
 			et, pf, ok := f.c.checkIndexDist(rhsTID, idxTID, 0)
+			if !ok {
+				if elT, okIter := f.c.tryIterableElemType(rhsTID, 0); okIter {
+					et, pf, ok = elT, 0, true
+					if f.c.program.Options().NoUncheckedIndexedAccess.IsTrue() {
+						pf |= flagOptional
+					}
+				}
+			}
 			if !ok {
 				irTrace(f.c.file, "array binding checkIndexDist failed: rhs=%d (k=%d) idx=%d", rhsTID, f.c.arena.kinds[rhsTID], i)
 				return false
@@ -2372,6 +2382,12 @@ func (f *irFuncCtx) peekPropType(e *ast.Node) (uint32, bool) {
 			idx = f.c.addNumberLiteral(ea.ArgumentExpression.Text())
 		case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 			idx = f.c.addStringLiteral(ea.ArgumentExpression.Text())
+		case ast.KindIdentifier:
+			if v := f.vars[ea.ArgumentExpression.Text()]; v != nil {
+				idx = v.flowTID
+			} else {
+				return 0, false
+			}
 		default:
 			return 0, false
 		}
