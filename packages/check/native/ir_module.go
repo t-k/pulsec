@@ -294,6 +294,22 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 		irTrace(c.file, "  diff[%d]: arr elem %d(k=%d f=%d a=%d b=%d) not <: %d(k=%d f=%d a=%d b=%d)",
 			d, c.arena.dataA[a], c.arena.kinds[c.arena.dataA[a]], c.arena.flags[c.arena.dataA[a]], c.arena.dataA[c.arena.dataA[a]], c.arena.dataB[c.arena.dataA[a]],
 			c.arena.dataA[b], c.arena.kinds[c.arena.dataA[b]], c.arena.flags[c.arena.dataA[b]], c.arena.dataA[c.arena.dataA[b]], c.arena.dataB[c.arena.dataA[b]])
+		c.traceRecDiff(c.arena.dataA[a], c.arena.dataA[b], d+1)
+		return
+	}
+	if c.arena.kinds[a] == tkUnion {
+		ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+		for i := uint32(0); i < acnt; i++ {
+			am := c.arena.elems[ast0+i]
+			if !c.arena.isSubtype(am, b, 32) {
+				irTrace(c.file, "  diff[%d]: union lhs[%d/%d] %d(k=%d f=%d a=%d b=%d) not <: %d(k=%d b=%d)",
+					d, i, acnt, am, c.arena.kinds[am], c.arena.flags[am], c.arena.dataA[am], c.arena.dataB[am], b, c.arena.kinds[b], c.arena.dataB[b])
+				if c.arena.kinds[b] == tkUnion && i < c.arena.dataB[b] {
+					c.traceRecDiff(am, c.arena.elems[c.arena.dataA[b]+i], d+1)
+				}
+				break
+			}
+		}
 		return
 	}
 	if c.arena.kinds[b] == tkIntersection {
@@ -308,8 +324,12 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 		return
 	}
 	if c.arena.kinds[a] != tkRecord || c.arena.kinds[b] != tkRecord {
-		irTrace(c.file, "  diff[%d]: a=%d(k=%d f=%d a=%d b=%d) not <: b=%d(k=%d f=%d a=%d b=%d)",
-			d, a, c.arena.kinds[a], c.arena.flags[a], c.arena.dataA[a], c.arena.dataB[a],
+		extra := ""
+		if c.arena.kinds[a] == tkRecord && c.arena.dataB[a] == 1 {
+			extra = " prop0=" + c.keyNames[c.arena.propKeys[c.arena.dataA[a]]]
+		}
+		irTrace(c.file, "  diff[%d]: a=%d(k=%d f=%d a=%d b=%d%s) not <: b=%d(k=%d f=%d a=%d b=%d)",
+			d, a, c.arena.kinds[a], c.arena.flags[a], c.arena.dataA[a], c.arena.dataB[a], extra,
 			b, c.arena.kinds[b], c.arena.flags[b], c.arena.dataA[b], c.arena.dataB[b])
 		return
 	}
@@ -531,13 +551,26 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 	}
 	c := newIRModuleChecker(p, f, augmented, names)
 	c.sharedAmb = sharedAmb
+	fileText := f.Text()
+	fileLines := strings.Split(fileText, "\n")
 	for _, d := range f.CommentDirectives {
 		line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(f, d.Loc.End())
+		targetLine := line + 1
+		// Skip intervening blank or comment-only lines (e.g. `// eslint-disable-next-line ...`)
+		// so directives attach to the actual statement line, matching TypeScript's rule.
+		for targetLine < len(fileLines) {
+			trimmed := strings.TrimSpace(fileLines[targetLine])
+			if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+				targetLine++
+				continue
+			}
+			break
+		}
 		switch d.Kind {
 		case ast.CommentDirectiveKindIgnore:
-			c.ignoredLines[line+1] = true
+			c.ignoredLines[targetLine] = true
 		case ast.CommentDirectiveKindExpectError:
-			c.expectErrorLines[line+1] = false
+			c.expectErrorLines[targetLine] = false
 		default:
 			return false
 		}

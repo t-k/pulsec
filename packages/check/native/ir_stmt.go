@@ -1748,6 +1748,23 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 							f.prog.emit(opNarrow, v.slot, narrowed, 0)
 							return
 						}
+					} else if int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkTypeParam {
+						if con := f.c.arena.dataB[v.flowTID]; con != invalidIRID && int(con) < len(f.c.arena.kinds) && f.c.arena.kinds[con] == tkUnion {
+							st, cnt := f.c.arena.dataA[con], f.c.arena.dataB[con]
+							var kept []uint32
+							for i := uint32(0); i < cnt; i++ {
+								m := f.c.arena.elems[st+i]
+								if _, _, hasP := f.c.arena.lookupProp(m, pk, 32); hasP {
+									kept = append(kept, m)
+								}
+							}
+							if len(kept) > 0 && uint32(len(kept)) < cnt {
+								narrowed := f.c.addIntersection(v.flowTID, f.c.addUnion(kept...))
+								v.flowTID = narrowed
+								f.prog.emit(opNarrow, v.slot, narrowed, 0)
+								return
+							}
+						}
 					}
 					if _, _, hasProp := f.c.arena.lookupProp(v.flowTID, pk, 32); !hasProp {
 						propRec := f.c.addRecordKeys([]uint32{pk}, []uint32{f.c.tUnknown}, []uint8{0})

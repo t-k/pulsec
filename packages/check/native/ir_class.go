@@ -323,16 +323,22 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				}
 			}
 			retNode := md.Type
+			prevThisCon := c.arena.dataB[c.tThisParam]
+			if len(privKeys) > 0 {
+				c.arena.dataB[c.tThisParam] = c.addRecordKeys(privKeys, privTIDs, privFlags)
+			}
 			var ft uint32
 			if retNode != nil {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, retNode, 0)
+				c.arena.dataB[c.tThisParam] = prevThisCon
 				if !ok {
 					return false
 				}
 			} else {
 				var ok bool
 				ft, ok = c.lowerSignatureType(c.file, m, nil, 0)
+				c.arena.dataB[c.tThisParam] = prevThisCon
 				if !ok {
 					return false
 				}
