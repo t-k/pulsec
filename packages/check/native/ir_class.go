@@ -849,10 +849,19 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			isGenMethod := m.Kind == ast.KindMethodDeclaration && m.AsMethodDeclaration().AsteriskToken != nil
 			inferRet := m.Kind == ast.KindConstructor || m.Type() == nil
 			var expectedRet uint32 = c.tVoid
+			expectedYield := uint32(invalidIRID)
 			if !inferRet {
 				if isGenMethod && m.Type().Kind == ast.KindTypeReference {
 					tr := m.Type().AsTypeReferenceNode()
 					if ast.IsIdentifier(tr.TypeName) && (tr.TypeName.Text() == "Generator" || tr.TypeName.Text() == "AsyncGenerator") {
+						if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) > 0 {
+							var okY bool
+							expectedYield, okY = c.lowerTypeNode(c.file, tr.TypeArguments.Nodes[0], 0)
+							if !okY {
+								c.typeParamEnv = mPrevEnv
+								return false
+							}
+						}
 						if tr.TypeArguments != nil && len(tr.TypeArguments.Nodes) >= 2 {
 							rt, okR := c.lowerTypeNode(c.file, tr.TypeArguments.Nodes[1], 0)
 							if !okR {
@@ -940,6 +949,8 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				vars:        vars,
 				nextSlot:    &nextSlot,
 				expectedRet: expectedRet,
+				isGenerator: isGenMethod,
+				expectedYield: expectedYield,
 				isAsync:     isAsync,
 				reqUse:      reqUse,
 				inferRet:    inferRet,

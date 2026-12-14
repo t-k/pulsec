@@ -311,7 +311,7 @@ func (c *irModuleChecker) addFuncType(paramTIDs []uint32, reqCount uint64, retTI
 
 func (c *irModuleChecker) unwrapAwaited(tid uint32) uint32 {
 	for layer := 0; layer < 4; layer++ {
-		if u, ok := c.unwrapPromise(tid); ok && u != tid {
+		if u, ok := c.unwrapAwaitable(tid); ok && u != tid {
 			tid = u
 			continue
 		}
@@ -321,7 +321,7 @@ func (c *irModuleChecker) unwrapAwaited(tid uint32) uint32 {
 			changed := false
 			for i := uint32(0); i < cnt; i++ {
 				m := c.arena.elems[st+i]
-				if u, ok := c.unwrapPromise(m); ok {
+				if u, ok := c.unwrapAwaitable(m); ok {
 					members = append(members, u)
 					changed = true
 				} else {
@@ -8353,4 +8353,22 @@ func (c *irModuleChecker) openInterfaceArgs(a, b interfaceInstance) bool {
 		}
 	}
 	return true
+}
+
+func (c *irModuleChecker) unwrapAwaitable(t uint32) (uint32, bool) {
+	if u, ok := c.unwrapPromise(t); ok {
+		return u, true
+	}
+	if c.arena.kinds[t] != tkNominal && c.arena.kinds[t] != tkRecord {
+		return 0, false
+	}
+	then, ok := c.lookupProp(t, "then")
+	if !ok || c.arena.kinds[then] != tkFunction || c.arena.dataB[then] == 0 {
+		return 0, false
+	}
+	cb := c.stripNullish(c.arena.elems[c.arena.dataA[then]], irMaskNullish)
+	if c.arena.kinds[cb] != tkFunction || c.arena.dataB[cb] == 0 {
+		return 0, false
+	}
+	return c.arena.elems[c.arena.dataA[cb]], true
 }

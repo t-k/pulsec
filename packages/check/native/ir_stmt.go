@@ -16,6 +16,7 @@ type irFuncCtx struct {
 	retHint     uint32
 	isAsync     bool
 	isGenerator   bool
+	expectedYield uint32
 	reqUse        uint32
 	inferredRet   []uint32
 	inferredYield []uint32

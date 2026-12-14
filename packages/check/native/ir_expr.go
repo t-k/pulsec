@@ -424,32 +424,7 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		for layer := 0; layer < 4; layer++ {
-			if unwrapped, ok := f.c.unwrapPromise(inner); ok && unwrapped != inner {
-				inner = unwrapped
-				continue
-			}
-			if int(inner) < len(f.c.arena.kinds) && f.c.arena.kinds[inner] == tkUnion {
-				st, cnt := f.c.arena.dataA[inner], f.c.arena.dataB[inner]
-				members := make([]uint32, 0, cnt)
-				changed := false
-				for i := uint32(0); i < cnt; i++ {
-					m := f.c.arena.elems[st+i]
-					if u, okU := f.c.unwrapPromise(m); okU {
-						members = append(members, u)
-						changed = true
-					} else {
-						members = append(members, m)
-					}
-				}
-				if changed {
-					inner = f.c.addUnion(members...)
-					continue
-				}
-			}
-			break
-		}
-		return inner, true
+		return f.c.unwrapAwaited(inner), true
 	case ast.KindPropertyAccessExpression:
 		pa := e.AsPropertyAccessExpression()
 		if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
@@ -633,15 +608,31 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return f.lowerCallExpr(e.AsCallExpression(), depth+1)
 	case ast.KindYieldExpression:
 		ye := e.AsYieldExpression()
+		yt := f.c.tUndefined
 		if ye.Expression != nil {
-			yt, ok := f.lowerExpr(ye.Expression, depth+1)
+			var ok bool
+			yt, ok = f.lowerExpr(ye.Expression, depth+1)
 			if !ok {
 				return 0, false
 			}
-			f.inferredYield = append(f.inferredYield, yt)
-		} else {
-			f.inferredYield = append(f.inferredYield, f.c.tUndefined)
 		}
+		if f.isGenerator && f.expectedYield != invalidIRID && ye.AsteriskToken == nil {
+			if f.isAsync {
+				yt = f.c.unwrapAwaited(yt)
+			}
+			dst := f.expectedYield
+			if !f.c.arena.isSubtype(yt, dst, 32) {
+				return 0, false
+			}
+			// 同名のクラスでも型引数の置換後にメンバーが異なる場合がある。
+			if decl := f.c.classDeclByType[yt]; decl != nil && decl == f.c.classDeclByType[dst] && len(decl.TypeParameters()) > 0 {
+				srcRec, dstRec := f.c.arena.dataB[yt], f.c.arena.dataB[dst]
+				if srcRec != invalidIRID && dstRec != invalidIRID && !f.c.arena.isSubtype(srcRec, dstRec, 32) {
+					return 0, false
+				}
+			}
+		}
+		f.inferredYield = append(f.inferredYield, yt)
 		return f.c.tAny, true
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		return f.lowerFuncExpr(e, depth+1)
@@ -3724,7 +3715,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					ok0 = true
 				}
 			} else if cbT, okCB := f.lowerExpr(arg0, depth+1); okCB {
-				if rt, okC := f.c.arena.checkCall(cbT, []uint32{valT}, 32); okC {
+				if rt, okC := f.c.arena.checkCall(f.c.stripNullish(cbT, irMaskNullish), []uint32{valT}, 32); okC {
 					fulRet = f.c.unwrapAwaited(rt)
 					ok0 = true
 				}
@@ -3745,7 +3736,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							ok1 = false
 						}
 					} else if cbT, okCB := f.lowerExpr(arg1, depth+1); okCB {
-						if rt, okC := f.c.arena.checkCall(cbT, []uint32{f.c.tAny}, 32); okC {
+						if rt, okC := f.c.arena.checkCall(f.c.stripNullish(cbT, irMaskNullish), []uint32{f.c.tAny}, 32); okC {
 							resVal = f.c.addUnion(resVal, f.c.unwrapAwaited(rt))
 						} else {
 							ok1 = false
@@ -5920,6 +5911,11 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 				if int(i) < len(argParams) {
 					ap = argParams[i]
 				}
+				// 文脈から得た同一の引数型を再帰的に推論すると、内部の型変数が自分自身に束縛される。
+				if len(explicitTypeArgs) == 0 && ap == f.c.arena.elems[fst+i] {
+					nps[i] = ap
+					continue
+				}
 				np, ch := replaceCalleeTP(f.c.arena.elems[fst+i], ap, d+1)
 				nps[i] = np
 				if ch {
@@ -6573,6 +6569,7 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		retHint:        retHint,
 		isAsync:        isAsync,
 		isGenerator:    isGen,
+		expectedYield:  invalidIRID,
 		constBoolConds: f.constBoolConds,
 		reqUse:      f.reqUse,
 		inferRet:    inferRet,
