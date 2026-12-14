@@ -3189,8 +3189,15 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		if irTraceEnabled {
 			for i := range prog.opKinds {
 				k := prog.opKinds[i]
+				if k == opDecl {
+					initT := prog.opC[i] >> 8
+					if !c.arena.isSubtype(initT, prog.opB[i], 32) {
+						irTrace(c.file, "stmtProgram op[%d] DECL failed: init=%d(k=%d) not <: decl=%d(k=%d)",
+							i, initT, c.arena.kinds[initT], prog.opB[i], c.arena.kinds[prog.opB[i]])
+					}
+				}
 				if k == opCheckSubtype {
-					if !c.arena.isSubtype(prog.opA[i], prog.opB[i], 32) {
+					if !c.arena.isSubtype(prog.opA[i], prog.opB[i], 32) || (prog.opA[i] == 0 && prog.opC[i] == 0) {
 						a, b := prog.opA[i], prog.opB[i]
 						irTrace(c.file, "stmtProgram op[%d] CHECK_SUBTYPE failed: %d (k=%d) not <: %d (k=%d)",
 							i, a, c.arena.kinds[a], b, c.arena.kinds[b])

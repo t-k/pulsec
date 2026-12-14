@@ -1201,6 +1201,43 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 			}
 		}
+		// When CheckType is a concrete rest-tuple `[A, ...B[]]` (minLen = cnt-1, unbounded maxLen)
+		// and ExtendsType is a tuple whose fixed/minimum length makes matching impossible
+		// (e.g. `readonly [infer H]` fixed-length, or `readonly [infer H, ...infer R extends [X, ...X[]]]` with minLen > checkMinLen),
+		// the true branch is unreachable.
+		if !c.containsTypeParam(checkT) && int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTuple &&
+			c.arena.flags[checkT]&flagRest != 0 && int(extT) < len(c.arena.kinds) && c.arena.kinds[extT] == tkTuple {
+			checkMin := uint64(0)
+			if c.arena.dataB[checkT] > 0 {
+				checkMin = uint64(c.arena.dataB[checkT] - 1)
+			}
+			extFixed := c.arena.flags[extT]&flagRest == 0 && c.arena.flags[extT]&flagOptional == 0
+			extMin := uint64(0)
+			if c.arena.flags[extT]&flagRest != 0 && c.arena.dataB[extT] > 0 {
+				est, ecnt := c.arena.dataA[extT], c.arena.dataB[extT]
+				extMin = uint64(ecnt - 1)
+				lastEl := c.arena.elems[est+ecnt-1]
+				if int(lastEl) < len(c.arena.kinds) && c.arena.kinds[lastEl] == tkTypeParam && c.arena.dataB[lastEl] != invalidIRID {
+					rCon := c.arena.dataB[lastEl]
+					if int(rCon) < len(c.arena.kinds) && c.arena.kinds[rCon] == tkTuple {
+						if c.arena.flags[rCon]&flagRest != 0 && c.arena.dataB[rCon] > 0 {
+							extMin += uint64(c.arena.dataB[rCon] - 1)
+						} else if c.arena.flags[rCon]&flagOptional != 0 {
+							extMin += c.arena.masks[rCon]
+						} else {
+							extMin += uint64(c.arena.dataB[rCon])
+						}
+					}
+				}
+			}
+			if extFixed || (extMin > checkMin) {
+				falseDepth := depth + 1
+				if ct.FalseType != nil && ct.FalseType.Kind == ast.KindConditionalType {
+					falseDepth = depth
+				}
+				return c.lowerTypeNode(f, ct.FalseType, falseDepth)
+			}
+		}
 		// When CheckType is concrete `undefined`/`null` and ExtendsType is a concrete/object type not accepting nullish
 		// (even if ExtendsType has nested generic method type params), the true branch is unreachable.
 		if (checkT == c.tUndefined || checkT == c.tNull) && !c.arena.isSubtype(checkT, extT, 32) {
@@ -1682,6 +1719,12 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		tp := mt.TypeParameter.AsTypeParameterDeclaration()
 		if tp.Constraint == nil || mt.Type == nil {
 			return 0, false
+		}
+		// Homomorphic mapped type `{ [K in keyof T]: ... }` distributes over `T = never` -> `never`.
+		if tp.Constraint.Kind == ast.KindTypeOperator && tp.Constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword {
+			if targetT, okT := c.lowerTypeNode(f, tp.Constraint.AsTypeOperatorNode().Type, depth+1); okT && targetT == c.tNever {
+				return c.tNever, true
+			}
 		}
 		keyDomain, ok := c.lowerTypeNode(f, tp.Constraint, depth+1)
 		if !ok {
@@ -2639,6 +2682,11 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				return 0, false
 			}
 			isExtract := name == "Extract"
+			if isExtract && a != c.tNever && a != c.tAny && a != c.tUnknown && int(a) < len(c.arena.kinds) &&
+				(c.arena.kinds[a] == tkRecord || c.arena.kinds[a] == tkNominal || c.arena.kinds[a] == tkUnion) &&
+				c.typeNodeRefsActiveTP(typeArgs[1], 0) {
+				return c.internTypeParam(c.internKey("Extract:"+strconv.FormatUint(uint64(a), 10)+":"+strconv.FormatUint(uint64(b), 10)), a), true
+			}
 			if isExtract && c.arena.isSubtype(b, a, 32) {
 				return b, true
 			}
@@ -6912,6 +6960,14 @@ func (c *irModuleChecker) typeNodeRefsActiveTP(n *ast.Node, depth int) bool {
 		for _, p := range n.AsTupleTypeNode().Elements.Nodes {
 			if c.typeNodeRefsActiveTP(p, depth+1) {
 				return true
+			}
+		}
+	case ast.KindTypeLiteral:
+		for _, m := range n.Members() {
+			if m.Kind == ast.KindPropertySignature {
+				if c.typeNodeRefsActiveTP(m.AsPropertySignatureDeclaration().Type, depth+1) {
+					return true
+				}
 			}
 		}
 	}

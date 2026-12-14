@@ -1462,6 +1462,7 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			prev.preReg = false
 			var initTID uint32
 			var ok bool
+			expandoOK := false
 			if d.Type() != nil {
 				initTID, ok = f.lowerExprWithHint(d.Initializer(), prev.declTID, 0)
 				if ok && d.Initializer().Kind == ast.KindObjectLiteralExpression && d.Type().Kind == ast.KindTypeReference &&
@@ -1473,8 +1474,8 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 					} else if tn == "Pick" || tn == "Omit" {
 						keyArg = d.Type().TypeArguments()[1]
 					}
-					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) {
-						f.c.suppressesLine(d)
+					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) && f.c.suppressesLine(d) {
+						expandoOK = true
 					}
 				}
 			} else {
@@ -1483,7 +1484,6 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			if !ok {
 				return false
 			}
-			expandoOK := false
 			if !isLet && int(initTID) < len(f.c.arena.kinds) && f.c.arena.kinds[initTID] == tkFunction &&
 				int(prev.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[prev.declTID] == tkIntersection {
 				// TS expando function init: `const fn: ((...) => ...) & { p: T } = (...) => ...; fn.p = ...;`
@@ -1578,8 +1578,8 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 					} else if tn == "Pick" || tn == "Omit" {
 						keyArg = d.Type().TypeArguments()[1]
 					}
-					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) {
-						f.c.suppressesLine(d)
+					if keyArg != nil && f.c.typeNodeRefsActiveTP(keyArg, 0) && f.c.suppressesLine(d) {
+						initTID = declTID
 					}
 				}
 			} else {

@@ -137,8 +137,12 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		}
 		return f.c.tUndefined, true
 	case ast.KindDeleteExpression:
-		if _, ok := f.lowerExpr(e.Expression(), depth+1); !ok {
+		delT, ok := f.lowerExpr(e.Expression(), depth+1)
+		if !ok {
 			return 0, false
+		}
+		if !f.c.arena.isSubtype(f.c.tUndefined, delT, 32) {
+			f.c.suppressesLine(e)
 		}
 		return f.c.tBoolean, true
 	case ast.KindNonNullExpression:
@@ -850,7 +854,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					}
 				}
 			}
-			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesLine(be.Left)) {
 				return 0, false
 			}
 			if pf&flagOptional != 0 {
@@ -978,6 +982,10 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
 					allowNever = 1
 				}
+			}
+			if rhs == f.c.tNever && el == f.c.tNever {
+				allowNever = 1
+				f.c.suppressesLine(be.Left)
 			}
 			if !f.c.arena.isSubtype(rhs, el, 32) && f.c.suppressesLine(be.Left) {
 				if key := propAccessKey(be.Left); key != "" {
@@ -1269,7 +1277,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !ok && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkFunction && pa.Name().Text() == "prototype" {
 				pt, pf, ok = f.c.tAny, 0, true
 			}
-			if !ok || (pf&flagReadonly != 0 && !f.inCtor) {
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesLine(be.Left)) {
 				return 0, false
 			}
 			if pf&flagOptional != 0 {
@@ -1338,6 +1346,10 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
 					allowNever = 1
 				}
+			}
+			if rhs == f.c.tNever && el == f.c.tNever {
+				allowNever = 1
+				f.c.suppressesLine(be.Left)
 			}
 			if !f.c.arena.isSubtype(rhs, el, 32) && f.c.suppressesLine(be.Left) {
 				if key := propAccessKey(be.Left); key != "" {
@@ -1446,16 +1458,38 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				}
 			}
 		}
-		if f.c.arena.isSubtype(rt, lhs, 16) {
-			return lhs, true
+		hasFnMember := func(t uint32) bool {
+			if int(t) >= len(f.c.arena.kinds) {
+				return false
+			}
+			if f.c.arena.kinds[t] == tkFunction {
+				return true
+			}
+			if f.c.arena.kinds[t] == tkUnion {
+				st, cnt := f.c.arena.dataA[t], f.c.arena.dataB[t]
+				for i := uint32(0); i < cnt; i++ {
+					m := f.c.arena.elems[st+i]
+					if int(m) < len(f.c.arena.kinds) && f.c.arena.kinds[m] == tkFunction {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !hasFnMember(lhs) && !hasFnMember(rt) {
+			if f.c.arena.isSubtype(rt, lhs, 16) {
+				return lhs, true
+			}
 		}
 		if int(rt) < len(f.c.arena.kinds) && f.c.arena.kinds[rt] == tkArray && f.c.arena.dataA[rt] == f.c.tNever &&
 			int(lhs) < len(f.c.arena.kinds) && f.c.arena.kinds[lhs] == tkRecord && f.c.arena.dataB[lhs] == 1 &&
 			f.c.arena.propKeys[f.c.arena.dataA[lhs]] == keyIndexNumber {
 			return lhs, true
 		}
-		if f.c.arena.isSubtype(lhs, rt, 16) {
-			return rt, true
+		if !hasFnMember(lhs) && !hasFnMember(rt) {
+			if f.c.arena.isSubtype(lhs, rt, 16) {
+				return rt, true
+			}
 		}
 		return f.c.addUnion(lhs, rt), true
 	case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
@@ -5133,7 +5167,7 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 			}
 			switch f.c.arena.kinds[t] {
 			case tkTypeParam:
-				if !outerTPs[t] && !seenTP[t] {
+				if !outerTPs[t] && !seenTP[t] && !(int(f.c.arena.dataA[t]) < len(f.c.keyNames) && strings.HasPrefix(f.c.keyNames[f.c.arena.dataA[t]], "Extract:")) {
 					seenTP[t] = true
 					freeTPs = append(freeTPs, t)
 				}
@@ -5191,7 +5225,7 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 		}
 		switch f.c.arena.kinds[t] {
 		case tkTypeParam:
-			if outerTPs[t] && !calleeOwnTPs[t] {
+			if (outerTPs[t] && !calleeOwnTPs[t]) || (int(f.c.arena.dataA[t]) < len(f.c.keyNames) && strings.HasPrefix(f.c.keyNames[f.c.arena.dataA[t]], "Extract:")) {
 				return t, false
 			}
 			if bound, okB := inferred[t]; okB && arg == invalidIRID {
