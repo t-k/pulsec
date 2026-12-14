@@ -85,7 +85,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				}
 				baseCtor = c.substType(baseCtor, subst, 0)
 			}
-		} else if decl := c.imported[bName]; decl != nil && ast.IsClassDeclaration(decl) {
+		} else if decl := c.importedBaseClass(bName); decl != nil {
 			c.importUsed[bName] = true
 			baseClassDecl = decl
 			baseClassFile = c.importFile[bName]
@@ -93,11 +93,17 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			if resolved, okR := c.resolveDeclaredTypeIn(c.file, c.importFile[bName], bName, ext.TypeArguments(), 0); okR {
 				baseNom = resolved
 			} else {
+				if c.jsxAlias != nil {
+					return false
+				}
 				baseNom = c.internNominal(bName, c.tError, invalidIRID)
 			}
 			if ctorT, okC := c.resolveDeclValueType(c.importFile[bName], decl); okC {
 				baseCtor = ctorT
 			} else {
+				if c.jsxAlias != nil {
+					return false
+				}
 				baseCtor = c.addFuncType([]uint32{c.tString, c.tObject}, 0, baseNom, false)
 			}
 		} else if mv, ok := c.moduleVals[bName]; ok && int(mv) < len(c.arena.kinds) && c.arena.kinds[mv] == tkFunction {
@@ -190,6 +196,19 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			if i < len(baseExtTypeArgs) {
 				if at, okA := c.lowerTypeNode(c.file, baseExtTypeArgs[i], 0); okA {
 					bound = at
+				} else if c.jsxAlias != nil {
+					return false
+				}
+			}
+			if i >= len(baseExtTypeArgs) && ast.IsInterfaceDeclaration(c.imported[baseClassName]) {
+				params := c.imported[baseClassName].TypeParameters()
+				if i >= len(params) {
+					return false
+				}
+				var ok bool
+				bound, ok = c.lowerTypeNode(baseClassFile, params[i].AsTypeParameterDeclaration().DefaultType, 0)
+				if !ok {
+					return false
 				}
 			}
 			bEnv[tp.Name().Text()] = bound
@@ -236,6 +255,8 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				if pd.Type != nil {
 					if lt, okL := c.lowerTypeNode(baseClassFile, pd.Type, 0); okL {
 						pt = lt
+					} else if c.jsxAlias != nil {
+						return false
 					}
 				}
 				addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, 0, false)
@@ -364,7 +385,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					pt = c.tNumber
 				} else if pd.Initializer.Kind == ast.KindTrueKeyword || pd.Initializer.Kind == ast.KindFalseKeyword {
 					pt = c.tBoolean
-				} else if (pd.Initializer.Kind == ast.KindArrowFunction || pd.Initializer.Kind == ast.KindFunctionExpression) && pd.Initializer.Type() != nil {
+				} else if (pd.Initializer.Kind == ast.KindArrowFunction || pd.Initializer.Kind == ast.KindFunctionExpression) && (pd.Initializer.Type() != nil || c.jsxAlias != nil && ast.IsBlock(pd.Initializer.Body())) {
 					if sig, okS := c.lowerSignatureType(c.file, pd.Initializer, pd.Initializer.Type(), 0); okS {
 						pt = sig
 					}
@@ -837,13 +858,22 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 					return false
 				}
 				if declT == invalidIRID && initT != invalidIRID && !hasModifier(m, ast.KindStaticKeyword) {
-					if kid, okK := c.memberKeyID(c.file, m.Name()); okK && int(info.instRec) < len(c.arena.kinds) && c.arena.kinds[info.instRec] == tkRecord {
-						pst, pcnt := c.arena.dataA[info.instRec], c.arena.dataB[info.instRec]
-						for pi := uint32(0); pi < pcnt; pi++ {
-							if c.arena.propKeys[pst+pi] == kid {
-								c.arena.patchProp(pst+pi, initT)
-								clear(c.argMemo)
-								break
+					if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
+						records := []uint32{info.instRec}
+						if c.jsxAlias != nil {
+							records = append(records, info.privRec)
+						}
+						for _, rec := range records {
+							if int(rec) >= len(c.arena.kinds) || c.arena.kinds[rec] != tkRecord {
+								continue
+							}
+							pst, pcnt := c.arena.dataA[rec], c.arena.dataB[rec]
+							for pi := uint32(0); pi < pcnt; pi++ {
+								if c.arena.propKeys[pst+pi] == kid {
+									c.arena.patchProp(pst+pi, initT)
+									clear(c.argMemo)
+									break
+								}
 							}
 						}
 					}
@@ -915,6 +945,17 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			prog.emit(opDecl, 0, thisNom, (thisNom<<8)|0)
 			nextSlot := uint32(1)
 			for _, p := range m.Parameters() {
+				if c.jsxAlias != nil && p.Name().Kind == ast.KindObjectBindingPattern && p.Initializer() == nil && p.QuestionToken() == nil {
+					if p.Type() == nil && len(p.Name().AsBindingPattern().Elements.Nodes) == 0 {
+						continue
+					}
+					pt, ok := c.lowerTypeNode(c.file, p.Type(), 0)
+					tmp := &irFuncCtx{c: c, prog: &prog, vars: vars, nextSlot: &nextSlot, thisTID: thisNom}
+					if !ok || !tmp.bindPattern(p.Name(), pt, true, 0) {
+						return false
+					}
+					continue
+				}
 				if !ast.IsIdentifier(p.Name()) {
 					return false
 				}
@@ -957,19 +998,19 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 				prog.emit(opDecl, slot, pt, (pt<<8)|pFlags)
 			}
 			ctx := &irFuncCtx{
-				c:           c,
-				prog:        &prog,
-				vars:        vars,
-				nextSlot:    &nextSlot,
-				expectedRet: expectedRet,
-				isGenerator: isGenMethod,
+				c:             c,
+				prog:          &prog,
+				vars:          vars,
+				nextSlot:      &nextSlot,
+				expectedRet:   expectedRet,
+				isGenerator:   isGenMethod,
 				expectedYield: expectedYield,
-				isAsync:     isAsync,
-				reqUse:      reqUse,
-				inferRet:    inferRet,
-				thisTID:     thisNom,
-				superCtor:   info.baseCtor,
-				inCtor:      m.Kind == ast.KindConstructor,
+				isAsync:       isAsync,
+				reqUse:        reqUse,
+				inferRet:      inferRet,
+				thisTID:       thisNom,
+				superCtor:     info.baseCtor,
+				inCtor:        m.Kind == ast.KindConstructor,
 			}
 			if !hasModifier(m, ast.KindStaticKeyword) {
 				ctx.superMethods = info.superMethods
@@ -1067,4 +1108,26 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 		return false
 	}
 	return true
+}
+
+// クラスと同名のインターフェースが先に宣言されていても、extendsでは値側を参照する。
+func (c *irModuleChecker) importedBaseClass(name string) *ast.Node {
+	d := c.imported[name]
+	if d == nil || c.importTypeOnly[name] {
+		return nil
+	}
+	if ast.IsClassDeclaration(d) {
+		return d
+	}
+	file := c.importFile[name]
+	if ast.IsInterfaceDeclaration(d) && file != nil && file.Symbol != nil && file.IsDeclarationFile && c.jsxAlias != nil {
+		if sym := file.Symbol.Exports[d.Name().Text()]; sym != nil && len(sym.Declarations) == 2 {
+			for _, item := range sym.Declarations {
+				if ast.IsClassDeclaration(item) {
+					return item
+				}
+			}
+		}
+	}
+	return nil
 }

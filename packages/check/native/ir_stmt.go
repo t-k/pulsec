@@ -8,31 +8,31 @@ import (
 )
 
 type irFuncCtx struct {
-	c           *irModuleChecker
-	prog        *stmtProgram
-	vars        map[string]*irVar
-	nextSlot    *uint32
-	expectedRet uint32
-	retHint     uint32
-	isAsync     bool
-	isGenerator   bool
-	expectedYield uint32
-	reqUse        uint32
-	inferredRet   []uint32
-	inferredYield []uint32
+	c                    *irModuleChecker
+	prog                 *stmtProgram
+	vars                 map[string]*irVar
+	nextSlot             *uint32
+	expectedRet          uint32
+	retHint              uint32
+	isAsync              bool
+	isGenerator          bool
+	expectedYield        uint32
+	reqUse               uint32
+	inferredRet          []uint32
+	inferredYield        []uint32
 	inferRet             bool
 	retIsDeferredGeneric bool
-	thisTID      uint32
-	superCtor    uint32
-	superMethods map[uint32]uint32
-	inCtor       bool
+	thisTID          uint32
+	superCtor        uint32
+	superMethods     map[uint32]uint32
+	inCtor           bool
 	pendingConst     string
 	pendingConstTID  uint32
 	pendingConstUsed bool
-	scopeDepth   int
-	tailStmts    []*ast.Node
-	propNarrows  map[string]uint32
-	constBoolConds map[string]*ast.Node
+	scopeDepth       int
+	tailStmts        []*ast.Node
+	propNarrows      map[string]uint32
+	constBoolConds   map[string]*ast.Node
 }
 
 func stmtsAssignIdent(stmts []*ast.Node, name string) bool {
@@ -1937,7 +1937,7 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				}
 			}
 		}
-		if (be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken || be.OperatorToken.Kind == ast.KindExclamationEqualsToken) {
+		if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken || be.OperatorToken.Kind == ast.KindExclamationEqualsToken {
 			if key := propAccessKey(be.Left); key != "" && (be.Right.Kind == ast.KindNullKeyword || (ast.IsIdentifier(be.Right) && be.Right.Text() == "undefined")) {
 				if curT, ok := f.peekPropType(be.Left); ok {
 					mask := irMaskNullish
@@ -4429,4 +4429,47 @@ func (c *irModuleChecker) tryIterableElemType(iterT uint32, depth int) (uint32, 
 		}
 	}
 	return 0, false
+}
+
+// JSX名前空間の型宣言だけを受理し、値を含む拡張は通常の検査に委ねる。
+func (c *irModuleChecker) checkJSXAugmentation(s *ast.Node) bool {
+	if !hasModifier(s, ast.KindDeclareKeyword) || (c.jsxAlias == nil && c.jsxExtra == nil) {
+		return false
+	}
+	b := s.AsModuleDeclaration().Body
+	if b == nil || b.Kind != ast.KindModuleBlock || len(b.Statements()) != 1 {
+		return false
+	}
+	n := b.Statements()[0]
+	if ast.IsGlobalScopeAugmentation(s) {
+		if n.Kind != ast.KindModuleDeclaration || !ast.IsIdentifier(n.Name()) || n.Name().Text() != "JSX" {
+			return false
+		}
+		body := n.AsModuleDeclaration().Body
+		if body == nil || body.Kind != ast.KindModuleBlock || len(body.Statements()) != 1 {
+			return false
+		}
+		d := body.Statements()[0]
+		if !ast.IsInterfaceDeclaration(d) || d.Name().Text() != "Element" || len(d.TypeParameters()) != 0 {
+			return false
+		}
+		_, ok := c.lowerInterface(c.file, d, 0)
+		return ok
+	}
+	if !ast.IsStringLiteral(s.Name()) || c.importTarget(c.file, s.Name(), nil) != c.importFile[c.program.Options().JsxFactory] {
+		return false
+	}
+	d := jsxAugmentation(n)
+	if d == nil {
+		return false
+	}
+	for _, m := range d.Members() {
+		if c.jsxExtra[m.Name().Text()] != m {
+			return false
+		}
+		if _, ok := c.lowerTypeNode(c.file, m.Type(), 0); !ok {
+			return false
+		}
+	}
+	return true
 }

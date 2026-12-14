@@ -106,101 +106,109 @@ type irModuleChecker struct {
 
 	interfaceBases     map[uint32][]uint32
 	interfaceInstances []*[256]*interfaceInstance
-	classDeclByType  map[uint32]*ast.Node
-	anyClassInstance map[uint32]bool
-	program          *compiler.Program
-	file             *ast.SourceFile
-	augmented        map[*ast.SourceFile]bool
-	globals          *globalValues
-	names            standardNames
+	classDeclByType    map[uint32]*ast.Node
+	anyClassInstance   map[uint32]bool
+	program            *compiler.Program
+	file               *ast.SourceFile
+	domStyle           uint32
+	domNode            uint32
+	jsxThis            map[uint32]uint32
+	jsxAlias           *ast.Node
+	jsxTags            map[*ast.Node]*jsxTagIndex
+	jsxExtra           map[string]*ast.Node
+	augmented          map[*ast.SourceFile]bool
+	globals            *globalValues
+	names              standardNames
 
-	arena        typeArena
-	keys         map[string]uint32
-	keyNames     map[uint32]string
-	nominals       map[string]uint32
-	litStrCache    map[uint32]uint32
-	litNumCache    map[uint32]uint32
-	litBoolCache   [2]uint32
-	tpCache        map[tpCacheKey]uint32
-	union2Cache    map[uint64]uint32
-	union3Cache    map[[3]uint32]uint32
-	inter2Cache    map[uint64]uint32
-	typeCache          map[*ast.Node]uint32
-	methodSigCache     map[*ast.Node]uint32
-	methodSigPureCache map[*ast.Node]int8
-	firstArgPredicates map[uint32]uint32
-	callPredicates     map[*ast.CallExpression]uint32
-	thisPredTargets    map[uint32]uint32
-	cycleBreakGen      int
-	genericCache     map[genericCacheKey]uint32
-	unaryInstances   map[*ast.Node]map[uint32]uint32
-	readonlyFirstArg map[uint32]bool
-	fnTypeParams     map[uint32][]uint32
-	methodOrigin     map[uint32]irMethodOrigin
-	argShapes        map[string]uint32
-	fixedTuples      map[string]uint32
-	bindingDecls     map[*ast.Node]exportDeclVal
-	plainRefs        map[*ast.Node]*plainReference
-	signatureSymbols []uint32
-	constructorSymbols []uint32
-	argMemo          []argMemoEntry
-	interfacePool    []*interfaceScratch
-	envPool          []map[string]uint32
-	substMemo        map[uint32]uint32
-	localTargets     map[localTargetKey]*ast.SourceFile
-	iterYieldTypes   map[uint32]uint32
-	condCheckNarrows map[string]uint32
-	resolving        map[*ast.Node]uint32
-	exportDeclCache    map[exportDeclKey]exportDeclVal
-	exportStarTargets  map[*ast.SourceFile][]*ast.SourceFile
-	resolvingGeneric   map[genericCacheKey]uint32
-	resolvingDeclCnt   map[*ast.Node]int
-	resolvingOuterIsTP map[*ast.Node]bool
-	inForeignMethodSig int
-	directAlias    map[*ast.Node]int
-	guardedDepth   int
-	valCache       map[*ast.Node]uint32
-	fnSymCache     map[string]uint32
+	arena                 typeArena
+	keys                  map[string]uint32
+	keyNames              map[uint32]string
+	nominals              map[string]uint32
+	litStrCache           map[uint32]uint32
+	litNumCache           map[uint32]uint32
+	litBoolCache          [2]uint32
+	tpCache               map[tpCacheKey]uint32
+	union2Cache           map[uint64]uint32
+	union3Cache           map[[3]uint32]uint32
+	inter2Cache           map[uint64]uint32
+	typeCache             map[*ast.Node]uint32
+	methodSigCache        map[*ast.Node]uint32
+	methodSigPureCache    map[*ast.Node]int8
+	firstArgPredicates    map[uint32]uint32
+	callPredicates        map[*ast.CallExpression]uint32
+	thisPredTargets       map[uint32]uint32
+	cycleBreakGen         int
+	genericCache          map[genericCacheKey]uint32
+	unaryInstances        map[*ast.Node]map[uint32]uint32
+	readonlyFirstArg      map[uint32]bool
+	fnTypeParams          map[uint32][]uint32
+	methodOrigin          map[uint32]irMethodOrigin
+	argShapes             map[string]uint32
+	fixedTuples           map[string]uint32
+	bindingDecls          map[*ast.Node]exportDeclVal
+	plainRefs             map[*ast.Node]*plainReference
+	signatureSymbols      []uint32
+	constructorSymbols    []uint32
+	argMemo               []argMemoEntry
+	interfacePool         []*interfaceScratch
+	envPool               []map[string]uint32
+	substMemo             map[uint32]uint32
+	localTargets          map[localTargetKey]*ast.SourceFile
+	iterYieldTypes        map[uint32]uint32
+	condCheckNarrows      map[string]uint32
+	resolving             map[*ast.Node]uint32
+	exportDeclCache       map[exportDeclKey]exportDeclVal
+	exportStarTargets     map[*ast.SourceFile][]*ast.SourceFile
+	resolvingGeneric      map[genericCacheKey]uint32
+	resolvingDeclCnt      map[*ast.Node]int
+	resolvingOuterIsTP    map[*ast.Node]bool
+	inForeignMethodSig    int
+	directAlias           map[*ast.Node]int
+	guardedDepth          int
+	valCache              map[*ast.Node]uint32
+	fnSymCache            map[string]uint32
 	fnValResolving        map[string]uint32
 	pendingFnSubs         []deferredIfaceSub
 	pendingConstraintSubs []deferredIfaceSub
-	typeParamEnv         map[string]uint32
-	typeParamConstraints map[string]uint32
-	namespaces   map[string]*ast.SourceFile
-	imported       map[string]*ast.Node
-	importFile     map[string]*ast.SourceFile
-	importUsed     map[string]bool
-	importTypeOnly map[string]bool
-	moduleVals     map[string]uint32
-	moduleMutable  map[string]bool
-	builtins             map[string]uint32
-	builtinTypeCache     map[string]uint32
-	classDefaultCache    map[*ast.Node]uint32
-	classInfos     map[string]*irClassInfo
-	sharedAmb      *sharedAmbientIndex
-	currentThisTID uint32
-	currentThisPH  uint32
+	typeParamEnv          map[string]uint32
+	typeParamConstraints  map[string]uint32
+	namespaces            map[string]*ast.SourceFile
+	imported              map[string]*ast.Node
+	importFile            map[string]*ast.SourceFile
+	importUsed            map[string]bool
+	importTypeOnly        map[string]bool
+	moduleVals            map[string]uint32
+	moduleMutable         map[string]bool
+	builtins              map[string]uint32
+	builtinTypeCache      map[string]uint32
+	classDefaultCache     map[*ast.Node]uint32
+	classInfos            map[string]*irClassInfo
+	sharedAmb             *sharedAmbientIndex
+	ambientDecls          map[string]*ast.Node
+	ambientFiles          map[string]*ast.SourceFile
+	currentThisTID        uint32
+	currentThisPH         uint32
 
 	// Pre-interned primitive & stdlib type IDs
-	tNever       uint32
-	tAny         uint32
-	tUnknown     uint32
-	tVoid        uint32
-	tUndefined   uint32
-	tNull        uint32
-	tBoolean     uint32
-	tNumber      uint32
-	tString      uint32
-	tSymbol      uint32
-	tBigInt      uint32
-	tObject      uint32
-	tStringProto uint32
-	tArrayBuffer uint32
-	tUint8Array  uint32
-	tRegExp      uint32
-	tError       uint32
-	tThisParam   uint32
-	predTargets  map[uint32]uint32
+	tNever           uint32
+	tAny             uint32
+	tUnknown         uint32
+	tVoid            uint32
+	tUndefined       uint32
+	tNull            uint32
+	tBoolean         uint32
+	tNumber          uint32
+	tString          uint32
+	tSymbol          uint32
+	tBigInt          uint32
+	tObject          uint32
+	tStringProto     uint32
+	tArrayBuffer     uint32
+	tUint8Array      uint32
+	tRegExp          uint32
+	tError           uint32
+	tThisParam       uint32
+	predTargets      map[uint32]uint32
 	keyofCache       map[uint32]uint32
 	keyOrigins       map[uint32]uint32
 	mappedDomains    map[uint32]uint32
@@ -251,6 +259,11 @@ func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast
 		c.localTargets = make(map[localTargetKey]*ast.SourceFile)
 	}
 	target := c.importTarget(file, spec, c.augmented)
+	if target == nil && c.jsxAlias != nil && c.jsxExtra != nil {
+		if candidate := c.importTarget(file, spec, nil); candidate != nil && candidate == c.importFile[c.program.Options().JsxFactory] && c.onlyJSXAugmentations(candidate) {
+			target = candidate
+		}
+	}
 	c.localTargets[key] = target
 	return target
 }
@@ -273,52 +286,52 @@ func (c *irModuleChecker) releaseArena() {
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) *irModuleChecker {
 	c := &irModuleChecker{
-		program:      p,
-		file:         f,
-		augmented:    augmented,
-		globals:      names.globals,
-		names:        names,
-		keys:         map[string]uint32{},
-		keyNames:     map[uint32]string{},
-		nominals:     map[string]uint32{},
-		litStrCache:  map[uint32]uint32{},
-		litNumCache:  map[uint32]uint32{},
-		tpCache:      map[tpCacheKey]uint32{},
-		union2Cache:  map[uint64]uint32{},
-		union3Cache:  map[[3]uint32]uint32{},
-		inter2Cache:  map[uint64]uint32{},
-		typeCache:    map[*ast.Node]uint32{},
-		genericCache: map[genericCacheKey]uint32{},
-		predTargets:  map[uint32]uint32{},
-		keyofCache:   map[uint32]uint32{},
-		mappedKeyOf:  map[uint32]uint32{},
-		resolving:        map[*ast.Node]uint32{},
-		exportDeclCache:    map[exportDeclKey]exportDeclVal{},
-		exportStarTargets:  map[*ast.SourceFile][]*ast.SourceFile{},
-		resolvingGeneric:   map[genericCacheKey]uint32{},
-		resolvingDeclCnt:   map[*ast.Node]int{},
-		resolvingOuterIsTP: map[*ast.Node]bool{},
+		program:              p,
+		file:                 f,
+		augmented:            augmented,
+		globals:              names.globals,
+		names:                names,
+		keys:                 map[string]uint32{},
+		keyNames:             map[uint32]string{},
+		nominals:             map[string]uint32{},
+		litStrCache:          map[uint32]uint32{},
+		litNumCache:          map[uint32]uint32{},
+		tpCache:              map[tpCacheKey]uint32{},
+		union2Cache:          map[uint64]uint32{},
+		union3Cache:          map[[3]uint32]uint32{},
+		inter2Cache:          map[uint64]uint32{},
+		typeCache:            map[*ast.Node]uint32{},
+		genericCache:         map[genericCacheKey]uint32{},
+		predTargets:          map[uint32]uint32{},
+		keyofCache:           map[uint32]uint32{},
+		mappedKeyOf:          map[uint32]uint32{},
+		resolving:            map[*ast.Node]uint32{},
+		exportDeclCache:      map[exportDeclKey]exportDeclVal{},
+		exportStarTargets:    map[*ast.SourceFile][]*ast.SourceFile{},
+		resolvingGeneric:     map[genericCacheKey]uint32{},
+		resolvingDeclCnt:     map[*ast.Node]int{},
+		resolvingOuterIsTP:   map[*ast.Node]bool{},
 		interfaceBases:       map[uint32][]uint32{},
-		directAlias:  map[*ast.Node]int{},
-		valCache:     map[*ast.Node]uint32{},
-		fnSymCache:   map[string]uint32{},
-		fnValResolving: map[string]uint32{},
+		directAlias:          map[*ast.Node]int{},
+		valCache:             map[*ast.Node]uint32{},
+		fnSymCache:           map[string]uint32{},
+		fnValResolving:       map[string]uint32{},
 		typeParamEnv:         map[string]uint32{},
 		typeParamConstraints: map[string]uint32{},
-		namespaces:   map[string]*ast.SourceFile{},
-		imported:       map[string]*ast.Node{},
-		importFile:     map[string]*ast.SourceFile{},
-		importUsed:     map[string]bool{},
-		importTypeOnly: map[string]bool{},
-		moduleVals:    map[string]uint32{},
-		moduleMutable: map[string]bool{},
+		namespaces:           map[string]*ast.SourceFile{},
+		imported:             map[string]*ast.Node{},
+		importFile:           map[string]*ast.SourceFile{},
+		importUsed:           map[string]bool{},
+		importTypeOnly:       map[string]bool{},
+		moduleVals:           map[string]uint32{},
+		moduleMutable:        map[string]bool{},
 		builtins:             map[string]uint32{},
 		builtinTypeCache:     map[string]uint32{},
 		classDefaultCache:    map[*ast.Node]uint32{},
-		classInfos:       map[string]*irClassInfo{},
-		starExports:      map[string]bool{},
-		ignoredLines:     map[int]bool{},
-		expectErrorLines: map[int]bool{},
+		classInfos:           map[string]*irClassInfo{},
+		starExports:          map[string]bool{},
+		ignoredLines:         map[int]bool{},
+		expectErrorLines:     map[int]bool{},
 	}
 	if a, ok := arenaPool.Get().(*typeArena); ok {
 		c.arena = *a
@@ -574,6 +587,36 @@ func (c *irModuleChecker) checkConstraintSubtype(argTID, conTID uint32, fuel uin
 	if c.arena.isSubtype(argTID, conTID, fuel) {
 		return true
 	}
+	if c.jsxAlias != nil {
+		if c.arena.kinds[conTID] == tkIntersection {
+			for i := uint32(0); i < c.arena.dataB[conTID]; i++ {
+				part := c.arena.elems[c.arena.dataA[conTID]+i]
+				if !c.checkConstraintSubtype(argTID, part, fuel-1) {
+					return false
+				}
+			}
+			return true
+		}
+		if c.arena.kinds[conTID] == tkRecord && c.arena.dataB[conTID] == 1 {
+			i := c.arena.dataA[conTID]
+			if c.arena.propKeys[i] == c.internKey("currentTarget") && c.arena.propFlags[i]&flagReadonly != 0 {
+				pt, flags, ok := c.arena.lookupProp(argTID, c.arena.propKeys[i], fuel-1)
+				return ok && flags&flagOptional == 0 && c.checkConstraintSubtype(pt, c.arena.propTypes[i], fuel-1)
+			}
+		}
+		if c.arena.kinds[argTID] == tkNominal && c.arena.kinds[conTID] == tkNominal {
+			for _, base := range []string{"EventTarget", "Event"} {
+				if c.arena.dataA[conTID] != c.nominals[base] {
+					continue
+				}
+				for name, id := range c.nominals {
+					if id == c.arena.dataA[argTID] && c.domExtends(name, base, 0) {
+						return true
+					}
+				}
+			}
+		}
+	}
 	if fuel > 0 && c.arena.kinds[argTID] == tkTypeParam && c.arena.dataB[argTID] != invalidIRID && c.arena.kinds[c.arena.dataB[argTID]] == tkTuple {
 		return c.checkConstraintSubtype(c.arena.dataB[argTID], conTID, fuel-1)
 	}
@@ -723,6 +766,10 @@ func (c *irModuleChecker) drainPendingFnSubs() bool {
 }
 
 func (c *irModuleChecker) suppressesLine(node *ast.Node) bool {
+	return c.suppressesDiagnostic(node, false)
+}
+
+func (c *irModuleChecker) suppressesDiagnostic(node *ast.Node, confirmed bool) bool {
 	if node == nil || (len(c.ignoredLines) == 0 && len(c.expectErrorLines) == 0) {
 		return false
 	}
@@ -732,8 +779,8 @@ func (c *irModuleChecker) suppressesLine(node *ast.Node) bool {
 		return true
 	}
 	if _, isExp := c.expectErrorLines[line]; isExp {
-		// TSXでは未対応の式による失敗と実際の型エラーを区別できない。
-		if c.file.ScriptKind == core.ScriptKindTSX {
+		// TSXでは未実装の構文を理由に期待エラーを消費しない。
+		if c.file.ScriptKind == core.ScriptKindTSX && !confirmed {
 			return false
 		}
 		c.expectErrorLines[line] = true
@@ -910,6 +957,18 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		return false
 	}
 
+	if f.ScriptKind == core.ScriptKindTSX {
+		name := p.Options().JsxFactory
+		file, d := c.importFile[name], c.imported[name]
+		if file != nil && file.IsDeclarationFile && file.Symbol != nil && d != nil && ast.IsFunctionDeclaration(d) && d.Name() != nil && !c.importTypeOnly[name] {
+			if factory := file.Symbol.Exports[d.Name().Text()]; factory != nil {
+				if ns := factory.Exports["JSX"]; ns != nil && len(ns.Declarations) == 1 && ns.Declarations[0].Kind == ast.KindImportEqualsDeclaration {
+					c.jsxAlias = ns.Declarations[0]
+				}
+			}
+		}
+	}
+
 	// Pass 0: register simple top-level consts so `type X = typeof X` works in Pass 1.
 	modProg := stmtProgram{}
 	modVars := map[string]*irVar{}
@@ -1051,7 +1110,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			}
 			c.moduleVals[stmt.Name().Text()] = valT
 		case ast.KindModuleDeclaration:
-			if !c.checkNamespaceDecl(f, stmt, modCtx, reqUse) {
+			if !c.checkJSXAugmentation(stmt) && !c.checkNamespaceDecl(f, stmt, modCtx, reqUse) {
 				irTrace(f, "namespace %v failed", stmt.Name())
 				return false
 			}
@@ -1338,7 +1397,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 					}
 				}
 				if !handledExpando {
-					irTrace(f, "top-level stmt kind %v failed", stmt.Kind)
+					irTrace(f, "top-level stmt kind %v failed at %d", stmt.Kind, stmt.Pos())
 					return false
 				}
 			}
@@ -1582,6 +1641,20 @@ func (c *irModuleChecker) checkTopLevelVarStmt(stmt *ast.Node, modCtx *irFuncCtx
 			}
 			var ok bool
 			if d.Type() != nil {
+				if c.jsxAlias != nil && d.Initializer().Kind == ast.KindObjectLiteralExpression {
+					for _, p := range d.Initializer().Properties() {
+						if p.Kind == ast.KindSpreadAssignment {
+							continue
+						}
+						if p.Name() == nil || (!ast.IsIdentifier(p.Name()) && !ast.IsStringLiteral(p.Name())) {
+							return false
+						}
+						if _, known := c.jsxPropHint(declTID, p.Name().Text(), 0); !known {
+							irTrace(c.file, "unknown object property %s", p.Name().Text())
+							return false
+						}
+					}
+				}
 				initTID, ok = modCtx.lowerExprWithHint(d.Initializer(), declTID, 0)
 			} else {
 				initTID, ok = modCtx.lowerExpr(d.Initializer(), 0)
@@ -1796,6 +1869,7 @@ func (c *irModuleChecker) loadImports() bool {
 		if target == nil {
 			if cand := c.importTarget(c.file, imp.ModuleSpecifier, nil); cand != nil && c.augmented[cand] {
 				target = cand
+				delete(c.localTargets, localTargetKey{c.file, imp.ModuleSpecifier})
 				targetWasAugmented = true
 			}
 		}
@@ -1875,12 +1949,31 @@ func (c *irModuleChecker) loadImports() bool {
 	return true
 }
 
+func jsxAugmentation(n *ast.Node) *ast.Node {
+	if n.Kind != ast.KindModuleDeclaration || !ast.IsIdentifier(n.Name()) {
+		return nil
+	}
+	inner := n.AsModuleDeclaration().Body
+	if inner == nil || inner.Kind != ast.KindModuleDeclaration || !ast.IsIdentifier(inner.Name()) || inner.Name().Text() != "JSX" {
+		return nil
+	}
+	b := inner.AsModuleDeclaration().Body
+	if b == nil || b.Kind != ast.KindModuleBlock || len(b.Statements()) != 1 {
+		return nil
+	}
+	d := b.Statements()[0]
+	if !ast.IsInterfaceDeclaration(d) || d.Name().Text() != "IntrinsicElements" || len(d.TypeParameters()) != 0 || d.AsInterfaceDeclaration().HeritageClauses != nil {
+		return nil
+	}
+	return d
+}
+
 func (c *irModuleChecker) isSymbolAugmented(target *ast.SourceFile, name string) bool {
 	if target == nil {
 		return true
 	}
 	for _, sf := range c.program.GetSourceFiles() {
-		if sf == nil || sf.IsDeclarationFile {
+		if sf == nil || (sf.IsDeclarationFile && !ast.IsExternalModule(sf)) {
 			continue
 		}
 		for _, stmt := range sf.Statements.Nodes {
@@ -1896,8 +1989,24 @@ func (c *irModuleChecker) isSymbolAugmented(target *ast.SourceFile, name string)
 				return true
 			}
 			for _, ms := range body.Statements() {
-				if ms.Name() != nil && ms.Name().Text() == name {
-					return true
+				if ms.Name() != nil && (ast.IsIdentifier(ms.Name()) || ast.IsStringLiteral(ms.Name())) && ms.Name().Text() == name {
+					d := jsxAugmentation(ms)
+					if d == nil || name != c.program.Options().JsxFactory || c.file.ScriptKind != core.ScriptKindTSX {
+						return true
+					}
+					if c.jsxExtra == nil {
+						c.jsxExtra = map[string]*ast.Node{}
+					}
+					for _, m := range d.Members() {
+						if m.Kind != ast.KindPropertySignature || m.QuestionToken() != nil || m.Type() == nil || (!ast.IsIdentifier(m.Name()) && !ast.IsStringLiteral(m.Name())) {
+							return true
+						}
+						key := m.Name().Text()
+						if old := c.jsxExtra[key]; old != nil && old != m {
+							return true
+						}
+						c.jsxExtra[key] = m
+					}
 				}
 			}
 		}
@@ -3920,7 +4029,7 @@ func (f *irFuncCtx) lowerIntrinsicJSX(e *ast.Node, depth int) (uint32, bool) {
 	o := c.program.Options()
 	name := o.JsxFactory
 	decl, file := c.imported[name], c.importFile[name]
-	if o.Jsx != core.JsxEmitReact || name == "" || f.vars[name] != nil || c.importTypeOnly[name] || decl == nil || !ast.IsFunctionDeclaration(decl) || decl.Name() == nil || file == nil || !file.IsDeclarationFile || c.augmented[file] || strings.Contains(c.file.Text(), "@jsx") {
+	if o.Jsx != core.JsxEmitReact || name == "" || f.vars[name] != nil || c.importTypeOnly[name] || decl == nil || !ast.IsFunctionDeclaration(decl) || decl.Name() == nil || file == nil || file.Symbol == nil || !file.IsDeclarationFile || strings.Contains(c.file.Text(), "@jsx") {
 		return 0, false
 	}
 	factory := file.Symbol.Exports[decl.Name().Text()]
@@ -3928,8 +4037,11 @@ func (f *irFuncCtx) lowerIntrinsicJSX(e *ast.Node, depth int) (uint32, bool) {
 		return 0, false
 	}
 	ns := factory.Exports["JSX"]
+	if c.jsxAlias != nil {
+		return f.lowerAliasedJSX(e, file, c.jsxAlias, depth)
+	}
 	scope, el := closedJSXScope(ns)
-	if el == nil || scope.intrinsic == nil {
+	if el == nil || scope.intrinsic == nil || c.augmented[file] && c.jsxExtra == nil {
 		return 0, false
 	}
 	scope.c = c
@@ -4000,4 +4112,32 @@ func verifyJSXConstants(ctx context.Context, p *compiler.Program, file *ast.Sour
 		}
 	}
 	return true
+}
+
+func (c *irModuleChecker) onlyJSXAugmentations(target *ast.SourceFile) bool {
+	for _, sf := range c.program.GetSourceFiles() {
+		for _, s := range sf.Statements.Nodes {
+			if s.Kind != ast.KindModuleDeclaration || !ast.IsStringLiteral(s.Name()) || c.importTarget(sf, s.Name(), nil) != target {
+				continue
+			}
+			b := s.AsModuleDeclaration().Body
+			if b == nil || b.Kind != ast.KindModuleBlock || sf.IsDeclarationFile {
+				return false
+			}
+			for _, n := range b.Statements() {
+				if jsxAugmentation(n) == nil || n.Name().Text() != c.program.Options().JsxFactory {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (c *irModuleChecker) jsxAliasMember(file *ast.SourceFile, alias *ast.Node, key string) (*ast.Node, *ast.SourceFile) {
+	ref := alias.AsImportEqualsDeclaration().ModuleReference
+	if !ast.IsIdentifier(ref) {
+		return nil, nil
+	}
+	return c.resolveLocalNamespaceMember(file, ref.Text(), key)
 }

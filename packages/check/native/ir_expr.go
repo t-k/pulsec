@@ -20,7 +20,7 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return 0, false
 	}
 	switch e.Kind {
-	case ast.KindJsxElement, ast.KindJsxSelfClosingElement:
+	case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
 		return f.lowerIntrinsicJSX(e, depth)
 	case ast.KindParenthesizedExpression:
 		return f.lowerExpr(e.AsParenthesizedExpression().Expression, depth+1)
@@ -923,7 +923,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					}
 				}
 			}
-			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesLine(be.Left)) {
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesDiagnostic(be.Left, true)) {
 				return 0, false
 			}
 			if pf&flagOptional != 0 {
@@ -970,7 +970,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					allowNever = 1
 				}
 			}
-			if !f.c.arena.isSubtype(rhs, pt, 32) && f.c.suppressesLine(be.Left) {
+			if !f.c.arena.isSubtype(rhs, pt, 32) && f.c.suppressesDiagnostic(be.Left, true) {
 				if key := propAccessKey(be.Left); key != "" {
 					delete(f.propNarrows, key)
 				}
@@ -1350,7 +1350,7 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			if !ok && int(recv) < len(f.c.arena.kinds) && f.c.arena.kinds[recv] == tkFunction && pa.Name().Text() == "prototype" {
 				pt, pf, ok = f.c.tAny, 0, true
 			}
-			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesLine(be.Left)) {
+			if !ok || (pf&flagReadonly != 0 && !f.inCtor && !f.c.suppressesDiagnostic(be.Left, true)) {
 				return 0, false
 			}
 			if pf&flagOptional != 0 {
@@ -1958,6 +1958,16 @@ func (f *irFuncCtx) lowerExprWithHint(e *ast.Node, hintTID uint32, depth int) (u
 		return f.lowerCallExprWithHint(e.AsCallExpression(), hintTID, depth+1)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		if ep, retHint, okH := f.c.extractContextualFnHint(effHint, len(e.Parameters())); okH {
+			if e.Kind == ast.KindFunctionExpression && e.Parent != nil && e.Parent.Kind == ast.KindJsxExpression {
+				receiver, found := f.c.jsxThis[effHint]
+				if !found {
+					irTrace(f.c.file, "JSX this missing hint=%d", effHint)
+					return 0, false
+				}
+				prev := f.thisTID
+				f.thisTID = receiver
+				defer func() { f.thisTID = prev }()
+			}
 			return f.lowerFuncExprContextualWithRet(e, ep, retHint, false, depth+1)
 		}
 		return f.lowerFuncExpr(e, depth+1)
@@ -3967,7 +3977,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						}
 					}
 				}
-				if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 {
+				if ast.IsFunctionDeclaration(d) && (len(d.TypeParameters()) > 0 || f.c.jsxOverloads(fnName, d)) {
 					fnFile = f.c.importFile[fnName]
 					declName := fnName
 					if d.Name() != nil && ast.IsIdentifier(d.Name()) {
@@ -4677,6 +4687,27 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 						bound = explicitArgs[i]
 					} else if inf, has := inferred[tpName]; has {
 						bound = inf
+							if f.c.jsxAlias != nil && len(args) == 1 && len(fnDecl.Parameters()) == 1 && tpDecl.Constraint == nil && !hasModifier(tp, ast.KindConstKeyword) {
+								pt := fnDecl.Parameters()[0].Type()
+								if pt != nil && pt.Kind == ast.KindTypeReference && ast.IsIdentifier(pt.AsTypeReferenceNode().TypeName) && pt.AsTypeReferenceNode().TypeName.Text() == tpName {
+									if args[0].Kind == ast.KindAsExpression {
+										newEnv[tpName] = bound
+										continue
+									}
+									if args[0].Kind == ast.KindObjectLiteralExpression && f.c.arena.kinds[bound] == tkRecord {
+										st := f.c.arena.dataA[bound]
+										for _, p := range args[0].Properties() {
+											if p.Kind == ast.KindPropertyAssignment && ast.IsIdentifier(p.Name()) && ast.IsStringLiteral(p.Initializer()) {
+												for j := st; j < st+f.c.arena.dataB[bound]; j++ {
+													if f.c.arena.propKeys[j] == f.c.internKey(p.Name().Text()) {
+														f.c.arena.patchProp(j, f.c.tString)
+													}
+												}
+											}
+										}
+									}
+								}
+							}
 						if tpDecl.Constraint == nil && !hasModifier(tp, ast.KindConstKeyword) &&
 							int(bound) < len(f.c.arena.kinds) && f.c.arena.kinds[bound] == tkLiteral {
 							switch f.c.arena.masks[bound] {
@@ -5484,7 +5515,7 @@ fallbackCall:
 						break
 					}
 					p := f.c.arena.elems[f.c.arena.dataA[calleeT]+uint32(i)]
-					if f.c.covariantBase(a, p, 0) || f.c.anyClassInstance[p] && f.c.checkConstraintSubtype(a, p, 32) {
+					if f.c.domNodeAssignable(a, p) || f.c.covariantBase(a, p, 0) || f.c.anyClassInstance[p] && f.c.checkConstraintSubtype(a, p, 32) {
 						if checked == nil {
 							checked = append([]uint32(nil), argTIDs...)
 						}
@@ -6597,8 +6628,11 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 			}
 		}
 	}
+	if fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && fn.Parent.Kind == ast.KindJsxExpression {
+		delete(subVars, "this")
+	}
 	subThis := uint32(0)
-	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && fn.Parent.Kind == ast.KindPropertyAssignment && f.thisTID != invalidIRID) {
+	if fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindMethodDeclaration || fn.Kind == ast.KindGetAccessor || fn.Kind == ast.KindSetAccessor || (fn.Kind == ast.KindFunctionExpression && fn.Parent != nil && (fn.Parent.Kind == ast.KindPropertyAssignment || fn.Parent.Kind == ast.KindJsxExpression) && f.thisTID != invalidIRID) {
 		subThis = f.thisTID
 	}
 	if fn.Kind == ast.KindFunctionExpression && fn.Name() != nil && ast.IsIdentifier(fn.Name()) {
@@ -6633,9 +6667,9 @@ func (f *irFuncCtx) lowerContextualFunction(fn *ast.Node, expectedParams []uint3
 		isGenerator:    isGen,
 		expectedYield:  invalidIRID,
 		constBoolConds: f.constBoolConds,
-		reqUse:      f.reqUse,
-		inferRet:    inferRet,
-		thisTID:     subThis,
+		reqUse:         f.reqUse,
+		inferRet:       inferRet,
+		thisTID:        subThis,
 	}
 	body := fn.Body()
 	bodyStopped := false
@@ -7036,9 +7070,15 @@ func (f *jsxScope) jsxProps(tag *ast.Node) (*ast.Node, string) {
 					return nil, ""
 				}
 				if m.Name().Text() == name && m.QuestionToken() == nil {
+					if f.c.jsxExtra[name] != nil {
+						return nil, ""
+					}
 					return m.Type(), ""
 				}
 			}
+		}
+		if m := f.c.jsxExtra[name]; m != nil {
+			return m.Type(), ""
 		}
 		return nil, ""
 	}
@@ -7235,4 +7275,603 @@ func (f *jsxScope) jsxValue(e *ast.Node, depth int) (uint32, bool) {
 	default:
 		return f.lowerJSX(e, depth+1)
 	}
+}
+
+// keyofとタグの解決で同じ表を使い、参照されないタグの属性型の展開を避ける。
+type jsxTagIndex struct {
+	members map[string]*ast.Node
+	keys    uint32
+}
+
+func (c *irModuleChecker) jsxTagIndex(file *ast.SourceFile, decl *ast.Node) *jsxTagIndex {
+	if decl == nil || c.jsxAlias == nil {
+		return nil
+	}
+	if cached := c.jsxTags[decl]; cached != nil {
+		return cached
+	}
+	members := map[string]*ast.Node{}
+	var keys []uint32
+	add := func(m *ast.Node) bool {
+		if m.Kind != ast.KindPropertySignature || m.Type() == nil || m.QuestionToken() != nil || (!ast.IsIdentifier(m.Name()) && !ast.IsStringLiteral(m.Name())) {
+			return false
+		}
+		name := m.Name().Text()
+		if members[name] != nil {
+			return false
+		}
+		members[name] = m
+		keys = append(keys, c.addStringLiteral(name))
+		return true
+	}
+	var visit func(*ast.Node, int) bool
+	visit = func(d *ast.Node, depth int) bool {
+		if depth > 12 || d == nil || !ast.IsInterfaceDeclaration(d) || len(d.TypeParameters()) != 0 {
+			return false
+		}
+		for _, m := range d.Members() {
+			if !add(m) {
+				return false
+			}
+		}
+		for _, base := range ast.GetExtendsHeritageClauseElements(d) {
+			name := ast.GetHeritageClauseElementName(base)
+			if name == nil || !ast.IsIdentifier(name) || len(base.TypeArguments()) != 0 {
+				return false
+			}
+			parent, _ := c.jsxAliasMember(file, c.jsxAlias, name.Text())
+			if !visit(parent, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	if !visit(decl, 0) {
+		return nil
+	}
+	if decl.Name().Text() == "IntrinsicElements" {
+		for _, m := range c.jsxExtra {
+			if !add(m) {
+				return nil
+			}
+		}
+	}
+	if c.jsxTags == nil {
+		c.jsxTags = map[*ast.Node]*jsxTagIndex{}
+	}
+	table := &jsxTagIndex{members, c.addUnion(keys...)}
+	c.jsxTags[decl] = table
+	return table
+}
+
+func (c *irModuleChecker) jsxIndexForType(file *ast.SourceFile, n *ast.Node) *jsxTagIndex {
+	if c.jsxAlias == nil || file != c.importFile[c.program.Options().JsxFactory] || n.Kind != ast.KindTypeReference || len(n.TypeArguments()) != 0 {
+		return nil
+	}
+	ref := n.AsTypeReferenceNode().TypeName
+	if !ast.IsQualifiedName(ref) {
+		return nil
+	}
+	q := ref.AsQualifiedName()
+	ns := c.jsxAlias.AsImportEqualsDeclaration().ModuleReference
+	if !ast.IsIdentifier(ns) || !ast.IsIdentifier(q.Left) || q.Left.Text() != ns.Text() || q.Right.Text() != "IntrinsicElements" && q.Right.Text() != "IntrinsicSVGElements" {
+		return nil
+	}
+	d, _ := c.jsxAliasMember(file, c.jsxAlias, q.Right.Text())
+	return c.jsxTagIndex(file, d)
+}
+
+// 省略された任意属性の型は展開しない。必須属性は継承元も含めて照合する。
+func (c *irModuleChecker) jsxInterfaceProps(d *ast.Node, args []uint32, values map[string]*ast.Node, props map[string]uint32, depth int) bool {
+	if depth > 32 || d == nil || !ast.IsInterfaceDeclaration(d) || len(args) > len(d.TypeParameters()) {
+		return false
+	}
+	file := ast.GetSourceFileOfNode(d)
+	prev := c.typeParamEnv
+	defer func() { c.typeParamEnv = prev }()
+	c.typeParamEnv = map[string]uint32{}
+	for i, tp := range d.TypeParameters() {
+		var t uint32
+		if i < len(args) {
+			t = args[i]
+		} else {
+			var ok bool
+			t, ok = c.lowerTypeNode(file, tp.AsTypeParameterDeclaration().DefaultType, depth+1)
+			if !ok {
+				return false
+			}
+		}
+		c.typeParamEnv[tp.Name().Text()] = t
+	}
+	for _, m := range d.Members() {
+		if m.Kind != ast.KindPropertySignature || (!ast.IsIdentifier(m.Name()) && !ast.IsStringLiteral(m.Name())) {
+			return false
+		}
+		key := m.Name().Text()
+		if _, present := values[key]; !present {
+			if m.QuestionToken() == nil {
+				return false
+			}
+			continue
+		}
+		if _, dup := props[key]; dup {
+			if !file.IsDeclarationFile || depth == 0 {
+				return false
+			}
+			continue
+		}
+		t, ok := c.lowerTypeNode(file, m.Type(), depth+1)
+		if !ok {
+			return false
+		}
+		props[key] = t
+	}
+	for _, base := range ast.GetExtendsHeritageClauseElements(d) {
+		n := ast.GetHeritageClauseElementName(base)
+		if n == nil || !ast.IsIdentifier(n) {
+			return false
+		}
+		bd, _ := c.resolveExportDecl(file, n.Text(), 0)
+		if bd == nil {
+			sym := file.Locals[n.Text()]
+			if sym == nil || len(sym.Declarations) != 1 {
+				return false
+			}
+			bd = sym.Declarations[0]
+			if ast.IsImportSpecifier(bd) {
+				imp := bd.Parent.Parent.Parent.AsImportDeclaration()
+				target := c.localTarget(file, imp.ModuleSpecifier)
+				if target == nil {
+					return false
+				}
+				bd, _ = c.resolveExportDecl(target, originalName(bd), 0)
+			}
+		}
+		var types []uint32
+		for _, a := range base.TypeArguments() {
+			t, ok := c.lowerTypeNode(file, a, depth+1)
+			if !ok {
+				return false
+			}
+			types = append(types, t)
+		}
+		if !c.jsxInterfaceProps(bd, types, values, props, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *irFuncCtx) lowerAliasedJSX(e *ast.Node, file *ast.SourceFile, alias *ast.Node, depth int) (uint32, bool) {
+	c := f.c
+	var tag, attrs *ast.Node
+	var children []*ast.Node
+	if e.Kind == ast.KindJsxFragment {
+		name := c.program.Options().JsxFragmentFactory
+		if name == "" || c.imported[name] == nil || c.importTypeOnly[name] || f.vars[name] != nil {
+			return 0, false
+		}
+		tag = c.imported[name].Name()
+		children = e.AsJsxFragment().Children.Nodes
+	} else if ast.IsJsxElement(e) {
+		x := e.AsJsxElement()
+		o := x.OpeningElement.AsJsxOpeningElement()
+		if o.TypeArguments != nil {
+			return 0, false
+		}
+		tag, attrs, children = o.TagName, o.Attributes, x.Children.Nodes
+	} else {
+		o := e.AsJsxSelfClosingElement()
+		if o.TypeArguments != nil {
+			return 0, false
+		}
+		tag, attrs = o.TagName, o.Attributes
+	}
+	if tag == nil || (!ast.IsIdentifier(tag) && !ast.IsPropertyAccessExpression(tag)) {
+		return 0, false
+	}
+	el, ef := c.jsxAliasMember(file, alias, "Element")
+	if el == nil {
+		return 0, false
+	}
+	values := map[string]*ast.Node{}
+	var order []string
+	var attributes []*ast.Node
+	if attrs != nil {
+		attributes = attrs.AsJsxAttributes().Properties.Nodes
+	}
+	for _, a := range attributes {
+		if a.Kind != ast.KindJsxAttribute || !ast.IsIdentifier(a.Name()) {
+			return 0, false
+		}
+		key := a.Name().Text()
+		if _, dup := values[key]; dup {
+			return 0, false
+		}
+		init := a.AsJsxAttribute().Initializer
+		if init != nil && init.Kind == ast.KindJsxExpression {
+			init = init.AsJsxExpression().Expression
+			if init == nil {
+				return 0, false
+			}
+		}
+		order = append(order, key)
+		values[key] = init
+	}
+	var parts []*ast.Node
+	for _, ch := range children {
+		if ch.Kind == ast.KindJsxText && ch.AsJsxText().ContainsOnlyTriviaWhiteSpaces {
+			continue
+		}
+		if ch.Kind == ast.KindJsxExpression {
+			ch = ch.AsJsxExpression().Expression
+			if ch == nil {
+				continue
+			}
+		}
+		if _, dup := values["children"]; dup {
+			return 0, false
+		}
+		parts = append(parts, ch)
+	}
+	if len(parts) > 0 {
+		order = append(order, "children")
+		values["children"] = parts[0]
+	}
+	props := map[string]uint32{}
+	var target uint32 = invalidIRID
+	if ast.IsIdentifier(tag) && tag.Text() != "" && tag.Text()[0] >= 'a' && tag.Text()[0] <= 'z' {
+		intrinsic, _ := c.jsxAliasMember(file, alias, "IntrinsicElements")
+		table := c.jsxTagIndex(file, intrinsic)
+		if table == nil {
+			return 0, false
+		}
+		member := table.members[tag.Text()]
+		if member == nil {
+			return 0, false
+		}
+		var ok bool
+		mf := ast.GetSourceFileOfNode(member)
+		if member.Type().Kind == ast.KindTypeReference && ast.IsQualifiedName(member.Type().AsTypeReferenceNode().TypeName) {
+			q := member.Type().AsTypeReferenceNode().TypeName.AsQualifiedName()
+			if !ast.IsIdentifier(q.Left) {
+				return 0, false
+			}
+			ns := c.resolveNamespace(mf, q.Left.Text())
+			if ns == nil {
+				return 0, false
+			}
+			d, _ := c.resolveExportDecl(ns, q.Right.Text(), 0)
+			var args []uint32
+			for _, a := range member.Type().TypeArguments() {
+				t, ok := c.lowerTypeNode(mf, a, depth+1)
+				if !ok {
+					return 0, false
+				}
+				args = append(args, t)
+			}
+			if d != nil && ast.IsTypeAliasDeclaration(d) {
+				target, ok = c.jsxIntersectionProps(d, args, values, props)
+				if !ok {
+					return 0, false
+				}
+			} else if !c.jsxInterfaceProps(d, args, values, props, 0) {
+				return 0, false
+			}
+		} else {
+			target, ok = c.lowerTypeNode(mf, member.Type(), depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+	} else {
+		var ok bool
+		target, ok = f.jsxComponentProps(file, alias, tag, depth+1)
+		if !ok {
+			irTrace(c.file, "JSX component failed %s", tag.Kind)
+			return 0, false
+		}
+	}
+	var keys []string
+	var types []uint32
+	var variantKeys []string
+	if target != invalidIRID {
+		if target == c.tAny || target == c.tUnknown {
+			return 0, false
+		}
+		for _, k := range order {
+			if _, known := props[k]; known {
+				continue
+			}
+			variantKeys = append(variantKeys, k)
+			pt, ok := c.jsxPropHint(target, k, 0)
+			if !ok {
+				irTrace(c.file, "JSX unknown %s", k)
+				return 0, false
+			}
+			props[k] = pt
+		}
+	}
+	mismatch := false
+	for _, k := range order {
+		v := values[k]
+		hint, ok := props[k]
+		if !ok {
+			return 0, false
+		}
+		actual := c.addBoolLiteral(true)
+		if k == "children" && len(parts) > 1 {
+			var elems []uint32
+			for _, ch := range parts {
+				t := c.tString
+				if ch.Kind != ast.KindJsxText {
+					t, ok = f.lowerExpr(ch, depth+1)
+					if !ok {
+						return 0, false
+					}
+				}
+				elems = append(elems, t)
+			}
+			actual = c.arena.addNode(tkArray, 0, 0, c.addUnion(elems...), 0)
+		} else if v != nil {
+			if v.Kind == ast.KindJsxText {
+				actual = c.tString
+			} else {
+				actual, ok = f.lowerExprWithHint(v, hint, depth+1)
+				if !ok {
+					return 0, false
+				}
+			}
+		}
+		if !c.arena.isSubtype(actual, hint, 32) {
+			mismatch = true
+		}
+		keys = append(keys, k)
+		types = append(types, actual)
+	}
+	if mismatch || target != invalidIRID && !c.jsxRecordAssignable(keys, types, target, variantKeys) {
+		if !c.suppressesDiagnostic(e, true) {
+			irTrace(c.file, "JSX mismatch %d", e.Pos())
+			return 0, false
+		}
+	}
+	c.importUsed[c.program.Options().JsxFactory] = true
+	return c.lowerNamespaceMemberType(c.file, ef, el, nil, depth+1)
+}
+
+func (f *irFuncCtx) jsxComponentProps(file *ast.SourceFile, alias, tag *ast.Node, depth int) (uint32, bool) {
+	c := f.c
+	decl, df := c.jsxAliasMember(file, alias, "ElementClass")
+	if decl == nil {
+		return 0, false
+	}
+	expected, ok := c.lowerNamespaceMemberType(c.file, df, decl, nil, depth+1)
+	if !ok {
+		return 0, false
+	}
+	if ast.IsIdentifier(tag) && c.classInfos[tag.Text()] != nil {
+		info := c.classInfos[tag.Text()]
+		if f.vars[tag.Text()] != nil || hasModifier(info.clsNode, ast.KindAbstractKeyword) || !c.arena.isSubtype(info.nomTID, expected, 32) {
+			return 0, false
+		}
+		props, ok := c.lookupProp(info.nomTID, "props")
+		if !ok {
+			return 0, false
+		}
+		if !info.staticMembers["defaultProps"] {
+			return props, true
+		}
+		managed, mf := c.jsxAliasMember(file, alias, "LibraryManagedAttributes")
+		if managed == nil || !ast.IsTypeAliasDeclaration(managed) || len(managed.TypeParameters()) != 2 {
+			return 0, false
+		}
+		for _, m := range info.clsNode.Members() {
+			if m.Kind == ast.KindPropertyDeclaration && hasModifier(m, ast.KindStaticKeyword) && ast.IsIdentifier(m.Name()) && m.Name().Text() == "defaultProps" && m.Initializer() != nil && m.Initializer().Kind == ast.KindObjectLiteralExpression {
+				defaults, ok := f.lowerExpr(m.Initializer(), depth+1)
+				if !ok {
+					return 0, false
+				}
+				props, ok = c.jsxVariants(props, 0)
+				if !ok {
+					return 0, false
+				}
+				prev := c.typeParamEnv
+				defer func() { c.typeParamEnv = prev }()
+				c.typeParamEnv = map[string]uint32{managed.TypeParameters()[0].Name().Text(): c.addRecord([]string{"defaultProps"}, []uint32{defaults}, []uint8{0}), managed.TypeParameters()[1].Name().Text(): props}
+				if managed.Type().Kind != ast.KindConditionalType {
+					return 0, false
+				}
+				cond := managed.Type().AsConditionalTypeNode()
+				if cond.CheckType.Kind != ast.KindTypeReference || !ast.IsIdentifier(cond.CheckType.AsTypeReferenceNode().TypeName) || cond.CheckType.AsTypeReferenceNode().TypeName.Text() != managed.TypeParameters()[0].Name().Text() || cond.ExtendsType.Kind != ast.KindTypeLiteral || len(cond.ExtendsType.Members()) != 1 {
+					return 0, false
+				}
+				prop := cond.ExtendsType.Members()[0]
+				if prop.Kind != ast.KindPropertySignature || !ast.IsIdentifier(prop.Name()) || prop.Name().Text() != "defaultProps" || prop.Type() == nil || prop.Type().Kind != ast.KindInferType {
+					return 0, false
+				}
+				c.typeParamEnv[prop.Type().AsInferTypeNode().TypeParameter.Name().Text()] = defaults
+				return c.lowerTypeNode(mf, cond.TrueType, depth+1)
+			}
+		}
+		return 0, false
+	}
+	t, ok := f.lowerExpr(tag, depth+1)
+	if !ok || t == c.tAny || !c.arena.isSubtype(t, expected, 32) {
+		return 0, false
+	}
+	params, _, ok := c.extractContextualFnHint(t, 1)
+	if !ok || len(params) == 0 {
+		return 0, false
+	}
+	return params[0], true
+}
+
+// Omit<Base<T>, K> & Variantでは、基底のK以外の属性を検査し、共用体全体との代入互換性を後で確認する。
+func (c *irModuleChecker) jsxIntersectionProps(d *ast.Node, args []uint32, values map[string]*ast.Node, props map[string]uint32) (uint32, bool) {
+	if d.Type().Kind != ast.KindIntersectionType || len(d.TypeParameters()) != 1 || len(args) != 1 {
+		return 0, false
+	}
+	parts := d.Type().AsIntersectionTypeNode().Types.Nodes
+	if len(parts) != 2 || parts[0].Kind != ast.KindTypeReference {
+		return 0, false
+	}
+	omit := parts[0].AsTypeReferenceNode().TypeName
+	ta := parts[0].TypeArguments()
+	if !ast.IsIdentifier(omit) || omit.Text() != "Omit" || len(ta) != 2 || ta[0].Kind != ast.KindTypeReference {
+		return 0, false
+	}
+	keys, ok := collectStringLiteralKeys(ta[1])
+	if !ok {
+		return 0, false
+	}
+	ref := ta[0].AsTypeReferenceNode().TypeName
+	params := ta[0].TypeArguments()
+	if !ast.IsIdentifier(ref) || len(params) != 1 || params[0].Kind != ast.KindTypeReference || !ast.IsIdentifier(params[0].AsTypeReferenceNode().TypeName) || params[0].AsTypeReferenceNode().TypeName.Text() != d.TypeParameters()[0].Name().Text() {
+		return 0, false
+	}
+	file := ast.GetSourceFileOfNode(d)
+	if file.Locals["Omit"] != nil {
+		return 0, false
+	}
+	base, _ := c.resolveExportDecl(file, ref.Text(), 0)
+	filtered := map[string]*ast.Node{}
+	for k, v := range values {
+		if !keys[k] {
+			filtered[k] = v
+		}
+	}
+	if !c.jsxInterfaceProps(base, args, filtered, props, 0) {
+		return 0, false
+	}
+	prev := c.typeParamEnv
+	defer func() { c.typeParamEnv = prev }()
+	c.typeParamEnv = map[string]uint32{d.TypeParameters()[0].Name().Text(): args[0]}
+	return c.lowerTypeNode(file, parts[1], 0)
+}
+
+func (c *irModuleChecker) jsxPropHint(t uint32, key string, depth int) (uint32, bool) {
+	if depth > 16 || int(t) >= len(c.arena.kinds) {
+		return 0, false
+	}
+	if pt, ok := c.lookupProp(t, key); ok {
+		return pt, true
+	}
+	switch c.arena.kinds[t] {
+	case tkNominal:
+		return c.jsxPropHint(c.arena.dataB[t], key, depth+1)
+	case tkUnion, tkIntersection:
+		var types []uint32
+		for i := uint32(0); i < c.arena.dataB[t]; i++ {
+			if pt, ok := c.jsxPropHint(c.arena.elems[c.arena.dataA[t]+i], key, depth+1); ok {
+				types = append(types, pt)
+			}
+		}
+		if len(types) > 0 {
+			return c.addUnion(types...), true
+		}
+	}
+	return 0, false
+}
+
+// 判別属性自体が共用体なら、各候補を残りの属性と組み合わせて検査する。
+func (c *irModuleChecker) jsxRecordAssignable(keys []string, types []uint32, target uint32, variantKeys []string) bool {
+	matches := func() bool {
+		record := c.addRecord(keys, types, make([]uint8, len(keys)))
+		if c.arena.kinds[target] != tkUnion {
+			return c.arena.isSubtype(record, target, 32)
+		}
+		for i := uint32(0); i < c.arena.dataB[target]; i++ {
+			variant := c.arena.elems[c.arena.dataA[target]+i]
+			if !c.arena.isSubtype(record, variant, 32) {
+				continue
+			}
+			valid := true
+			for _, k := range variantKeys {
+				if _, ok := c.lookupProp(variant, k); !ok {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return true
+			}
+		}
+		return false
+	}
+	if matches() {
+		return true
+	}
+	for i := 0; i < len(types); i++ {
+		t := types[i]
+		if c.arena.kinds[t] != tkUnion || c.arena.dataB[t] > 16 {
+			continue
+		}
+		for j := uint32(0); j < c.arena.dataB[t]; j++ {
+			item := c.arena.elems[c.arena.dataA[t]+j]
+			if c.arena.kinds[item] != tkLiteral {
+				return false
+			}
+			types[i] = item
+			ok := matches()
+			types[i] = t
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// 共通の属性を各候補に分配してからkeyofとPickを評価する。
+func (c *irModuleChecker) jsxVariants(t uint32, depth int) (uint32, bool) {
+	if depth > 12 {
+		return 0, false
+	}
+	switch c.arena.kinds[t] {
+	case tkRecord, tkUnion:
+		return t, true
+	case tkIntersection:
+		rows := []uint32{c.addRecord(nil, nil, nil)}
+		for i := uint32(0); i < c.arena.dataB[t]; i++ {
+			part, ok := c.jsxVariants(c.arena.elems[c.arena.dataA[t]+i], depth+1)
+			if !ok {
+				return 0, false
+			}
+			variants := []uint32{part}
+			if c.arena.kinds[part] == tkUnion {
+				st := c.arena.dataA[part]
+				variants = c.arena.elems[st : st+c.arena.dataB[part]]
+			}
+			if len(rows)*len(variants) > 32 {
+				return 0, false
+			}
+			var next []uint32
+			for _, r := range rows {
+				for _, v := range variants {
+					merged := c.mergeRecordIntersection(c.addIntersection(r, v))
+					if c.arena.kinds[merged] != tkRecord {
+						return 0, false
+					}
+					next = append(next, merged)
+				}
+			}
+			rows = next
+		}
+		return c.addUnion(rows...), true
+	}
+	return 0, false
+}
+
+// 先頭の宣言が非ジェネリックでも、同じ名前の後続のオーバーロードを調べる。
+func (c *irModuleChecker) jsxOverloads(name string, decl *ast.Node) bool {
+	if c.jsxAlias == nil || decl.Name() == nil || c.importTypeOnly[name] {
+		return false
+	}
+	file := c.importFile[name]
+	if file == nil || file != c.importFile[c.program.Options().JsxFactory] {
+		return false
+	}
+	sym := file.Locals[decl.Name().Text()]
+	return sym != nil && len(sym.Declarations) > 1
 }

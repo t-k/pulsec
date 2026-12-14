@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/core"
 )
 
 func (c *irModuleChecker) internKey(name string) uint32 {
@@ -1570,6 +1571,59 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		if reshaped, ok := c.reshapeIndexedFunction(ct, checkT); ok {
 			return reshaped, true
 		}
+		// T extends Box<infer V> ? V : Tの各構成型から、記録済みの型引数を取り出す。
+		if c.jsxAlias != nil && f.IsDeclarationFile && c.arena.kinds[checkT] == tkUnion && ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) && ct.ExtendsType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) && len(ct.ExtendsType.TypeArguments()) == 1 && ct.ExtendsType.TypeArguments()[0].Kind == ast.KindInferType {
+			param := ct.ExtendsType.TypeArguments()[0].AsInferTypeNode().TypeParameter
+			name := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+			decl, _ := c.resolveExportDecl(f, ct.ExtendsType.AsTypeReferenceNode().TypeName.Text(), 0)
+			if decl != nil && ast.IsInterfaceDeclaration(decl) && prevEnv[name] == checkT && param.AsTypeParameterDeclaration().Constraint == nil {
+				var results []uint32
+				for i := uint32(0); i < c.arena.dataB[checkT]; i++ {
+					item := c.arena.elems[c.arena.dataA[checkT]+i]
+					newEnv[name] = item
+					branch := ct.FalseType
+					if inst := c.interfaceInstanceAt(item); inst.decl == decl && len(inst.args) == 1 {
+						newEnv[param.Name().Text()] = inst.args[0]
+						branch = ct.TrueType
+					} else if item != c.tUndefined && item != c.tNull && c.arena.kinds[item] != tkLiteral {
+						return 0, false
+					}
+					part, ok := c.lowerTypeNode(f, branch, depth+1)
+					if !ok {
+						return 0, false
+					}
+					results = append(results, part)
+				}
+				return c.addUnion(results...), true
+			}
+		}
+		// U extends { key?: infer V }では各候補のVを独立に束縛する。
+		if c.jsxAlias != nil && f.IsDeclarationFile && ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) && len(ct.CheckType.TypeArguments()) == 0 && ct.ExtendsType.Kind == ast.KindTypeLiteral && len(ct.ExtendsType.Members()) == 1 && ct.FalseType.Kind == ast.KindNeverKeyword && c.arena.kinds[checkT] == tkUnion {
+			nm := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
+			m := ct.ExtendsType.Members()[0]
+			if prevEnv[nm] == checkT && m.Kind == ast.KindPropertySignature && m.QuestionToken() != nil && ast.IsIdentifier(m.Name()) && m.Type() != nil && m.Type().Kind == ast.KindInferType {
+				param := m.Type().AsInferTypeNode().TypeParameter
+				if param.AsTypeParameterDeclaration().Constraint != nil {
+					return 0, false
+				}
+				var results []uint32
+				for i := uint32(0); i < c.arena.dataB[checkT]; i++ {
+					variant := c.arena.elems[c.arena.dataA[checkT]+i]
+					t, _, ok := c.arena.lookupProp(variant, c.internKey(m.Name().Text()), 32)
+					if !ok {
+						return 0, false
+					}
+					newEnv[nm] = variant
+					newEnv[param.Name().Text()] = t
+					part, ok := c.lowerTypeNode(f, ct.TrueType, depth+1)
+					if !ok {
+						return 0, false
+					}
+					results = append(results, part)
+				}
+				return c.addUnion(results...), true
+			}
+		}
 		// Distributive conditional type over naked type parameter `T`:
 		// if `T` is bound to `never`, distributing over the empty union yields `never`.
 		if checkT == c.tNever && ct.CheckType != nil && ct.CheckType.Kind == ast.KindTypeReference &&
@@ -1685,6 +1739,25 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		extT, ok2 := c.lowerTypeNode(f, ct.ExtendsType, depth+1)
 		if !ok2 {
 			return 0, false
+		}
+		// 呼び出しと構築のシグネチャを持つ共用体から、実際の第1引数の型を推論する。
+		if c.jsxAlias != nil && f.IsDeclarationFile && c.arena.kinds[checkT] == tkFunction && c.arena.kinds[extT] == tkUnion && ct.ExtendsType.Kind == ast.KindTypeReference && len(ct.ExtendsType.TypeArguments()) == 1 && ct.TrueType.Kind == ast.KindTypeReference {
+			infer := ct.ExtendsType.TypeArguments()[0]
+			result := ct.TrueType.AsTypeReferenceNode().TypeName
+			if infer.Kind == ast.KindInferType && ast.IsIdentifier(result) && infer.AsInferTypeNode().TypeParameter.Name().Text() == result.Text() && len(ct.TrueType.TypeArguments()) == 0 {
+				params, _, ok := c.extractContextualFnHint(checkT, 1)
+				variable, bound := newEnv[result.Text()]
+				if !ok || !bound || len(params) == 0 {
+					return 0, false
+				}
+				candidate := params[0]
+				instantiated := c.substType(extT, map[uint32]uint32{variable: candidate}, 0)
+				if !c.arena.isSubtype(checkT, instantiated, 64) {
+					irTrace(c.file, "JSX signature mismatch %d %d", checkT, instantiated)
+					return 0, false
+				}
+				return candidate, true
+			}
 		}
 		// If either checkT or extT involves a type parameter (or infer), or a generic-function
 		// equality test like `(<T>() => T extends X ? 1 : 2) extends (<T>() => T extends Y ? 1 : 2)`
@@ -2184,6 +2257,9 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			return inner, true
 		}
 		if op.Operator == ast.KindKeyOfKeyword {
+			if table := c.jsxIndexForType(f, op.Type); table != nil {
+				return table.keys, true
+			}
 			inner, ok := c.lowerTypeNode(f, op.Type, depth+1)
 			if !ok {
 				return 0, false
@@ -2687,6 +2763,16 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				return value, true
 			}
 		}
+		if table := c.jsxIndexForType(f, ia.ObjectType); table != nil {
+			idx, ok := c.lowerTypeNode(f, ia.IndexType, depth+1)
+			if ok && c.arena.kinds[idx] == tkLiteral && c.arena.masks[idx] == irMaskString {
+				m := table.members[c.keyNames[c.arena.dataA[idx]]]
+				if m == nil {
+					return 0, false
+				}
+				return c.lowerTypeNode(ast.GetSourceFileOfNode(m), m.Type(), depth+1)
+			}
+		}
 		objT, ok1 := c.lowerTypeNode(f, ia.ObjectType, depth+1)
 		idxT, ok2 := c.lowerTypeNode(f, ia.IndexType, depth+1)
 		if !ok1 || !ok2 {
@@ -3143,7 +3229,21 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 	case ast.KindFunctionType:
 		c.guardedDepth++
 		defer func() { c.guardedDepth-- }()
-		return c.lowerSignatureType(f, n, n.AsFunctionTypeNode().Type, depth+1)
+		sig, ok := c.lowerSignatureType(f, n, n.AsFunctionTypeNode().Type, depth+1)
+		if ok && c.jsxAlias != nil && len(n.Parameters()) > 0 {
+			first := n.Parameters()[0]
+			if ast.IsIdentifier(first.Name()) && first.Name().Text() == "this" {
+				receiver, valid := c.lowerTypeNode(f, first.Type(), depth+1)
+				if !valid {
+					return 0, false
+				}
+				if c.jsxThis == nil {
+					c.jsxThis = map[uint32]uint32{}
+				}
+				c.jsxThis[sig] = receiver
+			}
+		}
+		return sig, ok
 	case ast.KindConstructorType:
 		return c.lowerSignatureType(f, n, n.AsConstructorTypeNode().Type, depth+1)
 	case ast.KindTypeLiteral:
@@ -3171,6 +3271,11 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 				if ast.IsIdentifier(outer.Left) && ast.IsIdentifier(outer.Right) {
 					root := outer.Left.Text()
 					if ns := c.resolveNamespace(f, root); ns != nil {
+						if exp := uniqueExport(ns, outer.Right.Text()); exp != nil && exp.Kind == ast.KindImportEqualsDeclaration && outer.Right.Text() == "JSX" && c.jsxAlias != nil {
+							if d, df := c.jsxAliasMember(ns, exp, qn.Right.Text()); d != nil {
+								return c.lowerNamespaceMemberType(f, df, d, n.TypeArguments(), depth+1)
+							}
+						}
 						if exp := uniqueExport(ns, outer.Right.Text()); exp != nil && ast.IsNamespaceExport(exp) && ast.IsExportDeclaration(exp.Parent) {
 							target := c.localTarget(ns, exp.Parent.AsExportDeclaration().ModuleSpecifier)
 							if target != nil && uniqueExport(target, qn.Right.Text()) != nil {
@@ -3469,7 +3574,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				return 0, false
 			}
 			isExtract := name == "Extract"
-			if isExtract && a != c.tNever && a != c.tAny && a != c.tUnknown && int(a) < len(c.arena.kinds) &&
+			if isExtract && !(c.jsxAlias != nil && !c.containsTypeParam(a) && !c.containsTypeParam(b)) && a != c.tNever && a != c.tAny && a != c.tUnknown && int(a) < len(c.arena.kinds) &&
 				(c.arena.kinds[a] == tkRecord || c.arena.kinds[a] == tkNominal || c.arena.kinds[a] == tkUnion) &&
 				c.typeNodeRefsActiveTP(typeArgs[1], 0) {
 				return c.internTypeParam(c.internKey("Extract:"+strconv.FormatUint(uint64(a), 10)+":"+strconv.FormatUint(uint64(b), 10)), a), true
@@ -3997,6 +4102,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		if !okEl {
 			elT = c.internNominal("HTMLElement", c.tObject, invalidIRID)
 		}
+		fragment := c.internNominal("DocumentFragment", c.tObject, invalidIRID)
+		if c.jsxAlias != nil {
+			fragment = c.internNominal("DocumentFragment", c.domNodeShape(), invalidIRID)
+		}
 		docRec := c.addRecord(
 			[]string{"head", "body", "documentElement", "createElement", "createElementNS", "createTextNode", "createDocumentFragment", "querySelector", "querySelectorAll", "getElementById", "startViewTransition"},
 			[]uint32{
@@ -4004,7 +4113,7 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				c.addFuncType([]uint32{c.tString, c.tAny}, 1, c.tAny, false),
 				c.addFuncType([]uint32{c.addUnion(c.tString, c.tNull), c.tString}, 2, c.tAny, false),
 				c.addFuncType([]uint32{c.tString}, 1, c.internNominal("Text", c.tObject, invalidIRID), false),
-				c.addFuncType(nil, 0, c.internNominal("DocumentFragment", c.tObject, invalidIRID), false),
+				c.addFuncType(nil, 0, fragment, false),
 				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(elT, c.tNull), false),
 				c.addFuncType([]uint32{c.tString}, 1, c.arena.addNode(tkArray, 0, 0, elT, 0), false),
 				c.addFuncType([]uint32{c.tString}, 1, c.addUnion(elT, c.tNull), false),
@@ -4012,6 +4121,18 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			[]uint8{flagReadonly, 0, flagReadonly, 0, 0, 0, 0, 0, 0, 0, flagOptional},
 		)
+		if c.jsxAlias != nil {
+			var keys, types []uint32
+			var flags []uint8
+			for _, rec := range []uint32{docRec, c.domNodeShape()} {
+				st := c.arena.dataA[rec]
+				end := st + c.arena.dataB[rec]
+				keys = append(keys, c.arena.propKeys[st:end]...)
+				types = append(types, c.arena.propTypes[st:end]...)
+				flags = append(flags, c.arena.propFlags[st:end]...)
+			}
+			docRec = c.addRecordKeys(keys, types, flags)
+		}
 		return c.internNominal("Document", docRec, invalidIRID), true
 	case "Node", "ChildNode":
 		nodeRec := c.addRecord(
@@ -4030,6 +4151,13 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		nom := c.internNominal(name, nodeRec, invalidIRID)
 		c.arena.addFlags(nom, flagAlias)
 		return nom, true
+	case "HTMLSpanElement", "HTMLDivElement":
+		if c.jsxAlias != nil && c.domExtends(name, "Element", 0) {
+			base, ok := c.lowerBuiltinTypeRef(f, "Element", nil, depth+1)
+			if ok {
+				return c.internNominal(name, base, invalidIRID), true
+			}
+		}
 	case "Element", "HTMLElement", "SVGElement", "DocumentFragment",
 		"HTMLScriptElement", "HTMLLinkElement", "HTMLMetaElement", "HTMLTitleElement",
 		"HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLOptionElement", "HTMLFormElement", "MathMLElement":
@@ -4075,6 +4203,36 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			},
 			make([]uint8, 69),
 		)
+		if c.jsxAlias != nil {
+			if c.domStyle == 0 {
+				d, sf := c.resolveAmbientDecl("CSSStyleProperties")
+				if d == nil || !ast.IsInterfaceDeclaration(d) || !strings.HasSuffix(sf.FileName(), "/lib.dom.d.ts") {
+					return 0, false
+				}
+				var names []string
+				var types []uint32
+				for _, m := range d.Members() {
+					if m.Kind == ast.KindPropertySignature && ast.IsIdentifier(m.Name()) && m.Type() != nil && m.Type().Kind == ast.KindStringKeyword && m.QuestionToken() == nil && !hasModifier(m, ast.KindReadonlyKeyword) {
+						names = append(names, m.Name().Text())
+						types = append(types, c.tString)
+					}
+				}
+				c.domStyle = c.addRecord(names, types, make([]uint8, len(types)))
+			}
+			for i := c.arena.dataA[elRec]; i < c.arena.dataA[elRec]+c.arena.dataB[elRec]; i++ {
+				if c.arena.propKeys[i] == c.internKey("style") {
+					c.arena.patchProp(i, c.domStyle)
+					break
+				}
+			}
+		}
+		if c.jsxAlias != nil && name == "HTMLInputElement" {
+			elRec = c.addIntersection(elRec, c.addRecord([]string{"capture"}, []uint32{c.tString}, []uint8{0}))
+		}
+		if c.jsxAlias != nil && name == "Element" {
+			node, _ := c.lowerBuiltinTypeRef(f, "Node", nil, depth+1)
+			elRec = c.addIntersection(elRec, node)
+		}
 		nom := c.internNominal(name, elRec, invalidIRID)
 		if name == "Element" || name == "Node" {
 			c.arena.addFlags(nom, flagAlias)
@@ -4096,7 +4254,24 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			[]uint32{c.tString, c.tAny, c.tAny, c.tBoolean, c.tBoolean, c.tBoolean, c.tBoolean, detailT, c.addFuncType(nil, 0, c.tVoid, false), c.addFuncType(nil, 0, c.tVoid, false), c.addFuncType(nil, 0, c.tVoid, false)},
 			[]uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0},
 		)
-		return c.internNominal(name, evRec, argTID), true
+		if name == "Event" && c.jsxAlias != nil {
+			st := c.arena.dataA[evRec]
+			var keys, types []uint32
+			var flags []uint8
+			for i := st; i < st+c.arena.dataB[evRec]; i++ {
+				if c.arena.propKeys[i] != c.internKey("detail") {
+					keys = append(keys, c.arena.propKeys[i])
+					types = append(types, c.arena.propTypes[i])
+					flags = append(flags, c.arena.propFlags[i])
+				}
+			}
+			evRec = c.addRecordKeys(keys, types, flags)
+		}
+		nom := c.internNominal(name, evRec, argTID)
+		if c.jsxAlias != nil && name == "Event" {
+			c.arena.addFlags(nom, flagAlias)
+		}
+		return nom, true
 	case "Text", "Comment":
 		txtRec := c.addRecord(
 			[]string{"data", "nodeValue", "textContent", "nodeType", "nodeName", "parentNode", "parentElement", "nextSibling", "previousSibling", "remove", "replaceWith", "isConnected"},
@@ -4868,6 +5043,8 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 			default:
 				return 0, false
 			}
+		} else if c.jsxAlias != nil && sigNode.Kind == ast.KindMethodDeclaration && p.Name().Kind == ast.KindObjectBindingPattern && len(p.Name().AsBindingPattern().Elements.Nodes) == 0 {
+			pt = c.addRecord(nil, nil, nil)
 		} else {
 			return 0, false
 		}
@@ -5025,6 +5202,14 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 		}
 		e = ast.SkipParentheses(e)
 		switch e.Kind {
+		case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+			if c.jsxAlias != nil && f == c.file {
+				file := c.importFile[c.program.Options().JsxFactory]
+				d, df := c.jsxAliasMember(file, c.jsxAlias, "Element")
+				if d != nil {
+					return c.lowerNamespaceMemberType(f, df, d, nil, depth+1)
+				}
+			}
 		case ast.KindNullKeyword:
 			return c.tNull, true
 		case ast.KindNewExpression:
@@ -6279,7 +6464,7 @@ func (c *irModuleChecker) storeInstantiation(key genericCacheKey, id uint32) {
 func (c *irModuleChecker) instantiationKey(decl *ast.Node, resolvedArgs []uint32, typeArgs []*ast.Node) (genericCacheKey, bool) {
 	if len(resolvedArgs) <= 6 && (c.resolving[decl] == 0 ||
 		(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) < 20 && c.resolvingDeclCnt[decl] < 2) ||
-		(decl.Kind == ast.KindTypeAliasDeclaration && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && c.canReenterConditional(decl, resolvedArgs[0], typeArgs))) {
+		(decl.Kind == ast.KindTypeAliasDeclaration && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && (c.canReenterConditional(decl, resolvedArgs[0], typeArgs) || c.reenterJSXIntersection(decl)))) {
 		unwrapAlias := func(t uint32) uint32 {
 			for d := 0; d < 6 && int(t) < len(c.arena.kinds) && c.arena.kinds[t] == tkNominal && c.arena.flags[t]&flagAlias != 0 && c.arena.dataB[t] != invalidIRID; d++ {
 				t = c.arena.dataB[t]
@@ -6656,7 +6841,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		// or only allowing cycle break when inside a structural container.
 		allowConcreteReentry := false
 		if prev, active := c.resolving[decl]; active {
-			if useGenericCache && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && c.canReenterConditional(decl, resolvedArgs[0], typeArgs) &&
+			if useGenericCache && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && (c.canReenterConditional(decl, resolvedArgs[0], typeArgs) || c.reenterJSXIntersection(decl)) &&
 				c.resolvingGeneric[gKey] == 0 {
 				allowConcreteReentry = true
 			}
@@ -6691,6 +6876,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				c.resolvingOuterIsTP[decl] = true
 			}
 		}
+		previousDepth, hadDepth := c.directAlias[decl]
 		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
 			c.directAlias[decl] = c.guardedDepth
 		}
@@ -6706,7 +6892,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			delete(c.resolvingGeneric, gKey)
 			c.resolvingDeclCnt[decl]--
 		}
-		delete(c.directAlias, decl)
+		if hadDepth {
+			c.directAlias[decl] = previousDepth
+		} else {
+			delete(c.directAlias, decl)
+		}
 		if !ok {
 			if useGenericCache && len(c.resolving) == 0 {
 				c.storeInstantiation(gKey, invalidIRID)
@@ -7254,8 +7444,25 @@ func (c *irModuleChecker) resolveLocalNamespaceValueMember(f *ast.SourceFile, ns
 }
 
 func (c *irModuleChecker) resolveNamespace(f *ast.SourceFile, nsName string) *ast.SourceFile {
-	if f == c.file {
+	if f == c.file && c.namespaces[nsName] != nil {
 		return c.namespaces[nsName]
+	}
+	if f != nil && f.Locals[nsName] == nil && c.file.ScriptKind == core.ScriptKindTSX {
+		var found *ast.SourceFile
+		for _, sf := range c.program.GetSourceFiles() {
+			if !sf.IsDeclarationFile || !ast.IsExternalModule(sf) {
+				continue
+			}
+			for _, s := range sf.Statements.Nodes {
+				if s.Kind == ast.KindNamespaceExportDeclaration && s.Name().Text() == nsName {
+					if found != nil {
+						return nil
+					}
+					found = sf
+				}
+			}
+		}
+		return found
 	}
 	if f == nil || f.Locals[nsName] == nil || len(f.Locals[nsName].Declarations) != 1 {
 		return nil
@@ -7879,8 +8086,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if ast.IsImportDeclaration(impDecl) {
 					target := c.localTarget(bFile, impDecl.AsImportDeclaration().ModuleSpecifier)
 					if target != nil {
-						bDecl = uniqueExport(target, originalName(d))
-						bFile = target
+						bDecl, bFile = uniqueExport(target, originalName(d)), target
+						if bDecl == nil && c.jsxAlias != nil {
+							bDecl, bFile = c.resolveExportDecl(target, originalName(d), 0)
+						}
 					}
 				}
 			} else {
@@ -8644,4 +8853,80 @@ func (c *irModuleChecker) unwrapAwaitable(t uint32) (uint32, bool) {
 		return 0, false
 	}
 	return c.arena.elems[c.arena.dataA[cb]], true
+}
+
+func (c *irModuleChecker) domExtends(name, base string, depth int) bool {
+	if depth > 12 || c.file.Locals[name] != nil {
+		return false
+	}
+	d, sf := c.resolveAmbientDecl(name)
+	if d == nil || !ast.IsInterfaceDeclaration(d) || !strings.HasSuffix(sf.FileName(), "/lib.dom.d.ts") {
+		return false
+	}
+	if name == base {
+		return true
+	}
+	for _, b := range ast.GetExtendsHeritageClauseElements(d) {
+		n := ast.GetHeritageClauseElementName(b)
+		if n != nil && ast.IsIdentifier(n) && c.domExtends(n.Text(), base, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// DocumentとDocumentFragmentで共有するNodeの再帰的な構造。
+func (c *irModuleChecker) domNodeShape() uint32 {
+	if c.domNode != 0 {
+		return c.domNode
+	}
+	node, _ := c.lowerBuiltinTypeRef(c.file, "Node", nil, 0)
+	optional := c.addUnion(node, c.tNull)
+	list := c.arena.addNode(tkArray, flagReadonly, 0, node, 0)
+	insert := c.addFuncType([]uint32{node, optional}, 2, node, false)
+	modify := c.addFuncType([]uint32{node}, 1, node, false)
+	c.arena.addFlags(insert, flagMethod)
+	c.arena.addFlags(modify, flagMethod)
+	c.domNode = c.addRecord([]string{"nodeType", "parentNode", "firstChild", "childNodes", "insertBefore", "appendChild", "removeChild"}, []uint32{c.tNumber, optional, optional, list, insert, modify, modify}, []uint8{flagReadonly, flagReadonly, flagReadonly, flagReadonly, 0, 0, 0})
+	c.arena.patchDataB(node, c.addIntersection(c.arena.dataB[node], c.domNode))
+	return c.domNode
+}
+
+// 再帰参照を同じNodeに束縛してから、プロパティとメソッドの型を通常のIRで照合する。
+func (c *irModuleChecker) domNodeAssignable(src, dst uint32) bool {
+	if c.domNode == 0 || int(dst) >= len(c.arena.kinds) || int(src) >= len(c.arena.kinds) || c.arena.kinds[dst] != tkRecord {
+		return false
+	}
+	if c.arena.kinds[src] == tkNominal {
+		id := c.arena.dataA[src]
+		if id != c.nominals["Document"] && id != c.nominals["DocumentFragment"] {
+			return false
+		}
+		src = c.domNode
+	} else if c.arena.kinds[src] != tkRecord {
+		return false
+	}
+	first, ok := c.lookupProp(dst, "firstChild")
+	if !ok {
+		return false
+	}
+	self := c.stripNullish(first, irMaskNullish)
+	if c.arena.kinds[self] != tkNominal || c.arena.dataB[self] != dst {
+		return false
+	}
+	node, _ := c.lookupProp(c.domNode, "firstChild")
+	bound := c.substType(dst, map[uint32]uint32{self: c.stripNullish(node, irMaskNullish)}, 0)
+	if !c.arena.isSubtype(c.domNode, bound, 32) {
+		return false
+	}
+	if src == c.domNode {
+		return true
+	}
+	return c.arena.isSubtype(src, bound, 32)
+}
+
+// 宣言ファイルの交差型を構造内で再び参照するときは、異なる型引数の仮の型を共有しない。
+func (c *irModuleChecker) reenterJSXIntersection(decl *ast.Node) bool {
+	d, ok := c.directAlias[decl]
+	return c.jsxAlias != nil && ok && c.guardedDepth > d && decl.Type() != nil && decl.Type().Kind == ast.KindIntersectionType && ast.GetSourceFileOfNode(decl).IsDeclarationFile
 }
