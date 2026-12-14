@@ -108,7 +108,7 @@ func floatingPromise(acquire func() *checker.Checker, fast lintOptions, node *as
 		return false
 	}
 	c := acquire()
-	if fast.calls && ast.IsCallExpression(node) && plainReturn(c, node.AsCallExpression().Expression) {
+	if fast.calls && ast.IsCallExpression(node) && plainReturn(c, node) {
 		return false
 	}
 	t := c.GetTypeAtLocation(node)
@@ -146,38 +146,642 @@ func floatingPromise(acquire func() *checker.Checker, fast lintOptions, node *as
 	return len(args) <= handler || len(c.GetCallSignatures(c.GetTypeAtLocation(args[handler]))) == 0
 }
 
-// 引数推論で型引数が変わっても、クラスとインターフェイスのプロパティ名は変わらない。
-// 全オーバーロードで戻り値が確定するときだけ呼び出し全体の型解決を省く。
-func plainReturn(c *checker.Checker, callee *ast.Node) bool {
-	if !ast.IsIdentifier(callee) {
+// 引数推論で型引数が変わっても、プリミティブや非thenableなクラス・インターフェイスの戻り値は変わらない。
+// 全オーバーロードで戻り値が非thenableと確定するときだけ呼び出し引数の型解決を省く。
+func plainReturn(c *checker.Checker, callNode *ast.Node) bool {
+	callee := callNode.AsCallExpression().Expression
+	if !ast.IsIdentifier(callee) && !ast.IsPropertyAccessExpression(callee) {
 		return false
+	}
+	if ast.IsPropertyAccessExpression(callee) && fastContextualCallReturn(c, callee) {
+		return true
 	}
 	t := c.GetTypeAtLocation(callee)
 	if t.Flags()&checker.TypeFlagsObject == 0 {
 		return false
 	}
 	sigs := c.GetCallSignatures(t)
+	if len(sigs) == 0 {
+		return false
+	}
+	if len(sigs) == 1 && len(callNode.TypeArguments()) == 0 {
+		if idx, ok := identityReturnParamIndex(sigs[0].Declaration()); ok {
+			args := callNode.Arguments()
+			if idx < len(args) {
+				hasSpread := false
+				for i := 0; i <= idx; i++ {
+					if args[i].Kind == ast.KindSpreadElement {
+						hasSpread = true
+						break
+					}
+				}
+				if !hasSpread {
+					arg := args[idx]
+					if plainExpression(arg) {
+						return true
+					}
+					if ft := fastContextualExprType(c, arg, 0); ft != nil && isNonThenableReturnType(c, ft) {
+						return true
+					}
+					at := c.GetTypeAtLocation(arg)
+					if !lintThenable(c, arg, at) && !lintPromiseCollection(c, arg, at) {
+						return true
+					}
+				}
+			}
+		}
+	}
 	for _, sig := range sigs {
 		d := sig.Declaration()
-		if d == nil || !ast.IsFunctionDeclaration(d) || d.AsFunctionDeclaration().Type == nil {
+		if d == nil || !hasExplicitReturnType(d) {
 			return false
 		}
-		r := c.GetReturnTypeOfSignature(sig)
-		if r.Flags()&checker.TypeFlagsVoid != 0 {
-			continue
-		}
-		if r.Flags()&checker.TypeFlagsObject == 0 || c.IsArrayType(r) || r.IsTupleType() {
-			return false
-		}
-		target := r
-		if r.ObjectFlags()&checker.ObjectFlagsReference != 0 {
-			target = r.Target()
-		}
-		if target == nil || target.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 || c.GetPropertyOfType(r, "then") != nil {
+		if !isNonThenableReturnType(c, c.GetReturnTypeOfSignature(sig)) {
 			return false
 		}
 	}
-	return len(sigs) > 0
+	return true
+}
+
+func identityReturnParamIndex(d *ast.Node) (int, bool) {
+	if d == nil {
+		return -1, false
+	}
+	var ret *ast.Node
+	switch d.Kind {
+	case ast.KindFunctionDeclaration:
+		ret = d.AsFunctionDeclaration().Type
+	case ast.KindMethodSignature:
+		ret = d.AsMethodSignatureDeclaration().Type
+	case ast.KindMethodDeclaration:
+		ret = d.AsMethodDeclaration().Type
+	case ast.KindArrowFunction:
+		ret = d.AsArrowFunction().Type
+	case ast.KindFunctionExpression:
+		ret = d.AsFunctionExpression().Type
+	default:
+		return -1, false
+	}
+	if ret == nil || ret.Kind != ast.KindTypeReference || !ast.IsIdentifier(ret.AsTypeReferenceNode().TypeName) || len(ret.TypeArguments()) != 0 {
+		return -1, false
+	}
+	tpName := ret.AsTypeReferenceNode().TypeName.Text()
+	isTP := false
+	for _, tp := range d.TypeParameters() {
+		if tp.Name().Text() == tpName {
+			isTP = true
+			break
+		}
+	}
+	if !isTP {
+		return -1, false
+	}
+	idx := -1
+	for i, p := range d.Parameters() {
+		pd := p.AsParameterDeclaration()
+		if pd.DotDotDotToken != nil || pd.Type == nil {
+			if pd.Type != nil && nodeMentionsIdent(pd.Type, tpName) {
+				return -1, false
+			}
+			continue
+		}
+		if pd.Type.Kind == ast.KindTypeReference && ast.IsIdentifier(pd.Type.AsTypeReferenceNode().TypeName) && pd.Type.AsTypeReferenceNode().TypeName.Text() == tpName && len(pd.Type.TypeArguments()) == 0 {
+			if idx != -1 {
+				return -1, false
+			}
+			idx = i
+		} else if nodeMentionsIdent(pd.Type, tpName) {
+			return -1, false
+		}
+	}
+	return idx, idx >= 0
+}
+
+func nodeMentionsIdent(n *ast.Node, name string) bool {
+	found := false
+	var scan func(*ast.Node)
+	scan = func(cur *ast.Node) {
+		if cur == nil || found {
+			return
+		}
+		if ast.IsIdentifier(cur) && cur.Text() == name {
+			found = true
+			return
+		}
+		cur.ForEachChild(func(ch *ast.Node) bool {
+			scan(ch)
+			return found
+		})
+	}
+	scan(n)
+	return found
+}
+
+func hasExplicitReturnType(d *ast.Node) bool {
+	switch d.Kind {
+	case ast.KindFunctionDeclaration:
+		return d.AsFunctionDeclaration().Type != nil
+	case ast.KindMethodSignature:
+		return d.AsMethodSignatureDeclaration().Type != nil
+	case ast.KindMethodDeclaration:
+		return d.AsMethodDeclaration().Type != nil
+	case ast.KindArrowFunction:
+		return d.AsArrowFunction().Type != nil
+	case ast.KindFunctionExpression:
+		return d.AsFunctionExpression().Type != nil
+	case ast.KindFunctionType:
+		return d.AsFunctionTypeNode().Type != nil
+	case ast.KindCallSignature:
+		return d.AsCallSignatureDeclaration().Type != nil
+	}
+	return false
+}
+
+const plainPrimitiveFlags = checker.TypeFlagsAnyOrUnknown |
+	checker.TypeFlagsVoid |
+	checker.TypeFlagsUndefined |
+	checker.TypeFlagsNull |
+	checker.TypeFlagsBooleanLike |
+	checker.TypeFlagsNumberLike |
+	checker.TypeFlagsStringLike |
+	checker.TypeFlagsBigIntLike |
+	checker.TypeFlagsESSymbolLike |
+	checker.TypeFlagsNever
+
+func isNonThenableReturnType(c *checker.Checker, r *checker.Type) bool {
+	if r == nil {
+		return false
+	}
+	if r.IsUnion() {
+		for _, part := range r.Types() {
+			if !isNonThenableReturnType(c, part) {
+				return false
+			}
+		}
+		return true
+	}
+	if r.Flags()&plainPrimitiveFlags != 0 {
+		return true
+	}
+	if r.Flags()&checker.TypeFlagsObject == 0 || c.IsArrayType(r) || r.IsTupleType() {
+		return false
+	}
+	target := r
+	if r.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+		target = r.Target()
+	}
+	if target == nil || target.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 || c.GetPropertyOfType(r, "then") != nil {
+		return false
+	}
+	return true
+}
+
+// fastContextualCallReturn checks if `callee` (`base.method`) resolves via fast contextual
+// type lookup (avoiding full enclosing generic call / mapped-type expansion) to a callable
+// whose signatures all have explicit non-thenable return types.
+func fastContextualCallReturn(c *checker.Checker, callee *ast.Node) bool {
+	pa := callee.AsPropertyAccessExpression()
+	recvType := fastContextualExprType(c, pa.Expression, 0)
+	if recvType == nil || recvType.Flags()&checker.TypeFlagsObject == 0 {
+		return false
+	}
+	calledSym := c.GetPropertyOfType(recvType, callee.Name().Text())
+	if calledSym == nil {
+		return false
+	}
+	calledType := c.GetTypeOfSymbolAtLocation(calledSym, callee)
+	if calledType == nil || calledType.Flags()&checker.TypeFlagsObject == 0 {
+		return false
+	}
+	calledSigs := c.GetCallSignatures(calledType)
+	if len(calledSigs) == 0 {
+		return false
+	}
+	for _, cs := range calledSigs {
+		cd := cs.Declaration()
+		if cd == nil || !hasExplicitReturnType(cd) {
+			return false
+		}
+		rt := c.GetReturnTypeOfSignature(cs)
+		if isNonThenableReturnType(c, rt) {
+			continue
+		}
+		if rt != nil && rt.Flags()&checker.TypeFlagsTypeParameter != 0 && isThisReturnDecl(cd) && isNonThenableReturnType(c, recvType) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// fastContextualExprType resolves the type of an expression rooted at an unannotated
+// contextual callback/object-method parameter without triggering full type-checking of
+// the enclosing generic call expression.
+func fastContextualExprType(c *checker.Checker, expr *ast.Node, depth int) *checker.Type {
+	if expr == nil || depth > 8 {
+		return nil
+	}
+	expr = ast.SkipParentheses(expr)
+	switch expr.Kind {
+	case ast.KindPropertyAccessExpression:
+		pa := expr.AsPropertyAccessExpression()
+		base := fastContextualExprType(c, pa.Expression, depth+1)
+		if base == nil {
+			return nil
+		}
+		if base.Flags()&checker.TypeFlagsTypeParameter != 0 {
+			base = c.GetBaseConstraintOfType(base)
+		}
+		if base == nil || base.Flags()&checker.TypeFlagsObject == 0 {
+			return nil
+		}
+		sym := c.GetPropertyOfType(base, expr.Name().Text())
+		if sym == nil {
+			return nil
+		}
+		return c.GetTypeOfSymbolAtLocation(sym, expr)
+	case ast.KindIdentifier:
+		return fastContextualParamType(c, expr, depth)
+	}
+	return nil
+}
+
+func fastContextualParamType(c *checker.Checker, ident *ast.Node, depth int) *checker.Type {
+	paramName := ident.Text()
+	var fnNode *ast.Node
+	paramIdx := -1
+	for cur := ident.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindFunctionDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
+			return nil
+		case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindMethodDeclaration:
+			for i, p := range cur.Parameters() {
+				pd := p.AsParameterDeclaration()
+				if pd.DotDotDotToken != nil || pd.Name() == nil || !ast.IsIdentifier(pd.Name()) {
+					continue
+				}
+				if pd.Name().Text() == paramName {
+					if pd.Type != nil {
+						return nil // Annotated parameter: normal checker path is already fast.
+					}
+					fnNode = cur
+					paramIdx = i
+					break
+				}
+			}
+			if fnNode != nil {
+				break
+			}
+			// Continue outward only if the inner function didn't shadow paramName.
+			if cur.Kind == ast.KindMethodDeclaration {
+				return nil
+			}
+		}
+		if fnNode != nil {
+			break
+		}
+	}
+	if fnNode == nil || paramIdx < 0 || fnNode.Parent == nil {
+		return nil
+	}
+	// Case 1: Arrow/FunctionExpression assigned to `lhs = (p0, p1) => ...`
+	if (fnNode.Kind == ast.KindArrowFunction || fnNode.Kind == ast.KindFunctionExpression) &&
+		fnNode.Parent.Kind == ast.KindBinaryExpression &&
+		fnNode.Parent.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken &&
+		fnNode.Parent.AsBinaryExpression().Right == fnNode {
+		lhsType := fastContextualExprType(c, fnNode.Parent.AsBinaryExpression().Left, depth+1)
+		if lhsType == nil || lhsType.Flags()&checker.TypeFlagsObject == 0 {
+			return nil
+		}
+		sigs := c.GetCallSignatures(lhsType)
+		if len(sigs) != 1 {
+			return nil
+		}
+		sp := sigs[0].Parameters()
+		if paramIdx >= len(sp) {
+			return nil
+		}
+		pt := c.GetTypeOfSymbolAtLocation(sp[paramIdx], fnNode)
+		if pt != nil && pt.Flags()&checker.TypeFlagsTypeParameter != 0 {
+			pt = c.GetBaseConstraintOfType(pt)
+		}
+		return pt
+	}
+	// Case 2: Arrow/FunctionExpression passed as an argument to `fn<T>(..., (p0, ...) => ...)`
+	if (fnNode.Kind == ast.KindArrowFunction || fnNode.Kind == ast.KindFunctionExpression) && ast.IsCallExpression(fnNode.Parent) {
+		callNode := fnNode.Parent
+		argIdx := -1
+		for i, a := range callNode.Arguments() {
+			if a == fnNode {
+				argIdx = i
+				break
+			}
+		}
+		if argIdx < 0 {
+			return nil
+		}
+		fnDecl, fnParams, fnTPs, ok := singleCallSigDecl(c, callNode)
+		if !ok || argIdx >= len(fnParams) || len(fnTPs) == 0 {
+			return nil
+		}
+		cbTypeNode := fnParams[argIdx].AsParameterDeclaration().Type
+		for cbTypeNode != nil && cbTypeNode.Kind == ast.KindParenthesizedType {
+			cbTypeNode = cbTypeNode.AsParenthesizedTypeNode().Type
+		}
+		if cbTypeNode == nil || cbTypeNode.Kind != ast.KindFunctionType {
+			return nil
+		}
+		cbParams := cbTypeNode.Parameters()
+		if paramIdx >= len(cbParams) {
+			return nil
+		}
+		pTypeNode := cbParams[paramIdx].AsParameterDeclaration().Type
+		if pTypeNode == nil || pTypeNode.Kind != ast.KindTypeReference || !ast.IsIdentifier(pTypeNode.AsTypeReferenceNode().TypeName) || len(pTypeNode.TypeArguments()) != 0 {
+			return nil
+		}
+		return resolveCallTypeArg(c, callNode, fnDecl, fnTPs, pTypeNode.AsTypeReferenceNode().TypeName.Text())
+	}
+	// Case 3: MethodDeclaration inside ObjectLiteralExpression passed to `fn<T>(..., { m(p0) { ... } })`
+	if fnNode.Kind == ast.KindMethodDeclaration && fnNode.Parent.Kind == ast.KindObjectLiteralExpression &&
+		fnNode.Parent.Parent != nil && ast.IsCallExpression(fnNode.Parent.Parent) {
+		objLit := fnNode.Parent
+		callNode := objLit.Parent
+		argIdx := -1
+		for i, a := range callNode.Arguments() {
+			if a == objLit {
+				argIdx = i
+				break
+			}
+		}
+		if argIdx < 0 {
+			return nil
+		}
+		fnDecl, fnParams, fnTPs, ok := singleCallSigDecl(c, callNode)
+		if !ok || argIdx >= len(fnParams) || len(fnTPs) == 0 {
+			return nil
+		}
+		argParamType := fnParams[argIdx].AsParameterDeclaration().Type
+		if argParamType == nil || argParamType.Kind != ast.KindTypeReference {
+			return nil
+		}
+		tr := argParamType.AsTypeReferenceNode()
+		trArgs := argParamType.TypeArguments()
+		if len(trArgs) != 1 || trArgs[0].Kind != ast.KindTypeReference || !ast.IsIdentifier(trArgs[0].AsTypeReferenceNode().TypeName) {
+			return nil
+		}
+		if !isTransparentMemberWrapper(c, tr.TypeName) {
+			return nil
+		}
+		mName := fnNode.Name()
+		if mName == nil || !ast.IsIdentifier(mName) {
+			return nil
+		}
+		targetType := resolveCallTypeArg(c, callNode, fnDecl, fnTPs, trArgs[0].AsTypeReferenceNode().TypeName.Text())
+		if targetType == nil || targetType.Flags()&checker.TypeFlagsObject == 0 {
+			return nil
+		}
+		propSym := c.GetPropertyOfType(targetType, mName.Text())
+		if propSym == nil {
+			return nil
+		}
+		propType := c.GetTypeOfSymbolAtLocation(propSym, fnNode)
+		if propType == nil || propType.Flags()&checker.TypeFlagsObject == 0 {
+			return nil
+		}
+		propSigs := c.GetCallSignatures(propType)
+		if len(propSigs) != 1 {
+			return nil
+		}
+		sigParams := propSigs[0].Parameters()
+		if paramIdx >= len(sigParams) {
+			return nil
+		}
+		pt := c.GetTypeOfSymbolAtLocation(sigParams[paramIdx], fnNode)
+		if pt != nil && pt.Flags()&checker.TypeFlagsTypeParameter != 0 {
+			pt = c.GetBaseConstraintOfType(pt)
+		}
+		return pt
+	}
+	return nil
+}
+
+func singleCallSigDecl(c *checker.Checker, callNode *ast.Node) (*ast.Node, []*ast.Node, []*ast.Node, bool) {
+	fnType := c.GetTypeAtLocation(callNode.AsCallExpression().Expression)
+	if fnType == nil || fnType.Flags()&checker.TypeFlagsObject == 0 {
+		return nil, nil, nil, false
+	}
+	fnSigs := c.GetCallSignatures(fnType)
+	if len(fnSigs) != 1 {
+		return nil, nil, nil, false
+	}
+	fnDecl := fnSigs[0].Declaration()
+	if fnDecl == nil {
+		return nil, nil, nil, false
+	}
+	return fnDecl, fnDecl.Parameters(), fnDecl.TypeParameters(), true
+}
+
+func resolveCallTypeArg(c *checker.Checker, callNode, fnDecl *ast.Node, fnTPs []*ast.Node, tpName string) *checker.Type {
+	tpIdx := -1
+	for i, tp := range fnTPs {
+		if tp.Name().Text() == tpName {
+			tpIdx = i
+			break
+		}
+	}
+	if tpIdx < 0 {
+		return nil
+	}
+	var taNode *ast.Node
+	if typeArgs := callNode.TypeArguments(); tpIdx < len(typeArgs) {
+		taNode = typeArgs[tpIdx]
+	} else if callNode.Parent != nil && callNode.Parent.Kind == ast.KindVariableDeclaration {
+		// Soundly extract explicit type argument from `const X: Ret<T> = fn(...)` when fn's return type is `Ret<tpName, ...>`.
+		vdType := callNode.Parent.AsVariableDeclaration().Type
+		var fnRet *ast.Node
+		if fnDecl.Kind == ast.KindFunctionDeclaration {
+			fnRet = fnDecl.AsFunctionDeclaration().Type
+		}
+		if vdType != nil && vdType.Kind == ast.KindTypeReference && fnRet != nil && fnRet.Kind == ast.KindTypeReference {
+			vdSym := c.GetSymbolAtLocation(vdType.AsTypeReferenceNode().TypeName)
+			retSym := c.GetSymbolAtLocation(fnRet.AsTypeReferenceNode().TypeName)
+			if vdSym != nil && vdSym.Flags&ast.SymbolFlagsAlias != 0 {
+				vdSym = c.GetAliasedSymbol(vdSym)
+			}
+			if retSym != nil && retSym.Flags&ast.SymbolFlagsAlias != 0 {
+				retSym = c.GetAliasedSymbol(retSym)
+			}
+			if vdSym != nil && vdSym == retSym {
+				retArgs := fnRet.TypeArguments()
+				vdArgs := vdType.TypeArguments()
+				for i, ra := range retArgs {
+					if i < len(vdArgs) && ra.Kind == ast.KindTypeReference && ast.IsIdentifier(ra.AsTypeReferenceNode().TypeName) && ra.AsTypeReferenceNode().TypeName.Text() == tpName && len(ra.TypeArguments()) == 0 {
+						taNode = vdArgs[i]
+						break
+					}
+				}
+			}
+		}
+	}
+	if taNode == nil || taNode.Kind != ast.KindTypeReference {
+		return nil
+	}
+	tSym := c.GetSymbolAtLocation(taNode.AsTypeReferenceNode().TypeName)
+	if tSym == nil {
+		return nil
+	}
+	if tSym.Flags&ast.SymbolFlagsAlias != 0 {
+		tSym = c.GetAliasedSymbol(tSym)
+	}
+	if tSym == nil || tSym.Flags&(ast.SymbolFlagsInterface|ast.SymbolFlagsClass) == 0 {
+		return nil
+	}
+	return c.GetDeclaredTypeOfSymbol(tSym)
+}
+
+func isThisReturnDecl(d *ast.Node) bool {
+	var rt *ast.Node
+	switch d.Kind {
+	case ast.KindMethodSignature:
+		rt = d.AsMethodSignatureDeclaration().Type
+	case ast.KindMethodDeclaration:
+		rt = d.AsMethodDeclaration().Type
+	case ast.KindFunctionDeclaration:
+		rt = d.AsFunctionDeclaration().Type
+	}
+	return rt != nil && rt.Kind == ast.KindThisType
+}
+
+// isTransparentMemberWrapper checks whether a 1-arg type alias preserves member parameter types
+// (e.g. Partial<T>, Required<T>, Readonly<T>, or `{ [K in keyof T]?: ... } & ThisType<T>`).
+func isTransparentMemberWrapper(c *checker.Checker, typeName *ast.Node) bool {
+	if !ast.IsIdentifier(typeName) {
+		return false
+	}
+	switch typeName.Text() {
+	case "Partial", "Required", "Readonly":
+		return true
+	}
+	sym := c.GetSymbolAtLocation(typeName)
+	if sym == nil {
+		return false
+	}
+	if sym.Flags&ast.SymbolFlagsAlias != 0 {
+		sym = c.GetAliasedSymbol(sym)
+	}
+	if sym == nil || len(sym.Declarations) != 1 || sym.Declarations[0].Kind != ast.KindTypeAliasDeclaration {
+		return false
+	}
+	ta := sym.Declarations[0].AsTypeAliasDeclaration()
+	tps := sym.Declarations[0].TypeParameters()
+	if len(tps) != 1 {
+		return false
+	}
+	tpName := tps[0].Name().Text()
+	body := ta.Type
+	if body == nil {
+		return false
+	}
+	// Allow `{ [K in keyof T]?: ... } & ThisType<T>`
+	if body.Kind == ast.KindIntersectionType {
+		var mapped *ast.Node
+		for _, part := range body.AsIntersectionTypeNode().Types.Nodes {
+			if part.Kind == ast.KindMappedType {
+				if mapped != nil {
+					return false
+				}
+				mapped = part
+			} else if part.Kind == ast.KindTypeReference && ast.IsIdentifier(part.AsTypeReferenceNode().TypeName) && part.AsTypeReferenceNode().TypeName.Text() == "ThisType" {
+				continue
+			} else {
+				return false
+			}
+		}
+		body = mapped
+	}
+	if body == nil || body.Kind != ast.KindMappedType {
+		return false
+	}
+	mt := body.AsMappedTypeNode()
+	if mt.NameType != nil {
+		return false
+	}
+	if mt.TypeParameter == nil {
+		return false
+	}
+	con := mt.TypeParameter.AsTypeParameterDeclaration().Constraint
+	if con == nil || con.Kind != ast.KindTypeOperator || con.AsTypeOperatorNode().Operator != ast.KindKeyOfKeyword {
+		return false
+	}
+	keyTarget := con.AsTypeOperatorNode().Type
+	if keyTarget == nil || keyTarget.Kind != ast.KindTypeReference || !ast.IsIdentifier(keyTarget.AsTypeReferenceNode().TypeName) || keyTarget.AsTypeReferenceNode().TypeName.Text() != tpName {
+		return false
+	}
+	kName := mt.TypeParameter.Name().Text()
+	return isTransparentMappedValue(mt.Type, tpName, kName)
+}
+
+func isTransparentMappedValue(n *ast.Node, tpName, kName string) bool {
+	for n != nil && n.Kind == ast.KindParenthesizedType {
+		n = n.AsParenthesizedTypeNode().Type
+	}
+	if n == nil {
+		return false
+	}
+	// Allow `X | undefined`
+	if n.Kind == ast.KindUnionType {
+		var inner *ast.Node
+		for _, part := range n.AsUnionTypeNode().Types.Nodes {
+			if part.Kind == ast.KindUndefinedKeyword {
+				continue
+			}
+			if inner != nil {
+				return false
+			}
+			inner = part
+		}
+		return isTransparentMappedValue(inner, tpName, kName)
+	}
+	// T[K]
+	if isIndexedTK(n, tpName, kName) {
+		return true
+	}
+	// T[K] extends (...args: infer A) => infer R ? (...args: A) => R : T[K]
+	if n.Kind == ast.KindConditionalType {
+		ct := n.AsConditionalTypeNode()
+		if !isIndexedTK(ct.CheckType, tpName, kName) || !isIndexedTK(ct.FalseType, tpName, kName) {
+			return false
+		}
+		if ct.ExtendsType.Kind == ast.KindFunctionType && ct.TrueType.Kind == ast.KindFunctionType {
+			extParams := ct.ExtendsType.Parameters()
+			trueParams := ct.TrueType.Parameters()
+			if len(extParams) == 1 && len(trueParams) == 1 &&
+				extParams[0].AsParameterDeclaration().DotDotDotToken != nil &&
+				trueParams[0].AsParameterDeclaration().DotDotDotToken != nil {
+				et := extParams[0].AsParameterDeclaration().Type
+				tt := trueParams[0].AsParameterDeclaration().Type
+				if et != nil && et.Kind == ast.KindInferType && tt != nil && tt.Kind == ast.KindTypeReference &&
+					ast.IsIdentifier(tt.AsTypeReferenceNode().TypeName) &&
+					et.AsInferTypeNode().TypeParameter.Name().Text() == tt.AsTypeReferenceNode().TypeName.Text() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isIndexedTK(n *ast.Node, tpName, kName string) bool {
+	if n == nil || n.Kind != ast.KindIndexedAccessType {
+		return false
+	}
+	ia := n.AsIndexedAccessTypeNode()
+	return ia.ObjectType != nil && ia.ObjectType.Kind == ast.KindTypeReference &&
+		ast.IsIdentifier(ia.ObjectType.AsTypeReferenceNode().TypeName) &&
+		ia.ObjectType.AsTypeReferenceNode().TypeName.Text() == tpName &&
+		ia.IndexType != nil && ia.IndexType.Kind == ast.KindTypeReference &&
+		ast.IsIdentifier(ia.IndexType.AsTypeReferenceNode().TypeName) &&
+		ia.IndexType.AsTypeReferenceNode().TypeName.Text() == kName
 }
 
 type lintOptions struct {

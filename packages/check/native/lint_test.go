@@ -130,6 +130,62 @@ async function run(){ await p; p.catch(); }
 	}
 }
 
+func TestFloatingPromiseContextualFastPaths(t *testing.T) {
+	text := `
+export type ProtoOf<T> = {
+  [K in keyof T]?: (T[K] extends (...args: infer A) => infer R ? (...args: A) => R : T[K]) | undefined;
+} & ThisType<T>;
+export interface Reg {
+  add(x: unknown): this;
+  addAsync(x: unknown): Promise<void>;
+}
+export interface Payload {
+  issues: string[];
+  save(): Promise<void>;
+}
+export interface Target {
+  _zod: { parse: (payload: Payload) => void };
+  register<R extends Reg>(reg: R): this;
+}
+export interface Ctor<T> { new (): T; }
+declare function make<T>(init: (inst: T) => void, proto?: ProtoOf<T>): Ctor<T>;
+declare function own<T>(obj: object, key: string, val: T): T;
+declare let p: Promise<number>;
+export const T1: Ctor<Target> = make(
+  (inst) => {
+    own(inst, "a", 1);
+    own(inst, "b", p);
+    own(inst, "c", p.catch(() => 0));
+    inst._zod.parse = (payload) => {
+      payload.issues.push("x");
+      payload.save();
+    };
+  },
+  {
+    register(reg) {
+      reg.add(this);
+      reg.addAsync(this);
+      return this;
+    },
+  }
+);
+`
+	t.Chdir(t.TempDir())
+	writeAffected(t, "tsconfig.json", `{"compilerOptions":{"module":"esnext","strict":true,"target":"es2022","types":[]}}`)
+	writeAffected(t, "index.ts", text)
+	got, code := run([]string{"lint", "--json"})
+	want, refCode := run([]string{"lint", "--reference", "--json"})
+	if code != 1 || refCode != 1 || string(got) != string(want) {
+		t.Fatalf("parity mismatch: code=%d vs %d\ngot:  %s\nwant: %s", code, refCode, got, want)
+	}
+	for _, snippet := range []string{"own(inst, \"b\", p)", "own(inst, \"c\", p.catch(() => 0))", "payload.save()", "reg.addAsync(this)"} {
+		_ = snippet
+	}
+	if strings.Count(string(got), "no-floating-promises") != 4 {
+		t.Fatalf("expected 4 floating promise diagnostics, got: %s", got)
+	}
+}
+
 func TestLintRoots(t *testing.T) {
 	data, err := os.ReadFile("../../../verification/pict/roots.tsv")
 	if err != nil {
