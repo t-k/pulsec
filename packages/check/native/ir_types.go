@@ -119,12 +119,33 @@ func (c *irModuleChecker) addIntersection(members ...uint32) uint32 {
 	if len(members) == 0 {
 		return c.tNever
 	}
-	if len(members) == 1 {
-		return members[0]
+	hasAny := false
+	filtered := make([]uint32, 0, len(members))
+	for _, m := range members {
+		if m == c.tNever {
+			return c.tNever
+		}
+		if m == c.tAny {
+			hasAny = true
+			continue
+		}
+		if m == c.tUnknown {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	if hasAny {
+		return c.tAny
+	}
+	if len(filtered) == 0 {
+		return c.tUnknown
+	}
+	if len(filtered) == 1 {
+		return filtered[0]
 	}
 	start := uint32(len(c.arena.elems))
-	c.arena.elems = append(c.arena.elems, members...)
-	return c.arena.addNode(tkIntersection, 0, 0, start, uint32(len(members)))
+	c.arena.elems = append(c.arena.elems, filtered...)
+	return c.arena.addNode(tkIntersection, 0, 0, start, uint32(len(filtered)))
 }
 
 func (c *irModuleChecker) internTypeParam(symID, constraintTID uint32) uint32 {
@@ -1153,6 +1174,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 					}
 				}
 			}
+			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
+				for _, m := range ct.ExtendsType.Members() {
+					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
+						if pk, okK := c.memberKeyID(f, m.Name()); okK {
+							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
+							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+								} else if propName, okN := c.keyNames[pk]; okN {
+									if pt, okP := c.lookupProp(checkT, propName); okP {
+										con := c.arena.dataB[curInf]
+										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+											newEnv[infName] = pt
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			var condNarrowKey string
 			var prevCondNarrow uint32
 			var hadPrevCondNarrow bool
@@ -1217,6 +1259,27 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 		}
 		if !isTemplatePrefixMismatch && c.arena.isSubtype(checkT, extT, 32) {
+			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
+				for _, m := range ct.ExtendsType.Members() {
+					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
+						if pk, okK := c.memberKeyID(f, m.Name()); okK {
+							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
+							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+								} else if propName, okN := c.keyNames[pk]; okN {
+									if pt, okP := c.lookupProp(checkT, propName); okP {
+										con := c.arena.dataB[curInf]
+										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+											newEnv[infName] = pt
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			var condNarrowKey string
 			var prevCondNarrow uint32
 			var hadPrevCondNarrow bool
@@ -1273,7 +1336,28 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if distName != "" {
 					newEnv[distName] = c.addUnion(trueMembers...)
 				}
-				var condNarrowKey string
+				if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
+				for _, m := range ct.ExtendsType.Members() {
+					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
+						if pk, okK := c.memberKeyID(f, m.Name()); okK {
+							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
+							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+								} else if propName, okN := c.keyNames[pk]; okN {
+									if pt, okP := c.lookupProp(checkT, propName); okP {
+										con := c.arena.dataB[curInf]
+										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+											newEnv[infName] = pt
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			var condNarrowKey string
 			var prevCondNarrow uint32
 			var hadPrevCondNarrow bool
 			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
@@ -1832,6 +1916,12 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if ok {
 			if pf&flagOptional != 0 {
 				el = c.addUnion(el, c.tUndefined)
+			}
+			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkTypeParam &&
+				int(idxT) < len(c.arena.kinds) && c.arena.kinds[idxT] == tkLiteral && c.arena.masks[idxT] == irMaskString &&
+				int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkRecord &&
+				c.arena.dataB[el] == 1 && c.arena.propKeys[c.arena.dataA[el]] == keyIndexString {
+				return c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(objT), 10)+":"+strconv.FormatUint(uint64(c.arena.dataA[idxT]), 10)), el), true
 			}
 			return el, true
 		}

@@ -289,6 +289,7 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 		bst0, bcnt := c.arena.dataA[b], c.arena.dataB[b]
 		if !c.arena.isSubtype(c.arena.elems[ast0+acnt], c.arena.elems[bst0+bcnt], 32) {
 			irTrace(c.file, "  diff[%d]: fn ret %d(k=%d) not <: %d(k=%d)", d, c.arena.elems[ast0+acnt], c.arena.kinds[c.arena.elems[ast0+acnt]], c.arena.elems[bst0+bcnt], c.arena.kinds[c.arena.elems[bst0+bcnt]])
+			c.traceRecDiff(c.arena.elems[ast0+acnt], c.arena.elems[bst0+bcnt], d+1)
 		}
 		for i := uint32(0); i < acnt && i < bcnt; i++ {
 			if !c.arena.isSubtype(c.arena.elems[bst0+i], c.arena.elems[ast0+i], 32) {
@@ -330,6 +331,23 @@ func (c *irModuleChecker) traceRecDiff(a, b uint32, d int) {
 			}
 		}
 		return
+	}
+	if c.arena.kinds[b] == tkUnion && c.arena.dataB[b] > 0 {
+		c.traceRecDiff(a, c.arena.elems[c.arena.dataA[b]], d+1)
+		return
+	}
+	if c.arena.kinds[a] == tkTuple && c.arena.kinds[b] == tkArray {
+		ast0, acnt := c.arena.dataA[a], c.arena.dataB[a]
+		bel := c.arena.dataA[b]
+		for i := uint32(0); i < acnt; i++ {
+			ae := c.arena.elems[ast0+i]
+			if !c.arena.isSubtype(ae, bel, 32) {
+				irTrace(c.file, "  diff[%d]: tuple[%d] %d(k=%d f=%d a=%d b=%d) not <: arrEl %d(k=%d f=%d a=%d b=%d)",
+					d, i, ae, c.arena.kinds[ae], c.arena.flags[ae], c.arena.dataA[ae], c.arena.dataB[ae],
+					bel, c.arena.kinds[bel], c.arena.flags[bel], c.arena.dataA[bel], c.arena.dataB[bel])
+				return
+			}
+		}
 	}
 	if c.arena.kinds[a] != tkRecord || c.arena.kinds[b] != tkRecord {
 		extra := ""
@@ -401,6 +419,7 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 					um := c.arena.elems[ust+ui]
 					if !c.arena.isSubtype(um, ds.base, 64) {
 						irTrace(c.file, "  union lhs[%d] %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)", ui, um, c.arena.kinds[um], c.arena.dataA[um], c.arena.dataB[um], ds.base, c.arena.kinds[ds.base], c.arena.dataA[ds.base], c.arena.dataB[ds.base])
+						c.traceRecDiff(um, ds.base, 0)
 						break
 					}
 				}
@@ -426,6 +445,7 @@ func (c *irModuleChecker) drainPendingFnSubs() bool {
 					um := c.arena.elems[ust+ui]
 					if !c.arena.isSubtype(um, ds.base, 64) {
 						irTrace(c.file, "  union lhs[%d] %d(k=%d a=%d b=%d) not <: %d(k=%d a=%d b=%d)", ui, um, c.arena.kinds[um], c.arena.dataA[um], c.arena.dataB[um], ds.base, c.arena.kinds[ds.base], c.arena.dataA[ds.base], c.arena.dataB[ds.base])
+						c.traceRecDiff(um, ds.base, 0)
 						break
 					}
 				}
