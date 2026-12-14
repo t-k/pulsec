@@ -95,6 +95,7 @@ type irModuleChecker struct {
 	union3Cache    map[[3]uint32]uint32
 	inter2Cache    map[uint64]uint32
 	typeCache        map[*ast.Node]uint32
+	cycleBreakGen    int
 	genericCache     map[genericCacheKey]uint32
 	fnTypeParams     map[uint32][]uint32
 	iterYieldTypes   map[uint32]uint32

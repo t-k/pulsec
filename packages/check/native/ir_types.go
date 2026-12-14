@@ -1049,7 +1049,7 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 	}
 	var changed []uint32
 	for i, fn := range signatures {
-		if c.arena.kinds[fn] != tkFunction || len(c.fnTypeParams[fn]) != 0 {
+		if c.arena.kinds[fn] != tkFunction {
 			return 0, false
 		}
 		if _, predicate := c.predTargets[fn]; predicate {
@@ -1057,12 +1057,57 @@ func (c *irModuleChecker) reshapeIndexedFunction(ct *ast.ConditionalTypeNode, ch
 		}
 		start, count := c.arena.dataA[fn], c.arena.dataB[fn]
 		ret := c.arena.elems[start+count]
-		if ret == c.tThisParam || (c.arena.kinds[ret] == tkTypeParam && c.keyNames[c.arena.dataA[ret]] == "this") {
+		var thisSubst map[uint32]uint32
+		var collectThis func(t uint32, d int)
+		collectThis = func(t uint32, d int) {
+			if d > 8 || int(t) >= len(c.arena.kinds) {
+				return
+			}
+			switch c.arena.kinds[t] {
+			case tkTypeParam:
+				if (c.tThisParam != 0 && t == c.tThisParam) || (int(c.arena.dataA[t]) < len(c.keyNames) && c.keyNames[c.arena.dataA[t]] == "this") {
+					if thisSubst == nil {
+						thisSubst = map[uint32]uint32{}
+					}
+					thisSubst[t] = receiver
+				}
+			case tkArray:
+				collectThis(c.arena.dataA[t], d+1)
+			case tkTuple, tkUnion, tkIntersection:
+				s, n := c.arena.dataA[t], c.arena.dataB[t]
+				for j := uint32(0); j < n; j++ {
+					collectThis(c.arena.elems[s+j], d+1)
+				}
+			case tkNominal:
+				if c.arena.masks[t] != uint64(invalidIRID) {
+					collectThis(uint32(c.arena.masks[t]), d+1)
+				}
+				if c.arena.dataB[t] != invalidIRID {
+					collectThis(c.arena.dataB[t], d+1)
+				}
+			case tkRecord:
+				s, n := c.arena.dataA[t], c.arena.dataB[t]
+				for j := uint32(0); j < n && j < 16; j++ {
+					collectThis(c.arena.propTypes[s+j], d+1)
+				}
+			case tkFunction:
+				s, n := c.arena.dataA[t], c.arena.dataB[t]
+				for j := uint32(0); j <= n; j++ {
+					collectThis(c.arena.elems[s+j], d+1)
+				}
+			}
+		}
+		collectThis(ret, 0)
+		if len(thisSubst) > 0 {
+			newRet := c.substType(ret, thisSubst, 0)
 			if changed == nil {
 				changed = append([]uint32(nil), signatures...)
 			}
-			nf := c.addFuncType(c.arena.elems[start:start+count], c.arena.masks[fn], receiver, c.arena.flags[fn]&flagRest != 0)
+			nf := c.addFuncType(c.arena.elems[start:start+count], c.arena.masks[fn], newRet, c.arena.flags[fn]&flagRest != 0)
 			c.arena.flags[nf] |= c.arena.flags[fn] & (flagMethod | flagAnyFunc)
+			if tps := c.fnTypeParams[fn]; len(tps) > 0 {
+				c.fnTypeParams[nf] = tps
+			}
 			changed[i] = nf
 		}
 	}
@@ -1076,8 +1121,8 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 	if n == nil {
 		return 0, false
 	}
-	if len(c.arena.kinds) > 131072 {
-		irTrace(f, "lowerTypeNode: arena limit exceeded (%d > 131072)", len(c.arena.kinds))
+	if len(c.arena.kinds) > 524288 {
+		irTrace(f, "lowerTypeNode: arena limit exceeded (%d > 524288)", len(c.arena.kinds))
 		return 0, false
 	}
 	if depth > 160 {
@@ -2365,6 +2410,18 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 		}
 		if ok {
+			if int(el) < len(c.arena.kinds) && c.arena.kinds[el] == tkFunction {
+				st, cnt := c.arena.dataA[el], c.arena.dataB[el]
+				ret := c.arena.elems[st+cnt]
+				if (c.tThisParam != 0 && ret == c.tThisParam) ||
+					(int(ret) < len(c.arena.kinds) && c.arena.kinds[ret] == tkTypeParam && int(c.arena.dataA[ret]) < len(c.keyNames) && c.keyNames[c.arena.dataA[ret]] == "this") {
+					params := make([]uint32, cnt)
+					copy(params, c.arena.elems[st:st+cnt])
+					oldFl := c.arena.flags[el]
+					el = c.addFuncType(params, c.arena.masks[el], objT, oldFl&flagRest != 0)
+					c.arena.flags[el] |= oldFl & (flagMethod | flagAnyFunc)
+				}
+			}
 			if pf&flagOptional != 0 {
 				el = c.addUnion(el, c.tUndefined)
 			}
@@ -2529,6 +2586,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				if pt, okP := c.lookupProp(objT, c.keyNames[kid]); okP {
 					return pt, true
 				}
+			}
+			// Break mutual-recursion cycles where `Alias["prop"]` indexes an actively-resolving nominal placeholder.
+			if int(objT) < len(c.arena.kinds) && c.arena.kinds[objT] == tkNominal && c.arena.dataB[objT] == invalidIRID {
+				c.cycleBreakGen++
+				return c.addRecordKeys(nil, nil, nil), true
 			}
 		}
 		irTrace(f, "KindIndexedAccessType failed: obj=%d (k=%d, base=%d bk=%d) idx=%d (k=%d)", objT, c.arena.kinds[objT], baseObj, c.arena.kinds[baseObj], idxT, c.arena.kinds[idxT])
@@ -5982,6 +6044,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
 			c.directAlias[decl] = c.guardedDepth
 		}
+		prevCycleBreak := c.cycleBreakGen
 		tid, ok := c.lowerTypeNode(declFile, decl.Type(), depth+1)
 		if hadPrevResolving {
 			c.resolving[decl] = prevResolving
@@ -6003,10 +6066,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if placeholder != c.tNever {
 			c.arena.dataB[placeholder] = tid
 		}
-		if len(typeArgs) == 0 && len(tps) == 0 {
-			c.typeCache[decl] = tid
-		} else if useGenericCache {
-			c.genericCache[gKey] = tid
+		if c.cycleBreakGen == prevCycleBreak || len(c.resolving) == 0 {
+			if len(typeArgs) == 0 && len(tps) == 0 {
+				c.typeCache[decl] = tid
+			} else if useGenericCache {
+				c.genericCache[gKey] = tid
+			}
 		}
 		return tid, true
 	case ast.KindInterfaceDeclaration:
@@ -6044,6 +6109,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
 		}
+		prevCycleBreak := c.cycleBreakGen
 		recTID, ok := c.lowerInterface(declFile, decl, depth+1)
 		if hadPrevResolving {
 			c.resolving[decl] = prevResolving
@@ -6087,7 +6153,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if !c.drainPendingConstraintSubs() {
 			return 0, false
 		}
-		if len(typeArgs) == 0 && len(tps) == 0 {
+		if c.cycleBreakGen != prevCycleBreak {
+			if len(typeArgs) == 0 && len(tps) == 0 {
+				delete(c.typeCache, decl)
+			}
+		} else if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = recTID
 		} else if useGenericCache {
 			c.genericCache[gKey] = recTID
@@ -6994,7 +7064,10 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			continue
 		}
 		if bDecl == nil {
-			bDecl = uniqueExport(bFile, bName)
+			if ed, ef := c.resolveExportDecl(bFile, bName, 0); ed != nil {
+				bDecl = ed
+				bFile = ef
+			}
 		}
 		if bDecl == nil && bFile.Locals[bName] != nil && len(bFile.Locals[bName].Declarations) > 1 {
 			for _, d := range bFile.Locals[bName].Declarations {
@@ -7043,7 +7116,11 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		}
 		var bt uint32
 		var ok bool
-		if len(bDecl.TypeParameters()) > 0 {
+		if prev, active := c.resolving[bDecl]; active {
+			bt, ok = prev, true
+		} else if len(bDecl.TypeParameters()) == 0 && c.typeCache[bDecl] != 0 {
+			bt, ok = c.typeCache[bDecl], true
+		} else if len(bDecl.TypeParameters()) > 0 {
 			bt, ok = c.lowerNamespaceMemberType(f, bFile, bDecl, nil, depth+1)
 		} else if ast.IsTypeAliasDeclaration(bDecl) {
 			bt, ok = c.lowerTypeNode(bFile, bDecl.Type(), depth+1)
