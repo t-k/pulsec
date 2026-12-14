@@ -876,7 +876,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 		if !ok {
 			return false, false
 		}
-		if et == f.c.tNever {
+		if et == f.c.tNever && ast.IsCallExpression(ast.SkipParentheses(s.Expression())) {
 			f.prog.emit(opExit, 0, 0, 0)
 			return true, true
 		}
@@ -2885,6 +2885,23 @@ func (f *irFuncCtx) narrowLiteralNeq(ident, lit *ast.Node) {
 		litTID = f.c.addBoolLiteral(true)
 	case ast.KindFalseKeyword:
 		litTID = f.c.addBoolLiteral(false)
+	case ast.KindIdentifier:
+		nm := lit.Text()
+		if v := f.vars[nm]; v != nil && !v.mutable {
+			if v.flowTID == f.c.tSymbol || (int(v.flowTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.flowTID] == tkLiteral) {
+				litTID = v.flowTID
+			} else {
+				return
+			}
+		} else if mt, okM := f.c.moduleVals[nm]; okM && !f.c.moduleMutable[nm] {
+			if mt == f.c.tSymbol || (int(mt) < len(f.c.arena.kinds) && f.c.arena.kinds[mt] == tkLiteral) {
+				litTID = mt
+			} else {
+				return
+			}
+		} else {
+			return
+		}
 	default:
 		return
 	}
