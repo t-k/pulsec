@@ -282,25 +282,57 @@ func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast
 
 // モジュール間で数値配列と空にしたテーブルを再利用する。ASTへの参照は残さない。
 type irScratch struct {
-	arena   typeArena
-	generic map[genericCacheKey]uint32
-	params  map[uint32][]uint32
-	origins map[uint32]irMethodOrigin
+	arena       typeArena
+	generic     map[genericCacheKey]uint32
+	params      map[uint32][]uint32
+	origins     map[uint32]irMethodOrigin
+	keys        map[string]uint32
+	keyNames    map[uint32]string
+	nominals    map[string]uint32
+	litStr      map[uint32]uint32
+	litNum      map[uint32]uint32
+	tpCache     map[tpCacheKey]uint32
+	union2      map[uint64]uint32
+	union3      map[[3]uint32]uint32
+	inter2      map[uint64]uint32
+	typeCache   map[*ast.Node]uint32
+	exportDecl  map[exportDeclKey]exportDeclVal
+	valCache    map[*ast.Node]uint32
+	classDef    map[*ast.Node]uint32
 }
 
 var arenaPool sync.Pool
 
 func (c *irModuleChecker) releaseArena() {
 	a := &c.arena
-	if cap(a.kinds) > 262144 || cap(a.propKeys) > 262144 || cap(a.elems) > 262144 {
+	if cap(a.kinds) > 1<<20 || cap(a.propKeys) > 1<<20 || cap(a.elems) > 1<<20 {
 		return
 	}
 	b := &irScratch{}
-	if len(c.genericCache) <= 16384 && len(c.fnTypeParams) <= 16384 && len(c.methodOrigin) <= 16384 {
+	if len(c.genericCache) <= 32768 && len(c.fnTypeParams) <= 32768 && len(c.methodOrigin) <= 32768 {
 		clear(c.genericCache)
 		clear(c.fnTypeParams)
 		clear(c.methodOrigin)
 		b.generic, b.params, b.origins = c.genericCache, c.fnTypeParams, c.methodOrigin
+	}
+	if len(c.keys) <= 16384 && len(c.typeCache) <= 32768 && len(c.union2Cache) <= 32768 {
+		clear(c.keys)
+		clear(c.keyNames)
+		clear(c.nominals)
+		clear(c.litStrCache)
+		clear(c.litNumCache)
+		clear(c.tpCache)
+		clear(c.union2Cache)
+		clear(c.union3Cache)
+		clear(c.inter2Cache)
+		clear(c.typeCache)
+		clear(c.exportDeclCache)
+		clear(c.valCache)
+		clear(c.classDefaultCache)
+		b.keys, b.keyNames, b.nominals = c.keys, c.keyNames, c.nominals
+		b.litStr, b.litNum, b.tpCache = c.litStrCache, c.litNumCache, c.tpCache
+		b.union2, b.union3, b.inter2 = c.union2Cache, c.union3Cache, c.inter2Cache
+		b.typeCache, b.exportDecl, b.valCache, b.classDef = c.typeCache, c.exportDeclCache, c.valCache, c.classDefaultCache
 	}
 	b.arena = typeArena{
 		kinds: a.kinds[:0], flags: a.flags[:0], masks: a.masks[:0],
@@ -318,28 +350,16 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		augmented:            augmented,
 		globals:              names.globals,
 		names:                names,
-		keys:                 map[string]uint32{},
-		keyNames:             map[uint32]string{},
-		nominals:             map[string]uint32{},
-		litStrCache:          map[uint32]uint32{},
-		litNumCache:          map[uint32]uint32{},
-		tpCache:              map[tpCacheKey]uint32{},
-		union2Cache:          map[uint64]uint32{},
-		union3Cache:          map[[3]uint32]uint32{},
-		inter2Cache:          map[uint64]uint32{},
-		typeCache:            map[*ast.Node]uint32{},
 		predTargets:          map[uint32]uint32{},
 		keyofCache:           map[uint32]uint32{},
 		mappedKeyOf:          map[uint32]uint32{},
 		resolving:            map[*ast.Node]uint32{},
-		exportDeclCache:      map[exportDeclKey]exportDeclVal{},
 		exportStarTargets:    map[*ast.SourceFile][]*ast.SourceFile{},
 		resolvingGeneric:     map[genericCacheKey]uint32{},
 		resolvingDeclCnt:     map[*ast.Node]int{},
 		resolvingOuterIsTP:   map[*ast.Node]bool{},
 		interfaceBases:       map[uint32][]uint32{},
 		directAlias:          map[*ast.Node]int{},
-		valCache:             map[*ast.Node]uint32{},
 		fnSymCache:           map[string]uint32{},
 		fnValResolving:       map[string]uint32{},
 		typeParamEnv:         map[string]uint32{},
@@ -353,7 +373,6 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		moduleMutable:        map[string]bool{},
 		builtins:             map[string]uint32{},
 		builtinTypeCache:     map[string]uint32{},
-		classDefaultCache:    map[*ast.Node]uint32{},
 		classInfos:           map[string]*irClassInfo{},
 		starExports:          map[string]*ast.SourceFile{},
 		ignoredLines:         map[int]bool{},
@@ -363,9 +382,28 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 	if b, ok := arenaPool.Get().(*irScratch); ok {
 		c.arena.typeArena = b.arena
 		c.genericCache, c.fnTypeParams, c.methodOrigin = b.generic, b.params, b.origins
+		c.keys, c.keyNames, c.nominals = b.keys, b.keyNames, b.nominals
+		c.litStrCache, c.litNumCache, c.tpCache = b.litStr, b.litNum, b.tpCache
+		c.union2Cache, c.union3Cache, c.inter2Cache = b.union2, b.union3, b.inter2
+		c.typeCache, c.exportDeclCache, c.valCache, c.classDefaultCache = b.typeCache, b.exportDecl, b.valCache, b.classDef
 	}
 	if c.genericCache == nil {
 		c.genericCache = map[genericCacheKey]uint32{}
+	}
+	if c.keys == nil {
+		c.keys = map[string]uint32{}
+		c.keyNames = map[uint32]string{}
+		c.nominals = map[string]uint32{}
+		c.litStrCache = map[uint32]uint32{}
+		c.litNumCache = map[uint32]uint32{}
+		c.tpCache = map[tpCacheKey]uint32{}
+		c.union2Cache = map[uint64]uint32{}
+		c.union3Cache = map[[3]uint32]uint32{}
+		c.inter2Cache = map[uint64]uint32{}
+		c.typeCache = map[*ast.Node]uint32{}
+		c.exportDeclCache = map[exportDeclKey]exportDeclVal{}
+		c.valCache = map[*ast.Node]uint32{}
+		c.classDefaultCache = map[*ast.Node]uint32{}
 	}
 
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
