@@ -294,6 +294,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	}
 	// Track class methods that have explicit overload signatures so the implementation signature isn't merged over them.
 	methodHasOverload := map[uint32]bool{}
+	var selfMethods map[uint32]*ast.Node
 	for _, m := range cls.Members() {
 		if m.Kind == ast.KindMethodDeclaration && !hasModifier(m, ast.KindStaticKeyword) && m.Body() == nil && m.Name() != nil {
 			if kid, okK := c.memberKeyID(c.file, m.Name()); okK {
@@ -493,8 +494,15 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					}
 				}
 			}
+			returnsSelf := c.arena.kinds[ft] == tkFunction && c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == nomTID
+			if !isPriv && returnsSelf && retNode != nil && retNode.Kind == ast.KindTypeReference {
+				if selfMethods == nil {
+					selfMethods = make(map[uint32]*ast.Node)
+				}
+				selfMethods[ft] = m
+			}
 			if baseMT, overrides := baseMembers[kid]; overrides {
-				if c.arena.kinds[ft] == tkFunction && c.arena.elems[c.arena.dataA[ft]+c.arena.dataB[ft]] == nomTID {
+				if returnsSelf {
 					selfOverrides = append(selfOverrides, [2]uint32{ft, baseMT})
 				} else if !c.arena.isSubtype(ft, baseMT, 32) {
 					return false
@@ -600,12 +608,16 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			} else {
 				return false
 			}
+			private := ga.Name().Kind == ast.KindPrivateIdentifier
 			kid, okK := c.memberKeyID(c.file, ga.Name())
+			if private {
+				kid, okK = c.internKey(ga.Name().Text()), true
+			}
 			if !okK {
 				return false
 			}
 			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, pt, flagReadonly, false)
-			if !hasModifier(m, ast.KindPrivateKeyword) {
+			if !private && !hasModifier(m, ast.KindPrivateKeyword) {
 				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, pt, flagReadonly, false)
 			}
 		case ast.KindSetAccessor:
@@ -613,14 +625,18 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 			if sa.Name() == nil {
 				return false
 			}
+			private := sa.Name().Kind == ast.KindPrivateIdentifier
 			kid, okK := c.memberKeyID(c.file, sa.Name())
+			if private {
+				kid, okK = c.internKey(sa.Name().Text()), true
+			}
 			if !okK {
 				return false
 			}
 			if idx, exists := privSeen[kid]; exists {
 				privFlags[idx] &^= flagReadonly
 			}
-			if idx, exists := pubSeen[kid]; exists {
+			if idx, exists := pubSeen[kid]; exists && !private {
 				pubFlags[idx] &^= flagReadonly
 			}
 		case ast.KindConstructor:
@@ -720,6 +736,10 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		prevConstraint := c.arena.dataB[classThis]
 		c.arena.patchDataB(classThis, c.internNominal(nameNode.Text(), ifaceTID, invalidIRID))
 		okImpl := c.arena.isSubtype(instRec, ifaceTID, 32)
+		if !okImpl && c.arena.kinds[ifaceTID] == tkRecord {
+			proof := classMethodProof{irModuleChecker: c, self: nomTID, methods: selfMethods, active: make(map[uint32]bool)}
+			okImpl = proof.checkClassMethods(ifaceTID)
+		}
 		c.arena.patchDataB(classThis, prevConstraint)
 		if !okImpl {
 			if irTraceEnabled && int(ifaceTID) < len(c.arena.kinds) && c.arena.kinds[ifaceTID] == tkRecord {
@@ -1190,4 +1210,244 @@ func thisAssignment(st *ast.Node) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// 再帰展開で戻り値の型引数が仮ノードに集約された場合は、宣言元の環境で再評価する。
+func (c *irModuleChecker) classMethodTarget(iface, key, fn uint32) (uint32, bool) {
+	a := &c.arena
+	inst := c.interfaceInstanceAt(iface)
+	if inst.decl == nil || len(inst.args) != len(inst.decl.TypeParameters()) || a.kinds[fn] != tkFunction || a.flags[fn]&flagMethod == 0 {
+		return 0, false
+	}
+	ret := a.elems[a.dataA[fn]+a.dataB[fn]]
+	if a.kinds[ret] != tkNominal || a.dataB[ret] != iface || c.interfaceInstanceAt(ret).decl != inst.decl {
+		return 0, false
+	}
+	var method *ast.Node
+	for _, m := range inst.decl.Members() {
+		if m.Kind == ast.KindMethodSignature && ast.IsIdentifier(m.Name()) && m.Name().Text() == c.keyNames[key] {
+			if method != nil {
+				return 0, false
+			}
+			method = m
+		}
+	}
+	if method == nil || method.Type() == nil || method.Type().Kind != ast.KindTypeReference {
+		return 0, false
+	}
+	prev, prevThis, prevPH := c.typeParamEnv, c.currentThisTID, c.currentThisPH
+	defer func() { c.typeParamEnv, c.currentThisTID, c.currentThisPH = prev, prevThis, prevPH }()
+	c.typeParamEnv = make(map[string]uint32, len(inst.args))
+	for i, tp := range inst.decl.TypeParameters() {
+		c.typeParamEnv[tp.Name().Text()] = inst.args[i]
+	}
+	c.currentThisTID, c.currentThisPH = ret, ret
+	fresh, ok := c.lowerSignatureType(ast.GetSourceFileOfNode(method), method, method.Type(), 0)
+	if !ok || a.kinds[fresh] != tkFunction {
+		return 0, false
+	}
+	result := a.elems[a.dataA[fresh]+a.dataB[fresh]]
+	return fresh, c.interfaceInstanceAt(result).decl == inst.decl
+}
+
+// 比較中の組は常に同じクラスの公開レコードと具体化済みのインターフェース。
+type classMethodProof struct {
+	*irModuleChecker
+	self    uint32
+	methods map[uint32]*ast.Node
+	active  map[uint32]bool
+}
+
+func (c *classMethodProof) checkClassMethods(dst uint32) bool {
+	active := c.active
+	src := c.arena.dataB[c.self]
+	// 引数の照合を終えた自己戻り値からだけ再入する。別の具体化は別の型IDとして全メンバーを検査する。
+	if active[dst] {
+		return true
+	}
+	if len(active) >= 12 || c.interfaceInstanceAt(dst).decl == nil {
+		return false
+	}
+	active[dst] = true
+	defer delete(active, dst)
+	a := &c.arena
+	start, n := a.dataA[dst], a.dataB[dst]
+	var types []uint32
+	for i := uint32(0); i < n; i++ {
+		key, target := a.propKeys[start+i], a.propTypes[start+i]
+		actual, _, ok := a.lookupProp(src, key, 32)
+		if !ok || a.isSubtype(actual, target, 32) {
+			continue
+		}
+		fresh, ok := c.classMethodTarget(dst, key, target)
+		if !ok || !a.isSubtype(actual, fresh, 32) {
+			if !c.classOverloads(actual, target, 0) {
+				return false
+			}
+			// ここまでで証明したメソッドだけを置換し、必須性などレコード全体の条件も再検査する。
+			fresh = actual
+		}
+		if types == nil {
+			types = append([]uint32(nil), a.propTypes[start:start+n]...)
+		}
+		types[i] = fresh
+	}
+	return types != nil && a.isSubtype(src, c.addRecordKeys(a.propKeys[start:start+n], types, a.propFlags[start:start+n]), 32)
+}
+
+// 要求側の各シグネチャについて、実装側に適合する候補が少なくとも1つ必要。
+func (c *classMethodProof) classOverloads(src, dst uint32, depth int) bool {
+	a := &c.arena
+	if depth > 24 {
+		return false
+	}
+	if a.kinds[dst] == tkIntersection {
+		x, n := a.dataA[dst], a.dataB[dst]
+		for _, t := range a.elems[x : x+n] {
+			if !c.classOverloads(src, t, depth+1) {
+				return false
+			}
+		}
+		return n > 0
+	}
+	if a.kinds[src] == tkIntersection {
+		x, n := a.dataA[src], a.dataB[src]
+		for _, t := range a.elems[x : x+n] {
+			if c.classOverloads(t, dst, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	if a.kinds[src] != tkFunction || a.kinds[dst] != tkFunction || a.flags[src]&flagMethod == 0 || a.flags[dst]&flagMethod == 0 {
+		return false
+	}
+	if a.isSubtype(src, dst, 32) {
+		return true
+	}
+	x, n := a.dataA[src], a.dataB[src]
+	y, m := a.dataA[dst], a.dataB[dst]
+	method := c.methods[src]
+	st, dt := c.fnTypeParams[src], c.fnTypeParams[dst]
+	if len(st) > 0 {
+		subst := map[uint32]uint32{}
+		for i, t := range st {
+			var arg uint32
+			if len(dt) == len(st) {
+				arg = dt[i]
+			} else {
+				for j := uint32(0); j < n && j < m; j++ {
+					from, to := a.elems[x+j], a.elems[y+j]
+					if a.kinds[from] == tkArray && a.kinds[to] == tkArray {
+						from, to = a.dataA[from], a.dataA[to]
+					}
+					if from == t {
+						arg = to
+						break
+					}
+				}
+				if arg == 0 {
+					return false
+				}
+			}
+			subst[t] = arg
+		}
+		for _, t := range st {
+			if con := a.dataB[t]; con != invalidIRID && !a.isSubtype(subst[t], c.substType(con, subst, 0), 32) {
+				return false
+			}
+		}
+		src = c.substType(src, subst, 0)
+		if a.isSubtype(src, dst, 32) {
+			return true
+		}
+		x, n = a.dataA[src], a.dataB[src]
+	}
+	if method == nil || a.elems[x+n] != c.self {
+		return false
+	}
+	want := a.elems[y+m]
+	if a.kinds[want] == tkNominal && a.flags[want]&flagAlias != 0 {
+		want = a.dataB[want]
+	}
+	if int(want) >= len(a.kinds) || a.kinds[want] != tkRecord {
+		return false
+	}
+	sig := c.addFuncType(a.elems[x:x+n], a.masks[src], a.elems[y+m], a.flags[src]&flagRest != 0)
+	a.addFlags(sig, flagMethod)
+	if !a.isSubtype(sig, dst, 32) {
+		return false
+	}
+	return c.stableSelfMethods(method, want) && c.checkClassMethods(want)
+}
+
+// 自クラスの再帰参照は型引数を共有する。戻り値で変化する型引数に照合対象のメンバーが依存する場合は、この仮ノードを再利用できない。
+func (c *classMethodProof) stableSelfMethods(method *ast.Node, want uint32) bool {
+	tps, args := method.Parent.TypeParameters(), method.Type().TypeArguments()
+	if len(tps) != len(args) {
+		return false
+	}
+	changed := map[uint32]bool{}
+	for i, tp := range tps {
+		name := tp.Name().Text()
+		if args[i].Kind == ast.KindTypeReference && ast.IsIdentifier(args[i].AsTypeReferenceNode().TypeName) && args[i].AsTypeReferenceNode().TypeName.Text() == name && len(args[i].TypeArguments()) == 0 {
+			for _, own := range method.TypeParameters() {
+				if own.Name().Text() == name {
+					return false
+				}
+			}
+			continue
+		}
+		id, ok := c.typeParamEnv[name]
+		if !ok {
+			return false
+		}
+		changed[id] = true
+	}
+	if len(changed) == 0 {
+		return true
+	}
+	a := &c.arena
+	x, n := a.dataA[want], a.dataB[want]
+	var pending []uint32
+	for _, k := range a.propKeys[x : x+n] {
+		t, _, ok := a.lookupProp(a.dataB[c.self], k, 32)
+		if !ok {
+			return false
+		}
+		pending = append(pending, t)
+	}
+	seen := map[uint32]bool{c.self: true, invalidIRID: true}
+	for len(pending) > 0 {
+		t := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[t] {
+			continue
+		}
+		if changed[t] || int(t) >= len(a.kinds) {
+			return false
+		}
+		seen[t] = true
+		start, count := a.dataA[t], a.dataB[t]
+		switch a.kinds[t] {
+		case tkTypeParam:
+			pending = append(pending, count)
+		case tkNominal:
+			pending = append(pending, uint32(a.masks[t]), count)
+		case tkArray:
+			pending = append(pending, start)
+		case tkRecord:
+			pending = append(pending, a.propTypes[start:start+count]...)
+		case tkFunction:
+			pending = append(pending, c.fnTypeParams[t]...)
+			pending = append(pending, a.elems[start+count])
+			fallthrough
+		case tkUnion, tkIntersection, tkTuple:
+			pending = append(pending, a.elems[start:start+count]...)
+		case tkAny, tkUnknown, tkNever, tkPrim, tkLiteral:
+		default:
+			return false
+		}
+	}
+	return true
 }
