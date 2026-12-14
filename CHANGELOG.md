@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- **Initial public release of `@pulsec/check@0.1.0` and `@pulsec/lint@0.1.0`**:
+  - `@pulsec/check`: Project-level TypeScript diagnostics (`pulsec-check` CLI and programmatic API) with shared project snapshots, persistent disk caching, and an optional Go/CGO native runner (`pulsec-native`) built on `typescript-go` with an F\*/Pulse/C11-with-PAL verified type-checker core (`PulsecTypeSets`, `PulsecTypeFlow`, `PulsecTypeIR`, `PulsecTypeOps`, `PulsecStmtCheck`).
+  - `@pulsec/lint`: Type-aware TypeScript linter (`pulsec-lint`, `pulsec-lsp`, ESLint adapter, and programmatic API) with built-in `no-debugger` and `no-floating-promises` rules, custom rule visitors and pattern matching, and shared type-checking via `@pulsec/check`.
+- **Real-world zero-fallback type checking across 12 TypeScript projects**: Achieved `Shared: 0, FullFallback: 0` and 100% byte-for-byte diagnostic parity against `tsgo` across `ts-pattern`, `jose`, `hono`, `es-toolkit`, `valibot`, `zod`, `neverthrow`, `preact` (`.tsx`), `kysely`, `immer`, `trpc` (`@trpc/server`), and `radashi`, beating `tsgo` across all 24 `check` and `lint` cells (`1.02x–3.79x` on `check`, `1.22x–3.38x` on `lint`) and beating `Biome 2.6.11` (`1.51x–11.84x`), `oxlint 1.98.0 --type-aware` (`1.62x–17.87x`), and `ESLint v10 + typescript-eslint` (`30.5x–128.9x`) on identical type-aware rules.
+- **Automated check & type-aware lint CI benchmarks (`packages/check/bench/bench-ci.mjs`, `.github/workflows/bench.yml`)**: Runs reproducible interleaved benchmarks on Ubuntu and macOS comparing `pulsec-native` against `tsgo`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` on pinned real-world TypeScript repositories with automatic diagnostic parity assertions.
+
+### Changed
+
+- Upgrade the companion packages together with `pulsec` 0.6.0. This release publishes `@pulsec/check` 0.1.0 and `@pulsec/lint` 0.1.0 alongside `@pulsec/analyzer` 0.3.1, `@pulsec/bundler` 0.2.1, `@pulsec/dts` 0.2.1, `@pulsec/minifier` 0.1.5, `@pulsec/node` 0.1.4, `@pulsec/vite` 0.3.1, and `@pulsec/vitest` 0.3.1.
+- Updated `.github/workflows/release.yml`, `scripts/publish-packages.mjs`, and `scripts/smoke-packages.mjs` to test, typecheck, tarball-smoke-test, and publish `@pulsec/check` and `@pulsec/lint`.
+
+### Fixed
+
+- Resolved 21 soundness and boundary-panic findings in `@pulsec/check/native` identified by cross-model (`codex`) and clean-context correctness reviews, including constructor-to-instance return handling, optional/index signature narrowing, recursive type expansion guards, and conditional array export inference.
+
 ## [0.5.1] - 2026-12-12
 
 ### Fixed

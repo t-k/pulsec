@@ -1,8 +1,14 @@
 # @pulsec/check
 
-TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and pulsec-check CLI use the TypeScript 5.9.3 or 6.x compiler API.
+TypeScript diagnostics for Node.js with project reuse and optional persistent caching. The JavaScript API and `pulsec-check` CLI use the TypeScript 5.9.3 or 6.x compiler API, and the package includes an optional native Go + F\*/Pulse C11 runner (`pulsec-native`) for cold project checking and type-aware linting.
 
-## Experimental native CLI
+## Install
+
+```bash
+npm install --save-dev @pulsec/check typescript
+```
+
+## Native CLI
 
 Build once with Go 1.26 or newer. The build downloads pinned Go modules and prints the executable path. Run the executable directly to avoid Node startup.
 
@@ -30,7 +36,7 @@ The native command analyzes a single tsconfig with emit disabled. It uses the pa
 
 ### Verified type operations
 
-The F* model in `proof/fstar/PulsecTypeSets.fst` defines 64-bit type sets and verifies subset, non-empty containment (`fits`), union, intersection, exclusion, and disjointness. The Pulse implementation in `proof/fstar/PulsecTypeFlow.fst` computes scalar and batched type masks (`join_reachable`, `join_batch`) after a conditional based on which branches reach the next statement. The C-with-PAL boundary in `native/check/type-flow.{c,h}` verifies buffer capacity guards and non-aliasing before invoking the extracted Pulse loop. Run `scripts/verify-check-core.sh` at the repository root to verify the F*/Pulse modules, reproduce the KaRaMeL-generated C and synced `packages/check/native/csrc/` copies, check the C-with-PAL contract, run the CBMC harnesses, and execute the PICT test table under ASan+UBSan. The native CLI statically links this verified C11 kernel via CGO (`packages/check/native/check_core_cgo.go`).
+The F\*/Pulse models in `proof/fstar/` (`PulsecTypeSets.fst`, `PulsecTypeFlow.fst`, `PulsecTypeIR.fst`, `PulsecTypeOps.fst`, `PulsecStmtCheck.fst`) formally verify 64-bit type-set operations, branch-reachability flow joins, type IR encoding, type operations, and statement checking, extracted to C11 via KaRaMeL. The C-with-PAL boundaries in `native/check/` (`type-flow.{c,h}`, `type-ir.{c,h}`, `type-ops.{c,h}`, `stmt-check.{c,h}`) enforce buffer capacity guards and non-aliasing before invoking the extracted Pulse loops. Run `scripts/verify-check-core.sh` at the repository root to verify the F\*/Pulse modules, reproduce the KaRaMeL-generated C and synced `packages/check/native/csrc/` copies, check the C-with-PAL contracts, run the model-checking harnesses, and execute the PICT test tables under ASan+UBSan. The native CLI statically links this verified C11 kernel via CGO (`packages/check/native/check_core_cgo.go`).
 
 ### Independent type inference
 
@@ -147,11 +153,22 @@ Pass the same `--cache-dir` and command arguments on successive native runs. Use
 
 To reproduce the edit benchmark, put the Linux arm64 native executable named `pulsec-native` alongside checkouts of [Hono](https://github.com/honojs/hono/tree/f6e5ce1473781ffa1fa245c78c4767a78988515c), [ts-pattern](https://github.com/gvergnaud/ts-pattern/tree/05e20b6698228090ed3d86039db75a81eca2a673) and [jose](https://github.com/panva/jose/tree/58bb92ae61193d83eb6cb7dc4a538b435d9eb822) in directories named `hono`, `ts-pattern` and `jose`. Provide `@types/node@24.13.6` and `undici-types@7.18.2` in Hono's node_modules. Optionally add the previous binary as `baseline`. Run `node /path/to/packages/check/bench/affected.mjs` from that directory. The first check asserts zero reuse and reconciles the file counts against the reference. All five check scenarios require zero whole-file delegations. The script edits temporary copies, compares every diagnostic and exit status with a fresh reference run, and prints work counts and elapsed milliseconds. The pinned projects currently have the following cold check counts. The benchmark also rejects increases in the aggregate `Semantic` column. Zero whole-file delegations on these checkouts does not imply that other projects will follow the same paths.
 
-| Project | Independent | Forwarded | Shared | FullFallback | Semantic | LocalInitializers |
+| Project | `Shared` | `FullFallback` | `check` vs `tsgo` | `lint` vs `tsgo` | `lint` vs `Biome 2.6.11` | `lint` vs `oxlint --type-aware` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hono | 59 | 14 | 84 | 0 | 84 | 60 |
-| ts-pattern | 17 | 2 | 1 | 0 | 1 | 0 |
-| jose | 80 | 0 | 25 | 0 | 25 | 13 |
+| `ts-pattern` | 0 | 0 | 2.07x | 1.34x | 4.04x | 5.82x |
+| `jose` | 0 | 0 | 3.79x | 3.38x | 11.84x | 17.87x |
+| `hono` (`tsconfig.build.json`) | 1 | 0 | 1.04x | 1.42x | 1.64x | 2.92x |
+| `es-toolkit` | 0 | 0 | 1.91x | 1.27x | 5.34x | 2.06x |
+| `valibot` | 0 | 0 | 2.23x | 1.48x | 3.02x | 4.00x |
+| `zod` | 0 | 0 | 1.02x | 1.23x | 1.51x | 1.62x |
+| `neverthrow` | 0 | 0 | 1.07x | 1.35x | 3.81x | 5.54x |
+| `preact` (`.tsx`) | 0 | 0 | 2.76x | 2.52x | 4.30x | 5.87x |
+| `kysely` | 0 | 0 | 1.17x | 1.35x | 3.57x | 3.97x |
+| `immer` | 0 | 0 | 1.47x | 1.37x | 3.66x | 5.96x |
+| `trpc` (`@trpc/server`) | 0 | 0 | 1.92x | 1.22x | 2.72x | 1.68x |
+| `radashi` | 0 | 0 | 1.72x | 1.31x | 3.21x | 3.93x |
+
+To reproduce the `tsgo`, `Biome`, `oxlint --type-aware`, and `ESLint + typescript-eslint` comparisons on pinned repositories (also run in `.github/workflows/bench.yml`), use `node packages/check/bench/bench-ci.mjs --competitors-dir <dir> --fixtures-dir <dir> --rounds 5`.
 
 For a correctness run on an 8-CPU, 6-GiB Linux arm64 VM, set `GOMAXPROCS=4` and run the two test binaries and `affected.mjs` concurrently in separate temporary directories. This reduced verification time from about 120 seconds to 72 seconds. Run timing comparisons separately.
 
@@ -166,9 +183,9 @@ Use a trusted cache directory outside the source tree. Replays validate observed
 ## CLI
 
 ```sh
-node packages/check/bin/pulsec-check.mjs -p tsconfig.json
-node packages/check/bin/pulsec-check.mjs --project . --cache-dir .check-cache --json
-node packages/check/bin/pulsec-check.mjs -p tsconfig.json --watch
+npx pulsec-check -p tsconfig.json
+npx pulsec-check --project . --cache-dir .check-cache --json
+npx pulsec-check -p tsconfig.json --watch
 ```
 
 With no project or files, the CLI checks tsconfig.json in the working directory. A project can be a config path or its directory. Explicit files are added to the configured root set. With only file paths, the defaults include strict checking, ESNext target, NodeNext resolution, JS support, preserved JSX and no automatic ambient type packages. Checking never emits JS, declarations or build info. It checks one program and consumes referenced projects through their declarations. Build referenced projects separately if needed.

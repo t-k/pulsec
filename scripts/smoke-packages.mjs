@@ -35,7 +35,7 @@ fs.mkdirSync(packDir, { recursive: true });
 fs.mkdirSync(appDir, { recursive: true });
 
 try {
-  // 1. Pack root `pulsec` and all 7 `@pulsec/*` packages.
+  // 1. Pack root `pulsec` and all 9 `@pulsec/*` packages.
   const pkgDirs = [
     rootDir,
     path.join(rootDir, 'packages/vite'),
@@ -45,6 +45,8 @@ try {
     path.join(rootDir, 'packages/analyzer'),
     path.join(rootDir, 'packages/minifier'),
     path.join(rootDir, 'packages/bundler'),
+    path.join(rootDir, 'packages/check'),
+    path.join(rootDir, 'packages/lint'),
   ];
   const tarballs = [];
   for (const dir of pkgDirs) {
@@ -63,12 +65,12 @@ try {
   run(npmBin, ['install', '--no-audit', '--no-fund', ...tarballs], appDir);
 
   // Verify LICENSE is packaged in every @pulsec/* package.
-  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler']) {
+  for (const pkg of ['@pulsec/node', '@pulsec/vite', '@pulsec/vitest', '@pulsec/dts', '@pulsec/analyzer', '@pulsec/minifier', '@pulsec/bundler', '@pulsec/check', '@pulsec/lint']) {
     const lic = path.join(appDir, 'node_modules', pkg, 'LICENSE');
     assert.ok(fs.existsSync(lic), `Missing LICENSE in installed ${pkg}`);
   }
 
-  // 3. Smoke-test ESM & CJS entrypoints for all 7 packages.
+  // 3. Smoke-test ESM & CJS entrypoints for all workspace packages.
   run(process.execPath, [
     '--input-type=module',
     '-e',
@@ -82,6 +84,8 @@ try {
       import { analyzeModule, buildDependencyGraph } from '@pulsec/analyzer';
       import { minify } from '@pulsec/minifier';
       import { bundle, createBundler } from '@pulsec/bundler';
+      import { createProject as createCheckProject, checkFiles, checkText } from '@pulsec/check';
+      import { createProject as createLintProject, lintText, defineRule, noDebugger, recommended } from '@pulsec/lint';
 
       const vp = pulsecVite({ sourceMap: true });
       const vr = vp.transform('export enum E { A = 1 } export class C { constructor(public x: E = E.A) {} }\\n', '/app/src/a.ts');
@@ -126,6 +130,14 @@ try {
       assert.equal(bndRes.chunks.length, 1);
       assert.ok(bndRes.chunks[0].code.includes('42') && !bndRes.chunks[0].code.includes('999'));
       assert.equal(typeof createBundler, 'function');
+
+      assert.equal(typeof createCheckProject, 'function');
+      assert.equal(typeof checkFiles, 'function');
+      assert.equal(typeof checkText, 'function');
+      assert.equal(typeof createLintProject, 'function');
+      assert.equal(typeof lintText, 'function');
+      assert.equal(typeof defineRule, 'function');
+      assert.ok(noDebugger && Array.isArray(recommended) && recommended.length >= 2);
     `,
   ], appDir);
 

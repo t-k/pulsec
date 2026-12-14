@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Idempotently publishes the 7 `@pulsec/*` workspace packages to npm in dependency order:
+ * Idempotently publishes the 9 `@pulsec/*` workspace packages to npm in dependency order:
  *   1. @pulsec/vite
  *   2. @pulsec/vitest (depends on @pulsec/vite)
  *   3. @pulsec/node
@@ -8,6 +8,8 @@
  *   5. @pulsec/analyzer
  *   6. @pulsec/minifier
  *   7. @pulsec/bundler (depends on @pulsec/analyzer and @pulsec/minifier)
+ *   8. @pulsec/check
+ *   9. @pulsec/lint (depends on @pulsec/check)
  *
  * Skips any package whose exact `<name>@<version>` is already present on the npm registry
  * with matching `dist.integrity` (failing if the published tarball differs),
@@ -28,7 +30,7 @@ const useProvenance = process.argv.includes('--provenance');
 const dryRun = process.argv.includes('--dry-run');
 const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
-// Order matters: @pulsec/vitest depends on @pulsec/vite; @pulsec/bundler depends on @pulsec/analyzer and @pulsec/minifier.
+// Order matters: @pulsec/vitest depends on @pulsec/vite; @pulsec/bundler depends on @pulsec/analyzer and @pulsec/minifier; @pulsec/lint depends on @pulsec/check.
 const PACKAGES = [
   'packages/vite',
   'packages/vitest',
@@ -37,6 +39,8 @@ const PACKAGES = [
   'packages/analyzer',
   'packages/minifier',
   'packages/bundler',
+  'packages/check',
+  'packages/lint',
 ];
 
 function publishedIntegrity(name, version) {

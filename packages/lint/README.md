@@ -1,11 +1,17 @@
 # @pulsec/lint
 
-Experimental ESM linter for Node.js 22.18+ or 24.11+ with TypeScript 5.9.3 or 6.x. Use the workspace checkout until the package is published.
+Type-aware TypeScript ESM linter for Node.js 22.18+ or 24.11+ with TypeScript 5.9.3 or 6.x.
+
+## Install
 
 ```sh
-node packages/lint/bin/pulsec-lint.mjs --tsconfig tsconfig.json src
-node packages/lint/bin/pulsec-lint.mjs --syntax --fix src
-node packages/lint/bin/pulsec-lint.mjs --watch --cache-dir .lint-cache src
+npm install --save-dev @pulsec/lint typescript
+```
+
+```sh
+npx pulsec-lint --tsconfig tsconfig.json src
+npx pulsec-lint --syntax --fix src
+npx pulsec-lint --watch --cache-dir .lint-cache src
 ```
 
 The default rules are `no-debugger` and `no-floating-promises`. The latter inspects expression statements, including thenables and arrays or tuples containing promises. It recognizes explicit void discards, assignments and callable rejection handlers. This rule approximates handling, and cannot establish that a rejection will ultimately be observed. Syntax errors suppress rule execution for that file. Semantic compiler errors are not reported.
