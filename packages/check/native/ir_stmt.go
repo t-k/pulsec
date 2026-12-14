@@ -1950,6 +1950,25 @@ func (f *irFuncCtx) applyPositiveNarrow(cond *ast.Node) {
 				}
 			}
 		}
+		if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsIdentifier(be.Left) {
+			if v := f.vars[be.Left.Text()]; v != nil {
+				savedOps := len(f.prog.opKinds)
+				rt, ok := f.lowerExprWithHint(be.Right, v.declTID, 0)
+				f.prog.opKinds = f.prog.opKinds[:savedOps]
+				f.prog.opA = f.prog.opA[:savedOps]
+				f.prog.opB = f.prog.opB[:savedOps]
+				f.prog.opC = f.prog.opC[:savedOps]
+				if ok {
+					narrowed := f.c.stripNullish(rt, irMaskNullish|irMaskVoid)
+					if narrowed != f.c.tNever {
+						v.flowTID = narrowed
+						v.uninit = false
+						f.prog.emit(opNarrow, v.slot, narrowed, 0)
+					}
+				}
+			}
+			return
+		}
 		if be.OperatorToken.Kind == ast.KindInstanceOfKeyword && ast.IsIdentifier(be.Right) {
 			if ast.IsIdentifier(be.Left) {
 				f.narrowInstanceOf(be.Left.Text(), be.Right.Text(), false)
@@ -3913,61 +3932,72 @@ func (c *irModuleChecker) omitKeysFromType(tid uint32, omit map[uint32]bool, dep
 }
 
 func (c *irModuleChecker) iterableElemType(iterT uint32, depth int) uint32 {
+	if el, ok := c.tryIterableElemType(iterT, depth); ok {
+		return el
+	}
+	return c.tUnknown
+}
+
+func (c *irModuleChecker) tryIterableElemType(iterT uint32, depth int) (uint32, bool) {
 	if depth > 6 || int(iterT) >= len(c.arena.kinds) {
-		return c.tUnknown
+		return 0, false
 	}
 	switch c.arena.kinds[iterT] {
 	case tkAny:
-		return c.tAny
+		return c.tAny, true
 	case tkTypeParam:
 		if con := c.arena.dataB[iterT]; con != invalidIRID && con != c.tUnknown {
-			return c.iterableElemType(con, depth+1)
+			return c.tryIterableElemType(con, depth+1)
 		}
-		return c.tUnknown
+		return 0, false
 	case tkArray:
-		return c.arena.dataA[iterT]
+		return c.arena.dataA[iterT], true
 	case tkTuple:
 		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
 		if cnt > 0 {
-			return c.addUnion(c.arena.elems[st : st+cnt]...)
+			return c.addUnion(c.arena.elems[st : st+cnt]...), true
 		}
-		return c.tNever
+		return c.tNever, true
 	case tkPrim:
 		if c.arena.masks[iterT] == irMaskString {
-			return c.tString
+			return c.tString, true
 		}
 	case tkNominal:
 		if c.arena.dataA[iterT] == c.nominals["Uint8Array"] {
-			return c.tNumber
+			return c.tNumber, true
 		}
 		if c.arena.dataA[iterT] == c.nominals["Headers"] || c.arena.dataA[iterT] == c.nominals["URLSearchParams"] {
 			st := uint32(len(c.arena.elems))
 			c.arena.elems = append(c.arena.elems, c.tString, c.tString)
-			return c.arena.addNode(tkTuple, 0, 0, st, 2)
+			return c.arena.addNode(tkTuple, 0, 0, st, 2), true
 		}
 		if arg := uint32(c.arena.masks[iterT]); arg != invalidIRID && int(arg) < len(c.arena.kinds) {
-			return arg
+			return arg, true
 		}
 		if base := c.arena.dataB[iterT]; base != invalidIRID && int(base) < len(c.arena.kinds) {
-			return c.iterableElemType(base, depth+1)
+			return c.tryIterableElemType(base, depth+1)
 		}
 	case tkUnion:
 		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
 		if cnt == 0 {
-			return c.tNever
+			return c.tNever, true
 		}
 		parts := make([]uint32, 0, cnt)
 		for i := uint32(0); i < cnt; i++ {
-			parts = append(parts, c.iterableElemType(c.arena.elems[st+i], depth+1))
+			el, ok := c.tryIterableElemType(c.arena.elems[st+i], depth+1)
+			if !ok {
+				return 0, false
+			}
+			parts = append(parts, el)
 		}
-		return c.addUnion(parts...)
+		return c.addUnion(parts...), true
 	case tkIntersection:
 		st, cnt := c.arena.dataA[iterT], c.arena.dataB[iterT]
 		for i := uint32(0); i < cnt; i++ {
-			if el := c.iterableElemType(c.arena.elems[st+i], depth+1); el != c.tUnknown {
-				return el
+			if el, ok := c.tryIterableElemType(c.arena.elems[st+i], depth+1); ok {
+				return el, true
 			}
 		}
 	}
-	return c.tUnknown
+	return 0, false
 }

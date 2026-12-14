@@ -379,6 +379,15 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if ce.WhenFalse.Kind == ast.KindObjectLiteralExpression && len(ce.WhenFalse.Properties()) == 0 && f.c.arena.isSubtype(ft, tt, 16) {
 			return tt, true
 		}
+		if int(tt) < len(f.c.arena.kinds) && int(ft) < len(f.c.arena.kinds) &&
+			f.c.arena.kinds[tt] == tkArray && f.c.arena.kinds[ft] == tkArray {
+			if f.c.arena.isSubtype(ft, tt, 16) {
+				return tt, true
+			}
+			if f.c.arena.isSubtype(tt, ft, 16) {
+				return ft, true
+			}
+		}
 		return f.c.addUnion(tt, ft), true
 	case ast.KindBinaryExpression:
 		return f.lowerBinaryExpr(e.AsBinaryExpression(), depth+1)
@@ -557,7 +566,7 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 				if !ok {
 					return 0, false
 				}
-				if elT := f.c.iterableElemType(st, 0); elT != f.c.tUnknown {
+				if elT, okE := f.c.tryIterableElemType(st, 0); okE {
 					memberTypes = append(memberTypes, elT)
 					continue
 				}
@@ -910,6 +919,34 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 			idx, ok2 := f.lowerExpr(ea.ArgumentExpression, depth+1)
 			if !ok1 || !ok2 {
 				return 0, false
+			}
+			if ast.IsIdentifier(ea.Expression) {
+				if v := f.vars[ea.Expression.Text()]; v != nil && v.isEvolving && f.c.arena.isSubtype(idx, f.c.tNumber, 32) {
+					rhs, okR := f.lowerExpr(be.Right, depth+1)
+					if !okR {
+						return 0, false
+					}
+					at := rhs
+					if int(at) < len(f.c.arena.kinds) && f.c.arena.kinds[at] == tkLiteral {
+						switch f.c.arena.masks[at] {
+						case irMaskString:
+							at = f.c.tString
+						case irMaskNumber:
+							at = f.c.tNumber
+						case irMaskBoolean:
+							at = f.c.tBoolean
+						}
+					}
+					if v.evolvingElem == 0 || v.evolvingElem == f.c.tNever {
+						v.evolvingElem = at
+					} else {
+						v.evolvingElem = f.c.addUnion(v.evolvingElem, at)
+					}
+					arrT := f.c.arena.addNode(tkArray, 0, 0, v.evolvingElem, 0)
+					v.flowTID = arrT
+					f.prog.emit(opNarrow, v.slot, arrT, 0)
+					return rhs, true
+				}
 			}
 			el, pf, ok := f.c.checkIndexDist(obj, idx, 0)
 		if !ok && int(idx) < len(f.c.arena.kinds) && f.c.arena.kinds[idx] == tkTypeParam {
@@ -4794,6 +4831,9 @@ fallbackCall:
 			}
 			rt, okU := f.c.arena.checkCall(m, callArgs, 32)
 			if !okU {
+				rt, okU = f.checkCallWithCalleeTypeParamsExplicit(m, callArgs, explicitTypeArgs)
+			}
+			if !okU {
 				ok = false
 				break
 			}
@@ -5188,7 +5228,14 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 			changed = true
 		}
 	}
-	if !changed && len(inferred) == 0 {
+	hasGenericCBArg := false
+	for _, at := range argTIDs {
+		if int(at) < len(f.c.arena.kinds) && f.c.arena.kinds[at] == tkFunction && len(f.c.fnTypeParams[at]) > 0 {
+			hasGenericCBArg = true
+			break
+		}
+	}
+	if !changed && len(inferred) == 0 && !hasGenericCBArg {
 		return 0, false
 	}
 	if infRet, okInf := inferred[retT]; okInf {
@@ -5197,7 +5244,70 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 		retT = nr
 	}
 	instFn := f.c.addFuncType(newParams, req, retT, hasRest)
-	return f.c.arena.checkCall(instFn, argTIDs, 32)
+	if rt, okC := f.c.arena.checkCall(instFn, argTIDs, 32); okC {
+		return rt, true
+	}
+	// If any argument is a generic function passed as a callback, instantiate it against
+	// the expected callback parameter types (verifying its own type parameter constraints).
+	instArgs := make([]uint32, len(argTIDs))
+	copy(instArgs, argTIDs)
+	anyInstCB := false
+	for i := 0; i < len(argTIDs) && i < len(newParams); i++ {
+		at := argTIDs[i]
+		pt := newParams[i]
+		if int(at) >= len(f.c.arena.kinds) || f.c.arena.kinds[at] != tkFunction || len(f.c.fnTypeParams[at]) == 0 {
+			continue
+		}
+		if int(pt) >= len(f.c.arena.kinds) || f.c.arena.kinds[pt] != tkFunction {
+			continue
+		}
+		pst, pcnt := f.c.arena.dataA[pt], f.c.arena.dataB[pt]
+		ast0, acnt := f.c.arena.dataA[at], f.c.arena.dataB[at]
+		aReq := f.c.arena.masks[at]
+		if aReq > uint64(pcnt) {
+			continue
+		}
+		callCnt := acnt
+		if callCnt > pcnt {
+			callCnt = pcnt
+		}
+		cbArgs := make([]uint32, callCnt)
+		for j := uint32(0); j < callCnt; j++ {
+			cbArgs[j] = f.c.arena.elems[pst+j]
+		}
+		cbRet, okCB := f.checkCallWithCalleeTypeParamsExplicit(at, cbArgs, nil)
+		if !okCB {
+			continue
+		}
+		instArgs[i] = f.c.addFuncType(cbArgs, aReq, cbRet, false)
+		anyInstCB = true
+		// Re-infer callee's callback return type param if it was a free type parameter.
+		origP := f.c.arena.elems[st+uint32(i)]
+		if int(origP) < len(f.c.arena.kinds) && f.c.arena.kinds[origP] == tkFunction {
+			origPRet := f.c.arena.elems[f.c.arena.dataA[origP]+f.c.arena.dataB[origP]]
+			if int(origPRet) < len(f.c.arena.kinds) && f.c.arena.kinds[origPRet] == tkTypeParam && (!outerTPs[origPRet] || calleeOwnTPs[origPRet]) {
+				inferred[origPRet] = cbRet
+			}
+		}
+		_ = ast0
+	}
+	if anyInstCB {
+		origRetT := f.c.arena.elems[st+cnt]
+		newRetT := retT
+		if infRet, okInf := inferred[origRetT]; okInf {
+			newRetT = infRet
+		} else if nr, chR := replaceCalleeTP(origRetT, invalidIRID, 0); chR {
+			newRetT = nr
+		}
+		for i := uint32(0); i < cnt; i++ {
+			if np, ch := replaceCalleeTP(f.c.arena.elems[st+i], invalidIRID, 0); ch {
+				newParams[i] = np
+			}
+		}
+		instFn2 := f.c.addFuncType(newParams, req, newRetT, hasRest)
+		return f.c.arena.checkCall(instFn2, instArgs, 32)
+	}
+	return 0, false
 }
 
 func (f *irFuncCtx) lowerFuncExpr(fn *ast.Node, depth int) (uint32, bool) {
