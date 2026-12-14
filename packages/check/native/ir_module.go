@@ -418,9 +418,12 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 		if !c.checkConstraintSubtype(ds.derived, ds.base, 64) {
 			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
 			if irTraceEnabled && c.arena.kinds[ds.derived] == tkTypeParam {
-				irTrace(c.file, "  tp constraint=%d(k=%d)", c.arena.dataB[ds.derived], c.arena.kinds[c.arena.dataB[ds.derived]])
-				if c.arena.dataB[ds.derived] != invalidIRID {
-					c.traceRecDiff(c.arena.dataB[ds.derived], ds.base, 0)
+				con := c.arena.dataB[ds.derived]
+				if con != invalidIRID && int(con) < len(c.arena.kinds) {
+					irTrace(c.file, "  tp constraint=%d(k=%d)", con, c.arena.kinds[con])
+					c.traceRecDiff(con, ds.base, 0)
+				} else {
+					irTrace(c.file, "  tp constraint=unconstrained")
 				}
 			}
 			if irTraceEnabled && c.arena.kinds[ds.derived] == tkUnion {
@@ -448,7 +451,7 @@ func (c *irModuleChecker) drainPendingFnSubs() bool {
 	c.pendingFnSubs = nil
 	for _, ds := range subs {
 		if !c.arena.isSubtype(ds.derived, ds.base, 64) {
-			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+			irTrace(c.file, "drainPendingFnSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
 			if irTraceEnabled && c.arena.kinds[ds.derived] == tkUnion {
 				ust, ucnt := c.arena.dataA[ds.derived], c.arena.dataB[ds.derived]
 				for ui := uint32(0); ui < ucnt; ui++ {
@@ -1842,6 +1845,17 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			return 0, false
 		}
 		return ft, true
+	case ast.KindImportClause:
+		ic := decl.AsImportClause()
+		if ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
+			if target := resolvedLocalTarget(c.program, f, ic.Parent.AsImportDeclaration().ModuleSpecifier, c.augmented, true); target != nil {
+				if t, ok := c.resolveExportValueType(target, "default"); ok {
+					c.valCache[decl] = t
+					return t, true
+				}
+			}
+		}
+		return 0, false
 	case ast.KindVariableDeclaration:
 		if decl.Type() != nil {
 			t, ok := c.lowerTypeNode(f, decl.Type(), 0)
@@ -1852,6 +1866,18 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 		}
 		if decl.Initializer() != nil {
 			init := decl.Initializer()
+			if ast.IsIdentifier(init) && f.Locals != nil {
+				if sym := f.Locals[init.Text()]; sym != nil {
+					for _, d := range sym.Declarations {
+						if d != decl {
+							if t, ok := c.resolveDeclValueType(f, d); ok {
+								c.valCache[decl] = t
+								return t, true
+							}
+						}
+					}
+				}
+			}
 			if ast.IsStringLiteral(init) {
 				t := c.addStringLiteral(init.Text())
 				c.valCache[decl] = t

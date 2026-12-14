@@ -233,6 +233,8 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		}
 		ctorTID = c.addFuncType(bParams, c.arena.masks[baseCtor], nomTID, c.arena.flags[baseCtor]&flagRest != 0)
 	}
+	var statKeys, statTIDs []uint32
+	var statFlags []uint8
 	for _, m := range cls.Members() {
 		if hasModifier(m, ast.KindStaticKeyword) {
 			if m.Name() != nil && ast.IsIdentifier(m.Name()) {
@@ -241,6 +243,27 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					return false
 				}
 				staticMembers[sn] = true
+				switch m.Kind {
+				case ast.KindMethodDeclaration:
+					if ft, okF := c.lowerSignatureType(c.file, m, m.Type(), 0); okF {
+						statKeys = append(statKeys, c.internKey(sn))
+						statTIDs = append(statTIDs, ft)
+						statFlags = append(statFlags, 0)
+					}
+				case ast.KindPropertyDeclaration:
+					pd := m.AsPropertyDeclaration()
+					if pd.Type != nil {
+						if pt, okP := c.lowerTypeNode(c.file, pd.Type, 0); okP {
+							fl := uint8(0)
+							if hasModifier(m, ast.KindReadonlyKeyword) {
+								fl |= flagReadonly
+							}
+							statKeys = append(statKeys, c.internKey(sn))
+							statTIDs = append(statTIDs, pt)
+							statFlags = append(statFlags, fl)
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -534,7 +557,11 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		typeParamEnv:  c.typeParamEnv,
 	}
 	if exposeModuleVal {
-		c.moduleVals[name] = ctorTID
+		if len(statKeys) > 0 {
+			c.moduleVals[name] = c.addIntersection(ctorTID, c.addRecordKeys(statKeys, statTIDs, statFlags))
+		} else {
+			c.moduleVals[name] = ctorTID
+		}
 	}
 	return true
 }

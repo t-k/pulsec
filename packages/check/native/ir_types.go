@@ -4167,6 +4167,18 @@ func (c *irModuleChecker) inferBlockReturnType(f *ast.SourceFile, sigNode *ast.N
 		}
 		e = ast.SkipParentheses(e)
 		switch e.Kind {
+		case ast.KindIdentifier:
+			if f != nil && f.Locals != nil {
+				if sym := f.Locals[e.Text()]; sym != nil {
+					for _, d := range sym.Declarations {
+						if d.Kind == ast.KindVariableDeclaration && d.Initializer() != nil {
+							if vt, ok := c.resolveDeclValueType(f, d); ok {
+								return vt, true
+							}
+						}
+					}
+				}
+			}
 		case ast.KindAsExpression:
 			return c.lowerTypeNode(f, e.AsAsExpression().Type, depth+1)
 		case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindPrefixUnaryExpression:
@@ -6784,8 +6796,38 @@ func (c *irModuleChecker) resolveNamespaceRecord(nsFile *ast.SourceFile) (uint32
 	if cached, ok := c.valCache[nsFile.AsNode()]; ok {
 		return cached, true
 	}
-	var names []string
-	for k := range nsFile.Symbol.Exports {
+	nameOrigin := map[string]*ast.SourceFile{}
+	visited := map[*ast.SourceFile]bool{}
+	var collectNames func(sf *ast.SourceFile, fromStar bool, d int)
+	collectNames = func(sf *ast.SourceFile, fromStar bool, d int) {
+		if sf == nil || d > 8 || visited[sf] {
+			return
+		}
+		visited[sf] = true
+		if sf.Symbol != nil {
+			for k := range sf.Symbol.Exports {
+				if k == "__export" || k == "export=" || (fromStar && k == "default") {
+					continue
+				}
+				if _, exists := nameOrigin[k]; !exists {
+					nameOrigin[k] = sf
+				}
+			}
+		}
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt.Kind == ast.KindExportDeclaration {
+				ed := stmt.AsExportDeclaration()
+				if ed.ExportClause == nil && ed.ModuleSpecifier != nil {
+					if target := resolvedLocalTarget(c.program, sf, ed.ModuleSpecifier, c.augmented, true); target != nil {
+						collectNames(target, true, d+1)
+					}
+				}
+			}
+		}
+	}
+	collectNames(nsFile, false, 0)
+	names := make([]string, 0, len(nameOrigin))
+	for k := range nameOrigin {
 		names = append(names, k)
 	}
 	sort.Strings(names)
@@ -6793,7 +6835,7 @@ func (c *irModuleChecker) resolveNamespaceRecord(nsFile *ast.SourceFile) (uint32
 	var tids []uint32
 	var flags []uint8
 	for _, k := range names {
-		if vt, ok := c.resolveExportValueType(nsFile, k); ok {
+		if vt, ok := c.resolveExportValueType(nameOrigin[k], k); ok {
 			keys = append(keys, c.internKey(k))
 			tids = append(tids, vt)
 			flags = append(flags, flagReadonly)

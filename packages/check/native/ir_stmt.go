@@ -1019,7 +1019,30 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 				return false, false
 			}
 		}
+		beforeBody := f.cloneFlow()
+		if fs.Condition != nil {
+			f.applyPositiveNarrow(fs.Condition)
+		}
+		afterNarrow := f.cloneFlow()
 		ok, _ := f.lowerBranchStmt(fs.Statement, depth+1)
+		for k, v := range f.vars {
+			if prev, had := beforeBody[k]; had && afterNarrow[k].flowTID != prev.flowTID && v.flowTID == afterNarrow[k].flowTID {
+				v.flowTID = prev.flowTID
+				f.prog.emit(opNarrow, v.slot, prev.flowTID, 0)
+			}
+		}
+		for k, st := range afterNarrow {
+			if len(k) > 0 && k[0] == '\x00' {
+				pk := k[1:]
+				if prev, had := beforeBody[k]; had {
+					if st.flowTID != prev.flowTID {
+						f.propNarrows[pk] = prev.flowTID
+					}
+				} else {
+					delete(f.propNarrows, pk)
+				}
+			}
+		}
 		for k := range f.vars {
 			if _, existed := saved[k]; !existed {
 				delete(f.vars, k)
@@ -1224,9 +1247,40 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 					for _, ce := range caseExprs {
 						f.narrowTypeofCmp(sw.Expression, ce, true)
 					}
-				} else if ast.IsPropertyAccessExpression(sw.Expression) {
-					for _, ce := range caseExprs {
-						f.narrowDiscriminatedProp(sw.Expression, ce, true)
+				} else if ast.IsPropertyAccessExpression(sw.Expression) || ast.IsIdentifier(sw.Expression) {
+					if ast.IsPropertyAccessExpression(sw.Expression) {
+						for _, ce := range caseExprs {
+							f.narrowDiscriminatedProp(sw.Expression, ce, true)
+						}
+					}
+					if int(discT) < len(f.c.arena.kinds) && f.c.arena.kinds[discT] == tkUnion {
+						excluded := map[uint32]bool{}
+						for _, ce := range caseExprs {
+							if ct, okC := f.lowerExpr(ce, 0); okC && int(ct) < len(f.c.arena.kinds) && f.c.arena.kinds[ct] == tkLiteral {
+								excluded[ct] = true
+							}
+						}
+						if len(excluded) > 0 {
+							ust, ucnt := f.c.arena.dataA[discT], f.c.arena.dataB[discT]
+							var kept []uint32
+							for ui := uint32(0); ui < ucnt; ui++ {
+								um := f.c.arena.elems[ust+ui]
+								if !excluded[um] {
+									kept = append(kept, um)
+								}
+							}
+							if uint32(len(kept)) < ucnt {
+								remT := f.c.addUnion(kept...)
+								if ast.IsIdentifier(sw.Expression) {
+									if v := f.vars[sw.Expression.Text()]; v != nil {
+										v.flowTID = remT
+										f.prog.emit(opNarrow, v.slot, remT, 0)
+									}
+								} else if key := propAccessKey(sw.Expression); key != "" {
+									f.setPropNarrow(key, remT)
+								}
+							}
+						}
 					}
 				}
 			} else if cl.Kind == ast.KindCaseClause {
@@ -1532,8 +1586,8 @@ func (f *irFuncCtx) lowerVarDeclList(list *ast.Node, depth int) bool {
 			}
 			if !expandoOK {
 				allowNever := uint32(0)
-				if initTID == f.c.tNever && d.Initializer() != nil &&
-					(d.Initializer().Kind == ast.KindElementAccessExpression || d.Initializer().Kind == ast.KindAsExpression) {
+				if initTID == f.c.tNever && (prev.declTID == f.c.tNever || (d.Initializer() != nil &&
+					(d.Initializer().Kind == ast.KindElementAccessExpression || d.Initializer().Kind == ast.KindAsExpression))) {
 					allowNever = 1
 				}
 				f.prog.emit(opCheckSubtype, initTID, prev.declTID, allowNever)

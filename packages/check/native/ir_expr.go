@@ -239,7 +239,11 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		if !ok {
 			return 0, false
 		}
-		f.prog.emit(opCheckSubtype, srcT, dstT, 0)
+		allowNever := uint32(0)
+		if srcT == f.c.tNever && dstT == f.c.tNever {
+			allowNever = 1
+		}
+		f.prog.emit(opCheckSubtype, srcT, dstT, allowNever)
 		return srcT, true
 	case ast.KindPrefixUnaryExpression:
 		pu := e.AsPrefixUnaryExpression()
@@ -2393,6 +2397,43 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 	rec := f.c.addRecordKeys(pKeys, pTIDs, pFlags)
 	if len(spreadTPs) > 0 {
 		return f.c.addIntersection(append(spreadTPs, rec)...), true
+	}
+	if hintTID != invalidIRID && int(hintTID) < len(f.c.arena.kinds) && f.c.arena.kinds[hintTID] == tkUnion && !f.c.arena.isSubtype(rec, hintTID, 32) {
+		discIdx := -1
+		for i, pt := range pTIDs {
+			if int(pt) < len(f.c.arena.kinds) && f.c.arena.kinds[pt] == tkUnion && f.c.arena.dataB[pt] <= 8 {
+				ust, ucnt := f.c.arena.dataA[pt], f.c.arena.dataB[pt]
+				allLit := ucnt > 0
+				for ui := uint32(0); ui < ucnt; ui++ {
+					um := f.c.arena.elems[ust+ui]
+					if int(um) >= len(f.c.arena.kinds) || f.c.arena.kinds[um] != tkLiteral {
+						allLit = false
+						break
+					}
+				}
+				if allLit {
+					if discIdx >= 0 {
+						discIdx = -2
+						break
+					}
+					discIdx = i
+				}
+			}
+		}
+		if discIdx >= 0 {
+			ust, ucnt := f.c.arena.dataA[pTIDs[discIdx]], f.c.arena.dataB[pTIDs[discIdx]]
+			branches := make([]uint32, 0, ucnt)
+			tmpTIDs := make([]uint32, len(pTIDs))
+			copy(tmpTIDs, pTIDs)
+			for ui := uint32(0); ui < ucnt; ui++ {
+				tmpTIDs[discIdx] = f.c.arena.elems[ust+ui]
+				branches = append(branches, f.c.addRecordKeys(pKeys, tmpTIDs, pFlags))
+			}
+			distU := f.c.addUnion(branches...)
+			if f.c.arena.isSubtype(distU, hintTID, 32) {
+				return distU, true
+			}
+		}
 	}
 	return rec, true
 }
@@ -5101,12 +5142,61 @@ fallbackCall:
 				}
 			}
 		}
-		if mName == "filter" && (args[0].Kind == ast.KindArrowFunction || args[0].Kind == ast.KindFunctionExpression) &&
-			args[0].Type() != nil && args[0].Type().Kind == ast.KindTypePredicate {
-			tp := args[0].Type().AsTypePredicateNode()
-			if tp.Type != nil {
-				if predT, okP := f.c.lowerTypeNode(f.c.file, tp.Type, 0); okP {
-					return f.c.arena.addNode(tkArray, 0, 0, predT, 0), true
+		if mName == "filter" && (args[0].Kind == ast.KindArrowFunction || args[0].Kind == ast.KindFunctionExpression) {
+			if args[0].Type() != nil && args[0].Type().Kind == ast.KindTypePredicate {
+				tp := args[0].Type().AsTypePredicateNode()
+				if tp.Type != nil {
+					if predT, okP := f.c.lowerTypeNode(f.c.file, tp.Type, 0); okP {
+						return f.c.arena.addNode(tkArray, 0, 0, predT, 0), true
+					}
+				}
+			} else if int(retT) < len(f.c.arena.kinds) && f.c.arena.kinds[retT] == tkArray && len(args[0].Parameters()) >= 1 && ast.IsIdentifier(args[0].Parameters()[0].Name()) {
+				// TypeScript 5.5+ inferred type predicate for `.filter((x) => !!x)` / `x !== undefined` / `x != null`.
+				pName := args[0].Parameters()[0].Name().Text()
+				body := args[0].Body()
+				if body != nil && !ast.IsBlock(body) {
+					b := ast.SkipParentheses(body)
+					var stripMask uint64
+					if b.Kind == ast.KindPrefixUnaryExpression && b.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
+						inner := ast.SkipParentheses(b.AsPrefixUnaryExpression().Operand)
+						if inner.Kind == ast.KindPrefixUnaryExpression && inner.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
+							if op2 := ast.SkipParentheses(inner.AsPrefixUnaryExpression().Operand); ast.IsIdentifier(op2) && op2.Text() == pName {
+								stripMask = irMaskNullish
+							}
+						}
+					} else if ast.IsIdentifier(b) && b.Text() == pName {
+						stripMask = irMaskNullish
+					} else if b.Kind == ast.KindBinaryExpression {
+						be := b.AsBinaryExpression()
+						if be.OperatorToken.Kind == ast.KindExclamationEqualsEqualsToken || be.OperatorToken.Kind == ast.KindExclamationEqualsToken {
+							l, r := ast.SkipParentheses(be.Left), ast.SkipParentheses(be.Right)
+							if ast.IsIdentifier(r) && r.Text() == pName {
+								l, r = r, l
+							}
+							if ast.IsIdentifier(l) && l.Text() == pName {
+								if r.Kind == ast.KindNullKeyword {
+									if be.OperatorToken.Kind == ast.KindExclamationEqualsToken {
+										stripMask = irMaskNullish
+									} else {
+										stripMask = irMaskNull
+									}
+								} else if ast.IsIdentifier(r) && r.Text() == "undefined" {
+									if be.OperatorToken.Kind == ast.KindExclamationEqualsToken {
+										stripMask = irMaskNullish
+									} else {
+										stripMask = irMaskUndefined
+									}
+								}
+							}
+						}
+					}
+					if stripMask != 0 {
+						elT := f.c.arena.dataA[retT]
+						stripped := f.c.stripNullish(elT, stripMask)
+						if stripped != elT {
+							return f.c.arena.addNode(tkArray, 0, 0, stripped, 0), true
+						}
+					}
 				}
 			}
 		}
