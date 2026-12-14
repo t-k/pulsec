@@ -736,7 +736,17 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 	c.pendingConstraintSubs = nil
 	for _, ds := range subs {
 		if !c.checkConstraintSubtype(ds.derived, ds.base, 64) {
-			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d f=%d) not <: %d(k=%d f=%d)", ds.derived, c.arena.kinds[ds.derived], c.arena.flags[ds.derived], ds.base, c.arena.kinds[ds.base], c.arena.flags[ds.base])
+			if irTraceEnabled && c.arena.kinds[ds.derived] == tkTuple {
+				c.traceRecDiff(ds.derived, ds.base, 0)
+				if c.arena.dataB[ds.derived] > 0 {
+					e0 := c.arena.elems[c.arena.dataA[ds.derived]]
+					if c.arena.kinds[e0] == tkTypeParam {
+						b0 := c.arena.dataB[e0]
+						irTrace(c.file, "  tuple[0] tp=%q con=%d(k=%d f=%d a=%d)", c.keyNames[c.arena.dataA[e0]], b0, c.arena.kinds[b0], c.arena.flags[b0], c.arena.dataA[b0])
+					}
+				}
+			}
 			if irTraceEnabled && c.arena.kinds[ds.derived] == tkTypeParam {
 				con := c.arena.dataB[ds.derived]
 				if con != invalidIRID && int(con) < len(c.arena.kinds) {

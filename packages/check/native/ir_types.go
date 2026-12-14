@@ -1512,6 +1512,11 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		}
 		return c.tObject, true
 	case ast.KindTypeReference:
+		if len(c.condCheckNarrows) > 0 && f != nil && len(n.TypeArguments()) > 0 {
+			if nt, okN := c.condCheckNarrows[strings.TrimSpace(f.Text()[n.Pos():n.End()])]; okN {
+				return nt, true
+			}
+		}
 		ref := n.AsTypeReferenceNode()
 		if ast.IsIdentifier(ref.TypeName) {
 			if tid, ok := c.typeParamEnv[ref.TypeName.Text()]; ok {
@@ -1785,6 +1790,29 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		if !ok2 {
 			return 0, false
 		}
+		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTupleType {
+			con := checkT
+			if int(con) < len(c.arena.kinds) && c.arena.kinds[con] == tkTypeParam {
+				con = c.arena.dataB[con]
+			}
+			if con != invalidIRID && int(con) < len(c.arena.kinds) && c.arena.kinds[con] == tkArray {
+				arrEl := c.arena.dataA[con]
+				for _, node := range ct.ExtendsType.AsTupleTypeNode().Elements.Nodes {
+					if node.Kind == ast.KindRestType && node.Type() != nil && node.Type().Kind == ast.KindInferType &&
+						node.Type().AsInferTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint == nil {
+						name := node.Type().AsInferTypeNode().TypeParameter.Name().Text()
+						if tid, ok := newEnv[name]; ok && c.arena.kinds[tid] == tkTypeParam {
+							c.arena.patchDataB(tid, con)
+						}
+					} else if node.Kind == ast.KindInferType && node.AsInferTypeNode().TypeParameter.AsTypeParameterDeclaration().Constraint == nil {
+						name := node.AsInferTypeNode().TypeParameter.Name().Text()
+						if tid, ok := newEnv[name]; ok && c.arena.kinds[tid] == tkTypeParam {
+							c.arena.patchDataB(tid, arrEl)
+						}
+					}
+				}
+			}
+		}
 		// 呼び出しと構築のシグネチャを持つ共用体から、実際の第1引数の型を推論する。
 		if c.jsxAlias != nil && f.IsDeclarationFile && c.arena.kinds[checkT] == tkFunction && c.arena.kinds[extT] == tkUnion && ct.ExtendsType.Kind == ast.KindTypeReference && len(ct.ExtendsType.TypeArguments()) == 1 && ct.TrueType.Kind == ast.KindTypeReference {
 			infer := ct.ExtendsType.TypeArguments()[0]
@@ -1911,7 +1939,7 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 			var condNarrowKey string
 			var prevCondNarrow uint32
 			var hadPrevCondNarrow bool
-			if ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && f != nil {
+			if ct.CheckType != nil && (ct.CheckType.Kind == ast.KindIndexedAccessType || (ct.CheckType.Kind == ast.KindTypeReference && len(ct.CheckType.TypeArguments()) > 0)) && f != nil {
 				condNarrowKey = strings.TrimSpace(f.Text()[ct.CheckType.Pos():ct.CheckType.End()])
 			} else if ct.CheckType.Kind == ast.KindTemplateLiteralType {
 				condNarrowKey = c.templateKey(f, ct.CheckType, prevEnv)
@@ -3350,6 +3378,11 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 		}
 		return id, ok
 	case ast.KindTypeReference:
+		if len(c.condCheckNarrows) > 0 && f != nil && len(n.TypeArguments()) > 0 {
+			if nt, okN := c.condCheckNarrows[strings.TrimSpace(f.Text()[n.Pos():n.End()])]; okN {
+				return nt, true
+			}
+		}
 		ref := n.AsTypeReferenceNode()
 		if ast.IsQualifiedName(ref.TypeName) {
 			qn := ref.TypeName.AsQualifiedName()
@@ -6425,9 +6458,10 @@ func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, 
 	c.typeParamEnv = map[string]uint32{cls.TypeParameters()[0].Name().Text(): arg}
 	c.currentThisTID, c.currentThisPH = invalidIRID, invalidIRID
 	var keys, types []uint32
+	var flags []uint8
 	seen := map[uint32]int{}
 	for _, m := range cls.Members() {
-		if m.Kind != ast.KindMethodDeclaration || !ast.IsIdentifier(m.Name()) || hasModifier(m, ast.KindStaticKeyword) {
+		if (m.Kind != ast.KindMethodDeclaration && m.Kind != ast.KindGetAccessor && m.Kind != ast.KindPropertyDeclaration) || !ast.IsIdentifier(m.Name()) || hasModifier(m, ast.KindStaticKeyword) {
 			continue
 		}
 		key := c.internKey(m.Name().Text())
@@ -6438,6 +6472,24 @@ func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, 
 			return 0, false
 		}
 		i, exists := seen[key]
+		if m.Kind == ast.KindGetAccessor || m.Kind == ast.KindPropertyDeclaration {
+			if exists {
+				continue
+			}
+			pt, ok := c.lowerTypeNode(file, m.Type(), depth+1)
+			if !ok {
+				return 0, false
+			}
+			fl := uint8(0)
+			if m.Kind == ast.KindGetAccessor || hasModifier(m, ast.KindReadonlyKeyword) {
+				fl |= flagReadonly
+			}
+			seen[key] = len(keys)
+			keys = append(keys, key)
+			types = append(types, pt)
+			flags = append(flags, fl)
+			continue
+		}
 		if exists && m.Body() != nil {
 			continue
 		}
@@ -6451,12 +6503,13 @@ func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, 
 			seen[key] = len(keys)
 			keys = append(keys, key)
 			types = append(types, ft)
+			flags = append(flags, 0)
 		}
 	}
 	if len(keys) != len(ids) {
 		return 0, false
 	}
-	return c.addRecordKeys(keys, types, make([]uint8, len(keys))), true
+	return c.addRecordKeys(keys, types, flags), true
 }
 
 func (c *irModuleChecker) filterRecordIDs(tid uint32, wantedIDs map[uint32]bool, keep bool) uint32 {
@@ -6846,6 +6899,11 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 	case ast.KindStringKeyword:
 		return c.tString, true
 	case ast.KindTypeReference:
+		if len(c.condCheckNarrows) > 0 && f != nil && len(n.TypeArguments()) > 0 {
+			if nt, okN := c.condCheckNarrows[strings.TrimSpace(f.Text()[n.Pos():n.End()])]; okN {
+				return nt, true
+			}
+		}
 		ref := n.AsTypeReferenceNode()
 		if !ast.IsIdentifier(ref.TypeName) || f == nil || f.IsDeclarationFile {
 			return 0, false
