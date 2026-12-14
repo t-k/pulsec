@@ -979,6 +979,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 					allowNever = 1
 				}
 			}
+			if !f.c.arena.isSubtype(rhs, el, 32) && f.c.suppressesLine(be.Left) {
+				if key := propAccessKey(be.Left); key != "" {
+					delete(f.propNarrows, key)
+				}
+				return rhs, true
+			}
 			f.prog.emit(opCheckSubtype, rhs, el, allowNever)
 			if key := propAccessKey(be.Left); key != "" {
 				f.setPropNarrow(key, rhs)
@@ -1332,6 +1338,12 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				if rn != nil && rn.Kind == ast.KindAsExpression && rn.Type() != nil && rn.Type().Kind == ast.KindNeverKeyword {
 					allowNever = 1
 				}
+			}
+			if !f.c.arena.isSubtype(rhs, el, 32) && f.c.suppressesLine(be.Left) {
+				if key := propAccessKey(be.Left); key != "" {
+					delete(f.propNarrows, key)
+				}
+				return rhs, true
 			}
 			f.prog.emit(opCheckSubtype, rhs, el, allowNever)
 			if op == ast.KindAmpersandAmpersandEqualsToken {
@@ -1778,6 +1790,42 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				stUnwrap := st
 				for d := 0; d < 6 && int(stUnwrap) < len(f.c.arena.kinds) && f.c.arena.kinds[stUnwrap] == tkNominal && f.c.arena.flags[stUnwrap]&flagAlias != 0 && f.c.arena.dataB[stUnwrap] != invalidIRID; d++ {
 					stUnwrap = f.c.arena.dataB[stUnwrap]
+				}
+				if int(stUnwrap) < len(f.c.arena.kinds) && f.c.arena.kinds[stUnwrap] == tkIntersection {
+					ist, icnt := f.c.arena.dataA[stUnwrap], f.c.arena.dataB[stUnwrap]
+					unionIdx := -1
+					for ii := uint32(0); ii < icnt; ii++ {
+						im := f.c.arena.elems[ist+ii]
+						for d := 0; d < 4 && int(im) < len(f.c.arena.kinds) && f.c.arena.kinds[im] == tkNominal && f.c.arena.flags[im]&flagAlias != 0 && f.c.arena.dataB[im] != invalidIRID; d++ {
+							im = f.c.arena.dataB[im]
+						}
+						if int(im) < len(f.c.arena.kinds) && f.c.arena.kinds[im] == tkUnion {
+							unionIdx = int(ii)
+							break
+						}
+					}
+					if unionIdx >= 0 {
+						um := f.c.arena.elems[ist+uint32(unionIdx)]
+						for d := 0; d < 4 && int(um) < len(f.c.arena.kinds) && f.c.arena.kinds[um] == tkNominal && f.c.arena.flags[um]&flagAlias != 0 && f.c.arena.dataB[um] != invalidIRID; d++ {
+							um = f.c.arena.dataB[um]
+						}
+						ust0, ucnt0 := f.c.arena.dataA[um], f.c.arena.dataB[um]
+						if ucnt0 >= 2 && ucnt0 <= 32 {
+							distU := make([]uint32, 0, ucnt0)
+							for ui := uint32(0); ui < ucnt0; ui++ {
+								parts := make([]uint32, 0, icnt)
+								for ii := uint32(0); ii < icnt; ii++ {
+									if int(ii) == unionIdx {
+										parts = append(parts, f.c.arena.elems[ust0+ui])
+									} else {
+										parts = append(parts, f.c.arena.elems[ist+ii])
+									}
+								}
+								distU = append(distU, f.c.addIntersection(parts...))
+							}
+							stUnwrap = f.c.addUnion(distU...)
+						}
+					}
 				}
 				if int(stUnwrap) < len(f.c.arena.kinds) && f.c.arena.kinds[stUnwrap] == tkUnion &&
 					f.c.stripNullish(stUnwrap, irMaskNullish) == stUnwrap {

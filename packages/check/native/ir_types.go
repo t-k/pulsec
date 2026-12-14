@@ -1134,7 +1134,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			unwrappedCheck = unwrappedCheck.AsParenthesizedTypeNode().Type
 		}
 		isGenericFnCond := len(c.typeParamEnv) > 0 && unwrappedCheck != nil && unwrappedCheck.Kind == ast.KindFunctionType && len(unwrappedCheck.TypeParameters()) > 0
-		if checkT == c.tAny || c.containsTypeParam(checkT) || c.containsTypeParam(extT) || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
+		extHasLitInfer := false
+		if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
+			for _, m := range ct.ExtendsType.Members() {
+				if m.Kind == ast.KindPropertySignature {
+					if ps := m.AsPropertySignatureDeclaration(); ps.Type != nil && ps.Type.Kind == ast.KindInferType {
+						extHasLitInfer = true
+						break
+					}
+				}
+			}
+		}
+		// When CheckType is a mapped-type key variable `mp:*` whose concrete key domain is already a subtype of concrete ExtendsType
+		// (e.g. `[TKey in keyof ObjectEntries]: TKey extends string ? OptionalSchema<...> : ...`), the false branch is unreachable.
+		if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam &&
+			strings.HasPrefix(c.keyNames[c.arena.dataA[checkT]], "mp:") &&
+			!c.containsTypeParam(extT) && !extHasLitInfer && c.arena.isSubtype(checkT, extT, 32) {
+			return c.lowerTypeNode(f, ct.TrueType, depth+1)
+		}
+		if checkT == c.tAny || c.containsTypeParam(checkT) || c.containsTypeParam(extT) || extHasLitInfer || isGenericFnCond || (ct.CheckType != nil && ct.CheckType.Kind == ast.KindIndexedAccessType && len(c.typeParamEnv) > 0) {
 			if ct.CheckType.Kind == ast.KindTypeReference && ast.IsIdentifier(ct.CheckType.AsTypeReferenceNode().TypeName) {
 				tpName := ct.CheckType.AsTypeReferenceNode().TypeName.Text()
 				if oldTP, isTP := newEnv[tpName]; isTP {
@@ -1149,7 +1167,50 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 						}
 						newEnv[tpName] = c.arena.addNode(tkTypeParam, 0, 0, c.arena.dataA[oldTP], newCon)
 					} else {
-						newEnv[tpName] = extT
+						// Narrow concrete `oldTP` by filtering union members incompatible with `extT`
+						// (without discarding `oldTP`'s other properties).
+						narrowedConcrete := oldTP
+						filterUnionByExt := func(u uint32) uint32 {
+							if int(u) >= len(c.arena.kinds) || c.arena.kinds[u] != tkUnion {
+								return u
+							}
+							ust, ucnt := c.arena.dataA[u], c.arena.dataB[u]
+							var kept []uint32
+							for ui := uint32(0); ui < ucnt; ui++ {
+								m := c.arena.elems[ust+ui]
+								if !c.recordsHaveDisjointProp(m, extT) {
+									kept = append(kept, m)
+								}
+							}
+							if len(kept) > 0 && uint32(len(kept)) < ucnt {
+								return c.addUnion(kept...)
+							}
+							return u
+						}
+						if int(oldTP) < len(c.arena.kinds) && c.arena.kinds[oldTP] == tkUnion {
+							narrowedConcrete = filterUnionByExt(oldTP)
+						} else if int(oldTP) < len(c.arena.kinds) && c.arena.kinds[oldTP] == tkIntersection {
+							ist, icnt := c.arena.dataA[oldTP], c.arena.dataB[oldTP]
+							parts := make([]uint32, icnt)
+							changedI := false
+							for ii := uint32(0); ii < icnt; ii++ {
+								im := c.arena.elems[ist+ii]
+								fim := filterUnionByExt(im)
+								if fim != im {
+									changedI = true
+								}
+								parts[ii] = fim
+							}
+							if changedI {
+								narrowedConcrete = c.addIntersection(parts...)
+							}
+						}
+						if narrowedConcrete != oldTP {
+							newEnv[tpName] = narrowedConcrete
+							checkT = narrowedConcrete
+						} else {
+							newEnv[tpName] = extT
+						}
 					}
 				}
 			}
@@ -1176,22 +1237,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 			}
 			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
 				for _, m := range ct.ExtendsType.Members() {
-					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
-						if pk, okK := c.memberKeyID(f, m.Name()); okK {
-							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
-							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
-								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
-									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
-								} else if propName, okN := c.keyNames[pk]; okN {
-									if pt, okP := c.lookupProp(checkT, propName); okP {
-										con := c.arena.dataB[curInf]
-										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
-											newEnv[infName] = pt
+					if m.Kind == ast.KindPropertySignature {
+						ps := m.AsPropertySignatureDeclaration()
+						if ps.Type != nil && ps.Type.Kind == ast.KindInferType {
+							if pk, okK := c.memberKeyID(f, ps.Name()); okK {
+								infName := ps.Type.AsInferTypeNode().TypeParameter.Name().Text()
+								if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+									if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+										newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+									} else if propName, okN := c.keyNames[pk]; okN {
+										if pt, okP := c.lookupProp(checkT, propName); okP {
+											con := c.arena.dataB[curInf]
+											if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+												newEnv[infName] = pt
+											} else {
+												irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											}
 										} else {
-											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 										}
-									} else {
-										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
@@ -1265,22 +1329,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 		if !isTemplatePrefixMismatch && c.arena.isSubtype(checkT, extT, 32) {
 			if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
 				for _, m := range ct.ExtendsType.Members() {
-					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
-						if pk, okK := c.memberKeyID(f, m.Name()); okK {
-							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
-							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
-								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
-									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
-								} else if propName, okN := c.keyNames[pk]; okN {
-									if pt, okP := c.lookupProp(checkT, propName); okP {
-										con := c.arena.dataB[curInf]
-										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
-											newEnv[infName] = pt
+					if m.Kind == ast.KindPropertySignature {
+						ps := m.AsPropertySignatureDeclaration()
+						if ps.Type != nil && ps.Type.Kind == ast.KindInferType {
+							if pk, okK := c.memberKeyID(f, ps.Name()); okK {
+								infName := ps.Type.AsInferTypeNode().TypeParameter.Name().Text()
+								if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+									if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+										newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+									} else if propName, okN := c.keyNames[pk]; okN {
+										if pt, okP := c.lookupProp(checkT, propName); okP {
+											con := c.arena.dataB[curInf]
+											if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+												newEnv[infName] = pt
+											} else {
+												irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											}
 										} else {
-											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 										}
-									} else {
-										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
@@ -1346,22 +1413,25 @@ func (c *irModuleChecker) lowerTypeNode(f *ast.SourceFile, n *ast.Node, depth in
 				}
 				if ct.ExtendsType != nil && ct.ExtendsType.Kind == ast.KindTypeLiteral {
 				for _, m := range ct.ExtendsType.Members() {
-					if m.Kind == ast.KindPropertySignature && m.Type() != nil && m.Type().Kind == ast.KindInferType {
-						if pk, okK := c.memberKeyID(f, m.Name()); okK {
-							infName := m.Type().AsInferTypeNode().TypeParameter.Name().Text()
-							if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
-								if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
-									newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
-								} else if propName, okN := c.keyNames[pk]; okN {
-									if pt, okP := c.lookupProp(checkT, propName); okP {
-										con := c.arena.dataB[curInf]
-										if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
-											newEnv[infName] = pt
+					if m.Kind == ast.KindPropertySignature {
+						ps := m.AsPropertySignatureDeclaration()
+						if ps.Type != nil && ps.Type.Kind == ast.KindInferType {
+							if pk, okK := c.memberKeyID(f, ps.Name()); okK {
+								infName := ps.Type.AsInferTypeNode().TypeParameter.Name().Text()
+								if curInf, okI := newEnv[infName]; okI && int(curInf) < len(c.arena.kinds) && c.arena.kinds[curInf] == tkTypeParam {
+									if int(checkT) < len(c.arena.kinds) && c.arena.kinds[checkT] == tkTypeParam {
+										newEnv[infName] = c.internTypeParam(c.internKey("idx:"+strconv.FormatUint(uint64(checkT), 10)+":"+strconv.FormatUint(uint64(pk), 10)), c.arena.dataB[curInf])
+									} else if propName, okN := c.keyNames[pk]; okN {
+										if pt, okP := c.lookupProp(checkT, propName); okP {
+											con := c.arena.dataB[curInf]
+											if con == invalidIRID || c.arena.isSubtype(pt, con, 32) {
+												newEnv[infName] = pt
+											} else {
+												irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											}
 										} else {
-											irTrace(f, "cond infer %s.%s: pt=%d(k=%d) not <: con=%d(k=%d)", infName, propName, pt, c.arena.kinds[pt], con, c.arena.kinds[con])
+											irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 										}
-									} else {
-										irTrace(f, "cond infer %s.%s: lookupProp failed on checkT=%d(k=%d)", infName, propName, checkT, c.arena.kinds[checkT])
 									}
 								}
 							}
