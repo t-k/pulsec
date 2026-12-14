@@ -89,8 +89,11 @@ type irModuleChecker struct {
 	iterYieldTypes   map[uint32]uint32
 	condCheckNarrows map[string]uint32
 	resolving        map[*ast.Node]uint32
-	resolvingGeneric map[genericCacheKey]uint32
-	resolvingDeclCnt map[*ast.Node]int
+	exportDeclCache    map[exportDeclKey]exportDeclVal
+	exportStarTargets  map[*ast.SourceFile][]*ast.SourceFile
+	resolvingGeneric   map[genericCacheKey]uint32
+	resolvingDeclCnt   map[*ast.Node]int
+	resolvingOuterIsTP map[*ast.Node]bool
 	directAlias    map[*ast.Node]int
 	guardedDepth   int
 	valCache       map[*ast.Node]uint32
@@ -163,8 +166,11 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		predTargets:  map[uint32]uint32{},
 		keyofCache:   map[uint32]uint32{},
 		resolving:        map[*ast.Node]uint32{},
-		resolvingGeneric: map[genericCacheKey]uint32{},
-		resolvingDeclCnt: map[*ast.Node]int{},
+		exportDeclCache:    map[exportDeclKey]exportDeclVal{},
+		exportStarTargets:  map[*ast.SourceFile][]*ast.SourceFile{},
+		resolvingGeneric:   map[genericCacheKey]uint32{},
+		resolvingDeclCnt:   map[*ast.Node]int{},
+		resolvingOuterIsTP: map[*ast.Node]bool{},
 		directAlias:  map[*ast.Node]int{},
 		valCache:     map[*ast.Node]uint32{},
 		fnSymCache:   map[string]uint32{},
@@ -381,6 +387,12 @@ func (c *irModuleChecker) drainPendingConstraintSubs() bool {
 	for _, ds := range subs {
 		if !c.checkConstraintSubtype(ds.derived, ds.base, 64) {
 			irTrace(c.file, "drainPendingConstraintSubs failed: %d(k=%d) not <: %d(k=%d)", ds.derived, c.arena.kinds[ds.derived], ds.base, c.arena.kinds[ds.base])
+			if irTraceEnabled && c.arena.kinds[ds.derived] == tkTypeParam {
+				irTrace(c.file, "  tp constraint=%d(k=%d)", c.arena.dataB[ds.derived], c.arena.kinds[c.arena.dataB[ds.derived]])
+				if c.arena.dataB[ds.derived] != invalidIRID {
+					c.traceRecDiff(c.arena.dataB[ds.derived], ds.base, 0)
+				}
+			}
 			if irTraceEnabled && c.arena.kinds[ds.derived] == tkUnion {
 				ust, ucnt := c.arena.dataA[ds.derived], c.arena.dataB[ds.derived]
 				for ui := uint32(0); ui < ucnt; ui++ {

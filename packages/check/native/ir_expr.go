@@ -1940,11 +1940,71 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 					return anyOK
 				case tkUnion:
 					start, count := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
+					hasNullishMember := false
+					var objMembers []uint32
 					for i := uint32(0); i < count; i++ {
 						m := f.c.arena.elems[start+i]
 						if m == f.c.tUndefined || m == f.c.tNull || m == f.c.tNever {
+							hasNullishMember = true
 							continue
 						}
+						objMembers = append(objMembers, m)
+					}
+					if !hasNullishMember && fl&flagOptional == 0 && len(objMembers) >= 2 {
+						type uProp struct {
+							tids  []uint32
+							count int
+							opt   bool
+						}
+						uMap := map[uint32]*uProp{}
+						var uOrder []uint32
+						allRecs := true
+						for _, m := range objMembers {
+							cur := m
+							for d2 := 0; d2 < 6 && int(cur) < len(f.c.arena.kinds) && f.c.arena.kinds[cur] == tkNominal && f.c.arena.dataB[cur] != invalidIRID; d2++ {
+								cur = f.c.arena.dataB[cur]
+							}
+							if int(cur) >= len(f.c.arena.kinds) || f.c.arena.kinds[cur] != tkRecord {
+								allRecs = false
+								break
+							}
+							rs, rc := f.c.arena.dataA[cur], f.c.arena.dataB[cur]
+							for ri := uint32(0); ri < rc; ri++ {
+								pk := f.c.arena.propKeys[rs+ri]
+								pt := f.c.arena.propTypes[rs+ri]
+								pf := f.c.arena.propFlags[rs+ri]
+								up, ex := uMap[pk]
+								if !ex {
+									up = &uProp{}
+									uMap[pk] = up
+									uOrder = append(uOrder, pk)
+								}
+								up.tids = append(up.tids, pt)
+								up.count++
+								if pf&flagOptional != 0 {
+									up.opt = true
+								}
+							}
+						}
+						if allRecs {
+							for _, pk := range uOrder {
+								up := uMap[pk]
+								pf := fl
+								if up.opt || up.count < len(objMembers) {
+									if pk != keyIndexString && pk != keyIndexNumber {
+										pf |= flagOptional
+									}
+								}
+								pt := f.c.addUnion(up.tids...)
+								if pf&flagOptional != 0 && !f.c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
+									pt = f.c.addUnion(pt, f.c.tUndefined)
+								}
+								setProp(pk, pt, pf)
+							}
+							return true
+						}
+					}
+					for _, m := range objMembers {
 						if !spreadProps(m, fl|flagOptional, d+1) {
 							return false
 						}
@@ -2014,8 +2074,8 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 				return 0, false
 			}
 			if hintTID != invalidIRID && propHint != invalidIRID && !f.c.arena.isSubtype(vt, propHint, 32) {
-				if f.c.suppressesLine(prop) {
-					continue
+				if f.c.suppressesLine(prop) || f.c.suppressesLine(prop.Initializer()) {
+					vt = propHint
 				}
 			}
 			if hintTID == invalidIRID && prop.Name().Kind != ast.KindComputedPropertyName && (prop.Initializer().Kind == ast.KindTrueKeyword || prop.Initializer().Kind == ast.KindFalseKeyword) {

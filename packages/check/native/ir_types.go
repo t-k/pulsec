@@ -4774,10 +4774,29 @@ func (c *irModuleChecker) isExportTypeOnly(target *ast.SourceFile, name string, 
 	return false
 }
 
+type exportDeclKey struct {
+	file *ast.SourceFile
+	name string
+}
+
+type exportDeclVal struct {
+	decl *ast.Node
+	file *ast.SourceFile
+}
+
 func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string, depth int) (*ast.Node, *ast.SourceFile) {
 	if target == nil || depth > 8 {
 		return nil, nil
 	}
+	if cached, ok := c.exportDeclCache[exportDeclKey{file: target, name: name}]; ok {
+		return cached.decl, cached.file
+	}
+	resDecl, resFile := c.resolveExportDeclUncached(target, name, depth)
+	c.exportDeclCache[exportDeclKey{file: target, name: name}] = exportDeclVal{decl: resDecl, file: resFile}
+	return resDecl, resFile
+}
+
+func (c *irModuleChecker) resolveExportDeclUncached(target *ast.SourceFile, name string, depth int) (*ast.Node, *ast.SourceFile) {
 	if d := uniqueExport(target, name); d != nil {
 		if ast.IsExportSpecifier(d) {
 			ed := d.Parent.Parent
@@ -4812,17 +4831,25 @@ func (c *irModuleChecker) resolveExportDecl(target *ast.SourceFile, name string,
 			return sym.Declarations[0], target
 		}
 	}
-	// Follow `export * from '...'` re-exports
-	for _, stmt := range target.Statements.Nodes {
-		if !ast.IsExportDeclaration(stmt) {
-			continue
-		}
-		ed := stmt.AsExportDeclaration()
-		if ed.ExportClause == nil && ed.ModuleSpecifier != nil {
-			next := resolvedLocalTarget(c.program, target, ed.ModuleSpecifier, c.augmented, true)
-			if d, df := c.resolveExportDecl(next, name, depth+1); d != nil {
-				return d, df
+	// Follow `export * from '...'` re-exports (cache star-export targets per barrel file).
+	stars, okStars := c.exportStarTargets[target]
+	if !okStars {
+		for _, stmt := range target.Statements.Nodes {
+			if !ast.IsExportDeclaration(stmt) {
+				continue
 			}
+			ed := stmt.AsExportDeclaration()
+			if ed.ExportClause == nil && ed.ModuleSpecifier != nil {
+				if next := resolvedLocalTarget(c.program, target, ed.ModuleSpecifier, c.augmented, true); next != nil {
+					stars = append(stars, next)
+				}
+			}
+		}
+		c.exportStarTargets[target] = stars
+	}
+	for _, next := range stars {
+		if d, df := c.resolveExportDecl(next, name, depth+1); d != nil {
+			return d, df
 		}
 	}
 	return nil, nil
@@ -5025,7 +5052,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		}
 		if len(resolvedArgs) <= 6 && (c.resolving[decl] == 0 ||
 			(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) < 20 && c.resolvingDeclCnt[decl] < 2) ||
-			(decl.Kind == ast.KindTypeAliasDeclaration && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && int(resolvedArgs[0]) < len(c.arena.kinds) && c.arena.kinds[resolvedArgs[0]] == tkUnion)) {
+			(decl.Kind == ast.KindTypeAliasDeclaration && c.resolvingOuterIsTP[decl] && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 && int(resolvedArgs[0]) < len(c.arena.kinds) && c.arena.kinds[resolvedArgs[0]] == tkUnion)) {
 			unwrapAlias := func(t uint32) uint32 {
 				for d := 0; d < 6 && int(t) < len(c.arena.kinds) && c.arena.kinds[t] == tkNominal && c.arena.flags[t]&flagAlias != 0 && c.arena.dataB[t] != invalidIRID; d++ {
 					t = c.arena.dataB[t]
@@ -5070,11 +5097,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		// or only allowing cycle break when inside a structural container.
 		allowConcreteReentry := false
 		if prev, active := c.resolving[decl]; active {
-			if useGenericCache && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 &&
+			if useGenericCache && c.resolvingOuterIsTP[decl] && c.resolvingDeclCnt[decl] == 1 && len(resolvedArgs) > 0 &&
 				int(resolvedArgs[0]) < len(c.arena.kinds) && c.arena.kinds[resolvedArgs[0]] == tkUnion &&
 				c.resolvingGeneric[gKey] == 0 {
-				// Outer instantiation was with a different arg (e.g. `$ZodRawIssue<T_param>` vs `$ZodRawIssue<$ZodIssue>`):
-				// allow one nested concrete instantiation so `ParsePayload.issues` does not inherit the type-param placeholder.
 				allowConcreteReentry = true
 			}
 			if !allowConcreteReentry {
@@ -5105,6 +5130,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if useGenericCache {
 			c.resolvingGeneric[gKey] = placeholder
 			c.resolvingDeclCnt[decl]++
+			if !hadPrevResolving && len(resolvedArgs) > 0 && int(resolvedArgs[0]) < len(c.arena.kinds) && c.arena.kinds[resolvedArgs[0]] == tkTypeParam {
+				c.resolvingOuterIsTP[decl] = true
+			}
 		}
 		if decl.Type() != nil && (decl.Type().Kind == ast.KindTypeReference || decl.Type().Kind == ast.KindUnionType || decl.Type().Kind == ast.KindIntersectionType || decl.Type().Kind == ast.KindParenthesizedType) {
 			c.directAlias[decl] = c.guardedDepth
@@ -5114,6 +5142,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			c.resolving[decl] = prevResolving
 		} else {
 			delete(c.resolving, decl)
+			delete(c.resolvingOuterIsTP, decl)
 		}
 		if useGenericCache {
 			delete(c.resolvingGeneric, gKey)
