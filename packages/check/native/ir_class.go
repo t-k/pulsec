@@ -1507,17 +1507,25 @@ func (c *classMethodProof) stableSelfMethods(method *ast.Node, want uint32) bool
 		}
 		pending = append(pending, t)
 	}
-	seen := map[uint32]bool{c.self: true, invalidIRID: true}
+	// 型IDは連番なので、訪問済み集合をアリーナの大きさに合わせて確保する。
+	seen := make([]uint64, (len(a.kinds)+63)/64)
 	for len(pending) > 0 {
 		t := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if seen[t] {
+		if t == c.self || t == invalidIRID {
 			continue
 		}
-		if changed[t] || int(t) >= len(a.kinds) {
+		if int(t) >= len(a.kinds) {
 			return false
 		}
-		seen[t] = true
+		bit := uint64(1) << (t % 64)
+		if seen[t/64]&bit != 0 {
+			continue
+		}
+		if changed[t] {
+			return false
+		}
+		seen[t/64] |= bit
 		start, count := a.dataA[t], a.dataB[t]
 		switch a.kinds[t] {
 		case tkTypeParam:

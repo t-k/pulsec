@@ -273,20 +273,35 @@ func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast
 	return target
 }
 
-// モジュールの検査終了後に数値配列だけを再利用する。巨大な型グラフは保持しない。
+// モジュール間で数値配列と空にしたテーブルを再利用する。ASTへの参照は残さない。
+type irScratch struct {
+	arena   typeArena
+	generic map[genericCacheKey]uint32
+	params  map[uint32][]uint32
+	origins map[uint32]irMethodOrigin
+}
+
 var arenaPool sync.Pool
 
 func (c *irModuleChecker) releaseArena() {
 	a := &c.arena
-	if cap(a.kinds) > 131072 || cap(a.propKeys) > 262144 || cap(a.elems) > 262144 {
+	if cap(a.kinds) > 262144 || cap(a.propKeys) > 262144 || cap(a.elems) > 262144 {
 		return
 	}
-	arenaPool.Put(&typeArena{
+	b := &irScratch{}
+	if len(c.genericCache) <= 16384 && len(c.fnTypeParams) <= 16384 && len(c.methodOrigin) <= 16384 {
+		clear(c.genericCache)
+		clear(c.fnTypeParams)
+		clear(c.methodOrigin)
+		b.generic, b.params, b.origins = c.genericCache, c.fnTypeParams, c.methodOrigin
+	}
+	b.arena = typeArena{
 		kinds: a.kinds[:0], flags: a.flags[:0], masks: a.masks[:0],
 		dataA: a.dataA[:0], dataB: a.dataB[:0], elems: a.elems[:0],
 		propKeys: a.propKeys[:0], propTypes: a.propTypes[:0], propFlags: a.propFlags[:0],
 		sub: a.sub, gen: a.gen + 1,
-	})
+	}
+	arenaPool.Put(b)
 }
 
 func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) *irModuleChecker {
@@ -306,7 +321,6 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		union3Cache:          map[[3]uint32]uint32{},
 		inter2Cache:          map[uint64]uint32{},
 		typeCache:            map[*ast.Node]uint32{},
-		genericCache:         map[genericCacheKey]uint32{},
 		predTargets:          map[uint32]uint32{},
 		keyofCache:           map[uint32]uint32{},
 		mappedKeyOf:          map[uint32]uint32{},
@@ -338,8 +352,12 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		ignoredLines:         map[int]bool{},
 		expectErrorLines:     map[int]bool{},
 	}
-	if a, ok := arenaPool.Get().(*typeArena); ok {
-		c.arena = *a
+	if b, ok := arenaPool.Get().(*irScratch); ok {
+		c.arena = b.arena
+		c.genericCache, c.fnTypeParams, c.methodOrigin = b.generic, b.params, b.origins
+	}
+	if c.genericCache == nil {
+		c.genericCache = map[genericCacheKey]uint32{}
 	}
 
 	c.tNever = c.arena.addNode(tkNever, 0, 0, 0, 0)
