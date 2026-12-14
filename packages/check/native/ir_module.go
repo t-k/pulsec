@@ -73,6 +73,7 @@ type interfaceInstance struct {
 	args []uint32
 }
 type irModuleChecker struct {
+	interfaceBases     map[uint32][]uint32
 	interfaceInstances map[uint32]interfaceInstance
 	classDeclByType  map[uint32]*ast.Node
 	anyClassInstance map[uint32]bool
@@ -187,6 +188,7 @@ func newIRModuleChecker(p *compiler.Program, f *ast.SourceFile, augmented map[*a
 		resolvingGeneric:   map[genericCacheKey]uint32{},
 		resolvingDeclCnt:   map[*ast.Node]int{},
 		resolvingOuterIsTP: map[*ast.Node]bool{},
+		interfaceBases:       map[uint32][]uint32{},
 		directAlias:  map[*ast.Node]int{},
 		valCache:     map[*ast.Node]uint32{},
 		fnSymCache:   map[string]uint32{},

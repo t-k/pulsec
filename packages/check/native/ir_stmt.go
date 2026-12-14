@@ -853,7 +853,7 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 						}
 					}
 				}
-				if !suppressedObjProp {
+				if !suppressedObjProp && !f.c.covariantBase(tid, f.expectedRet, 0) {
 					f.prog.emit(opCheckSubtype, tid, f.expectedRet, 1)
 				}
 			}
@@ -1343,7 +1343,13 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			if len(stmts) == 0 {
 				continue
 			}
-			endsBreak := stmts[len(stmts)-1].Kind == ast.KindBreakStatement
+			// case内のブロック末尾にあるbreakもswitchの後に制御を戻す。
+			last := stmts[len(stmts)-1]
+			for ast.IsBlock(last) && len(last.Statements()) > 0 {
+				body := last.Statements()
+				last = body[len(body)-1]
+			}
+			endsBreak := last.Kind == ast.KindBreakStatement && last.AsBreakStatement().Label == nil
 			if !cStop || endsBreak {
 				allStop = false
 				afterCase := f.cloneFlow()

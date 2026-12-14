@@ -819,7 +819,11 @@ func (f *irFuncCtx) lowerBinaryExpr(be *ast.BinaryExpression, depth int) (uint32
 				v.uninit = false
 				return rhs, true
 			}
-			f.prog.emit(opAssign, v.slot, rhs, 0)
+			assigned := rhs
+			if f.c.covariantBase(rhs, v.declTID, 0) {
+				assigned = v.declTID
+			}
+			f.prog.emit(opAssign, v.slot, assigned, 0)
 			if int(v.declTID) < len(f.c.arena.kinds) && f.c.arena.kinds[v.declTID] != tkUnion && f.c.arena.kinds[v.declTID] != tkUnknown && f.c.arena.kinds[v.declTID] != tkAny {
 				v.flowTID = v.declTID
 			} else {
@@ -2262,6 +2266,10 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 									}
 								}
 								pt := f.c.addUnion(up.tids...)
+								if idx, exists := seen[pk]; exists && pf&flagOptional != 0 && pFlags[idx]&flagOptional == 0 {
+									pTIDs[idx] = f.c.addUnion(pTIDs[idx], f.c.stripUndefined(pt))
+									continue
+								}
 								if pf&flagOptional != 0 && !f.c.program.Options().ExactOptionalPropertyTypes.IsTrue() {
 									pt = f.c.addUnion(pt, f.c.tUndefined)
 								}
@@ -5392,7 +5400,7 @@ fallbackCall:
 						break
 					}
 					p := f.c.arena.elems[f.c.arena.dataA[calleeT]+uint32(i)]
-					if f.c.anyClassInstance[p] && f.c.checkConstraintSubtype(a, p, 32) {
+					if f.c.covariantBase(a, p, 0) || f.c.anyClassInstance[p] && f.c.checkConstraintSubtype(a, p, 32) {
 						if checked == nil {
 							checked = append([]uint32(nil), argTIDs...)
 						}
@@ -5816,6 +5824,9 @@ func (f *irFuncCtx) checkCallWithCalleeTypeParamsExplicit(calleeT uint32, argTID
 				}
 			}
 			if changed {
+				if arg == invalidIRID && len(inferred) > 0 && len(f.c.interfaceBases[t]) > 0 {
+					return f.c.substType(t, inferred, 0), true
+				}
 				return f.c.addRecordKeys(pKeys, pTypes, pFlags), true
 			}
 		case tkIntersection:

@@ -4714,6 +4714,17 @@ func (c *irModuleChecker) substTypeMemo(t uint32, subst map[uint32]uint32, memo 
 		}
 		if changed {
 			res = c.addRecordKeys(pKeys, pTypes, pFlags)
+			memo[t] = res
+			if inst, ok := c.interfaceInstances[t]; ok {
+				args := make([]uint32, len(inst.args))
+				for i, x := range inst.args {
+					args[i] = c.substTypeMemo(x, subst, memo, d+1)
+				}
+				c.interfaceInstances[res] = interfaceInstance{inst.decl, args}
+			}
+			for _, x := range c.interfaceBases[t] {
+				c.interfaceBases[res] = append(c.interfaceBases[res], c.substTypeMemo(x, subst, memo, d+1))
+			}
 		}
 	case tkUnion:
 		st, cnt := c.arena.dataA[t], c.arena.dataB[t]
@@ -5309,12 +5320,15 @@ func (c *irModuleChecker) makeRecordFlag(tid uint32, flag uint8, set bool) uint3
 		}
 		return c.arena.addNode(c.arena.kinds[rec], fl, c.arena.masks[rec], c.arena.dataA[rec], c.arena.dataB[rec])
 	}
-	if c.arena.kinds[rec] == tkUnion {
+	if c.arena.kinds[rec] == tkUnion || c.arena.kinds[rec] == tkIntersection {
 		st, cnt := c.arena.dataA[rec], c.arena.dataB[rec]
 		if cnt > 0 {
 			ms := make([]uint32, cnt)
 			for i := uint32(0); i < cnt; i++ {
 				ms[i] = c.makeRecordFlag(c.arena.elems[st+i], flag, set)
+			}
+			if c.arena.kinds[rec] == tkIntersection {
+				return c.addIntersection(ms...)
 			}
 			return c.addUnion(ms...)
 		}
@@ -6798,6 +6812,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		return 0, false
 	}
 	var deferredSubs []deferredIfaceSub
+	var genericBases []uint32
 	var extraBases []uint32
 	for _, base := range ast.GetExtendsHeritageClauseElements(decl) {
 		var bDecl *ast.Node
@@ -6884,6 +6899,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				extraBases = append(extraBases, bt)
 				continue
 			}
+			genericBases = append(genericBases, bt)
 			if c.arena.kinds[bt] == tkFunction {
 				if len(pKeys) == 0 && len(ast.GetExtendsHeritageClauseElements(decl)) == 1 {
 					return bt, true
@@ -7134,6 +7150,9 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 			}
 		}
 	}
+	if len(genericBases) > 0 {
+		c.interfaceBases[recTID] = genericBases
+	}
 	resTID := recTID
 	if len(extraBases) > 0 {
 		parts := append(extraBases, recTID)
@@ -7290,6 +7309,15 @@ func (c *irModuleChecker) recordsHaveDisjointPropDepth(a, b uint32, depth int) b
 			}
 		}
 		if !c.arena.checkBinaryOp(bopEq, pa, pb, 32) {
+			// 同じジェネリック基底から継承したメソッドは型引数によりシグネチャが変わる。
+			if c.sharedGenericProperty(ra, rb, k, pa, pb) {
+				if c.methodSignatures(pa) && c.methodSignatures(pb) {
+					continue
+				}
+				if c.arena.kinds[pa] == tkRecord && c.arena.kinds[pb] == tkRecord && depth < 4 && !c.recordsHaveDisjointPropDepth(pa, pb, depth+1) {
+					continue
+				}
+			}
 			return true
 		}
 	}
@@ -7616,4 +7644,96 @@ func (c *irModuleChecker) typeNodeRefsActiveTP(n *ast.Node, depth int) bool {
 		}
 	}
 	return false
+}
+
+// 明示的にoutと宣言された型引数だけを共変として比較する。
+func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
+	dst := c.interfaceInstances[b]
+	if dst.decl == nil || depth > 12 {
+		return false
+	}
+	if c.arena.kinds[a] == tkNominal && c.arena.dataB[a] != invalidIRID {
+		return c.covariantBase(c.arena.dataB[a], b, depth+1)
+	}
+	if c.arena.kinds[a] == tkUnion {
+		st, n := c.arena.dataA[a], c.arena.dataB[a]
+		for _, m := range c.arena.elems[st : st+n] {
+			if !c.arena.isSubtype(m, b, 32) && !c.covariantBase(m, b, depth+1) {
+				return false
+			}
+		}
+		return n > 0
+	}
+	src := c.interfaceInstances[a]
+	if src.decl == dst.decl && len(src.args) == len(dst.args) && len(src.args) == len(src.decl.TypeParameters()) {
+		for i, tp := range src.decl.TypeParameters() {
+			if !hasModifier(tp, ast.KindOutKeyword) || hasModifier(tp, ast.KindInKeyword) || !c.arena.isSubtype(src.args[i], dst.args[i], 32) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, base := range c.interfaceBases[a] {
+		if c.covariantBase(base, b, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *irModuleChecker) sharedGenericProperty(a, b, key, pa, pb uint32) bool {
+	for _, x := range c.interfaceBases[a] {
+		for _, y := range c.interfaceBases[b] {
+			dx, dy := c.interfaceInstances[x], c.interfaceInstances[y]
+			if dx.decl == nil || dx.decl != dy.decl || !c.openInterfaceArgs(dx, dy) {
+				continue
+			}
+			left, _, ok := c.arena.lookupProp(x, key, 16)
+			right, _, ok2 := c.arena.lookupProp(y, key, 16)
+			if ok && ok2 && left == pa && right == pb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *irModuleChecker) methodSignatures(t uint32) bool {
+	if c.arena.kinds[t] == tkFunction {
+		return c.arena.flags[t]&flagMethod != 0
+	}
+	if c.arena.kinds[t] != tkIntersection {
+		return false
+	}
+	st, n := c.arena.dataA[t], c.arena.dataB[t]
+	for _, m := range c.arena.elems[st : st+n] {
+		if c.arena.kinds[m] != tkFunction || c.arena.flags[m]&flagMethod == 0 {
+			return false
+		}
+	}
+	return n > 0
+}
+
+// 同じ宣言の具体化で、未確定の型引数だけが異なる場合に限る。
+func (c *irModuleChecker) openInterfaceArgs(a, b interfaceInstance) bool {
+	if len(a.args) != len(b.args) {
+		return false
+	}
+	for i, x := range a.args {
+		y := b.args[i]
+		if x == y {
+			continue
+		}
+		left, right := c.interfaceInstances[x], c.interfaceInstances[y]
+		if left.decl == nil || left.decl != right.decl || len(left.args) != len(right.args) {
+			return false
+		}
+		for j, u := range left.args {
+			v := right.args[j]
+			if u != v && !(c.arena.kinds[u] == tkTypeParam && c.arena.dataB[u] == invalidIRID) && !(c.arena.kinds[v] == tkTypeParam && c.arena.dataB[v] == invalidIRID) {
+				return false
+			}
+		}
+	}
+	return true
 }
