@@ -297,7 +297,7 @@ func (r request) analyze(fs vfs.FS) []report {
 			// The TS module verifier has stricter resolution assumptions.
 			o := program.Options()
 			tsForward := forward && o.Paths == nil && o.PathsBasePath == "" && o.JsxFactory == "" && o.JsxFragmentFactory == ""
-			return moduleDiagnostics(ctx, program, stats, enabled, tsForward, !r.reference && supportsNodeExports(config), r.changes, !r.reference)
+			return moduleDiagnostics(ctx, program, stats, forward, tsForward, !r.reference && supportsNodeExports(config), r.changes, !r.reference)
 		}
 	}
 	ds := compiler.GetDiagnosticsOfAnyProgram(context.Background(), program, nil, false, program.GetBindDiagnostics, semantic)

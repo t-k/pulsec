@@ -20,6 +20,8 @@ func (f *irFuncCtx) lowerExprInner(e *ast.Node, depth int) (uint32, bool) {
 		return 0, false
 	}
 	switch e.Kind {
+	case ast.KindJsxElement, ast.KindJsxSelfClosingElement:
+		return f.lowerIntrinsicJSX(e, depth)
 	case ast.KindParenthesizedExpression:
 		return f.lowerExpr(e.AsParenthesizedExpression().Expression, depth+1)
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
@@ -6980,7 +6982,7 @@ func (f *jsxScope) jsxProps(tag *ast.Node) (*ast.Node, string) {
 		}
 		return nil, ""
 	}
-	if name[0] < 'A' || name[0] > 'Z' {
+	if f.value == nil || name[0] < 'A' || name[0] > 'Z' {
 		return nil, ""
 	}
 	sym := f.value(name)
@@ -7135,7 +7137,7 @@ func (f *jsxScope) lowerJSX(e *ast.Node, depth int) (uint32, bool) {
 					inferred = actual
 				}
 				expected = inferred
-			} else if f.checker.GetTypeFromTypeNode(m.Type()) == f.element {
+			} else if f.checker != nil && f.checker.GetTypeFromTypeNode(m.Type()) == f.element {
 				expected = f.c.tObject
 			} else {
 				return 0, false

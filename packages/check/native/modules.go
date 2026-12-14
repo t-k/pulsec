@@ -241,12 +241,12 @@ func standardBindings(files []*ast.SourceFile) standardNames {
 }
 
 
-func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, independent, enabled, nodeExports bool, changes *affected, optimized bool) []*ast.Diagnostic {
+func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleStats, irEnabled, enabled, nodeExports bool, changes *affected, optimized bool) []*ast.Diagnostic {
 	files := p.SourceFiles()
 	augmented := map[*ast.SourceFile]bool{}
 	groups := map[*ast.SourceFile][]*ast.SourceFile{}
 	var names standardNames
-	if enabled || nodeExports {
+	if enabled || irEnabled || nodeExports {
 		names = standardBindings(files)
 		for _, f := range files {
 			for _, m := range f.ModuleAugmentations {
@@ -259,6 +259,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 						continue
 					}
 					enabled = false
+					irEnabled = false
 					nodeExports = false
 					break
 				}
@@ -268,7 +269,6 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			}
 		}
 	}
-	_ = independent
 	verified, _ := verifiedAugmentations(p, groups, augmented)
 	for target, augs := range groups {
 		if len(augs) > 0 && verified[augs[0]] {
@@ -325,7 +325,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 			handled[fi] = true
 			continue
 		}
-		if (enabled || nodeExports) && ast.IsExternalModule(f) && (strings.HasSuffix(f.FileName(), ".ts") || strings.HasSuffix(f.FileName(), ".tsx")) && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
+		if (enabled || irEnabled || nodeExports) && ast.IsExternalModule(f) && (strings.HasSuffix(f.FileName(), ".ts") || strings.HasSuffix(f.FileName(), ".tsx")) && !tspath.IsDeclarationFileName(f.FileName()) && len(f.BindDiagnostics()) == 0 {
 			// A group is verified atomically, so one contributor witnesses the group.
 			canForward := !augmented[f] || len(groups[f]) > 0 && verified[groups[f][0]]
 			nodes := f.Statements.Nodes

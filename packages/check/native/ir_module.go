@@ -213,6 +213,30 @@ type localTargetKey struct {
 	spec *ast.Node
 }
 
+// TSXの宣言ファイルはpathsやパッケージのtypesを含むコンパイラの解決結果を使う。
+func (c *irModuleChecker) importTarget(file *ast.SourceFile, spec *ast.Node, augmented map[*ast.SourceFile]bool) *ast.SourceFile {
+	if target := resolvedLocalTarget(c.program, file, spec, augmented, true); target != nil || c.file.ScriptKind != core.ScriptKindTSX || spec == nil || !ast.IsStringLiteral(spec) {
+		return target
+	}
+	if strings.HasSuffix(spec.Text(), ".ts") || strings.HasSuffix(spec.Text(), ".tsx") || strings.HasSuffix(spec.Text(), ".mts") || strings.HasSuffix(spec.Text(), ".cts") {
+		return nil
+	}
+	mod := c.program.GetResolvedModuleFromModuleSpecifier(file, spec)
+	if mod == nil || mod.ResolvedFileName == "" || mod.IsExternalLibraryImport || len(mod.ResolutionDiagnostics) != 0 || mod.OriginalPath != "" {
+		return nil
+	}
+	target := c.program.GetSourceFile(mod.ResolvedFileName)
+	if target == nil || target == file || !target.IsDeclarationFile || augmented[target] || target.Symbol == nil || !ast.IsExternalModule(target) || len(target.Diagnostics()) != 0 || len(target.BindDiagnostics()) != 0 {
+		return nil
+	}
+	for _, stmt := range target.Statements.Nodes {
+		if ast.IsExportAssignment(stmt) && stmt.AsExportAssignment().IsExportEquals {
+			return nil
+		}
+	}
+	return target
+}
+
 func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast.SourceFile {
 	key := localTargetKey{file, spec}
 	if target, ok := c.localTargets[key]; ok {
@@ -221,7 +245,7 @@ func (c *irModuleChecker) localTarget(file *ast.SourceFile, spec *ast.Node) *ast
 	if c.localTargets == nil {
 		c.localTargets = make(map[localTargetKey]*ast.SourceFile)
 	}
-	target := resolvedLocalTarget(c.program, file, spec, c.augmented, true)
+	target := c.importTarget(file, spec, c.augmented)
 	c.localTargets[key] = target
 	return target
 }
@@ -646,6 +670,10 @@ func (c *irModuleChecker) suppressesLine(node *ast.Node) bool {
 		return true
 	}
 	if _, isExp := c.expectErrorLines[line]; isExp {
+		// TSXでは未対応の式による失敗と実際の型エラーを区別できない。
+		if c.file.ScriptKind == core.ScriptKindTSX {
+			return false
+		}
 		c.expectErrorLines[line] = true
 		return true
 	}
@@ -1676,10 +1704,10 @@ func (c *irModuleChecker) loadImports() bool {
 		if imp.Attributes != nil {
 			return false
 		}
-		target := resolvedLocalTarget(c.program, c.file, imp.ModuleSpecifier, c.augmented, true)
+		target := c.localTarget(c.file, imp.ModuleSpecifier)
 		targetWasAugmented := false
 		if target == nil {
-			if cand := resolvedLocalTarget(c.program, c.file, imp.ModuleSpecifier, nil, true); cand != nil && c.augmented[cand] {
+			if cand := c.importTarget(c.file, imp.ModuleSpecifier, nil); cand != nil && c.augmented[cand] {
 				target = cand
 				targetWasAugmented = true
 			}
@@ -1742,6 +1770,7 @@ func (c *irModuleChecker) loadImports() bool {
 				return false
 			}
 			if targetWasAugmented && c.isSymbolAugmented(target, origName) {
+				irTrace(c.file, "augmented import %s from %s", origName, target.FileName())
 				return false
 			}
 			decl, declFile := c.resolveExportDecl(target, origName, 0)
@@ -1771,7 +1800,7 @@ func (c *irModuleChecker) isSymbolAugmented(target *ast.SourceFile, name string)
 			if stmt.Kind != ast.KindModuleDeclaration || !ast.IsStringLiteral(stmt.Name()) {
 				continue
 			}
-			modTarget := resolvedLocalTarget(c.program, sf, stmt.Name(), nil, true)
+			modTarget := c.importTarget(sf, stmt.Name(), nil)
 			if modTarget != target {
 				continue
 			}
@@ -3720,6 +3749,58 @@ func jsxImports(p *compiler.Program, file *ast.SourceFile, check *checker.Checke
 	return values, true
 }
 
+func closedJSXScope(ns *ast.Symbol) (*jsxScope, *ast.Node) {
+	if ns == nil || len(ns.Declarations) != 1 || ns.Flags&ast.SymbolFlagsModule == 0 {
+		return nil, nil
+	}
+	for key := range ns.Exports {
+		switch key {
+		case "Element", "IntrinsicElements", "ElementChildrenAttribute":
+		default:
+			return nil, nil
+		}
+	}
+	el := jsxInterface(ns.Exports["Element"])
+	if el == nil {
+		return nil, nil
+	}
+	scope := &jsxScope{intrinsic: jsxInterface(ns.Exports["IntrinsicElements"])}
+	if sym := ns.Exports["ElementChildrenAttribute"]; sym != nil {
+		d := jsxInterface(sym)
+		if d == nil || len(d.Members()) != 1 || d.Members()[0].Kind != ast.KindPropertySignature || !ast.IsIdentifier(d.Members()[0].Name()) || d.Members()[0].Name().Text() != "children" {
+			return nil, nil
+		}
+		scope.children = true
+	}
+	return scope, el
+}
+
+// 宣言ファイルのファクトリに直接定義されたJSX名前空間をバインダの情報から検証する。
+func (f *irFuncCtx) lowerIntrinsicJSX(e *ast.Node, depth int) (uint32, bool) {
+	c := f.c
+	o := c.program.Options()
+	name := o.JsxFactory
+	decl, file := c.imported[name], c.importFile[name]
+	if o.Jsx != core.JsxEmitReact || name == "" || f.vars[name] != nil || c.importTypeOnly[name] || decl == nil || !ast.IsFunctionDeclaration(decl) || decl.Name() == nil || file == nil || !file.IsDeclarationFile || c.augmented[file] || strings.Contains(c.file.Text(), "@jsx") {
+		return 0, false
+	}
+	factory := file.Symbol.Exports[decl.Name().Text()]
+	if factory == nil || factory.Flags&ast.SymbolFlagsFunction == 0 {
+		return 0, false
+	}
+	ns := factory.Exports["JSX"]
+	scope, el := closedJSXScope(ns)
+	if el == nil || scope.intrinsic == nil {
+		return 0, false
+	}
+	scope.c = c
+	if _, ok := scope.lowerJSX(e, depth); !ok {
+		return 0, false
+	}
+	c.importUsed[name] = true
+	return c.lowerInterface(file, el, depth+1)
+}
+
 func verifyJSXConstants(ctx context.Context, p *compiler.Program, file *ast.SourceFile, names standardNames) bool {
 	check, release := p.GetTypeCheckerForFileExclusive(ctx, file)
 	defer release()
@@ -3744,34 +3825,14 @@ func verifyJSXConstants(ctx context.Context, p *compiler.Program, file *ast.Sour
 	if ns == nil {
 		ns = check.GetGlobalSymbol("JSX", ast.SymbolFlagsNamespace, nil)
 	}
-	if ns == nil || len(ns.Declarations) != 1 || ns.Flags&ast.SymbolFlagsModule == 0 {
-		return false
-	}
-	for key := range ns.Exports {
-		switch key {
-		case "Element", "IntrinsicElements", "ElementChildrenAttribute":
-		default:
-			return false
-		}
-	}
-	el := jsxInterface(ns.Exports["Element"])
+	scope, el := closedJSXScope(ns)
 	if el == nil {
 		return false
 	}
-	scope := &jsxScope{
-		value:     value,
-		checker:   check,
-		intrinsic: jsxInterface(ns.Exports["IntrinsicElements"]),
-		element:   check.GetDeclaredTypeOfSymbol(ns.Exports["Element"]),
-		fragment:  value(p.Options().JsxFragmentFactory) != nil,
-	}
-	if sym := ns.Exports["ElementChildrenAttribute"]; sym != nil {
-		d := jsxInterface(sym)
-		if d == nil || len(d.Members()) != 1 || d.Members()[0].Kind != ast.KindPropertySignature || !ast.IsIdentifier(d.Members()[0].Name()) || d.Members()[0].Name().Text() != "children" {
-			return false
-		}
-		scope.children = true
-	}
+	scope.value = value
+	scope.checker = check
+	scope.element = check.GetDeclaredTypeOfSymbol(ns.Exports["Element"])
+	scope.fragment = value(p.Options().JsxFragmentFactory) != nil
 	c := newIRModuleChecker(p, file, nil, names)
 	defer c.releaseArena()
 	scope.c = c
