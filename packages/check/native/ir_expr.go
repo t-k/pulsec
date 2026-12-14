@@ -3530,15 +3530,22 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			[]uint8{flagOptional, flagOptional, flagOptional, flagOptional},
 		)
 		if ne.Arguments != nil {
+			if len(ne.Arguments.Nodes) > 2 {
+				return 0, false
+			}
 			for i, a := range ne.Arguments.Nodes {
+				var argT uint32
 				var okA bool
 				if i == 0 {
-					_, okA = f.lowerExprWithHint(a, sinkHint, depth+1)
+					argT, okA = f.lowerExprWithHint(a, sinkHint, depth+1)
+					if !okA || !f.c.arena.isSubtype(argT, sinkHint, 32) {
+						return 0, false
+					}
 				} else {
-					_, okA = f.lowerExpr(a, depth+1)
-				}
-				if !okA {
-					return 0, false
+					argT, okA = f.lowerExpr(a, depth+1)
+					if !okA || !f.c.arena.isSubtype(argT, f.c.tObject, 32) {
+						return 0, false
+					}
 				}
 			}
 		}
@@ -3578,10 +3585,13 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 			},
 			[]uint8{0, 0, 0, flagReadonly},
 		)
-		if ne.Arguments != nil && len(ne.Arguments.Nodes) >= 1 && ne.Arguments.Nodes[0].Kind == ast.KindObjectLiteralExpression {
+		if ne.Arguments != nil && len(ne.Arguments.Nodes) > 0 {
+			if len(ne.Arguments.Nodes) > 3 || ne.Arguments.Nodes[0].Kind != ast.KindObjectLiteralExpression {
+				return 0, false
+			}
 			for _, prop := range ne.Arguments.Nodes[0].Properties() {
 				if prop.Name() == nil || !ast.IsIdentifier(prop.Name()) {
-					continue
+					return 0, false
 				}
 				pn := prop.Name().Text()
 				var fnNode *ast.Node
@@ -3600,10 +3610,14 @@ func (f *irFuncCtx) lowerNewExprWithHint(ne *ast.NewExpression, hintTID uint32, 
 					if _, ok := f.lowerFuncExprContextual(fnNode, ep, depth+1); !ok {
 						return 0, false
 					}
-				} else if prop.Kind == ast.KindPropertyAssignment {
-					if _, ok := f.lowerExpr(prop.Initializer(), depth+1); !ok {
-						return 0, false
-					}
+				} else {
+					return 0, false
+				}
+			}
+			for _, extra := range ne.Arguments.Nodes[1:] {
+				et, okE := f.lowerExpr(extra, depth+1)
+				if !okE || !f.c.arena.isSubtype(et, f.c.tObject, 32) {
+					return 0, false
 				}
 			}
 		}
@@ -4389,13 +4403,27 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				int(recvT) < len(f.c.arena.kinds) && f.c.arena.kinds[recvT] == tkNominal &&
 				f.c.nominals["ReadableStream"] != 0 && f.c.arena.dataA[recvT] == f.c.nominals["ReadableStream"] {
 				if trT, okT := f.lowerExpr(ce.Arguments.Nodes[0], depth+1); okT {
-					if outReadable, okOut := f.c.lookupProp(trT, "readable"); okOut {
-						if len(ce.Arguments.Nodes) == 2 {
-							if _, okO := f.lowerExpr(ce.Arguments.Nodes[1], depth+1); !okO {
-								return 0, false
+					outReadable, okOut := f.c.lookupProp(trT, "readable")
+					inWritable, okW := f.c.lookupProp(trT, "writable")
+					if okOut && okW && int(inWritable) < len(f.c.arena.kinds) && f.c.arena.kinds[inWritable] == tkNominal &&
+						f.c.nominals["WritableStream"] != 0 && f.c.arena.dataA[inWritable] == f.c.nominals["WritableStream"] {
+						rsElem := uint32(f.c.arena.masks[recvT])
+						wsElem := uint32(f.c.arena.masks[inWritable])
+						elemOK := rsElem == invalidIRID || wsElem == invalidIRID || f.c.arena.isSubtype(rsElem, wsElem, 32)
+						if elemOK {
+							if len(ce.Arguments.Nodes) == 2 {
+								optT, okO := f.lowerExpr(ce.Arguments.Nodes[1], depth+1)
+								pipeOpts := f.c.addRecord(
+									[]string{"preventClose", "preventAbort", "preventCancel", "signal"},
+									[]uint32{f.c.tBoolean, f.c.tBoolean, f.c.tBoolean, f.c.tObject},
+									[]uint8{flagOptional, flagOptional, flagOptional, flagOptional},
+								)
+								if !okO || !f.c.arena.isSubtype(optT, pipeOpts, 32) {
+									return 0, false
+								}
 							}
+							return outReadable, true
 						}
-						return outReadable, true
 					}
 				}
 			}
@@ -4414,6 +4442,10 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								cbT, okCB = f.lowerFuncExprContextualSync(cbArg, []uint32{elT, f.c.tNumber, thisArgT}, true, depth+1)
 							} else {
 								cbT, okCB = f.lowerExpr(cbArg, depth+1)
+								expectedCb := f.c.addFuncType([]uint32{elT, f.c.tNumber, thisArgT}, 1, f.c.tAny, false)
+								if okCB && !f.c.arena.isSubtype(cbT, expectedCb, 32) {
+									return 0, false
+								}
 							}
 							if okCB && int(cbT) < len(f.c.arena.kinds) && f.c.arena.kinds[cbT] == tkFunction {
 								cbRet := f.c.arena.elems[f.c.arena.dataA[cbT]+f.c.arena.dataB[cbT]]
@@ -6089,7 +6121,9 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							at, okA := f.lowerExprWithHint(a, hint, depth+1)
 							f.pendingConstTID = prevPending
 							if !okA {
-								irTrace(f.c.file, "generic call allKnownUpfront arg[%d] failed: fn=%s hint=%d(k=%d)", ai, fnName, hint, f.c.arena.kinds[hint])
+								if irTraceEnabled && int(hint) < len(f.c.arena.kinds) {
+									irTrace(f.c.file, "generic call allKnownUpfront arg[%d] failed: fn=%s hint=%d(k=%d)", ai, fnName, hint, f.c.arena.kinds[hint])
+								}
 								sigOK = false
 								break
 							}
@@ -6396,7 +6430,8 @@ fallbackCall:
 				}
 				if !isOptChain && len(args) == 1 && len(f.c.fnTypeParams[effCalleeT]) == 0 && f.c.arena.kinds[effCalleeT] == tkFunction && f.c.arena.dataB[effCalleeT] == 1 {
 					p := f.c.arena.elems[f.c.arena.dataA[effCalleeT]]
-					if st == p || (int(effSt) < len(f.c.arena.kinds) && f.c.arena.kinds[effSt] == tkArray && f.c.arena.isSubtype(f.c.arena.dataA[effSt], p, 32)) {
+					stIsIter := int(effSt) < len(f.c.arena.kinds) && (f.c.arena.kinds[effSt] == tkArray || f.c.arena.kinds[effSt] == tkTuple)
+					if stIsIter && (st == p || (f.c.arena.kinds[effSt] == tkArray && f.c.arena.isSubtype(f.c.arena.dataA[effSt], p, 32))) {
 						return f.c.arena.elems[f.c.arena.dataA[effCalleeT]+1], true
 					}
 				}

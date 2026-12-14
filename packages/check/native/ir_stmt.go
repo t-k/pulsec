@@ -1202,6 +1202,18 @@ func (f *irFuncCtx) lowerStmtInner(s *ast.Node, depth int) (bool, bool) {
 			f.widenLoopMutatedVars(s)
 			ok = runForOfBody()
 		}
+		if ast.IsIdentifier(fos.Initializer) {
+			if v := f.vars[fos.Initializer.Text()]; v != nil {
+				if st, existed := preLoop[fos.Initializer.Text()]; existed {
+					v.uninit = st.uninit
+					joined := f.c.addUnion(st.flowTID, v.flowTID)
+					if joined != v.flowTID {
+						v.flowTID = joined
+						f.prog.emit(opNarrow, v.slot, joined, 0)
+					}
+				}
+			}
+		}
 		f.prog.emit(opSetReachable, 1, 0, 0)
 		return ok, false
 	case ast.KindForInStatement:
@@ -3566,7 +3578,7 @@ func (f *irFuncCtx) narrowLiteralNeq(ident, lit *ast.Node) {
 		dg := v.destructuredUnion
 		if discProp := dg.bindings[ident.Text()]; discProp != "" && !strings.HasPrefix(discProp, "#") &&
 			int(dg.unionTID) < len(f.c.arena.kinds) && f.c.arena.kinds[dg.unionTID] == tkUnion {
-			if srcV := f.vars[dg.srcVar]; srcV != nil {
+			if srcV := f.vars[dg.srcVar]; srcV != nil && !srcV.mutable && srcV.flowTID == dg.unionTID {
 				ust, ucnt := f.c.arena.dataA[dg.unionTID], f.c.arena.dataB[dg.unionTID]
 				var kept []uint32
 				for ui := uint32(0); ui < ucnt; ui++ {
@@ -3663,7 +3675,7 @@ func (f *irFuncCtx) narrowLiteralCmp(ident, lit *ast.Node) {
 		dg := v.destructuredUnion
 		if discProp := dg.bindings[ident.Text()]; discProp != "" && !strings.HasPrefix(discProp, "#") &&
 			int(dg.unionTID) < len(f.c.arena.kinds) && f.c.arena.kinds[dg.unionTID] == tkUnion {
-			if srcV := f.vars[dg.srcVar]; srcV != nil {
+			if srcV := f.vars[dg.srcVar]; srcV != nil && !srcV.mutable && srcV.flowTID == dg.unionTID {
 				ust, ucnt := f.c.arena.dataA[dg.unionTID], f.c.arena.dataB[dg.unionTID]
 				var kept []uint32
 				for ui := uint32(0); ui < ucnt; ui++ {

@@ -868,7 +868,13 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 					continue
 				}
 				if int(em) < len(c.arena.kinds) && c.arena.kinds[em] == tkNominal && c.arena.dataB[em] == invalidIRID && c.nominals["Promise"] != 0 && c.arena.dataA[em] == c.nominals["Promise"] {
-					if _, _, okT := c.arena.lookupProp(instRec, c.internKey("then"), 16); okT {
+					thenT, _, okT := c.arena.lookupProp(instRec, c.internKey("then"), 16)
+					catchT, _, okC := c.arena.lookupProp(instRec, c.internKey("catch"), 16)
+					finT, _, okF := c.arena.lookupProp(instRec, c.internKey("finally"), 16)
+					if okT && okC && okF &&
+						int(thenT) < len(c.arena.kinds) && c.arena.kinds[thenT] == tkFunction &&
+						int(catchT) < len(c.arena.kinds) && c.arena.kinds[catchT] == tkFunction &&
+						int(finT) < len(c.arena.kinds) && c.arena.kinds[finT] == tkFunction {
 						instRec = c.addIntersection(instRec, em)
 						c.arena.patchDataB(nomTID, instRec)
 						c.arena.addFlags(nomTID, flagAlias)
@@ -1142,7 +1148,7 @@ func (c *irModuleChecker) checkClassDeclNamed(cls *ast.Node, name string) bool {
 			nextSlot := uint32(1)
 			for _, p := range m.Parameters() {
 				if p.Name().Kind == ast.KindObjectBindingPattern && p.QuestionToken() == nil {
-					if p.Type() == nil && len(p.Name().AsBindingPattern().Elements.Nodes) == 0 {
+					if p.Type() == nil && len(p.Name().AsBindingPattern().Elements.Nodes) == 0 && p.Initializer() == nil {
 						continue
 					}
 					if p.Type() == nil {

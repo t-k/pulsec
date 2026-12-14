@@ -2504,9 +2504,11 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 			if init.Kind == ast.KindConditionalExpression && decl.Type() == nil {
 				ce := init.AsConditionalExpression()
 				if ce.WhenTrue.Kind == ast.KindArrayLiteralExpression && ce.WhenFalse.Kind == ast.KindArrayLiteralExpression {
-					t := c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
-					c.valCache[decl] = t
-					return t, true
+					if len(ce.WhenTrue.AsArrayLiteralExpression().Elements.Nodes) == 0 && len(ce.WhenFalse.AsArrayLiteralExpression().Elements.Nodes) == 0 {
+						t := c.arena.addNode(tkArray, 0, 0, c.tNever, 0)
+						c.valCache[decl] = t
+						return t, true
+					}
 				}
 			}
 			if ast.IsStringLiteral(init) {
@@ -3428,14 +3430,21 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 	var tid uint32
 	switch name {
 	case "Array":
-		arrMapCall := c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true)
+		arrAnyArr := c.arena.addNode(tkArray, 0, 0, c.tAny, 0)
+		arrCb := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tAny}, 0, c.tAny, false)
+		arrCbCall := c.addFuncType([]uint32{c.tAny, arrCb}, 2, arrAnyArr, false)
+		arrCbMethod := c.addIntersection(
+			c.addRecord([]string{"call", "apply"}, []uint32{arrCbCall, c.addFuncType([]uint32{c.tAny, c.tAny}, 1, arrAnyArr, false)}, []uint8{0, 0}),
+			c.addFuncType([]uint32{arrCb}, 1, arrAnyArr, false),
+		)
+		arrSliceCall := c.addFuncType([]uint32{c.tAny, c.tAny}, 1, arrAnyArr, true)
 		arrProtoMethod := c.addIntersection(
-			c.addRecord([]string{"call", "apply"}, []uint32{arrMapCall, c.addFuncType([]uint32{c.tAny, c.tAny}, 1, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), false)}, []uint8{0, 0}),
-			c.addFuncType([]uint32{c.tAny}, 0, c.arena.addNode(tkArray, 0, 0, c.tAny, 0), true),
+			c.addRecord([]string{"call", "apply"}, []uint32{arrSliceCall, c.addFuncType([]uint32{c.tAny, c.tAny}, 1, arrAnyArr, false)}, []uint8{0, 0}),
+			c.addFuncType([]uint32{c.tAny}, 0, arrAnyArr, true),
 		)
 		arrProto := c.addRecord(
 			[]string{"map", "slice", "filter", "forEach", "push", "concat"},
-			[]uint32{arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod, arrProtoMethod},
+			[]uint32{arrCbMethod, arrProtoMethod, arrCbMethod, arrCbMethod, arrProtoMethod, arrProtoMethod},
 			make([]uint8, 6),
 		)
 		arrRec := c.addRecord(
@@ -4036,7 +4045,7 @@ func (c *irModuleChecker) checkFunctionDecl(fn *ast.Node) bool {
 		thisTID:              fnThisTID,
 	}
 	ok, stopped := ctx.lowerBlock(fn.Body().Statements(), 0)
-	if !ok || (!inferRet && !stopped && !isGen && expectedRet != c.tVoid && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
+	if !ok || (!inferRet && !stopped && expectedRet != c.tVoid && expectedRet != c.tAny && !c.arena.isSubtype(c.tUndefined, expectedRet, 32)) {
 		return false
 	}
 	okRun := c.runProgram(&prog, nextSlot, 32)
