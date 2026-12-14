@@ -3322,9 +3322,10 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 				return c.makeSetType(vt), true
 			}
 		}
-	case "ObjectConstructor":
+	case "ObjectConstructor", "NumberConstructor", "ArrayConstructor", "StringConstructor", "BooleanConstructor",
+		"DateConstructor", "RegExpConstructor", "ErrorConstructor", "PromiseConstructor", "FunctionConstructor", "SymbolConstructor":
 		if len(typeArgs) == 0 {
-			return c.lookupBuiltinGlobal("Object")
+			return c.lookupBuiltinGlobal(strings.TrimSuffix(name, "Constructor"))
 		}
 	case "ThisType":
 		if len(typeArgs) == 1 {
@@ -4612,6 +4613,9 @@ func collectStringLiteralKeys(n *ast.Node) (map[string]bool, bool) {
 }
 
 func (c *irModuleChecker) resolveAmbientDecl(name string) (*ast.Node, *ast.SourceFile) {
+	if c.sharedAmb != nil {
+		return c.sharedAmb.lookup(c.program, name)
+	}
 	if c.ambientDecls == nil {
 		c.ambientDecls = map[string]*ast.Node{}
 		c.ambientFiles = map[string]*ast.SourceFile{}
@@ -5377,6 +5381,54 @@ func (c *irModuleChecker) resolveLocalNamespaceMember(f *ast.SourceFile, nsName,
 	for _, s := range body.AsModuleBlock().Statements.Nodes {
 		if (s.Kind == ast.KindInterfaceDeclaration || s.Kind == ast.KindTypeAliasDeclaration) && s.Name() != nil && s.Name().Text() == memberName {
 			return s, nsFile
+		}
+	}
+	return nil, nil
+}
+
+func (c *irModuleChecker) resolveLocalNamespaceValueMember(f *ast.SourceFile, nsName, memberName string) (*ast.Node, *ast.SourceFile) {
+	if f == nil {
+		return nil, nil
+	}
+	var nsDecl *ast.Node
+	nsFile := f
+	if sym := f.Locals[nsName]; sym != nil {
+		for _, d := range sym.Declarations {
+			if d.Kind == ast.KindModuleDeclaration {
+				nsDecl = d
+				break
+			}
+			if ast.IsImportSpecifier(d) {
+				impDecl := d.Parent.Parent.Parent
+				if ast.IsImportDeclaration(impDecl) {
+					if target := resolvedLocalTarget(c.program, f, impDecl.AsImportDeclaration().ModuleSpecifier, c.augmented, true); target != nil {
+						if exp, ef := c.resolveExportDecl(target, originalName(d), 0); exp != nil && exp.Kind == ast.KindModuleDeclaration {
+							nsDecl = exp
+							nsFile = ef
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if nsDecl == nil {
+		return nil, nil
+	}
+	body := nsDecl.AsModuleDeclaration().Body
+	if body == nil || body.Kind != ast.KindModuleBlock {
+		return nil, nil
+	}
+	for _, s := range body.AsModuleBlock().Statements.Nodes {
+		if s.Kind == ast.KindFunctionDeclaration && s.Name() != nil && s.Name().Text() == memberName {
+			return s, nsFile
+		}
+		if s.Kind == ast.KindVariableStatement {
+			for _, vd := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+				if ast.IsIdentifier(vd.Name()) && vd.Name().Text() == memberName {
+					return vd, nsFile
+				}
+			}
 		}
 	}
 	return nil, nil

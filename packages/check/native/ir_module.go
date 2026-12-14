@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/compiler"
@@ -110,6 +111,7 @@ type irModuleChecker struct {
 	builtinTypeCache     map[string]uint32
 	classDefaultCache    map[*ast.Node]uint32
 	classInfos     map[string]*irClassInfo
+	sharedAmb      *sharedAmbientIndex
 	ambientDecls   map[string]*ast.Node
 	ambientFiles   map[string]*ast.SourceFile
 	currentThisTID uint32
@@ -313,7 +315,35 @@ func (c *irModuleChecker) suppressesLine(node *ast.Node) bool {
 // irVerifiedModule is the unified verified-IR checker entry point backed by
 // PulsecTypeSets + PulsecTypeFlow + PulsecTypeIR + PulsecTypeOps + PulsecStmtCheck
 // (F*/Pulse/KaRaMeL/C-with-PAL/CBMC).
-func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames) bool {
+type sharedAmbientIndex struct {
+	once  sync.Once
+	decls map[string]*ast.Node
+	files map[string]*ast.SourceFile
+}
+
+func (s *sharedAmbientIndex) lookup(p *compiler.Program, name string) (*ast.Node, *ast.SourceFile) {
+	s.once.Do(func() {
+		s.decls = make(map[string]*ast.Node, 2048)
+		s.files = make(map[string]*ast.SourceFile, 2048)
+		for _, sf := range p.GetSourceFiles() {
+			if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
+				continue
+			}
+			for _, stmt := range sf.Statements.Nodes {
+				if (stmt.Kind == ast.KindInterfaceDeclaration || stmt.Kind == ast.KindTypeAliasDeclaration) && stmt.Name() != nil {
+					n := stmt.Name().Text()
+					if s.decls[n] == nil {
+						s.decls[n] = stmt
+						s.files[n] = sf
+					}
+				}
+			}
+		}
+	})
+	return s.decls[name], s.files[name]
+}
+
+func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast.SourceFile]bool, names standardNames, sharedAmb *sharedAmbientIndex) bool {
 	if f == nil || f.IsDeclarationFile || augmented[f] || names.globals == nil {
 		return false
 	}
@@ -394,6 +424,7 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 		}
 	}
 	c := newIRModuleChecker(p, f, augmented, names)
+	c.sharedAmb = sharedAmb
 	for _, d := range f.CommentDirectives {
 		line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(f, d.Loc.End())
 		switch d.Kind {
@@ -2294,6 +2325,40 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 			if !c.checkTopLevelVarStmt(stmt, modCtx, reqUse) {
 				return false
 			}
+		}
+	}
+	if !isAmbient {
+		var nsKeys, nsTIDs []uint32
+		var nsFlags []uint8
+		for _, stmt := range nsValStmts {
+			if !hasModifier(stmt, ast.KindExportKeyword) {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindFunctionDeclaration:
+				if stmt.Name() != nil && ast.IsIdentifier(stmt.Name()) {
+					nm := stmt.Name().Text()
+					if tid, ok := c.moduleVals[nm]; ok {
+						nsKeys = append(nsKeys, c.internKey(nm))
+						nsTIDs = append(nsTIDs, tid)
+						nsFlags = append(nsFlags, 0)
+					}
+				}
+			case ast.KindVariableStatement:
+				for _, d := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if ast.IsIdentifier(d.Name()) {
+						nm := d.Name().Text()
+						if tid, ok := c.moduleVals[nm]; ok {
+							nsKeys = append(nsKeys, c.internKey(nm))
+							nsTIDs = append(nsTIDs, tid)
+							nsFlags = append(nsFlags, 0)
+						}
+					}
+				}
+			}
+		}
+		if len(nsKeys) > 0 {
+			savedVals[decl.Name().Text()] = c.addRecordKeys(nsKeys, nsTIDs, nsFlags)
 		}
 	}
 	return true

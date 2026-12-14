@@ -558,60 +558,120 @@ PulsecTypeOps_is_subtype_coind(
     }
     else if (ka == 6U && kb == 6U)
     {
+      bool src_has_rest = ((uint32_t)fa & 4U & 0xFFU) != 0U;
+      bool dst_has_rest = ((uint32_t)fb & 4U & 0xFFU) != 0U;
       bool dst_has_opt = ((uint32_t)fb & 2U & 0xFFU) != 0U;
-      bool len_ok = dst_has_opt ? mb <= (uint64_t)da2 && da2 <= db2 : da2 == db2;
       if
       (
-        !PulsecTypeOps_readonly_compat(fa, fb) || !len_ok ||
-          !PulsecTypeOps_range_fits(da1,
-            da2,
+        !PulsecTypeOps_readonly_compat(fa, fb) || !PulsecTypeOps_range_fits(da1, da2, n_elems) ||
+          !PulsecTypeOps_range_fits(db1,
+            db2,
             n_elems)
-        || !PulsecTypeOps_range_fits(db1, db2, n_elems)
       )
         return false;
+      else if (dst_has_rest && !src_has_rest && db2 >= 1U)
+      {
+        uint32_t fixed = db2 - 1U;
+        uint32_t rest_tid = elems[(size_t)(db1 + fixed)];
+        bool min_ok = dst_has_opt ? mb <= (uint64_t)da2 : da2 >= fixed;
+        if (!min_ok || !PulsecTypeOps_valid_type_id(rest_tid, n_types))
+          return false;
+        else
+        {
+          uint8_t rk = kinds[(size_t)rest_tid];
+          uint32_t __anf0 = rk == 5U ? data_a[(size_t)rest_tid] : rest_tid;
+          uint32_t i = 0U;
+          bool all_ok = true;
+          while (true)
+          {
+            uint32_t __anf1 = i;
+            bool __anf010 = all_ok;
+            if (!(__anf1 < da2 && __anf010))
+              break;
+            uint32_t cur = i;
+            uint32_t se = elems[(size_t)(da1 + cur)];
+            uint32_t __anf01 = cur < fixed ? elems[(size_t)(db1 + cur)] : __anf0;
+            bool
+            ok =
+              PulsecTypeOps_is_subtype_coind(kinds,
+                flags,
+                masks,
+                data_a,
+                data_b,
+                elems,
+                prop_keys,
+                prop_types,
+                prop_flags,
+                n_types,
+                n_elems,
+                n_props,
+                se,
+                __anf01,
+                co_s1,
+                co_d1,
+                co_s2,
+                co_d2,
+                co_s3,
+                co_d3,
+                co_s4,
+                co_d4,
+                next_fuel);
+            if (!ok)
+              all_ok = false;
+            i = cur + 1U;
+          }
+          return all_ok;
+        }
+      }
       else
       {
-        uint32_t i = 0U;
-        bool all_ok = true;
-        while (true)
+        bool len_ok = dst_has_opt ? mb <= (uint64_t)da2 && da2 <= db2 : da2 == db2;
+        if (!len_ok)
+          return false;
+        else
         {
-          uint32_t __anf1 = i;
-          bool __anf0 = all_ok;
-          if (!(__anf1 < da2 && __anf0))
-            break;
-          uint32_t cur = i;
-          uint32_t se = elems[(size_t)(da1 + cur)];
-          uint32_t de = elems[(size_t)(db1 + cur)];
-          bool
-          ok =
-            PulsecTypeOps_is_subtype_coind(kinds,
-              flags,
-              masks,
-              data_a,
-              data_b,
-              elems,
-              prop_keys,
-              prop_types,
-              prop_flags,
-              n_types,
-              n_elems,
-              n_props,
-              se,
-              de,
-              co_s1,
-              co_d1,
-              co_s2,
-              co_d2,
-              co_s3,
-              co_d3,
-              co_s4,
-              co_d4,
-              next_fuel);
-          if (!ok)
-            all_ok = false;
-          i = cur + 1U;
+          uint32_t i = 0U;
+          bool all_ok = true;
+          while (true)
+          {
+            uint32_t __anf1 = i;
+            bool __anf0 = all_ok;
+            if (!(__anf1 < da2 && __anf0))
+              break;
+            uint32_t cur = i;
+            uint32_t se = elems[(size_t)(da1 + cur)];
+            uint32_t de = elems[(size_t)(db1 + cur)];
+            bool
+            ok =
+              PulsecTypeOps_is_subtype_coind(kinds,
+                flags,
+                masks,
+                data_a,
+                data_b,
+                elems,
+                prop_keys,
+                prop_types,
+                prop_flags,
+                n_types,
+                n_elems,
+                n_props,
+                se,
+                de,
+                co_s1,
+                co_d1,
+                co_s2,
+                co_d2,
+                co_s3,
+                co_d3,
+                co_s4,
+                co_d4,
+                next_fuel);
+            if (!ok)
+              all_ok = false;
+            i = cur + 1U;
+          }
+          return all_ok;
         }
-        return all_ok;
       }
     }
     else if (ka == 9U && kb == 9U)

@@ -368,37 +368,79 @@ fn rec is_subtype_coind
         !all_ok
       }
     } else if (ka = tk_tuple && kb = tk_tuple) {
+      let src_has_rest = U8.logand fa flag_rest <> 0uy;
+      let dst_has_rest = U8.logand fb flag_rest <> 0uy;
       let dst_has_opt = U8.logand fb flag_optional <> 0uy;
-      let len_ok =
-        if dst_has_opt then
-          U64.lte mb (FStar.Int.Cast.uint32_to_uint64 da2) && U32.lte da2 db2
-        else
-          da2 = db2;
-      if (not (readonly_compat fa fb) || not len_ok || not (range_fits da1 da2 n_elems) || not (range_fits db1 db2 n_elems)) {
+      if (not (readonly_compat fa fb) || not (range_fits da1 da2 n_elems) || not (range_fits db1 db2 n_elems)) {
         false
-      } else {
-        let mut i = 0ul;
-        let mut all_ok = true;
-        while (U32.lt !i da2 && !all_ok)
-        invariant exists* (vi:U32.t) (vok:bool).
-          pts_to i vi ** pts_to all_ok vok **
-          pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
-          pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
-          pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
-          pure (U32.v vi <= U32.v da2)
-        decreases (U32.v da2 - U32.v !i)
-        {
-          let cur = !i;
-          let se = elems.(Size.uint32_to_sizet (U32.add da1 cur));
-          let de = elems.(Size.uint32_to_sizet (U32.add db1 cur));
-          let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
-                                    n_types n_elems n_props se de co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
-          if (not ok) {
-            all_ok := false;
+      } else if (dst_has_rest && not src_has_rest && U32.gte db2 1ul) {
+        let fixed = U32.sub db2 1ul;
+        let rest_tid = elems.(Size.uint32_to_sizet (U32.add db1 fixed));
+        let min_ok =
+          if dst_has_opt then
+            U64.lte mb (FStar.Int.Cast.uint32_to_uint64 da2)
+          else
+            U32.gte da2 fixed;
+        if (not min_ok || not (valid_type_id rest_tid n_types)) {
+          false
+        } else {
+          let rk = kinds.(Size.uint32_to_sizet rest_tid);
+          let rest_elem = if rk = tk_array then data_a.(Size.uint32_to_sizet rest_tid) else rest_tid;
+          let mut i = 0ul;
+          let mut all_ok = true;
+          while (U32.lt !i da2 && !all_ok)
+          invariant exists* (vi:U32.t) (vok:bool).
+            pts_to i vi ** pts_to all_ok vok **
+            pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+            pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+            pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+            pure (U32.v vi <= U32.v da2)
+          decreases (U32.v da2 - U32.v !i)
+          {
+            let cur = !i;
+            let se = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+            let de = if U32.lt cur fixed then elems.(Size.uint32_to_sizet (U32.add db1 cur)) else rest_elem;
+            let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                      n_types n_elems n_props se de co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
+            if (not ok) {
+              all_ok := false;
+            };
+            i := U32.add cur 1ul;
           };
-          i := U32.add cur 1ul;
-        };
-        !all_ok
+          !all_ok
+        }
+      } else {
+        let len_ok =
+          if dst_has_opt then
+            U64.lte mb (FStar.Int.Cast.uint32_to_uint64 da2) && U32.lte da2 db2
+          else
+            da2 = db2;
+        if (not len_ok) {
+          false
+        } else {
+          let mut i = 0ul;
+          let mut all_ok = true;
+          while (U32.lt !i da2 && !all_ok)
+          invariant exists* (vi:U32.t) (vok:bool).
+            pts_to i vi ** pts_to all_ok vok **
+            pts_to kinds #p_k s_k ** pts_to flags #p_f s_f ** pts_to masks #p_m s_m **
+            pts_to data_a #p_a s_a ** pts_to data_b #p_b s_b ** pts_to elems #p_e s_e **
+            pts_to prop_keys #p_pk s_pk ** pts_to prop_types #p_pt s_pt ** pts_to prop_flags #p_pf s_pf **
+            pure (U32.v vi <= U32.v da2)
+          decreases (U32.v da2 - U32.v !i)
+          {
+            let cur = !i;
+            let se = elems.(Size.uint32_to_sizet (U32.add da1 cur));
+            let de = elems.(Size.uint32_to_sizet (U32.add db1 cur));
+            let ok = is_subtype_coind kinds flags masks data_a data_b elems prop_keys prop_types prop_flags
+                                      n_types n_elems n_props se de co_s1 co_d1 co_s2 co_d2 co_s3 co_d3 co_s4 co_d4 next_fuel;
+            if (not ok) {
+              all_ok := false;
+            };
+            i := U32.add cur 1ul;
+          };
+          !all_ok
+        }
       }
     } else if (ka = tk_record && kb = tk_record) {
       if (not (range_fits da1 da2 n_props) || not (range_fits db1 db2 n_props)) {

@@ -344,6 +344,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 	var irWall time.Duration
 	var irTimes []time.Duration
 	if len(irCands) > 0 {
+		var sharedAmb sharedAmbientIndex
 		// Schedule largest source files first (LPT) to minimize parallel tail latency.
 		if len(irCands) > 1 {
 			sort.Slice(irCands, func(i, j int) bool {
@@ -367,7 +368,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 				if profileEnabled {
 					t0 = time.Now()
 				}
-				irCands[i].ok = irVerifiedModule(p, irCands[i].file, augmented, names)
+				irCands[i].ok = irVerifiedModule(p, irCands[i].file, augmented, names, &sharedAmb)
 				if profileEnabled {
 					irTimes[i] = time.Since(t0)
 				}
@@ -388,7 +389,7 @@ func moduleDiagnostics(ctx context.Context, p *compiler.Program, stats *moduleSt
 						if profileEnabled {
 							t0 = time.Now()
 						}
-						irCands[idx].ok = irVerifiedModule(p, irCands[idx].file, augmented, names)
+						irCands[idx].ok = irVerifiedModule(p, irCands[idx].file, augmented, names, &sharedAmb)
 						if profileEnabled {
 							irTimes[idx] = time.Since(t0)
 						}

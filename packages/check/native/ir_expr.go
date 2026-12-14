@@ -1733,11 +1733,16 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 					return false
 				}
 				switch f.c.arena.kinds[tid] {
-				case tkNominal, tkTypeParam:
+				case tkNominal:
 					if f.c.arena.dataB[tid] != invalidIRID {
 						return spreadProps(f.c.arena.dataB[tid], fl, d+1)
 					}
 					return false
+				case tkTypeParam:
+					if f.c.arena.dataB[tid] != invalidIRID && f.c.arena.dataB[tid] != f.c.tUnknown && f.c.arena.dataB[tid] != f.c.tObject {
+						return spreadProps(f.c.arena.dataB[tid], fl, d+1)
+					}
+					return true
 				case tkRecord:
 					start, count := f.c.arena.dataA[tid], f.c.arena.dataB[tid]
 					for i := uint32(0); i < count; i++ {
@@ -3063,6 +3068,35 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 				break
 			}
 		}
+	} else if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.Expression()) && ast.IsIdentifier(ce.Expression.Name()) && f.vars[ce.Expression.Expression().Text()] == nil {
+		nsName := ce.Expression.Expression().Text()
+		mName := ce.Expression.Name().Text()
+		var mDecl *ast.Node
+		var mFile *ast.SourceFile
+		if d, mf := f.c.resolveLocalNamespaceValueMember(f.c.file, nsName, mName); d != nil {
+			mDecl, mFile = d, mf
+		} else if nsFile := f.c.namespaces[nsName]; nsFile != nil {
+			if d := uniqueExport(nsFile, mName); d != nil {
+				mDecl, mFile = d, nsFile
+			}
+		}
+		if mDecl != nil {
+			if ast.IsVariableStatement(mDecl) {
+				for _, vd := range mDecl.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if ast.IsIdentifier(vd.Name()) && vd.Name().Text() == mName {
+						mDecl = vd
+						break
+					}
+				}
+			}
+			if ast.IsFunctionDeclaration(mDecl) && len(mDecl.TypeParameters()) > 0 {
+				genFnDecl, genFnFile, genFnName = mDecl, mFile, mName
+			} else if ast.IsVariableDeclaration(mDecl) && mDecl.Type() == nil && mDecl.Initializer() != nil &&
+				(mDecl.Initializer().Kind == ast.KindArrowFunction || mDecl.Initializer().Kind == ast.KindFunctionExpression) &&
+				len(mDecl.Initializer().TypeParameters()) > 0 {
+				genFnDecl, genFnFile, genFnName = mDecl.Initializer(), mFile, mName
+			}
+		}
 	}
 	if ast.IsIdentifier(ce.Expression) || genFnDecl != nil {
 		fnName := genFnName
@@ -3272,6 +3306,40 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							tpName := ptN.AsTypeReferenceNode().TypeName.Text()
 							for _, tp := range tps {
 								if tp.Name().Text() == tpName && tp.AsTypeParameterDeclaration().Constraint != nil {
+									conNode := tp.AsTypeParameterDeclaration().Constraint
+									if conNode.Kind == ast.KindTypeOperator && conNode.AsTypeOperatorNode().Operator == ast.KindReadonlyKeyword {
+										conNode = conNode.AsTypeOperatorNode().Type
+									}
+									if a.Kind == ast.KindArrayLiteralExpression && conNode.Kind == ast.KindTupleType {
+										elems := a.AsArrayLiteralExpression().Elements.Nodes
+										tupTIDs := make([]uint32, 0, len(elems))
+										allLitOK := len(elems) > 0
+										for _, el := range elems {
+											if el.Kind == ast.KindSpreadElement {
+												allLitOK = false
+												break
+											}
+											if ast.IsStringLiteral(el) {
+												tupTIDs = append(tupTIDs, f.c.addStringLiteral(el.Text()))
+											} else if ast.IsNumericLiteral(el) {
+												tupTIDs = append(tupTIDs, f.c.addNumberLiteral(el.Text()))
+											} else if el.Kind == ast.KindTrueKeyword {
+												tupTIDs = append(tupTIDs, f.c.addBoolLiteral(true))
+											} else if el.Kind == ast.KindFalseKeyword {
+												tupTIDs = append(tupTIDs, f.c.addBoolLiteral(false))
+											} else {
+												allLitOK = false
+												break
+											}
+										}
+										if allLitOK {
+											st := uint32(len(f.c.arena.elems))
+											f.c.arena.elems = append(f.c.arena.elems, tupTIDs...)
+											argTIDs[ai] = f.c.arena.addNode(tkTuple, 0, uint64(len(tupTIDs)), st, uint32(len(tupTIDs)))
+											argHint = 0xFFFFFFFE // sentinel: already lowered
+											break
+										}
+									}
 									if ct, okC := f.c.lowerTypeNode(fnFile, tp.AsTypeParameterDeclaration().Constraint, 0); okC {
 										argHint = ct
 									}
@@ -3279,6 +3347,9 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 								}
 							}
 						}
+					}
+					if argHint == 0xFFFFFFFE {
+						continue
 					}
 					at, okA := f.lowerExprWithHint(a, argHint, depth+1)
 					if !okA {
@@ -3787,7 +3858,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					if !isLastCand {
 						continue
 					}
-					irTrace(f.c.file, "generic call sigOK=false: %s", ce.Expression.Text())
+					irTrace(f.c.file, "generic call sigOK=false: %s", fnName)
 					return 0, false
 				}
 			}
