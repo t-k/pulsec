@@ -1955,6 +1955,16 @@ func (c *irModuleChecker) lowerCompositeTypeNode(f *ast.SourceFile, n *ast.Node,
 						bound = con
 					}
 				}
+				// 推論中のキーには、宣言で検査済みの文字列リテラル制約を使う。
+				if ct.CheckType.Kind == ast.KindTemplateLiteralType && (c.arena.kinds[extT] == tkUnion || c.arena.kinds[extT] == tkTypeParam) && c.containsTypeParam(extT) &&
+					ct.ExtendsType.Kind == ast.KindTypeReference && len(ct.ExtendsType.TypeArguments()) == 0 && ast.IsIdentifier(ct.ExtendsType.AsTypeReferenceNode().TypeName) {
+					name := ct.ExtendsType.AsTypeReferenceNode().TypeName.Text()
+					if con, found := c.typeParamConstraints[name]; found && prevEnv[name] == extT {
+						if _, finite := c.extractStringLiteralKeyIDs(con); finite {
+							bound = con
+						}
+					}
+				}
 				c.condCheckNarrows[condNarrowKey] = bound
 			}
 			return condNarrowKey, prevCondNarrow, hadPrevCondNarrow
@@ -6426,9 +6436,39 @@ func (c *irModuleChecker) extractStringLiteralKeyIDs(tid uint32) (map[uint32]boo
 	return nil, false
 }
 
+// 解決中の宣言の先頭だけでは、後続のオーバーロードや継承メンバーが欠ける。
+// 指定キーに属する宣言をすべて集め、参照側の型引数で基底型と一緒に検査する。
+func (c *irModuleChecker) pickRecursiveInterface(f *ast.SourceFile, owner, ref *ast.Node, ids map[uint32]bool, depth int) (uint32, bool) {
+	if c.pickingInterface || len(owner.TypeParameters()) != 1 || len(ref.TypeArguments()) != 1 || owner.TypeParameters()[0].AsTypeParameterDeclaration().Constraint != nil {
+		return 0, false
+	}
+	arg, ok := c.lowerTypeNode(f, ref.TypeArguments()[0], depth+1)
+	if !ok {
+		return 0, false
+	}
+	var selected []*ast.Node
+	for _, m := range owner.Members() {
+		if m.Name() == nil || !ast.IsIdentifier(m.Name()) {
+			return 0, false
+		}
+		if ids[c.internKey(m.Name().Text())] {
+			selected = append(selected, m)
+		}
+	}
+	prev, cons := c.typeParamEnv, c.typeParamConstraints
+	c.typeParamEnv = map[string]uint32{owner.TypeParameters()[0].Name().Text(): arg}
+	c.typeParamConstraints = make(map[string]uint32)
+	c.pickingInterface = true
+	defer func() {
+		c.typeParamEnv, c.typeParamConstraints = prev, cons
+		c.pickingInterface = false
+	}()
+	return c.lowerInterfaceMembers(f, owner, selected, depth+1)
+}
+
 // 外部クラスの展開上限に達した場合も、Pickが指定した公開メソッドだけは宣言から検査する。
 func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, ids map[uint32]bool, depth int) (uint32, bool) {
-	if ref.Kind != ast.KindTypeReference || !ast.IsIdentifier(ref.AsTypeReferenceNode().TypeName) || len(ref.TypeArguments()) != 1 {
+	if ref.Kind != ast.KindTypeReference || !ast.IsIdentifier(ref.AsTypeReferenceNode().TypeName) || len(ref.TypeArguments()) == 0 {
 		return 0, false
 	}
 	sym := f.Locals[ref.AsTypeReferenceNode().TypeName.Text()]
@@ -6441,12 +6481,17 @@ func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, 
 		return 0, false
 	}
 	cls, file := c.resolveExportDecl(target, originalName(d), 0)
-	if cls == nil || cls.Kind != ast.KindClassDeclaration || len(cls.TypeParameters()) != 1 || cls.TypeParameters()[0].AsTypeParameterDeclaration().Constraint != nil {
+	if cls == nil || cls.Kind != ast.KindClassDeclaration || len(cls.TypeParameters()) != len(ref.TypeArguments()) {
 		return 0, false
 	}
-	arg, ok := c.lowerTypeNode(f, ref.TypeArguments()[0], depth+1)
-	if !ok {
-		return 0, false
+	// 呼び出し側で全引数を評価してから、クラス側で先行する引数を使って制約を検証する。
+	args := make([]uint32, len(ref.TypeArguments()))
+	for i, node := range ref.TypeArguments() {
+		arg, ok := c.lowerTypeNode(f, node, depth+1)
+		if !ok {
+			return 0, false
+		}
+		args[i] = arg
 	}
 	prev, this, ph := c.typeParamEnv, c.currentThisTID, c.currentThisPH
 	constraints := c.typeParamConstraints
@@ -6455,8 +6500,19 @@ func (c *irModuleChecker) pickImportedMethods(f *ast.SourceFile, ref *ast.Node, 
 		c.typeParamConstraints = constraints
 	}()
 	c.typeParamConstraints = make(map[string]uint32)
-	c.typeParamEnv = map[string]uint32{cls.TypeParameters()[0].Name().Text(): arg}
 	c.currentThisTID, c.currentThisPH = invalidIRID, invalidIRID
+	c.typeParamEnv = make(map[string]uint32, len(args))
+	for i, tp := range cls.TypeParameters() {
+		name := tp.Name().Text()
+		if constraint := tp.AsTypeParameterDeclaration().Constraint; constraint != nil {
+			con, ok := c.lowerTypeNode(file, constraint, depth+1)
+			if !ok || !c.checkConstraintSubtype(args[i], con, 64) {
+				return 0, false
+			}
+			c.typeParamConstraints[name] = con
+		}
+		c.typeParamEnv[name] = args[i]
+	}
 	var keys, types []uint32
 	var flags []uint8
 	seen := map[uint32]int{}
@@ -7408,7 +7464,8 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		} else if useGenericCache {
 			c.storeInstantiation(gKey, recTID)
 		}
-		if len(resolvedArgs) > 0 && c.arena.kinds[recTID] == tkRecord {
+		// 呼び出しシグネチャとプロパティの交差型でも、戻り値から元の型引数を推論できるようにする。
+		if len(resolvedArgs) > 0 && (c.arena.kinds[recTID] == tkRecord || c.arena.kinds[recTID] == tkIntersection) {
 			inst := interfaceInstance{decl, append([]uint32(nil), resolvedArgs...)}
 			c.setInterfaceInstance(recTID, &inst)
 			c.setInterfaceInstance(placeholder, &inst)
@@ -7970,6 +8027,10 @@ type interfaceScratch struct {
 }
 
 func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, depth int) (uint32, bool) {
+	return c.lowerInterfaceMembers(f, decl, decl.Members(), depth)
+}
+
+func (c *irModuleChecker) lowerInterfaceMembers(f *ast.SourceFile, decl *ast.Node, members []*ast.Node, depth int) (uint32, bool) {
 	if depth > 160 {
 		return 0, false
 	}
@@ -8286,7 +8347,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 		return true
 	}
 	// 1) Lower own non-method properties first (so they override base properties and are visible to `this` in methods).
-	if !addProps(f, decl.Members(), false, true) {
+	if !addProps(f, members, false, true) {
 		return 0, false
 	}
 	var deferredSubs []deferredIfaceSub
@@ -8372,7 +8433,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if !valid {
 					return 0, false
 				}
-				// 循環するPickでは同一ファイルの単独宣言から、検査済みのメソッドだけを参照する。
+				// 循環するPickは同一ファイルの単独宣言に限定する。
 				if bName == "Pick" && c.arena.kinds[src] == tkNominal && c.arena.dataB[src] == invalidIRID &&
 					args[0].Kind == ast.KindTypeReference && ast.IsIdentifier(args[0].AsTypeReferenceNode().TypeName) {
 					sym := f.Locals[args[0].AsTypeReferenceNode().TypeName.Text()]
@@ -8380,37 +8441,49 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 						return 0, false
 					}
 					owner := sym.Declarations[0]
-					self, active := c.activeIfaceThis[owner]
-					if !active || c.resolving[owner] != src || c.arena.kinds[c.arena.dataB[self]] != tkRecord {
-						return 0, false
-					}
-					// 未処理のオーバーロードを取り落とさないよう、宣言全体で一意性を確認する。
-					for id := range ids {
-						found := false
-						for _, member := range owner.Members() {
-							if member.Name() == nil || !ast.IsIdentifier(member.Name()) {
-								return 0, false
-							}
-							if member.Name().Text() == c.keyNames[id] {
-								if found || member.Kind != ast.KindMethodSignature {
+					if owner.Kind == ast.KindInterfaceDeclaration && len(owner.TypeParameters()) != 0 {
+						if c.resolving[owner] != src {
+							return 0, false
+						}
+						src, valid = c.pickRecursiveInterface(f, owner, args[0], ids, depth)
+						if !valid {
+							return 0, false
+						}
+					} else {
+						self, active := c.activeIfaceThis[owner]
+						if !active || c.resolving[owner] != src || c.arena.kinds[c.arena.dataB[self]] != tkRecord {
+							return 0, false
+						}
+						// 未処理のオーバーロードを取り落とさないよう、宣言全体で一意性を確認する。
+						for id := range ids {
+							found := false
+							for _, member := range owner.Members() {
+								if member.Name() == nil || !ast.IsIdentifier(member.Name()) {
 									return 0, false
 								}
-								found = true
+								if member.Name().Text() == c.keyNames[id] {
+									if found || member.Kind != ast.KindMethodSignature {
+										return 0, false
+									}
+									found = true
+								}
+							}
+							if !found {
+								return 0, false
 							}
 						}
-						if !found {
+						src = c.arena.dataB[self]
+					}
+				}
+				bt = c.filterRecordIDs(src, ids, bName == "Pick")
+				if bName == "Pick" && bt == src && c.arena.kinds[src] == tkNominal {
+					baseID := c.arena.dataB[src]
+					if baseID == c.tObject || (int(baseID) < len(c.arena.kinds) && c.arena.kinds[baseID] == tkIntersection) {
+						bt, ok = c.pickImportedMethods(f, args[0], ids, depth)
+						if !ok {
 							return 0, false
 						}
 					}
-					src = c.arena.dataB[self]
-				}
-				if bName == "Pick" && c.arena.kinds[src] == tkNominal && c.arena.dataB[src] == c.tObject {
-					bt, ok = c.pickImportedMethods(f, args[0], ids, depth)
-					if !ok {
-						return 0, false
-					}
-				} else {
-					bt = c.filterRecordIDs(src, ids, bName == "Pick")
 				}
 				ok = bt != src && c.arena.kinds[bt] == tkRecord && (bName != "Pick" || int(c.arena.dataB[bt]) == len(ids))
 			} else if bDecl != nil {
@@ -8631,7 +8704,7 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 	}
 	// 2) Now lower own method signatures (with inherited base properties like `_zod` already in `pKeys` for `this[...]`).
 
-	if !addProps(f, decl.Members(), true, false) {
+	if !addProps(f, members, true, false) {
 		return 0, false
 	}
 	if idx, hasStrIdx := seen[keyIndexString]; hasStrIdx {

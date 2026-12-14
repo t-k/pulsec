@@ -158,6 +158,7 @@ type irModuleChecker struct {
 	iterYieldTypes        map[uint32]uint32
 	condCheckNarrows      map[string]uint32
 	resolving             map[*ast.Node]uint32
+	pickingInterface      bool
 	activeIfaceThis       map[*ast.Node]uint32
 	exportDeclCache       map[exportDeclKey]exportDeclVal
 	exportStarTargets     map[*ast.SourceFile][]*ast.SourceFile
@@ -1166,7 +1167,10 @@ func irVerifiedModule(p *compiler.Program, f *ast.SourceFile, augmented map[*ast
 			placeholder := c.internNominal(stmt.Name().Text(), invalidIRID, invalidIRID)
 			c.arena.addFlags(placeholder, flagAlias)
 			c.resolving[stmt] = placeholder
+			// 最上位の宣言も入れ子の具体化と同じように再帰の深さに数える。
+			c.resolvingDeclCnt[stmt]++
 			tid, ok := c.lowerInterface(f, stmt, 0)
+			c.resolvingDeclCnt[stmt]--
 			delete(c.resolving, stmt)
 			c.typeParamEnv = prev
 			if !ok {
