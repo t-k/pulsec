@@ -7188,34 +7188,95 @@ func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, dept
 				if !ok {
 					return false
 				}
-				var prevThisCon uint32
-				var setThisCon bool
-				if len(pKeys) > 0 {
-					prevThisCon = c.arena.dataB[ifaceThisTP]
-					if _, exists := seen[kid]; exists && prefixLen == 0 {
-						c.arena.patchDataB(ifaceThisTP, c.addRecordKeys(pKeys, pTIDs, pFlags))
-					} else {
-						c.arena.patchDataB(ifaceThisTP, methodThis())
+				var ft uint32
+				pureMethod := false
+				if len(decl.Members()) >= 20 && len(decl.TypeParameters()) > 0 {
+					if c.methodSigPureCache == nil {
+						c.methodSigPureCache = make(map[*ast.Node]int8, 64)
 					}
-					setThisCon = true
-				}
-				ft, ok := c.lowerSignatureType(file, m, ms.Type, depth+1)
-				if ok && ms.Type != nil && ms.Type.Kind == ast.KindTypeReference {
-					if c.methodOrigin == nil {
-						c.methodOrigin = make(map[uint32]irMethodOrigin)
-					}
-					if methodEnv == nil && len(decl.TypeParameters()) > 0 {
-						methodEnv = make(map[string]uint32)
+					stPure := c.methodSigPureCache[m]
+					if stPure == 0 {
+						outerTPs := make(map[string]bool, len(decl.TypeParameters()))
 						for _, tp := range decl.TypeParameters() {
-							if val, found := c.typeParamEnv[tp.Name().Text()]; found {
-								methodEnv[tp.Name().Text()] = val
+							outerTPs[tp.Name().Text()] = true
+						}
+						ownTPs := map[string]bool{}
+						for _, tp := range m.TypeParameters() {
+							ownTPs[tp.Name().Text()] = true
+						}
+						pure := true
+						var scan func(n *ast.Node)
+						scan = func(n *ast.Node) {
+							if n == nil || !pure {
+								return
+							}
+							switch n.Kind {
+							case ast.KindIndexedAccessType:
+								pure = false
+								return
+							case ast.KindIdentifier:
+								nm := n.Text()
+								if (outerTPs[nm] && !ownTPs[nm]) || nm == "output" || nm == "input" {
+									pure = false
+									return
+								}
+							}
+							n.ForEachChild(func(ch *ast.Node) bool {
+								scan(ch)
+								return !pure
+							})
+						}
+						scan(m)
+						if pure {
+							stPure = 1
+						} else {
+							stPure = -1
+						}
+						c.methodSigPureCache[m] = stPure
+					}
+					pureMethod = stPure == 1
+				}
+				if pureMethod && c.methodSigCache != nil {
+					if cachedFT, hit := c.methodSigCache[m]; hit {
+						ft, ok = cachedFT, true
+					}
+				}
+				if ft == 0 {
+					var prevThisCon uint32
+					var setThisCon bool
+					if len(pKeys) > 0 {
+						prevThisCon = c.arena.dataB[ifaceThisTP]
+						if _, exists := seen[kid]; exists && prefixLen == 0 {
+							c.arena.patchDataB(ifaceThisTP, c.addRecordKeys(pKeys, pTIDs, pFlags))
+						} else {
+							c.arena.patchDataB(ifaceThisTP, methodThis())
+						}
+						setThisCon = true
+					}
+					ft, ok = c.lowerSignatureType(file, m, ms.Type, depth+1)
+					if ok && pureMethod && c.cycleBreakGen == 0 {
+						if c.methodSigCache == nil {
+							c.methodSigCache = make(map[*ast.Node]uint32, 64)
+						}
+						c.methodSigCache[m] = ft
+					}
+					if ok && ms.Type != nil && ms.Type.Kind == ast.KindTypeReference {
+						if c.methodOrigin == nil {
+							c.methodOrigin = make(map[uint32]irMethodOrigin)
+						}
+						if methodEnv == nil && len(decl.TypeParameters()) > 0 {
+							methodEnv = make(map[string]uint32)
+							for _, tp := range decl.TypeParameters() {
+								if val, found := c.typeParamEnv[tp.Name().Text()]; found {
+									methodEnv[tp.Name().Text()] = val
+								}
 							}
 						}
+						c.methodOrigin[ft] = irMethodOrigin{methodEnv, file, m}
 					}
-					c.methodOrigin[ft] = irMethodOrigin{methodEnv, file, m}
-				}
-				if setThisCon {
-					c.arena.patchDataB(ifaceThisTP, prevThisCon)
+					if setThisCon {
+						c.arena.patchDataB(ifaceThisTP, prevThisCon)
+					}
 				}
 				if !ok {
 					irTrace(file, "interface method %s failed", c.keyNames[kid])
