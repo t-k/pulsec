@@ -73,9 +73,33 @@ type interfaceInstance struct {
 	decl *ast.Node
 	args []uint32
 }
+
+// レコードと再帰参照の仮ノードで同じ具体化情報を共有する。
+// 型IDの上位部分ごとに必要なページだけを確保する。
+func (c *irModuleChecker) setInterfaceInstance(id uint32, inst *interfaceInstance) {
+	page := id / 256
+	for len(c.interfaceInstances) <= int(page) {
+		c.interfaceInstances = append(c.interfaceInstances, nil)
+	}
+	if c.interfaceInstances[page] == nil {
+		c.interfaceInstances[page] = new([256]*interfaceInstance)
+	}
+	c.interfaceInstances[page][id%256] = inst
+}
+
+func (c *irModuleChecker) interfaceInstanceAt(id uint32) interfaceInstance {
+	page := id / 256
+	if int(page) < len(c.interfaceInstances) && c.interfaceInstances[page] != nil {
+		if inst := c.interfaceInstances[page][id%256]; inst != nil {
+			return *inst
+		}
+	}
+	return interfaceInstance{}
+}
+
 type irModuleChecker struct {
 	interfaceBases     map[uint32][]uint32
-	interfaceInstances map[uint32]interfaceInstance
+	interfaceInstances []*[256]*interfaceInstance
 	classDeclByType  map[uint32]*ast.Node
 	anyClassInstance map[uint32]bool
 	program          *compiler.Program
@@ -98,6 +122,7 @@ type irModuleChecker struct {
 	typeCache        map[*ast.Node]uint32
 	cycleBreakGen    int
 	genericCache     map[genericCacheKey]uint32
+	unaryInstances   map[*ast.Node]map[uint32]uint32
 	fnTypeParams     map[uint32][]uint32
 	methodOrigin     map[uint32]irMethodOrigin
 	argShapes        map[string]uint32

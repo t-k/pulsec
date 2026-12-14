@@ -740,7 +740,7 @@ func (c *irModuleChecker) compatibleOverloads(src, dst uint32, depth int) bool {
 	st, n := c.arena.dataA[src], c.arena.dataB[src]
 	ret := c.arena.elems[st+n]
 	want := c.arena.elems[c.arena.dataA[dst]+c.arena.dataB[dst]]
-	a, b := c.interfaceInstances[ret], c.interfaceInstances[want]
+	a, b := c.interfaceInstanceAt(ret), c.interfaceInstanceAt(want)
 	if a.decl == nil || a.decl != b.decl || len(a.args) != len(b.args) {
 		return false
 	}

@@ -258,6 +258,9 @@ func (c *irModuleChecker) recordPropFlags(k uint32, fl uint8) uint8 {
 func (c *irModuleChecker) growTypeArena() {
 	a := &c.arena
 	n := len(a.kinds)
+	if n >= 1024 {
+		a.elems = slices.Grow(a.elems, n)
+	}
 	a.kinds = slices.Grow(a.kinds, n)
 	a.flags = slices.Grow(a.flags, n)
 	a.masks = slices.Grow(a.masks, n)
@@ -4997,12 +5000,12 @@ func (c *irModuleChecker) substTypeMemo(t uint32, subst map[uint32]uint32, memo 
 		if pTypes != nil {
 			res = c.addRecordKeys(c.arena.propKeys[rst:rst+rcnt], pTypes, c.arena.propFlags[rst:rst+rcnt])
 			memo[t] = res
-			if inst, ok := c.interfaceInstances[t]; ok {
+			if inst := c.interfaceInstanceAt(t); inst.decl != nil {
 				args := make([]uint32, len(inst.args))
 				for i, x := range inst.args {
 					args[i] = c.substTypeMemo(x, subst, memo, d+1)
 				}
-				c.interfaceInstances[res] = interfaceInstance{inst.decl, args}
+				c.setInterfaceInstance(res, &interfaceInstance{inst.decl, args})
 			}
 			for _, x := range c.interfaceBases[t] {
 				c.interfaceBases[res] = append(c.interfaceBases[res], c.substTypeMemo(x, subst, memo, d+1))
@@ -5992,6 +5995,33 @@ func (c *irModuleChecker) canReenterConditional(decl *ast.Node, arg uint32, type
 	return arg == c.tAny || c.arena.kinds[arg] == tkPrim || (c.arena.kinds[arg] == tkUnion && !c.containsTypeParam(arg))
 }
 
+// 引数が1個の具体化では宣言ごとに型IDだけをキーにする。
+// 負の識別子を使う特殊なキャッシュは従来の表に残す。
+func (c *irModuleChecker) lookupInstantiation(key genericCacheKey) (uint32, bool) {
+	if key.n == 1 {
+		id, ok := c.unaryInstances[key.decl][key.a0]
+		return id, ok
+	}
+	id, ok := c.genericCache[key]
+	return id, ok
+}
+
+func (c *irModuleChecker) storeInstantiation(key genericCacheKey, id uint32) {
+	if key.n != 1 {
+		c.genericCache[key] = id
+		return
+	}
+	table := c.unaryInstances[key.decl]
+	if table == nil {
+		if c.unaryInstances == nil {
+			c.unaryInstances = make(map[*ast.Node]map[uint32]uint32)
+		}
+		table = make(map[uint32]uint32)
+		c.unaryInstances[key.decl] = table
+	}
+	table[key.a0] = id
+}
+
 func (c *irModuleChecker) instantiationKey(decl *ast.Node, resolvedArgs []uint32, typeArgs []*ast.Node) (genericCacheKey, bool) {
 	if len(resolvedArgs) <= 6 && (c.resolving[decl] == 0 ||
 		(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) < 20 && c.resolvingDeclCnt[decl] < 2) ||
@@ -6072,7 +6102,7 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 		if len(args) == 1 && args[0].Kind == ast.KindAnyKeyword && len(decl.TypeParameters()) == 1 &&
 			decl.TypeParameters()[0].AsTypeParameterDeclaration().Constraint == nil {
 			if _, active := c.resolving[decl]; !active {
-				id, ok := c.genericCache[genericCacheKey{decl: decl, n: 1, a0: c.tAny}]
+				id, ok := c.lookupInstantiation(genericCacheKey{decl: decl, n: 1, a0: c.tAny})
 				return id, ok && id != invalidIRID
 			}
 		}
@@ -6104,7 +6134,7 @@ func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.No
 	if !*usable {
 		return 0, false
 	}
-	id, ok := c.genericCache[*key]
+	id, ok := c.lookupInstantiation(*key)
 	if !ok || id == invalidIRID {
 		return 0, false
 	}
@@ -6186,11 +6216,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 	if decl.Kind != ast.KindTypeAliasDeclaration && decl.Kind != ast.KindInterfaceDeclaration && decl.Kind != ast.KindClassDeclaration && decl.Kind != ast.KindEnumDeclaration {
 		return 0, false
 	}
-	// Fast cycle break for imported classes/interfaces: when already resolving `decl` and the
-	// reference itself is in an imported file (not the file currently being checked), skip
-	// lowering recursive type arguments (e.g. HonoBase -> HandlerInterface -> HonoBase<AddSchemaIfHasResponse<...>>).
-	if prev, active := c.resolving[decl]; active && callerFile != c.file &&
-		(decl.Kind == ast.KindClassDeclaration || (decl.Kind == ast.KindInterfaceDeclaration && (len(typeArgs) == 0 || len(decl.Members()) >= 20 || c.resolvingDeclCnt[decl] >= 2))) {
+	// Fast cycle break for classes/interfaces: when already resolving `decl`, skip
+	// lowering recursive type arguments that would be discarded by the cycle break anyway
+	// (e.g. HonoBase -> HandlerInterface -> HonoBase<...>, ZodType -> ZodOptional -> _ZodType -> ZodType<...>).
+	if prev, active := c.resolving[decl]; active &&
+		((callerFile != c.file && (decl.Kind == ast.KindClassDeclaration || (decl.Kind == ast.KindInterfaceDeclaration && (len(typeArgs) == 0 || len(decl.Members()) >= 20 || c.resolvingDeclCnt[decl] >= 2)))) ||
+			(decl.Kind == ast.KindInterfaceDeclaration && len(decl.Members()) >= 20 && depth > 4)) {
 		return prev, true
 	}
 	// Generic type parameter binding if typeArgs are provided.
@@ -6336,7 +6367,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			gKey, useGenericCache = c.instantiationKey(decl, resolvedArgs, typeArgs)
 		}
 		if useGenericCache {
-			if cached, ok := c.genericCache[gKey]; ok {
+			if cached, ok := c.lookupInstantiation(gKey); ok {
 				if cached == invalidIRID {
 					return 0, false
 				}
@@ -6407,7 +6438,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		delete(c.directAlias, decl)
 		if !ok {
 			if useGenericCache && len(c.resolving) == 0 {
-				c.genericCache[gKey] = invalidIRID
+				c.storeInstantiation(gKey, invalidIRID)
 			}
 			return 0, false
 		}
@@ -6418,7 +6449,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			if len(typeArgs) == 0 && len(tps) == 0 {
 				c.typeCache[decl] = tid
 			} else if useGenericCache {
-				c.genericCache[gKey] = tid
+				c.storeInstantiation(gKey, tid)
 			}
 		}
 		return tid, true
@@ -6479,14 +6510,14 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 				if len(typeArgs) == 0 && len(tps) == 0 {
 					c.typeCache[decl] = nom
 				} else if useGenericCache {
-					c.genericCache[gKey] = nom
+					c.storeInstantiation(gKey, nom)
 				}
 				return nom, true
 			}
 			if len(typeArgs) == 0 && len(tps) == 0 {
 				delete(c.typeCache, decl)
 			} else if useGenericCache && len(c.resolving) == 0 {
-				c.genericCache[gKey] = invalidIRID
+				c.storeInstantiation(gKey, invalidIRID)
 			}
 			return 0, false
 		}
@@ -6508,15 +6539,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		} else if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = recTID
 		} else if useGenericCache {
-			c.genericCache[gKey] = recTID
+			c.storeInstantiation(gKey, recTID)
 		}
 		if len(resolvedArgs) > 0 && c.arena.kinds[recTID] == tkRecord {
-			if c.interfaceInstances == nil {
-				c.interfaceInstances = make(map[uint32]interfaceInstance)
-			}
 			inst := interfaceInstance{decl, append([]uint32(nil), resolvedArgs...)}
-			c.interfaceInstances[recTID] = inst
-			c.interfaceInstances[placeholder] = inst
+			c.setInterfaceInstance(recTID, &inst)
+			c.setInterfaceInstance(placeholder, &inst)
 		}
 		if len(tps) == 0 && len(c.resolving) > 0 && declFile != c.file && len(decl.Members()) >= 20 {
 			c.classDefaultCache[decl] = recTID
@@ -6564,7 +6592,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 					result := c.internNominal(name, c.substType(info.instRec, subst, 0), invalidIRID)
 					remember(result)
 					if useGenericCache {
-						c.genericCache[gKey] = result
+						c.storeInstantiation(gKey, result)
 					}
 					return result, true
 				}
@@ -6768,7 +6796,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if len(typeArgs) == 0 && len(tps) == 0 {
 			c.typeCache[decl] = placeholder
 		} else if useGenericCache {
-			c.genericCache[gKey] = placeholder
+			c.storeInstantiation(gKey, placeholder)
 		}
 		if len(tps) == 0 && declFile != c.file && c.classDefaultCache[decl] == 0 {
 			c.classDefaultCache[decl] = placeholder
@@ -8142,7 +8170,7 @@ func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
 		}
 		return false
 	}
-	dst := c.interfaceInstances[b]
+	dst := c.interfaceInstanceAt(b)
 	if dst.decl == nil {
 		return false
 	}
@@ -8158,7 +8186,7 @@ func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
 		}
 		return n > 0
 	}
-	src := c.interfaceInstances[a]
+	src := c.interfaceInstanceAt(a)
 	if src.decl == dst.decl && len(src.args) == len(dst.args) && len(src.args) == len(src.decl.TypeParameters()) {
 		for i, tp := range src.decl.TypeParameters() {
 			if hasModifier(tp, ast.KindInKeyword) && !hasModifier(tp, ast.KindOutKeyword) {
@@ -8188,7 +8216,7 @@ func (c *irModuleChecker) covariantBase(a, b uint32, depth int) bool {
 func (c *irModuleChecker) sharedGenericProperty(a, b, key, pa, pb uint32) bool {
 	for _, x := range c.interfaceBases[a] {
 		for _, y := range c.interfaceBases[b] {
-			dx, dy := c.interfaceInstances[x], c.interfaceInstances[y]
+			dx, dy := c.interfaceInstanceAt(x), c.interfaceInstanceAt(y)
 			if dx.decl == nil || dx.decl != dy.decl || !c.openInterfaceArgs(dx, dy) {
 				continue
 			}
@@ -8228,7 +8256,7 @@ func (c *irModuleChecker) openInterfaceArgs(a, b interfaceInstance) bool {
 		if x == y {
 			continue
 		}
-		left, right := c.interfaceInstances[x], c.interfaceInstances[y]
+		left, right := c.interfaceInstanceAt(x), c.interfaceInstanceAt(y)
 		if left.decl == nil || left.decl != right.decl || len(left.args) != len(right.args) {
 			return false
 		}
