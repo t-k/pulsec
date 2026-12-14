@@ -35,6 +35,21 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	if c.classInfos[name] != nil {
 		return true
 	}
+	// 巨大な再帰型の展開で外部の型が名目型に省略される前に、直接呼ぶ関数の引数型を解決する。
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if ast.IsCallExpression(n) && ast.IsIdentifier(n.Expression()) {
+			name := n.Expression().Text()
+			if d := c.imported[name]; d != nil && d.Kind == ast.KindFunctionDeclaration && len(d.TypeParameters()) == 0 && len(d.Parameters()) == 1 && d.Parameters()[0].Type() != nil {
+				param := d.Parameters()[0]
+				if (param.Type().Kind == ast.KindTypeReference && len(param.Type().TypeArguments()) > 0) || (param.AsParameterDeclaration().DotDotDotToken != nil && param.Type().Kind == ast.KindUnionType) {
+					c.resolveDeclValueType(c.importFile[name], d)
+				}
+			}
+		}
+		return n.ForEachChild(visit)
+	}
+	cls.ForEachChild(visit)
 	prevEnv, ok := c.bindDeclTypeParams(c.file, cls.TypeParameters())
 	if !ok {
 		return false
@@ -293,6 +308,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		ctorTID = c.addFuncType(bParams, c.arena.masks[baseCtor], nomTID, c.arena.flags[baseCtor]&flagRest != 0)
 	}
 	// Track class methods that have explicit overload signatures so the implementation signature isn't merged over them.
+	declaredMethods := map[uint32]bool{}
 	methodHasOverload := map[uint32]bool{}
 	var selfMethods map[uint32]*ast.Node
 	for _, m := range cls.Members() {
@@ -501,16 +517,19 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				}
 				selfMethods[ft] = m
 			}
-			if baseMT, overrides := baseMembers[kid]; overrides {
+			if baseMT, overrides := baseMembers[kid]; overrides && !methodHasOverload[kid] {
 				if returnsSelf {
 					selfOverrides = append(selfOverrides, [2]uint32{ft, baseMT})
 				} else if !c.arena.isSubtype(ft, baseMT, 32) {
 					return false
 				}
 			}
-			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, true)
+			// 継承したシグネチャは最初のオーバーライドで置き換え、同じクラスのオーバーロードだけを合成する。
+			merge := declaredMethods[kid]
+			declaredMethods[kid] = true
+			addMember(&privKeys, &privTIDs, &privFlags, privSeen, kid, ft, 0, merge)
 			if !isPriv {
-				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, true)
+				addMember(&pubKeys, &pubTIDs, &pubFlags, pubSeen, kid, ft, 0, merge)
 			}
 		case ast.KindGetAccessor:
 			ga := m.AsGetAccessorDeclaration()
@@ -537,7 +556,7 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 				}
 				for ast.IsPropertyAccessExpression(cur) {
 					pa := cur.AsPropertyAccessExpression()
-					if !ast.IsIdentifier(pa.Name()) {
+					if !ast.IsIdentifier(pa.Name()) && pa.Name().Kind != ast.KindPrivateIdentifier {
 						return false
 					}
 					chain = append(chain, pa.Name().Text())
@@ -774,6 +793,11 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 	}
 
 	// 自クラスを返すメソッドは継承元が確定してから照合する。
+	for _, key := range privKeys {
+		if base, ok := baseMembers[key]; ok && declaredMethods[key] && methodHasOverload[key] {
+			selfOverrides = append(selfOverrides, [2]uint32{privTIDs[privSeen[key]], base})
+		}
+	}
 	for _, pair := range selfOverrides {
 		if !c.arena.isSubtype(pair[0], pair[1], 32) {
 			return false
