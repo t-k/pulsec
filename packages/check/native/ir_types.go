@@ -3892,6 +3892,16 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 			if keyT == c.tNumber {
 				return c.addRecordKeys([]uint32{keyIndexNumber}, []uint32{valT}, []uint8{0}), true
 			}
+			// Record<string, V>は値型が同じなら制約にも同じ型IDを使う。
+			if keyT == c.tString {
+				key := genericCacheKey{n: -103, a0: valT}
+				if id, ok := c.genericCache[key]; ok {
+					return id, true
+				}
+				id := c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0})
+				c.genericCache[key] = id
+				return id, true
+			}
 			rec := c.addRecordKeys([]uint32{keyIndexString}, []uint32{valT}, []uint8{0})
 			if valT == c.tAny && c.arena.isSubtype(propKeyT, keyT, 32) {
 				c.arena.addFlags(rec, flagMappedPropKeyAny)
@@ -7276,6 +7286,17 @@ func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.No
 	return id, true
 }
 
+// 同じinfer宣言でも暗黙の制約が異なる場合や、後から制約が付いた場合は共有しない。
+func (c *irModuleChecker) bindInferArgument(arg *ast.Node, id uint32) uint32 {
+	key := genericCacheKey{decl: arg, n: -300, a0: c.arena.dataB[id]}
+	if cached, ok := c.genericCache[key]; ok && c.arena.dataB[cached] == key.a0 {
+		c.typeParamEnv[arg.AsInferTypeNode().TypeParameter.Name().Text()] = cached
+		return cached
+	}
+	c.genericCache[key] = id
+	return id
+}
+
 func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, name string, typeArgs []*ast.Node, depth int) (uint32, bool) {
 	if f == nil || depth > 160 {
 		return 0, false
@@ -7415,6 +7436,11 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			if !ok {
 				return 0, false
 			}
+			// 同じinfer宣言と制約に限り、具体化の検索前に型変数と環境の束縛を揃える。
+			// 呼び出し先が暗黙の制約を付ける場合は、制約の検証後に処理する。
+			if ta.Kind == ast.KindInferType && c.typeParamEnv != nil && tps[i].AsTypeParameterDeclaration().Constraint == nil {
+				loweredArgs[i] = c.bindInferArgument(ta, loweredArgs[i])
+			}
 		}
 		// 束縛の副作用がない場合も、キャッシュを返す前に各制約を検証する。
 		// 参照、宣言、明示引数の3段階が通常の深さ上限に収まる場合に限る。
@@ -7493,13 +7519,7 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 					c.arena.flags[argTID]&flagOptional != 0 && c.arena.dataB[argTID] == invalidIRID {
 					c.arena.patchDataB(argTID, constraintTID)
 					if i < len(typeArgs) && typeArgs[i].Kind == ast.KindInferType {
-						key := genericCacheKey{decl: typeArgs[i], n: -300, a0: constraintTID}
-						if cached, ok := c.genericCache[key]; ok {
-							argTID = cached
-							c.typeParamEnv[typeArgs[i].AsInferTypeNode().TypeParameter.Name().Text()] = argTID
-						} else {
-							c.genericCache[key] = argTID
-						}
+						argTID = c.bindInferArgument(typeArgs[i], argTID)
 					}
 				} else if !c.checkConstraintSubtype(argTID, constraintTID, 64) {
 					if len(c.resolving) > 0 {
@@ -7799,9 +7819,9 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		prevThisPH := c.currentThisPH
 		c.currentThisTID = classThisTP
 		c.currentThisPH = placeholder
-		var pKeys, pTIDs []uint32
-		var pFlags []uint8
-		seen := map[uint32]int{}
+		scratch := c.takeInterfaceScratch()
+		pKeys, pTIDs, pFlags := scratch.keys[:0], scratch.types[:0], scratch.flags[:0]
+		seen := scratch.seen
 		addClassProp := func(kid, tid uint32, fl uint8, mergeOverload bool) {
 			if idx, ok := seen[kid]; ok {
 				if mergeOverload {
@@ -7989,6 +8009,10 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 		if len(pKeys) > 0 {
 			baseChain = append([]uint32{c.addRecordKeys(pKeys, pTIDs, pFlags)}, baseChain...)
 		}
+		// addRecordKeysはアリーナにコピーするので、作業領域を次の宣言で再利用できる。
+		scratch.keys, scratch.types, scratch.flags = pKeys, pTIDs, pFlags
+		clear(seen)
+		c.interfacePool = append(c.interfacePool, scratch)
 		if len(baseChain) > 0 {
 			base := c.addIntersection(baseChain...)
 			c.arena.patchDataB(placeholder, base)
@@ -8298,6 +8322,17 @@ type interfaceScratch struct {
 	props, methods map[uint32]bool
 }
 
+func (c *irModuleChecker) takeInterfaceScratch() *interfaceScratch {
+	var scratch *interfaceScratch
+	if n := len(c.interfacePool); n > 0 {
+		scratch = c.interfacePool[n-1]
+		c.interfacePool = c.interfacePool[:n-1]
+	} else {
+		scratch = &interfaceScratch{seen: map[uint32]int{}, props: map[uint32]bool{}, methods: map[uint32]bool{}}
+	}
+	return scratch
+}
+
 func (c *irModuleChecker) lowerInterface(f *ast.SourceFile, decl *ast.Node, depth int) (uint32, bool) {
 	return c.lowerInterfaceMembers(f, decl, decl.Members(), depth)
 }
@@ -8327,13 +8362,7 @@ func (c *irModuleChecker) lowerInterfaceMembers(f *ast.SourceFile, decl *ast.Nod
 		c.currentThisTID = prevIfaceThis
 		c.currentThisPH = prevIfacePH
 	}()
-	var scratch *interfaceScratch
-	if n := len(c.interfacePool); n > 0 {
-		scratch = c.interfacePool[n-1]
-		c.interfacePool = c.interfacePool[:n-1]
-	} else {
-		scratch = &interfaceScratch{seen: map[uint32]int{}, props: map[uint32]bool{}, methods: map[uint32]bool{}}
-	}
+	scratch := c.takeInterfaceScratch()
 	pKeys, pTIDs, pFlags := scratch.keys[:0], scratch.types[:0], scratch.flags[:0]
 	seen, ownPropSeen, ownMethodSeen := scratch.seen, scratch.props, scratch.methods
 	defer func() {

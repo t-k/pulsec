@@ -109,6 +109,7 @@ func parseDOM(opts ast.SourceFileParseOptions, text string) *ast.SourceFile {
 	}
 	cuts := [...]int{0, 436353, 615947, 884382, 1179892, 1468755, 1766982, 2058007, len(text)}
 	var parts [len(cuts) - 1]*ast.SourceFile
+	spaces := strings.Repeat(" ", 4096)
 	var wg sync.WaitGroup
 	for i := range parts {
 		wg.Go(func() {
@@ -118,7 +119,13 @@ func parseDOM(opts ast.SourceFileParseOptions, text string) *ast.SourceFile {
 				var b strings.Builder
 				b.Grow(end)
 				b.WriteByte('"')
-				b.WriteString(strings.Repeat(" ", start-3))
+				// 断片ごとに位置調整用の巨大な中間文字列を確保しない。
+				padding := start - 3
+				for padding >= len(spaces) {
+					b.WriteString(spaces)
+					padding -= len(spaces)
+				}
+				b.WriteString(spaces[:padding])
 				b.WriteString(`";`)
 				b.WriteString(text[start:end])
 				src = b.String()

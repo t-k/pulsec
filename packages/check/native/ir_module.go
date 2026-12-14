@@ -3044,6 +3044,34 @@ func (c *irModuleChecker) checkNamespaceDecl(f *ast.SourceFile, decl *ast.Node, 
 	for _, stmt := range body.AsModuleBlock().Statements.Nodes {
 		switch stmt.Kind {
 		case ast.KindInterfaceDeclaration:
+			if ast.IsGlobalScopeAugmentation(decl) && len(stmt.Members()) > 0 {
+				// 組み込み lib.*.d.ts の同名グローバルインターフェースとメンバー名が衝突する場合は共有チェッカーへ委譲する。
+				ifName := stmt.Name().Text()
+				memberNames := make(map[string]bool, len(stmt.Members()))
+				for _, m := range stmt.Members() {
+					if m.Name() != nil && ast.IsIdentifier(m.Name()) {
+						memberNames[m.Name().Text()] = true
+					}
+				}
+				if len(memberNames) > 0 {
+					for _, sf := range c.program.SourceFiles() {
+						if !sf.IsDeclarationFile || ast.IsExternalModule(sf) {
+							continue
+						}
+						if sym := sf.Locals[ifName]; sym != nil {
+							for _, d := range sym.Declarations {
+								if ast.IsInterfaceDeclaration(d) {
+									for _, dm := range d.Members() {
+										if dm.Name() != nil && ast.IsIdentifier(dm.Name()) && memberNames[dm.Name().Text()] {
+											return false
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			if (reqUse != 0 || c.program.Options().NoUnusedParameters.IsTrue()) && hasUnusedTypeParam(stmt) {
 				irTrace(f, "unused type param in interface %s", stmt.Name().Text())
 				return false
