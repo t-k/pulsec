@@ -8,29 +8,37 @@ typedef enum {
   TYPE_ERROR, TYPE_POISON, TYPE_NEVER, TYPE_UNKNOWN, TYPE_VOID, TYPE_UNDEFINED, TYPE_NULL,
   TYPE_BOOLEAN, TYPE_NUMBER, TYPE_STRING, TYPE_REGEXP, TYPE_MATCH, TYPE_MATCH_GROUPS, TYPE_GROUPS, TYPE_EXCEPTION,
   TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL,
-  TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY
+  TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY,
+  TYPE_PROMISE, TYPE_CLASS, TYPE_TUPLE, TYPE_ENUM, TYPE_UNIQUE, TYPE_LIB, TYPE_INDEXED
 } V2TypeKind;
 typedef struct Signature Signature;
 struct Signature {
-  TypeId *parameters, result, parameter, constraint;
+  TypeId *parameters, result, parameter, constraint, key_parameter;
   uint32_t count, required;
   Signature *overload;
-  bool implementation, generic, rest;
+  struct V2Diag *origin;
+  struct V2Diag *parameters_at;
+  const char *first_name;
+  bool implementation, generic, rest, async;
 };
 typedef struct Property Property;
 struct Property {
   const char *name;
   TypeId type;
   Property *next;
-  bool optional;
+  bool optional, readonly;
+  struct V2Diag *origin;
+  TypeId owner;
+  bool protected_member;
 };
 typedef struct { TypeId parameter, argument; } TypeMapper;
 typedef struct Instantiated Instantiated;
 typedef struct {
   V2TypeKind kind;
-  TypeId base;
+  TypeId base, parameter;
   const char *literal;
-  bool fresh;
+  bool fresh, readonly;
+  enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
   uint32_t aliasCount;
@@ -44,6 +52,7 @@ typedef struct {
   V2Type *types;
   uint32_t count, capacity;
   Instantiated *instances;
+  struct RelationEntry *relations;
 } TypeGraph;
 typedef enum { REL_FALSE, REL_TRUE, REL_MAYBE } Relation;
 typedef enum { FLOW_START, FLOW_ASSIGN, FLOW_TRUE, FLOW_FALSE, FLOW_RETURN, FLOW_THROW, FLOW_JOIN } FlowKind;
@@ -58,7 +67,7 @@ void v2_types_init(TypeGraph *, Arena *);
 TypeId v2_type(TypeGraph *, V2Type);
 TypeId v2_union(TypeGraph *, const TypeId *, uint32_t);
 TypeId v2_instantiate(TypeGraph *, TypeId, TypeMapper);
-Relation v2_relate(const TypeGraph *, TypeId, TypeId);
+Relation v2_relate(TypeGraph *, TypeId, TypeId);
 typedef struct V2Entry V2Entry;
 struct V2Entry {
   const char *name;

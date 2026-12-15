@@ -1,11 +1,24 @@
 #include "types.h"
 
+/* An active pair is a provisional success only within this proof. No
+   descendant result is published, even if it returns before a failing sibling. */
+typedef struct RelationEntry {
+  TypeId from, to;
+  Relation result;
+} RelationEntry;
 typedef struct Pair Pair;
 struct Pair { TypeId from, to; const Pair *previous; };
 
-static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth) {
+/* Unknown operations are not coinductive assumptions. Only an active
+   structural pair can discharge a Maybe when the root unwinds. */
+static Relation incomplete(bool *unknown) {
+  *unknown = true;
+  return REL_MAYBE;
+}
+
+static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *stack, unsigned depth, bool *unknown) {
   if (depth >= 128 || from == TYPE_POISON || to == TYPE_POISON || from >= g->count || to >= g->count)
-    return REL_MAYBE;
+    return incomplete(unknown);
   if (from == TYPE_ANY || to == TYPE_ANY)
     return to == TYPE_NEVER ? REL_FALSE : REL_TRUE;
   if (from == to || from == TYPE_NEVER || to == TYPE_UNKNOWN || from == TYPE_ERROR || to == TYPE_ERROR)
@@ -20,7 +33,7 @@ static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *s
     const V2Type *u = all ? a : b;
     Relation result = all ? REL_TRUE : REL_FALSE;
     for (uint32_t i = 0; i < u->count; i++) {
-      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1);
+      Relation r = relate(g, all ? u->members[i] : from, all ? to : u->members[i], &current, depth + 1, unknown);
       if (r == (all ? REL_FALSE : REL_TRUE))
         return r;
       if (r == REL_MAYBE)
@@ -32,27 +45,48 @@ static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *s
     return eq(a->literal, b->literal) ? REL_TRUE : REL_FALSE;
   if (a->kind == TYPE_TEMPLATE)
     return to == TYPE_STRING ? REL_TRUE : REL_FALSE;
+  if (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY && a->readonly && !b->readonly)
+    return REL_FALSE;
+  if (a->kind == TYPE_LIB && b->kind == TYPE_LIB)
+    return eq(a->literal, b->literal) ? REL_TRUE : incomplete(unknown);
+  if (a->kind == TYPE_UNIQUE && to == TYPE_SYMBOL)
+    return REL_TRUE;
+  if (a->kind == TYPE_ENUM && to == a->base)
+    return REL_TRUE;
+  if ((a->kind == TYPE_PROMISE && b->kind == TYPE_PROMISE) ||
+      (a->kind == TYPE_ARRAY && b->kind == TYPE_ARRAY))
+    return relate(g, a->base, b->base, &current, depth + 1, unknown);
   if (a->kind == TYPE_RECORD && b->kind == TYPE_RECORD) {
-    if (a->base || b->base)
-      return REL_MAYBE;
+    if (a->base || b->base || a->signature || b->signature)
+      return incomplete(unknown);
+    bool common = false;
+    Relation result = REL_TRUE;
     for (Property *p = b->properties; p; p = p->next) {
       Property *q = a->properties;
       while (q && !eq(p->name, q->name))
         q = q->next;
       if (!q && p->optional)
         continue;
-      if (!q || relate(g, q->type, p->type, &current, depth + 1) != REL_TRUE)
-        return REL_MAYBE;
+      if (!q || p->owner != q->owner || (q->optional && !p->optional))
+        return REL_FALSE;
+      common = true;
+      Relation r = relate(g, q->type, p->type, &current, depth + 1, unknown);
+      if (r == REL_FALSE)
+        return r;
+      if (r == REL_MAYBE)
+        result = r;
     }
+    if (!common && a->properties && b->properties)
+      return REL_FALSE;
     if (a->fresh)
       for (Property *p = a->properties; p; p = p->next) {
         Property *q = b->properties;
         while (q && !eq(p->name, q->name))
           q = q->next;
         if (!q)
-          return REL_MAYBE;
+          return REL_FALSE;
       }
-    return REL_TRUE;
+    return result;
   }
   if (a->kind == TYPE_FUNCTION && b->kind == TYPE_FUNCTION) {
     Signature *x = a->signature, *y = b->signature;
@@ -60,23 +94,42 @@ static Relation relate(const TypeGraph *g, TypeId from, TypeId to, const Pair *s
       return REL_TRUE;
     if (x->generic || y->generic || x->count != y->count || x->parameter || y->parameter || x->overload || y->overload ||
         x->required > y->required || !x->result || !y->result)
-      return REL_MAYBE;
-    for (uint32_t i = 0; i < x->count; i++)
-      if (relate(g, y->parameters[i], x->parameters[i], &current, depth + 1) != REL_TRUE)
-        return REL_MAYBE;
-    return relate(g, x->result, y->result, &current, depth + 1);
+      return incomplete(unknown);
+    Relation result = REL_TRUE;
+    for (uint32_t i = 0; i < x->count; i++) {
+      Relation r = relate(g, y->parameters[i], x->parameters[i], &current, depth + 1, unknown);
+      if (r == REL_FALSE)
+        return r;
+      if (r == REL_MAYBE)
+        result = r;
+    }
+    Relation r = y->result == TYPE_VOID ? REL_TRUE : relate(g, x->result, y->result, &current, depth + 1, unknown);
+    return r == REL_TRUE ? result : r;
   }
   if (a->kind == TYPE_RECORD || b->kind == TYPE_RECORD)
-    return REL_MAYBE;
+    return incomplete(unknown);
   if (a->kind == TYPE_LITERAL && b->kind == TYPE_LITERAL)
     return a->base == b->base && eq(a->literal, b->literal) ? REL_TRUE : REL_FALSE;
   if (a->kind == TYPE_LITERAL || a->kind == TYPE_PARAMETER)
-    return relate(g, a->base, to, &current, depth + 1);
+    return relate(g, a->base, to, &current, depth + 1, unknown);
   if (a->kind == TYPE_FUNCTION || b->kind == TYPE_FUNCTION || b->kind == TYPE_PARAMETER)
-    return REL_MAYBE;
+    return incomplete(unknown);
   return from == TYPE_UNDEFINED && to == TYPE_VOID ? REL_TRUE : REL_FALSE;
 }
 
-Relation v2_relate(const TypeGraph *g, TypeId from, TypeId to) {
-  return relate(g, from, to, NULL, 0);
+Relation v2_relate(TypeGraph *g, TypeId from, TypeId to) {
+  bool unknown = false;
+  if (from < TYPE_LITERAL && to < TYPE_LITERAL)
+    return relate(g, from, to, NULL, 0, &unknown);
+  if (!g->relations)
+    g->relations = alloc_zero(g->arena, 256 * sizeof *g->relations);
+  RelationEntry *slot = &g->relations[(from * 31u + to) & 255u];
+  if (slot->from == from && slot->to == to)
+    return slot->result;
+  Relation result = relate(g, from, to, NULL, 0, &unknown);
+  if (result == REL_MAYBE && !unknown)
+    result = REL_TRUE;
+  if (result != REL_MAYBE)
+    *slot = (RelationEntry){from, to, result};
+  return result;
 }

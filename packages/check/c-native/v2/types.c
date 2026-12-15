@@ -87,22 +87,76 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   return v2_type(g, (V2Type){.kind = TYPE_UNION, .members = members, .display = display, .count = n});
 }
 
-TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
-  if (source >= g->count || mapper.argument >= g->count || mapper.argument == TYPE_POISON)
+/* Install record placeholders in the local substitution before following
+   their properties. Publish only after the entire substitution succeeds. */
+static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instantiated **pending, unsigned depth) {
+  if (depth >= 128 || source >= g->count || source == TYPE_POISON)
     return TYPE_POISON;
   if (source == mapper.parameter)
     return mapper.argument;
   V2Type t = g->types[source];
-  if (t.kind != TYPE_UNION)
-    return t.kind == TYPE_FUNCTION ? TYPE_POISON : source;
-  for (Instantiated *i = g->instances; i; i = i->next)
+  if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
+    return TYPE_POISON;
+  if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
+      t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION)
+    return source;
+  for (Instantiated *i = *pending; i; i = i->next)
     if (i->source == source && i->mapper.parameter == mapper.parameter && i->mapper.argument == mapper.argument)
       return i->result;
-  TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
-  for (uint32_t i = 0; i < t.count; i++)
-    items[i] = v2_instantiate(g, t.display[i], mapper);
   Instantiated *entry = NEW(g->arena, Instantiated);
-  *entry = (Instantiated){source, v2_union(g, items, t.count), mapper, g->instances};
-  g->instances = entry;
+  *entry = (Instantiated){source, TYPE_POISON, mapper, *pending};
+  *pending = entry;
+  if (t.kind == TYPE_UNION) {
+    TypeId *items = alloc_zero(g->arena, t.count * sizeof *items);
+    for (uint32_t i = 0; i < t.count; i++)
+      items[i] = substitute(g, t.display[i], mapper, pending, depth + 1);
+    entry->result = v2_union(g, items, t.count);
+    return entry->result;
+  }
+  entry->result = v2_type(g, t);
+  if (entry->result == TYPE_POISON)
+    return TYPE_POISON;
+  if (t.base) {
+    t.base = substitute(g, t.base, mapper, pending, depth + 1);
+    if (t.base == TYPE_POISON)
+      return TYPE_POISON;
+  }
+  Property **tail = &t.properties;
+  for (Property *p = t.properties; p; p = p->next) {
+    Property *copy = NEW(g->arena, Property);
+    *copy = *p;
+    copy->type = substitute(g, p->type, mapper, pending, depth + 1);
+    if (copy->type == TYPE_POISON)
+      return TYPE_POISON;
+    *tail = copy;
+    tail = &copy->next;
+  }
+  if (t.signature) {
+    Signature *sig = NEW(g->arena, Signature);
+    *sig = *t.signature;
+    if (sig->overload || sig->generic || !sig->result)
+      return TYPE_POISON;
+    sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
+    for (uint32_t i = 0; i < sig->count; i++) {
+      sig->parameters[i] = substitute(g, t.signature->parameters[i], mapper, pending, depth + 1);
+      if (sig->parameters[i] == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    sig->result = substitute(g, sig->result, mapper, pending, depth + 1);
+    if (sig->result == TYPE_POISON)
+      return TYPE_POISON;
+    t.signature = sig;
+  }
+  g->types[entry->result] = t;
   return entry->result;
+}
+
+TypeId v2_instantiate(TypeGraph *g, TypeId source, TypeMapper mapper) {
+  if (mapper.argument >= g->count || mapper.argument == TYPE_POISON || mapper.parameter == TYPE_POISON)
+    return TYPE_POISON;
+  Instantiated *pending = g->instances;
+  TypeId result = substitute(g, source, mapper, &pending, 0);
+  if (result != TYPE_POISON)
+    g->instances = pending;
+  return result;
 }

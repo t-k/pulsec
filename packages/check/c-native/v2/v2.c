@@ -262,6 +262,9 @@ void v2_run_project(Project *p) {
   v2_types_init(&graph, &p->arena);
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
   for (size_t i = 0; i < p->count; i++)
+    if (p->files[i]->declaration && !p->files[i]->is_module)
+      check_unit(&program, units, modules, &graph, i, 0);
+  for (size_t i = 0; i < p->count; i++)
     check_unit(&program, units, modules, &graph, i, 0);
   for (size_t i = 0; i < p->count; i++)
     v2_free_ast(&units[i].ast);

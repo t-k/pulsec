@@ -3,6 +3,7 @@
 #include "json.h"
 #ifndef PULSEC_LINT_ONLY
 #include "v2/v2.h"
+#include "v2/diag.h"
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,12 @@ static void quoted(FILE *out, const char *s) {
   fputc('"', out);
 }
 static void report(FILE *out, bool json, const char *file, const Report *r) {
+#ifndef PULSEC_LINT_ONLY
+  if (json && r->diagnostic) {
+    v2_emit_diag_json(out, r->diagnostic);
+    return;
+  }
+#endif
   if (json) {
     fputc('{', out);
     if (file) {

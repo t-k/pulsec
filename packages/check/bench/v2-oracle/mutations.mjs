@@ -13,7 +13,7 @@
  *     <c-binary> <go-oracle> <fixtures-dir> [project...] [--v2]
  */
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -103,7 +103,7 @@ function invoke(exe, args) {
 let anyFail = false;
 for (const spec of targets) {
   const src = join(fixturesDir, spec.name, spec.subdir);
-  const work = mkdtempSync(join(tmpdir(), `pulsec-mut-${spec.name}-`));
+  const work = mkdtempSync(join(realpathSync(tmpdir()), `pulsec-mut-${spec.name}-`));
   try {
     const extra = {
       preact: ['test/ts'],

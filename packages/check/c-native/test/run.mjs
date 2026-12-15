@@ -6682,3 +6682,81 @@ test('v2 checks callbacks even when the return type is explicit any', t => {
   const run = project(t, 'type Callback = (x: string) => any; function use(f: Callback): void {} use(x => { return x << 3; });')
   assert.equal(run('check', 2, '--v2', '--json').stats.Unsupported, 1)
 })
+
+test('v2 checks awaited values and preserves Promise results', t => {
+  const run = project(t, 'async function f(): Promise<number> { return await Promise.resolve(1); } const p: Promise<string> = f();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks readonly, excess and nested properties', t => {
+  const run = project(t, 'interface A { readonly x?: number } const a: A = { y: 1 }; a.x = 2; const b: { x: { n: number } } = { x: { n: "bad" } };')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2353, 2540, 2322])
+})
+
+test('v2 keeps poison inside async and contextual initializers', t => {
+  for (const source of ['async function f(): Promise<number> { return await (1 ** 2); }',
+    'const a: { x: number } = { x: 1 ** 2 };', 'const b: number[] = [1 ** 2];'])
+    assert.equal(project(t, source)('check', 2, '--v2', '--json').stats.Unsupported, 1)
+})
+
+test('v2 follows a recursive generic interface and a conditional alias', t => {
+  const run = project(t, 'interface Link<T> { value: T; next?: Link<T> } type Select<T> = T extends string ? number : boolean; const x: Link<Select<string>> = { value: 1 }; const n: number = x.value;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks class parameter properties, this and private access', t => {
+  const run = project(t, 'class Box<T> { constructor(private readonly value: T) {} getValue(): T { return this.value; } self(): this { return this; } } const b = new Box<number>(1); const n: number = b.self().getValue(); const bad = b.value;')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2341])
+})
+
+test('v2 narrows both records of a tagged union', t => {
+  const run = project(t, 'type U = { tag: "x"; data: number } | { tag: "y"; data: string }; function f(u: U): number { return u.tag === "x" ? u.data : u.data.length; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks tuple bounds and readonly array mutation', t => {
+  const run = project(t, 'const a: [number] = [1]; const x = a[1]; const b: readonly number[] = [1]; b.push(2);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2493, 2339])
+})
+
+test('v2 resolves symbol keys and enum members', t => {
+  const run = project(t, 'const k: unique symbol = Symbol.for("key"); const enum Tag { A, B } interface Item { [k]: Tag } function read(x: Item): Tag { return x[k]; } const t: Tag = Tag.A;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 checks Web API types against active libraries', t => {
+  const run = project(t, 'const bytes: Uint8Array = new TextEncoder().encode("s"); const text: string = new TextDecoder().decode(bytes); const size: number = bytes.byteLength;')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 applies recursive readonly and writable mappings', t => {
+  const run = project(t, [
+    'type Freeze<T> = T extends object ? { readonly [K in keyof T]: Freeze<T[K]> } : T;',
+    'type Thaw<T> = T extends object ? { -readonly [K in keyof T]: Thaw<T[K]> } : T;',
+    'type Model = { nested: { count: number } };',
+    'function f(x: Freeze<Model>, y: Thaw<Freeze<Model>>): number { x.nested.count = 2; y.nested.count = 3; return y.nested.count; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2540])
+})
+
+test('v2 narrows an unknown value to an Error subclass', t => {
+  const run = project(t, 'interface Coded { code: string } class Failure extends Error implements Coded { readonly code = "E" } function f(x: unknown): string { if (x instanceof Failure) return x.message; return "ok"; }')
+  assert.equal(run('check', 0, '--v2', '--json').stats.Unsupported, 0)
+})
+
+test('v2 rejects structural implements clauses and incompatible callbacks', t => {
+  const run = project(t, 'class A implements { value: number } {} function f(g: (v: string) => number) { return g("a"); } f((v: number) => v);')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2500, 2345])
+})
+
+test('v2 infers a constrained property key and its indexed result', t => {
+  const run = project(t, 'function get<T, K extends keyof T>(x: T, k: K) { return x[k]; } const v: number = get({ id: 1 }, "id"); get({ id: 1 }, "missing");')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2345])
+})
+
+test('v2 resolves typed ambient constants before module bodies', t => {
+  const run = project(t, 'export const n: number = DEBUG;', { 'src/z.d.ts': 'declare const DEBUG: boolean;' })
+  const { stats, reports } = run('check', 1, '--v2', '--json')
+  assert.equal(stats.Unsupported, 0)
+  assert.deepEqual(reports.map(r => r.code), [2322])
+})

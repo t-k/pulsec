@@ -6,8 +6,9 @@ import { performance } from 'node:perf_hooks'
 
 const [binary, tsgo, fixtures] = process.argv.slice(2)
 if (!fixtures || process.platform !== 'darwin')
-  throw new Error('Usage on macOS: node test/v2-bench.mjs <C executable> <standalone tsgo> <fixture root>')
+  throw new Error('Usage on macOS: node test/v2-bench.mjs <C executable> <standalone tsgo> <fixture root> [--latency-only]')
 
+const latencyOnly = process.argv.includes('--latency-only')
 const env = { ...process.env, PULSEC_C_V2: '0', PULSEC_NATIVE_STATS: '0' }
 function invoke(command, rss) {
   const [exe, ...args] = rss ? ['/usr/bin/time', '-l', ...command] : command
@@ -23,19 +24,26 @@ function invoke(command, rss) {
   return Number(match[1])
 }
 
-for (const project of ['defu', 'ms', 'cookie']) {
-  const config = realpathSync(join(fixtures, project, 'tsconfig.pulsec.json'))
+for (const project of ['defu', 'ms', 'cookie', 'neverthrow', 'jose', 'immer']) {
+  const config = realpathSync(join(fixtures, project, project === 'jose' ? 'tsconfig.json' : 'tsconfig.pulsec.json'))
   const engines = [
     { name: 'v2', command: [binary, 'check', '--v2', '--json', '-p', config] },
     { name: 'tsgo', command: [tsgo, '--noEmit', '--pretty', 'false', '-p', config] }
   ]
+  const check = spawnSync(binary, engines[0].command.slice(1), { env, encoding: 'utf8' })
+  if (check.status === 2) {
+    console.error(project + ' is unsupported by v2')
+    process.exitCode = 1
+    continue
+  }
+  assert.equal(check.status, 0, check.stderr)
   for (const engine of engines) {
     invoke(engine.command, false)
     engine.times = []
-    engine.peakBytes = 0
+    engine.peakBytes = latencyOnly ? undefined : 0
   }
   // Collect RSS separately so launching time(1) does not affect latency.
-  for (const rss of [false, true]) {
+  for (const rss of latencyOnly ? [false] : [false, true]) {
     for (let round = 0; round < 7; round++) {
       for (let j = 0; j < engines.length; j++) {
         const engine = engines[(round + j) % engines.length]
@@ -50,4 +58,5 @@ for (const project of ['defu', 'ms', 'cookie']) {
     result[name] = { medianMs: +times.sort((a, b) => a - b)[3].toFixed(3), peakBytes }
   result.speedup = +(result.tsgo.medianMs / result.v2.medianMs).toFixed(2)
   console.log(JSON.stringify(result))
+  if (result.v2.medianMs >= result.tsgo.medianMs) process.exitCode = 1
 }

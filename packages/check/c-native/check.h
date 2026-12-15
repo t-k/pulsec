@@ -38,6 +38,9 @@ struct Report {
   int code;
   const char *rule, *message;
   Report *next;
+#ifndef PULSEC_LINT_ONLY
+  struct V2Diag *diagnostic;
+#endif
 };
 typedef struct Export Export;
 struct Export {

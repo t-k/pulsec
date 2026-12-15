@@ -181,7 +181,38 @@ static void snapshot_invariants(void) {
   free(copy);
 }
 
+static void recursive_relation(TypeId leaf, bool cycle_first, bool nested) {
+  Arena arena = {0};
+  TypeGraph g;
+  v2_types_init(&g, &arena);
+  TypeId root[2], inner[2];
+  Property link[2], value[2], back[2];
+  for (unsigned i = 0; i < 2; i++) {
+    root[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = cycle_first ? link+i : value+i});
+    back[i] = (Property){"back", root[i]};
+    inner[i] = v2_type(&g, (V2Type){.kind = TYPE_RECORD, .properties = back+i});
+    link[i] = (Property){"next", inner[i], cycle_first ? value+i : NULL};
+    value[i] = (Property){"value", i ? leaf : TYPE_NUMBER, cycle_first ? NULL : link+i};
+  }
+  Relation expected = leaf == TYPE_POISON ? REL_MAYBE : leaf == TYPE_NUMBER ? REL_TRUE : REL_FALSE;
+  assert(v2_relate(&g, root[0], root[1]) == expected);
+  TypeId *repeat = nested ? inner : root;
+  assert(v2_relate(&g, repeat[0], repeat[1]) == expected);
+  assert(v2_relate(&g, inner[0], inner[1]) == expected);
+  if (leaf == TYPE_POISON) {
+    value[1].type = TYPE_NUMBER;
+    assert(v2_relate(&g, root[0], root[1]) == REL_TRUE);
+    assert(v2_relate(&g, inner[0], inner[1]) == REL_TRUE);
+  }
+  release(&arena);
+}
+
 static void graph_invariants(void) {
+  for (int i = 0; i < 4; i++) {
+    recursive_relation(TYPE_NUMBER, i & 1, i & 2);
+    recursive_relation(TYPE_STRING, i & 1, i & 2);
+    recursive_relation(TYPE_POISON, i & 1, i & 2);
+  }
   Arena arena = {0};
   TypeGraph g;
   v2_types_init(&g, &arena);

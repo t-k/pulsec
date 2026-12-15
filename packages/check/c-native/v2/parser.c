@@ -1058,6 +1058,10 @@ static void class_body(Parser *p, bool iface, bool exported) {
     next(p);
     do {
       Mark a = mark();
+      if (ref && !iface && is("{")) {
+        type_atom(p);
+        continue;
+      }
       if (ref) {
         qualified(p);
         types(p, false);
