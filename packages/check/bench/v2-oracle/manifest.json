@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "tsgoColdStartFloorMs": {
+    "machine": "darwin-arm64",
+    "tsgoVersion": "7.0.0-dev.20260707.2",
+    "empty": 146.8,
+    "defu": 51.9,
+    "ms": 65.6,
+    "cookie": 51.5
+  },
+  "projects": [
+    { "name": "defu", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/defu.ts", "slice": "S2" },
+    { "name": "ms", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S2" },
+    { "name": "cookie", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S2" },
+    { "name": "neverthrow", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-a" },
+    { "name": "jose", "subdir": "", "tsconfig": "tsconfig.json", "entry": "src/index.ts", "slice": "S3-a" },
+    { "name": "immer", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/immer.ts", "slice": "S3-a" },
+    { "name": "ts-pattern", "subdir": "", "tsconfig": "tsconfig.json", "entry": "src/index.ts", "slice": "S3-a" },
+    { "name": "preact", "subdir": "", "tsconfig": "test/ts/tsconfig.pulsec.json", "entry": "test/ts/preact.tsx", "slice": "S3-a" },
+    { "name": "radashi", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/mod.ts", "slice": "S3-b" },
+    { "name": "es-toolkit", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-b" },
+    { "name": "valibot", "subdir": "library", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-b" },
+    { "name": "zod", "subdir": "packages/zod", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-b" },
+    { "name": "hono", "subdir": "", "tsconfig": "tsconfig.build.json", "entry": "src/index.ts", "slice": "S3-b" },
+    { "name": "trpc", "subdir": "packages/server", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-b" },
+    { "name": "kysely", "subdir": "", "tsconfig": "tsconfig.pulsec.json", "entry": "src/index.ts", "slice": "S3-b" }
+  ]
+}

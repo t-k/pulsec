@@ -1,0 +1,14 @@
+mode	input	cache
+legacy	clean	off
+v2	clean	warm
+env	clean	warm
+shadow	error	warm
+shadow	clean	cold
+v2	error	cold
+v2	unsupported	off
+legacy	unsupported	cold
+env	unsupported	cold
+shadow	unsupported	off
+legacy	error	off
+legacy	unsupported	warm
+env	error	off

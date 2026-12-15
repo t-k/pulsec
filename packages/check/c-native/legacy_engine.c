@@ -8818,7 +8818,7 @@ static bool unsupported_reference(const Project *p, Module *m) {
          strstr(ref + sizeof(dom) - 1, "<reference ");
 }
 
-void check_module(const Project *p, Module *m, Arena *scratch) {
+static void check_module(const Project *p, Module *m, Arena *scratch) {
   if (m->syntax_error)
     return;
   if (!p->lint && (m->unresolved ||
@@ -8914,4 +8914,10 @@ void check_module(const Project *p, Module *m, Arena *scratch) {
       }
     }
   }
+}
+
+void legacy_check_module(Project *p, Module *m) {
+  Arena scratch = {0};
+  check_module(p, m, &scratch);
+  release(&scratch);
 }

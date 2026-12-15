@@ -7,7 +7,7 @@ import { test } from 'node:test'
 const bin = resolve(process.argv[2] || join(import.meta.dirname, '../../build/pulsec-check-c'))
 const root = join(import.meta.dirname, '../build')
 mkdirSync(root, { recursive: true })
-function project(t, source, files = {}, config = {}) {
+function projectDirectory(t, source, files = {}, config = {}) {
   const dir = mkdtempSync(join(root, 'unit-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const tsconfig = { compilerOptions: { strict: true, target: 'ES2022', types: [] }, include: ['src/**/*.ts'], ...config }
@@ -15,6 +15,10 @@ function project(t, source, files = {}, config = {}) {
     mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), text)
   }
+  return dir
+}
+function project(t, ...inputs) {
+  const dir = projectDirectory(t, ...inputs)
   return (mode, status, ...args) => {
     const result = spawnSync(bin, [mode, '-p', dir, ...args], {
       env: { ...process.env, PULSEC_NATIVE_STATS: '1' }, encoding: 'utf8'
@@ -6422,4 +6426,79 @@ test('constrained rest inference keeps failed bounds on the false branch', t => 
   project(t, src.replace('"ok"', '123'))('check', 1)
   for (const items of ['infer R,...infer R', '...infer R,infer R'])
     project(t, 'type Mixed<T> = T extends ['+items+'] ? R : string;')('check', 2)
+})
+
+const modes = readFileSync(join(import.meta.dirname, 'modes.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)
+for (const row of modes) {
+  test('execution contract ' + row, t => {
+    const [mode, input, cache] = row.split('\t')
+    const dir = projectDirectory(t, {
+      clean: 'const n = 1;', error: 'const n: number = "bad";', unsupported: 'const n = "'
+    }[input], { 'src/second.ts': 'export const other = 1;' })
+    const path = join(dir, 'cache')
+    const cacheArgs = cache === 'off' ? [] : ['--cache-dir', path]
+    function invoke(engine, args, stats = true) {
+      const flags = { legacy: [], env: [], v2: ['--v2'], shadow: ['--v2-shadow'] }[engine]
+      const result = spawnSync(bin, ['check', ...flags, '-p', dir, '--json', ...args], {
+        env: { ...process.env, PULSEC_C_V2: engine === 'env' ? '1' : '0', PULSEC_NATIVE_STATS: stats ? '1' : '0' },
+        encoding: 'utf8'
+      })
+      assert.equal(result.signal, null)
+      assert.doesNotMatch(result.stderr, /Sanitizer|runtime error:/)
+      return { ...result, stats: stats && JSON.parse(result.stderr) }
+    }
+    const baseline = invoke('legacy', cache === 'warm' ? cacheArgs : [])
+    assert.equal(baseline.status, { clean: 0, error: 1, unsupported: 2 }[input])
+    if (cache === 'warm' && input !== 'unsupported')
+      assert.equal(invoke('legacy', cacheArgs).stats.Reused, 2)
+    const actual = invoke(mode, cacheArgs)
+    const poison = mode === 'v2' || mode === 'env'
+    assert.equal(actual.status, poison ? 2 : baseline.status)
+    assert.equal(actual.stdout, poison ? '[]\n' : baseline.stdout)
+    if (mode !== 'legacy') {
+      assert.equal(actual.stats.Reused, 0)
+      if (cache === 'cold') assert.ok(!existsSync(path))
+    }
+    if (poison) {
+      assert.equal(actual.stats.Unsupported, 2)
+      assert.equal(actual.stats.Independent, 0)
+    }
+    if (mode === 'shadow') {
+      assert.deepEqual(actual.stats, { ...baseline.stats, Shadow: {
+        V1Status: baseline.status, V2Status: 2, V2Independent: 0, V2Unsupported: 2, V2Diagnostics: 0
+      } })
+      const quiet = invoke(mode, cacheArgs, false)
+      assert.equal(quiet.stdout, baseline.stdout)
+      assert.equal(quiet.status, baseline.status)
+      assert.equal(quiet.stderr, invoke('legacy', [], false).stderr)
+    }
+  })
+}
+
+test('lint-only build preserves both lint rules and rejects v2', t => {
+  const dir = projectDirectory(t, 'debugger; Promise.resolve(1);')
+  const lint = join(dir, 'lint-only')
+  const build = spawnSync(process.execPath, [join(import.meta.dirname, '../build.mjs'), '--lint-only'],
+    { env: { ...process.env, PULSEC_C_OUT: lint }, encoding: 'utf8' })
+  assert.equal(build.status, 0, build.stderr)
+  const args = ['lint', '-p', dir, '--json']
+  const actual = spawnSync(lint, args, { encoding: 'utf8' })
+  assert.equal(actual.status, 1)
+  assert.equal(actual.stdout, spawnSync(bin, args, { encoding: 'utf8' }).stdout)
+  assert.deepEqual(JSON.parse(actual.stdout).map(r => r.ruleId), ['no-debugger', 'no-floating-promises'])
+  assert.equal(spawnSync(lint, [...args, '--v2']).status, 2)
+  assert.equal(spawnSync(lint, args, { env: { ...process.env, PULSEC_C_V2: '1' } }).status, 2)
+  assert.equal(spawnSync(lint, ['check', '-p', dir]).status, 2)
+})
+
+test('shadow compares incomplete project loads without producing stdout', t => {
+  const dir = projectDirectory(t, '', {}, { include: [], files: [] })
+  const result = spawnSync(bin, ['check', '--v2-shadow', '-p', dir, '--json'], {
+    env: { ...process.env, PULSEC_NATIVE_STATS: '1' }, encoding: 'utf8'
+  })
+  assert.equal(result.status, 2)
+  assert.equal(result.stdout, '')
+  const { Shadow } = JSON.parse(result.stderr.trim().split('\n').at(-1))
+  assert.equal(Shadow.V1Status, 2)
+  assert.equal(Shadow.V2Status, 2)
 })

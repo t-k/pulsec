@@ -425,9 +425,13 @@ func runStats(args []string, stats *moduleStats) ([]byte, int) {
 	flags.StringVar(&r.rule, "rule", "", "")
 	flags.BoolVar(&r.json, "json", false, "")
 	flags.BoolVar(&r.reference, "reference", false, "")
+	dump := flags.String("dump-oracle", "", "")
 	dir := flags.String("cache-dir", "", "")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || r.rule != "" && (r.mode != "lint" || r.rule != "no-debugger" && r.rule != "no-floating-promises") {
 		return []byte(usage), 2
+	}
+	if *dump != "" {
+		return dumpOracle(r, *dump)
 	}
 	key := runtime.GOOS + "\x00" + cwd + "\x00" + strings.Join(args, "\x00")
 	if *dir != "" {

@@ -744,7 +744,6 @@ typedef struct {
 static void *worker(void *data) {
   Pool *pool = data;
   Project *p = pool->project;
-  Arena scratch = {0};
   for (;;) {
     size_t i = atomic_fetch_add_explicit(&pool->next, 1, memory_order_relaxed);
     if (i >= p->count)
@@ -755,8 +754,7 @@ static void *worker(void *data) {
     else if (pool->phase == PARSE)
       parse(m, p->lint);
     else if (!p->lint || m->root)
-      check_module(p, m, &scratch);
-    release(&scratch);
+      legacy_check_module(p, m);
   }
   return NULL;
 }

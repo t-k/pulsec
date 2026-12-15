@@ -3,7 +3,39 @@
 #include <assert.h>
 #include <stdio.h>
 
+#include "../v2/diag.h"
+#include <stdlib.h>
+
+static void diagnostic_bytes(void) {
+  V2DiagChild leaf = {.message = "leaf"};
+  V2DiagChild children[] = {{"first", &leaf, 1}, {"second", NULL, 0}};
+  V2DiagRelated note = {.category = V2_CAT_MESSAGE, .message = "note"};
+  V2DiagRelated related[] = {
+      {.category = V2_CAT_WARNING, .message = "warn", .related = &note, .related_count = 1},
+      {.category = V2_CAT_SUGGESTION, .message = "fix", .rule = "hint"}};
+  V2Diag d = {.file_name = "a.ts", .line = 1, .column = 10, .code = 2322, .category = V2_CAT_ERROR,
+              .message = "a < b & \"c\"", .children = children, .child_count = 2, .related = related, .related_count = 2};
+  char *buf = NULL;
+  size_t size = 0;
+  FILE *out = open_memstream(&buf, &size);
+  assert(out);
+  v2_emit_diag_json(out, &d);
+  assert(fclose(out) == 0);
+  assert(eq(buf, "{\"fileName\":\"a.ts\",\"line\":1,\"column\":10,\"code\":2322,\"category\":\"error\","
+                 "\"message\":\"a \\u003c b \\u0026 \\\"c\\\"\\n  first\\n    leaf\\n  second\","
+                 "\"related\":[{\"category\":\"warning\",\"message\":\"warn\",\"related\":[{\"category\":\"message\","
+                 "\"message\":\"note\"}]},{\"ruleId\":\"hint\",\"category\":\"suggestion\",\"message\":\"fix\"}]}"));
+  free(buf);
+  out = open_memstream(&buf, &size);
+  assert(out);
+  v2_emit_diag_text(out, &d);
+  assert(fclose(out) == 0);
+  assert(eq(buf, "a.ts:1:10 TS2322  a < b & \"c\"\n  first\n    leaf\n  second\n"));
+  free(buf);
+}
+
 int main(void) {
+  diagnostic_bytes();
   Module m = {.source = "/* 😀 */ const foo = [foo];"};
   m.size = strlen(m.source);
   parse(&m, false);
@@ -17,9 +49,8 @@ int main(void) {
   for (int i = 0; i < 4; i++) {
     Module file = {.source = cases[i], .size = strlen(cases[i])};
     Project p = {.lint = i == 3, .floating = i == 3};
-    Arena scratch = {0};
     parse(&file, p.lint);
-    check_module(&p, &file, &scratch);
+    legacy_check_module(&p, &file);
     assert(!file.syntax_error);
     assert(file.unsupported == (i == 2));
     assert((file.reports != NULL) == (i == 0 || i == 3));
@@ -27,7 +58,6 @@ int main(void) {
       assert(file.reports->code == 2322);
     if (i == 3)
       assert(eq(file.reports->rule, "no-floating-promises"));
-    release(&scratch);
     release(&file.arena);
   }
   Module jsx = {.tsx = true, .source = "const ui = <><x a={first}>😀{second}</x></>;\nnext;"};

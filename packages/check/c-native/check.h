@@ -96,7 +96,7 @@ typedef struct {
 bool load_project(Project *, const char *);
 Module *augmentation_target(const Project *, Arena *, const Module *, const char *);
 void parse(Module *, bool lint);
-void check_module(const Project *, Module *, Arena *);
+void legacy_check_module(Project *p, Module *m);
 typedef enum { DISCOVER, PARSE, CHECK } Phase;
 void run_phase(Project *, Phase);
 void run(Project *);
