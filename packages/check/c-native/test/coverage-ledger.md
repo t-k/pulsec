@@ -639,3 +639,21 @@ Existing row tests cover finite keys. Add symbolic key sets, string extraction, 
 
 ## Follow-up projections
 Validate explicit fields beside an unknown string index, numeric default assertions, and finite array depths. Compare wrong property types, unrelated bounds, wrong depths, and private constructor access against positive cases. Existing tests cover bare dictionaries and arrays separately.
+
+## 2026-12-15の型検査
+対象はengine.c、flow.h、type_eval.h、test/run.mjs。既存の公開フィールドと外部クラスの同一性検査に加え、非公開フィールドの代入先、引数の型、未検査の追加文、外部アクセスを確認する。受信者述語は検査済みの引数なしメソッドの否定と不正呼び出しを区別する。DOM型は同名の宣言、異なる型、ライブラリの有無を確認する。型専用の総称別名は通常の名前付きインポートでも制約と値位置を検査する。宣言された一意シンボルと開いたExtract・Excludeは同一性と具体化後の型を検証する。
+## PICT
+必須の組み合わせ: private.seed.tsv
+## TLA+
+not_applicable: 静的な型と構文の照合のみで、実行順序や状態遷移を変更しない。
+
+追加の義務として、クラスとインターフェースの述語で対象型を保存し、通常のbooleanメソッドによる置換と本体の誤りを検出する。DOMの継承方向、配列分岐とオブジェクト分岐の添字、Generatorの既定引数と同名宣言を確認する。
+
+非公開クラスの単純な型引数ではTS2345とTS2341の位置と文面を参照実装に照合する。letでエクスポートした明示的な矢印関数は宣言元で本体を、参照元で引数と結果を検査する。DOMのEventをEventTargetと混同しない。
+
+総称クラスのメソッドはクラス側とメソッド側の型変数の組み合わせを具体化する。引数の不一致、戻り値の取り違え、本体内の未解決参照、実装のないシグネチャを検査する。
+
+DOMの継承比較で等号を除く変異が生存したため、基底型同士の同一型代入を追加する。
+
+### 2026-12-15の検証結果
+PICTの9行で20組と必須3行を確認した。DOMの比較を対象にしたtmtcの変異検出は2/3から3/3になった。core-testは成功し、releaseとASan+UBSanで各760件が通った。15件のfixtureで両ビルドの結果が一致した。lintは1,828/0。checkは743/1,166で、変更前からes-toolkitのValueOf.tsが1件増えた。通常時とエラー注入時に終了コードまで一致したcheckは3件のまま。非公開フィールドのTS2345とTS2341は単独の例で参照実装とJSONおよび終了コードが一致した。

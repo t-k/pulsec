@@ -207,6 +207,39 @@ static bool bind_types(Context *local, Token *start, Token *end, TypeParamEnv ar
   return true;
 }
 
+typedef struct PrivateField {
+  Token *owner, *field;
+  Type type;
+} PrivateField;
+
+/* 非公開フィールドだけを持つクラスは公開レコードに変換しない。初期化の右辺は唯一の引数に限定する。 */
+static Type private_constructor(Context *c, Token *name, Token *field) {
+  if (c->usage || field->kind != WORD || field->text[0] == '#' || is(field, "constructor") || !is(field->next, ":"))
+    return decline(c);
+  Token *stop = statement_end(field, NULL), *ctor = after(stop);
+  if (!is(ctor, "constructor") || !is(ctor->next, "(") || !is(ctor->next->next, "{"))
+    return decline(c);
+  Token *param = ctor->next->child, *body = ctor->next->next, *lhs = body->child;
+  if (param->kind != WORD || is(param, "this") || !is(param->next, ":") || more(body->next, NULL) ||
+      !is(lhs, "this") || !is(lhs->next, ".") || !is(lhs->next->next, field->text))
+    return decline(c);
+  Token *op = lhs->next->next->next;
+  if (!is(op, "=") || !is(op->next, param->text) || more(after(op->next->next), NULL))
+    return decline(c);
+  Type target = annotation(c, field->next->next, stop);
+  Type arg = annotation(c, param->next->next, NULL);
+  if (!target || !arg || !assignable(c->ir, arg, target))
+    return decline(c);
+  Type id = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
+  if (id) {
+    c->ir->deferred[id] = true;
+    c->ir->constructor_arg[id] = arg;
+    c->ir->private_fields[id] = NEW(c->scratch, PrivateField);
+    *c->ir->private_fields[id] = (PrivateField){name, field, target};
+  }
+  return id;
+}
+
 static Type resolve_declared_type(Context *c, Module *owner, Token *name, Binding *env,
                                   Token *alias_end, Token *args, Token *end, bool open) {
   IR *ir = c->ir;
@@ -284,6 +317,8 @@ static Type resolve_declared_type(Context *c, Module *owner, Token *name, Bindin
       result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
       if (result)
         ir->deferred[result] = true;
+    } else if (private_field && after == body && !owner->declaration) {
+      result = private_constructor(&local, name, field);
     } else if (is(body, "{") && (after == body || (is(after, "implements") && after->next != body))) {
       Token instance = *name;
       instance.next = body;
@@ -503,6 +538,8 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Type b = indexed_value(c, base, ir->elements[ir->a[key] + 1], depth + 1);
     return pair(c, a, b, false);
   }
+  if (tagged(ir, key, KEY_TYPE) && ir->masks[key] == base && ir->kinds[base] == PULSEC_TK_TYPE_PARAM)
+    return make(c, PULSEC_TK_NOMINAL, "indexed access", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
   if (ir->kinds[key] == PULSEC_TK_TYPE_PARAM && ir->b[key] < ir->count) {
     Type bound = ir->b[key];
     if (tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == base)
@@ -690,9 +727,10 @@ static Type filter_members(Context *c, Type base, Type filter, bool keep, unsign
       ir->projected_bound[result] = filter;
     return result;
   }
-  if (ir->deferred[base] || ir->deferred[filter])
+  if (ir->deferred[base] || ir->deferred[filter] || ir->kinds[base] == PULSEC_TK_TYPE_PARAM ||
+      ir->kinds[filter] == PULSEC_TK_TYPE_PARAM)
     return deferred_conditional(c);
-  if (base == ANY || base == UNKNOWN || ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->kinds[filter] == PULSEC_TK_TYPE_PARAM)
+  if (base == ANY || base == UNKNOWN)
     return decline(c);
   return assignable(ir, base, filter) == keep ? base : NEVER;
 }
@@ -753,7 +791,7 @@ static FunctionSlots *function_slots(Context *local, Token *start, Token *stop) 
   return bind_types(local, start, stop, slots->params, true, CONST_PARAM) ? slots : NULL;
 }
 
-static Type generic_signature(Context *c, Token *start, Token *end, bool method) {
+static Type generic_signature(Context *c, Token *start, Token *end, bool method, bool signature) {
   Token *stop = type_delimiter(start->next, end, ">");
   Token *params = stop->next;
   if (!is(stop, ">") || !is(params, "(") || !is(params->next, method ? ":" : "=>") ||
@@ -764,7 +802,7 @@ static Type generic_signature(Context *c, Token *start, Token *end, bool method)
   if (!slots)
     return decline(c);
   slots->result_end = end;
-  Type fn = function(&local, params, params->next->next, end, false, true);
+  Type fn = function(&local, params, params->next->next, end, false, signature);
   if (!fn)
     return decline(c);
   c->ir->slots[fn] = slots;
@@ -1239,7 +1277,9 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
       ir->projected_bound[input] || ir->deferred[input]) {
     /* Keep the original slot for the false branch and other applications. */
     if (ir->kinds[input] == PULSEC_TK_TYPE_PARAM &&
-        (test == STR || test == NUMBER_TYPE || test == BOOLEAN)) {
+        (test == STR || test == NUMBER_TYPE || test == BOOLEAN ||
+         (ir->kinds[test] == PULSEC_TK_ARRAY && (ir->flags[test] & PULSEC_FLAG_READONLY) &&
+          (ir->a[test] == ANY || ir->a[test] == UNKNOWN)))) {
       slot->type = make(c, PULSEC_TK_TYPE_PARAM, name->text, ir->count, test, 0);
       if (!slot->type)
         return decline(c);
@@ -1250,6 +1290,13 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
     if (!yes || !no)
       return decline(c);
     return deferred_conditional(c);
+  }
+  if (ir->kinds[test] == PULSEC_TK_ARRAY && (ir->flags[test] & PULSEC_FLAG_READONLY) &&
+      (ir->a[test] == ANY || ir->a[test] == UNKNOWN)) {
+    if (ir->kinds[input] == PULSEC_TK_ARRAY || ir->kinds[input] == PULSEC_TK_TUPLE)
+      return annotation(&local, question->next, colon);
+    if (ir->kinds[input] == PULSEC_TK_RECORD && !property(ir, input, "length"))
+      return annotation(&local, colon->next, end);
   }
   if ((input == UNKNOWN || input == UNDEFINED || input == NULL_TYPE) && object_guard(ir, test, 0))
     return annotation(&local, colon->next, end);

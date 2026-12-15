@@ -35,7 +35,7 @@ enum {
 enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, TYPED_ARRAY_BASE };
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET, DOM_EVENT_TYPE, TYPED_ARRAY_BASE };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
   uint64_t masks[LIMIT];
@@ -55,6 +55,7 @@ typedef struct {
   struct NamespaceScope *namespaces;
   struct Instance *instances[1024], *interfaces[LIMIT];
   bool polymorphic[LIMIT];
+  struct PrivateField *private_fields[LIMIT];
   struct PendingBound *bounds;
   struct IndexMemo *indices[256];
   struct Mapping *mappings[256], *open_records[LIMIT];
@@ -358,6 +359,10 @@ static bool assignable(IR *ir, Type from, Type to) _requires(from < LIMIT && to 
   if (ir->kinds[to] == PULSEC_TK_NOMINAL && ir->a[to] == PROMISE_LIKE &&
       ir->kinds[from] == PULSEC_TK_NOMINAL && ir->a[from] == PROMISE)
     return assignable(ir, (Type)ir->masks[from], (Type)ir->masks[to]);
+  if (ir->kinds[from] == PULSEC_TK_NOMINAL && ir->kinds[to] == PULSEC_TK_NOMINAL &&
+      ir->a[from] >= DOM_INPUT && ir->a[from] <= DOM_TARGET &&
+      ir->a[to] >= DOM_HTML && ir->a[to] <= DOM_TARGET)
+    return ir->a[from] <= ir->a[to];
   if (ir->narrowed[to] && ir->narrowed[from] != ir->narrowed[to])
     return false;
   if (ir->variadic_items[from] && ir->kinds[to] == PULSEC_TK_ARRAY) {
@@ -513,7 +518,7 @@ static Type recursive_methods(Context *c, Token *object) {
 }
 
 static Type callable_interface(Context *, Token *);
-static Type generic_signature(Context *, Token *, Token *, bool);
+static Type generic_signature(Context *, Token *, Token *, bool, bool);
 static Type class_instance(Context *, Token *, bool);
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);
 
@@ -537,6 +542,28 @@ static Type factory_reference(Context *, Token *, bool);
 static Type template_type(Context *, Token *, bool, Type);
 
 static Type mutable_projection(Context *, Token *);
+
+/* 述語の対象型を戻り値の識別子に含め、構造比較で通常のbooleanと区別する。呼び出し時だけbooleanに戻す。 */
+enum { RECEIVER_RESULT = 2 * LIMIT };
+static Type receiver_method(Context *c, Token *params, Token *result, Token *end, bool signature) {
+  if (more(params->child, NULL))
+    return decline(c);
+  Context inner = *c;
+  inner.guard++;
+  Type target = annotation(&inner, result->next->next, end);
+  if (!target)
+    return decline(c);
+  if (!signature) {
+    Token *boolean = NEW(c->scratch, Token);
+    *boolean = *result;
+    boolean->text = "boolean";
+    boolean->next = end;
+    if (!function(c, params, boolean, end, false, false))
+      return decline(c);
+  }
+  Type marker = make(c, PULSEC_TK_NOMINAL, "this is", RECEIVER_RESULT + target, PULSEC_INVALID_ID, 0);
+  return callable(c, marker, NULL, 0);
+}
 
 static Type record(Context *c, Token *token, bool literal) {
   if (!literal && !c->project->lint && is(token->child, "-") && is(token->child->next, "readonly") &&
@@ -596,7 +623,7 @@ static Type record(Context *c, Token *token, bool literal) {
       return is(first, "<") ? callable_interface(c, token) : decline(c);
     if (is(first, "("))
       return is(first->next, ":") ? function(c, first, first->next->next, semi, false, true) : decline(c);
-    return generic_signature(c, first, semi, true);
+    return generic_signature(c, first, semi, true, true);
   }
   Field *fields = NULL, *previous_method = NULL;
   for (Token *t = token->child; more(t, NULL);) {
@@ -733,7 +760,9 @@ static Type record(Context *c, Token *token, bool literal) {
     }
     if (expected && t->next->kind == WORD && t->next->next == end)
       reference = factory_reference(c, t->next, false);
-    Type type = reference ? reference : generics ? generic_signature(c, generics, end, true)
+    Type type = reference ? reference : generics ? generic_signature(c, generics, end, true, true)
+                         : params && !c->project->lint && c->receiver && is(t->next, "this") && is(t->next->next, "is")
+                             ? receiver_method(c, params, t->next, end, true)
                          : params && !c->project->lint ? function(c, params, t->next, end, false, true)
                          : expected && t->next->kind == TEMPLATE && t->next->next == end
                              ? template_type(c, t->next, false, expected)
@@ -929,7 +958,17 @@ static bool payload_class(Context *c, Token *name, Token *body) {
             return false;
           arg = arg->next->next;
         }
-        if (!is(arg->next, ">") || arg->next->next != block || expression(c, expr, stop) != BOOLEAN)
+        if (!is(arg->next, ">") || arg->next->next != block)
+          return false;
+        if (is(expr, "!") && is(expr->next, "this") && is(expr->next->next, ".")) {
+          Token *method = expr->next->next->next, *call = method->next;
+          Field *known = methods;
+          while (known && !eq(known->key, method->text))
+            known = known->next;
+          if (!known || !c->ir->receiver_target[known->value] || !is(call, "(") ||
+              more(call->child, NULL) || call->next != stop)
+            return false;
+        } else if (expression(c, expr, stop) != BOOLEAN)
           return false;
         fn = callable(c, BOOLEAN, NULL, 0);
         if (fn)
@@ -1030,7 +1069,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
   }
   if (!c->project->lint && is(t, "<")) {
     Type sig = open_signature(c, t, end, false);
-    return sig ? sig : generic_signature(c, t, end, false);
+    return sig ? sig : generic_signature(c, t, end, false, true);
   }
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && !more(t->next->next, end)) {
     Binding *value = lookup(c, t->next->text, false);
@@ -1481,6 +1520,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
         return i;
       }
     if (!c->project->lint) {
+      if (builtin_name(c, t, "Generator"))
+        return make(c, PULSEC_TK_NOMINAL, "Generator", GENERATOR_TYPE, PULSEC_INVALID_ID, UNKNOWN);
       if (builtin_name(c, t, "Function"))
         return make(c, PULSEC_TK_NOMINAL, "Function", FUNCTION_VALUE, PULSEC_INVALID_ID, 0);
       if (builtin_name(c, t, "TemplateStringsArray")) {
@@ -1495,6 +1536,19 @@ static Type read_type(Context *c, Token *t, Token *end) {
           ir->template_strings = pair(c, strings, fields_record(c, &raw, "template properties"), true);
         }
         return ir->template_strings;
+      }
+      /* DOM型を区別し、未定義のメンバーを推測しない。 */
+      if (!c->project->no_dom) {
+        static const char *const elements[] = {
+          "HTMLInputElement", "HTMLDivElement", "HTMLElement", "Element", "EventTarget", "Event"
+        };
+        for (unsigned i = 0; i < sizeof(elements) / sizeof(elements[0]); i++)
+          if (is(t, elements[i]) && !type_owner(c->origin, t)) {
+            Type id = make(c, PULSEC_TK_NOMINAL, elements[i], DOM_INPUT + i, PULSEC_INVALID_ID, 0);
+            if (id)
+              c->ir->deferred[id] = true;
+            return id;
+          }
       }
       static const char *const arrays[] = {
         "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
@@ -2225,6 +2279,9 @@ static Type call(Context *c, Type fn, Token *args) {
   if (c->project->lint && ir->projections[fn])
     return augmented_result(c, ir->projections[fn], args);
   Type ret = c->project->lint ? lint_call_result(c, fn, 0) : returns(ir, fn);
+  if (!c->project->lint && ir->kinds[ret] == PULSEC_TK_NOMINAL && ir->a[ret] >= RECEIVER_RESULT &&
+      ir->a[ret] < RECEIVER_RESULT + LIMIT)
+    ret = BOOLEAN;
   if (!ret)
     return unmodeled(c);
   if (!c->project->lint && ir->constructor[fn])
@@ -2785,11 +2842,25 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     if (!c->project->lint && ctor && ctor->type_name) {
       Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
       Token *call = close ? close->next : args;
-      if ((close && !is(close, ">")) || !is(call, "(") || more(call->child, NULL))
+      if ((close && !is(close, ">")) || !is(call, "("))
         return decline(c);
       *rest = call->next;
       Type instance = open_instance(c, ctor, close ? args->next : NULL, close);
-      return c->ir->constructor_arg[instance] || c->ir->deferred[instance] ? decline(c) : instance;
+      Type expected = c->ir->constructor_arg[instance];
+      Token *arg = call->child;
+      if (expected && c->ir->private_fields[instance] && close && more(arg, NULL) && !more(find(arg, NULL, ","), NULL)) {
+        Type actual = expression(c, arg, NULL);
+        if (!argument_fits(c->ir, arg, actual, expected)) {
+          if (actual < BOOLEAN || actual > STR || expected < BOOLEAN || expected > STR ||
+              more(arg->next, NULL) || (arg->kind != NUMBER && arg->kind != STRING && !is(arg, "true") && !is(arg, "false")))
+            return decline(c);
+          diagnostic(c, arg, 2345, NULL, format(&c->m->arena,
+              "Argument of type '%s' is not assignable to parameter of type '%s'.",
+              c->ir->names[actual], c->ir->names[expected]));
+        }
+        return instance;
+      }
+      return expected || more(arg, NULL) || c->ir->deferred[instance] ? decline(c) : instance;
     }
     if (ctor && ctor->payload) {
       Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
@@ -4544,6 +4615,17 @@ static Type expr(Context *c, Token *t, Token *end) {
         continue;
       }
     }
+    PrivateField *hidden = ir->private_fields[v];
+    if (hidden && is(key, hidden->field->text)) {
+      Token *param = hidden->owner->next->next;
+      if (!is(param->next, ">"))
+        return decline(c);
+      diagnostic(c, key, 2341, NULL, format(&c->m->arena,
+          "Property '%s' is private and only accessible within class '%s<%s>'.",
+          key->text, hidden->owner->text, param->text));
+      v = hidden->type;
+      continue;
+    }
     Type member = key == t->next->next ? refined_property(c, lookup(c, t->text, false), key) : BAD;
     if (!member)
       member = property_type(c, v, key->text, false);
@@ -4881,6 +4963,14 @@ static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
       c->ir->generic[fn] = tail->next;
       return fn;
     }
+    if (!alias && !c->project->lint && is(n, "let") && is(tail, "=") && is(tail->next, "(") &&
+        is(tail->next->next, ":")) {
+      Token *params = tail->next, *result = params->next->next, *end = statement_end(n, NULL);
+      Token *arrow = type_delimiter(result, end, "=>");
+      if (!more(arrow, end) || !more(arrow->next, end))
+        return decline(c);
+      return function(&sub, params, result, arrow, false, true);
+    }
     if (!alias && (is(n, "const") || (c->project->lint && is(n, "let")))) {
       Token *end = statement_end(tail, NULL), *init = find(tail, end, "=");
       if (!c->project->lint && is(init, "=") && (tail == init ||
@@ -5162,7 +5252,7 @@ static void imports(Context *c, Token *keyword, Token *end) {
             decline(c);
           continue;
         }
-        if (is(decl, "type") && is(params, "=") && type_only_export(source_module, n))
+        if (is(decl, "type") && (is(params, "=") || is(params, "<")) && type_only_export(source_module, n))
           type = true;
       }
     }
@@ -6561,7 +6651,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
                       is(init, "=") && registry_symbol(c, init->next, stop);
       Token *colon = p->lint && is(name->next, "!") ? name->next->next : name->next;
       Type expected = unique && p->lint ? SYMBOL_TYPE : BAD;
-      if (registry) {
+      if (registry || (!p->lint && ambient && unique && init == stop)) {
         /* Unique symbol identity belongs to the declaration, even when
            two calls use identical registry keys. Reserve a disjoint range. */
         expected = registry_symbol_type(c, name);

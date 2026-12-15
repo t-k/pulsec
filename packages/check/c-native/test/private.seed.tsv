@@ -1,0 +1,4 @@
+modifier	separator	body
+private	newline	valid
+private	explicit	valid
+readonly	explicit	valid

@@ -1,0 +1,10 @@
+modifier	separator	body
+private	newline	valid
+private	explicit	valid
+readonly	explicit	valid
+readonly	newline	wrongValue
+private	explicit	wrongValue
+readonly	newline	wrongField
+private	newline	extra
+private	explicit	wrongField
+readonly	explicit	extra

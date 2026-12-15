@@ -1,0 +1,3 @@
+modifier: private, readonly
+separator: explicit, newline
+body: valid, wrongField, wrongValue, extra

@@ -4175,3 +4175,125 @@ test('a bound must hold for every union arm including projections', t => {
 test('unused namespace aliases are still checked in their declaring scope', t => {
   project(t, 'export declare namespace N { export type A<T> = Missing<T>; }')('check', 2)
 })
+
+for (const row of readFileSync(join(import.meta.dirname, 'private.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  test('private constructor ' + row, t => {
+    const [modifier, separator, body] = row.split('\t')
+    const init = { valid: 'this.item=v', wrongField: 'this.other=v', wrongValue: 'this.item=missing', extra: 'this.item=v; missing()' }[body]
+    const src = 'class Box<T>{private '+(modifier === 'readonly' ? 'readonly ' : '')+'item:T'+(separator === 'newline' ? '\n' : ';')+'constructor(v:T){'+init+'}} '
+    project(t, src+'const b:Box<number> = new Box<number>(1);')('check', body === 'valid' ? 0 : 2)
+  })
+}
+
+test('private field identity and constructor arguments', t => {
+  const src = 'class Box<T>{private item:T; constructor(v:T){this.item=v;}} '
+  for (const use of ['new Box<number>();', 'new Box<number>(1,2);',
+    'const x:Box<string> = new Box<number>(1);'])
+    project(t, src+use)('check', 2)
+  project(t, src.replace('v:T', 'v:string'))('check', 2)
+  project(t, src.replace('item:T', 'item:Missing'))('check', 2)
+})
+
+test('receiver predicates can negate a checked zero-argument predicate', t => {
+  const src = 'class A<T>{constructor(readonly x:T){} a():this is A<T>{return true}} class B<T>{constructor(readonly y:T){} a():this is A<T>{return false} b():this is B<T>{return !this.a()}} const b:boolean=new B<number>(1).b();'
+  project(t, src)('check', 0)
+  for (const call of ['this.a(1)', 'this.missing()', 'this.y()'])
+    project(t, src.replace('this.a()', call))('check', 2)
+})
+
+test('DOM element references retain their own identity and respect the selected library', t => {
+  const src = 'declare const input:HTMLInputElement; const same:HTMLInputElement=input;'
+  project(t, src)('check', 0)
+  project(t, src.replace('same:HTMLInputElement', 'same:HTMLDivElement'))('check', 2)
+  project(t, src, {}, waveOptions({lib:['ES2022']}))('check', 2)
+  project(t, 'export type HTMLInputElement=string; '+src+'const n:number=same;')('check', 1)
+})
+
+test('ordinary imports resolve generic type aliases with bounds and defaults', t => {
+  const files = {'src/lib.ts':'export type Label<T extends string=string> = {text:T};'}
+  const src = 'import {Label as L} from "./lib"; declare const a:L; const s:string=a.text;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string','s:number'), files)('check', 1)
+  for (const use of ['type Bad=L<number>;', 'const b=L;']) project(t, src+use, files)('check', 2)
+})
+
+test('ambient unique symbols have per-declaration identity', t => {
+  const src = 'declare const x:unique symbol; declare const y:unique symbol; const a:typeof x=x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('typeof x=x','typeof x=y'))('check', 2)
+  project(t, src.replace('const x','let x'))('check', 2)
+})
+
+test('open filters re-evaluate each concrete union member', t => {
+  const src = 'type Keep<T> =Extract<T,string>; type Drop<T> =Exclude<T,string>; declare const a:Keep<number|string>; declare const b:Drop<number|string>; '
+  project(t, src+'const s:string=a; const n:number=b;')('check', 0)
+  for (const use of ['const n:number=a;', 'const s:string=b;']) project(t, src+use)('check', 1)
+  project(t, src.replace('T,string','T,Missing'))('check', 2)
+})
+
+test('generic class predicates retain their target when checking implements', t => {
+  const src = 'interface Has<T>{value:T} interface Test<T>{valid():this is Has<T>} class A<T> implements Test<T>{valid():this is Has<T>{return true}} '
+  project(t, src+'const x:boolean=new A<number>().valid();')('check', 0)
+  project(t, src+'const x:string=new A<number>().valid();')('check', 1)
+  for (const bad of ['boolean', 'this is Missing<T>', 'this is Has<string>'])
+    project(t, src.replace('valid():this is Has<T>{', 'valid():'+bad+'{'))('check', 2)
+  project(t, src.replace('return true', 'return 123'))('check', 1)
+})
+
+test('DOM element type arguments satisfy only their own ancestor bounds', t => {
+  project(t, 'declare const target:EventTarget; const same:EventTarget=target;')('check', 0)
+  const src = 'type Ref<T extends EventTarget> = {target:T}; declare const r:Ref<HTMLInputElement>; const e:Element=r.target;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends EventTarget', 'extends HTMLDivElement'))('check', 2)
+  project(t, src.replace('Ref<HTMLInputElement>', 'Ref<Element>').replace('e:Element', 'e:HTMLElement'))('check', 2)
+})
+
+test('guarded array indexes and keys of the same record are checked again on application', t => {
+  const src = 'type Values<T> = T extends readonly any[] ? T[number] : T[keyof T]; declare const a:Values<readonly string[]>; declare const b:Values<{x:number}>; '
+  project(t, src+'const s:string=a; const n:number=b;')('check', 0)
+  for (const use of ['const n:number=a;', 'const s:string=b;']) project(t, src+use)('check', 1)
+  project(t, src.replace('T[number]', 'T["bad"]'))('check', 2)
+  project(t, src.replace('keyof T', 'keyof Missing'))('check', 2)
+})
+
+test('default generator payload is unknown', t => {
+  const src = 'declare const g:Generator; const a:Generator<unknown> = g;'
+  project(t, src)('check', 0)
+  project(t, src.replace('unknown','number'))('check', 2)
+  project(t, 'export type Generator=number; declare const g:Generator; const s:string=g;')('check', 1)
+})
+
+test('private field reads and constructor errors match the reference locations', t => {
+  const src = 'class Box<T>{private item:T; constructor(v:T){this.item=v;}} const x=new Box<number>("s"); const y=x.item;'
+  const {reports} = project(t, src)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.column, r.message]), [
+    [2345, 86, "Argument of type 'string' is not assignable to parameter of type 'number'."],
+    [2341, 102, "Property 'item' is private and only accessible within class 'Box<T>'."]
+  ])
+  project(t, src.replace('"s"', '1').replace('x.item', 'x.other'))('check', 2)
+})
+
+test('imported mutable arrows expose only checked signatures', t => {
+  const files = {'src/lib.ts':'export let f=(x:number):number=>x;'}
+  const src = 'import {f} from "./lib"; const n:number=f(1);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src.replace('f(1)','f("bad")'), files)('check', 2)
+  project(t, src, {'src/lib.ts':'export let f=(x:number):number=>missing;'})('check', 2)
+})
+
+test('Event is distinct from EventTarget', t => {
+  const src = 'declare const e:Event; const x:Event=e;'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:Event','x:EventTarget'))('check', 2)
+  project(t, src, {}, waveOptions({lib:['ES2022']}))('check', 2)
+})
+
+test('generic instance methods retain both class and method bindings', t => {
+  const src = 'class Pair<T>{second<U>(first:T,last:U):U{return last;}} const p=new Pair<number>(); '
+  project(t, src+'const s:string=p.second(1,"s");')('check', 0)
+  project(t, src+'const n:number=p.second(1,"s");')('check', 1)
+  project(t, src+'p.second("bad",1);')('check', 2)
+  for (const bad of ['{return first;}', '{return missing;}', ';'])
+    project(t, src.replace('{return last;}', bad))('check', 2)
+})

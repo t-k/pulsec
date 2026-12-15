@@ -176,14 +176,29 @@ static Type class_instance(Context *c, Token *name, bool signature) {
         return decline(c);
     Token *params = key->next, *next;
     Type value;
-    if (is(params, "(")) {
+    if (is(params, "<")) {
+      Token *stop = type_delimiter(params->next, NULL, ">");
+      if (!is(stop, ">") || !is(stop->next, "(") || !is(stop->next->next, ":"))
+        return decline(c);
+      Token *block = signature_end(stop->next->next, NULL);
+      if (!is(block, "{") || c->usage)
+        return decline(c);
+      Context method = *c;
+      method.function_name = key;
+      value = generic_signature(&method, params, block, true, signature);
+      next = block->next;
+    } else if (is(params, "(")) {
       Token *block = signature_end(params->next, NULL);
       if (!is(block, "{") || (params->next != block && !is(params->next, ":")) ||
           (signature && params->next == block))
         return decline(c);
       Context method = *c;
       method.function_name = key;
-      value = function(&method, params, params->next == block ? NULL : params->next->next, block, false, signature);
+      Token *result = params->next == block ? NULL : params->next->next;
+      if (is(result, "this") && is(result->next, "is"))
+        value = receiver_method(&method, params, result, block, signature);
+      else
+        value = function(&method, params, result, block, false, signature);
       next = block->next;
     } else {
       Token *stop = statement_end(key, NULL), *init = find(params, stop, "=");
