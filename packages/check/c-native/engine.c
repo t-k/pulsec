@@ -33,7 +33,9 @@ enum {
   READ_STREAM, WRITE_STREAM, STREAM_READER, STREAM_WRITER, WEB_CACHE, CACHE_STORAGE,
   TRUE_TYPE, FIRST_LOCAL
 };
-enum { LIMIT = 8192, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
+/* Scratch allocates IR in a zeroed heap chunk. Keep stable addresses for
+   element slices passed to the core and reserve disjoint nominal ID ranges. */
+enum { LIMIT = 32768, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
        GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
@@ -79,8 +81,12 @@ typedef struct {
   unsigned visits, visit_limit;
 } IR;
 
-static const IR library = {
-    .count = FIRST_LOCAL,
+static const struct {
+  uint8_t kinds[FIRST_LOCAL];
+  uint64_t masks[FIRST_LOCAL];
+  uint32_t b[FIRST_LOCAL];
+  const char *names[FIRST_LOCAL];
+} library = {
     .kinds = {0, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM,
               PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_PRIM, PULSEC_TK_UNKNOWN, PULSEC_TK_ANY, PULSEC_TK_NEVER,
               [PARAM] = PULSEC_TK_TYPE_PARAM, [FALSE_TYPE] = PULSEC_TK_PRIM, [TRUE_TYPE] = PULSEC_TK_PRIM},
@@ -672,6 +678,51 @@ static Type member_mapping(Context *, Token *);
 static bool receiver_name(Context *, Token *);
 static bool local_parameter(Context *, Token *);
 
+/* Each fixed call signature has its own parameter scope. A following
+   parameter list starts a new signature only at a member boundary. */
+static Token *call_member_end(Token *result) {
+  Token *prev = NULL;
+  for (Token *t = result; more(t, NULL); prev = t, t = t->next) {
+    if (is(t, ";") || is(t, ","))
+      return t;
+    if (prev && t->line > prev->line && is(t, "(") && is(t->next, ":") &&
+        !is(prev, "|") && !is(prev, "&") && !is(prev, "=>") && !is(prev, "?") && !is(prev, ":"))
+      return t;
+    if (is(t, "<")) {
+      t = type_delimiter(t->next, NULL, ">");
+      if (!is(t, ">"))
+        return t;
+    }
+  }
+  return NULL;
+}
+
+static Type call_members(Context *c, Token *params) {
+  IR *ir = c->ir;
+  Type group = BAD, prior = BAD;
+  unsigned count = 0;
+  while (more(params, NULL)) {
+    if (!is(params, "(") || !is(params->next, ":") || ++count > 32)
+      return decline(c);
+    Token *result = params->next->next, *stop = call_member_end(result);
+    if (!more(result, stop))
+      return decline(c);
+    Type fn = function(c, params, result, stop, false, true);
+    if (!fn || ir->rest[fn] || ir->narrowed[fn] || ir->assertion[fn])
+      return decline(c);
+    group = prior ? pair(c, group, fn, true) : fn;
+    if (!group)
+      return decline(c);
+    ir->overload[fn] = prior;
+    prior = fn;
+    params = is(stop, ";") || is(stop, ",") ? stop->next : stop;
+  }
+  if (count < 2)
+    return decline(c);
+  ir->overload[group] = prior;
+  return group;
+}
+
 static Type record(Context *c, Token *token, bool literal) {
   if (!literal && !c->project->lint) {
     Token *first = token->child;
@@ -752,6 +803,11 @@ static Type record(Context *c, Token *token, bool literal) {
   if (!literal && !c->project->lint && (is(token->child, "<") || is(token->child, "("))) {
     Token *first = token->child, *semi = type_delimiter(first, NULL, ";");
     Token *params = is(first, "<") ? type_delimiter(first->next, semi, ">")->next : first;
+    if (is(first, "(") && is(first->next, ":")) {
+      Token *stop = call_member_end(first->next->next);
+      if (is(stop, "(") || ((is(stop, ";") || is(stop, ",")) && is(stop->next, "(")))
+        return call_members(c, first);
+    }
     Token *boundary = is(params, "(") && is(params->next, ":") ? field_end(params->next->next) : NULL;
     bool newline = boundary && boundary->kind == WORD && boundary->start < semi->start;
     if (newline || more(semi->next, NULL)) {
@@ -906,7 +962,8 @@ static Type record(Context *c, Token *token, bool literal) {
       if (!literal && !c->project->lint && end != t->next && is(end, "[") && more(end->child, NULL) &&
           end->line > previous->line && is(end->next, ":"))
         break;
-      if (!literal && end != t->next && end->kind == WORD && end->line > t->line &&
+      if (!literal && end != t->next && end->line > t->line &&
+          (end->kind == WORD || (!c->project->lint && end->kind == STRING && end->line > previous->line)) &&
           (c->project->lint || (!is(previous, "=>") && !is(previous, "|") && !is(previous, "&") &&
            !is(previous, "is") && !is(previous, "?") && !is(previous, ":") && !is(previous, "extends"))) &&
           (is(end->next, ":") || is(end->next, "?") || is(end->next, "(") || is(end->next, "<") || is(end, "readonly") ||
@@ -1294,6 +1351,8 @@ static bool promise_like_payload(IR *ir, Type id, unsigned depth) {
     return !property(ir, id, "then");
   return id <= UNKNOWN || id == NEVER || ir->kinds[id] == PULSEC_TK_LITERAL || ir->kinds[id] == PULSEC_TK_TYPE_PARAM;
 }
+
+static Type property_type(Context *, Type, const char *, bool);
 
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
@@ -1688,16 +1747,29 @@ static Type read_type(Context *c, Token *t, Token *end) {
         Token *object = decl->next->next->next;
         if (is(object, "{") && is(object->next, "as") && is(object->next->next, "const") &&
             object->next->next->next == statement_end(decl, NULL)) {
-          Token *key = object->child, *item = key->next->next;
-          if (key->kind == WORD && is(key, t->next->next->next->text) && !is(key, "__proto__") &&
-              is(key->next, ":") && !more(item->next, NULL) && !more(item->parts, NULL)) {
-            if (item->kind == STRING)
-              return literal_type(c, item, NULL);
-            if (item->kind == NUMBER || is(item, "true") || is(item, "false"))
-              return scalar_literal(c, item);
+          Type found = BAD;
+          for (Token *key = object->child; more(key, NULL);) {
+            Token *item = key->next->next;
+            if (key->kind != WORD || is(key, "__proto__") || !is(key->next, ":") || more(item->parts, NULL) ||
+                (more(item->next, NULL) && !is(item->next, ",")) ||
+                (item->kind != STRING && item->kind != NUMBER && !is(item, "true") && !is(item, "false")))
+              return decline(c);
+            if (is(key, t->next->next->next->text)) {
+              if (found)
+                return decline(c);
+              found = item->kind == STRING ? literal_type(c, item, NULL) : scalar_literal(c, item);
+            }
+            key = item->next->next;
           }
+          return found ? found : decline(c);
         }
       }
+    }
+    if (base && !base->mutable && !base->refinement && !base->type_only_value &&
+        c->ir->kinds[base->type] == PULSEC_TK_INTERSECTION &&
+        event_remainder(c->ir, c->ir->elements[c->ir->a[base->type]])) {
+      base->read = true;
+      return property_type(c, base->type, t->next->next->next->text, false);
     }
     if (base && !base->mutable && !base->refinement && !base->type_only_value && c->ir->kinds[base->type] == PULSEC_TK_RECORD) {
       Token text = {.text = format(c->scratch, "'%s'", t->next->next->next->text)};
@@ -2790,7 +2862,16 @@ static Type call(Context *c, Type fn, Token *args) {
   Type ret = c->project->lint ? lint_call_result(c, fn, 0) : returns(ir, fn);
   if (!c->project->lint && ir->kinds[fn] == PULSEC_TK_INTERSECTION && ir->overload[fn]) {
     Type selected = select_overload(c, fn, args, false);
-    return selected ? infer_slots(c, selected, args, ir->slots[selected], NULL, NULL) : decline(c);
+    if (!selected)
+      return decline(c);
+    if (ir->slots[selected])
+      return infer_slots(c, selected, args, ir->slots[selected], NULL, NULL);
+    /* Dispatch the selected signature without its overload chain. */
+    Type single = callable(c, returns(ir, selected), ir->elements + ir->a[selected], ir->b[selected]);
+    if (!single)
+      return decline(c);
+    ir->optional[single] = ir->optional[selected];
+    return call(c, single, args);
   }
   if (!c->project->lint && ir->kinds[ret] == PULSEC_TK_NOMINAL && ir->a[ret] >= RECEIVER_RESULT &&
       ir->a[ret] < RECEIVER_RESULT + LIMIT)
@@ -5551,6 +5632,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         v = hidden->type;
         continue;
       }
+      if (key->text[0] == '#')
+        return decline(c);
       Token *param = hidden->owner->next->next;
       if (!is(param->next, ">"))
         return decline(c);
@@ -8172,8 +8255,8 @@ void check_module(const Project *p, Module *m, Arena *scratch) {
     return;
   Context c = {.project = p, .m = m, .origin = m, .scratch = scratch, .ir = NEW(scratch, IR)};
   /* Only the builtin prefix is live. Local entries start zeroed in scratch. */
-  c.ir->count = library.count;
-  c.ir->visit_limit = 32768;
+  c.ir->count = FIRST_LOCAL;
+  c.ir->visit_limit = 4 * LIMIT;
   if (!p->lint)
     index_functions(&c, NULL);
   c.ir->strings[STR] = true;

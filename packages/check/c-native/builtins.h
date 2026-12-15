@@ -70,6 +70,22 @@ static bool collection_argument(IR *ir, Type arg, Type item) {
 }
 
 static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
+  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && (is(key, "sort") || is(key, "reduce")) &&
+      is(args->child, "(") && is(args->child->next, "=>")) {
+    IR *ir = c->ir;
+    bool sort = is(key, "sort");
+    if ((sort && (ir->flags[self] & PULSEC_FLAG_READONLY)) || more(find(args->child, NULL, ","), NULL))
+      return decline(c);
+    Type inputs[] = {ir->a[self], ir->a[self]};
+    Context callback = *c;
+    callback.arrow_site = args->child;
+    callback.arrow_type = callable(c, sort ? NUMBER_TYPE : ir->a[self], inputs, 2);
+    Type fn = expression(&callback, args->child, NULL);
+    if (!returns(ir, fn) || ir->rest[fn] || ir->optional[fn] || ir->b[fn] != 2 ||
+        !assignable(ir, fn, callback.arrow_type))
+      return decline(c);
+    return sort ? self : ir->a[self];
+  }
   if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY &&
       (is(key, "map") || is(key, "some") || is(key, "every")) && is(args->child->next, "=>")) {
     Token *param = args->child, *body = param->next->next;
@@ -101,15 +117,23 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
       return decline(c);
     return is(key, "map") ? container(c, 0, result) : BOOLEAN;
   }
-  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY && !is(args->child->next, "=>") &&
+  if (!c->project->lint && c->ir->kinds[self] == PULSEC_TK_ARRAY &&
+      (!is(args->child->next, "=>") || (is(key, "findIndex") && is(args->child, "("))) &&
       (is(key, "map") || is(key, "filter") || is(key, "some") || is(key, "every") || is(key, "find") ||
        is(key, "findIndex") || is(key, "forEach"))) {
     IR *ir = c->ir;
-    Type fn = expression(c, args->child, NULL);
+    Type slots[] = {ir->a[self], NUMBER_TYPE, self};
+    Context callback = *c;
+    if (is(args->child->next, "=>")) {
+      if (more(find(args->child, NULL, ","), NULL))
+        return decline(c);
+      callback.arrow_site = args->child;
+      callback.arrow_type = callable(c, UNKNOWN, slots, 3);
+    }
+    Type fn = expression(&callback, args->child, NULL);
     if (!returns(ir, fn) || ir->constructor[fn] || ir->generic[fn] || ir->slots[fn] || ir->overload[fn] ||
         ir->rest[fn] || ir->optional[fn] || ir->narrowed[fn] || ir->b[fn] > 3)
       return decline(c);
-    Type slots[] = {ir->a[self], NUMBER_TYPE, self};
     for (unsigned i = 0; i < ir->b[fn]; i++) {
       Type expected = ir->elements[ir->a[fn] + i];
       if ((i == 2 && !(ir->flags[expected] & PULSEC_FLAG_READONLY) && (ir->flags[self] & PULSEC_FLAG_READONLY)) ||

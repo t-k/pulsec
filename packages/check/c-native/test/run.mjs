@@ -3975,10 +3975,12 @@ test('a derived interface cannot reuse the base receiver as polymorphic this', t
 test('foreign private classes carry identity without certifying their bodies', t => {
   const files = {'src/lib.ts':'export class Resource<T extends string>{readonly #id:T; constructor(id:T){this.#id=id;}} export class Other<T>{readonly #id:T; constructor(id:T){this.#id=id;}}'}
   const src = 'import type {Resource,Other} from "./lib"; declare const a:Resource<"a">; '
-  const check = suffix => project(t, src+suffix, files)('check', 2).stats.Independent
-  assert.equal(check('const b:Resource<"a"> = a;'), 1)
+  const check = (suffix, status = 2) => project(t, src+suffix, files)('check', status).stats.Independent
+  assert.equal(check('const b:Resource<"a"> = a;', 0), 2)
+  const invalid = {'src/lib.ts':files['src/lib.ts'].replace('this.#id=id', 'this.#id=false')}
+  assert.equal(project(t, src+'const b:Resource<"a"> = a;', invalid)('check', 2).stats.Independent, 1)
   for (const bad of ['const b:Other<"a"> = a;', 'const b:Resource<"b"> = a;', 'type Bad=Resource<number>;', 'const b=a.missing;', 'new Resource("a");'])
-    assert.equal(check(bad), 0)
+    assert.equal(check(bad), 1)
 })
 
 test('a nonempty rest tuple refines the defined arm of an optional parent', t => {
@@ -5608,4 +5610,118 @@ test('ambient self projections resolve independent fields on the default instanc
   check(src.replace("copy:'x'", 'copy:false'), lib, 2)
   check(src, lib.replace("'value'", "'copy'"), 2)
   check(src, lib.replace("'value'", "'missing'"), 2)
+})
+
+test('large record projections check fields beyond the original arena limit', t => {
+  const fields = Array.from({length: 8300}, (_, i) => `k${i}: number | string;`).join('')
+  const src = `interface Wide {${fields} tail: boolean;} const x: Wide['tail'] = true;`
+  project(t, src)('check', 0)
+  project(t, src.replace('= true', '= 1'))('check', 1)
+})
+test('readonly intersections preserve both optional member constraints', t => {
+  const src = 'type Both = Readonly<{x?: number|string} & {x?: number|boolean}>; const a:Both={x:1};'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:1', 'x:true'))('check', 2)
+})
+test('array literal type indexes preserve element types', t => {
+  const src = "type List = readonly string[]; const x:List['12']='ok';"
+  project(t, src)('check', 0)
+  project(t, src.replace("'ok'", '42'))('check', 1)
+  project(t, src.replace("'12'", "'012'"))('check', 2)
+})
+test('forward property queries check every constant member', t => {
+  const src = "type Key=typeof codes.ok; const codes={bad:0,ok:'yes'} as const;"
+  project(t, src)('check', 0)
+  project(t, src.replace('codes.ok', 'codes.no'))('check', 2)
+  project(t, src.replace('bad:0', 'bad:missing'))('check', 2)
+})
+test('generic hash fields remain private and validate the constructor assignment', t => {
+  const src = 'class Cell<T>{readonly #value:T;constructor(x:T){this.#value=x;} read():T{return this.#value;}} const n:number=new Cell<number>(1).read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('.read()', '.#value'))('check', 2)
+  project(t, src.replace('#value=x', '#value=false'))('check', 2)
+})
+test('async class methods check their promised payload', t => {
+  const src = 'class C {async read(x:number):Promise<number>{return x;}} const p:Promise<number> = new C().read(1);'
+  project(t, src)('check', 0)
+  project(t, src.replace('Promise<number>{', 'number{'))('check', 2)
+  project(t, src.replace('return x', 'return false'))('check', 1)
+})
+test('array sort comparators consume both elements and return numbers', t => {
+  const src = 'function order(xs:readonly number[]):number[]{return xs.slice().sort((a,b)=>a-b);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a-b', 'false'))('check', 2)
+  project(t, src.replace('(a,b)=>a-b', '(a:string,b:string)=>1'))('check', 2)
+  project(t, src.replace('a-b', 'a-missing'))('check', 2)
+  project(t, src.replace('.slice()', ''))('check', 2)
+})
+test('interface generic methods compare independent names under the same bound', t => {
+  const src = 'interface Id<T>{run<U>(x:U):U} class Impl<T> implements Id<T>{run<V>(x:V):V{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:V):V{return x', 'x:V):number{return 1'))('check', 2)
+  project(t, src.replace('run<V>', 'run<V extends number>'))('check', 2)
+  project(t, src.replace('run<U>', 'missing:number;run<U>'))('check', 2)
+})
+test('ambient function namespace aliases require a resolved namespace', t => {
+  const api = "import {Types} from './types'; export function f(x:number):string; export function f():number; export namespace f {export import Data = Types;}"
+  const files = {'src/api.d.ts':api, 'src/types.d.ts':'export namespace Types { export interface Item {x:number} }'}
+  const src = "import {f} from './api'; const x:string=f(1);"
+  const config = {compilerOptions:{strict:true,skipLibCheck:true,types:[]}}
+  project(t, src, files, config)('check', 0)
+  project(t, src, {...files, 'src/api.d.ts':api.replace('= Types', '= Missing')}, config)('check', 2)
+  project(t, src.replace('f(1)', 'f(true)'), files, config)('check', 2)
+})
+test('recursive private producers preserve storage and receiver identity', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} get():T{return this.v;} again():this{return this;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('Box<unknown>', 'Box<number>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('again()', 'again(x:T)')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('return this;', 'return false;')})('check', 2)
+})
+test('array search callbacks receive the index and readonly source', t => {
+  const src = 'function pos(xs:readonly number[]):number{return xs.findIndex((x,i,arr)=>x+i>arr.length);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x+i', 'x+missing'))('check', 2)
+  project(t, src.replace('arr.length', 'arr.push(1)'))('check', 2)
+})
+test('unseeded reductions keep the element type across calls', t => {
+  const src = 'function sum(xs:readonly number[]):number{return xs.reduce((a,b)=>a+b);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('a+b', 'true'))('check', 2)
+  project(t, src.replace('a+b', 'a+missing'))('check', 2)
+})
+test('forward indexed constraints read later record bounds', t => {
+  const src = "interface Pair<K extends T['kind'], T extends {kind:string}> { key:K; value:T } type P=Pair<'ok',{kind:'ok'}>;"
+  project(t, src)('check', 0)
+  project(t, src.replace("T['kind']", "T['missing']"))('check', 2)
+  project(t, src.replace("Pair<'ok'", "Pair<'no'"))('check', 2)
+})
+test('concrete hash field receivers validate private reads and storage', t => {
+  const src = 'class Cell { readonly #value:number; constructor(x:number){this.#value=x;} read():number{return this.#value;} } const n:number=new Cell(1).read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('.read()', '.#value'))('check', 2)
+  project(t, src.replace('x:number', 'x:string'))('check', 2)
+  project(t, src.replace('this.#value;', 'this.#other;'))('check', 2)
+})
+test('quoted fields after line breaks keep their optional types', t => {
+  const src = "interface HeadersLike { x?:string\n 'x#id'?:number } const h:HeadersLike={'x#id':1};"
+  project(t, src)('check', 0)
+  project(t, src.replace("'x#id'?:number", "'x#id'?:Missing"))('check', 2)
+  project(t, src.replace("'x#id':1", "'x#id':false"))('check', 2)
+})
+test('newline call signatures require one applicable overload', t => {
+  const src = 'interface Read { (x:number):string\n(x:string):number\n():boolean } declare const read:Read; const s:string=read(1); const n:number=read("ok"); const b:boolean=read();'
+  project(t, src)('check', 0)
+  project(t, src.replace('read(1)', 'read(false)'))('check', 2)
+  project(t, src.replace('read(1)', 'read(missing)'))('check', 2)
+  project(t, src.replace('x:string', 'x:number'))('check', 2)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('():boolean', '():Missing'))('check', 2)
+})
+test('event type queries preserve inherited and replaced members', t => {
+  const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; const flag:typeof e.active=true; const el:typeof e.currentTarget=e.currentTarget;"
+  project(t, src)('check', 0)
+  project(t, src.replace('e.active', 'e.missing'))('check', 2)
+  project(t, src.replace('=true', '=42'))('check', 1)
 })

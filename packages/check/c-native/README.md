@@ -27,7 +27,7 @@ For open record types, `bounded.h` checks a restricted declaration grammar witho
 
 Typed lint tracks contextual stream controllers, selected DOM collections, async iteration, symbol-based disposal with an explicit ESNext.Disposable library, and per-slot results of Promise.all. It can also infer a batch from one indexed assignment in a loop immediately between an empty array declaration and its only consumption by Promise.all. A discarded call through an ambiguous overload remains incomplete even if the implementation has a known return type.
 
-Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 8,192 type entries, 8,192 element and property slots each, and depth and visit limits. The legacy Go runner remains the reference.
+Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 32,768 type entries, 32,768 element and property slots each, and a traversal budget of 131,072 visits per module. The IR resides in the scratch arena and passes live counts to the extracted core. The legacy Go runner remains the reference.
 
 ## Verification
 

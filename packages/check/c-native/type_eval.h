@@ -176,7 +176,13 @@ static bool bind_types(Context *local, Token *start, Token *end, TypeParamEnv ar
       if (f->name->next == f->def)
         continue;
       Token *bound = f->name->next->next;
-      if (bound->kind == WORD && bound->next == f->def) {
+      /* A closed primitive field can also supply an earlier slot's
+         indexed bound without depending on any unresolved parameter. */
+      bool record_bound = is(bound, "{") && bound->child->kind == WORD && is(bound->child->next, ":") &&
+                          !more(bound->child->next->next->next, NULL) &&
+                          (is(bound->child->next->next, "string") || is(bound->child->next->next, "number") ||
+                           is(bound->child->next->next, "boolean"));
+      if ((bound->kind == WORD || record_bound) && bound->next == f->def) {
         f->bound = annotation(local, bound, f->def);
         if (!acyclic_bound(ir, args.ids[i], f->bound, 0))
           return false;
@@ -225,9 +231,9 @@ typedef struct PrivateField {
   Type type, methods;
 } PrivateField;
 
-/* 非公開フィールドの識別子と公開メソッドの型を分離する。初期化の右辺は唯一の引数に限定する。 */
+/* Keep the private brand separate from public methods. Only accept a direct assignment from the sole constructor parameter. */
 static Type private_constructor(Context *c, Token *name, Token *field, bool signature) {
-  if (c->usage || field->kind != WORD || field->text[0] == '#' || is(field, "constructor") || !is(field->next, ":"))
+  if (c->usage || field->kind != WORD || is(field, "#constructor") || is(field, "constructor") || !is(field->next, ":"))
     return decline(c);
   Token *stop = statement_end(field, NULL), *ctor = after(stop);
   if (!is(ctor, "constructor") || !is(ctor->next, "(") || !is(ctor->next->next, "{"))
@@ -260,8 +266,8 @@ static Type private_constructor(Context *c, Token *name, Token *field, bool sign
 }
 
 /* An imported private instance can expose variance evidence without
-   expanding recursive methods. Accept only direct projections of its
-   storage slot. Constructors and method bodies are checked by the owner. */
+   expanding recursive methods. Nullary getters may return the storage
+   slot or the receiver itself. The owner checks all method bodies. */
 static Type producer_storage(Context *c, Token *field) {
   Token *slot = field->next->next;
   if (slot->kind != WORD || slot->next != statement_end(field, NULL))
@@ -273,13 +279,15 @@ static Type producer_storage(Context *c, Token *field) {
     return BAD;
   for (Token *p = ctor->next->next->next; more(p, NULL); p = p->next->next->next->next->next) {
     if (p->kind != WORD || !is(p->next, "(") || more(p->next->child, NULL) || !is(p->next->next, ":") ||
-        !is(p->next->next->next, slot->text) || !is(p->next->next->next->next, "{"))
+        (!is(p->next->next->next, slot->text) && !is(p->next->next->next, "this")) ||
+        !is(p->next->next->next->next, "{"))
       return BAD;
   }
   return binding->type;
 }
 
 static bool implements_then(IR *, Type, Type);
+static bool implements_record(Context *, Type, Type);
 
 static Type resolve_declared_type(Context *c, Module *owner, Token *name, Binding *env,
                                   Token *alias_end, Token *args, Token *end, bool open) {
@@ -392,6 +400,8 @@ static Type lower_instance(Context *c, Instance *entry, bool open) {
       field = field->next;
     if (is(field, "readonly"))
       field = field->next;
+    if (field && field->text[0] == '#' && (private_field || merged_record(module_symbol(owner, name))))
+      return decline(c);
     if (!open && owner != c->m && !owner->declaration && field && field->kind == WORD &&
         (private_field || field->text[0] == '#') && is(field->next, ":")) {
       result = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
@@ -404,7 +414,7 @@ static Type lower_instance(Context *c, Instance *entry, bool open) {
         }
       }
     } else if (is(body, "{") && (after == body || (is(after, "implements") && after->next != body))) {
-      if (private_field && !owner->declaration)
+      if (field && (private_field || field->text[0] == '#') && !owner->declaration)
         result = private_constructor(&local, name, field, !open);
       else {
         if (!reserve_instance(c, entry))
@@ -422,7 +432,7 @@ static Type lower_instance(Context *c, Instance *entry, bool open) {
           if (!implements_then(ir, property(ir, members, "then"), payload))
             return decline(c);
           ir->promise_contract[result] = payload;
-        } else if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !assignable(ir, members, contract))
+        } else if (ir->kinds[contract] != PULSEC_TK_RECORD || ir->polymorphic[contract] || !implements_record(&local, members, contract))
           return decline(c);
         base = comma == body ? body : comma->next;
       }
@@ -784,8 +794,15 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (ir->strings[key] && ir->kinds[key] == PULSEC_TK_LITERAL && eq(ir->names[key], "length") &&
       (base == STR || tagged(ir, base, ARRAY_LIKE) || ir->kinds[base] == PULSEC_TK_ARRAY))
     return NUMBER_TYPE;
-  if (key == NUMBER_TYPE && ir->kinds[base] == PULSEC_TK_ARRAY)
-    return ir->a[base];
+  if (ir->kinds[base] == PULSEC_TK_ARRAY) {
+    if (key == NUMBER_TYPE)
+      return ir->a[base];
+    if (ir->kinds[key] == PULSEC_TK_LITERAL && (ir->strings[key] || ir->masks[key] == ir->masks[NUMBER_TYPE])) {
+      const char *digits = ir->names[key];
+      if (*digits && (*digits != '0' || !digits[1]) && strlen(digits) <= 9 && !digits[strspn(digits, "0123456789")])
+        return ir->a[base];
+    }
+  }
   if (ir->kinds[base] == PULSEC_TK_TUPLE && !ir->optional[base] &&
       ir->kinds[key] == PULSEC_TK_LITERAL && (ir->strings[key] || ir->masks[key] == ir->masks[NUMBER_TYPE])) {
     const char *digits = ir->names[key];
@@ -1110,6 +1127,54 @@ static Type generic_signature(Context *c, Token *start, Token *end, bool method,
   c->ir->slots[fn] = slots;
   c->ir->generic[fn] = start->next;
   return fn;
+}
+
+/* A method's local type parameters are fresh in each declaration. Replay
+   the implementation signature with the interface's rigid slots, then
+   check the entire record, including every non-generic obligation. */
+static bool implements_record(Context *c, Type members, Type contract) {
+  IR *ir = c->ir;
+  if (assignable(ir, members, contract))
+    return true;
+  if (ir->kinds[members] != PULSEC_TK_RECORD || ir->incomplete[members] || ir->incomplete[contract])
+    return false;
+  Field *fields = NULL;
+  bool aligned = false;
+  for (unsigned i = ir->a[members]; i < ir->a[members] + ir->b[members]; i++) {
+    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
+      return false;
+    Type value = ir->props[i];
+    FunctionSlots *src = ir->slots[value];
+    if (src) {
+      Type expected = property(ir, contract, ir->key_names[i]);
+      FunctionSlots *dst = ir->slots[expected];
+      if (dst && !assignable(ir, value, expected)) {
+        if (src->params.count != dst->params.count || ir->narrowed[value] || ir->narrowed[expected] ||
+            ir->assertion[value] || ir->assertion[expected] || ir->rest[value] || ir->rest[expected] ||
+            ir->optional[value] != ir->optional[expected] || ir->b[value] != ir->b[expected])
+          return false;
+        for (unsigned j = 0; j < src->params.count; j++)
+          if (ir->modifier[src->params.ids[j]] != ir->modifier[dst->params.ids[j]])
+            return false;
+        Context local = *c;
+        local.origin = src->owner;
+        local.scope = local.env = src->env;
+        local.guard++;
+        Token *params = src->stop->next;
+        if (!is(params, "(") || !is(params->next, ":") ||
+            !bind_types(&local, src->start, src->stop, dst->params, false, CONST_PARAM))
+          return false;
+        value = function(&local, params, params->next->next, src->result_end, false, true);
+        if (!value || !assignable(ir, value, expected))
+          return false;
+        aligned = true;
+      }
+    }
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){ir->key_names[i], value, ir->prop_flags[i], fields};
+    fields = field;
+  }
+  return aligned && assignable(ir, fields_record(c, fields, ir->names[members]), contract);
 }
 
 #include "inference.h"
@@ -1742,8 +1807,11 @@ static Type select_overload(Context *c, Type fn, Token *args, bool explicit) {
     p = comma->next;
   }
   Type found = BAD;
+  bool group = ir->kinds[fn] == PULSEC_TK_INTERSECTION;
+  bool fixed = group;
+  for (Type sig = ir->overload[fn]; fixed && sig; sig = ir->overload[sig])
+    fixed = !ir->slots[sig] && !ir->rest[sig];
   for (Type sig = ir->overload[fn]; sig; sig = ir->overload[sig]) {
-    bool group = ir->kinds[fn] == PULSEC_TK_INTERSECTION;
     bool rest = group && ir->rest[sig];
     if ((explicit && !ir->slots[sig]) || (!rest && count > ir->b[sig]) || count + ir->optional[sig] < ir->b[sig])
       continue;
@@ -1754,7 +1822,7 @@ static Type select_overload(Context *c, Type fn, Token *args, bool explicit) {
       if (excludes_argument(c, variadic ? ir->a[input] : input, known[i], 0))
         break;
     }
-    if (group && i == count && (found || !ir->slots[sig]))
+    if (group && i == count && (found || (!fixed && !ir->slots[sig])))
       return BAD;
     /* The chain is stored in reverse declaration order. */
     if (i == count)
@@ -1774,6 +1842,20 @@ static Type ambient_overloads(Context *c, Token *name, unsigned matches) {
     if (!is(t, "export"))
       continue;
     Token *decl = is(t->next, "declare") ? t->next->next : t->next;
+    /* A merged namespace exporting a single namespace alias contributes
+       no call signature. Validate its target before counting it. */
+    if (is(decl, "namespace") && is(decl->next, name->text) && is(decl->next->next, "{")) {
+      Token *member = decl->next->next->child;
+      Token *alias = member->next->next, *target = alias->next->next;
+      if (!matches || !prior || !is(member, "export") || !is(member->next, "import") || alias->kind != WORD ||
+          !is(alias->next, "=") || target->kind != WORD || !is(target->next, ";") || more(target->next->next, NULL))
+        return decline(c);
+      Module *owner = type_owner(c->origin, target);
+      if (!owner || !owner->declaration || !module_symbol(owner, target).space)
+        return decline(c);
+      matches--;
+      continue;
+    }
     if (!is(decl, "function") || !is(decl->next, name->text))
       continue;
     Token *head = decl->next->next;
@@ -1970,6 +2052,15 @@ static bool intersection_fields(Context *c, Type base, Field **fields, bool *ind
     while (prior && !eq(prior->key, ir->key_names[i]))
       prior = prior->next;
     if (prior) {
+      /* Equal presence and mutability allow a single property with both
+         value obligations. Preserve the unknown identity rules below. */
+      if ((prior->flags & PULSEC_FLAG_OPTIONAL) && prior->flags == ir->prop_flags[i] &&
+          prior->value != UNKNOWN && ir->props[i] != UNKNOWN) {
+        prior->value = pair(c, prior->value, ir->props[i], true);
+        if (!prior->value)
+          return false;
+        continue;
+      }
       if (((prior->flags ^ ir->prop_flags[i]) & PULSEC_FLAG_READONLY) ||
           (prior->value != UNKNOWN && ir->props[i] != UNKNOWN))
         return false;

@@ -163,6 +163,13 @@ static bool bounded_implementation(Context *c, Type sig, Type impl) {
 /* Restrict inheritance to resolved instance records with
    implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
+  if (is(name->next, "{") && !c->origin->declaration) {
+    Token *field = name->next->child;
+    if (is(field, "readonly"))
+      field = field->next;
+    if (field->kind == WORD && field->text[0] == '#' && !merged_record(module_symbol(c->origin, name)))
+      return private_constructor(c, name, field, signature);
+  }
   Type own = class_members(c, name, signature, BAD, NULL);
   Type result = merge_interfaces(c, name, own);
   if (is(name->next, "implements")) {
@@ -444,6 +451,13 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     bool readonly = is(key, "readonly") && key->next->kind == WORD;
     if (readonly)
       key = key->next;
+    bool async = is(key, "async") && key->next->line == key->line && key->next->kind == WORD &&
+                 is(key->next->next, "(");
+    if (async) {
+      if (readonly || declared || signatures || c->origin->declaration || !is(key->next->next->next, ":"))
+        return decline(c);
+      key = key->next;
+    }
     unsigned flags = readonly ? PULSEC_FLAG_READONLY : 0;
     if ((declared && override) || ((readonly || declared) && (is(key->next, "(") || is(key->next, "<"))))
       return decline(c);
@@ -496,7 +510,9 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
       if (is(result, "this") && is(result->next, "is"))
         value = receiver_method(&method, params, result, block, signature);
       else
-        value = function(&method, params, result, block, false, signature || ambient);
+        value = function(&method, params, result, block, async, signature || ambient);
+      if (async && (!tagged(ir, returns(ir, value), PROMISE) || ir->narrowed[value] || ir->assertion[value]))
+        return decline(c);
       if (signatures) {
         /* Keep only public signatures on the instance. */
         if (!value || !result || ir->narrowed[value])
