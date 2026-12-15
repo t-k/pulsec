@@ -1,0 +1,3 @@
+tag: left, right
+left: sync, promise, unknown
+right: sync, promise, unknown

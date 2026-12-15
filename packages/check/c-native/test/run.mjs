@@ -1246,3 +1246,507 @@ test('unused named imports are grouped per declaration with source locations', t
   project(t, 'import {a} from "./lib"; export const x: string = a;', files, config)('check', 1)
   project(t, 'import {a} from "./lib";', files, {compilerOptions: {noUnusedParameters: true}})('check', 0)
 })
+
+for (const row of readFileSync(join(import.meta.dirname, 'variants.tsv'), 'utf8').trim().split(/\r?\n/).slice(1)) {
+  test('literal discriminator ' + row, t => {
+    const [tag, left, right] = row.split('\t')
+    const result = { sync: 'void', promise: 'Promise<void>', unknown: 'Missing' }
+    const src = `interface A { kind: 'left'; run(): ${result[left]} }
+      interface B { kind: 'right'; run(): ${result[right]} }
+      function f(x: A | B) { if (x.kind === "${tag}") { x.run(); } }`
+    const selected = tag === 'left' ? left : right
+    project(t, src)('lint', { sync: 0, promise: 1, unknown: 2 }[selected])
+  })
+}
+test('impossible field does not suppress the rest of the branch', t => {
+  const src = 'interface Input<T> { issues?: undefined } function f(x: Input<number>) { if (x.issues) { x.issues.push(0); Promise.resolve(); } }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('undefined', 'Missing'))('lint', 2)
+  project(t, src.replace('undefined', '{ push(x:number): Promise<void> }').replace(' Promise.resolve();', ''))('lint', 1)
+})
+test('contextual method arguments come from the inherited signature', t => {
+  const src = 'interface Observer<T> { next: (v: T) => void } interface Parent<T> { subscribe(o: Partial<Observer<T>>): void } interface Child<T> extends Parent<T> {} const api: Child<number> = { subscribe(o) { o.next?.(1); } };'
+  project(t, src)('lint', 0)
+  project(t, src.replace('=> void', '=> Promise<void>'))('lint', 1)
+  project(t, src.replace('subscribe(o)', 'subscribe(o: Missing)'))('lint', 2)
+})
+test('typeof function guard distinguishes a callable from a cleanup object', t => {
+  const src = "interface Cleanup { unsubscribe(): void } type Action = Cleanup | (() => void) | void; function f(x: Action | null) { if (typeof x === 'function') { x(); } else if (x) { x.unsubscribe(); } }"
+  project(t, src)('lint', 0)
+  project(t, src.replace('=> void', '=> Promise<void>'))('lint', 1)
+  project(t, src.replace('unsubscribe(): void', 'unsubscribe(): Promise<void>'))('lint', 1)
+  project(t, src.replace('Cleanup |', 'Missing |'))('lint', 2)
+})
+test('narrowing an indexed tuple union keeps all matching alternatives', t => {
+  const src = `interface NoList { kind: 'none' }
+    interface Value { kind: 'field'; data: Record<string, unknown> }
+    interface Other { kind: 'other'; data: Promise<void> }
+    type First<T> = T[0];
+    type WithList<T> = Omit<First<T>, 'list'> & { readonly list: T };
+    function visit(x: NoList | WithList<readonly [Other, ...(Other | Value)[]]>) {
+      if ('list' in x) { for (const v of x.list) { if (v.kind === 'field') { Object.assign({}, v.data); } } }
+    }`
+  project(t, src)('lint', 0)
+  project(t, src.replace('Record<string, unknown>', 'Promise<void>'))('lint', 1)
+  project(t, src.replace('Record<string, unknown>', 'Missing'))('lint', 2)
+  project(t, src.replace("=== 'field'", "=== 'other'"))('lint', 1)
+})
+test('forward const calls retain the result of the receiver method', t => {
+  const src = 'interface Factory { make(): { done(): void } } function f(x: Factory) { function close() { sub.done(); } const sub = x.make(); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('done(): void', 'done(): Promise<void>'))('lint', 1)
+  project(t, src.replace('x: Factory', 'x: Missing'))('lint', 2)
+})
+test('forward const arrow signatures distinguish explicit promise results', t => {
+  const src = 'function f() { g(); } const g = (): void => {};'
+  project(t, src)('lint', 0)
+  project(t, src.replace('void => {}', 'Promise<void> => Promise.resolve()'))('lint', 1)
+  project(t, src.replace('void', 'Missing'))('lint', 2)
+})
+test('fluent methods retain the receiver including thenable uncertainty', t => {
+  const src = 'class Chain<T> { add(value: T): this { return this } } function use(c: Chain<number>) { c.add(0); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('add(value', 'then(f: () => void) {} add(value'))('lint', 2)
+  project(t, src.replace(': this', ': Promise<this>'))('lint', 1)
+})
+test('DOM receivers, listeners and insertion results', t => {
+  const src = 'const e = document.createElement("button"); e.setAttribute("k","v"); document.head.appendChild(e); e.remove(); function f(ev: MouseEvent) { ev.preventDefault(); }'
+  project(t, src)('lint', 0)
+  project(t, src, {}, { compilerOptions: { lib: ['ES2022'] } })('lint', 2)
+  project(t, 'interface HTMLElement { remove(): Promise<void> } function f(x: HTMLElement) { x.remove(); }')('lint', 1)
+  project(t, 'declare const document: { head: { appendChild(x: unknown): Promise<void> } }; document.head.appendChild(1);')('lint', 1)
+  project(t, 'document.head.appendChild(mystery());')('lint', 2)
+  project(t, 'document.head.appendChild(Promise.resolve());')('lint', 1)
+})
+test('stream readers and writers distinguish promises from releaseLock', t => {
+  const src = 'async function f(r: ReadableStream, w: WritableStream<Uint8Array>, res: Response) { const reader = r.getReader(); const writer = w.getWriter(); reader.releaseLock(); writer.releaseLock(); await reader.cancel(); await writer.write(new Uint8Array()); await writer.close(); await r.pipeTo(w); await res.body?.cancel(); }'
+  project(t, src)('lint', 0)
+  const { reports } = project(t, src.replaceAll('await ', ''))('lint', 1, '--json')
+  assert.equal(reports.length, 5)
+  project(t, 'class ReadableStream { getReader(): Missing { throw 0 } } new ReadableStream().getReader().releaseLock();')('lint', 2)
+  project(t, 'const s = new WritableStream(); s.getWriter().close();')('lint', 1)
+})
+test('crypto retains the input type and respects a local declaration', t => {
+  project(t, 'crypto.getRandomValues(new Uint8Array(8));')('lint', 0)
+  project(t, 'declare const crypto: { getRandomValues(x: unknown): Promise<void> }; crypto.getRandomValues(0);')('lint', 1)
+  project(t, 'crypto.getRandomValues(missing());')('lint', 2)
+})
+test('labels and type literals never conceal nested statements', t => {
+  const src = 'class C { get x(): Array<{ v: number }> { return []; } } top: for (const n of [1]) { if (n) { break top; } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('break top;', 'Promise.resolve(); break top;'))('lint', 1)
+  project(t, src.replace('return [];', 'Promise.resolve(); return [];'))('lint', 1)
+  project(t, src.replace('break top;', 'missing(); break top;'))('lint', 2)
+})
+test('typed callbacks retain method declaration context through nested calls', t => {
+  const src = 'import { Doc } from "./doc"; function f(doc: Doc) { doc.indented((d) => { d.indented((child) => { child.write(); }); }); }'
+  const files = text => ({'src/doc.ts': 'export class Doc { indented(fn: (d: Doc) => void) { fn(this); } write(): ' + text + ' { throw 1; } }'})
+  project(t, src, files('void'))('lint', 0)
+  project(t, src, files('Promise<void>'))('lint', 1)
+  project(t, src, files('Missing'))('lint', 2)
+  project(t, src.replace('(child)', '(child: Missing)'), files('void'))('lint', 2)
+})
+test('assign from a partially declared union needs a plain surviving field', t => {
+  const src = "interface Base<T> { kind: 'info'; type: string } interface Info<T> extends Base<T> { data: T } function f(x: Base<number> | Info<Record<string, unknown>>) { Object.assign({}, x.data); }"
+  project(t, src)('lint', 0)
+  project(t, src.replace('Record<string, unknown>', 'Promise<void>'))('lint', 2)
+  project(t, src.replace('Record<string, unknown>', 'Missing'))('lint', 2)
+  project(t, src.replace('type: string', 'data: Promise<void>'))('lint', 1)
+})
+test('platform member tables are gated on the declared receiver', t => {
+  const src = 'function f(s: CSSStyleSheet, c: Cache, e: EventSource, form: HTMLFormElement) { s.insertRule("a{}"); e.close(); e.addEventListener("event", () => {}); form.dispatchEvent(new Event("foo")); c.put("k", new Response()); }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('c.put', 'void c.put'))('lint', 0)
+  project(t, src.replace('CSSStyleSheet', 'Missing'))('lint', 2)
+  project(t, 'interface EventSource { close(): Promise<void> } function f(e: EventSource) { e.close(); }')('lint', 1)
+})
+test('factory result infers a later callback and a nested assignment', t => {
+  const factory = 'export interface Factory<T> { init(x: T): void } export declare function make<T>(name: string, init: (x: T) => void): Factory<T>;'
+  const src = `import * as api from "./factory";
+    interface Payload { issues: { push(n: number): void } }
+    interface Schema { internals: { parse(p: Payload): void } }
+    const s: api.Factory<Schema> = api.make("s", (x) => { x.internals.parse = (p) => { p.issues.push(0); }; });`
+  const files = { 'src/factory.ts': factory }
+  project(t, src, files)('lint', 0)
+  project(t, src.replace('number): void', 'number): Promise<void>'), files)('lint', 1)
+  project(t, src.replace('(x) =>', '(x: Missing) =>'), files)('lint', 2)
+  project(t, src.replace('api.make', 'missing'), files)('lint', 2)
+  project(t, src, { 'src/factory.ts': factory.replace('Factory<T>;', 'Factory<string>;') })('lint', 2)
+})
+test('later callback arguments use their own signature', t => {
+  const src = 'function visit(a: number, cb: (arg: { run(): void }) => void) {} visit(1, (x) => { x.run(); });'
+  project(t, src)('lint', 0)
+  project(t, src.replace('run(): void', 'run(): Promise<void>'))('lint', 1)
+  project(t, src.replace('run(): void', 'run(): Missing'))('lint', 2)
+  project(t, src.replace('(x)', '(x: Missing)'))('lint', 2)
+})
+test('callback variable annotations are scoped to the actual initializer', t => {
+  const src = 'type Fn = (arg: { run(): void }) => void; const f: Fn = (arg) => { arg.run(); };'
+  project(t, src)('lint', 0)
+  project(t, src.replace('run(): void', 'run(): Promise<void>'))('lint', 1)
+  project(t, src.replace('arg.run();', 'other((arg) => { arg.run(); });'))('lint', 2)
+})
+test('curried callbacks retain the outer lexical parameters', t => {
+  const src = 'const f = (x: { run(): void }) => (n: number) => { x.run(); };'
+  project(t, src)('lint', 0)
+  project(t, src.replace('run(): void', 'run(): Promise<void>'))('lint', 1)
+  project(t, src.replace('n: number', 'x: Missing'))('lint', 2)
+})
+test('namespace arguments are resolved in the using module and defaults in the owner', t => {
+  const files = {'src/defs.ts': 'interface Job { run(): void } export interface Box<T = Job> { item: T }'}
+  const src = 'import type * as defs from "./defs"; interface Job { run(): Promise<void> } function f(x: defs.Box<Job>, y: defs.Box) { x.item.run(); y.item.run(); }'
+  assert.equal(project(t, src, files)('lint', 1, '--json').reports.length, 1)
+  project(t, src.replace('Box<Job>', 'Box<Missing>'), files)('lint', 2)
+})
+test('large typed module still diagnoses its last statement', t => {
+  const src = Array.from({length: 850}, (_, i) => `function f${i}(x: [number, string, number]): void {}`).join('\n')
+  project(t, src + '\nPromise.resolve(1);')('lint', 1)
+  project(t, src + '\nmissing();')('lint', 2)
+})
+test('indexed type and chained assertion keep the final result', t => {
+  const src = 'interface State { jobs: { go(): void } } function f(x: State["jobs"]) { x.go(); } const v = 1 as unknown as { go(): void }; v.go();'
+  project(t, src)('lint', 0)
+  assert.equal(project(t, src.replaceAll('go(): void', 'go(): Promise<void>'))('lint', 1, '--json').reports.length, 2)
+  project(t, src.replace('jobs: { go(): void }', 'jobs: Missing'))('lint', 2)
+})
+test('this parameters and classes with array fields', t => {
+  const src = 'class Writer { items: number[] = []; async run(): Promise<Writer> { return this; } } function f(this: { items: number[] }) { this.items.push(1); } async function g(w: Writer) { await w.run(); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('await ', ''))('lint', 1)
+  project(t, src.replace('items: number[] = [];', '["then"](f: () => void) {}'))('lint', 2)
+  project(t, src.replace('this: { items: number[] }', 'this: { items: {push(x:number):Promise<void>} }'))('lint', 1)
+})
+test('array callbacks bind destructured fields only at the direct call', t => {
+  const src = 'interface Job<T> { run: () => void } function f(jobs: ReadonlyArray<Job<number>> | null) { jobs?.forEach(({run}) => { run(); }); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('=> void', '=> Promise<void>'))('lint', 1)
+  project(t, src.replace('run();', 'nested(({run}) => { run(); });'))('lint', 2)
+  project(t, src.replace('=> void', '=> Missing'))('lint', 2)
+})
+test('primitive overloads can agree on plainness without agreeing on type', t => {
+  const src = 'function f(x: number): string; function f(x: number, y: boolean): string | null; function f(x: number, y?: boolean) { return "x"; } f(1, true);'
+  project(t, src)('lint', 0)
+  project(t, src.replace('string | null', 'Promise<string>'))('lint', 2)
+})
+test('boolean-literal fallback of a guarded callback', t => {
+  const src = 'function f(cb: false | (() => void) | undefined) { if (cb) { cb(); } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('void', 'Promise<void>'))('lint', 1)
+  project(t, src.replace('void', 'Missing'))('lint', 2)
+})
+test('only false is removed from a boolean fallback in the true branch', t => {
+  for (const other of ['true', 'boolean', 'Missing'])
+    project(t, `function f(cb: ${other} | (() => void) | undefined) { if (cb) { cb(); } }`)('lint', 2)
+})
+test('object shorthand and non-callable then aliases', t => {
+  const src = 'type Entry = { then?: boolean | Entry; data?: string[] }; function f(x: Entry) { x; } const run = () => {}; const obj = { run }; obj.run();'
+  project(t, src)('lint', 0)
+  project(t, src.replace('run = ()', 'run = async ()'))('lint', 1)
+  project(t, src.replace('boolean | Entry', 'Missing'))('lint', 2)
+  project(t, src.replace('boolean | Entry', '(cb: () => void) => void'))('lint', 2)
+})
+test('a scoped array call uses the element type through non-null access', t => {
+  const src = 'function f(h: Headers) { const text = h.get("x"); if (text) { text.split(",").map((x) => x.trim()).forEach((s) => { h.delete(s); }); } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('h.delete(s);', 'Promise.resolve(s);'))('lint', 1)
+  project(t, src.replace('Headers', 'Missing'))('lint', 2)
+})
+test('named re-export preserves the class method result', t => {
+  const files = {'src/barrel.ts': 'export { Router } from "./lib";', 'src/lib.ts':'export class Router<T> { add(x: T) { void [x].map(() => { return x; }); } }'}
+  const src = 'import { Router } from "./barrel"; const r = new Router<number>(); r.add(1);'
+  project(t, src, files)('lint', 0)
+  project(t, src, {...files,'src/lib.ts':files['src/lib.ts'].replace('add(x:', 'async add(x:')})('lint', 1)
+  const inferred = files['src/lib.ts'].replace('}); }', '}); return Promise.resolve(); }')
+  project(t, src, {...files,'src/lib.ts':inferred})('lint', 2)
+  project(t, src, {...files,'src/lib.ts':inferred.replace('add(x: T)', 'add(x: T): Promise<void>')})('lint', 1)
+  project(t, src, {...files,'src/lib.ts':files['src/lib.ts'].replace('void [x]', '[x]')})('lint', 2)
+  project(t, src, {...files,'src/barrel.ts':'export { Other as Router } from "./other"; export * from "./lib";','src/other.ts':'export class Other<T> { async add(x:T) {} }'})('lint', 2)
+  project(t, src, {...files,'src/barrel.ts':'export { Router } from "./absent";'})('lint', 2)
+})
+test('generic overloaded tuple slots need compatible call results', t => {
+  const src = 'type Fn<T> = (arg: T) => void; type Use = { <T>(x: T): [T, Fn<T>]; <T>(): [T, Fn<T>]; }; declare const use: Use; const [value, set] = use(1); set(2);'
+  project(t, src)('lint', 0)
+  project(t, src.replace('=> void', '=> Promise<void>'))('lint', 1)
+  project(t, src.replace('Fn<T>]; };', '() => Promise<void>]; };'))('lint', 2)
+  project(t, src.replace('set(2);', 'value;'))('lint', 2)
+})
+test('typed callback aliases keep the module and result', t => {
+  const files = { 'src/api.ts': 'type Fn<T> = (job: { run(): T }) => void; export declare function visit<T>(fn: Fn<T>): void;' }
+  const src = 'import { visit } from "./api"; type Fn<T> = () => void; visit<Promise<void>>((job) => { job.run(); });'
+  project(t, src, files)('lint', 1)
+  project(t, src.replace('Promise<void>', 'void'), files)('lint', 0)
+  project(t, src.replace('Promise<void>', 'Missing'), files)('lint', 2)
+})
+test('nullable receivers preserve all concrete alternatives', t => {
+  const src = 'function f(h: Headers, opt: Headers | undefined, a: Set<string>, b: Set<string>) { const x = opt ?? h; x.append("a","b"); const y = a ?? b; y.add("x"); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('opt: Headers', 'opt: Missing'))('lint', 2)
+  project(t, src.replace('a: Set<string>', 'a: Missing'))('lint', 2)
+})
+test('nested replacement invalidates an impossible field', t => {
+  project(t, 'interface Input<T> { issues?: undefined } function f(x: Input<number>) { if (x.issues) { if (true) { x.issues = other; x.issues.push(0); } } }')('lint', 2)
+})
+test('void alias ends before a declaration without a semicolon', t => {
+  const src = 'type SetValue<T> = (value: T | (() => T)) => void\nconst other = 0\ntype Use = { <T>(x:T): [T, SetValue<T>]\n<T = undefined>(): [T | undefined, SetValue<T | undefined>] }\ndeclare const use: Use; const [,set] = use(1); set(3);'
+  project(t, src)('lint', 0)
+  project(t, src.replace('=> void', '=> Promise<void>'))('lint', 1)
+  project(t, src.replace('=> void', '=> Missing'))('lint', 2)
+})
+test('generator function value still visits its body', t => {
+  const src = 'declare function id<T>(x: T): T; id(function* () { yield 1; });'
+  project(t, src)('lint', 0)
+  project(t, src.replace('yield 1;', 'Promise.resolve(); yield 1;'))('lint', 1)
+  project(t, src.replace('yield 1;', 'unknownCall();'))('lint', 2)
+})
+test('generic curried callbacks retain their outer array', t => {
+  const src = 'const f = <T>(values: T[]): Function => () => { values.pop(); };'
+  project(t, src)('lint', 0)
+  project(t, src.replace('T[]', 'Promise<void>[]'))('lint', 1)
+  project(t, src.replace('T[]', 'Missing[]'))('lint', 2)
+})
+test('guarded fields inside a loop retain independent diagnostics', t => {
+  const src = 'interface Input<T> { issues?: undefined } function f(x: Input<number>) { if (x.issues) { for (const i of [1]) { x.issues.push(i); } } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('push(i);', 'push(i); Promise.resolve();'))('lint', 1)
+})
+test('a generic array result permits push but does not certify its elements', t => {
+  const src = 'const wrap = <T>(x:T): T[] => [x]; const xs = wrap(Promise.resolve()); xs.push(Promise.resolve());'
+  project(t, src)('lint', 0)
+  project(t, src.replace('xs.push(Promise.resolve());', 'xs.pop();'))('lint', 2)
+  project(t, src.replace('T[] => [x]', 'T[] => { Promise.resolve(); return [x]; }'))('lint', 1)
+})
+test('argument object after a ternary arrow is not a function body', t => {
+  const src = 'declare function f(a: any,b: any): void; f(flag ? (v) => (v) : other, { value: options });'
+  project(t, src)('lint', 0)
+  project(t, src.replace('value: options', 'value: () => { Promise.resolve(); }'))('lint', 1)
+})
+test('array normalization only proves the outer shape', t => {
+  const src = 'function f(x: unknown) { const items = Array.isArray(x) ? x : [x]; items.forEach(() => {}); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('items.forEach(() => {})', 'items.pop()'))('lint', 2)
+  project(t, src.replace('x: unknown', 'x: unknown, Array: any'))('lint', 2)
+  project(t, src.replace('() => {}', '() => { Promise.resolve(); }'))('lint', 1)
+})
+test('filter on a mapped array preserves element uncertainty', t => {
+  const src = 'const xs = [1].map((v) => { return missing(v); }).filter(Boolean); xs.unshift(1);'
+  project(t, src)('lint', 0)
+  project(t, src.replace('xs.unshift(1)', 'xs.pop()'))('lint', 2)
+  project(t, src.replace('missing(v)', 'Promise.resolve(v)').replace('xs.unshift(1)', 'xs.pop()'))('lint', 1)
+})
+test('typed array element aliases and labelled tuple indices', t => {
+  const src = 'interface It { pull(): void } const xs: Array<[job: It, result: unknown]> = []; let entry: (typeof xs)[number] | null = null; entry = xs.shift()!; entry[0].pull();'
+  project(t, src)('lint', 0)
+  project(t, src.replace('pull(): void', 'pull(): Promise<void>'))('lint', 1)
+  project(t, src.replace('job: It', 'job: Missing'))('lint', 2)
+})
+test('typed set iterator values reach nested async map', t => {
+  const src = 'interface It { destroy(): Promise<void> } const items = new Set<It>(); async function f() { await Promise.all(Array.from(items.values()).map(async (it) => { await it.destroy(); })); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('await it', 'it'))('lint', 1)
+  project(t, src.replace('Set<It>', 'Set<Missing>'))('lint', 2)
+})
+test('deferred record projection uses the declared callback result', t => {
+  const src = 'import { make } from "./defer"; const job = make(); job.resolve();'
+  const lib = 'export function make<T = void>() { let resolve: () => void; const promise = new Promise<T>((r) => { resolve = () => {}; }); return { promise, resolve: resolve! }; }'
+  const files = { 'src/defer.ts':lib }
+  project(t, src, files)('lint', 0)
+  project(t, src.replace('resolve()', 'promise'), files)('lint', 1)
+  project(t, src, { 'src/defer.ts':lib.replace('=> void;', '=> Promise<void>;') })('lint', 1)
+  project(t, src, { 'src/defer.ts':lib.replace('=> void;', '=> Missing;') })('lint', 2)
+  project(t, src, { 'src/defer.ts':lib.replace('let resolve', 'if (flag) return other; let resolve') })('lint', 2)
+})
+test('generic return records require a known method', t => {
+  const src = 'function make<T,U>() { function pull() {} return { pull }; } type Item<T,U> = ReturnType<typeof make<T,U>>; declare const item: Item<number,string>; item.pull();'
+  project(t, src)('lint', 0)
+  project(t, src.replace('function pull', 'async function pull'))('lint', 1)
+  project(t, src.replace('typeof make', 'typeof missing'))('lint', 2)
+})
+test('rest callback binding does not erase the other fields', t => {
+  const src = 'interface Job { run(): Promise<void> } declare const jobs: Job[]; const rows = jobs.map(({run, ...rest}) => { return { rest }; });'
+  project(t, src)('lint', 0)
+  project(t, src.replace('return { rest }', 'run(); return { rest }'))('lint', 1)
+  project(t, src.replace('return { rest }', 'rest.unknown(); return { rest }'))('lint', 2)
+})
+test('indexed declaration lookup checks full names and module boundaries', t => {
+  const files = { 'src/api.ts': 'export interface Job { run(): Promise<void> } export interface Jab { run(): void }' }
+  const src = 'import type { Job, Jab } from "./api"; declare const job: Job; declare const jab: Jab; jab.run(); job.run();'
+  assert.deepEqual(project(t, src, files)('lint', 1, '--json').reports.map(r => r.column), [src.indexOf('job.run()') + 1])
+  project(t, src.replace('job: Job', 'job: Jeb'), files)('lint', 2)
+})
+test('namespace declarations retain executable initializers and invalid bodies', t => {
+  const src = 'export namespace N { export type A = number; export const f = (a: A) => { void a; }; }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('void a;', 'Promise.resolve(a);'))('lint', 1)
+  project(t, src.replace('void a;', 'unresolved();'))('lint', 2)
+  project(t, src.replace('void a;', 'const = ;'))('lint', 2)
+})
+test('class string index signatures keep method diagnostics', t => {
+  const src = 'class E extends Error { [key: string]: unknown; constructor() { super(); void 1; } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('void 1;', 'Promise.resolve(1);'))('lint', 1)
+  project(t, src.replace('void 1;', 'unresolved();'))('lint', 2)
+  project(t, src.replace('key: string', 'key: string = fail()'))('lint', 2)
+})
+test('inherited error interfaces require plain unshadowed ancestors', t => {
+  const src = 'interface Parent<T> extends Error { issues: T[] } interface Child<T> extends Parent<T> {} function f(e: Child<number>) { Object.defineProperty(e,"p",{value: 1}); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('issues: T[]', 'then(f: () => void): void'))('lint', 2)
+  project(t, 'interface Error { then(f: () => void): void } ' + src)('lint', 2)
+  project(t, src.replace('extends Error', 'extends Missing'))('lint', 2)
+  project(t, src.replace('extends Error', 'extends Child<T>'))('lint', 2)
+})
+test('curried callbacks in later arguments inherit only their own context', t => {
+  const src = 'interface Subject { work(): void } function apply(k: string, make: (x: Subject) => unknown): void {} apply("a", (x) => (y: any) => { x.work(); });'
+  project(t, src)('lint', 0)
+  project(t, src.replace('work(): void', 'work(): Promise<void>'))('lint', 1)
+  project(t, src.replace('x: Subject', 'x: Missing'))('lint', 2)
+  project(t, src.replace('(y: any)', '(x: Missing)'))('lint', 2)
+})
+test('recursive boolean schema alias cannot supply a callable then', t => {
+  const src = 'type Child = boolean | Schema; type Schema = { [key:string]: unknown; kind?: "obj" | "array"; then?: Child; items?: Child[] }; declare function build(): Schema; build();'
+  project(t, src)('lint', 0)
+  for (const other of ['Missing', '((f: () => void) => void)'])
+    project(t, src.replace('boolean', other))('lint', 2)
+  project(t, src.replace('build(): Schema', 'build(): Promise<Schema>'))('lint', 1)
+})
+test('array guard after early return preserves the callable element', t => {
+  const src = 'type Hook = () => void | Promise<void>; function f(hooks: Hook | Hook[]) { if (!Array.isArray(hooks)) { return; } for (const hook of hooks) { hook(); } }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('void | Promise<void>', 'void'))('lint', 0)
+  project(t, src.replace('void | Promise<void>', 'Missing'))('lint', 2)
+  project(t, src.replace('hooks: Hook', 'Array: any, hooks: Hook'))('lint', 2)
+})
+test('loops retain a numeric index before later declarators', t => {
+  const src = 'class R { #routes: [string, string][] = []; run() { for (let i=0, n=this.#routes.length;i<n;i++) { const [key,value] = this.#routes[i]; const parts = value.split("/"); parts.pop(); } } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('[string, string]', '[string, Promise<void>]').replace('const parts = value.split("/"); parts.pop();', 'value;'))('lint', 1)
+  project(t, src.replace('[string, string]', '[string, Missing]'))('lint', 2)
+})
+test('computed fields use the same constant on both sides', t => {
+  const src = 'const key = "value"; interface State { seen: WeakSet<object> | undefined } type Input = { [key]?: State }; function f(x: Input) { const s = x[key]; s.seen!.add({}); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('WeakSet<object>', '{ add(x:object): Promise<void> }'))('lint', 1)
+  project(t, src.replace('f(x: Input)', 'f(x: Input, key: string)'))('lint', 2)
+})
+test('imported unique symbol fields require their originating declaration', t => {
+  const lib = 'export const key: unique symbol = Symbol(); export const tag: unique symbol = Symbol(); export interface Item { [key]: Item[]\n[tag]: string }'
+  const files = {'src/lib.ts':lib}
+  const src = 'import { key, tag } from "./lib"; import type { Item as Data } from "./lib"; function f(x: Data) { x[key].forEach(({[tag]: s}) => { void s; }); }'
+  project(t, src, files)('lint', 0)
+  project(t, src.replace('void s;', 'Promise.resolve(s);'), files)('lint', 1)
+  project(t, src.replace('void s;', 's();'), files)('lint', 2)
+  project(t, src.replace('x: Data', 'x: Data, key: symbol'), files)('lint', 2)
+  project(t, src.replace('key, tag', 'tag').replace('function f', 'import { key } from "./other"; function f'), {...files,'src/other.ts':'export const key: unique symbol = Symbol();'})('lint', 2)
+  project(t, src.replace('x[key].forEach(({[tag]: s}) => { void s; })', 'x[key].pop()'), {'src/lib.ts':lib.replace('Item[]', 'Promise<void>[]')})('lint', 1)
+})
+test('direct import remains available alongside a re-export from the same module', t => {
+  const src = 'import { run } from "./lib"; export { a } from "./lib"; run();'
+  const lib = 'export function run(): void {} export const a = 1;'
+  project(t, src, {'src/lib.ts':lib})('lint', 0)
+  project(t, src, {'src/lib.ts':lib.replace('void', 'Promise<void>')})('lint', 1)
+  project(t, src, {'src/lib.ts':lib.replace('void', 'Missing')})('lint', 2)
+})
+test('built-in string split with a regular expression', t => {
+  const src = 'const re = /a/; const parts = "a,b".split(re); parts.pop();'
+  project(t, src)('lint', 0)
+  project(t, src.replace('/a/', 'missing'))('lint', 2)
+  project(t, src.replace('"a,b".split(re)', '[Promise.resolve()]'))('lint', 1)
+})
+test('a fresh object field is available for the immediately guarded push', t => {
+  const src = 'interface Input { items?: boolean | { list: number[] } } function f(x: Input, values: number[], flag: boolean) { x.items = { list: values }; if (flag) x.items.list!.push(1); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('if (flag)', 'x.items = other; if (flag)'))('lint', 2)
+  project(t, src.replace('values: number[]', 'values: Missing'))('lint', 2)
+  project(t, src.replace('push(1)', 'push(() => { Promise.resolve(); })'))('lint', 1)
+})
+test('closed aliases preserve plain fields in an exported intersection', t => {
+  const lib = 'type Marker = { ok: true; callbacks?: Array<() => void> }; export type Result = string & Marker;'
+  const src = 'import type { Result } from "./lib"; function f(r: Result) { Object.assign(r, {}); }'
+  project(t, src, {'src/lib.ts':lib})('lint', 0)
+  project(t, src, {'src/lib.ts':lib.replace('string &', 'Promise<void> &')})('lint', 1)
+  for (const field of ['then', '"then"', '[key]'])
+    project(t, src, {'src/lib.ts':lib.replace('ok: true', field + ': (cb: () => void) => void')})('lint', 2)
+})
+test('explicit promise subtype mapper preserves member and collection effects', t => {
+  const files = {'src/api.ts':'export interface Subscription<T> extends Promise<T> { stop: () => void; }'}
+  const src = 'import type { Subscription } from "./api"; function make<T>(value: T): Subscription<T> { return missing; } const jobs = [1].map(make); for (const job of jobs) { job.stop(); }'
+  project(t, src, files)('lint', 0)
+  project(t, src + ' jobs;', files)('lint', 1)
+  project(t, src, {'src/api.ts':files['src/api.ts'].replace('=> void', '=> Promise<void>')})('lint', 1)
+  project(t, src.replace('.map(make)', '.map(other)'), files)('lint', 2)
+})
+test('static mapper with a unique asserted result', t => {
+  const src = 'interface Sub<T> extends Promise<T> { stop(): void; } class Pool { static make<T>(x: T) { return other as Sub<T>; } static run<T>(items: Iterable<T>) { const xs = Array.isArray(items) ? items : [...items]; const tasks = xs.map(Pool.make); tasks.forEach(({stop}) => { stop(); }); } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('stop(): void', 'stop(): Promise<void>'))('lint', 1)
+  project(t, src.replace('return other', 'if (cond) return unknown; return other'))('lint', 2)
+  project(t, src.replace('items: Iterable<T>', 'items: Iterable<T>, Pool: Missing'))('lint', 2)
+})
+test('node async storage returns the actual callback result', t => {
+  const src = 'import { AsyncLocalStorage } from "node:async_hooks"; const storage = new AsyncLocalStorage<number>(); async function f(next: () => Promise<void>) { await storage.run(1, next); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('await ', ''))('lint', 1)
+  project(t, src.replace('Promise<void>', 'Missing'))('lint', 2)
+  project(t, src.replace('node:async_hooks', './other'))('lint', 2)
+  project(t, src.replace('f(next:', 'f(storage: Missing, next:'))('lint', 2)
+  project(t, src.replace('1, next', '...values, next'))('lint', 2)
+})
+test('constrained factory gives its named returned function the handler type', t => {
+  const src = 'interface Client { ready(): void } type Handler = (client: Client) => void; const make = <T extends object = {}>(x:T): Handler => function run(client) { client.ready(); };'
+  project(t, src)('lint', 0)
+  project(t, src.replace('ready(): void', 'ready(): Promise<void>'))('lint', 1)
+  project(t, src.replace('client: Client', 'client: Missing'))('lint', 2)
+})
+test('instanceof a local class selects its declared instance method', t => {
+  const src = 'class NodeView { render(): void {} } function f(x: unknown) { if (x instanceof NodeView) { x.render(); } }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('render(): void', 'async render(): Promise<void>'))('lint', 1)
+  project(t, src.replace('x: unknown', 'x: unknown, NodeView: Missing'))('lint', 2)
+  project(t, src.replace('render(): void', 'render(): Missing'))('lint', 2)
+})
+test('indexed annotations in class fields do not introduce properties', t => {
+  const src = 'class C<T> { data: T["x"]; part: List<T["y"]>; pair: Result<[X,Y]>; } declare function run(): Promise<C<any>>; async function f() { await run(); }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('await ', ''))('lint', 1)
+  project(t, src.replace('data: T["x"]', '["then"](f: () => void): void {}'))('lint', 2)
+  project(t, src.replace('data: T["x"]', 'data: T\n[key]: unknown'))('lint', 2)
+})
+test('logical assignment into an array of arrays preserves the element type', t => {
+  const src = 'const xs: number[][] = []; const i = 0; const row = (xs[i] ||= []); row.pop();'
+  project(t, src)('lint', 0)
+  project(t, src.replace('number[][]', 'Promise<void>[][]'))('lint', 1)
+  project(t, src.replace('number[][]', 'Missing[][]'))('lint', 2)
+  project(t, src.replace('||= []', '||= other'))('lint', 2)
+})
+test('a single picked property retains a nested function result', t => {
+  const src = 'interface Store<T> { slots: Record<string, Job<T>>; extra: Job<T> } type Job<T> = { load: () => Promise<void> }; function f(x: Pick<Store<number>, "slots">, k:string) { const {slots} = x; const job = slots[k]!; job.load(); }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('Promise<void>', 'void'))('lint', 0)
+  project(t, src.replace('Promise<void>', 'Missing'))('lint', 2)
+  project(t, src.replace('"slots"', '"extra"'))('lint', 2)
+  project(t, 'type Pick<A,B> = unknown; ' + src)('lint', 2)
+})
+test('returned named functions honor their annotated callback parameters', t => {
+  const src = 'type Call<T> = (x:T, opts?: {onDone?: () => void}) => Missing; function factory() { return function inner<T extends object>(x:T): Call<T> { return function invoke(value, options) { options?.onDone?.(); return other; }; }; }'
+  project(t, src)('lint', 0)
+  project(t, src.replace('() => void', '() => Promise<void>'))('lint', 1)
+  project(t, src.replace('() => void', '() => UnknownResult'))('lint', 2)
+  project(t, src.replace('options)', 'options: Unknown)'))('lint', 2)
+  project(t, src + ' declare const call: Call<number>; call(1);')('lint', 2)
+})
+test('instanceof does not erase a derived promise override', t => {
+  const src = 'class Base { run(): void {} } class Child extends Base { async run(): Promise<void> {} } function f(x: Child) { if (x instanceof Base) { x.run(); } }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('async run(): Promise<void>', 'run(): Missing'))('lint', 2)
+})
+test('a this parameter takes no callback argument position', t => {
+  const src = 'function visit(this: void, a: (run: () => void) => void, b: (run: () => Promise<void>) => void) {} visit(() => {}, (run) => { run(); });'
+  project(t, src)('lint', 1)
+  project(t, src.replace('Promise<void>', 'void'))('lint', 0)
+  project(t, src.replace('Promise<void>', 'Missing'))('lint', 2)
+})
+test('a fresh record does not erase a declared custom push', t => {
+  const src = 'interface Input { items: { list: { push(n: number): Promise<void> } } } function f(x: Input, values: number[], flag: boolean) { x.items = { list: values }; if (flag) x.items.list!.push(1); }'
+  project(t, src)('lint', 1)
+  project(t, src.replace('Promise<void>', 'Missing'))('lint', 2)
+})

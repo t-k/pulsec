@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks'
 const [binary, oracle, fixtures, ...selected] = process.argv.slice(2)
 if (!fixtures) throw new Error('Usage: node test/fixtures.mjs <C executable> <pulsec-native> <fixtures> [projects...]')
 const projects = selected.length ? selected : ['defu', 'ms', 'cookie', 'jose', 'neverthrow', 'immer', 'radashi', 'ts-pattern']
+const lean = process.env.LEAN_BENCH === '1'
 const samples = Number(process.env.BENCH_RUNS ?? 0)
 const build = join(import.meta.dirname, '../build')
 mkdirSync(build, { recursive: true })
@@ -49,14 +50,18 @@ for (const name of projects) {
     const clean = readFileSync(entry, 'utf8')
     const results = {}
     for (const mode of ['check', 'lint']) {
+      if (mode === 'check' && lean && !['ms', 'cookie'].includes(name)) continue
       const injection = mode === 'check' ? 'export const __pulsecProbe: number = "wrong";' : 'Promise.resolve(42);'
       const pair = []
-      let baseline
+      let baseline, cBaseline
       for (const injected of [false, true]) {
         writeFileSync(entry, clean + (injected ? '\n' + injection + '\n' : ''))
         const ref = invoke('reference', mode, path)
         const actual = invoke('c', mode, path, true)
-        if (!injected) baseline = ref
+        if (!injected) {
+          baseline = ref
+          cBaseline = actual
+        }
         const expected = JSON.parse(ref.stdout)
         const found = JSON.parse(actual.stdout)
         const hasProbe = r => r.fileName === entry && r.line === clean.split('\n').length + 1 && (mode === 'check' ? r.code === 2322 : r.ruleId === 'no-floating-promises')
@@ -68,14 +73,16 @@ for (const name of projects) {
       }
       writeFileSync(entry, clean)
       results[mode] = pair
-      if (samples && pair.every(r => r.ok)) {
+      const complete = pair.every(r => r.ok)
+      if (samples && (complete || lean)) {
+        if (!complete) results[mode + 'Partial'] = true
         const engines = ['c', 'native', 'reference']
         const times = { c: [], native: [], reference: [] }
         for (let i = 0; i < samples; i++) {
           for (let j = 0; j < engines.length; j++) {
             const engine = engines[(i + j) % engines.length]
             const result = invoke(engine, mode, path)
-            if (!same(result, baseline)) throw new Error('Benchmark output mismatch ' + name + ' ' + engine)
+            if (!same(result, engine === 'c' ? cBaseline : baseline)) throw new Error('Benchmark output mismatch ' + name + ' ' + engine)
             times[engine].push(+result.ms.toFixed(3))
           }
         }

@@ -329,18 +329,44 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
 /* The recognizer treats contextual "infer" as a keyword and accepts ASCII
    identifiers only. Retry lint syntax on a same-length view. The original
    token tree remains authoritative for scopes, names and locations. */
-static bool lint_view(Token *head, char *view, bool top) {
+static bool lint_view(Token *head, char *view, bool top, TmtPulseMemory_tape tape) {
   bool changed = false;
   for (Token *t = head; t->kind != END; t = t->next) {
     Token *n = t->next;
     if (top && eq(t->text, "namespace") && n->kind == WORD && eq(n->next->text, "{")) {
       Token *body = n->next;
-      memset(view + t->start, ' ', body->start - t->start);
-      for (Token *member = body->child; member->kind != END; member = member->next)
-        if (eq(member->text, "export") && (eq(member->next->text, "function") ||
-            (eq(member->next->text, "async") && eq(member->next->next->text, "function"))))
-          memset(view + member->start, ' ', 6);
-      changed = true;
+      Token *end = body->child;
+      while (end->kind != END)
+        end = end->next;
+      /* A namespace permits exported declarations in a nested scope.
+         Recognize that scope independently before checking the enclosing
+         module. Semantic traversal still visits the original body. */
+      TmtPulseMemory_tape inner = tape;
+      inner.source = (uint8_t *)view + body->start + 1;
+      inner.size = end->start - body->start - 2;
+      memset(inner.bindings, 0, 6975 * sizeof(*inner.bindings));
+      if (TmtPulseParser_parse_candidates(inner, false, true).status == 0) {
+        memset(view + t->start, ' ', end->start - t->start);
+        view[t->start] = ';';
+        changed = true;
+        t = body;
+        continue;
+      }
+    }
+    if (top && eq(t->text, "class") && n->kind == WORD) {
+      Token *body = type_delimiter(n->next, NULL, "{");
+      if (eq(body->text, "{")) {
+        Token *index = body->child;
+        if (eq(index->text, "[") && index->child->kind == WORD && eq(index->child->next->text, ":") &&
+            eq(index->child->next->next->text, "string") && index->child->next->next->next->kind == END &&
+            eq(index->next->text, ":") && eq(index->next->next->text, "unknown") &&
+            eq(index->next->next->next->text, ";")) {
+          /* Only the non-executable index key differs from a field. */
+          memset(view + index->start, ' ', index->next->start - index->start);
+          view[index->start] = '_';
+          changed = true;
+        }
+      }
     }
     if (top && eq(t->text, "export") && eq(n->text, "namespace"))
       memset(view + t->start, ' ', 6);
@@ -357,20 +383,35 @@ static bool lint_view(Token *head, char *view, bool top) {
       }
     }
     if (t->child)
-      changed |= lint_view(t->child, view, false);
+      changed |= lint_view(t->child, view, false, tape);
   }
   return changed;
 }
 
-/* Publish the export index with the token tree. Matching a star against
-   its dependency edge once avoids rescanning the barrel on every lookup.
-   A missing target is retained so the search can reject incomplete paths. */
+/* Publish the indices with the token tree. Keep import and re-export
+   order, including ambiguous names and unresolved edges. */
+static TokenRef **index_token(Module *m, TokenRef **slot, Token *t) {
+  TokenRef *ref = NEW(&m->arena, TokenRef);
+  *ref = (TokenRef){t, *slot};
+  *slot = ref;
+  return &ref->next;
+}
+
 static void index_exports(Module *m) {
   Export **star = &m->stars;
+  TokenRef **imports = &m->imports, **named = &m->named_exports;
   for (Token *t = m->tokens; t->kind != END; t = t->next) {
+    if (eq(t->text, "import"))
+      imports = index_token(m, imports, t);
+    if (eq(t->text, "interface") || eq(t->text, "type") || eq(t->text, "class"))
+      index_token(m, &m->types[type_bucket(t->next->text)], t);
     if (!eq(t->text, "export"))
       continue;
     Token *n = t->next;
+    if (eq(n->text, "{") && eq(n->next->text, "from")) {
+      named = index_token(m, named, t);
+      continue;
+    }
     Export *entry = NEW(&m->arena, Export);
     if (eq(n->text, "*") && eq(n->next->text, "from")) {
       const char *path = n->next->next->text;
@@ -417,7 +458,7 @@ void parse(Module *m, bool lint) {
       if (lint && state.status != 0) {
         char *view = alloc_zero(&scratch, m->size + 1);
         memcpy(view, l.tape.source, m->size);
-        if (lint_view(m->tokens, view, true)) {
+        if (lint_view(m->tokens, view, true, l.tape)) {
           l.tape.source = (uint8_t *)view;
           l.tape.bindings = alloc_zero(&scratch, 6975 * sizeof(TmtPulseMemory_binding_name));
           state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);
@@ -461,7 +502,9 @@ Token *statement_end(Token *t, Token *end) {
     }
     if (next->line > line && (token_is(next, "export") || token_is(next, "declare") || token_is(next, "import") ||
                               (token_is(t, "!") && (token_is(next, "let") || token_is(next, "const"))) ||
-                              (token_is(t, "void") && token_is(next, "type") && next->next->kind == WORD)))
+                              (token_is(t, "void") && (token_is(next, "type") || token_is(next, "const") ||
+                                                     token_is(next, "let") || token_is(next, "var")) &&
+                               next->next->kind == WORD)))
       return next;
     if (next->line > line && next->kind == WORD &&
         (t->kind != SYMBOL || t->child || token_is(t, ">") || token_is(t, "++") || token_is(t, "--")) &&

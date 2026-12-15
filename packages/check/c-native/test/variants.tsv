@@ -1,0 +1,11 @@
+tag	left	right
+left	sync	sync
+left	promise	sync
+right	sync	unknown
+right	unknown	promise
+left	unknown	sync
+left	unknown	unknown
+left	promise	promise
+right	promise	unknown
+right	sync	promise
+right	unknown	sync

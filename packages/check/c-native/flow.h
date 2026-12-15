@@ -223,8 +223,45 @@ static bool stable_receiver(Token *t, Token *end, Token *name, Token *field, uns
   return true;
 }
 
+/* A record literal rules out primitives and arrays. Keep the declared
+   record type so its methods cannot be replaced by initializer types. */
+static bool select_record(IR *ir, Type type, Type *selected, unsigned depth) {
+  if (depth >= 24 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[type] == PULSEC_TK_UNION)
+    return select_record(ir, ir->elements[ir->a[type]], selected, depth + 1) &&
+           select_record(ir, ir->elements[ir->a[type] + 1], selected, depth + 1);
+  if (type == UNDEFINED || type == NULL_TYPE || type == BOOLEAN || array_type(ir, type))
+    return true;
+  if (*selected || !type)
+    return false;
+  *selected = type;
+  return true;
+}
+
 static void fresh_collection(Context *c, Token *name, Token *stop, Token *end) {
   Token *field = name->next->next, *value = field->next->next;
+  /* A fresh literal can select a record from a union. Limit this fact
+     to one exact read after a side-effect-free guard, before any writes. */
+  if (is(value, "{") && value->next == stop && is(stop, ";") && is(stop->next, "if") &&
+      is(stop->next->next, "(") && stop->next->next->child->kind == WORD &&
+      !more(stop->next->next->child->next, NULL)) {
+    Token *read = stop->next->next->next, *key = value->child;
+    Binding *base = lookup(c, name->text, false);
+    if (base && base->type && is(read, name->text) && is(read->next, ".") && is(read->next->next, field->text) &&
+        key->kind == WORD && !is(key, "__proto__") && is(key->next, ":") &&
+        key->next->next->kind == WORD && !more(key->next->next->next, NULL)) {
+      Binding *item = lookup(c, key->next->next->text, false);
+      Type declared = projected_member(c, base->type, field, 0), selected = BAD;
+      if (item && array_type(c->ir, item->type) && c->ir->kinds[declared] == PULSEC_TK_UNION &&
+          select_record(c->ir, declared, &selected, 0) && selected &&
+          array_type(c->ir, without_undefined(c->ir, projected_member(c, selected, key, 0)))) {
+        c->fresh_value = selected;
+        c->fresh_read = read->next;
+      }
+    }
+    return;
+  }
   bool array = is(value, "[") && !more(value->child, NULL) && value->next == stop;
   if (!array && !(is(value, "new") && (is(value->next, "Set") || is(value->next, "Map")) &&
                   is(value->next->next, "(") && !more(value->next->next->child, NULL) &&

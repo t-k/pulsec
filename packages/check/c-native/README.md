@@ -21,7 +21,7 @@ Check supports a bounded subset of conditional and mapped aliases in `generics.h
 
 Typed lint tracks contextual stream controllers, selected DOM collections, async iteration, symbol-based disposal with an explicit ESNext.Disposable library, and per-slot results of Promise.all. It can also infer a batch from one indexed assignment in a loop immediately between an empty array declaration and its only consumption by Promise.all. A discarded call through an ambiguous overload remains incomplete even if the implementation has a known return type.
 
-Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 2,048 type entries, 2,048 element and property slots each, and depth and visit limits. The legacy Go runner remains the reference.
+Remaining work includes a full positioned AST, complete automatic semicolon insertion, class and JSX semantics, general generic instantiation, conditional and mapped types, complete control flow, ambient library definitions, project references, package exports, compiler option semantics and full diagnostic parity. Current bounds include 1 MiB per parsed source, 8,192 type entries, 8,192 element and property slots each, and depth and visit limits. The legacy Go runner remains the reference.
 
 ## Verification
 
@@ -40,9 +40,11 @@ PULSEC_C_OUT=build/check-san node build.mjs --sanitize && node test/run.mjs buil
 (cd test && tla2tools -dfid 10 -metadir ../build/imports Imports.tla)
 (cd test && tla2tools -dfid 10 -metadir ../build/pool Pool.tla)
 (cd test && tla2tools -dfid 10 -metadir ../build/flow Flow.tla)
-BENCH_RUNS=9 node test/fixtures.mjs ../build/pulsec-check-c /path/to/pulsec-native /tmp/pulsec-fixtures-ro defu ms cookie jose neverthrow immer radashi ts-pattern es-toolkit zod kysely hono valibot preact trpc
+(cd test && pict variants.pict /e:variants.seed.tsv > variants.tsv && pict-check variants.pict variants.seed.tsv variants.tsv)
+(cd test && tla2tools -dfid 10 -metadir ../build/variants Variants.tla)
+LEAN_BENCH=1 BENCH_RUNS=9 node test/fixtures.mjs ../build/pulsec-check-c /path/to/pulsec-native /tmp/pulsec-fixtures-ro defu ms cookie jose neverthrow immer radashi ts-pattern es-toolkit zod kysely hono valibot preact trpc
 ```
 
-The fixture runner copies sources and configuration into temporary directories under build, appends a type mismatch and a floating promise in separate runs, and checks the reference actually reports each probe. It compares stdout bytes and process status, prints JSON lines, and exits 1 on any mismatch. Sanitizer reports or signals abort the run. Optional project names after the fixture root select a subset. Timings cover fresh processes with warm filesystem caches in rotating order. Timings are recorded only for a mode with zero unsupported files and identical status and stdout on both inputs. Each timed run must match the clean reference, including projects with existing diagnostics.
+The fixture runner copies sources and configuration into temporary directories under build, appends a type mismatch and a floating promise in separate runs, and checks the reference actually reports each probe. It compares stdout bytes and process status, prints JSON lines, and exits 1 on any mismatch. Sanitizer reports or signals abort the run. Optional project names after the fixture root select a subset. Timings cover fresh processes with warm filesystem caches in rotating order. By default timings require zero unsupported files and identical status and stdout on both inputs. LEAN_BENCH=1 runs lint on every selected project and check only on ms and cookie. It also reports incomplete timings with a Partial flag. Those timings cannot establish a speedup. Each C run must reproduce its clean preflight, and both competitors must match the clean reference. Parity failures still exit 1.
 
 The default fixture list is `defu ms cookie jose neverthrow immer radashi ts-pattern`. To include the stretch projects, append the full list of fifteen names to the command, adding `es-toolkit zod kysely hono valibot preact trpc` after the first eight. The runner selects the fixture-specific configuration and entry point, including the TSX test project for Preact. Reported counts apply to those fixture snapshots.

@@ -26,14 +26,23 @@ static Token *class_body(Module *module, Token *name) {
             (is(d, "import") && mentions(d, statement_end(d, NULL), base->next)))
           return NULL;
     }
-    for (Token *p = body->child; more(p, NULL); p = p->next)
-      if (is(p, "then") || p->kind == STRING ||
-          (is(p, "[") && !(error && is(p->child->next, ":") && is(p->child->next->next, "string") &&
+    Token *prev = NULL, *before = NULL;
+    for (Token *p = body->child; more(p, NULL); before = prev, prev = p, p = p->next) {
+      /* An indexed access type is not a computed class member. */
+      if (is(p, "[") && prev && prev->kind == WORD && prev->line == p->line &&
+          (is(before, ":") || is(before, "<") || is(before, ",")) &&
+          p->child->kind == STRING && !more(p->child->next, NULL))
+        continue;
+      if (is(p, "[") && is(prev, "<") && before && before->kind == WORD && is(p->next, ">"))
+        continue;
+      if (is(p, "then") || (p->kind == STRING && !((is(prev, ",") || is(prev, "<")) && is(p->next, ">"))) ||
+          (is(p, "[") && more(p->child, NULL) && !(error && is(p->child->next, ":") && is(p->child->next->next, "string") &&
                             !more(p->child->next->next->next, NULL) && is(p->next, ":") && is(p->next->next, "unknown")) &&
                           !(is(p->child, "Symbol") && is(p->child->next, ".") &&
                             is(p->child->next->next, "iterator") && !more(p->child->next->next->next, NULL))) ||
           (is(p, "constructor") && is(p->next, "(") && more(find(p->next->child, NULL, "then"), NULL)))
         return NULL;
+    }
     return body;
   }
   return NULL;
@@ -133,7 +142,7 @@ static bool array_type(IR *ir, Type id) {
 
 static Type lint_call_result(Context *c, Type id, unsigned depth) {
   IR *ir = c->ir;
-  if (depth > 48 || ++ir->visits > 8192)
+  if (depth > 48 || ++ir->visits > ir->visit_limit)
     return BAD;
   if (ir->kinds[id] == PULSEC_TK_UNION) {
     Type a = ir->elements[ir->a[id]], b = ir->elements[ir->a[id] + 1];
@@ -148,10 +157,11 @@ static Type lint_call_result(Context *c, Type id, unsigned depth) {
   return id == ANY ? ANY : returns(ir, id);
 }
 
-/* Only infer void when every return in the body is bare. A value-return
-   in a nested closure can prevent the optimization, never enable it. */
+/* Returns inside an arrow block belong to the nested function. */
 static bool bare_returns(Token *t) {
-  for (; more(t, NULL); t = t->next) {
+  for (Token *prev = NULL; more(t, NULL); prev = t, t = t->next) {
+    if (is(t, "{") && is(prev, "=>"))
+      continue;
     if (is(t, "return") && more(t->next, NULL) && !is(t->next, ";") && t->next->line == t->line)
       return false;
     if (t->child && !bare_returns(t->child))
@@ -162,7 +172,7 @@ static bool bare_returns(Token *t) {
 
 static Type callback_input(Context *c, Type fn, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 24 || ++ir->visits > 8192)
+  if (depth >= 24 || ++ir->visits > ir->visit_limit)
     return BAD;
   if (ir->kinds[fn] == PULSEC_TK_UNION) {
     Type a = callback_input(c, ir->elements[ir->a[fn]], depth + 1);
@@ -315,6 +325,22 @@ static bool star_search(Module *module, Token *name, Module **stack, unsigned de
       return true;
     }
   }
+  for (TokenRef *r = module->named_exports; r; r = r->next) {
+    Token *t = r->token;
+    Token *path = t->next->next->next;
+    for (Token *item = t->next->child; more(item, NULL); item = find(item, NULL, ",")->next) {
+      if (is(item->next, "as") && is(item->next->next, name->text))
+        return false;
+      if (!is(item, name->text) || (more(item->next, NULL) && !is(item->next, ",")))
+        continue;
+      for (Edge *edge = module->edges; edge; edge = edge->next) {
+        size_t n = strlen(edge->spec);
+        if (edge->reexport && strlen(path->text) == n + 2 && !strncmp(path->text + 1, edge->spec, n))
+          return star_search(edge->target, name, stack, depth + 1, budget, result);
+      }
+      return false;
+    }
+  }
   for (Export *star = module->stars; star; star = star->next)
     if (!star_search(star->target, name, stack, depth + 1, budget, result))
       return false;
@@ -329,7 +355,7 @@ static Module *star_source(Module *module, Token *name) {
 
 static Type awaited(Context *c, Type value, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 48 || ++ir->visits > 8192)
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
     return BAD;
   if (ir->kinds[value] == PULSEC_TK_UNION) {
     Type left = awaited(c, ir->elements[ir->a[value]], depth + 1);
@@ -357,9 +383,14 @@ static Type contextual_callback(Context *c, Token *start, Token *args) {
   Token *params = b->declaration->next;
   if (is(params, "<"))
     params = type_delimiter(params->next, NULL, ">")->next;
-  if (!is(params, "(") || !is(params->child->next, ":"))
+  if (!is(params, "("))
     return BAD;
-  Token *type = params->child->next->next;
+  Token *first = params->child;
+  if (is(first, "this") && is(first->next, ":"))
+    first = type_delimiter(first, NULL, ",")->next;
+  if (!is(first->next, ":"))
+    return BAD;
+  Token *type = first->next->next;
   if (!is(type, "(") || !is(type->next, "=>"))
     return BAD;
   Context local = *c;
@@ -378,6 +409,25 @@ static void bind_contextual(Context *c, Token *params, Type callback) {
       Type type = ir->elements[ir->a[callback] + i];
       if (arg->kind == WORD)
         bind(c, arg, type, false, false);
+      if (is(arg, "{")) {
+        for (Token *key = arg->child; more(key, NULL); key = find(key, NULL, ",")->next) {
+          if (is(key, "...") && key->next->kind == WORD && !more(key->next->next, NULL)) {
+            bind(c, key->next, BAD, false, false);
+            break;
+          }
+          Token *name = is(key->next, ":") ? key->next->next : key;
+          if (is(key, "[") && is(key->next, ":") && name->kind == WORD &&
+              (!more(name->next, NULL) || is(name->next, ","))) {
+            bind(c, name, BAD, false, false);
+            continue;
+          }
+          if (key->kind != WORD || name->kind != WORD || (more(name->next, NULL) && !is(name->next, ","))) {
+            decline(c);
+            break;
+          }
+          bind(c, name, projected_member(c, type, key, 0), false, false);
+        }
+      }
       if (is(arg, "[")) {
         unsigned index = 0;
         for (Token *slot = arg->child; more(slot, NULL); slot = find(slot, NULL, ",")->next) {
@@ -421,7 +471,7 @@ static void stream_parameter(Context *c, Token *object, Type controller, Token *
 
 static Type iteration_element(Context *c, Type source, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 32 || ++ir->visits > 8192)
+  if (depth >= 32 || ++ir->visits > ir->visit_limit)
     return BAD;
   if (ir->kinds[source] == PULSEC_TK_ARRAY)
     return ir->a[source];
@@ -441,6 +491,18 @@ static Type iteration_element(Context *c, Type source, unsigned depth) {
     item = item == NEVER ? value : pair(c, item, value, false);
   }
   return item;
+}
+
+static Type platform_type(Token *name) {
+  for (Type i = DOM_DOCUMENT; i < FIRST_LOCAL; i++)
+    if (is(name, library.names[i]))
+      return i;
+  if (is(name, "HTMLElement") || is(name, "SVGElement") || is(name, "MathMLElement") || is(name, "HTMLHeadElement") ||
+      is(name, "HTMLFormElement") || is(name, "HTMLInputElement") || is(name, "HTMLButtonElement"))
+    return DOM_ELEMENT;
+  if (is(name, "MouseEvent") || is(name, "SubmitEvent"))
+    return DOM_EVENT;
+  return BAD;
 }
 
 static Type web_object(Context *c, Token *name) {

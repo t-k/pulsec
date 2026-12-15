@@ -43,6 +43,18 @@ struct Export {
   Module *target;
   Export *next;
 };
+typedef struct TokenRef TokenRef;
+struct TokenRef {
+  Token *token;
+  TokenRef *next;
+};
+enum { TYPE_BUCKETS = 32 };
+static inline unsigned type_bucket(const char *name) {
+  unsigned hash = 0;
+  for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+    hash = hash * 31 + *p;
+  return hash % TYPE_BUCKETS;
+}
 struct Module {
   const char *path;
   char *source;
@@ -52,6 +64,7 @@ struct Module {
   Token *tokens;
   Edge *edges;
   Export *exports, *stars;
+  TokenRef *types[TYPE_BUCKETS], *imports, *named_exports;
   Module *hash_next, *pending_next;
   Report *reports;
   Arena arena;

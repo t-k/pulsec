@@ -80,7 +80,7 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     if (!n && (is(key, "toLowerCase") || is(key, "toUpperCase") || is(key, "trim") || is(key, "toString")))
       return STR;
     if (n <= 2 && (n < 2 || v[1] == NUMBER_TYPE)) {
-      if (v[0] == STR && is(key, "split"))
+      if ((v[0] == STR || (c->project->lint && v[0] == REGEXP)) && is(key, "split"))
         return container(c, 0, STR);
       if (v[0] == STR && (is(key, "indexOf") || is(key, "lastIndexOf")))
         return NUMBER_TYPE;
@@ -117,6 +117,55 @@ static Type object_builtin(Context *c, Token *name, Token **rest, Token *end) {
   return expression(c, args->child, NULL) ? STR : unmodeled(c);
 }
 
+/* The DOM insertion methods preserve the argument type. In particular
+   their return cannot be certified from the receiver alone. */
+static Type platform_member(Context *c, Type self, Token *key, Token **rest) {
+  Token *args = *rest;
+  if (self == DOM_DOCUMENT && (is(key, "head") || is(key, "body")))
+    return DOM_ELEMENT;
+  if (self == DOM_ELEMENT && is(key, "form"))
+    return DOM_ELEMENT;
+  if (!is(args, "("))
+    return BAD;
+  *rest = args->next;
+  if (self == DOM_DOCUMENT && is(key, "createElement"))
+    return DOM_ELEMENT;
+  if (self == DOM_ELEMENT && (is(key, "setAttribute") || is(key, "removeAttribute") || is(key, "remove")))
+    return VOID;
+  if (self == DOM_ELEMENT || self == DOM_FRAGMENT) {
+    if (is(key, "replaceChildren"))
+      return VOID;
+    if (is(key, "insertBefore") || is(key, "appendChild"))
+      return expression(c, args->child, find(args->child, NULL, ","));
+  }
+  if (self == DOM_ELEMENT || self == DOM_FRAGMENT || self == EVENT_SOURCE || self == DOM_DOCUMENT) {
+    if (is(key, "addEventListener") || is(key, "removeEventListener"))
+      return VOID;
+    if (is(key, "dispatchEvent"))
+      return BOOLEAN;
+  }
+  if (self == EVENT_SOURCE && is(key, "close"))
+    return VOID;
+  if (self == DOM_EVENT && is(key, "preventDefault"))
+    return VOID;
+  if (self == DOM_SHEET && is(key, "insertRule"))
+    return NUMBER_TYPE;
+  if (self == CACHE_STORAGE && is(key, "open"))
+    return container(c, PROMISE, WEB_CACHE);
+  if ((self == WEB_CACHE && is(key, "put")) || (self == READ_STREAM && is(key, "pipeTo")) ||
+      ((self == READ_STREAM || self == STREAM_READER) && is(key, "cancel")) ||
+      ((self == WRITE_STREAM || self == STREAM_WRITER) && (is(key, "close") || is(key, "abort"))) ||
+      (self == STREAM_WRITER && is(key, "write")))
+    return container(c, PROMISE, VOID);
+  if (self == READ_STREAM && is(key, "getReader") && !more(args->child, NULL))
+    return STREAM_READER;
+  if (self == WRITE_STREAM && is(key, "getWriter"))
+    return STREAM_WRITER;
+  if ((self == STREAM_READER || self == STREAM_WRITER) && is(key, "releaseLock"))
+    return VOID;
+  return BAD;
+}
+
 /* The type of these library methods is independent of argument inference.
    Check validates the supported overloads separately from typed lint. */
 static Type web_member(Context *c, Type self, Token *key, Token **rest) {
@@ -131,6 +180,8 @@ static Type web_member(Context *c, Type self, Token *key, Token **rest) {
   if (self == ABORT_SIGNAL && is(key, "aborted"))
     return BOOLEAN;
   if (self == RESPONSE || self == REQUEST) {
+    if (lint && is(key, "body"))
+      return READ_STREAM;
     if (is(key, "headers"))
       return HEADERS;
     if (is(key, "url"))
@@ -160,6 +211,8 @@ static Type web_member(Context *c, Type self, Token *key, Token **rest) {
     return VOID;
   if (lint && self == ABORT_SIGNAL && (is(key, "addEventListener") || is(key, "removeEventListener")))
     return VOID;
+  if (lint && self == CRYPTO && is(key, "getRandomValues"))
+    return expression(c, args->child, find(args->child, NULL, ","));
   if (self == SUBTLE) {
     if (is(key, "digest") && (lint || (n == 2 && v[0] == STR && (v[1] == BYTES || v[1] == BUFFER_TYPE))))
       return container(c, PROMISE, BUFFER_TYPE);
@@ -177,12 +230,16 @@ static Type web_member(Context *c, Type self, Token *key, Token **rest) {
     if (is(key, "text") || is(key, "json") || is(key, "arrayBuffer") || is(key, "bytes"))
       return container(c, PROMISE, is(key, "text") ? STR : is(key, "json") ? ANY :
                        is(key, "bytes") ? BYTES : BUFFER_TYPE);
-    if (lint && (is(key, "blob") || is(key, "formData")))
+    if (lint && is(key, "formData"))
+      return container(c, PROMISE, web_object(c, &(Token){.text = "FormData"}));
+    if (lint && is(key, "blob"))
       return container(c, PROMISE, UNKNOWN);
     if (is(key, "clone"))
       return self;
   }
   if (self == HEADERS) {
+    if (lint && is(key, "get"))
+      return pair(c, STR, NULL_TYPE, false);
     if ((is(key, "set") || is(key, "append")) && (lint || (n == 2 && v[0] == STR && v[1] == STR)))
       return VOID;
     if (is(key, "delete") && (lint || (n == 1 && v[0] == STR)))
