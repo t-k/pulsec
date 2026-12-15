@@ -532,7 +532,9 @@ static bool open_interface_alias(Context *c, Token *name, Token *end) {
 static Type interface_record(Context *c, Token *head, Token *body) {
   if (!is(body, "{"))
     return decline(c);
+  c->guard++;
   Type own = record(c, body, false);
+  c->guard--;
   if (head == body)
     return own;
   if (!is(head, "extends") || head->next == body || c->ir->kinds[own] != PULSEC_TK_RECORD)
@@ -561,41 +563,4 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     base = comma == body ? body : comma->next;
   }
   return fields_record(c, fields, "interface");
-}
-
-static Type open_instance(Context *c, Binding *decl, Token *args, Token *end) {
-  Context local = *c;
-  local.origin = decl->module;
-  local.scope = local.env = decl->type_env;
-  Token *param = decl->open_params;
-  Token *stop = type_delimiter(param, NULL, ">");
-  if (!is(stop, ">"))
-    return decline(c);
-  while (more(param, stop)) {
-    Token *separator = type_delimiter(param, stop, ",");
-    Type bound = parameter_bound(param, separator);
-    if (!bound || !local_parameter(&local, param))
-      return decline(c);
-    Type value;
-    if (end) {
-      if (!more(args, end))
-        return decline(c);
-      Token *comma = type_delimiter(args, end, ",");
-      value = annotation(c, args, comma);
-      if (bound != PULSEC_INVALID_ID && !assignable(c->ir, value, bound))
-        return decline(c);
-      args = comma == end ? end : comma->next;
-    } else
-      value = make(c, PULSEC_TK_TYPE_PARAM, param->text, c->ir->count, bound, 0);
-    if (!value || !bind(&local, param, value, true, false))
-      return decline(c);
-    param = separator == stop ? stop : separator->next;
-  }
-  if (args != end)
-    return decline(c);
-  decl->read = true;
-  if (decl->alias_end)
-    return annotation(&local, stop->next->next, decl->alias_end);
-  Token *body = type_delimiter(stop->next, NULL, "{");
-  return interface_record(&local, stop->next, body);
 }

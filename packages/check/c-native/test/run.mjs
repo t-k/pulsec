@@ -2363,11 +2363,11 @@ test('open type aliases validate imported interface parameters before deferring 
   const files = {'src/lib.ts':'export interface Box<A, B, K extends string = "x", D = A> { value: A }'}
   const src = 'import type {Box} from "./lib"; export type Wrapped<T> = Box<T, unknown, any>; export type Choice<U> = U | Wrapped<U>;'
   // The interface body must also be checked in its own module.
-  const run = source => project(t, source, files)('check', 2, '--json').stats
-  assert.equal(run(src).Independent, 1)
+  const run = (source, status) => project(t, source, files)('check', status, '--json').stats
+  assert.equal(run(src, 0).Independent, 2)
   for (const bad of ['Box<T>', 'Box<T, unknown, number>', 'Box<X, unknown>', 'Box<T, T, any, T, T>'])
-    assert.equal(run(src.replace('Box<T, unknown, any>', bad)).Independent, 0)
-  assert.equal(run(src + ' const x: Choice<number> = 1;').Independent, 0)
+    assert.equal(run(src.replace('Box<T, unknown, any>', bad), 2).Independent, 1)
+  assert.equal(run(src + ' const x: Choice<number> = 1;', 0).Independent, 2)
 })
 
 test('tuple guards do not distribute but Exclude removes individual union members', t => {
@@ -2802,4 +2802,116 @@ test('namespace generic member checks its argument in the importing scope', t =>
   project(t, src, files)('check', 0)
   project(t, src.replace('Text=string', 'Text=number'), files)('check', 2)
   project(t, src.replace('Box<Text>', 'Box<Text,Text>'), files)('check', 2)
+})
+
+test('owner-local defaults and nested generic bases survive re-exports', t => {
+  const files = {
+    'src/base.ts': 'export interface Base<A,B> { left:A; right:B }',
+    'src/lib.ts': 'import type {Base as Parent} from "./base"; type Label=string; interface Middle<T,U> extends Parent<T,U> { label:Label } export interface Box<T,U extends T,V=U> extends Middle<T,U> { item:V }',
+    'src/api.ts': 'export type {Box as Entry} from "./lib";'
+  }
+  const src = 'import type * as api from "./api"; type Label=number; function read(x:api.Entry<number,number>, y:api.Entry<number,number,string>):string { const n:number=x.item; const a:string=x.label; return y.item; }'
+  project(t, src, files)('check', 0)
+  assert.deepEqual(project(t, src.replace('n:number', 'n:string'), files)('check', 1, '--json').reports.map(r => r.code), [2322])
+  project(t, src.replace('number,number', 'string,number'), files)('check', 2)
+})
+test('guarded declarations preserve fields and reject direct cycles', t => {
+  const src = 'type NodeItem<A,B,C=A> = { value:C; next?: NodeItem<A,B,C> }; function read(x:NodeItem<number,string>):number{return x.value;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):number', '):string'))('check', 1)
+  for (const body of ['Loop | string', 'Array<Loop>[number]', 'Loop[] [number]', '{ x:Missing }'])
+    project(t, 'type Loop = ' + body + ';')('check', 2)
+})
+test('concrete utilities retain projected types', t => {
+  const src = 'type Fn = (a:number,b:string)=>Promise<string>; type Out = Awaited<ReturnType<Fn>>; type Args = Parameters<Fn>; type K = keyof {a:string;b:number}; const k:K="a"; const n:Args[0]=1; const x:Out="ok";'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:Out="ok"', 'x:Out=1'))('check', 1)
+})
+test('generic calls substitute composite results in the declaring scope', t => {
+  const files = {'src/lib.ts':'type Wrap<A,B,C> = {first:A; second:B; third:C}; export function make<A,B,C>(a:A,b:B,c:C):Wrap<A,B,C>{throw 0;}'}
+  const src = 'import {make} from "./lib"; const x=make(1,"a",2); const y:string=x.second;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('y:string', 'y:number'), files)('check', 1)
+})
+test('inferred callbacks and explicit slots check the complete signature', t => {
+  const files = {'src/lib.ts':'export function map<A,B,C>(a:A,b:B,f:(x:A,y:B)=>C):C{return f(a,b);}'}
+  const src = 'import {map} from "./lib"; const s:string=map(1,"ok",(x,y)=>y);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('=>y', '=>x'), files)('check', 1)
+  project(t, src.replace('=>y', '=>missing'), files)('check', 2)
+  project(t, src.replace('map(1', 'map<number,string,string>(1').replace('(x,y)=>y', '(x:number,y:string)=>y'), files)('check', 0)
+})
+test('naked conditionals distribute and validate both branches', t => {
+  const src = 'type Select<T,U,Yes,No=never> = T extends U ? Yes : No; type A = Select<string|number,string,boolean,number>; const b:A=true; const n:A=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:A=1', 'n:A="bad"'))('check', 2)
+  project(t, src + ' const v:Select<number,string,boolean,number> = "bad";')('check', 1)
+  project(t, src.replace(': No;', ': Missing;'))('check', 2)
+})
+test('mapped keys and indexed defaults respect source constraints', t => {
+  const src = 'type Upper<T> = { [K in keyof T as Uppercase<K & string>]-?: T[K] }; type Item<T,K extends keyof T,V=T[K]> = V; type R = Upper<{x?:number}>; const n:Item<R,"X"> = 1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('> = 1', '> = "bad"'))('check', 1)
+  project(t, src.replace('"X"', '"x"'))('check', 2)
+})
+test('imported overloads choose the public signature by arity', t => {
+  const files = {'src/lib.ts':'export function pick<A,B>(x:A,y:B):B; export function pick<A,B,C>(x:A,y:B,z:C):C; export function pick(x:any,y:any,z?:any):any {return z;}'}
+  const src = 'import {pick} from "./lib"; const x:string=pick(1,"ok"); const y:number=pick(1,"ok",2);'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('y:number', 'y:string'), files)('check', 1)
+  project(t, src + 'pick(1);', files)('check', 2)
+})
+test('generic methods and calls have separate lexical parameter lists', t => {
+  const src = 'interface API<T> { choose<A,B>(x:T,a:A,b:B):B } interface F { <A,B>(a:A,b:B):A } function run(api:API<boolean>,f:F):number { const b:string=api.choose(true,1,"a"); return f(1,false); }'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:string', 'b:number'))('check', 1)
+  project(t, src.replace('choose(true', 'choose(1'))('check', 2)
+})
+test('generic classes validate method bodies before instantiation', t => {
+  const src = 'class C<A,B,D=B> { pick(x:A,y:B,z:D):D{return z;} } const obj=new C<number,string>(); const v:string=obj.pick(1,"a","b");'
+  project(t, src)('check', 0)
+  project(t, src.replace('v:string', 'v:number'))('check', 1)
+  project(t, src.replace('return z', 'return x'))('check', 2)
+})
+test('repeated applications reuse record properties within one file', t => {
+  const fields = Array.from({length:64}, (_,i) => 'p'+i+':C').join(';')
+  const aliases = Array.from({length:160}, (_,i) => 'type A'+i+'=Row<boolean,string,number>;').join('')
+  const src = 'interface Row<A,B,C>{'+fields+'}'+aliases+'function read(x:A159):number{return x.p63;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):number', '):string'))('check', 1)
+})
+test('finite utilities and constructor signatures retain member and argument types', t => {
+  const src = 'type Keys="a"|"b"; type R=Record<Keys,number>; type P=Pick<R,Keys>; type C=new (p:P)=>string; type Arg=ConstructorParameters<C>[0]; type Out=InstanceType<C>; function f(x:Arg):number{return x.b;} const s:Out="a";'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:Out="a"', 's:Out=1'))('check', 1)
+  project(t, src.replace('Pick<R,Keys>', 'Pick<R,Keys|"c">'))('check', 2)
+})
+test('foreign classes and tuple tails preserve actual arguments', t => {
+  const files = {'src/lib.ts':'export class Task<A,B,C=B> { get(a:A,b:B,c:C):C{return c;} }'}
+  const src = 'import {Task} from "./lib"; type Args=readonly [first:number,...others:string[]]; const t=new Task<number,Args[2]>(); const s:string=t.get(1,"a","b");'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('const s:string', 'const s:number'), files)('check', 1)
+  project(t, src.replace('get(1', 'get(false'), files)('check', 2)
+})
+test('constraints see later parameters but defaults cannot capture them', t => {
+  const src = 'interface Box<T>{v:T} type First<T extends Box<U>,U> = T; function read(x:First<Box<number>,number>):number{return x.v;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Box<number>,number', 'Box<string>,number'))('check', 2)
+  project(t, 'type Invalid<T=U,U=number> = T;')('check', 2)
+  project(t, 'type Cycle<T extends U,U extends T> = T;')('check', 2)
+})
+test('unary imports lower composite results and suppress NoInfer candidates', t => {
+  const files = {'src/lib.ts':'export function nest<T>(x:T):T[][] {throw 0;} export function withDefault<T=string>(x:NoInfer<T>):T { return x; }'}
+  const src = 'import {nest,withDefault} from "./lib"; const xs:number[][]=nest(1); const s:string=withDefault("a");'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('withDefault("a")', 'withDefault(1)'), files)('check', 2)
+  project(t, src.replace('s:string', 's:number'), files)('check', 1)
+})
+test('projection and union edges cannot guard recursive declarations', t => {
+  for (const src of [
+    'type Loop = ReturnType<() => Loop> | string;',
+    'type Direct<T extends T | number> = T;',
+    'type Indirect<A extends B,B extends A | number> = A;'
+  ]) project(t, src)('check', 2)
+  project(t, 'type Valid<T extends U,U> = T; const n:Valid<number,number> = 1;')('check', 0)
 })

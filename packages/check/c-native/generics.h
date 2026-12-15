@@ -234,7 +234,8 @@ typedef struct {
   Binding *arms[2];
   Token *name, *parameter, *head, *rest, *yes, *no;
   Type head_bound, rest_bound;
-  int readonly;
+  int readonly, optional;
+  Token *remap;
   bool recurse;
 } GenericAlias;
 
@@ -307,16 +308,34 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
       alias->readonly = 1;
       key = key->next;
     }
-    if (!is(key, "[") || !is(key->next, ":"))
+    if (!is(key, "["))
       return NULL;
-    Token *k = key->child, *value = key->next->next;
+    Token *k = key->child, *colon = key->next;
+    if (is(colon, "?") || ((is(colon, "-") || is(colon, "+")) && is(colon->next, "?"))) {
+      alias->optional = is(colon, "-") ? -1 : 1;
+      colon = is(colon, "?") ? colon->next : colon->next->next;
+    }
+    if (!is(colon, ":"))
+      return NULL;
+    Token *value = colon->next;
+    Token *as = k->next->next->next->next;
+    if (is(as, "as")) {
+      Token *op = as->next, *item = op->next->next;
+      if ((!is(op, "Uppercase") && !is(op, "Lowercase") && !is(op, "Capitalize") && !is(op, "Uncapitalize")) ||
+          lookup(c, op->text, true) || type_owner(c->origin, op) || is(op, k->text) || is(op, param->text) ||
+          !is(op->next, "<") || !is(item, k->text) || !is(item->next, "&") || !is(item->next->next, "string") ||
+          !is(item->next->next->next, ">") || more(item->next->next->next->next, NULL))
+        return NULL;
+      alias->remap = op;
+    } else if (more(as, NULL))
+      return NULL;
     if (alias->recurse) {
       if (!is(value, name->text) || !is(value->next, "<") || is(k, name->text))
         return NULL;
       value = value->next->next;
     }
     if (k->kind != WORD || is(k, param->text) || !is(k->next, "in") || !is(k->next->next, "keyof") ||
-        !is(k->next->next->next, param->text) || more(k->next->next->next->next, NULL) ||
+        !is(k->next->next->next, param->text) ||
         !is(value, param->text) || !is(value->next, "[") || !is(value->next->child, k->text) ||
         more(value->next->child->next, NULL))
       return NULL;
@@ -386,6 +405,18 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   return alias;
 }
 
+static uint8_t mapped_flags(GenericAlias *alias, uint8_t flags) {
+  if (alias->readonly < 0)
+    flags &= ~PULSEC_FLAG_READONLY;
+  if (alias->readonly > 0)
+    flags |= PULSEC_FLAG_READONLY;
+  if (alias->optional < 0)
+    flags &= ~PULSEC_FLAG_OPTIONAL;
+  if (alias->optional > 0)
+    flags |= PULSEC_FLAG_OPTIONAL;
+  return flags;
+}
+
 static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned depth) {
   IR *ir = c->ir;
   if (!input || input == ANY || input == PARAM || depth >= 48 || ++ir->visits > 8192)
@@ -403,6 +434,26 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
       return input;
     if (ir->kinds[input] != PULSEC_TK_RECORD || count > LIMIT - ir->np)
       return decline(c);
+    if (alias->remap) {
+      if (alias->recurse)
+        return decline(c);
+      Field *fields = NULL;
+      for (unsigned i = start; i < start + count; i++) {
+        if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
+          return decline(c);
+        Token key = {.text = format(c->scratch, "'%s'", ir->key_names[i])};
+        Type renamed = literal_type(c, &key, alias->remap->text);
+        if (!renamed)
+          return decline(c);
+        for (Field *prev = fields; prev; prev = prev->next)
+          if (eq(prev->key, ir->names[renamed]))
+            return decline(c);
+        Field *field = NEW(c->scratch, Field);
+        *field = (Field){ir->names[renamed], ir->props[i], mapped_flags(alias, ir->prop_flags[i]), fields};
+        fields = field;
+      }
+      return fields_record(c, fields, alias->name->text);
+    }
     /* Reserve all sibling slots before descending into nested records. */
     unsigned first = ir->np;
     ir->np += count;
@@ -413,11 +464,7 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
       ir->props[j] = alias->recurse ? instantiate(c, alias, ir->props[i], depth + 1) : ir->props[i];
       if (!ir->props[j])
         return decline(c);
-      ir->prop_flags[j] = ir->prop_flags[i];
-      if (alias->readonly < 0)
-        ir->prop_flags[j] &= ~PULSEC_FLAG_READONLY;
-      if (alias->readonly > 0)
-        ir->prop_flags[j] |= PULSEC_FLAG_READONLY;
+      ir->prop_flags[j] = mapped_flags(alias, ir->prop_flags[i]);
     }
     return make(c, PULSEC_TK_RECORD, alias->name->text, first, count, 0);
   }
@@ -458,78 +505,4 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
     return input;
   Type selected = is(branch, alias->head->text) ? head : rest;
   return alias->recurse ? instantiate(c, alias, selected, depth + 1) : selected;
-}
-
-/* Primitive constraints use builtin IDs, so binder IDs stay contiguous.
-   The verified subtype checker follows the constraint in data_b only
-   when a parameter is the source of an assignment. */
-static bool local_parameter(Context *, Token *);
-static Type parameter_bound(Token *param, Token *comma) {
-  if (param->next == comma)
-    return PULSEC_INVALID_ID;
-  if (!is(param->next, "extends") || param->next->next->next != comma)
-    return BAD;
-  for (Type i = BOOLEAN; i <= UNKNOWN; i++)
-    if (i != OBJECT && is(param->next->next, library.names[i]))
-      return i;
-  return BAD;
-}
-
-typedef struct FunctionSlots {
-  Type first;
-  unsigned count;
-} FunctionSlots;
-
-static FunctionSlots *function_slots(Context *local, Token *param, Token *stop) {
-  FunctionSlots *slots = NEW(local->scratch, FunctionSlots);
-  slots->first = local->ir->count;
-  local->scope = local->env;
-  while (more(param, stop)) {
-    Token *comma = type_delimiter(param, stop, ",");
-    Type bound = parameter_bound(param, comma);
-    if (!bound || !local_parameter(local, param) || slots->count == 32)
-      return NULL;
-    Type id = make(local, PULSEC_TK_TYPE_PARAM, param->text, local->ir->count, bound, 0);
-    if (!id || !bind(local, param, id, true, false))
-      return NULL;
-    slots->count++;
-    param = comma == stop ? stop : comma->next;
-  }
-  return slots->count >= 2 ? slots : NULL;
-}
-
-/* Infer only direct parameters. Composite returns need substitution
-   throughout the type graph and must never leak open slots to the caller. */
-static Type infer_slots(Context *c, Type fn, Token *args, const FunctionSlots *slots) {
-  IR *ir = c->ir;
-  Type inferred[32] = {0};
-  unsigned count = 0;
-  if (ir->optional[fn] || ir->rest[fn] || ir->overload[fn])
-    return decline(c);
-  for (Token *t = args->child; more(t, NULL);) {
-    if (count >= ir->b[fn] || is(t, "..."))
-      return decline(c);
-    Token *comma = find(t, NULL, ",");
-    Type value = expression(c, t, comma);
-    Type expected = ir->elements[ir->a[fn] + count++];
-    unsigned slot = expected - slots->first;
-    if (!value)
-      return decline(c);
-    if (slot < slots->count) {
-      Type bound = ir->b[expected];
-      if ((bound != PULSEC_INVALID_ID && !assignable(ir, value, bound)) ||
-          (inferred[slot] && inferred[slot] != value))
-        return decline(c);
-      inferred[slot] = value;
-    } else if (expected >= FIRST_LOCAL || !assignable(ir, value, expected))
-      return decline(c);
-    t = comma->next;
-  }
-  if (count != ir->b[fn])
-    return decline(c);
-  Type result = returns(ir, fn);
-  unsigned slot = result - slots->first;
-  if (slot < slots->count)
-    return inferred[slot] ? inferred[slot] : decline(c);
-  return result < FIRST_LOCAL && result != PARAM ? result : decline(c);
 }

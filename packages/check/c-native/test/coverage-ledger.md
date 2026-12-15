@@ -1,7 +1,7 @@
 # Native C coverage ledger
 
 ## 対象ファイル
-engine.c, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv, test/streams.pict, test/streams.seed.tsv, test/streams.tsv, test/Fresh.tla, test/Fresh.cfg, test/pick.pict, test/pick.seed.tsv, test/pick.tsv, test/Guard.tla, test/Guard.cfg
+engine.c, type_eval.h, bounded.h, members.h, project.c, templates.h, flow.h, lint.h, builtins.h, syntax.c, check.h, main.c, test/core.c, test/fixtures.mjs, test/run.mjs, generics.h, README.md, test/JSX.tla, test/JSX.cfg, test/Imports.tla, test/Imports.cfg, test/jsx.pict, test/jsx.seed.tsv, test/jsx.tsv, test/streams.pict, test/streams.seed.tsv, test/streams.tsv, test/Fresh.tla, test/Fresh.cfg, test/pick.pict, test/pick.seed.tsv, test/pick.tsv, test/Guard.tla, test/Guard.cfg
 
 ## Obligations
 - Keep a failed lowering sticky and retain later diagnostics. The existing CLI and partial-check tests cover this. Compare clean and injected status and stdout bytes per fixture.
@@ -482,3 +482,21 @@ The core and 550 CLI tests passed in release and ASan/UBSan builds. All 15 fixtu
 First failures included ErrorMessage in 151 valibot files, $ZodErrorMap in 59 zod files, unresolved type names in 122 kysely files, and unsupported type expressions in 77 es-toolkit files. These counts measure the first failed lowering per file, not the number that would become independent after a single change. Hono also requires composite and Node ambient support.
 
 Nine-run median check times in milliseconds (C11 / Go+C / tsgo) were 2.827 / 12.695 / 18.098 for defu, 2.821 / 13.069 / 28.757 for ms and 3.288 / 13.726 / 18.721 for cookie.
+
+## Declaration evaluation
+
+engine.c, bounded.h, generics.h, type_eval.h and test/run.mjs. Existing binary and transparent cases cover direct parameters. Exercise three or more slots, defaults, bounds referencing prior slots, owner-local imports through a barrel, distinct argument vectors, repeated instantiations, guarded recursion and rejected elimination cycles. Check wrong field types with TS2322 and keep malformed declarations, unknown names and unsatisfied constraints incomplete. Exercise utility projections and callable substitution separately from declaration validation.
+
+Extend the declaration cases to include open aliases forwarded without materializing a foreign body, distributive branches with an invalid inactive arm, mapped modifiers and renamed keys, dependent indexed access, generic methods and arity-disjoint overloads. Preserve the existing conservative fallback on ambiguous calls.
+
+Check method-only generic classes with implicit construction, generic call signatures, nested method parameters, and invalid class bodies. Require repeated identical applications to fit the IR budget and independently check incorrectly typed calls.
+
+Stress the cache with a record large enough to exhaust the property arena if evaluated repeatedly. Cover finite Record and Pick domains including a missing selection, tuple rest projection, constructor utilities, and an imported generic class with both correct and incorrect arguments.
+
+Check forward dependencies in constraints separately from defaults, which may refer only to earlier parameters. Reject bare parameter cycles and preserve the previous guard when projecting a recursive type.
+
+Use the same substitution path for unary imports and defaulted functions. Check nested array results, NoInfer suppression, rejected return types and dependent constraints through later parameters.
+
+The reference rejects recursive ReturnType elimination with TS2456 and TS2577 and direct or indirect union constraints with TS2313. Require incomplete status for each and permit acyclic forward constraints.
+
+Release and ASan/UBSan both passed 566 tests and core-test. All 15 fixture summaries matched across builds. Check completed defu, ms and cookie on clean and injected inputs. The other 12 returned incomplete status. Lint completed all 15.
