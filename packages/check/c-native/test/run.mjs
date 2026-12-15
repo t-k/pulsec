@@ -6999,3 +6999,113 @@ test('v2 instantiates interface predicates and retains earlier method overloads'
   const run = project(t, 'interface F { get(x:string):string; get(x:number):number } function read(f:F):number { return f.get("s") }')
   assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
 })
+
+test('v2 traces the first unsupported annotation only when requested', t => {
+  const dir = projectDirectory(t, '\nconst x: Missing = 1; const y: Missing = 2;')
+  for (const flag of ['0', '1']) {
+    const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], {
+      encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '0', PULSEC_C_V2_TRACE_DECLINE: flag }
+    })
+    assert.equal(result.status, 2)
+    const lines = result.stderr.split('\n').filter(line => line.startsWith('[v2-decline]'))
+    assert.equal(lines.length, Number(flag))
+    if (lines.length) assert.match(lines[0], /main\.ts:2:10 KindTypeReference unsupported annotation$/)
+  }
+})
+
+test('v2 resolves mutually recursive forward class predicates with both type arguments', t => {
+  const source = [
+    'class Left<T,E> { constructor(readonly value:T) {} right(): this is Right<T,E> { return false; } }',
+    'class Right<T,E> { constructor(readonly error:E) {} right(): this is Right<T,E> { return true; } }',
+    'function read(x:Left<number,string>|Right<number,string>):number {',
+    '  if (x.right()) return x.error;',
+    '  return x.value;',
+    '}'
+  ].join('\n')
+  assert.deepEqual(project(t, source)('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[4, 2322]])
+})
+
+test('v2 checks defaults and delayed class initializers against their declared types', t => {
+  const run = project(t, [
+    'class Config {',
+    '  constructor(options?: { enabled?: boolean }) { this.set(true); }',
+    '  set(flag: boolean = false): boolean { return flag; }',
+    '}',
+    'const bad: string = new Config().set();'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[5, 2322]])
+})
+
+test('v2 checks generic arrows published through a cycle', t => {
+  const run = project(t, 'import { read } from "./other"; export const id = <T,E>(value:T, ignored:E):T => value; const bad:string = read();', {
+    'src/other.ts': 'import { id } from "./main"; export function read():number { return id(1, true); }'
+  })
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks generator yields and return types independently', t => {
+  const run = project(t, 'class Stream { *items():Generator<number,string> { yield "oops"; return 1; } }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322, 2322])
+})
+
+test('v2 reports each declined file once and leaves supported files silent', t => {
+  const dir = projectDirectory(t, 'export const x: Missing = 1; const a: Missing = 0;', {
+    'src/other.ts': 'export const y: Missing = 2; const b: Missing = 0;',
+    'src/good.ts': 'export const z = 3;'
+  })
+  const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], {
+    encoding: 'utf8', env: { ...process.env, PULSEC_NATIVE_STATS: '0', PULSEC_C_V2_TRACE_DECLINE: '1' }
+  })
+  assert.equal(result.status, 2)
+  assert.equal(result.stdout, '[]\n')
+  const files = result.stderr.trim().split('\n').filter(line => line.startsWith('[v2-decline]')).map(line => line.match(/^\[v2-decline\] .*\/([^/]+\.ts):1:\d+ KindTypeReference unsupported annotation$/)?.[1])
+  assert.deepEqual(files.sort(), ['main.ts', 'other.ts'])
+})
+
+test('v2 follows inferred local callees and checks the resulting type', t => {
+  const run = project(t, 'function outer() { return inner(); } function inner() { return 42; } const bad: string = outer();')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 checks map entries and contextual set construction', t => {
+  const run = project(t, 'function read(m: Map<string,number>) { const seen: Set<string> = new Set(); for (const [k,v] of m) { seen.add(k); const bad: string = v; } }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.code), [2322])
+})
+
+test('v2 retains interface and enum identities through bare aliases', t => {
+  const run = project(t, [
+    'type A = I;',
+    'interface I { x: number }',
+    'enum E { A, B }',
+    'type Alias = E;',
+    'export function identity(x: E): Alias { return x; }',
+    'export function invalid(v: {}): A { return v; }'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => r.line), [6])
+})
+
+test('v2 declines recursive promise unwrapping', t => {
+  for (const type of ['Promise<P>', 'string | Promise<P>']) {
+    const dir = projectDirectory(t, `type P = ${type}; async function f(p: P) { return await p; }`)
+    const result = spawnSync(bin, ['check', '-p', dir, '--v2', '--json'], { timeout: 5000 })
+    assert.equal(result.status, 2)
+  }
+})
+
+test('v2 permits string methods on literal unions and checks nested returns', t => {
+  const run = project(t, [
+    'function outer(x: "a" | "b"): string {',
+    '  function inner(s: string): number { return s; }',
+    '  inner(x);',
+    '  return x.toLowerCase();',
+    '}'
+  ].join('\n'))
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.line, r.code]), [[2, 2322]])
+})
+
+test('v2 reports the constraint when a generic return is incompatible', t => {
+  const run = project(t, 'function reject<T extends number>(x:T):string { return x; }')
+  assert.deepEqual(run('check', 1, '--v2', '--json').reports.map(r => [r.code, r.message]), [
+    [2322, "Type 'T' is not assignable to type 'string'.\n  Type 'number' is not assignable to type 'string'."]
+  ])
+})

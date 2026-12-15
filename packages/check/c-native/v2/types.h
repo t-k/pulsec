@@ -9,7 +9,7 @@ typedef enum {
   TYPE_BOOLEAN, TYPE_NUMBER, TYPE_STRING, TYPE_REGEXP, TYPE_MATCH, TYPE_MATCH_GROUPS, TYPE_GROUPS, TYPE_EXCEPTION,
   TYPE_DATE, TYPE_STRINGS, TYPE_ANY, TYPE_CONSTRUCTOR, TYPE_OBJECT, TYPE_SYMBOL,
   TYPE_LITERAL, TYPE_UNION, TYPE_PARAMETER, TYPE_FUNCTION, TYPE_TEMPLATE, TYPE_RECORD, TYPE_ALIAS, TYPE_DEFERRED, TYPE_ARRAY,
-  TYPE_PROMISE, TYPE_CLASS, TYPE_TUPLE, TYPE_ENUM, TYPE_UNIQUE, TYPE_LIB, TYPE_INDEXED, TYPE_COLLECTION
+  TYPE_PROMISE, TYPE_CLASS, TYPE_TUPLE, TYPE_ENUM, TYPE_UNIQUE, TYPE_LIB, TYPE_INDEXED, TYPE_COLLECTION, TYPE_APPLICATION
 } V2TypeKind;
 typedef struct Signature Signature;
 struct Signature {
@@ -19,7 +19,9 @@ struct Signature {
   struct V2Diag *origin;
   struct V2Diag *parameters_at;
   const char *first_name;
-  bool implementation, ambient, generic, rest, async;
+  bool implementation, ambient, generic, rest, async, generator;
+  TypeId *type_params;
+  uint32_t type_count;
 };
 typedef struct Property Property;
 struct Property {
@@ -39,9 +41,9 @@ struct TypeMapper {
 typedef struct Instantiated Instantiated;
 typedef struct {
   V2TypeKind kind;
-  TypeId base, parameter, default_type;
+  TypeId base, parameter, default_type, thenable, excluded;
   const char *literal;
-  bool fresh, readonly, inferred;
+  bool fresh, readonly, inferred, incomplete, lazy, intersection;
   enum { MAP_NONE, MAP_SHALLOW, MAP_DEEP } mapping;
   uint32_t aliasSymbol;
   TypeId *aliasTypeArguments;
@@ -84,6 +86,7 @@ typedef struct {
   enum { V2_UNCHECKED, V2_CHECKING, V2_DECLARED, V2_CHECKED } state;
   V2Entry *entries;
   struct Checker *checker;
+  const char *decline;
 } V2Exports;
 TypeId v2_check_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);
 bool v2_prepare_module(Project *, size_t, V2Exports *, TypeGraph *, const V2Ast *, const V2Snapshot *);

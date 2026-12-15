@@ -33,15 +33,19 @@ static int compare_ids(const void *a, const void *b) {
 }
 
 TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
+  bool any = false;
   size_t total = 0;
   for (uint32_t i = 0; i < count; i++) {
     if (input[i] == TYPE_POISON || input[i] >= g->count)
       return TYPE_POISON;
+    any |= input[i] == TYPE_ANY;
     V2Type t = g->types[input[i]];
     total += t.kind == TYPE_UNION ? t.count : 1;
     if (total > 4096)
       return TYPE_POISON;
   }
+  if (any)
+    return TYPE_ANY;
   if (!total)
     return TYPE_NEVER;
   TypeId *display = alloc_zero(g->arena, total * sizeof *display);
@@ -87,6 +91,14 @@ TypeId v2_union(TypeGraph *g, const TypeId *input, uint32_t count) {
   return v2_type(g, (V2Type){.kind = TYPE_UNION, .members = members, .display = display, .count = n});
 }
 
+static bool same_mapper(const TypeMapper *a, const TypeMapper *b) {
+  while (a && b && a->parameter == b->parameter && a->argument == b->argument) {
+    a = a->next;
+    b = b->next;
+  }
+  return a == b;
+}
+
 /* Install record placeholders in the local substitution before following
    their properties. Publish only after the entire substitution succeeds. */
 static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instantiated **pending, unsigned depth) {
@@ -96,14 +108,47 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
     if (source == m->parameter)
       return m->argument;
   V2Type t = g->types[source];
+  if (t.incomplete)
+    return TYPE_POISON;
+  /* Preserve the identity of named interfaces without type parameters. */
+  if (t.kind == TYPE_RECORD && t.literal && !t.parameter && !t.parameter_count)
+    return source;
+  if (t.kind == TYPE_APPLICATION) {
+    V2Type target = g->types[t.base];
+    if (!t.count || t.count != target.parameter_count || !target.parameters)
+      return TYPE_POISON;
+    TypeMapper *args = alloc_zero(g->arena, t.count * sizeof *args);
+    for (uint32_t j = 0; j < t.count; j++) {
+      TypeId arg = substitute(g, t.members[j], mapper, pending, depth + 1);
+      if (arg == TYPE_POISON)
+        return TYPE_POISON;
+      args[j] = (TypeMapper){target.parameters[j], arg, j + 1 < t.count ? &args[j + 1] : NULL};
+    }
+    if (target.lazy) {
+      t.members = alloc_zero(g->arena, t.count * sizeof *t.members);
+      for (uint32_t j = 0; j < t.count; j++)
+        t.members[j] = args[j].argument;
+      return v2_type(g, t);
+    }
+    return substitute(g, t.base, args[0], pending, depth + 1);
+  }
+  if (t.kind == TYPE_DEFERRED && t.parameter) {
+    TypeId *args = alloc_zero(g->arena, t.aliasCount * sizeof *args);
+    for (uint32_t j = 0; j < t.aliasCount; j++) {
+      args[j] = substitute(g, t.aliasTypeArguments[j], mapper, pending, depth + 1);
+      if (args[j] == TYPE_POISON)
+        return TYPE_POISON;
+    }
+    t.aliasTypeArguments = args;
+    return v2_type(g, t);
+  }
   if (t.kind == TYPE_DEFERRED || t.kind == TYPE_ALIAS)
     return TYPE_POISON;
   if (t.kind != TYPE_UNION && t.kind != TYPE_RECORD && t.kind != TYPE_ARRAY &&
       t.kind != TYPE_PROMISE && t.kind != TYPE_FUNCTION && t.kind != TYPE_TUPLE && t.kind != TYPE_COLLECTION)
     return source;
   for (Instantiated *i = *pending; i; i = i->next)
-    if (i->source == source && i->mapper.parameter == mapper.parameter && i->mapper.argument == mapper.argument &&
-        i->mapper.next == mapper.next)
+    if (i->source == source && same_mapper(&i->mapper, &mapper))
       return i->result;
   Instantiated *entry = NEW(g->arena, Instantiated);
   *entry = (Instantiated){source, TYPE_POISON, mapper, *pending};
@@ -146,7 +191,7 @@ static TypeId substitute(TypeGraph *g, TypeId source, TypeMapper mapper, Instant
   for (Signature *original = t.signature; original; original = original->overload) {
     Signature *sig = NEW(g->arena, Signature);
     *sig = *original;
-    if (sig->generic || sig->parameter || !sig->result)
+    if (!sig->result)
       return TYPE_POISON;
     sig->parameters = alloc_zero(g->arena, (sig->count + 1) * sizeof *sig->parameters);
     for (uint32_t i = 0; i < sig->count; i++) {

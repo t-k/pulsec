@@ -290,6 +290,8 @@ static void check_unit(Traversal *t, size_t index, unsigned depth) {
 }
 
 void v2_run_project(Project *p) {
+  const char *trace = getenv("PULSEC_C_V2_TRACE_DECLINE");
+  bool tracing = trace && eq(trace, "1");
   Program program = {.p = p};
   bool ready = activate(&program);
   Unit *units = alloc_zero(&p->arena, (p->count + 1) * sizeof *units);
@@ -301,12 +303,26 @@ void v2_run_project(Project *p) {
   TypeGraph graph;
   v2_types_init(&graph, &p->arena);
   V2Exports *modules = alloc_zero(&p->arena, (p->count + 1) * sizeof *modules);
+  if (tracing)
+    for (size_t i = 0; i < p->count; i++)
+      modules[i].decline = "";
   Traversal traversal = {&program, units, modules, &graph, alloc_zero(&p->arena, (p->count + 1) * sizeof(size_t))};
   for (size_t i = 0; i < p->count; i++)
     if (p->files[i]->declaration && !p->files[i]->is_module)
       check_unit(&traversal, i, 0);
   for (size_t i = 0; i < p->count; i++)
     check_unit(&traversal, i, 0);
+  if (tracing) {
+    for (size_t i = 0; i < p->count; i++) {
+      if (!p->files[i]->unsupported)
+        continue;
+      if (*modules[i].decline)
+        fprintf(stderr, "[v2-decline] %s\n", modules[i].decline);
+      else
+        fprintf(stderr, "[v2-decline] %s:1:1 KindSourceFile %s\n", p->files[i]->path,
+                units[i].ast.diag_len ? "parse failed" : modules[i].checker ? "component failed" : "module preparation failed");
+    }
+  }
   for (size_t i = 0; i < p->count; i++)
     v2_free_ast(&units[i].ast);
 }
