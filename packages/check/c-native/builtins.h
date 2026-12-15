@@ -99,7 +99,15 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
         return decline(c);
       body = ret->next;
     }
-    if (is(param, "(") && !more(param->child->next, NULL))
+    Token *index = NULL;
+    if (is(key, "map") && c->ir->a[self] != UNKNOWN && c->ir->a[self] != ANY &&
+        is(param, "(") && is(param->child->next, ",") &&
+        param->child->next->next->kind == WORD && !more(param->child->next->next->next, NULL)) {
+      index = param->child->next->next;
+      if (is(index, "this") || is(index, param->child->text))
+        return decline(c);
+      param = param->child;
+    } else if (is(param, "(") && !more(param->child->next, NULL))
       param = param->child;
     if (param->kind != WORD || is(param, "this") || more(find(body, stop, ","), stop))
       return decline(c);
@@ -112,6 +120,12 @@ static Type builtin_method(Context *c, Type self, Token *key, Token *args) {
     if (!arg)
       return decline(c);
     track_usage(&callback, arg, param, true);
+    if (index) {
+      Binding *position = bind(&callback, index, NUMBER_TYPE, false, false);
+      if (!position)
+        return decline(c);
+      track_usage(&callback, position, index, true);
+    }
     Type result = expression(&callback, body, stop);
     if (!result)
       return decline(c);

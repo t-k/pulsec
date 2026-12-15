@@ -333,6 +333,11 @@ static bool supported_option(Json *j) {
       return j->kind == 't' || j->kind == 'f';
   return false;
 }
+static bool async_iteration_lib(const char *name) {
+  return !strcasecmp(name, "esnext") || !strcasecmp(name, "es2018") || !strcasecmp(name, "es2019") ||
+         (!strncasecmp(name, "es202", 5) && strlen(name) == 6 && name[5] >= '0' && name[5] <= '5');
+}
+
 static bool config(Project *p, Config *c, const char *path, int depth) {
   Arena *a = &p->arena;
   if (depth > 24)
@@ -428,10 +433,13 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
     p->no_dom = true;
     p->disposable = false;
     p->iterator_helpers = false;
+    p->async_iteration = false;
     c->explicit_lib = true;
     p->error_cause = false;
     p->object_has_own = false;
     for (Json *j = lib->child; j; j = j->next) {
+      if (j->kind == '"' && (async_iteration_lib(j->value) || !strcasecmp(j->value, "es2018.asynciterable")))
+        p->async_iteration = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "esnext.iterator")))
         p->iterator_helpers = true;
       if (j->kind == '"' && (!strcasecmp(j->value, "esnext") || !strcasecmp(j->value, "es2022.object") ||
@@ -786,6 +794,8 @@ bool load_project(Project *p, const char *path) {
   if (!c.explicit_lib && c.target)
     p->error_cause = !strcasecmp(c.target, "esnext") ||
                      (!strncasecmp(c.target, "es202", 5) && c.target[5] >= '2' && c.target[5] <= '5');
+  if (!c.explicit_lib && c.target)
+    p->async_iteration = async_iteration_lib(c.target);
   p->bigint_literals = c.target && (!strcasecmp(c.target, "esnext") || !strncasecmp(c.target, "es202", 5));
   bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
   if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))

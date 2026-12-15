@@ -71,6 +71,20 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
         ir->prop_flags[ir->a[a]] == PULSEC_FLAG_READONLY && ir->prop_flags[ir->a[b]] == PULSEC_FLAG_READONLY)
       return satisfies_bound_at(ir, property(ir, a, "currentTarget"), property(ir, b, "currentTarget"), depth + 1);
   }
+  /* A trailing spread checks every remaining source position, including
+     a source spread, against the same element constraint. */
+  if (ir->kinds[value] == PULSEC_TK_TUPLE && ir->kinds[bound] == PULSEC_TK_TUPLE &&
+      ir->rest[bound] && ir->b[bound] && !ir->optional[value] && !ir->optional[bound] &&
+      (!(ir->flags[value] & PULSEC_FLAG_READONLY) || (ir->flags[bound] & PULSEC_FLAG_READONLY))) {
+    unsigned prefix = ir->b[bound] - 1;
+    if (ir->b[value] < prefix + ir->rest[value])
+      return false;
+    for (unsigned i = 0; i < ir->b[value]; i++)
+      if (!satisfies_bound_at(ir, ir->elements[ir->a[value] + i],
+                              ir->elements[ir->a[bound] + (i < prefix ? i : prefix)], depth + 1))
+        return false;
+    return true;
+  }
   /* Each source arm may carry a different projection or inherited base. */
   if (ir->kinds[value] == PULSEC_TK_UNION)
     return satisfies_bound_at(ir, ir->elements[ir->a[value]], bound, depth + 1) &&
@@ -781,6 +795,9 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Type bound = ir->b[key];
     if (tagged(ir, bound, KEY_TYPE) && ir->masks[bound] == base)
       return symbolic_index(c);
+    if (ir->kinds[base] == PULSEC_TK_RECORD && ir->b[base] == 1 &&
+        ir->keys[ir->a[base]] == PULSEC_KEY_INDEX_STRING && (bound == STR || bound == NUMBER_TYPE))
+      return project_bound(c, ir->props[ir->a[base]]);
     /* The union bounds a read, but cannot stand in for a particular
        key when checking a write or comparing two unrelated slots. */
     if (ir->kinds[base] == PULSEC_TK_RECORD &&
@@ -850,7 +867,8 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
     Token width = {.kind = NUMBER, .text = format(c->scratch, "%u", ir->b[base])};
     return scalar_literal(c, &width);
   }
-  if (key == NUMBER_TYPE && base == STR)
+  if (base == STR && (key == NUMBER_TYPE || (!c->project->lint && ir->kinds[key] == PULSEC_TK_LITERAL &&
+                                              ir->masks[key] == ir->masks[NUMBER_TYPE])))
     return STR;
   if (key == NUMBER_TYPE && tagged(ir, base, ARRAY_LIKE))
     return (Type)ir->masks[base];
@@ -962,13 +980,21 @@ static Type mutable_projection(Context *c, Token *index) {
   return map_elements(c, transform, key, source->type, 0);
 }
 
+static Type deferred_conditional(Context *c) {
+  Type id = make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
+  if (id)
+    c->ir->deferred[id] = true;
+  return id;
+}
+
 /* Projection identities are local to the fully bound pair of operand IDs. */
-static Type indexed_value(Context *c, Type base, Type key, unsigned depth) {
-  IndexMemo **bucket = &c->ir->indices[(base * 31 + key) % 256];
+static Type memo_projection(Context *c, Type base, Type key, unsigned depth, bool flat) {
+  IndexMemo **table = flat ? c->ir->flat_arrays : c->ir->indices;
+  IndexMemo **bucket = &table[(base * 31 + key) % 256];
   for (IndexMemo *it = *bucket; it; it = it->next)
     if (it->base == base && it->key == key)
       return it->value;
-  Type result = read_index(c, base, key, depth);
+  Type result = flat ? deferred_conditional(c) : read_index(c, base, key, depth);
   if (result) {
     IndexMemo *entry = NEW(c->scratch, IndexMemo);
     *entry = (IndexMemo){base, key, result, *bucket};
@@ -977,11 +1003,8 @@ static Type indexed_value(Context *c, Type base, Type key, unsigned depth) {
   return result;
 }
 
-static Type deferred_conditional(Context *c) {
-  Type id = make(c, PULSEC_TK_NOMINAL, "conditional", LIMIT + c->ir->count, PULSEC_INVALID_ID, 0);
-  if (id)
-    c->ir->deferred[id] = true;
-  return id;
+static Type indexed_value(Context *c, Type base, Type key, unsigned depth) {
+  return memo_projection(c, base, key, depth, false);
 }
 
 /* FlatArray<A, 0> already selects one element. Distribute before
@@ -1015,8 +1038,14 @@ static Type flat_array(Context *c, Token *args, Token *end) {
   IR *ir = c->ir;
   if (!array || !depth)
     return decline(c);
-  if (ir->kinds[depth] == PULSEC_TK_TYPE_PARAM && ir->b[depth] == NUMBER_TYPE)
-    return deferred_conditional(c);
+  if (ir->kinds[depth] == PULSEC_TK_TYPE_PARAM && ir->b[depth] == NUMBER_TYPE) {
+    /* Array nodes are rebuilt during signature replay. Intern the open
+       projection by its two rigid operands, never by their bounds. */
+    Type item = ir->kinds[array] == PULSEC_TK_ARRAY ? ir->a[array] : BAD;
+    if (item == PARAM || ir->kinds[item] != PULSEC_TK_TYPE_PARAM)
+      return deferred_conditional(c);
+    return memo_projection(c, item, depth, 0, true);
+  }
   if (ir->kinds[depth] != PULSEC_TK_LITERAL || ir->masks[depth] != ir->masks[NUMBER_TYPE] ||
       ir->names[depth][0] == '-')
     return decline(c);
@@ -1715,11 +1744,22 @@ static bool data_record(IR *ir, Type id, unsigned depth) {
   return true;
 }
 
+/* Reject top types and unresolved guards, including inside unions. */
+static bool proper_guard(IR *ir, Type test, unsigned depth) {
+  if (!test || depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[test] == PULSEC_TK_UNION)
+    return proper_guard(ir, ir->elements[ir->a[test]], depth + 1) &&
+           proper_guard(ir, ir->elements[ir->a[test] + 1], depth + 1);
+  return primitive_set(ir, test, 0) || ir->kinds[test] == PULSEC_TK_LITERAL ||
+         ir->kinds[test] == PULSEC_TK_RECORD || ir->kinds[test] == PULSEC_TK_ARRAY;
+}
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
   IR *ir = c->ir;
-  if (depth >= 48 || ++ir->visits > ir->visit_limit || !input || input == ANY || input == PARAM)
+  if (depth >= 48 || ++ir->visits > ir->visit_limit || !input || input == PARAM)
     return decline(c);
   if (input == NEVER)
     return NEVER;
@@ -1737,6 +1777,17 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
   Token *bound = name->next->next, *question = type_delimiter(bound, end, "?");
   if (!more(question, end))
     return decline(c);
+  if (input == ANY) {
+    /* A proper subtype guard leaves both outcomes possible for any.
+       Evaluate both arms with the distributed binding in scope. */
+    Token *colon = conditional_colon(question->next, end);
+    if (!more(colon, end) || !proper_guard(ir, annotation(&local, bound, question), 0))
+      return decline(c);
+    Type yes = annotation(&local, question->next, colon), no = annotation(&local, colon->next, end);
+    if (!yes || !no || yes == ANY || no == ANY)
+      return decline(c);
+    return yes == NEVER ? no : no == NEVER ? yes : pair(c, yes, no, false);
+  }
   if (bound->kind == TEMPLATE && bound->parts && bound->next == question && is(bound->parts->child, "infer"))
     return template_capture(&local, input, bound, question, end);
   bool projection = is(question->next, name->text) && is(question->next->next, "[");

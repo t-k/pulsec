@@ -105,7 +105,7 @@ static void compute_cache_key(const Project *p, uint8_t key[32]) {
       ((uint64_t)p->isolated << 12) | ((uint64_t)p->implicit_returns << 13) | ((uint64_t)p->implicit_override << 14) |
       ((uint64_t)p->consistent_case << 15) | ((uint64_t)p->object_has_own << 16) | ((uint64_t)p->bigint_literals << 17) |
       ((uint64_t)p->iterator_helpers << 18) | ((uint64_t)p->erasable << 19) | ((uint64_t)p->reject_unreachable << 20) |
-      ((uint64_t)p->reject_labels << 21);
+      ((uint64_t)p->reject_labels << 21) | ((uint64_t)p->async_iteration << 22);
   pulsec_sha256_u64(&ctx, flags);
   pulsec_sha256_str(&ctx, p->root_dir);
   pulsec_sha256_u64(&ctx, (uint64_t)p->count);

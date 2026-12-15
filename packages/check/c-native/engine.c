@@ -63,7 +63,7 @@ typedef struct {
   bool polymorphic[LIMIT], parameter_tuple[LIMIT];
   struct PrivateField *private_fields[LIMIT];
   struct PendingBound *bounds;
-  struct IndexMemo *indices[256];
+  struct IndexMemo *indices[256], *flat_arrays[256];
   struct Mapping *mappings[256], *open_records[LIMIT];
   Type projected_bound[LIMIT], template_strings, variadic_items[LIMIT];
   bool incomplete[LIMIT];
@@ -758,15 +758,30 @@ static const char *computed_symbol(Context *c, Token *key, Binding *binding) {
   return symbol_field(c, module_signature(c, key));
 }
 
-static bool iterator_key(Context *c, Token *key) {
-  return is(key, "Symbol") && is(key->next, ".") && is(key->next->next, "iterator") &&
+static bool well_known_key(Context *c, Token *key, const char *name) {
+  return is(key, "Symbol") && is(key->next, ".") && is(key->next->next, name) &&
          !more(key->next->next->next, NULL) && !lookup(c, "Symbol", false) &&
          !lexical_declaration(c, key) && !type_owner(c->origin, key);
+}
+
+static bool iterator_key(Context *c, Token *key) {
+  return well_known_key(c, key, "iterator");
 }
 
 static Type record(Context *c, Token *token, bool literal) {
   if (!literal && !c->project->lint) {
     Token *first = token->child;
+    if (is(first, "[") && c->project->async_iteration && well_known_key(c, first->child, "asyncIterator")) {
+      Token *params = first->next;
+      if (!is(params, "(") || !is(params->next, ":"))
+        return decline(c);
+      Token *result = params->next->next, *end = type_delimiter(result, NULL, ";");
+      if (more(end->next, NULL))
+        return decline(c);
+      Type fn = function(c, params, result, end, false, true);
+      Field member = {"\xff" "asyncIterator", fn, 0, NULL};
+      return fn ? fields_record(c, &member, "async iterator method") : decline(c);
+    }
     Token *prefix = is(first, "+") || is(first, "-") ? first->next : first;
     Token *index = is(prefix, "readonly") ? prefix->next : prefix;
     if (is(index, "[") && index->child->kind == WORD &&
@@ -1685,6 +1700,20 @@ static Type read_type(Context *c, Token *t, Token *end) {
       c->ir->constructor[fn] = true;
     return fn;
   }
+  if (!c->project->lint && is(t, "new") && is(t->next, "<")) {
+    /* Keep construct signatures distinct from callable types. Only new
+       may instantiate the checked signature and access its result. */
+    IR *ir = c->ir;
+    Type signature = generic_signature(c, t->next, end, false, true);
+    if (!signature || ir->narrowed[signature] || ir->assertion[signature])
+      return decline(c);
+    Type id = make(c, PULSEC_TK_NOMINAL, "generic constructor", LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+    if (id) {
+      ir->constructor[id] = ir->deferred[id] = true;
+      ir->constructor_signature[id] = signature;
+    }
+    return id;
+  }
   Token *params = !c->project->lint && is(t, "new") ? t->next : t;
   if (is(params, "(") && more(params->next, end) && is(params->next, "=>")) {
     c->guard++;
@@ -1778,13 +1807,13 @@ static Type read_type(Context *c, Token *t, Token *end) {
       return decline(c);
     return scalar_literal(c, input == NEVER ? yes : yes->next->next);
   }
-  /* 0 extends 1 & T distinguishes any without distributing over T. */
-  if (!c->project->lint && is(t, "0") && is(t->next, "extends") && is(t->next->next, "1") &&
-      is(t->next->next->next, "&")) {
-    Token *param = t->next->next->next->next, *yes = param->next->next;
+  /* Either operand order distinguishes any without distributing over T. */
+  if (!c->project->lint && is(t, "0") && is(t->next, "extends") && is(t->next->next->next, "&")) {
+    Token *left = t->next->next, *right = left->next->next, *yes = right->next->next;
+    Token *param = is(left, "1") ? right : left;
     Binding *slot = lookup(c, param->text, true);
-    if (!slot || !slot->type_param || !is(param->next, "?") || !is(yes, "true") ||
-        !is(yes->next, ":") || !is(yes->next->next, "false") || yes->next->next->next != end)
+    if ((!is(left, "1") && !is(right, "1")) || !slot || !slot->type_param || !is(right->next, "?") ||
+        !is(yes, "true") || !is(yes->next, ":") || !is(yes->next->next, "false") || yes->next->next->next != end)
       return decline(c);
     Type input = slot->type;
     if (c->ir->kinds[input] == PULSEC_TK_TYPE_PARAM)
@@ -2239,6 +2268,9 @@ static Type read_type(Context *c, Token *t, Token *end) {
       return !*stop && index < LIMIT && (index < c->ir->b[base] || c->ir->rest[base]) ? tuple_slot(c, base, (unsigned)index, 0) : decline(c);
     }
     Type index = annotation(&inner, key, NULL);
+    /* Only a checked type-level key preserves an explicit any receiver. */
+    if (base == ANY && index != NEVER && (index == ANY || c->ir->strings[index] || property_keys(c->ir, index, 0)))
+      return base;
     if (index && c->key_template && key->kind == TEMPLATE && !more(key->next, NULL) &&
         is(key, c->key_template->text) && lookup(c, c->key_left->name, true) == c->key_left &&
         lookup(c, c->key_right->name, true) == c->key_right)
@@ -2716,15 +2748,17 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
       p = comma->next;
       continue;
     }
-    if (is(init, "=") && init == colon && !rest && !opt) {
+    Token *literal = is(init, "=") ? init->next : NULL;
+    bool asserted = !inner->project->lint && literal && literal->kind == NUMBER &&
+                    is(literal->next, "as") && literal->next->next->kind == WORD && literal->next->next->next == comma;
+    if (is(init, "=") && (init == colon || (defaults && type && asserted)) && !rest && !opt) {
       if (!inner->project->lint && !defaults && !is(signature_end(params->next, NULL), "{"))
         return false;
-      Token *literal = init->next;
-      if (!inner->project->lint && literal->kind == NUMBER && is(literal->next, "as") &&
-          literal->next->next->kind == WORD && literal->next->next->next == comma) {
+      if (asserted) {
         Binding *slot = lookup(inner, literal->next->next->text, true);
-        if (!slot || !slot->type_param || inner->ir->kinds[slot->type] != PULSEC_TK_TYPE_PARAM ||
-            inner->ir->b[slot->type] != NUMBER_TYPE || expression(inner, literal, literal->next) != NUMBER_TYPE)
+        if (!slot || !slot->type_param || (type && type != slot->type) ||
+            inner->ir->kinds[slot->type] != PULSEC_TK_TYPE_PARAM || inner->ir->b[slot->type] != NUMBER_TYPE ||
+            expression(inner, literal, literal->next) != NUMBER_TYPE)
           return false;
         type = slot->type;
         (*optional)++;
@@ -2742,9 +2776,10 @@ static bool read_parameters(Context *inner, Token *params, Type *args, unsigned 
           (value->kind != WORD && value->kind != STRING && value->kind != NUMBER))
         return false;
       Type initial = expression(inner, value, comma);
-      bool numeric_union = value->kind == NUMBER && inner->ir->kinds[type] == PULSEC_TK_UNION &&
-                           initial == NUMBER_TYPE && assignable(inner->ir, scalar_literal(inner, value), type);
-      if (!initial || (!numeric_union && initial != type && !(type >= BOOLEAN && type <= STR && assignable(inner->ir, initial, type))))
+      bool literal_union = inner->ir->kinds[type] == PULSEC_TK_UNION &&
+          ((value->kind == NUMBER && initial == NUMBER_TYPE && assignable(inner->ir, scalar_literal(inner, value), type)) ||
+           (value->kind == STRING && initial == STR && assignable(inner->ir, literal_type(inner, value, NULL), type)));
+      if (!initial || (!literal_union && initial != type && !(type >= BOOLEAN && type <= STR && assignable(inner->ir, initial, type))))
         return false;
       (*optional)++;
     } else if (!inner->project->lint && (!type || init != comma))
@@ -3391,6 +3426,9 @@ static Type module_signature(Context *c, Token *name) {
       }
       Token *start = decl->next->next->next, *stop = statement_end(decl, NULL);
       if (is(decl->next->next, "=")) {
+        if (start->next == stop && (start->kind == STRING || start->kind == NUMBER ||
+                                    is(start, "true") || is(start, "false")))
+          return start->kind == STRING ? literal_type(c, start, NULL) : scalar_literal(c, start);
         if (!is(start, "(") || !is(start->next, ":") || type_delimiter(start->next->next, stop, "=>") == stop)
           return decline(c);
         return exported(c, c->origin, decl->next, false);
@@ -3730,6 +3768,17 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return proxy_target(c, args, false);
     }
     Binding *ctor = lookup(c, name->text, false);
+    if (!c->project->lint && ctor && c->ir->constructor[ctor->type] && c->ir->constructor_signature[ctor->type]) {
+      Type signature = c->ir->constructor_signature[ctor->type];
+      Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
+      Token *call = close ? close->next : args;
+      if (ctor->type_only_value || (close && !is(close, ">")) || !is(call, "(") || !c->ir->slots[signature])
+        return decline(c);
+      if (c->usage)
+        ctor->read = true;
+      *rest = call->next;
+      return infer_slots(c, signature, call, c->ir->slots[signature], close ? args->next : NULL, close);
+    }
     if (!c->project->lint && ctor && ctor->type_name) {
       if (ctor->module && ctor->module->declaration)
         return decline(c);
@@ -4001,6 +4050,16 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
     if (is(t, "isNaN"))
       return assignable(c->ir, arg[0], NUMBER_TYPE) ? BOOLEAN : decline(c);
     return arg[0] == STR || arg[0] == NUMBER_TYPE || arg[0] == BIGINT || arg[0] == BOOLEAN ? BIGINT : decline(c);
+  }
+  if (!c->project->lint && is(t, "parseInt") && is(t->next, "(") &&
+      !lookup(c, t->text, false) && !lexical_declaration(c, t) && !type_owner(c->origin, t)) {
+    Type values[2];
+    unsigned count;
+    *rest = t->next->next;
+    if (!arguments(c, t->next, values, &count, 2) || !count || !assignable(c->ir, values[0], STR) ||
+        (count == 2 && !assignable(c->ir, values[1], NUMBER_TYPE)))
+      return decline(c);
+    return NUMBER_TYPE;
   }
   if (is(t, "Number") && is(t->next, "(")) {
     *rest = t->next->next;
@@ -5282,6 +5341,10 @@ static Type expr(Context *c, Token *t, Token *end) {
       (is(t->next, "File") || is(t->next, "Blob") || is(t->next, "performance")) && !more(t->next->next, end) &&
       !lookup(c, t->next->text, false) && !lexical_declaration(c, t->next) && !type_owner(c->origin, t->next))
     return STR;
+  if (!c->project->lint && is(t, "~")) {
+    Type operand = expression(c, t->next, end);
+    return operand == NUMBER_TYPE || operand == BIGINT ? operand : decline(c);
+  }
   if (is(t, "await") || is(t, "void") || is(t, "typeof") || is(t, "!")) {
     Type v = expression(c, t->next, end);
     if (is(t, "await")) {
@@ -5487,6 +5550,11 @@ static Type expr(Context *c, Token *t, Token *end) {
         }
       }
     }
+    if (!c->project->lint && is(at, "!") && !more(at->next, end) && ir->kinds[v] == PULSEC_TK_UNION) {
+      Type plain = without_undefined(ir, v);
+      if (plain == NUMBER_TYPE || plain == STR || plain == BOOLEAN || plain == BIGINT)
+        return plain;
+    }
     if (c->project->lint && is(at, "!")) {
       v = without_undefined(ir, v);
       at = at->next;
@@ -5596,6 +5664,12 @@ static Type expr(Context *c, Token *t, Token *end) {
         element = element ? pair(c, element, ir->a[item], false) : ir->a[item];
       }
       v = container(c, 0, element);
+      at = at->next;
+      continue;
+    }
+    if (!c->project->lint && is(at, "[") && c->project->async_iteration &&
+        ir->kinds[v] == PULSEC_TK_RECORD && well_known_key(c, at->child, "asyncIterator")) {
+      v = property_type(c, v, "\xff" "asyncIterator", false);
       at = at->next;
       continue;
     }
@@ -8526,7 +8600,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
                                              rhs->text, c->ir->names[field]));
       } else
         check(c, t, value, target);
-    } else if (is(name, "+=") || is(name, "-=") || is(name, "*=") || is(name, "/=") || is(name, "%=")) {
+    } else if (is(name, "+=") || is(name, "-=") || is(name, "*=") || is(name, "/=") || is(name, "%=") ||
+               (!c->project->lint && is(name, "^="))) {
       Binding *b = lookup(c, t->text, false);
       Type rhs = expression(c, name->next, stop);
       bool string_add = b && b->type == STR && is(name, "+=") && rhs >= BOOLEAN && rhs <= STR;

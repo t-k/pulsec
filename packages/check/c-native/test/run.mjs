@@ -6138,3 +6138,149 @@ test('optional Error options require a common property on nonempty variables', t
   project(t, src.replace('cause:1',''))('check', 0)
   project(t, src.replace('Failure(o);','Failure(1);'))('check', 2)
 })
+test('numeric intersection detects explicit any and defers open inputs', t => {
+  const src = 'type Check<T> =0 extends T & 1 ? true : false; const a:Check<any> =true; const b:Check<number> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('Check<any>', 'Check<string>'))('check', 2)
+  project(t, src.replace('T & 1','Missing & 1'))('check', 2)
+})
+test('explicit any indexed types still require a valid key', t => {
+  project(t, 'type Read<T> =T["id"];')('check', 2)
+  project(t, 'type Read=any["id"]; type Path=any[`key-${string}`];')('check', 0)
+  project(t, 'type Read=any[boolean];')('check', 2)
+  project(t, 'type Read=any[Missing];')('check', 2)
+})
+test('explicit any distributes over both outcomes of a primitive guard', t => {
+  const src = 'type PickArm<T> =T extends string ? number : string; const a:PickArm<any> =1; const b:PickArm<any> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '=true;'))('check', 2)
+  project(t, src.replace(': string;', ': Missing;'))('check', 2)
+})
+test('tuple constraints validate each element against the rest slot', t => {
+  const src = 'type Head<T extends readonly [string,...number[]]> =T[0]; const a:Head<readonly [string,number,number]> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('number,number', 'number,string'))('check', 2)
+  project(t, src.replace('readonly [string,number,number]', '[]'))('check', 2)
+  project(t, src.replace('extends readonly', 'extends'))('check', 2)
+})
+test('global parseInt checks radix, operands and lexical shadowing', t => {
+  const src = 'const n:number=parseInt("ff",16);'
+  project(t, src)('check', 0)
+  for (const args of ['1', '"s","x"', '"s",missing', '"s",2,3'])
+    project(t, src.replace('"ff",16', args))('check', 2)
+  project(t, 'function f(parseInt:(x:string)=>string):number{return parseInt("1");}')('check', 1)
+})
+test('string union defaults must be members of the declared domain', t => {
+  const src = 'function f(v:"a"|"b"="a"):string{return v;} f();'
+  project(t, src)('check', 0)
+  project(t, src.replace('="a"', '="c"'))('check', 2)
+})
+test('non-null optional numeric arguments retain their type', t => {
+  const src = 'function f(n?:number):number{return Math.floor(n!);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('?:number','?:string'))('check', 2)
+  project(t, src.replace('n!', 'missing!'))('check', 2)
+})
+test('numeric complement validates its complete operand', t => {
+  const src = 'function f(n:number):number{return ~~(n * 2);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('n * 2','missing'))('check', 2)
+  project(t, src.replace('n * 2','"x"'))('check', 2)
+})
+test('numeric XOR assignment checks mutability and the right operand', t => {
+  const src = 'let n=1; n ^= 2;'
+  project(t, src)('check', 0)
+  for (const bad of ['"x"', 'missing', '2n'])
+    project(t, src.replace('2',bad))('check', 2)
+  project(t, src.replace('let','const'))('check', 2)
+})
+test('forward reads of module constants preserve scalar literals', t => {
+  const src = 'function f():number{return limit;} const limit=42;'
+  project(t, src)('check', 0)
+  project(t, src.replace('42','missing'))('check', 2)
+  project(t, src.replace('return limit;', 'return limit; const limit="s";'))('check', 2)
+  project(t, src.replace('42','"x"'))('check', 2)
+})
+test('conditional guards with explicit any validate named primitive unions', t => {
+  const src = 'type U=number|string; type A<T> = T extends U ? string : boolean; const a:A<any> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=false;', '=1;'))('check', 2)
+  project(t, src.replace('extends U','extends Missing'))('check', 2)
+})
+test('explicit any projections accept constrained keys only', t => {
+  const src = 'type Read<K extends string> = any[K];'
+  project(t, src)('check', 0)
+  project(t, src.replace('string','unknown'))('check', 2)
+  project(t, src.replace('any','unknown'))('check', 2)
+})
+test('explicit any tests against structural unions and key domains keep both arms', t => {
+  const src = 'type U={x:string}|number[]|string; type A<T> = T extends U ? number : string; const a:A<any> =1; const b:A<any> ="s";'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '=true;'))('check', 2)
+  project(t, src.replace('number[]', 'Missing[]'))('check', 2)
+  const keys = 'type A<D,T> = T extends keyof D ? number : string; const x:A<any,any> ="s";'
+  project(t, keys)('check', 0)
+  project(t, keys.replace('="s"', '=true'))('check', 2)
+})
+test('typed numeric default assertions must reference the declared slot', t => {
+  const src = 'function depth<D extends number = 1>(d:D = 1 as D):D{return d;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('1 as D', '"bad" as D'))('check', 2)
+  project(t, src.replace('as D', 'as Missing'))('check', 2)
+  project(t, src.replace('d:D', 'd:string'))('check', 2)
+})
+test('dynamic type keys require an explicit dynamic receiver', t => {
+  project(t, 'type Read=any[any];')('check', 0)
+  project(t, 'type Read=unknown[any];')('check', 2)
+  project(t, 'type Read=any[unknown];')('check', 2)
+})
+test('dictionary projections validate string and numeric key constraints', t => {
+  const src = 'type Value<K extends string> = Record<string,number>[K]; const a:Value<"x"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends string','extends number').replace('"x"','1'))('check', 0)
+  project(t, src.replace('extends string','extends symbol'))('check', 2)
+  project(t, src.replace('=1;', '="s";'))('check', 1)
+})
+test('numeric literal string indices select string characters', t => {
+  const src = 'type Char=string[0]; const c:Char="x";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"x"', '42'))('check', 1)
+  project(t, src.replace('[0]', '[false]'))('check', 2)
+})
+test('map callbacks receive the numeric index with the element type', t => {
+  const src = 'function f(xs:readonly string[]):number[]{return xs.map((x,i)=>x.length+i);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x.length+i', 'i.length'))('check', 2)
+  project(t, src.replace('x.length+i', 'missing(i)'))('check', 2)
+  project(t, src.replace('(x,i)', '(x,x)'))('check', 2)
+})
+test('generic construct signatures check explicit and inferred type arguments', t => {
+  const decl = 'type Factory=new <T extends number>(n:T)=>{value:T}; declare const C:Factory; '
+  project(t, decl+'const n:number=new C<number>(1).value;')('check', 0)
+  project(t, decl+'const n:number=new C(1).value;')('check', 0)
+  project(t, decl+'const n:string=new C(1).value;')('check', 1)
+  for (const expr of ['C(1)', 'new C<string>("bad")', 'new C<number>("bad")', 'new C(missing)', 'new C()', 'new C(1,2)'])
+    project(t, decl+expr+';')('check', 2)
+  project(t, decl.replace('value:T','value:Missing'))('check', 2)
+})
+test('generic constructors cannot be substituted by ordinary call signatures', t => {
+  const src = 'type Factory=new <T>(v:T)=>{v:T}; declare const C:Factory; const copy:Factory=C;'
+  project(t, src)('check', 0)
+  project(t, src.replace('C:Factory', 'C:<T>(v:T)=>{v:T}'))('check', 2)
+})
+test('async iterator signatures require the library and a unique symbol key', t => {
+  const src = 'interface Stream<T>{[Symbol.asyncIterator]():AsyncIterableIterator<T>} declare const s:Stream<string>; const i:AsyncIterableIterator<string> =s[Symbol.asyncIterator]();'
+  project(t, src)('check', 0)
+  project(t, src.replace('Iterator<string>', 'Iterator<number>'))('check', 2)
+  project(t, src.replace('Iterator<T>', 'Iterator<Missing>'))('check', 2)
+  project(t, src.replace('s[Symbol.asyncIterator]', 's[Symbol.iterator]'))('check', 2)
+  project(t, 'const Symbol={asyncIterator:"fake"};'+src)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2022',lib:['ES2017'],types:[]}})('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,target:'ES2017',lib:['ES2023'],types:[]}})('check', 0)
+})
+test('open FlatArray projections retain both slot identities', t => {
+  const src = 'function f<T,U,D extends number,E extends number>(x:FlatArray<T[],D>):FlatArray<T[],D>{return x;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<U[],D>'))('check', 2)
+  project(t, src.replace('x:FlatArray<T[],D>', 'x:FlatArray<T[],E>'))('check', 2)
+})
