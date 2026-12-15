@@ -38,7 +38,7 @@ enum {
 enum { LIMIT = 32768, PROMISE = 100, MAP, SET, CLASS_UNION, MATCH, CAPTURES, PROJECTION, OBJECT_CTOR, FUNCTION_VALUE, DESCRIPTOR, ACCESSOR, OPAQUE, OPEN_OBJECT, ITERATOR, KEY_TYPE, ASYNC_ITERABLE, ASYNC_ITERATOR, WEB_URL, SEARCH_PARAMS, FORM_DATA, DISPOSABLE, ASYNC_DISPOSABLE, PROMISE_LIKE, LOCAL_STORAGE_CTOR, LOCAL_STORAGE, CALLBACK_RESULT, RESOURCE_FACTORY, FUNCTION_CTOR, PROMISE_RESULT,
        INDEX_CALLBACK, OPEN_METHOD, OPEN_REST, DECL_ONLY, ROW_PARAM, FIELD_PARAM, REST_PARAM, GUARDED_CALL, ARRAY_LIKE, ITERABLE, ERROR_INSTANCE,
        ITERATOR_TYPE, ASYNC_ITERATOR_TYPE, ITERABLE_ITERATOR_TYPE, ASYNC_ITERABLE_ITERATOR_TYPE,
-       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, GLOBAL_OBJECT, INTL_LOCALE, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
+       GENERATOR_TYPE, ASYNC_GENERATOR_TYPE, ASYNC_ITERABLE_TYPE, ITERATOR_OBJECT, DOM_PARSER, BUFFER_BYTES, DOM_FILE, BLOB, WEAK_MAP, WEAK_SET, WEAK_MAP_ANY, WEAK_SET_ANY, WEAK_KEY, GLOBAL_OBJECT, DOM_EXCEPTION_CTOR, ERROR_CTOR, INTL_LOCALE, OBJECT_PROTOTYPE, READONLY_MAP, READONLY_SET, CSS_STYLE, DOM_SVG, DOM_INPUT, DOM_DIV, DOM_HTML, DOM_BASE_ELEMENT, DOM_TARGET,
        DOM_EVENT_TYPE, DOM_EVENT_REST = DOM_EVENT_TYPE + 32, TYPED_ARRAY_BASE = DOM_EVENT_REST + 32 };
 typedef struct {
   uint8_t kinds[LIMIT], flags[LIMIT], prop_flags[LIMIT];
@@ -723,11 +723,52 @@ static Type call_members(Context *c, Token *params) {
   return group;
 }
 
+static Type module_signature(Context *, Token *);
+
+/* Invalid UTF-8 separates symbol identities from every source string. */
+static const char *symbol_field(Context *c, Type id) {
+  IR *ir = c->ir;
+  if (ir->kinds[id] != PULSEC_TK_NOMINAL || ir->a[id] < LIMIT || !ir->receiver_target[id] ||
+      !eq(ir->names[id], "unique symbol"))
+    return NULL;
+  return format(c->scratch, "\xffsymbol%u", id);
+}
+
+static bool iterator_key(Context *c, Token *key) {
+  return is(key, "Symbol") && is(key->next, ".") && is(key->next->next, "iterator") &&
+         !more(key->next->next->next, NULL) && !lookup(c, "Symbol", false) &&
+         !lexical_declaration(c, key) && !type_owner(c->origin, key);
+}
+
 static Type record(Context *c, Token *token, bool literal) {
   if (!literal && !c->project->lint) {
     Token *first = token->child;
     Token *prefix = is(first, "+") || is(first, "-") ? first->next : first;
     Token *index = is(prefix, "readonly") ? prefix->next : prefix;
+    if (is(index, "[") && index->child->kind == WORD &&
+        (!more(index->child->next, NULL) || iterator_key(c, index->child)) && !is(first, "+") && !is(first, "-")) {
+      Token *key = index->child, *colon = index->next;
+      unsigned flags = is(prefix, "readonly") ? PULSEC_FLAG_READONLY : 0;
+      if (is(colon, "?")) {
+        flags |= PULSEC_FLAG_OPTIONAL;
+        colon = colon->next;
+      }
+      Token *end = type_delimiter(colon->next, NULL, ";");
+      if (!is(colon, ":") || more(end->next, NULL))
+        return decline(c);
+      Binding *binding = lookup(c, key->text, false);
+      if (binding && (binding->mutable || binding->type_only_value))
+        return decline(c);
+      const char *field = more(key->next, NULL) ? "\xff" "iterator" :
+                          symbol_field(c, binding ? binding->type : module_signature(c, key));
+      if (!field)
+        return decline(c);
+      if (binding)
+        binding->read = true;
+      Type item = annotation(c, colon->next, end);
+      Field member = {field, item, flags, NULL};
+      return item ? fields_record(c, &member, "symbol property") : decline(c);
+    }
     if (is(index, "[") && is(index->child->next, "in") && is(index->child->next->next, "keyof") &&
         (is(first, "+") || is(first, "readonly") || is(index->next, "+") ||
          is(index->child->next->next->next->next, "as") ||
@@ -772,7 +813,7 @@ static Type record(Context *c, Token *token, bool literal) {
         local_parameter(c, key) && !mentions(value, end, key) && more(find(key->next->next, NULL, "|"), NULL)) {
       Type domain = annotation(c, key->next->next, NULL);
       if (domain != STR)
-        return decline(c);
+        return member_mapping(c, token->child);
       Type item = annotation(c, value, end);
       return string_dictionary(c, pair(c, item, UNDEFINED, false));
     }
@@ -786,8 +827,11 @@ static Type record(Context *c, Token *token, bool literal) {
       return keys && item ? selected_record(c, &operation, BAD, keys, item) : decline(c);
     }
     if (colon == index->next && is(key->next, "in") && !more(key->next->next->next, NULL) &&
-        value->next == end)
-      return uniform_mapping(c, key, key->next->next, value);
+        value->next == end && !is(value, key->text)) {
+      Binding *domain = lookup(c, key->next->next->text, true), *item = lookup(c, value->text, true);
+      if (domain && domain->type_param && item && item->type_param)
+        return uniform_mapping(c, key, key->next->next, value);
+    }
     /* Reuse the utility mapper to retain flags not explicitly changed. */
     Token *base = key->next->next->next, *slot = value->next;
     if (is(key->next, "in") && is(key->next->next, "keyof") && base->kind == WORD &&
@@ -1313,8 +1357,6 @@ static Type payload_instance(Context *c, Binding *cls, Token *start, Token *end,
   return id;
 }
 
-static Type module_signature(Context *, Token *);
-
 static Type iterator_result(Context *c, Type item, Type completion) {
   if (!item || !completion)
     return decline(c);
@@ -1354,6 +1396,24 @@ static bool promise_like_payload(IR *ir, Type id, unsigned depth) {
 
 static Type property_type(Context *, Type, const char *, bool);
 
+static bool global_object_name(Context *c, Token *name) {
+  if (!is(name, "globalThis") || type_owner(c->origin, name))
+    return false;
+  Context scope = *c;
+  if (c->origin != c->m) {
+    scope.block = c->origin->tokens;
+    scope.parent = NULL;
+  }
+  return !lexical_declaration(&scope, name);
+}
+
+static Type builtin_constructor(Context *c, const char *name, unsigned tag) {
+  Type id = make(c, PULSEC_TK_NOMINAL, name, tag, PULSEC_INVALID_ID, 0);
+  if (id)
+    c->ir->deferred[id] = true;
+  return id;
+}
+
 static Type read_type(Context *c, Token *t, Token *end) {
   if (!more(t, end))
     return unmodeled(c);
@@ -1370,7 +1430,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
   }
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && !more(t->next->next, end)) {
     Binding *value = lookup(c, t->next->text, false);
-    if (!value && is(t->next, "globalThis") && !lexical_declaration(c, t->next) && !type_owner(c->origin, t->next))
+    if (!value && global_object_name(c, t->next))
       return make(c, PULSEC_TK_NOMINAL, "globalThis", GLOBAL_OBJECT, PULSEC_INVALID_ID, 0);
     if (!value || (!c->in_function && !value->mutable && !value->declared && c->ir->kinds[value->type] == PULSEC_TK_ARRAY)) {
       Token *decl = unique_declaration(c->origin->tokens, "const", t->next, false);
@@ -1441,6 +1501,30 @@ static Type read_type(Context *c, Token *t, Token *end) {
       if (owner && (more(args, end) || !is(type_declaration(owner, key), "class")))
         return named_type(c, owner, key, more(args, end) ? args->next : NULL, more(args, end) ? last(args, end) : NULL);
       return exported(c, owner, key, true);
+    }
+    if (!ns && !c->origin->declaration && !type_owner(c->origin, t) && !lookup(c, t->text, false)) {
+      /* Only follow a directly imported UMD declaration. A namespace
+         advertised by multiple modules needs a merged export table. */
+      Module *owner = NULL;
+      for (Edge *edge = c->origin->edges; edge; edge = edge->next) {
+        Module *target = edge->target;
+        if (!target || !target->declaration || !target->tokens || edge->reexport)
+          continue;
+        Token *head = target->tokens;
+        if (is(head, "export") && is(head->next, "as") && is(head->next->next, "namespace") &&
+            is(head->next->next->next, t->text) && is(head->next->next->next->next, ";")) {
+          if (owner && owner != target)
+            return decline(c);
+          owner = target;
+        }
+      }
+      if (owner) {
+        Token *key = t->next->next, *args = key->next;
+        Token *decl = type_declaration(owner, key);
+        if (!decl || !public_declaration(owner, decl) || module_symbol(owner, key).conflict)
+          return decline(c);
+        return named_type(c, owner, key, more(args, end) ? args->next : NULL, more(args, end) ? last(args, end) : NULL);
+      }
     }
     if (!ns && c->origin->declaration) {
       Token *head = c->origin->tokens, *key = t->next->next;
@@ -1741,6 +1825,22 @@ static Type read_type(Context *c, Token *t, Token *end) {
   if (!c->project->lint && is(t, "typeof") && t->next->kind == WORD && is(t->next->next, ".") &&
       t->next->next->next->kind == WORD && !more(t->next->next->next->next, end)) {
     Binding *base = lookup(c, t->next->text, false);
+    if (!c->project->no_dom && is(t->next->next->next, "DOMException")) {
+      Type object = base && !base->mutable && !base->refinement && !base->type_only_value ? base->type : BAD;
+      if (!base && c->origin != c->m) {
+        Token *source = t->next;
+        Module *module = value_import(c->origin, &source);
+        if (module) {
+          Module *owner = check_source(c, module, &source, false);
+          object = exported(c, owner, source, false);
+        }
+      }
+      if (tagged(c->ir, object, GLOBAL_OBJECT) || (!base && global_object_name(c, t->next))) {
+        if (base)
+          base->read = true;
+        return builtin_constructor(c, "typeof DOMException", DOM_EXCEPTION_CTOR);
+      }
+    }
     if (!base && !c->usage && !c->in_function && c->block == c->origin->tokens) {
       Token *decl = unique_declaration(c->origin->tokens, "const", t->next, false);
       if (decl && is(decl->next->next, "=")) {
@@ -1966,7 +2066,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
     if (c->project->lint && !c->project->no_dom && !shadow &&
         (is(t, "URL") || is(t, "URLSearchParams") || is(t, "FormData")) && !type_owner(c->origin, t))
       return web_object(c, t);
-    if (c->project->lint && c->project->disposable && !shadow &&
+    if (c->project->disposable && !shadow &&
         (is(t, "Disposable") || is(t, "AsyncDisposable")) && !type_owner(c->origin, t))
       return make(c, PULSEC_TK_NOMINAL, t->text, is(t, "Disposable") ? DISPOSABLE : ASYNC_DISPOSABLE, PULSEC_INVALID_ID, 0);
     if (c->project->lint && !shadow && is(t, "PropertyDescriptor"))
@@ -1981,6 +2081,14 @@ static Type read_type(Context *c, Token *t, Token *end) {
         return i;
       }
     if (!c->project->lint) {
+      if (builtin_name(c, t, "WeakKey")) {
+        /* Its full domain depends on the library version. Preserve the
+           constraint without deciding membership of arbitrary symbols. */
+        Type id = make(c, PULSEC_TK_NOMINAL, "WeakKey", WEAK_KEY, PULSEC_INVALID_ID, 0);
+        if (id)
+          c->ir->deferred[id] = true;
+        return id;
+      }
       if (builtin_name(c, t, "Generator"))
         return make(c, PULSEC_TK_NOMINAL, "Generator", GENERATOR_TYPE, PULSEC_INVALID_ID, UNKNOWN);
       if (builtin_name(c, t, "Function"))
@@ -2007,6 +2115,8 @@ static Type read_type(Context *c, Token *t, Token *end) {
             c->ir->deferred[id] = true;
           return id;
         }
+        if (builtin_name(c, t, "ReadableStream") || builtin_name(c, t, "WritableStream"))
+          return platform_type(t);
         if (builtin_name(c, t, "KeyUsage")) {
           static const char *const usages[] = {
             "decrypt", "deriveBits", "deriveKey", "encrypt", "sign", "unwrapKey", "verify", "wrapKey"
@@ -2147,7 +2257,7 @@ static Type read_type(Context *c, Token *t, Token *end) {
         IR *ir = c->ir;
         Type key = annotation(c, arg, comma), item = map ? annotation(c, comma->next, tail) : BAD;
         Type bound = ir->kinds[key] == PULSEC_TK_TYPE_PARAM ? ir->b[key] : key;
-        if (!key || (map && !item) || bound >= ir->count || (bound != OBJECT && !array_type(ir, bound) &&
+        if (!key || (map && !item) || bound >= ir->count || (bound != OBJECT && !tagged(ir, bound, WEAK_KEY) && !array_type(ir, bound) &&
             !(ir->kinds[bound] == PULSEC_TK_RECORD && ir->b[bound] && assignable(ir, bound, OBJECT))))
           return decline(c);
         /* Only maps have a payload. Neither weak collection is iterable. */
@@ -2684,9 +2794,18 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
     ret = VOID;
   } else if (!c->project->lint && c->method_self && is(result, "this") && result->next == end && !async) {
     /* Only the actual receiver proves a polymorphic return in a body. */
-    if (!signature && (!is(end, "{") || !is(end->child, "return") || !is(end->child->next, "this") ||
-        more(after(end->child->next->next), NULL)))
-      return decline(c);
+    if (!signature) {
+      if (!is(end, "{"))
+        return decline(c);
+      Token *stmt = end->child;
+      /* A direct callback statement cannot return from this method.
+         The normal statement pass below checks its callee and arguments. */
+      if (stmt->kind == WORD && !is(stmt, "return") && is(stmt->next, "(") && is(stmt->next->next, ";") &&
+          is(stmt, params->child->text) && count == 1 && returns(c->ir, args[0]) == VOID)
+        stmt = stmt->next->next->next;
+      if (!is(stmt, "return") || !is(stmt->next, "this") || more(after(stmt->next->next), NULL))
+        return decline(c);
+    }
     ret = c->method_self;
     c->ir->polymorphic[ret] = true;
   } else if (!c->project->lint && more(result, end) && is(result->next, "is")) {
@@ -3378,6 +3497,24 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   if (!c->project->lint && is(t, "{") && is(t->child, "...") && t->child->next->kind == WORD &&
       !more(t->child->next->next, NULL) && expression(c, t->child->next, NULL) == ANY)
     return ANY;
+  if (!c->project->lint && c->project->disposable && is(t, "{") && is(t->child, "[") &&
+      is(t->child->child, "Symbol") && is(t->child->child->next, ".")) {
+    Token *key = t->child->child->next->next, *params = t->child->next->next;
+    bool async = is(params, "async");
+    if (async)
+      params = params->next;
+    Token *body = params->next->next;
+    if (!is(key, async ? "asyncDispose" : "dispose") || more(key->next, NULL) ||
+        !is(t->child->next, ":") || !is(params, "(") || more(params->child, NULL) ||
+        !is(params->next, "=>") || !is(body, "{") || more(is(body->next, ",") ? body->next->next : body->next, NULL) ||
+        lookup(c, "Symbol", false) || lexical_declaration(c, t->child->child) || type_owner(c->origin, t->child->child))
+      return decline(c);
+    Type ret = returns(c->ir, function(c, params, NULL, body, async, false));
+    if (async ? !tagged(c->ir, ret, PROMISE) || c->ir->masks[ret] != VOID : ret != VOID)
+      return decline(c);
+    return make(c, PULSEC_TK_NOMINAL, async ? "AsyncDisposable" : "Disposable",
+                async ? ASYNC_DISPOSABLE : DISPOSABLE, PULSEC_INVALID_ID, 0);
+  }
   if (is(t, "{"))
     return record(c, t, true);
   if (is(t, "[")) {
@@ -3429,6 +3566,9 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       return b->bound;
     return b->type;
   }
+  if (!c->project->lint && is(t, "Error") && !more(t->next, end) &&
+      !lexical_declaration(c, t) && !type_owner(c->origin, t))
+    return builtin_constructor(c, "typeof Error", ERROR_CTOR);
   if (c->project->lint && is(t->next, ".") && more(t->next, end)) {
     Module *module = namespace_module(c->origin, t, false);
     if (module) {
@@ -4069,9 +4209,27 @@ static bool member_owner(IR *ir, Type id, const char *key, Type *owner, unsigned
   return true;
 }
 
+static bool readonly_event_field(IR *ir, Type id, const char *key) {
+  if (ir->kinds[id] != PULSEC_TK_INTERSECTION || eq(key, "currentTarget"))
+    return false;
+  Type left = ir->elements[ir->a[id]], right = ir->elements[ir->a[id] + 1];
+  if (!event_remainder(ir, left) || ir->kinds[right] != PULSEC_TK_RECORD || property(ir, right, key))
+    return false;
+  Type fields = ir->event_fields[left];
+  if (ir->kinds[fields] == PULSEC_TK_RECORD)
+    for (unsigned i = ir->a[fields]; i < ir->a[fields] + ir->b[fields]; i++)
+      if (eq(ir->key_names[i], key))
+        return (ir->prop_flags[i] & PULSEC_FLAG_READONLY) != 0;
+  return false;
+}
+
 static Type property_type(Context *c, Type record_id, const char *key, bool write) {
   IR *ir = c->ir;
   if (!c->project->lint && !write) {
+    if (tagged(ir, record_id, GLOBAL_OBJECT) && eq(key, "DOMException") && !c->project->no_dom)
+      return builtin_constructor(c, "typeof DOMException", DOM_EXCEPTION_CTOR);
+    if (eq(key, "length") && (returns(ir, record_id) || tagged(ir, record_id, FUNCTION_VALUE)))
+      return NUMBER_TYPE;
     if (callable_record(ir, record_id))
       record_id = ir->elements[ir->a[record_id] + 1];
     if (ir->kinds[record_id] == PULSEC_TK_INTERSECTION) {
@@ -4794,7 +4952,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         is(assertion->next->next, "as")) {
       Type source = expression(c, t, assertion);
       Type to = annotation(c, assertion->next->next->next, end);
-      if (c->project->lint || (source && ir->constructor[to]))
+      if (c->project->lint || (source && ir->constructor[to]) ||
+          (tagged(ir, source, ERROR_CTOR) && tagged(ir, to, DOM_EXCEPTION_CTOR)))
         return to;
       return unmodeled(c);
     }
@@ -4802,6 +4961,16 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (c->project->lint)
       return target;
     Type source = expression(c, t, assertion);
+    /* A direct record assertion may narrow an existing payload. Prove
+       the reverse assignment before exposing the refined record. */
+    if (t->kind == WORD && t->next == assertion && ir->kinds[source] == PULSEC_TK_RECORD &&
+        ir->kinds[target] == PULSEC_TK_RECORD && !ir->incomplete[source] && !ir->incomplete[target] &&
+        ir->b[source] && ir->b[source] == ir->b[target] && known_fields(ir, target, source) &&
+        assignable(ir, target, source))
+      return target;
+    if (source == UNKNOWN && ir->kinds[target] == PULSEC_TK_RECORD && ir->b[target] == 1 &&
+        eq(ir->key_names[ir->a[target]], "\xff" "iterator") && ir->props[ir->a[target]] == UNKNOWN)
+      return target;
     if (target && ir->indexed_fields[source] && dictionary_item(ir, source) == UNKNOWN &&
         indexed_refinement(c, ir->indexed_fields[source], target, 0))
       return target;
@@ -5007,8 +5176,8 @@ static Type expr(Context *c, Token *t, Token *end) {
         return awaited(c, ir->promise_contract[v], 0);
       if (!c->project->lint && ir->kinds[v] == PULSEC_TK_UNION && thenable(ir, v, 0)) {
         Type a = ir->elements[ir->a[v]], b = ir->elements[ir->a[v] + 1];
-        if ((tagged(ir, a, PROMISE) && primitive_set(ir, b, 0)) ||
-            (tagged(ir, b, PROMISE) && primitive_set(ir, a, 0)))
+        if (((tagged(ir, a, PROMISE) || tagged(ir, a, PROMISE_LIKE)) && (b == VOID || primitive_set(ir, b, 0))) ||
+            ((tagged(ir, b, PROMISE) || tagged(ir, b, PROMISE_LIKE)) && (a == VOID || primitive_set(ir, a, 0))))
           return awaited(c, v, 0);
       }
       if (c->project->lint || (ir->kinds[v] == PULSEC_TK_NOMINAL &&
@@ -5315,6 +5484,12 @@ static Type expr(Context *c, Token *t, Token *end) {
       at = at->next;
       continue;
     }
+    if (!c->project->lint && is(at, "[") && ir->kinds[v] == PULSEC_TK_RECORD &&
+        ir->b[v] == 1 && iterator_key(c, at->child) && eq(ir->key_names[ir->a[v]], "\xff" "iterator")) {
+      v = property_type(c, v, "\xff" "iterator", false);
+      at = at->next;
+      continue;
+    }
     if (!c->project->lint && is(at, "[") && at->child->kind == STRING && !more(at->child->next, NULL) &&
         ir->kinds[v] == PULSEC_TK_RECORD && ir->b[v] && ir->keys[ir->a[v]] != PULSEC_KEY_INDEX_STRING) {
       Type key = literal_type(c, at->child, NULL);
@@ -5328,7 +5503,7 @@ static Type expr(Context *c, Token *t, Token *end) {
         ir->keys[ir->a[v]] != PULSEC_KEY_INDEX_STRING && !ir->open_records[v] &&
         at->child->kind == WORD && !more(at->child->next, NULL)) {
       Type key = expression(c, at->child, NULL);
-      if (!ir->literals[key] || !ir->strings[key])
+      if ((!ir->literals[key] || !ir->strings[key]) && !symbol_field(c, key))
         return decline(c);
       v = indexed_value(c, v, key, 0);
       at = at->next;
@@ -5516,6 +5691,13 @@ static Type expr(Context *c, Token *t, Token *end) {
         v = STR;
         at = at->next;
         continue;
+      }
+      if (!c->project->lint && is(key, "map") && ir->kinds[v] == PULSEC_TK_UNION) {
+        Type a = ir->elements[ir->a[v]], b = ir->elements[ir->a[v] + 1];
+        /* Both signatures have the same element. Use the readonly
+           receiver whenever either alternative forbids mutation. */
+        if (ir->kinds[a] == PULSEC_TK_ARRAY && ir->kinds[b] == PULSEC_TK_ARRAY && ir->a[a] == ir->a[b])
+          v = ir->flags[a] & PULSEC_FLAG_READONLY ? a : b;
       }
       if (c->project->lint && is(key, "map") && ir->kinds[v] == PULSEC_TK_UNION) {
         Type a = ir->elements[ir->a[v]], b = ir->elements[ir->a[v] + 1];
@@ -6095,6 +6277,9 @@ static Type lower_export(Context *c, Module *m, Token *name, bool alias) {
     }
     if (!alias && (is(n, "const") || (c->project->lint && is(n, "let")))) {
       Token *end = statement_end(tail, NULL), *init = find(tail, end, "=");
+      if (!c->project->lint && (m->declaration || is(t->next, "declare")) && init == end &&
+          is(tail, ":") && is(tail->next, "unique") && is(tail->next->next, "symbol") && tail->next->next->next == end)
+        return registry_symbol_type(c, n->next);
       if (!c->project->lint && is(init, "=") && (tail == init ||
           (is(tail, ":") && is(tail->next, "unique") && is(tail->next->next, "symbol") && tail->next->next->next == init)) &&
           registry_symbol(&sub, init->next, end))
@@ -6381,7 +6566,13 @@ static void imports(Context *c, Token *keyword, Token *end) {
         bool binary = !type && is(decl, "type") && is(params, "<") && a->kind == WORD &&
                       is(a->next, ",") && b->kind == WORD && is(b->next, ">") &&
                       is(b->next->next, "=") && !is(a, b->text);
-        bool generic_class = is(decl, "class") && is(params, "<") && !source_module->declaration;
+        /* A merged class has one constructor declaration and additional
+           instance members. Resolve both through the same type arguments.
+           Ambient constructors still cannot be invoked through this path. */
+        Symbol symbol = module_symbol(source_module, n);
+        bool generic_class = is(decl, "class") && is(params, "<") &&
+                             (!source_module->declaration || (merged_record(symbol) && !symbol.conflict &&
+                              !symbol.space && !symbol.function && public_declaration(source_module, decl)));
         if (binary || generic_class || (type && is(decl, "interface") && is(params, "<"))) {
           /* The owner checks the body. Record the signature for use in
              open aliases without claiming a concrete instance type. */
@@ -7121,7 +7312,8 @@ static bool registry_symbol(Context *c, Token *ctor, Token *stop) {
   if (!is(ctor->next, ".") || !is(ctor->next->next, "for"))
     return false;
   Token *args = ctor->next->next->next;
-  return is(args, "(") && args->next == stop && args->child->kind == STRING && !more(args->child->next, NULL);
+  return is(args, "(") && args->next == stop && args->child->kind == STRING &&
+         (!more(args->child->next, NULL) || (is(args->child->next, ",") && !more(args->child->next->next, NULL)));
 }
 
 static void bind_tuple(Context *c, Token *name, Type tuple, Token *source, Token *stop) {
@@ -7332,6 +7524,15 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     if (p->lint && is(t, "namespace") && is(name->next, "{")) {
       statements(c, name->next->child, NULL);
       t = name->next->next;
+      continue;
+    }
+    if (!p->lint && !ambient && is(t, "class") && is(name->next, "extends") &&
+        name->next->next->kind == WORD && is(name->next->next->next, "{") &&
+        dom_error_constructor(c, name)) {
+      /* Constructor use and instance queries require a full DOM surface. */
+      bind(c, name, BAD, true, false);
+      bind(c, name, BAD, false, false);
+      t = name->next->next->next->next;
       continue;
     }
     if (!p->lint && !ambient && is(t, "class") && is(name->next, "extends") &&
@@ -8128,6 +8329,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       Binding *base = lookup(c, t->text, false);
       Token *op = is(name, ".") ? name->next->next : name->next;
       Type target = BAD;
+      bool readonly_event = false;
       if (base && c->usage)
         base->read = true;
       if (base && is(name, ".")) {
@@ -8135,7 +8337,12 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           decline(c);
         if (c->ir->prototype[base->type] && is(name->next, "prototype"))
           target = ANY;
-        else
+        else if (readonly_event_field(c->ir, base->type, name->next->text)) {
+          readonly_event = true;
+          target = property_type(c, base->type, name->next->text, false);
+          diagnostic(c, name->next, 2540, NULL, format(&c->m->arena,
+                     "Cannot assign to '%s' because it is a read-only property.", name->next->text));
+        } else
           target = property_type(c, base->type, name->next->text, true);
       } else if (base && c->ir->kinds[base->type] == PULSEC_TK_ARRAY &&
                  !(c->ir->flags[base->type] & PULSEC_FLAG_READONLY)) {
@@ -8153,7 +8360,10 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
           decline(c);
       }
       Type field = without_undefined(c->ir, target);
-      if (is(name, ".") && rhs->next == stop && (is(rhs, "true") || is(rhs, "false")) &&
+      if (readonly_event) {
+        if (!value || !target || !assignable(c->ir, value, target))
+          decline(c);
+      } else if (is(name, ".") && rhs->next == stop && (is(rhs, "true") || is(rhs, "false")) &&
           boolean_literal(c->ir, field)) {
         value = scalar_literal(c, rhs);
         if (value && !assignable(c->ir, value, target))

@@ -437,7 +437,8 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
         p->object_has_own = true;
       if (j->kind == '"' && !strcasecmp(j->value, "dom"))
         p->no_dom = false;
-      if (j->kind == '"' && !strcasecmp(j->value, "esnext.disposable"))
+      if (j->kind == '"' && (!strcasecmp(j->value, "esnext.disposable") ||
+            (!p->lint && !strcasecmp(j->value, "esnext"))))
         p->disposable = true;
     }
   }

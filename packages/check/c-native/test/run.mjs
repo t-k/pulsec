@@ -5725,3 +5725,213 @@ test('event type queries preserve inherited and replaced members', t => {
   project(t, src.replace('e.active', 'e.missing'))('check', 2)
   project(t, src.replace('=true', '=42'))('check', 1)
 })
+
+test('computed symbol fields preserve declaration identity through imports', t => {
+  const files = {'src/keys.ts': 'export const key:unique symbol=Symbol.for("id"); export const other:unique symbol=Symbol.for("id");'}
+  const src = 'import {key,other} from "./keys"; type Row = {[key]: number}; type Value = Row[typeof key]; const x:Value=1;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('typeof key', 'typeof other'), files)('check', 2)
+  project(t, src.replace(':Value=1', ':Value="bad"'), files)('check', 1)
+  project(t, 'const key="id"; type Row = {[key]: Missing};')('check', 2)
+})
+
+test('finite mapped values bind each key separately', t => {
+  const src = 'type Keys="a"|"b"; type Row = {[K in Keys]: K}; const a:Row["a"]="a"; const b:Row["b"]="b";'
+  project(t, src)('check', 0)
+  project(t, src.replace('["a"]="a"', '["a"]="b"'))('check', 2)
+  project(t, src.replace('["b"]', '["c"]'))('check', 2)
+  project(t, src.replace(': K}', ': Missing}'))('check', 2)
+})
+
+test('function length is numeric in indexed types and reads', t => {
+  const src = 'type Fn=(n:string)=>boolean; function size(f:Fn):Fn["length"] {return f.length;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('Fn["length"]', 'string'))('check', 1)
+  project(t, src.replace('"length"', '"missing"'))('check', 2)
+})
+
+test('DOM streams preserve direction and library availability', t => {
+  const src = 'function stream(s:WritableStream):WritableStream{return s;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('):WritableStream', '):ReadableStream'))('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+})
+
+test('static field initializers are checked separately from instance fields', t => {
+  const src = 'class Status { static code:string="ok"; code:number=1; } const s:string=Status.code;'
+  project(t, src)('check', 0)
+  project(t, src.replace('string="ok"', 'string=1'))('check', 2)
+  project(t, src.replace('s:string', 's:number'))('check', 1)
+  project(t, src.replace('code:number=1', 'static code:number=1'))('check', 2)
+})
+
+test('disposal methods require a checked body and the disposable library', t => {
+  const config = {compilerOptions:{strict:true,lib:['ESNext']}}
+  const src = 'function defer(f:()=>void):Disposable{return {[Symbol.dispose]:()=>{f();},};}'
+  project(t, src, {}, config)('check', 0)
+  project(t, src.replace('f();', 'missing();'), {}, config)('check', 2)
+  project(t, src, {}, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+})
+
+test('async disposal awaits both arms of a void or thenable callback', t => {
+  const config = {compilerOptions:{strict:true,lib:['ESNext']}}
+  const src = 'function defer(f:()=>void|PromiseLike<void>):AsyncDisposable{return {[Symbol.asyncDispose]:async ()=>{await f();},};}'
+  project(t, src, {}, config)('check', 0)
+  project(t, src.replace('await f()', 'await f(1)'), {}, config)('check', 2)
+  project(t, src.replace('asyncDispose', 'dispose'), {}, config)('check', 2)
+})
+
+test('named ambient class imports include merged instance fields', t => {
+  const lib = 'export interface Box<T>{label:T;} export abstract class Box<T>{get():T;}'
+  const src = 'import {Box} from "./lib"; declare const b:Box<number>; const n:number=b.label; const m:number=b.get();'
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src+'new Box<number>();', files)('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('label:T','get:number')})('check', 2)
+})
+
+test('global namespace type queries require an exported declaration', t => {
+  const lib = 'export as namespace kit; export interface Item<T>{value:T} export type Marker=number;'
+  const src = 'import type {Marker} from "./lib"; declare const x:kit.Item<Marker>; const n:number=x.value;'
+  const files = {'src/lib.d.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {'src/lib.d.ts':lib.replace('export interface','interface')})('check', 2)
+  project(t, src.replace('kit.Item','other.Item'), files)('check', 2)
+})
+
+test('readonly event extension writes report the property and still check the value', t => {
+  const src = "interface Changed extends Event {readonly active:boolean} type Ev<E extends Event> = Omit<E,'currentTarget'> & {readonly currentTarget:HTMLDivElement}; declare const e:Ev<Changed>; "
+  project(t, src+'const flag:boolean=e.active;')('check', 0)
+  assert.equal(project(t, src+'e.active=true;')('check', 1, '--json').reports[0].code, 2540)
+  project(t, src+'e.active=missing();')('check', 2)
+})
+
+test('open record reads require the matching key parameter', t => {
+  const src = 'function read<K extends string,V>(row:Record<K,V>,key:K):Record<K,V>[K]{return row[key];}'
+  project(t, src)('check', 0)
+  project(t, src.replace('[K]', '[string]'))('check', 2)
+  project(t, src.replace('return row[key]', 'return key'))('check', 2)
+})
+
+test('homomorphic projections accept only keys of their own source', t => {
+  const src = 'type Values<T,U> = Required<T>[keyof T]; type Item=Values<{a:number},{}>; const n:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof T', 'keyof U'))('check', 2)
+  project(t, src.replace('Item=1', 'Item="bad"'))('check', 1)
+})
+
+test('private producers may pass their slot to a callback and return the receiver', t => {
+  const lib = 'export class Box<T>{private v:T;constructor(v:T){this.v=v;} tap(f:(x:T)=>void):this{f(this.v);return this;}}'
+  const src = "import {Box} from './lib'; class Api {read<T>(f:(x:number)=>Box<T>):number; read(f:(x:number)=>Box<unknown>):number{return 1;}}"
+  project(t, src, {'src/lib.ts':lib})('check', 0)
+  project(t, src.replace('Box<unknown>', 'Box<number>'), {'src/lib.ts':lib})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('=>void', '=>T')})('check', 2)
+  project(t, src, {'src/lib.ts':lib.replace('this.v);', 'missing);')})('check', 2)
+})
+
+test('generic implementations must satisfy every interface overload', t => {
+  const src = 'interface Id<T>{run<U>(x:U,y:number):U;run<V>(x:V,y:string):V} class Impl<T> implements Id<T>{run<W>(x:W,y:number|string):W{return x;}}'
+  project(t, src)('check', 0)
+  project(t, src.replace('number|string', 'number'))('check', 2)
+  project(t, src.replace('string):V', 'string):number'))('check', 2)
+  project(t, src.replace('run<U>', 'other:T;run<U>'))('check', 2)
+})
+
+test('array union mapping checks both inputs and the callback result', t => {
+  const src = 'function sizes(xs:string[]|readonly string[]):number[]{return xs.map(x=>x.length);}'
+  project(t, src)('check', 0)
+  project(t, src.replace('readonly string', 'readonly number'))('check', 2)
+  project(t, src.replace('number[]', 'string[]'))('check', 2)
+  project(t, src.replace('x.length', 'missing(x)'))('check', 2)
+})
+
+test('symbol registry calls allow a single trailing comma', t => {
+  const src = 'const id:unique symbol=Symbol.for("id",); type Data={readonly [id]?:number}; declare const d:Data; const v:number|undefined=d[id];'
+  project(t, src)('check', 0)
+  project(t, src.replace('"id",', '"id",missing()'))('check', 2)
+  project(t, src.replace('number|undefined', 'number'))('check', 2)
+  project(t, src.replace('d[id]', 'd["id"]'))('check', 2)
+})
+
+test('static fields do not erase constructor arguments', t => {
+  const src = 'class Status {constructor(readonly name:string){} static code:number=1;} const v:Status=new Status("ok");'
+  project(t, src)('check', 0)
+  project(t, src.replace('new Status("ok")', 'new Status()'))('check', 2)
+  project(t, src.replace('new Status("ok")', 'new Status(1)'))('check', 2)
+})
+
+test('weak collection predicates preserve a defaulted WeakKey bound', t => {
+  const src = 'function test<K extends WeakKey=WeakKey,V=unknown>(x:unknown):x is WeakMap<K,V>{return x instanceof WeakMap;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('WeakMap<K,V>', 'WeakSet<K>').replace('instanceof WeakMap', 'instanceof WeakSet'))('check', 0)
+  project(t, src.replace('=WeakKey', '=string'))('check', 2)
+  project(t, 'type WeakKey=number;'+src)('check', 2)
+})
+
+test('well-known iterator keys remain distinct from text properties', t => {
+  const src = 'function test(v:unknown):boolean{return typeof (v as {[Symbol.iterator]?:unknown})[Symbol.iterator]==="function";}'
+  project(t, src)('check', 0)
+  project(t, src.replace(')[Symbol.iterator]', ')["iterator"]'))('check', 2)
+  project(t, src.replace('(v as', '(missing as'))('check', 2)
+  project(t, 'const Symbol=1;'+src)('check', 2)
+})
+
+test('bounded mapped domains retain key identity on specialization', t => {
+  const src = 'type Tags<T extends PropertyKey> = {[K in T]: K}; type X=Tags<"red"|"blue">; const x:X["red"]="red";'
+  project(t, src)('check', 0)
+  project(t, src.replace('extends PropertyKey', 'extends unknown'))('check', 2)
+  project(t, src.replace('="red";', '="blue";'))('check', 2)
+  project(t, src.replace(']: K', ']: Missing'))('check', 2)
+})
+
+test('optional finite keys retain missing values and reject unknown keys', t => {
+  const src = 'type Row={[K in "x"|"y"]?:number}; declare const r:Row; const n:number|undefined=r.x;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number|undefined', 'number'))('check', 2)
+  project(t, src.replace('r.x', 'r.z'))('check', 2)
+})
+
+test('ambient exported symbol fields use the declaring module identity', t => {
+  const lib = 'export declare const id:unique symbol; export interface Entry {[id]:number}'
+  const src = 'import {id,Entry} from "./lib"; declare const e:Entry; const n:number=e[id];'
+  const files = {'src/lib.ts':lib}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number', 'n:string'), files)('check', 1)
+  project(t, src, {'src/lib.ts':lib.replace('unique symbol', 'symbol')})('check', 2)
+})
+
+test('named record mappings retain optional keys under value transformations', t => {
+  const src = 'interface Row {name:string; id?:number} type View={[K in keyof Row]:{value:Row[K]}}; declare const v:View; const s:string=v.name.value;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('v.name.value','v.id.value'))('check', 2)
+  project(t, src.replace('Row[K]', 'Row["other"]'))('check', 2)
+})
+
+test('mapped brands refine payloads without losing the source contract', t => {
+  const src = 'declare const id:unique symbol; type Mark<K extends string> = {[id]:{[P in K]:P}}; interface Box<T>{value:T;ok:boolean} function mark<T,K extends string>(x:Box<T>):Box<T & Mark<K>>{return x as Box<T & Mark<K>>;}'
+  project(t, src)('check', 0)
+  project(t, src.replace('x:Box<T>', 'x:Box<number>'))('check', 2)
+  project(t, src.replace('x:Box<T>', 'x:{value:T;ok:boolean;extra:string}'))('check', 2)
+  project(t, src.replace('return x as', 'return missing as'))('check', 2)
+})
+
+test('global DOM constructor queries verify the binding and forwarded argument', t => {
+  const files = {'src/lib.ts':'export declare const Failure:typeof globalThis.DOMException;'}
+  const src = 'import {Failure} from "./lib"; class Timeout extends Failure {constructor(message="timeout"){super(message);}}'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('super(message)', 'super(1)'), files)('check', 2)
+  project(t, src.replace('super(message);', 'super(message);missing();'), files)('check', 2)
+  project(t, src, files, {compilerOptions:{strict:true,lib:['ES2022']}})('check', 2)
+  project(t, src, {'src/lib.ts':'const globalThis=1; '+files['src/lib.ts']})('check', 2)
+})
+
+test('global constructor alternatives validate both branches', t => {
+  const src = 'declare const host:typeof globalThis; const ctor:typeof host.DOMException=typeof host.DOMException!=="undefined"?host.DOMException:(Error as unknown as typeof host.DOMException);'
+  project(t, src)('check', 0)
+  project(t, src.replace('Error as', 'missing as'))('check', 2)
+  project(t, src.replace('?host.DOMException', '?host.missing'))('check', 2)
+  project(t, 'const Error=1;'+src)('check', 2)
+})

@@ -266,8 +266,8 @@ static Type private_constructor(Context *c, Token *name, Token *field, bool sign
 }
 
 /* An imported private instance can expose variance evidence without
-   expanding recursive methods. Nullary getters may return the storage
-   slot or the receiver itself. The owner checks all method bodies. */
+   expanding recursive methods. A callback consuming the stored value
+   reverses polarity twice. Its return cannot mention the slot. */
 static Type producer_storage(Context *c, Token *field) {
   Token *slot = field->next->next;
   if (slot->kind != WORD || slot->next != statement_end(field, NULL))
@@ -278,10 +278,21 @@ static Type producer_storage(Context *c, Token *field) {
       !is(ctor->next->next, "{"))
     return BAD;
   for (Token *p = ctor->next->next->next; more(p, NULL); p = p->next->next->next->next->next) {
-    if (p->kind != WORD || !is(p->next, "(") || more(p->next->child, NULL) || !is(p->next->next, ":") ||
+    if (p->kind != WORD || !is(p->next, "(") || !is(p->next->next, ":") ||
         (!is(p->next->next->next, slot->text) && !is(p->next->next->next, "this")) ||
         !is(p->next->next->next->next, "{"))
       return BAD;
+    Token *param = p->next->child;
+    if (more(param, NULL)) {
+      Token *fn = param->next->next;
+      if (param->kind != WORD || is(param, "this") || !is(param->next, ":") || !is(fn, "(") ||
+          !is(fn->next, "=>") || !is(fn->next->next, "void") || more(fn->next->next->next, NULL))
+        return BAD;
+      Token *arg = fn->child;
+      if (arg->kind != WORD || is(arg, "this") || !is(arg->next, ":") ||
+          !is(arg->next->next, slot->text) || more(arg->next->next->next, NULL))
+        return BAD;
+    }
   }
   return binding->type;
 }
@@ -683,6 +694,13 @@ static Type key_set(Context *c, Type base) {
   return keys;
 }
 
+typedef struct Mapping Mapping;
+struct Mapping {
+  const char *operation;
+  Type base, keys, result;
+  Mapping *next;
+};
+
 typedef struct IndexMemo IndexMemo;
 struct IndexMemo {
   Type base, key, value;
@@ -710,6 +728,15 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   IR *ir = c->ir;
   if (depth >= 64 || ++ir->visits > ir->visit_limit)
     return decline(c);
+  /* Record<K,V>[K] preserves V even when K is still a rigid slot. */
+  Mapping *mapping = ir->open_records[base];
+  if (mapping && mapping->keys == key && key != PARAM && ir->kinds[key] == PULSEC_TK_TYPE_PARAM)
+    return mapping->base;
+  /* Homomorphic utilities retain the source key set. The result is a
+     fresh projection, since optionality may have changed. */
+  Type root = ir->mapped_from[base];
+  if (root && ir->kinds[root] == PULSEC_TK_TYPE_PARAM && tagged(ir, key, KEY_TYPE) && ir->masks[key] == root)
+    return symbolic_index(c);
   if (ir->indexed_fields[base] && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key]) {
     Type fields = ir->indexed_fields[base];
     if (!property(ir, fields, ir->names[key]))
@@ -787,12 +814,20 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (key == STR && ir->kinds[base] == PULSEC_TK_RECORD && ir->b[base] == 1 &&
       ir->keys[ir->a[base]] == PULSEC_KEY_INDEX_STRING)
     return ir->props[ir->a[base]];
+  if (ir->kinds[base] == PULSEC_TK_RECORD && ir->kinds[key] == PULSEC_TK_NOMINAL) {
+    const char *field = symbol_field(c, key);
+    if (field)
+      for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++)
+        if (eq(ir->key_names[i], field))
+          return ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL ? pair(c, ir->props[i], UNDEFINED, false) : ir->props[i];
+  }
   if (key == NUMBER_TYPE && base == STR)
     return STR;
   if (key == NUMBER_TYPE && tagged(ir, base, ARRAY_LIKE))
     return (Type)ir->masks[base];
   if (ir->strings[key] && ir->kinds[key] == PULSEC_TK_LITERAL && eq(ir->names[key], "length") &&
-      (base == STR || tagged(ir, base, ARRAY_LIKE) || ir->kinds[base] == PULSEC_TK_ARRAY))
+      (base == STR || tagged(ir, base, ARRAY_LIKE) || ir->kinds[base] == PULSEC_TK_ARRAY ||
+       returns(ir, base) || tagged(ir, base, FUNCTION_VALUE)))
     return NUMBER_TYPE;
   if (ir->kinds[base] == PULSEC_TK_ARRAY) {
     if (key == NUMBER_TYPE)
@@ -1132,6 +1167,33 @@ static Type generic_signature(Context *c, Token *start, Token *end, bool method,
 /* A method's local type parameters are fresh in each declaration. Replay
    the implementation signature with the interface's rigid slots, then
    check the entire record, including every non-generic obligation. */
+static bool implements_method(Context *c, Type value, Type expected, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 32 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[expected] == PULSEC_TK_INTERSECTION)
+    return implements_method(c, value, ir->elements[ir->a[expected]], depth + 1) &&
+           implements_method(c, value, ir->elements[ir->a[expected] + 1], depth + 1);
+  FunctionSlots *src = ir->slots[value], *dst = ir->slots[expected];
+  if (!src || !dst || src->params.count != dst->params.count || ir->narrowed[value] || ir->narrowed[expected] ||
+      ir->assertion[value] || ir->assertion[expected] || ir->rest[value] || ir->rest[expected] ||
+      ir->optional[value] != ir->optional[expected] || ir->b[value] != ir->b[expected])
+    return false;
+  for (unsigned j = 0; j < src->params.count; j++)
+    if (ir->modifier[src->params.ids[j]] != ir->modifier[dst->params.ids[j]])
+      return false;
+  Context local = *c;
+  local.origin = src->owner;
+  local.scope = local.env = src->env;
+  local.guard++;
+  Token *params = src->stop->next;
+  if (!is(params, "(") || !is(params->next, ":") ||
+      !bind_types(&local, src->start, src->stop, dst->params, false, CONST_PARAM))
+    return false;
+  Type aligned = function(&local, params, params->next->next, src->result_end, false, true);
+  return aligned && assignable(ir, aligned, expected);
+}
+
 static bool implements_record(Context *c, Type members, Type contract) {
   IR *ir = c->ir;
   if (assignable(ir, members, contract))
@@ -1144,29 +1206,14 @@ static bool implements_record(Context *c, Type members, Type contract) {
     if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
       return false;
     Type value = ir->props[i];
-    FunctionSlots *src = ir->slots[value];
-    if (src) {
+    if (ir->slots[value]) {
       Type expected = property(ir, contract, ir->key_names[i]);
-      FunctionSlots *dst = ir->slots[expected];
-      if (dst && !assignable(ir, value, expected)) {
-        if (src->params.count != dst->params.count || ir->narrowed[value] || ir->narrowed[expected] ||
-            ir->assertion[value] || ir->assertion[expected] || ir->rest[value] || ir->rest[expected] ||
-            ir->optional[value] != ir->optional[expected] || ir->b[value] != ir->b[expected])
+      if (expected && !assignable(ir, value, expected)) {
+        if (!implements_method(c, value, expected, 0))
           return false;
-        for (unsigned j = 0; j < src->params.count; j++)
-          if (ir->modifier[src->params.ids[j]] != ir->modifier[dst->params.ids[j]])
-            return false;
-        Context local = *c;
-        local.origin = src->owner;
-        local.scope = local.env = src->env;
-        local.guard++;
-        Token *params = src->stop->next;
-        if (!is(params, "(") || !is(params->next, ":") ||
-            !bind_types(&local, src->start, src->stop, dst->params, false, CONST_PARAM))
-          return false;
-        value = function(&local, params, params->next->next, src->result_end, false, true);
-        if (!value || !assignable(ir, value, expected))
-          return false;
+        /* All signatures are proved. Preserve the original member's
+           flags for the final whole-record comparison. */
+        value = expected;
         aligned = true;
       }
     }
@@ -2021,13 +2068,6 @@ static bool property_keys(IR *ir, Type key, unsigned depth) {
   return key == STR || key == NUMBER_TYPE || key == SYMBOL_TYPE || key == NEVER ||
          (ir->kinds[key] == PULSEC_TK_LITERAL && ir->masks[key] != ir->masks[BOOLEAN]) || tagged(ir, key, KEY_TYPE);
 }
-
-typedef struct Mapping Mapping;
-struct Mapping {
-  const char *operation;
-  Type base, keys, result;
-  Mapping *next;
-};
 
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);
 /* Flatten disjoint fields and compatible unknown constraints. An unknown string index adds no

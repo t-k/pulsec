@@ -61,6 +61,8 @@ static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
     return decline(c);
   for (unsigned i = 0; i < count; i++) {
     unsigned j = ir->a[base] + i;
+    if (!open && (unsigned char)ir->key_names[j][0] == 0xff)
+      return decline(c);
     bool dictionary = !open && ir->keys[j] == PULSEC_KEY_INDEX_STRING;
     if (dictionary) {
       if (count != 1 || map->remap || map->add || map->remove || ir->prop_flags[j])
@@ -116,12 +118,60 @@ static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
   return fields_record(c, fields, "mapped");
 }
 
+/* A finite domain need not come from keyof. Bind each literal before
+   evaluating the value so dependent values retain their correlation. */
+static bool finite_members(Context *c, MemberMap *map, Type domain, Field **fields, unsigned depth) {
+  IR *ir = c->ir;
+  if (!domain || depth >= 64 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[domain] == PULSEC_TK_UNION)
+    return finite_members(c, map, ir->elements[ir->a[domain]], fields, depth + 1) &&
+           finite_members(c, map, ir->elements[ir->a[domain] + 1], fields, depth + 1);
+  if (ir->kinds[domain] != PULSEC_TK_LITERAL || !ir->strings[domain])
+    return false;
+  Context local = *c;
+  local.scope = local.env;
+  Binding *slot = bind(&local, map->key, domain, true, false);
+  if (!slot)
+    return false;
+  slot->type_param = true;
+  Type value = annotation(&local, map->value, map->end);
+  return emit_keys(c, fields, domain, value, map->add, 0);
+}
+
 static Type member_mapping(Context *c, Token *first) {
   MemberMap map = {0};
   Token *index = first;
   if (!mapped_modifier(&index, "readonly", PULSEC_FLAG_READONLY, &map) || !is(index, "["))
     return decline(c);
   Token *key = index->child, *source = key->next->next->next;
+  if (local_parameter(c, key) && is(key->next, "in") && !is(key->next->next, "keyof")) {
+    Token *colon = index->next;
+    if (!mapped_modifier(&colon, "?", PULSEC_FLAG_OPTIONAL, &map) || !is(colon, ":"))
+      return decline(c);
+    map.key = key;
+    map.value = colon->next;
+    map.end = type_delimiter(map.value, NULL, ";");
+    if (!more(map.value, map.end) || more(map.end->next, NULL))
+      return decline(c);
+    Type domain = annotation(c, key->next->next, NULL);
+    if (c->ir->kinds[domain] == PULSEC_TK_TYPE_PARAM && domain != PARAM) {
+      /* Validate the member with a fresh key constrained to this domain.
+         Concrete applications re-evaluate it separately for each key. */
+      if (!property_keys(c->ir, domain, 0))
+        return decline(c);
+      Context local = *c;
+      local.scope = c->env;
+      Type id = make(c, PULSEC_TK_TYPE_PARAM, key->text, c->ir->count, domain, 0);
+      Binding *slot = bind(&local, key, id, true, false);
+      if (!id || !slot)
+        return decline(c);
+      slot->type_param = true;
+      return annotation(&local, map.value, map.end) ? deferred_conditional(c) : decline(c);
+    }
+    Field *fields = NULL;
+    return finite_members(c, &map, domain, &fields, 0) ? fields_record(c, fields, "mapped") : decline(c);
+  }
   if (!local_parameter(c, key) || !is(key->next, "in") || !is(key->next->next, "keyof") ||
       source->kind != WORD || is(source, key->text))
     return decline(c);
@@ -175,7 +225,14 @@ static Type member_mapping(Context *c, Token *first) {
   map.value = colon->next;
   map.end = type_delimiter(map.value, NULL, ";");
   Binding *slot = lookup(c, source->text, true);
-  if (!slot || !slot->type_param || map.value == map.end || more(map.end->next, NULL))
+  if (map.value == map.end || more(map.end->next, NULL))
     return decline(c);
-  return map_members(c, &map, slot->type, 0);
+  if (slot && slot->type_param)
+    return map_members(c, &map, slot->type, 0);
+  /* A named concrete record has a fixed key set. Distributing over a
+     union here would expose keys absent from one of its alternatives. */
+  Type base = annotation(c, source, source->next);
+  if (c->ir->kinds[base] != PULSEC_TK_RECORD || !c->ir->b[base] || c->ir->incomplete[base])
+    return decline(c);
+  return map_members(c, &map, base, 0);
 }

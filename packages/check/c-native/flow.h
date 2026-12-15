@@ -399,6 +399,31 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
     if (receiver && ((is(key, "then") && !promise_like) || is(key, ir->private_fields[receiver]->field->text) ||
                      (!is(key->next, "(") && !is(key->next, "<"))))
       return decline(c);
+    /* Keep concrete static fields on the constructor, outside the instance
+       shape. Only accept literal initializers with an explicit contract. */
+    if (!application && !receiver && !c->origin->declaration && is(key, "static") && key->next->kind == WORD) {
+      Token *member = key->next, *start = member->next->next;
+      Token *stop = statement_end(member, NULL), *init = type_delimiter(start, stop, "=");
+      Token *rhs = init->next;
+      Symbol symbol = module_symbol(c->origin, name);
+      if (signatures || merged_record(symbol) || symbol.space ||
+          is(member, "prototype") || is(member, "constructor") || is(member, "length") || is(member, "name") ||
+          is(member, "arguments") || is(member, "caller") || member->text[0] == '#' ||
+          !is(member->next, ":") || init == stop || rhs->next != stop ||
+          (rhs->kind != STRING && rhs->kind != NUMBER && !is(rhs, "true") && !is(rhs, "false")))
+        return decline(c);
+      for (Field *f = statics; f; f = f->next)
+        if (is(member, f->key))
+          return decline(c);
+      Type expected = annotation(c, start, init), actual = expression(c, rhs, stop);
+      if (!actual || !expected || !argument_fits(ir, rhs, actual, expected))
+        return decline(c);
+      Field *field = NEW(c->scratch, Field);
+      *field = (Field){member->text, expected, 0, statics};
+      statics = field;
+      key = after(stop);
+      continue;
+    }
     /* Ambient generic instance queries never expose the constructor side.
        Validate each static signature in the enclosing lexical scope. */
     if (application && c->origin->declaration && is(key, "static") && key->next->kind == WORD) {
@@ -635,12 +660,14 @@ static Type class_members(Context *c, Token *name, bool signature, Type receiver
   if (ctor || signatures)
     return decline(c);
   Type instance = fields_record(c, fields, name->text);
-  if (instance && (input_count > 1 || optional_message)) {
-    Type signature_id = callable(c, instance, inputs, input_count);
+  if (instance && (input_count > 1 || optional_message || (statics && !application))) {
+    Type signature_id = argument && !input_count ? callable(c, instance, &argument, 1) : callable(c, instance, inputs, input_count);
     if (!signature_id)
       return decline(c);
     ir->constructor[signature_id] = true;
     ir->optional[signature_id] = optional_message;
+    if (statics && !application)
+      ir->static_fields[signature_id] = fields_record(c, statics, "static fields");
     ir->constructor_signature[instance] = signature_id;
   }
   if (instance)
@@ -988,6 +1015,25 @@ static Type assigned_value(Context *c, Token *local, Token *t, Token *end, unsig
   if (more(stop, end) && (!is(stop, ";") || more(stop->next, end)))
     return BAD;
   return expression(c, t->next->next, stop);
+}
+
+static bool dom_error_constructor(Context *c, Token *name) {
+  Token *base = name->next->next, *member = base->next->child;
+  Binding *ctor = lookup(c, base->text, false);
+  if (!ctor || !tagged(c->ir, ctor->type, DOM_EXCEPTION_CTOR) || ctor->mutable || ctor->type_only_value ||
+      merged_record(module_symbol(c->origin, name)) || !is(member, "constructor") ||
+      !is(member->next, "(") || !is(member->next->next, "{") || more(member->next->next->next, NULL))
+    return false;
+  Token *param = member->next->child, *call = member->next->next->child;
+  if (param->kind != WORD || is(param, "this") || !is(param->next, "=") ||
+      param->next->next->kind != STRING || more(param->next->next->next, NULL) ||
+      !is(call, "super") || !is(call->next, "(") || more(after(call->next->next), NULL))
+    return false;
+  Context local = *c;
+  local.scope = c->env;
+  ctor->read = true;
+  return bind(&local, param, STR, false, false) && is(call->next->child, param->text) &&
+         !more(call->next->child->next, NULL) && expression(&local, call->next->child, NULL) == STR;
 }
 
 static bool error_constructor(Context *c, Token *name, Token *body) {
