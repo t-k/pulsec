@@ -89,34 +89,82 @@ static bool compatible_signature(IR *ir, Type sig, Type impl) {
   return true;
 }
 
-/* Only explicit instance methods with an implicit zero-argument constructor
-   are representable here. Check the implementation before publishing it. */
+/* Restrict inheritance to previously checked, local instance records with
+   implicit zero-argument constructors. Do not guess a base from its name. */
 static Type class_instance(Context *c, Token *name, bool signature) {
-  Field *methods = NULL;
-  for (Token *key = name->next->child; more(key, NULL);) {
-    Token *params = key->next;
-    if (key->kind != WORD || is(key, "constructor") || key->text[0] == '#' ||
-        !is(params, "(") || !is(params->next, ":")) {
+  Field *fields = NULL;
+  IR *ir = c->ir;
+  Token *body = name->next, *parent = NULL;
+  Type base = BAD;
+  if (is(body, "extends")) {
+    parent = body->next;
+    body = parent->next;
+    Binding *ctor = lookup(c, parent->text, false);
+    if (!ctor || !ctor->local_class || !is(body, "{"))
       return decline(c);
-    }
-    Token *body = signature_end(params->next, NULL);
-    if (!is(body, "{")) {
+    base = returns(ir, ctor->type);
+    if (ir->kinds[base] != PULSEC_TK_RECORD)
       return decline(c);
-    }
-    Type fn = function(c, params, params->next->next, body, false, signature);
-    if (!fn) {
-      return decline(c);
-    }
-    for (Field *prev = methods; prev; prev = prev->next)
-      if (eq(prev->key, key->text)) {
-        return decline(c);
-      }
-    Field *field = NEW(c->scratch, Field);
-    *field = (Field){key->text, fn, false, methods};
-    methods = field;
-    key = body->next;
   }
-  return fields_record(c, methods, name->text);
+  for (Token *key = body->child; more(key, NULL);) {
+    bool override = is(key, "override") && key->next->kind == WORD;
+    if (override)
+      key = key->next;
+    if (key->kind != WORD || is(key, "constructor") || key->text[0] == '#')
+      return decline(c);
+    for (Field *prev = fields; prev; prev = prev->next)
+      if (eq(prev->key, key->text))
+        return decline(c);
+    Token *params = key->next, *next;
+    Type value;
+    if (is(params, "(")) {
+      Token *block = signature_end(params->next, NULL);
+      if (!is(block, "{") || (params->next != block && !is(params->next, ":")) ||
+          (signature && params->next == block))
+        return decline(c);
+      Context method = *c;
+      method.function_name = key;
+      value = function(&method, params, params->next == block ? NULL : params->next->next, block, false, signature);
+      next = block->next;
+    } else {
+      Token *stop = statement_end(key, NULL), *init = find(params, stop, "=");
+      if (signature || init == stop || (params != init && !is(params, ":")))
+        return decline(c);
+      Type actual = expression(c, init->next, stop);
+      value = params == init ? actual : annotation(c, params->next, init);
+      if (value < BOOLEAN || value > STR || !assignable(ir, actual, value))
+        return decline(c);
+      next = after(stop);
+    }
+    Type inherited = property(ir, base, key->text);
+    if (!value || (override && !inherited))
+      return decline(c);
+    if (inherited) {
+      if (!!returns(ir, inherited) != !!returns(ir, value) || !assignable(ir, value, inherited))
+        return decline(c);
+      if (!override && c->project->implicit_override)
+        diagnostic(c, key, 4114, NULL, format(&c->m->arena,
+            "This member must have an 'override' modifier because it overrides a member in the base class '%s'.",
+            parent->text));
+    }
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){key->text, value, false, fields};
+    fields = field;
+    key = next;
+  }
+  if (base) {
+    for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++) {
+      Field *f = fields;
+      while (f && !eq(f->key, ir->key_names[i]))
+        f = f->next;
+      if (!f) {
+        f = NEW(c->scratch, Field);
+        *f = (Field){ir->key_names[i], ir->props[i], false, fields};
+        fields = f;
+      }
+    }
+  }
+  return fields_record(c, fields, name->text);
 }
 
 /* A write points back to its original declaration. Merge only the newest
@@ -203,15 +251,37 @@ static bool distinct_stars(Context *c, Export *stars) {
   return true;
 }
 
-static bool reexports(Context *c, Token *list, Token *stop, Binding **names) {
+static void check_reexport(Context *c, Token *name, bool explicit_type) {
+  if (!explicit_type && (c->project->verbatim || c->project->isolated))
+    diagnostic(c, name, 1205, NULL, format(&c->m->arena,
+        "Re-exporting a type when '%s' is enabled requires using 'export type'.",
+        c->project->verbatim ? "verbatimModuleSyntax" : "isolatedModules"));
+}
+
+static bool reexports(Context *c, Token *list, Token *stop, Binding **names, bool type_list) {
   if (list->next == stop && more(list->child, NULL)) {
     Context published = *c;
     published.env = *names;
     published.scope = NULL;
     for (Token *n = list->child; more(n, NULL);) {
+      bool inline_type = is(n, "type") && n->next->kind == WORD && !is(n->next, "as");
+      if (inline_type) {
+        if (type_list)
+          return false;
+        n = n->next;
+      }
       Binding *ns = lookup(c, n->text, false);
+      Binding *type = lookup(c, n->text, true);
+      if (ns)
+        ns->read = true;
+      if (type)
+        type->read = true;
+      if (!ns && type && type->type_only_value && !type_list && !inline_type)
+        return false;
+      if (!ns && type)
+        check_reexport(c, n, type_list || inline_type);
       Token *alias = is(n->next, "as") ? n->next->next : n;
-      if (!ns || !ns->namespace_import || alias->kind != WORD || direct_export(c->origin, alias) ||
+      if ((ns ? !ns->namespace_import : !type) || alias->kind != WORD || direct_export(c->origin, alias) ||
           (more(alias->next, NULL) && !is(alias->next, ",")))
         return false;
       bind(&published, alias, BAD, false, false);
@@ -233,8 +303,14 @@ static bool reexports(Context *c, Token *list, Token *stop, Binding **names) {
   published.env = *names;
   published.scope = NULL;
   for (Token *n = list->child; more(n, NULL);) {
-    if (is(n, "type") && n->next->kind == WORD && !is(n->next, "as"))
+    bool inline_type = is(n, "type") && n->next->kind == WORD && !is(n->next, "as");
+    if (inline_type) {
+      if (type_list)
+        return false;
       n = n->next;
+    }
+    if ((c->project->verbatim || c->project->isolated) && type_only_export(e->target, n))
+      check_reexport(c, n, type_list || inline_type);
     Token *alias = is(n->next, "as") ? n->next->next : n;
     if (n->kind != WORD || alias->kind != WORD || !direct_export(e->target, n) ||
         direct_export(c->origin, alias) || (more(alias->next, NULL) && !is(alias->next, ",")))
@@ -396,8 +472,11 @@ static bool error_constructor(Context *c, Token *name, Token *body) {
       type_owner(c->origin, base) || lexical_declaration(c, base) || lookup(c, "Error", false))
     return false;
   Token *param = params->child;
-  if (is(param, "public"))
+  if (is(param, "public")) {
+    if (c->project->erasable)
+      diagnostic(c, param, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
     param = param->next;
+  }
   if (param->kind != WORD || !is(param->next, ":") || more(param->next->next->next, NULL) ||
       (!is(param->next->next, "unknown") && !is(param->next->next, "string")) ||
       is(param, "name") || is(param, "message") || is(param, "stack") || is(param, "constructor"))

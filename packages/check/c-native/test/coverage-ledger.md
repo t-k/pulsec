@@ -421,3 +421,32 @@ The following paths are relative to the five selected fixture roots. The jose co
 - immer (14) `src/core/current.ts`, `src/core/finalize.ts`, `src/core/immerClass.ts`, `src/core/proxy.ts`, `src/core/scope.ts`, `src/immer.ts`, `src/plugins/arrayMethods.ts`, `src/plugins/mapset.ts`, `src/plugins/patches.ts`, `src/types/types-external.ts`, `src/types/types-internal.ts`, `src/utils/common.ts`, `src/utils/errors.ts`, `src/utils/plugins.ts`
 - ts-pattern (14) `src/internals/helpers.ts`, `src/is-matching.ts`, `src/match.ts`, `src/patterns.ts`, `src/types/BuildMany.ts`, `src/types/DistributeUnions.ts`, `src/types/ExtractPreciseValue.ts`, `src/types/FindSelected.ts`, `src/types/InvertPattern.ts`, `src/types/IsMatching.ts`, `src/types/KnownPattern.ts`, `src/types/Match.ts`, `src/types/Pattern.ts`, `src/types/helpers.ts`
 - jose (47) `src/index.ts`, `src/jwe/compact/decrypt.ts`, `src/jwe/compact/encrypt.ts`, `src/jwe/flattened/decrypt.ts`, `src/jwe/flattened/encrypt.ts`, `src/jwe/general/decrypt.ts`, `src/jwe/general/encrypt.ts`, `src/jwk/embedded.ts`, `src/jwk/thumbprint.ts`, `src/jwks/local.ts`, `src/jwks/remote.ts`, `src/jws/compact/sign.ts`, `src/jws/compact/verify.ts`, `src/jws/flattened/sign.ts`, `src/jws/flattened/verify.ts`, `src/jws/general/sign.ts`, `src/jws/general/verify.ts`, `src/jwt/decrypt.ts`, `src/jwt/encrypt.ts`, `src/jwt/sign.ts`, `src/jwt/unsecured.ts`, `src/jwt/verify.ts`, `src/key/export.ts`, `src/key/generate_key_pair.ts`, `src/key/generate_secret.ts`, `src/key/import.ts`, `src/lib/asn1.ts`, `src/lib/buffer_utils.ts`, `src/lib/content_encryption.ts`, `src/lib/deflate.ts`, `src/lib/jwe_algorithms.ts`, `src/lib/jwe_decrypt.ts`, `src/lib/jwe_encrypt.ts`, `src/lib/jws_algorithms.ts`, `src/lib/jws_sign.ts`, `src/lib/jws_verify.ts`, `src/lib/jwt_claims_set.ts`, `src/lib/key.ts`, `src/lib/key_algorithm.ts`, `src/lib/key_descriptor.ts`, `src/lib/key_management.ts`, `src/lib/validate.ts`, `src/types.d.ts`, `src/util/base64url.ts`, `src/util/decode_jwt.ts`, `src/util/decode_protected_header.ts`, `src/util/errors.ts`
+
+## Wave 10
+
+### 対象ファイル
+check.h, project.c, engine.c, flow.h, test/run.mjs
+
+The existing import, overload, class and control-flow tests exercise the default options. Add explicit inherited and disabled options, invalid option shapes, named imports and re-exports (direct, renamed, whole and inline type modifiers), partial and complete return paths, and inherited versus new members. Check diagnostic locations and wording against the reference. Require unsupported results for ambiguous module formats and unmodeled class shapes. Keep lint independent of check policy. Exercise namespace and payload class extensions with wrong-type witnesses and compare clean and injected fixture output.
+
+### PICT
+No new model in this wave per task scope.
+
+### TLA+
+No new model in this wave per task scope.
+
+Additional source: generics.h. Extend mapped type obligations to recursive object guards, sibling record allocation, primitive leaves, imported aliases, malformed recursive references and retained readonly fields. Check proxy target preservation, revocation and invalid handlers. Exercise overload selection with an unconstrained identity signature and distinct concrete overloads.
+
+Additional source: syntax.c. Validate the namespace body with the generated parser before recognizing the enclosing module. Retain readonly flags through object annotations and verify removal only in the negative mapped modifier.
+
+For NodeNext, distinguish explicit ESM package scope from CommonJS and require runtime extensions on relative imports. Test source root containment, unreachable statements, unused labels, non-erasable parameter properties, and the unused namespace import versus a forwarded namespace. Unsupported casing conflicts must never be counted clean.
+
+Validate a union of two checked payload constructors sharing both parameters. A receiver guard may split it only if both methods declare the same predicate target with the same argument order. Check positive and negative arms, swapped parameters and unknown targets.
+
+Check default root casing conflicts on case-insensitive volumes. Keep paths requiring related diagnostics unsupported. Cover void unions, mixed type/value exports and incomplete predicate arguments.
+
+### Wave 10 results
+
+The normal and ASan/UBSan core binaries passed. Both CLI suites passed 531 tests. Across 15 projects, normal and sanitized fixture reports were identical. Lint matched both exit codes and JSON for all 1,828 files. Check matched clean and injected JSON for all projects, including the TS2322 probe, and matched exit codes for defu, ms and cookie. The other twelve projects returned status 2. Check classified 333 of 1,909 files as independent. The new independent files were in es-toolkit (42), valibot (241) and jose (1, src/index.ts). Hono still requires composite project and Node ambient type support. The Wave 9 neverthrow and immer file lists remain open. Payload methods and guards cover local, previously checked declarations. Recursive mapped aliases cover guarded record transforms. Neither capability proves full support for the respective fixtures.
+
+The nine-run clean check medians in milliseconds (C11 / Go+C / tsgo) were 2.547 / 12.248 / 15.436 for defu, 2.540 / 21.412 / 24.562 for ms and 2.506 / 11.519 / 15.110 for cookie.

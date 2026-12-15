@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -2444,4 +2444,165 @@ test('open aliases reject impossible bounds and uninstantiated tuple guards', t 
 test('an imported binary alias cannot hide an unguarded cycle', t => {
   const files = {'src/lib.ts':'import {A} from "./main"; export type B<X,Y> = A<X,Y>;'}
   project(t, 'import {B} from "./lib"; export type A<X,Y> = B<X,Y>;', files)('check', 2)
+})
+
+const waveOptions = options => ({compilerOptions: {strict: true, target: 'ES2022', module: 'ESNext', ...options}})
+test('inherited verbatim imports distinguish source names and type modifiers', t => {
+  const files = {'base.json': JSON.stringify(waveOptions({verbatimModuleSyntax: true})),
+    'src/lib.ts': 'export interface Foo { a: number } export type Bar = number; export const n = 1;'}
+  const config = {extends: './base', compilerOptions: {}}
+  const source = 'import { Foo as X, Bar, n } from "./lib"; const a: Bar = n;'
+  const {reports} = project(t, source, files, config)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code, r.column, r.message]), ['Foo', 'Bar'].map((name, i) =>
+    [1484, [10, 20][i], `'${name}' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.`]))
+  project(t, source.replace('Foo as X, Bar', 'type Foo as X, type Bar'), files, config)('check', 0)
+  project(t, source, files, {extends: './base', compilerOptions: {verbatimModuleSyntax: false}})('check', 0)
+  project(t, source, files, config)('lint', 0)
+})
+for (const option of ['verbatimModuleSyntax', 'isolatedModules']) {
+  test(option + ' requires type-only re-exports', t => {
+    const files = {'src/lib.ts': 'export type A = number; export const n = 1;'}
+    const config = waveOptions({[option]: true})
+    const {reports} = project(t, 'export { A as B, n } from "./lib";', files, config)('check', 1, '--json')
+    assert.deepEqual(reports.map(r => [r.code, r.column, r.message]), [[1205, 10, `Re-exporting a type when '${option}' is enabled requires using 'export type'.`]])
+    project(t, 'export { type A as B, n } from "./lib";', files, config)('check', 0)
+    project(t, 'export type { A } from "./lib";', files, config)('check', 0)
+    project(t, 'type A = number; export { A };', {}, config)('check', 1)
+  })
+}
+test('unrepresentable compiler options and module formats stay gated', t => {
+  for (const options of [{verbatimModuleSyntax:true,module:'CommonJS'}, {verbatimModuleSyntax:1},
+    {isolatedModules:'true'}, {noImplicitReturns:1}, {noImplicitOverride:1}, {exactOptionalPropertyTypes:true},
+    {noUncheckedIndexedAccess:true}, {noPropertyAccessFromIndexSignature:true}])
+    project(t, 'export const n = 1;', {}, waveOptions(options))('check', 2)
+})
+test('noImplicitReturns distinguishes strict missing returns from partial returns', t => {
+  const config = waveOptions({noImplicitReturns:true})
+  const source = [
+    'function a(x:boolean): number { if(x) return 1; }',
+    'function b(x:boolean): number | undefined { if(x) return 1; }',
+    'function c(x:boolean) { if(x) return 1; }',
+    'function d(): number {}',
+    'const g=(x:boolean)=>{if(x)return 1}'
+  ].join('\n')
+  const {reports} = project(t, source, {}, config)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code,r.column]), [[2366,24],[7030,24],[7030,10],[2355,15],[7030,9]])
+  assert.equal(reports[1].message, 'Not all code paths return a value.')
+  project(t, 'function a(x:boolean): number { if(x) return 1; else return 2; } function b(): void {}', {}, config)('check', 0)
+})
+test('noImplicitOverride checks methods and properties against the base', t => {
+  const config = waveOptions({noImplicitOverride:true})
+  const source = 'class A { f():number{return 1} x:number=1 }\nclass B extends A { f():number{return 2} x:number=2 }'
+  const {reports} = project(t, source, {}, config)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code,r.column]), [[4114,21],[4114,42]])
+  assert.equal(reports[0].message, "This member must have an 'override' modifier because it overrides a member in the base class 'A'.")
+  project(t, source.replace('f():number{return 2} x', 'override f():number{return 2} override x'), {}, config)('check', 0)
+  project(t, 'class A {} class B extends A { f():void{} }', {}, config)('check', 0)
+  project(t, 'class A {} class B extends A { override f():void{} }', {}, config)('check', 2)
+})
+
+test('recursive conditional mapped aliases preserve nested field types across modules', t => {
+  const alias = 'export type Draft<T> = T extends object ? { -readonly [K in keyof T]: Draft<T[K]> } : T;'
+  const source = 'import type { Draft } from "./types"; declare const d: Draft<{readonly x: {readonly n: number}, readonly s:string}>; '
+  const files = {'src/types.ts':alias}
+  project(t, source + 'd.s = "ok"; const n:number = d.x.n;', files)('check', 0)
+  assert.equal(project(t, source + 'const n:string = d.x.n;', files)('check', 1, '--json').reports[0].code, 2322)
+  for (const bad of ['Draft<T[L]>', 'Missing<T[K]>', 'Draft<T>'])
+    project(t, alias.replace('Draft<T[K]>', bad))('check', 2)
+  project(t, source + 'd.s = "ok";', {'src/types.ts':alias.replace('-readonly','readonly')})('check', 2)
+})
+test('proxy constructors preserve target types and validate handlers', t => {
+  const source = 'const target = {n:1}; const p = new Proxy(target, {}); const r = Proxy.revocable(target, {}); '
+  project(t, source + 'const n:number = p.n; const m:number = r.proxy.n; r.revoke();')('check', 0)
+  assert.deepEqual(project(t, source + 'const s:string = p.n; const m:string = r.proxy.n;')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
+  for (const bad of ['new Proxy(1, {})', 'new Proxy({}, {get: 1})', 'Proxy.revocable({}, {}, 2)', 'new Proxy(missing,{})'])
+    project(t, 'const p = ' + bad)('check', 2)
+})
+test('namespace functions share a name with a type alias and check their bodies', t => {
+  const source = 'export namespace Result { export function wrap<T>(value:T): T { return value; } } export type Result<T,E> = T | E; '
+  project(t, source + 'const a: Result<number,string> = Result.wrap(1);')('check', 0)
+  assert.equal(project(t, source + 'const a:string = Result.wrap(1);')('check', 1, '--json').reports[0].code, 2322)
+  project(t, source.replace('return value', 'return missing'))('check', 2)
+  project(t, source.replace('export function', 'function') + 'Result.wrap(1);')('check', 2)
+})
+test('generic payload methods check the declared payload and self predicate', t => {
+  const source = 'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } unwrap():T { return this.value; } id<U>(v:U):U { return v; } } const ok = new Ok<number,string>(1); '
+  project(t, source + 'const a:number = ok.unwrap(); const b:boolean = ok.isOk(); const c:string = ok.id("x");')('check', 0)
+  assert.deepEqual(project(t, source + 'const a:string = ok.unwrap(); const b:string = ok.isOk();')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
+  for (const bad of [source.replace('this.value', 'this.error'), source.replace('true', '1'), source.replace('return v;', 'return 1;'), source.replace('this is Ok', 'this is Missing')])
+    project(t, bad)('check', 2)
+})
+test('generic identity overload is inferred only when the concrete signature misses', t => {
+  const source = 'function pick(x:number):string; function pick<T>(x:T):T; function pick(x:any):any {return x;} '
+  project(t, source + 'const a:string=pick(1); const b:boolean=pick(true);')('check', 0)
+  assert.deepEqual(project(t, source + 'const a:number=pick(1); const b:string=pick(true);')('check', 1, '--json').reports.map(r => r.code), [2322,2322])
+})
+
+test('NodeNext verifies package format and checks type-only re-exports under a source root', t => {
+  const config = waveOptions({module:'NodeNext', moduleResolution:'NodeNext', verbatimModuleSyntax:true, rootDir:'src'})
+  const files = {'package.json':'{"type":"module"}','src/lib.ts':'export type X = number;'}
+  const source = 'export { X } from "./lib.js";'
+  assert.equal(project(t, source, files, config)('check', 1, '--json').reports[0].code, 1205)
+  project(t, source.replace('export', 'export type'), files, config)('check', 0)
+  project(t, source.replace('.js',''), files, config)('check', 2)
+  project(t, source, {...files, 'package.json':'{}'}, config)('check', 2)
+  const out = project(t, 'export { n } from "../lib";', {'lib.ts':'export const n = 1;'}, waveOptions({rootDir:'src'}))('check', 1, '--json')
+  assert.deepEqual(out.reports.map(r => [r.code,r.column]), [[6059,19]])
+})
+test('restricted syntax and control flow options reject violations', t => {
+  const config = waveOptions({erasableSyntaxOnly:true, allowUnusedLabels:false, allowUnreachableCode:false})
+  const source = ['export class Ok<T> { constructor(readonly value:T) {} }',
+    'export function f():number {return 1; return 2;}', 'unused: { const x=1; }'].join('\n')
+  const {reports} = project(t, source, {}, config)('check', 1, '--json')
+  assert.deepEqual(reports.map(r => [r.code,r.column,r.message]), [
+    [1294,34,"This syntax is not allowed when 'erasableSyntaxOnly' is enabled."],
+    [7027,39,'Unreachable code detected.'],[7028,1,'Unused label.']])
+  project(t, 'export function f():number { return 1; }', {}, config)('check', 0)
+})
+test('namespace re-exports count as reads under noUnusedLocals', t => {
+  const files = {'src/lib.ts':'export const n = 1;'}
+  const config = waveOptions({noUnusedLocals:true,verbatimModuleSyntax:true})
+  const source = 'import * as lib from "./lib";'
+  project(t, source + 'export { lib };', files, config)('check', 0)
+  assert.equal(project(t, source, files, config)('check', 1, '--json').reports[0].code, 6133)
+})
+test('a shared this predicate splits both arms of a payload union', t => {
+  const source = [
+    'class Ok<T,E> { constructor(readonly value:T) {} isOk(): this is Ok<T,E> { return true; } }',
+    'class Err<T,E> { constructor(readonly error:E) {} isOk(): this is Ok<T,E> { return false; } }',
+    'type Result<T,E> = Ok<T,E> | Err<T,E>;',
+    'function read(r:Result<number,string>):void {if(r.isOk()){const n:number=r.value;}else{const s:string=r.error;}}'
+  ].join('\n')
+  project(t, source)('check', 0)
+  const bad = source.replace('n:number','n:string').replace('s:string','s:number')
+  assert.deepEqual(project(t, bad)('check', 1, '--json').reports.map(r => r.code), [2322,2322])
+  for (const invalid of [source.replace('Err<T,E>;', 'Err<E,T>;'), source.replace('r.value','r.error'),
+    source.replace('is Ok<T,E> { return false', 'is Err<T,E> { return false')])
+    project(t, invalid)('check', 2)
+})
+test('case-only imports conflict with a default root on case-insensitive volumes', t => {
+  const run = project(t, 'import { n } from "./Lib";', {'src/lib.ts':'export const n=1;'},
+    {...waveOptions({forceConsistentCasingInFileNames:true}), include:undefined})
+  if (!existsSync(join(root, '..', 'TEST', 'run.mjs'))) {
+    run('check', 2)
+    return
+  }
+  const {reports, file} = run('check', 1, '--json')
+  const dir = dirname(file)
+  assert.deepEqual(reports.map(r => [r.code, r.column, r.message]), [[1149, 19,
+    `File name '${dir}/Lib.ts' differs from already included file name '${dir}/lib.ts' only in casing.\n  The file is in the program because:\n    Matched by default include pattern '**/*'\n    Imported via "./Lib" from file '${file}'`]])
+})
+test('void unions allow fallthrough and type-only class aliases require related diagnostics', t => {
+  project(t, 'function f(x:boolean):void|number { if(x)return 1; }', {}, waveOptions({noImplicitReturns:true}))('check', 0)
+  project(t, 'import type { C } from "./lib"; export { C };', {'src/lib.ts':'export class C {}'},
+    waveOptions({verbatimModuleSyntax:true}))('check', 2)
+})
+test('constant guards only contribute reachable exits', t => {
+  const config = waveOptions({noImplicitReturns:true})
+  project(t, 'function f():number {if(true)return 1;} function g():number {if(false){}else{return 2;}}', {}, config)('check', 0)
+  project(t, 'function f(x:boolean):number {if(x)return 1;}', {}, config)('check', 1)
+})
+test('namespace value visibility stays separate from local types and duplicate modifiers fail', t => {
+  project(t, 'export namespace Result { export function f():number{return 1;} } type Result = number;')('check', 0)
+  project(t, 'import type { type A } from "./lib";', {'src/lib.ts':'export type A = number;'}, waveOptions({verbatimModuleSyntax:true}))('check', 2)
 })

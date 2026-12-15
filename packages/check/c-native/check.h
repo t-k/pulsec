@@ -29,6 +29,8 @@ struct Edge {
   Module *target;
   Edge *next;
   bool reexport;
+  const char *case_path;
+  unsigned start;
 };
 typedef struct Report Report;
 struct Report {
@@ -60,6 +62,7 @@ struct Module {
   char *source;
   size_t size;
   bool imported;
+  unsigned incoming;
   bool root, tsx, declaration, is_module, syntax_error, unresolved, unsupported;
   Token *tokens;
   Edge *edges;
@@ -74,6 +77,9 @@ typedef struct {
   Module **files, *by_path[512], *pending, *pending_tail;
   size_t count, capacity;
   bool lint, debugger, floating, json, unsupported_config, skip_lib_check, no_dom, disposable, catch_any, unused_locals, unused_parameters;
+  bool verbatim, isolated, implicit_returns, implicit_override, consistent_case;
+  bool erasable, reject_unreachable, reject_labels;
+  const char *root_dir;
   int error;
   const char *message;
 } Project;

@@ -227,10 +227,11 @@ static Type common_fields(Context *c, Type a, Type b) {
   return make(c, PULSEC_TK_RECORD, "mapped", start, ir->np - start, 0);
 }
 
-typedef enum { ELEMENT, HEAD_REST, MAPPED, BINARY, SHARED_KEYS } Pattern;
+typedef enum { ELEMENT, HEAD_REST, MAPPED, BINARY, SHARED_KEYS, PAYLOAD_UNION } Pattern;
 typedef struct {
   Pattern pattern;
   TypeExpr *expression;
+  Binding *arms[2];
   Token *name, *parameter, *head, *rest, *yes, *no;
   Type head_bound, rest_bound;
   int readonly;
@@ -256,6 +257,27 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
       alias->pattern = SHARED_KEYS;
       return alias;
     }
+    Binding *left = lookup(c, rhs->text, true);
+    if (left && left->payload && is(left->open_params->next, ",") && !is(rhs, param->text) &&
+        !is(rhs, second->text)) {
+      Token *bar = rhs->next->next->next->next->next->next;
+      Token *right = bar->next;
+      Binding *other = lookup(c, right->text, true);
+      if (!is(bar, "|") || !other || other == left || !other->payload || !is(other->open_params->next, ",") ||
+          is(right, param->text) || is(right, second->text))
+        return NULL;
+      for (unsigned i = 0; i < 2; i++) {
+        Token *arg = (i ? right : rhs)->next;
+        if (!is(arg, "<") || !is(arg->next, param->text) || !is(arg->next->next, ",") ||
+            !is(arg->next->next->next, second->text) || !is(arg->next->next->next->next, ">") ||
+            arg->next->next->next->next->next != (i ? end : bar))
+          return NULL;
+      }
+      alias->pattern = PAYLOAD_UNION;
+      alias->arms[0] = left;
+      alias->arms[1] = other;
+      return alias;
+    }
     AliasParser parser = {name, {param, second}, rhs, end, c, false};
     alias->pattern = BINARY;
     alias->expression = alias_expression(&parser, 0, true);
@@ -268,7 +290,14 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
   alias->name = name;
   alias->parameter = param;
   Token *rhs = param->next->next->next;
-  if (is(rhs, "{") && rhs->next == end) {
+  if (is(rhs, param->text) && is(rhs->next, "extends") && is(rhs->next->next, "object") &&
+      is(rhs->next->next->next, "?") && is(rhs->next->next->next->next, "{")) {
+    rhs = rhs->next->next->next->next;
+    if (!is(rhs->next, ":") || !is(rhs->next->next, param->text) || rhs->next->next->next != end)
+      return NULL;
+    alias->recurse = true;
+  }
+  if (is(rhs, "{") && (alias->recurse || rhs->next == end)) {
     Token *key = rhs->child;
     alias->pattern = MAPPED;
     if (is(key, "-") && is(key->next, "readonly")) {
@@ -281,12 +310,22 @@ static GenericAlias *generic_alias(Context *c, Token *name, Token *end) {
     if (!is(key, "[") || !is(key->next, ":"))
       return NULL;
     Token *k = key->child, *value = key->next->next;
+    if (alias->recurse) {
+      if (!is(value, name->text) || !is(value->next, "<") || is(k, name->text))
+        return NULL;
+      value = value->next->next;
+    }
     if (k->kind != WORD || is(k, param->text) || !is(k->next, "in") || !is(k->next->next, "keyof") ||
         !is(k->next->next->next, param->text) || more(k->next->next->next->next, NULL) ||
         !is(value, param->text) || !is(value->next, "[") || !is(value->next->child, k->text) ||
         more(value->next->child->next, NULL))
       return NULL;
     Token *tail = value->next->next;
+    if (alias->recurse) {
+      if (!is(tail, ">"))
+        return NULL;
+      tail = tail->next;
+    }
     return more(is(tail, ";") ? tail->next : tail, NULL) ? NULL : alias;
   }
   if (!is(rhs, param->text) || !is(rhs->next, "extends"))
@@ -360,14 +399,20 @@ static Type instantiate(Context *c, GenericAlias *alias, Type input, unsigned de
     return left == NEVER ? right : right == NEVER ? left : pair(c, left, right, false);
   }
   if (alias->pattern == MAPPED) {
+    if (alias->recurse && ((input >= UNDEFINED && input <= BIGINT) || input == UNKNOWN || ir->literals[input]))
+      return input;
     if (ir->kinds[input] != PULSEC_TK_RECORD || count > LIMIT - ir->np)
       return decline(c);
+    /* Reserve all sibling slots before descending into nested records. */
     unsigned first = ir->np;
+    ir->np += count;
     for (unsigned i = start; i < start + count; i++) {
-      unsigned j = ir->np++;
+      unsigned j = first + i - start;
       ir->keys[j] = ir->keys[i];
       ir->key_names[j] = ir->key_names[i];
-      ir->props[j] = ir->props[i];
+      ir->props[j] = alias->recurse ? instantiate(c, alias, ir->props[i], depth + 1) : ir->props[i];
+      if (!ir->props[j])
+        return decline(c);
       ir->prop_flags[j] = ir->prop_flags[i];
       if (alias->readonly < 0)
         ir->prop_flags[j] &= ~PULSEC_FLAG_READONLY;

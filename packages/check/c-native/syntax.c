@@ -329,9 +329,10 @@ static Token *tree(Lexer *l, char close, unsigned depth) {
 /* The recognizer treats contextual "infer" as a keyword and accepts ASCII
    identifiers only. Retry lint syntax on a same-length view. The original
    token tree remains authoritative for scopes, names and locations. */
-static bool lint_view(Token *head, char *view, bool top, TmtPulseMemory_tape tape) {
+static bool syntax_view(Token *head, char *view, bool top, TmtPulseMemory_tape tape, bool lint) {
   bool changed = false;
-  for (Token *t = head; t->kind != END; t = t->next) {
+  Token *previous = NULL;
+  for (Token *t = head; t->kind != END; previous = t, t = t->next) {
     Token *n = t->next;
     if (top && eq(t->text, "namespace") && n->kind == WORD && eq(n->next->text, "{")) {
       Token *body = n->next;
@@ -352,6 +353,19 @@ static bool lint_view(Token *head, char *view, bool top, TmtPulseMemory_tape tap
         t = body;
         continue;
       }
+    }
+    if (!lint) {
+      /* Parse a labelled block as an identifier statement followed by
+         the original block. The checker verifies the label separately. */
+      if ((!previous || eq(previous->text, ";") || eq(previous->text, "{")) &&
+          t->kind == WORD && eq(n->text, ":") && eq(n->next->text, "{")) {
+        view[n->start] = ';';
+        changed = true;
+      }
+      if (top && eq(t->text, "export") && eq(n->text, "namespace") && n->next->kind == WORD &&
+          eq(n->next->next->text, "{"))
+        memset(view + t->start, ' ', 6);
+      continue;
     }
     if (top && eq(t->text, "class") && n->kind == WORD) {
       Token *body = type_delimiter(n->next, NULL, "{");
@@ -383,7 +397,7 @@ static bool lint_view(Token *head, char *view, bool top, TmtPulseMemory_tape tap
       }
     }
     if (t->child)
-      changed |= lint_view(t->child, view, false, tape);
+      changed |= syntax_view(t->child, view, false, tape, true);
   }
   return changed;
 }
@@ -524,10 +538,10 @@ void parse(Module *m, bool lint) {
         l.tape = ambient_tape(&l, m->tokens);
         state = TmtPulseParser_parse_candidates(l.tape, false, true);
       }
-      if (lint && state.status != 0) {
+      if (state.status != 0 && (lint || (!m->declaration && (strstr(m->source, "namespace") || strchr(m->source, ':'))))) {
         char *view = alloc_zero(&scratch, m->size + 1);
         memcpy(view, l.tape.source, m->size);
-        if (lint_view(m->tokens, view, true, l.tape)) {
+        if (syntax_view(m->tokens, view, true, l.tape, lint)) {
           l.tape.source = (uint8_t *)view;
           l.tape.bindings = alloc_zero(&scratch, 6975 * sizeof(TmtPulseMemory_binding_name));
           state = TmtPulseParser_parse_candidates(l.tape, m->tsx, true);

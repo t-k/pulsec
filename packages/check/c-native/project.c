@@ -235,7 +235,7 @@ static char *value(Json *obj, const char *key) {
 
 typedef struct {
   Json *files, *include, *exclude, *paths;
-  const char *base, *out;
+  const char *base, *out, *module, *target, *resolution;
   bool classic_jsx, factory, fragment;
 } Config;
 static const char *locate(Arena *a, const char *dir, const char *spec, bool config) {
@@ -315,11 +315,13 @@ static bool supported_option(Json *j) {
   }
   if (eq(j->key, "types") || eq(j->key, "lib"))
     return j->kind == '[';
-  if (eq(j->key, "outDir"))
+  if (eq(j->key, "outDir") || eq(j->key, "rootDir"))
     return j->kind == '"';
   if (eq(j->key, "paths"))
     return j->kind == '{';
   const char *bools[] = {
+      "erasableSyntaxOnly", "allowUnusedLabels", "allowUnreachableCode",
+      "verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride", "forceConsistentCasingInFileNames",
       "strict", "useUnknownInCatchVariables", "noUnusedLocals", "noUnusedParameters",
       "skipLibCheck", "removeComments", "sourceMap", "noEmit", "esModuleInterop", "declaration", "allowImportingTsExtensions", NULL};
   for (int i = 0; bools[i]; i++)
@@ -377,6 +379,35 @@ static bool config(Project *p, Config *c, const char *path, int depth) {
   Json *catch_type = get(opts, "useUnknownInCatchVariables");
   if (catch_type)
     p->catch_any = catch_type->kind == 'f';
+  if (!p->lint) {
+    if (value(opts, "rootDir")) {
+      char canonical[PATH_MAX];
+      if (!realpath(join(a, dir, value(opts, "rootDir")), canonical) || !directory(canonical))
+        p->unsupported_config = true;
+      else
+        p->root_dir = format(a, "%s%s", canonical, eq(canonical, "/") ? "" : "/");
+    }
+    if (value(opts, "moduleResolution"))
+      c->resolution = value(opts, "moduleResolution");
+    if (get(opts, "allowUnusedLabels"))
+      p->reject_labels = get(opts, "allowUnusedLabels")->kind == 'f';
+    if (get(opts, "allowUnreachableCode"))
+      p->reject_unreachable = get(opts, "allowUnreachableCode")->kind == 'f';
+    if (get(opts, "erasableSyntaxOnly"))
+      p->erasable = get(opts, "erasableSyntaxOnly")->kind == 't';
+    if (value(opts, "module"))
+      c->module = value(opts, "module");
+    if (value(opts, "target"))
+      c->target = value(opts, "target");
+    const char *keys[] = {"verbatimModuleSyntax", "isolatedModules", "noImplicitReturns", "noImplicitOverride",
+                          "forceConsistentCasingInFileNames"};
+    bool *flags[] = {&p->verbatim, &p->isolated, &p->implicit_returns, &p->implicit_override, &p->consistent_case};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
+      Json *option = get(opts, keys[i]);
+      if (option)
+        *flags[i] = option->kind == 't';
+    }
+  }
   Json *locals = get(opts, "noUnusedLocals"), *params = get(opts, "noUnusedParameters");
   if (locals)
     p->unused_locals = locals->kind == 't';
@@ -487,9 +518,33 @@ static Module *add_canonical(Project *p, const char *real, bool root) {
   p->files[p->count++] = m;
   return m;
 }
-static Module *add(Project *p, const char *path, bool root) {
+static Module *add(Project *p, const char *path, bool root, Edge *edge) {
   char real[PATH_MAX];
-  return realpath(path, real) ? add_canonical(p, real, root) : NULL;
+  if (!realpath(path, real))
+    return NULL;
+  Module *file = add_canonical(p, real, root);
+  if (p->consistent_case && file) {
+    /* Compare the spelling of each requested suffix component. */
+    const char *a = path + strlen(path), *b = real + strlen(real);
+    while (a > path && b > real) {
+      const char *x = a, *y = b;
+      while (x > path && x[-1] != '/') x--;
+      while (y > real && y[-1] != '/') y--;
+      if (a - x == 2 && !strncmp(x, "..", 2))
+        break;
+      if (a - x == b - y && !strncasecmp(x, y, a - x) && strncmp(x, y, a - x)) {
+        if (edge && file->root && !strcasecmp(path, real))
+          edge->case_path = path;
+        else
+          p->unsupported_config = true;
+      }
+      if (x == path || y == real)
+        break;
+      a = x - 1;
+      b = y - 1;
+    }
+  }
+  return file;
 }
 static bool walk(Project *p, Config *c, const char *dir, int depth) {
   if (depth > 80)
@@ -587,7 +642,13 @@ static void resolve_edge(Project *p, Config *config, Module *m, Edge *edge) {
       target = locate(a, dir, edge->spec, false);
   }
   if (target)
-    edge->target = add(p, target, false);
+    edge->target = add(p, target, false, edge);
+  if (edge->target && p->consistent_case) {
+    edge->target->incoming++;
+    if (edge->case_path && (config->include || config->files || config->paths ||
+        (config->module && !strcasecmp(config->module, "nodenext"))))
+      m->unsupported = true;
+  }
   if (!edge->target)
     m->unresolved = true;
   else if (p->floating && !edge->target->imported) {
@@ -627,6 +688,7 @@ static void discover(const Project *p, Module *m) {
       continue;
     }
     Edge *edge = NEW(a, Edge);
+    edge->start = r[3] - 1;
     edge->spec = format(a, "%.*s", (int)(r[4] - r[3]), m->source + r[3]);
     *tail = edge;
     tail = &edge->next;
@@ -698,10 +760,16 @@ bool load_project(Project *p, const char *path) {
   Config c = {0};
   if (!config(p, &c, real, 0))
     return false;
+  bool node_esm = p->verbatim && c.module && !strcasecmp(c.module, "nodenext");
+  if (node_esm && c.resolution && strcasecmp(c.resolution, "nodenext"))
+    p->unsupported_config = true;
+  if (p->verbatim && ((!c.module && !c.target) || (c.module &&
+      (!strcasecmp(c.module, "commonjs") || !strcasecmp(c.module, "node16")))))
+    p->unsupported_config = true;
   if (!p->lint && ((c.fragment && !c.factory) || (c.factory && !c.classic_jsx)))
     p->unsupported_config = true;
   for (Json *j = c.files ? c.files->child : NULL; j; j = j->next)
-    if (!add(p, j->value, true))
+    if (!add(p, j->value, true, NULL))
       return false;
   size_t explicit_count = p->count;
   if (!c.include && !c.files && !walk(p, &c, parent(a, real), 0))
@@ -710,7 +778,7 @@ bool load_project(Project *p, const char *path) {
     const char *pattern = j->value;
     const char *wild = strpbrk(pattern, "*?");
     if (!wild && regular(pattern)) {
-      if (!matches(c.exclude, pattern) && !add(p, pattern, true))
+      if (!matches(c.exclude, pattern) && !add(p, pattern, true, NULL))
         return false;
       continue;
     }
@@ -738,6 +806,23 @@ bool load_project(Project *p, const char *path) {
       continue;
     }
     Module *m = p->files[i++];
+    if (p->root_dir && m->root && !m->declaration && strncmp(p->root_dir, m->path, strlen(p->root_dir)))
+      p->unsupported_config = true;
+    if (node_esm && !ends(m->path, ".mts")) {
+      const char *dir = parent(a, m->path);
+      for (;;) {
+        const char *pkg = join(a, dir, "package.json");
+        if (regular(pkg) || eq(dir, "/")) {
+          const char *kind = value(read_json(a, pkg), "type");
+          if (!kind || !eq(kind, "module"))
+            m->unsupported = true;
+          break;
+        }
+        dir = parent(a, dir);
+      }
+    }
+    if (p->verbatim && ends(m->path, ".cts"))
+      m->unsupported = true;
     if (!m->root)
       discover(p, m);
     if (!m->source)
@@ -751,6 +836,8 @@ bool load_project(Project *p, const char *path) {
       edges = edges->next;
       if (!p->lint || !edge->reexport)
         resolve_edge(p, &c, m, edge);
+      if (node_esm && (edge->spec[0] != '.' || (!ends(edge->spec, ".js") && !ends(edge->spec, ".d.ts"))))
+        m->unsupported = true;
       edge->next = m->edges;
       m->edges = edge;
     }

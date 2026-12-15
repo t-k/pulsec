@@ -43,7 +43,7 @@ typedef struct {
   Type array_input[LIMIT];
   Type constraint[LIMIT], suffix[LIMIT], overload[LIMIT], narrowed[LIMIT];
   bool assertion[LIMIT], const_object[LIMIT];
-  Token *generic[LIMIT];
+  Token *generic[LIMIT], *receiver_target[LIMIT];
   Module *owner[LIMIT];
   bool strings[LIMIT], literals[LIMIT], array_guard[LIMIT];
   bool space[LIMIT], constructor[LIMIT], prototype[LIMIT], rest[LIMIT];
@@ -76,7 +76,8 @@ struct Binding {
   Binding *next, *variable;
   Module *module;
   Token *declaration, *import_keyword, *literal, *open_params, *payload;
-  bool namespace_import, binary_import;
+  bool namespace_import, binary_import, local_class, type_only_value;
+  struct Field *methods;
 };
 typedef struct Refinement Refinement;
 struct Refinement {
@@ -110,7 +111,8 @@ struct Context {
   Token *fresh_read;
   Type fresh_value;
   Type result, *inferred, pending_overload;
-  bool *failed_return;
+  bool *failed_return, *saw_return;
+  Token *function_name;
   bool in_function, async, loop, generator, derived, in_switch;
   unsigned depth;
 };
@@ -395,7 +397,7 @@ typedef struct Field Field;
 struct Field {
   const char *key;
   Type value;
-  bool optional;
+  uint8_t flags;
   Field *next;
 };
 static Type fields_record(Context *c, Field *fields, const char *name) {
@@ -408,7 +410,7 @@ static Type fields_record(Context *c, Field *fields, const char *name) {
     ir->key_names[i] = f->key;
     ir->keys[i] = i + 1;
     ir->props[i] = f->value;
-    ir->prop_flags[i] = f->optional ? PULSEC_FLAG_OPTIONAL : 0;
+    ir->prop_flags[i] = f->flags;
     for (unsigned j = 0; j < i; j++)
       if (eq(f->key, ir->key_names[j])) {
         ir->keys[i] = ir->keys[j];
@@ -455,7 +457,8 @@ static Type record(Context *c, Token *token, bool literal) {
   for (Token *t = token->child; more(t, NULL);) {
     Token *name = t;
     t = t->next;
-    if (!literal && is(name, "readonly") && c->project->lint) {
+    bool readonly = !literal && is(name, "readonly") && (c->project->lint || t->kind == WORD);
+    if (readonly) {
       name = t;
       t = t->next;
     }
@@ -511,7 +514,11 @@ static Type record(Context *c, Token *token, bool literal) {
       if (eq(f->key, name->text))
         return unmodeled(c);
     Field *f = NEW(c->scratch, Field);
-    *f = (Field){name->text, type, optional, fields};
+    if (readonly && params && !c->project->lint)
+      return decline(c);
+    uint8_t flags = (optional ? PULSEC_FLAG_OPTIONAL : 0) |
+                    (readonly && !c->project->lint ? PULSEC_FLAG_READONLY : 0);
+    *f = (Field){name->text, type, flags, fields};
     fields = f;
     t = is(end, ",") || is(end, ";") ? end->next : end;
   }
@@ -556,9 +563,8 @@ static Type transform(Context *c, Type id, const char *op, unsigned depth) {
 #include "generics.h"
 #include "bounded.h"
 
-/* A class with just an empty constructor and a readonly parameter
-   property has a complete structural instance type. Keep the constructor
-   separate so it cannot escape as an ordinary function. */
+/* Lower the readonly constructor property, direct accessors, identity
+   methods and receiver predicates. Keep constructors out of value calls. */
 static bool payload_class(Context *c, Token *name, Token *body) {
   Token *first = name->next->next, *last_param = first;
   if (is(first->next, ","))
@@ -569,16 +575,86 @@ static bool payload_class(Context *c, Token *name, Token *body) {
     return false;
   Token *ctor = body->child, *args = ctor->next;
   if (!is(ctor, "constructor") || !is(args, "(") || !is(args->next, "{") ||
-      more(args->next->child, NULL) || more(args->next->next, NULL) || !is(args->child, "readonly"))
+      more(args->next->child, NULL) || !is(args->child, "readonly"))
     return false;
   Token *field = args->child->next, *param = field->next->next;
   if (field->kind != WORD || is(field, "constructor") || field->text[0] == '#' || !is(field->next, ":") ||
       (!is(param, first->text) && !is(param, last_param->text)) || more(param->next, NULL))
     return false;
+  Field *methods = NULL;
+  for (Token *key = args->next->next; more(key, NULL);) {
+    if (key->kind != WORD || is(key, "constructor") || is(key, field->text) || key->text[0] == '#')
+      return false;
+    for (Field *prev = methods; prev; prev = prev->next)
+      if (eq(prev->key, key->text))
+        return false;
+    Token *params = key->next, *generic = NULL;
+    if (is(params, "<")) {
+      generic = params->next;
+      if (!local_parameter(c, generic) || is(generic, first->text) || is(generic, last_param->text) ||
+          !is(generic->next, ">"))
+        return false;
+      params = generic->next->next;
+    }
+    if (!is(params, "(") || !is(params->next, ":"))
+      return false;
+    Token *ret = params->next->next, *block = signature_end(params->next, NULL);
+    if (!is(block, "{"))
+      return false;
+    Type fn;
+    if (generic) {
+      Context method = *c;
+      method.scope = c->env;
+      bind(&method, generic, PARAM, true, false);
+      if (!is(ret, generic->text) || ret->next != block || params->child->kind != WORD ||
+          !is(params->child->next, ":") || !is(params->child->next->next, generic->text) ||
+          more(params->child->next->next->next, NULL))
+        return false;
+      fn = function(&method, params, ret, block, false, false);
+    } else {
+      if (more(params->child, NULL) || !is(block->child, "return"))
+        return false;
+      Token *expr = block->child->next, *stop = statement_end(block->child, NULL);
+      if (more(stop, NULL) && (!is(stop, ";") || more(stop->next, NULL)))
+        return false;
+      if (is(ret, param->text) && ret->next == block && is(expr, "this") && is(expr->next, ".") &&
+          is(expr->next->next, field->text) && expr->next->next->next == stop)
+        fn = PARAM;
+      else if (is(ret, "this") && is(ret->next, "is") && is(ret->next->next->next, "<")) {
+        Token *target = ret->next->next;
+        Binding *other = lookup(c, target->text, true);
+        if (is(target, first->text) || is(target, last_param->text) ||
+            (!is(target, name->text) && (!other || !other->payload ||
+             is(other->open_params->next, ",") != (first != last_param))))
+          return false;
+        Token *arg = ret->next->next->next->next;
+        if (!is(arg, first->text))
+          return false;
+        if (first != last_param) {
+          if (!is(arg->next, ",") || !is(arg->next->next, last_param->text))
+            return false;
+          arg = arg->next->next;
+        }
+        if (!is(arg->next, ">") || arg->next->next != block || expression(c, expr, stop) != BOOLEAN)
+          return false;
+        fn = callable(c, BOOLEAN, NULL, 0);
+        if (fn)
+          c->ir->receiver_target[fn] = is(target, name->text) ? field : other->payload;
+      } else
+        return false;
+    }
+    if (!fn)
+      return false;
+    Field *member = NEW(c->scratch, Field);
+    *member = (Field){key->text, fn, false, methods};
+    methods = member;
+    key = block->next;
+  }
   Binding *alias = bind(c, name, BAD, true, false);
   Binding *value = bind(c, name, BAD, false, false);
   if (!alias || !value)
     return false;
+  alias->methods = value->methods = methods;
   alias->payload = value->payload = field;
   alias->open_params = value->open_params = first;
   return true;
@@ -608,9 +684,18 @@ static Type payload_instance(Context *c, Binding *cls, Token *start, Token *end,
   }
   if (payload < BOOLEAN || payload > STR)
     return decline(c);
-  Type id = fields_record(c, &(Field){field->text, payload, false, NULL}, cls->name);
-  if (id)
+  Field *methods = NULL;
+  for (Field *f = cls->methods; f; f = f->next) {
+    Type fn = f->value == PARAM ? callable(c, payload, NULL, 0) : f->value;
+    Field *member = NEW(c->scratch, Field);
+    *member = (Field){f->key, fn, false, methods};
+    methods = member;
+  }
+  Type id = fields_record(c, &(Field){field->text, payload, false, methods}, cls->name);
+  if (id) {
     c->ir->prop_flags[c->ir->a[id]] |= PULSEC_FLAG_READONLY;
+    c->ir->receiver_target[id] = field;
+  }
   return id;
 }
 
@@ -903,6 +988,14 @@ static Type read_type(Context *c, Token *t, Token *end) {
       if (!c->project->lint && c->ir->aliases[alias->type]) {
         GenericAlias *def = c->ir->aliases[alias->type];
         Token *comma = type_delimiter(arg, tail, ",");
+        if (def->pattern == PAYLOAD_UNION) {
+          Type a = payload_instance(c, def->arms[0], arg, tail, NULL);
+          Type b = payload_instance(c, def->arms[1], arg, tail, NULL);
+          Type family = pair(c, a, b, false);
+          if (family)
+            c->ir->receiver_target[family] = def->name;
+          return family;
+        }
         if (def->pattern == BINARY || def->pattern == SHARED_KEYS) {
           if (comma == tail || type_delimiter(comma->next, tail, ",") != tail)
             return decline(c);
@@ -1253,6 +1346,24 @@ static bool parameters(Context *inner, Token *params, Type *args, unsigned *coun
   return read_parameters(inner, params, args, count, optional, false);
 }
 
+static void fallthrough(Context *c, Token *at, Type result, bool annotated, bool saw_return) {
+  if (result == VOID)
+    return;
+  if (!c->project->implicit_returns || !at || !result || result == NEVER || c->generator) {
+    unmodeled(c);
+    return;
+  }
+  if (result == ANY || result == UNDEFINED ||
+      (c->ir->kinds[result] == PULSEC_TK_UNION && assignable(c->ir, VOID, result)))
+    return;
+  if (annotated && !saw_return)
+    diagnostic(c, at, 2355, NULL, "A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.");
+  else if (annotated && !assignable(c->ir, UNDEFINED, result))
+    diagnostic(c, at, 2366, NULL, "Function lacks ending return statement and return type does not include 'undefined'.");
+  else
+    diagnostic(c, at, 7030, NULL, "Not all code paths return a value.");
+}
+
 static Type function(Context *c, Token *params, Token *result, Token *end, bool async, bool signature) {
   Context inner = *c;
   inner.scope = c->env;
@@ -1284,7 +1395,8 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
     track_parameters(&inner, params);
     if (!is(end, "{"))
       return unmodeled(c);
-    bool failed = false;
+    bool failed = false, saw_return = false;
+    inner.saw_return = &saw_return;
     inner.failed_return = &failed;
     Type inferred = BAD;
     inner.inferred = result ? NULL : &inferred;
@@ -1297,13 +1409,16 @@ static Type function(Context *c, Token *params, Token *result, Token *end, bool 
     }
     inner.function_body = end->child;
     bool complete = statements(&inner, end->child, NULL);
-    if (!complete && inner.result != VOID)
-      unmodeled(c);
+    if (!complete && result)
+      fallthrough(&inner, result, inner.result, true, saw_return);
     if (failed && !async)
       return unmodeled(c);
     if (!result && inferred) {
-      if (!complete && inferred != VOID)
-        unmodeled(c);
+      if (!complete && inferred != VOID) {
+        fallthrough(&inner, c->function_name, inferred, false, saw_return);
+        if (c->project->implicit_returns && inferred != UNDEFINED)
+          inferred = pair(c, inferred, UNDEFINED, false);
+      }
       ret = inferred;
     }
   }
@@ -1432,6 +1547,11 @@ static Type call(Context *c, Type fn, Token *args) {
     for (Type sig = ir->overload[fn]; sig; sig = ir->overload[sig]) {
       if (count > ir->b[sig] || count + ir->optional[sig] < ir->b[sig])
         continue;
+      if (count == 1 && ir->b[sig] == 1 && ir->elements[ir->a[sig]] == PARAM && returns(ir, sig) == PARAM) {
+        if (!ir->constraint[sig] || assignable(ir, values[0], ir->constraint[sig]))
+          selected = values[0];
+        continue;
+      }
       unsigned i = 0;
       while (i < count && assignable(ir, values[i], ir->elements[ir->a[sig] + i]))
         i++;
@@ -1589,6 +1709,21 @@ static Type forward_signature(Context *c, Token *name) {
   return unmodeled(c);
 }
 
+/* Empty handlers preserve the target surface. Traps require contextual
+   signatures and cannot be treated as ordinary object properties. */
+static Type proxy_target(Context *c, Token *args, bool revocable) {
+  Token *comma = find(args->child, NULL, ","), *handler = comma->next;
+  if (!is(comma, ",") || !is(handler, "{") || more(handler->child, NULL) || more(handler->next, NULL))
+    return decline(c);
+  Type target = expression(c, args->child, comma);
+  if (c->ir->kinds[target] != PULSEC_TK_RECORD)
+    return decline(c);
+  if (!revocable)
+    return target;
+  Field revoke = {"revoke", callable(c, VOID, NULL, 0), false, NULL};
+  return fields_record(c, &(Field){"proxy", target, false, &revoke}, "Revocable");
+}
+
 static Type atom(Context *c, Token *t, Token **rest, Token *end) {
   *rest = t->next;
   if (t->kind == NUMBER)
@@ -1686,8 +1821,19 @@ static Type atom(Context *c, Token *t, Token **rest, Token *end) {
       c->ir->prototype[fn] = true;
     return fn;
   }
+  if (!c->project->lint && is(t, "Proxy") && is(t->next, ".") && is(t->next->next, "revocable") &&
+      is(t->next->next->next, "(") && !lexical_declaration(c, t)) {
+    Token *args = t->next->next->next;
+    *rest = args->next;
+    return proxy_target(c, args, true);
+  }
   if (is(t, "new")) {
     Token *name = t->next, *args = name->next;
+    if (!c->project->lint && is(name, "Proxy") && is(args, "(") && !lookup(c, name->text, false) &&
+        !lexical_declaration(c, name)) {
+      *rest = args->next;
+      return proxy_target(c, args, false);
+    }
     Binding *ctor = lookup(c, name->text, false);
     if (ctor && ctor->payload) {
       Token *close = is(args, "<") ? type_delimiter(args->next, end, ">") : NULL;
@@ -2417,7 +2563,8 @@ static Type expr(Context *c, Token *t, Token *end) {
     if (is(body, "{")) {
       if (more(body->next, end))
         return unmodeled(c);
-      bool failed = false;
+      bool failed = false, saw_return = false;
+      inner.saw_return = &saw_return;
       inner.inferred = annotated ? NULL : &ret;
       inner.failed_return = &failed;
       inner.result = expected;
@@ -2429,8 +2576,11 @@ static Type expr(Context *c, Token *t, Token *end) {
         ret = expected;
       if (!ret && !annotated)
         ret = VOID;
-      if (!complete && ret != VOID)
-        unmodeled(c);
+      if (!complete && ret != VOID) {
+        fallthrough(&inner, annotated ? params->next->next : params, ret, annotated, saw_return);
+        if (!annotated && c->project->implicit_returns && ret != UNDEFINED)
+          ret = pair(c, ret, UNDEFINED, false);
+      }
     } else {
       ret = expression(&inner, body, end);
       if (annotated && c->project->lint && is(params->next->next->next, "is"))
@@ -3524,6 +3674,26 @@ static Type exported(Context *c, Module *m, Token *name, bool alias) {
   return unmodeled(c);
 }
 static bool direct_export(Module *, Token *);
+
+/* Class and value declarations may share the type's public name. */
+static bool type_only_export(Module *m, Token *name) {
+  bool type = false;
+  for (Token *t = m->tokens; more(t, NULL); t = t->next) {
+    if (!is(t, "export"))
+      continue;
+    Token *kind = t->next;
+    if (is(kind, "declare"))
+      kind = kind->next;
+    if (is(kind, "async") || is(kind, "abstract"))
+      kind = kind->next;
+    if (!is(kind->next, name->text))
+      continue;
+    if (!is(kind, "type") && !is(kind, "interface"))
+      return false;
+    type = true;
+  }
+  return type;
+}
 static void imports(Context *c, Token *keyword, Token *end) {
   Token *t = keyword->next;
   bool alias = is(t, "type");
@@ -3532,7 +3702,7 @@ static void imports(Context *c, Token *keyword, Token *end) {
   if (!c->project->lint && !alias && is(t, "*") && is(t->next, "as")) {
     Token *name = t->next->next, *path = name->next->next;
     Module *target = namespace_module(c->origin, name, false);
-    if (c->depth != 1 || c->usage || !is(name->next, "from") || path->kind != STRING || path->next != end ||
+    if (c->depth != 1 || !is(name->next, "from") || path->kind != STRING || path->next != end ||
         !target || target == c->origin || !target->is_module || lookup(c, name->text, true)) {
       decline(c);
       return;
@@ -3540,8 +3710,10 @@ static void imports(Context *c, Token *keyword, Token *end) {
     /* Only the namespace identity can be re-exported. A use that needs
        its value or a concrete member must still go through lowering. */
     Binding *ns = bind(c, name, BAD, false, false);
-    if (ns)
+    if (ns) {
       ns->namespace_import = true;
+      track_usage(c, ns, name, false);
+    }
     bind(c, name, BAD, true, false);
     return;
   }
@@ -3569,11 +3741,22 @@ static void imports(Context *c, Token *keyword, Token *end) {
     return;
   }
   for (Token *n = t->child; more(n, NULL);) {
+    if (!c->project->lint && alias && is(n, "type")) {
+      decline(c);
+      return;
+    }
     bool type = alias || is(n, "type");
     if (is(n, "type"))
       n = n->next;
     Token *local = is(n->next, "as") ? n->next->next : n;
     Module *source_module = c->project->lint && !e->target->syntax_error ? star_source(e->target, n) : e->target;
+    if (!c->project->lint && !source_module->syntax_error && type_only_export(source_module, n)) {
+      if (c->project->verbatim && !type)
+        diagnostic(c, n, 1484, NULL, format(&c->m->arena,
+            "'%s' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.", n->text));
+      if (c->project->verbatim || c->project->isolated || is(type_declaration(source_module, n), "interface"))
+        type = true;
+    }
     if (!c->project->lint && !c->usage && !source_module->syntax_error) {
       Token *decl = type_declaration(source_module, n);
       if (decl && direct_export(source_module, n)) {
@@ -3604,6 +3787,8 @@ static void imports(Context *c, Token *keyword, Token *end) {
     }
     Type value = exported(c, source_module, n, type);
     Binding *imported = bind(c, local, value, type, false);
+    if (imported && type && (c->project->verbatim || c->project->isolated))
+      imported->type_only_value = !type_only_export(source_module, n);
     if (imported && c->usage && c->project->unused_locals) {
       if (c->ir->constructor[value] || c->ir->aliases[value] || lookup(c, local->text, !type))
         decline(c);
@@ -3648,6 +3833,25 @@ static void imports(Context *c, Token *keyword, Token *end) {
   }
 }
 static void narrow(Context *c, Token *test, bool yes) {
+  /* Only a common zero-argument predicate on both variants can split
+     the receiver. Match declarations by identity, not by method name. */
+  if (is(test->next, ".") && test->next->next->kind == WORD && is(test->next->next->next, "(") &&
+      !more(test->next->next->next->child, NULL) && !more(test->next->next->next->next, NULL)) {
+    Binding *input = lookup(c, test->text, false);
+    IR *ir = c->ir;
+    if (input && !input->mutable && ir->kinds[input->type] == PULSEC_TK_UNION && ir->receiver_target[input->type]) {
+      Type a = ir->elements[ir->a[input->type]], b = ir->elements[ir->a[input->type] + 1];
+      const char *key = test->next->next->text;
+      Token *target = ir->receiver_target[property(ir, a, key)];
+      if (target && target == ir->receiver_target[property(ir, b, key)] &&
+          (target == ir->receiver_target[a] || target == ir->receiver_target[b])) {
+        input->read = true;
+        c->scope = c->env;
+        bind(c, test, yes == (target == ir->receiver_target[a]) ? a : b, false, false);
+        return;
+      }
+    }
+  }
   /* Only split a closed two-member primitive union. A general predicate
      needs intersection and exclusion, not replacement of the argument. */
   if (is(test->next, "(") && !more(test->next->next, NULL)) {
@@ -4067,6 +4271,7 @@ static Token *declaration(Context *c, Token *t, Token *end, bool ambient) {
   Token *name = generator ? t->next->next : t->next, *params = name->next;
   Context local = *c;
   local.generator = generator;
+  local.function_name = name;
   if (!c->in_function)
     local.globals = c->env;
   if (generator)
@@ -4215,6 +4420,25 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       t = t->next;
       continue;
     }
+    if (p->reject_unreachable && exits) {
+      if (!is(t, "return") && !is(t, "throw"))
+        decline(c);
+      else
+        diagnostic(c, t, 7027, NULL, "Unreachable code detected.");
+    }
+    if (p->reject_unreachable && (is(t, "break") || is(t, "continue") || is(t, "while") || is(t, "do") ||
+        (is(t, "if") && is(t->next, "(") && (is(t->next->child, "true") || is(t->next->child, "false")))))
+      decline(c);
+    if (p->reject_labels && t->kind == WORD && is(t->next, ":") && is(t->next->next, "{")) {
+      Token *body = t->next->next;
+      if (mentions(body->child, NULL, t))
+        decline(c);
+      else
+        diagnostic(c, t, 7028, NULL, "Unused label.");
+      exits |= statements(c, body->child, NULL);
+      t = body->next;
+      continue;
+    }
     bool exported_decl = is(t, "export");
     if (exported_decl)
       t = t->next;
@@ -4259,7 +4483,7 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
     }
     if (!p->lint && exported_decl && (is(t, "{") || (is(t, "type") && is(name, "{")))) {
       Token *stop = statement_end(t, end);
-      if (c->parent->depth || !reexports(c, is(t, "{") ? t : name, stop, &published))
+      if (c->parent->depth || !reexports(c, is(t, "{") ? t : name, stop, &published, is(t, "type")))
         decline(c);
       t = after(stop);
       continue;
@@ -4287,6 +4511,43 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       t = name->next->next;
       continue;
     }
+    if (!p->lint && !ambient && is(t, "namespace") && is(name->next, "{")) {
+      Context scope = *c;
+      scope.scope = c->env;
+      scope.depth++;
+      scope.block = name->next->child;
+      Field *members = NULL;
+      if (c->depth != 1 || c->usage || ((p->verbatim || p->isolated) && !c->origin->is_module))
+        decline(c);
+      for (Token *part = scope.block; more(part, NULL);) {
+        if (!is(part, "export") || !is(part->next, "function") || part->next->next->kind != WORD) {
+          decline(c);
+          break;
+        }
+        Token *key = part->next->next;
+        part = declaration(&scope, part->next, NULL, false);
+        if (scope.pending_overload)
+          continue;
+        Binding *member = lookup(&scope, key->text, false);
+        if (!member || !member->type) {
+          decline(c);
+          break;
+        }
+        Field *field = NEW(c->scratch, Field);
+        *field = (Field){key->text, member->type, false, members};
+        members = field;
+      }
+      if (!members || scope.pending_overload)
+        decline(c);
+      if (p->erasable)
+        diagnostic(c, name, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+      Type ns = fields_record(c, members, name->text);
+      for (unsigned i = 0; i < c->ir->b[ns]; i++)
+        c->ir->prop_flags[c->ir->a[ns] + i] |= PULSEC_FLAG_READONLY;
+      bind(c, name, ns, false, false);
+      t = name->next->next;
+      continue;
+    }
     if (p->lint && is(t, "namespace") && is(name->next, "{")) {
       statements(c, name->next->child, NULL);
       t = name->next->next;
@@ -4308,14 +4569,19 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       Token *body = type_delimiter(name->next, end, "{");
       if (!payload_class(c, name, body))
         decline(c);
+      else if (p->erasable)
+        diagnostic(c, body->child->next->child, 1294, NULL, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
       t = body->next;
       continue;
     }
-    if (!p->lint && !ambient && is(t, "class") && is(name->next, "{")) {
+    if (!p->lint && !ambient && is(t, "class") && (is(name->next, "{") ||
+        (is(name->next, "extends") && is(name->next->next->next, "{")))) {
       Type instance = class_instance(c, name, false);
       bind(c, name, instance, true, false);
-      bind(c, name, class_constructor(c, instance), false, false);
-      t = name->next->next;
+      Binding *ctor = bind(c, name, class_constructor(c, instance), false, false);
+      if (ctor && instance)
+        ctor->local_class = true;
+      t = is(name->next, "{") ? name->next->next : name->next->next->next->next;
       continue;
     }
     if (is(t, "interface") || is(t, "class")) {
@@ -4482,6 +4748,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       }
       Binding *left = NULL, *right = NULL;
       bool done = branch(&yes, body, stop, &left);
+      bool constant = p->implicit_returns && !more(name->child->next, NULL);
+      bool always = constant && is(name->child, "true"), never = constant && is(name->child, "false");
       bool jumps = !p->lint && ((c->loop && is(body, "continue")) ||
                                ((c->in_switch || c->loop) && is(body, "break")));
       t = stop;
@@ -4522,11 +4790,12 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
         bool other = branch(&no, body, stop, &right);
         if (p->lint && !done && !other)
           join_assignments(c, left, right);
-        exits |= done && other;
+        exits |= always ? done : never ? other : done && other;
         if (done != other)
           c->env = done ? no.env : yes.env;
         t = stop;
       } else if (done || jumps) {
+        exits |= always && done;
         c->env = no.env;
         c->refinements = no.refinements;
       } else if (p->lint) {
@@ -4871,6 +5140,8 @@ static bool block_statements(Context *outer, Token *t, Token *end, Binding **out
       if (!exported_decl)
         track_usage(c, var, name, false);
     } else if (is(t, "return")) {
+      if (c->saw_return)
+        *c->saw_return = true;
       if (!c->in_function)
         unmodeled(c);
       if (p->lint) {
@@ -5054,6 +5325,30 @@ void check_module(const Project *p, Module *m, Arena *scratch) {
   Binding *usage = NULL;
   if (!p->lint && !p->unsupported_config && (p->unused_locals || p->unused_parameters))
     c.usage = &usage;
+  if (p->root_dir || p->consistent_case) {
+    for (Edge *e = m->edges; e; e = e->next) {
+      if (!e->target)
+        continue;
+      bool outside = p->root_dir && !e->target->declaration &&
+                     strncmp(e->target->path, p->root_dir, strlen(p->root_dir));
+      if (!outside && !e->case_path)
+        continue;
+      Token *path = m->tokens;
+      while (more(path, NULL) && path->start != e->start)
+        path = path->next;
+      if (path->kind != STRING || (e->case_path && (outside || e->target->incoming != 1 || m->unsupported)))
+        decline(&c);
+      else if (e->case_path)
+        diagnostic(&c, path, 1149, NULL, format(&m->arena,
+            "File name '%s' differs from already included file name '%s' only in casing.\n"
+            "  The file is in the program because:\n    Matched by default include pattern '**/*'\n"
+            "    Imported via %s from file '%s'", e->case_path, e->target->path, path->text, m->path));
+      else
+        diagnostic(&c, path, 6059, NULL, format(&m->arena,
+            "File '%s' is not under 'rootDir' '%.*s'. 'rootDir' is expected to contain all source files.",
+            e->target->path, (int)strlen(p->root_dir) - 1, p->root_dir));
+    }
+  }
   statements(&c, m->tokens, NULL);
   if (!m->unsupported)
     unused_diagnostics(&c, usage);
