@@ -55,6 +55,30 @@ static bool matching_parameters(Token *a, Token *b) {
   return a == end && b == other && is(end, ">") && is(other, ">");
 }
 
+/* With explicit class arguments a single interface may add trailing
+   defaults without changing the substitution. Only accept empty objects. */
+static bool adds_empty_defaults(Token *base, Token *extra) {
+  if (!is(base, "<") || !is(extra, "<"))
+    return false;
+  bool defaults = false;
+  for (Token *a = base->next, *b = extra->next; a->kind == WORD && b->kind == WORD; a = a->next, b = b->next) {
+    if (!is(b, a->text))
+      return false;
+    a = a->next;
+    b = b->next;
+    if (is(b, "=") && is(b->next, "{") && !more(b->next->child, NULL)) {
+      defaults = true;
+      b = b->next->next;
+    } else if (defaults)
+      return false;
+    if (is(a, ">"))
+      return defaults && is(b, ">");
+    if (!is(a, ",") || !is(b, ","))
+      return false;
+  }
+  return false;
+}
+
 static bool public_declaration(Module *owner, Token *decl) {
   for (Token *t = owner->tokens; more(t, NULL); t = t->next) {
     if (!is(t, "export"))
@@ -104,7 +128,10 @@ static Type merge_interfaces(Context *c, Token *name, Type own) {
     if (!r)
       break;
     Token *head = r->token->next->next;
-    if (published != public_declaration(c->origin, r->token) || !matching_parameters(s.type->next->next, head))
+    Token *base = s.type->next->next;
+    if (published != public_declaration(c->origin, r->token) ||
+        (!matching_parameters(base, head) && !(c->origin->declaration && s.interfaces == 1 &&
+          is(s.type, "class") && adds_empty_defaults(base, head))))
       return decline(c);
     if (is(head, "<"))
       head = type_delimiter(head->next, NULL, ">")->next;

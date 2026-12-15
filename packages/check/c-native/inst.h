@@ -59,7 +59,7 @@ static Type publish_instance(Context *c, Instance *entry, Type result) {
   IR *ir = c->ir;
   if (entry->placeholder) {
     Type id = entry->placeholder;
-    if (!ir->indexed_fields[result] && ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
+    if (!ir->indexed_fields[result] && !callable_record(ir, result) && ir->kinds[result] != PULSEC_TK_RECORD && ir->kinds[result] != PULSEC_TK_ARRAY &&
         ir->kinds[result] != PULSEC_TK_FUNCTION && ir->kinds[result] != PULSEC_TK_UNION)
       return decline(c);
     ir->polymorphic[id] |= ir->polymorphic[result];
@@ -115,6 +115,34 @@ static Type instantiate_method(Context *local, Type fn, Token *start, Token *par
   return it->result;
 }
 
+typedef struct ProtocolArgs {
+  unsigned tag;
+  Type item, completion, next;
+} ProtocolArgs;
+
+static Type protocol_type(Context *c, Token *name, unsigned tag, Token *arg, Token *comma, Token *end) {
+  Token *split = type_delimiter(comma->next, end, ",");
+  if (split != end && type_delimiter(split->next, end, ",") != end)
+    return decline(c);
+  Type item = annotation(c, arg, comma);
+  Type completion = annotation(c, comma->next, split);
+  Type next = split == end ? BAD : annotation(c, split->next, end);
+  if (!item || !completion || (split != end && !next))
+    return decline(c);
+  IR *ir = c->ir;
+  for (Type id = FIRST_LOCAL; id < ir->count; id++) {
+    ProtocolArgs *p = ir->protocol[id];
+    if (p && p->tag == tag && p->item == item && p->completion == completion && p->next == next)
+      return id;
+  }
+  Type id = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
+  if (id) {
+    ir->protocol[id] = NEW(c->scratch, ProtocolArgs);
+    *ir->protocol[id] = (ProtocolArgs){tag, item, completion, next};
+  }
+  return id;
+}
+
 /* A failed structural comparison does not establish disjointness if a
    nested member is still an opaque application. Visit each graph node once. */
 static bool unresolved_graph(IR *ir, Type id, bool *seen, unsigned depth, bool include_slots) {
@@ -145,6 +173,12 @@ static bool unresolved_graph(IR *ir, Type id, bool *seen, unsigned depth, bool i
         return true;
     break;
   case PULSEC_TK_NOMINAL:
+    if (ir->protocol[id]) {
+      ProtocolArgs *p = ir->protocol[id];
+      return unresolved_graph(ir, p->item, seen, depth + 1, include_slots) ||
+             unresolved_graph(ir, p->completion, seen, depth + 1, include_slots) ||
+             unresolved_graph(ir, p->next, seen, depth + 1, include_slots);
+    }
     if (ir->weak_key[id])
       return unresolved_graph(ir, ir->weak_key[id], seen, depth + 1, include_slots) ||
              unresolved_graph(ir, ir->weak_value[id], seen, depth + 1, include_slots);

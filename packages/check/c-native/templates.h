@@ -73,6 +73,25 @@ static Type template_type(Context *c, Token *t, bool declaration, Type expected)
     const char *suffix = format(c->scratch, "%.*s", (int)(len - start - 1), t->text + start);
     return string_template(c, initial, prefix, suffix, 0);
   }
+  if (!c->project->lint && declaration && second && !second->next && initial != NUMBER_TYPE &&
+      first->start == t->start + 1 && second->start >= t->start + start &&
+      last(second->child, NULL)->next->start == t->start + len - 1) {
+    IR *ir = c->ir;
+    bool a = ir->kinds[initial] == PULSEC_TK_LITERAL && ir->strings[initial];
+    bool b = ir->kinds[tail] == PULSEC_TK_LITERAL && ir->strings[tail];
+    if (a && b) {
+      Token text = {.text = format(c->scratch, "'%s%.*s%s'", ir->names[initial],
+          (int)(second->start - t->start - start), t->text + start, ir->names[tail])};
+      return literal_type(c, &text, NULL);
+    }
+    if ((a || (ir->kinds[initial] == PULSEC_TK_TYPE_PARAM && ir->b[initial] == STR)) &&
+        (b || (ir->kinds[tail] == PULSEC_TK_TYPE_PARAM && ir->b[tail] == STR))) {
+      Type id = make(c, PULSEC_TK_NOMINAL, "template", LIMIT + ir->count, STR, 0);
+      if (id)
+        ir->deferred[id] = ir->strings[id] = true;
+      return id;
+    }
+  }
   if (initial != NUMBER_TYPE)
     return declaration ? unmodeled(c) : STR;
   Type prefix = BAD;

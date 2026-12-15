@@ -61,8 +61,20 @@ static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
     return decline(c);
   for (unsigned i = 0; i < count; i++) {
     unsigned j = ir->a[base] + i;
-    if (!open && ir->keys[j] == PULSEC_KEY_INDEX_STRING)
-      return decline(c);
+    bool dictionary = !open && ir->keys[j] == PULSEC_KEY_INDEX_STRING;
+    if (dictionary) {
+      if (count != 1 || map->remap || map->add || map->remove || ir->prop_flags[j])
+        return decline(c);
+      /* A single evaluation represents all keys only when K occurs
+         exclusively as the index of the source dictionary. */
+      for (Token *p = map->value; more(p, map->end); p = p->next) {
+        if (is(p, map->source->text) && is(p->next, "[") && is(p->next->child, map->key->text) &&
+            !more(p->next->child->next, NULL))
+          p = p->next;
+        else if (mentions(p, p->next, map->key))
+          return decline(c);
+      }
+    }
     Context local = *c;
     local.scope = local.env;
     Binding *source = bind(&local, map->source, base, true, false);
@@ -70,7 +82,9 @@ static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
       return decline(c);
     source->type_param = true;
     Type key;
-    if (open) {
+    if (dictionary)
+      key = STR;
+    else if (open) {
       Type domain = key_set(c, base);
       key = make(c, PULSEC_TK_TYPE_PARAM, map->key->text, ir->count, domain, 0);
     } else {
@@ -94,6 +108,8 @@ static Type map_members(Context *c, MemberMap *map, Type base, unsigned depth) {
       return deferred_conditional(c);
     }
     unsigned flags = (ir->prop_flags[j] | map->add) & ~map->remove;
+    if (dictionary)
+      return string_dictionary(c, value);
     if (!emit_keys(c, &fields, keys, value, flags, 0))
       return decline(c);
   }

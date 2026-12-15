@@ -566,6 +566,11 @@ static bool event_remainder(IR *ir, Type id) {
   return ir->omitted_event[id];
 }
 
+static bool callable_record(IR *ir, Type id) {
+  return ir->kinds[id] == PULSEC_TK_INTERSECTION && returns(ir, ir->elements[ir->a[id]]) &&
+         ir->kinds[ir->elements[ir->a[id] + 1]] == PULSEC_TK_RECORD;
+}
+
 static Type interface_record(Context *c, Token *head, Token *body) {
   if (!is(body, "{"))
     return decline(c);
@@ -578,7 +583,7 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     return decline(c);
   Field *fields = NULL;
   IR *ir = c->ir;
-  Type parent = BAD;
+  Type parent = BAD, call = BAD;
   for (Token *base = head->next;;) {
     Token *comma = type_delimiter(base, body, ",");
     if (base != body && (base->kind != WORD || (base->next != comma && !is(base->next, "<") && !is(base->next, "."))))
@@ -603,6 +608,10 @@ static Type interface_record(Context *c, Token *head, Token *body) {
         ir->deferred[id] = true;
       }
       return id;
+    }
+    if (part == parent && callable_record(ir, part) && !ir->polymorphic[part]) {
+      call = ir->elements[ir->a[part]];
+      part = ir->elements[ir->a[part] + 1];
     }
     if (ir->kinds[part] != PULSEC_TK_RECORD || ir->polymorphic[part])
       return decline(c);
@@ -629,6 +638,8 @@ static Type interface_record(Context *c, Token *head, Token *body) {
     base = comma == body ? body : comma->next;
   }
   Type result = fields_record(c, fields, "interface");
+  if (call)
+    return pair(c, call, result, true);
   if (result)
     ir->base_record[result] = parent;
   return result;

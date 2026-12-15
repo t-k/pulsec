@@ -70,6 +70,13 @@ static Type match_conditional(Context *c, Type input, Token *bound, Token *quest
     return decline(c);
   bool open = open_graph(c, input) || (!set->count && open_graph(c, test));
   if (!open && set->count) {
+    /* A string index alone supplies neither call signatures nor array methods. */
+    bool record = ir->kinds[input] == PULSEC_TK_RECORD;
+    if ((returns(ir, test) && (record || input == UNKNOWN)) ||
+        (ir->kinds[test] == PULSEC_TK_ARRAY && (input == UNKNOWN ||
+         (record && (!property(ir, input, "length") ||
+          (ir->b[input] == 1 && ir->keys[ir->a[input]] == PULSEC_KEY_INDEX_STRING))))))
+      return annotation(c, colon->next, end);
     unsigned variance[32] = {0};
     Inference env = {{set->ids, set->count}, {set->values, set->count}, true, variance};
     if (!collect_candidates(c, env, test, input, false, 0))
@@ -119,7 +126,10 @@ static Type match_conditional(Context *c, Type input, Token *bound, Token *quest
   }
   if (assignable(ir, input, test))
     return annotation(&yes, question->next, colon);
-  if (open_graph(c, test))
+  /* A failed comparison with an opaque string pattern does not prove
+     that a concrete template is outside its language. */
+  if (open_graph(c, test) || (ir->literals[input] && !set->count && !ir->literals[test] &&
+      !primitive_set(ir, test, 0)))
     return decline(c);
   return annotation(c, colon->next, end);
 }

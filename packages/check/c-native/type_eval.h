@@ -33,6 +33,11 @@ static bool satisfies_bound_at(IR *ir, Type value, Type bound, unsigned depth) {
   if (bound == PULSEC_INVALID_ID || assignable(ir, value, bound) ||
       (ir->base_record[value] && assignable(ir, ir->base_record[value], bound)))
     return true;
+  /* A source slot is a subtype of its upper bound. Keep the destination
+     slot intact: two unrelated parameters may have identical constraints. */
+  if (ir->kinds[value] == PULSEC_TK_TYPE_PARAM && ir->b[value] < ir->count &&
+      ir->b[value] != ANY && ir->b[value] != value && !ir->incomplete[ir->b[value]])
+    return satisfies_bound_at(ir, ir->b[value], bound, depth + 1);
   if (returns(ir, value) && returns(ir, bound) && !ir->constructor[value] && !ir->constructor[bound] &&
       ir->rest[bound] && ir->b[bound] == 1 && !ir->generic[bound] && !ir->overload[bound] &&
       !ir->generic[value] && !ir->overload[value] && !ir->narrowed[bound] && !ir->assertion[bound]) {
@@ -588,11 +593,25 @@ static Type read_index(Context *c, Type base, Type key, unsigned depth) {
   if (ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] && eq(ir->names[key], "size") &&
       (tagged(ir, base, BLOB) || tagged(ir, base, MAP) || tagged(ir, base, SET)))
     return NUMBER_TYPE;
+  if (tagged(ir, base, DOM_PARSER) && ir->kinds[key] == PULSEC_TK_LITERAL && ir->strings[key] &&
+      eq(ir->names[key], "parseFromString")) {
+    static const char *const media[] = {"application/xhtml+xml", "application/xml", "image/svg+xml", "text/html", "text/xml"};
+    Type args[] = {STR, NEVER};
+    for (unsigned i = 0; i < sizeof(media) / sizeof(media[0]); i++) {
+      Token text = {.text = format(c->scratch, "'%s'", media[i])};
+      Type item = literal_type(c, &text, NULL);
+      args[1] = i ? pair(c, args[1], item, false) : item;
+    }
+    return callable(c, DOM_DOCUMENT, args, 2);
+  }
   if (base && base == ir->template_strings) {
     if (key == NUMBER_TYPE)
       return STR;
     base = ir->elements[ir->a[base] + 1];
   }
+  if (key == STR && ir->kinds[base] == PULSEC_TK_RECORD && ir->b[base] == 1 &&
+      ir->keys[ir->a[base]] == PULSEC_KEY_INDEX_STRING)
+    return ir->props[ir->a[base]];
   if (key == NUMBER_TYPE && base == STR)
     return STR;
   if (key == NUMBER_TYPE && tagged(ir, base, ARRAY_LIKE))
@@ -1218,7 +1237,7 @@ static bool object_guard(IR *ir, Type type, unsigned depth) {
 
 /* A constant left operand tests the entire right side. An open slot
    must be replayed after substitution, even if its constraint is known. */
-static Type nullish_conditional(Context *c, Token *name, Token *end) {
+static Type constant_conditional(Context *c, Token *name, Token *end) {
   Token *bound = name->next->next;
   Token *question = type_delimiter(bound, end, "?");
   Binding *slot = lookup(c, bound->text, true);
@@ -1236,7 +1255,7 @@ static Type nullish_conditional(Context *c, Token *name, Token *end) {
       return decline(c);
     return deferred_conditional(c);
   }
-  Type subject = is(name, "undefined") ? UNDEFINED : NULL_TYPE;
+  Type subject = is(name, "unknown") ? UNKNOWN : is(name, "undefined") ? UNDEFINED : NULL_TYPE;
   if (test == UNKNOWN || test == ANY || assignable(ir, subject, test))
     return annotation(c, question->next, colon);
   if (primitive_set(ir, test, 0) || ir->kinds[test] == PULSEC_TK_LITERAL ||
@@ -1353,6 +1372,21 @@ static Type guarded_return(Context *c, Token *name, Type input, Token *question,
 
 #include "conditional.h"
 
+/* A negative subtype result is decisive only for fully represented fields.
+   Optional reads, index signatures and callable variance need separate rules. */
+static bool data_record(IR *ir, Type id, unsigned depth) {
+  if (ir->kinds[id] != PULSEC_TK_RECORD || ir->incomplete[id] || ir->mapped_from[id] ||
+      !ir->b[id] || depth >= 32 || ++ir->visits > ir->visit_limit)
+    return false;
+  for (unsigned i = ir->a[id]; i < ir->a[id] + ir->b[id]; i++) {
+    Type field = ir->props[i];
+    if ((ir->prop_flags[i] & PULSEC_FLAG_OPTIONAL) || ir->keys[i] == PULSEC_KEY_INDEX_STRING ||
+        (!primitive_set(ir, field, 0) && !ir->literals[field] && field != UNKNOWN && !data_record(ir, field, depth + 1)))
+      return false;
+  }
+  return true;
+}
+
 /* Only a naked parameter distributes. Validate both arms while open,
    then lower each concrete arm with a fresh lexical binding. */
 static Type conditional_value(Context *c, Token *name, Type input, Token *end, unsigned depth) {
@@ -1454,6 +1488,16 @@ static Type conditional_value(Context *c, Token *name, Type input, Token *end, u
         (ir->elements[ir->a[test]] == NULL_TYPE || ir->elements[ir->a[test]] == UNDEFINED) &&
         (ir->elements[ir->a[test]+1] == NULL_TYPE || ir->elements[ir->a[test]+1] == UNDEFINED))))
     return annotation(&local, colon->next, end);
+  if (ir->kinds[test] == PULSEC_TK_NOMINAL && ir->a[test] >= LIMIT && ir->receiver_target[test] &&
+      !ir->incomplete[input] && (input == UNKNOWN || ir->kinds[input] == PULSEC_TK_RECORD ||
+      (ir->kinds[input] == PULSEC_TK_NOMINAL && ir->a[input] >= LIMIT && ir->receiver_target[input])))
+    return input == test ? annotation(&local, question->next, colon) : annotation(&local, colon->next, end);
+  if (test == OBJECT && ir->kinds[input] == PULSEC_TK_RECORD && ir->b[input] && !ir->incomplete[input])
+    return annotation(&local, question->next, colon);
+  if (test == OBJECT && input == UNKNOWN)
+    return annotation(&local, colon->next, end);
+  if (data_record(ir, input, 0) && data_record(ir, test, 0))
+    return assignable(ir, input, test) ? annotation(&local, question->next, colon) : annotation(&local, colon->next, end);
   if ((!primitive_set(ir, input, 0) && !ir->literals[input]) ||
       (!primitive_set(ir, test, 0) && !ir->literals[test] && test != UNKNOWN))
     return decline(c);
@@ -1682,6 +1726,51 @@ struct Mapping {
 };
 
 static Type mapped_record(Context *, Token *, Type, Type, unsigned);
+/* Flatten disjoint fields and compatible unknown constraints. An unknown string index adds no
+   constraint to a named field, but it must survive a homomorphic copy. */
+static bool intersection_fields(Context *c, Type base, Field **fields, bool *indexed, unsigned depth) {
+  IR *ir = c->ir;
+  if (depth >= 48 || ++ir->visits > ir->visit_limit)
+    return false;
+  if (ir->kinds[base] == PULSEC_TK_INTERSECTION)
+    return intersection_fields(c, ir->elements[ir->a[base]], fields, indexed, depth + 1) &&
+           intersection_fields(c, ir->elements[ir->a[base] + 1], fields, indexed, depth + 1);
+  if (ir->kinds[base] != PULSEC_TK_RECORD)
+    return false;
+  for (unsigned i = ir->a[base]; i < ir->a[base] + ir->b[base]; i++) {
+    if (ir->keys[i] == PULSEC_KEY_INDEX_STRING) {
+      if (*indexed || ir->props[i] != UNKNOWN || ir->prop_flags[i])
+        return false;
+      *indexed = true;
+      continue;
+    }
+    Field *prior = *fields;
+    while (prior && !eq(prior->key, ir->key_names[i]))
+      prior = prior->next;
+    if (prior) {
+      if (((prior->flags ^ ir->prop_flags[i]) & PULSEC_FLAG_READONLY) ||
+          (prior->value != UNKNOWN && ir->props[i] != UNKNOWN))
+        return false;
+      unsigned flags = prior->flags & ir->prop_flags[i];
+      if (prior->value == UNKNOWN) {
+        prior->value = ir->props[i];
+        prior->flags = ir->prop_flags[i];
+      }
+      if ((prior->flags & PULSEC_FLAG_OPTIONAL) && !(flags & PULSEC_FLAG_OPTIONAL) && prior->value != UNKNOWN) {
+        prior->value = pair(c, prior->value, UNDEFINED, false);
+        if (!prior->value)
+          return false;
+      }
+      prior->flags = flags;
+      continue;
+    }
+    Field *field = NEW(c->scratch, Field);
+    *field = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i], *fields};
+    *fields = field;
+  }
+  return true;
+}
+
 static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigned depth) {
   IR *ir = c->ir;
   if (is(name, "Record"))
@@ -1689,14 +1778,14 @@ static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigne
   bool select = is(name, "Pick") || is(name, "Omit");
   if (!base || depth >= 48 || ++ir->visits > ir->visit_limit || select != (keys != BAD))
     return decline(c);
-  if (ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->mapped_from[base] ||
+  if ((base == ANY && (is(name, "Readonly") || is(name, "Partial") || is(name, "Pick"))) || ir->kinds[base] == PULSEC_TK_TYPE_PARAM || ir->mapped_from[base] ||
       ir->kinds[keys] == PULSEC_TK_TYPE_PARAM || tagged(ir, keys, KEY_TYPE)) {
     Type root = ir->mapped_from[base] ? ir->mapped_from[base] : base;
     if (select && !property_keys(ir, keys, 0))
       return decline(c);
-    if (is(name, "Pick")) {
+    if (is(name, "Pick") && base != ANY) {
       Type bound = ir->kinds[keys] == PULSEC_TK_TYPE_PARAM ? ir->b[keys] : keys;
-      if (bound >= ir->count || !tagged(ir, bound, KEY_TYPE) || ir->masks[bound] != root)
+      if (bound != NEVER && (bound >= ir->count || !tagged(ir, bound, KEY_TYPE) || ir->masks[bound] != root))
         return decline(c);
     }
     Type id = make(c, PULSEC_TK_NOMINAL, name->text, LIMIT + ir->count, PULSEC_INVALID_ID, 0);
@@ -1721,6 +1810,8 @@ static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigne
     Type b = mapped_record(c, name, ir->elements[ir->a[base] + 1], BAD, depth + 1);
     return pair(c, a, b, false);
   }
+  if (is(name, "Readonly") && base == OBJECT)
+    return OBJECT;
   if (is(name, "Readonly") && (ir->kinds[base] == PULSEC_TK_ARRAY || ir->kinds[base] == PULSEC_TK_TUPLE)) {
     Type id = make(c, ir->kinds[base], ir->names[base], ir->a[base], ir->b[base], ir->masks[base]);
     if (id) {
@@ -1731,22 +1822,18 @@ static Type lower_mapping(Context *c, Token *name, Type base, Type keys, unsigne
   }
   if (ir->kinds[base] == PULSEC_TK_INTERSECTION) {
     Field *fields = NULL;
-    for (unsigned arm = 0; arm < 2; arm++) {
-      Type part = ir->elements[ir->a[base] + arm];
-      if (ir->kinds[part] != PULSEC_TK_RECORD)
-        return decline(c);
-      for (unsigned i = ir->a[part]; i < ir->a[part] + ir->b[part]; i++) {
-        if (ir->keys[i] == PULSEC_KEY_INDEX_STRING)
-          return decline(c);
-        for (Field *f = fields; f; f = f->next)
-          if (eq(f->key, ir->key_names[i]))
-            return decline(c);
-        Field *field = NEW(c->scratch, Field);
-        *field = (Field){ir->key_names[i], ir->props[i], ir->prop_flags[i], fields};
-        fields = field;
-      }
-    }
+    bool indexed = false;
+    if (!intersection_fields(c, base, &fields, &indexed, depth))
+      return decline(c);
     base = fields_record(c, fields, "intersection");
+    if (indexed) {
+      if (!is(name, "Copy"))
+        return decline(c);
+      Type result = pair(c, base, string_dictionary(c, UNKNOWN), true);
+      if (result)
+        ir->indexed_fields[result] = base;
+      return result;
+    }
   }
   if (ir->kinds[base] != PULSEC_TK_RECORD)
     return decline(c);

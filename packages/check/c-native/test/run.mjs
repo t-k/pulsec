@@ -4894,3 +4894,235 @@ test('an empty constructor does not initialize required fields', t => {
   project(t, src.replace('= undefined', '= 42'))('check', 2)
   project(t, 'class Box { constructor() {} constructor() {} }')('check', 2)
 })
+test('named record guards compare required fields structurally', t => {
+  const src = 'type Shape={id:number}; type Decide<T> =T extends Shape ? string : number; const a:Decide<{id:number;extra:string}> ="ok"; const b:Decide<{id:string}> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('> =1;', '> ="bad";'))('check', 1)
+})
+test('unique symbol guards distinguish records and other declarations', t => {
+  const src = 'declare const x:unique symbol; declare const y:unique symbol; type Key=typeof x; type Decide<T> =T extends Key ? string : number; const a:Decide<Key> ="ok"; const b:Decide<typeof y> =1; const c:Decide<{id:number}> =2;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('> =2;', '> ="bad";'))('check', 1)
+})
+test('non-callable records and unknown fail array and function captures', t => {
+  const src = 'type Picked<T> = T extends (infer M)[] ? M : T extends (...args:infer P)=>infer R ? R : T extends object ? string : number; const a:Picked<Record<string,unknown>> ="ok"; const b:Picked<unknown> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '1'))('check', 1)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+})
+test('mapped string dictionaries transform the value for every key', t => {
+  const src = 'type Wrap<V> ={item:V}; type Rows<T> = {[K in keyof T]:Wrap<T[K]>}; type Item=Rows<Record<string,number>>["key"]["item"]; const a:Item=1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('Wrap<T[K]>', 'Wrap<K>'))('check', 2)
+})
+test('fluent generic classes return their own receiver', t => {
+  const src = 'class Box<T>{constructor(readonly item:T){} self():this{return this;}} const n:number=new Box<number>(1).self().item;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('return this','return missing'))('check', 2)
+})
+test('two interpolated keys form a non-distributive conditional subject', t => {
+  const src = 'type Select<A extends string,B extends string> = `${A}.${B}` extends "a.b" ? string : number; const hit:Select<"a","b"> ="ok"; const miss:Select<"a","x"> =1;'
+  project(t, src)('check', 0)
+  project(t, src.replace('"ok"', '2'))('check', 1)
+  project(t, src.replace('=1;', '="bad";'))('check', 1)
+  project(t, src.replace('${B}', '${Missing}'))('check', 2)
+})
+test('self indexed interfaces read only completed fields including optionality', t => {
+  const src = 'interface Row {id:number; copy:Row["id"]; tag?:string; label:Row["tag"]} declare const r:Row; const n:number=r.copy; const s:string|undefined=r.label;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('Row["id"]','Row["copy"]'))('check', 2)
+  project(t, src.replace('Row["id"]','Row["missing"]'))('check', 2)
+})
+test('forward self indices preserve the referenced type and reject cycles', t => {
+  const src = 'interface Row {copy:Row["id"]; id:number} declare const r:Row; const n:number=r.copy;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('id:number','id:Row["copy"]'))('check', 2)
+})
+test('exported classes inherit from direct value imports across modules', t => {
+  const src = 'import {Leaf} from "./leaf"; const n:number=new Leaf().id;'
+  const files = {'src/base.ts':'export class Base {id=1;}', 'src/leaf.ts':'import {Base} from "./base"; export class Mid extends Base {} export class Leaf extends Mid {}'}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('n:number','n:string'), files)('check', 1)
+  project(t, src, {...files,'src/leaf.ts':files['src/leaf.ts'].replace('import ', 'import type ')})('check', 2)
+})
+test('unshadowed Error subclasses expose inherited fields and validate construction', t => {
+  const src = 'import {Failure} from "./lib"; const s:string=new Failure().message;'
+  const files = {'src/lib.ts':'export class Failure extends Error {}'}
+  project(t, src, files)('check', 0)
+  project(t, src.replace('s:string','s:number'), files)('check', 1)
+  project(t, src.replace('Failure()', 'Failure(1)'), files)('check', 2)
+  project(t, src, {'src/lib.ts':'class Error {message=1;} export class Failure extends Error {}'})('check', 1)
+})
+test('weak sets preserve key identity separately from weak maps', t => {
+  const src = 'interface Key {id:number} declare const a:WeakSet<Key>; const b:WeakSet<Key> =a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:WeakSet<Key>', 'b:WeakMap<Key,number>'))('check', 2)
+  project(t, 'type Invalid=WeakSet<string>;')('check', 2)
+  project(t, 'type Invalid=WeakSet<object,number>;')('check', 2)
+})
+test('transitive callable constraints preserve return bounds', t => {
+  const src = 'interface Slot<F extends (...xs:any[])=>string>{fn:F} type Outer<G extends (n:number)=>string,H extends G> = Slot<H>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number)=>string','number)=>number'))('check', 2)
+  project(t, src.replace('H extends G','H'))('check', 2)
+})
+test('ambient generic statics are checked outside the instance type', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number>; const n:number=b.get();'
+  const lib = 'export class Box<T>{constructor(value:T); static title?:string; static parse?(s:string):number; get():T;}'
+  const run = (text, source = src) => project(t, source, {'src/lib.d.ts':text})
+  run(lib)('check', 0)
+  run(lib, src.replace('n:number','n:string'))('check', 1)
+  run(lib, src.replace('b.get()', 'b.title'))('check', 2)
+  run(lib.replace('title?:string','title?:T'))('check', 2)
+  run(lib.replace('s:string','s:Missing'))('check', 2)
+  run(lib.replace('title?:string','title:string=missing'))('check', 2)
+})
+test('newline method overloads retain nested results and check their implementation', t => {
+  const src = 'type Pair<T,E> = {value:T;error:E}; class Box<T>{constructor(readonly item:T){} map<R>(x:R):Pair<Pair<R,T>,T>\nmap<R,E>(x:R,y:E):Pair<R,E>\nmap(x:any,y?:any):any{return x;}} const b=new Box<number>(1); const n:number=b.item;'
+  project(t, src)('check', 0)
+  project(t, src.replace('return x','return missing'))('check', 2)
+  project(t, src.replace('Pair<R,T>', 'Missing<R,T>'))('check', 2)
+  project(t, src.replace('x:any','x:string'))('check', 2)
+})
+test('generic boolean tests distinguish unknown, any and primitive subjects', t => {
+  const src = 'type IsAny<T> = 0 extends 1 & T ? true : false; type IsUnknown<T> = IsAny<T> extends true ? false : unknown extends T ? true : false; const a:IsUnknown<unknown> =true; const b:IsUnknown<any> =false; const c:IsUnknown<string> =false;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=true;', '=false;'))('check', 2)
+  project(t, src.replace('=false;', '=true;'))('check', 2)
+  project(t, src.replace('unknown extends T','unknown extends Missing'))('check', 2)
+})
+test('explicit generator completion and input types remain distinct', t => {
+  const src = 'declare const source:Generator<string,number,boolean>; const dest:Generator<string,number,boolean> =source;'
+  project(t, src)('check', 0)
+  for (const bad of ['Generator<number,number,boolean>', 'Generator<string,string,boolean>', 'Generator<string,number,string>', 'AsyncGenerator<string,number,boolean>', 'Generator<string,number>', 'Generator<string,Missing>'])
+    project(t, src.replace('dest:Generator<string,number,boolean>', 'dest:'+bad))('check', 2)
+})
+test('ambient namespace exports retain the module type arguments', t => {
+  const src = 'import type * as lib from "./lib"; declare const x:lib.Box<number>; const n:number=x.child.value;'
+  const lib = 'export as namespace kit; export interface Item<T>{value:T} export interface Box<T>{child:kit.Item<T>}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src.replace('n:number','n:string'), {'src/lib.d.ts':lib})('check', 1)
+  project(t, src, {'src/lib.d.ts':lib.replace('kit.Item', 'kit.Missing')})('check', 2)
+})
+test('imported enum member types follow the declaration through a barrel', t => {
+  const files = {'src/kind.ts':'export const enum Kind {A,B}', 'src/api.ts':'export * from "./kind";', 'src/lib.ts':'import {Kind} from "./api"; export interface Row {kind:Kind.A}'}
+  const src = 'import {Kind} from "./api"; import type {Row} from "./lib"; declare const row:Row; const k:Kind.A=row.kind;'
+  project(t, src, files)('check', 0)
+  project(t, src.replace('Kind.A','Kind.B'), files)('check', 1)
+  project(t, src, {...files,'src/lib.ts':files['src/lib.ts'].replace('Kind.A','Kind.Missing')})('check', 2)
+})
+test('callable interfaces preserve named fields through inheritance', t => {
+  const src = 'interface Fn<T>{(v:T):number; label:string;} interface Child extends Fn<number>{id:number} declare const c:Child; const s:string=c.label; const n:number=c.id;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('(v:T)', '(v:Missing)'))('check', 2)
+  project(t, src.replace('id:number','label:number'))('check', 2)
+})
+test('copy mappings keep nested record intersections and unknown indices', t => {
+  const src = 'type Copy<T> = {[K in keyof T]:T[K]}; type A=Copy<{a:number}&{b:string}&{c:boolean}&Record<string,unknown>>; declare const x:A; const b:string=x.b; const a:number=x.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('b:string=x','b:number=x'))('check', 1)
+  project(t, src.replace('string,unknown','string,number'))('check', 2)
+  project(t, src.replace('c:boolean','a:boolean'))('check', 2)
+})
+test('newline callable members keep the signature and named methods separate', t => {
+  const src = 'interface Api {<T>(x:T):T\nvalue<V>(v:V):V\nlabel:string} declare const api:Api; const s:string=api.label;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string','s:number'))('check', 1)
+  project(t, src.replace('(v:V)', '(v:Missing)'))('check', 2)
+})
+test('readonly labeled tuples preserve every optional suffix length', t => {
+  const src = 'type Args=readonly [id:number, label?:string, active?:boolean]; declare const a:readonly [number]; declare const b:readonly [number,string,boolean]; const x:Args=a; const y:Args=b;'
+  project(t, src)('check', 0)
+  project(t, src.replace('number,string,boolean','number,number,boolean'))('check', 2)
+  project(t, src.replace('active?:', 'active:'))('check', 2)
+  project(t, src.replace('label?:string','label?:Missing'))('check', 2)
+})
+test('readonly object keeps its nonprimitive constraint', t => {
+  const src = 'declare const obj:object; const ok:Readonly<object> =obj;'
+  project(t, src)('check', 0)
+  project(t, src.replace('=obj', '="oops"'))('check', 1)
+})
+test('required unknown intersects an optional field without dropping undefined', t => {
+  const src = 'type Copy<T> = {[K in keyof T]:T[K]}; type Row=Copy<{readonly a?:string}&{readonly a:unknown}>; declare const x:Row; const s:string|undefined=x.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('s:string|undefined','s:string'))('check', 2)
+  project(t, src.replace('a:unknown', 'a:number'))('check', 2)
+})
+test('ambient methods retain generic slots and abstract results', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number>; const s:string=b.convert<string>("s"); const n:number=b.get();'
+  const lib = 'export abstract class Box<T>{convert<U>(v:U):U; abstract get():T;}'
+  project(t, src, {'src/lib.d.ts':lib})('check', 0)
+  project(t, src.replace('n:number','n:string'), {'src/lib.d.ts':lib})('check', 1)
+  project(t, src.replace('("s")','(1)'), {'src/lib.d.ts':lib})('check', 2)
+  project(t, src, {'src/lib.d.ts':lib.replace('get():T','get():Missing')})('check', 2)
+})
+test('coalescing a typed record index checks the fallback and keeps the declared result', t => {
+  const src = 'declare const d:Record<string,{a:number}>; declare const k:string; const r=d[k]??null; const n:number=r.a;'
+  project(t, src)('check', 0)
+  project(t, src.replace('n:number','n:string'))('check', 1)
+  project(t, src.replace('??null','??missing'))('check', 2)
+})
+test('optional string mappings preserve absent values and validate the key domain', t => {
+  const src = 'type Key="red"|"blue"; type Dict={[K in Key | (string & {})]?:string}; const d:Dict={red:"r"}; declare const key:string; const v:string|undefined=d[key];'
+  project(t, src)('check', 0)
+  project(t, src.replace('red:"r"', 'red:1'))('check', 2)
+  project(t, src.replace('v:string|undefined', 'v:string'))('check', 2)
+  project(t, src.replace('Key |', 'Missing |'))('check', 2)
+  project(t, src.replace('string & {}', 'string & {brand:number}'))('check', 2)
+})
+test('readonly dynamic mappings retain identity without granting arbitrary member reads', t => {
+  const src = 'declare const x:Readonly<any>; const y:Readonly<any> =x;'
+  project(t, src)('check', 0)
+  project(t, src + 'const n:number=x;')('check', 2)
+  project(t, src + 'x.missing();')('check', 2)
+})
+test('dynamic picks require a property key and preserve an opaque result', t => {
+  const src = 'interface Test<S>{select<K extends keyof S>(key:K): Pick<S,K>|Partial<S>} declare const t:Test<any>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('keyof S','boolean'))('check', 2)
+  project(t, src + 'const n:number=t.select("x").x;')('check', 2)
+})
+test('a key constrained to never cannot select any property', t => {
+  const src = 'interface Test<S>{select<K extends keyof S>(key:K): Pick<S,K>} declare const t:Test<{}>;'
+  project(t, src)('check', 0)
+  project(t, src + 't.select("missing");')('check', 2)
+  project(t, src.replace('keyof S','string'))('check', 2)
+})
+test('ambient interfaces can add empty defaults to explicit class slots', t => {
+  const src = 'import type * as lib from "./lib"; declare const b:lib.Box<number,string>; const s:string=b.label; const n:number=b.get();'
+  const lib = 'export interface Box<T={},U={}>{label:U;} export class Box<T,U>{get():T;}'
+  const run = (text, source = src) => project(t, source, {'src/lib.d.ts':text})
+  run(lib)('check', 0)
+  run(lib, src.replace('s:string','s:number'))('check', 1)
+  run(lib.replace('T={}', 'V={}'))('check', 2)
+  run(lib.replace('Box<T,U>', 'Box<T,U=number>'))('check', 2)
+})
+test('indexed DOM parser parameters preserve the media type set', t => {
+  const src = 'type Args=Parameters<DOMParser["parseFromString"]>; const s:Args[0]="text"; const m:Args[1]="text/html";'
+  project(t, src)('check', 0)
+  project(t, src.replace('"text"', '42'))('check', 1)
+  project(t, src.replace('text/html', 'text/plain'))('check', 2)
+  project(t, src.replace('parseFromString', 'missing'))('check', 2)
+})
+test('matching source constraints do not make unrelated type parameters interchangeable', t => {
+  const src = 'interface Pair<T extends string,U extends T>{a:T;b:U} type Test<A extends string,B extends A> = Pair<A,B>;'
+  project(t, src)('check', 0)
+  project(t, src.replace('B extends A', 'B extends string'))('check', 2)
+})
+test('imported arrow return errors belong only to the defining module', t => {
+  const src = 'import {f} from "./lib"; const s:Promise<string> =f();'
+  const run = body => project(t, src, {'src/lib.ts':'export const f=async ():Promise<string> =>{return '+body+';};'})
+  run('"ok"')('check', 0)
+  run('missing')('check', 2)
+  const {reports} = run('1')('check', 1, '--json')
+  assert.equal(reports.length, 1)
+  assert.match(reports[0].fileName, /lib\.ts$/)
+  assert.equal(reports[0].code, 2322)
+})
