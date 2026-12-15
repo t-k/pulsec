@@ -426,8 +426,14 @@ func (c *irModuleChecker) lookupProp(tid uint32, name string) (uint32, bool) {
 				return pt, true
 			}
 		}
-		if k == tkNominal && c.arena.dataA[tid] == c.nominals["Uint8Array"] && (name == "subarray" || name == "slice") {
-			return c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, tid, false), true
+		if k == tkNominal && c.arena.dataA[tid] == c.nominals["Uint8Array"] {
+			if name == "subarray" {
+				return c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, tid, false), true
+			}
+			if name == "slice" {
+				ret := c.internNominal("Uint8Array", c.arena.dataB[c.tUint8Array], c.tArrayBuffer)
+				return c.addFuncType([]uint32{c.tNumber, c.tNumber}, 0, ret, false), true
+			}
 		}
 		if k == tkArray || k == tkTuple {
 			if pt, ok := c.lookupArrayProp(tid, name); ok {
@@ -3955,7 +3961,9 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		}
 	case "Array", "ReadonlyArray":
 		if len(typeArgs) == 1 {
+			c.guardedDepth++
 			el, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			c.guardedDepth--
 			if !ok {
 				return 0, false
 			}
@@ -4375,11 +4383,26 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 	case "Date":
 		if len(typeArgs) == 0 {
 			numFn := c.addFuncType(nil, 0, c.tNumber, false)
+			numSet := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, true)
 			strFn := c.addFuncType(nil, 0, c.tString, false)
 			dateRec := c.addRecord(
-				[]string{"getTime", "valueOf", "toISOString", "toUTCString", "toString", "toJSON", "getFullYear", "getMonth", "getDate", "getHours", "getMinutes", "getSeconds", "getMilliseconds"},
-				[]uint32{numFn, numFn, strFn, strFn, strFn, strFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn},
-				make([]uint8, 13),
+				[]string{
+					"getTime", "valueOf", "toISOString", "toUTCString", "toString", "toJSON",
+					"toDateString", "toTimeString", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
+					"getFullYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds", "getMilliseconds", "getTimezoneOffset",
+					"getUTCFullYear", "getUTCMonth", "getUTCDate", "getUTCDay", "getUTCHours", "getUTCMinutes", "getUTCSeconds", "getUTCMilliseconds",
+					"setTime", "setFullYear", "setMonth", "setDate", "setHours", "setMinutes", "setSeconds", "setMilliseconds",
+					"setUTCFullYear", "setUTCMonth", "setUTCDate", "setUTCHours", "setUTCMinutes", "setUTCSeconds", "setUTCMilliseconds",
+				},
+				[]uint32{
+					numFn, numFn, strFn, strFn, strFn, strFn,
+					strFn, strFn, strFn, strFn, strFn,
+					numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn,
+					numFn, numFn, numFn, numFn, numFn, numFn, numFn, numFn,
+					numSet, numSet, numSet, numSet, numSet, numSet, numSet, numSet,
+					numSet, numSet, numSet, numSet, numSet, numSet, numSet,
+				},
+				make([]uint8, 43),
 			)
 			return c.internNominal("Date", dateRec, invalidIRID), true
 		}
@@ -5117,8 +5140,60 @@ func (c *irModuleChecker) lowerBuiltinTypeRefInner(f *ast.SourceFile, name strin
 		}
 	case "Uppercase", "Lowercase", "Capitalize", "Uncapitalize":
 		if len(typeArgs) == 1 {
-			if _, ok := c.lowerTypeNode(f, typeArgs[0], depth+1); !ok {
+			arg, ok := c.lowerTypeNode(f, typeArgs[0], depth+1)
+			if !ok {
 				return 0, false
+			}
+			applyCase := func(s string) string {
+				switch name {
+				case "Uppercase":
+					return strings.ToUpper(s)
+				case "Lowercase":
+					return strings.ToLower(s)
+				case "Capitalize":
+					if s == "" {
+						return s
+					}
+					r := []rune(s)
+					return strings.ToUpper(string(r[0])) + string(r[1:])
+				case "Uncapitalize":
+					if s == "" {
+						return s
+					}
+					r := []rune(s)
+					return strings.ToLower(string(r[0])) + string(r[1:])
+				}
+				return s
+			}
+			var mapStr func(uint32) (uint32, bool)
+			mapStr = func(tid uint32) (uint32, bool) {
+				if int(tid) >= len(c.arena.kinds) {
+					return 0, false
+				}
+				switch c.arena.kinds[tid] {
+				case tkNever:
+					return c.tNever, true
+				case tkLiteral:
+					if c.arena.masks[tid] == irMaskString {
+						return c.addStringLiteral(applyCase(c.keyNames[c.arena.dataA[tid]])), true
+					}
+					return 0, false
+				case tkUnion:
+					st, cnt := c.arena.dataA[tid], c.arena.dataB[tid]
+					parts := make([]uint32, 0, cnt)
+					for i := uint32(0); i < cnt; i++ {
+						m, okM := mapStr(c.arena.elems[st+i])
+						if !okM {
+							return 0, false
+						}
+						parts = append(parts, m)
+					}
+					return c.addUnion(parts...), true
+				}
+				return 0, false
+			}
+			if mapped, okM := mapStr(arg); okM {
+				return mapped, true
 			}
 			return c.tString, true
 		}
@@ -5710,6 +5785,11 @@ func (c *irModuleChecker) lowerSignatureTypeBound(f *ast.SourceFile, sigNode *as
 				}
 			case ast.KindCallExpression:
 				ce := initNode.AsCallExpression()
+				if ast.IsPropertyAccessExpression(ce.Expression) && ast.IsIdentifier(ce.Expression.AsPropertyAccessExpression().Expression) &&
+					ce.Expression.AsPropertyAccessExpression().Expression.Text() == "Math" {
+					pt = c.tNumber
+					break
+				}
 				if !ast.IsIdentifier(ce.Expression) {
 					return 0, false
 				}
@@ -8043,6 +8123,11 @@ func (c *irModuleChecker) simpleBinding(f *ast.SourceFile, n *ast.Node, bound []
 // 既定値を補い、既存の具体化を使える場合も必ず現在の制約を検査する。
 func (c *irModuleChecker) cachedInstantiation(file *ast.SourceFile, decl *ast.Node, typeArgs []*ast.Node, args []uint32, key *genericCacheKey, usable *bool) (uint32, bool) {
 	tps := decl.TypeParameters()
+	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
+		if prev, active := c.resolving[decl]; active {
+			return prev, true
+		}
+	}
 	var constraints [6]uint32
 	for i, tp := range tps {
 		param := tp.AsTypeParameterDeclaration()
@@ -8280,11 +8365,25 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 			} else {
 				return 0, false
 			}
+			// Bind parameter before lowering its own constraint to support F-bounded polymorphism (`T extends Hash<T>`).
+			newEnv[tp.Name().Text()] = argTID
 			// Verify generic constraint via PulsecTypeIR.isSubtype!
 			// For unconstrained `infer X` (marked with flagOptional on tkTypeParam), TypeScript
 			// infers X's implicit constraint from the target parameter's constraint.
 			if tpDecl.Constraint != nil {
+				var addedClassPH bool
+				if decl.Kind == ast.KindClassDeclaration {
+					if _, active := c.resolving[decl]; !active {
+						c.resolving[decl] = c.internNominal(name, c.tObject, invalidIRID)
+						addedClassPH = true
+					}
+				}
+				c.inTPConstraint++
 				constraintTID, ok := c.lowerTypeNode(declFile, tpDecl.Constraint, depth+1)
+				c.inTPConstraint--
+				if addedClassPH {
+					delete(c.resolving, decl)
+				}
 				if !ok {
 					return 0, false
 				}
@@ -8293,11 +8392,12 @@ func (c *irModuleChecker) resolveDeclaredTypeIn(callerFile, f *ast.SourceFile, n
 					c.arena.patchDataB(argTID, constraintTID)
 					if i < len(typeArgs) && typeArgs[i].Kind == ast.KindInferType {
 						argTID = c.bindInferArgument(typeArgs[i], argTID)
+						newEnv[tp.Name().Text()] = argTID
 					}
 				} else if !(constraintTID == c.tNever && int(argTID) < len(c.arena.kinds) && c.arena.kinds[argTID] == tkTypeParam &&
 					(c.arena.dataB[argTID] == c.tNever || (c.arena.dataB[argTID] != invalidIRID && int(c.arena.dataB[argTID]) < len(c.arena.kinds) && c.arena.kinds[c.arena.dataB[argTID]] == tkTypeParam && c.arena.dataB[c.arena.dataB[argTID]] == c.tNever))) &&
 					!c.checkConstraintSubtype(argTID, constraintTID, 64) {
-					if len(c.resolving) > 0 {
+					if len(c.resolving) > 0 || c.inTPConstraint > 0 {
 						der := argTID
 						if der == c.tThisParam && c.currentThisPH != 0 {
 							der = c.currentThisPH
@@ -8940,22 +9040,34 @@ func (c *irModuleChecker) bindDeclTypeParams(f *ast.SourceFile, tps []*ast.Node)
 				continue
 			}
 			allDone = false
-			if ct, ok := c.lowerTypeNode(f, tp.AsTypeParameterDeclaration().Constraint, 0); ok {
+			prevPend := len(c.pendingConstraintSubs)
+			c.inTPConstraint++
+			ct, ok := c.lowerTypeNode(f, tp.AsTypeParameterDeclaration().Constraint, 0)
+			c.inTPConstraint--
+			if ok {
 				conTIDs[i] = ct
 				c.arena.patchDataB(placeholders[i], ct)
 				conDone[i] = true
 				progress = true
+			} else {
+				c.pendingConstraintSubs = c.pendingConstraintSubs[:prevPend]
 			}
 		}
 		if allDone || !progress {
 			break
 		}
 	}
-	for i, tp := range tps {
+	for i := range tps {
 		if !conDone[i] {
 			c.typeParamEnv = prev
 			return nil, false
 		}
+	}
+	if len(c.resolving) == 0 && c.inTPConstraint == 0 && !c.drainPendingConstraintSubs() {
+		c.typeParamEnv = prev
+		return nil, false
+	}
+	for i, tp := range tps {
 		tpDecl := tp.AsTypeParameterDeclaration()
 		constraintTID := conTIDs[i]
 		if tpDecl.DefaultType != nil {
@@ -10337,6 +10449,11 @@ func (c *irModuleChecker) instantiateClassWithAny(declFile *ast.SourceFile, decl
 		return 0, false
 	}
 	tps := decl.TypeParameters()
+	if decl.Kind == ast.KindClassDeclaration && c.inTPConstraint > 0 {
+		if prev, active := c.resolving[decl]; active {
+			return prev, true
+		}
+	}
 	prevEnv := c.typeParamEnv
 	newEnv := make(map[string]uint32, len(prevEnv)+len(tps))
 	for k, v := range prevEnv {

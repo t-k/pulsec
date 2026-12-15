@@ -2654,6 +2654,9 @@ func (f *irFuncCtx) lowerObjectLiteralWithHint(e *ast.Node, hintTID uint32, dept
 			if !ok {
 				return 0, false
 			}
+			if len(e.Properties()) == 1 && st == f.c.tAny {
+				return f.c.tAny, true
+			}
 			origSt := st
 			st = f.c.stripNullish(st, irMaskNullish)
 			extraFlag := uint8(0)
@@ -6005,6 +6008,7 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 					} else {
 						bound = f.c.tUnknown
 					}
+					newEnv[tpName] = bound
 					if tpDecl.Constraint != nil {
 						ct, okC := f.c.lowerTypeNode(fnFile, tpDecl.Constraint, 0)
 						if !okC || !f.c.arena.isSubtype(bound, ct, 32) {
@@ -6014,7 +6018,6 @@ func (f *irFuncCtx) lowerCallExprWithHint(ce *ast.CallExpression, retHint uint32
 							break
 						}
 					}
-					newEnv[tpName] = bound
 				}
 				if bindOK {
 					pTIDs := make([]uint32, 0, len(fnDecl.Parameters()))
@@ -8544,8 +8547,12 @@ func (f *irFuncCtx) resolvePrivateRecv(recv uint32) uint32 {
 	if recv == f.thisTID {
 		return recv
 	}
-	if f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.kinds[recv] == tkNominal &&
-		f.c.arena.dataA[f.thisTID] == f.c.arena.dataA[recv] {
+	base := recv
+	if f.c.arena.kinds[base] == tkTypeParam && f.c.arena.dataB[base] != invalidIRID && int(f.c.arena.dataB[base]) < len(f.c.arena.kinds) {
+		base = f.c.arena.dataB[base]
+	}
+	if f.c.arena.kinds[f.thisTID] == tkNominal && f.c.arena.kinds[base] == tkNominal &&
+		f.c.arena.dataA[f.thisTID] == f.c.arena.dataA[base] {
 		return f.thisTID
 	}
 	return recv

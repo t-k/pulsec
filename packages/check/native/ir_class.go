@@ -50,6 +50,13 @@ func (c *irModuleChecker) registerClassDeclNamed(cls *ast.Node, name string, exp
 		return n.ForEachChild(visit)
 	}
 	cls.ForEachChild(visit)
+	if len(cls.TypeParameters()) > 0 {
+		if _, active := c.resolving[cls]; !active {
+			ph := c.internNominal(name, c.tObject, invalidIRID)
+			c.resolving[cls] = ph
+			defer delete(c.resolving, cls)
+		}
+	}
 	prevEnv, ok := c.bindDeclTypeParams(c.file, cls.TypeParameters())
 	if !ok {
 		return false

@@ -172,6 +172,7 @@ type irModuleChecker struct {
 	resolvingDeclCnt      map[*ast.Node]int
 	resolvingOuterIsTP    map[*ast.Node]bool
 	inForeignMethodSig    int
+	inTPConstraint        int
 	conservativeDeferral  bool
 	directAlias           map[*ast.Node]int
 	guardedDepth          int
@@ -2938,6 +2939,9 @@ func (c *irModuleChecker) resolveDeclValueType(f *ast.SourceFile, decl *ast.Node
 							vt, okV = c.tNumber, true
 						} else if v.Kind == ast.KindTrueKeyword || v.Kind == ast.KindFalseKeyword {
 							vt, okV = c.tBoolean, true
+						} else if pa.Initializer.Kind == ast.KindRegularExpressionLiteral ||
+							(pa.Initializer.Kind == ast.KindNewExpression && ast.IsIdentifier(pa.Initializer.AsNewExpression().Expression) && pa.Initializer.AsNewExpression().Expression.Text() == "RegExp") {
+							vt, okV = c.tRegExp, true
 						}
 						if !okV {
 							allOK = false
@@ -3158,6 +3162,8 @@ func (c *irModuleChecker) lowerConstValueExpr(f *ast.SourceFile, e *ast.Node, de
 		return c.addBoolLiteral(false), true
 	case ast.KindNullKeyword:
 		return c.tNull, true
+	case ast.KindRegularExpressionLiteral:
+		return c.tRegExp, true
 	case ast.KindAsExpression:
 		ae := e.AsAsExpression()
 		if ae.Type.Kind == ast.KindTypeReference && ast.IsIdentifier(ae.Type.AsTypeReferenceNode().TypeName) && ae.Type.AsTypeReferenceNode().TypeName.Text() == "const" {
@@ -3633,11 +3639,12 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 		)
 	case "Math":
 		num1 := c.addFuncType([]uint32{c.tNumber}, 1, c.tNumber, false)
+		num2 := c.addFuncType([]uint32{c.tNumber, c.tNumber}, 2, c.tNumber, false)
 		numN := c.addFuncType([]uint32{c.tNumber}, 0, c.tNumber, true)
 		tid = c.addRecord(
-			[]string{"floor", "ceil", "round", "trunc", "abs", "sign", "min", "max", "pow", "random", "PI"},
-			[]uint32{num1, num1, num1, num1, num1, num1, numN, numN, c.addFuncType([]uint32{c.tNumber, c.tNumber}, 2, c.tNumber, false), c.addFuncType(nil, 0, c.tNumber, false), c.tNumber},
-			make([]uint8, 11),
+			[]string{"floor", "ceil", "round", "trunc", "abs", "sign", "sqrt", "cbrt", "clz32", "fround", "exp", "log", "log2", "log10", "sin", "cos", "tan", "min", "max", "hypot", "pow", "imul", "atan2", "random", "PI", "E", "LN2", "LN10", "SQRT2"},
+			[]uint32{num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, num1, numN, numN, numN, num2, num2, num2, c.addFuncType(nil, 0, c.tNumber, false), c.tNumber, c.tNumber, c.tNumber, c.tNumber, c.tNumber},
+			make([]uint8, 29),
 		)
 	case "Date":
 		dateT, _ := c.lowerBuiltinTypeRef(c.file, "Date", nil, 0)
@@ -3748,18 +3755,41 @@ func (c *irModuleChecker) lookupBuiltinGlobal(name string) (uint32, bool) {
 			[]uint8{0, 0},
 		)
 	case "Uint8Array":
-		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, c.tUint8Array, false)
+		u8Ret := c.internNominal("Uint8Array", c.arena.dataB[c.tUint8Array], c.tArrayBuffer)
+		u8Ctor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, u8Ret, false)
 		u8Static := c.addRecord(
 			[]string{"of", "from", "BYTES_PER_ELEMENT", "prototype"},
 			[]uint32{
-				c.addFuncType([]uint32{c.tNumber}, 0, c.tUint8Array, true),
-				c.addFuncType([]uint32{c.tUnknown}, 1, c.tUint8Array, false),
+				c.addFuncType([]uint32{c.tNumber}, 0, u8Ret, true),
+				c.addFuncType([]uint32{c.tUnknown}, 1, u8Ret, false),
 				c.tNumber,
 				c.tUint8Array,
 			},
 			[]uint8{0, 0, flagReadonly, flagReadonly},
 		)
 		tid = c.addIntersection(u8Static, u8Ctor)
+	case "Int8Array", "Int16Array", "Int32Array", "Uint16Array", "Uint32Array", "Uint8ClampedArray", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array":
+		taT, okTA := c.lowerBuiltinTypeRef(c.file, name, nil, 0)
+		if !okTA {
+			return 0, false
+		}
+		taRet := c.internNominal(name, c.arena.dataB[taT], c.tArrayBuffer)
+		elT := c.tNumber
+		if name == "BigInt64Array" || name == "BigUint64Array" {
+			elT = c.tBigInt
+		}
+		taCtor := c.addFuncType([]uint32{c.tAny, c.tNumber, c.tNumber}, 0, taRet, false)
+		taStatic := c.addRecord(
+			[]string{"of", "from", "BYTES_PER_ELEMENT", "prototype"},
+			[]uint32{
+				c.addFuncType([]uint32{elT}, 0, taRet, true),
+				c.addFuncType([]uint32{c.tUnknown}, 1, taRet, false),
+				c.tNumber,
+				taT,
+			},
+			[]uint8{0, 0, flagReadonly, flagReadonly},
+		)
+		tid = c.addIntersection(taStatic, taCtor)
 	case "Set", "Map", "WeakSet", "WeakMap":
 		tid = c.internNominal(name+"Ctor", c.tObject, invalidIRID)
 	case "CryptoKey":
